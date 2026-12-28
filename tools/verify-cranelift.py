@@ -20,12 +20,20 @@ BENCH["PACKAGES"]["rustc-demangle"] = (
     "0.1.28", "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb", [["test"]])
 EXPECTED = {"hosted": 4, "features": 8, "shlex": 8, "cfg-if": 4, "autocfg": 21, "rustc-demangle": 62, "rustfilt": 7}
 DEFAULT_PACKAGES = tuple(EXPECTED)
-# Opt in explicitly. The streaming tests execute AVX2 and SSE4.2 directly.
-SIMDUTF8_ARGS = ["test", "--test", "tests", "--features", "public_imp"]
-BENCH["PACKAGES"]["simdutf8"] = (
-    "0.1.5", "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e",
-    [SIMDUTF8_ARGS])
-EXPECTED["simdutf8"] = 13
+# More expensive or hardware-specific suites require an explicit selection.
+OPTIONAL = {
+    "simdutf8": ("0.1.5", "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e",
+                 13, ["test", "--test", "tests", "--features", "public_imp"]),
+    "aho-corasick": ("1.1.4", "ddd31a130427c27518df266943a5308ed92d4b226cc639f5a8f1002816174301",
+                     163, ["test", "--lib"]),
+    "memchr": ("2.8.4", "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36",
+               142, ["test", "--lib"]),
+    "clru": ("0.6.3", "197fd99cb113a8d5d9b6376f3aa817f32c1078f2343b714fff7d2ca44fdf67d5",
+             51, ["test"]),
+}
+for name, (version, checksum, count, command) in OPTIONAL.items():
+    BENCH["PACKAGES"][name] = (version, checksum, [command])
+    EXPECTED[name] = count
 
 
 def require(value, message):
@@ -189,11 +197,15 @@ def validate(opts):
             args = ["test"]
             if name == "autocfg":
                 args += ["--lib", "--test", "no_std", "--test", "tests"]
-            elif name == "simdutf8":
-                args = SIMDUTF8_ARGS
-            stdout, row = run(src, package_env, args, strict=opts.strict_host)
+            elif name in OPTIONAL:
+                args = OPTIONAL[name][3]
+            # memchr runs generated packed-pair tests after an optimized build.
+            stdout, row = run(src, package_env, args, strict=opts.strict_host,
+                              timeout=1800 if name == "memchr" else 900)
             if name == "autocfg":
                 row["targets"] = ["lib", "no_std", "tests"]
+            elif "--lib" in args:
+                row["targets"] = ["lib"]
             if opts.portable:
                 row["paired_sysroot"] = (product / "sysroot" / "rustle-consumer.json").is_file()
             summary = re.findall(r"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored;", stdout)
@@ -205,15 +217,16 @@ def validate(opts):
                 row.update(unwind=unwind)
             require(row["passed"] == EXPECTED[name] + int(name == "features" and unwind),
                     "unexpected libtest results")
-            if name == "simdutf8":
-                # SIMD-only builds may have no functions eligible for Rattle.
+            if name in ("simdutf8", "memchr"):
+                # These SIMD builds can have no functions eligible for Rattle.
                 require(row["cranelift_items"], "expected Cranelift SIMD code")
+            else:
+                require(row["quick"] and row["cranelift_items"], "expected both code generators")
+            if name == "simdutf8":
                 for feature in ("avx2", "sse42"):
                     require(f"test test_{feature}_chunked_panic - should panic ... ok" in stdout,
                             f"missing {feature} streaming test")
                 row.update(features=["public_imp"], target_features=["avx2", "sse4.2"])
-            else:
-                require(row["quick"] and row["cranelift_items"], "expected both code generators")
             if opts.compare:
                 row["matched_llvm"] = compare_tests(src, stdout, name == "features" and not unwind, args,
                                                     rustflags=package_env.get("RUSTFLAGS"))
@@ -234,6 +247,7 @@ if __name__ == "__main__":
     parser.add_argument("--strict-host", action="store_true", help="fail if the dynamic loader observes libLLVM")
     parser.add_argument("--package", choices=tuple(EXPECTED), action="append")
     opts = parser.parse_args()
-    if "simdutf8" in (opts.package or ()) and not opts.compare:
-        parser.error("--package simdutf8 requires --compare for streaming test parity")
+    for package in opts.package or ():
+        if package in OPTIONAL and not opts.compare:
+            parser.error(f"--package {package} requires --compare for test parity")
     validate(opts)

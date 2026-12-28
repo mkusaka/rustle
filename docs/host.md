@@ -94,6 +94,12 @@ The output includes `(Rustle Cranelift)`. The `ci/cargo` branch exercises
 the Cargo option with the first host. The first compiler still requires
 a bootstrap toolchain.
 
+In [the first Cargo rebuild](https://github.com/mkusaka/rustle/actions/runs/52394999599/job/162068827965),
+the staged compiler built Cargo in 12 min 58 s. The resulting Cargo built
+Rustle and the target libraries. All 115 package and fixture tests matched
+the LLVM control. [The results](../benchmarks/host-cargo.json) cover a
+first-stage host that still used the nightly host standard library.
+
 The smoke test rejects a mismatched compiler and an invalid archive,
 checks the copied library layout, builds a proc macro and a small
 `rustc_private` driver, and runs a doctest through that driver. It does

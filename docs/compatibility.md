@@ -29,6 +29,34 @@ The filter writes `hELLO` and `rUSTLE` respectively, preserving the newline. It 
 
 Rustle prints a compatibility notice on stderr. Set `RUSTLE_TRACE=1` to see a per-compilation JSON record with `hosted`, `llvm`, `llvm_items` and `rattle_functions`. A binary and its library produce separate records. Look for nonzero `rattle_functions` on the library in this example. The application may have zero eligible functions. Cargo can reuse an unchanged result or replay diagnostics. Check Cargo's `fresh` field in `--message-format=json` output when counting newly compiled targets.
 
+## Compare published crates
+
+With the portable host and pinned stock nightly installed, run these
+optional suites from the checkout root. Each selection uses a published
+crate archive with a pinned SHA-256 checksum and its original lockfile.
+
+```sh
+python3 tools/verify-cranelift.py --portable target/portable --compare --fetch \
+  --package aho-corasick --package memchr --package clru
+```
+
+| Package | Cargo selection | Expected passes | Coverage |
+| --- | --- | ---: | --- |
+| aho-corasick 1.1.4 | `test --lib` | 163 | Automata, overlapping matches and packed searches |
+| memchr 2.8.4 | `test --lib` | 142 | Forward and reverse byte searches, substring search and iterators |
+| clru 0.6.3 | `test` | 51 | Weighted cache eviction, borrowed keys, iterators and two doctests |
+
+Omit `--fetch` once the Cargo cache contains the packages and dependencies.
+Each build runs offline with separate artifacts. The runner compares test
+names and outcomes and checks that the Rustle run loads no LLVM, Clang or
+LLD. The `memchr` test build can use Cranelift for every item. Its optimized
+build and generated packed-pair tests share a 30-minute timeout.
+Randomized tests can generate different inputs across runs. A passing test may skip
+an instruction path that the host CPU lacks.
+
+The [SIMD streaming check](simd.md#streaming-utf-8-validation) additionally
+requires AVX2 and SSE4.2. All four suites require explicit selection.
+
 ## Which compiler runs?
 
 - **Default or `RUSTLE_ENGINE=auto`** selects hosted compatibility for ordinary binaries, libraries and libtest. For a program with an explicit leading `#![no_main]` attribute, Rustle attempts the bare entry convention. The launcher checks the crate root before compilation because bare code requires abort semantics across its dependency graph. For workspaces or custom binary targets, it consults Cargo metadata. This is a heuristic. Generated attributes, conditional startup, mixed workspaces or unusual target selection can require an explicit engine.

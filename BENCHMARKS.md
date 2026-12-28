@@ -1,6 +1,33 @@
 # Edit to exit latency
 
-## Portable Cranelift builds
+## Batched ELF writes
+
+[Optimized CI run](https://github.com/mkusaka/rustle/actions/runs/52396527611/job/162074003475)
+on x86-64 Linux, ten warm edits per workload with file fsync enabled.
+The timer starts at the source write and includes Cargo, compilation,
+linking and execution. The Rustle watcher is already running and the
+LLVM control starts Cargo for each edit. All outputs were checked.
+
+| Workload | LLVM median / p95 (ms) | Rustle resident median / p95 (ms) | Delta links |
+|---|---:|---:|---:|
+| std-32 | 69.02 / 69.77 | 55.76 / 56.96 | 10/10 |
+| shlex 2.0.1 | 114.28 / 115.79 | 106.97 / 109.35 | 10/10 |
+
+Median latency fell by 19.2% and 6.4% relative to the respective LLVM
+controls. Launching Rustle via Cargo for each edit with only the backend
+daemon running took 83.90 and 135.36 ms, both slower than the corresponding
+LLVM commands. The shlex test alternates two versions of a single byte
+predicate. Neither workload measures a clean build.
+
+In the [instrumented repeat](benchmarks/portable-watch-batched.json),
+the median shlex link took 10.82 ms including 6.56 ms in the daemon
+exchange. The stock partition query took 20.27 ms. The patch changed
+179 bytes and copied 5,064,032 bytes on a filesystem without reflinks.
+The separate development run disabled file fsync and kept atomic rename.
+Repeat with `python3 tools/bench-resident-edits.py --fetch -n 10`,
+adding `--timings` or `--no-sync` for the additional runs.
+
+## Earlier portable Cranelift builds
 
 [Optimized CI run](https://github.com/mkusaka/rustle/actions/runs/52385807953)
 on Linux x86-64, ten edits after warmup, dev applications with incremental
