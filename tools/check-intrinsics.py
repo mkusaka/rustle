@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import tempfile
 
@@ -222,29 +223,38 @@ def simd(root):
     fn control<'tcx>(
         fx: &FunctionCx<'_, '_, 'tcx>, operand: &mir::Operand<'tcx>,
     ) -> Option<u8> {
-        let c = if let Some(c) = operand.constant() {
-            c
-        } else {
+        fn read<'tcx>(
+            fx: &FunctionCx<'_, '_, 'tcx>, operand: &mir::Operand<'tcx>, depth: u8,
+        ) -> Option<u8> {
+            if let Some(c) = operand.constant() {
+                let n = crate::constant::eval_mir_constant(fx, c).0.try_to_scalar_int()?;
+                return Some(n.to_uint(n.size()) as u8);
+            }
             let place = operand.place()?;
-            if !place.projection.is_empty() {
+            if depth == 0 || !place.projection.is_empty() || place.local.index() <= fx.mir.arg_count {
                 return None;
             }
             let mut value = None;
             for block in fx.mir.basic_blocks.iter() {
                 for stmt in &block.statements {
-                    if let mir::StatementKind::Assign(assign) = &stmt.kind
-                        && assign.0 == place
+                    let mir::StatementKind::Assign(assign) = &stmt.kind else { continue };
+                    if let mir::Rvalue::Ref(_, _, borrowed) | mir::Rvalue::RawPtr(_, borrowed) = &assign.1
+                        && borrowed.local == place.local
                     {
-                        if value.is_some() {
-                            return None;
-                        }
-                        let source = match &assign.1 {
-                            mir::Rvalue::Cast(mir::CastKind::IntToInt, src, _)
-                            | mir::Rvalue::Use(src, _) => src,
-                            _ => return None,
-                        };
-                        value = Some(source.constant()?);
+                        return None;
                     }
+                    if assign.0 != place { continue; }
+                    if value.is_some() { return None; }
+                    let get = |op| read(fx, op, depth - 1);
+                    value = Some(match &assign.1 {
+                        mir::Rvalue::Cast(mir::CastKind::IntToInt, src, _)
+                        | mir::Rvalue::Use(src, _) => get(src)?,
+                        // The stdarch GETMANT wrappers combine two const
+                        // parameters as SIGN << 2 | NORM in unoptimized MIR.
+                        mir::Rvalue::BinaryOp(mir::BinOp::Shl, pair) if get(&pair.1)? == 2 => get(&pair.0)? << 2,
+                        mir::Rvalue::BinaryOp(mir::BinOp::BitOr, pair) => get(&pair.0)? | get(&pair.1)?,
+                        _ => return None,
+                    });
                 }
                 match &block.terminator().kind {
                     mir::TerminatorKind::Call { destination, .. } if *destination == place => return None,
@@ -252,10 +262,9 @@ def simd(root):
                     _ => {}
                 }
             }
-            value?
-        };
-        let n = crate::constant::eval_mir_constant(fx, c).0.try_to_scalar_int()?;
-        Some(n.to_uint(n.size()) as u8)
+            value
+        }
+        read(fx, operand, 2)
     }
 """ + entry)
 
@@ -627,6 +636,87 @@ def simd(root):
             );
         }
 """ + anchor)
+
+    # Gather/scatter names distinguish index width from element width.
+    # With 64-bit indices and 32-bit elements, a 256-bit index has only
+    # four usable lanes even though the intrinsic name says div8.
+    indexed = {}
+    for bits, reg in ((128, "xmm"), (256, "ymm"), (512, "zmm")):
+        for index, ix, iw in (("d", "si", 32), ("q", "di", 64)):
+            for elem, short, ty, width in (("ps", "ps", "sf", 32), ("pd", "pd", "df", 64),
+                                            ("d", "pi", "si", 32), ("q", "pq", "di", 64)):
+                half = "ymm" if bits == 512 else "xmm"
+                idx = half if iw < width else reg
+                data = half if iw > width else reg
+                prefix = "v" if elem.startswith("p") else "vp"
+                for op in ("gather", "scatter"):
+                    if bits == 512:
+                        name = f"{op}.{index}{short}.512"
+                    else:
+                        three = "3" if op == "gather" else ""
+                        name = f"{op}{three}{ix}v{bits // width}.{ty}"
+                    indexed[f"avx512.{name}"] = (f"{prefix}{op}{index}{elem}", data, idx)
+    arms = []
+    for name, (op, data, idx) in indexed.items():
+        if f'"llvm.x86.{name}"' in text:
+            raise SystemExit("Unexpected indexed SIMD lowering, check compiler revision")
+        arms.append(f'        "llvm.x86.{name}" => Some(("{op}", "{data}", "{idx}")),')
+    replace(entry, r"""
+    let indexed = match intrinsic {
+""" + "\n".join(arms) + r"""
+        _ => None,
+    };
+    if let Some((op, data, idx)) = indexed {
+        use X86InlineAsmReg as Reg;
+        let [a, b, indices, d, scale] = args else {
+            bug!("wrong number of arguments for {intrinsic}");
+        };
+        let gather = intrinsic.starts_with("llvm.x86.avx512.gather");
+        let (base, mask, src) = if gather { (b, d, a) } else { (a, b, d) };
+        let Some(scale @ (1 | 2 | 4 | 8)) = control(fx, &scale.node) else {
+            fx.tcx.dcx().span_fatal(span, "indexed SIMD instruction requires scale 1, 2, 4, or 8");
+        };
+        let input = |r, value| CInlineAsmOperand::In {
+            reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(r)), value,
+        };
+        let src = codegen_operand(fx, &src.node);
+        let indices = codegen_operand(fx, &indices.node);
+        let mut operands = vec![
+            input(Reg::ax, src.force_stack(fx).0.get_addr(fx)),
+            input(Reg::dx, indices.force_stack(fx).0.get_addr(fx)),
+            input(Reg::di, codegen_operand(fx, &base.node).load_scalar(fx)),
+            input(Reg::cx, codegen_operand(fx, &mask.node).load_scalar(fx)),
+        ];
+        // Use the hardware mask for fault suppression on inactive lanes.
+        // The opmask is scratch because gather and scatter clear it.
+        let mut asm = format!(
+            "vmovups {data}0, [rax]\nvmovups {idx}1, [rdx]\nkmovw k1, ecx\n"
+        );
+        let address = format!("[rdi + {idx}1 * {scale}]");
+        let out = if gather {
+            let slot = CPlace::new_stack_slot(fx, ret.layout());
+            operands.push(input(Reg::si, slot.to_ptr().get_addr(fx)));
+            asm.push_str(&format!("{op} {data}0{{k1}}, {address}\nvmovups [rsi], {data}0"));
+            Some(slot)
+        } else {
+            asm.push_str(&format!("{op} {address}{{k1}}, {data}0"));
+            None
+        };
+        codegen_inline_asm_inner(
+            fx, &[InlineAsmTemplatePiece::String(asm.into())], &operands, InlineAsmOptions::NOSTACK,
+        );
+        if let Some(slot) = out {
+            let result = slot.to_cvalue(fx);
+            ret.write_cvalue(fx, result);
+        }
+        let ret_block = fx.get_block(target.expect("indexed SIMD instructions return"));
+        fx.bcx.ins().jump(ret_block, &[]);
+        return;
+    }
+""" + entry)
+
+    evex = runpy.run_path(str(Path(__file__).with_name("x86-evex.py")))
+    replace(entry, evex["generate"](text) + entry)
 
     # PCMPxSTRI returns an index in ECX. The five flag variants use the
     # same instruction and must consume EFLAGS before leaving the wrapper.

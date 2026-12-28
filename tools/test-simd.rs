@@ -895,6 +895,25 @@ fn packed512() {
             narrow,
             from_fn(|i| if matches!(i, 1 | 3 | 16) { -128 } else { 7 })
         );
+        // Enabled indices are distinct and in bounds relative to the
+        // center pointer. The signed index is scaled in bytes.
+        let mut dst = [-1_i32; 18];
+        let offsets: [i32; 16] = black_box(from_fn(|i| 7 - i as i32));
+        let indices: __m512i = transmute(offsets);
+        let base = dst.as_mut_ptr().add(9);
+        _mm512_mask_i32scatter_epi32::<4>(base, mask, indices, lanes);
+        let gathered: [i32; 16] = transmute(_mm512_mask_i32gather_epi32::<4>(
+            _mm512_set1_epi32(-2),
+            mask,
+            indices,
+            base,
+        ));
+        for i in 0..16 {
+            let active = mask & (1 << i) != 0;
+            assert_eq!(dst[16 - i], if active { v[i] } else { -1 });
+            assert_eq!(gathered[i], if active { v[i] } else { -2 });
+        }
+        assert_eq!((dst[0], dst[17]), (-1, -1));
         let compact: [i32; 16] = transmute(_mm512_mask_compress_epi32(old, mask, lanes));
         assert_eq!(compact[..3], [v[0], v[2], v[15]]);
         assert_eq!(compact[3..], [-1; 13]);
@@ -1050,6 +1069,43 @@ fn narrow512() {
     }
 }
 
+#[target_feature(enable = "avx512f,avx512dq")]
+fn evex() {
+    // SAFETY: All arrays match the size of the corresponding vector.
+    unsafe {
+        let a = _mm512_set1_ps(black_box(2.25));
+        let b = _mm512_set1_ps(black_box(3.0));
+        let mask = black_box(0x8215_u16);
+        assert_eq!(_mm512_mask_cmp_ps_mask::<1>(mask, a, b), mask);
+        let nan = _mm512_set1_ps(black_box(f32::NAN));
+        assert_eq!(_mm512_fpclass_ps_mask::<1>(nan), u16::MAX);
+        let reduced: [f32; 16] = transmute(_mm512_reduce_ps::<0>(a));
+        assert_eq!(reduced, [0.25; 16]);
+        let mant: [f32; 16] = transmute(_mm512_mask_getmant_ps::<0, 0>(b, mask, a));
+        assert_eq!(
+            mant,
+            from_fn(|i| if mask & (1 << i) == 0 { 3.0 } else { 1.125 })
+        );
+        let x = _mm512_set1_pd(black_box(1.5));
+        let y = _mm512_set1_pd(black_box(2.5));
+        let range: [f64; 8] = transmute(_mm512_mask_range_pd::<1>(x, 0xaa, x, y));
+        assert_eq!(range, from_fn(|i| if i % 2 == 0 { 1.5 } else { 2.5 }));
+        let scale: [f64; 8] = transmute(_mm512_mask_scalef_pd(y, 0xaa, x, y));
+        assert_eq!(scale, from_fn(|i| if i % 2 == 0 { 2.5 } else { 6.0 }));
+        let scalar = _mm_set1_ps(black_box(-1.25));
+        assert_eq!(_mm_cvt_roundss_i32::<9>(scalar), -2);
+        assert_eq!(_mm_comi_round_ss::<1, 8>(scalar, _mm_setzero_ps()), 1);
+        let src = _mm_set1_ps(black_box(3.0));
+        let sum: [f32; 4] = transmute(_mm_mask_add_round_ss::<8>(
+            src,
+            black_box(0),
+            scalar,
+            scalar,
+        ));
+        assert_eq!(sum, [3.0, -1.25, -1.25, -1.25]);
+    }
+}
+
 fn main() {
     // SAFETY: SSE2 is baseline on x86-64. Check additional features at runtime.
     unsafe {
@@ -1072,6 +1128,7 @@ fn main() {
         if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512dq") {
             rounding512();
             narrow512();
+            evex();
         }
         if is_x86_feature_detected!("avx512ifma") && is_x86_feature_detected!("avx512vnni") {
             multiply512();

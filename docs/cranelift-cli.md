@@ -173,7 +173,9 @@ name and elapsed nanoseconds. For example, use
 code generation and can produce no records.
 
 Compare partitioning, leaf selection, Rattle compilation, formatting,
-repartitioning, backend generation, joining, assembly and linking
-separately. Some records only appear for crates with Rattle functions.
+repartitioning, backend generation, joining, object output and linking
+separately. For Quick leaves, `quick_format` includes ELF serialization.
+The `quick_assemble` phase writes the object at join time without starting
+an assembler. Other inline assembly can still require GNU as. Some records only appear for crates with Rattle functions.
 Backend work can run asynchronously, so the sum of these measurements
 does not measure the entire Cargo command. Measure wall time separately.

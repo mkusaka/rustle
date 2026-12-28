@@ -17,5 +17,11 @@ default = ["llvm"]
 llvm = []
 
 [dependencies]
+# Match rustc_codegen_ssa in the pinned compiler.
+object = { version = "=0.39.1", default-features = false, features = ["write_std", "elf"] }
 rustle-transport = { path = "../transport" }
 serde_json = "1"
+
+[dev-dependencies]
+object = { version = "=0.39.1", default-features = false, features = ["read_core", "elf"] }
+tempfile = "3"

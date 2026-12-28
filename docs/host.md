@@ -59,6 +59,7 @@ that codegen unit and redirects the corresponding assembler reference with
 GNU objcopy. Dead-code elimination stays enabled. Run
 `python3 tools/test-asm-symbols.py` to exercise private and cross-crate
 references from inline, naked and global assembly at both optimization levels.
+See [assembly support](asm.md) for register constraints, unwinding and test commands.
 
 Both build paths [stage the same changes](../tools/stage-clif.py). The
 backend uses rustc's feature implication rules for x86-64 Linux and maps

@@ -1,5 +1,6 @@
 mod leaf;
 mod partition;
+mod quick_object;
 // Standard startup, unwind, allocator and libtest follow the pinned rustc ABI.
 use super::*;
 #[cfg(feature = "llvm")]

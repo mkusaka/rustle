@@ -1,6 +1,6 @@
 //! Keep the compiler's partitioner and take ownership only of functions
 //! accepted by Quick. The other items remain in their original CGUs.
-use super::leaf;
+use super::{leaf, quick_object::QuickObject};
 use rustc_middle::{
     mono::{CodegenUnit, MonoItemPartitions},
     ty::TyCtxt,
@@ -37,7 +37,7 @@ pub fn install(p: &mut Providers) {
 pub struct Plan {
     pub count: usize,
     pub remaining: usize,
-    asm: Vec<u8>,
+    object: Vec<u8>,
 }
 pub fn take(tcx: TyCtxt<'_>) -> Plan {
     let _ = tcx.collect_and_partition_mono_items(());
@@ -50,17 +50,7 @@ pub fn take(tcx: TyCtxt<'_>) -> Plan {
 
 impl Plan {
     pub fn assemble(self, path: &Path) -> io::Result<()> {
-        let mut cc = Command::new("as")
-            .args(["--64", "-o"])
-            .arg(path)
-            .arg("-")
-            .stdin(Stdio::piped())
-            .spawn()?;
-        let write = cc.stdin.take().unwrap().write_all(&self.asm);
-        if !cc.wait()?.success() {
-            return Err(io::Error::other("could not assemble Quick object"));
-        }
-        write
+        std::fs::write(path, self.object)
     }
 }
 fn quick(leaves: &[leaf::Leaf], path: &Path) -> io::Result<Vec<Vec<u8>>> {
@@ -186,6 +176,7 @@ fn partition(tcx: TyCtxt<'_>, (): ()) -> MonoItemPartitions<'_> {
                 .unwrap_or_else(|e| s.dcx().fatal(format!("Rustle: {e}")));
             timer.mark("quick_compile");
             let mut selected = std::collections::HashSet::new();
+            let mut object = QuickObject::new();
             for ((f, item), code) in leaves.into_iter().zip(items).zip(result) {
                 if code.is_empty() {
                     continue;
@@ -193,27 +184,17 @@ fn partition(tcx: TyCtxt<'_>, (): ()) -> MonoItemPartitions<'_> {
                 if !selected.insert(item) {
                     s.dcx().fatal("Rustle: duplicate Quick symbol");
                 }
-                let n = f.name;
-                writeln!(plan.asm,".section .text.rustle.{n},\"ax\",@progbits\n.p2align 4\n.globl {n}\n.type {n},@function").unwrap();
-                if f.hidden {
-                    writeln!(plan.asm, ".hidden {n}").unwrap();
-                }
-                writeln!(plan.asm, "{n}:").unwrap();
-                for chunk in code.chunks(24) {
-                    let values = chunk
-                        .iter()
-                        .map(u8::to_string)
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    writeln!(plan.asm, ".byte {values}").unwrap();
-                }
-                writeln!(plan.asm, ".size {n},.-{n}").unwrap();
+                object
+                    .add(f.name, f.hidden, code)
+                    .unwrap_or_else(|e| s.dcx().fatal(format!("Rustle: {e}")));
             }
-            timer.mark("quick_format");
             plan.count = selected.len();
             plan.remaining -= plan.count;
             if plan.count != 0 {
-                writeln!(plan.asm, ".section .note.GNU-stack,\"\",@progbits").unwrap();
+                plan.object = object
+                    .finish()
+                    .unwrap_or_else(|e| s.dcx().fatal(format!("Rustle: {e}")));
+                timer.mark("quick_format");
                 parts.codegen_units =
                     tcx.arena
                         .alloc_from_iter(parts.codegen_units.iter().map(|u| {
