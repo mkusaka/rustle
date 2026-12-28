@@ -29,7 +29,31 @@ macro_rules! vector {
 vector!(ymm, ymm_reg, __m256i, 4, "avx2");
 vector!(zmm, zmm_reg, __m512i, 8, "avx512f");
 
+fn wrapped_xmm() {
+    let src = [0x1234_u64, 0x7890_1234_5678_9000];
+    let mut input =
+        std::mem::MaybeUninit::new(unsafe { std::mem::transmute::<[u64; 2], __m128i>(src) });
+    let output: std::mem::MaybeUninit<__m128i>;
+    unsafe {
+        asm!(
+            "paddq {v}, {v}", "movdqa {dst}, {v}",
+            v = inout(xmm_reg) input, dst = out(xmm_reg) output,
+            options(nostack, nomem),
+        );
+        let expected = src.map(|x| x.wrapping_mul(2));
+        assert_eq!(
+            std::mem::transmute::<__m128i, [u64; 2]>(input.assume_init()),
+            expected
+        );
+        assert_eq!(
+            std::mem::transmute::<__m128i, [u64; 2]>(output.assume_init()),
+            expected
+        );
+    }
+}
+
 fn main() {
+    wrapped_xmm();
     if is_x86_feature_detected!("avx2") {
         unsafe { ymm() };
     }

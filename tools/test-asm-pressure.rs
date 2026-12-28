@@ -2,6 +2,18 @@
 use std::arch::asm;
 
 fn main() {
+    // Pairing AH with SIL or DIL would need a REX prefix, which
+    // makes the high byte unavailable to this instruction.
+    let high: u8;
+    unsafe {
+        asm!(
+            "mov {out}, {value:h}",
+            out = out(reg_byte) high, value = in(reg_abcd) 0x1234_u64,
+            options(nostack, preserves_flags),
+        );
+    }
+    assert_eq!(high, 0x12);
+
     let (a, b, c, d): (u64, u64, u64, u64);
     let (byte, total): (u8, u64);
     unsafe {

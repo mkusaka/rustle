@@ -45,3 +45,13 @@ void c_bridge(int first, ...) {
     va_end(ap);
     rust_throw(first, x);
 }
+
+// Two independent C cleanup handlers surround an assembly callback.
+typedef uintptr_t (*Callback)(uintptr_t);
+extern void rust_record(uintptr_t);
+static void record(uintptr_t *n) { rust_record(*n); }
+
+uintptr_t nested_bridge(Callback f, uintptr_t flag, uintptr_t n) {
+    uintptr_t marker __attribute__((cleanup(record))) = n;
+    return f(flag) + 1;
+}

@@ -135,7 +135,9 @@ fn plain_codegen(s: &Session) -> bool {
 }
 
 fn partition(tcx: TyCtxt<'_>, (): ()) -> MonoItemPartitions<'_> {
+    let mut timer = super::PhaseTimer::start();
     let mut parts = STOCK.get().unwrap()(tcx, ());
+    timer.mark("stock_partition");
     let s = tcx.sess;
     let mut plan = Plan {
         remaining: parts.codegen_units.iter().map(|u| u.items().len()).sum(),
@@ -178,9 +180,11 @@ fn partition(tcx: TyCtxt<'_>, (): ()) -> MonoItemPartitions<'_> {
                 }
             }
         }
+        timer.mark("leaf_scan");
         if !leaves.is_empty() && leaves.len() < 65536 {
             let result = quick(&leaves, Path::new(&path))
                 .unwrap_or_else(|e| s.dcx().fatal(format!("Rustle: {e}")));
+            timer.mark("quick_compile");
             let mut selected = std::collections::HashSet::new();
             for ((f, item), code) in leaves.into_iter().zip(items).zip(result) {
                 if code.is_empty() {
@@ -205,6 +209,7 @@ fn partition(tcx: TyCtxt<'_>, (): ()) -> MonoItemPartitions<'_> {
                 }
                 writeln!(plan.asm, ".size {n},.-{n}").unwrap();
             }
+            timer.mark("quick_format");
             plan.count = selected.len();
             plan.remaining -= plan.count;
             if plan.count != 0 {
@@ -228,6 +233,7 @@ fn partition(tcx: TyCtxt<'_>, (): ()) -> MonoItemPartitions<'_> {
                             copy.compute_size_estimate();
                             copy
                         }));
+                timer.mark("repartition");
             }
         }
     }

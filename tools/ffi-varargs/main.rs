@@ -1,3 +1,6 @@
+#![feature(asm_unwind)]
+mod nested;
+
 use std::ffi::VaList;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
@@ -122,6 +125,7 @@ fn main() {
         let _guard = Guard;
         unsafe { c_bridge(7, 2.5f64) }
     });
+    nested::check();
     std::panic::set_hook(previous);
     let payload = panic.expect_err("expected the C bridge to propagate the panic");
     assert_eq!(payload.downcast_ref::<&str>(), Some(&"variadic unwind"));

@@ -1009,17 +1009,69 @@ fn bfloat() {
     }
 }
 
+// No entropy or availability assumptions: hardware may report failure,
+// including on each successive call. Only the output lane may be written.
+macro_rules! check_step {
+    ($op:ident, $ty:ty) => {{
+        let mut slots = [<$ty>::MAX; 3];
+        for _ in 0..8 {
+            let ok = $op(&mut slots[1]);
+            assert!(matches!(ok, 0 | 1));
+            assert!(ok == 1 || slots[1] == 0);
+            assert!(slots[0] == <$ty>::MAX && slots[2] == <$ty>::MAX);
+            black_box(slots[1]);
+        }
+    }};
+}
+
+#[target_feature(enable = "avx512f,avx512dq")]
+fn narrow512() {
+    // SAFETY: Each destination array matches its result vector's size.
+    unsafe {
+        let vals: [i32; 16] = black_box(from_fn(|i| 70 * (i as i32 - 8)));
+        let x: __m512i = transmute(vals);
+        let narrow: [i8; 16] = transmute(_mm512_mask_cvtsepi32_epi8(_mm_set1_epi8(3), 0xaaaa, x));
+        assert_eq!(
+            narrow,
+            from_fn(|i| if i % 2 == 0 {
+                3
+            } else {
+                vals[i].clamp(-128, 127) as i8
+            })
+        );
+        let a = _mm512_set1_ps(black_box(-1.25));
+        let round: [i32; 16] = transmute(_mm512_mask_cvt_roundps_epi32::<9>(x, 0x5555, a));
+        assert_eq!(round, from_fn(|i| if i % 2 == 0 { -2 } else { vals[i] }));
+        let d = _mm512_set1_pd(black_box(3.75));
+        let trunc: [i64; 8] = transmute(_mm512_mask_cvttpd_epi64(_mm512_set1_epi64(5), 0xaa, d));
+        assert_eq!(trunc, from_fn(|i| if i % 2 == 0 { 5 } else { 3 }));
+        let exp: [f64; 8] = transmute(_mm512_mask_getexp_pd(d, 0xaa, d));
+        assert_eq!(exp, from_fn(|i| if i % 2 == 0 { 3.75 } else { 1.0 }));
+    }
+}
+
 fn main() {
     // SAFETY: SSE2 is baseline on x86-64. Check additional features at runtime.
     unsafe {
         sse2();
         conversions();
         memory_ops();
+        if is_x86_feature_detected!("rdrand") {
+            check_step!(_rdrand16_step, u16);
+            check_step!(_rdrand32_step, u32);
+            check_step!(_rdrand64_step, u64);
+        }
+        if is_x86_feature_detected!("rdseed") {
+            check_step!(_rdseed16_step, u16);
+            check_step!(_rdseed32_step, u32);
+            check_step!(_rdseed64_step, u64);
+        }
         if is_x86_feature_detected!("avx512bf16") {
             bfloat();
         }
         if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512dq") {
             rounding512();
+            narrow512();
         }
         if is_x86_feature_detected!("avx512ifma") && is_x86_feature_detected!("avx512vnni") {
             multiply512();

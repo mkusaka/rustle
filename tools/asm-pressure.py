@@ -30,7 +30,13 @@ replace(anchor, '''        // The allocator places early outputs before inputs a
                 };
                 reg == InlineAsmRegOrRegClass::RegClass(InlineAsmRegClass::X86(Class::reg_abcd))
             });
-            if need_abcd {
+            // AH/BH/CH/DH are not encodable with a REX prefix. Prefer
+            // the original low registers for the other operands, including
+            // reg_byte and the :l modifier of a full register.
+            let high_byte = self.template.iter().any(|piece| {
+                matches!(piece, InlineAsmTemplatePiece::Placeholder { modifier: Some('h'), .. })
+            });
+            if need_abcd && !high_byte {
                 for class in [Class::reg, Class::reg_byte] {
                     if let Some(candidates) = map.get_mut(&InlineAsmRegClass::X86(class)) {
                         candidates.sort_by_key(|reg| {

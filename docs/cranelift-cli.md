@@ -163,3 +163,17 @@ An update publishes a separate executable to preserve existing hard links.
 Filesystems without reflink support may copy the entire image even for a
 small patch. This mode needs Python for the daemon and the direct MIR
 adapter. Use `RUSTLE_MODE=oneshot` to disable it.
+
+## Build timings
+
+Set `RUSTLE_TIMINGS=1` before a source edit to emit lines prefixed with
+`rustle-timing: `. Each JSON record reports a compiler process ID, a phase
+name and elapsed nanoseconds. For example, use
+`RUSTLE_TIMINGS=1 cargo rustle build`. Fresh Cargo artifacts need no
+code generation and can produce no records.
+
+Compare partitioning, leaf selection, Rattle compilation, formatting,
+repartitioning, backend generation, joining, assembly and linking
+separately. Some records only appear for crates with Rattle functions.
+Backend work can run asynchronously, so the sum of these measurements
+does not measure the entire Cargo command. Measure wall time separately.

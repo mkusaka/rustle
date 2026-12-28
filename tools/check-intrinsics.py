@@ -386,6 +386,44 @@ def simd(root):
                 name = f"avx512.mask.{op}.{width}.mem.{bits}"
                 operations[name] = f"v{op}{width} [rax]{{k1}}, {reg}1"
                 controls[name] = "Store"
+    for bits, reg in ((128, "xmm"), (256, "ymm"), (512, "zmm")):
+        half = "ymm" if bits == 512 else "xmm"
+        for width in ("dw", "db", "qw", "qb", "qd", "wb"):
+            target = half if width in ("dw", "qd") else "xmm"
+            for op in ("pmov", "pmovs", "pmovus"):
+                if width == "wb" and (bits != 128 or op == "pmov"):
+                    continue
+                # Most truncating moves use ordinary SIMD casts. stdarch
+                # needs these intrinsics only for results below 128 bits.
+                if op == "pmov" and (width in ("dw", "qd") and bits >= 256
+                                     or width in ("db", "qw") and bits == 512):
+                    continue
+                name = f"avx512.mask.{op}.{width}.{bits}"
+                operations[name] = f"v{op}{width} {target}1{{k1}}, {reg}0"
+                controls[name] = "Mask"
+        for width in ("ps", "pd"):
+            name = f"avx512.mask.getexp.{width}.{bits}"
+            operations[name] = f"vgetexp{width} {reg}1{{k1}}, {reg}0"
+            controls[name] = "MaskSae" if bits == 512 else "Mask"
+            for trunc in ("cvt", "cvtt"):
+                for dest in ("dq", "udq", "qq", "uqq"):
+                    if dest == "dq" and bits != 512 and (width == "ps" or bits == 256):
+                        continue
+                    source = half if width == "ps" and dest.endswith("qq") else reg
+                    target = half if width == "pd" and dest.endswith("dq") else reg
+                    name = f"avx512.mask.{trunc}{width}2{dest}.{bits}"
+                    operations[name] = f"v{trunc}{width}2{dest} {target}1{{k1}}, {source}0"
+                    mode = "MaskSae" if trunc == "cvtt" else "MaskRound"
+                    controls[name] = mode if bits == 512 else "Mask"
+    for op, src, dst, mode in (
+            ("cvtpd2ps", "xmm", "xmm", "Mask"),
+            ("cvtpd2ps.512", "zmm", "ymm", "MaskRound"),
+            ("cvtps2pd.512", "ymm", "zmm", "MaskSae"),
+            ("cvtqq2ps.128", "xmm", "xmm", "Mask"),
+            ("cvtuqq2ps.128", "xmm", "xmm", "Mask")):
+        name = f"avx512.mask.{op}"
+        operations[name] = f"v{op.split('.')[0]} {dst}1{{k1}}, {src}0"
+        controls[name] = mode
     if any(f'"llvm.x86.{name}"' in text for name in operations):
         raise SystemExit("Unexpected hardware SIMD lowering, check compiler revision")
     arms = []
@@ -396,7 +434,7 @@ def simd(root):
         arms.append(f'        "llvm.x86.{name}" => ("{op}", Mode::{mode}),')
     replace(entry, r"""
     #[derive(Clone, Copy)]
-    enum Mode { Plain, Mask, Load, Store, Byte, Current, Sae, Round }
+    enum Mode { Plain, Mask, MaskRound, MaskSae, Load, Store, Byte, Current, Sae, Round }
     let (op, mode) = match intrinsic {
 """ + "\n".join(arms) + r"""
         _ => ("", Mode::Plain),
@@ -404,8 +442,8 @@ def simd(root):
     if !op.is_empty() {
         use X86InlineAsmReg as Reg;
         let memory = matches!(mode, Mode::Store | Mode::Load);
-        let masked = memory || matches!(mode, Mode::Mask);
-        let (args, suffix) = if masked || matches!(mode, Mode::Plain) {
+        let masked = memory || matches!(mode, Mode::Mask | Mode::MaskSae | Mode::MaskRound);
+        let (args, suffix) = if memory || matches!(mode, Mode::Plain | Mode::Mask) {
             (args, String::new())
         } else {
             let (imm, args) = args.split_last().unwrap();
@@ -415,8 +453,8 @@ def simd(root):
             let suffix = match (mode, byte) {
                 (Mode::Byte, n) => format!(", {n}"),
                 (_, 4) => String::new(),
-                (Mode::Sae, 8) => ", {sae}".to_owned(),
-                (Mode::Round, 8..=11) => {
+                (Mode::Sae | Mode::MaskSae, 8) => ", {sae}".to_owned(),
+                (Mode::Round | Mode::MaskRound, 8..=11) => {
                     let direction = ["rn", "rd", "ru", "rz"][usize::from(byte - 8)];
                     format!(", {{{direction}-sae}}")
                 }
@@ -517,6 +555,29 @@ def simd(root):
                     CInlineAsmOperand::In { reg: reg(X86InlineAsmReg::dx), value: y },
                 ],
                 InlineAsmOptions::NOSTACK | InlineAsmOptions::PURE | InlineAsmOptions::NOMEM,
+            );
+        }
+        "llvm.x86.rdrand.16" | "llvm.x86.rdrand.32" | "llvm.x86.rdrand.64"
+        | "llvm.x86.rdseed.16" | "llvm.x86.rdseed.32" | "llvm.x86.rdseed.64" => {
+            // Hardware exposes independent data and success results. Consume
+            // CF immediately, including for an unsuccessful RDSEED attempt.
+            let data = ret.place_field(fx, FieldIdx::new(0));
+            let flag = ret.place_field(fx, FieldIdx::new(1));
+            let op = intrinsic.split('.').nth(2).unwrap();
+            let reg = match data.layout().size.bytes() {
+                2 => "ax",
+                4 => "eax",
+                8 => "rax",
+                _ => bug!("unexpected result size for {intrinsic}"),
+            };
+            let asm = format!("{op} {reg}\nsetc cl\nmovzx ecx, cl");
+            let out = |r, place| CInlineAsmOperand::Out {
+                reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(r)), late: true, place: Some(place),
+            };
+            codegen_inline_asm_inner(
+                fx, &[InlineAsmTemplatePiece::String(asm.into())],
+                &[out(X86InlineAsmReg::ax, data), out(X86InlineAsmReg::cx, flag)],
+                InlineAsmOptions::NOSTACK | InlineAsmOptions::NOMEM,
             );
         }
         "llvm.x86.rdtscp" => {

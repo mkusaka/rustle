@@ -7,6 +7,32 @@ use rustc_codegen_llvm::LlvmCodegenBackend;
 use rustc_middle::util::Providers;
 use rustc_session::{CodegenBackendInit, config::PrintRequest};
 
+// Wall time inside each provider/backend call. A backend may perform
+// work asynchronously between codegen_crate and join_codegen, so these
+// intervals are not a sum of all worker CPU time.
+struct PhaseTimer(Option<std::time::Instant>);
+
+impl PhaseTimer {
+    fn start() -> Self {
+        Self(
+            (env::var_os("RUSTLE_TIMINGS").is_some_and(|v| v == "1")).then(std::time::Instant::now),
+        )
+    }
+
+    fn mark(&mut self, phase: &str) {
+        if let Some(start) = &mut self.0 {
+            let elapsed_ns = start.elapsed().as_nanos();
+            eprintln!(
+                "rustle-timing: {}",
+                serde_json::json!({
+                    "pid": std::process::id(), "phase": phase, "elapsed_ns": elapsed_ns,
+                })
+            );
+            *start = std::time::Instant::now();
+        }
+    }
+}
+
 pub fn backend() -> Box<dyn CodegenBackend> {
     if env::var("RUSTLE_ENGINE").as_deref() == Ok("cranelift") {
         return Box::new(Hosted(cranelift()));
@@ -137,7 +163,10 @@ impl CodegenBackend for Hosted {
                 })
             );
         }
-        Box::new((self.0.codegen_crate(tcx), plan))
+        let mut timer = PhaseTimer::start();
+        let job = self.0.codegen_crate(tcx);
+        timer.mark("backend_codegen");
+        Box::new((job, plan))
     }
     fn join_codegen(
         &self,
@@ -150,12 +179,15 @@ impl CodegenBackend for Hosted {
         let (job, plan) = *ongoing
             .downcast::<(Box<dyn Any>, partition::Plan)>()
             .unwrap();
+        let mut timer = PhaseTimer::start();
         let (mut modules, work) = self.0.join_codegen(job, s, inc, out, info);
+        timer.mark("backend_join");
         if plan.count > 0 {
             let name = format!("{}.rustle_quick", info.local_crate_name);
             let path = out.temp_path_for_cgu(rustc_session::config::OutputType::Object, &name);
             plan.assemble(&path)
                 .unwrap_or_else(|e| s.dcx().fatal(format!("Rustle: {e}")));
+            timer.mark("quick_assemble");
             modules.modules.push(rustc_codegen_ssa::CompiledModule {
                 name,
                 kind: rustc_codegen_ssa::ModuleKind::Regular,
@@ -177,6 +209,8 @@ impl CodegenBackend for Hosted {
         meta: EncodedMetadata,
         out: &OutputFilenames,
     ) {
-        self.0.link(s, m, info, meta, out)
+        let mut timer = PhaseTimer::start();
+        self.0.link(s, m, info, meta, out);
+        timer.mark("backend_link");
     }
 }

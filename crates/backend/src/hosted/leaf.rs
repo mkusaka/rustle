@@ -200,7 +200,7 @@ pub fn lower<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, data: MonoItemData) 
     {
         return None;
     }
-    let name = item.symbol_name(tcx).name.to_string();
+    let name = item.symbol_name(tcx).name;
     if !name.starts_with("_R") || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
         return None;
     }
@@ -222,7 +222,9 @@ pub fn lower<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, data: MonoItemData) 
     }
     let words = Encoder::create(tcx, instance, body)?.encode(body)?;
     Some(Leaf {
-        name,
+        // Most local functions fail the MIR or ABI checks. Retain an
+        // owned symbol only for functions we actually send to Quick.
+        name: name.to_owned(),
         hidden: data.visibility == Visibility::Hidden || data.linkage == Linkage::Internal,
         words,
     })

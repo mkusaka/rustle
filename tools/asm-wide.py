@@ -67,4 +67,12 @@ replace(anchor, '''        let bytes = place.layout().size.bytes();
             continue;
         }
 ''' + anchor)
+# A MaybeUninit SIMD output has a wrapper ADT type. Recover the inner
+# vector's lane type before selecting the register representation.
+replace(anchor, """        let operand_ty = match place.layout().ty.kind() {
+            ty::Adt(adt, args) if fx.tcx.is_lang_item(adt.did(), LangItem::MaybeUninit) => args.type_at(0),
+            _ => place.layout().ty,
+        };
+        let ty = if operand_ty.is_simd() {""")
+replace("place.layout().ty.simd_size_and_type(fx.tcx)", "operand_ty.simd_size_and_type(fx.tcx)")
 source.write_text(text)
