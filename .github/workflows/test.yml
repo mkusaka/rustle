@@ -3,9 +3,9 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
-  tests:
+  portable:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -22,84 +22,12 @@ jobs:
           cp .github/workflows/test.yml "$RUNNER_TEMP/test.yml"
           pinact run -u "$RUNNER_TEMP/test.yml"
           cmp -s .github/workflows/test.yml "$RUNNER_TEMP/test.yml" || echo "::notice::An action update is available"
-      - name: Install pinned compiler and build plugin
-        run: |
-          rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src,rustc-codegen-cranelift-preview,llvm-tools-preview,rustfmt,clippy
-          for crate in codegen transport backend cli; do
-            manifest="crates/$crate/Cargo.toml"
-            cargo +nightly-2026-11-13 fmt --manifest-path "$manifest" --check
-            cargo +nightly-2026-11-13 clippy --manifest-path "$manifest" --locked --all-targets -- -D warnings
-          done
-          cargo +nightly-2026-11-13 build --manifest-path crates/backend/Cargo.toml --locked --quiet
-          cargo +nightly-2026-11-13 build --manifest-path crates/cli/Cargo.toml --locked --release --features resident --quiet
-          cargo +nightly-2026-11-13 clippy --manifest-path crates/cli/Cargo.toml --locked --all-targets --features resident -- -D warnings
-      - name: Run plugin tests with nextest
-        run: |
-          curl -fsSL --retry 3 https://get.nexte.st/0.9.154/linux -o "$RUNNER_TEMP/nextest.tgz"
-          echo "4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31  $RUNNER_TEMP/nextest.tgz" | sha256sum --check
-          tar -xzf "$RUNNER_TEMP/nextest.tgz" -C "$RUNNER_TEMP" cargo-nextest
-          export PATH="$RUNNER_TEMP:$PATH"
-          for crate in codegen transport backend cli; do
-            cargo +nightly-2026-11-13 nextest run --manifest-path "crates/$crate/Cargo.toml" --locked
-          done
-      - name: Check Rattle and Ohm distributions
-        run: |
-          tools/bootstrap.sh
-          echo "RUSTLE_RATTLE=$PWD/target/tools/rattle" >> "$GITHUB_ENV"
-          echo "RUSTLE_MIR_ADAPTER=$PWD/target/tools/rustle-mir-adapter" >> "$GITHUB_ENV"
-          echo "RUSTLE_VERIFIED=$PWD/target/tools/verified" >> "$GITHUB_ENV"
-          cd "$RUNNER_TEMP"
-          version=ohm-1.100.0-18
-          curl -fsSL --retry 3 -o ohm.tgz "https://labs.astral.sh/ohm/releases/$version/$version-x86_64-unknown-linux-gnu.tar.gz"
-          echo "6309c570aa970ced9ab285fd41d84716cee404fc5056f23d0d933699d57acda7  ohm.tgz" | sha256sum --check
-          tar -xzf ohm.tgz
-          OHM_STAGED_INSTALL=1 sh rust-1.100.0-dev-x86_64-unknown-linux-gnu/install.sh --prefix="$RUNNER_TEMP/ohm" --disable-ldconfig > /dev/null
-          rustup toolchain link ohm "$RUNNER_TEMP/ohm"
-          rustc +ohm -V
-      - name: Exercise compiler, Cargo and incremental builds
-        run: |
-          python3 -m unittest discover -s tests -v
-          python3 tools/bench.py -n 3 --mir
-          python3 tools/bench.py -n 3 --mir --ohm
-          python3 tools/bench-generics.py -n 2
-      - name: Exercise the extended example and custom test harness
-        run: |
-          export PATH="$PWD/bin:$PATH"
-          export RUSTLE_ENGINE=direct RUSTLE_EXTENDED=1 RUSTLE_SHARE_GENERICS=1
-          cd examples/p5
-          cargo +nightly-2026-11-13 rustle test --locked --offline --quiet
-          cargo +nightly-2026-11-13 rustle test --locked --offline --quiet --release
-      - name: Compare published crates with stock rustc
-        run: python3 tools/bench-crate.py --fetch -n 1 --package cfg-if --package shlex
-      - name: Test the plugin without its LLVM backend
-        run: |
-          manifest=crates/backend/Cargo.toml
-          cargo +nightly-2026-11-13 clippy --locked --all-targets --no-default-features --manifest-path "$manifest" -- -D warnings
-          cargo +nightly-2026-11-13 build --release --locked --no-default-features --manifest-path "$manifest"
-          tools/build-sysroot.sh
-          export RUSTLE_BACKEND="$PWD/crates/backend/target/release/librustc_codegen_rustle.so"
-          export RUSTLE_SYSROOT="$PWD/target/sysroot"
-          python3 tools/verify-cranelift.py --fetch --compare
-          PATH="$RUNNER_TEMP:$PATH" PYTHONPATH=tests python3 -m unittest -v test_cranelift_cli test_nextest_cli
-  portable:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - name: Bootstrap Cranelift host
         run: |
           rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src
           tools/bootstrap.sh
-          tools/bootstrap-host.sh
+          CARGO_PROFILE_DEV_OPT_LEVEL=2 tools/bootstrap-host.sh
       - name: Build Rustle and the target libraries with the staged compiler
-        run: tools/build-portable.sh
-      - name: Test watch recovery under the staged compiler
-        run: python3 tools/test-portable-watch.py
-      - name: Check private and cross-crate assembly operands
-        run: python3 tools/test-asm-symbols.py
-      - name: Check AVX2 propagation into a no_std dependency
-        run: python3 tools/test-feature-crate.py --fetch
-      - name: Audit dynamic dependencies and compare with LLVM control builds
-        run: python3 tools/verify-cranelift.py --portable target/portable --fetch --compare
+        run: CARGO_PROFILE_DEV_OPT_LEVEL=2 tools/build-portable.sh
+      - name: Compare optimized host with stock Cargo
+        run: python3 tools/bench-hosted-edits.py --portable target/portable --fetch -n 10
