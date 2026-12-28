@@ -495,6 +495,18 @@ def simd(root):
         name = f"avx512.mask.{op}"
         operations[name] = f"v{op.split('.')[0]} {dst}1{{k1}}, {src}0"
         controls[name] = mode
+    operations.update({
+        "vsha512msg1": "vsha512msg1 ymm0, xmm1",
+        "vsha512msg2": "vsha512msg2 ymm0, ymm1",
+        "vsha512rnds2": "vsha512rnds2 ymm0, ymm1, xmm2",
+        "vsm3msg1": "vsm3msg1 xmm0, xmm1, xmm2",
+        "vsm3msg2": "vsm3msg2 xmm0, xmm1, xmm2",
+        "vsm3rnds2": "vsm3rnds2 xmm0, xmm1, xmm2",
+    })
+    controls["vsm3rnds2"] = "Byte"
+    for op in ("vsm4key4", "vsm4rnds4"):
+        for bits, reg in ((128, "xmm"), (256, "ymm")):
+            operations[f"{op}{bits}"] = f"{op} {reg}0, {reg}0, {reg}1"
     if any(f'"llvm.x86.{name}"' in text for name in operations):
         raise SystemExit("Unexpected hardware SIMD lowering, check compiler revision")
     arms = []
@@ -841,8 +853,34 @@ def simd(root):
                 InlineAsmOptions::NOSTACK,
             );
         }
+        "llvm.x86.xbegin" | "llvm.x86.xtest" => {
+            // Aborting restores the machine state at XBEGIN, including the
+            // wrapper's stack and return address. Both paths return EAX.
+            let asm = if intrinsic == "llvm.x86.xbegin" {
+                "mov eax, -1\nxbegin 2f\n2:"
+            } else {
+                "xtest\nsetnz al\nmovzx eax, al"
+            };
+            codegen_inline_asm_inner(
+                fx, &[InlineAsmTemplatePiece::String(asm.to_owned().into())],
+                &[CInlineAsmOperand::Out {
+                    reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::ax)),
+                    late: true, place: Some(ret),
+                }],
+                InlineAsmOptions::NOSTACK,
+            );
+        }
+        "llvm.x86.xabort" => {
+            let Some(byte) = control(fx, &args[0].node) else {
+                fx.tcx.dcx().span_fatal(span, "XABORT requires a constant control");
+            };
+            codegen_inline_asm_inner(
+                fx, &[InlineAsmTemplatePiece::String(format!("xabort {byte}").into())],
+                &[], InlineAsmOptions::NOSTACK,
+            );
+        }
         "llvm.x86.sse.sfence" | "llvm.x86.sse2.lfence" | "llvm.x86.sse2.mfence"
-        | "llvm.x86.avx.vzeroall" => {
+        | "llvm.x86.avx.vzeroall" | "llvm.x86.xend" => {
             let op = intrinsic.rsplit('.').next().unwrap();
             codegen_inline_asm_inner(
                 fx, &[InlineAsmTemplatePiece::String(op.to_owned().into())], &[], InlineAsmOptions::NOSTACK,
@@ -1222,10 +1260,57 @@ def simd(root):
     path.write_text(text)
 
 
-def patch(root):
+def patch_x86(root):
     mulhi(root)
     simd(root)
-    updates = {}
+
+
+def patch(root):
+    patch_x86(root)
+    generic = root / "src/intrinsics/simd.rs"
+    source = generic.read_text()
+    start = "        sym::simd_select_bitmask => {"
+    end = "        sym::simd_saturating_add | sym::simd_saturating_sub => {"
+    if (source.count(start) != 1 or source.count(end) != 1
+            or "sym::simd_funnel_shl" in source or "sym::simd_carryless_mul" in source):
+        raise SystemExit("Unexpected generic SIMD lowering, check compiler revision")
+    arms = Path(__file__).with_name("simd-generic.rs").read_text()
+    first = "        sym::simd_as | sym::simd_cast => {"
+    if source.count(first) != 1:
+        raise SystemExit("Unexpected generic SIMD dispatcher, check compiler revision")
+    source = source.replace(first, Path(__file__).with_name("simd-extended.rs").read_text() + first)
+    updates = {generic: source[:source.index(start)] + arms + source[source.index(end):]}
+    # Same-width casts are identities, including for signaling NaNs. The
+    # f16/f128 conversion helper only accepts distinct float widths.
+    casts = root / "src/cast.rs"
+    source = casts.read_text()
+    guard = """    if matches!(from_ty, types::F16 | types::F128)
+        || matches!(to_ty, types::F16 | types::F128) && from_ty != to_ty"""
+    if source.count(guard) != 1:
+        raise SystemExit("Unexpected extended float cast guard, check compiler revision")
+    updates[casts] = source.replace(guard, """    if from_ty != to_ty
+        && (matches!(from_ty, types::F16 | types::F128)
+            || matches!(to_ty, types::F16 | types::F128))""")
+    dispatch = root / "src/intrinsics/mod.rs"
+    source = dispatch.read_text()
+    anchor = "    scalar_to_clif_type(tcx, element).by(count.as_u32()).unwrap()"
+    if source.count(anchor) != 1:
+        raise SystemExit("Unexpected SIMD ABI layout helper, check compiler revision")
+    updates[dispatch] = source.replace(anchor, """    // Direct arguments and returns include repr(simd) tail padding.
+    // Cranelift requires a power-of-two lane count in register types.
+    let ty = scalar_to_clif_type(tcx, element);
+    let lanes = count.as_u32().next_power_of_two();
+    debug_assert_eq!(u64::from(lanes * ty.bytes()), layout.size.bytes());
+    ty.by(lanes).unwrap()""")
+    values = root / "src/value_and_place.rs"
+    source = values.read_text()
+    anchor = """BackendRepr::SimdVector { element, count } => {
+                        scalar_to_clif_type(fx.tcx, element).by(count.as_u32()).unwrap()
+                    }"""
+    if source.count(anchor) != 1:
+        raise SystemExit("Unexpected SIMD scalar load, check compiler revision")
+    updates[values] = source.replace(
+        anchor, "BackendRepr::SimdVector { .. } => crate::intrinsics::clif_vector_type(fx.tcx, layout),")
     for suffix, arch in (("", ""), ("_x86", "x86 "), ("_aarch64", "AArch64 ")):
         path = root / "src" / "intrinsics" / f"llvm{suffix}.rs"
         # Preserve the existing block terminator. rustc discards the result
@@ -1308,7 +1393,21 @@ fn main() {{
 '''
         reject(name, source, "error: SSE4.2 string comparison requires a constant control")
 
-        for test in ("simd", "vnni", "x86-bits", "neconvert", "x86-hardware"):
+        name = "llvm.x86.xabort"
+        source = f'''
+#![feature(link_llvm_intrinsics)]
+#![allow(internal_features)]
+unsafe extern "llvm-intrinsic" {{
+    #[link_name = "{name}"] fn abort(code: i8);
+}}
+fn main() {{
+    let code = if std::hint::black_box(true) {{ 3 }} else {{ 7 }};
+    unsafe {{ abort(code) }}
+}}
+'''
+        reject(name, source, "error: XABORT requires a constant control")
+
+        for test in ("simd", "vnni", "x86-bits", "neconvert", "x86-hardware", "simd-generic", "simd-extended"):
             binary = Path(folder) / test
             subprocess.run(
                 [*cmd, "--edition=2024", "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",

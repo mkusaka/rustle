@@ -60,4 +60,172 @@ replace("""                } else if ty == types::F32 || ty == types::F64 {
                         let size = u64::from(ty.bytes().max(8));
                         stack = stack.next_multiple_of(size) + size;
                     }""")
-source.write_text(text + "\n" + Path(__file__).with_suffix(".rs").read_text())
+text += "\n" + Path(__file__).with_suffix(".rs").read_text()
+
+# Wide SysV register adapters.
+replace("Signature { params, returns, call_conv }",
+        """if returns.iter().any(|param| param.value_type.is_vector() && param.value_type.bytes() > 16) && !adapted_register(&fn_abi.ret) {
+        tcx.dcx().fatal("unsupported wide SIMD aggregate return");
+    }
+    let returns = if adapted_register(&fn_abi.ret) { vec![] } else { returns };
+    Signature { params, returns, call_conv }""")
+replace("for (index, fix) in rustle_stack_fixes(fx.tcx, fx.fn_abi).0 {",
+        """if adapted_register(&fx.fn_abi.ret) {
+        let slot = incoming.remove(fixed_count - 1);
+        let ptr = fx.bcx.ins().load(types::I64, MemFlagsData::trusted(), slot, 0);
+        incoming.insert(0, ptr);
+    }
+    let first = usize::from(adapted_register(&fx.fn_abi.ret));
+    for (index, fix) in rustle_stack_fixes(fx.tcx, fx.fn_abi).0 {
+        let index = index + first;""")
+replace("RustleStackFix::Pad(_) => { incoming.remove(index); }",
+        """RustleStackFix::Pad(_) => { incoming.remove(index); }
+            RustleStackFix::WideStack(_) => {}
+            RustleStackFix::Wide => incoming[index] = codegen_bitcast(fx, types::I64, incoming[index]),""")
+replace("let stack_align = rustle_stack_args(fx, fn_abi, &mut call_args);",
+        """if adapted_register(&fn_abi.ret) {
+            let ptr = call_args.remove(0);
+            let slot = fx.create_stack_slot(8, 8);
+            slot.store(fx, ptr, MemFlagsData::trusted());
+            call_args.push(slot.get_addr(fx));
+        }
+        let (stack_align, wide) = rustle_stack_args(fx, fn_abi, &mut call_args);""")
+replace("fn_abi.c_variadic || stack_align > 16", "fn_abi.c_variadic || stack_align > 16 || wide.needed()")
+replace("&mut call_args, stack_align)", "&mut call_args, stack_align, &wide)")
+replace("stack_align: u64,\n    ) -> CallTarget {\n        if stack_align > 16",
+        "stack_align: u64,\n        wide: &WideAbi,\n    ) -> CallTarget {\n        if (stack_align > 16 || wide.needed())")
+replace("xmm, stack, stack_align);", "xmm, stack, stack_align, wide);")
+source.write_text(text + "\n" + Path(__file__).with_name("sysv-vector.rs").read_text())
+
+src = source.parent.parent
+source = src / "abi/pass_mode.rs"
+text = source.read_text()
+anchor = "        match self.mode {\n            PassMode::Ignore => smallvec![],"
+replace(anchor, """        if super::x87_register(self) {
+            return smallvec![AbiParam::special(types::I64, ArgumentPurpose::StructArgument(16))];
+        }
+""" + anchor)
+anchor = "        match self.mode {\n            PassMode::Ignore => (None, vec![]),"
+replace(anchor, """        if super::x87_register(self) {
+            return (None, vec![]);
+        }
+""" + anchor)
+anchor = "pub(super) fn to_casted_value<'tcx>("
+replace(anchor, """// A SysV register or stack word can extend past an odd-sized value.
+// Copy only the live source bytes and initialize the additional bytes
+// in the destination. The original backing storage need not be padded.
+fn rustle_padded_arg<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, arg: CValue<'tcx>, size: u64,
+) -> Pointer {
+    let layout = arg.layout();
+    let align = layout.align.bytes();
+    let slot = fx.create_stack_slot(
+        u32::try_from(size.next_multiple_of(align)).unwrap(), align as u32,
+    );
+    CPlace::for_ptr(slot, layout).write_cvalue(fx, arg);
+    let zero = fx.bcx.ins().iconst(types::I8, 0);
+    for offset in layout.size.bytes()..size {
+        slot.offset_i64(fx, offset as i64).store(fx, zero, MemFlagsData::trusted());
+    }
+    slot
+}
+
+""" + anchor)
+replace("""    let (ptr, meta) = arg.force_stack(fx);
+    assert!(meta.is_none());
+    cast_target_to_abi_params(cast)
+        .into_iter()""", """    let params = cast_target_to_abi_params(cast);
+    let size = params.iter().map(|(offset, param)| {
+        offset.bytes() + u64::from(param.value_type.bytes())
+    }).max().unwrap_or(0);
+    let ptr = if size > arg.layout().size.bytes() {
+        rustle_padded_arg(fx, arg, size)
+    } else {
+        let (ptr, meta) = arg.force_stack(fx);
+        assert!(meta.is_none());
+        ptr
+    };
+    params.into_iter()""")
+anchor = "    assert_assignable(fx, arg.layout().ty, arg_abi.layout.ty, 16);"
+replace(anchor, anchor + """
+    // CLIF's by-value stack copy reads a whole number of machine words.
+    // Packed aggregates can end partway through the final word. Allocate
+    // that word here instead of reading past the argument's storage.
+    if matches!(arg_abi.mode, PassMode::Indirect { mode: IndirectMode::OnStack, .. })
+        && fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+        && fx.pointer_type == types::I64
+        && arg_abi.layout.size.bytes() % 8 != 0
+    {
+        let size = arg_abi.layout.size.bytes().next_multiple_of(8);
+        let slot = rustle_padded_arg(fx, arg, size);
+        return smallvec![slot.get_addr(fx)];
+    }""")
+replace("PassMode::Direct(_) => smallvec![arg.load_scalar(fx)],",
+        """PassMode::Direct(_) | PassMode::Cast { .. } if super::adapted_register(arg_abi) => smallvec![arg.force_stack(fx).0.get_addr(fx)],
+        PassMode::Direct(_) => smallvec![arg.load_scalar(fx)],""")
+replace("    let block_params = arg_abi", """    if super::adapted_register(arg_abi) {
+        let ptr = Pointer::new(block_params_iter.next().unwrap());
+        return Some(ArgValue { value: CValue::by_ref(ptr, arg_abi.layout), is_underaligned_pointee: false });
+    }
+    let block_params = arg_abi""")
+source.write_text(text)
+
+source = src / "abi/returning.rs"
+text = source.read_text()
+replace("    let (ret_place, ret_param):", """    if super::adapted_register(&fx.fn_abi.ret) {
+        let ptr = Pointer::new(block_params_iter.next().unwrap());
+        return CPlace::for_ptr(ptr, fx.fn_abi.ret.layout);
+    }
+    let (ret_place, ret_param):""")
+replace("    let (ret_temp_place, return_ptr)", """    if super::adapted_register(ret_arg_abi) {
+        let temp = CPlace::new_stack_slot(fx, ret_arg_abi.layout);
+        let ptr = temp.to_ptr().get_addr(fx);
+        f(fx, Some(ptr));
+        let value = temp.to_cvalue(fx);
+        ret_place.write_cvalue(fx, value);
+        return;
+    }
+    let (ret_temp_place, return_ptr)""")
+replace("    match fx.fn_abi.ret.mode {", """    if super::adapted_register(&fx.fn_abi.ret) {
+        fx.bcx.ins().return_(&[]);
+        return;
+    }
+    match fx.fn_abi.ret.mode {""")
+source.write_text(text)
+
+source = src / "driver/mod.rs"
+text = source.read_text()
+replace("if is_naked {", "if is_naked || crate::abi::wide_body(tcx, instance).is_some() {")
+source.write_text(text)
+
+source = src / "base.rs"
+text = source.read_text()
+replace("let func_id = module.declare_function(&symbol_name, Linkage::Local, &sig).unwrap();",
+        """let body = crate::abi::wide_body(tcx, instance);
+    if body.is_some() && cgu_name == rustc_span::sym::dummy_cgu_name {
+        tcx.dcx().span_fatal(mir.span, "wide vector ABI requires AOT");
+    }
+    let name = body.as_deref().unwrap_or(&symbol_name);
+    let func_id = module.declare_function(name, Linkage::Local, &sig).unwrap();""")
+source.write_text(text)
+
+source = src / "driver/aot.rs"
+text = source.read_text()
+anchor = "                let codegened_function = crate::base::codegen_fn("
+replace(anchor, """                if let Some(body) = crate::abi::wide_body(tcx, instance) {
+                    let linkage = crate::linkage::get_clif_linkage(
+                        mono_item, item_data.linkage, item_data.visibility, tcx.is_compiler_builtins(LOCAL_CRATE)
+                    );
+                    module.global_asm.push_str(&crate::abi::wide_entry(tcx, instance, &body, linkage));
+                }
+""" + anchor)
+source.write_text(text)
+
+source = src / "common.rs"
+text = source.read_text()
+replace('Float::F16B => bug!("f16b is not supported by the Cranelift codegen backend"),',
+        """// f16b exposes raw bits and widens via its core implementation.
+            // Use the 16-bit SSE carrier without any numerical conversion.
+            Float::F16B if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 => types::F16,
+            Float::F16B => bug!("f16b is not supported by the Cranelift codegen backend"),""")
+source.write_text(text)

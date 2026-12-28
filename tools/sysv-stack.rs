@@ -5,27 +5,55 @@
 enum RustleStackFix {
     Pad(u32),
     MemoryI128,
+    Wide,
+    WideStack(u32),
 }
 
 fn rustle_stack_fixes<'tcx>(
     tcx: TyCtxt<'tcx>,
     abi: &FnAbi<'tcx, Ty<'tcx>>,
-) -> (Vec<(usize, RustleStackFix)>, u64) {
+) -> (Vec<(usize, RustleStackFix)>, u64, WideAbi) {
+    let mut plan = WideAbi::default();
     let mut alignment = 16;
     let mut fixes = Vec::new();
     if tcx.sess.target.arch != Arch::X86_64
         || tcx.sess.target.os != rustc_target::spec::Os::Linux
         || tcx.sess.target.pointer_width != 64
-        || !matches!(abi.conv, CanonAbi::C | CanonAbi::X86(X86Call::SysV64))
-        || !abi.args.iter().any(|arg| arg.layout.size.bytes() >= 16)
+        || !matches!(
+            abi.conv,
+            CanonAbi::Rust | CanonAbi::RustCold | CanonAbi::RustPreserveNone | CanonAbi::C | CanonAbi::X86(X86Call::SysV64)
+        )
     {
-        return (fixes, alignment);
+        if adapted_register(&abi.ret) || abi.args.iter().any(adapted_register) {
+            tcx.dcx()
+                .fatal("wide SIMD by-value ABI requires SysV AMD64");
+        }
+        return (fixes, alignment, plan);
+    }
+    if x87_register(&abi.ret) {
+        plan.result = 10;
+    } else if adapted_register(&abi.ret) {
+        plan.result = abi.ret.layout.size.bytes();
+    }
+    if plan.result == 0 && !abi.args.iter().any(|arg| arg.layout.size.bytes() >= 16) {
+        return (fixes, alignment, plan);
+    }
+    if plan.result != 0 || abi.args.iter().any(adapted_register) {
+        for arg in abi.args.iter().chain([&abi.ret]) {
+            if adapted_register(arg)
+                && !x87_register(arg)
+                && !matches!(arg.layout.size.bytes(), 32 | 64)
+            {
+                tcx.dcx()
+                    .fatal("unsupported SIMD argument width for SysV AMD64");
+            }
+        }
     }
     let mut gp = usize::from(matches!(abi.ret.mode, PassMode::Indirect { .. }));
     let mut index = gp;
     let mut fp = 0;
     let mut stack = 0u64;
-    for arg in abi.args.iter() {
+    for (position, arg) in abi.args.iter().enumerate() {
         for param in arg.get_abi_param(tcx) {
             let ty = param.value_type;
             if let ArgumentPurpose::StructArgument(size) = param.purpose {
@@ -37,16 +65,38 @@ fn rustle_stack_fixes<'tcx>(
                     stack = aligned;
                 }
                 stack += u64::from(size);
+            } else if ty.is_vector() && ty.bytes() > 16 {
+                if !adapted_register(arg) {
+                    tcx.dcx().fatal("unsupported wide SIMD aggregate");
+                }
+                let bytes = arg.layout.size.bytes();
+                // A variadic argument wider than 128 bits is always passed
+                // on the stack. Fixed arguments still consume vector regs.
+                let variadic = abi.c_variadic && position >= abi.fixed_count as usize;
+                if fp < 8 && !variadic {
+                    fixes.push((index, RustleStackFix::Wide));
+                    plan.registers.push((fp, bytes));
+                    fp += 1;
+                } else {
+                    alignment = alignment.max(bytes);
+                    let aligned = stack.next_multiple_of(bytes);
+                    if aligned != stack {
+                        fixes.push((index, RustleStackFix::Pad((aligned - stack) as u32)));
+                    }
+                    fixes.push((index, RustleStackFix::WideStack(bytes as u32)));
+                    stack = aligned + bytes;
+                }
             } else if ty == types::I128 {
                 if gp <= 4 {
                     gp += 2;
                 } else {
-                    if gp == 5 {
-                        if stack % 16 != 0 {
-                            fixes.push((index, RustleStackFix::Pad(8)));
-                        }
-                        fixes.push((index, RustleStackFix::MemoryI128));
+                    // Tail splits i128 into independent words, whereas
+                    // SystemV keeps both halves together and aligned. Make
+                    // this explicit even after all GPRs are occupied.
+                    if stack % 16 != 0 {
+                        fixes.push((index, RustleStackFix::Pad(8)));
                     }
+                    fixes.push((index, RustleStackFix::MemoryI128));
                     stack = stack.next_multiple_of(16) + 16;
                 }
             } else if ty.is_int() {
@@ -64,7 +114,8 @@ fn rustle_stack_fixes<'tcx>(
             index += 1;
         }
     }
-    (fixes, alignment)
+    plan.stack = stack;
+    (fixes, alignment, plan)
 }
 
 fn rustle_stack_signature<'tcx>(
@@ -76,8 +127,16 @@ fn rustle_stack_signature<'tcx>(
         let stack = |n| AbiParam::special(types::I64, ArgumentPurpose::StructArgument(n));
         match fix {
             RustleStackFix::Pad(n) => params.insert(index, stack(n)),
+            RustleStackFix::WideStack(n) => params[index] = stack(n),
+            RustleStackFix::Wide => params[index] = AbiParam::new(types::F64),
             RustleStackFix::MemoryI128 => params[index] = stack(16),
         }
+    }
+    if adapted_register(&abi.ret) {
+        params.push(AbiParam::special(
+            types::I64,
+            ArgumentPurpose::StructArgument(8),
+        ));
     }
 }
 
@@ -85,8 +144,8 @@ fn rustle_stack_args<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     abi: &FnAbi<'tcx, Ty<'tcx>>,
     args: &mut Vec<Value>,
-) -> u64 {
-    let (fixes, alignment) = rustle_stack_fixes(fx.tcx, abi);
+) -> (u64, WideAbi) {
+    let (fixes, alignment, plan) = rustle_stack_fixes(fx.tcx, abi);
     for (index, fix) in fixes.into_iter().rev() {
         match fix {
             RustleStackFix::Pad(n) => {
@@ -102,6 +161,8 @@ fn rustle_stack_args<'tcx>(
                 }
                 args.insert(index, addr);
             }
+            RustleStackFix::WideStack(_) => {}
+            RustleStackFix::Wide => args[index] = codegen_bitcast(fx, types::F64, args[index]),
             RustleStackFix::MemoryI128 => {
                 let slot = fx.create_stack_slot(16, 16);
                 slot.store(fx, args[index], MemFlagsData::trusted());
@@ -109,27 +170,67 @@ fn rustle_stack_args<'tcx>(
             }
         }
     }
-    alignment
+    (alignment, plan)
 }
 
 // Cranelift aligns the call frame to 16 bytes. For larger SysV stack
 // alignments, copy just the outgoing stack arguments to an aligned frame.
 // R10/R11/RAX are scratch. Keep all six integer and eight SSE arguments
 // intact and use RBP as the canonical frame base across a possible unwind.
-fn rustle_stack_transfer(name: &str, operand: &str, xmm: usize, stack: u64, align: u64) -> String {
-    if align <= 16 {
-        return format!("movl ${xmm}, %eax\njmp *{operand}");
+fn rustle_stack_transfer(
+    name: &str,
+    operand: &str,
+    xmm: usize,
+    stack: u64,
+    align: u64,
+    plan: &WideAbi,
+) -> String {
+    let args = plan.load_arguments();
+    if align <= 16 && plan.result == 0 {
+        return format!("{args}movl ${xmm}, %eax\njmp *{operand}");
     }
-    assert!(stack != 0 && stack % 8 == 0);
+    let outgoing = if plan.result == 0 { stack } else { stack - 8 };
+    let frame = rustle_frame(name, outgoing, align, outgoing);
+    let result = if plan.result == 0 {
+        String::new()
+    } else {
+        format!(
+            "movq {}(%rbp), %rax\n{}",
+            outgoing + 16,
+            wide_store(plan.result, 0, "(%rax)")
+        )
+    };
     format!(
         ".cfi_startproc
          movq {operand}, %r11
-         pushq %rbp
+         {frame}
+         {args}
+         movl ${xmm}, %eax
+         call *%r11
+         {result}
+         leave
+         .cfi_def_cfa %rsp, 8
+         .cfi_restore %rbp
+         ret
+         .cfi_endproc"
+    )
+}
+
+fn rustle_frame(name: &str, stack: u64, align: u64, size: u64) -> String {
+    assert!(stack % 8 == 0 && size >= stack);
+    let mut frame = String::from(
+        "pushq %rbp
          .cfi_def_cfa_offset 16
          .cfi_offset %rbp, -16
          movq %rsp, %rbp
-         .cfi_def_cfa_register %rbp
-         leaq -{stack}(%rsp), %r10
+         .cfi_def_cfa_register %rbp",
+    );
+    if size == 0 {
+        return frame;
+    }
+    frame += &format!(
+        "
+         leaq -{size}(%rsp), %r10
          andq ${minus_align}, %r10
          .L{name}_probe:
          leaq -4096(%rsp), %rax
@@ -140,20 +241,19 @@ fn rustle_stack_transfer(name: &str, operand: &str, xmm: usize, stack: u64, alig
          jmp .L{name}_probe
          .L{name}_aligned:
          movq %r10, %rsp
-         movb $0, (%rsp)
+         movb $0, (%rsp)",
+        minus_align = -(align as i64)
+    );
+    if stack != 0 {
+        frame += &format!(
+            "
          movq ${stack}, %r10
          .L{name}_copy:
          subq $8, %r10
          movq 16(%rbp,%r10), %rax
          movq %rax, (%rsp,%r10)
-         jnz .L{name}_copy
-         movl ${xmm}, %eax
-         call *%r11
-         leave
-         .cfi_def_cfa %rsp, 8
-         .cfi_restore %rbp
-         ret
-         .cfi_endproc",
-        minus_align = -(align as i64)
-    )
+         jnz .L{name}_copy"
+        );
+    }
+    frame
 }

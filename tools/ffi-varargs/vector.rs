@@ -13,6 +13,7 @@ struct CacheLine {
 unsafe extern "C" {
     fn c_vector(v: __m128i, x: CacheLine, ...) -> Triple;
     fn call_vector() -> Triple;
+    fn check_named() -> i32;
 }
 
 #[unsafe(no_mangle)]
@@ -33,10 +34,68 @@ pub fn check() {
     let extra = CacheLine { lo: 7, hi: 9 };
     let indirect: unsafe extern "C" fn(__m128i, CacheLine, ...) -> Triple = c_vector;
     unsafe {
+        assert_eq!(check_named(), 1);
         assert_eq!(call_vector(), Triple { a: 6, b: 17, c: 15 });
         assert_eq!(
             std::hint::black_box(indirect)(v, line, 7_i64, 8.0_f64, extra),
             Triple { a: 6, b: 17, c: 24 }
         );
     }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_short(
+    v: std::simd::f32x2,
+    start: f64,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+    g: u64,
+    mut args: ...
+) -> i32 {
+    let mut ok = v.to_array() == [1., 2.] && start == 3.;
+    ok &= [a, b, c, d, e, f, g] == [1, 2, 3, 4, 5, 6, 7];
+    unsafe {
+        ok &= args.next_arg::<f64>() == 4.;
+        ok &= args.next_arg::<u64>() == 8;
+        for n in 5..=10 {
+            ok &= args.next_arg::<f64>() == f64::from(n);
+        }
+    }
+    i32::from(ok)
+}
+
+// Both register banks are exhausted before the ellipsis. The first
+// optional double leaves a padding word before the 128-bit argument.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_spilled(
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+    g: u64,
+    p: f64,
+    q: f64,
+    r: f64,
+    s: f64,
+    t: f64,
+    u: f64,
+    v: f64,
+    w: f64,
+    x: f64,
+    mut args: ...
+) -> i32 {
+    let mut ok = [a, b, c, d, e, f, g] == [1, 2, 3, 4, 5, 6, 7];
+    ok &= [p, q, r, s, t, u, v, w, x] == [1., 2., 3., 4., 5., 6., 7., 8., 9.];
+    unsafe {
+        ok &= args.next_arg::<f64>() == 10.;
+        ok &= args.next_arg::<u128>() == (11 << 96) + 11;
+        ok &= args.next_arg::<u64>() == 12;
+    }
+    i32::from(ok)
 }

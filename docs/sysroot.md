@@ -75,11 +75,45 @@ in the repository from a shell with the pinned rustup nightly and rust-src.
 ```sh
 python3 tools/test-rust-library.py --suite coretests
 python3 tools/test-rust-library.py --suite alloctests
+python3 tools/test-rust-library.py --suite stdtests
 ```
 
 The runner copies the upstream test packages unchanged, resolves the three
 vendored dependencies offline and compares test names and outcomes with
 stock rustc. The control enables optimization for the maximal unit-slice
 tests. The Rustle side uses the development profile and checks the loader
-trace as well as the code generation observations. The runner targets the main
-`coretests` and `alloctests` integration tests. Other rustc suites are outside this check.
+trace as well as the code generation observations. By default the runner checks
+the main `coretests` and `alloctests` integration targets.
+
+The optional `stdtests` suite copies `std/tests` into a standalone package
+with the pinned manifest's test targets and random-number dependencies.
+Both compilers enable the missing `sync_poison_mod` gate for test crates
+through `-Zcrate-attr`. The comparison also requires the separate pipe
+subprocess test to complete. This suite covers integration tests only.
+It excludes unit tests embedded in `std/src`.
+
+The sort tests in `alloctests` normally reseed every ten seconds. The
+comparison sets `OVERRIDE_SEED=20261113` on both sides by default. Supply
+another unsigned 64-bit value to exercise a different sequence. On failure,
+CI reports error categories and failed test identifiers matched against the
+reference run. Compiler output and panic messages stay out of the audit log.
+
+### Recorded results on x86-64 GNU/Linux
+
+These development runs used the pinned 2026-11-13 nightly as the control.
+The `coretests` run used the [portable CI host](https://github.com/mkusaka/rustle/actions/runs/52357476446).
+The remaining runs used a local Cranelift-only host with a paired Cranelift
+sysroot, after the anonymous constant pooling fix. Test names and outcomes
+matched for each target. The counts include dependencies in the compiler
+trace, and exclude the LLVM control from the loader audit.
+
+| Target | Passed | Ignored | Quick functions | Cranelift items | LLVM items |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| coretests | 3,043 | 2 | 24 | 46,044 | 0 |
+| alloctests | 1,502 | 0 | 10 | 30,982 | 0 |
+| std integration tests | 483 | 1 | 7 | 17,326 | 0 |
+
+The separate pipe harness also completed on both compilers. The 29 loader
+logs for `alloctests` and 193 for `stdtests` showed no LLVM or Clang library
+initialization. The suites were run at different development revisions.
+Repeat the commands above when changing the backend or the sysroot.

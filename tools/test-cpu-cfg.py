@@ -68,9 +68,14 @@ def check(compiler, backend):
         if actual != expected:
             raise SystemExit(f"Unexpected cfg for {cpu} {extra}: missing {sorted(expected - actual)}, "
                              f"extra {sorted(actual - expected)}")
-    for cpu in ("haswell", "znver3"):
-        if not V3 <= cfg(cpu):
-            raise SystemExit(f"Missing x86-64-v3 features for {cpu}")
+    presets = Path(__file__).with_name("cpu-presets.txt").read_text().splitlines()
+    for line in presets:
+        aliases, features = line.split(": ")
+        for cpu in aliases.split():
+            if cpu in {"haswell", "znver3", "znver5", "sapphirerapids", "skylake_avx512"}:
+                expected = set(features.split())
+                if cfg(cpu) != expected:
+                    raise SystemExit(f"Unexpected target features for {cpu}")
 
     with tempfile.TemporaryDirectory() as folder:
         binary = Path(folder) / "detect"

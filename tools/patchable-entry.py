@@ -1,0 +1,116 @@
+"""Emit ELF entry pads on GNU/Linux x86-64, after stack-sizes.py."""
+from pathlib import Path
+import sys
+
+src = Path(sys.argv[1]) / "src"
+
+
+def replace(file, anchor, new):
+    path = src / file
+    text = path.read_text()
+    if text.count(anchor) != 1:
+        raise SystemExit(f"Unexpected patchable entry anchor in {file}: {anchor}")
+    path.write_text(text.replace(anchor, new))
+
+
+driver = "driver/aot.rs"
+module = "unwind_module.rs"
+replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-pfe-v1)")
+anchor = "    let target_tuple = crate::target_tuple(sess);"
+replace("lib.rs", anchor, anchor + """
+    if sess.opts.unstable_opts.patchable_function_entry != Default::default()
+        && (jit || !rustle_can_pad(sess))
+    {
+        sess.dcx().fatal("patchable function entries require x86-64 GNU/Linux AOT code generation");
+    }
+""")
+with (src / "lib.rs").open("a") as lib:
+    lib.write("""
+fn rustle_can_pad(sess: &rustc_session::Session) -> bool {
+    sess.target.arch == rustc_target::spec::Arch::X86_64
+        && sess.target.os == rustc_target::spec::Os::Linux
+        && sess.target.env == rustc_target::spec::Env::Gnu
+        && sess.target.pointer_width == 64
+}
+""")
+
+anchor = "    if tcx.codegen_instance_attrs(instance.def).flags.contains(CodegenFnAttrFlags::NAKED) {"
+replace("driver/jit.rs", anchor, """    if tcx.codegen_instance_attrs(instance.def).patchable_function_entry.is_some() {
+        tcx.dcx().span_fatal(tcx.def_span(instance.def_id()),
+                             "patchable function entries require ahead-of-time code generation");
+    }
+""" + anchor)
+
+with (src / module).open("a") as out:
+    out.write("\n" + Path(__file__).with_suffix(".rs").read_text())
+anchor = "    gnu_retain: bool,"
+replace(module, anchor, anchor + """
+    pub(crate) entry_pads: rustc_data_structures::fx::FxHashMap<FuncId, EntryPad>,""")
+replace(module, "gnu_retain: false,", "gnu_retain: false, entry_pads: Default::default(),")
+replace("base.rs", "    func_id: FuncId,", "    pub(crate) func_id: FuncId,")
+replace(driver, "                let flags = tcx.codegen_instance_attrs(instance.def).flags;",
+        """                let attrs = tcx.codegen_instance_attrs(instance.def);
+                let flags = attrs.flags;""")
+
+# Wide vectors and x87 returns have a public assembly entry in front of a
+# private CLIF body. Publish a single record for the address callers use.
+anchor = "                if let Some(body) = crate::abi::wide_body(tcx, instance) {"
+replace(driver, anchor, """                let mut entry_pad = crate::unwind_module::EntryPad::new(
+                    &tcx.sess.opts.unstable_opts.patchable_function_entry,
+                    attrs.patchable_function_entry,
+                );
+                if entry_pad.is_some() && !crate::rustle_can_pad(tcx.sess) {
+                    tcx.dcx().fatal("patchable entries require x86-64 GNU/Linux code generation");
+                }
+""" + anchor)
+replace(driver, "crate::abi::wide_entry(tcx, instance, &body, linkage)",
+        "crate::abi::wide_entry(tcx, instance, &body, linkage, entry_pad.take())")
+anchor = "                module.codegened_functions.push(codegened_function);"
+replace(driver, anchor, """                if let Some(pad) = entry_pad {
+                    module.module.entry_pads.insert(codegened_function.func_id, pad);
+                }
+""" + anchor)
+anchor = "    body: &str,\n    linkage: Linkage,"
+replace("abi/mod.rs", anchor, anchor + "\n    entry_pad: Option<crate::unwind_module::EntryPad>,")
+anchor = "    let frame = rustle_frame(body, plan.stack, align.max(64), offset);"
+replace("abi/mod.rs", anchor, anchor + """
+    let (prefix, entry) = entry_pad.map(|pad| pad.assembly(body)).unwrap_or_default();""")
+replace("abi/mod.rs", r"{name}:\n.att_syntax prefix\n.cfi_startproc\n{frame}\n{setup}",
+        r"{prefix}{name}:\n.att_syntax prefix\n.cfi_startproc\n{entry}{frame}\n{setup}")
+
+anchor = "        self.module.define_function_with_control_plane(func, ctx, ctrl_plane)?;"
+replace(module, anchor, """        if let Some(pad) = self.entry_pads.get_mut(&func) {
+            pad.define(&mut self.module, func, ctx, ctrl_plane)?;
+        } else {
+    """ + anchor + """
+        }""")
+anchor = "        self.unwind_context.emit(&mut product);"
+replace(module, anchor, """        for (&id, pad) in &self.entry_pads {
+            let symbol = product.function_symbol(id);
+            let f = product.object.symbol_mut(symbol);
+            f.value += u64::from(pad.body);
+            f.size -= u64::from(pad.body);
+        }
+""" + anchor)
+# Resolve unwind and source information against the unpadded CLIF body.
+replace(module, "pub(crate) fn finish(self) -> ObjectProduct {",
+        "pub(crate) fn finish(self) -> (ObjectProduct, rustc_data_structures::fx::FxHashMap<FuncId, EntryPad>) {")
+replace(module, "        product\n    }", "        (product, self.entry_pads)\n    }")
+replace(driver, "    let mut product = module.finish();", """    let (mut product, entry_pads) = module.finish();
+    let stack_sizes = stack_sizes || !entry_pads.is_empty();""")
+anchor = "        debug.emit(&mut product);\n    }"
+replace(driver, anchor, anchor + """
+    for (id, pad) in entry_pads {
+        pad.publish(&mut product, id);
+    }
+""")
+# Patch records need SHF_WRITE and SHF_ALLOC in addition to SHF_LINK_ORDER.
+replace(driver, '        if section.name_bytes()? != b".stack_sizes" {', '''
+        let patch = matches!(section.flags(), object::SectionFlags::Elf { sh_flags, .. }
+                             if sh_flags.contains(elf::SHF_LINK_ORDER));
+        if !patch && section.name_bytes()? != b".stack_sizes" {''')
+replace(driver, "links.push((offset, u32::try_from(target.0)?));",
+        "links.push((offset, u32::try_from(target.0)?, patch));")
+replace(driver, "for (offset, target) in links {", "for (offset, target, patch) in links {")
+replace(driver, "        bytes[flags..flags + 8].copy_from_slice(&0x80u64.to_le_bytes());",
+        "        if !patch { bytes[flags..flags + 8].copy_from_slice(&0x80u64.to_le_bytes()); }")

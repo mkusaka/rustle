@@ -25,3 +25,19 @@ with tempfile.TemporaryDirectory() as tmp:
             "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=driver.o",
             "-Cpanic=unwind", f"-Copt-level={level}", source / "main.rs", "-o", binary)
         run(binary, timeout=30)
+
+    # Type-check and link both widths even on CI workers without AVX-512.
+    flags = [line.split() for line in Path("/proc/cpuinfo").read_text().splitlines()
+             if line.startswith("flags")]
+    for feature, width in (("avx2", 32), ("avx512f", 64)):
+        for case in ("wide", "wide-varargs"):
+            run("gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", f"-m{feature}",
+                f"-DWIDTH={width}", "-c", source / f"{case}.c", "-o", "wide.o")
+            for level in ("0", "3"):
+                binary = Path(tmp) / f"{case}-{feature}"
+                run(rustc, f"-Zcodegen-backend={backend}", "--edition=2024", "-Clinker=gcc",
+                    "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=wide.o",
+                    f"-Ctarget-feature=+{feature}", f"-Copt-level={level}",
+                    source / f"{case}.rs", "-o", binary)
+                if flags and all(feature in cpu for cpu in flags):
+                    run(binary, timeout=30)

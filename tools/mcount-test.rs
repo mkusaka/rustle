@@ -1,0 +1,38 @@
+//! Ensure profiling preserves the arguments in both SysV register banks.
+#![feature(instrument_fn)]
+
+use std::hint::black_box;
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn profiled(x: u64, y: f64) -> u64 {
+    black_box(x).wrapping_add(y as u64)
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+#[instrument_fn = "on"]
+pub extern "C" fn opted_in(x: u64) -> u64 {
+    black_box(x).wrapping_add(1)
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+#[instrument_fn = "off"]
+pub extern "C" fn opted_out(x: u64) -> u64 {
+    black_box(x).wrapping_add(2)
+}
+
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+pub extern "C" fn untouched(x: u64) -> u64 {
+    core::arch::naked_asm!("lea rax, [rdi + 3]", "ret")
+}
+
+fn main() {
+    let mut sum = 0;
+    for n in 0..37 {
+        sum += untouched(opted_out(opted_in(profiled(n, black_box(3.0)))));
+    }
+    assert_eq!(sum, 999);
+}

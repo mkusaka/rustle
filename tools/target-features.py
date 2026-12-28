@@ -35,4 +35,12 @@ replace("    match isa_builder.finish(flags) {", """
         }
     }
     match isa_builder.finish(flags) {""")
-source.write_text(text + "\n" + Path(__file__).with_suffix(".rs").read_text())
+# A preset unavailable to the CLIF selector can still describe the
+# supported cfg and mapped ISA flags. Keep rejecting unknown names.
+replace("            if builder.enable(value).is_err() {", """
+            if builder.enable(value).is_err()
+                && !(sess.target.arch == Arch::X86_64 && sess.target.os == Os::Linux
+                     && rustle_cpu_preset(value).is_some()) {""")
+source.with_name("cpu-presets.txt").write_bytes(Path(__file__).with_name("cpu-presets.txt").read_bytes())
+source.write_text(text + "\n" + Path(__file__).with_suffix(".rs").read_text()
+                  + "\n" + Path(__file__).with_name("native-features.rs").read_text())

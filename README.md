@@ -12,13 +12,31 @@ cargo rustle test --manifest-path examples/features/Cargo.toml
 printf 'Hello' | cargo rustle run --manifest-path examples/hosted/Cargo.toml -- 32
 ```
 
-Keep that shell open to run the same subcommands in other Cargo projects. See [engine selection](docs/cranelift-cli.md) for a faster setup using the stock nightly, which still loads libLLVM. To audit a freshly built host and plugin, run the following **before** activation in a rustup shell. Fetching the locked packages is separate from the offline tests.
+Keep that shell open to run the same subcommands in other Cargo projects.
+Alternatively, register an explicit rustup selector after the portable build.
+
+```bash
+tools/link-toolchain.sh
+printf 'Hello' | cargo +rustle run --manifest-path examples/hosted/Cargo.toml -- 32
+cargo +rustle test --manifest-path examples/features/Cargo.toml
+```
+
+See [toolchain selection](docs/host.md#select-rustle-with-rustup) for custom
+directories and removal.
+
+See [engine selection](docs/cranelift-cli.md) for a faster setup using the stock nightly, which still loads libLLVM. To audit a freshly built host and plugin, run the following **before** activation in a rustup shell. Fetching the locked packages is separate from the offline tests.
 
 ```bash
 python3 tools/verify-cranelift.py --portable target/portable --fetch --compare
 ```
 
 The optional `--compare` flag also runs a separate LLVM control outside the audit and compares test names and outcomes. The audit checks test counts, input files, compiler trace records and glibc loader events across Cargo's process tree. It fails if it observes libLLVM or libclang in a portable run. It cannot detect arbitrary statically linked code. The [feature example](examples/features) covers a build script, a procedural macro, rustdoc, libtest, panic recovery, SIMD, assembly, threads, async and C calls.
+
+The portable CLI also supports `check --all-targets`, `bench`, `doc`,
+`rustdoc`, `rustc` and `nextest run`. See the [Cargo commands](docs/cranelift-cli.md)
+for supported options. The [standard library comparison](docs/sysroot.md)
+checks the pinned upstream test targets against stock rustc. Each run
+uses the selected compiler for the entire Cargo project, including host tools.
 
 ## Build and run
 
@@ -169,6 +187,27 @@ The direct adapter reserves 64 KiB of code, 16 KiB of data, 128 pointers and 128
 ## Validation and profiling
 
 See [benchmark results](BENCHMARKS.md) for measured latency, reuse and limitations.
+
+The patched Cranelift host on x86-64 GNU/Linux supports the following nightly
+options. Rebuild the compiler and its matching Rustle plugin together.
+The Cargo wrapper checks the backend version before enabling each option.
+
+- `-Zinstrument-mcount=yes` inserts gprof calls in MIR functions. The
+  `instrument_fn` opt-out is honored. Naked functions and assembly have
+  no MIR entry hook. Fentry modes remain unsupported.
+- `-Zemit-stack-sizes` emits ELF stack records with link-order associations.
+  The records describe fixed machine frames, including the saved frame
+  pointer. The linker can discard unused functions with their records.
+- `-Zstack-protector=strong` guards functions with explicit stack slots.
+  `all` also covers register-only returning MIR functions. Both modes
+  check the guard before ordinary and tail returns. Already compiled
+  dependencies keep their original protection settings. A whole-program
+  protection claim requires rebuilding the dependencies and sysroot too.
+
+The backend checks unsupported instrumentation even for direct compiler
+invocations. Cargo also rejects an explicit request for LLVM bitcode.
+The backend cannot distinguish that flag from rustc's implicit default
+once argument parsing is complete.
 
 Build the debug plugin for tests and install cargo-nextest (CI uses 0.9.154). Keep the release CLI and bootstrapped tools from above.
 

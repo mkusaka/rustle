@@ -79,3 +79,33 @@ fn rustle_merge_asm(
 }
 '''
 source.write_text(text)
+
+replace('tcx.sess.opts.output_types.contains_key(&OutputType::Object),',
+        '''(tcx.sess.opts.output_types.contains_key(&OutputType::Object)
+                || tcx.sess.opts.output_types.contains_key(&OutputType::Assembly)),''')
+replace('        compiled\n    }\n\n    fn serialize_module', '''        if config.emit_asm && merge_asm {
+            let output = cgcx.output_filenames.temp_path_for_cgu(OutputType::Assembly, &compiled.name);
+            rustle_emit_asm(compiled.object.as_ref().unwrap(), &output)
+                .unwrap_or_else(|err| dcx.handle().fatal(format!("writing GNU assembly: {err}")));
+            compiled.assembly = Some(output);
+        }
+        compiled
+    }
+
+    fn serialize_module''')
+source.write_text(text + "\n" + Path(__file__).with_name("emit-asm.rs").read_text())
+
+# In daemon mode rustc's linker is the Rustle executable. It cannot be
+# transformed into an assembler path by replacing "gcc" or "ld".
+source = source.parent.parent / "global_asm.rs"
+text = source.read_text()
+replace('assembler: crate::toolchain::get_toolchain_binary(sess, "as"),',
+        '''assembler: if sess.target.arch == rustc_target::spec::Arch::X86_64
+                && sess.target.os == rustc_target::spec::Os::Linux
+                && std::env::var("RUSTLE_MIXED_LINK").as_deref() == Ok("1")
+            {
+                PathBuf::from("as")
+            } else {
+                crate::toolchain::get_toolchain_binary(sess, "as")
+            },''')
+source.write_text(text)

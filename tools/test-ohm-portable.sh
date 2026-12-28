@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Use the installed Ohm distribution in a private rustup home.
+set -euo pipefail
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
+host=$(realpath -e "${1:-$repo/target/host}")
+product=$(realpath -e "${2:-$repo/target/portable}")
+ohm_cargo=$(rustup which --toolchain ohm cargo)
+ohm=$(realpath -e "$(dirname "$ohm_cargo")/..")
+tmp=$(mktemp -d)
+bundle=
+cleanup() {
+    if [[ $bundle == "$repo"/target/toolchains/rustle.* && -L $bundle/repo ]]; then
+        rm -rf -- "$bundle"
+    fi
+    rm -rf -- "$tmp"
+}
+trap cleanup EXIT
+export RUSTUP_HOME="$tmp/home" CARGO_HOME="$tmp/cargo" CARGO_TARGET_DIR="$tmp/target"
+export CARGO_BUILD_BUILD_DIR="$tmp/target" CARGO_NET_OFFLINE=true
+export CARGO_PROFILE_DEV_DEBUG=0 RUSTLE_TRACE=1
+unset RUSTUP_TOOLCHAIN RUSTUP_TOOLCHAIN_SOURCE CARGO RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+mkdir -p "$tmp/logs" "$RUSTUP_HOME" "$CARGO_HOME"
+cd "$tmp"
+rustup toolchain link ohm "$ohm"
+"$repo/tools/link-toolchain.sh" "$host" "$product"
+bundle=$(realpath -e "$RUSTUP_HOME/toolchains/rustle")
+source "$repo/tools/activate-ohm.sh" rustle
+run_ohm() {
+    LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" cargo +ohm rustle "$@"
+}
+printf 'Hello\n' | run_ohm run --offline --locked \
+    --manifest-path "$repo/examples/hosted/Cargo.toml" -- 32 >stdout 2>run.log
+grep -Fxq 'hELLO' stdout
+for example in hosted features; do
+    run_ohm test --offline --locked --manifest-path "$repo/examples/$example/Cargo.toml" \
+        >"$example.stdout" 2>"$example.log"
+    grep -Fq '1 passed; 0 failed' "$example.stdout"
+    grep -Fq 'rustle-clif: rustdoc' "$example.log"
+done
+grep -Fq 'rustle-clif: host' features.log
+grep -Fq 'tests::host_tools_and_assembly ... ok' features.stdout
+logs=(run.log hosted.log features.log)
+if command -v cargo-nextest >/dev/null; then
+    # Nextest invokes a separate Cargo metadata command before compilation.
+    # Exercise this path without passing any Ohm overrides from the shell.
+    unset CARGO_UNSTABLE_OHM_DEFAULTS
+    run_ohm nextest run --offline --locked --lib --manifest-path "$repo/examples/hosted/Cargo.toml" \
+        >nextest.stdout 2>nextest.log
+    grep -Fq '2 passed' nextest.log
+    logs+=(nextest.log)
+fi
+# Keep source edits, logs and Cargo products outside one another's trees.
+mkdir -p watch/src
+cp "$repo/examples/hosted"/{Cargo.toml,Cargo.lock} watch/
+cp "$repo/examples/hosted/src/lib.rs" watch/src/
+LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" python3 - <<'PYTHON'
+import os
+from pathlib import Path
+import signal
+import subprocess
+import time
+
+source = Path("watch/src/main.rs")
+source.write_text('fn main() { println!("observed 42"); }')
+with Path("watch.log").open("w") as log:
+    watcher = subprocess.Popen(
+        ["cargo", "+ohm", "rustle", "watch", "--run", "--offline", "--locked"],
+        cwd="watch", stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+    )
+
+    def expect(marker):
+        deadline = time.monotonic() + 180
+        while watcher.poll() is None and time.monotonic() < deadline:
+            if marker in Path("watch.log").read_text(errors="replace").splitlines():
+                return
+            time.sleep(0.1)
+        raise SystemExit(f"Ohm watch did not print {marker!r}")
+
+    try:
+        expect("observed 42")
+        source.write_text('fn main() { println!("observed 43"); }')
+        expect("observed 43")
+    finally:
+        if watcher.poll() is None:
+            os.killpg(watcher.pid, signal.SIGTERM)
+        watcher.wait(timeout=15)
+PYTHON
+logs+=(watch.log)
+for log in "${logs[@]}"; do
+    grep -Fq '"backend":"cranelift"' "$log"
+    grep -Fq '"llvm":false' "$log"
+    grep -Fq '"llvm_items":0' "$log"
+done
+grep -h 'calling init:' logs/loader.* >loaded
+grep -q '/librustc_codegen_cranelift' loaded
+if grep -Eq '/(libLLVM|libclang|librustc_codegen_llvm|liblld)' loaded; then
+    echo 'Unexpected LLVM dependency via Ohm' >&2
+    exit 1
+fi
+echo 'Ohm Cargo, Rustle code generation, tests and loader checks passed.'

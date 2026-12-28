@@ -1,0 +1,65 @@
+{
+  "source": "https://github.com/mkusaka/rustle/actions/runs/52360596683",
+  "host_build": {
+    "CARGO_PROFILE_DEV_OPT_LEVEL": 2
+  },
+  "benchmark": "python3 tools/bench-hosted-edits.py --portable target/portable --fetch -n 10",
+  "results": [
+    {
+      "package": "std-32",
+      "mode": "llvm",
+      "samples": 10,
+      "median_ms": 66.16,
+      "p95_ms": 75.51,
+      "quick_per_edit": 0
+    },
+    {
+      "package": "std-32",
+      "mode": "cranelift",
+      "samples": 10,
+      "median_ms": 151.7,
+      "p95_ms": 155.42,
+      "quick_per_edit": 32
+    },
+    {
+      "package": "std-32",
+      "mode": "cranelift-daemon",
+      "samples": 10,
+      "median_ms": 80.18,
+      "p95_ms": 85.05,
+      "quick_per_edit": 32,
+      "hit": 10,
+      "changed": 10,
+      "sent": 10,
+      "reused": 310
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "llvm",
+      "samples": 10,
+      "median_ms": 110.84,
+      "p95_ms": 112.47,
+      "quick_per_edit": 0
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "cranelift",
+      "samples": 10,
+      "median_ms": 268.98,
+      "p95_ms": 273.75,
+      "quick_per_edit": 2
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "cranelift-daemon",
+      "samples": 10,
+      "median_ms": 132.68,
+      "p95_ms": 134.24,
+      "quick_per_edit": 2,
+      "hit": 10,
+      "changed": 10,
+      "sent": 1,
+      "reused": 19
+    }
+  ]
+}

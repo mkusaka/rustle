@@ -28,20 +28,41 @@ with tempfile.TemporaryDirectory() as directory:
     binary = Path(directory) / "varargs"
     for source in ("test-varargs.rs", "test-va-list.rs", "test-asm-labels.rs",
                    "test-asm-masks.rs", "test-asm-pressure.rs", "test-asm-rbx.rs",
-                   "test-asm-wide.rs", "test-asm-unwind.rs", "test-tail-calls.rs"):
+                   "test-asm-wide.rs", "test-asm-unwind.rs", "test-tail-calls.rs",
+                   "test-const-pool.rs", "waker-clones.rs"):
         for level in ("0", "3"):
             rustc("--edition=2024", "-Clinker=gcc", "-Clinker-features=-lld",
                   "-Clink-arg=-fuse-ld=bfd", "-Copt-level=" + level,
                   tools / source, "-o", binary)
             subprocess.run([binary], env=env, check=True, timeout=30)
+            if source == "test-const-pool.rs":
+                symbols = subprocess.check_output(["nm", "--defined-only", binary],
+                                                  text=True, env=env)
+                names = {line.split()[-1] for line in symbols.splitlines() if line.strip()}
+                expected = {"KEPT_ZERO", "KEPT_OTHER_ZERO", "KEPT_VALUE"}
+                if missing := expected - names:
+                    raise SystemExit(f"Linker discarded retained statics: {sorted(missing)}")
+
+    for level in ("0", "3"):
+        source = tools / "test-preserve-none.rs"
+        library = Path(directory) / "libprovider.rlib"
+        rustc("--edition=2024", "--crate-type=rlib", "--crate-name=provider", "--cfg=provider",
+              "-Copt-level=" + level, source, "-o", library)
+        rustc("--edition=2024", "--extern", f"provider={library}", "-Clinker=gcc",
+              "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "-Copt-level=" + level,
+              source, "-o", binary)
+        subprocess.run([binary], env=env, check=True, timeout=30)
 
     # Compile both paths on every runner. Execute the feature-specific
     # binary only if the host advertises CX16 independently of rustc cfg.
     flags = [line.split() for line in Path("/proc/cpuinfo").read_text().splitlines()
              if line.startswith("flags")]
     cx16 = bool(flags) and all("cx16" in cpu for cpu in flags)
-    for source in ("test-cmpxchg.rs", "test-atomic128.rs"):
-        native = source == "test-atomic128.rs"
+    for source, native in (
+        ("test-cmpxchg.rs", False),
+        ("test-atomic128.rs", False),
+        ("test-atomic128.rs", True),
+    ):
         for level in ("0", "3"):
             rustc("--edition=2024", "-Clinker=gcc", "-Clinker-features=-lld",
                   "-Clink-arg=-fuse-ld=bfd", "-Copt-level=" + level,
@@ -50,5 +71,7 @@ with tempfile.TemporaryDirectory() as directory:
             if not native or cx16:
                 subprocess.run([binary], env=env, check=True, timeout=30)
 
-for script in ("ffi-varargs/test.py", "test-emit-obj.py", "test-cpu-cfg.py"):
+for script in ("ffi-varargs/test.py", "test-emit-obj.py", "test-cpu-cfg.py", "test-movrs.py",
+               "test-volatile.py", "test-intrinsic-fallback.py", "test-codegen-options.py",
+               "mcount-test.py", "test-stack-sizes.py", "stack-protector-test.py"):
     subprocess.run([sys.executable, tools / script, compiler, backend], env=env, check=True)

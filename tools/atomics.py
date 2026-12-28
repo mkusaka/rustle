@@ -17,6 +17,20 @@ text = text.replace(cas, """            let old = if fx.bcx.func.dfg.value_type(
             } else {
                 fx.bcx.ins().atomic_cas(MemFlagsData::trusted(), ptr, test_old, new)
             };""")
+load = "        sym::atomic_load => {"
+if text.count(load) != 1:
+    raise SystemExit("Unexpected Cranelift atomic load lowering")
+text = text.replace(load, """        sym::atomic_load | sym::atomic_store
+        | sym::atomic_xchg | sym::atomic_xadd | sym::atomic_xsub
+        | sym::atomic_and | sym::atomic_or | sym::atomic_xor | sym::atomic_nand
+        | sym::atomic_min | sym::atomic_max | sym::atomic_umin | sym::atomic_umax
+            if matches!(generic_args.type_at(0).kind(), ty::Uint(UintTy::U128) | ty::Int(IntTy::I128))
+                && rustle_x64(fx) && !rustle_has_cx16(fx)
+                && fx.tcx.asm_target_features(fx.instance.def_id()).contains(&Symbol::intern("cmpxchg16b")) =>
+        {
+            rustle_local_atomic128(fx, intrinsic, args, ret);
+        }
+""" + load)
 # CLIF has no x64 i128 RMW lowering without CX16. Catch all eleven
 # operations before instruction selection, including signed and unsigned min/max.
 rmw = "        sym::atomic_xchg => {"

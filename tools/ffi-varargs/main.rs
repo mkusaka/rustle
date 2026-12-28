@@ -1,4 +1,14 @@
-#![feature(asm_unwind, simd_ffi)]
+#![feature(
+    asm_unwind,
+    c_variadic_int128,
+    simd_ffi,
+    portable_simd,
+    f16,
+    f16b,
+    f128,
+    x87_f80
+)]
+mod extended;
 mod nested;
 mod stack;
 mod vector;
@@ -17,6 +27,8 @@ struct Triple {
 unsafe extern "C" {
     fn c_large(t: Triple, a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, ...) -> Triple;
     fn call_rust() -> Triple;
+    fn collect_vectors(args: VaList<'_>) -> i64;
+    fn call_forward_vectors() -> i64;
     fn forward_list(first: i32, ...) -> i64;
 }
 unsafe extern "C-unwind" {
@@ -50,6 +62,11 @@ unsafe extern "C" fn rust_consume(mut ap: VaList<'_>) -> i64 {
         sum -= i * unsafe { ap.next_arg::<f64>() as i64 };
     }
     sum
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_forward_vectors(_tag: i32, args: ...) -> i64 {
+    unsafe { collect_vectors(args) }
 }
 
 static DROPS: AtomicUsize = AtomicUsize::new(0);
@@ -130,6 +147,8 @@ fn main() {
     nested::check();
     stack::check();
     vector::check();
+    extended::check();
+    assert_eq!(unsafe { call_forward_vectors() }, 5 * 385);
     std::panic::set_hook(previous);
     let payload = panic.expect_err("expected the C bridge to propagate the panic");
     assert_eq!(payload.downcast_ref::<&str>(), Some(&"variadic unwind"));

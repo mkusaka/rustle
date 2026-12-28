@@ -64,3 +64,64 @@ ret
         &[ptr, expected, replacement],
     )[0]
 }
+
+// The CLIF ISA is fixed for the whole crate. Use the existing SysV helper
+// inside functions that opt into CX16 locally, keeping other code baseline.
+// Each locked CMPXCHG16B is a full barrier and the external call clobbers
+// memory. Sequential consistency is sufficient for all requested orderings.
+// Like the intrinsic itself this requires 16-byte aligned, writable storage.
+fn rustle_local_atomic128<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    intrinsic: Symbol,
+    args: &[Spanned<mir::Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) {
+    let ptr = codegen_operand(fx, &args[0].node).load_scalar(fx);
+    let zero = type_zero_value(&mut fx.bcx, types::I128);
+    if intrinsic == sym::atomic_load {
+        let value = rustle_cmpxchg16b(fx, ptr, zero, zero);
+        ret.write_cvalue(fx, CValue::by_val(value, ret.layout()));
+        return;
+    }
+
+    let operand = codegen_operand(fx, &args[1].node).load_scalar(fx);
+    let retry = fx.bcx.create_block();
+    let done = fx.bcx.create_block();
+    let old = fx.bcx.append_block_param(retry, types::I128);
+    // Begin with a guessed value. A failed compare returns the next
+    // candidate without a separate non-atomic or potentially torn load.
+    fx.bcx.ins().jump(retry, &[zero.into()]);
+    fx.bcx.switch_to_block(retry);
+    let new = match intrinsic {
+        sym::atomic_store | sym::atomic_xchg => operand,
+        sym::atomic_xadd => fx.bcx.ins().iadd(old, operand),
+        sym::atomic_xsub => fx.bcx.ins().isub(old, operand),
+        sym::atomic_and => fx.bcx.ins().band(old, operand),
+        sym::atomic_or => fx.bcx.ins().bor(old, operand),
+        sym::atomic_xor => fx.bcx.ins().bxor(old, operand),
+        sym::atomic_nand => {
+            let t = fx.bcx.ins().band(old, operand);
+            fx.bcx.ins().bnot(t)
+        }
+        _ => {
+            let cc = match intrinsic {
+                sym::atomic_min => IntCC::SignedLessThan,
+                sym::atomic_max => IntCC::SignedGreaterThan,
+                sym::atomic_umin => IntCC::UnsignedLessThan,
+                sym::atomic_umax => IntCC::UnsignedGreaterThan,
+                _ => unreachable!(),
+            };
+            let keep = fx.bcx.ins().icmp(cc, old, operand);
+            fx.bcx.ins().select(keep, old, operand)
+        }
+    };
+    let seen = rustle_cmpxchg16b(fx, ptr, old, new);
+    let success = fx.bcx.ins().icmp(IntCC::Equal, old, seen);
+    fx.bcx.ins().brif(success, done, &[], retry, &[seen.into()]);
+    fx.bcx.seal_block(retry);
+    fx.bcx.seal_block(done);
+    fx.bcx.switch_to_block(done);
+    if intrinsic != sym::atomic_store {
+        ret.write_cvalue(fx, CValue::by_val(old, ret.layout()));
+    }
+}

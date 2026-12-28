@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Exercise the host bootstrap path without building a second compiler.
+set -euo pipefail
+[[ $# == 1 ]] || { echo "Usage: tools/test-host-seed.sh HOST" >&2; exit 2; }
+seed=$(realpath -e "$1")
+tools=$(realpath "$(dirname "$0")")
+source "$tools/host-seed.sh"
+triple=x86_64-unknown-linux-gnu
+hash=8eb778d04094d3af4b26580cab327e0413eb1e02
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+cd "$work"
+unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WORKSPACE_WRAPPER RUSTDOC
+export CARGO_HOME="$work/cargo" CARGO_TARGET_DIR="$work/target" CARGO_BUILD_BUILD_DIR="$work/target"
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
+mkdir reject
+for program in cargo rustc rustup rustdoc; do
+    printf '#!/bin/sh\nexit 99\n' >"reject/$program"
+    chmod +x "reject/$program"
+done
+export PATH="$work/reject:$PATH"
+# Reach the archive check through the actual entry point without downloading
+# or rebuilding the compiler. None of the default toolchain commands may run.
+touch invalid-archive
+if RUSTLE_HOST_ARCHIVE="$work/invalid-archive" RUSTLE_HOST_SEED="$seed" \
+    "$tools/bootstrap-host.sh" "$work/dest" 2>archive.log; then
+    echo "Accepted an invalid source archive" >&2
+    exit 1
+fi
+grep -q 'Host source archive checksum mismatch' archive.log
+test ! -e dest
+rustle_use_host_seed "$seed" "$hash"
+if (rustle_use_host_seed "$seed" invalid) 2>/dev/null; then
+    echo "Accepted a mismatched compiler" >&2
+    exit 1
+fi
+lib="copy/lib/rustlib/$triple/lib"
+mkdir -p "$lib"
+rustle_copy_host_std "$seed/lib/rustlib/$triple/lib" "$lib"
+if compgen -G "$lib/*.a" || compgen -G "$lib/librustc_driver*"; then
+    echo "Seed leaked sanitizer archives or compiler metadata" >&2
+    exit 1
+fi
+echo 'fn main() { assert!(std::panic::catch_unwind(||panic!()).is_err()); }' >check.rs
+"$RUSTC_WRAPPER" "$RUSTC" --sysroot="$work/copy" check.rs -o check
+./check 2>caught.log
+
+# Check the private driver ABI and Cargo's host proc-macro path together.
+mkdir -p src macros/src
+cat >Cargo.toml <<'TOML'
+[package]
+name = "seed-check"
+version = "0.0.0"
+edition = "2024"
+[dependencies]
+macros = {path="macros"}
+TOML
+cat >macros/Cargo.toml <<'TOML'
+[package]
+name = "macros"
+version = "0.0.0"
+edition = "2024"
+[lib]
+proc-macro = true
+TOML
+cat >macros/src/lib.rs <<'RS'
+extern crate proc_macro;
+#[proc_macro]
+pub fn answer(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    "42usize".parse().unwrap()
+}
+RS
+cat >src/main.rs <<'RS'
+#![feature(rustc_private)]
+extern crate rustc_driver;
+fn main() -> std::process::ExitCode {
+    assert_eq!(macros::answer!(), 42);
+    rustc_driver::main()
+}
+RS
+cargo build --offline -j1
+probe="$CARGO_TARGET_DIR/debug/seed-check"
+ldd "$probe" >deps
+grep -q 'librustc_driver' deps
+if grep -Eiq 'libLLVM|libclang|not found' deps; then
+    echo "Unexpected runtime dependency in driver probe" >&2
+    exit 1
+fi
+"$probe" --sysroot="$seed" -vV | grep '^Cranelift version:'
+cat >doc.rs <<'RS'
+//! ```
+//! assert_eq!(40 + 2, 42);
+//! assert!(std::panic::catch_unwind(|| panic!()).is_err());
+//! ```
+RS
+cat >builder <<'SH'
+#!/usr/bin/env bash
+set -eu
+touch "$PROBE.called"
+exec "$RUSTC_WRAPPER" "$PROBE" --sysroot="$SEED" "$@"
+SH
+chmod +x builder
+PROBE="$probe" SEED="$seed" rustdoc -Zunstable-options --edition=2024 \
+    --test doc.rs --test-builder "$work/builder"
+test -f "$probe.called"

@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Installed inside the custom toolchain.
+set -euo pipefail
+bundle=$(dirname "$(dirname "$(realpath -e "$0")")")
+host=$(realpath -e "$bundle/host")
+product=$(realpath -e "$bundle/product")
+repo=$(realpath -e "$bundle/repo")
+# This is a single invocation. Keep explicit run-mode options while
+# replacing any unrelated toolchain/backend settings from the parent shell.
+mode=${RUSTLE_MODE-}
+resident=${RUSTLE_RESIDENT-}
+source "$repo/tools/activate-portable.sh" "$host" "$product"
+if [[ -n $mode ]]; then export RUSTLE_MODE="$mode"; fi
+if [[ -n $resident ]]; then export RUSTLE_RESIDENT="$resident"; fi
+# Never re-enter this shim via Cargo's environment, an alias or PATH.
+export CARGO="$host/bin/cargo"
+case "${1:-}" in
+    rustle) shift ;;
+    --version|-V|-vV|version|--help|-h|help|metadata|locate-project|tree|fetch|generate-lockfile|clean)
+        exec "$CARGO" "$@" ;;
+esac
+case "${1:-}" in
+    b|build|c|check|d|doc|r|run|t|test|watch|bench|rustc|rustdoc|nextest)
+        exec "$product/cargo-rustle" rustle "$@" ;;
+    *)
+        echo 'Rustle expects a supported subcommand first. Place Cargo options after it.' >&2
+        exit 2 ;;
+esac

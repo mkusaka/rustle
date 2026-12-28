@@ -27,6 +27,17 @@ cargo +nightly-2026-11-13 rustle test --manifest-path examples/hosted/Cargo.toml
 The first program prints `hELLO`. Keep the environment and change to a
 project directory to run these commands without `--manifest-path`.
 
+In Cranelift mode Rustle accepts Cargo's built-in `b`, `c`, `d`, `r` and `t`
+aliases for `build`, `check`, `doc`, `run` and `test`. Cargo handles package
+selection. In a workspace with packages named `runner` and `server`,
+these commands build both, run the first and skip the second during testing.
+
+```sh
+cargo rustle b --workspace
+cargo rustle r -p runner
+cargo rustle t --workspace --exclude server
+```
+
 ## What Cargo runs
 
 * The Rustle plugin handles target code, including dependencies and test
@@ -73,6 +84,51 @@ error without a final object in each case. These probes exercise the three
 diagnostic paths on x86-64. They do not establish support for every
 instruction or for cross-compilation.
 
+## Clean test comparison with stock Cargo
+
+All 291 test names and outcomes matched across seven published crate
+versions on `x86_64-unknown-linux-gnu`. Both runs passed every test with
+none ignored. The comparison used the default crate features and the
+portable Rustle host with a paired Cranelift sysroot built for unwinding.
+The stock compiler was `nightly-2026-11-13` (rustc `8eb778d04`).
+
+| Crate | Unit | Integration | Doctests |
+| --- | ---: | ---: | ---: |
+| shlex 1.3.0 | 10 | 0 | 1 |
+| shlex 2.0.1 | 7 | 0 | 1 |
+| heck 0.5.0 | 111 | 0 | 16 |
+| percent-encoding 2.3.2 | 18 | 0 | 6 |
+| rustc-hash 2.1.1 | 7 | 0 | 3 |
+| cfg-if 1.0.5 | 2 | 1 | 1 |
+| strsim 0.11.1 | 88 | 8 | 11 |
+| **Total** | **243** | **9** | **39** |
+
+Each comparison used a fresh copy of the published crate with its source
+and manifest unchanged. After `cargo generate-lockfile --offline`, both
+`cargo test --offline --locked` and `cargo rustle test --offline --locked`
+used that lockfile and separate empty target directories. Both set
+`CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_BUILD_JOBS=2`
+and `RUST_TEST_THREADS=2`.
+
+With `RUSTLE_TRACE=1` the 16 Rustle compilation records reported 4,212
+Cranelift items, 25 Rattle functions and zero LLVM items. These counts
+include repeated compilations of the same code. Dynamic loader logs
+(`LD_DEBUG=libs`) showed libLLVM in every stock run and none in the
+Rustle runs. Loader logs cannot establish how a binary was built or
+detect statically linked LLVM code.
+
+### Additional offline test with local dependency resolution
+
+`unicode-width` 0.2.2 passed the same 37 tests on each compiler (1 unit,
+34 integration and 2 doctests). Only the stock run loaded libLLVM. This
+comparison is separate because the offline cache lacked the optional
+`rustc-std-workspace-std` 1.0.1 package. An external Cargo
+`[patch.crates-io]` table pointed `rustc-std-workspace-std` and
+`rustc-std-workspace-alloc` to the pinned toolchain's `rust-src` copies
+at version 1.99.0. Both runs used the same regenerated lockfile.
+`cargo tree --offline --locked` showed no active dependencies with
+default features. The crate source, tests and manifest remained unchanged.
+
 ## Verify Cargo reuse after editing
 
 After building the portable host and product, run
@@ -101,6 +157,23 @@ artifacts.
 
 ## Compiler probes
 
+The native CLI caches the compiler compatibility check and Cranelift digest
+under a private Cargo home. It still reads the sysroot manifests and checks
+tool and library identities on each invocation. Sorting by exact OS path
+bytes avoids repeatedly walking path components. The manifest scan looks
+for whole `workspace` keys so a package name such as
+`rustc-std-workspace-core` does not trigger an extra Cargo metadata query.
+
+To measure warm startup, use a dependency-free project and run
+`cargo rustle build --offline --message-format=json` once before timing.
+Repeat with the same compiler, CLI, profile and directories. Verify that
+every `compiler-artifact` event has `fresh: true` in the timed runs. This
+includes Cargo's own startup and freshness checks. When comparing two CLI
+binaries, warm each separately and alternate their order. The
+[CLI tests](../tests/test_cranelift_cli.py) exercise cache invalidation
+after replacing the plugin or code generator and workspace selection with
+an intentionally broken excluded package.
+
 The autotests for autocfg 1.5.0 include disposable stdin probes requesting
 LLVM IR. The only result consumed is rustc's exit status. Rustle recognizes
 the generated crate name and argument sequence and compiles these probes to
@@ -117,6 +190,68 @@ manifest. For example, if `quick-check` inherits `dev`, use
 groups with `--tests`, `--examples` or `--benches`. For test execution use
 `cargo rustle test --profile quick-check`. The profile's effective options
 still need to be supported by the backend and the selected sysroot.
+
+## Checking code
+
+With `RUSTLE_ENGINE=cranelift`, run `cargo rustle check --all-targets` to
+type-check ordinary targets, examples, tests and benchmarks. Use
+`cargo rustle c --workspace` to check the default targets of every member.
+Both spellings require Cranelift and accept Cargo's `--profile` option.
+
+Cargo can compile and run build scripts and procedural macros during a
+check. These host tools use Cranelift. Cargo normally requests metadata
+only for the selected target crates, so there may be no target codegen
+trace. A successful check does not verify linking or run the tests.
+
+## Passing options to rustc
+
+With Cranelift selected, use `cargo rustle rustc` to pass extra compiler
+options to one target. For example, from a library crate on the build host,
+the following command requests a native object and Rust metadata.
+
+```bash
+cargo rustle rustc --lib -- -Ctarget-cpu=native -Ccodegen-units=1 --emit=obj=sample.o,metadata=sample.rmeta
+```
+
+Use `--bin NAME` to select one binary instead. Cargo handles flags before
+`--` and passes the remainder to rustc. Rustle checks the extra flags before
+compiling and checks the full compiler arguments again in its wrapper.
+Backend, sysroot and linker overrides are rejected. Keep options on the
+command line, since Rustle also rejects compiler and linker response files.
+The selected CPU affects which machines can run the generated code.
+
+## Generating documentation
+
+With Cranelift selected, run `cargo rustle doc --no-deps` or
+`cargo rustle d --no-deps` to generate HTML for your package. Cargo prints
+the index location inside Rustle's target directory. Omit `--no-deps`
+to also document dependencies. Use `cargo rustle rustdoc --lib -- --document-private-items`
+to forward options to rustdoc for one library target.
+
+Both commands require Cranelift. The Python rustdoc wrapper selects the
+same backend and sysroot used for doctests. Rustle checks `RUSTDOCFLAGS`
+and forwarded rustdoc options for conflicting backend and linker settings.
+Use `cargo rustle test --doc` to execute documentation examples.
+
+## Benchmarks and custom harnesses
+
+`cargo rustle bench` requires `RUSTLE_ENGINE=cranelift`. The portable
+activation script sets this variable. The default compatibility engine
+and the strict engines reject the command before running benchmarks.
+
+```bash
+cargo rustle bench --no-run
+cargo rustle bench --bench throughput -- --list
+cargo rustle test --test runner -- --custom-option
+```
+
+Replace `throughput` and `runner` with the target names in your project.
+Cargo uses its `bench` profile by default and accepts `--profile NAME`.
+The same codegen restrictions as a Cranelift build apply, including the
+check for explicit LTO. Both libtest and targets with `harness = false`
+receive arguments after `--`. Cargo adds `--bench` to benchmark invocations,
+so a custom benchmark must accept it. The custom harness decides which
+other options such as `--list` it supports.
 
 ## Watch and nextest
 
@@ -179,3 +314,48 @@ The `quick_assemble` phase writes the object at join time without starting
 an assembler. Other inline assembly can still require GNU as. Some records only appear for crates with Rattle functions.
 Backend work can run asynchronously, so the sum of these measurements
 does not measure the entire Cargo command. Measure wall time separately.
+
+### Run tests on save
+
+With the portable environment active, start the watcher from the project
+root. The Rustle option `--run-tests` selects Cargo's test command and
+leaves `--test NAME` available for selecting integration targets.
+
+```sh
+RUSTLE_RESIDENT=1 RUSTLE_MODE=daemon cargo rustle watch --run-tests --lib
+cargo rustle watch --run-tests --test integration -- --nocapture
+```
+
+The watcher waits for the current test command to finish. An edit during
+that command queues another run. A failed test or compilation keeps the
+watcher alive. Each run prints Cargo's exit status. Use either `--run`
+or `--run-tests`. Arguments after `--` are forwarded to the test harness.
+Tests that write files under watched directories can trigger another run.
+
+[The resident benchmark](../tools/bench-resident-edits.py) measures file
+write through Cargo exit notification, including the watcher's debounce.
+It compares an already running watcher with separate stock Cargo invocations.
+Both paths warm up once and alternate order across edits. This is a
+workflow comparison. Use [the hosted benchmark](../tools/bench-hosted-edits.py)
+to include CLI startup on both sides.
+
+```sh
+python3 tools/bench-resident-edits.py --fetch -n 10
+```
+
+### Portable edit benchmark
+
+[Ten paired edits on Ubuntu](../benchmarks/portable-edits.json) used
+`CARGO_PROFILE_DEV_OPT_LEVEL=2` for both the host and portable builds.
+The benchmarked projects used the same incremental development profile
+with debug information disabled. Each sample includes Cargo startup,
+file modification, execution and process exit.
+
+| Workload | Stock LLVM median | Rustle one-shot | Rustle daemon |
+| --- | ---: | ---: | ---: |
+| 32 functions | 66.16 ms | 151.70 ms | 80.18 ms |
+| shlex 2.0.1 test | 110.84 ms | 268.98 ms | 132.68 ms |
+
+Every warm daemon build patched one function. The daemon was still
+about 21% and 20% slower than stock Cargo respectively. These numbers
+exclude the separate resident watch workflow described above.

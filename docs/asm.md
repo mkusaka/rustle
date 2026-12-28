@@ -55,6 +55,23 @@ uses dev and release profiles. Hardware-specific tests check CPU features
 before running the affected instructions. A pass on a machine without
 AVX-512 only confirms compilation of those paths.
 
+## Standalone GNU assembly on Linux x86-64
+
+With the staged compiler, request a single assembly file for a library.
+
+```sh
+cargo rustle rustc --lib -- -Ccodegen-units=1 --emit=asm=library.s
+as --64 library.s -o library.o
+```
+
+Cranelift supplies encoded instructions. The listing represents them as
+GNU assembler byte directives with symbols and explicit relocations.
+An Intel-syntax disassembly from GNU objdump appears in comments for
+inspection. Editing the comments has no effect on the machine code.
+The listing stands alone after the original object is deleted.
+Unrecognized section flags, symbol kinds and relocation types produce
+a diagnostic. Check the round trip with `tools/test-emit-obj.py`.
+
 ## Limits
 
 - Explicit `rbx` operands remain subject to rustc's restriction. An implicit

@@ -92,8 +92,9 @@ pub fn build(
     root: &Path,
     exclude: &[PathBuf],
     rerun: Option<&Path>,
+    retest: bool,
 ) -> Result<()> {
-    if rerun.is_some() {
+    if rerun.is_some() || retest {
         // SAFETY: Only the Linux prctl syscall runs between fork and exec.
         // Terminal Ctrl-C already reaches the child via the process group.
         // Also stop it if a supervisor terminates just the watcher.
@@ -122,6 +123,9 @@ pub fn build(
                 &fd,
                 &target.canonicalize().unwrap_or_else(|_| target.to_owned()),
             )?;
+        } else if retest {
+            let status = cmd.status()?;
+            eprintln!("rustle: cargo test {status}, waiting for edits");
         } else if !cmd.status()?.success() {
             eprintln!("rustle: build failed, waiting for edits");
         }
@@ -132,7 +136,11 @@ pub fn build(
             }
         }
         // One build per burst. A queue overflow also triggers a full Cargo check.
-        // --run favors prompt feedback for single-file saves.
-        thread::sleep(Duration::from_millis(if rerun.is_some() { 2 } else { 15 }));
+        // Interactive runs favor prompt feedback for single-file saves.
+        thread::sleep(Duration::from_millis(if rerun.is_some() || retest {
+            2
+        } else {
+            15
+        }));
     }
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build a Linux x86-64 stage-1 rustc, rustdoc and Cranelift with one driver.
-# The stage-0 nightly still needs LLVM. No rustup toolchain is modified.
+# The initial nightly needs LLVM. RUSTLE_HOST_SEED reuses a staged host.
 set -euo pipefail
 [[ $(uname -sm) == "Linux x86_64" ]] || { echo "Linux x86-64 required" >&2; exit 1; }
 if (( $# > 1 )); then
@@ -16,25 +16,41 @@ if [[ -e $dest || -L $dest ]]; then
 fi
 stage0=nightly-2026-11-13
 host=x86_64-unknown-linux-gnu
-sysroot=$(rustc "+$stage0" --print sysroot)
-src=$sysroot/lib/rustlib/rustc-src/rust
-if [[ ! -d $src/compiler || ! -d $sysroot/lib/rustlib/src/rust/library ]]; then
-    echo "Install rustc-dev and rust-src on $stage0" >&2
-    exit 1
+source "$tools/host-seed.sh"
+if [[ -n ${RUSTLE_HOST_SEED:-} ]]; then
+    sysroot=$(realpath -e "$RUSTLE_HOST_SEED")
+    if [[ ! -d $sysroot/lib/rustlib/src/rust/library ]]; then
+        echo "The host seed needs matching standard library sources" >&2
+        exit 1
+    fi
+else
+    sysroot=$(rustc "+$stage0" --print sysroot)
+    src=$sysroot/lib/rustlib/rustc-src/rust
+    if [[ ! -d $src/compiler || ! -d $sysroot/lib/rustlib/src/rust/library ]]; then
+        echo "Install rustc-dev and rust-src on $stage0" >&2
+        exit 1
+    fi
 fi
 if [[ -n ${RUSTLE_HOST_ARCHIVE:-} ]]; then RUSTLE_HOST_ARCHIVE=$(realpath -e "$RUSTLE_HOST_ARCHIVE"); fi
 work=$(mktemp -d "$(dirname "$dest")/.host-build.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
+unset RUSTFLAGS CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER
 unset RUSTC RUSTDOC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
 export CFG_RELEASE=1.102.0-nightly CFG_RELEASE_CHANNEL=nightly
 export CFG_VERSION='1.102.0-nightly (8eb778d04 2026-11-12)'
 export CFG_VER_HASH=8eb778d04094d3af4b26580cab327e0413eb1e02 CFG_VER_DATE=2026-11-12
 export CFG_COMPILER_HOST_TRIPLE=$host CFG_DEFAULT_CODEGEN_BACKEND=cranelift RUSTC_INSTALL_BINDIR=bin
-rustc "+$stage0" -vV | grep -Fx "commit-hash: $CFG_VER_HASH" >/dev/null
+if [[ -n ${RUSTLE_HOST_SEED:-} ]]; then
+    rustle_use_host_seed "$sysroot" "$CFG_VER_HASH"
+    cargo=("$sysroot/bin/cargo")
+else
+    rustc "+$stage0" -vV | grep -Fx "commit-hash: $CFG_VER_HASH" >/dev/null
+    cargo=(cargo "+$stage0")
+fi
 
-# rustc-dev supplies the compiler. Only the source distribution contains
-# rustdoc and the UI examples included by rustc_attr_ir's documentation.
+# A staged host needs no installed rustc-dev. The same pinned archive
+# supplies compiler sources, rustdoc and the rustc_attr_ir doc examples.
 digest=6a29f7a52fcbd208ecfecd3774d7d6fa9a40f862460168dd05e584487bbefc71
 archive=rustc-nightly-src.tar.xz
 if [[ -n ${RUSTLE_HOST_ARCHIVE:-} ]]; then
@@ -42,15 +58,24 @@ if [[ -n ${RUSTLE_HOST_ARCHIVE:-} ]]; then
 else
     curl -fsSL --retry 3 "https://static.rust-lang.org/dist/2026-11-13/$archive" -o "$archive"
 fi
-echo "$digest  $archive" | sha256sum -c --status
+if ! echo "$digest  $archive" | sha256sum -c --status; then
+    echo "Host source archive checksum mismatch" >&2
+    exit 1
+fi
 mkdir compiler-src docs
-cp -a "$src/compiler" "$src/library" compiler-src/
+extra=()
+if [[ -n ${RUSTLE_HOST_SEED:-} ]]; then
+    extra=(rustc-nightly-src/compiler rustc-nightly-src/library/proc_macro)
+else
+    cp -a "$src/compiler" "$src/library" compiler-src/
+fi
 tar -xJf "$archive" --strip-components=1 \
-    rustc-nightly-src/git-commit-hash rustc-nightly-src/tests/ui/attributes/doc_examples \
+    "${extra[@]}" rustc-nightly-src/git-commit-hash rustc-nightly-src/tests/ui/attributes/doc_examples \
     rustc-nightly-src/src/librustdoc rustc-nightly-src/src/tools/rustdoc \
     rustc-nightly-src/src/rustdoc-json-types
 [[ $(cat git-commit-hash) == "$CFG_VER_HASH" ]]
 rm -f "$archive"
+if [[ -n ${RUSTLE_HOST_SEED:-} ]]; then mv compiler library compiler-src/; fi
 mv tests compiler-src/
 mv src docs/
 cat > compiler-src/Cargo.toml <<'TOML'
@@ -102,7 +127,7 @@ SH
 chmod +x link-driver
 RUSTC_WORKSPACE_WRAPPER="$work/link-driver" \
 CG_CLIF_FORCE_GNU_AS=1 RUSTC_BOOTSTRAP=rustc_macros RUSTFLAGS='-Awarnings -Zunstable-options' \
-    cargo "+$stage0" build --manifest-path compiler-src/Cargo.toml --locked -j "$jobs" \
+    "${cargo[@]}" build --manifest-path compiler-src/Cargo.toml --locked -j "$jobs" \
     -p rustc-main -p rustc_codegen_cranelift --features rustc_codegen_cranelift/unwinding,rustc_codegen_cranelift/inline_asm_sym
 
 root=$work/stage1
@@ -111,11 +136,15 @@ mkdir -p "$lib/lib" "$lib/codegen-backends" "$root/bin" "$root/lib/rustlib/src"
 cp "$sysroot/bin/cargo" "$root/bin/"
 # Seed libstd is required by the compiler and its plugins. Cargo's
 # -Zbuild-std can replace the target libraries during application builds.
-while IFS=: read -r kind file; do
-    if [[ $kind == file && $file == lib/rustlib/$host/lib/* ]]; then
-        cp "$sysroot/$file" "$root/$file"
-    fi
-done < "$sysroot/lib/rustlib/manifest-rust-std-$host"
+if [[ -n ${RUSTLE_HOST_SEED:-} ]]; then
+    rustle_copy_host_std "$sysroot/lib/rustlib/$host/lib" "$lib/lib"
+else
+    while IFS=: read -r kind file; do
+        if [[ $kind == file && $file == lib/rustlib/$host/lib/* ]]; then
+            cp "$sysroot/$file" "$root/$file"
+        fi
+    done < "$sysroot/lib/rustlib/manifest-rust-std-$host"
+fi
 cp -r "$sysroot/lib/rustlib/src/rust" "$root/lib/rustlib/src"
 cp "$lib/lib"/libstd-*.so "$root/lib/"
 out=compiler-src/target/debug
@@ -137,8 +166,13 @@ incremental=false
 TOML
 cp "$tools/host-rustdoc.lock" docs/Cargo.lock
 export DOC_RUST_LANG_ORG_CHANNEL=nightly
+if [[ -n ${RUSTLE_HOST_SEED:-} ]]; then
+    # Build rustdoc using the new compiler and its own backend and metadata.
+    rustle_use_host_seed "$root" "$CFG_VER_HASH"
+    cargo=("$root/bin/cargo")
+fi
 CARGO_ENCODED_RUSTFLAGS="-Awarnings"$'\x1f'"--sysroot=$root" \
-    cargo "+$stage0" build --manifest-path docs/Cargo.toml --locked -j "$jobs" -p rustdoc-tool
+    "${cargo[@]}" build --manifest-path docs/Cargo.toml --locked -j "$jobs" -p rustdoc-tool
 ln docs/target/debug/rustdoc-tool-binary "$root/bin/rustdoc"
 export LD_LIBRARY_PATH="$root/lib:$lib/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 for exe in "$root/bin"/{cargo,rustc,rustdoc} "$lib"/codegen-backends/*.so; do
@@ -168,11 +202,12 @@ fn main() {
     assert!(std::panic::catch_unwind(|| panic!()).is_err());
 }
 RS
-"$root/bin/rustc" --edition=2024 -Cpanic=unwind probe.rs -o probe
+probe_compiler=("$root/bin/rustc" --edition=2024 -Clinker=gcc -Clinker-features=-lld -Clink-arg=-fuse-ld=bfd)
+"${probe_compiler[@]}" -Cpanic=unwind probe.rs -o probe
 ./probe
-"$root/bin/rustc" --edition=2024 "$tools/test-mulhi.rs" -o mulhi
+"${probe_compiler[@]}" "$tools/test-mulhi.rs" -o mulhi
 ./mulhi
-if "$root/bin/rustc" --edition=2024 -Zcodegen-backend=llvm probe.rs -o unexpected 2>/dev/null; then
+if "${probe_compiler[@]}" -Zcodegen-backend=llvm probe.rs -o unexpected 2>/dev/null; then
     echo "Unexpected LLVM backend" >&2
     exit 1
 fi

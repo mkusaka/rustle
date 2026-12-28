@@ -1,4 +1,4 @@
-"""Lower direct recursive become expressions to a back edge in the same frame."""
+"""Lower recursive become to a back edge and cross-function become to CLIF return_call."""
 from pathlib import Path
 import sys
 
@@ -16,14 +16,14 @@ text = text[:start] + '''            TerminatorKind::TailCall { func, args, fn_s
                     ) == fx.instance,
                     _ => false,
                 };
-                if !same_instance && fx.fn_abi.conv == rustc_abi::CanonAbi::RustTail {
+                if !same_instance {
                     crate::abi::codegen_terminator_call(
                         fx, mir::SourceInfo { span: *fn_span, ..source_info }, func, args,
                         mir::Place::from(mir::RETURN_PLACE), None, mir::UnwindAction::Continue, true,
                     );
                     continue;
                 }
-                if !same_instance || fx.fn_abi.c_variadic || fx.mir.spread_arg.is_some()
+                if fx.fn_abi.c_variadic || fx.mir.spread_arg.is_some()
                     || args.len() != fx.mir.arg_count
                 {
                     fx.tcx.dcx().span_fatal(
@@ -48,6 +48,10 @@ text = text[:start] + '''            TerminatorKind::TailCall { func, args, fn_s
                 fx.bcx.ins().jump(entry, &[]);
             }
 ''' + text[end:]
+anchor = "    fx.bcx.seal_all_blocks();"
+if text.count(anchor) != 1:
+    raise SystemExit("unexpected function finalization")
+text = text.replace(anchor, anchor + "\n    crate::abi::rustle_tail_exits(&mut fx);")
 call = "                        *unwind,\n                    )"
 if text.count(call) != 1:
     raise SystemExit("unexpected call lowering")
@@ -64,35 +68,36 @@ def replace(old, new):
     text = text.replace(old, new)
 
 
-replace("CanonAbi::RustPreserveNone | CanonAbi::RustTail => {", """CanonAbi::RustTail => CallConv::Tail,
-        CanonAbi::RustPreserveNone => {""")
+replace("""CanonAbi::RustPreserveNone | CanonAbi::RustTail => {
+            sess.dcx().fatal(format!("call conv {c:?} is LLVM-specific"))
+        }""", """CanonAbi::RustTail => CallConv::Tail,
+        // rustc_abi::ExternAbi::RustPreserveNone explicitly permits the
+        // conservative convention when preserve-none is unavailable.
+        CanonAbi::RustPreserveNone => default_call_conv,""")
 replace("    unwind: UnwindAction,\n) {\n    let func = codegen_operand(fx, func);",
         """    unwind: UnwindAction,
     tail: bool,
 ) {
     let func = codegen_operand(fx, func);""")
+anchor = "        if is_call_from_compiler_builtins_to_upstream_monomorphization(fx.tcx, instance) {"
+replace(anchor, """        // rustc collects tracked tail targets through their reification
+        // shim. Calling it directly would add an unplanned location slot.
+        let instance = if tail && instance.def.requires_caller_location(fx.tcx) {
+            ty::Instance::resolve_for_fn_ptr(
+                fx.tcx, fx.typing_env(), def_id, fn_args.no_bound_vars().unwrap(),
+            ).unwrap()
+        } else {
+            instance
+        };
+""" + anchor)
 anchor = "    self::returning::codegen_with_call_return_arg(fx, &fn_abi.ret, ret_place, |fx, return_ptr| {"
 replace(anchor, """    if tail {
-        // The calling frame goes away before the callee executes. Never
-        // pass an address into temporary argument or result storage.
-        if fn_abi.conv != CanonAbi::RustTail || first_arg_override.is_some()
-            || matches!(fn_abi.ret.mode, PassMode::Indirect { .. })
-            || fn_abi.args.iter().any(|arg| matches!(arg.mode, PassMode::Indirect { .. }))
-        {
-            fx.tcx.dcx().span_fatal(source_info.span, "unsupported indirect tail ABI layout");
-        }
-        let values = args.into_iter().zip(fn_abi.args.iter()).flat_map(|(arg, abi)| {
-            adjust_arg_for_abi(fx, arg.value, abi, arg.is_owned).into_iter()
-        }).collect::<Vec<Value>>();
-        match func_ref {
-            CallTarget::Direct(f) => fx.bcx.ins().return_call(f, &values),
-            CallTarget::Indirect(sig, f) => fx.bcx.ins().return_call_indirect(sig, f, &values),
-        };
+        rustle_tail_transfer(fx, source_info, fn_abi, func_ref, first_arg_override, args);
         return;
     }
 
 """ + anchor)
-path.write_text(text)
+path.write_text(text + "\n" + Path(__file__).with_name("tail-transfer.rs").read_text())
 
 # Tail calls may appear in a monomorphization imported from a crate
 # with a different feature set. Configure the x64 ISA for every CGU.

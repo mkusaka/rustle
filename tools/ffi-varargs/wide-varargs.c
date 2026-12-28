@@ -1,0 +1,25 @@
+#include <stdarg.h>
+#include <stdint.h>
+
+typedef uint64_t Vec __attribute__((vector_size(WIDTH)));
+typedef struct __attribute__((aligned(64))) { uint64_t a, b; } Line;
+extern Vec rust_variadic(Vec, Line, ...);
+
+Vec c_variadic(Vec x, uint64_t n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    Vec result = x + va_arg(ap, Vec);
+    result[0] += n;
+    result[1] += (uint64_t)va_arg(ap, double);
+    result[WIDTH / 8 - 1] += va_arg(ap, uint64_t);
+    va_end(ap);
+    return result;
+}
+
+#define PAIR(i) UINT64_C(i), (double)(i)
+Vec c_fixed(void) {
+    Vec x = {1, 2, 3, 4};
+    Line line = {6, 9};
+    return rust_variadic(x, line, PAIR(1), PAIR(2), PAIR(3), PAIR(4), PAIR(5),
+                         PAIR(6), PAIR(7), PAIR(8), PAIR(9), PAIR(10));
+}

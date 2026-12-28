@@ -13,6 +13,18 @@ LIB = r"""
 #![no_std]
 use core::arch::{asm, global_asm};
 
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".bss")]
+pub static mut CELLS: u64 = 0;
+
+extern "C" fn startup() {
+    unsafe { CELLS = 123; }
+}
+#[used]
+#[unsafe(link_section = ".init_array")]
+static INIT: extern "C" fn() = startup;
+
+
 global_asm!(".text", ".globl global_inc", "global_inc:", "lea eax, [rdi+1]", "ret");
 unsafe extern "C" { fn global_inc(x: i32) -> i32; }
 
@@ -68,6 +80,21 @@ pub extern "C" fn stack_value(seed: usize) -> usize {
     value
 }
 
+// ld -r keeps the assembly-local function and the Rust function as
+// separate symbols with the same name. Emit a jmp rel32 with an explicit
+// relocation so GAS cannot resolve the local jump before the merge.
+#[inline(never)]
+extern "C" fn original() -> u64 { 41 }
+#[unsafe(no_mangle)]
+pub extern "C" fn via_rust() -> u64 { original() }
+global_asm!(
+    ".text", ".local {name}", ".type {name}, @function",
+    "{name}:", "mov eax, 42", "ret",
+    ".globl via_asm", "via_asm:",
+    ".byte 0xe9", ".long 0", ".reloc .-4, R_X86_64_PLT32, {name}-4",
+    name = sym original,
+);
+
 // Keep a real frame around the callback. There is no cleanup in this frame,
 // so the caller can only catch the panic if the object retains its CFI.
 #[unsafe(no_mangle)]
@@ -110,9 +137,13 @@ with tempfile.TemporaryDirectory() as folder:
     (root / "main.c").write_text(r"""
 #include <string.h>
 extern int combined(int);
+extern unsigned long via_rust(void), via_asm(void);
+extern unsigned long CELLS;
 extern unsigned long check_stack(unsigned long);
 extern const unsigned char quoted_bytes[];
 int main(void) {
+    if (via_rust() != 41 || via_asm() != 42) return 5;
+    if (CELLS != 123) return 4;
     if (combined(40) != 42) return 1;
     // 8-byte return address + 10 + seed + two loop steps + AT&T add.
     if (check_stack(17) != 42) return 2;
@@ -136,3 +167,15 @@ int main(void) {
         run(root / "from-c")
         run(*rustc, opt, "caller.rs", "-Clink-arg=probe.o", "-o", "from-rust")
         run(root / "from-rust")
+        # Reassemble from the standalone file after deleting the object.
+        # Retain assembly-only exports, ordinary calls and Rust unwind tables.
+        (root / "probe.o").unlink()
+        run(*rustc, opt, "-Cdebuginfo=2", "--crate-type=lib", "--emit=asm", "probe.rs", "-o", "probe.s")
+        listing = (root / "probe.s").read_text()
+        if "combined" not in listing or ".reloc " not in listing or ".incbin" in listing:
+            raise SystemExit("incomplete standalone assembly")
+        run("as", "--64", "--fatal-warnings", "probe.s", "-o", "roundtrip.o")
+        run("gcc", "main.c", "roundtrip.o", "-o", "from-asm")
+        run(root / "from-asm")
+        run(*rustc, opt, "caller.rs", "-Clink-arg=roundtrip.o", "-o", "unwind-asm")
+        run(root / "unwind-asm")

@@ -25,7 +25,9 @@ def check(host, product):
         source = project / "src/main.rs"
         program = ('#[inline(never)] pub fn edit(x:u8)->u8 { x ^ 3 }\n'
                    '#[inline(never)] pub fn keep(x:u8)->u8 { x ^ 9 }\n'
-                   'fn main(){println!("watch result {} {}", edit(41), keep(0));}')
+                   # The mixed linker is not an assembler. Require a separate
+                   # GNU as invocation even if std stops using inline asm.
+                   'fn main(){unsafe { core::arch::asm!("nop"); } println!("watch result {} {}", edit(41), keep(0));}')
         source.write_text(program)
         log = root / "events"
         env = environment(host, product, False)

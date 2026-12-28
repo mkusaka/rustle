@@ -32,7 +32,7 @@ fn main() {
         let result = unsafe { narrow(0x53, 0xa123) };
         assert_eq!(result, (!0x53, !0xa123));
     }
-    if is_x86_feature_detected!("avx512bw") {
+    if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") {
         let result = unsafe { wide(0x1234_5678, 0x5678_abcd_1234_9876) };
         assert_eq!(result, (!0x1234_5678, !0x5678_abcd_1234_9876));
     }

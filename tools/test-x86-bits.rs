@@ -54,7 +54,78 @@ fn low(x: Q) -> u64 {
     values[0]
 }
 
+fn carry_flags() {
+    use std::arch::x86_64::*;
+    macro_rules! check {
+        ($ty:ty, $add:ident, $sub:ident, $adx:ident) => {{
+            let max = <$ty>::MAX;
+            for flag in 0..=u8::MAX {
+                let flag = black_box(flag);
+                let bit = <$ty>::from(flag != 0);
+                for (a, b) in [(0, 0), (max, 0), (0, max), (max, max), (7, 7), (max - 4, 5)] {
+                    let mut out = 0;
+                    let (sum, first) = a.overflowing_add(b);
+                    let (expected, second) = sum.overflowing_add(bit);
+                    let want = (u8::from(first | second), expected);
+                    assert_eq!(($add(flag, a, b, &mut out), out), want);
+                    if is_x86_feature_detected!("adx") {
+                        // SAFETY: checked the target feature above.
+                        assert_eq!((unsafe { $adx(flag, a, b, &mut out) }, out), want);
+                    }
+                    let (diff, first) = a.overflowing_sub(b);
+                    let (expected, second) = diff.overflowing_sub(bit);
+                    assert_eq!(
+                        ($sub(flag, a, b, &mut out), out),
+                        (u8::from(first | second), expected)
+                    );
+                }
+            }
+        }};
+    }
+    check!(u32, _addcarry_u32, _subborrow_u32, _addcarryx_u32);
+    check!(u64, _addcarry_u64, _subborrow_u64, _addcarryx_u64);
+}
+
+fn unaligned_loads() {
+    use std::arch::x86_64::*;
+    let data = black_box(from_fn::<_, 64, _>(|i| (i * 3 + 2) as u8));
+    for i in 0..=32 {
+        let ptr = data[i..].as_ptr();
+        // SAFETY: Every enabled instruction has enough bytes through the
+        // end of the array. LDDQU does not require aligned pointers.
+        unsafe {
+            if is_x86_feature_detected!("sse3") {
+                let a: [u8; 16] = transmute(_mm_lddqu_si128(ptr.cast()));
+                assert_eq!(&a, &data[i..i + 16]);
+            }
+            if is_x86_feature_detected!("avx") {
+                let b: [u8; 32] = transmute(_mm256_lddqu_si256(ptr.cast()));
+                assert_eq!(&b, &data[i..i + 32]);
+            }
+        }
+    }
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: All enabled indices address four readable bytes within
+        // data. Disabled lanes must not access their out-of-range indices.
+        unsafe {
+            let p = data[16..].as_ptr().cast::<i32>();
+            let word = |i: usize| i32::from_ne_bytes(data[i..i + 4].try_into().unwrap());
+            let src = _mm_set1_epi32(55);
+            let indices = _mm_setr_epi32(-13, -1, i32::MAX, 23);
+            let mask = _mm_setr_epi32(-1, i32::MIN, 1, -1);
+            let got: [i32; 4] = transmute(_mm_mask_i32gather_epi32::<1>(src, p, indices, mask));
+            assert_eq!(got, [word(3), word(15), 55, word(39)]);
+            let indices = _mm_set_epi64x(i64::MAX, 5);
+            let mask = _mm_setr_epi32(-1, 0, -1, -1);
+            let got: [i32; 4] = transmute(_mm_mask_i64gather_epi32::<1>(src, p, indices, mask));
+            assert_eq!(got, [word(21), 55, 0, 0]);
+        }
+    }
+}
+
 fn main() {
+    unaligned_loads();
+    carry_flags();
     intersect!("d.128", i32, 4, u8);
     intersect!("d.256", i32, 8, u8);
     intersect!("d.512", i32, 16, u16);

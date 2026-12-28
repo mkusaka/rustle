@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import signal
 import subprocess
@@ -11,6 +12,26 @@ import time
 import unittest
 
 from test_hosted import ROOT, PLUGIN, CLI, NIGHTLY
+
+
+class RustdocFlags(unittest.TestCase):
+    def test_child_compiler_options(self):
+        cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
+        env = dict(RUSTLE_CLIF_BACKEND="clif", RUSTLE_CLIF_PANIC="abort")
+        arg = "--doctest-build-arg"
+        for flags in ([arg], [arg + "=-Zcodegen-backend=other"],
+                      [arg + "=-Z", arg + "=codegen_backend=other"],
+                      [arg, "--codegen", arg, "linker=other"],
+                      [arg + "=--codegen=instrument-coverage"],
+                      [arg + "=-Z", arg + "=stack_protector=all"],
+                      [arg + "=-Cpasses=sancov-module"],
+                      [arg + "=-Cpanic=unwind"], [arg + "=--sysroot=other"], [arg + "=@file"]):
+            with self.subTest(flags=flags), self.assertRaises(cli["Error"]):
+                cli["clif_flags"](flags, env, rustdoc=True)
+        flags = [arg + "=--cfg=example"]
+        cli["clif_flags"](flags, env, rustdoc=True)
+        self.assertIn(arg + "=--cfg=example", flags)
+        self.assertIn("-Zcodegen-backend=clif", flags)
 
 
 @unittest.skipUnless(CLI.is_file() and PLUGIN.is_file(), "build CLI and backend first")
@@ -35,7 +56,8 @@ class CraneliftCLI(unittest.TestCase):
         (self.root / "src/main.rs").write_text('fn main(){ println!("ok"); }\n')
 
     def invoke(self, *args, ok=True, **extra):
-        result = subprocess.run(["cargo", NIGHTLY, "rustle", *args, "--offline"],
+        split = args.index("--") if "--" in args else len(args)
+        result = subprocess.run(["cargo", NIGHTLY, "rustle", *args[:split], "--offline", *args[split:]],
                                 env={**self.env, **extra}, cwd=self.root, timeout=100,
                                 text=True, capture_output=True)
         self.assertEqual(result.returncode == 0, ok, "unexpected CLI status"
@@ -152,6 +174,9 @@ class CraneliftCLI(unittest.TestCase):
         doc = self.invoke("test", "--doc", ok=False)
         self.assertTrue("src/lib.rs - flip" in doc.stdout and "left: 40" in doc.stdout)
         passing(edited.replace("42", "40"))
+        rejected = self.invoke("test", "--doc", ok=False,
+                               RUSTDOCFLAGS="-Zunstable-options --doctest-build-arg=-Zcodegen-backend=other")
+        self.assertTrue("conflicting backend or linker" in rejected.stderr)
 
     def test_watch_run_recovers_after_failed_edit(self):
         self.require_clif()
@@ -389,6 +414,217 @@ class CraneliftCLI(unittest.TestCase):
                                 "expected missing proc_macro from incomplete sysroot")
                 self.invoke("build", RUSTLE_PYTHON=item)
 
+    def test_workspace_selection_and_command_aliases(self):
+        self.require_clif()
+        (self.root / "src/main.rs").unlink()
+        (self.root / "Cargo.toml").write_text(
+            '[workspace]\nmembers=["runner","broken"]\nresolver="2"\n')
+        for name, source in (
+            ("runner", 'fn main(){println!("selected");}\n#[test] fn selected_member() {}'),
+            ("broken", 'compile_error!("excluded workspace member");'),
+        ):
+            member = self.root / name
+            (member / "src").mkdir(parents=True)
+            (member / "Cargo.toml").write_text(
+                f'[package]\nname="{name}"\nversion="0.1.0"\nedition="2021"\n')
+            (member / "src/main.rs").write_text(source)
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_PYTHON=item, CARGO_PROFILE_DEV_DEBUG="0")
+                build = self.invoke("b", "--workspace", "--exclude", "broken",
+                                    "--message-format=json", **env)
+                targets = {m["target"]["name"] for line in build.stdout.splitlines()
+                           if (m := json.loads(line))["reason"] == "compiler-artifact"}
+                self.assertEqual(targets, {"runner"})
+                run = self.invoke("r", "--package=runner", **env)
+                self.assertEqual(run.stdout.strip(), "selected")
+                test = self.invoke("t", "-p", "runner", **env)
+                self.assertTrue("selected_member ... ok" in test.stdout)
+                test = self.invoke("test", "--workspace", "--exclude=broken", **env)
+                self.assertTrue("selected_member ... ok" in test.stdout)
+                bad = self.invoke("build", "-pbroken", ok=False, **env)
+                self.assertTrue("excluded workspace member" in bad.stderr)
+                bad = self.invoke("b", "-prunner", ok=False,
+                                  RUSTFLAGS="-Zcodegen-backend=llvm", **env)
+                self.assertTrue("conflicting" in bad.stderr)
+                for alias in ("b", "r", "t"):
+                    bad = self.invoke(alias, "--config", "build.jobs=1", ok=False, **env)
+                    self.assertTrue("inline --config" in bad.stderr)
+
+    def test_rustc_codegen_and_validation(self):
+        self.require_clif()
+        (self.root / "src/lib.rs").write_text(
+            '#[no_mangle] pub fn rustle_value(x:u32) -> u32 { x ^ 3 }')
+        (self.root / "inner.rsp").write_text("-Zcodegen-backend=llvm\n")
+        (self.root / "outer.rsp").write_text("@inner.rsp\n")
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_PYTHON=item, RUSTLE_CLIF_VERSION="Cranelift version: X (rustle-mcount-v1)")
+                unsupported = self.invoke("rustc", ok=False, RUSTLE_ENGINE="", **env)
+                self.assertTrue("RUSTLE_ENGINE=cranelift" in unsupported.stderr)
+                for args, expected in (
+                    (("--sysroot", "other"), "sysroot"),
+                    (("--sysroot=other",), "sysroot"),
+                    (("-Z", "codegen_backend=llvm"), "conflicting backend"),
+                    (("-Zcodegen-backend=llvm",), "conflicting backend"),
+                    (("--Z=codegen_backend=llvm",), "conflicting backend"),
+                    (("-vZ", "codegen-backend=llvm"), "conflicting backend"),
+                    (("-OgClinker=cc",), "conflicting backend"),
+                    (("--codegen=linker=other",), "conflicting backend"),
+                    (("@outer.rsp",), "response file"),
+                    (("-Clink-arg=@outer.rsp",), "response file"),
+                    (("-C", "link-args=-Wl,@outer.rsp"), "response file"),
+                    (("-Clto=y",), "Cranelift does not support"),
+                    (("-Zinstrument-mcount",), "does not support `instrument-mcount`"),
+                    (("-Z", "stack_protector=all"), "does not support `stack-protector`"),
+                    (("--codegen=passes=sancov-module",), "does not support `passes`"),
+                ):
+                    with self.subTest(args=args):
+                        bad = self.invoke("rustc", "--lib", "--", *args, ok=False, **env)
+                        self.assertTrue(expected in bad.stderr)
+                obj = self.root / f"sample-{item}.o"
+                meta = self.root / f"sample-{item}.rmeta"
+                build = self.invoke("rustc", "--lib", "--", "-Ctarget-cpu=native",
+                                    "-Clinker-plugin-lto=off", "-Zstack-protector=none",
+                                    "-Ccodegen-units=1", f"--emit=obj={obj},metadata={meta}", **env)
+                self.assertEqual(obj.read_bytes()[:4], b"\x7fELF")
+                self.assertTrue(meta.stat().st_size > 0)
+                self.assertTrue(b"rustle_value" in obj.read_bytes())
+                self.assertTrue('"llvm":false' in build.stderr)
+                cfg = self.invoke("rustc", "--lib", "--", "-Ctarget-cpu=native",
+                                  "--cfg", "rustle_probe", "--print", "cfg", **env)
+                self.assertIn("rustle_probe", cfg.stdout.splitlines())
+
+    def test_doc_and_rustdoc(self):
+        self.require_clif()
+        macro = self.root / "maker"
+        (macro / "src").mkdir(parents=True)
+        (macro / "Cargo.toml").write_text(
+            '[package]\nname="maker"\nversion="0.1.0"\nedition="2021"\n[lib]\nproc-macro=true\n')
+        (macro / "src/lib.rs").write_text("""
+extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro] pub fn generate(_: TokenStream) -> TokenStream {
+    "pub fn generated() -> u8 { 42 }".parse().unwrap()
+}
+""")
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[dependencies]\nmaker={path="maker"}\n')
+        (self.root / "build.rs").write_text(
+            'fn main(){println!("cargo:rustc-env=TAG=BuildMarker");}')
+        (self.root / "src/lib.rs").write_text(
+            'maker::generate!(); #[doc=env!("TAG")] pub fn marker(){} fn hidden(){}')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_PYTHON=item)
+                out = self.root / ("docs-" + item)
+                flags = ("--lib", "--target-dir", str(out))
+                for command in ("d", "rustdoc"):
+                    unsupported = self.invoke(command, ok=False, RUSTLE_ENGINE="", **env)
+                    self.assertTrue("RUSTLE_ENGINE=cranelift" in unsupported.stderr)
+                public = self.invoke("d", "--no-deps", *flags, **env)
+                self.assertTrue("rustle-clif: rustdoc" in public.stderr)
+                self.assertGreaterEqual(public.stderr.count("rustle-clif: host"), 2)
+                self.assertTrue(any(out.rglob("clif_app/fn.generated.html")))
+                self.assertTrue(any("BuildMarker" in p.read_text()
+                                    for p in out.rglob("clif_app/fn.marker.html")))
+                self.assertFalse(any(out.rglob("clif_app/fn.hidden.html")))
+                private = self.invoke("rustdoc", *flags, "--", "--document-private-items", **env)
+                self.assertTrue("rustle-clif: rustdoc" in private.stderr)
+                self.assertTrue(any(out.rglob("clif_app/fn.hidden.html")))
+                bad = self.invoke("doc", *flags, ok=False, RUSTDOCFLAGS="-Zcodegen-backend=llvm", **env)
+                self.assertTrue("conflicting backend" in bad.stderr)
+                bad = self.invoke("rustdoc", *flags, "--", "--codegen", "linker=cc", ok=False, **env)
+                self.assertTrue("conflicting backend" in bad.stderr)
+                bad = self.invoke("rustdoc", *flags, "--", "-Zemit_stack_sizes", ok=False, **env)
+                self.assertIn("does not support `emit-stack-sizes`", bad.stderr)
+                bad = self.invoke("test", "--doc", "--target-dir", str(out), ok=False,
+                                  RUSTDOCFLAGS="--doctest-build-arg=-Zcf-protection=branch", **env)
+                self.assertIn("does not support `cf-protection`", bad.stderr)
+
+    def test_check_all_targets(self):
+        self.require_clif()
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[profile.quick]\ninherits="dev"\ndebug=0\n')
+        (self.root / "build.rs").write_text('fn main(){println!("cargo:rustc-env=CHECK_TAG=ok");}')
+        (self.root / "src/main.rs").write_text('fn main(){let _ = env!("CHECK_TAG");}')
+        for directory, name, source in (
+            ("tests", "integration", '#[test] fn never_run(){panic!()}'),
+            ("examples", "sample", 'fn main(){panic!()}'),
+            ("benches", "timing", '#[test] fn never_run(){panic!()}'),
+        ):
+            (self.root / directory).mkdir()
+            (self.root / directory / f"{name}.rs").write_text(source)
+        example = self.root / "examples/sample.rs"
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_PYTHON=item)
+                rejected = self.invoke("c", ok=False, RUSTLE_ENGINE="", **env)
+                self.assertTrue("RUSTLE_ENGINE=cranelift" in rejected.stderr)
+                rejected = self.invoke("c", "--config=build.jobs=1", ok=False, **env)
+                self.assertTrue("inline --config" in rejected.stderr)
+                rejected = self.invoke("check", "--all-targets", ok=False,
+                                       RUSTFLAGS="-Zcodegen-backend=llvm", **env)
+                self.assertTrue("conflicting" in rejected.stderr)
+                example.write_text('fn main(){let _: u8 = "not a byte";}')
+                self.invoke("c", "--profile=quick", **env)
+                broken = self.invoke("check", "--all-targets", "--profile=quick", ok=False, **env)
+                self.assertTrue("E0308" in broken.stderr and "examples/sample.rs" in broken.stderr)
+                example.write_text('fn main(){panic!()}')
+                checked = self.invoke("c", "--all-targets", "--profile=quick",
+                                      "--message-format=json", **env)
+                artifacts = [row for line in checked.stdout.splitlines()
+                             if (row := json.loads(line))["reason"] == "compiler-artifact"
+                             and "custom-build" not in row["target"]["kind"]]
+                self.assertEqual({a["target"]["name"] for a in artifacts},
+                                 {"clif_app", "sample", "integration", "timing"})
+                self.assertTrue(all(a["executable"] is None for a in artifacts))
+
+    def test_bench_and_custom_harness(self):
+        self.require_clif()
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[[bench]]\nname="custom"\nharness=false\n'
+                           '[[test]]\nname="runner"\nharness=false\n'
+                           '[profile.quick]\ninherits="dev"\ndebug=0\n')
+        (self.root / "benches").mkdir()
+        (self.root / "tests").mkdir()
+        harness = """
+fn main() {
+    assert!(cfg!(test));
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    assert!(args.iter().any(|s| s == "--user-arg"));
+    assert!(!args.iter().any(|s| s == "--offline" || s == "--target"));
+    println!("bench={} debug={}", args.iter().any(|s| s == "--bench"), cfg!(debug_assertions));
+}
+"""
+        (self.root / "benches/custom.rs").write_text(harness)
+        (self.root / "tests/runner.rs").write_text(harness)
+        (self.root / "benches/standard.rs").write_text("""
+#![feature(test)]
+extern crate test;
+#[bench] fn increment(b: &mut test::Bencher) { b.iter(|| test::black_box(41) + 1); }
+""")
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_PYTHON=item)
+                unsupported = self.invoke("bench", ok=False, RUSTLE_ENGINE="", **env)
+                self.assertTrue("RUSTLE_ENGINE=cranelift" in unsupported.stderr)
+                built = self.invoke("bench", "--bench=custom", "--no-run", **env)
+                self.assertFalse("bench=true" in built.stdout)
+                traces = [json.loads(line[8:]) for line in built.stderr.splitlines()
+                          if line.startswith("rustle: {")]
+                self.assertTrue(traces and all(t["backend"] == "cranelift" and
+                                                not t["llvm"] and not t["llvm_items"] for t in traces))
+                run = self.invoke("bench", "--bench", "custom", "--", "--user-arg", **env)
+                self.assertEqual(run.stdout.strip(), "bench=true debug=false")
+                listed = self.invoke("bench", "--bench", "standard", "--profile=quick",
+                                     "--", "--list", **env)
+                self.assertTrue("increment: benchmark" in listed.stdout)
+                test = self.invoke("test", "--test", "runner", "--", "--user-arg", **env)
+                self.assertEqual(test.stdout.strip(), "bench=false debug=true")
+                failed = self.invoke("bench", "--no-run", RUSTFLAGS="-Clto=thin", ok=False, **env)
+                self.assertTrue("Cranelift does not support" in failed.stderr)
+
     def test_custom_profile_and_target_selection(self):
         self.require_clif()
         with (self.root / "Cargo.toml").open("a") as manifest:
@@ -440,10 +676,75 @@ class CraneliftCLI(unittest.TestCase):
                                   RUSTFLAGS="-Zsanitizer=address", **env)
                 self.assertTrue("Cranelift does not support" in san.stderr)
 
+    def test_instrumentation_aliases(self):
+        # Exercise both rustc wrappers before compiler validation. Cargo and
+        # rustdoc can forward split flags or underscore spellings.
+        env = dict(self.env, RUSTLE_WRAPPING="1", RUSTLE_CLIF_BACKEND="clif")
+        good = ("-Clto=off", "--codegen=lto=false", "-C", "lto=n", "-Zthinlto=no",
+                "-Zsplit_lto_unit=false", "-Zdylib-lto=n", "-Cinstrument_coverage=n",
+                "-Cinstrument-coverage=0", "-Zinstrument-xray=off", "-Zinstrument-xray=never", "-Zinstrument_mcount=no",
+                "-Clinker-plugin-lto=off", "-Cembed-bitcode=no", "-Zstack-protector=none",
+                "-Zcf-protection=none", "-Zcf-protection=n", "-Zemit-stack-sizes=false",
+                "-Zpatchable-function-entry=0,0", "-Zllvm-time-trace=off", "-Cpasses=",
+                "-Ztime-passes", "-Zmir-enable-passes=+SimplifyCfg-initial",
+                "-Zfunction-return=keep", "-Zretpoline=no", "-Zretpoline-external-thunk=off",
+                "-Zindirect-branch-cs-prefix=false", "-Ctarget-feature=+sse2")
+        for wrapper in (CLI, ROOT / "bin/rustle-cli.py"):
+            with self.subTest(wrapper=wrapper.name):
+                result = subprocess.run([wrapper, "echo", *good], cwd=self.root, env=env,
+                                        text=True, capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 0)
+                self.assertTrue(result.stdout.startswith("-Zcodegen-backend=clif "))
+            for markers, flags, success in (
+                ("(rustle-sizes-v1) (rustle-ssp-v1) (rustle-mcount-v1)",
+                 ["-Zemit-stack-sizes", "-Zstack-protector=all", "-Zinstrument-mcount"], True),
+                ("(rustle-ssp-v1) (rustle-sizes-v1)", ["-Zstack-protector=strong", "-Zemit-stack-sizes=yes"], True),
+                ("(rustle-pfe-v1) (rustle-mcount-v1)", ["-Zpatchable_function_entry=13,4"], True),
+                ("(rustle-pfe-v1)", ["-Zemit-stack-sizes"], False),
+                ("(rustle-sizes-v1)", ["-Zpatchable-function-entry=1"], False),
+                ("(rustle-mcount-v1)", ["-Zemit-stack-sizes"], False),
+                ("(rustle-ssp-v1)", ["-Zinstrument-mcount"], False),
+                ("(rustle-sizes-v1)", ["-Zstack-protector=all"], False),
+                ("(rustle-sizes-v1)-suffix", ["-Zemit-stack-sizes"], False),
+                ("(rustle-mcount-v1) extra", ["-Zinstrument-mcount"], False),
+            ):
+                version = "Cranelift version: X " + markers
+                with self.subTest(wrapper=wrapper.name, markers=markers):
+                    result = subprocess.run([wrapper, "echo", *flags], cwd=self.root,
+                                            env=dict(env, RUSTLE_CLIF_VERSION=version),
+                                            text=True, capture_output=True, timeout=15)
+                    self.assertEqual(result.returncode == 0, success)
+            for mode, success in (("", True), ("=yes", True), ("=fentry", False), ("=fentry-record", False)):
+                with self.subTest(wrapper=wrapper.name, mcount=mode):
+                    result = subprocess.run([wrapper, "echo", "-Zinstrument-mcount" + mode], cwd=self.root,
+                                            env=dict(env, RUSTLE_CLIF_VERSION="Cranelift version: X (rustle-mcount-v1)"),
+                                            text=True, capture_output=True, timeout=15)
+                    self.assertEqual(result.returncode == 0, success)
+            for flags in (("-Clto=y",), ("--codegen", "lto=yes"), ("-Z", "thinlto=on"),
+                          ("-Zdylib_lto",), ("-Zsplit-lto-unit=true",),
+                          ("-Zinstrument_mcount=fentry",), ("-Zinstrument-xray=y",),
+                          ("-Clinker-plugin-lto",), ("-Clinker-plugin-lto=plugin.so",),
+                          ("-Zautodiff=Enable",), ("-Zoffload=Host=target",),
+                          ("-Zfunction_return=thunk-extern",), ("-Zindirect-branch-cs-prefix",),
+                          ("-Zretpoline=yes",), ("-Zretpoline-external-thunk",),
+                          ("-Zllvm-target-feature=+avx2",),
+                          ("-Zcf-protection=full",), ("-Zstack_protector=strong",),
+                          ("-Zpatchable-function-entry=8,2",), ("-Zemit-stack-sizes",),
+                          ("-Cembed_bitcode=yes",), ("-C", "passes=off"), ("-Cremark=all",),
+                          ("-Zllvm-time-trace",), ("-Ztime-llvm-passes",), ("-Zprint-llvm-passes",),
+                          ("-Zverify-llvm-ir",), ("-Zlint-llvm-ir",), ("-Zllvm-module-flag=a:1:b",),
+                          ("--codegen=profile_sample_use=off",), ("-Cinstrument_coverage=all",)):
+                with self.subTest(wrapper=wrapper.name, flags=flags):
+                    result = subprocess.run([wrapper, "true", *flags], cwd=self.root, env=env,
+                                            text=True, capture_output=True, timeout=15)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertTrue("Cranelift does not support" in result.stderr)
+
     def test_no_conflicting_codegen(self):
         self.require_clif()
         for item in ("0", "1"):
-            for flags in ("-Clinker=cc", "-Clink-arg=-fuse-ld=lld", "-Zcodegen-backend=llvm"):
+            for flags in ("-Clinker=cc", "-Clink-arg=-fuse-ld=lld", "-Zcodegen-backend=llvm",
+                          "--codegen=linker=other", "-Zcodegen_backend=other"):
                 with self.subTest(python=item, flags=flags):
                     failed = self.invoke("build", ok=False, RUSTLE_PYTHON=item, RUSTFLAGS=flags)
                     self.assertTrue("conflicting" in failed.stderr, "missing conflict diagnostic")
@@ -514,7 +815,9 @@ use proc_macro::TokenStream;
 #[proc_macro] pub fn input(_: TokenStream) -> TokenStream { "41u8".parse().unwrap() }
 ''')
         with (self.root / "Cargo.toml").open("a") as manifest:
-            manifest.write('[dependencies]\nmaker={path="maker"}\n')
+            manifest.write('[workspace]\nmembers=["maker"]\n[dependencies]\nmaker={path="maker"}\n'
+                           '[profile.no-lto]\ninherits="dev"\nlto="off"\n'
+                           '[profile.default-lto]\ninherits="dev"\nlto=false\n')
         (self.root / "build.rs").write_text(
             'fn main(){println!("cargo:rustc-env=TAG={}", std::env::var("CARGO_CFG_PANIC").unwrap());}')
         (self.root / "src/lib.rs").write_text('''
@@ -530,7 +833,9 @@ pub fn answer() -> u8 { flip(maker::input!()) }
             'println!("ok {}",clif_app::answer());}')
         for item in ("0", "1"):
             with self.subTest(python=item):
-                run = self.invoke("run", RUSTLE_PYTHON=item)
+                profile = "no-lto" if item == "0" else "default-lto"
+                run = self.invoke("run", "-p", "clif_app", "--profile", profile,
+                                  RUSTLE_PYTHON=item, RUSTFLAGS="-Cinstrument-coverage=n")
                 self.assertEqual(run.stdout.strip(), "ok 42")
                 self.assertGreaterEqual(run.stderr.count("rustle-clif: host"), 2)
                 tests = self.invoke("test", RUSTLE_PYTHON=item)

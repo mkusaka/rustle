@@ -1,0 +1,114 @@
+"""Compare single-shot Cargo to a running Rustle watcher, from edit to outcome."""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import runpy
+import select
+import signal
+import statistics
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+bench = runpy.run_path(str(ROOT / "tools/bench-hosted-edits.py"))
+environment = runpy.run_path(str(ROOT / "tools/check-portable-edits.py"))["environment"]
+
+
+def outcome(proc, action, expected):
+    # A marker is emitted after Cargo exits. Require new rustc work, not
+    # simply a successful no-op caused by an unrelated filesystem event.
+    deadline = time.monotonic() + 180
+    marker = f"rustle: cargo {action} exit status: 0, waiting for edits\n".encode()
+    data = bytearray()
+    while not data.endswith(marker):
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([proc.stdout], [], [], left)[0]:
+            raise RuntimeError("watch timeout")
+        block = os.read(proc.stdout.fileno(), 65536)
+        if not block or b", waiting for edits\n" in data + block and not (data + block).endswith(marker):
+            raise RuntimeError("watch or Cargo failed")
+        data.extend(block)
+    end = time.monotonic_ns()
+    lines = data.decode().splitlines()
+    if [s for s in lines if s.startswith("result=")] != ["result=" + expected]:
+        raise RuntimeError("incorrect output after edit")
+    if action == "test" and "test result: ok. 1 passed; 0 failed;" not in data.decode():
+        raise RuntimeError("missing successful test")
+    units = [json.loads(s[8:]) for s in lines if s.startswith("rustle: {")]
+    if ("rustle: resident compiler status 0" not in lines or not units
+            or not any(u["rattle_functions"] for u in units)
+            or any(u["backend"] != "cranelift" or u["llvm"] or u["llvm_items"] for u in units)):
+        raise RuntimeError("expected fresh resident Quick and Cranelift codegen")
+    return end
+
+
+def compare(folder, opts, name):
+    stock = {k: v for k, v in os.environ.items()
+             if not k.startswith(("RUSTLE_", "RUSTC", "RUSTDOC", "CARGO_BUILD_", "CARGO_PROFILE_"))
+             and k not in ("CARGO_TARGET_DIR", "CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS")}
+    stock.update(CARGO_INCREMENTAL="1", CARGO_PROFILE_DEV_DEBUG="0")
+    crates = bench["CRATES"]
+    archive = crates["package"](name, folder, stock, opts.fetch) if name == "shlex" else None
+    control = bench["fixture"](folder / "llvm", archive, opts.n + 1)
+    root, source, edits, args = bench["fixture"](folder / "watch", archive, opts.n + 1)
+    source.write_text(edits[0][0])
+    if not archive:
+        subprocess.run(["cargo", crates["TOOLCHAIN"], "generate-lockfile", "--offline"],
+                       cwd=root, env=stock, check=True, capture_output=True)
+    trace = folder / "links"
+    env = environment(opts.host.resolve(strict=True), opts.portable.resolve(strict=True), False)
+    env.update(RUSTLE_RESIDENT="1", RUSTLE_MODE="daemon", RUSTLE_SOCKET=str(folder / "ipc/d"),
+               RUSTLE_LINK_TRACE=str(trace))
+    command = ["cargo", "rustle", "watch", "--run-tests" if archive else "--run",
+               "--offline", "--quiet", "--target", crates["TARGET"], *args[1:]]
+    samples = {"llvm": [], "resident-watch": []}
+    proc = subprocess.Popen(command, env=env, cwd=root, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        outcome(proc, args[0], edits[0][1])
+        bench["run"](control, "llvm", stock, 0, trace)
+        for step, (text, expected) in enumerate(edits[1:], 1):
+            for mode in (list(samples) if step % 2 else reversed(samples)):
+                if mode == "llvm":
+                    ms = bench["run"](control, mode, stock, step, trace)["ms"]
+                else:
+                    start = time.monotonic_ns()
+                    source.write_text(text)
+                    ms = (outcome(proc, args[0], expected) - start) / 1e6
+                samples[mode].append(ms)
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=10)
+        if Path(env["RUSTLE_SOCKET"]).exists():
+            subprocess.run([ROOT / "bin/rustle-driver", "daemon", "stop"],
+                           env=dict(env, RUSTLE_ENGINE="direct"), check=True,
+                           capture_output=True, timeout=10)
+    events = [json.loads(s) for s in trace.read_text().splitlines()]
+    if len(events) != opts.n + 1:
+        raise RuntimeError("unexpected link count")
+    for mode, times in samples.items():
+        row = dict(package=archive.stem if archive else "std-32", mode=mode, samples=len(times),
+                   median_ms=round(statistics.median(times), 2),
+                   p95_ms=round(sorted(times)[math.ceil(.95 * len(times)) - 1], 2))
+        if mode != "llvm":
+            row["delta_links"] = sum(e["hit"] for e in events[1:])
+        print(json.dumps(row), flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-n", type=int, default=30)
+    parser.add_argument("--package", choices=("std", "shlex"), action="append")
+    parser.add_argument("--fetch", action="store_true")
+    parser.add_argument("--portable", type=Path, default=ROOT / "target/portable")
+    parser.add_argument("--host", type=Path, default=ROOT / "target/host")
+    opts = parser.parse_args()
+    if not 1 <= opts.n <= 799:
+        parser.error("expected 1..799 edits")
+    for name in opts.package or ("std", "shlex"):
+        with tempfile.TemporaryDirectory() as tmp:
+            compare(Path(tmp), opts, name)

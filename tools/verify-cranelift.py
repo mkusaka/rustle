@@ -25,7 +25,28 @@ def require(value, message):
         raise RuntimeError(message)
 
 
-def run(root, env, args, data="", *, strict=False, timeout=900):
+def failure_summary(result, reference=()):
+    # Emit only classifications and test identifiers already present in the
+    # trusted control. Compiler messages, panic payloads and paths stay local.
+    failed = set(re.findall(r"^test (.+) \.\.\. FAILED$", result.stdout, re.M))
+    names = sorted(name for name, _ in reference if name in failed
+                   and re.fullmatch(r"[a-zA-Z0-9_]+(?:::[a-zA-Z0-9_]+)*", name))
+    kinds = {
+        "tests": "running " in result.stdout and " tests" in result.stdout,
+        "compiler": "could not compile" in result.stderr,
+        "ice": "internal compiler error" in result.stderr,
+        "link": "linking with" in result.stderr,
+        "abort": "SIGABRT" in result.stderr,
+        "segfault": "SIGSEGV" in result.stderr,
+        "stack_overflow": "overflowed its stack" in result.stderr,
+        "disk_full": "No space left on device" in result.stderr,
+        "killed": "SIGKILL" in result.stderr,
+    }
+    return json.dumps(dict(exit=result.returncode, failed=len(failed), tests=names[:20],
+                           stages=[k for k, v in kinds.items() if v]))
+
+
+def run(root, env, args, data="", *, strict=False, timeout=900, reference=()):
     with tempfile.TemporaryDirectory() as tmp:
         logs = Path(tmp)
         child = dict(env, LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(logs / "loader"))
@@ -35,7 +56,8 @@ def run(root, env, args, data="", *, strict=False, timeout=900):
                                 timeout=timeout)
         if result.returncode and not env.get("CI"):
             print(result.stderr[-3000:])
-        require(result.returncode == 0, "Rustle build or execution failed")
+        if result.returncode:
+            raise RuntimeError("Rustle build or execution failed " + failure_summary(result, reference))
         # LD_DEBUG_OUTPUT contains resolved paths. Retain only boolean observations.
         objects = {line.split("calling init:", 1)[1].strip().split("/")[-1]
                    for path in logs.glob("loader.*") for line in path.read_text(errors="replace").splitlines()

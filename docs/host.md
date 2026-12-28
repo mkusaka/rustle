@@ -38,6 +38,89 @@ parallelism. For a local source archive, set `RUSTLE_HOST_ARCHIVE` to the
 matching `rustc-nightly-src.tar.xz`. The bootstrap checks its SHA-256 and
 commit even when it is supplied locally.
 
+## Rebuild from a staged host
+
+An existing Rustle host from the pinned revision can compile another host
+without running rustup or loading the nightly LLVM driver. Use a fresh
+destination. The seed and its standard library stay in place.
+
+```bash
+tools/test-host-seed.sh target/host
+RUSTLE_HOST_SEED=target/host tools/bootstrap-host.sh target/host-next
+tools/build-portable.sh target/host-next target/portable-next
+```
+
+The seed path uses the same checksum-verified source archive for the
+compiler and rustdoc. Set `RUSTLE_HOST_ARCHIVE` to a local copy to avoid
+downloading it. Cargo still needs the packages in both lockfiles. The
+seed's Cargo and Cranelift build the new driver and backend with GNU
+binutils. The new compiler builds rustdoc against its own private metadata.
+The builder checks the seed's host triple, compiler commit and runtime
+dependencies. It copies the seed's host standard library and leaves out
+sanitizer runtime archives. The portable builder compiles target libraries
+separately.
+
+The smoke test rejects a mismatched compiler and an invalid archive,
+checks the copied library layout, builds a proc macro and a small
+`rustc_private` driver, and runs a doctest through that driver. It does
+not build a complete second compiler.
+
+## Select Rustle with rustup
+
+After building the portable host and product, run this from a normal
+rustup shell in the checkout.
+
+```bash
+tools/link-toolchain.sh
+cargo +rustle check --all-targets --manifest-path examples/hosted/Cargo.toml
+cargo +rustle test --manifest-path examples/features/Cargo.toml
+```
+
+The link is opt-in. The installer rejects occupied names and keeps your
+default toolchain. For custom paths or an additional installation use
+`tools/link-toolchain.sh HOST PRODUCT NAME`, then `cargo +NAME run`.
+The checkout, host, product and generated directory under
+`target/toolchains` must remain in place. Unregister with
+`rustup toolchain uninstall rustle` before moving the checkout.
+
+Place the Cargo subcommand first, then any flags. The shim sends build,
+check, run, test, bench, doc, rustdoc, rustc, watch and nextest through
+the portable CLI. It also accepts Cargo's short aliases b, c, d, r and t.
+It forwards a small set of Cargo operations such as metadata and fetch
+to the host Cargo. Other commands fail explicitly. Use ordinary Cargo
+for project creation and other tools. Direct `rustc +rustle` and
+`rustdoc +rustle` select the host binaries and their host sysroot.
+Use `cargo +rustle rustc` for Rustle's project backend and target sysroot.
+
+Run `tools/test-toolchain.sh HOST PRODUCT` to test registration in a
+temporary rustup home, argument forwarding, libtest and the loader trace.
+
+## Use Ohm Cargo with the portable compiler
+
+In a fresh Bash shell, use an Ohm distribution registered as `ohm` and
+a Rustle toolchain registered by `tools/link-toolchain.sh` from the same
+checkout. Keep rustup's Cargo proxy on PATH.
+
+```bash
+source tools/activate-ohm.sh
+printf 'Hello\n' | cargo +ohm rustle run --manifest-path examples/hosted/Cargo.toml -- 32
+cargo +ohm rustle test --manifest-path examples/features/Cargo.toml
+```
+
+The first command after activation prints `hELLO`. For a custom Rustle
+registration, pass its name to `source tools/activate-ohm.sh`. Activation
+is local to that shell. It selects the matching portable product and sets
+`RUSTLE_TOOLCHAIN` to that registration. Ohm Cargo handles the workspace
+with Ohm defaults disabled. The staged compiler, backend and rustdoc handle
+compilation, build scripts, proc macros and doctests. Ohm's own rustc and
+its single-binary MIR bridge are separate from this path.
+
+Run `tools/test-ohm-portable.sh HOST PRODUCT` from a rustup shell to exercise
+both example projects with an isolated rustup home. The script checks
+watch rebuilds, runs nextest when installed and inspects backend traces
+and loaded libraries for unexpected LLVM dependencies.
+The installed Ohm distribution and the default toolchain stay unchanged.
+
 ## Scope of the checks
 
 [The host builder](../tools/bootstrap-host.sh) uses the 2026-11-13
@@ -82,10 +165,11 @@ LTO are unsupported. An application can also invoke external tools such as
 Clang from a build script. The runtime dependency checks apply to the
 inspected binaries, not to arbitrary subprocesses.
 
-The initial nightly, its prebuilt host standard library and Cargo remain
-bootstrap inputs. The nightly uses LLVM to produce the new compiler and
-rustdoc. A host that can subsequently run without libLLVM does not imply
-an LLVM-free bootstrap or a proof of code generation correctness.
+The initial bootstrap uses the nightly LLVM driver to build the compiler
+and rustdoc. Rebuilding with `RUSTLE_HOST_SEED` avoids that driver while
+reusing prebuilt Cargo and host standard libraries. This preserves the
+original bootstrap provenance. These checks do not prove code generation
+correctness.
 
 The staged backend lowers the high half of signed and unsigned 16-bit
 vector products by widening each lane before multiplication. The
@@ -111,31 +195,104 @@ Cranelift-only host. The audit reports which route was used.
 
 ## Native interoperation checks
 
-The staged backend's x86-64 Linux tests include C callers built by GCC,
-struct returns, a C frame on an unwind path and scalar variadic arguments
-in registers and on the stack. `VaList::next_arg` supports promoted 32-bit
-and 64-bit integers, pointers and doubles. Run
+These checks target ahead-of-time code generation for x86-64 GNU/Linux
+with the 64-bit System V ABI. The stack, variadic and vector adapters
+are specific to this calling convention. The tests include C callers built
+by GCC, struct returns, a C frame on an unwind path and scalar variadic
+arguments in registers and on the stack.
+
+`VaList::next_arg` supports promoted 32-bit and 64-bit integers, pointers
+and doubles. On the pinned nightly the
+`c_variadic_int128` and `f128` features also enable 128-bit integer and
+quad-precision arguments respectively. Forwarding a list to C retains
+the full 128 bits of each XMM register. Use a C helper to consume
+aggregates, SIMD values or x87 `long double` from a forwarded list.
+The Rust `next_arg` implementation only handles the scalar types above.
+
+The [extended ABI checks](../tools/ffi-varargs/extended.rs) cover odd-sized
+aggregates, `f16`, `f16b`, `f128` and x86-64 Linux `long double`. Rust's
+`x87_f80` uses a 16-byte argument slot with ten data bytes and returns
+through the x87 register stack. It is distinct from IEEE binary128.
+
+For 32-byte and 64-byte vectors passed by value, build both sides with
+matching vector features and run on a CPU that supports them. The
+[wide vector checks](../tools/ffi-varargs/wide-varargs.rs) exercise fixed
+arguments in YMM or ZMM registers and unnamed arguments on the stack.
+Other wide vector layouts may be rejected.
+
+There is a known GCC interoperability issue with very short vectors. In a
+variadic call with a fixed 2-byte or 4-byte `signed char` vector, GCC passed
+the vector in an integer register. Both the pinned LLVM backend and Rustle
+expected an XMM register. The 8-byte case passed. For the shorter widths,
+use a scalar or a struct with the same C layout on both sides.
+
+## ELF data sections and thread-local storage
+
+On this host the [static data checks](../tools/test-const-pool.rs) cover
+named thread-local storage (TLS), an initializer in `.init_array`, and a
+TLS pointer that needs a relocation. Zero-filled `.bss`, `.tbss` and their
+dot-suffixed subsections use ELF `NOBITS` storage. A nonzero initializer or
+a relocation in such a section produces a diagnostic. Place initialized
+TLS in `.tdata` or one of its subsections.
+
+For Linux GNU targets, the object writer sets the GNU OSABI when a static
+requires `SHF_GNU_RETAIN` and the object has no other OSABI. This lets GNU
+ld honor retention during section garbage collection. The
+[verifier](../tools/verify-clif.py) checks the linked executable for two
+unreferenced `#[used]` statics in the same BSS subsection and one in a
+custom initialized section. This check covers objects included in the
+link. Archive member selection remains a separate linker decision.
+
+## CPU feature checks
+
+Run
 `python3 tools/test-feature-crate.py --fetch` to check that an explicit
 `+avx2` reaches a locked `no_std` dependency on a compatible machine.
 
 The baseline CPU build supports runtime dispatch to the unsafe stdarch
 `cmpxchg16b` operation. Callers must check CPU support and ensure the
-operand is aligned and writable. With `-Ctarget-feature=+cmpxchg16b`,
-the backend also uses Cranelift's 128-bit atomic instructions. The target
-specification still determines whether the standard library exposes
-`AtomicU128`.
+operand is aligned and writable. A function annotated with
+`#[target_feature(enable = "cmpxchg16b")]` can use 128-bit atomic intrinsics
+without enabling the feature for the whole crate. The backend uses locked
+compare-exchange loops for stores and read-modify-write operations and a
+single locked compare-exchange for a load. These operations provide
+sequential consistency even when weaker ordering was requested.
+
+With `-Ctarget-feature=+cmpxchg16b`, the backend uses Cranelift's native
+128-bit atomic instructions. The target specification still determines
+whether the standard library exposes `AtomicU128`.
 
 ## Explicit tail calls on x86-64
 
-The staged compiler implements direct self recursion with a MIR back
-edge after copying the new arguments into temporary storage. For nightly
-`extern "tail"`, it also uses Cranelift's tail convention for direct
-and function-pointer transfers with direct argument and result layouts.
-The [recursion checks](../tools/test-tail-calls.rs) exercise both forms
-at two optimization levels. The x86-64 backend retains frame pointers
-because Cranelift needs them for these transfers, including generic code
-imported from other crates. This choice can affect register allocation.
+The staged compiler lowers direct self recursion to a loop. On x86-64 Linux,
+ordinary Rust and C functions can also use `become` across functions, through
+function pointers and via virtual dispatch. A tracked callee uses rustc's
+function-pointer shim to supply its location. The compiler forwards
+matching indirect Rust arguments and the original return slot. It copies
+stack arguments to temporary storage before a permutation can overwrite
+an incoming value, including spilled 128-bit integers and C aggregates.
 
-Cross-function `become` with the ordinary Rust ABI, virtual tail calls and
-tail transfers requiring indirect argument storage remain unsupported.
+On ordinary returns from such functions, a small assembly routine restores
+System V stack cleanup and result register placement when needed. It has
+unwind information and runs only once at the end of a chain.
+The [recursion checks](../tools/test-tail-calls.rs) cover 100,001 transfers
+on a 128 KiB thread stack, pair and 128-bit returns, panic propagation
+through 64-byte-aligned stack frames, owned strings and arrays. Cranelift requires frame pointers for these
+transfers, which can affect register allocation.
+
+An ordinary tail transfer requires enough incoming stack space and
+alignment for the target. With matching YMM or ZMM layouts the transfer
+also releases the vector adapter's frame before jumping to the target.
+The [vector checks](../tools/ffi-varargs/wide.rs) cover both register
+widths, including a by-value aggregate and unwinding. Nightly
+`extern "tail"` uses the Cranelift tail convention for both participants.
 Build all participants in the experimental tail ABI with the same backend.
+
+## Rust preserve-none ABI
+
+The pinned compiler's unstable `extern "rust-preserve-none"` permits a
+conservative register-saving convention. Rustle uses the ordinary target
+convention for both definitions and calls, including function pointers.
+Build both sides with the same backend. A separately compiled LLVM function
+can use a different register assignment. The preserve-none optimization
+itself is unavailable.

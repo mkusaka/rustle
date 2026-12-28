@@ -194,10 +194,83 @@ pub extern "C" fn apply(x: u32) -> u32 {
             subprocess.run([root / "probe"], cwd=root, env=env, check=True, timeout=10)
 
 
+def cargo_listing(host, env):
+    # Cargo requests an rlib alongside the assembly file. Assemble only
+    # the listing in a separate directory, without any Cargo artifacts.
+    source = r"""
+#![no_std]
+unsafe extern "C" { fn from_c(x: u32) -> u32; }
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_increment(x: u32) -> u32 {
+    unsafe { from_c(x) }.wrapping_add(1)
+}
+// One constant must live at a nonzero offset. Folding its GOTPCREL
+// reference into a section plus offset would select the wrong GOT slot.
+#[unsafe(no_mangle)]
+pub extern "C" fn first_bytes() -> *const u8 { b"first".as_ptr() }
+#[unsafe(no_mangle)]
+pub extern "C" fn second_bytes() -> *const u8 { b"second".as_ptr() }
+core::arch::global_asm!(".text", ".globl call_rust", "call_rust: jmp {}", sym rust_increment);
+"""
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        (root / "src").mkdir()
+        (root / "Cargo.toml").write_text(
+            '[package]\nname="listing"\nversion="0.1.0"\nedition="2024"\n')
+        (root / "src/lib.rs").write_text(source)
+        for profile in ("dev", "release"):
+            out = root / profile
+            out.mkdir()
+            listing = out / "library.s"
+            emit = f"--emit=asm={listing}"
+            if profile == "release":
+                emit += f",obj={out / 'direct.o'},metadata={out / 'library.rmeta'}"
+            # The freestanding object links to a C caller with no Rust unwind runtime.
+            proc = subprocess.run(
+                [host / "bin/cargo", "rustle", "rustc", "--offline", "--lib", "--profile", profile,
+                 "--", "-Cpanic=abort", "-Ccodegen-units=1", emit],
+                cwd=root, env=env, text=True, capture_output=True, timeout=300)
+            traces = [json.loads(line[8:]) for line in proc.stderr.splitlines()
+                      if line.startswith("rustle: {")]
+            if (proc.returncode or not listing.is_file() or not traces or
+                    any(t["backend"] != "cranelift" or t["llvm"] or t["llvm_items"] for t in traces)):
+                if not env.get("CI"):
+                    print(proc.stderr[-2500:])
+                raise SystemExit(f"{profile} Cargo assembly emission failed")
+            text = listing.read_text()
+            if ".incbin" in text or not all(part in text for part in
+                                           ("rust_increment", "call_rust", ".reloc ", ".byte ", "# ")):
+                raise SystemExit(f"{profile} incomplete assembly listing")
+            (out / "caller.c").write_text(
+                "unsigned from_c(unsigned x) { return x + 2; } extern unsigned call_rust(unsigned); "
+                "extern const unsigned char *first_bytes(void), *second_bytes(void); "
+                "int main(void) { return call_rust(39) != 42 || "
+                '  __builtin_memcmp(first_bytes(), "first", 5) || '
+                '  __builtin_memcmp(second_bytes(), "second", 6); }')
+            commands = []
+            if profile == "release":
+                if not (out / "library.rmeta").stat().st_size:
+                    raise SystemExit("Cargo emitted empty Rust metadata")
+                commands.extend([["gcc", "-fuse-ld=bfd", "caller.c", "direct.o", "-o", "direct"],
+                                 ["./direct"]])
+            commands.extend([["as", "--64", "--fatal-warnings", "library.s", "-o", "library.o"],
+                             ["gcc", "-fuse-ld=bfd", "caller.c", "library.o", "-o", "caller"],
+                             ["./caller"]])
+            for cmd in commands:
+                result = subprocess.run(cmd, cwd=out, env=env, capture_output=True, timeout=60)
+                if result.returncode:
+                    if not env.get("CI"):
+                        print(result.stderr.decode(errors="replace")[-2000:])
+                    raise SystemExit(f"{profile} assembly round trip failed at {cmd[0]}")
+            print(f"{profile} Cargo assembly round trip passed", flush=True)
+
+
 def check(host, product):
     env = environment(host, product, False)
     env.update(CARGO_PROFILE_DEV_CODEGEN_UNITS="2", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="2",
                CARGO_INCREMENTAL="0")
+    cargo_listing(host, env)
+    runpy.run_path(str(ROOT / "tools/test-startup.py"))["check"](host, env)
     alias_collisions(host, env)
     local_assembly(host, env)
     cargo = host / "bin/cargo"

@@ -250,10 +250,20 @@ fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
     Err(cmd.exec().into())
 }
 
+// Entries share a parent. Sort and hash the exact OS strings so we don't
+// repeatedly parse path components while fingerprinting the sysroot.
+fn sorted_paths(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut paths = fs::read_dir(dir)?
+        .map(|e| e.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    paths.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+    Ok(paths)
+}
+
 fn identify(path: &Path, key: &mut DefaultHasher) -> Result<()> {
     let info = fs::metadata(path).map_err(|err| format!("{}: {err}", path.display()))?;
     (
-        path,
+        path.as_os_str(),
         info.dev(),
         info.ino(),
         info.len(),
@@ -468,10 +478,20 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     };
     let external = args.first().is_some_and(|a| a == "rustle");
     let command = &args[usize::from(external)..];
-    if !matches!(
-        command.first().map(String::as_str),
-        Some("build" | "run" | "watch" | "test" | "nextest")
-    ) || !var("RUSTC").is_empty()
+    // Resolve Cargo's built-in aliases before applying command-specific checks.
+    let action = match command.first().map(String::as_str) {
+        Some("b") => "build",
+        Some("c") => "check",
+        Some("d") => "doc",
+        Some("r") => "run",
+        Some("t") => "test",
+        Some(
+            name @ ("build" | "check" | "doc" | "rustc" | "rustdoc" | "run" | "watch" | "test"
+            | "bench" | "nextest"),
+        ) => name,
+        _ => return Err(fallback().into()),
+    };
+    if !var("RUSTC").is_empty()
         || env::var_os("RUSTLE_DRIVER")
             .is_some_and(|path| Path::new(&path) != root.join("bin/rustle-driver"))
         || !matches!(
@@ -486,8 +506,12 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         .position(|a| a == "--")
         .unwrap_or(command.len());
     let (flags, tail) = command.split_at(split);
-    let watching = command[0] == "watch";
+    let watching = action == "watch";
     let rerun = watching && flags.iter().any(|s| s == "--run");
+    let retest = watching && flags.iter().any(|s| s == "--run-tests");
+    if rerun && retest {
+        return Err("choose either --run or --run-tests".into());
+    }
     let cargo_home = home("CARGO_HOME", ".cargo")?;
     let mut workspace = None;
     let Some(base) = base_dir(flags, &cargo_home, &mut workspace)? else {
@@ -504,11 +528,14 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     {
         return Err("remove conflicting rustc wrapper".into());
     }
-    let nextest = command[0] == "nextest";
-    let testing = command[0] == "test" || nextest;
+    let nextest = action == "nextest";
+    let testing = matches!(action, "test" | "bench") || nextest || retest;
     let bridge = var("RUSTLE_OHM_MIR") == "1";
     let requested = var("RUSTLE_ENGINE");
     let clif = requested == "cranelift";
+    if matches!(action, "bench" | "check" | "doc" | "rustc" | "rustdoc") && !clif {
+        return Err(format!("use RUSTLE_ENGINE=cranelift with cargo rustle {action}").into());
+    }
     if nextest {
         if !clif || flags.get(1).map(String::as_str) != Some("run") {
             return Err("use RUSTLE_ENGINE=cranelift with cargo rustle nextest run".into());
@@ -546,9 +573,10 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         _ => "0",
     };
     let hosted = mode_hosted != "0";
-    // Cargo build can create libtest harnesses via --all-targets, --tests
-    // and --benches. Cranelift supports the same harnesses as cargo test.
-    let clif_build = clif && (command[0] == "build" || (watching && !rerun));
+    // Cargo build, check, rustc and rustdoc select libtest harnesses via
+    // --all-targets, --tests and --benches.
+    let clif_build =
+        clif && (matches!(action, "build" | "check" | "rustc" | "rustdoc") || (watching && !rerun));
     if !(testing && hosted || clif_build)
         && flags.iter().any(|a| {
             matches!(
@@ -689,11 +717,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     for file in [&exe, &cargo, &compiler, &backend] {
         identify(file, &mut key)?;
     }
-    let mut libraries = fs::read_dir(lib)?
-        .map(|e| e.map(|d| d.path()))
-        .collect::<io::Result<Vec<_>>>()?;
-    libraries.sort();
-    for path in libraries {
+    for path in sorted_paths(&lib)? {
         let name = path.file_name().unwrap().as_encoded_bytes();
         if name == b"librustc_driver.so" || name.starts_with(b"librustc_driver-") {
             identify(&path, &mut key)?;
@@ -715,6 +739,13 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         clif,
         stamp.as_deref(),
     )?;
+    if action == "rustc"
+        && let Some(extra) = tail.get(1..)
+    {
+        // Reject conflicts before Cargo starts host builds. The wrapper
+        // validates the final arguments again, including merged rustflags.
+        cranelift::check_flags(extra, false, &version)?;
+    }
     identify(&driver, &mut key)?;
     // Invoke the runner directly so a workspace Cargo alias cannot replace
     // the subcommand. nextest launches the selected Cargo with our wrapper.
@@ -763,11 +794,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
             "rustle: hosted compatibility uses LLVM for the Rust runtime and unsupported code"
         );
     }
-    let mut paths = fs::read_dir(root.join("rustle"))?
-        .map(|e| e.map(|d| d.path()))
-        .collect::<io::Result<Vec<_>>>()?;
-    paths.sort();
-    for p in paths {
+    for p in sorted_paths(&root.join("rustle"))? {
         if p.extension().is_some_and(|s| s == "py") {
             identify(&p, &mut key)?;
         }
@@ -858,13 +885,15 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     let mut it = flags[1..].iter();
     cmd.arg(if rerun {
         "run"
+    } else if retest {
+        "test"
     } else if watching {
         "build"
     } else {
-        &command[0]
+        action
     });
     while let Some(arg) = it.next() {
-        if rerun && arg == "--run" {
+        if (rerun && arg == "--run") || (retest && arg == "--run-tests") {
             continue;
         }
         if arg == "--target-dir" {
@@ -877,7 +906,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         cmd.args(["--target", TARGET]);
     }
     if clif_abort {
-        if let Some(name) = profile {
+        if let Some(name) = profile.or((action == "bench").then_some("bench")) {
             let name = name.replace('-', "_").to_ascii_uppercase();
             if var(&format!("CARGO_PROFILE_{name}_PANIC")) == "unwind" {
                 return Err("Cranelift abort mode conflicts with panic=unwind".into());
@@ -896,6 +925,8 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         }
     }
     if ohm_cargo {
+        // Nextest's metadata probe does not forward the Cargo -Z flag.
+        cmd.env("CARGO_UNSTABLE_OHM_DEFAULTS", "false");
         cmd.arg("-Zohm-defaults=no");
     }
     cmd.args(tail);
@@ -941,6 +972,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
             workspace,
             &exclude,
             rerun.then_some(out.as_path()),
+            retest,
         )?;
         return Err(fallback().into());
     }
@@ -986,12 +1018,25 @@ mod tests {
     use super::mentions_workspace;
 
     #[test]
+    fn fingerprint_paths_preserve_non_utf8_names() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [b"liba".as_slice(), b"liba.o", b"lib\xfe", b"lib\xff"]
+            .map(|name| dir.path().join(std::ffi::OsStr::from_bytes(name)));
+        for path in paths.iter().rev() {
+            std::fs::write(path, []).unwrap();
+        }
+        assert_eq!(super::sorted_paths(dir.path()).unwrap(), paths);
+    }
+
+    #[test]
     fn dependency_names_are_not_workspace_keys() {
         for text in [
             r#"package = "rustc-std-workspace-core""#,
             "[dependencies.rustc-std-workspace-core]",
             "local_workspace = '1'",
             "workspace2 = '1'",
+            "workspace_workspace = 'workspace-tools'",
         ] {
             assert!(!mentions_workspace(text), "{text}");
         }
@@ -1008,6 +1053,8 @@ mod tests {
             "edition.workspace = true",
             r#"version."workspace" = true"#,
             "dep = { 'workspace' = true }",
+            "rustc-std-workspace-core.workspace = true",
+            "# 日本語\n[workspace]",
         ] {
             assert!(mentions_workspace(text), "{text}");
         }

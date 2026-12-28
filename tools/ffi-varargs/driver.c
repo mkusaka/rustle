@@ -156,3 +156,116 @@ Triple call_vector(void) {
     CacheLine line = {5, 6};
     return rust_vector(v, line, INT64_C(7), 8.0);
 }
+
+// Rust forwards its va_list to C. All 128 bits must survive, including
+// the last register and the first two vectors in the overflow area.
+extern int64_t rust_forward_vectors(int, ...);
+int64_t collect_vectors(va_list ap) {
+    int64_t sum = 0;
+    for (int i = 1; i <= 10; ++i) {
+        Vec2 v = va_arg(ap, Vec2);
+        sum += i * (v[0] + 2 * v[1]);
+    }
+    return sum;
+}
+
+int64_t call_forward_vectors(void) {
+    return rust_forward_vectors(0,
+        (Vec2){1, 2}, (Vec2){2, 4}, (Vec2){3, 6}, (Vec2){4, 8}, (Vec2){5, 10},
+        (Vec2){6, 12}, (Vec2){7, 14}, (Vec2){8, 16}, (Vec2){9, 18}, (Vec2){10, 20});
+}
+
+typedef struct { long double x; } Wrapped;
+typedef struct { _Float16 x; } Half;
+typedef struct { __float128 x; } Quad;
+extern long double rust_extended(long double);
+extern Wrapped rust_wrapped(Wrapped);
+extern Half rust_half(Half);
+extern Quad rust_quad(Quad);
+
+long double ext_add(uint64_t n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    long double x = 1.25L;
+    for (uint64_t i = 0; i < n; ++i) {
+        x += va_arg(ap, long double);
+    }
+    va_end(ap);
+    return x;
+}
+
+long double ext_roundtrip(long double x) {
+    return rust_wrapped((Wrapped){rust_extended(x + 0.25L)}).x + 1.5L;
+}
+
+__float128 ext_total(_Float16 x, __float128 y) {
+    return rust_half((Half){x}).x + rust_quad((Quad){y}).x;
+}
+
+#ifdef __BFLT16_MANT_DIG__
+typedef __bf16 BrainWord;
+#else
+// Older GCC has the same 16-bit SSE calling convention via _Float16.
+// These values are only copied, never converted or evaluated.
+typedef _Float16 BrainWord;
+#endif
+typedef struct { BrainWord bits; } Brain;
+extern Brain rust_flip(BrainWord);
+
+uint16_t c_flip(uint16_t bits) {
+    BrainWord input;
+    __builtin_memcpy(&input, &bits, sizeof(bits));
+    Brain value = rust_flip(input);
+    __builtin_memcpy(&bits, &value.bits, sizeof(bits));
+    return bits;
+}
+
+typedef struct { uint8_t a[3]; } Odd3;
+typedef struct { uint8_t a[11]; } Odd11;
+typedef struct { uint8_t a[19]; } Odd19;
+extern Odd3 rust_three(Odd3, Odd11, Odd19);
+
+Odd11 c_odd(Odd3 a, Odd11 b, Odd19 c) {
+    Odd3 low = rust_three(a, b, c);
+    return (Odd11){{low.a[0], low.a[1], low.a[2], [9] = b.a[9], [10] = c.a[17]}};
+}
+
+extern int32_t rust_va128(uint64_t, __float128, ...);
+#define WIDE(n) ((((unsigned __int128)(n)) << 96) + (n))
+#define Q(n) ((__float128)(n))
+int32_t call_va128(void) {
+    return rust_va128(7, Q(3), WIDE(1), -(__int128)WIDE(2), WIDE(3),
+                      UINT64_C(4), UINT64_C(5), WIDE(6), UINT64_C(7),
+                      Q(1), Q(2), Q(3), Q(4), Q(5), Q(6), Q(7), Q(8), Q(9),
+                      UINT64_C(10));
+}
+
+int32_t check_va128(uint64_t tag, ...) {
+    va_list args;
+    va_start(args, tag);
+    int valid = tag == 7;
+    valid &= va_arg(args, unsigned __int128) == WIDE(1);
+    valid &= va_arg(args, __int128) == -(__int128)WIDE(2);
+    valid &= va_arg(args, unsigned __int128) == WIDE(3);
+    valid &= va_arg(args, uint64_t) == 4;
+    valid &= va_arg(args, uint64_t) == 5;
+    for (int i = 1; i <= 9; ++i)
+        valid &= va_arg(args, __float128) == Q(i);
+    valid &= va_arg(args, uint64_t) == 10;
+    va_end(args);
+    return valid;
+}
+
+// A short vector and a double occupy XMM0 and XMM1. The seventh fixed
+// integer uses the stack before the first optional integer appears.
+typedef float ShortVec __attribute__((vector_size(8)));
+extern int32_t rust_short(ShortVec, double, SEVEN, ...);
+extern int32_t rust_spilled(SEVEN, double, double, double, double, double,
+                           double, double, double, double, ...);
+
+int32_t check_named(void) {
+    return rust_short((ShortVec){1.f, 2.f}, 3., 1, 2, 3, 4, 5, 6, 7,
+                      4., UINT64_C(8), 5., 6., 7., 8., 9., 10.)
+        && rust_spilled(1, 2, 3, 4, 5, 6, 7, 1., 2., 3., 4., 5., 6., 7., 8., 9.,
+                        10., WIDE(11), UINT64_C(12));
+}

@@ -1,0 +1,65 @@
+"""Preserve #[link_section] on x86-64 GNU/Linux functions and SIMD ABI wrappers."""
+from pathlib import Path
+import sys
+
+src = Path(sys.argv[1]) / "src"
+
+
+def replace(file, anchor, new):
+    path = src / file
+    text = path.read_text()
+    if text.count(anchor) != 1:
+        raise SystemExit(f"Unexpected function section anchor in {file}: {anchor}")
+    path.write_text(text.replace(anchor, new))
+
+
+driver = "driver/aot.rs"
+module = "unwind_module.rs"
+replace(driver, "fn make_module(tcx: TyCtxt<'_>, cgu_name: &str)",
+        "fn make_module(tcx: TyCtxt<'_>, cgu_name: &str, named: bool)")
+replace(driver, "make_module(tcx, module_name)", "make_module(tcx, module_name, false)")
+replace(driver, "    let mut module = make_module(tcx, cgu_name.as_str());", """
+    let named = crate::rustle_can_pad(tcx.sess)
+        && !tcx.sess.opts.unstable_opts.function_sections.unwrap_or(tcx.sess.target.function_sections)
+        && mono_items.iter().any(|(item, _)| matches!(item, MonoItem::Fn(instance)
+                if tcx.codegen_instance_attrs(instance.def).link_section.is_some()));
+    let mut module = make_module(tcx, cgu_name.as_str(), named);""")
+replace(driver, "        tcx.sess.opts.unstable_opts.function_sections.unwrap_or(default_function_sections),",
+        "        named || tcx.sess.opts.unstable_opts.function_sections.unwrap_or(default_function_sections),")
+anchor = "    gnu_retain: bool,"
+replace(module, anchor, anchor + """
+    pub(crate) function_sections: rustc_data_structures::fx::FxHashMap<String, String>,""")
+replace(module, "gnu_retain: false,", "gnu_retain: false, function_sections: Default::default(),")
+anchor = "                if let Some(body) = crate::abi::wide_body(tcx, instance) {"
+replace(driver, anchor, """                let wide = crate::abi::wide_body(tcx, instance);
+                if let Some(section) = attrs.link_section
+                    && crate::rustle_can_pad(tcx.sess)
+                {
+                    let name = section.as_str();
+                    if name.is_empty() || name.contains('\\0') {
+                        tcx.dcx().fatal("invalid function section name");
+                    }
+                    let symbol = wide.as_deref().unwrap_or_else(|| tcx.symbol_name(instance).name);
+                    module.module.function_sections.insert(symbol.to_owned(), name.to_owned());
+                }
+                if let Some(body) = wide {""")
+anchor = "    let stack_sizes = module.stack_sizes.is_some();"
+replace(driver, anchor, """    let mut module = module;
+    let function_sections = std::mem::take(&mut module.function_sections);
+""" + anchor)
+anchor = "fn emit_module("
+replace(driver, anchor, Path(__file__).with_suffix(".rs").read_text() + "\n" + anchor)
+replace(driver, "    if stack_sizes {", "    if stack_sizes || !function_sections.is_empty() {")
+anchor = "        rustle_link_stack_sizes(&mut bytes).map_err(|err| err.to_string())?;"
+replace(driver, anchor, """        if stack_sizes {
+            rustle_link_stack_sizes(&mut bytes).map_err(|err| err.to_string())?;
+        }
+        if !function_sections.is_empty() {
+            rustle_name_functions(&mut bytes, function_sections).map_err(|err| err.to_string())?;
+        }""")
+anchor = "    let (prefix, entry) = entry_pad.map(|pad| pad.assembly(body)).unwrap_or_default();"
+replace("abi/mod.rs", anchor, anchor + """
+    let section = tcx.codegen_instance_attrs(instance.def).link_section
+        .map(|name| format!("{:?}", name.as_str()))
+        .unwrap_or_else(|| format!(".text.{body}.entry"));""")
+replace("abi/mod.rs", ".pushsection .text.{body}.entry,", ".pushsection {section},")

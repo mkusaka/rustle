@@ -1,5 +1,5 @@
-//! Check that each wide hardware instruction preserves independent 128-bit lanes.
-#![feature(simd_x86_clflushopt)]
+//! Exercise guarded x86 register-state, transaction, cache and vector operations.
+#![feature(simd_x86_clflushopt, stdarch_x86_rtm)]
 use std::arch::x86_64::*;
 use std::hint::black_box;
 use std::mem::transmute;
@@ -33,6 +33,7 @@ macro_rules! check_widths {
 }
 
 fn main() {
+    check_rtm();
     check_state();
     if __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ebx & (1 << 23) != 0 {
         let byte = black_box(0xabu8);
@@ -118,5 +119,38 @@ fn check_state() {
                 round_trip!(_xsavec64, _xrstor64, 3);
             }
         }
+    }
+}
+
+fn check_rtm() {
+    if __cpuid(0).eax < 7 || __cpuid_count(7, 0).ebx & (1 << 11) == 0 {
+        return;
+    }
+    unsafe {
+        assert_eq!(_xtest(), 0);
+        // Even when RTM is available the CPU may abort every attempt.
+        // A committed transaction and an explicit abort have distinct
+        // observable results. Check each when the hardware permits it.
+        for _ in 0..32 {
+            if _xbegin() == _XBEGIN_STARTED {
+                let active = _xtest();
+                _xend();
+                assert_eq!(active, 1);
+                break;
+            }
+        }
+        for _ in 0..32 {
+            let status = _xbegin();
+            if status == _XBEGIN_STARTED {
+                _xabort::<211>();
+                _xend();
+                panic!("XABORT returned inside a transaction");
+            }
+            if status & _XABORT_EXPLICIT != 0 {
+                assert_eq!(_xabort_code(status), 211);
+                break;
+            }
+        }
+        assert_eq!(_xtest(), 0);
     }
 }

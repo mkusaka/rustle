@@ -1,5 +1,5 @@
 name: Test
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 jobs:
@@ -88,13 +88,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Bootstrap Cranelift host
+      - name: Check pinned x86 feature presets
         run: |
           rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src
+          python3 tools/generate-cpu-presets.py --check
+      - name: Bootstrap Cranelift host
+        run: |
           tools/bootstrap.sh
           tools/bootstrap-host.sh
       - name: Build Rustle and the target libraries with the staged compiler
         run: tools/build-portable.sh
+      - name: Check cargo +rustle in an isolated rustup home
+        run: tools/test-toolchain.sh
       - name: Test watch recovery under the staged compiler
         run: python3 tools/test-portable-watch.py
       - name: Check private and cross-crate assembly operands
@@ -103,3 +108,11 @@ jobs:
         run: python3 tools/test-feature-crate.py --fetch
       - name: Audit dynamic dependencies and compare with LLVM control builds
         run: python3 tools/verify-cranelift.py --portable target/portable --fetch --compare
+      - name: Compare core, alloc and std integration tests with LLVM
+        if: github.event_name == 'workflow_dispatch'
+        run: python3 tools/test-rust-library.py --suite coretests --suite alloctests --suite stdtests
+      - name: Measure command and resident edit latency
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          python3 tools/bench-hosted-edits.py --portable target/portable --fetch -n 10
+          python3 tools/bench-resident-edits.py --fetch -n 10

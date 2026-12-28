@@ -11,7 +11,42 @@ fn swap<T>(a: T, b: T, n: usize) -> (T, T) {
 
 fn main() {
     let n = std::hint::black_box(100_001);
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            assert_eq!(left(n, 1, 2, 3, 4, 5, 6, 7), (27, 1));
+            assert_eq!(left(n - 1, 1, 2, 3, 4, 5, 6, 7), (21, 7));
+            assert_eq!(line_a(n, Line([7; 8]), Line([9; 8])).0, [9; 8]);
+            #[cfg(panic = "unwind")]
+            {
+                let hook = std::panic::take_hook();
+                std::panic::set_hook(Box::new(|_| {}));
+                let caught = std::panic::catch_unwind(|| left(n, 0, 2, 3, 4, 5, 6, 7));
+                let aligned = std::panic::catch_unwind(|| line_a(n, Line([37; 8]), Line([0; 8])));
+                std::panic::set_hook(hook);
+                assert_eq!(aligned.err().unwrap().downcast_ref::<u64>(), Some(&37));
+                assert_eq!(caught.unwrap_err().downcast_ref::<u64>(), Some(&7));
+            }
+            let high = 1u128 << 100;
+            assert_eq!(rotate(n, high + 2, high + 3), high + 3);
+            let x = high + 31;
+            let y = (high >> 8) + 73;
+            assert_eq!(spill_a(n, 1, 2, 3, 4, x, 5, 6, y), y + 2 * x + 26);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
     assert_eq!(even(n, 10, 11), 11);
+    assert_eq!(rotate(n, 10, 11), 11);
+    assert_eq!(rotate(n, [1u64; 8], [2; 8]), [2; 8]);
+    assert_eq!(
+        rotate(n, String::from("first"), String::from("last")),
+        "last"
+    );
+    assert_eq!(first(n, [1; 8], [2; 8]), [2; 8]);
+    assert_eq!(virtual_call(&2, 4, 6, 8, 10, 12), 42);
+    let shim: fn(_, _, _, _, _, _) -> _ = tracked;
+    assert_eq!(call_tracked(1, 2, 3, 4, 5, 6), shim(1, 2, 3, 4, 5, 6));
     assert_eq!(swap(1, 2, n), (2, 1));
     assert_eq!(swap([1u64; 8], [2; 8], n), ([2; 8], [1; 8]));
     let (a, b) = swap(String::from("a"), String::from("b"), n);
@@ -34,3 +69,139 @@ extern "tail" fn odd(n: usize, a: u32, b: u32) -> u32 {
     }
     become even(n - 1, b, a)
 }
+
+#[inline(never)]
+fn rotate<T>(n: usize, a: T, b: T) -> T {
+    if n == 0 {
+        return a;
+    }
+    let f = std::hint::black_box(reverse::<T> as fn(usize, T, T) -> T);
+    become f(n - 1, b, a)
+}
+
+#[inline(never)]
+fn reverse<T>(n: usize, a: T, b: T) -> T {
+    if n == 0 {
+        return a;
+    }
+    become rotate(n - 1, b, a)
+}
+
+type Payload = [u64; 8];
+
+#[inline(never)]
+extern "tail" fn first(n: usize, a: Payload, b: Payload) -> Payload {
+    if n == 0 {
+        return a;
+    }
+    become second(n - 1, b, a)
+}
+
+#[inline(never)]
+extern "tail" fn second(n: usize, a: Payload, b: Payload) -> Payload {
+    if n == 0 {
+        return a;
+    }
+    become first(n - 1, b, a)
+}
+
+trait Add {
+    fn sum(&self, a: usize, b: usize, c: usize, d: usize, e: usize) -> usize;
+}
+
+impl Add for usize {
+    fn sum(&self, a: usize, b: usize, c: usize, d: usize, e: usize) -> usize {
+        *self + a + b + c + d + e
+    }
+}
+
+#[inline(never)]
+fn virtual_call(value: &dyn Add, a: usize, b: usize, c: usize, d: usize, e: usize) -> usize {
+    become value.sum(a, b, c, d, e)
+}
+
+#[inline(never)]
+#[track_caller]
+fn tracked(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> usize {
+    a + b + c + d + e + f + std::panic::Location::caller().line() as usize
+}
+
+// The shim supplies the location without adding a seventh argument here.
+#[allow(tail_call_track_caller)]
+#[inline(never)]
+fn call_tracked(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> usize {
+    become tracked(a, b, c, d, e, f)
+}
+
+type StackFn = fn(usize, u64, u64, u64, u64, u64, u64, u64) -> (u64, u64);
+
+// Mutually recursive ordinary functions must leave the two overflow
+// arguments for caller cleanup, including on the nonrecursive exit.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn left(n: usize, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> (u64, u64) {
+    if n == 0 {
+        return (a + b + c + d + e + f, g);
+    }
+    let callee = std::hint::black_box(right as StackFn);
+    become callee(n - 1, g, f, e, d, c, b, a)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn right(n: usize, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> (u64, u64) {
+    if n == 0 {
+        if g == 0 {
+            std::panic::panic_any(a);
+        }
+        return (a + b + c + d + e + f, g);
+    }
+    become left(n - 1, g, f, e, d, c, b, a)
+}
+
+// The first u128 cannot be split at R9. The second follows an odd number
+// of stack words and needs a padding slot before its low half.
+macro_rules! spilled {
+    ($name:ident, $next:ident) => {
+        #[inline(never)]
+        #[allow(clippy::too_many_arguments)]
+        fn $name(
+            n: usize,
+            a: u64,
+            b: u64,
+            c: u64,
+            d: u64,
+            x: u128,
+            e: u64,
+            f: u64,
+            y: u128,
+        ) -> u128 {
+            if n == 0 {
+                return x + 2 * y + u128::from(a + b + c + d + e + 2 * f);
+            }
+            become $next(n - 1, a, b, c, d, y, f, e, x)
+        }
+    };
+}
+spilled!(spill_a, spill_b);
+spilled!(spill_b, spill_a);
+
+#[repr(C, align(64))]
+struct Line([u64; 8]);
+
+macro_rules! aggregate {
+    ($name:ident, $next:ident) => {
+        #[inline(never)]
+        extern "C-unwind" fn $name(n: usize, a: Line, b: Line) -> Line {
+            if n == 0 {
+                if a.0[0] == 0 {
+                    std::panic::panic_any(b.0[7]);
+                }
+                return a;
+            }
+            become $next(n - 1, b, a)
+        }
+    };
+}
+aggregate!(line_a, line_b);
+aggregate!(line_b, line_a);

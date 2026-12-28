@@ -4,9 +4,11 @@ import subprocess
 import sys
 
 for script in (
-    "check-intrinsics", "asm-linkage", "asm-identity", "asm-sysv", "asm-labels", "asm-masks",
+    "check-intrinsics", "x86-extra", "asm-linkage", "asm-identity", "asm-sysv", "asm-labels", "asm-masks",
     "asm-pressure", "asm-rbx", "asm-wide", "asm-unwind", "emit-obj", "eh-personality",
-    "varargs", "va-list", "target-features", "atomics", "tail-calls", "sysv-stack",
+    "varargs", "va-list", "target-features", "atomics", "volatile",
+    "integer-intrinsics", "black-box", "tail-calls", "sysv-stack", "const-pool",
+    "codegen-options", "mcount", "stack-protector", "stack-sizes",
 ):
     subprocess.run([sys.executable, Path(__file__).with_name(script + ".py"), *sys.argv[1:]],
                    check=True)

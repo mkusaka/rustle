@@ -1147,10 +1147,13 @@ fn main() {
         sse2();
         conversions();
         memory_ops();
-        if is_x86_feature_detected!("avx512fp16") {
+        // CPUID can expose individual subfeatures independently in a VM.
+        let foundation = is_x86_feature_detected!("avx512f");
+        let byte_word = foundation && is_x86_feature_detected!("avx512bw");
+        if byte_word && is_x86_feature_detected!("avx512fp16") {
             half_evex();
         }
-        if is_x86_feature_detected!("avx512bitalg") {
+        if byte_word && is_x86_feature_detected!("avx512bitalg") {
             bitshuffle();
         }
         if is_x86_feature_detected!("rdrand") {
@@ -1163,21 +1166,21 @@ fn main() {
             check_step!(_rdseed32_step, u32);
             check_step!(_rdseed64_step, u64);
         }
-        if is_x86_feature_detected!("avx512bf16") {
+        if byte_word && is_x86_feature_detected!("avx512bf16") {
             bfloat();
         }
-        if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512dq") {
+        if foundation && is_x86_feature_detected!("avx512dq") {
             rounding512();
             narrow512();
             evex();
         }
-        if is_x86_feature_detected!("avx512ifma") && is_x86_feature_detected!("avx512vnni") {
+        if foundation
+            && is_x86_feature_detected!("avx512ifma")
+            && is_x86_feature_detected!("avx512vnni")
+        {
             multiply512();
         }
-        if is_x86_feature_detected!("avx512f")
-            && is_x86_feature_detected!("avx512bw")
-            && is_x86_feature_detected!("avx512cd")
-            && is_x86_feature_detected!("avx512vl")
+        if byte_word && is_x86_feature_detected!("avx512cd") && is_x86_feature_detected!("avx512vl")
         {
             packed512();
         }
@@ -1203,7 +1206,8 @@ fn main() {
             packed::<0x6d>();
             packed::<0xff>();
         }
-        if is_x86_feature_detected!("f16c") {
+        // The F16C bit alone does not imply OS support for saving YMM state.
+        if is_x86_feature_detected!("avx") && is_x86_feature_detected!("f16c") {
             f16c();
         }
         if is_x86_feature_detected!("ssse3") {

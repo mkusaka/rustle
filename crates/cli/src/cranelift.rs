@@ -115,6 +115,13 @@ fn manifest(root: &Path, key: &mut DefaultHasher, panic: &str) -> Result<serde_j
     Ok(consumer)
 }
 
+fn version_line(version: &str) -> &str {
+    version
+        .lines()
+        .find(|line| line.starts_with("Cranelift version: "))
+        .unwrap_or("")
+}
+
 pub fn configure(
     cmd: &mut Command,
     root: &Path,
@@ -169,11 +176,7 @@ pub fn configure(
         if id["backend_sha256"] != backend_sha256(&backend, key, probes)? {
             return Err("RUSTLE_SYSROOT backend digest mismatch".into());
         }
-        let mut libs = fs::read_dir(root.join("lib/rustlib").join(TARGET).join("lib"))?
-            .map(|e| e.map(|x| x.path()))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        libs.sort();
-        for lib in libs {
+        for lib in super::sorted_paths(&root.join("lib/rustlib").join(TARGET).join("lib"))? {
             identify(&lib, key)?
         }
         root.hash(key);
@@ -183,7 +186,9 @@ pub fn configure(
         eprintln!("rustle: Cranelift target, host and doctest codegen with prebuilt sysroot");
     }
     panic.hash(key);
-    cmd.env("RUSTLE_CLIF_PANIC", panic);
+    // Override inherited capability flags when switching compilers.
+    cmd.env("RUSTLE_CLIF_PANIC", panic)
+        .env("RUSTLE_CLIF_VERSION", version_line(version));
     if panic == "abort" {
         if ["CARGO_PROFILE_DEV_PANIC", "CARGO_PROFILE_RELEASE_PANIC"]
             .iter()
@@ -198,33 +203,55 @@ pub fn configure(
     Ok(panic == "abort")
 }
 
-pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
+// rustc's getopts accepts clustered short options (-OgC...), and also
+// accepts a one-character name with long-option syntax (--Z=...).
+fn codegen_arg(arg: &str) -> Option<&str> {
+    if let Some(long) = arg.strip_prefix("--") {
+        let (key, value) = long.split_once('=').unwrap_or((long, ""));
+        return matches!(key, "codegen" | "C" | "Z").then_some(value);
+    }
+    arg.strip_prefix('-')?
+        .trim_start_matches(['h', 'g', 'O', 'V', 'v'])
+        .strip_prefix(['C', 'Z'])
+}
+
+pub fn check_flags<'a>(flags: &'a [String], abort: bool, version: &str) -> Result<Option<&'a str>> {
+    let line = version_line(version);
+    let has = |marker| line.split_ascii_whitespace().any(|token| token == marker);
+    let mcount = line.ends_with(" (rustle-mcount-v1)");
     let target = option(flags, "--target")?;
     if target.is_some_and(|t| t != TARGET) {
         return Err("unsupported target".into());
     }
-    let abort = var("RUSTLE_CLIF_PANIC") == "abort";
     for (i, arg) in flags.iter().enumerate() {
-        if arg.starts_with("--sysroot") || arg.starts_with('@') {
+        if arg == "--" || arg.starts_with("--sysroot") || arg.starts_with('@') {
             return Err("conflicting sysroot or response file in Cranelift flags".into());
         }
         // Distinguish actual -C/-Z options from package names like "lto".
-        let value = if let Some(option) = arg.strip_prefix("-C").or_else(|| arg.strip_prefix("-Z"))
-        {
-            option
-        } else if i > 0 && matches!(flags[i - 1].as_str(), "-C" | "-Z") {
-            arg
-        } else {
-            continue;
+        let value = match codegen_arg(arg) {
+            Some(value) => value,
+            None if i > 0 && codegen_arg(&flags[i - 1]) == Some("") => arg.as_str(),
+            None => continue,
         };
-        let key = value.split('=').next().unwrap_or_default();
+        // rustc accepts underscores and hyphens in option names.
+        let (key, setting) = value.split_once('=').unwrap_or((value, ""));
+        let normalized = key.replace('_', "-");
+        let key = normalized.as_str();
+        if matches!(
+            key,
+            "link-arg" | "link-args" | "pre-link-arg" | "pre-link-args"
+        ) && setting
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .any(|a| a.starts_with('@'))
+        {
+            return Err("linker response files are unsupported in Cranelift flags".into());
+        }
         if matches!(
             key,
             "codegen-backend"
                 | "linker"
                 | "linker-flavor"
                 | "linker-features"
-                | "linker-plugin-lto"
                 | "link-self-contained"
                 | "llvm-args"
         ) || value.contains("-fuse-ld=")
@@ -234,44 +261,71 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
         }
         // Some nightly Cranelift builds accept these options but omit their
         // instrumentation. Do not produce an apparently instrumented artifact.
-        if matches!(
-            value,
-            "lto" | "lto=thin" | "lto=fat" | "lto=yes" | "lto=on" | "lto=true" | "lto=1"
-        ) || matches!(
-            key,
-            "profile-use" | "profile-generate" | "instrument-xray" | "sanitizer" | "llvm-plugins"
-        ) || (key == "instrument-coverage"
-            && !matches!(
-                value,
-                "instrument-coverage=no"
-                    | "instrument-coverage=off"
-                    | "instrument-coverage=false"
-                    | "instrument-coverage=0"
-            ))
-        {
-            return Err(
-                "Cranelift does not support explicit LTO, LLVM instrumentation or sanitizers"
-                    .into(),
-            );
+        // rustc accepts y/n as well as yes/no. Only coverage has a legacy
+        // numeric disable spelling. A PGO path named "off" is still a path.
+        let disabled = matches!(setting, "n" | "no" | "off" | "false");
+        let unsupported = match key {
+            "lto"
+            | "linker-plugin-lto"
+            | "thinlto"
+            | "dylib-lto"
+            | "split-lto-unit"
+            | "embed-bitcode"
+            | "llvm-time-trace"
+            | "print-llvm-passes"
+            | "time-llvm-passes"
+            | "lint-llvm-ir"
+            | "verify-llvm-ir"
+            | "indirect-branch-cs-prefix"
+            | "retpoline"
+            | "retpoline-external-thunk" => !disabled,
+            "function-return" => setting != "keep",
+            "profile-use" | "profile-sample-use" | "profile-generate" | "sanitizer" => true,
+            "llvm-plugins"
+            | "llvm-module-flag"
+            | "llvm-target-feature"
+            | "passes"
+            | "remark"
+            | "autodiff"
+            | "offload" => !setting.trim().is_empty(),
+            "instrument-mcount" => {
+                !disabled && (!mcount || !matches!(setting, "" | "y" | "yes" | "on" | "true"))
+            }
+            "instrument-xray" => !disabled && setting != "never",
+            "instrument-coverage" => !disabled && setting != "0",
+            "stack-protector" => {
+                setting != "none"
+                    && (!has("(rustle-ssp-v1)") || !matches!(setting, "all" | "strong"))
+            }
+            "emit-stack-sizes" => !disabled && !has("(rustle-sizes-v1)"),
+            // A bare -Zcf-protection selects None in the pinned rustc.
+            "cf-protection" => !disabled && !matches!(setting, "" | "none"),
+            "patchable-function-entry" if !has("(rustle-pfe-v1)") => setting
+                .split(',')
+                .next()
+                .and_then(|v| v.parse::<u8>().ok())
+                .is_some_and(|n| n != 0),
+            _ => false,
+        };
+        if unsupported {
+            return Err(format!(
+                "Cranelift does not support `{key}`. Remove this flag or select a compatible backend"
+            ).into());
         }
         if abort && value == "panic=unwind" {
             return Err("Cranelift abort mode conflicts with panic=unwind".into());
         }
     }
+    Ok(target)
+}
+
+pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
+    let abort = var("RUSTLE_CLIF_PANIC") == "abort";
+    let target = check_flags(flags, abort, &var("RUSTLE_CLIF_VERSION"))?;
     let probe = flags.iter().any(|f| {
         matches!(f.as_str(), "-V" | "-vV" | "--version" | "--print") || f.starts_with("--print=")
     });
     let mut cmd = Command::new(compiler);
-    // autocfg 1.5 checks only rustc's exit status and discards the IR.
-    // Compile its stdin probe to an object so codegen errors still surface.
-    if autocfg_probe(flags) {
-        cmd.args(flags.iter().map(|f| match f.as_str() {
-            "--emit=llvm-ir" => "--emit=obj=/dev/null",
-            other => other,
-        }));
-    } else {
-        cmd.args(flags);
-    }
     let mut backend = env::var("RUSTLE_CLIF_BACKEND")?;
     if target.is_some() && !probe {
         cmd.env("RUSTLE_HOSTED", "1");
@@ -282,13 +336,25 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
     } else if !probe && var("RUSTLE_TRACE") == "1" {
         eprintln!("rustle-clif: host");
     }
-    if abort {
-        cmd.arg("-Cpanic=abort").arg("-Zpanic-abort-tests");
-    }
+    // Put the selected backend and sysroot before caller-provided arguments.
+    // A trailing option missing its value must not consume these flags.
+    cmd.arg(format!("-Zcodegen-backend={backend}"));
     if let Some(root) = env::var_os("RUSTLE_SYSROOT") {
         cmd.arg("--sysroot").arg(root);
     }
-    cmd.arg(format!("-Zcodegen-backend={backend}"));
+    // autocfg 1.5 checks only rustc's exit status and discards the IR.
+    // Compile its stdin probe to an object so codegen errors still surface.
+    if autocfg_probe(flags) {
+        cmd.args(flags.iter().map(|f| match f.as_str() {
+            "--emit=llvm-ir" => "--emit=obj=/dev/null",
+            other => other,
+        }));
+    } else {
+        cmd.args(flags);
+    }
+    if abort {
+        cmd.arg("-Cpanic=abort").arg("-Zpanic-abort-tests");
+    }
     if target.is_some()
         && !probe
         && var("RUSTLE_MODE") == "daemon"
