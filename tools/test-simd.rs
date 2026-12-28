@@ -1106,12 +1106,53 @@ fn evex() {
     }
 }
 
+#[target_feature(enable = "avx512fp16")]
+fn half_evex() {
+    // SAFETY: The packed half-precision values and arrays are 512 bits.
+    unsafe {
+        let a: __m512h = transmute(black_box([0x3c00_u16; 32]));
+        let b: __m512h = transmute(black_box([0x4000_u16; 32]));
+        let sum: [u16; 32] = transmute(_mm512_add_round_ph::<8>(a, b));
+        assert_eq!(sum, [0x4200; 32]);
+        assert_eq!(_mm512_cmp_ph_mask::<1>(a, b), u32::MAX);
+        let zeros: __m512h = transmute(black_box([0_u16; 32]));
+        assert_eq!(_mm512_fpclass_ph_mask::<2>(zeros), u32::MAX);
+        let two: [u16; 32] = transmute(_mm512_cvtph_epu16(b));
+        assert_eq!(two, [2; 32]);
+        let integer: [i16; 32] = black_box(from_fn(|i| if i % 2 == 0 { 1 } else { 2 }));
+        let packed: __m512i = transmute(integer);
+        let encoded: [u16; 32] = transmute(_mm512_cvt_roundepi16_ph::<8>(packed));
+        assert_eq!(
+            encoded,
+            from_fn(|i| if i % 2 == 0 { 0x3c00 } else { 0x4000 })
+        );
+        let complex: [u16; 32] = transmute(_mm512_mul_pch(a, b));
+        assert_eq!(complex, from_fn(|i| if i % 2 == 0 { 0 } else { 0x4400 }));
+    }
+}
+
+#[target_feature(enable = "avx512bitalg")]
+fn bitshuffle() {
+    let x = _mm512_set1_epi64(black_box(1));
+    let indices = _mm512_set1_epi16(black_box(0x0100));
+    assert_eq!(
+        _mm512_bitshuffle_epi64_mask(x, indices),
+        0x5555_5555_5555_5555
+    );
+}
+
 fn main() {
     // SAFETY: SSE2 is baseline on x86-64. Check additional features at runtime.
     unsafe {
         sse2();
         conversions();
         memory_ops();
+        if is_x86_feature_detected!("avx512fp16") {
+            half_evex();
+        }
+        if is_x86_feature_detected!("avx512bitalg") {
+            bitshuffle();
+        }
         if is_x86_feature_detected!("rdrand") {
             check_step!(_rdrand16_step, u16);
             check_step!(_rdrand32_step, u32);

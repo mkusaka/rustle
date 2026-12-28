@@ -48,8 +48,12 @@ class ResidentWatch(unittest.TestCase):
                                  env={**env, "RUSTLE_ENGINE": "direct"}, capture_output=True, timeout=10)
             if "RUSTLE_BACKEND" in os.environ:
                 env["RUSTLE_BACKEND"] = os.environ["RUSTLE_BACKEND"]
+            # File creation inside the workspace is a watch event. Finish
+            # dependency resolution before counting source-triggered runs.
+            subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=app,
+                           env=env, capture_output=True, check=True, timeout=30)
             with log.open("w") as stream:
-                proc = subprocess.Popen([CLI, "watch", "--run", "--offline"], cwd=app,
+                proc = subprocess.Popen([CLI, "watch", "--run", "--offline", "--locked"], cwd=app,
                                         env=env, start_new_session=True,
                                         stdout=stream, stderr=subprocess.STDOUT)
 

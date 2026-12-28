@@ -65,13 +65,102 @@ def forms():
     return table
 
 
+def fp16_forms():
+    table = {}
+    extra = {}
+    for bits, reg in ((128, "xmm"), (256, "ymm"), (512, "zmm")):
+        sae = "s" if bits == 512 else ""
+        rounding = "r" if bits == 512 else ""
+        half = "ymm" if bits == 512 else "xmm"
+        # The lane mask on a full 512-bit FP16 vector uses 32 bits.
+        extra[f"avx512.vpshufbitqmb.{bits}"] = (
+            "vv", f"vpshufbitqmb k2, {reg}0, {reg}1", f"mask{bits // 8}")
+        table[f"fpclass.ph.{bits}"] = ("vi", f"vfpclassph k2, {reg}0, @imm", f"mask{bits // 16}")
+        table[f"mask.cmp.ph.{bits}"] = (
+            "vvik" + sae, f"vcmpph k2{{k1}}, {reg}0, {reg}1@round, @imm", f"mask{bits // 16}")
+        for op in ("reduce", "rndscale", "getmant"):
+            table[f"mask.{op}.ph.{bits}"] = (
+                "vivk" + sae, f"v{op}ph {reg}1{{k1}}, {reg}0@round, @imm", 1)
+        table[f"mask.scalef.ph.{bits}"] = (
+            "vvvk" + rounding, f"vscalefph {reg}2{{k1}}, {reg}0, {reg}1@round", 2)
+        for op in ("getexp", "rcp", "rsqrt"):
+            table[f"mask.{op}.ph.{bits}"] = (
+                "vvk" + (sae if op == "getexp" else ""), f"v{op}ph {reg}1{{k1}}, {reg}0@round", 1)
+        for op in ("min", "max"):
+            table[f"{op}.ph.{bits}"] = ("vv" + sae, f"v{op}ph {reg}0, {reg}0, {reg}1@round", 0)
+        for op in ("vfmul", "vfcmul", "vfmadd", "vfcmadd"):
+            for mode, zero in (("mask", ""), ("maskz", "{z}")):
+                if zero and op.endswith("mul"):
+                    continue
+                table[f"{mode}.{op}.cph.{bits}"] = (
+                    "vvvk" + rounding, f"{op}cph {reg}2{{k1}}{zero}, {reg}0, {reg}1@round", 2)
+                if bits == 128:
+                    table[f"{mode}.{op}.csh"] = (
+                        "vvvkr", f"{op}csh xmm2{{k1}}{zero}, xmm0, xmm1@round", 2)
+        for prefix, modifier in (("s", ""), ("u", "u")):
+            for width, src, dest in ((16, "w", reg), (32, "dq", half), (64, "qq", "xmm")):
+                n = bits // width
+                if n < 8:
+                    table[f"mask.vcvt{modifier}{src}2ph.{bits}"] = (
+                        "vvk", f"vcvt{modifier}{src}2ph {dest}1{{k1}}, {reg}0", 1)
+                else:
+                    extra[f"avx512.{prefix}itofp.round.v{n}f16.v{n}i{width}"] = (
+                        "vr", f"vcvt{modifier}{src}2ph {dest}0, {reg}0@round", 0)
+                for convert in ("vcvt", "vcvtt"):
+                    op = f"{convert}ph2{modifier}{src}"
+                    table[f"mask.{op}.{bits}"] = (
+                        "vvk" + (rounding if convert == "vcvt" else sae),
+                        f"{op} {reg}1{{k1}}, {dest}0@round", 1)
+        for op, src, dst, control in (("vcvtps2phx", reg, half, rounding),
+                                       ("vcvtpd2ph", reg, "xmm", rounding),
+                                       ("vcvtph2psx", half, reg, sae),
+                                       ("vcvtph2pd", "xmm", reg, sae)):
+            table[f"mask.{op}.{bits}"] = ("vvk" + control, f"{op} {dst}1{{k1}}, {src}0@round", 1)
+
+    for op in ("add", "sub", "mul", "div"):
+        table[f"{op}.ph.512"] = ("vvr", f"v{op}ph zmm0, zmm0, zmm1@round", 0)
+    table["sqrt.ph.512"] = ("vr", "vsqrtph zmm0, zmm0@round", 0)
+    table["vfmadd.ph.512"] = ("vvvr", "vfmadd213ph zmm0, zmm1, zmm2@round", 0)
+    table["vfmaddsub.ph.512"] = ("vvvr", "vfmaddsub213ph zmm0, zmm1, zmm2@round", 0)
+    table["vfmadd.f16"] = ("vvvr", "vfmadd213sh xmm0, xmm1, xmm2@round", 0)
+    table["mask.fpclass.sh"] = ("vik", "vfpclasssh k2{k1}, xmm0, @imm", "mask")
+    table["mask.cmp.sh"] = ("vviks", "vcmpsh k2{k1}, xmm0, xmm1@round, @imm", "mask")
+    table["vcomi.sh"] = ("vvis", "vcmpsh k2, xmm0, xmm1@round, @imm", "mask")
+    for op in ("add", "sub", "mul", "div", "min", "max", "scalef", "sqrt", "getexp", "rcp", "rsqrt"):
+        suffix = ".round" if op in ("add", "sub", "mul", "div", "min", "max") else ""
+        control = "s" if op in ("min", "max", "getexp") else "r"
+        if op in ("rcp", "rsqrt"):
+            control = ""
+        table[f"mask.{op}.sh{suffix}"] = ("vvvk" + control, f"v{op}sh xmm2{{k1}}, xmm0, xmm1@round", 2)
+    for op in ("reduce", "rndscale", "getmant"):
+        table[f"mask.{op}.sh"] = (
+            "vvivks" if op == "getmant" else "vvvkis", f"v{op}sh xmm2{{k1}}, xmm0, xmm1@round, @imm", 2)
+    for int_type in ("si", "usi"):
+        for bits, reg in ((32, "eax"), (64, "rax")):
+            suffix = "" if bits == 32 else "64"
+            for op, control in (("vcvt", "r"), ("vcvtt", "s")):
+                table[f"{op}sh2{int_type}{bits}"] = ("v" + control, f"{op}sh2{int_type} {reg}, xmm0@round", "int")
+            src = "edi" if bits == 32 else "rdi"
+            table[f"vcvt{int_type}{suffix}2sh"] = ("vgr", f"vcvt{int_type}2sh xmm0, xmm0, {src}@round", 0)
+    for op, control in (("vcvtss2sh", "r"), ("vcvtsd2sh", "r"), ("vcvtsh2ss", "s"), ("vcvtsh2sd", "s")):
+        table[f"mask.{op}.round"] = ("vvvk" + control, f"{op} xmm2{{k1}}, xmm0, xmm1@round", 2)
+    extra.update({f"avx512fp16.{key}": value for key, value in table.items()})
+    return extra
+
+
 def generate(source):
     arms = []
-    for name, (roles, code, result) in forms().items():
-        symbol = f'"llvm.x86.avx512.{name}"'
+    cases = {f"avx512.{key}": value for key, value in forms().items()}
+    cases.update(fp16_forms())
+    for name, (roles, code, result) in cases.items():
+        symbol = f'"llvm.x86.{name}"'
         if symbol in source:
             raise SystemExit("Unexpected EVEX intrinsic, check compiler revision")
-        if result == "mask":
+        if result == "mask64":
+            code += "\nkmovq rax, k2"
+        elif result == "mask32":
+            code += "\nkmovd eax, k2"
+        elif isinstance(result, str) and result.startswith("mask"):
             code += "\nkmovw eax, k2"
         dest = result if isinstance(result, int) else -1
         arms.append(f'        {symbol} => Some(("{roles}", {json.dumps(code)}, {dest})),')
@@ -111,12 +200,17 @@ def generate(source):
                 b'k' | b'g' => {
                     operands.push(input(Reg::di, value.load_scalar(fx)));
                     if role == b'k' {
-                        asm.push_str("kmovw k1, edi\n");
+                        asm.push_str(if value.layout().size.bytes() == 4 {
+                            "kmovd k1, edi\n"
+                        } else {
+                            "kmovw k1, edi\n"
+                        });
                     }
                 }
                 b'v' => {
                     let (reg, addr) = [(Reg::ax, "rax"), (Reg::dx, "rdx"), (Reg::si, "rsi")][vectors];
                     let load = match value.layout().size.bytes() {
+                        2 => "vmovsh xmm",
                         4 => "vmovss xmm",
                         8 => "vmovsd xmm",
                         16 => "vmovups xmm",
@@ -137,6 +231,7 @@ def generate(source):
             (-1, 2) => "mov [rcx], ax".to_owned(),
             (-1, 4) => "mov [rcx], eax".to_owned(),
             (-1, 8) => "mov [rcx], rax".to_owned(),
+            (n, 2) => format!("vmovsh [rcx], xmm{n}"),
             (n, 4) => format!("vmovss [rcx], xmm{n}"),
             (n, 8) => format!("vmovsd [rcx], xmm{n}"),
             (n, 16) => format!("vmovups [rcx], xmm{n}"),

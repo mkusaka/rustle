@@ -55,3 +55,36 @@ uintptr_t nested_bridge(Callback f, uintptr_t flag, uintptr_t n) {
     uintptr_t marker __attribute__((cleanup(record))) = n;
     return f(flag) + 1;
 }
+
+// R9 is still available to the final scalar when a two-register integer
+// cannot fit. By-value aligned pairs must skip the slot after the 7th word.
+typedef struct __attribute__((aligned(16))) { uint64_t lo, hi; } Pair;
+typedef struct __attribute__((packed)) { uint8_t hi; uint64_t lo; } Packed;
+#define FIVE uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e
+#define SEVEN FIVE, uint64_t f, uint64_t g
+
+extern __uint128_t rust_wide(FIVE, __uint128_t, uint64_t);
+extern uint64_t rust_pair(SEVEN, Pair, uint64_t);
+extern uint64_t rust_packed(SEVEN, Packed, uint64_t);
+
+__uint128_t c_wide(FIVE, __uint128_t x, uint64_t z) {
+    return x + a + 2*b + 3*c + 4*d + 5*e + z;
+}
+
+uint64_t c_pair(SEVEN, Pair x, uint64_t z) {
+    return a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g + x.lo + 11*x.hi + z;
+}
+
+uint64_t c_packed(SEVEN, Packed x, uint64_t z) {
+    return a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g + x.lo + 11*x.hi + z;
+}
+
+int check_stack_args(void) {
+    __uint128_t x = ((__uint128_t)0x12345678 << 64) + 0x600;
+    Pair pair = {10, 11};
+    Packed packed = {11, 10};
+    if (rust_wide(1, 2, 3, 4, 5, x, 8) != x + 63) return 1;
+    if (rust_pair(1, 2, 3, 4, 5, 6, 7, pair, 8) != 279) return 2;
+    if (rust_packed(1, 2, 3, 4, 5, 6, 7, packed, 8) != 279) return 3;
+    return 0;
+}

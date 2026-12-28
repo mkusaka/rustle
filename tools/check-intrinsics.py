@@ -46,6 +46,55 @@ def simd(root):
             raise SystemExit(f"Unexpected x86 SIMD implementation at {old}, check compiler revision")
         text = text.replace(old, new)
 
+    anchor = '        "llvm.x86.sse2.pause"'
+    # The 128/256-bit intrinsics are shared by functions with different
+    # target features. Do not silently emit EVEX in an AVX-VNNI function.
+    vnni = []
+    for kind in ("b", "w"):
+        for signs in ("ss", "su", "us", "uu"):
+            isa = "avx512" if (kind, signs) in (("b", "us"), ("w", "ss")) else "avx2"
+            for saturation in ("", "s"):
+                for bits in (128, 256):
+                    vnni.append(f'"llvm.x86.{isa}.vpdp{kind}{signs}d{saturation}.{bits}"')
+    replace(anchor, "        " + "\n        | ".join(vnni) + r""" => {
+            intrinsic_args!(fx, args => (src, a, b); intrinsic);
+            let name = intrinsic.split('.').nth(3).unwrap().as_bytes();
+            let group = if name[4] == b'b' { 4 } else { 2 };
+            let signed_a = name[5] == b's';
+            let signed_b = name[6] == b's';
+            let saturate = name.ends_with(b"ds");
+            let (lanes, _) = ret.layout().ty.simd_size_and_type(fx.tcx);
+            let layout = fx.layout_of(fx.tcx.types.i32);
+            // Widen before multiplying. In particular, two unsigned word
+            // products plus the accumulator need more than 32 bits.
+            let extend = |fx: &mut FunctionCx<'_, '_, '_>, x, signed| {
+                if signed { fx.bcx.ins().sextend(types::I64, x) }
+                else { fx.bcx.ins().uextend(types::I64, x) }
+            };
+            for lane in 0..lanes {
+                let acc = src.value_lane(fx, lane).load_scalar(fx);
+                let mut sum = extend(fx, acc, true);
+                for i in 0..group {
+                    let idx = group * lane + i;
+                    let x = a.value_lane(fx, idx).load_scalar(fx);
+                    let y = b.value_lane(fx, idx).load_scalar(fx);
+                    let x = extend(fx, x, signed_a);
+                    let y = extend(fx, y, signed_b);
+                    let product = fx.bcx.ins().imul(x, y);
+                    sum = fx.bcx.ins().iadd(sum, product);
+                }
+                if saturate {
+                    let min = fx.bcx.ins().iconst(types::I64, i64::from(i32::MIN));
+                    let max = fx.bcx.ins().iconst(types::I64, i64::from(i32::MAX));
+                    sum = fx.bcx.ins().smax(sum, min);
+                    sum = fx.bcx.ins().smin(sum, max);
+                }
+                let value = fx.bcx.ins().ireduce(types::I32, sum);
+                ret.place_lane(fx, lane).write_cvalue(fx, CValue::by_val(value, layout));
+            }
+        }
+""" + anchor)
+
     # The existing implementations already iterate the input lane count.
     replace('"llvm.x86.sse2.pavg.w" => {',
             '"llvm.x86.sse2.pavg.w" | "llvm.x86.avx2.pavg.b" | "llvm.x86.avx2.pavg.w" => {')
@@ -351,6 +400,8 @@ def simd(root):
             controls[name] = "Round" if src == "zmm" else "Current"
     for bits, reg in ((128, "xmm"), (256, "ymm"), (512, "zmm")):
         for name in ("vpdpwssd", "vpdpwssds", "vpdpbusd", "vpdpbusds", "vpmadd52l.uq", "vpmadd52h.uq"):
+            if bits != 512 and name.startswith("vpdp"):
+                continue
             operations[f"avx512.{name}.{bits}"] = f"{name.replace('.', '')} {reg}0, {reg}1, {reg}2"
     for bits, reg, half in ((128, "xmm", None), (256, "ymm", "xmm"), (512, "zmm", "ymm")):
         for size in ("d", "q"):
@@ -1044,12 +1095,13 @@ fn main() {{
 '''
         reject(name, source, "error: SSE4.2 string comparison requires a constant control")
 
-        binary = Path(folder) / "simd"
-        subprocess.run(
-            [*cmd, "--edition=2024", "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
-             Path(__file__).resolve().with_name("test-simd.rs"), "-o", binary],
-            env=env, cwd=folder, check=True)
-        subprocess.run([binary], cwd=folder, check=True)
+        for test in ("simd", "vnni"):
+            binary = Path(folder) / test
+            subprocess.run(
+                [*cmd, "--edition=2024", "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
+                 Path(__file__).resolve().with_name(f"test-{test}.rs"), "-o", binary],
+                env=env, cwd=folder, check=True)
+            subprocess.run([binary], cwd=folder, check=True)
 
 
 if __name__ == "__main__":
