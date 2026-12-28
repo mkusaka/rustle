@@ -101,6 +101,78 @@ class CraneliftCLI(unittest.TestCase):
                     self.assertTrue(reason in failed.stderr, "missing metadata diagnostic")
         self.assertFalse((self.root / "target/rustle").exists())
 
+    def test_native_probe_cache_invalidation(self):
+        # Never load the synthetic dylib. Both versions intentionally fail
+        # the manifest check, after the digest probe but before Cargo starts.
+        version = subprocess.check_output(["rustc", NIGHTLY, "-vV"], text=True)
+        backend = self.root / "librustc_codegen_cranelift.so"
+        backend.write_bytes(b"one")
+        stamp = backend.with_suffix(".so.rustc-version")
+        stamp.write_text(version)
+        manifest = dict(version=version.strip(), backend="cranelift",
+                        target="x86_64-unknown-linux-gnu", panic="unwind",
+                        backend_sha256="0" * 64)
+        (self.root / "rustle-sysroot.json").write_text(json.dumps(manifest))
+        home = self.root / "cache"
+        home.mkdir(mode=0o700)
+        counter = self.root / "hashes"
+        tool = self.root / "sha256sum"
+        tool.write_text('#!/bin/sh\necho x >> "$COUNT"\nexec "$HASHER" "$@"\n')
+        tool.chmod(0o755)
+        env = dict(RUSTLE_PYTHON="0", RUSTLE_SYSROOT=str(self.root),
+                   RUSTLE_CLIF_BACKEND=str(backend), CARGO_HOME=str(home),
+                   COUNT=str(counter), HASHER=shutil.which("sha256sum"),
+                   PATH=str(self.root) + os.pathsep + self.env["PATH"])
+
+        def reject(reason, count):
+            result = self.invoke("build", ok=False, **env)
+            self.assertTrue(reason in result.stderr, "missing rejection diagnostic")
+            self.assertEqual(len(counter.read_text().splitlines()), count)
+
+        reject("backend digest mismatch", 1)
+        reject("backend digest mismatch", 1)
+        times = backend.stat()
+        backend.write_bytes(b"two")
+        os.utime(backend, ns=(times.st_atime_ns, times.st_mtime_ns))
+        reject("backend digest mismatch", 2)
+        replacement = self.root / "replacement"
+        replacement.write_bytes(b"one")
+        os.utime(replacement, ns=(times.st_atime_ns, times.st_mtime_ns))
+        replacement.replace(backend)
+        reject("backend digest mismatch", 3)
+        stamp.write_text("different compiler\n")
+        reject(".rustc-version", 3)
+        stamp.write_text(version)
+        reject("backend digest mismatch", 4)
+
+        # A shared directory or symlink must not inject the expected digest.
+        versions = home / "rustle/versions"
+        decoy = self.root / "decoy"
+        decoy.write_text("0" * 64)
+        for digest in versions.glob("*.sha256"):
+            digest.unlink()
+            digest.symlink_to(decoy)
+        reject("backend digest mismatch", 5)
+        self.assertEqual(decoy.read_text(), "0" * 64)
+        versions.chmod(0o777)
+        reject("backend digest mismatch", 6)
+        reject("backend digest mismatch", 7)
+        versions.chmod(0o700)
+
+        # A compiler probe for a valid marker must not survive a plugin swap.
+        plugin = self.root / "plugin.so"
+        marker = b"RUSTLE_CLIF_V1\0\0RUSTLE_RUSTC_V1\0" + version.encode() + b"\0"
+        plugin.write_bytes(marker)
+        env["RUSTLE_BACKEND"] = str(plugin)
+        reject("backend digest mismatch", 8)
+        times = plugin.stat()
+        plugin.write_bytes(marker.replace(b"CLIF", b"XXXX"))
+        os.utime(plugin, ns=(times.st_atime_ns, times.st_mtime_ns))
+        reject("Cranelift support", 8)
+        plugin.write_bytes(marker.replace(b"RUSTC", b"XXXXX"))
+        os.utime(plugin, ns=(times.st_atime_ns, times.st_mtime_ns))
+        reject("backend/compiler mismatch", 8)
+
     def test_paired_manifest(self):
         self.require_clif()
         if "RUSTLE_SYSROOT" not in self.env:

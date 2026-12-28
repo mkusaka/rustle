@@ -4,7 +4,7 @@ use super::{Result, TARGET, identify, option, var};
 use std::{
     collections::hash_map::DefaultHasher,
     env, fs,
-    hash::Hash,
+    hash::{Hash, Hasher},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::Command,
@@ -56,6 +56,22 @@ fn sha256(path: &Path) -> Result<String> {
         .to_owned())
 }
 
+// The key includes the launcher's identity and the canonical backend's device,
+// inode, size, ctime and mtime. Always compare against the live manifest.
+fn backend_sha256(path: &Path, key: &DefaultHasher, probes: Option<&Path>) -> Result<String> {
+    let stamp = probes.map(|dir| dir.join(format!("{:016x}.sha256", key.finish())));
+    if let Some(bytes) = super::read_stamp(stamp.as_deref())
+        && let Ok(digest) = String::from_utf8(bytes)
+        && digest.len() == 64
+        && digest.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Ok(digest);
+    }
+    let digest = sha256(path)?;
+    super::save_stamp(stamp.as_deref(), digest.as_bytes());
+    Ok(digest)
+}
+
 fn commit(version: &serde_json::Value) -> Option<&str> {
     version
         .as_str()?
@@ -104,14 +120,12 @@ pub fn configure(
     compiler_root: &Path,
     rustle: &Path,
     key: &mut DefaultHasher,
+    version: &str,
+    probes: Option<&Path>,
 ) -> Result<bool> {
     let backend = dylib(compiler_root)?;
     if backend == rustle || !is_cranelift(&backend) {
         return Err("RUSTLE_CLIF_BACKEND must point to Cranelift, not Rustle".into());
-    }
-    let marker = b"RUSTLE_CLIF_V1\0\0";
-    if !fs::read(rustle)?.windows(marker.len()).any(|w| w == marker) {
-        return Err("rebuild Rustle backend with Cranelift support".into());
     }
     identify(&backend, key)?;
     cmd.env("RUSTLE_CLIF_BACKEND", &backend);
@@ -124,10 +138,7 @@ pub fn configure(
         .join(TARGET)
         .join("codegen-backends");
     if stamp.is_file() || dir.canonicalize().ok().as_deref() != backend.parent() {
-        let vv = Command::new(compiler_root.join("bin/rustc"))
-            .arg("-vV")
-            .output()?;
-        if !vv.status.success() || !fs::read(stamp).is_ok_and(|v| v == vv.stdout) {
+        if !fs::read(stamp).is_ok_and(|v| v == version.as_bytes()) {
             return Err("RUSTLE_CLIF_BACKEND needs a matching .rustc-version stamp".into());
         }
         identify(stamp, key)?;
@@ -143,13 +154,9 @@ pub fn configure(
             .canonicalize()
             .map_err(|_| "invalid RUSTLE_SYSROOT")?;
         let id = manifest(&root, key, panic)?;
-        let vv = Command::new(compiler_root.join("bin/rustc"))
-            .arg("-vV")
-            .output()?;
-        if !vv.status.success()
-            || id["backend"] != "cranelift"
+        if id["backend"] != "cranelift"
             || id["target"] != TARGET
-            || id["version"] != std::str::from_utf8(&vv.stdout)?.trim_end()
+            || id["version"] != version.trim_end()
         {
             return Err("RUSTLE_SYSROOT compiler or backend mismatch".into());
         }
@@ -158,7 +165,7 @@ pub fn configure(
                 "RUSTLE_SYSROOT panic strategy missing or incompatible with Cranelift".into(),
             );
         }
-        if id["backend_sha256"] != sha256(&backend)? {
+        if id["backend_sha256"] != backend_sha256(&backend, key, probes)? {
             return Err("RUSTLE_SYSROOT backend digest mismatch".into());
         }
         let mut libs = fs::read_dir(root.join("lib/rustlib").join(TARGET).join("lib"))?

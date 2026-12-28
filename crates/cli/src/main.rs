@@ -298,19 +298,70 @@ fn toolchain(name: &str) -> Result<PathBuf> {
     Err(format!("rustup toolchain {name} not installed").into())
 }
 
+// Only the invoking user should be able to populate the probe cache. Shared
+// installations can skip caching without losing any compatibility checks.
+fn private(meta: &fs::Metadata) -> bool {
+    meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o022 == 0
+}
+
+fn probe_directory(home: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    if !home.is_absolute() || !private(&fs::metadata(home).ok()?) {
+        return None;
+    }
+    let mut dir = home.to_path_buf();
+    for part in ["rustle", "versions"] {
+        dir.push(part);
+        if !dir.try_exists().ok()? {
+            let _ = fs::DirBuilder::new().mode(0o700).create(&dir);
+        }
+        let meta = fs::symlink_metadata(&dir).ok()?;
+        if !meta.is_dir() || !private(&meta) {
+            return None;
+        }
+    }
+    Some(dir)
+}
+
+fn read_stamp(path: Option<&Path>) -> Option<Vec<u8>> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::io::Read;
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let mut file = fs::File::from(open(path?, flags, Mode::empty()).ok()?);
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || !private(&meta) || meta.nlink() != 1 || meta.len() > 8192 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+// Publish complete probes atomically, even when several builds start together.
+fn save_stamp(path: Option<&Path>, bytes: &[u8]) {
+    use std::io::Write;
+    if let Some(path) = path
+        && let Ok(mut tmp) = tempfile::NamedTempFile::new_in(path.parent().unwrap())
+        && tmp.write_all(bytes).is_ok()
+    {
+        let _ = tmp.persist(path);
+    }
+}
+
 fn check_compiler(
     cargo: Option<&Path>,
     compiler: &Path,
     libs: &std::ffi::OsStr,
     backend: &Path,
     bridge: bool,
-    stamp: &Path,
-) -> Result<bool> {
+    clif: bool,
+    stamp: Option<&Path>,
+) -> Result<(bool, String)> {
     // Never trust a stamp inside a package's target directory.
-    match fs::read_to_string(stamp).as_deref() {
-        Ok("ohm") => return Ok(true),
-        Ok("rustc") => return Ok(false),
-        _ => {}
+    if let Some(bytes) = read_stamp(stamp)
+        && let Ok(probe) = serde_json::from_slice(&bytes)
+    {
+        return Ok(probe);
     }
     let output = Command::new(compiler)
         .arg("-vV")
@@ -332,6 +383,10 @@ fn check_compiler(
     } else {
         let marker = format!("RUSTLE_RUSTC_V1\0{}\n\0", version.trim_end());
         let bytes = fs::read(backend)?;
+        let capability = b"RUSTLE_CLIF_V1\0\0";
+        if clif && !bytes.windows(capability.len()).any(|w| w == capability) {
+            return Err("rebuild Rustle backend with Cranelift support".into());
+        }
         if !bytes
             .windows(marker.len())
             .any(|part| part == marker.as_bytes())
@@ -350,13 +405,9 @@ fn check_compiler(
     } else {
         bridge
     };
-    if fs::create_dir_all(stamp.parent().unwrap()).is_ok() {
-        use std::io::Write;
-        if let Ok(mut file) = fs::File::create_new(stamp) {
-            let _ = file.write_all(if ohm { b"ohm" } else { b"rustc" });
-        }
-    }
-    Ok(ohm)
+    let probe = (ohm, version);
+    save_stamp(stamp, &serde_json::to_vec(&probe)?);
+    Ok(probe)
 }
 
 fn config(dir: &Path) -> bool {
@@ -623,22 +674,33 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         }
     }
     bridge.hash(&mut key);
+    clif.hash(&mut key);
     selected.hash(&mut key);
-    let stamp = cargo_home
-        .join("rustle/versions")
-        .join(format!("{:016x}", key.finish()));
-    let ohm_cargo = check_compiler(
+    let probes = probe_directory(&cargo_home);
+    let stamp = probes
+        .as_ref()
+        .map(|dir| dir.join(format!("{:016x}", key.finish())));
+    let (ohm_cargo, version) = check_compiler(
         (!selected.is_empty()).then_some(cargo.as_path()),
         &compiler,
         &libs,
         &backend,
         bridge,
-        &stamp,
+        clif,
+        stamp.as_deref(),
     )?;
     identify(&driver, &mut key)?;
     let mut cmd = Command::new(&cargo);
     let clif_abort = if clif {
-        cranelift::configure(&mut cmd, root, &sysroot, &backend, &mut key)?
+        cranelift::configure(
+            &mut cmd,
+            root,
+            &sysroot,
+            &backend,
+            &mut key,
+            &version,
+            probes.as_deref(),
+        )?
     } else {
         cmd.env("RUSTDOC", sysroot.join("bin/rustdoc"));
         false
