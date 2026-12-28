@@ -39,6 +39,17 @@ By-value AMX builds a fresh tile configuration for each operation and
 releases it afterward. Do not rely on named tile state surviving these calls.
 
 Calls with unsupported intrinsic names produce a compiler diagnostic.
+The inventory excludes direct uses of the unstable `extern "llvm-intrinsic"`
+interface outside stdarch. The staged compiler also accepts
+`llvm.x86.sse.movmsk.ps`, `llvm.x86.sse3.hadd.ps` and
+`llvm.x86.sse2.pslli.d` with matching operand and result types. The
+last form accepts a runtime 32-bit shift count. Counts of 32 or greater
+clear every lane, including counts that would wrap to zero in a byte.
+The direct horizontal add requires SSE3 in the caller. Enable it locally
+with `#[target_feature(enable = "sse3")]` behind a runtime feature check,
+or use `-Ctarget-feature=+sse3` for a deployment that guarantees SSE3.
+Without either feature setting the compiler rejects the call.
+
 Successful assembly of a hardware instruction does not enable that CPU
 feature. Use the same feature checks and safety preconditions as with
 stdarch. In particular, compile-only coverage of AMX, MOVRS and supervisor
@@ -47,17 +58,31 @@ state instructions in user mode.
 
 ## Reproducing checks
 
-With a staged compiler and its matching backend library, run
+From the checkout in a rustup shell, point these commands at the staged
+compiler and its matching backend library. Use absolute paths because
+the checks invoke rustc from a temporary directory.
 
 ```sh
-python3 tools/check-intrinsics.py --verify "$RUSTC" "$BACKEND"
+host="$PWD/target/host"
+lib="$host/lib/rustlib/x86_64-unknown-linux-gnu"
+backend=$(realpath "$lib"/codegen-backends/librustc_codegen_cranelift-*.so)
+LD_LIBRARY_PATH="$host/lib:$lib/lib" \
+    python3 tools/check-intrinsics.py --verify "$host/bin/rustc" "$backend"
 ```
 
 The check rejects unknown names and several nonconstant immediate operands.
 It builds and runs standalone programs for the following cases.
 
-- [Vector arithmetic and memory](../tools/test-simd.rs) includes guarded
-  AVX-512 paths. A machine without the requisite feature skips that path.
+- [Vector arithmetic and memory](../tools/test-simd.rs) checks SSE scalar
+  comparisons and all 32 AVX comparison predicates. It reads MXCSR to
+  distinguish quiet and signaling comparisons on NaNs, tests minimum and
+  maximum operations, and checks AVX-512F exception suppression for masked
+  single-to-half conversion with rounding controls 8 through 12. The test
+  restores the original MXCSR and skips paths unavailable on the host CPU.
+- [Direct x86 calls](../tools/test-x86-direct.rs) compare the three extra
+  declarations with `_mm_movemask_ps`, `_mm_hadd_ps` and `_mm_slli_epi32`.
+  The horizontal addition case requires SSE3. The runner also checks that
+  malformed declarations fail compilation without producing an object.
 - [Dot products](../tools/test-vnni.rs), [bit operations](../tools/test-x86-bits.rs)
   and [half conversions](../tools/test-neconvert.rs) exercise scalar
   lowerings with independent expected results. The bit tests also check all
@@ -87,7 +112,8 @@ pass the same named tests. The modules cover autoderef, masked loads and
 stores, swizzles, byte conversions and conversions from slices.
 
 ```sh
-python3 tools/test-portable-simd.py "$RUSTC" "$BACKEND"
+LD_LIBRARY_PATH="$host/lib:$lib/lib" \
+    python3 tools/test-portable-simd.py "$host/bin/rustc" "$backend"
 ```
 
 This optional comparison needs `rust-src` and the stock nightly. It omits
@@ -96,7 +122,9 @@ the property suites that depend on `proptest` and `test_helpers`.
 ### Streaming UTF-8 validation
 
 On a Linux host with AVX2 and SSE4.2, run the 13 integration tests from
-`simdutf8` 0.1.5 with its `public_imp` feature enabled. The command uses
+`simdutf8` 0.1.5 with its `public_imp` feature enabled. The runner explicitly
+enables `+avx2,+sse4.2` for both builds. Without these flags Cargo can omit
+the two architecture-specific tests even on a capable CPU. The command uses
 the checksum-pinned Cargo cache entry. Add `--fetch` to populate a cold cache.
 
 ```sh

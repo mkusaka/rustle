@@ -44,6 +44,22 @@ rustle_use_host_seed() {
     export RUSTC_WRAPPER="$tools/host-seed.sh" RUSTLE_BUILD_CLIF="${plugins[0]}"
 }
 
+# cc-rs prefers target-specific tool names and combines flags from every
+# spelling. Scope these overrides to Cargo's native dependencies. Use env
+# because the literal target triple contains hyphens.
+rustle_with_gnu_tools() {
+    local triple=$1 setting name value
+    shift
+    local -a settings=(RUSTC_WORKSPACE_WRAPPER=)
+    for setting in CC=gcc CXX=g++ AR=ar RANLIB=ranlib CFLAGS= CXXFLAGS= CPPFLAGS= LDFLAGS= ARFLAGS= RANLIBFLAGS=; do
+        name=${setting%%=*}
+        value=${setting#*=}
+        settings+=("$setting" "HOST_$setting" "TARGET_$setting"
+                   "${name}_$triple=$value" "${name}_${triple//-/_}=$value")
+    done
+    env "${settings[@]}" "$@"
+}
+
 # This host layout only supplies rlibs for std. Leave behind private
 # compiler metadata, plugins and the unsupported sanitizer runtimes.
 rustle_copy_host_std() {

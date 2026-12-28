@@ -194,6 +194,18 @@ macro_rules! compare {
 
 #[target_feature(enable = "avx")]
 fn avx() {
+    let quiet = _mm256_set1_pd(black_box(f64::NAN));
+    let one = _mm256_set1_pd(1.0);
+    assert_eq!(
+        exception_flags(|| _mm256_cmp_pd::<_CMP_EQ_OS>(quiet, one)).1,
+        1
+    );
+    assert_eq!(
+        exception_flags(|| _mm256_cmp_pd::<_CMP_EQ_OQ>(quiet, one)).1,
+        0
+    );
+    assert_eq!(exception_flags(|| _mm256_min_pd(quiet, one)).1, 1);
+
     compare!(_mm_cmp_ps, __m128, f32, u32, 4, 4);
     compare!(_mm_cmp_ss, __m128, f32, u32, 4, 1);
     compare!(_mm_cmp_pd, __m128d, f64, u64, 2, 2);
@@ -385,8 +397,37 @@ fn f16c() {
     }
 }
 
+#[inline(never)]
+fn exception_flags<T>(operation: impl FnOnce() -> T) -> (T, u32) {
+    use std::arch::asm;
+    let mut before = 0u32;
+    let mut after = 0u32;
+    // SAFETY: Clear only sticky exception flags, leaving all controls intact.
+    unsafe {
+        asm!("stmxcsr [{}]", in(reg) &mut before);
+        asm!("ldmxcsr [{}]", in(reg) &(before & !0x3f));
+    }
+    let result = black_box(operation());
+    // SAFETY: Restore the original MXCSR before checking results.
+    unsafe {
+        asm!("stmxcsr [{}]", in(reg) &mut after);
+        asm!("ldmxcsr [{}]", in(reg) &before);
+    }
+    (result, after & 0x3f)
+}
+
 #[target_feature(enable = "sse2")]
 fn sse2() {
+    let quiet = _mm_set1_ps(black_box(f32::NAN));
+    let signaling = _mm_set1_ps(black_box(f32::from_bits(0x7f80_0001)));
+    let one = _mm_set1_ps(1.0);
+    assert_eq!(exception_flags(|| _mm_comieq_ss(quiet, one)), (0, 1));
+    assert_eq!(exception_flags(|| _mm_ucomieq_ss(quiet, one)), (0, 0));
+    assert_eq!(exception_flags(|| _mm_ucomieq_ss(signaling, one)), (0, 1));
+    assert_eq!(exception_flags(|| _mm_cmple_ps(quiet, one)).1, 1);
+    assert_eq!(exception_flags(|| _mm_cmpeq_ps(quiet, one)).1, 0);
+    assert_eq!(exception_flags(|| _mm_max_ps(quiet, one)).1, 1);
+
     comi!(
         __m128,
         f32,
@@ -964,21 +1005,11 @@ fn packed512() {
 fn half_sae<const MODE: i32>(expected: u16) {
     // Halfway between 1.0 and the next representable half-precision value.
     let a = _mm512_set1_ps(black_box(1.0 + 1.0 / 2048.0));
-    let mut before = 0u32;
-    let mut after = 0u32;
-    // SAFETY: Clear only sticky exception flags, leaving all controls intact.
-    // Restore MXCSR before checking results. Both vector views are 256 bits.
-    unsafe {
-        use std::arch::asm;
-        asm!("stmxcsr [{}]", in(reg) &mut before);
-        asm!("ldmxcsr [{}]", in(reg) &(before & !0x3f));
-        let result = black_box(_mm512_maskz_cvt_roundps_ph::<MODE>(0x5555, a));
-        asm!("stmxcsr [{}]", in(reg) &mut after);
-        asm!("ldmxcsr [{}]", in(reg) &before);
-        let lanes: [u16; 16] = transmute(result);
-        assert_eq!(lanes, from_fn(|i| if i % 2 == 0 { expected } else { 0 }));
-        assert_eq!(after & 0x3f, 0, "exception flags for rounding mode {MODE}");
-    }
+    let (result, flags) = exception_flags(|| _mm512_maskz_cvt_roundps_ph::<MODE>(0x5555, a));
+    // SAFETY: Both vector views are 256 bits.
+    let lanes: [u16; 16] = unsafe { transmute(result) };
+    assert_eq!(lanes, from_fn(|i| if i % 2 == 0 { expected } else { 0 }));
+    assert_eq!(flags, 0, "exception flags for rounding mode {MODE}");
 }
 
 #[target_feature(enable = "avx512f,avx512dq")]

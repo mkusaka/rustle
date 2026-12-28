@@ -106,7 +106,7 @@ jobs:
           if [[ "${{ inputs.reseed }}" == true || "$GITHUB_REF" == refs/heads/ci/reseed || "$GITHUB_REF" == refs/heads/ci/reseed-std ]]; then
             CARGO_PROFILE_DEV_OPT_LEVEL=2 tools/bootstrap-host.sh target/seed
             if [[ "$GITHUB_REF" == refs/heads/ci/reseed-std ]]; then
-              export RUSTLE_REBUILD_HOST_STD=1
+              export RUSTLE_REBUILD_HOST_STD=1 RUSTLE_REBUILD_CARGO=1
             fi
             RUSTLE_HOST_SEED=target/seed tools/bootstrap-host.sh target/host
           elif [[ "$GITHUB_REF" == refs/heads/ci/cargo ]]; then
@@ -137,6 +137,9 @@ jobs:
       - name: Compare core, alloc and std integration tests with LLVM
         if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/ci/reseed' || github.ref == 'refs/heads/ci/reseed-std'
         run: python3 tools/test-rust-library.py --suite coretests --suite alloctests --suite stdtests
+      - name: Compare offline unit tests embedded in std
+        if: github.ref == 'refs/heads/ci/reseed-std' || github.ref == 'refs/heads/ci/cargo'
+        run: python3 tools/test-std-unit.py
       - name: Measure command and resident edit latency
         if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/ci/reseed' || github.ref == 'refs/heads/ci/reseed-std' || github.ref == 'refs/heads/ci/optimized'
         run: |

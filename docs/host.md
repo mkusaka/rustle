@@ -105,7 +105,9 @@ To exercise the full rebuild in GitHub Actions, manually run the
 `target/seed` with the nightly, then builds `target/host` using that seed
 and runs the portable checks against the second host. The initial seed
 uses optimization level 2 to reduce the second build's compiler overhead.
-The `ci/reseed-std` branch additionally sets `RUSTLE_REBUILD_HOST_STD=1`.
+The `ci/reseed-std` branch sets both `RUSTLE_REBUILD_HOST_STD=1` and
+`RUSTLE_REBUILD_CARGO=1` for the second host. Both `ci/reseed-std` and
+`ci/cargo` also run the offline std unit tests.
 
 The default developer build optimizes `rustc_monomorphize` alongside
 Cranelift. Even a one-function edit goes through rustc's collection and
@@ -221,8 +223,7 @@ dependencies that were never built.
 
 [The portable builder](../tools/build-portable.sh) uses the resulting host
 to build the Rustle plugin, CLI and [target standard library](sysroot.md).
-Cranelift's unwinding support is experimental. Target-specific SIMD and
-intrinsics still have gaps. The staged compiler supports
+Cranelift's unwinding support is experimental. The staged compiler supports
 [GNU profiling, stack guards and ELF metadata](../README.md#validation-and-profiling).
 LLVM coverage, PGO, sanitizers and explicit LTO are unsupported.
 The loader audit records initialized shared libraries and executable
@@ -241,8 +242,12 @@ The staged backend lowers the high half of signed and unsigned 16-bit
 vector products by widening each lane before multiplication. The
 [boundary-value test](../tools/test-mulhi.rs) compares SSE2 and, when
 available, AVX2 results to scalar arithmetic. The same lowering accepts
-the corresponding AVX-512 intrinsic names. This does not imply general
-AVX-512 support.
+the corresponding AVX-512 intrinsic names. SSE and AVX floating-point
+comparisons and extrema use native instructions to preserve NaN and
+exception-flag behavior. The [SIMD checks](simd.md#reproducing-checks)
+cover selected inputs and skip execution when a CPU feature is missing.
+See [inventory and limits](simd.md#inventory-and-limits) for the distinction
+between recognized stdarch names, compile-only checks and runtime coverage.
 
 To skip rebuilding the target libraries with the debug host, build an
 [unwind-enabled sysroot](sysroot.md#experimental-unwinding) ahead of time.

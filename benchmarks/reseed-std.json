@@ -1,0 +1,120 @@
+{
+  "commit": "8d926eb1734d7828c4cbaf0db0ef3d7bc5b44f02bce2e6ccf34df835cc2da5a0",
+  "run": 52387811744,
+  "job": 162044440028,
+  "rebuild_host_std": true,
+  "checks": [
+    {
+      "llvm_loaded": false,
+      "quick": 10,
+      "cranelift_items": 576,
+      "package": "memchr-2.8.4",
+      "no_std": true,
+      "avx2": true
+    },
+    {
+      "llvm_loaded": false,
+      "quick": 0,
+      "cranelift_items": 14,
+      "package": "vectorcall-interop",
+      "matched_llvm": true
+    },
+    {
+      "llvm_loaded": false,
+      "quick": 4,
+      "cranelift_items": 314,
+      "paired_sysroot": false,
+      "package": "hosted",
+      "passed": 4,
+      "matched_llvm": 4
+    },
+    {
+      "llvm_loaded": false,
+      "quick": 2,
+      "cranelift_items": 328,
+      "paired_sysroot": false,
+      "package": "features",
+      "passed": 9,
+      "unwind": true,
+      "matched_llvm": 9
+    },
+    {
+      "llvm_loaded": false,
+      "quick": 4,
+      "cranelift_items": 578,
+      "paired_sysroot": false,
+      "package": "shlex-2.0.1",
+      "passed": 8,
+      "matched_llvm": 8
+    },
+    {
+      "llvm_loaded": false,
+      "quick": 5,
+      "cranelift_items": 83,
+      "paired_sysroot": false,
+      "package": "cfg-if-1.0.5",
+      "passed": 4,
+      "matched_llvm": 4
+    },
+    {
+      "llvm_loaded": false,
+      "quick": 1,
+      "cranelift_items": 1046,
+      "targets": [
+        "lib",
+        "no_std",
+        "tests"
+      ],
+      "paired_sysroot": false,
+      "package": "autocfg-1.5.0",
+      "passed": 21,
+      "matched_llvm": 21
+    },
+    {
+      "llvm_loaded": false,
+      "quick": 4,
+      "cranelift_items": 1216,
+      "paired_sysroot": false,
+      "package": "rustc-demangle-0.1.28",
+      "passed": 62,
+      "matched_llvm": 62
+    },
+    {
+      "llvm_loaded": false,
+      "quick": 28,
+      "cranelift_items": 6016,
+      "paired_sysroot": false,
+      "package": "rustfilt-0.2.2",
+      "passed": 7,
+      "matched_llvm": 7,
+      "release_run": true
+    },
+    {
+      "suite": "coretests",
+      "seed": 20261113,
+      "passed": 3043,
+      "ignored": 2,
+      "llvm_loaded": false,
+      "quick": 24,
+      "cranelift_items": 46044
+    },
+    {
+      "suite": "alloctests",
+      "seed": 20261113,
+      "passed": 1502,
+      "ignored": 0,
+      "llvm_loaded": false,
+      "quick": 10,
+      "cranelift_items": 30981
+    },
+    {
+      "suite": "stdtests",
+      "seed": 20261113,
+      "passed": 483,
+      "ignored": 1,
+      "llvm_loaded": false,
+      "quick": 7,
+      "cranelift_items": 17326
+    }
+  ]
+}

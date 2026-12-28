@@ -214,8 +214,8 @@ if [[ ${RUSTLE_REBUILD_CARGO:-0} == 1 ]]; then
     [[ $(cat cargo-src/git-commit-hash) == ede6cefea9731cb595942338824c2f9a610b8189 ]]
     unset CFG_OMIT_GIT_HASH
     CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false \
-        CFG_VER_DESCRIPTION="Rustle Cranelift" CC=gcc CXX=g++ \
-        "$root/bin/cargo" build --manifest-path cargo-src/Cargo.toml --locked \
+        CFG_VER_DESCRIPTION="Rustle Cranelift" \
+        rustle_with_gnu_tools "$host" "$root/bin/cargo" build --manifest-path cargo-src/Cargo.toml --locked \
         --target-dir "$work/cargo-out" -p cargo --bin cargo -j "$jobs"
     # Check the release, upstream revision and locally compiled variant.
     rebuilt="$work/cargo-out/debug/cargo"

@@ -129,3 +129,31 @@ rustc-demangle and rustfilt) matched in 102 tests. The two local fixtures
 matched in another 13. The [per-target results](../benchmarks/reseed.json)
 exclude compiler bootstrap from the loader audit. This run reused the
 first host's standard library and Cargo executable.
+
+[The follow-up run](https://github.com/mkusaka/rustle/actions/runs/52387811744/job/162044440028)
+also built the second compiler's host standard library with Cranelift.
+The static and dynamic host smoke tests passed five cases each.
+The [recorded checks](../benchmarks/reseed-std.json) show the same
+5,028 passes, three ignored tests and 115 matching fixture and package
+tests. This stage still copied Cargo from the seed. Neither run tested
+the unit tests embedded in the standard library source.
+
+### Unit tests inside std
+
+Run `python3 tools/test-std-unit.py` after the portable build to compare
+a fixed offline subset of tests embedded in `std/src`. The harness copies
+the pinned sources and build script into a temporary package, uses the
+vendored random-number dependencies and binds each compiler to its own
+sysroot libraries. The normal std library supplies lang items under
+`cfg(test)`. The audit checks compiler and linker loads while building
+the Rustle harness. Both binaries run separately with a private working
+directory, a minimal environment and one test thread.
+
+Both compilers must discover the same 470 tests and six benchmarks.
+The harness selects 387 entries by name and compares libtest JSON
+outcomes, including upstream ignores. The selection leaves out 89
+entries involving network access, name resolution and socket operations.
+It includes anonymous socket pairs and runs selected benchmarks once in
+test mode. Run this on an isolated GNU/Linux development machine with
+GNU coreutils. The suite starts subprocesses and exercises process-group,
+filesystem and signal behavior.

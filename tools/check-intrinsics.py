@@ -163,106 +163,8 @@ def simd(root):
     # MIN/MAX choose the second operand on ties (including signed zero)
     # and unordered comparisons, unlike CLIF's fmin/fmax.
     start = '        "llvm.x86.sse.max.ps" => {'
-    end = '        "llvm.x86.sse.cmp.ps"'
-    replace(text[text.index(start):text.index(end)], """
-        "llvm.x86.sse.min.ps" | "llvm.x86.sse.max.ps"
-        | "llvm.x86.sse2.min.pd" | "llvm.x86.sse2.max.pd"
-        | "llvm.x86.sse.min.ss" | "llvm.x86.sse.max.ss"
-        | "llvm.x86.sse2.min.sd" | "llvm.x86.sse2.max.sd"
-        | "llvm.x86.avx.min.ps.256" | "llvm.x86.avx.max.ps.256"
-        | "llvm.x86.avx.min.pd.256" | "llvm.x86.avx.max.pd.256" => {
-            intrinsic_args!(fx, args => (a, b); intrinsic);
-            let (lanes, ty) = a.layout().ty.simd_size_and_type(fx.tcx);
-            let layout = fx.layout_of(ty);
-            let scalar = intrinsic.ends_with(".ss") || intrinsic.ends_with(".sd");
-            let cc = if intrinsic.contains(".min.") { FloatCC::LessThan } else { FloatCC::GreaterThan };
-            for i in 0..lanes {
-                let x = a.value_lane(fx, i).load_scalar(fx);
-                let result = if !scalar || i == 0 {
-                    let y = b.value_lane(fx, i).load_scalar(fx);
-                    let take_x = fx.bcx.ins().fcmp(cc, x, y);
-                    fx.bcx.ins().select(take_x, x, y)
-                } else {
-                    x
-                };
-                ret.place_lane(fx, i).write_cvalue(fx, CValue::by_val(result, layout));
-            }
-        }
-""")
-
-    # The packed AVX forms and scalar intrinsics can pass the predicate
-    # through a MIR temporary (IMM5 as i8) even though stdarch uses const
-    # generics. Keep direct comparisons for constant operands.
-    start = '        "llvm.x86.sse.cmp.ps"'
     end = '        "llvm.x86.ssse3.pshuf.b.128"'
-    replace(text[text.index(start):text.index(end)], """
-        "llvm.x86.sse.cmp.ps" | "llvm.x86.sse2.cmp.pd"
-        | "llvm.x86.sse.cmp.ss" | "llvm.x86.sse2.cmp.sd"
-        | "llvm.x86.avx.cmp.ps.256" | "llvm.x86.avx.cmp.pd.256" => {
-            intrinsic_args!(fx, args => (a, b, control); intrinsic);
-            let (lanes, ty) = a.layout().ty.simd_size_and_type(fx.tcx);
-            let layout = fx.layout_of(ty);
-            let scalar = intrinsic.ends_with(".ss") || intrinsic.ends_with(".sd");
-            // Bit 4 selects the signaling variant, with identical result
-            // masks under Rust's default masked floating-point exceptions.
-            let immediate = args[2].node.constant().and_then(|c| {
-                crate::constant::eval_mir_constant(fx, c).0.try_to_bits(Size::from_bytes(1))
-            }).map(|n| n & 15);
-            let control = control.load_scalar(fx);
-            let control = fx.bcx.ins().band_imm_u(control, 15);
-            for i in 0..lanes {
-                let x = a.value_lane(fx, i).load_scalar(fx);
-                if scalar && i != 0 {
-                    ret.place_lane(fx, i).write_cvalue(fx, CValue::by_val(x, layout));
-                    continue;
-                }
-                let y = b.value_lane(fx, i).load_scalar(fx);
-                let test = match immediate {
-                    Some(11) => fx.bcx.ins().iconst(types::I8, 0),
-                    Some(15) => fx.bcx.ins().iconst(types::I8, 1),
-                    Some(n) => {
-                        let cc = match n {
-                            0 => FloatCC::Equal,
-                            1 => FloatCC::LessThan,
-                            2 => FloatCC::LessThanOrEqual,
-                            3 => FloatCC::Unordered,
-                            4 => FloatCC::NotEqual,
-                            5 => FloatCC::UnorderedOrGreaterThanOrEqual,
-                            6 => FloatCC::UnorderedOrGreaterThan,
-                            7 => FloatCC::Ordered,
-                            8 => FloatCC::UnorderedOrEqual,
-                            9 => FloatCC::UnorderedOrLessThan,
-                            10 => FloatCC::UnorderedOrLessThanOrEqual,
-                            12 => FloatCC::OrderedNotEqual,
-                            13 => FloatCC::GreaterThanOrEqual,
-                            14 => FloatCC::GreaterThan,
-                            _ => unreachable!(),
-                        };
-                        fx.bcx.ins().fcmp(cc, x, y)
-                    }
-                    None => {
-                        // In each truth table bit n gives predicate n's
-                        // result for the indicated ordering.
-                        let less = fx.bcx.ins().iconst(types::I16, 0x9696);
-                        let equal = fx.bcx.ins().iconst(types::I16, 0xa5a5);
-                        let greater = fx.bcx.ins().iconst(types::I16, 0xf0f0);
-                        let unordered = fx.bcx.ins().iconst(types::I16, 0x8778);
-                        let lt = fx.bcx.ins().fcmp(FloatCC::LessThan, x, y);
-                        let eq = fx.bcx.ins().fcmp(FloatCC::Equal, x, y);
-                        let gt = fx.bcx.ins().fcmp(FloatCC::GreaterThan, x, y);
-                        let row = fx.bcx.ins().select(gt, greater, unordered);
-                        let row = fx.bcx.ins().select(eq, equal, row);
-                        let row = fx.bcx.ins().select(lt, less, row);
-                        let shifted = fx.bcx.ins().ushr(row, control);
-                        let bit = fx.bcx.ins().band_imm_u(shifted, 1);
-                        fx.bcx.ins().ireduce(types::I8, bit)
-                    }
-                };
-                let result = bool_to_zero_or_max_uint(fx, ty, test);
-                ret.place_lane(fx, i).write_cvalue(fx, CValue::by_val(result, layout));
-            }
-        }
-""")
+    replace(text[text.index(start):text.index(end)], "")
 
     entry = "\n    match intrinsic {"
     replace(entry, r"""
@@ -321,6 +223,9 @@ def simd(root):
     # and approximate reciprocal behavior. Wide values use stack addresses:
     # Cranelift does not expose an ordinary 256-bit register here.
     operations = {
+        "sse.movmsk.ps": "movmskps eax, xmm0",
+        "sse3.hadd.ps": "haddps xmm0, xmm1",
+        "sse2.pslli.d": "movd xmm1, edx; pslld xmm0, xmm1",
         "sse41.insertps": "insertps xmm0, xmm1",
         "sse41.dppd": "dppd xmm0, xmm1",
         "sse41.dpps": "dpps xmm0, xmm1",
@@ -374,9 +279,40 @@ def simd(root):
                 add(name, f"v{name.replace('.', '')} {a}, {a}, {b}")
             for size in ("ps", "pd"):
                 add(f"vpermilvar.{size}", f"vpermil{size} {a}, {a}, {b}")
+    controls = {}
+    # Generic comparisons lose the distinction between quiet and signaling NaNs.
+    for size in ("ss", "sd", "ps", "pd"):
+        isa = "sse" if size.endswith("s") else "sse2"
+        for op in ("min", "max"):
+            operations[f"{isa}.{op}.{size}"] = f"{op}{size} xmm0, xmm1"
+            if size.startswith("p"):
+                operations[f"avx.{op}.{size}.256"] = f"v{op}{size} ymm0, ymm0, ymm1"
+        name = f"{isa}.cmp.{size}"
+        operations[name] = f"cmp{size}"
+        controls[name] = "Compare"
+        if size.startswith("p"):
+            name = f"avx.cmp.{size}.256"
+            operations[name] = f"vcmp{size} ymm0, ymm0, ymm1"
+            controls[name] = "Byte"
+            continue
+
+        # COMI raises invalid on quiet NaNs, UCOMI only on signaling NaNs.
+        # Both set ZF, PF and CF on unordered operands. Account for PF when
+        # producing Rust's integer result (only != is true for unordered).
+        for op, test in (
+            ("eq", "sete al; setnp dl; and al, dl"),
+            ("lt", "setb al; setnp dl; and al, dl"),
+            ("le", "setbe al; setnp dl; and al, dl"),
+            ("gt", "seta al"),
+            ("ge", "setae al"),
+            ("neq", "setne al; setp dl; or al, dl"),
+        ):
+            for kind in ("comi", "ucomi"):
+                operations[f"{isa}.{kind}{op}.{size}"] = (
+                    f"{kind}{size} xmm0, xmm1; {test}; movzx eax, al")
+
     # EVEX instructions encode a rounding override or suppression of
     # exceptions in the prefix, not as a trailing immediate byte.
-    controls = {}
     for size in ("ps", "pd"):
         for op in ("add", "sub", "mul", "div", "min", "max", "sqrt", "vfmadd", "vfmaddsub"):
             name = f"avx512.{op}.{size}.512"
@@ -517,15 +453,46 @@ def simd(root):
         arms.append(f'        "llvm.x86.{name}" => ("{op}", Mode::{mode}),')
     replace(entry, r"""
     #[derive(Clone, Copy)]
-    enum Mode { Plain, Mask, MaskRound, MaskSae, Load, Store, Byte, Current, Sae, Round }
+    enum Mode { Plain, Mask, MaskRound, MaskSae, Load, Store, Byte, Compare, Current, Sae, Round }
     let (op, mode) = match intrinsic {
 """ + "\n".join(arms) + r"""
         _ => ("", Mode::Plain),
     };
     if !op.is_empty() {
         use X86InlineAsmReg as Reg;
+        // Direct llvm-intrinsic declarations have no stdarch signature
+        // guarantee. Validate the shapes before emitting fixed-width loads.
+        let int32 = |ty| ty == fx.tcx.types.i32 || ty == fx.tcx.types.u32;
+        let floats = |ty: Ty<'tcx>| ty.is_simd() &&
+            ty.simd_size_and_type(fx.tcx) == (4, fx.tcx.types.f32);
+        let ints = |ty: Ty<'tcx>| ty.is_simd() && {
+            let (len, elem) = ty.simd_size_and_type(fx.tcx);
+            len == 4 && int32(elem)
+        };
+        let arg = |i: usize| fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx));
+        let result = ret.layout().ty;
+        let valid = match intrinsic {
+            "llvm.x86.sse.movmsk.ps" =>
+                args.len() == 1 && floats(arg(0)) && int32(result),
+            "llvm.x86.sse3.hadd.ps" =>
+                args.len() == 2 && floats(arg(0)) && floats(arg(1)) && floats(result),
+            "llvm.x86.sse2.pslli.d" =>
+                args.len() == 2 && ints(arg(0)) && int32(arg(1)) && ints(result),
+            _ => true,
+        };
+        if !valid {
+            fx.tcx.dcx().span_fatal(span, format!("invalid signature for {intrinsic}"));
+        }
+        // Unlike MOVMSKPS and PSLLD, HADDPS is not baseline x86-64.
+        // Honor both crate flags and the enclosing function's features.
+        if intrinsic == "llvm.x86.sse3.hadd.ps"
+            && !fx.tcx.asm_target_features(fx.instance.def_id()).contains(&Symbol::intern("sse3"))
+        {
+            fx.tcx.dcx().span_fatal(span, "llvm.x86.sse3.hadd.ps requires target feature sse3");
+        }
         let memory = matches!(mode, Mode::Store | Mode::Load);
         let masked = memory || matches!(mode, Mode::Mask | Mode::MaskSae | Mode::MaskRound);
+        let mut prefix = "";
         let (args, suffix) = if memory || matches!(mode, Mode::Plain | Mode::Mask) {
             (args, String::new())
         } else {
@@ -534,6 +501,13 @@ def simd(root):
                 fx.tcx.dcx().span_fatal(span, "SIMD instruction requires a constant control");
             };
             let suffix = match (mode, byte) {
+                // Only predicates 8..31 require AVX. Keep SSE and SSE2
+                // wrappers usable on the baseline CPU.
+                (Mode::Compare, n @ 0..=7) => format!(" xmm0, xmm1, {n}"),
+                (Mode::Compare, n) => {
+                    prefix = "v";
+                    format!(" xmm0, xmm0, xmm1, {n}")
+                }
                 (Mode::Byte, n) => format!(", {n}"),
                 (_, 4) => String::new(),
                 (Mode::Sae | Mode::MaskSae, 8) => ", {sae}".to_owned(),
@@ -558,6 +532,12 @@ def simd(root):
         for (i, arg) in args.iter().enumerate() {
             let (reg, addr) = [(Reg::ax, "rax"), (Reg::dx, "rdx"), (Reg::si, "rsi")][i];
             let value = codegen_operand(fx, &arg.node);
+            if i == 1 && intrinsic == "llvm.x86.sse2.pslli.d" {
+                // The count can be dynamic. Preserve all 32 bits so that
+                // counts like 256 still zero every lane.
+                operands.push(input(reg, value.load_scalar(fx)));
+                continue;
+            }
             if memory && i == 0 {
                 // Do not eagerly load the full vector. Only enabled lanes
                 // may be accessible, and a zero mask must not touch memory.
@@ -601,7 +581,7 @@ def simd(root):
             64 => "vmovups [rcx], zmm0",
             _ => bug!("unexpected result size for {intrinsic}"),
         };
-        asm.push_str(&format!("{op}{suffix}\n{store}"));
+        asm.push_str(&format!("{prefix}{op}{suffix}\n{store}"));
         codegen_inline_asm_inner(
             fx, &[InlineAsmTemplatePiece::String(asm.into())], &operands, InlineAsmOptions::NOSTACK,
         );
@@ -1083,33 +1063,10 @@ def simd(root):
 
 """)
 
-    comi = [f'"llvm.x86.{isa}.{prefix}comi{op}.{size}"'
-            for isa, size in (("sse", "ss"), ("sse2", "sd"))
-            for prefix in ("", "u")
-            for op in ("eq", "lt", "le", "gt", "ge", "neq")]
     anchor = '        "llvm.x86.vcvtps2ph.128" => {'
-    if any(name in text for name in comi) or '"llvm.x86.vcvtps2ph.256"' in text:
-        raise SystemExit("Unexpected x86 COMI or F16C implementation, check compiler revision")
-    replace(anchor, "        " + "\n        | ".join(comi) + r""" => {
-            intrinsic_args!(fx, args => (a, b); intrinsic);
-            // LLVM's COMI and UCOMI intrinsics both return C comparison
-            // results for unordered inputs. Only != is true on NaN.
-            let cc = match intrinsic.rsplit('.').nth(1).unwrap() {
-                "comieq" | "ucomieq" => FloatCC::Equal,
-                "comilt" | "ucomilt" => FloatCC::LessThan,
-                "comile" | "ucomile" => FloatCC::LessThanOrEqual,
-                "comigt" | "ucomigt" => FloatCC::GreaterThan,
-                "comige" | "ucomige" => FloatCC::GreaterThanOrEqual,
-                "comineq" | "ucomineq" => FloatCC::NotEqual,
-                _ => unreachable!(),
-            };
-            let x = a.value_lane(fx, 0).load_scalar(fx);
-            let y = b.value_lane(fx, 0).load_scalar(fx);
-            let test = fx.bcx.ins().fcmp(cc, x, y);
-            let result = fx.bcx.ins().uextend(types::I32, test);
-            ret.write_cvalue(fx, CValue::by_val(result, ret.layout()));
-        }
-
+    if '"llvm.x86.vcvtps2ph.256"' in text:
+        raise SystemExit("Unexpected x86 F16C implementation, check compiler revision")
+    replace(anchor, r"""
         // These intrinsics require an immediate. Do not infer one by
         // scanning assignments: a local may have multiple reaching values.
         "llvm.x86.vcvtps2ph.128" | "llvm.x86.vcvtps2ph.256"
@@ -1331,10 +1288,10 @@ def verify(compiler, backend):
     cmd = [compiler.resolve(strict=True), f"-Zcodegen-backend={backend.resolve(strict=True)}"]
     env = dict(os.environ, RUSTC_BOOTSTRAP="1")
     with tempfile.TemporaryDirectory() as folder:
-        def reject(name, source, message):
+        def reject(name, source, message, flags=("-Zmir-opt-level=0",)):
             output = Path(folder) / "probe.o"
             result = subprocess.run(
-                [*cmd, "--edition=2024", "-Zmir-opt-level=0", "--emit=obj", "-o", output, "-"],
+                [*cmd, "--edition=2024", *flags, "--emit=obj", "-o", output, "-"],
                 env=env, cwd=folder, capture_output=True, text=True, input=source)
             if (result.returncode != 1 or output.exists() or message not in result.stderr
                     or "internal compiler error" in result.stderr or "panicked at" in result.stderr):
@@ -1351,6 +1308,60 @@ unsafe extern "llvm-intrinsic" {{
 fn main() {{ unsafe {{ missing() }} }}
 '''
             reject(name, source, f"error: unsupported {arch}llvm intrinsic {name}")
+            if prefix == "x86.":
+                reject(name, source, f"error: unsupported {arch}llvm intrinsic {name}",
+                       ("-Copt-level=3",))
+
+        # Malformed direct declarations must fail before code generation
+        # can read a full XMM register from a smaller argument or result.
+        for suffix, signature, arguments in (
+            ("sse.movmsk.ps", "(x: f32) -> i32", "0.0"),
+            ("sse.movmsk.ps", "(x: F) -> u8", "f"),
+            ("sse3.hadd.ps", "(x: F) -> F", "f"),
+            ("sse3.hadd.ps", "(x: F, y: W) -> F", "f, w"),
+            ("sse2.pslli.d", "(x: W, n: i8) -> W", "w, 3"),
+            ("sse2.pslli.d", "(x: W, n: i32) -> F", "w, 3"),
+        ):
+            name = "llvm.x86." + suffix
+            source = f'''
+#![feature(link_llvm_intrinsics, simd_ffi, repr_simd)]
+#![allow(internal_features, improper_ctypes, unused_variables)]
+#[repr(simd)] struct F([f32; 4]);
+#[repr(simd)] struct W([u32; 4]);
+unsafe extern "llvm-intrinsic" {{
+    #[link_name = "{name}"] fn bad{signature};
+}}
+fn main() {{
+    let f = F([0.0; 4]);
+    let w = W([0; 4]);
+    unsafe {{ std::hint::black_box(bad({arguments})); }}
+}}
+'''
+            reject(name, source, f"error: invalid signature for {name}")
+
+        # Compile only: the builder need not support SSE3. The runtime
+        # fixture exercises a locally annotated function behind CPUID.
+        name = "llvm.x86.sse3.hadd.ps"
+        source = f'''
+#![feature(link_llvm_intrinsics, simd_ffi, repr_simd)]
+#![allow(internal_features, improper_ctypes)]
+#[repr(simd)] pub struct F([f32; 4]);
+unsafe extern "llvm-intrinsic" {{
+    #[link_name = "{name}"] fn add(a: F, b: F) -> F;
+}}
+#[unsafe(no_mangle)]
+pub fn probe(a: F, b: F) -> F {{ unsafe {{ add(a, b) }} }}
+'''
+        release = ("--crate-type=lib", "-Copt-level=3", "-Ctarget-cpu=x86-64")
+        reject(name, source, f"error: {name} requires target feature sse3",
+               (*release, "-Ctarget-feature=-sse3"))
+        for flags, code in (
+            ("+sse3", source),
+            ("-sse3", source.replace("pub fn probe", '#[target_feature(enable="sse3")] pub fn probe')),
+        ):
+            subprocess.run([*cmd, "--edition=2024", *release, f"-Ctarget-feature={flags}",
+                            "--emit=obj", "-o", "hadd.o", "-"],
+                           env=env, cwd=folder, input=code, text=True, check=True)
 
         # Both assignments must reach the intrinsic. Choosing the last
         # constant in MIR would silently change the other branch's result.
@@ -1407,7 +1418,8 @@ fn main() {{
 '''
         reject(name, source, "error: XABORT requires a constant control")
 
-        for test in ("simd", "vnni", "x86-bits", "neconvert", "x86-hardware", "simd-generic", "simd-extended"):
+        for test in ("x86-direct", "simd", "vnni", "x86-bits", "neconvert",
+                     "x86-hardware", "simd-generic", "simd-extended"):
             binary = Path(folder) / test
             subprocess.run(
                 [*cmd, "--edition=2024", "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
