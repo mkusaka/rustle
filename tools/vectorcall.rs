@@ -18,7 +18,11 @@ enum VectorArg {
 
 fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<VectorCall> {
     let win64 = abi.conv == CanonAbi::X86(X86Call::Win64)
-        && (adapted_register(&abi.ret) || abi.args.iter().any(adapted_register));
+        && (adapted_register(&abi.ret)
+            || abi.args.iter().any(|arg| {
+                matches!(arg.mode, PassMode::Direct(_))
+                    && matches!(arg.layout.backend_repr, BackendRepr::SimdVector { .. })
+            }));
     if !win64 && abi.conv != CanonAbi::X86(X86Call::Vectorcall) {
         return None;
     }
@@ -55,6 +59,11 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
             let kind = if ty.bytes() > 16 {
                 signature.push(AbiParam::new(types::I64));
                 VectorArg::WideSpill(ty.bytes())
+            } else if ty.is_vector() {
+                // Even a two-byte SIMD value is passed by pointer to a
+                // 16-byte aligned slot on Win64. One-lane scalars stay direct.
+                signature.push(AbiParam::new(types::I64));
+                VectorArg::Spill(ty)
             } else {
                 signature.push(param);
                 VectorArg::Direct
@@ -151,8 +160,15 @@ impl VectorCall {
         }
         for ((index, indirect), &value) in self.positions.into_iter().zip(args) {
             values[index] = match indirect {
-                VectorArg::Spill(_) => {
+                VectorArg::Spill(ty) => {
                     let slot = fx.create_stack_slot(16, 16);
+                    if ty.bytes() < 16 {
+                        // A foreign callee can load a full XMM register.
+                        let zero = fx.bcx.ins().iconst(types::I64, 0);
+                        slot.store(fx, zero, MemFlagsData::trusted());
+                        slot.offset_i64(fx, 8)
+                            .store(fx, zero, MemFlagsData::trusted());
+                    }
                     slot.store(fx, value, MemFlagsData::trusted());
                     slot.get_addr(fx)
                 }

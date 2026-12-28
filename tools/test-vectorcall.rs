@@ -1,5 +1,5 @@
 //! Exercise both directions across an independent x86-64 ELF assembly boundary.
-#![feature(abi_vectorcall, simd_ffi)]
+#![feature(abi_vectorcall, simd_ffi, portable_simd)]
 
 use std::arch::{asm, global_asm, x86_64::__m128};
 use std::hint::black_box;
@@ -38,6 +38,12 @@ global_asm!(
     addps xmm0, xmm3
     ret
 
+    .globl asm_win_short
+    .type asm_win_short, @function
+asm_win_short:
+    movaps xmm0, [rdx]
+    ret
+
     .globl asm_win
     .type asm_win, @function
 asm_win:
@@ -63,6 +69,7 @@ unsafe extern "vectorcall" {
 }
 #[allow(improper_ctypes)]
 unsafe extern "win64" {
+    fn asm_win_short(tag: u64, value: std::simd::u8x4) -> std::simd::u8x4;
     fn asm_win(
         a: u64,
         b: std::arch::x86_64::__m256,
@@ -106,6 +113,8 @@ fn main() {
     }
     // SAFETY: The assembly functions implement their declared ABI.
     unsafe {
+        let packed = std::simd::u8x4::from_array([3, 7, 9, 11]);
+        assert_eq!(asm_win_short(1, packed), packed);
         let mix = black_box(asm_mix);
         assert_eq!(mix(1, 2, 4, 8, 16., 32., 64), 127);
         assert_eq!(call_pair(), 0x0056_1234_789a_bcde);

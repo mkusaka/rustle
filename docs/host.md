@@ -60,9 +60,22 @@ the dynamic loader's search path. Both drivers have the filename
 search path before launching rustc. The new compiler builds rustdoc
 against its own private metadata.
 The builder checks the seed's host triple, compiler commit and runtime
-dependencies. It copies the seed's host standard library and leaves out
-sanitizer runtime archives. The portable builder compiles target libraries
-separately.
+dependencies. By default it copies the seed's host standard library
+and leaves out sanitizer runtime archives. The portable builder compiles
+target libraries separately.
+
+To rebuild the host standard library too, use the experimental command
+
+```bash
+RUSTLE_REBUILD_HOST_STD=1 RUSTLE_HOST_SEED=target/host tools/bootstrap-host.sh target/host-next
+```
+
+This builds static and dynamic std with the seed's Cranelift backend,
+runs static and dynamic smoke tests, and selects the resulting sysroot
+for the whole compiler workspace, including build scripts and procedural
+macros. The new compiler then builds rustdoc. The loader check requires
+rustc, its backend and rustdoc to resolve the new libstd in the installed
+host. Cargo itself remains the prebuilt seed executable.
 
 The smoke test rejects a mismatched compiler and an invalid archive,
 checks the copied library layout, builds a proc macro and a small
@@ -75,6 +88,7 @@ To exercise the full rebuild in GitHub Actions, manually run the
 `target/seed` with the nightly, then builds `target/host` using that seed
 and runs the portable checks against the second host. The initial seed
 uses optimization level 2 to reduce the second build's compiler overhead.
+The `ci/reseed-std` branch additionally sets `RUSTLE_REBUILD_HOST_STD=1`.
 
 The default developer build optimizes `rustc_monomorphize` alongside
 Cranelift. Even a one-function edit goes through rustc's collection and
@@ -192,7 +206,7 @@ code under another name. The audit cannot rule those cases out.
 
 The initial bootstrap uses the nightly LLVM driver to build the compiler
 and rustdoc. Rebuilding with `RUSTLE_HOST_SEED` avoids that driver while
-reusing prebuilt Cargo and host standard libraries. This preserves the
+reusing prebuilt Cargo and, by default, the seed's host libraries. This preserves the
 original bootstrap provenance. These checks do not prove code generation
 correctness.
 

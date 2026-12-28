@@ -43,11 +43,51 @@ fn main() {
 """
 
 
+def check_models(cmd, env):
+    for query, expected in (
+        ("stack-protector-strategies", ["all", "strong", "none"]),
+        ("relocation-models", ["pic", "default"]),
+        ("tls-models", ["global-dynamic"]),
+        ("code-models", ["small"]),
+    ):
+        out = subprocess.check_output([*cmd, "-Zunstable-options", "--print=" + query],
+                                      text=True, env=env, timeout=60)
+        if re.findall(r"^    (\S+)$", out, re.M) != expected:
+            raise SystemExit(f"Unexpected --print={query} output")
+
+    # Inspect an unlinked object so the linker cannot relax TLSGD to local-exec.
+    source = """
+#![no_std]
+#![feature(thread_local)]
+#[thread_local]
+#[unsafe(no_mangle)]
+pub static mut TLS: u64 = 5;
+unsafe extern "C" { static EXTERN: i32; }
+#[unsafe(no_mangle)]
+pub fn extern_ptr() -> *const i32 { &raw const EXTERN }
+#[unsafe(no_mangle)]
+pub fn tls_ptr() -> *mut u64 { &raw mut TLS }
+"""
+    with tempfile.TemporaryDirectory() as folder:
+        for model in ("pic", "default"):
+            subprocess.run([*cmd, "--edition=2024", "--crate-type=lib", "--emit=obj",
+                            "-Ztls-model=global-dynamic", "-Ccode-model=small",
+                            f"-Crelocation-model={model}", "-o", "model.o", "-"],
+                           cwd=folder, input=source, text=True, env=env, check=True, timeout=120)
+            relocs = subprocess.check_output(["readelf", "-Wr", "model.o"], cwd=folder,
+                                             text=True, env=env, timeout=30)
+            for kind, symbol in (("GOTPCREL", "EXTERN"), ("TLSGD", "TLS"), ("PLT32", "__tls_get_addr")):
+                if not re.search(rf"R_X86_64_{kind} +[0-9a-fA-F]+ +{symbol} ", relocs):
+                    raise SystemExit(f"Unexpected {model} relocation for {symbol}")
+
+
 def check(compiler, backend):
     cmd = [compiler.resolve(strict=True)]
     if backend:
         cmd.append(f"-Zcodegen-backend={backend.resolve(strict=True)}")
     env = dict(os.environ, RUSTC_BOOTSTRAP="1")
+
+    check_models(cmd, env)
 
     def cfg(cpu, *extra):
         output = subprocess.check_output([*cmd, f"-Ctarget-cpu={cpu}", *extra, "--print", "cfg"],

@@ -103,11 +103,13 @@ fn rustle_print_target(
     req: &rustc_session::config::PrintRequest,
     out: &mut String,
     sess: &Session,
+    jit: bool,
 ) {
     use rustc_session::config::PrintKind;
     use std::collections::BTreeSet;
     use std::fmt::Write as _;
 
+    let portable = !jit && sess.target.env == Env::Gnu && sess.target.pointer_width == 64;
     let presets = include_str!("cpu-presets.txt")
         .lines()
         .filter_map(|line| line.split_once(": "));
@@ -147,6 +149,31 @@ fn rustle_print_target(
                 };
                 writeln!(out, "    {feature:31} - {description}").unwrap();
             }
+        }
+        PrintKind::StackProtectorStrategies if portable => {
+            out.push_str(
+                "Available stack protector strategies:
+    all
+        Protect functions with a return or tail exit.
+    strong
+        Protect such functions with explicit fixed-size stack storage.
+    none
+        Disable stack canaries.
+
+",
+            );
+        }
+        // The pinned x86-64 ELF AOT backend uses PIC with 32-bit PC-relative
+        // symbol references and the global-dynamic TLS sequence. Do not list
+        // other spellings just because the rustc option parser accepts them.
+        PrintKind::RelocationModels if portable => {
+            out.push_str("Available relocation models:\n    pic\n    default\n\n");
+        }
+        PrintKind::TlsModels if portable => {
+            out.push_str("Available TLS models:\n    global-dynamic\n\n");
+        }
+        PrintKind::CodeModels if portable => {
+            out.push_str("Available code models:\n    small\n\n");
         }
         _ => {}
     }

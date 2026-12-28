@@ -17,6 +17,14 @@ fi
 stage0=nightly-2026-11-13
 host=x86_64-unknown-linux-gnu
 source "$tools/host-seed.sh"
+case ${RUSTLE_REBUILD_HOST_STD:-0} in
+    0) ;;
+    1) [[ -n ${RUSTLE_HOST_SEED:-} ]] || {
+        echo "Rebuilding host std requires RUSTLE_HOST_SEED" >&2
+        exit 1
+    } ;;
+    *) echo "Expected RUSTLE_REBUILD_HOST_STD=0 or 1" >&2; exit 1 ;;
+esac
 if [[ -n ${RUSTLE_HOST_SEED:-} ]]; then
     sysroot=$(realpath -e "$RUSTLE_HOST_SEED")
     if [[ ! -d $sysroot/lib/rustlib/src/rust/library ]]; then
@@ -35,7 +43,7 @@ if [[ -n ${RUSTLE_HOST_ARCHIVE:-} ]]; then RUSTLE_HOST_ARCHIVE=$(realpath -e "$R
 work=$(mktemp -d "$(dirname "$dest")/.host-build.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
-unset RUSTFLAGS CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER
+unset RUSTFLAGS CARGO_BUILD_TARGET CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER
 unset RUSTC RUSTDOC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
 export CFG_RELEASE=1.102.0-nightly CFG_RELEASE_CHANNEL=nightly
 export CFG_VERSION='1.102.0-nightly (8eb778d04 2026-11-12)'
@@ -130,8 +138,19 @@ fi
 exec "$@"
 SH
 chmod +x link-driver
+host_std="$sysroot/lib/rustlib/$host/lib"
+compiler_flags=(-Awarnings -Zunstable-options)
+if [[ ${RUSTLE_REBUILD_HOST_STD:-0} == 1 ]]; then
+    RUSTLE_STD_RUSTC="$RUSTC" RUSTLE_CLIF_BACKEND="$RUSTLE_BUILD_CLIF" \
+        "$tools/build-sysroot.sh" --host-std "$work/host-std"
+    host_std="$work/host-std/lib/rustlib/$host/lib"
+    compiler_flags+=("--sysroot=$work/host-std")
+    export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$host_std"
+fi
+# Cargo must apply the new sysroot to proc macros and build scripts too.
 RUSTC_WORKSPACE_WRAPPER="$work/link-driver" \
-CG_CLIF_FORCE_GNU_AS=1 RUSTC_BOOTSTRAP=rustc_macros RUSTFLAGS='-Awarnings -Zunstable-options' \
+CG_CLIF_FORCE_GNU_AS=1 RUSTC_BOOTSTRAP=rustc_macros \
+CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; printf '%s' "${compiler_flags[*]}") \
     "${cargo[@]}" build --manifest-path compiler-src/Cargo.toml --locked -j "$jobs" \
     -p rustc-main -p rustc_codegen_cranelift --features rustc_codegen_cranelift/unwinding,rustc_codegen_cranelift/inline_asm_sym
 
@@ -139,10 +158,9 @@ root=$work/stage1
 lib=$root/lib/rustlib/$host
 mkdir -p "$lib/lib" "$lib/codegen-backends" "$root/bin" "$root/lib/rustlib/src"
 cp "$sysroot/bin/cargo" "$root/bin/"
-# Seed libstd is required by the compiler and its plugins. Cargo's
-# -Zbuild-std can replace the target libraries during application builds.
+# Install the same host std used for the driver and its plugins.
 if [[ -n ${RUSTLE_HOST_SEED:-} ]]; then
-    rustle_copy_host_std "$sysroot/lib/rustlib/$host/lib" "$lib/lib"
+    rustle_copy_host_std "$host_std" "$lib/lib"
 else
     while IFS=: read -r kind file; do
         if [[ $kind == file && $file == lib/rustlib/$host/lib/* ]]; then
@@ -179,9 +197,15 @@ fi
 CARGO_ENCODED_RUSTFLAGS="-Awarnings"$'\x1f'"--sysroot=$root" \
     "${cargo[@]}" build --manifest-path docs/Cargo.toml --locked -j "$jobs" -p rustdoc-tool
 ln docs/target/debug/rustdoc-tool-binary "$root/bin/rustdoc"
-export LD_LIBRARY_PATH="$root/lib:$lib/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$root/lib:$lib/lib"
 for exe in "$root/bin"/{cargo,rustc,rustdoc} "$lib"/codegen-backends/*.so; do
     ldd "$exe" > dependencies
+    if [[ ${RUSTLE_REBUILD_HOST_STD:-0} == 1 && $exe != "$root/bin/cargo" ]]; then
+        grep -Fq "=> $root/lib/libstd-" dependencies || {
+            echo "Expected a rebuilt standard library for ${exe##*/}" >&2
+            exit 1
+        }
+    fi
     if rustle_unexpected_libraries dependencies; then
         echo "Unexpected runtime dependency for ${exe##*/}" >&2
         exit 1

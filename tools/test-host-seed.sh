@@ -22,13 +22,20 @@ export PATH="$work/reject:$PATH"
 # Reach the archive check through the actual entry point without downloading
 # or rebuilding the compiler. None of the default toolchain commands may run.
 touch invalid-archive
-if RUSTLE_HOST_ARCHIVE="$work/invalid-archive" RUSTLE_HOST_SEED="$seed" \
-    "$tools/bootstrap-host.sh" "$work/dest" 2>archive.log; then
-    echo "Accepted an invalid source archive" >&2
-    exit 1
-fi
-grep -q 'Host source archive checksum mismatch' archive.log
-test ! -e dest
+expect_bootstrap_error() {
+    local rebuild=$1 host_seed=$2 diagnostic=$3
+    if RUSTLE_HOST_ARCHIVE="$work/invalid-archive" RUSTLE_HOST_SEED="$host_seed" \
+        RUSTLE_REBUILD_HOST_STD="$rebuild" "$tools/bootstrap-host.sh" "$work/dest" 2>bootstrap.log; then
+        echo "Unexpected bootstrap success with RUSTLE_REBUILD_HOST_STD=$rebuild" >&2
+        exit 1
+    fi
+    grep -Fq "$diagnostic" bootstrap.log
+    test ! -e dest
+}
+expect_bootstrap_error 0 "$seed" 'Host source archive checksum mismatch'
+expect_bootstrap_error 1 "$seed" 'Host source archive checksum mismatch'
+expect_bootstrap_error 1 "" 'Rebuilding host std requires RUSTLE_HOST_SEED'
+expect_bootstrap_error 2 "$seed" 'Expected RUSTLE_REBUILD_HOST_STD=0 or 1'
 rustle_use_host_seed "$seed" "$hash"
 if (rustle_use_host_seed "$seed" invalid) 2>/dev/null; then
     echo "Accepted a mismatched compiler" >&2
@@ -56,6 +63,18 @@ mkdir dependency
 SEED="$seed" LD_LIBRARY_PATH="$work/dependency:$LD_LIBRARY_PATH" \
     "$RUSTC_WRAPPER" "$work/check-loader" "$RUSTC" --sysroot="$work/copy" check.rs -o check
 ./check 2>caught.log
+"$RUSTC_WRAPPER" "$RUSTC" --sysroot="$work/copy" -Cprefer-dynamic check.rs -o dynamic
+(
+    # The seed has the same libstd soname. Only expose the copied library.
+    export LD_LIBRARY_PATH="$work/$lib"
+    ldd ./dynamic >dynamic.deps
+    grep -Fq "=> $work/$lib/libstd-" dynamic.deps
+    if rustle_unexpected_libraries dynamic.deps; then
+        echo "Unexpected runtime dependency in copied std probe" >&2
+        exit 1
+    fi
+    ./dynamic 2>dynamic.log
+)
 
 # Check the private driver ABI and Cargo's host proc-macro path together.
 mkdir -p src macros/src

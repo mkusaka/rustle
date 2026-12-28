@@ -44,7 +44,8 @@ replace("            if builder.enable(value).is_err() {", """
 replace("    fn print_version(&self) {", """
     fn print(&self, req: &rustc_session::config::PrintRequest, out: &mut String, sess: &Session) {
         if sess.target.arch == Arch::X86_64 && sess.target.os == Os::Linux {
-            rustle_print_target(req, out, sess);
+            let jit = self.config.as_ref().is_some_and(|config| config.jit_mode);
+            rustle_print_target(req, out, sess, jit);
         }
     }
 
