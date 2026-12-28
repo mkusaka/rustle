@@ -64,6 +64,17 @@ impl Plan {
     }
 }
 fn quick(leaves: &[leaf::Leaf], path: &Path) -> io::Result<Vec<Vec<u8>>> {
+    if env::var("RUSTLE_MODE").as_deref() == Ok("daemon")
+        && env::var("RUSTLE_ENGINE").as_deref() == Ok("direct")
+        && let Ok(code) = rustle_transport::mixed::leaves(
+            &leaves
+                .iter()
+                .map(|f| f.words.as_slice())
+                .collect::<Vec<_>>(),
+        )
+    {
+        return Ok(code);
+    }
     let mut packet = Vec::from(*b"RSL2");
     packet.extend((leaves.len() as u32).to_le_bytes());
     for f in leaves {

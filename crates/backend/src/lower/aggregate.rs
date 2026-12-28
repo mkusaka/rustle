@@ -556,34 +556,11 @@ impl<'tcx> Function<'_, 'tcx> {
 }
 
 impl<'tcx> Function<'_, 'tcx> {
-    // Inline a local, non-escaping guard. An exclusive borrow here is a
-    // compile-time alias of one byte slot. Control flow is deliberately
-    // limited so there can be no join of different aliases.
-    pub(super) fn guard(&mut self) -> Option<String> {
-        let body = self.body;
-        let first = &body.basic_blocks[rustc_middle::mir::START_BLOCK];
-        let TerminatorKind::Drop {
-            place,
-            target,
-            unwind: UnwindAction::Unreachable,
-            drop: None,
-            ..
-        } = &first.terminator().kind
-        else {
-            return None;
-        };
-        if body.basic_blocks.len() != 2
-            || target.as_usize() != 1
-            || !matches!(
-                body.basic_blocks[*target].terminator().kind,
-                TerminatorKind::Return
-            )
-            || place.as_local().is_none()
-        {
-            return None;
-        }
+    // Guards borrow only byte slots. No pointer, nested drop glue or
+    // destructor result can cross the function boundary.
+    fn guard_destructor(&self, ty: Ty<'tcx>) -> Option<DefId> {
         let tcx = self.graph.tcx;
-        let ty::Adt(def, args) = body.local_decls[place.local].ty.kind() else {
+        let ty::Adt(def, args) = ty.kind() else {
             return None;
         };
         if !def.is_struct()
@@ -594,37 +571,94 @@ impl<'tcx> Function<'_, 'tcx> {
             return None;
         }
         let fields = &def.non_enum_variant().fields;
-        if fields.len() != 1 {
+        if fields.is_empty()
+            || !fields.iter().all(|field| {
+                let t = tcx.normalize_erasing_regions(
+                    ty::TypingEnv::fully_monomorphized(),
+                    field.ty(tcx, *args),
+                );
+                matches!(t.kind(),ty::Ref(_,inner,m) if *inner==tcx.types.u8 && m.is_mut())
+            })
+        {
             return None;
         }
-        let field_ty = tcx.normalize_erasing_regions(
-            ty::TypingEnv::fully_monomorphized(),
-            fields.raw.first().unwrap().ty(tcx, *args),
-        );
-        if !matches!(field_ty.kind(),ty::Ref(_,t,m) if *t==tcx.types.u8 && m.is_mut()) {
+        Some(def.destructor(tcx)?.did)
+    }
+
+    // Follow normal edges in MIR order. An explicit std::mem::drop may move
+    // its guard to a temporary, so transfer its aliases before consuming it.
+    pub(super) fn guard(&mut self) -> Option<String> {
+        let body = self.body;
+        let mut next = rustc_middle::mir::START_BLOCK;
+        let mut block = vec![];
+        if !matches!(
+            body.basic_blocks[next].terminator().kind,
+            TerminatorKind::Drop { .. }
+        ) {
             return None;
         }
-        let destructor = def.destructor(tcx)?;
-        if !tcx.is_mir_available(destructor.did) {
+        for step in 0..body.basic_blocks.len() {
+            let data = &body.basic_blocks[next];
+            match &data.terminator().kind {
+                TerminatorKind::Drop {
+                    place,
+                    target,
+                    unwind: UnwindAction::Unreachable,
+                    drop: None,
+                    ..
+                } => {
+                    let Some((local, destructor)) = place.as_local().and_then(|local| {
+                        self.guard_destructor(body.local_decls[local].ty)
+                            .map(|did| (local, did))
+                    }) else {
+                        if step == 0 {
+                            return None;
+                        }
+                        self.unsupported("mixed Drop scope");
+                    };
+                    if step == 0 {
+                        self.guard_slots(None);
+                    }
+                    self.guard_statements(data, &mut block);
+                    let guard = self.slot(place).clone();
+                    if !matches!(guard.shape, Shape::Fields(ref fields) if !fields.is_empty()) {
+                        self.unsupported("uninitialized Drop guard");
+                    }
+                    self.slots[local.as_usize()].shape = Shape::Unbound;
+                    self.emit_guard(destructor, guard, &mut block);
+                    next = *target;
+                }
+                TerminatorKind::Return => {
+                    self.guard_statements(data, &mut block);
+                    block.push(r#"["return",0]"#.into());
+                    return Some(format!(
+                        r#"{{"args":{},"locals":{:?},"blocks":[[{}]]}}"#,
+                        self.arity,
+                        self.types,
+                        block.join(",")
+                    ));
+                }
+                _ => self.unsupported("non-linear Drop scope"),
+            }
+        }
+        self.unsupported("cyclic Drop scope");
+    }
+
+    fn emit_guard(&mut self, destructor: DefId, guard: Slot, block: &mut Vec<String>) {
+        let tcx = self.graph.tcx;
+        if !tcx.is_mir_available(destructor) {
             self.unsupported("missing Drop MIR");
         }
-        let drop_body = tcx.optimized_mir(destructor.did);
+        let drop_body = tcx.optimized_mir(destructor);
         let drop = &drop_body.basic_blocks[rustc_middle::mir::START_BLOCK];
         if drop_body.basic_blocks.len() != 1
             || !matches!(drop.terminator().kind, TerminatorKind::Return)
         {
             self.unsupported("non-linear Drop");
         }
-        self.guard_slots(None, Some(place.local));
-        let mut block = Vec::new();
-        self.guard_statements(first, &mut block, Some(place.local));
-        let guard = self.slot(place).clone();
-        if !matches!(guard.shape,Shape::Fields(ref v) if v.len()==1) {
-            self.unsupported("uninitialized Drop guard");
-        }
         let mut nested = Function {
             graph: self.graph,
-            id: destructor.did,
+            id: destructor,
             body: drop_body,
             types: std::mem::take(&mut self.types),
             slots: vec![],
@@ -635,20 +669,12 @@ impl<'tcx> Function<'_, 'tcx> {
             aggregate_nodes: 0,
             span: drop_body.span,
         };
-        nested.guard_slots(Some(guard), None);
-        nested.guard_statements(drop, &mut block, None);
+        nested.guard_slots(Some(guard));
+        nested.guard_statements(drop, block);
         self.types = nested.types;
-        self.guard_statements(&body.basic_blocks[*target], &mut block, None);
-        block.push(r#"["return",0]"#.into());
-        Some(format!(
-            r#"{{"args":{},"locals":{:?},"blocks":[[{}]]}}"#,
-            self.arity,
-            self.types,
-            block.join(",")
-        ))
     }
 
-    fn guard_slots(&mut self, receiver: Option<Slot>, guard: Option<rustc_middle::mir::Local>) {
+    fn guard_slots(&mut self, receiver: Option<Slot>) {
         for (i, d) in self.body.local_decls.iter_enumerated() {
             let slot = if i.as_usize() == 1
                 && let Some(ref s) = receiver
@@ -658,7 +684,7 @@ impl<'tcx> Function<'_, 'tcx> {
                     shape: Shape::Borrow(Box::new(s.clone())),
                 }
             } else if i.as_usize() == 0 && receiver.is_some()
-                || Some(i) == guard
+                || (i.as_usize() > self.body.arg_count && self.guard_destructor(d.ty).is_some())
                 || (d.ty.is_mutable_ptr() && d.ty.is_ref() && i.as_usize() > self.body.arg_count)
             {
                 Slot {
@@ -676,7 +702,6 @@ impl<'tcx> Function<'_, 'tcx> {
         &mut self,
         data: &rustc_middle::mir::BasicBlockData<'tcx>,
         block: &mut Vec<String>,
-        guard: Option<rustc_middle::mir::Local>,
     ) {
         for st in &data.statements {
             self.span = st.source_info.span;
@@ -705,22 +730,37 @@ impl<'tcx> Function<'_, 'tcx> {
                 {
                     self.slot(p).clone()
                 }
-                Rvalue::Aggregate(_, fields)
-                    if dst.as_local() == guard && guard.is_some() && fields.len() == 1 =>
+                Rvalue::Use(Operand::Move(p), _)
+                    if p.as_local().is_some()
+                        && self
+                            .guard_destructor(self.body.local_decls[p.local].ty)
+                            .is_some() =>
                 {
-                    let src = fields
+                    let moved = self.slot(p).clone();
+                    self.slots[p.local.as_usize()].shape = Shape::Unbound;
+                    moved
+                }
+                Rvalue::Aggregate(_, fields)
+                    if self
+                        .guard_destructor(self.body.local_decls[dst.local].ty)
+                        .is_some() =>
+                {
+                    let aliases = fields
                         .iter()
-                        .next()
-                        .unwrap()
-                        .place()
-                        .unwrap_or_else(|| self.unsupported("nonlocal guard reference"));
-                    let s = self.slot(&src).clone();
-                    if !matches!(s.shape, Shape::Borrow(_)) {
-                        self.unsupported("invalid guard reference");
-                    }
+                        .map(|field| {
+                            let src = field
+                                .place()
+                                .unwrap_or_else(|| self.unsupported("nonlocal guard reference"));
+                            let s = self.slot(&src).clone();
+                            if !matches!(s.shape, Shape::Borrow(_)) {
+                                self.unsupported("invalid guard reference");
+                            }
+                            s
+                        })
+                        .collect();
                     Slot {
-                        range: s.range.clone(),
-                        shape: Shape::Fields(vec![s]),
+                        range: 0..0,
+                        shape: Shape::Fields(aliases),
                     }
                 }
                 Rvalue::Use(Operand::Constant(c), _) if c.const_.ty().is_unit() && local == 0 => {

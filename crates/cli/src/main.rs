@@ -1,6 +1,7 @@
 //! Cargo external command and rustc wrapper. Keep the common build to one
 //! Cargo invocation, with a cold compiler compatibility check per installation.
 mod ohm;
+mod resident;
 mod watch;
 
 use std::{
@@ -108,6 +109,10 @@ fn bare_project(flags: &[String]) -> Result<bool> {
     {
         return Ok(bare_file(&dir.join("src/main.rs")));
     }
+    bare_target(flags, &metadata(manifest)?)
+}
+
+fn metadata(manifest: &Path) -> Result<serde_json::Value> {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let result = Command::new(cargo)
         .args([
@@ -119,9 +124,12 @@ fn bare_project(flags: &[String]) -> Result<bool> {
         .arg(manifest)
         .output()?;
     if !result.status.success() {
-        return Ok(false);
+        return Err(String::from_utf8_lossy(&result.stderr).into_owned().into());
     }
-    let data: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+    Ok(serde_json::from_slice(&result.stdout)?)
+}
+
+fn bare_target(flags: &[String], data: &serde_json::Value) -> Result<bool> {
     let package = option(flags, "-p")?
         .or(option(flags, "--package")?)
         .or_else(|| {
@@ -187,7 +195,18 @@ fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
             _ => false,
         };
         if hosted {
-            cmd.env("RUSTLE_HOSTED", "1").env("RUSTLE_ENGINE", "rattle");
+            let daemon = var("RUSTLE_MODE") == "daemon";
+            let engine = if daemon && env::var_os("RUSTLE_MIR_ADAPTER").is_some() {
+                "direct"
+            } else {
+                "rattle"
+            };
+            cmd.env("RUSTLE_HOSTED", "1").env("RUSTLE_ENGINE", engine);
+            if daemon && !library && !flags.iter().any(|f| f.contains("linker=")) {
+                cmd.arg(format!("-Clinker={}", env::current_exe()?.display()))
+                    .arg("-Clinker-flavor=gcc")
+                    .env("RUSTLE_MIXED_LINK", "1");
+            }
         } else {
             cmd.env_remove("RUSTLE_HOSTED");
             if flags
@@ -220,6 +239,8 @@ fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
         }
         if !hosted {
             cmd.arg("-Cpanic=abort");
+        } else {
+            resident::compile(&cmd)?;
         }
     }
     Err(cmd.exec().into())
@@ -338,9 +359,13 @@ fn config(dir: &Path) -> bool {
     dir.join("config.toml").is_file() || dir.join("config").is_file()
 }
 
-// For custom Cargo configs, nested workspace members and explicit workspace
-// inheritance, defer to Cargo metadata through the reference planner.
-fn base_dir(flags: &[String], cargo_home: &Path) -> Result<Option<PathBuf>> {
+// Resolve a nested member once per invocation. Reuse Cargo's package and
+// target selection for bare detection without caching it across edits.
+fn base_dir(
+    flags: &[String],
+    cargo_home: &Path,
+    workspace: &mut Option<serde_json::Value>,
+) -> Result<Option<PathBuf>> {
     if option(flags, "--config")?.is_some()
         || config(cargo_home)
         || env::current_dir()?
@@ -364,16 +389,21 @@ fn base_dir(flags: &[String], cargo_home: &Path) -> Result<Option<PathBuf>> {
     }
     let manifest = manifest.canonicalize()?;
     let dir = manifest.parent().unwrap();
-    if dir
+    let nested = dir
         .ancestors()
         .skip(1)
-        .any(|p| p.join("Cargo.toml").is_file())
+        .any(|p| p.join("Cargo.toml").is_file());
+    let text = fs::read_to_string(&manifest)?;
+    if nested
+        || (mentions_workspace(&text) && !text.lines().any(|line| line.trim() == "[workspace]"))
     {
-        return Ok(None);
-    }
-    let text = fs::read_to_string(manifest.as_path())?;
-    if mentions_workspace(&text) && !text.lines().any(|line| line.trim() == "[workspace]") {
-        return Ok(None);
+        let data = metadata(&manifest)?;
+        let base = data["target_directory"]
+            .as_str()
+            .ok_or("missing Cargo target directory")?;
+        let base = PathBuf::from(base);
+        *workspace = Some(data);
+        return Ok(Some(base));
     }
     Ok(Some(dir.join("target")))
 }
@@ -407,7 +437,8 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     let watching = command[0] == "watch";
     let rerun = watching && flags.iter().any(|s| s == "--run");
     let cargo_home = home("CARGO_HOME", ".cargo")?;
-    let Some(base) = base_dir(flags, &cargo_home)? else {
+    let mut workspace = None;
+    let Some(base) = base_dir(flags, &cargo_home, &mut workspace)? else {
         return Err(fallback().into());
     };
     if [
@@ -424,10 +455,14 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     let testing = command[0] == "test";
     let bridge = var("RUSTLE_OHM_MIR") == "1";
     let requested = var("RUSTLE_ENGINE");
+    let is_bare = || match &workspace {
+        Some(data) => bare_target(flags, data),
+        None => bare_project(flags),
+    };
     let mode_hosted = match requested.as_str() {
         "hosted" if bridge => return Err("hosted builds require a native rustc plugin".into()),
         "hosted" => "1",
-        "" | "auto" if !bridge && (testing || !bare_project(flags)?) => "auto",
+        "" | "auto" if !bridge && (testing || !is_bare()?) => "auto",
         _ => "0",
     };
     let hosted = mode_hosted != "0";
@@ -625,7 +660,10 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     mode_hosted.hash(&mut key);
     engine.hash(&mut key);
     extended.hash(&mut key);
-    testing.hash(&mut key);
+    // Cargo already fingerprints the profile, cfg(test), features and
+    // harness. Hosted tests can reuse normal dependency and binary artifacts.
+    // Bare tests additionally use -Zpanic-abort-tests and stay isolated.
+    (testing && !hosted).hash(&mut key);
     for name in ["RUSTLE_SHARE_GENERICS", "RUSTLE_SOCKET", "RUSTLE_SYNC"] {
         var(name).hash(&mut key);
     }
@@ -635,6 +673,11 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         env::var("RUSTLE_MODE").unwrap_or_else(|_| "oneshot".into())
     };
     mode.hash(&mut key);
+    let preload = watching && hosted && var("RUSTLE_RESIDENT") == "1";
+    if preload {
+        identify(&exe.with_file_name("rustle-rustc"), &mut key)
+            .map_err(|_| "build crates/cli with --features resident first")?;
+    }
     // With --target explicit, Cargo keeps rustflags off build scripts and
     // proc macros. Skip the wrapper only when there are no flags to merge or
     // MIR dumps to filter, and only for an unmodified rustup Cargo.
@@ -668,7 +711,8 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     }
     cmd.env("RUSTC", &compiler)
         .env("RUSTDOC", sysroot.join("bin/rustdoc"))
-        .env("LD_LIBRARY_PATH", libs)
+        .env("LD_LIBRARY_PATH", &libs)
+        .env_remove("RUSTLE_RESIDENT_ENDPOINT")
         .env("RUSTLE_DRIVER", driver)
         .env("RUSTLE_ENGINE", engine)
         .env("RUSTLE_MODE", mode)
@@ -731,17 +775,26 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     }
     cmd.args(tail);
     if watching {
-        // Only the simple root-manifest case reaches the native fast path.
         let manifest =
             Path::new(option(flags, "--manifest-path")?.unwrap_or("Cargo.toml")).canonicalize()?;
-        let workspace = manifest.parent().ok_or("missing manifest parent")?;
-        if workspace
-            .ancestors()
-            .skip(1)
-            .any(|p| p.join("Cargo.toml").is_file())
-        {
-            return Err(fallback().into());
-        }
+        let workspace = match &workspace {
+            Some(data) => Path::new(
+                data["workspace_root"]
+                    .as_str()
+                    .ok_or("missing workspace root")?,
+            ),
+            None => {
+                let dir = manifest.parent().ok_or("missing manifest parent")?;
+                if dir
+                    .ancestors()
+                    .skip(1)
+                    .any(|p| p.join("Cargo.toml").is_file())
+                {
+                    return Err(fallback().into());
+                }
+                dir
+            }
+        };
         // An initial target-directory creation would itself wake inotify
         // and could stop the first application before any source edit.
         fs::create_dir_all(&out)?;
@@ -755,6 +808,9 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
                 exclude.push(socket_dir.to_owned());
             }
         }
+        let _worker = preload
+            .then(|| resident::start(&mut cmd, &libs, &out))
+            .transpose()?;
         watch::build(
             &mut cmd,
             workspace,
@@ -767,6 +823,9 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
 }
 
 fn launch() -> Result<()> {
+    if let Some(result) = rustle_transport::mixed::dispatch() {
+        return result.map_err(Into::into);
+    }
     let args = env::args().skip(1).collect::<Vec<_>>();
     if var("RUSTLE_WRAPPING") == "1" && args.first().is_some_and(|a| a != "rustle") {
         return wrapper(&args[0], &args[1..]);

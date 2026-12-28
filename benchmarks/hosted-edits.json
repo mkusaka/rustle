@@ -1,0 +1,118 @@
+{
+  "shared": [
+    {
+      "package": "std-32",
+      "mode": "llvm",
+      "samples": 30,
+      "median_ms": 201.25,
+      "p95_ms": 686.51,
+      "quick_per_edit": 0
+    },
+    {
+      "package": "std-32",
+      "mode": "hosted",
+      "samples": 30,
+      "median_ms": 231.86,
+      "p95_ms": 577.65,
+      "quick_per_edit": 32
+    },
+    {
+      "package": "std-32",
+      "mode": "daemon",
+      "samples": 30,
+      "median_ms": 192.17,
+      "p95_ms": 498.44,
+      "quick_per_edit": 32,
+      "hit": 30,
+      "changed": 30,
+      "sent": 30,
+      "reused": 930
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "llvm",
+      "samples": 30,
+      "median_ms": 282.4,
+      "p95_ms": 484.64,
+      "quick_per_edit": 0
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "hosted",
+      "samples": 30,
+      "median_ms": 245.3,
+      "p95_ms": 552.74,
+      "quick_per_edit": 2
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "daemon",
+      "samples": 30,
+      "median_ms": 198.96,
+      "p95_ms": 558.04,
+      "quick_per_edit": 2,
+      "hit": 30,
+      "changed": 30,
+      "sent": 1,
+      "reused": 59
+    }
+  ],
+  "repeat": [
+    {
+      "package": "std-32",
+      "mode": "llvm",
+      "samples": 30,
+      "median_ms": 138.95,
+      "p95_ms": 186.12,
+      "quick_per_edit": 0
+    },
+    {
+      "package": "std-32",
+      "mode": "hosted",
+      "samples": 30,
+      "median_ms": 156.95,
+      "p95_ms": 229.43,
+      "quick_per_edit": 32
+    },
+    {
+      "package": "std-32",
+      "mode": "daemon",
+      "samples": 30,
+      "median_ms": 124.12,
+      "p95_ms": 278.39,
+      "quick_per_edit": 32,
+      "hit": 30,
+      "changed": 30,
+      "sent": 30,
+      "reused": 930
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "llvm",
+      "samples": 30,
+      "median_ms": 234.07,
+      "p95_ms": 361.93,
+      "quick_per_edit": 0
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "hosted",
+      "samples": 30,
+      "median_ms": 238.94,
+      "p95_ms": 370.84,
+      "quick_per_edit": 2
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "daemon",
+      "samples": 30,
+      "median_ms": 194.36,
+      "p95_ms": 267.83,
+      "quick_per_edit": 2,
+      "hit": 30,
+      "changed": 30,
+      "sent": 1,
+      "reused": 59
+    }
+  ]
+}

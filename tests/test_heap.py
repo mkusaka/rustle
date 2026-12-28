@@ -14,7 +14,7 @@ from test_libraries import BACKEND
 
 @unittest.skipUnless(ADAPTER and BACKEND.is_file(), "build Rustle backend and adapter")
 class Heap(unittest.TestCase):
-    def compile(self, source, o3=False, expected=42, min_stores=2):
+    def compile(self, source, o3=False, expected=42, min_stores=2, mappings=1):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         directory = Path(temp.name)
@@ -40,9 +40,10 @@ class Heap(unittest.TestCase):
             self.assertEqual(subprocess.run([directory / path], timeout=5).returncode, expected)
         graph = json.loads((directory / "ir.json").read_text())
         ops = [inst[0] for f in graph["functions"].values() for b in f["blocks"] for inst in b]
-        self.assertEqual(ops.count("alloc"), 1)
-        self.assertEqual(ops.count("free"), 1)
-        self.assertIn("load", ops)
+        self.assertEqual(ops.count("alloc"), mappings)
+        self.assertEqual(ops.count("free"), mappings)
+        if mappings:
+            self.assertIn("load", ops)
         self.assertGreaterEqual(ops.count("store"), min_stores)
         return graph
 
@@ -123,9 +124,114 @@ class Heap(unittest.TestCase):
             pub fn entry()->u8 {work(43,127)}
         """)
 
+    def test_explicit_drop_then_new_mapping(self):
+        source = """
+            #[inline(never)] fn work(x:u8, y:u8)->u8 {
+                let mut a=Box::new(x);
+                *a ^= 3;
+                let saved = *a;
+                drop(a);
+                let b=Box::new([saved, y]);
+                b[0] ^ b[1]
+            }
+            pub fn entry()->u8 {work(40,1)}
+        """
+        for o3 in (False, True):
+            self.compile(source, o3, mappings=2)
+
+    def test_interleaved_owners_reuse(self):
+        source = """
+            #[inline(never)] fn work(x:u8, y:u8)->u8 {
+                let a=Box::new(x);
+                let mut b=Box::new(y);
+                *b ^= *a;
+                drop(a);
+                let c=Box::new(y);
+                *b ^ *c
+            }
+            pub fn entry()->u8 {work(42,17)}
+        """
+        for o3 in (False, True):
+            graph = self.compile(source, o3)
+            code = [i for f in graph["functions"].values() for b in f["blocks"] for i in b]
+            self.assertIn(["alloc", 2], code)
+            self.assertEqual([i[2] for i in code if i[0] == "store"], [0,1,1,0])
+
+    def test_interleaved_push_and_borrow(self):
+        self.both("""
+            #[inline(never)] fn work(x:u8, y:u8)->u8 {
+                let mut a=Vec::new();
+                a.push(x);
+                let mut b=Vec::new();
+                b.push(y);
+                a.push(b[0]);
+                b[0] ^= a[0];
+                drop(a);
+                b[0]
+            }
+            pub fn entry()->u8 {work(41,3)}
+        """)
+
+    def test_array_repeat_move_and_vec_len(self):
+        self.both("""
+            #[inline(never)] fn work(x:u8, y:u8)->u8 {
+                let mut a=Box::new([x;64]);
+                a[63]=y;
+                let mut v=Vec::new();
+                v.push(a[63]);
+                v.push(a[1]);
+                drop(a);
+                let moved=v;
+                moved[0] ^ moved[1] ^ moved.len() as u8
+            }
+            pub fn entry()->u8 {work(43,3)}
+        """)
+
+    def test_explicit_and_implicit_guard_drop(self):
+        source = """
+            struct Trace<'a>(&'a mut u8);
+            impl Drop for Trace<'_> { fn drop(&mut self){*self.0 ^= 1;} }
+            struct Add<'a>(&'a mut u8);
+            impl Drop for Add<'_> { fn drop(&mut self){*self.0 = self.0.wrapping_add(3);} }
+            #[inline(never)] fn work(mut x:u8, mut y:u8)->u8 {
+                let a=Trace(&mut x);
+                let b=Add(&mut y);
+                drop(a);
+                drop(b);
+                {let _c=Add(&mut x);}
+                x ^ y
+            }
+            pub fn entry()->u8 {work(44,23)}
+        """
+        for o3 in (False, True):
+            self.compile(source, o3, mappings=0, min_stores=0)
+
+    def test_guard_multiple_references(self):
+        source = """
+            struct Pair<'a>(&'a mut u8, &'a mut u8);
+            impl Drop for Pair<'_> {
+                fn drop(&mut self) {
+                    *self.0 ^= *self.1;
+                    *self.1 = self.1.wrapping_add(1);
+                }
+            }
+            #[inline(never)] fn work(mut x:u8, mut y:u8)->u8 {
+                let pair=Pair(&mut x, &mut y);
+                drop(pair);
+                x ^ y
+            }
+            pub fn entry()->u8 {work(41,1)}
+        """
+        for o3 in (False, True):
+            self.compile(source, o3, mappings=0, min_stores=0)
+
     def test_reject_escaping_or_unchecked_data(self):
         for body in (
             "let b = Box::new(42u8); Box::into_raw(b).addr() as u8",
+            "let a=Box::new([0u8;4096]); let b=Box::new(1u8); a[0] ^ *b",
+            "let b=Box::new(42u8); let x=*b; std::mem::forget(b); x",
+            "struct G<'a>(&'a mut u8); impl Drop for G<'_> {fn drop(&mut self) {"
+            "*self.0=std::hint::black_box(42);}} let mut x=0; drop(G(&mut x)); x",
             "let mut v = Vec::new(); v.push(42u8); v[1]",
             "let mut v = Vec::new(); v.push(42u8); v.capacity() as u8",
         ):

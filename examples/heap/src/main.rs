@@ -18,8 +18,11 @@ fn fold(a: u8, b: u8) -> u8 {
 
 #[inline(never)]
 fn collect(a: u8, b: u8) -> u8 {
+    let first = Box::new(a);
     let mut bytes = Vec::new();
-    bytes.push(a);
+    bytes.push(*first);
+    drop(first);
+    // The next push reuses the released slot while bytes[0] stays live.
     bytes.push(b);
     bytes[1] ^= 1;
     bytes[0] ^ bytes[1]

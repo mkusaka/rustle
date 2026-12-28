@@ -103,6 +103,41 @@ class Hosted(unittest.TestCase):
         filtered = self.invoke("test", "--test", "integration", "--", "--list")
         self.assertIn("public_api: test", filtered.stdout)
 
+    def test_member_run_and_integration_share_current_binary(self):
+        workspace = self.root
+        self.root = workspace / "member"
+        self.root.mkdir()
+        for name in ("src", "tests", "examples", "Cargo.toml"):
+            (workspace / name).rename(self.root / name)
+        (workspace / "Cargo.toml").write_text(
+            '[workspace]\nmembers=["member"]\nresolver="2"\n[workspace.package]\nedition="2021"\n')
+        (self.root / "Cargo.toml").write_text(
+            '[package]\nname="plain"\nversion="0.0.0"\nedition.workspace=true\n')
+        (self.root / "tests/integration.rs").write_text("""
+#[test]
+fn current_binary() {
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_plain"))
+        .arg("check").output().unwrap();
+    assert!(result.status.success());
+    assert_eq!(result.stdout, std::env::var("EXPECTED").unwrap().as_bytes());
+}
+""")
+
+        def binary(command, *args, **env):
+            result = self.invoke(command, "--message-format=json", *args, **env)
+            units = [json.loads(line) for line in result.stdout.splitlines()
+                     if line.startswith('{"reason":"compiler-artifact"')]
+            return next(u for u in units if u["target"]["kind"] == ["bin"])
+
+        for text in ("first", "second"):
+            (self.root / "src/main.rs").write_text(BIN.replace('"{} {}"', f'"{text} {{}} {{}}"'))
+            built = binary("run")
+            self.assertFalse(built["fresh"])
+            checked = binary("test", "--test", "integration", EXPECTED=f"{text} 42 check\n")
+            self.assertTrue(checked["fresh"])
+            self.assertTrue(built["executable"] == checked["executable"])
+            self.assertTrue(Path(checked["executable"]).is_relative_to(workspace / "target/rustle"))
+
     def test_forced_compatibility_and_strict_isolation(self):
         for fallback in ("0", "1"):
             options = dict(RUSTLE_PYTHON=fallback, RUSTLE_ENGINE="hosted")

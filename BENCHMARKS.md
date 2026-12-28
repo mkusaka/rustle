@@ -1,8 +1,24 @@
 # Edit to exit latency
 
+## Hosted source edits
+
+The release Rustle plugin and native CLI compiled dev-profile applications on x86-64 Linux with nightly-2026-11-13. These measurements cover source writes, Cargo, compilation, linking and execution through process exit. Each cell shows median / p95 in milliseconds across 30 edits per mode. The first series shared the host with verification tasks. The repeat ran after the other builds finished. Both used Cargo incremental builds, dev debug info off, one discarded cold launch per mode, isolated targets and rotating order. The optional preloaded rustc watcher was off. All expected outputs were checked after timing.
+
+| Series | Workload | Stock LLVM | Rustle one-shot | Rustle daemon |
+|---|---|---:|---:|---:|
+| shared | std-32 | 201.25 / 686.51 | 231.86 / 577.65 | 192.17 / 498.44 |
+| shared | shlex-2.0.1 | 282.40 / 484.64 | 245.30 / 552.74 | 198.96 / 558.04 |
+| repeat | std-32 | 138.95 / 186.12 | 156.95 / 229.43 | 124.12 / 278.39 |
+| repeat | shlex-2.0.1 | 234.07 / 361.93 | 238.94 / 370.84 | 194.36 / 267.83 |
+
+- **std-32** changes one integer constant per edit in a small binary. Each edit sent one new Quick body and reused 31. The output depends on every function.
+- **shlex** changes a byte predicate in the published 2.0.1 source in a temporary directory. A fixed libtest probe calls the public quoting API. Edits alternate between two versions, so the first measured change sends one body and subsequent versions are cached. The other function is unchanged. This case measures a warm two-version edit loop.
+
+Each series skipped the system linker on all 60 measured daemon edits, with one changed Quick symbol each time. Ordinary edits that change LLVM objects or function layouts still need a full link. Timing variability and the selected edit patterns limit how far these comparisons generalize. See [the measurements](benchmarks/hosted-edits.json), [compiler worker results](docs/resident.md#measurements) and [reuse rules](docs/hosted-link.md). Run `python3 tools/bench-hosted-edits.py --fetch -n 30` after setup to repeat one series.
+
 ## Hosted crates
 
-The mixed backend ran unchanged crates.io sources on x86-64 Linux with nightly-2026-11-13. The release plugin and launcher built dev-profile programs. Both paths used the same Cargo and compiler, separate target directories, locked dependencies and offline builds. The times include Cargo startup, compilation when required and program or test execution. A smaller number is faster.
+This baseline predates the reference ABI and hosted daemon. The mixed backend ran unchanged crates.io sources on x86-64 Linux with nightly-2026-11-13. The release plugin and launcher built dev-profile programs. Both paths used the same Cargo and compiler, separate target directories, locked dependencies and offline builds. The times include Cargo startup, compilation when required and program or test execution. A smaller number is faster.
 
 | Package | Cargo command | Quick functions | LLVM items in Rustle | Fresh LLVM ms | Fresh Rustle ms | Rebuild LLVM ms | Rebuild Rustle ms |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -16,7 +32,7 @@ Each cell is the median of 30 samples with alternating order after one clean inv
 
 The cfg-if rows were remeasured after fixing a launcher heuristic. The dependency name `rustc-std-workspace-core` used to trigger the Python planner and an extra Cargo metadata query. Before the fix the median fresh launch was 154.85 ms with Rustle and 29.33 ms with stock Cargo. Machine load varied between runs.
 
-Fresh runs require every Cargo artifact to be current. Rebuilds update the selected source timestamp without changing bytes and require a rebuild of that target in Cargo's JSON events. [A separate test](tests/test_mixed_edits.py) changes a function from Quick to LLVM and back, checking both the output and the backend on every edit. Hosted builds still use rustc's normal linker. The strict backend timings below concern a different workload.
+Fresh runs require every Cargo artifact to be current. Rebuilds update the selected source timestamp without changing bytes and require a rebuild of that target in Cargo's JSON events. [A separate test](tests/test_mixed_edits.py) changes a function from Quick to LLVM and back, checking both the output and the backend on every edit. These one-shot hosted builds used rustc’s normal linker. The strict backend timings below concern a different workload.
 
 The rustfilt binary demangled `_ZN3foo3barE` to `foo::bar` with both backends. Separate unfiltered test runs matched all 19 tests across shlex (8), cfg-if (4) and rustfilt (7), including two doctests. The autocfg example output matched and its five library tests passed. Its full suite failed with both backends in `rustflags::test_with_sysroot`, where a nested compiler probe could not load autocfg. Both measured autocfg targets used LLVM throughout.
 

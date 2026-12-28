@@ -31,7 +31,8 @@ jobs:
             cargo +nightly-2026-11-13 clippy --manifest-path "$manifest" --locked --all-targets -- -D warnings
           done
           cargo +nightly-2026-11-13 build --manifest-path crates/backend/Cargo.toml --locked --quiet
-          cargo +nightly-2026-11-13 build --manifest-path crates/cli/Cargo.toml --locked --release --quiet
+          cargo +nightly-2026-11-13 build --manifest-path crates/cli/Cargo.toml --locked --release --features resident --quiet
+          cargo +nightly-2026-11-13 clippy --manifest-path crates/cli/Cargo.toml --locked --all-targets --features resident -- -D warnings
       - name: Run plugin tests with nextest
         run: |
           curl -fsSL --retry 3 https://get.nexte.st/0.9.154/linux -o "$RUNNER_TEMP/nextest.tgz"

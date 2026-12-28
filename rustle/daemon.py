@@ -248,7 +248,7 @@ class _Sparse:
         return len(image) - len(self.holes) * _PAGE
 
 
-def _publish(output, old, image, edits, base, retain):
+def _publish(output, old, image, edits, base, retain, *, mode=0o755):
     """Never patch a published inode. A failed write leaves the old file in place."""
     if not isinstance(image, (bytes, Image)) or len(image) < 4 or _slice(image, 0, 4) != b"\x7fELF":
         raise ValueError("linker did not produce an ELF image")
@@ -303,7 +303,7 @@ def _publish(output, old, image, edits, base, retain):
                     snapshot = _Sparse(image)
                 else:
                     snapshot = sparse.after(image, edits) if patch else sparse
-            os.fchmod(staged.fileno(), 0o755)
+            os.fchmod(staged.fileno(), mode)
             # Only the explicit dev option omits the file durability barrier.
             # Closing and atomically replacing the staged file remain mandatory.
             if os.getenv("RUSTLE_SYNC", "1") != "0":
@@ -486,6 +486,19 @@ def _process(cache, reader, writer, identity=None):
             with cache.lock:
                 count = len(cache.targets)
             _send(writer, targets=count, pid=os.getpid(), identity=identity)
+        elif op in ("mixed", "leaves"):
+            if not identity or msg.get("identity") != identity:
+                raise RuntimeError("stale direct daemon")
+            from .mixed import Mixed
+            with cache.lock:
+                if not hasattr(cache, "mixed"):
+                    cache.mixed = Mixed(cache.link_fn.adapter)
+                server = cache.mixed
+            with (server.link_lock if op == "mixed" else server.lock):
+                if op == "mixed":
+                    server.link(msg, reader, writer)
+                else:
+                    server.bodies(msg, reader, writer)
         elif op == "begin":
             if msg.get("identity") != identity:
                 raise RuntimeError("stale daemon, run cargo rustle daemon stop")

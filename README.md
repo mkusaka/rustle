@@ -10,7 +10,7 @@ Use Linux x86-64 with AVX2, Python 3.12+, rustup, a C toolchain, binutils, Bash,
 rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,llvm-tools-preview,rustfmt,clippy
 tools/bootstrap.sh
 cargo +nightly-2026-11-13 build --locked --release --manifest-path crates/backend/Cargo.toml
-cargo +nightly-2026-11-13 build --locked --release --manifest-path crates/cli/Cargo.toml
+cargo +nightly-2026-11-13 build --locked --release --features resident --manifest-path crates/cli/Cargo.toml
 export PATH="$PWD/bin:$PWD/target/tools:$PATH"
 export RUSTLE_BACKEND="$PWD/crates/backend/target/release/librustc_codegen_rustle.so"
 unset RUSTLE_ENGINE RUSTLE_MODE RUSTLE_OHM_MIR
@@ -37,11 +37,22 @@ To try the example from the Rustle checkout and inspect code generation, run the
 )
 ```
 
-Cargo still builds host tools and procedural macros normally. A hosted compile reports `rattle_functions` for Quick and `llvm_items` for the remaining monomorphized items, which include non-functions. Some crates have zero eligible functions. Cargo may replay compiler messages on a fresh build. The launcher announces compatibility mode on stderr. See [toolchain and mode selection](docs/compatibility.md) and [real-crate measurements](BENCHMARKS.md#hosted-crates).
+Cargo still builds host tools and procedural macros normally. A hosted compile reports `rattle_functions` for Quick and `llvm_items` for the remaining monomorphized items, which include non-functions. Some crates have zero eligible functions. Cargo may replay compiler messages on a fresh build. The launcher announces compatibility mode on stderr. See [toolchain and mode selection](docs/compatibility.md) and [real-crate measurements](BENCHMARKS.md#hosted-source-edits).
 
-**How hosted builds work.** The plugin uses rustc's normal monomorphization and partitioning. It submits local scalar leaf functions to Quick in a batch. Only successful, relocation-free results leave LLVM's codegen units. Rustle packages Quick's machine code as a separate native object with the original Rust symbols, then passes that object to rustc's normal archiver or linker. Rustc handles startup, panic unwinding, standard allocation, libtest and the rest of the program. Rustdoc builds doctests by its regular path.
+**How hosted builds work.** The plugin uses rustc's normal monomorphization and partitioning. It submits eligible local leaf functions to Quick in a batch. Only successful, relocation-free results leave LLVM's codegen units. Rustle packages Quick's machine code as a separate native object with the original Rust symbols, then passes that object to rustc's normal archiver or linker. Rustc handles startup, panic unwinding, standard allocation, libtest and the rest of the program. Rustdoc builds doctests by its regular path.
 
-The current mixed ABI accepts up to six integer or boolean register arguments, a scalar return, primitive operations, integer casts and bounded-size control-flow graphs. It excludes calls, pointers, checked panic paths, special calling conventions and types that need an aggregate ABI. Explicit cross-crate LTO, coverage and sanitizer builds stay on LLVM. Quick functions have no source-level debug info. This mode does not use the incremental Rattle ELF linker or promise faster builds.
+The [mixed ABI](docs/abi.md) checks rustc's argument passing modes and field offsets. Quick accepts up to six integer argument registers, including selected shared and mutable references, newtypes and scalar pairs. Calls, checked panic paths, packed data and unsupported layouts stay with LLVM. Quick functions have no source-level debug info.
+
+### Repeated edits to ordinary projects
+
+```sh
+RUSTLE_MODE=daemon cargo rustle run
+RUSTLE_MODE=daemon cargo rustle test
+RUSTLE_RESIDENT=1 cargo rustle watch --run
+RUSTLE_ENGINE=direct cargo rustle daemon stop
+```
+
+The [hosted daemon](docs/hosted-link.md) caches Quick bodies and can skip lld when only fixed-size Quick code changes in a binary or a linked rlib. Watch enables the daemon. The [optional compiler worker](docs/resident.md) preloads rustc and forks an isolated process for each eligible compilation. Cargo still decides what to compile. Normal run and test share the hosted target cache. Neither option eliminates Rust frontend work after a source edit.
 
 ### Strict Rattle projects
 
@@ -119,9 +130,9 @@ cd ../..
 ```
 
 - **Extended MIR** uses the pinned native plugin with `-Zmir-opt-level=4`. Rustle flattens supported fixed arrays, tuples, structs, shared borrows, enums and closure captures into scalar locals. Logical tags and field indices stay internal. A promoted reference to a constant aggregate may be rejected. Programs observing raw layout, niche encodings, pointer identity, arbitrary mutation or foreign ABIs are outside this model. Return values are still scalar. The Ohm text bridge does not implement this extension.
-- **Control flow** includes dynamic byte indexing and checked byte operations for supported MIR patterns. A failed assertion must have a recognized panic handler. Rustle preserves a simple infinite loop or a trap and rejects unknown handlers. Drop support is limited to a local guard with a single mutable byte borrow and a straight-line destructor.
+- **Control flow** includes dynamic byte indexing and checked byte operations for supported MIR patterns. A failed assertion must have a recognized panic handler. Rustle preserves a simple infinite loop or a trap and rejects unknown handlers. Local guards can hold several mutable byte borrows and run straight-line destructors in MIR order.
 - **Mutable borrows** support nonescaping scalar, field and array updates. Direct helper calls can be inlined for the supported borrow patterns. Recursion through a mutable borrow, escaping references and ambiguous aliases are rejected.
-- **Libraries** include inlined core operations, borrowed `Cow<u8>`, and selected std expressions with `#![no_main]`. [The heap example](examples/heap) exercises scoped mutable boxes, boxed byte arrays and a byte vector. A recognized straight-line allocation uses a checked Rattle page mapping with an explicit unmap. The supported buffer is nonescaping, uses the default allocator and fits one 4096-byte page. Observing capacity or addresses, dynamic growth, arbitrary destructors and custom allocators require hosted mode.
+- **Libraries** include inlined core operations, borrowed `Cow<u8>`, and selected std expressions with `#![no_main]`. [The heap example](examples/heap) exercises scoped mutable boxes, boxed byte arrays and a byte vector. A recognized straight-line allocation uses a checked Rattle page mapping with an explicit unmap. [Scoped storage](docs/heap.md) supports multiple nonescaping owners, explicit drop, moves and slot reuse within a 4096-byte page. Observing capacity or addresses, dynamic growth, arbitrary destructors and custom allocators require hosted mode.
 - **Generic sharing** is an independent experiment enabled by `RUSTLE_SHARE_GENERICS=1`. After rustc specialization, Rustle groups instances of one definition with matching scalar signatures and control flow. Differing constants such as type sizes become extra arguments. A pair of different static method targets can share a body using a boolean dispatch argument. Incompatible instances remain separate. Rustc still visits each specialization.
 - **Testing** uses explicit `[[test]]` targets with `harness = false`, the same entry convention, panic abort and exit status zero for success. Disable the implicit harness on binary and library targets or select a named test. Unsupported libtest targets fail explicitly.
 - **Release** selects whole-program Rattle O3 in a one-shot adapter with an optimization worker. Trace fields under `o3` report offered and optimized units, rewrites, fallbacks and retries. Release rejects daemon and watch mode. Explicit strict engines never substitute LLVM target objects.
@@ -164,6 +175,7 @@ python3 tools/bench-generics.py
 python3 tools/bench-watch.py --functions 100
 python3 tools/bench-crate.py --fetch
 python3 tools/bench-crate.py --dirty
+python3 tools/bench-hosted-edits.py
 ```
 
 Check for skips if any tools are missing. The strict `bench.py` benchmark interleaves modes and rotates their order, checks every exit code and reports median and p95 over 30 edits after two warmups. It includes Cargo through process exit. LLVM uses a minimal syscall entry and Rustle uses Rattle startup. Use `--raw` to include individual samples.

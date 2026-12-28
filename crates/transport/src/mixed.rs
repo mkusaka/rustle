@@ -1,0 +1,127 @@
+//! Hosted builds use the direct daemon for Quick bodies and final ELF snapshots.
+//! The real linker always runs locally on a cache miss.
+use super::{Channel, Digest, Sha256, connect, identity};
+use serde_json::{Value, json};
+use std::{env, fs, io, os::unix::process::CommandExt, path::PathBuf, process::Command};
+
+fn channel() -> io::Result<(Channel, String)> {
+    let path = |var| {
+        env::var_os(var)
+            .map(PathBuf::from)
+            .ok_or_else(|| io::Error::other("missing Rustle tool"))?
+            .canonicalize()
+    };
+    let driver = path("RUSTLE_DRIVER")?;
+    let id = identity(&path("RUSTLE_MIR_ADAPTER")?, &driver)?;
+    Ok((connect(&driver)?, id))
+}
+
+pub fn leaves(words: &[&[u32]]) -> io::Result<Vec<Vec<u8>>> {
+    let (mut c, id) = channel()?;
+    let hashes: Vec<_> = words
+        .iter()
+        .map(|body| {
+            let mut sha = Sha256::new();
+            for x in *body {
+                sha.update(x.to_le_bytes());
+            }
+            format!("{:x}", sha.finalize())
+        })
+        .collect();
+    let reply = c.exchange(json!({"v":1,"op":"leaves","identity":id,"hashes":hashes}))?;
+    let need: Vec<usize> = serde_json::from_value(reply["need"].clone())?;
+    let mut delta = Vec::new();
+    for &i in &need {
+        delta.push(
+            *words
+                .get(i)
+                .ok_or_else(|| io::Error::other("unknown leaf"))?,
+        );
+    }
+    let result = c.exchange(json!({"v":1,"op":"finish","bodies":delta}))?;
+    let bytes: Vec<Vec<u8>> = serde_json::from_value(result["code"].clone())?;
+    if bytes.len() != words.len() {
+        return Err(io::Error::other("wrong leaf count"));
+    }
+    if env::var("RUSTLE_TRACE").as_deref() == Ok("1") {
+        eprintln!(
+            "rustle-leaves: {}",
+            json!({"sent":delta.len(),"reused":words.len()-delta.len()})
+        );
+    }
+    Ok(bytes)
+}
+
+fn trace(event: &Value) {
+    use std::io::Write;
+    if let Some(path) = env::var_os("RUSTLE_LINK_TRACE")
+        && let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path)
+    {
+        let _ = writeln!(f, "{event}");
+    }
+}
+
+fn link() -> io::Result<()> {
+    let mut cc = Command::new("cc");
+    cc.args(env::args_os().skip(1))
+        .env_remove("RUSTLE_MIXED_LINK");
+    let args: Result<Vec<_>, _> = env::args_os().skip(1).map(|s| s.into_string()).collect();
+    let Ok(args) = args else {
+        return Err(cc.exec());
+    };
+    if !args
+        .iter()
+        .any(|x| x.contains(".rustle_quick.") || (x.ends_with(".rlib") && !x.contains("/rustlib/")))
+        || !super::direct()
+    {
+        return Err(cc.exec());
+    }
+    let cwd = env::current_dir()?;
+    let Some(cwd) = cwd.to_str() else {
+        return Err(cc.exec());
+    };
+    let Ok((mut c, id)) = channel() else {
+        return Err(cc.exec());
+    };
+    let request = json!({"v":1,"op":"mixed","identity":id,"args":args,"cwd":cwd,
+        "env":(["PATH","LIBRARY_PATH","LD_LIBRARY_PATH","GCC_EXEC_PREFIX","COMPILER_PATH","LD_RUN_PATH","SOURCE_DATE_EPOCH"].map(|k|env::var(k).ok()))});
+    let result = match c.exchange(request) {
+        Ok(value) => value,
+        Err(_) => {
+            drop(c);
+            return Err(cc.exec());
+        }
+    };
+    if result["hit"] == true {
+        trace(&result);
+        return Ok(());
+    }
+    if result["record"] != true {
+        drop(c);
+        trace(&result);
+        return Err(cc.exec());
+    }
+    // The cached executable is patched later. Avoid a stale build ID.
+    let depfile = tempfile::NamedTempFile::new()?;
+    if !cc
+        .arg("-Wl,--build-id=none")
+        .arg("-Xlinker")
+        .arg("--dependency-file")
+        .arg("-Xlinker")
+        .arg(depfile.path())
+        .status()?
+        .success()
+    {
+        return Err(io::Error::other("cc failed"));
+    }
+    if let Ok(event) = c.exchange(
+        json!({"v":1,"op":"linked","deps":fs::read_to_string(depfile.path()).unwrap_or_default()}),
+    ) {
+        trace(&event);
+    }
+    Ok(())
+}
+
+pub fn dispatch() -> Option<io::Result<()>> {
+    (env::var("RUSTLE_MIXED_LINK").as_deref() == Ok("1")).then(link)
+}

@@ -1,8 +1,9 @@
 //! Rustle's native connection from compiler frontends to the Rattle worker.
 mod channel;
 mod elf;
+pub mod mixed;
 
-use channel::Channel;
+pub use channel::{Channel, Pipe};
 use rustix::process::getuid;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

@@ -14,10 +14,10 @@ use tempfile::TempDir;
 const LIMIT: usize = 64 << 20;
 const TIMEOUT: Duration = Duration::from_secs(300);
 
-struct Pipe(File);
+pub struct Pipe(File);
 
 impl Pipe {
-    fn open(path: &Path, flags: OFlags) -> io::Result<Self> {
+    pub fn open(path: &Path, flags: OFlags) -> io::Result<Self> {
         let fd = open(
             path,
             flags | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,

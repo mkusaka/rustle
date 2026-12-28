@@ -21,9 +21,11 @@ dependencies = [
 name = "cargo-rustle"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rustix",
  "rustle-transport",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -1,5 +1,6 @@
-//! A closed set of scalar MIR operations. No references, calls, drops,
-//! panics or allocations may cross this calling convention.
+//! Closed MIR subset without calls, drops, panics or allocations.
+mod abi;
+use abi::{Location, Slot};
 use rustc_attr_ir::Linkage;
 use rustc_hir::def::DefKind;
 use rustc_middle::mir::{
@@ -27,22 +28,27 @@ struct Encoder<'tcx> {
     tcx: TyCtxt<'tcx>,
     argc: u32,
     types: Vec<u32>,
+    slots: Vec<Slot>,
     code: Vec<u32>,
     count: u32,
 }
 impl<'tcx> Encoder<'tcx> {
-    fn local(&self, i: u32) -> u32 {
-        if i == 0 {
-            self.argc
-        } else if i <= self.argc {
-            i - 1
-        } else {
-            i
-        }
+    fn temp(&mut self, tag: u32) -> u32 {
+        let id = self.types.len() as u32;
+        self.types.push(tag);
+        id
     }
     fn operand(&mut self, op: &Operand<'tcx>) -> Option<u32> {
         match op {
-            Operand::Copy(p) | Operand::Move(p) => Some(self.local(p.as_local()?.as_u32())),
+            Operand::Copy(p) | Operand::Move(p) => match self.location(p, false)? {
+                Location::Register(r) => Some(r),
+                Location::Memory { base, offset, tag } => {
+                    let id = self.temp(tag);
+                    self.code.extend([22, id, base, offset]);
+                    self.count += 1;
+                    Some(id)
+                }
+            },
             Operand::Constant(c) => {
                 let bits = c
                     .const_
@@ -57,9 +63,6 @@ impl<'tcx> Encoder<'tcx> {
         }
     }
     fn encode(mut self, body: &Body<'tcx>) -> Option<Vec<u32>> {
-        if body.basic_blocks.len() > 32 {
-            return None;
-        }
         for block in body.basic_blocks.iter() {
             let start = self.code.len();
             let before = self.count;
@@ -72,7 +75,16 @@ impl<'tcx> Encoder<'tcx> {
                     StatementKind::Assign(pair) => pair,
                     _ => return None,
                 };
-                let dst = self.local(pair.0.as_local()?.as_u32());
+                let loc = self.location(&pair.0, true)?;
+                let dst = match loc {
+                    Location::Register(r) => r,
+                    Location::Memory { tag, .. } => self.temp(tag),
+                };
+                // A unit return has no ABI register or payload.
+                if matches!(&pair.1, Rvalue::Use(Operand::Constant(c), _) if c.const_.ty().is_unit())
+                {
+                    continue;
+                }
                 match &pair.1 {
                     Rvalue::Use(x, ..) | Rvalue::UnaryOp(UnOp::Not, x) => {
                         let src = self.operand(x)?;
@@ -82,6 +94,13 @@ impl<'tcx> Encoder<'tcx> {
                             2
                         };
                         self.code.extend([op, dst, src]);
+                    }
+                    Rvalue::Aggregate(_, ops)
+                        if ops.len() == 1
+                            && matches!(self.slots[pair.0.local.as_usize()], Slot::Fields(_)) =>
+                    {
+                        let src = self.operand(ops.iter().next()?)?;
+                        self.code.extend([1, dst, src]);
                     }
                     Rvalue::Cast(CastKind::IntToInt, operand, _) => {
                         let src = self.operand(operand)?;
@@ -110,6 +129,10 @@ impl<'tcx> Encoder<'tcx> {
                     _ => return None,
                 }
                 self.count += 1;
+                if let Location::Memory { base, offset, .. } = loc {
+                    self.code.extend([23, dst, base, offset]);
+                    self.count += 1;
+                }
             }
             match &block.terminator().kind {
                 TerminatorKind::Return => self.code.push(14),
@@ -182,23 +205,22 @@ pub fn lower<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, data: MonoItemData) 
         return None;
     }
     let body = tcx.optimized_mir(id);
-    if body.arg_count > 6 || body.local_decls.len() > 64 {
+    // Reject non-leaves before requesting ABI layouts for each monomorphized item.
+    if body.arg_count > 6
+        || body.local_decls.len() > 64
+        || body.basic_blocks.len() > 32
+        || body.basic_blocks.iter().any(|bb| {
+            !matches!(
+                bb.terminator().kind,
+                TerminatorKind::Return
+                    | TerminatorKind::Goto { .. }
+                    | TerminatorKind::SwitchInt { .. }
+            )
+        })
+    {
         return None;
     }
-    let mut types = body
-        .local_decls
-        .iter()
-        .map(|v| tag(v.ty))
-        .collect::<Option<Vec<_>>>()?;
-    types[..=body.arg_count].rotate_left(1);
-    let words = Encoder {
-        tcx,
-        argc: body.arg_count as u32,
-        types,
-        code: vec![],
-        count: 0,
-    }
-    .encode(body)?;
+    let words = Encoder::create(tcx, instance, body)?.encode(body)?;
     Some(Leaf {
         name,
         hidden: data.visibility == Visibility::Hidden || data.linkage == Linkage::Internal,
