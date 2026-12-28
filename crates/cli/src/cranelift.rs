@@ -287,11 +287,19 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
     if let Some(root) = env::var_os("RUSTLE_SYSROOT") {
         cmd.arg("--sysroot").arg(root);
     }
-    cmd.arg(format!("-Zcodegen-backend={backend}")).args([
-        "-Clinker=gcc",
-        "-Clinker-features=-lld",
-        "-Clink-arg=-fuse-ld=bfd",
-    ]);
+    cmd.arg(format!("-Zcodegen-backend={backend}"));
+    if target.is_some()
+        && !probe
+        && var("RUSTLE_MODE") == "daemon"
+        && (flags.iter().any(|s| s == "--test") || option(flags, "--crate-type")? == Some("bin"))
+    {
+        cmd.arg(format!("-Clinker={}", env::current_exe()?.display()))
+            .arg("-Clinker-flavor=gcc")
+            .env("RUSTLE_MIXED_LINK", "1");
+    } else {
+        cmd.arg("-Clinker=gcc");
+    }
+    cmd.args(["-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd"]);
     if target.is_some() && !probe {
         super::resident::compile(&cmd)?;
     }

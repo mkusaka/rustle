@@ -95,7 +95,7 @@ fn compiler() -> io::Result<PathBuf> {
 }
 
 fn direct() -> bool {
-    env::var_os("RUSTLE_ENGINE").is_some_and(|v| v == "direct" || v == "o3")
+    env::var_os("RUSTLE_ENGINE").is_some_and(|v| v == "direct" || v == "o3" || v == "cranelift")
 }
 
 fn o3() -> bool {

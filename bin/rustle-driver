@@ -19,6 +19,10 @@ from rustle.engine import Rattle
 
 def main(args):
     engine = os.getenv("RUSTLE_ENGINE", "rattle")
+    # Cranelift shares the direct Rattle leaf cache. The compiler process
+    # keeps its original engine so it cannot select the LLVM backend.
+    if engine == "cranelift" and args[:1] == ["daemon"]:
+        engine = "direct"
     if engine not in ("rattle", "verified", "baseline", "direct"):
         raise ValueError("expected RUSTLE_ENGINE=rattle, verified, baseline or direct")
     binary = (shutil.which(os.environ.get("RUSTLE_RATTLE", "rattle")) if engine == "rattle"

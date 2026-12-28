@@ -533,9 +533,6 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
             return Err("nextest reuse options cannot verify Rustle codegen".into());
         }
     }
-    if clif && var("RUSTLE_MODE") == "daemon" {
-        return Err("cranelift only supports oneshot builds".into());
-    }
     if clif && option(flags, "--config")?.is_some() {
         return Err("cranelift does not support inline --config overrides".into());
     }

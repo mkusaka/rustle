@@ -214,6 +214,134 @@ def simd(root):
         }
 """)
 
+    entry = "\n    match intrinsic {"
+    replace(entry, r"""
+    // Unoptimized stdarch passes a temporary assigned IMM8 as i8.
+    // Read only a unique constant definition. Truncate the unsigned
+    // control to its low byte even when bit 7 is set.
+    fn control<'tcx>(
+        fx: &FunctionCx<'_, '_, 'tcx>, operand: &mir::Operand<'tcx>,
+    ) -> Option<u8> {
+        let c = if let Some(c) = operand.constant() {
+            c
+        } else {
+            let place = operand.place()?;
+            if !place.projection.is_empty() {
+                return None;
+            }
+            let mut value = None;
+            for block in fx.mir.basic_blocks.iter() {
+                for stmt in &block.statements {
+                    if let mir::StatementKind::Assign(assign) = &stmt.kind
+                        && assign.0 == place
+                    {
+                        if value.is_some() {
+                            return None;
+                        }
+                        let source = match &assign.1 {
+                            mir::Rvalue::Cast(mir::CastKind::IntToInt, src, _)
+                            | mir::Rvalue::Use(src, _) => src,
+                            _ => return None,
+                        };
+                        value = Some(source.constant()?);
+                    }
+                }
+                match &block.terminator().kind {
+                    mir::TerminatorKind::Call { destination, .. } if *destination == place => return None,
+                    mir::TerminatorKind::InlineAsm { .. } => return None,
+                    _ => {}
+                }
+            }
+            value?
+        };
+        let n = crate::constant::eval_mir_constant(fx, c).0.try_to_scalar_int()?;
+        Some(n.to_uint(n.size()) as u8)
+    }
+""" + entry)
+
+    # Keep hardware rounding, NaN, signed zero, invalid-conversion sentinels
+    # and approximate reciprocal behavior. Wide values use stack addresses:
+    # Cranelift does not expose an ordinary 256-bit register here.
+    operations = {
+        "sse41.insertps": "insertps xmm0, xmm1",
+        "sse41.dppd": "dppd xmm0, xmm1",
+        "sse41.dpps": "dpps xmm0, xmm1",
+        "avx.dp.ps.256": "vdpps ymm0, ymm0, ymm1",
+        "sse2.cvtsd2ss": "cvtsd2ss xmm0, xmm1",
+    }
+    for size in ("ss", "sd", "ps", "pd"):
+        src = "xmm1" if size.startswith("s") else "xmm0"
+        operations[f"sse41.round.{size}"] = f"round{size} xmm0, {src}"
+    for size in ("ps", "pd"):
+        operations[f"avx.round.{size}.256"] = f"vround{size} ymm0, ymm0"
+    for op in ("rcp", "rsqrt"):
+        for size in ("ss", "ps"):
+            operations[f"sse.{op}.{size}"] = f"{op}{size} xmm0, xmm0"
+        operations[f"avx.{op}.ps.256"] = f"v{op}ps ymm0, ymm0"
+    for op in ("cvt", "cvtt"):
+        operations[f"sse2.{op}pd2dq"] = f"{op}pd2dq xmm0, xmm0"
+        for size, reg in (("ps", "ymm0"), ("pd", "xmm0")):
+            operations[f"avx.{op}.{size}2dq.256"] = f"v{op}{size}2dq {reg}, ymm0"
+        for prefix, size in (("sse", "ss"), ("sse2", "sd")):
+            for suffix, reg in (("", "eax"), ("64", "rax")):
+                operations[f"{prefix}.{op}{size}2si{suffix}"] = f"{op}{size}2si {reg}, xmm0"
+    if any(f'"llvm.x86.{name}"' in text for name in operations):
+        raise SystemExit("Unexpected floating point lowering, check compiler revision")
+    arms = []
+    for name, op in operations.items():
+        immediate = str(any(tag in name for tag in ("round", "insertps", ".dp"))).lower()
+        arms.append(f'            "llvm.x86.{name}" => ("{op}", {immediate}),')
+    replace(entry, r"""    let (op, immediate) = match intrinsic {
+""" + "\n".join(arms) + r"""
+            _ => ("", false),
+    };
+    if !op.is_empty() {
+        use X86InlineAsmReg as Reg;
+        let (args, suffix) = if immediate {
+            let (imm, args) = args.split_last().unwrap();
+            let Some(byte) = control(fx, &imm.node) else {
+                fx.tcx.dcx().span_fatal(span, "SIMD instruction requires a constant control");
+            };
+            (args, format!(", {byte}"))
+        } else {
+            (args, String::new())
+        };
+        let slot = CPlace::new_stack_slot(fx, ret.layout());
+        let ptr = slot.to_ptr().get_addr(fx);
+        let input = |r, value| CInlineAsmOperand::In {
+            reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(r)), value,
+        };
+        let mut operands = vec![input(Reg::cx, ptr)];
+        let wide = intrinsic.ends_with(".256");
+        let load = if wide { "vmovups ymm" } else { "movups xmm" };
+        let mut asm = String::new();
+        for (i, arg) in args.iter().enumerate() {
+            let (reg, addr) = [(Reg::ax, "rax"), (Reg::dx, "rdx")][i];
+            let value = codegen_operand(fx, &arg.node);
+            operands.push(input(reg, value.force_stack(fx).0.get_addr(fx)));
+            asm.push_str(&format!("{load}{i}, [{addr}]\n"));
+        }
+        let store = match ret.layout().size.bytes() {
+            4 => "mov [rcx], eax",
+            8 => "mov [rcx], rax",
+            16 if wide => "vmovups [rcx], xmm0",
+            16 => "movups [rcx], xmm0",
+            32 => "vmovups [rcx], ymm0",
+            _ => bug!("unexpected result size for {intrinsic}"),
+        };
+        asm.push_str(&format!("{op}{suffix}\n{store}"));
+        codegen_inline_asm_inner(
+            fx, &[InlineAsmTemplatePiece::String(asm.into())], &operands, InlineAsmOptions::NOSTACK,
+        );
+        let result = slot.to_cvalue(fx);
+        ret.write_cvalue(fx, result);
+        let dest = target.expect("SIMD instructions return");
+        let ret_block = fx.get_block(dest);
+        fx.bcx.ins().jump(ret_block, &[]);
+        return;
+    }
+""" + entry)
+
     # PCMPxSTRI returns an index in ECX. The five flag variants use the
     # same instruction and must consume EFLAGS before leaving the wrapper.
     start = '        "llvm.x86.sse42.pcmpestri128"'
@@ -225,47 +353,6 @@ def simd(root):
     if text.count('"llvm.x86.sse42.pcmp') != 2 or '"llvm.x86.sse42.pcmpestrm128"' not in original:
         raise SystemExit("Unexpected SSE4.2 string implementation, check compiler revision")
     replace(original, "        " + "\n        | ".join(strings) + r""" => {
-            // Unoptimized stdarch passes a temporary assigned IMM8 as i8.
-            // Read only a unique constant definition. Truncate the unsigned
-            // control to its low byte even when bit 7 is set.
-            fn control<'tcx>(
-                fx: &FunctionCx<'_, '_, 'tcx>, operand: &mir::Operand<'tcx>,
-            ) -> Option<u8> {
-                let c = if let Some(c) = operand.constant() {
-                    c
-                } else {
-                    let place = operand.place()?;
-                    if !place.projection.is_empty() {
-                        return None;
-                    }
-                    let mut value = None;
-                    for block in fx.mir.basic_blocks.iter() {
-                        for stmt in &block.statements {
-                            if let mir::StatementKind::Assign(assign) = &stmt.kind
-                                && assign.0 == place
-                            {
-                                if value.is_some() {
-                                    return None;
-                                }
-                                let source = match &assign.1 {
-                                    mir::Rvalue::Cast(mir::CastKind::IntToInt, src, _)
-                                    | mir::Rvalue::Use(src, _) => src,
-                                    _ => return None,
-                                };
-                                value = Some(source.constant()?);
-                            }
-                        }
-                        match &block.terminator().kind {
-                            mir::TerminatorKind::Call { destination, .. } if *destination == place => return None,
-                            mir::TerminatorKind::InlineAsm { .. } => return None,
-                            _ => {}
-                        }
-                    }
-                    value?
-                };
-                let n = crate::constant::eval_mir_constant(fx, c).0.try_to_scalar_int()?;
-                Some(n.to_uint(n.size()) as u8)
-            }
             let explicit = intrinsic.contains(".pcmpestr");
             let (a, b, lengths, imm) = match args {
                 [a, la, b, lb, imm] if explicit => (a, b, Some((la, lb)), imm),

@@ -46,7 +46,6 @@ class CraneliftCLI(unittest.TestCase):
         for item in ("0", "1"):
             for variable, value, reason in (
                 ("RUSTLE_CLIF_BACKEND", "missing.so", "RUSTLE_CLIF_BACKEND"),
-                ("RUSTLE_MODE", "daemon", "oneshot"),
                 ("RUSTLE_OHM_MIR", "1", "native rustc plugin"),
             ):
                 with self.subTest(python=item, option=variable):
@@ -75,6 +74,37 @@ class CraneliftCLI(unittest.TestCase):
             env={**self.env, "RUSTLE_HOSTED": "1", "RUSTLE_CLIF_BACKEND": str(fake)})
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue("expected the matching Cranelift component" in result.stderr)
+
+    def test_daemon_delta(self):
+        self.require_clif()
+        links = self.root / "links"
+        self.env.update(RUSTLE_MODE="daemon", RUSTLE_SOCKET=str(self.root / "ipc/d"),
+                        CARGO_PROFILE_DEV_DEBUG="0", CARGO_INCREMENTAL="0",
+                        RUSTLE_LINK_TRACE=str(links))
+        self.addCleanup(subprocess.run, [ROOT / "bin/rustle-driver", "daemon", "stop"],
+                        env=self.env, capture_output=True, timeout=15)
+        source = self.root / "src/main.rs"
+        app = ('#[inline(never)] pub fn transform(x:u8)->u8 { x ^ 3 }\n'
+               '#[inline(never)] pub fn unchanged(x:u8)->u8 { x ^ 9 }\n'
+               'fn main(){println!("value {} {}", transform(41), unchanged(0));}')
+        for idx, (code, expected) in enumerate([
+                (app, "value 42 9"),
+                (app.replace("^ 3", "^ 1"), "value 40 9"),
+                (app.replace("value", "other"), "other 42 9")]):
+            source.write_text(code)
+            result = self.invoke("run")
+            self.assertEqual(result.stdout.strip(), expected)
+            leaves = [json.loads(line.split(": ", 1)[1]) for line in result.stderr.splitlines()
+                      if line.startswith("rustle-leaves: ")]
+            self.assertTrue(leaves, "missing leaf events" if os.getenv("CI") else result.stderr)
+            if idx == 1:
+                self.assertIn({"sent": 1, "reused": 1}, leaves)
+            self.assertTrue(links.exists())
+            event = json.loads(links.read_text().splitlines()[-1])
+            if idx != 1:
+                self.assertFalse(event["hit"])
+            elif event["hit"]:
+                self.assertEqual(event["changed"], 1)
 
     def test_watch_run_recovers_after_failed_edit(self):
         self.require_clif()

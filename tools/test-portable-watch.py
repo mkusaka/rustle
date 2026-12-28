@@ -23,11 +23,15 @@ def check(host, product):
         (project / "Cargo.toml").write_text(
             '[package]\nname="consumer"\nversion="0.1.0"\nedition="2024"\n')
         source = project / "src/main.rs"
-        program = 'fn main() { println!("watch result {}", std::hint::black_box(41) + 1); }'
+        program = ('#[inline(never)] pub fn edit(x:u8)->u8 { x ^ 3 }\n'
+                   '#[inline(never)] pub fn keep(x:u8)->u8 { x ^ 9 }\n'
+                   'fn main(){println!("watch result {} {}", edit(41), keep(0));}')
         source.write_text(program)
         log = root / "events"
         env = environment(host, product, False)
-        env.update(RUSTLE_RESIDENT="1", LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(root / "loader"))
+        links = root / "links"
+        env.update(RUSTLE_RESIDENT="1", RUSTLE_MODE="daemon", RUSTLE_SOCKET=str(root / "ipc/d"),
+                   RUSTLE_LINK_TRACE=str(links), CARGO_INCREMENTAL="0", LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(root / "loader"))
         subprocess.run([host / "bin/cargo", "generate-lockfile", "--offline"],
                        cwd=project, env=env, check=True, capture_output=True, timeout=60)
         with log.open("w") as out:
@@ -47,19 +51,30 @@ def check(host, product):
                 raise SystemExit("Missing watch event: " + marker)
 
             try:
-                wait_for("watch result 42")
+                wait_for("watch result 42 9")
+                source.write_text(program.replace("^ 3", "^ 1"))
+                wait_for("watch result 40 9")
                 source.write_text('compile_error!("bad watch edit");')
                 wait_for("resident compiler status 1")
                 wait_for("cargo run exit status: 101")
-                source.write_text(program.replace("41", "42"))
+                source.write_text(program.replace("^ 3", "^ 2"))
                 events = wait_for("watch result 43")
             finally:
                 if watch.poll() is None:
                     os.killpg(watch.pid, signal.SIGTERM)
                 watch.wait(timeout=15)
+                subprocess.run([ROOT / "bin/rustle-driver", "daemon", "stop"], env=env,
+                               capture_output=True, timeout=15)
 
-        if events.count("watch result 42") != 1 or events.count("resident compiler status 0") < 2:
+        if events.count("watch result ") != 3 or events.count("resident compiler status 0") < 3:
             raise SystemExit("Stale execution or missing resident build")
+        leaves = [json.loads(line.split(": ", 1)[1]) for line in events.splitlines()
+                  if line.startswith("rustle-leaves: ")]
+        if {"sent": 1, "reused": 1} not in leaves:
+            raise SystemExit("Missing changed-body transfer")
+        links_seen = [json.loads(line) for line in links.read_text().splitlines()]
+        if not any(e["hit"] and e["changed"] == 1 for e in links_seen):
+            raise SystemExit("Missing incremental ELF update: " + str(links_seen))
         rows = [json.loads(line[8:]) for line in events.splitlines() if line.startswith("rustle: {")]
         if len(rows) < 2 or any(r["backend"] != "cranelift" or r["llvm"] or r["llvm_items"] for r in rows):
             raise SystemExit("Unexpected codegen trace")

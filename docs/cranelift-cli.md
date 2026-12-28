@@ -57,7 +57,8 @@ for `catch_unwind` and cleanup during panic.
 | Explicit thin or fat LTO, linker plugin LTO | Rejected |
 | LLVM coverage, profile generation or use, XRay, sanitizers | Rejected to avoid silently omitting instrumentation |
 | Other compiler backends, custom linker selection or direct `--sysroot` flags | Rejected. Use `RUSTLE_SYSROOT` for a matching Rustle sysroot. |
-| Watch, daemon, Ohm MIR bridge, inline Cargo `--config` | Unsupported |
+| Watch, nextest run, optional Rattle daemon | Supported with the native CLI |
+| Ohm MIR bridge, inline Cargo `--config` | Unsupported |
 
 This mode provides no proof of Rust compilation correctness. Test each
 project's required features before adopting it.
@@ -131,10 +132,34 @@ Watch reruns Cargo on workspace edits. The second command also keeps a
 compiler process loaded and forks a child for each eligible primary-package
 invocation. This needs the native CLI and the matching `rustle-rustc`
 executable included by the portable builder. Dependencies and build scripts
-use regular compiler processes. Each run still links through Cargo. The
-Cranelift path does not implement the Rattle daemon's ELF patching protocol.
+use regular compiler processes. By default each rebuild links through Cargo.
 
 Install `cargo-nextest` on PATH for the third command. Use `--cargo-profile`
 for a Cargo build profile and `--profile` for a nextest runner profile.
 Only `nextest run` is supported. Rustle rejects imported binary metadata
 and archived builds because it cannot verify their code generator.
+
+## Incremental Rattle compilation and ELF updates
+
+With the portable host activated, run the following in a trusted workspace.
+
+```bash
+RUSTLE_MODE=daemon RUSTLE_RESIDENT=1 RUSTLE_TRACE=1 cargo rustle watch --run
+cargo rustle daemon stop
+```
+
+The daemon also works with individual `cargo rustle run` and
+`cargo rustle test` commands. The native CLI sends hashes of eligible
+Rattle functions and transfers only missing bodies. The compiler still
+processes the changed crate and uses Cranelift for other code. Set
+`RUSTLE_LINK_TRACE` to an absolute file outside the watched project for
+JSON link events.
+
+On x86-64 Linux, Rustle can reuse a linked executable when the GNU linker
+inputs, dependencies and layout match and the changed Rattle code fits.
+Other edits, unknown options and unsupported toolchains cause a regular
+GCC/ld.bfd link. Snapshot creation disables the ELF build ID.
+An update publishes a separate executable to preserve existing hard links.
+Filesystems without reflink support may copy the entire image even for a
+small patch. This mode needs Python for the daemon and the direct MIR
+adapter. Use `RUSTLE_MODE=oneshot` to disable it.

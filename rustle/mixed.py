@@ -1,13 +1,17 @@
 """Resident hosted Quick cache and conservative relinking for local dev binaries."""
 from collections import OrderedDict
+import fcntl
 import hashlib
+import os
+import stat
+import re
 from pathlib import Path
 import struct
 import subprocess
 import threading
 import shutil
 
-from .daemon import Image, _publish, _receive, _send
+from .daemon import Image, _Clone, _publish, _receive, _reflink, _send
 
 
 def check(condition):
@@ -104,6 +108,128 @@ def stamp(path):
     return (st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns)
 
 
+def optional_stamp(path):
+    try:
+        return stamp(path)
+    except FileNotFoundError:
+        return None
+
+
+LIB_FLAGS = {"-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-ldl", "-lc"}
+SYSTEM_LIBS = {"lib" + flag[2:] for flag in LIB_FLAGS} | {"libgcc", "libc_nonshared"}
+
+
+def search_inputs(directory, system=False):
+    # A dangling symlink can become a valid library without any change to
+    # its containing directory. Likewise, an incompatible file may be
+    # replaced in place. Neither appears in the previous dependency file.
+    identity = optional_stamp(directory)
+    entries = {directory: identity}
+    if identity is not None:
+        for name in sorted(os.listdir(directory)):
+            if system and name.partition(".")[0] not in SYSTEM_LIBS:
+                continue
+            if name.startswith("lib") and (name.endswith(".a") or ".so" in name):
+                candidate = directory / name
+                entries[candidate] = optional_stamp(candidate)
+    return entries
+
+
+def bfd_tools(msg, cache=None):
+    """Only accept the system GNU toolchain and its default search policy."""
+    path, library, runtime, prefix, compiler, runpath, _ = msg["env"]
+    check(msg.get("unsafe_env") is False and path and not any(
+        v is not None for v in (library, prefix, compiler, runpath)))
+    # The client linker and the daemon need not have the same cwd.
+    check(all(Path(directory).is_absolute() for directory in path.split(":")))
+    tools = []
+    for name in ("gcc", "ld.bfd"):
+        selected = shutil.which(name, path=path)
+        system = Path("/usr/bin") / name
+        check(selected and Path(selected).is_absolute()
+              and Path(selected).parent.resolve() == system.parent.resolve()
+              and Path(selected).resolve() == system.resolve())
+        tools.append(system)
+
+    # Probing the two drivers takes seven subprocesses. Recheck resolution
+    # on every link, but only repeat probes if a tool or a system search
+    # directory changed. The cache belongs to one daemon under link_lock.
+    if cache is None:
+        cache = {}
+    if not cache or any(optional_stamp(p) != saved for p, saved in cache.items()):
+        discovered = discover_bfd(tools)
+        cache.clear()
+        cache.update(discovered)
+    identities = list(cache.items())
+    if runtime is not None:
+        for directory in runtime.split(":"):
+            d = Path(directory)
+            check(d.is_absolute())
+            identities.extend(search_inputs(d).items())
+    return identities
+
+
+def discover_bfd(tools):
+    # Never run an executable or load a plugin from a client's search path in
+    # the daemon. A custom compiler, linker or specs file needs a normal link.
+    def query(tool, arg):
+        try:
+            return subprocess.check_output([tool, arg], cwd="/", env={"LC_ALL": "C", "PATH": "/usr/bin"},
+                                           stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                           text=True, timeout=3).strip()
+        except subprocess.SubprocessError as exc:
+            raise ValueError("unrecognized GNU toolchain") from exc
+
+    gcc, ld = tools
+    check(query(gcc, "-print-file-name=specs") == "specs")
+    check(query(gcc, "-print-prog-name=ld.bfd") == "ld.bfd")
+    tools.extend([Path(query(gcc, "-print-prog-name=collect2")),
+                  Path(query(gcc, "-print-file-name=liblto_plugin.so"))])
+    check(all(p.is_absolute() and p.is_file() for p in tools))
+    searches = dict(line.split(": ", 1) for line in query(gcc, "-print-search-dirs").splitlines())
+    verbose = query(ld, "--verbose")
+    check(verbose.startswith("GNU ld ") and "--dependency-file" in query(ld, "--help"))
+    directories = re.findall(r'SEARCH_DIR\("=?(/[^"]+)"\)', verbose)
+    check(directories and len(directories) == verbose.count("SEARCH_DIR("))
+    for group in ("libraries", "programs"):
+        value = searches.get(group, "")
+        check(value.startswith("="))
+        directories.extend(value[1:].split(":"))
+    # Include absent directories, since a new file can shadow a recorded input.
+    identities = {p: stamp(p) for p in tools}
+    for directory in sorted(set(directories)):
+        d = Path(directory)
+        check(d.is_absolute())
+        identities.update(search_inputs(d, system=True))
+    return identities
+
+
+def bfd_dependencies(text, args, output):
+    """Require the complete BFD Make rule and matching duplicate phony rules."""
+    rule, phony = text.split("\n\n", 1)
+    lines = rule.splitlines()
+    continuation = " " + chr(92)
+    check(lines[0] == f"{output}:" + continuation)
+    inputs = []
+    for i, line in enumerate(lines[1:], 1):
+        suffix = continuation if i < len(lines)-1 else ""
+        name = line.removesuffix(suffix).strip()
+        check(line == "  " + name + suffix and re.fullmatch(r"/[a-zA-Z0-9._/+@-]+", name))
+        inputs.append(name)
+    check(phony == "\n\n".join(name + ":" for name in inputs) + "\n")
+    explicit = {arg for arg in args if arg.endswith((".o", ".rlib")) and arg != str(output)}
+    check(explicit and explicit.issubset(inputs))
+    implicit = {Path(name) for name in inputs if name not in explicit}
+    names = {path.name for path in implicit}
+    check({"crti.o", "crtn.o", "libc.so", "libc.so.6", "libgcc_s.so.1"} <= names)
+    for path in implicit:
+        check(path.is_file())
+        if path.suffix == ".a":
+            with path.open("rb") as archive:
+                check(archive.read(8) == b"!<arch>\n")
+    return {path: stamp(path) for path in implicit}
+
+
 def dependencies(text, args):
     # lld emits a Make rule followed by one empty rule per input.
     # Unknown escaping and dependency formats disable reuse.
@@ -129,14 +255,20 @@ def unchanged(deps):
         return False
 
 
-def manifest(msg):
+def manifest(msg, bfd_cache=None):
     """All non-leaf input bytes, Quick layout, ordered flags and rlib identities."""
     args = iter(msg["args"])
-    key = [msg["cwd"], msg["env"]]
-    compiler = shutil.which("cc", path=msg["env"][0])
-    check(compiler and Path(compiler).is_absolute())
-    key.append((compiler, stamp(Path(compiler))))
-    check("-fuse-ld=lld" in msg["args"])
+    driver = msg.get("compiler", "cc")
+    bfd = driver == "gcc"
+    linker = "-fuse-ld=bfd" if bfd else "-fuse-ld=lld"
+    check(driver in ("cc", "gcc") and msg["args"].count(linker) == 1)
+    key = [msg["cwd"], msg["env"], driver]
+    if bfd:
+        key.append(bfd_tools(msg, bfd_cache))
+    else:
+        compiler = shutil.which("cc", path=msg["env"][0])
+        check(compiler and Path(compiler).is_absolute())
+        key.append((compiler, stamp(Path(compiler))))
     output = None
     code = {}
     for arg in args:
@@ -152,12 +284,12 @@ def manifest(msg):
             else:
                 check(path.name == "lib" and "rustlib" in path.parts)
                 key.append((arg, str(path)))
+                key.append(search_inputs(path))
         elif arg.startswith("-"):
-            check(arg in {"-m64", "-Wl,--as-needed", "-Wl,-Bstatic", "-Wl,-Bdynamic",
-                          "-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-ldl", "-lc",
-                          "-fuse-ld=lld", "-Wl,--eh-frame-hdr", "-Wl,-z,noexecstack",
+            check(arg in LIB_FLAGS or arg in {"-m64", "-Wl,--as-needed", "-Wl,-Bstatic", "-Wl,-Bdynamic",
+                          linker, "-Wl,--eh-frame-hdr", "-Wl,-z,noexecstack",
                           "-Wl,--strip-debug", "-Wl,--gc-sections", "-pie", "-Wl,-z,relro,-z,now", "-nodefaultlibs"}
-                  or (arg.startswith("-B/") and arg.endswith("/gcc-ld")))
+                  or (not bfd and arg.startswith("-B/") and arg.endswith("/gcc-ld")))
             if arg.startswith("-B/"):
                 lld = Path(arg[2:]) / "ld.lld"
                 key.append(stamp(lld))
@@ -168,15 +300,40 @@ def manifest(msg):
             check(path.is_absolute())
             if path.suffix == ".rlib":
                 st = path.stat()
+                if bfd:
+                    with path.open("rb") as archive:
+                        check(archive.read(8) == b"!<arch>\n")
                 if "rustlib" not in path.parts and st.st_size <= 16 << 20:
                     key.append((arg, archive_key(path, code)))
                     continue
                 key.append((arg, st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns))
                 continue
             check(path.suffix == ".o")
-            key.append(object_key(bytearray(path.read_bytes()), ".rustle_quick." in path.name, code))
+            data = bytearray(path.read_bytes())
+            check(not bfd or data.startswith(b"\x7fELF"))
+            key.append(object_key(data, ".rustle_quick." in path.name, code))
     check(output and code)
     return output, key, code
+
+
+def linked_image(output):
+    # Capture a private base on the initial link so even the first edit can
+    # use CoW after Cargo removes the executable. Parse the same snapshot
+    # that later patches use, independent of mutations to public hard links.
+    with os.fdopen(os.open(output, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
+        info = os.fstat(src.fileno())
+        check(stat.S_ISREG(info.st_mode) and info.st_size <= 64 << 20)
+        base = None
+        if hasattr(fcntl, "FICLONE"):
+            try:
+                candidate = _Clone(output.parent)
+                if _reflink(candidate.file, src):
+                    base = candidate
+            except OSError:
+                pass
+        data = (base.file if base else src).read(info.st_size + 1)
+        check(len(data) == info.st_size)
+        return data, base, info.st_mode & 0o777
 
 
 class Mixed:
@@ -184,6 +341,7 @@ class Mixed:
         self.adapter = adapter
         self.lock = threading.Lock()
         self.link_lock = threading.Lock()
+        self.bfd_cache = {}
         self.leaves = OrderedDict()
         self.images = OrderedDict()
         self.worker = None
@@ -245,7 +403,7 @@ class Mixed:
 
     def link(self, msg, reader, writer):
         try:
-            output, key, code = manifest(msg)
+            output, key, code = manifest(msg, self.bfd_cache)
         except (OSError, ValueError, struct.error, IndexError, StopIteration):
             _send(writer, hit=False, record=False, reason="unsupported")
             return
@@ -264,10 +422,11 @@ class Mixed:
         reply = _receive(reader)
         check(reply["op"] == "linked")
         try:
-            deps = dependencies(reply["deps"], msg["args"])
-            mode = output.stat().st_mode & 0o777
-            check(output.stat().st_size <= 64 << 20)
-            data = output.read_bytes()
+            if msg.get("compiler") == "gcc":
+                deps = bfd_dependencies(reply["deps"], msg["args"], output)
+            else:
+                deps = dependencies(reply["deps"], msg["args"])
+            data, base, mode = linked_image(output)
             offsets = {}
             for name, off, size in symbols(data, False):
                 if name in code:
@@ -279,7 +438,7 @@ class Mixed:
         except (OSError, ValueError, struct.error, IndexError):
             _send(writer, hit=False, reason="layout")
             return
-        self.images[output] = key, Image.capture(data, None), offsets, None, deps, mode
+        self.images[output] = key, Image.capture(data, None), offsets, base, deps, mode
         while len(self.images) > 4:
             self.images.popitem(last=False)
         _send(writer, hit=False, reason="inputs" if prior else "cold")

@@ -115,7 +115,14 @@ def clif_flags(flags, env, *, rustdoc=False):
         print("rustle-clif:", "rustdoc" if rustdoc else "host", file=sys.stderr)
     if "RUSTLE_SYSROOT" in env:
         flags.extend(["--sysroot", env["RUSTLE_SYSROOT"]])
-    flags.extend(["-Zcodegen-backend=" + backend, "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd"])
+    linker = "gcc"
+    native = ROOT / "crates/cli/target/release/cargo-rustle"
+    if (not rustdoc and target and not probe and env.get("RUSTLE_MODE") == "daemon"
+            and ("--test" in flags or option(flags, "--crate-type") == "bin") and os.access(native, os.X_OK)):
+        linker = str(native)
+        env["RUSTLE_MIXED_LINK"] = "1"
+        flags.append("-Clinker-flavor=gcc")
+    flags.extend(["-Zcodegen-backend=" + backend, "-Clinker=" + linker, "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd"])
 
 
 def clif_rustdoc(flags):
@@ -349,7 +356,7 @@ def configure(env, doctor=False):
         raise Error("O3 requires the native CLI for Ohm and the built-in driver")
     if engine not in ("rattle", "verified", "baseline", "direct", "o3", "cranelift"):
         raise Error("unknown RUSTLE_ENGINE")
-    if engine not in ("rattle", "direct") and env.get("RUSTLE_MODE") == "daemon":
+    if engine not in ("rattle", "direct", "cranelift") and env.get("RUSTLE_MODE") == "daemon":
         raise Error(f"{engine} only supports oneshot builds")
     if engine == "cranelift":
         configure_clif(env, key, compiler, vv, backend)
@@ -475,7 +482,7 @@ def plan(command, args, env):
         raise Error("expected --profile dev or release")
     short_release = any(flag.startswith("-") and flag[1:].lstrip("qv").startswith("r") for flag in flags)
     release = "--release" in flags or short_release or profile == "release"
-    if release and (env.get("RUSTLE_MODE") == "daemon" or (command == "watch" and requested != "cranelift")):
+    if release and requested != "cranelift" and (env.get("RUSTLE_MODE") == "daemon" or command == "watch"):
         raise Error("release only supports oneshot builds")
     if not hosted and release:
         if env.get("RUSTLE_ENGINE", "rattle") not in ("rattle", "direct", "o3"):

@@ -656,10 +656,114 @@ fn packed<const M: i32>() {
     }
 }
 
+fn approx<const N: usize>(got: [f32; N], expected: [f32; N]) {
+    for (x, y) in got.into_iter().zip(expected) {
+        assert!((x - y).abs() <= y.abs() * (1.5 / 4096.0));
+    }
+}
+
+#[target_feature(enable = "sse2")]
+fn conversions() {
+    // SAFETY: All vectors and their corresponding arrays are 128 bits.
+    unsafe {
+        let a = black_box([4.0_f32, 9.0, 16.0, 25.0]);
+        let x: __m128 = transmute(a);
+        approx(
+            transmute::<__m128, [f32; 4]>(_mm_rcp_ps(x)),
+            a.map(f32::recip),
+        );
+        approx(
+            transmute::<__m128, [f32; 4]>(_mm_rsqrt_ps(x)),
+            a.map(|v| v.sqrt().recip()),
+        );
+        let rcp: [f32; 4] = transmute(_mm_rcp_ss(x));
+        let rsqrt: [f32; 4] = transmute(_mm_rsqrt_ss(x));
+        assert_eq!(rcp[1..], a[1..]);
+        assert_eq!(rsqrt[1..], a[1..]);
+        approx([rcp[0], rsqrt[0]], [0.25, 0.5]);
+        let y = _mm_set1_ps(black_box(-2.75));
+        assert_eq!((_mm_cvtss_si32(y), _mm_cvttss_si32(y)), (-3, -2));
+        assert_eq!((_mm_cvtss_si64(y), _mm_cvttss_si64(y)), (-3, -2));
+        let d: __m128d = transmute(black_box([3.75_f64, f64::NAN]));
+        assert_eq!((_mm_cvtsd_si32(d), _mm_cvttsd_si32(d)), (4, 3));
+        assert_eq!((_mm_cvtsd_si64(d), _mm_cvttsd_si64(d)), (4, 3));
+        let rounded: [i32; 4] = transmute(_mm_cvtpd_epi32(d));
+        let trunc: [i32; 4] = transmute(_mm_cvttpd_epi32(d));
+        assert_eq!(rounded, [4, i32::MIN, 0, 0]);
+        assert_eq!(trunc, [3, i32::MIN, 0, 0]);
+        let merged: [f32; 4] = transmute(_mm_cvtsd_ss(x, d));
+        assert_eq!(merged, [3.75, 9.0, 16.0, 25.0]);
+        let huge = _mm_set1_pd(black_box(5e12));
+        assert_eq!(_mm_cvtsd_si32(huge), i32::MIN);
+        assert_eq!(_mm_cvtsd_si64(huge), 5_000_000_000_000);
+    }
+}
+
+#[target_feature(enable = "sse4.1")]
+fn round_dot() {
+    // SAFETY: All vectors and their corresponding arrays are 128 bits.
+    unsafe {
+        let a: __m128 = transmute(black_box([1.5_f32, 2.5, -0.25, -3.75]));
+        let b: __m128 = transmute(black_box([1.0_f32, 2.0, 3.0, 4.0]));
+        let rounded: [f32; 4] = transmute(_mm_round_ps::<0>(a));
+        assert_eq!(
+            rounded.map(f32::to_bits),
+            [2.0, 2.0, -0.0, -4.0].map(f32::to_bits)
+        );
+        let low: [f32; 4] = transmute(_mm_round_ss::<1>(b, a));
+        assert_eq!(low, [1.0, 2.0, 3.0, 4.0]);
+        let inserted: [f32; 4] = transmute(_mm_insert_ps::<0xd4>(a, b));
+        assert_eq!(inserted, [1.5, 4.0, 0.0, -3.75]);
+        let dot: [f32; 4] = transmute(_mm_dp_ps::<0x95>(a, b));
+        assert_eq!(dot, [-13.5, 0.0, -13.5, 0.0]);
+        let d: __m128d = transmute(black_box([3.25_f64, -1.75]));
+        let up: [f64; 2] = transmute(_mm_round_pd::<2>(d));
+        assert_eq!(up, [4.0, -1.0]);
+        let low: [f64; 2] = transmute(_mm_round_sd::<3>(_mm_set1_pd(9.0), d));
+        assert_eq!(low, [3.0, 9.0]);
+        let dot: [f64; 2] = transmute(_mm_dp_pd::<0x32>(d, d));
+        assert_eq!(dot, [0.0, 13.625]);
+    }
+}
+
+#[target_feature(enable = "avx")]
+fn wide_float() {
+    // SAFETY: Double-to-integer conversions narrow to 128 bits. All other
+    // vectors and their corresponding arrays are 256 bits.
+    unsafe {
+        let a = black_box([1.5_f32, 2.5, 3.0, 4.0, 5.0, 6.0, 7.75, 8.0]);
+        let x: __m256 = transmute(a);
+        approx(
+            transmute::<__m256, [f32; 8]>(_mm256_rcp_ps(x)),
+            a.map(f32::recip),
+        );
+        approx(
+            transmute::<__m256, [f32; 8]>(_mm256_rsqrt_ps(x)),
+            a.map(|v| v.sqrt().recip()),
+        );
+        let rounded: [f32; 8] = transmute(_mm256_round_ps::<0>(x));
+        assert_eq!(rounded, a.map(f32::round_ties_even));
+        let dot: [f32; 8] = transmute(_mm256_dp_ps::<0xf1>(x, _mm256_set1_ps(1.0)));
+        assert_eq!(dot, [11.0, 0.0, 0.0, 0.0, 26.75, 0.0, 0.0, 0.0]);
+        let r: [i32; 8] = transmute(_mm256_cvtps_epi32(x));
+        let t: [i32; 8] = transmute(_mm256_cvttps_epi32(x));
+        assert_eq!(r, rounded.map(|v| v as i32));
+        assert_eq!(t, a.map(|v| v as i32));
+        let d: __m256d = transmute(black_box([1.5_f64, -3.75, 2.5, f64::INFINITY]));
+        let down: [f64; 4] = transmute(_mm256_round_pd::<1>(d));
+        assert_eq!(down, [1.0, -4.0, 2.0, f64::INFINITY]);
+        let r: [i32; 4] = transmute(_mm256_cvtpd_epi32(d));
+        let t: [i32; 4] = transmute(_mm256_cvttpd_epi32(d));
+        assert_eq!(r, [2, -4, 2, i32::MIN]);
+        assert_eq!(t, [1, -3, 2, i32::MIN]);
+    }
+}
+
 fn main() {
     // SAFETY: SSE2 is baseline on x86-64. Check additional features at runtime.
     unsafe {
         sse2();
+        conversions();
         if is_x86_feature_detected!("sse4.2") {
             // Exercise every aggregation, both element widths, signed and
             // unsigned ranges, all polarities and both result formats.
@@ -684,9 +788,11 @@ fn main() {
         }
         if is_x86_feature_detected!("sse4.1") {
             sse41();
+            round_dot();
         }
         if is_x86_feature_detected!("avx") {
             avx();
+            wide_float();
         }
         if is_x86_feature_detected!("avx2") {
             avx2();

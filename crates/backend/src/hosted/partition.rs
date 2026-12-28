@@ -65,7 +65,10 @@ impl Plan {
 }
 fn quick(leaves: &[leaf::Leaf], path: &Path) -> io::Result<Vec<Vec<u8>>> {
     if env::var("RUSTLE_MODE").as_deref() == Ok("daemon")
-        && env::var("RUSTLE_ENGINE").as_deref() == Ok("direct")
+        && matches!(
+            env::var("RUSTLE_ENGINE").as_deref(),
+            Ok("direct" | "cranelift")
+        )
         && let Ok(code) = rustle_transport::mixed::leaves(
             &leaves
                 .iter()

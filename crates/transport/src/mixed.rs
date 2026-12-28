@@ -62,7 +62,12 @@ fn trace(event: &Value) {
 }
 
 fn link() -> io::Result<()> {
-    let mut cc = Command::new("cc");
+    let compiler = if env::var("RUSTLE_ENGINE").as_deref() == Ok("cranelift") {
+        "gcc"
+    } else {
+        "cc"
+    };
+    let mut cc = Command::new(compiler);
     cc.args(env::args_os().skip(1))
         .env_remove("RUSTLE_MIXED_LINK");
     let args: Result<Vec<_>, _> = env::args_os().skip(1).map(|s| s.into_string()).collect();
@@ -83,8 +88,37 @@ fn link() -> io::Result<()> {
     let Ok((mut c, id)) = channel() else {
         return Err(cc.exec());
     };
-    let request = json!({"v":1,"op":"mixed","identity":id,"args":args,"cwd":cwd,
-        "env":(["PATH","LIBRARY_PATH","LD_LIBRARY_PATH","GCC_EXEC_PREFIX","COMPILER_PATH","LD_RUN_PATH","SOURCE_DATE_EPOCH"].map(|k|env::var(k).ok()))});
+    let tracked = [
+        "PATH",
+        "LIBRARY_PATH",
+        "LD_LIBRARY_PATH",
+        "GCC_EXEC_PREFIX",
+        "COMPILER_PATH",
+        "LD_RUN_PATH",
+        "SOURCE_DATE_EPOCH",
+    ];
+    let mut unsafe_env = [
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "LDEMULATION",
+        "GNUTARGET",
+        "COLLECT_GCC_OPTIONS",
+        "GCC_COMPARE_DEBUG",
+        "GCC_SPECS",
+        "LD_RUN_PATH",
+    ]
+    .iter()
+    .any(|k| env::var_os(k).is_some());
+    let values = tracked.map(|key| match env::var(key) {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(env::VarError::NotUnicode(_)) => {
+            unsafe_env = true;
+            None
+        }
+    });
+    let request = json!({"v":1,"op":"mixed","unsafe_env":unsafe_env,"compiler":compiler,"identity":id,"args":args,"cwd":cwd,
+        "env":values});
     let result = match c.exchange(request) {
         Ok(value) => value,
         Err(_) => {
@@ -112,6 +146,14 @@ fn link() -> io::Result<()> {
         .status()?
         .success()
     {
+        if compiler == "gcc" {
+            // Older versions of GNU ld may lack --dependency-file.
+            drop(c);
+            return Err(Command::new(compiler)
+                .args(env::args_os().skip(1))
+                .env_remove("RUSTLE_MIXED_LINK")
+                .exec());
+        }
         return Err(io::Error::other("cc failed"));
     }
     if let Ok(event) = c.exchange(

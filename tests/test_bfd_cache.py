@@ -1,0 +1,191 @@
+"""Conservative GNU ld.bfd dependency tracking and a real Quick-sized edit."""
+from io import BytesIO
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from rustle import mixed
+from rustle.daemon import _receive, _send
+
+
+@unittest.skipUnless(shutil.which("gcc") and shutil.which("ld.bfd"), "requires GNU binutils")
+class BfdCache(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.output = self.root / "app"
+        self.quick = self.root / "leaf.rustle_quick.rcgu.o"
+        self.main = self.root / "main.o"
+        self.lib = self.root / "rustlib/host/lib"
+        self.lib.mkdir(parents=True)
+        self.msg = dict(cwd=str(self.root), compiler="gcc", unsafe_env=False,
+                        env=[os.environ["PATH"]] + [None] * 6,
+                        args=["-m64", str(self.main), str(self.quick), "-L", str(self.lib),
+                              "-Wl,--as-needed", "-lgcc_s", "-lc", "-o", str(self.output),
+                              "-pie", "-nodefaultlibs", "-fuse-ld=bfd"])
+        self.server = mixed.Mixed(None)
+
+    def assemble(self, path, source):
+        subprocess.run(["as", "--64", "-o", path, "-"], input=source + '\n.section .note.GNU-stack,"",@progbits\n',
+                       text=True, capture_output=True, check=True, timeout=10)
+
+    def leaf(self, number):
+        self.assemble(self.quick, f""".text
+.global _Ranswer
+.type _Ranswer,@function
+_Ranswer: mov ${number}, %eax
+ret
+.size _Ranswer, .-_Ranswer
+""")
+
+    def link(self, deps="", **changes):
+        reader, writer = BytesIO(), BytesIO()
+        _send(reader, op="linked", deps=deps)
+        reader.seek(0)
+        self.server.link({**self.msg, **changes}, reader, writer)
+        writer.seek(0)
+        return _receive(writer)
+
+    def real_link(self):
+        deps = self.root / "inputs"
+        subprocess.run(["gcc", *self.msg["args"], "-Wl,--build-id=none",
+                        "-Xlinker", "--dependency-file", "-Xlinker", deps],
+                       cwd=self.root, capture_output=True, check=True, timeout=20)
+        return deps.read_text()
+
+    def record(self, main="jmp _Ranswer"):
+        self.assemble(self.main, ".text\n.global main\nmain: " + main)
+        self.leaf(42)
+        text = self.real_link()
+        self.assertTrue(self.link(text)["record"])
+        self.assertIn(self.output, self.server.images)
+        return text
+
+    def test_patch_and_search_shadow(self):
+        self.record()
+        old = self.root / "old"
+        os.link(self.output, old)
+        self.leaf(43)
+        event = self.link()
+        self.assertTrue(event["hit"])
+        self.assertEqual(event["changed"], 1)
+        for path, code in ((old, 42), (self.output, 43)):
+            self.assertEqual(subprocess.run([path], timeout=10).returncode, code)
+        # A new file earlier on the search path shadows a recorded libc.
+        (self.lib / "libc.so").touch()
+        self.assertFalse(self.link()["hit"])
+
+    def test_dangling_search_symlink_becomes_a_library(self):
+        script = self.root / "new-input"
+        (self.lib / "libc.so").symlink_to(script)
+        text = self.record("mov $-42,%edi; jmp abs@PLT")
+        self.assertEqual(subprocess.run([self.output], timeout=10).returncode, 42)
+        self.assertTrue(self.link()["hit"])
+        before = mixed.stamp(self.lib)
+        deps = mixed.bfd_dependencies(text, self.msg["args"], self.output)
+        libc = next(p for p in deps if p.name == "libc.so")
+        override = self.root / "override.o"
+        self.assemble(override, ".text\n.global abs\nabs: mov $43,%eax; ret")
+        script.write_text(f'INPUT("{override}" "{libc}")')
+        self.assertEqual(mixed.stamp(self.lib), before)
+        self.assertFalse(self.link()["hit"])
+        self.real_link()
+        self.assertEqual(subprocess.run([self.output], timeout=10).returncode, 43)
+
+    def test_native_object_and_flags_invalidate(self):
+        self.record()
+        self.assertTrue(self.link()["hit"])
+        for flag in ("-Wl,--strip-debug", "-Wl,--gc-sections", "-Wl,-Bstatic"):
+            self.assertFalse(self.link(args=[*self.msg["args"], flag])["hit"])
+        self.assertFalse(self.link(args=[*self.msg["args"], "-Wl,-rpath,."])["record"])
+        self.assemble(self.main, ".text\n.global main\nmain: mov $44,%eax; ret")
+        self.assertFalse(self.link()["hit"])
+        self.real_link()
+        self.assertEqual(subprocess.run([self.output], timeout=10).returncode, 44)
+
+    def test_local_rlib_native_member_changes(self):
+        archive = self.root / "helper.rlib"
+        member = self.root / "helper.rcgu.o"
+        self.msg["args"].insert(3, str(archive))
+
+        def replace(value):
+            self.assemble(member, f".text\n.global helper\nhelper: mov ${value},%eax; ret")
+            subprocess.run(["ar", "rcs", archive, member], check=True, timeout=10, capture_output=True)
+
+        replace(42)
+        self.record("jmp helper")
+        self.assertTrue(self.link()["hit"])
+        self.assertEqual(subprocess.run([self.output], timeout=10).returncode, 42)
+        before = archive.stat()
+        replace(43)
+        os.utime(archive, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(archive.stat().st_size, before.st_size)
+        self.assertFalse(self.link()["hit"])
+        self.real_link()
+        self.assertEqual(subprocess.run([self.output], timeout=10).returncode, 43)
+
+    def test_first_edit_uses_private_clone_when_available(self):
+        # Emulate ioctl semantics on filesystems without native CoW.
+        def clone(dst, src):
+            dst.write(os.pread(src.fileno(), os.fstat(src.fileno()).st_size, 0))
+            dst.flush()
+            dst.seek(0)
+            return True
+
+        with patch.object(mixed.fcntl, "FICLONE", 1, create=True), \
+                patch.object(mixed, "_reflink", clone), patch("rustle.daemon._reflink", clone):
+            self.record()
+            size = self.output.stat().st_size
+            self.output.write_bytes(b"replaced externally")
+            self.output.unlink()
+            self.leaf(43)
+            event = self.link()
+            self.assertTrue(event["hit"])
+            self.assertEqual(event["cloned_bytes"], size)
+            self.assertEqual(event["copied_bytes"], 0)
+            self.assertEqual(subprocess.run([self.output], timeout=10).returncode, 43)
+
+    def test_recheck_cached_discovery_and_runtime_paths(self):
+        cache = {}
+        runtime = self.root / "runtime"
+        self.msg["env"][2] = str(runtime)
+        with patch.object(mixed, "discover_bfd", wraps=mixed.discover_bfd) as discover:
+            original = mixed.bfd_tools(self.msg, cache)
+            self.assertEqual(original, mixed.bfd_tools(self.msg, cache))
+            runtime.mkdir()
+            self.assertNotEqual(original, mixed.bfd_tools(self.msg, cache))
+            self.assertEqual(discover.call_count, 1)
+            # Simulate a previously absent system search directory appearing.
+            cache[runtime] = None
+            mixed.bfd_tools(self.msg, cache)
+            self.assertEqual(discover.call_count, 2)
+
+    def test_reject_partial_dependency_rules(self):
+        text = self.record()
+        deps = mixed.bfd_dependencies(text, self.msg["args"], self.output)
+        self.assertTrue({"crti.o", "libc.so", "libc.so.6"} <= {p.name for p in deps})
+        self.assertNotIn(self.quick, deps)
+        for bad in (text.partition("\n\n")[0], text.replace(str(self.quick), "relative.o"),
+                    text.replace(str(self.output), "wrong"), text[:-4]):
+            with self.assertRaises(ValueError):
+                mixed.bfd_dependencies(bad, self.msg["args"], self.output)
+
+    def test_reject_ambiguous_driver_environment(self):
+        env = self.msg["env"]
+        for index in (1, 3, 4, 5):
+            override = env.copy()
+            override[index] = str(self.root)
+            self.assertFalse(self.link(env=override)["record"])
+        self.assertFalse(self.link(unsafe_env=True)["record"])
+        self.assertFalse(self.link(env=[".:" + env[0], *env[1:]])["record"])
+        self.assertFalse(self.link(compiler="cc")["record"])
+        for tool in ("gcc", "ld.bfd"):
+            replacement = self.root / tool
+            replacement.touch(mode=0o755)
+            self.assertFalse(self.link(env=[str(self.root) + ":" + env[0], *env[1:]])["record"])
+            replacement.unlink()
