@@ -86,9 +86,21 @@ manifest = root/"Cargo.toml"
 manifest.write_text(manifest.read_text().replace("[dependencies]", "[dependencies]\n" + paths, 1))
 PY
 python3 "$tools/host-asm.py" compiler-src/compiler
-python3 "$tools/check-intrinsics.py" compiler-src/compiler/rustc_codegen_cranelift
+python3 "$tools/stage-clif.py" compiler-src/compiler/rustc_codegen_cranelift
 cp "$tools/host.lock" compiler-src/Cargo.lock
 jobs=${JOBS:-3}
+# Resolve internal driver function calls at link time. Keep data symbols
+# interposable and never apply this option to application crates or plugins.
+cat > link-driver <<'SH'
+#!/usr/bin/env bash
+set -eu
+if [[ ${2:-} == --crate-name && ${3:-} == rustc_driver ]]; then
+    exec "$@" -Clink-arg=-Wl,-Bsymbolic-functions
+fi
+exec "$@"
+SH
+chmod +x link-driver
+RUSTC_WORKSPACE_WRAPPER="$work/link-driver" \
 CG_CLIF_FORCE_GNU_AS=1 RUSTC_BOOTSTRAP=rustc_macros RUSTFLAGS='-Awarnings -Zunstable-options' \
     cargo "+$stage0" build --manifest-path compiler-src/Cargo.toml --locked -j "$jobs" \
     -p rustc-main -p rustc_codegen_cranelift --features rustc_codegen_cranelift/unwinding,rustc_codegen_cranelift/inline_asm_sym
@@ -138,7 +150,7 @@ for exe in "$root/bin"/{cargo,rustc,rustdoc} "$lib"/codegen-backends/*.so; do
 done
 "$root/bin/rustc" -vV | tee "$lib/codegen-backends/librustc_codegen_cranelift-$CFG_RELEASE.so.rustc-version"
 "$root/bin/rustdoc" -vV
-python3 "$tools/check-intrinsics.py" --verify "$root/bin/rustc" \
+python3 "$tools/verify-clif.py" "$root/bin/rustc" \
     "$lib/codegen-backends/librustc_codegen_cranelift-$CFG_RELEASE.so"
 cat > probe.rs <<'RS'
 extern "C" fn answer() -> usize { 42 }

@@ -10,7 +10,7 @@ different backend handles code generation.
 ## Build and activate
 
 Start in the repository root, in Bash, with rustup on PATH. Install GCC,
-GNU binutils (including as and ld.bfd), Python 3.12+, curl, GNU tar and xz. Allow
+GNU binutils (including as, objcopy and ld.bfd), Python 3.12+, curl, GNU tar and xz. Allow
 several GiB of free disk space for the temporary compiler build and Cargo
 caches. The first command installs the bootstrap compiler.
 
@@ -53,10 +53,23 @@ The host uses the GNU assembler for both inline and global assembly.
 Cranelift normally starts an LLVM-backed rustc for this step. With GNU as,
 assembly and Rust code are emitted into separate object files.
 [The assembly adjustment](../tools/host-asm.py) keeps private symbols used by
-assembly visible to the linker across those files. It leaves ordinary
-dead-code elimination enabled. [The intrinsic check](../tools/check-intrinsics.py)
+assembly visible to the linker across those files. For local copies, the
+[ELF emitter](../tools/asm-linkage.rs) creates a hidden alias specific to
+that codegen unit and redirects the corresponding assembler reference with
+GNU objcopy. Dead-code elimination stays enabled. Run
+`python3 tools/test-asm-symbols.py` to exercise private and cross-crate
+references from inline, naked and global assembly at both optimization levels.
+
+Both build paths [stage the same changes](../tools/stage-clif.py). The
+backend uses rustc's feature implication rules for x86-64 Linux and maps
+supported features to Cranelift ISA flags. It also sets the SysV AMD64
+vector argument count for direct and indirect C variadic calls, including
+calls with floating-point arguments. Variadic Rust definitions can consume
+promoted scalar arguments via `VaList` and forward the list to libc. [Backend checks](../tools/verify-clif.py)
+exercise feature flags, C calls and scalar references for x86 SIMD.
+[The intrinsic check](../tools/check-intrinsics.py)
 turns known missing-intrinsic fallbacks into compiler errors, so those sites
-cannot silently produce a runtime trap. Both changes affect only the
+cannot silently produce a runtime trap. These changes affect only the
 temporary compiler sources. Cargo's lockfile can still list optional LLVM
 dependencies that were never built.
 

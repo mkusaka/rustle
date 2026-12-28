@@ -25,7 +25,7 @@ tmp=$(mktemp -d "$(dirname "$output")/.clif.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 # An isolated copy prevents Cargo from finding the compiler's parent workspace.
 cp -R "$src" "$tmp/clif"
-python3 "$repo/tools/check-intrinsics.py" "$tmp/clif"
+python3 "$repo/tools/stage-clif.py" "$tmp/clif"
 cd "$tmp/clif"
 unset CARGO_ENCODED_RUSTFLAGS RUSTFLAGS RUSTC_WORKSPACE_WRAPPER
 export RUSTC="$root/bin/rustc" RUSTC_WRAPPER="$repo/tools/clif-rustc"
@@ -48,7 +48,7 @@ fn main() {
 RUST
 RUSTLE_BUILD_CLIF="$plugin" "$RUSTC_WRAPPER" "$RUSTC" "$tmp/asm.rs" -o "$tmp/asm"
 "$tmp/asm"
-python3 "$repo/tools/check-intrinsics.py" --verify "$RUSTC" "$plugin"
+python3 "$repo/tools/verify-clif.py" "$RUSTC" "$plugin"
 "$RUSTC" -vV > "$tmp/version"
 mv "$tmp/version" "$output.rustc-version"
 mv "$plugin" "$output"
