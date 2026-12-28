@@ -57,6 +57,34 @@ an instruction path that the host CPU lacks.
 The [SIMD streaming check](simd.md#streaming-utf-8-validation) additionally
 requires AVX2 and SSE4.2. All four suites require explicit selection.
 
+### Profile packed-pair execution
+
+On x86-64 Linux, use the same pinned `memchr` archive to compare a long
+test workload without waiting for the full suite. Supply a matching host
+and portable product. No toolchain registration is required.
+
+```sh
+python3 tools/bench-packedpair.py --host target/host --portable target/portable --samples 4
+```
+
+Add `--fetch` for an empty Cargo cache. The tool creates a temporary binary
+crate using the original generator and `arch::all::packedpair::Finder`.
+It takes the first 120,000 cases from each of five seeds. This favors short
+needles. Each run includes data generation, allocation, finder construction
+and search. It checks each applicable match against the generated answer,
+then compares counts, total haystack bytes, summed match positions and AVX2
+detection with stock LLVM. Runtime dispatch also works without AVX2.
+
+The two offline Cargo builds use separate targets and the test profile.
+The runner checks optimization level 3, debug assertions and overflow
+checks. It disables debug info and incremental compilation for both builds
+and omits QuickCheck and libtest. The loader audit covers the Rustle build.
+Timing covers executable launches only. JSON reports individual runs and
+medians for wall time and child CPU time (user plus system). Choose an even
+number of samples per compiler to balance execution order. Use the samples
+to assess variation under load. For correctness coverage, run the full
+`--package memchr` comparison above.
+
 ## Which compiler runs?
 
 - **Default or `RUSTLE_ENGINE=auto`** selects hosted compatibility for ordinary binaries, libraries and libtest. For a program with an explicit leading `#![no_main]` attribute, Rustle attempts the bare entry convention. The launcher checks the crate root before compilation because bare code requires abort semantics across its dependency graph. For workspaces or custom binary targets, it consults Cargo metadata. This is a heuristic. Generated attributes, conditional startup, mixed workspaces or unusual target selection can require an explicit engine.

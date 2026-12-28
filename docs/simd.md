@@ -93,7 +93,13 @@ It builds and runs standalone programs for the following cases.
   save/restore. RTM may abort every attempt even when CPUID reports support.
   The test validates a commit or explicit abort when one occurs.
 - [Generic SIMD](../tools/test-simd-generic.rs) checks non-power-of-two
-  lane counts, masks wider than an integer, funnel shifts and lane products.
+  lane counts, masks wider than an integer, packed integer bitwise operations,
+  byte splats, comparisons, funnel shifts and lane products. The default
+  Cranelift run checks every case against scalar expectations. The pinned
+  LLVM compiler can fail to compile or return an incorrect selection for
+  the 17-, 65- and 137-lane mask cases. For a comparison with stock rustc,
+  pass `--cfg rustle_stock_simd_subset` to both compilers to omit only
+  those three cases. The subset retains the 3- and 10-lane masks.
 - [Extended lane tests](../tools/test-simd-extended.rs) check the
   absolute value of every binary16 bit pattern, binary128 arithmetic,
   and signed and unsigned 128-bit integer division and remainder.

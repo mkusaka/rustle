@@ -9,7 +9,7 @@ for script in (
     "varargs", "va-list", "target-features", "atomics", "volatile",
     "integer-intrinsics", "black-box", "tail-calls", "sysv-stack", "const-pool",
     "codegen-options", "mcount", "stack-protector", "stack-sizes", "patchable-entry",
-    "function-sections", "pair-transmute", "vectorcall",
+    "function-sections", "pair-transmute", "vectorcall", "simd-views",
 ):
     subprocess.run([sys.executable, Path(__file__).with_name(script + ".py"), *sys.argv[1:]],
                    check=True)

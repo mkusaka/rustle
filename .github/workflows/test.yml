@@ -144,8 +144,14 @@ jobs:
         if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/ci/reseed' || github.ref == 'refs/heads/ci/reseed-std' || github.ref == 'refs/heads/ci/optimized'
         run: |
           python3 tools/bench-hosted-edits.py --portable target/portable --fetch -n 10
-          python3 tools/bench-resident-edits.py --fetch -n 10
+          python3 tools/bench-resident-edits.py --fetch -n 30
           if [[ "$GITHUB_REF" == refs/heads/ci/optimized ]]; then
             python3 tools/bench-resident-edits.py --fetch --timings -n 10
             python3 tools/bench-resident-edits.py --fetch --no-sync -n 10
           fi
+      - name: Compare additional crates and measure packed-pair execution
+        if: github.ref == 'refs/heads/ci/optimized'
+        run: |
+          python3 tools/verify-cranelift.py --portable target/portable --fetch --compare \
+            --package clru --package aho-corasick --package memchr
+          python3 tools/bench-packedpair.py --fetch

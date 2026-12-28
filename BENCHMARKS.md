@@ -27,6 +27,23 @@ The separate development run disabled file fsync and kept atomic rename.
 Repeat with `python3 tools/bench-resident-edits.py --fetch -n 10`,
 adding `--timings` or `--no-sync` for the additional runs.
 
+### Repeat on another runner
+
+[Second optimized CI run](https://github.com/mkusaka/rustle/actions/runs/52399421976/job/162083804353),
+same application settings with file fsync enabled. This revision includes
+additional SIMD fixes. All 20 measured resident edits used delta links.
+
+| Workload | LLVM median / p95 (ms) | Rustle resident median / p95 (ms) | Median reduction |
+|---|---:|---:|---:|
+| std-32 | 46.91 / 47.93 | 37.81 / 39.02 | 19.4% |
+| shlex 2.0.1 | 78.31 / 79.67 | 72.71 / 77.43 | 7.2% |
+
+With ten samples per mode, the nearest-rank p95 is the maximum.
+The [raw data](benchmarks/portable-watch-batched-repeat.json) also show
+higher medians than LLVM when starting a new Rustle command on every
+edit, even with the backend daemon running. The shlex instrumented repeat
+spent 13.38 ms in the stock partition query and 7.58 ms in the backend link.
+
 ## Earlier portable Cranelift builds
 
 [Optimized CI run](https://github.com/mkusaka/rustle/actions/runs/52385807953)

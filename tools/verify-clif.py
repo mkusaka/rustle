@@ -72,7 +72,7 @@ with tempfile.TemporaryDirectory() as directory:
                 subprocess.run([binary], env=env, check=True, timeout=30)
 
 for script in ("ffi-varargs/test.py", "test-emit-obj.py", "test-cpu-cfg.py", "test-movrs.py",
-               "test-volatile.py", "test-intrinsic-fallback.py", "test-codegen-options.py",
-               "mcount-test.py", "test-stack-sizes.py", "stack-protector-test.py",
+               "test-simd-views.py", "test-volatile.py", "test-intrinsic-fallback.py",
+               "test-codegen-options.py", "mcount-test.py", "test-stack-sizes.py", "stack-protector-test.py",
                "patchable-entry-test.py", "function-sections-test.py", "test-backend-requests.py"):
     subprocess.run([sys.executable, tools / script, compiler, backend], env=env, check=True)

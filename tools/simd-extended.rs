@@ -1,3 +1,92 @@
+// Intrinsics in stdarch use a mix of 8-, 32-, and 64-bit integer lanes
+// for packed byte operations. Never read padding from odd lane counts.
+sym::simd_and | sym::simd_or | sym::simd_xor
+    if rustle_x64(fx) && ret.try_to_ptr().is_some() && ret.layout().ty.is_simd() && {
+        let (n, elem) = ret.layout().ty.simd_size_and_type(fx.tcx);
+        let bytes = match elem.kind() {
+            ty::Int(i) => i.bit_width(),
+            ty::Uint(i) => i.bit_width(),
+            _ => None,
+        }.map(|bits| n * (bits / 8));
+        matches!(bytes, Some(16 | 32 | 64))
+    } =>
+{
+    intrinsic_args!(fx, args => (x, y); intrinsic);
+    let a = x.force_stack(fx).0;
+    let b = y.force_stack(fx).0;
+    // Read all chunks before storing to a potentially overlapping return place.
+    let chunks: Vec<_> = (0..ret.layout().size.bytes()).step_by(16).map(|offset| {
+        let offset = offset.cast_signed();
+        let x = a.offset_i64(fx, offset).load(fx, types::I8X16, MemFlagsData::new());
+        let y = b.offset_i64(fx, offset).load(fx, types::I8X16, MemFlagsData::new());
+        let value = match intrinsic {
+            sym::simd_and => fx.bcx.ins().band(x, y),
+            sym::simd_or => fx.bcx.ins().bor(x, y),
+            _ => fx.bcx.ins().bxor(x, y),
+        };
+        (offset, value)
+    }).collect();
+    for (offset, value) in chunks {
+        ret.to_ptr().offset_i64(fx, offset).store(fx, value, MemFlagsData::new());
+    }
+}
+
+sym::simd_splat if rustle_x64(fx) && ret.try_to_ptr().is_some() && ret.layout().ty.is_simd() && {
+    let (n, elem) = ret.layout().ty.simd_size_and_type(fx.tcx);
+    matches!(n, 16 | 32 | 64) && (elem == fx.tcx.types.i8 || elem == fx.tcx.types.u8)
+        && generic_args.type_at(1) == elem
+} => {
+    intrinsic_args!(fx, args => (value); intrinsic);
+    let lane = value.load_scalar(fx);
+    let chunk = fx.bcx.ins().splat(types::I8X16, lane);
+    for offset in (0..ret.layout().size.bytes()).step_by(16) {
+        ret.to_ptr().offset_i64(fx, offset.cast_signed()).store(fx, chunk, MemFlagsData::new());
+    }
+}
+
+// stdarch's byte movemask first compares signed bytes with zero, then
+// extracts the sign bits. Keep whole XMM chunks for both that operation
+// and byte equality. Leave padded layouts and array masks to the generic path.
+sym::simd_eq | sym::simd_lt | sym::simd_bitmask
+    if rustle_x64(fx) && generic_args.type_at(0).is_simd() && {
+        let (n, elem) = generic_args.type_at(0).simd_size_and_type(fx.tcx);
+        let result = ret.layout().ty;
+        matches!(n, 16 | 32 | 64)
+            && (elem == fx.tcx.types.i8 || (elem == fx.tcx.types.u8 && intrinsic != sym::simd_lt))
+            && if intrinsic == sym::simd_bitmask {
+                matches!(result.kind(), ty::Uint(i) if i.bit_width() == Some(n))
+            } else {
+                result.is_simd() && result.simd_size_and_type(fx.tcx) == (n, fx.tcx.types.i8)
+            }
+    } =>
+{
+    let (a, b) = if intrinsic == sym::simd_bitmask {
+        intrinsic_args!(fx, args => (a); intrinsic);
+        (a, None)
+    } else {
+        intrinsic_args!(fx, args => (a, b); intrinsic);
+        (a, Some(b.force_stack(fx).0))
+    };
+    let bytes = a.layout().size.bytes();
+    let a = a.force_stack(fx).0;
+    let output = CPlace::new_stack_slot(fx, ret.layout());
+    for offset in (0..bytes).step_by(16) {
+        let offset = offset.cast_signed();
+        let x = a.offset_i64(fx, offset).load(fx, types::I8X16, MemFlagsData::new());
+        let (value, dest) = if let Some(b) = b {
+            let y = b.offset_i64(fx, offset).load(fx, types::I8X16, MemFlagsData::new());
+            let cc = if intrinsic == sym::simd_eq { IntCC::Equal } else { IntCC::SignedLessThan };
+            (fx.bcx.ins().icmp(cc, x, y), offset)
+        } else {
+            // On little-endian x86 the first lane is bit zero of the low word.
+            (fx.bcx.ins().vhigh_bits(types::I16, x), offset / 8)
+        };
+        output.to_ptr().offset_i64(fx, dest).store(fx, value, MemFlagsData::new());
+    }
+    let value = output.to_cvalue(fx);
+    ret.write_cvalue(fx, value);
+}
+
 // Widening a signaling half-precision NaN quiets it. An absolute value
 // must change only the sign bit, including for signaling NaNs.
 sym::simd_fabs if generic_args.type_at(0).is_simd()
