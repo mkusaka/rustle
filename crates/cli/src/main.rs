@@ -1,5 +1,6 @@
 //! Cargo external command and rustc wrapper. Keep the common build to one
 //! Cargo invocation, with a cold compiler compatibility check per installation.
+mod cranelift;
 mod ohm;
 mod resident;
 mod watch;
@@ -171,6 +172,9 @@ fn bare_target(flags: &[String], data: &serde_json::Value) -> Result<bool> {
 }
 
 fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
+    if var("RUSTLE_ENGINE") == "cranelift" {
+        return cranelift::wrapper(compiler, flags);
+    }
     let mut cmd = Command::new(compiler);
     cmd.args(flags);
     let query = flags.iter().any(|f| {
@@ -424,7 +428,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
             .is_some_and(|path| Path::new(&path) != root.join("bin/rustle-driver"))
         || !matches!(
             var("RUSTLE_ENGINE").as_str(),
-            "" | "auto" | "hosted" | "rattle" | "direct" | "o3"
+            "" | "auto" | "hosted" | "cranelift" | "rattle" | "direct" | "o3"
         )
     {
         return Err(fallback().into());
@@ -455,13 +459,22 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     let testing = command[0] == "test";
     let bridge = var("RUSTLE_OHM_MIR") == "1";
     let requested = var("RUSTLE_ENGINE");
+    let clif = requested == "cranelift";
+    if clif && (watching || var("RUSTLE_MODE") == "daemon") {
+        return Err("cranelift only supports oneshot builds".into());
+    }
+    if clif && option(flags, "--config")?.is_some() {
+        return Err("cranelift does not support inline --config overrides".into());
+    }
     let is_bare = || match &workspace {
         Some(data) => bare_target(flags, data),
         None => bare_project(flags),
     };
     let mode_hosted = match requested.as_str() {
-        "hosted" if bridge => return Err("hosted builds require a native rustc plugin".into()),
-        "hosted" => "1",
+        "hosted" | "cranelift" if bridge => {
+            return Err("hosted builds require a native rustc plugin".into());
+        }
+        "hosted" | "cranelift" => "1",
         "" | "auto" if !bridge && (testing || !is_bare()?) => "auto",
         _ => "0",
     };
@@ -488,7 +501,9 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
                 || a.strip_prefix('-')
                     .is_some_and(|short| short.trim_start_matches(['q', 'v']).starts_with('r'))
         });
-    let engine = if hosted {
+    let engine = if clif {
+        "cranelift".to_owned()
+    } else if hosted {
         "rattle".to_owned()
     } else if release {
         "o3".to_owned()
@@ -580,7 +595,9 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         .unwrap_or_else(|| root.join("bin/rustle-driver"))
         .canonicalize()?;
     let direct = matches!(engine.as_str(), "direct" | "o3");
-    let engines: &[(&str, &str)] = if hosted {
+    let engines: &[(&str, &str)] = if clif {
+        &[("RUSTLE_MIR_ADAPTER", "rustle-mir-adapter")]
+    } else if hosted {
         &[
             ("RUSTLE_MIR_ADAPTER", "rustle-mir-adapter"),
             ("RUSTLE_RATTLE", "rattle"),
@@ -600,12 +617,8 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         .collect::<io::Result<Vec<_>>>()?;
     libraries.sort();
     for path in libraries {
-        if path
-            .file_name()
-            .unwrap()
-            .as_encoded_bytes()
-            .starts_with(b"librustc_driver-")
-        {
+        let name = path.file_name().unwrap().as_encoded_bytes();
+        if name == b"librustc_driver.so" || name.starts_with(b"librustc_driver-") {
             identify(&path, &mut key)?;
         }
     }
@@ -624,9 +637,15 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     )?;
     identify(&driver, &mut key)?;
     let mut cmd = Command::new(&cargo);
+    let clif_abort = if clif {
+        cranelift::configure(&mut cmd, root, &sysroot, &backend, &mut key)?
+    } else {
+        cmd.env("RUSTDOC", sysroot.join("bin/rustdoc"));
+        false
+    };
     for &(variable, default) in engines {
         let name = env::var(variable).unwrap_or_else(|_| default.to_owned());
-        if hosted {
+        if hosted && !clif {
             name.hash(&mut key);
             if executable(&name).is_err() {
                 cmd.env_remove(variable);
@@ -643,7 +662,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         identify(&binary, &mut key)?;
         cmd.env(variable, binary);
     }
-    if hosted {
+    if hosted && !clif {
         eprintln!(
             "rustle: hosted compatibility uses LLVM for the Rust runtime and unsupported code"
         );
@@ -710,7 +729,6 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         cmd.env("RUSTUP_TOOLCHAIN", name);
     }
     cmd.env("RUSTC", &compiler)
-        .env("RUSTDOC", sysroot.join("bin/rustdoc"))
         .env("LD_LIBRARY_PATH", &libs)
         .env_remove("RUSTLE_RESIDENT_ENDPOINT")
         .env("RUSTLE_DRIVER", driver)
@@ -761,6 +779,9 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     }
     if target.is_none() {
         cmd.args(["--target", TARGET]);
+    }
+    if testing && clif_abort {
+        cmd.arg("-Zpanic-abort-tests");
     }
     if testing && !hosted {
         // Cargo normally overrides panic=abort for test targets. Keep harness

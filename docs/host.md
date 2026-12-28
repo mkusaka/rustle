@@ -1,0 +1,63 @@
+# Using a Rust compiler without a runtime LLVM dependency
+
+The Linux x86-64 GNU host build supplies its own rustc, compiler driver,
+rustdoc and Cranelift. They share one compiler build. The compiler defaults
+to Cranelift and rejects `-Zcodegen-backend=llvm`. The Rustle plugin must be
+built against this same driver, even when the upstream commit is identical.
+The standard rustup nightly's compiler driver loads libLLVM even if a
+different backend handles code generation.
+
+## Build and activate
+
+Start in the repository root, in Bash, with rustup on PATH. Install GCC,
+GNU binutils (including ld.bfd), Python 3, curl, GNU tar and xz. Allow
+several GiB of free disk space for the temporary compiler build and Cargo
+caches. The first command installs the bootstrap compiler.
+
+```bash
+rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src
+tools/bootstrap.sh
+tools/bootstrap-host.sh
+tools/build-portable.sh
+source tools/activate-portable.sh
+rustc -vV
+rustdoc -vV
+cargo rustle test --manifest-path examples/hosted/Cargo.toml
+```
+
+Skip `tools/bootstrap.sh` if the matching Rattle adapter is already installed
+in `target/tools`. Activation changes the current shell. Use plain `cargo` in
+that shell. A rustup `+toolchain` selector would bypass the intended toolchain.
+Use a fresh shell to return to rustup.
+
+The default output directories are `target/host` and `target/portable`.
+The builders require fresh destinations. For custom directories, pass the
+host directory to `bootstrap-host.sh` and both directories in the same order
+to `build-portable.sh` and `activate-portable.sh`. Set `JOBS` to adjust
+parallelism. For a local source archive, set `RUSTLE_HOST_ARCHIVE` to the
+matching `rustc-nightly-src.tar.xz`. The bootstrap checks its SHA-256 and
+commit even when it is supplied locally.
+
+## Scope of the checks
+
+[The host builder](../tools/bootstrap-host.sh) uses the 2026-11-13
+nightly's compiler sources and the matching source distribution for rustdoc
+and compiler documentation examples. It builds rustc-main and
+rustc_codegen_cranelift together, without enabling rustc_codegen_llvm. It
+checks dynamic dependencies with ldd, runs a panic recovery probe, and checks
+that selecting the LLVM backend fails. The two Cargo workspaces use
+[the compiler lockfile](../tools/host.lock) and
+[the rustdoc lockfile](../tools/host-rustdoc.lock).
+
+[The portable builder](../tools/build-portable.sh) uses the resulting host
+to build the Rustle plugin, CLI and [target standard library](sysroot.md).
+Cranelift's unwinding support is experimental. Target-specific SIMD and
+intrinsics still have gaps. LLVM instrumentation, sanitizers and explicit
+LTO are unsupported. An application can also invoke external tools such as
+Clang from a build script. The runtime dependency checks apply to the
+inspected binaries, not to arbitrary subprocesses.
+
+The initial nightly, its prebuilt host standard library and Cargo remain
+bootstrap inputs. The nightly uses LLVM to produce the new compiler and
+rustdoc. A host that can subsequently run without libLLVM does not imply
+an LLVM-free bootstrap or a proof of code generation correctness.

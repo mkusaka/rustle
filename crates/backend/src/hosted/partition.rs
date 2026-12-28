@@ -24,7 +24,7 @@ use std::{
 type Partition = for<'tcx> fn(TyCtxt<'tcx>, ()) -> MonoItemPartitions<'tcx>;
 static STOCK: OnceLock<Partition> = OnceLock::new();
 // rustc's provider is a function pointer. Key owned output by live session;
-// the backend consumes it once before starting LLVM's async work.
+// the backend consumes it once before starting the second backend.
 static PLANS: Mutex<BTreeMap<usize, Plan>> = Mutex::new(BTreeMap::new());
 fn key(sess: &Session) -> usize {
     std::ptr::from_ref(sess).addr()
@@ -36,7 +36,7 @@ pub fn install(p: &mut Providers) {
 #[derive(Default)]
 pub struct Plan {
     pub count: usize,
-    pub llvm: usize,
+    pub remaining: usize,
     asm: Vec<u8>,
 }
 pub fn take(tcx: TyCtxt<'_>) -> Plan {
@@ -135,7 +135,7 @@ fn partition(tcx: TyCtxt<'_>, (): ()) -> MonoItemPartitions<'_> {
     let mut parts = STOCK.get().unwrap()(tcx, ());
     let s = tcx.sess;
     let mut plan = Plan {
-        llvm: parts.codegen_units.iter().map(|u| u.items().len()).sum(),
+        remaining: parts.codegen_units.iter().map(|u| u.items().len()).sum(),
         ..Plan::default()
     };
     let adapter = env::var_os("RUSTLE_MIR_ADAPTER");
@@ -203,7 +203,7 @@ fn partition(tcx: TyCtxt<'_>, (): ()) -> MonoItemPartitions<'_> {
                 writeln!(plan.asm, ".size {n},.-{n}").unwrap();
             }
             plan.count = selected.len();
-            plan.llvm -= plan.count;
+            plan.remaining -= plan.count;
             if plan.count != 0 {
                 writeln!(plan.asm, ".section .note.GNU-stack,\"\",@progbits").unwrap();
                 parts.codegen_units =

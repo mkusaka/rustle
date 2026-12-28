@@ -1,0 +1,63 @@
+# Cargo builds with Rustle and Cranelift
+
+Use `RUSTLE_ENGINE=cranelift` for ordinary Cargo projects on
+`x86_64-unknown-linux-gnu`. The engine is opt-in. For a compiler that can
+run without libLLVM, follow the [host build](host.md) and activate it in
+your shell. Then use plain `cargo rustle run` and `cargo rustle test`.
+
+## Try it with the pinned rustup compiler
+
+Start in the Rustle repository after [setup](../README.md). This route
+uses the distribution compiler and its prebuilt standard library. The
+compiler can load libLLVM and those libraries contain LLVM-generated code.
+See [rebuilding the standard library](sysroot.md) to replace them.
+
+```bash
+rustup component add --toolchain nightly-2026-11-13 rustc-codegen-cranelift-preview
+cargo +nightly-2026-11-13 build --locked --release --manifest-path crates/cli/Cargo.toml
+cargo +nightly-2026-11-13 build --locked --release --no-default-features --manifest-path crates/backend/Cargo.toml
+export PATH="$PWD/bin:$PWD/target/tools:$PATH"
+export RUSTLE_BACKEND="$PWD/crates/backend/target/release/librustc_codegen_rustle.so"
+export RUSTLE_ENGINE=cranelift RUSTLE_TRACE=1
+unset RUSTLE_MODE RUSTLE_OHM_MIR RUSTLE_SYSROOT RUSTLE_CLIF_BACKEND
+printf 'Hello' | cargo +nightly-2026-11-13 rustle run --manifest-path examples/hosted/Cargo.toml -- 32
+cargo +nightly-2026-11-13 rustle test --manifest-path examples/hosted/Cargo.toml
+```
+
+The first program prints `hELLO`. Keep the environment and change to a
+project directory to run these commands without `--manifest-path`.
+
+## What Cargo runs
+
+* The Rustle plugin handles target code, including dependencies and test
+  harnesses. It routes eligible functions to Rattle and uses Cranelift for
+  remaining code. Trace records show `backend`, `rattle_functions`,
+  `cranelift_items`, `llvm` and `llvm_items`. The latter two should be
+  `false` and `0` for this engine.
+* Host build scripts, procedural macros and doctests use Cranelift directly.
+  Look for `rustle-clif: host` and `rustle-clif: rustdoc` on a fresh build.
+  The rustdoc wrapper requires Python 3. Cargo can reuse cached artifacts
+  without producing compiler traces.
+* The wrappers select GCC with GNU ld.bfd. Build scripts can invoke native
+  tools independently. Trace records describe Rust compilation only.
+* The engine has its own Cargo artifact cache. A missing or incompatible
+  backend stops the build. There is no automatic fallback to LLVM.
+
+## Compatibility
+
+The distribution backend uses `panic=abort`. Cargo tests use process
+isolation for expected panics. A panic in a procedural macro can terminate
+the compiler. Use the [unwinding build](sysroot.md#experimental-unwinding)
+for `catch_unwind` and cleanup during panic.
+
+| Feature | Behavior |
+| --- | --- |
+| One-shot builds, run, libtest, doctests | Supported |
+| Inline assembly and SIMD | The [CLI tests](../tests/test_cranelift_cli.py) exercise x86 register assembly, portable SIMD, SSE2 and AVX2 when detected. Other intrinsics may be missing. |
+| Explicit thin or fat LTO, linker plugin LTO | Rejected |
+| LLVM coverage, profile generation or use, XRay, sanitizers | Rejected to avoid silently omitting instrumentation |
+| Other compiler backends, custom linker selection or direct `--sysroot` flags | Rejected. Use `RUSTLE_SYSROOT` for a matching Rustle sysroot. |
+| Watch, daemon, Ohm MIR bridge, inline Cargo `--config` | Unsupported |
+
+This mode provides no proof of Rust compilation correctness. Test each
+project's required features before adopting it.

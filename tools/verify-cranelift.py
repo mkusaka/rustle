@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Audit clean Cargo executions on glibc Linux. No compiler logs or local paths are exported."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import subprocess
+import tarfile
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+BENCH = runpy.run_path(str(ROOT / "tools/bench-crate.py"))
+NIGHTLY = BENCH["TOOLCHAIN"]
+
+
+def require(value, message):
+    if not value:
+        raise RuntimeError(message)
+
+
+def run(root, env, args, data="", *, strict=False):
+    with tempfile.TemporaryDirectory() as tmp:
+        logs = Path(tmp)
+        child = dict(env, LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(logs / "loader"))
+        cargo = [env["AUDIT_CARGO"]] if "AUDIT_CARGO" in env else ["cargo", NIGHTLY]
+        result = subprocess.run([*cargo, "rustle", *args, "--offline", "--locked"],
+                                text=True, input=data, capture_output=True, cwd=root, env=child,
+                                timeout=400)
+        if result.returncode and not env.get("CI"):
+            print(result.stderr[-3000:])
+        require(result.returncode == 0, "Rustle build or execution failed")
+        # LD_DEBUG_OUTPUT contains resolved paths. Retain only boolean observations.
+        objects = {line.split("calling init:", 1)[1].strip().split("/")[-1]
+                   for path in logs.glob("loader.*") for line in path.read_text(errors="replace").splitlines()
+                   if "calling init:" in line}
+        loaded = lambda prefix: any(obj.startswith(prefix) for obj in objects)
+        require(loaded("librustc_driver") and loaded("librustc_codegen_cranelift")
+                and loaded("librustc_codegen_rustle"), "incomplete dynamic loader observations")
+        llvm = loaded("libLLVM") or loaded("libclang")
+        if strict:
+            require(not llvm, "compiler subprocess loaded LLVM or Clang")
+    traces = [json.loads(line[8:]) for line in result.stderr.splitlines() if line.startswith("rustle: {")]
+    require(traces and all(t["backend"] == "cranelift" and t["llvm"] is False and t["llvm_items"] == 0
+                           for t in traces), "wrong codegen backend")
+    row = dict(llvm_loaded=llvm, quick=sum(t["rattle_functions"] for t in traces),
+               cranelift_items=sum(t["cranelift_items"] for t in traces))
+    return result.stdout, row
+
+
+def fingerprint(root):
+    return {p.relative_to(root): hashlib.sha256(p.read_bytes()).digest()
+            for p in root.rglob("*") if p.is_file() and "target" not in p.relative_to(root).parts}
+
+
+def validate(opts):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("RUSTC", "CARGO_BUILD_", "RUSTLE_"))
+           and k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "RUSTDOCFLAGS")}
+    env["PATH"] = os.pathsep.join([str(ROOT / "bin"), str(ROOT / "target/tools"), env["PATH"]])
+    for name in ("BACKEND", "MIR_ADAPTER", "CLIF_BACKEND", "SYSROOT", "TOOLCHAIN"):
+        key = "RUSTLE_" + name
+        if key in os.environ:
+            env[key] = os.environ[key] if name == "TOOLCHAIN" else str(Path(os.environ[key]).resolve())
+    env.update(RUSTLE_ENGINE="cranelift", RUSTLE_TRACE="1")
+    if opts.portable:
+        host = opts.host.resolve(strict=True)
+        product = opts.portable.resolve(strict=True)
+        # Invoke the staged Cargo directly. No rustup override, global defaults
+        # or system rustc should participate in the audited builds.
+        for name in ("RUSTLE_TOOLCHAIN", "RUSTLE_CLIF_BACKEND", "RUSTUP_TOOLCHAIN",
+                     "RUSTUP_TOOLCHAIN_SOURCE", "RUSTDOC", "CARGO"):
+            env.pop(name, None)
+        env.update(RUSTLE_ROOT=str(ROOT), AUDIT_CARGO=str(host / "bin/cargo"),
+                   RUSTLE_SYSROOT=str(product / "sysroot"),
+                   RUSTLE_BACKEND=str(product / "librustc_codegen_rustle.so"),
+                   PATH=os.pathsep.join(map(str, [product, host / "bin", env["PATH"]])),
+                   LD_LIBRARY_PATH=os.pathsep.join(map(str, [host / "lib",
+                       host / "lib/rustlib" / BENCH["TARGET"] / "lib"])))
+        opts.strict_host = True
+    if opts.strict_host:
+        require(env.get("RUSTLE_SYSROOT"), "strict audit requires a rebuilt sysroot")
+    for name in opts.package or ("hosted", "features", "shlex", "cfg-if", "rustfilt"):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            if name in ("hosted", "features"):
+                src = root / name
+                shutil.copytree(ROOT / "examples" / name, src, ignore=shutil.ignore_patterns("target"))
+            else:
+                archive = BENCH["package"](name, root, dict(os.environ), opts.fetch)
+                with tarfile.open(archive) as tar:
+                    tar.extractall(root, filter="data")
+                src = root / archive.stem
+            before = fingerprint(src)
+            stdout, row = run(src, env, ["test"], strict=opts.strict_host)
+            summary = re.findall(r"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored;", stdout)
+            row.update(package=src.name, passed=sum(int(n) for n, _ in summary))
+            unwind = "tests::destructor_on_unwind ... ok" in stdout
+            if name == "features":
+                if opts.portable:
+                    require(unwind, "missing catch_unwind and Drop test")
+                row.update(unwind=unwind)
+            require(row["passed"] == {"hosted": 4, "features": 8 + int(unwind), "shlex": 8, "cfg-if": 4, "rustfilt": 7}[name],
+                    "unexpected libtest results")
+            require(row["quick"] and row["cranelift_items"], "expected both code generators")
+            if name == "rustfilt":
+                stdout, _ = run(src, env, ["run", "--release"], "_ZN3foo3barE\n", strict=opts.strict_host)
+                require(stdout == "foo::bar\n", "incorrect demangling")
+                row["release_run"] = True
+            require(fingerprint(src) == before, "package changed")
+            print(json.dumps(row), flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fetch", action="store_true")
+    parser.add_argument("--portable", type=Path, help="use a Rustle product from build-portable.sh and require a clean host")
+    parser.add_argument("--host", type=Path, default=ROOT / "target/host", help="compiler directory for --portable")
+    parser.add_argument("--strict-host", action="store_true", help="fail if the dynamic loader observes libLLVM")
+    parser.add_argument("--package", choices=["hosted", "features", "shlex", "cfg-if", "rustfilt"], action="append")
+    validate(parser.parse_args())

@@ -1,0 +1,203 @@
+"""Cranelift isolation and Cargo coverage, including host tools and doctests."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from test_hosted import ROOT, PLUGIN, CLI, NIGHTLY
+
+
+@unittest.skipUnless(CLI.is_file() and PLUGIN.is_file(), "build CLI and backend first")
+class CraneliftCLI(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("RUSTLE_", "RUSTC", "CARGO_BUILD_", "CARGO_PROFILE_"))
+                    and k not in ("CARGO_TARGET_DIR", "RUSTFLAGS", "RUSTDOCFLAGS", "RUSTDOC",
+                                  "CARGO_ENCODED_RUSTFLAGS", "CARGO_ENCODED_RUSTDOCFLAGS")}
+        self.env.update(PATH=str(ROOT / "bin") + os.pathsep + self.env["PATH"],
+                        RUSTLE_BACKEND=str(PLUGIN.resolve()), RUSTLE_TRACE="1",
+                        RUSTLE_ENGINE="cranelift")
+        for key in ("RUSTLE_MIR_ADAPTER", "RUSTLE_SYSROOT", "RUSTLE_CLIF_BACKEND"):
+            if os.getenv(key):
+                self.env[key] = str(Path(os.environ[key]).resolve())
+        (self.root / "src").mkdir()
+        (self.root / "Cargo.toml").write_text(
+            '[package]\nname="clif_app"\nversion="0.1.0"\nedition="2021"\n')
+        (self.root / "src/main.rs").write_text('fn main(){ println!("ok"); }\n')
+
+    def invoke(self, *args, ok=True, **extra):
+        result = subprocess.run(["cargo", NIGHTLY, "rustle", *args, "--offline"],
+                                env={**self.env, **extra}, cwd=self.root, timeout=100,
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode == 0, ok, "unexpected CLI status"
+                         if os.getenv("CI") else result.stderr)
+        return result
+
+    def test_missing_or_incompatible_choices(self):
+        for item in ("0", "1"):
+            for variable, value, reason in (
+                ("RUSTLE_CLIF_BACKEND", "missing.so", "RUSTLE_CLIF_BACKEND"),
+                ("RUSTLE_MODE", "daemon", "oneshot"),
+                ("RUSTLE_OHM_MIR", "1", "native rustc plugin"),
+            ):
+                with self.subTest(python=item, option=variable):
+                    result = self.invoke("build", ok=False, RUSTLE_PYTHON=item, **{variable: value})
+                    self.assertTrue(reason in result.stderr, "missing rejection diagnostic")
+        self.assertFalse((self.root / "target/rustle").exists())
+
+    def require_clif(self):
+        if not self.env.get("RUSTLE_MIR_ADAPTER") and not shutil.which("rustle-mir-adapter"):
+            self.skipTest("build the MIR adapter")
+        if "RUSTLE_CLIF_BACKEND" not in self.env:
+            path = Path(subprocess.check_output(["rustc", NIGHTLY, "--print", "sysroot"],
+                                                text=True).strip())
+            if not list(path.glob("lib/rustlib/*/codegen-backends/librustc_codegen_cranelift*.so")):
+                self.skipTest("install the matching Cranelift component")
+
+    def test_mismatched_toolchain_metadata(self):
+        self.require_clif()
+        version = subprocess.check_output(["rustc", NIGHTLY, "-vV"], text=True).strip()
+        stamp = self.root / "rustle-sysroot.json"
+        external = self.root / "librustc_codegen_cranelift.so"
+        external.touch()
+        external.with_suffix(".so.rustc-version").write_text("different compiler\n")
+        for item in ("0", "1"):
+            with self.subTest(python=item, option="external"):
+                failed = self.invoke("build", ok=False, RUSTLE_PYTHON=item,
+                                     RUSTLE_CLIF_BACKEND=str(external))
+                self.assertTrue(".rustc-version" in failed.stderr, "missing version diagnostic")
+            for key, bad, reason in (
+                ("version", "different", "compiler or backend mismatch"),
+                ("backend", "llvm", "compiler or backend mismatch"),
+                ("target", "other", "compiler or backend mismatch"),
+                ("backend_sha256", "0" * 64, "backend digest mismatch"),
+                ("panic", "unknown", "panic strategy"),
+            ):
+                with self.subTest(python=item, option=key):
+                    manifest = dict(version=version, backend="cranelift",
+                                    target="x86_64-unknown-linux-gnu")
+                    manifest[key] = bad
+                    stamp.write_text(json.dumps(manifest))
+                    failed = self.invoke("build", ok=False, RUSTLE_PYTHON=item,
+                                         RUSTLE_SYSROOT=str(self.root))
+                    self.assertTrue(reason in failed.stderr, "missing metadata diagnostic")
+        self.assertFalse((self.root / "target/rustle").exists())
+
+    def test_proc_macro_requires_selected_sysroot(self):
+        self.require_clif()
+        if "RUSTLE_SYSROOT" not in self.env:
+            self.skipTest("requires a rebuilt standard library")
+        source = Path(self.env["RUSTLE_SYSROOT"])
+        partial = self.root / "partial"
+        partial.mkdir()
+        stamp = "rustle-sysroot.json"
+        (partial / stamp).symlink_to(source / stamp)
+        libs = Path("lib/rustlib/x86_64-unknown-linux-gnu/lib")
+        (partial / libs).mkdir(parents=True)
+        for lib in (source / libs).iterdir():
+            if not lib.name.startswith("libproc_macro-"):
+                (partial / libs / lib.name).symlink_to(lib)
+        (self.root / "Cargo.toml").write_text(
+            '[package]\nname="maker"\nversion="0.1.0"\nedition="2021"\n[lib]\nproc-macro=true\n')
+        (self.root / "src/main.rs").unlink()
+        (self.root / "src/lib.rs").write_text(
+            'extern crate proc_macro; use proc_macro::TokenStream;\n'
+            '#[proc_macro] pub fn input(x:TokenStream)->TokenStream { x }\n')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                failed = self.invoke("build", ok=False, RUSTLE_PYTHON=item,
+                                     RUSTLE_SYSROOT=str(partial))
+                self.assertTrue("proc_macro" in failed.stderr and "E0463" in failed.stderr,
+                                "expected missing proc_macro from incomplete sysroot")
+                self.invoke("build", RUSTLE_PYTHON=item)
+
+    def test_no_conflicting_codegen(self):
+        self.require_clif()
+        for item in ("0", "1"):
+            for flags in ("-Clinker=cc", "-Clink-arg=-fuse-ld=lld", "-Zcodegen-backend=llvm"):
+                with self.subTest(python=item, flags=flags):
+                    failed = self.invoke("build", ok=False, RUSTLE_PYTHON=item, RUSTFLAGS=flags)
+                    self.assertTrue("conflicting" in failed.stderr, "missing conflict diagnostic")
+            self.invoke("build", ok=False, RUSTLE_PYTHON=item, RUSTLE_SYSROOT="bogus")
+            for flags in ("-Clto=thin", "-Cprofile-generate", "-Cinstrument-coverage", "-Zsanitizer=address"):
+                with self.subTest(python=item, instrumentation=flags):
+                    failed = self.invoke("build", ok=False, RUSTLE_PYTHON=item, RUSTFLAGS=flags)
+                    self.assertTrue("Cranelift does not support" in failed.stderr,
+                                    "missing unsupported feature diagnostic")
+
+    def test_vector_and_assembly(self):
+        self.require_clif()
+        (self.root / "src/main.rs").write_text("""
+#![feature(portable_simd)]
+use std::arch::x86_64::*;
+use std::simd::Simd;
+fn main() {
+    let input = std::hint::black_box(40i32);
+    let mut delta: i32;
+    unsafe { core::arch::asm!("mov {d:e}, 2", d = out(reg) delta); }
+    let sums = Simd::<i32,8>::splat(input) + Simd::splat(delta);
+    assert_eq!(sums.to_array(), [42;8]);
+    unsafe {
+        let v = _mm_add_epi32(_mm_set1_epi32(input), _mm_set1_epi32(delta));
+        let mut out = [0i32;4];
+        _mm_storeu_si128(out.as_mut_ptr().cast(), v);
+        assert_eq!(out, [42;4]);
+        if is_x86_feature_detected!("avx2") {
+            let v = _mm256_add_epi32(_mm256_set1_epi32(input), _mm256_set1_epi32(delta));
+            let mut wide = [0i32;8];
+            _mm256_storeu_si256(wide.as_mut_ptr().cast(), v);
+            assert_eq!(wide, [42;8]);
+        }
+    }
+    println!("vectors ok");
+}
+""")
+        self.assertEqual(self.invoke("run").stdout.strip(), "vectors ok")
+
+    def test_host_build_script_proc_macro_and_doctest(self):
+        self.require_clif()
+        macro = self.root / "maker"
+        (macro / "src").mkdir(parents=True)
+        (macro / "Cargo.toml").write_text(
+            '[package]\nname="maker"\nversion="0.1.0"\nedition="2021"\n[lib]\nproc-macro=true\n')
+        (macro / "src/lib.rs").write_text('''
+extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro] pub fn input(_: TokenStream) -> TokenStream { "41u8".parse().unwrap() }
+''')
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[dependencies]\nmaker={path="maker"}\n')
+        (self.root / "build.rs").write_text(
+            'fn main(){println!("cargo:rustc-env=TAG={}", std::env::var("CARGO_CFG_PANIC").unwrap());}')
+        (self.root / "src/lib.rs").write_text('''
+/// ```
+/// assert_eq!(clif_app::answer(), 42);
+/// ```
+pub fn answer() -> u8 { flip(maker::input!()) }
+#[inline(never)] pub fn flip(x:u8)->u8 { x ^ 3 }
+#[test] #[should_panic] fn panic_test() { panic!("intentional"); }
+''')
+        (self.root / "src/main.rs").write_text(
+            'fn main(){assert_eq!(env!("TAG")=="abort", cfg!(panic="abort"));'
+            'println!("ok {}",clif_app::answer());}')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                run = self.invoke("run", RUSTLE_PYTHON=item)
+                self.assertEqual(run.stdout.strip(), "ok 42")
+                self.assertGreaterEqual(run.stderr.count("rustle-clif: host"), 2)
+                tests = self.invoke("test", RUSTLE_PYTHON=item)
+                self.assertIn("panic_test", tests.stdout)
+                self.assertIn("src/lib.rs - answer", tests.stdout)
+                self.assertTrue("rustle-clif: rustdoc" in tests.stderr)
+                for result in (run, tests):
+                    traces = [json.loads(line[8:]) for line in result.stderr.splitlines()
+                              if line.startswith("rustle: {")]
+                    self.assertTrue(traces and all(t["backend"] == "cranelift" and
+                                    not t["llvm"] and t["llvm_items"] == 0 for t in traces))
+                    self.assertTrue(any(t["rattle_functions"] for t in traces))

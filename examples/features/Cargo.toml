@@ -1,0 +1,8 @@
+[package]
+name = "rustle-features"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[dev-dependencies]
+rustle-maker = { path = "maker" }

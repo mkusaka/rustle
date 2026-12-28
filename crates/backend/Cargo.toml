@@ -12,6 +12,10 @@ doctest = false
 [package.metadata.rust-analyzer]
 rustc_private = true
 
+[features]
+default = ["llvm"]
+llvm = []
+
 [dependencies]
 rustle-transport = { path = "../transport" }
 serde_json = "1"

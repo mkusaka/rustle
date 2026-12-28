@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Build the pinned compiler's Cranelift backend with exception handling.
+set -euo pipefail
+toolchain=nightly-2026-11-13
+target=x86_64-unknown-linux-gnu
+repo=$(cd "$(dirname "$0")/.." && pwd)
+if (( $# > 1 )); then
+    echo 'Usage: tools/build-cranelift.sh [librustc_codegen_cranelift.so]' >&2
+    exit 2
+fi
+output=$(realpath -m "${1:-$repo/target/tools/librustc_codegen_cranelift.so}")
+if [[ ${output##*/} != librustc_codegen_cranelift*.so || -e $output || -e $output.rustc-version ]]; then
+    echo 'Choose an unused librustc_codegen_cranelift*.so path' >&2
+    exit 1
+fi
+root=$(rustc "+$toolchain" --print sysroot)
+src=$root/lib/rustlib/rustc-src/rust/compiler/rustc_codegen_cranelift
+if [[ ! -f "$src/Cargo.lock" ]]; then
+    echo "Install rustc-dev for $toolchain" >&2
+    exit 1
+fi
+mkdir -p "$(dirname "$output")"
+tmp=$(mktemp -d "$(dirname "$output")/.clif.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+# An isolated copy prevents Cargo from finding the compiler's parent workspace.
+cp -R "$src" "$tmp/clif"
+python3 "$repo/tools/check-intrinsics.py" "$tmp/clif"
+cd "$tmp/clif"
+unset CARGO_ENCODED_RUSTFLAGS RUSTFLAGS RUSTC_WORKSPACE_WRAPPER
+export RUSTC="$root/bin/rustc" RUSTC_WRAPPER="$repo/tools/clif-rustc"
+export RUSTLE_BUILD_CLIF=cranelift CARGO_TARGET_DIR="$tmp/build" CARGO_BUILD_BUILD_DIR="$tmp/build"
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+# This switch is read at compile time. Otherwise global assembly re-enters
+# rustc with -Zcodegen-backend=llvm even if codegen uses Cranelift.
+export CG_CLIF_FORCE_GNU_AS=1
+cargo "+$toolchain" build --locked --quiet --features unwinding,inline_asm_sym --target "$target" \
+    -Zembed-metadata=no -j "${JOBS:-2}"
+plugin=$tmp/build/$target/debug/librustc_codegen_cranelift.so
+cat > "$tmp/asm.rs" <<'RUST'
+core::arch::global_asm!(".text", ".global rustle_value", "rustle_value:", "mov eax, 42", "ret");
+unsafe extern "C" { fn rustle_value() -> u32; }
+fn main() {
+    let mut value = unsafe { rustle_value() };
+    unsafe { core::arch::asm!("inc {0:e}", inout(reg) value, options(nostack)); }
+    assert_eq!(value, 43);
+}
+RUST
+RUSTLE_BUILD_CLIF="$plugin" "$RUSTC_WRAPPER" "$RUSTC" "$tmp/asm.rs" -o "$tmp/asm"
+"$tmp/asm"
+"$RUSTC" -vV > "$tmp/version"
+mv "$tmp/version" "$output.rustc-version"
+mv "$plugin" "$output"
+echo 'Cranelift with unwinding installed. Rebuild the sysroot with RUSTLE_CLIF_BACKEND pointing to this library.'

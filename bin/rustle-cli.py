@@ -27,6 +27,7 @@ Set RUSTLE_TOOLCHAIN to explicitly select a different rustup rustc for this Carg
 Set RUSTLE_OHM_MIR=1 for the experimental single-bin Ohm MIR text bridge.
 Set RUSTLE_MODE=daemon to keep incremental compiler state and RUSTLE_TRACE=1 for counters.
 The default engine uses LLVM compatibility for ordinary projects and libtest.
+Set RUSTLE_ENGINE=cranelift to use Quick plus Cranelift for oneshot builds.
 Set RUSTLE_ENGINE=hosted to force compatibility or direct to require Rattle.
 Set RUSTLE_ENGINE=baseline or verified with RUSTLE_VERIFIED for reference builds.
 Use --release for oneshot O3 builds with the MIR adapter.
@@ -68,9 +69,117 @@ def bare_root(flags):
     return False
 
 
+def clif_flags(flags, env, *, rustdoc=False):
+    for i, flag in enumerate(flags):
+        if flag.startswith(("--sysroot", "--test-builder", "@")):
+            raise Error("conflicting sysroot, test builder or response file in Cranelift flags")
+        if flag.startswith(("-C", "-Z")):
+            value = flag[2:]
+        elif i and flags[i-1] in ("-C", "-Z"):
+            value = flag
+        else:
+            continue
+        key = value.partition("=")[0]
+        if (key in ("codegen-backend", "linker", "linker-flavor", "linker-features",
+                    "linker-plugin-lto", "link-self-contained", "llvm-args")
+                or "-fuse-ld=" in value or "--ld-path=" in value):
+            raise Error("conflicting backend or linker in Cranelift flags")
+        if (value in ("lto", "lto=thin", "lto=fat", "lto=yes", "lto=on", "lto=true", "lto=1")
+                or key in ("profile-use", "profile-generate", "instrument-xray", "sanitizer", "llvm-plugins")
+                or (key == "instrument-coverage" and value.partition("=")[2] not in ("no", "off", "false", "0"))):
+            raise Error("Cranelift does not support explicit LTO, LLVM instrumentation or sanitizers")
+        if value == "panic=unwind" and env.get("RUSTLE_CLIF_PANIC") == "abort":
+            raise Error("Cranelift abort mode conflicts with panic=unwind")
+    target = option(flags, "--target")
+    if target and target != TARGET:
+        raise Error("unsupported target")
+    probe = any(f in ("-vV", "-V", "--version", "--print") or f.startswith("--print=")
+                for f in flags)
+    backend = env["RUSTLE_CLIF_BACKEND"]
+    if env.get("RUSTLE_CLIF_PANIC") == "abort":
+        flags.extend(["-Cpanic=abort", "-Zpanic-abort-tests"])
+    if not rustdoc and target and not probe:
+        env["RUSTLE_HOSTED"] = "1"
+        backend = env["RUSTLE_BACKEND"]
+        if option(flags, "--crate-type") in ("lib", "rlib"):
+            env.pop("RUSTLE_MIR_OUT", None)
+    elif not probe and env.get("RUSTLE_TRACE") == "1":
+        print("rustle-clif:", "rustdoc" if rustdoc else "host", file=sys.stderr)
+    if "RUSTLE_SYSROOT" in env:
+        flags.extend(["--sysroot", env["RUSTLE_SYSROOT"]])
+    flags.extend(["-Zcodegen-backend=" + backend, "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd"])
+
+
+def clif_rustdoc(flags):
+    clif_flags(flags, os.environ, rustdoc=True)
+    rustdoc = os.environ["RUSTLE_REAL_RUSTDOC"]
+    os.execvp(rustdoc, [rustdoc, *flags])
+
+
+def configure_clif(env, key, compiler, version, rustle):
+    if env.get("RUSTLE_OHM_MIR") == "1":
+        raise Error("hosted builds require a native rustc plugin")
+    directory = Path(output(compiler, "--print", "sysroot", env=env)) / "lib/rustlib" / TARGET / "codegen-backends"
+    if "RUSTLE_CLIF_BACKEND" in env:
+        path = Path(env["RUSTLE_CLIF_BACKEND"])
+    else:
+        paths = list(directory.glob("librustc_codegen_cranelift-*.so")) + list(directory.glob("librustc_codegen_cranelift.so"))
+        if len(paths) != 1:
+            raise Error("install rustc-codegen-cranelift-preview for this compiler or set RUSTLE_CLIF_BACKEND")
+        path, = paths
+    if not path.is_file() or path.resolve() == rustle:
+        raise Error("RUSTLE_CLIF_BACKEND must point to the Cranelift dylib")
+    with rustle.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as blob:
+        if blob.find(b"RUSTLE_CLIF_V1\0\0") < 0:
+            raise Error("rebuild Rustle backend with Cranelift support")
+    env.update(RUSTLE_CLIF_BACKEND=str(path.resolve()), RUSTLE_HOSTED="1",
+               RUSTLE_REAL_RUSTDOC=env.get("RUSTDOC", "rustdoc"), RUSTDOC=str(ROOT / "bin/rustle-rustdoc"))
+    key.update(file_identity(path.resolve()))
+    key.update(file_identity(ROOT / "bin/rustle-rustdoc"))
+    panic = "abort"
+    path = path.resolve()
+    if path.name != "librustc_codegen_cranelift.so" and not (
+            path.name.startswith("librustc_codegen_cranelift-") and path.name.endswith(".so")):
+        raise Error("RUSTLE_CLIF_BACKEND must point to Cranelift")
+    marker = Path(str(path) + ".rustc-version")
+    if marker.is_file() or path.parent != directory.resolve():
+        if not marker.is_file() or marker.read_text() != version + "\n":
+            raise Error("RUSTLE_CLIF_BACKEND needs a matching .rustc-version stamp")
+        key.update(file_identity(marker))
+        panic = "unwind"
+    if "RUSTLE_SYSROOT" in env:
+        root = Path(env["RUSTLE_SYSROOT"]).resolve()
+        stamp = root / "rustle-sysroot.json"
+        if not stamp.is_file():
+            raise Error("missing RUSTLE_SYSROOT/rustle-sysroot.json")
+        info = json.loads(stamp.read_text())
+        if info.get("version") != version or info.get("backend") != "cranelift" or info.get("target") != TARGET:
+            raise Error("RUSTLE_SYSROOT compiler or backend mismatch")
+        if info.get("backend_sha256") and sha256(path) != info["backend_sha256"]:
+            raise Error("RUSTLE_SYSROOT backend digest mismatch")
+        panic = info.get("panic", panic)
+        if panic not in ("abort", "unwind"):
+            raise Error("unsupported RUSTLE_SYSROOT panic strategy")
+        env["RUSTLE_SYSROOT"] = str(root)
+        key.update(file_identity(stamp))
+        for lib in sorted((root / "lib/rustlib" / TARGET / "lib").iterdir()):
+            key.update(file_identity(lib))
+    key.update(panic.encode())
+    env["RUSTLE_CLIF_PANIC"] = panic
+    if panic == "abort":
+        if "unwind" in (env.get("CARGO_PROFILE_DEV_PANIC"), env.get("CARGO_PROFILE_RELEASE_PANIC")):
+            raise Error("Cranelift abort mode conflicts with panic=unwind")
+        print("rustle: Cranelift panic=abort, no catch_unwind recovery; tests use process isolation", file=sys.stderr)
+    name = "custom" if "RUSTLE_SYSROOT" in env else "prebuilt"
+    print(f"rustle: Cranelift target, host and doctest codegen with {name} sysroot", file=sys.stderr)
+
+
 def wrapper(args):
     """Cargo passes the compiler as argv[1]. Preserve host and probe invocations."""
     rustc, *flags = args
+    if os.environ.get("RUSTLE_ENGINE") == "cranelift":
+        clif_flags(flags, os.environ)
+        os.execvp(rustc, [rustc, *flags])
     target = option(flags, "--target")
     probe = any(f in ("-vV", "-V", "--version", "--print") or f.startswith("--print=")
                 for f in flags)
@@ -199,10 +308,18 @@ def configure(env, doctor=False):
     engine = env.get("RUSTLE_ENGINE", "rattle")
     if engine == "o3" and (bridge or not env.get("RUSTLE_BUILTIN_DRIVER")):
         raise Error("O3 requires the native CLI for Ohm and the built-in driver")
-    if engine not in ("rattle", "verified", "baseline", "direct", "o3"):
+    if engine not in ("rattle", "verified", "baseline", "direct", "o3", "cranelift"):
         raise Error("unknown RUSTLE_ENGINE")
     if engine not in ("rattle", "direct") and env.get("RUSTLE_MODE") == "daemon":
         raise Error(f"{engine} only supports oneshot builds")
+    if engine == "cranelift":
+        configure_clif(env, key, compiler, vv, backend)
+        adapter = shutil.which(env.get("RUSTLE_MIR_ADAPTER", "rustle-mir-adapter"))
+        if not adapter:
+            raise Error("set RUSTLE_MIR_ADAPTER to the rustle-mir-adapter executable")
+        env["RUSTLE_MIR_ADAPTER"] = str(Path(adapter).resolve())
+        key.update(file_identity(Path(adapter).resolve()))
+        return key.hexdigest()[:20]
     variable, default = {
         "rattle": ("RUSTLE_RATTLE", "rattle"),
         "direct": ("RUSTLE_MIR_ADAPTER", "rustle-mir-adapter"),
@@ -248,6 +365,11 @@ def probe(env):
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop {} }
 pub fn entry() -> u8 { 42 }
 """
+        if env.get("RUSTLE_ENGINE") == "cranelift":
+            source = b"fn main() { std::process::exit(42); }"
+            cmd += ["-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd"]
+            if env.get("RUSTLE_SYSROOT"):
+                cmd += ["--sysroot", env["RUSTLE_SYSROOT"]]
         path = Path(tmp) / "probe.rs"
         path.write_bytes(source)
         subprocess.run([*cmd, "--crate-name", "probe", "--crate-type", "bin", path, "-o", exe],
@@ -292,10 +414,13 @@ def plan(command, args, env):
         raise Error("remove conflicting rustc wrapper before launching Rustle")
     requested = env.get("RUSTLE_ENGINE", "")
     bridge = env.get("RUSTLE_OHM_MIR") == "1"
-    if bridge and requested == "hosted":
+    if requested == "cranelift" and option(flags, "--config") is not None:
+        raise Error("cranelift does not support inline --config overrides")
+    if bridge and requested in ("hosted", "cranelift"):
         raise Error("hosted builds require a native rustc plugin")
     hosted = not bridge and requested in ("", "auto", "hosted") and not env.get("RUSTLE_DRIVER")
-    env["RUSTLE_HOSTED"] = ("1" if requested == "hosted" else "auto") if hosted else "0"
+    hosted = hosted or requested == "cranelift"
+    env["RUSTLE_HOSTED"] = ("1" if requested in ("hosted", "cranelift") else "auto") if hosted else "0"
     if requested in ("", "auto", "hosted"):
         env["RUSTLE_ENGINE"] = "rattle"
     profile = option(flags, "--profile")
@@ -331,6 +456,8 @@ def plan(command, args, env):
     if auto_pin:
         env["RUSTLE_TOOLCHAIN"] = NIGHTLY
     key = configure(env)
+    if command == "test" and requested == "cranelift" and env["RUSTLE_CLIF_PANIC"] == "abort":
+        flags.append("-Zpanic-abort-tests")
     cargo = env.get("CARGO") or "cargo"
     if env.get("RUSTLE_OHM_HYBRID") == "1" or env.get("RUSTLE_OHM_MIR") == "1":
         # Ohm defaults include rustc-only flags and relink-only artifacts.
@@ -352,10 +479,10 @@ def plan(command, args, env):
     if option(flags, "--target") is None:
         flags.extend(["--target", TARGET])
     out = str(Path(base).resolve() / "rustle" / key)
-    if hosted:
+    if hosted and requested != "cranelift":
         print("rustle: hosted compatibility uses LLVM for the Rust runtime and unsupported code",
               file=sys.stderr)
-    else:
+    elif not hosted:
         env.update(CARGO_PROFILE_DEV_PANIC="abort", CARGO_PROFILE_RELEASE_PANIC="abort")
     # Dash removes non-shell identifiers such as CARGO_BIN_EXE_my-program.
     # Preserve Cargo's complete environment on the way to hosted libtest.

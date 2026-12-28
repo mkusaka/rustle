@@ -1,6 +1,24 @@
 # Rustle
 
-Rustle is an experimental [Rattle](https://github.com/anthropics/rattle) codegen backend for Rust on x86-64 Linux. It works with Cargo and [Ohm](https://github.com/astral-experiments/ohm-rust) without a Cargo fork. Ordinary Cargo projects keep their source, manifests, standard library and libtest harness. Rustle sends eligible functions to Rattle Quick and uses rustc's LLVM backend for the remaining items. A separate strict mode builds a smaller Rust subset entirely through Rattle. Use trusted projects only. No proof covers the Rust translation, the compiled program or incremental publication.
+Rustle is an experimental [Rattle](https://github.com/anthropics/rattle) codegen backend for Rust on x86-64 Linux. It works with Cargo and [Ohm](https://github.com/astral-experiments/ohm-rust) without a Cargo fork. Ordinary Cargo projects keep their source, manifests, standard library and libtest harness. Rustle sends eligible functions to Rattle Quick and uses Cranelift or LLVM (default) for the remaining items. A separate strict mode builds a smaller Rust subset entirely through Rattle. Use trusted projects only. No proof covers the Rust translation, the compiled program or incremental publication.
+
+## Cargo without a runtime LLVM dependency
+
+On x86-64 GNU/Linux, follow [the host setup](docs/host.md) to build rustc, rustdoc, Rustle and the target standard library. This route uses Rattle Quick, Cranelift with experimental unwinding, GNU as and GNU ld.bfd. The initial bootstrap uses an LLVM-based nightly. The finished compiler has no LLVM backend. From the checkout after installation:
+
+```bash
+source tools/activate-portable.sh
+cargo rustle test --manifest-path examples/features/Cargo.toml
+printf 'Hello' | cargo rustle run --manifest-path examples/hosted/Cargo.toml -- 32
+```
+
+Keep that shell open to run the same subcommands in other Cargo projects. See [engine selection](docs/cranelift-cli.md) for a faster setup using the stock nightly, which still loads libLLVM. To audit a freshly built host and plugin, run the following **before** activation in a rustup shell. Fetching the locked packages is separate from the offline tests.
+
+```bash
+python3 tools/verify-cranelift.py --portable target/portable --fetch
+```
+
+The audit checks test counts, input files, compiler trace records and glibc loader events across Cargo's process tree. It fails if it observes libLLVM or libclang in a portable run. It cannot detect arbitrary statically linked code. The [feature example](examples/features) covers a build script, a procedural macro, rustdoc, libtest, panic recovery, SIMD, assembly, threads, async and C calls.
 
 ## Build and run
 
@@ -87,6 +105,7 @@ Watch coalesces inotify events and runs Cargo build. Use `watch --run` to invoke
 | `RUSTLE_MODE=oneshot` | Default. Compile and atomically replace the ELF without a daemon. |
 | `RUSTLE_MODE=daemon` | Send the function manifest, transfer requested bodies and reuse compiler and link state. |
 | Engine unset | Select hosted compatibility for ordinary projects and strict codegen for detected bare applications. |
+| `RUSTLE_ENGINE=cranelift` | Quick plus Cranelift with no LLVM fallback in Rustle. |
 | `RUSTLE_ENGINE=hosted` | Force hosted Quick plus LLVM compatibility. |
 | `RUSTLE_ENGINE=rattle` | Generate a Rattle source unit and invoke the Preview 4 compiler. |
 | `RUSTLE_ENGINE=direct` | Encode scalar IR as RSU1 and construct Rattle MIR in the adapter, bypassing Rattle source parsing. |
@@ -182,7 +201,7 @@ Check for skips if any tools are missing. The strict `bench.py` benchmark interl
 
 ## Remaining limitations
 
-- **Rust compatibility.** The hosted path depends on LLVM and on the pinned rustc internals. The standalone Rattle path still requires a custom entry point, panic abort and a restricted type model. Neither mode supports arbitrary cross-compilation.
+- **Rust compatibility.** Both mixed backends require pinned rustc internals. The default uses LLVM. Cranelift has gaps in target-specific intrinsics and does not support explicit LTO, PGO, sanitizers or coverage here. The standalone Rattle path still requires a custom entry point, panic abort and a restricted type model. Cross-compilation is unsupported.
 - **Incremental compilation.** Rustc still walks the reachable graph. The next optimization to evaluate is caching lowering results with dependency tracking for constants, type changes and inlining. The adapter currently receives an assembled graph from the daemon. The rustc client only transfers changed bodies.
 - **Measurements.** Use the direct daemon for experiments. The defaults stay conservative because short workloads and tail latency vary by compiler and invocation. The current watch comparison starts the watcher once and includes file events. It should not be interpreted as a backend-only speedup.
 - **Trust.** The binary adapter accepts Rustle-generated inputs. It assumes the encoder has checked semantic types. Rustle validates the executable header, program bounds and a file-backed entry point before native one-shot publication. None of these checks establish semantic equivalence.

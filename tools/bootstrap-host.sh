@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# Build a Linux x86-64 stage-1 rustc, rustdoc and Cranelift with one driver.
+# The stage-0 nightly still needs LLVM. No rustup toolchain is modified.
+set -euo pipefail
+[[ $(uname -sm) == "Linux x86_64" ]] || { echo "Linux x86-64 required" >&2; exit 1; }
+tools=$(realpath "$(dirname "$0")")
+dest=$(realpath -m "${1:-$tools/../target/host}")
+mkdir -p "$(dirname "$dest")"
+if [[ -e $dest || -L $dest ]]; then
+    echo "Choose a new host directory to avoid mixing compiler revisions" >&2
+    exit 1
+fi
+stage0=nightly-2026-11-13
+host=x86_64-unknown-linux-gnu
+sysroot=$(rustc "+$stage0" --print sysroot)
+src=$sysroot/lib/rustlib/rustc-src/rust
+if [[ ! -d $src/compiler || ! -d $sysroot/lib/rustlib/src/rust/library ]]; then
+    echo "Install rustc-dev and rust-src on $stage0" >&2
+    exit 1
+fi
+if [[ -n ${RUSTLE_HOST_ARCHIVE:-} ]]; then RUSTLE_HOST_ARCHIVE=$(realpath -e "$RUSTLE_HOST_ARCHIVE"); fi
+work=$(mktemp -d "$(dirname "$dest")/.host-build.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+cd "$work"
+unset RUSTC RUSTDOC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
+export CFG_RELEASE=1.102.0-nightly CFG_RELEASE_CHANNEL=nightly
+export CFG_VERSION='1.102.0-nightly (8eb778d04 2026-11-12)'
+export CFG_VER_HASH=8eb778d04094d3af4b26580cab327e0413eb1e02 CFG_VER_DATE=2026-11-12
+export CFG_COMPILER_HOST_TRIPLE=$host CFG_DEFAULT_CODEGEN_BACKEND=cranelift RUSTC_INSTALL_BINDIR=bin
+rustc "+$stage0" -vV | grep -Fx "commit-hash: $CFG_VER_HASH" >/dev/null
+
+# rustc-dev supplies the compiler. Only the source distribution contains
+# rustdoc and the UI examples included by rustc_attr_ir's documentation.
+digest=6a29f7a52fcbd208ecfecd3774d7d6fa9a40f862460168dd05e584487bbefc71
+archive=rustc-nightly-src.tar.xz
+if [[ -n ${RUSTLE_HOST_ARCHIVE:-} ]]; then
+    cp "$RUSTLE_HOST_ARCHIVE" "$archive"
+else
+    curl -fsSL --retry 3 "https://static.rust-lang.org/dist/2026-11-13/$archive" -o "$archive"
+fi
+echo "$digest  $archive" | sha256sum -c --status
+mkdir compiler-src docs
+cp -a "$src/compiler" "$src/library" compiler-src/
+tar -xJf "$archive" --strip-components=1 \
+    rustc-nightly-src/git-commit-hash rustc-nightly-src/tests/ui/attributes/doc_examples \
+    rustc-nightly-src/src/librustdoc rustc-nightly-src/src/tools/rustdoc \
+    rustc-nightly-src/src/rustdoc-json-types
+[[ $(cat git-commit-hash) == "$CFG_VER_HASH" ]]
+mv tests compiler-src/
+mv src docs/
+cat > compiler-src/Cargo.toml <<'TOML'
+[workspace]
+resolver="3"
+members=["compiler/rustc", "compiler/rustc_codegen_cranelift"]
+[profile.dev]
+incremental=false
+debug=0
+debug-assertions=false
+overflow-checks=false
+# Optimize the hot code generation path without requiring a release build
+# of the entire compiler.
+[profile.dev.package.cranelift-codegen]
+opt-level=2
+[profile.dev.package.regalloc2]
+opt-level=2
+[profile.dev.package.cranelift-frontend]
+opt-level=2
+[profile.dev.package.rustc_codegen_cranelift]
+opt-level=2
+TOML
+# cg_clif normally resolves rustc_private from the active sysroot. Wire
+# all its compiler imports to the *same* fresh build as rustc-main.
+python3 - <<'PY'
+import re
+from pathlib import Path
+root = Path("compiler-src/compiler/rustc_codegen_cranelift")
+deps = re.findall(r"^extern crate (rustc_\w+);", (root/"src/lib.rs").read_text(), re.M)
+assert "rustc_driver" in deps and "rustc_codegen_llvm" not in deps
+paths = "\n".join(f'{d} = {{ path = "../{d}" }}' for d in deps)
+manifest = root/"Cargo.toml"
+manifest.write_text(manifest.read_text().replace("[dependencies]", "[dependencies]\n" + paths, 1))
+PY
+python3 "$tools/host-asm.py" compiler-src/compiler
+python3 "$tools/check-intrinsics.py" compiler-src/compiler/rustc_codegen_cranelift
+cp "$tools/host.lock" compiler-src/Cargo.lock
+jobs=${JOBS:-3}
+CG_CLIF_FORCE_GNU_AS=1 RUSTC_BOOTSTRAP=rustc_macros RUSTFLAGS='-Awarnings -Zunstable-options' \
+    cargo "+$stage0" build --manifest-path compiler-src/Cargo.toml --locked -j "$jobs" \
+    -p rustc-main -p rustc_codegen_cranelift --features rustc_codegen_cranelift/unwinding,rustc_codegen_cranelift/inline_asm_sym
+
+root=$work/stage1
+lib=$root/lib/rustlib/$host
+mkdir -p "$lib/lib" "$lib/codegen-backends" "$root/bin" "$root/lib/rustlib/src"
+cp "$sysroot/bin/cargo" "$root/bin/"
+# Seed libstd is required by the compiler and its plugins. Cargo's
+# -Zbuild-std can replace the target libraries during application builds.
+while IFS=: read -r kind file; do
+    if [[ $kind == file && $file == lib/rustlib/$host/lib/* ]]; then
+        cp "$sysroot/$file" "$root/$file"
+    fi
+done < "$sysroot/lib/rustlib/manifest-rust-std-$host"
+cp -r "$sysroot/lib/rustlib/src/rust" "$root/lib/rustlib/src"
+cp "$lib/lib"/libstd-*.so "$root/lib/"
+out=compiler-src/target/debug
+cp "$out/rustc-main" "$root/bin/rustc"
+cp "$out/librustc_codegen_cranelift.so" "$lib/codegen-backends/librustc_codegen_cranelift-$CFG_RELEASE.so"
+for path in "$out"/build/*/*/out/lib*.{rmeta,so}; do
+    [[ $path == */librustc_codegen_cranelift* ]] && continue
+    cp "$path" "$lib/lib/"
+done
+ln "$lib/lib"/librustc_driver*.so "$root/lib/"
+
+cat > docs/Cargo.toml <<'TOML'
+[workspace]
+resolver="3"
+members=["src/tools/rustdoc"]
+[profile.dev]
+debug=0
+incremental=false
+TOML
+cp "$tools/host-rustdoc.lock" docs/Cargo.lock
+export DOC_RUST_LANG_ORG_CHANNEL=nightly
+CARGO_ENCODED_RUSTFLAGS="-Awarnings"$'\x1f'"--sysroot=$root" \
+    cargo "+$stage0" build --manifest-path docs/Cargo.toml --locked -j "$jobs" -p rustdoc-tool
+cp docs/target/debug/rustdoc-tool-binary "$root/bin/rustdoc"
+export LD_LIBRARY_PATH="$root/lib:$lib/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+for exe in "$root/bin"/{cargo,rustc,rustdoc} "$lib"/codegen-backends/*.so; do
+    ldd "$exe" > dependencies
+    if grep -Ei 'libLLVM|libclang|not found' dependencies; then
+        echo "Unexpected runtime dependency for ${exe##*/}" >&2
+        exit 1
+    fi
+done
+"$root/bin/rustc" -vV | tee "$lib/codegen-backends/librustc_codegen_cranelift-$CFG_RELEASE.so.rustc-version"
+"$root/bin/rustdoc" -vV
+cat > probe.rs <<'RS'
+extern "C" fn answer() -> usize { 42 }
+extern "C" fn next(n: usize) -> usize { n + 1 }
+std::arch::global_asm!(".global rustle_probe", "rustle_probe:", "jmp {}", sym answer);
+unsafe extern "C" { fn rustle_probe() -> usize; }
+fn main() {
+    unsafe {
+        let f: extern "C" fn(usize) -> usize;
+        std::arch::asm!("lea {}, [rip + {}]", out(reg) f, sym next);
+        assert_eq!(f(41), 42);
+        assert_eq!(rustle_probe(), 42);
+    }
+    std::panic::set_hook(Box::new(|_| {}));
+    assert!(std::panic::catch_unwind(|| panic!()).is_err());
+}
+RS
+"$root/bin/rustc" --edition=2024 -Cpanic=unwind probe.rs -o probe
+./probe
+if "$root/bin/rustc" --edition=2024 -Zcodegen-backend=llvm probe.rs -o unexpected 2>/dev/null; then
+    echo "Unexpected LLVM backend" >&2
+    exit 1
+fi
+mv -T "$root" "$dest"
+echo "Host compiler ready. See docs/host.md for setup and limitations."

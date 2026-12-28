@@ -2,12 +2,69 @@ mod leaf;
 mod partition;
 // Standard startup, unwind, allocator and libtest follow the pinned rustc ABI.
 use super::*;
+#[cfg(feature = "llvm")]
 use rustc_codegen_llvm::LlvmCodegenBackend;
 use rustc_middle::util::Providers;
 use rustc_session::{CodegenBackendInit, config::PrintRequest};
 
 pub fn backend() -> Box<dyn CodegenBackend> {
-    Box::new(Hosted(LlvmCodegenBackend::new()))
+    if env::var("RUSTLE_ENGINE").as_deref() == Ok("cranelift") {
+        return Box::new(Hosted(cranelift()));
+    }
+    #[cfg(feature = "llvm")]
+    {
+        Box::new(Hosted(LlvmCodegenBackend::new()))
+    }
+    #[cfg(not(feature = "llvm"))]
+    {
+        eprintln!("rustle: LLVM backend disabled, select RUSTLE_ENGINE=cranelift");
+        std::process::exit(1)
+    }
+}
+
+// Use rustc's loader and factory signature. The Rust plugin ABI is unstable.
+// External builds need a version stamp from the compiler that built them.
+fn cranelift() -> Box<dyn CodegenBackend> {
+    fn reject() -> ! {
+        eprintln!(
+            "rustle: expected the matching Cranelift component or a versioned Cranelift build"
+        );
+        std::process::exit(1)
+    }
+    let file = env::var_os("RUSTLE_CLIF_BACKEND")
+        .and_then(|p| fs::canonicalize(p).ok())
+        .unwrap_or_else(|| reject());
+    let compiler = env::current_exe().unwrap_or_else(|_| reject());
+    let dir = compiler
+        .ancestors()
+        .nth(2)
+        .unwrap_or_else(|| reject())
+        .join("lib/rustlib/x86_64-unknown-linux-gnu/codegen-backends");
+    let builtin = file.parent() == Some(dir.as_path());
+    let mut stamp = file.as_os_str().to_os_string();
+    stamp.push(".rustc-version");
+    if !file.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+        (n.starts_with("librustc_codegen_cranelift-") && n.ends_with(".so"))
+            || n == "librustc_codegen_cranelift.so"
+    }) || (!builtin
+        && !fs::read(stamp)
+            .is_ok_and(|v| v == VERSION[b"RUSTLE_RUSTC_V1\0".len()..VERSION.len() - 1]))
+    {
+        reject()
+    }
+    type Factory = fn() -> Box<dyn CodegenBackend>;
+    // SAFETY: as for -Zcodegen-backend, the toolchain and any explicitly
+    // selected native plugins must be trusted and built for this rustc_driver.
+    // The loader retains its handle for the lifetime of every produced object.
+    let make = unsafe {
+        rustc_metadata::load_symbol_from_dylib::<Factory>(&file, "__rustc_codegen_backend")
+    }
+    .unwrap_or_else(|_| reject());
+    let cg = make();
+    if cg.name() != "cranelift" {
+        reject()
+    }
+    cg
 }
 struct Hosted(Box<dyn CodegenBackend>);
 impl CodegenBackend for Hosted {
@@ -15,6 +72,21 @@ impl CodegenBackend for Hosted {
         self.0.name()
     }
     fn init(&mut self, s: &EarlySession) -> CodegenBackendInit {
+        if self.0.name() == "cranelift" {
+            let cg = &s.opts.cg;
+            if cg.linker_plugin_lto.enabled()
+                || cg.profile_use.is_some()
+                || !matches!(
+                    cg.profile_generate,
+                    rustc_session::config::SwitchWithOptPath::Disabled
+                )
+                || !s.sanitizers().is_empty()
+            {
+                s.dcx().fatal(
+                    "Rustle Cranelift does not support linker-plugin LTO, PGO or sanitizers",
+                );
+            }
+        }
         self.0.init(s)
     }
     fn print(&self, r: &PrintRequest, o: &mut String, s: &Session) {
@@ -48,9 +120,14 @@ impl CodegenBackend for Hosted {
     fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         let plan = partition::take(tcx);
         if env::var_os("RUSTLE_TRACE").is_some_and(|v| v == "1") {
+            let clif = self.0.name() == "cranelift";
             eprintln!(
-                r#"rustle: {{"hosted":true,"llvm":true,"llvm_items":{},"rattle_functions":{}}}"#,
-                plan.llvm, plan.count
+                "rustle: {}",
+                serde_json::json!({
+                    "hosted":true, "llvm":!clif, "llvm_items":if clif {0} else {plan.remaining},
+                    "cranelift_items":if clif {plan.remaining} else {0},
+                    "backend":self.0.name(), "rattle_functions":plan.count
+                })
             );
         }
         Box::new((self.0.codegen_crate(tcx), plan))

@@ -3,6 +3,7 @@
 
 extern crate rustc_abi;
 extern crate rustc_attr_ir;
+#[cfg(feature = "llvm")]
 extern crate rustc_codegen_llvm;
 extern crate rustc_codegen_ssa;
 mod hosted;
@@ -41,6 +42,10 @@ const VERSION: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustc-version")
 #[unsafe(no_mangle)]
 pub static RUSTLE_COMPILER_ID: [u8; VERSION.len()] =
     *include_bytes!(concat!(env!("OUT_DIR"), "/rustc-version"));
+
+// Capability marker checked by both Cargo launchers before loading the plugin.
+#[unsafe(no_mangle)]
+pub static RUSTLE_CLIF_V1: [u8; 16] = *b"RUSTLE_CLIF_V1\0\0";
 
 struct Backend;
 

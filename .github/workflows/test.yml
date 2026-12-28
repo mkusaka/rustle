@@ -24,7 +24,7 @@ jobs:
           cmp -s .github/workflows/test.yml "$RUNNER_TEMP/test.yml" || echo "::notice::An action update is available"
       - name: Install pinned compiler and build plugin
         run: |
-          rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,llvm-tools-preview,rustfmt,clippy
+          rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src,rustc-codegen-cranelift-preview,llvm-tools-preview,rustfmt,clippy
           for crate in codegen transport backend cli; do
             manifest="crates/$crate/Cargo.toml"
             cargo +nightly-2026-11-13 fmt --manifest-path "$manifest" --check
@@ -71,3 +71,13 @@ jobs:
           cargo +nightly-2026-11-13 rustle test --locked --offline --quiet --release
       - name: Compare published crates with stock rustc
         run: python3 tools/bench-crate.py --fetch -n 1 --package cfg-if --package shlex
+      - name: Test the plugin without its LLVM backend
+        run: |
+          manifest=crates/backend/Cargo.toml
+          cargo +nightly-2026-11-13 clippy --locked --all-targets --no-default-features --manifest-path "$manifest" -- -D warnings
+          cargo +nightly-2026-11-13 build --release --locked --no-default-features --manifest-path "$manifest"
+          tools/build-sysroot.sh
+          export RUSTLE_BACKEND="$PWD/crates/backend/target/release/librustc_codegen_rustle.so"
+          export RUSTLE_SYSROOT="$PWD/target/sysroot"
+          python3 tools/verify-cranelift.py --fetch
+          PYTHONPATH=tests python3 -m unittest -v test_cranelift_cli

@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+"""Pass the selected Cranelift backend to rustdoc and its doctest compiler."""
+from pathlib import Path
+import runpy
+import sys
+
+cli = runpy.run_path(str(Path(__file__).with_name("rustle-cli.py")))
+try:
+    cli["clif_rustdoc"](sys.argv[1:])
+except (cli["Error"], KeyError, OSError, ValueError) as exc:
+    sys.exit(f"rustle: {exc}")

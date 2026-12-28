@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Cargo runs this for host build scripts as well as target library crates.
+set -euo pipefail
+compiler=$1
+shift
+for arg; do
+    case "$arg" in
+        *codegen-backend*|*linker-plugin-lto*|*linker-features*|*linker=*|*-fuse-ld=*)
+            echo 'Conflicting compiler or linker configuration' >&2
+            exit 1 ;;
+    esac
+done
+exec "$compiler" "$@" "-Zcodegen-backend=${RUSTLE_BUILD_CLIF:?}" \
+    -Clinker=gcc -Clinker-features=-lld -Clink-arg=-fuse-ld=bfd

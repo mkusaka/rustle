@@ -1,0 +1,37 @@
+# Rebuilding Rust's standard library with Cranelift
+
+Rustle can use a separate set of target libraries built from the matching Rust sources. The target is `x86_64-unknown-linux-gnu`. Follow the [project setup](../README.md) to build Rustle and its adapter. Use a trusted compiler and matching backend. All commands below start in the repository root.
+
+## Distribution backend
+
+```sh
+rustup component add --toolchain nightly-2026-11-13 rust-src rustc-codegen-cranelift-preview
+unset RUSTLE_STD_RUSTC RUSTLE_CLIF_BACKEND RUSTLE_MODE RUSTLE_OHM_MIR
+tools/build-sysroot.sh
+export RUSTLE_ENGINE=cranelift RUSTLE_SYSROOT="$PWD/target/sysroot"
+cargo +nightly-2026-11-13 rustle test --manifest-path examples/hosted/Cargo.toml
+```
+
+This route uses the distributed Cranelift backend's abort strategy. The CLI uses subprocess isolation for tests, including `#[should_panic]`. Ordinary panics terminate the process. `catch_unwind` cannot recover and cleanup on panic is unavailable. A panic in a procedural macro compiled with this strategy may terminate rustc. The distributed Cranelift backend can invoke LLVM to assemble Rust assembly blocks. Use the custom backend below to route assembly through GNU as.
+
+## Experimental unwinding
+
+The compiler sources shipped with the pinned `rustc-dev` include the Cranelift backend and its dependency lockfile. [The backend builder](../tools/build-cranelift.sh) enables `unwinding` and `inline_asm_sym`, sets `CG_CLIF_FORCE_GNU_AS=1` at backend build time, rejects unsupported LLVM intrinsics during code generation and tests both inline and global assembly. This needs the same components as above plus `rustc-dev`. Cargo may download locked dependencies on the first run.
+
+```sh
+tools/build-cranelift.sh
+export RUSTLE_CLIF_BACKEND="$PWD/target/tools/librustc_codegen_cranelift.so"
+tools/build-sysroot.sh target/sysroot-unwind
+export RUSTLE_ENGINE=cranelift RUSTLE_SYSROOT="$PWD/target/sysroot-unwind"
+cargo +nightly-2026-11-13 rustle test --manifest-path examples/hosted/Cargo.toml
+```
+
+An external backend needs a sibling file named by appending `.rustc-version` to the full library name. The builder writes the exact bytes of the selected compiler's `-vV` output, including its trailing newline. The stamp identifies a trusted build configured for unwinding. A version match alone cannot guarantee compatibility with a different compiler build. Keep the backend, stamp, compiler, Rustle plugin and sysroot together.
+
+## What the script checks
+
+[The sysroot builder](../tools/build-sysroot.sh) runs Cargo offline against the compiler's vendored `library/sysroot` workspace. The compiler wrapper selects Cranelift for target crates and host build scripts and selects GCC with GNU ld.bfd for linking. Target crates get an empty sysroot during compilation so they cannot resolve the installed Rust standard library. The compiler-only `proc_macro` bridge is built at optimization level zero to reduce bootstrap time. Only freshly generated target rlibs and metadata are staged. Cargo's host build scripts still bootstrap against the compiler's own host libraries.
+
+The builder validates core, compiler builtins, allocation, the standard library, panic runtimes, proc-macro support and libtest. It executes allocation and expected-panic tests before publishing the directory. The unwinding route additionally checks a destructor during panic recovery. `rustle-sysroot.json` records the compiler version, target, backend name and SHA-256 digest, panic strategy and built crate names. Always use a new destination to avoid mixing revisions.
+
+The standard rustup compiler process can still load LLVM, and its prebuilt host libraries may contain LLVM-generated code. To use another matching compiler, set `RUSTLE_STD_RUSTC` to its absolute executable path. The build uses that compiler's Cargo, sources, host libraries and backend. See [the host bootstrap](../tools/bootstrap-host.sh) and [portable build](../tools/build-portable.sh). Rebuilding a sysroot does not guarantee that every Rust feature is implemented by Cranelift or Quick.
