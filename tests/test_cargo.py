@@ -132,6 +132,31 @@ class CargoIntegration(unittest.TestCase):
         leaf.write_text(original)
         self.cargo("run", expected=43)
 
+    def test_cross_crate_edits_against_clean_builds(self):
+        self.fixture("workspace")
+        self.env.update(RUSTLE_MODE="daemon", RUSTLE_TRACE="1",
+                        RUSTLE_SOCKET=str(self.root / "ipc" / "d"))
+        self.cargo("run", expected=42)
+        self.addCleanup(self.cargo, "daemon", "stop")
+        leaf = self.root / "leaf/src/lib.rs"
+        middle = self.root / "lib/src/lib.rs"
+
+        def compare(tag, expected, *flags):
+            self.cargo("run", *flags, expected=expected)
+            self.env["RUSTLE_MODE"] = "oneshot"
+            self.cargo("run", "--target-dir", "clean-" + tag, *flags, expected=expected)
+            self.env["RUSTLE_MODE"] = "daemon"
+
+        compare("feature", 40, "--features", "alternate")
+        leaf.write_text("#![no_std]\npub type Byte = bool;\n"
+                        "pub fn choose(x: Byte) -> Byte { !x }\n")
+        middle.write_text("#![no_std]\npub fn dispatch(x: u8) -> u8 { "
+                          "if leaf::choose(x > 9) { 1 } else { 7 } }\n")
+        compare("signature", 7)
+        middle.write_text("#![no_std]\npub fn dispatch(x: u8) -> u8 { x }\n")
+        leaf.write_text("#![no_std]\n")
+        compare("removed", 41)
+
     def test_daemon_leaf_edit(self):
         self.fixture("workspace")
         self.env.update(RUSTLE_MODE="daemon", RUSTLE_TRACE="1",

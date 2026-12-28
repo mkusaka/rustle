@@ -99,9 +99,9 @@ class Rattle:
             with worker.output.open("rb") as before:
                 image = worker.compile(source(objects, entry))
                 if not os.path.samestat(os.fstat(before.fileno()), worker.output.stat()):
-                    return None
+                    return Linked(image, (worker, image))
         except (FileNotFoundError, BrokenPipeError):
             return None
         if len(image) != len(old):
-            return None
+            return Linked(image, (worker, image))
         return Patches(edits(old, image), (worker, image))

@@ -62,7 +62,29 @@ def _apply(image, edits):
     return bytes(result)
 
 
-def _publish(output, old, image, edits):
+class _Clone:
+    """A private anonymous snapshot, independent of any public hard links."""
+
+    def __init__(self, directory):
+        self.file = tempfile.TemporaryFile(dir=directory)
+
+    def __del__(self):
+        if hasattr(self, "file"):
+            self.file.close()
+
+
+def _reflink(destination, source):
+    try:
+        fcntl.ioctl(destination.fileno(), fcntl.FICLONE, source.fileno())
+        return True
+    except OSError:
+        # CoW is optional. A failed clone must not leave any stale bytes.
+        destination.seek(0)
+        destination.truncate(0)
+        return False
+
+
+def _publish(output, old, image, edits, base, retain):
     """Never patch a published inode. A failed write leaves the old file in place."""
     if not isinstance(image, bytes) or not image.startswith(b"\x7fELF"):
         raise ValueError("linker did not produce an ELF image")
@@ -81,28 +103,40 @@ def _publish(output, old, image, edits):
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
             valid = src.read(len(old) + 1) == old
     if valid and old == image:
-        return "unchanged", 0, 0
+        return "unchanged", 0, 0, 0, base
     staged = tempfile.NamedTemporaryFile(dir=path.parent, prefix=".rustle-", delete=False)
     try:
         with staged:
             # Cargo can remove the old executable before invoking rustc. In
             # that case use our committed in-memory image as the patch base.
             if old is not None and (valid or info is None) and edits is not None:
-                staged.write(old)
+                cloned = base is not None and _reflink(staged, base.file)
+                if not cloned:
+                    staged.write(old)
                 for offset, data in edits:
                     staged.seek(offset)
                     staged.write(data)
-                result = ("patch", sum(len(data) for _, data in edits), len(old))
+                result = ("patch", sum(len(data) for _, data in edits),
+                          0 if cloned else len(old), len(old) if cloned else 0)
             else:
                 staged.write(image)
-                result = ("full", 0, 0)
+                result = ("full", 0, 0, 0)
             staged.flush()
+            snapshot = None
+            if retain and hasattr(fcntl, "FICLONE") and (base or old is None):
+                try:
+                    snapshot = _Clone(path.parent)
+                    if not _reflink(snapshot.file, staged):
+                        snapshot = None
+                except OSError:
+                    snapshot = None
             os.fchmod(staged.fileno(), 0o755)
             os.fsync(staged.fileno())
         os.replace(staged.name, path)
-    finally:
+    except BaseException:
         Path(staged.name).unlink(missing_ok=True)
-    return result
+        raise
+    return (*result, snapshot)
 
 
 @dataclass
@@ -115,6 +149,7 @@ class _Snapshot:
     deps: dict
     objects: dict
     linked: Linked
+    base: _Clone | None
 
 
 @dataclass
@@ -199,7 +234,9 @@ class Cache:
                 patch = None
                 if previous and update and previous.linked.state is not None:
                     patch = update(objects, entry, previous.linked.state, dirty, removed)
-                if patch is not None:
+                if isinstance(patch, Linked):
+                    linked, mode, reason = patch, "full", "Rattle replaced or resized the image"
+                elif patch is not None:
                     edits = patch.edits
                     linked = Linked(_apply(previous.linked.image, edits), patch.state)
                     mode = "incremental"
@@ -210,11 +247,16 @@ class Cache:
                     linked = result if isinstance(result, Linked) else Linked(result)
             linked_at = time.perf_counter_ns()
             old = previous.linked.image if previous else None
-            publish, patch_bytes, copied_bytes = _publish(path, old, linked.image, edits)
-            target.previous = _Snapshot(session, entry, gen, hashes, bodies, deps, objects, linked)
+            publish, patch_bytes, copied_bytes, cloned_bytes, base = _publish(
+                path, old, linked.image, edits, previous.base if previous else None,
+                linked.state is not None,
+            )
+            target.previous = _Snapshot(session, entry, gen, hashes, bodies, deps, objects, linked, base)
             return dict(generation=gen, compiled=len(dirty), reused=len(objects)-len(dirty),
-                        sent=len(delta), removed=len(removed), link=mode, reason=reason,
+                        sent=len(delta), body_bytes=sum(len(v.encode()) for v in delta.values()),
+                        removed=len(removed), link=mode, reason=reason,
                         publish=publish, patch_bytes=patch_bytes, copied_bytes=copied_bytes,
+                        cloned_bytes=cloned_bytes,
                         compile_ns=compiled_at-start, link_ns=linked_at-compiled_at,
                         publish_ns=time.perf_counter_ns()-linked_at)
 

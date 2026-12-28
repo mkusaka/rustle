@@ -1,0 +1,38 @@
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from rustle.codegen import lower
+from rustle.daemon import Cache
+from rustle.engine import Rattle
+
+RATTLE = shutil.which(os.getenv("RUSTLE_RATTLE", "rattle"))
+
+
+def function(*instructions):
+    return json.dumps(dict(args=0, locals=["u8", "u8"], blocks=[instructions]))
+
+
+class Codegen(unittest.TestCase):
+    def test_invalid_input(self):
+        for instr in (["const", 0, 256], ["const", 1, -1], ["copy", 0, 2],
+                      ["mul", 0, 1, 0], ["jump", 0], ["const", 0, True]):
+            with self.subTest(instr=instr), self.assertRaises(ValueError):
+                lower("entry", function(instr, ["return", 0]))
+        for data in ("{", function(["jump", 1]), function(["const", 0, 1])):
+            with self.assertRaises(ValueError):
+                lower("entry", data)
+
+    @unittest.skipUnless(RATTLE, "Rattle required")
+    def test_wrapping_arithmetic(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "program"
+            for op, a, b, expected in [("add", 255, 2, 1), ("sub", 0, 1, 255)]:
+                value = function(["const", 0, a], ["const", 1, b],
+                                 [op, 0, 0, 1], ["return", 0])
+                Cache(lower, Rattle(RATTLE, False)).build("test", {"entry": value}, output)
+                self.assertEqual(subprocess.run([output], timeout=5).returncode, expected)

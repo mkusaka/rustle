@@ -1,0 +1,13 @@
+#!/bin/sh
+# Avoid starting Python for Cargo's host builds and compiler queries.
+target=no
+for arg in "$@"; do
+    case "$arg" in
+        -vV|-V|--version|--print|--print=*) exec "$@" ;;
+        --target|--target=*) target=yes ;;
+    esac
+done
+if [ "$target" = no ]; then
+    exec "$@"
+fi
+exec "${0%/*}/cargo-rustle" "$@"

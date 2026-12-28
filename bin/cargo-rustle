@@ -130,6 +130,7 @@ def configure(env, doctor=False):
     key.update(vv.encode())
     key.update(output(env.get("CARGO", "cargo"), "-V").encode())
     key.update(Path(__file__).read_bytes())
+    key.update((ROOT / "bin/rustle-wrapper").read_bytes())
     key.update(driver.read_bytes())
     for path in sorted((ROOT / "rustle").glob("*.py")):
         key.update(path.read_bytes())
@@ -217,7 +218,7 @@ def plan(command, args, env):
     out = str(Path(base).resolve() / "rustle" / key)
     env.update(CARGO_TARGET_DIR=out, CARGO_BUILD_BUILD_DIR=out,
                CARGO_PROFILE_DEV_PANIC="abort",
-               RUSTC_WRAPPER=str(Path(__file__).resolve()), RUSTLE_WRAPPING="1")
+               RUSTC_WRAPPER=str(ROOT / "bin/rustle-wrapper"), RUSTLE_WRAPPING="1")
     cmd = [cargo, "build" if command == "watch" else command, *flags, *tail]
     return cmd, Path(metadata["workspace_root"]), Path(metadata["target_directory"])
 

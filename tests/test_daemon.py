@@ -107,6 +107,25 @@ class CacheTests(unittest.TestCase):
             self.compile({"entry": "4"})
         self.assertEqual(alias.read_bytes(), before)
 
+    def test_private_reflink_and_copy_fallback(self):
+        # Simulate a CoW device even on CI runners backed by plain ext4.
+        def clone(dst, command, src):
+            os.pwrite(dst, os.pread(src, os.fstat(src).st_size, 0), 0)
+
+        with patch.object(daemon.fcntl, "FICLONE", 1, create=True):
+            with patch.object(daemon.fcntl, "ioctl", side_effect=clone):
+                self.compile({"entry": "1"})
+                self.output.unlink()
+                result = self.compile({"entry": "2"})
+                self.assertEqual(result["copied_bytes"], 0)
+                self.assertEqual(result["cloned_bytes"], self.output.stat().st_size)
+            with patch.object(daemon.fcntl, "ioctl", side_effect=OSError("not supported")):
+                result = self.compile({"entry": "3"})
+                self.assertEqual(result["copied_bytes"], self.output.stat().st_size)
+                self.assertEqual(result["cloned_bytes"], 0)
+        expected = FixtureLinker()({"entry": compile_constant("entry", "3")}, "entry")
+        self.assertEqual(self.output.read_bytes(), expected.image)
+
     def test_missing_output_uses_private_base(self):
         self.compile({"entry": "1"})
         self.output.unlink()
