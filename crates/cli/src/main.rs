@@ -384,13 +384,10 @@ fn check_compiler(
         let marker = format!("RUSTLE_RUSTC_V1\0{}\n\0", version.trim_end());
         let bytes = fs::read(backend)?;
         let capability = b"RUSTLE_CLIF_V1\0\0";
-        if clif && !bytes.windows(capability.len()).any(|w| w == capability) {
+        if clif && memchr::memmem::find(&bytes, capability).is_none() {
             return Err("rebuild Rustle backend with Cranelift support".into());
         }
-        if !bytes
-            .windows(marker.len())
-            .any(|part| part == marker.as_bytes())
-        {
+        if memchr::memmem::find(&bytes, marker.as_bytes()).is_none() {
             return Err(
                 format!("backend/compiler mismatch; select RUSTLE_TOOLCHAIN={NIGHTLY} or rebuild the backend with matching rustc-dev").into(),
             );

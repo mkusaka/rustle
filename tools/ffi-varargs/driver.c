@@ -88,3 +88,50 @@ int check_stack_args(void) {
     if (rust_packed(1, 2, 3, 4, 5, 6, 7, packed, 8) != 279) return 3;
     return 0;
 }
+
+// Nine doubles leave an eight-byte stack argument before the i128. Its
+// padding does not consume an integer register or advance the va_list.
+#define FLOATS double f0, double f1, double f2, double f3, double f4, \
+               double f5, double f6, double f7, double f8
+extern __uint128_t rust_mixed(FIVE, FLOATS, __uint128_t, ...);
+__uint128_t c_mixed(FIVE, FLOATS, __uint128_t x, ...) {
+    va_list ap;
+    va_start(ap, x);
+    uint64_t first = va_arg(ap, uint64_t);
+    uint64_t second = va_arg(ap, uint64_t);
+    va_end(ap);
+    return x + a + 2*b + 3*c + 4*d + 5*e
+             + (uint64_t)(f0+f1+f2+f3+f4+f5+f6+f7+f8) + first + 2*second;
+}
+__uint128_t check_mixed(__uint128_t x) {
+    return rust_mixed(1, 2, 3, 4, 5, 1., 2., 3., 4., 5., 6., 7., 8., 9., x,
+                      UINT64_C(7), UINT64_C(8));
+}
+
+typedef struct __attribute__((aligned(32))) { uint64_t lo, hi; } Aligned;
+typedef struct __attribute__((aligned(64))) { uint64_t lo, hi; } CacheLine;
+extern uint64_t rust_aligned(SEVEN, Aligned, uint64_t);
+
+uint64_t c_aligned(SEVEN, Aligned x, uint64_t z) {
+    return a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g + x.lo + 11*x.hi + z;
+}
+
+uint64_t check_aligned(void) {
+    Aligned pair = {10, 11};
+    return rust_aligned(1, 2, 3, 4, 5, 6, 7, pair, 8);
+}
+
+uint64_t c_cacheline(CacheLine x, Callback callback) {
+    return callback(x.lo + 11*x.hi);
+}
+
+// Measure the incoming frame itself. Taking &x in C may instead observe
+// an aligned local copy made by the compiler.
+__asm__(".pushsection .text\n"
+        ".globl c_stack_mask\n"
+        ".type c_stack_mask,@function\n"
+        "c_stack_mask:\n"
+        "lea 8(%rsp), %rax\n"
+        "and $63, %eax\n"
+        "ret\n"
+        ".popsection\n");

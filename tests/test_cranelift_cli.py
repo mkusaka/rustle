@@ -207,8 +207,13 @@ class CraneliftCLI(unittest.TestCase):
         stamp.write_text(version)
         manifest = dict(version=version.strip(), backend="cranelift",
                         target="x86_64-unknown-linux-gnu", panic="unwind",
-                        backend_sha256="0" * 64)
-        (self.root / "rustle-sysroot.json").write_text(json.dumps(manifest))
+                        backend_sha256="0" * 64, crates=["core"])
+        producer = self.root / "rustle-sysroot.json"
+        producer.write_text(json.dumps(manifest))
+        consumer = dict(manifest, producer_version=manifest["version"],
+                        producer_backend_sha256=manifest["backend_sha256"],
+                        producer_manifest_sha256=hashlib.sha256(producer.read_bytes()).hexdigest())
+        (self.root / "rustle-consumer.json").write_text(json.dumps(consumer))
         home = self.root / "cache"
         home.mkdir(mode=0o700)
         counter = self.root / "hashes"
@@ -268,6 +273,12 @@ class CraneliftCLI(unittest.TestCase):
         plugin.write_bytes(marker.replace(b"RUSTC", b"XXXXX"))
         os.utime(plugin, ns=(times.st_atime_ns, times.st_mtime_ns))
         reject("backend/compiler mismatch", 8)
+
+        # Producer bytes are checked in-process on every invocation. JSON
+        # whitespace changes invalidate a pairing even when all fields match.
+        env.pop("RUSTLE_BACKEND")
+        producer.write_text(json.dumps(manifest) + "\n")
+        reject("pairing mismatch", 8)
 
     def test_paired_manifest(self):
         self.require_clif()

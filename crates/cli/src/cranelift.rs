@@ -1,6 +1,7 @@
 //! The target uses Rustle. Host tools and rustdoc-generated test programs
 //! select the same Cranelift dylib directly.
 use super::{Result, TARGET, identify, option, var};
+use sha2::{Digest, Sha256};
 use std::{
     collections::hash_map::DefaultHasher,
     env, fs,
@@ -84,9 +85,8 @@ fn commit(version: &serde_json::Value) -> Option<&str> {
 // exact manifest intact and pin both to the same compiler source revision.
 fn manifest(root: &Path, key: &mut DefaultHasher, panic: &str) -> Result<serde_json::Value> {
     let stamp = root.join("rustle-sysroot.json");
-    let producer: serde_json::Value = serde_json::from_slice(
-        &fs::read(&stamp).map_err(|_| "missing RUSTLE_SYSROOT/rustle-sysroot.json")?,
-    )?;
+    let bytes = fs::read(&stamp).map_err(|_| "missing RUSTLE_SYSROOT/rustle-sysroot.json")?;
+    let producer: serde_json::Value = serde_json::from_slice(&bytes)?;
     identify(&stamp, key)?;
     let path = root.join("rustle-consumer.json");
     if !path.try_exists()? {
@@ -94,7 +94,8 @@ fn manifest(root: &Path, key: &mut DefaultHasher, panic: &str) -> Result<serde_j
     }
     identify(&path, key)?;
     let consumer: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
-    if consumer["producer_manifest_sha256"] != sha256(&stamp)?
+    // Authenticate exactly what we parsed, even if the producer file changes.
+    if consumer["producer_manifest_sha256"] != format!("{:x}", Sha256::digest(&bytes))
         || consumer["producer_version"] != producer["version"]
         || consumer["producer_backend_sha256"] != producer["backend_sha256"]
         || !producer["backend_sha256"]

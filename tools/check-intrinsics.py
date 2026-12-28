@@ -617,6 +617,100 @@ def simd(root):
                 InlineAsmOptions::NOSTACK | InlineAsmOptions::PURE | InlineAsmOptions::NOMEM,
             );
         }
+        "llvm.x86.avx512.vp2intersect.d.128" | "llvm.x86.avx512.vp2intersect.d.256"
+        | "llvm.x86.avx512.vp2intersect.d.512" | "llvm.x86.avx512.vp2intersect.q.128"
+        | "llvm.x86.avx512.vp2intersect.q.256" | "llvm.x86.avx512.vp2intersect.q.512" => {
+            intrinsic_args!(fx, args => (a, b); intrinsic);
+            let (lanes, _) = a.layout().ty.simd_size_and_type(fx.tcx);
+            let ty = if lanes > 8 { types::I16 } else { types::I8 };
+            let zero = fx.bcx.ins().iconst(ty, 0);
+            let mut left = zero;
+            let mut right = zero;
+            // Each input lane gets one bit if any opposite lane matches.
+            // In particular duplicates on either side all contribute.
+            let ys: Vec<_> = (0..lanes).map(|j| b.value_lane(fx, j).load_scalar(fx)).collect();
+            for i in 0..lanes {
+                let x = a.value_lane(fx, i).load_scalar(fx);
+                let mut found = zero;
+                for (j, &y) in ys.iter().enumerate() {
+                    let equal = fx.bcx.ins().icmp(IntCC::Equal, x, y);
+                    let bit = fx.bcx.ins().iconst(ty, 1 << j);
+                    let hit = fx.bcx.ins().select(equal, bit, zero);
+                    found = fx.bcx.ins().bor(found, hit);
+                }
+                right = fx.bcx.ins().bor(right, found);
+                let any = fx.bcx.ins().icmp_imm_u(IntCC::NotEqual, found, 0);
+                let bit = fx.bcx.ins().iconst(ty, 1 << i);
+                let hit = fx.bcx.ins().select(any, bit, zero);
+                left = fx.bcx.ins().bor(left, hit);
+            }
+            for (i, value) in [left, right].into_iter().enumerate() {
+                let dst = ret.place_field(fx, FieldIdx::new(i));
+                dst.write_cvalue(fx, CValue::by_val(value, dst.layout()));
+            }
+        }
+        "llvm.x86.tbm.bextri.u32" | "llvm.x86.tbm.bextri.u64" => {
+            intrinsic_args!(fx, args => (a, ctrl); intrinsic);
+            let x = a.load_scalar(fx);
+            let control = ctrl.load_scalar(fx);
+            let ty = fx.bcx.func.dfg.value_type(x);
+            let start = fx.bcx.ins().band_imm_u(control, 255);
+            let upper = fx.bcx.ins().ushr_imm_u(control, 8);
+            let len = fx.bcx.ins().band_imm_u(upper, 255);
+            let width = fx.bcx.ins().iconst(ty, i64::from(ty.bits()));
+            let all = fx.bcx.ins().iconst(ty, -1);
+            let zero = fx.bcx.ins().iconst(ty, 0);
+            let high = fx.bcx.ins().ishl(all, len);
+            let short = fx.bcx.ins().bnot(high);
+            let full = fx.bcx.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, len, width);
+            let mask = fx.bcx.ins().select(full, all, short);
+            let shifted = fx.bcx.ins().ushr(x, start);
+            let value = fx.bcx.ins().band(shifted, mask);
+            let outside = fx.bcx.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, start, width);
+            let result = fx.bcx.ins().select(outside, zero, value);
+            ret.write_cvalue(fx, CValue::by_val(result, ret.layout()));
+        }
+        "llvm.x86.sse4a.extrq" | "llvm.x86.sse4a.extrqi"
+        | "llvm.x86.sse4a.insertq" | "llvm.x86.sse4a.insertqi" => {
+            let insert = intrinsic.contains(".insertq");
+            let a = codegen_operand(fx, &args[0].node);
+            let x = a.value_lane(fx, 0).load_scalar(fx);
+            let (len, idx) = if intrinsic.ends_with('i') {
+                let n = args.len();
+                let len = codegen_operand(fx, &args[n - 2].node).load_scalar(fx);
+                let idx = codegen_operand(fx, &args[n - 1].node).load_scalar(fx);
+                (len, idx)
+            } else {
+                let b = codegen_operand(fx, &args[1].node);
+                let ctrl = if insert {
+                    b.value_lane(fx, 1).load_scalar(fx)
+                } else {
+                    b.force_stack(fx).0.load(fx, types::I64, MemFlagsData::trusted())
+                };
+                (ctrl, fx.bcx.ins().ushr_imm_u(ctrl, 8))
+            };
+            // Shifts of i64 use the low six bits of the count. A zero
+            // length denotes 64 bits, so the right shift must be zero.
+            let shift = fx.bcx.ins().ineg(len);
+            let all = fx.bcx.ins().iconst(types::I64, -1);
+            let mask = fx.bcx.ins().ushr(all, shift);
+            let result = if insert {
+                let b = codegen_operand(fx, &args[1].node);
+                let y = b.value_lane(fx, 0).load_scalar(fx);
+                let mask = fx.bcx.ins().ishl(mask, idx);
+                let keep = fx.bcx.ins().band_not(x, mask);
+                let data = fx.bcx.ins().ishl(y, idx);
+                let bits = fx.bcx.ins().band(data, mask);
+                fx.bcx.ins().bor(keep, bits)
+            } else {
+                let shifted = fx.bcx.ins().ushr(x, idx);
+                fx.bcx.ins().band(shifted, mask)
+            };
+            let layout = fx.layout_of(fx.tcx.types.i64);
+            let zero = fx.bcx.ins().iconst(types::I64, 0);
+            ret.place_lane(fx, 0).write_cvalue(fx, CValue::by_val(result, layout));
+            ret.place_lane(fx, 1).write_cvalue(fx, CValue::by_val(zero, layout));
+        }
         "llvm.x86.rdrand.16" | "llvm.x86.rdrand.32" | "llvm.x86.rdrand.64"
         | "llvm.x86.rdseed.16" | "llvm.x86.rdseed.32" | "llvm.x86.rdseed.64" => {
             // Hardware exposes independent data and success results. Consume
@@ -1095,7 +1189,7 @@ fn main() {{
 '''
         reject(name, source, "error: SSE4.2 string comparison requires a constant control")
 
-        for test in ("simd", "vnni"):
+        for test in ("simd", "vnni", "x86-bits"):
             binary = Path(folder) / test
             subprocess.run(
                 [*cmd, "--edition=2024", "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",

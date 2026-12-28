@@ -15,8 +15,10 @@ with tempfile.TemporaryDirectory() as tmp:
         subprocess.run(args, cwd=tmp, env=env, check=True, timeout=timeout)
 
     # Retain a real C frame on the panic path and emit unwind information.
-    run("gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fexceptions",
-        "-fno-optimize-sibling-calls", "-c", source / "driver.c", "-o", "driver.o")
+    subprocess.run(
+        ["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fexceptions",
+         "-fno-optimize-sibling-calls", "-c", "driver.c", "-o", Path(tmp).resolve() / "driver.o"],
+        cwd=source, env=env, check=True, timeout=120)
     for level in ("0", "3"):
         binary = Path(tmp) / "ffi-varargs"
         run(rustc, f"-Zcodegen-backend={backend}", "--edition=2024", "-Clinker=gcc",
