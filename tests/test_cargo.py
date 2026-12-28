@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "bin"
-CLI = BIN / "cargo-rustle"
+CLI = BIN / "rustle-cli.py"
 NIGHTLY = "nightly-2026-11-13"
 API = runpy.run_path(str(CLI))
 TRIPLE = API["TARGET"]

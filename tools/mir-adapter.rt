@@ -1,0 +1,314 @@
+// Rustle's scalar IR adapter for the upstream Rattle type definitions.
+// The wire representation is defined in rustle/direct.py. No source parsing.
+use backend::{Config, Program};
+use base::{ItemId, Name};
+use pool::Pool;
+use mir_library::{Bodies, Defined, Hint, Source, Stock};
+use std::sync::Arc;
+use cli::mir_file;
+use codegen::{Named, Unit};
+use limits::CompilationConfig;
+use mir::{
+    ArmBuf, BinaryOp, BodyBuf, Entry, Function, FunctionRef, Generics, IntTy, List,
+    Mode, Operand, PackedFunction, Rvalue, Statement, Ty, UnaryOp,
+};
+use std::io;
+
+const COUNTER: Ty = Ty::Int(IntTy::U32);
+const BYTE: Ty = Ty::Int(IntTy::U8);
+
+#[derive(Drop)]
+struct Input<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Input<'a> {
+    fn word(&mut self) -> Option<u32> {
+        let p = self.pos;
+        let v = self.data.get(p..p + 4)?;
+        self.pos += 4;
+        Some(u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+    }
+
+    fn below(&mut self, limit: u32) -> Option<u32> {
+        let n = self.word()?;
+        if n < limit { Some(n) } else { None }
+    }
+}
+
+fn symbol(n: u32) -> ItemId {
+    let root = ItemId::root("rustle");
+    if n == 0 { root.child("main") } else { root.child(&format!("f{n}")) }
+}
+
+fn binary(op: u32) -> Option<BinaryOp> {
+    Some(match op {
+        3 => BinaryOp::Add(Mode::Wrapping),
+        4 => BinaryOp::Sub(Mode::Wrapping),
+        5 => BinaryOp::BitAnd,
+        6 => BinaryOp::BitOr,
+        7 => BinaryOp::BitXor,
+        8 => BinaryOp::Eq,
+        9 => BinaryOp::Ne,
+        10 => BinaryOp::Lt,
+        11 => BinaryOp::Le,
+        12 => BinaryOp::Gt,
+        13 => BinaryOp::Ge,
+        _ => return None,
+    })
+}
+
+fn jump(block: &mut BodyBuf, pc: u32, dest: u32) {
+    block.push(&Statement::Assign(pc, Rvalue::Operand(Operand::Constant(COUNTER, dest as u64))));
+    block.push(&Statement::Exit(0));
+}
+
+fn read_block(
+    words: &mut Input<'_>, types: &[Ty], count: u32, blocks: u32,
+) -> Option<BodyBuf> {
+    let pc = types.len() as u32;
+    let mut code = BodyBuf::new();
+    loop {
+        let op = words.word()?;
+        match op {
+            14 => {
+                code.push(&Statement::Return(Operand::Copy(words.below(pc)?)));
+                break;
+            }
+            15 => {
+                jump(&mut code, pc, words.below(blocks)?);
+                break;
+            }
+            16 => {
+                let cond = Operand::Copy(words.below(pc)?);
+                let mut yes = BodyBuf::new();
+                let mut no = BodyBuf::new();
+                jump(&mut yes, pc, words.below(blocks)?);
+                jump(&mut no, pc, words.below(blocks)?);
+                code.push_cond(cond, &mut yes, &mut no);
+                break;
+            }
+            17 => {
+                let dst = words.below(pc)?;
+                let target = FunctionRef::Function(symbol(words.below(count)?), List::empty());
+                let n = words.below(65536)?;
+                let mut args = Vec::new();
+                for _i in 0..n {
+                    args.push(Operand::Copy(words.below(pc)?));
+                }
+                code.push(&Statement::Call(dst, target, List::new(&args)));
+                jump(&mut code, pc, words.below(blocks)?);
+                break;
+            }
+            _ => {
+                let dst = words.below(pc)?;
+                let value = if op == 0 {
+                    let ty = types[dst as usize];
+                    let limit = if ty == Ty::Bool { 2 } else { 256 };
+                    Rvalue::Operand(Operand::Constant(ty, words.below(limit)? as u64))
+                } else {
+                    let a = words.below(pc)?;
+                    let ty = types[a as usize];
+                    let lhs = Operand::Copy(a);
+                    match op {
+                        1 => Rvalue::Operand(lhs),
+                        2 => Rvalue::Unary(UnaryOp::Not, ty, lhs),
+                        _ => Rvalue::Binary(binary(op)?, ty, lhs, Operand::Copy(words.below(pc)?)),
+                    }
+                };
+                code.push(&Statement::Assign(dst, value));
+            }
+        }
+    }
+    Some(code)
+}
+
+fn function(words: &mut Input<'_>, id: u32, count: u32) -> Option<Named<PackedFunction>> {
+    let size = words.below(65536)?;
+    let argc = words.below(size)? as usize;
+    let mut types = Vec::new();
+    for _i in 0..size {
+        types.push(if words.below(2)? == 0 { BYTE } else { Ty::Bool });
+    }
+    if id == 0 && (argc != 0 || types[0] != BYTE) { return None; }
+    let blocks = words.below(65536)?;
+    if blocks == 0 { return None; }
+    let mut arms = ArmBuf::new();
+    for index in 0..blocks {
+        let mut block = read_block(words, &types, count, blocks)?;
+        arms.push_arm(List::new(&[index as u128]), &mut block);
+    }
+    let mut body = BodyBuf::new();
+    for i in argc..types.len() {
+        body.push(&Statement::Assign(i as u32, Rvalue::Operand(Operand::Constant(types[i], 0))));
+    }
+    body.push(&Statement::Assign(size, Rvalue::Operand(Operand::Constant(COUNTER, 0))));
+    let mut unexpected = BodyBuf::new();
+    unexpected.push(&Statement::Unreachable);
+    let mut dispatch = BodyBuf::new();
+    dispatch.push_switch(Operand::Copy(size), &mut arms, &mut unexpected);
+    body.push_loop(&mut dispatch);
+    types.push(COUNTER);
+    let (parameters, variables) = types.split_at(argc);
+    let f = Function {
+        generics: Generics { parameter_count: 0, terms: List::empty() },
+        parameters: List::new(parameters),
+        variables: List::new(variables),
+        result: variables[0],
+        entry: Entry::Start,
+        body: body.as_body(),
+    };
+    let name = if id == 0 { Name::new("rustle::main") } else { Name::new(&format!("rustle::f{id}")) };
+    Some(Named::new(symbol(id), name, PackedFunction::new(&f)))
+}
+
+fn decode(data: &[u8]) -> Option<Unit> {
+    let mut words = Input { data, pos: 0 };
+    if words.word()? != 0x31555352 { return None; }
+    let count = words.below(65536)?;
+    if count == 0 { return None; }
+    let mut functions = Vec::new();
+    for id in 0..count {
+        functions.push(function(&mut words, id, count)?);
+    }
+    if words.pos != data.len() { return None; }
+    Some(Unit::new(functions, Vec::new()))
+}
+
+fn emit(data: &[u8], compile: bool) -> Option<Vec<u8>> {
+    let unit = decode(data)?;
+    let units = vec![unit];
+    let limits = CompilationConfig::default();
+    if !compile {
+        return Some(mir_file::to_bytes(units, &[], symbol(0), limits));
+    }
+    let program = Program {
+        crates: units.as_slice(), main: symbol(0), limits,
+        hints: &[], assembly: &[],
+        runtime: codegen::runtime_config().with_stack_size(limits::DEFAULT_STACK_BYTES),
+    };
+    let config = Config::dev(backend::DEFAULT_FUEL);
+    match backend::build(program, config, &mut Vec::new(), &Pool::new(1)) {
+        Ok(result) => Some(result.bytes.to_vec()),
+        Err(_) => None,
+    }
+}
+
+fn write(bytes: &[u8]) -> Option<()> {
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let Ok(n) = io::write(1, &bytes[offset..]) else { return None };
+        if n == 0 { return None; }
+        offset += n;
+    }
+    Some(())
+}
+
+fn read(size: usize) -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    let mut buf = [0; 8192];
+    while data.len() < size {
+        let left = size - data.len();
+        let end = left.min(8192);
+        let Ok(n) = io::read(0, &mut buf[..end]) else { return None };
+        if n == 0 {
+            if data.is_empty() { return Some(data); }
+            return None;
+        }
+        data.extend_from_copies(&buf[..n]);
+    }
+    Some(data)
+}
+
+// Keep Quick's dependency graph and the runtime/link layout for a single output.
+// Each frame supplies the whole graph so a dead worker can always be replaced.
+fn incremental() -> Option<()> {
+    let pool = Pool::new(1);
+    let limits = CompilationConfig::default();
+    let runtime = codegen::runtime_config().with_stack_size(limits::DEFAULT_STACK_BYTES);
+    let mut linker = codegen::Program::new("rustle", limits, runtime);
+    let settings = objects::Settings {
+        crate_name: "rustle",
+        policy: objects::Policy::with_exposed(objects::DEFAULT_FUEL),
+        limits,
+    };
+    let mut kept = objects::Kept::new();
+    let empty = Bodies::new(Vec::new(), Vec::new(), Vec::new());
+    let below = Stock::new(Vec::new(), Vec::new());
+    let mut last = Bodies::new(Vec::new(), Vec::new(), Vec::new());
+    loop {
+        let header = read(4)?;
+        if header.is_empty() { return Some(()); }
+        let size = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        if size == 0 || size > 64 * 1024 * 1024 { return None; }
+        let unit = decode(&read(size)?)?;
+        let mut functions = Vec::new();
+        for f in unit.functions() {
+            functions.push(Defined {
+                id: f.id(),
+                name: f.name().clone(),
+                header: Some(codegen::without_body(f.item())),
+                source: Some(Source::new(f.item().clone(), Hint::UNMARKED)),
+            });
+        }
+        let bodies = Bodies::new(functions, Vec::new(), vec![symbol(0)]);
+        let changes = mir_library::changes_since(&last, &bodies);
+        let mut own = Stock::new(Vec::new(), Vec::new());
+        if !own.replace(&empty, &bodies) { return None; }
+        let patch = kept.patch(settings, &own, &below, &changes, &pool);
+        let reused: u32 = if patch.is_some() { 1 } else { 0 };
+        let built = match patch {
+            Some(result) => result,
+            None => kept.renew(settings, &bodies, &[], &pool).ok()?,
+        };
+        let update = linker.link_shared(vec![Arc::new(built.object)], &pool).ok()?;
+        last = bodies;
+        write(&(changes.len() as u32).to_le_bytes())?;
+        write(&reused.to_le_bytes())?;
+        match update {
+            link::Update::Whole(whole) => {
+                let bytes = whole.to_vec();
+                write(&0u32.to_le_bytes())?;
+                write(&(bytes.len() as u32).to_le_bytes())?;
+                write(&bytes)?;
+            }
+            link::Update::Patches(patches) => {
+                write(&1u32.to_le_bytes())?;
+                write(&(patches.len() as u32).to_le_bytes())?;
+                for patch in &patches {
+                    write(&patch.offset().to_le_bytes())?;
+                    write(&(patch.bytes().len() as u32).to_le_bytes())?;
+                    write(patch.bytes())?;
+                }
+            }
+        }
+    }
+}
+
+fn main() -> u8 {
+    let mut args = std::env::args();
+    let _name = args.next_bytes();
+    let compile = match args.next_bytes() {
+        Some(flag) => {
+            if flag == b"--incremental".as_slice() {
+                if args.next_bytes().is_some() { return 2; }
+                return if incremental().is_some() { 0 } else { 2 };
+            }
+            if flag != b"--compile".as_slice() { return 2; }
+            true
+        }
+        None => false,
+    };
+    if args.next_bytes().is_some() { return 2; }
+    let mut input = Vec::new();
+    let mut buf = [0; 8192];
+    loop {
+        let Ok(n) = io::read(0, &mut buf) else { return 1 };
+        if n == 0 { break; }
+        if input.len() + n > 64 * 1024 * 1024 { return 2; }
+        input.extend_from_copies(&buf[..n]);
+    }
+    let Some(result) = emit(&input, compile) else { return 2 };
+    if write(&result).is_some() { 0 } else { 1 }
+}

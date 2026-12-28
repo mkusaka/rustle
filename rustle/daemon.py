@@ -2,7 +2,7 @@
 
 compile_fn(name, body) produces a reusable object. link_fn(objects, entry)
 returns ELF bytes or Linked. A stateful linker can additionally implement
-update(objects, entry, old_state, changed, removed), returning Patches or None
+update(objects, entry, old_state, changed, removed), returning Patches, an ImageUpdate, a full Linked or None
 to request a full link. Objects and prior state must be treated as immutable.
 """
 
@@ -31,9 +31,91 @@ VERSION = 1
 MAX_FRAME = 64 << 20
 
 
+_BLOCK = 65536
+
+
+@dataclass(frozen=True)
+class Image:
+    """Immutable blocks shared with the last committed ELF, never the next worker write."""
+    blocks: tuple[bytes, ...]
+    length: int
+
+    @classmethod
+    def capture(cls, data, previous, offset=0, replacement=b""):
+        if not 0 <= offset <= len(data) - len(replacement):
+            raise ValueError("projection outside ELF")
+        old = previous.blocks if isinstance(previous, cls) else ()
+        blocks = []
+        end = offset + len(replacement)
+        with memoryview(data) as view, memoryview(replacement) as patch:
+            for i, start in enumerate(range(0, len(data), _BLOCK)):
+                stop = min(start+_BLOCK, len(data))
+                if start >= end or stop <= offset:
+                    block = view[start:stop]
+                elif offset <= start and stop <= end:
+                    block = patch[start-offset:stop-offset]
+                else:
+                    # Only two blocks can straddle the projected metadata.
+                    block = b"".join((view[start:max(start, offset)],
+                                      patch[max(start-offset, 0):stop-offset],
+                                      view[min(end, stop):stop]))
+                # startswith accepts a buffer and compares in C without a copy.
+                if i < len(old) and len(old[i]) == len(block) and old[i].startswith(block):
+                    blocks.append(old[i])
+                else:
+                    blocks.append(bytes(block))
+                del block
+        return cls(tuple(blocks), len(data))
+
+    def __len__(self):
+        return self.length
+
+    def region(self, start, stop):
+        """Read a contiguous range for ELF metadata parsing only."""
+        if not 0 <= start <= stop <= len(self):
+            raise ValueError("invalid image range")
+        parts = []
+        while start < stop:
+            index, within = divmod(start, _BLOCK)
+            parts.append(memoryview(self.blocks[index])[within:within+stop-start])
+            start += _BLOCK-within
+        return b"".join(parts)
+
+    def patched(self, edits):
+        """Apply ordered link::Patches, including overlapping and cross-block writes."""
+        changed = {}
+        for offset, data in edits:
+            if (type(offset) is not int or not isinstance(data, bytes)
+                    or not 0 <= offset <= self.length-len(data)):
+                raise ValueError("invalid native linker patch")
+            written = 0
+            while written < len(data):
+                i, within = divmod(offset+written, _BLOCK)
+                amount = min(_BLOCK-within, len(data)-written)
+                if i not in changed:
+                    changed[i] = bytearray(self.blocks[i])
+                changed[i][within:within+amount] = data[written:written+amount]
+                written += amount
+        blocks = list(self.blocks)
+        for i, block in changed.items():
+            if block != blocks[i]:
+                blocks[i] = bytes(block)
+        return Image(tuple(blocks), self.length)
+
+
+def _slice(image, start, stop):
+    # Only aligned blocks or pages are requested by diff and sparse detection.
+    if isinstance(image, Image):
+        block, index = divmod(start, _BLOCK)
+        if index + stop - start > _BLOCK:
+            raise ValueError("unaligned image block")
+        return image.blocks[block][index:index+stop-start]
+    return image[start:stop]
+
+
 @dataclass(frozen=True)
 class Linked:
-    image: bytes
+    image: bytes | Image
     state: object = None
 
 
@@ -41,6 +123,43 @@ class Linked:
 class Patches:
     edits: list[tuple[int, bytes]]
     state: object
+
+
+@dataclass(frozen=True)
+class ImageUpdate:
+    """An incremental linker that has already materialized its new image."""
+    image: bytes | Image
+    state: object
+
+
+def _diff(old, new):
+    """Compare entire chunks in C, scanning only changed pages byte by byte."""
+    if len(old) != len(new):
+        raise ValueError("incremental image resized")
+    edits = []
+    for chunk in range(0, len(old), _BLOCK):
+        if _slice(old, chunk, chunk+_BLOCK) == _slice(new, chunk, chunk+_BLOCK):
+            continue
+        for start in range(chunk, min(chunk+_BLOCK, len(old)), 4096):
+            a, b = _slice(old, start, start+4096), _slice(new, start, start+4096)
+            if a == b:
+                continue
+            i = 0
+            while i < len(a):
+                # Most of each dirty page also matches. Skip identical runs
+                # without walking each remaining byte in Python.
+                if a[i:i+256] == b[i:i+256]:
+                    i += 256
+                    continue
+                if a[i] == b[i]:
+                    i += 1
+                    continue
+                j = i + 1
+                while j < len(a) and a[j] != b[j]:
+                    j += 1
+                edits.append((start+i, b[i:j]))
+                i = j
+    return edits
 
 
 def _digest(text):
@@ -84,9 +203,54 @@ def _reflink(destination, source):
         return False
 
 
+_PAGE = 4096
+_ZERO = bytes(_PAGE)
+
+
+class _Sparse:
+    """Omit zero pages on filesystems without reflinks. Keep trap padding intact."""
+
+    def __init__(self, image):
+        self.holes = {i for i in range(0, len(image), _PAGE) if _slice(image, i, i+_PAGE) == _ZERO}
+
+    def after(self, image, edits):
+        # Only pages touched by this patch can become allocated or free.
+        updated = _Sparse(b"")
+        updated.holes = self.holes.copy()
+        for offset, data in edits:
+            for i in range(offset - offset % _PAGE, offset + len(data), _PAGE):
+                if _slice(image, i, i+_PAGE) == _ZERO:
+                    updated.holes.add(i)
+                else:
+                    updated.holes.discard(i)
+        return updated
+
+    def write(self, dst, image):
+        def write_range(start, end):
+            dst.seek(start)
+            if isinstance(image, Image):
+                while start < end:
+                    block, index = divmod(start, _BLOCK)
+                    dst.write(memoryview(image.blocks[block])[index:index+end-start])
+                    start += _BLOCK-index
+            else:
+                dst.write(memoryview(image)[start:end])
+
+        start = 0
+        for hole in sorted(self.holes):
+            if start < hole:
+                write_range(start, hole)
+            start = hole + _PAGE
+        if start < len(image):
+            write_range(start, len(image))
+        else:
+            dst.truncate(len(image))
+        return len(image) - len(self.holes) * _PAGE
+
+
 def _publish(output, old, image, edits, base, retain):
     """Never patch a published inode. A failed write leaves the old file in place."""
-    if not isinstance(image, bytes) or not image.startswith(b"\x7fELF"):
+    if not isinstance(image, (bytes, Image)) or len(image) < 4 or _slice(image, 0, 4) != b"\x7fELF":
         raise ValueError("linker did not produce an ELF image")
     path = Path(output)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -101,37 +265,49 @@ def _publish(output, old, image, edits, base, retain):
         # Check content, not only mtimes. Hard links are safe because we replace
         # the directory entry and never write through the old file descriptor.
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
-            valid = src.read(len(old) + 1) == old
+            blocks = old.blocks if isinstance(old, Image) else (old,)
+            valid = all(src.read(len(block)) == block for block in blocks) and not src.read(1)
     if valid and old == image:
         return "unchanged", 0, 0, 0, base
     staged = tempfile.NamedTemporaryFile(dir=path.parent, prefix=".rustle-", delete=False)
     try:
         with staged:
-            # Cargo can remove the old executable before invoking rustc. In
-            # that case use our committed in-memory image as the patch base.
-            if old is not None and (valid or info is None) and edits is not None:
-                cloned = base is not None and _reflink(staged, base.file)
-                if not cloned:
-                    staged.write(old)
+            # A missing output is normal when Cargo unlinks it. The base
+            # always comes from our private snapshot, never the public inode.
+            patch = old is not None and (valid or info is None) and edits is not None
+            cloned = patch and isinstance(base, _Clone) and _reflink(staged, base.file)
+            source = old if patch else image
+            sparse = None
+            if not cloned:
+                sparse = base if patch and isinstance(base, _Sparse) else _Sparse(source)
+                copied = sparse.write(staged, source)
+            if patch:
                 for offset, data in edits:
                     staged.seek(offset)
                     staged.write(data)
                 result = ("patch", sum(len(data) for _, data in edits),
-                          0 if cloned else len(old), len(old) if cloned else 0)
+                          0 if cloned else copied, len(old) if cloned else 0)
             else:
-                staged.write(image)
                 result = ("full", 0, 0, 0)
             staged.flush()
             snapshot = None
-            if retain and hasattr(fcntl, "FICLONE") and (base or old is None):
+            if retain and hasattr(fcntl, "FICLONE") and not isinstance(base, _Sparse):
                 try:
                     snapshot = _Clone(path.parent)
                     if not _reflink(snapshot.file, staged):
                         snapshot = None
                 except OSError:
                     snapshot = None
+            if retain and snapshot is None:
+                if sparse is None:
+                    snapshot = _Sparse(image)
+                else:
+                    snapshot = sparse.after(image, edits) if patch else sparse
             os.fchmod(staged.fileno(), 0o755)
-            os.fsync(staged.fileno())
+            # Only the explicit dev option omits the file durability barrier.
+            # Closing and atomically replacing the staged file remain mandatory.
+            if os.getenv("RUSTLE_SYNC", "1") != "0":
+                os.fsync(staged.fileno())
         os.replace(staged.name, path)
     except BaseException:
         Path(staged.name).unlink(missing_ok=True)
@@ -149,7 +325,7 @@ class _Snapshot:
     deps: dict
     objects: dict
     linked: Linked
-    base: _Clone | None
+    base: _Clone | _Sparse | None
 
 
 @dataclass
@@ -236,6 +412,12 @@ class Cache:
                     patch = update(objects, entry, previous.linked.state, dirty, removed)
                 if isinstance(patch, Linked):
                     linked, mode, reason = patch, "full", "Rattle replaced or resized the image"
+                elif isinstance(patch, ImageUpdate):
+                    # The Rattle worker already returned the complete result.
+                    # Avoid duplicating it twice to reconstruct the same bytes.
+                    edits = _diff(previous.linked.image, patch.image)
+                    linked = Linked(patch.image, patch.state)
+                    mode = "incremental"
                 elif patch is not None:
                     edits = patch.edits
                     linked = Linked(_apply(previous.linked.image, edits), patch.state)
@@ -252,13 +434,21 @@ class Cache:
                 linked.state is not None,
             )
             target.previous = _Snapshot(session, entry, gen, hashes, bodies, deps, objects, linked, base)
+            metrics = getattr(linked.state, "metrics", {}) if mode != "cached" else {}
             return dict(generation=gen, compiled=len(dirty), reused=len(objects)-len(dirty),
                         sent=len(delta), body_bytes=sum(len(v.encode()) for v in delta.values()),
                         removed=len(removed), link=mode, reason=reason,
                         publish=publish, patch_bytes=patch_bytes, copied_bytes=copied_bytes,
                         cloned_bytes=cloned_bytes,
+                        synced=publish != "unchanged" and os.getenv("RUSTLE_SYNC", "1") != "0",
+                        snapshot_bytes=(sum(len(block) for i, block in enumerate(linked.image.blocks)
+                                            if not isinstance(old, Image) or i >= len(old.blocks)
+                                            or block is not old.blocks[i])
+                                        if isinstance(linked.image, Image) else 0),
+                        sparse_bytes=(len(old)-copied_bytes-cloned_bytes if publish == "patch" else 0),
                         compile_ns=compiled_at-start, link_ns=linked_at-compiled_at,
-                        publish_ns=time.perf_counter_ns()-linked_at)
+                        publish_ns=time.perf_counter_ns()-linked_at,
+                        **{k: metrics[k] for k in ("kept_patch", "mir_changes") if k in metrics})
 
 
 def _send(stream, **fields):
@@ -297,6 +487,9 @@ def _process(cache, reader, writer, identity=None):
                 count = len(cache.targets)
             _send(writer, targets=count, pid=os.getpid(), identity=identity)
         elif op == "begin":
+            if "identity" in msg and msg["identity"] != identity:
+                raise RuntimeError("stale daemon, run cargo rustle daemon stop")
+
             def request(names):
                 _send(writer, need=names)
                 response = _receive(reader)

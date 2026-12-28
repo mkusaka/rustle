@@ -10,27 +10,44 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check pinned actions
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/pinact.tgz" https://github.com/suzuki-shunsuke/pinact/releases/download/v5.0.2/pinact_linux_amd64.tar.gz
+          echo "7f003d8f51e984c2264d2009d430e3e0e87ae404a0e2dc2a9a277b0f731bf5b7  $RUNNER_TEMP/pinact.tgz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/pinact.tgz" -C "$RUNNER_TEMP" pinact
+          export PATH="$RUNNER_TEMP:$PATH"
+          pinact run --fix=false --no-api
+          cp .github/workflows/test.yml "$RUNNER_TEMP/test.yml"
+          pinact run -u "$RUNNER_TEMP/test.yml"
+          cmp -s .github/workflows/test.yml "$RUNNER_TEMP/test.yml" || echo "::notice::An action update is available"
       - name: Install pinned compiler and build plugin
         run: |
           rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,llvm-tools-preview,rustfmt,clippy
-          cargo +nightly-2026-11-13 fmt --manifest-path crates/backend/Cargo.toml --check
+          for crate in codegen transport backend cli; do
+            manifest="crates/$crate/Cargo.toml"
+            cargo +nightly-2026-11-13 fmt --manifest-path "$manifest" --check
+            cargo +nightly-2026-11-13 clippy --manifest-path "$manifest" --locked --all-targets -- -D warnings
+          done
           cargo +nightly-2026-11-13 build --manifest-path crates/backend/Cargo.toml --locked --quiet
-          cargo +nightly-2026-11-13 clippy --manifest-path crates/backend/Cargo.toml --locked --all-targets -- -D warnings
+          cargo +nightly-2026-11-13 build --manifest-path crates/cli/Cargo.toml --locked --release --quiet
       - name: Run plugin tests with nextest
         run: |
           curl -fsSL --retry 3 https://get.nexte.st/0.9.154/linux -o "$RUNNER_TEMP/nextest.tgz"
           echo "4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31  $RUNNER_TEMP/nextest.tgz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/nextest.tgz" -C "$RUNNER_TEMP" cargo-nextest
-          PATH="$RUNNER_TEMP:$PATH" cargo +nightly-2026-11-13 nextest run --manifest-path crates/backend/Cargo.toml --locked
+          export PATH="$RUNNER_TEMP:$PATH"
+          for crate in codegen transport backend cli; do
+            cargo +nightly-2026-11-13 nextest run --manifest-path "crates/$crate/Cargo.toml" --locked
+          done
       - name: Check Rattle and Ohm distributions
         run: |
+          tools/bootstrap.sh
+          echo "RUSTLE_RATTLE=$PWD/target/tools/rattle" >> "$GITHUB_ENV"
+          echo "RUSTLE_MIR_ADAPTER=$PWD/target/tools/rustle-mir-adapter" >> "$GITHUB_ENV"
+          echo "RUSTLE_VERIFIED=$PWD/target/tools/verified" >> "$GITHUB_ENV"
           cd "$RUNNER_TEMP"
-          release=https://github.com/rattle-foundation/rattle/releases/download/v0.1.0-preview.4
-          curl -fsSL --retry 3 -o rattle.tar.xz "$release/rattle-x86_64-linux.tar.xz"
-          echo "28c8ecdd1abdf68c17d87b962b176458b3c00cf6e19b6eb7bab692b1baa77ef8  rattle.tar.xz" | sha256sum --check
-          tar -xJf rattle.tar.xz --occurrence=1 rattle-x86_64-linux/rattle
-          echo "92172bca5632c6940f13a93da7af946df35c637191c1d41e501b0d5a80ff3570  rattle-x86_64-linux/rattle" | sha256sum --check
-          echo "RUSTLE_RATTLE=$RUNNER_TEMP/rattle-x86_64-linux/rattle" >> "$GITHUB_ENV"
           version=ohm-1.100.0-18
           curl -fsSL --retry 3 -o ohm.tgz "https://labs.astral.sh/ohm/releases/$version/$version-x86_64-unknown-linux-gnu.tar.gz"
           echo "6309c570aa970ced9ab285fd41d84716cee404fc5056f23d0d933699d57acda7  ohm.tgz" | sha256sum --check
@@ -39,4 +56,7 @@ jobs:
           rustup toolchain link ohm "$RUNNER_TEMP/ohm"
           rustc +ohm -V
       - name: Exercise compiler, Cargo and incremental builds
-        run: python3 -m unittest discover -s tests -v
+        run: |
+          python3 -m unittest discover -s tests -v
+          python3 tools/bench.py -n 3 --mir
+          python3 tools/bench.py -n 3 --mir --ohm

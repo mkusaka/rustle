@@ -92,7 +92,7 @@ impl CodegenBackend for Backend {
                 sess.dcx()
                     .fatal("Rustle libraries must be compiled with -Zalways-encode-mir");
             }
-            return Box::new(None::<String>);
+            return Box::new(None::<lower::Program>);
         }
         Box::new(Some(lower::program(tcx)))
     }
@@ -105,10 +105,10 @@ impl CodegenBackend for Backend {
         outputs: &OutputFilenames,
         info: &CrateInfo,
     ) -> (CompiledModules, WorkProductMap) {
-        let program = *ongoing.downcast::<Option<String>>().unwrap();
+        let program = *ongoing.downcast::<Option<lower::Program>>().unwrap();
         if let Some(program) = program {
             if let Some(path) = env::var_os("RUSTLE_MIR_OUT") {
-                fs::write(path, &program)
+                fs::write(path, program.json())
                     .unwrap_or_else(|e| sess.dcx().fatal(format!("Rustle IR write failed: {e}")));
             }
             if info.crate_types == [CrateType::Executable] && outputs.outputs.should_link() {
@@ -153,7 +153,25 @@ impl CodegenBackend for Backend {
     }
 }
 
-fn compile(sess: &Session, program: String, output: PathBuf) {
+fn compile(sess: &Session, program: lower::Program, output: PathBuf) {
+    if env::var_os("RUSTLE_ENGINE").is_none_or(|v| v == "rattle" || v == "direct")
+        && (env::var_os("RUSTLE_DRIVER").is_none()
+            || env::var_os("RUSTLE_BUILTIN_DRIVER").is_some_and(|v| v == "1"))
+    {
+        let result = if env::var_os("RUSTLE_MODE").is_some_and(|v| v == "daemon") {
+            rustle_transport::compile_incremental(&program.functions, &output, program.mir_ns)
+        } else {
+            rustle_transport::compile_measured(&program.json(), &output, program.mir_ns)
+        };
+        result.unwrap_or_else(|err| {
+            sess.dcx()
+                .fatal(format!("Rustle compilation failed: {err}"))
+        });
+        sess.dcx().emit_artifact_notification(&output, "link");
+        return;
+    }
+    // Custom drivers and optional reference engines retain the file-based ABI.
+    let program = program.json();
     let driver =
         env::var_os("RUSTLE_DRIVER").unwrap_or_else(|| sess.dcx().fatal("RUSTLE_DRIVER not set"));
     let mut path = output.as_os_str().to_os_string();

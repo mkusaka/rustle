@@ -1,0 +1,528 @@
+//! Cargo external command and rustc wrapper. Keep the common dev build to one
+//! Cargo invocation, with a cold compiler compatibility check per installation.
+mod ohm;
+mod watch;
+
+use std::{
+    collections::hash_map::DefaultHasher,
+    env, fs,
+    hash::{Hash, Hasher},
+    io,
+    os::unix::{fs::MetadataExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Command, ExitCode},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const TARGET: &str = "x86_64-unknown-linux-gnu";
+const NIGHTLY: &str = "nightly-2026-11-13";
+
+fn var(k: &str) -> String {
+    env::var(k).unwrap_or_default()
+}
+
+fn option<'a>(args: &'a [String], key: &str) -> Result<Option<&'a str>> {
+    for (i, arg) in args.iter().enumerate() {
+        if arg == key {
+            return Ok(Some(
+                args.get(i + 1)
+                    .ok_or_else(|| format!("missing argument to {key}"))?,
+            ));
+        }
+        if let Some(value) = arg.strip_prefix(key).and_then(|s| s.strip_prefix('=')) {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
+}
+
+fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
+    let mut cmd = Command::new(compiler);
+    cmd.args(flags);
+    let query = flags.iter().any(|f| {
+        matches!(f.as_str(), "-vV" | "-V" | "--version" | "--print") || f.starts_with("--print=")
+    });
+    if !query
+        && option(flags, "--crate-name")?.is_some()
+        && let Some(target) = option(flags, "--target")?
+    {
+        if target != TARGET {
+            return Err("unsupported target".into());
+        }
+        if flags.iter().any(|f| f.contains("codegen-backend")) {
+            return Err("conflicting backend in rustflags".into());
+        }
+        if flags
+            .iter()
+            .any(|f| f.trim_start_matches("-C").starts_with("panic=") && !f.ends_with("=abort"))
+        {
+            return Err("Rustle requires panic=abort".into());
+        }
+        let kind = option(flags, "--crate-type")?;
+        if var("RUSTLE_OHM_MIR") == "1" {
+            if kind != Some("bin") {
+                return Err("Ohm MIR mode requires a single binary".into());
+            }
+            return ohm::build(compiler, flags);
+        }
+        if matches!(kind, Some("lib" | "rlib")) {
+            cmd.env_remove("RUSTLE_MIR_OUT");
+        }
+        cmd.arg(format!("-Zcodegen-backend={}", env::var("RUSTLE_BACKEND")?))
+            .args(["-Zalways-encode-mir", "-Cpanic=abort"]);
+    }
+    Err(cmd.exec().into())
+}
+
+fn identify(path: &Path, key: &mut DefaultHasher) -> Result<()> {
+    let info = fs::metadata(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    (
+        path,
+        info.dev(),
+        info.ino(),
+        info.len(),
+        info.ctime(),
+        info.ctime_nsec(),
+        info.mtime(),
+        info.mtime_nsec(),
+    )
+        .hash(key);
+    Ok(())
+}
+
+fn executable(name: &str) -> Result<PathBuf> {
+    let path = Path::new(name);
+    if path.components().count() > 1 {
+        return Ok(path.canonicalize()?);
+    }
+    env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join(name))
+        .find(|p| p.is_file() && p.metadata().is_ok_and(|m| m.mode() & 0o111 != 0))
+        .ok_or_else(|| format!("missing executable {name}").into())
+}
+
+fn home(key: &str, default: &str) -> Result<PathBuf> {
+    if let Some(value) = env::var_os(key) {
+        Ok(value.into())
+    } else {
+        Ok(PathBuf::from(env::var("HOME")?).join(default))
+    }
+}
+
+fn toolchain(name: &str) -> Result<PathBuf> {
+    let path = home("RUSTUP_HOME", ".rustup")?.join("toolchains");
+    if !name.contains('/') && !matches!(name, "." | "..") {
+        for candidate in [path.join(name), path.join(format!("{name}-{TARGET}"))] {
+            if candidate.join("bin/rustc").is_file() {
+                // Keep the rustup link name for custom toolchains such as Ohm.
+                return Ok(std::path::absolute(candidate)?);
+            }
+        }
+    }
+    Err(format!("rustup toolchain {name} not installed").into())
+}
+
+fn check_compiler(
+    cargo: Option<&Path>,
+    compiler: &Path,
+    libs: &std::ffi::OsStr,
+    backend: &Path,
+    bridge: bool,
+    stamp: &Path,
+) -> Result<bool> {
+    // Never trust a stamp inside a package's target directory.
+    match fs::read_to_string(stamp).as_deref() {
+        Ok("ohm") => return Ok(true),
+        Ok("rustc") => return Ok(false),
+        _ => {}
+    }
+    let output = Command::new(compiler)
+        .arg("-vV")
+        .env("LD_LIBRARY_PATH", libs)
+        .output()?;
+    let version = String::from_utf8(output.stdout)?;
+    if !output.status.success()
+        || !version
+            .lines()
+            .any(|line| line.strip_prefix("host: ") == Some(TARGET))
+    {
+        return Err("unsupported compiler or host".into());
+    }
+    let ohm = version.contains("(ohm-");
+    if bridge {
+        if !ohm {
+            return Err("RUSTLE_OHM_MIR requires an Ohm compiler".into());
+        }
+    } else {
+        let marker = format!("RUSTLE_RUSTC_V1\0{}\n\0", version.trim_end());
+        let bytes = fs::read(backend)?;
+        if !bytes
+            .windows(marker.len())
+            .any(|part| part == marker.as_bytes())
+        {
+            return Err(
+                "backend/compiler mismatch; rebuild the backend with matching rustc-dev".into(),
+            );
+        }
+    }
+    let ohm = if let Some(cargo) = cargo {
+        let version = Command::new(cargo).arg("-V").output()?;
+        if !version.status.success() {
+            return Err("failed to identify Cargo".into());
+        }
+        version.stdout.windows(5).any(|s| s == b"(ohm-")
+    } else {
+        bridge
+    };
+    if fs::create_dir_all(stamp.parent().unwrap()).is_ok() {
+        use std::io::Write;
+        if let Ok(mut file) = fs::File::create_new(stamp) {
+            let _ = file.write_all(if ohm { b"ohm" } else { b"rustc" });
+        }
+    }
+    Ok(ohm)
+}
+
+fn config(dir: &Path) -> bool {
+    dir.join("config.toml").is_file() || dir.join("config").is_file()
+}
+
+// For custom Cargo configs, nested workspace members and explicit workspace
+// inheritance, defer to Cargo metadata through the reference planner.
+fn base_dir(flags: &[String], cargo_home: &Path) -> Result<Option<PathBuf>> {
+    if option(flags, "--config")?.is_some()
+        || config(cargo_home)
+        || env::current_dir()?
+            .ancestors()
+            .any(|d| config(&d.join(".cargo")))
+    {
+        return Ok(None);
+    }
+    if let Some(dir) = option(flags, "--target-dir")? {
+        return Ok(Some(std::path::absolute(dir)?));
+    }
+    if let Some(dir) = env::var_os("CARGO_TARGET_DIR") {
+        return Ok(Some(std::path::absolute(dir)?));
+    }
+    if env::var_os("CARGO_BUILD_TARGET_DIR").is_some() {
+        return Ok(None);
+    }
+    let manifest = Path::new(option(flags, "--manifest-path")?.unwrap_or("Cargo.toml"));
+    if !manifest.is_file() {
+        return Ok(None);
+    }
+    let manifest = manifest.canonicalize()?;
+    let dir = manifest.parent().unwrap();
+    if dir
+        .ancestors()
+        .skip(1)
+        .any(|p| p.join("Cargo.toml").is_file())
+    {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(manifest.as_path())?;
+    if text.contains("workspace") && !text.lines().any(|line| line.trim() == "[workspace]") {
+        return Ok(None);
+    }
+    Ok(Some(dir.join("target")))
+}
+
+fn run(root: &Path, args: &[String]) -> Result<()> {
+    let fallback = || {
+        Command::new(root.join("bin/rustle-cli.py"))
+            .args(args)
+            .exec()
+    };
+    let external = args.first().is_some_and(|a| a == "rustle");
+    let command = &args[usize::from(external)..];
+    if !matches!(
+        command.first().map(String::as_str),
+        Some("build" | "run" | "watch")
+    ) || !var("RUSTC").is_empty()
+        || env::var_os("RUSTLE_DRIVER")
+            .is_some_and(|path| Path::new(&path) != root.join("bin/rustle-driver"))
+        || !matches!(var("RUSTLE_ENGINE").as_str(), "" | "rattle" | "direct")
+    {
+        return Err(fallback().into());
+    }
+    let split = command
+        .iter()
+        .position(|a| a == "--")
+        .unwrap_or(command.len());
+    let (flags, tail) = command.split_at(split);
+    let watching = command[0] == "watch";
+    let cargo_home = home("CARGO_HOME", ".cargo")?;
+    let Some(base) = base_dir(flags, &cargo_home)? else {
+        return Err(fallback().into());
+    };
+    if [
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    ]
+    .iter()
+    .any(|name| !var(name).is_empty())
+    {
+        return Err("remove conflicting rustc wrapper".into());
+    }
+    if flags.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--release" | "-r" | "--test" | "--tests" | "--bench" | "--benches" | "--all-targets"
+        )
+    }) || !matches!(option(flags, "--profile")?, None | Some("dev"))
+    {
+        return Err("expected a dev binary build".into());
+    }
+    let target = option(flags, "--target")?;
+    if !matches!(target, None | Some(TARGET)) {
+        return Err("unsupported target".into());
+    }
+    if !matches!(var("RUSTLE_MODE").as_str(), "" | "oneshot" | "daemon") {
+        return Err("unknown RUSTLE_MODE".into());
+    }
+    if let Ok(sync) = env::var("RUSTLE_SYNC")
+        && !matches!(sync.as_str(), "0" | "1")
+    {
+        return Err("expected RUSTLE_SYNC=0 or 1".into());
+    }
+    let bridge = var("RUSTLE_OHM_MIR") == "1";
+    let selected = var("RUSTLE_TOOLCHAIN");
+    if bridge && !selected.is_empty() {
+        return Err("choose either RUSTLE_OHM_MIR or RUSTLE_TOOLCHAIN".into());
+    }
+
+    let from_cargo = external && !var("CARGO").is_empty();
+    let cargo = if from_cargo {
+        PathBuf::from(var("CARGO")).canonicalize()?
+    } else {
+        let name = var("RUSTUP_TOOLCHAIN");
+        toolchain(if !name.is_empty() {
+            &name
+        } else if bridge {
+            "ohm"
+        } else {
+            NIGHTLY
+        })?
+        .join("bin/cargo")
+    };
+    let sysroot = if selected.is_empty() {
+        cargo.parent().unwrap().parent().unwrap().to_owned()
+    } else {
+        toolchain(&selected)?
+    };
+    let compiler = sysroot.join("bin/rustc");
+    if !compiler.is_file() {
+        return Err(fallback().into());
+    }
+    let lib = sysroot.join("lib");
+    let mut search = vec![lib.clone()];
+    if let Some(paths) = env::var_os("LD_LIBRARY_PATH") {
+        search.extend(env::split_paths(&paths).filter(|p| p != &lib));
+    }
+    let libs = env::join_paths(search)?;
+    let backend = if bridge {
+        env::current_exe()?
+    } else {
+        env::var_os("RUSTLE_BACKEND")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join("crates/backend/target/debug/librustc_codegen_rustle.so"))
+    }
+    .canonicalize()
+    .map_err(|_| "build crates/backend first or set RUSTLE_BACKEND")?;
+    let driver = env::var_os("RUSTLE_DRIVER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("bin/rustle-driver"))
+        .canonicalize()?;
+    let direct = var("RUSTLE_ENGINE") == "direct";
+    let engines: &[(&str, &str)] = if direct {
+        &[("RUSTLE_MIR_ADAPTER", "rustle-mir-adapter")]
+    } else {
+        &[("RUSTLE_RATTLE", "rattle")]
+    };
+    let exe = env::current_exe()?;
+    let mut key = DefaultHasher::new();
+    for file in [&exe, &cargo, &compiler, &backend] {
+        identify(file, &mut key)?;
+    }
+    let mut libraries = fs::read_dir(lib)?
+        .map(|e| e.map(|d| d.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    libraries.sort();
+    for path in libraries {
+        if path
+            .file_name()
+            .unwrap()
+            .as_encoded_bytes()
+            .starts_with(b"librustc_driver-")
+        {
+            identify(&path, &mut key)?;
+        }
+    }
+    bridge.hash(&mut key);
+    selected.hash(&mut key);
+    let stamp = cargo_home
+        .join("rustle/versions")
+        .join(format!("{:016x}", key.finish()));
+    let ohm_cargo = check_compiler(
+        (!selected.is_empty()).then_some(cargo.as_path()),
+        &compiler,
+        &libs,
+        &backend,
+        bridge,
+        &stamp,
+    )?;
+    identify(&driver, &mut key)?;
+    let mut cmd = Command::new(&cargo);
+    for &(variable, default) in engines {
+        let name = env::var(variable).unwrap_or_else(|_| default.to_owned());
+        let binary = executable(&name)?.canonicalize()?;
+        if !binary.is_file() || binary.metadata()?.mode() & 0o111 == 0 {
+            return Err(format!("expected an executable for {variable}").into());
+        }
+        identify(&binary, &mut key)?;
+        cmd.env(variable, binary);
+    }
+    let mut paths = fs::read_dir(root.join("rustle"))?
+        .map(|e| e.map(|d| d.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    paths.sort();
+    for p in paths {
+        if p.extension().is_some_and(|s| s == "py") {
+            identify(&p, &mut key)?;
+        }
+    }
+    for name in ["RUSTLE_ENGINE", "RUSTLE_SOCKET", "RUSTLE_SYNC"] {
+        var(name).hash(&mut key);
+    }
+    let mode = if watching {
+        "daemon".to_owned()
+    } else {
+        env::var("RUSTLE_MODE").unwrap_or_else(|_| "oneshot".into())
+    };
+    mode.hash(&mut key);
+    // With --target explicit, Cargo keeps rustflags off build scripts and
+    // proc macros. Skip the wrapper only when there are no flags to merge or
+    // MIR dumps to filter, and only for an unmodified rustup Cargo.
+    let native_flags = !bridge
+        && selected.is_empty()
+        && env::var_os("RUSTLE_MIR_OUT").is_none()
+        && !env::vars_os().any(|(name, _)| {
+            let name = name.as_encoded_bytes();
+            name == b"RUSTFLAGS" || (name.starts_with(b"CARGO_") && name.ends_with(b"_RUSTFLAGS"))
+        });
+    native_flags.hash(&mut key);
+    let dump = env::var_os("RUSTLE_MIR_OUT")
+        .map(std::path::absolute)
+        .transpose()?;
+    dump.hash(&mut key);
+    if let Some(path) = dump {
+        cmd.env("RUSTLE_MIR_OUT", path);
+    }
+    let out = base.join("rustle").join(format!("{:016x}", key.finish()));
+    if !from_cargo {
+        // Cargo fingerprints rustup's proxy by joining this name to the
+        // toolchains directory. Short aliases force repeated compiler probes.
+        let name = cargo
+            .ancestors()
+            .nth(2)
+            .and_then(Path::file_name)
+            .ok_or("invalid Cargo path")?;
+        cmd.env("RUSTUP_TOOLCHAIN", name);
+    }
+    cmd.env("RUSTC", &compiler)
+        .env("RUSTDOC", sysroot.join("bin/rustdoc"))
+        .env("LD_LIBRARY_PATH", libs)
+        .env("RUSTLE_DRIVER", driver)
+        .env("RUSTLE_MODE", mode)
+        .env("RUSTLE_BUILTIN_DRIVER", "1")
+        .env("RUSTLE_BACKEND", &backend)
+        .env("CARGO_TARGET_DIR", &out)
+        .env("CARGO_BUILD_BUILD_DIR", &out)
+        .env("CARGO_PROFILE_DEV_PANIC", "abort");
+    if native_flags {
+        cmd.env(
+            "CARGO_ENCODED_RUSTFLAGS",
+            format!(
+                "-Zcodegen-backend={}\x1f-Zalways-encode-mir\x1f-Cpanic=abort",
+                backend.display()
+            ),
+        );
+    } else {
+        cmd.env("RUSTC_WRAPPER", exe).env("RUSTLE_WRAPPING", "1");
+    }
+    let mut it = flags[1..].iter();
+    cmd.arg(if watching { "build" } else { &command[0] });
+    while let Some(arg) = it.next() {
+        if arg == "--target-dir" {
+            it.next();
+        } else if !arg.starts_with("--target-dir=") {
+            cmd.arg(arg);
+        }
+    }
+    if target.is_none() {
+        cmd.args(["--target", TARGET]);
+    }
+    if ohm_cargo {
+        cmd.arg("-Zohm-defaults=no");
+    }
+    cmd.args(tail);
+    if watching {
+        // Only the simple root-manifest case reaches the native fast path.
+        let manifest =
+            Path::new(option(flags, "--manifest-path")?.unwrap_or("Cargo.toml")).canonicalize()?;
+        let workspace = manifest.parent().ok_or("missing manifest parent")?;
+        if workspace
+            .ancestors()
+            .skip(1)
+            .any(|p| p.join("Cargo.toml").is_file())
+        {
+            return Err(fallback().into());
+        }
+        let mut exclude = vec![base.join("rustle"), out];
+        if let Some(socket) = env::var_os("RUSTLE_SOCKET") {
+            let path = std::path::absolute(socket)?;
+            if let Some(socket_dir) = path.parent()
+                && socket_dir.starts_with(workspace)
+                && socket_dir != workspace
+            {
+                exclude.push(socket_dir.to_owned());
+            }
+        }
+        watch::build(&mut cmd, workspace, &exclude)?;
+        return Err(fallback().into());
+    }
+    Err(cmd.exec().into())
+}
+
+fn launch() -> Result<()> {
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    if var("RUSTLE_WRAPPING") == "1" && args.first().is_some_and(|a| a != "rustle") {
+        return wrapper(&args[0], &args[1..]);
+    }
+    let exe = env::current_exe()?;
+    let root = if let Some(path) = env::var_os("RUSTLE_ROOT") {
+        PathBuf::from(path).canonicalize()?
+    } else {
+        // Standard layout is crates/cli/target/release/cargo-rustle.
+        exe.ancestors()
+            .nth(5)
+            .ok_or("set RUSTLE_ROOT to the Rustle checkout")?
+            .to_owned()
+    };
+    if !root.join("bin/rustle-cli.py").is_file() {
+        return Err("set RUSTLE_ROOT to the Rustle checkout".into());
+    }
+    run(&root, &args)
+}
+
+fn main() -> ExitCode {
+    match launch() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("rustle: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}

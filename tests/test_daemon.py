@@ -91,6 +91,25 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(list(self.output.parent.iterdir()), [self.output])
         self.assertEqual(self.compile({"entry": "42"})["generation"], 2)
 
+    def test_sync_opt_out_keeps_atomic_replacement(self):
+        with patch.dict(os.environ), patch.object(os, "fsync", wraps=os.fsync) as barrier:
+            os.environ.pop("RUSTLE_SYNC", None)
+            self.assertTrue(self.compile({"entry": "42"})["synced"])
+            barrier.assert_called_once()
+            alias = self.output.with_name("before")
+            os.link(self.output, alias)
+            original = alias.read_bytes()
+            os.environ["RUSTLE_SYNC"] = "0"
+            self.assertFalse(self.compile({"entry": "43"})["synced"])
+            barrier.assert_called_once()
+            self.assertEqual(alias.read_bytes(), original)
+            self.assertNotEqual(self.output.read_bytes(), original)
+            os.environ["RUSTLE_SYNC"] = "1"
+            self.assertTrue(self.compile({"entry": "44"})["synced"])
+            self.assertEqual(barrier.call_count, 2)
+            self.assertFalse(self.compile({"entry": "44"})["synced"])
+            self.assertEqual(barrier.call_count, 2)
+
     def test_external_change_and_hard_links(self):
         self.compile({"entry": "1"})
         alias = self.output.with_name("alias")
@@ -125,6 +144,75 @@ class CacheTests(unittest.TestCase):
                 self.assertEqual(result["cloned_bytes"], 0)
         expected = FixtureLinker()({"entry": compile_constant("entry", "3")}, "entry")
         self.assertEqual(self.output.read_bytes(), expected.image)
+
+    def test_sparse_patches_allocate_and_release_pages(self):
+        # Cover a trailing hole, a cross-page edit, rollback and an image
+        # whose spare pages have become nonzero on the next publication.
+        page = bytes(4096)
+        initial = b"\x7fELF".ljust(4096, b"\xcc") + page * 3
+        changed = initial[:8191] + b"ab" + initial[8193:]
+        patches = [(8191, b"ab")]
+        with patch.object(daemon, "_reflink", return_value=False):
+            base = daemon._publish(self.output, None, initial, None, None, True)[-1]
+            self.assertEqual(self.output.read_bytes(), initial)
+            with patch.object(os, "replace", side_effect=OSError("interrupted")):
+                with self.assertRaisesRegex(OSError, "interrupted"):
+                    daemon._publish(self.output, initial, changed, patches, base, True)
+            self.assertEqual(self.output.read_bytes(), initial)
+            result = daemon._publish(self.output, initial, changed, patches, base, True)
+            self.assertEqual(result[:4], ("patch", 2, 4096, 0))
+            self.assertEqual(self.output.read_bytes(), changed)
+            reverted = daemon._publish(self.output, changed, initial,
+                                       [(8191, bytes(2))], result[-1], True)
+            self.assertEqual(reverted[2], 3 * 4096)
+            self.assertEqual(self.output.read_bytes(), initial)
+            final = daemon._publish(self.output, initial, changed, patches, reverted[-1], True)
+            self.assertEqual(final[2], 4096)
+            self.assertEqual(self.output.read_bytes(), changed)
+
+    def test_block_snapshot_never_aliases_linker_memory(self):
+        n = daemon._BLOCK
+        data = bytearray(b"a" * (3*n+19))
+        first = daemon.Image.capture(data, None)
+        data[n+1] = 5
+        second = daemon.Image.capture(data, first, 2*n-1, b"xy")
+        self.assertIs(second.blocks[0], first.blocks[0])
+        self.assertIs(second.blocks[-1], first.blocks[-1])
+        expected = bytes(data[:2*n-1]) + b"xy" + bytes(data[2*n+1:])
+        self.assertEqual(b"".join(second.blocks), expected)
+        self.assertEqual(daemon._apply(b"".join(first.blocks),
+                                       daemon._diff(first, second)), expected)
+        data.clear()
+        self.assertEqual(b"".join(first.blocks), b"a" * (3*n+19))
+        self.assertEqual(b"".join(second.blocks), expected)
+        with self.assertRaises(ValueError):
+            daemon.Image.capture(b"a", first, 1, b"xy")
+
+    def test_native_linker_patches_are_ordered_and_local(self):
+        n = daemon._BLOCK
+        raw = b"a" * (3*n+1)
+        image = daemon.Image.capture(raw, None)
+        result = image.patched([(n-1, b"abc"), (n, b"XY"), (0, b"z")])
+        self.assertEqual(result.region(n-2, n+3), b"aaXYa")
+        self.assertEqual(result.region(0, 1), b"z")
+        self.assertIs(result.blocks[2], image.blocks[2])
+        self.assertIs(result.blocks[-1], image.blocks[-1])
+        for bad in [(-1, b"XX"), (len(raw), b"x"), (True, b"x"), (1, "text")]:
+            with self.assertRaisesRegex(ValueError, "native linker patch"):
+                image.patched([(1, b"b"), bad])
+        self.assertEqual(image.region(0, len(raw)), raw)
+
+    def test_image_update_roundtrip(self):
+        original = bytes(65539)
+        modified = bytearray(original)
+        for offset in (0, 8191, 8192, 32767, 32768, 65538):
+            modified[offset] = 42
+        modified = bytes(modified)
+        edits = daemon._diff(original, modified)
+        self.assertEqual(daemon._apply(original, edits), modified)
+        self.assertEqual(daemon._diff(original, original), [])
+        with self.assertRaisesRegex(ValueError, "resized"):
+            daemon._diff(original, modified[:-1])
 
     def test_missing_output_uses_private_base(self):
         self.compile({"entry": "1"})
@@ -243,6 +331,13 @@ class SocketTests(unittest.TestCase):
 
     def build(self, values):
         return daemon.build(self.sock, "dev", values, self.output)
+
+    def test_stale_identity(self):
+        with daemon._channel(self.sock) as (reader, writer):
+            daemon._send(writer, op="begin", identity="old")
+            with self.assertRaisesRegex(RuntimeError, "stale daemon"):
+                daemon._receive(reader)
+        self.assertEqual(self.build({"entry": "1"})["generation"], 1)
 
     def test_socket_restart(self):
         self.build({"entry": "1"})

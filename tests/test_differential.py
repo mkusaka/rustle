@@ -34,7 +34,7 @@ class Differential(unittest.TestCase):
         self.src = self.dir / "input.rs"
         self.ir = self.dir / "input.json"
         self.out = self.dir / "program"
-        self.env = dict(os.environ, RUSTLE_DRIVER=str(DRIVER), RUSTLE_MODE="oneshot",
+        self.env = dict(os.environ, RUSTLE_DRIVER=str(DRIVER), RUSTLE_BUILTIN_DRIVER="1", RUSTLE_MODE="oneshot",
                         RUSTLE_MIR_OUT=str(self.ir))
 
     def emit(self, source, *, library=False, succeeds=True):
@@ -69,6 +69,44 @@ pub fn entry() -> u8 {
         self.assertEqual(len(graph), 3)
         self.assertEqual({f["locals"][0] for k, f in graph.items() if k != "entry"}, {"bool", "u8"})
         self.assertEqual(subprocess.run([self.out], timeout=5).returncode, 42)
+
+    @unittest.skipUnless(shutil.which(os.getenv("RUSTLE_RATTLE", "rattle")), "Rattle required")
+    def test_native_delta_no_driver_process(self):
+        self.env.update(RUSTLE_MODE="daemon", RUSTLE_TRACE="1", RUSTLE_ENGINE="rattle",
+                        RUSTLE_SOCKET=str(self.dir / "ipc" / "d"))
+        self.env.pop("RUSTLE_MIR_OUT")
+        subprocess.run([DRIVER, "daemon", "start"], env=self.env, check=True,
+                       stdout=subprocess.DEVNULL, timeout=15)
+        self.addCleanup(subprocess.run, [DRIVER, "daemon", "stop"], env=self.env,
+                        check=True, stdout=subprocess.DEVNULL, timeout=15)
+        # Make an accidental per-edit launch of the Python driver fail.
+        block = self.dir / "python3"
+        block.write_text("#!/bin/sh\nexit 88\n")
+        block.chmod(0o700)
+        env = dict(self.env, PATH=str(self.dir) + os.pathsep + self.env["PATH"])
+        for mask, sent in ((3, 2), (2, 1)):
+            source = PREFIX + SAMPLE.replace("x ^ 3", f"x ^ {mask}")
+            self.src.write_text(source + "pub fn entry() -> u8 { choose(41) }")
+            proc = subprocess.run(RUSTC + ["-Cpanic=abort", f"-Zcodegen-backend={PLUGIN}",
+                                           self.src, "-o", self.out], env=env, cwd=self.dir,
+                                  capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            report = next(json.loads(line[8:]) for line in proc.stderr.splitlines()
+                          if line.startswith("rustle: {"))
+            self.assertEqual(report["sent"], sent)
+            for key in ("mir_ns", "manifest_ns", "connect_ns", "roundtrip_ns", "transport_ns"):
+                self.assertIn(key, report)
+            self.assertEqual(subprocess.run([self.out], timeout=5).returncode, 41 ^ mask)
+
+    def test_same_named_custom_driver(self):
+        driver = self.dir / "rustle-driver"
+        driver.write_text("#!/bin/sh\ncp \"$1\" \"$2\"\n")
+        driver.chmod(0o700)
+        self.env.pop("RUSTLE_BUILTIN_DRIVER")
+        self.env.update(RUSTLE_DRIVER=str(driver), RUSTLE_ENGINE="rattle")
+        self.emit(PREFIX + SAMPLE + "pub fn entry() -> u8 { choose(41) }")
+        self.assertEqual(self.out.read_bytes(), self.ir.read_bytes())
+        self.assertFalse(list(self.dir.glob("*.rustle.json")))
 
     def test_no_partial_output(self):
         self.out.write_bytes(b"previous")

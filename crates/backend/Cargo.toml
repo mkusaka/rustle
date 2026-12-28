@@ -11,3 +11,6 @@ doctest = false
 
 [package.metadata.rust-analyzer]
 rustc_private = true
+
+[dependencies]
+rustle-transport = { path = "../transport" }

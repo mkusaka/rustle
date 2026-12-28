@@ -10,4 +10,4 @@ done
 if [ "$target" = no ]; then
     exec "$@"
 fi
-exec "${0%/*}/cargo-rustle" "$@"
+exec "${0%/*}/rustle-cli.py" "$@"

@@ -11,7 +11,32 @@ use rustc_middle::ty::{self, Instance, Ty, TyCtxt, UintTy};
 use rustc_span::Span;
 use std::collections::BTreeMap;
 
-pub fn program(tcx: TyCtxt<'_>) -> String {
+/// Each body is already in the daemon's wire format. Only explicit dumps,
+/// reference drivers and single-shot compilation need a whole-program file.
+pub struct Program {
+    pub functions: BTreeMap<String, String>,
+    pub mir_ns: u128,
+}
+
+impl Program {
+    pub fn json(&self) -> String {
+        let mut output = String::from(r#"{"version":1,"functions":{"#);
+        for (i, (key, body)) in self.functions.iter().enumerate() {
+            if i != 0 {
+                output.push(',');
+            }
+            output.push('"');
+            output.push_str(key);
+            output.push_str(r#"": "#);
+            output.push_str(body);
+        }
+        output.push_str(r#"},"entry":"entry"}"#);
+        output
+    }
+}
+
+pub fn program(tcx: TyCtxt<'_>) -> Program {
+    let start = std::time::Instant::now();
     let entry = tcx
         .hir_body_owners()
         .map(|id| id.to_def_id())
@@ -32,8 +57,10 @@ pub fn program(tcx: TyCtxt<'_>) -> String {
         tcx,
         entry,
         todo: vec![Instance::mono(tcx, entry)],
+        calls: vec![],
     };
     let mut functions = BTreeMap::new();
+    let mut signatures = BTreeMap::new();
     while let Some(instance) = graph.todo.pop() {
         let id = instance.def_id();
         let name = graph.name(instance);
@@ -79,21 +106,27 @@ pub fn program(tcx: TyCtxt<'_>) -> String {
             types: Vec::new(),
             span: body.span,
         };
-        functions.insert(name, f.lower());
+        functions.insert(name.clone(), f.lower());
+        signatures.insert(name, f.types[..=body.arg_count].to_vec());
     }
-    // Names are generated hex identifiers; all other strings are fixed IR tokens.
-    let definitions = functions
-        .into_iter()
-        .map(|(n, f)| format!(r#""{n}":{f}"#))
-        .collect::<Vec<_>>()
-        .join(",");
-    format!(r#"{{"version":1,"functions":{{{definitions}}},"entry":"entry"}}"#)
+    // Check the lowered cross-crate ABI before transferring any changed body.
+    for (callee, signature, span) in graph.calls {
+        if signatures.get(&callee) != Some(&signature) {
+            tcx.dcx()
+                .span_fatal(span, "Rustle: invalid lowered call signature");
+        }
+    }
+    Program {
+        functions,
+        mir_ns: start.elapsed().as_nanos(),
+    }
 }
 
 struct Graph<'tcx> {
     tcx: TyCtxt<'tcx>,
     entry: DefId,
     todo: Vec<Instance<'tcx>>,
+    calls: Vec<(String, Vec<&'static str>, Span)>,
 }
 
 impl<'tcx> Graph<'tcx> {
@@ -267,13 +300,15 @@ impl<'tcx> Function<'_, 'tcx> {
                         .iter()
                         .map(|a| self.operand(&a.node, &mut block))
                         .collect::<Vec<_>>();
-                    format!(
-                        r#"["call",{},"{}",{:?},{}]"#,
-                        self.place(destination),
-                        self.graph.name(callee),
-                        args,
-                        next.as_usize()
-                    )
+                    let dst = self.place(destination);
+                    let name = self.graph.name(callee);
+                    let signature = std::iter::once(dst)
+                        .chain(args.iter().copied())
+                        .map(|i| self.types[i])
+                        .collect();
+                    let code = format!(r#"["call",{dst},"{name}",{args:?},{}]"#, next.as_usize());
+                    self.graph.calls.push((name, signature, self.span));
+                    code
                 }
                 other => self.unsupported(format!("terminator {other:?}")),
             };

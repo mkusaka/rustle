@@ -19,15 +19,20 @@ from rustle.engine import Rattle
 
 def main(args):
     engine = os.getenv("RUSTLE_ENGINE", "rattle")
-    if engine not in ("rattle", "verified", "baseline"):
-        raise ValueError("expected RUSTLE_ENGINE=rattle, verified or baseline")
+    if engine not in ("rattle", "verified", "baseline", "direct"):
+        raise ValueError("expected RUSTLE_ENGINE=rattle, verified, baseline or direct")
     binary = (shutil.which(os.environ.get("RUSTLE_RATTLE", "rattle")) if engine == "rattle"
               else shutil.which(os.environ.get("RUSTLE_VERIFIED", "verified")))
+    if engine == "direct":
+        binary = shutil.which(os.environ.get("RUSTLE_MIR_ADAPTER", "rustle-mir-adapter"))
+        if not binary:
+            raise ValueError("set RUSTLE_MIR_ADAPTER to the direct MIR adapter")
     base = Path(os.environ.get("XDG_RUNTIME_DIR", tempfile.gettempdir()))
-    socket = Path(os.environ.get("RUSTLE_SOCKET", base / f"rustle-{os.getuid()}" / "rustled.sock")).absolute()
+    endpoint = "rustled-direct.sock" if engine == "direct" else "rustled.sock"
+    socket = Path(os.environ.get("RUSTLE_SOCKET", base / f"rustle-{os.getuid()}" / endpoint)).absolute()
     if args[0] == "daemon" and args[1] in ("status", "stop"):
         return daemon.control(socket, args[1])
-    if engine != "rattle":
+    if engine not in ("rattle", "direct"):
         if args[0] == "daemon" or os.getenv("RUSTLE_MODE") == "daemon":
             raise ValueError("verified engines only support oneshot")
         if not binary:
@@ -37,13 +42,21 @@ def main(args):
     binary = str(Path(binary).resolve())
     digest = hashlib.sha256()
     stat = Path(binary).stat()
-    digest.update(repr((binary, stat.st_dev, stat.st_ino, stat.st_size,
-                        stat.st_mtime_ns, stat.st_ctime_ns)).encode())
+    digest.update(os.fsencode(binary) + b"\x00" +
+                  f"{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}".encode())
+    sync = os.getenv("RUSTLE_SYNC", "1")
+    if sync not in ("0", "1"):
+        raise ValueError("expected RUSTLE_SYNC=0 or 1")
+    digest.update(sync.encode() + engine.encode())
     for file in [Path(__file__), *sorted((ROOT / "rustle").glob("*.py"))]:
         digest.update(file.read_bytes())
     identity = digest.hexdigest()
     if args == ["daemon", "serve"]:
-        daemon.serve(socket, lower, Rattle(binary, True), identity=identity)
+        if engine == "direct":
+            from rustle.direct import DirectIncremental
+            daemon.serve(socket, lambda name, body: body, DirectIncremental(binary), identity=identity)
+        else:
+            daemon.serve(socket, lower, Rattle(binary, True), identity=identity)
         return
 
     def start():
@@ -76,12 +89,19 @@ def main(args):
             raise RuntimeError("stale daemon, run cargo rustle daemon stop")
         stats = daemon.build(socket, *params, entry=data["entry"])
     else:
-        if engine == "rattle":
+        compile_fn = lower
+        if engine == "direct":
+            from rustle.direct import Direct
+            linker = Direct(None, binary)
+
+            def compile_fn(name, body):
+                return body
+        elif engine == "rattle":
             linker = Rattle(binary, False)
         else:
             from rustle.verified import Verified
             linker = Verified(binary, baseline=engine == "baseline")
-        stats = daemon.Cache(lower, linker).build(*params, entry=data["entry"])
+        stats = daemon.Cache(compile_fn, linker).build(*params, entry=data["entry"])
     if os.getenv("RUSTLE_TRACE") == "1":
         print("rustle: " + json.dumps(stats), file=sys.stderr)
 
