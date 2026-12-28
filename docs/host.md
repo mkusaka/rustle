@@ -123,3 +123,18 @@ operand is aligned and writable. With `-Ctarget-feature=+cmpxchg16b`,
 the backend also uses Cranelift's 128-bit atomic instructions. The target
 specification still determines whether the standard library exposes
 `AtomicU128`.
+
+## Explicit tail calls on x86-64
+
+The staged compiler implements direct self recursion with a MIR back
+edge after copying the new arguments into temporary storage. For nightly
+`extern "tail"`, it also uses Cranelift's tail convention for direct
+and function-pointer transfers with direct argument and result layouts.
+The [recursion checks](../tools/test-tail-calls.rs) exercise both forms
+at two optimization levels. The x86-64 backend retains frame pointers
+because Cranelift needs them for these transfers, including generic code
+imported from other crates. This choice can affect register allocation.
+
+Cross-function `become` with the ordinary Rust ABI, virtual tail calls and
+tail transfers requiring indirect argument storage remain unsupported.
+Build all participants in the experimental tail ABI with the same backend.

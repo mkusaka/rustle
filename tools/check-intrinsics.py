@@ -316,26 +316,95 @@ def simd(root):
                 add(name, f"v{name.replace('.', '')} {a}, {a}, {b}")
             for size in ("ps", "pd"):
                 add(f"vpermilvar.{size}", f"vpermil{size} {a}, {a}, {b}")
+    # EVEX instructions encode a rounding override or suppression of
+    # exceptions in the prefix, not as a trailing immediate byte.
+    controls = {}
+    for size in ("ps", "pd"):
+        for op in ("add", "sub", "mul", "div", "min", "max", "sqrt", "vfmadd", "vfmaddsub"):
+            name = f"avx512.{op}.{size}.512"
+            if op.startswith("vfm"):
+                instruction = f"{op}213{size} zmm0, zmm1, zmm2"
+            elif op == "sqrt":
+                instruction = f"vsqrt{size} zmm0, zmm0"
+            else:
+                instruction = f"v{op}{size} zmm0, zmm0, zmm1"
+            operations[name] = instruction
+            controls[name] = "Sae" if op in ("min", "max") else "Round"
+    for prefix, modifier in (("s", ""), ("u", "u")):
+        for n, bits, to, dst, src in (
+                (16, 32, 32, "zmm", "zmm"),
+                (2, 64, 64, "xmm", "xmm"), (4, 64, 64, "ymm", "ymm"),
+                (8, 64, 64, "zmm", "zmm"), (4, 64, 32, "xmm", "ymm"),
+                (8, 64, 32, "ymm", "zmm")):
+            name = f"avx512.{prefix}itofp.round.v{n}f{to}.v{n}i{bits}"
+            op = ("dq" if bits == 32 else "qq") + ("2ps" if to == 32 else "2pd")
+            operations[name] = f"vcvt{modifier}{op} {dst}0, {src}0"
+            controls[name] = "Round" if src == "zmm" else "Current"
+    for bits, reg in ((128, "xmm"), (256, "ymm"), (512, "zmm")):
+        for name in ("vpdpwssd", "vpdpwssds", "vpdpbusd", "vpdpbusds", "vpmadd52l.uq", "vpmadd52h.uq"):
+            operations[f"avx512.{name}.{bits}"] = f"{name.replace('.', '')} {reg}0, {reg}1, {reg}2"
+    for bits, reg, half in ((128, "xmm", None), (256, "ymm", "xmm"), (512, "zmm", "ymm")):
+        for size in ("d", "q"):
+            name = f"avx512.pternlog.{size}.{bits}"
+            operations[name] = f"vpternlog{size} {reg}0, {reg}1, {reg}2"
+            controls[name] = "Byte"
+        for op in ("cvtne2ps2bf16", "dpbf16ps"):
+            src = 0 if op == "cvtne2ps2bf16" else 1
+            operations[f"avx512bf16.{op}.{bits}"] = f"v{op} {reg}0, {reg}{src}, {reg}{src+1}"
+        if half:
+            operations[f"avx512bf16.cvtneps2bf16.{bits}"] = f"vcvtneps2bf16 {half}0, {reg}0"
+    # Masked register operations use the old destination (argument 1)
+    # to preserve disabled lanes, including the tail of a compression.
+    for bits, reg in ((128, "xmm"), (256, "ymm"), (512, "zmm")):
+        for width in ("ps", "pd", "d", "q", "w", "b"):
+            prefix = "v" if width.startswith("p") else "vp"
+            for op in ("compress", "expand"):
+                name = f"avx512.mask.{op}.{width}.{bits}"
+                operations[name] = f"{prefix}{op}{width} {reg}1{{k1}}, {reg}0"
+                controls[name] = "Mask"
+        for size in ("ps", "pd"):
+            for op in ("rcp14", "rsqrt14"):
+                name = f"avx512.{op}.{size}.{bits}"
+                operations[name] = f"v{op}{size} {reg}1{{k1}}, {reg}0"
+                controls[name] = "Mask"
+    name = "avx512bf16.mask.cvtneps2bf16.128"
+    operations[name] = "vcvtneps2bf16 xmm1{k1}, xmm0"
+    controls[name] = "Mask"
     if any(f'"llvm.x86.{name}"' in text for name in operations):
         raise SystemExit("Unexpected hardware SIMD lowering, check compiler revision")
     arms = []
     for name, op in operations.items():
-        immediate = str(any(tag in name for tag in ("round", "insertps", ".dp", "dbpsadbw"))).lower()
-        arms.append(f'            "llvm.x86.{name}" => ("{op}", {immediate}),')
-    replace(entry, r"""    let (op, immediate) = match intrinsic {
+        byte = (name in ("sse41.insertps", "sse41.dpps", "sse41.dppd", "avx.dp.ps.256")
+                or name.startswith(("sse41.round.", "avx.round.", "avx512.dbpsadbw.")))
+        mode = controls.get(name, "Byte" if byte else "Plain")
+        arms.append(f'        "llvm.x86.{name}" => ("{op}", Mode::{mode}),')
+    replace(entry, r"""
+    enum Mode { Plain, Mask, Byte, Current, Sae, Round }
+    let (op, mode) = match intrinsic {
 """ + "\n".join(arms) + r"""
-            _ => ("", false),
+        _ => ("", Mode::Plain),
     };
     if !op.is_empty() {
         use X86InlineAsmReg as Reg;
-        let (args, suffix) = if immediate {
+        let masked = matches!(mode, Mode::Mask);
+        let (args, suffix) = if matches!(mode, Mode::Plain | Mode::Mask) {
+            (args, String::new())
+        } else {
             let (imm, args) = args.split_last().unwrap();
             let Some(byte) = control(fx, &imm.node) else {
                 fx.tcx.dcx().span_fatal(span, "SIMD instruction requires a constant control");
             };
-            (args, format!(", {byte}"))
-        } else {
-            (args, String::new())
+            let suffix = match (mode, byte) {
+                (Mode::Byte, n) => format!(", {n}"),
+                (_, 4) => String::new(),
+                (Mode::Sae, 8) => ", {sae}".to_owned(),
+                (Mode::Round, 8..=11) => {
+                    let direction = ["rn", "rd", "ru", "rz"][usize::from(byte - 8)];
+                    format!(", {{{direction}-sae}}")
+                }
+                _ => fx.tcx.dcx().span_fatal(span, "invalid SIMD rounding mode"),
+            };
+            (args, suffix)
         };
         let slot = CPlace::new_stack_slot(fx, ret.layout());
         let ptr = slot.to_ptr().get_addr(fx);
@@ -348,6 +417,20 @@ def simd(root):
         for (i, arg) in args.iter().enumerate() {
             let (reg, addr) = [(Reg::ax, "rax"), (Reg::dx, "rdx"), (Reg::si, "rsi")][i];
             let value = codegen_operand(fx, &arg.node);
+            if masked && i == 2 {
+                // Low mask bits map to low lanes. KMOVW only needs AVX512F,
+                // while wider masks accompany byte and word instructions.
+                let mask = value.load_scalar(fx);
+                let move_mask = match value.layout().size.bytes() {
+                    1 | 2 => "kmovw k1, esi",
+                    4 => "kmovd k1, esi",
+                    8 => "kmovq k1, rsi",
+                    _ => bug!("unexpected mask size for {intrinsic}"),
+                };
+                operands.push(input(reg, mask));
+                asm.push_str(&format!("{move_mask}\n"));
+                continue;
+            }
             // A packed shift can use a 128-bit count with a 512-bit vector.
             let load = match value.layout().size.bytes() {
                 16 => "movups xmm",
@@ -361,6 +444,9 @@ def simd(root):
         let store = match ret.layout().size.bytes() {
             4 => "mov [rcx], eax",
             8 => "mov [rcx], rax",
+            16 if masked => "vmovups [rcx], xmm1",
+            32 if masked => "vmovups [rcx], ymm1",
+            64 if masked => "vmovups [rcx], zmm1",
             16 if wide => "vmovups [rcx], xmm0",
             16 => "movups [rcx], xmm0",
             32 => "vmovups [rcx], ymm0",

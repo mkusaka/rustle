@@ -869,6 +869,39 @@ fn packed512() {
         assert_eq!(bytes, from_fn(|i| data[i / 16 * 8] as u8));
         let v: [i32; 16] = black_box(from_fn(|i| (i % 5) as i32));
         let lanes: __m512i = transmute(v);
+        let old = _mm512_set1_epi32(-1);
+        let mask = black_box(0x8005_u16);
+        let compact: [i32; 16] = transmute(_mm512_mask_compress_epi32(old, mask, lanes));
+        assert_eq!(compact[..3], [v[0], v[2], v[15]]);
+        assert_eq!(compact[3..], [-1; 13]);
+        let expanded: [i32; 16] = transmute(_mm512_mask_expand_epi32(old, mask, lanes));
+        assert_eq!(
+            expanded,
+            from_fn(|i| match i {
+                0 => v[0],
+                2 => v[1],
+                15 => v[2],
+                _ => -1,
+            })
+        );
+        let a = _mm512_set1_ps(black_box(4.0));
+        let b = _mm512_set1_ps(black_box(5.0));
+        let recip: [f32; 16] = transmute(_mm512_mask_rcp14_ps(b, mask, a));
+        let root: [f32; 16] = transmute(_mm512_mask_rsqrt14_ps(b, mask, a));
+        for i in 0..16 {
+            if mask & (1 << i) != 0 {
+                assert!((recip[i] - 0.25).abs() <= 0.25 / 16384.0);
+                assert!((root[i] - 0.5).abs() <= 0.5 / 16384.0);
+            } else {
+                assert_eq!((recip[i], root[i]), (5.0, 5.0));
+            }
+        }
+        let bits: [i32; 16] = transmute(_mm512_ternarylogic_epi32::<0x96>(
+            lanes,
+            _mm512_set1_epi32(5),
+            _mm512_set1_epi32(10),
+        ));
+        assert_eq!(bits, v.map(|n| n ^ 5 ^ 10));
         let conflicts: [u32; 16] = transmute(_mm512_conflict_epi32(lanes));
         assert_eq!(
             conflicts,
@@ -884,12 +917,89 @@ fn packed512() {
     }
 }
 
+#[target_feature(enable = "avx512f,avx512dq")]
+fn rounding512() {
+    // SAFETY: The destination arrays have the same size as each result.
+    unsafe {
+        let a = _mm512_set1_ps(black_box(1.0));
+        let half_ulp = _mm512_set1_ps(black_box(f32::EPSILON / 2.0));
+        let near: [f32; 16] = transmute(_mm512_add_round_ps::<8>(a, half_ulp));
+        let down: [f32; 16] = transmute(_mm512_add_round_ps::<9>(a, half_ulp));
+        let up: [f32; 16] = transmute(_mm512_add_round_ps::<10>(a, half_ulp));
+        let trunc: [f32; 16] = transmute(_mm512_add_round_ps::<11>(a, half_ulp));
+        assert_eq!(near, [1.0; 16]);
+        assert_eq!(down, near);
+        assert_eq!(up, [1.0 + f32::EPSILON; 16]);
+        assert_eq!(trunc, near);
+        let alternate: [f32; 16] =
+            transmute(_mm512_fmaddsub_round_ps::<8>(a, _mm512_set1_ps(3.0), a));
+        assert_eq!(alternate, from_fn(|i| if i % 2 == 0 { 2.0 } else { 4.0 }));
+        let nan = _mm512_set1_pd(black_box(f64::NAN));
+        let four = _mm512_set1_pd(black_box(4.0));
+        let max: [f64; 8] = transmute(_mm512_max_round_pd::<8>(nan, four));
+        assert_eq!(max, [4.0; 8]);
+        let square: [f64; 8] = transmute(_mm512_sqrt_round_pd::<8>(four));
+        assert_eq!(square, [2.0; 8]);
+        let above = _mm512_set1_epi32(black_box((1 << 24) + 1));
+        let r: [f32; 16] = transmute(_mm512_cvt_roundepi32_ps::<10>(above));
+        assert_eq!(r, [16_777_218.0; 16]);
+        let unsigned = _mm512_set1_epi64(black_box(-1));
+        let t: [f32; 8] = transmute(_mm512_cvtepu64_ps(unsigned));
+        assert_eq!(t, [u64::MAX as f32; 8]);
+    }
+}
+
+#[target_feature(enable = "avx512ifma,avx512vnni")]
+fn multiply512() {
+    // SAFETY: All vectors and corresponding arrays are 512 bits.
+    unsafe {
+        let x = _mm512_set1_epi64(black_box((1 << 52) + 5));
+        let y = _mm512_set1_epi64(black_box(7));
+        let low: [u64; 8] = transmute(_mm512_madd52lo_epu64(y, x, y));
+        assert_eq!(low, [42; 8]);
+        let z = _mm512_set1_epi32(black_box(i32::MAX));
+        let bytes = _mm512_set1_epi8(black_box(1));
+        let sat: [i32; 16] = transmute(_mm512_dpbusds_epi32(z, bytes, bytes));
+        let wrap: [i32; 16] = transmute(_mm512_dpbusd_epi32(z, bytes, bytes));
+        assert_eq!(sat, [i32::MAX; 16]);
+        assert_eq!(wrap, [i32::MIN + 3; 16]);
+    }
+}
+
+#[target_feature(enable = "avx512bf16")]
+fn bfloat() {
+    // SAFETY: The packed result contains 32 BF16 lanes, while the
+    // single-input conversion produces half that size.
+    unsafe {
+        let a = _mm512_set1_ps(black_box(2.0));
+        let b = _mm512_set1_ps(black_box(3.0));
+        let packed = _mm512_cvtne2ps_pbh(a, b);
+        let bits: [u16; 32] = transmute(packed);
+        assert_eq!(bits[..16], [0x4040; 16]);
+        assert_eq!(bits[16..], [0x4000; 16]);
+        let p: [u16; 16] = transmute(_mm512_cvtneps_pbh(a));
+        assert_eq!(p, [0x4000; 16]);
+        let dot: [f32; 16] = transmute(_mm512_dpbf16_ps(a, packed, packed));
+        assert_eq!(dot[..8], [20.0; 8]);
+        assert_eq!(dot[8..], [10.0; 8]);
+    }
+}
+
 fn main() {
     // SAFETY: SSE2 is baseline on x86-64. Check additional features at runtime.
     unsafe {
         sse2();
         conversions();
         memory_ops();
+        if is_x86_feature_detected!("avx512bf16") {
+            bfloat();
+        }
+        if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512dq") {
+            rounding512();
+        }
+        if is_x86_feature_detected!("avx512ifma") && is_x86_feature_detected!("avx512vnni") {
+            multiply512();
+        }
         if is_x86_feature_detected!("avx512f")
             && is_x86_feature_detected!("avx512bw")
             && is_x86_feature_detected!("avx512cd")
