@@ -141,14 +141,16 @@ def bfd_tools(msg, cache=None):
     check(msg.get("unsafe_env") is False and path and not any(
         v is not None for v in (library, prefix, compiler, runpath)))
     # The client linker and the daemon need not have the same cwd.
-    check(all(Path(directory).is_absolute() for directory in path.split(":")))
+    check(all(directory.startswith("/") for directory in path.split(":")))
     tools = []
     for name in ("gcc", "ld.bfd"):
         selected = shutil.which(name, path=path)
         system = Path("/usr/bin") / name
-        check(selected and Path(selected).is_absolute()
-              and Path(selected).parent.resolve() == system.parent.resolve()
-              and Path(selected).resolve() == system.resolve())
+        # Exact matches need no symlink traversal. Keep the checks for
+        # aliases such as a merged /bin and re-run PATH lookup each time.
+        if selected != str(system):
+            check(selected and Path(selected).parent.resolve() == system.parent.resolve()
+                  and Path(selected).resolve() == system.resolve())
         tools.append(system)
 
     # Probing the two drivers takes seven subprocesses. Recheck resolution
@@ -197,10 +199,18 @@ def discover_bfd(tools):
         directories.extend(value[1:].split(":"))
     # Include absent directories, since a new file can shadow a recorded input.
     identities = {p: stamp(p) for p in tools}
+    visited = set()
     for directory in sorted(set(directories)):
         d = Path(directory)
         check(d.is_absolute())
-        identities.update(search_inputs(d, system=True))
+        # GCC and BFD enumerate many aliases of the same directory. Keep
+        # each path's identity, but scan its candidate libraries only once.
+        identity = identities[d] = optional_stamp(d)
+        if identity is not None:
+            canonical = os.path.realpath(d)
+            if canonical not in visited:
+                identities.update(search_inputs(d, system=True))
+                visited.add(canonical)
     return identities
 
 

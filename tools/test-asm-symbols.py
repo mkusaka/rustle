@@ -162,11 +162,44 @@ core::arch::global_asm!(".text", ".globl {prefix}_1", "{prefix}_1: ret");
             run(root / "probe")
 
 
+def local_assembly(host, env):
+    # Local assembly definitions and same-CGU Rust imports must bind to
+    # each other, never to external definitions of the same name.
+    source = r"""
+#![no_std]
+core::arch::global_asm!(
+    ".text", ".byte 0x90", ".local increment", ".type increment,@function",
+    "increment: lea eax, [rdi + 1]", "ret",
+    ".section .rodata", ".long 99", ".local step", ".type step,@object",
+    "step: .long 6",
+);
+unsafe extern "C" { fn increment(x: u32) -> u32; static step: u32; }
+#[unsafe(no_mangle)]
+pub extern "C" fn apply(x: u32) -> u32 {
+    unsafe { increment(x).wrapping_add(step) }
+}
+"""
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        (root / "local.rs").write_text(source)
+        (root / "main.c").write_text(
+            "unsigned increment(unsigned x) { return x; } const unsigned step = 0; "
+            "extern unsigned apply(unsigned); int main(void) { return apply(35) != 42; }")
+        for opt in ("0", "3"):
+            subprocess.run([host / "bin/rustc", "--edition=2024", "--crate-type=rlib", "--emit=obj",
+                            "-Cpanic=abort", "-Ccodegen-units=1", "-Copt-level=" + opt,
+                            "local.rs", "-o", "local.o"], cwd=root, env=env, check=True, timeout=60)
+            subprocess.run(["gcc", "main.c", "local.o", "-o", "probe"],
+                           cwd=root, env=env, check=True, timeout=60)
+            subprocess.run([root / "probe"], cwd=root, env=env, check=True, timeout=10)
+
+
 def check(host, product):
     env = environment(host, product, False)
     env.update(CARGO_PROFILE_DEV_CODEGEN_UNITS="2", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="2",
                CARGO_INCREMENTAL="0")
     alias_collisions(host, env)
+    local_assembly(host, env)
     cargo = host / "bin/cargo"
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)

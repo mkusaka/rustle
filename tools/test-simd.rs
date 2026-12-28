@@ -759,11 +759,150 @@ fn wide_float() {
     }
 }
 
+#[target_feature(enable = "bmi1")]
+fn bit_extract() {
+    let x = black_box(0xfedc_ba98_7654_3210_u64);
+    assert_eq!(_bextr_u64(x, 60, 9), 15);
+    assert_eq!(_bextr_u64(x, 64, 1), 0);
+    assert_eq!(_bextr_u32(x as u32, 8, 16), 0x5432);
+    assert_eq!(_bextr_u32(x as u32, 2, 0), 0);
+}
+
+#[target_feature(enable = "bmi2")]
+fn bit_masks() {
+    let x = black_box(u64::MAX);
+    assert_eq!(_bzhi_u64(x, 63), x >> 1);
+    assert_eq!(_bzhi_u64(x, 64), x);
+    assert_eq!(_bzhi_u32(x as u32, 2), 3);
+    assert_eq!(_bzhi_u32(x as u32, 32), u32::MAX);
+    let mask = black_box(0x8000_0001_0000_1100_u64);
+    assert_eq!(_pdep_u64(9, mask), 0x8000_0000_0000_0100);
+    assert_eq!(_pext_u64(0x8000_0001_0000_0000, mask), 12);
+    assert_eq!(_pdep_u32(2, mask as u32), 0x1000);
+    assert_eq!(_pext_u32(0x100, mask as u32), 1);
+}
+
+#[allow(deprecated)]
+#[target_feature(enable = "sse2")]
+fn memory_ops() {
+    let mut bytes = [0xabu8; 18];
+    let data: [u8; 16] = black_box(from_fn(|i| i as u8));
+    let mask: [u8; 16] = black_box(from_fn(|i| [0, 1, 127, 128, 255][i % 5]));
+    // SAFETY: The destination covers 16 bytes and both arrays are 128 bits.
+    // Reload only the existing MXCSR and guard optional instructions via CPUID.
+    unsafe {
+        _mm_maskmoveu_si128(
+            transmute::<[u8; 16], __m128i>(data),
+            transmute::<[u8; 16], __m128i>(mask),
+            bytes.as_mut_ptr().add(1).cast(),
+        );
+        _mm_sfence();
+        if __cpuid(1).edx & (1 << 19) != 0 {
+            _mm_clflush(bytes.as_ptr());
+        }
+        _mm_mfence();
+        _mm_lfence();
+        let csr = _mm_getcsr();
+        _mm_setcsr(csr);
+        assert_eq!(_mm_getcsr(), csr);
+        if __cpuid(0x8000_0000).eax >= 0x8000_0001 && __cpuid(0x8000_0001).edx & (1 << 27) != 0 {
+            let mut aux = 0;
+            assert_ne!(__rdtscp(&mut aux), 0);
+            black_box(aux);
+        }
+    }
+    assert_eq!(bytes[0], 0xab);
+    assert_eq!(bytes[17], 0xab);
+    for i in 0..16 {
+        assert_eq!(bytes[i + 1], if mask[i] >= 128 { data[i] } else { 0xab });
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512cd,avx512vl")]
+fn packed512() {
+    // SAFETY: Every array has the same size as the respective vector.
+    unsafe {
+        let data: [u16; 32] = black_box(from_fn(|i| 1000 + i as u16));
+        let idx: [u16; 32] = black_box(from_fn(|i| 97 - 3 * i as u16));
+        let x: __m512i = transmute(data);
+        let y: __m512i = transmute(idx);
+        let p: [u16; 32] = transmute(_mm512_permutexvar_epi16(y, x));
+        assert_eq!(p, idx.map(|n| data[n as usize % 32]));
+        let q: [u16; 32] = transmute(_mm512_permutex2var_epi16(x, y, _mm512_set1_epi16(-1)));
+        assert_eq!(
+            q,
+            idx.map(|n| if n & 32 == 0 {
+                data[n as usize % 32]
+            } else {
+                u16::MAX
+            })
+        );
+        let shared: [u16; 32] = transmute(_mm512_sll_epi16(x, _mm_set_epi64x(-1, 3)));
+        assert_eq!(shared, data.map(|n| n << 3));
+        let shifted: [u16; 32] = transmute(_mm512_sllv_epi16(x, y));
+        assert_eq!(
+            shifted,
+            from_fn(|i| data[i].checked_shl(idx[i] as u32).unwrap_or(0))
+        );
+        let avg: [u16; 32] = transmute(_mm512_avg_epu16(x, y));
+        assert_eq!(avg, from_fn(|i| (data[i] + idx[i]).div_ceil(2)));
+        let sum: [i32; 16] = transmute(_mm512_madd_epi16(x, y));
+        let prod = |i: usize| i32::from(data[i]) * i32::from(idx[i]);
+        assert_eq!(sum, from_fn(|i| prod(i * 2) + prod(i * 2 + 1)));
+        let packed: [u8; 64] = transmute(_mm512_packus_epi16(x, y));
+        assert_eq!(
+            packed,
+            from_fn(|i| if i % 16 < 8 {
+                255
+            } else {
+                idx[i / 16 * 8 + i % 8] as u8
+            })
+        );
+        let sad: [u64; 8] = transmute(_mm512_sad_epu8(_mm512_set1_epi8(-1), _mm512_set1_epi8(3)));
+        assert_eq!(sad, [8 * 252; 8]);
+        let db: [u16; 32] = transmute(_mm512_dbsad_epu8::<0x81>(
+            _mm512_set1_epi8(7),
+            _mm512_set1_epi8(3),
+        ));
+        assert_eq!(db, [16; 32]);
+        let bytes: [u8; 64] = transmute(_mm512_shuffle_epi8(x, _mm512_set1_epi8(0)));
+        assert_eq!(bytes, from_fn(|i| data[i / 16 * 8] as u8));
+        let v: [i32; 16] = black_box(from_fn(|i| (i % 5) as i32));
+        let lanes: __m512i = transmute(v);
+        let conflicts: [u32; 16] = transmute(_mm512_conflict_epi32(lanes));
+        assert_eq!(
+            conflicts,
+            from_fn(|i| (0..i)
+                .filter(|&j| v[j] == v[i])
+                .fold(0, |m, j| m | (1 << j)))
+        );
+        let q: [i64; 4] = transmute(_mm256_srav_epi64(
+            _mm256_set1_epi64x(-100),
+            _mm256_set_epi64x(2, 0, 63, 65),
+        ));
+        assert_eq!(q, [-1, -1, -100, -25]);
+    }
+}
+
 fn main() {
     // SAFETY: SSE2 is baseline on x86-64. Check additional features at runtime.
     unsafe {
         sse2();
         conversions();
+        memory_ops();
+        if is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512bw")
+            && is_x86_feature_detected!("avx512cd")
+            && is_x86_feature_detected!("avx512vl")
+        {
+            packed512();
+        }
+        if is_x86_feature_detected!("bmi1") {
+            bit_extract();
+        }
+        if is_x86_feature_detected!("bmi2") {
+            bit_masks();
+        }
         if is_x86_feature_detected!("sse4.2") {
             // Exercise every aggregation, both element widths, signed and
             // unsigned ranges, all polarities and both result formats.
@@ -793,6 +932,7 @@ fn main() {
         if is_x86_feature_detected!("avx") {
             avx();
             wide_float();
+            _mm256_zeroall();
         }
         if is_x86_feature_detected!("avx2") {
             avx2();

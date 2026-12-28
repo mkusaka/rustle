@@ -285,11 +285,42 @@ def simd(root):
         for prefix, size in (("sse", "ss"), ("sse2", "sd")):
             for suffix, reg in (("", "eax"), ("64", "rax")):
                 operations[f"{prefix}.{op}{size}2si{suffix}"] = f"{op}{size}2si {reg}, xmm0"
+    # The AVX-512 permute intrinsics pass the table before the selector.
+    # VPERMT2 reads table A from the destination, unlike VPERMI2.
+    for bits, reg in ((128, "xmm"), (256, "ymm"), (512, "zmm")):
+        a, b, c = (reg + str(i) for i in range(3))
+
+        def add(name, op):
+            operations[f"avx512.{name}.{bits}"] = op
+
+        for size in ("d", "q"):
+            add(f"conflict.{size}", f"vpconflict{size} {a}, {a}")
+        for size, suffix in (("qi", "b"), ("hi", "w"), ("d", "d"), ("q", "q"),
+                             ("ps", "ps"), ("pd", "pd")):
+            add(f"vpermi2var.{size}", f"vpermt2{suffix} {a}, {b}, {c}")
+        for size, suffix in (("qi", "b"), ("hi", "w"), ("si", "d"), ("di", "q"),
+                             ("sf", "ps"), ("df", "pd")):
+            if bits == 512 or size in ("hi", "qi") or (bits == 256 and size in ("di", "df")):
+                add(f"permvar.{size}", f"vperm{suffix} {a}, {b}, {a}")
+        for shift in ("psll", "psrl", "psra"):
+            for size in "wdq":
+                if bits == 512 or (size == "q" and shift == "psra"):
+                    add(f"{shift}.{size}", f"v{shift}{size} {a}, {a}, xmm1")
+                if bits == 512 or size == "w" or (size == "q" and shift == "psra"):
+                    add(f"{shift}v.{size}", f"v{shift}v{size} {a}, {a}, {b}")
+        add("dbpsadbw", f"vdbpsadbw {a}, {a}, {b}")
+        add("pmultishift.qb", f"vpmultishiftqb {a}, {a}, {b}")
+        if bits == 512:
+            for name in ("pmul.hr.sw", "pmaddw.d", "pmaddubs.w", "packssdw", "packsswb",
+                         "packusdw", "packuswb", "pshuf.b", "psad.bw", "pavg.b", "pavg.w"):
+                add(name, f"v{name.replace('.', '')} {a}, {a}, {b}")
+            for size in ("ps", "pd"):
+                add(f"vpermilvar.{size}", f"vpermil{size} {a}, {a}, {b}")
     if any(f'"llvm.x86.{name}"' in text for name in operations):
-        raise SystemExit("Unexpected floating point lowering, check compiler revision")
+        raise SystemExit("Unexpected hardware SIMD lowering, check compiler revision")
     arms = []
     for name, op in operations.items():
-        immediate = str(any(tag in name for tag in ("round", "insertps", ".dp"))).lower()
+        immediate = str(any(tag in name for tag in ("round", "insertps", ".dp", "dbpsadbw"))).lower()
         arms.append(f'            "llvm.x86.{name}" => ("{op}", {immediate}),')
     replace(entry, r"""    let (op, immediate) = match intrinsic {
 """ + "\n".join(arms) + r"""
@@ -313,11 +344,17 @@ def simd(root):
         };
         let mut operands = vec![input(Reg::cx, ptr)];
         let wide = intrinsic.ends_with(".256");
-        let load = if wide { "vmovups ymm" } else { "movups xmm" };
         let mut asm = String::new();
         for (i, arg) in args.iter().enumerate() {
-            let (reg, addr) = [(Reg::ax, "rax"), (Reg::dx, "rdx")][i];
+            let (reg, addr) = [(Reg::ax, "rax"), (Reg::dx, "rdx"), (Reg::si, "rsi")][i];
             let value = codegen_operand(fx, &arg.node);
+            // A packed shift can use a 128-bit count with a 512-bit vector.
+            let load = match value.layout().size.bytes() {
+                16 => "movups xmm",
+                32 => "vmovups ymm",
+                64 => "vmovups zmm",
+                _ => bug!("unexpected argument size for {intrinsic}"),
+            };
             operands.push(input(reg, value.force_stack(fx).0.get_addr(fx)));
             asm.push_str(&format!("{load}{i}, [{addr}]\n"));
         }
@@ -327,6 +364,7 @@ def simd(root):
             16 if wide => "vmovups [rcx], xmm0",
             16 => "movups [rcx], xmm0",
             32 => "vmovups [rcx], ymm0",
+            64 => "vmovups [rcx], zmm0",
             _ => bug!("unexpected result size for {intrinsic}"),
         };
         asm.push_str(&format!("{op}{suffix}\n{store}"));
@@ -341,6 +379,78 @@ def simd(root):
         return;
     }
 """ + entry)
+
+    anchor = '        "llvm.x86.rdtsc" => {'
+    replace(anchor, r"""
+        "llvm.x86.bmi.bextr.32" | "llvm.x86.bmi.bextr.64"
+        | "llvm.x86.bmi.bzhi.32" | "llvm.x86.bmi.bzhi.64"
+        | "llvm.x86.bmi.pdep.32" | "llvm.x86.bmi.pdep.64"
+        | "llvm.x86.bmi.pext.32" | "llvm.x86.bmi.pext.64" => {
+            intrinsic_args!(fx, args => (x, y); intrinsic);
+            let x = x.load_scalar(fx);
+            let y = y.load_scalar(fx);
+            let op = intrinsic.split('.').nth(3).unwrap();
+            let regs = if intrinsic.ends_with(".32") { "eax, eax, edx" } else { "rax, rax, rdx" };
+            let reg = |r| InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(r));
+            codegen_inline_asm_inner(
+                fx, &[InlineAsmTemplatePiece::String(format!("{op} {regs}").into())],
+                &[
+                    CInlineAsmOperand::InOut {
+                        reg: reg(X86InlineAsmReg::ax), _late: true,
+                        in_value: x, out_place: Some(ret),
+                    },
+                    CInlineAsmOperand::In { reg: reg(X86InlineAsmReg::dx), value: y },
+                ],
+                InlineAsmOptions::NOSTACK | InlineAsmOptions::PURE | InlineAsmOptions::NOMEM,
+            );
+        }
+        "llvm.x86.rdtscp" => {
+            let tsc = ret.place_field(fx, FieldIdx::new(0));
+            let aux = ret.place_field(fx, FieldIdx::new(1));
+            let out = |r, place| CInlineAsmOperand::Out {
+                reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(r)), late: true, place: Some(place),
+            };
+            codegen_inline_asm_inner(
+                fx, &[InlineAsmTemplatePiece::String("rdtscp\nshl rdx, 32\nor rax, rdx".into())],
+                &[out(X86InlineAsmReg::ax, tsc), out(X86InlineAsmReg::cx, aux)],
+                InlineAsmOptions::NOSTACK,
+            );
+        }
+        "llvm.x86.sse.sfence" | "llvm.x86.sse2.lfence" | "llvm.x86.sse2.mfence"
+        | "llvm.x86.avx.vzeroall" => {
+            let op = intrinsic.rsplit('.').next().unwrap();
+            codegen_inline_asm_inner(
+                fx, &[InlineAsmTemplatePiece::String(op.to_owned().into())], &[], InlineAsmOptions::NOSTACK,
+            );
+        }
+        "llvm.x86.sse.ldmxcsr" | "llvm.x86.sse.stmxcsr" | "llvm.x86.sse2.clflush" => {
+            intrinsic_args!(fx, args => (addr); intrinsic);
+            let value = addr.load_scalar(fx);
+            let op = intrinsic.rsplit('.').next().unwrap();
+            codegen_inline_asm_inner(
+                fx, &[InlineAsmTemplatePiece::String(format!("{op} [rax]").into())],
+                &[CInlineAsmOperand::In {
+                    reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::ax)), value,
+                }],
+                InlineAsmOptions::NOSTACK,
+            );
+        }
+        "llvm.x86.sse2.maskmov.dqu" => {
+            intrinsic_args!(fx, args => (data, mask, addr); intrinsic);
+            let input = |r, value| CInlineAsmOperand::In {
+                reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(r)), value,
+            };
+            let operands = [
+                input(X86InlineAsmReg::xmm0, data.load_scalar(fx)),
+                input(X86InlineAsmReg::xmm1, mask.load_scalar(fx)),
+                input(X86InlineAsmReg::di, addr.load_scalar(fx)),
+            ];
+            codegen_inline_asm_inner(
+                fx, &[InlineAsmTemplatePiece::String("maskmovdqu xmm0, xmm1".into())],
+                &operands, InlineAsmOptions::NOSTACK,
+            );
+        }
+""" + anchor)
 
     # PCMPxSTRI returns an index in ECX. The five flag variants use the
     # same instruction and must consume EFLAGS before leaving the wrapper.
