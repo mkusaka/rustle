@@ -65,7 +65,26 @@ crate-type = ["dylib", "rlib"]
         if original.read_bytes() != (static / original.name).read_bytes():
             raise SystemExit("Unexpected target artifact contents")
 
-    metadata_set = runpy.run_path(str(Path(__file__).with_name("verify-sysroot.py")))["metadata_set"]
+    checks = runpy.run_path(str(Path(__file__).with_name("verify-sysroot.py")))
+    metadata_set, verify_shared = checks["metadata_set"], checks["verify_shared"]
+    verify_shared(static, "target")
+    verify_shared(root / "plain", "host")
+    verify_shared(root / "hashed", "host")
+    # A second library with the expected filename but a different SONAME
+    # must not be accepted by a metadata-only check.
+    wrong = root / "wrong"
+    wrong.mkdir()
+    for f in (root / "plain").iterdir():
+        (wrong / ("libstd-dead" + f.suffix)).hardlink_to(f)
+    for lib, mode in ((static, "host"), (root / "plain", "target"), (wrong, "host")):
+        try:
+            verify_shared(lib, mode)
+        except SystemExit as err:
+            if lib == wrong and "SONAME" not in str(err):
+                raise
+        else:
+            raise SystemExit("Accepted an unexpected staged shared library")
+
     if metadata_set(static, installed) != {static / metadata.name}:
         raise SystemExit("Unexpected target metadata set")
     (static / metadata.name).unlink()

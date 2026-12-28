@@ -56,6 +56,7 @@ pub fn start(cmd: &mut Command, libs: &std::ffi::OsStr, out: &Path) -> Result<Wo
     if ready != "ready\n" {
         return Err("rustc worker startup failed".into());
     }
+    rustle_transport::prepare_watch(cmd);
     cmd.env(ENDPOINT, endpoint);
     Ok(worker)
 }

@@ -19,6 +19,13 @@ NIGHTLY = BENCH["TOOLCHAIN"]
 BENCH["PACKAGES"]["rustc-demangle"] = (
     "0.1.28", "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb", [["test"]])
 EXPECTED = {"hosted": 4, "features": 8, "shlex": 8, "cfg-if": 4, "autocfg": 21, "rustc-demangle": 62, "rustfilt": 7}
+DEFAULT_PACKAGES = tuple(EXPECTED)
+# Opt in explicitly. The streaming tests execute AVX2 and SSE4.2 directly.
+SIMDUTF8_ARGS = ["test", "--test", "tests", "--features", "public_imp"]
+BENCH["PACKAGES"]["simdutf8"] = (
+    "0.1.5", "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e",
+    [SIMDUTF8_ARGS])
+EXPECTED["simdutf8"] = 13
 
 
 def require(value, message):
@@ -97,12 +104,14 @@ def fingerprint(root):
             for p in root.rglob("*") if p.is_file() and "target" not in p.relative_to(root).parts}
 
 
-def compare_tests(src, stdout, skip_unwind, args):
+def compare_tests(src, stdout, skip_unwind, args, *, rustflags=None):
     # The LLVM control must never share Cargo artifacts with the audited run.
     with tempfile.TemporaryDirectory() as target:
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("RUSTC", "RUSTLE_", "CARGO_BUILD_", "RUSTDOC"))
                and k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")}
+        if rustflags:
+            env["RUSTFLAGS"] = rustflags
         control = subprocess.run(["cargo", NIGHTLY, *args, "--offline", "--locked"],
                                  cwd=src, text=True, capture_output=True, timeout=400,
                                  env=dict(env, CARGO_TARGET_DIR=target))
@@ -155,7 +164,15 @@ def validate(opts):
         # The control object is built outside the audited Cargo invocation.
         subprocess.run([sys.executable, ROOT / "tools/test-vectorcall-interop.py",
                         "--host", host, "--portable", product], check=True)
-    for name in opts.package or EXPECTED:
+    for name in opts.package or DEFAULT_PACKAGES:
+        package_env = env
+        if name == "simdutf8":
+            # Detect support outside the binary compiled with these features.
+            flags = [line.split() for line in Path("/proc/cpuinfo").read_text().splitlines()
+                     if line.startswith("flags")]
+            require(flags and all("avx2" in cpu and "sse4_2" in cpu for cpu in flags),
+                    "simdutf8 public_imp requires AVX2 and SSE4.2 on every CPU")
+            package_env = dict(env, RUSTFLAGS="-Ctarget-feature=+avx2,+sse4.2")
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             if name in ("hosted", "features"):
@@ -172,7 +189,9 @@ def validate(opts):
             args = ["test"]
             if name == "autocfg":
                 args += ["--lib", "--test", "no_std", "--test", "tests"]
-            stdout, row = run(src, env, args, strict=opts.strict_host)
+            elif name == "simdutf8":
+                args = SIMDUTF8_ARGS
+            stdout, row = run(src, package_env, args, strict=opts.strict_host)
             if name == "autocfg":
                 row["targets"] = ["lib", "no_std", "tests"]
             if opts.portable:
@@ -186,9 +205,18 @@ def validate(opts):
                 row.update(unwind=unwind)
             require(row["passed"] == EXPECTED[name] + int(name == "features" and unwind),
                     "unexpected libtest results")
-            require(row["quick"] and row["cranelift_items"], "expected both code generators")
+            if name == "simdutf8":
+                # SIMD-only builds may have no functions eligible for Rattle.
+                require(row["cranelift_items"], "expected Cranelift SIMD code")
+                for feature in ("avx2", "sse42"):
+                    require(f"test test_{feature}_chunked_panic - should panic ... ok" in stdout,
+                            f"missing {feature} streaming test")
+                row.update(features=["public_imp"], target_features=["avx2", "sse4.2"])
+            else:
+                require(row["quick"] and row["cranelift_items"], "expected both code generators")
             if opts.compare:
-                row["matched_llvm"] = compare_tests(src, stdout, name == "features" and not unwind, args)
+                row["matched_llvm"] = compare_tests(src, stdout, name == "features" and not unwind, args,
+                                                    rustflags=package_env.get("RUSTFLAGS"))
             if name == "rustfilt":
                 stdout, _ = run(src, env, ["run", "--release"], "_ZN3foo3barE\n", strict=opts.strict_host)
                 require(stdout == "foo::bar\n", "incorrect demangling")
@@ -205,4 +233,7 @@ if __name__ == "__main__":
     parser.add_argument("--host", type=Path, default=ROOT / "target/host", help="compiler directory for --portable")
     parser.add_argument("--strict-host", action="store_true", help="fail if the dynamic loader observes libLLVM")
     parser.add_argument("--package", choices=tuple(EXPECTED), action="append")
-    validate(parser.parse_args())
+    opts = parser.parse_args()
+    if "simdutf8" in (opts.package or ()) and not opts.compare:
+        parser.error("--package simdutf8 requires --compare for streaming test parity")
+    validate(opts)

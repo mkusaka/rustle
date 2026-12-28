@@ -134,7 +134,7 @@ if [[ $(sha256sum < "$backend") != "$backend_hash" ]]; then
 fi
 python3 "$repo/tools/stage-sysroot.py" "$target" "$panic" "${backend_hash%% *}" "$mode"
 # Validate the staged tree before exposing it to Cargo.
-python3 "$repo/tools/verify-sysroot.py" "$tmp/staged"
+python3 "$repo/tools/verify-sysroot.py" "$tmp/staged" --mode "$mode"
 flags=("-Cpanic=$panic" --cfg rustle_unit_bytewise_eq)
 if [[ $panic == abort ]]; then
     flags+=(-Zpanic-abort-tests)

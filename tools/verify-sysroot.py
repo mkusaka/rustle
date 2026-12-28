@@ -25,14 +25,34 @@ def metadata_set(lib, crates):
     return metadata
 
 
-def verify(root, rustc, backend):
+def verify_shared(lib, mode):
+    # A metadata-only compile can accept a dylib renamed to an existing
+    # .rmeta stem. The linker records the ELF SONAME, not that filename.
+    shared = list(lib.glob("*.so*"))
+    if not shared and mode != "host":
+        return
+    if mode == "target" or len(shared) != 1:
+        raise SystemExit("Unexpected shared libraries in staged sysroot")
+    std, = shared
+    if (std.is_symlink() or not std.is_file() or not re.fullmatch(r"libstd-[0-9a-f]+\.so", std.name)
+            or not std.with_suffix(".rmeta").is_file() or not std.with_suffix(".rlib").is_file()):
+        raise SystemExit("Expected one shared std matching the staged metadata")
+    info = subprocess.run(["readelf", "-Wd", std], capture_output=True, text=True,
+                          env=dict(os.environ, LC_ALL="C"), timeout=30)
+    if info.returncode or re.findall(r"\(SONAME\).*?\[([^]]+)\]", info.stdout) != [std.name]:
+        raise SystemExit("Staged std SONAME does not match the metadata basename")
+
+
+def verify(root, rustc, backend, mode=None):
     root = root.resolve(strict=True)
     manifest = json.loads((root / "rustle-sysroot.json").read_text())
     target, panic = manifest["target"], manifest["panic"]
     if target != "x86_64-unknown-linux-gnu" or panic not in ("unwind", "abort"):
         raise SystemExit("Unexpected staged platform or panic strategy")
     crates = manifest["crates"]
-    expected = metadata_set(root / "lib/rustlib" / target / "lib", crates)
+    lib = root / "lib/rustlib" / target / "lib"
+    expected = metadata_set(lib, crates)
+    verify_shared(lib, mode)
     # Let rustc check dependency identities and hashes in one invocation.
     # No linking: the probe imports both panic runtimes and selects neither.
     source = """#![no_std]
@@ -63,5 +83,6 @@ if __name__ == "__main__":
     parser.add_argument("sysroot", type=Path)
     parser.add_argument("--rustc", default=os.environ.get("RUSTC", "rustc"))
     parser.add_argument("--backend", default=os.environ.get("RUSTLE_BUILD_CLIF", "cranelift"))
+    parser.add_argument("--mode", choices=("target", "host"), help="require static-only or shared std")
     args = parser.parse_args()
-    verify(args.sysroot, args.rustc, args.backend)
+    verify(args.sysroot, args.rustc, args.backend, args.mode)

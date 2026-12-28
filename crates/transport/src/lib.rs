@@ -248,7 +248,7 @@ fn sync_policy() -> io::Result<&'static str> {
 
 // Match bin/rustle-driver's build identity so a daemon started under another
 // compiler or another checkout fails closed instead of returning stale code.
-fn identity(binary: &Path, driver: &Path) -> io::Result<String> {
+fn identity_prefix(binary: &Path, is_direct: bool) -> io::Result<Sha256> {
     let stat = binary.metadata()?;
     let mut sha = Sha256::new();
     sha.update(binary.as_os_str().as_encoded_bytes());
@@ -262,8 +262,13 @@ fn identity(binary: &Path, driver: &Path) -> io::Result<String> {
         stat.ctime() as i128 * 1_000_000_000 + stat.ctime_nsec() as i128
     ));
     sha.update(sync_policy()?.as_bytes());
-    sha.update(if direct() { b"direct" } else { b"rattle" });
-    sha.update(fs::read(driver)?);
+    sha.update(if is_direct { b"direct" } else { b"rattle" });
+    Ok(sha)
+}
+
+const WATCH_ID: &str = "RUSTLE_WATCH_DRIVER_ID";
+
+fn sources(driver: &Path) -> io::Result<Vec<PathBuf>> {
     let root = driver
         .parent()
         .and_then(Path::parent)
@@ -271,13 +276,79 @@ fn identity(binary: &Path, driver: &Path) -> io::Result<String> {
     let mut files = fs::read_dir(root.join("rustle"))?
         .map(|item| item.map(|e| e.path()))
         .collect::<io::Result<Vec<_>>>()?;
-    files.sort();
-    for file in files {
-        if file.extension().is_some_and(|ext| ext == "py") {
-            sha.update(fs::read(file)?);
+    files.retain(|file| file.extension().is_some_and(|ext| ext == "py"));
+    files.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+    files.insert(0, driver.to_owned());
+    Ok(files)
+}
+
+// Every compiler and linker runs in a different process. Share the watcher's
+// content digest only while its complete input list and file stamps match.
+fn source_key(prefix: &Sha256, files: &[PathBuf]) -> io::Result<String> {
+    let mut hash = prefix.clone();
+    for path in files {
+        let info = path.metadata()?;
+        if !info.is_file() {
+            return Err(io::Error::other("expected a regular driver file"));
         }
+        hash.update(path.as_os_str().as_encoded_bytes());
+        hash.update([0]);
+        hash.update(info.dev().to_le_bytes());
+        hash.update(info.ino().to_le_bytes());
+        hash.update(info.len().to_le_bytes());
+        hash.update(info.ctime().to_le_bytes());
+        hash.update(info.ctime_nsec().to_le_bytes());
+        hash.update(info.mtime().to_le_bytes());
+        hash.update(info.mtime_nsec().to_le_bytes());
     }
-    Ok(format!("{:x}", sha.finalize()))
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn source_digest(mut prefix: Sha256, files: &[PathBuf]) -> io::Result<String> {
+    for file in files {
+        prefix.update(fs::read(file)?);
+    }
+    Ok(format!("{:x}", prefix.finalize()))
+}
+
+pub fn prepare_watch(cmd: &mut Command) {
+    cmd.env_remove(WATCH_ID);
+    let lookup = |key: &str| cmd.get_envs().find(|(k, _)| *k == key).and_then(|(_, v)| v);
+    if lookup("RUSTLE_MODE") != Some("daemon".as_ref()) {
+        return;
+    }
+    let prepare = || -> io::Result<String> {
+        let get = |name| {
+            lookup(name)
+                .map(Path::new)
+                .ok_or_else(|| io::Error::other("missing tool"))
+        };
+        let files = sources(get("RUSTLE_DRIVER")?)?;
+        let prefix = identity_prefix(get("RUSTLE_MIR_ADAPTER")?, true)?;
+        let key = source_key(&prefix, &files)?;
+        let digest = source_digest(prefix.clone(), &files)?;
+        if source_key(&prefix, &files)? != key {
+            return Err(io::Error::other("driver changed during startup"));
+        }
+        Ok(format!("{key}:{digest}"))
+    };
+    if let Ok(record) = prepare() {
+        cmd.env(WATCH_ID, record);
+    }
+}
+
+fn identity(binary: &Path, driver: &Path) -> io::Result<String> {
+    let prefix = identity_prefix(binary, direct())?;
+    let files = sources(driver)?;
+    if let Ok(record) = env::var(WATCH_ID)
+        && let Some((key, digest)) = record.split_once(':')
+        && digest.len() == 64
+        && digest.bytes().all(|b| b.is_ascii_hexdigit())
+        && key == source_key(&prefix, &files)?
+    {
+        return Ok(digest.to_owned());
+    }
+    source_digest(prefix, &files)
 }
 
 fn connect(driver: &Path) -> io::Result<Channel> {
@@ -377,6 +448,59 @@ fn incremental(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watch_digest_tracks_resolved_driver_sources() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let binary = root.path().join("adapter");
+        let driver = root.path().join("bin/rustle-driver");
+        let modules = root.path().join("rustle");
+        fs::create_dir(driver.parent().unwrap())?;
+        fs::create_dir(&modules)?;
+        fs::write(&driver, "driver")?;
+        fs::write(&binary, "adapter")?;
+        fs::write(modules.join("b.py"), "beta")?;
+        fs::write(modules.join("a.py"), "alpha")?;
+        fs::write(modules.join("ignored.txt"), "other")?;
+        let mut cmd = Command::new("cargo");
+        cmd.env("RUSTLE_MIR_ADAPTER", &binary)
+            .env("RUSTLE_DRIVER", &driver)
+            .env("RUSTLE_MODE", "daemon");
+        prepare_watch(&mut cmd);
+        let record = cmd
+            .get_envs()
+            .find(|(k, _)| *k == WATCH_ID)
+            .unwrap()
+            .1
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let (key, digest) = record.split_once(':').unwrap();
+        let prefix = identity_prefix(&binary, true)?;
+        let live = || source_key(&prefix, &sources(&driver)?);
+        assert_eq!(key, live()?);
+        let mut expected = prefix.clone();
+        expected.update(b"driveralphabeta");
+        assert_eq!(digest, format!("{:x}", expected.finalize()));
+        fs::write(modules.join("extra.py"), "new")?;
+        assert_ne!(key, live()?);
+        fs::remove_file(modules.join("extra.py"))?;
+        assert_eq!(key, live()?);
+        fs::write(modules.join("temp"), "same")?;
+        fs::rename(modules.join("temp"), modules.join("b.py"))?;
+        assert_ne!(key, live()?);
+        assert_ne!(
+            key,
+            source_key(&identity_prefix(&binary, false)?, &sources(&driver)?)?
+        );
+        cmd.env("RUSTLE_MODE", "oneshot");
+        prepare_watch(&mut cmd);
+        assert!(
+            cmd.get_envs()
+                .any(|(key, value)| key == WATCH_ID && value.is_none())
+        );
+        Ok(())
+    }
 
     #[test]
     fn preserves_optimization_fallback_counts() {

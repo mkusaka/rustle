@@ -173,6 +173,13 @@ fn bare_target(flags: &[String], data: &serde_json::Value) -> Result<bool> {
 
 fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
     if var("RUSTLE_ENGINE") == "cranelift" {
+        // Cargo nests a configured rustc-workspace-wrapper between our
+        // wrapper and RUSTC. Do not pass it compiler-specific options.
+        if let Some(first) = flags.first()
+            && env::var("RUSTC").as_ref() == Ok(first)
+        {
+            return Err("remove conflicting rustc wrapper".into());
+        }
         return cranelift::wrapper(compiler, flags);
     }
     let mut cmd = Command::new(compiler);
@@ -426,24 +433,30 @@ fn config(dir: &Path) -> bool {
 fn base_dir(
     flags: &[String],
     cargo_home: &Path,
+    clif: bool,
     workspace: &mut Option<serde_json::Value>,
 ) -> Result<Option<PathBuf>> {
-    if option(flags, "--config")?.is_some()
-        || config(cargo_home)
+    let configured = config(cargo_home)
         || env::current_dir()?
             .ancestors()
-            .any(|d| config(&d.join(".cargo")))
-    {
+            .any(|d| config(&d.join(".cargo")));
+    // The strict fast path can replace Cargo's rustflags. Cranelift always
+    // uses the compiler wrapper and validates the final arguments instead.
+    if configured && !clif {
         return Ok(None);
     }
-    if let Some(dir) = option(flags, "--target-dir")? {
-        return Ok(Some(std::path::absolute(dir)?));
-    }
-    if let Some(dir) = env::var_os("CARGO_TARGET_DIR") {
-        return Ok(Some(std::path::absolute(dir)?));
-    }
-    if env::var_os("CARGO_BUILD_TARGET_DIR").is_some() {
-        return Ok(None);
+    let target_dir = option(flags, "--target-dir")?;
+    let metadata_required = clif && (configured || env::var_os("CARGO_BUILD_TARGET_DIR").is_some());
+    if !metadata_required {
+        if let Some(dir) = target_dir {
+            return Ok(Some(std::path::absolute(dir)?));
+        }
+        if let Some(dir) = env::var_os("CARGO_TARGET_DIR") {
+            return Ok(Some(std::path::absolute(dir)?));
+        }
+        if env::var_os("CARGO_BUILD_TARGET_DIR").is_some() {
+            return Ok(None);
+        }
     }
     let manifest = Path::new(option(flags, "--manifest-path")?.unwrap_or("Cargo.toml"));
     if !manifest.is_file() {
@@ -456,14 +469,21 @@ fn base_dir(
         .skip(1)
         .any(|p| p.join("Cargo.toml").is_file());
     let text = fs::read_to_string(&manifest)?;
-    if nested
+    if metadata_required
+        || nested
         || (mentions_workspace(&text) && !text.lines().any(|line| line.trim() == "[workspace]"))
     {
         let data = metadata(&manifest)?;
-        let base = data["target_directory"]
-            .as_str()
-            .ok_or("missing Cargo target directory")?;
-        let base = PathBuf::from(base);
+        // Metadata resolves Cargo's config and environment, but does not
+        // accept --target-dir. Keep the workspace root even for overrides.
+        let base = match target_dir {
+            Some(dir) => std::path::absolute(dir)?,
+            None => PathBuf::from(
+                data["target_directory"]
+                    .as_str()
+                    .ok_or("missing Cargo target directory")?,
+            ),
+        };
         *workspace = Some(data);
         return Ok(Some(base));
     }
@@ -512,11 +532,6 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     if rerun && retest {
         return Err("choose either --run or --run-tests".into());
     }
-    let cargo_home = home("CARGO_HOME", ".cargo")?;
-    let mut workspace = None;
-    let Some(base) = base_dir(flags, &cargo_home, &mut workspace)? else {
-        return Err(fallback().into());
-    };
     if [
         "RUSTC_WRAPPER",
         "RUSTC_WORKSPACE_WRAPPER",
@@ -533,6 +548,17 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     let bridge = var("RUSTLE_OHM_MIR") == "1";
     let requested = var("RUSTLE_ENGINE");
     let clif = requested == "cranelift";
+    if option(flags, "--config")?.is_some() {
+        if clif {
+            return Err("cranelift does not support inline --config overrides".into());
+        }
+        return Err(fallback().into());
+    }
+    let cargo_home = home("CARGO_HOME", ".cargo")?;
+    let mut workspace = None;
+    let Some(base) = base_dir(flags, &cargo_home, clif, &mut workspace)? else {
+        return Err(fallback().into());
+    };
     if matches!(action, "bench" | "check" | "doc" | "rustc" | "rustdoc") && !clif {
         return Err(format!("use RUSTLE_ENGINE=cranelift with cargo rustle {action}").into());
     }
@@ -556,9 +582,6 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         }) {
             return Err("nextest reuse options cannot verify Rustle codegen".into());
         }
-    }
-    if clif && option(flags, "--config")?.is_some() {
-        return Err("cranelift does not support inline --config overrides".into());
     }
     let is_bare = || match &workspace {
         Some(data) => bare_target(flags, data),
@@ -954,7 +977,9 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         // An initial target-directory creation would itself wake inotify
         // and could stop the first application before any source edit.
         fs::create_dir_all(&out)?;
-        let mut exclude = vec![base.join("rustle"), out.clone()];
+        // Cargo metadata can contain .. or symlinks. inotify walks from
+        // the real workspace root, so compare the actual directories.
+        let mut exclude = vec![base.join("rustle").canonicalize()?, out.canonicalize()?];
         if let Some(socket) = env::var_os("RUSTLE_SOCKET") {
             let path = std::path::absolute(socket)?;
             if let Some(socket_dir) = path.parent()

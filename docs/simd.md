@@ -92,3 +92,19 @@ python3 tools/test-portable-simd.py "$RUSTC" "$BACKEND"
 
 This optional comparison needs `rust-src` and the stock nightly. It omits
 the property suites that depend on `proptest` and `test_helpers`.
+
+### Streaming UTF-8 validation
+
+On a Linux host with AVX2 and SSE4.2, run the 13 integration tests from
+`simdutf8` 0.1.5 with its `public_imp` feature enabled. The command uses
+the checksum-pinned Cargo cache entry. Add `--fetch` to populate a cold cache.
+
+```sh
+python3 tools/verify-cranelift.py --portable target/portable --package simdutf8 --compare
+```
+
+The check requires both architecture-specific chunked streaming tests to
+run. It compares each test name and outcome against a separate stock
+nightly build with the same CPU flags. It audits the Rustle build for LLVM
+loads and accepts a fully Cranelift-generated SIMD crate. The default
+package suite excludes this hardware-specific check.

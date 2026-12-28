@@ -178,6 +178,76 @@ class CraneliftCLI(unittest.TestCase):
                                RUSTDOCFLAGS="-Zunstable-options --doctest-build-arg=-Zcodegen-backend=other")
         self.assertTrue("conflicting backend or linker" in rejected.stderr)
 
+    def test_workspace_config_watch(self):
+        self.require_clif()
+        if not CLI.with_name("rustle-rustc").is_file():
+            self.skipTest("build CLI with resident support")
+        member = self.root / "member"
+        member.mkdir()
+        for name in ("Cargo.toml", "src"):
+            (self.root / name).rename(member / name)
+        (self.root / "Cargo.toml").write_text('[workspace]\nmembers=["member"]\nresolver="2"\n')
+        (self.root / ".cargo").mkdir()
+        (self.root / ".cargo/config.toml").write_text(
+            '[build]\ntarget-dir="member/../output dir"\n'
+            'rustflags=["--cfg", "workspace_cfg", "--check-cfg=cfg(workspace_cfg)"]\n')
+        source = member / "src/main.rs"
+        program = 'fn main(){println!("workspace flag {} 41", cfg!(workspace_cfg));}'
+        source.write_text(program)
+        env = dict(self.env, RUSTLE_RESIDENT="1", CARGO_PROFILE_DEV_DEBUG="0",
+                   PATH=str(CLI.parent) + os.pathsep + self.env["PATH"])
+        subprocess.run(["cargo", NIGHTLY, "generate-lockfile", "--offline"], env=env,
+                       cwd=member, check=True, capture_output=True, timeout=30)
+        with tempfile.NamedTemporaryFile() as log:
+            proc = subprocess.Popen(
+                ["cargo", NIGHTLY, "rustle", "watch", "--run", "--offline", "--locked"],
+                cwd=member, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                for generation in (1, 2):
+                    deadline = time.monotonic() + 100
+                    while time.monotonic() < deadline and proc.poll() is None:
+                        text = Path(log.name).read_text(errors="replace")
+                        if text.count("cargo run exit status: 0") >= generation:
+                            break
+                        time.sleep(0.05)
+                    else:
+                        self.fail("missing configured watch result")
+                    self.assertTrue(f"workspace flag true {40 + generation}" in text)
+                    self.assertEqual(text.count("resident compiler status 0"), generation)
+                    if generation == 1:
+                        source.write_text(program.replace("41", "42"))
+            finally:
+                if proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=15)
+        self.assertTrue((self.root / "output dir/rustle").is_dir())
+        self.assertFalse((self.root / "target").exists())
+
+    def test_workspace_config_guards(self):
+        self.require_clif()
+        self.env["PATH"] = str(CLI.parent) + os.pathsep + self.env["PATH"]
+        config = self.root / ".cargo/config.toml"
+        config.parent.mkdir()
+        config.write_text('[build]\ntarget-dir="configured"\n')
+        self.invoke("check", "--target-dir", "override", CARGO_TARGET_DIR="from_env")
+        self.assertTrue((self.root / "override/rustle").is_dir())
+        self.assertFalse((self.root / "configured").exists())
+        self.assertFalse((self.root / "from_env").exists())
+        self.invoke("check", CARGO_BUILD_TARGET_DIR="from_build_env")
+        self.assertTrue((self.root / "from_build_env/rustle").is_dir())
+        rejected = self.invoke("check", "--config=build.jobs=1", ok=False)
+        self.assertTrue("inline --config" in rejected.stderr)
+        rejected = self.invoke("check", RUSTC_WORKSPACE_WRAPPER="other", ok=False)
+        self.assertTrue("conflicting rustc wrapper" in rejected.stderr)
+        config.write_text('[build]\nrustc-workspace-wrapper="other"\n')
+        self.assertTrue("conflicting rustc wrapper" in self.invoke("check", ok=False).stderr)
+        for flag, message in (("@flags.rsp", "response file"),
+                              ("-Clinker=other", "conflicting backend or linker"),
+                              ("-Zcodegen-backend=llvm", "conflicting backend or linker")):
+            with self.subTest(flag=flag):
+                config.write_text(f'[build]\nrustflags=["{flag}"]\n')
+                self.assertTrue(message in self.invoke("check", ok=False).stderr)
+
     def test_watch_run_recovers_after_failed_edit(self):
         self.require_clif()
         # Keep the lockfile and log out of the stream of source edits.

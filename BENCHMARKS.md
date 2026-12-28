@@ -19,6 +19,25 @@ also include separate command-line comparisons. Reproduce with
 `python3 tools/bench-resident-edits.py --fetch -n 10` after building the
 optimized portable compiler. These edits preserve the Quick object layout.
 
+### Reusing the watcher and linker search paths
+
+The [next optimized run](https://github.com/mkusaka/rustle/actions/runs/52389128527/job/162048898065)
+retained the inotify subscription across file edits and cached directory
+listings while checking each linker candidate. Each workload completed
+ten delta links. Times are in milliseconds and exclude warmup.
+
+| Workload | LLVM median / p95 | Rustle resident median / p95 |
+|---|---:|---:|
+| std-32 | 45.23 / 46.78 | 45.82 / 48.86 |
+| shlex 2.0.1 | 76.57 / 79.40 | 82.25 / 85.19 |
+
+The [measurements](benchmarks/portable-watch-reuse.json) also include a
+separate instrumented repeat. With shlex, the stock partition query took
+13.08 ms, the backend link 12.80 ms and the Quick request 5.71 ms at the
+median. Those intervals include work in the caller, such as preparing
+and validating the request. Timings from separate runs can vary with
+runner load.
+
 ## Hosted source edits
 
 The release Rustle plugin and native CLI compiled dev-profile applications on x86-64 Linux with nightly-2026-11-13. These measurements cover source writes, Cargo, compilation, linking and execution through process exit. Each cell shows median / p95 in milliseconds across 30 edits per mode. The first series shared the host with verification tasks. The repeat ran after the other builds finished. Both used Cargo incremental builds, dev debug info off, one discarded cold launch per mode, isolated targets and rotating order. The optional preloaded rustc watcher was off. All expected outputs were checked after timing.
