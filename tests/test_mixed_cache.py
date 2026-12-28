@@ -90,6 +90,22 @@ class MixedCache(unittest.TestCase):
                 self.assertNotEqual(changed, current)
                 current = changed
 
+    def test_native_object_is_always_checked_even_in_quick_named_directory(self):
+        directory = self.root / "code.rustle_quick.tmp"
+        directory.mkdir()
+        obj = directory / "regular.o"
+        obj.write_bytes(b"\x7fELFabcA")
+        self.msg["args"].append(str(obj))
+        before = mixed.manifest(self.msg)
+        obj.write_bytes(b"\x7fELFabcB")
+        after = mixed.manifest(self.msg)
+        self.assertNotEqual(before[1], after[1])
+        self.assertEqual(before[2], after[2])
+        for invalid in ["relative.o", str(directory / ".o")]:
+            self.msg["args"][-1] = invalid
+            with self.assertRaises(ValueError):
+                mixed.manifest(self.msg)
+
     def test_archive_metadata_is_not_native_code(self):
         lib = self.root / "libdemo.rlib"
         self.msg["args"].append(str(lib))

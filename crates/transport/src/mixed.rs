@@ -62,6 +62,7 @@ fn trace(event: &Value) {
 }
 
 fn link() -> io::Result<()> {
+    let started = (env::var("RUSTLE_TIMINGS").as_deref() == Ok("1")).then(std::time::Instant::now);
     let compiler = if env::var("RUSTLE_ENGINE").as_deref() == Ok("cranelift") {
         "gcc"
     } else {
@@ -119,7 +120,8 @@ fn link() -> io::Result<()> {
     });
     let request = json!({"v":1,"op":"mixed","unsafe_env":unsafe_env,"compiler":compiler,"identity":id,"args":args,"cwd":cwd,
         "env":values});
-    let result = match c.exchange(request) {
+    let prepared = started.map(|start| start.elapsed());
+    let mut result = match c.exchange(request) {
         Ok(value) => value,
         Err(_) => {
             drop(c);
@@ -127,6 +129,13 @@ fn link() -> io::Result<()> {
         }
     };
     if result["hit"] == true {
+        if let (Some(start), Some(setup)) = (started, prepared) {
+            // rustc captures a successful linker's stderr. Send these nested
+            // intervals via the existing link trace without exposing paths.
+            let exchange = start.elapsed() - setup;
+            result["link_setup_ns"] = json!(setup.as_nanos());
+            result["link_exchange_ns"] = json!(exchange.as_nanos());
+        }
         trace(&result);
         return Ok(());
     }

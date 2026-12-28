@@ -144,4 +144,5 @@ jobs:
           python3 tools/bench-resident-edits.py --fetch -n 10
           if [[ "$GITHUB_REF" == refs/heads/ci/optimized ]]; then
             python3 tools/bench-resident-edits.py --fetch --timings -n 10
+            python3 tools/bench-resident-edits.py --fetch --no-sync -n 10
           fi

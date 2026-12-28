@@ -203,6 +203,7 @@ def _reflink(destination, source):
         return False
 
 
+_IOV_MAX = max(1, os.sysconf("SC_IOV_MAX"))
 _PAGE = 4096
 _ZERO = bytes(_PAGE)
 
@@ -227,14 +228,23 @@ class _Sparse:
 
     def write(self, dst, image):
         def write_range(start, end):
-            dst.seek(start)
-            if isinstance(image, Image):
-                while start < end:
-                    block, index = divmod(start, _BLOCK)
-                    dst.write(memoryview(image.blocks[block])[index:index+end-start])
-                    start += _BLOCK-index
-            else:
+            if not isinstance(image, Image):
+                dst.seek(start)
                 dst.write(memoryview(image)[start:end])
+                return
+            # Write contiguous runs directly from immutable blocks. Clip the
+            # end first: both boundaries may be inside the same block.
+            while start < end:
+                first, offset = divmod(start, _BLOCK)
+                last = min((end - 1) // _BLOCK, first + _IOV_MAX - 1)
+                parts = list(image.blocks[first:last + 1])
+                parts[-1] = memoryview(parts[-1])[:end - last * _BLOCK]
+                if offset:
+                    parts[0] = memoryview(parts[0])[offset:]
+                written = os.pwritev(dst.fileno(), parts, start)
+                if not written:
+                    raise OSError(errno.EIO, "short ELF write")
+                start += written
 
         start = 0
         for hole in sorted(self.holes):

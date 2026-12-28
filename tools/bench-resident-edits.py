@@ -78,6 +78,8 @@ def compare(folder, opts, name):
     command = ["cargo", "rustle", "watch", "--run-tests" if archive else "--run",
                "--offline", "--quiet", "--target", crates["TARGET"], *args[1:]]
     phases = {} if opts.timings else None
+    if opts.no_sync:
+        env["RUSTLE_SYNC"] = "0"
     if opts.timings:
         env["RUSTLE_TIMINGS"] = "1"
     samples = {"llvm": [], "resident-watch": []}
@@ -106,17 +108,27 @@ def compare(folder, opts, name):
     events = [json.loads(s) for s in trace.read_text().splitlines()]
     if len(events) != opts.n + 1:
         raise RuntimeError("unexpected link count")
+    hits = [event for event in events[1:] if event["hit"]]
+    if phases is not None and hits:
+        for name in ("link_setup", "link_exchange"):
+            phases[name] = [event[name + "_ns"] / 1e6 for event in hits]
     for mode, times in samples.items():
         row = dict(package=archive.stem if archive else "std-32", mode=mode, samples=len(times),
                    median_ms=round(statistics.median(times), 2),
                    p95_ms=round(sorted(times)[math.ceil(.95 * len(times)) - 1], 2))
         if mode != "llvm":
+            row["sync"] = not opts.no_sync
             if phases:
                 row["phases"] = {
                     name: dict(samples=len(values), median_ms=round(statistics.median(values), 3))
                     for name, values in sorted(phases.items())
                 }
-            row["delta_links"] = sum(e["hit"] for e in events[1:])
+                if hits:
+                    row["median_bytes_per_hit"] = {
+                        field: statistics.median(event[field] for event in hits)
+                        for field in ("patch_bytes", "copied_bytes", "cloned_bytes")
+                    }
+            row["delta_links"] = len(hits)
         print(json.dumps(row), flush=True)
 
 
@@ -124,6 +136,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-n", type=int, default=30)
     parser.add_argument("--package", choices=("std", "shlex"), action="append")
+    parser.add_argument("--no-sync", action="store_true",
+                        help="skip Rustle file fsync for a separate development-mode comparison")
     parser.add_argument("--timings", action="store_true", help="report per-edit backend phase medians")
     parser.add_argument("--fetch", action="store_true")
     parser.add_argument("--portable", type=Path, default=ROOT / "target/portable")

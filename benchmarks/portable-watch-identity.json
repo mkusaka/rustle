@@ -1,0 +1,202 @@
+{
+  "commit": "330232ef41f20387a86a4821a2c823eadd2f9a153e589e89e1487b491b29fe87",
+  "run": 52392360661,
+  "command": [
+    {
+      "package": "std-32",
+      "mode": "llvm",
+      "samples": 10,
+      "median_ms": 59.62,
+      "p95_ms": 61.18,
+      "quick_per_edit": 0
+    },
+    {
+      "package": "std-32",
+      "mode": "cranelift",
+      "samples": 10,
+      "median_ms": 126.82,
+      "p95_ms": 128.83,
+      "quick_per_edit": 32
+    },
+    {
+      "package": "std-32",
+      "mode": "cranelift-daemon",
+      "samples": 10,
+      "median_ms": 77.14,
+      "p95_ms": 82.77,
+      "quick_per_edit": 32,
+      "hit": 10,
+      "changed": 10,
+      "sent": 10,
+      "reused": 310
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "llvm",
+      "samples": 10,
+      "median_ms": 98.42,
+      "p95_ms": 99.79,
+      "quick_per_edit": 0
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "cranelift",
+      "samples": 10,
+      "median_ms": 224.91,
+      "p95_ms": 243.06,
+      "quick_per_edit": 2
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "cranelift-daemon",
+      "samples": 10,
+      "median_ms": 132.34,
+      "p95_ms": 315.08,
+      "quick_per_edit": 2,
+      "hit": 10,
+      "changed": 10,
+      "sent": 1,
+      "reused": 19
+    }
+  ],
+  "watch": [
+    {
+      "package": "std-32",
+      "mode": "llvm",
+      "samples": 10,
+      "median_ms": 58.26,
+      "p95_ms": 59.57
+    },
+    {
+      "package": "std-32",
+      "mode": "resident-watch",
+      "samples": 10,
+      "median_ms": 51.53,
+      "p95_ms": 57.73,
+      "delta_links": 10
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "llvm",
+      "samples": 10,
+      "median_ms": 98.39,
+      "p95_ms": 99.69
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "resident-watch",
+      "samples": 10,
+      "median_ms": 111.2,
+      "p95_ms": 112.97,
+      "delta_links": 10
+    }
+  ],
+  "instrumented": [
+    {
+      "package": "std-32",
+      "mode": "llvm",
+      "samples": 10,
+      "median_ms": 59.81,
+      "p95_ms": 65.77
+    },
+    {
+      "package": "std-32",
+      "mode": "resident-watch",
+      "samples": 10,
+      "median_ms": 50.65,
+      "p95_ms": 57.96,
+      "phases": {
+        "backend_codegen": {
+          "samples": 10,
+          "median_ms": 1.443
+        },
+        "backend_join": {
+          "samples": 10,
+          "median_ms": 0.102
+        },
+        "backend_link": {
+          "samples": 10,
+          "median_ms": 7.99
+        },
+        "leaf_scan": {
+          "samples": 10,
+          "median_ms": 0.207
+        },
+        "quick_assemble": {
+          "samples": 10,
+          "median_ms": 0.034
+        },
+        "quick_compile": {
+          "samples": 10,
+          "median_ms": 1.693
+        },
+        "quick_format": {
+          "samples": 10,
+          "median_ms": 0.329
+        },
+        "repartition": {
+          "samples": 10,
+          "median_ms": 0.034
+        },
+        "stock_partition": {
+          "samples": 10,
+          "median_ms": 2.1
+        }
+      },
+      "delta_links": 10
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "llvm",
+      "samples": 10,
+      "median_ms": 97.74,
+      "p95_ms": 105.45
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "resident-watch",
+      "samples": 10,
+      "median_ms": 110.54,
+      "p95_ms": 113.56,
+      "phases": {
+        "backend_codegen": {
+          "samples": 10,
+          "median_ms": 6.087
+        },
+        "backend_join": {
+          "samples": 10,
+          "median_ms": 0.684
+        },
+        "backend_link": {
+          "samples": 10,
+          "median_ms": 26.405
+        },
+        "leaf_scan": {
+          "samples": 10,
+          "median_ms": 0.172
+        },
+        "quick_assemble": {
+          "samples": 10,
+          "median_ms": 0.035
+        },
+        "quick_compile": {
+          "samples": 10,
+          "median_ms": 0.991
+        },
+        "quick_format": {
+          "samples": 10,
+          "median_ms": 0.102
+        },
+        "repartition": {
+          "samples": 10,
+          "median_ms": 0.394
+        },
+        "stock_partition": {
+          "samples": 10,
+          "median_ms": 16.839
+        }
+      },
+      "delta_links": 10
+    }
+  ]
+}

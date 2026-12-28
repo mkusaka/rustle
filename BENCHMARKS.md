@@ -38,6 +38,23 @@ median. Those intervals include work in the caller, such as preparing
 and validating the request. Timings from separate runs can vary with
 runner load.
 
+### Reusing a checked driver identity
+
+In [this optimized run](https://github.com/mkusaka/rustle/actions/runs/52392360661/job/162059854416)
+the watcher reused the driver identity after validating file stamps.
+All 20 measured edits used differential linking. Times are in milliseconds.
+
+| Workload | LLVM median / p95 | Rustle resident median / p95 |
+|---|---:|---:|
+| std-32 | 58.26 / 59.57 | 51.53 / 57.73 |
+| shlex 2.0.1 | 98.39 / 99.69 | 111.20 / 112.97 |
+
+The resident median was 11.6% lower for std-32 and 13.0% higher for
+shlex. In the [separate instrumented repeat](benchmarks/portable-watch-identity.json)
+the shlex Quick request took 0.99 ms, the stock partition query 16.84 ms
+and the backend link 26.41 ms at the median. The change in the LLVM
+control across runs makes comparisons between runners unreliable.
+
 ## Hosted source edits
 
 The release Rustle plugin and native CLI compiled dev-profile applications on x86-64 Linux with nightly-2026-11-13. These measurements cover source writes, Cargo, compilation, linking and execution through process exit. Each cell shows median / p95 in milliseconds across 30 edits per mode. The first series shared the host with verification tasks. The repeat ran after the other builds finished. Both used Cargo incremental builds, dev debug info off, one discarded cold launch per mode, isolated targets and rotating order. The optional preloaded rustc watcher was off. All expected outputs were checked after timing.

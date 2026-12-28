@@ -111,11 +111,17 @@ The default developer build optimizes `rustc_monomorphize` alongside
 Cranelift. Even a one-function edit goes through rustc's collection and
 partition query before Quick selection. Use the resident benchmark's
 `--timings` flag to inspect the `stock_partition` interval, which includes
-queries requested by the partitioner.
+queries requested by the partitioner. For a differential link,
+`link_setup` measures the linker's argument preparation, identity checks
+and connection setup. `link_exchange` measures the request and response,
+including daemon validation and publication. Both are nested within
+`backend_link`. Byte counts are medians over differential links only.
 
 A push to `ci/optimized` builds a single host and the portable toolchain
 with `CARGO_PROFILE_DEV_OPT_LEVEL=2` for timing comparisons. The benchmark
-steps use the same application profile on both compilers.
+steps use the same application profile on both compilers. The final
+`--no-sync` comparison skips file fsync in the Rustle daemon and still
+uses atomic replacement. The normal measurement keeps fsync enabled.
 
 ## Select Rustle with rustup
 

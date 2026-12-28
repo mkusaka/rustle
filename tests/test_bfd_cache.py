@@ -152,6 +152,44 @@ ret
         self.real_link()
         self.assertEqual(subprocess.run([self.output], timeout=10).returncode, 43)
 
+    def test_reject_thin_and_malformed_rlibs(self):
+        self.assemble(self.main, ".text\n.global main\nmain: jmp _Ranswer")
+        self.leaf(42)
+        for directory in (self.root, self.lib):
+            archive = directory / "helper.rlib"
+            args = self.msg["args"].copy()
+            args.insert(3, str(archive))
+            for header in (b"!<thin>\n", b"badheader", b"!<ar"):
+                with self.subTest(sysroot=directory == self.lib, header=header):
+                    archive.write_bytes(header)
+                    event = self.link(args=args)
+                    self.assertFalse(event["record"])
+                    self.assertEqual(event["reason"], "unsupported")
+        # A local archive with valid magic and a truncated member also fails.
+        archive = self.root / "helper.rlib"
+        archive.write_bytes(b"!<arch>\ntruncated")
+        self.assertFalse(self.link(args=[*self.msg["args"], str(archive)])["record"])
+
+    def test_sysroot_rlib_replacement_invalidates_link(self):
+        archive = self.lib / "libhelper.rlib"
+        member = self.root / "helper.o"
+        # Exclude the library search directory stamp: the archive's own
+        # identity must suffice even if the caller only supplies its path.
+        self.msg["args"][3:5] = [str(archive)]
+        self.assemble(member, ".text\n.global helper\nhelper: mov $42,%eax; ret")
+        subprocess.run(["ar", "rcs", archive, member], check=True, timeout=10, capture_output=True)
+        self.record("jmp helper")
+        self.assertTrue(self.link()["hit"])
+        original = archive.stat()
+        other = self.lib / "replacement"
+        shutil.copy2(archive, other)
+        other.replace(archive)
+        self.assertEqual(original.st_mtime_ns, archive.stat().st_mtime_ns)
+        self.assertFalse(self.link()["hit"])
+        with archive.open("r+b") as file:
+            file.write(b"!<thin>\n")
+        self.assertFalse(self.link()["record"])
+
     def test_first_edit_uses_private_clone_when_available(self):
         # Emulate ioctl semantics on filesystems without native CoW.
         def clone(dst, src):

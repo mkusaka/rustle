@@ -248,6 +248,13 @@ def discover_bfd(tools):
     return identities
 
 
+def check_archive_header(path):
+    # A thin archive refers to external members that the key does not track.
+    # Read only the magic, without fetching a full buffer for each sysroot rlib.
+    with path.open("rb", buffering=0) as archive:
+        check(archive.read(8) == b"!<arch>\n")
+
+
 def bfd_dependencies(text, args, output):
     """Require the complete BFD Make rule and matching duplicate phony rules."""
     rule, phony = text.split("\n\n", 1)
@@ -269,8 +276,7 @@ def bfd_dependencies(text, args, output):
     for path in implicit:
         check(path.is_file())
         if path.suffix == ".a":
-            with path.open("rb") as archive:
-                check(archive.read(8) == b"!<arch>\n")
+            check_archive_header(path)
     return {path: stamp(path) for path in implicit}
 
 
@@ -339,23 +345,26 @@ def manifest(msg, bfd_cache=None, search_cache=None):
                 key.append(stamp(lld))
                 key.append(stamp(lld.parent.parent / "rust-lld"))
             key.append(arg)
+        elif arg.endswith(".o"):
+            # A test harness can have dozens of objects. Read each in full,
+            # without constructing Paths and buffered readers for every CGU.
+            name = os.path.basename(arg)
+            check(os.path.isabs(arg) and name != ".o")
+            with open(arg, "rb", buffering=0) as obj:
+                data = obj.read()
+            check(not bfd or data.startswith(b"\x7fELF"))
+            key.append(object_key(data, ".rustle_quick." in name, code))
         else:
             path = Path(arg)
-            check(path.is_absolute())
-            if path.suffix == ".rlib":
-                st = path.stat()
-                if bfd:
-                    with path.open("rb") as archive:
-                        check(archive.read(8) == b"!<arch>\n")
-                if "rustlib" not in path.parts and st.st_size <= 16 << 20:
-                    key.append((arg, archive_key(path, code)))
-                    continue
-                key.append((arg, st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns))
+            check(path.is_absolute() and path.suffix == ".rlib")
+            st = path.stat()
+            if "rustlib" not in path.parts and st.st_size <= 16 << 20:
+                # archive_key checks the magic on the same bytes it parses.
+                key.append((arg, archive_key(path, code)))
                 continue
-            check(path.suffix == ".o")
-            data = path.read_bytes()
-            check(not bfd or data.startswith(b"\x7fELF"))
-            key.append(object_key(data, ".rustle_quick." in path.name, code))
+            if bfd:
+                check_archive_header(path)
+            key.append((arg, st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns))
     check(output and code)
     return output, key, code
 

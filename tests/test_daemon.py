@@ -204,6 +204,33 @@ class CacheTests(unittest.TestCase):
             self.assertEqual(final[2], 4096)
             self.assertEqual(self.output.read_bytes(), changed)
 
+    def test_sparse_vector_writes_retry_short_counts_and_bound_batches(self):
+        page, block = daemon._PAGE, daemon._BLOCK
+        raw = (b"\x7fELF".ljust(page, b"x") + bytes(page)
+               + b"y" * (4 * block + page) + bytes(page) + b"z" * 17)
+        image = daemon.Image.capture(raw, None)
+        calls = []
+        write = os.pwritev
+
+        def partial(fd, parts, offset):
+            calls.append(len(parts))
+            if len(calls) == 1:
+                return write(fd, [parts[0][:17]], offset)
+            if len(calls) == 3:
+                return write(fd, [parts[0], parts[1][:13]], offset)
+            return write(fd, parts, offset)
+
+        with patch.object(daemon, "_IOV_MAX", 2), patch.object(os, "pwritev", partial):
+            result = daemon._publish(self.output, None, image, None, None, False)
+        self.assertEqual(result[0], "full")
+        self.assertEqual(max(calls), 2)
+        self.assertEqual(self.output.read_bytes(), raw)
+        with patch.object(os, "pwritev", return_value=0):
+            with self.assertRaisesRegex(OSError, "short ELF write"):
+                daemon._publish(self.output, None, image, None, None, False)
+        self.assertEqual(self.output.read_bytes(), raw)
+        self.assertEqual(list(self.output.parent.glob(".rustle-*")), [])
+
     def test_block_snapshot_never_aliases_linker_memory(self):
         n = daemon._BLOCK
         data = bytearray(b"a" * (3*n+19))

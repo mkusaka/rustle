@@ -25,6 +25,8 @@ class MixedLink(unittest.TestCase):
                    RUSTLE_MIR_ADAPTER=str(Path(os.environ["RUSTLE_MIR_ADAPTER"]).resolve()),
                    RUSTLE_MODE="daemon", RUSTLE_LINK_TRACE=str(trace),
                    RUSTLE_SOCKET=str(root / "ipc" / "worker"), CARGO_INCREMENTAL="1")
+        if library:
+            env["RUSTLE_TIMINGS"] = "1"
         self.addCleanup(subprocess.run, [ROOT / "bin/rustle-driver", "daemon", "stop"],
                         env={**env, "RUSTLE_ENGINE": "direct"}, capture_output=True, timeout=10)
         (root / "Cargo.toml").write_text('[package]\nname="leaf_demo"\nversion="0.1.0"\nedition="2021"\n')
@@ -54,6 +56,11 @@ class MixedLink(unittest.TestCase):
             self.assertEqual(events[-1]["hit"], hit, events[-1])
             if hit:
                 self.assertEqual(events[-1]["changed"], 1)
+                for name in ("link_setup_ns", "link_exchange_ns"):
+                    if library:
+                        self.assertGreater(events[-1][name], 0)
+                    else:
+                        self.assertNotIn(name, events[-1])
             if step == 0:
                 exe, = [event["executable"] for event in map(json.loads, lines[:-1])
                         if event.get("executable")]
