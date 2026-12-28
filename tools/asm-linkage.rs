@@ -10,6 +10,11 @@ fn rustle_asm_aliases(
     let bytes = std::fs::read(assembly).map_err(|err| format!("reading assembly object: {err}"))?;
     let file =
         object::File::parse(&*bytes).map_err(|err| format!("reading assembly ELF: {err}"))?;
+    let asm_names: std::collections::BTreeSet<_> = file
+        .symbols()
+        .filter_map(|symbol| symbol.name().ok())
+        .collect();
+    let mut next_alias = 0usize;
     let mut renames = Vec::new();
     for reference in file.symbols().filter(|sym| sym.is_undefined()) {
         let Ok(name) = reference.name() else { continue };
@@ -26,10 +31,22 @@ fn rustle_asm_aliases(
         {
             continue;
         }
-        let alias = format!("__rustle_asm_{}_{cgu}_{}", cgu.len(), renames.len());
-        if output.symbol_id(alias.as_bytes()).is_some() || name.contains('=') {
-            return Err(format!("cannot alias assembly operand {name}"));
+        // export_name symbols (including names with '=') are external and
+        // skipped above. Never split a local name at objcopy's delimiter.
+        if name.contains('=') {
+            return Err(format!(
+                "cannot pass local symbol {name:?} to objcopy --redefine-sym"
+            ));
         }
+        let alias = loop {
+            let candidate = format!("__rustle_asm_{}_{cgu}_{next_alias}", cgu.len());
+            next_alias += 1;
+            if output.symbol_id(candidate.as_bytes()).is_none()
+                && !asm_names.contains(candidate.as_str())
+            {
+                break candidate;
+            }
+        };
         output.add_symbol(object::write::Symbol {
             name: alias.as_bytes().to_vec(),
             value: symbol.value,

@@ -214,6 +214,174 @@ def simd(root):
         }
 """)
 
+    # PCMPxSTRI returns an index in ECX. The five flag variants use the
+    # same instruction and must consume EFLAGS before leaving the wrapper.
+    start = '        "llvm.x86.sse42.pcmpestri128"'
+    end = '        "llvm.x86.pclmulqdq"'
+    strings = [f'"llvm.x86.sse42.pcmp{length}str{result}128"'
+               for length in ("e", "i")
+               for result in ("m", "i", "ia", "ic", "io", "is", "iz")]
+    original = text[text.index(start):text.index(end)]
+    if text.count('"llvm.x86.sse42.pcmp') != 2 or '"llvm.x86.sse42.pcmpestrm128"' not in original:
+        raise SystemExit("Unexpected SSE4.2 string implementation, check compiler revision")
+    replace(original, "        " + "\n        | ".join(strings) + r""" => {
+            // Unoptimized stdarch passes a temporary assigned IMM8 as i8.
+            // Read only a unique constant definition. Truncate the unsigned
+            // control to its low byte even when bit 7 is set.
+            fn control<'tcx>(
+                fx: &FunctionCx<'_, '_, 'tcx>, operand: &mir::Operand<'tcx>,
+            ) -> Option<u8> {
+                let c = if let Some(c) = operand.constant() {
+                    c
+                } else {
+                    let place = operand.place()?;
+                    if !place.projection.is_empty() {
+                        return None;
+                    }
+                    let mut value = None;
+                    for block in fx.mir.basic_blocks.iter() {
+                        for stmt in &block.statements {
+                            if let mir::StatementKind::Assign(assign) = &stmt.kind
+                                && assign.0 == place
+                            {
+                                if value.is_some() {
+                                    return None;
+                                }
+                                let source = match &assign.1 {
+                                    mir::Rvalue::Cast(mir::CastKind::IntToInt, src, _)
+                                    | mir::Rvalue::Use(src, _) => src,
+                                    _ => return None,
+                                };
+                                value = Some(source.constant()?);
+                            }
+                        }
+                        match &block.terminator().kind {
+                            mir::TerminatorKind::Call { destination, .. } if *destination == place => return None,
+                            mir::TerminatorKind::InlineAsm { .. } => return None,
+                            _ => {}
+                        }
+                    }
+                    value?
+                };
+                let n = crate::constant::eval_mir_constant(fx, c).0.try_to_scalar_int()?;
+                Some(n.to_uint(n.size()) as u8)
+            }
+            let explicit = intrinsic.contains(".pcmpestr");
+            let (a, b, lengths, imm) = match args {
+                [a, la, b, lb, imm] if explicit => (a, b, Some((la, lb)), imm),
+                [a, b, imm] if !explicit => (a, b, None, imm),
+                _ => bug!("wrong number of arguments for {intrinsic}"),
+            };
+            let Some(imm) = control(fx, &imm.node) else {
+                fx.tcx.dcx().span_fatal(span, "SSE4.2 string comparison requires a constant control");
+            };
+            let a = codegen_operand(fx, &a.node).load_scalar(fx);
+            let b = codegen_operand(fx, &b.node).load_scalar(fx);
+            let mask = intrinsic.ends_with("strm128");
+            let prefix = if explicit { "pcmpestr" } else { "pcmpistr" };
+            let suffix = if mask { "m" } else { "i" };
+            let mut asm = format!("{prefix}{suffix} xmm0, xmm1, {imm}");
+            let reg = |r| InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(r));
+            use X86InlineAsmReg as Reg;
+            let mut operands = vec![
+                if mask {
+                    CInlineAsmOperand::InOut {
+                        reg: reg(Reg::xmm0), _late: true, in_value: a, out_place: Some(ret),
+                    }
+                } else {
+                    CInlineAsmOperand::In { reg: reg(Reg::xmm0), value: a }
+                },
+                CInlineAsmOperand::In { reg: reg(Reg::xmm1), value: b },
+            ];
+            if let Some((la, lb)) = lengths {
+                for (r, length) in [(Reg::ax, la), (Reg::dx, lb)] {
+                    let value = codegen_operand(fx, &length.node).load_scalar(fx);
+                    operands.push(CInlineAsmOperand::In { reg: reg(r), value });
+                }
+            }
+            if !mask {
+                if !intrinsic.ends_with("stri128") {
+                    // The intrinsic suffix encodes the condition code:
+                    // A = !CF && !ZF, C = CF, O = OF, S = SF, Z = ZF.
+                    let cc = intrinsic.strip_suffix("128").unwrap().chars().last().unwrap();
+                    asm.push_str(&format!("\nset{cc} cl\nmovzx ecx, cl"));
+                }
+                operands.push(CInlineAsmOperand::Out {
+                    reg: reg(Reg::cx), late: true, place: Some(ret),
+                });
+            }
+            codegen_inline_asm_inner(
+                fx, &[InlineAsmTemplatePiece::String(asm.into())], &operands,
+                InlineAsmOptions::NOSTACK | InlineAsmOptions::PURE | InlineAsmOptions::NOMEM,
+            );
+        }
+
+""")
+
+    comi = [f'"llvm.x86.{isa}.{prefix}comi{op}.{size}"'
+            for isa, size in (("sse", "ss"), ("sse2", "sd"))
+            for prefix in ("", "u")
+            for op in ("eq", "lt", "le", "gt", "ge", "neq")]
+    anchor = '        "llvm.x86.vcvtps2ph.128" => {'
+    if any(name in text for name in comi) or '"llvm.x86.vcvtps2ph.256"' in text:
+        raise SystemExit("Unexpected x86 COMI or F16C implementation, check compiler revision")
+    replace(anchor, "        " + "\n        | ".join(comi) + r""" => {
+            intrinsic_args!(fx, args => (a, b); intrinsic);
+            // LLVM's COMI and UCOMI intrinsics both return C comparison
+            // results for unordered inputs. Only != is true on NaN.
+            let cc = match intrinsic.rsplit('.').nth(1).unwrap() {
+                "comieq" | "ucomieq" => FloatCC::Equal,
+                "comilt" | "ucomilt" => FloatCC::LessThan,
+                "comile" | "ucomile" => FloatCC::LessThanOrEqual,
+                "comigt" | "ucomigt" => FloatCC::GreaterThan,
+                "comige" | "ucomige" => FloatCC::GreaterThanOrEqual,
+                "comineq" | "ucomineq" => FloatCC::NotEqual,
+                _ => unreachable!(),
+            };
+            let x = a.value_lane(fx, 0).load_scalar(fx);
+            let y = b.value_lane(fx, 0).load_scalar(fx);
+            let test = fx.bcx.ins().fcmp(cc, x, y);
+            let result = fx.bcx.ins().uextend(types::I32, test);
+            ret.write_cvalue(fx, CValue::by_val(result, ret.layout()));
+        }
+
+        // These intrinsics require an immediate. Do not infer one by
+        // scanning assignments: a local may have multiple reaching values.
+        "llvm.x86.vcvtps2ph.128" | "llvm.x86.vcvtps2ph.256"
+            if args.get(1).and_then(|arg| arg.node.constant()).is_none() =>
+        {
+            fx.tcx.dcx().span_fatal(span, "F16C conversion requires a constant rounding mode");
+        }
+        "llvm.x86.vcvtps2ph.256" => {
+            intrinsic_args!(fx, args => (a, _rounding); intrinsic);
+            let Some(rounding) = crate::constant::mir_operand_get_const_val(fx, &args[1].node) else {
+                fx.tcx.dcx().span_fatal(span, "_mm256_cvtps_ph requires a constant rounding mode");
+            };
+            let rounding = rounding.to_u32();
+            // CLIF cannot load a 256-bit vector as one scalar. Pass its
+            // address through the asm wrapper and use a single F16C
+            // conversion, including MXCSR rounding for immediate 4.
+            let ptr = a.force_stack(fx).0.get_addr(fx);
+            let asm = format!("vmovups ymm0, [rax]\nvcvtps2ph xmm0, ymm0, {rounding}");
+            codegen_inline_asm_inner(
+                fx,
+                &[InlineAsmTemplatePiece::String(asm.into())],
+                &[
+                    CInlineAsmOperand::In {
+                        reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::ax)),
+                        value: ptr,
+                    },
+                    CInlineAsmOperand::Out {
+                        reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::xmm0)),
+                        late: true,
+                        place: Some(ret),
+                    },
+                ],
+                InlineAsmOptions::NOSTACK | InlineAsmOptions::READONLY,
+            );
+        }
+""" + anchor)
+
     anchor = '        "llvm.x86.avx.ptestz.256" => {'
     replace(anchor, """
         "llvm.x86.sse41.ptestnzc" | "llvm.x86.avx.ptestnzc.256"
@@ -348,7 +516,18 @@ def patch(root):
 
 
 def verify(compiler, backend):
+    cmd = [compiler.resolve(strict=True), f"-Zcodegen-backend={backend.resolve(strict=True)}"]
+    env = dict(os.environ, RUSTC_BOOTSTRAP="1")
     with tempfile.TemporaryDirectory() as folder:
+        def reject(name, source, message):
+            output = Path(folder) / "probe.o"
+            result = subprocess.run(
+                [*cmd, "--edition=2024", "-Zmir-opt-level=0", "--emit=obj", "-o", output, "-"],
+                env=env, cwd=folder, capture_output=True, text=True, input=source)
+            if (result.returncode != 1 or output.exists() or message not in result.stderr
+                    or "internal compiler error" in result.stderr or "panicked at" in result.stderr):
+                raise SystemExit(f"Expected a compile error and no object for {name}")
+
         for prefix, arch in (("", ""), ("x86.", "x86 "), ("aarch64.", "AArch64 ")):
             name = f"llvm.{prefix}rustle.missing"
             source = f'''
@@ -359,24 +538,54 @@ unsafe extern "llvm-intrinsic" {{
 }}
 fn main() {{ unsafe {{ missing() }} }}
 '''
-            output = Path(folder) / "probe.o"
-            result = subprocess.run(
-                [compiler.resolve(strict=True), f"-Zcodegen-backend={backend.resolve(strict=True)}",
-                 "--emit=obj", "-o", output, "-"],
-                env=dict(os.environ, RUSTC_BOOTSTRAP="1"), cwd=folder,
-                capture_output=True, text=True, input=source)
-            message = f"error: unsupported {arch}llvm intrinsic {name}"
-            if (result.returncode != 1 or output.exists() or message not in result.stderr
-                    or "internal compiler error" in result.stderr):
-                raise SystemExit(f"Expected a compile error and no object for {name}")
+            reject(name, source, f"error: unsupported {arch}llvm intrinsic {name}")
 
+        # Both assignments must reach the intrinsic. Choosing the last
+        # constant in MIR would silently change the other branch's result.
+        for width in (128, 256):
+            name = f"llvm.x86.vcvtps2ph.{width}"
+            source = f'''
+#![feature(link_llvm_intrinsics, simd_ffi, repr_simd)]
+#![allow(internal_features, improper_ctypes)]
+use std::arch::x86_64::*;
+#[repr(simd)]
+struct Half([i16; 8]);
+unsafe extern "llvm-intrinsic" {{
+    #[link_name = "{name}"] fn convert(x: __m{width}, mode: i32) -> Half;
+}}
+#[target_feature(enable = "f16c")]
+unsafe fn probe(x: __m{width}, up: bool) -> Half {{
+    let mode = if up {{ 2 }} else {{ 1 }};
+    unsafe {{ convert(x, mode) }}
+}}
+fn main() {{
+    unsafe {{ std::hint::black_box(probe(std::mem::zeroed(), std::hint::black_box(true))); }}
+}}
+'''
+            reject(name, source, "error: F16C conversion requires a constant rounding mode")
+
+        # A branch-merged byte is not the IMM8 as i8 cast used by stdarch.
+        name = "llvm.x86.sse42.pcmpistri128"
+        source = f'''
+#![feature(link_llvm_intrinsics, simd_ffi, repr_simd)]
+#![allow(internal_features, improper_ctypes)]
+#[repr(simd)]
+struct Bytes([i8; 16]);
+unsafe extern "llvm-intrinsic" {{
+    #[link_name = "{name}"] fn search(a: Bytes, b: Bytes, mode: i8) -> i32;
+}}
+fn main() {{
+    let mode = if std::hint::black_box(true) {{ 0 }} else {{ 1 }};
+    unsafe {{ std::hint::black_box(search(Bytes([1; 16]), Bytes([2; 16]), mode)); }}
+}}
+'''
+        reject(name, source, "error: SSE4.2 string comparison requires a constant control")
 
         binary = Path(folder) / "simd"
         subprocess.run(
-            [compiler.resolve(strict=True), f"-Zcodegen-backend={backend.resolve(strict=True)}",
-             "--edition=2024", "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
+            [*cmd, "--edition=2024", "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
              Path(__file__).resolve().with_name("test-simd.rs"), "-o", binary],
-            env=dict(os.environ, RUSTC_BOOTSTRAP="1"), cwd=folder, check=True)
+            env=env, cwd=folder, check=True)
         subprocess.run([binary], cwd=folder, check=True)
 
 

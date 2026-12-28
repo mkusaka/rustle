@@ -19,10 +19,14 @@ extern "C" fn plain(x: u32) -> u32 { x + 1 }
 extern "C" fn private(x: u32) -> u32 { x + 2 }
 #[inline(always)]
 pub extern "C" fn shared(x: u32) -> u32 { x + 3 }
+#[unsafe(export_name = "helper=extra")]
 static EXTRA: u32 = 4;
 
-#[unsafe(no_mangle)]
-pub extern "C" fn helper_export(x: u32) -> u32 { x + 5 }
+#[unsafe(export_name = "helper-export=entry")]
+pub extern "C" fn helper_export(mut x: u32) -> u32 {
+    unsafe { asm!("add {0:e}, 5", inout(reg) x, options(nostack)); }
+    x
+}
 
 trait Operation { extern "C" fn apply(x: u32) -> u32; }
 struct AddSix;
@@ -117,10 +121,52 @@ def fingerprint(root):
             for file in root.rglob("*") if file.is_file() and "target" not in file.relative_to(root).parts}
 
 
+def alias_collisions(host, env):
+    # Obtain a real CGU prefix instead of depending on a rustc crate hash.
+    # Reserve its first two aliases on opposite sides of the ELF merge.
+    source = r"""
+#![no_std]
+#[inline(always)]
+extern "C" fn add(x: u32) -> u32 { x.wrapping_add(7) }
+core::arch::global_asm!(".text", ".globl probe", "probe: jmp {}", sym add);
+"""
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+
+        def run(*args):
+            return subprocess.run(args, cwd=root, env=env, check=True, timeout=60,
+                                  text=True, stdout=subprocess.PIPE).stdout
+
+        def compile_symbols():
+            run(host / "bin/rustc", "--edition=2024", "--crate-type=rlib", "--emit=obj",
+                "-Cpanic=abort", "-Ccodegen-units=1", "-Cincremental=cache",
+                "-Copt-level=3", "alias.rs", "-o", "alias.o")
+            return {line.split()[-1] for line in run("nm", "-g", "--defined-only",
+                                                     "alias.o").splitlines()}
+
+        (root / "alias.rs").write_text(source)
+        alias, = [name for name in compile_symbols() if name.startswith("__rustle_asm_")]
+        prefix = alias.removesuffix("_0")
+        (root / "alias.rs").write_text(source + f"""
+#[unsafe(export_name = "{prefix}_0")]
+pub extern "C" fn reserved() -> u32 {{ 17 }}
+core::arch::global_asm!(".text", ".globl {prefix}_1", "{prefix}_1: ret");
+""")
+        expected = {f"{prefix}_{i}" for i in range(3)}
+        for _ in range(2):
+            if not expected.issubset(compile_symbols()):
+                raise SystemExit("Missing assembly alias or user definition")
+            (root / "main.c").write_text(
+                "extern unsigned probe(unsigned); int main(void) { return probe(35) != 42; }")
+            run("gcc", "main.c", "alias.o", "-o", "probe")
+            run(root / "probe")
+
+
 def check(host, product):
     env = environment(host, product, False)
     env.update(CARGO_PROFILE_DEV_CODEGEN_UNITS="2", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="2",
                CARGO_INCREMENTAL="0")
+    alias_collisions(host, env)
     cargo = host / "bin/cargo"
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)

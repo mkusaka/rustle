@@ -254,8 +254,173 @@ fn avx() {
     }
 }
 
+// COMI and UCOMI return an integer for lane zero. A different value in
+// every upper lane catches accidental reductions or reads from those lanes.
+macro_rules! comi {
+    ($vec:ty, $ty:ty, $n:expr, $($op:ident),+ $(,)?) => {{
+        let operations: [unsafe fn($vec, $vec) -> i32; 12] = [$($op),+];
+        let pairs: [($ty, $ty); 7] = [
+            (-0., 0.), (-2., 3.), (3., -2.), (<$ty>::NAN, 1.), (1., <$ty>::NAN),
+            (<$ty>::NAN, <$ty>::NAN), (<$ty>::INFINITY, <$ty>::INFINITY),
+        ];
+        for (a, b) in black_box(pairs) {
+            let mut x = [12.0 as $ty; $n];
+            let mut y = [-3.0 as $ty; $n];
+            x[0] = a;
+            y[0] = b;
+            // SAFETY: SSE2 is baseline on x86-64. Array sizes match.
+            let x: $vec = unsafe { transmute(x) };
+            let y: $vec = unsafe { transmute(y) };
+            let expected = [a == b, a < b, a <= b, a > b, a >= b, a != b];
+            for (i, op) in operations.iter().enumerate() {
+                assert_eq!(unsafe { op(x, y) }, i32::from(expected[i % 6]));
+            }
+        }
+    }};
+}
+
+// Integer-only reference for converting f32 to IEEE binary16. This test
+// starts with default MXCSR, so rounding mode 4 is nearest, ties to even.
+fn half_bits(value: f32, mode: i32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) as u16) & 0x8000;
+    let exp = (bits >> 23) & 255;
+    let fraction = bits & 0x7f_ffff;
+    if exp == 255 {
+        return sign
+            | 0x7c00
+            | if fraction == 0 {
+                0
+            } else {
+                0x200 | (fraction >> 13) as u16
+            };
+    }
+    let outward = (mode == 1 && sign != 0) || (mode == 2 && sign == 0);
+    if exp > 142 {
+        return sign
+            | if outward || mode == 0 || mode == 4 {
+                0x7c00
+            } else {
+                0x7bff
+            };
+    }
+    // Subnormals are counted in units of 2^-24. Normals lose 13 bits.
+    let (base, shift) = if exp < 113 {
+        (0, 126 - exp.max(1))
+    } else {
+        ((exp - 113) << 10, 13)
+    };
+    let significand = u128::from(fraction | if exp == 0 { 0 } else { 1 << 23 });
+    let step = 1u128 << shift;
+    let retained = base as u16 + (significand / step) as u16;
+    let rest = significand % step;
+    let round = match mode {
+        0 | 4 => rest * 2 > step || (rest * 2 == step && retained & 1 != 0),
+        _ => outward && rest != 0,
+    };
+    sign | (retained + u16::from(round))
+}
+
+#[target_feature(enable = "f16c")]
+fn f16c() {
+    let narrow: [unsafe fn(__m128) -> __m128i; 5] = [
+        _mm_cvtps_ph::<0>,
+        _mm_cvtps_ph::<1>,
+        _mm_cvtps_ph::<2>,
+        _mm_cvtps_ph::<3>,
+        _mm_cvtps_ph::<4>,
+    ];
+    let convert: [unsafe fn(__m256) -> __m128i; 5] = [
+        _mm256_cvtps_ph::<0>,
+        _mm256_cvtps_ph::<1>,
+        _mm256_cvtps_ph::<2>,
+        _mm256_cvtps_ph::<3>,
+        _mm256_cvtps_ph::<4>,
+    ];
+    for values in black_box([
+        [
+            0.,
+            -0.,
+            1.,
+            -1.,
+            (1.0 + 1.0 / 2048.0),
+            -(1.0 + 1.0 / 2048.0),
+            (1.0 + 3.0 / 2048.0),
+            -(1.0 + 3.0 / 2048.0),
+        ],
+        [
+            65504.,
+            -65504.,
+            65520.,
+            -65520.,
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ],
+        [
+            f32::from_bits(1),
+            f32::from_bits(0x8000_0001),
+            2f32.powi(-25),
+            -2f32.powi(-25),
+            2f32.powi(-24),
+            2f32.powi(-14),
+            f32::from_bits(0x7fc1_2345),
+            f32::from_bits(0xff81_1234),
+        ],
+    ]) {
+        // SAFETY: Runtime feature detection and matching vector widths.
+        let input: __m256 = unsafe { transmute(values) };
+        for (mode, op) in convert.iter().enumerate() {
+            let got: [u16; 8] = unsafe { transmute(op(input)) };
+            let four: [u16; 8] = unsafe { transmute(narrow[mode](_mm256_castps256_ps128(input))) };
+            assert_eq!(&four[..4], &got[..4]);
+            assert_eq!(&four[4..], &[0; 4]);
+            assert_eq!(
+                got,
+                values.map(|v| half_bits(v, mode as i32)),
+                "mode {mode}"
+            );
+        }
+    }
+}
+
 #[target_feature(enable = "sse2")]
 fn sse2() {
+    comi!(
+        __m128,
+        f32,
+        4,
+        _mm_comieq_ss,
+        _mm_comilt_ss,
+        _mm_comile_ss,
+        _mm_comigt_ss,
+        _mm_comige_ss,
+        _mm_comineq_ss,
+        _mm_ucomieq_ss,
+        _mm_ucomilt_ss,
+        _mm_ucomile_ss,
+        _mm_ucomigt_ss,
+        _mm_ucomige_ss,
+        _mm_ucomineq_ss
+    );
+    comi!(
+        __m128d,
+        f64,
+        2,
+        _mm_comieq_sd,
+        _mm_comilt_sd,
+        _mm_comile_sd,
+        _mm_comigt_sd,
+        _mm_comige_sd,
+        _mm_comineq_sd,
+        _mm_ucomieq_sd,
+        _mm_ucomilt_sd,
+        _mm_ucomile_sd,
+        _mm_ucomigt_sd,
+        _mm_ucomige_sd,
+        _mm_ucomineq_sd
+    );
     extrema!(__m128, f32, u32, 4, 4, _mm_min_ps, _mm_max_ps);
     extrema!(__m128, f32, u32, 4, 1, _mm_min_ss, _mm_max_ss);
     extrema!(__m128d, f64, u64, 2, 2, _mm_min_pd, _mm_max_pd);
@@ -353,10 +518,167 @@ fn avx2() {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct PackedResult {
+    mask: u128,
+    index: i32,
+    flags: [i32; 5],
+}
+
+// PCMPxSTRx compares byte or word strings. Explicit lengths use saturated
+// absolute values and treat embedded zeroes as data. Implicit lengths stop
+// at the first zero element.
+fn packed_ref(mode: i32, a: [u8; 16], b: [u8; 16], lengths: Option<(i32, i32)>) -> PackedResult {
+    let words = mode & 1 != 0;
+    let width = if words { 8 } else { 16 };
+    let decode = |data: [u8; 16]| -> [i32; 16] {
+        from_fn(|i| match mode & 3 {
+            0 => i32::from(data[i]),
+            2 => i32::from(data[i] as i8),
+            _ if i >= width => 0,
+            1 => i32::from(u16::from_le_bytes([data[2 * i], data[2 * i + 1]])),
+            _ => i32::from(i16::from_le_bytes([data[2 * i], data[2 * i + 1]])),
+        })
+    };
+    let (a, b) = (decode(a), decode(b));
+    let len = |v: &[i32]| v[..width].iter().position(|&x| x == 0).unwrap_or(width);
+    let limit = |n: i32| (n.unsigned_abs() as usize).min(width);
+    let (la, lb) = match lengths {
+        Some((x, y)) => (limit(x), limit(y)),
+        None => (len(&a), len(&b)),
+    };
+    let mut bits = 0u32;
+    for j in 0..width {
+        let matched = match mode & 12 {
+            0 => j < lb && a[..la].contains(&b[j]),
+            4 => {
+                j < lb
+                    && a[..la]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .any(|r| r[0] <= b[j] && b[j] <= r[1])
+            }
+            8 => a[..la].get(j) == b[..lb].get(j),
+            // A prefix of a match may extend past the physical register.
+            _ => (0..la.min(width - j)).all(|i| j + i < lb && a[i] == b[j + i]),
+        };
+        let invert = mode & 48 == 16 || (mode & 48 == 48 && j < lb);
+        bits |= u32::from(matched ^ invert) << j;
+    }
+    let high = mode & 64 != 0;
+    let index = if bits == 0 {
+        width as i32
+    } else if high {
+        31 - bits.leading_zeros() as i32
+    } else {
+        bits.trailing_zeros() as i32
+    };
+    let mask = if high {
+        let size = 128 / width;
+        (0..width)
+            .filter(|&i| bits & (1 << i) != 0)
+            .fold(0u128, |m, i| m | (((1u128 << size) - 1) << (size * i)))
+    } else {
+        u128::from(bits)
+    };
+    let flags = [
+        bits == 0 && lb == width,
+        bits != 0,
+        bits & 1 != 0,
+        la < width,
+        lb < width,
+    ]
+    .map(i32::from);
+    PackedResult { mask, index, flags }
+}
+
+#[target_feature(enable = "sse4.2")]
+fn packed<const M: i32>() {
+    for (a, b) in black_box([
+        (*b"ab\0xyz\0abcdefghj", *b"abab\0abc\0abcdefg"),
+        (*b"abcdefghabcdefgh", *b"zzzzzzzzzzzzzzab"),
+        ([0; 16], [1; 16]),
+        ([1; 16], [0; 16]),
+        (
+            [253, 255, 3, 0, 7, 17, 0, 0, 255, 123, 0, 4, 6, 10, 12, 1],
+            [254, 255, 2, 0, 8, 1, 0, 0, 12, 255, 0, 0, 1, 2, 3, 4],
+        ),
+    ]) {
+        // SAFETY: SSE4.2 has been detected and all vectors are 128 bits.
+        let x: __m128i = unsafe { transmute(a) };
+        let y: __m128i = unsafe { transmute(b) };
+        let got = PackedResult {
+            mask: unsafe { transmute::<__m128i, u128>(_mm_cmpistrm::<M>(x, y)) },
+            index: _mm_cmpistri::<M>(x, y),
+            flags: [
+                _mm_cmpistra::<M>(x, y),
+                _mm_cmpistrc::<M>(x, y),
+                _mm_cmpistro::<M>(x, y),
+                _mm_cmpistrs::<M>(x, y),
+                _mm_cmpistrz::<M>(x, y),
+            ],
+        };
+        assert_eq!(
+            got,
+            packed_ref(M, a, b, None),
+            "implicit {M:#x}, a={a:?}, b={b:?}"
+        );
+        for (la, lb) in [
+            (0, 0),
+            (1, 16),
+            (2, 5),
+            (3, 0),
+            (-5, 7),
+            (7, -8),
+            (8, 8),
+            (16, 16),
+            (32, -42),
+            (i32::MIN, i32::MAX),
+        ] {
+            let got = PackedResult {
+                mask: unsafe { transmute::<__m128i, u128>(_mm_cmpestrm::<M>(x, la, y, lb)) },
+                index: _mm_cmpestri::<M>(x, la, y, lb),
+                flags: [
+                    _mm_cmpestra::<M>(x, la, y, lb),
+                    _mm_cmpestrc::<M>(x, la, y, lb),
+                    _mm_cmpestro::<M>(x, la, y, lb),
+                    _mm_cmpestrs::<M>(x, la, y, lb),
+                    _mm_cmpestrz::<M>(x, la, y, lb),
+                ],
+            };
+            assert_eq!(
+                got,
+                packed_ref(M, a, b, Some((la, lb))),
+                "explicit {M:#x}, lengths {la}/{lb}, a={a:?}, b={b:?}"
+            );
+        }
+    }
+}
+
 fn main() {
     // SAFETY: SSE2 is baseline on x86-64. Check additional features at runtime.
     unsafe {
         sse2();
+        if is_x86_feature_detected!("sse4.2") {
+            // Exercise every aggregation, both element widths, signed and
+            // unsigned ranges, all polarities and both result formats.
+            packed::<0x00>();
+            packed::<0x41>();
+            packed::<0x04>();
+            packed::<0x46>();
+            packed::<0x05>();
+            packed::<0x37>();
+            packed::<0x08>();
+            packed::<0x59>();
+            packed::<0x38>();
+            packed::<0x0c>();
+            packed::<0x6d>();
+            packed::<0xff>();
+        }
+        if is_x86_feature_detected!("f16c") {
+            f16c();
+        }
         if is_x86_feature_detected!("ssse3") {
             ssse3();
         }
