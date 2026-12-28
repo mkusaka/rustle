@@ -1086,6 +1086,10 @@ fn evex() {
             mant,
             from_fn(|i| if mask & (1 << i) == 0 { 3.0 } else { 1.125 })
         );
+        const SAE: i32 = _MM_FROUND_CUR_DIRECTION | _MM_FROUND_NO_EXC;
+        let quiet: [f32; 16] = transmute(_mm512_mask_getmant_round_ps::<0, 0, SAE>(b, mask, a));
+        assert_eq!(quiet, mant);
+        assert_eq!(_mm512_mask_cmp_round_ps_mask::<1, SAE>(mask, a, b), mask);
         let x = _mm512_set1_pd(black_box(1.5));
         let y = _mm512_set1_pd(black_box(2.5));
         let range: [f64; 8] = transmute(_mm512_mask_range_pd::<1>(x, 0xaa, x, y));
@@ -1095,6 +1099,7 @@ fn evex() {
         let scalar = _mm_set1_ps(black_box(-1.25));
         assert_eq!(_mm_cvt_roundss_i32::<9>(scalar), -2);
         assert_eq!(_mm_comi_round_ss::<1, 8>(scalar, _mm_setzero_ps()), 1);
+        assert_eq!(_mm_comi_round_ss::<1, SAE>(scalar, _mm_setzero_ps()), 1);
         let src = _mm_set1_ps(black_box(3.0));
         let sum: [f32; 4] = transmute(_mm_mask_add_round_ss::<8>(
             src,

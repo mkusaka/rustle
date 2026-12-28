@@ -189,7 +189,9 @@ def generate(source):
                 match (role, n) {
                     (b'i', _) => imm = n.to_string(),
                     (_, 4) => {}
-                    (b's', 8) => suffix = ", {sae}",
+                    // SAE has no rounding direction. stdarch also accepts the
+                    // no-exception bit combined with current direction (12).
+                    (b's', 8 | 12) => suffix = ", {sae}",
                     (b'r', 8..=11) => suffix = [", {rn-sae}", ", {rd-sae}", ", {ru-sae}", ", {rz-sae}"][usize::from(n-8)],
                     _ => fx.tcx.dcx().span_fatal(span, "invalid EVEX rounding mode"),
                 }

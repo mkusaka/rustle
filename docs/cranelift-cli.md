@@ -340,8 +340,14 @@ watcher alive. Each run prints Cargo's exit status. Use either `--run`
 or `--run-tests`. Arguments after `--` are forwarded to the test harness.
 Tests that write files under watched directories can trigger another run.
 
-[The resident benchmark](../tools/bench-resident-edits.py) measures file
-write through Cargo exit notification, including the watcher's debounce.
+On Linux the native watcher keeps directory watches across file edits.
+With `--run` or `--run-tests`, a single `IN_CLOSE_WRITE` event starts the
+next run without a delay. For queued bursts and rename saves it waits
+2 ms to group events. Build-only watch waits 15 ms. Directory changes
+and queue overflow trigger a fresh scan.
+
+[The resident benchmark](../tools/bench-resident-edits.py) measures the
+time from a file write through Cargo exit notification.
 It compares an already running watcher with separate stock Cargo invocations.
 Both paths warm up once and alternate order across edits. This is a
 workflow comparison. Use [the hosted benchmark](../tools/bench-hosted-edits.py)

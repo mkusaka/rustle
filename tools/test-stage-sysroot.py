@@ -65,6 +65,18 @@ crate-type = ["dylib", "rlib"]
         if original.read_bytes() != (static / original.name).read_bytes():
             raise SystemExit("Unexpected target artifact contents")
 
+    metadata_set = runpy.run_path(str(Path(__file__).with_name("verify-sysroot.py")))["metadata_set"]
+    if metadata_set(static, installed) != {static / metadata.name}:
+        raise SystemExit("Unexpected target metadata set")
+    (static / metadata.name).unlink()
+    try:
+        metadata_set(static, installed)
+    except SystemExit as err:
+        if "Missing staged metadata for std" not in str(err):
+            raise
+    else:
+        raise SystemExit("Missing libstd metadata was not detected")
+
     other = metadata.with_name("libstd-dead.rmeta")
     other.write_bytes(b"unrelated metadata")
     mismatched = [
