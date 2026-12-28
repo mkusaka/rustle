@@ -17,7 +17,7 @@ bench = runpy.run_path(str(ROOT / "tools/bench-hosted-edits.py"))
 environment = runpy.run_path(str(ROOT / "tools/check-portable-edits.py"))["environment"]
 
 
-def outcome(proc, action, expected):
+def outcome(proc, action, expected, phases=None):
     # A marker is emitted after Cargo exits. Require new rustc work, not
     # simply a successful no-op caused by an unrelated filesystem event.
     deadline = time.monotonic() + 180
@@ -42,6 +42,19 @@ def outcome(proc, action, expected):
             or not any(u["rattle_functions"] for u in units)
             or any(u["backend"] != "cranelift" or u["llvm"] or u["llvm_items"] for u in units)):
         raise RuntimeError("expected fresh resident Quick and Cranelift codegen")
+    if phases is not None:
+        # Nested intervals may overlap. Sum repeated calls per phase and
+        # edit only, never across phases or including the cold build.
+        totals = {}
+        for line in lines:
+            if line.startswith("rustle-timing: "):
+                record = json.loads(line.removeprefix("rustle-timing: "))
+                name = record["phase"]
+                totals[name] = totals.get(name, 0) + record["elapsed_ns"]
+        if not totals:
+            raise RuntimeError("missing resident backend timings")
+        for name, value in totals.items():
+            phases.setdefault(name, []).append(value / 1e6)
     return end
 
 
@@ -64,6 +77,9 @@ def compare(folder, opts, name):
                RUSTLE_LINK_TRACE=str(trace))
     command = ["cargo", "rustle", "watch", "--run-tests" if archive else "--run",
                "--offline", "--quiet", "--target", crates["TARGET"], *args[1:]]
+    phases = {} if opts.timings else None
+    if opts.timings:
+        env["RUSTLE_TIMINGS"] = "1"
     samples = {"llvm": [], "resident-watch": []}
     proc = subprocess.Popen(command, env=env, cwd=root, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
@@ -77,7 +93,7 @@ def compare(folder, opts, name):
                 else:
                     start = time.monotonic_ns()
                     source.write_text(text)
-                    ms = (outcome(proc, args[0], expected) - start) / 1e6
+                    ms = (outcome(proc, args[0], expected, phases) - start) / 1e6
                 samples[mode].append(ms)
     finally:
         if proc.poll() is None:
@@ -95,6 +111,11 @@ def compare(folder, opts, name):
                    median_ms=round(statistics.median(times), 2),
                    p95_ms=round(sorted(times)[math.ceil(.95 * len(times)) - 1], 2))
         if mode != "llvm":
+            if phases:
+                row["phases"] = {
+                    name: dict(samples=len(values), median_ms=round(statistics.median(values), 3))
+                    for name, values in sorted(phases.items())
+                }
             row["delta_links"] = sum(e["hit"] for e in events[1:])
         print(json.dumps(row), flush=True)
 
@@ -103,6 +124,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-n", type=int, default=30)
     parser.add_argument("--package", choices=("std", "shlex"), action="append")
+    parser.add_argument("--timings", action="store_true", help="report per-edit backend phase medians")
     parser.add_argument("--fetch", action="store_true")
     parser.add_argument("--portable", type=Path, default=ROOT / "target/portable")
     parser.add_argument("--host", type=Path, default=ROOT / "target/host")

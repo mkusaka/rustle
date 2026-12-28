@@ -9,6 +9,7 @@ import re
 import runpy
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -150,6 +151,10 @@ def validate(opts):
                 "expected a Cranelift sysroot with panic unwinding")
     if opts.strict_host:
         require(env.get("RUSTLE_SYSROOT"), "strict audit requires a rebuilt sysroot")
+    if opts.portable and opts.compare and not opts.package:
+        # The control object is built outside the audited Cargo invocation.
+        subprocess.run([sys.executable, ROOT / "tools/test-vectorcall-interop.py",
+                        "--host", host, "--portable", product], check=True)
     for name in opts.package or EXPECTED:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

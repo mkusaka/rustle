@@ -316,6 +316,13 @@ an assembler. Other inline assembly can still require GNU as. Some records only 
 Backend work can run asynchronously, so the sum of these measurements
 does not measure the entire Cargo command. Measure wall time separately.
 
+Use `python3 tools/bench-resident-edits.py --package shlex --timings -n 10`
+to profile repeated edits. The resident row reports each phase's median
+milliseconds and sample count. Multiple calls to a phase during one edit
+count as a single sample with their durations added together. Edits without
+that phase are excluded from its median. Both modes exclude warmup runs.
+Run again without `--timings` for a wall-time comparison without tracing.
+
 ### Run tests on save
 
 With the portable environment active, start the watcher from the project

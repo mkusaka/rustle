@@ -38,6 +38,15 @@ global_asm!(
     addps xmm0, xmm3
     ret
 
+    .globl asm_win
+    .type asm_win, @function
+asm_win:
+    mov [rsp + 32], rcx
+    mov rax, [rsp + 40]
+    vmovaps ymm0, [rdx]
+    vaddps ymm0, ymm0, [rax]
+    ret
+
     .globl call_pair
     .type call_pair, @function
 call_pair:
@@ -52,6 +61,26 @@ unsafe extern "vectorcall" {
     fn asm_vector(a: u64, b: u64, c: u64, d: __m128, e: u64, f: u64, g: __m128) -> __m128;
     fn asm_mix(a: u64, b: u64, c: u64, d: u64, e: f32, f: f64, g: u64) -> u64;
 }
+#[allow(improper_ctypes)]
+unsafe extern "win64" {
+    fn asm_win(
+        a: u64,
+        b: std::arch::x86_64::__m256,
+        c: u64,
+        d: u64,
+        e: std::arch::x86_64::__m256,
+    ) -> std::arch::x86_64::__m256;
+}
+
+#[allow(improper_ctypes_definitions)]
+#[inline(never)]
+#[target_feature(enable = "avx")]
+unsafe extern "win64" fn win_wide(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    // SAFETY: Win64 passes aligned vector copies by pointer and reserves
+    // four home slots before the fifth argument. AVX is enabled here.
+    unsafe { asm_win(1, x, 3, 4, x) }
+}
+
 unsafe extern "C" {
     fn call_pair() -> u64;
 }
@@ -114,6 +143,9 @@ unsafe fn test_wide() {
     // SAFETY: AVX is enabled. The output has exactly eight f32 lanes.
     unsafe { _mm256_storeu_ps(result.as_mut_ptr(), black_box(wide)(0, value)) };
     assert_eq!(result, [1., 2., 3., 4., 5., 6., 7., 8.]);
+    // SAFETY: Same AVX guard and eight-lane output as above.
+    unsafe { _mm256_storeu_ps(result.as_mut_ptr(), win_wide(black_box(value))) };
+    assert_eq!(result, [2., 4., 6., 8., 10., 12., 14., 16.]);
 }
 
 #[allow(improper_ctypes_definitions)]

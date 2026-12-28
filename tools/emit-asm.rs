@@ -92,6 +92,19 @@ fn rustle_emit_asm(
             )?;
         } else if symbol.section() == object::SymbolSection::Absolute {
             writeln!(out, ".set {name}, {}", symbol.address())?;
+        } else if symbol.section() == object::SymbolSection::Common {
+            // For SHN_COMMON, st_value is the alignment. object::Symbol::address returns zero.
+            let directive = if sym.st_type() == elf::STT_TLS {
+                ".tls_common"
+            } else {
+                ".comm"
+            };
+            writeln!(
+                out,
+                "{directive} {name}, {}, {}",
+                symbol.size(),
+                sym.st_value(endian)
+            )?;
         } else if !symbol.is_undefined() {
             return Err("unsupported symbol section".into());
         }
@@ -210,6 +223,8 @@ fn rustle_emit_asm(
                 R_X86_64_PC16,
                 R_X86_64_8,
                 R_X86_64_PC8,
+                R_X86_64_DTPOFF64,
+                R_X86_64_TPOFF64,
                 R_X86_64_TLSGD,
                 R_X86_64_TLSLD,
                 R_X86_64_DTPOFF32,
@@ -218,6 +233,10 @@ fn rustle_emit_asm(
                 R_X86_64_PC64,
                 R_X86_64_GOTOFF64,
                 R_X86_64_GOTPC32,
+                R_X86_64_SIZE32,
+                R_X86_64_SIZE64,
+                R_X86_64_GOTPC32_TLSDESC,
+                R_X86_64_TLSDESC_CALL,
                 R_X86_64_GOTPCRELX,
                 R_X86_64_REX_GOTPCRELX
             );

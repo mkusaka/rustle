@@ -76,6 +76,12 @@ To exercise the full rebuild in GitHub Actions, manually run the
 and runs the portable checks against the second host. The initial seed
 uses optimization level 2 to reduce the second build's compiler overhead.
 
+The default developer build optimizes `rustc_monomorphize` alongside
+Cranelift. Even a one-function edit goes through rustc's collection and
+partition query before Quick selection. Use the resident benchmark's
+`--timings` flag to inspect the `stock_partition` interval, which includes
+queries requested by the partitioner.
+
 A push to `ci/optimized` builds a single host and the portable toolchain
 with `CARGO_PROFILE_DEV_OPT_LEVEL=2` for timing comparisons. The benchmark
 steps use the same application profile on both compilers.

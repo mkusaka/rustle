@@ -1,4 +1,4 @@
-"""Route x86-64 Linux vectorcall through explicit SysV parameter positions."""
+"""Adapt vectorcall and wide Win64 SIMD on x86-64 Linux."""
 from pathlib import Path
 import sys
 
@@ -30,8 +30,42 @@ after("let mut plan = WideAbi::default();", """    if let Some(map) = vectorcall
 after("rustle_stack_signature(fx.tcx, fn_abi, &mut abi_params);", """        if let Some(map) = vectorcall(fx.tcx, fn_abi) {
             abi_params = map.signature;
         }""")
+anchor = "&& fx.bcx.func.dfg.signatures[sig_ref].call_conv == CallConv::SystemV"
+if src.count(anchor) != 1:
+    raise SystemExit("unexpected SysV transfer gate")
+src = src.replace(anchor, """&& (fx.bcx.func.dfg.signatures[sig_ref].call_conv == CallConv::SystemV
+                || (wide.needed() && fn_abi.conv == CanonAbi::X86(X86Call::Win64)))""")
+after("let mut stack = 0u64;\n            for param in &abi_params {", """                if fn_abi.conv == CanonAbi::X86(X86Call::Win64) {
+                    // Four home slots, eight bytes per stack argument and
+                    // the adapter's private result pointer.
+                    stack = wide.stack + 8;
+                    gpr = gp.len();
+                    break;
+                }""")
+anchor = "let ptr = fx.bcx.ins().load(types::I64, MemFlagsData::trusted(), slot, 0);"
+if src.count(anchor) != 1:
+    raise SystemExit("unexpected wide incoming pointer")
+src = src.replace(anchor, """let ptr = if fx.fn_abi.conv == CanonAbi::X86(X86Call::Win64) {
+            slot
+        } else {
+            fx.bcx.ins().load(types::I64, MemFlagsData::trusted(), slot, 0)
+        };""")
+anchor = """let ptr = call_args.remove(0);
+            let slot = fx.create_stack_slot(8, 8);
+            slot.store(fx, ptr, MemFlagsData::trusted());
+            call_args.push(slot.get_addr(fx));"""
+if src.count(anchor) != 1:
+    raise SystemExit("unexpected wide outgoing pointer")
+src = src.replace(anchor, """let ptr = call_args.remove(0);
+            if fn_abi.conv == CanonAbi::X86(X86Call::Win64) {
+                call_args.push(ptr);
+            } else {
+                let slot = fx.create_stack_slot(8, 8);
+                slot.store(fx, ptr, MemFlagsData::trusted());
+                call_args.push(slot.get_addr(fx));
+            }""")
 src = src.replace("incoming.remove(fixed_count - 1)", """incoming.remove(
-            if fx.fn_abi.conv == CanonAbi::X86(X86Call::Vectorcall) {
+            if matches!(fx.fn_abi.conv, CanonAbi::X86(X86Call::Vectorcall | X86Call::Win64)) {
                 incoming.len() - 1
             } else {
                 fixed_count - 1

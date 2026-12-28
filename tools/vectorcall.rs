@@ -3,9 +3,10 @@
 // parameters to select the registers directly. Both ends share this map.
 struct VectorCall {
     signature: Vec<AbiParam>,
-    // The original positional parameter and the corresponding SysV index.
+    // Each original positional parameter and its corresponding CLIF index.
     positions: Vec<(usize, VectorArg)>,
     plan: WideAbi,
+    win64: bool,
 }
 
 enum VectorArg {
@@ -16,7 +17,9 @@ enum VectorArg {
 }
 
 fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<VectorCall> {
-    if abi.conv != CanonAbi::X86(X86Call::Vectorcall) {
+    let win64 = abi.conv == CanonAbi::X86(X86Call::Win64)
+        && (adapted_register(&abi.ret) || abi.args.iter().any(adapted_register));
+    if !win64 && abi.conv != CanonAbi::X86(X86Call::Vectorcall) {
         return None;
     }
     if tcx.sess.target.arch != Arch::X86_64
@@ -31,8 +34,11 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
         .chain(abi.args.iter().flat_map(|arg| arg.get_abi_param(tcx)));
     // Six GPRs and eight XMM registers. Additional parameters are always
     // stack slots. Positions 4 and 5 have stack slots even when in XMM.
-    let mut signature = vec![AbiParam::new(types::I64); 6];
-    signature.extend([AbiParam::new(types::F64); 8]);
+    let mut signature = Vec::new();
+    if !win64 {
+        signature.extend([AbiParam::new(types::I64); 6]);
+        signature.extend([AbiParam::new(types::F64); 8]);
+    }
     let mut positions = Vec::new();
     let mut plan = WideAbi::default();
     for (i, param) in params.enumerate() {
@@ -42,6 +48,19 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
             || ty == types::F128
         {
             tcx.dcx().fatal("unsupported vectorcall parameter width");
+        }
+        if win64 {
+            // Win64 takes all wide vectors by pointer. Keep WindowsFastcall
+            // for the other parameters, shadow area and nonvolatile registers.
+            let kind = if ty.bytes() > 16 {
+                signature.push(AbiParam::new(types::I64));
+                VectorArg::WideSpill(ty.bytes())
+            } else {
+                signature.push(param);
+                VectorArg::Direct
+            };
+            positions.push((i, kind));
+            continue;
         }
         if i >= 4 {
             plan.stack += 8;
@@ -73,6 +92,14 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
         };
         positions.push((index, kind));
     }
+    if win64 {
+        // Reserve the four register positions, so that the private target
+        // pointer also lands on the stack after the result slot.
+        if signature.len() < 4 && adapted_register(&abi.ret) {
+            signature.resize(4, AbiParam::new(types::I64));
+        }
+        plan.stack = 8 * signature.len().max(4) as u64;
+    }
     if adapted_register(&abi.ret) {
         plan.result = abi.ret.layout.size.bytes();
         if !matches!(plan.result, 32 | 64) {
@@ -80,15 +107,19 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
         }
         // Private slot used by the adapter, outside the public stack area.
         positions.push((signature.len(), VectorArg::Direct));
-        signature.push(AbiParam::special(
-            types::I64,
-            ArgumentPurpose::StructArgument(8),
-        ));
+        // CLIF lowers a StructArgument copy using the callee's memcpy
+        // convention. A Win64 memcpy would not match the Linux runtime.
+        signature.push(if win64 {
+            AbiParam::new(types::I64)
+        } else {
+            AbiParam::special(types::I64, ArgumentPurpose::StructArgument(8))
+        });
     }
     Some(VectorCall {
         signature,
         positions,
         plan,
+        win64,
     })
 }
 
@@ -112,9 +143,12 @@ impl VectorCall {
     fn outgoing(self, fx: &mut FunctionCx<'_, '_, '_>, args: &[Value]) -> Vec<Value> {
         assert_eq!(self.positions.len(), args.len());
         let zero = fx.bcx.ins().iconst(types::I64, 0);
-        let fp_zero = codegen_bitcast(fx, types::F64, zero);
+
         let mut values = vec![zero; self.signature.len()];
-        values[6..14].fill(fp_zero);
+        if !self.win64 {
+            let fp_zero = codegen_bitcast(fx, types::F64, zero);
+            values[6..14].fill(fp_zero);
+        }
         for ((index, indirect), &value) in self.positions.into_iter().zip(args) {
             values[index] = match indirect {
                 VectorArg::Spill(_) => {

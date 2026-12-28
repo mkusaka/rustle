@@ -61,11 +61,25 @@ pub extern "C" fn combined(mut x: i32) -> i32 {
 }
 
 global_asm!(
+    ".comm common_buffer,37,32",
+    ".tls_common thread_buffer,17,16",
     ".section .rodata",
+    ".balign 8", ".globl size64", "size64:", ".quad {cells}@SIZE",
+    ".globl size32", "size32:", ".long {cells}@SIZE+1",
+    ".balign 8", "thread_offset:", ".quad thread_buffer@TPOFF", ".quad thread_buffer@DTPOFF",
     ".globl quoted_bytes",
     "quoted_bytes:",
     r#".ascii "a//b\"c//d" // trailing comment"#,
     ".text",
+    ".globl offset_ptr", "offset_ptr:",
+    "movq %fs:0, %rax", "addq thread_offset(%rip), %rax", "ret",
+    ".globl thread_ptr", "thread_ptr:",
+    "subq $8, %rsp",
+    "leaq thread_buffer@TLSDESC(%rip), %rax",
+    "call *thread_buffer@TLSCALL(%rax)",
+    "addq %fs:0, %rax",
+    "addq $8, %rsp", "ret",
+    cells = sym CELLS,
     options(att_syntax),
 );
 
@@ -185,16 +199,26 @@ with tempfile.TemporaryDirectory() as folder:
     (root / "caller.rs").write_text(CALLER)
     (root / "main.c").write_text(r"""
 #include <string.h>
+#include <stdint.h>
+extern unsigned char common_buffer[37];
+extern _Thread_local unsigned char thread_buffer[17];
+extern unsigned char *thread_ptr(void), *offset_ptr(void);
 extern int combined(int);
 extern const unsigned char *inline_ptr(void), *global_ptr(void), *naked_ptr(void);
 extern unsigned long via_rust(void), via_asm(void);
 extern unsigned long CELLS;
+extern const unsigned long size64;
+extern const unsigned int size32;
 extern unsigned long check_stack(unsigned long);
 extern const unsigned char quoted_bytes[];
 int main(void) {
     if (*inline_ptr() != 't' || *global_ptr() != 'b' || *naked_ptr() != 'c') return 6;
     if (via_rust() != 41 || via_asm() != 42) return 5;
     if (CELLS != 123) return 4;
+    if ((uintptr_t)common_buffer % 32 || (uintptr_t)thread_buffer % 16) return 8;
+    if (common_buffer[36] || thread_buffer[16]) return 9;
+    if (thread_ptr() != thread_buffer || offset_ptr() != thread_buffer) return 10;
+    if (size64 != sizeof CELLS || size32 != sizeof CELLS + 1) return 7;
     if (combined(40) != 42) return 1;
     // 8-byte return address + 10 + seed + two loop steps + AT&T add.
     if (check_stack(17) != 42) return 2;

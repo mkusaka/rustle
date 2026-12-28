@@ -89,6 +89,10 @@ debug-assertions=false
 overflow-checks=false
 # Optimize the hot code generation path without requiring a release build
 # of the entire compiler.
+# The stock collection/partition query runs on each changed crate before
+# Rustle can select Quick leaves, including edits with a delta link.
+[profile.dev.package.rustc_monomorphize]
+opt-level=2
 [profile.dev.package.cranelift-codegen]
 opt-level=2
 [profile.dev.package.regalloc2]
