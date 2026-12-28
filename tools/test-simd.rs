@@ -960,6 +960,27 @@ fn packed512() {
     }
 }
 
+#[target_feature(enable = "avx512f")]
+fn half_sae<const MODE: i32>(expected: u16) {
+    // Halfway between 1.0 and the next representable half-precision value.
+    let a = _mm512_set1_ps(black_box(1.0 + 1.0 / 2048.0));
+    let mut before = 0u32;
+    let mut after = 0u32;
+    // SAFETY: Clear only sticky exception flags, leaving all controls intact.
+    // Restore MXCSR before checking results. Both vector views are 256 bits.
+    unsafe {
+        use std::arch::asm;
+        asm!("stmxcsr [{}]", in(reg) &mut before);
+        asm!("ldmxcsr [{}]", in(reg) &(before & !0x3f));
+        let result = black_box(_mm512_maskz_cvt_roundps_ph::<MODE>(0x5555, a));
+        asm!("stmxcsr [{}]", in(reg) &mut after);
+        asm!("ldmxcsr [{}]", in(reg) &before);
+        let lanes: [u16; 16] = transmute(result);
+        assert_eq!(lanes, from_fn(|i| if i % 2 == 0 { expected } else { 0 }));
+        assert_eq!(after & 0x3f, 0, "exception flags for rounding mode {MODE}");
+    }
+}
+
 #[target_feature(enable = "avx512f,avx512dq")]
 fn rounding512() {
     // SAFETY: The destination arrays have the same size as each result.
@@ -1154,6 +1175,13 @@ fn main() {
         memory_ops();
         // CPUID can expose individual subfeatures independently in a VM.
         let foundation = is_x86_feature_detected!("avx512f");
+        if foundation {
+            half_sae::<8>(0x3c00);
+            half_sae::<9>(0x3c00);
+            half_sae::<10>(0x3c01);
+            half_sae::<11>(0x3c00);
+            half_sae::<12>(0x3c00);
+        }
         let byte_word = foundation && is_x86_feature_detected!("avx512bw");
         if byte_word && is_x86_feature_detected!("avx512fp16") {
             half_evex();

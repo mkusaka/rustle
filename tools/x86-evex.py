@@ -12,7 +12,7 @@ def forms():
         rounding = "r" if bits == 512 else ""
         half = "ymm" if bits == 512 else "xmm"
         table[f"mask.vcvtps2ph.{bits}"] = (
-            "vivk", f"vcvtps2ph {half}1{{k1}}, {reg}0, @imm", 1)
+            "vivk", f"vcvtps2ph {half}1{{k1}}, {reg}0@round, @imm", 1)
         for size in ("ps", "pd"):
             name = f"{size}.{bits}"
             table[f"fpclass.{name}"] = ("vi", f"vfpclass{size} k2, {reg}0, @imm", "mask")
@@ -187,6 +187,12 @@ def generate(source):
                     fx.tcx.dcx().span_fatal(span, "EVEX instruction requires a constant control");
                 };
                 match (role, n) {
+                    // Only the 512-bit form has SAE. stdarch puts NO_EXC
+                    // in bit 3, which the hardware immediate ignores.
+                    (b'i', _) if intrinsic == "llvm.x86.avx512.mask.vcvtps2ph.512" && n & 8 != 0 => {
+                        suffix = ", {sae}";
+                        imm = (n & 7).to_string();
+                    }
                     (b'i', _) => imm = n.to_string(),
                     (_, 4) => {}
                     // SAE has no rounding direction. stdarch also accepts the

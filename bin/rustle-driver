@@ -44,7 +44,7 @@ def main(args):
     if not binary:
         raise ValueError("set RUSTLE_RATTLE to an executable Rattle compiler")
     binary = str(Path(binary).resolve())
-    digest = hashlib.sha256()
+    digest = hashlib.sha256(b"rustle-driver-v2\0")
     stat = Path(binary).stat()
     digest.update(os.fsencode(binary) + b"\x00" +
                   f"{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}".encode())
@@ -52,8 +52,15 @@ def main(args):
     if sync not in ("0", "1"):
         raise ValueError("expected RUSTLE_SYNC=0 or 1")
     digest.update(sync.encode() + engine.encode())
-    for file in [Path(__file__), *sorted((ROOT / "rustle").glob("*.py"))]:
-        digest.update(file.read_bytes())
+    # Match rustle-transport's byte order and framing, including literal .py.
+    modules = sorted((ROOT / "rustle").glob("*.py"), key=os.fsencode)
+    for file in [Path(__file__).resolve(), *modules]:
+        name = os.fsencode(file.relative_to(ROOT))
+        contents = file.read_bytes()
+        digest.update(len(name).to_bytes(8, "little"))
+        digest.update(name)
+        digest.update(len(contents).to_bytes(8, "little"))
+        digest.update(contents)
     identity = digest.hexdigest()
     if args == ["daemon", "serve"]:
         if engine == "direct":

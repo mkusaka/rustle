@@ -15,7 +15,7 @@ revision=3237c1496bb7566637d2bacf51c67d8c984d4e56
 fetch() {
     local url=$1 file=$2 digest=$3
     if [[ ! -f $file ]] || ! echo "$digest  $file" | sha256sum -c --status; then
-        curl -fsSL --retry 3 "$url" -o "$tmp/archive"
+        curl -fsSL --connect-timeout 20 --speed-limit 1024 --speed-time 45 --max-time 300 --retry 3 --retry-max-time 450 "$url" -o "$tmp/archive"
         echo "$digest  $tmp/archive" | sha256sum -c --status || {
             echo "unexpected checksum for ${url##*/}" >&2
             exit 1

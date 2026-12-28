@@ -25,6 +25,14 @@ rustle_activate_portable() {
             return 1
         fi
     done
+    # The product precedes both the host and rustup on PATH. A reused
+    # output directory must not silently select a different toolchain.
+    for backend in "$product"/{cargo,rustup,rustc,rustdoc}; do
+        if [[ -f $backend && -x $backend ]]; then
+            echo "Unexpected ${backend##*/} executable in the portable product" >&2
+            return 1
+        fi
+    done
     unset CARGO RUSTUP_TOOLCHAIN CARGO_ALIAS_RUSTLE RUSTLE_WRAPPING \
           CARGO_BUILD_RUSTC CARGO_BUILD_RUSTDOC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER \
           RUSTC RUSTDOC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTLE_TOOLCHAIN RUSTLE_CLIF_BACKEND \

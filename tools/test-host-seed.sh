@@ -32,6 +32,8 @@ expect_bootstrap_error() {
     grep -Fq "$diagnostic" bootstrap.log
     test ! -e dest
 }
+RUSTLE_REBUILD_CARGO=invalid expect_bootstrap_error 0 "$seed" 'Expected RUSTLE_REBUILD_CARGO=0 or 1'
+RUSTLE_REBUILD_CARGO=1 expect_bootstrap_error 1 "$seed" 'Host source archive checksum mismatch'
 expect_bootstrap_error 0 "$seed" 'Host source archive checksum mismatch'
 expect_bootstrap_error 1 "$seed" 'Host source archive checksum mismatch'
 expect_bootstrap_error 1 "" 'Rebuilding host std requires RUSTLE_HOST_SEED'

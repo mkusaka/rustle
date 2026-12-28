@@ -818,7 +818,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         );
     }
     for p in sorted_paths(&root.join("rustle"))? {
-        if p.extension().is_some_and(|s| s == "py") {
+        if p.as_os_str().as_encoded_bytes().ends_with(b".py") {
             identify(&p, &mut key)?;
         }
     }

@@ -48,15 +48,20 @@ class Error(Exception):
     pass
 
 
-def option(args, name):
-    for i, arg in enumerate(args):
+def option_values(args, name):
+    values = iter(args)
+    for arg in values:
         if arg.startswith(name + "="):
-            return arg[len(name) + 1:]
-        if arg == name:
-            if i + 1 == len(args):
+            yield arg[len(name) + 1:]
+        elif arg == name:
+            value = next(values, None)
+            if value is None:
                 raise Error("missing argument to " + name)
-            return args[i + 1]
-    return None
+            yield value
+
+
+def option(args, name):
+    return next(option_values(args, name), None)
 
 
 def bare_root(flags):
@@ -611,8 +616,11 @@ def plan(command, args, env):
         env["CARGO_UNSTABLE_OHM_DEFAULTS"] = "false"
         flags.append("-Zohm-defaults=no")
     manifest = option(flags, "--manifest-path")
+    # Resolve target-dir with the same ordered overrides as the build before
+    # exporting CARGO_TARGET_DIR for Rustle's isolated artifacts.
+    configs = ["--config=" + value for value in option_values(flags, "--config")]
     metadata = json.loads(output(cargo, "metadata", "--format-version=1", "--no-deps",
-                                 *(["--manifest-path", manifest] if manifest else []), env=env))
+                                 *(["--manifest-path", manifest] if manifest else []), *configs, env=env))
     if env["RUSTLE_HOSTED"] == "auto" and command != "test" and bare_project(metadata, flags):
         hosted = False
         env["RUSTLE_HOSTED"] = "0"

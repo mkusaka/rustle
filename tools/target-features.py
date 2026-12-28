@@ -51,5 +51,11 @@ replace("    fn print_version(&self) {", """
 
     fn print_version(&self) {""")
 source.with_name("cpu-presets.txt").write_bytes(Path(__file__).with_name("cpu-presets.txt").read_bytes())
+# Use the pinned std detector, including its OS register-state checks.
+text = """#![cfg_attr(target_arch = "x86_64", feature(
+    apx_target_feature, avx10_target_feature, movrs_target_feature,
+    x86_amx_intrinsics, xop_target_feature
+))]
+""" + text
 source.write_text(text + "\n" + Path(__file__).with_suffix(".rs").read_text()
                   + "\n" + Path(__file__).with_name("native-features.rs").read_text())

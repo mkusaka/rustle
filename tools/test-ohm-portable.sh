@@ -24,7 +24,27 @@ cd "$tmp"
 rustup toolchain link ohm "$ohm"
 "$repo/tools/link-toolchain.sh" "$host" "$product"
 bundle=$(realpath -e "$RUSTUP_HOME/toolchains/rustle")
+# Check reactivation with an existing bundle. Neither stale command
+# proxies nor a compiler pointing at the Ohm host may shadow Rustle.
+(source "$repo/tools/activate-ohm.sh" rustle)
+for tool in cargo rustup; do
+    ln -s "$host/bin/cargo" "$bundle/compilers/$tool"
+    if (source "$repo/tools/activate-ohm.sh" rustle) 2>stale.log; then
+        echo "Accepted a conflicting $tool executable" >&2
+        exit 1
+    fi
+    grep -Fq "Unexpected $tool executable" stale.log
+    rm "$bundle/compilers/$tool"
+done
+ln -sfn "$ohm/bin/rustc" "$bundle/compilers/rustc"
+if (source "$repo/tools/activate-ohm.sh" rustle) 2>stale.log; then
+    echo 'Accepted a mismatched compiler link' >&2
+    exit 1
+fi
+grep -Fq 'Expected Rustle rustc' stale.log
+rm "$bundle/compilers/rustc"
 source "$repo/tools/activate-ohm.sh" rustle
+cargo +ohm -V | grep -q '(ohm-'
 run_ohm() {
     LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" cargo +ohm rustle "$@"
 }
@@ -53,6 +73,17 @@ fi
 mkdir -p watch/src
 cp "$repo/examples/hosted"/{Cargo.toml,Cargo.lock} watch/
 cp "$repo/examples/hosted/src/lib.rs" watch/src/
+# Probe the PATH that Cargo actually passes to a build script. Calling
+# env!("RUSTC") here would miss a fallback through rustup's Ohm proxy.
+cat >watch/build.rs <<'RS'
+fn main() {
+    for tool in ["rustc", "rustdoc"] {
+        let version = std::process::Command::new(tool).arg("-vV").output().unwrap();
+        assert!(version.status.success());
+        assert!(String::from_utf8(version.stdout).unwrap().contains("Cranelift version:"));
+    }
+}
+RS
 LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" python3 - <<'PYTHON'
 import os
 from pathlib import Path

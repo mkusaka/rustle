@@ -17,6 +17,10 @@ fi
 stage0=nightly-2026-11-13
 host=x86_64-unknown-linux-gnu
 source "$tools/host-seed.sh"
+case ${RUSTLE_REBUILD_CARGO:-0} in
+    0|1) ;;
+    *) echo "Expected RUSTLE_REBUILD_CARGO=0 or 1" >&2; exit 1 ;;
+esac
 case ${RUSTLE_REBUILD_HOST_STD:-0} in
     0) ;;
     1) [[ -n ${RUSTLE_HOST_SEED:-} ]] || {
@@ -64,7 +68,7 @@ archive=rustc-nightly-src.tar.xz
 if [[ -n ${RUSTLE_HOST_ARCHIVE:-} ]]; then
     cp "$RUSTLE_HOST_ARCHIVE" "$archive"
 else
-    curl -fsSL --retry 3 "https://static.rust-lang.org/dist/2026-11-13/$archive" -o "$archive"
+    curl -fsSL --connect-timeout 20 --speed-limit 1024 --speed-time 45 --max-time 300 --retry 3 --retry-max-time 450 "https://static.rust-lang.org/dist/2026-11-13/$archive" -o "$archive"
 fi
 if ! echo "$digest  $archive" | sha256sum -c --status; then
     echo "Host source archive checksum mismatch" >&2
@@ -77,6 +81,9 @@ if [[ -n ${RUSTLE_HOST_SEED:-} ]]; then
 else
     cp -a "$src/compiler" "$src/library" compiler-src/
 fi
+if [[ ${RUSTLE_REBUILD_CARGO:-0} == 1 ]]; then
+    extra+=(rustc-nightly-src/src/tools/cargo)
+fi
 tar -xJf "$archive" --strip-components=1 \
     "${extra[@]}" rustc-nightly-src/git-commit-hash rustc-nightly-src/tests/ui/attributes/doc_examples \
     rustc-nightly-src/src/librustdoc rustc-nightly-src/src/tools/rustdoc \
@@ -85,6 +92,9 @@ tar -xJf "$archive" --strip-components=1 \
 rm -f "$archive"
 if [[ -n ${RUSTLE_HOST_SEED:-} ]]; then mv compiler library compiler-src/; fi
 mv tests compiler-src/
+if [[ ${RUSTLE_REBUILD_CARGO:-0} == 1 ]]; then
+    mv src/tools/cargo cargo-src
+fi
 mv src docs/
 cat > compiler-src/Cargo.toml <<'TOML'
 [workspace]
@@ -197,6 +207,21 @@ fi
 CARGO_ENCODED_RUSTFLAGS="-Awarnings"$'\x1f'"--sysroot=$root" \
     "${cargo[@]}" build --manifest-path docs/Cargo.toml --locked -j "$jobs" -p rustdoc-tool
 ln docs/target/debug/rustdoc-tool-binary "$root/bin/rustdoc"
+if [[ ${RUSTLE_REBUILD_CARGO:-0} == 1 ]]; then
+    # Build Cargo last with the finished host. Its own lockfile lives
+    # outside the synthetic compiler and rustdoc workspaces.
+    rustle_use_host_seed "$root" "$CFG_VER_HASH"
+    [[ $(cat cargo-src/git-commit-hash) == ede6cefea9731cb595942338824c2f9a610b8189 ]]
+    unset CFG_OMIT_GIT_HASH
+    CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false \
+        CFG_VER_DESCRIPTION="Rustle Cranelift" CC=gcc CXX=g++ \
+        "$root/bin/cargo" build --manifest-path cargo-src/Cargo.toml --locked \
+        --target-dir "$work/cargo-out" -p cargo --bin cargo -j "$jobs"
+    # Check the release, upstream revision and locally compiled variant.
+    rebuilt="$work/cargo-out/debug/cargo"
+    "$rebuilt" --version | grep -Fx "cargo $CFG_RELEASE (ede6cefea 2026-11-11) (Rustle Cranelift)"
+    mv -T "$rebuilt" "$root/bin/cargo"
+fi
 export LD_LIBRARY_PATH="$root/lib:$lib/lib"
 for exe in "$root/bin"/{cargo,rustc,rustdoc} "$lib"/codegen-backends/*.so; do
     ldd "$exe" > dependencies

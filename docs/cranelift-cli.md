@@ -70,6 +70,7 @@ for `catch_unwind` and cleanup during panic.
 | LLVM coverage, profile generation or use, XRay, sanitizers | Rejected to avoid silently omitting instrumentation |
 | Other compiler backends, custom linker selection or direct `--sysroot` flags | Rejected. Use `RUSTLE_SYSROOT` for a matching Rustle sysroot. |
 | Watch, nextest run, optional Rattle daemon | Supported with the native CLI |
+| Cargo configuration files | The native CLI reads the target directory through Cargo metadata. Cargo applies `rustflags` and the compiler wrapper validates the resulting arguments. |
 | Ohm MIR bridge, inline Cargo `--config` | Unsupported |
 
 This mode provides no proof of Rust compilation correctness. Test each

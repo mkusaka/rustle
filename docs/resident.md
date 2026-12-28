@@ -2,7 +2,9 @@
 
 Ordinary hosted `run`, `build` and `test` invocations now share one Rustle target directory when their compiler, backend, tools, mode and relevant options match. Cargo still decides freshness, including features, profiles, test harnesses and source changes. For example, an integration test that starts the application via `CARGO_BIN_EXE_*` can reuse the binary just built by `cargo rustle run`. Bare tests have different panic settings and stay isolated.
 
-The native CLI resolves a nested member's workspace and target directory with one Cargo metadata query per invocation. It uses that result to inspect entry points. No package selection is memoized across invocations. Custom Cargo configuration can still require the Python planner.
+The native CLI resolves a nested member's workspace and target directory with one Cargo metadata query per invocation. It uses that result to inspect entry points. Package selection is recalculated on each invocation.
+
+In Cranelift mode, discovering `.cargo/config.toml`, `.cargo/config` or a Cargo home configuration keeps the watcher on the native path. Cargo applies the configured rustflags and resolves the target directory. An explicit `--target-dir` takes precedence. Other engines use the Python planner for discovered configuration and pass ordered `--config` overrides to both Cargo metadata and the build. Cranelift rejects inline `--config` overrides.
 
 ## Optional compiler worker
 

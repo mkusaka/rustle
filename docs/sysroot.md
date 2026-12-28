@@ -117,3 +117,15 @@ The separate pipe harness also completed on both compilers. The 29 loader
 logs for `alloctests` and 193 for `stdtests` showed no LLVM or Clang library
 initialization. The suites were run at different development revisions.
 Repeat the commands above when changing the backend or the sysroot.
+
+### Compiler rebuilt with Cranelift
+
+In [one CI run](https://github.com/mkusaka/rustle/actions/runs/52385805234/job/162037578429)
+the first Cranelift host built the second compiler. The second host built
+rustdoc, Rustle and the target standard library. All three integration
+suites matched the LLVM control in that run, with 5,028 passes and three
+ignored tests. The five external packages (shlex, cfg-if, autocfg,
+rustc-demangle and rustfilt) matched in 102 tests. The two local fixtures
+matched in another 13. The [per-target results](../benchmarks/reseed.json)
+exclude compiler bootstrap from the loader audit. This run reused the
+first host's standard library and Cargo executable.

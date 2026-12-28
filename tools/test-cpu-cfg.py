@@ -14,8 +14,14 @@ V4 = V3 | {"avx512bw", "avx512cd", "avx512dq", "avx512f", "avx512vl"}
 
 # Build the detector for the baseline. A native build could constant-fold
 # detection based on the very same target features we want to check.
-NATIVE = {"cmpxchg16b", "avx2", "f16c", "movbe", "xsave", "avx512bw", "avx512cd"}
+NATIVE = {
+    "cmpxchg16b", "avx2", "f16c", "movbe", "xsave", "avx512bw", "avx512cd",
+    "amx-avx512", "amx-bf16", "amx-complex", "amx-fp16", "amx-fp8", "amx-int8",
+    "amx-movrs", "amx-tile", "apxf", "avx10.1", "avx10.2", "movrs", "xop",
+}
 DETECT = """
+#![feature(apx_target_feature, avx10_target_feature, movrs_target_feature,
+           x86_amx_intrinsics, xop_target_feature)]
 use std::arch::x86_64::__cpuid;
 fn main() {
     macro_rules! detect {

@@ -4,6 +4,7 @@ import multiprocessing
 import os
 from pathlib import Path
 import platform
+import runpy
 import struct
 import sys
 import subprocess
@@ -49,6 +50,39 @@ class FixtureLinker:
         if objects.keys() != slots.keys():
             return None
         return daemon.Patches([(slots[k], objects[k]) for k in changed], slots)
+
+
+class DriverIdentityTests(unittest.TestCase):
+    def test_source_names_and_boundaries_affect_daemon_identity(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sys, "path", sys.path.copy()):
+            root = Path(tmp)
+            driver = root / "bin/rustle-driver"
+            driver.parent.mkdir()
+            driver.write_bytes((Path(__file__).resolve().parents[1] / "bin/rustle-driver").read_bytes())
+            modules = root / "rustle"
+            modules.mkdir()
+            first, second = modules / "a.py", modules / "b.py"
+            first.write_bytes(b"alpha")
+            second.write_bytes(b"beta")
+            main = runpy.run_path(str(driver))["main"]
+
+            def identity():
+                with patch.dict(os.environ, RUSTLE_ENGINE="direct", RUSTLE_MIR_ADAPTER=sys.executable,
+                                RUSTLE_SYNC="1"), patch.object(daemon, "serve") as serve:
+                    main(["daemon", "serve"])
+                    return serve.call_args.kwargs["identity"]
+
+            initial = identity()
+            renamed = second.rename(modules / "c.py")
+            self.assertNotEqual(identity(), initial)
+            renamed.rename(second)
+            self.assertEqual(identity(), initial)
+            first.write_bytes(b"alphab")
+            second.write_bytes(b"eta")
+            moved = identity()
+            self.assertNotEqual(moved, initial)
+            (modules / ".py").touch()
+            self.assertNotEqual(identity(), moved)
 
 
 class CacheTests(unittest.TestCase):

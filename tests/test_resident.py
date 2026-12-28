@@ -3,6 +3,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -32,7 +33,6 @@ class ResidentWatch(unittest.TestCase):
             source = app / "src/main.rs"
             good = ('#[inline(never)] pub fn transform(x:u8)->u8 { x ^ 3 }\n'
                     'fn main(){println!("{} {} {}", env!("CARGO_PKG_NAME"),env!("BUILD_TAG"),transform(producer::answer()));}')
-            source.write_text(good)
             log = root / "events"
             env = {k: v for k, v in os.environ.items()
                    if not k.startswith(("RUSTLE_", "RUSTC", "CARGO_BUILD_"))
@@ -42,12 +42,23 @@ class ResidentWatch(unittest.TestCase):
                        RUSTLE_MIR_ADAPTER="unavailable", RUSTLE_SOCKET=str(root / "ipc/d"))
             links = root / "links"
             if "RUSTLE_MIR_ADAPTER" in os.environ:
-                env.update(RUSTLE_MIR_ADAPTER=str(Path(os.environ["RUSTLE_MIR_ADAPTER"]).resolve()),
+                # Change the watched driver's identity without touching the checkout.
+                (root / "bin").mkdir()
+                for name in ("rustle-driver", "rustle-cli.py"):
+                    shutil.copy2(ROOT / "bin" / name, root / "bin")
+                shutil.copytree(ROOT / "rustle", root / "rustle", ignore=shutil.ignore_patterns("__pycache__"))
+                module = root / "rustle/watch_probe.py"
+                module.write_text("# initial\n")
+                good += '\nconst _: &str = env!("RUSTLE_WATCH_DRIVER_ID");\n'
+                env.update(RUSTLE_ROOT=str(root),
+                           RUSTLE_BACKEND=str(ROOT / "crates/backend/target/debug/librustc_codegen_rustle.so"),
+                           RUSTLE_MIR_ADAPTER=str(Path(os.environ["RUSTLE_MIR_ADAPTER"]).resolve()),
                            RUSTLE_LINK_TRACE=str(links))
                 cleanup.callback(subprocess.run, [ROOT / "bin/rustle-driver", "daemon", "stop"],
                                  env={**env, "RUSTLE_ENGINE": "direct"}, capture_output=True, timeout=10)
             if "RUSTLE_BACKEND" in os.environ:
                 env["RUSTLE_BACKEND"] = os.environ["RUSTLE_BACKEND"]
+            source.write_text(good)
             # File creation inside the workspace is a watch event. Finish
             # dependency resolution before counting source-triggered runs.
             subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=app,
@@ -76,6 +87,24 @@ class ResidentWatch(unittest.TestCase):
                         self.assertTrue(links.is_file(), "missing daemon events" if env.get("CI") else log.read_text()[-2000:])
                         events = [json.loads(line) for line in links.read_text().splitlines()]
                         self.assertTrue(any(e["hit"] and e["changed"] == 1 for e in events))
+                        # The compiler and linker must both stop reusing the old
+                        # daemon. Restoring the sources permits reuse again.
+                        # Cargo may replay diagnostics of the unchanged dependency.
+                        def transfers_after(result):
+                            return log.read_text().split(f"consumer ok {result}")[-1].count("rustle-leaves:")
+
+                        leaves = transfers_after(42)
+                        self.assertGreater(leaves, 0)
+                        module.write_text("# changed\n")
+                        source.write_text(good.replace("x ^ 3", "x ^ 4"))
+                        wait("consumer ok 45")
+                        self.assertEqual(transfers_after(40), leaves - 1)
+                        self.assertEqual(len(links.read_text().splitlines()), len(events))
+                        module.write_text("# initial\n")
+                        source.write_text(good.replace("x ^ 3", "x ^ 5"))
+                        wait("consumer ok 44")
+                        self.assertEqual(transfers_after(45), leaves)
+                        self.assertGreater(len(links.read_text().splitlines()), len(events))
                     runs = log.read_text().count("consumer ok ")
                     source.write_text('compile_error!("intentional bad edit");')
                     wait("intentional bad edit")

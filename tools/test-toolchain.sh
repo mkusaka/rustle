@@ -18,6 +18,21 @@ export RUSTUP_HOME="$tmp/home" RUSTLE_TRACE=1
 unset RUSTUP_TOOLCHAIN RUSTUP_TOOLCHAIN_SOURCE RUSTLE_MODE RUSTLE_RESIDENT
 mkdir -p "$RUSTUP_HOME" "$tmp/app/src" "$tmp/logs"
 cd "$tmp/app"
+# Stale compiler binaries in the product used to take priority over
+# the validated host, even for direct rustc calls in build scripts.
+mkdir "$tmp/stale"
+for item in cargo-rustle librustc_codegen_rustle.so sysroot; do
+    ln -s "$product/$item" "$tmp/stale/$item"
+done
+for tool in rustc rustdoc cargo rustup; do
+    ln -s "$host/bin/rustc" "$tmp/stale/$tool"
+    if (source "$repo/tools/activate-portable.sh" "$host" "$tmp/stale") 2>stale.log; then
+        echo "Accepted a conflicting $tool executable" >&2
+        exit 1
+    fi
+    grep -Fq "Unexpected $tool executable" stale.log
+    rm "$tmp/stale/$tool"
+done
 "$repo/tools/link-toolchain.sh" "$host" "$product"
 bundle=$(realpath -e "$RUSTUP_HOME/toolchains/rustle")
 if "$repo/tools/link-toolchain.sh" "$host" "$product" >/dev/null 2>&1; then

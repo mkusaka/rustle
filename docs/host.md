@@ -75,7 +75,24 @@ runs static and dynamic smoke tests, and selects the resulting sysroot
 for the whole compiler workspace, including build scripts and procedural
 macros. The new compiler then builds rustdoc. The loader check requires
 rustc, its backend and rustdoc to resolve the new libstd in the installed
-host. Cargo itself remains the prebuilt seed executable.
+host. By default the builder copies Cargo from the seed.
+
+To compile Cargo as well, set `RUSTLE_REBUILD_CARGO=1`. This option also
+works independently on the first host. The new compiler builds Cargo from
+the pinned Rust source archive using Cargo's own lockfile. The build needs
+a C and C++ toolchain, pkg-config and development headers for OpenSSL,
+libcurl and zlib. The builder checks the revision and version before
+replacing the staged executable. The input seed remains unchanged.
+
+```bash
+RUSTLE_HOST_SEED=target/host RUSTLE_REBUILD_HOST_STD=1 RUSTLE_REBUILD_CARGO=1 \
+    tools/bootstrap-host.sh target/host-next
+target/host-next/bin/cargo --version
+```
+
+The output includes `(Rustle Cranelift)`. The `ci/cargo` branch exercises
+the Cargo option with the first host. The first compiler still requires
+a bootstrap toolchain.
 
 The smoke test rejects a mismatched compiler and an invalid archive,
 checks the copied library layout, builds a proc macro and a small
@@ -147,8 +164,12 @@ registration, pass its name to `source tools/activate-ohm.sh`. Activation
 is local to that shell. It selects the matching portable product and sets
 `RUSTLE_TOOLCHAIN` to that registration. Ohm Cargo handles the workspace
 with Ohm defaults disabled. The staged compiler, backend and rustdoc handle
-compilation, build scripts, proc macros and doctests. Ohm's own rustc and
-its single-binary MIR bridge are separate from this path.
+compilation, build scripts, proc macros and doctests. On first activation
+the script adds a compiler-only directory to the Rustle bundle. In this
+shell, bare `rustc` and `rustdoc` commands also select the staged host,
+including commands started by a build script. The Cargo proxy still handles
+`cargo +ohm`. Use a fresh shell for rustup's compiler proxies. Ohm's own
+rustc and its single-binary MIR bridge are separate from this path.
 
 Run `tools/test-ohm-portable.sh HOST PRODUCT` from a rustup shell to exercise
 both example projects with an isolated rustup home. The script checks

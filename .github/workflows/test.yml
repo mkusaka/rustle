@@ -22,7 +22,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/pinact.tgz" https://github.com/suzuki-shunsuke/pinact/releases/download/v5.0.2/pinact_linux_amd64.tar.gz
+          curl -fsSL --connect-timeout 20 --speed-limit 1024 --speed-time 45 --max-time 300 --retry 3 --retry-max-time 450 -o "$RUNNER_TEMP/pinact.tgz" https://github.com/suzuki-shunsuke/pinact/releases/download/v5.0.2/pinact_linux_amd64.tar.gz
           echo "7f003d8f51e984c2264d2009d430e3e0e87ae404a0e2dc2a9a277b0f731bf5b7  $RUNNER_TEMP/pinact.tgz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/pinact.tgz" -C "$RUNNER_TEMP" pinact
           export PATH="$RUNNER_TEMP:$PATH"
@@ -43,7 +43,7 @@ jobs:
           cargo +nightly-2026-11-13 clippy --manifest-path crates/cli/Cargo.toml --locked --all-targets --features resident -- -D warnings
       - name: Run plugin tests with nextest
         run: |
-          curl -fsSL --retry 3 https://get.nexte.st/0.9.154/linux -o "$RUNNER_TEMP/nextest.tgz"
+          curl -fsSL --connect-timeout 20 --speed-limit 1024 --speed-time 45 --max-time 300 --retry 3 --retry-max-time 450 https://get.nexte.st/0.9.154/linux -o "$RUNNER_TEMP/nextest.tgz"
           echo "4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31  $RUNNER_TEMP/nextest.tgz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/nextest.tgz" -C "$RUNNER_TEMP" cargo-nextest
           export PATH="$RUNNER_TEMP:$PATH"
@@ -58,7 +58,7 @@ jobs:
           echo "RUSTLE_VERIFIED=$PWD/target/tools/verified" >> "$GITHUB_ENV"
           cd "$RUNNER_TEMP"
           version=ohm-1.100.0-18
-          curl -fsSL --retry 3 -o ohm.tgz "https://labs.astral.sh/ohm/releases/$version/$version-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL --connect-timeout 20 --speed-limit 1024 --speed-time 45 --max-time 300 --retry 3 --retry-max-time 450 -o ohm.tgz "https://labs.astral.sh/ohm/releases/$version/$version-x86_64-unknown-linux-gnu.tar.gz"
           echo "6309c570aa970ced9ab285fd41d84716cee404fc5056f23d0d933699d57acda7  ohm.tgz" | sha256sum --check
           tar -xzf ohm.tgz
           OHM_STAGED_INSTALL=1 sh rust-1.100.0-dev-x86_64-unknown-linux-gnu/install.sh --prefix="$RUNNER_TEMP/ohm" --disable-ldconfig > /dev/null
@@ -109,6 +109,8 @@ jobs:
               export RUSTLE_REBUILD_HOST_STD=1
             fi
             RUSTLE_HOST_SEED=target/seed tools/bootstrap-host.sh target/host
+          elif [[ "$GITHUB_REF" == refs/heads/ci/cargo ]]; then
+            RUSTLE_REBUILD_CARGO=1 tools/bootstrap-host.sh
           elif [[ "$GITHUB_REF" == refs/heads/ci/optimized ]]; then
             CARGO_PROFILE_DEV_OPT_LEVEL=2 tools/bootstrap-host.sh
           else

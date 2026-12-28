@@ -251,6 +251,7 @@ fn sync_policy() -> io::Result<&'static str> {
 fn identity_prefix(binary: &Path, is_direct: bool) -> io::Result<Sha256> {
     let stat = binary.metadata()?;
     let mut sha = Sha256::new();
+    sha.update(b"rustle-driver-v2\0");
     sha.update(binary.as_os_str().as_encoded_bytes());
     sha.update([0]);
     sha.update(format!(
@@ -268,15 +269,18 @@ fn identity_prefix(binary: &Path, is_direct: bool) -> io::Result<Sha256> {
 
 const WATCH_ID: &str = "RUSTLE_WATCH_DRIVER_ID";
 
-fn sources(driver: &Path) -> io::Result<Vec<PathBuf>> {
-    let root = driver
+fn driver_root(driver: &Path) -> io::Result<&Path> {
+    driver
         .parent()
         .and_then(Path::parent)
-        .ok_or_else(|| io::Error::other("invalid RUSTLE_DRIVER"))?;
-    let mut files = fs::read_dir(root.join("rustle"))?
+        .ok_or_else(|| io::Error::other("invalid RUSTLE_DRIVER"))
+}
+
+fn sources(driver: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = fs::read_dir(driver_root(driver)?.join("rustle"))?
         .map(|item| item.map(|e| e.path()))
         .collect::<io::Result<Vec<_>>>()?;
-    files.retain(|file| file.extension().is_some_and(|ext| ext == "py"));
+    files.retain(|file| file.as_os_str().as_encoded_bytes().ends_with(b".py"));
     files.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
     files.insert(0, driver.to_owned());
     Ok(files)
@@ -305,8 +309,21 @@ fn source_key(prefix: &Sha256, files: &[PathBuf]) -> io::Result<String> {
 }
 
 fn source_digest(mut prefix: Sha256, files: &[PathBuf]) -> io::Result<String> {
+    // Include module names and frame both fields so a rename or moving
+    // bytes between adjacent files cannot preserve the old daemon identity.
+    let root = driver_root(
+        files
+            .first()
+            .ok_or_else(|| io::Error::other("missing driver"))?,
+    )?;
     for file in files {
-        prefix.update(fs::read(file)?);
+        let relative = file.strip_prefix(root).map_err(io::Error::other)?;
+        let name = relative.as_os_str().as_encoded_bytes();
+        let contents = fs::read(file)?;
+        prefix.update((name.len() as u64).to_le_bytes());
+        prefix.update(name);
+        prefix.update((contents.len() as u64).to_le_bytes());
+        prefix.update(contents);
     }
     Ok(format!("{:x}", prefix.finalize()))
 }
@@ -479,18 +496,31 @@ mod tests {
         let prefix = identity_prefix(&binary, true)?;
         let live = || source_key(&prefix, &sources(&driver)?);
         assert_eq!(key, live()?);
-        let mut expected = prefix.clone();
-        expected.update(b"driveralphabeta");
-        assert_eq!(digest, format!("{:x}", expected.finalize()));
+        let current = || source_digest(prefix.clone(), &sources(&driver)?);
+        assert_eq!(digest, current()?);
         fs::write(modules.join("extra.py"), "new")?;
         assert_ne!(key, live()?);
         fs::remove_file(modules.join("extra.py"))?;
         assert_eq!(key, live()?);
+        fs::rename(modules.join("b.py"), modules.join("c.py"))?;
+        assert_ne!(digest, current()?);
+        fs::rename(modules.join("c.py"), modules.join("b.py"))?;
+        assert_eq!(digest, current()?);
+        fs::write(modules.join("a.py"), "alphab")?;
+        fs::write(modules.join("b.py"), "eta")?;
+        assert_ne!(digest, current()?);
+        fs::write(modules.join("a.py"), "alpha")?;
+        fs::write(modules.join("b.py"), "beta")?;
+        fs::write(modules.join(".py"), "")?;
+        assert_ne!(digest, current()?);
+        fs::remove_file(modules.join(".py"))?;
+        assert_eq!(digest, current()?);
+        let before_replace = live()?;
         fs::write(modules.join("temp"), "same")?;
         fs::rename(modules.join("temp"), modules.join("b.py"))?;
-        assert_ne!(key, live()?);
+        assert_ne!(before_replace, live()?);
         assert_ne!(
-            key,
+            live()?,
             source_key(&identity_prefix(&binary, false)?, &sources(&driver)?)?
         );
         cmd.env("RUSTLE_MODE", "oneshot");

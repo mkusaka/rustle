@@ -15,6 +15,7 @@ fn rustle_native_features() -> Vec<&'static str> {
     collect!(
         "adx",
         "aes",
+        "apxf",
         "bmi1",
         "bmi2",
         "cmpxchg16b",
@@ -24,6 +25,7 @@ fn rustle_native_features() -> Vec<&'static str> {
         "kl",
         "lzcnt",
         "movbe",
+        "movrs",
         "pclmulqdq",
         "popcnt",
         "rdrand",
@@ -44,6 +46,20 @@ fn rustle_native_features() -> Vec<&'static str> {
         "xsaveopt",
         "xsaves",
     );
+    // std checks XCR0 for tile state. Applications still need to request
+    // per-process tile data permission on Linux before using AMX.
+    if detected!("amx-tile") {
+        collect!(
+            "amx-avx512",
+            "amx-bf16",
+            "amx-complex",
+            "amx-fp16",
+            "amx-fp8",
+            "amx-int8",
+            "amx-movrs",
+            "amx-tile",
+        );
+    }
     // The pinned std detector checks some extensions (e.g. F16C, VAES)
     // from CPUID alone. Require OS support for their register state too.
     if detected!("avx") {
@@ -62,9 +78,12 @@ fn rustle_native_features() -> Vec<&'static str> {
             "sm4",
             "vaes",
             "vpclmulqdq",
+            "xop",
         );
         if detected!("avx512f") {
             collect!(
+                "avx10.1",
+                "avx10.2",
                 "avx512bf16",
                 "avx512bitalg",
                 "avx512bw",

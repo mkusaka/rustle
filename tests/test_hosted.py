@@ -91,6 +91,21 @@ class Hosted(unittest.TestCase):
         self.assertIn("hosted compatibility uses LLVM", self.invoke(*args).stderr)
         self.assertEqual(self.invoke("run", "--release", "--example", "demo").stdout, "demo\n")
 
+    def test_config_overrides_reach_cargo_metadata(self):
+        (self.root / ".cargo").mkdir()
+        (self.root / ".cargo/config.toml").write_text(
+            '[build]\ntarget-dir="configured"\nrustflags=["--cfg","discovered"]\n')
+        (self.root / "extra.toml").write_text(
+            '[build]\ntarget-dir="overlay"\nrustflags=["--cfg","extra"]\n')
+        (self.root / "src/main.rs").write_text(
+            '#[cfg(not(all(discovered, extra)))] compile_error!("missing rustflags");\n'
+            'fn main(){println!("{}",std::env::args().nth(1).unwrap());}')
+        result = self.invoke("r", "--config=extra.toml", "--config", 'build.target-dir="chosen dir"',
+                             "--", "--config=app-argument", RUSTLE_ENGINE="hosted")
+        self.assertEqual(result.stdout.strip(), "--config=app-argument")
+        self.assertTrue((self.root / "chosen dir/rustle").is_dir())
+        self.assertFalse((self.root / "configured/rustle").exists())
+
     def test_libtest(self):
         self.invoke("test", "--no-run")
         result = self.invoke("test")
