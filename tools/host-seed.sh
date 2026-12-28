@@ -1,4 +1,14 @@
-# Sourced by bootstrap-host.sh and the isolated seed smoke test.
+#!/usr/bin/env bash
+# Sourced for host setup, executed as Cargo's outer compiler wrapper.
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    set -euo pipefail
+    # Cargo prepends dependency directories for each invocation. When
+    # linking rustc-main or cg_clif these include the *new* driver, which
+    # shares the seed driver's unversioned librustc_driver.so soname.
+    export LD_LIBRARY_PATH="${RUSTLE_SEED_LIB:?}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    exec "$(dirname "$0")/clif-rustc" "$@"
+fi
+
 rustle_use_host_seed() {
     local seed=$1 expected=$2 triple=x86_64-unknown-linux-gnu
     local lib=$seed/lib/rustlib/$triple file deps version
@@ -24,7 +34,8 @@ rustle_use_host_seed() {
         return 1
     fi
     export PATH="$seed/bin:$PATH" RUSTC="$seed/bin/rustc"
-    export RUSTC_WRAPPER="$tools/clif-rustc" RUSTLE_BUILD_CLIF="${plugins[0]}"
+    export RUSTLE_SEED_LIB="$seed/lib"
+    export RUSTC_WRAPPER="$tools/host-seed.sh" RUSTLE_BUILD_CLIF="${plugins[0]}"
 }
 
 # This host layout only supplies rlibs for std. Leave behind private

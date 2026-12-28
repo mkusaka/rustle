@@ -16,7 +16,7 @@ with tempfile.TemporaryDirectory() as tmp:
     for flag in (
         "-Cprofile-generate", "-Cprofile-use=probe.rs", "-Cprofile-sample-use=probe.rs",
         "-Clinker-plugin-lto", "-Cpasses=unavailable", "-Zsanitizer=address",
-        "-Zinstrument-xray=always", "-Zcf-protection=full", "-Zpatchable-function-entry=4,2",
+        "-Zinstrument-xray=always", "-Zcf-protection=full",
         "-Zthinlto", "-Zdylib-lto",
         "-Zllvm-plugins=unavailable", "-Zllvm-time-trace", "-Zprint-llvm-passes",
         "-Ztime-llvm-passes", "-Zverify-llvm-ir",

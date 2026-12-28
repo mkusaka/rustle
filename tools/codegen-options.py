@@ -12,7 +12,18 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
         // to true even when the user supplied no bitcode options.
         let cg = &sess.opts.cg;
         let z = &sess.opts.unstable_opts;
+        use rustc_session::config::{OutputType, Passes};
         for (requested, flag) in [
+            (sess.opts.output_types.contains_key(&OutputType::LlvmAssembly), "--emit=llvm-ir"),
+            (sess.opts.output_types.contains_key(&OutputType::Bitcode), "--emit=llvm-bc"),
+            (sess.opts.output_types.contains_key(&OutputType::ThinLinkBitcode), "--emit=thin-link-bitcode"),
+            (!matches!(&cg.remark, Passes::Some(list) if list.is_empty()), "-Cremark"),
+            (z.lint_llvm_ir, "-Zlint-llvm-ir"),
+            (z.function_return != rustc_session::config::FunctionReturn::Keep, "-Zfunction-return"),
+            (z.indirect_branch_cs_prefix, "-Zindirect-branch-cs-prefix"),
+            (z.retpoline_external_thunk, "-Zretpoline-external-thunk"),
+            (z.retpoline, "-Zretpoline"),
+            (!z.llvm_target_feature.is_empty(), "-Zllvm-target-feature"),
             (cg.profile_generate.enabled(), "-Cprofile-generate"),
             (cg.profile_use.is_some(), "-Cprofile-use"),
             (cg.profile_sample_use.is_some(), "-Cprofile-sample-use"),
@@ -21,7 +32,6 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
             (!sess.sanitizers().is_empty(), "-Zsanitizer"),
             (z.instrument_xray.as_ref().is_some_and(|x| !x.never), "-Zinstrument-xray"),
             (z.cf_protection != rustc_session::config::CFProtection::None, "-Zcf-protection"),
-            (z.patchable_function_entry != Default::default(), "-Zpatchable-function-entry"),
             (z.thinlto == Some(true), "-Zthinlto"),
             (z.dylib_lto, "-Zdylib-lto"),
             (z.split_lto_unit == Some(true), "-Zsplit-lto-unit"),

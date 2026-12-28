@@ -195,6 +195,11 @@ The Cargo wrapper checks the backend version before enabling each option.
 - `-Zinstrument-mcount=yes` inserts gprof calls in MIR functions. The
   `instrument_fn` opt-out is honored. Naked functions and assembly have
   no MIR entry hook. Fentry modes remain unsupported.
+- `-Zpatchable-function-entry=N,M` reserves N bytes of NOPs with M
+  before the entry symbol for supported MIR functions. The ELF records
+  follow the function through linker garbage collection. Per-function
+  attributes can override this layout. Assembly and generated shims do
+  not receive MIR entry padding.
 - `-Zemit-stack-sizes` emits ELF stack records with link-order associations.
   The records describe fixed machine frames, including the saved frame
   pointer. The linker can discard unused functions with their records.
@@ -205,9 +210,10 @@ The Cargo wrapper checks the backend version before enabling each option.
   protection claim requires rebuilding the dependencies and sysroot too.
 
 The backend checks unsupported instrumentation even for direct compiler
-invocations. Cargo also rejects an explicit request for LLVM bitcode.
-The backend cannot distinguish that flag from rustc's implicit default
-once argument parsing is complete.
+invocations. Cargo and freshly bootstrapped Rustle hosts also reject an explicit
+request for embedded LLVM bitcode. With a stock rustc and a standalone
+Cranelift plugin, the backend cannot distinguish this option from its
+implicit default after argument parsing.
 
 Build the debug plugin for tests and install cargo-nextest (CI uses 0.9.154). Keep the release CLI and bootstrapped tools from above.
 

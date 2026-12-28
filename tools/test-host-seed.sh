@@ -42,7 +42,19 @@ if compgen -G "$lib/*.a" || compgen -G "$lib/librustc_driver*"; then
     exit 1
 fi
 echo 'fn main() { assert!(std::panic::catch_unwind(||panic!()).is_err()); }' >check.rs
-"$RUSTC_WRAPPER" "$RUSTC" --sysroot="$work/copy" check.rs -o check
+# Mirror Cargo prepending a dependency directory before the compiler's
+# own driver, then check what reaches the workspace wrapper.
+cat >check-loader <<'SH'
+#!/usr/bin/env bash
+set -eu
+[[ ${LD_LIBRARY_PATH%%:*} == "$SEED/lib" ]]
+[[ :$LD_LIBRARY_PATH: == *":$PWD/dependency:"* ]]
+exec "$@"
+SH
+chmod +x check-loader
+mkdir dependency
+SEED="$seed" LD_LIBRARY_PATH="$work/dependency:$LD_LIBRARY_PATH" \
+    "$RUSTC_WRAPPER" "$work/check-loader" "$RUSTC" --sysroot="$work/copy" check.rs -o check
 ./check 2>caught.log
 
 # Check the private driver ABI and Cargo's host proc-macro path together.

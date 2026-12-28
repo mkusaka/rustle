@@ -54,7 +54,11 @@ The seed path uses the same checksum-verified source archive for the
 compiler and rustdoc. Set `RUSTLE_HOST_ARCHIVE` to a local copy to avoid
 downloading it. Cargo still needs the packages in both lockfiles. The
 seed's Cargo and Cranelift build the new driver and backend with GNU
-binutils. The new compiler builds rustdoc against its own private metadata.
+binutils. During compilation a wrapper keeps the seed driver first on
+the dynamic loader's search path. Both drivers have the filename
+`librustc_driver.so`, and Cargo adds the new driver's directory to the
+search path before launching rustc. The new compiler builds rustdoc
+against its own private metadata.
 The builder checks the seed's host triple, compiler commit and runtime
 dependencies. It copies the seed's host standard library and leaves out
 sanitizer runtime archives. The portable builder compiles target libraries
@@ -64,6 +68,11 @@ The smoke test rejects a mismatched compiler and an invalid archive,
 checks the copied library layout, builds a proc macro and a small
 `rustc_private` driver, and runs a doctest through that driver. It does
 not build a complete second compiler.
+
+To exercise the full rebuild in GitHub Actions, manually run the
+`Test` workflow with `reseed` enabled. Its `portable` job first builds
+`target/seed` with the nightly, then builds `target/host` using that seed
+and runs the portable checks against the second host.
 
 ## Select Rustle with rustup
 

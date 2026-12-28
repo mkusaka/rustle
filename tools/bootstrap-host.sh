@@ -111,6 +111,7 @@ manifest = root/"Cargo.toml"
 manifest.write_text(manifest.read_text().replace("[dependencies]", "[dependencies]\n" + paths, 1))
 PY
 python3 "$tools/host-asm.py" compiler-src/compiler
+python3 "$tools/host-bitcode.py" compiler-src/compiler
 python3 "$tools/stage-clif.py" compiler-src/compiler/rustc_codegen_cranelift
 cp "$tools/host.lock" compiler-src/Cargo.lock
 jobs=${JOBS:-3}
@@ -205,6 +206,13 @@ RS
 probe_compiler=("$root/bin/rustc" --edition=2024 -Clinker=gcc -Clinker-features=-lld -Clink-arg=-fuse-ld=bfd)
 "${probe_compiler[@]}" -Cpanic=unwind probe.rs -o probe
 ./probe
+printf '%s\n' '-C' 'embed_bitcode=yes' >bitcode.args
+if "${probe_compiler[@]}" @bitcode.args --emit=obj probe.rs -o unexpected.o 2>bitcode.log; then
+    echo "Accepted an explicit request for embedded LLVM bitcode" >&2
+    exit 1
+fi
+grep -Fq -- "-Cembed-bitcode=yes is not supported" bitcode.log
+"${probe_compiler[@]}" @bitcode.args -Cembed-bitcode=no --emit=obj probe.rs -o plain.o
 "${probe_compiler[@]}" "$tools/test-mulhi.rs" -o mulhi
 ./mulhi
 if "${probe_compiler[@]}" -Zcodegen-backend=llvm probe.rs -o unexpected 2>/dev/null; then
