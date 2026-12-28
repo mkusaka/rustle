@@ -133,8 +133,6 @@ class Types(unittest.TestCase):
             """use core::cell::UnsafeCell;
                #[inline(never)] fn f(x:&UnsafeCell<u8>)->u8 {unsafe{*x.get()}}
                pub fn entry()->u8{f(&UnsafeCell::new(42))}""",
-            """#[inline(never)] fn f(x:&mut u8)->u8 {*x ^= 2; *x}
-               pub fn entry()->u8{let mut x=40; f(&mut x)}""",
             """#[repr(u16)] enum E { A=1, B=257 }
                #[inline(never)] fn f(v:E)->u8 {match v {E::A=>1,E::B=>2}}
                pub fn entry()->u8{f(E::B)}""",

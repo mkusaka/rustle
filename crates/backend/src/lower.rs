@@ -2,6 +2,7 @@
 //! Reject unsupported MIR at its original source span rather than guessing.
 mod aggregate;
 mod boxed;
+mod mutable;
 use aggregate::Slot;
 use rustc_data_structures::fingerprint::Fingerprint;
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
@@ -61,6 +62,8 @@ pub fn program(tcx: TyCtxt<'_>) -> Program {
         entry,
         todo: vec![Instance::mono(tcx, entry)],
         calls: vec![],
+        inline_stack: vec![],
+        inline_count: 0,
     };
     let mut functions = BTreeMap::new();
     let extended = std::env::var_os("RUSTLE_EXTENDED").is_some_and(|v| v == "1");
@@ -73,34 +76,9 @@ pub fn program(tcx: TyCtxt<'_>) -> Program {
         if functions.contains_key(&name) {
             continue;
         }
-        if !tcx.is_mir_available(id) {
-            tcx.dcx().span_fatal(
-                tcx.def_span(id),
-                format!(
-                    "Rustle requires MIR (build dependencies with -Zalways-encode-mir): {}",
-                    tcx.def_path_str(id)
-                ),
-            );
-        }
-        let original = tcx.optimized_mir(id);
-        // Only materialize a copy for a generic body. In particular, resolve
-        // projection types and nested calls using the concrete arguments.
-        let specialized;
-        let body = if instance.args.is_empty() {
-            original
-        } else {
-            specialized = instance
-                .try_instantiate_mir_and_normalize_erasing_regions(
-                    tcx,
-                    ty::TypingEnv::fully_monomorphized(),
-                    ty::EarlyBinder::bind(tcx, original.clone()),
-                )
-                .unwrap_or_else(|_| {
-                    tcx.dcx()
-                        .span_fatal(original.span, "Rustle failed to normalize generic MIR")
-                });
-            &specialized
-        };
+        let concrete = graph.concrete_mir(instance);
+        let body = concrete.as_ref();
+        graph.inline_count = 0;
         if id == entry && (body.arg_count != 0 || body.return_ty() != tcx.types.u8) {
             tcx.dcx()
                 .span_fatal(body.span, "Rustle requires fn entry() -> u8");
@@ -114,6 +92,7 @@ pub fn program(tcx: TyCtxt<'_>) -> Program {
             extended,
             extra: Vec::new(),
             arity: body.arg_count,
+            selected_index: None,
             aggregate_nodes: 0,
             span: body.span,
         };
@@ -145,9 +124,43 @@ struct Graph<'tcx> {
     entry: DefId,
     todo: Vec<Instance<'tcx>>,
     calls: Vec<(String, Vec<&'static str>, Span)>,
+    inline_stack: Vec<DefId>,
+    inline_count: usize,
 }
 
 impl<'tcx> Graph<'tcx> {
+    fn concrete_mir(&self, instance: Instance<'tcx>) -> std::borrow::Cow<'tcx, Body<'tcx>> {
+        let tcx = self.tcx;
+        let id = instance.def_id();
+        if !tcx.is_mir_available(id) {
+            tcx.dcx().span_fatal(
+                tcx.def_span(id),
+                format!(
+                    "Rustle requires MIR (build dependencies with -Zalways-encode-mir): {}",
+                    tcx.def_path_str(id)
+                ),
+            );
+        }
+        let original = tcx.optimized_mir(id);
+        // Only materialize a copy for a generic body. In particular, resolve
+        // projection types and nested calls using the concrete arguments.
+        if instance.args.is_empty() {
+            std::borrow::Cow::Borrowed(original)
+        } else {
+            let specialized = instance
+                .try_instantiate_mir_and_normalize_erasing_regions(
+                    tcx,
+                    ty::TypingEnv::fully_monomorphized(),
+                    ty::EarlyBinder::bind(tcx, original.clone()),
+                )
+                .unwrap_or_else(|_| {
+                    tcx.dcx()
+                        .span_fatal(original.span, "Rustle failed to normalize generic MIR")
+                });
+            std::borrow::Cow::Owned(specialized)
+        }
+    }
+
     fn name(&self, instance: Instance<'tcx>) -> String {
         if self.entry == instance.def_id() {
             "entry".to_owned()
@@ -171,6 +184,7 @@ struct Function<'a, 'tcx> {
     extended: bool,
     extra: Vec<String>,
     arity: usize,
+    selected_index: Option<(rustc_middle::mir::Local, usize)>,
     aggregate_nodes: usize,
     span: Span,
 }
@@ -283,13 +297,25 @@ impl<'tcx> Function<'_, 'tcx> {
         }
         let body = self.body;
         if self.extended {
-            self.layout();
+            self.layout(false);
+            self.resolve_aliases();
         } else {
             for decl in &body.local_decls {
                 self.span = decl.source_info.span;
                 self.types.push(self.ty(decl.ty));
             }
         }
+        let blocks = self.blocks();
+        format!(
+            r#"{{"args":{},"locals":{:?},"blocks":[{}]}}"#,
+            self.arity,
+            self.types,
+            blocks.join(",")
+        )
+    }
+
+    fn blocks(&mut self) -> Vec<String> {
+        let body = self.body;
         let mut blocks = Vec::new();
         for data in body.basic_blocks.iter() {
             let mut block = vec![];
@@ -298,7 +324,10 @@ impl<'tcx> Function<'_, 'tcx> {
                 self.span = statement.source_info.span;
                 match &statement.kind {
                     StatementKind::Assign(pair) if self.extended => {
-                        if let Some(join) = self.indexed_read(&pair.0, &pair.1, &mut block) {
+                        if self.is_alias_assignment(&pair.0) {
+                            continue;
+                        }
+                        if let Some(join) = self.indexed_assignment(&pair.0, &pair.1, &mut block) {
                             let code = format!("[{}]", block.join(","));
                             if let Some(idx) = continuation.replace(join) {
                                 self.extra[idx] = code;
@@ -400,25 +429,41 @@ impl<'tcx> Function<'_, 'tcx> {
                         }
                         _ => self.unsupported(format!("call to {}", tcx.def_path_str(id))),
                     };
-                    self.graph.todo.push(callee);
-                    let args = if self.extended {
-                        args.iter()
-                            .flat_map(|a| self.fields(&a.node, &mut block))
-                            .collect()
+                    if self.extended
+                        && args
+                            .iter()
+                            .any(|a| a.node.ty(&body.local_decls, tcx).is_mutable_ptr())
+                    {
+                        let operands: Vec<_> = args.iter().map(|a| &a.node).collect();
+                        self.inline_mutation(
+                            callee,
+                            &operands,
+                            destination,
+                            next.as_usize(),
+                            &mut block,
+                        )
                     } else {
-                        args.iter()
-                            .map(|a| self.operand(&a.node, &mut block))
-                            .collect::<Vec<_>>()
-                    };
-                    let dst = self.place(destination);
-                    let name = self.graph.name(callee);
-                    let signature = std::iter::once(dst)
-                        .chain(args.iter().copied())
-                        .map(|i| self.types[i])
-                        .collect();
-                    let code = format!(r#"["call",{dst},"{name}",{args:?},{}]"#, next.as_usize());
-                    self.graph.calls.push((name, signature, self.span));
-                    code
+                        self.graph.todo.push(callee);
+                        let args = if self.extended {
+                            args.iter()
+                                .flat_map(|a| self.fields(&a.node, &mut block))
+                                .collect()
+                        } else {
+                            args.iter()
+                                .map(|a| self.operand(&a.node, &mut block))
+                                .collect::<Vec<_>>()
+                        };
+                        let dst = self.place(destination);
+                        let name = self.graph.name(callee);
+                        let signature = std::iter::once(dst)
+                            .chain(args.iter().copied())
+                            .map(|i| self.types[i])
+                            .collect();
+                        let code =
+                            format!(r#"["call",{dst},"{name}",{args:?},{}]"#, next.as_usize());
+                        self.graph.calls.push((name, signature, self.span));
+                        code
+                    }
                 }
                 other => self.unsupported(format!("terminator {other:?}")),
             };
@@ -431,11 +476,6 @@ impl<'tcx> Function<'_, 'tcx> {
             }
         }
         blocks.append(&mut self.extra);
-        format!(
-            r#"{{"args":{},"locals":{:?},"blocks":[{}]}}"#,
-            self.arity,
-            self.types,
-            blocks.join(",")
-        )
+        blocks
     }
 }

@@ -14,9 +14,10 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 BRIDGE = str(ROOT / "bin/rustle-ohm-mir")
 TARGET = "x86_64-unknown-linux-gnu"
+NIGHTLY = "nightly-2026-11-13"
 MARKER = b"RUSTLE_RUSTC_V1\0"
 USAGE = """cargo [+toolchain] rustle build|run [Cargo arguments]
-cargo [+toolchain] rustle test [--test NAME] [--no-run] (harness=false only)
+cargo [+toolchain] rustle test [Cargo arguments] [-- libtest arguments]
 cargo [+toolchain] rustle watch [--run] [Cargo arguments]
 cargo [+toolchain] rustle doctor
 cargo [+toolchain] rustle daemon start|status|stop
@@ -25,6 +26,8 @@ Set RUSTLE_BACKEND to the dylib built with the selected rustc.
 Set RUSTLE_TOOLCHAIN to explicitly select a different rustup rustc for this Cargo.
 Set RUSTLE_OHM_MIR=1 for the experimental single-bin Ohm MIR text bridge.
 Set RUSTLE_MODE=daemon to keep incremental compiler state and RUSTLE_TRACE=1 for counters.
+The default engine uses LLVM compatibility for ordinary projects and libtest.
+Set RUSTLE_ENGINE=hosted to force compatibility or direct to require Rattle.
 Set RUSTLE_ENGINE=baseline or verified with RUSTLE_VERIFIED for reference builds.
 Use --release for oneshot O3 builds with the MIR adapter.
 Set RUSTLE_EXTENDED=1 for experimental optimized MIR with the native plugin.
@@ -47,6 +50,24 @@ def option(args, name):
     return None
 
 
+def bare_root(flags):
+    source = next((s for s in flags if s.endswith(".rs") and not s.startswith("-")), None)
+    if source is not None:
+        try:
+            with open(source, encoding="utf-8-sig") as stream:
+                for line in stream:
+                    line = line.strip()
+                    if not line or line.startswith("//"):
+                        continue
+                    if not line.startswith("#!"):
+                        break
+                    if "".join(line.split("//", 1)[0].split()).startswith("#![no_main]"):
+                        return True
+        except (OSError, UnicodeError):
+            pass
+    return False
+
+
 def wrapper(args):
     """Cargo passes the compiler as argv[1]. Preserve host and probe invocations."""
     rustc, *flags = args
@@ -58,21 +79,33 @@ def wrapper(args):
             raise Error(f"unsupported target {target}")
         if any("codegen-backend" in f for f in flags):
             raise Error("conflicting backend specified in rustflags")
-        if any(f.startswith("panic=") and f != "panic=abort" for f in flags):
-            raise Error("Rustle requires panic=abort")
-        if "--test" in flags:
-            raise Error("libtest is unsupported; select a harness=false test with --test NAME")
+        kind = option(flags, "--crate-type")
+        mode = os.environ.get("RUSTLE_HOSTED")
+        hosted = mode == "1" or (mode == "auto" and (
+            "--test" in flags or kind not in (None, "bin") or not bare_root(flags)))
+        if hosted:
+            os.environ.update(RUSTLE_HOSTED="1", RUSTLE_ENGINE="rattle")
+        else:
+            os.environ.pop("RUSTLE_HOSTED", None)
+            if any(f.removeprefix("-C").startswith("panic=") and not f.endswith("=abort")
+                   for f in flags):
+                raise Error("Rustle requires panic=abort")
+            if "--test" in flags:
+                raise Error("libtest is unsupported for strict engines; use the default engine or a harness=false target")
         if os.environ.get("RUSTLE_OHM_MIR") == "1":
             if option(flags, "--crate-type") != "bin" and not (
                     option(flags, "--crate-type") is None and ("--cfg", "test") in zip(flags, flags[1:])):
                 raise Error("Ohm MIR text mode supports only a single target binary")
             os.execv(BRIDGE, [BRIDGE, rustc, *flags, "-Cpanic=abort"])
-        if os.environ.get("RUSTLE_EXTENDED") == "1":
+        if not hosted and os.environ.get("RUSTLE_EXTENDED") == "1":
             flags.append("-Zmir-opt-level=4")
         if option(flags, "--crate-type") in ("lib", "rlib"):
             os.environ.pop("RUSTLE_MIR_OUT", None)
-        flags += ["-Zcodegen-backend=" + os.environ["RUSTLE_BACKEND"],
-                  "-Zalways-encode-mir", "-Cpanic=abort"]
+        flags.append("-Zcodegen-backend=" + os.environ["RUSTLE_BACKEND"])
+        if not hosted or kind in ("lib", "rlib"):
+            flags.append("-Zalways-encode-mir")
+        if not hosted:
+            flags.append("-Cpanic=abort")
     os.execvp(rustc, [rustc, *flags])
 
 
@@ -161,7 +194,7 @@ def configure(env, doctor=False):
         env["RUSTLE_MIR_OUT"] = str(Path(dump).absolute())
     for name in ("RUSTLE_TOOLCHAIN", "RUSTLE_ENGINE", "RUSTLE_MODE", "RUSTLE_RATTLE",
                  "RUSTLE_SOCKET", "RUSTLE_SYNC", "RUSTLE_MIR_OUT",
-                 "RUSTLE_EXTENDED", "RUSTLE_SHARE_GENERICS"):
+                 "RUSTLE_EXTENDED", "RUSTLE_SHARE_GENERICS", "RUSTLE_HOSTED"):
         key.update(name.encode() + b"=" + env.get(name, "").encode() + b"\0")
     engine = env.get("RUSTLE_ENGINE", "rattle")
     if engine == "o3" and (bridge or not env.get("RUSTLE_BUILTIN_DRIVER")):
@@ -175,6 +208,16 @@ def configure(env, doctor=False):
         "direct": ("RUSTLE_MIR_ADAPTER", "rustle-mir-adapter"),
         "o3": ("RUSTLE_MIR_ADAPTER", "rustle-mir-adapter"),
     }.get(engine, ("RUSTLE_VERIFIED", "verified"))
+    if env.get("RUSTLE_HOSTED") in ("1", "auto"):
+        for var, name in (("RUSTLE_RATTLE", "rattle"), ("RUSTLE_MIR_ADAPTER", "rustle-mir-adapter")):
+            if binary := shutil.which(env.get(var, name)):
+                env[var] = str(Path(binary).resolve())
+                key.update(file_identity(Path(binary).resolve()))
+            else:
+                env.pop(var, None)
+                if var == "RUSTLE_MIR_ADAPTER":
+                    print("rustle: no direct adapter installed, hosted code uses LLVM only", file=sys.stderr)
+        return key.hexdigest()[:20]
     path = shutil.which(env.get(variable, default))
     if not path:
         raise Error(f"set {variable} to the {default} executable")
@@ -217,26 +260,60 @@ pub fn entry() -> u8 { 42 }
         print("ELF execution: ok (42)")
 
 
+def bare_project(metadata, flags):
+    if {"--lib", "--examples", "--all-targets"} & set(flags):
+        return False
+    package = (option(flags, "-p") or option(flags, "--package") or
+               next((a[2:] for a in flags if a.startswith("-p") and len(a) > 2), None))
+    example = option(flags, "--example")
+    kind = "example" if example else "bin"
+    selected = example or option(flags, "--bin")
+    found = False
+    for p in metadata.get("packages", []):
+        if package:
+            if p["name"] != package:
+                continue
+        elif not {"--workspace", "--all"} & set(flags) and p["id"] not in metadata["workspace_default_members"]:
+            continue
+        for target in p["targets"]:
+            if target["kind"][0] != kind or (selected and selected != target["name"]):
+                continue
+            if not bare_root([target["src_path"]]):
+                return False
+            found = True
+    return found
+
+
 def plan(command, args, env):
     split = args.index("--") if "--" in args else len(args)
     flags, tail = args[:split], args[split:]
     if any(env.get(k) for k in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
                                 "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")):
         raise Error("remove conflicting rustc wrapper before launching Rustle")
+    requested = env.get("RUSTLE_ENGINE", "")
+    bridge = env.get("RUSTLE_OHM_MIR") == "1"
+    if bridge and requested == "hosted":
+        raise Error("hosted builds require a native rustc plugin")
+    hosted = not bridge and requested in ("", "auto", "hosted") and not env.get("RUSTLE_DRIVER")
+    env["RUSTLE_HOSTED"] = ("1" if requested == "hosted" else "auto") if hosted else "0"
+    if requested in ("", "auto", "hosted"):
+        env["RUSTLE_ENGINE"] = "rattle"
     profile = option(flags, "--profile")
     if profile not in (None, "dev", "release"):
         raise Error("expected --profile dev or release")
     short_release = any(flag.startswith("-") and flag[1:].lstrip("qv").startswith("r") for flag in flags)
-    if "--release" in flags or short_release or profile == "release":
+    release = "--release" in flags or short_release or profile == "release"
+    if release and (env.get("RUSTLE_MODE") == "daemon" or command == "watch"):
+        raise Error("release only supports oneshot builds")
+    if not hosted and release:
         if env.get("RUSTLE_ENGINE", "rattle") not in ("rattle", "direct", "o3"):
             raise Error("--release requires the O3 adapter")
-        if env.get("RUSTLE_MODE") == "daemon" or command == "watch":
-            raise Error("O3 only supports oneshot builds")
         env["RUSTLE_ENGINE"] = "o3"
-    if {"--bench", "--benches", "--all-targets", "--doc"} & set(flags) or (
-            command != "test" and ("--tests" in flags or option(flags, "--test") is not None)):
+    if not (hosted and command == "test") and (
+            {"--bench", "--benches", "--all-targets", "--doc"} & set(flags) or
+            (command != "test" and ("--tests" in flags or option(flags, "--test") is not None))):
         raise Error("use cargo rustle test for harness=false test targets")
-    if command == "test":
+    if command == "test" and not hosted:
         if "--tests" not in flags and option(flags, "--test") is None:
             flags.append("--tests")
         flags.append("-Zpanic-abort-tests")
@@ -248,6 +325,11 @@ def plan(command, args, env):
         env["RUSTLE_MODE"] = "daemon"
         command = "run" if "--run" in flags else "build"
         flags = [flag for flag in flags if flag != "--run"]
+    auto_pin = (hosted and env.get("CARGO") and not env.get("RUSTLE_TOOLCHAIN")
+                and not env.get("RUSTC") and env.get("RUSTUP_TOOLCHAIN_SOURCE") == "default"
+                and env.get("RUSTUP_TOOLCHAIN") not in (NIGHTLY, f"{NIGHTLY}-{TARGET}"))
+    if auto_pin:
+        env["RUSTLE_TOOLCHAIN"] = NIGHTLY
     key = configure(env)
     cargo = env.get("CARGO") or "cargo"
     if env.get("RUSTLE_OHM_HYBRID") == "1" or env.get("RUSTLE_OHM_MIR") == "1":
@@ -256,6 +338,12 @@ def plan(command, args, env):
     manifest = option(flags, "--manifest-path")
     metadata = json.loads(output(cargo, "metadata", "--format-version=1", "--no-deps",
                                  *(["--manifest-path", manifest] if manifest else []), env=env))
+    if env["RUSTLE_HOSTED"] == "auto" and command != "test" and bare_project(metadata, flags):
+        hosted = False
+        env["RUSTLE_HOSTED"] = "0"
+        if release:
+            env["RUSTLE_ENGINE"] = "o3"
+        key = configure(env)
     base = option(flags, "--target-dir") or metadata["target_directory"]
     if "--target-dir" in flags:
         index = flags.index("--target-dir")
@@ -264,9 +352,16 @@ def plan(command, args, env):
     if option(flags, "--target") is None:
         flags.extend(["--target", TARGET])
     out = str(Path(base).resolve() / "rustle" / key)
+    if hosted:
+        print("rustle: hosted compatibility uses LLVM for the Rust runtime and unsupported code",
+              file=sys.stderr)
+    else:
+        env.update(CARGO_PROFILE_DEV_PANIC="abort", CARGO_PROFILE_RELEASE_PANIC="abort")
+    # Dash removes non-shell identifiers such as CARGO_BIN_EXE_my-program.
+    # Preserve Cargo's complete environment on the way to hosted libtest.
+    wrapper_path = Path(__file__).resolve() if hosted else ROOT / "bin/rustle-wrapper"
     env.update(CARGO_TARGET_DIR=out, CARGO_BUILD_BUILD_DIR=out,
-               CARGO_PROFILE_DEV_PANIC="abort", CARGO_PROFILE_RELEASE_PANIC="abort",
-               RUSTC_WRAPPER=str(ROOT / "bin/rustle-wrapper"), RUSTLE_WRAPPING="1")
+               RUSTC_WRAPPER=str(wrapper_path), RUSTLE_WRAPPING="1")
     cmd = [cargo, command, *flags, *tail]
     return cmd, Path(metadata["workspace_root"]), Path(metadata["target_directory"])
 

@@ -101,7 +101,7 @@ class Libraries(unittest.TestCase):
         for source in (
             ALLOC + "pub fn entry() -> u8 { *alloc::boxed::Box::new(42) }",
             "pub fn entry() -> u8 { Box::into_raw(Box::new(42u8)).addr() as u8 }",
-            "pub fn entry() -> u8 { let mut b = Box::new(42u8); *b = 1; *b }",
+            "pub fn entry() -> u8 { let b = Box::new(42u8); *Box::leak(b) }",
             'pub fn entry() -> u8 { println!("not supported"); 42 }',
         ):
             with self.subTest(source=source):

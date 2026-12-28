@@ -68,3 +68,5 @@ jobs:
           cd examples/p5
           cargo +nightly-2026-11-13 rustle test --locked --offline --quiet
           cargo +nightly-2026-11-13 rustle test --locked --offline --quiet --release
+      - name: Compare published crates with stock rustc
+        run: python3 tools/bench-crate.py --fetch -n 1 --package cfg-if --package shlex

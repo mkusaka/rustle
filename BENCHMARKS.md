@@ -1,5 +1,25 @@
 # Edit to exit latency
 
+## Hosted crates
+
+The mixed backend ran unchanged crates.io sources on x86-64 Linux with nightly-2026-11-13. The release plugin and launcher built dev-profile programs. Both paths used the same Cargo and compiler, separate target directories, locked dependencies and offline builds. The times include Cargo startup, compilation when required and program or test execution. A smaller number is faster.
+
+| Package | Cargo command | Quick functions | LLVM items in Rustle | Fresh LLVM ms | Fresh Rustle ms | Rebuild LLVM ms | Rebuild Rustle ms |
+|---|---|---:|---:|---:|---:|---:|---:|
+| autocfg-1.5.0 | `run --example versions` | 0 | 700 | 109.63 | 130.00 | 340.23 | 347.24 |
+| autocfg-1.5.0 | `test --lib` | 0 | 162 | 27.71 | 48.02 | 324.22 | 353.90 |
+| cfg-if-1.0.5 | `test --test xcrate` | 1 | 41 | 29.33 | 154.85 | 277.82 | 608.18 |
+| rustfilt-0.2.2 | `run` | 8 | 6053 | 31.23 | 53.36 | 337.17 | 342.60 |
+| shlex-2.0.1 | `test --lib` | 2 | 475 | 28.36 | 39.74 | 275.46 | 303.04 |
+
+Each cell is the median of 30 samples with alternating order after one clean invocation per mode. The runner was shared with other checks, so small differences are inconclusive. [Results including p95 and single clean observations](benchmarks/hosted.json) record compilation counts from clean builds only, including dependencies. LLVM items can include statics and assembly. Quick counts individual emitted functions. Cargo can replay old diagnostics on a fresh invocation.
+
+Fresh runs require every Cargo artifact to be current. Rebuilds update the selected source timestamp without changing bytes and require a rebuild of that target in Cargo's JSON events. [A separate test](tests/test_mixed_edits.py) changes a function from Quick to LLVM and back, checking both the output and the backend on every edit. Hosted builds still use rustc's normal linker. The strict backend timings below concern a different workload.
+
+The rustfilt binary demangled `_ZN3foo3barE` to `foo::bar` with both backends. Separate unfiltered test runs matched all 19 tests across shlex (8), cfg-if (4) and rustfilt (7), including two doctests. The autocfg example output matched and its five library tests passed. Its full suite failed with both backends in `rustflags::test_with_sysroot`, where a nested compiler probe could not load autocfg. Both measured autocfg targets used LLVM throughout.
+
+After [setup](README.md#build-and-run), run `python3 tools/bench-crate.py --fetch` and then `python3 tools/bench-crate.py --dirty`. The first command populates Cargo's cache and verifies the package checksums. Keep all compiler tools unchanged across runs.
+
 ## Profile and changes
 
 An initial five-edit nightly diagnostic measured 543.87 ms median for the old daemon. Lowering took 0.055 ms, the compiler/link step 17.64 ms and publication 22.48 ms. Tracing the remaining time exposed repeated Python launches and Cargo planning. The final sample copied 7,411,568 bytes for an 11-byte patch. This exploratory run had different machine load and tooling. Use the interleaved comparisons below for performance claims.

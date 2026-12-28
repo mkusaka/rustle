@@ -1,0 +1,46 @@
+# Ordinary Cargo projects
+
+Build the CLI, native plugin and adapter as described in the [setup guide](../README.md). Keep the plugin path and both tool directories on your environment's search paths as shown there. No project manifest, entry point or source changes are required for ordinary Rust binaries and tests on x86-64 Linux.
+
+```sh
+unset RUSTLE_ENGINE RUSTLE_MODE RUSTLE_OHM_MIR RUSTLE_EXTENDED RUSTLE_SHARE_GENERICS
+cargo rustle run -- --help
+cargo rustle test
+cargo rustle test --lib
+cargo rustle test --release -- --list
+```
+
+These examples assume the corresponding targets exist. Cargo still selects packages and features. Use `-p NAME`, `--bin NAME`, `--example NAME` and `--manifest-path` as usual. Everything after `--` goes to the runnable binary or test harness. Rustle keeps its artifacts under an isolated target directory. Project configuration and build scripts are trusted code.
+
+## Verify mixed code generation
+
+The [byte filter](../examples/hosted) is a regular Cargo package with a library, binary, unit tests, an integration test and a doctest. Run these commands from the checkout root after setup.
+
+```sh
+cd examples/hosted
+export RUSTLE_TRACE=1
+printf 'Hello\n' | cargo rustle run -- 32
+cargo rustle test
+printf 'Rustle\n' | cargo rustle run --release -- 32
+cargo rustle test --release
+```
+
+The filter writes `hELLO` and `rUSTLE` respectively, preserving the newline. It reads stdin into a `Vec<u8>`, mutates a borrowed slice and writes stdout. Its scalar transform and line-ending check are candidates for Rattle Quick. Unit tests check both functions on every byte value.
+
+Rustle prints a compatibility notice on stderr. Set `RUSTLE_TRACE=1` to see a per-compilation JSON record with `hosted`, `llvm`, `llvm_items` and `rattle_functions`. A binary and its library produce separate records. Look for nonzero `rattle_functions` on the library in this example. The application may have zero eligible functions. Cargo can reuse an unchanged result or replay diagnostics. Check Cargo's `fresh` field in `--message-format=json` output when counting newly compiled targets.
+
+## Which compiler runs?
+
+- **Default or `RUSTLE_ENGINE=auto`** selects hosted compatibility for ordinary binaries, libraries and libtest. For a program with an explicit leading `#![no_main]` attribute, Rustle attempts the bare entry convention. The launcher checks the crate root before compilation because bare code requires abort semantics across its dependency graph. For workspaces or custom binary targets, it consults Cargo metadata. This is a heuristic. Generated attributes, conditional startup, mixed workspaces or unusual target selection can require an explicit engine.
+- **`RUSTLE_ENGINE=hosted`** forces the native compatibility backend. Rustle lets LLVM handle standard startup, allocation, unwinding, ordinary references, harnesses and unsupported code. Rustle can move eligible local scalar functions into a Quick-generated object. The system assembler and linker combine the objects. Without the adapter, Rustle warns and uses LLVM alone. A broken adapter can stop compilation. LLVM usage is intentional in this mode.
+- **`RUSTLE_ENGINE=direct` or `rattle`** requires the restricted Rustle entry convention. The direct path supplies binary MIR to the adapter. In these modes `--release` uses Rattle O3 and test binaries require a custom `harness = false` target. See [the bare example](../examples/p5/README.md). Explicit strict modes never substitute LLVM for unsupported target operations.
+
+Hosted Quick currently targets a subset of non-generic scalar Rust functions with up to six arguments. Candidate selection also depends on linkage, optimized MIR and compiler flags. Calls, allocation and general pointer manipulation remain with LLVM. Normal release builds can use Quick with local ThinLTO. Bitcode-bearing rlibs, forced frame pointers, whole-program thin or fat LTO, sanitizers, coverage, profile-guided optimization and unsupported output types can leave all functions with LLVM. The hosted release path does not request whole-program Rattle O3. Hosted builds retain normal panic behavior, including libtest's `#[should_panic]`. Build scripts and procedural macros use the host toolchain. Rustdoc runs doctests. Hosted watch reruns Cargo and uses its normal incremental behavior. Rustle's persistent Quick linker and ELF patches are specific to the bare path.
+
+## Toolchain selection
+
+The plugin uses rustc internal APIs and must match its compiler exactly. The tested nightly is `nightly-2026-11-13`. The launcher checks compatibility before loading the plugin.
+
+- For an unqualified hosted `cargo rustle` invocation, when rustup reports that it selected the default Cargo, Rustle keeps that Cargo and uses the pinned nightly rustc and rustdoc. This requires the nightly toolchain and matching plugin already installed. It does not modify rustup defaults. The default-Cargo route was tested with rustup 1.29.4 and Ohm as the default in an isolated rustup home.
+- An explicit `+toolchain`, project toolchain file or environment override takes precedence. Older rustup versions and standalone Cargo installations may omit the selection origin. If the selected compiler is incompatible, use `cargo +nightly-2026-11-13 rustle test` or set `RUSTLE_TOOLCHAIN=nightly-2026-11-13` to pair the current Cargo with the nightly compiler.
+- To use Ohm Cargo with native hosted compilation, run `RUSTLE_TOOLCHAIN=nightly-2026-11-13 cargo +ohm rustle test`. Ohm defaults are disabled. The separate `RUSTLE_OHM_MIR=1` bridge is limited to bare single binaries.

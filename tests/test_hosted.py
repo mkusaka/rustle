@@ -1,0 +1,219 @@
+"""Cargo defaults for ordinary hosted packages, libtest and doctests."""
+import json
+import os
+import shutil
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "crates/cli/target/release/cargo-rustle"
+PLUGIN = Path(os.getenv("RUSTLE_BACKEND", ROOT / "crates/backend/target/debug/librustc_codegen_rustle.so"))
+NIGHTLY = "+nightly-2026-11-13"
+LIB = """
+/// Update an existing allocation.
+///
+/// ```
+/// assert_eq!(plain::answer(&mut vec![]), 42);
+/// ```
+pub fn answer(bytes: &mut Vec<u8>) -> u8 {
+    bytes.extend_from_slice(&[39, 2]);
+    let first = &mut bytes[0];
+    *first += 1;
+    let sum: u8 = bytes.iter().sum();
+    *Box::new(sum)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ordinary() { assert_eq!(super::answer(&mut vec![]), 42); }
+    #[test]
+    #[should_panic(expected = "intentional")]
+    fn unwind() { panic!("intentional"); }
+    #[test]
+    #[ignore]
+    fn ignored_failure() { panic!("ignored"); }
+}
+"""
+BIN = """
+fn main() {
+    let arg = std::env::args().nth(1).unwrap_or_default();
+    println!("{} {}", plain::answer(&mut Vec::new()), arg);
+}
+"""
+
+
+@unittest.skipUnless(CLI.is_file() and PLUGIN.is_file(), "build CLI and backend first")
+class Hosted(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        for folder in ("src", "tests", "examples"):
+            (self.root / folder).mkdir()
+        (self.root / "Cargo.toml").write_text('[package]\nname="plain"\nversion="0.0.0"\nedition="2021"\n')
+        (self.root / "src/main.rs").write_text(BIN)
+        (self.root / "src/lib.rs").write_text(LIB)
+        (self.root / "examples/demo.rs").write_text('fn main() { println!("demo"); }')
+        (self.root / "tests/integration.rs").write_text(
+            '#[test] fn public_api() { assert_eq!(plain::answer(&mut vec![]),42); }')
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("RUSTLE_", "RUSTC", "CARGO_BUILD_"))
+                    and k not in ("CARGO_TARGET_DIR", "CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS")}
+        self.env.update(PATH=str(ROOT / "bin") + os.pathsep + os.environ["PATH"],
+                        RUSTLE_BACKEND=str(PLUGIN.absolute()), RUSTLE_TRACE="1")
+        if os.getenv("RUSTLE_MIR_ADAPTER"):
+            self.env["RUSTLE_MIR_ADAPTER"] = os.environ["RUSTLE_MIR_ADAPTER"]
+
+    def invoke(self, command, *args, expected=0, reference=False, stdin=None, **overrides):
+        cmd = ["cargo", NIGHTLY]
+        if not reference:
+            cmd.append("rustle")
+        result = subprocess.run([*cmd, command, "--offline", *args], cwd=self.root, input=stdin,
+                                env={**self.env, **overrides}, timeout=90,
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, expected, "unexpected Cargo status"
+                         if os.getenv("CI") else result.stderr)
+        return result
+
+    def test_run_and_fresh(self):
+        args = ["run", "--", "--release"]
+        reference = self.invoke(*args, reference=True)
+        result = self.invoke(*args)
+        self.assertEqual(result.stdout, reference.stdout)
+        self.assertEqual(result.stdout, "42 --release\n")
+        self.assertIn("hosted compatibility uses LLVM", result.stderr)
+        traces = [json.loads(line[8:]) for line in result.stderr.splitlines()
+                  if line.startswith("rustle: {")]
+        self.assertTrue(any(t["hosted"] and t["llvm"] for t in traces))
+        self.assertIn("hosted compatibility uses LLVM", self.invoke(*args).stderr)
+        self.assertEqual(self.invoke("run", "--release", "--example", "demo").stdout, "demo\n")
+
+    def test_libtest(self):
+        self.invoke("test", "--no-run")
+        result = self.invoke("test")
+        self.assertIn("tests::ordinary ... ok", result.stdout)
+        self.assertIn("tests::unwind", result.stdout)
+        self.assertIn("1 ignored", result.stdout)
+        self.assertIn("public_api ... ok", result.stdout)
+        self.assertIn("src/lib.rs - answer", result.stdout)
+        self.invoke("test", "--lib", "--", "--ignored", expected=101)
+        filtered = self.invoke("test", "--test", "integration", "--", "--list")
+        self.assertIn("public_api: test", filtered.stdout)
+
+    def test_forced_compatibility_and_strict_isolation(self):
+        for fallback in ("0", "1"):
+            options = dict(RUSTLE_PYTHON=fallback, RUSTLE_ENGINE="hosted")
+            result = self.invoke("build", "--message-format=json", **options)
+            self.assertTrue(any(line.get("executable") for line in map(json.loads, result.stdout.splitlines())))
+            self.invoke("test", "--lib", "--release", **options)
+            self.invoke("test", "--doc", **options)
+            if "RUSTLE_MIR_ADAPTER" in self.env:
+                self.invoke("test", "--lib", RUSTLE_ENGINE="direct", RUSTLE_PYTHON=fallback,
+                            expected=101)
+
+    @unittest.skipUnless(os.getenv("RUSTLE_MIR_ADAPTER"), "build the current direct adapter")
+    def test_mixed_library_and_libtest(self):
+        (self.root / "Cargo.toml").unlink()
+        self.root = self.root / "mixed"
+        shutil.copytree(ROOT / "examples/hosted", self.root,
+                        ignore=shutil.ignore_patterns("target"))
+
+        def quick(result):
+            traces = [json.loads(line[8:]) for line in result.stderr.splitlines()
+                      if line.startswith("rustle: {")]
+            self.assertTrue(all(t["hosted"] and t["llvm"] for t in traces))
+            return [t for t in traces if t["rattle_functions"]]
+
+        args = ["run", "--locked", "--", "32"]
+        oracle = self.invoke(*args, reference=True, stdin="Hello\n")
+        mixed = self.invoke(*args, stdin="Hello\n")
+        self.assertEqual(mixed.stdout, oracle.stdout)
+        self.assertEqual(mixed.stdout, "hELLO\n")
+        self.assertEqual(mixed.stderr.count("hosted compatibility uses LLVM"), 1)
+        self.assertTrue(any(t["rattle_functions"] >= 2 for t in quick(mixed)))
+        tests = self.invoke("test", "--locked")
+        # Both the test executable for src/lib.rs and the regular rlib
+        # must contain Quick code, including the byte match.
+        self.assertGreaterEqual(len(quick(tests)), 2)
+        self.assertIn("tests::all_values ... ok", tests.stdout)
+        self.assertIn("filters_binary_input ... ok", tests.stdout)
+        self.assertIn("src/lib.rs - apply", tests.stdout)
+        optimized = self.invoke("run", "--release", "--locked", "--", "32", stdin="Rustle\n")
+        self.assertEqual(optimized.stdout, "rUSTLE\n")
+        self.assertTrue(any(t["rattle_functions"] >= 2 for t in quick(optimized)))
+        # A downstream LTO link needs bitcode from the library as well.
+        lto = self.invoke("run", "--release", "--locked", "--", "32", stdin="Rustle\n",
+                          CARGO_PROFILE_RELEASE_LTO="true")
+        self.assertEqual(lto.stdout, optimized.stdout)
+        self.assertIn('"hosted":true', lto.stderr)
+        self.assertFalse(quick(lto))
+        # Hyphenated binary names require non-shell environment keys.
+        python_tests = self.invoke("test", "--test", "stdio", "--locked", RUSTLE_PYTHON="1")
+        self.assertIn("filters_binary_input ... ok", python_tests.stdout)
+        self.invoke("run", "--locked", RUSTLE_ENGINE="direct", expected=101)
+        self.assertEqual(self.invoke(*args, stdin="Rustle\n").stdout, "rUSTLE\n")
+        bare = self.root.parent / "bare"
+        shutil.copytree(ROOT / "examples/ohm", bare, ignore=shutil.ignore_patterns("target"))
+        self.root = bare
+        compiled = self.invoke("run", "--locked", expected=42, RUSTLE_ENGINE="direct")
+        self.assertNotIn("hosted compatibility", compiled.stderr)
+        self.assertIn('"direct_mir":true', compiled.stderr)
+
+    def test_unqualified_default_and_explicit_toolchains(self):
+        # Use a private rustup home to simulate a different default Cargo.
+        # Never rewrite user settings or install a compiler from a test.
+        pair = {}
+        for name in (NIGHTLY[1:], "ohm"):
+            try:
+                found = subprocess.run(["rustup", "which", "--toolchain", name, "rustc"],
+                                       capture_output=True, text=True, timeout=10)
+            except FileNotFoundError:
+                self.skipTest("rustup required")
+            if found.returncode:
+                self.skipTest("requires nightly and Ohm toolchains")
+            pair[name] = Path(found.stdout.strip()).parents[1]
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            (home / "toolchains").mkdir()
+            for name, path in pair.items():
+                if name != "ohm":
+                    name += "-x86_64-unknown-linux-gnu"
+                (home / "toolchains" / name).symlink_to(path, target_is_directory=True)
+            (home / "settings.toml").write_text(
+                'version = "12"\ndefault_toolchain = "ohm"\nprofile = "minimal"\n[overrides]\n')
+            env = dict(self.env, RUSTUP_HOME=folder)
+            for key in ("RUSTUP_TOOLCHAIN", "RUSTUP_TOOLCHAIN_SOURCE"):
+                env.pop(key, None)
+
+            def rustup_cargo(*args, **options):
+                return subprocess.run(["cargo", *args], cwd=self.root,
+                                      env={**env, **options}, timeout=60,
+                                      capture_output=True, text=True)
+
+            check = rustup_cargo("-V")
+            if "(ohm-" not in check.stdout:
+                self.skipTest("requires cargo from rustup on PATH")
+            for fallback in ("0", "1"):
+                with self.subTest(python=fallback):
+                    options = {"RUSTLE_PYTHON": fallback}
+                    result = rustup_cargo("rustle", "run", "--offline", "--", "default", **options)
+                    if "backend/compiler mismatch" in result.stderr:
+                        # Old rustup releases cannot distinguish explicit choices.
+                        proxy = self.root / "cargo-sourcecheck"
+                        proxy.write_text('#!/bin/sh\necho "$RUSTUP_TOOLCHAIN_SOURCE"\n')
+                        proxy.chmod(0o700)
+                        source = rustup_cargo("sourcecheck", PATH=folder + os.pathsep +
+                                              str(self.root) + os.pathsep + env["PATH"])
+                        if source.stdout.strip() != "default":
+                            self.skipTest("requires rustup toolchain origin reporting")
+                    self.assertEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "42 default\n")
+                    tests = rustup_cargo("rustle", "test", "--offline", "--lib", **options)
+                    self.assertEqual(tests.returncode, 0)
+                    self.assertIn("2 passed", tests.stdout)
+                    forced = rustup_cargo("+ohm", "rustle", "run", "--offline", **options)
+                    self.assertNotEqual(forced.returncode, 0)
+                    self.assertIn("backend/compiler mismatch", forced.stderr)

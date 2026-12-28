@@ -36,6 +36,125 @@ fn option<'a>(args: &'a [String], key: &str) -> Result<Option<&'a str>> {
     Ok(None)
 }
 
+// A no_main crate must select abort before rustc type checking. Only inspect
+// explicit crate attributes at the beginning of the file. Projects using
+// cfg_attr, generated crate roots, or custom startup can force the engine.
+fn bare_root(flags: &[String]) -> bool {
+    let Some(source) = flags
+        .iter()
+        .find(|s| s.ends_with(".rs") && !s.starts_with('-'))
+    else {
+        return false;
+    };
+    bare_file(Path::new(source))
+}
+
+fn bare_file(source: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(source) else {
+        return false;
+    };
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        if !line.starts_with("#!") {
+            break;
+        }
+        let attr = line
+            .split("//")
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect::<String>();
+        if attr.starts_with("#![no_main]") {
+            return true;
+        }
+    }
+    false
+}
+
+// Bare applications consume MIR from dependency rlibs. Give their entire
+// graph the same abort policy, including workspace members compiled before
+// the final rustc wrapper sees the binary. Preserve the single-Cargo fast
+// path for a conventional package with one default binary.
+fn bare_project(flags: &[String]) -> Result<bool> {
+    if flags
+        .iter()
+        .any(|f| matches!(f.as_str(), "--lib" | "--examples" | "--all-targets"))
+    {
+        return Ok(false);
+    }
+    let manifest = Path::new(option(flags, "--manifest-path")?.unwrap_or("Cargo.toml"));
+    let Some(dir) = manifest.parent() else {
+        return Ok(false);
+    };
+    let Some(text) = fs::read_to_string(manifest).ok() else {
+        return Ok(false);
+    };
+    if !text.contains("workspace")
+        && !text.contains("[[bin]]")
+        && !dir.join("src/bin").exists()
+        && !flags.iter().any(|f| {
+            f.starts_with("--example") || f.starts_with("--package") || f.starts_with("-p")
+        })
+    {
+        return Ok(bare_file(&dir.join("src/main.rs")));
+    }
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let result = Command::new(cargo)
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version=1",
+            "--manifest-path",
+        ])
+        .arg(manifest)
+        .output()?;
+    if !result.status.success() {
+        return Ok(false);
+    }
+    let data: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+    let package = option(flags, "-p")?
+        .or(option(flags, "--package")?)
+        .or_else(|| {
+            flags
+                .iter()
+                .find_map(|a| a.strip_prefix("-p").filter(|s| !s.is_empty()))
+        });
+    let example = option(flags, "--example")?;
+    let kind = if example.is_some() { "example" } else { "bin" };
+    let selected = example.or(option(flags, "--bin")?);
+    let all = flags.iter().any(|a| a == "--workspace" || a == "--all");
+    let mut found = false;
+    for p in data["packages"].as_array().into_iter().flatten() {
+        if let Some(pkg) = package {
+            if p["name"] != pkg {
+                continue;
+            }
+        } else if !all
+            && !data["workspace_default_members"]
+                .as_array()
+                .is_some_and(|ids| ids.contains(&p["id"]))
+        {
+            continue;
+        }
+        for target in p["targets"].as_array().into_iter().flatten() {
+            if target["kind"][0] != kind || selected.is_some_and(|s| target["name"] != s) {
+                continue;
+            }
+            if !target["src_path"]
+                .as_str()
+                .is_some_and(|s| bare_file(Path::new(s)))
+            {
+                return Ok(false);
+            }
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
 fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
     let mut cmd = Command::new(compiler);
     cmd.args(flags);
@@ -52,18 +171,28 @@ fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
         if flags.iter().any(|f| f.contains("codegen-backend")) {
             return Err("conflicting backend in rustflags".into());
         }
-        if flags
-            .iter()
-            .any(|f| f.trim_start_matches("-C").starts_with("panic=") && !f.ends_with("=abort"))
-        {
-            return Err("Rustle requires panic=abort".into());
-        }
-        if flags.iter().any(|f| f == "--test") {
-            return Err(
-                "libtest is unsupported; select a harness=false test with --test NAME".into(),
-            );
-        }
         let kind = option(flags, "--crate-type")?;
+        let harness = flags.iter().any(|f| f == "--test");
+        let library = matches!(kind, Some("lib" | "rlib"));
+        let hosted = match var("RUSTLE_HOSTED").as_str() {
+            "1" => true,
+            "auto" => harness || !matches!(kind, None | Some("bin")) || !bare_root(flags),
+            _ => false,
+        };
+        if hosted {
+            cmd.env("RUSTLE_HOSTED", "1").env("RUSTLE_ENGINE", "rattle");
+        } else {
+            cmd.env_remove("RUSTLE_HOSTED");
+            if flags
+                .iter()
+                .any(|f| f.trim_start_matches("-C").starts_with("panic=") && !f.ends_with("=abort"))
+            {
+                return Err("Rustle requires panic=abort".into());
+            }
+            if harness {
+                return Err("libtest is unsupported for strict engines; use the default engine or a harness=false target".into());
+            }
+        }
         if var("RUSTLE_OHM_MIR") == "1" {
             if kind != Some("bin")
                 && !(kind.is_none() && flags.windows(2).any(|pair| pair == ["--cfg", "test"]))
@@ -72,14 +201,19 @@ fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
             }
             return ohm::build(compiler, flags);
         }
-        if var("RUSTLE_EXTENDED") == "1" {
+        if !hosted && var("RUSTLE_EXTENDED") == "1" {
             cmd.arg("-Zmir-opt-level=4");
         }
-        if matches!(kind, Some("lib" | "rlib")) {
+        if library {
             cmd.env_remove("RUSTLE_MIR_OUT");
         }
-        cmd.arg(format!("-Zcodegen-backend={}", env::var("RUSTLE_BACKEND")?))
-            .args(["-Zalways-encode-mir", "-Cpanic=abort"]);
+        cmd.arg(format!("-Zcodegen-backend={}", env::var("RUSTLE_BACKEND")?));
+        if !hosted || library {
+            cmd.arg("-Zalways-encode-mir");
+        }
+        if !hosted {
+            cmd.arg("-Cpanic=abort");
+        }
     }
     Err(cmd.exec().into())
 }
@@ -171,7 +305,7 @@ fn check_compiler(
             .any(|part| part == marker.as_bytes())
         {
             return Err(
-                "backend/compiler mismatch; rebuild the backend with matching rustc-dev".into(),
+                format!("backend/compiler mismatch; select RUSTLE_TOOLCHAIN={NIGHTLY} or rebuild the backend with matching rustc-dev").into(),
             );
         }
     }
@@ -253,7 +387,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
             .is_some_and(|path| Path::new(&path) != root.join("bin/rustle-driver"))
         || !matches!(
             var("RUSTLE_ENGINE").as_str(),
-            "" | "rattle" | "direct" | "o3"
+            "" | "auto" | "hosted" | "rattle" | "direct" | "o3"
         )
     {
         return Err(fallback().into());
@@ -281,12 +415,23 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         return Err("remove conflicting rustc wrapper".into());
     }
     let testing = command[0] == "test";
-    if flags.iter().any(|a| {
-        matches!(
-            a.as_str(),
-            "--bench" | "--benches" | "--all-targets" | "--doc"
-        ) || (!testing && (a == "--test" || a == "--tests" || a.starts_with("--test=")))
-    }) {
+    let bridge = var("RUSTLE_OHM_MIR") == "1";
+    let requested = var("RUSTLE_ENGINE");
+    let mode_hosted = match requested.as_str() {
+        "hosted" if bridge => return Err("hosted builds require a native rustc plugin".into()),
+        "hosted" => "1",
+        "" | "auto" if !bridge && (testing || !bare_project(flags)?) => "auto",
+        _ => "0",
+    };
+    let hosted = mode_hosted != "0";
+    if !(testing && hosted)
+        && flags.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "--bench" | "--benches" | "--all-targets" | "--doc"
+            ) || (!testing && (a == "--test" || a == "--tests" || a.starts_with("--test=")))
+        })
+    {
         return Err("use cargo rustle test for harness=false test targets".into());
     }
     let profile = option(flags, "--profile")?;
@@ -301,12 +446,16 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
                 || a.strip_prefix('-')
                     .is_some_and(|short| short.trim_start_matches(['q', 'v']).starts_with('r'))
         });
-    let engine = if release {
+    let engine = if hosted {
+        "rattle".to_owned()
+    } else if release {
         "o3".to_owned()
+    } else if matches!(requested.as_str(), "" | "auto") {
+        "rattle".to_owned()
     } else {
-        env::var("RUSTLE_ENGINE").unwrap_or_else(|_| "rattle".to_owned())
+        requested
     };
-    if engine == "o3" && (watching || var("RUSTLE_MODE") == "daemon") {
+    if (engine == "o3" || release) && (watching || var("RUSTLE_MODE") == "daemon") {
         return Err("O3 only supports oneshot builds".into());
     }
     let extended = match var("RUSTLE_EXTENDED").as_str() {
@@ -326,8 +475,19 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     {
         return Err("expected RUSTLE_SYNC=0 or 1".into());
     }
-    let bridge = var("RUSTLE_OHM_MIR") == "1";
-    let selected = var("RUSTLE_TOOLCHAIN");
+    let mut selected = var("RUSTLE_TOOLCHAIN");
+    // rustup identifies how the invoking Cargo was selected. An explicit
+    // +toolchain, environment override or rust-toolchain file always wins.
+    if hosted
+        && external
+        && selected.is_empty()
+        && var("RUSTUP_TOOLCHAIN_SOURCE") == "default"
+        && var("RUSTUP_TOOLCHAIN") != NIGHTLY
+        && var("RUSTUP_TOOLCHAIN") != format!("{NIGHTLY}-{TARGET}")
+    {
+        selected = NIGHTLY.to_owned();
+        eprintln!("rustle: using default Cargo with {NIGHTLY} rustc");
+    }
     if bridge && extended {
         return Err("RUSTLE_EXTENDED requires the native rustc plugin".into());
     }
@@ -378,7 +538,12 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         .unwrap_or_else(|| root.join("bin/rustle-driver"))
         .canonicalize()?;
     let direct = matches!(engine.as_str(), "direct" | "o3");
-    let engines: &[(&str, &str)] = if direct {
+    let engines: &[(&str, &str)] = if hosted {
+        &[
+            ("RUSTLE_MIR_ADAPTER", "rustle-mir-adapter"),
+            ("RUSTLE_RATTLE", "rattle"),
+        ]
+    } else if direct {
         &[("RUSTLE_MIR_ADAPTER", "rustle-mir-adapter")]
     } else {
         &[("RUSTLE_RATTLE", "rattle")]
@@ -419,12 +584,27 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     let mut cmd = Command::new(&cargo);
     for &(variable, default) in engines {
         let name = env::var(variable).unwrap_or_else(|_| default.to_owned());
+        if hosted {
+            name.hash(&mut key);
+            if executable(&name).is_err() {
+                cmd.env_remove(variable);
+                if variable == "RUSTLE_MIR_ADAPTER" {
+                    eprintln!("rustle: no direct adapter installed, hosted code uses LLVM only");
+                }
+                continue;
+            }
+        }
         let binary = executable(&name)?.canonicalize()?;
         if !binary.is_file() || binary.metadata()?.mode() & 0o111 == 0 {
             return Err(format!("expected an executable for {variable}").into());
         }
         identify(&binary, &mut key)?;
         cmd.env(variable, binary);
+    }
+    if hosted {
+        eprintln!(
+            "rustle: hosted compatibility uses LLVM for the Rust runtime and unsupported code"
+        );
     }
     let mut paths = fs::read_dir(root.join("rustle"))?
         .map(|e| e.map(|d| d.path()))
@@ -435,6 +615,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
             identify(&p, &mut key)?;
         }
     }
+    mode_hosted.hash(&mut key);
     engine.hash(&mut key);
     extended.hash(&mut key);
     testing.hash(&mut key);
@@ -450,7 +631,8 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     // With --target explicit, Cargo keeps rustflags off build scripts and
     // proc macros. Skip the wrapper only when there are no flags to merge or
     // MIR dumps to filter, and only for an unmodified rustup Cargo.
-    let native_flags = !testing
+    let native_flags = !hosted
+        && !testing
         && !bridge
         && selected.is_empty()
         && env::var_os("RUSTLE_MIR_OUT").is_none()
@@ -487,8 +669,11 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         .env("RUSTLE_BACKEND", &backend)
         .env("CARGO_TARGET_DIR", &out)
         .env("CARGO_BUILD_BUILD_DIR", &out)
-        .env("CARGO_PROFILE_RELEASE_PANIC", "abort")
-        .env("CARGO_PROFILE_DEV_PANIC", "abort");
+        .env("RUSTLE_HOSTED", mode_hosted);
+    if !hosted {
+        cmd.env("CARGO_PROFILE_RELEASE_PANIC", "abort")
+            .env("CARGO_PROFILE_DEV_PANIC", "abort");
+    }
     if native_flags {
         let extra = if extended {
             "\x1f-Zmir-opt-level=4"
@@ -526,7 +711,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     if target.is_none() {
         cmd.args(["--target", TARGET]);
     }
-    if testing {
+    if testing && !hosted {
         // Cargo normally overrides panic=abort for test targets. Keep harness
         // selection in Cargo and reject a libtest invocation in the wrapper.
         cmd.arg("-Zpanic-abort-tests");

@@ -1,7 +1,11 @@
 //! rustc-facing module. Only the versioned Rustle IR crosses the process boundary.
 #![feature(rustc_private)]
 
+extern crate rustc_abi;
+extern crate rustc_attr_ir;
+extern crate rustc_codegen_llvm;
 extern crate rustc_codegen_ssa;
+mod hosted;
 extern crate rustc_data_structures;
 extern crate rustc_driver;
 extern crate rustc_hir;
@@ -42,6 +46,9 @@ struct Backend;
 
 #[unsafe(no_mangle)]
 pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
+    if env::var_os("RUSTLE_HOSTED").is_some_and(|v| v == "1") {
+        return hosted::backend();
+    }
     Box::new(Backend)
 }
 

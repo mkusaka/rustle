@@ -4,9 +4,9 @@ use super::{Result, index, list, name, validate_calls};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-const OPS: [&str; 20] = [
+const OPS: [&str; 24] = [
     "const", "copy", "not", "add", "sub", "and", "or", "xor", "eq", "ne", "lt", "le", "gt", "ge",
-    "return", "jump", "branch", "call", "abort", "box",
+    "return", "jump", "branch", "call", "abort", "box", "alloc", "store", "load", "free",
 ];
 
 pub fn encode(program: &str) -> Result<Vec<u8>> {
@@ -56,11 +56,16 @@ pub fn encode(program: &str) -> Result<Vec<u8>> {
         };
         for block in blocks {
             let code = list(block)?;
+            let mut capacity = 0;
+            let mut initialized = 0;
             for (j, ins) in code.iter().enumerate() {
                 let (op, args) = list(ins)?.split_first().ok_or("missing instruction")?;
                 let tag = OPS.iter().position(|&s| op == s).ok_or("invalid opcode")?;
                 if (14..=18).contains(&tag) != (j + 1 == code.len()) {
                     return Err("invalid terminator".into());
+                }
+                if capacity != 0 && (14..=20).contains(&tag) {
+                    return Err("buffer must be released within one block".into());
                 }
                 put(tag)?;
                 match (tag, args) {
@@ -110,6 +115,26 @@ pub fn encode(program: &str) -> Result<Vec<u8>> {
                         put(local(d)?)?;
                         put(local(x)?)?;
                     }
+                    (20, [n]) => {
+                        capacity = index(n, 4097)?;
+                        if capacity == 0 {
+                            return Err("empty allocation".into());
+                        }
+                        initialized = 0;
+                        put(capacity)?;
+                    }
+                    (21 | 22, [slot, byte]) if ty(slot)? == "u8" => {
+                        let offset = index(byte, capacity)?;
+                        if offset > initialized || (tag == 22 && offset == initialized) {
+                            return Err("uninitialized heap byte".into());
+                        }
+                        if offset == initialized {
+                            initialized += 1;
+                        }
+                        put(local(slot)?)?;
+                        put(offset)?;
+                    }
+                    (23, []) if capacity != 0 => capacity = 0,
                     _ => return Err("invalid instruction arguments".into()),
                 }
             }

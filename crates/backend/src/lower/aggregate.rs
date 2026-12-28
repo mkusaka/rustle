@@ -7,12 +7,13 @@ use std::ops::Range;
 
 #[derive(Clone)]
 pub(super) struct Slot {
-    range: Range<usize>,
-    shape: Shape,
+    pub(super) range: Range<usize>,
+    pub(super) shape: Shape,
 }
 
 #[derive(Clone)]
-enum Shape {
+pub(super) enum Shape {
+    Unbound,
     Scalar,
     Fields(Vec<Slot>),
     Array(Vec<Slot>),
@@ -139,13 +140,25 @@ impl<'tcx> Function<'_, 'tcx> {
         }
     }
 
-    pub(super) fn layout(&mut self) {
+    pub(super) fn layout(&mut self, inlined: bool) {
         // Allow wide locals only when every definition proves a byte range.
         // Do not silently truncate ordinary usize arithmetic or arguments.
         let mut wide = vec![false; self.body.local_decls.len()];
         for (i, d) in self.body.local_decls.iter_enumerated() {
             self.span = d.source_info.span;
             let slot = match d.ty.kind() {
+                ty::Ref(_, inner, mutability) if mutability.is_mut() => {
+                    if inner.is_ref() {
+                        self.unsupported("mutable reference to a reference");
+                    }
+                    if i.as_usize() == 0 || (!inlined && i.as_usize() <= self.body.arg_count) {
+                        self.unsupported("escaping mutable reference");
+                    }
+                    Slot {
+                        range: 0..0,
+                        shape: Shape::Unbound,
+                    }
+                }
                 ty::Int(ty::IntTy::Isize) | ty::Uint(UintTy::Usize)
                     if i.as_usize() > self.body.arg_count =>
                 {
@@ -154,11 +167,14 @@ impl<'tcx> Function<'_, 'tcx> {
                 }
                 _ => self.allocate(d.ty, 0),
             };
-            if i.as_usize() == 0 && !matches!(slot.shape, Shape::Scalar) {
+            if i.as_usize() == 0
+                && !matches!(slot.shape, Shape::Scalar)
+                && !(inlined && d.ty.is_unit())
+            {
                 self.unsupported("non-scalar return");
             }
             self.slots.push(slot);
-            if i.as_usize() == self.body.arg_count {
+            if !inlined && i.as_usize() == self.body.arg_count {
                 self.arity = self.types.len() - 1;
             }
         }
@@ -185,11 +201,18 @@ impl<'tcx> Function<'_, 'tcx> {
         }
     }
 
-    fn slot(&self, p: &Place<'tcx>) -> &Slot {
+    pub(super) fn slot(&self, p: &Place<'tcx>) -> &Slot {
+        self.project(p, p.projection.len())
+    }
+
+    fn project(&self, p: &Place<'tcx>, depth: usize) -> &Slot {
         let mut slot = &self.slots[p.local.as_usize()];
-        for elem in p.projection {
+        for elem in p.projection.iter().take(depth) {
             slot = match (elem, &slot.shape) {
                 (ProjectionElem::Field(i, _), Shape::Fields(v)) => v.get(i.as_usize()),
+                (ProjectionElem::Index(k), Shape::Array(v)) => self
+                    .selected_index
+                    .and_then(|(index, j)| if index == k { v.get(j) } else { None }),
                 (
                     ProjectionElem::ConstantIndex {
                         offset,
@@ -217,7 +240,12 @@ impl<'tcx> Function<'_, 'tcx> {
         slot.range.start
     }
 
-    fn copy_fields(&mut self, dst: Range<usize>, src: Vec<usize>, block: &mut Vec<String>) {
+    pub(super) fn copy_fields(
+        &mut self,
+        dst: Range<usize>,
+        src: Vec<usize>,
+        block: &mut Vec<String>,
+    ) {
         if dst.len() != src.len() {
             self.unsupported("aggregate width mismatch");
         }
@@ -268,6 +296,7 @@ impl<'tcx> Function<'_, 'tcx> {
         let env = ty::TypingEnv::fully_monomorphized();
         let ty = c.ty();
         match ty.kind() {
+            _ if ty.is_unit() => vec![],
             ty::Array(..) | ty::Tuple(..) | ty::Adt(..) => {
                 let slot = self.allocate(ty, 0);
                 let value = c
@@ -320,6 +349,7 @@ impl<'tcx> Function<'_, 'tcx> {
         if p.projection
             .iter()
             .any(|e| matches!(e, ProjectionElem::Deref))
+            && !self.body.local_decls[p.local].ty.is_mutable_ptr()
         {
             self.unsupported("write through shared reference");
         }
@@ -458,32 +488,57 @@ impl<'tcx> Function<'_, 'tcx> {
         id
     }
 
-    /// Split a dynamic read into a dispatch and a join. rustc's Assert runs
-    /// before the read. A miss takes the same panic path.
-    pub(super) fn indexed_read(
+    /// Dispatch the assignment once per possible index. This supports both
+    /// reads and read-modify-writes, including via a mutable array alias.
+    /// Multiple accesses in one statement must share the same dynamic index.
+    pub(super) fn indexed_assignment(
         &mut self,
         p: &Place<'tcx>,
         value: &Rvalue<'tcx>,
         block: &mut Vec<String>,
     ) -> Option<usize> {
-        let Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) = value else {
-            return None;
+        let mut selected = None;
+        let mut count = usize::MAX;
+        let mut inspect = |place: &Place<'tcx>| {
+            for (depth, elem) in place.projection.iter().enumerate() {
+                let ProjectionElem::Index(k) = elem else {
+                    continue;
+                };
+                if selected.is_some_and(|i| i != k) {
+                    self.unsupported("multiple dynamic indices");
+                }
+                let Shape::Array(values) = &self.project(place, depth).shape else {
+                    self.unsupported("non-array indexing")
+                };
+                selected = Some(k);
+                count = count.min(values.len());
+            }
         };
-        let [ProjectionElem::Index(index)] = &src.projection[..] else {
-            return None;
+        inspect(p);
+        let mut operand = |v: &Operand<'tcx>| {
+            if let Some(src) = v.place() {
+                inspect(&src)
+            }
         };
-        let Shape::Array(values) = self.slots[src.local.as_usize()].shape.clone() else {
-            self.unsupported("non-array indexing")
-        };
-        let out = self.slot(p).range.clone();
+        match value {
+            Rvalue::Use(v, _) | Rvalue::UnaryOp(_, v) | Rvalue::Cast(_, v, _) => operand(v),
+            Rvalue::BinaryOp(_, pair) => {
+                operand(&pair.0);
+                operand(&pair.1);
+            }
+            _ => (),
+        }
+        let index = selected?;
         let i = self.slots[index.as_usize()].range.start;
         let join = self.extra.len();
         let n = self.body.basic_blocks.len();
         self.extra.push(String::new());
         let mut fallback = self.panic_block();
-        for (j, value) in values.into_iter().enumerate().rev() {
+        for j in (0..count).rev() {
             let mut code = Vec::new();
-            self.copy_fields(out.clone(), value.range.collect(), &mut code);
+            self.selected_index = Some((index, j));
+            self.assign_fields(p, value, &mut code);
+            self.selected_index = None;
             code.push(format!(r#"["jump",{}]"#, n + join));
             let yes = n + self.extra.len();
             self.extra.push(format!("[{}]", code.join(",")));
@@ -576,6 +631,7 @@ impl<'tcx> Function<'_, 'tcx> {
             extended: true,
             extra: vec![],
             arity: 0,
+            selected_index: None,
             aggregate_nodes: 0,
             span: drop_body.span,
         };

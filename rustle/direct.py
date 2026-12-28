@@ -12,7 +12,8 @@ from .verified import Verified
 # streams delimited by terminators. Local numbers put parameters first, as
 # required by Rattle. Opcodes must match tools/mir-adapter.rt.
 OPS = ("const", "copy", "not", "add", "sub", "and", "or", "xor", "eq", "ne",
-       "lt", "le", "gt", "ge", "return", "jump", "branch", "call", "abort", "box")
+       "lt", "le", "gt", "ge", "return", "jump", "branch", "call", "abort", "box",
+       "alloc", "store", "load", "free")
 
 
 def encode(data):
@@ -58,9 +59,12 @@ def _body(fn, ids):
     for block in blocks:
         if not block:
             raise ValueError("empty basic block")
+        capacity = initialized = 0
         for j, (op, *args) in enumerate(block):
             if (op in TERMS or op == "abort") != (j == len(block) - 1):
                 raise ValueError("invalid terminator")
+            if capacity and (op in TERMS or op in ("abort", "box", "alloc")):
+                raise ValueError("buffer must be released within one block")
             put(OPS.index(op))
             if op == "abort":
                 if args:
@@ -84,6 +88,25 @@ def _body(fn, ids):
             elif op == "box":
                 dst, src = args
                 put(local(dst, "u8"), local(src, "u8"))
+            elif op == "alloc":
+                n, = args
+                capacity = index(n, 4097)
+                if not capacity:
+                    raise ValueError("empty allocation")
+                initialized = 0
+                put(capacity)
+            elif op in ("store", "load"):
+                slot, offset = args
+                index(offset, capacity)
+                if offset > initialized or (op == "load" and offset == initialized):
+                    raise ValueError("uninitialized heap byte")
+                if offset == initialized:
+                    initialized += 1
+                put(local(slot, "u8"), offset)
+            elif op == "free":
+                if args or not capacity:
+                    raise ValueError("invalid release")
+                capacity = 0
             elif op in ("copy", "not"):
                 dst, src = args
                 put(local(dst), local(src, types[dst]))

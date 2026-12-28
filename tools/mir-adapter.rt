@@ -1,3 +1,4 @@
+mod hosted;
 // Rustle's scalar IR adapter for the upstream Rattle type definitions.
 // The wire representation is defined in rustle/direct.py. No source parsing.
 use backend::{Config, Program, Scope};
@@ -65,14 +66,13 @@ fn jump(block: &mut BodyBuf, pc: u32, dest: u32) {
     block.push(&Statement::Exit(0));
 }
 
-// A linear Box<u8> that never escapes. The temporary mapping is owned only
+// A scoped byte buffer that never escapes. The temporary mapping is owned only
 // between the successful null check and UnmapPages. No Rust pointer crosses
 // the adapter boundary and no allocator object is linked into the output.
-fn boxed_byte(code: &mut BodyBuf, pc: u32, dst: u32, src: u32) {
+fn allocate_page(code: &mut BodyBuf, pc: u32) {
     let pointer = pc + 1;
     let address = pc + 2;
     let failed = pc + 3;
-    let done = pc + 4;
     let size = Operand::Constant(Ty::Usize, 4096);
     let ptr = Operand::Copy(pointer);
     code.push(&Statement::Assign(pointer,
@@ -85,10 +85,19 @@ fn boxed_byte(code: &mut BodyBuf, pc: u32, dst: u32, src: u32) {
     let mut abort = BodyBuf::new();
     abort.push(&Statement::Abort(AbortKind::HeapOverflow));
     code.push_cond(Operand::Copy(failed), &mut abort, &mut BodyBuf::new());
-    let place = Place { pointer: ptr, ty: BYTE, projections: List::empty() };
-    code.push(&Statement::Store(place, Operand::Copy(src)));
-    let place = Place { pointer: ptr, ty: BYTE, projections: List::empty() };
-    code.push(&Statement::Assign(dst, Rvalue::Load(place)));
+}
+
+fn heap_byte(code: &mut BodyBuf, pc: u32, index: u32) -> Place<'static> {
+    let offset = Operand::Constant(Ty::Isize, index as u64);
+    code.push(&Statement::Assign(pc + 5, Rvalue::Intrinsic(Intrinsic::Offset,
+        List::new(&[Operand::Copy(pc + 1), offset]))));
+    Place { pointer: Operand::Copy(pc + 5), ty: BYTE, projections: List::empty() }
+}
+
+fn free_page(code: &mut BodyBuf, pc: u32) {
+    let ptr = Operand::Copy(pc + 1);
+    let size = Operand::Constant(Ty::Usize, 4096);
+    let done = pc + 4;
     code.push(&Statement::Assign(done,
         Rvalue::Intrinsic(Intrinsic::UnmapPages, List::new(&[ptr, size]))));
 }
@@ -98,15 +107,50 @@ fn read_block(
 ) -> Option<BodyBuf> {
     let pc = types.len() as u32;
     let mut code = BodyBuf::new();
+    // A live buffer must be released in this same block. No pointer or
+    // uninitialized byte can be accessed from a different control-flow path.
+    let mut capacity = 0u32;
+    let mut initialized = 0u32;
     loop {
         let op = words.word()?;
+        if capacity != 0 && op >= 14 && op <= 20 { return None; }
         match op {
+            20 => {
+                capacity = words.below(4097)?;
+                if capacity == 0 { return None; }
+                initialized = 0;
+                *heap = true;
+                allocate_page(&mut code, pc);
+            }
+            21 | 22 => {
+                let slot = words.below(pc)?;
+                let index = words.below(capacity)?;
+                if types[slot as usize] != BYTE || index > initialized { return None; }
+                let place = heap_byte(&mut code, pc, index);
+                if op == 21 {
+                    if index == initialized { initialized += 1; }
+                    code.push(&Statement::Store(place, Operand::Copy(slot)));
+                } else {
+                    if index == initialized { return None; }
+                    code.push(&Statement::Assign(slot, Rvalue::Load(place)));
+                }
+            }
+            23 => {
+                if capacity == 0 { return None; }
+                free_page(&mut code, pc);
+                capacity = 0;
+            }
             19 => {
                 let dst = words.below(pc)?;
                 let src = words.below(pc)?;
                 if types[dst as usize] != BYTE || types[src as usize] != BYTE { return None; }
                 *heap = true;
-                boxed_byte(&mut code, pc, dst, src);
+                allocate_page(&mut code, pc);
+                let place = heap_byte(&mut code, pc, 0);
+                code.push(&Statement::Store(place, Operand::Copy(src)));
+                let place = heap_byte(&mut code, pc, 0);
+                code.push(&Statement::Assign(dst, Rvalue::Load(place)));
+                free_page(&mut code, pc);
             }
             18 => {
                 code.push(&Statement::Abort(AbortKind::UserAbort));
@@ -196,6 +240,7 @@ fn function(words: &mut Input<'_>, id: u32, count: u32) -> Option<Named<PackedFu
         types.push(Ty::Usize);
         types.push(Ty::Bool);
         types.push(Ty::Unit);
+        types.push(Ty::NonNull);
     }
     let (parameters, variables) = types.split_at(argc);
     let f = Function {
@@ -346,14 +391,16 @@ fn incremental() -> Option<()> {
 fn main() -> u8 {
     let mut args = std::env::args();
     let _name = args.next_bytes();
+    let mut leaf_mode = false;
     let (compile, o3) = match args.next_bytes() {
         Some(flag) => {
             if flag == b"--incremental".as_slice() {
                 if args.next_bytes().is_some() { return 2; }
                 return if incremental().is_some() { 0 } else { 2 };
             }
+            leaf_mode = flag == b"--leaves".as_slice();
             let optimize = flag == b"--o3".as_slice();
-            if !optimize && flag != b"--compile".as_slice() { return 2; }
+            if !leaf_mode && !optimize && flag != b"--compile".as_slice() { return 2; }
             (true, optimize)
         }
         None => (false, false),
@@ -367,6 +414,7 @@ fn main() -> u8 {
         if input.len() + n > 64 * 1024 * 1024 { return 2; }
         input.extend_from_copies(&buf[..n]);
     }
-    let Some(result) = emit(&input, compile, o3) else { return 2 };
+    let result = if leaf_mode { hosted::leaves(&input) } else { emit(&input, compile, o3) };
+    let Some(result) = result else { return 2 };
     if write(&result).is_some() { 0 } else { 1 }
 }

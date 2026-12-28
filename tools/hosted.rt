@@ -1,0 +1,122 @@
+// Compile small independent Rust leaf functions using Quick directly.
+// The caller passes only scalar locals, no tables, addresses or unwind edges.
+use crate::{Input, binary, symbol, jump, COUNTER};
+use layout::{ItemMap, Layouts};
+use limits::CompilationConfig;
+use mir::{ArmBuf, BinaryOp, BodyBuf, Entry, Function, Generics, IntTy, List, Mode, Operand, Rvalue, Statement, Ty, UnaryOp};
+use x64_backend::Signatures;
+
+fn ty(tag: u32) -> Option<Ty> {
+    Some(match tag {
+        0 => Ty::Bool,
+        1 => Ty::Int(IntTy::U8),
+        2 => Ty::Int(IntTy::U16),
+        3 => Ty::Int(IntTy::U32),
+        4 => Ty::Int(IntTy::U64),
+        5 => Ty::Int(IntTy::I8),
+        6 => Ty::Int(IntTy::I16),
+        7 => Ty::Int(IntTy::I32),
+        8 => Ty::Int(IntTy::I64),
+        _ => return None,
+    })
+}
+
+fn one(words: &mut Input<'_>, quick: &mut flat::Backend) -> Option<Vec<u8>> {
+    let n = words.below(65)?;
+    let argc = words.below(7)?;
+    if argc >= n { return None; }
+    let mut types = Vec::new();
+    for _i in 0..n { types.push(ty(words.word()?)?); }
+    let count = words.below(33)?;
+    if count == 0 { return None; }
+    let mut arms = ArmBuf::new();
+    let mut single = BodyBuf::new();
+    for bb in 0..count {
+        let mut body = BodyBuf::new();
+        for _i in 0..words.below(129)? {
+            let op = words.word()?;
+            let dst = words.below(n)?;
+            let value = if op == 0 {
+                let bits = words.word()? as u64 | ((words.word()? as u64) << 32);
+                Rvalue::Operand(Operand::Constant(types[dst as usize], bits))
+            } else {
+                let x = words.below(n)?;
+                let t = types[x as usize];
+                let a = Operand::Copy(x);
+                match op {
+                    1 => Rvalue::Operand(a),
+                    2 => Rvalue::Unary(UnaryOp::Not, t, a),
+                    21 => Rvalue::Cast(t, types[dst as usize], a),
+                    _ => {
+                        let b = Operand::Copy(words.below(n)?);
+                        let operation = if op == 20 { BinaryOp::Mul(Mode::Wrapping) } else { binary(op)? };
+                        Rvalue::Binary(operation, t, a, b)
+                    }
+                }
+            };
+            body.push(&Statement::Assign(dst, value));
+        }
+        match words.word()? {
+            14 => body.push(&Statement::Return(Operand::Copy(argc))),
+            15 => jump(&mut body, n, words.below(count)?),
+            16 => {
+                let local = words.below(n)?;
+                let mut choices = ArmBuf::new();
+                for _case in 0..words.below(33)? {
+                    let bits = words.word()? as u128 | ((words.word()? as u128) << 32);
+                    let mut to = BodyBuf::new();
+                    jump(&mut to, n, words.below(count)?);
+                    choices.push_arm(List::new(&[bits]), &mut to);
+                }
+                let mut other = BodyBuf::new();
+                jump(&mut other, n, words.below(count)?);
+                body.push_switch(Operand::Copy(local), &mut choices, &mut other);
+            }
+            _ => return None,
+        }
+        if count == 1 { single = body; }
+        else { arms.push_arm(List::new(&[bb as u128]), &mut body); }
+    }
+    let mut body = BodyBuf::new();
+    if count == 1 {
+        body = single;
+    } else {
+        for i in argc..n {
+            body.push(&Statement::Assign(i, Rvalue::Operand(Operand::Constant(types[i as usize], 0))));
+        }
+        body.push(&Statement::Assign(n, Rvalue::Operand(Operand::Constant(COUNTER, 0))));
+        let mut invalid = BodyBuf::new();
+        invalid.push(&Statement::Unreachable);
+        let mut dispatch = BodyBuf::new();
+        dispatch.push_switch(Operand::Copy(n), &mut arms, &mut invalid);
+        body.push_loop(&mut dispatch);
+        types.push(COUNTER);
+    }
+    let (args, vars) = types.split_at(argc as usize);
+    let f = Function {
+        generics: Generics { parameter_count: 0, terms: List::empty() },
+        parameters: List::new(args), variables: List::new(vars), result: vars[0],
+        entry: Entry::Start, body: body.as_body(),
+    };
+    let items = ItemMap::new(CompilationConfig::default());
+    let layouts = Layouts::new(&f.generics, &mut &items).ok()?;
+    if let Some(result) = quick.compile(symbol(0), &f, &layouts, &Signatures::new())
+        && result.code.relocations().is_empty() {
+        return Some(result.code.bytes().to_vec());
+    }
+    Some(Vec::new())
+}
+
+pub fn leaves(input: &[u8]) -> Option<Vec<u8>> {
+    let mut words = Input { data: input, pos: 0 };
+    if words.word()? != 0x324c5352 { return None; }
+    let mut quick = flat::Backend::new();
+    let mut out = Vec::new();
+    for _id in 0..words.below(65536)? {
+        let code = one(&mut words, &mut quick)?;
+        out.extend_from_copies(&(code.len() as u32).to_le_bytes());
+        out.extend_from_copies(&code);
+    }
+    if words.pos != input.len() { return None; }
+    Some(out)
+}
