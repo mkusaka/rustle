@@ -34,7 +34,8 @@ fn prepare_va_list(fx: &mut FunctionCx<'_, '_, '_>) -> (usize, usize) {
             continue;
         }
         let ty = p.value_type;
-        if ty == types::F32 || ty == types::F64 {
+        // A fixed 128-bit SIMD operand consumes a single XMM register.
+        if ty == types::F32 || ty == types::F64 || (ty.is_vector() && ty.bytes() == 16) {
             fp += 1;
         } else if ty.is_int() {
             gp += if ty == types::I128 { 2 } else { 1 };

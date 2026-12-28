@@ -75,14 +75,18 @@ class CraneliftCLI(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue("expected the matching Cranelift component" in result.stderr)
 
-    def test_daemon_delta(self):
+    def daemon_links(self):
         self.require_clif()
         links = self.root / "links"
         self.env.update(RUSTLE_MODE="daemon", RUSTLE_SOCKET=str(self.root / "ipc/d"),
-                        CARGO_PROFILE_DEV_DEBUG="0", CARGO_INCREMENTAL="0",
-                        RUSTLE_LINK_TRACE=str(links))
+                        CARGO_PROFILE_DEV_DEBUG="0", RUSTLE_LINK_TRACE=str(links))
         self.addCleanup(subprocess.run, [ROOT / "bin/rustle-driver", "daemon", "stop"],
                         env=self.env, capture_output=True, timeout=15)
+        return links
+
+    def test_daemon_delta(self):
+        links = self.daemon_links()
+        self.env["CARGO_INCREMENTAL"] = "0"
         source = self.root / "src/main.rs"
         app = ('#[inline(never)] pub fn transform(x:u8)->u8 { x ^ 3 }\n'
                '#[inline(never)] pub fn unchanged(x:u8)->u8 { x ^ 9 }\n'
@@ -105,6 +109,49 @@ class CraneliftCLI(unittest.TestCase):
                 self.assertFalse(event["hit"])
             elif event["hit"]:
                 self.assertEqual(event["changed"], 1)
+
+    def test_daemon_libtest_and_doctest_after_edit(self):
+        links = self.daemon_links()
+        (self.root / "src/main.rs").unlink()
+        library = self.root / "src/lib.rs"
+        original = """/// ```
+/// assert_eq!(clif_app::flip(41), 42);
+/// ```
+#[inline(never)] pub fn flip(x:u8)->u8 { x ^ 3 }
+#[test] fn same_value() { assert_eq!(flip(41), 42); }
+"""
+
+        def passing(code):
+            library.write_text(code)
+            result = self.invoke("test")
+            self.assertTrue("same_value ... ok" in result.stdout)
+            self.assertTrue("src/lib.rs - flip" in result.stdout)
+            self.assertEqual(result.stdout.count("1 passed"), 2)
+            self.assertTrue("rustle-clif: rustdoc" in result.stderr)
+            self.assertTrue("rustle-leaves: " in result.stderr)
+            traces = [json.loads(line[8:]) for line in result.stderr.splitlines()
+                      if line.startswith("rustle: {")]
+            self.assertTrue(traces and all(t["backend"] == "cranelift" and
+                                          not t["llvm"] and not t["llvm_items"] for t in traces))
+
+        passing(original)
+        self.assertTrue(links.is_file())
+        before = len(links.read_text().splitlines())
+        edited = original.replace("^ 3", "^ 1")
+        library.write_text(edited)
+        failed = self.invoke("test", ok=False)
+        self.assertTrue("same_value ... FAILED" in failed.stdout and "left: 40" in failed.stdout)
+        events = links.read_text().splitlines()[before:]
+        self.assertTrue(events)
+        event = json.loads(events[-1])
+        if event["hit"]:
+            self.assertEqual(event["changed"], 1)
+
+        # Cargo stops at a failing libtest. Run rustdoc separately against
+        # the same changed rlib before updating either expectation.
+        doc = self.invoke("test", "--doc", ok=False)
+        self.assertTrue("src/lib.rs - flip" in doc.stdout and "left: 40" in doc.stdout)
+        passing(edited.replace("42", "40"))
 
     def test_watch_run_recovers_after_failed_edit(self):
         self.require_clif()

@@ -135,3 +135,24 @@ __asm__(".pushsection .text\n"
         "and $63, %eax\n"
         "ret\n"
         ".popsection\n");
+
+// One fixed XMM argument, one over-aligned stack argument, a hidden
+// return pointer and two different unnamed register classes.
+typedef int64_t Vec2 __attribute__((vector_size(16)));
+extern Triple rust_vector(Vec2, CacheLine, ...);
+
+Triple c_vector(Vec2 v, CacheLine line, ...) {
+    va_list ap;
+    va_start(ap, line);
+    int64_t n = va_arg(ap, int64_t);
+    double f = va_arg(ap, double);
+    CacheLine extra = va_arg(ap, CacheLine);
+    va_end(ap);
+    return (Triple){v[0] + v[1], line.lo + 2*line.hi, n + (int64_t)f + extra.hi};
+}
+
+Triple call_vector(void) {
+    Vec2 v = {2, 4};
+    CacheLine line = {5, 6};
+    return rust_vector(v, line, INT64_C(7), 8.0);
+}

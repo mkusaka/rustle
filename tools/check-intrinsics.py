@@ -413,6 +413,17 @@ def simd(root):
             operations[f"avx512bf16.{op}.{bits}"] = f"v{op} {reg}0, {reg}{src}, {reg}{src+1}"
         if half:
             operations[f"avx512bf16.cvtneps2bf16.{bits}"] = f"vcvtneps2bf16 {half}0, {reg}0"
+    for bits, reg in ((128, "xmm"), (256, "ymm"), (512, "zmm")):
+        for op in ("vgf2p8mulb", "vgf2p8affineqb", "vgf2p8affineinvqb"):
+            name = f"{op}.{bits}"
+            # The 128-bit stdarch entry requires GFNI but not AVX.
+            operations[name] = (f"{op[1:]} xmm0, xmm1" if bits == 128 else
+                                f"{op} {reg}0, {reg}0, {reg}1")
+            if "affine" in op:
+                controls[name] = "Byte"
+        if bits > 128:
+            for op in ("aesenc", "aesenclast", "aesdec", "aesdeclast"):
+                operations[f"aesni.{op}.{bits}"] = f"v{op} {reg}0, {reg}0, {reg}1"
     # Masked register operations use the old destination (argument 1)
     # to preserve disabled lanes, including the tail of a compression.
     for bits, reg in ((128, "xmm"), (256, "ymm"), (512, "zmm")):
@@ -617,6 +628,90 @@ def simd(root):
                 InlineAsmOptions::NOSTACK | InlineAsmOptions::PURE | InlineAsmOptions::NOMEM,
             );
         }
+        // AVX-NE-CONVERT ignores MXCSR. Use integer operations to avoid
+        // exceptions, changes to the rounding mode or flushing FP16 inputs.
+        "llvm.x86.vbcstnebf162ps128" | "llvm.x86.vbcstnebf162ps256"
+        | "llvm.x86.vbcstnesh2ps128" | "llvm.x86.vbcstnesh2ps256"
+        | "llvm.x86.vcvtneebf162ps128" | "llvm.x86.vcvtneebf162ps256"
+        | "llvm.x86.vcvtneobf162ps128" | "llvm.x86.vcvtneobf162ps256"
+        | "llvm.x86.vcvtneeph2ps128" | "llvm.x86.vcvtneeph2ps256"
+        | "llvm.x86.vcvtneoph2ps128" | "llvm.x86.vcvtneoph2ps256" => {
+            intrinsic_args!(fx, args => (ptr); intrinsic);
+            let base = ptr.load_scalar(fx);
+            let (lanes, _) = ret.layout().ty.simd_size_and_type(fx.tcx);
+            let layout = fx.layout_of(fx.tcx.types.f32);
+            let broadcast = intrinsic.contains("vbcst");
+            let odd = intrinsic.contains("vcvtneo");
+            // Finish all loads before writing a possibly aliased result.
+            let inputs: Vec<_> = (0..if broadcast { 1 } else { lanes }).map(|i| {
+                let offset = 4 * i + if odd { 2 } else { 0 };
+                fx.bcx.ins().load(types::I16, MemFlagsData::new(), base, offset as i32)
+            }).collect();
+            for i in 0..lanes {
+                let word = inputs[if broadcast { 0 } else { i as usize }];
+                let x = fx.bcx.ins().uextend(types::I32, word);
+                let high = fx.bcx.ins().ishl_imm_u(x, 16);
+                let sign = fx.bcx.ins().band_imm_u(high, 0x8000_0000_i64);
+                let mag = fx.bcx.ins().band_imm_u(x, 0x7fff);
+                let bits = if intrinsic.contains("bf16") {
+                    let tiny = fx.bcx.ins().icmp_imm_u(IntCC::UnsignedLessThan, mag, 128);
+                    fx.bcx.ins().select(tiny, sign, high)
+                } else {
+                    let shifted = fx.bcx.ins().ishl_imm_u(mag, 13);
+                    let normal = fx.bcx.ins().iadd_imm_u(shifted, 112 << 23);
+                    let inf = fx.bcx.ins().iconst(types::I32, 0x7f80_0000);
+                    let nan = fx.bcx.ins().bor_imm_u(shifted, 0x7fc0_0000);
+                    let is_nan = fx.bcx.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, mag, 0x7c00);
+                    let special = fx.bcx.ins().select(is_nan, nan, inf);
+                    let finite = fx.bcx.ins().icmp_imm_u(IntCC::UnsignedLessThan, mag, 0x7c00);
+                    let value = fx.bcx.ins().select(finite, normal, special);
+                    // For subnormal mantissa m, the magnitude is m * 2^-24.
+                    // Shift its leading one into bit 23, adding one to the
+                    // provisional exponent when the two fields are summed.
+                    let zeros = fx.bcx.ins().clz(mag);
+                    let bias = fx.bcx.ins().iconst(types::I32, 133);
+                    let exponent = fx.bcx.ins().isub(bias, zeros);
+                    let scale = fx.bcx.ins().ishl_imm_u(exponent, 23);
+                    let eight = fx.bcx.ins().iconst(types::I32, 8);
+                    let count = fx.bcx.ins().isub(zeros, eight);
+                    let fraction = fx.bcx.ins().ishl(mag, count);
+                    let tiny = fx.bcx.ins().iadd(scale, fraction);
+                    let is_zero = fx.bcx.ins().icmp_imm_u(IntCC::Equal, mag, 0);
+                    let tiny = fx.bcx.ins().select(is_zero, mag, tiny);
+                    let subnormal = fx.bcx.ins().icmp_imm_u(IntCC::UnsignedLessThan, mag, 1024);
+                    let abs = fx.bcx.ins().select(subnormal, tiny, value);
+                    fx.bcx.ins().bor(sign, abs)
+                };
+                let value = fx.bcx.ins().bitcast(types::F32, MemFlagsData::new(), bits);
+                ret.place_lane(fx, i).write_cvalue(fx, CValue::by_val(value, layout));
+            }
+        }
+        "llvm.x86.vcvtneps2bf16128" | "llvm.x86.vcvtneps2bf16256" => {
+            intrinsic_args!(fx, args => (a); intrinsic);
+            let (lanes, _) = a.layout().ty.simd_size_and_type(fx.tcx);
+            let layout = fx.layout_of(fx.tcx.types.u16);
+            for i in 0..8 {
+                let word = if i >= lanes {
+                    fx.bcx.ins().iconst(types::I16, 0)
+                } else {
+                    let x = a.value_typed_lane(fx, fx.tcx.types.u32, i).load_scalar(fx);
+                    let mag = fx.bcx.ins().band_imm_u(x, 0x7fff_ffff);
+                    let top = fx.bcx.ins().ushr_imm_u(x, 16);
+                    let sign = fx.bcx.ins().band_imm_u(top, 0x8000);
+                    let tiny = fx.bcx.ins().icmp_imm_u(IntCC::UnsignedLessThan, mag, 0x0080_0000);
+                    let nan = fx.bcx.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, mag, 0x7f80_0000);
+                    let quiet = fx.bcx.ins().bor_imm_u(top, 0x0040);
+                    let odd = fx.bcx.ins().band_imm_u(top, 1);
+                    let bias = fx.bcx.ins().iadd_imm_u(odd, 0x7fff);
+                    let sum = fx.bcx.ins().iadd(x, bias);
+                    let rounded = fx.bcx.ins().ushr_imm_u(sum, 16);
+                    let value = fx.bcx.ins().select(nan, quiet, rounded);
+                    let value = fx.bcx.ins().select(tiny, sign, value);
+                    fx.bcx.ins().ireduce(types::I16, value)
+                };
+                ret.place_lane(fx, i).write_cvalue(fx, CValue::by_val(word, layout));
+            }
+        }
         "llvm.x86.avx512.vp2intersect.d.128" | "llvm.x86.avx512.vp2intersect.d.256"
         | "llvm.x86.avx512.vp2intersect.d.512" | "llvm.x86.avx512.vp2intersect.q.128"
         | "llvm.x86.avx512.vp2intersect.q.256" | "llvm.x86.avx512.vp2intersect.q.512" => {
@@ -753,7 +848,10 @@ def simd(root):
                 fx, &[InlineAsmTemplatePiece::String(op.to_owned().into())], &[], InlineAsmOptions::NOSTACK,
             );
         }
-        "llvm.x86.sse.ldmxcsr" | "llvm.x86.sse.stmxcsr" | "llvm.x86.sse2.clflush" => {
+        "llvm.x86.sse.ldmxcsr" | "llvm.x86.sse.stmxcsr" | "llvm.x86.sse2.clflush"
+        | "llvm.x86.clflushopt"
+        | "llvm.x86.fxsave" | "llvm.x86.fxsave64"
+        | "llvm.x86.fxrstor" | "llvm.x86.fxrstor64" => {
             intrinsic_args!(fx, args => (addr); intrinsic);
             let value = addr.load_scalar(fx);
             let op = intrinsic.rsplit('.').next().unwrap();
@@ -763,6 +861,27 @@ def simd(root):
                     reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::ax)), value,
                 }],
                 InlineAsmOptions::NOSTACK,
+            );
+        }
+        "llvm.x86.xsave" | "llvm.x86.xsave64"
+        | "llvm.x86.xsavec" | "llvm.x86.xsavec64"
+        | "llvm.x86.xsaveopt" | "llvm.x86.xsaveopt64"
+        | "llvm.x86.xrstor" | "llvm.x86.xrstor64" => {
+            // stdarch passes the user state mask in high, low order.
+            // Keep supervisor-only forms on the unsupported path.
+            intrinsic_args!(fx, args => (addr, high, low); intrinsic);
+            let input = |r, value| CInlineAsmOperand::In {
+                reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(r)), value,
+            };
+            let operands = [
+                input(X86InlineAsmReg::cx, addr.load_scalar(fx)),
+                input(X86InlineAsmReg::dx, high.load_scalar(fx)),
+                input(X86InlineAsmReg::ax, low.load_scalar(fx)),
+            ];
+            let op = intrinsic.rsplit('.').next().unwrap();
+            codegen_inline_asm_inner(
+                fx, &[InlineAsmTemplatePiece::String(format!("{op} [rcx]").into())],
+                &operands, InlineAsmOptions::NOSTACK,
             );
         }
         "llvm.x86.sse2.maskmov.dqu" => {
@@ -1189,7 +1308,7 @@ fn main() {{
 '''
         reject(name, source, "error: SSE4.2 string comparison requires a constant control")
 
-        for test in ("simd", "vnni", "x86-bits"):
+        for test in ("simd", "vnni", "x86-bits", "neconvert", "x86-hardware"):
             binary = Path(folder) / test
             subprocess.run(
                 [*cmd, "--edition=2024", "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",

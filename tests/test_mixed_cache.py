@@ -100,6 +100,25 @@ class MixedCache(unittest.TestCase):
         lib.write_bytes(archive(native=b"edit"))
         self.assertNotEqual(before, mixed.manifest(self.msg))
 
+    def test_quick_member_with_gnu_long_name(self):
+        lib = self.root / "libdemo.rlib"
+        names = member("//", b"demo.rustle_quick.rcgu.o/\n")
+        offset = 8 + len(member("/", bytes(8) + b"_Ranswer\0")) + len(names)
+        index = member("/", struct.pack(">II", 1, offset) + b"_Ranswer\0")
+
+        def read(body):
+            raw = b"!<arch>\n" + index + names + member("/0", b"\x7fELF" + body)
+            lib.write_bytes(raw)
+            code = {}
+            key = mixed.archive_key(lib, code)
+            self.assertEqual(lib.read_bytes(), raw)
+            self.assertEqual(code, {b"_Ranswer": body[-1:]})
+            return key
+
+        original = read(b"abcA")
+        self.assertEqual(original, read(b"abcB"))
+        self.assertNotEqual(original, read(b"xyzA"))
+
     def test_unsupported_archives_request_real_link_without_recording(self):
         lib = self.root / "libdemo.rlib"
         self.msg["args"].append(str(lib))

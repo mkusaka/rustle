@@ -50,6 +50,8 @@ def symbols(data, relocatable):
 
 def object_key(data, quick, code):
     if quick:
+        # Only Quick objects need a mutable copy to mask the function bytes.
+        data = bytearray(data)
         for name, offset, size in symbols(data, True):
             check(name.startswith(b"_R") and name not in code)
             code[name] = bytes(data[offset:offset+size])
@@ -63,6 +65,7 @@ def archive_key(path, code):
     """
     raw = path.read_bytes()
     check(raw.startswith(b"!<arch>\n"))
+    view = memoryview(raw)
     pos = 8
     members = []
     names = b""
@@ -74,15 +77,15 @@ def archive_key(path, code):
         name = header[:16].rstrip()
         length = int(header[48:58])
         check(0 <= length <= len(raw)-pos-60)
-        data = raw[pos+60:pos+60+length]
+        data = view[pos+60:pos+60+length]
         offset = pos
         pos += 60 + length + length % 2
         if name == b"/":
             check(index is None)
-            index = data
+            index = bytes(data)
             continue
         if name == b"//":
-            names = data
+            names = bytes(data)
             continue
         if name.startswith(b"/"):
             start = int(name[1:])
@@ -92,9 +95,9 @@ def archive_key(path, code):
             name = name.removesuffix(b"/")
         if name in (b"lib.rmeta", b"lib.rmeta-link"):
             continue
-        check(name.endswith(b".rcgu.o") and data.startswith(b"\x7fELF"))
+        check(name.endswith(b".rcgu.o") and data[:4] == b"\x7fELF")
         offsets[offset] = len(members)
-        members.append(object_key(bytearray(data), b".rustle_quick." in name, code))
+        members.append(object_key(data, b".rustle_quick." in name, code))
     check(index and pos == len(raw))
     count, = struct.unpack_from(">I", index)
     check(count <= len(index)//4-1)
@@ -319,7 +322,7 @@ def manifest(msg, bfd_cache=None):
                 key.append((arg, st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns))
                 continue
             check(path.suffix == ".o")
-            data = bytearray(path.read_bytes())
+            data = path.read_bytes()
             check(not bfd or data.startswith(b"\x7fELF"))
             key.append(object_key(data, ".rustle_quick." in path.name, code))
     check(output and code)

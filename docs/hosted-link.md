@@ -1,29 +1,118 @@
 # Incremental links for hosted Rust
 
-This opt-in development mode keeps LLVM, the system runtime and normal Cargo dependency tracking. It can skip the final linker when only the machine code in existing Quick functions changes. It works with the native Rustle CLI and pinned x86-64 Linux toolchain. Use a trusted workspace, compiler, linker, local daemon and build directory.
+When only the instructions of existing Quick functions change, the Rustle
+daemon can skip the final linker. Cargo still decides which crates to rebuild.
+On x86-64 Linux the [portable toolchain](cranelift-cli.md) uses Cranelift
+for the remaining code and GCC with GNU ld.bfd for linking. The hosted
+compatibility engine uses LLVM and lld.
 
-After [setup](../README.md#build-and-run), run the following in a regular Cargo package. Keep the environment and compiler tools fixed for a session.
+## Try a source edit
+
+After activating the portable toolchain or completing the
+[hosted setup](../README.md#build-and-run), run the following in a trusted
+Cargo workspace. Keep the compiler, tools and environment fixed.
 
 ```sh
 export RUSTLE_MODE=daemon RUSTLE_TRACE=1
-export RUSTLE_LINK_TRACE="$PWD/target/rustle-links.jsonl"
 mkdir -p target
+export RUSTLE_LINK_TRACE="$PWD/target/rustle-links.jsonl"
 cargo rustle run
-# Edit a leaf and rerun, or use cargo rustle watch --run.
+# Edit a leaf function and rerun, or use cargo rustle watch --run.
 cargo rustle run
 cargo rustle test
 RUSTLE_ENGINE=direct cargo rustle daemon stop
+unset RUSTLE_MODE RUSTLE_TRACE RUSTLE_LINK_TRACE
 ```
 
-Use a private directory for a custom `RUSTLE_SOCKET`. The hosted daemon shares the direct engine's endpoint. Restart after changing Rustle, the adapter, native tools or the host environment. Run `unset RUSTLE_MODE` before using `--release`. Release builds require one-shot code generation. A custom linker, configurations that require the Python planner and unsupported link inputs can disable incremental links.
+The daemon shares the direct engine's endpoint. For a private session, set
+`RUSTLE_SOCKET` to a socket in a directory owned by you with mode 0700.
+Keep the socket and link log outside watched sources. Restart the daemon
+after changing Rustle, the adapter, native tools or the host environment.
+Use one-shot builds for release artifacts.
 
-## Reuse criteria
+## When the linker can be skipped
 
-1. The plugin visits optimized MIR and checks the [Rust ABI](abi.md). It sends the daemon hashes of the eligible function packets. The daemon requests only missing bodies, deduplicates them, and sends one RSL2 batch to a persistent Quick adapter. It returns the machine code for the full selected set. Rustc still runs its frontend and LLVM still processes other codegen units.
-2. The first link runs the system compiler driver with lld. Rustle asks for its dependency file and disables the ELF build ID for cacheable images to avoid stale IDs. The daemon verifies each selected symbol's bytes and size in the executable. Unsupported inputs and missing symbols force normal links.
-3. The cache compares the output path, ordered arguments, selected environment, tool and dependency file identities, native object bytes, and Quick object layout. For ordinary GNU Rust archives up to 16 MiB outside the sysroot, it checks the symbol index and native members in order. Rust metadata is consumed by rustc. Larger archives and sysroot rlibs use device, inode, size and timestamps. A new relocation, changed code size, different LLVM bytes or a changed dependency requires a full link.
-4. On a match the daemon replaces only affected instructions in a private snapshot. Publication always uses an atomic rename. Previously running executables and existing hard links retain their old bytes. Filesystems without reflink support need a sparse copy, which can approach the full executable size. The daemon keeps up to four images of up to 64 MiB each and 4,096 Quick entries. Normal links remain available after cache eviction.
+1. Rustc processes the crate and the plugin checks optimized MIR against
+   the [Rust ABI](abi.md). The daemon requests only missing bodies by hash,
+   deduplicates them and submits one RSL2 batch to a persistent Quick
+   adapter. It returns machine code for the full selection. The plugin
+   writes a relocatable ELF object directly, with one 16-byte-aligned text
+   section per function and the requested symbol visibility.
+2. A cacheable first link runs the local compiler driver. Rustle requests
+   a linker dependency file and disables the ELF build ID to avoid stale
+   IDs. The daemon checks that every selected function has a unique,
+   non-overlapping range with matching bytes and size in the linked image.
+   Missing symbols, relocations in a Quick object or unsupported layouts
+   prevent reuse.
+3. On each request the daemon checks the output path, working directory,
+   ordered arguments, selected environment, tool identities, dependencies,
+   native object contents and Quick object layout. Only Quick function
+   bytes are masked for comparison. Changes to code size, other executable
+   code or linker inputs require a new link.
+4. For ordinary GNU rlibs up to 16 MiB outside the toolchain's `rustlib`
+   tree, Rustle checks the symbol index and native members in order.
+   Rustc consumes the Rust metadata. The daemon hashes native members
+   directly from the archive buffer and copies Quick members before masking
+   them. Larger archives and toolchain rlibs use device, inode, size,
+   ctime and mtime.
 
-The optional link log records `hit`, the number of changed functions, and logical patch and physical copy counts. A hit skips the linker. A full link can still benefit from cached Quick results. The `rustle-leaves` line records sent and reused bodies. Cargo can replay old compiler diagnostics for fresh targets. The cache is a local development optimization. It assumes stable system search paths, startup objects, tools, filesystem semantics and compiler options. Use the default one-shot route for release artifacts.
+### GNU linker checks
 
-[Integration tests](../tests/test_hosted_link.py) exercise direct and cross-crate edits, reverting to a cached body, preservation of old hard links and an LLVM-side edit. [Cache tests](../tests/test_mixed_cache.py) cover native inputs and dependency changes. Run `python3 tools/bench-hosted-edits.py --fetch` to compare source edits against stock Cargo.
+Rustle selects `gcc -fuse-ld=bfd` for Cranelift. The daemon checks that
+`gcc` and `ld.bfd` resolve to the system tools on each request. It caches
+discovery of compiler helpers, search paths and system libraries, then
+checks their identities again before reuse. It also tracks missing search
+directories and library candidates that could shadow an earlier resolution.
+An ambiguous toolchain override, unfamiliar option or unsupported search
+path requests a regular link.
+
+The GNU dependency parser requires the output rule and matching phony rules,
+all explicit objects and rlibs, and the expected startup and runtime inputs.
+Incomplete dependency data leaves the linked program usable but uncached.
+Cargo test harnesses use the same path as binaries. Rustdoc runs doctests
+separately against the rebuilt library.
+
+## Publication and cost
+
+The daemon retains up to four images of at most 64 MiB each and 4,096 Quick
+entries. For a link hit it patches a private snapshot and publishes a new
+file by atomic rename. A running program or an old hard link keeps its
+original bytes. Writing through a shared mapping of the published executable
+would violate that guarantee.
+
+When supported, a private reflink snapshot allows a copy-on-write update even
+after Cargo removes the old output. Otherwise Rustle copies nonzero pages
+to a temporary file and applies the edits. A dense executable may require
+copying nearly its entire size for one changed function. In the JSON link
+log, `hit` means the final linker was skipped. Compare `changed` and
+`patch_bytes` with `copied_bytes` and `cloned_bytes` to see the publication
+cost. These are logical byte counts. Actual disk I/O depends on the filesystem.
+The separate `rustle-leaves` trace reports sent and reused function bodies.
+Cargo may replay diagnostics for fresh targets.
+
+## Verification and timing
+
+Run the cache and publication tests from the repository root.
+
+```sh
+PYTHONPATH=tests:. python3 -m unittest test_mixed_cache test_bfd_cache test_daemon
+```
+
+[GNU linker tests](../tests/test_bfd_cache.py) link and execute small programs,
+including a search-path shadow, an edited rlib and a preserved old hard link.
+[Cranelift tests](../tests/test_cranelift_cli.py) also check that a leaf edit
+reaches both libtest and doctests, including failure and recovery.
+
+For an end-to-end comparison, use a shell with stock Cargo and rustup on
+`PATH` and supply the staged host and product directories explicitly.
+
+```sh
+python3 tools/bench-hosted-edits.py --host target/host --portable target/portable --fetch
+```
+
+The benchmark warms each mode once, rotates the run order, times from source
+write through process exit and checks the output after timing. It compares
+stock Cargo, one-shot Rustle and daemon Rustle with separate targets,
+incremental compilation enabled and debug info disabled. The workloads change a mask
+in a 32-function program and a predicate exercised by a shlex unit test.
+A link hit alone does not establish an end-to-end speedup.

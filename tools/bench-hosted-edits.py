@@ -63,7 +63,8 @@ fn edit_probe() {
 def run(case, mode, env, step, link):
     root, source, edits, args = case
     text, expected = edits[step]
-    command = ["cargo", CRATES["TOOLCHAIN"]]
+    portable = env.get("RUSTLE_ENGINE") == "cranelift"
+    command = ["cargo"] if portable else ["cargo", CRATES["TOOLCHAIN"]]
     if mode != "llvm":
         command.append("rustle")
     command.extend([args[0], "--offline", "--quiet", "--target", CRATES["TARGET"], *args[1:]])
@@ -90,6 +91,8 @@ def run(case, mode, env, step, link):
     quick = sum(u["rattle_functions"] for u in units)
     if mode != "llvm" and (not quick or not all(u["hosted"] for u in units)):
         raise RuntimeError(f"{label} missing Quick compilation")
+    if portable and any(u["backend"] != "cranelift" or u["llvm"] or u["llvm_items"] for u in units):
+        raise RuntimeError(f"{label} unexpected code generator")
     result = dict(ms=elapsed, quick=quick)
     if mode == "daemon":
         leaves = traces("rustle-leaves: ")
@@ -110,14 +113,19 @@ def measure(root, name, options, env):
     cases = {m: fixture(root / m, archive, n + 1) for m in MODES}
     samples = {m: [] for m in MODES}
     link = root / "links"
-    daemon = dict(env, RUSTLE_MODE="daemon", RUSTLE_SOCKET=str(root / "ipc" / "d"),
+    compiler = env
+    if options.portable:
+        environment = runpy.run_path(str(ROOT / "tools/check-portable-edits.py"))["environment"]
+        compiler = environment(options.host.resolve(strict=True), options.portable.resolve(strict=True), False)
+    daemon = dict(compiler, RUSTLE_MODE="daemon", RUSTLE_SOCKET=str(root / "ipc" / "d"),
                   RUSTLE_LINK_TRACE=str(link))
+    runners = {"llvm": env, "hosted": compiler, "daemon": daemon}
     try:
         for step in range(n + 1):
             # Rotate the first mode each round, including a discarded cold build.
             shift = step % len(MODES)
             for m in MODES[shift:] + MODES[:shift]:
-                row = run(cases[m], m, daemon if m == "daemon" else env, step, link)
+                row = run(cases[m], m, runners[m], step, link)
                 if step:
                     samples[m].append(row)
     finally:
@@ -136,6 +144,8 @@ def measure(root, name, options, env):
                       quick_per_edit=counts.pop())
         if mode == "daemon":
             result.update({k: sum(r[k] for r in rows) for k in ("hit", "changed", "sent", "reused")})
+        if options.portable and mode != "llvm":
+            result["mode"] = "cranelift" if mode == "hosted" else "cranelift-daemon"
         print(json.dumps(result), flush=True)
 
 
@@ -144,6 +154,8 @@ if __name__ == "__main__":
     parser.add_argument("-n", type=int, default=30)
     parser.add_argument("--package", choices=("std", "shlex"), action="append")
     parser.add_argument("--fetch", action="store_true")
+    parser.add_argument("--portable", type=Path, help="compare a staged Rustle product to stock Cargo")
+    parser.add_argument("--host", type=Path, default=ROOT / "target/host")
     options = parser.parse_args()
     if not 1 <= options.n <= 799:
         parser.error("use 1..799 edits so each synthetic mask has three digits")
