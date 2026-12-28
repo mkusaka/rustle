@@ -74,6 +74,13 @@ fn bare_file(source: &Path) -> bool {
     false
 }
 
+// Keep TOML bare keys intact so a dependency like rustc-std-workspace-core
+// stays on the fast path. Ambiguous matches can still use Cargo metadata.
+fn mentions_workspace(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+        .any(|token| token == "workspace")
+}
+
 // Bare applications consume MIR from dependency rlibs. Give their entire
 // graph the same abort policy, including workspace members compiled before
 // the final rustc wrapper sees the binary. Preserve the single-Cargo fast
@@ -92,7 +99,7 @@ fn bare_project(flags: &[String]) -> Result<bool> {
     let Some(text) = fs::read_to_string(manifest).ok() else {
         return Ok(false);
     };
-    if !text.contains("workspace")
+    if !mentions_workspace(&text)
         && !text.contains("[[bin]]")
         && !dir.join("src/bin").exists()
         && !flags.iter().any(|f| {
@@ -365,7 +372,7 @@ fn base_dir(flags: &[String], cargo_home: &Path) -> Result<Option<PathBuf>> {
         return Ok(None);
     }
     let text = fs::read_to_string(manifest.as_path())?;
-    if text.contains("workspace") && !text.lines().any(|line| line.trim() == "[workspace]") {
+    if mentions_workspace(&text) && !text.lines().any(|line| line.trim() == "[workspace]") {
         return Ok(None);
     }
     Ok(Some(dir.join("target")))
@@ -786,6 +793,39 @@ fn main() -> ExitCode {
         Err(err) => {
             eprintln!("rustle: {err}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mentions_workspace;
+
+    #[test]
+    fn dependency_names_are_not_workspace_keys() {
+        for text in [
+            r#"package = "rustc-std-workspace-core""#,
+            "[dependencies.rustc-std-workspace-core]",
+            "local_workspace = '1'",
+            "workspace2 = '1'",
+        ] {
+            assert!(!mentions_workspace(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn workspace_tables_and_inheritance() {
+        for text in [
+            "[workspace]",
+            "[workspace.dependencies]",
+            r#"["workspace".package]"#,
+            "['workspace']",
+            "workspace = '..'",
+            "edition.workspace = true",
+            r#"version."workspace" = true"#,
+            "dep = { 'workspace' = true }",
+        ] {
+            assert!(mentions_workspace(text), "{text}");
         }
     }
 }

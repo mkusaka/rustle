@@ -58,29 +58,29 @@
       "package": "cfg-if-1.0.5",
       "command": "test --test xcrate",
       "mode": "llvm",
-      "clean_ms": 337.53,
+      "clean_ms": 422.45,
       "hosted_units": 0,
       "llvm_items": null,
       "rattle_functions": 0,
       "passed": 1,
       "ignored": 0,
       "samples": 30,
-      "fresh_ms": 29.33,
-      "fresh_p95_ms": 68.37
+      "fresh_ms": 22.29,
+      "fresh_p95_ms": 35.82
     },
     {
       "package": "cfg-if-1.0.5",
       "command": "test --test xcrate",
       "mode": "hosted",
-      "clean_ms": 1570.61,
+      "clean_ms": 427.62,
       "hosted_units": 2,
       "llvm_items": 41,
       "rattle_functions": 1,
       "passed": 1,
       "ignored": 0,
       "samples": 30,
-      "fresh_ms": 154.85,
-      "fresh_p95_ms": 335.96
+      "fresh_ms": 32.34,
+      "fresh_p95_ms": 43.62
     },
     {
       "package": "rustfilt-0.2.2",
@@ -200,7 +200,7 @@
       "package": "cfg-if-1.0.5",
       "command": "test --test xcrate",
       "mode": "llvm",
-      "clean_ms": 278.72,
+      "clean_ms": 283.46,
       "hosted_units": 0,
       "llvm_items": null,
       "rattle_functions": 0,
@@ -208,14 +208,14 @@
       "ignored": 0,
       "rebuilt_artifacts": 30,
       "samples": 30,
-      "dirty_ms": 277.82,
-      "dirty_p95_ms": 542.55
+      "dirty_ms": 201.14,
+      "dirty_p95_ms": 395.63
     },
     {
       "package": "cfg-if-1.0.5",
       "command": "test --test xcrate",
       "mode": "hosted",
-      "clean_ms": 1102.43,
+      "clean_ms": 375.05,
       "hosted_units": 2,
       "llvm_items": 41,
       "rattle_functions": 1,
@@ -223,8 +223,8 @@
       "ignored": 0,
       "rebuilt_artifacts": 30,
       "samples": 30,
-      "dirty_ms": 608.18,
-      "dirty_p95_ms": 1390.12
+      "dirty_ms": 256.31,
+      "dirty_p95_ms": 363.21
     },
     {
       "package": "rustfilt-0.2.2",

@@ -8,11 +8,13 @@ The mixed backend ran unchanged crates.io sources on x86-64 Linux with nightly-2
 |---|---|---:|---:|---:|---:|---:|---:|
 | autocfg-1.5.0 | `run --example versions` | 0 | 700 | 109.63 | 130.00 | 340.23 | 347.24 |
 | autocfg-1.5.0 | `test --lib` | 0 | 162 | 27.71 | 48.02 | 324.22 | 353.90 |
-| cfg-if-1.0.5 | `test --test xcrate` | 1 | 41 | 29.33 | 154.85 | 277.82 | 608.18 |
+| cfg-if-1.0.5 | `test --test xcrate` | 1 | 41 | 22.29 | 32.34 | 201.14 | 256.31 |
 | rustfilt-0.2.2 | `run` | 8 | 6053 | 31.23 | 53.36 | 337.17 | 342.60 |
 | shlex-2.0.1 | `test --lib` | 2 | 475 | 28.36 | 39.74 | 275.46 | 303.04 |
 
 Each cell is the median of 30 samples with alternating order after one clean invocation per mode. The runner was shared with other checks, so small differences are inconclusive. [Results including p95 and single clean observations](benchmarks/hosted.json) record compilation counts from clean builds only, including dependencies. LLVM items can include statics and assembly. Quick counts individual emitted functions. Cargo can replay old diagnostics on a fresh invocation.
+
+The cfg-if rows were remeasured after fixing a launcher heuristic. The dependency name `rustc-std-workspace-core` used to trigger the Python planner and an extra Cargo metadata query. Before the fix the median fresh launch was 154.85 ms with Rustle and 29.33 ms with stock Cargo. Machine load varied between runs.
 
 Fresh runs require every Cargo artifact to be current. Rebuilds update the selected source timestamp without changing bytes and require a rebuild of that target in Cargo's JSON events. [A separate test](tests/test_mixed_edits.py) changes a function from Quick to LLVM and back, checking both the output and the backend on every edit. Hosted builds still use rustc's normal linker. The strict backend timings below concern a different workload.
 
