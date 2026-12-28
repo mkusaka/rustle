@@ -17,4 +17,21 @@ text = text.replace(cas, """            let old = if fx.bcx.func.dfg.value_type(
             } else {
                 fx.bcx.ins().atomic_cas(MemFlagsData::trusted(), ptr, test_old, new)
             };""")
+# CLIF has no x64 i128 RMW lowering without CX16. Catch all eleven
+# operations before instruction selection, including signed and unsigned min/max.
+rmw = "        sym::atomic_xchg => {"
+if text.count(rmw) != 1 or text.count(".atomic_rmw(") != 11:
+    raise SystemExit("Unexpected Cranelift atomic RMW lowering")
+text = text.replace(rmw, """        sym::atomic_xchg | sym::atomic_xadd | sym::atomic_xsub
+        | sym::atomic_and | sym::atomic_or | sym::atomic_xor | sym::atomic_nand
+        | sym::atomic_min | sym::atomic_max | sym::atomic_umin | sym::atomic_umax
+            if matches!(generic_args.type_at(0).kind(), ty::Uint(UintTy::U128) | ty::Int(IntTy::I128))
+                && rustle_x64(fx) && !rustle_has_cx16(fx) =>
+        {
+            fx.tcx.dcx().span_fatal(
+                source_info.span,
+                "128-bit atomic read-modify-write requires -Ctarget-feature=+cmpxchg16b on this backend",
+            );
+        }
+""" + rmw)
 source.write_text(text + "\n" + Path(__file__).with_suffix(".rs").read_text())

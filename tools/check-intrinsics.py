@@ -140,6 +140,80 @@ def simd(root):
         }
 """)
 
+    # The packed AVX forms and scalar intrinsics can pass the predicate
+    # through a MIR temporary (IMM5 as i8) even though stdarch uses const
+    # generics. Keep direct comparisons for constant operands.
+    start = '        "llvm.x86.sse.cmp.ps"'
+    end = '        "llvm.x86.ssse3.pshuf.b.128"'
+    replace(text[text.index(start):text.index(end)], """
+        "llvm.x86.sse.cmp.ps" | "llvm.x86.sse2.cmp.pd"
+        | "llvm.x86.sse.cmp.ss" | "llvm.x86.sse2.cmp.sd"
+        | "llvm.x86.avx.cmp.ps.256" | "llvm.x86.avx.cmp.pd.256" => {
+            intrinsic_args!(fx, args => (a, b, control); intrinsic);
+            let (lanes, ty) = a.layout().ty.simd_size_and_type(fx.tcx);
+            let layout = fx.layout_of(ty);
+            let scalar = intrinsic.ends_with(".ss") || intrinsic.ends_with(".sd");
+            // Bit 4 selects the signaling variant, with identical result
+            // masks under Rust's default masked floating-point exceptions.
+            let immediate = args[2].node.constant().and_then(|c| {
+                crate::constant::eval_mir_constant(fx, c).0.try_to_bits(Size::from_bytes(1))
+            }).map(|n| n & 15);
+            let control = control.load_scalar(fx);
+            let control = fx.bcx.ins().band_imm_u(control, 15);
+            for i in 0..lanes {
+                let x = a.value_lane(fx, i).load_scalar(fx);
+                if scalar && i != 0 {
+                    ret.place_lane(fx, i).write_cvalue(fx, CValue::by_val(x, layout));
+                    continue;
+                }
+                let y = b.value_lane(fx, i).load_scalar(fx);
+                let test = match immediate {
+                    Some(11) => fx.bcx.ins().iconst(types::I8, 0),
+                    Some(15) => fx.bcx.ins().iconst(types::I8, 1),
+                    Some(n) => {
+                        let cc = match n {
+                            0 => FloatCC::Equal,
+                            1 => FloatCC::LessThan,
+                            2 => FloatCC::LessThanOrEqual,
+                            3 => FloatCC::Unordered,
+                            4 => FloatCC::NotEqual,
+                            5 => FloatCC::UnorderedOrGreaterThanOrEqual,
+                            6 => FloatCC::UnorderedOrGreaterThan,
+                            7 => FloatCC::Ordered,
+                            8 => FloatCC::UnorderedOrEqual,
+                            9 => FloatCC::UnorderedOrLessThan,
+                            10 => FloatCC::UnorderedOrLessThanOrEqual,
+                            12 => FloatCC::OrderedNotEqual,
+                            13 => FloatCC::GreaterThanOrEqual,
+                            14 => FloatCC::GreaterThan,
+                            _ => unreachable!(),
+                        };
+                        fx.bcx.ins().fcmp(cc, x, y)
+                    }
+                    None => {
+                        // In each truth table bit n gives predicate n's
+                        // result for the indicated ordering.
+                        let less = fx.bcx.ins().iconst(types::I16, 0x9696);
+                        let equal = fx.bcx.ins().iconst(types::I16, 0xa5a5);
+                        let greater = fx.bcx.ins().iconst(types::I16, 0xf0f0);
+                        let unordered = fx.bcx.ins().iconst(types::I16, 0x8778);
+                        let lt = fx.bcx.ins().fcmp(FloatCC::LessThan, x, y);
+                        let eq = fx.bcx.ins().fcmp(FloatCC::Equal, x, y);
+                        let gt = fx.bcx.ins().fcmp(FloatCC::GreaterThan, x, y);
+                        let row = fx.bcx.ins().select(gt, greater, unordered);
+                        let row = fx.bcx.ins().select(eq, equal, row);
+                        let row = fx.bcx.ins().select(lt, less, row);
+                        let shifted = fx.bcx.ins().ushr(row, control);
+                        let bit = fx.bcx.ins().band_imm_u(shifted, 1);
+                        fx.bcx.ins().ireduce(types::I8, bit)
+                    }
+                };
+                let result = bool_to_zero_or_max_uint(fx, ty, test);
+                ret.place_lane(fx, i).write_cvalue(fx, CValue::by_val(result, layout));
+            }
+        }
+""")
+
     anchor = '        "llvm.x86.avx.ptestz.256" => {'
     replace(anchor, """
         "llvm.x86.sse41.ptestnzc" | "llvm.x86.avx.ptestnzc.256"

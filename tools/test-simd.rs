@@ -126,8 +126,80 @@ fn sse41() {
     }
 }
 
+// Compare every immediate mask against scalar ordering, including the
+// complementary and signaling forms. Floating point exceptions stay masked.
+fn predicate(n: usize, x: f64, y: f64) -> bool {
+    let unordered = x.is_nan() || y.is_nan();
+    match n & 15 {
+        0 => x == y,
+        1 => x < y,
+        2 => x <= y,
+        3 => unordered,
+        4 => x != y,
+        5 => unordered || x >= y,
+        6 => unordered || x > y,
+        7 => !unordered,
+        8 => unordered || x == y,
+        9 => unordered || x < y,
+        10 => unordered || x <= y,
+        11 => false,
+        12 => !unordered && x != y,
+        13 => x >= y,
+        14 => x > y,
+        15 => true,
+        _ => unreachable!(),
+    }
+}
+
+macro_rules! compare {
+    ($op:ident, $vec:ty, $float:ty, $bits:ty, $n:expr, $active:expr) => {{
+        let pairs: [($float, $float); 8] = [
+            (0., -0.),
+            (-0., 0.),
+            (-2., 1.),
+            (1., -2.),
+            (<$float>::NAN, 0.),
+            (0., <$float>::NAN),
+            (<$float>::INFINITY, <$float>::INFINITY),
+            (<$float>::NEG_INFINITY, 1.),
+        ];
+        let operations: [unsafe fn($vec, $vec) -> $vec; 32] = [
+            $op::<0>, $op::<1>, $op::<2>, $op::<3>, $op::<4>, $op::<5>, $op::<6>, $op::<7>,
+            $op::<8>, $op::<9>, $op::<10>, $op::<11>, $op::<12>, $op::<13>, $op::<14>, $op::<15>,
+            $op::<16>, $op::<17>, $op::<18>, $op::<19>, $op::<20>, $op::<21>, $op::<22>, $op::<23>,
+            $op::<24>, $op::<25>, $op::<26>, $op::<27>, $op::<28>, $op::<29>, $op::<30>, $op::<31>,
+        ];
+        for offset in 0..pairs.len() {
+            let a: [$float; $n] = black_box(from_fn(|i| pairs[(i + offset) % pairs.len()].0));
+            let b: [$float; $n] = black_box(from_fn(|i| pairs[(i + offset) % pairs.len()].1));
+            // SAFETY: Called only with AVX enabled and matching vector widths.
+            let x: $vec = unsafe { transmute(a) };
+            let y: $vec = unsafe { transmute(b) };
+            for (n, op) in operations.iter().enumerate() {
+                let got: [$bits; $n] = unsafe { transmute(op(x, y)) };
+                for i in 0..$n {
+                    let want = if i >= $active {
+                        a[i].to_bits()
+                    } else if predicate(n, f64::from(a[i]), f64::from(b[i])) {
+                        <$bits>::MAX
+                    } else {
+                        0
+                    };
+                    assert_eq!(got[i], want, "{} predicate {n}, lane {i}", stringify!($op));
+                }
+            }
+        }
+    }};
+}
+
 #[target_feature(enable = "avx")]
 fn avx() {
+    compare!(_mm_cmp_ps, __m128, f32, u32, 4, 4);
+    compare!(_mm_cmp_ss, __m128, f32, u32, 4, 1);
+    compare!(_mm_cmp_pd, __m128d, f64, u64, 2, 2);
+    compare!(_mm_cmp_sd, __m128d, f64, u64, 2, 1);
+    compare!(_mm256_cmp_ps, __m256, f32, u32, 8, 8);
+    compare!(_mm256_cmp_pd, __m256d, f64, u64, 4, 4);
     extrema!(__m256, f32, u32, 8, 8, _mm256_min_ps, _mm256_max_ps);
     extrema!(__m256d, f64, u64, 4, 4, _mm256_min_pd, _mm256_max_pd);
     // SAFETY: All arrays match the size of the vector in the transmute.

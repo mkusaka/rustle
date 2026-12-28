@@ -48,5 +48,5 @@ with tempfile.TemporaryDirectory() as directory:
             if not native or cx16:
                 subprocess.run([binary], env=env, check=True, timeout=30)
 
-subprocess.run([sys.executable, tools / "ffi-varargs/test.py", compiler, backend],
-               env=env, check=True)
+for script in ("ffi-varargs/test.py", "test-emit-obj.py", "test-cpu-cfg.py"):
+    subprocess.run([sys.executable, tools / script, compiler, backend], env=env, check=True)

@@ -137,16 +137,16 @@ intr = replace(
             let cursor = fx.bcx.ins().load(types::I32, flags, base, field);
             let stack = fx.bcx.ins().load(types::I64, flags, base, 8);
             let save = fx.bcx.ins().load(types::I64, flags, base, 16);
-            let in_reg = fx.bcx.ins().icmp_imm(IntCC::UnsignedLessThan, cursor, limit);
+            let in_reg = fx.bcx.ins().icmp_imm_u(IntCC::UnsignedLessThan, cursor, limit);
             let offset = fx.bcx.ins().uextend(types::I64, cursor);
             let reg = fx.bcx.ins().iadd(save, offset);
             // Select the address first, so the other bank is never read.
             let addr = fx.bcx.ins().select(in_reg, reg, stack);
             let value = fx.bcx.ins().load(ty, flags, addr, 0);
-            let next = fx.bcx.ins().iadd_imm(cursor, stride);
+            let next = fx.bcx.ins().iadd_imm_u(cursor, stride);
             let next = fx.bcx.ins().select(in_reg, next, cursor);
             fx.bcx.ins().store(flags, next, base, field);
-            let popped = fx.bcx.ins().iadd_imm(stack, 8);
+            let popped = fx.bcx.ins().iadd_imm_u(stack, 8);
             let popped = fx.bcx.ins().select(in_reg, stack, popped);
             fx.bcx.ins().store(flags, popped, base, 8);
             ret.write_cvalue(fx, CValue::by_val(value, ret.layout()));
