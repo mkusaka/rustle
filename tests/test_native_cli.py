@@ -36,7 +36,7 @@ class NativeCli(unittest.TestCase):
 
     def test_invalid_options(self):
         for args, env, expected in [
-            (["--release"], {}, "dev"),
+            (["--release"], {"RUSTLE_MODE": "daemon"}, "oneshot"),
             (["--target=wasm32-unknown-unknown"], {}, "target"),
             ([], {"RUSTC_WRAPPER": "other"}, "conflicting"),
             ([], {"RUSTLE_SYNC": "2"}, "RUSTLE_SYNC"),

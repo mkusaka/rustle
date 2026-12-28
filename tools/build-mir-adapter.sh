@@ -53,7 +53,7 @@ for crate in $({ crates compiler/cli/verified; crates compiler/backend/build/obj
     inputs+=("$spec")
 done
 cp "$adapter" "$tmp/main.rt"
-inputs+=("rustle_adapter=$tmp/main.rt,core,std,base,cli,codegen,limits,mir,backend,pool,objects,mir_library,link")
+inputs+=("rustle_adapter=$tmp/main.rt,core,std,base,cli,codegen,limits,mir,backend,pool,objects,mir_library,link,o3_worker")
 "$compiler" build --unproved --threads "${JOBS:-2}" \
     --library-crates core,os,access,heap,global,alloc,std \
     --crate-name rustle_adapter --output "$output" "${inputs[@]}"

@@ -148,6 +148,7 @@ name = "rustc_codegen_rustle"
 version = "0.1.0"
 dependencies = [
  "rustle-transport",
+ "serde_json",
 ]
 
 [[package]]

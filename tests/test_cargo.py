@@ -49,7 +49,7 @@ class WrapperTests(unittest.TestCase):
                         RUSTLE_OHM_MIR="1")
 
     def test_invalid_profiles_targets_and_wrapper_conflicts(self):
-        for flags, env in [(["--release"], {}), (["--profile=release"], {}),
+        for flags, env in [(["--release"], {"RUSTLE_MODE": "daemon"}), (["--profile=bench"], {}),
                            (["--target=wasm32-unknown-unknown"], {}),
                            (["--tests"], {}), ([], {"RUSTC_WRAPPER": "other"})]:
             with self.subTest(flags=flags), self.assertRaises(API["Error"]):

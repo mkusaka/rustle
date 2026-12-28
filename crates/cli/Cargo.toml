@@ -7,4 +7,4 @@ publish = false
 [dependencies]
 rustle-transport = { path = "../transport" }
 serde_json = "1"
-rustix = { version = "1", features = ["event", "fs"] }
+rustix = { version = "1", features = ["event", "fs", "process"] }

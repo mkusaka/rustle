@@ -1,6 +1,7 @@
 // Rustle's scalar IR adapter for the upstream Rattle type definitions.
 // The wire representation is defined in rustle/direct.py. No source parsing.
-use backend::{Config, Program};
+use backend::{Config, Program, Scope};
+use o3_worker::Worker;
 use base::{ItemId, Name};
 use pool::Pool;
 use mir_library::{Bodies, Defined, Hint, Source, Stock};
@@ -9,7 +10,7 @@ use cli::mir_file;
 use codegen::{Named, Unit};
 use limits::CompilationConfig;
 use mir::{
-    ArmBuf, BinaryOp, BodyBuf, Entry, Function, FunctionRef, Generics, IntTy, List,
+    AbortKind, ArmBuf, BinaryOp, BodyBuf, Entry, Function, FunctionRef, Generics, IntTy, Intrinsic, List, Place,
     Mode, Operand, PackedFunction, Rvalue, Statement, Ty, UnaryOp,
 };
 use std::io;
@@ -64,14 +65,53 @@ fn jump(block: &mut BodyBuf, pc: u32, dest: u32) {
     block.push(&Statement::Exit(0));
 }
 
+// A linear Box<u8> that never escapes. The temporary mapping is owned only
+// between the successful null check and UnmapPages. No Rust pointer crosses
+// the adapter boundary and no allocator object is linked into the output.
+fn boxed_byte(code: &mut BodyBuf, pc: u32, dst: u32, src: u32) {
+    let pointer = pc + 1;
+    let address = pc + 2;
+    let failed = pc + 3;
+    let done = pc + 4;
+    let size = Operand::Constant(Ty::Usize, 4096);
+    let ptr = Operand::Copy(pointer);
+    code.push(&Statement::Assign(pointer,
+        Rvalue::Intrinsic(Intrinsic::MapPages, List::new(&[size]))));
+    code.push(&Statement::Assign(address,
+        Rvalue::Intrinsic(Intrinsic::Addr, List::new(&[ptr]))));
+    code.push(&Statement::Assign(failed,
+        Rvalue::Binary(BinaryOp::Eq, Ty::Usize, Operand::Copy(address),
+            Operand::Constant(Ty::Usize, 0))));
+    let mut abort = BodyBuf::new();
+    abort.push(&Statement::Abort(AbortKind::HeapOverflow));
+    code.push_cond(Operand::Copy(failed), &mut abort, &mut BodyBuf::new());
+    let place = Place { pointer: ptr, ty: BYTE, projections: List::empty() };
+    code.push(&Statement::Store(place, Operand::Copy(src)));
+    let place = Place { pointer: ptr, ty: BYTE, projections: List::empty() };
+    code.push(&Statement::Assign(dst, Rvalue::Load(place)));
+    code.push(&Statement::Assign(done,
+        Rvalue::Intrinsic(Intrinsic::UnmapPages, List::new(&[ptr, size]))));
+}
+
 fn read_block(
-    words: &mut Input<'_>, types: &[Ty], count: u32, blocks: u32,
+    words: &mut Input<'_>, types: &[Ty], count: u32, blocks: u32, heap: &mut bool,
 ) -> Option<BodyBuf> {
     let pc = types.len() as u32;
     let mut code = BodyBuf::new();
     loop {
         let op = words.word()?;
         match op {
+            19 => {
+                let dst = words.below(pc)?;
+                let src = words.below(pc)?;
+                if types[dst as usize] != BYTE || types[src as usize] != BYTE { return None; }
+                *heap = true;
+                boxed_byte(&mut code, pc, dst, src);
+            }
+            18 => {
+                code.push(&Statement::Abort(AbortKind::UserAbort));
+                break;
+            }
             14 => {
                 code.push(&Statement::Return(Operand::Copy(words.below(pc)?)));
                 break;
@@ -135,8 +175,9 @@ fn function(words: &mut Input<'_>, id: u32, count: u32) -> Option<Named<PackedFu
     let blocks = words.below(65536)?;
     if blocks == 0 { return None; }
     let mut arms = ArmBuf::new();
+    let mut heap = false;
     for index in 0..blocks {
-        let mut block = read_block(words, &types, count, blocks)?;
+        let mut block = read_block(words, &types, count, blocks, &mut heap)?;
         arms.push_arm(List::new(&[index as u128]), &mut block);
     }
     let mut body = BodyBuf::new();
@@ -150,6 +191,12 @@ fn function(words: &mut Input<'_>, id: u32, count: u32) -> Option<Named<PackedFu
     dispatch.push_switch(Operand::Copy(size), &mut arms, &mut unexpected);
     body.push_loop(&mut dispatch);
     types.push(COUNTER);
+    if heap {
+        types.push(Ty::RawPointer);
+        types.push(Ty::Usize);
+        types.push(Ty::Bool);
+        types.push(Ty::Unit);
+    }
     let (parameters, variables) = types.split_at(argc);
     let f = Function {
         generics: Generics { parameter_count: 0, terms: List::empty() },
@@ -176,7 +223,7 @@ fn decode(data: &[u8]) -> Option<Unit> {
     Some(Unit::new(functions, Vec::new()))
 }
 
-fn emit(data: &[u8], compile: bool) -> Option<Vec<u8>> {
+fn emit(data: &[u8], compile: bool, o3: bool) -> Option<Vec<u8>> {
     let unit = decode(data)?;
     let units = vec![unit];
     let limits = CompilationConfig::default();
@@ -188,11 +235,21 @@ fn emit(data: &[u8], compile: bool) -> Option<Vec<u8>> {
         hints: &[], assembly: &[],
         runtime: codegen::runtime_config().with_stack_size(limits::DEFAULT_STACK_BYTES),
     };
-    let config = Config::dev(backend::DEFAULT_FUEL);
-    match backend::build(program, config, &mut Vec::new(), &Pool::new(1)) {
-        Ok(result) => Some(result.bytes.to_vec()),
-        Err(_) => None,
+    let mut workers = Vec::new();
+    let config = if o3 {
+        // An empty worker set would bypass optimizing code generation.
+        workers.push(Worker::fresh()?);
+        Config::o3(Scope::WholeProgram)
+    } else {
+        Config::dev(backend::DEFAULT_FUEL)
+    };
+    let result = backend::build(program, config, &mut workers, &Pool::new(1)).ok()?;
+    if o3 {
+        // Keep stdout a raw ELF. The driver checks this report before publication.
+        eprintln!("rustle-o3 {} {} {} {} {}", result.offered, result.optimized,
+            result.rewrites, result.fallbacks.len(), result.retries.len());
     }
+    Some(result.bytes.to_vec())
 }
 
 fn write(bytes: &[u8]) -> Option<()> {
@@ -289,16 +346,17 @@ fn incremental() -> Option<()> {
 fn main() -> u8 {
     let mut args = std::env::args();
     let _name = args.next_bytes();
-    let compile = match args.next_bytes() {
+    let (compile, o3) = match args.next_bytes() {
         Some(flag) => {
             if flag == b"--incremental".as_slice() {
                 if args.next_bytes().is_some() { return 2; }
                 return if incremental().is_some() { 0 } else { 2 };
             }
-            if flag != b"--compile".as_slice() { return 2; }
-            true
+            let optimize = flag == b"--o3".as_slice();
+            if !optimize && flag != b"--compile".as_slice() { return 2; }
+            (true, optimize)
         }
-        None => false,
+        None => (false, false),
     };
     if args.next_bytes().is_some() { return 2; }
     let mut input = Vec::new();
@@ -309,6 +367,6 @@ fn main() -> u8 {
         if input.len() + n > 64 * 1024 * 1024 { return 2; }
         input.extend_from_copies(&buf[..n]);
     }
-    let Some(result) = emit(&input, compile) else { return 2 };
+    let Some(result) = emit(&input, compile, o3) else { return 2 };
     if write(&result).is_some() { 0 } else { 1 }
 }

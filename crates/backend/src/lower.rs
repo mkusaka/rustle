@@ -1,5 +1,8 @@
 //! Walk the reachable call graph from a zero-argument entry function.
 //! Reject unsupported MIR at its original source span rather than guessing.
+mod aggregate;
+mod boxed;
+use aggregate::Slot;
 use rustc_data_structures::fingerprint::Fingerprint;
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_hir::def::DefKind;
@@ -60,6 +63,9 @@ pub fn program(tcx: TyCtxt<'_>) -> Program {
         calls: vec![],
     };
     let mut functions = BTreeMap::new();
+    let extended = std::env::var_os("RUSTLE_EXTENDED").is_some_and(|v| v == "1");
+    let share = std::env::var_os("RUSTLE_SHARE_GENERICS").is_some_and(|v| v == "1");
+    let mut families = std::collections::HashMap::new();
     let mut signatures = BTreeMap::new();
     while let Some(instance) = graph.todo.pop() {
         let id = instance.def_id();
@@ -104,10 +110,21 @@ pub fn program(tcx: TyCtxt<'_>) -> Program {
             id,
             body,
             types: Vec::new(),
+            slots: Vec::new(),
+            extended,
+            extra: Vec::new(),
+            arity: body.arg_count,
+            aggregate_nodes: 0,
             span: body.span,
         };
+        if share && !instance.args.is_empty() {
+            families
+                .entry(id)
+                .or_insert_with(Vec::new)
+                .push(name.clone());
+        }
         functions.insert(name.clone(), f.lower());
-        signatures.insert(name, f.types[..=body.arg_count].to_vec());
+        signatures.insert(name, f.types[..=f.arity].to_vec());
     }
     // Check the lowered cross-crate ABI before transferring any changed body.
     for (callee, signature, span) in graph.calls {
@@ -116,6 +133,7 @@ pub fn program(tcx: TyCtxt<'_>) -> Program {
                 .span_fatal(span, "Rustle: invalid lowered call signature");
         }
     }
+    crate::sharing::merge(&mut functions, families.into_values());
     Program {
         functions,
         mir_ns: start.elapsed().as_nanos(),
@@ -149,6 +167,11 @@ struct Function<'a, 'tcx> {
     id: DefId,
     body: &'a Body<'tcx>,
     types: Vec<&'static str>,
+    slots: Vec<Slot>,
+    extended: bool,
+    extra: Vec<String>,
+    arity: usize,
+    aggregate_nodes: usize,
     span: Span,
 }
 
@@ -173,12 +196,28 @@ impl<'tcx> Function<'_, 'tcx> {
     }
 
     fn place(&self, p: &Place<'tcx>) -> usize {
+        if self.extended {
+            return self.scalar(p);
+        }
         p.as_local()
             .unwrap_or_else(|| self.unsupported(format!("projection {p:?}")))
             .as_usize()
     }
 
     fn operand(&mut self, value: &Operand<'tcx>, block: &mut Vec<String>) -> usize {
+        if self.extended {
+            if !matches!(
+                value.ty(&self.body.local_decls, self.graph.tcx).kind(),
+                ty::Bool | ty::Uint(UintTy::U8 | UintTy::Usize) | ty::Int(ty::IntTy::Isize)
+            ) {
+                self.unsupported("non-integer operand");
+            }
+            let fields = self.fields(value, block);
+            if fields.len() != 1 {
+                self.unsupported("non-scalar operation");
+            }
+            return fields[0];
+        }
         match value {
             Operand::Copy(p) | Operand::Move(p) => self.place(p),
             Operand::Constant(c) => {
@@ -232,17 +271,49 @@ impl<'tcx> Function<'_, 'tcx> {
     }
 
     fn lower(&mut self) -> String {
+        if self.extended
+            && let Some(body) = self.boxed()
+        {
+            return body;
+        }
+        if self.extended
+            && let Some(body) = self.guard()
+        {
+            return body;
+        }
         let body = self.body;
-        for decl in &body.local_decls {
-            self.span = decl.source_info.span;
-            self.types.push(self.ty(decl.ty));
+        if self.extended {
+            self.layout();
+        } else {
+            for decl in &body.local_decls {
+                self.span = decl.source_info.span;
+                self.types.push(self.ty(decl.ty));
+            }
         }
         let mut blocks = Vec::new();
         for data in body.basic_blocks.iter() {
             let mut block = vec![];
+            let mut continuation = None;
             for statement in &data.statements {
                 self.span = statement.source_info.span;
                 match &statement.kind {
+                    StatementKind::Assign(pair) if self.extended => {
+                        if let Some(join) = self.indexed_read(&pair.0, &pair.1, &mut block) {
+                            let code = format!("[{}]", block.join(","));
+                            if let Some(idx) = continuation.replace(join) {
+                                self.extra[idx] = code;
+                            } else {
+                                blocks.push(code);
+                            }
+                            block.clear();
+                        } else {
+                            self.assign_fields(&pair.0, &pair.1, &mut block);
+                        }
+                    }
+                    StatementKind::SetDiscriminant {
+                        place,
+                        variant_index,
+                    } if self.extended => self.set_tag(place, variant_index.as_usize(), &mut block),
                     StatementKind::Assign(pair) => {
                         self.assign(self.place(&pair.0), &pair.1, &mut block)
                     }
@@ -255,18 +326,38 @@ impl<'tcx> Function<'_, 'tcx> {
             let term = data.terminator();
             self.span = term.source_info.span;
             let code = match &term.kind {
+                TerminatorKind::Assert {
+                    cond,
+                    expected,
+                    target,
+                    unwind: UnwindAction::Unreachable,
+                    ..
+                } if self.extended => {
+                    let i = self.operand(cond, &mut block);
+                    let ok = target.as_usize();
+                    let panic = self.panic_block();
+                    let (yes, no) = if *expected { (ok, panic) } else { (panic, ok) };
+                    format!(r#"["branch",{i},{yes},{no}]"#)
+                }
+                TerminatorKind::Unreachable if self.extended => {
+                    format!(r#"["jump",{}]"#, blocks.len())
+                }
                 TerminatorKind::Return => r#"["return",0]"#.to_owned(),
                 TerminatorKind::Goto { target, .. } => format!(r#"["jump",{}]"#, target.as_usize()),
                 TerminatorKind::SwitchInt { discr, targets } => {
                     let i = self.operand(discr, &mut block);
                     if self.types[i] != "bool" {
-                        self.unsupported("non-boolean switch");
+                        if !self.extended {
+                            self.unsupported("non-boolean switch");
+                        }
+                        self.switch(i, targets)
+                    } else {
+                        format!(
+                            r#"["branch",{i},{},{}]"#,
+                            targets.target_for_value(1).as_usize(),
+                            targets.target_for_value(0).as_usize()
+                        )
                     }
-                    format!(
-                        r#"["branch",{i},{},{}]"#,
-                        targets.target_for_value(1).as_usize(),
-                        targets.target_for_value(0).as_usize()
-                    )
                 }
                 TerminatorKind::Call {
                     func,
@@ -279,27 +370,46 @@ impl<'tcx> Function<'_, 'tcx> {
                     let (id, generic_args) = func
                         .const_fn_def()
                         .unwrap_or_else(|| self.unsupported("indirect call"));
-                    if self.graph.tcx.def_kind(id) != DefKind::Fn {
-                        self.unsupported(format!("call to {}", self.graph.tcx.def_path_str(id)));
-                    }
-                    // Restrict polymorphic recursion to the finite primitive
-                    // type set. A growing generic type would otherwise make
-                    // this traversal unbounded.
+                    let tcx = self.graph.tcx;
+                    // Keep the set of type arguments finite. Wider marker types
+                    // are allowed, but scalar values still obey the wire ABI.
                     for arg in generic_args {
                         match arg.kind() {
-                            ty::GenericArgKind::Type(ty) => {
-                                self.ty(ty);
-                            }
+                            ty::GenericArgKind::Type(t)
+                                if matches!(t.kind(), ty::Uint(_) | ty::Int(_) | ty::Bool) => {}
                             ty::GenericArgKind::Lifetime(_) => (),
-                            _ => self.unsupported("const-generic call"),
+                            _ => self.unsupported("non-primitive or const-generic call"),
                         }
                     }
-                    let callee = Instance::new_raw(id, generic_args);
+                    let callee = match tcx.def_kind(id) {
+                        DefKind::Fn => Instance::new_raw(id, generic_args),
+                        DefKind::AssocFn => {
+                            let resolved = Instance::try_resolve(
+                                tcx,
+                                ty::TypingEnv::fully_monomorphized(),
+                                id,
+                                generic_args,
+                            )
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| self.unsupported("unresolved method"));
+                            if !matches!(resolved.def, ty::InstanceKind::Item(_)) {
+                                self.unsupported("method shim");
+                            }
+                            resolved
+                        }
+                        _ => self.unsupported(format!("call to {}", tcx.def_path_str(id))),
+                    };
                     self.graph.todo.push(callee);
-                    let args = args
-                        .iter()
-                        .map(|a| self.operand(&a.node, &mut block))
-                        .collect::<Vec<_>>();
+                    let args = if self.extended {
+                        args.iter()
+                            .flat_map(|a| self.fields(&a.node, &mut block))
+                            .collect()
+                    } else {
+                        args.iter()
+                            .map(|a| self.operand(&a.node, &mut block))
+                            .collect::<Vec<_>>()
+                    };
                     let dst = self.place(destination);
                     let name = self.graph.name(callee);
                     let signature = std::iter::once(dst)
@@ -313,11 +423,17 @@ impl<'tcx> Function<'_, 'tcx> {
                 other => self.unsupported(format!("terminator {other:?}")),
             };
             block.push(code);
-            blocks.push(format!("[{}]", block.join(",")));
+            let code = format!("[{}]", block.join(","));
+            if let Some(idx) = continuation {
+                self.extra[idx] = code;
+            } else {
+                blocks.push(code);
+            }
         }
+        blocks.append(&mut self.extra);
         format!(
             r#"{{"args":{},"locals":{:?},"blocks":[{}]}}"#,
-            body.arg_count,
+            self.arity,
             self.types,
             blocks.join(",")
         )

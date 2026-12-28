@@ -60,3 +60,11 @@ jobs:
           python3 -m unittest discover -s tests -v
           python3 tools/bench.py -n 3 --mir
           python3 tools/bench.py -n 3 --mir --ohm
+          python3 tools/bench-generics.py -n 2
+      - name: Exercise the extended example and custom test harness
+        run: |
+          export PATH="$PWD/bin:$PATH"
+          export RUSTLE_ENGINE=direct RUSTLE_EXTENDED=1 RUSTLE_SHARE_GENERICS=1
+          cd examples/p5
+          cargo +nightly-2026-11-13 rustle test --locked --offline --quiet
+          cargo +nightly-2026-11-13 rustle test --locked --offline --quiet --release

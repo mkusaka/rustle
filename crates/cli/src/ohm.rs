@@ -175,6 +175,16 @@ fn parse(params: &str, ret: &str, body: &str, pending: &mut Vec<String>) -> Resu
         if !inside {
             return Err(format!("unsupported Ohm declaration {line}").into());
         }
+        // Release MIR may keep lifetime markers. Scalar locals have no
+        // address identity or destructor. Validate the operand before erasing.
+        if let Some(place) = line
+            .strip_prefix("StorageLive(")
+            .or_else(|| line.strip_prefix("StorageDead("))
+            .and_then(|s| s.strip_suffix(");"))
+        {
+            types.get(local(place)?).ok_or("unknown storage local")?;
+            continue;
+        }
         let block = blocks.last_mut().ok_or("missing Ohm block")?;
         let inst = instruction(line, &mut types, block)?;
         if inst[0] == "call" {

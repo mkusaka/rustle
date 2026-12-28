@@ -12,7 +12,7 @@ from .verified import Verified
 # streams delimited by terminators. Local numbers put parameters first, as
 # required by Rattle. Opcodes must match tools/mir-adapter.rt.
 OPS = ("const", "copy", "not", "add", "sub", "and", "or", "xor", "eq", "ne",
-       "lt", "le", "gt", "ge", "return", "jump", "branch", "call")
+       "lt", "le", "gt", "ge", "return", "jump", "branch", "call", "abort", "box")
 
 
 def encode(data):
@@ -59,10 +59,13 @@ def _body(fn, ids):
         if not block:
             raise ValueError("empty basic block")
         for j, (op, *args) in enumerate(block):
-            if (op in TERMS) != (j == len(block) - 1):
+            if (op in TERMS or op == "abort") != (j == len(block) - 1):
                 raise ValueError("invalid terminator")
             put(OPS.index(op))
-            if op == "return":
+            if op == "abort":
+                if args:
+                    raise ValueError("abort takes no arguments")
+            elif op == "return":
                 src, = args
                 put(local(src, types[0]))
             elif op == "jump":
@@ -78,6 +81,9 @@ def _body(fn, ids):
             elif op == "const":
                 dst, val = args
                 put(local(dst), index(val, 2 if types[dst] == "bool" else 256))
+            elif op == "box":
+                dst, src = args
+                put(local(dst, "u8"), local(src, "u8"))
             elif op in ("copy", "not"):
                 dst, src = args
                 put(local(dst), local(src, types[dst]))

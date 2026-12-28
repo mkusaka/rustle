@@ -1,5 +1,6 @@
 //! Rustle's native connection from compiler frontends to the Rattle worker.
 mod channel;
+mod elf;
 
 use channel::Channel;
 use rustix::process::getuid;
@@ -8,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -51,6 +52,9 @@ pub fn compile_incremental(
     output: &Path,
     mir_ns: u128,
 ) -> Result<(), String> {
+    if o3() {
+        return Err("Rattle O3 requires RUSTLE_MODE=oneshot".into());
+    }
     run(output, mir_ns, |binary, out, _| {
         incremental(functions, binary, out)
     })
@@ -90,26 +94,67 @@ fn compiler() -> io::Result<PathBuf> {
 }
 
 fn direct() -> bool {
-    env::var_os("RUSTLE_ENGINE").is_some_and(|v| v == "direct")
+    env::var_os("RUSTLE_ENGINE").is_some_and(|v| v == "direct" || v == "o3")
+}
+
+fn o3() -> bool {
+    env::var_os("RUSTLE_ENGINE").is_some_and(|v| v == "o3")
+}
+
+// O3 can retry with fewer passes, or use the baseline generator for individual
+// functions. Parse the actual build report, even when tracing is disabled.
+fn o3_report(stderr: &[u8]) -> io::Result<Value> {
+    let invalid = || io::Error::other("missing or malformed Rattle O3 report");
+    let text = std::str::from_utf8(stderr).map_err(|_| invalid())?;
+    let mut fields = text.split_whitespace();
+    if fields.next() != Some("rustle-o3") {
+        return Err(invalid());
+    }
+    let mut report = json!({});
+    for key in ["offered", "optimized", "rewrites", "fallbacks", "retries"] {
+        let count = fields
+            .next()
+            .ok_or_else(invalid)?
+            .parse::<u64>()
+            .map_err(|_| invalid())?;
+        report[key] = json!(count);
+    }
+    if fields.next().is_some() {
+        return Err(invalid());
+    }
+    Ok(report)
 }
 
 // The adapter reads RSU1 to EOF and gives the resulting Unit directly to
 // Rattle's backend. stdout goes to a private file on the target filesystem.
-fn compile_direct(payload: &[u8], binary: &Path, output: &Path) -> io::Result<()> {
+fn compile_direct(payload: &[u8], binary: &Path, output: &Path) -> io::Result<Value> {
     use std::io::Write;
+    let optimize = o3();
     let mut child = Command::new(binary)
-        .arg("--compile")
+        .arg(if optimize { "--o3" } else { "--compile" })
+        .stderr(if optimize {
+            Stdio::piped()
+        } else {
+            Stdio::inherit()
+        })
         .stdin(Stdio::piped())
         .stdout(File::create_new(output)?)
         .spawn()?;
     let write = child.stdin.take().unwrap().write_all(payload);
-    let status = child.wait()?;
-    if !status.success() {
+    let result = child.wait_with_output()?;
+    if !result.status.success() {
         return Err(io::Error::other(format!(
-            "direct MIR compilation failed ({status})"
+            "direct MIR compilation failed ({}): {}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr)
         )));
     }
-    write
+    write?;
+    if optimize {
+        o3_report(&result.stderr)
+    } else {
+        Ok(Value::Null)
+    }
 }
 
 fn oneshot(program: &str, binary: &Path, output: &Path, trace: bool) -> io::Result<Value> {
@@ -131,8 +176,9 @@ fn oneshot(program: &str, binary: &Path, output: &Path, trace: bool) -> io::Resu
         .prefix(".rustle-")
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(parent)?;
+    let mut report = Value::Null;
     if is_direct {
-        compile_direct(&source, binary, &tmp.path().join("program"))?;
+        report = compile_direct(&source, binary, &tmp.path().join("program"))?;
     } else {
         fs::write(tmp.path().join("app.rt"), source)?;
         let result = Command::new(binary)
@@ -161,12 +207,11 @@ fn oneshot(program: &str, binary: &Path, output: &Path, trace: bool) -> io::Resu
     let link_ns = link.elapsed().as_nanos();
     let publish = Instant::now();
     let image = tmp.path().join("program");
-    let mut file = File::open(&image)?;
-    let mut magic = [0; 4];
-    file.read_exact(&mut magic)?;
-    if magic != *b"\x7fELF" || !image.symlink_metadata()?.is_file() {
-        return Err(io::Error::other("Rattle did not produce an ELF file"));
+    if !image.symlink_metadata()?.is_file() {
+        return Err(io::Error::other("Rattle did not produce a regular file"));
     }
+    let file = File::open(&image)?;
+    elf::validate(&file)?;
     if output.symlink_metadata().is_ok_and(|m| !m.is_file()) {
         return Err(io::Error::other("refusing to replace non-regular output"));
     }
@@ -181,12 +226,14 @@ fn oneshot(program: &str, binary: &Path, output: &Path, trace: bool) -> io::Resu
     let publish_ns = publish.elapsed().as_nanos();
     let data: Value = serde_json::from_str(program)?;
     let n = data["functions"].as_object().map_or(0, |f| f.len());
-    Ok(
-        json!({"direct_mir":is_direct, "generation":1, "compiled":n, "reused":0, "sent":0, "body_bytes":0,
+    let mut stats = json!({"direct_mir":is_direct, "generation":1, "compiled":n, "reused":0, "sent":0, "body_bytes":0,
               "removed":0,"link":"full","reason":"cold","publish":"full",
               "patch_bytes":0, "copied_bytes":0,"cloned_bytes":0, "compile_ns":compile_ns,
-              "link_ns":link_ns, "publish_ns":publish_ns}),
-    )
+              "link_ns":link_ns, "publish_ns":publish_ns});
+    if !report.is_null() {
+        stats["o3"] = report;
+    }
+    Ok(stats)
 }
 
 fn sync_policy() -> io::Result<&'static str> {
@@ -324,4 +371,27 @@ fn incremental(
     // Includes the daemon's decoding and scheduling overhead.
     stats["transport_ns"] = json!(roundtrip_ns.saturating_sub(accounted));
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_optimization_fallback_counts() {
+        let stats = o3_report(b"rustle-o3 7 6 1 2 3\n").unwrap();
+        assert_eq!(
+            stats,
+            json!({"offered":7, "optimized":6, "rewrites":1, "fallbacks":2, "retries":3})
+        );
+        for bad in [
+            "",
+            "rustle-o3 7 6 1 2",
+            "rustle-o3 7 -1 1 2 0",
+            "stale 7 6 1 2 0",
+            "rustle-o3 7 6 1 2 3 4",
+        ] {
+            assert!(o3_report(bad.as_bytes()).is_err());
+        }
+    }
 }

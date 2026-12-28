@@ -16,7 +16,8 @@ BRIDGE = str(ROOT / "bin/rustle-ohm-mir")
 TARGET = "x86_64-unknown-linux-gnu"
 MARKER = b"RUSTLE_RUSTC_V1\0"
 USAGE = """cargo [+toolchain] rustle build|run [Cargo arguments]
-cargo [+toolchain] rustle watch [Cargo build arguments]
+cargo [+toolchain] rustle test [--test NAME] [--no-run] (harness=false only)
+cargo [+toolchain] rustle watch [--run] [Cargo arguments]
 cargo [+toolchain] rustle doctor
 cargo [+toolchain] rustle daemon start|status|stop
 
@@ -25,7 +26,9 @@ Set RUSTLE_TOOLCHAIN to explicitly select a different rustup rustc for this Carg
 Set RUSTLE_OHM_MIR=1 for the experimental single-bin Ohm MIR text bridge.
 Set RUSTLE_MODE=daemon to keep incremental compiler state and RUSTLE_TRACE=1 for counters.
 Set RUSTLE_ENGINE=baseline or verified with RUSTLE_VERIFIED for reference builds.
-Only dev builds on x86_64-unknown-linux-gnu are supported.
+Use --release for oneshot O3 builds with the MIR adapter.
+Set RUSTLE_EXTENDED=1 for experimental optimized MIR with the native plugin.
+Target x86_64-unknown-linux-gnu only.
 """
 
 
@@ -57,10 +60,15 @@ def wrapper(args):
             raise Error("conflicting backend specified in rustflags")
         if any(f.startswith("panic=") and f != "panic=abort" for f in flags):
             raise Error("Rustle requires panic=abort")
+        if "--test" in flags:
+            raise Error("libtest is unsupported; select a harness=false test with --test NAME")
         if os.environ.get("RUSTLE_OHM_MIR") == "1":
-            if option(flags, "--crate-type") != "bin":
+            if option(flags, "--crate-type") != "bin" and not (
+                    option(flags, "--crate-type") is None and ("--cfg", "test") in zip(flags, flags[1:])):
                 raise Error("Ohm MIR text mode supports only a single target binary")
             os.execv(BRIDGE, [BRIDGE, rustc, *flags, "-Cpanic=abort"])
+        if os.environ.get("RUSTLE_EXTENDED") == "1":
+            flags.append("-Zmir-opt-level=4")
         if option(flags, "--crate-type") in ("lib", "rlib"):
             os.environ.pop("RUSTLE_MIR_OUT", None)
         flags += ["-Zcodegen-backend=" + os.environ["RUSTLE_BACKEND"],
@@ -91,6 +99,10 @@ def configure(env, doctor=False):
     if env.get("RUSTLE_SYNC", "1") not in ("0", "1"):
         raise Error("expected RUSTLE_SYNC=0 or 1")
     bridge = env.get("RUSTLE_OHM_MIR") == "1"
+    if env.get("RUSTLE_EXTENDED", "0") not in ("0", "1"):
+        raise Error("expected RUSTLE_EXTENDED=0 or 1")
+    if bridge and env.get("RUSTLE_EXTENDED") == "1":
+        raise Error("RUSTLE_EXTENDED requires the native rustc plugin")
     if bridge and env.get("RUSTLE_TOOLCHAIN"):
         raise Error("choose either RUSTLE_OHM_MIR or RUSTLE_TOOLCHAIN")
     if selected := env.get("RUSTLE_TOOLCHAIN"):
@@ -148,16 +160,20 @@ def configure(env, doctor=False):
         # Cargo may invoke rustc from a workspace member directory.
         env["RUSTLE_MIR_OUT"] = str(Path(dump).absolute())
     for name in ("RUSTLE_TOOLCHAIN", "RUSTLE_ENGINE", "RUSTLE_MODE", "RUSTLE_RATTLE",
-                 "RUSTLE_SOCKET", "RUSTLE_SYNC", "RUSTLE_MIR_OUT"):
+                 "RUSTLE_SOCKET", "RUSTLE_SYNC", "RUSTLE_MIR_OUT",
+                 "RUSTLE_EXTENDED", "RUSTLE_SHARE_GENERICS"):
         key.update(name.encode() + b"=" + env.get(name, "").encode() + b"\0")
     engine = env.get("RUSTLE_ENGINE", "rattle")
-    if engine not in ("rattle", "verified", "baseline", "direct"):
+    if engine == "o3" and (bridge or not env.get("RUSTLE_BUILTIN_DRIVER")):
+        raise Error("O3 requires the native CLI for Ohm and the built-in driver")
+    if engine not in ("rattle", "verified", "baseline", "direct", "o3"):
         raise Error("unknown RUSTLE_ENGINE")
     if engine not in ("rattle", "direct") and env.get("RUSTLE_MODE") == "daemon":
-        raise Error("verified engines only support oneshot")
+        raise Error(f"{engine} only supports oneshot builds")
     variable, default = {
         "rattle": ("RUSTLE_RATTLE", "rattle"),
         "direct": ("RUSTLE_MIR_ADAPTER", "rustle-mir-adapter"),
+        "o3": ("RUSTLE_MIR_ADAPTER", "rustle-mir-adapter"),
     }.get(engine, ("RUSTLE_VERIFIED", "verified"))
     path = shutil.which(env.get(variable, default))
     if not path:
@@ -207,16 +223,31 @@ def plan(command, args, env):
     if any(env.get(k) for k in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
                                 "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")):
         raise Error("remove conflicting rustc wrapper before launching Rustle")
-    if "--release" in flags or "-r" in flags or option(flags, "--profile") not in (None, "dev"):
-        raise Error("only the dev profile is supported")
-    if {"--test", "--tests", "--bench", "--benches", "--all-targets"} & set(flags):
-        raise Error("test and benchmark harnesses are not yet supported")
+    profile = option(flags, "--profile")
+    if profile not in (None, "dev", "release"):
+        raise Error("expected --profile dev or release")
+    short_release = any(flag.startswith("-") and flag[1:].lstrip("qv").startswith("r") for flag in flags)
+    if "--release" in flags or short_release or profile == "release":
+        if env.get("RUSTLE_ENGINE", "rattle") not in ("rattle", "direct", "o3"):
+            raise Error("--release requires the O3 adapter")
+        if env.get("RUSTLE_MODE") == "daemon" or command == "watch":
+            raise Error("O3 only supports oneshot builds")
+        env["RUSTLE_ENGINE"] = "o3"
+    if {"--bench", "--benches", "--all-targets", "--doc"} & set(flags) or (
+            command != "test" and ("--tests" in flags or option(flags, "--test") is not None)):
+        raise Error("use cargo rustle test for harness=false test targets")
+    if command == "test":
+        if "--tests" not in flags and option(flags, "--test") is None:
+            flags.append("--tests")
+        flags.append("-Zpanic-abort-tests")
     if option(flags, "--target") not in (None, TARGET):
         raise Error("unsupported target; expected " + TARGET)
     if env.get("RUSTLE_MODE", "oneshot") not in ("oneshot", "daemon"):
         raise Error("expected RUSTLE_MODE=oneshot or daemon")
     if command == "watch":
         env["RUSTLE_MODE"] = "daemon"
+        command = "run" if "--run" in flags else "build"
+        flags = [flag for flag in flags if flag != "--run"]
     key = configure(env)
     cargo = env.get("CARGO") or "cargo"
     if env.get("RUSTLE_OHM_HYBRID") == "1" or env.get("RUSTLE_OHM_MIR") == "1":
@@ -234,9 +265,9 @@ def plan(command, args, env):
         flags.extend(["--target", TARGET])
     out = str(Path(base).resolve() / "rustle" / key)
     env.update(CARGO_TARGET_DIR=out, CARGO_BUILD_BUILD_DIR=out,
-               CARGO_PROFILE_DEV_PANIC="abort",
+               CARGO_PROFILE_DEV_PANIC="abort", CARGO_PROFILE_RELEASE_PANIC="abort",
                RUSTC_WRAPPER=str(ROOT / "bin/rustle-wrapper"), RUSTLE_WRAPPING="1")
-    cmd = [cargo, "build" if command == "watch" else command, *flags, *tail]
+    cmd = [cargo, command, *flags, *tail]
     return cmd, Path(metadata["workspace_root"]), Path(metadata["target_directory"])
 
 
@@ -263,8 +294,22 @@ def watch(cmd, root, excludes, env):
         if state != previous:
             time.sleep(0.1)
             previous = fingerprint(root, excludes)
-            result = subprocess.run(cmd, env=env)
-            if result.returncode:
+            if cmd[1] == "run":
+                with subprocess.Popen(cmd, env=env) as child:
+                    try:
+                        while child.poll() is None:
+                            time.sleep(0.1)
+                            executable = Path(f"/proc/{child.pid}/exe")
+                            if (fingerprint(root, excludes) != previous and
+                                    executable.resolve().is_relative_to(env["CARGO_TARGET_DIR"])):
+                                child.kill()
+                                break
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                        status = child.wait()
+                    print(f"rustle: cargo run exit status: {status}, waiting for edits", file=sys.stderr)
+            elif subprocess.run(cmd, env=env).returncode:
                 print("rustle: build failed, waiting for edits", file=sys.stderr)
         time.sleep(0.25)
 
@@ -286,7 +331,7 @@ def main(args):
     if command == "daemon" and rest in (["start"], ["status"], ["stop"]):
         driver = env.get("RUSTLE_DRIVER", str(ROOT / "bin/rustle-driver"))
         os.execvp(driver, [driver, command, *rest])
-    if command not in ("build", "run", "watch"):
+    if command not in ("build", "run", "watch", "test"):
         raise Error(f"unsupported command {command}; see cargo rustle help")
     cmd, root, target = plan(command, rest, env)
     if command == "watch":

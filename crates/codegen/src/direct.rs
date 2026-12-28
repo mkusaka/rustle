@@ -4,9 +4,9 @@ use super::{Result, index, list, name, validate_calls};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-const OPS: [&str; 18] = [
+const OPS: [&str; 20] = [
     "const", "copy", "not", "add", "sub", "and", "or", "xor", "eq", "ne", "lt", "le", "gt", "ge",
-    "return", "jump", "branch", "call",
+    "return", "jump", "branch", "call", "abort", "box",
 ];
 
 pub fn encode(program: &str) -> Result<Vec<u8>> {
@@ -59,7 +59,7 @@ pub fn encode(program: &str) -> Result<Vec<u8>> {
             for (j, ins) in code.iter().enumerate() {
                 let (op, args) = list(ins)?.split_first().ok_or("missing instruction")?;
                 let tag = OPS.iter().position(|&s| op == s).ok_or("invalid opcode")?;
-                if (tag >= 14) != (j + 1 == code.len()) {
+                if (14..=18).contains(&tag) != (j + 1 == code.len()) {
                     return Err("invalid terminator".into());
                 }
                 put(tag)?;
@@ -104,6 +104,11 @@ pub fn encode(program: &str) -> Result<Vec<u8>> {
                             put(local(v)?)?;
                         }
                         put(index(target, blocks.len())?)?;
+                    }
+                    (18, []) => (),
+                    (19, [d, x]) if ty(d)? == "u8" && ty(x)? == "u8" => {
+                        put(local(d)?)?;
+                        put(local(x)?)?;
                     }
                     _ => return Err("invalid instruction arguments".into()),
                 }

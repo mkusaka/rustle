@@ -72,3 +72,55 @@ class Watch(unittest.TestCase):
                     watch.wait(timeout=10)
                     subprocess.run([ROOT / "bin/rustle-driver", "daemon", "stop"],
                                    env=env, capture_output=True, timeout=10)
+
+    def test_run_failure_and_long_lived_program(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            project = folder / "sample"
+            shutil.copytree(ROOT / "examples/ohm", project, ignore=shutil.ignore_patterns("target"))
+            source = project / "src/main.rs"
+            original = source.read_text()
+            log = folder / "stderr"
+            env = dict(os.environ, RUSTLE_SOCKET=str(folder / "ipc" / "daemon.sock"),
+                       RUSTUP_TOOLCHAIN="nightly-2026-11-13")
+            for key in ("RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
+                        "CARGO_TARGET_DIR", "RUSTLE_TOOLCHAIN", "RUSTLE_OHM_MIR"):
+                env.pop(key, None)
+            with log.open("w") as stream:
+                watch = subprocess.Popen(
+                    [CLI, "watch", "--run", "--offline", "--", "--release", "--run"],
+                    cwd=project, env=env, stderr=stream, start_new_session=True,
+                )
+
+                def await_line(marker):
+                    deadline = time.monotonic() + 45
+                    while time.monotonic() < deadline:
+                        self.assertIsNone(watch.poll(), "watch stopped")
+                        if marker in log.read_text():
+                            return
+                        time.sleep(0.05)
+                    self.fail("watch did not produce " + marker)
+
+                try:
+                    await_line("cargo run exit status: 42")
+                    source.write_text("compile_error!(\"failed edit\");")
+                    await_line("cargo run exit status: 101")
+                    self.assertEqual(log.read_text().count("cargo run exit status: 42"), 1)
+                    source.write_text(original.replace("choose(41)", "loop {}"))
+                    await_line("Finished `dev`")
+                    # Wait for Cargo to replace itself with the nonterminating binary.
+                    deadline = time.monotonic() + 45
+                    while log.read_text().count("Running `") < 2:
+                        self.assertIsNone(watch.poll())
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(0.05)
+                    source.write_text(original.replace("choose(41)", "choose(40)"))
+                    await_line("cargo run exit status: 43")
+                    os.killpg(watch.pid, signal.SIGINT)
+                    watch.wait(timeout=10)
+                finally:
+                    if watch.poll() is None:
+                        os.killpg(watch.pid, signal.SIGTERM)
+                        watch.wait(timeout=10)
+                    subprocess.run([ROOT / "bin/rustle-driver", "daemon", "stop"],
+                                   env=env, capture_output=True, timeout=10)

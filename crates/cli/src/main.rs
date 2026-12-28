@@ -1,4 +1,4 @@
-//! Cargo external command and rustc wrapper. Keep the common dev build to one
+//! Cargo external command and rustc wrapper. Keep the common build to one
 //! Cargo invocation, with a cold compiler compatibility check per installation.
 mod ohm;
 mod watch;
@@ -58,12 +58,22 @@ fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
         {
             return Err("Rustle requires panic=abort".into());
         }
+        if flags.iter().any(|f| f == "--test") {
+            return Err(
+                "libtest is unsupported; select a harness=false test with --test NAME".into(),
+            );
+        }
         let kind = option(flags, "--crate-type")?;
         if var("RUSTLE_OHM_MIR") == "1" {
-            if kind != Some("bin") {
+            if kind != Some("bin")
+                && !(kind.is_none() && flags.windows(2).any(|pair| pair == ["--cfg", "test"]))
+            {
                 return Err("Ohm MIR mode requires a single binary".into());
             }
             return ohm::build(compiler, flags);
+        }
+        if var("RUSTLE_EXTENDED") == "1" {
+            cmd.arg("-Zmir-opt-level=4");
         }
         if matches!(kind, Some("lib" | "rlib")) {
             cmd.env_remove("RUSTLE_MIR_OUT");
@@ -237,11 +247,14 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     let command = &args[usize::from(external)..];
     if !matches!(
         command.first().map(String::as_str),
-        Some("build" | "run" | "watch")
+        Some("build" | "run" | "watch" | "test")
     ) || !var("RUSTC").is_empty()
         || env::var_os("RUSTLE_DRIVER")
             .is_some_and(|path| Path::new(&path) != root.join("bin/rustle-driver"))
-        || !matches!(var("RUSTLE_ENGINE").as_str(), "" | "rattle" | "direct")
+        || !matches!(
+            var("RUSTLE_ENGINE").as_str(),
+            "" | "rattle" | "direct" | "o3"
+        )
     {
         return Err(fallback().into());
     }
@@ -251,6 +264,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         .unwrap_or(command.len());
     let (flags, tail) = command.split_at(split);
     let watching = command[0] == "watch";
+    let rerun = watching && flags.iter().any(|s| s == "--run");
     let cargo_home = home("CARGO_HOME", ".cargo")?;
     let Some(base) = base_dir(flags, &cargo_home)? else {
         return Err(fallback().into());
@@ -266,15 +280,40 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     {
         return Err("remove conflicting rustc wrapper".into());
     }
+    let testing = command[0] == "test";
     if flags.iter().any(|a| {
         matches!(
             a.as_str(),
-            "--release" | "-r" | "--test" | "--tests" | "--bench" | "--benches" | "--all-targets"
-        )
-    }) || !matches!(option(flags, "--profile")?, None | Some("dev"))
-    {
-        return Err("expected a dev binary build".into());
+            "--bench" | "--benches" | "--all-targets" | "--doc"
+        ) || (!testing && (a == "--test" || a == "--tests" || a.starts_with("--test=")))
+    }) {
+        return Err("use cargo rustle test for harness=false test targets".into());
     }
+    let profile = option(flags, "--profile")?;
+    if !matches!(profile, None | Some("dev" | "release")) {
+        return Err("expected --profile dev or release".into());
+    }
+    // Cargo clusters short options. Stop at value-taking options so a
+    // package name such as -prouter does not enable release.
+    let release = profile == Some("release")
+        || flags.iter().any(|a| {
+            a == "--release"
+                || a.strip_prefix('-')
+                    .is_some_and(|short| short.trim_start_matches(['q', 'v']).starts_with('r'))
+        });
+    let engine = if release {
+        "o3".to_owned()
+    } else {
+        env::var("RUSTLE_ENGINE").unwrap_or_else(|_| "rattle".to_owned())
+    };
+    if engine == "o3" && (watching || var("RUSTLE_MODE") == "daemon") {
+        return Err("O3 only supports oneshot builds".into());
+    }
+    let extended = match var("RUSTLE_EXTENDED").as_str() {
+        "" | "0" => false,
+        "1" => true,
+        _ => return Err("expected RUSTLE_EXTENDED=0 or 1".into()),
+    };
     let target = option(flags, "--target")?;
     if !matches!(target, None | Some(TARGET)) {
         return Err("unsupported target".into());
@@ -289,6 +328,9 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     }
     let bridge = var("RUSTLE_OHM_MIR") == "1";
     let selected = var("RUSTLE_TOOLCHAIN");
+    if bridge && extended {
+        return Err("RUSTLE_EXTENDED requires the native rustc plugin".into());
+    }
     if bridge && !selected.is_empty() {
         return Err("choose either RUSTLE_OHM_MIR or RUSTLE_TOOLCHAIN".into());
     }
@@ -335,7 +377,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("bin/rustle-driver"))
         .canonicalize()?;
-    let direct = var("RUSTLE_ENGINE") == "direct";
+    let direct = matches!(engine.as_str(), "direct" | "o3");
     let engines: &[(&str, &str)] = if direct {
         &[("RUSTLE_MIR_ADAPTER", "rustle-mir-adapter")]
     } else {
@@ -393,7 +435,10 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
             identify(&p, &mut key)?;
         }
     }
-    for name in ["RUSTLE_ENGINE", "RUSTLE_SOCKET", "RUSTLE_SYNC"] {
+    engine.hash(&mut key);
+    extended.hash(&mut key);
+    testing.hash(&mut key);
+    for name in ["RUSTLE_SHARE_GENERICS", "RUSTLE_SOCKET", "RUSTLE_SYNC"] {
         var(name).hash(&mut key);
     }
     let mode = if watching {
@@ -405,7 +450,8 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     // With --target explicit, Cargo keeps rustflags off build scripts and
     // proc macros. Skip the wrapper only when there are no flags to merge or
     // MIR dumps to filter, and only for an unmodified rustup Cargo.
-    let native_flags = !bridge
+    let native_flags = !testing
+        && !bridge
         && selected.is_empty()
         && env::var_os("RUSTLE_MIR_OUT").is_none()
         && !env::vars_os().any(|(name, _)| {
@@ -435,17 +481,24 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         .env("RUSTDOC", sysroot.join("bin/rustdoc"))
         .env("LD_LIBRARY_PATH", libs)
         .env("RUSTLE_DRIVER", driver)
+        .env("RUSTLE_ENGINE", engine)
         .env("RUSTLE_MODE", mode)
         .env("RUSTLE_BUILTIN_DRIVER", "1")
         .env("RUSTLE_BACKEND", &backend)
         .env("CARGO_TARGET_DIR", &out)
         .env("CARGO_BUILD_BUILD_DIR", &out)
+        .env("CARGO_PROFILE_RELEASE_PANIC", "abort")
         .env("CARGO_PROFILE_DEV_PANIC", "abort");
     if native_flags {
+        let extra = if extended {
+            "\x1f-Zmir-opt-level=4"
+        } else {
+            ""
+        };
         cmd.env(
             "CARGO_ENCODED_RUSTFLAGS",
             format!(
-                "-Zcodegen-backend={}\x1f-Zalways-encode-mir\x1f-Cpanic=abort",
+                "-Zcodegen-backend={}\x1f-Zalways-encode-mir\x1f-Cpanic=abort{extra}",
                 backend.display()
             ),
         );
@@ -453,8 +506,17 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         cmd.env("RUSTC_WRAPPER", exe).env("RUSTLE_WRAPPING", "1");
     }
     let mut it = flags[1..].iter();
-    cmd.arg(if watching { "build" } else { &command[0] });
+    cmd.arg(if rerun {
+        "run"
+    } else if watching {
+        "build"
+    } else {
+        &command[0]
+    });
     while let Some(arg) = it.next() {
+        if rerun && arg == "--run" {
+            continue;
+        }
         if arg == "--target-dir" {
             it.next();
         } else if !arg.starts_with("--target-dir=") {
@@ -463,6 +525,14 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     }
     if target.is_none() {
         cmd.args(["--target", TARGET]);
+    }
+    if testing {
+        // Cargo normally overrides panic=abort for test targets. Keep harness
+        // selection in Cargo and reject a libtest invocation in the wrapper.
+        cmd.arg("-Zpanic-abort-tests");
+        if option(flags, "--test")?.is_none() && !flags.iter().any(|a| a == "--tests") {
+            cmd.arg("--tests");
+        }
     }
     if ohm_cargo {
         cmd.arg("-Zohm-defaults=no");
@@ -480,7 +550,10 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         {
             return Err(fallback().into());
         }
-        let mut exclude = vec![base.join("rustle"), out];
+        // An initial target-directory creation would itself wake inotify
+        // and could stop the first application before any source edit.
+        fs::create_dir_all(&out)?;
+        let mut exclude = vec![base.join("rustle"), out.clone()];
         if let Some(socket) = env::var_os("RUSTLE_SOCKET") {
             let path = std::path::absolute(socket)?;
             if let Some(socket_dir) = path.parent()
@@ -490,7 +563,12 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
                 exclude.push(socket_dir.to_owned());
             }
         }
-        watch::build(&mut cmd, workspace, &exclude)?;
+        watch::build(
+            &mut cmd,
+            workspace,
+            &exclude,
+            rerun.then_some(out.as_path()),
+        )?;
         return Err(fallback().into());
     }
     Err(cmd.exec().into())

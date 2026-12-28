@@ -13,6 +13,7 @@ extern crate rustc_structures;
 extern crate rustc_target;
 
 mod lower;
+mod sharing;
 
 use rustc_codegen_ssa::back::archive::ArArchiveBuilderBuilder;
 use rustc_codegen_ssa::back::link::link_binary;
@@ -154,7 +155,7 @@ impl CodegenBackend for Backend {
 }
 
 fn compile(sess: &Session, program: lower::Program, output: PathBuf) {
-    if env::var_os("RUSTLE_ENGINE").is_none_or(|v| v == "rattle" || v == "direct")
+    if env::var_os("RUSTLE_ENGINE").is_none_or(|v| v == "rattle" || v == "direct" || v == "o3")
         && (env::var_os("RUSTLE_DRIVER").is_none()
             || env::var_os("RUSTLE_BUILTIN_DRIVER").is_some_and(|v| v == "1"))
     {

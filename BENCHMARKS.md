@@ -45,3 +45,32 @@ python3 tools/bench.py --mir --raw --ohm-no-defaults --functions 100
 Each independent package alternates one constant in a reachable function. The script rotates the order of the five modes, excludes two warmups and times 30 command launches through application exit, checking the expected status each time. Timing excludes the file write. The dev profile uses panic abort and no debug info. The reference uses a syscall entry stub and Rustle uses Rattle startup. This measures a small no_std workload. Tail latencies are noisy and the results do not predict cold builds or general Rust performance.
 
 The [individual samples](benchmarks/edits.csv) use the table row numbers above. Each sample column is elapsed milliseconds for a measured edit.
+
+
+## P5 measurements
+
+These measurements use the release plugin and CLI on the same shared Linux environment. The [sample data](benchmarks/p5.json) contains all watch timings and generic summaries.
+
+### Editing with a running watcher
+
+Run `python3 tools/bench-watch.py --raw` and repeat with `--functions 100`. Each row alternates 30 edits per mode after two warmups. Time starts before the source write and ends at observed program exit. Rustle keeps the watcher and direct daemon alive. It launches Cargo on each change. The reference starts a new nightly Cargo run with LLVM. This compares complete workflows, including wrapper overhead and event delivery.
+
+| Functions | LLVM median / p95 (ms) | Rustle watch median / p95 (ms) | Quick patches | ELF patches |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 71.83 / 143.28 | 47.76 / 81.36 | 23/30 | 30/30 |
+| 100 | 83.33 / 264.7 | 54.58 / 95.25 | 30/30 | 30/30 |
+
+### Generic sharing
+
+Run `python3 tools/bench-generics.py` for four interleaved one-shot builds. One function is instantiated for four unsigned types. The shared version passes each type size as a byte. The function count includes the entry point before Rattle optimization. Clean is a single initial build, edit and Fresh are Cargo build medians over 30 repetitions, and launch measures process startup through exit separately. All times are milliseconds.
+
+| Profile | Sharing | Functions | Clean | Edit | Edit p95 | Fresh | Launch | ELF bytes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| dev | off | 5 | 258.65 | 67.64 | 149.78 | 28.01 | 0.5545 | 78968 |
+| dev | on | 2 | 114.58 | 65.93 | 99.53 | 28.09 | 0.5316 | 78968 |
+| release | off | 5 | 107.05 | 66.16 | 98.91 | 28.25 | 0.5720 | 63344 |
+| release | on | 2 | 101.58 | 63.26 | 103.01 | 29.08 | 0.5497 | 63344 |
+
+These small samples do not establish an advantage for all profiles. Startup dominates the execution timing. Sharing stays opt-in. The release adapter reports its O3 work separately from Quick patches.
+
+The sample file also retains a pre-integration run under concurrent build load. Its 100-function watch median was 66.42 ms against 86.16 ms for LLVM. Release sharing in that run took 91.33 ms against 85.89 ms for separate bodies. The direction of the sharing result changed across runs. Both the build and machine load changed, so this comparison cannot isolate a cause.
