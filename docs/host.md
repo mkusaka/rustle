@@ -107,3 +107,19 @@ This runs the compatibility probes from [sysroot pairing](sysroot.md#reuse-a-sta
 The standard library was compiled with Cranelift under a rustup host
 that loads LLVM. The default portable build compiles it under the
 Cranelift-only host. The audit reports which route was used.
+
+## Native interoperation checks
+
+The staged backend's x86-64 Linux tests include C callers built by GCC,
+struct returns, a C frame on an unwind path and scalar variadic arguments
+in registers and on the stack. `VaList::next_arg` supports promoted 32-bit
+and 64-bit integers, pointers and doubles. Run
+`python3 tools/test-feature-crate.py --fetch` to check that an explicit
+`+avx2` reaches a locked `no_std` dependency on a compatible machine.
+
+The baseline CPU build supports runtime dispatch to the unsafe stdarch
+`cmpxchg16b` operation. Callers must check CPU support and ensure the
+operand is aligned and writable. With `-Ctarget-feature=+cmpxchg16b`,
+the backend also uses Cranelift's 128-bit atomic instructions. The target
+specification still determines whether the standard library exposes
+`AtomicU128`.

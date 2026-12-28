@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""Check Linux x86-64 SysV variadic interoperability with an independent GCC caller."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+source = Path(__file__).resolve().parent
+rustc, backend = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
+env = dict(os.environ, RUSTC_BOOTSTRAP="1")
+
+with tempfile.TemporaryDirectory() as tmp:
+    def run(*args, timeout=120):
+        subprocess.run(args, cwd=tmp, env=env, check=True, timeout=timeout)
+
+    # Retain a real C frame on the panic path and emit unwind information.
+    run("gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fexceptions",
+        "-fno-optimize-sibling-calls", "-c", source / "driver.c", "-o", "driver.o")
+    for level in ("0", "3"):
+        binary = Path(tmp) / "ffi-varargs"
+        run(rustc, f"-Zcodegen-backend={backend}", "--edition=2024", "-Clinker=gcc",
+            "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=driver.o",
+            "-Cpanic=unwind", f"-Copt-level={level}", source / "main.rs", "-o", binary)
+        run(binary, timeout=30)

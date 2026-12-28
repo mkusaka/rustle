@@ -32,3 +32,21 @@ with tempfile.TemporaryDirectory() as directory:
                   "-Clink-arg=-fuse-ld=bfd", "-Copt-level=" + level,
                   tools / source, "-o", binary)
             subprocess.run([binary], env=env, check=True, timeout=30)
+
+    # Compile both paths on every runner. Execute the feature-specific
+    # binary only if the host advertises CX16 independently of rustc cfg.
+    flags = [line.split() for line in Path("/proc/cpuinfo").read_text().splitlines()
+             if line.startswith("flags")]
+    cx16 = bool(flags) and all("cx16" in cpu for cpu in flags)
+    for source in ("test-cmpxchg.rs", "test-atomic128.rs"):
+        native = source == "test-atomic128.rs"
+        for level in ("0", "3"):
+            rustc("--edition=2024", "-Clinker=gcc", "-Clinker-features=-lld",
+                  "-Clink-arg=-fuse-ld=bfd", "-Copt-level=" + level,
+                  "-Ctarget-feature=" + ("+" if native else "-") + "cmpxchg16b",
+                  tools / source, "-o", binary)
+            if not native or cx16:
+                subprocess.run([binary], env=env, check=True, timeout=30)
+
+subprocess.run([sys.executable, tools / "ffi-varargs/test.py", compiler, backend],
+               env=env, check=True)

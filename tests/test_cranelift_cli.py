@@ -235,6 +235,57 @@ class CraneliftCLI(unittest.TestCase):
                                 "expected missing proc_macro from incomplete sysroot")
                 self.invoke("build", RUSTLE_PYTHON=item)
 
+    def test_custom_profile_and_target_selection(self):
+        self.require_clif()
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[profile.quick-check]\ninherits="dev"\ndebug-assertions=false\n'
+                           '[profile.with-lto]\ninherits="release"\nlto="thin"\n')
+        for folder, filename, src in (
+            ("examples", "demo", 'fn main() { println!("{}", cfg!(debug_assertions)); }'),
+            ("tests", "integration", '#[test] #[should_panic] fn isolated() { panic!("expected"); }'),
+            ("benches", "timing", '#[test] fn smoke() {}'),
+        ):
+            (self.root / folder).mkdir()
+            (self.root / folder / f"{filename}.rs").write_text(src)
+        for item in ("0", "1"):
+            env = dict(RUSTLE_PYTHON=item)
+            for selection, expected in (
+                ("--examples", {"demo"}),
+                ("--tests", {"integration"}),
+                ("--all-targets", {"demo", "integration", "timing"}),
+            ):
+                with self.subTest(python=item, selection=selection):
+                    build = self.invoke("build", selection, "--profile=quick-check",
+                                        "--message-format=json", **env)
+                    artifacts = [a for line in build.stdout.splitlines()
+                                 if (a := json.loads(line))["reason"] == "compiler-artifact"
+                                 and a.get("executable")]
+                    actual = {a["target"]["name"] for a in artifacts}
+                    self.assertEqual(actual & {"demo", "integration", "timing"}, expected)
+                    self.assertTrue(all("quick-check" in Path(a["executable"]).parts
+                                        and not a["profile"]["debug_assertions"] for a in artifacts))
+                    if "integration" in expected:
+                        test = next(a for a in artifacts if a["target"]["name"] == "integration")
+                        self.assertTrue(test["profile"]["test"])
+                        proc = subprocess.run([test["executable"]], cwd=self.root, env=self.env,
+                                              text=True, capture_output=True, timeout=30)
+                        self.assertEqual(proc.returncode, 0)
+                        self.assertIn("1 passed", proc.stdout)
+            with self.subTest(python=item):
+                run = self.invoke("run", "--example", "demo", "--profile", "quick-check", **env)
+                self.assertEqual(run.stdout.strip(), "false")
+                test = self.invoke("test", "--test", "integration", "--profile", "quick-check", **env)
+                self.assertIn("1 passed", test.stdout)
+                if "Cranelift panic=abort" in test.stderr:
+                    fail = self.invoke("build", "--tests", "--profile=quick-check", ok=False,
+                                       CARGO_PROFILE_QUICK_CHECK_PANIC="unwind", **env)
+                    self.assertTrue("panic=unwind" in fail.stderr)
+                lto = self.invoke("build", "--profile=with-lto", ok=False, **env)
+                self.assertTrue("Cranelift does not support" in lto.stderr)
+                san = self.invoke("build", "--profile=quick-check", "--all-targets", ok=False,
+                                  RUSTFLAGS="-Zsanitizer=address", **env)
+                self.assertTrue("Cranelift does not support" in san.stderr)
+
     def test_no_conflicting_codegen(self):
         self.require_clif()
         for item in ("0", "1"):

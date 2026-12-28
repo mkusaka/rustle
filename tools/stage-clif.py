@@ -3,6 +3,6 @@ from pathlib import Path
 import subprocess
 import sys
 
-for script in ("check-intrinsics", "asm-linkage", "varargs", "va-list", "target-features"):
+for script in ("check-intrinsics", "asm-linkage", "asm-identity", "varargs", "va-list", "target-features", "atomics"):
     subprocess.run([sys.executable, Path(__file__).with_name(script + ".py"), *sys.argv[1:]],
                    check=True)

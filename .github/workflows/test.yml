@@ -97,5 +97,7 @@ jobs:
         run: tools/build-portable.sh
       - name: Check private and cross-crate assembly operands
         run: python3 tools/test-asm-symbols.py
+      - name: Check AVX2 propagation into a no_std dependency
+        run: python3 tools/test-feature-crate.py --fetch
       - name: Audit dynamic dependencies and compare with LLVM control builds
         run: python3 tools/verify-cranelift.py --portable target/portable --fetch --compare

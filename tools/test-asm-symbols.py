@@ -21,6 +21,23 @@ extern "C" fn private(x: u32) -> u32 { x + 2 }
 pub extern "C" fn shared(x: u32) -> u32 { x + 3 }
 static EXTRA: u32 = 4;
 
+#[unsafe(no_mangle)]
+pub extern "C" fn helper_export(x: u32) -> u32 { x + 5 }
+
+trait Operation { extern "C" fn apply(x: u32) -> u32; }
+struct AddSix;
+impl Operation for AddSix {
+    #[inline(never)]
+    extern "C" fn apply(x: u32) -> u32 { x + 6 }
+}
+
+#[inline(never)]
+fn generic<T: Operation>() -> extern "C" fn(u32) -> u32 {
+    let callback;
+    unsafe { asm!("lea {}, [rip + {}]", out(reg) callback, sym T::apply) }
+    callback
+}
+
 global_asm!(
     ".text",
     ".globl via_plain",
@@ -51,6 +68,8 @@ fn unused() { unsafe { absent_provider() } }
 pub fn exercise(x: u32) -> [u32; 6] {
     let callback: extern "C" fn(u32) -> u32;
     let extra: u32;
+    let generic_callback = generic::<AddSix>();
+    assert_eq!(generic_callback(x), x + 6);
     // All tail jumps preserve the exact C signature. The address computations
     // only access a function entry and the aligned, immutable u32 above.
     unsafe {
@@ -66,6 +85,13 @@ unsafe extern "C" { fn via_dep(x: u32) -> u32; }
 
 fn main() {
     let x = std::hint::black_box(39);
+    // A wrapper would give the right result but the wrong exported address.
+    let callback: extern "C" fn(u32) -> u32;
+    unsafe {
+        std::arch::asm!("lea {}, [rip + {}]", out(reg) callback, sym helper::helper_export);
+    }
+    assert!(std::ptr::fn_addr_eq(callback, helper::helper_export as extern "C" fn(u32) -> u32));
+    assert_eq!(callback(x), x + 5);
     assert_eq!(helper::exercise(x), [40, 41, 41, 41, 42, 4]);
     // via_dep tail-jumps to helper::shared with the same calling convention.
     println!("{}", unsafe { via_dep(x) });

@@ -107,3 +107,12 @@ a discarded native object. This does not provide LLVM IR output to users.
 The audit includes the library, `no_std` and `tests` targets. The rustflags integration
 test expects the dependency rlib alongside the test executable and fails
 with stock Cargo's newer directory layout as well.
+
+## Cargo profiles and targets
+
+In Cranelift mode Cargo can select custom profiles from the project's
+manifest. For example, if `quick-check` inherits `dev`, use
+`cargo rustle build --profile quick-check --all-targets`. Select individual
+groups with `--tests`, `--examples` or `--benches`. For test execution use
+`cargo rustle test --profile quick-check`. The profile's effective options
+still need to be supported by the backend and the selected sysroot.

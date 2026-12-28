@@ -530,7 +530,10 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         _ => "0",
     };
     let hosted = mode_hosted != "0";
-    if !(testing && hosted)
+    // Cargo build can create libtest harnesses via --all-targets, --tests
+    // and --benches. Cranelift supports the same harnesses as cargo test.
+    let clif_build = clif && command[0] == "build";
+    if !(testing && hosted || clif_build)
         && flags.iter().any(|a| {
             matches!(
                 a.as_str(),
@@ -541,7 +544,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         return Err("use cargo rustle test for harness=false test targets".into());
     }
     let profile = option(flags, "--profile")?;
-    if !matches!(profile, None | Some("dev" | "release")) {
+    if !clif && !matches!(profile, None | Some("dev" | "release")) {
         return Err("expected --profile dev or release".into());
     }
     // Cargo clusters short options. Stop at value-taking options so a
@@ -842,8 +845,16 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     if target.is_none() {
         cmd.args(["--target", TARGET]);
     }
-    if testing && clif_abort {
-        cmd.arg("-Zpanic-abort-tests");
+    if clif_abort {
+        if let Some(name) = profile {
+            let name = name.replace('-', "_").to_ascii_uppercase();
+            if var(&format!("CARGO_PROFILE_{name}_PANIC")) == "unwind" {
+                return Err("Cranelift abort mode conflicts with panic=unwind".into());
+            }
+        }
+        if testing || clif_build {
+            cmd.arg("-Zpanic-abort-tests");
+        }
     }
     if testing && !hosted {
         // Cargo normally overrides panic=abort for test targets. Keep harness

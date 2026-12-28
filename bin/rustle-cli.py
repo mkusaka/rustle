@@ -462,7 +462,7 @@ def plan(command, args, env):
     if requested in ("", "auto", "hosted"):
         env["RUSTLE_ENGINE"] = "rattle"
     profile = option(flags, "--profile")
-    if profile not in (None, "dev", "release"):
+    if requested != "cranelift" and profile not in (None, "dev", "release"):
         raise Error("expected --profile dev or release")
     short_release = any(flag.startswith("-") and flag[1:].lstrip("qv").startswith("r") for flag in flags)
     release = "--release" in flags or short_release or profile == "release"
@@ -472,7 +472,8 @@ def plan(command, args, env):
         if env.get("RUSTLE_ENGINE", "rattle") not in ("rattle", "direct", "o3"):
             raise Error("--release requires the O3 adapter")
         env["RUSTLE_ENGINE"] = "o3"
-    if not (hosted and command == "test") and (
+    clif_build = requested == "cranelift" and command == "build"
+    if not (hosted and command == "test" or clif_build) and (
             {"--bench", "--benches", "--all-targets", "--doc"} & set(flags) or
             (command != "test" and ("--tests" in flags or option(flags, "--test") is not None))):
         raise Error("use cargo rustle test for harness=false test targets")
@@ -494,8 +495,11 @@ def plan(command, args, env):
     if auto_pin:
         env["RUSTLE_TOOLCHAIN"] = NIGHTLY
     key = configure(env)
-    if command == "test" and requested == "cranelift" and env["RUSTLE_CLIF_PANIC"] == "abort":
-        flags.append("-Zpanic-abort-tests")
+    if requested == "cranelift" and env["RUSTLE_CLIF_PANIC"] == "abort":
+        if profile and env.get(f"CARGO_PROFILE_{profile.upper().replace('-', '_')}_PANIC") == "unwind":
+            raise Error("Cranelift abort mode conflicts with panic=unwind")
+        if command == "test" or clif_build:
+            flags.append("-Zpanic-abort-tests")
     cargo = env.get("CARGO") or "cargo"
     if env.get("RUSTLE_OHM_HYBRID") == "1" or env.get("RUSTLE_OHM_MIR") == "1":
         # Ohm defaults include rustc-only flags and relink-only artifacts.
