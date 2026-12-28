@@ -2,6 +2,7 @@
 """Cargo external subcommand and rustc wrapper for Rustle."""
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import shutil
@@ -11,6 +12,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+BRIDGE = str(ROOT / "bin/rustle-ohm-mir")
 TARGET = "x86_64-unknown-linux-gnu"
 MARKER = b"RUSTLE_RUSTC_V1\0"
 USAGE = """cargo [+toolchain] rustle build|run [Cargo arguments]
@@ -20,6 +22,7 @@ cargo [+toolchain] rustle daemon start|status|stop
 
 Set RUSTLE_BACKEND to the dylib built with the selected rustc.
 Set RUSTLE_TOOLCHAIN to explicitly select a different rustup rustc for this Cargo.
+Set RUSTLE_OHM_MIR=1 for the experimental single-bin Ohm MIR text bridge.
 Only dev builds on x86_64-unknown-linux-gnu are supported.
 """
 
@@ -52,6 +55,10 @@ def wrapper(args):
             raise Error("conflicting backend specified in rustflags")
         if any(f.startswith("panic=") and f != "panic=abort" for f in flags):
             raise Error("Rustle requires panic=abort")
+        if os.environ.get("RUSTLE_OHM_MIR") == "1":
+            if option(flags, "--crate-type") != "bin":
+                raise Error("Ohm MIR text mode supports only a single target binary")
+            os.execv(BRIDGE, [BRIDGE, rustc, *flags, "-Cpanic=abort"])
         if option(flags, "--crate-type") in ("lib", "rlib"):
             os.environ.pop("RUSTLE_MIR_OUT", None)
         flags += ["-Zcodegen-backend=" + os.environ["RUSTLE_BACKEND"],
@@ -63,7 +70,25 @@ def output(*cmd, env=None):
     return subprocess.check_output(cmd, env=env).decode().strip()
 
 
+def file_identity(path):
+    # Local cache invalidation, not provenance. Avoid rereading the compiler and
+    # plugin binaries for every no-op Cargo invocation.
+    st = path.stat()
+    return repr((str(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)).encode()
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for data in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(data)
+    return digest.hexdigest()
+
+
 def configure(env, doctor=False):
+    bridge = env.get("RUSTLE_OHM_MIR") == "1"
+    if bridge and env.get("RUSTLE_TOOLCHAIN"):
+        raise Error("choose either RUSTLE_OHM_MIR or RUSTLE_TOOLCHAIN")
     if selected := env.get("RUSTLE_TOOLCHAIN"):
         # Keep the caller's Cargo. rustup chooses only rustc and rustdoc here.
         for tool in ("rustc", "rustdoc"):
@@ -74,26 +99,36 @@ def configure(env, doctor=False):
             env["RUSTLE_OHM_HYBRID"] = "1"
         print(f"rustle: using selected Cargo with {selected} rustc", file=sys.stderr)
     compiler = env.get("RUSTC") or "rustc"
+    env["RUSTC"] = compiler
     vv = output(compiler, "-vV", env=env)
     host = next((line[6:] for line in vv.splitlines() if line.startswith("host: ")), "")
     backend = Path(env.get("RUSTLE_BACKEND", ROOT / "crates/backend/target/debug/librustc_codegen_rustle.so")).resolve()
     driver = Path(env.get("RUSTLE_DRIVER", ROOT / "bin/rustle-driver")).resolve()
     if doctor:
         print(vv)
-        print("sysroot:", output(compiler, "--print", "sysroot", env=env))
+        if not env.get("CI"):
+            print("sysroot:", output(compiler, "--print", "sysroot", env=env))
         print("target:", TARGET)
         print("cargo:", output(env.get("CARGO", "cargo"), "-V"), flush=True)
     if host != TARGET:
         raise Error(f"unsupported host {host}")
-    if not backend.is_file():
-        raise Error("backend not built; build crates/backend or set RUSTLE_BACKEND")
-    blob = backend.read_bytes()
-    if MARKER + vv.encode() + b"\n\0" not in blob:
-        raise Error("backend/compiler mismatch; rebuild with this rustc and matching rustc-dev")
+    if bridge:
+        if "(ohm-" not in vv:
+            raise Error("RUSTLE_OHM_MIR requires an Ohm compiler")
+        print("rustle: using the experimental single-bin Ohm MIR text bridge", file=sys.stderr)
+        backend = Path(BRIDGE)
+    else:
+        if not backend.is_file():
+            raise Error("backend not built; build crates/backend or set RUSTLE_BACKEND")
+        with backend.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as blob:
+            if blob.find(MARKER + vv.encode() + b"\n\0") < 0:
+                raise Error("backend/compiler mismatch; rebuild with this rustc and matching rustc-dev")
     if not driver.is_file() or not os.access(driver, os.X_OK):
         raise Error("RUSTLE_DRIVER must be an executable file")
     env.update(RUSTLE_BACKEND=str(backend), RUSTLE_DRIVER=str(driver))
-    key = hashlib.sha256(blob)
+    key = hashlib.sha256(file_identity(backend))
+    key.update(vv.encode())
+    key.update(output(env.get("CARGO", "cargo"), "-V").encode())
     key.update(Path(__file__).read_bytes())
     key.update(driver.read_bytes())
     for path in sorted((ROOT / "rustle").glob("*.py")):
@@ -103,25 +138,31 @@ def configure(env, doctor=False):
     if env.get("RUSTLE_CORE"):
         core = Path(env["RUSTLE_CORE"]).resolve()
         env["RUSTLE_CORE"] = str(core)
-        key.update(core.read_bytes())
+        key.update(file_identity(core))
     if env.get("RUSTLE_RATTLE") or shutil.which("rattle"):
         path = shutil.which(env.get("RUSTLE_RATTLE", "rattle"))
         if not path:
             raise Error("RUSTLE_RATTLE is not executable")
         env["RUSTLE_RATTLE"] = str(Path(path).resolve())
-        key.update(Path(path).read_bytes())
+        key.update(file_identity(Path(path).resolve()))
+        if doctor:
+            print("Rattle sha256:", sha256(Path(path)))
     if doctor:
-        print("backend sha256:", hashlib.sha256(blob).hexdigest(), flush=True)
+        print("backend sha256:", sha256(backend), flush=True)
     return key.hexdigest()[:20]
 
 
 def probe(env):
     compiler = env.get("RUSTC") or "rustc"
-    flags = ["--target", TARGET, "-Zcodegen-backend=" + env["RUSTLE_BACKEND"],
-             "-Zalways-encode-mir", "-Cpanic=abort"]
-    subprocess.run([compiler, *flags, "--print", "target-cpus"],
-                   env=env, check=True, stdout=subprocess.DEVNULL)
-    print("backend load: ok", flush=True)
+    cmd = [compiler, "--target", TARGET, "-Cpanic=abort"]
+    if env.get("RUSTLE_OHM_MIR") == "1":
+        cmd.insert(0, BRIDGE)
+        print("Ohm text bridge selected (no plugin)", flush=True)
+    else:
+        cmd += ["-Zcodegen-backend=" + env["RUSTLE_BACKEND"], "-Zalways-encode-mir"]
+        subprocess.run([*cmd, "--print", "target-cpus"],
+                       env=env, check=True, stdout=subprocess.DEVNULL)
+        print("backend load: ok", flush=True)
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "probe"
         source = b"""#![no_std]
@@ -130,8 +171,10 @@ def probe(env):
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop {} }
 pub fn entry() -> u8 { 42 }
 """
-        subprocess.run([compiler, *flags, "--crate-name", "probe", "-", "-o", exe],
-                       env=env, input=source, check=True)
+        path = Path(tmp) / "probe.rs"
+        path.write_bytes(source)
+        subprocess.run([*cmd, "--crate-name", "probe", "--crate-type", "bin", path, "-o", exe],
+                       env=env, check=True)
         if not exe.read_bytes().startswith(b"\x7fELF"):
             raise Error("probe output is not ELF")
         print("ELF generation: ok", flush=True)
@@ -158,7 +201,7 @@ def plan(command, args, env):
         env["RUSTLE_MODE"] = "daemon"
     key = configure(env)
     cargo = env.get("CARGO") or "cargo"
-    if env.get("RUSTLE_OHM_HYBRID") == "1":
+    if env.get("RUSTLE_OHM_HYBRID") == "1" or env.get("RUSTLE_OHM_MIR") == "1":
         # Ohm defaults include rustc-only flags and relink-only artifacts.
         flags.append("-Zohm-defaults=no")
     manifest = option(flags, "--manifest-path")
@@ -183,7 +226,7 @@ def fingerprint(root, excludes):
     values = []
     for directory, dirs, files in os.walk(root):
         path = Path(directory)
-        dirs[:] = [d for d in dirs if d not in (".git", "target") and path / d not in excludes]
+        dirs[:] = sorted(d for d in dirs if d not in (".git", "target") and path / d not in excludes)
         for name in sorted(files):
             p = path / name
             try:

@@ -1,0 +1,166 @@
+"""The integration tests use a real toolchain when RUSTLE_RATTLE is configured."""
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = ROOT / "bin"
+CLI = BIN / "cargo-rustle"
+NIGHTLY = "nightly-2026-11-13"
+API = runpy.run_path(str(CLI))
+TRIPLE = API["TARGET"]
+REAL = bool(os.getenv("RUSTLE_RATTLE"))
+OHM = REAL and shutil.which("rustup") and subprocess.run(
+    ["rustup", "which", "--toolchain", "ohm", "rustc"], capture_output=True
+).returncode == 0
+
+
+class WrapperTests(unittest.TestCase):
+    def launch(self, flags, **extra):
+        env = {"RUSTLE_BACKEND": "backend.so", **extra}
+        with patch.dict(os.environ, env, clear=True), patch("os.execvp") as invoke:
+            API["wrapper"](["rustc", *flags])
+            return invoke.call_args.args[1][1:]
+
+    def test_host_tools_unchanged(self):
+        for flags in (["--crate-name", "build_script_build", "--crate-type", "bin"],
+                      ["--crate-name", "derive", "--crate-type", "proc-macro"],
+                      ["--target", TRIPLE, "--crate-name", "___", "--print=file-names"]):
+            self.assertEqual(self.launch(flags), flags)
+
+    def test_target(self):
+        for kind in ("bin", "lib", "rlib"):
+            flags = ["--crate-name", "target", "--target", TRIPLE, "--crate-type", kind]
+            generated = self.launch(flags)
+            self.assertEqual(generated[:len(flags)], flags)
+            self.assertIn("-Zcodegen-backend=backend.so", generated)
+            self.assertIn("-Zalways-encode-mir", generated)
+            self.assertIn("-Cpanic=abort", generated)
+
+    def test_bridge_rejects_target_library(self):
+        with self.assertRaisesRegex(API["Error"], "single target binary"):
+            self.launch(["--crate-name", "x", "--target", TRIPLE, "--crate-type", "lib"],
+                        RUSTLE_OHM_MIR="1")
+
+    def test_invalid_profiles_targets_and_wrapper_conflicts(self):
+        for flags, env in [(["--release"], {}), (["--profile=release"], {}),
+                           (["--target=wasm32-unknown-unknown"], {}),
+                           (["--tests"], {}), ([], {"RUSTC_WRAPPER": "other"})]:
+            with self.subTest(flags=flags), self.assertRaises(API["Error"]):
+                API["plan"]("build", flags, env)
+
+    def test_version_mismatch_rejected_before_load(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = Path(tmp) / "bad.so"
+            plugin.write_bytes(API["MARKER"] + b"wrong\n\0")
+            with patch.dict(API["configure"].__globals__,
+                            {"output": lambda *a, **kw: "host: " + TRIPLE}):
+                with self.assertRaisesRegex(API["Error"], "mismatch"):
+                    API["configure"]({"RUSTLE_BACKEND": str(plugin)})
+
+    def test_run_arguments_and_target_directory(self):
+        env = {"CARGO": "cargo"}
+        mocked = {"configure": lambda env: "key",
+                  "output": lambda *a, **kw: json.dumps({"workspace_root": ".", "target_directory": "target"})}
+        args = ["--manifest-path", "app/Cargo.toml", "--target-dir=other", "--", "--release", "two words"]
+        with patch.dict(API["plan"].__globals__, mocked):
+            cmd, _, _ = API["plan"]("run", args, env)
+        self.assertEqual(cmd[-3:], args[-3:])
+        self.assertEqual(cmd[:4], ["cargo", "run", "--manifest-path", "app/Cargo.toml"])
+        self.assertEqual(Path(env["CARGO_TARGET_DIR"]), Path("other/rustle/key").resolve())
+
+
+@unittest.skipUnless(REAL, "set RUSTLE_RATTLE and build the plugin for real Cargo tests")
+class CargoIntegration(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.env = dict(os.environ)
+        self.env["PATH"] = str(BIN) + os.pathsep + os.environ["PATH"]
+        for var in ["CARGO_TARGET_DIR", "RUSTLE_TOOLCHAIN", "RUSTLE_OHM_MIR", "RUSTLE_MIR_OUT",
+                    "RUSTLE_MODE", "RUSTLE_SOCKET", "RUSTC", "RUSTDOC", "RUSTC_WRAPPER"]:
+            self.env.pop(var, None)
+
+    def fixture(self, name):
+        shutil.copytree(ROOT / "examples" / name, self.root, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("target"))
+
+    def cargo(self, *args, expected=0, toolchain=NIGHTLY):
+        process = subprocess.run(["cargo", "+" + toolchain, "rustle", *args],
+                                 env=self.env, cwd=self.root, capture_output=True,
+                                 text=True, timeout=60)
+        errors = process.stderr.replace(str(self.root), "<workspace>")
+        self.assertEqual(process.returncode, expected, "Cargo integration failed" if os.environ.get("CI") else errors)
+        return process
+
+    def test_doctor(self):
+        self.assertIn("ELF execution: ok (42)", self.cargo("doctor").stdout)
+
+    def test_workspace(self):
+        self.fixture("workspace")
+        self.cargo("run", "--locked", "--", "--release", expected=42)
+        # Require Cargo to reuse all target and host units when the input is identical.
+        report = self.cargo("build", "--message-format=json")
+        units = [u for u in map(json.loads, report.stdout.splitlines())
+                 if u["reason"] == "compiler-artifact"]
+        self.assertTrue({"demo", "middle", "leaf", "rustle_macro"} <= {u["target"]["name"] for u in units})
+        self.assertTrue(all(u["fresh"] for u in units))
+        app = self.root / "app/src/main.rs"
+        app.write_text(app.read_text().replace("middle::dispatch", "1 ^ middle::dispatch"))
+        report = self.cargo("run", "--message-format=json", expected=43)
+        units = {u["target"]["name"]: u["fresh"] for u in map(json.loads, report.stdout.splitlines())
+                 if u["reason"] == "compiler-artifact"}
+        self.assertTrue(units["leaf"] and units["middle"])
+        self.assertFalse(units["demo"])
+        self.cargo("run", "--features", "alternate", expected=41)
+        leaf = self.root / "leaf/src/lib.rs"
+        original = leaf.read_text()
+        leaf.write_text(original.replace("else { 3 }", "else { 7 }"))
+        self.cargo("run", expected=47)
+        self.cargo("run", "--target-dir", "clean", expected=47)
+        leaf.write_text(original.replace("type Byte = u8", "type Byte = bool"))
+        self.cargo("build", expected=101)
+        leaf.write_text(original.replace("choose", "removed"))
+        self.cargo("build", expected=101)
+        leaf.write_text(original)
+        self.cargo("run", expected=43)
+
+    def test_daemon_leaf_edit(self):
+        self.fixture("workspace")
+        self.env.update(RUSTLE_MODE="daemon", RUSTLE_TRACE="1",
+                        RUSTLE_SOCKET=str(self.root / "socket" / "daemon.sock"))
+        self.cargo("daemon", "start")
+        self.addCleanup(self.cargo, "daemon", "stop")
+        self.cargo("run", expected=42)
+        leaf = self.root / "leaf/src/lib.rs"
+        leaf.write_text(leaf.read_text().replace("else { 3 }", "else { 7 }"))
+        report = self.cargo("run", expected=46)
+        trace = next(s for s in report.stderr.splitlines() if s.startswith("rustle: {"))
+        stats = json.loads(trace[len("rustle: "):])
+        self.assertEqual((stats["sent"], stats["reused"]), (1, 2))
+        self.assertEqual((stats["link"], stats["publish"]), ("incremental", "patch"))
+        self.assertGreater(stats["patch_bytes"], 0)
+
+    @unittest.skipUnless(OHM, "Ohm required")
+    def test_ohm_cargo_nightly_compiler(self):
+        self.fixture("workspace")
+        self.env["RUSTLE_TOOLCHAIN"] = NIGHTLY
+        self.cargo("run", toolchain="ohm", expected=42)
+
+    @unittest.skipUnless(OHM, "Ohm required")
+    def test_ohm_text_bridge(self):
+        self.fixture("ohm")
+        self.env["RUSTLE_OHM_MIR"] = "1"
+        self.cargo("doctor", toolchain="ohm")
+        self.cargo("run", toolchain="ohm", expected=42)
+
+
+if __name__ == "__main__":
+    unittest.main()

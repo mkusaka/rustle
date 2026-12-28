@@ -1,0 +1,248 @@
+"""Incremental protocol tests using a tiny independent x86-64 fixture linker."""
+
+import multiprocessing
+import os
+from pathlib import Path
+import platform
+import struct
+import sys
+import subprocess
+import tempfile
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+
+from rustle import daemon
+
+
+def compile_constant(name, body):
+    # mov eax, imm32; ret
+    return b"\xb8" + struct.pack("<I", int(body)) + b"\xc3"
+
+
+class FixtureLinker:
+    """Fixed-size function slots. Real codegen adapters implement the same API."""
+
+    def __call__(self, objects, entry):
+        # Wait for one byte or EOF from stdin, call first function, exit(eax).
+        start = bytes.fromhex(
+            "31 c0 31 ff 48 83 ec 08 48 89 e6 ba 01 00 00 00 0f 05 "
+            "e8 09 00 00 00 89 c7 b8 3c 00 00 00 0f 05"
+        )
+        offset = 64 + 56
+        body = bytearray(start)
+        slots = {}
+        for name in [entry] + sorted(objects.keys() - {entry}):
+            slots[name] = offset + len(body)
+            body.extend(objects[name])
+        base = 0x400000
+        ident = b"\x7fELF\x02\x01\x01".ljust(16, b"\0")
+        header = struct.pack(
+            "<16sHHIQQQIHHHHHH", ident, 2, 62, 1, base + offset, 64, 0, 0, 64, 56, 1, 0, 0, 0
+        )
+        size = offset + len(body)
+        segment = struct.pack("<IIQQQQQQ", 1, 5, 0, base, base, size, size, 4096)
+        return daemon.Linked(header + segment + body, slots)
+
+    def update(self, objects, entry, slots, changed, removed):
+        if objects.keys() != slots.keys():
+            return None
+        return daemon.Patches([(slots[k], objects[k]) for k in changed], slots)
+
+
+class CacheTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.output = Path(tmp.name) / "demo"
+        self.cache = daemon.Cache(compile_constant, FixtureLinker())
+
+    def compile(self, values, deps=None, session="dev"):
+        return self.cache.build(session, values, self.output, deps)
+
+    def test_invalidation_and_fallback(self):
+        values = dict(entry="1", inline="2", leaf="3", independent="4")
+        deps = {"entry": ["inline"], "inline": ["leaf"]}
+        self.assertEqual(self.compile(values, deps)["compiled"], 4)
+        values["leaf"] = "5"
+        stats = self.compile(values, deps)
+        self.assertEqual((stats["compiled"], stats["sent"], stats["reused"]), (3, 1, 1))
+        self.assertEqual(self.compile(values, deps)["link"], "cached")
+        del values["independent"]
+        stats = self.compile(values, deps)
+        self.assertEqual((stats["link"], stats["removed"]), ("full", 1))
+        self.assertEqual(self.compile(values, deps, "new-compiler")["compiled"], 3)
+        with self.assertRaisesRegex(ValueError, "unresolved"):
+            self.compile(values, {"inline": ["gone"]})
+
+    def test_rollback(self):
+        self.compile({"entry": "42"})
+        original = self.output.read_bytes()
+        with self.assertRaises(ValueError):
+            self.compile({"entry": "invalid"})
+        with patch.object(os, "replace", side_effect=OSError("interrupted")):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.compile({"entry": "43"})
+        with patch.object(FixtureLinker, "update", return_value=daemon.Patches([(-1, b"x")], {})):
+            with self.assertRaisesRegex(ValueError, "patch"):
+                self.compile({"entry": "44"})
+        self.assertEqual(self.output.read_bytes(), original)
+        self.assertEqual(list(self.output.parent.iterdir()), [self.output])
+        self.assertEqual(self.compile({"entry": "42"})["generation"], 2)
+
+    def test_external_change_and_hard_links(self):
+        self.compile({"entry": "1"})
+        alias = self.output.with_name("alias")
+        os.link(self.output, alias)
+        before = alias.read_bytes()
+        self.assertEqual(self.compile({"entry": "2"})["publish"], "patch")
+        self.assertEqual(alias.read_bytes(), before)
+        self.output.write_bytes(b"x" * len(before))
+        self.assertEqual(self.compile({"entry": "3"})["publish"], "full")
+        self.assertEqual(self.output.read_bytes()[:4], b"\x7fELF")
+        self.output.unlink()
+        self.output.symlink_to(alias)
+        with self.assertRaisesRegex(ValueError, "non-regular"):
+            self.compile({"entry": "4"})
+        self.assertEqual(alias.read_bytes(), before)
+
+    def test_missing_output_uses_private_base(self):
+        self.compile({"entry": "1"})
+        self.output.unlink()
+        self.assertEqual(self.compile({"entry": "2"})["publish"], "patch")
+        expected = FixtureLinker()({"entry": compile_constant("entry", "2")}, "entry")
+        self.assertEqual(self.output.read_bytes(), expected.image)
+        self.output.unlink()
+        self.assertEqual(self.compile({"entry": "2"})["publish"], "full")
+        self.assertEqual(self.output.read_bytes(), expected.image)
+
+    def test_plain_linker_cannot_claim_incremental_link(self):
+        cache = daemon.Cache(compile_constant, lambda objs, name: FixtureLinker()(objs, name).image)
+        for number in ("1", "2"):
+            stats = cache.build("dev", {"entry": number}, self.output)
+            self.assertEqual((stats["link"], stats["publish"]), ("full", "full"))
+
+    @unittest.skipUnless(platform.machine() == "x86_64" and platform.system() == "Linux", "ELF")
+    def test_old_process_uses_old_image(self):
+        self.compile({"entry": "42"})
+        with subprocess.Popen([self.output], stdin=subprocess.PIPE) as old:
+            try:
+                stats = self.compile({"entry": "43"})
+                new = subprocess.run([self.output], input=b"", timeout=5)
+                self.assertEqual(new.returncode, 43)
+                self.assertEqual((stats["link"], stats["publish"]), ("incremental", "patch"))
+                self.assertEqual(stats["patch_bytes"], 6)
+            finally:
+                old.communicate(b"x", timeout=5)
+            self.assertEqual(old.returncode, 42)
+
+
+class StreamTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.output = Path(tmp.name) / "demo"
+        self.start()
+
+    def start(self):
+        self.proc = subprocess.Popen(
+            [sys.executable, "-c",
+             "import sys; sys.path.insert(0, 'tests'); from test_daemon import *; "
+             "daemon.serve_stream(sys.stdin.buffer, sys.stdout.buffer, compile_constant, FixtureLinker())"],
+            cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+        )
+        self.addCleanup(self.stop, self.proc)
+
+    def stop(self, proc):
+        if proc.poll() is None:
+            proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 0)
+
+    def build(self, values):
+        return daemon.build_stream(self.proc.stdout, self.proc.stdin, "dev", values, self.output)
+
+    def test_delta_and_restart(self):
+        values = {f"f{i}": str(i) for i in range(99)}
+        values["entry"] = "42"
+        self.assertEqual(self.build(values)["sent"], 100)
+        values["entry"] = "43"
+        with patch.object(daemon, "_send", wraps=daemon._send) as send:
+            result = self.build(values)
+            self.assertEqual(send.call_args_list[-1].kwargs["bodies"], {"entry": "43"})
+        self.assertEqual((result["compiled"], result["reused"]), (1, 99))
+        self.assertEqual(self.build(values)["sent"], 0)
+        self.proc.kill()
+        self.proc.communicate(timeout=5)
+        self.start()
+        self.assertEqual(self.build(values)["compiled"], 100)
+
+    def test_rejected_delta_does_not_advance_generation(self):
+        self.build({"entry": "1"})
+        daemon._send(self.proc.stdin, op="begin", session="dev", hashes={"entry": "bad"},
+                     output=str(self.output), deps={}, entry="entry")
+        self.assertEqual(daemon._receive(self.proc.stdout)["need"], ["entry"])
+        daemon._send(self.proc.stdin, op="finish", bodies={"entry": "2"})
+        with self.assertRaisesRegex(RuntimeError, "manifest"):
+            daemon._receive(self.proc.stdout)
+        self.assertEqual(self.build({"entry": "1"})["generation"], 2)
+
+
+class SocketTests(unittest.TestCase):
+    transport = "auto"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.output = Path(tmp.name) / "app"
+        self.sock = self.output.parent / "sock"
+        self.start()
+
+    def start(self):
+        server = multiprocessing.Process(
+            target=daemon.serve, args=(self.sock, compile_constant, FixtureLinker(), "test"),
+            kwargs={"transport": self.transport},
+        )
+        server.start()
+        self.server = server
+        self.addCleanup(self.stop, server)
+        for _ in range(500):
+            try:
+                response = daemon.control(self.sock, "status")
+                self.assertEqual(response["identity"], "test")
+                if response["pid"] == server.pid:
+                    return
+            except OSError:
+                time.sleep(0.01)
+        self.fail("server did not start")
+
+    def stop(self, server):
+        if server.is_alive():
+            daemon.control(self.sock, "stop")
+            server.join(3)
+            self.assertEqual(server.exitcode, 0)
+
+    def build(self, values):
+        return daemon.build(self.sock, "dev", values, self.output)
+
+    def test_socket_restart(self):
+        self.build({"entry": "1"})
+        self.server.kill()
+        self.server.join(3)
+        self.start()
+        self.assertEqual(self.build({"entry": "1"})["compiled"], 1)
+
+    def test_serialized_target(self):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(self.build, [{"entry": str(i)} for i in range(12)]))
+        self.assertEqual(sorted(r["generation"] for r in results), list(range(1, 13)))
+        last = next(i for i, result in enumerate(results) if result["generation"] == 12)
+        self.assertEqual(self.build({"entry": str(last)})["publish"], "unchanged")
+
+
+class PipeTests(SocketTests):
+    transport = "fifo"
+
+
+if __name__ == "__main__":
+    unittest.main()

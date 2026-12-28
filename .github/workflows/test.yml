@@ -1,0 +1,33 @@
+name: Test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned compiler and build plugin
+        run: |
+          rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,llvm-tools-preview,rustfmt
+          cargo +nightly-2026-11-13 fmt --manifest-path crates/backend/Cargo.toml --check
+          cargo +nightly-2026-11-13 build --manifest-path crates/backend/Cargo.toml --locked --quiet
+      - name: Check Rattle and Ohm distributions
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o rattle https://github.com/irhamuba/rattle-prebuilt/releases/download/v0.0.0-3237c1496/rattle
+          echo "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  rattle" | sha256sum --check
+          chmod +x rattle
+          echo "RUSTLE_RATTLE=$RUNNER_TEMP/rattle" >> "$GITHUB_ENV"
+          version=ohm-1.100.0-18
+          curl -fsSL --retry 3 -o ohm.tgz "https://labs.astral.sh/ohm/releases/$version/$version-x86_64-unknown-linux-gnu.tar.gz"
+          echo "6309c570aa970ced9ab285fd41d84716cee404fc5056f23d0d933699d57acda7  ohm.tgz" | sha256sum --check
+          tar -xzf ohm.tgz
+          OHM_STAGED_INSTALL=1 sh rust-1.100.0-dev-x86_64-unknown-linux-gnu/install.sh --prefix="$RUNNER_TEMP/ohm" --disable-ldconfig > /dev/null
+          rustup toolchain link ohm "$RUNNER_TEMP/ohm"
+          rustc +ohm -V
+      - name: Exercise compiler, Cargo and incremental builds
+        run: python3 -m unittest discover -s tests -v

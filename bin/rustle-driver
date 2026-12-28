@@ -27,13 +27,14 @@ def main(args):
         raise ValueError("set RUSTLE_RATTLE to an executable Rattle compiler")
     binary = str(Path(binary).resolve())
     digest = hashlib.sha256()
-    for file in [Path(binary), Path(__file__), *sorted((ROOT / "rustle").glob("*.py"))]:
-        with file.open("rb") as src:
-            for part in iter(lambda: src.read(1 << 20), b""):
-                digest.update(part)
+    stat = Path(binary).stat()
+    digest.update(repr((binary, stat.st_dev, stat.st_ino, stat.st_size,
+                        stat.st_mtime_ns, stat.st_ctime_ns)).encode())
+    for file in [Path(__file__), *sorted((ROOT / "rustle").glob("*.py"))]:
+        digest.update(file.read_bytes())
     identity = digest.hexdigest()
     if args == ["daemon", "serve"]:
-        daemon.serve(socket, lower, Rattle(binary, True))
+        daemon.serve(socket, lower, Rattle(binary, True), identity=identity)
         return
 
     def start():
@@ -61,7 +62,8 @@ def main(args):
                  for k, v in data["functions"].items()}
     params = (identity, functions, output)
     if os.getenv("RUSTLE_MODE", "oneshot") == "daemon":
-        start()
+        if start().get("identity") != identity:
+            raise RuntimeError("stale daemon, run cargo rustle daemon stop")
         stats = daemon.build(socket, *params, entry=data["entry"])
     else:
         stats = daemon.Cache(lower, Rattle(binary, False)).build(*params, entry=data["entry"])

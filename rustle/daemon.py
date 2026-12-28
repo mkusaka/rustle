@@ -85,7 +85,9 @@ def _publish(output, old, image, edits):
     staged = tempfile.NamedTemporaryFile(dir=path.parent, prefix=".rustle-", delete=False)
     try:
         with staged:
-            if valid and edits is not None:
+            # Cargo can remove the old executable before invoking rustc. In
+            # that case use our committed in-memory image as the patch base.
+            if old is not None and (valid or info is None) and edits is not None:
                 staged.write(old)
                 for offset, data in edits:
                     staged.seek(offset)

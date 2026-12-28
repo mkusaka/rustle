@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Opt-in, version-specific reader for single-crate Ohm MIR. Reject unknown syntax."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+OPS = {"BitAnd": "and", "BitOr": "or", "BitXor": "xor", "Eq": "eq", "Ne": "ne",
+       "Lt": "lt", "Le": "le", "Gt": "gt", "Ge": "ge", "Add": "add", "Sub": "sub"}
+
+
+def parse(params, result, body):
+    types = {0: result}
+    for i, arg in enumerate(params.split(", ") if params else [], 1):
+        if arg not in (f"_{i}: u8", f"_{i}: bool"):
+            raise ValueError("unsupported Ohm argument")
+        types[i] = arg.split(": ")[1]
+    count = len(types) - 1
+    blocks = []
+    block = None
+    locals_ = []
+
+    def operand(token):
+        if m := re.fullmatch(r"(?:move|copy) _(\d+)", token):
+            return int(m[1])
+        if m := re.fullmatch(r"const (\d+)_u8", token):
+            kind, val = "u8", int(m[1])
+        elif token in ("const true", "const false"):
+            kind, val = "bool", int(token == "const true")
+        else:
+            raise ValueError("unsupported Ohm operand " + token)
+        n = len(locals_)
+        locals_.append(kind)
+        block.append(["const", n, val])
+        return n
+
+    for raw in body.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("debug ") or line.startswith("scope "):
+            continue
+        if line == "}":
+            block = None
+            continue
+        if m := re.fullmatch(r"let (?:mut )?_(\d+): (u8|bool);", line):
+            types[int(m[1])] = m[2]
+            continue
+        if m := re.fullmatch(r"bb(\d+): \{", line):
+            if int(m[1]) != len(blocks):
+                raise ValueError("non-contiguous Ohm blocks")
+            if not blocks:
+                locals_ = [types[i] for i in range(len(types))]
+            block = []
+            blocks.append(block)
+            continue
+        if block is None:
+            raise ValueError("unsupported Ohm declaration " + line)
+        if line == "return;":
+            ins = ["return", 0]
+        elif m := re.fullmatch(r"goto -> bb(\d+);", line):
+            ins = ["jump", int(m[1])]
+        elif m := re.fullmatch(r"switchInt\((.+)\) -> \[0: bb(\d+), otherwise: bb(\d+)\];", line):
+            test = operand(m[1])
+            if locals_[test] != "bool":
+                raise ValueError("non-boolean switch")
+            ins = ["branch", test, int(m[3]), int(m[2])]
+        elif m := re.fullmatch(r"_(\d+) = (\w+)\((.*)\) -> \[return: bb(\d+), unwind unreachable\];", line):
+            ins = ["call", int(m[1]), m[2], [operand(x) for x in m[3].split(", ") if x], int(m[4])]
+        elif m := re.fullmatch(r"_(\d+) = (.+);", line):
+            dst, expr = int(m[1]), m[2]
+            if op := re.fullmatch(r"(\w+)\((.+), (.+)\)", expr):
+                ins = [OPS[op[1]], dst, operand(op[2]), operand(op[3])]
+            elif op := re.fullmatch(r"Not\((.+)\)", expr):
+                ins = ["not", dst, operand(op[1])]
+            else:
+                ins = ["copy", dst, operand(expr)]
+        else:
+            raise ValueError("unsupported Ohm MIR statement " + line)
+        block.append(ins)
+    return dict(args=count, locals=locals_, blocks=blocks)
+
+
+def convert(text):
+    defs = {}
+    for match in re.finditer(r"^fn (\w+)\(([^\n]*)\) -> (u8|bool) \{\n(.*?)^\}", text, re.M | re.S):
+        name, params, ret, body = match.groups()
+        if name in defs:
+            raise ValueError("ambiguous Ohm MIR function")
+        defs[name] = params, ret, body
+    if "entry" not in defs or defs["entry"][:2] != ("", "u8"):
+        raise ValueError("expected fn entry() -> u8")
+    functions, pending = {}, ["entry"]
+    while pending:
+        name = pending.pop()
+        if name in functions:
+            continue
+        fn = functions[name] = parse(*defs[name])
+        pending.extend(bb[-1][2] for bb in fn["blocks"] if bb and bb[-1][0] == "call")
+    return dict(functions=functions, entry="entry")
+
+
+def run(compiler, *flags):
+    def option(key):
+        return flags[flags.index(key)+1]
+    if "-o" in flags:
+        output = Path(option("-o"))
+    else:
+        suffix = next((f.split("=", 1)[1] for f in flags if f.startswith(("extra-filename=", "-Cextra-filename="))), "")
+        output = Path(option("--out-dir")) / (option("--crate-name") + suffix)
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "program.mir"
+        ir = Path(tmp) / "program.json"
+        args = []
+        dep = False
+        for f in flags:
+            if f.startswith("--emit="):
+                if f not in ("--emit=dep-info,link", "--emit=link"):
+                    raise ValueError("unsupported emit flags")
+                dep = "dep-info" in f
+            else:
+                args.append(f)
+        emit = f"--emit=mir={src}" + (f",dep-info={output}.d" if dep else "")
+        subprocess.run([compiler, *args, "-Zmir-opt-level=1", emit], check=True, close_fds=False)
+        ir.write_text(json.dumps(convert(src.read_text())))
+        subprocess.run([os.environ["RUSTLE_DRIVER"], ir, output], check=True)
+        if "--json=diagnostic-rendered-ansi,artifacts,future-incompat" in flags or any(
+                f.startswith("--json=") and "artifacts" in f for f in flags):
+            print(json.dumps({"$message_type": "artifact", "artifact": str(output),
+                              "emit": "link"}), file=sys.stderr)
+
+
+if __name__ == "__main__":
+    try:
+        run(*sys.argv[1:])
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)
+    except (KeyError, ValueError, IndexError, OSError) as error:
+        sys.exit(f"rustle: Ohm MIR bridge: {error}")
