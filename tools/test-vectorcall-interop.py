@@ -35,8 +35,10 @@ def check(host, product):
                                 cwd=root, env=clean, capture_output=True, timeout=120)
         AUDIT["require"](result.returncode == 0, "stock vectorcall control compilation failed")
         symbols = subprocess.check_output(["nm", "control.o"], cwd=root, text=True)
-        AUDIT["require"](" T control@@72" in symbols and " U callback@@64" in symbols,
-                         "unexpected vectorcall symbol names in stock object")
+        expected = {("T", "control@@72"), ("U", "callback@@64"),
+                    ("T", "control_vectors@@24"), ("U", "callback_vectors@@24")}
+        observed = {tuple(line.split()[-2:]) for line in symbols.splitlines()}
+        AUDIT["require"](expected <= observed, "unexpected vectorcall symbols in stock object")
 
         env = environment(host, product, False)
         env.update(AUDIT_CARGO=str(host / "bin/cargo"),

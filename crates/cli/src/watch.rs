@@ -3,11 +3,12 @@ use super::Result;
 use rustix::{
     event::{PollFd, PollFlags, poll},
     fd::OwnedFd,
-    fs::inotify::{self, CreateFlags, WatchFlags},
+    fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags},
     process::{Pid, PidfdFlags, pidfd_open},
 };
 use std::{
     fs, io,
+    mem::MaybeUninit,
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::Command,
@@ -16,7 +17,7 @@ use std::{
 };
 
 fn subscribe(root: &Path, exclude: &[PathBuf]) -> io::Result<OwnedFd> {
-    let fd = inotify::init(CreateFlags::CLOEXEC)?;
+    let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
     let mut pending = vec![root.to_owned()];
     while let Some(dir) = pending.pop() {
         let flags = WatchFlags::CLOSE_WRITE
@@ -45,6 +46,68 @@ fn subscribe(root: &Path, exclude: &[PathBuf]) -> io::Result<OwnedFd> {
         }
     }
     Ok(fd)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Changes {
+    Empty,
+    SingleWrite,
+    Files,
+    Rescan,
+}
+
+// Directory watches survive file replacement, including editor rename saves.
+// Bound the drain so a continuous stream of writes cannot starve Cargo.
+fn drain(fd: &OwnedFd) -> io::Result<Changes> {
+    let mut buf = [MaybeUninit::uninit(); 4096];
+    let mut reader = inotify::Reader::new(fd, &mut buf);
+    let mut batch = Changes::Empty;
+    for _ in 0..1024 {
+        let flags = match reader.next() {
+            Ok(event) => event.events(),
+            Err(rustix::io::Errno::AGAIN) => return Ok(batch),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        // ISDIR, self events, a lost watch or queue overflow invalidate
+        // our directory set. Rebuild it before the next Cargo invocation.
+        let files = ReadFlags::CLOSE_WRITE
+            | ReadFlags::CREATE
+            | ReadFlags::DELETE
+            | ReadFlags::MOVED_FROM
+            | ReadFlags::MOVED_TO;
+        if !files.contains(flags) {
+            return Ok(Changes::Rescan);
+        }
+        batch = if batch == Changes::Empty && flags == ReadFlags::CLOSE_WRITE {
+            Changes::SingleWrite
+        } else {
+            Changes::Files
+        };
+    }
+    Ok(Changes::Rescan)
+}
+
+fn needs_rescan(fd: &OwnedFd, interactive: bool) -> io::Result<bool> {
+    let mut events = [PollFd::new(fd, PollFlags::IN)];
+    loop {
+        match poll(&mut events, None) {
+            Ok(_) => (),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(e.into()),
+        }
+        let batch = drain(fd)?;
+        if batch == Changes::Empty {
+            continue;
+        }
+        // One completed write is ready immediately. Leave later edits
+        // queued on this same descriptor throughout the next build.
+        if interactive && batch == Changes::SingleWrite {
+            return Ok(false);
+        }
+        thread::sleep(Duration::from_millis(if interactive { 2 } else { 15 }));
+        return Ok(batch == Changes::Rescan || drain(fd)? == Changes::Rescan);
+    }
 }
 
 // Cargo run execs the selected binary on Linux. Keep Cargo in charge of
@@ -108,8 +171,7 @@ pub fn build(
         }
     }
     loop {
-        // Subscribe before building so writes during a build stay queued. Renew
-        // the directory set each time to include new and renamed subtrees.
+        // Subscribe before building so writes during a build stay queued.
         let fd = match subscribe(root, exclude) {
             Ok(fd) => fd,
             Err(err) => {
@@ -117,30 +179,57 @@ pub fn build(
                 return Ok(());
             }
         };
-        if let Some(target) = rerun {
-            run(
-                cmd,
-                &fd,
-                &target.canonicalize().unwrap_or_else(|_| target.to_owned()),
-            )?;
-        } else if retest {
-            let status = cmd.status()?;
-            eprintln!("rustle: cargo test {status}, waiting for edits");
-        } else if !cmd.status()?.success() {
-            eprintln!("rustle: build failed, waiting for edits");
-        }
-        let mut events = [PollFd::new(&fd, PollFlags::IN)];
-        while let Err(e) = poll(&mut events, None) {
-            if e != rustix::io::Errno::INTR {
-                return Err(e.into());
+        loop {
+            if let Some(target) = rerun {
+                run(
+                    cmd,
+                    &fd,
+                    &target.canonicalize().unwrap_or_else(|_| target.to_owned()),
+                )?;
+            } else if retest {
+                let status = cmd.status()?;
+                eprintln!("rustle: cargo test {status}, waiting for edits");
+            } else if !cmd.status()?.success() {
+                eprintln!("rustle: build failed, waiting for edits");
+            }
+            if needs_rescan(&fd, rerun.is_some() || retest)? {
+                break;
             }
         }
-        // One build per burst. A queue overflow also triggers a full Cargo check.
-        // Interactive runs favor prompt feedback for single-file saves.
-        thread::sleep(Duration::from_millis(if rerun.is_some() || retest {
-            2
-        } else {
-            15
-        }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_saves_keep_the_watch_and_consume_the_batch() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("main.rs");
+        let temp = dir.path().join("edit.tmp");
+        fs::write(&path, "first")?;
+        let fd = subscribe(dir.path(), &[])?;
+        fs::write(&path, "second")?;
+        assert_eq!(drain(&fd)?, Changes::SingleWrite);
+        fs::write(&temp, "third")?;
+        fs::rename(&temp, &path)?;
+        assert_eq!(drain(&fd)?, Changes::Files);
+        assert_eq!(drain(&fd)?, Changes::Empty);
+        fs::write(&path, "fourth")?;
+        assert_eq!(drain(&fd)?, Changes::SingleWrite);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_changes_force_a_rescan_even_after_a_write() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("main.rs");
+        fs::write(&path, "first")?;
+        let fd = subscribe(dir.path(), &[])?;
+        fs::write(&path, "second")?;
+        fs::create_dir(dir.path().join("src"))?;
+        assert_eq!(drain(&fd)?, Changes::Rescan);
+        Ok(())
     }
 }

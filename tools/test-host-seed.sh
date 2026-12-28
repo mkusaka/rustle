@@ -41,6 +41,7 @@ if (rustle_use_host_seed "$seed" invalid) 2>/dev/null; then
     echo "Accepted a mismatched compiler" >&2
     exit 1
 fi
+python3 "$tools/test-stage-sysroot.py" "$triple"
 lib="copy/lib/rustlib/$triple/lib"
 mkdir -p "$lib"
 rustle_copy_host_std "$seed/lib/rustlib/$triple/lib" "$lib"

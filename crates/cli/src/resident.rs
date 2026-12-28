@@ -99,7 +99,16 @@ fn request(cmd: &Command) -> Option<serde_json::Value> {
             compiler.parent()?.parent()?.to_str()?
         ));
     }
-    Some(serde_json::json!({"args":args,"env":strings,"cwd":env::current_dir().ok()?.to_str()?}))
+    Some(
+        serde_json::json!({"text_output":true,"args":args,"env":strings,"cwd":env::current_dir().ok()?.to_str()?}),
+    )
+}
+
+fn output(bytes: serde_json::Value) -> serde_json::Result<Vec<u8>> {
+    match bytes {
+        serde_json::Value::String(text) => Ok(text.into_bytes()),
+        legacy => serde_json::from_value(legacy),
+    }
 }
 
 pub fn compile(cmd: &Command) -> Result<()> {
@@ -118,8 +127,8 @@ pub fn compile(cmd: &Command) -> Result<()> {
         return Ok(());
     };
     let mut reply = channel.exchange(req)?;
-    let stdout: Vec<u8> = serde_json::from_value(reply["stdout"].take())?;
-    let stderr: Vec<u8> = serde_json::from_value(reply["stderr"].take())?;
+    let stdout = output(reply["stdout"].take())?;
+    let stderr = output(reply["stderr"].take())?;
     io::stdout().write_all(&stdout)?;
     io::stdout().flush()?;
     io::stderr().write_all(&stderr)?;
@@ -132,4 +141,15 @@ pub fn compile(cmd: &Command) -> Result<()> {
     }
     drop(channel);
     std::process::exit(status)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn preserves_text_and_binary_diagnostics() {
+        use serde_json::json;
+        assert_eq!(super::output(json!("修正\n")).unwrap(), "修正\n".as_bytes());
+        assert_eq!(super::output(json!([0, 255, 10])).unwrap(), [0, 255, 10]);
+        assert!(super::output(json!([256])).is_err());
+    }
 }

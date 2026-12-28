@@ -188,6 +188,44 @@ ret
             mixed.bfd_tools(self.msg, cache)
             self.assertEqual(discover.call_count, 2)
 
+    def test_warm_manifest_rechecks_files_without_relisting(self):
+        runtime = self.root / "runtime"
+        runtime.mkdir()
+        self.msg["env"][2] = str(runtime)
+        target = self.root / "outside"
+        (runtime / "libshadow.so").symlink_to(target)
+        archive = self.lib / "libshadow.a"
+        archive.write_bytes(b"before")
+        self.record()
+        before = mixed.stamp(runtime), mixed.stamp(self.lib)
+        with patch.object(mixed.os, "listdir", wraps=os.listdir) as listing:
+            self.assertTrue(self.link()["hit"])
+            target.touch()
+            self.assertFalse(self.link()["hit"])
+            target.unlink()
+            self.assertTrue(self.link()["hit"])
+            archive.write_bytes(b"after")
+            self.assertFalse(self.link()["hit"])
+            self.assertEqual(before, (mixed.stamp(runtime), mixed.stamp(self.lib)))
+            self.assertNotIn(runtime, [c.args[0] for c in listing.call_args_list])
+            self.assertNotIn(self.lib, [c.args[0] for c in listing.call_args_list])
+            (runtime / "libnew.so").touch()
+            self.assertFalse(self.link()["hit"])
+            self.assertIn(runtime, [c.args[0] for c in listing.call_args_list])
+
+    def test_search_cache_eviction_and_system_filter(self):
+        cache = self.server.search_cache
+        custom = self.lib / "libcustom.so"
+        custom.touch()
+        self.assertNotIn(custom, mixed.search_inputs(self.lib, system=True, cache=cache))
+        self.assertIn(custom, mixed.search_inputs(self.lib, cache=cache))
+        for i in range(36):
+            directory = self.root / str(i)
+            directory.mkdir()
+            mixed.search_inputs(directory, cache=cache)
+        self.assertLessEqual(len(cache), 32)
+        self.assertEqual(mixed.search_inputs(self.lib), mixed.search_inputs(self.lib, cache=cache))
+
     def test_reject_partial_dependency_rules(self):
         text = self.record()
         deps = mixed.bfd_dependencies(text, self.msg["args"], self.output)

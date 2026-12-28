@@ -139,23 +139,37 @@ LIB_FLAGS = {"-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-ldl", "-lc"}
 SYSTEM_LIBS = {"lib" + flag[2:] for flag in LIB_FLAGS} | {"libgcc", "libc_nonshared"}
 
 
-def search_inputs(directory, system=False):
+def search_inputs(directory, system=False, cache=None):
     # A dangling symlink can become a valid library without any change to
     # its containing directory. Likewise, an incompatible file may be
     # replaced in place. Neither appears in the previous dependency file.
     identity = optional_stamp(directory)
     entries = {directory: identity}
-    if identity is not None:
-        for name in sorted(os.listdir(directory)):
-            if system and name.partition(".")[0] not in SYSTEM_LIBS:
-                continue
-            if name.startswith("lib") and (name.endswith(".a") or ".so" in name):
-                candidate = directory / name
-                entries[candidate] = optional_stamp(candidate)
+    if identity is None:
+        return entries
+    # Only reuse candidate names and parsed Paths. Re-stat every file
+    # even on a hit, including symlinks that were previously dangling.
+    key = directory, system
+    saved = cache.get(key) if cache is not None else None
+    if saved is not None and saved[0] == identity:
+        candidates = saved[1]
+        cache.move_to_end(key)
+    else:
+        candidates = [directory / name for name in sorted(os.listdir(directory))
+                      if name.startswith("lib") and (name.endswith(".a") or ".so" in name)
+                      and (not system or name.partition(".")[0] in SYSTEM_LIBS)]
+        # Bound retained paths across workspaces and unusual library trees.
+        if cache is not None and len(candidates) <= 256:
+            cache[key] = identity, candidates
+            cache.move_to_end(key)
+            if len(cache) > 32:
+                cache.popitem(last=False)
+    for candidate in candidates:
+        entries[candidate] = optional_stamp(candidate)
     return entries
 
 
-def bfd_tools(msg, cache=None):
+def bfd_tools(msg, cache=None, search_cache=None):
     """Only accept the system GNU toolchain and its default search policy."""
     path, library, runtime, prefix, compiler, runpath, _ = msg["env"]
     check(msg.get("unsafe_env") is False and path and not any(
@@ -187,7 +201,7 @@ def bfd_tools(msg, cache=None):
         for directory in runtime.split(":"):
             d = Path(directory)
             check(d.is_absolute())
-            identities.extend(search_inputs(d).items())
+            identities.extend(search_inputs(d, cache=search_cache).items())
     return identities
 
 
@@ -285,7 +299,7 @@ def unchanged(deps):
         return False
 
 
-def manifest(msg, bfd_cache=None):
+def manifest(msg, bfd_cache=None, search_cache=None):
     """All non-leaf input bytes, Quick layout, ordered flags and rlib identities."""
     args = iter(msg["args"])
     driver = msg.get("compiler", "cc")
@@ -294,7 +308,7 @@ def manifest(msg, bfd_cache=None):
     check(driver in ("cc", "gcc") and msg["args"].count(linker) == 1)
     key = [msg["cwd"], msg["env"], driver]
     if bfd:
-        key.append(bfd_tools(msg, bfd_cache))
+        key.append(bfd_tools(msg, bfd_cache, search_cache))
     else:
         compiler = shutil.which("cc", path=msg["env"][0])
         check(compiler and Path(compiler).is_absolute())
@@ -314,7 +328,7 @@ def manifest(msg, bfd_cache=None):
             else:
                 check(path.name == "lib" and "rustlib" in path.parts)
                 key.append((arg, str(path)))
-                key.append(search_inputs(path))
+                key.append(search_inputs(path, cache=search_cache))
         elif arg.startswith("-"):
             check(arg in LIB_FLAGS or arg in {"-m64", "-Wl,--as-needed", "-Wl,-Bstatic", "-Wl,-Bdynamic",
                           linker, "-Wl,--eh-frame-hdr", "-Wl,-z,noexecstack",
@@ -372,6 +386,7 @@ class Mixed:
         self.lock = threading.Lock()
         self.link_lock = threading.Lock()
         self.bfd_cache = {}
+        self.search_cache = OrderedDict()
         self.leaves = OrderedDict()
         self.images = OrderedDict()
         self.worker = None
@@ -433,7 +448,7 @@ class Mixed:
 
     def link(self, msg, reader, writer):
         try:
-            output, key, code = manifest(msg, self.bfd_cache)
+            output, key, code = manifest(msg, self.bfd_cache, self.search_cache)
         except (OSError, ValueError, struct.error, IndexError, StopIteration):
             _send(writer, hit=False, record=False, reason="unsupported")
             return

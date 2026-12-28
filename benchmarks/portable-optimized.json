@@ -1,0 +1,94 @@
+{
+  "commit": "5c8fed6eb16565db3c7ea5b6c3df88a139279d123c27e9bdaa53a57695f1e482",
+  "run": 52385807953,
+  "command": [
+    {
+      "package": "std-32",
+      "mode": "llvm",
+      "samples": 10,
+      "median_ms": 46.34,
+      "p95_ms": 47.48,
+      "quick_per_edit": 0
+    },
+    {
+      "package": "std-32",
+      "mode": "cranelift",
+      "samples": 10,
+      "median_ms": 99.74,
+      "p95_ms": 103.86,
+      "quick_per_edit": 32
+    },
+    {
+      "package": "std-32",
+      "mode": "cranelift-daemon",
+      "samples": 10,
+      "median_ms": 55.79,
+      "p95_ms": 57.29,
+      "quick_per_edit": 32,
+      "hit": 10,
+      "changed": 10,
+      "sent": 10,
+      "reused": 310
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "llvm",
+      "samples": 10,
+      "median_ms": 76.82,
+      "p95_ms": 78.92,
+      "quick_per_edit": 0
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "cranelift",
+      "samples": 10,
+      "median_ms": 174.94,
+      "p95_ms": 178.47,
+      "quick_per_edit": 2
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "cranelift-daemon",
+      "samples": 10,
+      "median_ms": 90.81,
+      "p95_ms": 95.08,
+      "quick_per_edit": 2,
+      "hit": 10,
+      "changed": 10,
+      "sent": 1,
+      "reused": 19
+    }
+  ],
+  "watch": [
+    {
+      "package": "std-32",
+      "mode": "llvm",
+      "samples": 10,
+      "median_ms": 44.55,
+      "p95_ms": 46.25
+    },
+    {
+      "package": "std-32",
+      "mode": "resident-watch",
+      "samples": 10,
+      "median_ms": 51.22,
+      "p95_ms": 53.77,
+      "delta_links": 10
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "llvm",
+      "samples": 10,
+      "median_ms": 74.74,
+      "p95_ms": 76.35
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "resident-watch",
+      "samples": 10,
+      "median_ms": 85.53,
+      "p95_ms": 92.75,
+      "delta_links": 10
+    }
+  ]
+}

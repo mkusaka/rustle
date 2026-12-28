@@ -4,6 +4,7 @@
 #![allow(improper_ctypes, improper_ctypes_definitions)]
 
 use core::arch::x86_64::{__m128, _mm_cvtss_f32};
+use core::cell::Cell;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -13,8 +14,21 @@ pub struct Pair(u8, u16);
 #[repr(C)]
 pub struct Record([u64; 3]);
 
+#[repr(C)]
+pub struct Vectors(__m128, __m128);
+
+#[repr(C)]
+pub struct Counted<'a>(&'a Cell<u64>, u64);
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().wrapping_add(self.1));
+    }
+}
+
 #[cfg(feature = "control")]
 unsafe extern "vectorcall" {
+    fn callback_vectors(tag: u64, value: Vectors, counter: Counted<'_>) -> Vectors;
     fn callback(pair: Pair, a: u32, b: u64, x: __m128, y: f64, z: __m128) -> Record;
 }
 
@@ -48,8 +62,32 @@ pub extern "vectorcall" fn control(
     }
 }
 
+#[cfg(feature = "control")]
+#[unsafe(no_mangle)]
+pub extern "vectorcall" fn control_vectors(
+    tag: u64,
+    value: Vectors,
+    counter: Counted<'_>,
+) -> Vectors {
+    // SAFETY: The portable object implements the matching signature.
+    // The callback takes ownership of the counter and drops it once.
+    unsafe { callback_vectors(tag, Vectors(value.1, value.0), counter) }
+}
+
+#[cfg(not(feature = "control"))]
+#[unsafe(no_mangle)]
+pub extern "vectorcall" fn callback_vectors(
+    tag: u64,
+    value: Vectors,
+    counter: Counted<'_>,
+) -> Vectors {
+    counter.0.set(counter.0.get().wrapping_add(tag));
+    value
+}
+
 #[cfg(not(feature = "control"))]
 unsafe extern "vectorcall" {
+    fn control_vectors(tag: u64, value: Vectors, counter: Counted<'_>) -> Vectors;
     fn control(pair: Pair, a: u32, b: u64, offset: u64, x: __m128, y: f64, z: __m128) -> u64;
 }
 
@@ -88,5 +126,14 @@ fn main() {
         )
     };
     assert_eq!(value, 0x0b01_010d_1125_1f1d ^ 23);
+    let seen = Cell::new(0);
+    // SAFETY: Both objects share the same repr(C) types and signatures.
+    // The counter borrows a live Cell throughout both calls.
+    unsafe {
+        let input = Vectors(_mm_set1_ps(41.), _mm_set1_ps(43.));
+        let Vectors(left, right) = control_vectors(19, input, Counted(&seen, 23));
+        assert_eq!((_mm_cvtss_f32(left), _mm_cvtss_f32(right)), (43., 41.));
+    }
+    assert_eq!(seen.get(), 42);
     println!("vectorcall-ok");
 }

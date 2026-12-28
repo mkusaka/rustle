@@ -1,5 +1,24 @@
 # Edit to exit latency
 
+## Portable Cranelift builds
+
+[Optimized CI run](https://github.com/mkusaka/rustle/actions/runs/52385807953)
+on Linux x86-64, ten edits after warmup, dev applications with incremental
+compilation and debug info off. The compiler and Rustle tools used
+optimization level 2. Each row pairs the median and p95 in milliseconds
+from the same resident benchmark. The control is a fresh Cargo invocation
+for each edit. The watcher launches Cargo and forks a preloaded compiler.
+
+| Workload | LLVM median / p95 | Rustle resident median / p95 | Delta links |
+|---|---:|---:|---:|
+| std-32 | 44.55 / 46.25 | 51.22 / 53.77 | 10/10 |
+| shlex 2.0.1 | 74.74 / 76.35 | 85.53 / 92.75 | 10/10 |
+
+Both workloads were slower than LLVM in this run. The [raw results](benchmarks/portable-optimized.json)
+also include separate command-line comparisons. Reproduce with
+`python3 tools/bench-resident-edits.py --fetch -n 10` after building the
+optimized portable compiler. These edits preserve the Quick object layout.
+
 ## Hosted source edits
 
 The release Rustle plugin and native CLI compiled dev-profile applications on x86-64 Linux with nightly-2026-11-13. These measurements cover source writes, Cargo, compilation, linking and execution through process exit. Each cell shows median / p95 in milliseconds across 30 edits per mode. The first series shared the host with verification tasks. The repeat ran after the other builds finished. Both used Cargo incremental builds, dev debug info off, one discarded cold launch per mode, isolated targets and rotating order. The optional preloaded rustc watcher was off. All expected outputs were checked after timing.

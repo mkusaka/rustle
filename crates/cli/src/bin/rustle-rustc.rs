@@ -16,9 +16,9 @@ use std::{
 
 // A separate address space for every compilation, including the environment,
 // working directory, proc macros, rustc globals and panic/exit paths.
-fn compile(request: Value, out: File, err: File) -> io::Result<ExitCode> {
-    let args: Vec<String> = serde_json::from_value(request["args"].clone())?;
-    let vars: Vec<(String, String)> = serde_json::from_value(request["env"].clone())?;
+fn compile(mut request: Value, out: File, err: File) -> io::Result<ExitCode> {
+    let args: Vec<String> = serde_json::from_value(request["args"].take())?;
+    let vars: Vec<(String, String)> = serde_json::from_value(request["env"].take())?;
     env::set_current_dir(
         request["cwd"]
             .as_str()
@@ -54,6 +54,7 @@ fn respond(dir: &Path) -> io::Result<Option<ExitCode>> {
     let mut packet = vec![0; n];
     source.read_exact(&mut packet)?;
     let request: Value = serde_json::from_slice(&packet)?;
+    let text_output = request["text_output"] == true;
     let mut out = tempfile::tempfile_in(dir)?;
     let mut err = tempfile::tempfile_in(dir)?;
     let listener = std::process::id();
@@ -100,8 +101,25 @@ fn respond(dir: &Path) -> io::Result<Option<ExitCode>> {
             f.take(16 << 20).read_to_end(&mut data)?;
             Ok(data)
         };
-        serde_json::to_vec(&json!({"v":1,"code":status.code().unwrap_or(101),
-            "stdout":read(&mut out)?,"stderr":read(&mut err)?}))?
+        // Serialize directly into the frame. A JSON Value per output byte
+        // would allocate hundreds of MiB for large diagnostics.
+        let mut frame = format!(r#"{{"v":1,"code":{}"#, status.code().unwrap_or(101)).into_bytes();
+        for (name, file) in [("stdout", &mut out), ("stderr", &mut err)] {
+            write!(frame, r#","{name}":"#)?;
+            let data = read(file)?;
+            if text_output
+                && let Ok(text) = std::str::from_utf8(&data)
+                && !text
+                    .bytes()
+                    .any(|b| b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t'))
+            {
+                serde_json::to_writer(&mut frame, text)?;
+            } else {
+                serde_json::to_writer(&mut frame, &data)?;
+            }
+        }
+        frame.push(b'}');
+        frame
     };
     if bytes.len() > 64 << 20 {
         return Err(io::Error::other("oversized compiler response"));

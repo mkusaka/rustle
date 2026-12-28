@@ -132,52 +132,7 @@ if [[ $(sha256sum < "$backend") != "$backend_hash" ]]; then
     echo 'Cranelift backend changed during the build' >&2
     exit 1
 fi
-python3 - "$target" "$panic" "${backend_hash%% *}" "$mode" <<'PY'
-import json
-import os
-from pathlib import Path
-import shutil
-import subprocess
-import sys
-
-target, panic, digest, mode = sys.argv[1:]
-root = Path("staged")
-lib = root / "lib/rustlib" / target / "lib"
-lib.mkdir(parents=True)
-artifacts = set()
-for line in Path("artifacts").read_text().splitlines():
-    item = json.loads(line)
-    if item["reason"] != "compiler-artifact" or item["target"]["name"] == "sysroot":
-        continue
-    for name in item["filenames"]:
-        path = Path(name)
-        shared_std = mode == "host" and item["target"]["name"] == "std" and path.suffix == ".so"
-        if not shared_std and path.suffix not in (".rlib", ".rmeta"):
-            continue
-        if not path.resolve().is_relative_to(Path("build").resolve() / target):
-            raise SystemExit("Unexpected artifact outside the isolated target build")
-        if path.suffix == ".rlib":
-            artifacts.add(item["target"]["name"])
-        dest = lib / path.name
-        if shared_std:
-            # Cargo can leave the dylib unhashed even though its metadata
-            # and archive share a hash. rustc discovers those by basename.
-            archive, = [Path(f) for f in item["filenames"] if f.endswith(".rlib")]
-            dest = lib / archive.with_suffix(".so").name
-        shutil.copyfile(path, dest)
-required = {"core", "compiler_builtins", "alloc", "std", "proc_macro", "test",
-            "panic_unwind", "panic_abort", "unwind"}
-if missing := required - artifacts:
-    raise SystemExit(f"Missing target libraries: {sorted(missing)}")
-if mode == "host":
-    std, = lib.glob("libstd-*.so")
-    if not std.with_suffix(".rlib").is_file():
-        raise SystemExit("Expected a matching libstd shared library and archive")
-manifest = dict(version=subprocess.check_output([os.environ["RUSTC"], "-vV"], text=True).rstrip(),
-                backend="cranelift", backend_sha256=digest, target=target,
-                panic=panic, crates=sorted(artifacts), unit_bytewise_eq=True)
-(root / "rustle-sysroot.json").write_text(json.dumps(manifest, indent=2) + "\n")
-PY
+python3 "$repo/tools/stage-sysroot.py" "$target" "$panic" "${backend_hash%% *}" "$mode"
 # Validate the staged tree before exposing it to Cargo.
 flags=("-Cpanic=$panic" --cfg rustle_unit_bytewise_eq)
 if [[ $panic == abort ]]; then
