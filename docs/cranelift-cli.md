@@ -104,6 +104,6 @@ The autotests for autocfg 1.5.0 include disposable stdin probes requesting
 LLVM IR. The only result consumed is rustc's exit status. Rustle recognizes
 the generated crate name and argument sequence and compiles these probes to
 a discarded native object. This does not provide LLVM IR output to users.
-The audit includes the library and no_std tests. The rustflags integration
+The audit includes the library, `no_std` and `tests` targets. The rustflags integration
 test expects the dependency rlib alongside the test executable and fails
 with stock Cargo's newer directory layout as well.

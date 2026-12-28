@@ -17,7 +17,7 @@ BENCH = runpy.run_path(str(ROOT / "tools/bench-crate.py"))
 NIGHTLY = BENCH["TOOLCHAIN"]
 BENCH["PACKAGES"]["rustc-demangle"] = (
     "0.1.28", "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb", [["test"]])
-EXPECTED = {"hosted": 4, "features": 8, "shlex": 8, "cfg-if": 4, "autocfg": 6, "rustc-demangle": 62, "rustfilt": 7}
+EXPECTED = {"hosted": 4, "features": 8, "shlex": 8, "cfg-if": 4, "autocfg": 21, "rustc-demangle": 62, "rustfilt": 7}
 
 
 def require(value, message):
@@ -129,10 +129,10 @@ def validate(opts):
             # It fails with the stock compiler too. Identify the selected targets.
             args = ["test"]
             if name == "autocfg":
-                args += ["--lib", "--test", "no_std"]
+                args += ["--lib", "--test", "no_std", "--test", "tests"]
             stdout, row = run(src, env, args, strict=opts.strict_host)
             if name == "autocfg":
-                row["targets"] = ["lib", "no_std"]
+                row["targets"] = ["lib", "no_std", "tests"]
             if opts.portable:
                 row["paired_sysroot"] = (product / "sysroot" / "rustle-consumer.json").is_file()
             summary = re.findall(r"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored;", stdout)

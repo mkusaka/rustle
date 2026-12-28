@@ -177,6 +177,25 @@ class CraneliftCLI(unittest.TestCase):
                     self.assertTrue("Cranelift does not support" in failed.stderr,
                                     "missing unsupported feature diagnostic")
 
+    def test_forced_unwind_tables_and_frame_pointers_disable_quick(self):
+        self.require_clif()
+        (self.root / "src/main.rs").write_text(
+            '#[inline(never)] fn flip(x:u8)->u8 { x ^ 3 }\n'
+            'fn main(){ println!("{}", flip(41)); }\n')
+        # The same function must qualify with the default settings. Quick
+        # emits raw instructions without the requested frame metadata.
+        for flags, quick in (("", 1), ("-Cforce-unwind-tables=yes", 0),
+                             ("-Cforce-frame-pointers=yes", 0)):
+            with self.subTest(flags=flags):
+                result = self.invoke("run", RUSTFLAGS=flags)
+                self.assertEqual(result.stdout.strip(), "42")
+                traces = [json.loads(line[8:]) for line in result.stderr.splitlines()
+                          if line.startswith("rustle: {")]
+                self.assertTrue(traces and all(t["backend"] == "cranelift" and
+                                                t["cranelift_items"] > 0 and not t["llvm"]
+                                                for t in traces))
+                self.assertEqual(sum(t["rattle_functions"] for t in traces), quick)
+
     def test_vector_and_assembly(self):
         self.require_clif()
         (self.root / "src/main.rs").write_text("""
