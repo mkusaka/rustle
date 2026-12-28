@@ -1,0 +1,13 @@
+[package]
+name = "rustc_codegen_rustle"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["dylib"]
+test = false
+doctest = false
+
+[package.metadata.rust-analyzer]
+rustc_private = true

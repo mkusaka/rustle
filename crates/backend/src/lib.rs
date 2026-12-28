@@ -1,0 +1,175 @@
+//! rustc-facing module. Only the versioned Rustle IR crosses the process boundary.
+#![feature(rustc_private)]
+
+extern crate rustc_codegen_ssa;
+extern crate rustc_data_structures;
+extern crate rustc_driver;
+extern crate rustc_hir;
+extern crate rustc_metadata;
+extern crate rustc_middle;
+extern crate rustc_session;
+extern crate rustc_span;
+extern crate rustc_structures;
+extern crate rustc_target;
+
+mod lower;
+
+use rustc_codegen_ssa::back::archive::ArArchiveBuilderBuilder;
+use rustc_codegen_ssa::back::link::link_binary;
+use rustc_codegen_ssa::target_features::internal_target_features;
+use rustc_codegen_ssa::traits::CodegenBackend;
+use rustc_codegen_ssa::{CompiledModules, CrateInfo, TargetConfig};
+use rustc_metadata::EncodedMetadata;
+use rustc_middle::dep_graph::WorkProductMap;
+use rustc_middle::ty::TyCtxt;
+use rustc_session::config::{OutFileName, OutputFilenames};
+use rustc_session::output::out_filename;
+use rustc_session::{EarlySession, IncrCompSession, Session};
+use rustc_structures::CrateType;
+use std::any::Any;
+use std::path::PathBuf;
+use std::process::Command;
+use std::{env, fs};
+
+// The launcher checks the marker before rustc dlopens the plugin.
+const VERSION: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustc-version"));
+#[unsafe(no_mangle)]
+pub static RUSTLE_COMPILER_ID: [u8; VERSION.len()] =
+    *include_bytes!(concat!(env!("OUT_DIR"), "/rustc-version"));
+
+struct Backend;
+
+#[unsafe(no_mangle)]
+pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
+    Box::new(Backend)
+}
+
+impl CodegenBackend for Backend {
+    fn name(&self) -> &'static str {
+        "rustle"
+    }
+
+    fn target_cpu(&self, _: &Session) -> String {
+        "x86-64".into()
+    }
+
+    fn target_config(&self, sess: &EarlySession) -> TargetConfig {
+        let abi = sess.target.abi_required_features();
+        TargetConfig {
+            internal_target_features: internal_target_features::<0>(
+                sess,
+                |_| Default::default(),
+                |name| abi.required.contains(&name),
+            ),
+            has_reliable_f16: false,
+            has_reliable_f16_math: false,
+            has_reliable_f16b: false,
+            has_reliable_f128: false,
+            has_reliable_f128_math: false,
+        }
+    }
+
+    fn supported_crate_types(&self, _: &Session) -> Vec<CrateType> {
+        vec![CrateType::Rlib, CrateType::Executable]
+    }
+
+    fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
+        let sess = tcx.sess;
+        if sess.opts.target_triple.to_string() != "x86_64-unknown-linux-gnu" {
+            sess.dcx()
+                .fatal("Rustle only supports x86_64-unknown-linux-gnu");
+        }
+        if sess.panic_strategy() != rustc_target::spec::PanicStrategy::Abort {
+            sess.dcx().fatal("Rustle requires -Cpanic=abort");
+        }
+        let library = tcx.crate_types() == [CrateType::Rlib];
+        if !library && tcx.entry_fn(()).is_some() {
+            sess.dcx()
+                .fatal("Rustle binaries require #![no_main] with a crate-root fn entry() -> u8");
+        }
+        if library && env::var_os("RUSTLE_MIR_OUT").is_none() {
+            if !sess.opts.unstable_opts.always_encode_mir {
+                sess.dcx()
+                    .fatal("Rustle libraries must be compiled with -Zalways-encode-mir");
+            }
+            return Box::new(None::<String>);
+        }
+        Box::new(Some(lower::program(tcx)))
+    }
+
+    fn join_codegen(
+        &self,
+        ongoing: Box<dyn Any>,
+        sess: &Session,
+        _: Option<&IncrCompSession>,
+        outputs: &OutputFilenames,
+        info: &CrateInfo,
+    ) -> (CompiledModules, WorkProductMap) {
+        let program = *ongoing.downcast::<Option<String>>().unwrap();
+        if let Some(program) = program {
+            if let Some(path) = env::var_os("RUSTLE_MIR_OUT") {
+                fs::write(path, &program)
+                    .unwrap_or_else(|e| sess.dcx().fatal(format!("Rustle IR write failed: {e}")));
+            }
+            if info.crate_types == [CrateType::Executable] && outputs.outputs.should_link() {
+                let OutFileName::Real(output) =
+                    out_filename(sess, CrateType::Executable, outputs, info.local_crate_name)
+                else {
+                    sess.dcx().fatal("Rustle needs a file destination");
+                };
+                compile(sess, program, output);
+            }
+        }
+        (
+            CompiledModules {
+                modules: vec![],
+                allocator_module: None,
+            },
+            WorkProductMap::default(),
+        )
+    }
+
+    fn link(
+        &self,
+        sess: &Session,
+        modules: CompiledModules,
+        info: CrateInfo,
+        metadata: EncodedMetadata,
+        outputs: &OutputFilenames,
+    ) {
+        if info.crate_types == [CrateType::Rlib] {
+            // The archive carries rustc metadata, including encoded MIR. Reachable
+            // instances are lowered together when compiling the final executable.
+            link_binary(
+                sess,
+                &ArArchiveBuilderBuilder,
+                modules,
+                info,
+                metadata,
+                outputs,
+                self.name(),
+            );
+        }
+    }
+}
+
+fn compile(sess: &Session, program: String, output: PathBuf) {
+    let driver =
+        env::var_os("RUSTLE_DRIVER").unwrap_or_else(|| sess.dcx().fatal("RUSTLE_DRIVER not set"));
+    let mut path = output.as_os_str().to_os_string();
+    path.push(format!(".{}.rustle.json", std::process::id()));
+    use std::io::Write;
+    let mut file = fs::File::create_new(&path)
+        .unwrap_or_else(|e| sess.dcx().fatal(format!("cannot create Rustle IR: {e}")));
+    let result = file.write_all(program.as_bytes()).and_then(|_| {
+        drop(file);
+        Command::new(driver).arg(&path).arg(&output).status()
+    });
+    let _ = fs::remove_file(&path);
+    let status =
+        result.unwrap_or_else(|e| sess.dcx().fatal(format!("cannot run Rustle driver: {e}")));
+    if !status.success() {
+        sess.dcx().fatal(format!("Rustle driver failed ({status})"));
+    }
+    sess.dcx().emit_artifact_notification(&output, "link");
+}
