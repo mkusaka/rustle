@@ -10,20 +10,31 @@ rustle_activate_portable() {
     repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd) || return 1
     host=$(realpath -e "${1:-$repo/target/host}") || return 1
     product=$(realpath -e "${2:-$repo/target/portable}") || return 1
-    for backend in "$host"/bin/{rustc,rustdoc,cargo} "$product/cargo-rustle" \
-                   "$product/librustc_codegen_rustle.so" "$product/sysroot/rustle-sysroot.json" \
-                   "$repo/target/tools/rustle-mir-adapter"; do
+    for backend in "$product/librustc_codegen_rustle.so" "$product/sysroot/rustle-sysroot.json"; do
         if [[ ! -f "$backend" ]]; then
             echo "Missing ${backend##*/}. Complete the portable build first." >&2
             return 1
         fi
     done
-    unset RUSTC RUSTDOC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTLE_TOOLCHAIN RUSTLE_CLIF_BACKEND \
+    # PATH would otherwise skip non-executable files and find a rustup
+    # proxy or the checkout's ordinary Cargo plugin later in the search.
+    for backend in "$host"/bin/{rustc,rustdoc,cargo} "$product/cargo-rustle" \
+                   "$repo/target/tools/rustle-mir-adapter" "$repo/bin/rustle-rustdoc"; do
+        if [[ ! -f "$backend" || ! -x "$backend" ]]; then
+            echo "Expected executable ${backend##*/} in the portable setup." >&2
+            return 1
+        fi
+    done
+    unset CARGO RUSTUP_TOOLCHAIN CARGO_ALIAS_RUSTLE RUSTLE_WRAPPING \
+          CARGO_BUILD_RUSTC CARGO_BUILD_RUSTDOC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER \
+          RUSTC RUSTDOC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTLE_TOOLCHAIN RUSTLE_CLIF_BACKEND \
           RUSTLE_OHM_MIR RUSTLE_MODE RUSTLE_DRIVER RUSTLE_RESIDENT RUSTLE_PYTHON RUSTUP_TOOLCHAIN_SOURCE
     export RUSTLE_ROOT="$repo" RUSTLE_ENGINE=cranelift
     export RUSTLE_MIR_ADAPTER="$repo/target/tools/rustle-mir-adapter"
     export RUSTLE_BACKEND="$product/librustc_codegen_rustle.so" RUSTLE_SYSROOT="$product/sysroot"
-    export LD_LIBRARY_PATH="$host/lib:$host/lib/rustlib/$triple/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    # Match the audited search path. A previous toolchain's shared
+    # libraries must not fill gaps in a partial installation.
+    export LD_LIBRARY_PATH="$host/lib:$host/lib/rustlib/$triple/lib"
     export PATH="$product:$host/bin:$PATH"
 }
 rustle_activate_portable "$@" || return 1

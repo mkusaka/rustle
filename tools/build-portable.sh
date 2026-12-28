@@ -5,9 +5,13 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 host=$(realpath -e "${1:-$repo/target/host}")
 out=$(realpath -m "${2:-$repo/target/portable}")
 target=x86_64-unknown-linux-gnu
-if (( $# > 2 )) || [[ -e "$out" ]]; then
+if (( $# > 2 )) || [[ -e "$out" || -L "$out" ]]; then
     echo 'Usage: tools/build-portable.sh [host directory] [new output directory]' >&2
     exit 2
+fi
+if [[ -n ${RUSTLE_BOOTSTRAP_SYSROOT:-} || -n ${RUSTLE_BOOTSTRAP_CLIF:-} ]]; then
+    seed=$(realpath -e "${RUSTLE_BOOTSTRAP_SYSROOT:?Supply both the seed sysroot and its Cranelift backend}")
+    producer=$(realpath -e "${RUSTLE_BOOTSTRAP_CLIF:?Supply both the seed sysroot and its Cranelift backend}")
 fi
 export LD_LIBRARY_PATH="$host/lib:$host/lib/rustlib/$target/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export RUSTC="$host/bin/rustc" RUSTDOC="$host/bin/rustdoc"
@@ -42,6 +46,10 @@ for f in librustc_codegen_rustle.so cargo-rustle; do
     audit "$tmp/build/debug/$f"
     cp "$tmp/build/debug/$f" "$tmp/product/"
 done
-RUSTLE_STD_RUSTC="$RUSTC" RUSTLE_CLIF_BACKEND="$clif" \
-    "$repo/tools/build-sysroot.sh" "$tmp/product/sysroot"
+if [[ -n ${RUSTLE_BOOTSTRAP_SYSROOT:-} ]]; then
+    "$repo/tools/pair-sysroot.sh" "$seed" "$producer" "$host" "$tmp/product/sysroot"
+else
+    RUSTLE_STD_RUSTC="$RUSTC" RUSTLE_CLIF_BACKEND="$clif" \
+        "$repo/tools/build-sysroot.sh" "$tmp/product/sysroot"
+fi
 mv -T "$tmp/product" "$out"

@@ -9,8 +9,9 @@ if (( $# > 1 )); then
     exit 2
 fi
 output=$(realpath -m "${1:-$repo/target/tools/librustc_codegen_cranelift.so}")
-if [[ ${output##*/} != librustc_codegen_cranelift*.so || -e $output || -e $output.rustc-version ]]; then
-    echo 'Choose an unused librustc_codegen_cranelift*.so path' >&2
+if [[ ( ${output##*/} != librustc_codegen_cranelift.so &&
+        ${output##*/} != librustc_codegen_cranelift-*.so ) || -e $output || -e $output.rustc-version ]]; then
+    echo 'Choose an unused librustc_codegen_cranelift.so or librustc_codegen_cranelift-*.so path' >&2
     exit 1
 fi
 root=$(rustc "+$toolchain" --print sysroot)

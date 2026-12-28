@@ -158,6 +158,8 @@ fn main() {
 RS
 "$root/bin/rustc" --edition=2024 -Cpanic=unwind probe.rs -o probe
 ./probe
+"$root/bin/rustc" --edition=2024 "$tools/test-mulhi.rs" -o mulhi
+./mulhi
 if "$root/bin/rustc" --edition=2024 -Zcodegen-backend=llvm probe.rs -o unexpected 2>/dev/null; then
     echo "Unexpected LLVM backend" >&2
     exit 1

@@ -15,6 +15,9 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 BENCH = runpy.run_path(str(ROOT / "tools/bench-crate.py"))
 NIGHTLY = BENCH["TOOLCHAIN"]
+BENCH["PACKAGES"]["rustc-demangle"] = (
+    "0.1.28", "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb", [["test"]])
+EXPECTED = {"hosted": 4, "features": 8, "shlex": 8, "cfg-if": 4, "autocfg": 6, "rustc-demangle": 62, "rustfilt": 7}
 
 
 def require(value, message):
@@ -56,13 +59,13 @@ def fingerprint(root):
             for p in root.rglob("*") if p.is_file() and "target" not in p.relative_to(root).parts}
 
 
-def compare_tests(src, stdout, skip_unwind):
+def compare_tests(src, stdout, skip_unwind, args):
     # The LLVM control must never share Cargo artifacts with the audited run.
     with tempfile.TemporaryDirectory() as target:
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("RUSTC", "RUSTLE_", "CARGO_BUILD_", "RUSTDOC"))
                and k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")}
-        control = subprocess.run(["cargo", NIGHTLY, "test", "--offline", "--locked"],
+        control = subprocess.run(["cargo", NIGHTLY, *args, "--offline", "--locked"],
                                  cwd=src, text=True, capture_output=True, timeout=400,
                                  env=dict(env, CARGO_TARGET_DIR=target))
         require(control.returncode == 0, "LLVM control failed")
@@ -98,10 +101,19 @@ def validate(opts):
                    PATH=os.pathsep.join(map(str, [product, host / "bin", env["PATH"]])),
                    LD_LIBRARY_PATH=os.pathsep.join(map(str, [host / "lib",
                        host / "lib/rustlib" / BENCH["TARGET"] / "lib"])))
+        env["RUSTLE_MIR_ADAPTER"] = str(ROOT / "target/tools/rustle-mir-adapter")
+        env.pop("CARGO_ALIAS_RUSTLE", None)
+        require(shutil.which("cargo-rustle", path=env["PATH"]) == str(product / "cargo-rustle"),
+                "missing staged cargo-rustle")
         opts.strict_host = True
+        source = product / "sysroot" / "rustle-sysroot.json"
+        require(source.is_file(), "missing Cranelift sysroot manifest")
+        producer = json.loads(source.read_bytes())
+        require(producer["backend"] == "cranelift" and producer["panic"] == "unwind",
+                "expected a Cranelift sysroot with panic unwinding")
     if opts.strict_host:
         require(env.get("RUSTLE_SYSROOT"), "strict audit requires a rebuilt sysroot")
-    for name in opts.package or ("hosted", "features", "shlex", "cfg-if", "rustfilt"):
+    for name in opts.package or EXPECTED:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             if name in ("hosted", "features"):
@@ -113,7 +125,16 @@ def validate(opts):
                     tar.extractall(root, filter="data")
                 src = root / archive.stem
             before = fingerprint(src)
-            stdout, row = run(src, env, ["test"], strict=opts.strict_host)
+            # autocfg 1.5.0's rustflags test assumes the pre-1.100 Cargo layout.
+            # It fails with the stock compiler too. Identify the selected targets.
+            args = ["test"]
+            if name == "autocfg":
+                args += ["--lib", "--test", "no_std"]
+            stdout, row = run(src, env, args, strict=opts.strict_host)
+            if name == "autocfg":
+                row["targets"] = ["lib", "no_std"]
+            if opts.portable:
+                row["paired_sysroot"] = (product / "sysroot" / "rustle-consumer.json").is_file()
             summary = re.findall(r"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored;", stdout)
             row.update(package=src.name, passed=sum(int(n) for n, _ in summary))
             unwind = "tests::destructor_on_unwind ... ok" in stdout
@@ -121,11 +142,11 @@ def validate(opts):
                 if opts.portable:
                     require(unwind, "missing catch_unwind and Drop test")
                 row.update(unwind=unwind)
-            require(row["passed"] == {"hosted": 4, "features": 8 + int(unwind), "shlex": 8, "cfg-if": 4, "rustfilt": 7}[name],
+            require(row["passed"] == EXPECTED[name] + int(name == "features" and unwind),
                     "unexpected libtest results")
             require(row["quick"] and row["cranelift_items"], "expected both code generators")
             if opts.compare:
-                row["matched_llvm"] = compare_tests(src, stdout, name == "features" and not unwind)
+                row["matched_llvm"] = compare_tests(src, stdout, name == "features" and not unwind, args)
             if name == "rustfilt":
                 stdout, _ = run(src, env, ["run", "--release"], "_ZN3foo3barE\n", strict=opts.strict_host)
                 require(stdout == "foo::bar\n", "incorrect demangling")
@@ -141,5 +162,5 @@ if __name__ == "__main__":
     parser.add_argument("--portable", type=Path, help="use a Rustle product from build-portable.sh and require a clean host")
     parser.add_argument("--host", type=Path, default=ROOT / "target/host", help="compiler directory for --portable")
     parser.add_argument("--strict-host", action="store_true", help="fail if the dynamic loader observes libLLVM")
-    parser.add_argument("--package", choices=["hosted", "features", "shlex", "cfg-if", "rustfilt"], action="append")
+    parser.add_argument("--package", choices=tuple(EXPECTED), action="append")
     validate(parser.parse_args())

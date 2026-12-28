@@ -8,7 +8,35 @@ import subprocess
 import tempfile
 
 
+def mulhi(root):
+    path = root / "src/intrinsics/llvm_x86.rs"
+    text = path.read_text()
+    anchor = '        "llvm.x86.sse2.pause"'
+    if text.count(anchor) != 1 or '"llvm.x86.sse2.pmulhu.w"' in text:
+        raise SystemExit("Unexpected x86 mulhi implementation, check compiler revision")
+    code = """
+        "llvm.x86.sse2.pmulhu.w" | "llvm.x86.sse2.pmulh.w"
+        | "llvm.x86.avx2.pmulhu.w" | "llvm.x86.avx2.pmulh.w"
+        | "llvm.x86.avx512.pmulhu.w.512" | "llvm.x86.avx512.pmulh.w.512" => {
+            intrinsic_args!(fx, args => (a, b); intrinsic);
+            let unsigned = intrinsic.contains(".pmulhu.");
+            simd_pair_for_each_lane(fx, a, b, ret, &|fx, _, _, x, y| {
+                let (x, y) = if unsigned {
+                    (fx.bcx.ins().uextend(types::I32, x), fx.bcx.ins().uextend(types::I32, y))
+                } else {
+                    (fx.bcx.ins().sextend(types::I32, x), fx.bcx.ins().sextend(types::I32, y))
+                };
+                let product = fx.bcx.ins().imul(x, y);
+                let upper = fx.bcx.ins().ushr_imm_u(product, 16);
+                fx.bcx.ins().ireduce(types::I16, upper)
+            });
+        }
+"""
+    path.write_text(text.replace(anchor, code + anchor))
+
+
 def patch(root):
+    mulhi(root)
     updates = {}
     for suffix, arch in (("", ""), ("_x86", "x86 "), ("_aarch64", "AArch64 ")):
         path = root / "src" / "intrinsics" / f"llvm{suffix}.rs"

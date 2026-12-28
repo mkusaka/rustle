@@ -35,7 +35,8 @@ if [[ "$backend" == cranelift ]]; then
     backend=${candidates[0]}
 fi
 backend=$(realpath -e "$backend")
-if [[ ${backend##*/} != librustc_codegen_cranelift*.so || ! -f $backend ]]; then
+if [[ ( ${backend##*/} != librustc_codegen_cranelift.so &&
+        ${backend##*/} != librustc_codegen_cranelift-*.so ) || ! -f $backend ]]; then
     echo 'Expected a Cranelift dylib for the selected compiler' >&2
     exit 1
 fi
@@ -116,37 +117,11 @@ manifest = dict(version=subprocess.check_output([os.environ["RUSTC"], "-vV"], te
 (root / "rustle-sysroot.json").write_text(json.dumps(manifest, indent=2) + "\n")
 PY
 # Validate the staged tree before exposing it to Cargo.
-cat > smoke.rs <<'RUST'
-extern crate proc_macro;
-#[test]
-fn storage() {
-    let mut values = vec![Box::new(11)];
-    values.push(Box::new(31));
-    assert_eq!(values.iter().map(|v| **v).sum::<u32>(), 42);
-}
-#[test]
-#[should_panic(expected = "expected panic")]
-fn expected_panic() { panic!("expected panic"); }
-#[test]
-#[cfg(panic = "unwind")]
-fn catches_panics() {
-    struct Guard<'a>(&'a mut bool);
-    impl Drop for Guard<'_> {
-        fn drop(&mut self) { *self.0 = true; }
-    }
-    let mut dropped = false;
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _guard = Guard(&mut dropped);
-        panic!("caught");
-    }));
-    assert!(dropped && result.is_err());
-}
-RUST
 flags=("-Cpanic=$panic")
 if [[ $panic == abort ]]; then
     flags+=(-Zpanic-abort-tests)
 fi
-"$RUSTC_WRAPPER" "$RUSTC" --sysroot "$tmp/staged" "${flags[@]}" --test smoke.rs -o smoke
+"$RUSTC_WRAPPER" "$RUSTC" --sysroot "$tmp/staged" "${flags[@]}" --test "$repo/tools/sysroot-smoke.rs" -o smoke
 ./smoke
 mv -T "$tmp/staged" "$dest"
 echo "Installed Cranelift target libraries (panic=$panic). Set RUSTLE_SYSROOT to that directory."

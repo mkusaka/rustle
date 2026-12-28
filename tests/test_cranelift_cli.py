@@ -1,4 +1,5 @@
 """Cranelift isolation and Cargo coverage, including host tools and doctests."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -64,6 +65,12 @@ class CraneliftCLI(unittest.TestCase):
         self.require_clif()
         version = subprocess.check_output(["rustc", NIGHTLY, "-vV"], text=True).strip()
         stamp = self.root / "rustle-sysroot.json"
+        sysroot = Path(subprocess.check_output(["rustc", NIGHTLY, "--print", "sysroot"],
+                                              text=True).strip())
+        backend = self.env.get("RUSTLE_CLIF_BACKEND")
+        if not backend:
+            backend = next(sysroot.glob("lib/rustlib/*/codegen-backends/librustc_codegen_cranelift*.so"))
+        panic = "unwind" if Path(str(backend) + ".rustc-version").exists() else "abort"
         external = self.root / "librustc_codegen_cranelift.so"
         external.touch()
         external.with_suffix(".so.rustc-version").write_text("different compiler\n")
@@ -77,17 +84,55 @@ class CraneliftCLI(unittest.TestCase):
                 ("backend", "llvm", "compiler or backend mismatch"),
                 ("target", "other", "compiler or backend mismatch"),
                 ("backend_sha256", "0" * 64, "backend digest mismatch"),
-                ("panic", "unknown", "panic strategy"),
+                ("backend_sha256", None, "backend digest mismatch"),
+                ("panic", None, "panic strategy"),
+                ("panic", "unwind" if panic == "abort" else "abort", "panic strategy"),
             ):
                 with self.subTest(python=item, option=key):
                     manifest = dict(version=version, backend="cranelift",
-                                    target="x86_64-unknown-linux-gnu")
-                    manifest[key] = bad
+                                    target="x86_64-unknown-linux-gnu", panic=panic)
+                    if bad is None:
+                        manifest.pop(key, None)
+                    else:
+                        manifest[key] = bad
                     stamp.write_text(json.dumps(manifest))
                     failed = self.invoke("build", ok=False, RUSTLE_PYTHON=item,
                                          RUSTLE_SYSROOT=str(self.root))
                     self.assertTrue(reason in failed.stderr, "missing metadata diagnostic")
         self.assertFalse((self.root / "target/rustle").exists())
+
+    def test_paired_manifest(self):
+        self.require_clif()
+        if "RUSTLE_SYSROOT" not in self.env:
+            self.skipTest("requires a rebuilt standard library")
+        source = Path(self.env["RUSTLE_SYSROOT"])
+        stamp = self.root / "rustle-sysroot.json"
+        stamp.write_bytes((source / stamp.name).read_bytes())
+        consumer = self.root / "rustle-consumer.json"
+        if (source / consumer.name).is_file():
+            pairing = json.loads((source / consumer.name).read_text())
+        else:
+            info = json.loads(stamp.read_text())
+            pairing = dict(info, producer_version=info["version"],
+                           producer_backend_sha256=info["backend_sha256"],
+                           producer_manifest_sha256=hashlib.sha256(stamp.read_bytes()).hexdigest())
+        (self.root / "lib").symlink_to(source / "lib")
+        for item in ("0", "1"):
+            consumer.write_text(json.dumps(pairing))
+            self.invoke("build", RUSTLE_PYTHON=item, RUSTLE_SYSROOT=str(self.root))
+            for key, bad in (
+                ("producer_manifest_sha256", "0" * 64),
+                ("producer_backend_sha256", "0" * 64),
+                ("producer_version", "different"),
+                ("version", pairing["version"].replace("commit-hash: ", "commit-hash: 0")),
+                ("target", "different"), ("backend", "llvm"), ("panic", "other"), ("crates", []),
+            ):
+                with self.subTest(python=item, option=key):
+                    consumer.write_text(json.dumps({**pairing, key: bad}))
+                    failed = self.invoke("build", ok=False, RUSTLE_PYTHON=item,
+                                         RUSTLE_SYSROOT=str(self.root))
+                    self.assertTrue("pairing mismatch" in failed.stderr,
+                                    "expected rejection before reusing cached artifacts")
 
     def test_proc_macro_requires_selected_sysroot(self):
         self.require_clif()
@@ -96,8 +141,9 @@ class CraneliftCLI(unittest.TestCase):
         source = Path(self.env["RUSTLE_SYSROOT"])
         partial = self.root / "partial"
         partial.mkdir()
-        stamp = "rustle-sysroot.json"
-        (partial / stamp).symlink_to(source / stamp)
+        for stamp in ("rustle-sysroot.json", "rustle-consumer.json"):
+            if (source / stamp).is_file():
+                (partial / stamp).symlink_to(source / stamp)
         libs = Path("lib/rustlib/x86_64-unknown-linux-gnu/lib")
         (partial / libs).mkdir(parents=True)
         for lib in (source / libs).iterdir():

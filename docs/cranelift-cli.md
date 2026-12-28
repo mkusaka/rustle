@@ -71,3 +71,39 @@ compiles an unknown generic, x86 and AArch64 intrinsic and requires an
 error without a final object in each case. These probes exercise the three
 diagnostic paths on x86-64. They do not establish support for every
 instruction or for cross-compilation.
+
+## Verify Cargo reuse after editing
+
+After building the portable host and product, run
+`tools/check-portable-edits.py` in the repository root. It builds a
+temporary project offline, reads Cargo's artifact freshness flags and
+executes the resulting binary after every step. A library edit rebuilds
+the library and caller while reusing the procedural macro. A caller edit
+rebuilds the binary alone. A macro edit rebuilds the macro and caller.
+A repeated build without edits must reuse all three artifacts. These
+checks measure Cargo's crate-level reuse. They do not measure how much
+code Cranelift regenerates within a modified crate.
+
+## Matching a target library build
+
+A custom sysroot requires a `rustle-sysroot.json` producer manifest.
+Rustle checks the target, backend, compiler version, panic strategy and
+SHA-256 digest of the code generator. An unstamped distribution backend
+cannot select an unwinding sysroot. For a separately validated compiler,
+[the pairing script](../tools/pair-sysroot.sh) retains the original
+manifest and records the consumer in `rustle-consumer.json`. Both
+compilers must use the same source commit, target, backend type, panic
+strategy and library set. Rustle verifies the producer manifest digest
+and the active compiler and backend before using cached builds. These
+checks require trusted build inputs and do not authenticate downloaded
+artifacts.
+
+## Compiler probes
+
+The autotests for autocfg 1.5.0 include disposable stdin probes requesting
+LLVM IR. The only result consumed is rustc's exit status. Rustle recognizes
+the generated crate name and argument sequence and compiles these probes to
+a discarded native object. This does not provide LLVM IR output to users.
+The audit includes the library and no_std tests. The rustflags integration
+test expects the dependency rlib alongside the test executable and fails
+with stock Cargo's newer directory layout as well.

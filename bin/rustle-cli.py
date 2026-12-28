@@ -4,6 +4,7 @@ import hashlib
 import json
 import mmap
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -70,6 +71,12 @@ def bare_root(flags):
 
 
 def clif_flags(flags, env, *, rustdoc=False):
+    # autocfg 1.5 only checks the exit status of these disposable stdin probes.
+    if (not rustdoc and len(flags) >= 7 and flags[0] == "--crate-name"
+            and re.fullmatch(r"autocfg_[0-9a-fA-F]{16}_[0-9]+", flags[1])
+            and flags[2:4] == ["--crate-type=lib", "--out-dir"]
+            and flags[5] == "--emit=llvm-ir" and flags[-1] == "-"):
+        flags[5] = "--emit=obj=/dev/null"
     for i, flag in enumerate(flags):
         if flag.startswith(("--sysroot", "--test-builder", "@")):
             raise Error("conflicting sysroot, test builder or response file in Cranelift flags")
@@ -116,6 +123,42 @@ def clif_rustdoc(flags):
     os.execvp(rustdoc, [rustdoc, *flags])
 
 
+def sysroot_manifest(root, key, panic):
+    stamp = root / "rustle-sysroot.json"
+    if not stamp.is_file():
+        raise Error("missing RUSTLE_SYSROOT/rustle-sysroot.json")
+    key.update(file_identity(stamp))
+    producer = json.loads(stamp.read_text())
+    if not isinstance(producer, dict) or not isinstance(producer.get("version"), str):
+        raise Error("invalid RUSTLE_SYSROOT manifest")
+    pairing = root / "rustle-consumer.json"
+    if not pairing.exists():
+        return producer
+    key.update(file_identity(pairing))
+    consumer = json.loads(pairing.read_text())
+    if not isinstance(consumer, dict) or not isinstance(consumer.get("version"), str):
+        raise Error("invalid RUSTLE_SYSROOT consumer manifest")
+
+    def commit(info):
+        return next((line.removeprefix("commit-hash: ") for line in info.get("version", "").splitlines()
+                     if line.startswith("commit-hash: ")), "")
+
+    revision = commit(producer)
+    digest = producer.get("backend_sha256", "")
+    if (consumer.get("producer_manifest_sha256") != sha256(stamp)
+            or consumer.get("producer_version") != producer.get("version")
+            or consumer.get("producer_backend_sha256") != digest
+            or not isinstance(digest, str) or len(digest) != 64
+            or not isinstance(consumer.get("backend_sha256"), str) or not consumer["backend_sha256"]
+            or len(revision) != 40 or commit(consumer) != revision
+            or any(c not in "0123456789abcdefABCDEF" for c in revision + digest)
+            or consumer.get("panic") != panic
+            or not isinstance(producer.get("crates"), list) or not producer["crates"]
+            or any(consumer.get(k) != producer.get(k) for k in ("backend", "target", "panic", "crates"))):
+        raise Error("RUSTLE_SYSROOT consumer pairing mismatch")
+    return consumer
+
+
 def configure_clif(env, key, compiler, version, rustle):
     if env.get("RUSTLE_OHM_MIR") == "1":
         raise Error("hosted builds require a native rustc plugin")
@@ -149,19 +192,14 @@ def configure_clif(env, key, compiler, version, rustle):
         panic = "unwind"
     if "RUSTLE_SYSROOT" in env:
         root = Path(env["RUSTLE_SYSROOT"]).resolve()
-        stamp = root / "rustle-sysroot.json"
-        if not stamp.is_file():
-            raise Error("missing RUSTLE_SYSROOT/rustle-sysroot.json")
-        info = json.loads(stamp.read_text())
+        info = sysroot_manifest(root, key, panic)
         if info.get("version") != version or info.get("backend") != "cranelift" or info.get("target") != TARGET:
             raise Error("RUSTLE_SYSROOT compiler or backend mismatch")
-        if info.get("backend_sha256") and sha256(path) != info["backend_sha256"]:
+        if info.get("panic") != panic:
+            raise Error("RUSTLE_SYSROOT panic strategy missing or incompatible with Cranelift")
+        if info.get("backend_sha256") != sha256(path):
             raise Error("RUSTLE_SYSROOT backend digest mismatch")
-        panic = info.get("panic", panic)
-        if panic not in ("abort", "unwind"):
-            raise Error("unsupported RUSTLE_SYSROOT panic strategy")
         env["RUSTLE_SYSROOT"] = str(root)
-        key.update(file_identity(stamp))
         for lib in sorted((root / "lib/rustlib" / TARGET / "lib").iterdir()):
             key.update(file_identity(lib))
     key.update(panic.encode())

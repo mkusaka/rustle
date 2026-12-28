@@ -72,3 +72,25 @@ The initial nightly, its prebuilt host standard library and Cargo remain
 bootstrap inputs. The nightly uses LLVM to produce the new compiler and
 rustdoc. A host that can subsequently run without libLLVM does not imply
 an LLVM-free bootstrap or a proof of code generation correctness.
+
+The staged backend lowers the high half of signed and unsigned 16-bit
+vector products by widening each lane before multiplication. The
+[boundary-value test](../tools/test-mulhi.rs) compares SSE2 and, when
+available, AVX2 results to scalar arithmetic. The same lowering accepts
+the corresponding AVX-512 intrinsic names. This does not imply general
+AVX-512 support.
+
+To skip rebuilding the target libraries with the debug host, build an
+[unwind-enabled sysroot](sysroot.md#experimental-unwinding) ahead of time.
+Use a fresh product directory and the matching producer library.
+
+```bash
+RUSTLE_BOOTSTRAP_SYSROOT=target/sysroot-unwind \
+RUSTLE_BOOTSTRAP_CLIF=target/tools/librustc_codegen_cranelift.so \
+    tools/build-portable.sh
+```
+
+This runs the compatibility probes from [sysroot pairing](sysroot.md#reuse-a-stage-0-sysroot-for-development).
+The standard library was compiled with Cranelift under a rustup host
+that loads LLVM. The default portable build compiles it under the
+Cranelift-only host. The audit reports which route was used.
