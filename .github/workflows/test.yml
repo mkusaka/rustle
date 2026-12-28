@@ -80,7 +80,7 @@ jobs:
           export RUSTLE_BACKEND="$PWD/crates/backend/target/release/librustc_codegen_rustle.so"
           export RUSTLE_SYSROOT="$PWD/target/sysroot"
           python3 tools/verify-cranelift.py --fetch --compare
-          PYTHONPATH=tests python3 -m unittest -v test_cranelift_cli
+          PATH="$RUNNER_TEMP:$PATH" PYTHONPATH=tests python3 -m unittest -v test_cranelift_cli test_nextest_cli
   portable:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -95,6 +95,8 @@ jobs:
           tools/bootstrap-host.sh
       - name: Build Rustle and the target libraries with the staged compiler
         run: tools/build-portable.sh
+      - name: Test watch recovery under the staged compiler
+        run: python3 tools/test-portable-watch.py
       - name: Check private and cross-crate assembly operands
         run: python3 tools/test-asm-symbols.py
       - name: Check AVX2 propagation into a no_std dependency

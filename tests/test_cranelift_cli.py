@@ -4,8 +4,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 
 from test_hosted import ROOT, PLUGIN, CLI, NIGHTLY
@@ -60,6 +62,70 @@ class CraneliftCLI(unittest.TestCase):
                                                 text=True).strip())
             if not list(path.glob("lib/rustlib/*/codegen-backends/librustc_codegen_cranelift*.so")):
                 self.skipTest("install the matching Cranelift component")
+
+    def test_target_sysroot_cannot_authorize_unstamped_backend(self):
+        # Exercise the plugin itself, independently of the two CLI checks.
+        directory = self.root / "lib/rustlib/x86_64-unknown-linux-gnu/codegen-backends"
+        directory.mkdir(parents=True)
+        fake = directory / "librustc_codegen_cranelift.so"
+        fake.touch()
+        result = subprocess.run(
+            ["rustc", NIGHTLY, "--sysroot", str(self.root), f"-Zcodegen-backend={PLUGIN.resolve()}",
+             "--print=cfg"], cwd=self.root, capture_output=True, timeout=30, text=True,
+            env={**self.env, "RUSTLE_HOSTED": "1", "RUSTLE_CLIF_BACKEND": str(fake)})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue("expected the matching Cranelift component" in result.stderr)
+
+    def test_watch_run_recovers_after_failed_edit(self):
+        self.require_clif()
+        # Keep the lockfile and log out of the stream of source edits.
+        subprocess.run(["cargo", NIGHTLY, "generate-lockfile", "--offline"], env=self.env,
+                       cwd=self.root, check=True, capture_output=True, timeout=30)
+        source = self.root / "src/main.rs"
+        program = 'fn main() { println!("watch {} {}", 41 + 1, std::env::args().nth(1).unwrap()); }'
+        cases = [("0", "0"), ("1", "0")]
+        if CLI.with_name("rustle-rustc").is_file():
+            cases.append(("0", "1"))
+        for item, resident in cases:
+            with self.subTest(python=item, resident=resident), tempfile.NamedTemporaryFile() as log:
+                source.write_text(program)
+                env = dict(self.env, RUSTLE_PYTHON=item, RUSTLE_RESIDENT=resident, CARGO_TERM_COLOR="never")
+                watch = subprocess.Popen(
+                    ["cargo", NIGHTLY, "rustle", "watch", "--run", "--release", "--locked",
+                     "--offline", "--", "forwarded"], cwd=self.root, env=env, stdout=log,
+                    stderr=subprocess.STDOUT, start_new_session=True)
+                deadline = time.monotonic() + 100
+
+                def wait_for(marker):
+                    while time.monotonic() < deadline and watch.poll() is None:
+                        text = Path(log.name).read_text(errors="replace")
+                        if marker in text:
+                            return text
+                        time.sleep(0.05)
+                    self.fail(f"missing watch event: {marker}")
+
+                try:
+                    wait_for("watch 42 forwarded")
+                    wait_for("cargo run exit status: 0")
+                    source.write_text('compile_error!("bad watch edit"); fn main() {}')
+                    wait_for("bad watch edit")
+                    wait_for("cargo run exit status: 101")
+                    source.write_text(program.replace("41", "42"))
+                    events = wait_for("watch 43 forwarded")
+                finally:
+                    if watch.poll() is None:
+                        os.killpg(watch.pid, signal.SIGTERM)
+                    watch.wait(timeout=15)
+                self.assertEqual(events.count("watch 42 forwarded"), 1)
+                if resident == "1":
+                    self.assertEqual(events.count("resident compiler status 0"), 2)
+                    self.assertEqual(events.count("resident compiler status 1"), 1)
+                else:
+                    self.assertFalse("resident compiler status" in events)
+                rows = [json.loads(line[8:]) for line in events.splitlines()
+                        if line.startswith("rustle: {")]
+                self.assertTrue(len(rows) >= 2 and all(r["backend"] == "cranelift" and
+                                not r["llvm"] and not r["llvm_items"] for r in rows))
 
     def test_mismatched_toolchain_metadata(self):
         self.require_clif()

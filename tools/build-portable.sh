@@ -39,10 +39,12 @@ export CARGO_TARGET_DIR="$tmp/build" CARGO_BUILD_BUILD_DIR="$tmp/build"
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
 mkdir "$tmp/product"
 for crate in backend cli; do
-    "$host/bin/cargo" build --locked --no-default-features --manifest-path "$repo/crates/$crate/Cargo.toml" \
+    features=()
+    if [[ $crate == cli ]]; then features=(--features resident); fi
+    "$host/bin/cargo" build --locked --no-default-features "${features[@]}" --manifest-path "$repo/crates/$crate/Cargo.toml" \
         -j "${JOBS:-2}"
 done
-for f in librustc_codegen_rustle.so cargo-rustle; do
+for f in librustc_codegen_rustle.so cargo-rustle rustle-rustc; do
     audit "$tmp/build/debug/$f"
     cp "$tmp/build/debug/$f" "$tmp/product/"
 done

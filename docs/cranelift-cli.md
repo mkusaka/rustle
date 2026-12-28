@@ -116,3 +116,25 @@ manifest. For example, if `quick-check` inherits `dev`, use
 groups with `--tests`, `--examples` or `--benches`. For test execution use
 `cargo rustle test --profile quick-check`. The profile's effective options
 still need to be supported by the backend and the selected sysroot.
+
+## Watch and nextest
+
+With the portable host activated, use these commands in a trusted project.
+
+```bash
+cargo rustle watch --run --offline
+RUSTLE_RESIDENT=1 cargo rustle watch --run --offline
+cargo rustle nextest run --locked --lib
+```
+
+Watch reruns Cargo on workspace edits. The second command also keeps a
+compiler process loaded and forks a child for each eligible primary-package
+invocation. This needs the native CLI and the matching `rustle-rustc`
+executable included by the portable builder. Dependencies and build scripts
+use regular compiler processes. Each run still links through Cargo. The
+Cranelift path does not implement the Rattle daemon's ELF patching protocol.
+
+Install `cargo-nextest` on PATH for the third command. Use `--cargo-profile`
+for a Cargo build profile and `--profile` for a nextest runner profile.
+Only `nextest run` is supported. Rustle rejects imported binary metadata
+and archived builds because it cannot verify their code generator.

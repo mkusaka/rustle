@@ -473,7 +473,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     let command = &args[usize::from(external)..];
     if !matches!(
         command.first().map(String::as_str),
-        Some("build" | "run" | "watch" | "test")
+        Some("build" | "run" | "watch" | "test" | "nextest")
     ) || !var("RUSTC").is_empty()
         || env::var_os("RUSTLE_DRIVER")
             .is_some_and(|path| Path::new(&path) != root.join("bin/rustle-driver"))
@@ -507,11 +507,33 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     {
         return Err("remove conflicting rustc wrapper".into());
     }
-    let testing = command[0] == "test";
+    let nextest = command[0] == "nextest";
+    let testing = command[0] == "test" || nextest;
     let bridge = var("RUSTLE_OHM_MIR") == "1";
     let requested = var("RUSTLE_ENGINE");
     let clif = requested == "cranelift";
-    if clif && (watching || var("RUSTLE_MODE") == "daemon") {
+    if nextest {
+        if !clif || flags.get(1).map(String::as_str) != Some("run") {
+            return Err("use RUSTLE_ENGINE=cranelift with cargo rustle nextest run".into());
+        }
+        // Reuse options can supply test executables built outside Rustle.
+        if flags.iter().any(|arg| {
+            matches!(
+                arg.split('=').next(),
+                Some(
+                    "--archive-file"
+                        | "--binaries-metadata"
+                        | "--cargo-metadata"
+                        | "--workspace-remap"
+                        | "--target-dir-remap"
+                        | "--build-dir-remap"
+                )
+            )
+        }) {
+            return Err("nextest reuse options cannot verify Rustle codegen".into());
+        }
+    }
+    if clif && var("RUSTLE_MODE") == "daemon" {
         return Err("cranelift only supports oneshot builds".into());
     }
     if clif && option(flags, "--config")?.is_some() {
@@ -532,7 +554,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     let hosted = mode_hosted != "0";
     // Cargo build can create libtest harnesses via --all-targets, --tests
     // and --benches. Cranelift supports the same harnesses as cargo test.
-    let clif_build = clif && command[0] == "build";
+    let clif_build = clif && (command[0] == "build" || (watching && !rerun));
     if !(testing && hosted || clif_build)
         && flags.iter().any(|a| {
             matches!(
@@ -543,7 +565,14 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     {
         return Err("use cargo rustle test for harness=false test targets".into());
     }
-    let profile = option(flags, "--profile")?;
+    let profile = option(
+        flags,
+        if nextest {
+            "--cargo-profile"
+        } else {
+            "--profile"
+        },
+    )?;
     if !clif && !matches!(profile, None | Some("dev" | "release")) {
         return Err("expected --profile dev or release".into());
     }
@@ -566,7 +595,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     } else {
         requested
     };
-    if (engine == "o3" || release) && (watching || var("RUSTLE_MODE") == "daemon") {
+    if !clif && (engine == "o3" || release) && (watching || var("RUSTLE_MODE") == "daemon") {
         return Err("O3 only supports oneshot builds".into());
     }
     let extended = match var("RUSTLE_EXTENDED").as_str() {
@@ -693,7 +722,15 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         stamp.as_deref(),
     )?;
     identify(&driver, &mut key)?;
-    let mut cmd = Command::new(&cargo);
+    // Invoke the runner directly so a workspace Cargo alias cannot replace
+    // the subcommand. nextest launches the selected Cargo with our wrapper.
+    let mut cmd = if nextest {
+        let mut runner = Command::new(executable("cargo-nextest")?);
+        runner.env("CARGO", &cargo);
+        runner
+    } else {
+        Command::new(&cargo)
+    };
     let clif_abort = if clif {
         cranelift::configure(
             &mut cmd,
@@ -751,7 +788,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     for name in ["RUSTLE_SHARE_GENERICS", "RUSTLE_SOCKET", "RUSTLE_SYNC"] {
         var(name).hash(&mut key);
     }
-    let mode = if watching {
+    let mode = if watching && !clif {
         "daemon".to_owned()
     } else {
         env::var("RUSTLE_MODE").unwrap_or_else(|_| "oneshot".into())

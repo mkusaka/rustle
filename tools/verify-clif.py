@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory() as directory:
             if (f'target_feature="{feature}"' in cfg) != (feature in enabled):
                 raise SystemExit(f"Incorrect cfg for {feature} with {flags}")
     binary = Path(directory) / "varargs"
-    for source in ("test-varargs.rs", "test-va-list.rs"):
+    for source in ("test-varargs.rs", "test-va-list.rs", "test-asm-labels.rs"):
         for level in ("0", "3"):
             rustc("--edition=2024", "-Clinker=gcc", "-Clinker-features=-lld",
                   "-Clink-arg=-fuse-ld=bfd", "-Copt-level=" + level,

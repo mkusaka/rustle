@@ -34,21 +34,28 @@ fn cranelift() -> Box<dyn CodegenBackend> {
     let file = env::var_os("RUSTLE_CLIF_BACKEND")
         .and_then(|p| fs::canonicalize(p).ok())
         .unwrap_or_else(|| reject());
-    let compiler = env::current_exe().unwrap_or_else(|_| reject());
-    let dir = compiler
-        .ancestors()
-        .nth(2)
-        .unwrap_or_else(|| reject())
-        .join("lib/rustlib/x86_64-unknown-linux-gnu/codegen-backends");
-    let builtin = file.parent() == Some(dir.as_path());
+    // A resident worker runs rustc_driver from rustle-rustc, not bin/rustc.
+    // Use the compiler installation for component discovery. An explicit
+    // target --sysroot must never authorize an unstamped codegen plugin.
+    let dir = rustc_session::config::Sysroot::new(None)
+        .default
+        .join("lib/rustlib")
+        .join(rustc_session::config::host_tuple())
+        .join("codegen-backends");
     let mut stamp = file.as_os_str().to_os_string();
     stamp.push(".rustc-version");
+    let compatible = match fs::symlink_metadata(&stamp) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => dir
+            .canonicalize()
+            .is_ok_and(|path| file.parent() == Some(path.as_path())),
+        Ok(_) => fs::read(stamp)
+            .is_ok_and(|v| v == VERSION[b"RUSTLE_RUSTC_V1\0".len()..VERSION.len() - 1]),
+        Err(_) => false,
+    };
     if !file.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
         (n.starts_with("librustc_codegen_cranelift-") && n.ends_with(".so"))
             || n == "librustc_codegen_cranelift.so"
-    }) || (!builtin
-        && !fs::read(stamp)
-            .is_ok_and(|v| v == VERSION[b"RUSTLE_RUSTC_V1\0".len()..VERSION.len() - 1]))
+    }) || !compatible
     {
         reject()
     }

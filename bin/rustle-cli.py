@@ -19,6 +19,7 @@ NIGHTLY = "nightly-2026-11-13"
 MARKER = b"RUSTLE_RUSTC_V1\0"
 USAGE = """cargo [+toolchain] rustle build|run [Cargo arguments]
 cargo [+toolchain] rustle test [Cargo arguments] [-- libtest arguments]
+cargo [+toolchain] rustle nextest run [nextest arguments] (Cranelift only)
 cargo [+toolchain] rustle watch [--run] [Cargo arguments]
 cargo [+toolchain] rustle doctor
 cargo [+toolchain] rustle daemon start|status|stop
@@ -28,7 +29,7 @@ Set RUSTLE_TOOLCHAIN to explicitly select a different rustup rustc for this Carg
 Set RUSTLE_OHM_MIR=1 for the experimental single-bin Ohm MIR text bridge.
 Set RUSTLE_MODE=daemon to keep incremental compiler state and RUSTLE_TRACE=1 for counters.
 The default engine uses LLVM compatibility for ordinary projects and libtest.
-Set RUSTLE_ENGINE=cranelift to use Quick plus Cranelift for oneshot builds.
+Set RUSTLE_ENGINE=cranelift to use Quick plus Cranelift for builds and watch.
 Set RUSTLE_ENGINE=hosted to force compatibility or direct to require Rattle.
 Set RUSTLE_ENGINE=baseline or verified with RUSTLE_VERIFIED for reference builds.
 Use --release for oneshot O3 builds with the MIR adapter.
@@ -452,6 +453,14 @@ def plan(command, args, env):
         raise Error("remove conflicting rustc wrapper before launching Rustle")
     requested = env.get("RUSTLE_ENGINE", "")
     bridge = env.get("RUSTLE_OHM_MIR") == "1"
+    nextest = command == "nextest"
+    if nextest:
+        if requested != "cranelift" or flags[:1] != ["run"]:
+            raise Error("use RUSTLE_ENGINE=cranelift with cargo rustle nextest run")
+        if any(arg.partition("=")[0] in (
+                "--archive-file", "--binaries-metadata", "--cargo-metadata",
+                "--workspace-remap", "--target-dir-remap", "--build-dir-remap") for arg in flags):
+            raise Error("nextest reuse options cannot verify Rustle codegen")
     if requested == "cranelift" and option(flags, "--config") is not None:
         raise Error("cranelift does not support inline --config overrides")
     if bridge and requested in ("hosted", "cranelift"):
@@ -461,19 +470,19 @@ def plan(command, args, env):
     env["RUSTLE_HOSTED"] = ("1" if requested in ("hosted", "cranelift") else "auto") if hosted else "0"
     if requested in ("", "auto", "hosted"):
         env["RUSTLE_ENGINE"] = "rattle"
-    profile = option(flags, "--profile")
+    profile = option(flags, "--cargo-profile" if nextest else "--profile")
     if requested != "cranelift" and profile not in (None, "dev", "release"):
         raise Error("expected --profile dev or release")
     short_release = any(flag.startswith("-") and flag[1:].lstrip("qv").startswith("r") for flag in flags)
     release = "--release" in flags or short_release or profile == "release"
-    if release and (env.get("RUSTLE_MODE") == "daemon" or command == "watch"):
+    if release and (env.get("RUSTLE_MODE") == "daemon" or (command == "watch" and requested != "cranelift")):
         raise Error("release only supports oneshot builds")
     if not hosted and release:
         if env.get("RUSTLE_ENGINE", "rattle") not in ("rattle", "direct", "o3"):
             raise Error("--release requires the O3 adapter")
         env["RUSTLE_ENGINE"] = "o3"
-    clif_build = requested == "cranelift" and command == "build"
-    if not (hosted and command == "test" or clif_build) and (
+    clif_build = requested == "cranelift" and (command == "build" or (command == "watch" and "--run" not in flags))
+    if not (hosted and command == "test" or clif_build or nextest) and (
             {"--bench", "--benches", "--all-targets", "--doc"} & set(flags) or
             (command != "test" and ("--tests" in flags or option(flags, "--test") is not None))):
         raise Error("use cargo rustle test for harness=false test targets")
@@ -486,7 +495,12 @@ def plan(command, args, env):
     if env.get("RUSTLE_MODE", "oneshot") not in ("oneshot", "daemon"):
         raise Error("expected RUSTLE_MODE=oneshot or daemon")
     if command == "watch":
-        env["RUSTLE_MODE"] = "daemon"
+        if requested == "cranelift":
+            if env.get("RUSTLE_RESIDENT") == "1":
+                raise Error("resident watch requires the native CLI")
+            env.setdefault("RUSTLE_MODE", "oneshot")
+        else:
+            env["RUSTLE_MODE"] = "daemon"
         command = "run" if "--run" in flags else "build"
         flags = [flag for flag in flags if flag != "--run"]
     auto_pin = (hosted and env.get("CARGO") and not env.get("RUSTLE_TOOLCHAIN")
@@ -498,7 +512,7 @@ def plan(command, args, env):
     if requested == "cranelift" and env["RUSTLE_CLIF_PANIC"] == "abort":
         if profile and env.get(f"CARGO_PROFILE_{profile.upper().replace('-', '_')}_PANIC") == "unwind":
             raise Error("Cranelift abort mode conflicts with panic=unwind")
-        if command == "test" or clif_build:
+        if command == "test" or clif_build or nextest:
             flags.append("-Zpanic-abort-tests")
     cargo = env.get("CARGO") or "cargo"
     if env.get("RUSTLE_OHM_HYBRID") == "1" or env.get("RUSTLE_OHM_MIR") == "1":
@@ -531,6 +545,11 @@ def plan(command, args, env):
     wrapper_path = Path(__file__).resolve() if hosted else ROOT / "bin/rustle-wrapper"
     env.update(CARGO_TARGET_DIR=out, CARGO_BUILD_BUILD_DIR=out,
                RUSTC_WRAPPER=str(wrapper_path), RUSTLE_WRAPPING="1")
+    if nextest:
+        env["CARGO"] = cargo
+        cargo = shutil.which("cargo-nextest", path=env.get("PATH"))
+        if not cargo:
+            raise Error("missing executable cargo-nextest")
     cmd = [cargo, command, *flags, *tail]
     return cmd, Path(metadata["workspace_root"]), Path(metadata["target_directory"])
 
@@ -595,7 +614,7 @@ def main(args):
     if command == "daemon" and rest in (["start"], ["status"], ["stop"]):
         driver = env.get("RUSTLE_DRIVER", str(ROOT / "bin/rustle-driver"))
         os.execvp(driver, [driver, command, *rest])
-    if command not in ("build", "run", "watch", "test"):
+    if command not in ("build", "run", "watch", "test", "nextest"):
         raise Error(f"unsupported command {command}; see cargo rustle help")
     cmd, root, target = plan(command, rest, env)
     if command == "watch":

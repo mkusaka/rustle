@@ -86,15 +86,19 @@ fn request(cmd: &Command) -> Option<serde_json::Value> {
     let mut args = vec![compiler.to_str()?.to_owned()];
     for arg in cmd.get_args() {
         let value = arg.to_str()?;
-        if value == "-" || value.starts_with("--sysroot") {
+        if value == "-" || (value.starts_with("--sysroot") && var("RUSTLE_ENGINE") != "cranelift") {
             return None;
         }
         args.push(value.to_owned());
     }
-    args.push(format!(
-        "--sysroot={}",
-        compiler.parent()?.parent()?.to_str()?
-    ));
+    // The Cranelift wrapper has already validated the producer manifest and
+    // appended the paired sysroot. A second --sysroot would shadow it.
+    if !args.iter().any(|arg| arg == "--sysroot") {
+        args.push(format!(
+            "--sysroot={}",
+            compiler.parent()?.parent()?.to_str()?
+        ));
+    }
     Some(serde_json::json!({"args":args,"env":strings,"cwd":env::current_dir().ok()?.to_str()?}))
 }
 

@@ -292,6 +292,9 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
         "-Clinker-features=-lld",
         "-Clink-arg=-fuse-ld=bfd",
     ]);
+    if target.is_some() && !probe {
+        super::resident::compile(&cmd)?;
+    }
     Err(cmd.exec().into())
 }
 
