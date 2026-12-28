@@ -15,8 +15,11 @@ class Worker:
         self.src = self.root / "app.rt"
         self.log = tempfile.TemporaryFile()
         self.proc = None
+        # Only Rustle-generated scalar code enters this unit. Select the native
+        # library semantics so Preview 4 does not insert calls to core traps.
+        # Checked operations are rejected by the MIR adapter.
         self.cmd = [binary, "build", "--unproved", "--threads", "1",
-                    "--crate-name", "app", "--output", "program", "app=app.rt"]
+                    "--library-crates", "app", "--crate-name", "app", "--output", "program", "app=app.rt"]
         self.incremental = incremental
 
     def close(self):

@@ -76,11 +76,14 @@ def lower(name, body):
                     expr = f"{local(a)} {OPS[op]} {local(b)}"
                 elif op in ("add", "sub"):
                     a, b = src
-                    # Integer operations in plain Rattle require no overflow.
-                    # Use wider arithmetic and mask before narrowing to u8.
-                    expr = (f"((({local(a)} as u32) + " +
-                            (f"({local(b)} as u32)" if op == "add" else f"256 - ({local(b)} as u32)") +
-                            ") & 255) as u8")
+                    # Keep all intermediates in range without casts requiring core.
+                    x, y = local(a), local(b)
+                    if op == "add":
+                        expr = (f"if {x} > (255 - {y}) {{ ({x} - (255 - {y})) - 1 }} "
+                                f"else {{ {x} + {y} }}")
+                    else:
+                        expr = (f"if {x} < {y} {{ (255 - ({y} - {x})) + 1 }} "
+                                f"else {{ {x} - {y} }}")
                 else:
                     raise ValueError(f"unsupported operation {op}")
                 line = f"{lhs} = {expr};"

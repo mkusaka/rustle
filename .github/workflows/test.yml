@@ -12,16 +12,25 @@ jobs:
           persist-credentials: false
       - name: Install pinned compiler and build plugin
         run: |
-          rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,llvm-tools-preview,rustfmt
+          rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,llvm-tools-preview,rustfmt,clippy
           cargo +nightly-2026-11-13 fmt --manifest-path crates/backend/Cargo.toml --check
           cargo +nightly-2026-11-13 build --manifest-path crates/backend/Cargo.toml --locked --quiet
+          cargo +nightly-2026-11-13 clippy --manifest-path crates/backend/Cargo.toml --locked --all-targets -- -D warnings
+      - name: Run plugin tests with nextest
+        run: |
+          curl -fsSL --retry 3 https://get.nexte.st/0.9.154/linux -o "$RUNNER_TEMP/nextest.tgz"
+          echo "4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31  $RUNNER_TEMP/nextest.tgz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/nextest.tgz" -C "$RUNNER_TEMP" cargo-nextest
+          PATH="$RUNNER_TEMP:$PATH" cargo +nightly-2026-11-13 nextest run --manifest-path crates/backend/Cargo.toml --locked
       - name: Check Rattle and Ohm distributions
         run: |
           cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 -o rattle https://github.com/irhamuba/rattle-prebuilt/releases/download/v0.0.0-3237c1496/rattle
-          echo "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  rattle" | sha256sum --check
-          chmod +x rattle
-          echo "RUSTLE_RATTLE=$RUNNER_TEMP/rattle" >> "$GITHUB_ENV"
+          release=https://github.com/rattle-foundation/rattle/releases/download/v0.1.0-preview.4
+          curl -fsSL --retry 3 -o rattle.tar.xz "$release/rattle-x86_64-linux.tar.xz"
+          echo "28c8ecdd1abdf68c17d87b962b176458b3c00cf6e19b6eb7bab692b1baa77ef8  rattle.tar.xz" | sha256sum --check
+          tar -xJf rattle.tar.xz --occurrence=1 rattle-x86_64-linux/rattle
+          echo "92172bca5632c6940f13a93da7af946df35c637191c1d41e501b0d5a80ff3570  rattle-x86_64-linux/rattle" | sha256sum --check
+          echo "RUSTLE_RATTLE=$RUNNER_TEMP/rattle-x86_64-linux/rattle" >> "$GITHUB_ENV"
           version=ohm-1.100.0-18
           curl -fsSL --retry 3 -o ohm.tgz "https://labs.astral.sh/ohm/releases/$version/$version-x86_64-unknown-linux-gnu.tar.gz"
           echo "6309c570aa970ced9ab285fd41d84716cee404fc5056f23d0d933699d57acda7  ohm.tgz" | sha256sum --check

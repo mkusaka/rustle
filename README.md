@@ -7,7 +7,7 @@ An experimental Cargo backend for compiling a small Rust subset to Linux x86-64 
 Use Linux x86-64, Python 3.12+, rustup, a host C toolchain and binutils. Run the following from the repository root.
 
 ```sh
-rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,llvm-tools-preview,rustfmt
+rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,llvm-tools-preview,rustfmt,clippy
 cargo +nightly-2026-11-13 build --locked --manifest-path crates/backend/Cargo.toml
 export PATH="$PWD/bin:$PATH"
 export RUSTLE_RATTLE="$(command -v rattle)"
@@ -16,7 +16,7 @@ cargo +nightly-2026-11-13 rustle run --manifest-path examples/workspace/Cargo.to
 echo "$?"  # 42 is the example's intentional exit status
 ```
 
-Use a Rattle compiler compatible with [3237c1496](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). The [workflow](.github/workflows/test.yml) contains the tested downloads and SHA-256 checks. Its Rattle binary is a third-party prebuild. Review its provenance or build upstream yourself. A checksum pins bytes but does not establish trust.
+CI uses the Linux x86-64 compiler from [Rattle Foundation Preview 4](https://github.com/rattle-foundation/rattle/releases/tag/v0.1.0-preview.4), an independent community fork. The [workflow](.github/workflows/test.yml) pins SHA-256 for the release archive and the extracted compiler. Set `RUSTLE_RATTLE` to the executable itself. Rustle passes only its generated scalar unit as a library crate to avoid implicit core trap dependencies. Checked arithmetic MIR remains unsupported. The original [Anthropic checkout](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56) is the source for the optional reference compiler below.
 
 The plugin checks the compiler version before loading. Its rustc-private ABI requires a matching compiler and development components. Set `RUSTLE_BACKEND` to override the debug dylib. Target builds are isolated under Cargo's target directory. Host build scripts and procedural macros use the regular compiler.
 
@@ -58,12 +58,14 @@ The default is `oneshot`. Watch polls the workspace and invokes Cargo build on e
 ## Validation
 
 ```sh
+cargo +nightly-2026-11-13 clippy --manifest-path crates/backend/Cargo.toml --locked --all-targets -- -D warnings
+cargo +nightly-2026-11-13 nextest run --manifest-path crates/backend/Cargo.toml --locked
 python3 -m unittest discover -s tests -v
 python3 tools/bench.py
 python3 tools/bench.py --ohm
 ```
 
-Check for skips when tools are missing. Tests cover all 256 byte inputs against stock rustc, Cargo dependencies and host tools, worker failure, rollback and machine-code stability across a 100-function edit. Identical bytes do not establish that compilation work was skipped.
+Build the debug plugin first and install cargo-nextest (CI uses 0.9.154). The Rust integration tests load the dylib in rustc and check reachable and unreachable MIR. Check for skips when tools are missing. Tests cover all 256 byte inputs against stock rustc, Cargo dependencies and host tools, worker failure, rollback and machine-code stability across a 100-function edit. Identical bytes do not establish that compilation work was skipped.
 
 The benchmark alternates a leaf edit in a two-function package and checks every exit status. It times Cargo through process exit after two warmups, with 30 samples per mode. The LLVM executable uses a minimal syscall entry while Rustle uses Rattle startup. This is a small end-to-end experiment. The daemon has not consistently beaten a single-shot build or stock LLVM here and remains opt-in. Phase medians cover Rustle lowering, the Rattle build including linking, and atomic publication. They exclude Cargo, rustc and startup costs.
 
