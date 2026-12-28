@@ -142,7 +142,13 @@ def configure(env, doctor=False):
     key.update(driver.read_bytes())
     for path in sorted((ROOT / "rustle").glob("*.py")):
         key.update(path.read_bytes())
-    for name in ("RUSTLE_TOOLCHAIN", "RUSTLE_ENGINE", "RUSTLE_MODE", "RUSTLE_RATTLE", "RUSTLE_SOCKET", "RUSTLE_SYNC"):
+    if doctor:
+        env.pop("RUSTLE_MIR_OUT", None)
+    elif dump := env.get("RUSTLE_MIR_OUT"):
+        # Cargo may invoke rustc from a workspace member directory.
+        env["RUSTLE_MIR_OUT"] = str(Path(dump).absolute())
+    for name in ("RUSTLE_TOOLCHAIN", "RUSTLE_ENGINE", "RUSTLE_MODE", "RUSTLE_RATTLE",
+                 "RUSTLE_SOCKET", "RUSTLE_SYNC", "RUSTLE_MIR_OUT"):
         key.update(name.encode() + b"=" + env.get(name, "").encode() + b"\0")
     engine = env.get("RUSTLE_ENGINE", "rattle")
     if engine not in ("rattle", "verified", "baseline", "direct"):

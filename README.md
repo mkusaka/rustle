@@ -1,93 +1,106 @@
 # Rustle
 
-An experimental Cargo backend for compiling a small Rust subset to Linux x86-64 ELF with [Rattle](https://github.com/anthropics/rattle). No Cargo fork is required. Use it on trusted projects only. Builds use `--unproved`. The translation, input properties and incremental updates have no proof of correctness.
+Rustle is an experimental [Rattle](https://github.com/anthropics/rattle) codegen backend for Rust on x86-64 Linux. It works with Cargo and [Ohm](https://github.com/astral-experiments/ohm-rust) without a Cargo fork. It supports a small scalar subset. Use trusted projects only. No proof covers the Rust translation, the compiled program or incremental publication.
 
-## Try it
+## Build and run
 
-Use Linux x86-64, Python 3.12+, rustup, a host C toolchain and binutils. Run the following from the repository root.
+Use Linux x86-64 with AVX2, Python 3.12+, rustup, a C toolchain, binutils, Bash, curl, GNU tar and xz. Run these commands from the checkout root. The bootstrap script downloads checksum-pinned archives and executes compiler and build tools from them. Review [the script](tools/bootstrap.sh) before running it.
 
 ```sh
 rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,llvm-tools-preview,rustfmt,clippy
-cargo +nightly-2026-11-13 build --locked --manifest-path crates/backend/Cargo.toml
-export PATH="$PWD/bin:$PATH"
-export RUSTLE_RATTLE="$(command -v rattle)"
+tools/bootstrap.sh
+cargo +nightly-2026-11-13 build --locked --release --manifest-path crates/backend/Cargo.toml
+cargo +nightly-2026-11-13 build --locked --release --manifest-path crates/cli/Cargo.toml
+export PATH="$PWD/bin:$PWD/target/tools:$PATH"
+export RUSTLE_BACKEND="$PWD/crates/backend/target/release/librustc_codegen_rustle.so"
+export RUSTLE_ENGINE=direct
 cargo +nightly-2026-11-13 rustle doctor
 cargo +nightly-2026-11-13 rustle run --manifest-path examples/workspace/Cargo.toml -p demo
-echo "$?"  # 42 is the example's intentional exit status
+echo "$?"  # The example deliberately exits with 42.
 ```
 
-CI uses the Linux x86-64 compiler from [Rattle Foundation Preview 4](https://github.com/rattle-foundation/rattle/releases/tag/v0.1.0-preview.4), an independent community fork. The [workflow](.github/workflows/test.yml) pins SHA-256 for the release archive and the extracted compiler. Set `RUSTLE_RATTLE` to the executable itself. Rustle passes only its generated scalar unit as a library crate to avoid implicit core trap dependencies. Checked arithmetic MIR remains unsupported. The original [Anthropic checkout](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56) is the source for the optional reference compiler below.
+The compiler plugin must match the selected rustc. The CLI checks compatibility before loading it. `RUSTLE_BACKEND` defaults to the debug dylib for development. Building the tools with `--release` optimizes Rustle itself. The target application uses the dev profile.
 
-The plugin checks the compiler version before loading. Its rustc-private ABI requires a matching compiler and development components. Set `RUSTLE_BACKEND` to override the debug dylib. Target builds are isolated under Cargo's target directory. Host build scripts and procedural macros use the regular compiler.
+For repeated edits, `cargo-rustle run` launches the selected Cargo directly, avoiding an extra Cargo process to dispatch the external command. The native launcher uses the pinned nightly unless RUSTUP_TOOLCHAIN is set. The Python fallback uses the ambient Cargo. Both forms run Cargo's dependency resolution and compilation. Target builds are isolated by compiler, backend, engine and configuration. Host build scripts and procedural macros use the regular compiler.
+
+### Incremental mode
+
+```sh
+export RUSTLE_ENGINE=direct RUSTLE_MODE=daemon RUSTLE_TRACE=1
+cargo-rustle run --manifest-path examples/workspace/Cargo.toml -p demo
+cargo-rustle daemon status
+cargo-rustle watch --manifest-path examples/workspace/Cargo.toml -p demo
+# Stop watch with Ctrl-C, then stop the daemon.
+cargo-rustle daemon stop
+```
+
+Watch coalesces inotify events and runs Cargo build. It falls back to polling if required. The daemon starts on demand, holds a compiler per output and keeps state until stopped. Stop it before changing Rustle or its compiler. Source and direct engines use separate endpoints. Override `RUSTLE_SOCKET` inside a private directory to isolate sessions. IPC uses a Unix socket or private FIFOs where sockets are unavailable.
+
+| Setting | Behavior |
+| --- | --- |
+| `RUSTLE_MODE=oneshot` | Default. Compile and atomically replace the ELF without a daemon. |
+| `RUSTLE_MODE=daemon` | Send the function manifest, transfer requested bodies and reuse compiler and link state. |
+| `RUSTLE_ENGINE=rattle` | Default. Generate a Rattle source unit and invoke the Preview 4 compiler. |
+| `RUSTLE_ENGINE=direct` | Encode scalar IR as RSU1 and construct Rattle MIR in the adapter, bypassing Rattle source parsing. |
+| `RUSTLE_ENGINE=baseline` or `verified` | One-shot reference pipelines through generated Rattle source, explicit MirFile and `verified compile --unproved`. |
+| `RUSTLE_SYNC=0` | Skip file fsync in development. Atomic rename still protects existing readers. The default is 1. Neither setting guarantees directory durability after power loss. |
+| `RUSTLE_MIR_OUT` | Dump the scalar IR when the target compiles. Cargo may skip an unchanged build. |
+| `RUSTLE_PYTHON=1` | Force the compatibility CLI for diagnostics. The plugin can still use native transport. |
+
+The release CLI handles common build, run and watch commands. Custom Cargo configurations, ambiguous workspace roots, reference engines and management commands can use the Python planner. Python also manages the resident workers and ELF snapshots. Rustc still starts and walks reachable MIR on every dirty build. There is no hot reload of a running process.
 
 ### Ohm
 
-Tested with [Ohm](https://github.com/astral-experiments/ohm-rust) 1.100.0-18 registered in rustup as `ohm`. The tested distribution lacks the development metadata needed to build the plugin for its own rustc. These commands exercise different paths.
+Tested with Ohm 1.100.0-18 registered in rustup as `ohm`. Its distribution lacks the development metadata for the native plugin. Both examples below exit 42. Ohm-specific defaults are disabled.
 
 ```sh
-# Ohm Cargo with the nightly rustc plugin, including target libraries
+# Ohm Cargo with the pinned nightly rustc and Rustle plugin
 RUSTLE_TOOLCHAIN=nightly-2026-11-13 cargo +ohm rustle run --manifest-path examples/workspace/Cargo.toml -p demo
 
-# Experimental native Ohm rustc, single target binary only
+# Ohm's rustc, currently limited to a single target binary
 RUSTLE_OHM_MIR=1 cargo +ohm rustle run --manifest-path examples/ohm/Cargo.toml
 ```
 
-Both examples exit 42. Ohm-specific defaults are disabled. The second command parses unstable textual MIR and may break when the compiler changes. It does not load the plugin.
+The second path receives unstable textual MIR over a pipe. Its parser can break with compiler changes. Direct mode replaces the Rattle frontend in either case.
 
-### Incremental builds
+## Implementation
 
-```sh
-export RUSTLE_MODE=daemon RUSTLE_TRACE=1
-cargo +nightly-2026-11-13 rustle build --manifest-path examples/workspace/Cargo.toml
-cargo +nightly-2026-11-13 rustle daemon status
-cargo +nightly-2026-11-13 rustle watch --manifest-path examples/workspace/Cargo.toml
-# After stopping watch with Ctrl-C
-cargo +nightly-2026-11-13 rustle daemon stop
-```
+- **Rust input.** Dev binaries require `#![no_std]`, `#![no_main]`, a panic handler, abort semantics and a crate-root `pub fn entry() -> u8`. The result becomes the exit status. Supported operations include direct calls, bool branches, comparisons, bit operations and wrapping byte addition and subtraction. Checked overflow MIR, unwinding, general layouts, an allocator, standard startup, foreign calls and test harnesses are unsupported.
+- **Dependencies.** Libraries use rustc metadata with encoded MIR. The final crate specializes reachable direct calls, including generics over supported types. Function IDs use stable instance hashes. Unrepresentable reachable instructions fail compilation.
+- **Direct compilation.** The Rust plugin passes separate function bodies to the transport in daemon mode. One-shot compilation pipes RSU1 to [the adapter](tools/mir-adapter.rt). The adapter constructs a Rattle Unit and can write a MirFile or invoke the backend. The daemon caches encoded function fragments and sends the assembled RSU1 graph to a persistent Quick worker. The worker uses `changes_since`, `Kept.patch` with renewal on failure, and `link_shared`. It returns a whole ELF or actual linker patches.
+- **Publication.** Rustle shares unchanged snapshot blocks, preserves loaded bytes and symbols, and uses reflinks or sparse private files. It may intern duplicate spare symbol names in an unloaded string table. A successful update is published by rename. Old processes and hard links keep their prior image.
+- **Observability.** Trace fields `sent`, `compiled` and `reused` count Rustle functions. `body_bytes` excludes framing. `mir_changes` and `kept_patch` report direct-worker changes and Quick reuse. A Quick renewal can still yield linker patches. `snapshot_bytes`, `copied_bytes`, `cloned_bytes` and `patch_bytes` measure different stages.
 
-The default is `oneshot`. Watch polls the workspace and invokes Cargo build on edits. The daemon starts on demand and retains a compiler per output until stopped. Stop it after changing Rustle or Rattle. Use `RUSTLE_SOCKET` in a private directory to isolate sessions. Local IPC uses a Unix socket or private FIFOs where sockets are unavailable.
+The direct adapter reserves 64 KiB of code, 16 KiB of data, 128 pointers and 128 symbols for edits. Larger changes can trigger a full relink. The next edit can patch the replacement. To restore the upstream reserves, rebuild with `RUSTLE_FULL_RESERVE=1 tools/bootstrap.sh`. The build modifies a temporary copy of the limits module.
 
-## Implementation and limits
+## Validation and profiling
 
-- **P0** The nightly plugin extracts reachable Rust MIR into a scalar control-flow graph. Rustle generates a Rattle source unit and uses the upstream frontend to construct MIR. There is no direct binary MirFile encoder. Supported operations include direct calls, branches, comparisons, bit operations and simple unchecked-overflow-mode byte addition and subtraction.
-- **P1** Cargo build and run target dev binaries with `#![no_std]`, `#![no_main]`, a panic handler, abort semantics and a crate-root `pub fn entry() -> u8`. See [the example](examples/ohm/src/main.rs). The return value becomes the exit status. No standard Rust startup, general ABI, unwind, heap, foreign calls, test harness or release profile.
-- **P2** Libraries carry rustc metadata with encoded MIR. The final crate specializes reachable direct calls using rustc instances. Function keys use stable instance hashes and body hashes track edits. Types are limited to u8 and bool. Unsupported reachable MIR fails the build.
-- **P3** Every build still walks reachable MIR. The driver sends a manifest followed by only requested bodies. Rustle reuses generated functions and rewrites the whole source unit for a persistent Rattle incremental compiler. Rattle handles machine-code dependencies including inlining. Trace fields `compiled`, `sent`, `reused` count Rustle functions. `body_bytes` excludes protocol overhead. No upstream machine-code regeneration count is available.
-- **P4** Rustle observes the worker's private ELF, computes byte changes for same-inode, same-size updates and publishes through atomic replacement. It falls back to full images on replacement or growth. A private clone or saved memory image protects existing readers and hard links. Patch size can be much smaller than bytes copied. Running processes keep the old program.
+See [benchmark results](BENCHMARKS.md) for measured latency, reuse and limitations.
 
-## Validation
+Build the debug plugin for tests and install cargo-nextest (CI uses 0.9.154). Keep the release CLI and bootstrapped tools from above.
 
 ```sh
-cargo +nightly-2026-11-13 clippy --manifest-path crates/backend/Cargo.toml --locked --all-targets -- -D warnings
-cargo +nightly-2026-11-13 nextest run --manifest-path crates/backend/Cargo.toml --locked
-python3 -m unittest discover -s tests -v
-python3 tools/bench.py
-python3 tools/bench.py --ohm
-```
-
-Build the debug plugin first and install cargo-nextest (CI uses 0.9.154). The Rust integration tests load the dylib in rustc and check reachable and unreachable MIR. Check for skips when tools are missing. Tests cover all 256 byte inputs against stock rustc, Cargo dependencies and host tools, worker failure, rollback and machine-code stability across a 100-function edit. Identical bytes do not establish that compilation work was skipped.
-
-The benchmark alternates a leaf edit in a two-function package and checks every exit status. It times Cargo through process exit after two warmups, with 30 samples per mode. The LLVM executable uses a minimal syscall entry while Rustle uses Rattle startup. This is a small end-to-end experiment. The daemon has not consistently beaten a single-shot build or stock LLVM here and remains opt-in. Phase medians cover Rustle lowering, the Rattle build including linking, and atomic publication. They exclude Cargo, rustc and startup costs.
-
-### Reference compilation
-
-With the upstream `verified` CLI, Rustle can also round-trip an explicit Rattle MirFile. Both reference modes are single-shot. The upstream frontend builds the Units, entry ID, limits and hints from the generated source. The compiler runs with `--unproved` even when its executable is named `verified`.
-
-```sh
+unset RUSTLE_ENGINE RUSTLE_MODE RUSTLE_TRACE RUSTLE_BACKEND
+export RUSTLE_RATTLE="$(command -v rattle)"
 export RUSTLE_VERIFIED="$(command -v verified)"
-RUSTLE_ENGINE=baseline cargo +nightly-2026-11-13 rustle doctor
-RUSTLE_ENGINE=verified cargo +nightly-2026-11-13 rustle run --manifest-path examples/workspace/Cargo.toml -p demo
-python3 -m unittest discover -s tests -p test_verified.py -v
+export RUSTLE_MIR_ADAPTER="$(command -v rustle-mir-adapter)"
+cargo +nightly-2026-11-13 build --locked --manifest-path crates/backend/Cargo.toml
+for crate in codegen transport backend cli; do
+  manifest="crates/$crate/Cargo.toml"
+  cargo +nightly-2026-11-13 fmt --manifest-path "$manifest" --check
+  cargo +nightly-2026-11-13 clippy --manifest-path "$manifest" --locked --all-targets -- -D warnings
+  cargo +nightly-2026-11-13 nextest run --manifest-path "$manifest" --locked
+done
+python3 -m unittest discover -s tests -v
+export RUSTLE_BACKEND="$PWD/crates/backend/target/release/librustc_codegen_rustle.so"
+python3 tools/bench.py --mir
+python3 tools/bench.py --mir --ohm
+python3 tools/bench.py --mir --functions 100
+python3 tools/bench.py --mir --standalone
 ```
 
-To build this CLI from a trusted upstream checkout containing the sibling directories `rattle`, `antt` and `x86-model`, set `UPSTREAM` to the parent of those directories. The helper runs upstream bootstrap scripts and regenerates files inside the checkout's build directory.
+Check for skips if any tools are missing. The benchmark interleaves modes and rotates their order, checks every exit code and reports median and p95 over 30 edits after two warmups. It includes Cargo through process exit. LLVM uses a minimal syscall entry and Rustle uses Rattle startup. Use `--raw` to include individual samples.
 
-```sh
-cargo +nightly-2026-11-13 build --manifest-path "$UPSTREAM/antt/Cargo.toml" --locked -p antt
-export PATH="$UPSTREAM/antt/target/debug:$PATH"
-mkdir -p target
-tools/build-verified.sh "$UPSTREAM/rattle" target/verified
-export RUSTLE_VERIFIED="$PWD/target/verified"
-```
+## Tool provenance
 
-The baseline uses `verified compile --unproved --baseline`, while the second mode uses the compiler's default dev configuration. The optional reference test checks a native Rattle example, a generated scalar program and rejection of a truncated MirFile.
+[Preview 4](https://github.com/rattle-foundation/rattle/releases/tag/v0.1.0-preview.4) is an independent community fork. Its Rattle and AnTT binaries build the adapter and reference CLI against [Anthropic's pinned source tree](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). The bootstrap script checks SHA-256 digests, caches downloads under `target/tools`, and works in a disposable source tree. The build and reference compilation use `--unproved`. Checksums pin bytes and do not establish trust.

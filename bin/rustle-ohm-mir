@@ -123,7 +123,10 @@ def run(compiler, *flags):
                 args.append(f)
         emit = f"--emit=mir={src}" + (f",dep-info={output}.d" if dep else "")
         subprocess.run([compiler, *args, "-Zmir-opt-level=1", emit], check=True, close_fds=False)
-        ir.write_text(json.dumps(convert(src.read_text())))
+        program = json.dumps(convert(src.read_text()))
+        ir.write_text(program)
+        if dump := os.environ.get("RUSTLE_MIR_OUT"):
+            Path(dump).write_text(program)
         subprocess.run([os.environ["RUSTLE_DRIVER"], ir, output], check=True)
         if "--json=diagnostic-rendered-ansi,artifacts,future-incompat" in flags or any(
                 f.startswith("--json=") and "artifacts" in f for f in flags):

@@ -330,13 +330,20 @@ class SocketTests(unittest.TestCase):
             self.assertEqual(server.exitcode, 0)
 
     def build(self, values):
-        return daemon.build(self.sock, "dev", values, self.output)
+        return daemon.build(self.sock, "dev", values, self.output, identity="test")
 
     def test_stale_identity(self):
         with daemon._channel(self.sock) as (reader, writer):
             daemon._send(writer, op="begin", identity="old")
             with self.assertRaisesRegex(RuntimeError, "stale daemon"):
                 daemon._receive(reader)
+        self.assertEqual(self.build({"entry": "1"})["generation"], 1)
+
+    def test_python_client_pins_identity_at_begin(self):
+        for expected in ("previous", None):
+            with self.assertRaisesRegex(RuntimeError, "stale daemon"):
+                daemon.build(self.sock, "dev", {"entry": "2"}, self.output, identity=expected)
+        self.assertFalse(self.output.exists())
         self.assertEqual(self.build({"entry": "1"})["generation"], 1)
 
     def test_socket_restart(self):

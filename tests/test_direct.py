@@ -141,6 +141,25 @@ class Incremental(unittest.TestCase):
         worker.proc.wait(timeout=5)
         self.assertEqual(self.check(serialized(example(41)))["link"], "full")
 
+    def test_compact_reserve_exhaustion_and_recovery(self):
+        from test_incremental import constant, fold
+        self.check(serialized(example()))
+        if self.path.stat().st_size >= 4 << 20:
+            self.skipTest("adapter has the upstream 4 MiB code reserve")
+
+        # More reachable functions than the compact linker's 128 spare symbols.
+        objects = {f"leaf{i}": constant(i) for i in range(140)}
+        objects["entry"] = fold(objects, seed=42)
+        replacement = self.check(objects)
+        self.assertEqual((replacement["link"], replacement["publish"]), ("full", "full"))
+        self.assertEqual(replacement["reason"], "Rattle replaced or resized the image")
+        self.assertEqual(subprocess.run([self.path], timeout=5).returncode, 42)
+
+        objects["leaf42"] = constant(43)
+        update = self.check(objects)
+        self.assertEqual((update["link"], update["publish"]), ("incremental", "patch"))
+        self.assertEqual(subprocess.run([self.path], timeout=5).returncode, 43)
+
     def test_one_leaf_of_one_hundred(self):
         from test_incremental import constant, fold
         objects = {f"leaf{i}": constant(i) for i in range(99)}

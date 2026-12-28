@@ -87,7 +87,7 @@ def main(args):
     if os.getenv("RUSTLE_MODE", "oneshot") == "daemon":
         if start().get("identity") != identity:
             raise RuntimeError("stale daemon, run cargo rustle daemon stop")
-        stats = daemon.build(socket, *params, entry=data["entry"])
+        stats = daemon.build(socket, *params, entry=data["entry"], identity=identity)
     else:
         compile_fn = lower
         if engine == "direct":

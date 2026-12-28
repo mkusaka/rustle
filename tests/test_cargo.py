@@ -103,6 +103,25 @@ class CargoIntegration(unittest.TestCase):
     def test_doctor(self):
         self.assertIn("ELF execution: ok (42)", self.cargo("doctor").stdout)
 
+    def check_python_dump(self, toolchain, count):
+        self.env["RUSTLE_PYTHON"] = "1"
+        for name in ("first.json", "second.json"):
+            self.env["RUSTLE_MIR_OUT"] = name
+            self.cargo("run", "--offline", toolchain=toolchain, expected=42)
+            graph = json.loads((self.root / name).read_text())
+            self.assertIn(graph["entry"], graph["functions"])
+            self.assertEqual(len(graph["functions"]), count)
+
+    def test_python_dump_workspace(self):
+        self.fixture("workspace")
+        self.check_python_dump(NIGHTLY, 3)
+
+    @unittest.skipUnless(OHM, "Ohm required")
+    def test_python_dump_ohm(self):
+        self.fixture("ohm")
+        self.env["RUSTLE_OHM_MIR"] = "1"
+        self.check_python_dump("ohm", 2)
+
     def test_workspace(self):
         self.fixture("workspace")
         self.cargo("run", "--locked", "--", "--release", expected=42)

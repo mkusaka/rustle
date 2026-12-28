@@ -487,7 +487,7 @@ def _process(cache, reader, writer, identity=None):
                 count = len(cache.targets)
             _send(writer, targets=count, pid=os.getpid(), identity=identity)
         elif op == "begin":
-            if "identity" in msg and msg["identity"] != identity:
+            if msg.get("identity") != identity:
                 raise RuntimeError("stale daemon, run cargo rustle daemon stop")
 
             def request(names):
@@ -668,19 +668,20 @@ def _channel(socket_path):
         yield reader, writer
 
 
-def build_stream(reader, writer, session, functions, output, *, dependencies=None, entry="entry"):
+def build_stream(reader, writer, session, functions, output, *, dependencies=None, entry="entry",
+                 identity=None):
     """Send a complete manifest followed by only the bodies requested by the server."""
-    _send(writer, op="begin", session=session, hashes=_manifest(functions),
+    _send(writer, op="begin", session=session, identity=identity, hashes=_manifest(functions),
           output=os.path.abspath(output), deps=dependencies or {}, entry=entry)
     names = _receive(reader)["need"]
     _send(writer, op="finish", bodies={k: functions[k] for k in names})
     return _receive(reader)["result"]
 
 
-def build(socket_path, session, functions, output, *, dependencies=None, entry="entry"):
+def build(socket_path, session, functions, output, *, dependencies=None, entry="entry", identity=None):
     with _channel(socket_path) as (reader, writer):
         return build_stream(reader, writer, session, functions, output,
-                            dependencies=dependencies, entry=entry)
+                            dependencies=dependencies, entry=entry, identity=identity)
 
 
 def control(socket_path, op):

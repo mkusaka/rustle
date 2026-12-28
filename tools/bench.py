@@ -74,6 +74,8 @@ def measure(root, options, mode):
         if ohm:
             env["RUSTLE_OHM_MIR"] = "1"
     cmd += ["run", "--quiet", "--offline", "--target", "x86_64-unknown-linux-gnu"]
+    if mode == "llvm" and options.ohm_no_defaults:
+        cmd.append("-Zohm-defaults=no")
     (root / "src").mkdir()
     (root / "Cargo.toml").write_text('[package]\nname="editbench"\nversion="0.0.0"\nedition="2021"\n')
     timings, traces = [], []
@@ -110,6 +112,7 @@ def measure(root, options, mode):
         phases = {k.removesuffix("_ns"): v for k, v in phases.items()}
         print(json.dumps(dict(mode=mode, functions=options.functions, standalone=bool(options.standalone and mode != "llvm"),
                               sync=env.get("RUSTLE_SYNC","1") != "0" if mode != "llvm" else None,
+                              ohm_defaults=bool(ohm and mode == "llvm" and not options.ohm_no_defaults),
                               cold_ms=round(cold, 2), median_phase_ms=phases, frontend="ohm" if ohm else "nightly", samples=count,
                               median_ms=round(statistics.median(timings), 2),
                               p95_ms=round(sorted(timings)[math.ceil(.95 * count)-1], 2),
@@ -127,12 +130,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("-n", type=int, default=30)
     parser.add_argument("--ohm", action="store_true")
+    parser.add_argument("--ohm-no-defaults", action="store_true",
+                        help="use Ohm with -Zohm-defaults=no on both sides")
     parser.add_argument("--functions", type=int, default=2)
     parser.add_argument("--standalone", action="store_true",
                         help="invoke cargo-rustle directly, still running Cargo")
     parser.add_argument("--mir", action="store_true", help="include direct MIR adapter")
     parser.add_argument("--raw", action="store_true", help="include each elapsed time")
     options = parser.parse_args()
+    if options.ohm_no_defaults:
+        options.ohm = True
     if options.n <= 0 or options.functions < 2:
         parser.error("expected a positive sample count and at least two functions")
     # Interleave samples and rotate the leading mode to distribute machine load.
