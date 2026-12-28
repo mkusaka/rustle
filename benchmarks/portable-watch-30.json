@@ -1,0 +1,446 @@
+{
+  "commit": "9b10b71aed4a11be28c93e869c6cbee3e3d37350b2013172aacdba6777d0e83c",
+  "run": 52403746020,
+  "job": 162098478139,
+  "command": [
+    {
+      "package": "std-32",
+      "mode": "llvm",
+      "samples": 10,
+      "median_ms": 64.59,
+      "p95_ms": 66.9,
+      "quick_per_edit": 0
+    },
+    {
+      "package": "std-32",
+      "mode": "cranelift",
+      "samples": 10,
+      "median_ms": 147.32,
+      "p95_ms": 150.47,
+      "quick_per_edit": 32
+    },
+    {
+      "package": "std-32",
+      "mode": "cranelift-daemon",
+      "samples": 10,
+      "median_ms": 73.93,
+      "p95_ms": 78.88,
+      "quick_per_edit": 32,
+      "hit": 10,
+      "changed": 10,
+      "sent": 10,
+      "reused": 310
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "llvm",
+      "samples": 10,
+      "median_ms": 108.53,
+      "p95_ms": 109.61,
+      "quick_per_edit": 0
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "cranelift",
+      "samples": 10,
+      "median_ms": 263.19,
+      "p95_ms": 275.25,
+      "quick_per_edit": 2
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "cranelift-daemon",
+      "samples": 10,
+      "median_ms": 124.77,
+      "p95_ms": 132.27,
+      "quick_per_edit": 2,
+      "hit": 10,
+      "changed": 10,
+      "sent": 1,
+      "reused": 19
+    }
+  ],
+  "resident": [
+    {
+      "package": "std-32",
+      "mode": "llvm",
+      "samples": 30,
+      "median_ms": 64.59,
+      "p95_ms": 66.21
+    },
+    {
+      "package": "std-32",
+      "mode": "resident-watch",
+      "samples": 30,
+      "median_ms": 52.46,
+      "p95_ms": 53.78,
+      "sync": true,
+      "delta_links": 30
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "llvm",
+      "samples": 30,
+      "median_ms": 108.54,
+      "p95_ms": 110.48
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "resident-watch",
+      "samples": 30,
+      "median_ms": 103.62,
+      "p95_ms": 105.55,
+      "sync": true,
+      "delta_links": 30
+    }
+  ],
+  "instrumented": [
+    {
+      "package": "std-32",
+      "mode": "llvm",
+      "samples": 10,
+      "median_ms": 64.23,
+      "p95_ms": 66.01
+    },
+    {
+      "package": "std-32",
+      "mode": "resident-watch",
+      "samples": 10,
+      "median_ms": 52.62,
+      "p95_ms": 54.12,
+      "sync": true,
+      "phases": {
+        "backend_codegen": {
+          "samples": 10,
+          "median_ms": 1.61
+        },
+        "backend_join": {
+          "samples": 10,
+          "median_ms": 0.119
+        },
+        "backend_link": {
+          "samples": 10,
+          "median_ms": 7.043
+        },
+        "leaf_scan": {
+          "samples": 10,
+          "median_ms": 0.222
+        },
+        "link_exchange": {
+          "samples": 10,
+          "median_ms": 4.252
+        },
+        "link_setup": {
+          "samples": 10,
+          "median_ms": 0.312
+        },
+        "quick_assemble": {
+          "samples": 10,
+          "median_ms": 0.039
+        },
+        "quick_compile": {
+          "samples": 10,
+          "median_ms": 1.414
+        },
+        "quick_format": {
+          "samples": 10,
+          "median_ms": 0.282
+        },
+        "repartition": {
+          "samples": 10,
+          "median_ms": 0.031
+        },
+        "stock_partition": {
+          "samples": 10,
+          "median_ms": 2.274
+        }
+      },
+      "median_bytes_per_hit": {
+        "patch_bytes": 12,
+        "copied_bytes": 2558904,
+        "cloned_bytes": 0
+      },
+      "delta_links": 10
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "llvm",
+      "samples": 10,
+      "median_ms": 108.47,
+      "p95_ms": 110.91
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "resident-watch",
+      "samples": 10,
+      "median_ms": 103.01,
+      "p95_ms": 105.22,
+      "sync": true,
+      "phases": {
+        "backend_codegen": {
+          "samples": 10,
+          "median_ms": 7.33
+        },
+        "backend_join": {
+          "samples": 10,
+          "median_ms": 1.04
+        },
+        "backend_link": {
+          "samples": 10,
+          "median_ms": 10.716
+        },
+        "leaf_scan": {
+          "samples": 10,
+          "median_ms": 0.166
+        },
+        "link_exchange": {
+          "samples": 10,
+          "median_ms": 6.98
+        },
+        "link_setup": {
+          "samples": 10,
+          "median_ms": 0.442
+        },
+        "quick_assemble": {
+          "samples": 10,
+          "median_ms": 0.039
+        },
+        "quick_compile": {
+          "samples": 10,
+          "median_ms": 0.922
+        },
+        "quick_format": {
+          "samples": 10,
+          "median_ms": 0.086
+        },
+        "repartition": {
+          "samples": 10,
+          "median_ms": 0.332
+        },
+        "stock_partition": {
+          "samples": 10,
+          "median_ms": 19.152
+        }
+      },
+      "median_bytes_per_hit": {
+        "patch_bytes": 179,
+        "copied_bytes": 5030968,
+        "cloned_bytes": 0
+      },
+      "delta_links": 10
+    }
+  ],
+  "no_sync": [
+    {
+      "package": "std-32",
+      "mode": "llvm",
+      "samples": 10,
+      "median_ms": 64.25,
+      "p95_ms": 66.21
+    },
+    {
+      "package": "std-32",
+      "mode": "resident-watch",
+      "samples": 10,
+      "median_ms": 50.83,
+      "p95_ms": 51.73,
+      "sync": false,
+      "delta_links": 10
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "llvm",
+      "samples": 10,
+      "median_ms": 109.43,
+      "p95_ms": 110.48
+    },
+    {
+      "package": "shlex-2.0.1",
+      "mode": "resident-watch",
+      "samples": 10,
+      "median_ms": 101.9,
+      "p95_ms": 104.91,
+      "sync": false,
+      "delta_links": 10
+    }
+  ],
+  "checks": [
+    {
+      "llvm_loaded": false,
+      "quick": 10,
+      "cranelift_items": 576,
+      "package": "memchr-2.8.4",
+      "no_std": true,
+      "avx2": true
+    },
+    {
+      "llvm_loaded": false,
+      "quick": 0,
+      "cranelift_items": 28,
+      "package": "vectorcall-interop",
+      "matched_llvm": true
+    },
+    {
+      "llvm_loaded": false,
+      "quick": 4,
+      "cranelift_items": 314,
+      "paired_sysroot": false,
+      "package": "hosted",
+      "passed": 4,
+      "matched_llvm": 4
+    },
+    {
+      "llvm_loaded": false,
+      "quick": 2,
+      "cranelift_items": 328,
+      "paired_sysroot": false,
+      "package": "features",
+      "passed": 9,
+      "unwind": true,
+      "matched_llvm": 9
+    },
+    {
+      "llvm_loaded": false,
+      "quick": 4,
+      "cranelift_items": 578,
+      "paired_sysroot": false,
+      "package": "shlex-2.0.1",
+      "passed": 8,
+      "matched_llvm": 8
+    },
+    {
+      "llvm_loaded": false,
+      "quick": 5,
+      "cranelift_items": 83,
+      "paired_sysroot": false,
+      "package": "cfg-if-1.0.5",
+      "passed": 4,
+      "matched_llvm": 4
+    },
+    {
+      "llvm_loaded": false,
+      "quick": 1,
+      "cranelift_items": 1046,
+      "targets": [
+        "lib",
+        "no_std",
+        "tests"
+      ],
+      "paired_sysroot": false,
+      "package": "autocfg-1.5.0",
+      "passed": 21,
+      "matched_llvm": 21
+    },
+    {
+      "llvm_loaded": false,
+      "quick": 4,
+      "cranelift_items": 1216,
+      "paired_sysroot": false,
+      "package": "rustc-demangle-0.1.28",
+      "passed": 62,
+      "matched_llvm": 62
+    },
+    {
+      "llvm_loaded": false,
+      "quick": 28,
+      "cranelift_items": 6016,
+      "paired_sysroot": false,
+      "package": "rustfilt-0.2.2",
+      "passed": 7,
+      "matched_llvm": 7,
+      "release_run": true
+    },
+    {
+      "llvm_loaded": false,
+      "quick": 2,
+      "cranelift_items": 2988,
+      "paired_sysroot": false,
+      "package": "clru-0.6.3",
+      "passed": 51,
+      "matched_llvm": 51
+    },
+    {
+      "llvm_loaded": false,
+      "quick": 17,
+      "cranelift_items": 6278,
+      "targets": [
+        "lib"
+      ],
+      "paired_sysroot": false,
+      "package": "aho-corasick-1.1.4",
+      "passed": 163,
+      "matched_llvm": 163
+    },
+    {
+      "llvm_loaded": false,
+      "quick": 0,
+      "cranelift_items": 7519,
+      "targets": [
+        "lib"
+      ],
+      "paired_sysroot": false,
+      "package": "memchr-2.8.4",
+      "passed": 142,
+      "matched_llvm": 142
+    }
+  ],
+  "packed_pair": {
+    "package": "memchr-2.8.4",
+    "llvm_loaded": false,
+    "quick": 0,
+    "cranelift_items": 335,
+    "samples": {
+      "llvm": [
+        {
+          "cpu_ms": 58.604,
+          "wall_ms": 58.778
+        },
+        {
+          "cpu_ms": 59.152,
+          "wall_ms": 59.436
+        },
+        {
+          "cpu_ms": 59.058,
+          "wall_ms": 59.235
+        },
+        {
+          "cpu_ms": 59.676,
+          "wall_ms": 59.926
+        }
+      ],
+      "rustle": [
+        {
+          "cpu_ms": 569.453,
+          "wall_ms": 569.749
+        },
+        {
+          "cpu_ms": 564.766,
+          "wall_ms": 565.072
+        },
+        {
+          "cpu_ms": 570.601,
+          "wall_ms": 570.857
+        },
+        {
+          "cpu_ms": 565.472,
+          "wall_ms": 565.781
+        }
+      ]
+    },
+    "median": {
+      "llvm": {
+        "cpu_ms": 59.105,
+        "wall_ms": 59.335
+      },
+      "rustle": {
+        "cpu_ms": 567.462,
+        "wall_ms": 567.765
+      }
+    },
+    "cases": 600000,
+    "bytes": 26951085,
+    "checked": 600000,
+    "position_sum": 11990125,
+    "avx2": true
+  }
+}

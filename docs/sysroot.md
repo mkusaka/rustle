@@ -157,3 +157,15 @@ It includes anonymous socket pairs and runs selected benchmarks once in
 test mode. Run this on an isolated GNU/Linux development machine with
 GNU coreutils. The suite starts subprocesses and exercises process-group,
 filesystem and signal behavior.
+
+### Rebuilding the host tools together
+
+[The combined CI run](https://github.com/mkusaka/rustle/actions/runs/52399358571/job/162083586361)
+rebuilt the compiler, rustdoc, static and shared host standard libraries
+and Cargo with Cranelift after the initial nightly bootstrap.
+The [recorded checks](../benchmarks/reseed-all.json) matched the LLVM
+control on 5,028 integration tests and 386 offline std unit and benchmark
+cases. Four more entries were ignored and the offline selection excluded
+89 entries. The two fixtures and five external packages matched on 115
+tests. No LLVM load was observed in the audited Rustle builds. This
+observation excludes the initial bootstrap and the LLVM control builds.

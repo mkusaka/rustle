@@ -1,5 +1,39 @@
 # Edit to exit latency
 
+## Thirty edits with the optimized portable host
+
+[CI run with the packed integer SIMD changes](https://github.com/mkusaka/rustle/actions/runs/52403746020/job/162098478139).
+The timed interval starts at the source write and ends after execution.
+Both sides used incremental dev builds with debug information disabled.
+Rustle used the preloaded watcher, the Quick daemon and file fsync. The
+LLVM control used a new Cargo command per edit. Each workload had a warmup
+followed by 30 alternating comparisons. The tests verify program output.
+
+| Edit | LLVM median / p95 (ms) | Rustle resident median / p95 (ms) | Median reduction |
+|---|---:|---:|---:|
+| std-32 | 64.59 / 66.21 | 52.46 / 53.78 | 18.8% |
+| shlex 2.0.1 | 108.54 / 110.48 | 103.62 / 105.55 | 4.5% |
+
+All 60 edits used differential linking. The std-32 demo changes one
+integer constant. The shlex test alternates two versions of a byte
+predicate. Both preserve object layout. In a separate ten-edit comparison,
+starting a new Rustle command with the daemon already running took 73.93
+and 124.77 ms at the median, slower than the corresponding LLVM commands
+at 64.59 and 108.53 ms. The [measurements](benchmarks/portable-watch-30.json)
+include an instrumented repeat and an optional run without file fsync.
+The instrumented shlex run copied 5,030,968 bytes per 179-byte patch
+at the median on a filesystem without reflinks.
+
+### Generated program execution
+
+The same runner executed 600,000 cases from the memchr 2.8.4 packed-pair
+test generator. All output checks passed. With build time excluded,
+median wall time over four runs was 567.765 ms for Cranelift and
+59.335 ms for LLVM. The timed work includes input generation and search.
+The Rustle compilation used 335 Cranelift items and zero Quick functions.
+These runtime results limit what the edit timings tell us about overall
+performance. Run `python3 tools/bench-packedpair.py --fetch` to repeat.
+
 ## Batched ELF writes
 
 [Optimized CI run](https://github.com/mkusaka/rustle/actions/runs/52396527611/job/162074003475)
