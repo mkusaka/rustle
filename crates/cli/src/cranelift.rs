@@ -268,7 +268,10 @@ pub fn check_flags<'a>(flags: &'a [String], abort: bool, version: &str) -> Resul
             && key == "instrument-mcount"
             && matches!(setting, "fentry" | "fentry-record" | "fentry-nop-record")
         {
-            return Err("Cranelift does not support fentry instrumentation. Use -Zinstrument-mcount=yes for ordinary mcount.".into());
+            if setting == "fentry" && has("(rustle-fentry-v1)") {
+                continue;
+            }
+            return Err("Cranelift does not support this fentry mode. Use -Zinstrument-mcount=yes for ordinary mcount.".into());
         }
         let unsupported = match key {
             "lto"

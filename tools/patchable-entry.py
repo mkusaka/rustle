@@ -58,6 +58,9 @@ anchor = "                if let Some(body) = crate::abi::wide_body(tcx, instanc
 replace(driver, anchor, """                let mut entry_pad = crate::unwind_module::EntryPad::new(
                     &tcx.sess.opts.unstable_opts.patchable_function_entry,
                     attrs.patchable_function_entry,
+                    matches!(tcx.sess.opts.unstable_opts.instrument_mcount,
+                             rustc_session::config::InstrumentMcount::Fentry(_))
+                        && !matches!(attrs.instrument_fn, Some(rustc_attr_ir::InstrumentFnAttr::Off)),
                 );
                 if entry_pad.is_some() && !crate::rustle_can_pad(tcx.sess) {
                     tcx.dcx().fatal("patchable entries require x86-64 GNU/Linux code generation");

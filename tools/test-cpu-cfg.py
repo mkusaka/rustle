@@ -69,14 +69,47 @@ def check(compiler, backend):
             raise SystemExit(f"Unexpected cfg for {cpu} {extra}: missing {sorted(expected - actual)}, "
                              f"extra {sorted(actual - expected)}")
     presets = Path(__file__).with_name("cpu-presets.txt").read_text().splitlines()
+    aliases_clif = {"baseline", "icelake", "sse3", "ssse3", "sse41", "sse42"}
+    cpus = {"native"} | aliases_clif
+    available = {"apxf", "rtm", "crt-static"}
     for line in presets:
         aliases, features = line.split(": ")
+        cpus.update(aliases.split())
+        available.update(features.split())
         for cpu in aliases.split():
             if cpu in {"haswell", "znver3", "znver5", "sapphirerapids", "skylake_avx512"}:
                 expected = set(features.split())
                 if cfg(cpu) != expected:
                     raise SystemExit(f"Unexpected target features for {cpu}")
 
+    for query, expected in (("target-cpus", cpus), ("target-features", available)):
+        output = subprocess.check_output([*cmd, "--print", query], text=True, env=env, timeout=60)
+        names = [line.split()[0] for line in output.splitlines() if line.startswith("    ")]
+        if set(names) != expected or len(names) != len(expected):
+            raise SystemExit(f"Unexpected --print={query} output: missing {sorted(expected - set(names))}, "
+                             f"extra {sorted(set(names) - expected)} or duplicate entries")
+        if query == "target-features":
+            for name, description in (("avx2", "Rust cfg and Cranelift ISA setting"),
+                                      ("aes", "Rust cfg without a separate Cranelift ISA setting")):
+                if not re.search(rf"^    {name} +- {re.escape(description)}", output, re.M):
+                    raise SystemExit(f"Missing ISA distinction for {name}")
+
+    for alias in sorted(aliases_clif):
+        if not BASE <= cfg(alias):
+            raise SystemExit(f"Missing baseline features for {alias}")
+    if not {"crt-static", "rtm", "apxf"} <= cfg("native", "-Ctarget-feature=+rtm,+crt-static,+apxf"):
+        raise SystemExit("Lost native or Rust-only target features")
+    for option, hint in (
+        ("-Ctarget-cpu=rustle-unknown", "--print=target-cpus"),
+        ("-Ctarget-cpu=has_avx2", "--print=target-cpus"),
+        ("-Ctarget-feature=+unknown-rustle", "--print=target-features"),
+        ("-Ctarget-feature=-unknown-rustle", "--print=target-features"),
+        ("-Ctarget-feature=+retpoline-indirect-calls", "--print=target-features"),
+    ):
+        result = subprocess.run([*cmd, option, "--print=cfg"], text=True, env=env,
+                                capture_output=True, timeout=60)
+        if result.returncode != 1 or option not in result.stderr or hint not in result.stderr:
+            raise SystemExit(f"Missing diagnostic for {option}: {result.stderr}")
     with tempfile.TemporaryDirectory() as folder:
         binary = Path(folder) / "detect"
         subprocess.run([*cmd, "--edition=2024", "-Ctarget-cpu=x86-64", "-Clinker=gcc",

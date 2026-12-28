@@ -41,13 +41,19 @@ def check(host, env):
                 raise SystemExit(f"Quick section test failed at {Path(cmd[0]).name}")
             return result
 
-        for step, expected in (("plain", 1), ("annotated", 0), ("restored", 1), ("global", 0)):
+        for step, expected in (("plain", 1), ("shifted", 1), ("annotated", 0), ("restored", 1),
+                               ("release", 1), ("global", 0)):
             annotation = ANNOTATED if step == "annotated" else ""
-            (root / "quick.rs").write_text(SOURCE.replace("fn regular", annotation + "fn regular"))
+            source = SOURCE.replace("fn regular", annotation + "fn regular")
+            if step == "shifted":
+                source = "\n" * 75 + source
+            (root / "quick.rs").write_text(source)
             flags = ["-Zpatchable-function-entry=8,3,global_records"] if step == "global" else []
+            flags += ["-Cdebuginfo=2", f"--remap-path-prefix={root}=mapped"]
+            level = 3 if step == "release" else 1
             result = run(host / "bin/rustc", "--edition=2024", "quick.rs", "--sysroot",
                          env["RUSTLE_SYSROOT"], "-Zcodegen-backend=" + env["RUSTLE_BACKEND"],
-                         "-Ccodegen-units=1", "-Cincremental=inc", "-Copt-level=1",
+                         "-Ccodegen-units=1", "-Cincremental=inc", f"-Copt-level={level}",
                          "-Cembed-bitcode=no", "-Clinker=gcc", "-Clinker-features=-lld",
                          "-Clink-arg=-fuse-ld=bfd", *flags)
             trace, = [json.loads(line[8:]) for line in result.stderr.splitlines()
@@ -71,6 +77,11 @@ def check(host, env):
                 return [int.from_bytes(raw[i:i+8], "little") for i in range(0, len(raw), 8)]
 
             regular = symbol("regular", "hot_swap" if annotation else ".text")
+            if expected:
+                line = source[:source.index("fn regular")].count("\n") + 1
+                actual = run("addr2line", "-e", "quick", hex(regular)).stdout.strip()
+                if actual != f"mapped/quick.rs:{line}":
+                    raise SystemExit(f"Incorrect Quick debug location after {step}")
             custom = symbol("custom", "hot_scalar")
             padded = symbol("padded", ".text")
             if records("scalar_records") != [padded - 2]:

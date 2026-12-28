@@ -65,6 +65,7 @@ for `catch_unwind` and cleanup during panic.
 | --- | --- |
 | One-shot builds, run, libtest, doctests | Supported |
 | Inline assembly and SIMD | The [CLI tests](../tests/test_cranelift_cli.py) exercise x86 register assembly, portable SIMD, SSE2 and AVX2 when detected. Other intrinsics may be missing. |
+| GNU mcount, stack protection, stack sizes, patchable entries | Supported on [matching staged compilers](../README.md#validation-and-profiling). The CLI checks each capability before codegen. |
 | Explicit thin or fat LTO, linker plugin LTO | Rejected |
 | LLVM coverage, profile generation or use, XRay, sanitizers | Rejected to avoid silently omitting instrumentation |
 | Other compiler backends, custom linker selection or direct `--sysroot` flags | Rejected. Use `RUSTLE_SYSROOT` for a matching Rustle sysroot. |

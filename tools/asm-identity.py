@@ -60,4 +60,92 @@ fn rustle_sym(tcx: TyCtxt<'_>, symbol: &str, span: Span) -> String {
     }
 }
 """
+
+# Resolve virtual tables to the same memory allocation used for MIR
+# constants, including method relocations and erased trait arguments.
+with source.with_name("constant.rs").open("a") as out:
+    out.write("""
+pub(crate) fn asm_alloc_id(tcx: TyCtxt<'_>, id: AllocId) -> AllocId {
+    if let GlobalAlloc::VTable(ty, dyn_ty) = tcx.global_alloc(id) {
+        tcx.vtable_allocation((ty, dyn_ty.principal().map(|principal|
+            tcx.instantiate_bound_regions_with_erased(principal))))
+    } else {
+        id
+    }
+}
+""")
+anchor = "let alloc_id = prov.alloc_id();"
+if text.count(anchor) != 1:
+    raise SystemExit("Unexpected Cranelift inline assembly allocation")
+text = text.replace(anchor, "let alloc_id = crate::constant::asm_alloc_id(fx.tcx, prov.alloc_id());")
+
+# A const pointer may carry a relocation addend. Only quote the symbol.
+anchor = "                        if offset != Size::ZERO {"
+if text.count(anchor) != 1:
+    raise SystemExit("Unexpected Cranelift const pointer lowering")
+source.write_text(text.replace(anchor, """                        symbol = rustle_sym(fx.tcx, &symbol, span);
+""" + anchor))
+
+# Global and naked templates can point into promoted byte strings and
+# compound constants. Emit them through the same pool as ordinary MIR.
+src = source.parent
+driver = src / "driver/aot.rs"
+anchor = "GlobalAsmContext { tcx, global_asm: &mut module.global_asm }"
+text = driver.read_text()
+if text.count(anchor) != 2:
+    raise SystemExit("Unexpected Cranelift global assembly contexts")
+driver.write_text(text.replace(anchor, """GlobalAsmContext {
+                        tcx, global_asm: &mut module.global_asm,
+                        module: &mut module.module, pool: &mut constant_pool,
+                    }"""))
+source = src / "global_asm.rs"
+text = source.read_text()
+
+
+def replace(anchor, new):
+    global text
+    if text.count(anchor) != 1:
+        raise SystemExit("Unexpected Cranelift global assembly pointer lowering")
+    text = text.replace(anchor, new)
+
+
+anchor = "    pub global_asm: &'a mut String,"
+replace(anchor, anchor + """
+    pub module: &'a mut dyn Module,
+    pub pool: &'a mut crate::constant::Pool,""")
+replace("codegen_global_asm_inner(self.tcx, self.global_asm, template, operands, options);",
+        """codegen_global_asm_inner(self.tcx, self.global_asm, self.module, self.pool,
+                                 template, operands, options);""")
+anchor = "    global_asm: &mut String,"
+replace(anchor, anchor + """
+    module: &mut dyn Module,
+    pool: &mut crate::constant::Pool,""")
+replace("let global_alloc = tcx.global_alloc(prov.alloc_id());", """let id = crate::constant::asm_alloc_id(tcx, prov.alloc_id());
+                                let global_alloc = tcx.global_alloc(id);""")
+start = text.index("                                let symbol = match global_alloc {")
+end = text.index("                                global_asm.push_str(&escape_symbol_name", start)
+replace(text[start:end], """                                let symbol = match global_alloc {
+                                    GlobalAlloc::Function { instance } =>
+                                        tcx.symbol_name(instance).name.to_owned(),
+                                    GlobalAlloc::Static(def_id) =>
+                                        tcx.symbol_name(Instance::mono(tcx, def_id)).name.to_owned(),
+                                    GlobalAlloc::Memory(alloc) => {
+                                        let mut cx = crate::constant::ConstantCx::from_pool(
+                                            std::mem::take(pool)
+                                        );
+                                        let id = crate::constant::data_id_for_alloc_id(
+                                            tcx, &mut cx, module, id, alloc.inner().mutability,
+                                        );
+                                        *pool = cx.finalize(tcx, module);
+                                        module.declarations().get_data_decl(id).linkage_name(id).into_owned()
+                                    }
+                                    GlobalAlloc::VTable(..) | GlobalAlloc::TypeId { .. } =>
+                                        tcx.dcx().span_fatal(span, "unsupported global assembly pointer"),
+                                };
+                                let symbol_name = if tcx.sess.target.is_like_darwin {
+                                    format!("_{symbol}")
+                                } else {
+                                    symbol
+                                };
+""")
 source.write_text(text)

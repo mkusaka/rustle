@@ -58,6 +58,7 @@ unsafe extern "C" {
 
 fn main() {
     tail();
+    assert_eq!(unsafe { c_check_aggregate() }, 45 + 1 + 3 * 9 + 4);
     let a = unsafe { std::mem::transmute::<[u64; N], V>([11; N]) };
     let b = unsafe { std::mem::transmute::<[u64; N], V>([21; N]) };
     let result = unsafe {
@@ -160,4 +161,44 @@ fn tail() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[repr(C)]
+pub union Overlay {
+    bits: V,
+    first: f64,
+}
+#[repr(C)]
+pub struct Pair(V, V);
+
+unsafe extern "C" {
+    fn c_check_aggregate() -> u64;
+    fn c_aggregate(
+        a: Overlay,
+        b: Overlay,
+        c: Overlay,
+        d: Overlay,
+        e: Overlay,
+        f: Overlay,
+        g: Overlay,
+        h: Overlay,
+        i: Overlay,
+        pair: Pair,
+    ) -> Overlay;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_aggregate(
+    a: Overlay,
+    b: Overlay,
+    c: Overlay,
+    d: Overlay,
+    e: Overlay,
+    f: Overlay,
+    g: Overlay,
+    h: Overlay,
+    i: Overlay,
+    pair: Pair,
+) -> Overlay {
+    unsafe { c_aggregate(i, h, g, f, e, d, c, b, a, Pair(pair.1, pair.0)) }
 }

@@ -184,9 +184,38 @@ fn partition(tcx: TyCtxt<'_>, (): ()) -> MonoItemPartitions<'_> {
                 if !selected.insert(item) {
                     s.dcx().fatal("Rustle: duplicate Quick symbol");
                 }
-                object
+                let section = object
                     .add(f.name, f.hidden, code)
                     .unwrap_or_else(|e| s.dcx().fatal(format!("Rustle: {e}")));
+                if s.opts.debuginfo != rustc_session::config::DebugInfo::None
+                    && let rustc_middle::mono::MonoItem::Fn(instance) = item
+                {
+                    use rustc_span::{FileName, RemapPathScopeComponents as Scope};
+                    let span = tcx.def_span(instance.def_id()).source_callsite();
+                    if !span.is_dummy() {
+                        let map = s.source_map();
+                        let loc = map.lookup_char_pos(span.lo());
+                        let dir = map
+                            .working_dir()
+                            .path(Scope::DEBUGINFO)
+                            .as_os_str()
+                            .as_encoded_bytes();
+                        let file = match &loc.file.name {
+                            FileName::Real(name) => name
+                                .path(Scope::DEBUGINFO)
+                                .as_os_str()
+                                .as_encoded_bytes()
+                                .to_vec(),
+                            other => other
+                                .prefer_remapped_unconditionally()
+                                .to_string()
+                                .into_bytes(),
+                        };
+                        object
+                            .source(section, dir, &file, loc.line)
+                            .unwrap_or_else(|e| s.dcx().fatal(format!("Rustle: {e}")));
+                    }
+                }
             }
             plan.count = selected.len();
             plan.remaining -= plan.count;

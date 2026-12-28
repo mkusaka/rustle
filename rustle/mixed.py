@@ -32,7 +32,24 @@ def symbols(data, relocatable):
     sections = [unpack("IIQQQQIIQQ", start + stride*i) for i in range(count)]
     table, = [s for s in sections if s[1] == 2]
     if relocatable:
-        check(not any(s[1] in (4, 9) for s in sections))
+        # Quick may reference text from DWARF. The linker writes only to
+        # debug data, which is compared byte for byte along with its RELAs.
+        for rel in sections:
+            if rel[1] not in (4, 9):
+                continue
+            check(rel[1] == 4 and rel[2] in (0, 64) and sections[rel[6]] == table)
+            check(rel[9] == 24 and rel[5] % 24 == 0 and rel[4]+rel[5] <= len(data))
+            target = sections[rel[7]]
+            names = sections[unpack("H", 62)[0]]
+            check(target[1] == 1 and target[2] == 0 and names[1] == 3)
+            check(target[4]+target[5] <= len(data) and names[4]+names[5] <= len(data))
+            begin = names[4] + target[0]
+            end = data.index(b"\0", begin, names[4]+names[5])
+            check(data[begin:end] in (b".debug_info", b".debug_line"))
+            for pos in range(rel[4], rel[4]+rel[5], 24):
+                offset, kind, symbol = unpack("QII", pos)
+                check(kind in (1, 10) and 0 < symbol < table[5]//24)
+                check(offset + (8 if kind == 1 else 4) <= target[5])
     strings = sections[table[6]]
     check(table[9] == 24 and strings[1] == 3)
     for pos in range(table[4], table[4]+table[5], 24):

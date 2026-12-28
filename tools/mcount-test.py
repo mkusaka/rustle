@@ -22,13 +22,27 @@ with tempfile.TemporaryDirectory() as tmp:
     if "mcount" in run("nm", "-u", "plain.o").stdout.split():
         raise SystemExit("Unexpected mcount reference with profiling disabled")
 
-    for mode in ("fentry", "fentry-record", "fentry-nop-record"):
+    for mode in ("fentry-record", "fentry-nop-record"):
         result = run(*rustc, f"-Zinstrument-mcount={mode}", "--emit=obj", check=False)
         if not result.returncode or "fentry" not in result.stderr or "support" not in result.stderr:
             raise SystemExit(f"Expected an unsupported instrumentation diagnostic for {mode}")
 
     profile = Path(tmp) / "gmon.out"
     for level in ("0", "3"):
+        for pads in ([], ["-Zpatchable-function-entry=8,3"]):
+            flags = [f"-Copt-level={level}", "-Zinstrument-mcount=fentry", *pads]
+            run(*rustc, *flags, "--emit=obj", "-o", "hooks.o")
+            for name in ("profiled", "opted_in", "opted_out", "untouched"):
+                code = run("objdump", "-dr", "--disassemble=" + name, "hooks.o").stdout
+                expected = name in ("profiled", "opted_in")
+                if ("R_X86_64_PLT32\t__fentry__-0x4" in code) != expected:
+                    raise SystemExit(f"Incorrect fentry for {name}: {code}")
+                if expected:
+                    lines = code.split(f"<{name}>:", 1)[1].strip().splitlines()
+                    if "e8 00 00 00 00" not in lines[5 if pads else 0]:
+                        raise SystemExit(f"Incorrect fentry position for {name}: {code}")
+            run(*rustc, *flags, "-o", "entry")
+            run("./entry")
         profile.unlink(missing_ok=True)
         run(*rustc, f"-Copt-level={level}", "-Zinstrument-mcount=yes", "-o", "probe")
         run("./probe")

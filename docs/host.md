@@ -70,9 +70,15 @@ checks the copied library layout, builds a proc macro and a small
 not build a complete second compiler.
 
 To exercise the full rebuild in GitHub Actions, manually run the
-`Test` workflow with `reseed` enabled. Its `portable` job first builds
+`Test` workflow with `reseed` enabled or push a validation commit to
+`ci/reseed`. The `portable` job first builds
 `target/seed` with the nightly, then builds `target/host` using that seed
-and runs the portable checks against the second host.
+and runs the portable checks against the second host. The initial seed
+uses optimization level 2 to reduce the second build's compiler overhead.
+
+A push to `ci/optimized` builds a single host and the portable toolchain
+with `CARGO_PROFILE_DEV_OPT_LEVEL=2` for timing comparisons. The benchmark
+steps use the same application profile on both compilers.
 
 ## Select Rustle with rustup
 
@@ -169,10 +175,14 @@ dependencies that were never built.
 [The portable builder](../tools/build-portable.sh) uses the resulting host
 to build the Rustle plugin, CLI and [target standard library](sysroot.md).
 Cranelift's unwinding support is experimental. Target-specific SIMD and
-intrinsics still have gaps. LLVM instrumentation, sanitizers and explicit
-LTO are unsupported. An application can also invoke external tools such as
-Clang from a build script. The runtime dependency checks apply to the
-inspected binaries, not to arbitrary subprocesses.
+intrinsics still have gaps. The staged compiler supports
+[GNU profiling, stack guards and ELF metadata](../README.md#validation-and-profiling).
+LLVM coverage, PGO, sanitizers and explicit LTO are unsupported.
+The loader audit records initialized shared libraries and executable
+names in the Cargo process tree. It rejects the LLVM compiler backend,
+LLVM and Clang libraries, LLD, and recognized LLVM command names. A build
+script can remove the tracing environment or run statically linked
+code under another name. The audit cannot rule those cases out.
 
 The initial bootstrap uses the nightly LLVM driver to build the compiler
 and rustdoc. Rebuilding with `RUSTLE_HOST_SEED` avoids that driver while

@@ -34,13 +34,14 @@ class BfdCache(unittest.TestCase):
         subprocess.run(["as", "--64", "-o", path, "-"], input=source + '\n.section .note.GNU-stack,"",@progbits\n',
                        text=True, capture_output=True, check=True, timeout=10)
 
-    def leaf(self, number):
+    def leaf(self, number, extra=""):
         self.assemble(self.quick, f""".text
 .global _Ranswer
 .type _Ranswer,@function
 _Ranswer: mov ${number}, %eax
 ret
 .size _Ranswer, .-_Ranswer
+{extra}
 """)
 
     def link(self, deps="", **changes):
@@ -65,6 +66,28 @@ ret
         self.assertTrue(self.link(text)["record"])
         self.assertIn(self.output, self.server.images)
         return text
+
+    def test_debug_relocations_keep_code_patchable(self):
+        debug = '.section .debug_line,"",@progbits\n.quad .text\n.section .debug_info,"",@progbits\n.long .debug_line'
+        self.assemble(self.main, ".text\n.global main\nmain: jmp _Ranswer")
+        self.leaf(42, debug)
+        self.assertTrue(self.link(self.real_link())["record"])
+        self.leaf(43, debug)
+        self.assertTrue(self.link()["hit"])
+        self.assertEqual(subprocess.run([self.output], timeout=10).returncode, 43)
+        self.leaf(44, debug.replace(".quad .text", ".quad .text+1"))
+        self.assertFalse(self.link()["hit"])
+
+    def test_reject_other_relocations(self):
+        for section in (".text", ".data", '.section .debug_line,"a",@progbits',
+                        '.section .debug_other,"",@progbits'):
+            with self.subTest(section=section):
+                self.leaf(42, section + "\n.quad .text")
+                with self.assertRaises(ValueError):
+                    mixed.object_key(self.quick.read_bytes(), True, {})
+        self.leaf(42, '.section .debug_info,"",@progbits\n.long .text-.')
+        with self.assertRaises(ValueError):
+            mixed.object_key(self.quick.read_bytes(), True, {})
 
     def test_patch_and_search_shadow(self):
         self.record()

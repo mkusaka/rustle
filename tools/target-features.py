@@ -41,6 +41,14 @@ replace("            if builder.enable(value).is_err() {", """
             if builder.enable(value).is_err()
                 && !(sess.target.arch == Arch::X86_64 && sess.target.os == Os::Linux
                      && rustle_cpu_preset(value).is_some()) {""")
+replace("    fn print_version(&self) {", """
+    fn print(&self, req: &rustc_session::config::PrintRequest, out: &mut String, sess: &Session) {
+        if sess.target.arch == Arch::X86_64 && sess.target.os == Os::Linux {
+            rustle_print_target(req, out, sess);
+        }
+    }
+
+    fn print_version(&self) {""")
 source.with_name("cpu-presets.txt").write_bytes(Path(__file__).with_name("cpu-presets.txt").read_bytes())
 source.write_text(text + "\n" + Path(__file__).with_suffix(".rs").read_text()
                   + "\n" + Path(__file__).with_name("native-features.rs").read_text())

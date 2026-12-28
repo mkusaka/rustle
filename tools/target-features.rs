@@ -34,7 +34,30 @@ fn rustle_cpu_preset(cpu: &str) -> Option<&'static str> {
     })
 }
 
+// Extra CPU presets in the pinned Cranelift x86 ISA. Builder::enable also
+// accepts raw boolean settings like has_avx2, which are not CPU names.
+const RUSTLE_CLIF_PRESETS: &[&str] = &["baseline", "icelake", "sse3", "ssse3", "sse41", "sse42"];
+
 fn rustle_base_features(sess: &EarlySession) -> Vec<&'static str> {
+    for toggle in sess.opts.cg.target_feature.split(',') {
+        let Some(name) = toggle.strip_prefix(['+', '-']) else {
+            // Let rustc diagnose missing prefixes and handle empty entries.
+            continue;
+        };
+        if rustc_target::target_features::RUSTC_SPECIFIC_FEATURES.contains(&name) {
+            continue;
+        }
+        let features = sess.target.rust_target_features();
+        let known = features.iter().find(|&&(feature, _, _)| feature == name);
+        if known.is_none()
+            || (toggle.starts_with('+')
+                && known.is_some_and(|(_, stability, _)| stability.toggle_allowed().is_err()))
+        {
+            sess.dcx().fatal(format!(
+                "unsupported -Ctarget-feature={toggle} for Rustle Cranelift. See --print=target-features"
+            ));
+        }
+    }
     let Some(cpu) = sess.opts.cg.target_cpu.as_deref() else {
         return Vec::new();
     };
@@ -49,9 +72,10 @@ fn rustle_base_features(sess: &EarlySession) -> Vec<&'static str> {
         cranelift_native::builder_with_options(true).unwrap()
     } else {
         let mut builder = cranelift_codegen::isa::lookup(target_lexicon::Triple::host()).unwrap();
-        if builder.enable(cpu).is_err() {
-            sess.dcx()
-                .fatal("the specified target cpu isn't currently supported by Cranelift.");
+        if !RUSTLE_CLIF_PRESETS.contains(&cpu) || builder.enable(cpu).is_err() {
+            sess.dcx().fatal(format!(
+                "unsupported -Ctarget-cpu={cpu} for Rustle Cranelift. See --print=target-cpus"
+            ));
         }
         builder
     };
@@ -71,4 +95,59 @@ fn rustle_base_features(sess: &EarlySession) -> Vec<&'static str> {
                 .then_some(rust)
         })
         .collect()
+}
+
+// Use the same presets as cfg and distinguish ISA settings from features
+// that enable conditional compilation without a separate Cranelift switch.
+fn rustle_print_target(
+    req: &rustc_session::config::PrintRequest,
+    out: &mut String,
+    sess: &Session,
+) {
+    use rustc_session::config::PrintKind;
+    use std::collections::BTreeSet;
+    use std::fmt::Write as _;
+
+    let presets = include_str!("cpu-presets.txt")
+        .lines()
+        .filter_map(|line| line.split_once(": "));
+    match req.kind {
+        PrintKind::TargetCPUs => {
+            out.push_str("Available CPUs for this target:\n");
+            out.push_str("    native - Select the CPU of the current host.\n");
+            let names: BTreeSet<_> = presets
+                .flat_map(|(names, _)| names.split_ascii_whitespace())
+                .chain(RUSTLE_CLIF_PRESETS.iter().copied())
+                .collect();
+            for name in names {
+                writeln!(out, "    {name}").unwrap();
+            }
+        }
+        PrintKind::TargetFeatures => {
+            out.push_str("Features supported by rustc for this target:\n");
+            let features: BTreeSet<_> = sess
+                .target
+                .rust_target_features()
+                .iter()
+                .filter(|(_, stability, _)| stability.toggle_allowed().is_ok())
+                .map(|&(name, _, _)| name)
+                .chain(
+                    rustc_target::target_features::RUSTC_SPECIFIC_FEATURES
+                        .iter()
+                        .copied(),
+                )
+                .collect();
+            for feature in features {
+                let description = if feature == "crt-static" {
+                    "Link the C runtime statically."
+                } else if RUSTLE_X86_FLAGS.iter().any(|&(name, _)| name == feature) {
+                    "Rust cfg and Cranelift ISA setting."
+                } else {
+                    "Rust cfg without a separate Cranelift ISA setting."
+                };
+                writeln!(out, "    {feature:31} - {description}").unwrap();
+            }
+        }
+        _ => {}
+    }
 }

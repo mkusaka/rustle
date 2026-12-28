@@ -94,3 +94,50 @@ fn rejects_invalid_or_duplicate_symbols() {
     object.add("_Rname".into(), false, vec![0xc3]).unwrap();
     assert!(object.add("_Rname".into(), true, vec![0xc3]).is_err());
 }
+
+#[test]
+fn dwarf_maps_each_leaf_range_after_linking() {
+    let mut object = QuickObject::new();
+    for (name, len, file, line) in [
+        ("_Rfirst", 3, "first.rs", 1),
+        ("_Rsecond", 256, "second.rs", 65),
+        ("_Rthird", 17, "third.rs", 16384),
+    ] {
+        let section = object.add(name.into(), false, vec![0xc3; len]).unwrap();
+        object
+            .source(section, b"mapped", file.as_bytes(), line)
+            .unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("quick.o"), object.finish().unwrap()).unwrap();
+    assert!(
+        Command::new("ld.bfd")
+            .args(["-e", "_Rfirst", "-o", "quick", "quick.o"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let data = std::fs::read(root.join("quick")).unwrap();
+    let elf = object::File::parse(&*data).unwrap();
+    for (name, expected) in [
+        ("_Rfirst", "first.rs:1"),
+        ("_Rsecond", "second.rs:65"),
+        ("_Rthird", "third.rs:16384"),
+    ] {
+        let symbol = elf.symbol_by_name(name).unwrap();
+        for address in [symbol.address(), symbol.address() + symbol.size() - 1] {
+            let line = Command::new("addr2line")
+                .args(["-e", "quick", &format!("{address:x}")])
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(line.status.success());
+            assert_eq!(
+                String::from_utf8(line.stdout).unwrap().trim(),
+                format!("mapped/{expected}")
+            );
+        }
+    }
+}

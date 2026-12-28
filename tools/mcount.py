@@ -27,8 +27,10 @@ insert_after("lib.rs", "    let target_tuple = crate::target_tuple(sess);", """
                 && sess.target.pointer_width == 64 => {}
         InstrumentMcount::Mcount(_) => sess.dcx().fatal(
             "mcount requires ahead-of-time x86-64 GNU/Linux code generation"),
+        InstrumentMcount::Fentry(opts)
+            if !jit && !opts.no_call && !opts.record && crate::rustle_can_pad(sess) => {}
         InstrumentMcount::Fentry(_) => sess.dcx().fatal(
-            "Cranelift does not support fentry instrumentation"),
+            "Cranelift supports only plain fentry on x86-64 GNU/Linux AOT"),
     }
 """)
 
@@ -53,4 +55,4 @@ text = lib.read_text()
 version = "Cranelift version: {}"
 if text.count(version) != 1:
     raise SystemExit("Unexpected Cranelift version output")
-lib.write_text(text.replace(version, version + " (rustle-mcount-v1)"))
+lib.write_text(text.replace(version, version + " (rustle-fentry-v1) (rustle-mcount-v1)"))

@@ -1,5 +1,13 @@
 name: Test
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      reseed:
+        description: Rebuild rustc and rustdoc using the first Cranelift host
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -83,7 +91,7 @@ jobs:
           PATH="$RUNNER_TEMP:$PATH" PYTHONPATH=tests python3 -m unittest -v test_cranelift_cli test_nextest_cli
   portable:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: ${{ (inputs.reseed || github.ref == 'refs/heads/ci/reseed') && 360 || github.ref == 'refs/heads/ci/optimized' && 180 || 90 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -95,9 +103,22 @@ jobs:
       - name: Bootstrap Cranelift host
         run: |
           tools/bootstrap.sh
-          tools/bootstrap-host.sh
+          if [[ "${{ inputs.reseed }}" == true || "$GITHUB_REF" == refs/heads/ci/reseed ]]; then
+            CARGO_PROFILE_DEV_OPT_LEVEL=2 tools/bootstrap-host.sh target/seed
+            RUSTLE_HOST_SEED=target/seed tools/bootstrap-host.sh target/host
+          elif [[ "$GITHUB_REF" == refs/heads/ci/optimized ]]; then
+            CARGO_PROFILE_DEV_OPT_LEVEL=2 tools/bootstrap-host.sh
+          else
+            tools/bootstrap-host.sh
+          fi
+      - name: Test compiler reseeding with the default toolchain unavailable
+        run: tools/test-host-seed.sh target/host
       - name: Build Rustle and the target libraries with the staged compiler
-        run: tools/build-portable.sh
+        run: |
+          if [[ "$GITHUB_REF" == refs/heads/ci/optimized ]]; then
+            export CARGO_PROFILE_DEV_OPT_LEVEL=2
+          fi
+          tools/build-portable.sh
       - name: Check cargo +rustle in an isolated rustup home
         run: tools/test-toolchain.sh
       - name: Test watch recovery under the staged compiler
@@ -109,10 +130,10 @@ jobs:
       - name: Audit dynamic dependencies and compare with LLVM control builds
         run: python3 tools/verify-cranelift.py --portable target/portable --fetch --compare
       - name: Compare core, alloc and std integration tests with LLVM
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/ci/reseed'
         run: python3 tools/test-rust-library.py --suite coretests --suite alloctests --suite stdtests
       - name: Measure command and resident edit latency
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/ci/reseed' || github.ref == 'refs/heads/ci/optimized'
         run: |
           python3 tools/bench-hosted-edits.py --portable target/portable --fetch -n 10
           python3 tools/bench-resident-edits.py --fetch -n 10

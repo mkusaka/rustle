@@ -42,8 +42,10 @@ Use one-shot builds for release artifacts.
    a linker dependency file and disables the ELF build ID to avoid stale
    IDs. The daemon checks that every selected function has a unique,
    non-overlapping range with matching bytes and size in the linked image.
-   Missing symbols, relocations in a Quick object or unsupported layouts
-   prevent reuse.
+   Missing symbols or unsupported layouts prevent reuse. Quick relocations
+   are allowed only for absolute 32-bit or 64-bit references written into
+   non-allocated `.debug_info` and `.debug_line` sections. Changes to debug
+   data or relocation records require a fresh link.
 3. On each request the daemon checks the output path, working directory,
    ordered arguments, selected environment, tool identities, dependencies,
    native object contents and Quick object layout. Only Quick function

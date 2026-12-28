@@ -1,23 +1,29 @@
 //! The Quick adapter supplies complete, relocation-free x86-64 functions.
 //! Keep each function independently discardable by the ELF linker.
-use object::write::{Object, Symbol, SymbolSection};
+#[path = "quick_dwarf.rs"]
+mod dwarf;
+use object::write::{Object, SectionId, Symbol, SymbolSection};
 use object::{
     Architecture, BinaryFormat, Endianness, SectionKind, SymbolFlags, SymbolKind, SymbolScope,
 };
 use std::io;
 
-pub(super) struct QuickObject(Object<'static>);
+pub(super) struct QuickObject(Object<'static>, Option<dwarf::Sections>);
 
 impl QuickObject {
     pub(super) fn new() -> Self {
-        Self(Object::new(
-            BinaryFormat::Elf,
-            Architecture::X86_64,
-            Endianness::Little,
-        ))
+        Self(
+            Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little),
+            None,
+        )
     }
 
-    pub(super) fn add(&mut self, name: String, hidden: bool, code: Vec<u8>) -> io::Result<()> {
+    pub(super) fn add(
+        &mut self,
+        name: String,
+        hidden: bool,
+        code: Vec<u8>,
+    ) -> io::Result<SectionId> {
         if code.is_empty()
             || !name.starts_with("_R")
             || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
@@ -46,7 +52,19 @@ impl QuickObject {
             section: SymbolSection::Section(section),
             flags: SymbolFlags::None,
         });
-        Ok(())
+        Ok(section)
+    }
+
+    pub(super) fn source(
+        &mut self,
+        section: SectionId,
+        dir: &[u8],
+        file: &[u8],
+        line: usize,
+    ) -> io::Result<()> {
+        self.1
+            .get_or_insert_with(|| dwarf::Sections::new(&mut self.0))
+            .add(&mut self.0, section, dir, file, line)
     }
 
     pub(super) fn finish(mut self) -> io::Result<Vec<u8>> {

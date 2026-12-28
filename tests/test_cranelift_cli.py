@@ -707,6 +707,13 @@ extern crate test;
                 ("(rustle-sizes-v1)", ["-Zstack-protector=all"], False),
                 ("(rustle-sizes-v1)-suffix", ["-Zemit-stack-sizes"], False),
                 ("(rustle-mcount-v1) extra", ["-Zinstrument-mcount"], False),
+                ("(rustle-fentry-v1) (rustle-mcount-v1)", ["-Zinstrument-mcount=fentry"], True),
+                ("(rustle-fentry-v1) (rustle-mcount-v1)", ["-Z", "instrument_mcount=fentry"], True),
+                ("(rustle-fentry-v1)", ["-Zinstrument-mcount=fentry"], False),
+                ("(rustle-fentry-v1)-suffix (rustle-mcount-v1)", ["-Zinstrument-mcount=fentry"], False),
+                ("(rustle-fentry-v1) (rustle-mcount-v1)", ["-Zinstrument-mcount=fentry-record"], False),
+                ("(rustle-fentry-v1) (rustle-mcount-v1)", ["-Zinstrument-mcount=fentry-nop-record"], False),
+                ("(rustle-fentry-v1) (rustle-mcount-v1)", ["-Zinstrument-mcount=fentry", "-Clto"], False),
             ):
                 version = "Cranelift version: X " + markers
                 with self.subTest(wrapper=wrapper.name, markers=markers):

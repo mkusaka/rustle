@@ -56,7 +56,8 @@ proxy rustc --offline --message-format=json -- \
     -Zallow-partial-mitigations=stack-protector -Zstack-protector=all \
     -Zinstrument-mcount -Zemit-stack-sizes -Zpatchable-function-entry=13,4 \
     >artifacts.jsonl 2>instrument-log
-binary=$(python3 - <<'PYTHON'
+artifact() {
+    python3 - <<'PYTHON'
 import json
 from pathlib import Path
 outputs = [msg["executable"] for line in Path("artifacts.jsonl").read_text().splitlines()
@@ -64,7 +65,8 @@ outputs = [msg["executable"] for line in Path("artifacts.jsonl").read_text().spl
 assert len(outputs) == 1
 print(outputs[0])
 PYTHON
-)
+}
+binary=$(artifact)
 readelf -WS "$binary" >sections
 grep -Fq '.stack_sizes ' sections
 grep -Fq '__patchable_function_entries ' sections
@@ -74,7 +76,15 @@ unset GMON_OUT_PREFIX
 "$binary"
 LC_ALL=C gprof -b -p "$binary" gmon.out >profile
 awk '$NF == "profiled" && $4 == 37 { ok=1 } END { exit !ok }' profile
-for log in run-log test-log instrument-log; do
+# A separate mode inserts the hook before the prologue. Verify both the
+# Cargo flag gate and the linked executable, including register preservation.
+proxy rustc --offline --message-format=json -- -Zinstrument-mcount=fentry \
+    >artifacts.jsonl 2>fentry-log
+binary=$(artifact)
+nm -u "$binary" >imports
+grep -Fq __fentry__ imports
+"$binary"
+for log in run-log test-log instrument-log fentry-log; do
     grep -Fq '"backend":"cranelift"' "$log"
     grep -Fq '"llvm":false' "$log"
     grep -Fq '"llvm_items":0' "$log"

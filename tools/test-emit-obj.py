@@ -11,7 +11,31 @@ env = dict(os.environ, RUSTC_BOOTSTRAP="1")
 
 LIB = r"""
 #![no_std]
-use core::arch::{asm, global_asm};
+#![feature(asm_const_ptr)]
+use core::arch::{asm, global_asm, naked_asm};
+
+#[unsafe(export_name = "data-test=bytes")]
+#[unsafe(link_section = "lookup")]
+static DATA: [u8; 4] = *b"data";
+
+#[unsafe(no_mangle)]
+pub extern "C" fn inline_ptr() -> *const u8 {
+    let ptr: *const u8;
+    unsafe {
+        asm!("lea {}, [rip + {}]", out(reg) ptr, const DATA.as_ptr().wrapping_add(2));
+    }
+    ptr
+}
+
+global_asm!(".text", ".globl global_ptr", "global_ptr:",
+            "lea rax, [rip + {}]", "ret", const b"abcd".as_ptr().wrapping_add(1));
+
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "naked_code")]
+pub extern "C" fn naked_ptr() -> *const u8 {
+    naked_asm!("lea rax, [rip + {}]", "ret", const b"abcd".as_ptr().wrapping_add(2))
+}
 
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".bss")]
@@ -106,6 +130,30 @@ pub extern "C-unwind" fn bridge(callback: extern "C-unwind" fn(i32) -> i32) -> i
 """
 
 CALLER = r"""
+#![feature(asm_const_ptr, ptr_metadata)]
+use std::arch::{asm, global_asm};
+use std::ptr::{DynMetadata, from_raw_parts, metadata};
+trait Project { fn answer(&self) -> u64; }
+impl Project for u64 { fn answer(&self) -> u64 { *self ^ 1 } }
+type Meta = DynMetadata<dyn Project>;
+const TABLE: *const () = unsafe {
+    std::mem::transmute::<Meta, *const ()>(metadata(&0_u64 as &dyn Project))
+};
+global_asm!(".text", ".globl project_table", "project_table:",
+            "lea rax, [rip + {}]", "ret", const TABLE);
+unsafe extern "C" { fn project_table() -> *const (); }
+fn check_table() {
+    let local: *const ();
+    let data = 43_u64;
+    unsafe {
+        asm!("lea {}, [rip + {}]", out(reg) local, const TABLE);
+        for table in [local, project_table()] {
+            let meta = std::mem::transmute::<*const (), Meta>(table);
+            let object: *const dyn Project = from_raw_parts(&data, meta);
+            assert_eq!((*object).answer(), 42);
+        }
+    }
+}
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 static DROPS: AtomicUsize = AtomicUsize::new(0);
 struct Guard;
@@ -118,6 +166,7 @@ extern "C-unwind" fn callback(x: i32) -> i32 {
     std::panic::panic_any(x);
 }
 fn main() {
+    check_table();
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     let result = std::panic::catch_unwind(|| {
@@ -137,11 +186,13 @@ with tempfile.TemporaryDirectory() as folder:
     (root / "main.c").write_text(r"""
 #include <string.h>
 extern int combined(int);
+extern const unsigned char *inline_ptr(void), *global_ptr(void), *naked_ptr(void);
 extern unsigned long via_rust(void), via_asm(void);
 extern unsigned long CELLS;
 extern unsigned long check_stack(unsigned long);
 extern const unsigned char quoted_bytes[];
 int main(void) {
+    if (*inline_ptr() != 't' || *global_ptr() != 'b' || *naked_ptr() != 'c') return 6;
     if (via_rust() != 41 || via_asm() != 42) return 5;
     if (CELLS != 123) return 4;
     if (combined(40) != 42) return 1;
@@ -179,3 +230,48 @@ int main(void) {
         run(root / "from-asm")
         run(*rustc, opt, "caller.rs", "-Clink-arg=roundtrip.o", "-o", "unwind-asm")
         run(root / "unwind-asm")
+
+    # Observe the real call return PC. Wide SysV arguments pass through a
+    # public assembly adapter and a private body. Only the adapter should
+    # call __fentry__, before it changes the incoming register state.
+    (root / "entry.rs").write_text("""
+#![no_std]
+#![allow(improper_ctypes_definitions)]
+use core::arch::x86_64::__m256i;
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "custom_scalar")]
+pub extern "C" fn scalar(x: u64, y: u64) -> u64 { x ^ y }
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "custom_vector")]
+#[target_feature(enable = "avx2")]
+pub unsafe extern "C" fn wide(x: __m256i) -> __m256i { x }
+""")
+    (root / "entry.c").write_text(r"""
+#include <stdint.h>
+static volatile uintptr_t count, last;
+__asm__(".text\n.globl __fentry__\n.type __fentry__,@function\n__fentry__:\n"
+        "incq count(%rip)\npushq %rax\nmovq 8(%rsp),%rax\nmovq %rax,last(%rip)\n"
+        "popq %rax\nret\n.size __fentry__,.-__fentry__");
+typedef uint64_t Vec __attribute__((vector_size(32)));
+extern uint64_t scalar(uint64_t, uint64_t);
+extern Vec wide(Vec);
+__attribute__((target("avx2"))) static int check_vector(void) {
+    Vec v = wide((Vec){11, 22, 33, 44});
+    return v[0] != 11 || v[1] != 22 || v[2] != 33 || v[3] != 44 ||
+           count != 2 || last != (uintptr_t)wide + OFFSET;
+}
+int main(void) {
+    if (scalar(40, 2) != 42 || count != 1 || last != (uintptr_t)scalar + OFFSET) return 2;
+    return __builtin_cpu_supports("avx2") && check_vector();
+}
+""")
+    for offset, extra in ((5, []), (10, ["-Zpatchable-function-entry=8,3"])):
+        run(*rustc, "-Zinstrument-mcount=fentry", *extra, "-Cpanic=abort", "--crate-type=lib",
+            "--emit=obj,asm", "entry.rs")
+        run("as", "--64", "--fatal-warnings", "entry.s", "-o", "entry-asm.o")
+        for obj in ("entry.o", "entry-asm.o"):
+            run("gcc", "-fuse-ld=bfd", "-Wl,--gc-sections", f"-DOFFSET={offset}",
+                "entry.c", obj, "-o", "hook")
+            run(root / "hook")

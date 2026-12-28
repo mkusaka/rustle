@@ -77,7 +77,7 @@ Cargo still builds host tools and procedural macros normally. A hosted compile r
 
 **How hosted builds work.** The plugin uses rustc's normal monomorphization and partitioning. It submits eligible local leaf functions to Quick in a batch. Only successful, relocation-free results leave LLVM's codegen units. Rustle packages Quick's machine code as a separate native object with the original Rust symbols, then passes that object to rustc's normal archiver or linker. Rustc handles startup, panic unwinding, standard allocation, libtest and the rest of the program. Rustdoc builds doctests by its regular path.
 
-The [mixed ABI](docs/abi.md) checks rustc's argument passing modes and field offsets. Quick accepts up to six integer argument registers, including selected shared and mutable references, newtypes and scalar pairs. Calls, checked panic paths, packed data and unsupported layouts stay with LLVM. Quick functions have no source-level debug info.
+The [mixed ABI](docs/abi.md) checks rustc's argument passing modes and field offsets. Quick accepts up to six integer argument registers, including selected shared and mutable references, newtypes and scalar pairs. Calls, checked panic paths, packed data and unsupported layouts stay with the selected host backend. With debug info enabled, Quick maps each function to its definition line. It has no per-instruction source map or local variable information.
 
 ### Repeated edits to ordinary projects
 
@@ -194,7 +194,9 @@ The Cargo wrapper checks the backend version before enabling each option.
 
 - `-Zinstrument-mcount=yes` inserts gprof calls in MIR functions. The
   `instrument_fn` opt-out is honored. Naked functions and assembly have
-  no MIR entry hook. Fentry modes remain unsupported.
+  no MIR entry hook. `-Zinstrument-mcount=fentry` instead calls
+  `__fentry__` after any patchable NOPs and before the prologue.
+  The target does not support `fentry-record` or `fentry-nop-record`.
 - `-Zpatchable-function-entry=N,M` reserves N bytes of NOPs with M
   before the entry symbol for supported MIR functions. The ELF records
   follow the function through linker garbage collection. Per-function
