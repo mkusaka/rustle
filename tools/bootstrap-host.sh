@@ -3,6 +3,10 @@
 # The stage-0 nightly still needs LLVM. No rustup toolchain is modified.
 set -euo pipefail
 [[ $(uname -sm) == "Linux x86_64" ]] || { echo "Linux x86-64 required" >&2; exit 1; }
+if (( $# > 1 )); then
+    echo 'Usage: tools/bootstrap-host.sh [new host directory]' >&2
+    exit 2
+fi
 tools=$(realpath "$(dirname "$0")")
 dest=$(realpath -m "${1:-$tools/../target/host}")
 mkdir -p "$(dirname "$dest")"
@@ -46,6 +50,7 @@ tar -xJf "$archive" --strip-components=1 \
     rustc-nightly-src/src/librustdoc rustc-nightly-src/src/tools/rustdoc \
     rustc-nightly-src/src/rustdoc-json-types
 [[ $(cat git-commit-hash) == "$CFG_VER_HASH" ]]
+rm -f "$archive"
 mv tests compiler-src/
 mv src docs/
 cat > compiler-src/Cargo.toml <<'TOML'
@@ -102,11 +107,11 @@ done < "$sysroot/lib/rustlib/manifest-rust-std-$host"
 cp -r "$sysroot/lib/rustlib/src/rust" "$root/lib/rustlib/src"
 cp "$lib/lib"/libstd-*.so "$root/lib/"
 out=compiler-src/target/debug
-cp "$out/rustc-main" "$root/bin/rustc"
-cp "$out/librustc_codegen_cranelift.so" "$lib/codegen-backends/librustc_codegen_cranelift-$CFG_RELEASE.so"
+ln "$out/rustc-main" "$root/bin/rustc"
+ln "$out/librustc_codegen_cranelift.so" "$lib/codegen-backends/librustc_codegen_cranelift-$CFG_RELEASE.so"
 for path in "$out"/build/*/*/out/lib*.{rmeta,so}; do
     [[ $path == */librustc_codegen_cranelift* ]] && continue
-    cp "$path" "$lib/lib/"
+    ln "$path" "$lib/lib/"
 done
 ln "$lib/lib"/librustc_driver*.so "$root/lib/"
 
@@ -122,7 +127,7 @@ cp "$tools/host-rustdoc.lock" docs/Cargo.lock
 export DOC_RUST_LANG_ORG_CHANNEL=nightly
 CARGO_ENCODED_RUSTFLAGS="-Awarnings"$'\x1f'"--sysroot=$root" \
     cargo "+$stage0" build --manifest-path docs/Cargo.toml --locked -j "$jobs" -p rustdoc-tool
-cp docs/target/debug/rustdoc-tool-binary "$root/bin/rustdoc"
+ln docs/target/debug/rustdoc-tool-binary "$root/bin/rustdoc"
 export LD_LIBRARY_PATH="$root/lib:$lib/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 for exe in "$root/bin"/{cargo,rustc,rustdoc} "$lib"/codegen-backends/*.so; do
     ldd "$exe" > dependencies
@@ -133,6 +138,8 @@ for exe in "$root/bin"/{cargo,rustc,rustdoc} "$lib"/codegen-backends/*.so; do
 done
 "$root/bin/rustc" -vV | tee "$lib/codegen-backends/librustc_codegen_cranelift-$CFG_RELEASE.so.rustc-version"
 "$root/bin/rustdoc" -vV
+python3 "$tools/check-intrinsics.py" --verify "$root/bin/rustc" \
+    "$lib/codegen-backends/librustc_codegen_cranelift-$CFG_RELEASE.so"
 cat > probe.rs <<'RS'
 extern "C" fn answer() -> usize { 42 }
 extern "C" fn next(n: usize) -> usize { n + 1 }

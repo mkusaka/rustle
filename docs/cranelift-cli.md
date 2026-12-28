@@ -61,3 +61,13 @@ for `catch_unwind` and cleanup during panic.
 
 This mode provides no proof of Rust compilation correctness. Test each
 project's required features before adopting it.
+
+The distribution backend can replace an unknown LLVM intrinsic with a
+runtime trap after a warning. The Rustle [host](host.md) and
+[unwinding backend](sysroot.md#experimental-unwinding) builders
+[change those fallback diagnostics](../tools/check-intrinsics.py) to
+compile errors in their staged compiler sources. The verification step
+compiles an unknown generic, x86 and AArch64 intrinsic and requires an
+error without a final object in each case. These probes exercise the three
+diagnostic paths on x86-64. They do not establish support for every
+instruction or for cross-compilation.

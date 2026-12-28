@@ -15,10 +15,10 @@ printf 'Hello' | cargo rustle run --manifest-path examples/hosted/Cargo.toml -- 
 Keep that shell open to run the same subcommands in other Cargo projects. See [engine selection](docs/cranelift-cli.md) for a faster setup using the stock nightly, which still loads libLLVM. To audit a freshly built host and plugin, run the following **before** activation in a rustup shell. Fetching the locked packages is separate from the offline tests.
 
 ```bash
-python3 tools/verify-cranelift.py --portable target/portable --fetch
+python3 tools/verify-cranelift.py --portable target/portable --fetch --compare
 ```
 
-The audit checks test counts, input files, compiler trace records and glibc loader events across Cargo's process tree. It fails if it observes libLLVM or libclang in a portable run. It cannot detect arbitrary statically linked code. The [feature example](examples/features) covers a build script, a procedural macro, rustdoc, libtest, panic recovery, SIMD, assembly, threads, async and C calls.
+The optional `--compare` flag also runs a separate LLVM control outside the audit and compares test names and outcomes. The audit checks test counts, input files, compiler trace records and glibc loader events across Cargo's process tree. It fails if it observes libLLVM or libclang in a portable run. It cannot detect arbitrary statically linked code. The [feature example](examples/features) covers a build script, a procedural macro, rustdoc, libtest, panic recovery, SIMD, assembly, threads, async and C calls.
 
 ## Build and run
 

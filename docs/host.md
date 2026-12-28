@@ -10,7 +10,7 @@ different backend handles code generation.
 ## Build and activate
 
 Start in the repository root, in Bash, with rustup on PATH. Install GCC,
-GNU binutils (including ld.bfd), Python 3, curl, GNU tar and xz. Allow
+GNU binutils (including as and ld.bfd), Python 3.12+, curl, GNU tar and xz. Allow
 several GiB of free disk space for the temporary compiler build and Cargo
 caches. The first command installs the bootstrap compiler.
 
@@ -44,10 +44,21 @@ commit even when it is supplied locally.
 nightly's compiler sources and the matching source distribution for rustdoc
 and compiler documentation examples. It builds rustc-main and
 rustc_codegen_cranelift together, without enabling rustc_codegen_llvm. It
-checks dynamic dependencies with ldd, runs a panic recovery probe, and checks
-that selecting the LLVM backend fails. The two Cargo workspaces use
+checks dynamic dependencies with ldd, runs panic recovery and private
+assembly-symbol probes, and checks that selecting the LLVM backend fails. The two Cargo workspaces use
 [the compiler lockfile](../tools/host.lock) and
 [the rustdoc lockfile](../tools/host-rustdoc.lock).
+
+The host uses the GNU assembler for both inline and global assembly.
+Cranelift normally starts an LLVM-backed rustc for this step. With GNU as,
+assembly and Rust code are emitted into separate object files.
+[The assembly adjustment](../tools/host-asm.py) keeps private symbols used by
+assembly visible to the linker across those files. It leaves ordinary
+dead-code elimination enabled. [The intrinsic check](../tools/check-intrinsics.py)
+turns known missing-intrinsic fallbacks into compiler errors, so those sites
+cannot silently produce a runtime trap. Both changes affect only the
+temporary compiler sources. Cargo's lockfile can still list optional LLVM
+dependencies that were never built.
 
 [The portable builder](../tools/build-portable.sh) uses the resulting host
 to build the Rustle plugin, CLI and [target standard library](sysroot.md).

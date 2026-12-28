@@ -79,5 +79,21 @@ jobs:
           tools/build-sysroot.sh
           export RUSTLE_BACKEND="$PWD/crates/backend/target/release/librustc_codegen_rustle.so"
           export RUSTLE_SYSROOT="$PWD/target/sysroot"
-          python3 tools/verify-cranelift.py --fetch
+          python3 tools/verify-cranelift.py --fetch --compare
           PYTHONPATH=tests python3 -m unittest -v test_cranelift_cli
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Bootstrap Cranelift host
+        run: |
+          rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src
+          tools/bootstrap.sh
+          tools/bootstrap-host.sh
+      - name: Build Rustle and the target libraries with the staged compiler
+        run: tools/build-portable.sh
+      - name: Audit dynamic dependencies and compare with LLVM control builds
+        run: python3 tools/verify-cranelift.py --portable target/portable --fetch --compare

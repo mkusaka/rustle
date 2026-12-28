@@ -29,7 +29,7 @@ def run(root, env, args, data="", *, strict=False):
         cargo = [env["AUDIT_CARGO"]] if "AUDIT_CARGO" in env else ["cargo", NIGHTLY]
         result = subprocess.run([*cargo, "rustle", *args, "--offline", "--locked"],
                                 text=True, input=data, capture_output=True, cwd=root, env=child,
-                                timeout=400)
+                                timeout=900)
         if result.returncode and not env.get("CI"):
             print(result.stderr[-3000:])
         require(result.returncode == 0, "Rustle build or execution failed")
@@ -54,6 +54,25 @@ def run(root, env, args, data="", *, strict=False):
 def fingerprint(root):
     return {p.relative_to(root): hashlib.sha256(p.read_bytes()).digest()
             for p in root.rglob("*") if p.is_file() and "target" not in p.relative_to(root).parts}
+
+
+def compare_tests(src, stdout, skip_unwind):
+    # The LLVM control must never share Cargo artifacts with the audited run.
+    with tempfile.TemporaryDirectory() as target:
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("RUSTC", "RUSTLE_", "CARGO_BUILD_", "RUSTDOC"))
+               and k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")}
+        control = subprocess.run(["cargo", NIGHTLY, "test", "--offline", "--locked"],
+                                 cwd=src, text=True, capture_output=True, timeout=400,
+                                 env=dict(env, CARGO_TARGET_DIR=target))
+        require(control.returncode == 0, "LLVM control failed")
+        def names(output):
+            return sorted(re.findall(r"^test (.+) \.\.\. (ok|ignored|FAILED)", output, re.M))
+        expected = names(control.stdout)
+        if skip_unwind:
+            expected.remove(("tests::destructor_on_unwind", "ok"))
+        require(expected and expected == names(stdout), "test names or outcomes differ from LLVM")
+        return len(expected)
 
 
 def validate(opts):
@@ -105,6 +124,8 @@ def validate(opts):
             require(row["passed"] == {"hosted": 4, "features": 8 + int(unwind), "shlex": 8, "cfg-if": 4, "rustfilt": 7}[name],
                     "unexpected libtest results")
             require(row["quick"] and row["cranelift_items"], "expected both code generators")
+            if opts.compare:
+                row["matched_llvm"] = compare_tests(src, stdout, name == "features" and not unwind)
             if name == "rustfilt":
                 stdout, _ = run(src, env, ["run", "--release"], "_ZN3foo3barE\n", strict=opts.strict_host)
                 require(stdout == "foo::bar\n", "incorrect demangling")
@@ -115,6 +136,7 @@ def validate(opts):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compare", action="store_true", help="check test names and outcomes against a separate LLVM build")
     parser.add_argument("--fetch", action="store_true")
     parser.add_argument("--portable", type=Path, help="use a Rustle product from build-portable.sh and require a clean host")
     parser.add_argument("--host", type=Path, default=ROOT / "target/host", help="compiler directory for --portable")

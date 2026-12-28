@@ -47,6 +47,7 @@ fn main() {
 RUST
 RUSTLE_BUILD_CLIF="$plugin" "$RUSTC_WRAPPER" "$RUSTC" "$tmp/asm.rs" -o "$tmp/asm"
 "$tmp/asm"
+python3 "$repo/tools/check-intrinsics.py" --verify "$RUSTC" "$plugin"
 "$RUSTC" -vV > "$tmp/version"
 mv "$tmp/version" "$output.rustc-version"
 mv "$plugin" "$output"
