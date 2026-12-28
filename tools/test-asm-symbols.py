@@ -270,6 +270,7 @@ def check(host, product):
     env.update(CARGO_PROFILE_DEV_CODEGEN_UNITS="2", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="2",
                CARGO_INCREMENTAL="0")
     cargo_listing(host, env)
+    runpy.run_path(str(ROOT / "tools/test-quick-sections.py"))["check"](host, env)
     runpy.run_path(str(ROOT / "tools/test-startup.py"))["check"](host, env)
     alias_collisions(host, env)
     local_assembly(host, env)

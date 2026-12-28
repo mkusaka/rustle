@@ -49,7 +49,32 @@ proxy run --offline -- 'two words' >stdout 2>run-log
 grep -Fxq 'two words' stdout
 proxy test --offline >stdout 2>test-log
 grep -Fq '1 passed; 0 failed' stdout
-for log in run-log test-log; do
+# Exercise the same backend through the Cargo rustc subcommand. Request
+# all four forms of instrumentation on the final crate only.
+cp "$repo/tools/mcount-test.rs" src/main.rs
+proxy rustc --offline --message-format=json -- \
+    -Zallow-partial-mitigations=stack-protector -Zstack-protector=all \
+    -Zinstrument-mcount -Zemit-stack-sizes -Zpatchable-function-entry=13,4 \
+    >artifacts.jsonl 2>instrument-log
+binary=$(python3 - <<'PYTHON'
+import json
+from pathlib import Path
+outputs = [msg["executable"] for line in Path("artifacts.jsonl").read_text().splitlines()
+           if (msg := json.loads(line)).get("executable")]
+assert len(outputs) == 1
+print(outputs[0])
+PYTHON
+)
+readelf -WS "$binary" >sections
+grep -Fq '.stack_sizes ' sections
+grep -Fq '__patchable_function_entries ' sections
+nm -u "$binary" >imports
+grep -Fq __stack_chk_fail imports
+unset GMON_OUT_PREFIX
+"$binary"
+LC_ALL=C gprof -b -p "$binary" gmon.out >profile
+awk '$NF == "profiled" && $4 == 37 { ok=1 } END { exit !ok }' profile
+for log in run-log test-log instrument-log; do
     grep -Fq '"backend":"cranelift"' "$log"
     grep -Fq '"llvm":false' "$log"
     grep -Fq '"llvm_items":0' "$log"

@@ -264,6 +264,12 @@ pub fn check_flags<'a>(flags: &'a [String], abort: bool, version: &str) -> Resul
         // rustc accepts y/n as well as yes/no. Only coverage has a legacy
         // numeric disable spelling. A PGO path named "off" is still a path.
         let disabled = matches!(setting, "n" | "no" | "off" | "false");
+        if mcount
+            && key == "instrument-mcount"
+            && matches!(setting, "fentry" | "fentry-record" | "fentry-nop-record")
+        {
+            return Err("Cranelift does not support fentry instrumentation. Use -Zinstrument-mcount=yes for ordinary mcount.".into());
+        }
         let unsupported = match key {
             "lto"
             | "linker-plugin-lto"

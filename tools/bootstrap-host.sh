@@ -178,7 +178,7 @@ ln docs/target/debug/rustdoc-tool-binary "$root/bin/rustdoc"
 export LD_LIBRARY_PATH="$root/lib:$lib/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 for exe in "$root/bin"/{cargo,rustc,rustdoc} "$lib"/codegen-backends/*.so; do
     ldd "$exe" > dependencies
-    if grep -Ei 'libLLVM|libclang|not found' dependencies; then
+    if rustle_unexpected_libraries dependencies; then
         echo "Unexpected runtime dependency for ${exe##*/}" >&2
         exit 1
     fi

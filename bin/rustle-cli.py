@@ -113,6 +113,9 @@ def check_clif_flags(flags, env):
                     "link-self-contained", "llvm-args")
                 or "-fuse-ld=" in value or "--ld-path=" in value):
             raise Error("conflicting backend or linker in Cranelift flags")
+        if (mcount and key == "instrument-mcount"
+                and setting in ("fentry", "fentry-record", "fentry-nop-record")):
+            raise Error("Cranelift does not support fentry instrumentation. Use -Zinstrument-mcount=yes for ordinary mcount.")
         disabled = setting in ("n", "no", "off", "false")
         if ((key in ("lto", "linker-plugin-lto", "thinlto", "dylib-lto", "split-lto-unit",
                      "embed-bitcode",

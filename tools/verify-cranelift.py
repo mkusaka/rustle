@@ -46,6 +46,30 @@ def failure_summary(result, reference=()):
                            stages=[k for k, v in kinds.items() if v]))
 
 
+def audit_loader(logs, strict):
+    # Read actual loads and process starts. Search paths may contain an
+    # LLVM installation even if none of its artifacts were used.
+    objects = set()
+    programs = set()
+    for path in logs.glob("loader.*"):
+        with path.open(errors="replace") as lines:
+            for line in lines:
+                for marker, names in (("calling init:", objects), ("initialize program:", programs)):
+                    if marker in line:
+                        names.add(line.split(marker, 1)[1].strip().rsplit("/", 1)[-1])
+                        break
+    for prefix in ("librustc_driver", "librustc_codegen_cranelift", "librustc_codegen_rustle"):
+        require(any(obj.startswith(prefix) for obj in objects), "incomplete dynamic loader observations")
+    # LLD and Clang can be standalone executables with LLVM linked statically.
+    llvm = any(name.startswith(("libLLVM", "libclang", "liblld", "libLTO", "LLVMgold.",
+                                "librustc_codegen_llvm")) for name in objects)
+    llvm |= any(re.fullmatch(r"(?:rust-lld|ld[.]lld|lld|clang(?:[+][+])?|llvm-[a-z0-9-]+)(?:-[0-9.]+)?",
+                             name) for name in programs)
+    if strict:
+        require(not llvm, "compiler subprocess used LLVM, Clang or LLD")
+    return llvm
+
+
 def run(root, env, args, data="", *, strict=False, timeout=900, reference=()):
     with tempfile.TemporaryDirectory() as tmp:
         logs = Path(tmp)
@@ -58,16 +82,7 @@ def run(root, env, args, data="", *, strict=False, timeout=900, reference=()):
             print(result.stderr[-3000:])
         if result.returncode:
             raise RuntimeError("Rustle build or execution failed " + failure_summary(result, reference))
-        # LD_DEBUG_OUTPUT contains resolved paths. Retain only boolean observations.
-        objects = {line.split("calling init:", 1)[1].strip().split("/")[-1]
-                   for path in logs.glob("loader.*") for line in path.read_text(errors="replace").splitlines()
-                   if "calling init:" in line}
-        loaded = lambda prefix: any(obj.startswith(prefix) for obj in objects)
-        require(loaded("librustc_driver") and loaded("librustc_codegen_cranelift")
-                and loaded("librustc_codegen_rustle"), "incomplete dynamic loader observations")
-        llvm = loaded("libLLVM") or loaded("libclang")
-        if strict:
-            require(not llvm, "compiler subprocess loaded LLVM or Clang")
+        llvm = audit_loader(logs, strict)
     traces = [json.loads(line[8:]) for line in result.stderr.splitlines() if line.startswith("rustle: {")]
     require(traces and all(t["backend"] == "cranelift" and t["llvm"] is False and t["llvm_items"] == 0
                            for t in traces), "wrong codegen backend")

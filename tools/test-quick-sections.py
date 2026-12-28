@@ -1,0 +1,82 @@
+"""Check a scalar leaf crossing between Quick and annotated Cranelift code."""
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+SOURCE = """
+#![feature(patchable_function_entry)]
+#[inline(never)]
+fn regular(x: u64) -> u64 { x ^ 1 }
+#[inline(never)]
+#[unsafe(link_section = "hot_scalar")]
+fn custom(x: u64) -> u64 { x ^ 2 }
+#[inline(never)]
+#[patchable_function_entry(prefix_nops = 2, entry_nops = 3, section = "scalar_records")]
+fn padded(x: u64) -> u64 { x ^ 3 }
+fn main() {
+    let x = std::hint::black_box(42);
+    assert_eq!((regular(x), custom(x), padded(x)), (43, 40, 41));
+}
+"""
+ANNOTATED = """
+#[unsafe(link_section = "hot_swap")]
+#[patchable_function_entry(prefix_nops = 4, entry_nops = 6, section = "swap_records")]
+"""
+
+
+def check(host, env):
+    clif, = (host / "lib/rustlib/x86_64-unknown-linux-gnu/codegen-backends").glob(
+        "librustc_codegen_cranelift*.so")
+    env = dict(env, RUSTLE_CLIF_BACKEND=str(clif), RUSTLE_HOSTED="1")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+
+        def run(*cmd):
+            result = subprocess.run(cmd, cwd=root, text=True, env=env, capture_output=True,
+                                    timeout=120)
+            if result.returncode:
+                if not env.get("CI"):
+                    print(result.stderr[-2000:])
+                raise SystemExit(f"Quick section test failed at {Path(cmd[0]).name}")
+            return result
+
+        for step, expected in (("plain", 1), ("annotated", 0), ("restored", 1), ("global", 0)):
+            annotation = ANNOTATED if step == "annotated" else ""
+            (root / "quick.rs").write_text(SOURCE.replace("fn regular", annotation + "fn regular"))
+            flags = ["-Zpatchable-function-entry=8,3,global_records"] if step == "global" else []
+            result = run(host / "bin/rustc", "--edition=2024", "quick.rs", "--sysroot",
+                         env["RUSTLE_SYSROOT"], "-Zcodegen-backend=" + env["RUSTLE_BACKEND"],
+                         "-Ccodegen-units=1", "-Cincremental=inc", "-Copt-level=1",
+                         "-Cembed-bitcode=no", "-Clinker=gcc", "-Clinker-features=-lld",
+                         "-Clink-arg=-fuse-ld=bfd", *flags)
+            trace, = [json.loads(line[8:]) for line in result.stderr.splitlines()
+                      if line.startswith("rustle: {")]
+            if trace["llvm"] or trace["rattle_functions"] != expected:
+                raise SystemExit(f"Unexpected Quick partition after {step}")
+            run("./quick")
+            table = run("objdump", "-t", "quick").stdout.splitlines()
+
+            def symbol(name, section):
+                suffix = f"5quick{len(name)}{name}"
+                row, = [line.split() for line in table if line.endswith(suffix)]
+                if row[3] != section:
+                    raise SystemExit(f"Incorrect {name} section after {step}")
+                return int(row[0], 16)
+
+            def records(name):
+                (root / "records").unlink(missing_ok=True)
+                run("objcopy", "--dump-section", name + "=records", "quick")
+                raw = (root / "records").read_bytes()
+                return [int.from_bytes(raw[i:i+8], "little") for i in range(0, len(raw), 8)]
+
+            regular = symbol("regular", "hot_swap" if annotation else ".text")
+            custom = symbol("custom", "hot_scalar")
+            padded = symbol("padded", ".text")
+            if records("scalar_records") != [padded - 2]:
+                raise SystemExit(f"Incorrect scalar patch entry after {step}")
+            if annotation and records("swap_records") != [regular - 4]:
+                raise SystemExit("Incorrect entry after switching from Quick to Cranelift")
+            if step == "global" and not {regular - 3, custom - 3}.issubset(records("global_records")):
+                raise SystemExit("Global patchable entries did not cover ordinary scalar functions")
+    print("Mixed Quick and annotated scalar sections passed", flush=True)

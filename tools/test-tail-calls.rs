@@ -14,6 +14,13 @@ fn main() {
     std::thread::Builder::new()
         .stack_size(128 * 1024)
         .spawn(move || {
+            let mut out = [0; 2];
+            let a = unsafe { std::mem::transmute::<[u64; 4], __m256i>([1, 2, 3, 4]) };
+            let b = unsafe { std::mem::transmute::<[u64; 4], __m256i>([5, 6, 7, 8]) };
+            let result = vector_a(n, a, b, &mut out);
+            assert_eq!(*result, [6, 4]);
+            result[1] = 42;
+            assert_eq!(out, [6, 42]);
             assert_eq!(left(n, 1, 2, 3, 4, 5, 6, 7), (27, 1));
             assert_eq!(left(n - 1, 1, 2, 3, 4, 5, 6, 7), (21, 7));
             assert_eq!(line_a(n, Line([7; 8]), Line([9; 8])).0, [9; 8]);
@@ -205,3 +212,27 @@ macro_rules! aggregate {
 }
 aggregate!(line_a, line_b);
 aggregate!(line_b, line_a);
+
+// extern "tail" allows different signatures. Reorder two indirect SIMD
+// values while changing their lane type and forwarding a mutable reference.
+use std::arch::x86_64::{__m256d, __m256i};
+
+#[inline(never)]
+extern "tail" fn vector_a(n: usize, x: __m256i, y: __m256i, out: &mut [u64; 2]) -> &mut [u64; 2] {
+    if n == 0 {
+        let x = unsafe { std::mem::transmute::<__m256i, [u64; 4]>(x) };
+        let y = unsafe { std::mem::transmute::<__m256i, [u64; 4]>(y) };
+        *out = [x[1], y[3]];
+        return out;
+    }
+    let a = unsafe { std::mem::transmute::<__m256i, __m256d>(y) };
+    let b = unsafe { std::mem::transmute::<__m256i, __m256d>(x) };
+    become vector_b(out, a, n - 1, b)
+}
+
+#[inline(never)]
+extern "tail" fn vector_b(out: &mut [u64; 2], x: __m256d, n: usize, y: __m256d) -> &mut [u64; 2] {
+    let a = unsafe { std::mem::transmute::<__m256d, __m256i>(x) };
+    let b = unsafe { std::mem::transmute::<__m256d, __m256i>(y) };
+    become vector_a(n, a, b, out)
+}

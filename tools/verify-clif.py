@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory() as directory:
     for source in ("test-varargs.rs", "test-va-list.rs", "test-asm-labels.rs",
                    "test-asm-masks.rs", "test-asm-pressure.rs", "test-asm-rbx.rs",
                    "test-asm-wide.rs", "test-asm-unwind.rs", "test-tail-calls.rs",
-                   "test-const-pool.rs", "waker-clones.rs"):
+                   "test-const-pool.rs", "test-pair-transmute.rs", "waker-clones.rs"):
         for level in ("0", "3"):
             rustc("--edition=2024", "-Clinker=gcc", "-Clinker-features=-lld",
                   "-Clink-arg=-fuse-ld=bfd", "-Copt-level=" + level,

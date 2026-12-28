@@ -714,12 +714,16 @@ extern crate test;
                                             env=dict(env, RUSTLE_CLIF_VERSION=version),
                                             text=True, capture_output=True, timeout=15)
                     self.assertEqual(result.returncode == 0, success)
-            for mode, success in (("", True), ("=yes", True), ("=fentry", False), ("=fentry-record", False)):
+            for mode, success in (("", True), ("=yes", True), ("=fentry", False),
+                                  ("=fentry-record", False), ("=fentry-nop-record", False)):
                 with self.subTest(wrapper=wrapper.name, mcount=mode):
                     result = subprocess.run([wrapper, "echo", "-Zinstrument-mcount" + mode], cwd=self.root,
                                             env=dict(env, RUSTLE_CLIF_VERSION="Cranelift version: X (rustle-mcount-v1)"),
                                             text=True, capture_output=True, timeout=15)
                     self.assertEqual(result.returncode == 0, success)
+                    if not success:
+                        self.assertIn("fentry", result.stderr)
+                        self.assertIn("-Zinstrument-mcount=yes", result.stderr)
             for flags in (("-Clto=y",), ("--codegen", "lto=yes"), ("-Z", "thinlto=on"),
                           ("-Zdylib_lto",), ("-Zsplit-lto-unit=true",),
                           ("-Zinstrument_mcount=fentry",), ("-Zinstrument-xray=y",),

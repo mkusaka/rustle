@@ -9,6 +9,12 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     exec "$(dirname "$0")/clif-rustc" "$@"
 fi
 
+# Accept an ldd report on stdin or in a file. Keep resolved paths out of CI.
+rustle_unexpected_libraries() {
+    local names='libLLVM|libclang|liblld|libLTO|LLVMgold[.]|librustc_codegen_llvm'
+    grep -Eiq "(^|[[:space:]/])($names)[^/[:space:]]*([[:space:]]|$)|not found" "$@"
+}
+
 rustle_use_host_seed() {
     local seed=$1 expected=$2 triple=x86_64-unknown-linux-gnu
     local lib=$seed/lib/rustlib/$triple file deps version
@@ -21,7 +27,7 @@ rustle_use_host_seed() {
     # During the second step rustdoc has yet to be linked.
     for file in "$seed/bin/cargo" "$seed/bin/rustc" "${plugins[0]}"; do
         deps=$(ldd "$file") || return 1
-        if grep -Eiq 'libLLVM|libclang|not found' <<<"$deps"; then
+        if rustle_unexpected_libraries <<<"$deps"; then
             echo "Unexpected runtime dependency of seed ${file##*/}" >&2
             return 1
         fi

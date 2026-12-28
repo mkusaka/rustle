@@ -21,10 +21,11 @@ if [[ ${#candidates[@]} != 1 || ! -f "${candidates[0]}" ]]; then
     exit 1
 fi
 clif=${candidates[0]}
+source "$repo/tools/host-seed.sh"
 audit(){
     local deps
     deps=$(ldd "$1")
-    if grep -Eiq 'libLLVM|libclang|not found' <<<"$deps"; then
+    if rustle_unexpected_libraries <<<"$deps"; then
         echo "Unexpected runtime dependency of $(basename "$1")" >&2
         exit 1
     fi

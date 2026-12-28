@@ -94,7 +94,7 @@ cargo build --offline -j1
 probe="$CARGO_TARGET_DIR/debug/seed-check"
 ldd "$probe" >deps
 grep -q 'librustc_driver' deps
-if grep -Eiq 'libLLVM|libclang|not found' deps; then
+if rustle_unexpected_libraries deps; then
     echo "Unexpected runtime dependency in driver probe" >&2
     exit 1
 fi

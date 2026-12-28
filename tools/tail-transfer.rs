@@ -147,7 +147,11 @@ fn rustle_tail_transfer<'tcx>(
             || fn_abi.conv != fx.fn_abi.conv
             || !matches!(
                 fn_abi.conv,
-                CanonAbi::Rust | CanonAbi::RustCold | CanonAbi::RustPreserveNone | CanonAbi::C | CanonAbi::X86(X86Call::SysV64)
+                CanonAbi::Rust
+                    | CanonAbi::RustCold
+                    | CanonAbi::RustPreserveNone
+                    | CanonAbi::C
+                    | CanonAbi::X86(X86Call::SysV64)
             )
             || fx.tcx.sess.target.os != rustc_target::spec::Os::Linux
             || fx.pointer_type != types::I64
@@ -178,6 +182,7 @@ fn rustle_tail_transfer<'tcx>(
     }
     let mut values = Vec::new();
     let mut copies = Vec::new();
+    let mut vector_slots = Vec::new();
     let sret = matches!(fn_abi.ret.mode, PassMode::Indirect { .. });
     if sret != matches!(fx.fn_abi.ret.mode, PassMode::Indirect { .. }) {
         fx.tcx
@@ -213,23 +218,43 @@ fn rustle_tail_transfer<'tcx>(
             // A by-value indirect Rust argument is caller-owned storage
             // transferred to us. Reuse it for a matching parameter. Read
             // every source before writing any slot to allow permutations.
-            let Some(source) = fx.fn_abi.args.get(index) else {
-                fx.tcx.dcx().span_fatal(
-                    source_info.span,
-                    "tail call needs additional argument storage",
-                );
-            };
-            if !matches!(
-                source.mode,
-                PassMode::Indirect {
-                    mode: IndirectMode::Pointer,
-                    ..
-                }
-            ) || source.layout.ty != abi.layout.ty
-            {
-                fx.tcx
-                    .dcx()
-                    .span_fatal(source_info.span, "incompatible indirect tail argument");
+            // extern "tail" permits different signatures. A vector may
+            // change its lane type or argument position, but the storage
+            // must still be caller-owned by-value storage of the same
+            // layout. Never borrow a scalar pointer, reference or sret.
+            let vector = !ordinary && abi.layout.ty.is_simd();
+            let index = fx
+                .fn_abi
+                .args
+                .iter()
+                .enumerate()
+                .find_map(|(i, source)| {
+                    if !matches!(
+                        source.mode,
+                        PassMode::Indirect {
+                            mode: IndirectMode::Pointer,
+                            ..
+                        }
+                    ) {
+                        return None;
+                    }
+                    if vector {
+                        (source.layout.ty.is_simd()
+                            && source.layout.size == abi.layout.size
+                            && source.layout.align == abi.layout.align
+                            && !vector_slots.contains(&i))
+                        .then_some(i)
+                    } else {
+                        (i == index && source.layout.ty == abi.layout.ty).then_some(i)
+                    }
+                })
+                .unwrap_or_else(|| {
+                    fx.tcx
+                        .dcx()
+                        .span_fatal(source_info.span, "incompatible indirect tail argument")
+                });
+            if vector {
+                vector_slots.push(index);
             }
             let offset = usize::from(sret)
                 + fx.fn_abi.args[..index]

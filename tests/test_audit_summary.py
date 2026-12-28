@@ -26,3 +26,31 @@ class Summary(unittest.TestCase):
         self.assertEqual(json.loads(audit["failure_summary"](result)), {
             "exit": 1, "failed": 0, "tests": [], "stages": ["compiler"],
         })
+
+
+class Loader(unittest.TestCase):
+    def audit(self, line, strict=True):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "loader.10").write_text(
+                "calling init: stage/librustc_driver.so\n"
+                "calling init: stage/librustc_codegen_cranelift.so\n"
+                "calling init: stage/librustc_codegen_rustle.so\n")
+            (root / "loader.11").write_text("11: " + line + "\n")
+            return audit["audit_loader"](root, strict)
+
+    def test_gnu_and_unresolved_search(self):
+        for line in ("initialize program: bin/ld.bfd", "trying file=stage/libLLVM.so",
+                     "calling init: libLLVM-cache/libstd.so"):
+            self.assertFalse(self.audit(line))
+
+    def test_child_processes(self):
+        for line in ("initialize program: private/bin/rust-lld", "initialize program: bin/ld.lld",
+                     "initialize program: bin/clang++-19", "initialize program: bin/llvm-ar",
+                     "calling init: private/libLLVM-20.so", "calling init: lib/librustc_codegen_llvm.so",
+                     "calling init: lib/liblldELF.so", "calling init: lib/LLVMgold.so"):
+            with self.subTest(line=line):
+                self.assertTrue(self.audit(line, strict=False))
+                with self.assertRaisesRegex(RuntimeError, "^compiler subprocess used LLVM, Clang or LLD$"):
+                    self.audit(line)
