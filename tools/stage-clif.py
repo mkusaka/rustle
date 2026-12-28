@@ -5,7 +5,7 @@ import sys
 
 for script in (
     "check-intrinsics", "asm-linkage", "asm-identity", "asm-sysv", "asm-labels", "asm-masks",
-    "asm-pressure", "asm-rbx", "asm-wide", "emit-obj", "eh-personality",
+    "asm-pressure", "asm-rbx", "asm-wide", "asm-unwind", "emit-obj", "eh-personality",
     "varargs", "va-list", "target-features", "atomics", "tail-calls",
 ):
     subprocess.run([sys.executable, Path(__file__).with_name(script + ".py"), *sys.argv[1:]],

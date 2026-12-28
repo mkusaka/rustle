@@ -63,13 +63,55 @@ trap 'rm -rf -- "$tmp"' EXIT
 export CARGO_TARGET_DIR="$tmp/build" CARGO_BUILD_BUILD_DIR="$tmp/build"
 export RUSTC_WRAPPER="$repo/tools/clif-rustc" RUSTLE_BUILD_CLIF="$backend"
 export __CARGO_DEFAULT_LIB_METADATA=rustle-clif CARGO_INCREMENTAL=0
-unset CARGO_ENCODED_RUSTFLAGS RUSTC_WORKSPACE_WRAPPER
-# The host's tools bootstrap build scripts. No target units may use their std.
-export RUSTFLAGS="-Zforce-unstable-if-unmarked --sysroot=/dev/null -Zinline-mir -Zdisable-incr-comp-backend-caching"
+unset RUSTFLAGS RUSTC_WORKSPACE_WRAPPER
+# Keep host build scripts on their own std. Target source spans, panic
+# locations and metadata should not record the install or staging directory.
+# Cargo decodes unit separators, so a destination containing spaces is safe.
+target_flags=(-Zforce-unstable-if-unmarked --sysroot=/dev/null -Zinline-mir
+              -Zdisable-incr-comp-backend-caching
+              "--remap-path-prefix=$host=/rustle/compiler"
+              "--remap-path-prefix=$src=/rustle/library"
+              "--remap-path-prefix=$tmp=/rustle")
 if [[ $panic == abort ]]; then
-    RUSTFLAGS+=" -Cpanic=abort"
+    target_flags+=(-Cpanic=abort)
 fi
-cd "$src"
+CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; printf '%s' "${target_flags[*]}")
+export CARGO_ENCODED_RUSTFLAGS
+# Give Cargo a separate workspace, retaining read-only access to rust-src.
+# Only the staged copy of core needs a source change.
+python3 - "$src" "$tmp/library" <<'STAGE'
+from pathlib import Path
+import shutil
+import sys
+
+src, dst = map(Path, sys.argv[1:])
+unit = Path("core/src/cmp/bytewise.rs")
+def stage(path, out):
+    if Path(path).relative_to(src) == unit or Path(path).name in ("Cargo.toml", "Cargo.lock"):
+        shutil.copyfile(path, out)
+    else:
+        Path(out).symlink_to(path)
+
+shutil.copytree(src, dst, copy_function=stage, ignore=lambda path, names: ["vendor"] if Path(path) == src else [])
+(dst / "vendor").symlink_to(src / "vendor", target_is_directory=True)
+# Only the root vendor contains Cargo dependencies. The SIMD vendor
+# directory holds ordinary Rust modules that must remain in the overlay.
+simd = Path("portable-simd/crates/core_simd/src/vendor/x86.rs")
+if not (dst / simd).is_file() or not (dst / simd).samefile(src / simd):
+    raise SystemExit("Missing staged core_simd x86 vendor module")
+source = dst / unit
+text = source.read_text()
+marker = "is_bytewise_comparable!(bool, char, super::Ordering, crate::ascii::Char);"
+if text.count(marker) != 1 or "is_bytewise_comparable!(());" in text:
+    raise SystemExit("Unexpected core BytewiseEq definitions")
+source.write_text(text.replace(marker, marker + """
+
+// SAFETY: Unit has one value, identical layout on both sides, zero bytes,
+// no padding and no provenance. Its equality is exactly bytewise equality.
+// Other zero-sized types may have observable PartialEq implementations.
+is_bytewise_comparable!(());"""))
+STAGE
+cd "$tmp/library"
 # Optimizing the proc_macro bridge takes several minutes on debug Cranelift.
 # Keep runtime libraries optimized and lower the compiler-only bridge at O0.
 "$host/bin/cargo" build --locked --offline --quiet --release -j "${JOBS:-2}" \
@@ -113,15 +155,15 @@ if missing := required - artifacts:
     raise SystemExit(f"Missing target libraries: {sorted(missing)}")
 manifest = dict(version=subprocess.check_output([os.environ["RUSTC"], "-vV"], text=True).rstrip(),
                 backend="cranelift", backend_sha256=digest, target=target,
-                panic=panic, crates=sorted(artifacts))
+                panic=panic, crates=sorted(artifacts), unit_bytewise_eq=True)
 (root / "rustle-sysroot.json").write_text(json.dumps(manifest, indent=2) + "\n")
 PY
 # Validate the staged tree before exposing it to Cargo.
-flags=("-Cpanic=$panic")
+flags=("-Cpanic=$panic" --cfg rustle_unit_bytewise_eq)
 if [[ $panic == abort ]]; then
     flags+=(-Zpanic-abort-tests)
 fi
 "$RUSTC_WRAPPER" "$RUSTC" --sysroot "$tmp/staged" "${flags[@]}" --test "$repo/tools/sysroot-smoke.rs" -o smoke
-./smoke
+timeout 60 ./smoke
 mv -T "$tmp/staged" "$dest"
 echo "Installed Cranelift target libraries (panic=$panic). Set RUSTLE_SYSROOT to that directory."

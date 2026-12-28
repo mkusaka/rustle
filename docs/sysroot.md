@@ -56,3 +56,30 @@ RUSTLE_BOOTSTRAP_CLIF="$PWD/target/tools/librustc_codegen_cranelift.so" \
 The pairing tool compares the pinned compiler commit, release and target, verifies the producer backend digest and both version stamps, and copies the target libraries. It runs the allocation, libtest and unwind checks using the consumer compiler. It also compiles a procedural macro, loads it into the consumer compiler and runs an application that invokes it. Only a successful run publishes the directory.
 
 The original `rustle-sysroot.json` stays byte-for-byte intact. A separate `rustle-consumer.json` records the consumer compiler identity and backend digest and identifies the original manifest by SHA-256. After activating a portable build for that host, set `RUSTLE_SYSROOT` to the absolute path of the paired directory to use it. Pairing is a compatibility check. It does not certify the origins of untrusted libraries or establish ABI compatibility for every crate. A paired build still uses a stage-0 compiler when producing the target libraries.
+
+## Comparing the Rust library suites
+
+The portable builder stages the source tree separately. In that copy,
+unit values implement the internal bytewise equality marker. Every pair
+of units compares equal, so this lets the standard slice comparison
+check the lengths without traversing up to `usize::MAX` elements. The
+optimization excludes other zero-sized types, which can implement
+custom equality. The [sysroot smoke tests](../tools/sysroot-smoke.rs)
+exercise both cases. The producer manifest records `unit_bytewise_eq`.
+The compiler also remaps source paths in target metadata and diagnostics.
+This does not remove paths embedded explicitly as string data.
+
+After building a fresh portable host and target library, run the comparison
+in the repository from a shell with the pinned rustup nightly and rust-src.
+
+```sh
+python3 tools/test-rust-library.py --suite coretests
+python3 tools/test-rust-library.py --suite alloctests
+```
+
+The runner copies the upstream test packages unchanged, resolves the three
+vendored dependencies offline and compares test names and outcomes with
+stock rustc. The control enables optimization for the maximal unit-slice
+tests. The Rustle side uses the development profile and checks the loader
+trace as well as the code generation observations. The runner targets the main
+`coretests` and `alloctests` integration tests. Other rustc suites are outside this check.

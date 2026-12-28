@@ -871,6 +871,30 @@ fn packed512() {
         let lanes: __m512i = transmute(v);
         let old = _mm512_set1_epi32(-1);
         let mask = black_box(0x8005_u16);
+        // Only the three active lanes may be accessed. Check the bytes
+        // before and after each unaligned destination as well.
+        let mut buffer = [-2i32; 5];
+        _mm512_mask_compressstoreu_epi32(buffer.as_mut_ptr().add(1), mask, lanes);
+        assert_eq!(buffer, [-2, v[0], v[2], v[15], -2]);
+        let loaded: [i32; 16] = transmute(_mm512_mask_expandloadu_epi32(
+            old,
+            mask,
+            buffer.as_ptr().add(1),
+        ));
+        assert_eq!(
+            loaded,
+            from_fn(|i| if mask & (1 << i) == 0 { -1 } else { v[i] })
+        );
+        let mut narrow = [7i8; 18];
+        _mm512_mask_cvtsepi32_storeu_epi8(
+            narrow.as_mut_ptr().add(1),
+            mask,
+            _mm512_set1_epi32(-300),
+        );
+        assert_eq!(
+            narrow,
+            from_fn(|i| if matches!(i, 1 | 3 | 16) { -128 } else { 7 })
+        );
         let compact: [i32; 16] = transmute(_mm512_mask_compress_epi32(old, mask, lanes));
         assert_eq!(compact[..3], [v[0], v[2], v[15]]);
         assert_eq!(compact[3..], [-1; 13]);

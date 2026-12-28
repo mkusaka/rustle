@@ -25,14 +25,14 @@ def require(value, message):
         raise RuntimeError(message)
 
 
-def run(root, env, args, data="", *, strict=False):
+def run(root, env, args, data="", *, strict=False, timeout=900):
     with tempfile.TemporaryDirectory() as tmp:
         logs = Path(tmp)
         child = dict(env, LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(logs / "loader"))
         cargo = [env["AUDIT_CARGO"]] if "AUDIT_CARGO" in env else ["cargo", NIGHTLY]
         result = subprocess.run([*cargo, "rustle", *args, "--offline", "--locked"],
                                 text=True, input=data, capture_output=True, cwd=root, env=child,
-                                timeout=900)
+                                timeout=timeout)
         if result.returncode and not env.get("CI"):
             print(result.stderr[-3000:])
         require(result.returncode == 0, "Rustle build or execution failed")

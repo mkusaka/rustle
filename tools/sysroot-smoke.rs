@@ -26,3 +26,30 @@ fn catches_panics() {
     }));
     assert!(dropped && result.is_err());
 }
+
+#[cfg(rustle_unit_bytewise_eq)]
+#[test]
+fn maximal_unit_slices() {
+    let mut left: &[()] = &[(); usize::MAX];
+    let right: &[()] = &[(); usize::MAX];
+    assert!(left == right);
+    assert!(left != &right[1..]);
+    assert!(left.split_off(usize::MAX..).unwrap().is_empty());
+    assert!(left == right);
+    let mut writable: &mut [()] = &mut [(); usize::MAX];
+    assert!(writable.split_off_mut(..usize::MAX).unwrap() == right);
+    assert!(writable.is_empty());
+    assert!([(); 8] == [(); 8]);
+}
+
+#[test]
+fn custom_zero_sized_equality() {
+    struct NeverEqual;
+    impl PartialEq for NeverEqual {
+        fn eq(&self, _: &Self) -> bool {
+            false
+        }
+    }
+    let values: &[NeverEqual] = &[NeverEqual, NeverEqual];
+    assert!(values != &[NeverEqual, NeverEqual][..]);
+}

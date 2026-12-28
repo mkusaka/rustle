@@ -370,6 +370,22 @@ def simd(root):
     name = "avx512bf16.mask.cvtneps2bf16.128"
     operations[name] = "vcvtneps2bf16 xmm1{k1}, xmm0"
     controls[name] = "Mask"
+    for bits, reg in ((128, "xmm"), (256, "ymm"), (512, "zmm")):
+        for width in ("ps", "pd", "d", "q", "w", "b"):
+            prefix = "v" if width.startswith("p") else "vp"
+            name = f"avx512.mask.compress.store.{width}.{bits}"
+            operations[name] = f"{prefix}compress{width} [rax]{{k1}}, {reg}1"
+            controls[name] = "Store"
+            name = f"avx512.mask.expand.load.{width}.{bits}"
+            operations[name] = f"{prefix}expand{width} {reg}1{{k1}}, [rax]"
+            controls[name] = "Load"
+        for width in ("dw", "db", "qw", "qb", "qd", "wb"):
+            for op in ("pmov", "pmovs", "pmovus"):
+                if width == "wb" and (op == "pmov" or bits != 512):
+                    continue
+                name = f"avx512.mask.{op}.{width}.mem.{bits}"
+                operations[name] = f"v{op}{width} [rax]{{k1}}, {reg}1"
+                controls[name] = "Store"
     if any(f'"llvm.x86.{name}"' in text for name in operations):
         raise SystemExit("Unexpected hardware SIMD lowering, check compiler revision")
     arms = []
@@ -379,15 +395,17 @@ def simd(root):
         mode = controls.get(name, "Byte" if byte else "Plain")
         arms.append(f'        "llvm.x86.{name}" => ("{op}", Mode::{mode}),')
     replace(entry, r"""
-    enum Mode { Plain, Mask, Byte, Current, Sae, Round }
+    #[derive(Clone, Copy)]
+    enum Mode { Plain, Mask, Load, Store, Byte, Current, Sae, Round }
     let (op, mode) = match intrinsic {
 """ + "\n".join(arms) + r"""
         _ => ("", Mode::Plain),
     };
     if !op.is_empty() {
         use X86InlineAsmReg as Reg;
-        let masked = matches!(mode, Mode::Mask);
-        let (args, suffix) = if matches!(mode, Mode::Plain | Mode::Mask) {
+        let memory = matches!(mode, Mode::Store | Mode::Load);
+        let masked = memory || matches!(mode, Mode::Mask);
+        let (args, suffix) = if masked || matches!(mode, Mode::Plain) {
             (args, String::new())
         } else {
             let (imm, args) = args.split_last().unwrap();
@@ -406,17 +424,25 @@ def simd(root):
             };
             (args, suffix)
         };
-        let slot = CPlace::new_stack_slot(fx, ret.layout());
-        let ptr = slot.to_ptr().get_addr(fx);
+        let slot = (!matches!(mode, Mode::Store)).then(|| CPlace::new_stack_slot(fx, ret.layout()));
         let input = |r, value| CInlineAsmOperand::In {
             reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(r)), value,
         };
-        let mut operands = vec![input(Reg::cx, ptr)];
+        let mut operands = Vec::new();
+        if let Some(slot) = slot {
+            operands.push(input(Reg::cx, slot.to_ptr().get_addr(fx)));
+        }
         let wide = intrinsic.ends_with(".256");
         let mut asm = String::new();
         for (i, arg) in args.iter().enumerate() {
             let (reg, addr) = [(Reg::ax, "rax"), (Reg::dx, "rdx"), (Reg::si, "rsi")][i];
             let value = codegen_operand(fx, &arg.node);
+            if memory && i == 0 {
+                // Do not eagerly load the full vector. Only enabled lanes
+                // may be accessible, and a zero mask must not touch memory.
+                operands.push(input(reg, value.load_scalar(fx)));
+                continue;
+            }
             if masked && i == 2 {
                 // Low mask bits map to low lanes. KMOVW only needs AVX512F,
                 // while wider masks accompany byte and word instructions.
@@ -442,6 +468,7 @@ def simd(root):
             asm.push_str(&format!("{load}{i}, [{addr}]\n"));
         }
         let store = match ret.layout().size.bytes() {
+            0 if slot.is_none() => "",
             4 => "mov [rcx], eax",
             8 => "mov [rcx], rax",
             16 if masked => "vmovups [rcx], xmm1",
@@ -457,8 +484,10 @@ def simd(root):
         codegen_inline_asm_inner(
             fx, &[InlineAsmTemplatePiece::String(asm.into())], &operands, InlineAsmOptions::NOSTACK,
         );
-        let result = slot.to_cvalue(fx);
-        ret.write_cvalue(fx, result);
+        if let Some(slot) = slot {
+            let result = slot.to_cvalue(fx);
+            ret.write_cvalue(fx, result);
+        }
         let dest = target.expect("SIMD instructions return");
         let ret_block = fx.get_block(dest);
         fx.bcx.ins().jump(ret_block, &[]);

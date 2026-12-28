@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory() as directory:
     binary = Path(directory) / "varargs"
     for source in ("test-varargs.rs", "test-va-list.rs", "test-asm-labels.rs",
                    "test-asm-masks.rs", "test-asm-pressure.rs", "test-asm-rbx.rs",
-                   "test-asm-wide.rs", "test-tail-calls.rs"):
+                   "test-asm-wide.rs", "test-asm-unwind.rs", "test-tail-calls.rs"):
         for level in ("0", "3"):
             rustc("--edition=2024", "-Clinker=gcc", "-Clinker-features=-lld",
                   "-Clink-arg=-fuse-ld=bfd", "-Copt-level=" + level,
