@@ -23,6 +23,8 @@ cargo [+toolchain] rustle daemon start|status|stop
 Set RUSTLE_BACKEND to the dylib built with the selected rustc.
 Set RUSTLE_TOOLCHAIN to explicitly select a different rustup rustc for this Cargo.
 Set RUSTLE_OHM_MIR=1 for the experimental single-bin Ohm MIR text bridge.
+Set RUSTLE_MODE=daemon to keep incremental compiler state and RUSTLE_TRACE=1 for counters.
+Set RUSTLE_ENGINE=baseline or verified with RUSTLE_VERIFIED for reference builds.
 Only dev builds on x86_64-unknown-linux-gnu are supported.
 """
 
@@ -136,19 +138,20 @@ def configure(env, doctor=False):
         key.update(path.read_bytes())
     for name in ("RUSTLE_TOOLCHAIN", "RUSTLE_ENGINE", "RUSTLE_MODE", "RUSTLE_RATTLE", "RUSTLE_SOCKET"):
         key.update(name.encode() + b"=" + env.get(name, "").encode() + b"\0")
-    if env.get("RUSTLE_CORE"):
-        core = Path(env["RUSTLE_CORE"]).resolve()
-        env["RUSTLE_CORE"] = str(core)
-        key.update(file_identity(core))
-    if env.get("RUSTLE_RATTLE") or shutil.which("rattle"):
-        path = shutil.which(env.get("RUSTLE_RATTLE", "rattle"))
-        if not path:
-            raise Error("RUSTLE_RATTLE is not executable")
-        env["RUSTLE_RATTLE"] = str(Path(path).resolve())
-        key.update(file_identity(Path(path).resolve()))
-        if doctor:
-            print("Rattle sha256:", sha256(Path(path)))
+    engine = env.get("RUSTLE_ENGINE", "rattle")
+    if engine not in ("rattle", "verified", "baseline"):
+        raise Error("unknown RUSTLE_ENGINE")
+    if engine != "rattle" and env.get("RUSTLE_MODE") == "daemon":
+        raise Error("verified engines only support oneshot")
+    variable, default = (("RUSTLE_RATTLE", "rattle") if engine == "rattle"
+                         else ("RUSTLE_VERIFIED", "verified"))
+    path = shutil.which(env.get(variable, default))
+    if not path:
+        raise Error(f"set {variable} to the {default} executable")
+    env[variable] = str(Path(path).resolve())
+    key.update(file_identity(Path(path).resolve()))
     if doctor:
+        print(default, "sha256:", sha256(Path(path)))
         print("backend sha256:", sha256(backend), flush=True)
     return key.hexdigest()[:20]
 

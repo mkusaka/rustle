@@ -87,7 +87,7 @@ pub fn program(tcx: TyCtxt<'_>) -> String {
         .map(|(n, f)| format!(r#""{n}":{f}"#))
         .collect::<Vec<_>>()
         .join(",");
-    format!(r#"{{"functions":{{{definitions}}},"entry":"entry"}}"#)
+    format!(r#"{{"version":1,"functions":{{{definitions}}},"entry":"entry"}}"#)
 }
 
 struct Graph<'tcx> {

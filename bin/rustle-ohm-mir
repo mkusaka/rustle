@@ -98,7 +98,7 @@ def convert(text):
             continue
         fn = functions[name] = parse(*defs[name])
         pending.extend(bb[-1][2] for bb in fn["blocks"] if bb and bb[-1][0] == "call")
-    return dict(functions=functions, entry="entry")
+    return dict(version=1, functions=functions, entry="entry")
 
 
 def run(compiler, *flags):

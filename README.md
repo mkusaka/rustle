@@ -65,4 +65,27 @@ python3 tools/bench.py --ohm
 
 Check for skips when tools are missing. Tests cover all 256 byte inputs against stock rustc, Cargo dependencies and host tools, worker failure, rollback and machine-code stability across a 100-function edit. Identical bytes do not establish that compilation work was skipped.
 
-The benchmark alternates a leaf edit in a two-function package and checks every exit status. It times Cargo through process exit after two warmups, with 30 samples per mode. The LLVM executable uses a minimal syscall entry while Rustle uses Rattle startup. This is a small end-to-end experiment. The daemon has not shown a speedup here and remains opt-in.
+The benchmark alternates a leaf edit in a two-function package and checks every exit status. It times Cargo through process exit after two warmups, with 30 samples per mode. The LLVM executable uses a minimal syscall entry while Rustle uses Rattle startup. This is a small end-to-end experiment. The daemon has not consistently beaten a single-shot build or stock LLVM here and remains opt-in. Phase medians cover Rustle lowering, the Rattle build including linking, and atomic publication. They exclude Cargo, rustc and startup costs.
+
+### Reference compilation
+
+With the upstream `verified` CLI, Rustle can also round-trip an explicit Rattle MirFile. Both reference modes are single-shot. The upstream frontend builds the Units, entry ID, limits and hints from the generated source. The compiler runs with `--unproved` even when its executable is named `verified`.
+
+```sh
+export RUSTLE_VERIFIED="$(command -v verified)"
+RUSTLE_ENGINE=baseline cargo +nightly-2026-11-13 rustle doctor
+RUSTLE_ENGINE=verified cargo +nightly-2026-11-13 rustle run --manifest-path examples/workspace/Cargo.toml -p demo
+python3 -m unittest discover -s tests -p test_verified.py -v
+```
+
+To build this CLI from a trusted upstream checkout containing the sibling directories `rattle`, `antt` and `x86-model`, set `UPSTREAM` to the parent of those directories. The helper runs upstream bootstrap scripts and regenerates files inside the checkout's build directory.
+
+```sh
+cargo +nightly-2026-11-13 build --manifest-path "$UPSTREAM/antt/Cargo.toml" --locked -p antt
+export PATH="$UPSTREAM/antt/target/debug:$PATH"
+mkdir -p target
+tools/build-verified.sh "$UPSTREAM/rattle" target/verified
+export RUSTLE_VERIFIED="$PWD/target/verified"
+```
+
+The baseline uses `verified compile --unproved --baseline`, while the second mode uses the compiler's default dev configuration. The optional reference test checks a native Rattle example, a generated scalar program and rejection of a truncated MirFile.

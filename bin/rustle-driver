@@ -13,16 +13,25 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from rustle import daemon
-from rustle.codegen import lower
+from rustle.codegen import lower, validate_calls
 from rustle.engine import Rattle
 
 
 def main(args):
-    binary = shutil.which(os.environ.get("RUSTLE_RATTLE", "rattle"))
+    engine = os.getenv("RUSTLE_ENGINE", "rattle")
+    if engine not in ("rattle", "verified", "baseline"):
+        raise ValueError("expected RUSTLE_ENGINE=rattle, verified or baseline")
+    binary = (shutil.which(os.environ.get("RUSTLE_RATTLE", "rattle")) if engine == "rattle"
+              else shutil.which(os.environ.get("RUSTLE_VERIFIED", "verified")))
     base = Path(os.environ.get("XDG_RUNTIME_DIR", tempfile.gettempdir()))
     socket = Path(os.environ.get("RUSTLE_SOCKET", base / f"rustle-{os.getuid()}" / "rustled.sock")).absolute()
     if args[0] == "daemon" and args[1] in ("status", "stop"):
         return daemon.control(socket, args[1])
+    if engine != "rattle":
+        if args[0] == "daemon" or os.getenv("RUSTLE_MODE") == "daemon":
+            raise ValueError("verified engines only support oneshot")
+        if not binary:
+            raise ValueError("set RUSTLE_VERIFIED to the upstream verified executable")
     if not binary:
         raise ValueError("set RUSTLE_RATTLE to an executable Rattle compiler")
     binary = str(Path(binary).resolve())
@@ -58,6 +67,7 @@ def main(args):
         return start()
     ir, output = args
     data = json.loads(Path(ir).read_text())
+    validate_calls(data)
     functions = {k: json.dumps(v, sort_keys=True, separators=(",", ":"))
                  for k, v in data["functions"].items()}
     params = (identity, functions, output)
@@ -66,7 +76,12 @@ def main(args):
             raise RuntimeError("stale daemon, run cargo rustle daemon stop")
         stats = daemon.build(socket, *params, entry=data["entry"])
     else:
-        stats = daemon.Cache(lower, Rattle(binary, False)).build(*params, entry=data["entry"])
+        if engine == "rattle":
+            linker = Rattle(binary, False)
+        else:
+            from rustle.verified import Verified
+            linker = Verified(binary, baseline=engine == "baseline")
+        stats = daemon.Cache(lower, linker).build(*params, entry=data["entry"])
     if os.getenv("RUSTLE_TRACE") == "1":
         print("rustle: " + json.dumps(stats), file=sys.stderr)
 

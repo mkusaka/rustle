@@ -57,6 +57,19 @@ class Differential(unittest.TestCase):
         operations = {ins[0] for f in functions.values() for bb in f["blocks"] for ins in bb}
         self.assertTrue({"call", "gt", "xor", "branch", "return"} <= operations)
 
+    @unittest.skipUnless(shutil.which(os.getenv("RUSTLE_RATTLE", "rattle")), "Rattle required")
+    def test_two_instances(self):
+        graph = self.emit(PREFIX + """
+#[inline(never)]
+fn identity<T>(x: T) -> T { x }
+pub fn entry() -> u8 {
+    if identity(true) { identity(42) } else { 0 }
+}
+""")
+        self.assertEqual(len(graph), 3)
+        self.assertEqual({f["locals"][0] for k, f in graph.items() if k != "entry"}, {"bool", "u8"})
+        self.assertEqual(subprocess.run([self.out], timeout=5).returncode, 42)
+
     def test_no_partial_output(self):
         self.out.write_bytes(b"previous")
         for source, message in [

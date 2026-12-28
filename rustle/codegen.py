@@ -92,3 +92,26 @@ def lower(name, body):
 
 def source(objects, entry):
     return "\n".join(objects[k] for k in sorted(objects)) + f"\nfn main() -> u8 {{ {name_of(entry)}() }}\n"
+
+
+def validate_calls(data):
+    """Check cross-crate signatures before contacting a compiler worker."""
+    if not isinstance(data, dict) or data.get("version") != 1:
+        raise ValueError("unsupported Rustle IR version")
+    functions = data["functions"]
+    entry = functions[data["entry"]]
+    if entry["args"] != 0 or entry["locals"][0] != "u8":
+        raise ValueError("expected fn entry() -> u8")
+    for name, body in functions.items():
+        types = body["locals"]
+        for block in body["blocks"]:
+            term = block[-1]
+            if term[0] != "call":
+                continue
+            _, dst, target, args, _ = term
+            if target not in functions:
+                raise ValueError(f"{name}: unresolved call to {target}")
+            callee = functions[target]
+            actual = [types[index(i, len(types))] for i in [dst, *args]]
+            if actual != callee["locals"][:1 + callee["args"]]:
+                raise ValueError(f"{name}: incompatible call to {target}")

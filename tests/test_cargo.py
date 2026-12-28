@@ -172,6 +172,14 @@ class CargoIntegration(unittest.TestCase):
         self.assertEqual((stats["sent"], stats["reused"]), (1, 2))
         self.assertEqual((stats["link"], stats["publish"]), ("incremental", "patch"))
         self.assertGreater(stats["patch_bytes"], 0)
+        # Use only the private daemon started by this test.
+        pid = json.loads(self.cargo("daemon", "status").stdout)["pid"]
+        os.kill(pid, 9)
+        leaf.write_text(leaf.read_text().replace("else { 7 }", "else { 3 }"))
+        recovered = self.cargo("run", expected=42)
+        trace = next(s for s in recovered.stderr.splitlines() if s.startswith("rustle: {"))
+        stats = json.loads(trace[len("rustle: "):])
+        self.assertEqual((stats["sent"], stats["link"]), (3, "full"))
 
     @unittest.skipUnless(OHM, "Ohm required")
     def test_ohm_cargo_nightly_compiler(self):

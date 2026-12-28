@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
-from rustle.codegen import lower
+from rustle.codegen import lower, validate_calls
 from rustle.daemon import Cache
 from rustle.engine import Rattle
 
@@ -36,3 +36,15 @@ class Codegen(unittest.TestCase):
                                  [op, 0, 0, 1], ["return", 0])
                 Cache(lower, Rattle(RATTLE, False)).build("test", {"entry": value}, output)
                 self.assertEqual(subprocess.run([output], timeout=5).returncode, expected)
+
+    def test_reject_incompatible_manifest(self):
+        caller = json.loads(function(["call", 0, "callee", [], 0]))
+        graph = dict(version=1, entry="entry", functions={"entry": caller})
+        with self.assertRaisesRegex(ValueError, "unresolved"):
+            validate_calls(graph)
+        graph["functions"]["callee"] = dict(args=0, locals=["bool"], blocks=[])
+        with self.assertRaisesRegex(ValueError, "incompatible"):
+            validate_calls(graph)
+        graph["version"] = 2
+        with self.assertRaisesRegex(ValueError, "version"):
+            validate_calls(graph)

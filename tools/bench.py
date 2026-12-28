@@ -64,6 +64,8 @@ pub fn entry() -> u8 { choose(41) }
             elapsed = (time.monotonic_ns() - start) / 1e6
             if proc.returncode != (41 ^ mask):
                 raise RuntimeError(f"{mode}: unexpected exit {proc.returncode}: {proc.stderr}")
+            if i == 0:
+                cold = elapsed
             if i >= 2:
                 timings.append(elapsed)
                 traces.extend(json.loads(line[8:]) for line in proc.stderr.splitlines()
@@ -71,7 +73,10 @@ pub fn entry() -> u8 { choose(41) }
         if mode == "daemon" and (len(traces) != count or any(
                 t["sent"] != 1 or t["reused"] != 1 or t["link"] != "incremental" for t in traces)):
             raise RuntimeError(f"incremental path not exercised: {traces[:1]}")
-        print(json.dumps(dict(mode=mode, frontend="ohm" if ohm else "nightly", samples=count,
+        phases = {k: round(statistics.median(t[k] for t in traces) / 1e6, 3)
+                  for k in ("compile_ns", "link_ns", "publish_ns") if traces}
+        phases = {k.removesuffix("_ns"): v for k, v in phases.items()}
+        print(json.dumps(dict(mode=mode, cold_ms=round(cold, 2), median_phase_ms=phases, frontend="ohm" if ohm else "nightly", samples=count,
                               median_ms=round(statistics.median(timings), 2),
                               p95_ms=round(sorted(timings)[math.ceil(.95 * count)-1], 2),
                               patch_count=sum(t["publish"] == "patch" for t in traces),
