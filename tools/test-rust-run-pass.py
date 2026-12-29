@@ -9,6 +9,9 @@ import re
 import runpy
 import subprocess
 import tempfile
+import tarfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 
 ROOT = Path(__file__).resolve().parents[1]
 AUDIT = runpy.run_path(str(ROOT / "tools/verify-cranelift.py"))
@@ -555,6 +558,54 @@ def compare(case, sources, host, product, stock=None):
         return sum(t["rattle_functions"] for t in traces)
 
 
+
+def discover(archive):
+    """Select additional self-contained run-pass binaries from the same pin."""
+    known = {name.partition(":")[0] for name in [*CASES, *MODULES, *AUXILIARY]}
+    counts = Counter()
+    files = {}
+    with archive.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != SHA256:
+            raise RuntimeError("Rust source archive checksum mismatch")
+        stream.seek(0)
+        with tarfile.open(fileobj=stream, mode="r|xz") as source:
+            for member in source:
+                prefix = "rustc-nightly-src/tests/ui/"
+                if not member.isfile() or not member.name.startswith(prefix) or not member.name.endswith(".rs"):
+                    continue
+                name = member.name[len(prefix):]
+                body = source.extractfile(member).read()
+                if not re.search(rb"^//@[ \t]*run-pass[ \t]*\r?$", body, re.M):
+                    continue
+                if name in known:
+                    counts["curated"] += 1
+                    continue
+                try:
+                    options(body, "")
+                except (RuntimeError, UnicodeError):
+                    counts["directive_or_encoding"] += 1
+                    continue
+                if (not re.fullmatch(r"[a-zA-Z0-9_./-]+", name)
+                        or "auxiliary" in Path(name).parts or ".." in Path(name).parts
+                        or re.search(rb"\bmod\s+\w+\s*;|\binclude(?:_str|_bytes)?\s*!|#!\s*\[crate_(name|type)", body)):
+                    counts["external_source_or_crate_settings"] += 1
+                    continue
+                if "ui/" + name in files:
+                    raise RuntimeError("Duplicate Rust test entry")
+                files["ui/" + name] = body
+    if not files:
+        raise RuntimeError("No additional standalone Rust cases")
+    print(json.dumps(dict(discovered=len(files), outside_selection=counts)), flush=True)
+    return files
+
+
+def check_one(case, sources, host, product, stock):
+    try:
+        return compare(case, sources, host, product, stock), None
+    except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        return 0, str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path, help="2026-11-13 rustc-nightly-src.tar.xz")
@@ -564,6 +615,8 @@ def main():
                         help="also run C ABI, minisimd and assembly revision tests")
     parser.add_argument("--ohm", type=Path, help="installed Ohm driver with cargo-rustle")
     parser.add_argument("--control-host", type=Path, help="pinned LLVM nightly for --ohm")
+    parser.add_argument("--additional", action="store_true",
+                        help="run additional standalone upstream cases outside the curated suite")
     opts = parser.parse_args()
     if bool(opts.ohm) != bool(opts.control_host):
         parser.error("--ohm and --control-host must be used together")
@@ -577,22 +630,27 @@ def main():
             probe(stock, None, Path(folder))
     cases = CASES + list(MODULES) + (AUXILIARY if opts.auxiliary else [])
     try:
-        sources = read_cases(opts.archive, cases)
+        if opts.additional:
+            sources = discover(opts.archive)
+            cases = sorted(name.removeprefix("ui/") for name in sources)
+        else:
+            sources = read_cases(opts.archive, cases)
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from None
     except OSError:
         raise SystemExit("Cannot read the source archive or run GNU tar") from None
     passed = quick = 0
-    for name in cases:
-        try:
-            quick += compare(name, sources, host, opts.portable.resolve(), stock)
-        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
-            reason = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
-            print(f"FAILED {name}: {reason}", flush=True)
-        else:
-            passed += 1
-            print(f"ok {name}", flush=True)
-    print(json.dumps(dict(suite="rust-ui-run-pass", cases=len(cases), passed=passed,
+    with ThreadPoolExecutor(max_workers=2 if opts.additional else 1) as pool:
+        product = opts.portable.resolve()
+        results = pool.map(lambda case: check_one(case, sources, host, product, stock), cases)
+        for name, (count, reason) in zip(cases, results, strict=True):
+            if reason is not None:
+                print(f"FAILED {name}: {reason}", flush=True)
+            else:
+                quick += count
+                passed += 1
+                print(f"ok {name}", flush=True)
+    print(json.dumps(dict(suite="rust-ui-additional" if opts.additional else "rust-ui-run-pass", cases=len(cases), passed=passed,
                           compiler="ohm" if stock else "portable",
                           failed=len(cases) - passed, quick_functions=quick)))
     if passed != len(cases):

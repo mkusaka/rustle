@@ -98,7 +98,7 @@ jobs:
   portable:
     if: "!startsWith(github.ref, 'refs/heads/ci/cli-check-')"
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (inputs.reseed || github.ref == 'refs/heads/ci/reseed' || github.ref == 'refs/heads/ci/reseed-std' || startsWith(github.ref, 'refs/heads/ci/portable-seed-') || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/ci/first-clif-')) && 360 || (github.ref == 'refs/heads/ci/optimized' || startsWith(github.ref, 'refs/heads/ci/perf-')) && 180 || 90 }}
+    timeout-minutes: ${{ startsWith(github.ref, 'refs/heads/ci/language-all-') && 240 || (inputs.reseed || github.ref == 'refs/heads/ci/reseed' || github.ref == 'refs/heads/ci/reseed-std' || startsWith(github.ref, 'refs/heads/ci/portable-seed-') || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/ci/first-clif-')) && 360 || (github.ref == 'refs/heads/ci/optimized' || startsWith(github.ref, 'refs/heads/ci/perf-')) && 180 || 90 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -185,6 +185,9 @@ jobs:
       - name: Compare upstream Rust language fixtures with LLVM
         if: env.RUSTLE_HOST_ARCHIVE != ''
         run: python3 tools/test-rust-run-pass.py "$RUSTLE_HOST_ARCHIVE" --auxiliary
+      - name: Compare additional standalone run-pass fixtures with LLVM
+        if: startsWith(github.ref, 'refs/heads/ci/language-all-')
+        run: python3 tools/test-rust-run-pass.py "$RUSTLE_HOST_ARCHIVE" --additional
       - name: Compare portable SIMD behavior with LLVM
         if: startsWith(github.ref, 'refs/heads/ci/simd-')
         run: python3 tools/test-simd-workspace.py --fetch
