@@ -179,14 +179,14 @@ def fingerprint(root):
             for p in root.rglob("*") if p.is_file() and "target" not in p.relative_to(root).parts}
 
 
-def compare_tests(src, stdout, skip_unwind, args, *, rustflags=None, stock=None):
+def llvm_control(src, args, *, rustflags=None, stock=None, data=""):
     # The LLVM control must never share Cargo artifacts with the audited run.
     with tempfile.TemporaryDirectory() as target:
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith(("RUSTC", "RUSTLE_", "CARGO_BUILD_", "RUSTDOC"))
-               and k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")}
-        if rustflags:
-            env["RUSTFLAGS"] = rustflags
+               if not k.startswith(("RUSTC", "RUSTLE_", "CARGO_BUILD_", "RUSTDOC", "CARGO_ENCODED_"))
+               and k != "RUSTFLAGS"}
+        env["RUSTFLAGS"] = ((rustflags or "") + " -Zcodegen-backend=llvm").strip()
+        env["RUSTDOCFLAGS"] = "-Zcodegen-backend=llvm"
         command = ["cargo", NIGHTLY]
         if stock:
             command = [stock / "bin/cargo"]
@@ -195,16 +195,22 @@ def compare_tests(src, stdout, skip_unwind, args, *, rustflags=None, stock=None)
                        CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0",
                        LD_LIBRARY_PATH=f"{stock}/lib:{stock}/lib/rustlib/{BENCH['TARGET']}/lib")
         control = subprocess.run([*command, *args, "--offline", "--locked"],
-                                 cwd=src, text=True, capture_output=True, timeout=400,
+                                 cwd=src, input=data, text=True, capture_output=True, timeout=400,
                                  env=dict(env, CARGO_TARGET_DIR=target))
         require(control.returncode == 0, "LLVM control failed")
-        def names(output):
-            return sorted(re.findall(r"^test (.+) \.\.\. (ok|ignored|FAILED)", output, re.M))
-        expected = names(control.stdout)
-        if skip_unwind:
-            expected.remove(("tests::destructor_on_unwind", "ok"))
-        require(expected and expected == names(stdout), "test names or outcomes differ from LLVM")
-        return len(expected)
+        return control.stdout
+
+
+def compare_tests(src, stdout, skip_unwind, args, *, rustflags=None, stock=None):
+    output = llvm_control(src, args, rustflags=rustflags, stock=stock)
+
+    def names(output):
+        return sorted(re.findall(r"^test (.+) \.\.\. (ok|ignored|FAILED)", output, re.M))
+    expected = names(output)
+    if skip_unwind:
+        expected.remove(("tests::destructor_on_unwind", "ok"))
+    require(expected and expected == names(stdout), "test names or outcomes differ from LLVM")
+    return len(expected)
 
 
 def validate(opts):
@@ -342,10 +348,18 @@ def validate(opts):
                 row["matched_llvm"] = compare_tests(src, stdout, name == "features" and not unwind, args,
                                                     rustflags=package_env.get("RUSTFLAGS"), stock=stock)
             if name == "rustfilt":
-                stdout, release = run(src, env, ["run", "--release"], "_ZN3foo3barE\n", strict=opts.strict_host)
+                # Exercise the release binary with several lines, including
+                # ordinary text. The control builds into an independent target.
+                data = "_ZN3foo3barE\nplain text\n_ZN3bar3bazE\n"
+                command = ["run", "--release"]
+                stdout, release = run(src, env, command, data, strict=opts.strict_host)
                 if ohm:
                     require(not release["quick"] and release["cranelift_items"], "expected Cranelift release code")
-                require(stdout == "foo::bar\n", "incorrect demangling")
+                require(stdout == "foo::bar\nplain text\nbar::baz\n", "incorrect demangling")
+                if opts.compare:
+                    expected = llvm_control(src, command, stock=stock, data=data)
+                    require(stdout == expected, "release stdout differs from LLVM")
+                    row["release_matched_llvm"] = True
                 row["release_run"] = True
             require(fingerprint(src) == before, "package changed")
             print(json.dumps(row), flush=True)
