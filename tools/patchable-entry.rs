@@ -6,6 +6,8 @@ pub(crate) struct EntryPad {
     section: String,
     body: u32,
     xray: bool,
+    pub(crate) xray_exit: bool,
+    exits: Vec<(u32, u8)>,
     fentry: bool,
 }
 
@@ -14,6 +16,7 @@ impl EntryPad {
         options: &rustc_session::config::PatchableFunctionEntry,
         attr: Option<rustc_middle::middle::codegen_fn_attrs::PatchableFunctionEntry>,
         xray: bool,
+        xray_exit: bool,
         fentry: bool,
         ibt: bool,
     ) -> Option<Self> {
@@ -42,6 +45,8 @@ impl EntryPad {
             section,
             body: 0,
             xray,
+            xray_exit,
+            exits: Vec::new(),
             fentry,
         })
     }
@@ -50,11 +55,19 @@ impl EntryPad {
         if self.xray {
             // Wide SysV functions expose an assembly adapter. The map
             // belongs to this public entry alone, never the private body.
+            let exit = if self.xray_exit {
+                format!(
+                    ".quad .L{body}_xray_exit - .\n.quad .L{body}_xray - .\n\
+                     .byte 1,1,2\n.zero 13\n"
+                )
+            } else {
+                String::new()
+            };
             let entry = format!(
                 ".L{body}_xray:\n.byte 0xeb,0x09\n.fill 10,1,0x90\n\
                  .pushsection xray_instr_map,\"ao\",@progbits,.L{body}_xray\n\
                  .balign 8\n.quad .L{body}_xray - .\n.quad .L{body}_xray - .\n\
-                 .byte 0,1,2\n.zero 13\n.popsection\n"
+                 .byte 0,1,2\n.zero 13\n{exit}.popsection\n"
             );
             return (".p2align 1\n".to_owned(), entry);
         }
@@ -91,8 +104,10 @@ impl EntryPad {
         ctrl_plane: &mut ControlPlane,
         landings: &mut std::collections::BTreeMap<u32, u32>,
     ) -> ModuleResult<()> {
+        ctx.func.rustle_xray_exit = self.xray_exit;
         ctx.compile(module.isa(), ctrl_plane)?;
         let code = &ctx.compiled_code().unwrap().buffer;
+        self.exits.extend_from_slice(&code.rustle_xray);
         // Preserve the alignment CLIF assumed for embedded constants. Any
         // alignment padding precedes the first recorded patch point.
         let total = u32::from(self.prefix) + self.entry_size();
@@ -185,16 +200,24 @@ impl EntryPad {
             let (text, start) = obj.symbol_section_and_offset(symbol).unwrap();
             let map = obj.add_section(Vec::new(), b"xray_instr_map".to_vec(), SectionKind::ReadOnlyData);
             link_order(obj.section_flags_mut(map));
-            let mut record = vec![0; 32];
-            // Entry, always instrumented, version 2. Each address is
-            // relative to its own field, with the same local text target.
-            record[16..19].copy_from_slice(&[0, 1, 2]);
-            obj.set_section_data(map, record, 8);
-            for offset in [0, 8] {
+            // Every location is relative to its own field. Exit offsets
+            // come from the CLIF body, twelve bytes after the public entry.
+            let mut records = Vec::new();
+            let mut targets = vec![start, start];
+            records.extend_from_slice(&[0; 32]);
+            records[16..19].copy_from_slice(&[0, 1, 2]);
+            for (offset, kind) in self.exits {
+                targets.extend([start + entry_size + u64::from(offset), start]);
+                let mut record = [0; 32];
+                record[16..19].copy_from_slice(&[kind, 1, 2]);
+                records.extend_from_slice(&record);
+            }
+            obj.set_section_data(map, records, 8);
+            for (index, target) in targets.into_iter().enumerate() {
                 obj.add_relocation(map, write::Relocation {
-                    offset,
+                    offset: (index / 2 * 32 + index % 2 * 8) as u64,
                     symbol: text,
-                    addend: i64::try_from(start).unwrap(),
+                    addend: i64::try_from(target).unwrap(),
                     flags: RelocationFlags::Elf { r_type: elf::R_X86_64_PC64 },
                 }).unwrap();
             }

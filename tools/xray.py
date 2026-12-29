@@ -1,4 +1,4 @@
-"""Convert Rustle native or XRay entry events to Chrome Trace Event JSON."""
+"""Convert Rustle native or XRay sled events to Chrome Trace Event JSON."""
 import argparse
 import json
 import os
@@ -27,7 +27,7 @@ def events(stream):
 
 
 def entry_names(binary):
-    """Resolve only function addresses recorded in this executable's v2 map."""
+    """Resolve each sled to the owning function and its event category."""
     binary = binary.resolve(strict=True)
 
     def lines(tool, *args):
@@ -56,14 +56,18 @@ def entry_names(binary):
         data.extend(block)
     if not data or len(data) % 32:
         raise ValueError("Expected complete XRay v2 entry records")
-    entries = set()
+    entries = {}
+    owner = None
     for index, (offset, function, flags) in enumerate(struct.iter_unpack("<qq16s", data)):
         pos = base + 32 * index
         pc = pos + offset
-        if (pc % 2 or pc != pos + 8 + function or pc in entries
-                or flags != bytes([0, 1, 2]) + bytes(13)):
+        kind = flags[0]
+        if kind == 0:
+            owner = pc
+        if (pc % 2 or pc in entries or kind > 2 or owner != pos + 8 + function
+                or (kind and pc < owner + 11) or flags[1:] != bytes([1, 2]) + bytes(13)):
             raise ValueError("Invalid or unsupported XRay v2 entry map")
-        entries.add(pc)
+        entries[pc] = (owner, ("entry", "return", "tail")[kind])
 
     names = {}
     for row in lines("gcc-nm", "-n", "--defined-only", "-C"):
@@ -74,7 +78,7 @@ def entry_names(binary):
                 names.setdefault(pc, fields[2])
     if not names:
         raise ValueError("No XRay function symbols found. Use the original unstripped executable.")
-    return names
+    return {pc: (names[owner], kind) for pc, (owner, kind) in entries.items() if owner in names}
 
 
 def entry_events(stream, names):
@@ -92,16 +96,17 @@ def entry_events(stream, names):
             raise ValueError("Invalid XRay thread ID")
         if pc not in names:
             raise ValueError(f"Unknown XRay entry {pc:#x}. Use the matching unstripped executable.")
+        name, kind = names[pc]
         args = {"sequence": index, "elf_pc": hex(pc)}
         if timed:
             pid, ns = metadata
             if not 0 < pid <= 0x7fffffff:
                 raise ValueError("Invalid XRay process ID")
             args["monotonic_ns"] = ns
-            category, ts = "entry", ns / 1000
+            category, ts = kind, ns / 1000
         else:
-            category, pid, ts = "entry (sequence only)", 0, index
-        yield dict(name=names[pc], cat=category, ph="i", s="t",
+            category, pid, ts = kind + " (sequence only)", 0, index
+        yield dict(name=name, cat=category, ph="i", s="t",
                    pid=pid, tid=tid, ts=ts, args=args)
         index += 1
         data = stream.read(record.size)

@@ -67,6 +67,7 @@ replace(driver, anchor, """                let xray = tcx.sess.opts.unstable_opt
                     &tcx.sess.opts.unstable_opts.patchable_function_entry,
                     attrs.patchable_function_entry,
                     xray,
+                    xray && tcx.sess.opts.unstable_opts.instrument_xray.as_ref().is_some_and(|x| !x.skip_exit),
                     matches!(tcx.sess.opts.unstable_opts.instrument_mcount,
                              rustc_session::config::InstrumentMcount::Fentry(_))
                         && !matches!(attrs.instrument_fn, Some(rustc_attr_ir::InstrumentFnAttr::Off)),

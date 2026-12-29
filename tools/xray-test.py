@@ -120,7 +120,7 @@ with tempfile.TemporaryDirectory() as tmp:
             raise SystemExit("Native trace output failure was not propagated")
 
 
-# Entry-only XRay is separate from native callback tracing. Check the ELF
+# XRay sleds are separate from native callback tracing. Check the ELF
 # ABI on disk, then run with and without the opt-in entry runtime.
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -350,4 +350,41 @@ int main(void) { return broken[0]; }
                                            capture_output=True, timeout=30)
                     if error.returncode != 2 or message not in error.stderr or result.exists():
                         raise SystemExit("Missing diagnostic or partial JSON for invalid XRay input")
+            trace.unlink()
+
+    # A non-self become transfers control without returning to its own
+    # epilogue. Require a tail sled there and a return sled on the callee.
+    source = (root / "sled.rs").read_text().replace(
+        "#![feature(instrument_fn)]",
+        "#![feature(instrument_fn, explicit_tail_calls)]\n#![allow(incomplete_features)]",
+    ).replace('pub extern "C" fn active', '#[inline(never)]\npub extern "C" fn active')
+    (root / "sled.rs").write_text(source + """
+#[unsafe(no_mangle)]
+pub extern "C" fn transfer(x: u64) -> u64 { become active(x) }
+""")
+    source = (root / "sled.c").read_text().replace(
+        "int main(void) {", "extern uint64_t transfer(uint64_t);\nint main(void) {\n"
+        "    if (transfer(41) != 40) return 5;")
+    (root / "sled.c").write_text(source)
+    for level in (0, 3):
+        output(*cmd, "-Zinstrument-xray=always", "--emit=obj,asm", f"-Copt-level={level}")
+        output("as", "--64", "--fatal-warnings", "sled.s", "-o", "reassembled.o")
+        for obj in ("sled.o", "reassembled.o"):
+            output(*link, "sled.c", obj, "runtime.o", "-o", "probe")
+            expected_stdout = output("./probe")
+            active = subprocess.run(["./probe"], cwd=root, env=dict(live, RUSTLE_XRAY_TIMED="1"),
+                                    capture_output=True, check=True, text=True, timeout=30)
+            if active.stdout != expected_stdout:
+                raise SystemExit("XRay return or tail instrumentation changed stdout")
+            output(*convert, "probe")
+            threads = {}
+            for event in json.loads(result.read_text())["traceEvents"]:
+                threads.setdefault(event["tid"], []).append((event["name"], event["cat"]))
+            pair = [("active", "entry"), ("active", "return")]
+            main = [("transfer", "entry"), ("transfer", "tail")] + pair * 2
+            if active.stdout == "avx2\n":
+                main += [("wide", "entry"), ("wide", "return")]
+            if sorted(threads.values()) != sorted([main, pair * 128, pair * 128]):
+                raise SystemExit(f"Wrong XRay exit sequence in {obj} at opt-level={level}")
+            result.unlink()
             trace.unlink()

@@ -38,27 +38,52 @@ f = "ir/function.rs"
 replace(f, "    pub version_marker: VersionMarker,", """    pub version_marker: VersionMarker,
     /// Reserve space for ELF local-dynamic TLS addressing before layout.
     pub rustle_local_dynamic: bool,
+    /// Emit aligned XRay v2 return and tail-transfer sleds.
+    pub rustle_xray_exit: bool,
     /// Optional x86-64 external return thunk.
     pub rustle_return: Option<UserExternalNameRef>,
     /// Optional x86-64 indirect thunk and CS prefix.
     pub rustle_indirect: Option<(UserExternalNameRef, bool)>,""")
-replace(f, "                signature: sig,", "                rustle_local_dynamic: false,\n                rustle_return: None,\n                rustle_indirect: None,\n                signature: sig,")
+replace(f, "                signature: sig,", "                rustle_local_dynamic: false,\n                rustle_xray_exit: false,\n                rustle_return: None,\n                rustle_indirect: None,\n                signature: sig,")
 replace(f, "        self.signature.clear(CallConv::Fast);", """        self.rustle_local_dynamic = false;
+        self.rustle_xray_exit = false;
         self.rustle_return = None;
         self.rustle_indirect = None;
         self.signature.clear(CallConv::Fast);""")
+# Preserve exact offsets in the compiler's own finalized metadata. No
+# instruction scanning, placeholder relocations or post-layout insertion.
+f = "machinst/buffer.rs"
+field = """
+    /// Byte offset and XRay v2 kind for each emitted exit sled.
+    pub rustle_xray: Vec<(u32, u8)>,"""
+if package["version"] == "0.135.0":
+    # Before MachBufferInner the finalized form and apply_params each
+    # move metadata into a new buffer.
+    for anchor in ("    relocs: SmallVec<[MachReloc; 16]>,",
+                   "    pub(crate) relocs: SmallVec<[FinalizedMachReloc; 16]>,"):
+        replace(f, anchor, anchor + field)
+    for anchor in ("            relocs: self.relocs,", "            relocs: finalized_relocs,"):
+        replace(f, anchor, anchor + "\n            rustle_xray: self.rustle_xray,")
+else:
+    anchor = "    pub(crate) relocs: SmallVec<[MachReloc; 16]>,"
+    replace(f, anchor, anchor + field)
+anchor = "            relocs: SmallVec::new(),"
+replace(f, anchor, anchor + "\n            rustle_xray: Vec::new(),")
+
 f = "isa/x64/inst/mod.rs"
 replace(f, "pub struct EmitInfo {", """pub struct EmitInfo {
     pub(super) rustle_local_dynamic: bool,
+    pub(super) rustle_xray_exit: bool,
     pub(super) rustle_return: Option<crate::ir::UserExternalNameRef>,
     pub(super) rustle_indirect: Option<(crate::ir::UserExternalNameRef, bool)>,""")
-replace(f, "Self { flags, isa_flags }", "Self { flags, isa_flags, rustle_local_dynamic: false, rustle_return: None, rustle_indirect: None }")
-# A callee-pop return may expand into two moves, stack adjustment and JMP.
-replace(f, "fn worst_case_size() -> CodeOffset {\n        15", "fn worst_case_size() -> CodeOffset {\n        24")
+replace(f, "Self { flags, isa_flags }", "Self { flags, isa_flags, rustle_local_dynamic: false, rustle_xray_exit: false, rustle_return: None, rustle_indirect: None }")
+# A callee-pop return can require two moves and an adjustment before a sled.
+replace(f, "fn worst_case_size() -> CodeOffset {\n        15", "fn worst_case_size() -> CodeOffset {\n        40")
 f = "isa/x64/mod.rs"
 anchor = "        let emit_info = EmitInfo::new(self.flags.clone(), self.x64_flags.clone());"
 replace(f, anchor, anchor.replace("let emit_info", "let mut emit_info") + """
         emit_info.rustle_local_dynamic = func.rustle_local_dynamic;
+        emit_info.rustle_xray_exit = func.rustle_xray_exit;
         emit_info.rustle_return = func.rustle_return;
         emit_info.rustle_indirect = func.rustle_indirect;""")
 # Use an actual direct jump with a relocation while the machine-code buffer
@@ -79,7 +104,7 @@ replace(f, anchor, anchor + """
             }""")
 anchor = "        Inst::External { inst } => {\n            let frame = state.frame_layout();"
 replace(f, anchor, """        Inst::External { inst: inst @ (AsmInst::retq_zo(_) | AsmInst::retq_i(_)) }
-            if info.rustle_return.is_some() => {
+            if info.rustle_return.is_some() || info.rustle_xray_exit => {
             if let AsmInst::retq_i(ret) = inst {
                 // The Tail ABI reserves R11 as scratch. Relocate the saved
                 // return address over the outgoing stack arguments, just as
@@ -91,11 +116,36 @@ replace(f, anchor, """        Inst::External { inst: inst @ (AsmInst::retq_zo(_)
                     .emit(sink, info, state);
                 Inst::addq_mi(Writable::from_reg(regs::rsp()), bytes).emit(sink, info, state);
             }
-            let name = crate::ir::ExternalName::user(info.rustle_return.unwrap());
-            asm::inst::jmp_d32::new(0).emit(sink, info, state);
-            sink.add_reloc_at_offset(sink.cur_offset() - 4, Reloc::X86CallPLTRel4, &name, -4);
+            if info.rustle_xray_exit {
+                if sink.cur_offset() % 2 != 0 { sink.put1(0x90); }
+                let offset = sink.cur_offset();
+                sink.rustle_xray.push((offset, 1));
+                sink.put1(0xc3);
+                for _ in 0..10 { sink.put1(0x90); }
+            } else {
+                let name = crate::ir::ExternalName::user(info.rustle_return.unwrap());
+                asm::inst::jmp_d32::new(0).emit(sink, info, state);
+                sink.add_reloc_at_offset(sink.cur_offset() - 4, Reloc::X86CallPLTRel4, &name, -4);
+            }
         }
 """ + anchor)
+
+# Tail transfers keep the callee target and outgoing arguments live.
+# Place a jump-over sled immediately before the final transfer.
+for kind in ("Known", "Unknown"):
+    anchor = f"        Inst::ReturnCall{kind} {{ info: call_info }} => {{"
+    if kind == "Unknown":
+        anchor += "\n            let callee = call_info.dest;\n"
+    anchor += "\n            emit_return_call_common_sequence(sink, info, state, &call_info);"
+    replace(f, anchor, anchor + """
+            if info.rustle_xray_exit {
+                if sink.cur_offset() % 2 != 0 { sink.put1(0x90); }
+                let offset = sink.cur_offset();
+                sink.rustle_xray.push((offset, 2));
+                sink.put1(0xeb);
+                sink.put1(9);
+                for _ in 0..9 { sink.put1(0x90); }
+            }""")
 
 # Both the ordinary and tail-call ABIs reserve R11 as caller scratch.
 # Leave the return PC at the actual end of CALL for try-call and stack maps.

@@ -19,11 +19,13 @@ with tempfile.TemporaryDirectory() as tmp:
     for flag in (
         "-Cprofile-generate", "-Cprofile-use=probe.rs", "-Cprofile-sample-use=probe.rs",
         "-Clinker-plugin-lto", "-Cpasses=unavailable", "-Zsanitizer=address", "-Zsanitizer=leak",
-        "-Zinstrument-xray=always", "-Zinstrument-xray=skip-exit",
+        "-Zinstrument-xray=skip-exit", "-Zinstrument-xray=always,skip-entry",
         "-Zinstrument-xray=always,skip-entry,skip-exit",
         "-Zinstrument-xray=skip-exit,ignore-loops",
         "-Zinstrument-xray=skip-exit,instruction-threshold=7",
-        "-Zinstrument-xray=always,ignore-loops,instruction-threshold=7",
+        *(() if "(rustle-xray-exit-v1)" in version.split() else (
+            "-Zinstrument-xray=always", "-Zinstrument-xray=always,ignore-loops,instruction-threshold=7",
+        )),
         *(() if z_outputs else ("-Zthinlto", "-Zdylib-lto")),
         "-Zllvm-plugins=unavailable", "-Zllvm-time-trace", "-Zprint-llvm-passes",
         "-Ztime-llvm-passes", "-Zverify-llvm-ir", "-Zllvm-writable", "-Zinline-llvm=no",

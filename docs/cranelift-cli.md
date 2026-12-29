@@ -86,7 +86,7 @@ for `catch_unwind` and cleanup during panic.
 | Native function tracing | [Entry, return and tail events](#native-function-tracing) on matching staged compilers |
 | Native function, line, branch and condition coverage | [LCOV and source-span JSON](#native-source-coverage) with a matching portable host |
 | `-Cremark=clif-branch` or `-Cremark=all` | Report folded zero comparisons and known branches with source locations on the staged compiler. Other pass names are rejected. Quick is disabled for these requests. |
-| XRay entry sleds | [Entry-only mode](#xray-entry-sleds) with a matching x86-64 GNU/Linux host |
+| XRay sleds | [Forced entry, return and tail events](#xray-entry-sleds) with a matching x86-64 GNU/Linux host |
 | LLVM coverage, LLVM profiles, other XRay modes and other sanitizers | Rejected to avoid silently omitting instrumentation |
 | Other compiler backends, custom linker selection or direct `--sysroot` flags | Rejected. Use `RUSTLE_SYSROOT` for a matching Rustle sysroot. |
 | Watch, nextest run, optional Rattle daemon | Supported with the native CLI |
@@ -460,23 +460,30 @@ On a staged GNU/Linux x86-64 backend advertising `(rustle-xray-entry-v1)`,
 use `RUSTFLAGS="-Zinstrument-xray=always,skip-exit" cargo rustle build`
 to emit XRay entry sleds. Each instrumented function has a two-byte
 aligned jump over nine NOPs and a version 2 ELF `xray_instr_map` record.
-The program runs normally with the sleds inactive. To collect entries
+Backends advertising `(rustle-xray-exit-v1)` also support
+`-Zinstrument-xray=always` for entries and exits together. Each normal
+return gets an aligned RET and ten NOPs. Tail transfers get a jump over
+nine NOPs before the final branch. The version 2 map uses kind 1 for
+returns and kind 2 for tail transfers. Self-recursion lowered to a loop
+stays inside the function. Unwinding can bypass the return sled.
+
+The program runs normally with the sleds inactive. To collect all three events
 from one executable, link the optional GNU/Linux runtime into the final
 binary. For example, from the repository root with your binary name
 substituted, run
 
 ```sh
 gcc -O2 -fPIE -c tools/xray-entry.c -o xray-entry.o
-RUSTFLAGS="-Zinstrument-xray=always,skip-exit" cargo rustle rustc --bin myapp -- \
+RUSTFLAGS="-Zinstrument-xray=always" cargo rustle rustc --bin myapp -- \
   -Clink-arg="$PWD/xray-entry.o" -Clink-arg=-lc -Clink-arg=-Wl,-z,start-stop-gc
 RUSTLE_XRAY_FILE=entries.bin target/debug/myapp
 python3 tools/xray.py --entries entries.bin --elf target/debug/myapp -o entries.json
 ```
 
 Use a fresh file for each run. By default each little-endian `<QQ` record contains
-the Linux thread ID and the function's ELF virtual address, matching
-`gcc-nm -n` even for PIE. This compact Rustle stream has no timestamps
-or exit events. The reader checks the entry map and resolves names with
+the Linux thread ID and the sled's ELF virtual address, independent of
+PIE relocation. The entry sled address matches the function symbol.
+This compact Rustle stream has no timestamps. The reader checks the entry map and resolves names with
 GNU objdump and gcc-nm using the original unstripped executable. Keep it
 with the trace. The stream has no build ID, so a different executable with
 overlapping entry addresses can give incorrect names.
@@ -492,8 +499,9 @@ little-endian `<4Q` record holds the thread ID, ELF address, process ID and
 `CLOCK_MONOTONIC` timestamp in nanoseconds. The viewer uses microseconds
 for `ts` and retains nanoseconds in `args.monotonic_ns`. Concurrent writes
 can arrive out of timestamp order. The sequence field still reflects file
-order. Timed mode adds two system calls per entry. For return, tail and
-unwind events use the native trace runner above.
+order. Timed mode adds two system calls per event. The reader gets
+each sled's function and event category from the executable. To include
+unwind events, use the native trace runner above.
 
 Tracing starts in glibc preinit for the main executable only. It needs
 a single thread at startup, readable `/proc/self/task`, 4 KiB pages and
@@ -508,8 +516,9 @@ With `always,skip-exit`, the compiler accepts `ignore-loops` and
 instrumentation even for small functions with no loop. For example,
 `-Zinstrument-xray=ignore-loops,instruction-threshold=200,always,skip-exit`
 emits the same entries as `-Zinstrument-xray=always,skip-exit`.
-Selection by loop or instruction count without `always`, exit instrumentation,
+Selection by loop or instruction count without `always`, exit-only mode,
 JIT and combinations with patchable entries, mcount or CET remain unsupported.
+Exit sleds conflict with external return thunks and wide ABI tail transfers.
 Use `-Zinstrument-xray=never` to disable instrumentation.
 
 ## Native CLIF LTO

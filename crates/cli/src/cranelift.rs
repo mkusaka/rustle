@@ -288,7 +288,7 @@ enum Driver {
     Doctest,
 }
 
-fn forced_xray(setting: &str, filters: bool) -> bool {
+fn forced_xray(setting: &str, filters: bool, exits: bool) -> bool {
     let mut seen = std::collections::HashSet::new();
     for option in setting.split(',') {
         let (key, value) = option.split_once('=').unwrap_or((option, ""));
@@ -306,7 +306,7 @@ fn forced_xray(setting: &str, filters: bool) -> bool {
             _ => return false,
         }
     }
-    seen.contains("always") && seen.contains("skip-exit")
+    seen.contains("always") && (exits || seen.contains("skip-exit"))
 }
 
 fn check_driver_flags<'a>(
@@ -532,7 +532,11 @@ fn check_driver_flags<'a>(
                 !disabled
                     && setting != "never"
                     && (!has("(rustle-xray-entry-v1)")
-                        || !forced_xray(setting, has("(rustle-xray-filter-v1)")))
+                        || !forced_xray(
+                            setting,
+                            has("(rustle-xray-filter-v1)"),
+                            has("(rustle-xray-exit-v1)"),
+                        ))
             }
             "instrument-coverage" => !disabled && setting != "0" && !has("(rustle-cov-v1)"),
             "debuginfo-compression" => {
