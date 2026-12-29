@@ -32,7 +32,7 @@ def machine_code(exe):
     headers = subprocess.check_output(["objdump", "-h", exe], text=True, timeout=10)
     text = next(row.split() for row in headers.splitlines() if row.split()[1:2] == [".text"])
     delta = int(text[5], 16) - int(text[3], 16)
-    names = subprocess.check_output(["nm", "-S", exe], text=True, timeout=10)
+    names = subprocess.check_output(["gcc-nm", "-S", exe], text=True, timeout=10)
     code = {}
     with exe.open("rb") as binary:
         for row in names.splitlines():

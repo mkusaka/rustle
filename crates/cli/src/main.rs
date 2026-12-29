@@ -833,7 +833,15 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
                 continue;
             }
         }
-        let binary = executable(&name)?.canonicalize()?;
+        // The launcher alone may be on PATH after a checkout bootstrap.
+        // Never replace a broken explicit adapter with the bundled one.
+        let binary = match executable(&name) {
+            Err(_) if clif && env::var_os(variable).is_none() => {
+                root.join("target/tools").join(default)
+            }
+            found => found?,
+        }
+        .canonicalize()?;
         if !binary.is_file() || binary.metadata()?.mode() & 0o111 == 0 {
             return Err(format!("expected an executable for {variable}").into());
         }

@@ -593,6 +593,8 @@ def configure(env, doctor=False):
     if engine == "cranelift":
         configure_clif(env, key, compiler, vv, backend)
         adapter = shutil.which(env.get("RUSTLE_MIR_ADAPTER", "rustle-mir-adapter"))
+        if not adapter and "RUSTLE_MIR_ADAPTER" not in env:
+            adapter = shutil.which(str(ROOT / "target/tools/rustle-mir-adapter"))
         if not adapter:
             raise Error("set RUSTLE_MIR_ADAPTER to the rustle-mir-adapter executable")
         env["RUSTLE_MIR_ADAPTER"] = str(Path(adapter).resolve())

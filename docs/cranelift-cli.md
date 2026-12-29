@@ -345,7 +345,9 @@ counts, comparisons and integer conversions. Small conditionals become
 selects only when both paths are free of side effects and cannot trap.
 Loops and operations such as division and memory access stay native. Multiple definitions
 of a symbol, including weak alternatives, prevent inlining across
-the participating Rust objects. Other functions and
+the participating Rust objects. For library outputs, calls to symbols
+on rustc's LTO export list stay intact so the dynamic linker can
+resolve them to a definition in the executable. Other functions and
 `#[inline(never)]` definitions retain their native implementations.
 There is no interprocedural optimization between precompiled dependencies.
 

@@ -100,8 +100,8 @@ replace(aot, anchor, anchor + """
 replace(aot, "type ModuleBuffer = Infallible;", "type ModuleBuffer = lto::Buffer;")
 replace(aot, "type ThinData = Infallible;", "type ThinData = lto::Index;")
 for method, body in [
-    ("optimize_and_codegen_fat_lto", "lto::fat(_sess, _cgcx, _shared_emitter, _each_linked_rlib_for_lto, _modules)"),
-    ("run_thin_lto", "lto::thin(_dcx, _each_linked_rlib_for_lto, _modules)"),
+    ("optimize_and_codegen_fat_lto", "lto::fat(_sess, _cgcx, _shared_emitter, _exported_symbols_for_lto, _each_linked_rlib_for_lto, _modules)"),
+    ("run_thin_lto", "lto::thin(_cgcx, _dcx, _exported_symbols_for_lto, _each_linked_rlib_for_lto, _modules)"),
     ("optimize_and_codegen_thin", "lto::emit_thin(_cgcx, _prof, _shared_emitter, _thin)"),
     ("serialize_module", "lto::Buffer::new(_module)"),
 ]:

@@ -27,6 +27,21 @@ impl Index {
         }
     }
 
+    // A library's public definitions can be interposed at load time.
+    // A static archive can also be linked into a shared object later.
+    // Preserve calls to these symbols even if the current Rust inputs
+    // contain a single strong definition.
+    fn preserve_exports(&mut self, c: &CodegenContext, exports: &[String]) {
+        if c.crate_types
+            .iter()
+            .any(|ty| *ty != rustc_structures::CrateType::Executable)
+        {
+            for symbol in exports {
+                self.bodies.remove(symbol);
+            }
+        }
+    }
+
     fn local(&mut self, module: &AotModule) {
         for (_, decl) in module.module.declarations().get_functions() {
             if !matches!(decl.linkage, Linkage::Import | Linkage::Local) {
@@ -612,15 +627,17 @@ pub(super) fn fat(
     sess: &Session,
     c: &CodegenContext,
     emitter: &SharedEmitter,
+    exports: &[String],
     paths: &[PathBuf],
     modules: Vec<FatLtoInput<AotDriver>>,
 ) -> CompiledModule {
-    fat_inner(sess, c, emitter, paths, modules).unwrap_or_else(|e| sess.dcx().fatal(e))
+    fat_inner(sess, c, emitter, exports, paths, modules).unwrap_or_else(|e| sess.dcx().fatal(e))
 }
 fn fat_inner(
     sess: &Session,
     c: &CodegenContext,
     emitter: &SharedEmitter,
+    exports: &[String],
     paths: &[PathBuf],
     modules: Vec<FatLtoInput<AotDriver>>,
 ) -> Result<CompiledModule> {
@@ -653,6 +670,7 @@ fn fat_inner(
     let first = local.first().ok_or("missing local LTO module")?;
     let stem = first.name.clone();
     let objects = dependencies(paths, &mut index, first.module_llvm.module.target_config())?;
+    index.preserve_exports(c, exports);
     let mut compiled = Vec::new();
     for mut m in local {
         optimize(&mut m.module_llvm, &index)?;
@@ -750,7 +768,9 @@ impl ModuleBufferMethods for Buffer {
 }
 
 pub(super) fn thin(
+    c: &CodegenContext,
     dcx: DiagCtxtHandle<'_>,
+    exports: &[String],
     paths: &[PathBuf],
     inputs: Vec<ThinLtoInput<AotDriver>>,
 ) -> (Vec<ThinModule<AotDriver>>, Vec<WorkProduct>) {
@@ -790,6 +810,7 @@ pub(super) fn thin(
         modules.push(SerializedModule::FromRlib(bytes));
         module_names.push(CString::new(format!("{stem}.upstream.{i}")).unwrap());
     }
+    index.preserve_exports(c, exports);
     let shared = Arc::new(ThinShared {
         data: index,
         modules,

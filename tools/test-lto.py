@@ -42,6 +42,11 @@ pub fn rustle_word(x: u8) -> bool {
     matches!(x, b'_' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z')
 }
 #[unsafe(no_mangle)]
+#[cold]
+pub extern "C" fn rustle_predicate(x: i8, flip: bool) -> bool {
+    if flip { x < -120 } else { x >= 120 }
+}
+#[unsafe(no_mangle)]
 pub extern "C" fn rustle_signed(x: i8, y: i16) -> i32 {
     if x < 0 { x as i32 } else { y as i32 }
 }
@@ -71,6 +76,10 @@ fn main() {
     assert_eq!(dep::rustle_shared(n), 9);
     for x in 0..=255u8 {
         assert_eq!(dep::rustle_word(x), x.is_ascii_alphanumeric() || x == b'_');
+        for flip in [false, true] {
+            let expected = if flip { (128..136).contains(&x) } else { (120..128).contains(&x) };
+            assert_eq!(dep::rustle_predicate(x as i8, flip), expected);
+        }
         assert_eq!(dep::rustle_signed(x as i8, -300), if x < 128 { -300 } else { x as i8 as i32 });
         assert_eq!(dep::rustle_byte(x as u16 + 256), x.count_ones() as u8);
         assert_eq!(dep::rustle_merge(x), if x < 128 { x as i16 * 2 } else { x as i16 - 300 });
@@ -94,7 +103,7 @@ fn main() {
         if subprocess.check_output([binary], timeout=10) != b"38 10\n":
             raise SystemExit(f"Incorrect CLIF LTO result for {mode}")
         symbols = subprocess.check_output(["gcc-nm", "--defined-only", binary], text=True).split()
-        for leaf in ("transform", "rotate", "shift", "narrow", "zero", "bits", "word", "signed", "byte", "merge"):
+        for leaf in ("transform", "rotate", "shift", "narrow", "zero", "bits", "word", "signed", "byte", "merge", "predicate"):
             if (f"rustle_{leaf}" in symbols) != (mode == "off"):
                 raise SystemExit(f"Incorrect CLIF LTO inlining of {leaf} for {mode}")
         if not {"rustle_unchanged", "rustle_shared", "rustle_guarded"}.issubset(symbols):
@@ -161,7 +170,12 @@ pub extern "C" fn rustle_answer(x: u64) -> u64 {
     caller.write_text("""
 #include <stdint.h>
 extern uint64_t rustle_answer(uint64_t);
+#ifdef INTERPOSE
+uint64_t rustle_transform(uint64_t x) { return x + 100; }
+int main(void) { return rustle_answer(5) != 115; }
+#else
 int main(void) { return rustle_answer(5) != 48; }
+#endif
 """)
     for mode in ("thin", "fat"):
         split = ["-g", "-Csplit-debuginfo=packed", "-Zsplit-dwarf-kind=single"] if mode == "fat" else []
@@ -179,6 +193,12 @@ int main(void) { return rustle_answer(5) != 48; }
             subprocess.run(["gcc", "-fuse-ld=bfd", caller, f"./libapi.{suffix}", "-lpthread",
                             "-ldl", "-lm", "-o", "caller"], cwd=tmp, check=True, timeout=60)
             subprocess.run(["./caller"], cwd=tmp, check=True, timeout=10)
+
+        # An exported helper inside a shared library can resolve to a
+        # definition provided by the executable at load time.
+        subprocess.run(["gcc", "-fuse-ld=bfd", "-DINTERPOSE", "-Wl,-E", caller,
+                        "./libapi.so", "-o", "override"], cwd=tmp, check=True, timeout=60)
+        subprocess.run(["./override"], cwd=tmp, check=True, timeout=10)
 
     # A dependency's body can change while the local caller is unchanged.
     # Never reload an inlined caller compiled from a previous summary.

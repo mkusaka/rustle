@@ -64,6 +64,17 @@ class CraneliftCLI(unittest.TestCase):
                          if os.getenv("CI") else result.stderr)
         return result
 
+    @unittest.skipUnless((ROOT / "target/tools/rustle-mir-adapter").is_file(), "bootstrap the checkout")
+    def test_checkout_adapter_without_path_setup(self):
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        self.env["PATH"] = os.pathsep.join(d for d in self.env["PATH"].split(os.pathsep)
+                                           if not (Path(d) / "rustle-mir-adapter").exists())
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_ENGINE="", RUSTLE_PYTHON=item)
+                self.invoke("build", **env)
+                self.invoke("build", RUSTLE_MIR_ADAPTER="missing-adapter", ok=False, **env)
+
     def test_missing_or_incompatible_choices(self):
         for item in ("0", "1"):
             for variable, value, reason in (
