@@ -1,0 +1,84 @@
+"""Check the direct Cargo Clippy launcher and the nested workspace driver."""
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+import unittest
+
+from test_hosted import CLI, NIGHTLY, PLUGIN, ROOT
+
+SCRIPT = ROOT / "bin/rustle-cli.py"
+MODULE = runpy.run_path(str(SCRIPT))
+
+
+class ClippyCLI(unittest.TestCase):
+    def test_require_matching_sibling_tools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = dict(RUSTLE_REAL_RUSTC=str(root / "rustc"), RUSTLE_CLIF_BACKEND="cranelift")
+            tools = MODULE["clippy_tools"]
+            with self.assertRaisesRegex(MODULE["Error"], "does not ship"):
+                tools(env, "key")
+            env["RUSTLE_RUSTC_PROXY"] = "rustc"
+            with self.assertRaisesRegex(MODULE["Error"], "install the clippy component"):
+                tools(env, "key")
+            for name in ("rustc", "cargo-clippy", "clippy-driver"):
+                tool = root / name
+                tool.write_text("#!/bin/sh\necho " + name + "\n")
+                tool.chmod(0o755)
+            with self.assertRaisesRegex(MODULE["Error"], "versions differ"):
+                tools(env, "key")
+            self.assertNotIn("RUSTLE_CLIPPY_DRIVER", env)
+
+    @unittest.skipUnless(CLI.is_file() and PLUGIN.is_file(), "build CLI and backend first")
+    def test_clippy_checks_workspace_with_host_dependencies(self):
+        toolchain = Path(subprocess.check_output(["rustc", NIGHTLY, "--print", "sysroot"], text=True).strip())
+        if not (toolchain / "bin/clippy-driver").is_file():
+            self.skipTest("install clippy for the pinned nightly")
+        if not list(toolchain.glob("lib/rustlib/*/codegen-backends/librustc_codegen_cranelift*.so")):
+            self.skipTest("install rustc-codegen-cranelift-preview")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "with spaces"
+            (root / "src").mkdir(parents=True)
+            (root / "maker/src").mkdir(parents=True)
+            (root / "Cargo.toml").write_text(
+                '[package]\nname="probe"\nversion="0.1.0"\nedition="2024"\n'
+                '[dependencies]\nmaker={path="maker"}\n')
+            (root / "maker/Cargo.toml").write_text(
+                '[package]\nname="maker"\nversion="0.1.0"\nedition="2021"\n[lib]\nproc-macro=true\n')
+            (root / "maker/src/lib.rs").write_text(
+                'extern crate proc_macro;\nuse proc_macro::TokenStream;\n'
+                '#[proc_macro] pub fn flag(_:TokenStream)->TokenStream { "true".parse().unwrap() }\n')
+            (root / "build.rs").write_text(
+                'fn main() { println!("cargo::rustc-env=PROBE=enabled"); }\n')
+            source = root / "src/lib.rs"
+            valid = 'pub fn flag() -> bool { maker::flag!() && env!("PROBE") == "enabled" }\n'
+            env = {k: v for k, v in os.environ.items() if not k.startswith(
+                ("RUSTC", "RUSTLE_", "CARGO_BUILD_", "CARGO_PROFILE_", "CARGO_ENCODED_"))
+                and k not in ("CARGO_TARGET_DIR", "RUSTFLAGS")}
+            env.update(RUSTLE_BACKEND=str(PLUGIN.resolve()), RUSTLE_CLIF_ONLY="1", RUSTLE_TRACE="1",
+                       CARGO_ALIAS_CLIPPY="check", CARGO_TERM_COLOR="never",
+                       CARGO=str(toolchain / "bin/cargo"), PATH=f"{toolchain}/bin:{env['PATH']}")
+            for entry in (CLI, SCRIPT):
+                cmd = [entry, "rustle", "clippy", "--offline", "--all-targets", "--"]
+
+                def run(*args):
+                    return subprocess.run([*cmd, *args], cwd=root, env=env,
+                                          capture_output=True, text=True, timeout=90)
+
+                with self.subTest(entry=entry.name):
+                    rejected = run("-Zcodegen-backend=llvm")
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertTrue("conflicting backend" in rejected.stderr)
+                    source.write_text(valid + "pub fn lint(b: bool) -> bool { b == true }\n")
+                    denied = run("-D", "clippy::bool_comparison")
+                    self.assertNotEqual(denied.returncode, 0)
+                    self.assertTrue("clippy::bool" in denied.stderr)
+                    source.write_text(valid)
+                    checked = run("-D", "clippy::bool_comparison")
+                    self.assertEqual(checked.returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -246,6 +246,21 @@ trace. For those metadata-only units Rustle omits Cargo's profile LTO flags.
 Units that emit code still require support for the selected link mode.
 A successful check does not verify linking or run the tests.
 
+## Running Clippy with the pinned nightly
+
+Install the matching component with
+`rustup component add --toolchain nightly-2026-11-13 clippy`. From a
+checkout, use `cargo +nightly-2026-11-13 rustle clippy --all-targets -- -D warnings`.
+Both CLI entry points use the Python launcher for Clippy. Rustle invokes
+the selected compiler's sibling `cargo-clippy`, validates `clippy-driver`
+against rustc with the selected Cranelift backend and reserves a separate
+artifact directory for lint checks. Build scripts and procedural macros
+continue to use Cranelift.
+
+The distribution Clippy driver can load LLVM. LLVM-free portable and
+Ohm hosts do not ship a matched driver and reject this command. Use
+`cargo rustle check` on those hosts.
+
 ## Passing options to rustc
 
 With Cranelift selected, use `cargo rustle rustc` to pass extra compiler

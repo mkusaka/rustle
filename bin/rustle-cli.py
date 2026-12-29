@@ -14,6 +14,7 @@ NIGHTLY = "nightly-2026-11-13"
 MARKER = b"RUSTLE_RUSTC_V1\0"
 USAGE = """cargo [+toolchain] rustle build|run [Cargo arguments]
 cargo [+toolchain] rustle check [Cargo arguments] (Cranelift only)
+cargo [+toolchain] rustle clippy [Cargo arguments] [-- lint flags] (matching nightly Clippy only)
 cargo [+toolchain] rustle doc [Cargo arguments] (Cranelift only)
 cargo [+toolchain] rustle rustc [Cargo arguments] [-- rustc arguments] (Cranelift only)
 cargo [+toolchain] rustle rustdoc [Cargo arguments] [-- rustdoc arguments] (Cranelift only)
@@ -625,6 +626,14 @@ def wrapper(args):
     # Cargo configuration may introduce an adapter after launch.
     clif_only(os.environ)
     if os.environ.get("RUSTLE_ENGINE") == "cranelift":
+        # cargo-clippy installs a workspace wrapper inside RUSTC_WRAPPER.
+        # Only this verified driver may consume the nested compiler argument.
+        if flags and flags[0] == os.environ.get("RUSTC"):
+            if rustc != os.environ.get("RUSTLE_CLIPPY_DRIVER"):
+                raise Error("remove conflicting rustc wrapper")
+            compiler = flags.pop(0)
+            clif_flags(flags, os.environ)
+            os.execv(rustc, [rustc, compiler, *flags])
         if rustc == os.environ.get("RUSTLE_RUSTC_PROXY"):
             rustc = os.environ["RUSTLE_CARGO_RUSTC"]
         clif_flags(flags, os.environ)
@@ -1038,6 +1047,38 @@ class ProfileRegistry:
         return self.generation
 
 
+def clippy_tools(env, key):
+    import hashlib
+    import subprocess
+
+    # Bundled hosts don't ship Clippy. Never fall back to a PATH proxy or
+    # another installation whose driver might load LLVM into a clean host.
+    if installed() or "RUSTLE_RUSTC_PROXY" not in env:
+        raise Error("this Rustle host does not ship a matching Clippy driver")
+    compiler = Path(env["RUSTLE_REAL_RUSTC"])
+    frontend = compiler.with_name("cargo-clippy")
+    driver = compiler.with_name("clippy-driver")
+    stamp = hashlib.sha256(key.encode())
+    for tool in (frontend, driver):
+        if not tool.is_file() or not os.access(tool, os.X_OK) or tool.is_symlink():
+            raise Error("install the clippy component for the selected nightly compiler")
+        stamp.update(file_identity(tool))
+    backend = "-Zcodegen-backend=" + env["RUSTLE_CLIF_BACKEND"]
+
+    def version(*cmd):
+        return subprocess.check_output([*cmd, backend, "-vV"], env=env, text=True,
+                                       stderr=subprocess.PIPE, timeout=30).strip()
+
+    try:
+        probe = version(driver, "--rustc")
+        if probe != version(compiler) or not clif_version_line(probe):
+            raise Error("Clippy driver and compiler versions differ")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Error("Clippy driver cannot use the selected Cranelift backend") from exc
+    env["RUSTLE_CLIPPY_DRIVER"] = str(driver)
+    return str(frontend), stamp.hexdigest()[:20]
+
+
 def plan(command, args, env, watch_inputs=None):
     import json
     import shutil
@@ -1052,6 +1093,7 @@ def plan(command, args, env, watch_inputs=None):
     retest = command == "watch" and "--run-tests" in flags
     if retest and "--run" in flags:
         raise Error("choose either --run or --run-tests")
+    env.pop("RUSTLE_CLIPPY_DRIVER", None)
     nextest = command == "nextest"
     testing = command in ("test", "bench") or nextest or retest
 
@@ -1070,7 +1112,7 @@ def plan(command, args, env, watch_inputs=None):
             requested = env["RUSTLE_ENGINE"] = "cranelift"
         else:
             requested = env["RUSTLE_ENGINE"] = "rattle"
-    if command in ("bench", "check", "doc", "rustc", "rustdoc") and requested != "cranelift":
+    if command in ("bench", "check", "clippy", "doc", "rustc", "rustdoc") and requested != "cranelift":
         raise Error(f"use RUSTLE_ENGINE=cranelift with cargo rustle {command}")
     if nextest:
         if requested != "cranelift" or flags[:1] != ["run"]:
@@ -1098,7 +1140,7 @@ def plan(command, args, env, watch_inputs=None):
         if env.get("RUSTLE_ENGINE", "rattle") not in ("rattle", "direct", "o3"):
             raise Error("--release requires the O3 adapter")
         env["RUSTLE_ENGINE"] = "o3"
-    clif_build = requested == "cranelift" and (command in ("build", "check", "rustc", "rustdoc") or (
+    clif_build = requested == "cranelift" and (command in ("build", "check", "clippy", "rustc", "rustdoc") or (
         command == "watch" and "--run" not in flags))
     if not (hosted and testing or clif_build) and (
             {"--bench", "--benches", "--all-targets", "--doc"} & set(flags) or
@@ -1127,7 +1169,9 @@ def plan(command, args, env, watch_inputs=None):
     if auto_pin:
         env["RUSTLE_TOOLCHAIN"] = NIGHTLY
     key = configure(env)
-    if command == "rustc":
+    if command == "clippy":
+        clippy, key = clippy_tools(env, key)
+    if command in ("rustc", "clippy"):
         check_clif_flags(tail[1:], env)
     if requested == "cranelift" and env["RUSTLE_CLIF_PANIC"] == "abort":
         if command == "bench" and not profile:
@@ -1173,6 +1217,9 @@ def plan(command, args, env, watch_inputs=None):
         env["RUSTC"] = env["RUSTLE_RUSTC_PROXY"]
     env.update(CARGO_TARGET_DIR=out, CARGO_BUILD_BUILD_DIR=out,
                RUSTC_WRAPPER=str(wrapper_path), RUSTLE_WRAPPING="1")
+    if command == "clippy":
+        env["CARGO"] = cargo
+        cargo = clippy
     if nextest:
         env["CARGO"] = cargo
         cargo = shutil.which("cargo-nextest", path=env.get("PATH"))
@@ -1263,7 +1310,7 @@ def main(args):
     if command == "daemon" and rest in (["start"], ["status"], ["stop"]):
         driver = env.get("RUSTLE_DRIVER", str(ROOT / "bin/rustle-driver"))
         os.execvp(driver, [driver, command, *rest])
-    if command not in ("build", "check", "doc", "rustc", "rustdoc", "run", "watch", "test", "bench", "nextest"):
+    if command not in ("build", "check", "clippy", "doc", "rustc", "rustdoc", "run", "watch", "test", "bench", "nextest"):
         raise Error(f"unsupported command {command}; see cargo rustle help")
     inputs = set() if command == "watch" else None
     cmd, root, target = plan(command, rest, env, inputs)
