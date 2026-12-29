@@ -20,7 +20,7 @@ replace("            internal_target_features: UnordSet::from_iter(target_featur
             } else {
                 UnordSet::from_iter(target_features)
             },""")
-replace("Cranelift version: {}", "Cranelift version: {} (rustle-static-reloc-v1) (rustle-tls-exec-v1) (rustle-tls-ld-v1)")
+replace("Cranelift version: {}", "Cranelift version: {} (rustle-static-reloc-v1) (rustle-tls-exec-v1) (rustle-tls-ld-v1) (rustle-emutls-v1)")
 anchor = "    fn init(&mut self, sess: &EarlySession) -> CodegenBackendInit {"
 replace(anchor, anchor + """
         // Reject incompatible requests before rustc can publish metadata.
@@ -33,16 +33,20 @@ replace(anchor, anchor + """
             if !matches!(sess.opts.cg.relocation_model, None | Some(RelocModel::Pic | RelocModel::Pie | RelocModel::Static)) {
                 sess.dcx().fatal("Rustle supports -Crelocation-model=pic, pie, default or static");
             }
-            if !matches!(sess.opts.unstable_opts.tls_model,
-                None | Some(TlsModel::GeneralDynamic | TlsModel::LocalDynamic | TlsModel::InitialExec | TlsModel::LocalExec))
-            {
-                sess.dcx().fatal("Rustle supports -Ztls-model=global-dynamic, local-dynamic, initial-exec or local-exec");
-            }
+            // Cargo probes output filenames for every crate type in one
+            // request, including shared libraries even for an executable.
+            use rustc_session::config::PrintKind;
+            let file_probe = sess.opts.prints.iter().any(|p| p.kind == PrintKind::FileNames)
+                && sess.opts.prints.iter().all(|p| matches!(p.kind,
+                    PrintKind::FileNames | PrintKind::Sysroot | PrintKind::SplitDebuginfo
+                    | PrintKind::CrateName | PrintKind::Cfg));
             if sess.tls_model() == TlsModel::LocalExec
-                && rustle_shared_output(&sess.opts.crate_types)
+                && rustle_shared_output(&sess.opts.crate_types) && !file_probe
             {
                 sess.dcx().fatal("local-exec TLS cannot be linked into a shared library");
             }
+        } else if sess.opts.unstable_opts.tls_model == Some(rustc_target::spec::TlsModel::Emulated) {
+            sess.dcx().fatal("Rustle emulated TLS requires x86-64 GNU/Linux");
         }
 """)
 replace('    flags_builder.set("is_pic", if jit { "false" } else { "true" }).unwrap();', """
@@ -81,7 +85,7 @@ anchor = "        if config.jit_mode && !sess.opts.output_types.should_codegen()
 replace(anchor, """        if config.jit_mode && sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
             && matches!(sess.tls_model(),
             rustc_target::spec::TlsModel::LocalDynamic | rustc_target::spec::TlsModel::InitialExec
-                | rustc_target::spec::TlsModel::LocalExec)
+                | rustc_target::spec::TlsModel::LocalExec | rustc_target::spec::TlsModel::Emulated)
         {
             sess.dcx().fatal("Rustle non-default TLS models require object emission");
         }

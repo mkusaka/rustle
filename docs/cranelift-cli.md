@@ -297,6 +297,15 @@ base and adds the variable's offset for local and hidden definitions.
 Imported, weak and exported symbols retain global-dynamic addressing because
 they can resolve in another module.
 
+`-Ztls-model=emulated` uses libgcc's `__emutls_get_address` on x86-64 GNU/Linux.
+Use this model consistently for declarations and definitions of shared TLS
+variables. A direct TLS import named `foo` requires a writable
+`__emutls_v.foo` descriptor. Linking it against only a native ELF TLS symbol
+`foo` fails. Normal functions can call into code that uses native TLS internally.
+The final link must provide libgcc's emutls runtime. Rustle rejects explicit
+linkage attributes, custom sections and assembly symbol operands for emulated
+TLS. Debug information omits the per-thread variable location.
+
 For position-independent executables, use the default PIC model or specify
 `-Crelocation-model=pie`. Both use PIC addressing and let rustc select the
 executable link mode. For example, run `RUSTFLAGS=-Crelocation-model=pie cargo rustle run`.

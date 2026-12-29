@@ -212,13 +212,24 @@ def check_models(cmd, env):
     for query, expected in (
         ("stack-protector-strategies", ["all", "strong", "none"]),
         ("relocation-models", ["pic", "default", "pie", "static"]),
-        ("tls-models", ["global-dynamic", "local-dynamic", "initial-exec", "local-exec"]),
+        ("tls-models", ["global-dynamic", "local-dynamic", "initial-exec", "local-exec", "emulated"]),
         ("code-models", ["small"]),
     ):
         out = subprocess.check_output([*cmd, "-Zunstable-options", "--print=" + query],
                                       text=True, env=env, timeout=60)
         if re.findall(r"^    (\S+)$", out, re.M) != expected:
             raise SystemExit(f"Unexpected --print={query} output")
+
+    # Cargo asks for all output names before choosing the actual crate type.
+    probe = subprocess.run([*cmd, "-", "--crate-name", "___", "--print=file-names",
+                            "-Ztls-model=local-exec", "--target", "x86_64-unknown-linux-gnu",
+                            "--crate-type", "bin", "--crate-type", "rlib", "--crate-type", "dylib",
+                            "--crate-type", "cdylib", "--crate-type", "staticlib", "--crate-type", "proc-macro",
+                            "--print=sysroot", "--print=split-debuginfo", "--print=crate-name",
+                            "--print=cfg", "-Wwarnings"],
+                           input="", text=True, capture_output=True, env=env, timeout=60)
+    if probe.returncode or "lib___.so" not in probe.stdout.splitlines():
+        raise SystemExit("Failed local-exec Cargo file-name probe")
 
     # Inspect an unlinked object so the linker cannot relax TLSGD to local-exec.
     source = """
@@ -285,7 +296,6 @@ int main(void) {
             (["-Crelocation-model=static", "-Ccode-model=large"], "-Ccode-model=small"),
             (["-Ccode-model=medium"], "-Ccode-model=small"),
             (["-Crelocation-model=dynamic-no-pic"], "-Crelocation-model=pic"),
-            (["-Ztls-model=emulated"], "-Ztls-model=global-dynamic"),
             (["-Ztls-model=local-exec", "--crate-type=cdylib"], "local-exec TLS cannot"),
         ):
             bad = subprocess.run([*flags, *choices, "--emit=metadata=bad.rmeta,obj=bad.o", "-"],

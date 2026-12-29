@@ -281,6 +281,7 @@ def check_clif_flags(flags, env, *, rustdoc=False):
         raise Error("Static relocation needs a matching backend")
     if tls_model != "global-dynamic" and not (
         (tls_model == "local-dynamic" and "(rustle-tls-ld-v1)" in markers)
+        or (tls_model == "emulated" and "(rustle-emutls-v1)" in markers)
         or (tls_model in ("initial-exec", "local-exec") and "(rustle-tls-exec-v1)" in markers)
     ):
         raise Error("Unsupported TLS model for this Cranelift backend")

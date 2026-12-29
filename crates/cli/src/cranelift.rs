@@ -556,6 +556,7 @@ fn check_driver_flags<'a>(
     match tls_model {
         "global-dynamic" => {}
         "local-dynamic" if has("(rustle-tls-ld-v1)") => {}
+        "emulated" if has("(rustle-emutls-v1)") => {}
         "initial-exec" | "local-exec" if has("(rustle-tls-exec-v1)") => {}
         _ => return Err("Unsupported TLS model for this Cranelift backend".into()),
     }
