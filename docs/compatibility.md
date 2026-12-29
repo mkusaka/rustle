@@ -118,10 +118,12 @@ caller frame for Rust and C functions with scalar integer or thin pointer
 arguments up to 64 bits, f32 and f64 arguments, and ignored zero-sized
 arguments. The adapter preserves the order of spilled SysV arguments
 and accounts for a hidden return pointer. It also handles nonempty local
-arrays and ADTs with alignment of at least 4,096 bytes. For a single C
-argument passed by value with alignment of at least 4,096 bytes and no
-return value, the adapter copies the argument to an aligned stack area
-before the call. Both forms probe each page. Compiling a function with a
+arrays and ADTs with alignment of at least 4,096 bytes. For a C or sysv64 call with
+one by-value aggregate aligned to at least 4,096 bytes, the adapter
+copies the aggregate to aligned stack storage. Additional scalar
+arguments can use up to four general-purpose registers (including a
+hidden return pointer) and eight floating-point registers. Both GCC
+callers and Rust callers can receive scalar and indirect results. Both forms probe each page. Compiling a function with a
 large frame does not increase the thread stack limit. Other signatures
 remain subject to Cranelift's stack and argument size limits.
 

@@ -571,8 +571,17 @@ def build_and_run(root, command, env, levels=None, *, fixture="", panic=(), test
                   verify=None, messages=None):
     label = "nightly" if "rustle" not in command else "rustle"
     mode = ["test", "--no-run", "--bin", "ui_probe"] if test_args is not None else ["build"]
+    # Only set the exact per-fixture variables used by compiletest. Keep
+    # runtime-only variables out of the compiler and vice versa.
+    build_env = env.copy()
+    if fixture == "env-macro/simple.rs":
+        build_env["FOO"] = "123abc"
+    elif fixture == "env-macro/env-not-env.rs":
+        build_env["MY_ENV"] = "/"
+    elif fixture == "consts/const_in_pattern/issue-73431.rs":
+        build_env.pop("RUSTC_LOG_COLOR", None)
     build = subprocess.run([*command, *mode, "--offline", "--locked", "--message-format=json"],
-                           cwd=root, env=env, capture_output=True, timeout=180)
+                           cwd=root, env=build_env, capture_output=True, timeout=180)
     if build.returncode:
         # Only print stable codes. Cargo diagnostics can contain local paths.
         codes = set()
@@ -638,6 +647,14 @@ def build_and_run(root, command, env, levels=None, *, fixture="", panic=(), test
     if test_args is not None:
         arguments = [test_args]
     run_env = dict(env, RUST_BACKTRACE="0")
+    if fixture == "process/exec-env.rs":
+        run_env["TEST_EXEC_ENV"] = "22"
+    elif fixture == "threads-sendsync/spawning-with-debug.rs":
+        run_env["RUST_LOG"] = "debug"
+    elif fixture == "std/stdio-from.rs":
+        work = root / f"{label}-stdio"
+        work.mkdir()
+        run_env["RUST_TEST_TMPDIR"] = str(work)
     no_runtime = fixture == "runtime/running-with-no-runtime.rs"
     if no_runtime:
         # Child 5 asserts that spawning a program named "test" fails.

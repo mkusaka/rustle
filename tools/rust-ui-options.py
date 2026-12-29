@@ -5,6 +5,25 @@ import runpy
 
 
 CASES = """
+command/command-argv0.rs
+command/command-exec.rs
+command/command-pre-exec.rs
+consts/const_in_pattern/issue-73431.rs
+env-macro/env-not-env.rs
+env-macro/simple.rs
+link-native-libs/issue-70093/link-directives.rs
+macros/syntax-extension-cfg.rs
+process/env-funky-keys.rs
+process/exec-env.rs
+process/fds-are-cloexec.rs
+process/process-sigpipe.rs
+process/process-spawn-with-unicode-params.rs
+process/signal-exit-status.rs
+std/fs-nul-byte-paths.rs
+std/stdio-from.rs
+test-attrs/test-vs-cfg-test.rs
+threads-sendsync/spawning-with-debug.rs
+threads-sendsync/sync-send-in-std.rs
 compiletest-self-test/test-aux-bin.rs
 runtime/on-broken-pipe/inherit.rs
 array-slice-vec/vec-macro-no-std.rs
@@ -261,6 +280,10 @@ def check(name, sources, runs, compiler):
 # Keep argument order, duplicates, and quoted cfg values. Reject unrelated
 # flag combinations instead of forwarding arbitrary compiletest directives.
 FLAGS = {
+    "--cfg foo --cfg qux=\"foo\"",
+    "--cfg test",
+    "--check-cfg=cfg(foo) --check-cfg=cfg(qux,values(\"foo\"))",
+    "-Zlink-directives=no",
     "--cfg minisimd_const",
     "-C codegen-units=3",
     "-C opt-level=3",
@@ -370,6 +393,42 @@ def options(source, revision):
         elif line.startswith("reference: "):
             continue
         elif line not in {
+            "exec-env:RUST_LOG=debug",
+            "exec-env:TEST_EXEC_ENV=22",
+            "ignore-android segfaults",
+            "ignore-android since the dynamic linker sets a SIGPIPE handler (to do",
+            "ignore-cross-compile - default-linker-libraries=yes doesn't play well with cross compiling",
+            "ignore-fuchsia - missing __libc_start_main for some reason (#84733)",
+            "ignore-fuchsia Filesystem manipulation privileged",
+            "ignore-fuchsia Req. test-harness networking privileges",
+            "ignore-fuchsia code returned as ZX_TASK_RETCODE_EXCEPTION_KILL, FIXME (#58590)",
+            "ignore-fuchsia no 'execve'",
+            "ignore-fuchsia no 'sh'",
+            "ignore-fuchsia no execvp syscall",
+            "ignore-fuchsia no execvp syscall provided",
+            "ignore-haiku",
+            "ignore-ios no 'sh'",
+            "ignore-sgx ToSocketAddrs cannot be used for DNS Resolution",
+            "ignore-sgx no execve",
+            "ignore-sgx no files",
+            "ignore-sgx unsupported",
+            "ignore-tvos execvp is prohibited",
+            "ignore-tvos no 'sh'",
+            "ignore-visionos no 'sh'",
+            "ignore-vxworks no 'sh'",
+            "ignore-vxworks no execve",
+            "ignore-wasm32 networking not available",
+            "ignore-wasm32 no cwd",
+            "ignore-wasm32 no execve",
+            "ignore-wasm32 wasm runtimes aren't configured to inherit env vars yet",
+            "ignore-watchos execvp is prohibited",
+            "ignore-watchos no 'sh'",
+            "only-unix (`code()` returns `None` if terminated by a signal on Unix)",
+            "only-unix (this is a unix-specific test)",
+            "only-unix SIGPIPE is a unix feature",
+            "rustc-env: FOO=123abc",
+            "rustc-env:MY_ENV=/",
+            "unset-rustc-env:RUSTC_LOG_COLOR",
             "aux-bin: assert-inherit-sig_dfl.rs",
             "aux-bin: assert-inherit-sig_ign.rs",
             "aux-bin: print-it-works.rs",

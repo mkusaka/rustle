@@ -4,6 +4,12 @@ import re
 import runpy
 
 CASES = """
+async-await/async-await.rs
+async-await/async-closure.rs
+async-await/drop-order/drop-order-for-async-fn-parameters.rs
+async-await/drop-order/drop-order-for-temporary-in-tail-return-expr.rs
+async-await/drop-order/drop-order-when-cancelled.rs
+proc-macro/attr-cfg.rs
 runtime/on-broken-pipe/child-processes.rs
 const-generics/const-argument-cross-crate.rs
 rfcs/rfc-2497-if-let-chains/edition-gate-macro.rs
@@ -100,6 +106,13 @@ FLAGS = {
 # revisions where an empty stream (absence of a .run.stdout file) is required.
 AUX = runpy.run_path(str(Path(__file__).with_name("rust-ui-aux.py")))
 HELPERS = {
+    "proc-macro/attr-cfg.rs": ["proc:attr-cfg.rs"],
+    "async-await/async-await.rs": ["arc_wake.rs"],
+    "async-await/async-closure.rs": ["arc_wake.rs"],
+    **{f"async-await/drop-order/{case}.rs": ["arc_wake.rs"] for case in (
+        "drop-order-for-async-fn-parameters", "drop-order-for-temporary-in-tail-return-expr",
+        "drop-order-when-cancelled",
+    )},
     "runtime/on-broken-pipe/child-processes.rs": ["sigpipe_utils=sigpipe-utils.rs"],
     "const-generics/const-argument-cross-crate.rs": ["const_generic_lib.rs"],
     "rfcs/rfc-2497-if-let-chains/edition-gate-macro.rs": ["macro-in-2021.rs", "macro-in-2024.rs"],

@@ -91,7 +91,7 @@ replace(abi, "fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, sta
 
 
 anchor = "    if !adapted_register(&abi.ret) && !abi.args.iter().any(adapted_register) {"
-replace(abi, anchor, """    if rustle_big_byval(tcx, abi) && !tcx.codegen_instance_attrs(instance.def).flags.contains(CodegenFnAttrFlags::NAKED) {
+replace(abi, anchor, """    if rustle_big_byval(tcx, abi).is_some() && !tcx.codegen_instance_attrs(instance.def).flags.contains(CodegenFnAttrFlags::NAKED) {
         let mut hash = DefaultHasher::new();
         tcx.symbol_name(instance).name.hash(&mut hash);
         return Some(format!("__rustle_byval_{:016x}", hash.finish()));
@@ -99,7 +99,7 @@ replace(abi, anchor, """    if rustle_big_byval(tcx, abi) && !tcx.codegen_instan
     if rustle_big_frame_args(abi).is_some()
         && !adapted_register(&abi.ret) && abi.ret.layout.is_sized()
         && !abi.c_variadic && !instance.def.requires_caller_location(tcx)
-        && matches!(abi.conv, CanonAbi::Rust | CanonAbi::C)
+        && matches!(abi.conv, CanonAbi::Rust | CanonAbi::C | CanonAbi::X86(X86Call::SysV64))
         && tcx.sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
         && matches!(instance.def, ty::InstanceKind::Item(_))
         && !tcx.codegen_instance_attrs(instance.def).flags.contains(CodegenFnAttrFlags::NAKED)
@@ -115,7 +115,12 @@ replace(abi, anchor, """    if rustle_big_byval(tcx, abi) && !tcx.codegen_instan
 """ + anchor)
 anchor = "    let frame = rustle_frame(body, plan.stack, align.max(64), offset, cfi);"
 replace(abi, anchor, """    let frame = if body.starts_with("__rustle_byval_") {
-        setup += "leaq 16(%rbp), %rdi";
+        let (_, slot, count) = rustle_big_byval(tcx, abi).unwrap();
+        let regs = RUSTLE_BYVAL_REGS;
+        for i in (slot..count).rev() {
+            setup += &format!("movq {}, {}\\n", regs[i], regs[i + 1]);
+        }
+        setup += &format!("leaq 16(%rbp), {}", regs[slot]);
         rustle_frame(body, 0, 16, 0, cfi)
     } else if body.starts_with("__rustle_stack_") {
         let (_, _, bytes, alignment) = *entry.slots.last().unwrap();
@@ -157,9 +162,6 @@ replace(base, anchor, """    let body = rustle_entry.map(|entry| entry.body.as_s
         // The entry shim locates the CGU that declares the public Rust main.
         module.declare_function(&symbol_name, Linkage::Import, &sig).unwrap();
         sig.params.push(AbiParam::new(types::I64));
-    } else if body.as_deref().is_some_and(|name| name.starts_with("__rustle_byval_")) {
-        assert_eq!(sig.params.len(), 1);
-        sig.params[0] = AbiParam::new(types::I64);
     }""")
 anchor = "    let mut incoming = fx.bcx.func.dfg.block_params(start_block).to_vec();"
 replace(abi, anchor, anchor + """
@@ -202,14 +204,36 @@ fn rustle_big_frame_args<'tcx>(abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<(usize, u6
     Some((count, spill))
 }
 
-fn rustle_big_byval<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> bool {
-    abi.args.len() == 1 && !abi.c_variadic && matches!(abi.ret.mode, PassMode::Ignore)
-        && matches!(abi.conv, CanonAbi::C | CanonAbi::X86(X86Call::SysV64))
-        && abi.args[0].layout.align.bytes() >= 4096
-        && matches!(abi.args[0].mode, PassMode::Indirect {
-            mode: rustc_target::callconv::IndirectMode::OnStack, ..
-        })
-        && tcx.sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
+const RUSTLE_BYVAL_REGS: [&str; 6] = ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"];
+
+// Return the CLIF parameter index, its private GPR and the public GPR
+// count. Reserve space for the source pointer and indirect call target.
+fn rustle_big_byval<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<(usize, usize, usize)> {
+    if abi.c_variadic || !matches!(abi.conv, CanonAbi::C | CanonAbi::X86(X86Call::SysV64))
+        || !abi.args.iter().any(|a| a.layout.align.bytes() >= 4096)
+        || adapted_register(&abi.ret) || !abi.ret.layout.is_sized()
+        || tcx.sess.opts.target_triple.to_string() != "x86_64-unknown-linux-gnu"
+    { return None; }
+    let mut gp = usize::from(matches!(abi.ret.mode, PassMode::Indirect { .. }));
+    let mut fp = 0;
+    let mut byval = None;
+    for arg in abi.args.iter() {
+        match arg.mode {
+            PassMode::Ignore => continue,
+            PassMode::Indirect { mode: rustc_target::callconv::IndirectMode::OnStack, .. }
+                if arg.layout.align.bytes() >= 4096 && byval.is_none() => {
+                    byval = Some((gp + fp, gp));
+                }
+            PassMode::Direct(_) if matches!(arg.layout.ty.kind(), ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64)) => fp += 1,
+            PassMode::Direct(_) if arg.layout.size.bytes() <= 8 && matches!(
+                arg.layout.ty.kind(), ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_)
+                    | ty::Ref(..) | ty::RawPtr(..) | ty::FnPtr(..)
+            ) => gp += 1,
+            _ => return None,
+        }
+    }
+    let (param, slot) = byval?;
+    (gp <= 4 && fp <= 8).then_some((param, slot, gp))
 }
 
 fn rustle_big_arrays<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Vec<RustleSlot> {
@@ -243,22 +267,31 @@ fn rustle_big_arrays<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Vec<R
 anchor = "            thunk_sig.params = abi_params;"
 replace(abi, anchor, anchor + """
             let big_byval = rustle_big_byval(fx.tcx, fn_abi);
-            if big_byval {
-                assert_eq!(thunk_sig.params.len(), 2);
-                thunk_sig.params[0] = AbiParam::new(types::I64);
+            if let Some((param, _, _)) = big_byval {
+                thunk_sig.params[param] = AbiParam::new(types::I64);
             }""")
 anchor = "            let transfer = rustle_stack_transfer("
-replace(abi, anchor, """            let transfer = if big_byval {
+replace(abi, anchor, """            let transfer = if let Some((_, slot, count)) = big_byval {
                 let frame = rustle_frame(&name, 0, stack_align, stack, cfi);
                 let call = crate::rustle_branch(crate::rustle_indirect(fx.tcx.sess), "call", "%r11");
                 let ret = crate::rustle_return(fx.tcx.sess);
                 let restore = rustle_restore_cfa(cfi);
-                format!("movq %rsi, %r11
+                let regs = RUSTLE_BYVAL_REGS;
+                let mut shift = String::new();
+                for i in slot..count {
+                    shift += &format!("movq {}, {}\\n", regs[i + 1], regs[i]);
+                }
+                let target = regs[count + 1];
+                let source = regs[slot];
+                format!("movq {target}, %r11
                     {frame}
-                    movq %rdi, %rsi
-                    movq %rsp, %rdi
-                    movq ${stack}, %rcx
-                    rep movsb
+                    movq ${stack}, %r10
+                    .L{name}_byval:
+                    subq $8, %r10
+                    movq ({source},%r10), %rax
+                    movq %rax, (%rsp,%r10)
+                    jnz .L{name}_byval
+                    {shift}
                     {call}
                     leave
                     {restore}
@@ -270,6 +303,6 @@ anchor = "    rustle_stack_signature(tcx, fn_abi, &mut params);"
 replace(abi, anchor, anchor + """
     // CLIF computes ABI locations even for imports only used by func_addr.
     // These callees always go through the explicit SysV stack adapter.
-    if rustle_big_byval(tcx, fn_abi) {
-        params[0] = AbiParam::new(types::I64);
+    if let Some((param, _, _)) = rustle_big_byval(tcx, fn_abi) {
+        params[param] = AbiParam::new(types::I64);
     }""")
