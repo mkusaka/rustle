@@ -12,7 +12,7 @@ fn main() {
     assert!(Command::new("gcc").current_dir(&out)
         .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-pthread", "-c"])
         .arg(driver).status().unwrap().success());
-    assert!(Command::new("ar").current_dir(&out).args(["crs", "libdriver.a", "driver.o"])
+    assert!(Command::new("gcc-ar").current_dir(&out).args(["crs", "libdriver.a", "driver.o"])
         .status().unwrap().success());
     println!("cargo::rustc-link-search=native={out}");
     println!("cargo::rustc-link-lib=static=driver");
@@ -139,7 +139,7 @@ def check(host, env):
             binary, = (m["executable"] for m in messages if m.get("executable")
                        and m["target"]["name"] == "startup")
             # Inspect the unreferenced symbol without keeping it alive through a relocation.
-            symbols = subprocess.check_output(["nm", "--defined-only", binary], text=True,
+            symbols = subprocess.check_output(["gcc-nm", "--defined-only", binary], text=True,
                                               env=env, timeout=30)
             if not any(line.endswith(" UNUSED_SLOT") for line in symbols.splitlines()):
                 raise SystemExit(f"{profile} discarded a retained BSS static")

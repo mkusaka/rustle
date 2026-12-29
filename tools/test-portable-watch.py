@@ -97,13 +97,7 @@ def check(host, product):
         rows = [json.loads(line[8:]) for line in events.splitlines() if line.startswith("rustle: {")]
         if len(rows) < 2 or any(r["backend"] != "cranelift" or r["llvm"] or r["llvm_items"] for r in rows):
             raise SystemExit("Unexpected codegen trace")
-        libs = {line.rsplit("/", 1)[-1] for path in root.glob("loader.*")
-                for line in path.read_text(errors="replace").splitlines() if "calling init:" in line}
-        for lib in ("librustc_driver", "librustc_codegen_cranelift", "librustc_codegen_rustle"):
-            if not any(name.startswith(lib) for name in libs):
-                raise SystemExit("Missing loader evidence for " + lib)
-        if any(name.startswith(("libLLVM", "libclang")) for name in libs):
-            raise SystemExit("LLVM or Clang loaded in portable watch")
+        runpy.run_path(str(ROOT / "tools/verify-cranelift.py"))["audit_loader"](root, strict=True)
         print("Resident watch recovered from a bad edit without loading LLVM")
 
 

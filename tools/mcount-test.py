@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory() as tmp:
                               stderr=None if check else subprocess.PIPE)
 
     run(*rustc, "-Zinstrument-mcount=no", "--emit=obj", "-o", "plain.o")
-    if "mcount" in run("nm", "-u", "plain.o").stdout.split():
+    if "mcount" in run("gcc-nm", "-u", "plain.o").stdout.split():
         raise SystemExit("Unexpected mcount reference with profiling disabled")
 
     for mode in ("fentry-record", "fentry-nop-record"):

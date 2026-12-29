@@ -83,7 +83,7 @@ __x86_indirect_thunk_r11:
                         thunk = asm.split(f"<{name}>:", 1)[1].split("\n\n", 1)[0]
                         if not re.search(r"call.*pause.*lfence.*jmp.*mov\s+%r11,\(%rsp\).*ret", thunk, re.S):
                             raise SystemExit("Unexpected internal retpoline")
-                    elif name not in run("nm", "-u", "probe.o"):
+                    elif name not in run("gcc-nm", "-u", "probe.o"):
                         raise SystemExit("External mode did not import the requested thunk")
                 runtime = ["external.S"] if mode == "external" else []
                 run("gcc", "-fuse-ld=bfd", "caller.c", "probe.o", *runtime, "-o", "probe")

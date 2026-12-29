@@ -111,7 +111,7 @@ binary=$(artifact)
 readelf -WS "$binary" >sections
 grep -Fq '.stack_sizes ' sections
 grep -Fq '__patchable_function_entries ' sections
-nm -u "$binary" >imports
+gcc-nm -u "$binary" >imports
 grep -Fq __stack_chk_fail imports
 unset GMON_OUT_PREFIX
 "$binary"
@@ -122,7 +122,7 @@ awk '$NF == "profiled" && $4 == 37 { ok=1 } END { exit !ok }' profile
 proxy rustc --offline --message-format=json -- -Zinstrument-mcount=fentry \
     >artifacts.jsonl 2>fentry-log
 binary=$(artifact)
-nm -u "$binary" >imports
+gcc-nm -u "$binary" >imports
 grep -Fq __fentry__ imports
 "$binary"
 for log in default-log run-log test-log coverage-log pgo-generate-log pgo-use-log instrument-log fentry-log; do

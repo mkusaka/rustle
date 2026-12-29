@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory() as directory:
                   tools / source, "-o", binary)
             subprocess.run([binary], env=env, check=True, timeout=30)
             if source == "test-const-pool.rs":
-                symbols = subprocess.check_output(["nm", "--defined-only", binary],
+                symbols = subprocess.check_output(["gcc-nm", "--defined-only", binary],
                                                   text=True, env=env)
                 names = {line.split()[-1] for line in symbols.splitlines() if line.strip()}
                 expected = {"KEPT_ZERO", "KEPT_OTHER_ZERO", "KEPT_VALUE"}

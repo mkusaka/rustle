@@ -31,7 +31,7 @@ with tempfile.TemporaryDirectory() as tmp:
     build = [*flags, "--crate-name=retag_fixture", "--crate-type=lib", "--emit=obj",
              "-o", "probe.o"]
     subprocess.run(build, cwd=tmp, env=env, check=True)
-    symbols = subprocess.check_output(["nm", "-u", "probe.o"], cwd=tmp, text=True)
+    symbols = subprocess.check_output(["gcc-nm", "-u", "probe.o"], cwd=tmp, text=True)
     if "__rust_retag_" in symbols:
         raise SystemExit("Unexpected retag call without instrumentation")
     for level in (0, 3):

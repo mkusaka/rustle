@@ -41,7 +41,7 @@ int main(void) {
     for level in (0, 3):
         opt = f"-Copt-level={level}"
         run(*flags, opt, "-Zfunction-return=keep")
-        if "__x86_return_thunk" in run("nm", "-u", "test.o"):
+        if "__x86_return_thunk" in run("gcc-nm", "-u", "test.o"):
             raise SystemExit("External thunk emitted for unmodified returns")
         for extra in ([], ["-Zstack-protector=all", "-Zpatchable-function-entry=8,2",
                             "-Zallow-partial-mitigations=stack-protector", "-Apartial_stack_protector"]):

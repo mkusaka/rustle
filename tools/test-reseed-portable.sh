@@ -6,6 +6,9 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cp "$tools"/{reseed-portable,host-seed}.sh "$work/"
 cd "$work"
+source ./host-seed.sh
+rustle_unexpected_libraries <<<"LLVMgold-18.so"
+if rustle_unexpected_libraries <<<"liblto_plugin.so"; then exit 1; fi
 mkdir 'seed host'
 export EXPECTED_SEED="$PWD/seed host"
 export RUSTLE_HOST_SEED=bad RUSTLE_REBUILD_CARGO=0 RUSTLE_REBUILD_HOST_STD=0
@@ -18,12 +21,15 @@ set -euo pipefail
 [[ ! -v RUSTC && ! -v CARGO_BUILD_TARGET && ! -v RUSTC_WRAPPER ]]
 if [[ $MODE == success ]]; then
     printf 'int rustle_symbol(void){return 42;}' | gcc -x c -c - -o 'test object.o'
-    ar cr 'test archive.a' 'test object.o'
-    ranlib 'test archive.a'
-    LD_DEBUG=libs nm --defined-only 'test archive.a' >symbols 2>plugins
+    unset LD_DEBUG_OUTPUT
+    LD_DEBUG=libs ar crs 'test archive.a' 'test object.o' 2>ar.log
+    LD_DEBUG=libs ranlib 'test archive.a' 2>ranlib.log
+    LD_DEBUG=libs nm --defined-only 'test archive.a' >symbols 2>nm.log
     grep -q ' T rustle_symbol' symbols
-    grep -q 'calling init: .*liblto_plugin.so' plugins
-    if grep -Eq 'calling init: .*(LLVMgold|libLLVM|libdep[.]so)' plugins; then exit 1; fi
+    for log in ar.log ranlib.log nm.log; do
+        grep -q 'calling init: .*liblto_plugin.so' "$log"
+        if grep -Eq 'calling init: .*(LLVMgold|libLLVM|libdep[.]so)' "$log"; then exit 1; fi
+    done
 fi
 echo host >>calls
 if [[ $MODE == host-fail ]]; then exit 11; fi

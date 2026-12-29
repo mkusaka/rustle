@@ -339,7 +339,12 @@ pub fn check_flags<'a>(flags: &'a [String], abort: bool, version: &str) -> Resul
                     && !(has("(rustle-lto-v1)")
                         && lto_link
                         && (option(flags, "--crate-type")? == Some("bin")
-                            || flags.iter().any(|s| s == "--test"))
+                            || flags.iter().any(|s| s == "--test")
+                            || (has("(rustle-lto-ffi-v1)")
+                                && matches!(
+                                    option(flags, "--crate-type")?,
+                                    Some("cdylib" | "staticlib")
+                                )))
                         && matches!(setting, "" | "fat" | "thin" | "yes" | "on" | "true" | "y"))
             }
             "linker-plugin-lto" => {

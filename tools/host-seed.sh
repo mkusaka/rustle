@@ -11,7 +11,7 @@ fi
 
 # Accept an ldd report on stdin or in a file. Keep resolved paths out of CI.
 rustle_unexpected_libraries() {
-    local names='libLLVM|libclang|liblld|libLTO|LLVMgold[.-]|librustc_codegen_llvm'
+    local names='libLLVM|libclang|liblld|libLTO[.-]|LLVMgold[.-]|librustc_codegen_llvm'
     grep -Eiq "(^|[[:space:]/])($names)[^/[:space:]]*([[:space:]]|$)|not found" "$@"
 }
 
@@ -51,7 +51,7 @@ rustle_with_gnu_tools() {
     local triple=$1 setting name value
     shift
     local -a settings=(RUSTC_WORKSPACE_WRAPPER=)
-    for setting in CC=gcc CXX=g++ AR=ar RANLIB=ranlib CFLAGS= CXXFLAGS= CPPFLAGS= LDFLAGS= ARFLAGS= RANLIBFLAGS=; do
+    for setting in CC=gcc CXX=g++ AR=gcc-ar RANLIB=gcc-ranlib CFLAGS= CXXFLAGS= CPPFLAGS= LDFLAGS= ARFLAGS= RANLIBFLAGS=; do
         name=${setting%%=*}
         value=${setting#*=}
         settings+=("$setting" "HOST_$setting" "TARGET_$setting"

@@ -44,7 +44,7 @@ int main(void) { return answer(43) != 42 || extra(40) != 42 || disabled(41) != 4
             run("gcc", "-fuse-ld=bfd", "-Wl,--gc-sections", "caller.c", obj, "-o", "probe")
             run("./probe")
             symbols = {line.split()[2]: int(line.split()[0], 16)
-                       for line in run("nm", "probe").splitlines() if len(line.split()) == 3}
+                       for line in run("gcc-nm", "probe").splitlines() if len(line.split()) == 3}
             text_addr = int(next(line.split()[3] for line in run("objdump", "-h", "probe").splitlines()
                                  if len(line.split()) > 3 and line.split()[1] == ".text"), 16)
             run("objcopy", "--dump-section", ".text=text.bin", "probe")

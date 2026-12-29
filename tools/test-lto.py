@@ -67,12 +67,34 @@ fn main() {
         binary = Path(tmp, "main")
         if subprocess.check_output([binary], timeout=10) != b"38 10\n":
             raise SystemExit(f"Incorrect CLIF LTO result for {mode}")
-        symbols = subprocess.check_output(["nm", "--defined-only", binary], text=True).split()
+        symbols = subprocess.check_output(["gcc-nm", "--defined-only", binary], text=True).split()
         for leaf in ("transform", "rotate", "shift", "narrow", "zero", "bits"):
             if (f"rustle_{leaf}" in symbols) != (mode == "off"):
                 raise SystemExit(f"Incorrect CLIF LTO inlining of {leaf} for {mode}")
         if not {"rustle_unchanged", "rustle_shared"}.issubset(symbols):
             raise SystemExit(f"Missing native CLIF LTO definition for {mode}")
+
+    # A native caller must be able to use both C-facing library types.
+    api = Path(tmp, "api.rs")
+    api.write_text("""
+#[unsafe(no_mangle)]
+pub extern "C" fn rustle_answer(x: u64) -> u64 {
+    dep::rustle_transform(x) + dep::rustle_unchanged(x)
+}
+""")
+    caller = Path(tmp, "caller.c")
+    caller.write_text("""
+#include <stdint.h>
+extern uint64_t rustle_answer(uint64_t);
+int main(void) { return rustle_answer(5) != 48; }
+""")
+    for mode in ("thin", "fat"):
+        subprocess.run([*cmd, "--crate-type=staticlib,cdylib", "--extern", "dep=libdep.rlib",
+                        f"-Clto={mode}", api], cwd=tmp, env=env, check=True, timeout=120)
+        for suffix in ("a", "so"):
+            subprocess.run(["gcc", "-fuse-ld=bfd", caller, f"./libapi.{suffix}", "-lpthread",
+                            "-ldl", "-lm", "-o", "caller"], cwd=tmp, check=True, timeout=60)
+            subprocess.run(["./caller"], cwd=tmp, check=True, timeout=10)
 
     # A dependency's body can change while the local caller is unchanged.
     # Never reload an inlined caller compiled from a previous summary.
@@ -92,5 +114,5 @@ fn main() { println!("{}", dep::transform(std::hint::black_box(5))); }
                            cwd=tmp, env=env, check=True, timeout=120)
             if subprocess.check_output([binary], timeout=10, text=True).strip() != str(5 * scale):
                 raise SystemExit(f"Stale incremental CLIF {mode} LTO result")
-            if "transform" in subprocess.check_output(["nm", "--defined-only", binary], text=True).split():
+            if "transform" in subprocess.check_output(["gcc-nm", "--defined-only", binary], text=True).split():
                 raise SystemExit(f"Incremental CLIF {mode} LTO did not inline the updated body")

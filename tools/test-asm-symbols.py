@@ -141,7 +141,7 @@ core::arch::global_asm!(".text", ".globl probe", "probe: jmp {}", sym add);
             run(host / "bin/rustc", "--edition=2024", "--crate-type=rlib", "--emit=obj",
                 "-Cpanic=abort", "-Ccodegen-units=1", "-Cincremental=cache",
                 "-Copt-level=3", "alias.rs", "-o", "alias.o")
-            return {line.split()[-1] for line in run("nm", "-g", "--defined-only",
+            return {line.split()[-1] for line in run("gcc-nm", "-g", "--defined-only",
                                                      "alias.o").splitlines()}
 
         (root / "alias.rs").write_text(source)

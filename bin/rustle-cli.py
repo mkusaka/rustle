@@ -144,7 +144,9 @@ def check_clif_flags(flags, env, *, rustdoc=False):
             raise Error("Cranelift does not support this fentry mode. Use -Zinstrument-mcount=yes for ordinary mcount.")
         disabled = setting in ("n", "no", "off", "false")
         if ((key == "lto" and not disabled and not (
-                    lto_link and (option(flags,"--crate-type") == "bin" or "--test" in flags)
+                    lto_link and (option(flags, "--crate-type") == "bin" or "--test" in flags
+                                  or ("(rustle-lto-ffi-v1)" in markers
+                                      and option(flags, "--crate-type") in ("cdylib", "staticlib")))
                     and setting in ("", "fat", "thin", "yes", "on", "true", "y")))
                 or (key == "linker-plugin-lto" and not disabled and not (
                     not rustdoc and lto_link and option(flags, "--crate-type") in ("lib", "rlib") and not setting))

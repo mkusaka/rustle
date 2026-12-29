@@ -21,7 +21,7 @@ def splice(name, first, last, text):
     p.write_text(s[:start] + text + s[end:])
 
 
-replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-lto-inc-v1) (rustle-lto-v1)")
+replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-lto-ffi-v1) (rustle-lto-inc-v1) (rustle-lto-v1)")
 replace("lib.rs", '#[cfg(feature = "jit")]\nextern crate rustc_structures;', 'extern crate rustc_structures;')
 splice("lib.rs", "        match (sess.target.requires_lto,", "        if sess.opts.cg.instrument_coverage()", """
         let lto = !matches!(sess.early_lto(), LtoCli::Unspecified | LtoCli::No);
@@ -49,14 +49,15 @@ replace("lib.rs", anchor, anchor + """
             tcx.dcx().fatal("-Clinker-plugin-lto is only supported for Rustle rlibs");
         }
         if matches!(tcx.sess.lto(), rustc_session::config::Lto::Thin | rustc_session::config::Lto::Fat)
-            && (!matches!(tcx.crate_types(), [rustc_structures::CrateType::Executable])
+            && (!tcx.crate_types().iter().all(|ty| matches!(ty,
+                rustc_structures::CrateType::Executable | rustc_structures::CrateType::Cdylib | rustc_structures::CrateType::StaticLib))
                 || !tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Exe)
                 || tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Assembly)
                 || tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Object)
                 || self.config.as_ref().unwrap().jit_mode
                 || tcx.sess.split_debuginfo() != rustc_target::spec::SplitDebuginfo::Off)
         {
-            tcx.dcx().fatal("CLIF LTO requires an AOT executable link without split DWARF");
+            tcx.dcx().fatal("CLIF LTO requires a bin, cdylib or staticlib link without split DWARF");
         }
 """)
 replace("base.rs", "    func: Function,\n    clif_comments:", "    pub(crate) func: Function,\n    clif_comments:")

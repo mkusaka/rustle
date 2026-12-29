@@ -309,7 +309,7 @@ Use `lto = "thin"` or `lto = true` in a non-incremental release profile.
 On x86-64 GNU/Linux the staged backend advertises `(rustle-lto-v1)`.
 Cargo's `-Clinker-plugin-lto` for rlibs writes native objects with optional
 CLIF summaries in an excluded ELF section. No external LTO plugin or
-LLVM bitcode is used. Executable links import eligible integer leaves
+LLVM bitcode is used. Final links import eligible integer leaves
 from other codegen units and rlibs into local callers. Only straight-line
 32- or 64-bit System V integer expressions with matching signatures,
 up to four arguments and no side effects qualify. The pass handles
@@ -321,9 +321,10 @@ the participating Rust objects. Other functions and
 There is no interprocedural optimization between precompiled dependencies.
 
 Thin mode emits separate objects. Fat mode merges the objects with
-`ld.bfd -r`. Both modes require native ELF inputs, a final executable
-link and split DWARF disabled. Dynamic library LTO, explicit plugin
-paths and LLVM bitcode inputs are unsupported.
+`ld.bfd -r`. Both modes require native ELF inputs and split DWARF disabled.
+Final links support executables and, with `(rustle-lto-ffi-v1)`, C-facing
+`staticlib` and `cdylib` outputs. Rust `dylib` LTO, explicit plugin paths
+and LLVM bitcode inputs are unsupported.
 
 With `(rustle-lto-inc-v1)`, both modes retain rustc query caching for incremental builds.
 The final crate regenerates every codegen unit on recompilation. CLIF

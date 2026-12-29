@@ -66,7 +66,7 @@ fn main() {
     assert!(output.status.success());
     assert!(String::from_utf8(output.stdout).unwrap().contains("Cranelift version:"));
     assert_eq!(std::env::var("HOST_CC").unwrap(), "gcc");
-    assert_eq!(std::env::var("AR").unwrap(), "ar");
+    assert_eq!(std::env::var("AR").unwrap(), "gcc-ar");
 }
 RS
     cat >tools/build-sysroot.sh <<'SH'
@@ -108,7 +108,7 @@ env = os.environ
 assert env["CFG_VER_DESCRIPTION"] == "Rustle Cranelift"
 assert env["RUSTC_WRAPPER"].endswith("/host-seed.sh") and env["RUSTLE_BUILD_CLIF"]
 assert not env["RUSTC_WORKSPACE_WRAPPER"]
-tools = dict(CC="gcc", CXX="g++", AR="ar", RANLIB="ranlib")
+tools = dict(CC="gcc", CXX="g++", AR="gcc-ar", RANLIB="gcc-ranlib")
 for name in [*tools, "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "ARFLAGS", "RANLIBFLAGS"]:
     for key in (name, "HOST_" + name, "TARGET_" + name, name + "_" + triple, name + "_" + triple.replace("-", "_")):
         assert env[key] == tools.get(name, ""), key
@@ -125,7 +125,7 @@ PY
     cargo=(rustle_with_gnu_tools "$triple" env RUSTC_WORKSPACE_WRAPPER="$work/link-driver")
     RUSTC_BOOTSTRAP=rustc_macros "${cargo[@]}" bash -eu -c '
         [[ $RUSTC_WORKSPACE_WRAPPER == "$PWD/link-driver" && $RUSTC_BOOTSTRAP == rustc_macros ]]
-        [[ $HOST_CC == gcc && $AR == ar && -z $CFLAGS && -z $LDFLAGS ]]
+        [[ $HOST_CC == gcc && $AR == gcc-ar && -z $CFLAGS && -z $LDFLAGS ]]
     '
 )
 python3 "$tools/test-stage-sysroot.py" "$triple"
@@ -163,6 +163,38 @@ SEED="$seed" LD_LIBRARY_PATH="$work/dependency:$LD_LIBRARY_PATH" \
     fi
     ./dynamic 2>dynamic.log
 )
+
+# A generic instance can be reachable through repeated calls, a static or
+# global assembly. Graph traversal must retain every root exactly once.
+cat >edges.rs <<'RS'
+#[inline(never)]
+fn widen<T: Into<u64>>(x: T) -> u64 { x.into() }
+static TABLE: [fn(u8) -> u64; 3] = [widen::<u8>; 3];
+core::arch::global_asm!(
+    ".pushsection .data.rel.ro",
+    ".quad {func}", ".quad {func}",
+    ".popsection",
+    func = sym widen::<u16>
+);
+fn main() {
+    assert_eq!(TABLE[0](5) + TABLE[1](7) + widen(5u8) + widen(7u8), 24);
+}
+RS
+"$RUSTC_WRAPPER" "$RUSTC" --edition=2024 -Zprint-mono-items=yes edges.rs -o edges >items
+./edges
+for ty in u8 u16; do
+    test "$(grep -c "^MONO_ITEM fn widen::<$ty> " items)" = 1
+done
+cat >bad.rs <<'RS'
+fn check<const N: usize>() { const { assert!(N > 0, "invalid generic instance") } }
+fn main() { check::<0>(); }
+RS
+if "$RUSTC_WRAPPER" "$RUSTC" --edition=2024 bad.rs -o bad >bad.log 2>&1; then
+    echo "Expected post-monomorphization const evaluation to fail" >&2
+    exit 1
+fi
+grep -Fq 'error[E0080]' bad.log
+grep -Fq 'invalid generic instance' bad.log
 
 # Check the private driver ABI and Cargo's host proc-macro path together.
 mkdir -p src macros/src
