@@ -369,7 +369,7 @@ fn check_driver_flags<'a>(
             && !(driver == Driver::Rustc && i == 5 && autocfg_probe(flags))
             && kinds.split(',').any(|item| {
                 let kind = item.split_once('=').map_or(item, |(name, _)| name);
-                matches!(kind, "llvm-ir" | "llvm-bc")
+                matches!(kind, "llvm-ir" | "llvm-bc" | "thin-link-bitcode")
             })
         {
             return Err("Cranelift cannot emit LLVM IR or bitcode".into());
@@ -829,6 +829,7 @@ mod tests {
         for flag in [
             "--emit=llvm-ir",
             "--emit=link,llvm-bc=out.bc",
+            "--emit=metadata,thin-link-bitcode",
             "--emit llvm-ir=x.ll,obj",
         ] {
             let args = flag

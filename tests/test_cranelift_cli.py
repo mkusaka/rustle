@@ -336,7 +336,17 @@ fn main() {
                 self.assertIn(b"RUSTLE_CLIF_ONLY", result.stderr)
                 self.assertNotIn(b"internal compiler error", result.stderr)
 
-    def test_direct_plugin_without_quick(self):
+    def test_inherited_llvm_output_rejected(self):
+        self.require_clif()
+        for python in ("0", "1"):
+            for name, flags in (("CARGO_ENCODED_RUSTFLAGS", "--emit=link,llvm-bc=ignored.bc"),
+                                ("RUSTFLAGS", "--emit llvm-ir=ignored.ll")):
+                with self.subTest(python=python, variable=name):
+                    result = self.invoke("build", ok=False, RUSTLE_PYTHON=python, **{name: flags})
+                    self.assertIn("Cranelift cannot emit LLVM IR or bitcode", result.stderr)
+                    self.assertFalse((self.root / flags.rsplit("=", 1)[1]).exists())
+
+    def configure_direct_clif(self):
         self.env.pop("RUSTLE_MIR_ADAPTER", None)
         if "RUSTLE_CLIF_BACKEND" not in self.env:
             sysroot = Path(subprocess.check_output(["rustc", NIGHTLY, "--print", "sysroot"],
@@ -346,6 +356,35 @@ fn main() {
                 self.skipTest("install the matching Cranelift component")
             self.env["RUSTLE_CLIF_BACKEND"] = str(backend)
         self.env.update(RUSTLE_CLIF_ONLY="1", RUSTLE_HOSTED="1")
+
+    def test_direct_plugin_rejects_llvm_outputs_before_metadata(self):
+        out = self.root / "out"
+        out.mkdir()
+        command = ["rustc", NIGHTLY, f"-Zcodegen-backend={PLUGIN.resolve()}", "-Cpanic=abort",
+                   "-Zalways-encode-mir", "-Zunstable-options", "--crate-type=rlib",
+                   "--out-dir", out, "src/main.rs"]
+        for hosted in (False, True):
+            if hosted:
+                self.configure_direct_clif()
+            for kind in ("llvm-ir", "llvm-bc", "thin-link-bitcode"):
+                with self.subTest(hosted=hosted, kind=kind):
+                    (self.root / "outputs.args").write_text(
+                        f"--emit=metadata\n--emit\n{kind}=out/requested\n")
+                    result = subprocess.run([*command, "@outputs.args"], cwd=self.root, env=self.env,
+                                            text=True, capture_output=True, timeout=30)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"--emit={kind} is not supported by Rustle", result.stderr)
+                    self.assertFalse(list(out.iterdir()))
+            # A destination named after a rejected kind is still a metadata request.
+            metadata = out / "llvm-ir"
+            good = subprocess.run([*command, f"--emit=metadata={metadata}"], cwd=self.root,
+                                  env=self.env, text=True, capture_output=True, timeout=30)
+            self.assertEqual(good.returncode, 0, "metadata-only compilation failed")
+            self.assertGreater(metadata.stat().st_size, 0)
+            metadata.unlink()
+
+    def test_direct_plugin_without_quick(self):
+        self.configure_direct_clif()
         (self.root / "leaf.rs").write_text("#![no_std]\npub fn leaf(x: u32) -> u32 { x.wrapping_add(1) }\n")
         for mode in ("oneshot", "daemon"):
             with self.subTest(mode=mode):
@@ -1044,6 +1083,9 @@ fn main() {
                 bad = self.invoke("test", "--doc", "--target-dir", str(out), ok=False,
                                   RUSTDOCFLAGS="--doctest-build-arg=-Zverify-llvm-ir", **env)
                 self.assertIn("does not support `verify-llvm-ir`", bad.stderr)
+                bad = self.invoke("test", "--doc", "--target-dir", str(out), ok=False,
+                                  RUSTDOCFLAGS="--doctest-build-arg=--emit=link,thin-link-bitcode", **env)
+                self.assertIn("Cranelift cannot emit LLVM IR or bitcode", bad.stderr)
 
     def test_bare_rustc_preserves_hyphenated_binary(self):
         self.require_clif()

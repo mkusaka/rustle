@@ -90,7 +90,29 @@ pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
     Box::new(Backend)
 }
 
+// Validate the parsed output map before rustc can write partial metadata.
+// Direct plugin users and response files do not pass through the Cargo CLI.
+fn reject_llvm_outputs(sess: &EarlySession, backend: &str) {
+    use rustc_session::config::OutputType;
+
+    for (kind, name) in [
+        (OutputType::LlvmAssembly, "llvm-ir"),
+        (OutputType::Bitcode, "llvm-bc"),
+        (OutputType::ThinLinkBitcode, "thin-link-bitcode"),
+    ] {
+        if sess.opts.output_types.contains_key(&kind) {
+            sess.dcx()
+                .fatal(format!("--emit={name} is not supported by {backend}"));
+        }
+    }
+}
+
 impl CodegenBackend for Backend {
+    fn init(&mut self, sess: &EarlySession) -> rustc_session::CodegenBackendInit {
+        reject_llvm_outputs(sess, "Rustle");
+        Default::default()
+    }
+
     fn name(&self) -> &'static str {
         "rustle"
     }

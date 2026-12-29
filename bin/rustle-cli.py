@@ -177,7 +177,7 @@ def check_clif_flags(flags, env, *, rustdoc=False):
             emits_code = emits_code or bool(outputs & {"obj", "asm", "link"})
             obj |= "obj" in outputs
             assembly |= "asm" in outputs
-            if any(item.partition("=")[0] in ("llvm-ir", "llvm-bc") for item in kinds.split(",")):
+            if outputs & {"llvm-ir", "llvm-bc", "thin-link-bitcode"}:
                 raise Error("Cranelift cannot emit LLVM IR or bitcode")
         if flag == "--" or flag.startswith(("--sysroot", "--test-builder", "@")):
             raise Error("conflicting sysroot, test builder or response file in Cranelift flags")

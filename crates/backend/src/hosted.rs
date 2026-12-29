@@ -107,6 +107,7 @@ impl CodegenBackend for Hosted {
     }
     fn init(&mut self, s: &EarlySession) -> CodegenBackendInit {
         if self.0.name() == "cranelift" {
+            reject_llvm_outputs(s, "Rustle Cranelift");
             let cg = &s.opts.cg;
             use rustc_session::config::{DebugInfo, OutputType};
             use rustc_target::spec::SplitDebuginfo;
