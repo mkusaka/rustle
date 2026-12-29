@@ -219,8 +219,8 @@ use core::ptr::NonNull;
 // This ABI fixture never exposes a device view, so its views are disjoint.
 struct NoView;
 unsafe impl PartitioningStrategy for NoView {
-    type View<'a, T: 'a> = ();
-    type ViewMut<'a, T: 'a> = ();
+    type View<'a, T: 'a> = &'a T;
+    type ViewMut<'a, T: 'a> = &'a mut T;
     fn index() -> usize { 0 }
     unsafe fn get<'a, T>(_: NonNull<T>, _: usize) -> Option<Self::View<'a, T>> { None }
     unsafe fn get_mut<'a, T>(_: NonNull<T>, _: usize) -> Option<Self::ViewMut<'a, T>> { None }
@@ -249,8 +249,20 @@ def check_mapper_forms(cmd, run):
         source = LAUNCH[:LAUNCH.index("#[core::offload::offload_kernel]")] + kernel
         source += LAUNCH[LAUNCH.index('unsafe extern "C"'):].replace(
             "&input, &mut output, &mut data[1..=len]", args)
-        if run(flags, source).returncode:
-            raise SystemExit(f"OpenMP {name} mapper compilation failed")
+        build = run(flags, source)
+        if build.returncode:
+            import re
+            codes = sorted(set(re.findall(r"error\[(E[0-9]{4})\]", build.stderr)))
+            stage = next((label for token, label in (
+                ("unsupported offload Region field order", "field order"),
+                ("unsupported offload kernel argument ABI", "argument ABI"),
+                ("offload argument type mismatch", "layout"),
+                ("type mismatch in offload kernel", "type check"),
+                ("internal compiler error", "compiler panic"),
+                ("linking with", "link"),
+            ) if token in build.stderr), "compiler")
+            detail = ", ".join(codes) or stage
+            raise SystemExit(f"OpenMP {name} mapper compilation failed ({detail})")
         if run(["./mapper"]).returncode:
             raise SystemExit(f"OpenMP {name} mapper ABI mismatch")
 

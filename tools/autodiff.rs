@@ -256,7 +256,6 @@ struct Pending {
     graph: Graph,
     locals: Vec<Option<ScalarValue>>,
     predicates: Vec<Option<Value>>,
-    visited: Vec<bool>,
 }
 
 fn evaluate<'tcx>(
@@ -287,20 +286,39 @@ fn evaluate<'tcx>(
     {
         fail("expected a matching scalar callee signature");
     }
+    // Validate the control-flow shape before processing any statements.
+    // At low MIR opt levels a loop can contain additional instrumentation
+    // before the first back edge. Report the unsupported loop consistently.
+    {
+        let mut state = vec![0u8; body.basic_blocks.len()];
+        let mut stack = vec![(mir::START_BLOCK, false)];
+        while let Some((bb, done)) = stack.pop() {
+            if done {
+                state[bb.index()] = 2;
+                continue;
+            }
+            match state[bb.index()] {
+                1 => fail("cyclic control flow"),
+                2 => continue,
+                _ => {}
+            }
+            state[bb.index()] = 1;
+            stack.push((bb, true));
+            for next in body.basic_blocks[bb].terminator().successors() {
+                stack.push((next, false));
+            }
+        }
+    }
     let mut locals = vec![None; body.local_decls.len()];
     for (arg, input) in body.args_iter().zip(inputs) {
         locals[arg.index()] = Some(input);
     }
     let mut block = mir::START_BLOCK;
     let mut predicates = vec![None; body.local_decls.len()];
-    let mut visited = vec![false; body.basic_blocks.len()];
     let mut pending: Vec<Pending> = Vec::new();
     let mut exit: Option<Block> = None;
     let mut splits = 0;
     loop {
-        if std::mem::replace(&mut visited[block.index()], true) {
-            fail("cyclic control flow");
-        }
         let term = &body.basic_blocks[block].terminator().kind;
         for stmt in &body.basic_blocks[block].statements {
             let assign = match &stmt.kind {
@@ -380,7 +398,6 @@ fn evaluate<'tcx>(
                         block = path.block;
                         locals = path.locals;
                         predicates = path.predicates;
-                        visited = path.visited;
                         expansion.graph = path.graph;
                         continue;
                     }
@@ -413,7 +430,6 @@ fn evaluate<'tcx>(
                     graph: expansion.graph.clone(),
                     locals: locals.clone(),
                     predicates: predicates.clone(),
-                    visited: visited.clone(),
                 });
                 fx.bcx.switch_to_block(yes);
                 block = targets.target_for_value(1);
