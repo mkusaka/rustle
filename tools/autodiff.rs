@@ -280,34 +280,16 @@ fn evaluate<'tcx>(
     expansion.active.push(def);
     expansion.remaining -= 1;
     let body = tcx.optimized_mir(def);
+    // Diagnose reachable loops before lowering any arm. A loop body may
+    // itself contain unsupported statements such as a unit assignment.
+    if rustc_data_structures::graph::is_cyclic(&body.basic_blocks) {
+        fail("cyclic control flow");
+    }
     if body.local_decls[mir::RETURN_PLACE].ty != ty
         || body.arg_count != inputs.len()
         || body.args_iter().any(|arg| body.local_decls[arg].ty != ty)
     {
         fail("expected a matching scalar callee signature");
-    }
-    // Validate the control-flow shape before processing any statements.
-    // At low MIR opt levels a loop can contain additional instrumentation
-    // before the first back edge. Report the unsupported loop consistently.
-    {
-        let mut state = vec![0u8; body.basic_blocks.len()];
-        let mut stack = vec![(mir::START_BLOCK, false)];
-        while let Some((bb, done)) = stack.pop() {
-            if done {
-                state[bb.index()] = 2;
-                continue;
-            }
-            match state[bb.index()] {
-                1 => fail("cyclic control flow"),
-                2 => continue,
-                _ => {}
-            }
-            state[bb.index()] = 1;
-            stack.push((bb, true));
-            for next in body.basic_blocks[bb].terminator().successors() {
-                stack.push((next, false));
-            }
-        }
     }
     let mut locals = vec![None; body.local_decls.len()];
     for (arg, input) in body.args_iter().zip(inputs) {
@@ -523,8 +505,8 @@ pub(super) fn differentiate<'tcx>(
     let outputs = (if reverse { active_count } else { width }) + usize::from(keep_primal);
     let result_ty = ret.layout().ty;
     if width > 1 {
-        let ty::Array(elem, len) = *result_ty.kind() else { fail("expected a tangent array") };
-        if elem != ty || fx.monomorphize(len).try_to_target_usize(tcx) != Some(outputs as u64) {
+        let ty::Array(elem, _) = *result_ty.kind() else { fail("expected a tangent array") };
+        if elem != ty || ret.layout().fields.count() != outputs {
             fail("array does not match derivative width");
         }
     } else if outputs > 1 {
