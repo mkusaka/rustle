@@ -76,7 +76,8 @@ with tempfile.TemporaryDirectory() as tmp:
         (("-Ctarget-feature=-prfchw", "--cfg=local_write"), 4),
         (("-Ctarget-feature=+prfchw",), 8),
     ):
-        hints = ("0f1800", "0f1818", "0f1810", "0f1808") * (4 - writes // 4)
+        # Two stdarch sets, two core sets and one legacy read-only set.
+        hints = ("0f1800", "0f1818", "0f1810", "0f1808") * (5 - writes // 4)
         check(tmp, tools / "test-x86-hints.rs", ("f390", "c5f877") + hints,
               flags=flags, writes=writes)
     check(tmp, tools / "test-amx.rs", amx)

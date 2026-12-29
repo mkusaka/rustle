@@ -1,9 +1,26 @@
 //! Inspect performance hints without executing AVX on unsupported hosts.
-#![feature(core_intrinsics)]
+#![feature(core_intrinsics, link_llvm_intrinsics)]
 #![cfg_attr(local_write, feature(prfchw_target_feature))]
 #![allow(internal_features)]
 use std::arch::x86_64::*;
 use std::intrinsics::{prefetch_read_data, prefetch_write_data};
+
+// prefetch 0.2.0 declares the original four-argument name via the C ABI.
+unsafe extern "C" {
+    #[link_name = "llvm.prefetch"]
+    fn legacy(ptr: *mut i8, write: i32, locality: i32, cache: i32);
+}
+
+#[unsafe(no_mangle)]
+pub fn legacy_hints(ptr: *mut i8) {
+    // SAFETY: A prefetch hint does not dereference the supplied pointer.
+    unsafe {
+        legacy(ptr, 0, 0, 1);
+        legacy(ptr, 0, 1, 1);
+        legacy(ptr, 0, 2, 1);
+        legacy(ptr, 0, 3, 1);
+    }
+}
 
 /// # Safety
 /// Requires AVX support if called.

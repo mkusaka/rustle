@@ -23,7 +23,9 @@ instruction availability, numerical accuracy or execution on the current
 machine. The inventory also checks all 75 fixed-size `simd_*` declarations in
 `core::intrinsics::simd` against the generic dispatcher. The pinned backend
 names all 75. This count excludes Arm SVE scalable vectors and the generic
-`llvm.prefetch.p0` performance hint. On x86-64, constant data-cache hints
+`llvm.prefetch.p0` performance hint. Rustle also accepts the original
+four-argument `llvm.prefetch` spelling used by the prefetch crate.
+On x86-64, constant data-cache hints
 use PREFETCHNTA, PREFETCHT2, PREFETCHT1 or PREFETCHT0 according to locality.
 Write intent uses the same instructions on the baseline CPU. A crate-wide
 `-Ctarget-feature=+prfchw` selects PREFETCHW for all four write localities.

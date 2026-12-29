@@ -103,9 +103,24 @@ src = src[:src.index(anchor)] + '''        "llvm.x86.sse2.pause" | "llvm.x86.avx
                 &[], InlineAsmOptions::NOSTACK,
             );
         }
-        "llvm.prefetch.p0" => {
-            if let [address, intent, locality, cache] = args
-                && control(fx, &cache.node) == Some(1)
+        // The prefetch crate and older coresimd use the unmangled name.
+        "llvm.prefetch" | "llvm.prefetch.p0" => {
+            let tcx = fx.tcx;
+            let invalid = || -> ! {
+                tcx.dcx().span_fatal(span, format!("invalid signature for {intrinsic}"))
+            };
+            let [address, intent, locality, cache] = args else { invalid() };
+            let ptr_ty = fx.monomorphize(address.node.ty(fx.mir, fx.tcx));
+            if !ptr_ty.is_any_ptr() || fx.layout_of(ptr_ty).size.bytes() != 8
+                || !ret.layout().ty.is_unit() || target.is_none()
+                || ![intent, locality, cache].iter().all(|arg| {
+                    let ty = fx.monomorphize(arg.node.ty(fx.mir, fx.tcx));
+                    ty == fx.tcx.types.i32 || ty == fx.tcx.types.u32
+                })
+            {
+                invalid();
+            }
+            if control(fx, &cache.node) == Some(1)
                 && let Some(locality) = control(fx, &locality.node)
             {
                 let ptr = codegen_operand(fx, &address.node).load_scalar(fx);
@@ -122,7 +137,7 @@ anchor = 'if intrinsic.starts_with("llvm.x86") {'
 if src.count(anchor) != 1:
     raise SystemExit("unexpected generic LLVM intrinsic dispatcher")
 generic.write_text(src.replace(anchor, '''if intrinsic.starts_with("llvm.x86")
-        || (intrinsic == "llvm.prefetch.p0" && rustle_x64(fx))
+        || (matches!(intrinsic, "llvm.prefetch" | "llvm.prefetch.p0") && rustle_x64(fx))
     {'''))
 dispatch = file.with_name("mod.rs")
 src = dispatch.read_text()
