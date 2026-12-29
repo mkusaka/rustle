@@ -216,15 +216,115 @@ fn binary(
     })
 }
 
+// A debug build can retain an index temporary and its bounds assert
+// even when the source index was a literal. Resolve only unaliased,
+// single-definition temporaries, never arbitrary control-flow values.
+fn definition<'a, 'tcx>(body: &'a Body<'tcx>, local: mir::Local) -> Option<&'a Rvalue<'tcx>> {
+    use mir::visit::{PlaceContext, VisitPlacesWith, Visitor};
+    if local.index() <= body.arg_count {
+        return None;
+    }
+    let mut writes = 0;
+    let mut borrowed = false;
+    VisitPlacesWith(|place: Place<'tcx>, context: PlaceContext| {
+        if place.local == local {
+            borrowed |= context.is_borrow() || context.is_address_of();
+            writes += usize::from(context.is_mutating_use());
+        }
+    }).visit_body(body);
+    if borrowed || writes != 1 {
+        return None;
+    }
+    for block in body.basic_blocks.iter() {
+        for stmt in &block.statements {
+            if let StatementKind::Assign(a) = &stmt.kind
+                && a.0.local == local && a.0.projection.is_empty()
+            {
+                return Some(&a.1);
+            }
+        }
+    }
+    None
+}
+
+fn index_local<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>, local: mir::Local,
+) -> Option<u64> {
+    let Rvalue::Use(value, _) = definition(body, local)? else { return None };
+    if body.local_decls[local].ty != fx.tcx.types.usize {
+        return None;
+    }
+    crate::constant::eval_mir_constant(fx, value.constant()?).0.try_to_target_usize(fx.tcx)
+}
+
+fn index_value<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>, op: &Operand<'tcx>,
+) -> Option<u64> {
+    if op.ty(body, fx.tcx) != fx.tcx.types.usize {
+        return None;
+    }
+    if let Some(p) = op.place() {
+        if !p.projection.is_empty() { return None; }
+        return index_local(fx, body, p.local);
+    }
+    crate::constant::eval_mir_constant(fx, op.constant()?).0.try_to_target_usize(fx.tcx)
+}
+
+fn bounds<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>, rhs: &Rvalue<'tcx>,
+) -> Option<bool> {
+    let Rvalue::BinaryOp(BinOp::Lt, operands) = rhs else { return None };
+    Some(index_value(fx, body, &operands.0)? < index_value(fx, body, &operands.1)?)
+}
+
+fn proven<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>, cond: &Operand<'tcx>,
+) -> Option<bool> {
+    if let Some(p) = cond.place() {
+        if !p.projection.is_empty() { return None; }
+        return bounds(fx, body, definition(body, p.local)?);
+    }
+    crate::constant::eval_mir_constant(fx, cond.constant()?).0.try_to_bool()
+}
+
+fn duplicated_input<'tcx>(tcx: TyCtxt<'tcx>, arg: Ty<'tcx>, ty: Ty<'tcx>) -> bool {
+    let ty::Ref(_, target, _) = *arg.kind() else { return false };
+    match *target.kind() {
+        ty::Tuple(fields) => (1..=32).contains(&fields.len()) && (0..fields.len()).all(|i| fields[i] == ty),
+        ty::Array(elem, n) => elem == ty && matches!(n.try_to_target_usize(tcx), Some(1..=32)),
+        _ => target == ty,
+    }
+}
+
 fn read<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>,
-    locals: &[Option<ScalarValue>], op: &Operand<'tcx>, ty: Ty<'tcx>,
+    locals: &[Option<ScalarValue>], fields: &[Vec<ScalarValue>],
+    op: &Operand<'tcx>, ty: Ty<'tcx>,
 ) -> Option<ScalarValue> {
     if op.ty(body, fx.tcx) != ty {
         return None;
     }
     if let Some(p) = op.place() {
-        if !p.projection.is_empty() {
+        // The reference and every shadow field use Rust's actual layout.
+        if p.projection.len() == 2 && matches!(p.projection[0], PlaceElem::Deref) {
+            let values = fields.get(p.local.index())?;
+            let index = match p.projection[1] {
+                PlaceElem::Field(index, _) => index.index(),
+                PlaceElem::Index(local) => usize::try_from(index_local(fx, body, local)?).ok()?,
+                PlaceElem::ConstantIndex { offset, from_end, .. } => {
+                    let n = usize::try_from(offset).ok()?;
+                    if from_end { values.len().checked_sub(n)? } else { n }
+                }
+                _ => return None,
+            };
+            return values.get(index).copied();
+        }
+        // A Duplicated reference input is stored as its loaded scalar.
+        // Reject aliases and arbitrary projections, including nested derefs.
+        if !p.projection.is_empty() && !(p.local.index() <= body.arg_count
+            && p.projection.len() == 1 && matches!(p.projection[0], PlaceElem::Deref)
+            && matches!(*body.local_decls[p.local].ty.kind(), ty::Ref(_, t, _) if t == ty))
+        {
             return None;
         }
         return locals[p.local.index()];
@@ -310,6 +410,30 @@ fn math(
     let call = |fx: &mut FunctionCx<'_, '_, '_>, f32_name: &str, f64_name: &str| {
         fx.lib_call(if single { f32_name } else { f64_name }, vec![abi], vec![abi], &[x.0])[0]
     };
+    // A rounding operation contributes its primal, but no tangent edge.
+    // In particular an infinite seed must not turn that zero into a NaN.
+    let rounded = match name {
+        "floor" | "floorf32" | "floorf64" => Some(fx.bcx.ins().floor(x.0)),
+        "ceil" | "ceilf32" | "ceilf64" => Some(fx.bcx.ins().ceil(x.0)),
+        "trunc" | "truncf32" | "truncf64" => Some(fx.bcx.ins().trunc(x.0)),
+        "round" | "roundf32" | "roundf64" => Some(call(fx, "roundf", "round")),
+        "round_ties_even" | "round_ties_even_f32" | "round_ties_even_f64" => {
+            Some(fx.bcx.ins().nearest(x.0))
+        }
+        _ => None,
+    };
+    if let Some(y) = rounded {
+        return Some(ScalarValue(y, None));
+    }
+    if name == "fabs" {
+        // Follow the same sign-bit convention as copysign(x, +0), including
+        // the one-sided derivatives selected by +0 and -0 at the cusp.
+        let y = fx.bcx.ins().fabs(x.0);
+        let bits = if single { types::I32 } else { types::I64 };
+        let input = codegen_bitcast(fx, bits, x.0);
+        let negate = fx.bcx.ins().icmp_imm_s(IntCC::SignedLessThan, input, 0);
+        return Some(graph.record(y, x.edge(CopySign { negate }), None, None));
+    }
     let y = match name {
         "sqrt" | "sqrtf32" | "sqrtf64" => fx.bcx.ins().sqrt(x.0),
         "exp" => call(fx, "expf", "exp"),
@@ -346,6 +470,7 @@ fn math(
 // Bound both call depth and total expansion. A nonrecursive chain of
 // repeated calls could otherwise expand exponentially during lowering.
 struct Expansion {
+    ref_fields: Vec<Vec<ScalarValue>>,
     active: Vec<DefId>,
     remaining: usize,
     graph: Graph,
@@ -398,6 +523,7 @@ fn block_effects<'tcx>(
     let fail = |why: &str| -> ! {
         tcx.dcx().span_fatal(span, format!("unsupported Rustle autodiff: {why}"))
     };
+    let fields = if expansion.active.len() == 1 && !expansion.ref_fields.is_empty() { expansion.ref_fields.as_slice() } else { &[] };
     for stmt in &body.basic_blocks[block].statements {
         let assign = match &stmt.kind {
             StatementKind::StorageLive(_)
@@ -425,9 +551,19 @@ fn block_effects<'tcx>(
         if dst_ty.is_unit() && matches!(rhs, Rvalue::Use(_, _) | Rvalue::Aggregate(_, _)) {
             continue;
         }
+        if !fields.is_empty() && dst_ty == tcx.types.usize {
+            index_local(fx, body, dst.local).unwrap_or_else(|| fail("expected a literal array index"));
+            continue;
+        }
+        if !fields.is_empty() && dst_ty == tcx.types.bool
+            && let Some(in_range) = bounds(fx, body, rhs)
+        {
+            predicates[dst.local.index()] = Some(fx.bcx.ins().iconst(types::I8, i64::from(in_range)));
+            continue;
+        }
         if dst_ty == tcx.types.i32 && integers.is_empty() {
             let Rvalue::Use(x, _) = rhs else { fail("expected an inactive exponent copy") };
-            locals[dst.local.index()] = Some(read(fx, body, locals, x, dst_ty)
+            locals[dst.local.index()] = Some(read(fx, body, locals, fields, x, dst_ty)
                 .unwrap_or_else(|| fail("unsupported integer exponent")));
             continue;
         }
@@ -452,7 +588,7 @@ fn block_effects<'tcx>(
                         BinOp::Ge => FloatCC::GreaterThanOrEqual,
                         _ => fail("expected a float comparison"),
                     };
-                    let mut load = |x: &Operand<'tcx>| read(fx, body, locals, x, ty)
+                    let mut load = |x: &Operand<'tcx>| read(fx, body, locals, fields, x, ty)
                         .unwrap_or_else(|| fail("expected float comparison operands")).0;
                     let a = load(&operands.0);
                     let b = load(&operands.1);
@@ -466,7 +602,7 @@ fn block_effects<'tcx>(
         if dst_ty != ty {
             fail("expected a scalar float local");
         }
-        let mut load = |op: &Operand<'tcx>| read(fx, body, locals, op, ty)
+        let mut load = |op: &Operand<'tcx>| read(fx, body, locals, fields, op, ty)
             .unwrap_or_else(|| fail("unsupported primal operand"));
         let value = match rhs {
             Rvalue::Use(x, _) => load(x),
@@ -505,7 +641,7 @@ fn block_effects<'tcx>(
             } else if arg_ty != ty {
                 fail("unsupported call argument");
             }
-            read(fx, body, locals, &arg.node, arg_ty).unwrap_or_else(|| fail("unsupported call argument"))
+            read(fx, body, locals, fields, &arg.node, arg_ty).unwrap_or_else(|| fail("unsupported call argument"))
         }).collect();
         let result = if tcx.intrinsic(callee).is_some() {
             let name = tcx.item_name(callee);
@@ -565,6 +701,7 @@ fn enter<'tcx>(
         || body.args_iter().any(|arg| {
             let arg_ty = body.local_decls[arg].ty;
             arg_ty != ty && arg_ty != tcx.types.i32 && !(root && counters::integer(arg_ty))
+                && !(root && duplicated_input(tcx, arg_ty, ty))
         })
     {
         fail("expected a matching scalar callee signature");
@@ -666,6 +803,12 @@ fn evaluate<'tcx>(
                 expansion.active.pop();
                 return None;
             }
+            TerminatorKind::Assert { cond, expected, msg, target, .. }
+                if matches!(&**msg, AssertKind::BoundsCheck { .. })
+                    && proven(fx, body, cond) == Some(*expected) =>
+            {
+                block = *target;
+            }
             TerminatorKind::Goto { target, .. } => block = *target,
             TerminatorKind::SwitchInt { discr, targets } => {
                 if output.is_none() {
@@ -720,21 +863,22 @@ pub(super) fn differentiate<'tcx>(
     let Some(Some(attrs)) = find_attr!(tcx, diff, RustcAutodiff(attr) => attr.clone()) else {
         fail("expected a generated autodiff wrapper")
     };
-    use DiffActivity::{Active, ActiveOnly, Const, Dual, DualOnly};
+    use DiffActivity::{Active, ActiveOnly, Const, Dual, DualOnly, Duplicated};
     let reverse = attrs.mode.is_rev();
     let active = if reverse { Active } else { Dual };
     let active_count = attrs.input_activity.iter().filter(|a| **a == active).count();
+    let duplicated = attrs.input_activity.iter().filter(|a| **a == Duplicated).count();
     let width = attrs.width as usize;
     if !(1..=16).contains(&width) || (reverse && width != 1) {
         fail("expected forward width 1 through 16 or reverse width 1");
     }
     if !(reverse || attrs.mode.is_fwd())
-        || !attrs.input_activity.iter().all(|a| *a == active || *a == Const)
+        || !attrs.input_activity.iter().all(|a| *a == active || *a == Const || (reverse && *a == Duplicated))
     {
         fail("expected scalar activities");
     }
     if reverse {
-        if active_count == 0 || !matches!(attrs.ret_activity, Active | ActiveOnly) {
+        if active_count + duplicated == 0 || !matches!(attrs.ret_activity, Active | ActiveOnly) {
             fail("reverse mode requires an Active input and an Active or ActiveOnly result");
         }
     } else if !matches!(attrs.ret_activity, Dual | DualOnly) {
@@ -752,11 +896,17 @@ pub(super) fn differentiate<'tcx>(
         || body.arg_count != attrs.input_activity.len()
         || body.args_iter().zip(attrs.input_activity.iter()).any(|(arg, activity)| {
             let arg_ty = body.local_decls[arg].ty;
+            if *activity == Duplicated {
+                return !duplicated_input(tcx, arg_ty, ty);
+            }
             arg_ty != ty && !(*activity == Const && (arg_ty == tcx.types.i32
                 || (counters::integer(arg_ty) && rustc_data_structures::graph::is_cyclic(&body.basic_blocks))))
         })
     {
         fail("expected matching scalar f32 or f64 inputs and result");
+    }
+    if duplicated != 0 && rustc_data_structures::graph::is_cyclic(&body.basic_blocks) {
+        fail("reference inputs in loops");
     }
     let keep_primal = attrs.ret_activity == active;
     let outputs = (if reverse { active_count } else { width }) + usize::from(keep_primal);
@@ -772,18 +922,30 @@ pub(super) fn differentiate<'tcx>(
         {
             fail("result tuple does not match derivative activities");
         }
+    } else if outputs == 0 {
+        if !result_ty.is_unit() {
+            fail("expected a unit result for in-place gradients");
+        }
     } else if result_ty != ty {
         fail("expected a scalar tangent result");
     }
     let ty::Tuple(fields) = tuple.layout().ty.kind() else { fail("expected an argument tuple") };
-    let count = body.arg_count + if reverse { 1 } else { active_count * width };
+    let count = body.arg_count + if reverse { duplicated + 1 } else { active_count * width };
     let mut position = 0;
     for (arg, activity) in body.args_iter().zip(attrs.input_activity.iter()) {
         if position >= fields.len() || fields[position] != body.local_decls[arg].ty {
             fail("primal tuple argument type mismatch");
         }
         position += 1;
-        if !reverse && *activity == active {
+        if *activity == Duplicated {
+            if position >= fields.len()
+                || !matches!((*body.local_decls[arg].ty.kind(), *fields[position].kind()),
+                    (ty::Ref(_, inner, _), ty::Ref(_, t, m)) if t == inner && m.is_mut())
+            {
+                fail("expected matching mutable shadow");
+            }
+            position += 1;
+        } else if !reverse && *activity == active {
             for _ in 0..width {
                 if position >= fields.len() || fields[position] != ty {
                     fail("direction seed type mismatch");
@@ -798,25 +960,60 @@ pub(super) fn differentiate<'tcx>(
     let (ptr, _) = tuple.force_stack(fx);
     let tuple = CValue::by_ref(ptr, tuple.layout());
     let mut index = 0;
-    let mut next = || {
+    let mut next = |fx: &mut FunctionCx<'_, '_, 'tcx>| {
         let field = tuple.value_field(fx, FieldIdx::from_usize(index));
         index += 1;
         field.load_scalar(fx)
     };
-    let mut expansion = Expansion { active: Vec::new(), remaining: 256, graph: Graph::default() };
+    let mut expansion = Expansion {
+        active: Vec::new(), remaining: 256, graph: Graph::default(),
+        ref_fields: if duplicated == 0 { Vec::new() } else { vec![Vec::new(); body.arg_count + 1] },
+    };
     let mut inputs = Vec::with_capacity(body.arg_count);
     let mut gradients = Vec::with_capacity(active_count);
+    let mut shadows = Vec::with_capacity(duplicated);
     let mut directions = vec![Vec::new(); if reverse { 0 } else { width }];
-    for activity in attrs.input_activity.iter() {
-        let x = next();
-        if *activity == active {
+    for (arg, activity) in body.args_iter().zip(attrs.input_activity.iter()) {
+        let x = next(fx);
+        if *activity == Duplicated {
+            // All projected writes are rejected in block_effects. Snapshot
+            // the read-only primal, but keep the shadow address for +=.
+            let ty::Ref(_, target, _) = *body.local_decls[arg].ty.kind() else {
+                fail("expected a reference input");
+            };
+            let layout = fx.layout_of(target);
+            let value = CValue::by_ref(Pointer::new(x), layout);
+            let shadow = CPlace::for_ptr(Pointer::new(next(fx)), layout);
+            if target != ty {
+                for i in 0..layout.fields.count() {
+                    let (scalar, slot) = if matches!(target.kind(), ty::Array(..)) {
+                        let index = fx.bcx.ins().iconst(types::I64, i as i64);
+                        let base = CPlace::for_ptr(Pointer::new(x), layout);
+                        let primal = base.place_index(fx, index).to_cvalue(fx);
+                        (primal.load_scalar(fx), shadow.place_index(fx, index))
+                    } else {
+                        let index = FieldIdx::from_usize(i);
+                        (value.value_field(fx, index).load_scalar(fx), shadow.place_field(fx, index))
+                    };
+                    let input = expansion.graph.input(scalar);
+                    expansion.ref_fields[arg.index()].push(input);
+                    shadows.push((input, slot));
+                }
+                // Only the projected scalar fields can be read by the body.
+                inputs.push(ScalarValue(x, None));
+            } else {
+                let input = expansion.graph.input(value.load_scalar(fx));
+                shadows.push((input, shadow));
+                inputs.push(input);
+            }
+        } else if *activity == active {
             let input = expansion.graph.input(x);
             if reverse {
                 gradients.push(input);
             } else {
                 // Each input is followed by all of its direction seeds.
                 for lane in &mut directions {
-                    lane.push(next());
+                    lane.push(next(fx));
                 }
             }
             inputs.push(input);
@@ -824,8 +1021,8 @@ pub(super) fn differentiate<'tcx>(
             inputs.push(ScalarValue(x, None));
         }
     }
-    let seed = if reverse { Some(next()) } else { None };
-    let output = Output { ret, seed, gradients, directions, keep_primal };
+    let seed = if reverse { Some(next(fx)) } else { None };
+    let output = Output { ret, seed, gradients, shadows, directions, keep_primal };
     let _ = evaluate(fx, def, ty, inputs, &mut expansion, span, Some(&output));
 }
 
@@ -833,6 +1030,7 @@ struct Output<'tcx> {
     ret: CPlace<'tcx>,
     seed: Option<Value>,
     gradients: Vec<ScalarValue>,
+    shadows: Vec<(ScalarValue, CPlace<'tcx>)>,
     directions: Vec<Vec<Value>>,
     keep_primal: bool,
 }
@@ -849,6 +1047,13 @@ fn emit_result<'tcx>(
     let mut derivatives = Vec::new();
     if let Some(seed) = output.seed {
         graph.reverse(fx, result, seed);
+        for &(input, shadow) in &output.shadows {
+            if let Some(delta) = input.1.and_then(|i| graph.0[i].derivative) {
+                let old = shadow.to_cvalue(fx).load_scalar(fx);
+                let value = fx.bcx.ins().fadd(old, delta);
+                shadow.write_cvalue(fx, CValue::by_val(value, shadow.layout()));
+            }
+        }
         for input in &output.gradients {
             derivatives.push(input.1.and_then(|i| graph.0[i].derivative));
         }

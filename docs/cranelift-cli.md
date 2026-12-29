@@ -406,7 +406,13 @@ The primal `mul_add` retains fused rounding. The exponent of `powi` can be
 a literal or a `Const` input of type `i32`. It stays integral for the
 power calculation, including `i32::MIN`. The derivative of `copysign`
 uses the input sign bits, including at signed zero, and treats the sign
-source as locally constant. Expansion is bounded to
+source as locally constant. The derivative of `abs` uses the same sign
+convention, giving slopes +1 at positive zero and −1 at negative zero.
+For `floor`, `ceil`, `trunc`, `round` and `round_ties_even`, the transform
+evaluates the primal without propagating a tangent. Consequently the
+standard `x - x.trunc()` implementation of `fract` propagates the tangent
+of `x`. These conventions also apply at discontinuities.
+Expansion is bounded to
 32 nested functions and 256 bodies per derivative. Arguments and result
 use the same scalar type (`f32` or `f64`), except for inactive integer
 exponents and loop counters.
@@ -422,13 +428,25 @@ one, the result is an array with one tangent per direction and a leading
 primal value only for `Dual`.
 
 A backend also advertising `(rustle-autodiff-reverse-v1)` accepts
-width-one `#[autodiff_reverse]` with `Active` or `Const` inputs, at least one
-`Active` input, and an `Active` or `ActiveOnly` result. Pass the output
+width-one `#[autodiff_reverse]` with `Active`, `Const` and `Duplicated` inputs.
+Use at least one `Active` or `Duplicated` input and an `Active` or
+`ActiveOnly` result. Pass the output
 seed last. For `#[autodiff_reverse(grad, Active, Active, Active)]` on
 `fn f(x: f64, y: f64) -> f64 { x * y }`, calling `grad(2., 3., 4.)` yields
 `(6., 12., 8.)`. The first field holds the primal result. `ActiveOnly`
 omits that field. A single gradient is returned as a scalar, and multiple
 gradients are returned as a tuple.
+
+For a read-only `&f64` or `&mut f64` argument, use `Duplicated` and
+pass a mutable gradient reference immediately after the primal argument.
+For example, differentiating `fn square(x: &f64) -> f64 { *x * *x }` with
+`#[autodiff_reverse(grad, Duplicated, Active)]` makes
+`grad(&3.0, &mut dx, 2.0)` return 9 and add 12 to `dx`. The same rules
+apply to `f32` and to references to homogeneous tuples or arrays with
+1 to 32 elements of the result type. Use literal indices for arrays.
+Only the selected branch contributes to each gradient. Writes through
+the primal reference, dynamic indexing and loops with duplicated
+arguments are currently rejected.
 
 A float comparison in the differentiated function can select an `if` arm.
 Each arm runs its own derivative, following Rust's comparison semantics at

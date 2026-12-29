@@ -13,6 +13,39 @@ use core::autodiff::*;
 use std::hint::black_box;
 """
 POSITIVE = HEADER + """
+// Same read-only reference patterns as upstream autodiff/type-trees/
+// type-analysis/{ref,mut_ref}, with additional nonzero shadow cases.
+#[autodiff_reverse(dshared, Duplicated, Active)]
+fn shared(x: &f32) -> f32 { *x * *x }
+
+#[autodiff_reverse(dmutable, Duplicated, Active)]
+fn mutable(x: &mut f32) -> f32 { *x * *x }
+
+#[autodiff_reverse(dmixed, Duplicated, Active, Active)]
+fn mixed_ref(x: &f64, y: f64) -> f64 { *x * y + *x }
+
+#[autodiff_reverse(drefs, Duplicated, Duplicated, ActiveOnly)]
+fn refs(x: &f64, y: &f64) -> f64 { *x * *y }
+
+// tests/run-make/autodiff/type-trees/tuple-typetree/test.rs
+#[autodiff_reverse(dtuple, Duplicated, Active)]
+fn tuple_score(x: &(f64, f64, f64)) -> f64 {
+    x.0 + x.1 * 2.0 + x.2 * 3.0
+}
+
+#[autodiff_reverse(dtuple_choice, Duplicated, Active)]
+fn tuple_choice(x: &(f32, f32)) -> f32 {
+    if x.0 > x.1 { x.0 * x.0 } else { x.1 }
+}
+
+// Same array expressions as the upstream type-analysis/array and
+// array-typetree run-make programs.
+#[autodiff_reverse(dsquares, Duplicated, Active)]
+fn squares(x: &[f32; 3]) -> f32 { x[0]*x[0] + x[1]*x[1] + x[2]*x[2] }
+
+#[autodiff_reverse(darray_sum, Duplicated, Active)]
+fn array_sum(x: &[f64; 5]) -> f64 { x[0] + x[1] + x[2] + x[3] + x[4] }
+
 #[autodiff_forward(dpoly, Dual, Const, Dual)]
 #[inline(never)]
 fn poly(x: f64, bias: f64) -> f64 { -(x*x) + 3.0*x - bias }
@@ -195,6 +228,20 @@ fn pow_int(x: f64, exponent: i32) -> f64 { x.powi(exponent) }
 #[autodiff_reverse(rpow_int, Active, Const, Active)]
 fn pow_small(x: f32, exponent: i32) -> f32 { x.powi(exponent) }
 
+#[autodiff_forward(dabs_pair, 2, Dual, Dual)]
+fn abs_pair(x: f64) -> f64 { x.abs() }
+
+#[autodiff_reverse(rfraction, Active, Active)]
+fn fraction(x: f32) -> f32 { x.fract().abs() }
+
+#[autodiff_forward(drounded, Dual, Dual)]
+fn rounded(x: f64) -> f64 {
+    100.0 * x.floor() + 10.0 * x.ceil() + x.round() - x.round_ties_even()
+}
+
+#[autodiff_reverse(rstep, Active, Active)]
+fn step_value(x: f32) -> f32 { x.round_ties_even() }
+
 #[autodiff_forward(dsign, Dual, Dual, Dual)]
 fn copy_sign(x: f64, y: f64) -> f64 { x.copysign(y) }
 
@@ -223,12 +270,52 @@ fn main() {
         assert_eq!(dwrap(black_box(3.), 4., black_box(255)), (6., 8.));
         return;
     }
+    let vector = black_box([1., 2., 3.]);
+    let mut grad = [0.; 3];
+    assert_eq!(dsquares(&vector, &mut grad, 1.), 14.);
+    assert_eq!(grad, [2., 4., 6.]);
+    assert_eq!(dsquares(&vector, &mut grad, -0.5), 14.);
+    assert_eq!(grad, [1., 2., 3.]);
+    let mut sums = [1.; 5];
+    assert_eq!(darray_sum(&black_box([1., 2., 3., 4., 5.]), &mut sums, 2.), 15.);
+    assert_eq!(sums, [3.; 5]);
+    let tuple = black_box((1.0, 2.0, 3.0));
+    let mut shadow_tuple = (1., -1., 2.);
+    assert_eq!(dtuple(&tuple, &mut shadow_tuple, 2.), 14.);
+    assert_eq!(shadow_tuple, (3., 3., 8.));
+    let mut pair = (1., -0.0);
+    assert_eq!(dtuple_choice(&black_box((3., 2.)), &mut pair, 2.), 9.);
+    assert_eq!((pair.0, pair.1.to_bits()), (13., (-0.0f32).to_bits()));
+    assert_eq!(dtuple_choice(&black_box((1., 4.)), &mut pair, -3.), 4.);
+    assert_eq!(pair, (13., -3.));
+    let mut input = black_box(7.0f32);
+    let mut shadow = 0.0;
+    assert_eq!(dshared(&input, &mut shadow, 1.), 49.);
+    assert_eq!(shadow, 14.);
+    assert_eq!(dmutable(&mut input, &mut shadow, 2.), 49.);
+    assert_eq!((input, shadow), (7., 42.));
+    let (x, y) = black_box((2.0f64, 3.0f64));
+    let (mut dx, mut dy) = (5., 1.);
+    assert_eq!(dmixed(&x, &mut dx, y, -2.), (8., -4.));
+    assert_eq!(dx, -3.);
+    drefs(&x, &mut dx, &y, &mut dy, 2.);
+    assert_eq!((dx, dy), (3., 5.));
     assert_eq!(dpow_int(black_box(2.), 2., -3), (0.125, -0.375));
     assert_eq!(dpow_int(black_box(0.), 2., 1), (0., 2.));
     assert_eq!(dpow_int(black_box(f64::NAN), f64::INFINITY, 0), (1., 0.));
     assert_eq!(dpow_int(black_box(-1.), 1., i32::MIN), (1., 2147483648.));
     assert_eq!(dpow_int(black_box(-1.), 1., i32::MAX), (-1., 2147483647.));
     assert_eq!(rpow_int(black_box(-1.), 16_777_217, 2.), (-1., 33_554_432.));
+    assert_eq!(dabs_pair(black_box(-2.), 3., -5.), [2., -3., 5.]);
+    let [p, a, b] = dabs_pair(black_box(-0.), 4., -1.);
+    assert_eq!((p.to_bits(), a, b), (0, -4., 1.));
+    assert_eq!(dabs_pair(black_box(0.), 4., -1.), [0., 4., -1.]);
+    assert_eq!(rfraction(black_box(-2.25), 3.), (0.25, -3.));
+    assert_eq!(rfraction(black_box(2.25), 3.), (0.25, 3.));
+    assert_eq!(drounded(black_box(2.5), f64::INFINITY), (231., 0.));
+    assert_eq!(drounded(black_box(-2.5), -2.), (-321., 0.));
+    let (z, dz) = rstep(black_box(-0.5), f32::NAN);
+    assert_eq!((z.to_bits(), dz), ((-0.0f32).to_bits(), 0.));
     let (p, d) = dsign(black_box(-0.), 3., 0., f64::NAN);
     assert_eq!((p.to_bits(), d), (0, -3.));
     assert_eq!(dsign(black_box(2.), 3., -0., 7.), (-2., -3.));
@@ -353,6 +440,27 @@ fn main() {
     black_box(result);
 }
 """
+DYNAMIC_INDEX = HEADER + """
+#[autodiff_reverse(df, Duplicated, Const, Active)]
+fn f(x: &[f32; 3], n: usize) -> f32 { x[n] }
+fn main() { black_box(df(&[2.; 3], &mut [0.; 3], black_box(1), 1.)); }
+"""
+
+MIXED_TUPLE = HEADER + """
+#[autodiff_reverse(df, Duplicated, Active)]
+fn f(x: &(f64, f32)) -> f64 { x.0 }
+fn main() { black_box(df(&black_box((1., 2.)), &mut (0., 0.), 1.)); }
+"""
+
+MUTATION = HEADER + """
+#[autodiff_reverse(df, Duplicated, Active)]
+fn f(x: &mut f32) -> f32 { *x = *x + 1.; *x }
+fn main() {
+    let (mut x, mut dx) = (black_box(2.), 1.);
+    black_box(df(&mut x, &mut dx, 1.));
+}
+"""
+
 NO_ACTIVE = HEADER + """
 #[autodiff_reverse(df, Const, Active)]
 fn f(x: f64) -> f64 { x*x }
@@ -456,6 +564,9 @@ with tempfile.TemporaryDirectory() as directory:
         (WIDE, [enable], "expected forward width 1 through 16 or reverse width 1"),
         (MIXED, [enable], "expected matching scalar f32 or f64 inputs and result"),
         (DYNAMIC, [enable], "expected a known primal function"),
+        (DYNAMIC_INDEX, [enable], "expected matching scalar f32 or f64 inputs and result"),
+        (MIXED_TUPLE, [enable], "expected matching scalar f32 or f64 inputs and result"),
+        (MUTATION, [enable], "expected an unprojected local"),
         (NO_ACTIVE, [enable], "reverse mode requires an Active input"),
         (POSITIVE, [], "does not support the autodiff intrinsic"),
         ("fn main() {}", [enable, enable], "-Zautodiff is not supported"),
