@@ -1283,6 +1283,13 @@ def patch(root):
     patch_x86(root)
     generic = root / "src/intrinsics/simd.rs"
     source = generic.read_text()
+    # The generic SIMD path widens f16 to f32. Keep its conversion and
+    # the separate binary128 implementation, replacing only these libcalls.
+    for width, suffix in (("F32", "f"), ("F64", "")):
+        arm = f'(sym::simd_round_ties_even, types::{width}) => "rint{suffix}",'
+        if source.count(arm) != 1:
+            raise SystemExit(f"Unexpected SIMD {width} rounding dispatch")
+        source = source.replace(arm, arm.replace('"rint', '"roundeven'))
     start = "        sym::simd_select_bitmask => {"
     end = "        sym::simd_saturating_add | sym::simd_saturating_sub => {"
     if (source.count(start) != 1 or source.count(end) != 1
@@ -1349,6 +1356,16 @@ def patch(root):
             fx.bcx.ins().select(below_max, bottom, max)""")
     dispatch = root / "src/intrinsics/mod.rs"
     source = dispatch.read_text()
+    # rintf128 obeys the process rounding mode. Rust's scalar method
+    # requires ties to even, just like the binary128 SIMD lowering.
+    rounding_arms = (
+        '(sym::round_ties_even, F128) => Fallback("rintf128"),',
+        'sym::round_ties_even_f128 => ("rintf128", 1, fx.tcx.types.f128, types::F128),',
+    )
+    if sum(source.count(arm) for arm in rounding_arms) != 1:
+        raise SystemExit("Unexpected scalar binary128 rounding dispatch")
+    for arm in rounding_arms:
+        source = source.replace(arm, arm.replace('"rintf128"', '"roundevenf128"'))
     anchor = "    scalar_to_clif_type(tcx, element).by(count.as_u32()).unwrap()"
     if source.count(anchor) != 1:
         raise SystemExit("Unexpected SIMD ABI layout helper, check compiler revision")
@@ -1696,6 +1713,32 @@ fn main() {{
 }}
 '''
         reject(name, source, "error: XABORT requires a constant control")
+
+        # The default floating-point environment masks accidental rint
+        # calls. Inspect each width separately, including widened f16.
+        def check_rounding(label, suffix, source):
+            obj = Path(folder) / f"{label}-round.o"
+            subprocess.run([*cmd, "--edition=2024", "--crate-type=lib", "-Ccodegen-units=1",
+                            "--emit=obj", "-o", obj, "-"],
+                           input=source, text=True, env=env, cwd=folder, check=True)
+            output = subprocess.check_output(["gcc-nm", "--undefined-only", obj],
+                                             env=env, cwd=folder, text=True)
+            symbols = {name.partition("@")[0] for name in output.split()}
+            if f"roundeven{suffix}" not in symbols or f"rint{suffix}" in symbols:
+                raise SystemExit(f"Expected mode-independent {label} rounding")
+
+        check_rounding("scalar-f128", "f128", """#![feature(f128)]
+#[unsafe(no_mangle)]
+pub fn nearest(x: f128) -> f128 { x.round_ties_even() }
+""")
+        for lane, suffix in (("f16", "f"), ("f32", "f"), ("f64", "")):
+            check_rounding(f"simd-{lane}", suffix, f"""#![feature(portable_simd, f16)]
+use std::simd::{{Simd, StdFloat}};
+#[unsafe(no_mangle)]
+pub fn nearest(x: [{lane}; 4]) -> [{lane}; 4] {{
+    Simd::from_array(x).round_ties_even().to_array()
+}}
+""")
 
         direct = ("direct-reductions", "x86-direct", "direct-floats", "direct-casts", "direct-overflow", "direct-shifts")
         for test in (*direct, "simd", "vnni", "x86-bits", "neconvert",

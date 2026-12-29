@@ -1,5 +1,6 @@
 // Standalone collector for the Rustle GNU/Linux executable. Each process
 // writes its own records so concurrent Cargo test binaries cannot interleave.
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -46,6 +47,44 @@ static int make_dirs(char *path) {
 extern uint64_t __start_rustle_cov[] __attribute__((weak, visibility("hidden")));
 extern uint64_t __stop_rustle_cov[] __attribute__((weak, visibility("hidden")));
 
+static inline uint64_t record_length(const uint64_t *record, uintptr_t remaining) {
+#ifdef RUSTLE_PGO
+    (void)record;
+    return remaining >= 24 ? 24 : 0;
+#else
+    if (remaining < 16) return 0;
+    uint64_t len = record[1];
+    return len > 16 && len <= remaining && len % 8 == 0 ? len : 0;
+#endif
+}
+
+// A child returning from fork() inherits a snapshot of all parent threads'
+// counters. Reset just its private copies before instrumented code resumes.
+// Only read immutable lengths and issue lock-free stores in the child hook.
+_Static_assert(__atomic_always_lock_free(8, 0), "Rustle counters must be lock-free");
+static void reset_child_counts(void) {
+    uintptr_t end = (uintptr_t)__stop_rustle_cov;
+    for (uintptr_t addr = (uintptr_t)__start_rustle_cov; addr < end;) {
+        uint64_t *record = (uint64_t *)addr;
+        uint64_t len = record_length(record, end - addr);
+        if (!len) return; // The normal exit path diagnoses malformed data.
+        // Leave untouched counter pages shared for fork followed by exec.
+        if (__atomic_load_n(record, __ATOMIC_RELAXED))
+            __atomic_store_n(record, 0, __ATOMIC_RELAXED);
+        addr += len;
+    }
+}
+
+// Register before ordinary constructors install their own child handlers.
+__attribute__((constructor(101)))
+static void register_child_reset(void) {
+    if (__start_rustle_cov && __stop_rustle_cov &&
+        pthread_atfork(NULL, NULL, reset_child_counts) != 0) {
+        fputs("Rustle counter fork registration failed\n", stderr);
+        _Exit(125);
+    }
+}
+
 __attribute__((destructor))
 static void dump_regions(void) {
     if (!__start_rustle_cov || !__stop_rustle_cov) return;
@@ -74,14 +113,9 @@ static void dump_regions(void) {
     uintptr_t end = (uintptr_t)__stop_rustle_cov;
     for (uintptr_t addr = (uintptr_t)__start_rustle_cov; addr < end;) {
         uint64_t *record = (uint64_t *)addr;
-        if (end - addr < 16) goto fail;
+        uint64_t len = record_length(record, end - addr);
+        if (!len) goto fail;
         uint64_t count = __atomic_load_n(record, __ATOMIC_RELAXED);
-#ifdef RUSTLE_PGO
-        const uint64_t len = 24;
-#else
-        uint64_t len = record[1];
-#endif
-        if (len < 16 || len > end - addr || len % 8) goto fail;
         if (fwrite(&count, 8, 1, out) != 1 ||
             fwrite(record + 1, 1, len - 8, out) != len - 8) goto fail;
         addr += len;

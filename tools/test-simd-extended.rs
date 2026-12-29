@@ -26,6 +26,20 @@ fn check_four_lanes() {
     assert_eq!(x.round_ties_even().to_array(), [0., 2., -2., 4.]);
 }
 
+fn check_simd_rounding() {
+    macro_rules! check {
+        ($lane:ident) => {{
+            let input: [$lane; 8] = black_box([-0.5, 0.5, -1.5, 1.5, -2.5, 2.5, -3.5, 3.5]);
+            let expected: [$lane; 8] = [-0.0, 0.0, -2.0, 2.0, -2.0, 2.0, -4.0, 4.0];
+            let actual = Simd::from_array(input).round_ties_even().to_array();
+            assert_eq!(actual.map($lane::to_bits), expected.map($lane::to_bits));
+        }};
+    }
+    check!(f16);
+    check!(f32);
+    check!(f64);
+}
+
 fn check_sign() {
     for base in (0..65536).step_by(8) {
         let bits = black_box(std::array::from_fn::<_, 8, _>(|i| (base + i) as u16));
@@ -47,6 +61,12 @@ fn check_sign() {
             bits.map(|x| x ^ (1 << 127))
         );
     }
+}
+
+fn check_scalar_rounding() {
+    let values = black_box([-0.5f128, 0.5, -1.5, 1.5, -2.5, 2.5, -3.5, 3.5]);
+    let expected = [-0.0f128, 0.0, -2.0, 2.0, -2.0, 2.0, -4.0, 4.0];
+    assert_eq!(values.map(|x| x.round_ties_even().to_bits()), expected.map(f128::to_bits));
 }
 
 fn check_arithmetic() {
@@ -185,5 +205,7 @@ fn main() {
     check_wide_integers();
     check_sign();
     check_four_lanes();
+    check_simd_rounding();
+    check_scalar_rounding();
     check_arithmetic();
 }
