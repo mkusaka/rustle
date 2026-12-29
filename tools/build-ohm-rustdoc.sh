@@ -142,7 +142,7 @@ fi
         export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$libs"
     fi
     "$RUSTC_WRAPPER" "$RUSTC" --sysroot "$sysroot" --crate-name probe --emit=metadata - <<'RS'
-#![feature(rustc_private)]
+#![feature(rustc_private, test)]
 extern crate rustc_driver;
 extern crate rustc_interface;
 extern crate rustc_macros;

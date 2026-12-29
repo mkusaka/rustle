@@ -30,7 +30,9 @@ if [[ -z ${RUSTLE_HOST_SEED:-} && ${GITHUB_ACTIONS:-} == true &&
       ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-seed-* ]]; then
     initial=$(realpath -e "$tools/../target/tools/librustc_codegen_cranelift.so")
     RUSTLE_STAGE0_CLIF="$initial" "$tools/bootstrap-host.sh" "$work/seed"
-    export RUSTLE_HOST_SEED="$work/seed"
+    # Re-enter with only the new seed and the GNU tools visible. The
+    # isolated runner removes all CI branch variables before calling us.
+    exec "$tools/test-ohm-seed.sh" "$src" "$work/seed" "$work/rebuilt"
 fi
 if [[ -n ${RUSTLE_HOST_SEED:-} ]]; then
     sysroot=$(realpath -e "$RUSTLE_HOST_SEED")
@@ -51,6 +53,11 @@ python3 "$tools/../tests/test_ohm_library.py"
 # A docs workspace must not inherit compiler-only feature resolution.
 OHM_SOURCE="$src" python3 "$tools/../tests/test_ohm_relink.py"
 python3 "$tools/stage-ohm-rustdoc.py" "$src" "$work/docs"
+# Validate vendoring and relocation before the expensive compiler build.
+root="$work/driver"
+library="$root/lib/rustlib/src/rust/library"
+python3 "$tools/stage-ohm-library.py" "$src" "$library" --cargo "$sysroot/bin/cargo" --fetch
+python3 "$tools/../tests/check-ohm-library.py" "$src" "$library" --cargo "$sysroot/bin/cargo"
 mkdir -p compiler-src/library compiler-src/tests/ui/attributes
 cp -R "$src/compiler" compiler-src/
 cp -R "$src/library/proc_macro" compiler-src/library/
@@ -122,7 +129,6 @@ chmod +x "$work/link-driver"
 rustle_with_gnu_tools "$host" env RUSTC_WORKSPACE_WRAPPER="$work/link-driver" \
     "$sysroot/bin/cargo" build -Zembed-metadata=no --keep-going "${args[@]}" -j "${JOBS:-3}" -p rustc-main -p rustc_codegen_cranelift -p rustc_codegen_rustle
 out="$work/target/debug"
-root="$work/driver"
 lib="$root/lib/rustlib/$host"
 mkdir -p "$work/compiler-lib" "$lib/lib" "$lib/codegen-backends" "$root/bin"
 ln "$out/rustc-main" "$root/bin/rustc"
@@ -141,23 +147,26 @@ ln "$work/compiler-lib"/librustc_driver*.so "$root/lib/"
 "$tools/smoke-ohm-host.sh" --driver-only "$root"
 LD_LIBRARY_PATH="$root/lib:$lib/lib" "$root/bin/rustc" -vV >"$plugin.rustc-version"
 python3 "$tools/stage-ohm-plugin.py" --verify "$root" "$out"
-library="$root/lib/rustlib/src/rust/library"
-python3 "$tools/stage-ohm-library.py" "$src" "$library" --cargo "$sysroot/bin/cargo" --fetch
-python3 "$tools/../tests/check-ohm-library.py" "$src" "$library" --cargo "$sysroot/bin/cargo"
 "$tools/build-ohm-sysroot.sh" "$root" "$sysroot" "$work/ohm-std"
 for path in "$work/ohm-std/lib/rustlib/$host/lib/"*; do
     ln "$path" "$lib/lib/"
 done
 ln "$work/ohm-std/rustle-sysroot.json" "$root/"
+LD_LIBRARY_PATH="$root/lib:$lib/lib" RUSTC_BOOTSTRAP=1 \
+    python3 "$tools/verify-sysroot.py" "$root" --mode host --rustc "$root/bin/rustc" --backend "$plugin"
 "$tools/smoke-ohm-host.sh" "$root"
 python3 "$tools/smoke-ohm-plugin.py" "$root" "$out/librustc_codegen_rustle.so"
 mkdir "$root/lib/rustle"
 rustle="$root/lib/rustle/librustc_codegen_rustle.so"
 ln "$out/librustc_codegen_rustle.so" "$rustle"
+# Keep independent Cargo and benchmark probes available if rustdoc fails.
+# Every failed probe still fails the full build.
+status=0
 RUSTLE_HOST_SEED="$sysroot" RUSTLE_OHM_PRIVATE="$work/compiler-lib" \
-    "$tools/build-ohm-rustdoc.sh" "$work/docs" "$root" "$sysroot/bin/cargo"
+    "$tools/build-ohm-rustdoc.sh" "$work/docs" "$root" "$sysroot/bin/cargo" || status=1
 "$tools/build-ohm-cli.sh" "$root" "$rustle" "$sysroot/bin/cargo"
-"$tools/test-ohm-cargo.sh" "$root" "$rustle" "$root/bin/cargo" "$tools/.."
+"$tools/test-ohm-cargo.sh" "$root" "$rustle" "$root/bin/cargo" "$tools/.." || status=1
 if [[ ${GITHUB_ACTIONS:-} == true && -n ${RUSTLE_STAGE0_CLIF:-} ]]; then
-    python3 "$tools/bench-ohm-host.py" "$root" "$rustle" "$sysroot"
+    python3 "$tools/bench-ohm-host.py" "$root" "$rustle" "$sysroot" || status=1
 fi
+exit "$status"
