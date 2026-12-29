@@ -178,7 +178,9 @@ The check rejects unknown names and several nonconstant immediate operands.
 It builds and runs standalone programs for the following cases.
 
 - [Vector arithmetic and memory](../tools/test-simd.rs) checks SSE scalar
-  comparisons and all 32 AVX comparison predicates. It reads MXCSR to
+  comparisons and all 32 AVX comparison predicates. Packed SSE4.1 and AVX
+  ceil and floor tests check that signaling NaNs retain their payloads,
+  become quiet and raise invalid without raising inexact. It reads MXCSR to
   distinguish quiet and signaling comparisons on NaNs, tests minimum and
   maximum operations, and checks AVX-512F exception suppression for masked
   single-to-half conversion with rounding controls 8 through 12. The test

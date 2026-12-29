@@ -33,6 +33,10 @@ OPTIONAL = {
                 42, ["test", "--test", "from_meta", "--test", "happy_path", "--test", "flatten",
                      "--test", "generics", "--test", "defaults", "--test", "from_variant",
                      "--test", "hash_map"]),
+    "rustversion": ("1.0.22", "b39cdef0fa800fc44525c84ccb54a029961a8215f9619753635a9c0d2538d46d",
+                    2, ["test", "--test", "test_eval", "--test", "test_const", "--test", "test_parse"]),
+    "async-trait": ("0.1.89", "9035ad2d096bed7955a320ee7e2230574d28fd3c3a0f186cbea1ff3c7eed5dbb",
+                    4, ["test", "--test", "test"]),
     "anyhow": ("1.0.103", "2a4385e2e34eb35d6b3efe798b9eb88096925d87726c0798709bf56d9ed84af3",
                36, ["test", "--test", "test_autotrait", "--test", "test_boxed", "--test", "test_chain",
                     "--test", "test_context", "--test", "test_downcast", "--test", "test_fmt",
@@ -55,7 +59,8 @@ OPTIONAL = {
              51, ["test"]),
 }
 DERIVES = {"anyhow": "thiserror-impl", "thiserror": "thiserror-impl",
-           "serde_json": "serde_derive", "darling": "darling_macro"}
+           "serde_json": "serde_derive", "darling": "darling_macro",
+           "rustversion": "rustversion", "async-trait": "async-trait"}
 for name, (version, checksum, count, command) in OPTIONAL.items():
     BENCH["PACKAGES"][name] = (version, checksum, [command])
     EXPECTED[name] = count
@@ -191,7 +196,34 @@ def audit_loader(logs, strict, *, rebuilding=False, doctest_pid=None, doctest_to
     return bool(found)
 
 
-def run(root, env, args, data="", *, strict=False, timeout=900, reference=(), proc_macro=None, build_script=None):
+# Pinned source lines distinguish compile_fail examples from runnable ones.
+# The edition 2018/2021 root proc macros build for the host, so their doc
+# tests have no target Rustle trace. Audit them separately from --test.
+MACRO_DOCS = {
+    "rustversion": ((113, 130, 144, 157, 167), ()),
+    "async-trait": ((64, 142, 200), (15, 179)),
+}
+
+
+def macro_results(root, name, stdout):
+    run, fail = MACRO_DOCS[name]
+    expected = [f"src/lib.rs - (line {line})" for line in run]
+    expected.extend(f"src/lib.rs - (line {line}) - compile fail" for line in fail)
+    prefix = str(root.resolve()) + "/"
+    results = [label.removeprefix(prefix) for label in re.findall(r"^test (.+) \.\.\. ok$", stdout, re.M)]
+    summaries = re.findall(r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored;", stdout, re.M)
+    require(sorted(results) == sorted(expected) and sum(map(int, summaries)) == len(expected),
+            "unexpected root proc-macro doctest results")
+    return len(results)
+
+
+def macro_stages(prefix):
+    compiler = ("librustc_driver", "librustc_codegen_cranelift")
+    return {"cargo-rustle": (), "rustdoc": compiler, "rustc": (*compiler, prefix), "rust_out": ()}
+
+
+def run(root, env, args, data="", *, strict=False, timeout=900, reference=(), proc_macro=None,
+        build_script=None, docs=False):
     with tempfile.TemporaryDirectory() as tmp:
         logs = Path(tmp)
         child = dict(env, LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(logs / "loader"))
@@ -211,12 +243,24 @@ def run(root, env, args, data="", *, strict=False, timeout=900, reference=(), pr
         if proc_macro:
             prefix = "lib" + proc_macro.replace("-", "_") + "-"
             stages = {"loader": {"rustc": ("librustc_driver", prefix)}}
+        if docs:
+            require(proc_macro in MACRO_DOCS, "unknown root proc macro")
+            stages["loader"]["rustc"] += ("librustc_codegen_rustle",)
+            stages["docs"] = macro_stages(prefix)
+            doc = subprocess.run([*cargo, "rustle", "test", "--doc", "--offline", "--locked",
+                                  "--manifest-path", root.resolve() / "Cargo.toml"],
+                                 text=True, capture_output=True, cwd=root, timeout=timeout,
+                                 env=dict(child, LD_DEBUG_OUTPUT=str(logs / "loader.docs")))
+            require(doc.returncode == 0 and "rustle-clif: rustdoc" in doc.stderr,
+                    "root proc-macro doctest failed")
         llvm = audit_loader(logs, strict, stages=stages, build_script=build_script)
     traces = [json.loads(line[8:]) for line in result.stderr.splitlines() if line.startswith("rustle: {")]
     require(traces and all(t["backend"] == "cranelift" and t["llvm"] is False and t["llvm_items"] == 0
                            for t in traces), "wrong codegen backend")
     row = dict(llvm_loaded=llvm, quick=sum(t["rattle_functions"] for t in traces),
                cranelift_items=sum(t["cranelift_items"] for t in traces))
+    if docs:
+        row["doctests"] = macro_results(root, proc_macro, doc.stdout)
     return result.stdout, row
 
 
@@ -360,11 +404,11 @@ def validate(opts):
             elif name in OPTIONAL:
                 args = OPTIONAL[name][3]
             # memchr runs generated packed-pair tests after an optimized build.
-            script = name if ohm and name in ("anyhow", "serde_json", "quote", "proc-macro2") else None
+            script = name if ohm and name in ("anyhow", "serde_json", "quote", "proc-macro2", "rustversion") else None
             stdout, row = run(src, package_env, args, strict=opts.strict_host,
                               timeout=1800 if name == "memchr" else 900,
                               proc_macro=DERIVES.get(name) if ohm else None,
-                              build_script=script)
+                              build_script=script, docs=bool(ohm and name in MACRO_DOCS))
             if name == "autocfg":
                 row["targets"] = ["lib", "no_std", "tests"]
             elif "--test" in args:
@@ -379,6 +423,8 @@ def validate(opts):
                     "quote": ("test_quote_spanned_impl", "test_duplicate_name_repetition_no_copy"),
                     "proc-macro2": ("test_use_span_after_invalidation - should panic", "source_text", "test_fmt_group"),
                     "darling": ("recursive_flattening", "expansion", "parse_map"),
+                    "rustversion": ("test", "test_parse"),
+                    "async-trait": ("issue45::tracing", "issue57::test", "drop_order::test_drop_order", "issue199::test"),
                     "serde_json": ("test_roundtrip_f64", "test_borrowed_raw_value", "test_json_stream_newlines"),
                     "anyhow": ("test_large_alignment", "test_boxed_thiserror", "test_null_pointer_optimization"),
                     "tempfile": ("test_rm_tempdir_threading", "dont_double_panic", "test_sparse_write_rollover"),
@@ -414,6 +460,10 @@ def validate(opts):
             if opts.compare:
                 row["matched_llvm"] = compare_tests(src, stdout, name == "features" and not unwind, args,
                                                     rustflags=package_env.get("RUSTFLAGS"), stock=stock)
+                if "doctests" in row:
+                    control = llvm_control(src, ["test", "--doc", "--manifest-path", src.resolve() / "Cargo.toml"],
+                                           stock=stock)
+                    row["matched_llvm_doctests"] = macro_results(src, name, control)
             if name == "rustfilt":
                 # Exercise the release binary with several lines, including
                 # ordinary text. The control builds into an independent target.

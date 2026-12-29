@@ -567,7 +567,8 @@ def simd_levels():
     return levels
 
 
-def build_and_run(root, command, env, levels=None, *, fixture="", panic=(), test_args=None, verify=None):
+def build_and_run(root, command, env, levels=None, *, fixture="", panic=(), test_args=None,
+                  verify=None, messages=None):
     label = "nightly" if "rustle" not in command else "rustle"
     mode = ["test", "--no-run", "--bin", "ui_probe"] if test_args is not None else ["build"]
     build = subprocess.run([*command, *mode, "--offline", "--locked", "--message-format=json"],
@@ -586,6 +587,8 @@ def build_and_run(root, command, env, levels=None, *, fixture="", panic=(), test
                     codes.add(code)
         raise RuntimeError(f"{label} build failed ({build.returncode}, {sorted(codes)})")
     artifacts = [json.loads(line) for line in build.stdout.splitlines() if line.startswith(b"{")]
+    if messages is not None:
+        messages(fixture, artifacts, label)
     if verify is not None:
         # build-pass fixtures may diverge or invoke unresolved external
         # services if run. Only inspect the artifact, never launch it.
@@ -801,7 +804,7 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
         binary = "ui_probe"
         if name in ("async-await/async-closures/type-name.rs", "typeck/type-name-intrinsic-usage-61894.rs",
                     "type/type-name-basic.rs", "const-generics/const-generic-type_name.rs",
-                    "macros/module-path-in-nested-modules.rs"):
+                    "macros/module-path-in-nested-modules.rs", "backtrace/backtrace.rs"):
             binary = Path(name).stem.replace("-", "_")
         library = rust_aux and name in rust_aux.get("LIBRARIES", ())
         target_header = "[lib]" if library else "[[bin]]"
@@ -866,13 +869,15 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
         if levels:
             print(json.dumps(dict(simd_levels=levels, unsupported_cpu_levels=[
                 x for x in ("avx", "avx512") if x not in levels])), flush=True)
+        messages = rust_aux.get("messages") if rust_aux else None
         verify = rust_aux.get("verify") if rust_aux else None
         if library:
             verify = rust_aux["verify_library"]
         expected, _ = build_and_run(root, command, control, levels, fixture=name, panic=panic,
-                                    test_args=test_args, verify=verify)
+                                    test_args=test_args, verify=verify, messages=messages)
         actual, diagnostics = build_and_run(root, [host / "bin/cargo", "rustle"], env, levels,
-                                            fixture=name, panic=panic, test_args=test_args, verify=verify)
+                                            fixture=name, panic=panic, test_args=test_args,
+                                            verify=verify, messages=messages)
         if libtest:
             for run in (actual, expected):
                 stdout, stderr = run[0]
@@ -975,11 +980,14 @@ def main():
                         help="run the separate Rust path dependency and proc-macro suite")
     parser.add_argument("--revisions", action="store_true",
                         help="run complete selected compiletest revision and edition matrices")
+    parser.add_argument("--elf", action="store_true",
+                        help="run Linux x86_64 ABI, tail-call, linker and unwinding tests")
     parser.add_argument("--build-pass", action="store_true",
                         help="verify fresh linked binaries without running build-pass fixtures")
     opts = parser.parse_args()
     suites = {"aux": opts.rust_auxiliary, "libtest": opts.libtest,
-              "results": opts.check_run_results, "revisions": opts.revisions, "build": opts.build_pass}
+              "results": opts.check_run_results, "revisions": opts.revisions, "build": opts.build_pass,
+              "elf": opts.elf}
     if sum((opts.additional, opts.panics, opts.auxiliary)) > 1:
         parser.error("Choose one upstream comparison suite")
     if any(suites.values()):
@@ -1030,6 +1038,8 @@ def main():
         suite = "rust-ui-panics"
     if opts.build_pass:
         suite = "rust-ui-build-pass"
+    elif opts.elf:
+        suite = "rust-ui-elf"
     elif opts.revisions:
         suite = "rust-ui-revisions"
     elif opts.check_run_results:

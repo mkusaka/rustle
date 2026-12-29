@@ -74,6 +74,11 @@ replace(driver, anchor, """                let xray = tcx.sess.opts.unstable_opt
                              rustc_session::config::InstrumentMcount::Fentry(_))
                         && !matches!(attrs.instrument_fn, Some(rustc_attr_ir::InstrumentFnAttr::Off)),
                 );
+                if let Some(align) = attrs.alignment
+                    && align.bytes() > 1 && crate::rustle_can_pad(tcx.sess)
+                {
+                    entry_pad.get_or_insert_with(Default::default).alignment = align.bytes() as u32;
+                }
                 if entry_pad.is_some() && !crate::rustle_can_pad(tcx.sess) {
                     tcx.dcx().fatal("patchable entries require x86-64 GNU/Linux code generation");
                 }

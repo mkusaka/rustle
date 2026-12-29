@@ -1,5 +1,6 @@
 #[derive(Default)]
 pub(crate) struct EntryPad {
+    pub(crate) alignment: u32,
     ibt: bool,
     prefix: u8,
     entry: u8,
@@ -42,6 +43,7 @@ impl EntryPad {
             }
         }
         (prefix != 0 || entry != 0 || xray || xray_exit || fentry || ibt).then_some(Self {
+            alignment: 0,
             ibt,
             prefix,
             entry,
@@ -68,6 +70,7 @@ impl EntryPad {
 
     pub(crate) fn untraced(&self) -> Self {
         Self {
+            alignment: self.alignment,
             ibt: self.ibt,
             section: self.section.clone(),
             prefix: self.prefix,
@@ -85,6 +88,21 @@ impl EntryPad {
     }
 
     pub(crate) fn assembly(self, body: &str) -> (String, String) {
+        let alignment = self.alignment;
+        let reserved = if self.xray || self.xray_exit {
+            u32::from(self.prefix).next_multiple_of(2)
+        } else {
+            u32::from(self.prefix)
+        };
+        let (mut prefix, entry) = self.assembly_entry(body);
+        if alignment > 1 {
+            let gap = reserved.next_multiple_of(alignment) - reserved;
+            prefix = format!(".balign {alignment}\n.fill {gap},1,0x90\n{prefix}");
+        }
+        (prefix, entry)
+    }
+
+    fn assembly_entry(self, body: &str) -> (String, String) {
         let patch = if self.prefix == 0 && self.entry == 0 {
             String::new()
         } else {
@@ -151,8 +169,8 @@ impl EntryPad {
         }
     }
 
-    fn traced_prefix(&self) -> u32 {
-        u32::from(self.prefix).next_multiple_of(2)
+    fn public_offset(&self) -> u32 {
+        u32::from(self.prefix).next_multiple_of(self.alignment.max(2))
     }
 
     fn sled_gap(&self) -> u32 {
@@ -192,9 +210,12 @@ impl EntryPad {
         // Request the necessary alignment without inserting an entry pad.
         let traced = self.xray || self.xray_exit;
         let exit_only = self.xray_exit && !self.xray && !self.ibt && !self.fentry && self.entry == 0 && self.prefix == 0;
-        let public = if traced { self.traced_prefix() } else { 0 };
+        let aligned = self.alignment > 1;
+        let public = if traced || aligned { self.public_offset() } else { 0 };
         let total = if traced {
             (public + self.entry_size()).max(2).next_multiple_of(2)
+        } else if aligned {
+            public + self.entry_size()
         } else {
             u32::from(self.prefix) + self.entry_size()
         };
@@ -203,7 +224,7 @@ impl EntryPad {
         let mut bytes = vec![0x90; self.body as usize];
         const ENDBR64: [u8; 4] = [0xf3, 0x0f, 0x1e, 0xfa];
         if self.ibt {
-            let entry = if traced { public as usize } else { (self.body - self.entry_size()) as usize };
+            let entry = if traced || aligned { public as usize } else { (self.body - self.entry_size()) as usize };
             bytes[entry..entry + 4].copy_from_slice(&ENDBR64);
         }
         if self.xray {
@@ -255,9 +276,9 @@ impl EntryPad {
         }
         if self.xray || self.xray_exit {
             let alignment = u64::from(rounded).next_power_of_two();
-            return module.define_function_bytes(id, alignment, &bytes, &relocs);
+            return module.define_function_bytes(id, alignment.max(u64::from(self.alignment)), &bytes, &relocs);
         }
-        module.define_function_bytes(id, u64::from(code.min_alignment), &bytes, &relocs)
+        module.define_function_bytes(id, u64::from(code.min_alignment.max(self.alignment)), &bytes, &relocs)
     }
 
     pub(crate) fn publish(self, product: &mut ObjectProduct, id: FuncId) {
@@ -275,8 +296,8 @@ impl EntryPad {
         // body. Calls and function pointers resolve against the entry symbol.
         let symbol = product.function_symbol(id);
         let f = product.object.symbol_mut(symbol);
-        let entry_size = u64::from(if self.xray || self.xray_exit {
-            self.body - self.traced_prefix()
+        let entry_size = u64::from(if self.xray || self.xray_exit || self.alignment > 1 {
+            self.body - self.public_offset()
         } else {
             self.entry_size()
         });

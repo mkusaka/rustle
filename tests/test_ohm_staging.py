@@ -55,7 +55,7 @@ class OhmStaging(unittest.TestCase):
             self.assertIn("&vec![0; *size]", entry)
             self.assertNotIn("*sh_type =", entry)
             self.assertIn("total.next_multiple_of(code.alignment)", entry)
-            self.assertIn("module.define_function_bytes(id, u64::from(code.alignment),", entry)
+            self.assertIn("module.define_function_bytes(id, u64::from(code.alignment.max(self.alignment)),", entry)
             self.assertNotIn("code.min_alignment", entry)
             lto = (crate / "src/driver/aot/lto.rs").read_text()
             self.assertIn("rmeta_link::read_from_data(&data, path)", lto)

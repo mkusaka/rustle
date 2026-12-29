@@ -369,7 +369,7 @@ PY
             --compare --fetch --package serde_json || probe_failure serde_json
     fi
     if [[ ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-macros-* ]]; then
-        for package in quote proc-macro2 darling; do
+        for package in quote proc-macro2 darling rustversion async-trait; do
             python3 "$tools/verify-cranelift.py" --ohm "$root" --control-host "$sysroot" \
                 --compare --fetch --package "$package" || probe_failure "$package"
         done

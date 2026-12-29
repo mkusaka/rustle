@@ -6,7 +6,8 @@ import unittest
 
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
-audit = runpy.run_path(str(TOOLS / "verify-cranelift.py"))["audit_loader"]
+VERIFY = runpy.run_path(str(TOOLS / "verify-cranelift.py"))
+audit = VERIFY["audit_loader"]
 
 
 class DoctestLoader(unittest.TestCase):
@@ -94,6 +95,42 @@ class DoctestLoader(unittest.TestCase):
             (self.docs / "loader.13").write_text(f"13: initialize program: {name}\n")
             with self.assertRaisesRegex(RuntimeError, "unexpected rustup"):
                 self.check()
+
+    def test_root_macro_phases(self):
+        phase = self.logs / "loader.docs.7"
+        phase.write_text("""7: initialize program: cargo-rustle
+8: initialize program: rustdoc
+8: calling init: librustc_driver.so
+8: calling init: librustc_codegen_cranelift.so
+9: initialize program: rustc
+9: calling init: librustc_driver.so
+9: calling init: librustc_codegen_cranelift.so
+10: initialize program: rust_out
+""")
+        (self.logs / "loader.1").write_text("""1: initialize program: rustc
+1: calling init: librustc_driver.so
+1: calling init: librustc_codegen_cranelift.so
+1: calling init: librustc_codegen_rustle.so
+1: calling init: libasync_trait-hash.so
+""")
+        stages = {"docs": VERIFY["macro_stages"]("libasync_trait-")}
+        with self.assertRaisesRegex(RuntimeError, "missing docs loader"):
+            audit(self.logs, strict=True, stages=stages)
+        with phase.open("a") as stream:
+            stream.write("9: calling init: libasync_trait-hash.so\n")
+        self.assertFalse(audit(self.logs, strict=True, stages=stages))
+
+    def test_macro_doctests(self):
+        src = self.logs / "absolute path"
+        output = "".join(f"test {src}/src/lib.rs - (line {i}) ... ok\n" for i in (64, 142, 200))
+        output += "".join(f"test src/lib.rs - (line {i}) - compile fail ... ok\n" for i in (15, 179))
+        output += "test result: ok. 5 passed; 0 failed; 0 ignored;"
+        results = VERIFY["macro_results"]
+        self.assertEqual(results(src, "async-trait", output), 5)
+        for bad in (output.replace(" - compile fail", ""), output.replace("179", "15"),
+                    output.replace("5 passed", "4 passed"), output.replace("absolute path", "other")):
+            with self.assertRaises(RuntimeError):
+                results(src, "async-trait", bad)
 
     def test_doctest_still_rejects_llvm(self):
         (self.docs / "loader.14").write_text("14: calling init: /lib/libLLVM.so\n")

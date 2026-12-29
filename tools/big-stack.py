@@ -1,0 +1,168 @@
+"""Move oversized x86-64 array locals into a probed caller frame."""
+from pathlib import Path
+import sys
+
+src = Path(sys.argv[1]) / "src"
+abi = src / "abi/mod.rs"
+base = src / "base.rs"
+
+
+def replace(path, old, new):
+    text = path.read_text()
+    if text.count(old) != 1:
+        raise SystemExit(f"Unexpected large stack anchor in {path.name}")
+    path.write_text(text.replace(old, new))
+
+
+anchor = "    if !adapted_register(&abi.ret) && !abi.args.iter().any(adapted_register) {"
+replace(abi, anchor, """    if rustle_big_byval(tcx, abi) && !tcx.codegen_instance_attrs(instance.def).flags.contains(CodegenFnAttrFlags::NAKED) {
+        let mut hash = DefaultHasher::new();
+        tcx.symbol_name(instance).name.hash(&mut hash);
+        return Some(format!("__rustle_byval_{:016x}", hash.finish()));
+    }
+    if abi.args.iter().all(|arg| matches!(arg.mode, PassMode::Ignore))
+        && !adapted_register(&abi.ret) && abi.ret.layout.is_sized()
+        && !abi.c_variadic && !instance.def.requires_caller_location(tcx)
+        && matches!(abi.conv, CanonAbi::Rust | CanonAbi::C)
+        && tcx.sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
+        && matches!(instance.def, ty::InstanceKind::Item(_))
+        && !tcx.codegen_instance_attrs(instance.def).flags.contains(CodegenFnAttrFlags::NAKED)
+        && !rustle_big_arrays(tcx, instance).is_empty()
+    {
+        let mut hash = DefaultHasher::new();
+        tcx.symbol_name(instance).name.hash(&mut hash);
+        return Some(format!("__rustle_stack_{:016x}", hash.finish()));
+    }
+""" + anchor)
+anchor = "    let frame = rustle_frame(body, plan.stack, align.max(64), offset, cfi);"
+replace(abi, anchor, """    let frame = if body.starts_with("__rustle_byval_") {
+        setup += "leaq 16(%rbp), %rdi";
+        rustle_frame(body, 0, 16, 0, cfi)
+    } else if body.starts_with("__rustle_stack_") {
+        let (_, _, bytes, alignment) = *rustle_big_arrays(tcx, instance).last().unwrap();
+        setup += if matches!(abi.ret.mode, PassMode::Indirect { .. }) {
+            "movq %rsp, %rsi"
+        } else {
+            "movq %rsp, %rdi"
+        };
+        rustle_frame(body, 0, alignment.max(16), bytes, cfi)
+    } else {
+        rustle_frame(body, plan.stack, align.max(64), offset, cfi)
+    };""")
+# Displacements in LEA are signed 32-bit. Trap if subtracting the frame
+# would wrap the stack address before probing its pages.
+replace(abi, "         leaq -{size}(%rsp), %r10", """         .if {size} > 2147483647
+         movabsq ${size}, %rax
+         movq %rsp, %r10
+         subq %rax, %r10
+         jnc .L{name}_fits
+         ud2
+         .L{name}_fits:
+         .else
+         leaq -{size}(%rsp), %r10
+         .endif""")
+anchor = "    let body = crate::abi::wide_body(tcx, instance);"
+replace(base, anchor, anchor + """
+    let mut sig = sig;
+    if body.as_deref().is_some_and(|name| name.starts_with("__rustle_stack_")) {
+        // The entry shim locates the CGU that declares the public Rust main.
+        module.declare_function(&symbol_name, Linkage::Import, &sig).unwrap();
+        assert!(sig.params.len() <= 1);
+        sig.params.push(AbiParam::new(types::I64));
+    } else if body.as_deref().is_some_and(|name| name.starts_with("__rustle_byval_")) {
+        assert_eq!(sig.params.len(), 1);
+        sig.params[0] = AbiParam::new(types::I64);
+    }""")
+anchor = "    let mut incoming = fx.bcx.func.dfg.block_params(start_block).to_vec();"
+replace(abi, anchor, anchor + """
+    let mut large = None;
+    if !incoming.is_empty() && fx.fn_abi.args.iter().all(|arg| matches!(arg.mode, PassMode::Ignore))
+        && wide_body(fx.tcx, fx.instance).is_some_and(|name| name.starts_with("__rustle_stack_"))
+    {
+        large = Some((incoming.pop().unwrap(), rustle_big_arrays(fx.tcx, fx.instance)));
+    }""")
+anchor = "    for local in fx.mir.vars_and_temps_iter() {"
+replace(abi, anchor, anchor + """
+        if let Some((ptr, slots)) = &large
+            && let Some(&(_, offset, _, _)) = slots.iter().find(|slot| slot.0 == local)
+        {
+            let delta = fx.bcx.ins().iconst(types::I64, offset as i64);
+            let address = fx.bcx.ins().iadd(*ptr, delta);
+            let layout = fx.layout_of(fx.monomorphize(fx.mir.local_decls[local].ty));
+            let place = CPlace::for_ptr(Pointer::new(address), layout);
+            assert_eq!(fx.local_map.push(place), local);
+            continue;
+        }""")
+with abi.open("a") as stream:
+    stream.write("""
+fn rustle_big_byval<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> bool {
+    abi.args.len() == 1 && !abi.c_variadic && matches!(abi.ret.mode, PassMode::Ignore)
+        && matches!(abi.conv, CanonAbi::C | CanonAbi::X86(X86Call::SysV64))
+        && abi.args[0].layout.align.bytes() >= 4096
+        && matches!(abi.args[0].mode, PassMode::Indirect {
+            mode: rustc_target::callconv::IndirectMode::OnStack, ..
+        })
+        && tcx.sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
+}
+
+fn rustle_big_arrays<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Vec<(Local, u64, u64, u64)> {
+    let mir = tcx.instance_mir(instance.def);
+    let env = ty::TypingEnv::fully_monomorphized();
+    let mut slots = Vec::new();
+    let mut size = 0u64;
+    let mut align = 1;
+    for local in mir.vars_and_temps_iter() {
+        let ty = mir.local_decls[local].ty;
+        if !matches!(ty.kind(), ty::Array(..) | ty::Adt(..)) { continue; }
+        let ty = instance.instantiate_mir_and_normalize_erasing_regions(
+            tcx, env, ty::EarlyBinder::bind(tcx, ty),
+        );
+        let Ok(layout) = tcx.layout_of(env.as_query_input(ty)) else { continue };
+        if layout.size.bytes() < (1 << 29) { continue; }
+        align = align.max(layout.align.bytes());
+        let Some((offset, end)) = size.checked_next_multiple_of(layout.align.bytes())
+            .and_then(|start| start.checked_add(layout.size.bytes()).map(|end| (start, end)))
+            .filter(|(_, end)| *end <= i64::MAX as u64)
+        else { tcx.dcx().span_fatal(mir.span, "oversized stack frame"); };
+        size = end;
+        slots.push((local, offset, size, align));
+    }
+    slots
+}
+""")
+
+# Keep the public C stack ABI. Pass the source address and callee to
+# an out-of-line adapter, avoiding a CLIF StructArgument implementation limit.
+anchor = "            thunk_sig.params = abi_params;"
+replace(abi, anchor, anchor + """
+            let big_byval = rustle_big_byval(fx.tcx, fn_abi);
+            if big_byval {
+                assert_eq!(thunk_sig.params.len(), 2);
+                thunk_sig.params[0] = AbiParam::new(types::I64);
+            }""")
+anchor = "            let transfer = rustle_stack_transfer("
+replace(abi, anchor, """            let transfer = if big_byval {
+                let frame = rustle_frame(&name, 0, stack_align, stack, cfi);
+                let call = crate::rustle_branch(crate::rustle_indirect(fx.tcx.sess), "call", "%r11");
+                let ret = crate::rustle_return(fx.tcx.sess);
+                let restore = rustle_restore_cfa(cfi);
+                format!("movq %rsi, %r11
+                    {frame}
+                    movq %rdi, %rsi
+                    movq %rsp, %rdi
+                    movq ${stack}, %rcx
+                    rep movsb
+                    {call}
+                    leave
+                    {restore}
+                    {ret}")
+            } else { rustle_stack_transfer(""")
+replace(abi, "stack_align, wide, cfi);", "stack_align, wide, cfi) };")
+
+anchor = "    rustle_stack_signature(tcx, fn_abi, &mut params);"
+replace(abi, anchor, anchor + """
+    // CLIF computes ABI locations even for imports only used by func_addr.
+    // These callees always go through the explicit SysV stack adapter.
+    if rustle_big_byval(tcx, fn_abi) {
+        params[0] = AbiParam::new(types::I64);
+    }""")

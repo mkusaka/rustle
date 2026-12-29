@@ -1,3 +1,39 @@
+// stdarch's _mm{,256}_cvtph_ps uses simd_cast. The scalar
+// __extendhfsf2 helper can preserve signaling NaNs. F16C must quiet them
+// while preserving sign and payload, including when used with a mask.
+sym::simd_cast if rustle_x64(fx) && generic_args.type_at(0).is_simd()
+    && ret.layout().ty.is_simd() && {
+        let (n, elem) = generic_args.type_at(0).simd_size_and_type(fx.tcx);
+        matches!(n, 4 | 8) && elem == fx.tcx.types.f16
+            && ret.layout().ty.simd_size_and_type(fx.tcx) == (n, fx.tcx.types.f32)
+            && fx.tcx.asm_target_features(fx.instance.def_id()).contains(&Symbol::intern("f16c"))
+    } =>
+{
+    use rustc_ast::ast::{InlineAsmOptions, InlineAsmTemplatePiece};
+    use rustc_target::asm::{InlineAsmReg, InlineAsmRegOrRegClass, X86InlineAsmReg as Reg};
+    use crate::inline_asm::{CInlineAsmOperand, codegen_inline_asm_inner};
+
+    intrinsic_args!(fx, args => (a); intrinsic);
+    let input = |r, value| CInlineAsmOperand::In {
+        reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(r)), value,
+    };
+    let slot = CPlace::new_stack_slot(fx, ret.layout());
+    let operands = [
+        input(Reg::ax, a.force_stack(fx).0.get_addr(fx)),
+        input(Reg::cx, slot.to_ptr().get_addr(fx)),
+    ];
+    // The xmm form reads exactly eight bytes, even for an unpadded f16x4.
+    let asm = if ret.layout().size.bytes() == 16 {
+        "vcvtph2ps xmm0, [rax]\nvmovups [rcx], xmm0"
+    } else {
+        "vcvtph2ps ymm0, [rax]\nvmovups [rcx], ymm0"
+    };
+    codegen_inline_asm_inner(
+        fx, &[InlineAsmTemplatePiece::String(asm.into())], &operands, InlineAsmOptions::NOSTACK,
+    );
+    let result = slot.to_cvalue(fx);
+    ret.write_cvalue(fx, result);
+}
 // Keep complete 128-bit chunks in XMM registers. SSE2 supports integer
 // add/sub up to 64-bit lanes, but saturation only for bytes and words.
 // Check live bytes rather than ABI size to exclude padded, odd lane counts.
@@ -51,6 +87,49 @@ sym::simd_and | sym::simd_or | sym::simd_xor | sym::simd_add | sym::simd_sub
     for (offset, value) in chunks {
         ret.to_ptr().offset_i64(fx, offset).store(fx, value, MemFlagsData::new());
     }
+}
+
+// The packed SSE4.1 and AVX ceil/floor intrinsics use simd_ceil and
+// simd_floor. Scalar libcalls can return a signaling NaN unchanged.
+sym::simd_ceil | sym::simd_floor
+    if rustle_x64(fx) && ret.layout().ty.is_simd() && generic_args.type_at(0) == ret.layout().ty && {
+        let (n, elem) = ret.layout().ty.simd_size_and_type(fx.tcx);
+        let features = fx.tcx.asm_target_features(fx.instance.def_id());
+        match (n, elem.kind()) {
+            (4, ty::Float(FloatTy::F32)) | (2, ty::Float(FloatTy::F64)) =>
+                features.contains(&Symbol::intern("sse4.1")),
+            (8, ty::Float(FloatTy::F32)) | (4, ty::Float(FloatTy::F64)) =>
+                features.contains(&Symbol::intern("avx")),
+            _ => false,
+        }
+    } =>
+{
+    use rustc_ast::ast::{InlineAsmOptions, InlineAsmTemplatePiece};
+    use rustc_target::asm::{InlineAsmReg, InlineAsmRegOrRegClass, X86InlineAsmReg as Reg};
+    use crate::inline_asm::{CInlineAsmOperand, codegen_inline_asm_inner};
+
+    intrinsic_args!(fx, args => (a); intrinsic);
+    let input = |r, value| CInlineAsmOperand::In {
+        reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(r)), value,
+    };
+    let slot = CPlace::new_stack_slot(fx, ret.layout());
+    let operands = [
+        input(Reg::ax, a.force_stack(fx).0.get_addr(fx)),
+        input(Reg::cx, slot.to_ptr().get_addr(fx)),
+    ];
+    let (v, reg) = if ret.layout().size.bytes() == 32 { ("v", "ymm0") } else { ("", "xmm0") };
+    let (_, elem) = ret.layout().ty.simd_size_and_type(fx.tcx);
+    let suffix = if elem == fx.tcx.types.f32 { "ps" } else { "pd" };
+    // Direction is explicit. Suppress precision exceptions, not invalid.
+    let mode = if intrinsic == sym::simd_ceil { 10 } else { 9 };
+    let asm = format!(
+        "{v}movups {reg}, [rax]\n{v}round{suffix} {reg}, {reg}, {mode}\n{v}movups [rcx], {reg}"
+    );
+    codegen_inline_asm_inner(
+        fx, &[InlineAsmTemplatePiece::String(asm.into())], &operands, InlineAsmOptions::NOSTACK,
+    );
+    let result = slot.to_cvalue(fx);
+    ret.write_cvalue(fx, result);
 }
 
 sym::simd_splat if rustle_x64(fx) && ret.try_to_ptr().is_some() && ret.layout().ty.is_simd() && {

@@ -313,7 +313,8 @@ To run it locally, use the same installed driver and nightly reference.
 ```sh
 python3 tools/verify-cranelift.py --ohm "$OHM_DRIVER" --fetch --compare \
   --control-host "$(rustc +nightly-2026-11-13 --print sysroot)" \
-  --package quote --package proc-macro2 --package darling
+  --package quote --package proc-macro2 --package darling \
+  --package rustversion --package async-trait
 ```
 
 | Package | Selected tests | Checks |
@@ -321,8 +322,21 @@ python3 tools/verify-cranelift.py --ohm "$OHM_DRIVER" --fetch --compare \
 | quote 1.0.45 | 41 | Token repetition, interpolation and spans |
 | proc-macro2 1.0.106 | 51 | Token parsing, comments, formatting and source spans with `span-locations` |
 | darling 0.20.11 | 42 | Derive input parsing with syn, generics, nested attributes and defaults |
+| rustversion 1.0.22 | 2 | Compiler version parsing and conditional attributes, plus a compile-only const target |
+| async-trait 0.1.89 | 4 | Async methods, tracing spans, const generics and drop order |
 
-The installed compiler must load darling_macro during the darling build.
-The loader audit also checks that the quote and proc-macro2 build scripts
-ran. The selection excludes compiler diagnostic snapshots and network
-corpus tests. Syn is exercised through darling's published dependencies.
+The installed compiler must load darling_macro during the darling build
+and each root proc macro during the rustversion and async-trait tests.
+The loader audit checks that the quote, proc-macro2 and rustversion build
+scripts ran. The rustversion script queries the active compiler with
+`--version`. The selection excludes compiler diagnostic snapshots and
+network corpus tests. Syn is exercised through darling's published dependencies.
+
+The macro suite also runs `cargo rustle test --doc` with an absolute
+manifest path for rustversion (edition 2018) and async-trait (edition 2021).
+Each has five pinned examples. Two async-trait examples must fail to compile.
+The suite checks source locations and outcomes against the same expectations
+on both compilers. A separate loader trace must show rustdoc, a Cranelift
+compiler loading the root macro, and a generated test program. The target
+plugin is checked during the integration build because root proc macros
+compile for the host.

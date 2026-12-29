@@ -107,8 +107,38 @@ fn sad(a: &[u8], b: &[u8], control: usize) -> [u16; 8] {
     })
 }
 
+// SSE4.1 and AVX packed rounding quiet signaling NaNs, preserve their
+// payloads and report invalid even when precision exceptions are suppressed.
+macro_rules! packed_round {
+    ($ps:ty, $pd:ty, $n:literal, $ceil:ident, $floor:ident, $ceild:ident, $floord:ident) => {{
+        // SAFETY: Each caller enables the named instructions. The arrays fill
+        // one 128-bit or 256-bit vector, including every result lane.
+        unsafe {
+            let x: $ps = transmute(black_box([[0x7f80_0001u32, 0xff80_2345, 0xbf00_0000, 1]; $n]));
+            let y: $pd = transmute(black_box([[0x7ff0_0000_0000_0042u64, 0xbfe0_0000_0000_0000]; $n]));
+            for ((value, flags), half, tiny) in [
+                (exception_flags(|| $ceil(x)), 0x8000_0000, 0x3f80_0000),
+                (exception_flags(|| $floor(x)), 0xbf80_0000, 0),
+            ] {
+                let bits: [[u32; 4]; $n] = transmute(value);
+                assert_eq!(bits, [[0x7fc0_0001, 0xffc0_2345, half, tiny]; $n]);
+                assert_eq!(flags & 0x21, 1);
+            }
+            for ((value, flags), half) in [
+                (exception_flags(|| $ceild(y)), 0x8000_0000_0000_0000),
+                (exception_flags(|| $floord(y)), 0xbff0_0000_0000_0000),
+            ] {
+                let bits: [[u64; 2]; $n] = transmute(value);
+                assert_eq!(bits, [[0x7ff8_0000_0000_0042, half]; $n]);
+                assert_eq!(flags & 0x21, 1);
+            }
+        }
+    }};
+}
+
 #[target_feature(enable = "sse4.1")]
 fn sse41() {
+    packed_round!(__m128, __m128d, 1, _mm_ceil_ps, _mm_floor_ps, _mm_ceil_pd, _mm_floor_pd);
     // SAFETY: Each array is exactly 128 bits.
     unsafe {
         let a = black_box([65535u16, 32768, 9, 8, 7, 7, 12, 17]);
@@ -194,6 +224,7 @@ macro_rules! compare {
 
 #[target_feature(enable = "avx")]
 fn avx() {
+    packed_round!(__m256, __m256d, 2, _mm256_ceil_ps, _mm256_floor_ps, _mm256_ceil_pd, _mm256_floor_pd);
     let quiet = _mm256_set1_pd(black_box(f64::NAN));
     let one = _mm256_set1_pd(1.0);
     assert_eq!(
@@ -335,6 +366,23 @@ fn half_bits(value: f32, mode: i32) -> u16 {
 
 #[target_feature(enable = "f16c")]
 fn f16c() {
+    // The four-lane operation ignores the high half of the input. Both
+    // widths preserve NaN payloads, set the quiet bit and widen subnormals.
+    let halves: [u16; 8] = black_box([
+        0x7c01, 0xfdff, 0x8000, 0x0001, 0x7c00, 0xfc00, 0xfe55, 0x3c00,
+    ]);
+    let expected: [u32; 8] = [
+        0x7fc0_2000, 0xffff_e000, 0x8000_0000, 0x3380_0000,
+        0x7f80_0000, 0xff80_0000, 0xffca_a000, 0x3f80_0000,
+    ];
+    // SAFETY: F16C is enabled and the arrays match the vector widths.
+    unsafe {
+        let input: __m128i = transmute(halves);
+        let four: [u32; 4] = transmute(_mm_cvtph_ps(input));
+        let eight: [u32; 8] = transmute(_mm256_cvtph_ps(input));
+        assert_eq!(four, expected[..4]);
+        assert_eq!(eight, expected);
+    }
     let narrow: [unsafe fn(__m128) -> __m128i; 5] = [
         _mm_cvtps_ph::<0>,
         _mm_cvtps_ph::<1>,

@@ -101,8 +101,8 @@ def patch(root):
     data = sections(unwind.read_text())
     data = replace(data, "total.next_multiple_of(code.min_alignment)",
                    "total.next_multiple_of(code.alignment)")
-    data = replace(data, "module.define_function_bytes(id, u64::from(code.min_alignment),",
-                   "module.define_function_bytes(id, u64::from(code.alignment),")
+    data = replace(data, "module.define_function_bytes(id, u64::from(code.min_alignment.max(self.alignment)),",
+                   "module.define_function_bytes(id, u64::from(code.alignment.max(self.alignment)),")
     base = src / "base.rs"
     spans = coverage(base.read_text())
     # Ohm exposes array length conversion through a trait on ty::Const.

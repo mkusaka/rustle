@@ -16,7 +16,8 @@ with tempfile.TemporaryDirectory() as tmp:
     Path(tmp, "custom.rs").write_text("""
 #![no_std]
 #![allow(improper_ctypes_definitions)]
-#![feature(patchable_function_entry)]
+#![feature(patchable_function_entry, rustc_attrs, fn_align)]
+#![allow(internal_features)]
 use core::arch::{asm, x86_64::__m256i};
 unsafe extern "C" { fn plus(x: u64) -> u64; }
 #[unsafe(no_mangle)]
@@ -24,9 +25,11 @@ unsafe extern "C" { fn plus(x: u64) -> u64; }
 pub unsafe extern "C" fn first(x: u64) -> u64 { unsafe { plus(x) } }
 #[unsafe(no_mangle)]
 #[unsafe(link_section = "scalar_code")]
+#[rustc_align(128)]
 pub extern "C" fn second(x: u64) -> u64 { x ^ 2 }
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".fast.simd")]
+#[rustc_align(256)]
 #[patchable_function_entry(prefix_nops = 3, entry_nops = 5, section = "wide_records")]
 #[target_feature(enable = "avx2")]
 pub unsafe extern "C" fn wide(mut x: __m256i) -> __m256i {
@@ -66,6 +69,8 @@ int main(void) {
                                    ("wide", ".fast.simd"), ("ordinary", ".text")):
                 if funcs[name][0] != expected:
                     raise SystemExit(f"Incorrect section for {name} from {obj}")
+            if funcs["second"][1] % 128 or funcs["wide"][1] % 256:
+                raise SystemExit(f"Misaligned scalar or vector public entry in {obj}")
             run("objcopy", "--dump-section", "wide_records=table", "--dump-section",
                 ".fast.simd=code", "probe")
             start = funcs["wide"][1] - 3
