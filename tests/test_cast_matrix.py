@@ -51,10 +51,41 @@ class CastMatrix(unittest.TestCase):
                             sample, chain = divmod(index, len(CHAINS))
                             self.fail(f"{CHAINS[chain]} sample {sample}: {expected} != {result}")
 
-    def run_build(self, root, opt, quick):
+    def test_negation_and_unchecked_arithmetic(self):
+        leaves, calls = [], []
+        for ty in TYPES:
+            if ty.startswith("i"):
+                leaves.append(f"#[inline(never)] fn neg_{ty}(x:{ty})->{ty} {{ -x }}")
+                calls.append(f"neg_{ty}(x as {ty}) as u64")
+            for op in ("add", "sub", "mul"):
+                leaves.append(f"#[inline(never)] fn {op}_{ty}(x:{ty},y:{ty})->{ty} {{"
+                              f" unsafe {{ x.unchecked_{op}(y) }} }}")
+                # Keep every input in the defined domain, including i8.
+                calls.append(f"{op}_{ty}((x % 8 + 4) as {ty}, (x % 4) as {ty}) as u64")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "main.rs").write_text("\n".join(leaves) + """
+fn main() {
+    for n in 0..64 {
+        let bit = 1u64 << n;
+        for x in std::hint::black_box([bit, !bit, bit-1]) {
+            for result in [""" + ",".join(calls) + """] { println!("{result}"); }
+        }
+    }
+}
+""")
+            for opt in (0, 3):
+                with self.subTest(opt=opt):
+                    baseline = self.run_build(root, opt, False, 0, "-Coverflow-checks=no")
+                    result = self.run_build(root, opt, True, 4 if not opt else len(leaves),
+                                            "-Coverflow-checks=no")
+                    self.assertEqual(len(result), 192 * len(leaves))
+                    self.assertEqual(result, baseline)
+
+    def run_build(self, root, opt, quick, minimum=len(CHAINS), *flags):
         cmd = ["rustc", NIGHTLY, "--edition=2024", "main.rs", "-Cpanic=abort",
                f"-Copt-level={opt}", "-Cembed-bitcode=no", "-Clinker=gcc",
-               "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "-o", "app"]
+               "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "-o", "app", *flags]
         env = {k: v for k, v in os.environ.items() if not k.startswith("RUSTLE_")}
         if quick:
             env.update(RUSTLE_ENGINE="cranelift", RUSTLE_HOSTED="1", RUSTLE_TRACE="1",
@@ -75,5 +106,5 @@ class CastMatrix(unittest.TestCase):
             stats, = [json.loads(s[8:]) for s in result.stderr.splitlines() if s.startswith("rustle: {")]
             self.assertEqual(stats["backend"], "cranelift")
             self.assertFalse(stats["llvm"] or stats["llvm_items"])
-            self.assertGreaterEqual(stats["rattle_functions"], len(CHAINS))
+            self.assertGreaterEqual(stats["rattle_functions"], minimum)
         return subprocess.check_output([root / "app"], cwd=root, timeout=30).splitlines()

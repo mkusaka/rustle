@@ -95,6 +95,19 @@ impl<'tcx> Encoder<'tcx> {
                         };
                         self.code.extend([op, dst, src]);
                     }
+                    Rvalue::UnaryOp(UnOp::Neg, x) => {
+                        // Checked negation has a separate Assert terminator and
+                        // is excluded by the control-flow check below.
+                        let src = self.operand(x)?;
+                        let width = self.types[src as usize];
+                        if !(5..=8).contains(&width) {
+                            return None;
+                        }
+                        let zero = self.temp(width);
+                        self.code.extend([0, zero, 0, 0]);
+                        self.count += 1;
+                        self.code.extend([4, dst, zero, src]);
+                    }
                     Rvalue::Aggregate(_, ops)
                         if ops.len() == 1
                             && matches!(self.slots[pair.0.local.as_usize()], Slot::Fields(_)) =>
@@ -108,8 +121,10 @@ impl<'tcx> Encoder<'tcx> {
                     }
                     Rvalue::BinaryOp(op, args) => {
                         let opcode = match op {
-                            BinOp::Add => 3,
-                            BinOp::Sub => 4,
+                            // Unchecked MIR requires that the result fits.
+                            // Wrapping arithmetic agrees for all defined inputs.
+                            BinOp::Add | BinOp::AddUnchecked => 3,
+                            BinOp::Sub | BinOp::SubUnchecked => 4,
                             BinOp::BitAnd => 5,
                             BinOp::BitOr => 6,
                             BinOp::BitXor => 7,
@@ -119,7 +134,7 @@ impl<'tcx> Encoder<'tcx> {
                             BinOp::Le => 11,
                             BinOp::Gt => 12,
                             BinOp::Ge => 13,
-                            BinOp::Mul => 20,
+                            BinOp::Mul | BinOp::MulUnchecked => 20,
                             _ => return None,
                         };
                         let left = self.operand(&args.0)?;

@@ -38,7 +38,23 @@ fn rustle_direct_integer<'tcx>(
         (lanes, width)
     };
     let (lanes, width) = validate(ty);
-    validate(ret.layout().ty);
+    let with_overflow = opcode.ends_with(".with.overflow");
+    if with_overflow {
+        // Scalar intrinsics return { iN, i1 }. Rust's (integer, bool)
+        // tuple represents the flag as an i8 in memory. A vector of i1
+        // flags requires a different ABI and is intentionally excluded.
+        let ty::Tuple(fields) = ret.layout().ty.kind() else { invalid() };
+        if lanes.is_some()
+            || fields.len() != 2
+            || !fields[1].is_bool()
+            || !matches!(ret.layout().backend_repr, BackendRepr::ScalarPair { .. })
+        {
+            invalid();
+        }
+        validate(fields[0]);
+    } else {
+        validate(ret.layout().ty);
+    }
     let flag = matches!(opcode, "llvm.ctlz" | "llvm.cttz" | "llvm.abs");
     if flag || matches!(opcode, "llvm.ctpop" | "llvm.bitreverse" | "llvm.bswap") {
         if flag {
@@ -92,6 +108,25 @@ fn rustle_direct_integer<'tcx>(
     };
     let a = codegen_operand(fx, &input.node);
     let b = codegen_operand(fx, &other.node);
+    if with_overflow {
+        let (op, elem) = match opcode {
+            "llvm.sadd.with.overflow" => (BinOp::Add, signed_ty),
+            "llvm.uadd.with.overflow" => (BinOp::Add, unsigned_ty),
+            "llvm.ssub.with.overflow" => (BinOp::Sub, signed_ty),
+            "llvm.usub.with.overflow" => (BinOp::Sub, unsigned_ty),
+            "llvm.smul.with.overflow" => (BinOp::Mul, signed_ty),
+            "llvm.umul.with.overflow" => (BinOp::Mul, unsigned_ty),
+            _ => invalid(),
+        };
+        let layout = fx.layout_of(elem);
+        let x = CValue::by_val(a.load_scalar(fx), layout);
+        let y = CValue::by_val(b.load_scalar(fx), layout);
+        let pair = crate::num::codegen_checked_int_binop(fx, op, x, y);
+        let (value, overflow) = pair.load_scalar_pair(fx);
+        ret.write_cvalue(fx, CValue::by_val_pair(value, overflow, ret.layout()));
+        return;
+    }
+
     let shifts = shift.map(|s| codegen_operand(fx, &s.node));
     for index in 0..lanes.unwrap_or(1) {
         let (x, y, dst) = if lanes.is_some() {

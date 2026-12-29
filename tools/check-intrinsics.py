@@ -1141,11 +1141,33 @@ def simd(root):
 
     anchor = '        "llvm.x86.avx.ptestz.256" => {'
     replace(anchor, """
-        "llvm.x86.sse41.ptestnzc" | "llvm.x86.avx.ptestnzc.256"
+        "llvm.x86.sse41.ptestz" | "llvm.x86.sse41.ptestc" | "llvm.x86.sse41.ptestnzc"
+        | "llvm.x86.avx.ptestc.256" | "llvm.x86.avx.ptestnzc.256"
+        | "llvm.x86.avx.vtestz.ps" | "llvm.x86.avx.vtestz.pd"
+        | "llvm.x86.avx.vtestc.ps" | "llvm.x86.avx.vtestc.pd"
         | "llvm.x86.avx.vtestz.ps.256" | "llvm.x86.avx.vtestz.pd.256"
         | "llvm.x86.avx.vtestc.ps.256" | "llvm.x86.avx.vtestc.pd.256"
         | "llvm.x86.avx.vtestnzc.ps" | "llvm.x86.avx.vtestnzc.pd"
         | "llvm.x86.avx.vtestnzc.ps.256" | "llvm.x86.avx.vtestnzc.pd.256" => {
+            let valid = |op: &Spanned<mir::Operand<'tcx>>| {
+                let ty = fx.monomorphize(op.node.ty(fx.mir, fx.tcx));
+                if !ty.is_simd() { return false; }
+                let (lanes, element) = ty.simd_size_and_type(fx.tcx);
+                let pairs = if intrinsic.ends_with(".256") { 4 } else { 2 };
+                if intrinsic.contains(".ps") {
+                    lanes == 2 * pairs && element == fx.tcx.types.f32
+                } else if intrinsic.contains(".pd") {
+                    lanes == pairs && element == fx.tcx.types.f64
+                } else {
+                    lanes == pairs && (element == fx.tcx.types.i64 || element == fx.tcx.types.u64)
+                }
+            };
+            let result = ret.layout().ty;
+            if args.len() != 2 || !args.iter().all(valid)
+                || (result != fx.tcx.types.i32 && result != fx.tcx.types.u32)
+            {
+                fx.tcx.dcx().span_fatal(span, format!("invalid signature for {intrinsic}"));
+            }
             intrinsic_args!(fx, args => (a, b); intrinsic);
             let (lanes, _) = a.layout().ty.simd_size_and_type(fx.tcx);
             let (ty, bits) = if intrinsic.contains(".ps") {
@@ -1168,9 +1190,9 @@ def simd(root):
                 ones = fx.bcx.ins().bor(ones, yes);
                 zeros = fx.bcx.ins().bor(zeros, no);
             }
-            let result = if intrinsic.contains("testz.") {
+            let result = if intrinsic.contains(".ptestz") || intrinsic.contains(".vtestz") {
                 fx.bcx.ins().icmp_imm_u(IntCC::Equal, ones, 0)
-            } else if intrinsic.contains("testc.") {
+            } else if intrinsic.contains(".ptestc") || intrinsic.contains(".vtestc") {
                 fx.bcx.ins().icmp_imm_u(IntCC::Equal, zeros, 0)
             } else {
                 let some_set = fx.bcx.ins().icmp_imm_u(IntCC::NotEqual, ones, 0);
@@ -1379,7 +1401,7 @@ def patch(root):
         raise SystemExit("Unexpected saturating float conversion dispatch")
     new_ops = ("cttz", "abs", "bitreverse", "bswap", "smin", "smax", "umin", "umax",
                "sadd.sat", "ssub.sat", "uadd.sat", "usub.sat", "fshl", "fshr")
-    if (source.count(start) != 1
+    if (source.count(start) != 1 or ".with.overflow." in source
             or source.count("llvm.ctpop.v") != 1 or any(f"llvm.{op}." in source for op in new_ops)):
         raise SystemExit("Unexpected integer dispatch, check compiler revision")
     # Neither pinned vector arm supports f16 or f128 on x86. Replace
@@ -1412,7 +1434,10 @@ def patch(root):
         _ if matches!(intrinsic.rsplit_once('.'), Some((
             "llvm.ctlz" | "llvm.cttz" | "llvm.ctpop" | "llvm.abs" | "llvm.bswap" | "llvm.bitreverse"
             | "llvm.smin" | "llvm.smax" | "llvm.umin" | "llvm.umax" | "llvm.fshl" | "llvm.fshr"
-            | "llvm.sadd.sat" | "llvm.uadd.sat" | "llvm.ssub.sat" | "llvm.usub.sat", _
+            | "llvm.sadd.sat" | "llvm.uadd.sat" | "llvm.ssub.sat" | "llvm.usub.sat"
+            | "llvm.sadd.with.overflow" | "llvm.uadd.with.overflow"
+            | "llvm.ssub.with.overflow" | "llvm.usub.with.overflow"
+            | "llvm.smul.with.overflow" | "llvm.umul.with.overflow", _
         ))) => {
             rustle_direct_integer(fx, intrinsic, args, ret, span);
         }
@@ -1469,6 +1494,10 @@ fn main() {{ unsafe {{ std::hint::black_box(count({arguments})); }} }}
             reject(name, source, f"error: invalid signature for {name}")
 
         for name, signature, arguments in (
+            ("llvm.sadd.with.overflow.i32", "(x: i32, y: i32) -> i32", "1, 2"),
+            ("llvm.umul.with.overflow.i32", "(x: u32, y: u32) -> (u32, u8)", "1, 2"),
+            ("llvm.smul.with.overflow.i32", "(x: i32, y: i32) -> (i64, bool)", "1, 2"),
+            ("llvm.usub.with.overflow.i32", "(x: u32, y: u16) -> (u32, bool)", "1, 2"),
             ("llvm.fptosi.sat.i32.f64", "(x: f32) -> i32", "1."),
             ("llvm.fptoui.sat.i16.f32", "(x: f32) -> u32", "1."),
             ("llvm.fptosi.sat.i32.f32", "(x: i32) -> i32", "1"),
@@ -1510,6 +1539,9 @@ fn main() {{ unsafe {{ std::hint::black_box(op({arguments})); }} }}
             ("sse.movmsk.ps", "(x: f32) -> i32", "0.0"),
             ("sse.movmsk.ps", "(x: F) -> u8", "f"),
             ("sse2.movmsk.pd", "(x: F) -> i32", "f"),
+            ("sse41.ptestz", "(x: W, y: W) -> i32", "w, W([0; 4])"),
+            ("avx.vtestc.pd", "(x: F, y: F) -> i32", "f, F([0.0; 4])"),
+            ("avx.ptestc.256", "(x: W) -> i32", "w"),
             ("sse2.pmovmskb.128", "(x: W) -> i32", "w"),
             ("sse3.hadd.pd", "(x: F, y: W) -> F", "f, w"),
             ("sse3.hsub.ps", "(x: F, y: W) -> F", "f, w"),
@@ -1621,10 +1653,11 @@ fn main() {{
 '''
         reject(name, source, "error: XABORT requires a constant control")
 
-        for test in ("x86-direct", "direct-floats", "direct-casts", "simd", "vnni", "x86-bits", "neconvert",
+        direct = ("x86-direct", "direct-floats", "direct-casts", "direct-overflow")
+        for test in (*direct, "simd", "vnni", "x86-bits", "neconvert",
                      "x86-hardware", "simd-generic", "simd-extended"):
             binary = Path(folder) / test
-            for level in ((0, 3) if test in ("x86-direct", "direct-floats", "direct-casts") else (0,)):
+            for level in ((0, 3) if test in direct else (0,)):
                 subprocess.run(
                     [*cmd, "--edition=2024", f"-Copt-level={level}", "-Clinker=gcc",
                      "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",

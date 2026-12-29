@@ -34,7 +34,25 @@ struct Wide([u64; 2]);
 #[derive(Clone, Copy)]
 struct Pair128([u128; 2]);
 
+#[repr(simd)]
+#[derive(Clone, Copy)]
+struct FourWide([u64; 4]);
+
 unsafe extern "llvm-intrinsic" {
+    #[link_name = "llvm.x86.sse41.ptestz"]
+    fn ptestz(a: Wide, b: Wide) -> i32;
+    #[link_name = "llvm.x86.sse41.ptestc"]
+    fn ptestc(a: Wide, b: Wide) -> i32;
+    #[link_name = "llvm.x86.avx.ptestc.256"]
+    fn ptestc256(a: FourWide, b: FourWide) -> i32;
+    #[link_name = "llvm.x86.avx.vtestz.ps"]
+    fn vtestz_ps(a: Floats, b: Floats) -> i32;
+    #[link_name = "llvm.x86.avx.vtestc.ps"]
+    fn vtestc_ps(a: Floats, b: Floats) -> i32;
+    #[link_name = "llvm.x86.avx.vtestz.pd"]
+    fn vtestz_pd(a: Doubles, b: Doubles) -> i32;
+    #[link_name = "llvm.x86.avx.vtestc.pd"]
+    fn vtestc_pd(a: Doubles, b: Doubles) -> i32;
     #[link_name = "llvm.fshl.i8"]
     fn fshl_i8(a: u8, b: u8, shift: u8) -> u8;
     #[link_name = "llvm.fshl.i128"]
@@ -155,6 +173,44 @@ unsafe extern "llvm-intrinsic" {
     fn logical(x: Words, count: i32) -> Words;
     #[link_name = "llvm.x86.sse2.psrai.d"]
     fn arithmetic(x: Words, count: i32) -> Words;
+}
+
+#[target_feature(enable = "sse4.1")]
+fn integer_tests() {
+    let a = Wide(black_box([0, 3]));
+    let b = Wide(black_box([0, 1]));
+    let c = Wide(black_box([1, 4]));
+    // SAFETY: SSE4.1 is enabled. PTEST examines every bit in both lanes.
+    unsafe {
+        assert_eq!(ptestz(a, b), 0);
+        assert_eq!(ptestz(a, c), 1);
+        assert_eq!(ptestc(a, b), 1);
+        assert_eq!(ptestc(b, a), 0);
+        assert_eq!(ptestc(a, c), 0);
+    }
+}
+
+#[target_feature(enable = "avx")]
+fn vector_tests() {
+    let a = FourWide(black_box([1, 2, 3, 4]));
+    let b = FourWide(black_box([1, 2, 3, 0]));
+    // SAFETY: AVX is enabled. VTESTPS/PD examine only the lane signs.
+    unsafe {
+        assert_eq!(ptestc256(a, b), 1);
+        assert_eq!(ptestc256(b, a), 0);
+        let x = Floats(black_box([1.0, -0.0, 2.0, 0.0]));
+        let y = Floats(black_box([1.0, 0.0, 2.0, -1.0]));
+        assert_eq!(vtestz_ps(x, y), 1);
+        assert_eq!(vtestz_ps(x, x), 0);
+        assert_eq!(vtestc_ps(x, y), 0);
+        assert_eq!(vtestc_ps(x, x), 1);
+        let p = Doubles(black_box([-0.0, 1.0]));
+        let q = Doubles(black_box([1.0, 1.0]));
+        assert_eq!(vtestz_pd(p, q), 1);
+        assert_eq!(vtestz_pd(p, p), 0);
+        assert_eq!(vtestc_pd(p, q), 1);
+        assert_eq!(vtestc_pd(q, p), 0);
+    }
 }
 
 #[target_feature(enable = "sse3")]
@@ -466,6 +522,12 @@ fn main() {
         let direct: [u32; 4] = transmute(shift(Words(x), 7));
         let public: [u32; 4] = transmute(_mm_slli_epi32::<7>(transmute::<[u32; 4], __m128i>(x)));
         assert_eq!(direct, public);
+        if is_x86_feature_detected!("sse4.1") {
+            integer_tests();
+        }
+        if is_x86_feature_detected!("avx") {
+            vector_tests();
+        }
         if is_x86_feature_detected!("sse3") {
             horizontal();
         }
