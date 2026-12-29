@@ -265,6 +265,73 @@ union/union-pat-refutability.rs
 union/union-trait-impl.rs
 union/union-transmute.rs
 union/union_destructure.rs
+abi/c-stack-returning-int64.rs
+abi/numbers-arithmetic/return-float.rs
+abi/relocation_model_pic.rs
+abi/rust-tail-cc.rs:x64
+associated-types/assoc-type-in-extern-fn-signature.rs
+c-variadic/copy.rs
+c-variadic/inherent-method.rs
+c-variadic/roundtrip.rs
+c-variadic/trait-method.rs
+c-variadic/valid.rs
+cfg/cfg-target-abi.rs
+enum/enum-clike-ffi-as-int.rs
+extern/empty-struct-extern-fn-16441.rs
+extern/extern-compare-with-return-type.rs
+extern/extern-types-manual-sync-send.rs
+extern/extern-types-pointer-cast.rs
+extern/extern-types-thin-pointer.rs
+extern/extern-types-trait-impl.rs
+extern/extern-wrong-value-type.rs
+extern/issue-10025.rs
+ffi/ffi-struct-size-alignment.rs
+foreign/foreign-fn-with-more-than-8-byte-arg-size.rs
+generics/generic-extern-mangle.rs
+layout/aggregate-lang/struct-align.rs
+layout/aggregate-lang/struct-offsets.rs
+layout/aggregate-lang/struct-size.rs
+layout/aggregate-lang/union-align.rs
+layout/aggregate-lang/union-offsets.rs
+layout/aggregate-lang/union-size.rs
+layout/issue-112048-unsizing-field-order.rs
+layout/issue-60431-unsized-tail-behind-projection.rs
+layout/null-pointer-optimization.rs
+layout/opt-repr-i32-min.rs
+mir/mir_cast_fn_ret.rs
+mir/mir_codegen_calls.rs
+packed/dyn-trait.rs
+packed/issue-118537-field-offset-ice.rs
+packed/issue-118537-field-offset.rs
+packed/issue-46152.rs
+packed/misaligned-reference-drop-field-99838.rs
+packed/packed-c-style-struct.rs
+packed/packed-struct-address-of-element.rs
+packed/packed-struct-generic-layout.rs
+packed/packed-struct-generic-size.rs
+packed/packed-struct-layout.rs
+packed/packed-struct-match.rs
+packed/packed-struct-optimized-enum.rs
+packed/packed-struct-size.rs
+packed/packed-struct-vec.rs
+packed/packed-tuple-struct-layout.rs
+packed/packed-tuple-struct-size.rs
+repr/align-with-extern-c-fn.rs
+repr/packed-struct-with-enum-53728.rs
+rfcs/rfc-2396-target_feature-11/return-fn-ptr.rs
+simd/intrinsic/inlining-issue67557-ice.rs
+simd/issue-17170.rs
+simd/issue-32947.rs
+simd/libm_std_can_float.rs
+simd/shuffle.rs:noopt
+simd/shuffle.rs:opt
+simd/size-align.rs
+simd/type-generic-monomorphisation-extern-nonnull-ptr.rs
+simd/type-generic-monomorphisation-power-of-two.rs
+target-feature/target-feature-detection.rs
+traits/object/extern-c-trait-object-methods.rs
+unboxed-closures/unboxed-closures-abi.rs
+uninhabited/uninhabited-transparent-return-abi.rs
 """.split()
 
 # Extra cases require one of two shared upstream files, or a revision.
@@ -394,14 +461,21 @@ def options(source, revision):
             year = match[1]
         elif line.startswith("revisions: ") and revision in line.split()[1:]:
             flags.append("--cfg=" + revision)
-        elif revision and (target := re.fullmatch(r"\[(\w+)\] only-\1", line)):
-            if revision == target[1] and revision != "x86_64":
+        elif revision and (target := re.fullmatch(r"\[(\w+)\] only-(\w+)", line)):
+            # rust-tail-cc uses x32/x64 labels, unlike the asm tests.
+            arch = {"x32": "x86", "x64": "x86_64"}.get(target[1], target[1])
+            if target[2] != arch or (revision == target[1] and arch != "x86_64"):
                 raise RuntimeError("Wrong assembly test target")
+        elif revision and line in {"[opt] compile-flags: -O", "[noopt] compile-flags: -Copt-level=0"}:
+            if line.startswith(f"[{revision}]"):
+                flags.append(line.split()[-1])
         elif line in {"compile-flags: --cfg minisimd_const", "compile-flags: --cfg minisimd_const -O",
-                      "compile-flags: -Zmir-opt-level=4"}:
+                      "compile-flags: -Zmir-opt-level=4", "compile-flags: -Copt-level=0",
+                      "compile-flags: -C relocation-model=pic"}:
             flags.extend(line.split()[1:])
         elif line not in {
             "run-pass", "only-x86_64", "only-linux", "only-x86_64-unknown-linux-gnu",
+            "needs-relocation-model-pic", "ignore-sgx no libc",
             "needs-asm-support", "needs-threads", "needs-subprocess", "needs-unwind",
             "ignore-backends: gcc", "ignore-android", "ignore-arm", "ignore-aarch64",
             "ignore-32bit", "ignore-windows", "ignore-msvc", "ignore-emscripten",

@@ -108,7 +108,7 @@ jobs:
           rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src
           python3 tools/generate-cpu-presets.py --check
       - name: Keep the pinned compiler archive for upstream language tests
-        if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/ci/language-')
+        if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/ci/language-') || startsWith(github.ref, 'refs/heads/ci/ohm-host-full-language-')
         run: |
           archive="$RUNNER_TEMP/rustc-nightly-src.tar.xz"
           curl -fsSL --connect-timeout 20 --speed-limit 1024 --speed-time 45 --max-time 1200 --retry 3 --retry-max-time 1800 \
@@ -224,7 +224,7 @@ jobs:
   ohm-source:
     if: startsWith(github.ref, 'refs/heads/ci/ohm-host-') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ startsWith(github.ref, 'refs/heads/ci/ohm-host-full-seed-') && 240 || 120 }}
+    timeout-minutes: ${{ (startsWith(github.ref, 'refs/heads/ci/ohm-host-full-seed-') || startsWith(github.ref, 'refs/heads/ci/ohm-host-full-language-')) && 240 || 120 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
