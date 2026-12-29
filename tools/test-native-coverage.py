@@ -6,6 +6,8 @@ import subprocess
 import sys
 import tempfile
 
+from native_flags import counter_flags
+
 tools = Path(__file__).resolve().parent
 compiler, backend = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
 report = runpy.run_path(str(tools / "coverage.py"))
@@ -42,7 +44,7 @@ with tempfile.TemporaryDirectory() as tmp:
         scope = ["--remap-path-scope=coverage"] if opt else []
         run(compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Cinstrument-coverage",
             "-Zno-profiler-runtime", "-Clinker=gcc", "-Clinker-features=-lld",
-            "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=collector.o", "-Ccodegen-units=2",
+            "-Clink-arg=-fuse-ld=bfd", *counter_flags("collector.o"), "-Ccodegen-units=2",
             f"-Copt-level={opt}", "--remap-path-prefix=" + tmp + "=/project", *scope, "probe.rs")
         for i in (1, 2):
             run("./probe")
@@ -98,7 +100,7 @@ with tempfile.TemporaryDirectory() as tmp:
     run(compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Cinstrument-coverage",
         "-Zno-profiler-runtime", "-Zcoverage-options=branch,discard-all-spans-in-codegen",
         "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
-        "-Clink-arg=collector.o", "discard.rs")
+        *counter_flags("collector.o"), "discard.rs")
     run("./discard")
     if any(root.glob("regions.*")):
         raise SystemExit("Discarded coverage spans produced native records")
@@ -120,7 +122,7 @@ fn main() {
     (root / "inline.rs").write_text(inline)
     run(compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Cinstrument-coverage",
         "-Zno-profiler-runtime", "-Clinker=gcc", "-Clinker-features=-lld",
-        "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=collector.o", "-Copt-level=3",
+        "-Clink-arg=-fuse-ld=bfd", *counter_flags("collector.o"), "-Copt-level=3",
         "-Zinline-mir=yes", "--remap-path-prefix=" + tmp + "=/project", "inline.rs")
     run("./inline")
     if not {
@@ -158,7 +160,7 @@ fn main() {
                 path.unlink()
             run(compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Cinstrument-coverage",
                 f"-Zcoverage-options={level}", "-Zno-profiler-runtime", "-Clinker=gcc",
-                "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=collector.o",
+                "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", *counter_flags("collector.o"),
                 f"-Copt-level={opt}", "--remap-path-prefix=" + tmp + "=/project", "branch.rs")
             for i in (1, 2):
                 run("./branch")
@@ -191,7 +193,7 @@ fn main() {
         path.unlink()
     run(compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Cinstrument-coverage",
         "-Zno-profiler-runtime", "-Clinker=gcc", "-Clinker-features=-lld",
-        "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=collector.o", "calls.rs")
+        "-Clink-arg=-fuse-ld=bfd", *counter_flags("collector.o"), "calls.rs")
     run("./calls")
     if not {"FNDA:3,calls::repeat", "FNF:2", "FNH:2"} <= set(report["lcov"](root)):
         raise SystemExit("Incorrect generic function entry counts")
@@ -215,7 +217,7 @@ fn main() {
             path.unlink()
         run(compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Cinstrument-coverage",
             f"-Zcoverage-options={level}", "-Zno-profiler-runtime", "-Clinker=gcc",
-            "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=collector.o",
+            "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", *counter_flags("collector.o"),
             "--remap-path-prefix=" + tmp + "=/project", "lazy.rs")
         run("./lazy")
         spans = report["span_report"](root)["files"]
@@ -265,7 +267,7 @@ fn main() { std::hint::black_box(choose(excluded::active())); }
         for member in members:
             run(compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Cinstrument-coverage",
                 "-Zcoverage-options=branch", "-Zno-profiler-runtime", "-Clinker=gcc",
-                "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=../collector.o",
+                "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", *counter_flags("../collector.o"),
                 "--crate-name", member, *remap, "src/main.rs", cwd=root / member)
             run(root / member / member)
         previous = Path.cwd()
@@ -301,7 +303,7 @@ fn main() { std::hint::black_box(choose(excluded::active())); }
         subprocess.run([
             compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Cinstrument-coverage",
             "-Zcoverage-options=branch", "-Zno-profiler-runtime", "-Clinker=gcc",
-            "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=collector.o",
+            "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", *counter_flags("collector.o"),
             "--remap-path-prefix=" + tmp + "=/project", "--remap-path-scope=coverage",
             "--crate-name", "snippet", "-o", "snippet", "-",
         ], input=("\n" * padding + snippet).encode(), cwd=root, env=doc_env, check=True, timeout=120)
@@ -330,7 +332,7 @@ fn main() {
     for flags in ([], ["--cfg", "unit"]):
         run(compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Cinstrument-coverage",
             "-Zno-profiler-runtime", "-Clinker=gcc", "-Clinker-features=-lld",
-            "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=collector.o", *flags, "variants.rs")
+            "-Clink-arg=-fuse-ld=bfd", *counter_flags("collector.o"), *flags, "variants.rs")
         run("./variants")
     lines = set(report["lcov"](root))
     if not {"FNDA:1,variants::pick@2:0", "FNDA:0,variants::pick@4:0",

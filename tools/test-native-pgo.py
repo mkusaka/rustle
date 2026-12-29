@@ -1,5 +1,6 @@
 """Verify that reversing training data changes branch layout."""
 import re
+from native_flags import counter_flags
 from pgo import merge
 import os
 from pathlib import Path
@@ -31,7 +32,7 @@ fn main() {
     collector = root / "collector.o"
     subprocess.run(["gcc", "-DRUSTLE_PGO", "-fPIC", "-c",
                     Path(__file__).with_name("native-coverage.c"), "-o", collector], check=True)
-    subprocess.run([*cmd, "-Cprofile-generate", f"-Clink-arg={collector}"], env=env, check=True)
+    subprocess.run([*cmd, "-Cprofile-generate", *counter_flags(collector)], env=env, check=True)
     training = root / "train"
     exe.rename(training)
 
@@ -51,8 +52,7 @@ fn main() {
     coverage = root / "coverage.o"
     subprocess.run(["gcc", "-fPIC", "-c", Path(__file__).with_name("native-coverage.c"),
                     "-o", coverage], check=True)
-    subprocess.run([*cmd, "-Cinstrument-coverage", f"-Clink-arg={collector}",
-                    f"-Clink-arg={coverage}"], env=env, check=True)
+    subprocess.run([*cmd, "-Cinstrument-coverage", *counter_flags(collector, coverage)], env=env, check=True)
     env.pop("RUSTLE_COVERAGE_DIR", None)
     subprocess.run([exe], cwd=root, env=env, check=True)
     reports = root / "reports"
@@ -64,24 +64,29 @@ fn main() {
     # The parent, child and grandchild each contribute only their
     # own hits. Check every payload word as well as both counter positions.
     fork_probe = root / "fork-probe"
-    subprocess.run(["gcc", "-Wall", "-Wextra", "-Werror", "-pthread", "-O2",
-                    Path(__file__).with_name("test-counter-fork.c"), collector, coverage,
-                    "-o", fork_probe], check=True)
-    cov_dir, pgo_dir = root / "fork-cov", root / "fork-pgo"
-    cov_dir.mkdir()
-    pgo_dir.mkdir()
-    fork_env = dict(env, RUSTLE_COVERAGE_DIR=str(cov_dir), RUSTLE_PGO_DIR=str(pgo_dir))
-    subprocess.run([fork_probe], env=fork_env, check=True, timeout=30)
-    for directory, fmt, expected in (
-        (cov_dir, "<7Q", [(n, 24, 11, 2 * n, 32, 12, 13) for n in (5, 7, 9)]),
-        (pgo_dir, "<6Q", [(n, 21, 22, 2 * n, 23, 24) for n in (5, 7, 9)]),
-    ):
-        actual = sorted(struct.unpack(fmt, f.read_bytes()) for f in directory.glob("regions.*"))
-        if actual != expected:
-            raise SystemExit("Forked collector duplicated counts or modified metadata")
-    subprocess.run([fork_probe, "threaded"], env=fork_env, check=True, timeout=30)
-    if any(len(list(d.glob("regions.*"))) != 4 for d in (cov_dir, pgo_dir)):
-        raise SystemExit("Expected only the parent report after a threaded fork")
+    # Match rustc's -nodefaultlibs order, with the collectors after libc.
+    # Check both the dynamic libc linker script and the static archive.
+    for mode in ("-pie", "-static-pie"):
+        subprocess.run(["gcc", "-Wall", "-Wextra", "-Werror", "-pthread", "-O2",
+                        "-fuse-ld=bfd", "-nodefaultlibs", mode,
+                        Path(__file__).with_name("test-counter-fork.c"),
+                        "-Wl,--start-group", "-lgcc", "-lgcc_eh", "-lc", "-Wl,--end-group",
+                        collector, coverage, "-lc", "-o", fork_probe], check=True)
+        cov_dir, pgo_dir = root / ("fork-cov" + mode), root / ("fork-pgo" + mode)
+        cov_dir.mkdir()
+        pgo_dir.mkdir()
+        fork_env = dict(env, RUSTLE_COVERAGE_DIR=str(cov_dir), RUSTLE_PGO_DIR=str(pgo_dir))
+        subprocess.run([fork_probe], env=fork_env, check=True, timeout=30)
+        for directory, fmt, expected in (
+            (cov_dir, "<7Q", [(n, 24, 11, 2 * n, 32, 12, 13) for n in (5, 7, 9)]),
+            (pgo_dir, "<6Q", [(n, 21, 22, 2 * n, 23, 24) for n in (5, 7, 9)]),
+        ):
+            actual = sorted(struct.unpack(fmt, f.read_bytes()) for f in directory.glob("regions.*"))
+            if actual != expected:
+                raise SystemExit("Forked collector duplicated counts or modified metadata")
+        subprocess.run([fork_probe, "threaded"], env=fork_env, check=True, timeout=30)
+        if any(len(list(d.glob("regions.*"))) != 4 for d in (cov_dir, pgo_dir)):
+            raise SystemExit("Expected only the parent report after a threaded fork")
 
     # Exercise error paths independently of Rust codegen. Never publish a
     # header-only record that coverage.py would reject on receipt.
@@ -90,15 +95,16 @@ fn main() {
         probe = b"""
 #include <stdint.h>
 uint64_t bad[] __attribute__((section("rustle_cov"), aligned(8))) = {1, 16};
-int __wrap___register_atfork(void (*a)(void), void (*b)(void), void (*c)(void), void *dso) {
+int __wrap_pthread_atfork(void (*a)(void), void (*b)(void), void (*c)(void)) {
     return 1;
 }
 int main(void) { return 0; }
 """
-        extra = ["-Wl,--wrap=__register_atfork"] if wrap else []
+        extra = ["-Wl,--wrap=pthread_atfork"] if wrap else []
         subprocess.run(["gcc", "-pthread", *extra, coverage, "-x", "c", "-", "-o", fork_probe],
                        input=probe, check=True)
-        failed = subprocess.run([fork_probe], env=fork_env, capture_output=True, timeout=30)
+        failed = subprocess.run([fork_probe], env=dict(env, RUSTLE_COVERAGE_DIR=str(root)),
+                                capture_output=True, timeout=30)
         if failed.returncode != 125 or expected not in failed.stderr:
             raise SystemExit("Unexpected collector error handling")
 
@@ -155,7 +161,7 @@ int main(void) { return 0; }
 
     # Multiple CGUs request one path relative to the workload's working
     # directory. Native records must still be consumable by the normal merger.
-    generate = [*cmd, "-Ccodegen-units=2", f"-Clink-arg={collector}"]
+    generate = [*cmd, "-Ccodegen-units=2", *counter_flags(collector)]
     subprocess.run([*generate, "-Cprofile-generate=training files/counts"], env=env, check=True)
     outputs = root / "training files" / "counts"
     subprocess.run([exe], cwd=root, env=env, check=True)

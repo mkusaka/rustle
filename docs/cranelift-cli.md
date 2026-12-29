@@ -707,7 +707,10 @@ rustdoc so that both the library and the doctest executable participate.
 For direct rustc builds, link the collector compiled from
 `tools/native-coverage.c` with `-DRUSTLE_PGO -fPIC` and pass
 `-Zno-profiler-runtime -Cprofile-generate=DIR` with incremental compilation
-off. Pass the collector object to rustc with `-Clink-arg=collector.o`.
+off. Pass `-Clink-arg=collector.o -Clink-arg=-lc` in that order. This lets
+GNU ld resolve `pthread_atfork` after reading the collector, including
+when linking a static PIE. The coverage and training runners add both
+arguments automatically.
 The training binary embeds `DIR`. Prefer a relative path to avoid
 recording a local absolute path. At normal exit the collector resolves
 relative paths from the process's current directory, creates missing

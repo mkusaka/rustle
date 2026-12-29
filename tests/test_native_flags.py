@@ -3,7 +3,8 @@ from pathlib import Path
 import runpy
 import unittest
 
-instrument = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/native_flags.py"))["instrument"]
+helpers = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/native_flags.py"))
+instrument = helpers["instrument"]
 
 
 class NativeFlags(unittest.TestCase):
@@ -16,6 +17,16 @@ class NativeFlags(unittest.TestCase):
                          ["--cfg", "crate_only", *flags])
         self.assertEqual(env["CARGO_ENCODED_RUSTDOCFLAGS"].split("\x1f"),
                          ["--cfg", "docs_only", *flags])
+
+    def test_counter_link_order(self):
+        rust = ["-Clinker=gcc", "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=-Wl,--as-needed"]
+        docs = ["-Clink-arg=-Wl,--gc-sections"]
+        env = {"CARGO_ENCODED_RUSTFLAGS": "\x1f".join(rust),
+               "CARGO_ENCODED_RUSTDOCFLAGS": "\x1f".join(docs)}
+        instrument(env, helpers["counter_flags"](Path("with spaces/collector.o"), "coverage.o"))
+        tail = ["-Clink-arg=with spaces/collector.o", "-Clink-arg=coverage.o", "-Clink-arg=-lc"]
+        self.assertEqual(env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f"), [*rust, *tail])
+        self.assertEqual(env["CARGO_ENCODED_RUSTDOCFLAGS"].split("\x1f"), [*docs, *tail])
 
     def test_encoded_flags_take_precedence(self):
         env = {"CARGO_ENCODED_RUSTDOCFLAGS": "--cfg=docs",

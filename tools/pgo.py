@@ -23,7 +23,7 @@ def merge(folder, output):
 
 
 def main():
-    from native_flags import instrument
+    from native_flags import counter_flags, instrument
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("generate", "use"))
@@ -45,7 +45,7 @@ def main():
             subprocess.run(["gcc", "-DRUSTLE_PGO", "-fPIC", "-c",
                             Path(__file__).with_name("native-coverage.c"), "-o", collector],
                            check=True)
-            flags.extend(["-Cprofile-generate", f"-Clink-arg={collector}"])
+            flags.extend(["-Cprofile-generate", *counter_flags(collector)])
             env["RUSTLE_PGO_DIR"] = str(folder)
         else:
             # Invalidate Cargo's cached objects even on retraining in place.
