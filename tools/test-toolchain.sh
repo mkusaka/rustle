@@ -69,20 +69,51 @@ if PATH="$repo/bin:$PATH" RUSTC_WRAPPER=unexpected cargo rustle check --offline 
     exit 1
 fi
 grep -Fq 'conflicts with RUSTC_WRAPPER' conflict-log
+# Native dependencies must not inherit Clang through the default cc/c++
+# aliases. Explicit user choices, including flags, still take precedence.
+(
+    export CC='custom cc' CXX=custom-cxx AR=custom-ar RANLIB=custom-ranlib NM=custom-nm
+    source "$repo/tools/activate-portable.sh" "$host" "$product"
+    [[ $CC == 'custom cc' && $CXX == custom-cxx && $AR == custom-ar ]]
+    [[ $RANLIB == custom-ranlib && $NM == custom-nm ]]
+)
+unset CC CXX AR RANLIB NM
+echo 'int native_probe(void) { return 42; }' >probe.c
+cat >build.rs <<'RS'
+use std::{env, process::Command};
+fn main() {
+    let out = env::var_os("OUT_DIR").unwrap();
+    let mut cc = Command::new(env::var_os("CC").unwrap());
+    assert_eq!(cc.get_program(), "gcc");
+    assert_eq!(env::var("CXX").unwrap(), "g++");
+    assert!(cc.args(["-c", "probe.c", "-o"]).arg(std::path::Path::new(&out).join("probe.o"))
+        .status().unwrap().success());
+    for (key, name, args) in [
+        ("AR", "gcc-ar", &["cr", "libprobe.a", "probe.o"][..]),
+        ("RANLIB", "gcc-ranlib", &["libprobe.a"]),
+        ("NM", "gcc-nm", &["libprobe.a"]),
+    ] {
+        assert_eq!(env::var(key).unwrap(), name);
+        assert!(Command::new(name).current_dir(&out).args(args).status().unwrap().success());
+    }
+}
+RS
 PATH="$repo/bin:$PATH" LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/automatic/loader" \
     cargo rustle run --offline -- 'default route' >stdout 2>default-log
 grep -Fxq 'default route' stdout
 grep -Fq '"backend":"cranelift"' default-log
-echo '// check the explicit selector' >>src/main.rs
+echo '// check the explicit selector' >>build.rs
 proxy run --offline -- 'two words' >stdout 2>run-log
 grep -Fxq 'two words' stdout
+rm build.rs probe.c
 proxy test --offline >stdout 2>test-log
 grep -Fq '1 passed; 0 failed' stdout
 # Check native coverage and keep the loader audit active.
 LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" \
-    python3 "$repo/tools/coverage.py" -o "$tmp/test.info" -- cargo +rustle test --offline \
+    python3 "$repo/tools/coverage.py" --source-root . -o "$tmp/test.info" -- cargo +rustle test --offline \
     >stdout 2>coverage-log
 grep -Fq '1 passed; 0 failed' stdout
+test "$(grep '^SF:' "$tmp/test.info")" = 'SF:src/main.rs'
 grep -Eq '^DA:3,[1-9][0-9]*$' "$tmp/test.info"
 grep -Eq '^FNDA:1,toolchain_test::smoke(#[0-9]+)?$' "$tmp/test.info"
 for mode in generate use; do
@@ -146,6 +177,10 @@ LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" \
     python3 "$repo/tools/coverage.py" --level branch -o "$tmp/doc.info" -- \
     cargo +rustle test --doc --offline >stdout 2>doc-log
 grep -Fq '1 passed; 0 failed' stdout
+if grep -Eq '^SF:.*/rustdoctest[^/]*/doctest_(bundle|runner)_' "$tmp/doc.info"; then
+    echo 'Generated doctest harnesses leaked into the coverage report' >&2
+    exit 1
+fi
 grep -Fxq 'FNDA:500,toolchain_test::number' "$tmp/doc.info"
 grep -Fxq 'BRDA:6,0,0,500' "$tmp/doc.info"
 grep -Fxq 'BRDA:6,0,1,0' "$tmp/doc.info"

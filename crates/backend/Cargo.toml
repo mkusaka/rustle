@@ -13,7 +13,7 @@ doctest = false
 rustc_private = true
 
 [features]
-default = ["llvm"]
+default = []
 llvm = []
 
 [dependencies]

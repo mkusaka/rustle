@@ -6,10 +6,9 @@ import subprocess
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-BACKEND = Path(os.getenv("RUSTLE_BACKEND", ROOT / "crates/backend/target/debug/librustc_codegen_rustle.so"))
+from test_hosted import NIGHTLY, PLUGIN as BACKEND, requires_llvm
+
 ADAPTER = os.getenv("RUSTLE_MIR_ADAPTER")
-NIGHTLY = "+nightly-2026-11-13"
 
 
 def fixture():
@@ -57,6 +56,7 @@ fn main() {
 
 
 @unittest.skipUnless(ADAPTER and BACKEND.is_file(), "build Rustle backend and adapter")
+@requires_llvm
 class MixedAbi(unittest.TestCase):
     def run_fixture(self, folder, optimization, hosted):
         env = {k: v for k, v in os.environ.items() if not k.startswith("RUSTLE_")}

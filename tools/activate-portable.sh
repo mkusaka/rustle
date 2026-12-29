@@ -43,6 +43,10 @@ rustle_activate_portable() {
     # Match the audited search path. A previous toolchain's shared
     # libraries must not fill gaps in a partial installation.
     export LD_LIBRARY_PATH="$host/lib:$host/lib/rustlib/$triple/lib"
+    # Native build scripts can otherwise pick up Clang via cc or c++.
+    # Preserve explicit choices and let cc-rs prefer target-specific tools.
+    export CC="${CC-gcc}" CXX="${CXX-g++}" AR="${AR-gcc-ar}"
+    export RANLIB="${RANLIB-gcc-ranlib}" NM="${NM-gcc-nm}"
     export PATH="$product:$host/bin:$PATH"
 }
 rustle_activate_portable "$@" || return 1

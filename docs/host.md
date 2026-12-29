@@ -30,6 +30,12 @@ in `target/tools`. Activation changes the current shell. Use plain `cargo` in
 that shell. A rustup `+toolchain` selector would bypass the intended toolchain.
 Use a fresh shell to return to rustup.
 
+Portable activation, including the registered Rustle and Ohm routes, defaults
+`CC`, `CXX`, `AR`, `RANLIB` and `NM` to `gcc`, `g++`, `gcc-ar`, `gcc-ranlib` and
+`gcc-nm`. Keep GNU binutils on PATH for the GCC wrappers. Explicit environment
+settings and target-specific cc-rs overrides still apply. Build scripts that
+choose their own compilers can load LLVM independently of Rustle.
+
 The default output directories are `target/host` and `target/portable`.
 The builders require fresh destinations. For custom directories, pass the
 host directory to `bootstrap-host.sh` and both directories in the same order
@@ -307,7 +313,7 @@ dependencies that were never built.
 to build the Rustle plugin, CLI and [target standard library](sysroot.md).
 Cranelift's unwinding support is experimental. The staged compiler supports
 [GNU profiling, stack guards and ELF metadata](../README.md#validation-and-profiling).
-[CLIF LTO](cranelift-cli.md#native-clif-lto) supports integer leaf inlining. LLVM coverage, LLVM PGO and sanitizers are unsupported.
+[CLIF LTO](cranelift-cli.md#native-clif-lto) supports integer leaf inlining. Native coverage, training and optional system LeakSanitizer are described in the [CLI guide](cranelift-cli.md). LLVM profile formats are unsupported.
 The loader audit records initialized shared libraries and executable
 names in the Cargo process tree. It rejects the LLVM compiler backend,
 LLVM and Clang libraries, LLD, and recognized LLVM command names. A build

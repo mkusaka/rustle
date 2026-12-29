@@ -6,11 +6,12 @@ import subprocess
 import tempfile
 import unittest
 
-from test_hosted import CLI, NIGHTLY, PLUGIN, ROOT
+from test_hosted import CLI, NIGHTLY, PLUGIN, ROOT, requires_llvm
 
 
 @unittest.skipUnless(CLI.is_file() and PLUGIN.is_file() and os.getenv("RUSTLE_MIR_ADAPTER"),
                      "build CLI, plugin and direct adapter")
+@requires_llvm
 class MixedLink(unittest.TestCase):
     def check_edits(self, library):
         folder = tempfile.TemporaryDirectory()
@@ -23,7 +24,7 @@ class MixedLink(unittest.TestCase):
         env.update(PATH=str(ROOT / "bin") + os.pathsep + env["PATH"],
                    RUSTLE_BACKEND=str(PLUGIN.resolve()), RUSTLE_TRACE="1",
                    RUSTLE_MIR_ADAPTER=str(Path(os.environ["RUSTLE_MIR_ADAPTER"]).resolve()),
-                   RUSTLE_MODE="daemon", RUSTLE_LINK_TRACE=str(trace),
+                   RUSTLE_ENGINE="hosted", RUSTLE_MODE="daemon", RUSTLE_LINK_TRACE=str(trace),
                    RUSTLE_SOCKET=str(root / "ipc" / "worker"), CARGO_INCREMENTAL="1")
         if library:
             env["RUSTLE_TIMINGS"] = "1"

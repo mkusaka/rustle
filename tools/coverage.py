@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter, defaultdict
 import os
+import re
 from pathlib import Path
 import struct
 import subprocess
@@ -42,12 +43,39 @@ def read_regions(data):
             yield region, hits
 
 
-def lcov(folder):
+def _source_name(name, root):
+    path = Path(name)
+    # rustdoc merges 2024 doctests into a temporary runner and bundle.
+    # Do not suppress user files with the same basename in other folders.
+    if (path.parent.name.startswith("rustdoctest") and
+            re.fullmatch(r"doctest_(bundle|runner)_[0-9]{4}\.rs", path.name)):
+        return None
+    if root is None:
+        return name
+    try:
+        source = path.resolve(strict=True)
+        relative = source.relative_to(root)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not source.is_file() or any(ch in str(relative) for ch in "\r\n"):
+        return None
+    return relative.as_posix()
+
+
+def lcov(folder, source_root=None):
+    root = Path(source_root).resolve(strict=True) if source_root is not None else None
+    names = {}
     regions = Counter()
     functions = defaultdict(dict)
     branches = defaultdict(lambda: defaultdict(Counter))
     for record in folder.glob("regions.*"):
         for region, side, count, function in _records(record.read_bytes()):
+            raw = region[0]
+            if raw not in names:
+                names[raw] = _source_name(raw, root)
+            if names[raw] is None:
+                continue
+            region = (names[raw], *region[1:])
             if function is not None:
                 entries = functions[region[0]]
                 line, hits = entries.get(function, (region[1], 0))
@@ -57,6 +85,8 @@ def lcov(folder):
             else:
                 regions[region] += count
     if not regions and not branches and not functions:
+        if root is not None and names:
+            raise ValueError("No source files matched --source-root")
         raise ValueError("No coverage records. Run an instrumented executable or test.")
     files = defaultdict(Counter)
     for (name, start, _, last, high), hits in regions.items():
@@ -96,6 +126,8 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-o", type=Path, required=True, help="new LCOV file")
+    parser.add_argument("--source-root", type=Path,
+                        help="include only existing files under this directory and emit relative paths")
     parser.add_argument("--level", choices=("block", "branch", "condition"),
                         help="choose the pinned compiler's coverage instrumentation level")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="-- cargo +rustle test")
@@ -103,6 +135,8 @@ def main():
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command or args.o.exists():
         parser.error("provide a test or run command and a fresh output path")
+    if args.source_root is not None and not args.source_root.is_dir():
+        parser.error("--source-root must be an existing directory")
     if os.environ.get("RUSTFLAGS"):
         parser.error("use CARGO_ENCODED_RUSTFLAGS for additional compiler flags")
     with tempfile.TemporaryDirectory() as tmp:
@@ -117,7 +151,7 @@ def main():
         instrument(env, flags)
         if code := subprocess.call(command, env=env):
             raise SystemExit(code)
-        report = "\n".join(lcov(folder)) + "\n"
+        report = "\n".join(lcov(folder, args.source_root)) + "\n"
         with args.o.open("x", errors="surrogateescape") as out:
             out.write(report)
 

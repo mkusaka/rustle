@@ -21,7 +21,7 @@ def splice(name, first, last, text):
     p.write_text(s[:start] + text + s[end:])
 
 
-replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-lto-ffi-v1) (rustle-lto-inc-v1) (rustle-lto-v1)")
+replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-proc-lto-v1) (rustle-dylib-lto-v1) (rustle-lto-ffi-v1) (rustle-lto-inc-v1) (rustle-lto-v1)")
 replace("lib.rs", '#[cfg(feature = "jit")]\nextern crate rustc_structures;', 'extern crate rustc_structures;')
 splice("lib.rs", "        match (sess.target.requires_lto,", "        if sess.opts.cg.instrument_coverage()", """
         let lto = !matches!(sess.early_lto(), LtoCli::Unspecified | LtoCli::No);
@@ -36,6 +36,8 @@ splice("lib.rs", "        match (sess.target.requires_lto,", "        if sess.op
 
 """)
 replace("lib.rs","thin_lto_supported: false,", "thin_lto_supported: matches!(sess.early_lto(), LtoCli::Thin),")
+replace("lib.rs", '(z.dylib_lto, "-Zdylib-lto"),',
+        '(z.dylib_lto && (sess.opts.output_types.contains_key(&OutputType::Object) || sess.opts.output_types.contains_key(&OutputType::Assembly)), "-Zdylib-lto"),')
 replace("lib.rs", '(cg.linker_plugin_lto.enabled(), "-Clinker-plugin-lto"),', '''(cg.linker_plugin_lto.enabled() && !(
                 matches!(cg.linker_plugin_lto, rustc_session::config::LinkerPluginLto::LinkerPluginAuto)
                 && sess.opts.output_types.contains_key(&OutputType::Exe)
@@ -48,15 +50,21 @@ replace("lib.rs", anchor, anchor + """
         {
             tcx.dcx().fatal("-Clinker-plugin-lto is only supported for Rustle rlibs");
         }
+        // Rustc selects the statically linked rlibs for each LTO link.
+        // Dynamic crates must remain dynamic imports. With -Zdylib-lto
+        // a standalone rlib still defers its own LTO to the final link.
+        let dynamic_lto = tcx.sess.opts.unstable_opts.dylib_lto
+            && matches!(tcx.crate_types(), [rustc_structures::CrateType::Dylib
+                | rustc_structures::CrateType::ProcMacro | rustc_structures::CrateType::Rlib]);
         if matches!(tcx.sess.lto(), rustc_session::config::Lto::Thin | rustc_session::config::Lto::Fat)
-            && (!tcx.crate_types().iter().all(|ty| matches!(ty,
-                rustc_structures::CrateType::Executable | rustc_structures::CrateType::Cdylib | rustc_structures::CrateType::StaticLib))
+            && (!(dynamic_lto || tcx.crate_types().iter().all(|ty| matches!(ty,
+                rustc_structures::CrateType::Executable | rustc_structures::CrateType::Cdylib | rustc_structures::CrateType::StaticLib)))
                 || !tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Exe)
                 || tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Assembly)
                 || tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Object)
                 || self.config.as_ref().unwrap().jit_mode)
         {
-            tcx.dcx().fatal("CLIF LTO requires a bin, cdylib or staticlib link");
+            tcx.dcx().fatal("CLIF LTO requires a bin, cdylib, staticlib or an explicit -Zdylib-lto link");
         }
 """)
 replace("base.rs", "    func: Function,\n    clif_comments:", "    pub(crate) func: Function,\n    clif_comments:")

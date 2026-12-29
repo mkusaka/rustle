@@ -34,9 +34,8 @@ Set RUSTLE_BACKEND to the dylib built with the selected rustc.
 Set RUSTLE_TOOLCHAIN to explicitly select a different rustup rustc for this Cargo.
 Set RUSTLE_OHM_MIR=1 for the experimental single-bin Ohm MIR text bridge.
 Set RUSTLE_MODE=daemon to keep incremental compiler state and RUSTLE_TRACE=1 for counters.
-The default engine uses LLVM compatibility for ordinary projects and libtest.
-Set RUSTLE_ENGINE=cranelift to use Quick plus Cranelift for builds and watch.
-Set RUSTLE_ENGINE=hosted to force compatibility or direct to require Rattle.
+Ordinary builds use Quick plus Cranelift. Bare binaries use Rattle.
+Use hosted for the optional LLVM build or direct to require Rattle.
 Set RUSTLE_ENGINE=baseline or verified with RUSTLE_VERIFIED for reference builds.
 Use --release for oneshot O3 builds with the MIR adapter.
 Set RUSTLE_EXTENDED=1 for experimental optimized MIR with the native plugin.
@@ -153,7 +152,7 @@ def check_clif_flags(flags, env, *, rustdoc=False):
         or (rustdoc and "--test" in flags and option(flags, "--emit") is None))
     debug = split = False
     emits_code = None
-    native_lto = False
+    native_lto = dylib_lto = False
     for i, flag in enumerate(flags):
         if flag == "--g" or re.match(r"^-[hgOVv]*g", flag):
             debug = True
@@ -191,14 +190,15 @@ def check_clif_flags(flags, env, *, rustdoc=False):
         disabled = setting in ("n", "no", "off", "false")
         if key == "lto":
             native_lto = not disabled
+        if key == "dylib-lto":
+            dylib_lto = not disabled
         if ((key == "lto" and not disabled and not (
-                    lto_link and (option(flags, "--crate-type") == "bin" or "--test" in flags
-                                  or ("(rustle-lto-ffi-v1)" in markers
-                                      and option(flags, "--crate-type") in ("cdylib", "staticlib")))
-                    and setting in ("", "fat", "thin", "yes", "on", "true", "y")))
+                    "(rustle-lto-v1)" in markers and setting in ("", "fat", "thin", "yes", "on", "true", "y")))
+                or (key == "dylib-lto" and not disabled and not (
+                    "(rustle-dylib-lto-v1)" in markers and setting in ("", "yes", "on", "true", "y")))
                 or (key == "linker-plugin-lto" and not disabled and not (
                     not rustdoc and lto_link and option(flags, "--crate-type") in ("lib", "rlib") and not setting))
-                or (key in ("thinlto", "dylib-lto", "split-lto-unit",
+                or (key in ("thinlto", "split-lto-unit",
                      "embed-bitcode",
                      "llvm-time-trace", "print-llvm-passes", "time-llvm-passes", "lint-llvm-ir",
                      "verify-llvm-ir") and not disabled)
@@ -232,6 +232,16 @@ def check_clif_flags(flags, env, *, rustdoc=False):
             raise Error(f"Cranelift does not support `{key}`. Remove this flag or select a compatible backend")
         if value == "panic=unwind" and env.get("RUSTLE_CLIF_PANIC") == "abort":
             raise Error("Cranelift abort mode conflicts with panic=unwind")
+    if native_lto:
+        kind = option(flags, "--crate-type")
+        preflight = emits_code is None and (kind is None or any(
+            s == "--print" or s.startswith("--print=") for s in flags))
+        supported = lto_link and (kind == "bin" or "--test" in flags
+                                  or ("(rustle-lto-ffi-v1)" in markers and kind in ("cdylib", "staticlib"))
+                                  or (dylib_lto and kind in ("dylib", "rlib", "lib"))
+                                  or (dylib_lto and "(rustle-proc-lto-v1)" in markers and kind == "proc-macro"))
+        if not (supported or (dylib_lto and preflight)):
+            raise Error("Cranelift does not support `lto` for this output")
     if debug and split and emits_code is not False and "(rustle-dwo-v1)" not in markers:
         raise Error("Cranelift does not support split DWARF. Use -Csplit-debuginfo=off")
     target = option(flags, "--target")
@@ -672,6 +682,22 @@ def plan(command, args, env):
         raise Error("choose either --run or --run-tests")
     nextest = command == "nextest"
     testing = command in ("test", "bench") or nextest or retest
+
+    def workspace_metadata():
+        cargo = env.get("CARGO") or "cargo"
+        manifest = option(flags, "--manifest-path")
+        configs = ["--config=" + value for value in option_values(flags, "--config")]
+        return json.loads(output(cargo, "metadata", "--format-version=1", "--no-deps",
+                                 *(["--manifest-path", manifest] if manifest else []), *configs, env=env))
+
+    metadata = None
+    if not bridge and not env.get("RUSTLE_DRIVER") and requested in ("", "auto"):
+        if not testing and command in ("build", "run", "watch"):
+            metadata = workspace_metadata()
+        if metadata is None or not bare_project(metadata, flags):
+            requested = env["RUSTLE_ENGINE"] = "cranelift"
+        else:
+            requested = env["RUSTLE_ENGINE"] = "rattle"
     if command in ("bench", "check", "doc", "rustc", "rustdoc") and requested != "cranelift":
         raise Error(f"use RUSTLE_ENGINE=cranelift with cargo rustle {command}")
     if nextest:
@@ -685,9 +711,8 @@ def plan(command, args, env):
         check_inline_configs(flags)
     if bridge and requested in ("hosted", "cranelift"):
         raise Error("hosted builds require a native rustc plugin")
-    hosted = not bridge and requested in ("", "auto", "hosted") and not env.get("RUSTLE_DRIVER")
-    hosted = hosted or requested == "cranelift"
-    env["RUSTLE_HOSTED"] = ("1" if requested in ("hosted", "cranelift") else "auto") if hosted else "0"
+    hosted = requested in ("hosted", "cranelift")
+    env["RUSTLE_HOSTED"] = "1" if hosted else "0"
     if requested in ("", "auto", "hosted"):
         env["RUSTLE_ENGINE"] = "rattle"
     profile = option(flags, "--cargo-profile" if nextest else "--profile")
@@ -745,18 +770,8 @@ def plan(command, args, env):
         # Nextest's metadata probe does not forward the Cargo -Z flag.
         env["CARGO_UNSTABLE_OHM_DEFAULTS"] = "false"
         flags.append("-Zohm-defaults=no")
-    manifest = option(flags, "--manifest-path")
-    # Resolve target-dir with the same ordered overrides as the build before
-    # exporting CARGO_TARGET_DIR for Rustle's isolated artifacts.
-    configs = ["--config=" + value for value in option_values(flags, "--config")]
-    metadata = json.loads(output(cargo, "metadata", "--format-version=1", "--no-deps",
-                                 *(["--manifest-path", manifest] if manifest else []), *configs, env=env))
-    if env["RUSTLE_HOSTED"] == "auto" and command != "test" and bare_project(metadata, flags):
-        hosted = False
-        env["RUSTLE_HOSTED"] = "0"
-        if release:
-            env["RUSTLE_ENGINE"] = "o3"
-        key = configure(env)
+    if metadata is None:
+        metadata = workspace_metadata()
     if command == "rustc":
         check_clif_flags(tail[1:], env)
     base = option(flags, "--target-dir") or metadata["target_directory"]

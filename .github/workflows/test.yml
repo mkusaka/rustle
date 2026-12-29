@@ -38,7 +38,8 @@ jobs:
             cargo +nightly-2026-11-13 fmt --manifest-path "$manifest" --check
             cargo +nightly-2026-11-13 clippy --manifest-path "$manifest" --locked --all-targets -- -D warnings
           done
-          cargo +nightly-2026-11-13 build --manifest-path crates/backend/Cargo.toml --locked --quiet
+          cargo +nightly-2026-11-13 clippy --manifest-path crates/backend/Cargo.toml --locked --features llvm --all-targets -- -D warnings
+          cargo +nightly-2026-11-13 build --manifest-path crates/backend/Cargo.toml --features llvm --locked --quiet
           cargo +nightly-2026-11-13 build --manifest-path crates/cli/Cargo.toml --locked --release --features resident --quiet
           cargo +nightly-2026-11-13 clippy --manifest-path crates/cli/Cargo.toml --locked --all-targets --features resident -- -D warnings
       - name: Run plugin tests with nextest
@@ -74,7 +75,7 @@ jobs:
         run: |
           manifest=crates/backend/Cargo.toml
           cargo +nightly-2026-11-13 clippy --locked --all-targets --no-default-features --manifest-path "$manifest" -- -D warnings
-          cargo +nightly-2026-11-13 build --release --locked --no-default-features --manifest-path "$manifest"
+          cargo +nightly-2026-11-13 build --release --locked --manifest-path "$manifest"
           tools/build-sysroot.sh
           export RUSTLE_BACKEND="$PWD/crates/backend/target/release/librustc_codegen_rustle.so"
           export RUSTLE_SYSROOT="$PWD/target/sysroot"

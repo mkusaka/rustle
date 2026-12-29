@@ -27,3 +27,7 @@ __pycache__/
 *.pyc
 *.sock
 .venv/
+
+# Local coverage reports may contain absolute source paths
+*.lcov
+*.info

@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
+from test_hosted import requires_llvm
 from test_mixed_abi import ADAPTER, BACKEND, NIGHTLY
 
 
@@ -83,6 +84,7 @@ fn main() {
 
 
 @unittest.skipUnless(ADAPTER and BACKEND.is_file(), "build Rustle backend and adapter")
+@requires_llvm
 class HostedReferences(unittest.TestCase):
     def compare(self, code, count, level):
         with tempfile.TemporaryDirectory() as tmp:

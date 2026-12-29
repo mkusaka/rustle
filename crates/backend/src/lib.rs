@@ -47,6 +47,11 @@ pub static RUSTLE_COMPILER_ID: [u8; VERSION.len()] =
 #[unsafe(no_mangle)]
 pub static RUSTLE_CLIF_V1: [u8; 16] = *b"RUSTLE_CLIF_V1\0\0";
 
+// A Cranelift-capable plugin may also include the optional legacy backend.
+#[cfg(feature = "llvm")]
+#[unsafe(no_mangle)]
+pub static RUSTLE_LLVM_V1: [u8; 16] = *b"RUSTLE_LLVM_V1\0\0";
+
 struct Backend;
 
 #[unsafe(no_mangle)]

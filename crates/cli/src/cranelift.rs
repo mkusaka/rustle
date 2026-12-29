@@ -255,6 +255,7 @@ pub fn check_flags<'a>(
     let mut split = false;
     let mut emits_code = None;
     let mut native_lto = false;
+    let mut dylib_lto = false;
     for (i, arg) in flags.iter().enumerate() {
         if arg == "--g"
             || arg.strip_prefix('-').is_some_and(|s| {
@@ -343,15 +344,13 @@ pub fn check_flags<'a>(
                 native_lto = !disabled;
                 !disabled
                     && !(has("(rustle-lto-v1)")
-                        && lto_link
-                        && (option(flags, "--crate-type")? == Some("bin")
-                            || flags.iter().any(|s| s == "--test")
-                            || (has("(rustle-lto-ffi-v1)")
-                                && matches!(
-                                    option(flags, "--crate-type")?,
-                                    Some("cdylib" | "staticlib")
-                                )))
                         && matches!(setting, "" | "fat" | "thin" | "yes" | "on" | "true" | "y"))
+            }
+            "dylib-lto" => {
+                dylib_lto = !disabled;
+                !disabled
+                    && !(has("(rustle-dylib-lto-v1)")
+                        && matches!(setting, "" | "yes" | "on" | "true" | "y"))
             }
             "linker-plugin-lto" => {
                 !disabled
@@ -360,7 +359,7 @@ pub fn check_flags<'a>(
                         && matches!(option(flags, "--crate-type")?, Some("lib" | "rlib"))
                         && setting.is_empty())
             }
-            "thinlto" | "dylib-lto" | "split-lto-unit" | "embed-bitcode" | "llvm-time-trace"
+            "thinlto" | "split-lto-unit" | "embed-bitcode" | "llvm-time-trace"
             | "print-llvm-passes" | "time-llvm-passes" | "lint-llvm-ir" | "verify-llvm-ir" => {
                 !disabled
             }
@@ -417,6 +416,25 @@ pub fn check_flags<'a>(
         }
         if abort && value == "panic=unwind" {
             return Err("Cranelift abort mode conflicts with panic=unwind".into());
+        }
+    }
+    if native_lto {
+        let kind = option(flags, "--crate-type")?;
+        // Cargo target queries and the cargo rustc preflight have no link
+        // output. The wrapper validates the final argv again at codegen.
+        let preflight = emits_code.is_none()
+            && (kind.is_none()
+                || flags
+                    .iter()
+                    .any(|s| s == "--print" || s.starts_with("--print=")));
+        let supported = lto_link
+            && (kind == Some("bin")
+                || flags.iter().any(|s| s == "--test")
+                || (has("(rustle-lto-ffi-v1)") && matches!(kind, Some("cdylib" | "staticlib")))
+                || (dylib_lto && matches!(kind, Some("dylib" | "rlib" | "lib")))
+                || (dylib_lto && has("(rustle-proc-lto-v1)") && kind == Some("proc-macro")));
+        if !(supported || (dylib_lto && preflight)) {
+            return Err("Cranelift does not support `lto` for this output".into());
         }
     }
     if debug && split && emits_code.unwrap_or(true) && !has("(rustle-dwo-v1)") {

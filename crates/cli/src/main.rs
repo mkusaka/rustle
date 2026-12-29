@@ -550,7 +550,13 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     let testing = matches!(action, "test" | "bench") || nextest || retest;
     let bridge = var("RUSTLE_OHM_MIR") == "1";
     let requested = var("RUSTLE_ENGINE");
-    let clif = requested == "cranelift";
+    // Only bare entry points bypass the hosted backend in automatic mode.
+    let automatic = !bridge && matches!(requested.as_str(), "" | "auto");
+    let bare = automatic
+        && !testing
+        && matches!(action, "build" | "run" | "watch")
+        && bare_project(flags)?;
+    let clif = requested == "cranelift" || (automatic && !bare);
     let configs = if clif {
         inline_config::overrides(flags)?
     } else if option(flags, "--config")?.is_some() {
@@ -587,16 +593,12 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
             return Err("nextest reuse options cannot verify Rustle codegen".into());
         }
     }
-    let is_bare = || match &workspace {
-        Some(data) => bare_target(flags, data),
-        None => bare_project(flags),
-    };
     let mode_hosted = match requested.as_str() {
         "hosted" | "cranelift" if bridge => {
             return Err("hosted builds require a native rustc plugin".into());
         }
         "hosted" | "cranelift" => "1",
-        "" | "auto" if !bridge && (testing || !is_bare()?) => "auto",
+        "" | "auto" if clif => "1",
         _ => "0",
     };
     let hosted = mode_hosted != "0";

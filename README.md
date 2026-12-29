@@ -1,6 +1,6 @@
 # Rustle
 
-Rustle is an experimental [Rattle](https://github.com/anthropics/rattle) codegen backend for Rust on x86-64 Linux. It works with Cargo and [Ohm](https://github.com/astral-experiments/ohm-rust) without a Cargo fork. Ordinary Cargo projects keep their source, manifests, standard library and libtest harness. Rustle sends eligible functions to Rattle Quick and uses Cranelift or LLVM (default) for the remaining items. A separate strict mode builds a smaller Rust subset entirely through Rattle. Use trusted projects only. No proof covers the Rust translation, the compiled program or incremental publication.
+Rustle is an experimental [Rattle](https://github.com/anthropics/rattle) codegen backend for Rust on x86-64 Linux. It works with Cargo and [Ohm](https://github.com/astral-experiments/ohm-rust) without a Cargo fork. Ordinary Cargo projects keep their source, manifests, standard library and libtest harness. Rustle sends eligible functions to Rattle Quick and uses Cranelift for the remaining items. A separate strict mode builds a smaller Rust subset entirely through Rattle. Use trusted projects only. No proof covers the Rust translation, the compiled program or incremental publication.
 
 ## Cargo without a runtime LLVM dependency
 
@@ -53,7 +53,7 @@ uses the selected compiler for the entire Cargo project, including host tools.
 Use Linux x86-64 with AVX2, Python 3.12+, rustup, a C toolchain, binutils, Bash, curl, GNU tar and xz. Run these commands from the checkout root. The bootstrap script downloads checksum-pinned archives and executes compiler and build tools from them. Review [the script](tools/bootstrap.sh) before running it.
 
 ```sh
-rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,llvm-tools-preview,rustfmt,clippy
+rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rustc-codegen-cranelift-preview,rustfmt,clippy
 tools/bootstrap.sh
 cargo +nightly-2026-11-13 build --locked --release --manifest-path crates/backend/Cargo.toml
 cargo +nightly-2026-11-13 build --locked --release --features resident --manifest-path crates/cli/Cargo.toml
@@ -61,6 +61,8 @@ export PATH="$PWD/bin:$PWD/target/tools:$PATH"
 export RUSTLE_BACKEND="$PWD/crates/backend/target/release/librustc_codegen_rustle.so"
 unset RUSTLE_ENGINE RUSTLE_MODE RUSTLE_OHM_MIR
 ```
+
+This development setup uses the nightly compiler driver, which still loads libLLVM. Its Cranelift preview uses abort semantics and process isolation for tests. For panic recovery, native LTO or a compiler without a runtime LLVM dependency, use the [portable host](docs/host.md). To test LLVM compatibility, rebuild the backend with `--features llvm` and set `RUSTLE_ENGINE=hosted`.
 
 ### Existing projects
 
@@ -83,9 +85,9 @@ To try the example from the Rustle checkout and inspect code generation, run the
 )
 ```
 
-Cargo still builds host tools and procedural macros normally. A hosted compile reports `rattle_functions` for Quick and `llvm_items` for the remaining monomorphized items, which include non-functions. Some crates have zero eligible functions. Cargo may replay compiler messages on a fresh build. The launcher announces compatibility mode on stderr. See [toolchain and mode selection](docs/compatibility.md) and [real-crate measurements](BENCHMARKS.md#hosted-source-edits).
+Build scripts and procedural macros use Cranelift. A default compile reports `rattle_functions` for Quick and `cranelift_items` for the remaining monomorphized items, which include non-functions. Some crates have zero eligible functions. Cargo may replay compiler messages on a fresh build. The launcher reports the backend and sysroot on stderr. See [toolchain and mode selection](docs/compatibility.md) and [real-crate measurements](BENCHMARKS.md#hosted-source-edits).
 
-**How hosted builds work.** The plugin uses rustc's normal monomorphization and partitioning. It submits eligible local leaf functions to Quick in a batch. Only successful, relocation-free results leave LLVM's codegen units. Rustle packages Quick's machine code as a separate native object with the original Rust symbols, then passes that object to rustc's normal archiver or linker. Rustc handles startup, panic unwinding, standard allocation, libtest and the rest of the program. Rustdoc builds doctests by its regular path.
+**How hosted builds work.** The plugin uses rustc's normal monomorphization and partitioning. It submits eligible local leaf functions to Quick in a batch. Only successful, relocation-free results leave the Cranelift codegen units. Rustle packages Quick's machine code as a separate native object with the original Rust symbols, then passes that object to rustc's normal archiver or linker. Rustc handles startup, panic unwinding, standard allocation, libtest and the rest of the program. The rustdoc wrapper selects Cranelift for doctests.
 
 The [mixed ABI](docs/abi.md) checks rustc's argument passing modes and field offsets. Quick accepts up to six integer argument registers, including selected shared and mutable references, newtypes and scalar pairs. Calls, checked panic paths, packed data and unsupported layouts stay with the selected host backend. With debug info enabled, Quick maps each function to its definition line. It has no per-instruction source map or local variable information.
 
@@ -94,11 +96,11 @@ The [mixed ABI](docs/abi.md) checks rustc's argument passing modes and field off
 ```sh
 RUSTLE_MODE=daemon cargo rustle run
 RUSTLE_MODE=daemon cargo rustle test
-RUSTLE_RESIDENT=1 cargo rustle watch --run
+RUSTLE_MODE=daemon RUSTLE_RESIDENT=1 cargo rustle watch --run
 RUSTLE_ENGINE=direct cargo rustle daemon stop
 ```
 
-The [hosted daemon](docs/hosted-link.md) caches Quick bodies and can skip lld when only fixed-size Quick code changes in a binary or a linked rlib. Watch enables the daemon. The [optional compiler worker](docs/resident.md) preloads rustc and forks an isolated process for each eligible compilation. Cargo still decides what to compile. Normal run and test share the hosted target cache. Neither option eliminates Rust frontend work after a source edit.
+The [hosted daemon](docs/hosted-link.md) caches Quick bodies and can skip the linker when only fixed-size Quick code changes in a binary or a linked rlib. The [optional compiler worker](docs/resident.md) preloads rustc and forks an isolated process for each eligible compilation. Cargo still decides what to compile. Normal run and test share the hosted target cache. Neither option eliminates Rust frontend work after a source edit.
 
 ### Strict Rattle projects
 
@@ -132,9 +134,9 @@ Watch coalesces inotify events and runs Cargo build. Use `watch --run` to invoke
 | --- | --- |
 | `RUSTLE_MODE=oneshot` | Default. Compile and atomically replace the ELF without a daemon. |
 | `RUSTLE_MODE=daemon` | Send the function manifest, transfer requested bodies and reuse compiler and link state. |
-| Engine unset | Select hosted compatibility for ordinary projects and strict codegen for detected bare applications. |
+| Engine unset | Select Quick plus Cranelift for ordinary projects and strict codegen for detected bare applications. |
 | `RUSTLE_ENGINE=cranelift` | Quick plus Cranelift with no LLVM fallback in Rustle. |
-| `RUSTLE_ENGINE=hosted` | Force hosted Quick plus LLVM compatibility. |
+| `RUSTLE_ENGINE=hosted` | Select Quick plus LLVM when built with `--features llvm`. |
 | `RUSTLE_ENGINE=rattle` | Generate a Rattle source unit and invoke the Preview 4 compiler. |
 | `RUSTLE_ENGINE=direct` | Encode scalar IR as RSU1 and construct Rattle MIR in the adapter, bypassing Rattle source parsing. |
 | `RUSTLE_ENGINE=baseline` or `verified` | One-shot reference pipelines through generated Rattle source, explicit MirFile and `verified compile --unproved`. |
@@ -200,8 +202,8 @@ With a matching portable host, run the following from the checkout. Use a
 fresh output path for each report.
 
 ```bash
-python3 tools/coverage.py -o hosted.info -- cargo +rustle test --offline --manifest-path examples/hosted/Cargo.toml
-python3 tools/coverage.py --level branch -o branches.info -- cargo +rustle test --offline --manifest-path examples/hosted/Cargo.toml
+python3 tools/coverage.py --source-root . -o hosted.info -- cargo +rustle test --offline --manifest-path examples/hosted/Cargo.toml
+python3 tools/coverage.py --source-root . --level branch -o branches.info -- cargo +rustle test --offline --manifest-path examples/hosted/Cargo.toml
 ```
 
 The runner builds a small collector with GCC and passes
@@ -209,8 +211,11 @@ The runner builds a small collector with GCC and passes
 compiler emits atomic counters for MIR source regions. Each normally
 exiting test process writes a private file. The runner sums counts for
 identical regions and uses the highest region count on each line for LCOV.
-Use `CARGO_ENCODED_RUSTFLAGS` for additional flags. Source paths appear in
-the report, so review them before sharing. This mode counts emitted code
+Use `CARGO_ENCODED_RUSTFLAGS` for additional flags. The examples use
+`--source-root .` to emit relative paths for existing files under the
+checkout and omit external dependencies. Without this option reports can
+contain absolute local paths. Review reports before sharing them.
+This mode counts emitted code
 and can omit functions or regions removed before code generation.
 It does not produce LLVM profiles or PGO data.
 
@@ -218,7 +223,7 @@ LCOV function counts (`FN`, `FNDA`, `FNF`, `FNH`) use the MIR entry
 counter when rustc maps it to source. A loop on the declaration line
 does not increase the call count. Instantiations and inlined copies of
 the same definition share an entry. Closures have separate entries.
-Rustdoc can also generate temporary test harness sources in the report.
+The collector omits rustdoc’s temporary merged doctest runner and bundle.
 Older backends without function records still report line counts.
 
 Use `--level block` for line and function coverage, or `--level branch` or

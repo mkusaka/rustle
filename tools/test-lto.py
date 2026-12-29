@@ -74,6 +74,55 @@ fn main() {
         if not {"rustle_unchanged", "rustle_shared"}.issubset(symbols):
             raise SystemExit(f"Missing native CLIF LTO definition for {mode}")
 
+    # Both crates refer to dep. Rustc links it into the dylib, so the
+    # executable must use that definition, not absorb a second copy.
+    dynapi = Path(tmp, "dynapi.rs")
+    dynapi.write_text("""
+pub fn answer(n: u64) -> String { format!("dyn={}", dep::rustle_transform(n)) }
+pub fn address() -> usize { dep::rustle_transform as *const () as usize }
+""")
+    consumer = Path(tmp, "consumer.rs")
+    consumer.write_text("""
+fn main() {
+    assert_eq!(dep::rustle_transform as *const () as usize, dynapi::address());
+    println!("{} {}", dynapi::answer(5), dep::rustle_transform(3));
+}
+""")
+    libdir = subprocess.check_output([*cmd[:2], "--print", "target-libdir"], env=env, text=True).strip()
+    runtime = dict(env, LD_LIBRARY_PATH=os.pathsep.join(filter(None, (tmp, libdir, env.get("LD_LIBRARY_PATH")))))
+    for mode in ("thin", "fat"):
+        link = [*cmd, "-Cprefer-dynamic", "-Zdylib-lto", f"-Clto={mode}", "--extern", "dep=libdep.rlib"]
+        subprocess.run([*link, "--crate-type=dylib", dynapi], cwd=tmp, env=env, check=True, timeout=120)
+        subprocess.run([*link, "--extern", "dynapi=libdynapi.so", "-Ldependency=.", consumer],
+                       cwd=tmp, env=env, check=True, timeout=120)
+        dynamic = subprocess.check_output(["readelf", "-d", "consumer"], cwd=tmp, text=True)
+        if not any("NEEDED" in line and "libdynapi.so" in line for line in dynamic.splitlines()):
+            raise SystemExit(f"Missing Rust dylib dependency for {mode} LTO")
+        if subprocess.check_output(["./consumer"], cwd=tmp, env=runtime, timeout=10) != b"dyn=38 24\n":
+            raise SystemExit(f"Incorrect Rust dylib result for {mode} LTO")
+
+    # Compile a procedural macro, then load it into a separate rustc process.
+    # Its helper comes from the summarized rlib used above.
+    macro = Path(tmp, "expand.rs")
+    macro.write_text("""
+extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn calculate(input: TokenStream) -> TokenStream {
+    let n = input.to_string().parse::<u64>().unwrap();
+    dep::rustle_transform(n).to_string().parse().unwrap()
+}
+""")
+    consumer.write_text('fn main() { println!("{}", expand::calculate!(5)); }')
+    for mode in ("thin", "fat"):
+        subprocess.run([*cmd, "--crate-type=proc-macro", "-Zdylib-lto", f"-Clto={mode}",
+                        "--extern", "dep=libdep.rlib", macro],
+                       cwd=tmp, env=env, check=True, timeout=120)
+        subprocess.run([*cmd, "--extern", "expand=libexpand.so", consumer],
+                       cwd=tmp, env=env, check=True, timeout=120)
+        if subprocess.check_output(["./consumer"], cwd=tmp, env=runtime, timeout=10) != b"38\n":
+            raise SystemExit(f"Incorrect procedural macro expansion for {mode} LTO")
+
     # A native caller must be able to use both C-facing library types.
     api = Path(tmp, "api.rs")
     api.write_text("""

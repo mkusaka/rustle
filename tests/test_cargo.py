@@ -53,7 +53,7 @@ class WrapperTests(unittest.TestCase):
                            (["--target=wasm32-unknown-unknown"], {}),
                            (["--tests"], {}), ([], {"RUSTC_WRAPPER": "other"})]:
             with self.subTest(flags=flags), self.assertRaises(API["Error"]):
-                API["plan"]("build", flags, env)
+                API["plan"]("build", flags, dict(env, RUSTLE_ENGINE="direct"))
 
     def test_version_mismatch_rejected_before_load(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -65,7 +65,7 @@ class WrapperTests(unittest.TestCase):
                     API["configure"]({"RUSTLE_BACKEND": str(plugin)})
 
     def test_run_arguments_and_target_directory(self):
-        env = {"CARGO": "cargo"}
+        env = {"CARGO": "cargo", "RUSTLE_ENGINE": "direct"}
         mocked = {"configure": lambda env: "key",
                   "output": lambda *a, **kw: json.dumps({"workspace_root": ".", "target_directory": "target"})}
         args = ["--manifest-path", "app/Cargo.toml", "--target-dir=other", "--", "--release", "two words"]

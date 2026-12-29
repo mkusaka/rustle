@@ -1,7 +1,7 @@
 # Cargo builds with Rustle and Cranelift
 
 Use `RUSTLE_ENGINE=cranelift` for ordinary Cargo projects on
-`x86_64-unknown-linux-gnu`. The engine is opt-in. For a compiler that can
+`x86_64-unknown-linux-gnu`. This is the default for ordinary Cargo projects. Explicit selection also bypasses bare entry point detection. For a compiler that can
 run without libLLVM, follow the [host build](host.md) and activate it in
 your shell. Then use plain `cargo rustle run` and `cargo rustle test`.
 
@@ -348,8 +348,31 @@ The packager reads the original debug units from their rlibs. If the
 build also produces a static library, its archive retains these debug
 units as separate members.
 Final links support executables and, with `(rustle-lto-ffi-v1)`, C-facing
-`staticlib` and `cdylib` outputs. Rust `dylib` LTO, explicit plugin paths
-and LLVM bitcode inputs are unsupported.
+`staticlib` and `cdylib` outputs. Explicit plugin paths and LLVM bitcode
+inputs are unsupported.
+
+On the pinned x86-64 GNU/Linux toolchain, backends advertising
+`(rustle-dylib-lto-v1)` also support Rust `dylib` links with the explicit
+nightly flag `-Zdylib-lto`. Cargo may omit the profile LTO setting for
+the dylib itself. To request ThinLTO for both a Rust dylib and its
+executable consumer, use a workspace with a `dylib` dependency and run
+
+```sh
+RUSTFLAGS="-Cprefer-dynamic -Zdylib-lto -Clto=thin" cargo rustle run --release
+```
+
+The dylib can import eligible leaves from statically linked rlibs.
+Its consumer retains dynamic symbol references, including references to
+dependencies already linked into the dylib. No inlining crosses the
+shared-library boundary.
+
+For a procedural macro crate, a backend advertising `(rustle-proc-lto-v1)`
+can optimize the macro library itself. Use
+`cargo rustle rustc --release --lib -- -Zdylib-lto -Clto=thin` in the
+macro package. Cargo normally builds procedural macros for the host
+and can omit target rustflags from those builds. The optimization
+applies to the macro library. The consuming compiler still loads the
+shared object and runs the macro during expansion.
 
 Cargo projects can keep `-Cembed-bitcode=no` in their rustflags.
 On a validated native LTO link, the wrappers omit this redundant option

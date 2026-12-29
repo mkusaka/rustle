@@ -571,8 +571,9 @@ class CraneliftCLI(unittest.TestCase):
         for item in ("0", "1"):
             with self.subTest(python=item):
                 env = dict(RUSTLE_PYTHON=item, RUSTLE_CLIF_VERSION="Cranelift version: X (rustle-mcount-v1)")
-                unsupported = self.invoke("rustc", ok=False, RUSTLE_ENGINE="", **env)
+                unsupported = self.invoke("rustc", ok=False, RUSTLE_ENGINE="direct", **env)
                 self.assertTrue("RUSTLE_ENGINE=cranelift" in unsupported.stderr)
+                env["RUSTLE_ENGINE"] = ""
                 for args, expected in (
                     (("--sysroot", "other"), "sysroot"),
                     (("--sysroot=other",), "sysroot"),
@@ -631,8 +632,9 @@ use proc_macro::TokenStream;
                 out = self.root / ("docs-" + item)
                 flags = ("--lib", "--target-dir", str(out))
                 for command in ("d", "rustdoc"):
-                    unsupported = self.invoke(command, ok=False, RUSTLE_ENGINE="", **env)
+                    unsupported = self.invoke(command, ok=False, RUSTLE_ENGINE="direct", **env)
                     self.assertTrue("RUSTLE_ENGINE=cranelift" in unsupported.stderr)
+                env["RUSTLE_ENGINE"] = ""
                 public = self.invoke("d", "--no-deps", *flags, "--config=profile.dev.opt-level='s'", **env)
                 self.assertTrue("rustle-clif: rustdoc" in public.stderr)
                 self.assertGreaterEqual(public.stderr.count("rustle-clif: host"), 2)
@@ -670,8 +672,9 @@ use proc_macro::TokenStream;
         for item in ("0", "1"):
             with self.subTest(python=item):
                 env = dict(RUSTLE_PYTHON=item)
-                rejected = self.invoke("c", ok=False, RUSTLE_ENGINE="", **env)
+                rejected = self.invoke("c", ok=False, RUSTLE_ENGINE="direct", **env)
                 self.assertTrue("RUSTLE_ENGINE=cranelift" in rejected.stderr)
+                env["RUSTLE_ENGINE"] = "auto"
                 self.invoke("c", "--profile=quick", "--config=profile.quick.debug=0", **env)
                 rejected = self.invoke("c", "--config=build.build-dir='other'", ok=False, **env)
                 self.assertTrue("inline --config" in rejected.stderr)
@@ -720,8 +723,9 @@ extern crate test;
         for item in ("0", "1"):
             with self.subTest(python=item):
                 env = dict(RUSTLE_PYTHON=item)
-                unsupported = self.invoke("bench", ok=False, RUSTLE_ENGINE="", **env)
+                unsupported = self.invoke("bench", ok=False, RUSTLE_ENGINE="direct", **env)
                 self.assertTrue("RUSTLE_ENGINE=cranelift" in unsupported.stderr)
+                env["RUSTLE_ENGINE"] = ""
                 bench_flags = ("--config", 'profile.bench.opt-level="s"', "--config=profile.bench.opt-level='z'")
                 built = self.invoke("bench", "--bench=custom", "--no-run", "--message-format=json",
                                     *bench_flags, **env)
@@ -902,6 +906,18 @@ fn unwind() { panic!("expected"); }
                 ("(rustle-lto-v1) (rustle-lto-ffi-v1)", ["--crate-type=cdylib", "--emit=link", "-Clto"], True),
                 ("(rustle-lto-v1) (rustle-lto-ffi-v1)", ["--crate-type=staticlib", "--emit=link", "-Clto"], True),
                 ("(rustle-lto-v1) (rustle-lto-ffi-v1)", ["--crate-type=dylib", "--emit=link", "-Clto"], False),
+                ("(rustle-lto-v1) (rustle-dylib-lto-v1)",
+                 ["--crate-type=dylib", "--emit=link", "-Clto", "-Zdylib-lto"], True),
+                ("(rustle-lto-v1) (rustle-dylib-lto-v1)",
+                 ["--crate-type=lib", "--emit=link", "-Z", "dylib_lto=yes", "-Clto=thin"], True),
+                ("(rustle-lto-v1) (rustle-dylib-lto-v1)",
+                 ["--crate-type=dylib", "--emit=link", "-Zdylib-lto", "-Clto", "-Zdylib-lto=no"], False),
+                ("(rustle-lto-v1) (rustle-dylib-lto-v1)",
+                 ["--crate-type=proc-macro", "--emit=link", "-Clto", "-Zdylib-lto"], False),
+                ("(rustle-lto-v1) (rustle-dylib-lto-v1) (rustle-proc-lto-v1)",
+                 ["--crate-type=proc-macro", "--emit=link", "-Clto=thin", "-Zdylib-lto"], True),
+                ("(rustle-lto-v1) (rustle-dylib-lto-v1) (rustle-proc-lto-v1)",
+                 ["--crate-type=proc-macro", "--emit=link", "-Clto=thin"], False),
                 ("(rustle-lto-v1)", ["--crate-type=lib", "--emit=metadata,link", "-Clinker-plugin-lto"], True),
                 ("(rustle-lto-v1)", ["--crate-type=lib", "--emit=obj", "-Clinker-plugin-lto"], False),
                 ("(rustle-lto-v1)", ["--crate-type=lib", "--emit=link", "-Clinker-plugin-lto=plugin.so"], False),

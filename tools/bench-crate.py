@@ -83,6 +83,7 @@ def sample(root, env, args, mode, cold, dirty):
     command = ["cargo", TOOLCHAIN]
     if mode == "hosted":
         command.append("rustle")
+        env = dict(env, RUSTLE_ENGINE="hosted")
     command += [*args, "--target", TARGET, "--offline", "--locked", "--quiet", "--message-format=json"]
     data = b"_ZN3foo3barE\n" if root.name.startswith("rustfilt-") else b""
     touched = None

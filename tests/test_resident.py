@@ -10,10 +10,10 @@ import tempfile
 import time
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-CLI = ROOT / "crates/cli/target/release/cargo-rustle"
+from test_hosted import CLI, PLUGIN, ROOT, requires_llvm
 
 
+@requires_llvm
 class ResidentWatch(unittest.TestCase):
     def test_primary_package(self):
         if not CLI.with_name("rustle-rustc").is_file():
@@ -39,6 +39,7 @@ class ResidentWatch(unittest.TestCase):
                    and k not in ("CARGO_TARGET_DIR", "CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS")}
             env.update(RUSTLE_RESIDENT="1", RUSTLE_ENGINE="hosted", RUSTLE_TRACE="1",
                        RUSTUP_TOOLCHAIN="nightly-2026-11-13", RUSTLE_ROOT=str(ROOT),
+                       RUSTLE_BACKEND=str(PLUGIN.resolve()),
                        RUSTLE_MIR_ADAPTER="unavailable", RUSTLE_SOCKET=str(root / "ipc/d"))
             links = root / "links"
             if "RUSTLE_MIR_ADAPTER" in os.environ:
@@ -51,13 +52,10 @@ class ResidentWatch(unittest.TestCase):
                 module.write_text("# initial\n")
                 good += '\nconst _: &str = env!("RUSTLE_WATCH_DRIVER_ID");\n'
                 env.update(RUSTLE_ROOT=str(root),
-                           RUSTLE_BACKEND=str(ROOT / "crates/backend/target/debug/librustc_codegen_rustle.so"),
                            RUSTLE_MIR_ADAPTER=str(Path(os.environ["RUSTLE_MIR_ADAPTER"]).resolve()),
                            RUSTLE_LINK_TRACE=str(links))
                 cleanup.callback(subprocess.run, [ROOT / "bin/rustle-driver", "daemon", "stop"],
                                  env={**env, "RUSTLE_ENGINE": "direct"}, capture_output=True, timeout=10)
-            if "RUSTLE_BACKEND" in os.environ:
-                env["RUSTLE_BACKEND"] = os.environ["RUSTLE_BACKEND"]
             source.write_text(good)
             # File creation inside the workspace is a watch event. Finish
             # dependency resolution before counting source-triggered runs.

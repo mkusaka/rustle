@@ -113,7 +113,7 @@ def measure(root, name, options, env):
     cases = {m: fixture(root / m, archive, n + 1) for m in MODES}
     samples = {m: [] for m in MODES}
     link = root / "links"
-    compiler = env
+    compiler = dict(env, RUSTLE_ENGINE="hosted")
     if options.portable:
         environment = runpy.run_path(str(ROOT / "tools/check-portable-edits.py"))["environment"]
         compiler = environment(options.host.resolve(strict=True), options.portable.resolve(strict=True), False)

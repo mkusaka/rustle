@@ -1,5 +1,6 @@
 """Cargo defaults for ordinary hosted packages, libtest and doctests."""
 import json
+import mmap
 import os
 import shutil
 from pathlib import Path
@@ -45,6 +46,16 @@ fn main() {
 """
 
 
+def has_llvm_backend():
+    if not PLUGIN.is_file() or not PLUGIN.stat().st_size:
+        return False
+    with PLUGIN.open("rb") as plugin, mmap.mmap(plugin.fileno(), 0, access=mmap.ACCESS_READ) as image:
+        return image.find(b"RUSTLE_LLVM_V1\0\0") != -1
+
+
+requires_llvm = unittest.skipUnless(has_llvm_backend(), "build the backend with --features llvm")
+
+
 @unittest.skipUnless(CLI.is_file() and PLUGIN.is_file(), "build CLI and backend first")
 class Hosted(unittest.TestCase):
     def setUp(self):
@@ -84,13 +95,14 @@ class Hosted(unittest.TestCase):
         result = self.invoke(*args)
         self.assertEqual(result.stdout, reference.stdout)
         self.assertEqual(result.stdout, "42 --release\n")
-        self.assertIn("hosted compatibility uses LLVM", result.stderr)
+        self.assertIn("Cranelift target, host and doctest codegen", result.stderr)
         traces = [json.loads(line[8:]) for line in result.stderr.splitlines()
                   if line.startswith("rustle: {")]
-        self.assertTrue(any(t["hosted"] and t["llvm"] for t in traces))
-        self.assertIn("hosted compatibility uses LLVM", self.invoke(*args).stderr)
+        self.assertTrue(any(t["hosted"] and not t["llvm"] and t["backend"] == "cranelift" for t in traces))
+        self.assertIn("Cranelift target, host and doctest codegen", self.invoke(*args).stderr)
         self.assertEqual(self.invoke("run", "--release", "--example", "demo").stdout, "demo\n")
 
+    @requires_llvm
     def test_config_overrides_reach_cargo_metadata(self):
         (self.root / ".cargo").mkdir()
         (self.root / ".cargo/config.toml").write_text(
@@ -153,28 +165,48 @@ fn current_binary() {
             self.assertTrue(built["executable"] == checked["executable"])
             self.assertTrue(Path(checked["executable"]).is_relative_to(workspace / "target/rustle"))
 
-    def test_forced_compatibility_and_strict_isolation(self):
+    @requires_llvm
+    def test_forced_compatibility(self):
         for fallback in ("0", "1"):
             options = dict(RUSTLE_PYTHON=fallback, RUSTLE_ENGINE="hosted")
             result = self.invoke("build", "--message-format=json", **options)
             self.assertTrue(any(line.get("executable") for line in map(json.loads, result.stdout.splitlines())))
             self.invoke("test", "--lib", "--release", **options)
             self.invoke("test", "--doc", **options)
-            if "RUSTLE_MIR_ADAPTER" in self.env:
-                self.invoke("test", "--lib", RUSTLE_ENGINE="direct", RUSTLE_PYTHON=fallback,
-                            expected=101)
 
     @unittest.skipUnless(os.getenv("RUSTLE_MIR_ADAPTER"), "build the current direct adapter")
-    def test_mixed_library_and_libtest(self):
+    def test_strict_isolation(self):
+        for fallback in ("0", "1"):
+            self.invoke("test", "--lib", RUSTLE_ENGINE="direct", RUSTLE_PYTHON=fallback,
+                        expected=101)
+
+    def mixed_example(self):
         (self.root / "Cargo.toml").unlink()
         self.root = self.root / "mixed"
         shutil.copytree(ROOT / "examples/hosted", self.root,
                         ignore=shutil.ignore_patterns("target"))
 
+    @requires_llvm
+    @unittest.skipUnless(os.getenv("RUSTLE_MIR_ADAPTER"), "build the current direct adapter")
+    def test_hosted_lto(self):
+        self.mixed_example()
+        # A downstream LLVM LTO link needs bitcode from the library as well.
+        lto = self.invoke("run", "--release", "--locked", "--", "32", stdin="Rustle\n",
+                          RUSTLE_ENGINE="hosted", CARGO_PROFILE_RELEASE_LTO="true")
+        self.assertEqual(lto.stdout, "rUSTLE\n")
+        traces = [json.loads(line[8:]) for line in lto.stderr.splitlines()
+                  if line.startswith("rustle: {")]
+        self.assertTrue(traces)
+        self.assertTrue(all(t["hosted"] and t["llvm"] and not t["rattle_functions"] for t in traces))
+
+    @unittest.skipUnless(os.getenv("RUSTLE_MIR_ADAPTER"), "build the current direct adapter")
+    def test_mixed_library_and_libtest(self):
+        self.mixed_example()
+
         def quick(result):
             traces = [json.loads(line[8:]) for line in result.stderr.splitlines()
                       if line.startswith("rustle: {")]
-            self.assertTrue(all(t["hosted"] and t["llvm"] for t in traces))
+            self.assertTrue(all(t["hosted"] and not t["llvm"] and t["backend"] == "cranelift" for t in traces))
             return [t for t in traces if t["rattle_functions"]]
 
         args = ["run", "--locked", "--", "32"]
@@ -182,7 +214,7 @@ fn current_binary() {
         mixed = self.invoke(*args, stdin="Hello\n")
         self.assertEqual(mixed.stdout, oracle.stdout)
         self.assertEqual(mixed.stdout, "hELLO\n")
-        self.assertEqual(mixed.stderr.count("hosted compatibility uses LLVM"), 1)
+        self.assertEqual(mixed.stderr.count("Cranelift target, host and doctest codegen"), 1)
         self.assertTrue(any(t["rattle_functions"] >= 2 for t in quick(mixed)))
         tests = self.invoke("test", "--locked")
         # Both the test executable for src/lib.rs and the regular rlib
@@ -194,12 +226,12 @@ fn current_binary() {
         optimized = self.invoke("run", "--release", "--locked", "--", "32", stdin="Rustle\n")
         self.assertEqual(optimized.stdout, "rUSTLE\n")
         self.assertTrue(any(t["rattle_functions"] >= 2 for t in quick(optimized)))
-        # A downstream LTO link needs bitcode from the library as well.
+        # The nightly preview lacks Rustle's native LTO extension. A request
+        # for LTO must fail here even if the plugin also includes LLVM.
         lto = self.invoke("run", "--release", "--locked", "--", "32", stdin="Rustle\n",
-                          CARGO_PROFILE_RELEASE_LTO="true")
-        self.assertEqual(lto.stdout, optimized.stdout)
-        self.assertIn('"hosted":true', lto.stderr)
-        self.assertFalse(quick(lto))
+                          CARGO_PROFILE_RELEASE_LTO="true", expected=101)
+        self.assertIn("Cranelift does not support `linker-plugin-lto`", lto.stderr)
+        self.assertNotIn('"llvm":true', lto.stderr)
         # Hyphenated binary names require non-shell environment keys.
         python_tests = self.invoke("test", "--test", "stdio", "--locked", RUSTLE_PYTHON="1")
         self.assertIn("filters_binary_input ... ok", python_tests.stdout)
