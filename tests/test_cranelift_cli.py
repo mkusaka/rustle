@@ -200,7 +200,8 @@ class CraneliftCLI(unittest.TestCase):
                        cwd=member, check=True, capture_output=True, timeout=30)
         with tempfile.NamedTemporaryFile() as log:
             proc = subprocess.Popen(
-                ["cargo", NIGHTLY, "rustle", "watch", "--run", "--offline", "--locked"],
+                ["cargo", NIGHTLY, "rustle", "watch", "--run", "--offline", "--locked",
+                 "--config=build.jobs=1"],
                 cwd=member, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             try:
                 for generation in (1, 2):
@@ -223,6 +224,44 @@ class CraneliftCLI(unittest.TestCase):
         self.assertTrue((self.root / "output dir/rustle").is_dir())
         self.assertFalse((self.root / "target").exists())
 
+    def test_inline_config_scalars(self):
+        self.require_clif()
+        (self.root / "build.rs").write_text(
+            'fn main(){println!("cargo:rustc-env=LEVEL={}", std::env::var("OPT_LEVEL").unwrap());}')
+        (self.root / "src/main.rs").write_text(
+            'fn main(){println!("{} {}", env!("LEVEL"), std::env::args().nth(1).unwrap());}')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                result = self.invoke(
+                    "r", "--config", "build.jobs=1", "--config=net.retry=0",
+                    "--config", "net.offline=true", "--config=build.incremental=false",
+                    "--config=profile.dev.debug='none'", "--config=profile.dev.codegen-units=2",
+                    "--config=profile.dev.incremental=false", '--config=profile.dev.lto="off"',
+                    "--config", "profile.dev.opt-level=0", "--config=profile.dev.opt-level = 1",
+                    "--", "--config=app-argument", RUSTLE_PYTHON=item)
+                self.assertEqual(result.stdout.strip(), "1 --config=app-argument")
+                self.assertTrue((self.root / "target/rustle").is_dir())
+
+    def test_inline_config_unsafe_or_ambiguous(self):
+        # Cargo reads an existing config filename in preference to a dotted key.
+        (self.root / "build.jobs=2").write_text('[build]\ntarget-dir="wrong"\n')
+        for item in ("0", "1"):
+            for value in (
+                "build.jobs=2", "extra.toml", "../settings", 'build.target-dir="wrong"',
+                'build.target="other"', 'build.rustc-wrapper="other"',
+                'target.x86_64-unknown-linux-gnu.linker="other"', 'build.rustflags=["-Clto"]',
+                'profile.dev.package.dep.debug=1', 'profile.dev.build-override.opt-level=1',
+                'profile.dev.lto="thin" # comment', 'profile.dev.incremental=1',
+                'net.offline=true\nbuild.rustc="other"', 'net.offline=true\r\nnet.retry=0',
+                'build.jobs=1 net.offline=true', 'build={ jobs=1, incremental=true }',
+                'profile.dev.debug=3', 'profile.dev.opt-level=4', 'net.retry=-1', 'build.jobs=0',
+            ):
+                with self.subTest(python=item, value=value):
+                    bad = self.invoke("check", "--config=net.retry=0", "--config", value,
+                                      RUSTLE_PYTHON=item, ok=False)
+                    self.assertIn("inline --config", bad.stderr)
+        self.assertFalse((self.root / "wrong").exists())
+
     def test_workspace_config_guards(self):
         self.require_clif()
         self.env["PATH"] = str(CLI.parent) + os.pathsep + self.env["PATH"]
@@ -235,7 +274,9 @@ class CraneliftCLI(unittest.TestCase):
         self.assertFalse((self.root / "from_env").exists())
         self.invoke("check", CARGO_BUILD_TARGET_DIR="from_build_env")
         self.assertTrue((self.root / "from_build_env/rustle").is_dir())
-        rejected = self.invoke("check", "--config=build.jobs=1", ok=False)
+        self.invoke("check", "--config=build.jobs=1", "--config", "net.offline=true")
+        self.assertTrue((self.root / "configured/rustle").is_dir())
+        rejected = self.invoke("check", "--config=build.target-dir='other'", ok=False)
         self.assertTrue("inline --config" in rejected.stderr)
         rejected = self.invoke("check", RUSTC_WORKSPACE_WRAPPER="other", ok=False)
         self.assertTrue("conflicting rustc wrapper" in rejected.stderr)
@@ -518,7 +559,7 @@ class CraneliftCLI(unittest.TestCase):
                                   RUSTFLAGS="-Zcodegen-backend=llvm", **env)
                 self.assertTrue("conflicting" in bad.stderr)
                 for alias in ("b", "r", "t"):
-                    bad = self.invoke(alias, "--config", "build.jobs=1", ok=False, **env)
+                    bad = self.invoke(alias, "--config", "build.rustc='other'", ok=False, **env)
                     self.assertTrue("inline --config" in bad.stderr)
 
     def test_rustc_codegen_and_validation(self):
@@ -631,7 +672,8 @@ use proc_macro::TokenStream;
                 env = dict(RUSTLE_PYTHON=item)
                 rejected = self.invoke("c", ok=False, RUSTLE_ENGINE="", **env)
                 self.assertTrue("RUSTLE_ENGINE=cranelift" in rejected.stderr)
-                rejected = self.invoke("c", "--config=build.jobs=1", ok=False, **env)
+                self.invoke("c", "--profile=quick", "--config=profile.quick.debug=0", **env)
+                rejected = self.invoke("c", "--config=build.build-dir='other'", ok=False, **env)
                 self.assertTrue("inline --config" in rejected.stderr)
                 rejected = self.invoke("check", "--all-targets", ok=False,
                                        RUSTFLAGS="-Zcodegen-backend=llvm", **env)

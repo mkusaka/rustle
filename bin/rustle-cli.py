@@ -64,6 +64,51 @@ def option(args, name):
     return next(option_values(args, name), None)
 
 
+def inline_config_allowed(text):
+    key, _, value = text.partition("=")
+    key, value = key.strip(" \t"), value.strip(" \t")
+    quoted = value[1:-1] if len(value) >= 2 and value[0] in ("'", '"') and value[0] == value[-1] else None
+    boolean = value in ("true", "false")
+    number = int(value) if re.fullmatch(r"[+-]?(?:0|[1-9][0-9]{0,9})", value) else None
+    if key == "build.jobs":
+        return quoted == "default" or (number is not None and -(2**31) <= number < 2**31 and number != 0)
+    if key in ("build.incremental", "net.offline"):
+        return boolean
+    if value.startswith("-") or (number is not None and number >= 2**32):
+        return False
+    if key == "net.retry":
+        return number is not None
+    profile = re.fullmatch(r"profile\.[a-zA-Z0-9_-]+\.([a-z-]+)", key)
+    if not profile:
+        return False
+    field = profile[1]
+    if field == "opt-level":
+        return number in (0, 1, 2, 3) or quoted in ("s", "z")
+    if field == "codegen-units":
+        return number is not None and number > 0
+    if field == "incremental":
+        return boolean
+    if field == "debug":
+        return boolean or number in (0, 1, 2) or quoted in (
+            "none", "line-directives-only", "line-tables-only", "limited", "full")
+    if field == "lto":
+        return boolean or quoted in ("off", "thin", "fat")
+    return False
+
+
+def check_inline_configs(flags):
+    for value in option_values(flags, "--config"):
+        # Cargo prefers an existing file even if its name looks like a setting.
+        if inline_config_allowed(value):
+            try:
+                os.lstat(value)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                pass
+        raise Error("unsupported inline --config override for Cranelift")
+
+
 def bare_root(flags):
     source = next((s for s in flags if s.endswith(".rs") and not s.startswith("-")), None)
     if source is not None:
@@ -595,8 +640,8 @@ def plan(command, args, env):
                 "--archive-file", "--binaries-metadata", "--cargo-metadata",
                 "--workspace-remap", "--target-dir-remap", "--build-dir-remap") for arg in flags):
             raise Error("nextest reuse options cannot verify Rustle codegen")
-    if requested == "cranelift" and option(flags, "--config") is not None:
-        raise Error("cranelift does not support inline --config overrides")
+    if requested == "cranelift":
+        check_inline_configs(flags)
     if bridge and requested in ("hosted", "cranelift"):
         raise Error("hosted builds require a native rustc plugin")
     hosted = not bridge and requested in ("", "auto", "hosted") and not env.get("RUSTLE_DRIVER")
@@ -723,6 +768,8 @@ def watch(cmd, root, excludes, env):
         if state != previous:
             time.sleep(0.1)
             previous = fingerprint(root, excludes)
+            if env.get("RUSTLE_ENGINE") == "cranelift":
+                check_inline_configs(cmd[:cmd.index("--")] if "--" in cmd else cmd)
             if cmd[1] == "run":
                 with subprocess.Popen(cmd, env=env) as child:
                     try:

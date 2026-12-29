@@ -95,7 +95,7 @@ fn main() {
                 out = self.cwd / f"out-{item}"
                 args = ["run", "--offline", "--workspace", "--lib", "--target-dir", out.name,
                         "--manifest-path", "../workspace/Cargo.toml", "--config-file", "runner.toml",
-                        "--profile", "default", "--cargo-profile=fast"]
+                        "--config=build.jobs=1", "--profile", "default", "--cargo-profile=fast"]
                 passed = self.invoke(item, *args, "--", "--skip", "excluded")
                 self.assertEqual(passed.returncode, 0, "nextest failed" if os.getenv("CI") else passed.stderr)
                 self.assertTrue("2 passed" in passed.stderr and "1 skipped" in passed.stderr)

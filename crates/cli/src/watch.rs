@@ -154,6 +154,7 @@ pub fn build(
     cmd: &mut Command,
     root: &Path,
     exclude: &[PathBuf],
+    configs: &[&str],
     rerun: Option<&Path>,
     retest: bool,
 ) -> Result<()> {
@@ -180,6 +181,8 @@ pub fn build(
             }
         };
         loop {
+            // A config filename may have appeared since the last build.
+            crate::inline_config::validate(configs)?;
             if let Some(target) = rerun {
                 run(
                     cmd,

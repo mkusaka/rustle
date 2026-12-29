@@ -1,6 +1,7 @@
 //! Cargo external command and rustc wrapper. Keep the common build to one
 //! Cargo invocation, with a cold compiler compatibility check per installation.
 mod cranelift;
+mod inline_config;
 mod ohm;
 mod resident;
 mod watch;
@@ -110,10 +111,10 @@ fn bare_project(flags: &[String]) -> Result<bool> {
     {
         return Ok(bare_file(&dir.join("src/main.rs")));
     }
-    bare_target(flags, &metadata(manifest)?)
+    bare_target(flags, &metadata(manifest, &[])?)
 }
 
-fn metadata(manifest: &Path) -> Result<serde_json::Value> {
+fn metadata(manifest: &Path, configs: &[&str]) -> Result<serde_json::Value> {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let result = Command::new(cargo)
         .args([
@@ -123,6 +124,7 @@ fn metadata(manifest: &Path) -> Result<serde_json::Value> {
             "--manifest-path",
         ])
         .arg(manifest)
+        .args(configs.iter().map(|value| format!("--config={value}")))
         .output()?;
     if !result.status.success() {
         return Err(String::from_utf8_lossy(&result.stderr).into_owned().into());
@@ -434,6 +436,7 @@ fn base_dir(
     flags: &[String],
     cargo_home: &Path,
     clif: bool,
+    configs: &[&str],
     workspace: &mut Option<serde_json::Value>,
 ) -> Result<Option<PathBuf>> {
     let configured = config(cargo_home)
@@ -473,7 +476,7 @@ fn base_dir(
         || nested
         || (mentions_workspace(&text) && !text.lines().any(|line| line.trim() == "[workspace]"))
     {
-        let data = metadata(&manifest)?;
+        let data = metadata(&manifest, configs)?;
         // Metadata resolves Cargo's config and environment, but does not
         // accept --target-dir. Keep the workspace root even for overrides.
         let base = match target_dir {
@@ -548,15 +551,16 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     let bridge = var("RUSTLE_OHM_MIR") == "1";
     let requested = var("RUSTLE_ENGINE");
     let clif = requested == "cranelift";
-    if option(flags, "--config")?.is_some() {
-        if clif {
-            return Err("cranelift does not support inline --config overrides".into());
-        }
+    let configs = if clif {
+        inline_config::overrides(flags)?
+    } else if option(flags, "--config")?.is_some() {
         return Err(fallback().into());
-    }
+    } else {
+        Vec::new()
+    };
     let cargo_home = home("CARGO_HOME", ".cargo")?;
     let mut workspace = None;
-    let Some(base) = base_dir(flags, &cargo_home, clif, &mut workspace)? else {
+    let Some(base) = base_dir(flags, &cargo_home, clif, &configs, &mut workspace)? else {
         return Err(fallback().into());
     };
     if matches!(action, "bench" | "check" | "doc" | "rustc" | "rustdoc") && !clif {
@@ -1001,6 +1005,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
             &mut cmd,
             workspace,
             &exclude,
+            &configs,
             rerun.then_some(out.as_path()),
             retest,
         )?;

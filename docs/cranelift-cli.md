@@ -74,7 +74,8 @@ for `catch_unwind` and cleanup during panic.
 | Other compiler backends, custom linker selection or direct `--sysroot` flags | Rejected. Use `RUSTLE_SYSROOT` for a matching Rustle sysroot. |
 | Watch, nextest run, optional Rattle daemon | Supported with the native CLI |
 | Cargo configuration files | The native CLI reads the target directory through Cargo metadata. Cargo applies `rustflags` and the compiler wrapper validates the resulting arguments. |
-| Ohm MIR bridge, inline Cargo `--config` | Unsupported |
+| Inline Cargo `--config` | [Scalar build, network and profile settings](#cargo-profiles-and-targets) |
+| Ohm MIR bridge | Unsupported |
 
 This mode provides no proof of Rust compilation correctness. Test each
 project's required features before adopting it.
@@ -195,6 +196,22 @@ manifest. For example, if `quick-check` inherits `dev`, use
 groups with `--tests`, `--examples` or `--benches`. For test execution use
 `cargo rustle test --profile quick-check`. The profile's effective options
 still need to be supported by the backend and the selected sysroot.
+
+Use repeated `--config KEY=VALUE` or `--config=KEY=VALUE` arguments to
+override individual settings for one invocation.
+
+```bash
+cargo rustle build --config build.jobs=2 --config net.offline=true --config 'profile.dev.opt-level="s"'
+```
+
+Supported keys are `build.jobs`, `build.incremental`, `net.offline`, `net.retry`
+and `profile.<name>.<field>`, where the field is `opt-level`, `codegen-units`,
+`debug`, `lto` or `incremental`. Use plain decimal integers, booleans or quoted
+Cargo keywords, with one assignment per argument. The selected backend
+must support the resulting codegen options. Inline config file paths,
+additional keys, tables, comments and multiline values are rejected. Cargo
+treats an existing file named like an assignment as a path, so Rustle also
+rejects that case. Use `--target-dir` for a different output directory.
 
 ## Checking code
 
