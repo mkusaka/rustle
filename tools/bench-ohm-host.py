@@ -101,9 +101,12 @@ def touch(path):
 # These are wall-time intervals. The driver and Rustle intervals overlap,
 # so report each by name, never as a sum. Do not print user-controlled
 # labels, source paths, compiler arguments or raw rustc diagnostics.
-PASSES = {"total", "type_check_crate_bodies", "MIR_borrow_checking", "macro_expand_crate",
+PASSES = {"total", "parse_crate", "expand_crate", "macro_expand_crate", "type_check_crate_bodies",
+          "MIR_borrow_checking", "lint_checking", "ensuring_final_MIR_is_computable",
+          "monomorphization_collector_root_collections", "monomorphization_collector_graph_walk",
           "partition_and_assert_distinct_symbols", "codegen_crate", "finish_ongoing_codegen",
-          "serialize_work_products", "run_linker"}
+          "incr_comp_persist_dep_graph", "incr_comp_persist_result_cache",
+          "incr_comp_serialize_result_cache", "serialize_work_products", "run_linker"}
 BACKEND = {"stock_partition", "backend_codegen", "backend_join", "backend_link"}
 
 
@@ -177,6 +180,8 @@ def sample(mode, tools, source, target, phase, profile=False):
 
 def measure(args, work):
     ohm = "ohm-rustle-driver" if args.optimized_driver else "ohm-rustle"
+    if args.all_driver:
+        ohm = "ohm-rustle-driver-all"
     modes = ["nightly-llvm", ohm]
     hosts = {modes[0]: host(args.nightly.resolve(strict=True), None, work),
              modes[1]: host(args.driver.resolve(strict=True), args.plugin.resolve(strict=True), work)}
@@ -233,7 +238,9 @@ if __name__ == "__main__":
     parser.add_argument("nightly", type=Path, metavar="NIGHTLY_SEED")
     parser.add_argument("-n", "--samples", type=int, default=6, help="cold, warm and touched runs per host")
     parser.add_argument("--tuned", type=Path, help="second version-stamped Cranelift plugin for paired runs")
-    parser.add_argument("--optimized-driver", action="store_true", help="label the validated optimized driver")
+    labels = parser.add_mutually_exclusive_group()
+    labels.add_argument("--optimized-driver", action="store_true", help="label the validated optimized driver")
+    labels.add_argument("--all-driver", action="store_true", help="label the optimized driver and dependencies")
     parser.add_argument("--profile", action="store_true", help="profile additional, separately compiled samples")
     args = parser.parse_args()
     if args.samples < 1:

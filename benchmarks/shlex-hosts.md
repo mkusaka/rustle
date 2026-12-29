@@ -68,3 +68,21 @@ The tuned compiler spent 510 ms in the partitioning query, including
 work requested by that query. After a timestamp change, backend code
 generation took 10 ms and the linker took 116 ms. Timings can overlap.
 Compare variants within this run because runner speeds vary across jobs.
+
+## Optimizing the driver as well
+
+[The driver run](https://github.com/mkusaka/rustle/actions/runs/52538468902)
+compiled 17 compiler packages at optimization level 2. Both Ohm variants
+used this driver. Each median again covers six invocations of the seven
+library tests.
+
+| Median (ms) | LLVM nightly | Ohm driver | Ohm driver and tuned backend |
+| --- | ---: | ---: | ---: |
+| Fresh target | 333.47 | 1778.90 | 1699.63 |
+| Unchanged | 9.65 | 10.29 | 10.63 |
+| Timestamp change | 184.16 | 303.26 | 294.58 |
+
+In the profile of the tuned timestamp rebuild, code generation in the
+backend took 8 ms and the linker took 119 ms. The full compiler invocation
+took 271 ms. Cranelift-only Ohm remained slower than the nightly control.
+These measurements do not include the resident Rattle path.

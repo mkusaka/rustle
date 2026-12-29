@@ -77,21 +77,41 @@ debug=0
 debug-assertions=false
 overflow-checks=false
 TOML
+hot=(cranelift-codegen cranelift-frontend regalloc2 rustc_codegen_cranelift)
 driver_hot=()
-if [[ ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-perf-driver-* || ${RUSTLE_OHM_PERF_DRIVER:-} == 1 ]]; then
-    # Build the whole installation against one compiler ABI. Limit the
-    # optimization cost to the front-end and query paths measured on shlex.
-    # The separate backend comparison below keeps these packages unchanged.
+all_driver=0
+if [[ ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-perf-driver-all-* || ${RUSTLE_OHM_PERF_DRIVER:-} == all ]]; then
+    all_driver=1
+fi
+if [[ ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-perf-driver-* || ${RUSTLE_OHM_PERF_DRIVER:-} == 1 ]] ||
+    (( all_driver )); then
+    # Keep the same compiler ABI across the whole installation and both
+    # measurements. Validate these compiler artifacts during the second build.
     driver_hot=(
         rustc_driver rustc_driver_impl rustc_interface rustc_middle rustc_data_structures
         rustc_query_impl rustc_incremental rustc_metadata rustc_monomorphize
         rustc_hir_analysis rustc_hir_typeck rustc_infer rustc_trait_selection
         rustc_mir_build rustc_mir_transform rustc_mir_dataflow rustc_borrowck
     )
-    for crate in "${driver_hot[@]}"; do
-        printf '\n[profile.dev.package.%s]\nopt-level=2\n' "$crate" >>compiler-src/Cargo.toml
-    done
-    echo "Optimizing ${#driver_hot[@]} Ohm compiler packages for the driver comparison"
+    if (( all_driver )); then
+        # Includes span, symbol, type, expansion and other shared utilities.
+        # Cargo still uses its normal profile for build scripts. Keep only
+        # the four paired backend packages at O0 for the first measurement.
+        echo 'opt-level=2' >>compiler-src/Cargo.toml
+        for crate in "${hot[@]}"; do
+            printf '\n[profile.dev.package.%s]\nopt-level=0\n' "$crate" >>compiler-src/Cargo.toml
+        done
+        driver_hot+=(
+            rustc_span rustc_abi rustc_hir rustc_type_ir rustc_index rustc_parse
+            rustc_expand rustc_resolve rustc_const_eval rustc_ty_utils rustc_next_trait_solver
+        )
+        echo 'Optimizing the Ohm compiler and its dependencies for the driver comparison'
+    else
+        for crate in "${driver_hot[@]}"; do
+            printf '\n[profile.dev.package.%s]\nopt-level=2\n' "$crate" >>compiler-src/Cargo.toml
+        done
+        echo "Optimizing ${#driver_hot[@]} Ohm compiler packages for the driver comparison"
+    fi
 fi
 python3 - "$tools" "$src" <<'PY'
 from pathlib import Path
@@ -231,7 +251,6 @@ if [[ -n ${RUSTLE_STAGE0_CLIF:-} && ( ${GITHUB_ACTIONS:-} == true || $paired == 
         python3 "$tools/../tests/test_bench_ohm.py"
         # Same Cargo graph, rustc_driver, Rustle plugin, target libraries
         # and application profile. Tune only the backend's own hot crates.
-        hot=(cranelift-codegen cranelift-frontend regalloc2 rustc_codegen_cranelift)
         tune=()
         for crate in "${hot[@]}"; do
             tune+=(--config "profile.dev.package.$crate.opt-level=2")
@@ -276,7 +295,9 @@ PY
             exit 1
         }
         perf_args=(--tuned "$tuned" --profile)
-        if (( ${#driver_hot[@]} )); then
+        if (( all_driver )); then
+            perf_args+=(--all-driver)
+        elif (( ${#driver_hot[@]} )); then
             perf_args+=(--optimized-driver)
         fi
     fi

@@ -56,7 +56,8 @@ class BenchOhm(unittest.TestCase):
             trace = dict(hosted=True, backend="cranelift", cranelift_items=1, llvm=False,
                          llvm_items=0, rattle_functions=0)
             err = ["rustle: " + json.dumps(trace)]
-            for key in ("total", "codegen_crate", "run_linker", "never-print-this"):
+            for key in ("total", "codegen_crate", "run_linker", "monomorphization_collector_graph_walk",
+                        "incr_comp_serialize_result_cache", "never-print-this"):
                 err.append('time: {"pass":"' + key + '","time":0.017,"rss_start":0,"rss_end":0}')
             for key in ("backend_codegen", "backend_join", "backend_link"):
                 err.append("rustle-timing: " + json.dumps(dict(phase=key, elapsed_ns=1500000)))
@@ -72,6 +73,8 @@ class BenchOhm(unittest.TestCase):
         report.assert_called_once()
         values = json.loads(report.call_args.args[0])["profile_ms"]
         self.assertEqual(values["total"], 17)
+        self.assertEqual(values["monomorphization_collector_graph_walk"], 17)
+        self.assertEqual(values["incr_comp_serialize_result_cache"], 17)
         self.assertEqual(values["backend_link"], 1.5)
         self.assertNotIn("never-print-this", values)
 
