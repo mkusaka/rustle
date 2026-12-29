@@ -152,6 +152,64 @@ int main(void) { return calls(20) != 41; }
                     or sum("DW_CFA_restore: r6 (rbp)" in r for r in rows) != 1):
                 raise SystemExit("Expected exactly one realigned call adapter")
 
+    # Keep both helpers reachable without executing AVX on a baseline host.
+    # Each transfer is a leaf even when its caller can unwind. The wide entry
+    # still calls its private body and can require an exception frame.
+    (root / "tails.rs").write_text("""#![feature(explicit_tail_calls)]
+#![allow(incomplete_features, improper_ctypes_definitions)]
+use std::arch::x86_64::__m256i;
+
+#[inline(never)]
+extern "C" fn finish(a: u64, _: u64, _: u64, _: u64, _: u64, _: u64, b: u64) -> u64 {
+    a ^ b
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn ordinary(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64 {
+    if a == 0 { return g; }
+    become finish(a, b, c, d, e, f, g)
+}
+#[inline(never)]
+extern "C-unwind" fn target(x: __m256i) -> __m256i { x }
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn wide(x: __m256i) -> __m256i { become target(x) }
+fn main() {
+    std::hint::black_box(ordinary as *const ());
+    std::hint::black_box(wide as *const ());
+}
+""")
+    for panic in ("abort", "unwind"):
+        for tables in ("no", "yes", "default"):
+            ibt = tables != "default"
+            flags = ["-Zcf-protection=branch", f"-Cforce-unwind-tables={tables}"] if ibt else []
+            subprocess.run([*cmd, "tails.rs", "-Ctarget-feature=+avx", "-Ccodegen-units=1",
+                            f"-Cpanic={panic}", *flags], cwd=root, env=env, check=True)
+            names = subprocess.check_output(["nm", "-S", "tails"], cwd=root, text=True)
+            info = subprocess.check_output(["readelf", "-wf", "tails"], cwd=root, text=True)
+            frames = {(int(lo, 16), int(hi, 16)): rows for lo, hi, rows in re.findall(
+                r"\bFDE\b[^\n]*pc=([0-9a-f]+)\.\.([0-9a-f]+)(.*?)(?:\n\n|\Z)", info, re.S)}
+            for symbol in ("__rustle_tail_exit_[0-9a-f]+", "__rustle_wide_tail_[0-9a-f]+", "wide"):
+                [(addr, size, name)] = re.findall(
+                    rf"(?m)^([0-9a-f]+) ([0-9a-f]+) [tT] ({symbol})$", names)
+                start = int(addr, 16)
+                end = start + int(size, 16)
+                code = subprocess.check_output(["objdump", "-d", f"--disassemble={name}", "tails"],
+                                               cwd=root, text=True)
+                if bool(re.search(rf"<{name}>:\n[^\n]+\bendbr64\b", code)) != ibt:
+                    raise SystemExit(f"Unexpected IBT entry for {name}")
+                needed = tables != "no" or (name == "wide" and panic == "unwind")
+                if not needed:
+                    if any(start <= lo < end for lo, _ in frames):
+                        raise SystemExit(f"Unexpected optional tail frame for {name}")
+                    continue
+                if (start, end) not in frames:
+                    raise SystemExit(f"Incomplete tail frame for {name} with {panic}/{tables}")
+                if name.startswith("__rustle_wide_tail_"):
+                    rows = frames[start, end]
+                    if ("DW_CFA_def_cfa: r6 (rbp) ofs 16" not in rows
+                            or "DW_CFA_def_cfa: r7 (rsp) ofs 8" not in rows
+                            or "DW_CFA_restore: r6 (rbp)" not in rows):
+                        raise SystemExit("Missing frame transition at wide tail exit")
+
     (root / "catch.rs").write_text("""
 use std::sync::atomic::{AtomicBool, Ordering};
 static DROPPED: AtomicBool = AtomicBool::new(false);

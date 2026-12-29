@@ -1243,6 +1243,31 @@ pub fn answer() -> u8 { 42 }
                                                 for t in traces))
                 self.assertEqual(sum(t["rattle_functions"] for t in traces), quick)
 
+    @unittest.skipUnless(os.getenv("RUSTLE_SYSROOT"), "build the matching Cranelift libraries")
+    def test_scalar_quick_abi_against_llvm(self):
+        from test_mixed_abi import fixture
+
+        self.require_clif()
+        (self.root / "src/main.rs").write_text(fixture())
+        for level in (0, 3):
+            with self.subTest(level=level):
+                flags = [f"-Copt-level={level}", "-Coverflow-checks=no", "-Clto=off",
+                         "-Ccodegen-units=1", "-Cpanic=abort"]
+                env = {k: v for k, v in self.env.items() if not k.startswith("RUSTLE_")}
+                subprocess.run(["rustc", NIGHTLY, "--edition=2021", "src/main.rs", *flags,
+                                "-o", "control"], env=env, cwd=self.root, check=True,
+                               capture_output=True, timeout=90)
+                control = subprocess.check_output([self.root / "control"], text=True,
+                                                  cwd=self.root, env=env, timeout=20)
+                result = self.invoke("run", RUSTFLAGS=" ".join(flags))
+                self.assertEqual(len(control.splitlines()), 80 * 47)
+                self.assertEqual(result.stdout, control)
+                traces = [json.loads(line[8:]) for line in result.stderr.splitlines()
+                          if line.startswith("rustle: {")]
+                self.assertTrue(traces and all(t["backend"] == "cranelift" and not t["llvm"]
+                                               and not t["llvm_items"] for t in traces))
+                self.assertGreaterEqual(sum(t["rattle_functions"] for t in traces), 47)
+
     def test_vector_and_assembly(self):
         self.require_clif()
         (self.root / "src/main.rs").write_text("""
