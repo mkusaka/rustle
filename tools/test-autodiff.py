@@ -398,12 +398,14 @@ cmd = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "--crate-name
 enable = "-Zautodiff=Enable"
 env = dict(os.environ, RUSTC_BOOTSTRAP="1")
 with tempfile.TemporaryDirectory() as directory:
-    exe = Path(directory) / "probe"
     for opt in ("0", "3"):
+        # Neither output may be inherited from an earlier optimization level.
+        exe = Path(directory) / f"probe-{opt}"
+        obj = Path(directory) / f"primal-{opt}.o"
         built = subprocess.run([*cmd, enable, "-Copt-level=" + opt, "-Clinker=gcc",
                        "-Coverflow-checks=" + ("yes" if opt == "0" else "no"),
                         "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "-Ccodegen-units=1",
-                        "--emit=obj=primal.o,link=probe", "-"],
+                        f"--emit=obj={obj.name},link={exe.name}", "-"],
                        cwd=directory, env=env, text=True, input=POSITIVE, capture_output=True)
         if built.returncode:
             print("Derivative probe", built.returncode,
@@ -426,8 +428,16 @@ with tempfile.TemporaryDirectory() as directory:
             raise SystemExit("Unexpected wrapping counter result")
         # Check the emitted Rust object separately from the host sysroot.
         # No compiler clone suffix or LLVM payload belongs in this unit.
-        obj = Path(directory) / "primal.o"
+        if not obj.is_file():
+            raise SystemExit(f"Missing derivative object at level {opt}")
+        header = subprocess.check_output(["readelf", "-Wh", obj], text=True,
+                                         env=dict(env, LC_ALL="C"))
+        if not re.search(r"^\s*Type:\s+REL\b", header, re.MULTILINE):
+            raise SystemExit(f"Expected a relocatable derivative object at level {opt}")
         names = subprocess.check_output(["readelf", "-Ws", obj], text=True).lower()
+        if not any(len(row) >= 8 and row[3] == "func" and row[6].isdigit()
+                   for row in map(str.split, names.splitlines())):
+            raise SystemExit(f"No defined function in derivative object at level {opt}")
         sections = subprocess.check_output(["readelf", "-WS", obj], text=True).lower()
         if "enzyme" in names or "llvm." in names or ".llvmbc" in sections or ".llvm.lto" in sections:
             raise SystemExit("Unexpected LLVM or Enzyme artifact in generated derivative object")

@@ -243,6 +243,41 @@ fi
 python3 "$tools/test-ohm-resident.py" "$root" || probe_failure resident
 "$tools/test-ohm-cargo.sh" "$root" "$rustle" "$root/bin/cargo" --cli || probe_failure cargo
 python3 "$tools/test-ohm-instrumentation.py" "$root" || probe_failure instrumentation
+# These probes must run with the freshly installed compiler and its own
+# backend. Keep compiler diagnostics and fixture paths in the private build.
+probes="$work/backend-probes"
+mkdir -m 700 "$probes"
+ohm_probe() {
+    local name=$1
+    shift
+    if (cd "$probes" && export LD_LIBRARY_PATH="$root/lib:$lib/lib" RUSTC_BOOTSTRAP=1 LC_ALL=C && "$@") \
+            >"$probes/$name.log" 2>&1; then
+        printf 'Ohm probe passed [%s]\n' "$name"
+    else
+        probe_failure "$name"
+    fi
+}
+ohm_direct() {
+    local fixture=$1 level=$2
+    shift 2
+    "$root/bin/rustc" "-Zcodegen-backend=$plugin" --edition=2024 "-Copt-level=$level" \
+        -Clinker=gcc -Clinker-features=-lld -Clink-arg=-fuse-ld=bfd "$@" \
+        "$tools/test-$fixture.rs" -o "$fixture-$level" && "./$fixture-$level"
+}
+for level in 0 3; do
+    ohm_probe "direct-fixed-$level" ohm_direct direct-fixed "$level" --cfg rustle_wide
+    ohm_probe "direct-cmp-$level" ohm_direct direct-cmp "$level"
+done
+ohm_probe autodiff python3 "$tools/test-autodiff.py" "$root/bin/rustc" "$plugin"
+ohm_probe xray python3 "$tools/xray-test.py" "$root/bin/rustc" "$plugin"
+ohm_probe cpu-models python3 - "$tools/test-cpu-cfg.py" "$root/bin/rustc" "$plugin" <<'PY'
+import os
+import runpy
+import sys
+
+_, script, rustc, backend = sys.argv
+runpy.run_path(script)["check_models"]([rustc, f"-Zcodegen-backend={backend}"], dict(os.environ))
+PY
 python3 "$tools/test-ohm-build-std.py" "$root" "${edits[@]}" || probe_failure build-std
 python3 "$tools/test-ohm-cargo-edits.py" "$root" "$sysroot/bin/cargo" "${edits[@]}" || probe_failure edits
 if [[ -n ${RUSTLE_STAGE0_CLIF:-} && ( ${GITHUB_ACTIONS:-} == true || $paired == 1 ) ]]; then
