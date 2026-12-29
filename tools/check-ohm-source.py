@@ -74,6 +74,8 @@ def stage(source, root):
 
 def wire(source, manifest):
     names = re.findall(r"^extern crate (rustc_\w+);", read(source, f"{CLIF}/src/lib.rs"), re.M)
+    # emutls.py provides the backend link hook after manifest wiring.
+    names.append("rustc_metadata")
     require("rustc_driver" in names and "rustc_codegen_llvm" not in names, "Unexpected compiler imports")
     # Verify that the standalone build can wire every compiler dependency
     # to this fork rather than resolving rustc_private from the seed.
@@ -134,7 +136,7 @@ def main():
         lock = (TOOLS / "ohm-host.lock").read_bytes()
         require(version(lock.decode()) == locked, "Ohm Cranelift lock version mismatch")
         require(hashlib.sha256(lock).hexdigest() ==
-                "5610d4a469326e43e5501a0dca379c0183ed768c08d0e8968ec9e9dedd604a2c",
+                "af1fb6f7c0f639cc10962b7ca75c1d8388c77ab292805ef17af65f5cca989e94",
                 "Regenerate the pinned Ohm host lock and verify its graph")
         print(f"Verified the standalone Ohm host lock for Cranelift {locked}.")
     return 0

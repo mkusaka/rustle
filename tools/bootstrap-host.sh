@@ -164,6 +164,8 @@ import re
 from pathlib import Path
 root = Path("compiler-src/compiler/rustc_codegen_cranelift")
 deps = re.findall(r"^extern crate (rustc_\w+);", (root/"src/lib.rs").read_text(), re.M)
+# emutls.py supplies a link hook using EncodedMetadata after wiring.
+deps.append("rustc_metadata")
 assert "rustc_driver" in deps and "rustc_codegen_llvm" not in deps
 paths = "\n".join(f'{d} = {{ path = "../{d}" }}' for d in deps)
 manifest = root/"Cargo.toml"

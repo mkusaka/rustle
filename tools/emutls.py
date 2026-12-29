@@ -119,3 +119,40 @@ replace("global_asm.rs", anchor, anchor + """
                         if crate::constant::rustle_emutls(tcx) {
                             tcx.dcx().fatal("assembly symbol operands are unsupported for emulated TLS");
                         }""")
+
+# rustc decorates exported TLS names for emutls, but carries their original
+# TLS kind into symbols.o. BFD rejects those undefined STT_TLS symbols when
+# the archive supplies ordinary writable descriptor objects. Normalize only
+# this linker's copy, including for a separate -Zlink-only invocation.
+replace("lib.rs", "extern crate rustc_middle;", "extern crate rustc_metadata;\nextern crate rustc_middle;")
+anchor = "    fn join_codegen("
+replace("lib.rs", anchor, """    fn link(
+        &self,
+        sess: &Session,
+        modules: CompiledModules,
+        mut info: CrateInfo,
+        metadata: rustc_metadata::EncodedMetadata,
+        outputs: &OutputFilenames,
+    ) {
+        use rustc_middle::middle::exported_symbols::SymbolExportKind;
+        if sess.tls_model() == rustc_target::spec::TlsModel::Emulated
+            && sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
+        {
+            for (name, kind) in info.linked_symbols.values_mut().flatten() {
+                if name.starts_with("__emutls_v.") && matches!(*kind, SymbolExportKind::Tls) {
+                    *kind = SymbolExportKind::Data;
+                }
+            }
+        }
+        rustc_codegen_ssa::back::link::link_binary(
+            sess,
+            &rustc_codegen_ssa::back::archive::ArArchiveBuilderBuilder,
+            modules,
+            info,
+            metadata,
+            outputs,
+            self.name(),
+        );
+    }
+
+""" + anchor)
