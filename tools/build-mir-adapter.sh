@@ -95,6 +95,7 @@ for marker in 'self.rustle_offsets.push(' 'self.rustle_returns.clear();' \
 done
 
 inputs=()
+patched_quick=0
 for crate in $({ crates compiler/cli/verified; crates compiler/backend/build/objects; } | awk '!seen[$0]++'); do
     [[ $crate != compiler/cli/verified ]] || continue
     file=$(root "$crate")
@@ -103,9 +104,11 @@ for crate in $({ crates compiler/cli/verified; crates compiler/backend/build/obj
         [[ $file == compiler/limits/src/lib.rt ]] || { echo "unexpected limits root" >&2; exit 1; }
         file="$tmp/limits/lib.rt"
     fi
-    if [[ $crate == compiler/backend/codegen/quick ]]; then
-        [[ $file == compiler/backend/codegen/quick/src/lib.rt ]] || exit 1
+    # This target's Bazel label ends in :flat. Match the resolved root
+    # instead of assuming its directory is the full crate label.
+    if [[ $file == compiler/backend/codegen/quick/src/lib.rt ]]; then
         file="$flat/lib.rt"
+        patched_quick=1
     fi
     spec="$(name "$crate")=$file"
     for dep in $(dependencies "$crate"); do
@@ -113,6 +116,10 @@ for crate in $({ crates compiler/cli/verified; crates compiler/backend/build/obj
     done
     inputs+=("$spec")
 done
+if [[ $patched_quick != 1 ]]; then
+    echo "missing Quick crate in Rattle build graph" >&2
+    exit 1
+fi
 cp "$adapter" "$tmp/main.rt"
 cp "$(dirname "$adapter")/hosted.rt" "$tmp/hosted.rt"
 inputs+=("rustle_adapter=$tmp/main.rt,core,std,base,cli,codegen,limits,mir,backend,pool,objects,mir_library,link,o3_worker,flat,layout,x64_backend")
