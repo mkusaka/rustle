@@ -21,6 +21,10 @@ unsafe extern "llvm-intrinsic" {
     fn hadd(x: Floats, y: Floats) -> Floats;
     #[link_name = "llvm.x86.sse2.pslli.d"]
     fn shift(x: Words, count: i32) -> Words;
+    #[link_name = "llvm.x86.sse2.psrli.d"]
+    fn logical(x: Words, count: i32) -> Words;
+    #[link_name = "llvm.x86.sse2.psrai.d"]
+    fn arithmetic(x: Words, count: i32) -> Words;
 }
 
 #[target_feature(enable = "sse3")]
@@ -56,6 +60,10 @@ fn main() {
         for count in black_box([-1, 0, 1, 7, 31, 32, 255, 256, 257, i32::MAX]) {
             let got: [u32; 4] = transmute(shift(Words(x), count));
             assert_eq!(got, x.map(|v| v.checked_shl(count as u32).unwrap_or(0)));
+            let unsigned: [u32; 4] = transmute(logical(Words(x), count));
+            assert_eq!(unsigned, x.map(|v| v.checked_shr(count as u32).unwrap_or(0)));
+            let signed: [i32; 4] = transmute(arithmetic(Words(x), count));
+            assert_eq!(signed, x.map(|v| (v as i32) >> (count as u32).min(31)));
         }
         let direct: [u32; 4] = transmute(shift(Words(x), 7));
         let public: [u32; 4] = transmute(_mm_slli_epi32::<7>(transmute::<[u32; 4], __m128i>(x)));

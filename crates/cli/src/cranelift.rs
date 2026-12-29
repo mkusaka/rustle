@@ -224,6 +224,20 @@ pub fn check_flags<'a>(flags: &'a [String], abort: bool, version: &str) -> Resul
         return Err("unsupported target".into());
     }
     for (i, arg) in flags.iter().enumerate() {
+        let emit = if i > 0 && flags[i - 1] == "--emit" {
+            Some(arg.as_str())
+        } else {
+            arg.strip_prefix("--emit=")
+        };
+        if let Some(kinds) = emit
+            && !(i == 5 && autocfg_probe(flags))
+            && kinds.split(',').any(|item| {
+                let kind = item.split_once('=').map_or(item, |(name, _)| name);
+                matches!(kind, "llvm-ir" | "llvm-bc")
+            })
+        {
+            return Err("Cranelift cannot emit LLVM IR or bitcode".into());
+        }
         if arg == "--" || arg.starts_with("--sysroot") || arg.starts_with('@') {
             return Err("conflicting sysroot or response file in Cranelift flags".into());
         }
@@ -405,10 +419,31 @@ fn autocfg_probe(flags: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn reject_llvm_outputs_even_when_mixed_with_supported_kinds() {
+        for flag in [
+            "--emit=llvm-ir",
+            "--emit=link,llvm-bc=out.bc",
+            "--emit llvm-ir=x.ll,obj",
+        ] {
+            let args = flag
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert!(super::check_flags(&args, false, "").is_err());
+        }
+        let args = ["--emit=obj=llvm-ir,metadata".to_owned()];
+        assert!(super::check_flags(&args, false, "").is_ok());
+    }
+
+    #[test]
     fn only_autocfg_stdin_probes_discard_ir() {
         let mut args = "--crate-name autocfg_0123456789abcdef_19 --crate-type=lib --out-dir target --emit=llvm-ir --edition 2021 -"
             .split_whitespace().map(str::to_owned).collect::<Vec<_>>();
         assert!(super::autocfg_probe(&args));
+        assert!(super::check_flags(&args, false, "").is_ok());
+        let mut extra = args.clone();
+        extra.insert(extra.len() - 1, "--emit=llvm-ir".into());
+        assert!(super::check_flags(&extra, false, "").is_err());
         args[1] = "autocfg_example".into();
         assert!(!super::autocfg_probe(&args));
         args[1] = "autocfg_0123456789abcdef_19".into();

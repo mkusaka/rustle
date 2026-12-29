@@ -102,6 +102,10 @@ def check_clif_flags(flags, env):
     mcount = line.endswith(" (rustle-mcount-v1)")
     markers = line.split()
     for i, flag in enumerate(flags):
+        if flag.startswith("--emit=") or (i and flags[i - 1] == "--emit"):
+            kinds = flag.removeprefix("--emit=")
+            if any(item.partition("=")[0] in ("llvm-ir", "llvm-bc") for item in kinds.split(",")):
+                raise Error("Cranelift cannot emit LLVM IR or bitcode")
         if flag == "--" or flag.startswith(("--sysroot", "--test-builder", "@")):
             raise Error("conflicting sysroot, test builder or response file in Cranelift flags")
         value = codegen_arg(flag)
