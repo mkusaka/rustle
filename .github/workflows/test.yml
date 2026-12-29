@@ -192,9 +192,14 @@ jobs:
       - name: Compare revision matrices, linked binaries and upstream output fixtures
         if: startsWith(github.ref, 'refs/heads/ci/language-all-') || startsWith(github.ref, 'refs/heads/ci/language-results-')
         run: |
+          status=0
           for suite in panics libtest check-run-results revisions build-pass; do
-            python3 tools/test-rust-run-pass.py "$RUSTLE_HOST_ARCHIVE" "--$suite"
+            python3 tools/test-rust-run-pass.py "$RUSTLE_HOST_ARCHIVE" "--$suite" || status=1
           done
+          exit "$status"
+      - name: Check x86-64 ELF emission for upstream compiler fixtures
+        if: success() && (startsWith(github.ref, 'refs/heads/ci/language-all-') || startsWith(github.ref, 'refs/heads/ci/language-objects-'))
+        run: python3 tools/test-rust-objects.py "$RUSTLE_HOST_ARCHIVE" target/host/bin/rustc target/host/lib/rustlib/x86_64-unknown-linux-gnu/codegen-backends/librustc_codegen_cranelift-*.so
       - name: Compare additional standalone run-pass fixtures with LLVM
         if: startsWith(github.ref, 'refs/heads/ci/language-all-')
         run: python3 tools/test-rust-run-pass.py "$RUSTLE_HOST_ARCHIVE" --additional

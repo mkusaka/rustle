@@ -442,6 +442,10 @@ def read_cases(archive, cases, rust_aux=None):
         names.add("auxiliary/rust_test_helpers.c")
     if any(case in AUXILIARY for case in cases):
         names.update(("auxiliary/minisimd.rs", "auxiliary/rust_test_helpers.c"))
+    return extract_sources(archive, names)
+
+
+def extract_sources(archive, names):
     with archive.open("rb") as stream, tempfile.TemporaryDirectory() as folder:
         if hashlib.file_digest(stream, "sha256").hexdigest() != SHA256:
             raise RuntimeError("Rust source archive checksum mismatch")
@@ -452,7 +456,7 @@ def read_cases(archive, cases, rust_aux=None):
                                  "--no-recursion", "--occurrence=1", "--", *files],
                                 cwd=folder, stdin=stream, capture_output=True)
         if result.returncode:
-            raise RuntimeError("Cannot extract run-pass fixtures")
+            raise RuntimeError("Cannot extract Rust fixtures")
         return {name: (Path(folder) / name).read_bytes() for name in names}
 
 
