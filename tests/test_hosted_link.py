@@ -27,7 +27,7 @@ class MixedLink(unittest.TestCase):
                    RUSTLE_ENGINE="hosted", RUSTLE_MODE="daemon", RUSTLE_LINK_TRACE=str(trace),
                    RUSTLE_SOCKET=str(root / "ipc" / "worker"), CARGO_INCREMENTAL="1")
         if library:
-            env["RUSTLE_TIMINGS"] = "1"
+            env.update(RUSTLE_TIMINGS="1", RUSTLE_PREWRITE="1")
         self.addCleanup(subprocess.run, [ROOT / "bin/rustle-driver", "daemon", "stop"],
                         env={**env, "RUSTLE_ENGINE": "direct"}, capture_output=True, timeout=10)
         (root / "Cargo.toml").write_text('[package]\nname="leaf_demo"\nversion="0.1.0"\nedition="2021"\n')
@@ -57,6 +57,9 @@ class MixedLink(unittest.TestCase):
             self.assertEqual(events[-1]["hit"], hit, events[-1])
             if hit:
                 self.assertEqual(events[-1]["changed"], 1)
+                self.assertGreaterEqual(events[-1]["prepared_bytes"], 0)
+                if not library:
+                    self.assertEqual(events[-1]["prepared_bytes"], 0)
                 for name in ("link_setup_ns", "link_exchange_ns"):
                     if library:
                         self.assertGreater(events[-1][name], 0)

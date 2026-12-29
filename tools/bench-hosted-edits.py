@@ -60,6 +60,29 @@ fn edit_probe() {
     return root, path, edits, args
 
 
+def link_bytes(event):
+    # Preparation is attributed to the hit consuming the image. It is not
+    # a foreground copy, and old daemons never prepared a background image.
+    values = {name: event[name] for name in ("patch_bytes", "copied_bytes", "cloned_bytes")}
+    values["prepared_bytes"] = event.get("prepared_bytes", 0)
+    if any(type(n) is not int or n < 0 for n in values.values()):
+        raise RuntimeError("invalid link byte count")
+    return values
+
+
+def link_summary(hits):
+    sizes = [link_bytes(event) for event in hits]
+    result = dict(prepared_hits=sum(row["prepared_bytes"] > 0 for row in sizes))
+    if sizes:
+        result["median_bytes_per_hit"] = {
+            field: statistics.median(row[field] for row in sizes) for field in sizes[0]
+        }
+        result["total_bytes_on_hits"] = {
+            field: sum(row[field] for row in sizes) for field in sizes[0]
+        }
+    return result
+
+
 def run(case, mode, env, step, link):
     root, source, edits, args = case
     text, expected = edits[step]
@@ -102,6 +125,8 @@ def run(case, mode, env, step, link):
         event, = events
         if event["hit"] and event["changed"] != 1:
             raise RuntimeError(f"{label} expected exactly one changed function")
+        if event["hit"]:
+            result.update(link_bytes(event))
         result.update(hit=event["hit"], changed=event.get("changed", 0),
                       sent=sum(e["sent"] for e in leaves), reused=sum(e["reused"] for e in leaves))
     return result
@@ -118,7 +143,7 @@ def measure(root, name, options, env):
         environment = runpy.run_path(str(ROOT / "tools/check-portable-edits.py"))["environment"]
         compiler = environment(options.host.resolve(strict=True), options.portable.resolve(strict=True), False)
     daemon = dict(compiler, RUSTLE_MODE="daemon", RUSTLE_SOCKET=str(root / "ipc" / "d"),
-                  RUSTLE_LINK_TRACE=str(link))
+                  RUSTLE_LINK_TRACE=str(link), RUSTLE_PREWRITE=os.getenv("RUSTLE_PREWRITE", "0"))
     runners = {"llvm": env, "hosted": compiler, "daemon": daemon}
     try:
         for step in range(n + 1):
@@ -143,6 +168,8 @@ def measure(root, name, options, env):
                       p95_ms=round(times[math.ceil(n * .95) - 1], 2),
                       quick_per_edit=counts.pop())
         if mode == "daemon":
+            result["prewrite"] = daemon["RUSTLE_PREWRITE"] == "1"
+            result.update(link_summary([row for row in rows if row["hit"]]))
             result.update({k: sum(r[k] for r in rows) for k in ("hit", "changed", "sent", "reused")})
         if options.portable and mode != "llvm":
             result["mode"] = "cranelift" if mode == "hosted" else "cranelift-daemon"

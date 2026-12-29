@@ -263,6 +263,12 @@ fn identity_prefix(binary: &Path, is_direct: bool) -> io::Result<Sha256> {
         stat.ctime() as i128 * 1_000_000_000 + stat.ctime_nsec() as i128
     ));
     sha.update(sync_policy()?.as_bytes());
+    match env::var_os("RUSTLE_PREWRITE") {
+        None => {}
+        Some(v) if v == "0" => {}
+        Some(v) if v == "1" => sha.update(b"prewrite\0"),
+        _ => return Err(io::Error::other("expected RUSTLE_PREWRITE=0 or 1")),
+    }
     sha.update(if is_direct { b"direct" } else { b"rattle" });
     Ok(sha)
 }

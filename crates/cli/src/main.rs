@@ -701,10 +701,10 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     if !matches!(var("RUSTLE_MODE").as_str(), "" | "oneshot" | "daemon") {
         return Err("unknown RUSTLE_MODE".into());
     }
-    if let Ok(sync) = env::var("RUSTLE_SYNC")
-        && !matches!(sync.as_str(), "0" | "1")
-    {
-        return Err("expected RUSTLE_SYNC=0 or 1".into());
+    for name in ["RUSTLE_SYNC", "RUSTLE_PREWRITE"] {
+        if env::var_os(name).is_some_and(|value| value != "0" && value != "1") {
+            return Err(format!("expected {name}=0 or 1").into());
+        }
     }
     let mut selected = var("RUSTLE_TOOLCHAIN");
     // rustup identifies how the invoking Cargo was selected. An explicit
@@ -946,7 +946,12 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     // harness. Hosted tests can reuse normal dependency and binary artifacts.
     // Bare tests additionally use -Zpanic-abort-tests and stay isolated.
     (testing && !hosted).hash(&mut key);
-    for name in ["RUSTLE_SHARE_GENERICS", "RUSTLE_SOCKET", "RUSTLE_SYNC"] {
+    for name in [
+        "RUSTLE_SHARE_GENERICS",
+        "RUSTLE_SOCKET",
+        "RUSTLE_SYNC",
+        "RUSTLE_PREWRITE",
+    ] {
         var(name).hash(&mut key);
     }
     let mode = if watching && !clif {

@@ -40,6 +40,7 @@ class NativeCli(unittest.TestCase):
             (["--target=wasm32-unknown-unknown"], {}, "target"),
             ([], {"RUSTC_WRAPPER": "other"}, "conflicting"),
             ([], {"RUSTLE_SYNC": "2"}, "RUSTLE_SYNC"),
+            ([], {"RUSTLE_PREWRITE": "2"}, "RUSTLE_PREWRITE"),
             ([], {"RUSTLE_OHM_MIR": "1"}, "Ohm compiler"),
             ([], {"RUSTLE_MODE": "unrecognized"}, "RUSTLE_MODE"),
             ([], {"RUSTLE_TOOLCHAIN": "nonexistent-rustle-toolchain"}, "not installed"),
@@ -67,6 +68,7 @@ class NativeCli(unittest.TestCase):
         fresh_dir = artifact(RUSTLE_SYNC="0")
         self.assertNotEqual(first["executable"], fresh_dir["executable"])
         self.assertFalse(fresh_dir["fresh"])
+        self.assertNotEqual(artifact(RUSTLE_PREWRITE="1")["executable"], first["executable"])
         self.assertEqual(artifact()["executable"], first["executable"])
         self.invoke("run", "--offline", "--", "--release", "two words", expected=42)
 

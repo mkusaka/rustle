@@ -66,13 +66,16 @@ class DriverIdentityTests(unittest.TestCase):
             second.write_bytes(b"beta")
             main = runpy.run_path(str(driver))["main"]
 
-            def identity():
+            def identity(prewrite="0"):
                 with patch.dict(os.environ, RUSTLE_ENGINE="direct", RUSTLE_MIR_ADAPTER=sys.executable,
-                                RUSTLE_SYNC="1"), patch.object(daemon, "serve") as serve:
+                                RUSTLE_SYNC="1", RUSTLE_PREWRITE=prewrite), patch.object(daemon, "serve") as serve:
                     main(["daemon", "serve"])
                     return serve.call_args.kwargs["identity"]
 
             initial = identity()
+            self.assertNotEqual(identity("1"), initial)
+            with self.assertRaisesRegex(ValueError, "RUSTLE_PREWRITE"):
+                identity("yes")
             renamed = second.rename(modules / "c.py")
             self.assertNotEqual(identity(), initial)
             renamed.rename(second)

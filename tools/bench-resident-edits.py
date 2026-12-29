@@ -76,12 +76,11 @@ def compare(folder, opts, name):
     trace = folder / "links"
     env = environment(opts.host.resolve(strict=True), opts.portable.resolve(strict=True), False)
     env.update(RUSTLE_RESIDENT="1", RUSTLE_MODE="daemon", RUSTLE_SOCKET=str(folder / "ipc/d"),
-               RUSTLE_LINK_TRACE=str(trace))
+               RUSTLE_LINK_TRACE=str(trace), RUSTLE_PREWRITE="1" if opts.prewrite else "0",
+               RUSTLE_SYNC="0" if opts.no_sync else "1")
     command = ["cargo", "rustle", "watch", "--run-tests" if archive else "--run",
                "--offline", "--quiet", "--target", crates["TARGET"], *args[1:]]
     phases = {} if opts.timings else None
-    if opts.no_sync:
-        env["RUSTLE_SYNC"] = "0"
     if opts.timings:
         env["RUSTLE_TIMINGS"] = "1"
     samples = {"llvm": [], "resident-watch": []}
@@ -111,6 +110,8 @@ def compare(folder, opts, name):
     if len(events) != opts.n + 1:
         raise RuntimeError("unexpected link count")
     hits = [event for event in events[1:] if event["hit"]]
+    if any(event["changed"] != 1 for event in hits):
+        raise RuntimeError("expected exactly one changed function per delta link")
     if phases is not None and hits:
         for name in ("link_setup", "link_exchange"):
             phases[name] = [event[name + "_ns"] / 1e6 for event in hits]
@@ -120,18 +121,25 @@ def compare(folder, opts, name):
                    p95_ms=round(sorted(times)[math.ceil(.95 * len(times)) - 1], 2))
         if mode != "llvm":
             row["sync"] = not opts.no_sync
+            row["prewrite"] = opts.prewrite
+            row.update(bench["link_summary"](hits))
             if phases:
                 row["phases"] = {
                     name: dict(samples=len(values), median_ms=round(statistics.median(values), 3))
                     for name, values in sorted(phases.items())
                 }
-                if hits:
-                    row["median_bytes_per_hit"] = {
-                        field: statistics.median(event[field] for event in hits)
-                        for field in ("patch_bytes", "copied_bytes", "cloned_bytes")
-                    }
             row["delta_links"] = len(hits)
         print(json.dumps(row), flush=True)
+
+
+def comparisons(opts, ref):
+    # Only the synchronized timing pass gets a second, otherwise identical
+    # sample set. Each run uses a new daemon, socket, target and cold build.
+    runs = [opts]
+    if (opts.timings and not opts.no_sync and not opts.prewrite
+            and ref.startswith("refs/heads/ci/perf-")):
+        runs.append(argparse.Namespace(**{**vars(opts), "prewrite": True}))
+    return runs
 
 
 if __name__ == "__main__":
@@ -140,6 +148,11 @@ if __name__ == "__main__":
     parser.add_argument("--package", choices=("std", "shlex"), action="append")
     parser.add_argument("--no-sync", action="store_true",
                         help="skip Rustle file fsync for a separate development-mode comparison")
+    prewrite = os.getenv("RUSTLE_PREWRITE", "0")
+    if prewrite not in ("0", "1"):
+        parser.error("expected RUSTLE_PREWRITE=0 or 1")
+    parser.add_argument("--prewrite", action="store_true", default=prewrite == "1",
+                        help="prepare the next link image off the edit path")
     parser.add_argument("--timings", action="store_true", help="report per-edit backend phase medians")
     parser.add_argument("--fetch", action="store_true")
     parser.add_argument("--portable", type=Path, default=ROOT / "target/portable")
@@ -147,6 +160,10 @@ if __name__ == "__main__":
     opts = parser.parse_args()
     if not 1 <= opts.n <= 799:
         parser.error("expected 1..799 edits")
+    if opts.prewrite and opts.no_sync:
+        parser.error("--prewrite requires synchronized publication")
+    runs = comparisons(opts, os.getenv("GITHUB_REF", ""))
     for name in opts.package or ("std", "shlex"):
-        with tempfile.TemporaryDirectory() as tmp:
-            compare(Path(tmp), opts, name)
+        for options in runs:
+            with tempfile.TemporaryDirectory() as tmp:
+                compare(Path(tmp), options, name)

@@ -51,7 +51,13 @@ def main(args):
     sync = os.getenv("RUSTLE_SYNC", "1")
     if sync not in ("0", "1"):
         raise ValueError("expected RUSTLE_SYNC=0 or 1")
-    digest.update(sync.encode() + engine.encode())
+    prewrite = os.getenv("RUSTLE_PREWRITE", "0")
+    if prewrite not in ("0", "1"):
+        raise ValueError("expected RUSTLE_PREWRITE=0 or 1")
+    digest.update(sync.encode())
+    if prewrite == "1":
+        digest.update(b"prewrite\0")
+    digest.update(engine.encode())
     # Match rustle-transport's byte order and framing, including literal .py.
     modules = sorted((ROOT / "rustle").glob("*.py"), key=os.fsencode)
     for file in [Path(__file__).resolve(), *modules]:
