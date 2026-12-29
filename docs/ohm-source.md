@@ -1,0 +1,95 @@
+# Building the Ohm compiler from source
+
+The source check uses Python 3.11+ and a local Git object database or
+an unpacked archive. It reads [Ohm 1.100.0-18](https://github.com/astral-experiments/ohm-rust/tree/0b38077174b1df40ae83c6f02897361f5af1d321)
+by commit, even when another branch is checked out. No development
+metadata from a binary Ohm installation is required.
+
+For an archive, unpack the [pinned source](https://codeload.github.com/astral-experiments/ohm-rust/tar.gz/0b38077174b1df40ae83c6f02897361f5af1d321)
+and set `OHM_SOURCE` to the directory containing `compiler/`. Keep
+`Cargo.lock`, `src/version`, `src/stage0`, `src/bootstrap/src/core/build_steps/compile.rs`
+and the compiler subtree. Each consumed archive file is verified against
+the SHA-256 digest in `tools/ohm-inputs.json`. A local directory containing
+just those 88 inputs at their original paths is sufficient.
+
+```sh
+python3 tools/check-ohm-source.py "$OHM_SOURCE"
+python3 tools/check-ohm-source.py "$OHM_SOURCE" --seed target/host --require-lock
+```
+
+The first command verifies compiler manifests, Cranelift imports and
+two source transformations in a disposable directory. The second
+also runs the specified compiler's version probe and checks the revision and
+digest of the standalone Ohm lock. Passing this check does not establish that
+the compiler builds or that its dependencies are LLVM-free.
+
+## Build entry points
+
+- [Ohm bootstrap](https://github.com/astral-experiments/ohm-rust/blob/0b38077174b1df40ae83c6f02897361f5af1d321/src/bootstrap/src/core/build_steps/compile.rs)
+  builds `compiler/rustc/Cargo.toml` and separately exposes
+  `rustc_codegen_cranelift` and `cg_clif` as aliases for the Cranelift
+  backend. Its own [stage0](https://github.com/astral-experiments/ohm-rust/blob/0b38077174b1df40ae83c6f02897361f5af1d321/src/stage0)
+  is Rust 1.99.0. A Rustle seed built from the newer pinned nightly
+  still needs compiler compatibility testing.
+- The equivalent Rustle standalone build would use a private Cargo
+  workspace with `rustc-main` and `rustc_codegen_cranelift`, explicit
+  compiler path dependencies for the latter, and its `unwinding` and
+  `inline_asm_sym` features. Omit `rustc-main/llvm` and set
+  `CFG_DEFAULT_CODEGEN_BACKEND=cranelift` for the new compiler. These
+  settings alone do not select the backend used by the seed.
+- The Ohm backend's own Cargo.lock pins Cranelift 0.135.0. Rustle's
+  tools/host.lock selects 0.137.5. The combined Ohm workspace uses the
+  separate 343-package graph in `tools/ohm-host.lock`. The remaining
+  Cranelift transformations still need to be ported. Ohm already deduplicates outgoing mono-item edges and exposes
+  `UsageMap::used_items`. Skip Rustle's host-mono.patch on this fork.
+  Its size estimate query also uses `InstanceKind`, so the isolated
+  preflight selects the Ohm anchors in host-asm.py.
+
+Any eventual native Rustle plugin and sysroot must be rebuilt for that
+Ohm driver. Mixing the pinned upstream plugin with a fork's driver
+would cross the rustc-private ABI boundary.
+
+## Resolving the standalone host lock
+
+```sh
+python3 tools/ohm-lock.py "$OHM_SOURCE" ohm.seed.lock --seed-only
+python3 tools/ohm-lock.py "$OHM_SOURCE" ohm.host.lock
+cmp ohm.host.lock tools/ohm-host.lock
+```
+
+The first command accepts a Git tree or a checked archive and needs Python only. It reads the compiler
+workspace lock and the separate Cranelift lock from the same commit,
+keeps dependencies reachable from the two compiler roots, and wires
+the backend to the fork's compiler crates. It prefers the higher
+compatible numeric version for overlapping packages. The provisional
+graph contains 346 packages. Its SHA-256 is
+`09d3a344cc76719f24d44f649f4694c867e17c49352b40426fc05d9b456d86c7`.
+This file is a resolver input. Cargo still needs to check version
+constraints and remove features that came from other workspace members.
+
+The second command requires Cargo and an offline registry cache containing
+the selected crates and index entries. It constructs a temporary
+manifest-only workspace and runs Cargo metadata twice, the second time
+with `--locked`. It checks registry versions and checksums against the
+seed and rejects active LLVM edges from either build root. Optional
+LLVM packages can still appear in Cargo.lock. Neither invocation runs
+build scripts or compiles Rust code. Both refuse to overwrite an existing
+output. A validated lock is specific to the isolated compiler workspace
+and does not replace Rustle's upstream host.lock.
+
+## Cargo cache options
+
+The resolver is offline by default. Choose one of these alternatives
+when the required packages are missing locally.
+
+```sh
+python3 tools/ohm-lock.py "$OHM_SOURCE" ohm.host.lock --fetch
+python3 tools/ohm-lock.py "$OHM_SOURCE" ohm.host.lock --vendor "$VENDOR_DIR"
+```
+
+`--fetch` enables a single `cargo fetch --locked` for the Linux x86-64
+target only after Cargo reports a missing offline package. It checks the pinned
+standalone lock against both upstream graphs before fetching and
+retries metadata offline. `--vendor` uses an
+existing standard Cargo vendor directory with a temporary source
+replacement. It never requests a network fetch.
