@@ -478,13 +478,15 @@ pub fn check_flags<'a>(
             && flags
                 .iter()
                 .any(|s| s == "--print" || s.starts_with("--print="));
-        let output = if object {
-            has("(rustle-obj-lto-v1)") && !split && !dylib_lto
+        let output = if object || assembly {
+            (!object || has("(rustle-obj-lto-v1)"))
+                && (!assembly || has("(rustle-asm-lto-v1)"))
+                && !split
+                && !dylib_lto
         } else {
             lto_link
         };
         let supported = output
-            && !assembly
             && (kinds.is_empty()
                 || kinds == ["bin"]
                 || flags.iter().any(|s| s == "--test")

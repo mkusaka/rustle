@@ -192,7 +192,16 @@ thread IDs in order of first appearance, preserving the thread names,
 source locations and messages.
 Only the Rustle build and execution undergo the loader audit for LLVM,
 Clang and LLD. The driver also checks Rustle's codegen trace for every
-case. This selection excludes multi-revision and auxiliary-crate tests.
+case. The default selection excludes multi-revision and auxiliary-crate tests.
+
+Add `--auxiliary` for 60 more comparisons. These include 33 ABI tests
+linked against Rust's upstream C helpers, 24 SIMD tests using the
+upstream `minisimd.rs`, both revisions of `asm/cfg.rs` and the x86-64
+revision of `asm/label-operand.rs`. The driver builds the C helpers
+with GCC and gcc-ar under the same loader audit and links the same
+archive into both binaries. GNU tar extracts just the selected files
+from the checksum-verified source archive. Only the LLVM control needs
+the pinned nightly installed in rustup. No default toolchain is needed.
 
 ## Comparing x86 intrinsics
 

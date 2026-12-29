@@ -130,6 +130,24 @@ LD_LIBRARY_PATH="$host/lib:$lib/lib" \
 This optional comparison needs `rust-src` and the stock nightly. It omits
 the property suites that depend on `proptest` and `test_helpers`.
 
+### Cargo workspace and property tests
+
+Run the upstream portable SIMD workspace, including its test helpers and
+locked dependencies. The first invocation can take several minutes per
+test binary. Use an explicit test target for a smaller check.
+
+```sh
+python3 tools/test-simd-workspace.py --fetch --test layout
+python3 tools/test-simd-workspace.py --fetch
+```
+
+The default set includes layout, pointers, masked loads and stores, dynamic
+swizzles, mask operations and f16 and f32 arithmetic. Each build uses its
+own target directory. The driver compares test names and outcomes within
+each target and audits the Rustle side for LLVM loads. It leaves test
+generation to the upstream harness. Matching outcomes do not establish
+exhaustive coverage of floating-point inputs.
+
 ### Streaming UTF-8 validation
 
 On a Linux host with AVX2 and SSE4.2, run the 13 integration tests from

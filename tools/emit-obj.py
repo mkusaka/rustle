@@ -121,7 +121,11 @@ source.write_text(text)
 replace('tcx.sess.opts.output_types.contains_key(&OutputType::Object),',
         '''(tcx.sess.opts.output_types.contains_key(&OutputType::Object)
                 || tcx.sess.opts.output_types.contains_key(&OutputType::Assembly)),''')
-replace('        compiled\n    }\n\n    fn serialize_module', '''        if config.emit_asm && merge_asm {
+replace('        compiled\n    }\n\n    fn serialize_module', '''        // Graph LTO emits one listing from the final relocatable object.
+        // A standalone rlib skips graph LTO and must still emit here.
+        let graph_asm = matches!(cgcx.lto, rustc_session::config::Lto::Thin | rustc_session::config::Lto::Fat)
+            && !matches!(cgcx.crate_types.as_slice(), [rustc_structures::CrateType::Rlib]);
+        if config.emit_asm && merge_asm && !graph_asm {
             let output = cgcx.output_filenames.temp_path_for_cgu(OutputType::Assembly, &compiled.name);
             if let Err(err) = rustle_emit_asm(compiled.object.as_ref().unwrap(), &output) {
                 return rustle_failed_module(shared_emitter, compiled.name, compiled.kind,

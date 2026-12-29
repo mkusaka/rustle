@@ -386,8 +386,15 @@ dependencies selected by rustc for LTO. With `--emit=obj` alone, rustc can
 leave external symbols for a later linker. Rlib-only invocations still
 defer graph LTO. Cargo can emit a native object alongside its rlib using the
 automatic `-Clinker-plugin-lto` producer flag. External plugin paths remain
-unsupported. Split DWARF, assembly emission and `-Zdylib-lto` cannot be
-combined with graph LTO object output.
+unsupported.
+
+With `(rustle-asm-lto-v1)`, replace `--emit=obj=app.o` above with
+`--emit=asm=app.s` to get one GNU assembler listing of the merged object.
+The listing uses byte and relocation directives with a commented
+disassembly. Run `as --64 -o app.o app.s` to reassemble it. Including a
+link can make this file large because it includes standard library code.
+Graph LTO object and assembly requests require split DWARF to be off and
+do not support `-Zdylib-lto`.
 
 Both modes require native ELF inputs. Ordinary ThinLTO links use separate objects.
 Fat mode normally merges optimized objects with `ld.bfd -r`. With packed or

@@ -8,7 +8,6 @@ from pathlib import Path
 import re
 import runpy
 import subprocess
-import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -118,44 +117,126 @@ unsized-locals/unsized-index.rs
 unsized-locals/unsized-parameters.rs
 """.split()
 
+# Extra cases require one of two shared upstream files, or a revision.
+AUXILIARY = """
+asm/cfg.rs:reva
+asm/cfg.rs:revb
+asm/label-operand.rs:x86_64
+abi/abi-sysv64-arg-passing.rs
+abi/anon-extern-mod.rs
+abi/c-stack-as-value.rs
+abi/cabi-int-widening.rs
+abi/extern/extern-call-deep.rs
+abi/extern/extern-call-deep2.rs
+abi/extern/extern-call-indirect.rs
+abi/extern/extern-call-scrub.rs
+abi/extern/extern-pass-FiveU16s.rs
+abi/extern/extern-pass-TwoU16s.rs
+abi/extern/extern-pass-TwoU32s.rs
+abi/extern/extern-pass-TwoU64s.rs
+abi/extern/extern-pass-TwoU8s.rs
+abi/extern/extern-pass-char.rs
+abi/extern/extern-pass-double.rs
+abi/extern/extern-pass-empty.rs
+abi/extern/extern-pass-u32.rs
+abi/extern/extern-pass-u64.rs
+abi/extern/extern-return-FiveU16s.rs
+abi/extern/extern-return-TwoU16s.rs
+abi/extern/extern-return-TwoU32s.rs
+abi/extern/extern-return-TwoU64s.rs
+abi/extern/extern-return-TwoU8s.rs
+abi/foreign/foreign-fn-with-byval.rs
+abi/issue-28676.rs
+abi/issues/issue-62350-sysv-neg-reg-counts.rs
+abi/issues/issue-97463-broken-abi-leaked-uninit-data.rs
+abi/mir/mir_codegen_calls_variadic.rs
+abi/numbers-arithmetic/i128-ffi.rs
+abi/statics/static-mut-foreign.rs
+abi/struct-enums/struct-return.rs
+abi/union/union-c-interop.rs
+abi/variadic-ffi.rs
+simd/generics.rs
+simd/intrinsic/float-math-pass.rs
+simd/intrinsic/float-minmax-pass.rs
+simd/intrinsic/generic-arithmetic-pass.rs
+simd/intrinsic/generic-arithmetic-saturating-pass.rs
+simd/intrinsic/generic-as.rs
+simd/intrinsic/generic-bitmask-pass.rs
+simd/intrinsic/generic-bswap-byte.rs
+simd/intrinsic/generic-cast-pass.rs
+simd/intrinsic/generic-cast-pointer-width.rs
+simd/intrinsic/generic-comparison-pass.rs
+simd/intrinsic/generic-elements-pass.rs
+simd/intrinsic/generic-gather-scatter-pass.rs
+simd/intrinsic/generic-reduction-pass.rs
+simd/intrinsic/generic-select-pass.rs
+simd/intrinsic/inlining-issue67557.rs
+simd/intrinsic/ptr-cast.rs
+simd/intrinsic/splat.rs
+simd/issue-39720.rs
+simd/issue-85915-simd-ptrs.rs
+simd/issue-89193.rs
+simd/masked-load-store.rs
+simd/repr_packed.rs
+simd/target-feature-mixup.rs
+""".split()
 
-def read_cases(archive):
-    wanted = {"rustc-nightly-src/tests/ui/" + name: name for name in CASES}
-    with archive.open("rb") as stream:
+
+def read_cases(archive, cases):
+    names = {"ui/" + case.partition(":")[0] for case in cases}
+    if any(case in AUXILIARY for case in cases):
+        names.update(("auxiliary/minisimd.rs", "auxiliary/rust_test_helpers.c"))
+    with archive.open("rb") as stream, tempfile.TemporaryDirectory() as folder:
         if hashlib.file_digest(stream, "sha256").hexdigest() != SHA256:
             raise RuntimeError("Rust source archive checksum mismatch")
         stream.seek(0)
-        sources = {}
-        with tarfile.open(fileobj=stream, mode="r|xz") as tar:
-            for member in tar:
-                # Avoid retaining the full archive index on Python 3.12.
-                tar.members.clear()
-                if member.name in wanted and member.isfile():
-                    sources[wanted.pop(member.name)] = tar.extractfile(member).read()
-                    if not wanted:
-                        break
-    if wanted:
-        raise RuntimeError("Incomplete run-pass archive")
-    return sources
+        # GNU tar skips unrelated entries without indexing the 4 GiB tree.
+        files = ["rustc-nightly-src/tests/" + name for name in sorted(names)]
+        result = subprocess.run(["tar", "-xJf", "-", "--strip-components=2",
+                                 "--no-recursion", "--occurrence=1", "--", *files],
+                                cwd=folder, stdin=stream, capture_output=True)
+        if result.returncode:
+            raise RuntimeError("Cannot extract run-pass fixtures")
+        return {name: (Path(folder) / name).read_bytes() for name in names}
 
 
-def edition(source):
-    # Only self-contained, single-revision tests on x86_64 Linux.
-    directives = re.findall(r"^//@\s*(.+)$", source.decode(), re.M)
+def options(source, revision):
+    directives = re.findall(r"^//@[ \t]*(.+)$", source.decode(), re.M)
     year = "2015"
+    flags = []
     if "run-pass" not in directives:
         raise RuntimeError("Expected a run-pass test")
     for line in directives:
         if match := re.fullmatch(r"edition:\s*(2015|2018|2021|2024)", line):
             year = match[1]
+        elif line.startswith("revisions: ") and revision in line.split()[1:]:
+            flags.append("--cfg=" + revision)
+        elif revision and (target := re.fullmatch(r"\[(\w+)\] only-\1", line)):
+            if revision == target[1] and revision != "x86_64":
+                raise RuntimeError("Wrong assembly test target")
+        elif line in {"compile-flags: --cfg minisimd_const", "compile-flags: --cfg minisimd_const -O",
+                      "compile-flags: -Zmir-opt-level=4"}:
+            flags.extend(line.split()[1:])
         elif line not in {
             "run-pass", "only-x86_64", "only-linux", "only-x86_64-unknown-linux-gnu",
             "needs-asm-support", "needs-threads", "needs-subprocess", "needs-unwind",
             "ignore-backends: gcc", "ignore-android", "ignore-arm", "ignore-aarch64",
+            "ignore-32bit", "ignore-windows", "ignore-msvc", "ignore-emscripten",
         } and not line.startswith(("needs-unwind ", "ignore-i586 ", "ignore-emscripten ",
-                                   "reference: ")):
+                                   "ignore-endian-big ", "ignore-fuchsia ", "reference: ")):
             raise RuntimeError("Unhandled compiletest directive")
-    return year
+    if revision and "--cfg=" + revision not in flags:
+        raise RuntimeError("Missing test revision")
+    return year, flags
+
+
+def build_helpers(root, source, env):
+    (root / "helper.c").write_bytes(source)
+    for command in (["gcc", "-fPIC", "-c", "helper.c", "-o", "helper.o"],
+                    ["gcc-ar", "rcs", "librust_test_helpers.a", "helper.o"]):
+        result = subprocess.run(command, cwd=root, env=env, capture_output=True, timeout=60)
+        if result.returncode:
+            raise RuntimeError("Cannot build upstream C test helpers")
 
 
 def normalize_thread_ids(stderr):
@@ -185,13 +266,23 @@ def build_and_run(root, command, env):
     return (result.stdout, normalize_thread_ids(result.stderr)), build.stderr
 
 
-def compare(source, host, product):
+def compare(case, sources, host, product):
+    name, _, revision = case.partition(":")
+    source = sources["ui/" + name]
+    year, flags = options(source, revision)
+    simd = case in AUXILIARY and name.startswith("simd/")
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
-        (root / "src").mkdir()
-        (root / "src/main.rs").write_bytes(source)
+        # Preserve the test tree for relative #[path] references to minisimd.
+        main = "ui/" + name if simd else "src/main.rs"
+        (root / main).parent.mkdir(parents=True)
+        (root / main).write_bytes(source)
+        if simd:
+            (root / "auxiliary").mkdir()
+            (root / "auxiliary/minisimd.rs").write_bytes(sources["auxiliary/minisimd.rs"])
         (root / "Cargo.toml").write_text(
-            '[package]\nname="ui_probe"\nversion="0.1.0"\nedition="' + edition(source) + '"\n[workspace]\n')
+            f'[package]\nname="ui_probe"\nversion="0.1.0"\nedition="{year}"\n[workspace]\n'
+            f'[[bin]]\nname="ui_probe"\npath="{main}"\n')
         (root / "Cargo.lock").write_text(
             'version = 4\n\n[[package]]\nname = "ui_probe"\nversion = "0.1.0"\n')
         control = {key: val for key, val in os.environ.items()
@@ -201,11 +292,16 @@ def compare(source, host, product):
                                    "LD_DEBUG", "LD_DEBUG_OUTPUT", "LD_LIBRARY_PATH")}
         control.update(CARGO_TARGET_DIR=str(root / "control"), CARGO_INCREMENTAL="0",
                        CARGO_PROFILE_DEV_DEBUG="0")
-        expected, _ = build_and_run(root, ["cargo", AUDIT["NIGHTLY"]], control)
         logs = root / "logs"
         logs.mkdir()
         env = environment(host, product, False)
         env.update(CARGO_INCREMENTAL="0", LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(logs / "loader"))
+        if case in AUXILIARY and name.startswith("abi/"):
+            build_helpers(root, sources["auxiliary/rust_test_helpers.c"], env)
+            flags.append("-Lnative=.")
+        if flags:
+            control["RUSTFLAGS"] = env["RUSTFLAGS"] = " ".join(flags)
+        expected, _ = build_and_run(root, ["cargo", AUDIT["NIGHTLY"]], control)
         actual, diagnostics = build_and_run(root, [host / "bin/cargo", "rustle"], env)
         AUDIT["audit_loader"](logs, True)
         traces = [json.loads(line[8:]) for line in diagnostics.splitlines() if line.startswith(b"rustle: {")]
@@ -221,21 +317,29 @@ def main():
     parser.add_argument("archive", type=Path, help="2026-11-13 rustc-nightly-src.tar.xz")
     parser.add_argument("--host", type=Path, default=ROOT / "target/host")
     parser.add_argument("--portable", type=Path, default=ROOT / "target/portable")
+    parser.add_argument("--auxiliary", action="store_true",
+                        help="also run C ABI, minisimd and assembly revision tests")
     opts = parser.parse_args()
-    sources = read_cases(opts.archive)
+    cases = CASES + (AUXILIARY if opts.auxiliary else [])
+    try:
+        sources = read_cases(opts.archive, cases)
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from None
+    except OSError:
+        raise SystemExit("Cannot read the source archive or run GNU tar") from None
     passed = quick = 0
-    for name in CASES:
+    for name in cases:
         try:
-            quick += compare(sources[name], opts.host.resolve(), opts.portable.resolve())
+            quick += compare(name, sources, opts.host.resolve(), opts.portable.resolve())
         except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
             reason = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
             print(f"FAILED {name}: {reason}", flush=True)
         else:
             passed += 1
             print(f"ok {name}", flush=True)
-    print(json.dumps(dict(suite="rust-ui-run-pass", cases=len(CASES), passed=passed,
-                          failed=len(CASES) - passed, quick_functions=quick)))
-    if passed != len(CASES):
+    print(json.dumps(dict(suite="rust-ui-run-pass", cases=len(cases), passed=passed,
+                          failed=len(cases) - passed, quick_functions=quick)))
+    if passed != len(cases):
         raise SystemExit(1)
 
 

@@ -6,7 +6,8 @@ fn rustle_emit_asm(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use object::read::elf::{ElfFile64, SectionHeader as _, Sym as _};
     use object::{
-        Object as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags, RelocationTarget, elf,
+        Object as _, ObjectComdat as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags,
+        RelocationTarget, elf,
     };
     use std::fmt::Write as _;
 
@@ -112,10 +113,24 @@ fn rustle_emit_asm(
             writeln!(out, ".size {name}, {}", symbol.size())?;
         }
     }
+    // Relocatable links retain COMDAT groups such as the standard
+    // library's DW.ref.rust_eh_personality. GAS reconstructs their group
+    // and relocation sections from the member's signature.
+    let mut groups = std::collections::BTreeMap::new();
+    for group in file.comdats() {
+        let name = labels
+            .get(&group.symbol().0)
+            .ok_or("missing COMDAT signature")?;
+        for section in group.sections() {
+            groups.insert(section.0, name);
+        }
+    }
     for section in file.sections() {
         let hdr = section.elf_section_header();
         let kind = match hdr.sh_type(endian) {
-            elf::SHT_NULL | elf::SHT_SYMTAB | elf::SHT_STRTAB | elf::SHT_RELA => continue,
+            elf::SHT_NULL | elf::SHT_SYMTAB | elf::SHT_STRTAB | elf::SHT_RELA | elf::SHT_GROUP => {
+                continue;
+            }
             // GNU as assigns special types to these names even when
             // the input object used plain PROGBITS for a link_section.
             elf::SHT_PROGBITS => match section.name()? {
@@ -148,6 +163,7 @@ fn rustle_emit_asm(
             (4, 'x'),
             (16, 'M'),
             (32, 'S'),
+            (512, 'G'),
             (1024, 'T'),
             (0x200000, 'R'),
             (0x80000000, 'e'),
@@ -176,6 +192,12 @@ fn rustle_emit_asm(
                 return Err("missing mergeable section entry size".into());
             }
             write!(out, ",{}", size.max(1))?;
+        }
+        if flags.contains('G') {
+            let group = groups
+                .get(&id)
+                .ok_or("unsupported non-COMDAT section group")?;
+            write!(out, ",{group},comdat")?;
         }
         writeln!(
             out,

@@ -225,6 +225,39 @@ int main(void) { return obj_rust(13) != 42 || obj_asm() != 17; }
             Path(tmp, "app.o").unlink()
             Path(tmp, "api.o").unlink()
 
+        if "(rustle-asm-lto-v1)" in version.split():
+            # Reassemble a COMDAT group from global_asm and repeat a source
+            # edit with the same incremental cache and output filename.
+            source = r'''
+core::arch::global_asm!(r#"
+    .section .text.obj_asm,"axG",@progbits,obj_asm,comdat
+    .globl obj_asm
+obj_asm:
+    mov eax, 17
+    ret
+    .text
+"#);
+#[unsafe(no_mangle)] pub extern "C" fn obj_rust(x: u32) -> u32 { x * 3 + ADDEND }
+'''
+            caller = Path(tmp, "obj_caller.c").read_text().replace("!= 42", "!= EXPECTED")
+            Path(tmp, "asm_caller.c").write_text(caller)
+            for mode in ("thin", "fat"):
+                for value in (3, 4):
+                    Path(tmp, "asm_api.rs").write_text(source.replace("ADDEND", str(value)))
+                    subprocess.run([*obj_cmd, f"-Clto={mode}", "--crate-type=cdylib",
+                                    f"-Cincremental=inc-{mode}", "--emit=asm=api.s", "asm_api.rs"],
+                                   cwd=tmp, env=env, check=True, timeout=120)
+                    subprocess.run(["as", "--64", "--fatal-warnings", "-o", "api.o", "api.s"],
+                                   cwd=tmp, check=True, timeout=60)
+                    groups = subprocess.check_output(["readelf", "--section-groups", "api.o"],
+                                                     cwd=tmp, text=True)
+                    if "COMDAT" not in groups or "obj_asm" not in groups:
+                        raise SystemExit(f"Missing COMDAT group after {mode} assembly")
+                    subprocess.run(["gcc", "-fuse-ld=bfd", "-Wl,--gc-sections", f"-DEXPECTED={39 + value}",
+                                    "asm_caller.c", "api.o", "-lpthread", "-ldl", "-lm", "-o", "asm_caller"],
+                                   cwd=tmp, check=True, timeout=60)
+                    subprocess.run(["./asm_caller"], cwd=tmp, check=True, timeout=10)
+
     # Both crates refer to dep. Rustc links it into the dylib, so the
     # executable must use that definition, not absorb a second copy.
     dynapi = Path(tmp, "dynapi.rs")

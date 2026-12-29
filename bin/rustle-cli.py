@@ -258,9 +258,12 @@ def check_clif_flags(flags, env, *, rustdoc=False):
         raise Error("Cranelift does not support linker-plugin LTO object output")
     if native_lto:
         query = emits_code is None and any(s == "--print" or s.startswith("--print=") for s in flags)
-        output = (not rustdoc and "(rustle-obj-lto-v1)" in markers and not split and not dylib_lto
-                  if obj else lto_link)
-        supported = output and not assembly and (not crate_types or crate_types == {"bin"} or "--test" in flags
+        output = lto_link
+        if obj or assembly:
+            output = (not rustdoc and not split and not dylib_lto
+                      and (not obj or "(rustle-obj-lto-v1)" in markers)
+                      and (not assembly or "(rustle-asm-lto-v1)" in markers))
+        supported = output and (not crate_types or crate_types == {"bin"} or "--test" in flags
                                   or ("(rustle-lto-ffi-v1)" in markers and crate_types <= {"cdylib", "staticlib"})
                                   or (rlib and (dylib_lto or "(rustle-rlib-lto-v1)" in markers))
                                   or (dylib_lto and crate_types == {"dylib"})

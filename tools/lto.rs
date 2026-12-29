@@ -725,14 +725,25 @@ fn merge(c: &CodegenContext, stem: &str, compiled: Vec<CompiledModule>) -> Resul
             let _ = fs::remove_file(path);
         }
     }
+    let name = format!("{stem}.lto");
+    let assembly = if c.module_config.emit_asm {
+        let path = c
+            .output_filenames
+            .temp_path_for_cgu(OutputType::Assembly, &name);
+        rustle_emit_asm(&output, &path)
+            .map_err(|err| format!("writing CLIF LTO assembly: {err}"))?;
+        Some(path)
+    } else {
+        None
+    };
     Ok(CompiledModule {
-        name: format!("{stem}.lto"),
+        name,
         kind: ModuleKind::Regular,
         object: Some(output),
         global_asm_object: None,
         dwarf_object: None,
         bytecode: None,
-        assembly: None,
+        assembly,
         llvm_ir: None,
     })
 }
@@ -837,10 +848,12 @@ fn thin_inner(
         modules,
         module_names,
     });
-    // rustc copies a named --emit=obj output only for a single result.
+    // rustc copies a named object or assembly output only for a single result.
     // Keep ThinLTO's per-unit optimization but schedule one job to
     // collect its objects and perform the relocatable link.
-    let jobs = if c.output_filenames.outputs.contains_key(&OutputType::Object) {
+    let jobs = if c.module_config.emit_asm
+        || c.output_filenames.outputs.contains_key(&OutputType::Object)
+    {
         1
     } else {
         shared.modules.len()
@@ -859,8 +872,9 @@ pub(super) fn emit_thin(
     emitter: &SharedEmitter,
     thin: ThinModule<AotDriver>,
 ) -> CompiledModule {
-    if !c.output_filenames.outputs.contains_key(&OutputType::Object)
-        || thin.shared.modules.len() == 1
+    if !c.module_config.emit_asm
+        && (!c.output_filenames.outputs.contains_key(&OutputType::Object)
+            || thin.shared.modules.len() == 1)
     {
         return emit_one(c, prof, emitter, thin);
     }
