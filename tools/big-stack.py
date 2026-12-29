@@ -14,6 +14,82 @@ def replace(path, old, new):
     path.write_text(text.replace(old, new))
 
 
+# Predeclaration, assembly wrappers and CLIF lowering must agree on one
+# plan. Keep only the exceptional entries, local to the current CGU. No
+# rustc query results or Instance keys survive into another compilation.
+driver = src / "driver/mod.rs"
+aot = src / "driver/aot.rs"
+jit = src / "driver/jit.rs"
+replace(driver, """    mono_items: &[(MonoItem<'tcx>, MonoItemData)],
+) {""", """    mono_items: &[(MonoItem<'tcx>, MonoItemData)],
+) -> rustc_data_structures::fx::FxHashMap<Instance<'tcx>, crate::abi::RustleEntry> {
+    let mut entries = rustc_data_structures::fx::FxHashMap::default();""")
+replace(driver, "if is_naked || crate::abi::wide_body(tcx, instance).is_some() {",
+        "if is_naked {")
+anchor = "                    module.declare_function(name, linkage, &sig).unwrap();"
+replace(driver, anchor, """                    if let Some(entry) = crate::abi::rustle_entry(tcx, instance) {
+                        entries.insert(instance, entry);
+                        continue;
+                    }
+""" + anchor)
+replace(driver, """    });
+}
+
+struct MeasuremeProfiler""", """    });
+    entries
+}
+
+struct MeasuremeProfiler""")
+replace(aot, "    super::predefine_mono_items(tcx, &mut module.module, &mono_items);",
+        "    let rustle_entries = super::predefine_mono_items(tcx, &mut module.module, &mono_items);")
+replace(aot, "let wide = crate::abi::wide_body(tcx, instance);",
+        "let wide = rustle_entries.get(&instance);")
+replace(aot, "let symbol = wide.as_deref().unwrap_or_else(",
+        "let symbol = wide.map(|entry| entry.body.as_str()).unwrap_or_else(")
+replace(aot, "if let Some(body) = wide {", "if let Some(entry) = wide {")
+for pad in ("entry_pad.take()", "untraced"):
+    replace(aot, f"crate::abi::wide_entry(tcx, instance, &body, linkage, {pad})",
+            f"crate::abi::wide_entry(tcx, instance, entry, linkage, {pad})")
+replace(aot, "                    Function::new(),\n                    &mut module.module,",
+        "                    wide,\n                    Function::new(),\n                    &mut module.module,")
+# JIT codegen is deferred. Keep the existing rejection for split entries.
+replace(jit, "            cached_func,\n            module,",
+        "            crate::abi::rustle_entry(tcx, instance).as_ref(),\n            cached_func,\n            module,")
+replace(base, "    cached_func: Function,",
+        "    rustle_entry: Option<&crate::abi::RustleEntry>,\n    cached_func: Function,")
+replace(abi, "pub(crate) fn wide_body<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<String> {",
+        """pub(crate) type RustleSlot = (Local, u64, u64, u64);
+
+pub(crate) struct RustleEntry {
+    pub(crate) body: String,
+    pub(crate) slots: Vec<RustleSlot>,
+}
+
+pub(crate) fn rustle_entry<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<RustleEntry> {
+    let mut slots = Vec::new();
+    let body = wide_body(tcx, instance, &mut slots)?;
+    Some(RustleEntry { body, slots })
+}
+
+fn wide_body<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>, slots: &mut Vec<RustleSlot>) -> Option<String> {""")
+# XRay's wide tail-transfer helper needs only the wrapper symbol. Its
+# adapted vector ABI excludes large-local planning.
+replace(abi, "wide_body(fx.tcx, fx.instance).unwrap_or_else(",
+        "wide_body(fx.tcx, fx.instance, &mut Vec::new()).unwrap_or_else(")
+replace(abi, "    body: &str,\n    linkage: Linkage,",
+        "    entry: &RustleEntry,\n    linkage: Linkage,")
+replace(abi, "    let (_, align, plan) = rustle_stack_fixes(tcx, abi);",
+        "    let body = entry.body.as_str();\n    let (_, align, plan) = rustle_stack_fixes(tcx, abi);")
+replace(base, "codegen_fn_body(&mut fx, start_block, profile)",
+        "codegen_fn_body(&mut fx, start_block, profile, stack_slots)")
+replace(base, "start_block: Block, profile: &NativeProfile) {",
+        "start_block: Block, profile: &NativeProfile, stack_slots: &[crate::abi::RustleSlot]) {")
+replace(base, "crate::abi::codegen_fn_prelude(fx, start_block)",
+        "crate::abi::codegen_fn_prelude(fx, start_block, stack_slots)")
+replace(abi, "fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) {",
+        "fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block, stack_slots: &[RustleSlot]) {")
+
+
 anchor = "    if !adapted_register(&abi.ret) && !abi.args.iter().any(adapted_register) {"
 replace(abi, anchor, """    if rustle_big_byval(tcx, abi) && !tcx.codegen_instance_attrs(instance.def).flags.contains(CodegenFnAttrFlags::NAKED) {
         let mut hash = DefaultHasher::new();
@@ -27,7 +103,10 @@ replace(abi, anchor, """    if rustle_big_byval(tcx, abi) && !tcx.codegen_instan
         && tcx.sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
         && matches!(instance.def, ty::InstanceKind::Item(_))
         && !tcx.codegen_instance_attrs(instance.def).flags.contains(CodegenFnAttrFlags::NAKED)
-        && !rustle_big_arrays(tcx, instance).is_empty()
+        && {
+            *slots = rustle_big_arrays(tcx, instance);
+            !slots.is_empty()
+        }
     {
         let mut hash = DefaultHasher::new();
         tcx.symbol_name(instance).name.hash(&mut hash);
@@ -39,7 +118,7 @@ replace(abi, anchor, """    let frame = if body.starts_with("__rustle_byval_") {
         setup += "leaq 16(%rbp), %rdi";
         rustle_frame(body, 0, 16, 0, cfi)
     } else if body.starts_with("__rustle_stack_") {
-        let (_, _, bytes, alignment) = *rustle_big_arrays(tcx, instance).last().unwrap();
+        let (_, _, bytes, alignment) = *entry.slots.last().unwrap();
         setup += &format!("movq %rsp, {}", rustle_stack_register(abi).unwrap());
         rustle_frame(body, 0, alignment.max(16), bytes, cfi)
     } else {
@@ -58,7 +137,8 @@ replace(abi, "         leaq -{size}(%rsp), %r10", """         .if {size} > 21474
          leaq -{size}(%rsp), %r10
          .endif""")
 anchor = "    let body = crate::abi::wide_body(tcx, instance);"
-replace(base, anchor, anchor + """
+replace(base, anchor, """    let body = rustle_entry.map(|entry| entry.body.as_str());
+    let stack_slots = rustle_entry.map_or(&[][..], |entry| entry.slots.as_slice());
     let mut sig = sig;
     if body.as_deref().is_some_and(|name| name.starts_with("__rustle_stack_")) {
         // The entry shim locates the CGU that declares the public Rust main.
@@ -71,24 +151,23 @@ replace(base, anchor, anchor + """
     }""")
 anchor = "    let mut incoming = fx.bcx.func.dfg.block_params(start_block).to_vec();"
 replace(abi, anchor, anchor + """
-    let mut large = None;
-    if !incoming.is_empty() && rustle_stack_register(fx.fn_abi).is_some()
-        && wide_body(fx.tcx, fx.instance).is_some_and(|name| name.starts_with("__rustle_stack_"))
-    {
-        large = Some((incoming.pop().unwrap(), rustle_big_arrays(fx.tcx, fx.instance)));
-    }""")
+    let large = (!stack_slots.is_empty()).then(|| incoming.pop().unwrap());
+    // vars_and_temps_iter visits the same locals in plan order.
+    let mut slots = stack_slots.iter().peekable();""")
 anchor = "    for local in fx.mir.vars_and_temps_iter() {"
 replace(abi, anchor, anchor + """
-        if let Some((ptr, slots)) = &large
-            && let Some(&(_, offset, _, _)) = slots.iter().find(|slot| slot.0 == local)
+        if let Some(ptr) = large
+            && let Some(&(_, offset, _, _)) = slots.next_if(|slot| slot.0 == local)
         {
             let delta = fx.bcx.ins().iconst(types::I64, offset as i64);
-            let address = fx.bcx.ins().iadd(*ptr, delta);
+            let address = fx.bcx.ins().iadd(ptr, delta);
             let layout = fx.layout_of(fx.monomorphize(fx.mir.local_decls[local].ty));
             let place = CPlace::for_ptr(Pointer::new(address), layout);
             assert_eq!(fx.local_map.push(place), local);
             continue;
         }""")
+anchor = "    fx.bcx.ins().jump(*fx.block_map.get(START_BLOCK).unwrap(), &[]);"
+replace(abi, anchor, '    assert!(slots.next().is_none(), "unused large stack slot");\n' + anchor)
 with abi.open("a") as stream:
     stream.write("""
 // The page probe only uses rax and r10. Preserve the incoming SysV
@@ -118,7 +197,7 @@ fn rustle_big_byval<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> boo
         && tcx.sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
 }
 
-fn rustle_big_arrays<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Vec<(Local, u64, u64, u64)> {
+fn rustle_big_arrays<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Vec<RustleSlot> {
     let mir = tcx.instance_mir(instance.def);
     let env = ty::TypingEnv::fully_monomorphized();
     let mut slots = Vec::new();

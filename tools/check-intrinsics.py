@@ -241,6 +241,12 @@ def simd(root):
         "sse41.dppd": "dppd xmm0, xmm1",
         "sse41.dpps": "dpps xmm0, xmm1",
         "avx.dp.ps.256": "vdpps ymm0, ymm0, ymm1",
+        # Scalar conversions leave the other lanes of the first input intact.
+        "sse.cvtsi2ss": "cvtsi2ss xmm0, edx",
+        "sse.cvtsi642ss": "cvtsi2ss xmm0, rdx",
+        "sse2.cvtsi2sd": "cvtsi2sd xmm0, edx",
+        "sse2.cvtsi642sd": "cvtsi2sd xmm0, rdx",
+        "sse2.cvtss2sd": "cvtss2sd xmm0, xmm1",
         "sse2.cvtsd2ss": "cvtsd2ss xmm0, xmm1",
         # Packed conversions may change register width. In particular
         # VCVTPD2PS consumes all four doubles but produces only an XMM.
@@ -532,6 +538,11 @@ def simd(root):
             let (len, elem) = ty.simd_size_and_type(fx.tcx);
             len == lanes && (elem == fx.tcx.types.i8 || elem == fx.tcx.types.u8)
         };
+        let scalar_int = match intrinsic {
+            "llvm.x86.sse.cvtsi2ss" | "llvm.x86.sse2.cvtsi2sd" => 32,
+            "llvm.x86.sse.cvtsi642ss" | "llvm.x86.sse2.cvtsi642sd" => 64,
+            _ => 0,
+        };
         let shift_width = match intrinsic {
             "llvm.x86.sse2.pslli.w" | "llvm.x86.sse2.psrli.w" | "llvm.x86.sse2.psrai.w" => 16,
             "llvm.x86.sse2.pslli.d" | "llvm.x86.sse2.psrli.d" | "llvm.x86.sse2.psrai.d" => 32,
@@ -560,6 +571,32 @@ def simd(root):
                 args.len() == 1 && wide_floats(arg(0)) && int32(result),
             "llvm.x86.avx.movmsk.pd.256" =>
                 args.len() == 1 && wide_doubles(arg(0)) && int32(result),
+            _ if scalar_int != 0 => {
+                args.len() == 2 && (if intrinsic.ends_with("ss") {
+                    floats(arg(0)) && floats(result)
+                } else {
+                    doubles(arg(0)) && doubles(result)
+                })
+                    && (if scalar_int == 32 { int32(arg(1)) } else {
+                        arg(1) == fx.tcx.types.i64 || arg(1) == fx.tcx.types.u64
+                    })
+            }
+            "llvm.x86.sse2.cvtss2sd" =>
+                args.len() == 2 && doubles(arg(0)) && floats(arg(1)) && doubles(result),
+            "llvm.x86.sse2.cvtsd2ss" =>
+                args.len() == 2 && floats(arg(0)) && doubles(arg(1)) && floats(result),
+            "llvm.x86.sse41.round.ss" =>
+                args.len() == 3 && floats(arg(0)) && floats(arg(1)) && int32(arg(2)) && floats(result),
+            "llvm.x86.sse41.round.sd" =>
+                args.len() == 3 && doubles(arg(0)) && doubles(arg(1)) && int32(arg(2)) && doubles(result),
+            "llvm.x86.sse41.round.ps" =>
+                args.len() == 2 && floats(arg(0)) && int32(arg(1)) && floats(result),
+            "llvm.x86.sse41.round.pd" =>
+                args.len() == 2 && doubles(arg(0)) && int32(arg(1)) && doubles(result),
+            "llvm.x86.avx.round.ps.256" =>
+                args.len() == 2 && wide_floats(arg(0)) && int32(arg(1)) && wide_floats(result),
+            "llvm.x86.avx.round.pd.256" =>
+                args.len() == 2 && wide_doubles(arg(0)) && int32(arg(1)) && wide_doubles(result),
             "llvm.x86.sse2.cvtdq2ps" =>
                 args.len() == 1 && dwords(arg(0), 4) && floats(result),
             "llvm.x86.sse2.cvtdq2pd" =>
@@ -597,7 +634,10 @@ def simd(root):
         }
         // Honor both crate flags and the enclosing function's features.
         let required = match intrinsic {
-            "llvm.x86.avx.movmsk.ps.256" | "llvm.x86.avx.movmsk.pd.256"
+            "llvm.x86.sse41.round.ss" | "llvm.x86.sse41.round.sd"
+            | "llvm.x86.sse41.round.ps" | "llvm.x86.sse41.round.pd" => Some("sse4.1"),
+            "llvm.x86.avx.round.ps.256" | "llvm.x86.avx.round.pd.256"
+            | "llvm.x86.avx.movmsk.ps.256" | "llvm.x86.avx.movmsk.pd.256"
             | "llvm.x86.avx.cvtdq2.ps.256" | "llvm.x86.avx.cvtdq2.pd.256"
             | "llvm.x86.avx.cvt.ps2.pd.256" | "llvm.x86.avx.cvt.pd2.ps.256" => Some("avx"),
             "llvm.x86.avx2.pmovmskb" => Some("avx2"),
@@ -653,9 +693,9 @@ def simd(root):
         for (i, arg) in args.iter().enumerate() {
             let (reg, addr) = [(Reg::ax, "rax"), (Reg::dx, "rdx"), (Reg::si, "rsi")][i];
             let value = codegen_operand(fx, &arg.node);
-            if i == 1 && shift_width != 0 {
-                // The count can be dynamic. Preserve all 32 bits so that
-                // counts like 256 still zero or sign-fill every lane.
+            if i == 1 && (shift_width != 0 || scalar_int != 0) {
+                // Preserve the entire register input, including dynamic
+                // shift counts above 255 and signed 64-bit conversion inputs.
                 operands.push(input(reg, value.load_scalar(fx)));
                 continue;
             }
@@ -1769,6 +1809,14 @@ fn main() {{ unsafe {{ std::hint::black_box(classify(1., {mask})); }} }}
             ("avx.vtestc.pd", "(x: F, y: F) -> i32", "f, F([0.0; 4])"),
             ("avx.ptestc.256", "(x: W) -> i32", "w"),
             ("sse2.pmovmskb.128", "(x: W) -> i32", "w"),
+            ("sse.cvtsi2ss", "(x: F, n: i64) -> F", "f, 1"),
+            ("sse.cvtsi642ss", "(x: F, n: i32) -> F", "f, 1"),
+            ("sse2.cvtsi2sd", "(x: F, n: i32) -> F", "f, 1"),
+            ("sse2.cvtss2sd", "(x: F, y: F) -> F", "f, F([0.; 4])"),
+            ("sse2.cvtsd2ss", "(x: F, y: F) -> F", "f, F([0.; 4])"),
+            ("sse41.round.ss", "(x: F, n: i32) -> F", "f, 1"),
+            ("sse41.round.ps", "(x: F, n: i8) -> F", "f, 1"),
+            ("avx.round.ps.256", "(x: F, n: i32) -> F", "f, 1"),
             ("sse2.cvtdq2ps", "(x: F) -> F", "f"),
             ("sse2.cvtpd2ps", "(x: F) -> F", "f"),
             ("sse2.cvtps2pd", "(x: F) -> F", "f"),
@@ -1842,6 +1890,34 @@ pub fn probe(a: V) -> i32 {{ unsafe {{ mask(a) }} }}
                 asm = subprocess.check_output(["objdump", "-d", "mask.o"], cwd=folder, text=True)
                 if opcode not in asm:
                     raise SystemExit(f"Missing native {name} instruction at O{level}")
+
+        # ROUNDSS/SD copy high lanes from a separate first operand.
+        for suffix, lanes, feature in (
+            ("sse41.round.ss", "f32; 4", "sse4.1"),
+            ("sse41.round.sd", "f64; 2", "sse4.1"),
+            ("sse41.round.ps", "f32; 4", "sse4.1"),
+            ("sse41.round.pd", "f64; 2", "sse4.1"),
+            ("avx.round.ps.256", "f32; 8", "avx"),
+            ("avx.round.pd.256", "f64; 4", "avx"),
+        ):
+            name = f"llvm.x86.{suffix}"
+            scalar = suffix.endswith((".ss", ".sd"))
+            params, values = ("a: F, b: F", "a, b") if scalar else ("a: F", "a")
+            source = f'''
+#![feature(link_llvm_intrinsics, simd_ffi, repr_simd)]
+#![allow(internal_features, improper_ctypes)]
+#[repr(simd)] pub struct F([{lanes}]);
+unsafe extern "llvm-intrinsic" {{
+    #[link_name = "{name}"] fn round({params}, mode: i32) -> F;
+}}
+#[unsafe(no_mangle)]
+pub fn probe({params}, _mode: i32) -> F {{ unsafe {{ round({values}, 8) }} }}
+'''
+            flags = ("--crate-type=lib", "-Ctarget-cpu=x86-64")
+            reject(name, source, f"error: {name} requires target feature {feature}",
+                   (*flags, f"-Ctarget-feature=-{feature}"))
+            reject(name, source.replace(", 8)", ", _mode)"), "error: SIMD instruction requires a constant control",
+                   (*flags, f"-Ctarget-feature=+{feature}"))
 
         # Check exact source/destination register widths even without AVX.
         for suffix, src, dst, expected in (

@@ -417,7 +417,14 @@ The implementation follows optimized MIR in local, non-generic
 functions. It supports copies, constants, negation, addition, subtraction,
 multiplication, division and direct scalar calls with available non-generic
 MIR. It differentiates `sqrt`, `exp`, `exp2`, `ln`, `log2`, `log10`, `sin`,
-`cos`, `mul_add`, `powi` and `copysign` through standard library intrinsics.
+`cos`, `mul_add`, `powi`, `powf` and `copysign` through standard library intrinsics.
+For `x.powf(n)` the base derivative uses `n * x.powf(n - 1)`.
+When the preceding integral exponent is outside the exact range of the
+float, the implementation uses the primal divided by the nonzero base to
+preserve parity. The exponent derivative uses `x.powf(n) * x.ln()`
+for positive bases. A negative base with an active exponent gives a NaN
+exponent derivative. Inactive exponents avoid the logarithm. The exponent
+derivative is zero for a unit base or a zero base with a positive exponent.
 The primal `mul_add` retains fused rounding. The exponent of `powi` can be
 a literal or a `Const` input of type `i32`. It stays integral for the
 power calculation, including `i32::MIN`. The derivative of `copysign`

@@ -232,7 +232,7 @@ not print a failed child report. The string-slice match test receives the same
 argv[0] on both sides. A formatter panic comparison removes only the sysroot
 prefix from the location of the same core I/O source file.
 
-Three further suites run individually on the pinned source archive.
+The following suites run individually on the pinned source archive.
 
 - `--panics` selects 104 standalone run-fail tests. Both executions must exit
   with code 101 and report the required literal patterns in order. For the
@@ -246,10 +246,24 @@ Three further suites run individually on the pinned source archive.
   placeholder in the debug macro snapshot.
 - `--revisions` runs 157 configurations of 67 files, including edition
   ranges, trait solvers, MIR settings and method lookup combinations.
-- `--build-pass` compares 171 binary and 11 library builds. Each binary build must
+- `--build-pass` compares 172 binary and 11 library builds. Each binary build must
   produce a fresh x86-64 ELF executable whose entry point lies in a
   file-backed executable segment. Library archives must contain x86-64 relocatable objects with
   nonempty executable text. The harness never runs these binaries.
+- `--elf` runs 22 x86-64 Linux cases covering stack probes, alternate
+  signal stacks, unwinding, explicit tail calls, symbol versions and linkage.
+  The glibc fixture imports two versions of `nftw` and checks their different
+  behavior at runtime.
+
+The separate object check compiles 1,231 pinned fixtures with both compilers.
+It requires relocatable x86-64 ELF objects. It does not check the LLVM IR
+patterns, optimized assembly or execution of those objects. Run it from the
+checkout root with a staged compiler and the same source archive.
+
+```bash
+python3 tools/test-rust-objects.py "$RUSTLE_HOST_ARCHIVE" target/host/bin/rustc \
+  target/host/lib/rustlib/x86_64-unknown-linux-gnu/codegen-backends/librustc_codegen_cranelift-*.so
+```
 
 ## Shared target std and offline builds
 

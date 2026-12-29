@@ -807,6 +807,139 @@ macro_rules! check_conversion {
     }};
 }
 
+unsafe extern "llvm-intrinsic" {
+    #[link_name = "llvm.x86.sse.cvtsi2ss"]
+    fn i32_ss(a: Floats, b: i32) -> Floats;
+    #[link_name = "llvm.x86.sse.cvtsi642ss"]
+    fn i64_ss(a: Floats, b: i64) -> Floats;
+    #[link_name = "llvm.x86.sse2.cvtsi2sd"]
+    fn i32_sd(a: Doubles, b: i32) -> Doubles;
+    #[link_name = "llvm.x86.sse2.cvtsi642sd"]
+    fn i64_sd(a: Doubles, b: i64) -> Doubles;
+    #[link_name = "llvm.x86.sse2.cvtss2sd"]
+    fn ss_sd(a: Doubles, b: Floats) -> Doubles;
+    #[link_name = "llvm.x86.sse2.cvtsd2ss"]
+    fn sd_ss(a: Floats, b: Doubles) -> Floats;
+    #[link_name = "llvm.x86.sse41.round.ss"]
+    fn round_ss(a: Floats, b: Floats, mode: i32) -> Floats;
+    #[link_name = "llvm.x86.sse41.round.sd"]
+    fn round_sd(a: Doubles, b: Doubles, mode: i32) -> Doubles;
+    #[link_name = "llvm.x86.sse41.round.ps"]
+    fn round_ps(a: Floats, mode: i32) -> Floats;
+    #[link_name = "llvm.x86.sse41.round.pd"]
+    fn round_pd(a: Doubles, mode: i32) -> Doubles;
+    #[link_name = "llvm.x86.avx.round.ps.256"]
+    fn round8(a: EightFloats, mode: i32) -> EightFloats;
+    #[link_name = "llvm.x86.avx.round.pd.256"]
+    fn round4(a: FourDoubles, mode: i32) -> FourDoubles;
+}
+
+fn scalar_conversions() {
+    // Conversion quiets a signaling NaN in lane zero. Copied high
+    // lanes retain all their bits, including the signaling bit.
+    let sn = f32::from_bits(0xff80_0123);
+    let dn = f64::from_bits(0xfff0_0024_6000_0000);
+    let a = Floats(black_box([sn, -0., sn, 1.]));
+    let b = Doubles(black_box([dn, dn]));
+    // SAFETY: SSE2 is baseline on x86-64. These are 128-bit views.
+    unsafe {
+        let check_ss = |v: Floats, low: u32| {
+            let bits: [u32; 4] = transmute(v);
+            assert_eq!(
+                bits,
+                [low, (-0.0f32).to_bits(), sn.to_bits(), 1f32.to_bits()]
+            );
+        };
+        let check_sd = |v: Doubles, low: u64| {
+            let bits: [u64; 2] = transmute(v);
+            assert_eq!(bits, [low, dn.to_bits()]);
+        };
+        check_ss(
+            i32_ss(a, black_box(-16_777_219)),
+            (-16_777_220f32).to_bits(),
+        );
+        check_ss(
+            i64_ss(a, black_box(1 << 40)),
+            1_099_511_627_776f32.to_bits(),
+        );
+        check_sd(
+            i32_sd(b, black_box(i32::MIN)),
+            (-2_147_483_648f64).to_bits(),
+        );
+        check_sd(
+            i64_sd(b, black_box(-(1 << 53) - 1)),
+            (-9_007_199_254_740_992f64).to_bits(),
+        );
+        check_sd(ss_sd(b, a), 0xfff8_0024_6000_0000);
+        check_ss(sd_ss(a, b), 0xffc0_0123);
+        if is_x86_feature_detected!("sse4.1") {
+            scalar_rounding(a, b);
+        }
+    }
+}
+
+#[target_feature(enable = "sse4.1")]
+fn scalar_rounding(a: Floats, b: Doubles) {
+    // SAFETY: Feature checked by caller. Compare raw bits for NaN and signed zero.
+    unsafe {
+        let x: [u32; 4] = transmute(round_ss(a, Floats([-0.5, 0., 0., 0.]), 8));
+        assert_eq!(x, [0x8000_0000, 0x8000_0000, 0xff80_0123, 0x3f80_0000]);
+        let y: [u64; 2] = transmute(round_sd(b, b, 11));
+        assert_eq!(y, [0xfff8_0024_6000_0000, 0xfff0_0024_6000_0000]);
+        let x: [u32; 4] = transmute(round_ps(a, 9));
+        assert_eq!(x, [0xffc0_0123, 0x8000_0000, 0xffc0_0123, 0x3f80_0000]);
+        let y: [f64; 2] = transmute(round_pd(Doubles([-1.25, 1.25]), 10));
+        assert_eq!(y, [-1., 2.]);
+    }
+}
+
+#[target_feature(enable = "avx")]
+fn packed_rounding() {
+    let a = EightFloats(black_box([
+        0.5,
+        1.5,
+        -0.5,
+        2.5,
+        -1.5,
+        3.5,
+        4.5,
+        f32::from_bits(0x7f80_0012),
+    ]));
+    let b = FourDoubles(black_box([
+        -1.9,
+        -0.1,
+        1.9,
+        f64::from_bits(0x7ff0_0000_0000_0021),
+    ]));
+    // SAFETY: AVX checked by caller. Both operands are 256 bits.
+    unsafe {
+        let x: [u32; 8] = transmute(round8(a, 8));
+        assert_eq!(
+            x,
+            [
+                0,
+                0x4000_0000,
+                0x8000_0000,
+                0x4000_0000,
+                0xc000_0000,
+                0x4080_0000,
+                0x4080_0000,
+                0x7fc0_0012
+            ]
+        );
+        let y: [u64; 4] = transmute(round4(b, 11));
+        assert_eq!(
+            y,
+            [
+                (-1f64).to_bits(),
+                (-0f64).to_bits(),
+                1f64.to_bits(),
+                0x7ff8_0000_0000_0021
+            ]
+        );
+    }
+}
+
 fn packed_sse2() {
     check_conversion!(
         "sse2.cvtdq2ps", _mm_cvtepi32_ps, i32, 4, f32, 4,
@@ -859,6 +992,7 @@ fn packed_avx() {
 }
 
 fn main() {
+    scalar_conversions();
     packed_sse2();
     check_funnel_shifts();
     check_pair128();
@@ -924,6 +1058,7 @@ fn main() {
             blend128();
         }
         if is_x86_feature_detected!("avx") {
+            packed_rounding();
             packed_avx();
             horizontal_avx();
             vector_tests();

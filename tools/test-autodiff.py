@@ -246,6 +246,12 @@ fn cross(x: f64, y: f64) -> f64 { shifted(x, y)*bigger_square(y, x) + y }
 #[autodiff_reverse(rcross, Active, Active, Active)]
 fn reverse_cross(x: f64, y: f64) -> f64 { shifted(x, y)*bigger_square(y, x) + y }
 
+#[autodiff_forward(dpow_real, Dual, Const, Dual)]
+fn pow_real(x: f64, n: f64) -> f64 { x.powf(n) }
+
+#[autodiff_reverse(rpow_real, Active, Active, Active)]
+fn reverse_pow_real(x: f32, n: f32) -> f32 { x.powf(n) }
+
 #[autodiff_forward(dpow_int, Dual, Const, Dual)]
 fn pow_int(x: f64, exponent: i32) -> f64 { x.powi(exponent) }
 
@@ -342,6 +348,16 @@ fn main() {
     assert_eq!(dx, -3.);
     drefs(&x, &mut dx, &y, &mut dy, 2.);
     assert_eq!((dx, dy), (3., 5.));
+    assert_eq!(dpow_real(black_box(4.), 2., 0.5), (2., 0.5));
+    assert_eq!(dpow_real(black_box(-2.), 2., 3.), (-8., 24.));
+    assert_eq!(dpow_real(black_box(0.), 2., 1.), (0., 2.));
+    assert_eq!(dpow_real(black_box(f64::NAN), f64::INFINITY, 0.), (1., 0.));
+    assert_eq!(dpow_real(black_box(-1.), 1., -9007199254740992.), (1., 9007199254740992.));
+    let (p, dx, dn) = rpow_real(black_box(2.), 3., 2.);
+    assert_eq!((p, dx), (8., 24.));
+    assert!((dn - 16. * 2f32.ln()).abs() < 0.00001);
+    assert_eq!(rpow_real(black_box(0.), 2., 1.), (0., 0., 0.));
+    assert_eq!(rpow_real(black_box(1.), 2., 1.), (1., 2., 0.));
     assert_eq!(dpow_int(black_box(2.), 2., -3), (0.125, -0.375));
     assert_eq!(dpow_int(black_box(0.), 2., 1), (0., 2.));
     assert_eq!(dpow_int(black_box(f64::NAN), f64::INFINITY, 0), (1., 0.));

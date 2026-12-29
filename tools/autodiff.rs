@@ -396,7 +396,6 @@ fn math(
         let product = graph.node(a.edge(Product(b.0)), b.edge(Product(a.0)), None);
         return Some(graph.record(y, product.map(|i| (i, Unit)), c.edge(Unit), None));
     }
-    let [x] = args else { return None };
     let constant = |fx: &mut FunctionCx<'_, '_, '_>, value: f64| {
         if single {
             let bits = fx.bcx.ins().iconst(types::I32, (value as f32).to_bits() as i64);
@@ -407,6 +406,47 @@ fn math(
         }
     };
     let abi = AbiParam::new(if single { types::F32 } else { types::F64 });
+    if let [x, n] = args && matches!(name, "powf" | "powf32" | "powf64") {
+        let pow = |fx: &mut FunctionCx<'_, '_, '_>, exponent| {
+            fx.lib_call(if single { "powf" } else { "pow" }, vec![abi, abi], vec![abi], &[x.0, exponent])[0]
+        };
+        let y = pow(fx, n.0);
+        let zero = constant(fx, 0.);
+        let one = constant(fx, 1.);
+        let base = x.1.map(|index| {
+            let nonzero = fx.bcx.ins().fcmp(FloatCC::NotEqual, n.0, zero);
+            let prior = fx.bcx.ins().fsub(n.0, one);
+            // Preserve parity when n-1 is outside the exact integer range.
+            let magnitude = fx.bcx.ins().fabs(n.0);
+            let limit = constant(fx, if single { 16777216. } else { 9007199254740992. });
+            let large = fx.bcx.ins().fcmp(FloatCC::GreaterThanOrEqual, magnitude, limit);
+            let regular = fx.bcx.ins().fcmp(FloatCC::NotEqual, x.0, zero);
+            let use_ratio = fx.bcx.ins().band(large, regular);
+            let safe = fx.bcx.ins().select(nonzero, prior, zero);
+            let previous = pow(fx, safe);
+            let divisor = fx.bcx.ins().select(use_ratio, x.0, one);
+            let ratio = fx.bcx.ins().fdiv(y, divisor);
+            let scale = fx.bcx.ins().select(use_ratio, ratio, previous);
+            let factor = fx.bcx.ins().fmul(n.0, scale);
+            (index, Power { factor, nonzero, zero })
+        });
+        let exponent = n.1.map(|index| {
+            // The function is constant in the exponent for 1^n and for
+            // 0^n on the open positive half-line.
+            let is_zero = fx.bcx.ins().fcmp(FloatCC::Equal, x.0, zero);
+            let positive = fx.bcx.ins().fcmp(FloatCC::GreaterThan, n.0, zero);
+            let flat = fx.bcx.ins().band(is_zero, positive);
+            let other = fx.bcx.ins().fcmp(FloatCC::NotEqual, x.0, one);
+            let not_flat = fx.bcx.ins().icmp_imm_u(IntCC::Equal, flat, 0);
+            let nonzero = fx.bcx.ins().band(other, not_flat);
+            let safe = fx.bcx.ins().select(nonzero, x.0, one);
+            let log = fx.lib_call(if single { "logf" } else { "log" }, vec![abi], vec![abi], &[safe])[0];
+            let factor = fx.bcx.ins().fmul(y, log);
+            (index, Power { factor, nonzero, zero })
+        });
+        return Some(graph.record(y, base, exponent, None));
+    }
+    let [x] = args else { return None };
     let call = |fx: &mut FunctionCx<'_, '_, '_>, f32_name: &str, f64_name: &str| {
         fx.lib_call(if single { f32_name } else { f64_name }, vec![abi], vec![abi], &[x.0])[0]
     };

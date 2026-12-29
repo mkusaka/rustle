@@ -60,6 +60,14 @@ with `#[target_feature(enable = "sse3")]` behind a runtime feature check,
 or use `-Ctarget-feature=+sse3` for a deployment that guarantees SSE3.
 Without either feature setting the compiler rejects the call.
 
+Scalar conversions include `llvm.x86.sse.cvtsi2ss`, `cvtsi642ss` and
+the SSE2 `cvtsi2sd`, `cvtsi642sd`, `cvtss2sd`, `cvtsd2ss` names.
+They replace only the low destination lane. Converting a signaling NaN
+quiets it, while upper lanes copied from the destination retain their
+original bits. SSE4.1 scalar and packed ROUND and AVX packed VROUND
+require matching vector shapes, the target feature and a constant
+32-bit control operand.
+
 Direct packed conversions cover SSE2 `cvtdq2ps`, `cvtdq2pd`, `cvtps2pd`,
 `cvtpd2ps` and AVX `cvtdq2.ps.256`, `cvtdq2.pd.256`, `cvt.ps2.pd.256`,
 `cvt.pd2.ps.256` under the corresponding `llvm.x86` prefixes. The SSE2
