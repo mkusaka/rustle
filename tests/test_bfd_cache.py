@@ -138,7 +138,7 @@ ret
 
         def replace(value):
             self.assemble(member, f".text\n.global helper\nhelper: mov ${value},%eax; ret")
-            subprocess.run(["ar", "rcs", archive, member], check=True, timeout=10, capture_output=True)
+            subprocess.run(["ar", "rcs", archive, member], check=True, timeout=60, capture_output=True)
 
         replace(42)
         self.record("jmp helper")
@@ -177,7 +177,7 @@ ret
         # identity must suffice even if the caller only supplies its path.
         self.msg["args"][3:5] = [str(archive)]
         self.assemble(member, ".text\n.global helper\nhelper: mov $42,%eax; ret")
-        subprocess.run(["ar", "rcs", archive, member], check=True, timeout=10, capture_output=True)
+        subprocess.run(["ar", "rcs", archive, member], check=True, timeout=60, capture_output=True)
         self.record("jmp helper")
         self.assertTrue(self.link()["hit"])
         original = archive.stat()

@@ -223,6 +223,17 @@ for project creation and other tools. Direct `rustc +rustle` and
 `rustdoc +rustle` select the host binaries and their host sysroot.
 Use `cargo +rustle rustc` for Rustle's project backend and target sysroot.
 
+For automatic selection from a normal rustup shell, register the default
+name `rustle` and put this checkout's `bin` directory on PATH. In a
+project using rustup's default toolchain, `cargo rustle run` and
+`cargo rustle test` select the registered compiler. The command
+`cargo +ohm rustle run` keeps Ohm Cargo. To verify the compiler
+selection, set `RUSTLE_TRACE=1` and look for `"backend":"cranelift"`
+on a fresh build. Explicit non-Ohm toolchain selections, project rustup
+overrides and explicit Rustle engine settings skip automatic selection.
+Use `cargo +rustle` to override a project toolchain or when rustup
+does not report the toolchain source.
+
 Run `tools/test-toolchain.sh HOST PRODUCT` to test registration in a
 temporary rustup home, argument forwarding, libtest and the loader trace.
 

@@ -43,9 +43,7 @@ jobs:
           cargo +nightly-2026-11-13 clippy --manifest-path crates/cli/Cargo.toml --locked --all-targets --features resident -- -D warnings
       - name: Run plugin tests with nextest
         run: |
-          curl -fsSL --connect-timeout 20 --speed-limit 1024 --speed-time 45 --max-time 300 --retry 3 --retry-max-time 450 https://get.nexte.st/0.9.154/linux -o "$RUNNER_TEMP/nextest.tgz"
-          echo "4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31  $RUNNER_TEMP/nextest.tgz" | sha256sum --check
-          tar -xzf "$RUNNER_TEMP/nextest.tgz" -C "$RUNNER_TEMP" cargo-nextest
+          tools/ci-install.sh nextest
           export PATH="$RUNNER_TEMP:$PATH"
           for crate in codegen transport backend cli; do
             cargo +nightly-2026-11-13 nextest run --manifest-path "crates/$crate/Cargo.toml" --locked
@@ -56,14 +54,7 @@ jobs:
           echo "RUSTLE_RATTLE=$PWD/target/tools/rattle" >> "$GITHUB_ENV"
           echo "RUSTLE_MIR_ADAPTER=$PWD/target/tools/rustle-mir-adapter" >> "$GITHUB_ENV"
           echo "RUSTLE_VERIFIED=$PWD/target/tools/verified" >> "$GITHUB_ENV"
-          cd "$RUNNER_TEMP"
-          version=ohm-1.100.0-18
-          curl -fsSL --connect-timeout 20 --speed-limit 1024 --speed-time 45 --max-time 300 --retry 3 --retry-max-time 450 -o ohm.tgz "https://labs.astral.sh/ohm/releases/$version/$version-x86_64-unknown-linux-gnu.tar.gz"
-          echo "6309c570aa970ced9ab285fd41d84716cee404fc5056f23d0d933699d57acda7  ohm.tgz" | sha256sum --check
-          tar -xzf ohm.tgz
-          OHM_STAGED_INSTALL=1 sh rust-1.100.0-dev-x86_64-unknown-linux-gnu/install.sh --prefix="$RUNNER_TEMP/ohm" --disable-ldconfig > /dev/null
-          rustup toolchain link ohm "$RUNNER_TEMP/ohm"
-          rustc +ohm -V
+          tools/ci-install.sh ohm
       - name: Exercise compiler, Cargo and incremental builds
         run: |
           python3 -m unittest discover -s tests -v
@@ -137,6 +128,11 @@ jobs:
           tools/build-portable.sh
       - name: Check cargo +rustle in an isolated rustup home
         run: tools/test-toolchain.sh
+      - name: Check Ohm Cargo with the registered Rustle compiler
+        run: |
+          tools/ci-install.sh ohm
+          tools/ci-install.sh nextest
+          PATH="$RUNNER_TEMP:$PATH" tools/test-ohm-portable.sh
       - name: Test watch recovery under the staged compiler
         run: python3 tools/test-portable-watch.py
       - name: Check private and cross-crate assembly operands
