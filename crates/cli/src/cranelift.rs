@@ -291,6 +291,9 @@ pub fn check_flags<'a>(
     let mut debug = false;
     let mut split = false;
     let mut emits_code = None;
+    let mut object = false;
+    let mut assembly = false;
+    let mut producer = false;
     let mut native_lto = false;
     let mut dylib_lto = false;
     for (i, arg) in flags.iter().enumerate() {
@@ -309,9 +312,13 @@ pub fn check_flags<'a>(
             arg.strip_prefix("--emit=")
         };
         if let Some(kinds) = emit {
-            *emits_code.get_or_insert(false) |= kinds
-                .split(',')
-                .any(|item| matches!(item.split('=').next(), Some("asm" | "obj" | "link")));
+            let code = emits_code.get_or_insert(false);
+            for item in kinds.split(',') {
+                let kind = item.split_once('=').map_or(item, |(kind, _)| kind);
+                *code |= matches!(kind, "asm" | "obj" | "link");
+                object |= kind == "obj";
+                assembly |= kind == "asm";
+            }
         }
         if let Some(kinds) = emit
             && !(i == 5 && autocfg_probe(flags))
@@ -390,6 +397,7 @@ pub fn check_flags<'a>(
                         && matches!(setting, "" | "yes" | "on" | "true" | "y"))
             }
             "linker-plugin-lto" => {
+                producer = !disabled;
                 !disabled
                     && !(has("(rustle-lto-v1)")
                         && lto_link
@@ -458,6 +466,9 @@ pub fn check_flags<'a>(
             return Err("Cranelift abort mode conflicts with panic=unwind".into());
         }
     }
+    if producer && object && !has("(rustle-obj-lto-v1)") {
+        return Err("Cranelift does not support linker-plugin LTO object output".into());
+    }
     if native_lto {
         let kinds = crate_types(flags)?;
         // Cargo asks about all crate types at once. The real invocation
@@ -467,7 +478,13 @@ pub fn check_flags<'a>(
             && flags
                 .iter()
                 .any(|s| s == "--print" || s.starts_with("--print="));
-        let supported = lto_link
+        let output = if object {
+            has("(rustle-obj-lto-v1)") && !split && !dylib_lto
+        } else {
+            lto_link
+        };
+        let supported = output
+            && !assembly
             && (kinds.is_empty()
                 || kinds == ["bin"]
                 || flags.iter().any(|s| s == "--test")

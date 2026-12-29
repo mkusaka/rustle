@@ -694,6 +694,10 @@ fn fat_inner(
         FAT.lock().unwrap().get_mut(&key).unwrap().split_objects = compiled;
         return Ok(first);
     }
+    merge(c, &stem, compiled)
+}
+
+fn merge(c: &CodegenContext, stem: &str, compiled: Vec<CompiledModule>) -> Result<CompiledModule> {
     let mut inputs = Vec::new();
     for m in compiled {
         inputs.push(m.object.ok_or("missing Cranelift object")?);
@@ -833,7 +837,15 @@ fn thin_inner(
         modules,
         module_names,
     });
-    Ok((0..shared.modules.len())
+    // rustc copies a named --emit=obj output only for a single result.
+    // Keep ThinLTO's per-unit optimization but schedule one job to
+    // collect its objects and perform the relocatable link.
+    let jobs = if c.output_filenames.outputs.contains_key(&OutputType::Object) {
+        1
+    } else {
+        shared.modules.len()
+    };
+    Ok((0..jobs)
         .map(|idx| ThinModule {
             idx,
             shared: Arc::clone(&shared),
@@ -842,6 +854,35 @@ fn thin_inner(
 }
 
 pub(super) fn emit_thin(
+    c: &CodegenContext,
+    prof: &SelfProfilerRef,
+    emitter: &SharedEmitter,
+    thin: ThinModule<AotDriver>,
+) -> CompiledModule {
+    if !c.output_filenames.outputs.contains_key(&OutputType::Object)
+        || thin.shared.modules.len() == 1
+    {
+        return emit_one(c, prof, emitter, thin);
+    }
+    let mut compiled = Vec::with_capacity(thin.shared.modules.len());
+    for idx in 0..thin.shared.modules.len() {
+        let unit = ThinModule {
+            idx,
+            shared: Arc::clone(&thin.shared),
+        };
+        let module = emit_one(c, prof, emitter, unit);
+        if module.object.is_none() {
+            return module;
+        }
+        compiled.push(module);
+    }
+    compiled.sort_by(|a, b| a.name.cmp(&b.name));
+    let stem = compiled[0].name.clone();
+    merge(c, &stem, compiled)
+        .unwrap_or_else(|err| rustle_failed_module(emitter, stem, ModuleKind::Regular, err))
+}
+
+fn emit_one(
     c: &CodegenContext,
     prof: &SelfProfilerRef,
     emitter: &SharedEmitter,

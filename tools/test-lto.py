@@ -182,6 +182,49 @@ fn main() { assert_eq!(mixed::mixed_leaf(std::hint::black_box(3)), 28); }
             if "mixed_leaf" in symbols:
                 raise SystemExit(f"Missed {mode} LTO import from mixed rlib and {companion}")
 
+    if "(rustle-obj-lto-v1)" in version.split():
+        # A pure object request can include global assembly. A simultaneous
+        # link also brings in the selected rlibs and exercises cross-crate
+        # inlining before the single relocatable output is published.
+        obj_cmd = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024",
+                   "-O", "-Ccodegen-units=1", "-Clinker=gcc", "-Clinker-features=-lld",
+                   "-Clink-arg=-fuse-ld=bfd"]
+        subprocess.run([*obj_cmd, "--crate-name=producer", "--crate-type=rlib",
+                        "-Clinker-plugin-lto", "--emit=obj=producer.o,link=libproducer.rlib", dep],
+                       cwd=tmp, env=env, check=True, timeout=120)
+        symbols = subprocess.check_output(["gcc-nm", "--defined-only", "producer.o"],
+                                          cwd=tmp, text=True).split()
+        if "rustle_transform" not in symbols or not Path(tmp, "libproducer.rlib").is_file():
+            raise SystemExit("Missing native object or rlib in CLIF producer output")
+        Path(tmp, "obj_api.rs").write_text("""
+core::arch::global_asm!(".text", ".globl obj_asm", "obj_asm:", "mov eax, 17", "ret");
+#[unsafe(no_mangle)] pub extern "C" fn obj_rust(x: u32) -> u32 { x * 3 + 3 }
+""")
+        Path(tmp, "obj_caller.c").write_text("""
+extern unsigned obj_rust(unsigned);
+extern unsigned obj_asm(void);
+int main(void) { return obj_rust(13) != 42 || obj_asm() != 17; }
+""")
+        for mode in ("thin", "fat"):
+            subprocess.run([*obj_cmd, f"-Clto={mode}", "--crate-type=cdylib",
+                            "--emit=obj=api.o", "obj_api.rs"], cwd=tmp, env=env, check=True, timeout=120)
+            subprocess.run(["gcc", "-fuse-ld=bfd", "-Wl,--gc-sections", "obj_caller.c", "api.o",
+                            "-lpthread", "-ldl", "-lm", "-o", "obj_caller"], cwd=tmp, check=True, timeout=60)
+            subprocess.run(["./obj_caller"], cwd=tmp, check=True, timeout=10)
+            subprocess.run([*obj_cmd, f"-Clto={mode}", "--extern", "dep=libdep.rlib",
+                            "--extern", "other=libother.rlib", "--emit=obj=app.o,link=app", main],
+                           cwd=tmp, env=env, check=True, timeout=120)
+            if "rustle_transform" in subprocess.check_output(
+                    ["gcc-nm", "--defined-only", "app"], cwd=tmp, text=True).split():
+                raise SystemExit(f"Missed CLIF import in simultaneous {mode} object and link")
+            subprocess.run(["gcc", "-fuse-ld=bfd", "-Wl,--gc-sections", "app.o",
+                            "-lpthread", "-ldl", "-lm", "-o", "relinked"], cwd=tmp, check=True, timeout=60)
+            for name in ("app", "relinked"):
+                if subprocess.check_output([Path(tmp, name)], timeout=10) != b"38 10\n":
+                    raise SystemExit(f"Incorrect {mode} LTO executable from {name}")
+            Path(tmp, "app.o").unlink()
+            Path(tmp, "api.o").unlink()
+
     # Both crates refer to dep. Rustc links it into the dylib, so the
     # executable must use that definition, not absorb a second copy.
     dynapi = Path(tmp, "dynapi.rs")

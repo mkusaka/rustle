@@ -372,7 +372,24 @@ even when Cargo omits the producer flag. A later test executable can
 inline those functions when it links the rlib. The companion shared
 library retains its exports and excludes the summary section.
 
-Both modes require native ELF inputs. Thin mode emits separate objects.
+Backends with `(rustle-obj-lto-v1)` support explicit graph LTO with
+`--emit=obj`, including Cargo's simultaneous link and object requests.
+For example, to export a relocatable ELF object from a binary target, run
+
+```sh
+cargo rustle rustc --release -- -Clto=thin -Ccodegen-units=1 --emit=obj=app.o
+```
+
+For a named object, ThinLTO processes the units in one worker and merges
+their output with `ld.bfd -r`. A simultaneous link includes the Rust
+dependencies selected by rustc for LTO. With `--emit=obj` alone, rustc can
+leave external symbols for a later linker. Rlib-only invocations still
+defer graph LTO. Cargo can emit a native object alongside its rlib using the
+automatic `-Clinker-plugin-lto` producer flag. External plugin paths remain
+unsupported. Split DWARF, assembly emission and `-Zdylib-lto` cannot be
+combined with graph LTO object output.
+
+Both modes require native ELF inputs. Ordinary ThinLTO links use separate objects.
 Fat mode normally merges optimized objects with `ld.bfd -r`. With packed or
 unpacked split DWARF, it preserves each optimized object and its debug
 file for the final link. For packed single-file DWARF, GNU `objcopy`

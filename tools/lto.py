@@ -21,7 +21,7 @@ def splice(name, first, last, text):
     p.write_text(s[:start] + text + s[end:])
 
 
-replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-mixed-rlib-v1) (rustle-rlib-lto-v1) (rustle-worker-errors-v1) (rustle-thin-local-v1) (rustle-proc-lto-v1) (rustle-dylib-lto-v1) (rustle-lto-ffi-v1) (rustle-lto-inc-v1) (rustle-lto-v1)")
+replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-obj-lto-v1) (rustle-mixed-rlib-v1) (rustle-rlib-lto-v1) (rustle-worker-errors-v1) (rustle-thin-local-v1) (rustle-proc-lto-v1) (rustle-dylib-lto-v1) (rustle-lto-ffi-v1) (rustle-lto-inc-v1) (rustle-lto-v1)")
 replace("lib.rs", '#[cfg(feature = "jit")]\nextern crate rustc_structures;', 'extern crate rustc_structures;')
 splice("lib.rs", "        match (sess.target.requires_lto,", "        if sess.opts.cg.instrument_coverage()", """
         let lto = !matches!(sess.early_lto(), LtoCli::Unspecified | LtoCli::No);
@@ -43,7 +43,6 @@ replace("lib.rs", '(z.dylib_lto, "-Zdylib-lto"),',
 replace("lib.rs", '(cg.linker_plugin_lto.enabled(), "-Clinker-plugin-lto"),', '''(cg.linker_plugin_lto.enabled() && !(
                 matches!(cg.linker_plugin_lto, rustc_session::config::LinkerPluginLto::LinkerPluginAuto)
                 && sess.opts.output_types.contains_key(&OutputType::Exe)
-                && !sess.opts.output_types.contains_key(&OutputType::Object)
             ), "-Clinker-plugin-lto"),''')
 anchor = '        info!("codegen crate {}", tcx.crate_name(LOCAL_CRATE));'
 replace("lib.rs", anchor, anchor + """
@@ -59,12 +58,16 @@ replace("lib.rs", anchor, anchor + """
         let dynamic_lto = tcx.sess.opts.unstable_opts.dylib_lto
             && matches!(tcx.crate_types(), [rustc_structures::CrateType::Dylib
                 | rustc_structures::CrateType::ProcMacro]);
-        if matches!(tcx.sess.lto(), rustc_session::config::Lto::Thin | rustc_session::config::Lto::Fat)
+        let object = tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Object);
+        let graph_lto = matches!(tcx.sess.lto(), rustc_session::config::Lto::Thin | rustc_session::config::Lto::Fat);
+        if graph_lto && object && tcx.sess.split_debuginfo() != rustc_target::spec::SplitDebuginfo::Off {
+            tcx.dcx().fatal("CLIF LTO object output requires -Csplit-debuginfo=off");
+        }
+        if graph_lto
             && (!(rlib || dynamic_lto || tcx.crate_types().iter().all(|ty| matches!(ty,
                 rustc_structures::CrateType::Executable | rustc_structures::CrateType::Cdylib | rustc_structures::CrateType::StaticLib)))
-                || !tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Exe)
+                || !(object || tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Exe))
                 || tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Assembly)
-                || tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Object)
                 || self.config.as_ref().unwrap().jit_mode)
         {
             tcx.dcx().fatal("CLIF LTO requires a bin, rlib, cdylib, staticlib or an explicit -Zdylib-lto link");

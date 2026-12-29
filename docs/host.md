@@ -45,6 +45,39 @@ parallelism. For a local source archive, set `RUSTLE_HOST_ARCHIVE` to the
 matching `rustc-nightly-src.tar.xz`. The bootstrap checks its SHA-256 and
 commit even when it is supplied locally.
 
+## Move a trusted installation to another machine
+
+After a full host and portable build, create a private installation in a new
+directory. The source machine needs the matching adapter in `target/tools`.
+
+```bash
+tools/install-portable.sh target/installation
+```
+
+For a reseeded pair, append its host and portable directories in that order.
+The installer copies only the selected runtime files and both toolchain
+trees. It checks native artifacts and runs an offline program, unit test and
+doctest under the loader audit before publishing the directory. The faster
+nightly bootstrap with stock host libraries fails this check.
+
+Transfer the complete directory privately to a compatible x86-64 GNU/Linux
+system. Keep executable permissions. From the transferred directory, run
+
+```bash
+tools/check-install.sh
+source tools/activate-portable.sh
+```
+
+Use `cargo rustle run` and `cargo rustle test` in the project directory.
+The receiving machine needs compatible system libraries, Python, GCC and
+GNU binutils. It needs neither rustup nor a nightly compiler. Optional
+rustup registration and Ohm require those tools separately. Run
+`tools/link-toolchain.sh` at the final location if using rustup.
+
+Keep the copy private. Compiler artifacts and source trees may contain build
+paths. The installer does not prepare a public release or verify provenance.
+Only run it with a trusted host, product and adapter.
+
 ## Start with Cranelift code generation
 
 On the first build, `tools/bootstrap-host.sh` uses the nightly driver and

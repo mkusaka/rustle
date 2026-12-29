@@ -136,6 +136,12 @@ jobs:
             export CARGO_PROFILE_DEV_OPT_LEVEL=2
           fi
           tools/build-portable.sh
+      - name: Verify a relocated installation with an empty Cargo home
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/ci/portable-seed-') || startsWith(github.ref, 'refs/heads/ci/first-clif-')
+        run: |
+          tools/install-portable.sh "$RUNNER_TEMP/staged"
+          mv "$RUNNER_TEMP/staged" "$RUNNER_TEMP/relocated"
+          "$RUNNER_TEMP/relocated/tools/check-install.sh"
       - name: Check cargo +rustle in an isolated rustup home
         run: tools/test-toolchain.sh
       - name: Check Ohm Cargo with the registered Rustle compiler

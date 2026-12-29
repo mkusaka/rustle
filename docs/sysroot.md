@@ -180,12 +180,16 @@ Use the staged host, portable product and the same source archive as
 python3 tools/test-rust-run-pass.py "$RUSTLE_HOST_ARCHIVE"
 ```
 
-The driver checks the archive digest and runs 40 self-contained upstream
+The driver checks the archive digest and runs 100 self-contained upstream
 `tests/ui` programs on x86-64 GNU/Linux. These cover Rust and C ABIs,
-inline assembly, async traits, coroutines, packed drops, SIMD and more.
+inline assembly, async traits, coroutines, packed drops, SIMD, constant
+evaluation, thread-local storage and unwinding across assembly frames.
 Each source becomes an unchanged Cargo binary with its declared edition.
 The nightly LLVM control and staged `cargo rustle build` use separate
-targets. Both binaries must succeed with identical stdout and stderr.
+targets. Both binaries must succeed with matching stdout and stderr.
+Backtraces are disabled. In panic diagnostics the driver renumbers OS
+thread IDs in order of first appearance, preserving the thread names,
+source locations and messages.
 Only the Rustle build and execution undergo the loader audit for LLVM,
 Clang and LLD. The driver also checks Rustle's codegen trace for every
 case. This selection excludes multi-revision and auxiliary-crate tests.

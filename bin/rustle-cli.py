@@ -168,13 +168,16 @@ def check_clif_flags(flags, env, *, rustdoc=False):
     debug = split = False
     emits_code = None
     native_lto = dylib_lto = False
+    obj = assembly = producer = False
     for i, flag in enumerate(flags):
         if flag == "--g" or re.match(r"^-[hgOVv]*g", flag):
             debug = True
         if flag.startswith("--emit=") or (i and flags[i - 1] == "--emit"):
             kinds = flag.removeprefix("--emit=")
-            emits_code = emits_code or any(item.partition("=")[0] in ("obj", "asm", "link")
-                                           for item in kinds.split(","))
+            outputs = {item.partition("=")[0] for item in kinds.split(",")}
+            emits_code = emits_code or bool(outputs & {"obj", "asm", "link"})
+            obj |= "obj" in outputs
+            assembly |= "asm" in outputs
             if any(item.partition("=")[0] in ("llvm-ir", "llvm-bc") for item in kinds.split(",")):
                 raise Error("Cranelift cannot emit LLVM IR or bitcode")
         if flag == "--" or flag.startswith(("--sysroot", "--test-builder", "@")):
@@ -207,6 +210,8 @@ def check_clif_flags(flags, env, *, rustdoc=False):
             native_lto = not disabled
         if key == "dylib-lto":
             dylib_lto = not disabled
+        if key == "linker-plugin-lto":
+            producer = not disabled
         if ((key == "lto" and not disabled and not (
                     "(rustle-lto-v1)" in markers and setting in ("", "fat", "thin", "yes", "on", "true", "y")))
                 or (key == "dylib-lto" and not disabled and not (
@@ -249,9 +254,13 @@ def check_clif_flags(flags, env, *, rustdoc=False):
             raise Error(f"Cranelift does not support `{key}`. Remove this flag or select a compatible backend")
         if value == "panic=unwind" and env.get("RUSTLE_CLIF_PANIC") == "abort":
             raise Error("Cranelift abort mode conflicts with panic=unwind")
+    if producer and obj and "(rustle-obj-lto-v1)" not in markers:
+        raise Error("Cranelift does not support linker-plugin LTO object output")
     if native_lto:
         query = emits_code is None and any(s == "--print" or s.startswith("--print=") for s in flags)
-        supported = lto_link and (not crate_types or crate_types == {"bin"} or "--test" in flags
+        output = (not rustdoc and "(rustle-obj-lto-v1)" in markers and not split and not dylib_lto
+                  if obj else lto_link)
+        supported = output and not assembly and (not crate_types or crate_types == {"bin"} or "--test" in flags
                                   or ("(rustle-lto-ffi-v1)" in markers and crate_types <= {"cdylib", "staticlib"})
                                   or (rlib and (dylib_lto or "(rustle-rlib-lto-v1)" in markers))
                                   or (dylib_lto and crate_types == {"dylib"})
