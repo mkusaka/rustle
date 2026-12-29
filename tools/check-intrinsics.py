@@ -225,6 +225,13 @@ def simd(root):
     operations = {
         "sse.movmsk.ps": "movmskps eax, xmm0",
         "sse3.hadd.ps": "haddps xmm0, xmm1",
+        "sse2.pslli.w": "movd xmm1, edx; psllw xmm0, xmm1",
+        "sse2.psrli.w": "movd xmm1, edx; psrlw xmm0, xmm1",
+        "sse2.psrai.w": "movd xmm1, edx; psraw xmm0, xmm1",
+        "sse2.pslli.q": "movd xmm1, edx; psllq xmm0, xmm1",
+        "sse2.psrli.q": "movd xmm1, edx; psrlq xmm0, xmm1",
+        "sse2.psrli.d": "movd xmm1, edx; psrld xmm0, xmm1",
+        "sse2.psrai.d": "movd xmm1, edx; psrad xmm0, xmm1",
         "sse2.pslli.d": "movd xmm1, edx; pslld xmm0, xmm1",
         "sse41.insertps": "insertps xmm0, xmm1",
         "sse41.dppd": "dppd xmm0, xmm1",
@@ -465,9 +472,20 @@ def simd(root):
         let int32 = |ty| ty == fx.tcx.types.i32 || ty == fx.tcx.types.u32;
         let floats = |ty: Ty<'tcx>| ty.is_simd() &&
             ty.simd_size_and_type(fx.tcx) == (4, fx.tcx.types.f32);
+        let shift_width = match intrinsic {
+            "llvm.x86.sse2.pslli.w" | "llvm.x86.sse2.psrli.w" | "llvm.x86.sse2.psrai.w" => 16,
+            "llvm.x86.sse2.pslli.d" | "llvm.x86.sse2.psrli.d" | "llvm.x86.sse2.psrai.d" => 32,
+            "llvm.x86.sse2.pslli.q" | "llvm.x86.sse2.psrli.q" => 64,
+            _ => 0,
+        };
         let ints = |ty: Ty<'tcx>| ty.is_simd() && {
             let (len, elem) = ty.simd_size_and_type(fx.tcx);
-            len == 4 && int32(elem)
+            match shift_width {
+                16 => len == 8 && (elem == fx.tcx.types.i16 || elem == fx.tcx.types.u16),
+                32 => len == 4 && int32(elem),
+                64 => len == 2 && (elem == fx.tcx.types.i64 || elem == fx.tcx.types.u64),
+                _ => false,
+            }
         };
         let arg = |i: usize| fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx));
         let result = ret.layout().ty;
@@ -476,7 +494,7 @@ def simd(root):
                 args.len() == 1 && floats(arg(0)) && int32(result),
             "llvm.x86.sse3.hadd.ps" =>
                 args.len() == 2 && floats(arg(0)) && floats(arg(1)) && floats(result),
-            "llvm.x86.sse2.pslli.d" =>
+            _ if shift_width != 0 =>
                 args.len() == 2 && ints(arg(0)) && int32(arg(1)) && ints(result),
             _ => true,
         };
@@ -532,9 +550,9 @@ def simd(root):
         for (i, arg) in args.iter().enumerate() {
             let (reg, addr) = [(Reg::ax, "rax"), (Reg::dx, "rdx"), (Reg::si, "rsi")][i];
             let value = codegen_operand(fx, &arg.node);
-            if i == 1 && intrinsic == "llvm.x86.sse2.pslli.d" {
+            if i == 1 && shift_width != 0 {
                 // The count can be dynamic. Preserve all 32 bits so that
-                // counts like 256 still zero every lane.
+                // counts like 256 still zero or sign-fill every lane.
                 operands.push(input(reg, value.load_scalar(fx)));
                 continue;
             }
@@ -1319,6 +1337,10 @@ fn main() {{ unsafe {{ missing() }} }}
             ("sse.movmsk.ps", "(x: F) -> u8", "f"),
             ("sse3.hadd.ps", "(x: F) -> F", "f"),
             ("sse3.hadd.ps", "(x: F, y: W) -> F", "f, w"),
+            ("sse2.pslli.w", "(x: W, n: i32) -> W", "w, 3"),
+            ("sse2.psrli.q", "(x: W, n: i32) -> W", "w, 3"),
+            ("sse2.psrli.d", "(x: W, n: i8) -> W", "w, 3"),
+            ("sse2.psrai.d", "(x: W, n: i32) -> F", "w, 3"),
             ("sse2.pslli.d", "(x: W, n: i8) -> W", "w, 3"),
             ("sse2.pslli.d", "(x: W, n: i32) -> F", "w, 3"),
         ):

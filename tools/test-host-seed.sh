@@ -69,6 +69,12 @@ run([env["CXX"], "-fuse-ld=bfd", "-xc++", "-", "-xnone", "native.a", "-o", "nati
 run(["./native"], check=True)
 PY
     [[ $HOST_CC == clang && $AR == llvm-ar && $CFLAGS == -flto && $RUSTC_WORKSPACE_WRAPPER == reject ]]
+    # Restore only the compiler's own workspace wrapper for the driver build.
+    cargo=(rustle_with_gnu_tools "$triple" env RUSTC_WORKSPACE_WRAPPER="$work/link-driver")
+    RUSTC_BOOTSTRAP=rustc_macros "${cargo[@]}" bash -eu -c '
+        [[ $RUSTC_WORKSPACE_WRAPPER == "$PWD/link-driver" && $RUSTC_BOOTSTRAP == rustc_macros ]]
+        [[ $HOST_CC == gcc && $AR == ar && -z $CFLAGS && -z $LDFLAGS ]]
+    '
 )
 python3 "$tools/test-stage-sysroot.py" "$triple"
 lib="copy/lib/rustlib/$triple/lib"
