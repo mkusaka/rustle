@@ -1,0 +1,76 @@
+"""Adapt staged Rustle extensions to Ohm's pinned rustc_abi and object 0.39."""
+from pathlib import Path
+import sys
+
+
+def replace(source, old, new):
+    if source.count(old) != 1:
+        raise SystemExit("Unexpected Ohm compatibility anchor: " + old.splitlines()[0].strip())
+    return source.replace(old, new)
+
+
+def sections(source):
+    # object 0.39 chooses the ELF type from SectionKind. A raw Elf kind
+    # loses the Data flags, and even a null initializer needs file bytes.
+    start = "            let section = product.object.add_section(Vec::new(), name.as_bytes().to_vec(), kind);"
+    end = "            let align = data.align.unwrap_or(1);"
+    if source.count(start) != 1 or source.count(end) != 1:
+        raise SystemExit("Unexpected Ohm data section layout")
+    block = source[source.index(start):source.index(end)]
+    if "elf::SHT_PREINIT_ARRAY" not in block or "data.used" not in block:
+        raise SystemExit("Unexpected Ohm array section flags")
+    source = replace(source, block, """            let array = match (tls, name.split('.').nth(1)) {
+                (false, Some("init_array")) => Some(elf::SHT_INIT_ARRAY),
+                (false, Some("fini_array")) => Some(elf::SHT_FINI_ARRAY),
+                (false, Some("preinit_array")) => Some(elf::SHT_PREINIT_ARRAY),
+                _ => None,
+            };
+            let kind = array.map_or(kind, SectionKind::Elf);
+            let section = product.object.add_section(Vec::new(), name.as_bytes().to_vec(), kind);
+            if let SectionFlags::Elf { sh_flags } = product.object.section_flags_mut(section) {
+                if array.is_some() {
+                    *sh_flags |= u64::from(elf::SHF_WRITE | elf::SHF_ALLOC);
+                }
+                if data.used {
+                    *sh_flags |= u64::from(elf::SHF_GNU_RETAIN);
+                }
+            }
+""")
+    source = replace(source, "product.object.add_symbol_bss(symbol, section, *size as u64, align);",
+                     """if array.is_some() {
+                        product.object.add_symbol_data(symbol, section, &vec![0; *size], align);
+                    } else {
+                        product.object.add_symbol_bss(symbol, section, *size as u64, align);
+                    }""")
+    source = replace(source, "e_flags: elf::FileFlags(0)", "e_flags: 0")
+    for flag in ("SHF_GROUP", "SHF_LINK_ORDER"):
+        source = replace(source, f"*sh_flags |= elf::{flag};", f"*sh_flags |= u64::from(elf::{flag});")
+    return source
+
+
+def patch(root):
+    src = root / "src"
+    abi = src / "abi/mod.rs"
+    aot = src / "driver/aot.rs"
+    unwind = src / "unwind_module.rs"
+    debug = src / "debuginfo/emit.rs"
+    # The newer Reg constructor is exactly a Float with size 80 bits.
+    regs = replace(abi.read_text(), "cast.rest.unit == rustc_abi::Reg::x87_f80()",
+                   """cast.rest.unit.kind == rustc_abi::RegKind::Float
+            && cast.rest.unit.size.bits() == 80""")
+    output = replace(aot.read_text(), "sh_flags.contains(elf::SHF_LINK_ORDER)",
+                     "sh_flags & u64::from(elf::SHF_LINK_ORDER) != 0")
+    output = replace(output, "sh_flags: object::elf::SHF_EXCLUDE, sh_type: object::elf::SHT_PROGBITS,",
+                     "sh_flags: u64::from(object::elf::SHF_EXCLUDE),")
+    output = replace(output, "*st_other = st_other.with_visibility(vis);",
+                     "*st_other = (*st_other & !3) | vis;")
+    output = replace(output, "hdr.sh_flags(endian).0", "hdr.sh_flags(endian)")
+    dwarf = replace(debug.read_text(), "*sh_flags |= object::elf::SHF_EXCLUDE;",
+                    "*sh_flags |= u64::from(object::elf::SHF_EXCLUDE);")
+    data = sections(unwind.read_text())
+    for dest, source in ((abi, regs), (aot, output), (debug, dwarf), (unwind, data)):
+        dest.write_text(source)
+
+
+if __name__ == "__main__":
+    patch(Path(sys.argv[1]))

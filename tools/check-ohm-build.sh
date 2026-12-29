@@ -43,13 +43,24 @@ probe = runpy.run_path(str(Path(sys.argv[1]) / "check-ohm-source.py"))
 manifest = Path("compiler-src/compiler/rustc_codegen_cranelift/Cargo.toml")
 _, wired = probe["wire"](Path(sys.argv[2]), manifest.read_text())
 manifest.write_text(wired)
+
+# The 1.102 seed has folded pattern_type_macro into pattern_types.
+# Keep the gate that both the seed and the index macro still require.
+for crate, gate in (("rustc_data_structures", "#![feature(pattern_type_macro)]"),
+                    ("rustc_index_macros", "        pattern_type_macro,")):
+    path = Path("compiler-src/compiler") / crate / "src/lib.rs"
+    source = path.read_text()
+    if source.count(gate + "\n") != 1 or "pattern_types" not in source:
+        raise SystemExit(f"Unexpected pattern-type gates in {crate}")
+    path.write_text(source.replace(gate + "\n", ""))
 PY
+python3 "$tools/ohm-relink.py" compiler-src/compiler
 python3 "$tools/host-asm.py" compiler-src/compiler --ohm-1.100.0-18
 python3 "$tools/host-bitcode.py" compiler-src/compiler
 python3 "$tools/stage-clif.py" --ohm-1.100.0-18 compiler-src/compiler/rustc_codegen_cranelift
 cp "$tools/ohm-host.lock" compiler-src/Cargo.lock
 unset RUSTFLAGS RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_TARGET
-unset CFG_DISABLE_UNSTABLE_FEATURES CFG_DEFAULT_NEXT_SOLVER_GLOBALLY CFG_DEFAULT_POLONIUS_NEXT CFG_DEFAULT_LINKER_SELF_CONTAINED_LLD_CC
+unset CFG_DEFAULT_LINKER CFG_DISABLE_UNSTABLE_FEATURES CFG_DEFAULT_NEXT_SOLVER_GLOBALLY CFG_DEFAULT_POLONIUS_NEXT CFG_DEFAULT_LINKER_SELF_CONTAINED_LLD_CC
 export CARGO_TARGET_DIR="$work/target" CARGO_BUILD_BUILD_DIR="$work/target"
 export CFG_RELEASE=1.100.0-dev CFG_RELEASE_CHANNEL=dev
 export CFG_VERSION='1.100.0-dev (0b3807717 2026-12-13) (ohm-1.100.0-18)'
@@ -60,4 +71,4 @@ export CARGO_ENCODED_RUSTFLAGS=$'-Awarnings\x1f-Zunstable-options'
 cargo=(rustle_with_gnu_tools "$host" "$sysroot/bin/cargo")
 args=(--manifest-path compiler-src/Cargo.toml --locked --features rustc_codegen_cranelift/unwinding,rustc_codegen_cranelift/inline_asm_sym)
 "${cargo[@]}" metadata "${args[@]}" --format-version 1 --filter-platform "$host" | python3 "$tools/stage-codegen.py"
-"${cargo[@]}" check "${args[@]}" -j "${JOBS:-3}" -p rustc-main -p rustc_codegen_cranelift
+"${cargo[@]}" check --keep-going "${args[@]}" -j "${JOBS:-3}" -p rustc-main -p rustc_codegen_cranelift

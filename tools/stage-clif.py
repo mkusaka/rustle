@@ -41,3 +41,4 @@ if ohm in sys.argv[1:]:
         if "rustc_attr_ir::" not in source:
             raise SystemExit("Unexpected Ohm attribute imports")
         path.write_text(source.replace("rustc_attr_ir::", "rustc_hir::attrs::"))
+    subprocess.run([sys.executable, Path(__file__).with_name("ohm-compat.py"), root], check=True)
