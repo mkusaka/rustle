@@ -103,6 +103,7 @@ replace(aot, anchor, """                if summarize
                     && attrs.target_features.is_empty()
                     && tcx.sess.opts.unstable_opts.patchable_function_entry == Default::default()
                     && tcx.sess.opts.unstable_opts.instrument_xray.is_none()
+                    && tcx.sess.opts.unstable_opts.autodiff.is_empty()
                     && matches!(tcx.sess.opts.unstable_opts.instrument_mcount, rustc_session::config::InstrumentMcount::Disabled)
                 {
                     lto::record(&mut module, &codegened_function);

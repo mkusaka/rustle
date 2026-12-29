@@ -187,7 +187,8 @@ def check_clif_flags(flags, env, *, rustdoc=False):
     relocation = "default"
     code_model = "small"
     tls_model = "global-dynamic"
-    offload_test = False
+    offload = False
+    autodiff = False
     obj = assembly = producer = False
     for i, flag in enumerate(flags):
         if flag == "--g" or re.match(r"^-[hgOVv]*g", flag):
@@ -234,12 +235,20 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                     "link-self-contained", "llvm-args")
                 or "-fuse-ld=" in value or "--ld-path=" in value):
             raise Error("conflicting backend or linker in Cranelift flags")
-        # rustc accumulates repeated values. Only a single Test is supported.
-        if (key == "offload" and setting == "Test" and not offload_test
-                and "(rustle-offload-test-v1)" in markers):
+        if (key == "autodiff" and setting == "Enable" and not autodiff
+                and "(rustle-autodiff-forward-v1)" in markers):
             switch = flag.removesuffix(value) or flags[i - 1]
             if switch.endswith("Z") or switch == "--Z=":
-                offload_test = True
+                autodiff = True
+                continue
+        # rustc accumulates repeated modes. Accept exactly one.
+        if key == "offload" and not offload:
+            test = setting == "Test" and "(rustle-offload-test-v1)" in markers
+            host = (not rustdoc and "(rustle-offload-elf-v1)" in markers
+                    and setting.startswith("Host=/") and setting.endswith(".elf") and "," not in setting)
+            switch = flag.removesuffix(value) or flags[i - 1]
+            if (test or host) and (switch.endswith("Z") or switch == "--Z="):
+                offload = True
                 continue
         if (mcount and key == "instrument-mcount"
                 and setting in ("fentry", "fentry-record", "fentry-nop-record")):
@@ -276,7 +285,8 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                 or (key == "sanitizer" and (setting != "leak" or "(rustle-lsan-v1)" not in markers))
                 or (key in ("profile-use", "profile-generate") and "(rustle-pgo-v1)" not in markers)
                 or (key in ("llvm-plugins", "llvm-module-flag", "llvm-target-feature", "passes",
-                            "autodiff", "offload") and setting.strip())
+                            "offload") and setting.strip())
+                or key in ("autodiff", "autodiff-post-passes")
                 or (key == "remark" and setting.strip() and "(rustle-remark-v1)" not in markers)
                 or (key == "instrument-mcount" and not disabled
                     and (not mcount or setting not in ("", "yes", "on", "true", "y")))

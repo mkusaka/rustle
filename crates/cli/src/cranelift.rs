@@ -370,7 +370,8 @@ fn check_driver_flags<'a>(
     let mut relocation = "default";
     let mut code_model = "small";
     let mut tls_model = "global-dynamic";
-    let mut offload_test = false;
+    let mut offload = false;
+    let mut autodiff = false;
     for (i, arg) in flags.iter().enumerate() {
         if arg == "--g"
             || arg.strip_prefix('-').is_some_and(|s| {
@@ -473,8 +474,10 @@ fn check_driver_flags<'a>(
         // rustc accepts y/n as well as yes/no. Only coverage has a legacy
         // numeric disable spelling. A PGO path named "off" is still a path.
         let disabled = matches!(setting, "n" | "no" | "off" | "false");
-        // rustc accumulates repeated values. Only a single Test is supported.
-        if key == "offload" && setting == "Test" && !offload_test && has("(rustle-offload-test-v1)")
+        if key == "autodiff"
+            && setting == "Enable"
+            && !autodiff
+            && has("(rustle-autodiff-forward-v1)")
         {
             let prefix = arg.strip_suffix(value).unwrap_or(arg);
             let switch = if prefix.is_empty() {
@@ -483,7 +486,26 @@ fn check_driver_flags<'a>(
                 prefix
             };
             if switch.ends_with('Z') || switch == "--Z=" {
-                offload_test = true;
+                autodiff = true;
+                continue;
+            }
+        }
+        // rustc accumulates repeated modes. Accept exactly one.
+        if key == "offload" && !offload {
+            let test = setting == "Test" && has("(rustle-offload-test-v1)");
+            let host = driver != Driver::Rustdoc
+                && has("(rustle-offload-elf-v1)")
+                && setting.starts_with("Host=/")
+                && setting.ends_with(".elf")
+                && !setting.contains(',');
+            let prefix = arg.strip_suffix(value).unwrap_or(arg);
+            let switch = if prefix.is_empty() {
+                flags[i - 1].as_str()
+            } else {
+                prefix
+            };
+            if (test || host) && (switch.ends_with('Z') || switch == "--Z=") {
+                offload = true;
                 continue;
             }
         }
@@ -543,7 +565,8 @@ fn check_driver_flags<'a>(
             | "llvm-target-feature"
             | "passes"
             | "autodiff"
-            | "offload" => !setting.trim().is_empty(),
+            | "offload" => key == "autodiff" || !setting.trim().is_empty(),
+            "autodiff-post-passes" => true,
             "instrument-mcount" => {
                 !disabled && (!mcount || !matches!(setting, "" | "y" | "yes" | "on" | "true"))
             }

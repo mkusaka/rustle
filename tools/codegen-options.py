@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 
 path = Path(sys.argv[1]) / "src/lib.rs"
-text = path.read_text().replace("Cranelift version: {}", "Cranelift version: {} (rustle-lsan-v1) (rustle-offload-test-v1) (rustle-remark-v1) (rustle-xray-entry-v1) (rustle-xray-filter-v1) (rustle-xray-exit-v1) (rustle-xray-skip-entry-v1) (rustle-xray-select-v1)")
+text = path.read_text().replace("Cranelift version: {}", "Cranelift version: {} (rustle-lsan-v1) (rustle-offload-test-v1) (rustle-offload-elf-v1) (rustle-autodiff-forward-v1) (rustle-remark-v1) (rustle-xray-entry-v1) (rustle-xray-filter-v1) (rustle-xray-exit-v1) (rustle-xray-skip-entry-v1) (rustle-xray-select-v1)")
 anchor = "        // Set `config` if not already set."
 if text.count(anchor) != 1:
     raise SystemExit("Cranelift backend init changed")
@@ -71,11 +71,25 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
             (z.thinlto == Some(true), "-Zthinlto"),
             (z.dylib_lto, "-Zdylib-lto"),
             (z.split_lto_unit == Some(true), "-Zsplit-lto-unit"),
-            (!z.autodiff.is_empty(), "-Zautodiff"),
+            (!z.autodiff.is_empty()
+                && !(matches!(z.autodiff.as_slice(), [rustc_session::config::AutoDiff::Enable])
+                    && sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"), "-Zautodiff"),
+            (z.autodiff_post_passes.is_some(), "-Zautodiff-post-passes"),
             // HostMetadata is implemented entirely by rustc_interface
             // and rustc_monomorphize. It skips codegen and linking, and
             // the writer consumes only the first manifest path.
             (!z.offload.is_empty()
+                && !(matches!(z.offload.as_slice(), [rustc_session::config::Offload::Host(path)]
+                    if std::path::Path::new(path).is_absolute()
+                       && std::path::Path::new(path).is_file()
+                       && path.ends_with(".elf"))
+                    && sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
+                    && sess.opts.output_types.contains_key(&OutputType::Exe)
+                    && sess.opts.output_types.keys().all(|kind| {
+                        matches!(kind, OutputType::Exe | OutputType::DepInfo)
+                    })
+                    && sess.opts.incremental.is_none()
+                    && !z.no_link && !z.link_only)
                 && !(matches!(z.offload.as_slice(), [rustc_session::config::Offload::Test])
                     && sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu")
                 && !(matches!(z.offload.as_slice(),
@@ -98,6 +112,28 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
 
 """ + anchor))
 
+# Both pinned drivers ask the backend for supported crate types before
+# rustc_interface writes dep-info. Recording the image in codegen_crate
+# would be too late for Cargo to see a change at the same path.
+anchor = "    fn print_version(&self) {"
+text = path.read_text()
+if text.count(anchor) != 1 or "fn supported_crate_types(" in text:
+    raise SystemExit("Unexpected Cranelift crate type query")
+path.write_text(text.replace(anchor, """    fn supported_crate_types(&self, sess: &Session) -> Vec<rustc_structures::CrateType> {
+        use rustc_structures::CrateType;
+        if let [rustc_session::config::Offload::Host(path)] = sess.opts.unstable_opts.offload.as_slice() {
+            sess.file_depinfo.borrow_mut().insert(rustc_span::Symbol::intern(path));
+            return vec![CrateType::Executable];
+        }
+        // Match CodegenBackend::supported_crate_types on both pinned hosts.
+        vec![
+            CrateType::Executable, CrateType::Dylib, CrateType::Rlib, CrateType::StaticLib,
+            CrateType::Cdylib, CrateType::ProcMacro, CrateType::Sdylib,
+        ]
+    }
+
+""" + anchor))
+
 # Cargo probes all crate types at once with --print. Check actual codegen
 # after crate-level attributes have also been resolved.
 anchor = '        info!("codegen crate {}", tcx.crate_name(LOCAL_CRATE));'
@@ -105,8 +141,18 @@ text = path.read_text()
 if text.count(anchor) != 1:
     raise SystemExit("Cranelift codegen entry changed")
 path.write_text(text.replace(anchor, anchor + """
+        if !tcx.sess.opts.unstable_opts.autodiff.is_empty() && self.config.as_ref().unwrap().jit_mode {
+            tcx.dcx().fatal("Forward autodiff requires ahead-of-time code generation");
+        }
         if !tcx.sess.opts.unstable_opts.offload.is_empty() && self.config.as_ref().unwrap().jit_mode {
             tcx.dcx().fatal("Offload launch requires ahead-of-time code generation");
+        }
+        if matches!(tcx.sess.opts.unstable_opts.offload.as_slice(),
+            [rustc_session::config::Offload::Host(_)])
+            && (tcx.crate_types() != [rustc_structures::CrateType::Executable]
+                || tcx.sess.crt_static(None))
+        {
+            tcx.dcx().fatal("OpenMP Host requires a dynamically linked executable");
         }
         if !tcx.sess.sanitizers().is_empty()
             && (self.config.as_ref().unwrap().jit_mode

@@ -1449,6 +1449,14 @@ fn unwind() { panic!("expected"); }
                 ("", ["-Clink-arg=-fuse-ld=bfd", "-Clink-arg=--ld-path=ld.lld"], False),
                 ("(rustle-lsan-v1)", ["-Zsanitizer=leak", "-Zexternal-clangrt",
                                        "-Zpre-link-arg=-Wl,--push-state,--no-as-needed,-l:liblsan.so,--pop-state"], True),
+                ("", ["-Zautodiff=Enable"], False),
+                ("(rustle-autodiff-forward-v1)", ["-Zautodiff=Enable"], True),
+                ("(rustle-autodiff-forward-v1)", ["-Z", "autodiff=Enable"], True),
+                ("(rustle-autodiff-forward-v1)", ["-Zautodiff=Enable"] * 2, False),
+                ("(rustle-autodiff-forward-v1)", ["-Zautodiff=Enable,PrintSteps"], False),
+                ("(rustle-autodiff-forward-v1)", ["-Zautodiff-post-passes=sroa"], False),
+                ("(rustle-autodiff-forward-v1)", ["-Cautodiff=Enable"], False),
+                ("(rustle-autodiff-forward-v1)", ["-Zautodiff=Enable", "-Cllvm-args=mode=jit"], False),
                 ("", ["-Zoffload=Test"], False),
                 ("(rustle-offload-test-v1)-suffix", ["-Zoffload=Test"], False),
                 ("(rustle-offload-test-v1)", ["-Zoffload=Test"], True),
@@ -1456,6 +1464,13 @@ fn unwind() { panic!("expected"); }
                 ("(rustle-offload-test-v1)", ["-Zoffload=Test", "-Z", "offload=Test"], False),
                 ("(rustle-offload-test-v1)", ["-Zoffload=Test,Device"], False),
                 ("(rustle-offload-test-v1)", ["-Zoffload=Host=image"], False),
+                ("(rustle-offload-test-v1)", ["-Zoffload=Host=/device.elf"], False),
+                ("(rustle-offload-elf-v1)", ["-Zoffload=Host=/device.elf"], True),
+                ("(rustle-offload-elf-v1)", ["-Z", "offload=Host=relative.elf"], False),
+                ("(rustle-offload-elf-v1)", ["-Zoffload=Host=/device.ptx"], False),
+                ("(rustle-offload-elf-v1)", ["-Zoffload=Host=/a,Host=/b.elf"], False),
+                ("(rustle-offload-elf-v1) (rustle-offload-test-v1)",
+                 ["-Zoffload=Host=/device.elf", "-Zoffload=Test"], False),
                 ("(rustle-offload-test-v1)", ["--emit=metadata", "-Zoffload=HostMetadata=m"], False),
                 ("(rustle-offload-test-v1)", ["-Zoffload=Test", "-Zoffload=Device"], False),
                 ("(rustle-offload-test-v1)", ["-Coffload=Test"], False),
@@ -1815,6 +1830,42 @@ pub fn read_word(word: &u64) -> u64 { *word }
                 self.assertEqual(symbols.returncode, 0)
                 self.assertTrue(any(name in symbols.stdout.split()
                                     for name in ("__rust_retag_reg", "__rust_retag_mem")))
+
+    def test_openmp_host_image_change(self):
+        if "RUSTLE_CLIF_BACKEND" not in self.env:
+            self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        if "(rustle-offload-elf-v1)" not in self.backend_markers():
+            self.skipTest("compiler without OpenMP Host image registration")
+        fixture = runpy.run_path(str(ROOT / "tools/test-offload-query.py"))
+        (self.root / "src/main.rs").write_text(fixture["LAUNCH"])
+        for name, source in (("libomptarget.so", fixture["HOST_RUNTIME"]),
+                             ("libomp.so", "int stub;"), ("runtime.o", fixture["RUNTIME"])):
+            mode = "-c" if name.endswith(".o") else "-shared"
+            built = subprocess.run(["gcc", "-fPIC", mode, "-x", "c", "-", "-o", name],
+                                   input=source, cwd=self.root, text=True, capture_output=True)
+            self.assertEqual(built.returncode, 0)
+        image = self.root / "device.elf"
+        for python in ("0", "1"):
+            for revision in (b"first", b"replacement"):
+                with self.subTest(python=python, revision=revision):
+                    image.write_bytes((self.root / "libomp.so").read_bytes() + revision)
+                    (self.root / "reference.elf").write_bytes(image.read_bytes())
+                    result = self.invoke(
+                        "rustc", "--bin", "clif_app", "--message-format=json", "--",
+                        "-Zunstable-options", "-Csymbol-mangling-version=v0",
+                        f"-Zoffload=Host={image}", f"-Lnative={self.root}",
+                        f"-Clink-arg={self.root / 'runtime.o'}", f"-Clink-arg=-Wl,-rpath,{self.root}",
+                        RUSTLE_PYTHON=python, RUSTLE_CLIF_ONLY="1", CARGO_INCREMENTAL="0",
+                        CARGO_TARGET_DIR=str(self.root / f"target-{python}"))
+                    programs = [row["executable"] for line in result.stdout.splitlines()
+                                if (row := json.loads(line))["reason"] == "compiler-artifact"
+                                and row["executable"] and not row["fresh"]]
+                    self.assertEqual(len(programs), 1)
+                    ran = subprocess.run(programs, cwd=self.root, text=True, capture_output=True,
+                                         timeout=15)
+                    self.assertEqual(ran.returncode, 0)
+                    self.assertEqual(ran.stdout.splitlines(), ["register", "unregister"])
 
     def test_native_branch_remarks(self):
         self.require_clif()

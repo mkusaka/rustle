@@ -127,6 +127,7 @@ fn plain_codegen(s: &Session) -> bool {
         && opts.codegen_emit_retag.is_none()
         && opts.instrument_mcount == InstrumentMcount::Disabled
         && opts.instrument_xray.is_none()
+        && opts.autodiff.is_empty()
         && !s
             .config
             .contains(&(rustc_span::Symbol::intern("rustle_native_trace"), None))

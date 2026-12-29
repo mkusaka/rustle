@@ -18,7 +18,7 @@ path.write_text(source.replace(anchor, """        sym::offload_get_num_devices =
         }
 
         sym::offload if matches!(fx.tcx.sess.opts.unstable_opts.offload.as_slice(),
-            [rustc_session::config::Offload::Test]) =>
+            [rustc_session::config::Offload::Test | rustc_session::config::Offload::Host(_)]) =>
         {
             if !ret.layout().ty.is_unit() {
                 fx.tcx.dcx().span_fatal(source_info.span, "offload requires a unit result");

@@ -177,6 +177,71 @@ def check_launch(cmd, run):
             raise SystemExit(f"OpenMP Test launch failed at opt-level {level} ({probe.returncode})")
 
 
+HOST_RUNTIME = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+struct image { unsigned char *first, *last; void *begin, *end; };
+struct descriptor { int count; struct image *images; void *begin, *end; };
+static struct descriptor *active;
+void __tgt_register_lib(struct descriptor *d) {
+    assert(!active && d && d->count == 1 && d->images);
+    struct image *img = d->images;
+    assert(d->begin && (uintptr_t)d->end - (uintptr_t)d->begin == 56);
+    assert(img->begin == d->begin && img->end == d->end);
+    FILE *file = fopen("reference.elf", "rb");
+    assert(file && (uintptr_t)img->last > (uintptr_t)img->first);
+    for (unsigned char *p = img->first; p != img->last; ++p) assert(fgetc(file) == *p);
+    assert(fgetc(file) == EOF && feof(file));
+    fclose(file);
+    active = d;
+    puts("register");
+    fflush(stdout);
+}
+void __tgt_unregister_lib(struct descriptor *d) {
+    assert(d && d == active);
+    active = NULL;
+    puts("unregister");
+}
+"""
+
+
+def check_host_image(cmd, run, folder):
+    # Exercise rustc's built-in -lomptarget / -lomp link path with private
+    # providers. The mock device payload is a real ELF, never executed.
+    root = Path(folder)
+    image = root / "device image.elf"
+    for name, source in (("libomptarget.so", HOST_RUNTIME), ("libomp.so", "int stub;")):
+        if run(["gcc", "-x", "c", "-fPIC", "-shared", "-", "-o", name], source).returncode:
+            raise SystemExit("OpenMP Host fixture failed to build")
+    flags = [*cmd, "-Zunstable-options", "-Csymbol-mangling-version=v0",
+             "--crate-name=host_image", "-Clinker=gcc", "-Clinker-features=-lld",
+             "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=runtime.o", f"-Lnative={root}",
+             f"-Clink-arg=-Wl,-rpath,{root}", "-Ccodegen-units=2", "-o", "host"]
+    image.write_bytes(b"invalid")
+    for path in (image, image.name, root / "missing.elf", root / "device.ptx"):
+        failed = run([*flags, f"-Zoffload=Host={path}", "-"], LAUNCH)
+        if (failed.returncode != 1 or (root / "host").exists()
+                or "internal compiler error" in failed.stderr or "panicked at" in failed.stderr):
+            raise SystemExit("Expected diagnostic for invalid OpenMP Host image")
+    image.write_bytes((root / "libomp.so").read_bytes())
+    for invalid in ("--emit=obj", "--emit=link,metadata", "-Cincremental=work", "-Zno-link"):
+        failed = run([*flags, f"-Zoffload=Host={image}", invalid, "-"], LAUNCH)
+        if failed.returncode != 1 or "-Zoffload is not supported" not in failed.stderr:
+            raise SystemExit("Expected rejection of a non-final OpenMP Host link")
+    source = LAUNCH.replace("unsafe { verify_calls(); }", 'unsafe { verify_calls(); } println!("main");')
+    built = run([*flags, "--emit=link,dep-info=image.d", f"-Zoffload=Host={image}", "-"], source)
+    if built.returncode:
+        raise SystemExit("OpenMP Host image build failed")
+    depfile = (root / "image.d").read_text()
+    if str(image) not in depfile.replace(r"\ ", " "):
+        raise SystemExit("OpenMP Host dependency tracking omitted the device image")
+    image.rename(root / "reference.elf")
+    probe = run(["./host"])
+    if probe.returncode or probe.stdout.splitlines() != ["register", "main", "unregister"]:
+        raise SystemExit("OpenMP Host image lifecycle or byte comparison failed")
+
+
 def check_invalid_launches(flags, run, folder):
     # The intrinsic takes an unconstrained function item, tuple and return
     # type. Check both rustc's signature checks and CLIF's ABI restrictions.
@@ -232,6 +297,7 @@ def check(compiler, backend):
             if build.returncode or run(["./query"]).returncode:
                 raise SystemExit(f"OpenMP query ABI check failed at opt-level {level}")
         check_launch(cmd, run)
+        check_host_image(cmd, run, folder)
         # The host pass runs before backend codegen and writes a list of
         # kernel instances. Use a real kernel attribute and no runtime.
         metadata = [*cmd, "-Zunstable-options", "-Csymbol-mangling-version=v0",

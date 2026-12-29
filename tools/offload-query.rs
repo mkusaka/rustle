@@ -1,4 +1,4 @@
-//! OpenMP target ABI for -Zoffload=Test. No embedded device image.
+//! OpenMP target ABI for Test launches and Host ELF images.
 use crate::prelude::*;
 use rustc_middle::ty::layout::{FnAbiOf, HasTypingEnv as _};
 use rustc_middle::ty::offload_meta::{MappingFlags as Flags, OffloadMetadata, OffloadSize};
@@ -14,6 +14,70 @@ fn data(bytes: Vec<u8>, align: u64) -> DataDescription {
 fn address(fx: &mut FunctionCx<'_, '_, '_>, id: cranelift_module::DataId) -> Value {
     let global = fx.module.declare_data_in_func(id, fx.bcx.func);
     fx.bcx.ins().symbol_value(types::I64, global)
+}
+
+// Host mode embeds one image. Retain exactly one constructor after GNU ld
+// merges the registration COMDATs from independently lowered CGUs. The
+// linker supplies the entry limits over all kernels, including other CGUs.
+fn register_image(fx: &mut FunctionCx<'_, '_, '_>) {
+    let [rustc_session::config::Offload::Host(path)] =
+        fx.tcx.sess.opts.unstable_opts.offload.as_slice()
+    else {
+        return;
+    };
+    const IMAGE: &str = "__rustle_omp_image_v1";
+    if fx.module.get_name(IMAGE).is_some() {
+        return;
+    }
+    let bytes = std::fs::read(path).unwrap_or_else(|_| {
+        fx.tcx.dcx().fatal("could not read OpenMP device image")
+    });
+    if bytes.len() < 64 || !bytes.starts_with(b"\x7fELF\x02\x01\x01") {
+        fx.tcx.dcx().fatal("expected a little-endian ELF64 OpenMP device image");
+    }
+    let len = bytes.len();
+    let id = fx.module.declare_data(IMAGE, Linkage::Preemptible, false, false).unwrap();
+    let mut image = data(bytes, 8);
+    image.set_custom_section(".llvm.offloading");
+    fx.module.define_data(id, &image).unwrap();
+
+    // Match wrapOpenMPBinaries: a single image and binary descriptor,
+    // constructor priority 101 and unregister via atexit, after registration.
+    // GAS sees only a numeric length, never a user-controlled path.
+    use std::fmt::Write as _;
+    writeln!(fx.inline_asm, r#"
+.att_syntax prefix
+.hidden __rustle_omp_image_v1
+.hidden __start_llvm_offload_entries
+.hidden __stop_llvm_offload_entries
+.pushsection .data.rel.ro.rustle_omp,"awG",@progbits,__rustle_omp_registration_v1,comdat
+.balign 8
+.Lrustle_omp_image:
+.quad __rustle_omp_image_v1, __rustle_omp_image_v1+{len}
+.quad __start_llvm_offload_entries, __stop_llvm_offload_entries
+.Lrustle_omp_bin:
+.long 1, 0
+.quad .Lrustle_omp_image, __start_llvm_offload_entries, __stop_llvm_offload_entries
+.popsection
+.pushsection .text.rustle_omp,"axG",@progbits,__rustle_omp_registration_v1,comdat
+.Lrustle_omp_register:
+endbr64
+subq $8, %rsp
+leaq .Lrustle_omp_bin(%rip), %rdi
+call __tgt_register_lib@PLT
+leaq .Lrustle_omp_unregister(%rip), %rdi
+addq $8, %rsp
+jmp atexit@PLT
+.Lrustle_omp_unregister:
+endbr64
+leaq .Lrustle_omp_bin(%rip), %rdi
+jmp __tgt_unregister_lib@PLT
+.popsection
+.pushsection .init_array.00101,"awG",@init_array,__rustle_omp_registration_v1,comdat
+.balign 8
+.quad .Lrustle_omp_register
+.popsection
+"#).unwrap();
 }
 
 // The runtime identifies the kernel by the address of its weak region
@@ -133,6 +197,7 @@ pub(super) fn launch<'tcx>(
         }
     }
 
+    register_image(fx);
     let region = region(fx, mangle_offload_export(tcx, instance));
     let location = ident(fx);
     let null = fx.bcx.ins().iconst(types::I64, 0);

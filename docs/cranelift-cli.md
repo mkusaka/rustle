@@ -357,6 +357,34 @@ receive arguments after `--`. Cargo adds `--bench` to benchmark invocations,
 so a custom benchmark must accept it. The custom harness decides which
 other options such as `--list` it supports.
 
+## Forward automatic differentiation
+
+On GNU/Linux x86-64, a staged backend advertising
+`(rustle-autodiff-forward-v1)` accepts one `-Zautodiff=Enable`. Use
+`cargo rustle rustc --bin myapp -- -Zautodiff=Enable` on the pinned nightly.
+For example, this computes the primal value and the directional derivative
+with seed 2 using Cranelift operations directly.
+
+```rust
+#![feature(autodiff)]
+use core::autodiff::autodiff_forward;
+
+#[autodiff_forward(dsquare, Dual, Dual)]
+fn square(x: f64) -> f64 { x * x }
+
+fn main() {
+    assert_eq!(dsquare(3., 2.), (9., 12.));
+}
+```
+
+The initial implementation handles local, non-generic functions whose
+optimized MIR is one straight-line block of copies, constants, negation,
+addition, subtraction, multiplication and division. Arguments and result
+must all be the same scalar type (`f32` or `f64`). Width must be one.
+Inputs can be `Dual` or `Const`, and results `Dual` or `DualOnly`.
+Reverse mode, remaining branches or calls, and Enzyme options produce
+compile errors. No external differentiation pass or LTO is required.
+
 ## OpenMP Test mode
 
 A staged x86-64 GNU/Linux Cranelift backend advertising
@@ -369,8 +397,26 @@ Test mode emits OpenMP registration records and host calls. Link a provider
 for `__tgt_target_data_begin_mapper`, `__tgt_target_kernel` and
 `__tgt_target_data_end_mapper`. The [ABI test](../tools/test-offload-query.py)
 uses a C stub to check scalar and borrowed arguments without a GPU. This
-mode does not compile a device image. The Cargo wrappers reject `Host`,
-`HostMetadata`, `Device` and combinations of modes.
+mode does not compile a device image.
+
+### Registering a prebuilt device image
+
+For a backend advertising `(rustle-offload-elf-v1)`, pass the absolute path
+to a matching little-endian ELF64 device image to the final executable only.
+Install compatible OpenMP host libraries (`libomptarget` and `libomp`) and
+the appropriate device runtime separately.
+
+```bash
+CARGO_INCREMENTAL=0 cargo rustle rustc --bin myapp -- \
+  -Zunstable-options -Csymbol-mangling-version=v0 "-Zoffload=Host=$PWD/device.elf"
+```
+
+The host embeds the image, registers its descriptor at startup and unregisters
+it at exit. Cargo tracks the image in rustc's dependency file. Tests use mock
+runtime libraries and check byte-for-byte registration after replacing the
+image. They do not exercise GPU execution. Host mode requires dynamic linking
+and supports link output with optional dep-info. The Cargo wrappers reject
+PTX assembly, `HostMetadata`, `Device` and combinations of modes.
 
 ## Optional system LeakSanitizer
 

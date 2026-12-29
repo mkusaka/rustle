@@ -480,8 +480,9 @@ launcher and end mapper. Supply those symbols at link time. Test mode
 does not generate a device image or execute the kernel on the CPU.
 Kernels must return unit. Arguments use the pinned compiler's mapping
 rules for scalars up to 64 bits and supported scalar pairs. Other
-argument ABIs are rejected. Device compilation and embedding a device
-image with `Host` remain unsupported. The separate
+argument ABIs are rejected. The [Host path](cranelift-cli.md) embeds a supplied
+ELF device image for final executable links. Tests use a mock provider.
+Device code generation and PTX assembly remain unsupported. The separate
 `core::intrinsics::offload_get_num_devices` query calls
 `omp_get_num_devices` and needs a linked provider at runtime.
 
