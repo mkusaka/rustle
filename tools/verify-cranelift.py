@@ -62,7 +62,7 @@ def failure_summary(result, reference=()):
                            stages=[k for k, v in kinds.items() if v]))
 
 
-def audit_loader(logs, strict):
+def audit_loader(logs, strict, *, rebuilding=False):
     # Read actual loads and process starts. Search paths may contain an
     # LLVM installation even if none of its artifacts were used.
     objects = set()
@@ -74,7 +74,13 @@ def audit_loader(logs, strict):
                     if marker in line:
                         names.add(line.split(marker, 1)[1].strip().rsplit("/", 1)[-1])
                         break
-    for prefix in ("librustc_driver", "librustc_codegen_cranelift", "librustc_codegen_rustle"):
+    required = ["librustc_driver", "librustc_codegen_cranelift"]
+    if rebuilding:
+        # The bootstrap creates the Rustle plugin. Only consumer builds load it.
+        require({"cargo", "rustc", "rustdoc"} <= programs, "missing staged program observations")
+    else:
+        required.append("librustc_codegen_rustle")
+    for prefix in required:
         require(any(obj.startswith(prefix) for obj in objects), "incomplete dynamic loader observations")
     # LLD and Clang can be standalone executables with LLVM linked statically.
     llvm = any(name.startswith(("libLLVM", "libclang", "liblld", "libLTO", "LLVMgold.",

@@ -32,11 +32,36 @@ fetch "https://codeload.github.com/anthropics/rattle/tar.gz/$revision" "$dest/so
 tar -xJf "$dest/rattle.tar.xz" -C "$tmp" --occurrence=1 rattle-x86_64-linux/rattle
 tar -xzf "$dest/antt.tar.gz" -C "$tmp"
 tar -xzf "$dest/source.tar.gz" -C "$tmp"
-export PATH="$tmp/antt-x86_64-linux:$PATH"
+# The pinned build uses AnTT for generated tables and Rattle to compile
+# and link. Keep rustc, Cargo and native compilers off its search path.
+source tools/host-seed.sh
+check_tool() {
+    local file=$1 headers deps
+    headers=$(LC_ALL=C readelf -lW "$file")
+    # Static Rattle images need no loader and ldd rejects them.
+    if grep -Eq '^[[:space:]]+INTERP[[:space:]]' <<<"$headers"; then
+        deps=$(LC_ALL=C ldd "$file")
+        if rustle_unexpected_libraries <<<"$deps"; then
+            echo "Unexpected runtime dependency of ${file##*/}" >&2
+            exit 1
+        fi
+    fi
+}
+antt="$tmp/antt-x86_64-linux"
+mkdir "$tmp/bin"
+for tool in awk bash cat cp cut dirname echo find grep ls mkdir mktemp realpath rm sed sha256sum sort tail tr wc xargs; do
+    path=$(type -P "$tool") || { echo "Missing build tool: $tool" >&2; exit 1; }
+    ln -s "$(realpath -s "$path")" "$tmp/bin/$tool"
+done
 export RUSTLE_RATTLE="$tmp/rattle-x86_64-linux/rattle"
 echo "92172bca5632c6940f13a93da7af946df35c637191c1d41e501b0d5a80ff3570  $RUSTLE_RATTLE" | sha256sum -c --status
 src="$tmp/rattle-$revision/rattle"
-tools/build-verified.sh "$src" "$tmp/verified"
-tools/build-mir-adapter.sh "$src" "$tmp/rustle-mir-adapter"
+check_tool "$RUSTLE_RATTLE"
+check_tool "$antt/antt"
+check_tool "$antt/antt-core"
+PATH="$antt:$tmp/bin" tools/build-verified.sh "$src" "$tmp/verified"
+PATH="$antt:$tmp/bin" tools/build-mir-adapter.sh "$src" "$tmp/rustle-mir-adapter"
+check_tool "$tmp/verified"
+check_tool "$tmp/rustle-mir-adapter"
 mv "$RUSTLE_RATTLE" "$tmp/verified" "$tmp/rustle-mir-adapter" "$dest/"
 echo 'Installed in target/tools. Add target/tools and bin to PATH.'

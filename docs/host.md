@@ -105,6 +105,37 @@ checks the copied library layout, builds a proc macro and a small
 `rustc_private` driver, and runs a doctest through that driver. It does
 not build a complete second compiler.
 
+### Rebuild from an existing host without a nightly
+
+Use a trusted Rustle host matching the pinned compiler revision. The seed
+must include Cargo, the Cranelift plugin and library sources. Start with a
+fresh output directory outside the seed. Run the adapter bootstrap once
+per checkout if the pinned Rattle tools are missing.
+
+```bash
+tools/bootstrap.sh
+RUSTLE_AUDIT_RESEED=1 tools/reseed-portable.sh target/seed target/rebuilt
+source tools/activate-portable.sh target/rebuilt/host target/rebuilt/portable
+cargo rustle test --manifest-path examples/hosted/Cargo.toml
+```
+
+The build regenerates the host standard library, compiler, rustdoc, Cargo,
+Rustle plugin and CLI, and target standard library. It publishes both
+directories together. It blocks default rustup and compiler commands and
+uses the selected host for build scripts. Native dependencies use GCC and
+GNU binutils. The adapter builds with the pinned Rattle and AnTT tools.
+The Rust source archive and Cargo dependencies are still required.
+
+The optional loader audit records glibc library loads and program starts
+in a private temporary directory. It checks for Cargo, rustc, rustdoc,
+the driver and Cranelift and rejects observed LLVM, Clang and LLD use.
+Allow extra temporary space for the traces. This cannot establish the
+provenance of statically linked code, or observe programs that clear
+the loader environment. It does not cover creation of the seed.
+
+CI branches starting with `ci/portable-seed-` exercise this audited path.
+CI creates its seed with the pinned nightly before the audit begins.
+
 To exercise the full rebuild in GitHub Actions, manually run the
 `Test` workflow with `reseed` enabled or push a validation commit to
 `ci/reseed`. The `portable` job first builds

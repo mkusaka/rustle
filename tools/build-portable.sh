@@ -13,15 +13,12 @@ if [[ -n ${RUSTLE_BOOTSTRAP_SYSROOT:-} || -n ${RUSTLE_BOOTSTRAP_CLIF:-} ]]; then
     seed=$(realpath -e "${RUSTLE_BOOTSTRAP_SYSROOT:?Supply both the seed sysroot and its Cranelift backend}")
     producer=$(realpath -e "${RUSTLE_BOOTSTRAP_CLIF:?Supply both the seed sysroot and its Cranelift backend}")
 fi
-export LD_LIBRARY_PATH="$host/lib:$host/lib/rustlib/$target/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export RUSTC="$host/bin/rustc" RUSTDOC="$host/bin/rustdoc"
-candidates=("$host/lib/rustlib/$target/codegen-backends"/librustc_codegen_cranelift*.so)
-if [[ ${#candidates[@]} != 1 || ! -f "${candidates[0]}" ]]; then
-    echo 'Expected the host to contain exactly one Cranelift backend' >&2
-    exit 1
-fi
-clif=${candidates[0]}
-source "$repo/tools/host-seed.sh"
+# Build scripts can invoke bare compiler names and native tools. Use the
+# same pinned driver, loader search path and GNU tools as a host rebuild.
+tools=$repo/tools
+source "$tools/host-seed.sh"
+rustle_use_host_seed "$host" 8eb778d04094d3af4b26580cab327e0413eb1e02
+export RUSTDOC="$host/bin/rustdoc"
 audit(){
     local deps
     deps=$(ldd "$1")
@@ -30,19 +27,21 @@ audit(){
         exit 1
     fi
 }
-for f in "$RUSTC" "$RUSTDOC" "$host/bin/cargo" "$clif"; do audit "$f"; done
+audit "$RUSTDOC"
 mkdir -p "$(dirname "$out")"
 tmp=$(mktemp -d "$(dirname "$out")/.portable.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
-unset RUSTC_WORKSPACE_WRAPPER CARGO_ENCODED_RUSTFLAGS RUSTFLAGS
-export RUSTC_WRAPPER="$repo/tools/clif-rustc" RUSTLE_BUILD_CLIF="$clif"
+unset CARGO RUSTFLAGS RUSTUP_TOOLCHAIN CARGO_BUILD_TARGET CARGO_BUILD_RUSTC CARGO_BUILD_RUSTDOC
+unset CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER
+export CARGO_ENCODED_RUSTFLAGS=''
 export CARGO_TARGET_DIR="$tmp/build" CARGO_BUILD_BUILD_DIR="$tmp/build"
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
 mkdir "$tmp/product"
 for crate in backend cli; do
     features=()
     if [[ $crate == cli ]]; then features=(--features resident); fi
-    "$host/bin/cargo" build --locked --no-default-features "${features[@]}" --manifest-path "$repo/crates/$crate/Cargo.toml" \
+    rustle_with_gnu_tools "$target" "$host/bin/cargo" build --locked --no-default-features \
+        "${features[@]}" --manifest-path "$repo/crates/$crate/Cargo.toml" \
         -j "${JOBS:-2}"
 done
 for f in librustc_codegen_rustle.so cargo-rustle rustle-rustc; do
@@ -52,7 +51,7 @@ done
 if [[ -n ${RUSTLE_BOOTSTRAP_SYSROOT:-} ]]; then
     "$repo/tools/pair-sysroot.sh" "$seed" "$producer" "$host" "$tmp/product/sysroot"
 else
-    RUSTLE_STD_RUSTC="$RUSTC" RUSTLE_CLIF_BACKEND="$clif" \
-        "$repo/tools/build-sysroot.sh" "$tmp/product/sysroot"
+    RUSTLE_STD_RUSTC="$RUSTC" RUSTLE_CLIF_BACKEND="$RUSTLE_BUILD_CLIF" \
+        rustle_with_gnu_tools "$target" "$repo/tools/build-sysroot.sh" "$tmp/product/sysroot"
 fi
 mv -T "$tmp/product" "$out"

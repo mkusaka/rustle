@@ -40,6 +40,26 @@ class Loader(unittest.TestCase):
             (root / "loader.11").write_text("11: " + line + "\n")
             return audit["audit_loader"](root, strict)
 
+    def test_rebuilding(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "loader.10"
+            report = ("calling init: stage/librustc_driver.so\n"
+                      "calling init: stage/librustc_codegen_cranelift.so\n"
+                      "initialize program: bin/rustc\ninitialize program: bin/cargo\n")
+            log.write_text(report)
+            with self.assertRaisesRegex(RuntimeError, "missing staged program"):
+                audit["audit_loader"](root, True, rebuilding=True)
+            report += "initialize program: bin/rustdoc\n"
+            log.write_text(report)
+            self.assertFalse(audit["audit_loader"](root, True, rebuilding=True))
+            with self.assertRaisesRegex(RuntimeError, "incomplete dynamic loader"):
+                audit["audit_loader"](root, True)
+            log.write_text(report + "initialize program: bin/clang\n")
+            with self.assertRaisesRegex(RuntimeError, "used LLVM"):
+                audit["audit_loader"](root, True, rebuilding=True)
+
     def test_gnu_and_unresolved_search(self):
         for line in ("initialize program: bin/ld.bfd", "trying file=stage/libLLVM.so",
                      "calling init: libLLVM-cache/libstd.so"):

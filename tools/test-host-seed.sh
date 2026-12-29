@@ -38,6 +38,58 @@ expect_bootstrap_error 0 "$seed" 'Host source archive checksum mismatch'
 expect_bootstrap_error 1 "$seed" 'Host source archive checksum mismatch'
 expect_bootstrap_error 1 "" 'Rebuilding host std requires RUSTLE_HOST_SEED'
 expect_bootstrap_error 2 "$seed" 'Expected RUSTLE_REBUILD_HOST_STD=0 or 1'
+# Exercise the portable builder with an offline workspace and default
+# rustup proxies unavailable. Keep the full sysroot build in its own job.
+(
+    mkdir -p portable/tools portable/crates/backend/src/bin
+    cp "$tools"/{build-portable.sh,host-seed.sh,clif-rustc} portable/tools/
+    cd portable
+    ln -s backend crates/cli
+    cat >crates/backend/Cargo.toml <<'TOML'
+[package]
+name = "portable-probe"
+version = "0.0.0"
+edition = "2024"
+[features]
+resident = []
+[lib]
+name = "rustc_codegen_rustle"
+crate-type = ["dylib"]
+TOML
+    touch crates/backend/src/lib.rs
+    for bin in cargo-rustle rustle-rustc; do
+        echo 'fn main() {}' >"crates/backend/src/bin/$bin.rs"
+    done
+    cat >crates/backend/build.rs <<'RS'
+fn main() {
+    let output = std::process::Command::new("rustc").arg("-vV").output().unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stdout).unwrap().contains("Cranelift version:"));
+    assert_eq!(std::env::var("HOST_CC").unwrap(), "gcc");
+    assert_eq!(std::env::var("AR").unwrap(), "ar");
+}
+RS
+    cat >tools/build-sysroot.sh <<'SH'
+#!/usr/bin/env bash
+set -eu
+[[ $(command -v rustc) == "$RUSTLE_STD_RUSTC" && $(command -v rustdoc) == "$RUSTDOC" ]]
+[[ $RUSTLE_CLIF_BACKEND == "$RUSTLE_BUILD_CLIF" && $TARGET_CC == gcc && -z $CFLAGS ]]
+mkdir "$1"
+SH
+    chmod +x tools/build-sysroot.sh
+    export CARGO_NET_OFFLINE=true
+    cat >crates/backend/Cargo.lock <<'LOCK'
+version = 4
+
+[[package]]
+name = "portable-probe"
+version = "0.0.0"
+LOCK
+    unset RUSTLE_BOOTSTRAP_SYSROOT RUSTLE_BOOTSTRAP_CLIF
+    HOST_CC=clang TARGET_CC=clang AR=llvm-ar CFLAGS=-flto CARGO_BUILD_RUSTFLAGS=-Cembed-bitcode=yes \
+        RUSTC_WORKSPACE_WRAPPER=reject tools/build-portable.sh "$seed" product
+    test -d product/sysroot
+)
 rustle_use_host_seed "$seed" "$hash"
 if (rustle_use_host_seed "$seed" invalid) 2>/dev/null; then
     echo "Accepted a mismatched compiler" >&2
