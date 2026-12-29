@@ -88,8 +88,10 @@ class Loader(unittest.TestCase):
         for line in ("initialize program: private/bin/rust-lld", "initialize program: bin/ld.lld",
                      "initialize program: bin/clang++-19", "initialize program: bin/llvm-ar",
                      "calling init: private/libLLVM-20.so", "calling init: lib/librustc_codegen_llvm.so",
-                     "calling init: lib/liblldELF.so", "calling init: lib/LLVMgold.so"):
+                     "calling init: lib/liblldELF.so", "calling init: lib/LLVMgold.so",
+                     "calling init: lib/LLVMgold-18.so"):
             with self.subTest(line=line):
                 self.assertTrue(self.audit(line, strict=False))
-                with self.assertRaisesRegex(RuntimeError, "^compiler subprocess used LLVM, Clang or LLD$"):
+                with self.assertRaisesRegex(RuntimeError, "^compiler subprocess used LLVM, Clang or LLD") as err:
                     self.audit(line)
+                self.assertNotIn("/", str(err.exception))

@@ -82,7 +82,7 @@ archive=rustc-nightly-src.tar.xz
 if [[ -n ${RUSTLE_HOST_ARCHIVE:-} ]]; then
     cp "$RUSTLE_HOST_ARCHIVE" "$archive"
 else
-    curl -fsSL --connect-timeout 20 --speed-limit 1024 --speed-time 45 --max-time 300 --retry 3 --retry-max-time 450 "https://static.rust-lang.org/dist/2026-11-13/$archive" -o "$archive"
+    curl -fsSL --connect-timeout 20 --speed-limit 1024 --speed-time 45 --max-time 1200 --retry 3 --retry-max-time 1800 "https://static.rust-lang.org/dist/2026-11-13/$archive" -o "$archive"
 fi
 if ! echo "$digest  $archive" | sha256sum -c --status; then
     echo "Host source archive checksum mismatch" >&2

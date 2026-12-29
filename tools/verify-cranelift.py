@@ -83,13 +83,19 @@ def audit_loader(logs, strict, *, rebuilding=False):
     for prefix in required:
         require(any(obj.startswith(prefix) for obj in objects), "incomplete dynamic loader observations")
     # LLD and Clang can be standalone executables with LLVM linked statically.
-    llvm = any(name.startswith(("libLLVM", "libclang", "liblld", "libLTO", "LLVMgold.",
-                                "librustc_codegen_llvm")) for name in objects)
-    llvm |= any(re.fullmatch(r"(?:rust-lld|ld[.]lld|lld|clang(?:[+][+])?|llvm-[a-z0-9-]+)(?:-[0-9.]+)?",
-                             name) for name in programs)
-    if strict:
-        require(not llvm, "compiler subprocess used LLVM, Clang or LLD")
-    return llvm
+    prefixes = ("libLLVM", "libclang", "liblld", "libLTO", "LLVMgold.", "LLVMgold-",
+                "librustc_codegen_llvm")
+    found = {prefix for prefix in prefixes if any(name.startswith(prefix) for name in objects)}
+    for name in programs:
+        match = re.fullmatch(r"(rust-lld|ld[.]lld|lld|clang(?:[+][+])?)(?:-[0-9.]+)?", name)
+        if match:
+            found.add(match[1])
+        elif re.fullmatch(r"llvm-[a-z0-9-]+(?:-[0-9.]+)?", name):
+            found.add("llvm-tool")
+    if strict and found:
+        # Only fixed labels are safe for public build logs.
+        raise RuntimeError("compiler subprocess used LLVM, Clang or LLD (" + ", ".join(sorted(found)) + ")")
+    return bool(found)
 
 
 def run(root, env, args, data="", *, strict=False, timeout=900, reference=()):

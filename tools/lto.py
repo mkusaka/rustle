@@ -21,7 +21,7 @@ def splice(name, first, last, text):
     p.write_text(s[:start] + text + s[end:])
 
 
-replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-lto-v1)")
+replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-lto-inc-v1) (rustle-lto-v1)")
 replace("lib.rs", '#[cfg(feature = "jit")]\nextern crate rustc_structures;', 'extern crate rustc_structures;')
 splice("lib.rs", "        match (sess.target.requires_lto,", "        if sess.opts.cg.instrument_coverage()", """
         let lto = !matches!(sess.early_lto(), LtoCli::Unspecified | LtoCli::No);
@@ -30,20 +30,24 @@ splice("lib.rs", "        match (sess.target.requires_lto,", "        if sess.op
             && sess.opts.target_triple.to_string() != "x86_64-unknown-linux-gnu" {
             sess.dcx().fatal("CLIF LTO requires x86-64 GNU/Linux");
         }
-        if lto && (sess.opts.incremental.is_some() || producer) {
-            sess.dcx().fatal("CLIF LTO does not support incremental or linker-plugin final links");
+        if lto && ((sess.opts.incremental.is_some() && !matches!(sess.early_lto(), LtoCli::Thin)) || producer) {
+            sess.dcx().fatal("CLIF LTO does not support incremental fat LTO or linker-plugin final links");
         }
 
 """)
 replace("lib.rs","thin_lto_supported: false,", "thin_lto_supported: matches!(sess.early_lto(), LtoCli::Thin),")
 replace("lib.rs", '(cg.linker_plugin_lto.enabled(), "-Clinker-plugin-lto"),', '''(cg.linker_plugin_lto.enabled() && !(
                 matches!(cg.linker_plugin_lto, rustc_session::config::LinkerPluginLto::LinkerPluginAuto)
-                && matches!(&sess.opts.crate_types[..], [rustc_structures::CrateType::Rlib])
                 && sess.opts.output_types.contains_key(&OutputType::Exe)
                 && !sess.opts.output_types.contains_key(&OutputType::Object)
             ), "-Clinker-plugin-lto"),''')
 anchor = '        info!("codegen crate {}", tcx.crate_name(LOCAL_CRATE));'
 replace("lib.rs", anchor, anchor + """
+        if tcx.sess.opts.cg.linker_plugin_lto.enabled()
+            && !matches!(tcx.crate_types(), [rustc_structures::CrateType::Rlib])
+        {
+            tcx.dcx().fatal("-Clinker-plugin-lto is only supported for Rustle rlibs");
+        }
         if matches!(tcx.sess.lto(), rustc_session::config::Lto::Thin | rustc_session::config::Lto::Fat)
             && (!matches!(tcx.crate_types(), [rustc_structures::CrateType::Executable])
                 || !tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Exe)
@@ -100,3 +104,13 @@ for method, body in [
 
 (src/"driver/aot").mkdir(exist_ok=True)
 (src/"driver/aot/lto.rs").write_text(Path(__file__).with_suffix(".rs").read_text())
+
+# CLIF summaries are insufficient to reconstruct a complete pre-LTO CGU.
+# Keep rustc query caching but never publish reusable object work products.
+replace("lib.rs", "        ongoing_codegen\n            .downcast", "        let result = ongoing_codegen\n            .downcast")
+anchor = "            .join(sess, incr_comp_session, crate_info)"
+replace("lib.rs", anchor, anchor + """;
+        if sess.opts.incremental.is_some() && sess.lto() == rustc_session::config::Lto::Thin {
+            return (result.0, WorkProductMap::default());
+        }
+        result""")

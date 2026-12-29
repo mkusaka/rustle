@@ -16,6 +16,15 @@ cat >bootstrap-host.sh <<'HOST'
 set -euo pipefail
 [[ $RUSTLE_HOST_SEED == "$EXPECTED_SEED" && $RUSTLE_REBUILD_CARGO == 1 && $RUSTLE_REBUILD_HOST_STD == 1 ]]
 [[ ! -v RUSTC && ! -v CARGO_BUILD_TARGET && ! -v RUSTC_WRAPPER ]]
+if [[ $MODE == success ]]; then
+    printf 'int rustle_symbol(void){return 42;}' | gcc -x c -c - -o 'test object.o'
+    ar cr 'test archive.a' 'test object.o'
+    ranlib 'test archive.a'
+    LD_DEBUG=libs nm --defined-only 'test archive.a' >symbols 2>plugins
+    grep -q ' T rustle_symbol' symbols
+    grep -q 'calling init: .*liblto_plugin.so' plugins
+    if grep -Eq 'calling init: .*(LLVMgold|libLLVM|libdep[.]so)' plugins; then exit 1; fi
+fi
 echo host >>calls
 if [[ $MODE == host-fail ]]; then exit 11; fi
 mkdir -p "$1/bin"

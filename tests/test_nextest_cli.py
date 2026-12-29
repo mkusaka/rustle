@@ -117,6 +117,14 @@ fn main() {
                     bad = self.invoke(item, *args, "--no-run", **env)
                     self.assertNotEqual(bad.returncode, 0)
                     self.assertTrue(reason in bad.stderr)
+                backend = self.env.get("RUSTLE_CLIF_BACKEND", "cranelift")
+                version = subprocess.check_output(["rustc", NIGHTLY, f"-Zcodegen-backend={backend}", "-vV"],
+                                                  env=self.env, text=True)
+                if "(rustle-lto-inc-v1)" in version.split():
+                    lto = self.invoke(item, *args[:-1], "--cargo-profile=with-lto", "--", "--skip", "excluded")
+                    self.assertEqual(lto.returncode, 0)
+                    self.assertTrue("2 passed" in lto.stderr and "1 skipped" in lto.stderr)
+                    continue
                 lto = self.invoke(item, *args[:-1], "--cargo-profile=with-lto", "--no-run")
                 self.assertNotEqual(lto.returncode, 0)
                 self.assertTrue("Cranelift does not support" in lto.stderr or

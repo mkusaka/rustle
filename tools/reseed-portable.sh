@@ -31,6 +31,16 @@ unset CARGO RUSTC RUSTDOC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTUP_TOOLCHAIN
       CARGO_BUILD_TARGET CARGO_BUILD_RUSTC CARGO_BUILD_RUSTDOC CARGO_BUILD_RUSTC_WRAPPER \
       CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER RUSTLE_BOOTSTRAP_SYSROOT RUSTLE_BOOTSTRAP_CLIF \
       LD_LIBRARY_PATH RUSTLE_STAGE0_CLIF
+# GNU BFD tools can dlopen every installed plugin (including LLVMgold)
+# even for an ordinary ELF file. Select GCC's plugin explicitly. Use
+# absolute binutils paths because gcc-nm may look up nm on PATH again.
+plugin=$(gcc -print-file-name=liblto_plugin.so)
+[[ $plugin == /* && -f $plugin ]] || { echo 'Missing GCC linker plugin' >&2; exit 1; }
+for name in nm ar ranlib; do
+    tool=$(realpath -e "$(type -P "$name")")
+    printf '#!/usr/bin/env bash\nexec %q --plugin=%q "$@"\n' "$tool" "$plugin" >"$work/guard/$name"
+    chmod +x "$work/guard/$name"
+done
 export PATH="$work/guard:$PATH"
 case ${RUSTLE_AUDIT_RESEED:-0} in
     0) ;;

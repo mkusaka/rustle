@@ -67,9 +67,10 @@ for `catch_unwind` and cleanup during panic.
 | Inline assembly and SIMD | The [CLI tests](../tests/test_cranelift_cli.py) exercise x86 register assembly, portable SIMD, SSE2 and AVX2 when detected. Other intrinsics may be missing. |
 | GNU mcount, stack protection, stack sizes, patchable entries | Supported on [matching staged compilers](../README.md#validation-and-profiling). The CLI checks each capability before codegen. |
 | Cargo thin or fat LTO | [Native CLIF leaf inlining](#native-clif-lto) on matching staged backends |
+| LeakSanitizer | [Optional GCC runtime](#optional-system-leaksanitizer) on x86-64 GNU/Linux |
 | Native function tracing | [Entry, return and tail events](#native-function-tracing) on matching staged compilers |
 | Native line and branch coverage | Use [the LCOV runner](../tools/coverage.py) with a matching portable host |
-| LLVM coverage, LLVM profiles, XRay, sanitizers | Rejected to avoid silently omitting instrumentation |
+| LLVM coverage, LLVM profiles, XRay, other sanitizers | Rejected to avoid silently omitting instrumentation |
 | Other compiler backends, custom linker selection or direct `--sysroot` flags | Rejected. Use `RUSTLE_SYSROOT` for a matching Rustle sysroot. |
 | Watch, nextest run, optional Rattle daemon | Supported with the native CLI |
 | Cargo configuration files | The native CLI reads the target directory through Cargo metadata. Cargo applies `rustflags` and the compiler wrapper validates the resulting arguments. |
@@ -257,6 +258,28 @@ receive arguments after `--`. Cargo adds `--bench` to benchmark invocations,
 so a custom benchmark must accept it. The custom harness decides which
 other options such as `--list` it supports.
 
+## Optional system LeakSanitizer
+
+A matching staged Cranelift backend can link GCC's shared `liblsan.so`
+for x86-64 GNU/Linux executables that use the system allocator. This is an
+optional external dependency. GCC's sanitizer runtime shares source with
+LLVM compiler-rt and is outside the LLVM-free bootstrap. No rustc sanitizer
+archive or LLVM code generator is required by this mode.
+
+```bash
+flags='-Zsanitizer=leak -Zexternal-clangrt -Zpre-link-arg=-Wl,--push-state,--no-as-needed,-l:liblsan.so,--pop-state'
+RUSTFLAGS="$flags" RUSTDOCFLAGS="$flags" cargo +rustle test --target x86_64-unknown-linux-gnu
+```
+
+The explicit target keeps host build scripts and procedural macros separate.
+The pre-link flag retains the shared runtime before libc even when rustc
+uses `-nodefaultlibs`. Only AOT executables and rlibs are supported. Avoid
+static CRT, custom allocators and other sanitizers. Leak checks require a
+host where LSan can suspend threads. Some sandboxes and debuggers prevent
+this. Run `python3 tools/test-lsan.py <rustc> <backend>` to check a clean
+process and an intentional leak. Its `--link-only` mode checks dependency
+order and compiler diagnostics without testing leak detection.
+
 ## Native function tracing
 
 With a matching portable x86-64 GNU/Linux host, run from the checkout
@@ -300,7 +323,13 @@ There is no interprocedural optimization between precompiled dependencies.
 Thin mode emits separate objects. Fat mode merges the objects with
 `ld.bfd -r`. Both modes require native ELF inputs, a final executable
 link and split DWARF disabled. Dynamic library LTO, explicit plugin
-paths, incremental LTO and LLVM bitcode inputs are unsupported.
+paths, incremental fat LTO and LLVM bitcode inputs are unsupported.
+
+With `(rustle-lto-inc-v1)`, incremental ThinLTO retains rustc query caching.
+The final crate regenerates every codegen unit on recompilation. CLIF
+summaries do not contain enough information to rebuild an arbitrary
+caller when an imported function changes. Cargo can still reuse fresh
+dependencies and skip an unchanged build.
 
 ## Watch and nextest
 

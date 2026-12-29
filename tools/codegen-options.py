@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 
 path = Path(sys.argv[1]) / "src/lib.rs"
-text = path.read_text()
+text = path.read_text().replace("Cranelift version: {}", "Cranelift version: {} (rustle-lsan-v1)")
 anchor = "        // Set `config` if not already set."
 if text.count(anchor) != 1:
     raise SystemExit("Cranelift backend init changed")
@@ -33,6 +33,14 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
                 sess.dcx().fatal("Cranelift needs DWARF 2 through 5. Use -Csplit-debuginfo=off");
             }
         }
+        // Standalone LSan interposes the allocator without per-access IR
+        // instrumentation. rustc uses -nodefaultlibs, so -fsanitize=leak
+        // alone can silently omit the runtime. Require it before libc.
+        let system_lsan = sess.sanitizers() == rustc_target::spec::SanitizerSet::LEAK
+            && sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
+            && z.external_clangrt
+            && z.pre_link_args == ["-Wl,--push-state,--no-as-needed,-l:liblsan.so,--pop-state"]
+            && !cg.target_feature.split(',').any(|f| f == "+crt-static");
         for (requested, flag) in [
             (sess.opts.output_types.contains_key(&OutputType::LlvmAssembly), "--emit=llvm-ir"),
             (sess.opts.output_types.contains_key(&OutputType::Bitcode), "--emit=llvm-bc"),
@@ -45,7 +53,7 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
             (cg.profile_sample_use.is_some(), "-Cprofile-sample-use"),
             (cg.linker_plugin_lto.enabled(), "-Clinker-plugin-lto"),
             (!cg.passes.is_empty(), "-Cpasses"),
-            (!sess.sanitizers().is_empty(), "-Zsanitizer"),
+            (!sess.sanitizers().is_empty() && !system_lsan, "-Zsanitizer"),
             (z.instrument_xray.as_ref().is_some_and(|x| !x.never), "-Zinstrument-xray"),
             (z.thinlto == Some(true), "-Zthinlto"),
             (z.dylib_lto, "-Zdylib-lto"),
@@ -65,3 +73,20 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
         }
 
 """ + anchor))
+
+# Cargo probes all crate types at once with --print. Check actual codegen
+# after crate-level attributes have also been resolved.
+anchor = '        info!("codegen crate {}", tcx.crate_name(LOCAL_CRATE));'
+text = path.read_text()
+if text.count(anchor) != 1:
+    raise SystemExit("Cranelift codegen entry changed")
+path.write_text(text.replace(anchor, anchor + """
+        if !tcx.sess.sanitizers().is_empty()
+            && (self.config.as_ref().unwrap().jit_mode
+                || !tcx.crate_types().iter().all(|t| matches!(
+                    t, rustc_structures::CrateType::Executable | rustc_structures::CrateType::Rlib
+                )))
+        {
+            tcx.dcx().fatal("System LeakSanitizer requires an AOT executable or rlib");
+        }
+"""))

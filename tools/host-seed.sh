@@ -11,7 +11,7 @@ fi
 
 # Accept an ldd report on stdin or in a file. Keep resolved paths out of CI.
 rustle_unexpected_libraries() {
-    local names='libLLVM|libclang|liblld|libLTO|LLVMgold[.]|librustc_codegen_llvm'
+    local names='libLLVM|libclang|liblld|libLTO|LLVMgold[.-]|librustc_codegen_llvm'
     grep -Eiq "(^|[[:space:]/])($names)[^/[:space:]]*([[:space:]]|$)|not found" "$@"
 }
 

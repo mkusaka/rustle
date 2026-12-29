@@ -97,11 +97,15 @@ def clif_version_line(version):
     return next((line for line in version.splitlines() if line.startswith("Cranelift version: ")), "")
 
 
-def check_clif_flags(flags, env):
+def check_clif_flags(flags, env, *, rustdoc=False):
     line = clif_version_line(env.get("RUSTLE_CLIF_VERSION", ""))
     mcount = line.endswith(" (rustle-mcount-v1)")
     markers = line.split()
-    lto_link = "(rustle-lto-v1)" in markers and "link" in (option(flags, "--emit") or "").split(",")
+    # Cargo passes the profile LTO setting to rustdoc --test without
+    # --emit. Its doctest programs still require an executable link.
+    lto_link = "(rustle-lto-v1)" in markers and (
+        "link" in (option(flags, "--emit") or "").split(",")
+        or (rustdoc and "--test" in flags and option(flags, "--emit") is None))
     debug = split = False
     emits_code = None
     for i, flag in enumerate(flags):
@@ -143,7 +147,7 @@ def check_clif_flags(flags, env):
                     lto_link and (option(flags,"--crate-type") == "bin" or "--test" in flags)
                     and setting in ("", "fat", "thin", "yes", "on", "true", "y")))
                 or (key == "linker-plugin-lto" and not disabled and not (
-                    lto_link and option(flags, "--crate-type") in ("lib", "rlib") and not setting))
+                    not rustdoc and lto_link and option(flags, "--crate-type") in ("lib", "rlib") and not setting))
                 or (key in ("thinlto", "dylib-lto", "split-lto-unit",
                      "embed-bitcode",
                      "llvm-time-trace", "print-llvm-passes", "time-llvm-passes", "lint-llvm-ir",
@@ -152,7 +156,8 @@ def check_clif_flags(flags, env):
                     and not disabled and "(rustle-retpoline-v1)" not in markers)
                 or (key == "function-return" and setting != "keep"
                     and (setting != "thunk-extern" or "(rustle-return-thunk-v1)" not in markers))
-                or key in ("profile-sample-use", "sanitizer")
+                or key == "profile-sample-use"
+                or (key == "sanitizer" and (setting != "leak" or "(rustle-lsan-v1)" not in markers))
                 or (key in ("profile-use", "profile-generate") and "(rustle-pgo-v1)" not in markers)
                 or (key in ("llvm-plugins", "llvm-module-flag", "llvm-target-feature", "passes",
                             "remark", "autodiff", "offload") and setting.strip())
@@ -192,7 +197,7 @@ def clif_flags(flags, env, *, rustdoc=False):
             and flags[2:4] == ["--crate-type=lib", "--out-dir"]
             and flags[5] == "--emit=llvm-ir" and flags[-1] == "-"):
         flags[5] = "--emit=obj=/dev/null"
-    target = check_clif_flags(flags, env)
+    target = check_clif_flags(flags, env, rustdoc=rustdoc)
     if rustdoc:
         # rustdoc appends these options to the child compiler's command
         # line. Check them as one argv to catch split -C and -Z values.

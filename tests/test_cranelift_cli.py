@@ -717,6 +717,12 @@ pub fn input(_: TokenStream) -> TokenStream { "5u32".parse().unwrap() }
 #[unsafe(no_mangle)]
 pub extern "C" fn scale(x: u32) -> u64 { (x as u64) * 7 + 3 }
 """)
+        (self.root / "src/lib.rs").write_text("""
+/// ```
+/// assert_eq!(clif_app::generated(), 38);
+/// ```
+pub fn generated() -> u64 { math::scale(expand::input!()) }
+""")
         (self.root / "src/main.rs").write_text("""
 fn main() { println!("{}", math::scale(expand::input!())); }
 #[test]
@@ -736,6 +742,7 @@ fn unwind() { panic!("expected"); }
                 self.assertTrue("inlined a CLIF LTO leaf" in run.stderr)
                 test = self.invoke("test", "--release", **env)
                 self.assertIn("2 passed", test.stdout)
+                self.assertIn("1 passed", test.stdout)
                 self.assertTrue("inlined a CLIF LTO leaf" in test.stderr)
 
     def test_custom_profile_and_target_selection(self):
@@ -814,6 +821,11 @@ fn unwind() { panic!("expected"); }
                 self.assertEqual(result.returncode, 0)
                 self.assertTrue(result.stdout.startswith("-Zcodegen-backend=clif "))
             for markers, flags, success in (
+                ("(rustle-lsan-v1)", ["-Zsanitizer=leak", "-Zexternal-clangrt",
+                                       "-Zpre-link-arg=-Wl,--push-state,--no-as-needed,-l:liblsan.so,--pop-state"], True),
+                ("(rustle-lsan-v1)-suffix", ["-Zsanitizer=leak"], False),
+                ("(rustle-lsan-v1)", ["-Zsanitizer=address"], False),
+                ("(rustle-lsan-v1)", ["-Zsanitizer=leak,address"], False),
                 ("(rustle-lto-v1)", ["--crate-type=bin", "--emit=link", "-Clto=thin"], True),
                 ("(rustle-lto-v1)", ["--test", "--emit=link", "-Clto=fat"], True),
                 ("(rustle-lto-v1)", ["--crate-type=lib", "--emit=metadata,link", "-Clinker-plugin-lto"], True),
