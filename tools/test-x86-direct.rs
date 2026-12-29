@@ -783,7 +783,83 @@ fn check_zero_counts() {
     }
 }
 
+macro_rules! check_conversion {
+    ($name:literal, $public:ident, $src:ty, $n:literal, $dst:ty, $m:literal, $x:expr, $want:expr) => {{
+        #[repr(simd)]
+        struct Input([$src; $n]);
+        #[repr(simd)]
+        struct Output([$dst; $m]);
+        unsafe extern "llvm-intrinsic" {
+            #[link_name = concat!("llvm.x86.", $name)]
+            fn convert(x: Input) -> Output;
+        }
+        let x: [$src; $n] = black_box($x);
+        let expected: [$dst; $m] = $want;
+        // SAFETY: The caller enables the required feature. Each array
+        // matches its own vector width, including narrowing conversions.
+        unsafe {
+            let direct: [$dst; $m] = transmute(convert(Input(x)));
+            let public: [$dst; $m] = transmute($public(transmute(x)));
+            let bits = expected.map(<$dst>::to_bits);
+            assert_eq!(direct.map(<$dst>::to_bits), bits, $name);
+            assert_eq!(public.map(<$dst>::to_bits), bits, stringify!($public));
+        }
+    }};
+}
+
+fn packed_sse2() {
+    check_conversion!(
+        "sse2.cvtdq2ps", _mm_cvtepi32_ps, i32, 4, f32, 4,
+        [16_777_217, -16_777_217, 16_777_219, -16_777_219],
+        [16_777_216., -16_777_216., 16_777_220., -16_777_220.]
+    );
+    check_conversion!(
+        "sse2.cvtdq2pd", _mm_cvtepi32_pd, i32, 4, f64, 2,
+        [i32::MIN, i32::MAX, -5, 7],
+        [-2_147_483_648., 2_147_483_647.]
+    );
+    check_conversion!(
+        "sse2.cvtps2pd", _mm_cvtps_pd, f32, 4, f64, 2,
+        [-0., f32::from_bits(1), f32::INFINITY, -1.],
+        [-0., f64::from_bits((1023 - 149) << 52)]
+    );
+    check_conversion!(
+        "sse2.cvtpd2ps", _mm_cvtpd_ps, f64, 2, f32, 4,
+        [-0., f64::MAX],
+        [-0., f32::INFINITY, 0., 0.]
+    );
+}
+
+#[target_feature(enable = "avx")]
+fn packed_avx() {
+    check_conversion!(
+        "avx.cvtdq2.ps.256", _mm256_cvtepi32_ps, i32, 8, f32, 8,
+        [i32::MIN, i32::MAX, -5, 7, 16_777_217, -16_777_219, 0, 1],
+        [-2_147_483_648., 2_147_483_648., -5., 7., 16_777_216., -16_777_220., 0., 1.]
+    );
+    check_conversion!(
+        "avx.cvtdq2.pd.256", _mm256_cvtepi32_pd, i32, 4, f64, 4,
+        [i32::MIN, i32::MAX, 16_777_217, -16_777_219],
+        [-2_147_483_648., 2_147_483_647., 16_777_217., -16_777_219.]
+    );
+    let tiny = f64::from_bits((1023 - 149) << 52);
+    check_conversion!(
+        "avx.cvt.ps2.pd.256", _mm256_cvtps_pd, f32, 4, f64, 4,
+        [-0., f32::from_bits(1), -f32::from_bits(1), 3.25],
+        [-0., tiny, -tiny, 3.25]
+    );
+    let mid = 1.0f64 + f64::from(f32::EPSILON) * 0.5;
+    let above = f64::from_bits(mid.to_bits() + 1);
+    let next = f32::from_bits(0x3f80_0001);
+    check_conversion!(
+        "avx.cvt.pd2.ps.256", _mm256_cvtpd_ps, f64, 4, f32, 4,
+        [mid, above, -mid, -above],
+        [1., next, -1., -next]
+    );
+}
+
 fn main() {
+    packed_sse2();
     check_funnel_shifts();
     check_pair128();
     check_bit_operations();
@@ -848,6 +924,7 @@ fn main() {
             blend128();
         }
         if is_x86_feature_detected!("avx") {
+            packed_avx();
             horizontal_avx();
             vector_tests();
             float_masks256();

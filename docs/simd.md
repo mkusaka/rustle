@@ -60,6 +60,15 @@ with `#[target_feature(enable = "sse3")]` behind a runtime feature check,
 or use `-Ctarget-feature=+sse3` for a deployment that guarantees SSE3.
 Without either feature setting the compiler rejects the call.
 
+Direct packed conversions cover SSE2 `cvtdq2ps`, `cvtdq2pd`, `cvtps2pd`,
+`cvtpd2ps` and AVX `cvtdq2.ps.256`, `cvtdq2.pd.256`, `cvt.ps2.pd.256`,
+`cvt.pd2.ps.256` under the corresponding `llvm.x86` prefixes. The SSE2
+widening instructions consume the low pair and `cvtpd2ps` clears the high
+pair. AVX widening reads an XMM and produces a YMM, while narrowing reads
+a YMM and produces an XMM. The verifier checks both register widths in
+GNU disassembly and compares runtime results bitwise against fixed values
+and the public stdarch wrappers on capable hosts.
+
 The FMA3 names `llvm.x86.fma.vfmaddsub.ps` and `llvm.x86.fma.vfmaddsub.pd`
 use 128-bit vectors. Append `.256` for 256-bit vectors. Both widths require
 the `fma` target feature. Each lane multiplies the first two inputs and

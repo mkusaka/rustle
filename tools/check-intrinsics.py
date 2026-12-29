@@ -242,6 +242,16 @@ def simd(root):
         "sse41.dpps": "dpps xmm0, xmm1",
         "avx.dp.ps.256": "vdpps ymm0, ymm0, ymm1",
         "sse2.cvtsd2ss": "cvtsd2ss xmm0, xmm1",
+        # Packed conversions may change register width. In particular
+        # VCVTPD2PS consumes all four doubles but produces only an XMM.
+        "sse2.cvtdq2ps": "cvtdq2ps xmm0, xmm0",
+        "sse2.cvtdq2pd": "cvtdq2pd xmm0, xmm0",
+        "sse2.cvtps2pd": "cvtps2pd xmm0, xmm0",
+        "sse2.cvtpd2ps": "cvtpd2ps xmm0, xmm0",
+        "avx.cvtdq2.ps.256": "vcvtdq2ps ymm0, ymm0",
+        "avx.cvtdq2.pd.256": "vcvtdq2pd ymm0, xmm0",
+        "avx.cvt.ps2.pd.256": "vcvtps2pd ymm0, xmm0",
+        "avx.cvt.pd2.ps.256": "vcvtpd2ps xmm0, ymm0",
     }
     for size in ("ss", "sd", "ps", "pd"):
         src = "xmm1" if size.startswith("s") else "xmm0"
@@ -510,6 +520,14 @@ def simd(root):
             ty.simd_size_and_type(fx.tcx) == (4, fx.tcx.types.f32);
         let doubles = |ty: Ty<'tcx>| ty.is_simd() &&
             ty.simd_size_and_type(fx.tcx) == (2, fx.tcx.types.f64);
+        let wide_floats = |ty: Ty<'tcx>| ty.is_simd() &&
+            ty.simd_size_and_type(fx.tcx) == (8, fx.tcx.types.f32);
+        let wide_doubles = |ty: Ty<'tcx>| ty.is_simd() &&
+            ty.simd_size_and_type(fx.tcx) == (4, fx.tcx.types.f64);
+        let dwords = |ty: Ty<'tcx>, lanes| ty.is_simd() && {
+            let (len, elem) = ty.simd_size_and_type(fx.tcx);
+            len == lanes && int32(elem)
+        };
         let bytes = |ty: Ty<'tcx>, lanes| ty.is_simd() && {
             let (len, elem) = ty.simd_size_and_type(fx.tcx);
             len == lanes && (elem == fx.tcx.types.i8 || elem == fx.tcx.types.u8)
@@ -539,11 +557,25 @@ def simd(root):
             "llvm.x86.sse2.pmovmskb.128" =>
                 args.len() == 1 && bytes(arg(0), 16) && int32(result),
             "llvm.x86.avx.movmsk.ps.256" =>
-                args.len() == 1 && arg(0).is_simd()
-                    && arg(0).simd_size_and_type(fx.tcx) == (8, fx.tcx.types.f32) && int32(result),
+                args.len() == 1 && wide_floats(arg(0)) && int32(result),
             "llvm.x86.avx.movmsk.pd.256" =>
-                args.len() == 1 && arg(0).is_simd()
-                    && arg(0).simd_size_and_type(fx.tcx) == (4, fx.tcx.types.f64) && int32(result),
+                args.len() == 1 && wide_doubles(arg(0)) && int32(result),
+            "llvm.x86.sse2.cvtdq2ps" =>
+                args.len() == 1 && dwords(arg(0), 4) && floats(result),
+            "llvm.x86.sse2.cvtdq2pd" =>
+                args.len() == 1 && dwords(arg(0), 4) && doubles(result),
+            "llvm.x86.sse2.cvtps2pd" =>
+                args.len() == 1 && floats(arg(0)) && doubles(result),
+            "llvm.x86.sse2.cvtpd2ps" =>
+                args.len() == 1 && doubles(arg(0)) && floats(result),
+            "llvm.x86.avx.cvtdq2.ps.256" =>
+                args.len() == 1 && dwords(arg(0), 8) && wide_floats(result),
+            "llvm.x86.avx.cvtdq2.pd.256" =>
+                args.len() == 1 && dwords(arg(0), 4) && wide_doubles(result),
+            "llvm.x86.avx.cvt.ps2.pd.256" =>
+                args.len() == 1 && floats(arg(0)) && wide_doubles(result),
+            "llvm.x86.avx.cvt.pd2.ps.256" =>
+                args.len() == 1 && wide_doubles(arg(0)) && floats(result),
             "llvm.x86.avx2.pmovmskb" =>
                 args.len() == 1 && bytes(arg(0), 32) && int32(result),
             _ if shift_width != 0 =>
@@ -565,7 +597,9 @@ def simd(root):
         }
         // Honor both crate flags and the enclosing function's features.
         let required = match intrinsic {
-            "llvm.x86.avx.movmsk.ps.256" | "llvm.x86.avx.movmsk.pd.256" => Some("avx"),
+            "llvm.x86.avx.movmsk.ps.256" | "llvm.x86.avx.movmsk.pd.256"
+            | "llvm.x86.avx.cvtdq2.ps.256" | "llvm.x86.avx.cvtdq2.pd.256"
+            | "llvm.x86.avx.cvt.ps2.pd.256" | "llvm.x86.avx.cvt.pd2.ps.256" => Some("avx"),
             "llvm.x86.avx2.pmovmskb" => Some("avx2"),
             _ => match mode {
                 Mode::Packed(feature, ..) => Some(feature),
@@ -1735,6 +1769,11 @@ fn main() {{ unsafe {{ std::hint::black_box(classify(1., {mask})); }} }}
             ("avx.vtestc.pd", "(x: F, y: F) -> i32", "f, F([0.0; 4])"),
             ("avx.ptestc.256", "(x: W) -> i32", "w"),
             ("sse2.pmovmskb.128", "(x: W) -> i32", "w"),
+            ("sse2.cvtdq2ps", "(x: F) -> F", "f"),
+            ("sse2.cvtpd2ps", "(x: F) -> F", "f"),
+            ("sse2.cvtps2pd", "(x: F) -> F", "f"),
+            ("avx.cvtdq2.ps.256", "(x: W) -> F", "w"),
+            ("avx.cvt.pd2.ps.256", "(x: F) -> F", "f"),
             ("avx.movmsk.ps.256", "(x: F) -> i32", "f"),
             ("avx.movmsk.pd.256", "(x: F) -> i32", "f"),
             ("avx2.pmovmskb", "(x: W) -> i32", "w"),
@@ -1803,6 +1842,41 @@ pub fn probe(a: V) -> i32 {{ unsafe {{ mask(a) }} }}
                 asm = subprocess.check_output(["objdump", "-d", "mask.o"], cwd=folder, text=True)
                 if opcode not in asm:
                     raise SystemExit(f"Missing native {name} instruction at O{level}")
+
+        # Check exact source/destination register widths even without AVX.
+        for suffix, src, dst, expected in (
+            ("sse2.cvtdq2ps", "i32; 4", "f32; 4", "cvtdq2ps xmm0,xmm0"),
+            ("sse2.cvtdq2pd", "i32; 4", "f64; 2", "cvtdq2pd xmm0,xmm0"),
+            ("sse2.cvtps2pd", "f32; 4", "f64; 2", "cvtps2pd xmm0,xmm0"),
+            ("sse2.cvtpd2ps", "f64; 2", "f32; 4", "cvtpd2ps xmm0,xmm0"),
+            ("avx.cvtdq2.ps.256", "i32; 8", "f32; 8", "vcvtdq2ps ymm0,ymm0"),
+            ("avx.cvtdq2.pd.256", "i32; 4", "f64; 4", "vcvtdq2pd ymm0,xmm0"),
+            ("avx.cvt.ps2.pd.256", "f32; 4", "f64; 4", "vcvtps2pd ymm0,xmm0"),
+            ("avx.cvt.pd2.ps.256", "f64; 4", "f32; 4", "vcvtpd2ps xmm0,ymm0"),
+        ):
+            name = f"llvm.x86.{suffix}"
+            source = f'''
+#![feature(link_llvm_intrinsics, simd_ffi, repr_simd)]
+#![allow(internal_features, improper_ctypes)]
+#[repr(simd)] pub struct Input([{src}]);
+#[repr(simd)] pub struct Output([{dst}]);
+unsafe extern "llvm-intrinsic" {{
+    #[link_name = "{name}"] fn convert(a: Input) -> Output;
+}}
+#[unsafe(no_mangle)]
+pub fn probe(a: Input) -> Output {{ unsafe {{ convert(a) }} }}
+'''
+            flags = ["--crate-type=lib", "-Copt-level=3", "-Ctarget-cpu=x86-64"]
+            if suffix.startswith("avx."):
+                reject(name, source, f"error: {name} requires target feature avx", (*flags, "-Ctarget-feature=-avx"))
+                flags.append("-Ctarget-feature=+avx")
+            subprocess.run([*cmd, "--edition=2024", *flags, "--emit=obj", "-o", "convert.o", "-"],
+                           env=env, cwd=folder, input=source, text=True, check=True)
+            asm = subprocess.check_output(["objdump", "-d", "-M", "intel", "convert.o"], cwd=folder, text=True)
+            mnemonic, registers = expected.split()
+            if not any(mnemonic in line.split() and registers in "".join(line.split())
+                       for line in asm.splitlines()):
+                raise SystemExit(f"Missing {expected} for {name}")
 
         # Compile on every host. Runtime tests guard execution with CPUID.
         for feature, suffix, lanes in (
