@@ -64,6 +64,34 @@ class Discovery(unittest.TestCase):
         self.assertTrue(match(case, [(msg, b"")], [(msg.replace(b"123", b"456"), b"")]))
         self.assertFalse(match(case, [(msg, b"")], [(msg.replace(b"17", b"18"), b"")]))
 
+    def test_panic_patterns(self):
+        source = b"//@ run-fail\n//@ error-pattern: first\n//@ error-pattern: second\n"
+        parsed, patterns = runner["panic_requirements"](source)
+        self.assertEqual(runner["options"](parsed, ""), ("2015", []))
+        self.assertEqual(patterns, (b"first", b"second"))
+        check = runner["check_panic"]
+        check(101, b"first\nextra\nsecond\n", patterns)
+        for code in (0, 1, -6, -11):
+            with self.assertRaises(RuntimeError):
+                check(code, b"first second", patterns)
+        for msg in (b"first", b"second first", b""):
+            with self.assertRaises(RuntimeError):
+                check(101, msg, patterns)
+        with self.assertRaises(RuntimeError):
+            runner["panic_requirements"](b"//@ run-fail\n")
+
+    def test_bounds_index_depends_on_address(self):
+        case = "array-slice-vec/vec-index-bounds-check-overflow.rs"
+        def failure(base, idx):
+            stdout = (f"ov1 base = 0x{base:x}\nov1 idx = 0x{idx:x}\nov1 sizeof::<usize>() = 0x8\n"
+                      f"ov1 idx * sizeof::<usize>() = 0x{base:x}\n")
+            stderr = f"index out of bounds: the len is 3 but the index is {idx}\n"
+            return [(stdout.encode(), stderr.encode())]
+        check = runner["same_output"]
+        self.assertTrue(check(case, failure(80, 10), failure(88, 11)))
+        self.assertFalse(check(case, failure(80, 10), failure(88, 10)))
+        self.assertFalse(check(case, failure(80, 10), failure(8, 1)))
+
     def test_shared_simd_levels(self):
         flags = "flags : sse2 avx avx512f avx512bw\n"
         with patch.object(Path, "read_text", return_value=flags + "flags : sse2 avx\n"):

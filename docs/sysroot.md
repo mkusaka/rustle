@@ -226,6 +226,19 @@ not print a failed child report. The string-slice match test receives the same
 argv[0] on both sides. A formatter panic comparison removes only the sysroot
 prefix from the location of the same core I/O source file.
 
+Three further suites run individually on the pinned source archive.
+
+- `--panics` selects 104 standalone run-fail tests. Both executions must exit
+  with code 101 and report the required literal patterns in order. For the
+  bounds overflow fixture the reported index must agree with the runtime
+  address and element width.
+- `--libtest` builds 28 test binaries via Cargo, including custom test
+  frameworks, filters and list modes. Six fixtures include expected output.
+  Timing fields in libtest summaries are normalized.
+- `--check-run-results` checks another 28 binaries against both upstream
+  output streams, including empty streams. It expands the fixture directory
+  placeholder in the debug macro snapshot.
+
 ## Shared target std and offline builds
 
 New portable builds keep the target `libstd` shared library alongside its

@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 
 
-# Driver first, then sibling auxiliary/ files in compiletest build order.
+# Driver first, then sibling auxiliary/ files in build order. proc: marks a proc macro.
 # Only the files in this table are requested from the pinned source archive.
 CASES = {}
 for row in """
@@ -73,7 +73,7 @@ macros/macro-export-inner-module.rs macro_export_inner_module.rs
 macros/macro-stability-rpass.rs unstable-macros.rs
 macros/macro_with_super_2.rs macro_with_super_1.rs
 macros/paths-in-macro-invocations.rs two_macros-rpass.rs
-macros/proc_macro.rs proc_macro_def.rs
+macros/proc_macro.rs proc:proc_macro_def.rs
 methods/method-self-arg-aux1.rs method_self_arg1.rs
 methods/method-self-arg-aux2.rs method_self_arg2.rs
 modules/issue-13872.rs issue-13872-1.rs issue-13872-2.rs issue-13872-3.rs
@@ -84,42 +84,42 @@ privacy/priv-impl-prim-ty.rs priv-impl-prim-ty.rs
 privacy/privacy-reexport.rs privacy_reexport.rs
 privacy/pub-use-xcrate.rs pub_use_xcrate1.rs pub_use_xcrate2.rs
 privacy/pub_use_mods_xcrate_exe.rs pub_use_mods_xcrate.rs
-proc-macro/add-impl.rs add-impl.rs
-proc-macro/append-impl.rs append-impl.rs
-proc-macro/attr-args.rs attr-args.rs
-proc-macro/attr-on-trait.rs attr-on-trait.rs
-proc-macro/attr-stmt-expr-rpass.rs attr-stmt-expr-rpass.rs
-proc-macro/bang-macro.rs bang-macro.rs
-proc-macro/count_compound_ops.rs count_compound_ops.rs
-proc-macro/crate-var.rs double.rs external-crate-var.rs
-proc-macro/custom-attr-only-one-derive.rs custom-attr-only-one-derive.rs
-proc-macro/debug/dump-debug.rs macro-dump-debug.rs
-proc-macro/derive-attr-cfg.rs derive-attr-cfg.rs
-proc-macro/derive-b.rs derive-b-rpass.rs
-proc-macro/derive-expand-order.rs multiple-derives.rs
-proc-macro/derive-same-struct.rs derive-same-struct.rs
-proc-macro/derive-two-attrs.rs derive-two-attrs.rs
-proc-macro/derive-union.rs derive-union.rs
-proc-macro/empty-crate.rs empty-crate.rs
-proc-macro/gen-lifetime-token.rs gen-lifetime-token.rs
-proc-macro/is-available.rs is-available.rs
-proc-macro/issue-39889.rs issue-39889.rs
-proc-macro/issue-42708.rs issue-42708.rs
-proc-macro/issue-50061.rs issue-50061.rs
-proc-macro/lifetimes-rpass.rs lifetimes-rpass.rs
-proc-macro/load-two.rs derive-atob.rs derive-ctod.rs
-proc-macro/macro-quote-cond.rs cond_plugin.rs
-proc-macro/macros-in-extern.rs test-macros.rs
+proc-macro/add-impl.rs proc:add-impl.rs
+proc-macro/append-impl.rs proc:append-impl.rs
+proc-macro/attr-args.rs proc:attr-args.rs
+proc-macro/attr-on-trait.rs proc:attr-on-trait.rs
+proc-macro/attr-stmt-expr-rpass.rs proc:attr-stmt-expr-rpass.rs
+proc-macro/bang-macro.rs proc:bang-macro.rs
+proc-macro/count_compound_ops.rs proc:count_compound_ops.rs
+proc-macro/crate-var.rs proc:double.rs external-crate-var.rs
+proc-macro/custom-attr-only-one-derive.rs proc:custom-attr-only-one-derive.rs
+proc-macro/debug/dump-debug.rs proc:macro-dump-debug.rs
+proc-macro/derive-attr-cfg.rs proc:derive-attr-cfg.rs
+proc-macro/derive-b.rs proc:derive-b-rpass.rs
+proc-macro/derive-expand-order.rs proc:multiple-derives.rs
+proc-macro/derive-same-struct.rs proc:derive-same-struct.rs
+proc-macro/derive-two-attrs.rs proc:derive-two-attrs.rs
+proc-macro/derive-union.rs proc:derive-union.rs
+proc-macro/empty-crate.rs proc:empty-crate.rs
+proc-macro/gen-lifetime-token.rs proc:gen-lifetime-token.rs
+proc-macro/is-available.rs proc:is-available.rs
+proc-macro/issue-39889.rs proc:issue-39889.rs
+proc-macro/issue-42708.rs proc:issue-42708.rs
+proc-macro/issue-50061.rs proc:issue-50061.rs
+proc-macro/lifetimes-rpass.rs proc:lifetimes-rpass.rs
+proc-macro/load-two.rs proc:derive-atob.rs proc:derive-ctod.rs
+proc-macro/macro-quote-cond.rs proc:cond_plugin.rs
+proc-macro/macros-in-extern.rs proc:test-macros.rs
 proc-macro/meta-delim.rs meta-delim.rs
-proc-macro/modify-ast.rs modify-ast.rs
-proc-macro/negative-token.rs negative-token.rs
-proc-macro/not-joint.rs not-joint.rs
-proc-macro/quote/basic.rs basic.rs
-proc-macro/smoke.rs derive-a.rs
-proc-macro/struct-field-macro.rs derive-nothing.rs
-proc-macro/unsafe-foreign-mod.rs macro-only-syntax.rs
-rust-2021/reserved-prefixes-via-macro.rs reserved-prefixes-macro-2018.rs
-rust-2024/reserved-guarded-strings-via-macro.rs reserved-guarded-strings-macro-2021.rs
+proc-macro/modify-ast.rs proc:modify-ast.rs
+proc-macro/negative-token.rs proc:negative-token.rs
+proc-macro/not-joint.rs proc:not-joint.rs
+proc-macro/quote/basic.rs proc:basic.rs
+proc-macro/smoke.rs proc:derive-a.rs
+proc-macro/struct-field-macro.rs proc:derive-nothing.rs
+proc-macro/unsafe-foreign-mod.rs proc:macro-only-syntax.rs
+rust-2021/reserved-prefixes-via-macro.rs proc:reserved-prefixes-macro-2018.rs
+rust-2024/reserved-guarded-strings-via-macro.rs proc:reserved-guarded-strings-macro-2021.rs
 traits/default-method/xc-2.rs xc.rs xc_2.rs
 traits/default-method/xc.rs xc.rs
 """.splitlines():
@@ -128,19 +128,27 @@ traits/default-method/xc.rs xc.rs
         CASES[case] = helpers
 
 
-def files(case):
-    return [f"ui/{Path(case).parent}/auxiliary/{child}" for child in CASES.get(case, ())]
+def files(case, cases=CASES):
+    members = []
+    for child in cases[case]:
+        name = child.removeprefix("proc:")
+        if not re.fullmatch(r"[\w-]+\.rs", name):
+            raise RuntimeError("Unexpected auxiliary file name")
+        members.append(f"ui/{Path(case).parent}/auxiliary/{name}")
+    return members
 
 
 HELPER = re.compile(rb"^//@[ \t]*(aux-build|proc-macro):[ \t]*([\w.-]+\.rs)$", re.M)
 
 
-def driver(case, source):
+def driver(case, source, cases=CASES):
     """Pass all non-helper directives through the usual strict parser."""
-    expected = CASES.get(case)
-    if not expected:
-        return source
-    if [name.decode() for _, name in HELPER.findall(source)] != expected:
+    if case not in cases:
+        raise RuntimeError("Unknown auxiliary driver")
+    expected = cases[case]
+    actual = [("proc:" if kind == b"proc-macro" else "") + name.decode()
+              for kind, name in HELPER.findall(source)]
+    if actual != expected:
         raise RuntimeError("Unexpected compiletest auxiliary list")
     return HELPER.sub(b"", source)
 
@@ -152,13 +160,14 @@ def dependencies(folder, names, prefix):
             stream.write(f'{name} = {{ path = "{prefix}{name}" }}\n')
 
 
-def stage(root, case, sources):
-    if case not in CASES:
+def stage(root, case, sources, cases=CASES):
+    driver(case, sources["ui/" + case], cases)
+    if not cases[case]:
         return
     packages = {}
     by_file = {}
     directives = HELPER.findall(sources["ui/" + case])
-    for (kind, _), member in zip(directives, files(case), strict=True):
+    for (kind, _), member in zip(directives, files(case, cases), strict=True):
         body = sources[member]
         text = body.decode()
         declared = re.search(r'^#!\[crate_name\s*=\s*"(\w+)"\]', text, re.M)

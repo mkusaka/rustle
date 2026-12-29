@@ -438,7 +438,7 @@ def read_cases(archive, cases, rust_aux=None):
         names.update(module_files(case))
         if rust_aux:
             names.update(rust_aux["files"](case))
-    if rust_aux:
+    if rust_aux and "stage" in rust_aux:
         names.add("auxiliary/rust_test_helpers.c")
     if any(case in AUXILIARY for case in cases):
         names.update(("auxiliary/minisimd.rs", "auxiliary/rust_test_helpers.c"))
@@ -454,6 +454,28 @@ def read_cases(archive, cases, rust_aux=None):
         if result.returncode:
             raise RuntimeError("Cannot extract run-pass fixtures")
         return {name: (Path(folder) / name).read_bytes() for name in names}
+
+
+def panic_requirements(source):
+    """Accept only the default panic status and literal stderr requirements."""
+    if not re.search(rb"^//@[ \t]*run-fail$", source, re.M):
+        return source, ()
+    rule = rb"^//@[ \t]*error-pattern:[ \t]*(.*)$"
+    patterns = tuple(re.findall(rule, source, re.M))
+    if not patterns or not all(x.strip() for x in patterns):
+        raise RuntimeError("Missing literal panic requirement")
+    cleaned = re.sub(rule, b"", source, flags=re.M)
+    return re.sub(rb"^//@[ \t]*run-fail$", b"//@ run-pass", cleaned, flags=re.M), patterns
+
+
+def check_panic(status, stderr, patterns):
+    if status != 101:
+        raise RuntimeError(f"Expected panic exit code 101, got {status}")
+    remaining = stderr
+    for pattern in patterns:
+        _, found, remaining = remaining.partition(pattern)
+        if not found:
+            raise RuntimeError("Missing or out-of-order panic diagnostic")
 
 
 def options(source, revision):
@@ -541,9 +563,10 @@ def simd_levels():
     return levels
 
 
-def build_and_run(root, command, env, levels=None, *, fixture=""):
+def build_and_run(root, command, env, levels=None, *, fixture="", panic=(), test_args=None):
     label = "nightly" if "rustle" not in command else "rustle"
-    build = subprocess.run([*command, "build", "--offline", "--locked", "--message-format=json"],
+    mode = ["test", "--no-run", "--bin", "ui_probe"] if test_args is not None else ["build"]
+    build = subprocess.run([*command, *mode, "--offline", "--locked", "--message-format=json"],
                            cwd=root, env=env, capture_output=True, timeout=180)
     if build.returncode:
         # Only print stable codes. Cargo diagnostics can contain local paths.
@@ -562,6 +585,8 @@ def build_and_run(root, command, env, levels=None, *, fixture=""):
     exe, = [event["executable"] for event in artifacts if event.get("executable")]
     runs = []
     arguments = [(level,) for level in levels] if levels and len(levels) < 3 else [()]
+    if test_args is not None:
+        arguments = [test_args]
     run_env = dict(env, RUST_BACKTRACE="0")
     no_runtime = fixture == "runtime/running-with-no-runtime.rs"
     if no_runtime:
@@ -574,7 +599,9 @@ def build_and_run(root, command, env, levels=None, *, fixture=""):
         command_name = "ui_probe" if fixture == "match/match-string-slice.rs" else exe
         result = subprocess.run([command_name, *args], executable=exe, cwd=root, env=run_env,
                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
-        if result.returncode:
+        if panic:
+            check_panic(result.returncode, result.stderr, panic)
+        elif result.returncode:
             raise RuntimeError(f"{label} run failed ({result.returncode})")
         if levels and not args and any(f"success with {level}".encode() not in result.stdout
                                        for level in levels):
@@ -632,6 +659,23 @@ def valid_thread_output(name, stdout):
 
 
 def same_output(name, actual, expected):
+    if name == "array-slice-vec/vec-index-bounds-check-overflow.rs":
+        if len(actual) != 1 or len(expected) != 1:
+            return False
+        messages = []
+        for stdout, stderr in (actual[0], expected[0]):
+            match = re.fullmatch(rb"ov1 base = 0x([0-9a-f]{1,16})\nov1 idx = 0x([0-9a-f]{1,16})\n"
+                                 rb"ov1 sizeof::<usize>\(\) = 0x8\nov1 idx \* sizeof::<usize>\(\) = 0x\1\n", stdout)
+            if not match:
+                return False
+            base, index = (int(x, 16) for x in match.groups())
+            if base != index * 8 or index < 3:
+                return False
+            diagnostic = f"index out of bounds: the len is 3 but the index is {index}\n".encode()
+            if stderr.count(diagnostic) != 1:
+                return False
+            messages.append(stderr.replace(diagnostic, b"<checked bounds failure>\n"))
+        return messages[0] == messages[1]
     if name == "io-checks/write-macro-error.rs":
         # The two sysroots embed different source roots. Keep the exact
         # module, line, column, thread IDs and both formatter diagnostics.
@@ -688,12 +732,18 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
     name, _, revision = case.partition(":")
     source = sources["ui/" + name]
     directives = rust_aux["driver"](name, source) if rust_aux else source
+    directives, panic = panic_requirements(directives)
     year, flags = options(directives, revision)
+    libtest = rust_aux and "arguments" in rust_aux
+    test_args = None
+    if libtest:
+        flags.extend(rust_aux["compile_flags"](source))
+        test_args = rust_aux["arguments"](name)
     simd = case in AUXILIARY and name.startswith("simd/")
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         # Preserve the test tree for relative #[path] references to minisimd.
-        main = "ui/" + name if simd or rust_aux or name in MODULES else "src/main.rs"
+        main = "ui/" + name if simd or panic or rust_aux or name in MODULES else "src/main.rs"
         # The issue-26873 driver refers to its sibling tree by directory
         # name. Place the driver one level above it without editing the source.
         if name == MULTIFILE:
@@ -718,7 +768,7 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
             f'[[bin]]\nname="{binary}"\npath="{main}"\n')
         (root / "Cargo.lock").write_text(
             'version = 4\n\n[[package]]\nname = "ui_probe"\nversion = "0.1.0"\n')
-        if rust_aux:
+        if rust_aux and "stage" in rust_aux:
             rust_aux["stage"](root, name, sources)
         control = {key: val for key, val in os.environ.items()
                    if not key.startswith(("RUSTC", "RUSTDOC", "RUSTLE_", "CARGO_BUILD_",
@@ -774,9 +824,16 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
         if levels:
             print(json.dumps(dict(simd_levels=levels, unsupported_cpu_levels=[
                 x for x in ("avx", "avx512") if x not in levels])), flush=True)
-        expected, _ = build_and_run(root, command, control, levels, fixture=name)
+        expected, _ = build_and_run(root, command, control, levels, fixture=name, panic=panic, test_args=test_args)
         actual, diagnostics = build_and_run(root, [host / "bin/cargo", "rustle"], env, levels,
-                                            fixture=name)
+                                            fixture=name, panic=panic, test_args=test_args)
+        if libtest:
+            for run in (actual, expected):
+                stdout, stderr = run[0]
+                run[0] = (rust_aux["output"](name, sources, stdout), stderr)
+        if rust_aux and "check" in rust_aux:
+            rust_aux["check"](name, sources, expected, "nightly")
+            rust_aux["check"](name, sources, actual, "rustle")
         AUDIT["audit_loader"](logs, True)
         traces = [json.loads(line[8:]) for line in diagnostics.splitlines() if line.startswith(b"rustle: {")]
         if not traces or any(t["backend"] != "cranelift" or t["llvm"] or t["llvm_items"] for t in traces):
@@ -787,8 +844,10 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
 
 
 
-def discover(archive):
-    """Select additional self-contained run-pass binaries from the same pin."""
+def discover(archive, panics=False):
+    """Select standalone binaries with supported compiletest directives."""
+    mode = b"run-fail" if panics else b"run-pass"
+    selector = re.compile(rb"^//@[ \t]*" + mode + rb"[ \t]*\r?$", re.M)
     known = {name.partition(":")[0] for name in [*CASES, *MODULES, *AUXILIARY]}
     children = {member.removeprefix("ui/") for name in MODULES for member in module_files(name)}
     # These leftover support files in the pinned tree carry run-pass
@@ -815,7 +874,7 @@ def discover(archive):
                     continue
                 name = member.name[len(prefix):]
                 body = source.extractfile(member).read()
-                if not re.search(rb"^//@[ \t]*run-pass[ \t]*\r?$", body, re.M):
+                if not selector.search(body):
                     continue
                 if name in children or name in orphans:
                     counts["support_module"] += 1
@@ -824,7 +883,7 @@ def discover(archive):
                     counts["curated"] += 1
                     continue
                 try:
-                    options(body, "")
+                    options(panic_requirements(body)[0] if panics else body, "")
                 except (RuntimeError, UnicodeError):
                     counts["directive_or_encoding"] += 1
                     continue
@@ -859,15 +918,23 @@ def main():
                         help="also run C ABI, minisimd and assembly revision tests")
     parser.add_argument("--ohm", type=Path, help="installed Ohm driver with cargo-rustle")
     parser.add_argument("--control-host", type=Path, help="pinned LLVM nightly for --ohm")
+    parser.add_argument("--panics", action="store_true", help="compare run-fail cases with literal panic messages")
     parser.add_argument("--additional", action="store_true",
                         help="run additional standalone upstream cases outside the curated suite")
+    parser.add_argument("--check-run-results", action="store_true",
+                        help="compare both compilers with pinned stdout and stderr")
+    parser.add_argument("--libtest", action="store_true",
+                        help="run upstream --test crates including custom runners and listing checks")
     parser.add_argument("--rust-auxiliary", action="store_true",
                         help="run the separate Rust path dependency and proc-macro suite")
     opts = parser.parse_args()
-    if opts.rust_auxiliary:
-        if opts.additional or opts.auxiliary:
-            parser.error("--rust-auxiliary selects a separate suite")
-        rust_aux = runpy.run_path(str(ROOT / "tools/rust-ui-aux.py"))
+    if sum((opts.auxiliary, opts.panics, opts.additional, opts.rust_auxiliary, opts.libtest, opts.check_run_results)) > 1:
+        parser.error("Choose one upstream comparison suite")
+    if opts.rust_auxiliary or opts.libtest or opts.check_run_results:
+        module = "rust-ui-libtest.py" if opts.libtest else "rust-ui-aux.py"
+        if opts.check_run_results:
+            module = "rust-ui-results.py"
+        rust_aux = runpy.run_path(str(ROOT / "tools" / module))
     if bool(opts.ohm) != bool(opts.control_host):
         parser.error("--ohm and --control-host must be used together")
     host = (opts.ohm or opts.host).resolve()
@@ -882,8 +949,8 @@ def main():
     if rust_aux:
         cases = list(rust_aux["CASES"])
     try:
-        if opts.additional:
-            sources = discover(opts.archive)
+        if opts.additional or opts.panics:
+            sources = discover(opts.archive, opts.panics)
             cases = sorted(name.removeprefix("ui/") for name in sources)
         else:
             sources = read_cases(opts.archive, cases, rust_aux)
@@ -903,7 +970,13 @@ def main():
                 passed += 1
                 print(f"ok {name}", flush=True)
     suite = "rust-ui-additional" if opts.additional else "rust-ui-run-pass"
-    print(json.dumps(dict(suite="rust-ui-auxiliary" if rust_aux else suite, cases=len(cases), passed=passed,
+    if opts.panics:
+        suite = "rust-ui-panics"
+    if opts.check_run_results:
+        suite = "rust-ui-results"
+    elif rust_aux:
+        suite = "rust-ui-libtest" if opts.libtest else "rust-ui-auxiliary"
+    print(json.dumps(dict(suite=suite, cases=len(cases), passed=passed,
                           compiler="ohm" if stock else "portable",
                           failed=len(cases) - passed, quick_functions=quick)))
     if passed != len(cases):
