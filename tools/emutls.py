@@ -135,7 +135,10 @@ replace("lib.rs", anchor, """    fn link(
         outputs: &OutputFilenames,
     ) {
         use rustc_middle::middle::exported_symbols::SymbolExportKind;
-        if sess.tls_model() == rustc_target::spec::TlsModel::Emulated
+        // -Zlink-only loads the producer's decorated symbols but starts a
+        // fresh session, potentially with the default native TLS model.
+        if (sess.tls_model() == rustc_target::spec::TlsModel::Emulated
+            || sess.opts.unstable_opts.link_only)
             && sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
         {
             for (name, kind) in info.linked_symbols.values_mut().flatten() {

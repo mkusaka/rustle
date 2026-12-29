@@ -106,7 +106,7 @@ with tempfile.TemporaryDirectory() as tmp:
     def run(*args, source=None):
         program = "rustc" if args[0] == compiler else Path(args[0]).name
         phase = next((arg for arg in args if isinstance(arg, str)
-                      and arg.startswith(("--emit=", "--crate-name="))), program)
+                      and arg.startswith(("--emit=", "--crate-name=", "-Zlink-only"))), program)
         try:
             result = subprocess.run(args, **options, input=source)
         except (OSError, subprocess.TimeoutExpired):
@@ -191,6 +191,8 @@ fn main() {
 #[unsafe(link_section = ".rustle.cross")]
 pub static mut SLOT: u64 = 31;
 #[thread_local] pub static mut MANGLED: u64 = 37;
+// No accessor: this dependency symbol must survive in symbols.o by itself.
+#[thread_local] #[used] #[unsafe(no_mangle)] pub static mut RETAIN_ONLY: u64 = 53;
 #[inline(never)]
 pub fn addresses() -> (*mut u64, *mut u64) {
     (&raw mut SLOT, &raw mut MANGLED)
@@ -208,6 +210,61 @@ pub static mut WEAK_ONLY: u64 = 43;
         archive = root / f"lib{name}.rlib"
         if not archive.is_file() or archive.read_bytes()[:8] != b"!<arch>\n":
             raise SystemExit(f"Missing emulated TLS {name} rlib")
+    # A native GNU consumer can also use the Rust rlibs without rustc's
+    # symbols.o or a standard library. Require BFD to extract the weak-only
+    # archive member and verify TLS after loading an ordinary shared object.
+    run(*flags, "--crate-name=direct", "--extern=slots=libslots.rlib",
+        "--extern=weakslot=libweakslot.rlib", "-Cdebug-assertions=no",
+        "--emit=obj=direct.o,asm=direct.s", "-", source="""
+#![no_std]
+#![feature(thread_local)]
+#[unsafe(no_mangle)]
+pub extern "C" fn replace_slots(old: u64, new: u64) -> u32 {
+    let slot = &raw mut slots::SLOT;
+    let mangled = &raw mut slots::MANGLED;
+    let weak = &raw mut weakslot::WEAK_ONLY;
+    let pair = slots::addresses();
+    if slot != pair.0 || mangled != pair.1 { return 1; }
+    unsafe {
+        if old == 0 {
+            if *slot != 31 || *mangled != 37 || *weak != 43 { return 2; }
+        } else if *slot != old || *mangled != old || *weak != old { return 3; }
+        *slot = new;
+        *mangled = new;
+        *weak = new;
+    }
+    0
+}
+""")
+    (root / "direct.c").write_text("""
+#include <assert.h>
+#include <pthread.h>
+#include <stdint.h>
+extern uint32_t replace_slots(uint64_t, uint64_t);
+static void *worker(void *arg) {
+    assert(!replace_slots(0, 79));
+    assert(!replace_slots(79, 83));
+    return NULL;
+}
+int main(void) {
+    pthread_t t;
+    assert(!replace_slots(0, 41));
+    assert(!pthread_create(&t, NULL, worker, NULL));
+    assert(!pthread_join(t, NULL));
+    assert(!replace_slots(41, 42));
+}
+""")
+    run("as", "--64", "--fatal-warnings", "direct.s", "-o", "direct-roundtrip.o")
+    for obj in ("direct.o", "direct-roundtrip.o"):
+        table = run("readelf", "-Wrs", obj)
+        if re.search(r"R_X86_64_(?:TLS|DTP|TPOFF|GOTTPOFF)|\bTLS\s+(?:GLOBAL|LOCAL|WEAK)\b", table):
+            raise SystemExit("Native TLS escaped into an emulated Rust import")
+        run("gcc", "-fuse-ld=bfd", "-shared", "-Wl,-z,defs,-z,text", obj,
+            "libslots.rlib", "libweakslot.rlib", "-o", "libdirect.so")
+        run("gcc", "-fuse-ld=bfd", "-pthread", "direct.c", "-L.", "-ldirect",
+            "-Wl,-rpath,$ORIGIN", "-o", "direct")
+        run("./direct")
+
     consumer = """
 #![feature(thread_local)]
 fn check(n: u64) {
@@ -243,6 +300,33 @@ fn main() {
             raise SystemExit("Missing Rust cross-crate emulated TLS import")
     run(*cmd, *link, "--crate-name=consumer", "--emit=link=consumer", "-", source=consumer)
     run("./consumer")
+
+    # The driver writes unadjusted CrateInfo to .rlink, then reads it in a
+    # fresh session. The second compiler can omit the original TLS option.
+    # Check the synthetic undefined reference itself: dropping it entirely
+    # would also avoid BFD's TLS mismatch but defeat archive extraction.
+    for name, repeat in (("implicit", False), ("explicit", True)):
+        out = root / name
+        out.mkdir()
+        run(*cmd, *link, "--crate-name=delayed", "--out-dir", out, "-Zno-link", "-", source=consumer)
+        saved = out / "delayed.rlink"
+        binary = out / "delayed"
+        if not saved.is_file() or binary.exists():
+            raise SystemExit("Expected separate emulated TLS compilation")
+        selector = cmd if repeat else cmd[:-1]
+        run(*selector, "-Cpanic=abort", "-Clinker=gcc", "-Clinker-features=-lld",
+            "-Clink-arg=-fuse-ld=bfd", "-Csave-temps", "-Zlink-only", saved)
+        objects = list(out.glob("rustc*/symbols.o"))
+        if len(objects) != 1:
+            raise SystemExit("Missing retained linker symbol object")
+        symbols = run("readelf", "-Ws", objects[0])
+        if not re.search(r"\b(?:OBJECT|NOTYPE)\s+GLOBAL\s+\w+\s+UND\s+__emutls_v\.RETAIN_ONLY$",
+                         symbols, re.M):
+            raise SystemExit("Missing retained ordinary emutls reference in symbols.o")
+        if re.search(r"\bTLS\s+\w+\s+\w+\s+UND\s+__emutls_v\.", symbols):
+            raise SystemExit("Native TLS type on emulated descriptor in symbols.o")
+        run(binary)
+
     mismatch = subprocess.run([*cmd[:-1], "-Ztls-model=global-dynamic", *link, "-o", "mixed", "-"],
                               input=consumer, **options)
     if not mismatch.returncode or "CROSS_SLOT" not in mismatch.stderr:

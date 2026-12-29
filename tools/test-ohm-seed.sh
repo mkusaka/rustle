@@ -117,6 +117,10 @@ import re
 log = Path("build.log").read_text(errors="replace")
 for code in sorted(set(re.findall(r"^error\[(E[0-9]{4})\]", log, re.M))):
     print("compiler error", code)
+for stage in ("rustdoc", "cli", "resident", "cargo", "instrumentation", "edits",
+              "benchmark", "shlex", "build-std"):
+    if f"Ohm probe failed [{stage}]" in log.splitlines():
+        print("failed Ohm check", stage)
 PY
     fail 'Isolated Ohm driver build or verification failed'
 fi

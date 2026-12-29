@@ -505,6 +505,8 @@ fn check_driver_flags<'a>(
             }
             "split-lto-unit" | "embed-bitcode" | "llvm-time-trace" | "print-llvm-passes"
             | "time-llvm-passes" | "lint-llvm-ir" | "verify-llvm-ir" => !disabled,
+            "llvm-writable" => !disabled,
+            "inline-llvm" => disabled,
             "indirect-branch-cs-prefix" | "retpoline" | "retpoline-external-thunk" => {
                 !disabled && !has("(rustle-retpoline-v1)")
             }

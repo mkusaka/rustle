@@ -215,6 +215,27 @@ if (( check_cli )); then
     reject_override RUSTLE_BACKEND "build crates/backend first or set RUSTLE_BACKEND"
     reject_override RUSTLE_CLIF_BACKEND "set RUSTLE_CLIF_BACKEND"
     reject_override RUSTLE_SYSROOT "invalid RUSTLE_SYSROOT"
+    # Direct installed launches have no CARGO from an invoking Cargo.
+    # Force metadata before backend validation and put a sentinel first
+    # on PATH without hiding the staged rustc or the system linker.
+    fixture_home="$tmp/home"
+    mkdir "$tmp/shadow"
+    printf '%s\n' '#!/bin/sh' 'touch "$HOME/unexpected-cargo"' 'exit 101' >"$tmp/shadow/cargo"
+    chmod +x "$tmp/shadow/cargo"
+    if "${clean[@]}" PATH="$tmp/shadow:$driver/bin:/usr/bin:/bin" CARGO_HOME="$tmp/cargo" \
+        CARGO_BUILD_TARGET_DIR="$tmp/metadata" RUSTLE_BACKEND="$tmp/nonexistent" \
+        "$driver/bin/cargo-rustle" check --offline >../direct.out 2>../direct.err; then
+        fail 'Direct launcher ignored the explicit backend'
+    fi
+    [[ ! -e $fixture_home/unexpected-cargo ]] || fail 'Direct metadata used PATH Cargo'
+    grep -Fq 'build crates/backend first or set RUSTLE_BACKEND' ../direct.err ||
+        fail 'Direct launcher failed before backend validation'
+    if "${clean[@]}" CARGO="$tmp/shadow/cargo" CARGO_HOME="$tmp/cargo" \
+        CARGO_BUILD_TARGET_DIR="$tmp/metadata" RUSTLE_BACKEND="$tmp/nonexistent" \
+        "$driver/bin/cargo-rustle" check --offline >../override.out 2>../override.err; then
+        fail 'Direct launcher ignored failing metadata override'
+    fi
+    [[ -f $fixture_home/unexpected-cargo ]] || fail 'Direct metadata ignored explicit CARGO'
     run_suite cli
 fi
 echo 'Ohm Cargo run and test passed with hosted Cranelift, build script and procedural macro.'

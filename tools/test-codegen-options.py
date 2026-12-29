@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory() as tmp:
         "-Zinstrument-xray=always,ignore-loops,instruction-threshold=7",
         *(() if z_outputs else ("-Zthinlto", "-Zdylib-lto")),
         "-Zllvm-plugins=unavailable", "-Zllvm-time-trace", "-Zprint-llvm-passes",
-        "-Ztime-llvm-passes", "-Zverify-llvm-ir",
+        "-Ztime-llvm-passes", "-Zverify-llvm-ir", "-Zllvm-writable", "-Zinline-llvm=no",
     ):
         result = subprocess.run([*cmd, flag], cwd=tmp, env=env, text=True,
                                 capture_output=True, timeout=60)
@@ -43,7 +43,8 @@ with tempfile.TemporaryDirectory() as tmp:
         output.unlink()
     subprocess.run([*cmd, "-Clinker-plugin-lto=no", "-Zinstrument-xray=never",
                     "-Zcf-protection=none", "-Zstack-protector=none", "-Zemit-stack-sizes=no",
-                    "-Zthinlto=no", "-Zdylib-lto=no", "-Zverify-llvm-ir=no"],
+                    "-Zthinlto=no", "-Zdylib-lto=no", "-Zverify-llvm-ir=no",
+                    "-Zllvm-writable=no", "-Zinline-llvm=yes"],
                    cwd=tmp, env=env, check=True, timeout=60)
     if not output.read_bytes().startswith(b"\x7fELF"):
         raise SystemExit("Expected an ELF object when instrumentation is disabled")

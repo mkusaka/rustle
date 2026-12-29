@@ -122,7 +122,23 @@ fn bare_project(flags: &[String]) -> Result<bool> {
 }
 
 fn metadata(manifest: &Path, configs: &[&str]) -> Result<serde_json::Value> {
-    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    // A direct installed command can reach metadata before run() selects
+    // its compiler. Keep workspace and relative profile probes on the same
+    // packaged Cargo even when PATH points to a different toolchain.
+    let cargo = if let Some(path) = env::var_os("CARGO").filter(|p| !p.is_empty()) {
+        PathBuf::from(path)
+    } else {
+        let root = launcher_root()?;
+        if installed(&root)
+            && var("RUSTUP_TOOLCHAIN").is_empty()
+            && var("RUSTLE_TOOLCHAIN").is_empty()
+            && var("RUSTLE_OHM_MIR") != "1"
+        {
+            root.join("bin/cargo")
+        } else {
+            PathBuf::from("cargo")
+        }
+    };
     let result = Command::new(cargo)
         .args([
             "metadata",
@@ -1190,6 +1206,10 @@ fn launch() -> Result<()> {
     if var("RUSTLE_WRAPPING") == "1" && args.first().is_some_and(|a| a != "rustle") {
         return wrapper(&args[0], &args[1..]);
     }
+    run(&launcher_root()?, &args)
+}
+
+fn launcher_root() -> Result<PathBuf> {
     let exe = env::current_exe()?;
     let root = if let Some(path) = env::var_os("RUSTLE_ROOT") {
         PathBuf::from(path).canonicalize()?
@@ -1209,7 +1229,7 @@ fn launch() -> Result<()> {
     if !root.join("bin/rustle-cli.py").is_file() {
         return Err("set RUSTLE_ROOT to the Rustle checkout".into());
     }
-    run(&root, &args)
+    Ok(root)
 }
 
 fn main() -> ExitCode {

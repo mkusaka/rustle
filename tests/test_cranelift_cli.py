@@ -103,6 +103,8 @@ class RustdocFlags(unittest.TestCase):
                 ["--test", child], ["--test-builder=other"], ["-Clto=thin"],
                 [child + "=-Zcodegen-backend=other"], [child, "--sysroot=other"],
                 [child, "-C", child, "panic=unwind"], [child, "--emit=llvm-ir"],
+                ["--test", child, "-Z", child + "=llvm_writable=yes"],
+                ["--test", "-Zinline-llvm=no"], ["-Zllvm-writable=no", "-Zinline-llvm=yes"],
                 # A valid outer linker cannot hide a conflicting split child option.
                 [child, "-C", "-Clinker=gcc", child + "=linker=clang"],
                 ["-C", child + "=-Clinker=gcc", "linker=clang"],
@@ -174,7 +176,17 @@ class RustdocFlags(unittest.TestCase):
                                         timeout=10, capture_output=True)
                 self.assertNotEqual(denied.returncode, 0)
                 self.assertIn(b"conflicting backend", denied.stderr)
+                for tool in ("rustc", "rustdoc", env["RUSTDOC"]):
+                    denied = subprocess.run([tool, "-Zllvm-writable=yes"], env=env,
+                                            timeout=10, capture_output=True)
+                    self.assertNotEqual(denied.returncode, 0)
+                    self.assertIn(b"Cranelift does not support `llvm-writable`", denied.stderr)
                 for tool in ("rustdoc", env["RUSTDOC"]):
+                    denied = subprocess.run([tool, "--test", "--doctest-build-arg=-Z",
+                                             "--doctest-build-arg=inline_llvm=no"], env=env,
+                                            timeout=10, capture_output=True)
+                    self.assertNotEqual(denied.returncode, 0)
+                    self.assertIn(b"Cranelift does not support `inline-llvm`", denied.stderr)
                     result = subprocess.run([tool, "--test", "demo.rs"], env=env,
                                             text=True, capture_output=True, timeout=10)
                     self.assertEqual(result.returncode, 0)
@@ -345,6 +357,18 @@ fn main() {
                     result = self.invoke("build", ok=False, RUSTLE_PYTHON=python, **{name: flags})
                     self.assertIn("Cranelift cannot emit LLVM IR or bitcode", result.stderr)
                     self.assertFalse((self.root / flags.rsplit("=", 1)[1]).exists())
+
+    def test_inherited_llvm_options_with_explicit_target(self):
+        self.require_clif()
+        for python in ("0", "1"):
+            for variable, flags, option in (
+                ("RUSTFLAGS", "-Zllvm-writable=yes", "llvm-writable"),
+                ("CARGO_ENCODED_RUSTFLAGS", "-Z\x1finline_llvm=no", "inline-llvm"),
+            ):
+                with self.subTest(python=python, variable=variable):
+                    result = self.invoke("build", "--target", "x86_64-unknown-linux-gnu",
+                                         ok=False, RUSTLE_PYTHON=python, **{variable: flags})
+                    self.assertIn(f"Cranelift does not support `{option}`", result.stderr)
 
     def configure_direct_clif(self):
         self.env.pop("RUSTLE_MIR_ADAPTER", None)
@@ -1595,7 +1619,8 @@ fn unwind() { panic!("expected"); }
                           ("-Zautodiff=Enable",), ("-Zoffload=Host=target",),
                           ("-Zfunction_return=thunk-extern",), ("-Zindirect-branch-cs-prefix",),
                           ("-Zretpoline=yes",), ("-Zretpoline-external-thunk",),
-                          ("-Zllvm-target-feature=+avx2",),
+                          ("-Zllvm-target-feature=+avx2",), ("-Zllvm-writable",),
+                          ("-Z", "inline_llvm=off"),
                           ("-Zcf-protection=full",), ("-Zstack_protector=strong",),
                           ("-Zpatchable-function-entry=8,2",), ("-Zemit-stack-sizes",),
                           ("-Cembed_bitcode=yes",), ("-C", "passes=off"), ("-Cremark=all",),

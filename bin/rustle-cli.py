@@ -254,7 +254,8 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                 or (key in ("split-lto-unit",
                      "embed-bitcode",
                      "llvm-time-trace", "print-llvm-passes", "time-llvm-passes", "lint-llvm-ir",
-                     "verify-llvm-ir") and not disabled)
+                     "verify-llvm-ir", "llvm-writable") and not disabled)
+                or (key == "inline-llvm" and disabled)
                 or (key in ("indirect-branch-cs-prefix", "retpoline", "retpoline-external-thunk")
                     and not disabled and "(rustle-retpoline-v1)" not in markers)
                 or (key == "function-return" and setting != "keep"
@@ -515,7 +516,10 @@ def configure_clif(env, key, compiler, version, rustle):
               else str(Path(executable).absolute()))
     key.update(file_identity(Path(actual)))
     env["RUSTC"] = actual
-    for name in ("RUSTLE_RUSTC_PROXY", "RUSTLE_CARGO_RUSTC", "RUSTLE_FORWARDED_BACKEND"):
+    # A parent native launcher may belong to a previous installation.
+    # Bare rustdoc must follow the same Python wrapper as Cargo's RUSTDOC.
+    for name in ("RUSTLE_RUSTC_PROXY", "RUSTLE_CARGO_RUSTC", "RUSTLE_FORWARDED_BACKEND",
+                 "RUSTLE_NATIVE_RUSTDOC"):
         env.pop(name, None)
     if not clif_version_line(version):
         env.update(RUSTLE_RUSTC_PROXY=str(proxy), RUSTLE_CARGO_RUSTC=actual)
@@ -704,10 +708,17 @@ def configure(env, doctor=False):
             env["RUSTLE_OHM_HYBRID"] = "1"
         print(f"rustle: using selected Cargo with {selected} rustc", file=sys.stderr)
     elif (env.get("RUSTLE_ENGINE") == "cranelift" and env.get("RUSTLE_ROOT")
-          and env.get("RUSTLE_SYSROOT") and not env.get("RUSTUP_TOOLCHAIN")
-          and not env.get("RUSTC") and Path(env.get("CARGO", "")).is_absolute()):
-        # As in the native CLI, use the compiler paired with portable Cargo.
+          and env.get("RUSTLE_SYSROOT") and not env.get("RUSTC")
+          and Path(env.get("CARGO", "")).is_absolute()
+          and (not env.get("RUSTUP_TOOLCHAIN")
+               or (installed() and Path(env["CARGO"]) == ROOT / "bin/cargo"))):
+        # Like the native launcher, keep an installed Cargo paired with its
+        # own compiler even if the parent process inherited a rustup default.
         env["RUSTC"] = str(Path(env["CARGO"]).resolve().with_name("rustc"))
+        if installed() and Path(env["CARGO"]) == ROOT / "bin/cargo":
+            lib = str(ROOT / "lib")
+            paths = env.get("LD_LIBRARY_PATH", "").split(os.pathsep)
+            env["LD_LIBRARY_PATH"] = os.pathsep.join([lib, *(p for p in paths if p and p != lib)])
     compiler = env.get("RUSTC") or "rustc"
     env["RUSTC"] = compiler
     vv = output(compiler, "-vV", env=env)
@@ -753,7 +764,7 @@ def configure(env, doctor=False):
                                   ("RANLIB", "gcc-ranlib"), ("NM", "gcc-nm")):
                 env.setdefault(name, default)
     key.update(vv.encode())
-    key.update(output(env.get("CARGO", "cargo"), "-V").encode())
+    key.update(output(env.get("CARGO", "cargo"), "-V", env=env).encode())
     key.update(Path(__file__).read_bytes())
     key.update((ROOT / "bin/rustle-wrapper").read_bytes())
     key.update(driver.read_bytes())

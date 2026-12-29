@@ -92,3 +92,62 @@ int main(void) {
 #[linkage = "extern_weak"]
 """ + item)
         run(*cmd, "invalid.rs", reject=True)
+
+    # A callback and its optional TLS pointer can share the same linker
+    # name. Registering the reference as data causes an incompatible
+    # declaration as soon as the direct call appears in this CGU.
+    (root / "callbacks.rs").write_text("""
+#![feature(linkage, thread_local)]
+#![no_std]
+unsafe extern "C" {
+    #[thread_local]
+    #[linkage = "extern_weak"]
+    static CALLBACK: Option<unsafe extern "C" fn(u32) -> u32>;
+    #[cfg(direct)]
+    #[link_name = "CALLBACK"]
+    fn direct_callback(n: u32) -> u32;
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn via_tls(n: u32) -> u32 {
+    unsafe { match CALLBACK { Some(f) => f(n), None => 0 } }
+}
+#[cfg(direct)]
+#[unsafe(no_mangle)]
+pub extern "C" fn direct(n: u32) -> u32 { unsafe { direct_callback(n) } }
+""")
+    (root / "callbacks.c").write_text("""
+#include <pthread.h>
+extern unsigned via_tls(unsigned);
+#ifdef PROVIDE
+unsigned CALLBACK(unsigned n) { return n + 1; }
+#define EXPECTED 42
+#else
+#define EXPECTED 0
+#endif
+#ifdef DIRECT
+extern unsigned direct(unsigned);
+#endif
+static void *check_callback(void *p) {
+    return via_tls(41) == EXPECTED ? 0 : p;
+}
+int main(void) {
+    pthread_t t;
+    void *result;
+    if (via_tls(41) != EXPECTED) return 1;
+#ifdef DIRECT
+    if (direct(41) != EXPECTED) return 2;
+#endif
+    if (pthread_create(&t, 0, check_callback, &t)) return 3;
+    return pthread_join(t, &result) || result != 0;
+}
+""")
+    for model in ("global-dynamic", "emulated"):
+        for direct in (False, True):
+            run(*cmd, f"-Ztls-model={model}", *(["--cfg=direct"] if direct else []), "callbacks.rs")
+            if not direct:
+                symbols = run("readelf", "-Ws", "callbacks.o")
+                if not re.search(r"\b(?:FUNC|NOTYPE)\s+WEAK\s+DEFAULT\s+UND\s+CALLBACK$", symbols, re.M):
+                    raise SystemExit("Missing optional function import")
+            for flags in ([["-DDIRECT", "-DPROVIDE"]] if direct else [[], ["-DPROVIDE"]]):
+                run("gcc", "-pthread", "-fuse-ld=bfd", *flags, "callbacks.c", "callbacks.o", "-o", "callbacks")
+                run("./callbacks")

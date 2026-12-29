@@ -54,6 +54,7 @@ export GIT_CEILING_DIRECTORIES="$work"
 python3 "$tools/../tests/test_ohm_plugin.py"
 python3 "$tools/../tests/test_ohm_doctest_loader.py"
 python3 "$tools/../tests/test_ohm_library.py"
+python3 "$tools/../tests/test_ohm_build_std.py"
 # A docs workspace must not inherit compiler-only feature resolution.
 OHM_SOURCE="$src" python3 "$tools/../tests/test_ohm_relink.py"
 python3 "$tools/stage-ohm-rustdoc.py" "$src" "$work/docs"
@@ -156,6 +157,7 @@ for path in "$work/ohm-std/lib/rustlib/$host/lib/"*; do
     ln "$path" "$lib/lib/"
 done
 ln "$work/ohm-std/rustle-sysroot.json" "$root/"
+python3 "$tools/prepare-ohm-build-std.py" "$root"
 LD_LIBRARY_PATH="$root/lib:$lib/lib" RUSTC_BOOTSTRAP=1 \
     python3 "$tools/verify-sysroot.py" "$root" --mode host --rustc "$root/bin/rustc" --backend "$plugin"
 "$tools/smoke-ohm-host.sh" "$root"
@@ -166,11 +168,17 @@ ln "$out/librustc_codegen_rustle.so" "$rustle"
 # Keep independent Cargo and benchmark probes available if rustdoc fails.
 # Every failed probe still fails the full build.
 status=0
+probe_failure() {
+    printf 'Ohm probe failed [%s]\n' "$1" >&2
+    status=1
+}
 RUSTLE_HOST_SEED="$sysroot" RUSTLE_OHM_PRIVATE="$work/compiler-lib" \
-    "$tools/build-ohm-rustdoc.sh" "$work/docs" "$root" "$sysroot/bin/cargo" || status=1
+    "$tools/build-ohm-rustdoc.sh" "$work/docs" "$root" "$sysroot/bin/cargo" || probe_failure rustdoc
 RUSTLE_HOST_SEED="$sysroot" RUSTLE_OHM_PRIVATE="$work/compiler-lib" \
-    "$tools/build-ohm-cli.sh" "$root" "$rustle" "$sysroot/bin/cargo"
+    "$tools/build-ohm-cli.sh" "$root" "$rustle" "$sysroot/bin/cargo" || { probe_failure cli; exit 1; }
+edits=()
 if [[ -n ${RUSTLE_STAGED_OHM_CARGO:-} ]]; then
+    edits=(--fork)
     # The seed Cargo must finish building the private compiler crates.
     # Exercise its public command before switching the fresh installation.
     "$tools/test-ohm-cargo.sh" "$root" "$rustle" "$root/bin/cargo" --cli
@@ -187,13 +195,15 @@ if [[ -n ${RUSTLE_STAGED_OHM_CARGO:-} ]]; then
     cmp -s "$root/bin/cargo" "$sysroot/bin/cargo" || exit 1
     mv -T "$candidate" "$root/bin/cargo"
 fi
-python3 "$tools/test-ohm-resident.py" "$root" || status=1
-"$tools/test-ohm-cargo.sh" "$root" "$rustle" "$root/bin/cargo" --cli || status=1
-python3 "$tools/test-ohm-instrumentation.py" "$root" || status=1
+python3 "$tools/test-ohm-resident.py" "$root" || probe_failure resident
+"$tools/test-ohm-cargo.sh" "$root" "$rustle" "$root/bin/cargo" --cli || probe_failure cargo
+python3 "$tools/test-ohm-instrumentation.py" "$root" || probe_failure instrumentation
+python3 "$tools/test-ohm-build-std.py" "$root" "${edits[@]}" || probe_failure build-std
+python3 "$tools/test-ohm-cargo-edits.py" "$root" "$sysroot/bin/cargo" "${edits[@]}" || probe_failure edits
 if [[ ${GITHUB_ACTIONS:-} == true && -n ${RUSTLE_STAGE0_CLIF:-} ]]; then
-    python3 "$tools/bench-ohm-host.py" "$root" "$rustle" "$sysroot" || status=1
-    python3 "$tools/test-ohm-shlex.py" "$root" "$sysroot" || status=1
+    python3 "$tools/bench-ohm-host.py" "$root" "$rustle" "$sysroot" || probe_failure benchmark
+    python3 "$tools/test-ohm-shlex.py" "$root" "$sysroot" || probe_failure shlex
 else
-    python3 "$tools/test-ohm-shlex.py" "$root" || status=1
+    python3 "$tools/test-ohm-shlex.py" "$root" || probe_failure shlex
 fi
 exit "$status"

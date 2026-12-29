@@ -47,6 +47,8 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
             (sess.opts.output_types.contains_key(&OutputType::ThinLinkBitcode), "--emit=thin-link-bitcode"),
             (matches!(&cg.remark, Passes::Some(list) if list.iter().any(|s| s != "clif-branch")), "-Cremark"),
             (z.lint_llvm_ir, "-Zlint-llvm-ir"),
+            (z.llvm_writable, "-Zllvm-writable"),
+            (!z.inline_llvm, "-Zinline-llvm"),
             (!z.llvm_target_feature.is_empty(), "-Zllvm-target-feature"),
             (cg.profile_generate.enabled(), "-Cprofile-generate"),
             (cg.profile_use.is_some(), "-Cprofile-use"),
