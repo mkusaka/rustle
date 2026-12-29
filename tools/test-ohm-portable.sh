@@ -49,6 +49,11 @@ RS
     export RUSTLE_ENGINE=direct RUSTLE_OHM_MIR=1 RUSTLE_ROOT="$repo"
     export RUSTLE_MIR_ADAPTER="$repo/target/tools/rustle-mir-adapter"
     export RUSTLE_PYTHON="$use_python" PATH="$repo/bin:$PATH"
+    # The installed prefix has no checkout-local crates/cli/target tree.
+    if [[ $use_python == 0 ]]; then
+        export PATH="$product:$PATH"
+        [[ $(command -v cargo-rustle) == "$product/cargo-rustle" ]]
+    fi
     if cargo +ohm rustle build --offline >stdout 2>reject.log; then
         echo 'Ohm MIR accepted an implicit host compiler' >&2
         exit 1
