@@ -207,7 +207,6 @@ fn rustle_print_target(
 ",
             );
         }
-        // All relocation models retain the global-dynamic TLS sequence.
         PrintKind::RelocationModels if portable => {
             out.push_str("Available relocation models:\n    pic\n    default\n");
             if sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu" {
@@ -216,11 +215,22 @@ fn rustle_print_target(
             out.push('\n');
         }
         PrintKind::TlsModels if portable => {
-            out.push_str("Available TLS models:\n    global-dynamic\n\n");
+            out.push_str("Available TLS models:\n    global-dynamic\n");
+            if sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu" {
+                out.push_str("    initial-exec\n    local-exec\n");
+            }
+            out.push('\n');
         }
         PrintKind::CodeModels if portable => {
             out.push_str("Available code models:\n    small\n\n");
         }
         _ => {}
     }
+}
+
+fn rustle_shared_output(kinds: &[rustc_structures::CrateType]) -> bool {
+    use rustc_structures::CrateType;
+    kinds.iter().any(|kind| matches!(
+        kind, CrateType::Cdylib | CrateType::Dylib | CrateType::Sdylib | CrateType::ProcMacro
+    ))
 }

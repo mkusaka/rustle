@@ -548,8 +548,10 @@ fn check_driver_flags<'a>(
     if relocation == "static" && !has("(rustle-static-reloc-v1)") {
         return Err("Static relocation needs a matching backend".into());
     }
-    if tls_model != "global-dynamic" {
-        return Err("Cranelift requires -Ztls-model=global-dynamic".into());
+    match tls_model {
+        "global-dynamic" => {}
+        "initial-exec" | "local-exec" if has("(rustle-tls-exec-v1)") => {}
+        _ => return Err("Unsupported TLS model for this Cranelift backend".into()),
     }
     if (object || assembly) && (local_lto || dylib_lto) && !has("(rustle-z-output-v1)") {
         return Err("Cranelift does not support local or dylib LTO for this output".into());

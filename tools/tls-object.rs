@@ -1,0 +1,87 @@
+// Included in the staged cranelift-object backend. Both normal functions and
+// Rustle functions with extra entry bytes reach define_function_inner.
+#[derive(Clone, Copy)]
+enum RustleTls {
+    InitialExec,
+    LocalExec,
+}
+
+impl ObjectModule {
+    /// Select the x86-64 ELF initial-exec TLS sequence for this object.
+    pub fn rustle_initial_exec(mut self) -> Self {
+        self.rustle_tls = Some(RustleTls::InitialExec);
+        self
+    }
+
+    /// Select the x86-64 ELF local-exec TLS sequence for this object.
+    pub fn rustle_local_exec(mut self) -> Self {
+        self.rustle_tls = Some(RustleTls::LocalExec);
+        self
+    }
+}
+
+fn rustle_is_tlsgd(record: &ObjectRelocRecord) -> bool {
+    matches!(record.flags, RelocationFlags::Elf { r_type: elf::R_X86_64_TLSGD })
+}
+
+fn rustle_relax_tls(
+    model: RustleTls,
+    bytes: &mut [u8],
+    relocs: Vec<ObjectRelocRecord>,
+) -> Result<Vec<ObjectRelocRecord>, ModuleError> {
+    // The pinned x64 emitter guarantees this exact 16-byte linker template,
+    // with a TLSGD reference at +4 and a PLT32 libcall at +12. Keep RAX,
+    // all following offsets and the original conservative call clobbers.
+    const GD: [u8; 16] = [
+        0x66, 0x48, 0x8d, 0x3d, 0, 0, 0, 0, 0x66, 0x66, 0x48, 0xe8, 0, 0, 0, 0,
+    ];
+    let invalid = || ModuleError::Backend(anyhow!("unexpected Cranelift x86-64 TLSGD sequence"));
+    let mut out = Vec::with_capacity(relocs.len());
+    let mut input = relocs.into_iter();
+    while let Some(mut tls) = input.next() {
+        if !rustle_is_tlsgd(&tls) {
+            out.push(tls);
+            continue;
+        }
+        let call = input.next().ok_or_else(invalid)?;
+        let start = tls.offset.checked_sub(4).ok_or_else(invalid)? as usize;
+        if tls.addend != -4
+            || !matches!(tls.name, ModuleRelocTarget::User { namespace: 1, .. })
+            || call.offset as usize != start + 12
+            || call.addend != -4
+            || !matches!(call.name, ModuleRelocTarget::LibCall(ir::LibCall::ElfTlsGetAddr))
+            || !matches!(
+                call.flags,
+                RelocationFlags::Generic {
+                    kind: RelocationKind::PltRelative,
+                    encoding: RelocationEncoding::X86Branch,
+                    size: 32,
+                }
+            )
+        {
+            return Err(invalid());
+        }
+        let code = bytes.get_mut(start..start + 16).ok_or_else(invalid)?;
+        if &*code != GD.as_slice() {
+            return Err(invalid());
+        }
+        // movq %fs:0, %rax. Keep the TLS symbol, drop __tls_get_addr.
+        code[..9].copy_from_slice(&[0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0]);
+        tls.offset = call.offset;
+        match model {
+            RustleTls::InitialExec => {
+                // addq symbol@gottpoff(%rip), %rax
+                code[9..12].copy_from_slice(&[0x48, 0x03, 0x05]);
+                tls.flags = RelocationFlags::Elf { r_type: elf::R_X86_64_GOTTPOFF };
+            }
+            RustleTls::LocalExec => {
+                // leaq symbol@tpoff(%rax), %rax
+                code[9..12].copy_from_slice(&[0x48, 0x8d, 0x80]);
+                tls.flags = RelocationFlags::Elf { r_type: elf::R_X86_64_TPOFF32 };
+                tls.addend = 0;
+            }
+        }
+        out.push(tls);
+    }
+    Ok(out)
+}

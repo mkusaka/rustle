@@ -109,3 +109,36 @@ replace(f, anchor, "isa::CallConv::WindowsFastcall | " + anchor)
 # or XMM6..15. SYSV_CLOBBERS also covers every normal Win64 clobber.
 anchor = "            (isa::CallConv::WindowsFastcall, false) => WINDOWS_CLOBBERS,"
 replace(f, anchor, anchor + "\n            (isa::CallConv::WindowsFastcall, true) => SYSV_CLOBBERS,")
+
+# Apply TLS relaxation before cranelift-object interns relocation targets.
+# This avoids emitting an unused undefined __tls_get_addr symbol in every
+# object. Work in a private copy just like the code emitter above.
+obj, = (p for p in metadata["packages"] if p["name"] == "cranelift-object")
+if obj["source"] != package["source"] or obj["version"] != package["version"]:
+    raise SystemExit("Expected matching Cranelift object and codegen crates")
+root = workspace.parent / "rustle-object-emitter"
+shutil.copytree(Path(obj["manifest_path"]).parent, root)
+text, n = re.subn(
+    r'(\[\[package\]\]\nname = "cranelift-object"\nversion = "[^"]+"\n)'
+    r'source = "[^"]+"\nchecksum = "[0-9a-f]{64}"\n', r'\1', lock.read_text())
+if n != 1:
+    raise SystemExit("Unexpected Cranelift object lock entry")
+lock.write_text(text)
+with (workspace / "Cargo.toml").open("a") as manifest:
+    manifest.write('\n[patch.crates-io.cranelift-object]\npath = "../rustle-object-emitter"\n')
+
+f = "backend.rs"
+replace(f, "pub struct ObjectModule {", "pub struct ObjectModule {\n    rustle_tls: Option<RustleTls>,")
+replace(f, "            isa: builder.isa,", "            rustle_tls: None,\n            isa: builder.isa,")
+anchor = '        info!("defining function {func_id} with bytes");'
+replace(f, anchor, anchor + """
+        let mut body = std::borrow::Cow::Borrowed(bytes);
+        let relocs = match self.rustle_tls {
+            Some(model) if relocs.iter().any(rustle_is_tlsgd) => {
+                rustle_relax_tls(model, body.to_mut(), relocs)?
+            }
+            _ => relocs,
+        };
+        let bytes = body.as_ref();""")
+with (root / "src" / f).open("a") as output:
+    output.write("\n" + Path(__file__).with_name("tls-object.rs").read_text())

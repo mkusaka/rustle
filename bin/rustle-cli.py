@@ -277,8 +277,10 @@ def check_clif_flags(flags, env, *, rustdoc=False):
         raise Error("Cranelift supports -Crelocation-model=default, pic, pie or static")
     if relocation == "static" and "(rustle-static-reloc-v1)" not in markers:
         raise Error("Static relocation needs a matching backend")
-    if tls_model != "global-dynamic":
-        raise Error("Cranelift requires -Ztls-model=global-dynamic")
+    if tls_model != "global-dynamic" and not (
+        tls_model in ("initial-exec", "local-exec") and "(rustle-tls-exec-v1)" in markers
+    ):
+        raise Error("Unsupported TLS model for this Cranelift backend")
     if (obj or assembly) and (local_lto or dylib_lto) and "(rustle-z-output-v1)" not in markers:
         raise Error("Cranelift does not support local or dylib LTO for this output")
     if producer and obj and "(rustle-obj-lto-v1)" not in markers:

@@ -49,11 +49,75 @@ fn main() {
 """
 
 
+def check_tls_exec(cmd, env):
+    source = """
+#![no_std]
+#![feature(thread_local)]
+#[thread_local]
+#[unsafe(no_mangle)]
+pub static mut TLS: u64 = 5;
+unsafe extern "C" { #[thread_local] static mut OTHER: u64; }
+#[unsafe(no_mangle)]
+pub extern "C" fn tls_ptr() -> *mut u64 { &raw mut TLS }
+#[unsafe(no_mangle)]
+pub extern "C" fn other_ptr() -> *mut u64 { &raw mut OTHER }
+"""
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        (root / "caller.c").write_text("""
+#include <stdint.h>
+#include <pthread.h>
+_Thread_local uint64_t OTHER = 17;
+extern _Thread_local uint64_t TLS;
+extern uint64_t *tls_ptr(void), *other_ptr(void);
+static int check(void) {
+    return tls_ptr() != &TLS || other_ptr() != &OTHER || *tls_ptr() != 5 || *other_ptr() != 17;
+}
+static void *worker(void *arg) {
+    if (check()) return arg;
+    *tls_ptr() = 42;
+    *other_ptr() = 53;
+    return NULL;
+}
+int main(void) {
+    pthread_t thread;
+    void *result;
+    if (check()) return 1;
+    *tls_ptr() = 97;
+    OTHER = 31;
+    if (pthread_create(&thread, NULL, worker, &thread) || pthread_join(thread, &result) || result) return 2;
+    return TLS != 97 || *other_ptr() != 31;
+}
+""")
+        options = dict(cwd=folder, env=env, check=True, timeout=30)
+        gcc = ["gcc", "-fuse-ld=bfd", "-Wl,-z,text"]
+        for model, kind, addend in (("initial-exec", "GOTTPOFF", "- 4"), ("local-exec", "TPOFF32", "+ 0")):
+            subprocess.run([*cmd, "--edition=2024", "--crate-type=lib", "-Cpanic=abort",
+                            "-Ccodegen-units=1", "-Crelocation-model=pic", f"-Ztls-model={model}",
+                            "--emit=obj=tls.o,asm=tls.s", "-"],
+                           cwd=folder, input=source, text=True, env=env, check=True, timeout=120)
+            subprocess.run(["as", "--64", "--fatal-warnings", "tls.s", "-o", "roundtrip.o"], **options)
+            for obj in ("tls.o", "roundtrip.o"):
+                relocs = subprocess.run(["readelf", "-Wrs", obj], text=True, capture_output=True, **options).stdout
+                if "TLSGD" in relocs or "__tls_get_addr" in relocs:
+                    raise SystemExit(f"Unexpected dynamic TLS call for {model} in {obj}")
+                for symbol in ("TLS", "OTHER"):
+                    if not re.search(rf"R_X86_64_{kind} +[0-9a-fA-F]+ +{symbol} {re.escape(addend)}$", relocs, re.M):
+                        raise SystemExit(f"Unexpected {model} relocation for {symbol} in {obj}")
+                link = [obj]
+                if model == "initial-exec":
+                    # A startup DSO forces an actual GOT access instead of linker relaxation.
+                    subprocess.run([*gcc, "-shared", obj, "-o", "libtlsfixture.so"], **options)
+                    link = ["-Wl,-E", "-L.", "-ltlsfixture", "-Wl,-rpath,$ORIGIN"]
+                subprocess.run([*gcc, "-pthread", "-fPIC", "-pie", "caller.c", *link, "-o", "caller"], **options)
+                subprocess.run([root / "caller"], **options)
+
+
 def check_models(cmd, env):
     for query, expected in (
         ("stack-protector-strategies", ["all", "strong", "none"]),
         ("relocation-models", ["pic", "default", "pie", "static"]),
-        ("tls-models", ["global-dynamic"]),
+        ("tls-models", ["global-dynamic", "initial-exec", "local-exec"]),
         ("code-models", ["small"]),
     ):
         out = subprocess.check_output([*cmd, "-Zunstable-options", "--print=" + query],
@@ -126,8 +190,9 @@ int main(void) {
             (["-Crelocation-model=static", "-Ccode-model=large"], "-Ccode-model=small"),
             (["-Ccode-model=medium"], "-Ccode-model=small"),
             (["-Crelocation-model=dynamic-no-pic"], "-Crelocation-model=pic"),
-            (["-Ztls-model=local-exec"], "-Ztls-model=global-dynamic"),
-            (["-Ztls-model=initial-exec"], "-Ztls-model=global-dynamic"),
+            (["-Ztls-model=local-dynamic"], "-Ztls-model=global-dynamic"),
+            (["-Ztls-model=emulated"], "-Ztls-model=global-dynamic"),
+            (["-Ztls-model=local-exec", "--crate-type=cdylib"], "local-exec TLS cannot"),
         ):
             bad = subprocess.run([*flags, *choices, "--emit=metadata=bad.rmeta,obj=bad.o", "-"],
                                  cwd=folder, input=source, text=True, capture_output=True, env=env, timeout=60)
@@ -167,6 +232,7 @@ def check(compiler, backend):
     env = dict(os.environ, RUSTC_BOOTSTRAP="1")
 
     check_models(cmd, env)
+    check_tls_exec(cmd, env)
     check_float_abi(cmd, env)
 
     def cfg(cpu, *extra):
