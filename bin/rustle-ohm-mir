@@ -28,6 +28,10 @@ def parse(params, result, body):
             return int(m[1])
         if m := re.fullmatch(r"const (\d+)_u8", token):
             kind, val = "u8", int(m[1])
+            if val > 255:
+                raise ValueError("out-of-range Ohm u8 constant")
+        elif token in ("const u8::MIN", "const u8::MAX"):
+            kind, val = "u8", 255 if token.endswith("MAX") else 0
         elif token in ("const true", "const false"):
             kind, val = "bool", int(token == "const true")
         else:
@@ -57,6 +61,12 @@ def parse(params, result, body):
             continue
         if block is None:
             raise ValueError("unsupported Ohm declaration " + line)
+        # Optimized MIR can retain lifetime markers. Only declared scalar
+        # locals are supported, without destructors or observable addresses.
+        if m := re.fullmatch(r"Storage(?:Live|Dead)\(_(\d+)\);", line):
+            if int(m[1]) not in types:
+                raise ValueError("unknown Ohm storage local")
+            continue
         if line == "return;":
             ins = ["return", 0]
         elif m := re.fullmatch(r"goto -> bb(\d+);", line):
