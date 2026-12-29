@@ -623,6 +623,12 @@ def valid_thread_output(name, stdout):
     lines = stdout.splitlines(keepends=True)
     if name == "std/park-timeout-wakeup-59020.rs":
         return Counter(lines) == Counter({b"Parking1\n": 100, b"Parking2\n": 100})
+    if name == "threads-sendsync/yield.rs":
+        # Yield does not force the scheduler to switch threads.
+        parent = [b"1\n", b"2\n", b"3\n"]
+        child = [b"4\n", b"5\n", b"6\n"]
+        return (len(lines) == 6 and [x for x in lines if x in parent] == parent
+                and [x for x in lines if x in child] == child)
     if name == "threads-sendsync/task-comm-0.rs":
         sent = [b"sent 10\n", b"sent 20\n", b"sent 30\n"]
         received = [b"10\n", b"20\n", b"30\n"]
@@ -681,13 +687,18 @@ def same_output(name, actual, expected):
                 return False
             messages.append(stderr.replace(diagnostic, b"<checked bounds failure>\n"))
         return messages[0] == messages[1]
-    if name == "io-checks/write-macro-error.rs":
-        # The two sysroots embed different source roots. Keep the exact
-        # module, line, column, thread IDs and both formatter diagnostics.
-        def formatter_log(runs):
-            return [(out, re.sub(rb"( panicked at )(?:[^\r\n]*/)?(core/src/io/write\.rs:[0-9]+:[0-9]+:)",
-                                 rb"\1\2", err)) for out, err in runs]
-        return formatter_log(actual) == formatter_log(expected)
+    panic_sources = {
+        "io-checks/write-macro-error.rs": b"core/src/io/write.rs",
+        "std/linux-getrandom-fallback.rs": b"std/src/sys/random/linux.rs",
+    }
+    if name in panic_sources:
+        # Preserve the expected module, line, column and entire panic payload.
+        module = re.escape(panic_sources[name])
+        pattern = rb"( panicked at )(?:[^\r\n]*/)?(" + module + rb":[0-9]+:[0-9]+:)"
+
+        def normalize(runs):
+            return [(out, re.sub(pattern, rb"\1\2", err)) for out, err in runs]
+        return normalize(actual) == normalize(expected)
     if name == "panics/nested_panic_caught.rs":
         # A second panic forces a backtrace even with RUST_BACKTRACE=0.
         # Check both diagnostics, allowing only stack frames to vary.
@@ -727,7 +738,7 @@ def same_output(name, actual, expected):
         return child_log(actual) == child_log(expected)
     if name in ("threads-sendsync/task-comm-0.rs", "threads-sendsync/comm.rs", "threads-sendsync/spawn-fn.rs",
                 "threads-sendsync/task-comm-3.rs", "threads-sendsync/task-comm-14.rs",
-                "std/park-timeout-wakeup-59020.rs"):
+                "std/park-timeout-wakeup-59020.rs", "threads-sendsync/yield.rs"):
         return (len(actual) == len(expected) == 1 and actual[0][1] == expected[0][1]
                 and all(valid_thread_output(name, stdout) for stdout, _ in (actual[0], expected[0])))
     return actual == expected

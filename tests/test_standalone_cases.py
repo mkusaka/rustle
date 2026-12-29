@@ -99,6 +99,20 @@ class Discovery(unittest.TestCase):
         with patch.object(Path, "read_text", return_value=flags):
             self.assertEqual(runner["simd_levels"](), ["sse", "avx", "avx512"])
 
+    def test_thread_yields_and_sysroot_diagnostics(self):
+        match = runner["same_output"]
+        case = "threads-sendsync/yield.rs"
+        ordered = [(b"1\n2\n3\n4\n5\n6\n", b"")]
+        self.assertTrue(match(case, ordered, [(b"4\n5\n1\n2\n6\n3\n", b"")]))
+        self.assertFalse(match(case, ordered, [(b"4\n5\n2\n1\n6\n3\n", b"")]))
+        case = "std/linux-getrandom-fallback.rs"
+        diag = b"thread 'main' (1) panicked at build/std/src/sys/random/linux.rs:127:25:\nerrno=12"
+        other = diag.replace(b"build/", b"alternative/")
+        self.assertTrue(match(case, [(b"", diag)], [(b"", other)]))
+        for bad in (other.replace(b"127", b"128"), other.replace(b"errno=12", b"errno=13"),
+                    other.replace(b"linux.rs", b"other.rs")):
+            self.assertFalse(match(case, [(b"", diag)], [(b"", bad)]))
+
     def test_revision_matrix(self):
         matrix = runpy.run_path(str(runner["ROOT"] / "tools/rust-ui-revisions.py"))["matrix"]
         self.assertEqual(matrix(b"//@ run-pass\n//@ edition: 2015..2021\n"), {
