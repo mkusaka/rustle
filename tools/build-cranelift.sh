@@ -36,7 +36,12 @@ export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
 # compiler itself uses GNU as directly.
 export LD_LIBRARY_PATH="$root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 python3 "$repo/tools/test-stage0-driver.py" "$root" "$tmp"
-RUSTC="$tmp/stage0-driver" rustle_with_gnu_tools "$target" "$root/bin/cargo" \
+# rustc_private links the nightly driver's native dependencies. Its own
+# lib directory is present even without the separate llvm-tools component.
+mkdir "$tmp/bin"
+ln -s ../stage0-driver "$tmp/bin/rustc"
+PATH="$tmp/bin:$PATH" CARGO_ENCODED_RUSTFLAGS="-Lnative=$root/lib" \
+    RUSTC="$tmp/stage0-driver" rustle_with_gnu_tools "$target" "$root/bin/cargo" \
     build --locked --quiet --features unwinding,inline_asm_sym --target "$target" \
     -Zembed-metadata=no -j "${JOBS:-2}"
 plugin=$tmp/build/$target/debug/librustc_codegen_cranelift.so
