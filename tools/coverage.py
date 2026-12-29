@@ -184,6 +184,32 @@ def lcov(folder, source_root=None):
         yield "end_of_record"
 
 
+def standalone_doctests(env):
+    # native_flags.instrument has already resolved encoded/plain flag
+    # precedence. Only rustdoc accepts the merge option.
+    key = "CARGO_ENCODED_RUSTDOCFLAGS"
+    flags = env[key].split("\x1f")
+    merge = False
+    unstable = False
+    for i, flag in enumerate(flags):
+        name, sep, value = flag.partition("=")
+        if name == "--merge-doctests":
+            if not sep:
+                value = flags[i + 1] if i + 1 < len(flags) else ""
+            if merge or value not in ("n", "no", "off", "false"):
+                raise ValueError("--standalone-doctests conflicts with --merge-doctests")
+            merge = True
+        if name == "-Zunstable-options" or (name == "unstable-options" and i and flags[i - 1] == "-Z"):
+            if sep and value not in ("yes", "on", "true", "y", "1"):
+                raise ValueError("--standalone-doctests requires -Zunstable-options")
+            unstable = True
+    if not unstable:
+        flags.append("-Zunstable-options")
+    if not merge:
+        flags.append("--merge-doctests=no")
+    env[key] = "\x1f".join(flags)
+
+
 def main():
     from native_flags import instrument
 
@@ -193,6 +219,8 @@ def main():
                         help="LCOV (default) or JSON with exact source spans")
     parser.add_argument("--source-root", type=Path,
                         help="include only existing files under this directory and emit relative paths")
+    parser.add_argument("--standalone-doctests", action="store_true",
+                        help="compile doctests separately so snippet hits map to the original files")
     parser.add_argument("--level", choices=("block", "branch", "condition"),
                         help="choose the pinned compiler's coverage instrumentation level")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="-- cargo +rustle test")
@@ -214,6 +242,11 @@ def main():
             flags.append(f"-Zcoverage-options={args.level}")
         env = dict(os.environ, RUSTLE_COVERAGE_DIR=str(folder))
         instrument(env, flags)
+        if args.standalone_doctests:
+            try:
+                standalone_doctests(env)
+            except ValueError as exc:
+                parser.error(str(exc))
         if code := subprocess.call(command, env=env):
             raise SystemExit(code)
         if args.format == "json":

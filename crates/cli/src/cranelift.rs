@@ -491,8 +491,8 @@ pub fn check_flags<'a>(
     if code_model != "small" {
         return Err("Cranelift requires -Ccode-model=small".into());
     }
-    if !matches!(relocation, "default" | "pic" | "static") {
-        return Err("Cranelift supports -Crelocation-model=default, pic or static".into());
+    if !matches!(relocation, "default" | "pic" | "pie" | "static") {
+        return Err("Cranelift supports -Crelocation-model=default, pic, pie or static".into());
     }
     if relocation == "static" && !has("(rustle-static-reloc-v1)") {
         return Err("Static relocation needs a matching backend".into());

@@ -290,8 +290,8 @@ entries = {hits for _, block, hits in struct.iter_unpack("<QQQ", data[8:]) if bl
 if not {137, 233} <= entries:
     raise SystemExit("Missing native doctest PGO entry counts")
 PYTHON
-# Force the standalone stdin route in this 2024 crate. The snippet does
-# not call the library, so library-only coverage cannot satisfy this test.
+# Force the standalone stdin route in this 2024 crate. The second snippet
+# triggers automatic extern crate injection and the generated main wrapper.
 # The opening fence is line 2. rustdoc inserts one crate attribute and
 # preserves the explicit main, giving a signed line adjustment of +1.
 cat >src/lib.rs <<'RS'
@@ -301,20 +301,30 @@ cat >src/lib.rs <<'RS'
 ///     if std::hint::black_box(true) {
 ///         std::hint::black_box(42);
 ///     }
+///     fn _doctest_main_user_23_0() { std::hint::black_box(47); }
+///     _doctest_main_user_23_0();
 /// }
+/// ```
+///
+/// ```
+/// assert_eq!(toolchain_test::library_marker(), 47);
 /// ```
 pub fn library_marker() -> u8 { 47 }
 RS
 LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" \
-    RUSTDOCFLAGS="-Zunstable-options --merge-doctests=no" \
-    python3 "$repo/tools/coverage.py" --source-root . --level branch -o "$tmp/standalone.info" -- \
+    python3 "$repo/tools/coverage.py" --standalone-doctests --source-root . --level branch \
+    -o "$tmp/standalone.info" -- \
     cargo +rustle test --doc --offline --target-dir "$tmp/docs" >stdout 2>standalone-log
-grep -Fq '1 passed; 0 failed' stdout
+grep -Fq '2 passed; 0 failed' stdout
 grep -Fxq 'SF:src/lib.rs' "$tmp/standalone.info"
 grep -Eq '^FNDA:1,.*::main@3$' "$tmp/standalone.info"
+grep -Eq '^FNDA:1,.*::_doctest_main_user_23_0@7$' "$tmp/standalone.info"
+grep -Eq '^FNDA:1,.*::_doctest_main@12$' "$tmp/standalone.info"
 grep -Fxq 'DA:5,1' "$tmp/standalone.info"
 grep -Fxq 'BRDA:4,0,0,1' "$tmp/standalone.info"
 grep -Fxq 'BRDA:4,0,1,0' "$tmp/standalone.info"
+grep -Fxq 'DA:13,1' "$tmp/standalone.info"
+grep -Fxq 'FNDA:1,toolchain_test::library_marker' "$tmp/standalone.info"
 for log in standalone-log doc-trace-log doc-pgo-generate-log doc-pgo-use-log \
         doc-log default-log run-log test-log coverage-log pgo-generate-log pgo-use-log instrument-log fentry-log; do
     grep -Fq '"backend":"cranelift"' "$log"

@@ -228,7 +228,22 @@ fn native_region(tcx: TyCtxt<'_>, record: &mut Vec<u8>, span: Span, kind: Region
             // Separate snippets in the same file often share a crate
             // name and a main function. Do not combine their hit counts.
             let name = if matches!(&file.name, rustc_span::FileName::DocTest(..)) {
-                format!("{krate}{path}@{first}")
+                // rustdoc's generated inner main can contain its source
+                // filename even with coverage-only path remapping. Match
+                // the pinned wrapper declaration, including nested items
+                // in its def path. Leave user-defined mains unchanged.
+                let mut name = format!("{krate}{path}@{first}");
+                if name.contains("::_doctest_main_")
+                    && let Some(src) = &file.src
+                    && let Some(id) = src.lines().find_map(|line| {
+                        line.strip_prefix("fn main() { #[allow(non_snake_case)] fn _doctest_main_")?
+                            .split_once("()")
+                            .map(|(id, _)| id)
+                    })
+                {
+                    name = name.replacen(&format!("::_doctest_main_{id}"), "::_doctest_main", 1);
+                }
+                name
             } else {
                 format!("{krate}{path}")
             };

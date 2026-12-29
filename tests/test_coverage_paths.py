@@ -6,7 +6,10 @@ import struct
 import tempfile
 import unittest
 
-lcov = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/coverage.py"))["lcov"]
+tools = Path(__file__).resolve().parents[1] / "tools"
+coverage = runpy.run_path(str(tools / "coverage.py"))
+lcov = coverage["lcov"]
+instrument = runpy.run_path(str(tools / "native_flags.py"))["instrument"]
 
 
 def record(path, kind=0):
@@ -62,3 +65,27 @@ class CoveragePaths(unittest.TestCase):
             lines = list(lcov(folder, folder))
             self.assertIn("SF:rustdoctest-fixtures/doctest_runner_2024.rs", lines)
             self.assertIn("FNDA:2,example::run", lines)
+
+    def test_standalone_rustdoc_flags(self):
+        env = {"RUSTDOCFLAGS": "--cfg example"}
+        instrument(env, ["-Cinstrument-coverage"])
+        coverage["standalone_doctests"](env)
+        self.assertEqual(env["CARGO_ENCODED_RUSTFLAGS"], "-Cinstrument-coverage")
+        self.assertEqual(env["CARGO_ENCODED_RUSTDOCFLAGS"].split("\x1f"), [
+            "--cfg", "example", "-Cinstrument-coverage", "-Zunstable-options", "--merge-doctests=no",
+        ])
+        for option in ("--merge-doctests=no", "--merge-doctests\x1foff"):
+            env = {"CARGO_ENCODED_RUSTDOCFLAGS": "-Z\x1funstable-options\x1f" + option}
+            instrument(env, ["-Cinstrument-coverage"])
+            before = env.copy()
+            coverage["standalone_doctests"](env)
+            self.assertEqual(env, before)
+
+    def test_standalone_conflicts(self):
+        for flags in ("--merge-doctests=yes", "--merge-doctests auto", "--merge-doctests",
+                      "--merge-doctests=no --merge-doctests=true", "-Zunstable-options=no",
+                      "-Z unstable-options=off"):
+            with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, "--standalone-doctests"):
+                env = {"RUSTDOCFLAGS": flags}
+                instrument(env, ["-Cinstrument-coverage"])
+                coverage["standalone_doctests"](env)

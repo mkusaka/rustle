@@ -35,8 +35,8 @@ replace(anchor, anchor + """
             if !matches!(sess.opts.cg.code_model, None | Some(CodeModel::Small)) {
                 sess.dcx().fatal("Rustle requires the default code model or -Ccode-model=small");
             }
-            if !matches!(sess.opts.cg.relocation_model, None | Some(RelocModel::Pic | RelocModel::Static)) {
-                sess.dcx().fatal("Rustle supports -Crelocation-model=pic, default or static");
+            if !matches!(sess.opts.cg.relocation_model, None | Some(RelocModel::Pic | RelocModel::Pie | RelocModel::Static)) {
+                sess.dcx().fatal("Rustle supports -Crelocation-model=pic, pie, default or static");
             }
             if !matches!(sess.opts.unstable_opts.tls_model, None | Some(TlsModel::GeneralDynamic)) {
                 sess.dcx().fatal("Rustle requires -Ztls-model=global-dynamic");
@@ -44,6 +44,7 @@ replace(anchor, anchor + """
         }
 """)
 replace('    flags_builder.set("is_pic", if jit { "false" } else { "true" }).unwrap();', """
+    // PIE keeps PIC addressing. rustc selects the executable link mode.
     // Imported data uses an absolute address in static x64 code. Local
     // symbols can retain RIP-relative addressing in the small code model.
     let static_x64 = sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"

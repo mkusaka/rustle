@@ -163,11 +163,11 @@ fn rustle_print_target(
 ",
             );
         }
-        // Both relocation modes retain the global-dynamic TLS sequence.
+        // All relocation models retain the global-dynamic TLS sequence.
         PrintKind::RelocationModels if portable => {
             out.push_str("Available relocation models:\n    pic\n    default\n");
             if sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu" {
-                out.push_str("    static\n");
+                out.push_str("    pie\n    static\n");
             }
             out.push('\n');
         }

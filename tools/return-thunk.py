@@ -66,10 +66,10 @@ replace(abi, anchor, "    let ret = crate::rustle_return(fx.tcx.sess);\n" + anch
 replace(abi, r"movq %rsi, %rdx\nret\n", r"movq %rsi, %rdx\n{ret}\n")
 replace(abi, "rustle_stack_transfer(&name,", "rustle_stack_transfer(crate::rustle_return(fx.tcx.sess), &name,")
 replace(abi, "fn rustle_stack_transfer(\n", "fn rustle_stack_transfer(\n    ret: &str,\n")
-replace(abi, "         ret\n         .cfi_endproc", "         {ret}\n         .cfi_endproc")
-anchor = "    let frame = rustle_frame(body, plan.stack, align.max(64), offset);"
+replace(abi, "         ret\"", "         {ret}\"")
+anchor = "    let frame = rustle_frame(body, plan.stack, align.max(64), offset, cfi);"
 replace(abi, anchor, "    let ret = crate::rustle_return(tcx.sess);\n" + anchor)
-replace(abi, r".cfi_restore %rbp\nret\n", r".cfi_restore %rbp\n{ret}\n")
+replace(abi, r"{restore}\nret\n", r"{restore}\n{ret}\n")
 anchor = r'    let save = helper("save", "movq %rax, (%rdi)\nret");'
 replace(abi, anchor, r'''    let ret = crate::rustle_return(fx.tcx.sess);
     let save = helper("save", &format!("movq %rax, (%rdi)\n{ret}"));''')

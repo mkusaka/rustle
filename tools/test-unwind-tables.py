@@ -105,6 +105,53 @@ int main(void) {
             if not addrs or any((int(pc, 16) in frames) != (tables == "yes") for pc in addrs):
                 raise SystemExit(f"Incorrect helper table policy for {pattern} with tables={tables}")
 
+    # Exercise a variadic tail jump and a returning, realigned SysV adapter.
+    (root / "calls.rs").write_text("""#![no_std]
+#[repr(C, align(32))]
+struct Aligned([u64; 4]);
+unsafe extern "C" {
+    fn sum(first: u64, ...) -> u64;
+    fn last(value: Aligned) -> u64;
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn calls(x: u64) -> u64 {
+    unsafe { sum(x, 1u64).wrapping_add(last(Aligned([0, 0, 0, x]))) }
+}
+""")
+    (root / "calls.c").write_text("""
+#include <stdarg.h>
+struct __attribute__((aligned(32))) Aligned { unsigned long words[4]; };
+extern unsigned long calls(unsigned long);
+unsigned long sum(unsigned long first, ...) {
+    va_list args;
+    va_start(args, first);
+    unsigned long second = va_arg(args, unsigned long);
+    va_end(args);
+    return first + second;
+}
+unsigned long last(struct Aligned value) { return value.words[3]; }
+int main(void) { return calls(20) != 41; }
+""")
+    for tables in ("no", "yes"):
+        subprocess.run([*cmd, "--crate-type=lib", "--emit=obj", "calls.rs", "-Cpanic=abort",
+                        "-Ccodegen-units=1", f"-Cforce-unwind-tables={tables}"],
+                       cwd=root, env=env, check=True)
+        subprocess.run(["gcc", "-fuse-ld=bfd", "-no-pie", "-Wno-psabi", "calls.c", "calls.o",
+                        "-o", "calls"], cwd=root, check=True)
+        subprocess.run([root / "calls"], check=True, timeout=30)
+        names = subprocess.check_output(["nm", "calls"], cwd=root, text=True)
+        info = subprocess.check_output(["readelf", "-wf", "calls"], cwd=root, text=True)
+        addrs = re.findall(r"(?m)^([0-9a-f]+) [tT] __rustle_varargs_[0-9a-f]+$", names)
+        frames = {int(pc, 16): rows for pc, rows in re.findall(
+            r"\bFDE\b[^\n]*pc=([0-9a-f]+)\.\.[0-9a-f]+(.*?)(?:\n\n|\Z)", info, re.S)}
+        if len(addrs) != 2 or any((int(pc, 16) in frames) != (tables == "yes") for pc in addrs):
+            raise SystemExit(f"Incorrect call adapter frame coverage with tables={tables}")
+        if tables == "yes":
+            rows = [frames[int(pc, 16)] for pc in addrs]
+            if (sum("DW_CFA_def_cfa_register: r6 (rbp)" in r for r in rows) != 1
+                    or sum("DW_CFA_restore: r6 (rbp)" in r for r in rows) != 1):
+                raise SystemExit("Expected exactly one realigned call adapter")
+
     (root / "catch.rs").write_text("""
 use std::sync::atomic::{AtomicBool, Ordering};
 static DROPPED: AtomicBool = AtomicBool::new(false);

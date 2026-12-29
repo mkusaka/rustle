@@ -141,11 +141,14 @@ pub(crate) fn wide_entry<'tcx>(
         }
         offset += slot;
     }
-    let frame = rustle_frame(body, plan.stack, align.max(64), offset);
+    let cfi = tcx.sess.must_emit_unwind_tables() || abi.can_unwind;
+    let (start, end) = rustle_cfi_bounds(cfi);
+    let frame = rustle_frame(body, plan.stack, align.max(64), offset, cfi);
+    let restore = rustle_restore_cfa(cfi);
     format!(
         "\n.pushsection .text.{body}.entry,\"ax\",@progbits\n{visibility}\n.type {name},@function\n\
-        {name}:\n.att_syntax prefix\n.cfi_startproc\n{frame}\n{setup}\ncall {body}\n{result}\n\
-        leave\n.cfi_def_cfa %rsp,8\n.cfi_restore %rbp\nret\n.cfi_endproc\n\
+        {name}:\n.att_syntax prefix\n{start}\n{frame}\n{setup}\ncall {body}\n{result}\n\
+        leave\n{restore}\nret\n{end}\n\
         .size {name}, .-{name}\n.popsection\n"
     )
 }

@@ -276,8 +276,8 @@ def check_clif_flags(flags, env, *, rustdoc=False):
     # Each model can be overridden independently by a later argument.
     if code_model != "small":
         raise Error("Cranelift requires -Ccode-model=small")
-    if relocation not in ("default", "pic", "static"):
-        raise Error("Cranelift supports -Crelocation-model=default, pic or static")
+    if relocation not in ("default", "pic", "pie", "static"):
+        raise Error("Cranelift supports -Crelocation-model=default, pic, pie or static")
     if relocation == "static" and "(rustle-static-reloc-v1)" not in markers:
         raise Error("Static relocation needs a matching backend")
     if tls_model != "global-dynamic":

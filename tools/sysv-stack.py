@@ -51,9 +51,16 @@ anchor = "        // Cranelift 0.137 has no variadic call instruction."
 replace(anchor, "        rustle_stack_signature(fx.tcx, fn_abi, &mut abi_params);\n" + anchor)
 replace("""            let name = format!("__rustle_varargs_{:016x}", hash.finish());""",
         """            let name = format!("__rustle_varargs_{:016x}", hash.finish());
+            // Cover the full symbol, including Win64 mirrors and leaf jumps.
+            // A returning adapter also needs a frame across unwinding calls.
+            let cfi = fx.tcx.sess.must_emit_unwind_tables()
+                || (fn_abi.can_unwind && (stack_align > 16 || wide.result != 0));
+            let (start, end) = rustle_cfi_bounds(cfi);
             let transfer = rustle_stack_transfer(&name, &operand, xmm, stack, stack_align);""")
 replace(r"""                 movl ${xmm}, %eax\n\
-                 jmp *{operand}""", "                 {transfer}")
+                 jmp *{operand}""", "                 {transfer}\\n{end}")
+replace(r"                 {name}:\n.att_syntax prefix\n",
+        r"                 {name}:\n.att_syntax prefix\n{start}\n")
 replace("""                } else if ty == types::F32 || ty == types::F64 {
                     if xmm < 8 {
                         xmm += 1;
@@ -100,7 +107,7 @@ replace("fn_abi.c_variadic || stack_align > 16", "fn_abi.c_variadic || stack_ali
 replace("&mut call_args, stack_align)", "&mut call_args, stack_align, &wide)")
 replace("stack_align: u64,\n    ) -> CallTarget {\n        if stack_align > 16",
         "stack_align: u64,\n        wide: &WideAbi,\n    ) -> CallTarget {\n        if (stack_align > 16 || wide.needed())")
-replace("xmm, stack, stack_align);", "xmm, stack, stack_align, wide);")
+replace("xmm, stack, stack_align);", "xmm, stack, stack_align, wide, cfi);")
 source.write_text(text + "\n" + Path(__file__).with_name("sysv-vector.rs").read_text())
 
 src = source.parent.parent

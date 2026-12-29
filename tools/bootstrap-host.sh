@@ -238,6 +238,22 @@ debug=0
 incremental=false
 TOML
 cp "$tools/host-rustdoc.lock" docs/Cargo.lock
+# The pinned rustdoc adds both an attribute and an extern crate line.
+# Count both in the signed offset sent to standalone coverage builds.
+python3 - <<'PY'
+from pathlib import Path
+source = Path("docs/src/librustdoc/doctest/make.rs")
+text = source.read_text()
+anchor = r'''crate_level_code.push_str(&format!("extern crate r#{crate_name};\n"));
+            line_offset += 1;'''
+if text.count(anchor) != 1:
+    raise SystemExit("Unexpected rustdoc crate injection")
+text = text.replace(anchor, anchor + """
+            if std::env::var_os("RUSTLE_COVERAGE_DIR").is_some() {
+                line_offset += 1;
+            }""")
+source.write_text(text)
+PY
 export DOC_RUST_LANG_ORG_CHANNEL=nightly
 if [[ -n ${RUSTLE_HOST_SEED:-} || -n ${RUSTLE_STAGE0_CLIF:-} ]]; then
     # Build rustdoc using the new compiler and its own backend and metadata.
