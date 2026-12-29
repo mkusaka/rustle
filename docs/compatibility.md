@@ -103,20 +103,22 @@ object with both compilers. This checks code generation only. It does not
 run upstream FileCheck directives or the build scripts from run-make.
 
 Run `tools/test-rust-lto.py` with the same three arguments to compare
-15 linked programs including native thin and fat LTO, dynamic linkage,
+15 LTO fixtures and two backtrace fixtures covering native thin and fat LTO, dynamic linkage,
 thread destructors, global allocation and panic strategies. The driver
 uses the pinned compiler flags, compiles dependencies separately and
 checks exit status and both output streams. The abort case normalizes
-the child thread ID. The `--compiler-options` suite of
+the child thread ID. The backtrace checks validate helper line numbers and
+callback locations across a dynamically linked library. The `--compiler-options` suite of
 `test-rust-run-pass.py` covers additional Cargo projects, including
 proc macros, EII and helper executables.
 
 ### Large stack frames
 
 The staged SysV adapter can reserve oversized array, tuple and ADT locals in the
-caller frame for Rust and C functions with scalar integer or thin pointer
-arguments up to 64 bits, f32 and f64 arguments, and ignored zero-sized
-arguments. The adapter preserves the order of spilled SysV arguments
+caller frame for Rust and C functions with integer, pointer, floating-point and aggregate
+arguments. The adapter uses the classified SysV parameter list for
+register pairs, memory arguments and padding before spilled 128-bit
+integers. Adapted wide-vector parameters use a separate path. The adapter preserves the order of spilled SysV arguments
 and accounts for a hidden return pointer. It also handles nonempty local
 arrays, tuples and ADTs with alignment of at least 4,096 bytes. For a C or sysv64 call with
 one by-value aggregate aligned to at least 4,096 bytes, the adapter

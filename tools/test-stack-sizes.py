@@ -187,6 +187,13 @@ pub extern "C" fn indirect(a:u64,_b:u64,_c:u64,_d:u64,e:u64,_f:u64,g:u64) -> Tri
 #[repr(C)]
 pub struct Triple(u64,u64,u64);
 #[unsafe(no_mangle)]
+pub extern "C" fn split(a:u64,b:u64,c:u64,d:u64,e:u64,wide:u128,f:u64,g:Triple) -> u64 {
+    let local = Buffer([8;4096]);
+    unsafe { inspect(local.0.as_ptr()); }
+    let [lo, hi] = unsafe { core::mem::transmute::<u128, [u64; 2]>(wide) };
+    a ^ b ^ c ^ d ^ e ^ lo ^ hi ^ f ^ g.0 ^ g.1 ^ g.2
+}
+#[unsafe(no_mangle)]
 pub extern "C" fn floated(x:f64,y:f64,z:f64,u:f64,v:f64,w:f64,r:f64,s:f64,t:f64) -> f64 {
     let local = Buffer([8;4096]);
     unsafe { inspect(local.0.as_ptr()); }
@@ -200,6 +207,7 @@ pub extern "C" fn floated(x:f64,y:f64,z:f64,u:f64,v:f64,w:f64,r:f64,s:f64,t:f64)
 extern double mixed(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,NINE,uint64_t);
 extern double floated(NINE);
 typedef struct { uint64_t a, e, g; } Triple;
+extern uint64_t split(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,__uint128_t,uint64_t,Triple);
 extern Triple indirect(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
 void inspect(const unsigned char *p) {
     if ((uintptr_t)p % 4096 || p[4095] != 8) abort();
@@ -207,6 +215,8 @@ void inspect(const unsigned char *p) {
 int main(void) {
     Triple t = indirect(1,2,3,4,5,6,7);
     if (t.a != 1 || t.e != 5 || t.g != 7) return 2;
+    __uint128_t wide = ((__uint128_t)64 << 64) | 32;
+    if (split(1,2,4,8,16,wide,128,(Triple){256,512,1024}) != 2047) return 3;
     if (mixed(1,2,3,4,5,6,7,1,2,3,4,5,6,7,8,9.5,8) != 81.5) return 1;
     return floated(1,2,3,4,5,6,7,8,9.5) != 45.5;
 }
@@ -214,7 +224,7 @@ int main(void) {
     for level in ("0", "3"):
         run(compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "--crate-type=lib",
             "-Cpanic=abort", "-Copt-level=" + level, "--emit=obj", "mixed.rs")
-        if run("nm", "--defined-only", "mixed.o").count("__rustle_stack_") < 3:
+        if run("nm", "--defined-only", "mixed.o").count("__rustle_stack_") < 4:
             raise SystemExit("Missing mixed frame wrappers")
         run("gcc", "-fuse-ld=bfd", "mixed.c", "mixed.o", "-o", "mixed")
         run("./mixed")

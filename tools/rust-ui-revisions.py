@@ -106,6 +106,7 @@ FLAGS = {
 # revisions where an empty stream (absence of a .run.stdout file) is required.
 AUX = runpy.run_path(str(Path(__file__).with_name("rust-ui-aux.py")))
 HELPERS = {
+    "supertrait-shadowing/unstable.rs": ["shadowed_stability.rs"],
     "proc-macro/attr-cfg.rs": ["proc:attr-cfg.rs"],
     "async-await/async-await.rs": ["arc_wake.rs"],
     "async-await/async-closure.rs": ["arc_wake.rs"],
@@ -129,9 +130,26 @@ STDOUT = {
     "editions/never-type-fallback.rs": ("e2021", "e2024"),
 }
 EMPTY = {
+    "supertrait-shadowing/unstable.rs": ("off_normal", "off_shadowing", "on_shadowing"),
     "async-await/async-closures/mut-ref-reborrow.rs": ("e2021", "e2018"),
     "mir/hoist_deref_early_else.rs": ("noopt", "opt"),
 }
+# Pin every revision in mixed compile-fail/run-pass tests. The negative
+# revisions belong to compiletest's diagnostic suite, never to this runner.
+PATTERN = "pattern/rfc-3627-match-ergonomics-2024/experimental/"
+OLD = ("stable2021", "classic2021", "structural2021")
+NEW = ("classic2024", "structural2024")
+SHUFFLE = "simd/monomorphize-shuffle-index.rs"
+MIXED = {
+    PATTERN + "mut-ref-mut.rs": (OLD, NEW),
+    PATTERN + "well-typed-edition-2024.rs": (NEW, OLD),
+    PATTERN + "trait-selection-sanity.rs": (("with_impl",), ("without_impl",)),
+    SHUFFLE: (("old", "generic_with_fn"), ("generic",)),
+    "traits/const-traits/std-impl-gate.rs": (("gated",), ("stock",)),
+    "traits/vtable/empty-supertrait-with-nonempty-supersupertrait.rs": (("run",), ("dump",)),
+    "supertrait-shadowing/unstable.rs": (EMPTY["supertrait-shadowing/unstable.rs"], ("on_normal",)),
+}
+CASES.extend(name for name in MIXED if name not in EMPTY)
 CASES.extend(STDOUT)
 CASES.extend(EMPTY)
 
@@ -142,6 +160,8 @@ def filename(name, tag):
 
 def files(case):
     name = case.partition(":")[0]
+    if name == SHUFFLE:
+        return ["auxiliary/minisimd.rs"]
     members = [filename(name, rev) for rev in STDOUT.get(name, ())]
     if name in HELPERS:
         members.extend(AUX["files"](name, HELPERS))
@@ -155,8 +175,11 @@ def stage(root, name, sources):
         AUX["stage"](root, name, sources, HELPERS)
     elif AUX["HELPER"].search(source):
         raise RuntimeError("Unexpected revision helper")
+    if name == SHUFFLE:
+        (root / "auxiliary").mkdir()
+        (root / "auxiliary/minisimd.rs").write_bytes(sources["auxiliary/minisimd.rs"])
     checked = set()
-    tags = matrix(source)
+    tags = matrix(source, name)
     for tag in re.findall(r"^//@[ \t]*(?:\[([\w-]+)\]\s*)?check-run-results$", source.decode(), re.M):
         checked.update((tag,) if tag else tags)
     if checked != set(STDOUT.get(name, EMPTY.get(name, ()))):
@@ -203,7 +226,7 @@ def compile_flags(tag, value):
     raise RuntimeError("Unhandled compiletest revision flags")
 
 
-def matrix(source):
+def matrix(source, name=""):
     lines = re.findall(r"^//@[ \t]*(.+)$", source.decode(), re.M)
     revisions = []
     unused = []
@@ -229,6 +252,9 @@ def matrix(source):
     names = [name.lower().replace("-", "_") for name in selectors]
     if len(set(names)) != len(names) or any(tag and tag not in selectors for tag, _ in settings):
         raise RuntimeError("Ambiguous or unknown compiletest revision")
+    positive, negative = MIXED.get(name, ((), ()))
+    if negative and (unused or set(revisions) != set(positive + negative)):
+        raise RuntimeError("Unexpected mixed revision list")
     runs = {}
     for revision in selectors or [""]:
         flags = ["--cfg=" + revision.lower().replace("-", "_")] if revision else []
@@ -241,6 +267,12 @@ def matrix(source):
             value = value.strip()
             if directive == "run-pass":
                 run_pass = True
+            elif tag in negative and directive == "check-fail":
+                continue
+            elif name.startswith(PATTERN) and directive == "dont-require-annotations: NOTE":
+                continue
+            elif name == SHUFFLE and directive == "ignore-backends: gcc":
+                continue
             elif key == "edition" and years is None:
                 years = editions(value)
             elif key == "compile-flags":
@@ -259,6 +291,10 @@ def matrix(source):
                 "reference: macro.decl.follow-set.edition2021",
             }:
                 raise RuntimeError("Unhandled compiletest revision directive")
+        if revision in negative:
+            if run_pass:
+                raise RuntimeError("Unexpected run-pass on diagnostic revision")
+            continue
         if not run_pass:
             raise RuntimeError("Missing run-pass for revision")
         if revision in unused:
@@ -266,17 +302,19 @@ def matrix(source):
         for year in years or ["2015"]:
             label = revision if revision and (not years or len(years) == 1) else f"{revision}@{year}"
             runs[label] = (year, flags)
-    if len(runs) < 2:
+    if positive and tuple(runs) != positive:
+        raise RuntimeError("Unexpected runnable revisions")
+    if not positive and len(runs) < 2:
         raise RuntimeError("Expected multiple runs for this test")
     return runs
 
 
 def expand(sources):
-    return [f"{case}:{label}" for case in CASES for label in matrix(sources["ui/" + case])]
+    return [f"{case}:{label}" for case in CASES for label in matrix(sources["ui/" + case], case)]
 
 
-def options(source, revision):
-    runs = matrix(source)
+def options(source, revision, name=""):
+    runs = matrix(source, name)
     if revision not in runs:
         raise RuntimeError("Unknown compiletest revision")
     return runs[revision]

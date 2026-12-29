@@ -225,7 +225,9 @@ A small set of tests needs output checks specific to the fixture. Threaded
 tests validate message counts and ordering constraints on both executions.
 Two pointer tests check output syntax, alignment and, for two live objects,
 non-overlap. A nested panic test requires matching panic diagnostics and
-a backtrace on both sides, allowing the stack frames to differ. The child
+a backtrace on both sides, allowing the stack frames to differ. The concurrent panic hook test checks each
+execution against the messages and sites allowed by its joined worker
+groups. Workers can observe another thread's silent hook. The child
 panic test normalizes thread IDs in its printed subprocess report.
 The no-runtime test runs without a searchable `test` executable and must
 not print a failed child report. The string-slice match test receives the same
@@ -238,14 +240,16 @@ The following suites run individually on the pinned source archive.
   with code 101 and report the required literal patterns in order. For the
   bounds overflow fixture the reported index must agree with the runtime
   address and element width.
-- `--libtest` builds 28 test binaries via Cargo, including custom test
-  frameworks, filters and list modes. Six fixtures include expected output.
+- `--libtest` runs 40 test configurations via Cargo, including custom test
+  frameworks, filters and list modes. Some fixtures include expected output.
   Timing fields in libtest summaries are normalized.
 - `--check-run-results` checks another 28 binaries against both upstream
   output streams, including empty streams. It expands the fixture directory
   placeholder in the debug macro snapshot.
-- `--revisions` runs 157 configurations of 67 files, including edition
+- `--revisions` runs complete or explicitly selected configurations, including edition
   ranges, trait solvers, MIR settings and method lookup combinations.
+- `--compiler-options` also exercises helper executables, native linkage,
+  procedural macros, compile-time environments and signal handling.
 - `--build-pass` compares 172 binary and 11 library builds. Each binary build must
   produce a fresh x86-64 ELF executable whose entry point lies in a
   file-backed executable segment. Library archives must contain x86-64 relocatable objects with

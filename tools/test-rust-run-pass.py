@@ -574,7 +574,14 @@ def build_and_run(root, command, env, levels=None, *, fixture="", panic=(), test
     # Only set the exact per-fixture variables used by compiletest. Keep
     # runtime-only variables out of the compiler and vice versa.
     build_env = env.copy()
-    if fixture == "env-macro/simple.rs":
+    if fixture == "proc-macro/env.rs":
+        build_env["THE_CONST"] = "1"
+        build_env.pop("ANOTHER", None)
+    elif fixture == "compiletest-self-test/rustc-env.rs":
+        # Cargo build scripts set the two variables independently per crate.
+        for key in ("PWD", "COMPILETEST_FOO", "COMPILETEST_BAR"):
+            build_env.pop(key, None)
+    elif fixture == "env-macro/simple.rs":
         build_env["FOO"] = "123abc"
     elif fixture == "env-macro/env-not-env.rs":
         build_env["MY_ENV"] = "/"
@@ -647,6 +654,10 @@ def build_and_run(root, command, env, levels=None, *, fixture="", panic=(), test
     if test_args is not None:
         arguments = [test_args]
     run_env = dict(env, RUST_BACKTRACE="0")
+    if fixture in ("process/process-envs.rs", "process/process-remove-from-env.rs"):
+        # These execute env. Keep unrelated CI variables out of the child.
+        run_env = {k: v for k, v in run_env.items()
+                   if k in ("PATH", "LD_LIBRARY_PATH", "LD_DEBUG", "LD_DEBUG_OUTPUT")}
     if fixture == "process/exec-env.rs":
         run_env["TEST_EXEC_ENV"] = "22"
     elif fixture == "threads-sendsync/spawning-with-debug.rs":
@@ -677,7 +688,20 @@ def build_and_run(root, command, env, levels=None, *, fixture="", panic=(), test
             raise RuntimeError(f"{label} argv[0] was not preserved")
         if no_runtime and result.stdout:
             raise RuntimeError(f"{label} no-runtime subprocess failed")
-        runs.append((result.stdout, normalize_thread_ids(result.stderr)))
+        stderr = result.stderr
+        if fixture == "command/command-current-dir.rs":
+            # The parent prints the executable directory before relocating.
+            folder = os.fsencode(Path(exe).resolve().parent)
+            if stderr != b'cwd="' + folder + b'"\n':
+                raise RuntimeError(f"{label} unexpected command working directory")
+            stderr = b'cwd="$EXE_DIR"\n'
+        elif fixture == "process/process-panic-after-fork.rs":
+            # Keep the individual panic messages and exact child signal statuses.
+            header, _, detail = stderr.partition(b"\n")
+            if not re.fullmatch(rb"engaging allocator trap, parent pid=[1-9][0-9]*", header) or not detail:
+                raise RuntimeError(f"{label} missing fork allocator trap")
+            stderr = detail
+        runs.append((result.stdout, normalize_thread_ids(stderr)))
     return runs, build.stderr
 
 
@@ -897,7 +921,10 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
     name, _, revision = case.partition(":")
     source = sources["ui/" + name]
     if rust_aux and "options" in rust_aux:
-        year, flags = rust_aux["options"](source, revision)
+        if name in rust_aux.get("MIXED", ()):
+            year, flags = rust_aux["options"](source, revision, name)
+        else:
+            year, flags = rust_aux["options"](source, revision)
         panic = ()
     else:
         directives = rust_aux["driver"](name, source) if rust_aux else source
@@ -931,6 +958,10 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
         # The async closure test asserts the full type name, including the
         # crate name assigned by compiletest from the original file stem.
         binary = "ui_probe"
+        if name == "proc-macro/env.rs":
+            binary = "foo"
+        if name == "attributes/crate-name-attr-validation.rs":
+            binary = "crate_name_attr_used"
         if name == "type/issue-94187-verbose-type-name.rs":
             binary = Path(name).stem.replace("-", "_")
         if name == "attributes/z-crate-attr/respect-existing-attrs.rs":
@@ -977,6 +1008,7 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
             env = environment(host, product, False)
         env.update(CARGO_INCREMENTAL="0", LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(logs / "loader"))
         if (name == "abi/stack-probes.rs"
+                or (rust_aux and name in rust_aux.get("NATIVE", ()))
                 or (case in AUXILIARY and name.startswith(("abi/", "macros/")))
                 or (rust_aux and "stage" in rust_aux and (name.startswith("abi/") or name == "proc-macro/macros-in-extern.rs"))):
             build_helpers(root, sources["auxiliary/rust_test_helpers.c"], env)

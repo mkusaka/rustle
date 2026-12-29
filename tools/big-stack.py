@@ -96,7 +96,7 @@ replace(abi, anchor, """    if rustle_big_byval(tcx, abi).is_some() && !tcx.code
         tcx.symbol_name(instance).name.hash(&mut hash);
         return Some(format!("__rustle_byval_{:016x}", hash.finish()));
     }
-    if rustle_big_frame_args(abi).is_some()
+    if !abi.args.iter().any(adapted_register)
         && !adapted_register(&abi.ret) && abi.ret.layout.is_sized()
         && !abi.c_variadic && !instance.def.requires_caller_location(tcx)
         && matches!(abi.conv, CanonAbi::Rust | CanonAbi::C | CanonAbi::X86(X86Call::SysV64))
@@ -105,7 +105,7 @@ replace(abi, anchor, """    if rustle_big_byval(tcx, abi).is_some() && !tcx.code
         && !tcx.codegen_instance_attrs(instance.def).flags.contains(CodegenFnAttrFlags::NAKED)
         && {
             *slots = rustle_big_arrays(tcx, instance);
-            !slots.is_empty()
+            !slots.is_empty() && rustle_big_frame_args(tcx, abi).is_some()
         }
     {
         let mut hash = DefaultHasher::new();
@@ -124,8 +124,8 @@ replace(abi, anchor, """    let frame = if body.starts_with("__rustle_byval_") {
         rustle_frame(body, 0, 16, 0, cfi)
     } else if body.starts_with("__rustle_stack_") {
         let (_, _, bytes, alignment) = *entry.slots.last().unwrap();
-        let (count, spill) = rustle_big_frame_args(abi).unwrap();
-        let alignment = alignment.max(16);
+        let (count, spill) = rustle_big_frame_args(tcx, abi).unwrap();
+        let alignment = alignment.max(align).max(16);
         // Stack arguments occupy their original offsets. The new pointer
         // either fits in a register or follows the last SysV eightbyte.
         let reg = ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"].get(count);
@@ -186,22 +186,32 @@ with abi.open("a") as stream:
     stream.write("""
 // The page probe only uses rax and r10. Preserve the incoming SysV
 // arguments and append a private frame pointer after the last argument.
-fn rustle_big_frame_args<'tcx>(abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<(usize, u64)> {
-    let mut count = usize::from(matches!(abi.ret.mode, PassMode::Indirect { .. }));
-    let mut floats = 0usize;
-    for arg in abi.args.iter() {
-        match arg.mode {
-            PassMode::Ignore => continue,
-            PassMode::Direct(_) if arg.layout.size.bytes() <= 8 && matches!(
-                arg.layout.ty.kind(), ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_)
-                    | ty::Ref(..) | ty::RawPtr(..) | ty::FnPtr(..)
-            ) => count += 1,
-            PassMode::Direct(_) if matches!(arg.layout.ty.kind(), ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64)) => floats += 1,
-            _ => return None,
+fn rustle_big_frame_args<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<(usize, u64)> {
+    // Use the already classified signature so pair splitting, hidden
+    // return buffers and padding before memory arguments stay in sync.
+    let sig = clif_sig_from_fn_abi(tcx, CallConv::SystemV, abi);
+    let (mut gp, mut fp, mut spill) = (0usize, 0usize, 0u64);
+    for p in sig.params {
+        let ty = p.value_type;
+        if let ArgumentPurpose::StructArgument(bytes) = p.purpose {
+            spill += u64::from(bytes);
+        } else if ty == types::I128 {
+            if gp > 4 { return None; }
+            gp += 2;
+        } else if ty.is_int() {
+            if gp < 6 { gp += 1; } else { spill += 8; }
+        } else if ty.bytes() <= 16 && (ty.is_float() || ty.is_vector()) {
+            if fp < 8 {
+                fp += 1;
+            } else {
+                let width = u64::from(ty.bytes().max(8));
+                spill = spill.next_multiple_of(width) + width;
+            }
+        } else {
+            return None;
         }
     }
-    let spill = (count.saturating_sub(6) + floats.saturating_sub(8)) as u64 * 8;
-    Some((count, spill))
+    (spill % 8 == 0 && spill < i32::MAX as u64 - (1 << 29)).then_some((gp, spill))
 }
 
 const RUSTLE_BYVAL_REGS: [&str; 6] = ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"];

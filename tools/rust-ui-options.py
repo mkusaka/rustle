@@ -5,6 +5,13 @@ import runpy
 
 
 CASES = """
+cfg/cfg-version/cfg-version-expand.rs
+extern/extern-prelude-no-speculative.rs
+attributes/crate-name-attr-validation.rs
+command/command-current-dir.rs
+process/process-envs.rs
+process/process-remove-from-env.rs
+process/process-panic-after-fork.rs
 command/command-argv0.rs
 command/command-exec.rs
 command/command-pre-exec.rs
@@ -114,6 +121,20 @@ threads-sendsync/tls-dtors-are-run-in-a-static-binary.rs
 uninhabited/uninhabited-type-layout-computation-88150.rs
 """.split()
 
+NATIVE = (
+    "link-native-libs/lib-defaults.rs",
+    "rfcs/rfc-1717-dllimport/1717-dllimport/library-override.rs",
+)
+CASES.extend(NATIVE)
+INCLUDES = {
+    "include-macros/normalization.rs": ["data.bin"],
+    "macros/macro-include-items.rs": [
+        "auxiliary/macro-include-items-expr.rs", "auxiliary/macro-include-items-item.rs",
+    ],
+    "macros/syntax-extension-source-utils.rs": ["syntax-extension-source-utils-files/includeme.fragment"],
+    "modules/special_module_name_ignore.rs": ["auxiliary/dummy_lib.rs"],
+}
+CASES.extend(INCLUDES)
 SIBLINGS = {
     "numbers-arithmetic/saturating-float-casts.rs": "saturating-float-casts-impl.rs",
     "parser/issues/issue-48508.rs": "issue-48508-aux.rs",
@@ -153,6 +174,10 @@ CASES.extend(f"{LIFETIME}:{edition}" for edition in EDITIONS)
 
 
 PATH_DEPENDENCIES = {
+    "compiletest-self-test/rustc-env.rs": ["env.rs"],
+    "compiletest-self-test/aux-has-props.rs": ["aux_with_props.rs"],
+    "proc-macro/env.rs": ["proc:env.rs"],
+    "proc-macro/meta-macro.rs": ["make-macro.rs", "proc:meta-macro.rs"],
     "async-await/async-drop/async-drop-run-without-feature/async-drop-run-without-feature.rs":
         ["async_drop_crate_dep=async-drop-crate-dep.rs"],
     "delegation/generics/generics-aux-pass.rs": ["generics=generics.rs"],
@@ -226,6 +251,8 @@ def files(case):
     name = case.partition(":")[0]
     if name in MINISIMD:
         return ["auxiliary/minisimd.rs"]
+    if name in INCLUDES:
+        return [f"ui/{Path(name).parent}/{child}" for child in INCLUDES[name]]
     if name in SIBLINGS:
         return [f"ui/{Path(name).parent}/{SIBLINGS[name]}"]
     members = [output_file(name, stream) for stream in CHECKED.get(name, ())]
@@ -246,12 +273,18 @@ def stage(root, name, sources):
         AUX["stage"](root, name, sources, HELPERS)
     elif AUX["HELPER"].search(source):
         raise RuntimeError("Unexpected auxiliary crate")
+    if name == "compiletest-self-test/rustc-env.rs":
+        (root / "build.rs").write_text('fn main() { println!("cargo:rustc-env=COMPILETEST_FOO=foo"); }')
+    if name == "cfg/cfg-version/cfg-version-expand.rs":
+        # Apply the version override only to rustc when compiling the driver.
+        # Cargo and Rustle must probe their real compiler before the build.
+        (root / "build.rs").write_text('fn main() { println!("cargo:rustc-env=RUSTC_OVERRIDE_VERSION_STRING=1.50.3"); }')
     if name in HELPER_MODULES:
         helper, = HELPERS[name]
         module = HELPER_MODULES[name]
         folder = root / "helpers" / Path(helper).stem.replace("-", "_")
         (folder / module).write_bytes(sources[f"ui/{Path(name).parent}/auxiliary/{module}"])
-    if name in SIBLINGS or name in MINISIMD:
+    if name in SIBLINGS or name in MINISIMD or name in INCLUDES:
         for path in files(name):
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             (root / path).write_bytes(sources[path])
@@ -280,6 +313,10 @@ def check(name, sources, runs, compiler):
 # Keep argument order, duplicates, and quoted cfg values. Reject unrelated
 # flag combinations instead of forwarding arbitrary compiletest directives.
 FLAGS = {
+    "--extern LooksLikeExternCrate=/path/to/nowhere",
+    "--check-cfg=cfg(this_is_aux)",
+    "-lrust_test_helpers",
+    "-lstatic=wronglibrary:rust_test_helpers",
     "--cfg foo --cfg qux=\"foo\"",
     "--cfg test",
     "--check-cfg=cfg(foo) --check-cfg=cfg(qux,values(\"foo\"))",
@@ -385,6 +422,10 @@ def options(source, revision):
                 if len(helpers) != 1 or Path(helpers[0][1].decode()).stem.replace("-", "_") != match[1]:
                     raise RuntimeError("Unmatched explicit auxiliary extern")
                 continue
+            if flags == "--crate-name crate_name_attr_used -F unused-attributes":
+                # The Cargo bin target supplies --crate-name exactly once.
+                args.extend(["-F", "unused-attributes"])
+                continue
             if flags not in FLAGS:
                 raise RuntimeError("Unsupported upstream compiler options")
             args.extend(flags.split())
@@ -393,6 +434,15 @@ def options(source, revision):
         elif line.startswith("reference: "):
             continue
         elif line not in {
+            "rustc-env:COMPILETEST_FOO=foo", "unset-rustc-env:PWD",
+            "rustc-env: THE_CONST=1", "rustc-env:RUSTC_OVERRIDE_VERSION_STRING=1.50.3",
+            "ignore-fuchsia Needs directory creation privilege",
+            "ignore-fuchsia no fork", "ignore-tvos fork is prohibited", "ignore-watchos fork is prohibited",
+            "ignore-tvos `Command::current_dir` requires fork, which is prohibited",
+            "ignore-watchos `Command::current_dir` requires fork, which is prohibited",
+            "no-prefer-dynamic We move the binary around, so do not depend dynamically on libstd",
+            "ignore-vxworks no 'env'", "ignore-fuchsia no 'env'", "ignore-ios no 'env'",
+            "ignore-tvos no 'env'", "ignore-watchos no 'env'", "ignore-visionos no 'env'",
             "exec-env:RUST_LOG=debug",
             "exec-env:TEST_EXEC_ENV=22",
             "ignore-android segfaults",
