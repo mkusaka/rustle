@@ -42,7 +42,27 @@ for dep in helper bonus; do
     printf '[package]\nname="ohm-%s"\nversion="0.1.0"\nedition="2024"\n' "$dep" >"project/$dep/Cargo.toml"
 done
 printf '[lib]\nproc-macro=true\n' >>project/bonus/Cargo.toml
-echo 'pub fn base() -> u32 { 39 }' >project/helper/src/lib.rs
+cat >project/helper/src/lib.rs <<'RS'
+pub fn base() -> u32 { 39 }
+
+#[cfg(not(panic = "unwind"))]
+compile_error!("expected an unwinding path dependency");
+
+pub struct Cleanup<'a>(pub &'a std::sync::atomic::AtomicUsize, pub usize);
+
+impl Drop for Cleanup<'_> {
+    fn drop(&mut self) {
+        let score = if std::thread::panicking() { self.1 } else { 1000 };
+        self.0.fetch_add(score, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[inline(never)]
+pub fn invoke(log: &std::sync::atomic::AtomicUsize, callback: extern "C-unwind" fn()) {
+    let _cleanup = Cleanup(log, 1);
+    callback();
+}
+RS
 cat >project/bonus/src/lib.rs <<'RS'
 extern crate proc_macro;
 use proc_macro::TokenStream;
@@ -84,6 +104,33 @@ fn installed_cli() {
     assert!(out.status.success());
     assert_eq!(out.stdout, b"42\n");
 }
+
+#[test]
+fn cross_crate_unwind() {
+    use std::panic::{catch_unwind, panic_any, resume_unwind};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    extern "C-unwind" fn raise() { panic_any(42_u32); }
+
+    assert!(cfg!(panic = "unwind"));
+    let log = AtomicUsize::new(0);
+    let payload = catch_unwind(|| {
+        let _outer = ohm_helper::Cleanup(&log, 10);
+        let inner = catch_unwind(|| ohm_helper::invoke(&log, raise)).unwrap_err();
+        assert_eq!(log.load(SeqCst), 1);
+        assert_eq!(inner.downcast_ref::<u32>(), Some(&42));
+        resume_unwind(inner);
+    }).unwrap_err();
+    assert_eq!(payload.downcast_ref::<u32>(), Some(&42));
+    assert_eq!(log.load(SeqCst), 11);
+    assert!(!std::thread::panicking());
+
+    let payload = std::thread::scope(|scope| {
+        scope.spawn(|| ohm_helper::invoke(&log, raise)).join().unwrap_err()
+    });
+    assert_eq!(payload.downcast_ref::<u32>(), Some(&42));
+    assert_eq!(log.load(SeqCst), 12);
+}
 RS
 
 # Keep child diagnostics and glibc loader paths private.
@@ -124,7 +171,7 @@ run_suite() (
     done
     cd "$out"
     grep -Fxq 42 run.out || fail 'Unexpected Ohm Cargo program output'
-    for name in unit_answer installed_cli; do
+    for name in unit_answer installed_cli cross_crate_unwind; do
         grep -Fxq "test $name ... ok" test.out || fail 'Missing Ohm Cargo test result'
     done
     python3 - "$tools" "$plugin" "${clif[0]}" "$route" "$driver/bin/cargo-rustle" <<'PY'

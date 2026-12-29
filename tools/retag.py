@@ -96,9 +96,33 @@ replace("abi/mod.rs", anchor, """    if let Some(dest) = target {
             crate::retag::place(fx, ret_place, false);
         }
         let ret_block = fx.get_block(dest);""")
+# Intrinsics emit their own terminator. Interpose on this call's normal
+# edge only, so other predecessors of the target bypass the hook.
 anchor = "            InstanceKind::LlvmIntrinsic(_) => {"
 replace("abi/mod.rs", anchor, anchor + """
-                crate::retag::check_intrinsic(fx, ret_place.layout());""")
+                let edge = target.and_then(|dest| crate::retag::result_edge(fx, dest, ret_place));""")
+anchor = """                    source_info.span,
+                );
+                return;
+            }
+            // We don't need AsyncDropGlueCtorShim"""
+replace("abi/mod.rs", anchor, """                    source_info.span,
+                );
+                if let Some(edge) = edge {
+                    edge.finish(fx, ret_place);
+                }
+                return;
+            }
+            // We don't need AsyncDropGlueCtorShim""")
+
+# CLIF has no invariant.group metadata. Preserve the pointer bits.
+anchor = '        "llvm.prefetch.p0" => {'
+replace("intrinsics/llvm.rs", anchor, """        "llvm.launder.invariant.group.p0" | "llvm.strip.invariant.group.p0" => {
+            intrinsic_args!(fx, args => (pointer); intrinsic);
+            let addr = pointer.load_scalar(fx);
+            ret.write_cvalue(fx, CValue::by_val(addr, ret.layout()));
+        }
+""" + anchor)
 # Borrowing a pointee leaves the pointer itself in a register. Forcing it
 # into a slot would replace the register hook with a memory hook.
 anchor = "                flag_map[place.local] = SsaKind::NotSsa;"

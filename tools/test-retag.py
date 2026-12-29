@@ -24,6 +24,7 @@ def expected(level, precise):
         "8:9", "8:8",
         "16:1:im8-4:pin8-4" if precise else "16:1:pin0-16",
         "0:9", "8:15", "8:14", "8:11", "8:9", "8:8",
+        "8:9", "8:8", "8:8",  # argument, launder, strip
     ]
 
 

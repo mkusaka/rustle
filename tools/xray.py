@@ -78,21 +78,33 @@ def entry_names(binary):
 
 
 def entry_events(stream, names):
-    # There is no clock or process ID in an entry record. Use one synthetic
-    # process and file order as the viewer coordinate, never elapsed time.
-    record = struct.Struct("<QQ")
+    # The version header cannot be confused with a valid Linux TID.
+    prefix = stream.read(8)
+    timed = prefix == b"RXTIME01"
+    record = struct.Struct("<4Q" if timed else "<2Q")
+    data = stream.read(record.size) if timed else prefix + stream.read(8)
     index = 0
-    while data := stream.read(record.size):
+    while data:
         if len(data) != record.size:
             raise ValueError("Truncated XRay entry record")
-        tid, pc = record.unpack(data)
+        tid, pc, *metadata = record.unpack(data)
         if not tid or tid > 0x7fffffff:
             raise ValueError("Invalid XRay thread ID")
         if pc not in names:
             raise ValueError(f"Unknown XRay entry {pc:#x}. Use the matching unstripped executable.")
-        yield dict(name=names[pc], cat="entry (sequence only)", ph="i", s="t",
-                   pid=0, tid=tid, ts=index, args={"sequence": index, "elf_pc": hex(pc)})
+        args = {"sequence": index, "elf_pc": hex(pc)}
+        if timed:
+            pid, ns = metadata
+            if not 0 < pid <= 0x7fffffff:
+                raise ValueError("Invalid XRay process ID")
+            args["monotonic_ns"] = ns
+            category, ts = "entry", ns / 1000
+        else:
+            category, pid, ts = "entry (sequence only)", 0, index
+        yield dict(name=names[pc], cat=category, ph="i", s="t",
+                   pid=pid, tid=tid, ts=ts, args=args)
         index += 1
+        data = stream.read(record.size)
     if not index:
         raise ValueError("No XRay entry events")
 
@@ -114,7 +126,7 @@ def write_trace(decode, raw, root, destination):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-o", type=Path, required=True, help="new JSON trace file")
-    parser.add_argument("--entries", type=Path, help="read RUSTLE_XRAY_FILE in sequence order")
+    parser.add_argument("--entries", type=Path, help="read compact or timed RUSTLE_XRAY_FILE entries")
     parser.add_argument("--elf", type=Path, help="matching unstripped executable for --entries")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="-- cargo +rustle test")
     args = parser.parse_args()

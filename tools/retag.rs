@@ -18,14 +18,29 @@ pub(crate) fn arguments(fx: &mut FunctionCx<'_, '_, '_>, fixed: usize) {
     }
 }
 
-pub(crate) fn check_intrinsic<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, layout: TyAndLayout<'tcx>) {
-    if fx.tcx.sess.opts.unstable_opts.codegen_emit_retag.is_some()
-        && RetagPlan::build(fx, layout, false).is_some()
-    {
-        fx.tcx.dcx().span_fatal(
-            fx.mir.span,
-            "retagging raw LLVM intrinsic results is unsupported",
-        );
+pub(crate) struct ResultEdge {
+    dest: BasicBlock,
+    original: Block,
+    plan: RetagPlan<Value>,
+}
+
+pub(crate) fn result_edge<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    dest: BasicBlock,
+    place: CPlace<'tcx>,
+) -> Option<ResultEdge> {
+    fx.tcx.sess.opts.unstable_opts.codegen_emit_retag.as_ref()?;
+    let plan = RetagPlan::build(fx, place.layout(), false)?;
+    let original = std::mem::replace(&mut fx.block_map[dest], fx.bcx.create_block());
+    Some(ResultEdge { dest, original, plan })
+}
+
+impl ResultEdge {
+    pub(crate) fn finish<'tcx>(self, fx: &mut FunctionCx<'_, '_, 'tcx>, place: CPlace<'tcx>) {
+        let edge = std::mem::replace(&mut fx.block_map[self.dest], self.original);
+        fx.bcx.switch_to_block(edge);
+        apply(fx, place, &self.plan);
+        fx.bcx.ins().jump(self.original, &[]);
     }
 }
 

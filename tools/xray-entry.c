@@ -1,5 +1,5 @@
 /* Link only into the main GNU/Linux executable. Activate once, before
- * constructors run. The output is a sequence of { Linux TID, ELF PC } pairs. */
+ * constructors run. Timed mode adds a header, PID and monotonic clock. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -22,6 +22,7 @@ struct entry {
 #define MAP __attribute__((weak, visibility("hidden")))
 extern const struct entry __start_xray_instr_map[] MAP, __stop_xray_instr_map[] MAP;
 static int trace_fd __attribute__((used));
+static int timed __attribute__((used));
 static uintptr_t bias __attribute__((used));
 
 static void __attribute__((noreturn)) unavailable(void) {
@@ -40,15 +41,23 @@ __asm__(
     ".type rustle_entry_event,@function\n"
     "rustle_entry_event:\n"
     "pushfq; push %rax; push %rcx; push %r11; push %rdi; push %rsi; push %rdx\n"
-    "sub $16,%rsp\n"
-    "mov 72(%rsp),%rdx; sub $11,%rdx; sub bias(%rip),%rdx; mov %rdx,8(%rsp)\n"
+    "sub $32,%rsp\n"
+    "mov 88(%rsp),%rdx; sub $11,%rdx; sub bias(%rip),%rdx; mov %rdx,8(%rsp)\n"
     "mov $186,%eax; syscall; mov %rax,(%rsp)\n" /* gettid */
     "test %rax,%rax; jle 2f\n"
-    "mov trace_fd(%rip),%edi; mov %rsp,%rsi; mov $16,%edx\n"
+    "mov $16,%edx; cmpl $0,timed(%rip); je 3f\n"
+    /* Reuse the second half of the record for the kernel timespec.
+     * Query the PID on each event to distinguish children after fork. */
+    "mov $228,%eax; mov $1,%edi; lea 16(%rsp),%rsi; syscall\n" /* clock_gettime */
+    "test %rax,%rax; jne 2f\n"
+    "imul $1000000000,16(%rsp),%rax; add %rax,24(%rsp)\n"
+    "mov $39,%eax; syscall; test %rax,%rax; jle 2f; mov %rax,16(%rsp)\n"
+    "mov $32,%edx\n"
+    "3: mov trace_fd(%rip),%edi; mov %rsp,%rsi\n"
     "1: mov $1,%eax; syscall\n" /* single O_APPEND write per event */
     "cmp $-4,%rax; je 1b\n" /* EINTR */
-    "cmp $16,%rax; jne 2f\n"
-    "add $16,%rsp\n"
+    "cmp %rdx,%rax; jne 2f\n"
+    "add $32,%rsp\n"
     "pop %rdx; pop %rsi; pop %rdi; pop %r11; pop %rcx; pop %rax; popfq; ret\n"
     "2: mov $231,%eax; mov $125,%edi; syscall; ud2\n"
     ".size rustle_entry_event,.-rustle_entry_event\n"
@@ -122,10 +131,19 @@ static void startup(int argc, char **argv, char **envp) {
     (void)argc;
     (void)argv;
     static const char key[] = "RUSTLE_XRAY_FILE=";
-    while (*envp && strncmp(*envp, key, sizeof(key) - 1))
-        ++envp;
-    if (!*envp || !(*envp)[sizeof(key) - 1])
+    static const char option[] = "RUSTLE_XRAY_TIMED=";
+    const char *path = NULL, *mode = "0";
+    for (; *envp; ++envp) {
+        if (!strncmp(*envp, key, sizeof(key) - 1))
+            path = *envp + sizeof(key) - 1;
+        if (!strncmp(*envp, option, sizeof(option) - 1))
+            mode = *envp + sizeof(option) - 1;
+    }
+    if (!path || !*path)
         return;
+    if (strcmp(mode, "0") && strcmp(mode, "1"))
+        unavailable();
+    timed = *mode == '1';
     sigset_t all, saved;
     sigfillset(&all);
     if (getauxval(AT_SECURE) || getpagesize() != 4096 || sigprocmask(SIG_BLOCK, &all, &saved))
@@ -139,9 +157,10 @@ static void startup(int argc, char **argv, char **envp) {
         count += d->d_name[0] != '.';
     if (errno || closedir(tasks) || count != 1 || dl_iterate_phdr(activate, NULL) != 1)
         unavailable();
-    trace_fd = open(*envp + sizeof(key) - 1,
+    trace_fd = open(path,
                     O_CREAT | O_EXCL | O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (trace_fd < 0 || sigprocmask(SIG_SETMASK, &saved, NULL))
+    if (trace_fd < 0 || (timed && write(trace_fd, "RXTIME01", 8) != 8) ||
+        sigprocmask(SIG_SETMASK, &saved, NULL))
         unavailable();
 }
 

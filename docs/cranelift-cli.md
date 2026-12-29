@@ -473,7 +473,7 @@ RUSTLE_XRAY_FILE=entries.bin target/debug/myapp
 python3 tools/xray.py --entries entries.bin --elf target/debug/myapp -o entries.json
 ```
 
-Use a fresh file for each run. Each little-endian `<QQ` record contains
+Use a fresh file for each run. By default each little-endian `<QQ` record contains
 the Linux thread ID and the function's ELF virtual address, matching
 `gcc-nm -n` even for PIE. This compact Rustle stream has no timestamps
 or exit events. The reader checks the entry map and resolves names with
@@ -481,10 +481,19 @@ GNU objdump and gcc-nm using the original unstripped executable. Keep it
 with the trace. The stream has no build ID, so a different executable with
 overlapping entry addresses can give incorrect names.
 
-In the Chrome Trace Event JSON, `ts` counts records starting at zero in
+For compact streams the Chrome Trace Event JSON field `ts` counts records starting at zero in
 file order across all threads. The viewer's time axis represents sequence
 only. Each event includes the thread ID, sequence number and ELF address.
-For timed traces use the native trace runner above.
+
+To collect timestamps and process IDs, run the same binary with
+`RUSTLE_XRAY_TIMED=1 RUSTLE_XRAY_FILE=timed.bin target/debug/myapp`.
+The reader detects the eight-byte ASCII header `RXTIME01`. Each subsequent
+little-endian `<4Q` record holds the thread ID, ELF address, process ID and
+`CLOCK_MONOTONIC` timestamp in nanoseconds. The viewer uses microseconds
+for `ts` and retains nanoseconds in `args.monotonic_ns`. Concurrent writes
+can arrive out of timestamp order. The sequence field still reflects file
+order. Timed mode adds two system calls per entry. For return, tail and
+unwind events use the native trace runner above.
 
 Tracing starts in glibc preinit for the main executable only. It needs
 a single thread at startup, readable `/proc/self/task`, 4 KiB pages and

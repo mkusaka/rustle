@@ -1,5 +1,6 @@
 #![cfg_attr(not(observer), no_std)]
-#![feature(unsafe_pinned)]
+#![feature(unsafe_pinned, link_llvm_intrinsics)]
+#![allow(internal_features)]
 
 extern crate alloc;
 use core::cell::UnsafeCell;
@@ -21,6 +22,19 @@ pub struct Pinned {
 #[cfg(not(observer))]
 mod instrumented {
     use super::*;
+
+    unsafe extern "C" {
+        #[link_name = "llvm.launder.invariant.group.p0"]
+        fn launder(x: &u64) -> &u64;
+        #[link_name = "llvm.strip.invariant.group.p0"]
+        fn strip(x: &u64) -> &u64;
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "Rust" fn through_intrinsics(x: &u64) -> &u64 {
+        unsafe { strip(launder(x)) }
+    }
+
     #[unsafe(no_mangle)]
     pub extern "Rust" fn overwrite(x: &mut u64, y: u64) -> &mut u64 {
         *x = y;
@@ -83,6 +97,7 @@ mod runtime {
     static MEM: AtomicBool = AtomicBool::new(false);
 
     unsafe extern "Rust" {
+        fn through_intrinsics(x: &u64) -> &u64;
         fn overwrite(x: &mut u64, y: u64) -> &mut u64;
         fn inspect(x: &Partial) -> u64;
         fn reref(x: &mut u64) -> &u64;
@@ -164,6 +179,7 @@ mod runtime {
             static STABLE: u64 = 42;
             borrowed_slot(&mut slot, &STABLE);
             assert_eq!(*slot, 42);
+            assert!(core::ptr::eq(through_intrinsics(&STABLE), &STABLE));
         }
         assert!(REG.load(Ordering::Relaxed) && MEM.load(Ordering::Relaxed));
     }

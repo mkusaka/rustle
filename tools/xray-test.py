@@ -7,6 +7,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 tools = Path(__file__).resolve().parent
 compiler, backend = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
@@ -127,6 +128,7 @@ with tempfile.TemporaryDirectory() as tmp:
     env = dict(os.environ, RUSTC_BOOTSTRAP="1", LC_ALL="C")
 
     env.pop("RUSTLE_XRAY_FILE", None)
+    env.pop("RUSTLE_XRAY_TIMED", None)
 
     def output(*args):
         return subprocess.check_output(args, cwd=root, env=env, text=True, timeout=120)
@@ -185,8 +187,8 @@ int main(void) {
             "-Wl,--gc-sections,-z,text,-z,start-stop-gc"]
     live = dict(env, RUSTLE_XRAY_FILE="entries.bin")
 
-    def unavailable():
-        failure = subprocess.run(["./probe"], cwd=root, env=live, capture_output=True, timeout=30)
+    def unavailable(settings=live):
+        failure = subprocess.run(["./probe"], cwd=root, env=settings, capture_output=True, timeout=30)
         if failure.returncode != 125 or b"Rustle XRay entry tracing unavailable" not in failure.stderr:
             raise SystemExit("XRay runtime did not report unavailable tracing")
 
@@ -303,11 +305,42 @@ int main(void) { return broken[0]; }
                         or event["args"] != {"sequence": index, "elf_pc": hex(pc)}):
                     raise SystemExit("Wrong XRay function, thread or sequence number")
             result.unlink()
+            trace.unlink()
+
+            unavailable(dict(live, RUSTLE_XRAY_TIMED="invalid"))
+            before = time.monotonic_ns()
+            with subprocess.Popen(["./probe"], cwd=root, env=dict(live, RUSTLE_XRAY_TIMED="1"),
+                                  stdout=subprocess.PIPE, text=True) as process:
+                timed_stdout, _ = process.communicate(timeout=30)
+            after = time.monotonic_ns()
+            if process.returncode or timed_stdout != expected_stdout:
+                raise SystemExit("Timed XRay changed the program output")
+            timed = trace.read_bytes()
+            if not timed.startswith(b"RXTIME01"):
+                raise SystemExit("Missing timed XRay header")
+            output(*convert, "probe")
+            decoded = json.loads(result.read_text())["traceEvents"]
+            result.unlink()
+            threads, last = {}, {}
+            records = struct.iter_unpack("<4Q", timed[8:])
+            for index, (event, (tid, pc, pid, ns)) in enumerate(zip(decoded, records, strict=True)):
+                if (not last.get(tid, before) <= ns <= after or pid != process.pid
+                        or event["pid"] != pid or event["tid"] != tid or event["ts"] != ns / 1000
+                        or event["args"] != {"sequence": index, "elf_pc": hex(pc), "monotonic_ns": ns}
+                        or event["name"] != functions[pc] or event["cat"] != "entry"):
+                    raise SystemExit("Incorrect timed XRay event")
+                threads.setdefault(tid, []).append(pc)
+                last[tid] = ns
+            if threads.pop(process.pid, None) != main or list(threads.values()) != [worker, worker]:
+                raise SystemExit("Timed XRay lost or reordered thread events")
             if level == 0 and obj == "sled.o":
                 output("strip", "-o", "stripped", "probe")
                 for binary, data, message in (
                     ("stripped", raw, b"unstripped"),
                     ("probe", raw[:-1], b"Truncated"),
+                    ("probe", timed[:-1], b"Truncated"),
+                    ("probe", timed[:8], b"No XRay entry events"),
+                    ("probe", timed[:24] + bytes(8) + timed[32:], b"process ID"),
                     ("probe", struct.pack("<QQ", 0, addresses["active"]), b"thread ID"),
                     ("probe", struct.pack("<QQ", 1, addresses["inactive"]), b"Unknown XRay entry"),
                     ("probe", b"", b"No XRay entry events"),
