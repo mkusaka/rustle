@@ -35,7 +35,7 @@ else
 fi
 [[ $RUSTLE_REBUILD_CARGO == 1 && $RUSTLE_REBUILD_HOST_STD == 1 ]]
 [[ ! -v RUSTLE_STAGE0_CODEGEN && ! -v RUSTC && ! -v CARGO_BUILD_TARGET && ! -v RUSTC_WRAPPER ]]
-if [[ $MODE == success || $MODE == llvm || $MODE == race ]]; then
+if [[ $MODE == success || $MODE == llvm || $MODE == race || $MODE == host-only || $MODE == split ]]; then
     # Miniature ELF fixtures exercise the real glibc loader and audit.
     mkdir -p fixtures
     for lib in librustc_driver librustc_codegen_cranelift libLLVM; do
@@ -70,6 +70,17 @@ cat >build-portable.sh <<'PRODUCT'
 set -euo pipefail
 [[ ! -v RUSTLE_BOOTSTRAP_SYSROOT && ! -v RUSTLE_BOOTSTRAP_CLIF ]]
 [[ $HOST_CC == gcc && $(command -v cargo) == "$1/bin/cargo" && $(cargo) == rebuilt ]]
+case $MODE in
+    success|llvm|race)
+        fixtures/cargo
+        fixtures/rustc
+        ;;
+    split)
+        # Cargo loads both libraries while this rustc loads neither.
+        fixtures/cargo
+        "$EXPECTED_SEED/bin/rustc"
+        ;;
+esac
 echo portable >>calls
 mkdir "$2"
 case $MODE in
@@ -129,8 +140,13 @@ run hidden-llvm 1 'seed host' 'output pair'
 grep -Fq 'attempted to use an LLVM tool' log
 [[ ! -e 'output pair' && ! -e unexpected-compiler ]]
 run incomplete 1 'seed host' 'output pair'
-grep -Fq 'missing staged program observations' log
+grep -Fq 'missing host loader observation' log
 test ! -e 'output pair'
+for mode in host-only split; do
+    run "$mode" 1 'seed host' 'output pair'
+    grep -Fq 'missing product loader observation' log
+    test ! -e 'output pair'
+done
 run llvm 1 'seed host' 'output pair'
 grep -Fq 'compiler subprocess used LLVM, Clang or LLD (libLLVM)' log
 test ! -e 'output pair'

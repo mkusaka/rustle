@@ -53,8 +53,10 @@ fi
 # Check even when loader tracing is disabled, before executing any seed tool.
 python3 "$tools/audit-native.py" --host "$seed"
 host="$work/pair/host"
+if [[ $audit == 1 ]]; then export LD_DEBUG_OUTPUT="$work/trace/loader.host"; fi
 RUSTLE_HOST_SEED="$seed" RUSTLE_REBUILD_HOST_STD=1 RUSTLE_REBUILD_CARGO=1 \
     "$tools/bootstrap-host.sh" "$host"
+if [[ $audit == 1 ]]; then export LD_DEBUG_OUTPUT="$work/trace/loader.product"; fi
 PATH="$host/bin:$PATH" rustle_with_gnu_tools x86_64-unknown-linux-gnu \
     "$tools/build-portable.sh" "$host" "$work/pair/portable"
 if [[ -e $work/guard/llvm-called ]]; then
@@ -73,7 +75,16 @@ import runpy
 import sys
 
 try:
-    runpy.run_path(sys.argv[1])["audit_loader"](Path(sys.argv[2]), True, rebuilding=True)
+    # A compiler loading both libraries during a version probe cannot
+    # stand in for a separate process in the other build.
+    compiler = ("librustc_driver", "librustc_codegen_cranelift")
+    phases = {
+        "host": {"cargo": (), "rustc": compiler, "rustdoc": ("librustc_driver",)},
+        "product": {"cargo": (), "rustc": compiler},
+    }
+    runpy.run_path(sys.argv[1])["audit_loader"](
+        Path(sys.argv[2]), True, rebuilding=True, stages=phases,
+    )
 except RuntimeError as error:
     raise SystemExit(str(error)) from None
 except OSError:
