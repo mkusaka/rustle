@@ -184,13 +184,14 @@ jobs:
           python3 tools/test-lsan.py target/host/bin/rustc target/host/lib/rustlib/x86_64-unknown-linux-gnu/codegen-backends/librustc_codegen_cranelift-*.so
           python3 tools/test-asan.py target/host/bin/rustc target/host/lib/rustlib/x86_64-unknown-linux-gnu/codegen-backends/librustc_codegen_cranelift-*.so
       - name: Compare upstream Rust language fixtures with LLVM
+        id: upstream_language
         if: env.RUSTLE_HOST_ARCHIVE != ''
         run: python3 tools/test-rust-run-pass.py "$RUSTLE_HOST_ARCHIVE" --auxiliary
       - name: Compare upstream Rust path dependencies and procedural macros with LLVM
-        if: startsWith(github.ref, 'refs/heads/ci/language-all-')
+        if: "!cancelled() && steps.upstream_language.outcome != 'skipped' && (startsWith(github.ref, 'refs/heads/ci/language-all-'))"
         run: python3 tools/test-rust-run-pass.py "$RUSTLE_HOST_ARCHIVE" --rust-auxiliary
       - name: Compare revision matrices, linked binaries and upstream output fixtures
-        if: startsWith(github.ref, 'refs/heads/ci/language-all-') || startsWith(github.ref, 'refs/heads/ci/language-results-')
+        if: "!cancelled() && steps.upstream_language.outcome != 'skipped' && (startsWith(github.ref, 'refs/heads/ci/language-all-') || startsWith(github.ref, 'refs/heads/ci/language-results-'))"
         run: |
           status=0
           for suite in panics libtest check-run-results revisions build-pass elf; do
@@ -198,10 +199,10 @@ jobs:
           done
           exit "$status"
       - name: Check x86-64 ELF emission for upstream compiler fixtures
-        if: success() && (startsWith(github.ref, 'refs/heads/ci/language-all-') || startsWith(github.ref, 'refs/heads/ci/language-objects-'))
+        if: "!cancelled() && steps.upstream_language.outcome != 'skipped' && ((startsWith(github.ref, 'refs/heads/ci/language-all-') || startsWith(github.ref, 'refs/heads/ci/language-objects-')))"
         run: python3 tools/test-rust-objects.py "$RUSTLE_HOST_ARCHIVE" target/host/bin/rustc target/host/lib/rustlib/x86_64-unknown-linux-gnu/codegen-backends/librustc_codegen_cranelift-*.so
       - name: Compare additional standalone run-pass fixtures with LLVM
-        if: startsWith(github.ref, 'refs/heads/ci/language-all-')
+        if: "!cancelled() && steps.upstream_language.outcome != 'skipped' && (startsWith(github.ref, 'refs/heads/ci/language-all-'))"
         run: python3 tools/test-rust-run-pass.py "$RUSTLE_HOST_ARCHIVE" --additional
       - name: Compare portable SIMD behavior with LLVM
         if: startsWith(github.ref, 'refs/heads/ci/simd-')

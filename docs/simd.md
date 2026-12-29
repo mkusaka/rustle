@@ -25,6 +25,7 @@ machine. The inventory also checks all 75 fixed-size `simd_*` declarations in
 names all 75. This count excludes Arm SVE scalable vectors and the generic
 `llvm.prefetch.p0` performance hint. Rustle also accepts the original
 four-argument `llvm.prefetch` spelling used by the prefetch crate.
+Declare either spelling with `extern "llvm-intrinsic"` on the pinned nightly.
 On x86-64, constant data-cache hints
 use PREFETCHNTA, PREFETCHT2, PREFETCHT1 or PREFETCHT0 according to locality.
 Write intent uses the same instructions on the baseline CPU. A crate-wide

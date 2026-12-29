@@ -5,8 +5,9 @@
 use std::arch::x86_64::*;
 use std::intrinsics::{prefetch_read_data, prefetch_write_data};
 
-// prefetch 0.2.0 declares the original four-argument name via the C ABI.
-unsafe extern "C" {
+// Keep the original four-argument prefetch spelling and pointer type.
+// The 1.102 nightly requires the LLVM intrinsic ABI for llvm.* names.
+unsafe extern "llvm-intrinsic" {
     #[link_name = "llvm.prefetch"]
     fn legacy(ptr: *mut i8, write: i32, locality: i32, cache: i32);
 }
