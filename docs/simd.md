@@ -41,10 +41,10 @@ releases it afterward. Do not rely on named tile state surviving these calls.
 Calls with unsupported intrinsic names produce a compiler diagnostic.
 The inventory excludes direct uses of the unstable `extern "llvm-intrinsic"`
 interface outside stdarch. The staged compiler also accepts
-`llvm.x86.sse.movmsk.ps`, `llvm.x86.sse3.hadd.ps` and
-`llvm.x86.sse2.pslli.d` with matching operand and result types. The
-last form accepts a runtime 32-bit shift count. Counts of 32 or greater
-clear every lane, including counts that would wrap to zero in a byte.
+`llvm.x86.sse.movmsk.ps`, `llvm.x86.sse3.hadd.ps` and the SSE2 shifts
+`llvm.x86.sse2.pslli.d`, `llvm.x86.sse2.psrli.d` and `llvm.x86.sse2.psrai.d` with matching operand and result types. The
+shifts accept a runtime 32-bit count. Counts of 32 or greater clear every
+lane for logical shifts and replicate the sign bit for arithmetic shifts.
 The direct horizontal add requires SSE3 in the caller. Enable it locally
 with `#[target_feature(enable = "sse3")]` behind a runtime feature check,
 or use `-Ctarget-feature=+sse3` for a deployment that guarantees SSE3.
@@ -79,7 +79,7 @@ It builds and runs standalone programs for the following cases.
   maximum operations, and checks AVX-512F exception suppression for masked
   single-to-half conversion with rounding controls 8 through 12. The test
   restores the original MXCSR and skips paths unavailable on the host CPU.
-- [Direct x86 calls](../tools/test-x86-direct.rs) compare the three extra
+- [Direct x86 calls](../tools/test-x86-direct.rs) compare the original three
   declarations with `_mm_movemask_ps`, `_mm_hadd_ps` and `_mm_slli_epi32`.
   The horizontal addition case requires SSE3. The runner also checks that
   malformed declarations fail compilation without producing an object.

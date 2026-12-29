@@ -225,6 +225,8 @@ def simd(root):
     operations = {
         "sse.movmsk.ps": "movmskps eax, xmm0",
         "sse3.hadd.ps": "haddps xmm0, xmm1",
+        "sse2.psrli.d": "movd xmm1, edx; psrld xmm0, xmm1",
+        "sse2.psrai.d": "movd xmm1, edx; psrad xmm0, xmm1",
         "sse2.pslli.d": "movd xmm1, edx; pslld xmm0, xmm1",
         "sse41.insertps": "insertps xmm0, xmm1",
         "sse41.dppd": "dppd xmm0, xmm1",
@@ -476,7 +478,7 @@ def simd(root):
                 args.len() == 1 && floats(arg(0)) && int32(result),
             "llvm.x86.sse3.hadd.ps" =>
                 args.len() == 2 && floats(arg(0)) && floats(arg(1)) && floats(result),
-            "llvm.x86.sse2.pslli.d" =>
+            "llvm.x86.sse2.pslli.d" | "llvm.x86.sse2.psrli.d" | "llvm.x86.sse2.psrai.d" =>
                 args.len() == 2 && ints(arg(0)) && int32(arg(1)) && ints(result),
             _ => true,
         };
@@ -532,9 +534,9 @@ def simd(root):
         for (i, arg) in args.iter().enumerate() {
             let (reg, addr) = [(Reg::ax, "rax"), (Reg::dx, "rdx"), (Reg::si, "rsi")][i];
             let value = codegen_operand(fx, &arg.node);
-            if i == 1 && intrinsic == "llvm.x86.sse2.pslli.d" {
+            if i == 1 && matches!(intrinsic, "llvm.x86.sse2.pslli.d" | "llvm.x86.sse2.psrli.d" | "llvm.x86.sse2.psrai.d") {
                 // The count can be dynamic. Preserve all 32 bits so that
-                // counts like 256 still zero every lane.
+                // counts like 256 still zero or sign-fill every lane.
                 operands.push(input(reg, value.load_scalar(fx)));
                 continue;
             }
@@ -1319,6 +1321,8 @@ fn main() {{ unsafe {{ missing() }} }}
             ("sse.movmsk.ps", "(x: F) -> u8", "f"),
             ("sse3.hadd.ps", "(x: F) -> F", "f"),
             ("sse3.hadd.ps", "(x: F, y: W) -> F", "f, w"),
+            ("sse2.psrli.d", "(x: W, n: i8) -> W", "w, 3"),
+            ("sse2.psrai.d", "(x: W, n: i32) -> F", "w, 3"),
             ("sse2.pslli.d", "(x: W, n: i8) -> W", "w, 3"),
             ("sse2.pslli.d", "(x: W, n: i32) -> F", "w, 3"),
         ):

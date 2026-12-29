@@ -55,7 +55,7 @@ export CFG_VER_HASH=8eb778d04094d3af4b26580cab327e0413eb1e02 CFG_VER_DATE=2026-1
 export CFG_COMPILER_HOST_TRIPLE=$host CFG_DEFAULT_CODEGEN_BACKEND=cranelift RUSTC_INSTALL_BINDIR=bin
 if [[ -n ${RUSTLE_HOST_SEED:-} ]]; then
     rustle_use_host_seed "$sysroot" "$CFG_VER_HASH"
-    cargo=("$sysroot/bin/cargo")
+    cargo=(rustle_with_gnu_tools "$host" env RUSTC_WORKSPACE_WRAPPER="$work/link-driver" "$sysroot/bin/cargo")
 else
     rustc "+$stage0" -vV | grep -Fx "commit-hash: $CFG_VER_HASH" >/dev/null
     cargo=(cargo "+$stage0")
@@ -152,7 +152,7 @@ host_std="$sysroot/lib/rustlib/$host/lib"
 compiler_flags=(-Awarnings -Zunstable-options)
 if [[ ${RUSTLE_REBUILD_HOST_STD:-0} == 1 ]]; then
     RUSTLE_STD_RUSTC="$RUSTC" RUSTLE_CLIF_BACKEND="$RUSTLE_BUILD_CLIF" \
-        "$tools/build-sysroot.sh" --host-std "$work/host-std"
+        rustle_with_gnu_tools "$host" "$tools/build-sysroot.sh" --host-std "$work/host-std"
     host_std="$work/host-std/lib/rustlib/$host/lib"
     compiler_flags+=("--sysroot=$work/host-std")
     export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$host_std"
@@ -202,7 +202,7 @@ export DOC_RUST_LANG_ORG_CHANNEL=nightly
 if [[ -n ${RUSTLE_HOST_SEED:-} ]]; then
     # Build rustdoc using the new compiler and its own backend and metadata.
     rustle_use_host_seed "$root" "$CFG_VER_HASH"
-    cargo=("$root/bin/cargo")
+    cargo=(rustle_with_gnu_tools "$host" "$root/bin/cargo")
 fi
 CARGO_ENCODED_RUSTFLAGS="-Awarnings"$'\x1f'"--sysroot=$root" \
     "${cargo[@]}" build --manifest-path docs/Cargo.toml --locked -j "$jobs" -p rustdoc-tool
