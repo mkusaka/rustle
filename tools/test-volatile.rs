@@ -1,5 +1,5 @@
 //! Retain unused, repeated, unaligned and overlapping volatile accesses.
-#![feature(core_intrinsics)]
+#![feature(core_intrinsics, link_llvm_intrinsics)]
 #![allow(internal_features)]
 use std::intrinsics::{
     unaligned_volatile_load, unaligned_volatile_store, volatile_copy_memory,
@@ -76,7 +76,131 @@ fn check_aggregate() {
     }
 }
 
+unsafe extern "llvm-intrinsic" {
+    #[link_name = "llvm.memcpy.inline.p0.p0.i32"]
+    fn inline_copy32(dst: *mut u8, src: *const u8, len: u32, volatile: bool);
+    #[link_name = "llvm.memcpy.inline.p0.p0.i64"]
+    fn inline_copy64(dst: *mut u8, src: *const u8, len: usize, volatile: bool);
+    #[link_name = "llvm.memset.inline.p0.i32"]
+    fn inline_set32(dst: *mut u8, value: u8, len: u32, volatile: bool);
+    #[link_name = "llvm.memset.inline.p0.i64"]
+    fn inline_set64(dst: *mut u8, value: u8, len: usize, volatile: bool);
+    #[link_name = "llvm.memcpy.p0.p0.i32"]
+    fn copy32(dst: *mut u8, src: *const u8, len: u32, volatile: bool);
+    #[link_name = "llvm.memcpy.p0.p0.i64"]
+    fn copy64(dst: *mut u8, src: *const u8, len: usize, volatile: bool);
+    #[link_name = "llvm.memmove.p0.p0.i32"]
+    fn move32(dst: *mut u8, src: *const u8, len: u32, volatile: bool);
+    #[link_name = "llvm.memmove.p0.p0.i64"]
+    fn move64(dst: *mut u8, src: *const u8, len: usize, volatile: bool);
+    #[link_name = "llvm.memset.p0.i32"]
+    fn set32(dst: *mut u8, value: u8, len: u32, volatile: bool);
+    #[link_name = "llvm.memset.p0.i64"]
+    fn set64(dst: *mut u8, value: u8, len: usize, volatile: bool);
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+fn volatile_direct(dst: &mut [u8; 4]) {
+    unsafe {
+        set32(dst.as_mut_ptr(), 0, 4, true);
+        set32(dst.as_mut_ptr(), 0x87, 4, true);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+unsafe fn direct_inline_copy(dst: *mut u8, src: *const u8, dst2: *mut u8, src2: *const u8) {
+    unsafe {
+        inline_copy32(dst, src, 31, false);
+        inline_copy64(dst2, src2, 64, false);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+unsafe fn direct_inline_fill(dst: *mut u8, dst2: *mut u8, value: u8) {
+    unsafe {
+        inline_set64(dst, value, 31, false);
+        inline_set32(dst2, value, 64, false);
+    }
+}
+
+fn check_inline() {
+    let src: [u8; 98] = std::array::from_fn(|i| i as u8);
+    let mut dst = [0xee; 98];
+    let mut expected = dst;
+    expected[1..32].copy_from_slice(&src[1..32]);
+    expected[33..97].copy_from_slice(&src[33..97]);
+    unsafe {
+        let d = dst.as_mut_ptr();
+        let s = src.as_ptr();
+        direct_inline_copy(d.add(1), s.add(1), d.add(33), s.add(33));
+    }
+    assert_eq!(dst, expected);
+    expected[1..32].fill(0xd1);
+    expected[33..97].fill(0xd1);
+    unsafe {
+        let d = dst.as_mut_ptr();
+        direct_inline_fill(d.add(1), d.add(33), std::hint::black_box(0xd1));
+    }
+    assert_eq!(dst, expected);
+}
+
+fn check_direct() {
+    let mut word = [1u8; 4];
+    volatile_direct(&mut word);
+    assert_eq!(word, [0x87; 4]);
+    // LLVM permits null pointers on zero-length transfers.
+    unsafe {
+        let p = std::ptr::null_mut();
+        inline_copy32(p, p, 0, true);
+        inline_set64(p, 0, 0, false);
+        copy32(p, p, 0, true);
+        copy64(p, p, 0, false);
+        move32(p, p, 0, false);
+        move64(p, p, 0, true);
+        set32(p, 1, 0, false);
+        set64(p, 2, 0, true);
+    }
+    let src = std::hint::black_box(std::array::from_fn::<_, 72, _>(|i| i as u8));
+    for n in std::hint::black_box([0usize, 1, 3, 8, 15, 16, 31, 32, 64, 65]) {
+        let mut dst = [0xa5; 72];
+        let mut expected = dst;
+        let p = dst.as_mut_ptr();
+        unsafe { copy32(p.add(1), src.as_ptr().add(3), n as u32, false) };
+        expected[1..1 + n].copy_from_slice(&src[3..3 + n]);
+        assert_eq!(dst, expected);
+        unsafe { set64(p.add(1), 0xf1, n, true) };
+        expected[1..1 + n].fill(0xf1);
+        assert_eq!(dst, expected);
+        unsafe { copy64(p.add(3), src.as_ptr().add(1), n, true) };
+        expected[3..3 + n].copy_from_slice(&src[1..1 + n]);
+        assert_eq!(dst, expected);
+        unsafe { set32(p.add(3), 0x73, n as u32, false) };
+        expected[3..3 + n].fill(0x73);
+        assert_eq!(dst, expected);
+
+        for (from, to) in [(0, 3), (3, 0), (1, 1)] {
+            let mut expected = src;
+            expected.copy_within(from..from + n, to);
+            let mut a = src;
+            let mut b = src;
+            let x = a.as_mut_ptr();
+            let y = b.as_mut_ptr();
+            unsafe {
+                move32(x.add(to), x.add(from), n as u32, true);
+                move64(y.add(to), y.add(from), n, false);
+            }
+            assert_eq!(a, expected);
+            assert_eq!(b, expected);
+        }
+    }
+}
+
 fn main() {
+    check_direct();
+    check_inline();
     check_aggregate();
     let mut cell = 0u32;
     volatile_discard(&cell);

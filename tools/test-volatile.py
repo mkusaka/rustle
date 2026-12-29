@@ -19,10 +19,14 @@ with tempfile.TemporaryDirectory() as tmp:
              "-Ccodegen-units=1", f"-Copt-level={opt}", f"--emit=obj={obj},link={binary}", source],
             cwd=tmp, env=env, check=True)
         subprocess.run([binary], cwd=tmp, env=env, check=True, timeout=30)
+        dump = subprocess.check_output(["objdump", "-dr", "-Mintel", obj], text=True)
+        for label in ("copy", "fill"):
+            body = dump.partition(f"<direct_inline_{label}>:")[2].partition("\n\n")[0]
+            if not body or re.search(r"\bcallq?\s|R_X86_64_(?:PLT32|GOTPCREL)", body):
+                raise SystemExit(f"Expected call-free inline {label} at opt-level={opt}")
         if opt == "3":
             # An unused load and a repeated load/store are semantically
             # observable even if ordinary RAM returns the same values.
-            dump = subprocess.check_output(["objdump", "-d", "-Mintel", obj], text=True)
             for label, expected in (("discard", 1), ("unaligned", 1), ("repeat", 2), ("writes", 2)):
                 body = dump.partition(f"<volatile_{label}>:")[2].partition("\n\n")[0]
                 calls = len(re.findall(r"\bcallq?\s", body))
@@ -38,3 +42,39 @@ with tempfile.TemporaryDirectory() as tmp:
                         raise SystemExit(f"unexpected volatile_{label} access width")
                 if len(blocks) != expected:
                     raise SystemExit(f"missing volatile_{label} access wrappers")
+    direct = dump.partition("<volatile_direct>:")[2].partition("\n\n")[0]
+    if len(re.findall(r"\bcallq?\s", direct)) != 2:
+        raise SystemExit("Repeated volatile memset calls did not survive optimization")
+    for name, signature, args, *error in (
+        ("llvm.memcpy.p0.p0.i64", "p: *mut u8, q: *const u8, n: u32, v: bool", "p, p, 0, true"),
+        ("llvm.memmove.p0.p0.i32", "p: *mut u8, q: u64, n: u32, v: bool", "p, 0, 0, false"),
+        ("llvm.memset.p0.i64", "p: *mut u8, b: u32, n: u64, v: bool", "p, 0, 0, false"),
+        ("llvm.memset.p0.i32", "p: *mut u8, b: u8, n: u32, v: bool", "p, 0, 0, std::hint::black_box(true)"),
+        ("llvm.memcpy.inline.p0.p0.i64", "p: *mut u8, q: *const u8, n: u64, v: bool",
+         "p, p, std::hint::black_box(1), false", "requires a constant length"),
+        ("llvm.memset.inline.p0.i32", "p: *mut u8, b: u8, n: u32, v: bool",
+         "p, 0, 65, false", "supports at most 64 bytes"),
+        ("llvm.memcpy.inline.p0.p0.i32", "p: *mut u8, q: *const u8, n: u32, v: bool",
+         "p, p, 1, true", "unsupported volatile"),
+        ("llvm.memset.inline.p0.i64", "p: *mut u8, b: u8, n: u64, v: bool",
+         "p, 0, 1, true", "unsupported volatile"),
+    ):
+        expected = error[0] if error else f"invalid signature for {name}"
+        probe = f'''
+#![feature(link_llvm_intrinsics)]
+#![allow(internal_features)]
+unsafe extern "llvm-intrinsic" {{
+    #[link_name = "{name}"] fn transfer({signature});
+}}
+fn main() {{
+    let p = std::ptr::null_mut();
+    unsafe {{ transfer({args}); }}
+}}
+'''
+        result = subprocess.run(
+            [compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Zmir-opt-level=0",
+             "--emit=obj=bad.o", "-"], text=True, input=probe, capture_output=True,
+            env=env, cwd=tmp, timeout=60)
+        if (result.returncode != 1 or (Path(tmp) / "bad.o").exists()
+                or expected not in result.stderr or name not in result.stderr):
+            raise SystemExit(f"Missing {name} diagnostic ({expected})")

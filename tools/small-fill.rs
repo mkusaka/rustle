@@ -17,6 +17,18 @@ pub(crate) fn rustle_small_fill(
         return false;
     }
 
+    rustle_inline_fill(fx, addr, byte, bytes);
+    true
+}
+
+// The direct inline intrinsic requires stores even at opt-level=0.
+pub(crate) fn rustle_inline_fill(
+    fx: &mut FunctionCx<'_, '_, '_>,
+    addr: Value,
+    byte: Value,
+    bytes: u64,
+) {
+    assert!(bytes <= 64);
     let mut remaining = bytes as i32;
     let mut offset = 0i32;
     if remaining >= 16 {
@@ -47,5 +59,4 @@ pub(crate) fn rustle_small_fill(
     if remaining == 1 {
         fx.bcx.ins().store(MemFlagsData::new(), byte, addr, offset);
     }
-    true
 }

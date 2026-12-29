@@ -8,7 +8,7 @@ anchor = '        "llvm.x86.sse2.pause"'
 if src.count(anchor) != 1:
     raise SystemExit("unexpected x86 intrinsic dispatch")
 arms = "".join(Path(__file__).with_name(name).read_text()
-               for name in ("amx.rs", "amx-internal.rs", "x86-kl.rs"))
+               for name in ("amx.rs", "amx-internal.rs", "x86-kl.rs", "x86-maskmov.rs", "x86-blend.rs"))
 src = src.replace(anchor, arms + r'''
         "llvm.x86.movrsqi" | "llvm.x86.movrshi" | "llvm.x86.movrssi"
         | "llvm.x86.movrsdi" | "llvm.x86.prefetchrs" => {

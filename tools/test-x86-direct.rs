@@ -38,7 +38,67 @@ struct Pair128([u128; 2]);
 #[derive(Clone, Copy)]
 struct FourWide([u64; 4]);
 
+#[repr(simd)]
+#[derive(Clone, Copy)]
+struct EightWords([u32; 8]);
+
+#[repr(simd)]
+#[derive(Clone, Copy)]
+struct EightFloats([f32; 8]);
+
+#[repr(simd)]
+#[derive(Clone, Copy)]
+struct FourDoubles([f64; 4]);
+
+#[repr(simd)]
+#[derive(Clone, Copy)]
+struct Bytes256([u8; 32]);
+
 unsafe extern "llvm-intrinsic" {
+    #[link_name = "llvm.x86.sse41.pblendvb"]
+    fn blend_bytes(a: Bytes, b: Bytes, mask: Bytes) -> Bytes;
+    #[link_name = "llvm.x86.sse41.blendvps"]
+    fn blend_ps(a: Floats, b: Floats, mask: Floats) -> Floats;
+    #[link_name = "llvm.x86.sse41.blendvpd"]
+    fn blend_pd(a: Doubles, b: Doubles, mask: Doubles) -> Doubles;
+    #[link_name = "llvm.x86.avx2.pblendvb"]
+    fn blend_bytes256(a: Bytes256, b: Bytes256, mask: Bytes256) -> Bytes256;
+    #[link_name = "llvm.x86.avx.blendv.ps.256"]
+    fn blend_ps256(a: EightFloats, b: EightFloats, mask: EightFloats) -> EightFloats;
+    #[link_name = "llvm.x86.avx.blendv.pd.256"]
+    fn blend_pd256(a: FourDoubles, b: FourDoubles, mask: FourDoubles) -> FourDoubles;
+    #[link_name = "llvm.x86.avx.maskload.ps"]
+    fn load_ps(p: *const u8, mask: Words) -> Floats;
+    #[link_name = "llvm.x86.avx.maskstore.ps"]
+    fn store_ps(p: *mut u8, mask: Words, data: Floats);
+    #[link_name = "llvm.x86.avx.maskload.ps.256"]
+    fn load_ps256(p: *const u8, mask: EightWords) -> EightFloats;
+    #[link_name = "llvm.x86.avx.maskstore.ps.256"]
+    fn store_ps256(p: *mut u8, mask: EightWords, data: EightFloats);
+    #[link_name = "llvm.x86.avx.maskload.pd"]
+    fn load_pd(p: *const u8, mask: Wide) -> Doubles;
+    #[link_name = "llvm.x86.avx.maskstore.pd"]
+    fn store_pd(p: *mut u8, mask: Wide, data: Doubles);
+    #[link_name = "llvm.x86.avx.maskload.pd.256"]
+    fn load_pd256(p: *const u8, mask: FourWide) -> FourDoubles;
+    #[link_name = "llvm.x86.avx.maskstore.pd.256"]
+    fn store_pd256(p: *mut u8, mask: FourWide, data: FourDoubles);
+    #[link_name = "llvm.x86.avx2.maskload.d"]
+    fn load_d(p: *const u8, mask: Words) -> Words;
+    #[link_name = "llvm.x86.avx2.maskstore.d"]
+    fn store_d(p: *mut u8, mask: Words, data: Words);
+    #[link_name = "llvm.x86.avx2.maskload.d.256"]
+    fn load_d256(p: *const u8, mask: EightWords) -> EightWords;
+    #[link_name = "llvm.x86.avx2.maskstore.d.256"]
+    fn store_d256(p: *mut u8, mask: EightWords, data: EightWords);
+    #[link_name = "llvm.x86.avx2.maskload.q"]
+    fn load_q(p: *const u8, mask: Wide) -> Wide;
+    #[link_name = "llvm.x86.avx2.maskstore.q"]
+    fn store_q(p: *mut u8, mask: Wide, data: Wide);
+    #[link_name = "llvm.x86.avx2.maskload.q.256"]
+    fn load_q256(p: *const u8, mask: FourWide) -> FourWide;
+    #[link_name = "llvm.x86.avx2.maskstore.q.256"]
+    fn store_q256(p: *mut u8, mask: FourWide, data: FourWide);
     #[link_name = "llvm.x86.sse41.ptestz"]
     fn ptestz(a: Wide, b: Wide) -> i32;
     #[link_name = "llvm.x86.sse41.ptestc"]
@@ -173,6 +233,101 @@ unsafe extern "llvm-intrinsic" {
     fn logical(x: Words, count: i32) -> Words;
     #[link_name = "llvm.x86.sse2.psrai.d"]
     fn arithmetic(x: Words, count: i32) -> Words;
+}
+
+macro_rules! blend {
+    ($op:ident, $public:ident, $vector:ty, $word:ty, $n:literal) => {{
+        let a = std::array::from_fn::<_, $n, _>(|i| i as $word);
+        let b = a.map(|x| !x);
+        let sign = (1 as $word) << (<$word>::BITS - 1);
+        for start in 0..4 {
+            let mask = black_box(std::array::from_fn::<_, $n, _>(|i| {
+                [0, sign, sign - 1, <$word>::MAX][(i + start) % 4]
+            }));
+            let expected = std::array::from_fn::<_, $n, _>(|i| {
+                if mask[i] & sign != 0 { b[i] } else { a[i] }
+            });
+            // SAFETY: The caller enables the ISA and both vector views match.
+            unsafe {
+                let direct = $op(
+                    transmute::<[$word; $n], $vector>(a),
+                    transmute::<[$word; $n], $vector>(b),
+                    transmute::<[$word; $n], $vector>(mask),
+                );
+                let public = $public(transmute(a), transmute(b), transmute(mask));
+                assert_eq!(transmute::<$vector, [$word; $n]>(direct), expected);
+                assert_eq!(transmute::<_, [$word; $n]>(public), expected);
+            }
+        }
+    }};
+}
+
+#[target_feature(enable = "sse4.1")]
+fn blend128() {
+    blend!(blend_bytes, _mm_blendv_epi8, Bytes, u8, 16);
+    blend!(blend_ps, _mm_blendv_ps, Floats, u32, 4);
+    blend!(blend_pd, _mm_blendv_pd, Doubles, u64, 2);
+}
+
+#[target_feature(enable = "avx")]
+fn blend256() {
+    blend!(blend_ps256, _mm256_blendv_ps, EightFloats, u32, 8);
+    blend!(blend_pd256, _mm256_blendv_pd, FourDoubles, u64, 4);
+}
+
+#[target_feature(enable = "avx2")]
+fn blend256_bytes() {
+    blend!(blend_bytes256, _mm256_blendv_epi8, Bytes256, u8, 32);
+}
+
+// Use offset-one addresses and compare raw bytes to preserve NaN payloads.
+macro_rules! masked_io {
+    ($load:ident, $store:ident, $vector:ty, $mask:ident, $word:ty, $n:literal) => {{
+        #[repr(align(32))]
+        struct Buffer([u8; 34]);
+        let payload = std::array::from_fn::<_, $n, _>(|i| <$word>::MAX - i as $word);
+        let width = size_of::<$word>();
+        for bits in 0..1usize << $n {
+            let mut buffer = Buffer([0x5a; 34]);
+            let mut expected = buffer.0;
+            let mut loaded = [0 as $word; $n];
+            let mask = $mask(black_box(std::array::from_fn(|i| {
+                if bits & (1 << i) == 0 {
+                    <$word>::MAX >> 1
+                } else {
+                    let start = 1 + i * width;
+                    expected[start..start + width].copy_from_slice(&payload[i].to_ne_bytes());
+                    loaded[i] = payload[i];
+                    1 << (<$word>::BITS - 1)
+                }
+            })));
+            // SAFETY: The enclosing function enables the required ISA. All lanes
+            // fit in the buffer and these instructions accept unaligned pointers.
+            unsafe {
+                let ptr = buffer.0.as_mut_ptr().add(1);
+                $store(ptr, mask, transmute::<[$word; $n], $vector>(payload));
+                assert_eq!(buffer.0, expected);
+                let actual = transmute::<$vector, [$word; $n]>($load(ptr, mask));
+                assert_eq!(actual, loaded);
+            }
+        }
+    }};
+}
+
+#[target_feature(enable = "avx")]
+fn float_masked_io() {
+    masked_io!(load_ps, store_ps, Floats, Words, u32, 4);
+    masked_io!(load_ps256, store_ps256, EightFloats, EightWords, u32, 8);
+    masked_io!(load_pd, store_pd, Doubles, Wide, u64, 2);
+    masked_io!(load_pd256, store_pd256, FourDoubles, FourWide, u64, 4);
+}
+
+#[target_feature(enable = "avx2")]
+fn integer_masked_io() {
+    masked_io!(load_d, store_d, Words, Words, u32, 4);
+    masked_io!(load_d256, store_d256, EightWords, EightWords, u32, 8);
+    masked_io!(load_q, store_q, Wide, Wide, u64, 2);
+    masked_io!(load_q256, store_q256, FourWide, FourWide, u64, 4);
 }
 
 #[target_feature(enable = "sse4.1")]
@@ -524,9 +679,16 @@ fn main() {
         assert_eq!(direct, public);
         if is_x86_feature_detected!("sse4.1") {
             integer_tests();
+            blend128();
         }
         if is_x86_feature_detected!("avx") {
             vector_tests();
+            blend256();
+            float_masked_io();
+        }
+        if is_x86_feature_detected!("avx2") {
+            integer_masked_io();
+            blend256_bytes();
         }
         if is_x86_feature_detected!("sse3") {
             horizontal();
