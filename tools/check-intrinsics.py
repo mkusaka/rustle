@@ -1297,6 +1297,25 @@ def patch_x86(root):
 
 def patch(root):
     patch_x86(root)
+    driver = root / "src/driver/aot.rs"
+    original = driver.read_text()
+    names = "        cranelift_module::default_libcall_names(),"
+    if original.count(names) != 1:
+        raise SystemExit("Unexpected AOT libcall dispatcher")
+    driver.write_text(original.replace(names, """        {
+            let defaults = cranelift_module::default_libcall_names();
+            if tcx.sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu" {
+                // CLIF nearest promises ties-to-even. On baseline x86 the
+                // default nearbyint functions instead read the rounding mode.
+                Box::new(move |call| match call {
+                    cranelift_codegen::ir::LibCall::NearestF32 => "roundevenf".to_owned(),
+                    cranelift_codegen::ir::LibCall::NearestF64 => "roundeven".to_owned(),
+                    _ => defaults(call),
+                })
+            } else {
+                defaults
+            }
+        },"""))
     generic = root / "src/intrinsics/simd.rs"
     source = generic.read_text()
     # The generic SIMD path widens f16 to f32. Keep its conversion and
@@ -1819,16 +1838,55 @@ fn main() {{
 
         # The default floating-point environment masks accidental rint
         # calls. Inspect each width separately, including widened f16.
-        def check_rounding(label, suffix, source):
+        def check_rounding(label, suffix, source, *flags):
             obj = Path(folder) / f"{label}-round.o"
-            subprocess.run([*cmd, "--edition=2024", "--crate-type=lib", "-Ccodegen-units=1",
+            subprocess.run([*cmd, *flags, "--edition=2024", "--crate-type=lib", "-Ccodegen-units=1",
                             "--emit=obj", "-o", obj, "-"],
                            input=source, text=True, env=env, cwd=folder, check=True)
             output = subprocess.check_output(["gcc-nm", "--undefined-only", obj],
                                              env=env, cwd=folder, text=True)
             symbols = {name.partition("@")[0] for name in output.split()}
-            if f"roundeven{suffix}" not in symbols or f"rint{suffix}" in symbols:
+            if f"roundeven{suffix}" not in symbols or symbols & {f"rint{suffix}", f"nearbyint{suffix}"}:
                 raise SystemExit(f"Expected mode-independent {label} rounding")
+
+        # On SSE4.1 and newer, nearest can lower to a single instruction.
+        # Force the baseline fallback while inspecting scalar libcall names.
+        for lane, suffix in (("f32", "f"), ("f64", "")):
+            check_rounding(f"scalar-{lane}", suffix, f"""
+#[unsafe(no_mangle)]
+pub fn nearest(x: {lane}) -> {lane} {{ x.round_ties_even() }}
+""", "-Ctarget-cpu=x86-64", "-Ctarget-feature=-sse4.1")
+        # Test the CLIF fallback independently of the host Rust sysroot.
+        # A C caller sets the rounding mode, then calls the emitted operations.
+        rounding = Path(__file__).resolve().with_name("test-rounding.c")
+        for level in (0, 3):
+            obj = Path(folder) / f"ties-{level}.o"
+            exe = Path(folder) / f"ties-{level}"
+            subprocess.run([*cmd, "--edition=2024", "--crate-type=lib", "-Ccodegen-units=1",
+                            "-Ctarget-cpu=x86-64", "-Ctarget-feature=-sse4.1", "-Cpanic=abort",
+                            f"-Copt-level={level}", "--emit=obj", "-o", obj, "-"],
+                           input="""#![no_std]
+#![feature(link_llvm_intrinsics)]
+#![allow(internal_features)]
+unsafe extern "llvm-intrinsic" {
+    #[link_name = "llvm.roundeven.f32"] fn even32(x: f32) -> f32;
+    #[link_name = "llvm.roundeven.f64"] fn even64(x: f64) -> f64;
+    #[link_name = "llvm.nearbyint.f32"] fn nearby32(x: f32) -> f32;
+    #[link_name = "llvm.nearbyint.f64"] fn nearby64(x: f64) -> f64;
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn ties32(x: f32) -> f32 { unsafe { even32(x) } }
+#[unsafe(no_mangle)]
+pub extern "C" fn ties64(x: f64) -> f64 { unsafe { even64(x) } }
+#[unsafe(no_mangle)]
+pub extern "C" fn ambient32(x: f32) -> f32 { unsafe { nearby32(x) } }
+#[unsafe(no_mangle)]
+pub extern "C" fn ambient64(x: f64) -> f64 { unsafe { nearby64(x) } }
+""", text=True, env=env, cwd=folder, check=True)
+            subprocess.run(["gcc", "-std=c11", "-fuse-ld=bfd", "-frounding-math",
+                            rounding, obj, "-lm", "-o", exe], env=env, cwd=folder, check=True)
+            if subprocess.run([exe], env=env, cwd=folder, timeout=10).returncode:
+                raise SystemExit(f"Incorrect roundeven or nearbyint at opt-level {level}")
 
         check_rounding("scalar-f128", "f128", """#![feature(f128)]
 #[unsafe(no_mangle)]
