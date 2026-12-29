@@ -700,6 +700,8 @@ def same_output(name, actual, expected):
         return messages[0] == messages[1]
     panic_sources = {
         "io-checks/write-macro-error.rs": b"core/src/io/write.rs",
+        "iterators/iter-step-overflow-debug.rs": b"core/src/iter/range.rs",
+        "iterators/iter-sum-overflow-debug.rs": b"core/src/iter/traits/accum.rs",
         "std/linux-getrandom-fallback.rs": b"std/src/sys/random/linux.rs",
     }
     if name in panic_sources:
