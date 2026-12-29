@@ -6,7 +6,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cp "$tools"/{reseed-portable,host-seed}.sh "$work/"
 mkdir "$work/tools"
-cp "$tools"/{verify-cranelift,bench-crate}.py "$work/tools/"
+cp "$tools"/{verify-cranelift,bench-crate,audit-native}.py "$work/tools/"
 ln -s tools/verify-cranelift.py "$work/verify-cranelift.py"
 unset RUSTLE_AUDIT_RESEED
 cd "$work"

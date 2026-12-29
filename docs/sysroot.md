@@ -170,6 +170,26 @@ cases. Four more entries were ignored and the offline selection excluded
 tests. No LLVM load was observed in the audited Rustle builds. This
 observation excludes the initial bootstrap and the LLVM control builds.
 
+## Comparing rustc run-pass tests
+
+Use the staged host, portable product and the same source archive as
+`tools/bootstrap-host.sh`. With `RUSTLE_HOST_ARCHIVE` pointing to the
+2026-11-13 `rustc-nightly-src.tar.xz`, run
+
+```sh
+python3 tools/test-rust-run-pass.py "$RUSTLE_HOST_ARCHIVE"
+```
+
+The driver checks the archive digest and runs 40 self-contained upstream
+`tests/ui` programs on x86-64 GNU/Linux. These cover Rust and C ABIs,
+inline assembly, async traits, coroutines, packed drops, SIMD and more.
+Each source becomes an unchanged Cargo binary with its declared edition.
+The nightly LLVM control and staged `cargo rustle build` use separate
+targets. Both binaries must succeed with identical stdout and stderr.
+Only the Rustle build and execution undergo the loader audit for LLVM,
+Clang and LLD. The driver also checks Rustle's codegen trace for every
+case. This selection excludes multi-revision and auxiliary-crate tests.
+
 ## Comparing x86 intrinsics
 
 Run `python3 tools/test-core-arch.py --fetch` with the pinned nightly,

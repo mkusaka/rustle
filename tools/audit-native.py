@@ -14,6 +14,22 @@ LLVM_LIB = re.compile(rb"\(NEEDED\).*\[(?:libLLVM|libclang|liblld|libLTO|librust
 BITCODE = (b"BC\xc0\xde", b"\xde\xc0\x17\x0b")
 
 
+# Use fixed diagnostic labels even for target-prefixed or versioned tools.
+LLVM_PROGRAM = re.compile(
+    r"(?:(?:x86_64|i[3-6]86|aarch64|arm|riscv64|wasm32|wasm64)-[a-z0-9_-]*-)?"
+    r"(rust-lld|rust-objcopy|ld\.lld|ld64\.lld|lld|lld-link|wasm-ld|llc|lli|opt|"
+    r"clang(?:\+\+|-cl|-cpp)?|llvm-[a-zA-Z0-9_-]+)(?:-[0-9.]+)?"
+)
+
+
+def llvm_program(name):
+    match = LLVM_PROGRAM.fullmatch(name)
+    if match:
+        tool = match[1]
+        return "llvm-tool" if tool.startswith("llvm-") else tool
+    return None
+
+
 class AuditError(RuntimeError):
     """Diagnostics are fixed labels and counts, safe for public CI."""
 
@@ -41,8 +57,7 @@ def _inspect(path, problems):
         return
     if path.name.startswith(("libLLVM", "libclang", "liblld", "libLTO", "librustc_codegen_llvm", "LLVMgold")):
         problems["llvm-library"] += 1
-    if re.fullmatch(r"(?:rust-lld|ld\.lld|lld|llc|clang(?:\+\+)?|llvm-[a-z0-9-]+)(?:-[0-9.]+)?",
-                    path.name):
+    if llvm_program(path.name):
         problems["llvm-tool"] += 1
     # GNU readelf walks every rlib member without loading binutils plugins.
     # A raw bitcode member or a malformed object must fail the whole audit.

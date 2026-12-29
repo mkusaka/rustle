@@ -15,6 +15,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 BENCH = runpy.run_path(str(ROOT / "tools/bench-crate.py"))
+llvm_program = runpy.run_path(str(ROOT / "tools/audit-native.py"))["llvm_program"]
 NIGHTLY = BENCH["TOOLCHAIN"]
 BENCH["PACKAGES"]["rustc-demangle"] = (
     "0.1.28", "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb", [["test"]])
@@ -87,11 +88,8 @@ def audit_loader(logs, strict, *, rebuilding=False):
                 "librustc_codegen_llvm")
     found = {prefix for prefix in prefixes if any(name.startswith(prefix) for name in objects)}
     for name in programs:
-        match = re.fullmatch(r"(rust-lld|ld[.]lld|lld|clang(?:[+][+])?)(?:-[0-9.]+)?", name)
-        if match:
-            found.add(match[1])
-        elif re.fullmatch(r"llvm-[a-z0-9-]+(?:-[0-9.]+)?", name):
-            found.add("llvm-tool")
+        if label := llvm_program(name):
+            found.add(label)
     if strict and found:
         # Only fixed labels are safe for public build logs.
         raise RuntimeError("compiler subprocess used LLVM, Clang or LLD (" + ", ".join(sorted(found)) + ")")

@@ -150,6 +150,38 @@ fn main() {
         for mode in ("off", "thin", "fat"):
             reject(mode, "Failed to assemble", f"-Cincremental=failed-{mode}", invalid)
 
+    if "(rustle-mixed-rlib-v1)" in version.split():
+        # Cargo omits -Clinker-plugin-lto for a mixed-output library.
+        # Its rlib is still an input to the integration test's LTO link.
+        mixed = Path(tmp, "mixed.rs")
+        mixed.write_text("""
+#[unsafe(no_mangle)]
+pub extern "C" fn mixed_leaf(x: u32) -> u32 { x * 9 + 1 }
+""")
+        integration = Path(tmp, "integration.rs")
+        integration.write_text("""
+fn main() { assert_eq!(mixed::mixed_leaf(std::hint::black_box(3)), 28); }
+""")
+        subprocess.run([*cmd[:3], "-O", "--crate-type=rlib,cdylib", "--emit=asm", mixed],
+                       cwd=tmp, env=env, check=True, timeout=120)
+        if ".rustle.clif." in Path(tmp, "mixed.s").read_text():
+            raise SystemExit("Unexpected LTO summary in assembly-only output")
+        for companion, mode in (("cdylib", "thin"), ("dylib", "fat")):
+            subprocess.run([*cmd, "--crate-type=rlib", f"--crate-type={companion}", mixed],
+                           cwd=tmp, env=env, check=True, timeout=120)
+            symbols = subprocess.check_output(["gcc-nm", "-D", "--defined-only", "libmixed.so"],
+                                              cwd=tmp, text=True).split()
+            sections = subprocess.check_output(["readelf", "-SW", "libmixed.so"], cwd=tmp, text=True)
+            if "mixed_leaf" not in symbols or ".rustle.clif." in sections:
+                raise SystemExit(f"Incorrect mixed {companion} exports or sections")
+            subprocess.run([*cmd, f"-Clto={mode}", "--extern", "mixed=libmixed.rlib", integration],
+                           cwd=tmp, env=env, check=True, timeout=120)
+            subprocess.run(["./integration"], cwd=tmp, check=True, timeout=10)
+            symbols = subprocess.check_output(["gcc-nm", "--defined-only", "integration"],
+                                              cwd=tmp, text=True).split()
+            if "mixed_leaf" in symbols:
+                raise SystemExit(f"Missed {mode} LTO import from mixed rlib and {companion}")
+
     # Both crates refer to dep. Rustc links it into the dylib, so the
     # executable must use that definition, not absorb a second copy.
     dynapi = Path(tmp, "dynapi.rs")

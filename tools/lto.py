@@ -21,7 +21,7 @@ def splice(name, first, last, text):
     p.write_text(s[:start] + text + s[end:])
 
 
-replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-rlib-lto-v1) (rustle-worker-errors-v1) (rustle-thin-local-v1) (rustle-proc-lto-v1) (rustle-dylib-lto-v1) (rustle-lto-ffi-v1) (rustle-lto-inc-v1) (rustle-lto-v1)")
+replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-mixed-rlib-v1) (rustle-rlib-lto-v1) (rustle-worker-errors-v1) (rustle-thin-local-v1) (rustle-proc-lto-v1) (rustle-dylib-lto-v1) (rustle-lto-ffi-v1) (rustle-lto-inc-v1) (rustle-lto-v1)")
 replace("lib.rs", '#[cfg(feature = "jit")]\nextern crate rustc_structures;', 'extern crate rustc_structures;')
 splice("lib.rs", "        match (sess.target.requires_lto,", "        if sess.opts.cg.instrument_coverage()", """
         let lto = !matches!(sess.early_lto(), LtoCli::Unspecified | LtoCli::No);
@@ -75,8 +75,20 @@ aot = "driver/aot.rs"
 replace(aot, "use std::convert::Infallible;", "pub(crate) mod lto;")
 replace(aot, "    global_asm: String,", "    global_asm: String,\n    summaries: Vec<u8>,\n    fat_slot: Option<(usize, String)>,")
 replace(aot, "        global_asm,\n    }", "        global_asm,\n        summaries: Vec::new(),\n        fat_slot: lto::FatScope::slot(tcx.sess, cgu_name),\n    }")
+anchor = "    for (mono_item, item_data) in mono_items {"
+replace(aot, anchor, """    // Cargo omits both graph LTO and linker-plugin flags for mixed
+    // outputs. Preserve the rlib's leaves for later static consumers.
+    // The companion library still links normally.
+    let summarize = tcx.sess.opts.cg.linker_plugin_lto.enabled()
+        || tcx.sess.lto() != rustc_session::config::Lto::No
+        || (tcx.crate_types().len() > 1
+            && tcx.crate_types().contains(&rustc_structures::CrateType::Rlib)
+            && tcx.sess.opts.output_types.contains_key(&OutputType::Exe)
+            && tcx.sess.opts.optimize != rustc_session::config::OptLevel::No
+            && tcx.sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu");
+""" + anchor)
 anchor = "                module.codegened_functions.push(codegened_function);"
-replace(aot, anchor, """                if (tcx.sess.opts.cg.linker_plugin_lto.enabled() || tcx.sess.lto() != rustc_session::config::Lto::No)
+replace(aot, anchor, """                if summarize
                     && item_data.linkage == RLinkage::External
                     && !matches!(attrs.inline, rustc_attr_ir::InlineAttr::Never)
                     && attrs.link_section.is_none() && attrs.patchable_function_entry.is_none()

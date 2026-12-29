@@ -87,6 +87,9 @@ class Loader(unittest.TestCase):
     def test_child_processes(self):
         for line in ("initialize program: private/bin/rust-lld", "initialize program: bin/ld.lld",
                      "initialize program: bin/clang++-19", "initialize program: bin/llvm-ar",
+                     "initialize program: bin/x86_64-linux-gnu-clang++-19",
+                     "initialize program: bin/llc-18", "initialize program: bin/wasm-ld",
+                     "initialize program: bin/rust-objcopy", "initialize program: bin/lld-link",
                      "calling init: private/libLLVM-20.so", "calling init: lib/librustc_codegen_llvm.so",
                      "calling init: lib/liblldELF.so", "calling init: lib/LLVMgold.so",
                      "calling init: lib/LLVMgold-18.so"):

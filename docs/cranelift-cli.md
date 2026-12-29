@@ -366,6 +366,11 @@ to the consuming binary. The same applies to fat LTO.
 Use the Cargo profile for packages that emit both an rlib and a shared
 library. Cargo can choose the correct mode per target. The pinned rustc
 rejects forcing graph LTO on these mixed outputs in a single invocation.
+With `(rustle-mixed-rlib-v1)`, optimized builds that produce an rlib
+alongside another library include eligible CLIF summaries in the rlib
+even when Cargo omits the producer flag. A later test executable can
+inline those functions when it links the rlib. The companion shared
+library retains its exports and excludes the summary section.
 
 Both modes require native ELF inputs. Thin mode emits separate objects.
 Fat mode normally merges optimized objects with `ld.bfd -r`. With packed or
