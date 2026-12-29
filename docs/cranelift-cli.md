@@ -74,7 +74,7 @@ for `catch_unwind` and cleanup during panic.
 | Cargo thin or fat LTO | [Native CLIF leaf inlining](#native-clif-lto) on matching staged backends |
 | LeakSanitizer | [Optional GCC runtime](#optional-system-leaksanitizer) on x86-64 GNU/Linux |
 | Native function tracing | [Entry, return and tail events](#native-function-tracing) on matching staged compilers |
-| Native line and branch coverage | Use [the LCOV runner](../tools/coverage.py) with a matching portable host |
+| Native function, line, branch and condition coverage | [LCOV and source-span JSON](#native-source-coverage) with a matching portable host |
 | LLVM coverage, LLVM profiles, XRay, other sanitizers | Rejected to avoid silently omitting instrumentation |
 | Other compiler backends, custom linker selection or direct `--sysroot` flags | Rejected. Use `RUSTLE_SYSROOT` for a matching Rustle sysroot. |
 | Watch, nextest run, optional Rattle daemon | Supported with the native CLI |
@@ -313,6 +313,35 @@ host where LSan can suspend threads. Some sandboxes and debuggers prevent
 this. Run `python3 tools/test-lsan.py <rustc> <backend>` to check a clean
 process and an intentional leak. Its `--link-only` mode checks dependency
 order and compiler diagnostics without testing leak detection.
+
+## Native source coverage
+
+Use [the coverage runner](../tools/coverage.py) with the portable host.
+Choose a fresh output file. Both commands also instrument doctests.
+
+```sh
+python3 tools/coverage.py --source-root . --level branch -o coverage.info -- cargo +rustle test --offline
+python3 tools/coverage.py --source-root . --level condition --format json -o spans.json -- cargo +rustle test --offline
+```
+
+The default `block` level records code regions and function entries.
+`branch` adds true and false outcomes. `condition` also measures the last
+operand in expressions such as `let enabled = a && b;`. If `a` is false,
+that evaluation contributes to neither outcome of `b`. The compiler
+does not record combinations of condition outcomes needed for MC/DC.
+
+The default LCOV report summarizes line and function hits and includes
+branch edges when available. JSON format `rustle-spans-v1` has a `files`
+array with `path`, `functions`, `regions` and `branches` per file. Function
+entries include the name, first line and hits. Regions and branches use
+one-based line numbers and zero-based UTF-8 byte offsets within each line.
+The end position is exclusive. Branch `block` numbers match LCOV's IDs
+within the file. `evaluated` is the sum of `true_hits` and `false_hits`.
+`never_evaluated` means neither edge was taken in any recorded run.
+
+Use `--source-root .` before sharing a report. It includes only existing
+files inside that directory and emits relative paths. Without it, both
+formats can include absolute compiler source paths.
 
 ## Native function tracing
 

@@ -1,6 +1,7 @@
-"""Collect Rustle source-region counts and export function, line and branch counts as LCOV."""
+"""Export native Rustle coverage as LCOV or source-span JSON."""
 import argparse
 from collections import Counter, defaultdict
+import json
 import os
 import re
 from pathlib import Path
@@ -98,7 +99,7 @@ def _line_counts(regions):
     return files
 
 
-def lcov(folder, source_root=None):
+def _counts(folder, source_root):
     root = Path(source_root).resolve(strict=True) if source_root is not None else None
     names = {}
     regions = Counter()
@@ -124,6 +125,35 @@ def lcov(folder, source_root=None):
         if root is not None and names:
             raise ValueError("No source files matched --source-root")
         raise ValueError("No coverage records. Run an instrumented executable or test.")
+    return regions, functions, branches
+
+
+def _span(first, low, last, high):
+    return dict(start_line=first, start_byte=low, end_line=last, end_byte=high)
+
+
+def span_report(folder, source_root=None):
+    regions, functions, branches = _counts(folder, source_root)
+    code = defaultdict(list)
+    for (name, *span), hits in sorted(regions.items()):
+        code[name].append(dict(_span(*span), hits=hits))
+    files = []
+    for name in sorted(code.keys() | branches.keys() | functions.keys()):
+        edges = []
+        for block, (span, pair) in enumerate(sorted(branches[name].items())):
+            # These are marginal counts. The compiler does not emit joint
+            # truth vectors or a count of short-circuited evaluations.
+            evaluated = pair[1] + pair[2]
+            edges.append(dict(_span(*span), block=block, true_hits=pair[1], false_hits=pair[2],
+                              evaluated=evaluated, never_evaluated=evaluated == 0))
+        entries = [dict(name=fn, line=line, hits=hits)
+                   for fn, (line, hits) in sorted(functions[name].items())]
+        files.append(dict(path=name, regions=code[name], functions=entries, branches=edges))
+    return dict(format="rustle-spans-v1", files=files)
+
+
+def lcov(folder, source_root=None):
+    regions, functions, branches = _counts(folder, source_root)
     files = _line_counts(regions)
     for name in sorted(files.keys() | branches.keys() | functions.keys()):
         counts = files[name]
@@ -157,7 +187,9 @@ def main():
     from native_flags import instrument
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("-o", type=Path, required=True, help="new LCOV file")
+    parser.add_argument("-o", type=Path, required=True, help="new coverage report")
+    parser.add_argument("--format", choices=("lcov", "json"), default="lcov",
+                        help="LCOV (default) or JSON with exact source spans")
     parser.add_argument("--source-root", type=Path,
                         help="include only existing files under this directory and emit relative paths")
     parser.add_argument("--level", choices=("block", "branch", "condition"),
@@ -183,7 +215,10 @@ def main():
         instrument(env, flags)
         if code := subprocess.call(command, env=env):
             raise SystemExit(code)
-        report = "\n".join(lcov(folder, args.source_root)) + "\n"
+        if args.format == "json":
+            report = json.dumps(span_report(folder, args.source_root), indent=2) + "\n"
+        else:
+            report = "\n".join(lcov(folder, args.source_root)) + "\n"
         with args.o.open("x", errors="surrogateescape") as out:
             out.write(report)
 

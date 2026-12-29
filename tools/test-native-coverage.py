@@ -190,3 +190,40 @@ fn main() {
     run("./calls")
     if not {"FNDA:3,calls::repeat", "FNF:2", "FNH:2"} <= set(report["lcov"](root)):
         raise SystemExit("Incorrect generic function entry counts")
+
+    # A lazy expression used as a value only branches on its LHS. At
+    # condition level rustc adds an artificial branch for its final RHS.
+    lazy = """#[inline(never)]
+fn both(a: bool, b: bool) -> bool {
+    let result = a && b;
+    result
+}
+fn main() {
+    std::hint::black_box(both(false, true));
+    std::hint::black_box(both(true, false));
+    std::hint::black_box(both(true, true));
+}
+"""
+    (root / "lazy.rs").write_text(lazy)
+    for level in ("branch", "condition"):
+        for path in root.glob("regions.*"):
+            path.unlink()
+        run(compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Cinstrument-coverage",
+            f"-Zcoverage-options={level}", "-Zno-profiler-runtime", "-Clinker=gcc",
+            "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=collector.o",
+            "--remap-path-prefix=" + tmp + "=/project", "lazy.rs")
+        run("./lazy")
+        spans = report["span_report"](root)["files"]
+        if len(spans) != 1 or spans[0]["path"] != "/project/lazy.rs":
+            raise SystemExit("Unexpected lazy condition source")
+        actual = []
+        for edge in spans[0]["branches"]:
+            if edge["start_line"] != 3 or edge["end_line"] != 3:
+                raise SystemExit("Unexpected lazy condition line")
+            operand = lazy.splitlines()[2].encode()[edge["start_byte"]:edge["end_byte"]]
+            actual.append((operand, edge["true_hits"], edge["false_hits"]))
+        expected = [(b"a", 2, 1)]
+        if level == "condition":
+            expected.append((b"b", 1, 1))
+        if actual != expected or f"BRF:{2 * len(expected)}" not in report["lcov"](root):
+            raise SystemExit(f"Incorrect short-circuit counts for {level} coverage")

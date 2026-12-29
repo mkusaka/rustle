@@ -1,15 +1,19 @@
-"""Exercise native LCOV output from binary coverage records."""
+"""Exercise native LCOV and JSON output from binary coverage records."""
+import json
+import os
 from pathlib import Path
 import runpy
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 
-lcov = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/coverage.py"))["lcov"]
+SCRIPT = Path(__file__).resolve().parents[1] / "tools/coverage.py"
+lcov = runpy.run_path(str(SCRIPT))["lcov"]
 
 
-def record(start, low, last, high, hits):
-    name = b"src/main.rs"
+def record(start, low, last, high, hits, name=b"src/main.rs"):
     data = struct.pack("<5Q", start, low, last, high, len(name)) + name
     data += bytes(-len(data) % 8)
     return struct.pack("<QQ", hits, 16 + len(data)) + data
@@ -43,3 +47,53 @@ class LcovSegments(unittest.TestCase):
     def test_crossing_spans_do_not_reactivate_expired_parent(self):
         report = self.report((2, 0, 4, 3, 6), (3, 2, 5, 1, 1))
         self.assertEqual(report[1:6], ["DA:2,6", "DA:3,6", "DA:4,1", "DA:5,1", "LF:4"])
+
+    def test_json_source_spans_and_short_circuit_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            src = folder / "src"
+            src.mkdir()
+            source = src / "expr.rs"
+            source.write_text("α && b\n")
+            other = folder / "private.rs"
+            other.touch()
+            path = bytes(source)
+            data = b"".join([
+                record(1, 0, 1, 7, 3, path),
+                record(1, 3 << 62, 1, 7, 3, path + b"\0expr::both"),
+                record(1, 1 << 62, 1, 2, 0, path),
+                record(1, 2 << 62, 1, 2, 3, path),
+                record(1, (1 << 62) | 6, 1, 7, 0, path),
+                record(1, (2 << 62) | 6, 1, 7, 0, path),
+                record(1, 0, 1, 1, 10, bytes(other)),
+            ])
+            (folder / "sample").write_bytes(data)
+            workload = """import os
+from pathlib import Path
+for kind in ('RUSTFLAGS', 'RUSTDOCFLAGS'):
+    flags = os.environ['CARGO_ENCODED_' + kind].split(chr(31))
+    assert '-Zcoverage-options=condition' in flags
+for run in ('one', 'two'):
+    (Path(os.environ['RUSTLE_COVERAGE_DIR']) / ('regions.' + run)).write_bytes(Path('sample').read_bytes())
+"""
+            subprocess.run([sys.executable, SCRIPT, "--format", "json", "--source-root", "src",
+                            "--level", "condition", "-o", "summary.json", "--",
+                            sys.executable, "-c", workload], cwd=folder, check=True,
+                           env=dict(os.environ, RUSTFLAGS=""))
+            raw = (folder / "summary.json").read_text()
+            self.assertNotIn("private", raw)
+            result = json.loads(raw)
+            self.assertEqual(result["format"], "rustle-spans-v1")
+            item, = result["files"]
+            self.assertEqual(item["path"], "expr.rs")
+            self.assertEqual(item["functions"], [{"name": "expr::both", "line": 1, "hits": 6}])
+            self.assertEqual(item["regions"], [{"start_line": 1, "start_byte": 0,
+                                                "end_line": 1, "end_byte": 7, "hits": 6}])
+            left, right = item["branches"]
+            self.assertEqual(left, {"start_line": 1, "start_byte": 0, "end_line": 1,
+                                    "end_byte": 2, "block": 0, "true_hits": 0, "false_hits": 6,
+                                    "evaluated": 6, "never_evaluated": False})
+            self.assertEqual(right["block"], 1)
+            self.assertEqual(right["start_byte"], 6)
+            self.assertEqual(right["evaluated"], 0)
+            self.assertTrue(right["never_evaluated"])
