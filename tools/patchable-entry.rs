@@ -5,6 +5,7 @@ pub(crate) struct EntryPad {
     entry: u8,
     section: String,
     body: u32,
+    xray: bool,
     fentry: bool,
 }
 
@@ -12,12 +13,13 @@ impl EntryPad {
     pub(crate) fn new(
         options: &rustc_session::config::PatchableFunctionEntry,
         attr: Option<rustc_middle::middle::codegen_fn_attrs::PatchableFunctionEntry>,
+        xray: bool,
         fentry: bool,
         ibt: bool,
     ) -> Option<Self> {
         let mut prefix = options.prefix();
         let mut entry = options.entry();
-        if prefix == 0 && entry == 0 && attr.is_none() && !fentry && !ibt {
+        if prefix == 0 && entry == 0 && attr.is_none() && !xray && !fentry && !ibt {
             return None;
         }
         let mut section = options
@@ -33,17 +35,29 @@ impl EntryPad {
                 entry = attr.entry().unwrap_or(0);
             }
         }
-        (prefix != 0 || entry != 0 || fentry || ibt).then_some(Self {
+        (prefix != 0 || entry != 0 || xray || fentry || ibt).then_some(Self {
             ibt,
             prefix,
             entry,
             section,
             body: 0,
+            xray,
             fentry,
         })
     }
 
     pub(crate) fn assembly(self, body: &str) -> (String, String) {
+        if self.xray {
+            // Wide SysV functions expose an assembly adapter. The map
+            // belongs to this public entry alone, never the private body.
+            let entry = format!(
+                ".L{body}_xray:\n.byte 0xeb,0x09\n.fill 10,1,0x90\n\
+                 .pushsection xray_instr_map,\"ao\",@progbits,.L{body}_xray\n\
+                 .balign 8\n.quad .L{body}_xray - .\n.quad .L{body}_xray - .\n\
+                 .byte 0,1,2\n.zero 13\n.popsection\n"
+            );
+            return (".p2align 1\n".to_owned(), entry);
+        }
         let call = if self.fentry { "call __fentry__\n" } else { "" };
         let endbr = if self.ibt { "endbr64\n" } else { "" };
         if self.prefix == 0 && self.entry == 0 {
@@ -89,6 +103,12 @@ impl EntryPad {
             let entry = (self.body - self.entry_size()) as usize;
             bytes[entry..entry + 4].copy_from_slice(&ENDBR64);
         }
+        if self.xray {
+            // Skip nine NOPs. The twelfth byte is ordinary padding, so
+            // both the entry and the CLIF body can remain even-aligned.
+            let start = bytes.len() - 12;
+            bytes[start..start + 2].copy_from_slice(&[0xeb, 9]);
+        }
         if self.fentry {
             // Direct call before the first prologue instruction. x86 fentry
             // hooks preserve all incoming argument registers.
@@ -129,15 +149,29 @@ impl EntryPad {
             }
             relocs.push(reloc);
         }
+        if self.xray {
+            // The entry must be two-byte aligned even in shared .text.
+            // body is already rounded up to the code's minimum alignment.
+            let alignment = u64::from(self.body).next_power_of_two();
+            return module.define_function_bytes(id, alignment, &bytes, &relocs);
+        }
         module.define_function_bytes(id, u64::from(code.min_alignment), &bytes, &relocs)
     }
 
     fn call_size(&self) -> u32 {
-        if self.fentry { 5 } else { 0 }
+        if self.xray { 12 } else if self.fentry { 5 } else { 0 }
     }
 
     pub(crate) fn publish(self, product: &mut ObjectProduct, id: FuncId) {
         use cranelift_object::object::{RelocationFlags, SectionFlags, SectionKind, elf, write};
+
+        // XRay maps and patch tables both follow their function section
+        // through linker GC. Keep the flag conversion shared across object versions.
+        let link_order = |flags: &mut SectionFlags| {
+            if let SectionFlags::Elf { sh_flags, .. } = flags {
+                *sh_flags |= elf::SHF_LINK_ORDER;
+            }
+        };
 
         // DWARF and FDE relocations were resolved against the original CLIF
         // body. Calls and function pointers resolve against the entry symbol.
@@ -146,6 +180,26 @@ impl EntryPad {
         let entry_size = u64::from(self.entry_size());
         f.value -= entry_size;
         f.size += entry_size;
+        if self.xray {
+            let obj = &mut product.object;
+            let (text, start) = obj.symbol_section_and_offset(symbol).unwrap();
+            let map = obj.add_section(Vec::new(), b"xray_instr_map".to_vec(), SectionKind::ReadOnlyData);
+            link_order(obj.section_flags_mut(map));
+            let mut record = vec![0; 32];
+            // Entry, always instrumented, version 2. Each address is
+            // relative to its own field, with the same local text target.
+            record[16..19].copy_from_slice(&[0, 1, 2]);
+            obj.set_section_data(map, record, 8);
+            for offset in [0, 8] {
+                obj.add_relocation(map, write::Relocation {
+                    offset,
+                    symbol: text,
+                    addend: i64::try_from(start).unwrap(),
+                    flags: RelocationFlags::Elf { r_type: elf::R_X86_64_PC64 },
+                }).unwrap();
+            }
+            return;
+        }
         if self.fentry {
             use cranelift_object::object::{SymbolFlags, SymbolKind, SymbolScope};
             let offset = f.value + entry_size - 4;
@@ -186,9 +240,7 @@ impl EntryPad {
             product
                 .object
                 .add_section(Vec::new(), self.section.into_bytes(), SectionKind::Data);
-        if let SectionFlags::Elf { sh_flags, .. } = product.object.section_flags_mut(section) {
-            *sh_flags |= elf::SHF_LINK_ORDER;
-        }
+        link_order(product.object.section_flags_mut(section));
         product.object.set_section_data(section, vec![0; 8], 8);
         product
             .object

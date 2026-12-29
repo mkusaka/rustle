@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import runpy
+import struct
 import subprocess
 import sys
 import tempfile
@@ -115,3 +116,83 @@ with tempfile.TemporaryDirectory() as tmp:
                                 env=dict(env, RUSTLE_TRACE_FILE=str(bad)))
         if failed.returncode != 125 or b"Rustle trace output failed" not in failed.stderr:
             raise SystemExit("Native trace output failure was not propagated")
+
+
+# Entry-only XRay is separate from native callback tracing. Check the ELF
+# ABI on disk and run with inactive sleds, without linking a trace runtime.
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    env = dict(os.environ, RUSTC_BOOTSTRAP="1", LC_ALL="C")
+
+    def output(*args):
+        return subprocess.check_output(args, cwd=root, env=env, text=True, timeout=120)
+
+    (root / "sled.rs").write_text("""
+#![no_std]
+#![feature(instrument_fn)]
+#![allow(improper_ctypes_definitions)]
+use core::arch::x86_64::__m256i;
+#[unsafe(no_mangle)]
+pub extern "C" fn active(x: u64) -> u64 { x ^ 1 }
+#[unsafe(no_mangle)]
+#[instrument_fn = "off"]
+pub extern "C" fn inactive(x: u64) -> u64 { x ^ 2 }
+#[unsafe(no_mangle)]
+pub extern "C" fn discarded(x: u64) -> u64 { x ^ 3 }
+#[unsafe(no_mangle)]
+#[target_feature(enable = "avx2")]
+pub unsafe extern "C" fn wide(x: __m256i) -> __m256i { x }
+""")
+    (root / "sled.c").write_text("""
+#include <stdint.h>
+typedef uint64_t Vec __attribute__((vector_size(32)));
+extern uint64_t active(uint64_t), inactive(uint64_t);
+extern Vec wide(Vec);
+__attribute__((target("avx2"))) static int check_wide(void) {
+    Vec v = wide((Vec){1, 2, 3, 4});
+    return v[0] != 1 || v[1] != 2 || v[2] != 3 || v[3] != 4;
+}
+int main(void) {
+    if (active(43) != 42 || inactive(40) != 42) return 1;
+    return __builtin_cpu_supports("avx2") && check_wide();
+}
+""")
+    cmd = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Ccodegen-units=1",
+           "-Cpanic=abort", "--crate-type=lib", "-Zfunction-sections=yes",
+           "-Zinstrument-xray=always,skip-exit", "sled.rs"]
+    for conflict in ("-Zinstrument-mcount=fentry", "-Zpatchable-function-entry=5",
+                     "-Zcf-protection=branch"):
+        error = subprocess.run([*cmd, "--emit=obj", conflict], cwd=root, env=env,
+                               capture_output=True, timeout=60)
+        if error.returncode != 1 or b"-Zinstrument-xray is not supported" not in error.stderr:
+            raise SystemExit("XRay entry instrumentation did not reject conflicting options")
+    for level in (0, 3):
+        output(*cmd, "--emit=obj,asm", f"-Copt-level={level}")
+        output("as", "--64", "--fatal-warnings", "sled.s", "-o", "reassembled.o")
+        for obj in ("sled.o", "reassembled.o"):
+            if output("readelf", "-rW", obj).count("R_X86_64_PC64") < 6:
+                raise SystemExit("Missing XRay PC-relative relocations")
+            output("gcc", "-fuse-ld=bfd", "-pie", "-fPIE", "-Wl,--gc-sections,-z,text",
+                   "sled.c", obj, "-o", "probe")
+            output("./probe")
+            symbols = {line.split()[2]: int(line.split()[0], 16)
+                       for line in output("gcc-nm", "probe").splitlines() if len(line.split()) == 3}
+            sections = {row[1]: int(row[3], 16) for line in output("objdump", "-h", "probe").splitlines()
+                        if len(row := line.split()) > 3 and row[0].isdigit()}
+            output("objcopy", "--dump-section", "xray_instr_map=map.bin",
+                   "--dump-section", ".text=code.bin", "probe")
+            code = (root / "code.bin").read_bytes()
+            targets = []
+            for i, (sled, function, flags) in enumerate(struct.iter_unpack(
+                    "<qq16s", (root / "map.bin").read_bytes())):
+                base = sections["xray_instr_map"] + 32 * i
+                pc = base + sled
+                if pc % 2 or pc != base + 8 + function or flags != bytes([0, 1, 2]) + bytes(13):
+                    raise SystemExit("Incorrect XRay v2 entry metadata")
+                offset = pc - sections[".text"]
+                if code[offset:offset + 11] != b"\xeb\x09" + b"\x90" * 9:
+                    raise SystemExit("Incorrect XRay function entry")
+                targets.append(pc)
+            if sorted(targets) != sorted([symbols["active"], symbols["wide"]]):
+                raise SystemExit("Unexpected XRay entry, missing adapter or failed section GC")

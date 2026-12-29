@@ -108,6 +108,7 @@ fn rustle_check_interrupt<'tcx>(
         tcx.dcx().span_fatal(span, "x86-interrupt requires the baseline ISA without target features");
     }
     if sess.opts.unstable_opts.instrument_mcount != InstrumentMcount::Disabled
+        || sess.opts.unstable_opts.instrument_xray.as_ref().is_some_and(|x| !x.never)
     {
         tcx.dcx().span_fatal(span, "x86-interrupt does not support entry instrumentation");
     }

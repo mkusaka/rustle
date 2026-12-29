@@ -86,7 +86,8 @@ for `catch_unwind` and cleanup during panic.
 | Native function tracing | [Entry, return and tail events](#native-function-tracing) on matching staged compilers |
 | Native function, line, branch and condition coverage | [LCOV and source-span JSON](#native-source-coverage) with a matching portable host |
 | `-Cremark=clif-branch` or `-Cremark=all` | Report folded zero comparisons and known branches with source locations on the staged compiler. Other pass names are rejected. Quick is disabled for these requests. |
-| LLVM coverage, LLVM profiles, XRay, other sanitizers | Rejected to avoid silently omitting instrumentation |
+| XRay entry sleds | [Entry-only mode](#xray-entry-sleds) with a matching x86-64 GNU/Linux host |
+| LLVM coverage, LLVM profiles, other XRay modes and other sanitizers | Rejected to avoid silently omitting instrumentation |
 | Other compiler backends, custom linker selection or direct `--sysroot` flags | Rejected. Use `RUSTLE_SYSROOT` for a matching Rustle sysroot. |
 | Watch, nextest run, optional Rattle daemon | Supported with the native CLI |
 | Cargo configuration files | The native CLI reads the target directory through Cargo metadata. Cargo applies `rustflags` and the compiler wrapper validates the resulting arguments. |
@@ -288,8 +289,13 @@ The staged backend supports the small code model and defaults to global-dynamic
 TLS. On x86-64 GNU/Linux, use `-Ztls-model=initial-exec` for TLS available at
 process startup, including in startup-loaded shared libraries. Use
 `-Ztls-model=local-exec` only for TLS defined in the executable. Rustle rejects
-local-exec for shared-library outputs. Keep global-dynamic for libraries that
-may be loaded later with `dlopen`.
+local-exec for shared-library outputs.
+
+For libraries loaded later with `dlopen`, use the default or
+`-Ztls-model=local-dynamic`. Local-dynamic resolves the current module's TLS
+base and adds the variable's offset for local and hidden definitions.
+Imported, weak and exported symbols retain global-dynamic addressing because
+they can resolve in another module.
 
 For position-independent executables, use the default PIC model or specify
 `-Crelocation-model=pie`. Both use PIC addressing and let rustc select the
@@ -427,7 +433,22 @@ and `#[instrument_fn = "off"]`. Prebuilt dependencies and inlined calls
 have no separate events. The collector appends each event to a private
 file and exits with status 125 on I/O failure. Use short runs because logging
 changes timings and traces grow with call count. Review symbols before
-sharing. LLVM XRay sleds, runtime patching and XRay logs remain unsupported.
+sharing.
+
+## XRay entry sleds
+
+On a staged GNU/Linux x86-64 backend advertising `(rustle-xray-entry-v1)`,
+use `RUSTFLAGS="-Zinstrument-xray=always,skip-exit" cargo rustle build`
+to emit XRay entry sleds. Each instrumented function has a two-byte
+aligned jump over nine NOPs and a version 2 ELF `xray_instr_map` record.
+The program runs normally with the sleds inactive. Rustle does not supply
+a patching runtime or an XRay log writer. Use the native trace runner
+above for immediate event collection.
+
+This mode excludes naked functions and `#[instrument_fn = "off"]`.
+It rejects exit instrumentation, loop and instruction thresholds, JIT,
+and combinations with patchable entries, mcount or CET. Disabled
+instrumentation remains available with `-Zinstrument-xray=never`.
 
 ## Native CLIF LTO
 

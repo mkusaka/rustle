@@ -20,7 +20,7 @@ replace("            internal_target_features: UnordSet::from_iter(target_featur
             } else {
                 UnordSet::from_iter(target_features)
             },""")
-replace("Cranelift version: {}", "Cranelift version: {} (rustle-static-reloc-v1) (rustle-tls-exec-v1)")
+replace("Cranelift version: {}", "Cranelift version: {} (rustle-static-reloc-v1) (rustle-tls-exec-v1) (rustle-tls-ld-v1)")
 anchor = "    fn init(&mut self, sess: &EarlySession) -> CodegenBackendInit {"
 replace(anchor, anchor + """
         // Reject incompatible requests before rustc can publish metadata.
@@ -34,9 +34,9 @@ replace(anchor, anchor + """
                 sess.dcx().fatal("Rustle supports -Crelocation-model=pic, pie, default or static");
             }
             if !matches!(sess.opts.unstable_opts.tls_model,
-                None | Some(TlsModel::GeneralDynamic | TlsModel::InitialExec | TlsModel::LocalExec))
+                None | Some(TlsModel::GeneralDynamic | TlsModel::LocalDynamic | TlsModel::InitialExec | TlsModel::LocalExec))
             {
-                sess.dcx().fatal("Rustle supports -Ztls-model=global-dynamic, initial-exec or local-exec");
+                sess.dcx().fatal("Rustle supports -Ztls-model=global-dynamic, local-dynamic, initial-exec or local-exec");
             }
             if sess.tls_model() == TlsModel::LocalExec
                 && rustle_shared_output(&sess.opts.crate_types)
@@ -80,9 +80,10 @@ replace("    fn print_version(&self) {", """
 anchor = "        if config.jit_mode && !sess.opts.output_types.should_codegen() {"
 replace(anchor, """        if config.jit_mode && sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
             && matches!(sess.tls_model(),
-            rustc_target::spec::TlsModel::InitialExec | rustc_target::spec::TlsModel::LocalExec)
+            rustc_target::spec::TlsModel::LocalDynamic | rustc_target::spec::TlsModel::InitialExec
+                | rustc_target::spec::TlsModel::LocalExec)
         {
-            sess.dcx().fatal("Rustle executable TLS models require object emission");
+            sess.dcx().fatal("Rustle non-default TLS models require object emission");
         }
 """ + anchor)
 # The crate type can also be supplied through source attributes.
@@ -94,6 +95,14 @@ replace(anchor, anchor + """
         {
             tcx.dcx().fatal("local-exec TLS cannot be linked into a shared library");
         }""")
+base = source.with_name("base.rs")
+body = base.read_text()
+anchor = "    func.signature = sig;"
+if body.count(anchor) != 1:
+    raise SystemExit("Unexpected Cranelift function initialization")
+base.write_text(body.replace(anchor, anchor + """
+    func.rustle_local_dynamic = tcx.sess.tls_model() == rustc_target::spec::TlsModel::LocalDynamic
+        && tcx.sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu";"""))
 aot = source.with_name("driver") / "aot.rs"
 module = aot.read_text()
 anchor = "ObjectModule::new(builder)"
@@ -104,6 +113,7 @@ aot.write_text(module.replace(anchor, """{
             let module = ObjectModule::new(builder);
             if tcx.sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu" {
                 match tcx.sess.tls_model() {
+                    TlsModel::LocalDynamic => module.rustle_local_dynamic(),
                     TlsModel::InitialExec => module.rustle_initial_exec(),
                     TlsModel::LocalExec => module.rustle_local_exec(),
                     _ => module,

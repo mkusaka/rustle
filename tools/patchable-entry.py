@@ -18,6 +18,9 @@ module = "unwind_module.rs"
 replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-pfe-v1)")
 anchor = "    let target_tuple = crate::target_tuple(sess);"
 replace("lib.rs", anchor, anchor + """
+    if jit && sess.opts.unstable_opts.instrument_xray.as_ref().is_some_and(|x| !x.never) {
+        sess.dcx().fatal("XRay entries require ahead-of-time code generation");
+    }
     if sess.opts.unstable_opts.patchable_function_entry != Default::default()
         && (jit || !rustle_can_pad(sess))
     {
@@ -55,9 +58,15 @@ replace(driver, "                let flags = tcx.codegen_instance_attrs(instance
 # Wide vectors and x87 returns have a public assembly entry in front of a
 # private CLIF body. Publish a single record for the address callers use.
 anchor = "                if let Some(body) = crate::abi::wide_body(tcx, instance) {"
-replace(driver, anchor, """                let mut entry_pad = crate::unwind_module::EntryPad::new(
+replace(driver, anchor, """                let xray = tcx.sess.opts.unstable_opts.instrument_xray.as_ref().is_some_and(|x| !x.never)
+                    && !matches!(attrs.instrument_fn, Some(rustc_attr_ir::InstrumentFnAttr::Off));
+                if xray && attrs.patchable_function_entry.is_some() {
+                    tcx.dcx().fatal("XRay entry instrumentation conflicts with patchable function entries");
+                }
+                let mut entry_pad = crate::unwind_module::EntryPad::new(
                     &tcx.sess.opts.unstable_opts.patchable_function_entry,
                     attrs.patchable_function_entry,
+                    xray,
                     matches!(tcx.sess.opts.unstable_opts.instrument_mcount,
                              rustc_session::config::InstrumentMcount::Fentry(_))
                         && !matches!(attrs.instrument_fn, Some(rustc_attr_ir::InstrumentFnAttr::Off)),

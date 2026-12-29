@@ -503,7 +503,12 @@ fn check_driver_flags<'a>(
             }
             "codegen-emit-retag" => !has("(rustle-retag-v1)"),
             "jump-tables" => disabled && !has("(rustle-switch-v1)"),
-            "instrument-xray" => !disabled && setting != "never",
+            "instrument-xray" => {
+                !disabled
+                    && setting != "never"
+                    && (!has("(rustle-xray-entry-v1)")
+                        || !matches!(setting, "always,skip-exit" | "skip-exit,always"))
+            }
             "instrument-coverage" => !disabled && setting != "0" && !has("(rustle-cov-v1)"),
             "debuginfo-compression" => {
                 setting != "none"
@@ -550,6 +555,7 @@ fn check_driver_flags<'a>(
     }
     match tls_model {
         "global-dynamic" => {}
+        "local-dynamic" if has("(rustle-tls-ld-v1)") => {}
         "initial-exec" | "local-exec" if has("(rustle-tls-exec-v1)") => {}
         _ => return Err("Unsupported TLS model for this Cranelift backend".into()),
     }

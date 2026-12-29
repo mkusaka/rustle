@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 
 path = Path(sys.argv[1]) / "src/lib.rs"
-text = path.read_text().replace("Cranelift version: {}", "Cranelift version: {} (rustle-lsan-v1) (rustle-remark-v1)")
+text = path.read_text().replace("Cranelift version: {}", "Cranelift version: {} (rustle-lsan-v1) (rustle-remark-v1) (rustle-xray-entry-v1)")
 anchor = "        // Set `config` if not already set."
 if text.count(anchor) != 1:
     raise SystemExit("Cranelift backend init changed")
@@ -54,7 +54,14 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
             (cg.linker_plugin_lto.enabled(), "-Clinker-plugin-lto"),
             (!cg.passes.is_empty(), "-Cpasses"),
             (!sess.sanitizers().is_empty() && !system_lsan, "-Zsanitizer"),
-            (z.instrument_xray.as_ref().is_some_and(|x| !x.never), "-Zinstrument-xray"),
+            (z.instrument_xray.as_ref().is_some_and(|x| !x.never && !(
+                x.always && x.skip_exit && !x.skip_entry && !x.ignore_loops
+                && x.instruction_threshold.is_none()
+                && z.patchable_function_entry == Default::default()
+                && matches!(z.instrument_mcount, rustc_session::config::InstrumentMcount::Disabled)
+                && matches!(z.cf_protection, rustc_session::config::CFProtection::None)
+                && sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
+            )), "-Zinstrument-xray"),
             (z.thinlto == Some(true), "-Zthinlto"),
             (z.dylib_lto, "-Zdylib-lto"),
             (z.split_lto_unit == Some(true), "-Zsplit-lto-unit"),

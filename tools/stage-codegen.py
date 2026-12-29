@@ -36,29 +36,47 @@ def replace(path, anchor, new):
 # function's choice. Preserve the VersionMarker as the first field.
 f = "ir/function.rs"
 replace(f, "    pub version_marker: VersionMarker,", """    pub version_marker: VersionMarker,
+    /// Reserve space for ELF local-dynamic TLS addressing before layout.
+    pub rustle_local_dynamic: bool,
     /// Optional x86-64 external return thunk.
     pub rustle_return: Option<UserExternalNameRef>,
     /// Optional x86-64 indirect thunk and CS prefix.
     pub rustle_indirect: Option<(UserExternalNameRef, bool)>,""")
-replace(f, "                signature: sig,", "                rustle_return: None,\n                rustle_indirect: None,\n                signature: sig,")
-replace(f, "        self.signature.clear(CallConv::Fast);", """        self.rustle_return = None;
+replace(f, "                signature: sig,", "                rustle_local_dynamic: false,\n                rustle_return: None,\n                rustle_indirect: None,\n                signature: sig,")
+replace(f, "        self.signature.clear(CallConv::Fast);", """        self.rustle_local_dynamic = false;
+        self.rustle_return = None;
         self.rustle_indirect = None;
         self.signature.clear(CallConv::Fast);""")
 f = "isa/x64/inst/mod.rs"
 replace(f, "pub struct EmitInfo {", """pub struct EmitInfo {
+    pub(super) rustle_local_dynamic: bool,
     pub(super) rustle_return: Option<crate::ir::UserExternalNameRef>,
     pub(super) rustle_indirect: Option<(crate::ir::UserExternalNameRef, bool)>,""")
-replace(f, "Self { flags, isa_flags }", "Self { flags, isa_flags, rustle_return: None, rustle_indirect: None }")
+replace(f, "Self { flags, isa_flags }", "Self { flags, isa_flags, rustle_local_dynamic: false, rustle_return: None, rustle_indirect: None }")
 # A callee-pop return may expand into two moves, stack adjustment and JMP.
 replace(f, "fn worst_case_size() -> CodeOffset {\n        15", "fn worst_case_size() -> CodeOffset {\n        24")
 f = "isa/x64/mod.rs"
 anchor = "        let emit_info = EmitInfo::new(self.flags.clone(), self.x64_flags.clone());"
 replace(f, anchor, anchor.replace("let emit_info", "let mut emit_info") + """
+        emit_info.rustle_local_dynamic = func.rustle_local_dynamic;
         emit_info.rustle_return = func.rustle_return;
         emit_info.rustle_indirect = func.rustle_indirect;""")
 # Use an actual direct jump with a relocation while the machine-code buffer
 # is open. Branch layout, unwind records and debug offsets see its real size.
 f = "isa/x64/inst/emit.rs"
+# Local-dynamic needs 19 bytes, three more than the TLSGD linker template.
+# Reserve these here so branch relaxation, unwind and debug offsets include
+# them. Leave every other model's template and instruction size unchanged.
+anchor = """                &ExternalName::LibCall(LibCall::ElfTlsGetAddr),
+                -4,
+            );
+            sink.put4(0); // offset"""
+replace(f, anchor, anchor + """
+            if info.rustle_local_dynamic {
+                sink.put1(0x90);
+                sink.put1(0x90);
+                sink.put1(0x90);
+            }""")
 anchor = "        Inst::External { inst } => {\n            let frame = state.frame_layout();"
 replace(f, anchor, """        Inst::External { inst: inst @ (AsmInst::retq_zo(_) | AsmInst::retq_i(_)) }
             if info.rustle_return.is_some() => {
@@ -135,7 +153,7 @@ replace(f, anchor, anchor + """
         let mut body = std::borrow::Cow::Borrowed(bytes);
         let relocs = match self.rustle_tls {
             Some(model) if relocs.iter().any(rustle_is_tlsgd) => {
-                rustle_relax_tls(model, body.to_mut(), relocs)?
+                rustle_relax_tls(model, &self.declarations, body.to_mut(), relocs)?
             }
             _ => relocs,
         };

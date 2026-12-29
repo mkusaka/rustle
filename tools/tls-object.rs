@@ -2,11 +2,18 @@
 // Rustle functions with extra entry bytes reach define_function_inner.
 #[derive(Clone, Copy)]
 enum RustleTls {
+    LocalDynamic,
     InitialExec,
     LocalExec,
 }
 
 impl ObjectModule {
+    /// Select the x86-64 ELF local-dynamic model for nonpreemptible TLS.
+    pub fn rustle_local_dynamic(mut self) -> Self {
+        self.rustle_tls = Some(RustleTls::LocalDynamic);
+        self
+    }
+
     /// Select the x86-64 ELF initial-exec TLS sequence for this object.
     pub fn rustle_initial_exec(mut self) -> Self {
         self.rustle_tls = Some(RustleTls::InitialExec);
@@ -26,6 +33,7 @@ fn rustle_is_tlsgd(record: &ObjectRelocRecord) -> bool {
 
 fn rustle_relax_tls(
     model: RustleTls,
+    declarations: &ModuleDeclarations,
     bytes: &mut [u8],
     relocs: Vec<ObjectRelocRecord>,
 ) -> Result<Vec<ObjectRelocRecord>, ModuleError> {
@@ -43,7 +51,7 @@ fn rustle_relax_tls(
             out.push(tls);
             continue;
         }
-        let call = input.next().ok_or_else(invalid)?;
+        let mut call = input.next().ok_or_else(invalid)?;
         let start = tls.offset.checked_sub(4).ok_or_else(invalid)? as usize;
         if tls.addend != -4
             || !matches!(tls.name, ModuleRelocTarget::User { namespace: 1, .. })
@@ -61,14 +69,46 @@ fn rustle_relax_tls(
         {
             return Err(invalid());
         }
-        let code = bytes.get_mut(start..start + 16).ok_or_else(invalid)?;
-        if &*code != GD.as_slice() {
+        let len = if matches!(model, RustleTls::LocalDynamic) { 19 } else { 16 };
+        let code = bytes.get_mut(start..start + len).ok_or_else(invalid)?;
+        if code[..16] != GD {
             return Err(invalid());
         }
-        // movq %fs:0, %rax. Keep the TLS symbol, drop __tls_get_addr.
-        code[..9].copy_from_slice(&[0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0]);
-        tls.offset = call.offset;
         match model {
+            RustleTls::LocalDynamic => {
+                let decl = declarations.get_data_decl(DataId::from_name(&tls.name));
+                if !decl.tls {
+                    return Err(invalid());
+                }
+                // The module ID in TLSLD is always our own. An imported,
+                // weak or interposable symbol can resolve in another DSO.
+                if !matches!(decl.linkage, Linkage::Local | Linkage::Hidden) {
+                    out.extend([tls, call]);
+                    continue;
+                }
+                if code[16..] != [0x90; 3] {
+                    return Err(invalid());
+                }
+                // lea symbol@tlsld(%rip), %rdi
+                // call __tls_get_addr@PLT
+                // lea symbol@dtpoff(%rax), %rax
+                code.copy_from_slice(&[
+                    0x48, 0x8d, 0x3d, 0, 0, 0, 0,
+                    0xe8, 0, 0, 0, 0,
+                    0x48, 0x8d, 0x80, 0, 0, 0, 0,
+                ]);
+                tls.offset -= 1;
+                tls.flags = RelocationFlags::Elf { r_type: elf::R_X86_64_TLSLD };
+                call.offset -= 4;
+                let offset = ObjectRelocRecord {
+                    offset: call.offset + 7,
+                    name: tls.name.clone(),
+                    flags: RelocationFlags::Elf { r_type: elf::R_X86_64_DTPOFF32 },
+                    addend: 0,
+                };
+                out.extend([tls, call, offset]);
+                continue;
+            }
             RustleTls::InitialExec => {
                 // addq symbol@gottpoff(%rip), %rax
                 code[9..12].copy_from_slice(&[0x48, 0x03, 0x05]);
@@ -81,6 +121,9 @@ fn rustle_relax_tls(
                 tls.addend = 0;
             }
         }
+        // movq %fs:0, %rax. Executable models don't need a resolver.
+        code[..9].copy_from_slice(&[0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0]);
+        tls.offset = call.offset;
         out.push(tls);
     }
     Ok(out)

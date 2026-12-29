@@ -19,7 +19,10 @@ with tempfile.TemporaryDirectory() as tmp:
     for flag in (
         "-Cprofile-generate", "-Cprofile-use=probe.rs", "-Cprofile-sample-use=probe.rs",
         "-Clinker-plugin-lto", "-Cpasses=unavailable", "-Zsanitizer=address", "-Zsanitizer=leak",
-        "-Zinstrument-xray=always",
+        "-Zinstrument-xray=always", "-Zinstrument-xray=skip-exit",
+        "-Zinstrument-xray=always,skip-entry,skip-exit",
+        "-Zinstrument-xray=always,skip-exit,ignore-loops",
+        "-Zinstrument-xray=always,skip-exit,instruction-threshold=7",
         *(() if z_outputs else ("-Zthinlto", "-Zdylib-lto")),
         "-Zllvm-plugins=unavailable", "-Zllvm-time-trace", "-Zprint-llvm-passes",
         "-Ztime-llvm-passes", "-Zverify-llvm-ir",

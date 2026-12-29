@@ -217,7 +217,7 @@ fn rustle_print_target(
         PrintKind::TlsModels if portable => {
             out.push_str("Available TLS models:\n    global-dynamic\n");
             if sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu" {
-                out.push_str("    initial-exec\n    local-exec\n");
+                out.push_str("    local-dynamic\n    initial-exec\n    local-exec\n");
             }
             out.push('\n');
         }

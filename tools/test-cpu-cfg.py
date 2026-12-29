@@ -49,6 +49,101 @@ fn main() {
 """
 
 
+def check_tls_ld(cmd, env):
+    source = """
+#![no_std]
+#![feature(thread_local)]
+#[thread_local] static mut FIRST: u64 = 5;
+#[thread_local] static mut SECOND: u64 = 19;
+#[thread_local] #[unsafe(no_mangle)] pub static mut EXPOSED: u64 = 67;
+unsafe extern "C" { #[thread_local] static mut OTHER: u64; }
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn first() -> *mut u64 { &raw mut FIRST }
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn second() -> *mut u64 { &raw mut SECOND }
+#[unsafe(no_mangle)]
+pub extern "C" fn imported() -> *mut u64 { &raw mut OTHER }
+#[unsafe(no_mangle)]
+pub extern "C" fn exposed() -> *mut u64 { &raw mut EXPOSED }
+"""
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        (root / "caller.c").write_text("""
+#include <assert.h>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdint.h>
+_Thread_local uint64_t OTHER = 17;
+#ifdef LOAD
+_Thread_local uint64_t EXPOSED = 71;
+static pthread_barrier_t ready;
+typedef uint64_t *(*getter)(void);
+static getter first, second, imported, exposed;
+#else
+extern _Thread_local uint64_t EXPOSED;
+extern uint64_t *first(void), *second(void), *imported(void), *exposed(void);
+#endif
+static void check(uint64_t value) {
+    assert(first() != second() && *first() == 5 && *second() == 19);
+    assert(imported() == &OTHER && *imported() == 17 && exposed() == &EXPOSED);
+    *first() = value;
+    *second() = value + 1;
+    *imported() = value + 2;
+}
+static void *child(void *unused) {
+#ifdef LOAD
+    pthread_barrier_wait(&ready);
+#endif
+    check(99);
+    return NULL;
+}
+int main(void) {
+    pthread_t thread;
+#ifdef LOAD
+    // Force glibc to allocate a new TLS block for a thread that predates the DSO.
+    assert(!pthread_barrier_init(&ready, NULL, 2));
+    assert(!pthread_create(&thread, NULL, child, NULL));
+    void *dso = dlopen("./libtlsld.so", RTLD_NOW | RTLD_LOCAL);
+    assert(dso);
+    first = (getter)dlsym(dso, "first");
+    second = (getter)dlsym(dso, "second");
+    imported = (getter)dlsym(dso, "imported");
+    exposed = (getter)dlsym(dso, "exposed");
+    assert(first && second && imported && exposed);
+#endif
+    check(42);
+#ifdef LOAD
+    pthread_barrier_wait(&ready);
+#else
+    assert(!pthread_create(&thread, NULL, child, NULL));
+#endif
+    assert(!pthread_join(thread, NULL));
+    assert(*first() == 42 && *second() == 43 && OTHER == 44);
+}
+""")
+        options = dict(cwd=folder, env=env, check=True, timeout=30)
+        gcc = ["gcc", "-fuse-ld=bfd", "-Wl,-z,text"]
+        subprocess.run([*cmd, "--edition=2024", "--crate-type=lib", "-Cpanic=abort", "-Ccodegen-units=1",
+                        "-Crelocation-model=pic", "-Ztls-model=local-dynamic", "-Zpatchable-function-entry=8,2",
+                        "--emit=obj=tlsld.o,asm=tlsld.s", "-"],
+                       cwd=folder, input=source, text=True, env=env, check=True, timeout=120)
+        subprocess.run(["as", "--64", "--fatal-warnings", "tlsld.s", "-o", "roundtrip.o"], **options)
+        for obj in ("tlsld.o", "roundtrip.o"):
+            relocs = subprocess.run(["readelf", "-Wr", obj], text=True, capture_output=True, **options).stdout
+            if relocs.count("R_X86_64_TLSLD ") != 2 or relocs.count("R_X86_64_DTPOFF32 ") != 2:
+                raise SystemExit(f"Missing local-dynamic TLS relocations in {obj}")
+            for symbol in ("OTHER", "EXPOSED"):
+                if not re.search(rf"R_X86_64_TLSGD +[0-9a-fA-F]+ +{symbol} - 4", relocs):
+                    raise SystemExit(f"Non-local TLS {symbol} lost dynamic resolution in {obj}")
+            # BFD can relax the LD sequence in the PIE. Exercise the original resolver in a DSO too.
+            subprocess.run([*gcc, "-shared", obj, "-o", "libtlsld.so"], **options)
+            for link in ([obj], ["-DLOAD", "-Wl,-E", "-ldl"]):
+                subprocess.run([*gcc, "-pthread", "-pie", "caller.c", *link, "-o", "caller"], **options)
+                subprocess.run([root / "caller"], **options)
+
+
 def check_tls_exec(cmd, env):
     source = """
 #![no_std]
@@ -117,7 +212,7 @@ def check_models(cmd, env):
     for query, expected in (
         ("stack-protector-strategies", ["all", "strong", "none"]),
         ("relocation-models", ["pic", "default", "pie", "static"]),
-        ("tls-models", ["global-dynamic", "initial-exec", "local-exec"]),
+        ("tls-models", ["global-dynamic", "local-dynamic", "initial-exec", "local-exec"]),
         ("code-models", ["small"]),
     ):
         out = subprocess.check_output([*cmd, "-Zunstable-options", "--print=" + query],
@@ -190,7 +285,6 @@ int main(void) {
             (["-Crelocation-model=static", "-Ccode-model=large"], "-Ccode-model=small"),
             (["-Ccode-model=medium"], "-Ccode-model=small"),
             (["-Crelocation-model=dynamic-no-pic"], "-Crelocation-model=pic"),
-            (["-Ztls-model=local-dynamic"], "-Ztls-model=global-dynamic"),
             (["-Ztls-model=emulated"], "-Ztls-model=global-dynamic"),
             (["-Ztls-model=local-exec", "--crate-type=cdylib"], "local-exec TLS cannot"),
         ):
@@ -233,6 +327,7 @@ def check(compiler, backend):
 
     check_models(cmd, env)
     check_tls_exec(cmd, env)
+    check_tls_ld(cmd, env)
     check_float_abi(cmd, env)
 
     def cfg(cpu, *extra):

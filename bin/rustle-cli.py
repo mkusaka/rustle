@@ -253,7 +253,9 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                     and (not mcount or setting not in ("", "yes", "on", "true", "y")))
                 or (key == "codegen-emit-retag" and "(rustle-retag-v1)" not in markers)
                 or (key == "jump-tables" and disabled and "(rustle-switch-v1)" not in markers)
-                or (key == "instrument-xray" and not disabled and setting != "never")
+                or (key == "instrument-xray" and not disabled and setting != "never"
+                    and ("(rustle-xray-entry-v1)" not in markers
+                         or setting not in ("always,skip-exit", "skip-exit,always")))
                 or (key == "instrument-coverage" and not disabled and setting != "0" and "(rustle-cov-v1)" not in markers)
                 or (key == "debuginfo-compression" and setting != "none"
                     and ("(rustle-dwarf-v1)" not in markers or setting not in ("zlib", "zstd")))
@@ -278,7 +280,8 @@ def check_clif_flags(flags, env, *, rustdoc=False):
     if relocation == "static" and "(rustle-static-reloc-v1)" not in markers:
         raise Error("Static relocation needs a matching backend")
     if tls_model != "global-dynamic" and not (
-        tls_model in ("initial-exec", "local-exec") and "(rustle-tls-exec-v1)" in markers
+        (tls_model == "local-dynamic" and "(rustle-tls-ld-v1)" in markers)
+        or (tls_model in ("initial-exec", "local-exec") and "(rustle-tls-exec-v1)" in markers)
     ):
         raise Error("Unsupported TLS model for this Cranelift backend")
     if (obj or assembly) and (local_lto or dylib_lto) and "(rustle-z-output-v1)" not in markers:
