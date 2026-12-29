@@ -133,7 +133,9 @@ fn plain_codegen(s: &Session) -> bool {
         && opts.patchable_function_entry == Default::default()
         && opts.debuginfo_compression == rustc_session::config::DebugInfoCompression::None
         && (s.opts.debuginfo == rustc_session::config::DebugInfo::None
-            || s.split_debuginfo() == rustc_target::spec::SplitDebuginfo::Off)
+            // Quick's line program and compilation unit both use DWARF 4.
+            || (s.split_debuginfo() == rustc_target::spec::SplitDebuginfo::Off
+                && s.dwarf_version() == 4))
         && !opts.emit_stack_sizes
         && s.stack_protector() == StackProtector::None
 }

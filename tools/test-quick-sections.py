@@ -42,6 +42,7 @@ def check(host, env):
             return result
 
         for step, expected in (("plain", 1), ("shifted", 1), ("annotated", 0), ("restored", 1),
+                               ("dwarf5", 0), ("dwarf4", 1),
                                ("release", 1), ("static", 1), ("small", 1), ("global", 0)):
             annotation = ANNOTATED if step == "annotated" else ""
             source = SOURCE.replace("fn regular", annotation + "fn regular")
@@ -53,6 +54,10 @@ def check(host, env):
                 flags.append("-Crelocation-model=static")
                 if step == "small":
                     flags.append("-Ccode-model=small")
+            if step in ("dwarf5", "dwarf4"):
+                flags.append("-Zdwarf-version=5")
+                if step == "dwarf4":
+                    flags.append("-Cdwarf-version=4")
             flags += ["-Cdebuginfo=2", f"--remap-path-prefix={root}=mapped"]
             level = 3 if step == "release" else 1
             result = run(host / "bin/rustc", "--edition=2024", "quick.rs", "--sysroot",

@@ -115,6 +115,151 @@ unsized-locals/track-caller-vtable-shim.rs
 unsized-locals/unsized-exprs-rpass.rs
 unsized-locals/unsized-index.rs
 unsized-locals/unsized-parameters.rs
+async-await/async-closures/c-fn-ptr-asyncfn.rs
+async-await/async-closures/type-name.rs
+async-await/async-fn-size-moved-locals.rs
+async-await/async-fn-size-uninit-locals.rs
+async-await/context-is-sorta-unwindsafe.rs
+async-await/for-await-passthrough.rs
+async-await/future-sizes/future-as-arg.rs
+async-await/interior-with-const-generic-expr.rs
+async-await/issue-73137.rs
+async-await/issues/issue-55809.rs
+async-await/multiple-lifetimes/elided.rs
+async-await/multiple-lifetimes/fn-ptr.rs
+async-await/multiple-lifetimes/named.rs
+async-await/multiple-lifetimes/partial-relation.rs
+async-await/multiple-lifetimes/ret-impl-trait-fg.rs
+async-await/multiple-lifetimes/variance.rs
+codegen/StackColoring-not-blowup-stack-issue-40883.rs
+codegen/adt-nested-match-misopt.rs
+codegen/alias-uninit-value.rs
+codegen/arm-collect-into-vec-codegen-regression.rs
+codegen/assign-expr-unit-type.rs
+codegen/bitvec-to-bools-opt-miscompile.rs
+codegen/box-deref-segfault-misopt.rs
+codegen/box-str-drop-glue.rs
+codegen/correctly-monomorphize-generic-drop-impl.rs
+codegen/dont-miscompile-enums.rs
+codegen/dont-roundup-dst-prefix-size-to-alignment.rs
+codegen/dynamic-size-of-prefix-correctly-36278.rs
+codegen/issue-101585-128bit-repeat.rs
+codegen/issue-16602-1.rs
+codegen/issue-16602-2.rs
+codegen/issue-16602-3.rs
+codegen/issue-27859.rs
+codegen/issue-55976.rs
+codegen/llvm-miscompile-metadata-invalidation-36023.rs
+codegen/match-enum-range-metadata-misopt.rs
+codegen/mono-respects-abi-alignment.rs
+codegen/nested-enum-match-optimization-15793.rs
+codegen/no-codegen-blowup-in-deeply-nested-struct.rs
+codegen/output-slot-init-vs-noninit.rs
+codegen/rvalue-mut-ref-box-drop.rs
+codegen/shift-right-operand-mutation.rs
+codegen/sret-aliasing-rules.rs
+codegen/static-array-comparison-7012.rs
+codegen/trait-objects-slice-coercion.rs
+coroutine/addassign-yield.rs
+coroutine/async_gen_fn_iter.rs
+coroutine/borrow-in-tail-expr.rs
+coroutine/discriminant.rs
+coroutine/drop-track-addassign-yield.rs
+coroutine/gen_fn_iter.rs
+coroutine/issue-44197.rs
+coroutine/issue-52398.rs
+coroutine/issue-57084.rs
+coroutine/issue-69039.rs
+coroutine/issue-93161.rs
+coroutine/iterator-count.rs
+coroutine/live-upvar-across-yield.rs
+coroutine/match-bindings.rs
+coroutine/nested_coroutine.rs
+coroutine/niche-in-coroutine.rs
+coroutine/other-attribute-on-gen.rs
+coroutine/overlap-locals.rs
+coroutine/postfix-yield.rs
+coroutine/reborrow-mut-upvar.rs
+coroutine/resume-arg-size.rs
+coroutine/resume-live-across-yield.rs
+coroutine/static-coroutine.rs
+coroutine/too-live-local-in-immovable-gen.rs
+coroutine/uninhabited-field.rs
+coroutine/yield-in-args-rev.rs
+coroutine/yield-in-initializer.rs
+coroutine/yield-subtype.rs
+drop/box-conditional-drop-allocator.rs
+drop/box-drop-unused-value-statement-regression.rs
+drop/conditional-drop-10734.rs
+drop/destructor-run-for-expression-4734.rs
+drop/destructor-run-for-let-ignore-6892.rs
+drop/drop-count-assertion-16151.rs
+drop/drop-immediate-non-box-ty-9446.rs
+drop/drop-in-for-loop-destructure.rs
+drop/drop-noncopyable-raw-pointer.rs
+drop/drop-on-empty-block-exit.rs
+drop/drop-on-ret.rs
+drop/drop-on-untaken-arm-raw-ptr.rs
+drop/drop-on-untaken-arm.rs
+drop/drop-order-comparisons-let-chains.rs
+drop/drop-scope-exit.rs
+drop/drop-trait-generic.rs
+drop/drop-trait.rs
+drop/drop-uninhabited-enum.rs
+drop/drop-value-by-method.rs
+drop/drop-with-trait-bound-calls-method-on-self.rs
+drop/drop-with-type-ascription-1.rs
+drop/drop-with-type-ascription-2.rs
+drop/dropck-eyepatch-reorder.rs
+drop/dropck-eyepatch.rs
+drop/dropck_legal_cycles.rs
+drop/dropflag-reinit-in-loop.rs
+drop/dst-coerce-unsized-drop.rs
+drop/enum-drop-impl-15063.rs
+drop/for-expr-temporary-drop-scope.rs
+drop/generic-drop-trait-bound-15858.rs
+drop/if-let-guards-2.rs
+drop/issue-21486.rs
+drop/issue-23338-ensure-param-drop-order.rs
+drop/issue-23611-enum-swap-in-drop.rs
+drop/issue-2734.rs
+drop/issue-2735-2.rs
+drop/issue-2735-3.rs
+drop/issue-2735.rs
+drop/issue-30018-nopanic.rs
+drop/issue-48962.rs
+drop/issue-90752-raw-ptr-shenanigans.rs
+drop/issue-90752.rs
+drop/issue-979.rs
+drop/multiple-drop-safe-code-25549.rs
+drop/nested-return-drop-order.rs
+drop/no-drop-flag-size.rs
+drop/nondrop-cycle.rs
+drop/or-pattern-drop-order.rs
+drop/rc-trait-object-double-drop.rs
+drop/same-alloca-reassigned-match-binding-16151.rs
+drop/static-issue-17302.rs
+drop/struct-field-drop-order.rs
+drop/trait-object-drop-10802.rs
+union/union-align.rs
+union/union-backcomp.rs
+union/union-const-codegen.rs
+union/union-const-eval-field.rs
+union/union-derive-rpass.rs
+union/union-drop-assign.rs
+union/union-drop.rs
+union/union-inherent-method.rs
+union/union-macro.rs
+union/union-manuallydrop-rpass.rs
+union/union-modification.rs
+union/union-nodrop.rs
+union/union-nonzero.rs
+union/union-overwrite.rs
+union/union-packed.rs
+union/union-pat-refutability.rs
+union/union-trait-impl.rs
+union/union-transmute.rs
+union/union_destructure.rs
 """.split()
 
 # Extra cases require one of two shared upstream files, or a revision.
@@ -280,9 +425,12 @@ def compare(case, sources, host, product):
         if simd:
             (root / "auxiliary").mkdir()
             (root / "auxiliary/minisimd.rs").write_bytes(sources["auxiliary/minisimd.rs"])
+        # The async closure test asserts the full type name, including the
+        # crate name assigned by compiletest from the original file stem.
+        binary = "type_name" if name == "async-await/async-closures/type-name.rs" else "ui_probe"
         (root / "Cargo.toml").write_text(
             f'[package]\nname="ui_probe"\nversion="0.1.0"\nedition="{year}"\n[workspace]\n'
-            f'[[bin]]\nname="ui_probe"\npath="{main}"\n')
+            f'[[bin]]\nname="{binary}"\npath="{main}"\n')
         (root / "Cargo.lock").write_text(
             'version = 4\n\n[[package]]\nname = "ui_probe"\nversion = "0.1.0"\n')
         control = {key: val for key, val in os.environ.items()
