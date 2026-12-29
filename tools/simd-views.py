@@ -65,3 +65,42 @@ if source.count(anchor) != 1:
     raise SystemExit("Unexpected stack realignment")
 path.write_text(source.replace(anchor, """            let upper = self.bcx.ins().iadd_imm_u(base_ptr, i64::from(align));
             Pointer::new(self.bcx.ins().band_imm_u(upper, -i64::from(align)))"""))
+
+# MIR CopyNonOverlapping is a separate path from aggregate assignment.
+# stdarch uses it for unaligned vector loads and stores. Check the exact
+# byte count before emitting any memory access, including for ZSTs.
+path = path.parent / "base.rs"
+source = path.read_text()
+anchor = """                let count = codegen_operand(fx, count).load_scalar(fx);
+
+                let bytes = if elem_size != 1 {"""
+if source.count(anchor) != 1:
+    raise SystemExit("Unexpected nonoverlapping copy lowering")
+path.write_text(source.replace(anchor, """                if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+                    && fx.tcx.sess.target.os == rustc_target::spec::Os::Linux
+                    && fx.pointer_type == types::I64
+                    && matches!(fx.tcx.sess.opts.optimize,
+                        rustc_session::config::OptLevel::More | rustc_session::config::OptLevel::Aggressive)
+                    && !fx.tcx.sess.opts.cg.no_prepopulate_passes
+                    && let Some(constant) = count.constant()
+                    && let Some(n) = crate::constant::eval_mir_constant(fx, constant).0.try_to_scalar_int()
+                    && let Ok(n) = u64::try_from(n.to_uint(n.size()))
+                    && let Some(bytes @ 0..=64) = n.checked_mul(elem_size)
+                {
+                    // The MIR intrinsic guarantees disjoint regions, not
+                    // SIMD alignment. Never round up a tail or touch zero bytes.
+                    let mut remaining = bytes as i32;
+                    let mut offset = 0i32;
+                    for (width, ty) in [(16, types::I8X16), (8, types::I64), (4, types::I32),
+                                        (2, types::I16), (1, types::I8)] {
+                        while remaining >= width {
+                            let value = fx.bcx.ins().load(ty, MemFlagsData::new(), src, offset);
+                            fx.bcx.ins().store(MemFlagsData::new(), value, dst, offset);
+                            offset += width;
+                            remaining -= width;
+                        }
+                    }
+                    return;
+                }
+
+""" + anchor))

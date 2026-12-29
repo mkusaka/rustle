@@ -33,3 +33,18 @@ with tempfile.TemporaryDirectory() as directory:
                 cwd=directory, text=True)
             if "%xmm" not in copy or "memcpy" in copy:
                 raise SystemExit("Expected inline SIMD copy for a byte-aligned array")
+
+        for name in ("copy_zero", "copy_3", "copy_16", "copy_31", "copy_32",
+                     "copy_64", "copy_words", "copy_65", "copy_dynamic"):
+            body = subprocess.check_output(
+                ["objdump", "-drC", f"--disassemble={name}", "simd_views.o"],
+                cwd=directory, text=True)
+            if f"<{name}>:" not in body:
+                raise SystemExit(f"Missing copy probe {name}")
+            fallback = name in ("copy_65", "copy_dynamic") or "-Cno-prepopulate-passes" in extra
+            if name == "copy_zero" and not fallback and "memcpy" in body:
+                raise SystemExit("Unexpected memcpy for a zero-length copy")
+            if name != "copy_zero" and ("memcpy" in body) != fallback:
+                raise SystemExit(f"Unexpected memcpy lowering for {name} under {extra}")
+            if not fallback and name not in ("copy_zero", "copy_3") and "%xmm" not in body:
+                raise SystemExit(f"Missing XMM copy in {name} under {extra}")

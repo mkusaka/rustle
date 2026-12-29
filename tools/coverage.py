@@ -184,6 +184,56 @@ def lcov(folder, source_root=None):
         yield "end_of_record"
 
 
+LEVELS = ("block", "branch", "condition")
+
+
+def _coverage_level(flags):
+    # rustc processes comma lists and repeated options in order. The last
+    # level wins. Internal controls such as discard-all-spans-in-codegen
+    # neither select a level nor belong in the other driver's arguments.
+    level = None
+    args = iter(flags)
+    for arg in args:
+        if arg == "-Z":
+            option = next(args, "")
+        elif arg.startswith("-Z"):
+            option = arg[2:]
+        else:
+            continue
+        name, _, values = option.partition("=")
+        if name.replace("_", "-") == "coverage-options":
+            for value in values.split(","):
+                if value in LEVELS:
+                    level = value
+    return level
+
+
+def coverage_levels(env, requested):
+    rust = "CARGO_ENCODED_RUSTFLAGS"
+    doc = "CARGO_ENCODED_RUSTDOCFLAGS"
+    flags = env[doc].split("\x1f")
+    # rustdoc appends doctest build arguments after its own -Z flags.
+    # Keep split values together even across repeated --doctest-build-arg.
+    direct, nested = [], []
+    args = iter(flags)
+    for arg in args:
+        if arg == "--doctest-build-arg":
+            nested.append(next(args, ""))
+        elif arg.startswith("--doctest-build-arg="):
+            nested.append(arg.partition("=")[2])
+        else:
+            direct.append(arg)
+    levels = {rust: _coverage_level(env[rust].split("\x1f")), doc: _coverage_level(direct)}
+    selected = {requested, *levels.values(), _coverage_level(nested)} - {None}
+    if len(selected) > 1:
+        raise ValueError("conflicting coverage levels in --level, compiler or doctest flags")
+    if selected:
+        level, = selected
+        for key, current in levels.items():
+            if current is None:
+                env[key] += "\x1f-Zcoverage-options=" + level
+
+
 def standalone_doctests(env):
     # native_flags.instrument has already resolved encoded/plain flag
     # precedence. Only rustdoc accepts the merge option.
@@ -221,7 +271,7 @@ def main():
                         help="include only existing files under this directory and emit relative paths")
     parser.add_argument("--standalone-doctests", action="store_true",
                         help="compile doctests separately so snippet hits map to the original files")
-    parser.add_argument("--level", choices=("block", "branch", "condition"),
+    parser.add_argument("--level", choices=LEVELS,
                         help="choose the pinned compiler's coverage instrumentation level")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="-- cargo +rustle test")
     args = parser.parse_args()
@@ -238,15 +288,14 @@ def main():
         subprocess.run(["gcc", "-fPIC", "-c", Path(__file__).with_name("native-coverage.c"),
                         "-o", collector], check=True)
         flags = ["-Cinstrument-coverage", "-Zno-profiler-runtime", f"-Clink-arg={collector}"]
-        if args.level:
-            flags.append(f"-Zcoverage-options={args.level}")
         env = dict(os.environ, RUSTLE_COVERAGE_DIR=str(folder))
         instrument(env, flags)
-        if args.standalone_doctests:
-            try:
+        try:
+            coverage_levels(env, args.level)
+            if args.standalone_doctests:
                 standalone_doctests(env)
-            except ValueError as exc:
-                parser.error(str(exc))
+        except ValueError as exc:
+            parser.error(str(exc))
         if code := subprocess.call(command, env=env):
             raise SystemExit(code)
         if args.format == "json":

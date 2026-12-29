@@ -89,3 +89,52 @@ class CoveragePaths(unittest.TestCase):
                 env = {"RUSTDOCFLAGS": flags}
                 instrument(env, ["-Cinstrument-coverage"])
                 coverage["standalone_doctests"](env)
+
+
+class CoverageLevels(unittest.TestCase):
+    def test_inherit_target_level_only(self):
+        for level in ("block", "branch", "condition"):
+            flags = f"-Copt-level=2\x1f-Z\x1fcoverage_options=discard-all-spans-in-codegen,{level}"
+            env = {"CARGO_ENCODED_RUSTFLAGS": flags, "RUSTDOCFLAGS": "--cfg docs"}
+            instrument(env, ["-Cinstrument-coverage"])
+            coverage["coverage_levels"](env, None)
+            self.assertEqual(env["CARGO_ENCODED_RUSTFLAGS"], flags + "\x1f-Cinstrument-coverage")
+            self.assertEqual(env["CARGO_ENCODED_RUSTDOCFLAGS"].split("\x1f"), [
+                "--cfg", "docs", "-Cinstrument-coverage", f"-Zcoverage-options={level}",
+            ])
+
+    def test_rustdoc_level_and_order(self):
+        for flags in (
+            "-Zcoverage-options=condition -Zcoverage-options=block,branch",
+            "--doctest-build-arg=-Zcoverage-options=branch",
+            "--doctest-build-arg -Z --doctest-build-arg coverage-options=branch",
+        ):
+            env = {"RUSTDOCFLAGS": flags}
+            instrument(env, ["-Cinstrument-coverage"])
+            coverage["coverage_levels"](env, None)
+            self.assertEqual(env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f"),
+                             ["-Cinstrument-coverage", "-Zcoverage-options=branch"])
+            before = env.copy()
+            coverage["coverage_levels"](env, "branch")
+            self.assertEqual(env, before)
+
+    def test_internal_controls_are_not_levels(self):
+        env = {"CARGO_ENCODED_RUSTFLAGS": "-Zcoverage-options=discard-all-spans-in-codegen"}
+        instrument(env, ["-Cinstrument-coverage"])
+        before = env.copy()
+        coverage["coverage_levels"](env, None)
+        self.assertEqual(env, before)
+        coverage["coverage_levels"](env, "block")
+        self.assertEqual(env["CARGO_ENCODED_RUSTDOCFLAGS"],
+                         "-Cinstrument-coverage\x1f-Zcoverage-options=block")
+
+    def test_conflicting_levels(self):
+        for flags, requested in (
+            ("", "block"),
+            ("-Z coverage-options=condition", None),
+            ("--doctest-build-arg=-Zcoverage-options=block", "branch"),
+        ):
+            env = {"CARGO_ENCODED_RUSTFLAGS": "-Zcoverage-options=branch", "RUSTDOCFLAGS": flags}
+            instrument(env, ["-Cinstrument-coverage"])
+            with self.assertRaisesRegex(ValueError, "conflicting coverage levels"):
+                coverage["coverage_levels"](env, requested)
