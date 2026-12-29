@@ -475,6 +475,14 @@ def options(source, revision):
         elif revision and line in {"[opt] compile-flags: -O", "[noopt] compile-flags: -Copt-level=0"}:
             if line.startswith(f"[{revision}]"):
                 flags.append(line.split()[-1])
+        elif line.startswith("compile-flags:") and (setting := line.partition(":")[2].strip()) in {
+            "-C debug-assertions", "-C debug_assertions=yes", "-C debug_assertions=no",
+            "-Copt-level=2", "-O", "-C opt-level=3", "-g", "-C codegen-units=3",
+            "-Zcontract-checks=yes", "-Zmir-opt-level=3", "-Z mir-opt-level=3",
+            "-C panic=abort", "-Cstrip=none", "-Znext-solver", "-Z validate-mir",
+            "--cfg foo --check-cfg=cfg(foo)",
+        }:
+            flags.extend(setting.split())
         elif line in {"compile-flags: --cfg minisimd_const", "compile-flags: --cfg minisimd_const -O",
                       "compile-flags: -Zmir-opt-level=4", "compile-flags: -Copt-level=0",
                       "compile-flags: -C relocation-model=pic"}:

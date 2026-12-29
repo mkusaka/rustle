@@ -203,10 +203,15 @@ archive into both binaries. GNU tar extracts just the selected files
 from the checksum-verified source archive. Only the LLVM control needs
 the pinned nightly installed in rustup. No default toolchain is needed.
 
+Use `--rust-auxiliary` separately to run 115 upstream tests with Rust path
+dependencies. The driver stages each helper as a local library or procedural
+macro using its declared edition and a generated lockfile. Both Cargo runs
+build offline. The fixtures include transitive dependencies and C helpers.
+
 Use `--additional` for a separate scan of standalone run-pass sources.
 The scanner reports how many files it excludes for unsupported directives,
 external source dependencies, known helper modules and existing coverage.
-It selects 2,492 additional programs on this pin. Test sources stay intact.
+It selects 2,579 additional programs on this pin. Test sources stay intact.
 For fixtures using the internal libc crate, the runner selects the target
 rlib and any matching metadata file to avoid compiler-only metadata.
 
@@ -217,7 +222,9 @@ non-overlap. A nested panic test requires matching panic diagnostics and
 a backtrace on both sides, allowing the stack frames to differ. The child
 panic test normalizes thread IDs in its printed subprocess report.
 The no-runtime test runs without a searchable `test` executable and must
-not print a failed child report.
+not print a failed child report. The string-slice match test receives the same
+argv[0] on both sides. A formatter panic comparison removes only the sysroot
+prefix from the location of the same core I/O source file.
 
 ## Shared target std and offline builds
 

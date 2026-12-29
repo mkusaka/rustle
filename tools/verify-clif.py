@@ -30,6 +30,12 @@ with tempfile.TemporaryDirectory() as directory:
             if (f'target_feature="{feature}"' in cfg) != (feature in enabled):
                 raise SystemExit(f"Incorrect cfg for {feature} with {flags}")
     binary = Path(directory) / "varargs"
+    # The small worker stack deliberately cannot hold the intermediate
+    # arrays. Only optimized lowering promises to forward their fills.
+    rustc("--edition=2024", "-Clinker=gcc", "-Clinker-features=-lld",
+          "-Clink-arg=-fuse-ld=bfd", "-Copt-level=3", "-Cdebuginfo=0",
+          tools / "test-forward-fill.rs", "-o", binary)
+    subprocess.run([binary], env=env, check=True, timeout=30)
     for source in ("test-varargs.rs", "test-va-list.rs", "test-asm-labels.rs",
                    "test-asm-masks.rs", "test-asm-pressure.rs", "test-asm-rbx.rs",
                    "test-asm-wide.rs", "test-asm-unwind.rs", "test-win64-unwind.rs", "test-win64-half.rs", "test-win64-floats.rs", "test-asm-frame.rs", "test-tail-calls.rs",
