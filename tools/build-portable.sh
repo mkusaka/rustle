@@ -18,7 +18,6 @@ fi
 tools=$repo/tools
 source "$tools/host-seed.sh"
 rustle_use_host_seed "$host" 8eb778d04094d3af4b26580cab327e0413eb1e02
-export RUSTDOC="$host/bin/rustdoc"
 audit(){
     local deps
     deps=$(ldd "$1")
@@ -27,7 +26,6 @@ audit(){
         exit 1
     fi
 }
-audit "$RUSTDOC"
 mkdir -p "$(dirname "$out")"
 tmp=$(mktemp -d "$(dirname "$out")/.portable.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT

@@ -15,6 +15,18 @@ rustle_unexpected_libraries() {
     grep -Eiq "(^|[[:space:]/])($names)[^/[:space:]]*([[:space:]]|$)|not found" "$@"
 }
 
+# While rustdoc is being built, neither bare invocations nor Cargo's
+# RUSTDOC may fall through to the nightly installed later on PATH.
+rustle_pending_rustdoc() {
+    local guard=$work/pending-doc
+    mkdir -p "$guard" || return 1
+    if [[ ! -e $guard/rustdoc ]]; then
+        printf '#!/bin/sh\necho "Rustdoc is not yet staged" >&2\nexit 1\n' >"$guard/rustdoc" || return 1
+        chmod +x "$guard/rustdoc" || return 1
+    fi
+    export PATH="$guard:$PATH" RUSTDOC="$guard/rustdoc"
+}
+
 rustle_use_host_seed() {
     local seed=$1 expected=$2 triple=x86_64-unknown-linux-gnu
     local lib=$seed/lib/rustlib/$triple file deps version
@@ -24,22 +36,40 @@ rustle_use_host_seed() {
         return 1
     fi
     export LD_LIBRARY_PATH="$seed/lib:$lib/lib"
-    # During the second step rustdoc has yet to be linked.
-    for file in "$seed/bin/cargo" "$seed/bin/rustc" "${plugins[0]}"; do
+    local -a binaries=("$seed/bin/cargo" "$seed/bin/rustc" "${plugins[0]}")
+    if [[ ${3-} != --building-rustdoc ]]; then
+        if [[ ! -f $seed/bin/rustdoc || ! -x $seed/bin/rustdoc ]]; then
+            echo "Expected an executable seed rustdoc" >&2
+            return 1
+        fi
+        binaries+=("$seed/bin/rustdoc")
+    fi
+    for file in "${binaries[@]}"; do
         deps=$(ldd "$file") || return 1
         if rustle_unexpected_libraries <<<"$deps"; then
             echo "Unexpected runtime dependency of seed ${file##*/}" >&2
             return 1
         fi
     done
-    version=$("$seed/bin/rustc" -vV) || return 1
-    if ! grep -Fxq "commit-hash: $expected" <<<"$version" ||
-       ! grep -Fxq "host: $triple" <<<"$version" ||
-       ! grep -q '^Cranelift version:' <<<"$version"; then
-        echo "Expected the pinned Cranelift host" >&2
-        return 1
-    fi
+    for file in rustc rustdoc; do
+        if [[ $file == rustdoc && ${3-} == --building-rustdoc ]]; then continue; fi
+        version=$("$seed/bin/$file" -vV) || return 1
+        if ! grep -Fxq "binary: $file" <<<"$version" ||
+           ! grep -Fxq "commit-hash: $expected" <<<"$version" ||
+           ! grep -Fxq "host: $triple" <<<"$version" ||
+           ! grep -q '^Cranelift version:' <<<"$version"; then
+            echo "Expected the pinned Cranelift host $file" >&2
+            return 1
+        fi
+    done
     export PATH="$seed/bin:$PATH" RUSTC="$seed/bin/rustc"
+    unset CARGO_BUILD_RUSTDOC RUSTDOCFLAGS CARGO_BUILD_RUSTDOCFLAGS
+    export CARGO_ENCODED_RUSTDOCFLAGS=''
+    if [[ ${3-} == --building-rustdoc ]]; then
+        rustle_pending_rustdoc || return 1
+    else
+        export RUSTDOC="$seed/bin/rustdoc"
+    fi
     export RUSTLE_SEED_LIB="$seed/lib"
     export RUSTC_WRAPPER="$tools/host-seed.sh" RUSTLE_BUILD_CLIF="${plugins[0]}"
 }
@@ -110,6 +140,7 @@ SH
     export LD_LIBRARY_PATH="$root/lib:$root/lib/rustlib/x86_64-unknown-linux-gnu/lib"
     export RUSTLE_STAGE0_RUSTC="$root/bin/rustc" RUSTLE_STAGE0_WRAPPER="$tools/clif-rustc"
     export PATH="$work/stage0-bin:$root/bin:$PATH" RUSTC="$work/stage0-bin/rustc"
+    rustle_pending_rustdoc || return 1
     export RUSTLE_SEED_LIB="$root/lib" RUSTLE_BUILD_CLIF="$plugin"
     export RUSTC_WRAPPER="$tools/host-seed.sh"
 }

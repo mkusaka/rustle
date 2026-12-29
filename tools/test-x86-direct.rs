@@ -35,6 +35,22 @@ struct Wide([u64; 2]);
 struct Pair128([u128; 2]);
 
 unsafe extern "llvm-intrinsic" {
+    #[link_name = "llvm.fshl.i8"]
+    fn fshl_i8(a: u8, b: u8, shift: u8) -> u8;
+    #[link_name = "llvm.fshl.i128"]
+    fn fshl_i128(a: u128, b: u128, shift: u128) -> u128;
+    #[link_name = "llvm.fshl.v4i32"]
+    fn fshl_v4i32(a: Words, b: Words, shift: Words) -> Words;
+    #[link_name = "llvm.fshl.v2i128"]
+    fn fshl_v2i128(a: Pair128, b: Pair128, shift: Pair128) -> Pair128;
+    #[link_name = "llvm.fshr.i8"]
+    fn fshr_i8(a: u8, b: u8, shift: u8) -> u8;
+    #[link_name = "llvm.fshr.i128"]
+    fn fshr_i128(a: u128, b: u128, shift: u128) -> u128;
+    #[link_name = "llvm.fshr.v4i32"]
+    fn fshr_v4i32(a: Words, b: Words, shift: Words) -> Words;
+    #[link_name = "llvm.fshr.v2i128"]
+    fn fshr_v2i128(a: Pair128, b: Pair128, shift: Pair128) -> Pair128;
     #[link_name = "llvm.sadd.sat.v2i128"]
     fn signed_add_pair(x: Pair128, y: Pair128) -> Pair128;
     #[link_name = "llvm.ssub.sat.v2i128"]
@@ -172,6 +188,63 @@ fn horizontal() {
         assert_eq!(diff, [-1.5, -3.5]);
         assert_eq!(sum, transmute::<__m128d, [f64; 2]>(_mm_hadd_pd(a, b)));
         assert_eq!(diff, transmute::<__m128d, [f64; 2]>(_mm_hsub_pd(a, b)));
+    }
+}
+
+// Extract a 128-bit window from a 256-bit concatenation one bit at a
+// time. This avoids both a second funnel shift and shifts by 128.
+fn window(high: u128, low: u128, start: u32) -> u128 {
+    let mut result = 0u128;
+    for out in 0..128 {
+        let index = start + out;
+        let word = if index < 128 { low } else { high };
+        result |= ((word >> (index % 128)) & 1) << out;
+    }
+    result
+}
+
+fn check_funnel_shifts() {
+    // SAFETY: these intrinsics accept every bit pattern for the count.
+    unsafe {
+        let (x, y) = black_box((0x93u8, 0x2du8));
+        let pair = u16::from_be_bytes([x, y]);
+        for k in 0..=u8::MAX {
+            assert_eq!(fshl_i8(x, y, k), (pair >> (8 - k % 8)) as u8);
+            assert_eq!(fshr_i8(x, y, k), (pair >> (k % 8)) as u8);
+        }
+
+        let x = black_box([0x8000_0001, 0x1234_5678, 0, u32::MAX]);
+        let y = black_box([0x0123_4567, 0x9abc_def0, u32::MAX, 0]);
+        for k in 0..64 {
+            let counts = black_box([k, k + 32, u32::MAX - k, k + 1]);
+            let (a, b, s) = (Words(x), Words(y), Words(counts));
+            let l: [u32; 4] = transmute(fshl_v4i32(a, b, s));
+            let r: [u32; 4] = transmute(fshr_v4i32(a, b, s));
+            for i in 0..4 {
+                let pair = (u64::from(x[i]) << 32) | u64::from(y[i]);
+                let n = counts[i] % 32;
+                assert_eq!(l[i], (pair >> (32 - n)) as u32);
+                assert_eq!(r[i], (pair >> n) as u32);
+            }
+        }
+
+        let x = black_box([0x8123_4567_89ab_cdef_0123_4567_89ab_cdefu128, 1 << 64]);
+        let y = black_box([0x7654_3210_fedc_ba98_7654_3210_fedc_ba98u128, 1 << 63]);
+        for k in (0..=256).chain([1 << 64, (1 << 127) + 65, u128::MAX]) {
+            let counts = black_box([k, !k]);
+            let (a, b, s) = (Pair128(x), Pair128(y), Pair128(counts));
+            let l: [u128; 2] = transmute(fshl_v2i128(a, b, s));
+            let r: [u128; 2] = transmute(fshr_v2i128(a, b, s));
+            for i in 0..2 {
+                let n = (counts[i] % 128) as u32;
+                let left = window(x[i], y[i], 128 - n);
+                let right = window(x[i], y[i], n);
+                assert_eq!(l[i], left);
+                assert_eq!(r[i], right);
+                assert_eq!(fshl_i128(x[i], y[i], counts[i]), left);
+                assert_eq!(fshr_i128(x[i], y[i], counts[i]), right);
+            }
+        }
     }
 }
 
@@ -334,6 +407,7 @@ fn check_zero_counts() {
 }
 
 fn main() {
+    check_funnel_shifts();
     check_pair128();
     check_bit_operations();
     check_saturation();

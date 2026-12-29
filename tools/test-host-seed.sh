@@ -64,9 +64,11 @@ TOML
     done
     cat >crates/backend/build.rs <<'RS'
 fn main() {
-    let output = std::process::Command::new("rustc").arg("-vV").output().unwrap();
-    assert!(output.status.success());
-    assert!(String::from_utf8(output.stdout).unwrap().contains("Cranelift version:"));
+    for tool in ["rustc".into(), "rustdoc".into(), std::env::var_os("RUSTDOC").unwrap()] {
+        let output = std::process::Command::new(tool).arg("-vV").output().unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8(output.stdout).unwrap().contains("Cranelift version:"));
+    }
     assert_eq!(std::env::var("HOST_CC").unwrap(), "gcc");
     assert_eq!(std::env::var("AR").unwrap(), "gcc-ar");
 }
@@ -93,11 +95,38 @@ version = "0.0.0"
 LOCK
     unset RUSTLE_BOOTSTRAP_SYSROOT RUSTLE_BOOTSTRAP_CLIF
     HOST_CC=clang TARGET_CC=clang AR=llvm-ar CFLAGS=-flto CARGO_BUILD_RUSTFLAGS=-Cembed-bitcode=yes \
-        RUSTC_WORKSPACE_WRAPPER=reject tools/build-portable.sh "$seed" product
+        RUSTDOC=reject CARGO_BUILD_RUSTDOC=reject RUSTC_WORKSPACE_WRAPPER=reject \
+        tools/build-portable.sh "$seed" product
     test -f product/sysroot/lib/rustlib/src/rust/library/Cargo.lock
     grep -Fq 'path = "vendor/' product/sysroot/lib/rustlib/src/rust/library/Cargo.toml
 )
+# The private compiler that builds rustdoc is the only incomplete host.
+mkdir -p pending/bin
+ln -s "$seed/lib" pending/lib
+ln -s "$seed/bin/rustc" "$seed/bin/cargo" pending/bin/
+if (rustle_use_host_seed "$work/pending" "$hash") 2>missing.log; then
+    echo "Accepted a seed without rustdoc" >&2
+    exit 1
+fi
+grep -Fq 'Expected an executable seed rustdoc' missing.log
+(
+    rustle_use_host_seed "$work/pending" "$hash" --building-rustdoc
+    [[ $(command -v rustdoc) == "$RUSTDOC" ]]
+    if rustdoc -vV 2>pending.log; then exit 1; fi
+    grep -Fq 'Rustdoc is not yet staged' pending.log
+)
+ln -s "$seed/bin/rustc" pending/bin/rustdoc
+if (rustle_use_host_seed "$work/pending" "$hash") 2>wrong.log; then
+    echo "Accepted a mismatched rustdoc" >&2
+    exit 1
+fi
+grep -Fq 'Expected the pinned Cranelift host rustdoc' wrong.log
+export RUSTDOC=reject CARGO_BUILD_RUSTDOC=reject RUSTDOCFLAGS=--invalid
+export CARGO_ENCODED_RUSTDOCFLAGS=--invalid CARGO_BUILD_RUSTDOCFLAGS=--invalid
 rustle_use_host_seed "$seed" "$hash"
+[[ $RUSTDOC == "$seed/bin/rustdoc" && $(command -v rustdoc) == "$RUSTDOC" ]]
+[[ ! -v CARGO_BUILD_RUSTDOC && ! -v RUSTDOCFLAGS && ! -v CARGO_BUILD_RUSTDOCFLAGS ]]
+[[ -z $CARGO_ENCODED_RUSTDOCFLAGS ]]
 if (rustle_use_host_seed "$seed" invalid) 2>/dev/null; then
     echo "Accepted a mismatched compiler" >&2
     exit 1
@@ -314,6 +343,8 @@ fn main() -> std::process::ExitCode {
 }
 RS
 cargo build --offline -j1
+cargo doc --offline --no-deps -j1
+test -s "$CARGO_TARGET_DIR/doc/seed_check/index.html"
 probe="$CARGO_TARGET_DIR/debug/seed-check"
 ldd "$probe" >deps
 grep -q 'librustc_driver' deps

@@ -1323,14 +1323,14 @@ def patch(root):
     start = '        _ if intrinsic.starts_with("llvm.ctlz.v") => {'
     end = '        _ if intrinsic.starts_with("llvm.fma.v") => {'
     new_ops = ("cttz", "abs", "bitreverse", "bswap", "smin", "smax", "umin", "umax",
-               "sadd.sat", "ssub.sat", "uadd.sat", "usub.sat")
+               "sadd.sat", "ssub.sat", "uadd.sat", "usub.sat", "fshl", "fshr")
     if (source.count(start) != 1 or source.count(end) != 1
             or source.count("llvm.ctpop.v") != 1 or any(f"llvm.{op}." in source for op in new_ops)):
         raise SystemExit("Unexpected integer dispatch, check compiler revision")
     updates[path] = source[:source.index(start)] + r'''
         _ if matches!(intrinsic.rsplit_once('.'), Some((
             "llvm.ctlz" | "llvm.cttz" | "llvm.ctpop" | "llvm.abs" | "llvm.bswap" | "llvm.bitreverse"
-            | "llvm.smin" | "llvm.smax" | "llvm.umin" | "llvm.umax"
+            | "llvm.smin" | "llvm.smax" | "llvm.umin" | "llvm.umax" | "llvm.fshl" | "llvm.fshr"
             | "llvm.sadd.sat" | "llvm.uadd.sat" | "llvm.ssub.sat" | "llvm.usub.sat", _
         ))) => {
             rustle_direct_integer(fx, intrinsic, args, ret, span);
@@ -1387,6 +1387,8 @@ fn main() {{ unsafe {{ std::hint::black_box(count({arguments})); }} }}
             reject(name, source, f"error: invalid signature for {name}")
 
         for name, signature, arguments in (
+            ("llvm.fshl.i32", "(a: u32, b: u32) -> u32", "1, 2"),
+            ("llvm.fshr.i64", "(a: u64, b: u64, s: u32) -> u64", "1, 2, 3"),
             ("llvm.bswap.i8", "(x: u8) -> u8", "1"),
             ("llvm.bitreverse.i32", "(x: u32, y: bool) -> u32", "1, false"),
             ("llvm.ctpop.v4i32", "(x: u32) -> u32", "1"),

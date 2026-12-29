@@ -13,6 +13,55 @@ def replace(old, new):
     text = text.replace(old, new)
 
 
+replace("""    let fn_abi = if let Some(instance) = instance {
+        FullyMonomorphizedLayoutCx(fx.tcx).fn_abi_of_instance(instance, extra_args)
+    } else {
+        FullyMonomorphizedLayoutCx(fx.tcx).fn_abi_of_fn_ptr(fn_sig, extra_args)
+    };""", """    let classify = |extras| {
+        let cx = FullyMonomorphizedLayoutCx(fx.tcx);
+        if let Some(instance) = instance {
+            cx.fn_abi_of_instance(instance, extras)
+        } else {
+            cx.fn_abi_of_fn_ptr(fn_sig, extras)
+        }
+    };
+    let fn_abi = classify(extra_args);
+    let fixed = fn_abi.fixed_count as usize;
+    let mut adjusted;
+    let fn_abi = if fn_abi.c_variadic
+        && fx.tcx.sess.target.arch == Arch::X86_64
+        && fx.tcx.sess.target.os == rustc_target::spec::Os::Linux
+        && fx.pointer_type == types::I64
+        && matches!(fn_abi.conv, CanonAbi::C | CanonAbi::X86(X86Call::SysV64))
+        && fn_abi.args[fixed..].iter().any(|arg| arg.layout.size.bytes() > 16 && adapted_register(arg))
+    {
+        // rustc budgets a vector register for each unnamed wide vector.
+        // SysV puts those on the stack. Leaving the budget reduced can
+        // incorrectly force a later mixed SSE/integer aggregate to memory.
+        // Reclassify only the arguments that can consume registers. Keep
+        // the original wide arguments in place for rustle_stack_fixes.
+        let stack_only = |arg: &rustc_target::callconv::ArgAbi<'tcx, Ty<'tcx>>| {
+            arg.layout.size.bytes() > 16 && (adapted_register(arg) || matches!(
+                arg.mode,
+                PassMode::Indirect { mode: rustc_target::callconv::IndirectMode::OnStack, .. }
+            ))
+        };
+        let remaining = fx.tcx.mk_type_list_from_iter(
+            fn_abi.args[fixed..].iter().filter(|arg| !stack_only(arg)).map(|arg| arg.layout.ty),
+        );
+        let corrected = classify(remaining);
+        let mut args = corrected.args[fixed..].iter();
+        adjusted = (*fn_abi).clone();
+        for arg in &mut adjusted.args[fixed..] {
+            if !stack_only(arg) {
+                arg.clone_from(args.next().unwrap());
+            }
+        }
+        &adjusted
+    } else {
+        fn_abi
+    };""")
+
 replace("let params: Vec<_> = return_ptr.into_iter().chain(inputs).collect();",
         """let mut params: Vec<_> = return_ptr.into_iter().chain(inputs).collect();
     rustle_stack_signature(tcx, fn_abi, &mut params);""")

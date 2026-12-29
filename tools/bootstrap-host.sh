@@ -75,6 +75,8 @@ if (( initial )); then
 fi
 cd "$work"
 unset RUSTFLAGS CARGO_BUILD_TARGET CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER
+unset CARGO_BUILD_RUSTDOC RUSTDOCFLAGS CARGO_BUILD_RUSTDOCFLAGS
+export CARGO_ENCODED_RUSTDOCFLAGS=''
 unset RUSTC RUSTDOC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
 # Cargo otherwise falls back to target and build rustflags during metadata
 # probes and the Cargo rebuild. Compiler, std and rustdoc supply their own.
@@ -257,16 +259,17 @@ PY
 export DOC_RUST_LANG_ORG_CHANNEL=nightly
 if [[ -n ${RUSTLE_HOST_SEED:-} || -n ${RUSTLE_STAGE0_CLIF:-} ]]; then
     # Build rustdoc using the new compiler and its own backend and metadata.
-    rustle_use_host_seed "$root" "$CFG_VER_HASH"
+    rustle_use_host_seed "$root" "$CFG_VER_HASH" --building-rustdoc
     cargo=(rustle_with_gnu_tools "$host" "$root/bin/cargo")
 fi
 CARGO_ENCODED_RUSTFLAGS="-Awarnings"$'\x1f'"--sysroot=$root" \
     "${cargo[@]}" build --manifest-path docs/Cargo.toml --locked -j "$jobs" -p rustdoc-tool
 ln docs/target/debug/rustdoc-tool-binary "$root/bin/rustdoc"
+# Replace the pending guard for every remaining build and verification step.
+rustle_use_host_seed "$root" "$CFG_VER_HASH"
 if [[ ${RUSTLE_REBUILD_CARGO:-0} == 1 ]]; then
     # Build Cargo last with the finished host. Its own lockfile lives
     # outside the synthetic compiler and rustdoc workspaces.
-    rustle_use_host_seed "$root" "$CFG_VER_HASH"
     [[ $(cat cargo-src/git-commit-hash) == ede6cefea9731cb595942338824c2f9a610b8189 ]]
     unset CFG_OMIT_GIT_HASH
     CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false \

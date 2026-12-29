@@ -72,6 +72,12 @@ Absolute value takes a constant second argument. With `false`, the signed
 minimum keeps its bit pattern. Pass `true` only when no input lane is
 the signed minimum.
 
+Funnel shifts `llvm.fshl` and `llvm.fshr` take three operands of the same
+shape. In each lane, the first input provides the high bits and the second
+provides the low bits. Counts wrap modulo the lane width. At zero or a
+multiple of the width, the left shift returns the first input and the
+right shift returns the second.
+
 Successful assembly of a hardware instruction does not enable that CPU
 feature. Use the same feature checks and safety preconditions as with
 stdarch. In particular, compile-only coverage of AMX, MOVRS and supervisor

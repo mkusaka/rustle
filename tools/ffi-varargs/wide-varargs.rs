@@ -15,7 +15,15 @@ pub struct Line {
     b: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Mixed {
+    x: f64,
+    y: u64,
+}
+
 unsafe extern "C" {
+    fn c_after_vector(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, ...) -> i32;
     fn c_variadic(x: V, n: u64, ...) -> V;
     fn c_fixed() -> V;
 }
@@ -40,6 +48,11 @@ fn main() {
         assert_eq!(value[..4], [7, 11, 58, 59]);
         let a = std::mem::transmute::<[u64; N], V>([23; N]);
         let b = std::mem::transmute::<[u64; N], V>([31; N]);
+        let mixed = Mixed { x: 8., y: 9 };
+        assert_eq!(c_after_vector(1., 2., 3., 4., 5., 6., 7., b, mixed, 10.0f64), 1);
+        let indirect: unsafe extern "C" fn(f64, f64, f64, f64, f64, f64, f64, ...) -> i32 =
+            c_after_vector;
+        assert_eq!(std::hint::black_box(indirect)(1., 2., 3., 4., 5., 6., 7., b, mixed, 10.0f64), 1);
         let result = c_variadic(a, 17, b, 13.0, 19u64);
         let lanes = std::mem::transmute::<V, [u64; N]>(result);
         assert_eq!(lanes[0], 23 + 31 + 17);

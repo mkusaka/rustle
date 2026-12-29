@@ -72,7 +72,14 @@ fn rustle_direct_integer<'tcx>(
         return;
     }
 
-    let [other] = rest else { invalid() };
+    let (other, shift) = if matches!(opcode, "llvm.fshl" | "llvm.fshr") {
+        let [other, shift] = rest else { invalid() };
+        validate(fx.monomorphize(shift.node.ty(fx.mir, tcx)));
+        (other, Some(shift))
+    } else {
+        let [other] = rest else { invalid() };
+        (other, None)
+    };
     validate(fx.monomorphize(other.node.ty(fx.mir, tcx)));
 
     let (signed_ty, unsigned_ty) = match width {
@@ -85,6 +92,7 @@ fn rustle_direct_integer<'tcx>(
     };
     let a = codegen_operand(fx, &input.node);
     let b = codegen_operand(fx, &other.node);
+    let shifts = shift.map(|s| codegen_operand(fx, &s.node));
     for index in 0..lanes.unwrap_or(1) {
         let (x, y, dst) = if lanes.is_some() {
             (
@@ -98,6 +106,27 @@ fn rustle_direct_integer<'tcx>(
         let x = x.load_scalar(fx);
         let y = y.load_scalar(fx);
         let value = match opcode {
+            "llvm.fshl" | "llvm.fshr" => {
+                let shifts = shifts.unwrap();
+                let shift = if lanes.is_some() { shifts.value_lane(fx, index) } else { shifts };
+                let count = shift.load_scalar(fx);
+                // LLVM takes the count modulo the lane width. Keep just its
+                // low bits, including for i128, before testing for zero.
+                let count = clif_intcast(fx, count, types::I32, false);
+                let count = fx.bcx.ins().band_imm_u(count, (width - 1).cast_signed());
+                let complement = fx.bcx.ins().ineg(count);
+                let (left, right, zero) = if opcode == "llvm.fshl" {
+                    (count, complement, x)
+                } else {
+                    (complement, count, y)
+                };
+                // CLIF masks the complementary count too. At zero both
+                // shifts would be identities, so select just one operand.
+                let hi = fx.bcx.ins().ishl(x, left);
+                let lo = fx.bcx.ins().ushr(y, right);
+                let joined = fx.bcx.ins().bor(hi, lo);
+                fx.bcx.ins().select(count, joined, zero)
+            }
             "llvm.smin" => fx.bcx.ins().smin(x, y),
             "llvm.smax" => fx.bcx.ins().smax(x, y),
             "llvm.umin" => fx.bcx.ins().umin(x, y),
