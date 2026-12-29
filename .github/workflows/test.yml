@@ -34,6 +34,8 @@ jobs:
         run: |
           rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src,rustc-codegen-cranelift-preview,llvm-tools-preview,rustfmt,clippy
       - name: Check the retag and OpenMP launch fixtures against LLVM
+        id: control
+        continue-on-error: true
         run: |
           compiler=$(rustup which --toolchain nightly-2026-11-13 rustc)
           python3 tools/test-llvm-control.py "$compiler"
@@ -90,6 +92,9 @@ jobs:
           PATH="$RUNNER_TEMP:$PATH" PYTHONPATH=tests python3 -m unittest -v \
             test_cranelift_cli test_nextest_cli test_hosted_references.QuickBoolReferences \
             test_cast_matrix
+      - name: Require both LLVM controls
+        if: always() && steps.control.outcome != 'success'
+        run: exit 1
   portable:
     if: "!startsWith(github.ref, 'refs/heads/ci/cli-check-')"
     runs-on: ubuntu-24.04

@@ -1,6 +1,7 @@
 """Exercise the same runtime assertions on an explicit stock LLVM control."""
 import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -13,13 +14,39 @@ cmd = [compiler, "-Zcodegen-backend=llvm", "--edition=2024"]
 
 with tempfile.TemporaryDirectory() as folder:
     def run(args, source=""):
-        return subprocess.run(args, cwd=folder, env=env, text=True, input=source,
+        result = subprocess.run(args, cwd=folder, env=env, text=True, input=source,
                               capture_output=True, timeout=120)
 
-    # Neither helper invokes Cargo or reuses products of the staged build.
-    runpy.run_path(str(tools / "test-offload-query.py"))["check_launch"](cmd, run)
-    print("LLVM OpenMP host launch control passed", flush=True)
+        if result.returncode:
+            labels = (
+                "undefined reference", "__start_llvm_offload_entries", "__stop_llvm_offload_entries",
+                "__tgt_target_kernel", "__tgt_target_data_begin_mapper", "__tgt_target_data_end_mapper",
+                "verify_calls", "omp_get_num_devices", "omptarget", "multiple definition",
+                "cannot find", "relocation", "linking with", "failed to run", "unsupported",
+                "LLVM ERROR", "internal compiler error", "panicked at", "not implemented",
+                "mismatched types", "offload", "rustc_codegen_llvm", "assertion failed",
+                "Unexpected retag trace", "Unexpected retag call", "requires", "not found",
+                "not supported", "No such file", "could not find", "LLVM bitcode",
+                "linker-plugin-lto", "fat LTO", "lto", "unknown argument", "no matching",
+            )
+            print("Control status", result.returncode, [tag for tag in labels if tag in result.stderr],
+                  sorted(set(re.findall(r"error\[(E[0-9]{4})\]", result.stderr))), flush=True)
+            for line in result.stderr.splitlines():
+                if line.startswith("Unexpected retag trace"):
+                    print("Observed retags", re.findall(r"'(\d+:\d+(?::(?:im|pin)\d+-\d+)*)'", line))
+        return result
+
+    # Run both controls even if the first one fails.
+    failed = False
+    try:
+        runpy.run_path(str(tools / "test-offload-query.py"))["check_launch"](cmd, run)
+        print("LLVM OpenMP host launch control passed", flush=True)
+    except SystemExit as error:
+        print(error, file=sys.stderr)
+        failed = True
     retag = run([sys.executable, tools / "test-retag.py", compiler, "--llvm-control"])
     if retag.returncode:
         raise SystemExit("LLVM retag control failed")
     print("LLVM retag control passed", flush=True)
+    if failed:
+        raise SystemExit(1)
