@@ -403,7 +403,9 @@ simd/target-feature-mixup.rs
 # Some upstream run-pass files are module bodies without a main function.
 # Compile them via their actual crate roots, keeping relative paths intact.
 SIMPLE = "mod_dir_simple/test.rs"
+MULTIFILE = "imports/issue-26873-multifile/issue-26873-multifile.rs"
 MODULES = {
+    MULTIFILE: ["mod.rs", "A/mod.rs", "A/B.rs", "A/C.rs"],
     "modules/mod_dir_implicit.rs": ["mod_dir_implicit_aux/mod.rs"],
     "modules/mod_dir_path.rs": [SIMPLE, "auxiliary/two_macros_2.rs"],
     "modules/mod_dir_path2.rs": [SIMPLE],
@@ -496,7 +498,7 @@ def build_helpers(root, source, env):
             raise RuntimeError("Cannot build upstream C test helpers")
 
 
-def normalize_thread_ids(stderr):
+def normalize_thread_ids(stderr, *, escaped=False):
     # Keep thread identity, message, source location and ordering. Only OS
     # thread numbers in the default panic hook differ between executions.
     threads = {}
@@ -505,7 +507,8 @@ def normalize_thread_ids(stderr):
         index = threads.setdefault(match[2], len(threads))
         return match[1] + str(index).encode() + match[3]
 
-    return re.sub(rb"^(thread '[^'\r\n]*' \()([0-9]+)(\) panicked at )", thread, stderr, flags=re.M)
+    prefix = rb"(?<=\\n)" if escaped else rb"^"
+    return re.sub(prefix + rb"(thread '[^'\r\n]*' \()([0-9]+)(\) panicked at )", thread, stderr, flags=re.M)
 
 
 def simd_levels():
@@ -526,7 +529,7 @@ def simd_levels():
     return levels
 
 
-def build_and_run(root, command, env, levels=None):
+def build_and_run(root, command, env, levels=None, *, no_runtime=False):
     label = "nightly" if "rustle" not in command else "rustle"
     build = subprocess.run([*command, "build", "--offline", "--locked", "--message-format=json"],
                            cwd=root, env=env, capture_output=True, timeout=180)
@@ -547,16 +550,106 @@ def build_and_run(root, command, env, levels=None):
     exe, = [event["executable"] for event in artifacts if event.get("executable")]
     runs = []
     arguments = [(level,) for level in levels] if levels and len(levels) < 3 else [()]
+    run_env = dict(env, RUST_BACKTRACE="0")
+    if no_runtime:
+        # Child 5 asserts that spawning a program named "test" fails.
+        # Do not let the host's coreutils installation change this result.
+        run_env["PATH"] = str(root / "empty-path")
     for args in arguments:
-        result = subprocess.run([exe, *args], cwd=root, env=dict(env, RUST_BACKTRACE="0"),
+        result = subprocess.run([exe, *args], cwd=root, env=run_env,
                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
         if result.returncode:
             raise RuntimeError(f"{label} run failed ({result.returncode})")
         if levels and not args and any(f"success with {level}".encode() not in result.stdout
                                        for level in levels):
             raise RuntimeError(f"{label} SIMD child failed on a supported CPU")
+        if no_runtime and result.stdout:
+            raise RuntimeError(f"{label} no-runtime subprocess failed")
         runs.append((result.stdout, normalize_thread_ids(result.stderr)))
     return runs, build.stderr
+
+
+def valid_thread_output(name, stdout):
+    lines = stdout.splitlines(keepends=True)
+    if name == "std/park-timeout-wakeup-59020.rs":
+        return Counter(lines) == Counter({b"Parking1\n": 100, b"Parking2\n": 100})
+    if name == "threads-sendsync/comm.rs":
+        # The sender logs before sending. Only its second line may float.
+        return (lines[:1] == [b"sending\n"] and lines.count(b"value sent\n") == 1
+                and [line for line in lines if line != b"value sent\n"] == [b"sending\n", b"received\n", b"10\n"])
+    if name == "threads-sendsync/spawn-fn.rs":
+        workers = [(b"hello from " + rank + b" spawned fn\n", f"{n}\n".encode())
+                   for n, rank in enumerate((b"first", b"second", b"third"), 65)]
+        required = [line for pair in workers for line in pair] + [b"parent sleeping\n"] * 30
+        return (Counter(lines) == Counter(required)
+                and all(lines.index(start) < lines.index(end) for start, end in workers))
+    if name == "threads-sendsync/task-comm-3.rs":
+        # 16 joined workers each send four messages. Preserve the main
+        # thread's prefix, its verified sum and the workers' causal order.
+        if (lines[:2] != [b"===== WITHOUT THREADS =====\n", b"Creating tasks\n"]
+                or lines[-2:] != [b"Completed: Final number is: \n", b"480\n"]):
+            return False
+        start, send, end = b"Starting test00_start\n", b"Sending Message\n", b"Ending test00_start\n"
+        counts = Counter()
+        for line in lines[2:-2]:
+            counts[line] += 1
+            if not 4 * counts[end] <= counts[send] <= 4 * counts[start]:
+                return False
+        return counts == Counter({start: 16, send: 64, end: 16})
+    if name == "threads-sendsync/task-comm-14.rs":
+        # Two main-thread countdowns plus one print per child.
+        countdown = [f"{i}\n".encode() for i in range(10, 0, -1)]
+        remaining = iter(lines[:-1])
+        return (lines[-1:] == [b"main thread exiting\n"]
+                and Counter(lines[:-1]) == Counter(countdown * 3)
+                and all(line in remaining for line in countdown * 2))
+    raise ValueError("Unknown threaded fixture")
+
+
+def same_output(name, actual, expected):
+    if name == "panics/nested_panic_caught.rs":
+        # A second panic forces a backtrace even with RUST_BACKTRACE=0.
+        # Check both diagnostics, allowing only stack frames to vary.
+        if len(actual) != 1 or len(expected) != 1 or actual[0][0] != expected[0][0]:
+            return False
+        messages = []
+        for _, stderr in (actual[0], expected[0]):
+            message, marker, trace = stderr.partition(b"\nstack backtrace:\n")
+            if (not marker or message.count(b" panicked at ") != 2
+                    or b"\nonce\n" not in message or not message.endswith(b"\ntwice")
+                    or not re.fullmatch(rb"(?: *[0-9]+: +0x[0-9a-f]+ - [^\n]+\n(?: +at [^\n]+\n)*)+", trace)):
+                return False
+            messages.append(message)
+        return messages[0] == messages[1]
+    if name in ("binop/binops.rs", "cast/cast-region-to-uint.rs"):
+        # The stack addresses vary independently across processes. Both
+        # live values contain two isizes and cannot overlap.
+        if len(actual) != 1 or len(expected) != 1 or actual[0][1] != expected[0][1]:
+            return False
+        for stdout, _ in (actual[0], expected[0]):
+            if name == "cast/cast-region-to-uint.rs":
+                pointer = re.fullmatch(rb"&x=([0-9a-f]{1,16})\n", stdout)
+                if not pointer or not int(pointer[1], 16) or int(pointer[1], 16) % 8:
+                    return False
+                continue
+            match = re.fullmatch(rb"q = ([0-9a-f]{1,16}), r = ([0-9a-f]{1,16})\n", stdout)
+            if not match:
+                return False
+            q, r = (int(x, 16) for x in match.groups())
+            if not q or not r or q % 8 or r % 8 or abs(q - r) < 16:
+                return False
+        return True
+    if name == "runtime/rt-explody-panic-payloads.rs":
+        # This fixture prints the child's Debug-formatted stderr to stdout.
+        def child_log(runs):
+            return [(normalize_thread_ids(out, escaped=True), err) for out, err in runs]
+        return child_log(actual) == child_log(expected)
+    if name in ("threads-sendsync/comm.rs", "threads-sendsync/spawn-fn.rs",
+                "threads-sendsync/task-comm-3.rs", "threads-sendsync/task-comm-14.rs",
+                "std/park-timeout-wakeup-59020.rs"):
+        return (len(actual) == len(expected) == 1 and actual[0][1] == expected[0][1]
+                and all(valid_thread_output(name, stdout) for stdout, _ in (actual[0], expected[0])))
+    return actual == expected
 
 
 def compare(case, sources, host, product, stock=None):
@@ -568,6 +661,10 @@ def compare(case, sources, host, product, stock=None):
         root = Path(folder)
         # Preserve the test tree for relative #[path] references to minisimd.
         main = "ui/" + name if simd or name in MODULES else "src/main.rs"
+        # The issue-26873 driver refers to its sibling tree by directory
+        # name. Place the driver one level above it without editing the source.
+        if name == MULTIFILE:
+            main = "ui/imports/issue-26873-multifile.rs"
         (root / main).parent.mkdir(parents=True)
         (root / main).write_bytes(source)
         for member in module_files(name):
@@ -578,7 +675,11 @@ def compare(case, sources, host, product, stock=None):
             (root / "auxiliary/minisimd.rs").write_bytes(sources["auxiliary/minisimd.rs"])
         # The async closure test asserts the full type name, including the
         # crate name assigned by compiletest from the original file stem.
-        binary = "type_name" if name == "async-await/async-closures/type-name.rs" else "ui_probe"
+        binary = "ui_probe"
+        if name in ("async-await/async-closures/type-name.rs", "typeck/type-name-intrinsic-usage-61894.rs",
+                    "type/type-name-basic.rs", "const-generics/const-generic-type_name.rs",
+                    "macros/module-path-in-nested-modules.rs"):
+            binary = Path(name).stem.replace("-", "_")
         (root / "Cargo.toml").write_text(
             f'[package]\nname="ui_probe"\nversion="0.1.0"\nedition="{year}"\n[workspace]\n'
             f'[[bin]]\nname="{binary}"\npath="{main}"\n')
@@ -617,17 +718,35 @@ def compare(case, sources, host, product, stock=None):
         if flags:
             control["RUSTFLAGS"] = env["RUSTFLAGS"] = " ".join(flags)
         control["RUSTFLAGS"] = " ".join([*flags, "-Zcodegen-backend=llvm"])
+        if b"extern crate libc" in source:
+            # rustc-dev also installs metadata for the compiler's own libc.
+            # Pin each run to the library shipped with that target's std.
+            for current, sysroot in ((control, stock), (env, host if stock else product / "sysroot")):
+                if sysroot is None:
+                    sysroot = Path(subprocess.check_output(
+                        ["rustc", AUDIT["NIGHTLY"], "--print", "sysroot"], text=True,
+                        env=current, timeout=30).strip())
+                libs = sysroot / "lib/rustlib/x86_64-unknown-linux-gnu/lib"
+                candidates = list(libs.glob("liblibc-*.rlib"))
+                if len(candidates) != 1:
+                    raise RuntimeError("Expected one target libc rlib")
+                metadata = candidates[0].with_suffix(".rmeta")
+                extra = ["--extern=libc=" + str(path) for path in [*candidates, metadata] if path.is_file()]
+                current["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(
+                    [*current.pop("RUSTFLAGS", "").split(), *extra])
         levels = simd_levels() if name == "simd/target-feature-mixup.rs" else None
         if levels:
             print(json.dumps(dict(simd_levels=levels, unsupported_cpu_levels=[
                 x for x in ("avx", "avx512") if x not in levels])), flush=True)
-        expected, _ = build_and_run(root, command, control, levels)
-        actual, diagnostics = build_and_run(root, [host / "bin/cargo", "rustle"], env, levels)
+        no_runtime = name == "runtime/running-with-no-runtime.rs"
+        expected, _ = build_and_run(root, command, control, levels, no_runtime=no_runtime)
+        actual, diagnostics = build_and_run(root, [host / "bin/cargo", "rustle"], env, levels,
+                                            no_runtime=no_runtime)
         AUDIT["audit_loader"](logs, True)
         traces = [json.loads(line[8:]) for line in diagnostics.splitlines() if line.startswith(b"rustle: {")]
         if not traces or any(t["backend"] != "cranelift" or t["llvm"] or t["llvm_items"] for t in traces):
             raise RuntimeError("missing Cranelift codegen or unexpected LLVM")
-        if actual != expected:
+        if not same_output(name, actual, expected):
             raise RuntimeError("stdout or stderr differs from nightly")
         return sum(t["rattle_functions"] for t in traces)
 
@@ -636,6 +755,18 @@ def compare(case, sources, host, product, stock=None):
 def discover(archive):
     """Select additional self-contained run-pass binaries from the same pin."""
     known = {name.partition(":")[0] for name in [*CASES, *MODULES, *AUXILIARY]}
+    children = {member.removeprefix("ui/") for name in MODULES for member in module_files(name)}
+    # These leftover support files in the pinned tree carry run-pass
+    # directives but have no driver. Even foreign.rs defines a main that
+    # requires the removed rustrt and libc bindings. Imported mains in
+    # genuine standalone tests must remain eligible.
+    orphans = {
+        "foreign/foreign-src/foreign.rs",
+        "foreign/foreign-mod-src/inner.rs",
+        "modules/module-polymorphism3-files/float-template/inst_f32.rs",
+        "modules/module-polymorphism3-files/float-template/inst_f64.rs",
+        "modules/module-polymorphism3-files/float-template/inst_float.rs",
+    }
     counts = Counter()
     files = {}
     with archive.open("rb") as stream:
@@ -650,6 +781,9 @@ def discover(archive):
                 name = member.name[len(prefix):]
                 body = source.extractfile(member).read()
                 if not re.search(rb"^//@[ \t]*run-pass[ \t]*\r?$", body, re.M):
+                    continue
+                if name in children or name in orphans:
+                    counts["support_module"] += 1
                     continue
                 if name in known:
                     counts["curated"] += 1

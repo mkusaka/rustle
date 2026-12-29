@@ -180,28 +180,44 @@ Use the staged host, portable product and the same source archive as
 python3 tools/test-rust-run-pass.py "$RUSTLE_HOST_ARCHIVE"
 ```
 
-The driver checks the archive digest and runs 100 self-contained upstream
+The driver checks the archive digest and runs 325 upstream
 `tests/ui` programs on x86-64 GNU/Linux. These cover Rust and C ABIs,
 inline assembly, async traits, coroutines, packed drops, SIMD, constant
 evaluation, thread-local storage and unwinding across assembly frames.
 Each source becomes an unchanged Cargo binary with its declared edition.
 The nightly LLVM control and staged `cargo rustle build` use separate
-targets. Both binaries must succeed with matching stdout and stderr.
+targets. Both binaries must succeed. By default stdout and stderr must match.
 Backtraces are disabled. In panic diagnostics the driver renumbers OS
 thread IDs in order of first appearance, preserving the thread names,
 source locations and messages.
 Only the Rustle build and execution undergo the loader audit for LLVM,
 Clang and LLD. The driver also checks Rustle's codegen trace for every
-case. The default selection excludes multi-revision and auxiliary-crate tests.
+case. Some fixtures use their upstream module trees or specific revisions.
 
-Add `--auxiliary` for 60 more comparisons. These include 33 ABI tests
+Add `--auxiliary` for 61 more comparisons. These include 33 ABI tests
 linked against Rust's upstream C helpers, 24 SIMD tests using the
-upstream `minisimd.rs`, both revisions of `asm/cfg.rs` and the x86-64
+upstream `minisimd.rs`, a macro test linked to the C helpers, both revisions of `asm/cfg.rs` and the x86-64
 revision of `asm/label-operand.rs`. The driver builds the C helpers
 with GCC and gcc-ar under the same loader audit and links the same
 archive into both binaries. GNU tar extracts just the selected files
 from the checksum-verified source archive. Only the LLVM control needs
 the pinned nightly installed in rustup. No default toolchain is needed.
+
+Use `--additional` for a separate scan of standalone run-pass sources.
+The scanner reports how many files it excludes for unsupported directives,
+external source dependencies, known helper modules and existing coverage.
+It selects 2,492 additional programs on this pin. Test sources stay intact.
+For fixtures using the internal libc crate, the runner selects the target
+rlib and any matching metadata file to avoid compiler-only metadata.
+
+A small set of tests needs output checks specific to the fixture. Threaded
+tests validate message counts and ordering constraints on both executions.
+Two pointer tests check output syntax, alignment and, for two live objects,
+non-overlap. A nested panic test requires matching panic diagnostics and
+a backtrace on both sides, allowing the stack frames to differ. The child
+panic test normalizes thread IDs in its printed subprocess report.
+The no-runtime test runs without a searchable `test` executable and must
+not print a failed child report.
 
 ## Shared target std and offline builds
 
