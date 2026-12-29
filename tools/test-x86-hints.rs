@@ -1,5 +1,6 @@
 //! Inspect performance hints without executing AVX on unsupported hosts.
 #![feature(core_intrinsics)]
+#![cfg_attr(local_write, feature(prfchw_target_feature))]
 #![allow(internal_features)]
 use std::arch::x86_64::*;
 use std::intrinsics::{prefetch_read_data, prefetch_write_data};
@@ -15,9 +16,15 @@ pub fn x86_hints(p: *const i8) {
     _mm_prefetch::<_MM_HINT_T2>(p);
     _mm_prefetch::<_MM_HINT_T1>(p);
     _mm_prefetch::<_MM_HINT_T0>(p);
+    // Bit 2 of the strategy is the write intent.
+    _mm_prefetch::<4>(p);
+    _mm_prefetch::<5>(p);
+    _mm_prefetch::<6>(p);
+    _mm_prefetch::<7>(p);
 }
 
 #[unsafe(no_mangle)]
+#[cfg_attr(local_write, target_feature(enable = "prfchw"))]
 pub fn core_hints(p: *const i8) {
     prefetch_read_data::<_, 0>(p);
     prefetch_read_data::<_, 1>(p);

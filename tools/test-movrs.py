@@ -39,12 +39,12 @@ tile_values = (
 ) + ("c4e2784906", "c4e27849c0") * 24 + ("c4827a4b0408",) * 17
 
 
-def check(tmp, source, encodings):
+def check(tmp, source, encodings, *, flags=(), writes=None):
     obj = Path(tmp) / "state.o"
     for level in ("0", "3"):
         subprocess.run([compiler, f"-Zcodegen-backend={backend}", "--edition=2024",
                         "-Ccodegen-units=1", "-Copt-level=" + level, "--crate-type=lib",
-                        "--emit=obj", source, "-o", obj], cwd=tmp, check=True,
+                        "--emit=obj", *flags, source, "-o", obj], cwd=tmp, check=True,
                        env=dict(os.environ, RUSTC_BOOTSTRAP="1"))
         # Count occurrences separately so e.g. the REX.W form doesn't mask
         # a missing 32-bit load. Inspect executable sections only.
@@ -56,6 +56,10 @@ def check(tmp, source, encodings):
                 continue
             data = "".join(line[6:41].replace(" ", "") for line in section.splitlines()[1:])
             sections.append(bytes.fromhex(data))
+        if writes is not None:
+            count = sum(s.count(bytes.fromhex("0f0d08")) for s in sections)
+            if count != writes:
+                raise SystemExit(f"expected {writes} PREFETCHW instructions, got {count} at opt-level {level}")
         for pattern in sorted(set(encodings)):
             expected = sum(other.endswith(pattern) for other in encodings)
             count = sum(s.count(bytes.fromhex(pattern)) for s in sections)
@@ -65,9 +69,16 @@ def check(tmp, source, encodings):
 
 with tempfile.TemporaryDirectory() as tmp:
     check(tmp, tools / "test-movrs.rs", encodings)
-    # stdarch plus core read and write forms must each emit all four localities.
-    check(tmp, tools / "test-x86-hints.rs",
-          ("f390", "c5f877") + ("0f1800", "0f1818", "0f1810", "0f1808") * 3)
+    # stdarch and core each request all four read and write localities.
+    # The local opt-in applies only to core_hints, even with global -prfchw.
+    for flags, writes in (
+        (("-Ctarget-feature=-prfchw",), 0),
+        (("-Ctarget-feature=-prfchw", "--cfg=local_write"), 4),
+        (("-Ctarget-feature=+prfchw",), 8),
+    ):
+        hints = ("0f1800", "0f1818", "0f1810", "0f1808") * (4 - writes // 4)
+        check(tmp, tools / "test-x86-hints.rs", ("f390", "c5f877") + hints,
+              flags=flags, writes=writes)
     check(tmp, tools / "test-amx.rs", amx)
     check(tmp, tools / "test-amx-internal.rs", tile_values)
     check(tmp, tools / "test-isa.rs", (

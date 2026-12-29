@@ -316,12 +316,17 @@ pub fn check_flags<'a>(flags: &'a [String], abort: bool, version: &str) -> Resul
             }
             "instrument-xray" => !disabled && setting != "never",
             "instrument-coverage" => !disabled && setting != "0",
+            "debuginfo-compression" => {
+                setting != "none"
+                    && (!has("(rustle-dwarf-v1)") || !matches!(setting, "zlib" | "zstd"))
+            }
             "stack-protector" => {
                 setting != "none"
                     && (!has("(rustle-ssp-v1)") || !matches!(setting, "all" | "strong"))
             }
             "emit-stack-sizes" => !disabled && !has("(rustle-sizes-v1)"),
             // A bare -Zcf-protection selects None in the pinned rustc.
+            "cf-protection" if setting == "return" => !has("(rustle-shstk-v1)"),
             "cf-protection" => !disabled && !matches!(setting, "" | "none"),
             "patchable-function-entry" if !has("(rustle-pfe-v1)") => setting
                 .split(',')

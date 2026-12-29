@@ -766,10 +766,19 @@ extern crate test;
                 self.assertEqual(result.returncode, 0)
                 self.assertTrue(result.stdout.startswith("-Zcodegen-backend=clif "))
             for markers, flags, success in (
+                ("(rustle-shstk-v1)", ["-Zcf-protection=return"], True),
+                ("(rustle-shstk-v1)", ["-Zcf-protection=branch"], False),
+                ("(rustle-shstk-v1)", ["-Zcf_protection=full"], False),
+                ("(rustle-ssp-v1)", ["-Z", "cf-protection=return"], False),
                 ("(rustle-sizes-v1) (rustle-ssp-v1) (rustle-mcount-v1)",
                  ["-Zemit-stack-sizes", "-Zstack-protector=all", "-Zinstrument-mcount"], True),
                 ("(rustle-ssp-v1) (rustle-sizes-v1)", ["-Zstack-protector=strong", "-Zemit-stack-sizes=yes"], True),
                 ("(rustle-pfe-v1) (rustle-mcount-v1)", ["-Zpatchable_function_entry=13,4"], True),
+                ("(rustle-dwarf-v1)", ["-Zdebuginfo-compression=zlib"], True),
+                ("(rustle-dwarf-v1)", ["-Z", "debuginfo_compression=zstd"], True),
+                ("(rustle-dwarf-v1)-suffix", ["-Zdebuginfo-compression=zstd"], False),
+                ("(rustle-pfe-v1)", ["-Zdebuginfo-compression=none"], True),
+                ("(rustle-pfe-v1)", ["-Zdebuginfo-compression=zlib"], False),
                 ("(rustle-pfe-v1)", ["-Zemit-stack-sizes"], False),
                 ("(rustle-sizes-v1)", ["-Zpatchable-function-entry=1"], False),
                 ("(rustle-mcount-v1)", ["-Zemit-stack-sizes"], False),

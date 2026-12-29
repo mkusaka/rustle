@@ -192,6 +192,13 @@ The patched Cranelift host on x86-64 GNU/Linux supports the following nightly
 options. Rebuild the compiler and its matching Rustle plugin together.
 The Cargo wrapper checks the backend version before enabling each option.
 
+- `-Zcf-protection=return` marks generated x86-64 GNU/Linux objects with
+  the SHSTK compatibility property. The flag also covers assembly in
+  the same crate. Authors must ensure their assembly is compatible.
+  GNU ld can drop the property when linking unmarked inputs such as
+  startup code or existing libraries. Runtime enforcement depends on
+  the loader, kernel and CPU. Rustle rejects wide ABI tail transfers
+  in this mode. Branch and full protection remain unsupported.
 - `-Zinstrument-mcount=yes` inserts gprof calls in MIR functions. The
   `instrument_fn` opt-out is honored. Naked functions and assembly have
   no MIR entry hook. `-Zinstrument-mcount=fentry` instead calls
@@ -202,6 +209,10 @@ The Cargo wrapper checks the backend version before enabling each option.
   follow the function through linker garbage collection. Per-function
   attributes can override this layout. Assembly and generated shims do
   not receive MIR entry padding.
+- `-Zdebuginfo-compression=zlib` or `zstd` compresses DWARF sections in
+  ELF objects and rlib members using GNU objcopy. Enable debug information
+  with `-Cdebuginfo=2`. GNU binutils must support the requested algorithm.
+  The default `none` skips this step.
 - `-Zemit-stack-sizes` emits ELF stack records with link-order associations.
   The records describe fixed machine frames, including the saved frame
   pointer. The linker can discard unused functions with their records.

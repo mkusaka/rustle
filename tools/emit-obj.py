@@ -14,10 +14,11 @@ def replace(old, new):
 
 
 replace("    global_asm_config: GlobalAsmConfig,",
-        "    global_asm_config: GlobalAsmConfig,\n    merge_asm: bool,")
+        "    global_asm_config: GlobalAsmConfig,\n    merge_asm: bool,\n    debug_compression: rustc_session::config::DebugInfoCompression,")
 replace(
     "        global_asm_config,",
     """        global_asm_config,
+        debug_compression: tcx.sess.opts.unstable_opts.debuginfo_compression,
         merge_asm: tcx.sess.target.os == rustc_target::spec::Os::Linux
             && tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
             && tcx.sess.opts.output_types.contains_key(&OutputType::Object),""",
@@ -26,7 +27,8 @@ replace(
     """        compile_cgu(
             prof,
             dcx.handle(),""",
-    """        let merge_asm = module.module_llvm.merge_asm;
+    """        let debug_compression = module.module_llvm.debug_compression;
+        let merge_asm = module.module_llvm.merge_asm;
         let mut compiled = compile_cgu(
             prof,
             dcx.handle(),""",
@@ -89,15 +91,53 @@ replace('        compiled\n    }\n\n    fn serialize_module', '''        if conf
                 .unwrap_or_else(|err| dcx.handle().fatal(format!("writing GNU assembly: {err}")));
             compiled.assembly = Some(output);
         }
+        // Emit GNU assembly first. Its section directives describe raw
+        // bytes. GNU objcopy preserves ELF relocations while compressing
+        // the linked DWARF sections on disk.
+        use rustc_session::config::DebugInfoCompression;
+        let option = match debug_compression {
+            DebugInfoCompression::None => None,
+            DebugInfoCompression::Zlib => Some("--compress-debug-sections=zlib"),
+            DebugInfoCompression::Zstd => Some("--compress-debug-sections=zstd"),
+        };
+        if let Some(option) = option {
+            for object in compiled.object.iter().chain(compiled.global_asm_object.iter()) {
+                let result = std::path::absolute(object).and_then(|input| {
+                    std::process::Command::new("objcopy").arg(option).arg(input).status()
+                });
+                // Report failure through rustc's shared emitter. The driver
+                // aborts before publishing or caching the incomplete output.
+                let reason = match result {
+                    Ok(status) if status.success() => continue,
+                    Ok(status) => status.to_string(),
+                    Err(err) => err.to_string(),
+                };
+                dcx.handle().err(format!("objcopy {option} failed: {reason}"));
+                break;
+            }
+        }
         compiled
     }
 
     fn serialize_module''')
 source.write_text(text + "\n" + Path(__file__).with_name("emit-asm.rs").read_text())
 
+source = source.parent.parent / "lib.rs"
+text = source.read_text()
+replace("Cranelift version: {}", "Cranelift version: {} (rustle-dwarf-v1)")
+anchor = "    let target_tuple = crate::target_tuple(sess);"
+replace(anchor, anchor + """
+    if sess.opts.unstable_opts.debuginfo_compression != rustc_session::config::DebugInfoCompression::None
+        && (jit || !crate::rustle_can_pad(sess))
+    {
+        sess.dcx().fatal("debug compression requires x86-64 GNU/Linux AOT code generation");
+    }
+""")
+source.write_text(text)
+
 # In daemon mode rustc's linker is the Rustle executable. It cannot be
 # transformed into an assembler path by replacing "gcc" or "ld".
-source = source.parent.parent / "global_asm.rs"
+source = source.parent / "global_asm.rs"
 text = source.read_text()
 replace('assembler: crate::toolchain::get_toolchain_binary(sess, "as"),',
         '''assembler: if sess.target.arch == rustc_target::spec::Arch::X86_64

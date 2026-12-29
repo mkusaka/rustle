@@ -120,6 +120,7 @@ fn plain_codegen(s: &Session) -> bool {
         && opts.instrument_mcount == InstrumentMcount::Disabled
         && opts.instrument_xray.is_none()
         && opts.patchable_function_entry == Default::default()
+        && opts.debuginfo_compression == rustc_session::config::DebugInfoCompression::None
         && !opts.emit_stack_sizes
         && s.stack_protector() == StackProtector::None
 }

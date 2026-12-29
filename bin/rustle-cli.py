@@ -141,10 +141,13 @@ def check_clif_flags(flags, env):
                     and (not mcount or setting not in ("", "yes", "on", "true", "y")))
                 or (key == "instrument-xray" and not disabled and setting != "never")
                 or (key == "instrument-coverage" and not disabled and setting != "0")
+                or (key == "debuginfo-compression" and setting != "none"
+                    and ("(rustle-dwarf-v1)" not in markers or setting not in ("zlib", "zstd")))
                 or (key == "stack-protector" and setting != "none"
                     and ("(rustle-ssp-v1)" not in markers or setting not in ("all", "strong")))
                 or (key == "emit-stack-sizes" and not disabled and "(rustle-sizes-v1)" not in markers)
-                or (key == "cf-protection" and not disabled and setting not in ("", "none"))
+                or (key == "cf-protection" and not disabled and setting not in ("", "none")
+                    and not (setting == "return" and "(rustle-shstk-v1)" in markers))
                 or (key == "patchable-function-entry" and "(rustle-pfe-v1)" not in markers
                     and re.match(r"^\+?0*[1-9]", setting))):
             raise Error(f"Cranelift does not support `{key}`. Remove this flag or select a compatible backend")

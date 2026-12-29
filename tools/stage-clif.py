@@ -5,11 +5,11 @@ import sys
 
 for script in (
     "check-intrinsics", "x86-extra", "asm-linkage", "asm-identity", "asm-sysv", "asm-labels", "asm-masks",
-    "asm-pressure", "asm-rbx", "asm-wide", "asm-unwind", "emit-obj", "eh-personality",
+    "asm-pressure", "asm-rbx", "asm-wide", "asm-unwind", "eh-personality",
     "varargs", "va-list", "target-features", "atomics", "volatile",
     "integer-intrinsics", "black-box", "tail-calls", "sysv-stack", "const-pool",
-    "codegen-options", "mcount", "stack-protector", "stack-sizes", "patchable-entry",
-    "function-sections", "pair-transmute", "vectorcall", "simd-views",
+    "codegen-options", "mcount", "emit-obj", "stack-protector", "stack-sizes", "patchable-entry",
+    "function-sections", "pair-transmute", "vectorcall", "simd-views", "slice-debug", "cf-return",
 ):
     subprocess.run([sys.executable, Path(__file__).with_name(script + ".py"), *sys.argv[1:]],
                    check=True)

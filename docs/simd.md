@@ -25,7 +25,11 @@ machine. The inventory also checks all 75 fixed-size `simd_*` declarations in
 names all 75. This count excludes Arm SVE scalable vectors and the generic
 `llvm.prefetch.p0` performance hint. On x86-64, constant data-cache hints
 use PREFETCHNTA, PREFETCHT2, PREFETCHT1 or PREFETCHT0 according to locality.
-Write intent uses the same instructions on the baseline CPU. The backend
+Write intent uses the same instructions on the baseline CPU. A crate-wide
+`-Ctarget-feature=+prfchw` selects PREFETCHW for all four write localities.
+A local `#[target_feature(enable = "prfchw")]` applies to write hints lowered
+inside that function, including `core::intrinsics::prefetch_write_data`.
+A separately compiled stdarch wrapper uses its own target features. The backend
 may ignore instruction-cache and dynamic hints. These instructions, PAUSE
 and VZEROUPPER use out-of-line assembly helpers, so measure their cost
 on the intended CPU.

@@ -85,7 +85,15 @@ bit_or = '                        mir::Rvalue::BinaryOp(mir::BinOp::BitOr, pair)
 if src.count(end) != 1 or src.count(bit_or) != 1:
     raise SystemExit("unexpected spin or prefetch lowering")
 src = src.replace(bit_or, '''
-                        // _mm_prefetch passes STRATEGY & 3.
+                        // _mm_prefetch passes (STRATEGY >> 2) & 1 and STRATEGY & 3.
+                        // Fold the shift only for a constant 3-bit strategy. Reading
+                        // an arbitrary value via get() could discard its high bits.
+                        mir::Rvalue::BinaryOp(mir::BinOp::Shr, pair) if get(&pair.1)? == 2 => {
+                            let n = crate::constant::eval_mir_constant(fx, pair.0.constant()?).0.try_to_scalar_int()?;
+                            let strategy = n.to_uint(n.size());
+                            if strategy > 7 { return None; }
+                            strategy as u8 >> 2
+                        }
                         mir::Rvalue::BinaryOp(mir::BinOp::BitAnd, pair) => get(&pair.0)? & get(&pair.1)?,
 ''' + bit_or)
 src = src[:src.index(anchor)] + '''        "llvm.x86.sse2.pause" | "llvm.x86.avx.vzeroupper" => {
@@ -96,12 +104,13 @@ src = src[:src.index(anchor)] + '''        "llvm.x86.sse2.pause" | "llvm.x86.avx
             );
         }
         "llvm.prefetch.p0" => {
-            if let [address, _, locality, cache] = args
+            if let [address, intent, locality, cache] = args
                 && control(fx, &cache.node) == Some(1)
                 && let Some(locality) = control(fx, &locality.node)
             {
                 let ptr = codegen_operand(fx, &address.node).load_scalar(fx);
-                prefetch_data(fx, ptr, u32::from(locality));
+                let write = control(fx, &intent.node) == Some(1);
+                prefetch_data(fx, ptr, u32::from(locality), write);
             }
         }
 
@@ -124,7 +133,9 @@ dispatch.write_text(src.replace(anchor, '''        sym::prefetch_read_data | sym
             intrinsic_args!(fx, args => (addr); intrinsic);
             if let ty::ConstKind::Value(locality) = generic_args[1].expect_const().kind() {
                 let ptr = addr.load_scalar(fx);
-                llvm_x86::prefetch_data(fx, ptr, locality.to_leaf().to_u32());
+                llvm_x86::prefetch_data(
+                    fx, ptr, locality.to_leaf().to_u32(), intrinsic == sym::prefetch_write_data,
+                );
             }
         }
 ''' + anchor))

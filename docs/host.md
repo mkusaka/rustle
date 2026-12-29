@@ -146,6 +146,16 @@ The `ci/reseed-std` branch sets both `RUSTLE_REBUILD_HOST_STD=1` and
 `RUSTLE_REBUILD_CARGO=1` for the second host. Both `ci/reseed-std` and
 `ci/cargo` also run the offline std unit tests.
 
+### Slice and string debug types
+
+With full debug information the staged compiler describes slice pointers
+and string references in function results and static variables as a
+two-field structure. The data pointer uses the original mutability and
+element type. The length counts elements, including zero-sized ones.
+`tools/test-slice-debug.py` checks DWARF structure size, member names and
+offsets with GNU readelf at optimization levels 0 and 3. This change
+does not add local variable locations or trait object metadata.
+
 The default developer build optimizes `rustc_monomorphize` alongside
 Cranelift. Even a one-function edit goes through rustc's collection and
 partition query before Quick selection. Use the resident benchmark's
