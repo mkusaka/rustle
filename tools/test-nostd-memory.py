@@ -87,3 +87,36 @@ fn main() { std::hint::black_box(memcmp as *const ()); }
     run(*cmd, "regular.rs", "-o", "regular")
     if re.search(r"(?m)^[0-9a-f]+ W memcmp$", run("gcc-nm", "--defined-only", "regular")):
         raise SystemExit("Unexpected freestanding fallback in std binary")
+
+    # Exercise the selective libc import used when targeting a specific glibc
+    # ABI. Keep a real reference even if the sysroot was built with panic=abort.
+    Path(tmp, "raw.rs").write_text("""
+#![no_std]
+#![no_main]
+#![feature(lang_items, raw_dylib_elf)]
+#![allow(internal_features, incomplete_features)]
+#[link(name = "c_nonshared", kind = "static")]
+unsafe extern "C" {}
+#[link(name = "libc.so.6", kind = "raw-dylib", modifiers = "+verbatim")]
+unsafe extern "C" {
+    unsafe fn __libc_start_main() -> i32;
+    #[link_name = "exit@GLIBC_2.2.5"]
+    safe fn exit(code: i32) -> !;
+}
+unsafe extern "C" { fn _Unwind_Resume(exception: *mut ()) -> !; }
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! { exit(1) }
+#[lang = "eh_personality"]
+extern "C" fn personality(_: i32, _: i32, _: u64, _: *mut (), _: *mut ()) -> i32 { exit(2) }
+
+#[unsafe(no_mangle)]
+extern "C" fn main() -> ! {
+    core::hint::black_box(_Unwind_Resume as *const ());
+    exit(0)
+}
+""")
+    run(*cmd, "raw.rs", "-o", "raw")
+    run("./raw")
+    if ("[libgcc_s.so.1]" not in run("readelf", "-d", "raw")
+            or " UND _Unwind_Resume" not in run("readelf", "-Ws", "raw")):
+        raise SystemExit("Expected a dynamic GNU unwinder import for raw libc")

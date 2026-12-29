@@ -14,6 +14,8 @@ if before.count(anchor) != 1:
 before = before.replace(anchor, """        let _fallback = rustle_memory_archive(sess, &mut info, outputs);
 """ + anchor)
 source.write_text(before + r'''
+extern crate rustc_crate_store;
+
 struct RustleMemoryArchive(std::path::PathBuf);
 
 impl Drop for RustleMemoryArchive {
@@ -42,6 +44,36 @@ fn rustle_memory_archive(
         return None;
     }
     let builtins = info.compiler_builtins?;
+    // A precompiled, unwind-enabled core can retain real cleanup edges even
+    // when this executable uses panic=abort. Import the GNU unwinder through
+    // rustc's ELF import library mechanism, as needed. Linking the build
+    // host's libgcc_s directly against a selective raw libc import would
+    // require *all* of libgcc_s's glibc dependencies in the libc stub.
+    use rustc_structures::NativeLibKind;
+    let raw = |name: &str| {
+        info.used_libraries.iter().chain(info.native_libraries.values().flatten()).any(|lib| {
+            matches!(lib.kind, NativeLibKind::RawDylib { .. })
+                && lib.verbatim && lib.name.as_str() == name
+        })
+    };
+    if !sess.crt_static(Some(rustc_structures::CrateType::Executable))
+        && raw("libc.so.6") && !raw("libgcc_s.so.1")
+    {
+        info.used_libraries.push(rustc_codegen_ssa::NativeLib {
+            kind: NativeLibKind::RawDylib { as_needed: Some(true) },
+            name: Symbol::intern("libgcc_s.so.1"),
+            verbatim: true,
+            cfg: None,
+            dll_imports: vec![rustc_crate_store::DllImport {
+                name: Symbol::intern("_Unwind_Resume"),
+                import_name_type: None,
+                calling_convention: rustc_crate_store::DllCallingConvention::C,
+                span: rustc_span::DUMMY_SP,
+                symbol_type: rustc_crate_store::DllImportSymbolType::Function,
+                size: rustc_abi::Size::ZERO,
+            }],
+        });
+    }
     let mut asm = String::new();
     let cet = rustle_cet(sess);
     if cet != 0 {

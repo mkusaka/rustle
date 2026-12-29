@@ -14,7 +14,7 @@ import tomllib
 
 TOOLS = Path(__file__).resolve().parent
 REVISION = "0b38077174b1df40ae83c6f02897361f5af1d321"
-HOST_LOCK_SHA256 = "515e90f8cd31794dd9492da81ba01605e278e935754463ab3abdf34c27939519"
+HOST_LOCK_SHA256 = "8b9baf16552b359aedc044ba5bdf45c967de47492ab48b89062f52f9901df53b"
 CLIF = "compiler/rustc_codegen_cranelift"
 TRIPLE = "x86_64-unknown-linux-gnu"
 
@@ -76,7 +76,7 @@ def stage(source, root):
 def wire(source, manifest):
     names = re.findall(r"^extern crate (rustc_\w+);", read(source, f"{CLIF}/src/lib.rs"), re.M)
     # The tail-call lint and link hook are added after manifest wiring.
-    names.extend(("rustc_lint_defs", "rustc_metadata"))
+    names.extend(("rustc_lint_defs", "rustc_metadata", "rustc_crate_store"))
     require("rustc_driver" in names and "rustc_codegen_llvm" not in names, "Unexpected compiler imports")
     # Verify that the standalone build can wire every compiler dependency
     # to this fork rather than resolving rustc_private from the seed.
