@@ -1,4 +1,6 @@
 //! Batched forward and scalar reverse differentiation for local scalar float MIR.
+mod loops;
+
 use crate::prelude::*;
 use rustc_ast::expand::autodiff_attrs::DiffActivity;
 use rustc_attr_ir::find_attr;
@@ -258,6 +260,119 @@ struct Pending {
     predicates: Vec<Option<Value>>,
 }
 
+fn block_effects<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    body: &Body<'tcx>,
+    block: BasicBlock,
+    ty: Ty<'tcx>,
+    expansion: &mut Expansion,
+    locals: &mut [Option<ScalarValue>],
+    predicates: &mut [Option<Value>],
+    span: Span,
+) {
+    let tcx = fx.tcx;
+    let fail = |why: &str| -> ! {
+        tcx.dcx().span_fatal(span, format!("unsupported Rustle autodiff: {why}"))
+    };
+    for stmt in &body.basic_blocks[block].statements {
+        let assign = match &stmt.kind {
+            StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => continue,
+            StatementKind::Assign(assign) => assign,
+            _ => fail("unsupported primal statement"),
+        };
+        let (dst, rhs) = &**assign;
+        if !dst.projection.is_empty() {
+            fail("expected an unprojected local");
+        }
+        let dst_ty = body.local_decls[dst.local].ty;
+        // Loop expressions can leave explicit, effect-free unit values.
+        if dst_ty.is_unit() && matches!(rhs, Rvalue::Use(_, _) | Rvalue::Aggregate(_, _)) {
+            continue;
+        }
+        if dst_ty == tcx.types.bool {
+            let predicate = |x: &Operand<'tcx>| {
+                let Some(p) = x.place() else { fail("expected a comparison result") };
+                if !p.projection.is_empty() {
+                    fail("expected a boolean local");
+                }
+                predicates[p.local.index()].unwrap_or_else(|| fail("expected a comparison result"))
+            };
+            let value = match rhs {
+                Rvalue::Use(x, _) => predicate(x),
+                Rvalue::UnaryOp(UnOp::Not, x) => fx.bcx.ins().icmp_imm_u(IntCC::Equal, predicate(x), 0),
+                Rvalue::BinaryOp(op, operands) => {
+                    let cc = match op {
+                        BinOp::Eq => FloatCC::Equal,
+                        BinOp::Ne => FloatCC::NotEqual,
+                        BinOp::Lt => FloatCC::LessThan,
+                        BinOp::Le => FloatCC::LessThanOrEqual,
+                        BinOp::Gt => FloatCC::GreaterThan,
+                        BinOp::Ge => FloatCC::GreaterThanOrEqual,
+                        _ => fail("expected a float comparison"),
+                    };
+                    let mut load = |x: &Operand<'tcx>| read(fx, locals, x, ty)
+                        .unwrap_or_else(|| fail("expected float comparison operands")).0;
+                    let a = load(&operands.0);
+                    let b = load(&operands.1);
+                    fx.bcx.ins().fcmp(cc, a, b)
+                }
+                _ => fail("unsupported boolean operation"),
+            };
+            predicates[dst.local.index()] = Some(value);
+            continue;
+        }
+        if dst_ty != ty {
+            fail("expected a scalar float local");
+        }
+        let mut load = |op: &Operand<'tcx>| read(fx, locals, op, ty)
+            .unwrap_or_else(|| fail("unsupported primal operand"));
+        let value = match rhs {
+            Rvalue::Use(x, _) => load(x),
+            Rvalue::UnaryOp(UnOp::Neg, x) => {
+                let x = load(x);
+                expansion.graph.record(fx.bcx.ins().fneg(x.0), x.edge(Weight::Neg), None, None)
+            }
+            Rvalue::BinaryOp(op, operands) => {
+                let a = load(&operands.0);
+                let b = load(&operands.1);
+                binary(fx, &mut expansion.graph, *op, a, b).unwrap_or_else(|| fail("unsupported arithmetic operation"))
+            }
+            _ => fail("unsupported primal expression"),
+        };
+        locals[dst.local.index()] = Some(value);
+    }
+    if let TerminatorKind::Call { func, args, destination, target: Some(_), .. } =
+        &body.basic_blocks[block].terminator().kind
+    {
+        if !destination.projection.is_empty() || body.local_decls[destination.local].ty != ty {
+            fail("expected a scalar call result");
+        }
+        let Some((callee, generics)) = func.const_fn_def() else {
+            fail("expected a direct function call")
+        };
+        let values: Vec<_> = args.iter().map(|arg| {
+            read(fx, locals, &arg.node, ty).unwrap_or_else(|| fail("unsupported call argument"))
+        }).collect();
+        let result = if tcx.intrinsic(callee).is_some() {
+            let [x] = values.as_slice() else { fail("unsupported intrinsic arity") };
+            math(fx, &mut expansion.graph, tcx.item_name(callee).as_str(), ty == tcx.types.f32, *x)
+                .unwrap_or_else(|| fail("unsupported math intrinsic"))
+        } else {
+            use rustc_hir::def::DefKind;
+            if !generics.is_empty()
+                || !matches!(tcx.def_kind(callee), DefKind::Fn | DefKind::AssocFn)
+                || tcx.generics_of(callee).count() != 0
+                || !tcx.is_mir_available(callee)
+            {
+                fail("expected a non-generic callee with available MIR");
+            }
+            evaluate(fx, callee, ty, values, expansion, span, None)
+                .unwrap_or_else(|| fail("missing scalar callee result"))
+        };
+        locals[destination.local.index()] = Some(result);
+    }
+}
+
 fn evaluate<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     def: DefId,
@@ -286,28 +401,13 @@ fn evaluate<'tcx>(
     {
         fail("expected a matching scalar callee signature");
     }
-    // Validate the control-flow shape before processing any statements.
-    // At low MIR opt levels a loop can contain additional instrumentation
-    // before the first back edge. Report the unsupported loop consistently.
-    {
-        let mut state = vec![0u8; body.basic_blocks.len()];
-        let mut stack = vec![(mir::START_BLOCK, false)];
-        while let Some((bb, done)) = stack.pop() {
-            if done {
-                state[bb.index()] = 2;
-                continue;
-            }
-            match state[bb.index()] {
-                1 => fail("cyclic control flow"),
-                2 => continue,
-                _ => {}
-            }
-            state[bb.index()] = 1;
-            stack.push((bb, true));
-            for next in body.basic_blocks[bb].terminator().successors() {
-                stack.push((next, false));
-            }
-        }
+    if rustc_data_structures::graph::is_cyclic(&body.basic_blocks) {
+        let Some(out) = output.filter(|out| out.directions.len() == 1) else {
+            fail("cyclic control flow requires a width-one forward root");
+        };
+        loops::lower(fx, body, ty, inputs, expansion, out, span);
+        expansion.active.pop();
+        return None;
     }
     let mut locals = vec![None; body.local_decls.len()];
     for (arg, input) in body.args_iter().zip(inputs) {
@@ -320,69 +420,7 @@ fn evaluate<'tcx>(
     let mut splits = 0;
     loop {
         let term = &body.basic_blocks[block].terminator().kind;
-        for stmt in &body.basic_blocks[block].statements {
-            let assign = match &stmt.kind {
-                StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => continue,
-                StatementKind::Assign(assign) => assign,
-                _ => fail("unsupported primal statement"),
-            };
-            let (dst, rhs) = &**assign;
-            if !dst.projection.is_empty() {
-                fail("expected an unprojected local");
-            }
-            let dst_ty = body.local_decls[dst.local].ty;
-            if dst_ty == tcx.types.bool {
-                let predicate = |x: &Operand<'tcx>| {
-                    let Some(p) = x.place() else { fail("expected a comparison result") };
-                    if !p.projection.is_empty() {
-                        fail("expected a boolean local");
-                    }
-                    predicates[p.local.index()].unwrap_or_else(|| fail("expected a comparison result"))
-                };
-                let value = match rhs {
-                    Rvalue::Use(x, _) => predicate(x),
-                    Rvalue::UnaryOp(UnOp::Not, x) => fx.bcx.ins().icmp_imm_u(IntCC::Equal, predicate(x), 0),
-                    Rvalue::BinaryOp(op, operands) => {
-                        let cc = match op {
-                            BinOp::Eq => FloatCC::Equal,
-                            BinOp::Ne => FloatCC::NotEqual,
-                            BinOp::Lt => FloatCC::LessThan,
-                            BinOp::Le => FloatCC::LessThanOrEqual,
-                            BinOp::Gt => FloatCC::GreaterThan,
-                            BinOp::Ge => FloatCC::GreaterThanOrEqual,
-                            _ => fail("expected a float comparison"),
-                        };
-                        let mut load = |x: &Operand<'tcx>| read(fx, &locals, x, ty)
-                            .unwrap_or_else(|| fail("expected float comparison operands")).0;
-                        let a = load(&operands.0);
-                        let b = load(&operands.1);
-                        fx.bcx.ins().fcmp(cc, a, b)
-                    }
-                    _ => fail("unsupported boolean operation"),
-                };
-                predicates[dst.local.index()] = Some(value);
-                continue;
-            }
-            if dst_ty != ty {
-                fail("expected a scalar float local");
-            }
-            let mut load = |op: &Operand<'tcx>| read(fx, &locals, op, ty)
-                .unwrap_or_else(|| fail("unsupported primal operand"));
-            let value = match rhs {
-                Rvalue::Use(x, _) => load(x),
-                Rvalue::UnaryOp(UnOp::Neg, x) => {
-                    let x = load(x);
-                    expansion.graph.record(fx.bcx.ins().fneg(x.0), x.edge(Weight::Neg), None, None)
-                }
-                Rvalue::BinaryOp(op, operands) => {
-                    let a = load(&operands.0);
-                    let b = load(&operands.1);
-                    binary(fx, &mut expansion.graph, *op, a, b).unwrap_or_else(|| fail("unsupported arithmetic operation"))
-                }
-                _ => fail("unsupported primal expression"),
-            };
-            locals[dst.local.index()] = Some(value);
-        }
+        block_effects(fx, body, block, ty, expansion, &mut locals, &mut predicates, span);
         match term {
             TerminatorKind::Return => {
                 let result = locals[0].unwrap_or_else(|| fail("missing return value"));
@@ -434,35 +472,7 @@ fn evaluate<'tcx>(
                 fx.bcx.switch_to_block(yes);
                 block = targets.target_for_value(1);
             }
-            TerminatorKind::Call { func, args, destination, target: Some(next), .. } => {
-                if !destination.projection.is_empty() || body.local_decls[destination.local].ty != ty {
-                    fail("expected a scalar call result");
-                }
-                let Some((callee, generics)) = func.const_fn_def() else {
-                    fail("expected a direct function call")
-                };
-                let values: Vec<_> = args.iter().map(|arg| {
-                    read(fx, &locals, &arg.node, ty).unwrap_or_else(|| fail("unsupported call argument"))
-                }).collect();
-                let result = if tcx.intrinsic(callee).is_some() {
-                    let [x] = values.as_slice() else { fail("unsupported intrinsic arity") };
-                    math(fx, &mut expansion.graph, tcx.item_name(callee).as_str(), ty == tcx.types.f32, *x)
-                        .unwrap_or_else(|| fail("unsupported math intrinsic"))
-                } else {
-                    use rustc_hir::def::DefKind;
-                    if !generics.is_empty()
-                        || !matches!(tcx.def_kind(callee), DefKind::Fn | DefKind::AssocFn)
-                        || tcx.generics_of(callee).count() != 0
-                        || !tcx.is_mir_available(callee)
-                    {
-                        fail("expected a non-generic callee with available MIR");
-                    }
-                    evaluate(fx, callee, ty, values, expansion, span, None)
-                        .unwrap_or_else(|| fail("missing scalar callee result"))
-                };
-                locals[destination.local.index()] = Some(result);
-                block = *next;
-            }
+            TerminatorKind::Call { target: Some(next), .. } => block = *next,
             _ => fail("unsupported control flow"),
         }
     }
@@ -591,7 +601,6 @@ fn emit_result<'tcx>(
     output: &Output<'tcx>,
 ) {
     let tcx = fx.tcx;
-    let ret = output.ret;
     let keep_primal = output.keep_primal;
     let mut derivatives = Vec::new();
     if let Some(seed) = output.seed {
@@ -617,7 +626,14 @@ fn emit_result<'tcx>(
             codegen_bitcast(fx, if ty == tcx.types.f32 { types::F32 } else { types::F64 }, zero)
         }));
     }
-    if outputs == 1 {
+    write_result(fx, output, values);
+}
+
+fn write_result<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, output: &Output<'tcx>, values: Vec<Value>,
+) {
+    let ret = output.ret;
+    if values.len() == 1 {
         ret.write_cvalue(fx, CValue::by_val(values[0], ret.layout()));
     } else {
         for (i, value) in values.into_iter().enumerate() {

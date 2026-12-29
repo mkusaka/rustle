@@ -70,12 +70,43 @@ fn product(x: f64, y: f64) -> f64 { x*y }
 #[autodiff_forward(dscaled, 3, Dual, Const, DualOnly)]
 fn scaled(x: f32, c: f32) -> f32 { if x > 0. { c*x } else { -x } }
 
+#[autodiff_forward(dhalf, Dual, Dual)]
+fn halve(mut x: f64) -> f64 {
+    while x > 1. { x = x * 0.5; }
+    x
+}
+
+#[autodiff_forward(dsum, Dual, Const, Dual)]
+fn sum(x: f32, mut n: f32) -> f32 {
+    let mut acc = 0.;
+    while n > 0. {
+        acc = acc + x;
+        n = n - 1.;
+    }
+    acc
+}
+
+#[autodiff_forward(dreset, Dual, Const, DualOnly)]
+fn reset(mut x: f64, mut n: f64) -> f64 {
+    while n > 0. {
+        x = if x > 0. { x * 0.5 } else { 1. };
+        n = n - 1.;
+    }
+    x
+}
+
 #[autodiff_reverse(rmaxsq, Active, Active, Active)]
 fn maxsq(x: f32, y: f32) -> f32 {
     if x >= y { x*x } else { y*y }
 }
 
 fn main() {
+    assert_eq!(dhalf(black_box(16.), 2.), (1., 0.125));
+    assert_eq!(dhalf(black_box(0.5), -2.), (0.5, -2.));
+    assert_eq!(dsum(black_box(2.), 3., 4.), (8., 12.));
+    assert_eq!(dsum(black_box(f32::NAN), 3., 0.), (0., 0.));
+    assert_eq!(dreset(black_box(-2.), 4., 2.), 0.);
+    assert_eq!(dreset(black_box(2.), 4., 2.), 1.);
     assert_eq!(dproduct(black_box(3.), 1., 0., 4., 0., 1.), [12., 4., 3.]);
     assert_eq!(dproduct(black_box(3.), -2., 5., 4., 7., 0.), [12., 13., 20.]);
     assert_eq!(dscaled(black_box(2.), 1., -3., 5., 0.5), [0.5, -1.5, 2.5]);
@@ -110,7 +141,7 @@ fn main() {
 }
 """
 LOOP = HEADER + """
-#[autodiff_forward(df, Dual, Dual)]
+#[autodiff_reverse(df, Active, Active)]
 fn f(mut x: f64) -> f64 { while x > 1. { x = x*0.5; } x }
 fn main() { black_box(df(black_box(2.), 1.)); }
 """
@@ -189,7 +220,7 @@ with tempfile.TemporaryDirectory() as directory:
 
     failures = 0
     for source, flags, diagnostic in (
-        (LOOP, [enable], "cyclic control flow"),
+        (LOOP, [enable], "cyclic control flow requires a width-one forward root"),
         (CALLEE_BRANCH, [enable], "branches in non-inlined callees"),
         (RECURSIVE, [enable], "recursive calls"),
         (WIDE, [enable], "expected forward width 1 through 16 or reverse width 1"),

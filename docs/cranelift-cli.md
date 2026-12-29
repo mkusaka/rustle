@@ -407,9 +407,16 @@ gradients are returned as a tuple.
 A float comparison in the differentiated function can select an `if` arm.
 Each arm runs its own derivative, following Rust's comparison semantics at
 ties and for NaN. For example, `if x >= y { x } else { y }` routes the
-gradient to `x` at a tie. The compiler expands up to 32 conditional splits
-per derivative. Loops, branches remaining in non-inlined callees, recursion,
-indirect calls and Enzyme options produce compile errors. No external differentiation pass or LTO is required.
+gradient to `x` at a tie. For acyclic functions, the compiler expands up
+to 32 conditional splits per derivative.
+
+Width-one forward mode also supports loops in the differentiated function
+with scalar float arithmetic and float comparisons. Cranelift carries each
+value and its tangent across iterations. The tangent follows the actual
+number of iterations, including zero. Loops in reverse or batched mode,
+branches or loops in non-inlined callees, recursion, indirect calls and
+Enzyme options produce compile errors. No external differentiation pass
+or LTO is required.
 
 ## OpenMP Test mode
 
