@@ -1,6 +1,5 @@
 // Standalone collector for the Rustle GNU/Linux executable. Each process
 // writes its own records so concurrent Cargo test binaries cannot interleave.
-#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -75,11 +74,18 @@ static void reset_child_counts(void) {
     }
 }
 
+// rustc places -Clink-arg objects after -lc. By then the linker has
+// already scanned libc_nonshared.a for pthread_atfork. Use the same
+// glibc entry point and DSO cookie as its x86-64 wrapper.
+extern void *__dso_handle;
+extern int __register_atfork(void (*prepare)(void), void (*parent)(void),
+                             void (*child)(void), void *dso);
+
 // Register before ordinary constructors install their own child handlers.
 __attribute__((constructor(101)))
 static void register_child_reset(void) {
     if (__start_rustle_cov && __stop_rustle_cov &&
-        pthread_atfork(NULL, NULL, reset_child_counts) != 0) {
+        __register_atfork(NULL, NULL, reset_child_counts, __dso_handle) != 0) {
         fputs("Rustle counter fork registration failed\n", stderr);
         _Exit(125);
     }

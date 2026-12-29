@@ -90,12 +90,12 @@ fn main() {
         probe = b"""
 #include <stdint.h>
 uint64_t bad[] __attribute__((section("rustle_cov"), aligned(8))) = {1, 16};
-int __wrap_pthread_atfork(void (*a)(void), void (*b)(void), void (*c)(void)) {
+int __wrap___register_atfork(void (*a)(void), void (*b)(void), void (*c)(void), void *dso) {
     return 1;
 }
 int main(void) { return 0; }
 """
-        extra = ["-Wl,--wrap=pthread_atfork"] if wrap else []
+        extra = ["-Wl,--wrap=__register_atfork"] if wrap else []
         subprocess.run(["gcc", "-pthread", *extra, coverage, "-x", "c", "-", "-o", fork_probe],
                        input=probe, check=True)
         failed = subprocess.run([fork_probe], env=fork_env, capture_output=True, timeout=30)
