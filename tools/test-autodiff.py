@@ -55,6 +55,21 @@ fn dot(x: &[f32; 2], y: &(f32, f32)) -> f32 { x[0] * y.0 + x[1] * y.1 }
 #[autodiff_forward(dmut_input, Dual, DualOnly)]
 fn mut_input(x: &mut f32) -> f32 { *x * *x }
 
+// A reverse void-return wrapper seeds the last stored value from d_out.
+#[autodiff_reverse(dstore, Duplicated, Duplicated)]
+fn store(x: &f64, out: &mut f64) { *out = *x * *x; }
+
+#[autodiff_reverse(dupdate, Active, Duplicated)]
+fn update(x: f32, out: &mut f32) {
+    *out = *out * x;
+    *out = *out + x;
+}
+
+#[autodiff_reverse(dconditional, Duplicated, Duplicated)]
+fn conditional(x: &f64, out: &mut f64) {
+    if *x > 0.0 { *out = *x; }
+}
+
 #[autodiff_forward(dpoly, Dual, Const, Dual)]
 #[inline(never)]
 fn poly(x: f64, bias: f64) -> f64 { -(x*x) + 3.0*x - bias }
@@ -279,6 +294,17 @@ fn main() {
         assert_eq!(dwrap(black_box(3.), 4., black_box(255)), (6., 8.));
         return;
     }
+    let (mut out, mut dout, mut dx) = black_box((10., 2., 1.));
+    dstore(&3., &mut dx, &mut out, &mut dout);
+    assert_eq!((out, dout, dx), (9., 0., 13.));
+    dout = 4.;
+    dconditional(&-2., &mut dx, &mut out, &mut dout);
+    assert_eq!((out, dout, dx), (9., 4., 13.));
+    dconditional(&2., &mut dx, &mut out, &mut dout);
+    assert_eq!((out, dout, dx), (2., 0., 17.));
+    let (mut y, mut dy) = black_box((3., -2.));
+    let gx = dupdate(5., &mut y, &mut dy);
+    assert_eq!((y, dy, gx), (20., -10., -8.));
     assert_eq!(dshared_pair(&black_box(2.), &1., &-1., &black_box(3.), &2., &4., 5., 3., 5.),
                [16., 18., 10.]);
     assert_eq!(ddot(&black_box([2., 3.]), &[1., 0.], &[0., 1.],
@@ -456,6 +482,15 @@ fn main() {
     black_box(result);
 }
 """
+MULTIPLE_OUTPUTS = HEADER + """
+#[autodiff_reverse(df, Duplicated, Duplicated)]
+fn f(x: &mut f32, y: &mut f32) { *x = *x + *y; *y = *y * *x; }
+fn main() {
+    let (mut x, mut dx, mut y, mut dy) = black_box((2., 1., 3., 1.));
+    df(&mut x, &mut dx, &mut y, &mut dy);
+}
+"""
+
 FORWARD_MUTATION = HEADER + """
 #[autodiff_forward(df, Dual, Dual)]
 fn f(x: &mut f32) -> f32 { *x = *x * 2.; *x }
@@ -589,6 +624,7 @@ with tempfile.TemporaryDirectory() as directory:
         (WIDE, [enable], "expected forward width 1 through 16 or reverse width 1"),
         (MIXED, [enable], "expected matching scalar f32 or f64 inputs and result"),
         (DYNAMIC, [enable], "expected a known primal function"),
+        (MULTIPLE_OUTPUTS, [enable], "expected one mutable output reference"),
         (FORWARD_MUTATION, [enable], "expected an unprojected local"),
         (DYNAMIC_INDEX, [enable], "expected matching scalar f32 or f64 inputs and result"),
         (MIXED_TUPLE, [enable], "expected matching scalar f32 or f64 inputs and result"),

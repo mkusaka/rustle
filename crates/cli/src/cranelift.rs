@@ -368,6 +368,9 @@ fn check_driver_flags<'a>(
     let mut dylib_lto = false;
     let mut local_lto = false;
     let mut relocation = "default";
+    let mut address = false;
+    let mut external_runtime = false;
+    let mut pre_link = Vec::new();
     let mut code_model = "small";
     let mut tls_model = "global-dynamic";
     let mut offload = false;
@@ -428,6 +431,11 @@ fn check_driver_flags<'a>(
         let normalized = key.replace('_', "-");
         let key = normalized.as_str();
         match key {
+            "sanitizer" => address |= setting == "address",
+            "external-clangrt" => {
+                external_runtime = matches!(setting, "" | "yes" | "on" | "true" | "y")
+            }
+            "pre-link-arg" => pre_link.push(setting),
             "relocation-model" => relocation = setting,
             "code-model" => code_model = setting,
             "tls-model" => tls_model = setting,
@@ -559,7 +567,11 @@ fn check_driver_flags<'a>(
             "profile-use" | "profile-generate" => !has("(rustle-pgo-v1)"),
             "profile-sample-use" => !has("(rustle-samples-v1)"),
             "remark" => !setting.trim().is_empty() && !has("(rustle-remark-v1)"),
-            "sanitizer" => setting != "leak" || !has("(rustle-lsan-v1)"),
+            "sanitizer" => match setting {
+                "leak" => !has("(rustle-lsan-v1)"),
+                "address" => !has("(rustle-asan-access-v1)"),
+                _ => true,
+            },
             "llvm-plugins"
             | "llvm-module-flag"
             | "llvm-target-feature"
@@ -616,6 +628,15 @@ fn check_driver_flags<'a>(
         if abort && value == "panic=unwind" {
             return Err("Cranelift abort mode conflicts with panic=unwind".into());
         }
+    }
+    if address
+        && (!external_runtime
+            || pre_link != ["-Wl,--push-state,--no-as-needed,-l:libasan.so,--pop-state"])
+    {
+        return Err(
+            "Cranelift does not support address checks without explicit system libasan linkage"
+                .into(),
+        );
     }
     // Cargo can override each target model independently. Validate the
     // effective settings after processing the full compiler command line.

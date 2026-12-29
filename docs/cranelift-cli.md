@@ -83,6 +83,7 @@ for `catch_unwind` and cleanup during panic.
 | GNU mcount, stack protection, stack sizes, patchable entries | Supported on [matching staged compilers](../README.md#validation-and-profiling). The CLI checks each capability before codegen. |
 | Cargo thin or fat LTO | [Native CLIF leaf inlining](#native-clif-lto) on matching staged backends |
 | OpenMP host launches | [Test mode](#openmp-test-mode) with a matching staged compiler and a caller-provided runtime |
+| AddressSanitizer | [Experimental outlined access checks](#optional-address-checks) with GNU libasan |
 | LeakSanitizer | [Optional GCC runtime](#optional-system-leaksanitizer) on x86-64 GNU/Linux |
 | Native function tracing | [Entry, return and tail events](#native-function-tracing) on matching staged compilers |
 | Native function, line, branch and condition coverage | [LCOV and source-span JSON](#native-source-coverage) with a matching portable host |
@@ -451,7 +452,15 @@ apply to `f32` and to references to homogeneous tuples or arrays with
 1 to 32 elements of the result type. Use literal indices for arrays.
 Only the selected branch contributes to each gradient. Writes through
 the primal reference, dynamic indexing and loops with duplicated
-arguments are currently rejected.
+arguments are currently rejected for these scalar-returning functions.
+
+For a unit-returning reverse-mode function, one `Duplicated` argument
+may be a writable `&mut f32` or `&mut f64` destination. Its gradient
+slot supplies the seed for the final value. The wrapper updates the
+destination and replaces its gradient with the derivative contribution
+for the original value. For example, storing `x*x` into the destination
+overwrites the original, so the old value receives zero gradient. A path
+that leaves it unchanged preserves the seed.
 
 A float comparison in the differentiated function can select an `if` arm.
 Each arm runs its own derivative, following Rust's comparison semantics at
@@ -513,6 +522,27 @@ runtime libraries and check byte-for-byte registration after replacing the
 image. They do not exercise GPU execution. Host mode requires dynamic linking
 and supports link output with optional dep-info. The Cargo wrappers reject
 PTX assembly, `HostMetadata`, `Device` and combinations of modes.
+
+## Optional address checks
+
+On x86-64 GNU/Linux, backends advertising `(rustle-asan-access-v1)`
+support outlined checks with GCC's shared libasan. Like liblsan, this
+optional runtime shares code with compiler-rt. It is outside the
+LLVM-free bootstrap. To opt in for a dynamically linked executable, use
+
+```sh
+flags='-Zsanitizer=address -Zexternal-clangrt -Zpre-link-arg=-Wl,--push-state,--no-as-needed,-l:libasan.so,--pop-state'
+RUSTFLAGS="$flags" cargo rustle run
+```
+
+Rustle calls `__asan_loadN` and `__asan_storeN` for explicit CLIF memory
+operations in instrumented functions before machine lowering. Automatic
+allocation tracking depends on the runtime's allocator interposition.
+Functions marked `#[sanitize(address = "off")]` skip these checks.
+The implementation does not add stack or global redzones, instrument
+inline assembly or rebuild precompiled dependencies. Bulk memory calls
+depend on runtime interceptors. This mode cannot establish that all
+accesses are safe. Ignorelists and recovery are rejected.
 
 ## Optional system LeakSanitizer
 

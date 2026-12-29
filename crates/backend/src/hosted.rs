@@ -140,14 +140,18 @@ impl CodegenBackend for Hosted {
                 line.split_ascii_whitespace()
                     .any(|marker| marker == "(rustle-pgo-v1)")
             });
-            let clif_lsan = s.sanitizers() == rustc_target::spec::SanitizerSet::LEAK
-                && env::var("RUSTLE_CLIF_VERSION").is_ok_and(|line| {
-                    line.split_ascii_whitespace()
-                        .any(|marker| marker == "(rustle-lsan-v1)")
-                });
+            let system_sanitizer = env::var("RUSTLE_CLIF_VERSION").is_ok_and(|line| {
+                let requested = s.sanitizers();
+                line.split_ascii_whitespace().any(|marker| {
+                    (requested == rustc_target::spec::SanitizerSet::LEAK
+                        && marker == "(rustle-lsan-v1)")
+                        || (requested == rustc_target::spec::SanitizerSet::ADDRESS
+                            && marker == "(rustle-asan-access-v1)")
+                })
+            });
             if (cg.linker_plugin_lto.enabled() && !clif_lto)
                 || (!clif_pgo && (cg.profile_use.is_some() || cg.profile_generate.enabled()))
-                || (!clif_lsan && !s.sanitizers().is_empty())
+                || (!system_sanitizer && !s.sanitizers().is_empty())
             {
                 s.dcx().fatal(
                     "Rustle Cranelift does not support linker-plugin LTO, PGO or sanitizers",

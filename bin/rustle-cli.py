@@ -185,6 +185,8 @@ def check_clif_flags(flags, env, *, rustdoc=False):
     emits_code = None
     native_lto = dylib_lto = local_lto = False
     relocation = "default"
+    address = external_runtime = False
+    pre_link = []
     code_model = "small"
     tls_model = "global-dynamic"
     offload = False
@@ -210,6 +212,12 @@ def check_clif_flags(flags, env, *, rustdoc=False):
             value = flag
         key, _, setting = value.partition("=")
         key = key.replace("_", "-")
+        if key == "sanitizer":
+            address |= setting == "address"
+        elif key == "external-clangrt":
+            external_runtime = setting in ("", "yes", "on", "true", "y")
+        elif key == "pre-link-arg":
+            pre_link.append(setting)
         if key == "debuginfo":
             debug = setting not in ("0", "none")
         elif key == "split-debuginfo":
@@ -282,7 +290,9 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                 or (key == "function-return" and setting != "keep"
                     and (setting != "thunk-extern" or "(rustle-return-thunk-v1)" not in markers))
                 or (key == "profile-sample-use" and "(rustle-samples-v1)" not in markers)
-                or (key == "sanitizer" and (setting != "leak" or "(rustle-lsan-v1)" not in markers))
+                or (key == "sanitizer" and not (
+                    setting == "leak" and "(rustle-lsan-v1)" in markers
+                    or setting == "address" and "(rustle-asan-access-v1)" in markers))
                 or (key in ("profile-use", "profile-generate") and "(rustle-pgo-v1)" not in markers)
                 or (key in ("llvm-plugins", "llvm-module-flag", "llvm-target-feature", "passes",
                             "offload") and setting.strip())
@@ -315,6 +325,8 @@ def check_clif_flags(flags, env, *, rustdoc=False):
         if value == "panic=unwind" and env.get("RUSTLE_CLIF_PANIC") == "abort":
             raise Error("Cranelift abort mode conflicts with panic=unwind")
     # Each model can be overridden independently by a later argument.
+    if address and (not external_runtime or pre_link != ["-Wl,--push-state,--no-as-needed,-l:libasan.so,--pop-state"]):
+        raise Error("Cranelift does not support address checks without explicit system libasan linkage")
     if not (code_model == "small"
             or code_model == "medium" and "(rustle-medium-v1)" in markers
             or code_model == "kernel" and "(rustle-kernel-v1)" in markers
