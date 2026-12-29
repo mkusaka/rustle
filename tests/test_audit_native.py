@@ -45,6 +45,40 @@ class NativeAudit(unittest.TestCase):
         for folder in (self.std, self.target / "lib"):
             build("gcc-ar", "crs", folder / "libstd-test.rlib", self.obj)
 
+    def test_only_installed_ohm_accepts_exact_runtime_sources(self):
+        plugin = self.host / "lib/rustle/librustc_codegen_rustle.so"
+        plugin.parent.mkdir()
+        shutil.copy(self.obj, plugin)
+        for program in ("cargo-rustle", "rustle-rustc"):
+            shutil.copy(self.product / program, self.host / "bin" / program)
+        self.assertEqual(len(set(module["OHM_RUNTIME"])), 20)
+        for relative in module["OHM_RUNTIME"]:
+            path = self.host / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(SCRIPT.parents[1] / relative, path)
+            path.chmod(0o755)
+        audit(ohm=self.host)
+        with self.assertRaisesRegex(AuditError, "unrecognized-artifact"):
+            audit(host=self.host)
+        with self.assertRaises(AuditError):
+            audit(host=self.host, ohm=self.host)
+        extra = self.host / "bin/other"
+        shutil.copy(self.host / "bin/rustle-wrapper", extra)
+        with self.assertRaisesRegex(AuditError, "unrecognized-artifact"):
+            audit(ohm=self.host)
+        extra.unlink()
+        script = self.host / "tools/xray.py"
+        script.chmod(0o644)
+        script.write_bytes(b"x" * script.stat().st_size)
+        with self.assertRaisesRegex(AuditError, "unexpected-ohm-source"):
+            audit(ohm=self.host)
+        script.unlink()
+        with self.assertRaisesRegex(AuditError, "unexpected-ohm-source"):
+            audit(ohm=self.host)
+        script.symlink_to(SCRIPT.parents[1] / "tools/xray.py")
+        with self.assertRaisesRegex(AuditError, "unexpected-ohm-source"):
+            audit(ohm=self.host)
+
     def test_path_fallbacks_without_loader_diagnostics(self):
         commands = self.root / "installed tools"
         commands.mkdir()

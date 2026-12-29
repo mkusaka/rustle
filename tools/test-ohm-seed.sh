@@ -43,8 +43,8 @@ check_guard() {
     [[ ! -e $guard/llvm-called ]] || fail 'Unexpected LLVM tool fallback'
 }
 check_host() (
-    root=$1
-    shift
+    mode=$1 root=$2
+    shift 2
     export PATH="$root/bin:$guard:/usr/bin:/bin"
     for name in cargo rustc rustdoc "$@"; do
         [[ $(command -v "$name") == "$root/bin/$name" ]] || fail 'Missing staged Rust tool'
@@ -52,9 +52,9 @@ check_host() (
     [[ $(command -v rustup) == "$guard/rustup" ]] || fail 'Unexpected rustup on PATH'
     # The host audit intentionally excludes rustlib/src, including vendor
     # fixtures. It inspects the installed libraries, programs and plugins.
-    "${clean[@]}" PATH="$guard:/usr/bin:/bin" python3 "$tools/audit-native.py" --host "$root"
+    "${clean[@]}" PATH="$guard:/usr/bin:/bin" python3 "$tools/audit-native.py" "$mode" "$root"
 )
-check_host "$seed"
+check_host --host "$seed"
 check_guard
 
 # rustle_use_host_seed prepends the selected seed. Do not put the guard
@@ -120,7 +120,7 @@ fi
 # path. Nested smoke tests can run their own loader audits, so capture
 # the installed driver, rustdoc and both code generators here as well.
 root="$out/driver"
-check_host "$root" cargo-rustle rustle-rustc
+check_host --ohm "$root" cargo-rustle rustle-rustc
 lib="$root/lib/rustlib/$target"
 plugin="$root/lib/rustle/librustc_codegen_rustle.so"
 clif=("$lib"/codegen-backends/librustc_codegen_cranelift*.so)
