@@ -339,7 +339,8 @@ def stage(root, case, sources, cases=CASES):
         for line in re.findall(r"^//@[ \t]*(.+)$", text, re.M):
             if match := re.fullmatch(r"edition:\s*(2015|2018|2021|2024)", line):
                 edition = match[1]
-            elif line == "no-prefer-dynamic":
+            elif line in {"no-prefer-dynamic",
+                          "no-prefer-dynamic explicitly test with crates that are built as an archive"}:
                 continue
             elif line == "compile-flags: -C opt-level=3":
                 profile["opt-level"] = 3

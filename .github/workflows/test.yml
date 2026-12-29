@@ -194,7 +194,7 @@ jobs:
         if: "!cancelled() && steps.upstream_language.outcome != 'skipped' && (startsWith(github.ref, 'refs/heads/ci/language-all-') || startsWith(github.ref, 'refs/heads/ci/language-results-'))"
         run: |
           status=0
-          for suite in panics libtest check-run-results revisions build-pass elf; do
+          for suite in compiler-options panics libtest check-run-results revisions build-pass elf; do
             python3 tools/test-rust-run-pass.py "$RUSTLE_HOST_ARCHIVE" "--$suite" || status=1
           done
           exit "$status"

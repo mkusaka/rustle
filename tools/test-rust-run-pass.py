@@ -758,6 +758,13 @@ def same_output(name, actual, expected):
             messages.append(stderr.replace(diagnostic, b"<checked bounds failure>\n"))
         return messages[0] == messages[1]
     panic_sources = {
+        "process/println-with-broken-pipe.rs": b"std/src/io/stdio.rs",
+        "iterators/iter-filter-count-debug-check.rs": b"core/src/iter/adapters/filter.rs",
+        "iterators/iter-sum-overflow-overflow-checks.rs": b"core/src/iter/traits/accum.rs",
+        "iterators/rangefrom-overflow-debug.rs": b"core/src/iter/range.rs",
+        "iterators/rangefrom-overflow-overflow-checks.rs": b"core/src/iter/range.rs",
+        "numbers-arithmetic/int-abs-overflow.rs": b"core/src/num/mod.rs",
+        "numbers-arithmetic/next-power-of-two-overflow-debug.rs": b"core/src/num/mod.rs",
         "collections/hashmap/hashmap-capacity-overflow.rs": b"hashbrown-0.17.1/src/raw.rs",
         "numbers-arithmetic/overflowing-neg-nonzero.rs": b"core/src/num/nonzero.rs",
         "io-checks/write-macro-error.rs": b"core/src/io/write.rs",
@@ -862,6 +869,8 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
         # The async closure test asserts the full type name, including the
         # crate name assigned by compiletest from the original file stem.
         binary = "ui_probe"
+        if name == "attributes/z-crate-attr/respect-existing-attrs.rs":
+            binary = "override"  # Must match the fixture's explicit crate_name.
         if name in ("async-await/async-closures/type-name.rs", "typeck/type-name-intrinsic-usage-61894.rs",
                     "type/type-name-basic.rs", "const-generics/const-generic-type_name.rs",
                     "macros/module-path-in-nested-modules.rs", "backtrace/backtrace.rs",
@@ -1042,6 +1051,8 @@ def main():
                         help="run the separate Rust path dependency and proc-macro suite")
     parser.add_argument("--revisions", action="store_true",
                         help="run complete selected compiletest revision and edition matrices")
+    parser.add_argument("--compiler-options", action="store_true",
+                        help="run pinned native UI cases with additional compiler flags")
     parser.add_argument("--elf", action="store_true",
                         help="run Linux x86_64 ABI, tail-call, linker and unwinding tests")
     parser.add_argument("--build-pass", action="store_true",
@@ -1049,7 +1060,7 @@ def main():
     opts = parser.parse_args()
     suites = {"aux": opts.rust_auxiliary, "libtest": opts.libtest,
               "results": opts.check_run_results, "revisions": opts.revisions, "build": opts.build_pass,
-              "elf": opts.elf}
+              "elf": opts.elf, "options": opts.compiler_options}
     if sum((opts.additional, opts.panics, opts.auxiliary)) > 1:
         parser.error("Choose one upstream comparison suite")
     if any(suites.values()):
@@ -1100,6 +1111,8 @@ def main():
         suite = "rust-ui-panics"
     if opts.build_pass:
         suite = "rust-ui-build-pass"
+    elif opts.compiler_options:
+        suite = "rust-ui-options"
     elif opts.elf:
         suite = "rust-ui-elf"
     elif opts.revisions:
