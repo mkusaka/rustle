@@ -107,6 +107,48 @@ def run(case, mode, env, step, link):
     return result
 
 
+def compare_host_opt(root, archive, options):
+    """Compare portable backend and CLI builds without changing shlex or its std."""
+    host = options.host.resolve(strict=True)
+    shared = (options.portable / "sysroot").resolve(strict=True)
+    environment = runpy.run_path(str(ROOT / "tools/check-portable-edits.py"))["environment"]
+    case = fixture(root / "paired", archive, options.n + 1)
+    runners = {}
+    build = {k: v for k, v in os.environ.items()
+             if not k.startswith(("CARGO_PROFILE_", "RUSTLE_BOOTSTRAP_"))}
+    for level in (0, 1):
+        product = root / f"product-{level}"
+        subprocess.run([ROOT / "tools/build-portable.sh", host, product,
+                        "--benchmark-sysroot", shared], check=True, cwd=ROOT,
+                       env=dict(build, CARGO_PROFILE_DEV_OPT_LEVEL=str(level)))
+        env = environment(host, product, False)
+        env.update(CARGO_TARGET_DIR=str(root / f"target-{level}"), RUSTLE_SYSROOT=str(shared))
+        if {k: v for k, v in env.items() if k.startswith("CARGO_PROFILE_")} != {
+                "CARGO_PROFILE_DEV_DEBUG": "0"}:
+            raise RuntimeError("unexpected shlex profile override")
+        runners[level] = env
+
+    samples = {0: [], 1: []}
+    counts = set()
+    for step in range(options.n + 1):
+        # Discard the cold pair. Use an ABBA schedule so both
+        # directions of the alternating source change see both orders.
+        for level in ((0, 1) if step % 4 in (1, 0) else (1, 0)):
+            row = run(case, "hosted", runners[level], step, None)
+            if step:
+                counts.add(row["quick"])
+                samples[level].append(row["ms"])
+    if len(counts) != 1:
+        raise RuntimeError("Quick function count changed across host builds or edits")
+    deltas = [b - a for a, b in zip(samples[0], samples[1], strict=True)]
+    print(json.dumps(dict(package=archive.stem, mode="cranelift-host-opt", pairs=options.n,
+                          quick_per_edit=counts.pop(),
+                          median_ms={f"opt_{k}": round(statistics.median(v), 2)
+                                     for k, v in samples.items()},
+                          paired_median_ms_opt_1_minus_0=round(statistics.median(deltas), 2))),
+          flush=True)
+
+
 def measure(root, name, options, env):
     archive = CRATES["package"](name, root, env, options.fetch) if name == "shlex" else None
     n = options.n
@@ -147,6 +189,8 @@ def measure(root, name, options, env):
         if options.portable and mode != "llvm":
             result["mode"] = "cranelift" if mode == "hosted" else "cranelift-daemon"
         print(json.dumps(result), flush=True)
+    if archive and options.portable and options.compare_host_opt:
+        compare_host_opt(root, archive, options)
 
 
 if __name__ == "__main__":
@@ -156,7 +200,13 @@ if __name__ == "__main__":
     parser.add_argument("--fetch", action="store_true")
     parser.add_argument("--portable", type=Path, help="compare a staged Rustle product to stock Cargo")
     parser.add_argument("--host", type=Path, default=ROOT / "target/host")
+    parser.add_argument("--compare-host-opt", action="store_true",
+                        help="also compare host product opt-levels 0 and 1 on portable shlex edits")
     options = parser.parse_args()
+    if options.compare_host_opt and (not options.portable or (options.package and "shlex" not in options.package)):
+        parser.error("--compare-host-opt requires --portable and the shlex workload")
+    if os.environ.get("GITHUB_REF", "").startswith("refs/heads/ci/perf-"):
+        options.compare_host_opt = True
     if not 1 <= options.n <= 799:
         parser.error("use 1..799 edits so each synthetic mask has three digits")
     env = {k: v for k, v in os.environ.items()

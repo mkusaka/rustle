@@ -5,11 +5,14 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 host=$(realpath -e "${1:-$repo/target/host}")
 out=$(realpath -m "${2:-$repo/target/portable}")
 target=x86_64-unknown-linux-gnu
-if (( $# > 2 )) || [[ -e "$out" || -L "$out" ]]; then
-    echo 'Usage: tools/build-portable.sh [host directory] [new output directory]' >&2
+if [[ -e "$out" || -L "$out" ]] || { (( $# > 2 )) && [[ $# != 4 || $3 != --benchmark-sysroot ]]; }; then
+    echo 'Usage: tools/build-portable.sh [host directory] [new output directory] [--benchmark-sysroot DIR]' >&2
     exit 2
 fi
-if [[ -n ${RUSTLE_BOOTSTRAP_SYSROOT:-} || -n ${RUSTLE_BOOTSTRAP_CLIF:-} ]]; then
+if (( $# == 4 )); then
+    shared=$(realpath -e "$4")
+    [[ -f $shared/rustle-sysroot.json ]]
+elif [[ -n ${RUSTLE_BOOTSTRAP_SYSROOT:-} || -n ${RUSTLE_BOOTSTRAP_CLIF:-} ]]; then
     seed=$(realpath -e "${RUSTLE_BOOTSTRAP_SYSROOT:?Supply both the seed sysroot and its Cranelift backend}")
     producer=$(realpath -e "${RUSTLE_BOOTSTRAP_CLIF:?Supply both the seed sysroot and its Cranelift backend}")
 fi
@@ -46,12 +49,17 @@ for f in librustc_codegen_rustle.so cargo-rustle rustle-rustc; do
     audit "$tmp/build/debug/$f"
     cp "$tmp/build/debug/$f" "$tmp/product/"
 done
-if [[ -n ${RUSTLE_BOOTSTRAP_SYSROOT:-} ]]; then
+# Temporary paired benchmarks must use the same already-staged libraries.
+if (( $# == 4 )); then
+    ln -s "$shared" "$tmp/product/sysroot"
+elif [[ -n ${RUSTLE_BOOTSTRAP_SYSROOT:-} ]]; then
     "$repo/tools/pair-sysroot.sh" "$seed" "$producer" "$host" "$tmp/product/sysroot"
 else
     RUSTLE_STD_RUSTC="$RUSTC" RUSTLE_CLIF_BACKEND="$RUSTLE_BUILD_CLIF" \
         rustle_with_gnu_tools "$target" "$repo/tools/build-sysroot.sh" --shared-std "$tmp/product/sysroot"
 fi
-python3 "$tools/stage-build-std.py" "$host" "$tmp/product/sysroot"
+if (( $# != 4 )); then
+    python3 "$tools/stage-build-std.py" "$host" "$tmp/product/sysroot"
+fi
 python3 "$tools/audit-native.py" --portable "$tmp/product"
 mv -T "$tmp/product" "$out"
