@@ -48,3 +48,17 @@ with tempfile.TemporaryDirectory() as directory:
                 raise SystemExit(f"Unexpected memcpy lowering for {name} under {extra}")
             if not fallback and name not in ("copy_zero", "copy_3") and "%xmm" not in body:
                 raise SystemExit(f"Missing XMM copy in {name} under {extra}")
+
+    shuffle = source.with_name("test-simd-shuffle.rs")
+    binary = Path(directory) / "shuffle"
+    cmd = [compiler, shuffle, f"-Zcodegen-backend={backend}", "--edition=2024",
+           "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd"]
+    for level in ("0", "3"):
+        subprocess.run([*cmd, "-Copt-level=" + level, "-o", binary],
+                       cwd=directory, env=env, check=True)
+        subprocess.run([binary], cwd=directory, env=env, check=True, timeout=30)
+    failure = subprocess.run([*cmd, "--cfg", "bad_index", "--emit=obj"],
+                             cwd=directory, env=env, text=True, capture_output=True)
+    if (failure.returncode != 1 or "SIMD shuffle index 4294967295 out of range 0..16" not in failure.stderr
+            or "panicked at" in failure.stderr or "internal compiler error" in failure.stderr):
+        raise SystemExit("Expected an out-of-range SIMD selector diagnostic")

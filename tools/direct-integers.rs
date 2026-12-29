@@ -162,6 +162,28 @@ fn rustle_direct_integer<'tcx>(
                 let joined = fx.bcx.ins().bor(hi, lo);
                 fx.bcx.ins().select(count, joined, zero)
             }
+            "llvm.sshl.sat" | "llvm.ushl.sat" => {
+                // Lossless shifts round-trip with the same signedness.
+                // Counts >= width are poison for these intrinsics.
+                let signed = opcode == "llvm.sshl.sat";
+                let count = clif_intcast(fx, y, types::I32, false);
+                let shifted = fx.bcx.ins().ishl(x, count);
+                let original = if signed {
+                    fx.bcx.ins().sshr(shifted, count)
+                } else {
+                    fx.bcx.ins().ushr(shifted, count)
+                };
+                let ty = fx.bcx.func.dfg.value_type(x);
+                let (min, max) = type_min_max_value(&mut fx.bcx, ty, signed);
+                let limit = if signed {
+                    let negative = fx.bcx.ins().icmp_imm(IntCC::SignedLessThan, x, 0);
+                    fx.bcx.ins().select(negative, min, max)
+                } else {
+                    max
+                };
+                let fits = fx.bcx.ins().icmp(IntCC::Equal, original, x);
+                fx.bcx.ins().select(fits, shifted, limit)
+            }
             "llvm.smin" => fx.bcx.ins().smin(x, y),
             "llvm.smax" => fx.bcx.ins().smax(x, y),
             "llvm.umin" => fx.bcx.ins().umin(x, y),

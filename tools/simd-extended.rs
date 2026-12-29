@@ -206,7 +206,8 @@ sym::simd_add | sym::simd_sub | sym::simd_mul | sym::simd_div | sym::simd_rem
                     sym::simd_floor => "floorf128",
                     sym::simd_trunc => "truncf128",
                     sym::simd_round => "roundf128",
-                    sym::simd_round_ties_even => "rintf128",
+                    // rintf128 follows the current rounding mode. Match llvm.roundeven instead.
+                    sym::simd_round_ties_even => "roundevenf128",
                     _ => unreachable!(),
                 };
                 let param = AbiParam::new(types::F128);

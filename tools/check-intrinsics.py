@@ -1438,6 +1438,7 @@ def patch(root):
         _ if matches!(intrinsic.rsplit_once('.'), Some((
             "llvm.ctlz" | "llvm.cttz" | "llvm.ctpop" | "llvm.abs" | "llvm.bswap" | "llvm.bitreverse"
             | "llvm.smin" | "llvm.smax" | "llvm.umin" | "llvm.umax" | "llvm.fshl" | "llvm.fshr"
+            | "llvm.sshl.sat" | "llvm.ushl.sat"
             | "llvm.sadd.sat" | "llvm.uadd.sat" | "llvm.ssub.sat" | "llvm.usub.sat"
             | "llvm.sadd.with.overflow" | "llvm.uadd.with.overflow"
             | "llvm.ssub.with.overflow" | "llvm.usub.with.overflow"
@@ -1683,7 +1684,7 @@ fn main() {{
 '''
         reject(name, source, "error: XABORT requires a constant control")
 
-        direct = ("direct-reductions", "x86-direct", "direct-floats", "direct-casts", "direct-overflow")
+        direct = ("direct-reductions", "x86-direct", "direct-floats", "direct-casts", "direct-overflow", "direct-shifts")
         for test in (*direct, "simd", "vnni", "x86-bits", "neconvert",
                      "x86-hardware", "simd-generic", "simd-extended"):
             binary = Path(folder) / test

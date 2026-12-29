@@ -104,3 +104,31 @@ path.write_text(source.replace(anchor, """                if fx.tcx.sess.target.
                 }
 
 """ + anchor))
+
+# A call may assign the shuffle back to one of its own input locals.
+# Preserve both inputs until every output lane has been selected.
+path = Path(sys.argv[1]) / "src/intrinsics/simd.rs"
+source = path.read_text()
+narrow = 'u16::try_from(idx).expect("try_from u32")'
+indices = '.collect::<Vec<u16>>()'
+check = '                assert!(u64::from(idx) < total_len, "idx {} out of range 0..{}", idx, total_len);'
+start = "            for (out_idx, in_idx) in indexes.into_iter().enumerate() {"
+end = """                let out_lane = ret.place_lane(fx, u64::try_from(out_idx).unwrap());
+                out_lane.write_cvalue(fx, in_lane);
+            }"""
+if (source.count(narrow) != 1 or source.count(indices) != 1
+        or any(source.count(s) != 2 for s in (check, start, end))):
+    raise SystemExit("Unexpected SIMD shuffle lowering, check compiler revision")
+# Keep the full u32 until after the bounds check, including malformed masks.
+source = source.replace(narrow, 'u32::try_from(idx).expect("four-byte shuffle index")')
+source = source.replace(indices, '.collect::<Vec<u32>>()')
+source = source.replace(check, """                if u64::from(idx) >= total_len {
+                    fx.tcx.dcx().span_fatal(
+                        span, format!("SIMD shuffle index {idx} out of range 0..{total_len}"),
+                    );
+                }""")
+source = source.replace(start, "            let result = CPlace::new_stack_slot(fx, ret.layout());\n" + start)
+source = source.replace(end, end.replace("ret.place_lane", "result.place_lane") + """
+            let result = result.to_cvalue(fx);
+            ret.write_cvalue(fx, result);""")
+path.write_text(source)

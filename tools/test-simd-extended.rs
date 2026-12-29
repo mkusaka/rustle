@@ -69,7 +69,16 @@ fn check_arithmetic() {
         assert_eq!(simd_reduce_add_unordered::<_, f128>(a), -1.);
         assert_eq!(simd_reduce_mul_unordered::<_, f128>(a), -6.);
         assert_eq!(lanes(simd_round(c)), [1., -3.]);
-        assert_eq!(lanes(simd_round_ties_even(c)), [0., -2.]);
+        let even_bits = |v: Q| lanes(simd_round_ties_even(v)).map(f128::to_bits);
+        assert_eq!(even_bits(c), [0., -2.].map(f128::to_bits));
+        assert_eq!(
+            even_bits(black_box(Q([-0.5, 2.5]))),
+            [(-0.0f128).to_bits(), 2.0f128.to_bits()]
+        );
+        assert_eq!(
+            even_bits(black_box(Q([-1.5, 3.5]))),
+            [-2., 4.].map(f128::to_bits)
+        );
         assert_eq!(lanes(simd_floor(c)), [0., -3.]);
         assert_eq!(lanes(simd_ceil(c)), [1., -2.]);
         assert_eq!(lanes(simd_trunc(c)), [0., -2.]);
