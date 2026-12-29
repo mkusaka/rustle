@@ -133,6 +133,15 @@ fn countdown(mut n: i32, mut x: f32) -> f32 {
     x
 }
 
+#[autodiff_forward(dswitch, Dual, Const, Dual)]
+fn switched(mut x: f64, mut n: u32) -> f64 {
+    while n != 0 {
+        x = if n == 2 { x*2. } else { x + 1. };
+        n -= 1;
+    }
+    x
+}
+
 #[autodiff_forward(dwrap, Dual, Const, Dual)]
 fn wrap(mut x: f64, mut i: u8) -> f64 {
     while i > 1 {
@@ -141,6 +150,44 @@ fn wrap(mut x: f64, mut i: u8) -> f64 {
     }
     x
 }
+
+#[autodiff_reverse(rseries, Active, Active, Const, ActiveOnly)]
+fn series(mut x: f64, b: f64, mut n: u32) -> f64 {
+    while n > 0 {
+        x = x*x + b;
+        n -= 1;
+    }
+    x
+}
+
+#[autodiff_reverse(rpick, Active, Active, Const, Const, Active)]
+fn pick(mut x: f32, y: f32, scale: f32, mut n: i32) -> f32 {
+    while n > 0 {
+        if x < 0. { x = y; }
+        n -= 1;
+    }
+    x*scale
+}
+
+#[autodiff_reverse(rhalve, Active, ActiveOnly)]
+fn reverse_halve(mut x: f64) -> f64 {
+    while x > 1. { x *= 0.5; }
+    x
+}
+
+#[inline(never)]
+fn bigger_square(x: f64, y: f64) -> f64 {
+    if x > y { x*x } else { y*y }
+}
+
+#[inline(never)]
+fn shifted(x: f64, y: f64) -> f64 { bigger_square(x, y) + x }
+
+#[autodiff_forward(dcross, 2, Dual, Dual, Dual)]
+fn cross(x: f64, y: f64) -> f64 { shifted(x, y)*bigger_square(y, x) + y }
+
+#[autodiff_reverse(rcross, Active, Active, Active)]
+fn reverse_cross(x: f64, y: f64) -> f64 { shifted(x, y)*bigger_square(y, x) + y }
 
 #[autodiff_reverse(rmaxsq, Active, Active, Active)]
 fn maxsq(x: f32, y: f32) -> f32 {
@@ -152,6 +199,19 @@ fn main() {
         assert_eq!(dwrap(black_box(3.), 4., black_box(255)), (6., 8.));
         return;
     }
+    assert_eq!(dcross(black_box(3.), 1., 0., 2., 0., 1.), [110., 135., 1.]);
+    assert_eq!(dcross(black_box(2.), 1., 0., 3., 0., 1.), [102., 9., 121.]);
+    assert_eq!(rcross(black_box(3.), 2., -2.), (110., -270., -2.));
+    assert_eq!(rcross(black_box(2.), 3., 2.), (102., 18., 242.));
+    assert_eq!(rseries(black_box(2.), 1., 2, -2.), (-80., -22.));
+    assert_eq!(rseries(black_box(2.), 1., 0, 3.), (3., 0.));
+    assert_eq!(rpick(black_box(2.), 4., 3., 2, -2.), (6., -6., 0.));
+    assert_eq!(rpick(black_box(-2.), 4., 3., 2, -2.), (12., 0., -6.));
+    assert_eq!(rpick(black_box(-2.), 4., f32::INFINITY, 2, 1.),
+               (f32::INFINITY, 0., f32::INFINITY));
+    assert_eq!(rhalve(black_box(16.), 2.), 0.125);
+    assert_eq!(dswitch(black_box(1.), 2., black_box(3)), (5., 4.));
+    assert_eq!(dswitch(black_box(1.), 2., black_box(0)), (1., 2.));
     assert_eq!(dpower(black_box(2.), 1., -3., black_box(3)), [8., 12., -36.]);
     assert_eq!(dpower(black_box(2.), 1., -3., black_box(0)), [1., 0., 0.]);
     assert_eq!(dcountdown(black_box(3), 5., 4.), 0.5);
@@ -200,15 +260,20 @@ fn main() {
 }
 """
 LOOP = HEADER + """
+#[inline(never)]
+fn helper(mut x: f64) -> f64 { while x > 1. { x = x*0.5; } x }
 #[autodiff_reverse(df, Active, Active)]
-fn f(mut x: f64) -> f64 { while x > 1. { x = x*0.5; } x }
+fn f(x: f64) -> f64 { helper(x) }
 fn main() { black_box(df(black_box(2.), 1.)); }
 """
 CALLEE_BRANCH = HEADER + """
 #[inline(never)]
 fn helper(x: f64) -> f64 { if x > 0. { x } else { -x } }
 #[autodiff_forward(df, Dual, Dual)]
-fn f(x: f64) -> f64 { helper(x) }
+fn f(mut x: f64) -> f64 {
+    while x > 1. { x = helper(x) * 0.5; }
+    x
+}
 fn main() { black_box(df(black_box(2.), 1.)); }
 """
 RECURSIVE = HEADER + """
@@ -287,8 +352,8 @@ with tempfile.TemporaryDirectory() as directory:
 
     failures = 0
     for source, flags, diagnostic in (
-        (LOOP, [enable], "cyclic control flow requires a forward root"),
-        (CALLEE_BRANCH, [enable], "branches in non-inlined callees"),
+        (LOOP, [enable], "cyclic control flow in a non-inlined callee"),
+        (CALLEE_BRANCH, [enable], "branches in non-inlined callees of a loop"),
         (RECURSIVE, [enable], "recursive calls"),
         (WIDE, [enable], "expected forward width 1 through 16 or reverse width 1"),
         (MIXED, [enable], "expected matching scalar f32 or f64 inputs and result"),

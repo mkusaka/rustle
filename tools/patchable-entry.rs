@@ -72,6 +72,7 @@ impl EntryPad {
             section: self.section.clone(),
             prefix: self.prefix,
             entry: self.entry,
+            fentry: self.fentry,
             ..Self::default()
         }
     }
@@ -93,6 +94,7 @@ impl EntryPad {
                 self.section,
             )
         };
+        let call = if self.fentry { "call __fentry__\n" } else { "" };
         if self.xray || self.xray_exit {
             // Wide SysV functions expose an assembly adapter. The map
             // belongs to this public entry alone, never the private body.
@@ -127,13 +129,12 @@ impl EntryPad {
             }
             let nops = self.sled_gap();
             let entry = format!(
-                ".L{body}_xray:\n{landing}{point}.fill {nops},1,0x90\n.L{body}_sled:\n{sled}\
+                ".L{body}_xray:\n{landing}{point}.fill {nops},1,0x90\n.L{body}_sled:\n{sled}{call}\
                  .pushsection xray_instr_map,\"ao\",@progbits,.L{body}_xray\n\
                  .balign 8\n{record}{exit}.popsection\n"
             );
             return (prefix, entry);
         }
-        let call = if self.fentry { "call __fentry__\n" } else { "" };
         let endbr = if self.ibt { "endbr64\n" } else { "" };
         if self.prefix == 0 && self.entry == 0 {
             return (String::new(), format!("{endbr}{call}"));
@@ -159,7 +160,12 @@ impl EntryPad {
     }
 
     fn entry_size(&self) -> u32 {
-        u32::from(self.entry) + self.call_size() + if self.ibt { 4 } else { 0 }
+        // A pre-prologue hook needs five bytes in addition to the sled.
+        // Round the NOP count independently so odd pads cannot overlap it.
+        let nops = if self.xray || self.xray_exit { self.sled_gap() } else { u32::from(self.entry) };
+        let sled = if self.xray { 12 } else { 0 };
+        let call = if self.fentry { 5 } else { 0 };
+        nops + sled + call + if self.ibt { 4 } else { 0 }
     }
 
     fn define(
@@ -185,7 +191,7 @@ impl EntryPad {
         // Even an exit-only leaf can begin directly at its RET sled.
         // Request the necessary alignment without inserting an entry pad.
         let traced = self.xray || self.xray_exit;
-        let exit_only = self.xray_exit && !self.xray && !self.ibt && self.entry == 0 && self.prefix == 0;
+        let exit_only = self.xray_exit && !self.xray && !self.ibt && !self.fentry && self.entry == 0 && self.prefix == 0;
         let public = if traced { self.traced_prefix() } else { 0 };
         let total = if traced {
             (public + self.entry_size()).max(2).next_multiple_of(2)
@@ -252,10 +258,6 @@ impl EntryPad {
             return module.define_function_bytes(id, alignment, &bytes, &relocs);
         }
         module.define_function_bytes(id, u64::from(code.min_alignment), &bytes, &relocs)
-    }
-
-    fn call_size(&self) -> u32 {
-        if self.xray { 12 } else if self.fentry { 5 } else { 0 }
     }
 
     pub(crate) fn publish(self, product: &mut ObjectProduct, id: FuncId) {

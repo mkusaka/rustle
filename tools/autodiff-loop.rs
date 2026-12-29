@@ -1,12 +1,12 @@
-//! Batched path-sensitive forward differentiation through loop backedges.
+//! Path-sensitive differentiation through loop backedges.
 use super::*;
 use cranelift_frontend::Variable;
 
 // Activity may vary by iteration. In particular, a literal accumulator is
 // inactive before the first update. A zero seed on an active input is a
 // different case: multiplying that seed by infinity should still yield NaN.
-// All directions share one activity flag: it tracks dependence on any
-// differentiable input, independently of that direction's numerical seed.
+// A forward batch shares one activity flag. For a transposed Jacobian,
+// each independent partial must track its own structural activity.
 #[derive(Clone)]
 struct Tangent {
     values: Vec<Value>,
@@ -54,13 +54,16 @@ fn propagate(
 
 struct Slot {
     primal: Variable,
+    channels: Vec<Channel>,
+}
+
+struct Channel {
     tangents: Vec<Variable>,
     active: Variable,
 }
 
-impl Slot {
-    fn store(&self, fx: &mut FunctionCx<'_, '_, '_>, x: Value, dx: &Tangent) {
-        fx.bcx.def_var(self.primal, x);
+impl Channel {
+    fn store(&self, fx: &mut FunctionCx<'_, '_, '_>, dx: &Tangent) {
         for (&var, &value) in self.tangents.iter().zip(&dx.values) {
             fx.bcx.def_var(var, value);
         }
@@ -83,7 +86,19 @@ pub(super) fn lower<'tcx>(
     };
     let (float_ty, bits) = if ty == tcx.types.f32 { (types::F32, types::I32) } else { (types::F64, types::I64) };
     let bits_zero = fx.bcx.ins().iconst(bits, 0);
-    let width = output.directions.len();
+    // For a scalar-output loop compute J^T seed from one independent
+    // partial per Active argument. This keeps runtime storage independent
+    // of iteration count, with no replay of the primal or its branches.
+    let reverse = output.seed.is_some();
+    let groups = if reverse { output.gradients.len() } else { 1 };
+    let width = if reverse { 1 } else { output.directions.len() };
+    let one = if reverse {
+        let raw = if ty == tcx.types.f32 { 1.0f32.to_bits() as i64 } else { 1.0f64.to_bits() as i64 };
+        let encoded = fx.bcx.ins().iconst(bits, raw);
+        Some(codegen_bitcast(fx, float_ty, encoded))
+    } else {
+        None
+    };
     let zero = codegen_bitcast(fx, float_ty, bits_zero);
     let inactive = Tangent {
         values: vec![zero; width],
@@ -97,16 +112,29 @@ pub(super) fn lower<'tcx>(
         if decl.ty == ty {
             let slot = Slot {
                 primal: fx.bcx.declare_var(float_ty),
-                tangents: (0..width).map(|_| fx.bcx.declare_var(float_ty)).collect(),
-                active: fx.bcx.declare_var(types::I8),
+                channels: (0..groups).map(|_| Channel {
+                    tangents: (0..width).map(|_| fx.bcx.declare_var(float_ty)).collect(),
+                    active: fx.bcx.declare_var(types::I8),
+                }).collect(),
             };
             let input = local.index().checked_sub(1).and_then(|i| inputs.get(i));
             let x = input.map_or(zero, |v| v.0);
-            if let Some(i) = input.and_then(|v| v.1) {
-                let values = output.directions.iter().map(|lane| lane[i]).collect();
-                slot.store(fx, x, &Tangent { values, active });
-            } else {
-                slot.store(fx, x, &inactive);
+            fx.bcx.def_var(slot.primal, x);
+            for (k, channel) in slot.channels.iter().enumerate() {
+                let Some(i) = input.and_then(|v| v.1) else {
+                    channel.store(fx, &inactive);
+                    continue;
+                };
+                if let Some(unit) = one {
+                    if k == i {
+                        channel.store(fx, &Tangent { values: vec![unit], active });
+                    } else {
+                        channel.store(fx, &inactive);
+                    }
+                } else {
+                    let values = output.directions.iter().map(|lane| lane[i]).collect();
+                    channel.store(fx, &Tangent { values, active });
+                }
             }
             floats.push((local.index(), slot));
         } else if decl.ty == tcx.types.bool {
@@ -125,24 +153,38 @@ pub(super) fn lower<'tcx>(
         fx.bcx.switch_to_block(blocks[bb.index()]);
         let mut locals = vec![None; body.local_decls.len()];
         let mut predicates = vec![None; body.local_decls.len()];
-        let mut slopes = Vec::with_capacity(floats.len());
+        let mut slopes: Vec<Vec<Tangent>> =
+            (0..groups).map(|_| Vec::with_capacity(floats.len())).collect();
         expansion.graph.0.clear();
         for &(i, ref slot) in &floats {
             locals[i] = Some(expansion.graph.input(fx.bcx.use_var(slot.primal)));
-            slopes.push(Tangent {
-                values: slot.tangents.iter().map(|&var| fx.bcx.use_var(var)).collect(),
-                active: fx.bcx.use_var(slot.active),
-            });
+            for (channel, values) in slot.channels.iter().zip(&mut slopes) {
+                values.push(Tangent {
+                    values: channel.tangents.iter().map(|&var| fx.bcx.use_var(var)).collect(),
+                    active: fx.bcx.use_var(channel.active),
+                });
+            }
         }
         for &(i, var) in &bools {
             predicates[i] = Some(fx.bcx.use_var(var));
         }
-        block_effects(fx, body, bb, ty, expansion, &mut locals, &mut predicates, &integers, span);
-        propagate(fx, &expansion.graph, &mut slopes, zero);
+        if let Some(call) = block_effects(
+            fx, body, bb, ty, expansion, &mut locals, &mut predicates, &integers, span,
+        ) {
+            let result = evaluate(fx, call.callee, ty, call.arguments, expansion, span, None)
+                .unwrap_or_else(|| fail("missing scalar callee result"));
+            locals[call.destination.index()] = Some(result);
+        }
+        for partial in &mut slopes {
+            propagate(fx, &expansion.graph, partial, zero);
+        }
         for (index, &(i, ref slot)) in floats.iter().enumerate() {
             let x = locals[i].unwrap();
             if x.1 != Some(index) {
-                slot.store(fx, x.0, x.1.map_or(&inactive, |node| &slopes[node]));
+                fx.bcx.def_var(slot.primal, x.0);
+                for (channel, partial) in slot.channels.iter().zip(&slopes) {
+                    channel.store(fx, x.1.map_or(&inactive, |node| &partial[node]));
+                }
             }
         }
         for &(i, var) in &bools {
@@ -151,12 +193,19 @@ pub(super) fn lower<'tcx>(
         match &data.terminator().kind {
             TerminatorKind::Return => {
                 let x = locals[mir::RETURN_PLACE.index()].unwrap();
-                let dx = x.1.map_or(&inactive, |node| &slopes[node]);
-                let mut values = Vec::with_capacity(width + usize::from(output.keep_primal));
+                let mut values = Vec::with_capacity(groups * width + usize::from(output.keep_primal));
                 if output.keep_primal {
                     values.push(x.0);
                 }
-                values.extend_from_slice(&dx.values);
+                for partial in &slopes {
+                    let dx = x.1.map_or(&inactive, |node| &partial[node]);
+                    if let Some(seed) = output.seed {
+                        let scaled = fx.bcx.ins().fmul(dx.values[0], seed);
+                        values.push(fx.bcx.ins().select(dx.active, scaled, zero));
+                    } else {
+                        values.extend_from_slice(&dx.values);
+                    }
+                }
                 write_result(fx, output, values);
                 fx.bcx.ins().jump(done, &[]);
                 returned = true;
@@ -172,7 +221,20 @@ pub(super) fn lower<'tcx>(
                 if !p.projection.is_empty() {
                     fail("expected a boolean loop local");
                 }
-                let cond = predicates[p.local.index()].unwrap_or_else(|| fail("expected float comparison"));
+                // SimplifyComparisonIntegral can replace a comparison
+                // against a literal with a direct SwitchInt at MIR opt 2.
+                if let Some(slot) = integers[p.local.index()]
+                    && counters::integer(slot.layout().ty)
+                {
+                    let value = slot.to_cvalue(fx).load_scalar(fx);
+                    let mut switch = cranelift_frontend::Switch::new();
+                    for (case, target) in targets.iter() {
+                        switch.set_entry(case, blocks[target.index()]);
+                    }
+                    switch.emit(&mut fx.bcx, value, blocks[targets.otherwise().index()]);
+                    continue;
+                }
+                let cond = predicates[p.local.index()].unwrap_or_else(|| fail("expected a loop comparison"));
                 let yes = blocks[targets.target_for_value(1).index()];
                 let no = blocks[targets.target_for_value(0).index()];
                 fx.bcx.ins().brif(cond, yes, &[], no, &[]);

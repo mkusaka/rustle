@@ -253,12 +253,33 @@ struct Expansion {
 // One deferred false edge per split. Values from the common prefix
 // dominate both successors. Each leaf writes its own derivative before
 // jumping to the shared exit, so inactive paths never run math calls.
-struct Pending {
+struct Pending<'tcx> {
     entry: Block,
+    body: &'tcx Body<'tcx>,
+    active: Vec<DefId>,
+    callers: Vec<Caller<'tcx>>,
     block: BasicBlock,
     graph: Graph,
     locals: Vec<Option<ScalarValue>>,
     predicates: Vec<Option<Value>>,
+}
+
+// A branch in a helper splits the rest of the caller as well. Saving its
+// continuation keeps the complete graph connected to the original inputs.
+#[derive(Clone)]
+struct Caller<'tcx> {
+    body: &'tcx Body<'tcx>,
+    resume: BasicBlock,
+    destination: Local,
+    locals: Vec<Option<ScalarValue>>,
+    predicates: Vec<Option<Value>>,
+}
+
+struct Call {
+    callee: DefId,
+    arguments: Vec<ScalarValue>,
+    destination: Local,
+    resume: BasicBlock,
 }
 
 fn block_effects<'tcx>(
@@ -271,7 +292,7 @@ fn block_effects<'tcx>(
     predicates: &mut [Option<Value>],
     integers: &[Option<CPlace<'tcx>>],
     span: Span,
-) {
+) -> Option<Call> {
     let tcx = fx.tcx;
     let fail = |why: &str| -> ! {
         tcx.dcx().span_fatal(span, format!("unsupported Rustle autodiff: {why}"))
@@ -355,7 +376,7 @@ fn block_effects<'tcx>(
         };
         locals[dst.local.index()] = Some(value);
     }
-    if let TerminatorKind::Call { func, args, destination, target: Some(_), .. } =
+    if let TerminatorKind::Call { func, args, destination, target: Some(next), .. } =
         &body.basic_blocks[block].terminator().kind
     {
         if !destination.projection.is_empty() || body.local_decls[destination.local].ty != ty {
@@ -380,11 +401,52 @@ fn block_effects<'tcx>(
             {
                 fail("expected a non-generic callee with available MIR");
             }
-            evaluate(fx, callee, ty, values, expansion, span, None)
-                .unwrap_or_else(|| fail("missing scalar callee result"))
+            return Some(Call {
+                callee,
+                arguments: values,
+                destination: destination.local,
+                resume: *next,
+            });
         };
         locals[destination.local.index()] = Some(result);
     }
+    None
+}
+
+fn enter<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def: DefId,
+    ty: Ty<'tcx>,
+    arity: usize,
+    expansion: &mut Expansion,
+    span: Span,
+    root: bool,
+) -> &'tcx Body<'tcx> {
+    let fail = |why: &str| -> ! {
+        tcx.dcx().span_fatal(span, format!("unsupported Rustle autodiff: {why}"))
+    };
+    if expansion.active.contains(&def) {
+        fail("recursive calls");
+    }
+    if expansion.active.len() >= 32 || expansion.remaining == 0 {
+        fail("scalar call expansion limit exceeded");
+    }
+    expansion.active.push(def);
+    expansion.remaining -= 1;
+    let body = tcx.optimized_mir(def);
+    if body.local_decls[mir::RETURN_PLACE].ty != ty
+        || body.arg_count != arity
+        || body.args_iter().any(|arg| {
+            let arg_ty = body.local_decls[arg].ty;
+            arg_ty != ty && !(root && counters::integer(arg_ty))
+        })
+    {
+        fail("expected a matching scalar callee signature");
+    }
+    if !root && rustc_data_structures::graph::is_cyclic(&body.basic_blocks) {
+        fail("cyclic control flow in a non-inlined callee");
+    }
+    body
 }
 
 fn evaluate<'tcx>(
@@ -400,28 +462,14 @@ fn evaluate<'tcx>(
     let fail = |why: &str| -> ! {
         tcx.dcx().span_fatal(span, format!("unsupported Rustle autodiff: {why}"))
     };
-    if expansion.active.contains(&def) {
-        fail("recursive calls");
-    }
-    if expansion.active.len() >= 32 || expansion.remaining == 0 {
-        fail("scalar call expansion limit exceeded");
-    }
-    expansion.active.push(def);
-    expansion.remaining -= 1;
-    let body = tcx.optimized_mir(def);
-    if body.local_decls[mir::RETURN_PLACE].ty != ty
-        || body.arg_count != inputs.len()
-        || body.args_iter().any(|arg| {
-            let arg_ty = body.local_decls[arg].ty;
-            arg_ty != ty && !(output.is_some() && counters::integer(arg_ty))
-        })
-    {
-        fail("expected a matching scalar callee signature");
-    }
+    let mut body = enter(tcx, def, ty, inputs.len(), expansion, span, output.is_some());
     if rustc_data_structures::graph::is_cyclic(&body.basic_blocks) {
-        let Some(out) = output.filter(|out| !out.directions.is_empty()) else {
-            fail("cyclic control flow requires a forward root");
+        let Some(out) = output else {
+            fail("cyclic control flow in a non-inlined callee");
         };
+        if out.gradients.len() > 16 {
+            fail("reverse loops support at most 16 Active inputs");
+        }
         loops::lower(fx, body, ty, inputs, expansion, out, span);
         expansion.active.pop();
         return None;
@@ -432,15 +480,43 @@ fn evaluate<'tcx>(
     }
     let mut block = mir::START_BLOCK;
     let mut predicates = vec![None; body.local_decls.len()];
-    let mut pending: Vec<Pending> = Vec::new();
+    let mut pending: Vec<Pending<'tcx>> = Vec::new();
+    let mut callers: Vec<Caller<'tcx>> = Vec::new();
     let mut exit: Option<Block> = None;
     let mut splits = 0;
     loop {
         let term = &body.basic_blocks[block].terminator().kind;
-        block_effects(fx, body, block, ty, expansion, &mut locals, &mut predicates, &[], span);
+        if let Some(call) = block_effects(
+            fx, body, block, ty, expansion, &mut locals, &mut predicates, &[], span,
+        ) {
+            callers.push(Caller {
+                body,
+                resume: call.resume,
+                destination: call.destination,
+                locals,
+                predicates,
+            });
+            body = enter(tcx, call.callee, ty, call.arguments.len(), expansion, span, false);
+            locals = vec![None; body.local_decls.len()];
+            predicates = vec![None; body.local_decls.len()];
+            for (arg, input) in body.args_iter().zip(call.arguments) {
+                locals[arg.index()] = Some(input);
+            }
+            block = mir::START_BLOCK;
+            continue;
+        }
         match term {
             TerminatorKind::Return => {
                 let result = locals[0].unwrap_or_else(|| fail("missing return value"));
+                if let Some(caller) = callers.pop() {
+                    expansion.active.pop();
+                    body = caller.body;
+                    block = caller.resume;
+                    locals = caller.locals;
+                    predicates = caller.predicates;
+                    locals[caller.destination.index()] = Some(result);
+                    continue;
+                }
                 let Some(output) = output else {
                     expansion.active.pop();
                     return Some(result);
@@ -450,6 +526,9 @@ fn evaluate<'tcx>(
                     fx.bcx.ins().jump(done, &[]);
                     if let Some(path) = pending.pop() {
                         fx.bcx.switch_to_block(path.entry);
+                        body = path.body;
+                        expansion.active = path.active;
+                        callers = path.callers;
                         block = path.block;
                         locals = path.locals;
                         predicates = path.predicates;
@@ -464,7 +543,7 @@ fn evaluate<'tcx>(
             TerminatorKind::Goto { target, .. } => block = *target,
             TerminatorKind::SwitchInt { discr, targets } => {
                 if output.is_none() {
-                    fail("branches in non-inlined callees");
+                    fail("branches in non-inlined callees of a loop");
                 }
                 if splits >= 32 {
                     fail("conditional expansion limit exceeded");
@@ -481,6 +560,9 @@ fn evaluate<'tcx>(
                 fx.bcx.ins().brif(cond, yes, &[], no, &[]);
                 pending.push(Pending {
                     entry: no,
+                    body,
+                    active: expansion.active.clone(),
+                    callers: callers.clone(),
                     block: targets.target_for_value(0),
                     graph: expansion.graph.clone(),
                     locals: locals.clone(),
@@ -544,7 +626,7 @@ pub(super) fn differentiate<'tcx>(
         || body.arg_count != attrs.input_activity.len()
         || body.args_iter().zip(attrs.input_activity.iter()).any(|(arg, activity)| {
             let arg_ty = body.local_decls[arg].ty;
-            arg_ty != ty && !(!reverse && *activity == Const && counters::integer(arg_ty)
+            arg_ty != ty && !(*activity == Const && counters::integer(arg_ty)
                 && rustc_data_structures::graph::is_cyclic(&body.basic_blocks))
         })
     {

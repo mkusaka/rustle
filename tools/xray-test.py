@@ -228,11 +228,11 @@ ret
     cmd = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Ccodegen-units=1",
            "-Cpanic=abort", "--crate-type=lib", "-Zfunction-sections=yes", "sled.rs"]
     forced = "-Zinstrument-xray=always,skip-exit"
-    for conflict in ("-Zinstrument-mcount=fentry",):
+    for conflict in ("-Zinstrument-mcount=fentry-record", "-Zinstrument-mcount=fentry-nop-record"):
         error = subprocess.run([*cmd, forced, "--emit=obj", conflict], cwd=root, env=env,
                                capture_output=True, timeout=60)
-        if error.returncode != 1 or b"-Zinstrument-xray is not supported" not in error.stderr:
-            raise SystemExit("XRay entry instrumentation did not reject conflicting options")
+        if error.returncode != 1 or b"fentry" not in error.stderr:
+            raise SystemExit("XRay must preserve the diagnostic for unsupported fentry records")
     # A threshold larger than either tiny, loop-free function must not
     # suppress a forced sled. Exercise each modifier and reversed order.
     for level, flag in (
@@ -482,6 +482,62 @@ pub extern "C" fn looped(mut n: u64) -> u64 {
         if traced & checked != expected:
             raise SystemExit(f"Unexpected live XRay selection for {flag}")
         trace.unlink()
+
+    # Count calls in a register-preserving GNU hook, independent of XRay's
+    # thread-local log. The two workers make 256 calls to active, and main
+    # makes five eligible calls, including transfer and its tail callee.
+    before, marker, after = (root / "sled.c").read_text().rpartition("return 0;")
+    assert marker
+    (root / "hooks.c").write_text(before + """
+    extern uint64_t hook_count;
+    return hook_count != 261 + !!__builtin_cpu_supports("avx2");
+""" + after)
+    for hook, mode, pads in (
+        ("yes", "always", []),
+        ("fentry", "always,skip-entry", []),
+        ("fentry", "always,skip-exit", ["-Zpatchable-function-entry=8,3"]),
+        ("fentry", "always", ["-Zpatchable-function-entry=8,3", "-Zcf-protection=branch"]),
+        ("fentry", "ignore-loops,instruction-threshold=1000000", ["-Zpatchable-function-entry=8,3"]),
+    ):
+        symbol = "__fentry__" if hook == "fentry" else "mcount"
+        (root / "hook.s").write_text(f"""
+.comm hook_count,8,8
+.text
+.globl {symbol}
+.type {symbol},@function
+{symbol}:
+    endbr64
+    lock incq hook_count(%rip)
+    ret
+.size {symbol},.-{symbol}
+.section .note.GNU-stack,"",@progbits
+""")
+        output(*cmd, f"-Zinstrument-xray={mode}", f"-Zinstrument-mcount={hook}", *pads,
+               "--emit=obj,asm", "-Copt-level=3")
+        output("as", "--64", "--fatal-warnings", "sled.s", "-o", "reassembled.o")
+        wanted = all_functions if mode.startswith("always") else {"forced_marker"}
+        for obj in ("sled.o", "reassembled.o"):
+            output(*link, "hooks.c", "hook.s", obj, "runtime.o", "-o", "probe")
+            if output("./probe") != expected_stdout:
+                raise SystemExit("GNU profiling changed application output")
+            sites = lookup(root / "probe")
+            active = subprocess.run(["./probe"], cwd=root, env=live, check=True,
+                                    capture_output=True, text=True, timeout=30)
+            if active.stdout != expected_stdout:
+                raise SystemExit("Combined GNU profiling and XRay changed application output")
+            traced = [sites[pc] for _, pc in struct.iter_unpack("<QQ", trace.read_bytes())]
+            expected = []
+            for name in wanted:
+                if name == "wide" and expected_stdout != "avx2\n":
+                    continue
+                calls = 258 if name == "active" else 1
+                if "skip-entry" not in mode:
+                    expected.extend([(name, "entry")] * calls)
+                if "skip-exit" not in mode:
+                    expected.extend([(name, "tail" if name == "transfer" else "return")] * calls)
+            if sorted(t for t in traced if t[0] in checked) != sorted(expected):
+                raise SystemExit(f"Wrong XRay event counts with {hook} under {mode}")
+            trace.unlink()
 
     # Odd prefix and entry counts exercise XRay's two-byte alignment.
     # A local override with no prefix records its pad after ENDBR64.

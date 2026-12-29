@@ -408,19 +408,29 @@ gradients are returned as a tuple.
 A float comparison in the differentiated function can select an `if` arm.
 Each arm runs its own derivative, following Rust's comparison semantics at
 ties and for NaN. For example, `if x >= y { x } else { y }` routes the
-gradient to `x` at a tie. For acyclic functions, the compiler expands up
-to 32 conditional splits per derivative.
+gradient to `x` at a tie. In acyclic functions, a branch in a directly
+called scalar helper can also select the path. Each path continues in the
+caller with its own derivative graph. The compiler expands up to 32
+conditional splits across the derivative's call tree.
 
-Forward mode also supports loops in the differentiated function with
+Both modes support loops in the differentiated function with
 scalar float arithmetic and comparisons. Loop counters may be integer
 locals or `Const` integer parameters up to 64 bits, including `usize`.
 They support copies, comparisons, addition and subtraction with the
 primal's overflow checks. For example, `while i < n { acc *= x; i += 1; }`
-can use a `usize` counter and a `Const` iteration count. Each iteration evaluates
-the primal once and carries one tangent per direction. All directions
-follow the same branches and iteration count. Loops in reverse mode,
-branches or loops in non-inlined callees, recursion, indirect calls and
-Enzyme options produce compile errors. No external differentiation pass
+can use a `usize` counter and a `Const` iteration count. Each iteration
+evaluates the primal once. All directions follow the same branches and
+iteration count.
+
+For a scalar-output loop, `#[autodiff_reverse]` supports up to 16 active
+inputs. It propagates one partial derivative per active input, then
+multiplies these by the output seed at the return. This uses storage
+independent of iteration count. The order of floating-point operations
+can produce different rounding or intermediate overflow from the
+backward sweep used for acyclic functions.
+
+Loops in non-inlined callees, branching callees of a loop, recursion,
+indirect calls and Enzyme options produce compile errors. No external differentiation pass
 or LTO is required.
 
 ## OpenMP Test mode
@@ -630,8 +640,14 @@ loop in the optimized control-flow graph. For example,
 test alone. Zero selects all eligible functions. Counts come from Cranelift
 VCode before binary emission, so functions near the threshold can differ
 from LLVM builds. A wide ABI wrapper follows its private body's selection.
-`#[instrument_fn = "on"]` forces selection. Skipping both event types, JIT
-and combinations with mcount remain unsupported.
+`#[instrument_fn = "on"]` forces selection. Skipping both event types and
+using JIT remain unsupported.
+
+With `(rustle-xray-mcount-v1)`, XRay can run alongside ordinary GNU
+`-Zinstrument-mcount=yes` or `-Zinstrument-mcount=fentry`. The XRay entry
+sled precedes the hook. A size or loop filter affects XRay alone, while
+`#[instrument_fn = "off"]` disables both hooks on that function.
+The `fentry-record` and `fentry-nop-record` modes remain unsupported.
 
 With `(rustle-xray-pfe-v1)`, XRay and `-Zpatchable-function-entry` can be
 combined. Per-function patch attributes override the global pad. Prefix NOPs
