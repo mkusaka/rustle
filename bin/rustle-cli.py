@@ -1051,7 +1051,9 @@ def clippy_tools(env, key):
     import hashlib
     import subprocess
 
-    compiler = Path(env["RUSTLE_REAL_RUSTC"])
+    # rustup which can return the registered bundle's bin/rustc symlink.
+    # Find both tools beside the actual compiler, never in the proxy dir.
+    compiler = Path(env["RUSTLE_REAL_RUSTC"]).resolve()
     frontend = compiler.with_name("cargo-clippy")
     driver = compiler.with_name("clippy-driver")
     stamp = hashlib.sha256(key.encode())

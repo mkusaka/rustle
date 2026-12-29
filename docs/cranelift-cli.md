@@ -267,6 +267,10 @@ RUSTLE_HOST_SEED=target/host RUSTLE_BUILD_CLIPPY=1 tools/bootstrap-host.sh targe
 tools/build-portable.sh target/lint-host target/lint-product
 ```
 
+After activation, use `cargo rustle clippy --all-targets`. A registered
+toolchain also supports `cargo +rustle clippy`. With the Ohm frontend
+and a registered Rustle compiler, use `cargo +ohm rustle clippy`.
+
 This option requires a rebuilt Cargo and host std. Before publishing the
 product, the builder runs Clippy on a local project with a build script
 and a proc macro. It checks a rejected lint, a corrected build and the

@@ -47,6 +47,10 @@ class ClippyCLI(unittest.TestCase):
                 digest[name] = MODULE["sha256"](tool)
             manifest = root / "lib/rustlib/rustle-clippy.json"
             manifest.write_text(json.dumps(digest))
+            link = root / "bundle/bin/rustc"
+            link.parent.mkdir(parents=True)
+            link.symlink_to(root / "bin/rustc")
+            env["RUSTLE_REAL_RUSTC"] = str(link)
             cmd, _ = MODULE["clippy_tools"](env, "key")
             self.assertEqual(cmd, str(root / "bin/cargo-clippy"))
             marker = root / "ran"
