@@ -7,6 +7,19 @@ extern Triple rust_large(Triple, int, int, int, int, int, int, ...);
 extern int64_t rust_consume(va_list);
 extern void rust_throw(int, ...);
 
+// Win64 reserves RCX for the hidden result pointer. The named argument
+// takes XMM1, with the first two unnamed doubles in R8/R9 and one on stack.
+__attribute__((ms_abi)) Triple win_large(double named, ...) {
+    __builtin_ms_va_list args;
+    __builtin_ms_va_start(args, named);
+    Triple out;
+    out.a = named + __builtin_va_arg(args, double);
+    out.b = __builtin_va_arg(args, double);
+    out.c = __builtin_va_arg(args, double);
+    __builtin_ms_va_end(args);
+    return out;
+}
+
 // Both a hidden return pointer and the by-value Triple affect the location
 // of the first stack argument. Reject any permutation of the scalar pairs.
 Triple c_large(Triple t, int a, int b, int c, int d, int e, int f, ...) {

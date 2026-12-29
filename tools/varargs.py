@@ -1,4 +1,4 @@
-"""Pass the SysV variadic vector count through Cranelift's AOT assembler."""
+"""Lower x86-64 variadic calls through Cranelift's AOT assembler."""
 
 import sys
 from pathlib import Path
@@ -44,11 +44,7 @@ replace(
         // holding an upper bound (0..=8) on XMM argument registers used.
         // Append a private argument for the callee address, so both direct
         // and indirect calls can use a tail jump without changing the stack.
-        if fx.tcx.sess.target.arch == Arch::X86_64
-            && fx.cgu_name != rustc_span::sym::dummy_cgu_name // JIT has no assembly object.
-            && fx.tcx.sess.target.os == rustc_target::spec::Os::Linux
-            && fx.pointer_type == types::I64
-            && fx.bcx.func.dfg.signatures[sig_ref].call_conv == CallConv::SystemV
+        if x64_aot && (win64 || fx.bcx.func.dfg.signatures[sig_ref].call_conv == CallConv::SystemV)
         {
             use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -58,7 +54,16 @@ replace(
             let mut gpr = 0usize;
             let mut xmm = 0usize;
             let mut stack = 0u64;
-            for param in &abi_params {
+            let mut mirrors = String::new();
+            let sysv_args = if win64 {
+                mirrors = win64_mirrors(fx, &mut abi_params, call_args);
+                stack = 8 * abi_params.len() as u64;
+                gpr = gp.len();
+                &[][..]
+            } else {
+                &abi_params[..]
+            };
+            for param in sysv_args {
                 let ty = param.value_type;
                 if let ArgumentPurpose::StructArgument(size) = param.purpose {
                     stack += u64::from(size);
@@ -108,6 +113,7 @@ replace(
                 "\n.pushsection .text.{name},\"ax\",@progbits\n\
                  .globl {name}\n.hidden {name}\n.type {name},@function\n\
                  {name}:\n.att_syntax prefix\n\
+                 {mirrors}\
                  movl ${xmm}, %eax\n\
                  jmp *{operand}\n\
                  .size {name}, .-{name}\n.popsection\n"

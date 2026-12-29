@@ -40,7 +40,13 @@ replace("""        call_args: &mut Vec<Value>,
         if stack_align > 16 && fx.cgu_name == rustc_span::sym::dummy_cgu_name {
             fx.tcx.dcx().span_fatal(source_info.span, "over-aligned stack arguments require AOT");
         }
-        if fn_abi.c_variadic && fn_abi.conv != CanonAbi::C {""")
+        let win64 = fn_abi.conv == CanonAbi::X86(X86Call::Win64);
+        let explicit_x64 = win64 || fn_abi.conv == CanonAbi::X86(X86Call::SysV64);
+        let x64_aot = fx.tcx.sess.target.arch == Arch::X86_64
+            && fx.tcx.sess.target.os == rustc_target::spec::Os::Linux
+            && fx.pointer_type == types::I64
+            && fx.cgu_name != rustc_span::sym::dummy_cgu_name;
+        if fn_abi.c_variadic && fn_abi.conv != CanonAbi::C && !(explicit_x64 && x64_aot) {""")
 anchor = "        // Cranelift 0.137 has no variadic call instruction."
 replace(anchor, "        rustle_stack_signature(fx.tcx, fn_abi, &mut abi_params);\n" + anchor)
 replace("""            let name = format!("__rustle_varargs_{:016x}", hash.finish());""",

@@ -1,4 +1,4 @@
-//! SysV AMD64 passes a variadic call's XMM argument count in %al.
+//! Exercise SysV AMD64 and Win64 variadic calls across an assembly boundary.
 use std::ffi::c_char;
 
 // libc may only test whether %al is nonzero. Inspect the count directly
@@ -15,12 +15,65 @@ unsafe extern "C" {
     fn snprintf(out: *mut c_char, size: usize, fmt: *const c_char, ...) -> i32;
 }
 
+std::arch::global_asm!(
+    r#"
+    .text
+    .globl explicit_sysv_count
+explicit_sysv_count:
+    movzx eax, al
+    ret
+
+    .globl win_short
+win_short:
+    mov [rsp + 32], rdx
+    movq rax, xmm0
+    cmp rax, rcx
+    jne .Lwin_mismatch
+    movq rax, xmm1
+    cmp rax, rdx
+    jne .Lwin_mismatch
+    addsd xmm0, xmm1
+    ret
+
+    .globl win_mix
+win_mix:
+    movq rax, xmm2
+    cmp rax, r8
+    jne .Lwin_mismatch
+    movq rax, xmm3
+    cmp rax, r9
+    jne .Lwin_mismatch
+    add rcx, rdx
+    cvtsi2sd xmm0, rcx
+    addsd xmm0, xmm2
+    addsd xmm0, xmm3
+    addsd xmm0, [rsp + 40]
+    ret
+.Lwin_mismatch:
+    xorps xmm0, xmm0
+    ret
+"#
+);
+
+unsafe extern "win64" {
+    fn win_short(x: f64, ...) -> f64;
+    fn win_mix(x: i64, ...) -> f64;
+}
+
+unsafe extern "sysv64" {
+    fn explicit_sysv_count(x: f64, ...) -> u32;
+}
+
 fn main() {
     let mut buffer = [0u8; 128];
     let out = buffer.as_mut_ptr().cast::<c_char>();
     let len = buffer.len();
     // All formats match the promoted argument types and the buffer is writable.
     unsafe {
+        assert_eq!(explicit_sysv_count(1.0, 42, 2.0f64), 2);
+        assert_eq!(win_short(1.25, 2.5f64), 3.75);
+        let mixed = std::hint::black_box(win_mix as unsafe extern "win64" fn(i64, ...) -> f64);
+        assert_eq!(mixed(1, 2i64, 4.0f64, 8.0f64, 16.0f64), 31.);
         assert_eq!(rustle_xmm_count(1.0, 42, 2.0f64), 2);
         assert_eq!(
             rustle_xmm_count(

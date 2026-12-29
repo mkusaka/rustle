@@ -24,6 +24,10 @@ struct Triple {
     c: i64,
 }
 
+unsafe extern "win64" {
+    fn win_large(named: f64, ...) -> Triple;
+}
+
 unsafe extern "C" {
     fn c_large(t: Triple, a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, ...) -> Triple;
     fn call_rust() -> Triple;
@@ -94,6 +98,7 @@ fn main() {
     };
     // Each pair is exactly the promoted int64_t / double read by the callee.
     unsafe {
+        assert_eq!(win_large(100., 91.0f64, 585.0f64, 1070.0f64), expected);
         assert_eq!(call_rust(), expected);
         let result = c_large(
             Triple {

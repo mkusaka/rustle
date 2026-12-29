@@ -222,3 +222,33 @@ pub(crate) fn vectorcall_symbol<'tcx>(
         .sum();
     ty::SymbolName::new(tcx, &format!("{}@@{bytes}", symbol.name))
 }
+
+// Win64 variadic callers mirror positional XMM arguments (including fixed
+// parameters) into the corresponding integer registers. Count the hidden
+// return pointer as a position and leave stack arguments unchanged.
+fn win64_mirrors(
+    fx: &mut FunctionCx<'_, '_, '_>,
+    params: &mut Vec<AbiParam>,
+    args: &mut Vec<Value>,
+) -> String {
+    let mut mirrors = String::new();
+    for (index, param) in params.iter().enumerate() {
+        let ty = param.value_type;
+        if ty.bytes() > 8 || !(ty.is_int() || ty == types::F32 || ty == types::F64) {
+            fx.tcx
+                .dcx()
+                .fatal(format!("unsupported Win64 variadic argument {ty:?}"));
+        }
+        if index < 4 && ty.is_float() {
+            let reg = ["%rcx", "%rdx", "%r8", "%r9"][index];
+            mirrors += &format!("movq %xmm{index}, {reg}\n");
+        }
+    }
+    // Put the adapter's private target beyond the four home slots even
+    // when the callee has fewer than four parameters.
+    while params.len() < 4 {
+        params.push(AbiParam::new(types::I64));
+        args.push(fx.bcx.ins().iconst(types::I64, 0));
+    }
+    mirrors
+}

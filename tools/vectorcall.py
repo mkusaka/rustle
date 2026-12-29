@@ -30,18 +30,6 @@ after("let mut plan = WideAbi::default();", """    if let Some(map) = vectorcall
 after("rustle_stack_signature(fx.tcx, fn_abi, &mut abi_params);", """        if let Some(map) = vectorcall(fx.tcx, fn_abi) {
             abi_params = map.signature;
         }""")
-anchor = "&& fx.bcx.func.dfg.signatures[sig_ref].call_conv == CallConv::SystemV"
-if src.count(anchor) != 1:
-    raise SystemExit("unexpected SysV transfer gate")
-src = src.replace(anchor, """&& (fx.bcx.func.dfg.signatures[sig_ref].call_conv == CallConv::SystemV
-                || (wide.needed() && fn_abi.conv == CanonAbi::X86(X86Call::Win64)))""")
-after("let mut stack = 0u64;\n            for param in &abi_params {", """                if fn_abi.conv == CanonAbi::X86(X86Call::Win64) {
-                    // Four home slots, eight bytes per stack argument and
-                    // the adapter's private result pointer.
-                    stack = wide.stack + 8;
-                    gpr = gp.len();
-                    break;
-                }""")
 anchor = "let ptr = fx.bcx.ins().load(types::I64, MemFlagsData::trusted(), slot, 0);"
 if src.count(anchor) != 1:
     raise SystemExit("unexpected wide incoming pointer")

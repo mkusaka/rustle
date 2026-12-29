@@ -362,6 +362,13 @@ the full 128 bits of each XMM register. Use a C helper to consume
 aggregates, SIMD values or x87 `long double` from a forwarded list.
 The Rust `next_arg` implementation only handles the scalar types above.
 
+On x86-64 GNU/Linux the AOT backend supports variadic calls through
+explicit `extern "sysv64"` and `extern "win64"` declarations. For Win64
+it reserves the four home slots and mirrors register floating-point
+arguments in the corresponding general registers. A hidden result
+pointer uses the first slot. The checks cover calls from Rust into
+foreign code. Win64 variadic definitions in Rust remain unsupported.
+
 The [extended ABI checks](../tools/ffi-varargs/extended.rs) cover odd-sized
 aggregates, `f16`, `f16b`, `f128` and x86-64 Linux `long double`. Rust's
 `x87_f80` uses a 16-byte argument slot with ten data bytes and returns
