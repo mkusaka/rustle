@@ -1,5 +1,6 @@
 """Keep x86-64 Rust cfg and Cranelift ISA flags in sync."""
 import sys
+import tomllib
 from pathlib import Path
 
 source = Path(sys.argv[1]) / "src/lib.rs"
@@ -130,5 +131,13 @@ text = """#![cfg_attr(target_arch = "x86_64", feature(
     x86_amx_intrinsics, xop_target_feature
 ))]
 """ + text
-source.write_text(text + "\n" + Path(__file__).with_suffix(".rs").read_text()
+manifest = tomllib.loads(source.parents[1].joinpath("Cargo.toml").read_text())
+features = Path(__file__).with_suffix(".rs").read_text()
+if manifest["dependencies"]["cranelift-codegen"]["version"] == "0.135.0":
+    # Ohm exposes apxf via Rust cfg, but its selector predates has_apx.
+    mapping = '    ("apxf", "has_apx"),\n'
+    if features.count(mapping) != 1:
+        raise SystemExit("Unexpected Cranelift APX mapping")
+    features = features.replace(mapping, "")
+source.write_text(text + "\n" + features
                   + "\n" + Path(__file__).with_name("native-features.rs").read_text())

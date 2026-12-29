@@ -8,7 +8,10 @@ src = crate / "src"
 source = crate / "retag-source.rs"
 if not source.exists():
     source = crate.parent / "rustc_codegen_ssa/src/mir/retag.rs"
-if hashlib.sha256(source.read_bytes()).hexdigest() != "52d82e532e4b6aed7b9da28a200fc04e4cab559c0fa66566ccd06aa49f23f303":
+ohm = sys.argv[2:] == ["--ohm-1.100.0-18"]
+digest = ("266c5a2e4fb475effdda7dadca4ffb47db29cafb6e410237edf11f833dacf103" if ohm else
+          "52d82e532e4b6aed7b9da28a200fc04e4cab559c0fa66566ccd06aa49f23f303")
+if hashlib.sha256(source.read_bytes()).hexdigest() != digest:
     raise SystemExit("Unexpected rustc retag planner, verify the hook ABI and lowering")
 
 # Keep the compiler's recursion, ordering, flag policy and range encoding.
@@ -26,7 +29,18 @@ plan = plan.replace("bx.const_null(bx.type_ptr())", "bx.bcx.ins().iconst(bx.poin
 start = plan.index("        let global_alloc = tcx.global_alloc(alloc_id);")
 end = plan.index("\n    }", start)
 plan = plan[:start] + "        crate::constant::pointer_for_allocation(bx, alloc_id)" + plan[end:]
-(src / "retag.rs").write_text(Path(__file__).with_suffix(".rs").read_text() + "\n" + plan)
+hooks = Path(__file__).with_suffix(".rs").read_text()
+if ohm:
+    # This planner enumerates array elements and fields in offset order.
+    # Keep its exact field order and variant selection.
+    start = hooks.index("    match field_plans {")
+    end = hooks.index("    if !variant_plans.is_empty()", start)
+    hooks = hooks[:start] + """    for (&ix, field) in field_plans {
+        let inner = place.place_field(fx, ix);
+        apply(fx, inner, field);
+    }
+""" + hooks[end:]
+(src / "retag.rs").write_text(hooks + "\n" + plan)
 
 
 def replace(name, old, new):

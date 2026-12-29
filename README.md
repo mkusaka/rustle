@@ -158,6 +158,13 @@ RUSTLE_TOOLCHAIN=nightly-2026-11-13 cargo +ohm rustle run --manifest-path exampl
 RUSTLE_OHM_MIR=1 cargo +ohm rustle run --manifest-path examples/ohm/Cargo.toml
 ```
 
+For ordinary projects with build scripts, procedural macros and doctests,
+use [Ohm Cargo with the registered Rustle compiler](docs/host.md).
+The distributed Ohm compiler loads libLLVM even when it only emits MIR.
+The [compiler probe](docs/ohm-compiler.md) reports that dependency separately
+from Rustle's code generation counts. The [Ohm source build](docs/ohm-source.md)
+is experimental and uses a separate compiler workspace and dependency lock.
+
 For the [extended example](examples/p5), use the first path with the nightly plugin. The second path receives unstable textual MIR over a pipe. Its parser can break with compiler changes. Direct mode replaces the Rattle frontend in either case.
 
 ## Strict extensions, custom tests and release

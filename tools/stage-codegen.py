@@ -8,7 +8,7 @@ import sys
 metadata = json.load(sys.stdin)
 workspace = Path(metadata["workspace_root"])
 package, = (p for p in metadata["packages"] if p["name"] == "cranelift-codegen")
-if package["version"] not in ("0.137.0", "0.137.5") or package["source"] != "registry+https://github.com/rust-lang/crates.io-index":
+if package["version"] not in ("0.135.0", "0.137.0", "0.137.5") or package["source"] != "registry+https://github.com/rust-lang/crates.io-index":
     raise SystemExit("Unrecognized Cranelift source")
 # Keep the registry cache immutable. A sibling avoids adding a workspace member.
 root = workspace.parent / "rustle-codegen-emitter"

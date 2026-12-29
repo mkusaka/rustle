@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Compare shlex library tests on pinned nightly and the staged Ohm Rustle host.
+
+Cold means a new empty Cargo target, warm means all Cargo artifacts are fresh.
+Touched means Cargo rebuilt after only src/lib.rs changed its timestamp.
+All three include test execution. Downloads, probes and touches are untimed.
+"""
+import argparse
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import statistics
+import subprocess
+import tarfile
+import tempfile
+import time
+
+TOOLS = Path(__file__).resolve().parent
+BENCH = runpy.run_path(str(TOOLS / "bench-crate.py"))
+TARGET = BENCH["TARGET"]
+invoke = BENCH["invoke"]
+VERSION, CHECKSUM, (TEST,) = BENCH["PACKAGES"]["shlex"]
+NIGHTLY = b"8eb778d04094d3af4b26580cab327e0413eb1e02"
+OHM = b"0b38077174b1df40ae83c6f02897361f5af1d321"
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def host(root, plugin, work):
+    cargo = root / "bin/cargo"
+    rustc = root / "bin/rustc"
+    lib = root / "lib/rustlib" / TARGET
+    # shlex has no external dependencies. Keep user Cargo config, wrappers,
+    # build caches and instrumentation outside both measured environments.
+    env = dict(PATH=f"{root}/bin:/usr/bin:/bin", HOME=str(work),
+               CARGO_HOME=str(work / ("ohm-home" if plugin else "nightly-home")), LC_ALL="C", RUSTC=str(rustc),
+               LD_LIBRARY_PATH=f"{root}/lib:{lib}/lib")
+    version = invoke(work, [rustc, "-vV"], env, "compiler probe")[0].stdout
+    revision = OHM if plugin else NIGHTLY
+    require(b"commit-hash: " + revision in version.splitlines() and
+            b"host: " + TARGET.encode() in version.splitlines(), "unexpected host compiler")
+    flags = ["-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd"]
+    if plugin:
+        clif, = (lib / "codegen-backends").glob("librustc_codegen_cranelift*.so")
+        require(b"Cranelift version:" in version and b"LLVM version:" not in version and
+                b"RUSTLE_RUSTC_V1\0" + version + b"\0" in plugin.read_bytes(),
+                "expected matching Ohm and Rustle plugin")
+        env.update(RUSTC_BOOTSTRAP="1", RUSTLE_ENGINE="cranelift", RUSTLE_HOSTED="1",
+                   RUSTLE_CLIF_BACKEND=str(clif), RUSTLE_TRACE="1")
+        flags.append(f"-Zcodegen-backend={plugin}")
+    else:
+        require(b"LLVM version:" in version, "expected stock nightly with LLVM")
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
+    invoke(work, [cargo, "--version"], env, "Cargo probe")
+    return cargo, env
+
+
+def archive(work, cargo, env):
+    # Reuse the existing checksum verifier. Populate the cache with the
+    # pinned executable directly so a rustup proxy isn't required.
+    cache = dict(os.environ)
+    if cache.get("CARGO_HOME"):
+        cache["CARGO_HOME"] = str(Path(cache["CARGO_HOME"]).absolute())
+    lookup = BENCH["package"]
+    try:
+        return lookup("shlex", work, cache, False)
+    except RuntimeError:
+        fetch = dict(env, HOME=str(Path.home()),
+                     CARGO_HOME=cache.get("CARGO_HOME", str(Path.home() / ".cargo")))
+        invoke(work, [cargo, "info", f"shlex@{VERSION}"], fetch, "fetch shlex")
+        return lookup("shlex", work, cache, False)
+
+
+def touch(path):
+    # Advance past the preceding build even on coarse filesystems. Never
+    # postdate a source file, which could invalidate later warm measurements.
+    before = path.read_bytes()
+    threshold = max(path.stat().st_mtime_ns, time.time_ns())
+    deadline = time.monotonic() + 3
+    while True:
+        os.utime(path)
+        if path.stat().st_mtime_ns > threshold:
+            break
+        require(time.monotonic() < deadline, "shlex source timestamp did not advance")
+        time.sleep(0.01)
+    require(path.read_bytes() == before, "shlex source changed during touch")
+
+
+def sample(mode, tools, source, target, phase):
+    cargo, env = tools
+    label = f"{mode} {phase}"
+    lib = BENCH["source_path"](source, TEST)
+    if phase == "touched":
+        touch(lib)
+    command = [cargo, *TEST, "--frozen", "--target", TARGET, "--message-format=json",
+               "--", "--format=pretty", "--color=never"]
+    result, ms = invoke(source, command, dict(env, CARGO_TARGET_DIR=str(target),
+                                            CARGO_BUILD_BUILD_DIR=str(target)), label)
+    artifacts = []
+    tests = []
+    summaries = []
+    for line in result.stdout.splitlines():
+        if line.startswith(b'{"reason":'):
+            event = json.loads(line)
+            if event["reason"] == "compiler-artifact":
+                artifacts.append(event)
+        elif match := re.fullmatch(rb"test (.+) \.\.\. (ok|ignored.*)", line):
+            tests.append(match.groups())
+        elif match := re.match(rb"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored;", line):
+            summaries.append(tuple(map(int, match.groups())))
+    require(artifacts and all(a["fresh"] == (phase == "warm") for a in artifacts) and
+            any(a["target"]["name"] == "shlex" and a["profile"]["test"] and
+                Path(a["target"]["src_path"]).resolve() == lib and
+                a["executable"] and Path(a["executable"]).is_relative_to(target)
+                for a in artifacts), f"{label} unexpected Cargo artifacts or freshness")
+    passed = sum(outcome == b"ok" for _, outcome in tests)
+    require(passed and summaries == [(passed, len(tests) - passed)],
+            f"{label} missing or inconsistent test results")
+    # Cargo replays cached stderr on fresh runs. Only trust cold traces.
+    if mode == "ohm-rustle" and phase == "cold":
+        traces = [json.loads(line[8:]) for line in result.stderr.splitlines()
+                  if line.startswith(b"rustle: {")]
+        require(traces and all(t["hosted"] and t["backend"] == "cranelift" and
+                               t["cranelift_items"] > 0 and t["llvm"] is False and
+                               t["llvm_items"] == 0 and t["rattle_functions"] == 0 for t in traces),
+                "missing Rustle Cranelift code generation")
+    return sorted(tests), ms
+
+
+def measure(args, work):
+    modes = ["nightly-llvm", "ohm-rustle"]
+    hosts = {modes[0]: host(args.nightly.resolve(strict=True), None, work),
+             modes[1]: host(args.driver.resolve(strict=True), args.plugin.resolve(strict=True), work)}
+    crate = archive(work, *hosts[modes[0]])
+    # Both copies must come from the same verified bytes even if another
+    # process modifies or evicts Cargo's shared cache during the benchmark.
+    snapshot = crate.read_bytes()
+    require(hashlib.sha256(snapshot).hexdigest() == CHECKSUM, "shlex cache changed during lookup")
+    phases = ("cold", "warm", "touched")
+    times = {mode: {phase: [] for phase in phases} for mode in modes}
+    reference = None
+    for mode in modes:
+        with tarfile.open(fileobj=io.BytesIO(snapshot)) as data:
+            data.extractall(work / mode, filter="data")
+    # Reuse each target for exactly one warm run and one touched rebuild.
+    # Reverse both hosts' positions for every phase on the next round.
+    for _ in range(args.samples):
+        with tempfile.TemporaryDirectory(dir=work) as tmp:
+            for phase in phases:
+                for mode in modes:
+                    source = work / mode / crate.stem
+                    tests, ms = sample(mode, hosts[mode], source, Path(tmp) / mode, phase)
+                    if reference is None:
+                        reference = tests
+                    require(tests == reference, "shlex test names or outcomes differ")
+                    times[mode][phase].append(ms)
+        modes.reverse()
+    passed = sum(outcome == b"ok" for _, outcome in reference)
+    for mode, runs in times.items():
+        print(json.dumps(dict(package=crate.stem, mode=mode, command=" ".join(TEST),
+                              mir_adapter=False, rattle_functions=0,
+                              samples=args.samples, passed=passed, failed=0, ignored=len(reference) - passed,
+                              cold_median_ms=round(statistics.median(runs["cold"]), 2),
+                              warm_median_ms=round(statistics.median(runs["warm"]), 2),
+                              touched_median_ms=round(statistics.median(runs["touched"]), 2))))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("driver", type=Path, metavar="DRIVER")
+    parser.add_argument("plugin", type=Path, metavar="PLUGIN")
+    parser.add_argument("nightly", type=Path, metavar="NIGHTLY_SEED")
+    parser.add_argument("-n", "--samples", type=int, default=6, help="cold, warm and touched runs per host")
+    args = parser.parse_args()
+    if args.samples < 1:
+        parser.error("expected a positive sample count")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            measure(args, Path(tmp).resolve())
+    except RuntimeError as error:
+        raise SystemExit(str(error)) from None
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError, tarfile.TarError):
+        raise SystemExit("Could not complete the isolated Ohm benchmark") from None
