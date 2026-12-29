@@ -38,3 +38,18 @@ with tempfile.TemporaryDirectory() as tmp:
     pointer = dump.partition("<opaque_pointer>:")[2].partition("\n\n")[0]
     if "QWORD PTR [" not in scalar or "xor" not in scalar or "call" not in pointer:
         raise SystemExit("optimized black_box failed to retain the scalar load or pointer barrier")
+
+    # No global or function-local CX16. Exercise the explicit GNU runtime
+    # fallback even on hosts that could run a direct instruction instead.
+    for opt in ("0", "3"):
+        subprocess.run(
+            [compiler, f"-Zcodegen-backend={backend}", "--edition=2024",
+             "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
+             "-Ctarget-feature=-cmpxchg16b", "-latomic", "--cfg", "rustle_libatomic",
+             f"-Copt-level={opt}", "-Ccodegen-units=1", f"--emit=obj={obj},link={binary}",
+             tools / "test-atomic128.rs"], cwd=tmp, env=env, check=True)
+        imports = subprocess.check_output(["nm", "-u", obj], text=True)
+        dump = subprocess.check_output(["objdump", "-d", obj], text=True)
+        if "__atomic_compare_exchange_16" not in imports or "cmpxchg16b " in dump:
+            raise SystemExit("baseline -latomic must use libatomic without CX16 instructions")
+        subprocess.run([binary], cwd=tmp, env=env, check=True, timeout=30)

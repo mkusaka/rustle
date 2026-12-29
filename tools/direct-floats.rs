@@ -12,16 +12,15 @@ fn rustle_direct_float<'tcx>(
         tcx.dcx().span_fatal(span, format!("invalid signature for {intrinsic}"))
     };
     let (opcode, suffix) = intrinsic.rsplit_once('.').unwrap();
-    let unary = matches!(
-        opcode,
-        "llvm.fabs" | "llvm.floor" | "llvm.ceil" | "llvm.trunc" | "llvm.round"
-            | "llvm.roundeven" | "llvm.nearbyint" | "llvm.rint"
-    );
-    let (first, second) = match (unary, args) {
-        (true, [a]) => (a, None),
-        (false, [a, b]) => (a, Some(b)),
-        _ => invalid(),
+    let arity = match opcode {
+        "llvm.fma" => 3,
+        "llvm.fabs" | "llvm.sqrt" | "llvm.floor" | "llvm.ceil" | "llvm.trunc" | "llvm.round"
+        | "llvm.roundeven" | "llvm.nearbyint" | "llvm.rint" => 1,
+        _ => 2,
     };
+    if args.len() != arity {
+        invalid();
+    }
     let validate = |ty: Ty<'tcx>| {
         let (lanes, elem) = if ty.is_simd() {
             let (count, elem) = ty.simd_size_and_type(tcx);
@@ -47,21 +46,38 @@ fn rustle_direct_float<'tcx>(
         let _ = validate(fx.monomorphize(operand.node.ty(fx.mir, tcx)));
     }
 
-    let a = codegen_operand(fx, &first.node);
-    let b = second.map(|arg| codegen_operand(fx, &arg.node));
+    let a = codegen_operand(fx, &args[0].node);
+    let b = args.get(1).map(|arg| codegen_operand(fx, &arg.node));
+    let c = args.get(2).map(|arg| codegen_operand(fx, &arg.node));
     for i in 0..lanes.unwrap_or(1) {
-        let (x, y, dst) = if lanes.is_some() {
+        let (x, y, z, dst) = if lanes.is_some() {
             (
                 a.value_lane(fx, i),
                 b.map(|v| v.value_lane(fx, i)),
+                c.map(|v| v.value_lane(fx, i)),
                 ret.place_lane(fx, i),
             )
         } else {
-            (a, b, ret)
+            (a, b, c, ret)
         };
         let x = x.load_scalar(fx);
         let y = y.map(|v| v.load_scalar(fx));
-        let value = rustle_float_lane(fx, opcode, x, y);
+        let value = if let Some(z) = z {
+            let y = y.unwrap();
+            let z = z.load_scalar(fx);
+            match fx.bcx.func.dfg.value_type(x) {
+                // Use the same double-precision fused operation as Rust
+                // SIMD. A single-precision intermediate can round twice.
+                types::F16 => codegen_f16_f128::fma_f16(fx, x, y, z),
+                types::F128 => {
+                    let param = AbiParam::new(types::F128);
+                    fx.lib_call("fmaf128", vec![param; 3], vec![param], &[x, y, z])[0]
+                }
+                _ => fx.bcx.ins().fma(x, y, z),
+            }
+        } else {
+            rustle_float_lane(fx, opcode, x, y)
+        };
         dst.write_cvalue(fx, CValue::by_val(value, dst.layout()));
     }
 }
@@ -98,11 +114,13 @@ fn rustle_float_lane(
     }
 
     let Some(y) = y else {
-        // Every finite half is exact in f32 and rounding to an integer
-        // introduces no second rounding when the result narrows to f16.
+        // As for Rust SIMD, promote half-precision operands exactly
+        // before applying the unary operation and narrowing once.
         return codegen_f16_f128::maybe_with_f16_to_f32(fx, x, |fx, value| {
             let ty = fx.bcx.func.dfg.value_type(value);
             let name = match (opcode, ty) {
+                ("llvm.sqrt", types::F128) => "sqrtf128",
+                ("llvm.sqrt", _) => return fx.bcx.ins().sqrt(value),
                 ("llvm.floor", types::F128) => "floorf128",
                 ("llvm.ceil", types::F128) => "ceilf128",
                 ("llvm.trunc", types::F128) => "truncf128",
@@ -153,4 +171,51 @@ fn rustle_float_lane(
     let one_nan = fx.bcx.ins().bxor(x_num, y_num);
     let number = fx.bcx.ins().select(x_num, x, y);
     fx.bcx.ins().select(one_nan, number, extreme)
+}
+
+// Signedness comes from the operation even for a raw unsigned Rust result.
+fn rustle_saturating_float_cast<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    intrinsic: &str,
+    args: &[Spanned<mir::Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+    span: Span,
+) {
+    let tcx = fx.tcx;
+    let invalid = || -> ! {
+        tcx.dcx().span_fatal(span, format!("invalid signature for {intrinsic}"))
+    };
+    let [arg] = args else { invalid() };
+    let split = |ty: Ty<'tcx>| {
+        if ty.is_simd() {
+            let (count, elem) = ty.simd_size_and_type(tcx);
+            (Some(count), elem)
+        } else {
+            (None, ty)
+        }
+    };
+    let (src_lanes, src) = split(fx.monomorphize(arg.node.ty(fx.mir, tcx)));
+    let (dst_lanes, dst) = split(ret.layout().ty);
+    if src_lanes != dst_lanes || !src.is_floating_point() || !dst.is_integral() {
+        invalid();
+    }
+    let lanes = src_lanes.map_or_else(String::new, |n| format!("v{n}"));
+    let from = fx.layout_of(src).size.bits();
+    let to = fx.layout_of(dst).size.bits();
+    let signed = intrinsic.starts_with("llvm.fptosi.sat.");
+    let op = if signed { "fptosi" } else { "fptoui" };
+    if intrinsic != format!("llvm.{op}.sat.{lanes}i{to}.{lanes}f{from}") {
+        invalid();
+    }
+    let input = codegen_operand(fx, &arg.node);
+    let ty = fx.clif_type(dst).unwrap();
+    if src_lanes.is_some() {
+        simd_for_each_lane(fx, input, ret, &|fx, _, _, value| {
+            clif_int_or_float_cast(fx, value, false, ty, signed)
+        });
+    } else {
+        let value = input.load_scalar(fx);
+        let result = clif_int_or_float_cast(fx, value, false, ty, signed);
+        ret.write_cvalue(fx, CValue::by_val(result, ret.layout()));
+    }
 }

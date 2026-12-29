@@ -1,3 +1,25 @@
 #!/usr/bin/env bash
 # Dash drops non-shell environment keys such as CARGO_BIN_EXE_my-program.
+# Cargo applies its wrapper to compiler jobs but not to bare rustc calls
+# made by a build script. Reuse the same checks for those invocations.
+if [[ ${RUSTLE_WRAPPING-} == 1 && ${RUSTLE_ENGINE-} == cranelift ]]; then
+    # An explicit RUSTC shim may delegate its already-wrapped argv to
+    # bare rustc. Consume the marker only for that selected backend.
+    if [[ ${RUSTLE_FORWARDED_BACKEND-} == "-Zcodegen-backend=${RUSTLE_CLIF_BACKEND:?}" ||
+          ${RUSTLE_FORWARDED_BACKEND-} == "-Zcodegen-backend=${RUSTLE_BACKEND-}" ]]; then
+        for arg in "$@"; do
+            if [[ $arg == "$RUSTLE_FORWARDED_BACKEND" ]]; then
+                unset RUSTLE_FORWARDED_BACKEND
+                exec "${RUSTLE_REAL_RUSTC:?}" "$@"
+            fi
+        done
+    fi
+    # Keep explicit Cargo compilers, including custom shims. A shim's
+    # own secondary probes must reach the compiler rather than the shim.
+    compiler=${RUSTLE_REAL_RUSTC:?}
+    if [[ -z ${RUSTLE_FORWARDED_BACKEND-} ]]; then
+        compiler=${RUSTLE_CARGO_RUSTC:-$compiler}
+    fi
+    exec "${0%/*}/../rustle-cli.py" "$compiler" "$@"
+fi
 exec "${RUSTLE_REAL_RUSTC:?}" "$@"

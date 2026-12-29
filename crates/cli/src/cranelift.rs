@@ -115,7 +115,7 @@ fn manifest(root: &Path, key: &mut DefaultHasher, panic: &str) -> Result<serde_j
     Ok(consumer)
 }
 
-fn version_line(version: &str) -> &str {
+pub(super) fn version_line(version: &str) -> &str {
     version
         .lines()
         .find(|line| line.starts_with("Cranelift version: "))
@@ -627,7 +627,9 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
     }
     // Put the selected backend and sysroot before caller-provided arguments.
     // A trailing option missing its value must not consume these flags.
-    cmd.arg(format!("-Zcodegen-backend={backend}"));
+    let selector = format!("-Zcodegen-backend={backend}");
+    cmd.env("RUSTLE_FORWARDED_BACKEND", &selector);
+    cmd.arg(selector);
     if let Some(root) = env::var_os("RUSTLE_SYSROOT") {
         cmd.arg("--sysroot").arg(root);
     }

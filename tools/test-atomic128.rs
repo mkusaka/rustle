@@ -8,7 +8,7 @@ use core::intrinsics::{
     atomic_store, atomic_umax, atomic_umin, atomic_xadd, atomic_xchg, atomic_xor, atomic_xsub,
 };
 
-#[target_feature(enable = "cmpxchg16b")]
+#[cfg_attr(not(rustle_libatomic), target_feature(enable = "cmpxchg16b"))]
 fn operations() {
     let initial = u128::from(u64::MAX);
     let mut value = std::hint::black_box(0u128);
@@ -33,6 +33,10 @@ fn operations() {
             atomic_cxchg::<_, { SeqCst }, { Relaxed }>(&mut value, !top, 42),
             (!top, true)
         );
+        assert_eq!(
+            core::intrinsics::atomic_cxchgweak::<_, { AcqRel }, { Acquire }>(&mut value, top, 1),
+            (42, false)
+        );
         assert_eq!(value, 42);
         let mut signed = -3i128;
         assert_eq!(atomic_max::<_, { SeqCst }>(&mut signed, 2), -3);
@@ -41,7 +45,7 @@ fn operations() {
     }
 }
 
-#[target_feature(enable = "cmpxchg16b")]
+#[cfg_attr(not(rustle_libatomic), target_feature(enable = "cmpxchg16b"))]
 fn increment(counter: &SyncUnsafeCell<u128>) {
     for _ in 0..1024 {
         // SAFETY: All concurrent accesses are aligned atomics of the same width.
@@ -51,8 +55,9 @@ fn increment(counter: &SyncUnsafeCell<u128>) {
     }
 }
 
+#[cfg_attr(rustle_libatomic, allow(unused_unsafe))]
 fn main() {
-    if !is_x86_feature_detected!("cmpxchg16b") {
+    if !cfg!(rustle_libatomic) && !is_x86_feature_detected!("cmpxchg16b") {
         return;
     }
     // SAFETY: The runtime check covers this function and all worker threads.

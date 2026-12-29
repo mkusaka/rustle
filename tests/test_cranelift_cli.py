@@ -24,7 +24,8 @@ class RustdocFlags(unittest.TestCase):
             plugin.touch()
             backend = root / "rustle.so"
             backend.write_bytes(b"RUSTLE_CLIF_V1\0\0")
-            for name, body in (("bin/rustc", 'echo "$PROBE"'), ("bin/rustdoc", 'printf "%s\\n" "$@"'),
+            compiler_body = 'if [[ $1 == --print ]]; then echo "$PROBE"; else printf "%s\\n" "$@"; fi'
+            for name, body in (("bin/rustc", compiler_body), ("bin/rustdoc", 'printf "%s\\n" "$@"'),
                                ("shadow/rustdoc", "exit 87")):
                 tool = root / name
                 tool.parent.mkdir(exist_ok=True)
@@ -41,8 +42,26 @@ class RustdocFlags(unittest.TestCase):
                 # Reusing this PATH must not chain the proxy back into itself.
                 cli["configure_clif"](env, hashlib.sha256(), "rustc", "test", backend)
                 self.assertTrue(env["RUSTC"] == str(root / "bin/rustc"))
-                compiler = subprocess.check_output(["rustc", "-vV"], env=env, timeout=10, text=True)
-                self.assertTrue(compiler.strip() == tmp)
+                proxy = env["RUSTLE_RUSTC_PROXY"]
+                self.assertTrue(Path(proxy).is_absolute())
+                portable = dict(env, RUSTLE_FORWARDED_BACKEND="stale")
+                cli["configure_clif"](portable, hashlib.sha256(), "rustc", "Cranelift version: test", backend)
+                self.assertFalse({"RUSTLE_RUSTC_PROXY", "RUSTLE_CARGO_RUSTC",
+                                  "RUSTLE_FORWARDED_BACKEND"} & portable.keys())
+                env.update(RUSTLE_WRAPPING="1", RUSTLE_ENGINE="cranelift", RUSTC=proxy)
+                shim = root / "forward"
+                shim.write_text('#!/usr/bin/env bash\nexec rustc "$@"\n')
+                shim.chmod(0o755)
+                env["RUSTLE_CARGO_RUSTC"] = str(shim)
+                for argv in (["rustc"], [proxy], [ROOT / "bin/rustle-cli.py", proxy],
+                             [ROOT / "bin/rustle-cli.py", shim]):
+                    flags = subprocess.check_output([*argv, "-vV"], env=env, timeout=10, text=True)
+                    self.assertEqual(flags.splitlines().count("-Zcodegen-backend=" + str(plugin.resolve())), 1)
+                    self.assertEqual(flags.splitlines().count("-Clinker-features=-lld"), 1)
+                denied = subprocess.run(["rustc", "-Zcodegen-backend=llvm"], env=env,
+                                        timeout=10, capture_output=True)
+                self.assertNotEqual(denied.returncode, 0)
+                self.assertIn(b"conflicting backend", denied.stderr)
                 for tool in ("rustdoc", env["RUSTDOC"]):
                     result = subprocess.run([tool, "--test", "demo.rs"], env=env,
                                             text=True, capture_output=True, timeout=10)
@@ -794,7 +813,8 @@ use proc_macro::TokenStream;
 fn main() {
     // Both bare rustdoc and Cargo's configured wrapper must bypass a
     // shadowing compiler, even with no explicit Rustle toolchain.
-    for tool in [std::ffi::OsString::from("rustdoc"), std::env::var_os("RUSTDOC").unwrap()] {
+    for tool in ["rustc".into(), "rustdoc".into(), std::env::var_os("RUSTDOC").unwrap(),
+                 std::env::var_os("RUSTC").unwrap()] {
         let output = std::process::Command::new(tool).arg("-vV").output().unwrap();
         assert!(output.status.success());
         assert!(String::from_utf8(output.stdout).unwrap().contains("Cranelift version:"));
@@ -860,9 +880,11 @@ fn runs_binary() {
 """)
         (self.root / "build.rs").write_text("""
 fn main() {
-    let output = std::process::Command::new("rustdoc").arg("-vV").output().unwrap();
-    assert!(output.status.success());
-    assert!(String::from_utf8(output.stdout).unwrap().contains("Cranelift version:"));
+    for tool in ["rustdoc".into(), std::env::var_os("RUSTC").unwrap()] {
+        let output = std::process::Command::new(tool).arg("-vV").output().unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8(output.stdout).unwrap().contains("Cranelift version:"));
+    }
 }
 """)
         shadow = self.root / "shadow"
@@ -870,6 +892,7 @@ fn main() {
         # Observe the test compilation, not only rustc's initial -vV probe.
         (shadow / "rustc").write_text("""#!/usr/bin/env bash
 if printenv CARGO_BIN_EXE_my-program >/dev/null; then : > "$OBSERVED"; fi
+if [[ ${RUSTLE_WRAPPING-} == 1 ]]; then exec rustc "$@"; fi
 exec "$ORIGINAL_RUSTC" "$@"
 """)
         (shadow / "rustdoc").write_text("#!/bin/sh\nexit 41\n")

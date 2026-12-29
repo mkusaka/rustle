@@ -49,8 +49,11 @@ cargo rustle t --workspace --exclude server
   Look for `rustle-clif: host` and `rustle-clif: rustdoc` on a fresh build.
   The rustdoc wrapper requires Python 3. Cargo can reuse cached artifacts
   without producing compiler traces. Build scripts invoking bare `rustc`
-  see the selected compiler. Bare `rustdoc` goes through the same Cranelift
-  wrapper as Cargo's `RUSTDOC`, including without `RUSTLE_TOOLCHAIN`.
+  or `rustdoc` through PATH also use the Cranelift wrappers, including
+  without `RUSTLE_TOOLCHAIN`. When the host compiler defaults to LLVM,
+  Cargo also receives an absolute `RUSTC` proxy for build scripts that
+  invoke it directly. Cargo's wrapper dispatches to the original compiler
+  or configured shim. The stock compiler driver still links LLVM.
   The caller's Cargo remains on PATH, including when running Ohm.
 * The wrappers select GCC with GNU ld.bfd. For native build dependencies,
   the CLI defaults unset `CC`, `CXX`, `AR`, `RANLIB` and `NM` to `gcc`, `g++`,

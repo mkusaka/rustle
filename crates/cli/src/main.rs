@@ -182,6 +182,11 @@ fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
         {
             return Err("remove conflicting rustc wrapper".into());
         }
+        // Cargo wraps the public proxy. Dispatch compiler jobs directly
+        // so resident requests see the real compiler's installation.
+        if env::var("RUSTLE_RUSTC_PROXY").as_deref() == Ok(compiler) {
+            return cranelift::wrapper(&env::var("RUSTLE_REAL_RUSTC")?, flags);
+        }
         return cranelift::wrapper(compiler, flags);
     }
     let mut cmd = Command::new(compiler);
@@ -915,8 +920,20 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
             .ok_or("invalid Cargo path")?;
         cmd.env("RUSTUP_TOOLCHAIN", name);
     }
-    cmd.env("RUSTC", &compiler)
-        .env("LD_LIBRARY_PATH", &libs)
+    // Build scripts may invoke $RUSTC without honoring RUSTC_WRAPPER.
+    // A portable Cranelift host already has the correct default backend.
+    cmd.env("RUSTC", &compiler);
+    if clif {
+        cmd.env_remove("RUSTLE_CARGO_RUSTC");
+        cmd.env_remove("RUSTLE_FORWARDED_BACKEND");
+        cmd.env_remove("RUSTLE_RUSTC_PROXY");
+        if cranelift::version_line(&version).is_empty() {
+            let proxy = root.join("bin/selected/rustc");
+            cmd.env("RUSTC", &proxy);
+            cmd.env("RUSTLE_RUSTC_PROXY", proxy);
+        }
+    }
+    cmd.env("LD_LIBRARY_PATH", &libs)
         .env_remove("RUSTLE_RESIDENT_ENDPOINT")
         .env("RUSTLE_DRIVER", driver)
         .env("RUSTLE_ENGINE", engine)

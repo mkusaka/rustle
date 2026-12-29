@@ -475,14 +475,20 @@ def configure_clif(env, key, compiler, version, rustle):
     env["RUSTLE_REAL_RUSTC"] = (compiler if env.get("RUSTLE_TOOLCHAIN") and os.path.isabs(compiler)
                                 else str(compiler_root / "bin/rustc"))
     search_path = env.get("PATH", os.defpath)
-    if compiler == "rustc":
-        # Cargo must retain the compiler we probed before prepending our
-        # proxies. Preserve the invocation name of rustup symlinks.
-        executable = shutil.which(compiler, path=search_path)
-        if not executable:
-            raise Error("missing rustc on PATH")
-        env["RUSTC"] = (env["RUSTLE_REAL_RUSTC"] if (tools / "rustc").samefile(executable)
-                        else str(Path(executable).absolute()))
+    # Keep the original compiler or custom shim, including the invocation
+    # name of rustup symlinks. Never select our own proxy as its delegate.
+    executable = shutil.which(compiler, path=search_path)
+    if not executable:
+        raise Error("missing rustc on PATH")
+    proxy = tools / "rustc"
+    actual = (env["RUSTLE_REAL_RUSTC"] if proxy.samefile(executable)
+              else str(Path(executable).absolute()))
+    key.update(file_identity(Path(actual)))
+    env["RUSTC"] = actual
+    for name in ("RUSTLE_RUSTC_PROXY", "RUSTLE_CARGO_RUSTC", "RUSTLE_FORWARDED_BACKEND"):
+        env.pop(name, None)
+    if not clif_version_line(version):
+        env.update(RUSTLE_RUSTC_PROXY=str(proxy), RUSTLE_CARGO_RUSTC=actual)
     env["PATH"] = str(tools) + os.pathsep + search_path
     key.update(file_identity(path.resolve()))
     key.update(file_identity(ROOT / "bin/rustle-rustdoc"))
@@ -528,7 +534,13 @@ def wrapper(args):
     """Cargo passes the compiler as argv[1]. Preserve host and probe invocations."""
     rustc, *flags = args
     if os.environ.get("RUSTLE_ENGINE") == "cranelift":
+        if rustc == os.environ.get("RUSTLE_RUSTC_PROXY"):
+            rustc = os.environ["RUSTLE_CARGO_RUSTC"]
         clif_flags(flags, os.environ)
+        # A custom compiler can itself invoke bare rustc via bin/selected.
+        # Mark only the actual compiler command, never the Cargo process.
+        if rustc != os.environ.get("RUSTLE_REAL_RUSTC"):
+            os.environ["RUSTLE_FORWARDED_BACKEND"] = flags[0]
         os.execvp(rustc, [rustc, *flags])
     target = option(flags, "--target")
     probe = any(f in ("-vV", "-V", "--version", "--print") or f.startswith("--print=")
@@ -884,6 +896,9 @@ def plan(command, args, env):
     # Dash removes non-shell identifiers such as CARGO_BIN_EXE_my-program.
     # Preserve Cargo's complete environment on the way to hosted libtest.
     wrapper_path = Path(__file__).resolve() if hosted else ROOT / "bin/rustle-wrapper"
+    if requested == "cranelift" and "RUSTLE_RUSTC_PROXY" in env:
+        # Build scripts may invoke $RUSTC without Cargo's outer wrapper.
+        env["RUSTC"] = env["RUSTLE_RUSTC_PROXY"]
     env.update(CARGO_TARGET_DIR=out, CARGO_BUILD_BUILD_DIR=out,
                RUSTC_WRAPPER=str(wrapper_path), RUSTLE_WRAPPING="1")
     if nextest:

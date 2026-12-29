@@ -92,6 +92,19 @@ The same widths support `llvm.floor`, `llvm.ceil`, `llvm.trunc`,
 the default rounding mode. Tests include positive and negative subnormals,
 halfway values, signed zeros, infinities and NaNs.
 
+Direct `llvm.sqrt` and `llvm.fma` also support all four scalar and vector
+widths. The fused operation uses a single rounding at the destination
+precision. Tests cover cancellation, a result just below a rounding
+midpoint and a finite result whose standalone product would overflow.
+
+Direct `llvm.fptosi.sat` and `llvm.fptoui.sat` convert scalar floats or
+fixed vectors to integers from 8 through 128 bits. The result type comes
+first in the suffix, as in `llvm.fptosi.sat.v4i32.v4f32`. Both vectors
+must have the same lane count. The opcode selects the signed or unsigned
+range. These casts truncate toward zero, clamp overflows and map NaN to
+zero. Rustle also clamps ordinary Rust casts to 128-bit integers before
+calling GNU conversion helpers that can wrap out-of-range inputs.
+
 Successful assembly of a hardware instruction does not enable that CPU
 feature. Use the same feature checks and safety preconditions as with
 stdarch. In particular, compile-only coverage of AMX, MOVRS and supervisor

@@ -26,7 +26,7 @@ text = text.replace(load, """        sym::atomic_load | sym::atomic_store
         | sym::atomic_min | sym::atomic_max | sym::atomic_umin | sym::atomic_umax
             if matches!(generic_args.type_at(0).kind(), ty::Uint(UintTy::U128) | ty::Int(IntTy::I128))
                 && rustle_x64(fx) && !rustle_has_cx16(fx)
-                && fx.tcx.asm_target_features(fx.instance.def_id()).contains(&Symbol::intern("cmpxchg16b")) =>
+                && (rustle_local_cx16(fx) || rustle_libatomic(fx)) =>
         {
             rustle_local_atomic128(fx, intrinsic, args, ret);
         }
@@ -44,7 +44,7 @@ text = text.replace(rmw, """        sym::atomic_xchg | sym::atomic_xadd | sym::a
         {
             fx.tcx.dcx().span_fatal(
                 source_info.span,
-                "128-bit atomic read-modify-write requires -Ctarget-feature=+cmpxchg16b on this backend",
+                "128-bit atomic read-modify-write requires -Ctarget-feature=+cmpxchg16b on this backend or -latomic on x86-64 GNU/Linux",
             );
         }
 """ + rmw)

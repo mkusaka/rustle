@@ -1283,6 +1283,48 @@ def patch(root):
     updates[casts] = source.replace(guard, """    if from_ty != to_ty
         && (matches!(from_ty, types::F16 | types::F128)
             || matches!(to_ty, types::F16 | types::F128))""")
+    # libgcc float-to-i128 helpers need not saturate out-of-range inputs.
+    call = """            fx.lib_call(
+                &name,
+                vec![AbiParam::new(from_ty)],
+                vec![AbiParam::new(types::I128)],
+                &[from],
+            )[0]"""
+    if updates[casts].count(call) != 1:
+        raise SystemExit("Unexpected i128 float conversion helper")
+    updates[casts] = updates[casts].replace(call, """            use cranelift_codegen::ir::immediates::{Ieee32, Ieee64};
+            // Use exact power-of-two bounds. Every finite positive f32
+            // fits in u128, so the upper threshold there is infinity.
+            let (zero, upper) = match from_ty {
+                types::F32 => {
+                    let bound = if to_signed {
+                        Ieee32::pow2(127)
+                    } else {
+                        Ieee32::with_float(f32::INFINITY)
+                    };
+                    (fx.bcx.ins().f32const(Ieee32::with_bits(0)), fx.bcx.ins().f32const(bound))
+                }
+                types::F64 => {
+                    let bound = Ieee64::pow2(if to_signed { 127 } else { 128 });
+                    (fx.bcx.ins().f64const(Ieee64::with_bits(0)), fx.bcx.ins().f64const(bound))
+                }
+                _ => unreachable!(),
+            };
+            let lower = if to_signed { fx.bcx.ins().fneg(upper) } else { zero };
+            let above_min = fx.bcx.ins().fcmp(FloatCC::GreaterThan, from, lower);
+            let below_max = fx.bcx.ins().fcmp(FloatCC::LessThan, from, upper);
+            let in_range = fx.bcx.ins().band(above_min, below_max);
+            let safe = fx.bcx.ins().select(in_range, from, zero);
+            let converted = fx.lib_call(
+                &name,
+                vec![AbiParam::new(from_ty)],
+                vec![AbiParam::new(types::I128)],
+                &[safe],
+            )[0];
+            let (min, max) = type_min_max_value(&mut fx.bcx, types::I128, to_signed);
+            let bottom = fx.bcx.ins().select(above_min, converted, min);
+            // The common NaN check below selects zero for unordered input.
+            fx.bcx.ins().select(below_max, bottom, max)""")
     dispatch = root / "src/intrinsics/mod.rs"
     source = dispatch.read_text()
     anchor = "    scalar_to_clif_type(tcx, element).by(count.as_u32()).unwrap()"
@@ -1332,30 +1374,37 @@ def patch(root):
     path = root / "src/intrinsics/llvm.rs"
     source = updates[path]
     start = '        _ if intrinsic.starts_with("llvm.ctlz.v") => {'
-    end = '        _ if intrinsic.starts_with("llvm.fma.v") => {'
+    if (source.count("llvm.fptosi.") != 1 or "llvm.fptoui." in source
+            or '"llvm.fptosi.sat.v4i32.v4f32" => {' not in source):
+        raise SystemExit("Unexpected saturating float conversion dispatch")
     new_ops = ("cttz", "abs", "bitreverse", "bswap", "smin", "smax", "umin", "umax",
                "sadd.sat", "ssub.sat", "uadd.sat", "usub.sat", "fshl", "fshr")
-    if (source.count(start) != 1 or source.count(end) != 1
+    if (source.count(start) != 1
             or source.count("llvm.ctpop.v") != 1 or any(f"llvm.{op}." in source for op in new_ops)):
         raise SystemExit("Unexpected integer dispatch, check compiler revision")
-    # The pinned roundeven vector arm calls CLIF nearest even for f16
-    # and f128, where the x86 selector has no native lowering.
+    # Neither pinned vector arm supports f16 or f128 on x86. Replace
+    # them alongside the scalar forms and general saturating casts.
+    if source.count("llvm.fma.") != 1 or 'intrinsic.starts_with("llvm.fma.v")' not in source:
+        raise SystemExit("Unexpected fused multiply-add dispatch, check compiler revision")
     rounding = '        _ if intrinsic.starts_with("llvm.roundeven.v") => {'
     fallback = '        _ => {\n            fx.tcx'
     if source.count(rounding) != 1 or source.count(fallback) != 1:
         raise SystemExit("Unexpected roundeven dispatch, check compiler revision")
-    source = source[:source.index(rounding)] + source[source.index(fallback):]
     float_ops = ("fabs", "copysign", "minnum", "maxnum", "minimum", "maximum",
                  "minimumnum", "maximumnum", "floor", "ceil", "trunc", "round", "roundeven",
-                 "rint", "nearbyint")
-    if any(f"llvm.{op}." in source for op in float_ops):
+                 "rint", "nearbyint", "sqrt")
+    if any(f"llvm.{op}." in source for op in float_ops if op != "roundeven"):
         raise SystemExit("Unexpected floating point dispatch, check compiler revision")
     updates[path] = source[:source.index(start)] + r'''
+        _ if intrinsic.starts_with("llvm.fptosi.sat.") || intrinsic.starts_with("llvm.fptoui.sat.") => {
+            rustle_saturating_float_cast(fx, intrinsic, args, ret, span);
+        }
+
         _ if matches!(intrinsic.rsplit_once('.'), Some((
             "llvm.fabs" | "llvm.copysign" | "llvm.minnum" | "llvm.maxnum"
             | "llvm.minimum" | "llvm.maximum" | "llvm.minimumnum" | "llvm.maximumnum"
             | "llvm.floor" | "llvm.ceil" | "llvm.trunc" | "llvm.round" | "llvm.roundeven"
-            | "llvm.rint" | "llvm.nearbyint", _
+            | "llvm.rint" | "llvm.nearbyint" | "llvm.sqrt" | "llvm.fma", _
         ))) => {
             rustle_direct_float(fx, intrinsic, args, ret, span);
         }
@@ -1368,7 +1417,7 @@ def patch(root):
             rustle_direct_integer(fx, intrinsic, args, ret, span);
         }
 
-''' + source[source.index(end):]
+''' + source[source.index(fallback):]
     for helper in ("direct-integers.rs", "direct-floats.rs"):
         updates[path] += "\n" + Path(__file__).with_name(helper).read_text()
     for path, text in updates.items():
@@ -1420,6 +1469,14 @@ fn main() {{ unsafe {{ std::hint::black_box(count({arguments})); }} }}
             reject(name, source, f"error: invalid signature for {name}")
 
         for name, signature, arguments in (
+            ("llvm.fptosi.sat.i32.f64", "(x: f32) -> i32", "1."),
+            ("llvm.fptoui.sat.i16.f32", "(x: f32) -> u32", "1."),
+            ("llvm.fptosi.sat.i32.f32", "(x: i32) -> i32", "1"),
+            ("llvm.fptoui.sat.i32.f32", "(x: f32) -> f32", "1."),
+            ("llvm.fptosi.sat.v4i32.v4f32", "(x: f32) -> i32", "1."),
+            ("llvm.fma.f64", "(x: f64, y: f64) -> f64", "1., 2."),
+            ("llvm.fma.f32", "(x: f32, y: f32, z: f64) -> f32", "1., 2., 3."),
+            ("llvm.sqrt.f32", "(x: f32) -> f64", "1."),
             ("llvm.roundeven.v4f32", "(x: f32) -> f32", "1."),
             ("llvm.floor.f64", "(x: f64, y: f64) -> f64", "1., 2."),
             ("llvm.fabs.f32", "(x: f32, y: f32) -> f32", "1., 2."),
@@ -1564,10 +1621,10 @@ fn main() {{
 '''
         reject(name, source, "error: XABORT requires a constant control")
 
-        for test in ("x86-direct", "direct-floats", "simd", "vnni", "x86-bits", "neconvert",
+        for test in ("x86-direct", "direct-floats", "direct-casts", "simd", "vnni", "x86-bits", "neconvert",
                      "x86-hardware", "simd-generic", "simd-extended"):
             binary = Path(folder) / test
-            for level in ((0, 3) if test in ("x86-direct", "direct-floats") else (0,)):
+            for level in ((0, 3) if test in ("x86-direct", "direct-floats", "direct-casts") else (0,)):
                 subprocess.run(
                     [*cmd, "--edition=2024", f"-Copt-level={level}", "-Clinker=gcc",
                      "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",

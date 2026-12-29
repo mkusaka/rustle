@@ -14,6 +14,20 @@ fn rustle_has_cx16(fx: &FunctionCx<'_, '_, '_>) -> bool {
             .contains(&Symbol::intern("cmpxchg16b"))
 }
 
+fn rustle_local_cx16(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    fx.tcx.asm_target_features(fx.instance.def_id()).contains(&Symbol::intern("cmpxchg16b"))
+}
+
+// Only depend on GNU libatomic when the caller explicitly links it.
+// The runtime selects the appropriate implementation for the host CPU.
+fn rustle_libatomic(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    let sess = fx.tcx.sess;
+    sess.target.env == rustc_target::spec::Env::Gnu
+        && sess.opts.libs.iter().any(|lib| {
+            lib.verbatim != Some(true) && lib.new_name.as_ref().unwrap_or(&lib.name) == "atomic"
+        })
+}
+
 // stdarch's unsafe cmpxchg16b requires CPU support at the call site. Its
 // helper can be monomorphized outside the target_feature function. Keep
 // the instruction local to the operation on a baseline build. Enabling
@@ -24,6 +38,25 @@ fn rustle_cmpxchg16b(
     expected: Value,
     replacement: Value,
 ) -> Value {
+    if !rustle_local_cx16(fx) && rustle_libatomic(fx) {
+        // The size-specific GNU runtime ABI has no weak flag. On failure
+        // expected is overwritten with the observed value, and on success
+        // it already contains that value. This also implements weak CAS.
+        let slot = fx.create_stack_slot(16, 16);
+        slot.store(fx, expected, MemFlagsData::trusted());
+        let addr = slot.get_addr(fx);
+        let seq_cst = fx.bcx.ins().iconst(types::I32, 5);
+        let pointer = AbiParam::new(types::I64);
+        let order = AbiParam::new(types::I32);
+        let _ = fx.lib_call(
+            "__atomic_compare_exchange_16",
+            vec![pointer, pointer, AbiParam::new(types::I128), order, order],
+            vec![AbiParam::new(types::I8).uext()],
+            &[ptr, addr, replacement, seq_cst, seq_cst],
+        );
+        return slot.load(fx, types::I128, MemFlagsData::trusted());
+    }
+
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hash = DefaultHasher::new();
     (&fx.symbol_name, fx.cgu_name.as_str(), fx.inline_asm_index).hash(&mut hash);
@@ -85,7 +118,7 @@ ret
 }
 
 // The CLIF ISA is fixed for the whole crate. Use the existing SysV helper
-// inside functions that opt into CX16 locally, keeping other code baseline.
+// inside functions that opt into CX16 locally, or GNU libatomic at baseline.
 // Each locked CMPXCHG16B is a full barrier and the external call clobbers
 // memory. Sequential consistency is sufficient for all requested orderings.
 // Like the intrinsic itself this requires 16-byte aligned, writable storage.

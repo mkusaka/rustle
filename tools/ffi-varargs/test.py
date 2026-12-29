@@ -26,6 +26,14 @@ with tempfile.TemporaryDirectory() as tmp:
             "-Cpanic=unwind", f"-Copt-level={level}", source / "main.rs", "-o", binary)
         run(binary, timeout=30)
 
+        # Rust compiler-builtins can mask different libgcc conversions.
+        run(rustc, f"-Zcodegen-backend={backend}", "--edition=2024", "--crate-type=lib",
+            "--emit=obj", "-Cpanic=abort", f"-Copt-level={level}",
+            source / "float-casts.rs", "-o", "casts.o")
+        run("gcc", "-fuse-ld=bfd", "-O2", "-Wall", "-Wextra", "-Werror",
+            source / "float-casts.c", "casts.o", "-lm", "-o", "casts")
+        run(Path(tmp) / "casts", timeout=30)
+
     # Type-check and link both widths even on CI workers without AVX-512.
     flags = [line.split() for line in Path("/proc/cpuinfo").read_text().splitlines()
              if line.startswith("flags")]

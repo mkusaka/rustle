@@ -61,8 +61,20 @@ macro_rules! rounding {
     }};
 }
 
+macro_rules! fused_and_root {
+    ($ty:ty, $suffix:literal, $x:expr, $y:expr, $z:expr, $radicand:expr) => {{
+        unsafe extern "llvm-intrinsic" {
+            #[link_name = concat!("llvm.fma.", $suffix)]
+            fn fused(x: $ty, y: $ty, z: $ty) -> $ty;
+            #[link_name = concat!("llvm.sqrt.", $suffix)]
+            fn root(x: $ty) -> $ty;
+        }
+        unsafe { (fused($x, $y, $z), root($radicand)) }
+    }};
+}
+
 macro_rules! check_width {
-    ($ty:ty, $scalar:literal, $n:literal, $vector:literal) => {{
+    ($ty:ty, $scalar:literal, $n:literal, $vector:literal, $tiny_root:literal) => {{
         type F = $ty;
         #[repr(simd)]
         #[derive(Clone, Copy)]
@@ -156,6 +168,57 @@ macro_rules! check_width {
         }
 
         let tiny = F::from_bits(1);
+        // The first three products distinguish fused evaluation from a
+        // rounded product, double rounding, and intermediate overflow.
+        let eps = F::EPSILON;
+        let cases: [[F; 4]; 9] = black_box([
+            [1.0 + eps, 1.0 - eps, -1.0, -(eps * eps)],
+            [1.5, 1.0 + eps, -tiny, 1.5 + eps],
+            [F::MAX, 2.0, F::MIN, F::MAX],
+            [-0.0, 2.0, -0.0, -0.0],
+            [-0.0, 2.0, 0.0, 0.0],
+            [tiny, 1.0, tiny, tiny + tiny],
+            [F::INFINITY, 0.0, 1.0, F::NAN],
+            [F::NEG_INFINITY, 1.0, F::INFINITY, F::NAN],
+            [1.0, 2.0, F::NAN, F::NAN],
+        ]);
+        let roots: [[F; 2]; 9] = black_box([
+            [-0.0, -0.0],
+            [0.0, 0.0],
+            [0.25, 0.5],
+            [9.0, 3.0],
+            [tiny, F::from_bits($tiny_root)],
+            [F::INFINITY, F::INFINITY],
+            [F::NEG_INFINITY, F::NAN],
+            [-1.0, F::NAN],
+            [F::NAN, F::NAN],
+        ]);
+        fn check_result(got: F, expected: F) {
+            if expected.is_nan() {
+                assert!(got.is_nan());
+            } else {
+                assert_eq!(got.to_bits(), expected.to_bits());
+            }
+        }
+        for i in 0..cases.len() {
+            let [x, y, z, expected] = cases[i];
+            let (result, root) = fused_and_root!(F, $scalar, x, y, z, roots[i][0]);
+            check_result(result, expected);
+            check_result(root, roots[i][1]);
+
+            let index = |k: usize| (i + k) % cases.len();
+            let inputs = |j: usize| V(std::array::from_fn(|k| cases[index(k)][j]));
+            let radicands = V(std::array::from_fn(|k| roots[index(k)][0]));
+            let (products, square_roots) =
+                fused_and_root!(V, $vector, inputs(0), inputs(1), inputs(2), radicands);
+            let products = unsafe { transmute::<V, [F; $n]>(products) };
+            let square_roots = unsafe { transmute::<V, [F; $n]>(square_roots) };
+            for k in 0..$n {
+                check_result(products[k], cases[index(k)][3]);
+                check_result(square_roots[k], roots[index(k)][1]);
+            }
+        }
+
         let rows: [[F; 6]; 18] = black_box([
             // Input, floor, ceil, trunc, halfway away, halfway even.
             [0.0; 6],
@@ -212,8 +275,10 @@ macro_rules! check_width {
 }
 
 fn main() {
-    check_width!(f16, "f16", 8, "v8f16");
-    check_width!(f32, "f32", 4, "v4f32");
-    check_width!(f64, "f64", 2, "v2f64");
-    check_width!(f128, "f128", 2, "v2f128");
+    // Last argument is the nearest square root of the least positive
+    // subnormal. Its exponent is even except for binary32 (-149).
+    check_width!(f16, "f16", 8, "v8f16", 0x0c00);
+    check_width!(f32, "f32", 4, "v4f32", 0x1a35_04f3);
+    check_width!(f64, "f64", 2, "v2f64", 0x1e60_0000_0000_0000);
+    check_width!(f128, "f128", 2, "v2f128", 0x1fc8_0000_0000_0000_0000_0000_0000_0000);
 }
