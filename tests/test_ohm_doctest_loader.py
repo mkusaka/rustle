@@ -60,6 +60,36 @@ class DoctestLoader(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "doctest compiler"):
             self.check()
 
+    def test_cli_stage_must_observe_its_own_compiler_and_runtime(self):
+        stages = {"consumer": {"rustc": ("librustc_driver", "librustc_codegen_cranelift",
+                                         "librustc_codegen_rustle")},
+                  "imports": {"python3": ()}}
+        probe = self.compiler.read_text() + "11: calling init: librustc_codegen_rustle.so\n"
+        (self.logs / "loader.probe.11").write_text(probe)
+        build = self.logs / "loader.consumer.21"
+        build.write_text(self.compiler.read_text())
+        (self.logs / "loader.consumer.22").write_text("22: calling init: librustc_codegen_rustle.so\n")
+        with self.assertRaisesRegex(RuntimeError, "missing consumer"):
+            audit(self.logs, strict=True, stages=stages)
+        build.write_text(probe)
+        with self.assertRaisesRegex(RuntimeError, "missing imports"):
+            audit(self.logs, strict=True, stages=stages)
+        child = self.logs / "loader.imports.23"
+        child.write_text("23: initialize program: python3\n")
+        self.assertFalse(audit(self.logs, strict=True, stages=stages))
+        with child.open("a") as stream:
+            stream.write("23: calling init: /lib/LLVMgold.so\n")
+        with self.assertRaisesRegex(RuntimeError, "used LLVM"):
+            audit(self.logs, strict=True, stages=stages)
+
+    def test_staged_programs_reject_rustup_proxies(self):
+        proxy = self.logs / "cargo"
+        proxy.symlink_to("rustup")
+        for name in (proxy, "rustup"):
+            (self.docs / "loader.13").write_text(f"13: initialize program: {name}\n")
+            with self.assertRaisesRegex(RuntimeError, "unexpected rustup"):
+                self.check()
+
     def test_doctest_still_rejects_llvm(self):
         (self.docs / "loader.14").write_text("14: calling init: /lib/libLLVM.so\n")
         with self.assertRaisesRegex(RuntimeError, "used LLVM"):

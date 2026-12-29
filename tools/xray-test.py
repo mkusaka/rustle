@@ -1,4 +1,5 @@
 """Check native trace opt-in, argument preservation, tail calls and per-thread order."""
+import json
 import os
 from pathlib import Path
 import runpy
@@ -119,11 +120,13 @@ with tempfile.TemporaryDirectory() as tmp:
 
 
 # Entry-only XRay is separate from native callback tracing. Check the ELF
-# ABI on disk and run with inactive sleds, without linking a trace runtime.
+# ABI on disk, then run with and without the opt-in entry runtime.
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     env = dict(os.environ, RUSTC_BOOTSTRAP="1", LC_ALL="C")
+
+    env.pop("RUSTLE_XRAY_FILE", None)
 
     def output(*args):
         return subprocess.check_output(args, cwd=root, env=env, text=True, timeout=120)
@@ -145,7 +148,9 @@ pub extern "C" fn discarded(x: u64) -> u64 { x ^ 3 }
 pub unsafe extern "C" fn wide(x: __m256i) -> __m256i { x }
 """)
     (root / "sled.c").write_text("""
+#include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 typedef uint64_t Vec __attribute__((vector_size(32)));
 extern uint64_t active(uint64_t), inactive(uint64_t);
 extern Vec wide(Vec);
@@ -153,22 +158,70 @@ __attribute__((target("avx2"))) static int check_wide(void) {
     Vec v = wide((Vec){1, 2, 3, 4});
     return v[0] != 1 || v[1] != 2 || v[2] != 3 || v[3] != 4;
 }
+static void *worker(void *error_marker) {
+    for (uint64_t i = 0; i < 128; ++i)
+        if (active(i) != (i ^ 1) || inactive(i) != (i ^ 2)) return error_marker;
+    return NULL;
+}
 int main(void) {
+    pthread_t workers[2];
     if (active(43) != 42 || inactive(40) != 42) return 1;
-    return __builtin_cpu_supports("avx2") && check_wide();
+    if (__builtin_cpu_supports("avx2")) {
+        if (check_wide()) return 2;
+        puts("avx2");
+    }
+    for (int i = 0; i < 2; ++i)
+        if (pthread_create(&workers[i], NULL, worker, &workers[i])) return 3;
+    for (int i = 0; i < 2; ++i) {
+        void *error;
+        if (pthread_join(workers[i], &error) || error) return 4;
+    }
+    return 0;
 }
 """)
+    output("gcc", "-O2", "-fPIE", "-Wall", "-Wextra", "-Werror", "-c",
+           tools / "xray-entry.c", "-o", "runtime.o")
+    link = ["gcc", "-pthread", "-fuse-ld=bfd", "-pie", "-fPIE",
+            "-Wl,--gc-sections,-z,text,-z,start-stop-gc"]
+    live = dict(env, RUSTLE_XRAY_FILE="entries.bin")
+
+    def unavailable():
+        failure = subprocess.run(["./probe"], cwd=root, env=live, capture_output=True, timeout=30)
+        if failure.returncode != 125 or b"Rustle XRay entry tracing unavailable" not in failure.stderr:
+            raise SystemExit("XRay runtime did not report unavailable tracing")
+
+    (root / "empty.c").write_text("int main(void) { return 0; }")
+    output(*link, "empty.c", "runtime.o", "-o", "probe")
+    output("./probe")
+    unavailable()
+    (root / "invalid.c").write_text("""
+__attribute__((section("xray_instr_map"))) const char broken[31] = {0};
+int main(void) { return broken[0]; }
+""")
+    output(*link, "-Wl,--no-gc-sections", "invalid.c", "runtime.o", "-o", "probe")
+    output("./probe")
+    unavailable()
+    if (root / "entries.bin").exists():
+        raise SystemExit("XRay created output without a valid entry map")
     cmd = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Ccodegen-units=1",
-           "-Cpanic=abort", "--crate-type=lib", "-Zfunction-sections=yes",
-           "-Zinstrument-xray=always,skip-exit", "sled.rs"]
+           "-Cpanic=abort", "--crate-type=lib", "-Zfunction-sections=yes", "sled.rs"]
+    forced = "-Zinstrument-xray=always,skip-exit"
     for conflict in ("-Zinstrument-mcount=fentry", "-Zpatchable-function-entry=5",
                      "-Zcf-protection=branch"):
-        error = subprocess.run([*cmd, "--emit=obj", conflict], cwd=root, env=env,
+        error = subprocess.run([*cmd, forced, "--emit=obj", conflict], cwd=root, env=env,
                                capture_output=True, timeout=60)
         if error.returncode != 1 or b"-Zinstrument-xray is not supported" not in error.stderr:
             raise SystemExit("XRay entry instrumentation did not reject conflicting options")
-    for level in (0, 3):
-        output(*cmd, "--emit=obj,asm", f"-Copt-level={level}")
+    # A threshold larger than either tiny, loop-free function must not
+    # suppress a forced sled. Exercise each modifier and reversed order.
+    for level, flag in (
+        (0, forced),
+        (3, forced),
+        (3, forced + ",ignore-loops"),
+        (3, forced + ",instruction-threshold=1000000"),
+        (3, "-Zinstrument-xray=instruction-threshold=1000000,ignore-loops,skip-exit,always"),
+    ):
+        output(*cmd, flag, "--emit=obj,asm", f"-Copt-level={level}")
         output("as", "--64", "--fatal-warnings", "sled.s", "-o", "reassembled.o")
         for obj in ("sled.o", "reassembled.o"):
             # Before final GC, require one separate link-ordered v2 map per
@@ -184,9 +237,8 @@ int main(void) {
                     or any(int(row[-6], 16) != 32 or "L" not in row[-4] for row in maps)
                     or len(relocations) != 3 or any(r.count("R_X86_64_PC64") != 2 for r in relocations)):
                 raise SystemExit(f"Incorrect XRay sections or relocations in {obj} at opt-level={level}")
-            output("gcc", "-fuse-ld=bfd", "-pie", "-fPIE", "-Wl,--gc-sections,-z,text",
-                   "sled.c", obj, "-o", "probe")
-            output("./probe")
+            output(*link, "sled.c", obj, "-o", "probe")
+            expected_stdout = output("./probe")
             symbols = {line.split()[2]: int(line.split()[0], 16)
                        for line in output("gcc-nm", "probe").splitlines() if len(line.split()) == 3}
             sections = {row[1]: int(row[3], 16) for line in output("objdump", "-h", "probe").splitlines()
@@ -213,3 +265,56 @@ int main(void) {
                     f"{dict(zip(names, counts))}, other={len(targets) - sum(counts)}, "
                     f"discarded_live={'discarded' in symbols}"
                 )
+
+            output(*link, "sled.c", obj, "runtime.o", "-o", "probe")
+            if output("./probe") != expected_stdout or (root / "entries.bin").exists():
+                raise SystemExit("XRay runtime did not default to inactive")
+            addresses = {line.split()[2]: int(line.split()[0], 16)
+                         for line in output("gcc-nm", "probe").splitlines() if len(line.split()) == 3}
+            if "discarded" in addresses:
+                raise SystemExit("Linking the XRay runtime retained a discarded entry")
+            actual = subprocess.check_output(["./probe"], cwd=root, env=live, text=True, timeout=30)
+            if actual != expected_stdout:
+                raise SystemExit("Active XRay changed the program output")
+            trace = root / "entries.bin"
+            raw = trace.read_bytes()
+            threads = {}
+            for tid, pc in struct.iter_unpack("<QQ", raw):
+                threads.setdefault(tid, []).append(pc)
+            main = [addresses["active"]]
+            if actual == "avx2\n":
+                main.append(addresses["wide"])
+            worker = [addresses["active"]] * 128
+            if not all(threads) or sorted(threads.values()) != sorted([main, worker, worker]):
+                raise SystemExit(f"Incorrect live XRay trace in {obj} at opt-level={level}")
+            unavailable()  # Never overwrite a previous run.
+            if trace.read_bytes() != raw:
+                raise SystemExit("XRay clobbered an existing trace")
+            convert = [sys.executable, tools / "xray.py", "--entries", trace,
+                       "-o", "entries.json", "--elf"]
+            output(*convert, "probe")
+            result = root / "entries.json"
+            decoded = json.loads(result.read_text())["traceEvents"]
+            functions = {addresses[name]: name for name in ("active", "wide")}
+            records = struct.iter_unpack("<QQ", raw)
+            for index, (event, (tid, pc)) in enumerate(zip(decoded, records, strict=True)):
+                if (event["tid"] != tid or event["name"] != functions[pc]
+                        or event["ts"] != index or event["ph"] != "i"
+                        or event["args"] != {"sequence": index, "elf_pc": hex(pc)}):
+                    raise SystemExit("Wrong XRay function, thread or sequence number")
+            result.unlink()
+            if level == 0 and obj == "sled.o":
+                output("strip", "-o", "stripped", "probe")
+                for binary, data, message in (
+                    ("stripped", raw, b"unstripped"),
+                    ("probe", raw[:-1], b"Truncated"),
+                    ("probe", struct.pack("<QQ", 0, addresses["active"]), b"thread ID"),
+                    ("probe", struct.pack("<QQ", 1, addresses["inactive"]), b"Unknown XRay entry"),
+                    ("probe", b"", b"No XRay entry events"),
+                ):
+                    trace.write_bytes(data)
+                    error = subprocess.run([*convert, binary], cwd=root, env=env,
+                                           capture_output=True, timeout=30)
+                    if error.returncode != 2 or message not in error.stderr or result.exists():
+                        raise SystemExit("Missing diagnostic or partial JSON for invalid XRay input")
+            trace.unlink()

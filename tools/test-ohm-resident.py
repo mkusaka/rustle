@@ -103,7 +103,7 @@ def check(host, tmp):
                CARGO_HOME=str(tmp / "cargo"), CARGO_TARGET_DIR=str(tmp / "target"),
                CARGO_PROFILE_DEV_DEBUG="0", CARGO_INCREMENTAL="0", RUSTLE_ENGINE="cranelift",
                RUSTLE_RESIDENT="1", RUSTLE_CLIF_ONLY="1", RUSTLE_MODE="oneshot", RUSTLE_TRACE="1",
-               RUSTLE_ROOT=str(ROOT), RUSTLE_SYSROOT=str(host), RUSTLE_BACKEND=str(plugin),
+               RUSTLE_SYSROOT=str(host), RUSTLE_BACKEND=str(plugin),
                RUSTLE_CLIF_BACKEND=str(clif))
     version = subprocess.check_output([host / "bin/rustc", "-vV"], env=env, stderr=subprocess.PIPE, timeout=30)
     if (version != Path(str(clif) + ".rustc-version").read_bytes()

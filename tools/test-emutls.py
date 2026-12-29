@@ -15,8 +15,10 @@ source = """
 #[repr(C, align(128))]
 pub struct Block(u64);
 #[thread_local] #[unsafe(no_mangle)] pub static mut ALIGNED: Block = Block(5);
+#[unsafe(link_section = ".rustle.zero")]
 #[thread_local] #[unsafe(no_mangle)] pub static mut ZERO: u64 = 0;
 static VALUE: u64 = 123;
+#[unsafe(link_section = ".rustle.ref")]
 #[thread_local] static REF: &'static u64 = &VALUE;
 unsafe extern "C" { #[thread_local] static mut OTHER: u64; }
 #[unsafe(no_mangle)]
@@ -85,14 +87,22 @@ with tempfile.TemporaryDirectory() as tmp:
         for symbol in ("__emutls_v.ALIGNED", "__emutls_v.ZERO", "__emutls_v.OTHER", "__emutls_get_address"):
             if symbol not in output:
                 raise SystemExit("Missing emulated TLS control object or resolver")
+        sections = run("readelf", "-WS", obj)
+        for name in ("zero", "ref"):
+            if not re.search(rf"\.rustle\.{name}\s+PROGBITS\s+\S+\s+\S+\s+0*8\s", sections):
+                raise SystemExit("Missing eight-byte emulated TLS template")
+        if ".rela.rustle.ref" not in sections:
+            raise SystemExit("Missing pointer relocation in emulated TLS template")
         run(*gcc, obj, "-o", "caller")
         run("./caller")
         bad = subprocess.run([*gcc, "-DNATIVE", obj, "-o", "bad"], **options)
         if bad.returncode == 0 or "__emutls_v.OTHER" not in bad.stderr:
             raise SystemExit("A native TLS definition must not satisfy an emulated import")
 
-    for attribute, message in (('#[unsafe(link_section = ".custom")]', "custom sections are"),
-                               ('#[linkage = "weak"]', "explicit linkage is")):
+    invalid = [(f'#[unsafe(link_section = "{name}")]', "native TLS and zero-fill sections are")
+               for name in (".tdata", ".tbss.slot", ".bss", ".gnu.linkonce.td.slot")]
+    invalid.append(('#[linkage = "weak"]', "explicit linkage is"))
+    for attribute, message in invalid:
         bad = subprocess.run([*flags, "--emit=obj=invalid.o", "-"], **options,
                              input=f"""#![no_std]
 #![feature(thread_local, linkage)]
@@ -115,3 +125,48 @@ fn main() {
 }
 """)
     run("./app")
+
+    # Access public statics directly from a second Rust crate. A function
+    # call into the defining rlib alone would never test the import ABI.
+    run(*flags, "--crate-name=slots", "-o", "libslots.rlib", "-", source="""
+#![no_std]
+#![feature(thread_local)]
+#[thread_local] #[unsafe(export_name = "CROSS_SLOT")]
+#[unsafe(link_section = ".rustle.cross")]
+pub static mut SLOT: u64 = 31;
+#[thread_local] pub static mut MANGLED: u64 = 37;
+#[inline(never)]
+pub fn addresses() -> (*mut u64, *mut u64) {
+    (&raw mut SLOT, &raw mut MANGLED)
+}
+""")
+    consumer = """
+#![feature(thread_local)]
+fn check(n: u64) {
+    let pair = (&raw mut slots::SLOT, &raw mut slots::MANGLED);
+    assert_eq!(pair, slots::addresses());
+    unsafe {
+        assert_eq!((*pair.0, *pair.1), (31, 37));
+        *pair.0 = n;
+        *pair.1 = n + 1;
+    }
+}
+fn main() {
+    check(41);
+    std::thread::spawn(|| check(79)).join().unwrap();
+    let pair = slots::addresses();
+    unsafe { assert_eq!((*pair.0, *pair.1), (41, 42)); }
+}
+"""
+    link = ["--extern=slots=libslots.rlib", "-Cpanic=abort", "-Ccodegen-units=1", "-Clinker=gcc",
+            "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd"]
+    run(*cmd, *link, "--emit=obj=consumer.o,link=consumer", "-", source=consumer)
+    names = run("readelf", "-Ws", "consumer.o")
+    for symbol in (r"__emutls_v\.CROSS_SLOT", r"__emutls_v\.\S*MANGLED\S*"):
+        if not re.search(rf"\bUND\s+{symbol}$", names, re.M):
+            raise SystemExit("Missing Rust cross-crate emulated TLS import")
+    run("./consumer")
+    mismatch = subprocess.run([*cmd[:-1], "-Ztls-model=global-dynamic", *link, "-o", "mixed", "-"],
+                              input=consumer, **options)
+    if not mismatch.returncode or "CROSS_SLOT" not in mismatch.stderr:
+        raise SystemExit("A native Rust consumer must not link to an emulated TLS descriptor")

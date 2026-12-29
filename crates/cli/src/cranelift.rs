@@ -172,7 +172,9 @@ pub fn configure(
     cmd.env("RUSTDOC", root.join("bin/selected/rustdoc"))
         .env("RUSTLE_NATIVE_RUSTDOC", env::current_exe()?)
         .env("RUSTLE_REAL_RUSTDOC", compiler_root.join("bin/rustdoc"));
-    if let Some(path) = env::var_os("RUSTLE_SYSROOT") {
+    let sysroot = env::var_os("RUSTLE_SYSROOT")
+        .or_else(|| super::installed(root).then(|| root.as_os_str().to_owned()));
+    if let Some(path) = sysroot {
         let root = PathBuf::from(path)
             .canonicalize()
             .map_err(|_| "invalid RUSTLE_SYSROOT")?;
@@ -284,6 +286,27 @@ enum Driver {
     Rustc,
     Rustdoc,
     Doctest,
+}
+
+fn forced_xray(setting: &str, filters: bool) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    for option in setting.split(',') {
+        let (key, value) = option.split_once('=').unwrap_or((option, ""));
+        if !seen.insert(key) {
+            return false;
+        }
+        match option {
+            "always" | "skip-exit" => {}
+            "ignore-loops" if filters => {}
+            _ if filters && key == "instruction-threshold" => {
+                if !value.bytes().all(|b| b.is_ascii_digit()) || value.parse::<usize>().is_err() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    seen.contains("always") && seen.contains("skip-exit")
 }
 
 fn check_driver_flags<'a>(
@@ -507,7 +530,7 @@ fn check_driver_flags<'a>(
                 !disabled
                     && setting != "never"
                     && (!has("(rustle-xray-entry-v1)")
-                        || !matches!(setting, "always,skip-exit" | "skip-exit,always"))
+                        || !forced_xray(setting, has("(rustle-xray-filter-v1)")))
             }
             "instrument-coverage" => !disabled && setting != "0" && !has("(rustle-cov-v1)"),
             "debuginfo-compression" => {

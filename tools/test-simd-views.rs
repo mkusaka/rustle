@@ -1,4 +1,4 @@
-#![feature(core_intrinsics)]
+#![feature(core_intrinsics, portable_simd, repr_simd)]
 #![allow(internal_features)]
 
 use std::arch::x86_64::*;
@@ -21,7 +21,58 @@ fn view_mask(input: &[u8; 16], byte: u8) -> u32 {
     _mm_movemask_epi8(as_i8x16(equal)) as u32
 }
 
+// Direct calls keep the assembly probes independent of MIR inlining.
+#[repr(simd)]
+#[derive(Clone, Copy)]
+pub struct ByteMask([i8; 64]);
+
+#[unsafe(no_mangle)]
+pub unsafe fn mask_any(value: ByteMask) -> bool {
+    unsafe { std::intrinsics::simd::simd_reduce_any(value) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn mask_all(value: ByteMask) -> bool {
+    unsafe { std::intrinsics::simd::simd_reduce_all(value) }
+}
+
+fn check_masks() {
+    use std::simd::Mask;
+    use std::hint::black_box;
+
+    // Every possible position of one true or one false bit. A single
+    // dropped chunk would still pass uniform and alternating mask tests.
+    for i in 0..64 {
+        for bits in [0, u64::MAX, 1u64 << i, !(1u64 << i)] {
+            let bits = black_box(bits);
+            let bytes = ByteMask(std::array::from_fn(|j| if bits & (1 << j) == 0 { 0 } else { -1 }));
+            // SAFETY: all lanes are zero or all ones.
+            unsafe {
+                assert_eq!(mask_any(bytes), bits != 0);
+                assert_eq!(mask_all(bytes), bits == u64::MAX);
+            }
+
+            macro_rules! check {
+                ($lanes:literal, $width:ty) => {{
+                    let valid = u64::MAX >> (64 - $lanes);
+                    let mask = Mask::<i8, $lanes>::from_bitmask(bits).cast::<$width>();
+                    assert_eq!(mask.to_bitmask(), bits & valid);
+                    assert_eq!(mask.any(), bits & valid != 0);
+                    assert_eq!(mask.all(), bits & valid == valid);
+                }};
+            }
+            check!(64, i8);
+            check!(16, i16);
+            check!(4, i32);
+            check!(8, i64);
+            check!(3, i32); // padded to 16 bytes
+            check!(31, i8); // padded to 32 bytes
+        }
+    }
+}
+
 fn main() {
+    check_masks();
     check_copy();
     check_nonoverlapping();
     // SAFETY: both copies have zero byte size. The aligned, non-null

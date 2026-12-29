@@ -19,8 +19,11 @@ source "$tools/ohm-private.sh"
 [[ $cargo == "$(realpath -e "$seed/bin/cargo")" ]] || fail "Unexpected Ohm build Cargo"
 clif=("$libs"/codegen-backends/librustc_codegen_cranelift*.so)
 [[ ${#clif[@]} == 1 && -f ${clif[0]}.rustc-version ]]
-for exe in cargo cargo-rustle rustle-rustc; do
-    [[ ! -e $root/bin/$exe && ! -L $root/bin/$exe ]]
+runtime=(bin/rustle-{cli.py,driver,rustdoc,wrapper} bin/selected/rust{c,doc}
+         rustle/{__init__,codegen,daemon,direct,engine,mixed,verified}.py
+         tools/{coverage.py,pgo.py,native_flags.py,native-coverage.c,xray.py,xray.c,xray-entry.c})
+for path in bin/{cargo,cargo-rustle,rustle-rustc,selected} rustle tools "${runtime[@]}"; do
+    [[ ! -e $root/$path && ! -L $root/$path ]]
 done
 work=$(mktemp -d "$root/.cli.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
@@ -28,6 +31,7 @@ mkdir "$work/logs" "$work/home" "$work/bin"
 cp "$cargo" "$work/bin/cargo"
 cd "$work"
 python3 "$tools/audit-native.py" --guard-path "$work/guard"
+rustle_guard_binutils "$work/guard"
 # Build scripts invoking bare rustc see the Ohm driver and default backend.
 export LD_LIBRARY_PATH="$root/lib:$libs/lib"
 audit() {
@@ -41,7 +45,7 @@ audit bin/cargo
 audit "$plugin"
 audit "$root/bin/rustc"
 env -i HOME="$work/home" PATH="$root/bin:$work/bin:$work/guard:/usr/bin:/bin" LC_ALL=C \
-    LD_LIBRARY_PATH="$LD_LIBRARY_PATH" LD_DEBUG=libs LD_DEBUG_OUTPUT="$work/logs/loader" \
+    LD_LIBRARY_PATH="$LD_LIBRARY_PATH" LD_DEBUG=libs LD_DEBUG_OUTPUT="$work/logs/loader.consumer" \
     CARGO_HOME="$work/cargo-home" CARGO_TARGET_DIR="$work/build" CARGO_INCREMENTAL=0 \
     CARGO_PROFILE_DEV_DEBUG=0 RUSTC_BOOTSTRAP=1 RUSTC="$root/bin/rustc" \
     RUSTC_WRAPPER="$tools/clif-rustc" RUSTLE_BUILD_CLIF="$plugin" \
@@ -78,6 +82,7 @@ PY
     unset CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER
     export LD_DEBUG=libs LD_DEBUG_OUTPUT="$work/logs/loader"
     rustle_ohm_private rustle-rustc
+    if [[ -z $stage0 ]]; then export LD_DEBUG_OUTPUT="$work/logs/loader.seed"; fi
     rustle_with_gnu_tools "$host" "$work/bin/cargo" build --manifest-path "$work/cli/Cargo.toml" \
         --frozen --features resident --bin rustle-rustc -j "${JOBS:-3}"
 )
@@ -88,15 +93,58 @@ audit bin/rustle-rustc
 grep -Fq "=> $root/lib/librustc_driver" deps || fail "Expected the staged Ohm driver for rustle-rustc"
 # An empty request list exercises startup without invoking the compiler.
 : >requests
-LD_DEBUG=libs LD_DEBUG_OUTPUT="$work/logs/loader" timeout 15 bin/rustle-rustc | grep -Fxq ready
-[[ ! -e guard/called && ! -e guard/llvm-called ]]
-python3 - "$tools/verify-cranelift.py" <<'PY'
+LD_DEBUG=libs LD_DEBUG_OUTPUT="$work/logs/loader.listener" timeout 15 "$work/bin/rustle-rustc" | grep -Fxq ready
+# The native CLI also delegates bare compiler calls by build scripts to
+# bin/selected, and doctor/help to Python. Ship only those runtime files.
+mkdir bin/selected rustle tools
+for path in "${runtime[@]}"; do
+    cp "$tools/../$path" "$path"
+done
+ln "$root/rustle-sysroot.json" .
+ln "$root/bin/rustc" bin/
+ln -s "$root/lib" lib
+# Launch from a separate working directory and a fresh installation path
+# with neither checkout variables nor user site packages on the search path.
+(
+    cd home
+    env -i HOME="$PWD" PATH="$work/bin:$work/guard:/usr/bin:/bin" LC_ALL=C \
+        CARGO_HOME="$work/cargo-home" PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 \
+        LD_LIBRARY_PATH="$LD_LIBRARY_PATH" LD_DEBUG=libs LD_DEBUG_OUTPUT="$work/logs/loader.help" \
+        "$work/bin/cargo" rustle help >help
+    grep -Fq 'cargo [+toolchain] rustle build|run' help
+    env -i HOME="$PWD" PATH="$work/guard:/usr/bin:/bin" LC_ALL=C \
+        LD_DEBUG=libs LD_DEBUG_OUTPUT="$work/logs/loader.imports" \
+        python3 -IB - "$work/bin/rustle-driver" <<'PY'
 from pathlib import Path
 import runpy
 import sys
 
-runpy.run_path(sys.argv[1])["audit_loader"](Path("logs"), strict=True)
+launcher = Path(sys.argv[1])
+runpy.run_path(str(launcher))
+from rustle import codegen, daemon, direct, engine, mixed, verified
+
+for module in (codegen, daemon, direct, engine, mixed, verified):
+    if Path(module.__file__).resolve().parent != launcher.parents[1] / "rustle":
+        raise SystemExit("Expected staged Python modules")
 PY
-for exe in cargo cargo-rustle rustle-rustc; do
-    ln "bin/$exe" "$root/bin/$exe"
+)
+[[ ! -e guard/called && ! -e guard/llvm-called ]]
+python3 - "$tools/verify-cranelift.py" "${stage0:+stock}" <<'PY'
+from pathlib import Path
+import runpy
+import sys
+
+stages = {
+    "consumer": {"cargo": (), "rustc": ("librustc_driver", "librustc_codegen_rustle", "librustc_codegen_cranelift")},
+    "listener": {"rustle-rustc": ("librustc_driver",)},
+    "help": {"cargo": (), "cargo-rustle": (), "python3": ()},
+    "imports": {"python3": ()},
+}
+if not sys.argv[2]:
+    stages["seed"] = {"cargo": (), "rustc": ("librustc_driver", "librustc_codegen_cranelift")}
+runpy.run_path(sys.argv[1])["audit_loader"](Path("logs"), strict=True, stages=stages)
+PY
+mkdir "$root/bin/selected" "$root/rustle" "$root/tools"
+for path in "${runtime[@]}" bin/{cargo,rustle-rustc,cargo-rustle}; do
+    ln "$path" "$root/$path"
 done

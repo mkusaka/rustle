@@ -66,6 +66,39 @@ sym::simd_splat if rustle_x64(fx) && ret.try_to_ptr().is_some() && ret.layout().
     }
 }
 
+// A valid mask lane is zero or all ones, including every byte of a
+// wider lane. Fold full XMM chunks before extracting their sign bits.
+// Use the live lane count, never the ABI size of a padded vector.
+sym::simd_reduce_any | sym::simd_reduce_all
+    if rustle_x64(fx) && generic_args.type_at(0).is_simd() && ret.layout().ty.is_bool() && {
+        let (n, elem) = generic_args.type_at(0).simd_size_and_type(fx.tcx);
+        let live = n * fx.layout_of(elem).size.bytes();
+        elem.is_integral() && matches!(live, 16 | 32 | 64)
+            && fx.layout_of(generic_args.type_at(0)).size.bytes() == live
+    } =>
+{
+    intrinsic_args!(fx, args => (mask); intrinsic);
+    let all = intrinsic == sym::simd_reduce_all;
+    let bytes = mask.layout().size.bytes();
+    let addr = mask.force_stack(fx).0;
+    let mut folded = addr.load(fx, types::I8X16, MemFlagsData::new());
+    for offset in (16..bytes).step_by(16) {
+        let chunk = addr.offset_i64(fx, offset.cast_signed()).load(fx, types::I8X16, MemFlagsData::new());
+        folded = if all {
+            fx.bcx.ins().band(folded, chunk)
+        } else {
+            fx.bcx.ins().bor(folded, chunk)
+        };
+    }
+    let bits = fx.bcx.ins().vhigh_bits(types::I16, folded);
+    let value = if all {
+        fx.bcx.ins().icmp_imm_s(IntCC::Equal, bits, -1)
+    } else {
+        fx.bcx.ins().icmp_imm_u(IntCC::NotEqual, bits, 0)
+    };
+    ret.write_cvalue(fx, CValue::by_val(value, ret.layout()));
+}
+
 // stdarch's byte movemask first compares signed bytes with zero, then
 // extracts the sign bits. Keep whole XMM chunks for both that operation
 // and byte equality. Leave padded layouts and array masks to the generic path.

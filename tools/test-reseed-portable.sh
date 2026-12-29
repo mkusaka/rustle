@@ -4,7 +4,7 @@ set -euo pipefail
 tools=$(realpath -e "$(dirname "$0")")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-cp "$tools"/{reseed-portable,host-seed}.sh "$work/"
+cp "$tools"/{reseed-portable,host-seed,test-ohm-seed}.sh "$work/"
 mkdir "$work/tools"
 cp "$tools"/{verify-cranelift,bench-crate,audit-native}.py "$work/tools/"
 ln -s tools/verify-cranelift.py "$work/verify-cranelift.py"
@@ -152,4 +152,31 @@ grep -Fq 'llvm-library=1' log
 RUSTLE_SEED_SHA256="$digest" run success 0 'seed host.tar.xz' rebuilt
 [[ $(cat calls) == $'host\nportable' && -x rebuilt/host/bin/cargo && -d rebuilt/portable ]]
 grep -Fq 'passed the loader audit' log
+# The isolated Ohm builder must see only the extracted seed. Deliberately
+# stop after entering the stub so this fixture needs no compiler checkout.
+mkdir ohm
+cat >check-ohm-build.sh <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $1 == --driver && -x $RUSTLE_HOST_SEED/bin/rustc && ! -v RUSTLE_SEED_SHA256 ]]
+[[ $RUSTLE_HOST_SEED == "$PWD/seed" && ! -v RUSTLE_STAGE0_CODEGEN ]]
+for tool in nm ar ranlib; do
+    [[ $(command -v "$tool") == "$PWD/guard/$tool" ]]
+    "$tool" --version >/dev/null
+done
+touch "$2/entered"
+echo 'private build diagnostic'
+exit 9
+STUB
+chmod +x check-ohm-build.sh
+if RUSTLE_SEED_SHA256=$(printf '%064d' 0) ./test-ohm-seed.sh ohm 'seed host.tar.xz' driver >log 2>&1; then exit 1; fi
+grep -Fq 'Host seed archive checksum mismatch' log
+[[ ! -e ohm/entered ]]
+if RUSTLE_SEED_SHA256="${bad%% *}" ./test-ohm-seed.sh ohm invalid.tar.xz driver >log 2>&1; then exit 1; fi
+grep -Fq 'llvm-library=1' log
+[[ ! -e ohm/entered ]]
+if RUSTLE_SEED_SHA256="$digest" ./test-ohm-seed.sh ohm 'seed host.tar.xz' driver >log 2>&1; then exit 1; fi
+[[ -e ohm/entered && ! -e driver ]]
+grep -Fq 'Isolated Ohm driver build or verification failed' log
+if grep -Fq 'private build diagnostic' log; then exit 1; fi
 echo 'Portable reseed control flow passed.'

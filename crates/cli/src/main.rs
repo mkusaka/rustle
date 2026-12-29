@@ -19,6 +19,13 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const TARGET: &str = "x86_64-unknown-linux-gnu";
 const NIGHTLY: &str = "nightly-2026-11-13";
+const INSTALLED_BACKEND: &str = "lib/rustle/librustc_codegen_rustle.so";
+
+fn installed(root: &Path) -> bool {
+    // Either marker is enough. A broken installation must still fail the
+    // normal compiler and manifest checks instead of searching a checkout.
+    root.join("rustle-sysroot.json").is_file() || root.join(INSTALLED_BACKEND).is_file()
+}
 
 fn var(k: &str) -> String {
     env::var(k).unwrap_or_default()
@@ -588,7 +595,12 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     let nextest = action == "nextest";
     let testing = matches!(action, "test" | "bench") || nextest || retest;
     let bridge = var("RUSTLE_OHM_MIR") == "1";
-    let requested = var("RUSTLE_ENGINE");
+    let staged = installed(root);
+    let requested = if staged && !bridge && env::var_os("RUSTLE_ENGINE").is_none() {
+        "cranelift".to_owned()
+    } else {
+        var("RUSTLE_ENGINE")
+    };
     // Only bare entry points bypass the hosted backend in automatic mode.
     let automatic = !bridge && matches!(requested.as_str(), "" | "auto");
     let bare = automatic
@@ -596,7 +608,11 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         && matches!(action, "build" | "run" | "watch")
         && bare_project(flags)?;
     let clif = requested == "cranelift" || (automatic && !bare);
-    let only = clif_only(clif)?;
+    let only = clif_only(clif)?
+        || (staged
+            && clif
+            && env::var_os("RUSTLE_CLIF_ONLY").is_none()
+            && env::var_os("RUSTLE_MIR_ADAPTER").is_none());
     let configs = if clif {
         inline_config::overrides(flags)?
     } else if option(flags, "--config")?.is_some() {
@@ -710,6 +726,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     // rustup identifies how the invoking Cargo was selected. An explicit
     // +toolchain, environment override or rust-toolchain file always wins.
     if hosted
+        && !staged
         && external
         && selected.is_empty()
         && var("RUSTUP_TOOLCHAIN_SOURCE") == "default"
@@ -731,11 +748,13 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     let portable = clif
         && selected.is_empty()
         && var("RUSTUP_TOOLCHAIN").is_empty()
-        && !var("RUSTLE_ROOT").is_empty()
-        && !var("RUSTLE_SYSROOT").is_empty();
+        && (staged || (!var("RUSTLE_ROOT").is_empty() && !var("RUSTLE_SYSROOT").is_empty()));
     let from_cargo = (external || portable) && !var("CARGO").is_empty();
+    let local_cargo = staged && portable;
     let cargo = if from_cargo {
         PathBuf::from(var("CARGO")).canonicalize()?
+    } else if local_cargo {
+        root.join("bin/cargo").canonicalize()?
     } else {
         let name = var("RUSTUP_TOOLCHAIN");
         toolchain(if !name.is_empty() {
@@ -767,7 +786,13 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     } else {
         env::var_os("RUSTLE_BACKEND")
             .map(PathBuf::from)
-            .unwrap_or_else(|| root.join("crates/backend/target/debug/librustc_codegen_rustle.so"))
+            .unwrap_or_else(|| {
+                if staged {
+                    root.join(INSTALLED_BACKEND)
+                } else {
+                    root.join("crates/backend/target/debug/librustc_codegen_rustle.so")
+                }
+            })
     }
     .canonicalize()
     .map_err(|_| "build crates/backend first or set RUSTLE_BACKEND")?;
@@ -899,6 +924,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     }
     if only {
         "rustle-clif-only-v1".hash(&mut key);
+        cmd.env("RUSTLE_CLIF_ONLY", "1");
         cmd.env_remove("RUSTLE_MIR_ADAPTER");
         eprintln!("rustle: Cranelift only, Quick disabled");
     }
@@ -993,7 +1019,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
             .map(Path::new);
         watch::profiles::configure(&mut cmd, &out, root);
     }
-    if !from_cargo {
+    if !from_cargo && !local_cargo {
         // Cargo fingerprints rustup's proxy by joining this name to the
         // toolchains directory. Short aliases force repeated compiler probes.
         let name = cargo
@@ -1167,6 +1193,12 @@ fn launch() -> Result<()> {
     let exe = env::current_exe()?;
     let root = if let Some(path) = env::var_os("RUSTLE_ROOT") {
         PathBuf::from(path).canonicalize()?
+    } else if let Some(prefix) = exe.ancestors().nth(2)
+        && installed(prefix)
+        && prefix.join("bin/rustle-cli.py").is_file()
+    {
+        // Installed Ohm keeps the launcher and its helpers together.
+        prefix.to_owned()
     } else {
         // Standard layout is crates/cli/target/release/cargo-rustle.
         exe.ancestors()

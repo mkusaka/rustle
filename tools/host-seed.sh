@@ -144,3 +144,60 @@ SH
     export RUSTLE_SEED_LIB="$root/lib" RUSTLE_BUILD_CLIF="$plugin"
     export RUSTC_WRAPPER="$tools/host-seed.sh"
 }
+
+# Call before enabling loader tracing so every nested GNU tool uses the
+# GCC plugin, including when the compiler or Cargo invokes ar by name.
+rustle_guard_binutils() {
+    local guard=$1 plugin name tool
+    # GNU BFD tools can dlopen every installed plugin (including LLVMgold)
+    # even for an ordinary ELF file. Select GCC's plugin explicitly. Use
+    # absolute binutils paths because gcc-nm may look up nm on PATH again.
+    # This probe precedes both PATH interposition and loader tracing.
+    if [[ -e $guard/gcc ]]; then
+        echo 'Expected GNU gcc for the host rebuild' >&2
+        exit 1
+    fi
+    plugin=$(gcc -print-file-name=liblto_plugin.so)
+    [[ $plugin == /* && -f $plugin ]] || { echo 'Missing GCC linker plugin' >&2; exit 1; }
+    for name in nm ar ranlib; do
+        if [[ -e $guard/$name ]]; then
+            echo "Expected GNU binutils for the host rebuild" >&2
+            exit 1
+        fi
+        tool=$(realpath -e "$(type -P "$name")")
+        printf '#!/usr/bin/env bash\nexec %q --plugin=%q "$@"\n' "$tool" "$plugin" >"$guard/$name"
+        chmod +x "$guard/$name"
+    done
+}
+
+# Input archives require an independently trusted digest. Always unpack
+# a private snapshot. The caller audits the host before executing it.
+rustle_unpack_seed() {
+    local seed=$1 work=$2
+    if [[ ! ${RUSTLE_SEED_SHA256:-} =~ ^[[:xdigit:]]{64}$ ]]; then
+        echo 'An archived seed requires a trusted RUSTLE_SEED_SHA256 digest' >&2
+        return 2
+    fi
+    # Hash and extract the same private snapshot. Neither archive members
+    # nor seed executables are consulted until its digest matches.
+    cp -- "$seed" "$work/seed.tar.xz"
+    if ! (cd "$work" && printf '%s  seed.tar.xz\n' "$RUSTLE_SEED_SHA256" | sha256sum -c --status); then
+        echo 'Host seed archive checksum mismatch' >&2
+        exit 1
+    fi
+    unset RUSTLE_SEED_SHA256
+    seed="$work/seed"
+    mkdir "$seed"
+    python3 - "$work/seed.tar.xz" "$seed" <<'PYTHON'
+import lzma
+import sys
+import tarfile
+
+try:
+    with tarfile.open(sys.argv[1], "r:xz") as archive:
+        archive.extractall(sys.argv[2], filter="data")
+except (OSError, ValueError, EOFError, lzma.LZMAError, tarfile.TarError):
+    raise SystemExit("Cannot unpack host seed archive") from None
+PYTHON
+    rm -- "$work/seed.tar.xz"
+}

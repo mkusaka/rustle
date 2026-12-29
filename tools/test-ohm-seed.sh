@@ -5,13 +5,17 @@ set -euo pipefail
 export PATH=/usr/bin:/bin
 unset LD_PRELOAD LD_AUDIT LD_DEBUG LD_DEBUG_OUTPUT LD_LIBRARY_PATH
 fail() { printf '%s\n' "$1" >&2; exit 1; }
-if (( $# != 3 )) || [[ ! -d $1 || ! -d $2 || -e $3 || -L $3 ]]; then
+if (( $# != 3 )) || [[ ! -d $1 || ( ! -d $2 && ! -f $2 ) || -z $3 || -e $3 || -L $3 ]]; then
     fail 'Usage: tools/test-ohm-seed.sh OHM_SOURCE SEED OUTPUT'
 fi
 tools=$(cd "$(dirname "$0")" && pwd -P)
 src=$(realpath -e "$1")
 seed=$(realpath -e "$2")
 out=$(realpath -m "$3")
+if [[ $out == "$seed"/* || $out == "$src"/* || -e $out || -L $out ]]; then
+    fail 'Choose a new output outside the seed and Ohm source'
+fi
+source "$tools/host-seed.sh"
 jobs=${JOBS:-3}
 [[ $jobs =~ ^[1-9][0-9]*$ ]] || fail 'Expected a positive job count'
 target=x86_64-unknown-linux-gnu
@@ -22,6 +26,13 @@ mkdir home cargo logs
 clean=(env -i HOME="$tmp/home" CARGO_HOME="$tmp/cargo" LC_ALL=C JOBS="$jobs")
 guard="$tmp/guard"
 "${clean[@]}" PATH="$PATH" python3 "$tools/audit-native.py" --guard-path "$guard"
+rustle_guard_binutils "$guard"
+if [[ -f $seed ]]; then
+    rustle_unpack_seed "$seed" "$tmp"
+    seed="$tmp/seed"
+elif [[ -v RUSTLE_SEED_SHA256 ]]; then
+    fail 'RUSTLE_SEED_SHA256 requires an archived seed'
+fi
 check_guard() {
     [[ ! -e $guard/called ]] || fail 'Unexpected Rust tool fallback'
     [[ ! -e $guard/llvm-called ]] || fail 'Unexpected LLVM tool fallback'

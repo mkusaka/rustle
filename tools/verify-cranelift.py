@@ -64,16 +64,23 @@ def failure_summary(result, reference=()):
                            stages=[k for k, v in kinds.items() if v]))
 
 
-def audit_loader(logs, strict, *, rebuilding=False, doctest_pid=None, doctest_tools=None):
+def audit_loader(logs, strict, *, rebuilding=False, doctest_pid=None, doctest_tools=None, stages=None):
     # Read actual loads and process starts. Search paths may contain an
     # LLVM installation even if none of its artifacts were used.
     objects = set()
     programs = set()
     ran_doctest = False
+    observed = set()
     if doctest_pid is not None:
         require(doctest_tools is not None, "missing staged doctest tools")
         rustc, driver, backend = (Path(tool).resolve(strict=True) for tool in doctest_tools)
     for path in logs.glob("loader.*"):
+        # glibc appends the process ID to LD_DEBUG_OUTPUT. The build
+        # assigns a separate prefix per phase so other child processes
+        # cannot satisfy a missing compiler or CLI observation.
+        phase = path.name.rpartition(".")[0].removeprefix("loader.")
+        expected = (stages or {}).get(phase, {})
+        started, loaded = set(), set()
         compiler = False
         libraries = set()
         with path.open(errors="replace") as lines:
@@ -83,6 +90,15 @@ def audit_loader(logs, strict, *, rebuilding=False, doctest_pid=None, doctest_to
                         raw = line.split(marker, 1)[1].strip()
                         name = raw.rsplit("/", 1)[-1]
                         names.add(name)
+                        if stages is not None or doctest_pid is not None:
+                            if names is programs:
+                                require(name != "rustup", "unexpected rustup in staged build")
+                                if name in ("cargo", "rustc", "rustdoc") and "/" in raw:
+                                    require(Path(raw).resolve().name != "rustup",
+                                            "unexpected rustup proxy in staged build")
+                                started.add(name)
+                            else:
+                                loaded.add(name)
                         if doctest_pid is not None:
                             pid = line.partition(":")[0].strip()
                             require(pid.isdecimal() and path.name == f"loader.{pid}",
@@ -97,10 +113,16 @@ def audit_loader(logs, strict, *, rebuilding=False, doctest_pid=None, doctest_to
                                 require(Path(raw).is_absolute(), "unresolved doctest library")
                                 libraries.add(Path(raw).resolve())
                         break
+        for program in started & expected.keys():
+            if all(any(name.startswith(prefix) for name in loaded) for prefix in expected[program]):
+                observed.add((phase, program))
         # rustdoc itself loads both libraries. Its observations must not
         # mask a different compiler or incomplete tracing in the child.
         if compiler:
             require(libraries == {driver, backend}, "unexpected doctest compiler libraries")
+    for phase, requirements in (stages or {}).items():
+        for program in requirements:
+            require((phase, program) in observed, f"missing {phase} loader observation for {program}")
     required = ["librustc_driver", "librustc_codegen_cranelift"]
     if doctest_pid is not None:
         require(not rebuilding, "doctest requires a separate loader trace")

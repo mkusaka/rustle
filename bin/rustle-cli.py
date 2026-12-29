@@ -149,6 +149,22 @@ def clif_crate_types(flags):
     return kinds
 
 
+def forced_xray(setting, filters):
+    seen = set()
+    for option in setting.split(","):
+        key, _, value = option.partition("=")
+        if key in seen:
+            return False
+        seen.add(key)
+        if option in ("always", "skip-exit") or (filters and option == "ignore-loops"):
+            continue
+        digits = value.lstrip("0") or "0"
+        if not (filters and key == "instruction-threshold" and value.isascii() and value.isdigit()
+                and len(digits) <= 20 and int(digits) < 1 << 64):
+            return False
+    return {"always", "skip-exit"} <= seen
+
+
 def check_clif_flags(flags, env, *, rustdoc=False):
     line = clif_version_line(env.get("RUSTLE_CLIF_VERSION", ""))
     markers = line.split()
@@ -255,7 +271,7 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                 or (key == "jump-tables" and disabled and "(rustle-switch-v1)" not in markers)
                 or (key == "instrument-xray" and not disabled and setting != "never"
                     and ("(rustle-xray-entry-v1)" not in markers
-                         or setting not in ("always,skip-exit", "skip-exit,always")))
+                         or not forced_xray(setting, "(rustle-xray-filter-v1)" in markers)))
                 or (key == "instrument-coverage" and not disabled and setting != "0" and "(rustle-cov-v1)" not in markers)
                 or (key == "debuginfo-compression" and setting != "none"
                     and ("(rustle-dwarf-v1)" not in markers or setting not in ("zlib", "zstd")))
@@ -641,11 +657,31 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def installed():
+    return ((ROOT / "rustle-sysroot.json").is_file() or
+            (ROOT / "lib/rustle/librustc_codegen_rustle.so").is_file())
+
+
+def installed_defaults(env):
+    # Same package defaults as the native launcher. Explicit selections
+    # still pass through the ordinary compiler, plugin and sysroot checks.
+    if not installed() or env.get("RUSTLE_OHM_MIR") == "1":
+        return
+    env.setdefault("RUSTLE_ROOT", str(ROOT))
+    env.setdefault("RUSTLE_BACKEND", str(ROOT / "lib/rustle/librustc_codegen_rustle.so"))
+    env.setdefault("RUSTLE_SYSROOT", str(ROOT))
+    env.setdefault("RUSTLE_ENGINE", "cranelift")
+    if not env.get("RUSTUP_TOOLCHAIN"):
+        env.setdefault("CARGO", str(ROOT / "bin/cargo"))
+
+
 def configure(env, doctor=False):
     import hashlib
     import mmap
     import shutil
 
+    if installed() and env.get("RUSTLE_ENGINE") == "cranelift" and "RUSTLE_MIR_ADAPTER" not in env:
+        env.setdefault("RUSTLE_CLIF_ONLY", "1")
     only = clif_only(env)
     if env.get("RUSTLE_SYNC", "1") not in ("0", "1"):
         raise Error("expected RUSTLE_SYNC=0 or 1")
@@ -1032,7 +1068,7 @@ def plan(command, args, env, watch_inputs=None):
             env["RUSTLE_MODE"] = "daemon"
         command = "test" if retest else ("run" if "--run" in flags else "build")
         flags = [flag for flag in flags if flag not in ("--run", "--run-tests")]
-    auto_pin = (hosted and env.get("CARGO") and not env.get("RUSTLE_TOOLCHAIN")
+    auto_pin = (hosted and not installed() and env.get("CARGO") and not env.get("RUSTLE_TOOLCHAIN")
                 and not env.get("RUSTC") and env.get("RUSTUP_TOOLCHAIN_SOURCE") == "default"
                 and env.get("RUSTUP_TOOLCHAIN") not in (NIGHTLY, f"{NIGHTLY}-{TARGET}"))
     if auto_pin:
@@ -1166,6 +1202,7 @@ def main(args):
     command, *rest = args
     command = {"b": "build", "c": "check", "d": "doc", "r": "run", "t": "test"}.get(command, command)
     env = os.environ.copy()
+    installed_defaults(env)
     if command == "doctor":
         configure(env, doctor=True)
         probe(env)

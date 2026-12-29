@@ -31,7 +31,9 @@ fn rustle_define_emutls(
     bytes[..8].copy_from_slice(&size.to_le_bytes());
     bytes[8..16].copy_from_slice(&align.to_le_bytes());
     descriptor.define(bytes.into_boxed_slice());
-    if !matches!(&initial.init, cranelift_module::Init::Zeros { .. }) && size != 0 {
+    if initial.custom_section.is_some()
+        || (size != 0 && !matches!(&initial.init, cranelift_module::Init::Zeros { .. }))
+    {
         // Use the original data description so relocations in the template
         // (such as pointers into read-only data) survive unchanged.
         let template = module.declare_anonymous_data(false, false).unwrap();

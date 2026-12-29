@@ -302,9 +302,13 @@ Use this model consistently for declarations and definitions of shared TLS
 variables. A direct TLS import named `foo` requires a writable
 `__emutls_v.foo` descriptor. Linking it against only a native ELF TLS symbol
 `foo` fails. Normal functions can call into code that uses native TLS internally.
-The final link must provide libgcc's emutls runtime. Rustle rejects explicit
-linkage attributes, custom sections and assembly symbol operands for emulated
-TLS. Debug information omits the per-thread variable location.
+The final link must provide libgcc's emutls runtime. For emulated TLS,
+`#[unsafe(link_section = ".my_section")]` places the initializer template
+in that section. The writable descriptor stays in ordinary data and libgcc
+allocates each thread's copy at runtime. Rustle rejects native TLS and
+zero-fill section names such as `.tdata`, `.tbss` and `.bss`, explicit
+linkage attributes and assembly symbol operands for emulated TLS.
+Debug information omits the per-thread variable location.
 
 For position-independent executables, use the default PIC model or specify
 `-Crelocation-model=pie`. Both use PIC addressing and let rustc select the
@@ -450,14 +454,48 @@ On a staged GNU/Linux x86-64 backend advertising `(rustle-xray-entry-v1)`,
 use `RUSTFLAGS="-Zinstrument-xray=always,skip-exit" cargo rustle build`
 to emit XRay entry sleds. Each instrumented function has a two-byte
 aligned jump over nine NOPs and a version 2 ELF `xray_instr_map` record.
-The program runs normally with the sleds inactive. Rustle does not supply
-a patching runtime or an XRay log writer. Use the native trace runner
-above for immediate event collection.
+The program runs normally with the sleds inactive. To collect entries
+from one executable, link the optional GNU/Linux runtime into the final
+binary. For example, from the repository root with your binary name
+substituted, run
+
+```sh
+gcc -O2 -fPIE -c tools/xray-entry.c -o xray-entry.o
+RUSTFLAGS="-Zinstrument-xray=always,skip-exit" cargo rustle rustc --bin myapp -- \
+  -Clink-arg="$PWD/xray-entry.o" -Clink-arg=-lc -Clink-arg=-Wl,-z,start-stop-gc
+RUSTLE_XRAY_FILE=entries.bin target/debug/myapp
+python3 tools/xray.py --entries entries.bin --elf target/debug/myapp -o entries.json
+```
+
+Use a fresh file for each run. Each little-endian `<QQ` record contains
+the Linux thread ID and the function's ELF virtual address, matching
+`gcc-nm -n` even for PIE. This compact Rustle stream has no timestamps
+or exit events. The reader checks the entry map and resolves names with
+GNU objdump and gcc-nm using the original unstripped executable. Keep it
+with the trace. The stream has no build ID, so a different executable with
+overlapping entry addresses can give incorrect names.
+
+In the Chrome Trace Event JSON, `ts` counts records starting at zero in
+file order across all threads. The viewer's time axis represents sequence
+only. Each event includes the thread ID, sequence number and ELF address.
+For timed traces use the native trace runner above.
+
+Tracing starts in glibc preinit for the main executable only. It needs
+a single thread at startup, readable `/proc/self/task`, 4 KiB pages and
+permission to change sled pages from RX to RW and back before constructors
+run. It never requests RWX. Missing or invalid maps, denied activation,
+existing output or a failed event write cause exit status 125. Leave
+`RUSTLE_XRAY_FILE` unset to keep all sleds inactive.
 
 This mode excludes naked functions and `#[instrument_fn = "off"]`.
-It rejects exit instrumentation, loop and instruction thresholds, JIT,
-and combinations with patchable entries, mcount or CET. Disabled
-instrumentation remains available with `-Zinstrument-xray=never`.
+With `always,skip-exit`, the compiler accepts `ignore-loops` and
+`instruction-threshold=N` in any order. The `always` setting forces
+instrumentation even for small functions with no loop. For example,
+`-Zinstrument-xray=ignore-loops,instruction-threshold=200,always,skip-exit`
+emits the same entries as `-Zinstrument-xray=always,skip-exit`.
+Selection by loop or instruction count without `always`, exit instrumentation,
+JIT and combinations with patchable entries, mcount or CET remain unsupported.
+Use `-Zinstrument-xray=never` to disable instrumentation.
 
 ## Native CLIF LTO
 

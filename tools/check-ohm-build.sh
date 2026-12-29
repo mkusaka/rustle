@@ -167,7 +167,8 @@ RUSTLE_HOST_SEED="$sysroot" RUSTLE_OHM_PRIVATE="$work/compiler-lib" \
 RUSTLE_HOST_SEED="$sysroot" RUSTLE_OHM_PRIVATE="$work/compiler-lib" \
     "$tools/build-ohm-cli.sh" "$root" "$rustle" "$sysroot/bin/cargo"
 python3 "$tools/test-ohm-resident.py" "$root" || status=1
-"$tools/test-ohm-cargo.sh" "$root" "$rustle" "$root/bin/cargo" "$tools/.." || status=1
+"$tools/test-ohm-cargo.sh" "$root" "$rustle" "$root/bin/cargo" --cli || status=1
+python3 "$tools/test-ohm-instrumentation.py" "$root" || status=1
 if [[ ${GITHUB_ACTIONS:-} == true && -n ${RUSTLE_STAGE0_CLIF:-} ]]; then
     python3 "$tools/bench-ohm-host.py" "$root" "$rustle" "$sysroot" || status=1
     python3 "$tools/test-ohm-shlex.py" "$root" "$sysroot" || status=1

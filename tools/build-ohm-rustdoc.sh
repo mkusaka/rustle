@@ -32,7 +32,8 @@ ln -s "$cargo" bin/cargo
 ln -s "$root/bin/rustc" bin/rustc
 export LC_ALL=C
 python3 "$tools/audit-native.py" --guard-path "$work/guard"
-export PATH="$work/bin:$work/guard:$PATH"
+rustle_guard_binutils "$work/guard"
+export PATH="$work/bin:$work/guard:/usr/bin:/bin"
 rustle_pending_rustdoc
 # The driver may require its own host libstd. Compile against the installed
 # target metadata and let the loader resolve both by their actual sonames.
@@ -92,6 +93,7 @@ fi
 # that build, never the target std installed later for Ohm programs.
 (
     rustle_ohm_private rustdoc
+    if [[ -z $stage0 ]]; then export LD_DEBUG_OUTPUT="$work/logs/loader.build"; fi
     rustle_with_gnu_tools "$host" "$work/bin/cargo" build --manifest-path "$docs/Cargo.toml" \
         --locked -p rustdoc-tool --bin rustdoc-tool-binary -j "${JOBS:-3}"
 )
@@ -120,7 +122,7 @@ grep -Fq '1 passed; 0 failed' results && [[ -f ran && $(<ran) =~ ^[1-9][0-9]*$ ]
 drivers=("$root"/lib/librustc_driver*.so)
 [[ ${#drivers[@]} == 1 && -f ${drivers[0]} ]] || fail "Expected one staged Ohm driver"
 python3 - "$tools/verify-cranelift.py" "$work/logs" "$(<ran)" \
-    "$RUSTC" "${drivers[0]}" "$RUSTLE_BUILD_CLIF" <<'PY'
+    "$RUSTC" "${drivers[0]}" "$RUSTLE_BUILD_CLIF" "${stage0:+stock}" <<'PY'
 from pathlib import Path
 import runpy
 import sys
@@ -128,8 +130,11 @@ import sys
 try:
     audit = runpy.run_path(sys.argv[1])["audit_loader"]
     logs = Path(sys.argv[2])
-    audit(logs, strict=True, rebuilding=True)
-    audit(logs / "doctest", strict=True, doctest_pid=int(sys.argv[3]), doctest_tools=sys.argv[4:])
+    stages = {}
+    if not sys.argv[7]:
+        stages["build"] = {"cargo": (), "rustc": ("librustc_driver", "librustc_codegen_cranelift")}
+    audit(logs, strict=True, rebuilding=True, stages=stages)
+    audit(logs / "doctest", strict=True, doctest_pid=int(sys.argv[3]), doctest_tools=sys.argv[4:7])
 except (OSError, ValueError):
     raise SystemExit("Unresolved doctest tool paths") from None
 except RuntimeError as error:

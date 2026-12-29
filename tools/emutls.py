@@ -20,10 +20,21 @@ replace("constant.rs", anchor, """    let tls = attrs.flags.contains(CodegenFnAt
     let emulated = tls && rustle_emutls(tcx);
     if emulated {
         if attrs.import_linkage.is_some() || attrs.linkage.is_some() {
-            tcx.dcx().fatal("explicit linkage is unsupported for emulated TLS");
+            tcx.dcx().span_fatal(tcx.def_span(def_id), "explicit linkage is unsupported for emulated TLS");
         }
-        if attrs.link_section.is_some() {
-            tcx.dcx().fatal("custom sections are unsupported for emulated TLS");
+        // The section holds the template bytes, not a native TLS slot or
+        // the runtime's writable descriptor. Native TLS and NOBITS names
+        // would let the linker reinterpret or discard initialized bytes.
+        if definition && let Some(section) = attrs.link_section {
+            let name = section.as_str();
+            for reserved in [".tdata", ".tbss", ".bss", ".gnu.linkonce.td", ".gnu.linkonce.tb"] {
+                if name == reserved || name.strip_prefix(reserved).is_some_and(|s| s.starts_with('.')) {
+                    tcx.dcx().span_fatal(
+                        tcx.def_span(def_id),
+                        "native TLS and zero-fill sections are unsupported for emulated TLS",
+                    );
+                }
+            }
         }
     }
 

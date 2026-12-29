@@ -2,17 +2,18 @@
 # Exercise ordinary Cargo using an Ohm driver with its target std installed.
 set -euo pipefail
 fail() { echo "$1" >&2; exit 1; }
-(( $# == 3 || $# == 4 )) || fail 'Usage: tools/test-ohm-cargo.sh DRIVER PLUGIN CARGO [CHECKOUT]'
+(( $# == 3 || $# == 4 )) || fail 'Usage: tools/test-ohm-cargo.sh DRIVER PLUGIN CARGO [--cli]'
 tools=$(cd "$(dirname "$0")" && pwd -P)
 driver=$(realpath -e "$1")
 plugin=$(realpath -e "$2")
 cargo=$(realpath -e "$3")
-checkout=
+check_cli=0
 if (( $# == 4 )); then
-    checkout=$(realpath -e "$4")
+    [[ $4 == --cli ]] || fail "Expected --cli"
+    check_cli=1
     [[ -x $driver/bin/cargo && ! -L $driver/bin/cargo && -x $driver/bin/cargo-rustle &&
        -x $driver/bin/rustle-rustc && -f $driver/rustle-sysroot.json &&
-       -f $checkout/bin/rustle-cli.py ]] || fail 'Incomplete Ohm Cargo CLI installation'
+       -x $driver/bin/rustle-cli.py && -x $driver/bin/rustle-driver ]] || fail 'Incomplete Ohm Cargo CLI installation'
 fi
 target=x86_64-unknown-linux-gnu
 libs="$driver/lib/rustlib/$target"
@@ -102,11 +103,11 @@ run_suite() (
     out="$tmp/$route"
     mkdir -p "$out/logs"
     if [[ $route == cli ]]; then
-        envs=(RUSTLE_ROOT="$checkout" RUSTLE_BACKEND="$plugin" RUSTLE_SYSROOT="$driver"
-              RUSTLE_CLIF_ONLY=1 RUSTLE_MODE=oneshot)
+        envs=()
         command=("$driver/bin/cargo" rustle)
     else
-        envs=(RUSTC="$driver/bin/rustc" RUSTC_WRAPPER="$tools/clif-rustc"
+        envs=(RUSTLE_CLIF_BACKEND="${clif[0]}" RUSTLE_ENGINE=cranelift
+              RUSTC="$driver/bin/rustc" RUSTC_WRAPPER="$tools/clif-rustc"
               RUSTLE_BUILD_CLIF="$plugin" RUSTLE_CLIF_VERSION="$version" RUSTLE_HOSTED=1)
         command=("$cargo")
     fi
@@ -117,7 +118,7 @@ run_suite() (
         if [[ $action == test ]]; then opts+=(--tests --locked); fi
         "${clean[@]}" LD_DEBUG=libs LD_DEBUG_OUTPUT="$out/logs/$action/loader" \
             CARGO_HOME="$tmp/cargo" CARGO_TARGET_DIR="$out/target" CARGO_PROFILE_DEV_DEBUG=0 \
-            RUSTLE_CLIF_BACKEND="${clif[0]}" RUSTLE_ENGINE=cranelift RUSTLE_TRACE=1 \
+            RUSTLE_TRACE=1 \
             "${envs[@]}" "${command[@]}" "$action" "${opts[@]}" >"$out/$action.out" 2>"$out/$action.err" ||
             fail "Ohm $route cargo $action failed"
     done
@@ -152,6 +153,8 @@ for action in ("run", "test"):
     if not {plugin.resolve(), clif.resolve()} <= loaded:
         raise SystemExit("Expected both supplied Ohm plugins to load")
     stderr = Path(action + ".err").read_text().splitlines()
+    if route == "cli" and "rustle: Cranelift only, Quick disabled" not in stderr:
+        raise SystemExit("Expected automatic Cranelift-only selection")
     if route == "cli" and action == "run" and stderr.count("rustle-clif: host") < 2:
         raise SystemExit("Expected Cranelift host routing for build script and procedural macro")
     traces = [json.loads(line[8:]) for line in stderr
@@ -195,5 +198,18 @@ PY
 )
 
 run_suite wrapper
-if [[ -n $checkout ]]; then run_suite cli; fi
+if (( check_cli )); then
+    # Explicit broken paths must not fall back to the packaged components.
+    reject_override() {
+        if "${clean[@]}" CARGO_HOME="$tmp/cargo" CARGO_TARGET_DIR="$tmp/rejected" \
+            "$1=$tmp/nonexistent" "$driver/bin/cargo" rustle check --offline >../bad.out 2>../bad.err; then
+            fail "Ignored $1 override"
+        fi
+        grep -Fq "$2" ../bad.err || fail "Missing $1 diagnostic"
+    }
+    reject_override RUSTLE_BACKEND "build crates/backend first or set RUSTLE_BACKEND"
+    reject_override RUSTLE_CLIF_BACKEND "set RUSTLE_CLIF_BACKEND"
+    reject_override RUSTLE_SYSROOT "invalid RUSTLE_SYSROOT"
+    run_suite cli
+fi
 echo 'Ohm Cargo run and test passed with hosted Cranelift, build script and procedural macro.'

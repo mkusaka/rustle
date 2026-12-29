@@ -66,12 +66,38 @@ Once the seed and the extracted Ohm source are available, run
 tools/test-ohm-seed.sh target/ohm-src target/ohm-seed target/ohm-clean
 ```
 
+A trusted [host archive](host.md#rebuild-from-an-existing-host-without-a-nightly)
+can replace the seed directory. Supply the SHA-256 digest separately.
+The script checks a private copy before extracting it and audits the host
+before running any of its tools. It deletes the temporary seed on exit.
+
+```sh
+RUSTLE_SEED_SHA256="${RUSTLE_SEED_SHA256:?}" \
+    tools/test-ohm-seed.sh target/ohm-src seed.tar.xz target/ohm-clean
+```
+
 This starts with an empty Cargo home. It needs network access for pinned
 inputs. It guards against rustup fallback and inspects loaded libraries.
 The staged Cargo acceptance test exercises a build script, a procedural
 macro, a path dependency, the binary and both unit and integration tests.
 It runs with the plugin selected directly and through the installed
 `cargo rustle` subcommand in Cranelift-only mode.
+
+The staged tree includes the native CLI, resident worker and runtime
+tools. From a clean shell select the installed compiler and Cargo together.
+
+```bash
+root=$(realpath target/ohm-clean/driver)
+export PATH="$root/bin:$PATH"
+export LD_LIBRARY_PATH="$root/lib:$root/lib/rustlib/x86_64-unknown-linux-gnu/lib"
+printf 'Hello\n' | cargo rustle run --manifest-path examples/hosted/Cargo.toml -- 32
+cargo rustle test --manifest-path examples/features/Cargo.toml
+```
+
+The installation defaults to Cranelift-only code generation. The native
+coverage, PGO and trace tools are available in `$root/tools`. The Cargo
+executable comes from the seed. This layout does not include the separate
+Ohm Cargo distribution.
 
 For a separate LLVM comparison use the original nightly installation
 as the third argument. The benchmark checks the names and outcomes of

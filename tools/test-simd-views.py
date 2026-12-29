@@ -28,6 +28,12 @@ with tempfile.TemporaryDirectory() as directory:
         if "-Zinstrument-mcount" in extra and "mcount" not in text:
             raise SystemExit("Missing instrumentation at the SIMD caller")
         if not extra:
+            for name in ("mask_any", "mask_all"):
+                body = subprocess.check_output(
+                    ["objdump", "-drC", f"--disassemble={name}", "simd_views.o"],
+                    cwd=directory, text=True)
+                if body.count("pmovmskb") != 1:
+                    raise SystemExit(f"Expected one packed mask extraction in {name}")
             copy = subprocess.check_output(
                 ["objdump", "-drC", "--disassemble=copy_104", "simd_views.o"],
                 cwd=directory, text=True)

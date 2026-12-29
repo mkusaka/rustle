@@ -19,7 +19,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 root="$tmp/install"
 mkdir -p "$root"/{bin/selected,tools,rustle,target/tools}
 cp -- "$repo/LICENSE" "$root/"
-cp -- "$repo/tools/"{coverage.py,pgo.py,native_flags.py,native-coverage.c,xray.py,xray.c} "$root/tools/"
+cp -- "$repo/tools/"{coverage.py,pgo.py,native_flags.py,native-coverage.c,xray.py,xray.c,xray-entry.c} "$root/tools/"
 cp -- "$repo/rustle/"{__init__,codegen,daemon,direct,engine,mixed,verified}.py "$root/rustle/"
 cp -- "$repo/bin/"{cargo-rustle,rustle-cli.py,rustle-wrapper,rustle-driver,rustle-rustdoc,rustle-ohm-host,rustle-ohm-mir} "$root/bin/"
 cp -- "$repo/bin/selected/"{rustc,rustdoc} "$root/bin/selected/"
