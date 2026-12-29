@@ -306,9 +306,15 @@ The final link must provide libgcc's emutls runtime. For emulated TLS,
 `#[unsafe(link_section = ".my_section")]` places the initializer template
 in that section. The writable descriptor stays in ordinary data and libgcc
 allocates each thread's copy at runtime. Rustle rejects native TLS and
-zero-fill section names such as `.tdata`, `.tbss` and `.bss`, explicit
-linkage attributes and assembly symbol operands for emulated TLS.
-Debug information omits the per-thread variable location.
+zero-fill section names such as `.tdata`, `.tbss` and `.bss`, and assembly
+symbol operands for emulated TLS. Debug information omits the per-thread
+variable location.
+
+Weak and linkonce definitions bind the descriptor itself weakly. A strong
+definition can override the descriptor and its initializer together.
+A foreign `#[thread_local]` pointer with `#[linkage = "extern_weak"]` instead
+uses a private per-thread pointer cell. Its initializer is the address of an
+ordinary weak symbol, or null if the symbol is absent.
 
 For position-independent executables, use the default PIC model or specify
 `-Crelocation-model=pie`. Both use PIC addressing and let rustc select the

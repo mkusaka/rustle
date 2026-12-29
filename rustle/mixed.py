@@ -434,6 +434,7 @@ class _Prewrite:
     def __init__(self):
         self.lock = threading.Lock()
         self.ready = None
+        self.pending = None
         self.busy = False
         self.used = 0
         self.counts = _counts()
@@ -456,6 +457,10 @@ class _Prewrite:
             return
         with self.lock:
             if self.busy:
+                # A fallback can publish before the previous fdatasync
+                # finishes. Keep only the latest immutable generation so
+                # the next edit need not fall back again for stale bytes.
+                self.pending = path.parent, image, base
                 return
             if self.ready:
                 if self.ready[0] is image:
@@ -469,29 +474,45 @@ class _Prewrite:
         except RuntimeError:
             with self.lock:
                 self.counts["failed_attempts"] += 1
+                self.pending = None
                 self.busy = False
 
     def _write(self, directory, image, layout):
-        dst = None
         try:
-            fd = os.open(directory, os.O_TMPFILE | os.O_RDWR, 0o600)
-            dst = os.fdopen(fd, "r+b")
-            count = (layout or _Sparse(image)).write(dst, image)
-            dst.flush()
-            os.fdatasync(fd)
-            with self.lock:
-                self.counts["completed_images"] += 1
-                self.counts["completed_bytes"] += count
-                self.ready = image, dst, count
+            while True:
                 dst = None
-        except OSError:
-            # The existing synchronous publisher remains available.
-            self.failed()
-        finally:
+                try:
+                    fd = os.open(directory, os.O_TMPFILE | os.O_RDWR, 0o600)
+                    dst = os.fdopen(fd, "r+b")
+                    count = (layout or _Sparse(image)).write(dst, image)
+                    dst.flush()
+                    os.fdatasync(fd)
+                except OSError:
+                    if dst is not None:
+                        dst.close()
+                    dst = None
+                with self.lock:
+                    if dst is None:
+                        self.counts["failed_attempts"] += 1
+                    else:
+                        self.counts["completed_images"] += 1
+                        self.counts["completed_bytes"] += count
+                    pending, self.pending = self.pending, None
+                    if pending is None or pending[1] is image:
+                        if dst is not None:
+                            self.ready = image, dst, count
+                        self.busy = False
+                        return
+                # Discard the old inode outside the lock. Do not start a
+                # second worker or let status observe an idle interval.
+                if dst is not None:
+                    dst.close()
+                directory, image, layout = pending
+        except BaseException:
             with self.lock:
+                self.pending = None
                 self.busy = False
-            if dst is not None:
-                dst.close()
+            raise
 
     def take(self, path, old):
         with self.lock:

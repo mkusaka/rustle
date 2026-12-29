@@ -71,6 +71,11 @@ class DoctestLoader(unittest.TestCase):
         (self.logs / "loader.consumer.22").write_text("22: calling init: librustc_codegen_rustle.so\n")
         with self.assertRaisesRegex(RuntimeError, "missing consumer"):
             audit(self.logs, strict=True, stages=stages)
+        # A forked child can write to its parent's trace file without
+        # having observed the corresponding compiler launch.
+        build.write_text(self.compiler.read_text() + "22: calling init: librustc_codegen_rustle.so\n")
+        with self.assertRaisesRegex(RuntimeError, "missing consumer"):
+            audit(self.logs, strict=True, stages=stages)
         build.write_text(probe)
         with self.assertRaisesRegex(RuntimeError, "missing imports"):
             audit(self.logs, strict=True, stages=stages)

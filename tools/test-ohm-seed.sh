@@ -5,8 +5,13 @@ set -euo pipefail
 export PATH=/usr/bin:/bin
 unset LD_PRELOAD LD_AUDIT LD_DEBUG LD_DEBUG_OUTPUT LD_LIBRARY_PATH
 fail() { printf '%s\n' "$1" >&2; exit 1; }
+fork=0
+if [[ ${1:-} == --ohm-cargo ]]; then
+    fork=1
+    shift
+fi
 if (( $# != 3 )) || [[ ! -d $1 || ( ! -d $2 && ! -f $2 ) || -z $3 || -e $3 || -L $3 ]]; then
-    fail 'Usage: tools/test-ohm-seed.sh OHM_SOURCE SEED OUTPUT'
+    fail 'Usage: tools/test-ohm-seed.sh [--ohm-cargo] OHM_SOURCE SEED OUTPUT'
 fi
 tools=$(cd "$(dirname "$0")" && pwd -P)
 src=$(realpath -e "$1")
@@ -84,8 +89,21 @@ for line in sys.stdin.buffer:
             break
 '
 }
+cargo_selection=()
+if (( fork )); then
+    echo 'Building pinned Ohm Cargo from the isolated Rustle seed'
+    "${clean[@]}" PATH=/usr/bin:/bin "$tools/build-ohm-cargo.sh" "$seed" "$tmp/fork" >fork.log 2>&1 || {
+        if ! grep -q '^Staged Ohm Cargo ' fork.log; then
+            fail 'Ohm Cargo source staging failed'
+        elif grep -Fxq 'Pinned Ohm Cargo build failed' fork.log; then
+            fail 'Ohm Cargo failed to compile with the staged seed'
+        fi
+        fail 'Ohm Cargo failed its runtime or identity audit'
+    }
+    cargo_selection=(RUSTLE_STAGED_OHM_CARGO="$tmp/fork/bin/cargo")
+fi
 status=0
-"${clean[@]}" "${trace[@]}" PATH="$guard:/usr/bin:/bin" RUSTLE_HOST_SEED="$seed" \
+"${clean[@]}" "${cargo_selection[@]}" "${trace[@]}" PATH="$guard:/usr/bin:/bin" RUSTLE_HOST_SEED="$seed" \
     "$tools/check-ohm-build.sh" --driver "$src" "$out" 2>&1 \
     | tee build.log | progress 2>/dev/null || status=$?
 check_guard
@@ -115,6 +133,10 @@ clif=("$lib"/codegen-backends/librustc_codegen_cranelift*.so)
 consumer=("${clean[@]}" "${trace[@]}" PATH="$root/bin:$guard:/usr/bin:/bin"
           LD_LIBRARY_PATH="$root/lib:$lib/lib" CARGO_NET_OFFLINE=true RUSTC_BOOTSTRAP=1)
 "${consumer[@]}" cargo --version >cargo-version 2>errors || fail 'Installed Cargo failed'
+if (( fork )); then
+    cmp -s "$root/bin/cargo" "$tmp/fork/bin/cargo" || fail 'Wrong Cargo installed'
+    grep -Fq '(ohm-' cargo-version || fail 'Missing Ohm Cargo identity'
+fi
 for tool in rustc rustdoc; do
     "${consumer[@]}" "$tool" -vV >"$tool-version" 2>errors || fail 'Installed Ohm tool failed'
     grep -Fxq 'commit-hash: 0b38077174b1df40ae83c6f02897361f5af1d321' "$tool-version" &&

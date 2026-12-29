@@ -32,7 +32,11 @@ if [[ -z ${RUSTLE_HOST_SEED:-} && ${GITHUB_ACTIONS:-} == true &&
     RUSTLE_STAGE0_CLIF="$initial" "$tools/bootstrap-host.sh" "$work/seed"
     # Re-enter with only the new seed and the GNU tools visible. The
     # isolated runner removes all CI branch variables before calling us.
-    exec "$tools/test-ohm-seed.sh" "$src" "$work/seed" "$work/rebuilt"
+    cargo_mode=()
+    if [[ $GITHUB_REF == refs/heads/ci/ohm-host-full-seed-cargo-* ]]; then
+        cargo_mode=(--ohm-cargo)
+    fi
+    exec "$tools/test-ohm-seed.sh" "${cargo_mode[@]}" "$src" "$work/seed" "$work/rebuilt"
 fi
 if [[ -n ${RUSTLE_HOST_SEED:-} ]]; then
     sysroot=$(realpath -e "$RUSTLE_HOST_SEED")
@@ -166,6 +170,23 @@ RUSTLE_HOST_SEED="$sysroot" RUSTLE_OHM_PRIVATE="$work/compiler-lib" \
     "$tools/build-ohm-rustdoc.sh" "$work/docs" "$root" "$sysroot/bin/cargo" || status=1
 RUSTLE_HOST_SEED="$sysroot" RUSTLE_OHM_PRIVATE="$work/compiler-lib" \
     "$tools/build-ohm-cli.sh" "$root" "$rustle" "$sysroot/bin/cargo"
+if [[ -n ${RUSTLE_STAGED_OHM_CARGO:-} ]]; then
+    # The seed Cargo must finish building the private compiler crates.
+    # Exercise its public command before switching the fresh installation.
+    "$tools/test-ohm-cargo.sh" "$root" "$rustle" "$root/bin/cargo" --cli
+    candidate="$root/bin/.ohm-cargo"
+    [[ -x $RUSTLE_STAGED_OHM_CARGO && ! -L $RUSTLE_STAGED_OHM_CARGO ]]
+    install -m 755 "$RUSTLE_STAGED_OHM_CARGO" "$candidate"
+    deps=$(LD_LIBRARY_PATH="$root/lib:$lib/lib" ldd "$candidate")
+    if rustle_unexpected_libraries <<<"$deps"; then
+        echo "Unexpected Ohm Cargo dependency" >&2
+        exit 1
+    fi
+    version=$(LD_LIBRARY_PATH="$root/lib:$lib/lib" "$candidate" --version)
+    [[ $version == *"(ohm-"* ]] || { echo "Expected Ohm Cargo" >&2; exit 1; }
+    cmp -s "$root/bin/cargo" "$sysroot/bin/cargo" || exit 1
+    mv -T "$candidate" "$root/bin/cargo"
+fi
 python3 "$tools/test-ohm-resident.py" "$root" || status=1
 "$tools/test-ohm-cargo.sh" "$root" "$rustle" "$root/bin/cargo" --cli || status=1
 python3 "$tools/test-ohm-instrumentation.py" "$root" || status=1

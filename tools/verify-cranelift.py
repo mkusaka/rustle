@@ -80,7 +80,9 @@ def audit_loader(logs, strict, *, rebuilding=False, doctest_pid=None, doctest_to
         # cannot satisfy a missing compiler or CLI observation.
         phase = path.name.rpartition(".")[0].removeprefix("loader.")
         expected = (stages or {}).get(phase, {})
-        started, loaded = set(), set()
+        # Forked children can inherit the same open LD_DEBUG file. Match
+        # each executable only with libraries loaded by that process.
+        processes = {}
         compiler = False
         libraries = set()
         with path.open(errors="replace") as lines:
@@ -91,6 +93,9 @@ def audit_loader(logs, strict, *, rebuilding=False, doctest_pid=None, doctest_to
                         name = raw.rsplit("/", 1)[-1]
                         names.add(name)
                         if stages is not None or doctest_pid is not None:
+                            pid = line.partition(":")[0].strip()
+                            require(pid.isdecimal(), "invalid loader process ID")
+                            started, loaded = processes.setdefault(pid, (set(), set()))
                             if names is programs:
                                 require(name != "rustup", "unexpected rustup in staged build")
                                 if name in ("cargo", "rustc", "rustdoc") and "/" in raw:
@@ -100,8 +105,7 @@ def audit_loader(logs, strict, *, rebuilding=False, doctest_pid=None, doctest_to
                             else:
                                 loaded.add(name)
                         if doctest_pid is not None:
-                            pid = line.partition(":")[0].strip()
-                            require(pid.isdecimal() and path.name == f"loader.{pid}",
+                            require(path.name == f"loader.{pid}",
                                     "inconsistent doctest trace PID")
                             if names is programs and name == "rust_out" and int(pid) == doctest_pid:
                                 ran_doctest = True
@@ -113,9 +117,10 @@ def audit_loader(logs, strict, *, rebuilding=False, doctest_pid=None, doctest_to
                                 require(Path(raw).is_absolute(), "unresolved doctest library")
                                 libraries.add(Path(raw).resolve())
                         break
-        for program in started & expected.keys():
-            if all(any(name.startswith(prefix) for name in loaded) for prefix in expected[program]):
-                observed.add((phase, program))
+        for started, loaded in processes.values():
+            for program in started & expected.keys():
+                if all(any(name.startswith(prefix) for name in loaded) for prefix in expected[program]):
+                    observed.add((phase, program))
         # rustdoc itself loads both libraries. Its observations must not
         # mask a different compiler or incomplete tracing in the child.
         if compiler:

@@ -11,12 +11,22 @@ env = dict(os.environ, RUSTC_BOOTSTRAP="1", LC_ALL="C")
 cmd = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Ztls-model=emulated"]
 source = """
 #![no_std]
-#![feature(thread_local)]
+#![feature(thread_local, linkage)]
 #[repr(C, align(128))]
 pub struct Block(u64);
 #[thread_local] #[unsafe(no_mangle)] pub static mut ALIGNED: Block = Block(5);
 #[unsafe(link_section = ".rustle.zero")]
 #[thread_local] #[unsafe(no_mangle)] pub static mut ZERO: u64 = 0;
+#[thread_local] #[unsafe(no_mangle)] #[linkage = "weak"] pub static mut FALLBACK: u64 = 23;
+unsafe extern "C" {
+    #[thread_local] #[linkage = "extern_weak"] static OPTIONAL: *const u64;
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn fallback() -> *mut u64 { &raw mut FALLBACK }
+#[unsafe(no_mangle)]
+pub extern "C" fn optional() -> *const *const u64 { unsafe { &raw const OPTIONAL } }
+#[unsafe(no_mangle)]
+pub extern "C" fn optional_again() -> *const *const u64 { unsafe { &raw const OPTIONAL } }
 static VALUE: u64 = 123;
 #[unsafe(link_section = ".rustle.ref")]
 #[thread_local] static REF: &'static u64 = &VALUE;
@@ -46,6 +56,18 @@ extern uint64_t *first(void), *zero(void), *imported(void), value(void);
 _Thread_local uint64_t OTHER = 17;
 int main(void) { return imported() != &OTHER; }
 #else
+extern const uint64_t *const *optional(void), *const *optional_again(void);
+extern uint64_t *fallback(void);
+#ifdef PROVIDE
+uint64_t OPTIONAL = 19;
+static uint64_t replacement = 29;
+control strong __asm__("__emutls_v.FALLBACK") = {8, 8, 0, &replacement};
+#define EXPECTED (&OPTIONAL)
+#define DEFAULT 29
+#else
+#define EXPECTED NULL
+#define DEFAULT 23
+#endif
 static uint64_t initial = 17;
 control other __asm__("__emutls_v.OTHER") = {8, 8, 0, &initial};
 static void check(uint64_t n) {
@@ -54,16 +76,24 @@ static void check(uint64_t n) {
     assert(zero() == __emutls_get_address(&empty));
     assert(imported() == __emutls_get_address(&other));
     assert(*first() == 5 && !*zero() && *imported() == 17 && value() == 123);
+    assert(*fallback() == DEFAULT && *optional() == EXPECTED);
+    assert(optional() == optional_again());
+    *fallback() = n+3;
     *first() = n;
     *zero() = n+1;
     *imported() = n+2;
 }
-static void *worker(void *arg) { check(73); return NULL; }
+static void *worker(void *arg) {
+    assert(optional() != arg);
+    check(73);
+    return NULL;
+}
 int main(void) {
     pthread_t thread;
     check(42);
-    assert(!pthread_create(&thread, NULL, worker, NULL));
+    assert(!pthread_create(&thread, NULL, worker, (void *)optional()));
     assert(!pthread_join(thread, NULL));
+    assert(*fallback() == 45 && *optional() == EXPECTED);
     assert(*first() == 42 && *zero() == 43 && *imported() == 44);
 }
 #endif
@@ -74,7 +104,26 @@ with tempfile.TemporaryDirectory() as tmp:
     options = dict(env=env, cwd=root, text=True, capture_output=True, timeout=120)
 
     def run(*args, source=None):
-        return subprocess.run(args, **options, input=source, check=True).stdout
+        program = "rustc" if args[0] == compiler else Path(args[0]).name
+        phase = next((arg for arg in args if isinstance(arg, str)
+                      and arg.startswith(("--emit=", "--crate-name="))), program)
+        try:
+            result = subprocess.run(args, **options, input=source)
+        except (OSError, subprocess.TimeoutExpired):
+            raise SystemExit(f"Emulated TLS {phase} invocation failed") from None
+        if result.returncode:
+            # Keep paths, linker arguments, symbol hashes and source private.
+            stderr = result.stderr
+            hints = sorted(set(re.findall(r"\berror\[(E\d{4})\]", stderr)))
+            for marker in ("undefined reference", "linking with", "internal compiler error",
+                           "panicked at", "multiple definition", "TLS definition", "TLS reference",
+                           "cannot find", "crate type", "panic strategy", "incompatible",
+                           "R_X86_64_", "CROSS_SLOT", "MANGLED", "WEAK_ONLY", "__emutls_v.",
+                           "__emutls_get_address", "thread-local", "thread local", "thread_local"):
+                if marker in stderr:
+                    hints.append(marker)
+            raise SystemExit(f"Emulated TLS {phase} failed ({result.returncode}): " + ", ".join(hints))
+        return result.stdout
 
     flags = [*cmd, "--crate-type=lib", "-Cpanic=abort", "-Ccodegen-units=1", "-Crelocation-model=pic"]
     run(*flags, "--emit=obj=probe.o,asm=probe.s", "-", source=source)
@@ -93,22 +142,28 @@ with tempfile.TemporaryDirectory() as tmp:
                 raise SystemExit("Missing eight-byte emulated TLS template")
         if ".rela.rustle.ref" not in sections:
             raise SystemExit("Missing pointer relocation in emulated TLS template")
-        run(*gcc, obj, "-o", "caller")
-        run("./caller")
+        if not re.search(r"\bOBJECT\s+WEAK\s+DEFAULT\s+\d+\s+__emutls_v\.FALLBACK$", output, re.M):
+            raise SystemExit("Missing weak emulated TLS descriptor definition")
+        if not re.search(r"\b(?:OBJECT|NOTYPE)\s+WEAK\s+DEFAULT\s+UND\s+OPTIONAL$", output, re.M):
+            raise SystemExit("Expected an ordinary weak import for the optional pointer cell")
+        for extra in ([], ["-DPROVIDE"]):
+            run(*gcc, *extra, obj, "-o", "caller")
+            run("./caller")
         bad = subprocess.run([*gcc, "-DNATIVE", obj, "-o", "bad"], **options)
         if bad.returncode == 0 or "__emutls_v.OTHER" not in bad.stderr:
             raise SystemExit("A native TLS definition must not satisfy an emulated import")
 
     invalid = [(f'#[unsafe(link_section = "{name}")]', "native TLS and zero-fill sections are")
                for name in (".tdata", ".tbss.slot", ".bss", ".gnu.linkonce.td.slot")]
-    invalid.append(('#[linkage = "weak"]', "explicit linkage is"))
+    invalid = [(attr, f"{msg} unsupported for emulated TLS") for attr, msg in invalid]
+    invalid.append(('#[linkage = "extern_weak"]', "extern_weak requires a foreign declaration"))
     for attribute, message in invalid:
         bad = subprocess.run([*flags, "--emit=obj=invalid.o", "-"], **options,
                              input=f"""#![no_std]
 #![feature(thread_local, linkage)]
 {attribute} #[thread_local] #[unsafe(no_mangle)] pub static mut SLOT: u64 = 1;
 """)
-        if bad.returncode != 1 or f"{message} unsupported for emulated TLS" not in bad.stderr:
+        if bad.returncode != 1 or message not in bad.stderr:
             raise SystemExit("Expected diagnostic for unsupported emulated TLS attributes")
 
     # A real Rust link must resolve the helper via the normal GNU runtime.
@@ -128,10 +183,11 @@ fn main() {
 
     # Access public statics directly from a second Rust crate. A function
     # call into the defining rlib alone would never test the import ABI.
-    run(*flags, "--crate-name=slots", "-o", "libslots.rlib", "-", source="""
+    rlib = [*cmd, "--crate-type=rlib", "-Cpanic=abort", "-Ccodegen-units=1", "-Crelocation-model=pic"]
+    run(*rlib, "--crate-name=slots", "-o", "libslots.rlib", "-", source="""
 #![no_std]
-#![feature(thread_local)]
-#[thread_local] #[unsafe(export_name = "CROSS_SLOT")]
+#![feature(thread_local, linkage)]
+#[thread_local] #[unsafe(export_name = "CROSS_SLOT")] #[linkage = "weak_odr"]
 #[unsafe(link_section = ".rustle.cross")]
 pub static mut SLOT: u64 = 31;
 #[thread_local] pub static mut MANGLED: u64 = 37;
@@ -140,10 +196,27 @@ pub fn addresses() -> (*mut u64, *mut u64) {
     (&raw mut SLOT, &raw mut MANGLED)
 }
 """)
+    # A weak descriptor as the only symbol needed from its archive must
+    # still cause the linker to extract the defining object.
+    run(*rlib, "--crate-name=weakslot", "-o", "libweakslot.rlib", "-", source="""
+#![no_std]
+#![feature(thread_local, linkage)]
+#[thread_local] #[linkage = "weak"] #[unsafe(no_mangle)]
+pub static mut WEAK_ONLY: u64 = 43;
+""")
+    for name in ("slots", "weakslot"):
+        archive = root / f"lib{name}.rlib"
+        if not archive.is_file() or archive.read_bytes()[:8] != b"!<arch>\n":
+            raise SystemExit(f"Missing emulated TLS {name} rlib")
     consumer = """
 #![feature(thread_local)]
 fn check(n: u64) {
-    let pair = (&raw mut slots::SLOT, &raw mut slots::MANGLED);
+    let weak = unsafe { &raw mut weakslot::WEAK_ONLY };
+    unsafe {
+        assert_eq!(*weak, 43);
+        *weak = n;
+    }
+    let pair = unsafe { (&raw mut slots::SLOT, &raw mut slots::MANGLED) };
     assert_eq!(pair, slots::addresses());
     unsafe {
         assert_eq!((*pair.0, *pair.1), (31, 37));
@@ -154,17 +227,21 @@ fn check(n: u64) {
 fn main() {
     check(41);
     std::thread::spawn(|| check(79)).join().unwrap();
+    let final_value = unsafe { weakslot::WEAK_ONLY };
+    assert_eq!(final_value, 41);
     let pair = slots::addresses();
     unsafe { assert_eq!((*pair.0, *pair.1), (41, 42)); }
 }
 """
-    link = ["--extern=slots=libslots.rlib", "-Cpanic=abort", "-Ccodegen-units=1", "-Clinker=gcc",
+    link = ["--extern=slots=libslots.rlib", "--extern=weakslot=libweakslot.rlib",
+            "-Cpanic=abort", "-Ccodegen-units=1", "-Clinker=gcc",
             "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd"]
-    run(*cmd, *link, "--emit=obj=consumer.o,link=consumer", "-", source=consumer)
+    run(*cmd, *link, "--crate-name=consumer_obj", "--emit=obj=consumer.o", "-", source=consumer)
     names = run("readelf", "-Ws", "consumer.o")
-    for symbol in (r"__emutls_v\.CROSS_SLOT", r"__emutls_v\.\S*MANGLED\S*"):
-        if not re.search(rf"\bUND\s+{symbol}$", names, re.M):
+    for symbol in (r"__emutls_v\.CROSS_SLOT", r"__emutls_v\.WEAK_ONLY", r"__emutls_v\.\S*MANGLED\S*"):
+        if not re.search(rf"\bGLOBAL\s+\w+\s+UND\s+{symbol}$", names, re.M):
             raise SystemExit("Missing Rust cross-crate emulated TLS import")
+    run(*cmd, *link, "--crate-name=consumer", "--emit=link=consumer", "-", source=consumer)
     run("./consumer")
     mismatch = subprocess.run([*cmd[:-1], "-Ztls-model=global-dynamic", *link, "-o", "mixed", "-"],
                               input=consumer, **options)

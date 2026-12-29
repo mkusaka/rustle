@@ -148,6 +148,11 @@ for action in ("run", "test"):
                     programs.add(Path(line.split("initialize program:", 1)[1].strip()))
                 if "calling init:" in line:
                     loaded.add(Path(line.split("calling init:", 1)[1].strip()).resolve())
+    if route == "cli":
+        expected = Path(cli).with_name("cargo")
+        observed = {p for p in programs if p.name == "cargo"}
+        if expected not in observed or observed - {expected, Path("cargo")}:
+            raise SystemExit("Expected only the installed Cargo during the CLI test")
     if route == "cli" and not ({Path(cli), Path("cargo-rustle")} & programs):
         raise SystemExit("Installed cargo-rustle was not observed")
     if not {plugin.resolve(), clif.resolve()} <= loaded:

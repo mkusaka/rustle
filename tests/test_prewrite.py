@@ -191,15 +191,24 @@ class Prewrite(unittest.TestCase):
         self.result(43)
 
     def test_late_generation_never_blocks_or_replaces_current_bytes(self):
+        self.delayed_generation(fail_first=False)
+
+    def test_late_failed_sync_still_prepares_latest_generation(self):
+        self.delayed_generation(fail_first=True)
+
+    def delayed_generation(self, *, fail_first):
         entered = threading.Event()
         release = threading.Event()
         timeout = threading.Event()
         sync = os.fdatasync
 
         def delayed(fd):
-            entered.set()
-            if not release.wait(5):
-                timeout.set()
+            if not entered.is_set():
+                entered.set()
+                if not release.wait(5):
+                    timeout.set()
+                if fail_first:
+                    raise OSError(errno.EIO, "late sync failure")
             sync(fd)
 
         with patch.object(os, "fdatasync", side_effect=delayed):
@@ -213,16 +222,27 @@ class Prewrite(unittest.TestCase):
                 self.assertFalse(timeout.is_set())
                 self.assertEqual(event["prepared_bytes"], 0)
                 self.result(43)
+                # A second fallback supersedes 43. Do not enqueue every edit.
+                self.leaf(44)
+                self.assertEqual(self.link()["prepared_bytes"], 0)
+                self.result(44)
+                self.assertFalse(timeout.is_set())
             finally:
                 release.set()
                 self.idle()
-        # With no more edits, replaying the stale prepared file would
-        # silently restore 42. Force publication by removing the output.
+        # The worker must have skipped 43 and prepared the current image.
+        count = self.ready()
+        completed = 1 if fail_first else 2
+        self.assertEqual(status(self.server)["completed_images"], completed)
         self.output.unlink()
-        self.assertTrue(self.link()["hit"])
-        self.result(43)
+        with patch.object(os, "fsync", wraps=os.fsync) as barrier:
+            event = self.link()
+            barrier.assert_called_once()
+        self.assertEqual(event["prepared_bytes"], count)
+        self.assertEqual(event["copied_bytes"], 0)
+        self.result(44)
         self.idle()
         totals = status(self.server)
-        self.assertEqual(totals["completed_images"], 2)
-        self.assertEqual(totals["published_images"], 0)
-        self.assertEqual(totals["failed_attempts"], 0)
+        self.assertEqual(totals["completed_images"], completed + 1)
+        self.assertEqual(totals["published_images"], 1)
+        self.assertEqual(totals["failed_attempts"], int(fail_first))

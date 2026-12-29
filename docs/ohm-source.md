@@ -95,9 +95,22 @@ cargo rustle test --manifest-path examples/features/Cargo.toml
 ```
 
 The installation defaults to Cranelift-only code generation. The native
-coverage, PGO and trace tools are available in `$root/tools`. The Cargo
-executable comes from the seed. This layout does not include the separate
-Ohm Cargo distribution.
+coverage, PGO and trace tools are available in `$root/tools`. By default the Cargo
+executable comes from the seed.
+
+To build the Cargo fork pinned by the Ohm source with the same audited
+compiler seed, request it explicitly and use a fresh destination.
+
+```sh
+tools/test-ohm-seed.sh --ohm-cargo target/ohm-src target/ohm-seed target/ohm-fork
+```
+
+The compiler-private builds still run under seed Cargo. The staged tree
+first runs the sample workspace under that Cargo, then installs the fork
+in the new driver directory and repeats the workspace checks. The seed
+directory stays unchanged. The new Cargo uses GNU linking with Ohm's
+automatic linker selection disabled. This path requires network access
+for the pinned Git revision and locked registry dependencies.
 
 For a separate LLVM comparison use the original nightly installation
 as the third argument. The benchmark checks the names and outcomes of

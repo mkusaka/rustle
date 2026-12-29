@@ -19,9 +19,6 @@ anchor = "    if let Some(import_linkage) = attrs.import_linkage {"
 replace("constant.rs", anchor, """    let tls = attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL);
     let emulated = tls && rustle_emutls(tcx);
     if emulated {
-        if attrs.import_linkage.is_some() || attrs.linkage.is_some() {
-            tcx.dcx().span_fatal(tcx.def_span(def_id), "explicit linkage is unsupported for emulated TLS");
-        }
         // The section holds the template bytes, not a native TLS slot or
         // the runtime's writable descriptor. Native TLS and NOBITS names
         // would let the linker reinterpret or discard initialized bytes.
@@ -39,6 +36,34 @@ replace("constant.rs", anchor, """    let tls = attrs.flags.contains(CodegenFnAt
     }
 
 """ + anchor)
+# available.py models foreign statics with explicit linkage as a private
+# pointer cell. Only the cell is per-thread. The possibly missing symbol
+# remains an ordinary (non-TLS) import whose address initializes the cell.
+replace("constant.rs", """        let tls = attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL);
+        let ref_data_id = module.declare_data(&ref_name, Linkage::Local, false, tls).unwrap();""",
+        """        let ref_name = if emulated {
+            let name = format!("__emutls_v.{ref_name}");
+            if let Some(FuncOrDataId::Data(id)) = module.get_name(&name) {
+                return id;
+            }
+            name
+        } else {
+            ref_name
+        };
+        let ref_data_id = module.declare_data(&ref_name, Linkage::Local, emulated, tls && !emulated).unwrap();""")
+anchor = "        match module.define_data(ref_data_id, &data) {"
+replace("constant.rs", anchor, """        if emulated {
+            rustle_define_emutls(module, ref_data_id, &data, u64::from(pointer_ty(tcx).bytes()), align);
+            return ref_data_id;
+        }
+""" + anchor)
+# Weak definitions retain get_static_linkage's ELF binding. Their users
+# still need a descriptor. An undefined weak reference alone does not
+# pull a defining member from an rlib and could pass NULL to libgcc.
+anchor = "    let linkage = if definition {"
+replace("constant.rs", anchor, """    let linkage = if emulated && !definition {
+        Linkage::Import
+    } else if definition {""")
 replace("constant.rs", """    match module.declare_data(
         symbol_name,
         linkage,
