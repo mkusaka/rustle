@@ -1,7 +1,19 @@
-// DWARF 4 split CUs use GNU address indices. Gimli emits ULEB128 for
+// In DWARF 5 the ID belongs in the header. Move the first attribute's
+// payload before the root abbreviation code so all DIE references after
+// the root and all relocation offsets are preserved.
+fn split_header(info: &mut [u8], kind: gimli::DwUt) -> std::io::Result<()> {
+    if info.len() < 21 || info[6] != gimli::DW_UT_compile.0 || info[12] != 1 {
+        return Err(std::io::Error::other("unexpected split DWARF 5 header"));
+    }
+    info[6] = kind.0;
+    info[12..21].rotate_left(1);
+    Ok(())
+}
+
+// Split CUs use address indices. Gimli emits ULEB128 for
 // DW_FORM_udata, exactly the required payload. Rewrite only the abbreviation
 // forms for low_pc attributes. All DIE offsets and unit references stay valid.
-fn split_abbrev(mut bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+fn split_abbrev(mut bytes: &[u8], v5: bool, skeleton: bool) -> std::io::Result<Vec<u8>> {
     fn take(bytes: &mut &[u8]) -> std::io::Result<u64> {
         let mut result = 0;
         for shift in (0..35).step_by(7) {
@@ -23,17 +35,34 @@ fn split_abbrev(mut bytes: &[u8]) -> std::io::Result<Vec<u8>> {
             out.push(0);
             return Ok(out);
         }
-        take(&mut bytes)?; // tag
+        let tag = take(&mut bytes)?;
         take(&mut bytes)?; // children flag
-        out.extend_from_slice(&start[..start.len() - bytes.len()]);
+        if skeleton {
+            if tag != u64::from(gimli::DW_TAG_compile_unit.0) || start[0] != 1 {
+                return Err(std::io::Error::other("unexpected split skeleton tag"));
+            }
+            out.extend_from_slice(&[1, gimli::DW_TAG_skeleton_unit.0 as u8, 0]);
+        } else {
+            out.extend_from_slice(&start[..start.len() - bytes.len()]);
+        }
         loop {
             let name = take(&mut bytes)?;
             let mut form = take(&mut bytes)?;
-            if name == u64::from(gimli::DW_AT_low_pc.0) {
+            if v5 && name == u64::from(gimli::DW_AT_GNU_dwo_id.0) {
+                continue;
+            }
+            if !skeleton && name == u64::from(gimli::DW_AT_low_pc.0) {
                 if form != u64::from(gimli::DW_FORM_udata.0) {
                     return Err(std::io::Error::other("unexpected split address form"));
                 }
-                form = u64::from(gimli::DW_FORM_GNU_addr_index.0);
+                form = u64::from(
+                    if v5 {
+                        gimli::DW_FORM_addrx
+                    } else {
+                        gimli::DW_FORM_GNU_addr_index
+                    }
+                    .0,
+                );
             }
             gimli::leb128::write::unsigned(&mut out, name)?;
             gimli::leb128::write::unsigned(&mut out, form)?;
@@ -58,6 +87,13 @@ impl DebugContext {
         };
         let encoding = self.dwarf.unit.encoding();
         let mut full = std::mem::replace(&mut self.dwarf, DwarfUnit::new(encoding));
+        let v5 = encoding.version == 5;
+        let name_attr = if v5 {
+            gimli::DW_AT_dwo_name
+        } else {
+            gimli::DW_AT_GNU_dwo_name
+        };
+        std::mem::swap(&mut self.dwarf.line_strings, &mut full.line_strings);
         self.dwarf.unit.line_program =
             std::mem::replace(&mut full.unit.line_program, LineProgram::none());
         // With no functions, only the full unit has file references.
@@ -77,10 +113,7 @@ impl DebugContext {
         let dir = full.strings.get(*dir).to_vec();
         die.delete(gimli::DW_AT_comp_dir);
         die.delete(gimli::DW_AT_low_pc);
-        die.set(
-            gimli::DW_AT_GNU_dwo_name,
-            AttributeValue::String(name.clone()),
-        );
+        die.set(name_attr, AttributeValue::String(name.clone()));
 
         // Inline strings avoid relocations and remain valid when rustc's
         // packager combines multiple independent units into one .dwp.
@@ -97,10 +130,12 @@ impl DebugContext {
         let mut sections = Sections::new(EndianVec::new(self.endian));
         full.write(&mut sections)
             .map_err(|err| Error::other(err.to_string()))?;
-        let abbrev = split_abbrev(sections.debug_abbrev.slice())?;
+        let abbrev = split_abbrev(sections.debug_abbrev.slice(), v5, false)?;
         let mut info = sections.debug_info.take();
         // DWARF32 v4 header (11 bytes), root abbreviation 1, reserved ID.
-        if info.get(11..20) != Some(&[1, 0, 0, 0, 0, 0, 0, 0, 0]) {
+        if v5 {
+            split_header(&mut info, gimli::DW_UT_split_compile)?;
+        } else if info.get(11..20) != Some(&[1, 0, 0, 0, 0, 0, 0, 0, 0]) {
             return Err(Error::other("unexpected split CU header"));
         }
         let mut hash = DefaultHasher::new();
@@ -111,9 +146,9 @@ impl DebugContext {
 
         let skeleton = self.dwarf.unit.root();
         let skeleton = self.dwarf.unit.get_mut(skeleton);
-        skeleton.set(gimli::DW_AT_comp_dir, AttributeValue::String(dir));
-        skeleton.set(gimli::DW_AT_GNU_dwo_name, AttributeValue::String(name));
         skeleton.set(gimli::DW_AT_GNU_dwo_id, AttributeValue::Data8(id));
+        skeleton.set(gimli::DW_AT_comp_dir, AttributeValue::String(dir));
+        skeleton.set(name_attr, AttributeValue::String(name));
         skeleton.set(
             gimli::DW_AT_low_pc,
             AttributeValue::Address(Address::Constant(0)),
@@ -122,8 +157,12 @@ impl DebugContext {
             // Gimli has no typed debug_addr offset. Retarget this
             // DW_FORM_sec_offset relocation when installing the sections.
             skeleton.set(
-                gimli::DW_AT_GNU_addr_base,
-                AttributeValue::DebugMacinfoRef(gimli::DebugMacinfoOffset(0)),
+                if v5 {
+                    gimli::DW_AT_addr_base
+                } else {
+                    gimli::DW_AT_GNU_addr_base
+                },
+                AttributeValue::DebugMacinfoRef(gimli::DebugMacinfoOffset(if v5 { 8 } else { 0 })),
             );
         }
         let mut separate = object::write::Object::new(
@@ -161,6 +200,14 @@ impl DebugContext {
         map: &mut FxHashMap<SectionId, <ObjectProduct as WriteDebugInfo>::SectionId>,
     ) {
         let mut addresses = WriterRelocate::new(self.endian);
+        if self.dwarf.unit.version() == 5 {
+            addresses
+                .write_u32(4 + self.addresses.len() as u32 * 8)
+                .unwrap();
+            addresses.write_u16(5).unwrap();
+            addresses.write_u8(8).unwrap();
+            addresses.write_u8(0).unwrap();
+        }
         for &addr in &self.addresses {
             addresses.write_address(addr, 8).unwrap();
         }

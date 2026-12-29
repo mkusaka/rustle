@@ -1,4 +1,4 @@
-"""Emit GNU split DWARF 4 for x86-64 Linux ahead-of-time objects."""
+"""Emit split DWARF 4 and 5 for x86-64 Linux ahead-of-time objects."""
 from pathlib import Path
 import sys
 
@@ -43,7 +43,8 @@ replace(module, anchor, """            if split.is_some() {
 replace(module, "        expr.op_addr(address_for_data(data_id));", """        if self.split.is_some() {
             use gimli::write::Writer;
             let mut code = gimli::write::EndianVec::new(self.endian);
-            code.write_u8(gimli::DW_OP_GNU_addr_index.0).unwrap();
+            let opcode = if tcx.sess.dwarf_version() == 5 { gimli::DW_OP_addrx } else { gimli::DW_OP_GNU_addr_index };
+            code.write_u8(opcode.0).unwrap();
             code.write_uleb128(self.addresses.len() as u64).unwrap();
             self.addresses.push(address_for_data(data_id));
             expr = Expression::raw(code.into_vec());
@@ -61,8 +62,23 @@ replace(module, "            entry.set(gimli::DW_AT_low_pc, AttributeValue::Addr
             };
             entry.set(gimli::DW_AT_low_pc, value);""")
 emit = "debuginfo/emit.rs"
+replace(emit, "pub(crate) fn emit(&mut self, product: &mut ObjectProduct) {",
+        "pub(crate) fn emit(&mut self, product: &mut ObjectProduct) -> std::io::Result<()> {")
+replace(emit, "        });\n    }\n}", "        });\n        Ok(())\n    }\n}")
 anchor = "        let mut section_map = FxHashMap::default();"
 replace(emit, anchor, anchor + """
+        if self.dwarf.unit.version() == 5
+            && self.dwarf.unit.get(self.dwarf.unit.root()).get(gimli::DW_AT_GNU_dwo_id).is_some()
+        {
+            let info = &mut sections.debug_info.writer;
+            let mut bytes = info.take();
+            split_header(&mut bytes, gimli::DW_UT_skeleton)?;
+            info.write(&bytes).unwrap();
+            let abbrev = &mut sections.debug_abbrev.writer;
+            let bytes = split_abbrev(abbrev.slice(), true, true)?;
+            abbrev.take();
+            abbrev.write(&bytes).unwrap();
+        }
         if !self.addresses.is_empty() {
             self.write_addresses(product, &mut sections, &mut section_map);
         }""")
@@ -73,7 +89,7 @@ replace("driver/aot.rs", """    if let Some(mut debug) = debug {
     }""", """    let mut dwarf_object = None;
     if let Some(mut debug) = debug {
         dwarf_object = debug.write_dwo(&mut product).map_err(|e| format!("writing split DWARF: {e}"))?;
-        debug.emit(&mut product);
+        debug.emit(&mut product).map_err(|e| format!("writing debug information: {e}"))?;
     }""")
 replace("driver/aot.rs", "        dwarf_object: None,", "        dwarf_object,")
 # rustc discards allocator temporary objects even in unpacked mode. They

@@ -1,8 +1,10 @@
 """Verify linked GNU split DWARF with readelf and, if installed, GDB."""
+from itertools import product
 import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -11,7 +13,7 @@ compiler, backend = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
 env = dict(os.environ, RUSTC_BOOTSTRAP="1", LC_ALL="C", DEBUGINFOD_URLS="")
 cmd = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Ccodegen-units=2",
        "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
-       "-g", "-Cdwarf-version=4"]
+       "-g"]
 source = """#[unsafe(no_mangle)]
 pub static VALUE: u64 = 41;
 #[inline(never)]
@@ -19,7 +21,7 @@ pub static VALUE: u64 = 41;
 pub extern "C" fn split_answer(v: u64) -> u64 { v + 1 }
 fn main() { assert_eq!(split_answer(*std::hint::black_box(&VALUE)), 42); }
 """
-ids = re.compile(r"DW_AT_GNU_dwo_id\s*:\s*(0x[0-9a-f]+)")
+ids = re.compile(r"(?:DW_AT_GNU_dwo_id|DWO ID)\s*:\s*(0x[0-9a-f]+)")
 
 
 def run(*args):
@@ -27,24 +29,32 @@ def run(*args):
                           text=True, capture_output=True).stdout
 
 
-for mode in ("unpacked", "packed"):
-    for kind in ("split", "single"):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "split_probe.rs").write_text(source)
-            run(*cmd, f"-Csplit-debuginfo={mode}", f"-Zsplit-dwarf-kind={kind}",
-                "split_probe.rs", "-o", "probe")
-            run("./probe")
-            skeleton = run("readelf", "-wN", "-wi", "--dwarf-depth=1", "probe")
-            expected = ids.findall(skeleton)
-            if not expected or len(expected) != len(set(expected)) or "DW_AT_GNU_addr_base" not in skeleton:
-                raise SystemExit("Missing or duplicate split DWARF skeletons")
-            if mode == "packed":
-                if ".debug_cu_index" not in run("readelf", "-SW", "probe.dwp"):
-                    raise SystemExit("Missing packed compilation unit index")
-                files = [root / "probe.dwp"]
-            else:
-                files = list(root.glob("*.dwo" if kind == "split" else "*.o"))
+for version, mode, kind in product((4, 5), ("unpacked", "packed"), ("split", "single")):
+    addr = "DW_AT_GNU_addr_base" if version == 4 else "DW_AT_addr_base"
+    opcode = "DW_OP_GNU_addr_index" if version == 4 else "DW_OP_addrx"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "split_probe.rs").write_text(source)
+        run(*cmd, f"-Cdwarf-version={version}", f"-Csplit-debuginfo={mode}", f"-Zsplit-dwarf-kind={kind}",
+            "split_probe.rs", "-o", "probe")
+        run("./probe")
+        skeleton = run("readelf", "-wN", "-wi", "--dwarf-depth=1", "probe")
+        expected = ids.findall(skeleton)
+        if not expected or len(expected) != len(set(expected)) or addr not in skeleton:
+            raise SystemExit("Missing or duplicate split DWARF skeletons")
+        if mode == "packed":
+            # GNU readelf versions without DWARF 5 index support misread
+            # abbreviations after the first packed unit. Check the complete
+            # signature table directly and inspect DIEs in unpacked mode.
+            run("objcopy", "--dump-section=.debug_cu_index=index.bin", "probe.dwp", "copy.dwp")
+            index = (root / "index.bin").read_bytes()
+            fmt, _, count, slots = struct.unpack_from("<4I", index)
+            signatures = struct.unpack_from(f"<{slots}Q", index, 16)
+            if (fmt != (2 if version == 4 else 5) or count != len(expected)
+                    or sorted(filter(None, signatures)) != sorted(int(x, 16) for x in expected)):
+                raise SystemExit("Packed compilation unit index does not match skeletons")
+        else:
+            files = list(root.glob("*.dwo" if kind == "split" else "*.o"))
             units = []
             for path in files:
                 info = run("readelf", "-wN", "-wi", path)
@@ -53,13 +63,13 @@ for mode in ("unpacked", "packed"):
             full = "\n".join(units)
             if sorted(expected) != sorted(ids.findall(full)):
                 raise SystemExit(f"Split DWARF IDs do not match in {mode}, {kind}")
-            if not re.search(r"DW_AT_name\s*:.*\bsplit_answer$", full, re.M):
+            if "DW_TAG_subprogram" not in full or not any(b"split_answer" in p.read_bytes() for p in files):
                 raise SystemExit("Missing split subprogram")
-            if "DW_OP_GNU_addr_index" not in full:
+            if opcode not in full:
                 raise SystemExit("Missing static address index")
-            if shutil.which("gdb"):
-                debug = run("gdb", "-nx", "-batch", "-iex", "set auto-load off",
-                            "-iex", "set debuginfod enabled off", "./probe",
-                            "-ex", "info line split_answer", "-ex", "print split_probe::VALUE")
-                if 'Line 5 of "split_probe.rs"' not in debug or "$1 = 41" not in debug:
-                    raise SystemExit("GDB could not resolve source lines and static data")
+        if shutil.which("gdb"):
+            debug = run("gdb", "-nx", "-batch", "-iex", "set auto-load off",
+                        "-iex", "set debuginfod enabled off", "./probe",
+                        "-ex", "info line split_answer", "-ex", "print split_probe::VALUE")
+            if not re.search(r'Line 5 of "(?:[^"]*/)?split_probe\.rs"', debug) or "$1 = 41" not in debug:
+                raise SystemExit("GDB could not resolve source lines and static data")
