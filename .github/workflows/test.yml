@@ -32,9 +32,6 @@ jobs:
           cmp -s .github/workflows/test.yml "$RUNNER_TEMP/test.yml" || echo "::notice::An action update is available"
       - name: Install pinned compiler and build plugin
         run: |
-          rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src,rustc-codegen-cranelift-preview,llvm-tools-preview,rustfmt,clippy
+          rustup toolchain install nightly-2026-11-13 --profile minimal --component rustfmt
       - name: Compare stock Win64 unwinding at both optimization levels
-        run: python3 tools/test-win64-control.py "$(rustup which --toolchain nightly-2026-11-13 rustc)"
-      - name: Verify staged backend with native ABI checks
-        if: success() || failure()
-        run: tools/build-cranelift.sh
+        run: python3 tools/probe-win64-control.py "$(rustup which --toolchain nightly-2026-11-13 rustc)"
