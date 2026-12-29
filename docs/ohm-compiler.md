@@ -34,7 +34,23 @@ The upstream plugin cannot be loaded into Ohm. A native port requires
 matching compiler development metadata, a compatible Cranelift backend,
 and a Rustle plugin rebuilt against that compiler.
 
-The current text bridge supports a single scalar target binary. Host
-build scripts and procedural macros can still use Ohm's default backend.
-For ordinary projects with those requirements use the registered
-Rustle compiler with Ohm Cargo.
+## Build scripts with the scalar MIR bridge
+
+The text bridge still requires a single scalar target binary. Cargo host
+compilations are refused unless you explicitly select a registered
+Cranelift host for build scripts and their static Rust dependencies.
+After registering the portable pair with `tools/link-toolchain.sh`, run
+
+```sh
+RUSTLE_OHM_MIR=1 RUSTLE_OHM_HOST_TOOLCHAIN=rustle RUSTLE_ENGINE=direct \
+  cargo +ohm rustle run --offline
+```
+
+Ohm retains compiler probes and target MIR emission. The host helper
+checks the registered compiler, backend and sysroot, then uses them for
+Cargo host jobs. The build script exchanges ordinary Cargo directives
+with the target. Proc macros and dynamic host libraries cannot cross
+this compiler ABI boundary and are rejected. Arbitrary commands started
+by the build script itself, including direct calls to `$RUSTC`, are
+outside the host compiler selection. Use Ohm Cargo with the registered
+Rustle compiler for ordinary projects requiring proc macros.

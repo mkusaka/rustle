@@ -552,7 +552,16 @@ def wrapper(args):
     target = option(flags, "--target")
     probe = any(f in ("-vV", "-V", "--version", "--print") or f.startswith("--print=")
                 for f in flags)
-    if target and not probe and "--crate-name" in flags:
+    if os.environ.get("RUSTLE_OHM_MIR") == "1" and any(
+            arg == "--emit" or arg.startswith("--emit=") or arg in ("--print=link-args", "link-args")
+            for arg in flags):
+        probe = False
+    if not probe and target is None and os.environ.get("RUSTLE_OHM_MIR") == "1":
+        helper = os.environ.get("RUSTLE_OHM_HOST_WRAPPER")
+        if not helper:
+            raise Error("Ohm MIR host units require RUSTLE_OHM_HOST_TOOLCHAIN=rustle for build scripts")
+        os.execv(helper, [helper, *flags])
+    if target and not probe and option(flags, "--crate-name") is not None:
         if target != TARGET:
             raise Error(f"unsupported target {target}")
         if any("codegen-backend" in f for f in flags):
@@ -663,6 +672,17 @@ def configure(env, doctor=False):
         env.pop("RUSTLE_BUILTIN_DRIVER", None)
     env.update(RUSTLE_BACKEND=str(backend), RUSTLE_DRIVER=str(driver))
     key = hashlib.sha256(file_identity(backend))
+    if bridge:
+        env.pop("RUSTLE_OHM_HOST_WRAPPER", None)
+        env.pop("RUSTLE_OHM_HOST_SPEC", None)
+        if env.get("RUSTLE_OHM_HOST_TOOLCHAIN"):
+            helper = str(ROOT / "bin/rustle-ohm-host")
+            spec = output(helper, "--probe", env=env)
+            key.update(spec.encode())
+            env.update(RUSTLE_OHM_HOST_WRAPPER=helper, RUSTLE_OHM_HOST_SPEC=spec)
+            for name, default in (("CC", "gcc"), ("CXX", "g++"), ("AR", "gcc-ar"),
+                                  ("RANLIB", "gcc-ranlib"), ("NM", "gcc-nm")):
+                env.setdefault(name, default)
     key.update(vv.encode())
     key.update(output(env.get("CARGO", "cargo"), "-V").encode())
     key.update(Path(__file__).read_bytes())
@@ -1003,7 +1023,7 @@ def plan(command, args, env, watch_inputs=None):
         env.update(CARGO_PROFILE_DEV_PANIC="abort", CARGO_PROFILE_RELEASE_PANIC="abort")
     # Dash removes non-shell identifiers such as CARGO_BIN_EXE_my-program.
     # Preserve Cargo's complete environment on the way to hosted libtest.
-    wrapper_path = Path(__file__).resolve() if hosted else ROOT / "bin/rustle-wrapper"
+    wrapper_path = Path(__file__).resolve() if hosted or bridge else ROOT / "bin/rustle-wrapper"
     if requested == "cranelift":
         env.pop("RUSTLE_WATCH_PROFILES", None)
         if "RUSTFLAGS" not in env and "CARGO_ENCODED_RUSTFLAGS" not in env:

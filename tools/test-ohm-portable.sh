@@ -26,6 +26,43 @@ cd "$tmp"
 rustup toolchain link ohm "$ohm"
 "$repo/tools/link-toolchain.sh" "$host" "$product"
 bundle=$(realpath -e "$RUSTUP_HOME/toolchains/rustle")
+# Exercise Ohm's real frontend separately from the LLVM-free Cargo route.
+# Ohm's own process may load LLVM even when it only emits text MIR.
+for use_python in 0 1; do
+(
+    mkdir -p "bridge-$use_python/src" "bridge-$use_python/helper/src"
+    cd "bridge-$use_python"
+    cp "$fixtures/examples/ohm/Cargo.toml" .
+    cp "$fixtures/examples/ohm/src/main.rs" src/
+    printf '\n[build-dependencies]\nhelper={path="helper"}\n' >> Cargo.toml
+    printf '\n#[cfg(not(host_ready))]\ncompile_error!("missing build script");\n' >> src/main.rs
+    printf '[package]\nname="helper"\nversion="0.1.0"\nedition="2021"\n' > helper/Cargo.toml
+    printf 'pub fn ready() -> bool { true }\n' > helper/src/lib.rs
+    cat >build.rs <<'RS'
+fn main() {
+    assert!(helper::ready());
+    println!("cargo:rustc-check-cfg=cfg(host_ready)");
+    println!("cargo:rustc-cfg=host_ready");
+}
+RS
+    unset RUSTC RUSTDOC RUSTLE_TOOLCHAIN RUSTLE_SYSROOT RUSTLE_OHM_HOST_TOOLCHAIN
+    export RUSTLE_ENGINE=direct RUSTLE_OHM_MIR=1 RUSTLE_ROOT="$repo"
+    export RUSTLE_MIR_ADAPTER="$repo/target/tools/rustle-mir-adapter"
+    export RUSTLE_PYTHON="$use_python" PATH="$repo/bin:$PATH"
+    if cargo +ohm rustle build --offline >stdout 2>reject.log; then
+        echo 'Ohm MIR accepted an implicit host compiler' >&2
+        exit 1
+    fi
+    grep -Fq 'RUSTLE_OHM_HOST_TOOLCHAIN' reject.log
+    export RUSTLE_OHM_HOST_TOOLCHAIN=rustle
+    status=0
+    cargo +ohm rustle run --offline >stdout 2>bridge.log || status=$?
+    if [[ $status != 42 ]] || ! grep -Fq 'Ohm build dependency using registered Cranelift host' bridge.log; then
+        echo 'Ohm MIR with Cranelift build dependencies failed' >&2
+        exit 1
+    fi
+)
+done
 # Check reactivation with an existing bundle. Neither stale command
 # proxies nor a compiler pointing at the Ohm host may shadow Rustle.
 (source "$repo/tools/activate-ohm.sh" rustle)

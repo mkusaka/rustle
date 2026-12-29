@@ -194,6 +194,18 @@ fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
     let query = flags.iter().any(|f| {
         matches!(f.as_str(), "-vV" | "-V" | "--version" | "--print") || f.starts_with("--print=")
     });
+    let bridge = var("RUSTLE_OHM_MIR") == "1";
+    let emits = bridge
+        && flags.iter().any(|arg| {
+            matches!(arg.as_str(), "--emit" | "--print=link-args" | "link-args")
+                || arg.starts_with("--emit=")
+        });
+    let query = query && !emits;
+    if !query && bridge && option(flags, "--target")?.is_none() {
+        let error = "Ohm host units require RUSTLE_OHM_HOST_TOOLCHAIN=rustle for build scripts";
+        let host = env::var_os("RUSTLE_OHM_HOST_WRAPPER").ok_or(error)?;
+        return Err(Command::new(host).args(flags).exec().into());
+    }
     if !query
         && option(flags, "--crate-name")?.is_some()
         && let Some(target) = option(flags, "--target")?
@@ -237,7 +249,7 @@ fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
                 return Err("libtest is unsupported for strict engines; use the default engine or a harness=false target".into());
             }
         }
-        if var("RUSTLE_OHM_MIR") == "1" {
+        if bridge {
             if kind != Some("bin")
                 && !(kind.is_none() && flags.windows(2).any(|pair| pair == ["--cfg", "test"]))
             {
@@ -790,6 +802,35 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     } else {
         Command::new(&cargo)
     };
+    if bridge {
+        cmd.env_remove("RUSTLE_OHM_HOST_WRAPPER")
+            .env_remove("RUSTLE_OHM_HOST_SPEC");
+        if !var("RUSTLE_OHM_HOST_TOOLCHAIN").is_empty() {
+            let helper = root.join("bin/rustle-ohm-host");
+            let probe = Command::new(&helper)
+                .arg("--probe")
+                .stderr(std::process::Stdio::inherit())
+                .output()?;
+            if !probe.status.success() {
+                return Err("Ohm host toolchain validation failed".into());
+            }
+            for (name, default) in [
+                ("CC", "gcc"),
+                ("CXX", "g++"),
+                ("AR", "gcc-ar"),
+                ("RANLIB", "gcc-ranlib"),
+                ("NM", "gcc-nm"),
+            ] {
+                if env::var_os(name).is_none() {
+                    cmd.env(name, default);
+                }
+            }
+            let spec = String::from_utf8(probe.stdout)?;
+            spec.hash(&mut key);
+            cmd.env("RUSTLE_OHM_HOST_WRAPPER", helper)
+                .env("RUSTLE_OHM_HOST_SPEC", spec.trim_end());
+        }
+    }
     let clif_abort = if clif {
         // Bare compiler calls in build scripts should match Cargo's selected
         // compiler without redirecting the user's cargo or rustup proxies.

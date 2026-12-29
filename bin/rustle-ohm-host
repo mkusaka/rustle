@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Compile Cargo host executables for the scalar Ohm bridge with a registered Rustle host."""
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import sys
+
+
+cli = runpy.run_path(str(Path(__file__).with_name("rustle-cli.py")))
+Error = cli["Error"]
+
+
+def probe():
+    name = os.environ.get("RUSTLE_OHM_HOST_TOOLCHAIN", "")
+    if not re.fullmatch("[a-zA-Z][a-zA-Z0-9_-]*", name):
+        raise Error("expected the name of a registered Rustle host toolchain")
+    home = Path(os.environ["RUSTUP_HOME"]) if os.environ.get("RUSTUP_HOME") else Path.home() / ".rustup"
+    bundle = home / "toolchains" / name
+    if not (bundle / "product/sysroot/rustle-sysroot.json").is_file():
+        raise Error("register the host toolchain with tools/link-toolchain.sh first")
+    host = (bundle / "host").resolve(strict=True)
+    product = (bundle / "product").resolve(strict=True)
+    compiler = str(host / "bin/rustc")
+    target = cli["TARGET"]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RUSTLE_")}
+    env.update(RUSTLE_SYSROOT=str(product / "sysroot"),
+               LD_LIBRARY_PATH=os.pathsep.join(map(str, [host / "lib", host / "lib/rustlib" / target / "lib"])))
+    version = cli["output"](compiler, "-vV", env=env)
+    if not cli["clif_version_line"](version) or "host: " + target not in version.splitlines():
+        raise Error("Ohm host units require a registered x86-64 Cranelift compiler")
+    key = hashlib.sha256(cli["file_identity"](Path(compiler)))
+    for driver in sorted((host / "lib").glob("librustc_driver*.so")):
+        key.update(cli["file_identity"](driver))
+    for script in (__file__, cli["__file__"]):
+        key.update(Path(script).read_bytes())
+    # Validate the compiler, CLIF stamp, sysroot pairing and backend digest
+    # exactly once. Never put the Rustle host libraries on Ohm's search path.
+    with contextlib.redirect_stderr(io.StringIO()):
+        cli["configure_clif"](env, key, compiler, version, product / "librustc_codegen_rustle.so")
+    print("rustle: selected registered Cranelift compiler for Ohm host units only", file=sys.stderr)
+    selected = {k: env[k] for k in ("RUSTLE_CLIF_BACKEND", "RUSTLE_CLIF_VERSION",
+                                     "RUSTLE_CLIF_PANIC", "RUSTLE_SYSROOT", "LD_LIBRARY_PATH")}
+    return dict(compiler=compiler, env=selected, key=key.hexdigest())
+
+
+def compile_host(flags):
+    if not cli["clif_crate_types"](flags) <= {"bin", "lib", "rlib"}:
+        raise Error("Ohm MIR cannot share proc macros or dynamic host crates across compiler ABIs. "
+                    "Use Ohm Cargo with the registered Rustle compiler instead")
+    if cli["option"](flags, "--target") is not None:
+        raise Error("expected a host compilation without --target")
+    spec = json.loads(os.environ["RUSTLE_OHM_HOST_SPEC"])
+    env = dict(os.environ, **spec["env"])
+    env.pop("RUSTLE_MIR_OUT", None)
+    cli["clif_flags"](flags, env)
+    if env.get("RUSTLE_TRACE") == "1":
+        print("rustle: Ohm build dependency using registered Cranelift host", file=sys.stderr)
+    os.execve(spec["compiler"], [spec["compiler"], *flags], env)
+
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1:] == ["--probe"]:
+            print(json.dumps(probe(), sort_keys=True))
+        else:
+            compile_host(sys.argv[1:])
+    except Error as exc:
+        sys.exit(f"rustle: {exc}")
+    except (KeyError, OSError, ValueError, subprocess.CalledProcessError):
+        sys.exit("rustle: invalid Ohm host configuration. Check the registered Rustle toolchain")
