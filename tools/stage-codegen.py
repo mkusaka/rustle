@@ -166,10 +166,19 @@ replace(f, anchor, """        Inst::External { inst: inst @ (AsmInst::retq_zo(_)
                 if sink.cur_offset() % 2 != 0 { sink.put1(0x90); }
                 let offset = sink.cur_offset();
                 sink.rustle_xray.push((offset, 1));
-                sink.put1(0xc3);
-                for _ in 0..10 { sink.put1(0x90); }
-            } else {
-                let name = crate::ir::ExternalName::user(info.rustle_return.unwrap());
+                if info.rustle_return.is_some() {
+                    // Keep the external jump reachable with tracing both
+                    // disabled and active. Report a return, not a tail call.
+                    sink.put1(0xeb);
+                    sink.put1(9);
+                    for _ in 0..9 { sink.put1(0x90); }
+                } else {
+                    sink.put1(0xc3);
+                    for _ in 0..10 { sink.put1(0x90); }
+                }
+            }
+            if let Some(thunk) = info.rustle_return {
+                let name = crate::ir::ExternalName::user(thunk);
                 asm::inst::jmp_d32::new(0).emit(sink, info, state);
                 sink.add_reloc_at_offset(sink.cur_offset() - 4, Reloc::X86CallPLTRel4, &name, -4);
             }

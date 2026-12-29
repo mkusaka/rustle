@@ -24,6 +24,9 @@ extern const struct entry __start_xray_instr_map[] MAP, __stop_xray_instr_map[] 
 static int trace_fd __attribute__((used));
 static int timed __attribute__((used));
 static uintptr_t bias __attribute__((used));
+static int identify;
+static uint64_t build_id_len;
+static unsigned char build_id[64];
 
 static void __attribute__((noreturn)) unavailable(void) {
     static const char message[] = "Rustle XRay entry tracing unavailable\n";
@@ -32,7 +35,8 @@ static void __attribute__((noreturn)) unavailable(void) {
     _exit(125);
 }
 
-/* Entry and tail sleds end with CALL. Return sleds end with CALL, RET.
+/* Entry, tail and external thunk sleds end with CALL. A conventional
+ * return sled ends with CALL, RET.
  * Round the return address back to its even sled address. Preserve all
  * argument registers, return values and the static chain.
  * No SIMD, x87, PLT calls, TLS or allocation on the event path. */
@@ -115,6 +119,45 @@ static int valid_entry_gap(const struct dl_phdr_info *image, uintptr_t owner, ui
     return 1;
 }
 
+/* Read only mapped, file-backed GNU notes of the main executable.
+ * A build ID records which binary to symbolize. It is not a signature. */
+static void find_build_id(const struct dl_phdr_info *image) {
+    for (int i = 0; i < image->dlpi_phnum; ++i) {
+        const ElfW(Phdr) *notes = &image->dlpi_phdr[i];
+        if (notes->p_type != PT_NOTE) continue;
+        size_t len = notes->p_filesz;
+        int mapped = 0;
+        for (int j = 0; j < image->dlpi_phnum; ++j) {
+            const ElfW(Phdr) *p = &image->dlpi_phdr[j];
+            if (p->p_type == PT_LOAD && (p->p_flags & PF_R) && p->p_filesz >= len &&
+                notes->p_vaddr - p->p_vaddr <= p->p_filesz - len) {
+                mapped = 1;
+                break;
+            }
+        }
+        if (!mapped) continue;
+        const unsigned char *bytes = (const unsigned char *)(bias + notes->p_vaddr);
+        size_t mask = notes->p_align == 8 ? 7 : 3;
+        while (len >= sizeof(ElfW(Nhdr))) {
+            ElfW(Nhdr) h;
+            memcpy(&h, bytes, sizeof(h));
+            size_t desc = (sizeof(h) + h.n_namesz + mask) & ~mask;
+            size_t next = (desc + h.n_descsz + mask) & ~mask;
+            if (next > len) break;
+            if (h.n_type == NT_GNU_BUILD_ID && h.n_namesz == 4 &&
+                !memcmp(bytes + sizeof(h), "GNU", 4)) {
+                if (!h.n_descsz || h.n_descsz > sizeof(build_id) || build_id_len)
+                    unavailable();
+                build_id_len = h.n_descsz;
+                memcpy(build_id, bytes + desc, build_id_len);
+            }
+            bytes += next;
+            len -= next;
+        }
+    }
+    if (!build_id_len) unavailable();
+}
+
 static int activate(struct dl_phdr_info *image, size_t size, void *arg) {
     (void)size;
     (void)arg;
@@ -128,6 +171,7 @@ static int activate(struct dl_phdr_info *image, size_t size, void *arg) {
     if (*image->dlpi_name || !start || end <= start || (end - start) % sizeof(struct entry))
         unavailable();
     bias = image->dlpi_addr;
+    if (identify) find_build_id(image);
     for (uintptr_t pos = start; pos < end; pos += sizeof(struct entry)) {
         struct entry e;
         memcpy(&e, (const void *)pos, sizeof(e));
@@ -135,7 +179,19 @@ static int activate(struct dl_phdr_info *image, size_t size, void *arg) {
         uintptr_t page = pc & ~(uintptr_t)4095;
         size_t len = pc - page + sizeof(sled) > 4096 ? 8192 : 4096;
         unsigned int kind = e.flags[0];
-        int returning = kind == 1;
+        if (!executable(image, pc))
+            unavailable();
+        /* Kind 1 denotes a logical return. A jump-over sled preceding
+         * the external return thunk must fall through to the JMP after
+         * activation. Only an original RET sled may emit a RET. */
+        int returning = kind == 1 && *(const unsigned char *)pc == 0xc3;
+        if (kind == 1 && !returning) {
+            if (!executable(image, pc + 1))
+                unavailable();
+            unsigned char opcode = *(const unsigned char *)(pc + sizeof(sled));
+            if (opcode != 0xe9 && opcode != 0xeb)
+                unavailable();
+        }
         intptr_t disp = (uintptr_t)rustle_entry_event - (pc + sizeof(sled) - returning);
         /* With skip-entry the first sled can be a RET at offset zero.
          * Every record independently identifies its enclosing function. */
@@ -143,7 +199,6 @@ static int activate(struct dl_phdr_info *image, size_t size, void *arg) {
         if (((pc | owner) & 1) || kind > 2 || owner > pc
             || !executable(image, owner) || memcmp(e.flags + 1, flags, sizeof(flags))
             || (!kind && !valid_entry_gap(image, owner, pc))
-            || !executable(image, pc)
             || memcmp((const void *)pc, returning ? exit_sled : sled, sizeof(sled))
             || disp < INT32_MIN || disp > INT32_MAX
             || (uintptr_t)rustle_arm_entry - page < len
@@ -160,17 +215,23 @@ static void startup(int argc, char **argv, char **envp) {
     (void)argv;
     static const char key[] = "RUSTLE_XRAY_FILE=";
     static const char option[] = "RUSTLE_XRAY_TIMED=";
-    const char *path = NULL, *mode = "0";
+    static const char identity[] = "RUSTLE_XRAY_BUILD_ID=";
+    const char *path = NULL, *mode = "0", *check = "0";
     for (; *envp; ++envp) {
         if (!strncmp(*envp, key, sizeof(key) - 1))
             path = *envp + sizeof(key) - 1;
         if (!strncmp(*envp, option, sizeof(option) - 1))
             mode = *envp + sizeof(option) - 1;
+        if (!strncmp(*envp, identity, sizeof(identity) - 1))
+            check = *envp + sizeof(identity) - 1;
     }
     if (!path || !*path)
         return;
     if (strcmp(mode, "0") && strcmp(mode, "1"))
         unavailable();
+    if (strcmp(check, "0") && strcmp(check, "1"))
+        unavailable();
+    identify = *check == '1';
     timed = *mode == '1';
     sigset_t all, saved;
     sigfillset(&all);
@@ -187,7 +248,11 @@ static void startup(int argc, char **argv, char **envp) {
         unavailable();
     trace_fd = open(path,
                     O_CREAT | O_EXCL | O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (trace_fd < 0 || (timed && write(trace_fd, "RXTIME01", 8) != 8) ||
+    if (trace_fd < 0 ||
+        (identify && (write(trace_fd, "RXELF001", 8) != 8 ||
+                      write(trace_fd, &build_id_len, 8) != 8 ||
+                      write(trace_fd, build_id, build_id_len) != (ssize_t)build_id_len)) ||
+        (timed && write(trace_fd, "RXTIME01", 8) != 8) ||
         sigprocmask(SIG_SETMASK, &saved, NULL))
         unavailable();
 }

@@ -69,7 +69,12 @@ replace(abi, "fn rustle_stack_transfer(\n", "fn rustle_stack_transfer(\n    ret:
 replace(abi, "         ret\"", "         {ret}\"")
 anchor = "    let frame = rustle_frame(body, plan.stack, align.max(64), offset, cfi);"
 replace(abi, anchor, r'''    let ret = if entry_pad.as_ref().is_some_and(|pad| pad.xray_exit) {
-        format!(".balign 2,0x90\n.L{body}_xray_exit:\nret\n.fill 10,1,0x90")
+        let sled = if crate::rustle_thunk(tcx.sess) {
+            ".byte 0xeb,9\n.fill 9,1,0x90\njmp __x86_return_thunk"
+        } else {
+            "ret\n.fill 10,1,0x90"
+        };
+        format!(".balign 2,0x90\n.L{body}_xray_exit:\n{sled}")
     } else {
         crate::rustle_return(tcx.sess).to_owned()
     };

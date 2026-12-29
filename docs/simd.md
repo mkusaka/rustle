@@ -78,6 +78,18 @@ Absolute value takes a constant second argument. With `false`, the signed
 minimum keeps its bit pattern. Pass `true` only when no input lane is
 the signed minimum.
 
+Fixed-point multiplication and division accept scalar and fixed-width
+SIMD operands with 8, 16, 32, 64 or 128-bit integer lanes. For example,
+`llvm.smul.fix.sat.v4i32` multiplies four signed lanes with saturation.
+Use `smul`, `umul`, `sdiv` or `udiv` with `.fix` or `.fix.sat`. The third
+argument is a constant 32-bit integer giving the fractional bit count.
+It must be nonnegative and at most the lane width, excluding the sign bit.
+Rustle rounds products down and quotients toward zero. Avoid zero divisors
+and out-of-range results for unsaturated operations. The [fixed-point
+tests](../tools/test-direct-fixed.rs) include signed limits and wide
+intermediates. LLVM controls cover the 8 through 64-bit scalars and
+four-lane vectors. The 128-bit checks run separately on Cranelift.
+
 Funnel shifts `llvm.fshl` and `llvm.fshr` take three operands of the same
 shape. In each lane, the first input provides the high bits and the second
 provides the low bits. Counts wrap modulo the lane width. At zero or a

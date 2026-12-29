@@ -189,6 +189,18 @@ fn cross(x: f64, y: f64) -> f64 { shifted(x, y)*bigger_square(y, x) + y }
 #[autodiff_reverse(rcross, Active, Active, Active)]
 fn reverse_cross(x: f64, y: f64) -> f64 { shifted(x, y)*bigger_square(y, x) + y }
 
+#[autodiff_forward(dlogs, Dual, DualOnly)]
+fn logs(x: f64) -> f64 { x.log2() + x.log10() }
+
+#[autodiff_reverse(rexp, Active, Active)]
+fn base_two(x: f32) -> f32 { x.exp2() }
+
+#[autodiff_forward(dfused, 2, Dual, Dual, Dual, Dual)]
+fn fused(x: f64, y: f64, z: f64) -> f64 { x.mul_add(y, z) }
+
+#[autodiff_reverse(rfused, Active, Active, Active, ActiveOnly)]
+fn reverse_fused(x: f32, y: f32, z: f32) -> f32 { x.mul_add(y, z) }
+
 #[autodiff_reverse(rmaxsq, Active, Active, Active)]
 fn maxsq(x: f32, y: f32) -> f32 {
     if x >= y { x*x } else { y*y }
@@ -199,6 +211,14 @@ fn main() {
         assert_eq!(dwrap(black_box(3.), 4., black_box(255)), (6., 8.));
         return;
     }
+    let expected = std::f64::consts::LOG2_E + std::f64::consts::LOG10_E;
+    assert_eq!(dlogs(black_box(f64::MAX), f64::MAX), expected);
+    assert_eq!(rexp(black_box(3.), -2.), (8., -16. * std::f32::consts::LN_2));
+    // Rounding the product before the addition would lose this residual.
+    let delta = 1.0f64 / 134217728.;
+    let (a, b) = (black_box(1. + delta), black_box(1. - delta));
+    assert_eq!(dfused(a, 1., 0., b, 0., 1., -1., 0., 1.), [-delta*delta, b, a+1.]);
+    assert_eq!(rfused(black_box(2.), 3., -5., 2.), (6., 4., 2.));
     assert_eq!(dcross(black_box(3.), 1., 0., 2., 0., 1.), [110., 135., 1.]);
     assert_eq!(dcross(black_box(2.), 1., 0., 3., 0., 1.), [102., 9., 121.]);
     assert_eq!(rcross(black_box(3.), 2., -2.), (110., -270., -2.));

@@ -80,9 +80,30 @@ def entry_names(binary):
     return {pc: (names[owner], kind) for pc, (owner, kind) in entries.items() if owner in names}
 
 
-def entry_events(stream, names):
+def check_build_id(stream, binary):
+    size = stream.read(8)
+    length = int.from_bytes(size, "little")
+    if len(size) != 8 or not 1 <= length <= 64:
+        raise ValueError("Invalid XRay build ID length")
+    expected = stream.read(length)
+    if len(expected) != length:
+        raise ValueError("Truncated XRay build ID")
+    notes = subprocess.run(["readelf", "-n", binary.resolve(strict=True)], text=True,
+                           capture_output=True, env=dict(os.environ, LC_ALL="C"), errors="replace")
+    ids = [row.split(":", 1)[1].strip() for row in notes.stdout.splitlines()
+           if row.strip().startswith("Build ID:")]
+    if notes.returncode or ids != [expected.hex()]:
+        raise ValueError("XRay build ID mismatch. Use the matching unstripped executable.")
+
+
+def entry_events(stream, names, binary=None):
     # The version header cannot be confused with a valid Linux TID.
     prefix = stream.read(8)
+    if prefix == b"RXELF001":
+        if binary is None:
+            raise ValueError("An executable is required to verify the XRay build ID")
+        check_build_id(stream, binary)
+        prefix = stream.read(8)
     timed = prefix == b"RXTIME01"
     record = struct.Struct("<4Q" if timed else "<2Q")
     data = stream.read(record.size) if timed else prefix + stream.read(8)
@@ -140,7 +161,7 @@ def main():
         try:
             names = entry_names(args.elf)
             with tempfile.TemporaryDirectory() as tmp:
-                write_trace(lambda stream: entry_events(stream, names), args.entries, Path(tmp), args.o)
+                write_trace(lambda stream: entry_events(stream, names, args.elf), args.entries, Path(tmp), args.o)
         except (OSError, ValueError) as error:
             parser.error(str(error))
         return

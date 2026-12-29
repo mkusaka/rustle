@@ -77,6 +77,7 @@ enum Weight {
     Neg,
     Product(Value),
     NegativeProduct(Value),
+    Logarithm { x: Value, factor: Value },
 }
 
 impl Weight {
@@ -85,6 +86,12 @@ impl Weight {
             Self::Unit => d,
             Self::Neg => fx.bcx.ins().fneg(d),
             Self::Product(v) => fx.bcx.ins().fmul(d, v),
+            Self::Logarithm { x, factor } => {
+                // Divide before scaling so a seed equal to a very large
+                // argument gives log_base(e) without intermediate overflow.
+                let ratio = fx.bcx.ins().fdiv(d, x);
+                fx.bcx.ins().fmul(ratio, factor)
+            }
             Self::NegativeProduct(v) => {
                 let product = fx.bcx.ins().fmul(d, v);
                 fx.bcx.ins().fneg(product)
@@ -132,13 +139,17 @@ impl Graph {
         ScalarValue(x, Some(index))
     }
 
-    fn record(&mut self, x: Value, a: Edge, b: Edge, divisor: Option<Value>) -> ScalarValue {
+    fn node(&mut self, a: Edge, b: Edge, divisor: Option<Value>) -> Option<usize> {
         if a.is_none() && b.is_none() {
-            return ScalarValue(x, None);
+            return None;
         }
         let index = self.0.len();
         self.0.push(Node { parents: [a, b], divisor, derivative: None });
-        ScalarValue(x, Some(index))
+        Some(index)
+    }
+
+    fn record(&mut self, x: Value, a: Edge, b: Edge, divisor: Option<Value>) -> ScalarValue {
+        ScalarValue(x, self.node(a, b, divisor))
     }
 
     // Inputs occupy the graph prefix in argument order. Reuse primal
@@ -213,16 +224,35 @@ fn read<'tcx>(
 // Match only compiler intrinsics. Inherent float methods and local helpers
 // are followed through their MIR, never identified by a spelling alone.
 fn math(
-    fx: &mut FunctionCx<'_, '_, '_>, graph: &mut Graph, name: &str, single: bool, x: ScalarValue,
+    fx: &mut FunctionCx<'_, '_, '_>, graph: &mut Graph, name: &str, single: bool, args: &[ScalarValue],
 ) -> Option<ScalarValue> {
+    use Weight::*;
+    if let [a, b, c] = args && matches!(name, "fma" | "fmaf32" | "fmaf64") {
+        // Keep the primal fused, even when a*b would overflow or round.
+        let y = fx.bcx.ins().fma(a.0, b.0, c.0);
+        let product = graph.node(a.edge(Product(b.0)), b.edge(Product(a.0)), None);
+        return Some(graph.record(y, product.map(|i| (i, Unit)), c.edge(Unit), None));
+    }
+    let [x] = args else { return None };
+    let constant = |fx: &mut FunctionCx<'_, '_, '_>, value: f64| {
+        if single {
+            let bits = fx.bcx.ins().iconst(types::I32, (value as f32).to_bits() as i64);
+            codegen_bitcast(fx, types::F32, bits)
+        } else {
+            let bits = fx.bcx.ins().iconst(types::I64, value.to_bits() as i64);
+            codegen_bitcast(fx, types::F64, bits)
+        }
+    };
     let abi = AbiParam::new(if single { types::F32 } else { types::F64 });
     let call = |fx: &mut FunctionCx<'_, '_, '_>, f32_name: &str, f64_name: &str| {
         fx.lib_call(if single { f32_name } else { f64_name }, vec![abi], vec![abi], &[x.0])[0]
     };
-    use Weight::*;
     let y = match name {
         "sqrt" | "sqrtf32" | "sqrtf64" => fx.bcx.ins().sqrt(x.0),
         "exp" => call(fx, "expf", "exp"),
+        "exp2" => call(fx, "exp2f", "exp2"),
+        "log2" => call(fx, "log2f", "log2"),
+        "log10" => call(fx, "log10f", "log10"),
         "log" => call(fx, "logf", "log"),
         "sin" => call(fx, "sinf", "sin"),
         "cos" => call(fx, "cosf", "cos"),
@@ -234,6 +264,14 @@ fn math(
     let (weight, divisor) = match name {
         "sqrt" | "sqrtf32" | "sqrtf64" => (Unit, Some(fx.bcx.ins().fadd(y, y))),
         "exp" => (Product(y), None),
+        "exp2" => {
+            let factor = constant(fx, std::f64::consts::LN_2);
+            (Product(fx.bcx.ins().fmul(y, factor)), None)
+        }
+        "log2" | "log10" => {
+            let base = if name == "log2" { std::f64::consts::LOG2_E } else { std::f64::consts::LOG10_E };
+            (Logarithm { x: x.0, factor: constant(fx, base) }, None)
+        }
         "log" => (Unit, Some(x.0)),
         "sin" => (Product(call(fx, "cosf", "cos")), None),
         "cos" => (NegativeProduct(call(fx, "sinf", "sin")), None),
@@ -389,8 +427,7 @@ fn block_effects<'tcx>(
             read(fx, locals, &arg.node, ty).unwrap_or_else(|| fail("unsupported call argument"))
         }).collect();
         let result = if tcx.intrinsic(callee).is_some() {
-            let [x] = values.as_slice() else { fail("unsupported intrinsic arity") };
-            math(fx, &mut expansion.graph, tcx.item_name(callee).as_str(), ty == tcx.types.f32, *x)
+            math(fx, &mut expansion.graph, tcx.item_name(callee).as_str(), ty == tcx.types.f32, &values)
                 .unwrap_or_else(|| fail("unsupported math intrinsic"))
         } else {
             use rustc_hir::def::DefKind;

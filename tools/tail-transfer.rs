@@ -399,6 +399,33 @@ fn rustle_wide_tail(
             plan.stack
         );
     }
+    // A wide return_call bypasses the public wrapper's epilogue. Put
+    // the tail event here, after the arguments are ready but before LEAVE.
+    // The assembler sees the wrapper first, including for filtered entries.
+    // Without its exit label (e.g. threshold, skip-exit or instrument_fn=off),
+    // neither the helper sled nor its map record may be emitted.
+    if fx
+        .tcx
+        .sess
+        .opts
+        .unstable_opts
+        .instrument_xray
+        .as_ref()
+        .is_some_and(|x| !x.never && !x.skip_exit)
+    {
+        let body = wide_body(fx.tcx, fx.instance).unwrap_or_else(|| {
+            fx.tcx
+                .dcx()
+                .fatal("XRay wide tail transfer requires a public SysV adapter")
+        });
+        code += &format!(
+            ".ifdef .L{body}_xray_exit\n\
+             .balign 2,0x90\n.L{name}_tail:\n.byte 0xeb,9\n.fill 9,1,0x90\n\
+             .pushsection xray_instr_map,\"ao\",@progbits,.L{name}_tail\n\
+             .balign 8\n.quad .L{name}_tail-.\n.quad .L{body}_xray-.\n\
+             .byte 2,1,2\n.zero 13\n.popsection\n.endif\n"
+        );
+    }
     fx.inline_asm.push_str(&format!(
         "\n.pushsection .text.{name},\"ax\",@progbits\n\
          .globl {name}\n.hidden {name}\n.type {name},@function\n\

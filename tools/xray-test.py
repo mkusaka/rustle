@@ -129,6 +129,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     env.pop("RUSTLE_XRAY_FILE", None)
     env.pop("RUSTLE_XRAY_TIMED", None)
+    env.pop("RUSTLE_XRAY_BUILD_ID", None)
 
     def output(*args):
         return subprocess.check_output(args, cwd=root, env=env, text=True, timeout=120)
@@ -221,6 +222,11 @@ ret
 .popsection
 .section .note.GNU-stack,"",@progbits
 """)
+    output(*link, "-Wl,--no-gc-sections", "empty.c", "invalid.s", "runtime.o", "-o", "probe")
+    unavailable()
+    # A jump-over return must be followed immediately by the thunk jump.
+    malformed = (root / "invalid.s").read_text().replace(".byte 0,1,2", ".byte 1,1,2")
+    (root / "invalid.s").write_text(malformed.replace(".byte 0x90,0xcc", ".byte 0x90,0x90"))
     output(*link, "-Wl,--no-gc-sections", "empty.c", "invalid.s", "runtime.o", "-o", "probe")
     unavailable()
     if (root / "entries.bin").exists():
@@ -375,6 +381,38 @@ ret
                     if error.returncode != 2 or message not in error.stderr or result.exists():
                         raise SystemExit("Missing diagnostic or partial JSON for invalid XRay input")
             trace.unlink()
+
+    # Prescribe two same-size IDs so the symbol and sled addresses stay
+    # identical. The converter must reject even a plausible stale binary.
+    build_id = bytes.fromhex("0123456789abcdef" * 2)
+    for name, identity in (("probe", build_id), ("stale", build_id[::-1])):
+        output(*link, "sled.c", "sled.o", "runtime.o", "-Wl,--build-id=0x" + identity.hex(), "-o", name)
+    unavailable(dict(live, RUSTLE_XRAY_BUILD_ID="invalid"))
+    for mode in ("0", "1"):
+        actual = subprocess.check_output(["./probe"], cwd=root, timeout=30, text=True,
+                                         env=dict(live, RUSTLE_XRAY_BUILD_ID="1", RUSTLE_XRAY_TIMED=mode))
+        identified = trace.read_bytes()
+        header = b"RXELF001" + struct.pack("<Q", len(build_id)) + build_id
+        if mode == "1":
+            header += b"RXTIME01"
+        if actual != expected_stdout or not identified.startswith(header):
+            raise SystemExit("Incorrect XRay build ID header")
+        output(*convert, "probe")
+        if not json.loads(result.read_text())["traceEvents"]:
+            raise SystemExit("Missing events in identified trace")
+        result.unlink()
+        for executable, data in (("stale", identified), ("probe", identified[:20]),
+                                 ("probe", b"RXELF001" + struct.pack("<Q", 65))):
+            trace.write_bytes(data)
+            error = subprocess.run([*convert, executable], cwd=root, env=env,
+                                   capture_output=True, timeout=30)
+            if error.returncode != 2 or b"build ID" not in error.stderr or result.exists():
+                raise SystemExit("Missing build ID diagnostic or partial JSON")
+        trace.unlink()
+    output(*link, "sled.c", "sled.o", "runtime.o", "-Wl,--build-id=none", "-o", "probe")
+    unavailable(dict(live, RUSTLE_XRAY_BUILD_ID="1"))
+    if trace.exists():
+        raise SystemExit("XRay created an identified trace for an executable with no build ID")
 
     # A non-self become transfers control without returning to its own
     # epilogue. Require a tail sled there and a return sled on the callee.
@@ -539,6 +577,48 @@ pub extern "C" fn looped(mut n: u64) -> u64 {
                 raise SystemExit(f"Wrong XRay event counts with {hook} under {mode}")
             trace.unlink()
 
+    # Check that activating a return sled preserves the external jump.
+    # The observer counts transfers and supplies a normal test-only RET.
+    (root / "thunk.c").write_text(before + """
+    extern uint64_t thunk_count;
+    printf("%llu\\n", (unsigned long long)thunk_count);
+    return 0;
+""" + after)
+    (root / "thunk.s").write_text("""
+.comm thunk_count,8,8
+.text
+.globl __x86_return_thunk
+.type __x86_return_thunk,@function
+__x86_return_thunk:
+    lock incq thunk_count(%rip)
+    ret
+.size __x86_return_thunk,.-__x86_return_thunk
+.section .note.GNU-stack,"",@progbits
+""")
+    for mode, flags in (("always", []), ("always,skip-entry", ["-Zcf-protection=branch"])):
+        output(*cmd, f"-Zinstrument-xray={mode}", "-Zfunction-return=thunk-extern", *flags,
+               "--emit=obj,asm", "-Copt-level=3")
+        output("as", "--64", "--fatal-warnings", "sled.s", "-o", "reassembled.o")
+        for obj in ("sled.o", "reassembled.o"):
+            output(*link, "thunk.c", "thunk.s", obj, "runtime.o", "-o", "probe")
+            baseline = output("./probe")
+            if int(baseline.splitlines()[-1]) < 517:
+                raise SystemExit("Missing external return transfers with inactive sleds")
+            sites = lookup(root / "probe")
+            for name in ("active", "wide", "forced_marker"):
+                if (name, "return") not in sites.values():
+                    raise SystemExit(f"Missing external return map for {name}")
+            active = subprocess.run(["./probe"], cwd=root, env=live, check=True,
+                                    capture_output=True, text=True, timeout=30)
+            if active.stdout != baseline:
+                raise SystemExit("XRay activation changed the number of external returns")
+            events = [sites[pc] for _, pc in struct.iter_unpack("<QQ", trace.read_bytes())]
+            if (events.count(("active", "return")) != 258
+                    or events.count(("transfer", "tail")) != 1
+                    or events.count(("wide", "return")) != int(expected_stdout == "avx2\n")):
+                raise SystemExit("Wrong return or tail events with external return thunks")
+            trace.unlink()
+
     # Odd prefix and entry counts exercise XRay's two-byte alignment.
     # A local override with no prefix records its pad after ENDBR64.
     source = (root / "sled.rs").read_text().replace(
@@ -590,4 +670,53 @@ pub extern "C" fn looped(mut n: u64) -> u64 {
                         kinds.add("tail" if name == "transfer" else "return")
                 if {kind for fn, kind in traced if fn == name} != kinds:
                     raise SystemExit(f"Wrong live XRay events for padded {name} under {mode}")
+            trace.unlink()
+
+    # A wide transfer retires the public wrapper frame instead of returning
+    # through its regular epilogue. Check static ownership even on hosts
+    # without AVX2, and exercise the vector registers when available.
+    source = (root / "sled.rs").read_text().replace(
+        'pub unsafe extern "C" fn wide(', '#[inline(never)]\npub unsafe extern "C" fn wide(')
+    (root / "sled.rs").write_text(source + """
+#[unsafe(no_mangle)]
+#[target_feature(enable = "avx2")]
+pub unsafe extern "C" fn wide_transfer(x: __m256i) -> __m256i {
+    unsafe { become wide(x) }
+}
+""")
+    (root / "vector.c").write_text((root / "sled.c").read_text().replace(" wide(", " wide_transfer("))
+    for mode, thunk in (
+        ("always", False), ("always,skip-entry", True), ("always,skip-exit", True),
+        ("ignore-loops,instruction-threshold=0", True),
+        ("ignore-loops,instruction-threshold=1000000", False),
+    ):
+        policy = "thunk-extern" if thunk else "keep"
+        output(*cmd, f"-Zinstrument-xray={mode}", f"-Zfunction-return={policy}",
+               "-Zcf-protection=branch", "-Zpatchable-function-entry=8,3",
+               "--emit=obj,asm", "-Copt-level=3")
+        output("as", "--64", "--fatal-warnings", "sled.s", "-o", "reassembled.o")
+        for obj in ("sled.o", "reassembled.o"):
+            output(*link, "vector.c", "thunk.s", obj, "runtime.o", "-o", "probe")
+            sites = lookup(root / "probe")
+            selected = not mode.endswith("=1000000")
+            tail = selected and "skip-exit" not in mode
+            if list(sites.values()).count(("wide_transfer", "tail")) != int(tail):
+                raise SystemExit(f"Missing or unexpected wide tail map for {mode}")
+            if output("./probe") != expected_stdout:
+                raise SystemExit("Wide transfer changed application output")
+            active = subprocess.run(["./probe"], cwd=root, env=live, check=True,
+                                    capture_output=True, text=True, timeout=30)
+            events = [sites[pc] for _, pc in struct.iter_unpack("<QQ", trace.read_bytes())]
+            expected = []
+            if selected and expected_stdout == "avx2\n":
+                if "skip-entry" not in mode:
+                    expected.append(("wide_transfer", "entry"))
+                if tail:
+                    expected.append(("wide_transfer", "tail"))
+                if "skip-entry" not in mode:
+                    expected.append(("wide", "entry"))
+                if tail:
+                    expected.append(("wide", "return"))
+            if active.stdout != expected_stdout or [e for e in events if e[0].startswith("wide")] != expected:
+                raise SystemExit(f"Incorrect wide XRay event sequence for {mode}")
             trace.unlink()

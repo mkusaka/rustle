@@ -15,7 +15,7 @@ def replace(file, anchor, new):
 
 driver = "driver/aot.rs"
 module = "unwind_module.rs"
-replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-pfe-v1) (rustle-xray-pfe-v1)")
+replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-pfe-v1) (rustle-xray-pfe-v1) (rustle-xray-wide-tail-v1)")
 anchor = "    let target_tuple = crate::target_tuple(sess);"
 replace("lib.rs", anchor, anchor + """
     if jit && sess.opts.unstable_opts.instrument_xray.as_ref().is_some_and(|x| !x.never) {
@@ -88,13 +88,17 @@ replace(driver, anchor, """                    let untraced = entry_pad.as_ref()
                         module.global_asm.push_str(&wrapper);
                     }""")
 anchor = "        for codegened_func in aot_module.codegened_functions {"
-replace(driver, anchor, anchor + "\n            let compiled_id = codegened_func.func_id;")
+replace(driver, anchor, anchor + """
+            let compiled_id = codegened_func.func_id;
+            let wrapper_offset = aot_module.global_asm.len();""")
 anchor = "                codegened_func,\n            );"
 replace(driver, anchor, anchor + """
             if let Some(wrapper) = aot_module.module.entry_pads.get_mut(&compiled_id)
                 .and_then(|pad| pad.take_wrapper())
             {
-                aot_module.global_asm.push_str(&wrapper);
+                // The wide tail helper tests for the public exit label.
+                // Place deferred wrappers before their own helper assembly.
+                aot_module.global_asm.insert_str(wrapper_offset, &wrapper);
             }""")
 anchor = "                module.codegened_functions.push(codegened_function);"
 replace(driver, anchor, """                if let Some(pad) = entry_pad {

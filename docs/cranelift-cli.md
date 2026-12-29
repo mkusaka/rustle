@@ -384,8 +384,9 @@ fn main() {
 The implementation follows optimized MIR in local, non-generic
 functions. It supports copies, constants, negation, addition, subtraction,
 multiplication, division and direct scalar calls with available non-generic
-MIR. It differentiates `sqrt`, `exp`, `ln`, `sin` and `cos` through the
-compiler intrinsics used by the standard library. Expansion is bounded to
+MIR. It differentiates `sqrt`, `exp`, `exp2`, `ln`, `log2`, `log10`, `sin`,
+`cos` and `mul_add` through the compiler intrinsics used by the standard
+library. The primal `mul_add` retains fused rounding. Expansion is bounded to
 32 nested functions and 256 bodies per derivative. Arguments and result
 use the same scalar type (`f32` or `f64`), except for inactive integer
 loop counters described below.
@@ -603,11 +604,20 @@ python3 tools/xray.py --entries entries.bin --elf target/debug/myapp -o entries.
 
 Use a fresh file for each run. By default each little-endian `<QQ` record contains
 the Linux thread ID and the sled's ELF virtual address, independent of
-PIE relocation. The entry sled address matches the function symbol.
+PIE relocation. The map resolves sled addresses to function symbols, including padded entries.
 This compact Rustle stream has no timestamps. The reader checks the entry map and resolves names with
 GNU objdump and gcc-nm using the original unstripped executable. Keep it
-with the trace. The stream has no build ID, so a different executable with
+with the trace. By default the stream has no build ID, so a different executable with
 overlapping entry addresses can give incorrect names.
+
+Set `RUSTLE_XRAY_BUILD_ID=1` to check the binary before converting a trace.
+Link with GNU `-Wl,--build-id`. The main executable must carry one mapped
+GNU build ID of 1 to 64 bytes. Missing IDs cause exit status 125. Both
+compact and timed streams then start with `RXELF001`, a little-endian
+64-bit ID length, and the raw ID bytes. The converter uses GNU `readelf`
+to reject a missing or mismatched ID before creating the output. Keep
+the original unstripped executable. A build ID cannot detect changes
+made after linking.
 
 For compact streams the Chrome Trace Event JSON field `ts` counts records starting at zero in
 file order across all threads. The viewer's time axis represents sequence
@@ -666,7 +676,13 @@ address. Build the runtime and other native code with compatible GCC
 `-fcf-protection` flags. The runtime verifies the landing instruction
 before activating an entry. Existing shadow-stack restrictions on wide
 tail transfers still apply.
-Exit sleds conflict with external return thunks and wide ABI tail transfers.
+On hosts with `(rustle-xray-thunk-v1)`, `-Zfunction-return=thunk-extern` retains
+the jump to your `__x86_return_thunk` after each return sled. Use the matching
+Rustle runtime so activation preserves the jump and records a return event.
+With `(rustle-xray-wide-tail-v1)`, a wide SysV tail transfer emits its tail
+event from the assembly helper, attributed to the public wrapper. Selection
+follows the wrapper even when the body is filtered by size or loop count.
+The shadow-stack restriction on these transfers still applies.
 Use `-Zinstrument-xray=never` to disable instrumentation.
 
 ## Native CLIF LTO
