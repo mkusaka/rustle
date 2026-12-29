@@ -47,6 +47,16 @@ env -i TMPDIR="$tmp" HOME="$tmp/home" PATH="$tmp/guard:/usr/bin:/bin" ROOT="$roo
         cd src
         [[ $CARGO_HOME == "$expected_home" && :$PATH: == *":$expected_home/bin:"* ]]
     )
+    stage="unregistered Cargo"
+    (
+        unset CARGO
+        export PATH="$ROOT/bin:$PATH:$HOME/.cargo/bin"
+        "$ROOT/target/host/bin/cargo" rustle run --offline \
+            --target-dir "$TMPDIR/unregistered-target" >unregistered 2>unregistered.log
+        grep -Fxq 42 unregistered
+        test -d unregistered-target/rustle
+    )
+    stage=activation
     [[ $HOME == "$TMPDIR/home" && ! -v CARGO_HOME ]]
     source "$ROOT/tools/activate-portable.sh"
     [[ $CARGO -ef "$ROOT/target/host/bin/cargo" && $(command -v cargo) -ef $CARGO ]]
@@ -99,7 +109,8 @@ events = json.loads(Path("events.json").read_text())["traceEvents"]
 if not {"entry", "return"} <= {e["cat"] for e in events if "answer" in e["name"]}:
     raise SystemExit("Missing relocated function trace")
 
-for log, route in (("build.log", "Cargo"), ("native.log", "direct native"), ("python.log", "direct Python")):
+for log, route in (("build.log", "Cargo"), ("unregistered.log", "unregistered Cargo"),
+                   ("native.log", "direct native"), ("python.log", "direct Python")):
     records = [json.loads(line[8:]) for line in Path(log).read_text().splitlines()
                if line.startswith("rustle: {")]
     if (not records

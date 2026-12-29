@@ -40,6 +40,36 @@ RUSTLE_STAGE0_CODEGEN=nightly expect_bootstrap_error 1 "" 'Rebuilding host std r
 RUSTLE_STAGE0_CODEGEN=nightly expect_bootstrap_error 0 "$seed" 'Nightly codegen conflicts'
 RUSTLE_STAGE0_CODEGEN=invalid expect_bootstrap_error 0 "" 'Expected RUSTLE_STAGE0_CODEGEN'
 expect_bootstrap_error 2 "$seed" 'Expected RUSTLE_REBUILD_HOST_STD=0 or 1'
+# A standalone sysroot build must isolate native dependencies even without
+# the portable builder. Stop at Cargo after checking its environment.
+(
+    host="$work/standalone"
+    src="$host/lib/rustlib/src/rust/library"
+    mkdir -p "$host/bin" "$src"/{sysroot,vendor,core/src/cmp,portable-simd/crates/core_simd/src/vendor}
+    touch "$src/sysroot/Cargo.toml" "$src/portable-simd/crates/core_simd/src/vendor/x86.rs"
+    echo 'is_bytewise_comparable!(bool, char, super::Ordering, crate::ascii::Char);' >"$src/core/src/cmp/bytewise.rs"
+    cat >"$host/bin/rustc" <<'SH'
+#!/usr/bin/env bash
+if [[ $1 == --print ]]; then dirname "$(dirname "$0")"; else echo 'Cranelift version: probe'; fi
+SH
+    cat >"$host/bin/cargo" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $1 == build && $RUSTC_WRAPPER == */clif-rustc ]]
+[[ $HOST_CC == gcc && $CC_x86_64_unknown_linux_gnu == gcc && $TARGET_AR == gcc-ar ]]
+[[ $LD == ld.bfd && -z $LDFLAGS && -z $CFLAGS ]]
+exit 73
+SH
+    chmod +x "$host/bin/"{rustc,cargo}
+    backend="$host/librustc_codegen_cranelift.so"
+    touch "$backend"
+    "$host/bin/rustc" -vV >"$backend.rustc-version"
+    status=0
+    HOST_CC=clang CC_x86_64_unknown_linux_gnu=clang TARGET_AR=llvm-ar LD=ld.lld \
+        CFLAGS=-flto LDFLAGS=-fuse-ld=lld RUSTLE_STD_RUSTC="$host/bin/rustc" \
+        RUSTLE_CLIF_BACKEND="$backend" "$tools/build-sysroot.sh" "$work/standalone-std" || status=$?
+    [[ $status == 73 && ! -e "$work/standalone-std" ]]
+)
 # Exercise the portable builder with an offline workspace and default
 # rustup proxies unavailable. Keep the full sysroot build in its own job.
 (

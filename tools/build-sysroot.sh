@@ -130,7 +130,10 @@ STAGE
 cd "$tmp/library"
 # Optimizing the proc_macro bridge takes several minutes on debug Cranelift.
 # Keep runtime libraries optimized and lower the compiler-only bridge at O0.
-"$host/bin/cargo" build --locked --offline --quiet --release -j "${JOBS:-2}" \
+# The compiler wrapper selects BFD for Rust links. Give native build scripts
+# the same GNU tools as a portable rebuild, including standalone invocations.
+source "$repo/tools/host-seed.sh"
+rustle_with_gnu_tools "$target" "$host/bin/cargo" build --locked --offline --quiet --release -j "${JOBS:-2}" \
     --config 'profile.release.package.proc_macro.opt-level=0' \
     --manifest-path sysroot/Cargo.toml --features backtrace,panic-unwind \
     --target "$target" -Zembed-metadata=no --message-format=json-render-diagnostics > "$tmp/artifacts"
@@ -155,7 +158,6 @@ if [[ $mode == host ]]; then
     export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     ldd ./dynamic >deps
     grep -Fq "=> $lib/libstd-" deps
-    source "$repo/tools/host-seed.sh"
     if rustle_unexpected_libraries deps; then
         echo "Unexpected dependency in the new host libraries" >&2
         exit 1

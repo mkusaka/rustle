@@ -59,7 +59,15 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
             (z.dylib_lto, "-Zdylib-lto"),
             (z.split_lto_unit == Some(true), "-Zsplit-lto-unit"),
             (!z.autodiff.is_empty(), "-Zautodiff"),
-            (!z.offload.is_empty(), "-Zoffload"),
+            // HostMetadata is implemented entirely by rustc_interface
+            // and rustc_monomorphize. It skips codegen and linking, and
+            // the writer consumes only the first manifest path.
+            (!z.offload.is_empty() && !(matches!(z.offload.as_slice(),
+                [rustc_session::config::Offload::HostMetadata(path)] if !path.is_empty())
+                && sess.opts.output_types.contains_key(&OutputType::Metadata)
+                && sess.opts.output_types.keys().all(|kind| {
+                    matches!(kind, OutputType::Metadata | OutputType::DepInfo)
+                })), "-Zoffload"),
             (!z.llvm_plugins.is_empty(), "-Zllvm-plugins"),
             (!z.llvm_module_flag.is_empty(), "-Zllvm-module-flag"),
             (z.llvm_time_trace, "-Zllvm-time-trace"),
