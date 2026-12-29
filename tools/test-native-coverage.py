@@ -31,8 +31,8 @@ with tempfile.TemporaryDirectory() as tmp:
     (root / "probe.rs").write_text(source)
     env = dict(os.environ, RUSTC_BOOTSTRAP="1", RUSTLE_COVERAGE_DIR=tmp)
 
-    def run(*cmd):
-        subprocess.run(cmd, cwd=root, env=env, check=True, timeout=120)
+    def run(*cmd, cwd=root):
+        subprocess.run(cmd, cwd=cwd, env=env, check=True, timeout=120)
 
     run("gcc", "-Wall", "-Wextra", "-Werror", "-fPIC", "-c",
         tools / "native-coverage.c", "-o", "collector.o")
@@ -227,3 +227,75 @@ fn main() {
             expected.append((b"b", 1, 1))
         if actual != expected or f"BRF:{2 * len(expected)}" not in report["lcov"](root):
             raise SystemExit(f"Incorrect short-circuit counts for {level} coverage")
+
+    # Cargo compiles each member in its own working directory. Collect
+    # both from the workspace, including a real file named like a doctest.
+    fixture = "src/rustdoctest-fixtures/doctest_runner_2024.rs"
+    members = ("alpha", "beta")
+    expected = {f"{m}/{path}" for m in members for path in ("src/main.rs", fixture)}
+    for member in members:
+        directory = root / member
+        (directory / fixture).parent.mkdir(parents=True)
+        (directory / fixture).write_text("""#[inline(never)]
+fn choose(value: bool) -> u8 {
+    if value { 1 } else { 0 }
+}
+""")
+        (directory / "src/main.rs").write_text("""include!("rustdoctest-fixtures/doctest_runner_2024.rs");
+fn main() { std::hint::black_box(choose(true)); }
+""")
+    for remap in ([], ["--remap-path-prefix=" + tmp + "=."]):
+        for path in root.glob("regions.*"):
+            path.unlink()
+        for member in members:
+            run(compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Cinstrument-coverage",
+                "-Zcoverage-options=branch", "-Zno-profiler-runtime", "-Clinker=gcc",
+                "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=../collector.o",
+                "--crate-name", member, *remap, "src/main.rs", cwd=root / member)
+            run(root / member / member)
+        previous = Path.cwd()
+        try:
+            os.chdir(root)
+            raw = {Path(file["path"]) for file in report["span_report"](root)["files"]}
+            prefix = Path(".") if remap else root
+            if raw != {prefix / name for name in expected}:
+                raise SystemExit("Incorrect workspace coverage source paths")
+            files = report["span_report"](root, root)["files"]
+            names = {line[3:] for line in report["lcov"](root, root) if line.startswith("SF:")}
+        finally:
+            os.chdir(previous)
+        if names != expected or {file["path"] for file in files} != expected:
+            raise SystemExit("Missing workspace coverage after source filtering")
+        for file in files:
+            if file["path"].endswith(fixture):
+                branches = [(b["start_line"], b["true_hits"], b["false_hits"]) for b in file["branches"]]
+                if branches != [(3, 1, 0)]:
+                    raise SystemExit("Incorrect branch locations for included source")
+
+    # Reproduce rustdoc's standalone stdin protocol. Two snippets have
+    # identical crate and function names but distinct original locations.
+    for path in root.glob("regions.*"):
+        path.unlink()
+    snippet = """fn main() {
+    if std::hint::black_box(true) { std::hint::black_box(42); }
+}
+"""
+    (root / "guide.md").write_text(("```rust\n" + snippet + "```\n") * 2)
+    for offset, padding in ((-2, 3), (6, 0)):
+        doc_env = dict(env, UNSTABLE_RUSTDOC_TEST_PATH="guide.md", UNSTABLE_RUSTDOC_TEST_LINE=str(offset))
+        subprocess.run([
+            compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Cinstrument-coverage",
+            "-Zcoverage-options=branch", "-Zno-profiler-runtime", "-Clinker=gcc",
+            "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=collector.o",
+            "--remap-path-prefix=" + tmp + "=/project", "--remap-path-scope=coverage",
+            "--crate-name", "snippet", "-o", "snippet", "-",
+        ], input=("\n" * padding + snippet).encode(), cwd=root, env=doc_env, check=True, timeout=120)
+        run("./snippet")
+    lines = set(report["lcov"](root))
+    if not {"SF:/project/guide.md", "FNDA:1,snippet::main@2", "FNDA:1,snippet::main@7",
+            "FNF:2", "FNH:2", "DA:3,1", "DA:8,1"} <= lines:
+        raise SystemExit("Incorrect standalone doctest source lines or function counts")
+    files = report["span_report"](root)["files"]
+    if len(files) != 1 or [(b["start_line"], b["true_hits"], b["false_hits"])
+                           for b in files[0]["branches"]] != [(3, 1, 0), (8, 1, 0)]:
+        raise SystemExit("Incorrect standalone doctest branch offsets")

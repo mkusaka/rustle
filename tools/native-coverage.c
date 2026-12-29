@@ -28,7 +28,8 @@ static const char *profile_dir(void) {
         dir = path;
         pos = (uintptr_t)nul + 1;
     }
-    return dir;
+    // Bare -Cprofile-generate writes in the workload's current directory.
+    return dir ? dir : ".";
 }
 
 static int make_dirs(char *path) {

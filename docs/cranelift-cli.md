@@ -267,7 +267,13 @@ On x86-64 GNU/Linux, a backend with `(rustle-static-reloc-v1)` accepts
 data addresses use absolute relocations. Link such objects into a non-PIE
 executable with `gcc -no-pie`. Use the default PIC model for shared libraries.
 This flag controls address generation. It does not select a static C runtime.
-Quick can still compile relocation-free scalar leaves in either mode.
+Quick can still compile relocation-free scalar leaves in all three modes.
+The staged backend supports only the small code model and global-dynamic
+TLS. It checks the final model settings before emitting metadata or code.
+
+For position-independent executables, use the default PIC model or specify
+`-Crelocation-model=pie`. Both use PIC addressing and let rustc select the
+executable link mode. For example, run `RUSTFLAGS=-Crelocation-model=pie cargo rustle run`.
 
 ## Generating documentation
 
@@ -351,6 +357,18 @@ one-based line numbers and zero-based UTF-8 byte offsets within each line.
 The end position is exclusive. Branch `block` numbers match LCOV's IDs
 within the file. `evaluated` is the sum of `true_hits` and `false_hits`.
 `never_evaluated` means neither edge was taken in any recorded run.
+
+Use `--standalone-doctests` to measure each snippet in a separate process,
+including in Rust 2024 crates. This passes `--merge-doctests=no` to rustdoc
+only. Use the matching Rustle rustdoc for snippet coverage. The pinned
+upstream version reports lines one too high when it inserts an `extern crate`
+declaration. The Rustle host corrects this offset during native coverage.
+
+For standalone doctests, rustdoc supplies the original source path and a
+line offset. Function names end with `@<line>` to distinguish separate
+snippets in the same file. Byte offsets refer to the compiled snippet
+and exclude documentation comment prefixes. Merged doctests still
+measure the library calls, but the temporary runner and bundle are omitted.
 
 Use `--source-root .` before sharing a report. It includes only existing
 files inside that directory and emits relative paths. Without it, both

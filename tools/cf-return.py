@@ -156,7 +156,7 @@ replace("debuginfo/unwind.rs", "let landing_pad = u64::from(landingpad.as_offset
 
 # Generated assembly entry points and inline asm label operands can also
 # be reached indirectly. Leave user-provided global and naked asm intact.
-for anchor in ('        Self::prologue(&mut generated_asm, self.arch, may_unwind);',
+for anchor in ('        Self::prologue(&mut generated_asm, self.arch, may_unwind, rsp_cfi);',
                '                        writeln!(generated_asm, ".L{asm_name}_exit_{i}:").unwrap();'):
     pad = " " * (len(anchor) - len(anchor.lstrip()))
     emit = pad + "generated_asm.push_str(crate::rustle_endbr(self.tcx.sess));"
@@ -171,7 +171,8 @@ for spaces in (4, 12):
     text = text.replace("\n" + line, "\n" + " " * spaces
                         + "let endbr = crate::rustle_endbr(fx.tcx.sess);\n" + line)
 text = text.replace(anchor, anchor + "{endbr}").replace("{prefix}" + anchor + "{endbr}", "{prefix}" + anchor)
+text = text.replace(r"{endbr}{start}\n", r"{start}\n{endbr}")
 path.write_text(text)
 anchor = '    let name = format!("__rustle_cx16_{:016x}", hash.finish());'
 replace("intrinsics/mod.rs", anchor, anchor + "\n    let endbr = crate::rustle_endbr(fx.tcx.sess);")
-replace("intrinsics/mod.rs", ".cfi_startproc\npushq %rbx", ".cfi_startproc\n{endbr}pushq %rbx")
+replace("intrinsics/mod.rs", "{start}\npushq %rbx", "{start}\n{endbr}pushq %rbx")

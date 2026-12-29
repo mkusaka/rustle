@@ -224,7 +224,12 @@ def simd(root):
     # Cranelift does not expose an ordinary 256-bit register here.
     operations = {
         "sse.movmsk.ps": "movmskps eax, xmm0",
+        "sse2.movmsk.pd": "movmskpd eax, xmm0",
+        "sse2.pmovmskb.128": "pmovmskb eax, xmm0",
         "sse3.hadd.ps": "haddps xmm0, xmm1",
+        "sse3.hadd.pd": "haddpd xmm0, xmm1",
+        "sse3.hsub.ps": "hsubps xmm0, xmm1",
+        "sse3.hsub.pd": "hsubpd xmm0, xmm1",
         "sse2.pslli.w": "movd xmm1, edx; psllw xmm0, xmm1",
         "sse2.psrli.w": "movd xmm1, edx; psrlw xmm0, xmm1",
         "sse2.psrai.w": "movd xmm1, edx; psraw xmm0, xmm1",
@@ -472,6 +477,12 @@ def simd(root):
         let int32 = |ty| ty == fx.tcx.types.i32 || ty == fx.tcx.types.u32;
         let floats = |ty: Ty<'tcx>| ty.is_simd() &&
             ty.simd_size_and_type(fx.tcx) == (4, fx.tcx.types.f32);
+        let doubles = |ty: Ty<'tcx>| ty.is_simd() &&
+            ty.simd_size_and_type(fx.tcx) == (2, fx.tcx.types.f64);
+        let bytes = |ty: Ty<'tcx>| ty.is_simd() && {
+            let (len, elem) = ty.simd_size_and_type(fx.tcx);
+            len == 16 && (elem == fx.tcx.types.i8 || elem == fx.tcx.types.u8)
+        };
         let shift_width = match intrinsic {
             "llvm.x86.sse2.pslli.w" | "llvm.x86.sse2.psrli.w" | "llvm.x86.sse2.psrai.w" => 16,
             "llvm.x86.sse2.pslli.d" | "llvm.x86.sse2.psrli.d" | "llvm.x86.sse2.psrai.d" => 32,
@@ -492,8 +503,14 @@ def simd(root):
         let valid = match intrinsic {
             "llvm.x86.sse.movmsk.ps" =>
                 args.len() == 1 && floats(arg(0)) && int32(result),
-            "llvm.x86.sse3.hadd.ps" =>
+            "llvm.x86.sse2.movmsk.pd" =>
+                args.len() == 1 && doubles(arg(0)) && int32(result),
+            "llvm.x86.sse2.pmovmskb.128" =>
+                args.len() == 1 && bytes(arg(0)) && int32(result),
+            "llvm.x86.sse3.hadd.ps" | "llvm.x86.sse3.hsub.ps" =>
                 args.len() == 2 && floats(arg(0)) && floats(arg(1)) && floats(result),
+            "llvm.x86.sse3.hadd.pd" | "llvm.x86.sse3.hsub.pd" =>
+                args.len() == 2 && doubles(arg(0)) && doubles(arg(1)) && doubles(result),
             _ if shift_width != 0 =>
                 args.len() == 2 && ints(arg(0)) && int32(arg(1)) && ints(result),
             _ => true,
@@ -501,12 +518,12 @@ def simd(root):
         if !valid {
             fx.tcx.dcx().span_fatal(span, format!("invalid signature for {intrinsic}"));
         }
-        // Unlike MOVMSKPS and PSLLD, HADDPS is not baseline x86-64.
+        // Horizontal addition and subtraction require SSE3.
         // Honor both crate flags and the enclosing function's features.
-        if intrinsic == "llvm.x86.sse3.hadd.ps"
+        if intrinsic.starts_with("llvm.x86.sse3.h")
             && !fx.tcx.asm_target_features(fx.instance.def_id()).contains(&Symbol::intern("sse3"))
         {
-            fx.tcx.dcx().span_fatal(span, "llvm.x86.sse3.hadd.ps requires target feature sse3");
+            fx.tcx.dcx().span_fatal(span, format!("{intrinsic} requires target feature sse3"));
         }
         let memory = matches!(mode, Mode::Store | Mode::Load);
         let masked = memory || matches!(mode, Mode::Mask | Mode::MaskSae | Mode::MaskRound);
@@ -1335,6 +1352,11 @@ fn main() {{ unsafe {{ missing() }} }}
         for suffix, signature, arguments in (
             ("sse.movmsk.ps", "(x: f32) -> i32", "0.0"),
             ("sse.movmsk.ps", "(x: F) -> u8", "f"),
+            ("sse2.movmsk.pd", "(x: F) -> i32", "f"),
+            ("sse2.pmovmskb.128", "(x: W) -> i32", "w"),
+            ("sse3.hadd.pd", "(x: F, y: W) -> F", "f, w"),
+            ("sse3.hsub.ps", "(x: F, y: W) -> F", "f, w"),
+            ("sse3.hsub.pd", "(x: F, y: W) -> F", "f, w"),
             ("sse3.hadd.ps", "(x: F) -> F", "f"),
             ("sse3.hadd.ps", "(x: F, y: W) -> F", "f, w"),
             ("sse2.pslli.w", "(x: W, n: i32) -> W", "w, 3"),
@@ -1363,27 +1385,29 @@ fn main() {{
 
         # Compile only: the builder need not support SSE3. The runtime
         # fixture exercises a locally annotated function behind CPUID.
-        name = "llvm.x86.sse3.hadd.ps"
-        source = f'''
+        for suffix in ("hadd.ps", "hadd.pd", "hsub.ps", "hsub.pd"):
+            name = "llvm.x86.sse3." + suffix
+            lanes = "f64; 2" if suffix.endswith(".pd") else "f32; 4"
+            source = f'''
 #![feature(link_llvm_intrinsics, simd_ffi, repr_simd)]
 #![allow(internal_features, improper_ctypes)]
-#[repr(simd)] pub struct F([f32; 4]);
+#[repr(simd)] pub struct F([{lanes}]);
 unsafe extern "llvm-intrinsic" {{
     #[link_name = "{name}"] fn add(a: F, b: F) -> F;
 }}
 #[unsafe(no_mangle)]
 pub fn probe(a: F, b: F) -> F {{ unsafe {{ add(a, b) }} }}
 '''
-        release = ("--crate-type=lib", "-Copt-level=3", "-Ctarget-cpu=x86-64")
-        reject(name, source, f"error: {name} requires target feature sse3",
-               (*release, "-Ctarget-feature=-sse3"))
-        for flags, code in (
-            ("+sse3", source),
-            ("-sse3", source.replace("pub fn probe", '#[target_feature(enable="sse3")] pub fn probe')),
-        ):
-            subprocess.run([*cmd, "--edition=2024", *release, f"-Ctarget-feature={flags}",
-                            "--emit=obj", "-o", "hadd.o", "-"],
-                           env=env, cwd=folder, input=code, text=True, check=True)
+            release = ("--crate-type=lib", "-Copt-level=3", "-Ctarget-cpu=x86-64")
+            reject(name, source, f"error: {name} requires target feature sse3",
+                   (*release, "-Ctarget-feature=-sse3"))
+            for flags, code in (
+                ("+sse3", source),
+                ("-sse3", source.replace("pub fn probe", '#[target_feature(enable="sse3")] pub fn probe')),
+            ):
+                subprocess.run([*cmd, "--edition=2024", *release, f"-Ctarget-feature={flags}",
+                                "--emit=obj", "-o", "horizontal.o", "-"],
+                               env=env, cwd=folder, input=code, text=True, check=True)
 
         # Both assignments must reach the intrinsic. Choosing the last
         # constant in MIR would silently change the other branch's result.
@@ -1443,11 +1467,13 @@ fn main() {{
         for test in ("x86-direct", "simd", "vnni", "x86-bits", "neconvert",
                      "x86-hardware", "simd-generic", "simd-extended"):
             binary = Path(folder) / test
-            subprocess.run(
-                [*cmd, "--edition=2024", "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
-                 Path(__file__).resolve().with_name(f"test-{test}.rs"), "-o", binary],
-                env=env, cwd=folder, check=True)
-            subprocess.run([binary], cwd=folder, check=True)
+            for level in ((0, 3) if test == "x86-direct" else (0,)):
+                subprocess.run(
+                    [*cmd, "--edition=2024", f"-Copt-level={level}", "-Clinker=gcc",
+                     "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
+                     Path(__file__).resolve().with_name(f"test-{test}.rs"), "-o", binary],
+                    env=env, cwd=folder, check=True)
+                subprocess.run([binary], cwd=folder, check=True)
 
 
 if __name__ == "__main__":

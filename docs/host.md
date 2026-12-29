@@ -441,11 +441,16 @@ exception edges. The [ABI test](../tools/test-win64-unwind.rs) checks
 normal returns, cleanup order, panic payloads, register preservation and
 a nested call with a hidden result pointer at optimization levels 0 and 3.
 
-**Known control discrepancy.** In the [pinned stock compiler comparison](https://github.com/mkusaka/rustle/actions/runs/52470075861),
-the direct Win64 call that unwinds ran both destructors at level 0.
-At level 3 only the callee's destructor ran. Rustle ran both destructors
-in the expected order at both levels. This difference remains open for
-LLVM parity. This check only covers x86-64 GNU/Linux.
+**Stock compiler discrepancy on x86-64 GNU/Linux.** The [original comparison](https://github.com/mkusaka/rustle/actions/runs/52470075861)
+observed only the callee's update at optimization level 3. A reduced test
+uses separate static atomics for the caller's cleanup count and a scalar
+tag. The pinned stock compiler emitted a cleanup in the IR and ran it
+once, but the optimized Win64 unwind path read the wrong tag from RDI.
+The Win64 calling convention preserves RDI on normal return. The ELF
+unwinder can overwrite it before transferring control to the landing pad.
+The C-unwind control and the unoptimized Win64 case preserved the tag.
+Rustle checks the tag and cleanup count at both optimization levels
+without using the live value as an address.
 
 The [extended ABI checks](../tools/ffi-varargs/extended.rs) cover odd-sized
 aggregates, `f16`, `f16b`, `f128` and x86-64 Linux `long double`. Rust's
@@ -542,3 +547,23 @@ convention for both definitions and calls, including function pointers.
 Build both sides with the same backend. A separately compiled LLVM function
 can use a different register assignment. The preserve-none optimization
 itself is unavailable.
+
+## x86 interrupt entry points
+
+On x86-64 GNU/Linux the staged backend can emit ordinary
+`extern "x86-interrupt"` definitions with `-Cpanic=abort -Cno-redzone=yes`
+and the baseline x86-64 CPU. The first argument uses the hardware frame
+and must occupy 1 to 40 bytes with alignment at most 8. A second argument,
+if present, is a `u64` or `usize` error code. Calls through this ABI are
+rejected. Naked definitions and foreign symbols remain addressable.
+
+The assembly entry saves the general registers and legacy floating-point
+and SSE state before calling a private body. This assumes FXSAVE64 is
+available. Extended vector state is outside this contract. All code
+reachable from the body, including assembly and dependencies, must also
+respect the baseline and red-zone restrictions. The backend cannot
+verify these conditions across a linked image.
+
+The [object checks](../tools/test-interrupt.py) inspect emitted symbols,
+relocations, instructions and unwind tables. They do not install or execute
+an interrupt handler.

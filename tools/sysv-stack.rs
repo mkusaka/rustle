@@ -184,13 +184,15 @@ fn rustle_stack_transfer(
     stack: u64,
     align: u64,
     plan: &WideAbi,
+    cfi: bool,
 ) -> String {
     let args = plan.load_arguments();
     if align <= 16 && plan.result == 0 {
         return format!("{args}movl ${xmm}, %eax\njmp *{operand}");
     }
     let outgoing = if plan.result == 0 { stack } else { stack - 8 };
-    let frame = rustle_frame(name, outgoing, align, outgoing);
+    let frame = rustle_frame(name, outgoing, align, outgoing, cfi);
+    let restore = rustle_restore_cfa(cfi);
     let result = if plan.result == 0 {
         String::new()
     } else {
@@ -201,30 +203,37 @@ fn rustle_stack_transfer(
         )
     };
     format!(
-        ".cfi_startproc
-         movq {operand}, %r11
+        "movq {operand}, %r11
          {frame}
          {args}
          movl ${xmm}, %eax
          call *%r11
          {result}
          leave
-         .cfi_def_cfa %rsp, 8
-         .cfi_restore %rbp
-         ret
-         .cfi_endproc"
+         {restore}
+         ret"
     )
 }
 
-fn rustle_frame(name: &str, stack: u64, align: u64, size: u64) -> String {
+fn rustle_cfi_bounds(cfi: bool) -> (&'static str, &'static str) {
+    if cfi { (".cfi_startproc", ".cfi_endproc") } else { ("", "") }
+}
+
+fn rustle_restore_cfa(cfi: bool) -> &'static str {
+    if cfi { ".cfi_def_cfa %rsp, 8\n.cfi_restore %rbp" } else { "" }
+}
+
+fn rustle_frame(name: &str, stack: u64, align: u64, size: u64, cfi: bool) -> String {
     assert!(stack % 8 == 0 && size >= stack);
-    let mut frame = String::from(
+    let mut frame = String::from(if cfi {
         "pushq %rbp
          .cfi_def_cfa_offset 16
          .cfi_offset %rbp, -16
          movq %rsp, %rbp
-         .cfi_def_cfa_register %rbp",
-    );
+         .cfi_def_cfa_register %rbp"
+    } else {
+        "pushq %rbp\n         movq %rsp, %rbp"
+    });
     if size == 0 {
         return frame;
     }

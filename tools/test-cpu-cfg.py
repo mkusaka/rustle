@@ -52,7 +52,7 @@ fn main() {
 def check_models(cmd, env):
     for query, expected in (
         ("stack-protector-strategies", ["all", "strong", "none"]),
-        ("relocation-models", ["pic", "default", "static"]),
+        ("relocation-models", ["pic", "default", "pie", "static"]),
         ("tls-models", ["global-dynamic"]),
         ("code-models", ["small"]),
     ):
@@ -89,7 +89,7 @@ int main(void) {
 """)
         flags = [*cmd, "--edition=2024", "--crate-type=lib", "-Cpanic=abort",
                  "-Ztls-model=global-dynamic", "-Ccodegen-units=1"]
-        for model in ("pic", "static", "default"):
+        for model in ("pic", "pie", "static", "default"):
             subprocess.run([*flags, "--emit=obj=model.o,asm=model.s", "-Ccode-model=small",
                             f"-Crelocation-model={model}", "-"],
                            cwd=folder, input=source, text=True, env=env, check=True, timeout=120)
@@ -107,11 +107,32 @@ int main(void) {
                                cwd=folder, env=env, check=True, timeout=30)
                 subprocess.run([root / "caller"], cwd=folder, env=env, check=True, timeout=10)
 
-        bad = subprocess.run([*flags, "-Crelocation-model=static", "-Ccode-model=large",
-                              "--emit=metadata=bad.rmeta,obj=bad.o", "-"],
-                             cwd=folder, input=source, text=True, capture_output=True, env=env, timeout=60)
-        if bad.returncode != 1 or "-Ccode-model=small" not in bad.stderr or any(root.glob("bad.*")):
-            raise SystemExit("Expected an early diagnostic for static relocation with a large code model")
+        # Check rustc's own executable link as well as the C driver above.
+        # No explicit -pie here. rustc must choose the link mode itself.
+        binary = root / "pie"
+        subprocess.run([*cmd, "--edition=2024", "-Crelocation-model=pie", "-Clinker=gcc",
+                        "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
+                        "-Clink-arg=-Wl,-z,text", "-o", binary, "-"],
+                       input="static VALUE: u32 = 42; fn main() { assert_eq!(*std::hint::black_box(&VALUE), 42); }",
+                       text=True, env=env, cwd=folder, check=True, timeout=180)
+        elf = subprocess.check_output(["readelf", "-Whd", binary], text=True,
+                                      env=dict(env, LC_ALL="C"), timeout=30)
+        if (not re.search(r"^\s*Type:\s+DYN\b", elf, re.M)
+                or not re.search(r"\(FLAGS_1\).*\bPIE\b", elf) or "TEXTREL" in elf):
+            raise SystemExit("Expected a position-independent executable without text relocations")
+        subprocess.run([binary], cwd=folder, env=env, check=True, timeout=10)
+
+        for choices, diagnostic in (
+            (["-Crelocation-model=static", "-Ccode-model=large"], "-Ccode-model=small"),
+            (["-Ccode-model=medium"], "-Ccode-model=small"),
+            (["-Crelocation-model=dynamic-no-pic"], "-Crelocation-model=pic"),
+            (["-Ztls-model=local-exec"], "-Ztls-model=global-dynamic"),
+            (["-Ztls-model=initial-exec"], "-Ztls-model=global-dynamic"),
+        ):
+            bad = subprocess.run([*flags, *choices, "--emit=metadata=bad.rmeta,obj=bad.o", "-"],
+                                 cwd=folder, input=source, text=True, capture_output=True, env=env, timeout=60)
+            if bad.returncode != 1 or diagnostic not in bad.stderr or any(root.glob("bad.*")):
+                raise SystemExit(f"Expected an early diagnostic for {choices}")
 
 
 def check(compiler, backend):
@@ -161,6 +182,14 @@ def check(compiler, backend):
         if set(names) != expected or len(names) != len(expected):
             raise SystemExit(f"Unexpected --print={query} output: missing {sorted(expected - set(names))}, "
                              f"extra {sorted(set(names) - expected)} or duplicate entries")
+        if query == "target-cpus":
+            overridden = subprocess.check_output(
+                [*cmd, "-Ctarget-cpu=x86-64-v2", "--print=target-cpus"],
+                text=True, env=env, timeout=60)
+            for listing in (output, overridden):
+                defaults = re.findall(r"^    (\S+) +- This is the default target CPU\b", listing, re.M)
+                if defaults != ["x86-64"]:
+                    raise SystemExit("Expected only x86-64 to be marked as the target default")
         if query == "target-features":
             for name, description in (("avx2", "Rust cfg and Cranelift ISA setting"),
                                       ("aes", "Rust cfg without a separate Cranelift ISA setting")):

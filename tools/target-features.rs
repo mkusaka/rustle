@@ -121,8 +121,19 @@ fn rustle_print_target(
                 .flat_map(|(names, _)| names.split_ascii_whitespace())
                 .chain(RUSTLE_CLIF_PRESETS.iter().copied())
                 .collect();
+            // The target default is independent of a -Ctarget-cpu override.
+            let default_cpu: &str = &sess.target.cpu;
             for name in names {
-                writeln!(out, "    {name}").unwrap();
+                if name == default_cpu && !sess.target.need_explicit_cpu {
+                    writeln!(
+                        out,
+                        "    {name} - This is the default target CPU for the current build target (currently {}).",
+                        sess.target.llvm_target
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(out, "    {name}").unwrap();
+                }
             }
         }
         PrintKind::TargetFeatures => {
@@ -163,11 +174,11 @@ fn rustle_print_target(
 ",
             );
         }
-        // Both relocation modes retain the global-dynamic TLS sequence.
+        // All relocation models retain the global-dynamic TLS sequence.
         PrintKind::RelocationModels if portable => {
             out.push_str("Available relocation models:\n    pic\n    default\n");
             if sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu" {
-                out.push_str("    static\n");
+                out.push_str("    pie\n    static\n");
             }
             out.push('\n');
         }

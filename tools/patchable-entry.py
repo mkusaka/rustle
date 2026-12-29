@@ -75,11 +75,11 @@ replace(driver, anchor, """                if let Some(pad) = entry_pad {
 """ + anchor)
 anchor = "    body: &str,\n    linkage: Linkage,"
 replace("abi/mod.rs", anchor, anchor + "\n    entry_pad: Option<crate::unwind_module::EntryPad>,")
-anchor = "    let frame = rustle_frame(body, plan.stack, align.max(64), offset);"
+anchor = "    let frame = rustle_frame(body, plan.stack, align.max(64), offset, cfi);"
 replace("abi/mod.rs", anchor, anchor + """
     let (prefix, entry) = entry_pad.map(|pad| pad.assembly(body)).unwrap_or_default();""")
-replace("abi/mod.rs", r"{name}:\n.att_syntax prefix\n.cfi_startproc\n{frame}\n{setup}",
-        r"{prefix}{name}:\n.att_syntax prefix\n.cfi_startproc\n{entry}{frame}\n{setup}")
+replace("abi/mod.rs", r"{name}:\n.att_syntax prefix\n{start}\n{frame}\n{setup}",
+        r"{prefix}{name}:\n.att_syntax prefix\n{start}\n{entry}{frame}\n{setup}")
 
 anchor = "        self.module.define_function_with_control_plane(func, ctx, ctrl_plane)?;"
 replace(module, anchor, """        if let Some(pad) = self.entry_pads.get_mut(&func) {

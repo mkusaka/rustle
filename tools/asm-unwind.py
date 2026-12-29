@@ -60,7 +60,21 @@ text = replace(text, '''    // FIXME use try_call once unwinding inline assembly
     }''')
 anchor = "        Self::prologue(&mut generated_asm, self.arch);"
 text = replace(text, anchor, r'''        let may_unwind = self.options.contains(InlineAsmOptions::MAY_UNWIND);
-        if may_unwind {
+        // NOSTACK alone does not rule out a temporary change of RSP.
+        // Only describe a single known instruction with register operands.
+        // No user control transfers, extra saves in the I/O block or transient
+        // RBX pushes are permitted in this frame. The call stays nounwind.
+        let rsp_cfi = !may_unwind
+            && self.arch == InlineAsmArch::X86_64
+            && self.tcx.sess.target.os == rustc_target::spec::Os::Linux
+            && self.tcx.sess.must_emit_unwind_tables()
+            && self.options.contains(InlineAsmOptions::NOSTACK)
+            && !self.options.contains(InlineAsmOptions::NORETURN)
+            && !self.registers.contains(&Some(InlineAsmReg::X86(X86InlineAsmReg::bx)))
+            && self.stack_slots_clobber.iter().all(Option::is_none)
+            && self.registers.iter().all(Option::is_some)
+            && rustle_stack_neutral(self.template);
+        if may_unwind || rsp_cfi {
             generated_asm.push_str("    .cfi_startproc\n");
         }
 ''' + anchor + r'''
@@ -83,16 +97,16 @@ text = replace(text, anchor, r'''            if may_unwind {
 ''' + anchor)
 anchor = "            Self::epilogue_noreturn(&mut generated_asm, self.arch);\n        }"
 text = replace(text, anchor, anchor + r'''
-        if may_unwind {
+        if may_unwind || rsp_cfi {
             generated_asm.push_str("    .cfi_endproc\n");
         }''')
 # Keep unwind state valid at instruction boundaries inside the prologue
 # and epilogue, including the RET after RBP has already been restored.
 for method in ("prologue", "epilogue"):
     text = replace(text, f"Self::{method}(&mut generated_asm, self.arch);",
-                   f"Self::{method}(&mut generated_asm, self.arch, may_unwind);")
+                   f"Self::{method}(&mut generated_asm, self.arch, may_unwind, rsp_cfi);")
     text = replace(text, f"fn {method}(generated_asm: &mut String, arch: InlineAsmArch)",
-                   f"fn {method}(generated_asm: &mut String, arch: InlineAsmArch, may_unwind: bool)")
+                   f"fn {method}(generated_asm: &mut String, arch: InlineAsmArch, may_unwind: bool, rsp_cfi: bool)")
 for instruction, cfi in (
     ("push rbp", r".cfi_def_cfa_offset 16\n    .cfi_offset rbp, -16"),
     ("mov rbp,rsp", ".cfi_def_cfa_register rbp"),
@@ -105,5 +119,37 @@ for instruction, cfi in (
         anchor += " // rbx is callee saved"
     text = replace(text, anchor, anchor +
                    f'\n                if may_unwind {{ generated_asm.push_str("    {cfi}\\n"); }}')
+    if instruction != "mov rbp,rsp":
+        row = {
+            "push rbx": r".cfi_def_cfa_offset 24\n    .cfi_offset rbx, -24",
+            "pop rbx": r".cfi_def_cfa_offset 16\n    .cfi_restore rbx",
+        }.get(instruction, cfi)
+        text = replace(text, anchor, anchor +
+                       f'\n                if rsp_cfi {{ generated_asm.push_str("    {row}\\n"); }}')
+for adjustment, offset, indent in (("-8", 32, 12), ("+8", 24, 16)):
+    anchor = f'generated_asm.push_str("    lea rsp, [rsp{adjustment}]\\n");'
+    text = replace(text, anchor, anchor + "\n" + " " * indent +
+                   f'if rsp_cfi {{ generated_asm.push_str("    .cfi_def_cfa_offset {offset}\\n"); }}')
+text += r'''
+fn rustle_stack_neutral(template: &[InlineAsmTemplatePiece]) -> bool {
+    use InlineAsmTemplatePiece::{Placeholder as Reg, String as Text};
+
+    match template {
+        [Text(op)] => matches!(op.trim_matches([' ', '\t']), "nop" | "pause" | "lfence" | "mfence" | "sfence"),
+        [Text(op), Reg { .. }] if op.ends_with([' ', '\t']) => {
+            matches!(op.trim_matches([' ', '\t']), "inc" | "dec" | "neg" | "not" | "bswap")
+        }
+        [Text(op), Reg { .. }, Text(comma), Reg { .. }]
+            if op.ends_with([' ', '\t']) && comma.trim_matches([' ', '\t']) == "," =>
+        {
+            matches!(
+                op.trim_matches([' ', '\t']),
+                "mov" | "add" | "sub" | "or" | "xor" | "and" | "cmp" | "test" | "xchg"
+            )
+        }
+        _ => false,
+    }
+}
+'''
 base.write_text(driver)
 inline.write_text(text)

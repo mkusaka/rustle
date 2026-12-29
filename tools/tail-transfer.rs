@@ -99,11 +99,14 @@ pub(crate) fn rustle_tail_exits(fx: &mut FunctionCx<'_, '_, '_>) {
         .declare_function(&name, Linkage::Import, &helper)
         .unwrap();
     let target = fx.module.declare_func_in_func(id, fx.bcx.func);
+    // The exit helper never calls out or owns a landing pad. A stack walk
+    // may need its frame, even though an exception never passes through it.
+    let (start, end) = rustle_cfi_bounds(fx.tcx.sess.must_emit_unwind_tables());
     fx.inline_asm.push_str(&format!(
         "\n.pushsection .text.{name},\"ax\",@progbits\n\
          .globl {name}\n.hidden {name}\n.type {name},@function\n\
-         {name}:\n.att_syntax prefix\n.cfi_startproc\n\
-         movq %rdi, %rax\nmovq %rsi, %rdx\nret\n.cfi_endproc\n\
+         {name}:\n.att_syntax prefix\n{start}\n\
+         movq %rdi, %rax\nmovq %rsi, %rdx\nret\n{end}\n\
          .size {name}, .-{name}\n.popsection\n"
     ));
     for inst in exits {
@@ -345,6 +348,15 @@ fn rustle_wide_tail(
     (&fx.symbol_name, fx.cgu_name.as_str(), fx.inline_asm_index).hash(&mut hash);
     fx.inline_asm_index += 1;
     let name = format!("__rustle_wide_tail_{:016x}", hash.finish());
+    // The jump retires the entry frame before the destination executes.
+    // Describe that frame from the first byte (including an IBT marker).
+    let cfi = fx.tcx.sess.must_emit_unwind_tables();
+    let (start, end) = if cfi {
+        (".cfi_startproc\n.cfi_def_cfa %rbp,16\n.cfi_offset %rbp,-16", ".cfi_endproc")
+    } else {
+        ("", "")
+    };
+    let restore = rustle_restore_cfa(cfi);
     let mut code = String::new();
     if plan.result != 0 {
         // No result is written in this frame. Reuse the private result
@@ -390,9 +402,9 @@ fn rustle_wide_tail(
     fx.inline_asm.push_str(&format!(
         "\n.pushsection .text.{name},\"ax\",@progbits\n\
          .globl {name}\n.hidden {name}\n.type {name},@function\n\
-         {name}:\n.att_syntax prefix\n.cfi_startproc\n\
-         .cfi_def_cfa %rbp,16\n.cfi_offset %rbp,-16\n{code}\n\
-         leave\n.cfi_def_cfa %rsp,8\n.cfi_restore %rbp\njmp *%r11\n.cfi_endproc\n\
+         {name}:\n.att_syntax prefix\n{start}\n\
+         {code}\n\
+         leave\n{restore}\njmp *%r11\n{end}\n\
          .size {name}, .-{name}\n.popsection\n"
     ));
     let id = fx

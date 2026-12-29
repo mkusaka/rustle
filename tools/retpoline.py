@@ -61,7 +61,7 @@ replace(abi, "fn rustle_stack_transfer(\n", "fn rustle_stack_transfer(\n    thun
 replace(abi, r'        return format!("{args}movl ${xmm}, %eax\njmp *{operand}");',
         r'''        let jump = crate::rustle_branch(thunk, "jmp", operand);
         return format!("{args}movl ${xmm}, %eax\n{jump}");''')
-anchor = "    let frame = rustle_frame(name, outgoing, align, outgoing);"
+anchor = "    let frame = rustle_frame(name, outgoing, align, outgoing, cfi);"
 replace(abi, anchor, anchor + """
     let call = crate::rustle_branch(thunk, "call", "%r11");""")
 replace(abi, "         call *%r11\n", "         {call}\n")

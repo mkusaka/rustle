@@ -12,6 +12,14 @@ struct Floats([f32; 4]);
 
 #[repr(simd)]
 #[derive(Clone, Copy)]
+struct Doubles([f64; 2]);
+
+#[repr(simd)]
+#[derive(Clone, Copy)]
+struct Bytes([u8; 16]);
+
+#[repr(simd)]
+#[derive(Clone, Copy)]
 struct Words([u32; 4]);
 
 #[repr(simd)]
@@ -35,6 +43,16 @@ unsafe extern "llvm-intrinsic" {
     fn right64(x: Wide, count: i32) -> Wide;
     #[link_name = "llvm.x86.sse.movmsk.ps"]
     fn mask(x: Floats) -> i32;
+    #[link_name = "llvm.x86.sse2.movmsk.pd"]
+    fn mask_pd(x: Doubles) -> i32;
+    #[link_name = "llvm.x86.sse2.pmovmskb.128"]
+    fn mask_bytes(x: Bytes) -> i32;
+    #[link_name = "llvm.x86.sse3.hsub.ps"]
+    fn hsub(x: Floats, y: Floats) -> Floats;
+    #[link_name = "llvm.x86.sse3.hadd.pd"]
+    fn hadd_pd(x: Doubles, y: Doubles) -> Doubles;
+    #[link_name = "llvm.x86.sse3.hsub.pd"]
+    fn hsub_pd(x: Doubles, y: Doubles) -> Doubles;
     #[link_name = "llvm.x86.sse3.hadd.ps"]
     fn hadd(x: Floats, y: Floats) -> Floats;
     #[link_name = "llvm.x86.sse2.pslli.d"]
@@ -49,7 +67,7 @@ unsafe extern "llvm-intrinsic" {
 fn horizontal() {
     let a = Floats(black_box([1.0, 2.0, -1.0, -8.0]));
     let b = Floats(black_box([3.0, 4.0, 0.5, 5.0]));
-    // SAFETY: SSE3 is enabled and both views have four f32 lanes.
+    // SAFETY: SSE3 is enabled and each pair of views has matching lanes.
     unsafe {
         let direct: [f32; 4] = transmute(hadd(a, b));
         let public: [f32; 4] = transmute(_mm_hadd_ps(
@@ -58,6 +76,24 @@ fn horizontal() {
         ));
         assert_eq!(direct, [3.0, -9.0, 7.0, 5.5]);
         assert_eq!(direct, public);
+        let direct: [f32; 4] = transmute(hsub(a, b));
+        let public: [f32; 4] = transmute(_mm_hsub_ps(
+            transmute::<Floats, __m128>(a),
+            transmute::<Floats, __m128>(b),
+        ));
+        assert_eq!(direct, [-1.0, 7.0, -1.0, -4.5]);
+        assert_eq!(direct, public);
+
+        let x = Doubles(black_box([1.5, 3.0]));
+        let y = Doubles(black_box([-4.0, -0.5]));
+        let a = transmute::<Doubles, __m128d>(x);
+        let b = transmute::<Doubles, __m128d>(y);
+        let sum: [f64; 2] = transmute(hadd_pd(x, y));
+        let diff: [f64; 2] = transmute(hsub_pd(x, y));
+        assert_eq!(sum, [4.5, -4.5]);
+        assert_eq!(diff, [-1.5, -3.5]);
+        assert_eq!(sum, transmute::<__m128d, [f64; 2]>(_mm_hadd_pd(a, b)));
+        assert_eq!(diff, transmute::<__m128d, [f64; 2]>(_mm_hsub_pd(a, b)));
     }
 }
 
@@ -73,6 +109,22 @@ fn main() {
                 mask(input),
                 _mm_movemask_ps(transmute::<Floats, __m128>(input))
             );
+        }
+        for n in 0..4 {
+            let input = Doubles(black_box(std::array::from_fn(|i| {
+                if n & (1 << i) != 0 { -0.0 } else { 0.0 }
+            })));
+            assert_eq!(mask_pd(input), n);
+            let public = _mm_movemask_pd(transmute::<Doubles, __m128d>(input));
+            assert_eq!(mask_pd(input), public);
+        }
+        for n in [0, 1, 0x8000, 0x5aa5, 0xffff] {
+            let input = Bytes(black_box(std::array::from_fn(|i| {
+                if n & (1 << i) != 0 { 0x80 } else { 0x7f }
+            })));
+            assert_eq!(mask_bytes(input), n);
+            let public = _mm_movemask_epi8(transmute::<Bytes, __m128i>(input));
+            assert_eq!(mask_bytes(input), public);
         }
         let x = black_box([0, 1, 0x8000_0001, u32::MAX]);
         let h = black_box([0, 1, 2, 7, 0x7fff, 0x8000, 0x8001, u16::MAX]);
