@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare shlex library tests on pinned nightly and the staged Ohm Rustle host.
+"""Compare published Cargo tests on pinned nightly and the staged Ohm Rustle host.
 
 Cold means a new empty Cargo target, warm means all Cargo artifacts are fresh.
 Touched means Cargo rebuilt after only src/lib.rs changed its timestamp.
@@ -23,7 +23,9 @@ TOOLS = Path(__file__).resolve().parent
 BENCH = runpy.run_path(str(TOOLS / "bench-crate.py"))
 TARGET = BENCH["TARGET"]
 invoke = BENCH["invoke"]
-VERSION, CHECKSUM, (TEST,) = BENCH["PACKAGES"]["shlex"]
+BENCH["PACKAGES"]["semver"] = (
+    "1.0.27", "d767eb0aabc880b29956c35734170f26ed551a859dbd361d140cdbeca61ab1e2",
+    [["test", "--test", "test_version_req"]])
 NIGHTLY = b"8eb778d04094d3af4b26580cab327e0413eb1e02"
 OHM = b"0b38077174b1df40ae83c6f02897361f5af1d321"
 
@@ -37,8 +39,7 @@ def host(root, plugin, work, tuned=None):
     cargo = root / "bin/cargo"
     rustc = root / "bin/rustc"
     lib = root / "lib/rustlib" / TARGET
-    # shlex has no external dependencies. Keep user Cargo config, wrappers,
-    # build caches and instrumentation outside both measured environments.
+    # Keep user Cargo config, wrappers, caches and instrumentation outside timed builds.
     env = dict(PATH=f"{root}/bin:/usr/bin:/bin", HOME=str(work),
                CARGO_HOME=str(work / ("ohm-home" if plugin else "nightly-home")), LC_ALL="C", RUSTC=str(rustc),
                LD_LIBRARY_PATH=f"{root}/lib:{lib}/lib")
@@ -67,7 +68,15 @@ def host(root, plugin, work, tuned=None):
     return cargo, env
 
 
-def archive(work, cargo, env):
+def fetch_env(env):
+    # Allow ordinary registry proxies only while preparing the archive
+    # and lockfile. Keep them out of every --frozen measurement.
+    return dict(env, **{k: v for k, v in os.environ.items()
+                        if k.lower() in ("https_proxy", "http_proxy", "no_proxy", "all_proxy")})
+
+
+def archive(work, cargo, env, package):
+    version = BENCH["PACKAGES"][package][0]
     # Reuse the existing checksum verifier. Populate the cache with the
     # pinned executable directly so a rustup proxy isn't required.
     cache = dict(os.environ)
@@ -75,12 +84,12 @@ def archive(work, cargo, env):
         cache["CARGO_HOME"] = str(Path(cache["CARGO_HOME"]).absolute())
     lookup = BENCH["package"]
     try:
-        return lookup("shlex", work, cache, False)
+        return lookup(package, work, cache, False)
     except RuntimeError:
-        fetch = dict(env, HOME=str(Path.home()),
+        fetch = dict(fetch_env(env), HOME=str(Path.home()),
                      CARGO_HOME=cache.get("CARGO_HOME", str(Path.home() / ".cargo")))
-        invoke(work, [cargo, "info", f"shlex@{VERSION}"], fetch, "fetch shlex")
-        return lookup("shlex", work, cache, False)
+        invoke(work, [cargo, "info", f"{package}@{version}"], fetch, f"fetch {package}")
+        return lookup(package, work, cache, False)
 
 
 def touch(path):
@@ -93,9 +102,9 @@ def touch(path):
         os.utime(path)
         if path.stat().st_mtime_ns > threshold:
             break
-        require(time.monotonic() < deadline, "shlex source timestamp did not advance")
+        require(time.monotonic() < deadline, "crate source timestamp did not advance")
         time.sleep(0.01)
-    require(path.read_bytes() == before, "shlex source changed during touch")
+    require(path.read_bytes() == before, "crate source changed during touch")
 
 
 # These are wall-time intervals. The driver and Rustle intervals overlap,
@@ -145,16 +154,19 @@ def check_std(executable, env, dynamic):
     needed = re.findall(rb"\(NEEDED\)[^\n]*\[(libstd-[a-zA-Z0-9_]+\.so)\]", output)
     lib = Path(env["RUSTC"]).parent.parent / "lib/rustlib" / TARGET / "lib"
     require(len(needed) == int(dynamic) and all((lib / name.decode()).is_file() for name in needed),
-            "unexpected shlex target std linkage")
+            "unexpected crate target std linkage")
 
 
-def sample(mode, tools, source, target, phase, profile=False, check_linkage=False):
+def sample(mode, tools, source, target, phase, profile=False, check_linkage=False, package="shlex"):
     cargo, env = tools
     label = f"{mode} {phase}"
-    lib = BENCH["source_path"](source, TEST)
+    command_args, = BENCH["PACKAGES"][package][2]
+    test_src = BENCH["source_path"](source, command_args)
+    name = "test_version_req" if package == "semver" else package
+    lib = source / "src/lib.rs"
     if phase == "touched":
         touch(lib)
-    command = [cargo, *TEST, "--frozen", "--target", TARGET, "--message-format=json",
+    command = [cargo, *command_args, "--frozen", "--target", TARGET, "--message-format=json",
                "--", "--format=pretty", "--color=never"]
     if profile:
         # Keep profiling out of all timed runs, including the cold Cargo probes.
@@ -175,12 +187,19 @@ def sample(mode, tools, source, target, phase, profile=False, check_linkage=Fals
         elif match := re.match(rb"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored;", line):
             summaries.append(tuple(map(int, match.groups())))
     require(artifacts and all(a["fresh"] == (phase == "warm") for a in artifacts) and
-            any(a["target"]["name"] == "shlex" and a["profile"]["test"] and
-                Path(a["target"]["src_path"]).resolve() == lib and
+            any(a["target"]["name"] == name and a["profile"]["test"] and
+                Path(a["target"]["src_path"]).resolve() == test_src and
                 a["executable"] and Path(a["executable"]).is_relative_to(target)
                 for a in artifacts), f"{label} unexpected Cargo artifacts or freshness")
+    if package == "semver":
+        require(len(artifacts) == 2 and any(
+            a["target"]["name"] == package and a["target"]["kind"] == ["lib"]
+            and Path(a["target"]["src_path"]).resolve() == lib for a in artifacts),
+            "missing semver library or unexpected dependency compilation")
+        require(len(tests) == 20 and all(outcome == b"ok" for _, outcome in tests),
+                "incomplete version requirement suite")
     if check_linkage:
-        executable, = [Path(a["executable"]) for a in artifacts if a["target"]["name"] == "shlex"
+        executable, = [Path(a["executable"]) for a in artifacts if a["target"]["name"] == name
                        and a["profile"]["test"] and a["executable"]]
         check_std(executable, env, mode.endswith("-dynamic"))
     passed = sum(outcome == b"ok" for _, outcome in tests)
@@ -213,17 +232,25 @@ def measure(args, work):
                                 work, args.tuned.resolve(strict=True))
     if args.prefer_dynamic:
         dynamic_pair(modes, hosts)
-    crate = archive(work, *hosts[modes[0]])
+    package = args.package
+    _, checksum, (command_args,) = BENCH["PACKAGES"][package]
+    crate = archive(work, *hosts[modes[0]], package)
     # Both copies must come from the same verified bytes even if another
     # process modifies or evicts Cargo's shared cache during the benchmark.
     snapshot = crate.read_bytes()
-    require(hashlib.sha256(snapshot).hexdigest() == CHECKSUM, "shlex cache changed during lookup")
+    require(hashlib.sha256(snapshot).hexdigest() == checksum, "crate cache changed during lookup")
     phases = ("cold", "warm", "touched")
     times = {mode: {phase: [] for phase in phases} for mode in modes}
     reference = None
     for mode in modes:
         with tarfile.open(fileobj=io.BytesIO(snapshot)) as data:
             data.extractall(work / mode, filter="data")
+        if package == "semver":
+            # Even disabled optional dependencies need a registry index
+            # entry for --frozen. Keep this fetch outside timed builds.
+            cargo, env = hosts[mode]
+            invoke(work / mode / crate.stem, [cargo, "fetch", "--locked", "--target", TARGET],
+                   fetch_env(env), "fetch semver lockfile dependencies")
     # Reuse each target for exactly one warm run and one touched rebuild.
     # Rotate the starting host across rounds to limit order bias.
     for _ in range(args.samples):
@@ -232,15 +259,15 @@ def measure(args, work):
                 for mode in modes:
                     source = work / mode / crate.stem
                     tests, ms = sample(mode, hosts[mode], source, Path(tmp) / mode, phase,
-                                       check_linkage=args.prefer_dynamic)
+                                       check_linkage=args.prefer_dynamic, package=package)
                     if reference is None:
                         reference = tests
-                    require(tests == reference, "shlex test names or outcomes differ")
+                    require(tests == reference, "crate test names or outcomes differ")
                     times[mode][phase].append(ms)
         modes.append(modes.pop(0))
     passed = sum(outcome == b"ok" for _, outcome in reference)
     for mode, runs in times.items():
-        print(json.dumps(dict(package=crate.stem, mode=mode, command=" ".join(TEST),
+        print(json.dumps(dict(package=crate.stem, mode=mode, command=" ".join(command_args),
                               mir_adapter=False, rattle_functions=0,
                               samples=args.samples, passed=passed, failed=0, ignored=len(reference) - passed,
                               cold_median_ms=round(statistics.median(runs["cold"]), 2),
@@ -252,8 +279,9 @@ def measure(args, work):
             for mode in modes:
                 for phase in ("cold", "touched"):
                     tests, _ = sample(mode, hosts[mode], work / mode / crate.stem,
-                                      Path(tmp) / mode, phase, profile=True, check_linkage=args.prefer_dynamic)
-                    require(tests == reference, "profiled shlex tests differ")
+                                      Path(tmp) / mode, phase, profile=True,
+                                      check_linkage=args.prefer_dynamic, package=package)
+                    require(tests == reference, "profiled crate tests differ")
 
 
 if __name__ == "__main__":
@@ -261,6 +289,7 @@ if __name__ == "__main__":
     parser.add_argument("driver", type=Path, metavar="DRIVER")
     parser.add_argument("plugin", type=Path, metavar="PLUGIN")
     parser.add_argument("nightly", type=Path, metavar="NIGHTLY_SEED")
+    parser.add_argument("--package", choices=("shlex", "semver"), default="shlex")
     parser.add_argument("-n", "--samples", type=int, default=6, help="cold, warm and touched runs per host")
     parser.add_argument("--tuned", type=Path, help="second version-stamped Cranelift plugin for paired runs")
     labels = parser.add_mutually_exclusive_group()

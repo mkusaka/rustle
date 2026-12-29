@@ -113,6 +113,19 @@ class Discovery(unittest.TestCase):
                     other.replace(b"linux.rs", b"other.rs")):
             self.assertFalse(match(case, [(b"", diag)], [(b"", bad)]))
 
+    def test_overflow_panic_locations(self):
+        match = runner["same_output"]
+        for case, path in [
+            ("numbers-arithmetic/overflowing-neg-nonzero.rs", b"core/src/num/nonzero.rs"),
+            ("collections/hashmap/hashmap-capacity-overflow.rs", b"hashbrown-0.17.1/src/raw.rs"),
+        ]:
+            diag = b"thread 'main' panicked at registry/" + path + b":36:40:\noverflow"
+            other = diag.replace(b"registry/", b"vendor/")
+            self.assertTrue(match(case, [(b"", diag)], [(b"", other)]))
+            for bad in (other.replace(b"36:", b"39:"), other.replace(path, b"other.rs"),
+                        other.replace(b"overflow", b"unexpected")):
+                self.assertFalse(match(case, [(b"", diag)], [(b"", bad)]))
+
     def test_hashmap_debug_output(self):
         match = runner["same_output"]
         case = "collections/hashmap/hashmap-debug-format.rs"

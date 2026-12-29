@@ -370,7 +370,10 @@ PY
     fi
     if [[ ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-crates-* ]]; then
         # The comparison compiler must stay outside isolated seed builds.
-        for package in shlex cfg-if autocfg rustc-demangle rustfilt clru aho-corasick memchr thiserror; do
+        python3 "$tools/../tests/test_bench_ohm.py"
+        python3 "$tools/bench-ohm-host.py" "$root" "$rustle" "$sysroot" --package semver ||
+            probe_failure semver
+        for package in shlex cfg-if autocfg rustc-demangle rustfilt clru aho-corasick memchr thiserror anyhow tempfile; do
             python3 "$tools/verify-cranelift.py" --ohm "$root" --control-host "$sysroot" \
                 --compare --fetch --package "$package" || probe_failure "$package"
         done

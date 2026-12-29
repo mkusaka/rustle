@@ -24,6 +24,12 @@ EXPECTED = {"hosted": 4, "features": 8, "shlex": 8, "cfg-if": 4, "autocfg": 21, 
 DEFAULT_PACKAGES = tuple(EXPECTED)
 # More expensive or hardware-specific suites require an explicit selection.
 OPTIONAL = {
+    "anyhow": ("1.0.103", "2a4385e2e34eb35d6b3efe798b9eb88096925d87726c0798709bf56d9ed84af3",
+               36, ["test", "--test", "test_autotrait", "--test", "test_boxed", "--test", "test_chain",
+                    "--test", "test_context", "--test", "test_downcast", "--test", "test_fmt",
+                    "--test", "test_repr"]),
+    "tempfile": ("3.23.0", "2d31c77bdf42a745371d260a26ca7163f1e0924b64afa0b688e61b5a9fa02f16",
+                 28, ["test", "--test", "tempdir", "--test", "spooled"]),
     "serde_json": ("1.0.145", "402a6f66d8c709116cf22f558eab210f5a50187f702eb4d7e5ef38d9a7f1c79c",
                    94, ["test", "--test", "test", "--test", "stream",
                         "--features", "raw_value,float_roundtrip"]),
@@ -39,7 +45,7 @@ OPTIONAL = {
     "clru": ("0.6.3", "197fd99cb113a8d5d9b6376f3aa817f32c1078f2343b714fff7d2ca44fdf67d5",
              51, ["test"]),
 }
-DERIVES = {"thiserror": "thiserror-impl", "serde_json": "serde_derive"}
+DERIVES = {"anyhow": "thiserror-impl", "thiserror": "thiserror-impl", "serde_json": "serde_derive"}
 for name, (version, checksum, count, command) in OPTIONAL.items():
     BENCH["PACKAGES"][name] = (version, checksum, [command])
     EXPECTED[name] = count
@@ -101,9 +107,13 @@ def audit_loader(logs, strict, *, rebuilding=False, doctest_pid=None, doctest_to
                         raw = line.split(marker, 1)[1].strip()
                         name = raw.rsplit("/", 1)[-1]
                         names.add(name)
-                        if build_script and names is programs and name == "build-script-build":
-                            directory = Path(raw).parent.name
-                            if re.fullmatch(re.escape(build_script) + r"-[0-9a-f]+", directory):
+                        if build_script and names is programs:
+                            # Cargo 1.100 introduced per-unit build directories.
+                            # Keep the package boundary exact in both layouts.
+                            package = re.escape(build_script)
+                            if re.search(r"(?:^|/)build/" + package +
+                                         r"(?:/[0-9a-f]+/out/build_script_build|-[0-9a-f]+/build-script-build)\Z",
+                                         raw):
                                 ran_build_script = True
                         if stages is not None or doctest_pid is not None:
                             pid = line.partition(":")[0].strip()
@@ -340,22 +350,28 @@ def validate(opts):
             elif name in OPTIONAL:
                 args = OPTIONAL[name][3]
             # memchr runs generated packed-pair tests after an optimized build.
+            script = name if ohm and name in ("anyhow", "serde_json") else None
             stdout, row = run(src, package_env, args, strict=opts.strict_host,
                               timeout=1800 if name == "memchr" else 900,
                               proc_macro=DERIVES.get(name) if ohm else None,
-                              build_script=name if ohm and name == "serde_json" else None)
+                              build_script=script)
             if name == "autocfg":
                 row["targets"] = ["lib", "no_std", "tests"]
-            elif name in DERIVES:
+            elif name in DERIVES or name == "tempfile":
                 row["targets"] = [args[i + 1] for i, arg in enumerate(args) if arg == "--test"]
-                if ohm:
+                if ohm and name in DERIVES:
                     row["proc_macro_loaded"] = DERIVES[name]
+                if script:
+                    row["build_script"] = script
                 if name == "serde_json":
                     row["features"] = ["raw_value", "float_roundtrip"]
-                    if ohm:
-                        row["build_script"] = name
-                    for test in ("test_roundtrip_f64", "test_borrowed_raw_value", "test_json_stream_newlines"):
-                        require(f"test {test} ... ok" in stdout, "missing serde_json feature or stream test")
+                required = {
+                    "serde_json": ("test_roundtrip_f64", "test_borrowed_raw_value", "test_json_stream_newlines"),
+                    "anyhow": ("test_large_alignment", "test_boxed_thiserror", "test_null_pointer_optimization"),
+                    "tempfile": ("test_rm_tempdir_threading", "dont_double_panic", "test_sparse_write_rollover"),
+                }
+                for test in required.get(name, ()):
+                    require(f"test {test} ... ok" in stdout, f"missing {name} integration test")
             elif "--lib" in args:
                 row["targets"] = ["lib"]
             if opts.portable:

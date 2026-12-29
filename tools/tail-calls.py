@@ -83,6 +83,17 @@ anchor = "        if is_call_from_compiler_builtins_to_upstream_monomorphization
 replace(anchor, """        // rustc collects tracked tail targets through their reification
         // shim. Calling it directly would add an unplanned location slot.
         let instance = if tail && instance.def.requires_caller_location(fx.tcx) {
+            if let Some(hir_id) = source_info.scope.lint_root(&fx.mir.source_scopes) {
+                fx.tcx.emit_node_lint(
+                    rustc_lint_defs::builtin::TAIL_CALL_TRACK_CALLER,
+                    hir_id,
+                    rustc_errors::DiagDecorator(|d| {
+                        let _ = d.primary_message(
+                            "tail calling a function marked with `#[track_caller]` has no special effect",
+                        ).span(source_info.span);
+                    }),
+                );
+            }
             ty::Instance::resolve_for_fn_ptr(
                 fx.tcx, fx.typing_env(), def_id, fn_args.no_bound_vars().unwrap(),
             ).unwrap()
@@ -103,6 +114,7 @@ path.write_text(text + "\n" + Path(__file__).with_name("tail-transfer.rs").read_
 # with a different feature set. Configure the x64 ISA for every CGU.
 path = path.parent.parent / "lib.rs"
 text = path.read_text()
+replace("extern crate rustc_log;", "extern crate rustc_lint_defs;\nextern crate rustc_log;")
 replace("let preserve_frame_pointer = frame_ptr !=", """// x64 return_call restores the caller stack via the frame pointer.
     let preserve_frame_pointer = sess.target.arch == rustc_target::spec::Arch::X86_64
         || frame_ptr !=""")

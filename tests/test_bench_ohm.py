@@ -69,6 +69,37 @@ class BenchOhm(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 check(self.root / "test", env, False)
 
+    def test_semver_touches_only_library_and_checks_both_units(self):
+        src = self.root / "src/lib.rs"
+        test = self.root / "tests/test_version_req.rs"
+        for path in (src, test):
+            path.parent.mkdir()
+            path.touch()
+        sample = self.bench["sample"]
+        fresh_lib = False
+
+        def invoke(cwd, command, child, label):
+            self.assertEqual(command[1:4], ["test", "--test", "test_version_req"])
+            rows = []
+            for path, kind, name in ((src, "lib", "semver"), (test, "test", "test_version_req")):
+                rows.append(json.dumps(dict(reason="compiler-artifact", fresh=path == src and fresh_lib,
+                                            target=dict(name=name, src_path=str(path), kind=[kind]),
+                                            executable=str(cwd / name) if path == test else None,
+                                            profile={"test": path == test})))
+            rows.extend(f"test case_{i} ... ok" for i in range(20))
+            rows.append("test result: ok. 20 passed; 0 failed; 0 ignored;")
+            return SimpleNamespace(stdout="\n".join(rows).encode(), stderr=b""), 15
+
+        touched = []
+        with patch.dict(sample.__globals__, invoke=invoke, touch=touched.append):
+            args = ("nightly-llvm", ("cargo", {}), self.root, self.root, "touched")
+            names, _ = sample(*args, package="semver")
+            self.assertEqual(len(names), 20)
+            self.assertEqual(touched, [src])
+            fresh_lib = True
+            with self.assertRaises(RuntimeError):
+                sample(*args, package="semver")
+
     def test_separate_profiles(self):
         source = self.root / "src/lib.rs"
         source.parent.mkdir()

@@ -124,6 +124,15 @@ python3 tools/bench-ohm-host.py "$driver" \
     "$(rustc +nightly-2026-11-13 --print sysroot)"
 ```
 
+Pass `--package semver` to benchmark the published semver 1.0.27 parser
+and version requirement matcher. The full crates CI also runs this variant.
+The command uses the default features and checks all 20 `test_version_req`
+integration tests against nightly. Cargo fetches the locked dependency
+index before timing. Timed builds compile only the library and test target.
+The touched run advances the timestamp of `src/lib.rs` without rewriting
+the source and checks that Cargo rebuilt both targets. This measures
+incremental recompilation and test execution after a timestamp change.
+
 ## Source inputs
 
 The source check uses Python 3.11+ and a local Git object database or
@@ -229,7 +238,7 @@ python3 tools/verify-cranelift.py --ohm "$OHM_DRIVER" --fetch --compare \
   --control-host "$(rustc +nightly-2026-11-13 --print sysroot)" \
   --package shlex --package cfg-if --package autocfg --package rustc-demangle \
   --package rustfilt --package clru --package aho-corasick --package memchr \
-  --package thiserror
+  --package thiserror --package anyhow --package tempfile
 ```
 
 The check verifies archive checksums and compares test names and outcomes
@@ -247,8 +256,16 @@ The thiserror 2.0.17 comparison selects 39 integration tests for display,
 conversion, error sources and transparent forwarding. The Ohm check also
 requires the compiler to load the thiserror-impl procedural macro alongside
 its driver in the same process. It excludes the compile-fail suite, whose
-diagnostics vary between compiler releases. The historical results below
-predate this addition.
+diagnostics vary between compiler releases. A [later run](https://github.com/mkusaka/rustle/actions/runs/52573425002/job/162671215525)
+matched these 39 tests and the 458 below. Two separate generic floating-point
+probes failed in that job.
+
+The suite also selects 36 anyhow 1.0.103 tests for boxed errors, context
+chains, downcasting, alignment, formatting, representation and auto traits.
+It checks that the driver loaded thiserror-impl and the anyhow build script
+ran. Another 28 tempfile 3.23.0 tests exercise directory cleanup during
+thread unwinding and the transition from memory buffers to files. These
+two packages were added after the runs reported here.
 
 [The full Ohm job](https://github.com/mkusaka/rustle/actions/runs/52528783287/job/162516555817)
 at `a64d242f0` matched all 458 selected tests against the stock LLVM

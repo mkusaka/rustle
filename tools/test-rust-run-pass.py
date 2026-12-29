@@ -699,6 +699,8 @@ def same_output(name, actual, expected):
             messages.append(stderr.replace(diagnostic, b"<checked bounds failure>\n"))
         return messages[0] == messages[1]
     panic_sources = {
+        "collections/hashmap/hashmap-capacity-overflow.rs": b"hashbrown-0.17.1/src/raw.rs",
+        "numbers-arithmetic/overflowing-neg-nonzero.rs": b"core/src/num/nonzero.rs",
         "io-checks/write-macro-error.rs": b"core/src/io/write.rs",
         "iterators/iter-step-overflow-debug.rs": b"core/src/iter/range.rs",
         "iterators/iter-sum-overflow-debug.rs": b"core/src/iter/traits/accum.rs",
