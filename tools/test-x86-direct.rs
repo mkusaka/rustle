@@ -414,6 +414,80 @@ fn vector_tests() {
     }
 }
 
+// The legacy x86 horizontal names are used by core_arch and coresimd.
+// Compute the expected result per 128-bit half without calling stdarch.
+macro_rules! packed_horizontal {
+    ($name:literal, $ty:ty, $lanes:literal, $a:expr, $b:expr, $expected:expr) => {{
+        #[repr(simd)]
+        struct V([$ty; $lanes]);
+        unsafe extern "llvm-intrinsic" {
+            #[link_name = concat!("llvm.x86.", $name)]
+            fn op(a: V, b: V) -> V;
+        }
+        // SAFETY: Each caller checks the CPU feature and both types have equal size.
+        let result: [$ty; $lanes] = unsafe { transmute(op(V(black_box($a)), V(black_box($b)))) };
+        assert_eq!(result, $expected, $name);
+    }};
+}
+
+#[target_feature(enable = "sse3")]
+fn alternating() {
+    packed_horizontal!("sse3.addsub.ps", f32, 4, [1., 2., 3., 4.], [5.; 4], [-4., 7., -2., 9.]);
+    packed_horizontal!("sse3.addsub.pd", f64, 2, [1., 2.], [5.; 2], [-4., 7.]);
+}
+
+#[target_feature(enable = "avx")]
+fn horizontal_avx() {
+    let x = [1., 2., 3., 4., 5., 6., 7., 8.];
+    let y = [10., 20., 30., 40., 50., 60., 70., 80.];
+    packed_horizontal!("avx.hadd.ps.256", f32, 8, x, y, [3., 7., 30., 70., 11., 15., 110., 150.]);
+    packed_horizontal!("avx.hsub.ps.256", f32, 8, x, y, [-1., -1., -10., -10., -1., -1., -10., -10.]);
+    packed_horizontal!("avx.addsub.ps.256", f32, 8, x, y, [-9., 22., -27., 44., -45., 66., -63., 88.]);
+    let a = [1., 2., 3., 4.];
+    let b = [10., 20., 30., 40.];
+    packed_horizontal!("avx.hadd.pd.256", f64, 4, a, b, [3., 30., 7., 70.]);
+    packed_horizontal!("avx.hsub.pd.256", f64, 4, a, b, [-1., -10., -1., -10.]);
+    packed_horizontal!("avx.addsub.pd.256", f64, 4, a, b, [-9., 22., -27., 44.]);
+}
+
+macro_rules! integer_pairs {
+    ($name:literal, $ty:ty, $lanes:literal, $op:ident) => {{
+        let a: [$ty; $lanes] = std::array::from_fn(|i| match i % 4 {
+            0 => <$ty>::MAX,
+            2 => <$ty>::MIN,
+            _ => i as $ty,
+        });
+        let b = a.map(|v| !v);
+        let block = 16 / size_of::<$ty>();
+        let expected: [$ty; $lanes] = std::array::from_fn(|i| {
+            let src = if i % block < block / 2 { a } else { b };
+            let j = (i / block) * block + (i % (block / 2)) * 2;
+            src[j].$op(src[j + 1])
+        });
+        packed_horizontal!($name, $ty, $lanes, a, b, expected);
+    }};
+}
+
+#[target_feature(enable = "ssse3")]
+fn horizontal_ssse3() {
+    integer_pairs!("ssse3.phadd.w.128", i16, 8, wrapping_add);
+    integer_pairs!("ssse3.phadd.d.128", i32, 4, wrapping_add);
+    integer_pairs!("ssse3.phadd.sw.128", i16, 8, saturating_add);
+    integer_pairs!("ssse3.phsub.w.128", i16, 8, wrapping_sub);
+    integer_pairs!("ssse3.phsub.d.128", i32, 4, wrapping_sub);
+    integer_pairs!("ssse3.phsub.sw.128", i16, 8, saturating_sub);
+}
+
+#[target_feature(enable = "avx2")]
+fn horizontal_avx2() {
+    integer_pairs!("avx2.phadd.w", i16, 16, wrapping_add);
+    integer_pairs!("avx2.phadd.d", i32, 8, wrapping_add);
+    integer_pairs!("avx2.phadd.sw", i16, 16, saturating_add);
+    integer_pairs!("avx2.phsub.w", i16, 16, wrapping_sub);
+    integer_pairs!("avx2.phsub.d", i32, 8, wrapping_sub);
+    integer_pairs!("avx2.phsub.sw", i16, 16, saturating_sub);
+}
+
 #[target_feature(enable = "sse3")]
 fn horizontal() {
     let a = Floats(black_box([1.0, 2.0, -1.0, -8.0]));
@@ -728,17 +802,23 @@ fn main() {
             blend128();
         }
         if is_x86_feature_detected!("avx") {
+            horizontal_avx();
             vector_tests();
             float_masks256();
             blend256();
             float_masked_io();
         }
         if is_x86_feature_detected!("avx2") {
+            horizontal_avx2();
             integer_masked_io();
             byte_masks256();
             blend256_bytes();
         }
+        if is_x86_feature_detected!("ssse3") {
+            horizontal_ssse3();
+        }
         if is_x86_feature_detected!("sse3") {
+            alternating();
             horizontal();
         }
     }

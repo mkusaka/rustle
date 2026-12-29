@@ -229,10 +229,6 @@ def simd(root):
         "avx.movmsk.ps.256": "vmovmskps eax, ymm0",
         "avx.movmsk.pd.256": "vmovmskpd eax, ymm0",
         "avx2.pmovmskb": "vpmovmskb eax, ymm0",
-        "sse3.hadd.ps": "haddps xmm0, xmm1",
-        "sse3.hadd.pd": "haddpd xmm0, xmm1",
-        "sse3.hsub.ps": "hsubps xmm0, xmm1",
-        "sse3.hsub.pd": "hsubpd xmm0, xmm1",
         "sse2.pslli.w": "movd xmm1, edx; psllw xmm0, xmm1",
         "sse2.psrli.w": "movd xmm1, edx; psrlw xmm0, xmm1",
         "sse2.psrai.w": "movd xmm1, edx; psraw xmm0, xmm1",
@@ -458,6 +454,26 @@ def simd(root):
     for op in ("vsm4key4", "vsm4rnds4"):
         for bits, reg in ((128, "xmm"), (256, "ymm")):
             operations[f"{op}{bits}"] = f"{op} {reg}0, {reg}0, {reg}1"
+    # Older stdarch bindings use direct horizontal arithmetic intrinsics.
+    # Keep the ISA and exact lane shape beside each fixed-width instruction.
+    # The SSSE3 names without .128 refer to MMX, not XMM registers.
+    for width, fp, integer in ((128, "sse3", "ssse3"), (256, "avx", "avx2")):
+        def horizontal(feature, suffix, mnemonic, bits, floating):
+            name = f"{feature}.{suffix}"
+            if width == 128:
+                operations[name] = f"{mnemonic} xmm0, xmm1"
+            else:
+                operations[name] = f"v{mnemonic} ymm0, ymm0, ymm1"
+            controls[name] = f'Pairs("{feature}", {width // bits}, {bits}, {floating})'
+
+        for op in ("hadd", "hsub", "addsub"):
+            for suffix, bits in (("ps", 32), ("pd", 64)):
+                name = f"{op}.{suffix}" + (".256" if width == 256 else "")
+                horizontal(fp, name, op + suffix, bits, "true")
+        for op in ("phadd", "phsub"):
+            for suffix, bits in (("w", 16), ("sw", 16), ("d", 32)):
+                name = f"{op}.{suffix}" + (".128" if width == 128 else "")
+                horizontal(integer, name, op + suffix, bits, "false")
     if any(f'"llvm.x86.{name}"' in text for name in operations):
         raise SystemExit("Unexpected hardware SIMD lowering, check compiler revision")
     arms = []
@@ -468,7 +484,10 @@ def simd(root):
         arms.append(f'        "llvm.x86.{name}" => ("{op}", Mode::{mode}),')
     replace(entry, r"""
     #[derive(Clone, Copy)]
-    enum Mode { Plain, Mask, MaskRound, MaskSae, Load, Store, Byte, Compare, Current, Sae, Round }
+    enum Mode {
+        Plain, Mask, MaskRound, MaskSae, Load, Store, Byte, Compare, Current, Sae, Round,
+        Pairs(&'static str, u64, u64, bool),
+    }
     let (op, mode) = match intrinsic {
 """ + "\n".join(arms) + r"""
         _ => ("", Mode::Plain),
@@ -518,13 +537,19 @@ def simd(root):
                     && arg(0).simd_size_and_type(fx.tcx) == (4, fx.tcx.types.f64) && int32(result),
             "llvm.x86.avx2.pmovmskb" =>
                 args.len() == 1 && bytes(arg(0), 32) && int32(result),
-            "llvm.x86.sse3.hadd.ps" | "llvm.x86.sse3.hsub.ps" =>
-                args.len() == 2 && floats(arg(0)) && floats(arg(1)) && floats(result),
-            "llvm.x86.sse3.hadd.pd" | "llvm.x86.sse3.hsub.pd" =>
-                args.len() == 2 && doubles(arg(0)) && doubles(arg(1)) && doubles(result),
             _ if shift_width != 0 =>
                 args.len() == 2 && ints(arg(0)) && int32(arg(1)) && ints(result),
-            _ => true,
+            _ => match mode {
+                Mode::Pairs(_, lanes, bits, floating) => {
+                    let fits = |ty: Ty<'tcx>| ty.is_simd() && {
+                        let (n, elem) = ty.simd_size_and_type(fx.tcx);
+                        n == lanes && fx.layout_of(elem).size.bits() == bits
+                            && if floating { elem.is_floating_point() } else { elem.is_integral() }
+                    };
+                    args.len() == 2 && fits(arg(0)) && fits(arg(1)) && fits(result)
+                }
+                _ => true,
+            },
         };
         if !valid {
             fx.tcx.dcx().span_fatal(span, format!("invalid signature for {intrinsic}"));
@@ -533,8 +558,10 @@ def simd(root):
         let required = match intrinsic {
             "llvm.x86.avx.movmsk.ps.256" | "llvm.x86.avx.movmsk.pd.256" => Some("avx"),
             "llvm.x86.avx2.pmovmskb" => Some("avx2"),
-            _ if intrinsic.starts_with("llvm.x86.sse3.h") => Some("sse3"),
-            _ => None,
+            _ => match mode {
+                Mode::Pairs(feature, ..) => Some(feature),
+                _ => None,
+            },
         };
         if let Some(feature) = required
             && !fx.tcx.asm_target_features(fx.instance.def_id()).contains(&Symbol::intern(feature))
@@ -544,7 +571,7 @@ def simd(root):
         let memory = matches!(mode, Mode::Store | Mode::Load);
         let masked = memory || matches!(mode, Mode::Mask | Mode::MaskSae | Mode::MaskRound);
         let mut prefix = "";
-        let (args, suffix) = if memory || matches!(mode, Mode::Plain | Mode::Mask) {
+        let (args, suffix) = if memory || matches!(mode, Mode::Plain | Mode::Mask | Mode::Pairs(..)) {
             (args, String::new())
         } else {
             let (imm, args) = args.split_last().unwrap();
@@ -1699,6 +1726,10 @@ fn main() {{ unsafe {{ std::hint::black_box(classify(1., {mask})); }} }}
             ("avx.movmsk.ps.256", "(x: F) -> i32", "f"),
             ("avx.movmsk.pd.256", "(x: F) -> i32", "f"),
             ("avx2.pmovmskb", "(x: W) -> i32", "w"),
+            ("sse3.addsub.ps", "(x: F, y: W) -> F", "f, w"),
+            ("avx.hadd.ps.256", "(x: F, y: F) -> F", "f, F([0.; 4])"),
+            ("ssse3.phsub.sw.128", "(x: W, y: W) -> W", "w, W([0; 4])"),
+            ("avx2.phadd.d", "(x: W, y: W) -> W", "w, W([0; 4])"),
             ("sse3.hadd.pd", "(x: F, y: W) -> F", "f, w"),
             ("sse3.hsub.ps", "(x: F, y: W) -> F", "f, w"),
             ("sse3.hsub.pd", "(x: F, y: W) -> F", "f, w"),
@@ -1758,11 +1789,14 @@ pub fn probe(a: V) -> i32 {{ unsafe {{ mask(a) }} }}
                 if opcode not in asm:
                     raise SystemExit(f"Missing native {name} instruction at O{level}")
 
-        # Compile only: the builder need not support SSE3. The runtime
-        # fixture exercises a locally annotated function behind CPUID.
-        for suffix in ("hadd.ps", "hadd.pd", "hsub.ps", "hsub.pd"):
-            name = "llvm.x86.sse3." + suffix
-            lanes = "f64; 2" if suffix.endswith(".pd") else "f32; 4"
+        # Compile on every host. Runtime tests guard execution with CPUID.
+        for feature, suffix, lanes in (
+            ("sse3", "hadd.ps", "f32; 4"), ("sse3", "hadd.pd", "f64; 2"),
+            ("sse3", "hsub.ps", "f32; 4"), ("sse3", "hsub.pd", "f64; 2"),
+            ("sse3", "addsub.ps", "f32; 4"), ("avx", "hadd.ps.256", "f32; 8"),
+            ("ssse3", "phsub.sw.128", "i16; 8"), ("avx2", "phadd.d", "i32; 8"),
+        ):
+            name = f"llvm.x86.{feature}.{suffix}"
             source = f'''
 #![feature(link_llvm_intrinsics, simd_ffi, repr_simd)]
 #![allow(internal_features, improper_ctypes)]
@@ -1774,11 +1808,11 @@ unsafe extern "llvm-intrinsic" {{
 pub fn probe(a: F, b: F) -> F {{ unsafe {{ add(a, b) }} }}
 '''
             release = ("--crate-type=lib", "-Copt-level=3", "-Ctarget-cpu=x86-64")
-            reject(name, source, f"error: {name} requires target feature sse3",
-                   (*release, "-Ctarget-feature=-sse3"))
+            reject(name, source, f"error: {name} requires target feature {feature}",
+                   (*release, f"-Ctarget-feature=-{feature}"))
             for flags, code in (
-                ("+sse3", source),
-                ("-sse3", source.replace("pub fn probe", '#[target_feature(enable="sse3")] pub fn probe')),
+                (f"+{feature}", source),
+                (f"-{feature}", source.replace("pub fn probe", f'#[target_feature(enable="{feature}")] pub fn probe')),
             ):
                 subprocess.run([*cmd, "--edition=2024", *release, f"-Ctarget-feature={flags}",
                                 "--emit=obj", "-o", "horizontal.o", "-"],

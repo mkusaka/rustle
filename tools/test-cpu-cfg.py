@@ -406,7 +406,9 @@ extern unsigned long first(unsigned long), second(unsigned long);
 __attribute__((section(".distant"))) unsigned long other(unsigned long x) { return x + 1; }
 int main(void) { return first(41) != 42 || second(41) != 42; }
 """)
+        # Entry and body FDEs must both reach .far_text across the 2 GiB gap.
         subprocess.run([*flags, "--emit=obj=large.o,asm=large.s", "-Ccode-model=large",
+                        "-Zpatchable-function-entry=7,3",
                         "-Cforce-unwind-tables=yes", "-Crelocation-model=static", "-"],
                        cwd=folder, input=large, text=True, env=env, check=True, timeout=120)
         subprocess.run(["as", "--64", "--fatal-warnings", "large.s", "-o", "large-asm.o"],

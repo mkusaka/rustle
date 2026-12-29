@@ -190,9 +190,12 @@ It builds and runs standalone programs for the following cases.
 - [Direct x86 calls](../tools/test-x86-direct.rs) compare masks, horizontal
   arithmetic and shifts with stdarch and explicit expected values.
   They compare zero counts and saturating arithmetic with Rust scalar
-  methods, including all 65,536 byte pairs. The horizontal cases require
-  SSE3. The runner also checks that
-  malformed declarations fail compilation without producing an object.
+  methods, including all 65,536 byte pairs. Horizontal floating-point
+  operations and alternating add/subtract require SSE3 or AVX. Horizontal
+  integer add and subtract, including signed saturating 16-bit operations,
+  require SSSE3 or AVX2. The 256-bit forms handle each 128-bit half
+  independently. The runner checks that malformed declarations and missing
+  target features fail compilation without producing an object.
 - [Dot products](../tools/test-vnni.rs), [bit operations](../tools/test-x86-bits.rs)
   and [half conversions](../tools/test-neconvert.rs) exercise scalar
   lowerings with independent expected results. The bit tests also check all
