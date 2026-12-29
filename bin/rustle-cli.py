@@ -159,7 +159,10 @@ def check_clif_flags(flags, env):
                     and ("(rustle-ssp-v1)" not in markers or setting not in ("all", "strong")))
                 or (key == "emit-stack-sizes" and not disabled and "(rustle-sizes-v1)" not in markers)
                 or (key == "cf-protection" and not disabled and setting not in ("", "none")
-                    and not (setting == "return" and "(rustle-shstk-v1)" in markers))
+                    and not (setting == "return" and "(rustle-shstk-v1)" in markers)
+                    and not (setting == "branch" and "(rustle-ibt-v1)" in markers)
+                    and not (setting == "full" and "(rustle-ibt-v1)" in markers
+                             and "(rustle-shstk-v1)" in markers))
                 or (key == "patchable-function-entry" and "(rustle-pfe-v1)" not in markers
                     and re.match(r"^\+?0*[1-9]", setting))):
             raise Error(f"Cranelift does not support `{key}`. Remove this flag or select a compatible backend")

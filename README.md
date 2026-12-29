@@ -202,13 +202,15 @@ The patched Cranelift host on x86-64 GNU/Linux supports the following nightly
 options. Rebuild the compiler and its matching Rustle plugin together.
 The Cargo wrapper checks the backend version before enabling each option.
 
-- `-Zcf-protection=return` marks generated x86-64 GNU/Linux objects with
-  the SHSTK compatibility property. The flag also covers assembly in
-  the same crate. Authors must ensure their assembly is compatible.
-  GNU ld can drop the property when linking unmarked inputs such as
-  startup code or existing libraries. Runtime enforcement depends on
-  the loader, kernel and CPU. Rustle rejects wide ABI tail transfers
-  in this mode. Branch and full protection remain unsupported.
+- `-Zcf-protection=branch` emits the GNU IBT property and places
+  `ENDBR64` at generated indirect targets, including exception landing
+  thunks. Switches use direct branches. Handwritten global and naked
+  assembly must provide its own landing instructions for indirect calls.
+  `return` emits the SHSTK property and `full` combines both. The latter
+  two modes reject wide ABI tail transfers. Authors must ensure their
+  assembly is compatible. GNU ld can drop a property when linking unmarked
+  inputs such as startup code. Enforcement depends on the loader, kernel
+  and CPU.
 - `-Zinstrument-mcount=yes` inserts gprof calls in MIR functions. The
   `instrument_fn` opt-out is honored. Naked functions and assembly have
   no MIR entry hook. `-Zinstrument-mcount=fentry` instead calls

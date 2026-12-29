@@ -7,7 +7,11 @@ pub(crate) fn rustle_switch(
     value: Value,
     fallback: Block,
 ) {
-    if fx.tcx.sess.opts.cg.jump_tables && fx.bcx.func.dfg.value_type(value) != types::I128 {
+    // A CLIF br_table can jump to internal blocks without an ENDBR64.
+    if fx.tcx.sess.opts.cg.jump_tables
+        && !crate::rustle_ibt(fx.tcx.sess)
+        && fx.bcx.func.dfg.value_type(value) != types::I128
+    {
         switch.emit(&mut fx.bcx, value, fallback);
         return;
     }

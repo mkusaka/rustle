@@ -45,7 +45,6 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
             (!cg.passes.is_empty(), "-Cpasses"),
             (!sess.sanitizers().is_empty(), "-Zsanitizer"),
             (z.instrument_xray.as_ref().is_some_and(|x| !x.never), "-Zinstrument-xray"),
-            (matches!(z.cf_protection, rustc_session::config::CFProtection::Branch | rustc_session::config::CFProtection::Full), "-Zcf-protection"),
             (z.thinlto == Some(true), "-Zthinlto"),
             (z.dylib_lto, "-Zdylib-lto"),
             (z.split_lto_unit == Some(true), "-Zsplit-lto-unit"),
