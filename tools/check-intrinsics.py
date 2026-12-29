@@ -1467,6 +1467,10 @@ def verify(compiler, backend):
                 raise SystemExit(f"Expected a compile error and no object for {name}")
 
         for suffix, signature, arguments in (
+            ("fadd.v4f32", "(x: F) -> f32", "F([0.; 4])"),
+            ("fmul.v4f32", "(a: f64, x: F) -> f32", "1., F([0.; 4])"),
+            ("fminimum.v2f64", "(x: F) -> f32", "F([0.; 4])"),
+            ("fmax.v4f32", "(x: W) -> f32", "w"),
             ("add.v4i32", "(x: u32) -> u32", "1"),
             ("umax.v2i64", "(x: W) -> u64", "w"),
             ("smin.v4i32", "(x: W) -> i64", "w"),
@@ -1476,6 +1480,7 @@ def verify(compiler, backend):
             source = f'''
 #![feature(link_llvm_intrinsics, simd_ffi, repr_simd)]
 #![allow(internal_features, improper_ctypes, unused_variables)]
+#[repr(simd)] struct F([f32; 4]);
 #[repr(simd)] struct W([u32; 4]);
 unsafe extern "llvm-intrinsic" {{
     #[link_name = "{name}"] fn bad{signature};

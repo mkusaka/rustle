@@ -27,7 +27,39 @@ pub fn tail(x: u64, y: f64) -> f64 {
 pub fn excluded(x: u64, y: f64) -> f64 {
     tail(x, y)
 }
+struct Guard<'a>(&'a mut bool);
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        cleanup_marker(self.0);
+    }
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn cleanup_marker(dropped: &mut bool) {
+    *dropped = true;
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn traced_cleanup(dropped: &mut bool, fail: bool) {
+    let _guard = Guard(dropped);
+    if std::hint::black_box(fail) {
+        std::panic::panic_any(73u32);
+    }
+}
+
 fn main() {
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut dropped = false;
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        traced_cleanup(&mut dropped, true)
+    })).unwrap_err();
+    assert_eq!(caught.downcast_ref::<u32>(), Some(&73));
+    assert!(dropped);
+    dropped = false;
+    traced_cleanup(&mut dropped, false);
+    assert!(dropped);
     let handles: Vec<_> = (0..3).map(|i| std::thread::spawn(move || {
         assert_eq!(excluded(i, 0.25), i as f64 + 0.25);
     })).collect();
@@ -55,11 +87,22 @@ with tempfile.TemporaryDirectory() as tmp:
         run(*cmd, "--cfg=rustle_native_trace", "-Clink-arg=trace-hook.o", f"-Copt-level={level}")
         run("./trace")
         threads = {}
+        cleanup = []
         with raw.open("rb") as stream:
             for event in events(stream):
                 name = event["name"]
+                if name in ("traced_cleanup", "cleanup_marker"):
+                    cleanup.append((name, event["cat"]))
                 if name in ("traced", "tail", "excluded"):
                     threads.setdefault(event["tid"], []).append((name, event["cat"]))
+        expected_cleanup = [
+            ("traced_cleanup", "entry"), ("cleanup_marker", "entry"),
+            ("cleanup_marker", "return"), ("traced_cleanup", "unwind"),
+            ("traced_cleanup", "entry"), ("cleanup_marker", "entry"),
+            ("cleanup_marker", "return"), ("traced_cleanup", "return"),
+        ]
+        if cleanup != expected_cleanup:
+            raise SystemExit(f"Unexpected native trace cleanup order at O{level}")
         expected = [("tail", "entry"), ("tail", "tail"),
                     ("traced", "entry"), ("traced", "return")]
         if len(threads) != 3 or any(seq != expected for seq in threads.values()):

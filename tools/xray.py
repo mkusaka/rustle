@@ -10,7 +10,7 @@ import tempfile
 
 def events(stream):
     header = struct.Struct("<5Q")
-    kinds = ("entry", "return", "tail")
+    kinds = ("entry", "return", "tail", "unwind")
     while data := stream.read(header.size):
         if len(data) != header.size:
             raise ValueError("Truncated Rustle trace event")
@@ -20,7 +20,7 @@ def events(stream):
         name = stream.read(size)
         if len(name) != size:
             raise ValueError("Truncated Rustle trace symbol")
-        # An unwind may cross a frame without visiting a return block.
+        # An unwind can skip frames with no local cleanup entirely.
         # Instant events keep later calls readable after a caught panic.
         yield dict(name=name.decode(), cat=kinds[kind], ph="i", s="t",
                    pid=pid, tid=tid, ts=ns / 1000)
