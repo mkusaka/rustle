@@ -17,7 +17,7 @@ HOST = runpy.run_path(str(TOOLS / "bench-ohm-host.py"))
 VERIFY = runpy.run_path(str(TOOLS / "verify-cranelift.py"))
 require = HOST["require"]
 invoke = HOST["invoke"]
-VERSION = HOST["VERSION"]
+VERSION, CHECKSUM, _ = HOST["BENCH"]["PACKAGES"]["shlex"]
 
 
 def snapshot(work, cargo, env):
@@ -30,7 +30,7 @@ def snapshot(work, cargo, env):
         invoke(work, [cargo, "info", f"shlex@{VERSION}"], fetch, "fetch shlex")
         archive = lookup("shlex", work, fetch, False)
     data = archive.read_bytes()
-    require(hashlib.sha256(data).hexdigest() == HOST["CHECKSUM"], "shlex checksum mismatch")
+    require(hashlib.sha256(data).hexdigest() == CHECKSUM, "shlex checksum mismatch")
     return data
 
 

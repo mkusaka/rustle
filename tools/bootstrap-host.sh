@@ -173,6 +173,7 @@ manifest.write_text(manifest.read_text().replace("[dependencies]", "[dependencie
 PY
 python3 "$tools/host-asm.py" compiler-src/compiler
 python3 "$tools/host-bitcode.py" compiler-src/compiler
+python3 "$tools/host-gvn.py" compiler-src/compiler
 # Reuse the edges already deduplicated by items_of_instance.
 patch --batch --forward --fuzz=0 -p1 -d compiler-src/compiler < "$tools/host-mono.patch"
 python3 "$tools/stage-clif.py" compiler-src/compiler/rustc_codegen_cranelift
@@ -318,6 +319,7 @@ fn main() {
 }
 RS
 probe_compiler=("$root/bin/rustc" --edition=2024 -Clinker=gcc -Clinker-features=-lld -Clink-arg=-fuse-ld=bfd)
+"${probe_compiler[@]}" -O --crate-type=lib --emit=obj "$tools/test-big-uninit.rs" -o big-uninit.o
 # Verify the standalone host as well as the explicit Cargo linker path.
 # Bare cc and ld may resolve to Clang or LLD on the user's system.
 mkdir linker-guard

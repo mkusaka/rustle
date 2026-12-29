@@ -15,6 +15,17 @@ class BenchOhm(unittest.TestCase):
         self.root = Path(tmp.name).resolve()
         self.bench = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/bench-ohm-host.py"))
 
+    def test_shlex_probe_uses_benchmark_archive(self):
+        tools = Path(__file__).resolve().parents[1] / "tools"
+        probe = runpy.run_path(str(tools / "test-ohm-shlex.py"))
+        version, checksum, _ = self.bench["BENCH"]["PACKAGES"]["shlex"]
+        self.assertEqual((probe["VERSION"], probe["CHECKSUM"]), (version, checksum))
+        archive = self.root / "invalid.crate"
+        archive.write_bytes(b"invalid")
+        with patch.dict(probe["HOST"]["BENCH"], package=lambda *args: archive):
+            with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
+                probe["snapshot"](self.root, None, {})
+
     def test_stamp_and_selection(self):
         triple = self.bench["TARGET"].encode()
         version = b"commit-hash: " + self.bench["OHM"] + b"\nhost: " + triple + b"\nCranelift version: 0.135.0\n"

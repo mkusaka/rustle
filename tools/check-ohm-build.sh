@@ -140,6 +140,7 @@ python3 "$tools/ohm-core.py" "$library"
 python3 "$tools/ohm-collections.py" "$library"
 python3 "$tools/host-asm.py" compiler-src/compiler --ohm-1.100.0-18
 python3 "$tools/host-bitcode.py" compiler-src/compiler
+python3 "$tools/host-gvn.py" compiler-src/compiler
 python3 "$tools/stage-clif.py" --ohm-1.100.0-18 compiler-src/compiler/rustc_codegen_cranelift
 cp "$tools/ohm-host.lock" compiler-src/Cargo.lock
 python3 "$tools/stage-ohm-plugin.py" compiler-src
@@ -279,6 +280,8 @@ for level in 0 3; do
     ohm_probe "collections-apis-$level" ohm_direct collections-apis "$level"
     ohm_probe "direct-cmp-$level" ohm_direct direct-cmp "$level"
 done
+ohm_probe large-uninit "$root/bin/rustc" "-Zcodegen-backend=$plugin" --edition=2024 \
+    -O --crate-type=lib --emit=obj "$tools/test-big-uninit.rs" -o big-uninit.o
 ohm_probe autodiff python3 "$tools/test-autodiff.py" "$root/bin/rustc" "$plugin"
 ohm_probe xray python3 "$tools/xray-test.py" "$root/bin/rustc" "$plugin"
 ohm_probe cpu-models python3 - "$tools/test-cpu-cfg.py" "$root/bin/rustc" "$plugin" <<'PY'
