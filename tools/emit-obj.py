@@ -14,10 +14,11 @@ def replace(old, new):
 
 
 replace("    global_asm_config: GlobalAsmConfig,",
-        "    global_asm_config: GlobalAsmConfig,\n    merge_asm: bool,\n    debug_compression: rustc_session::config::DebugInfoCompression,")
+        "    global_asm_config: GlobalAsmConfig,\n    merge_asm: bool,\n    xray_sections: bool,\n    debug_compression: rustc_session::config::DebugInfoCompression,")
 replace(
     "        global_asm_config,",
     """        global_asm_config,
+        xray_sections: tcx.sess.opts.unstable_opts.instrument_xray.as_ref().is_some_and(|x| !x.never),
         debug_compression: tcx.sess.opts.unstable_opts.debuginfo_compression,
         merge_asm: tcx.sess.target.os == rustc_target::spec::Os::Linux
             && tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
@@ -28,6 +29,7 @@ replace(
             prof,
             dcx.handle(),""",
     """        let debug_compression = module.module_llvm.debug_compression;
+        let xray_sections = module.module_llvm.xray_sections;
         let merge_asm = module.module_llvm.merge_asm;
         let mut compiled = match compile_cgu(
             prof,
@@ -52,7 +54,7 @@ replace(
         // when the caller also asks for --emit=link.
         if merge_asm && let Some(asm) = compiled.global_asm_object.take() {
             let object = compiled.object.as_ref().unwrap();
-            if let Err(err) = rustle_merge_asm(object, &asm, cgcx.save_temps) {
+            if let Err(err) = rustle_merge_asm(object, &asm, cgcx.save_temps, xray_sections) {
                 return rustle_failed_module(shared_emitter, compiled.name, compiled.kind,
                     format!("merging assembly: {err}"));
             }
@@ -93,17 +95,21 @@ fn rustle_merge_asm(
     object: &std::path::Path,
     asm: &std::path::Path,
     save_temps: bool,
+    xray_sections: bool,
 ) -> std::io::Result<()> {
     use std::{fs, io, path, process::Command};
     let object = path::absolute(object)?;
     let asm = path::absolute(asm)?;
     let merged = object.with_extension("merged.o");
-    let status = Command::new("ld.bfd")
-        .arg("-r")
+    let mut linker = Command::new("ld.bfd");
+    linker.arg("-r");
+    if xray_sections {
         // CLIF gives distinct per-function sections the same name. Keep
         // them separate so the final link can GC each function and its
         // SHF_LINK_ORDER records independently after adding assembly.
-        .arg("--unique=.text.subsection")
+        linker.arg("--unique=.text.subsection");
+    }
+    let status = linker
         .arg("-o")
         .arg(&merged)
         .arg(&object)
