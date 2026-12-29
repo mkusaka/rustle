@@ -1,5 +1,6 @@
 """Exercise patchable ELF function entries and verify CFI across padded calls."""
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -37,7 +38,7 @@ int main(void) { return answer(43) != 42 || extra(40) != 42 || disabled(41) != 4
         ("0", "5", "__patchable_function_entries", 0, 5),
         ("3", "8,3,custom", "custom", 3, 5),
     ):
-        run(*rustc, "-Copt-level=" + level, "-Cpanic=abort", "--crate-type=lib", "--emit=obj,asm",
+        run(*rustc, "-Copt-level=" + level, "-Cpanic=abort", "-Cforce-unwind-tables=yes", "--crate-type=lib", "--emit=obj,asm",
             "-Zpatchable-function-entry=" + spec, "pad.rs")
         run("as", "--fatal-warnings", "pad.s", "-o", "assembled.o")
         for obj in ("pad.o", "assembled.o"):
@@ -49,11 +50,20 @@ int main(void) { return answer(43) != 42 || extra(40) != 42 || disabled(41) != 4
                                  if len(line.split()) > 3 and line.split()[1] == ".text"), 16)
             run("objcopy", "--dump-section", ".text=text.bin", "probe")
             code = Path(tmp, "text.bin").read_bytes()
+            frames = [(int(a, 16), int(b, 16)) for a, b in
+                      re.findall(r"\bFDE\b.*?\bpc=([a-f0-9]+)\.\.([a-f0-9]+)",
+                                 run("readelf", "--debug-dump=frames", "probe"))]
             for name, table, before, after in (("answer", section, prefix, entry), ("extra", "own", 2, 6)):
                 Path(tmp, "records").unlink(missing_ok=True)
                 run("objcopy", "--dump-section", table + "=records", "probe")
                 records = Path(tmp, "records").read_bytes()
-                start = symbols[name] - before
+                public = symbols[name]
+                start = public - before
+                # The pre-prologue must unwind to the caller without
+                # shifting CLIF's body or covering the patchable prefix.
+                if (public, public + after) not in frames or not any(
+                        lo == public + after and hi > lo for lo, hi in frames):
+                    raise SystemExit(f"Missing entry or body FDE for {name} in {obj}")
                 if start.to_bytes(8, "little") != records:
                     raise SystemExit(f"Incorrect {table} record or linker GC for {name} in {obj}")
                 offset = start - text_addr

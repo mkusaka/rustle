@@ -177,6 +177,14 @@ impl EntryPad {
         u32::from(self.entry).next_multiple_of(2)
     }
 
+    fn public_entry_size(&self) -> u32 {
+        if self.xray || self.xray_exit || self.alignment > 1 {
+            self.body - self.public_offset()
+        } else {
+            self.entry_size()
+        }
+    }
+
     fn entry_size(&self) -> u32 {
         // A pre-prologue hook needs five bytes in addition to the sled.
         // Round the NOP count independently so odd pads cannot overlap it.
@@ -296,11 +304,7 @@ impl EntryPad {
         // body. Calls and function pointers resolve against the entry symbol.
         let symbol = product.function_symbol(id);
         let f = product.object.symbol_mut(symbol);
-        let entry_size = u64::from(if self.xray || self.xray_exit || self.alignment > 1 {
-            self.body - self.public_offset()
-        } else {
-            self.entry_size()
-        });
+        let entry_size = u64::from(self.public_entry_size());
         f.value -= entry_size;
         f.size += entry_size;
         if self.fentry {

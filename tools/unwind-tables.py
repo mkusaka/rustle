@@ -34,5 +34,29 @@ change("unwind_module.rs", anchor, """
             || ctx.compiled_code().unwrap().buffer.call_sites()
                 .any(|site| !site.exception_handlers.is_empty())
         {
+            if let Some(pad) = self.entry_pads.get(&func) {
+                let size = pad.public_entry_size();
+                if size > 0 {
+                    self.unwind_context.add_entry(&self.module, func, size);
+                }
+            }
             self.unwind_context.add_function(&mut self.module, func, ctx, &landings);
         }""")
+
+# The body FDE, line program and LSDA all use the original CLIF address.
+# An interrupted entry or a stack trace from __fentry__ needs the interval
+# before that address, with the ABI's initial CFA rule and no personality.
+with (src / "debuginfo/unwind.rs").open("a") as out:
+    out.write("""
+impl UnwindContext {
+    pub(crate) fn add_entry(&mut self, module: &dyn Module, func: FuncId, size: u32) {
+        let Some(mut cie) = module.isa().create_systemv_cie() else { return };
+        cie.fde_address_encoding =
+            gimli::DwEhPe(gimli::DW_EH_PE_pcrel.0 | gimli::DW_EH_PE_sdata4.0);
+        let cie = self.frame_table.add_cie(cie);
+        let Address::Symbol { symbol, .. } = address_for_func(func) else { unreachable!() };
+        let entry = Address::Symbol { symbol, addend: -i64::from(size) };
+        self.frame_table.add_fde(cie, gimli::write::FrameDescriptionEntry::new(entry, size));
+    }
+}
+""")
