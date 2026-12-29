@@ -17,11 +17,12 @@ mkdir -p "$(dirname "$out")"
 tmp=$(mktemp -d "$(dirname "$out")/.install.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 root="$tmp/install"
-mkdir -p "$root"/{bin,tools,rustle,target/tools}
+mkdir -p "$root"/{bin/selected,tools,rustle,target/tools}
 cp -- "$repo/LICENSE" "$root/"
 cp -- "$repo/tools/"{coverage.py,pgo.py,native-coverage.c} "$root/tools/"
 cp -- "$repo/rustle/"{__init__,codegen,daemon,direct,engine,mixed,verified}.py "$root/rustle/"
-cp -- "$repo/bin/"{rustle-cli.py,rustle-driver,rustle-rustdoc} "$root/bin/"
+cp -- "$repo/bin/"{cargo-rustle,rustle-cli.py,rustle-driver,rustle-rustdoc} "$root/bin/"
+cp -- "$repo/bin/selected/"{rustc,rustdoc} "$root/bin/selected/"
 cp -- "$repo/tools/"{activate-portable.sh,activate-ohm.sh,link-toolchain.sh,rustup-cargo,check-install.sh,audit-native.py,verify-cranelift.py,bench-crate.py,audit-registered.py} "$root/tools/"
 cp -- "$repo/target/tools/rustle-mir-adapter" "$root/target/tools/"
 cp -a --reflink=auto -- "$host" "$root/target/host"

@@ -260,7 +260,8 @@ def check_clif_flags(flags, env, *, rustdoc=False):
         query = emits_code is None and any(s == "--print" or s.startswith("--print=") for s in flags)
         output = lto_link
         if obj or assembly:
-            output = (not rustdoc and not split and not dylib_lto
+            output = (not rustdoc and not dylib_lto
+                      and (not split or "(rustle-split-output-v1)" in markers)
                       and (not obj or "(rustle-obj-lto-v1)" in markers)
                       and (not assembly or "(rustle-asm-lto-v1)" in markers))
         supported = output and (not crate_types or crate_types == {"bin"} or "--test" in flags

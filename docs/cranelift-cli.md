@@ -393,8 +393,14 @@ With `(rustle-asm-lto-v1)`, replace `--emit=obj=app.o` above with
 The listing uses byte and relocation directives with a commented
 disassembly. Run `as --64 -o app.o app.s` to reassemble it. Including a
 link can make this file large because it includes standard library code.
-Graph LTO object and assembly requests require split DWARF to be off and
-do not support `-Zdylib-lto`.
+Graph LTO object and assembly requests do not support `-Zdylib-lto`.
+
+With `(rustle-split-output-v1)`, both outputs support packed and unpacked
+split DWARF. A simultaneous link uses the original optimized units to
+retain each skeleton's matching debug data. Keep the resulting DWP or
+unpacked units alongside the program. With no link, no DWP is built.
+Preserve the referenced `.dwo` files or, for `-Zsplit-dwarf-kind=single`,
+the numbered objects when moving the output.
 
 Both modes require native ELF inputs. Ordinary ThinLTO links use separate objects.
 Fat mode normally merges optimized objects with `ld.bfd -r`. With packed or

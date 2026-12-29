@@ -142,6 +142,7 @@ jobs:
           tools/install-portable.sh "$RUNNER_TEMP/staged"
           mv "$RUNNER_TEMP/staged" "$RUNNER_TEMP/relocated"
           "$RUNNER_TEMP/relocated/tools/check-install.sh"
+          echo "RUSTLE_TEST_INSTALL=$RUNNER_TEMP/relocated" >> "$GITHUB_ENV"
       - name: Check cargo +rustle in an isolated rustup home
         run: tools/test-toolchain.sh
       - name: Check Ohm Cargo with the registered Rustle compiler

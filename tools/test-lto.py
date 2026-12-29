@@ -242,13 +242,24 @@ obj_asm:
             caller = Path(tmp, "obj_caller.c").read_text().replace("!= 42", "!= EXPECTED")
             Path(tmp, "asm_caller.c").write_text(caller)
             for mode in ("thin", "fat"):
+                debug = []
+                if "(rustle-split-output-v1)" in version.split():
+                    kind = "single" if mode == "fat" else "split"
+                    debug = ["-g", "-Cdwarf-version=5", "-Csplit-debuginfo=unpacked",
+                             f"-Zsplit-dwarf-kind={kind}"]
                 for value in (3, 4):
                     Path(tmp, "asm_api.rs").write_text(source.replace("ADDEND", str(value)))
                     subprocess.run([*obj_cmd, f"-Clto={mode}", "--crate-type=cdylib",
-                                    f"-Cincremental=inc-{mode}", "--emit=asm=api.s", "asm_api.rs"],
+                                    *debug, f"-Cincremental=inc-{mode}", "--emit=asm=api.s", "asm_api.rs"],
                                    cwd=tmp, env=env, check=True, timeout=120)
                     subprocess.run(["as", "--64", "--fatal-warnings", "-o", "api.o", "api.s"],
                                    cwd=tmp, check=True, timeout=60)
+                    if debug:
+                        info = subprocess.check_output(["readelf", "-wN", "-wi", "api.o"], cwd=tmp, text=True)
+                        units = [line.partition(":")[2].strip() for line in info.splitlines()
+                                 if "DW_AT_dwo_name" in line]
+                        if not units or not all(Path(tmp, path).is_file() for path in units):
+                            raise SystemExit(f"Missing debug units for reassembled {mode} output")
                     groups = subprocess.check_output(["readelf", "--section-groups", "api.o"],
                                                      cwd=tmp, text=True)
                     if "COMDAT" not in groups or "obj_asm" not in groups:

@@ -21,7 +21,7 @@ def splice(name, first, last, text):
     p.write_text(s[:start] + text + s[end:])
 
 
-replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-asm-lto-v1) (rustle-obj-lto-v1) (rustle-mixed-rlib-v1) (rustle-rlib-lto-v1) (rustle-worker-errors-v1) (rustle-thin-local-v1) (rustle-proc-lto-v1) (rustle-dylib-lto-v1) (rustle-lto-ffi-v1) (rustle-lto-inc-v1) (rustle-lto-v1)")
+replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-split-output-v1) (rustle-asm-lto-v1) (rustle-obj-lto-v1) (rustle-mixed-rlib-v1) (rustle-rlib-lto-v1) (rustle-worker-errors-v1) (rustle-thin-local-v1) (rustle-proc-lto-v1) (rustle-dylib-lto-v1) (rustle-lto-ffi-v1) (rustle-lto-inc-v1) (rustle-lto-v1)")
 replace("lib.rs", '#[cfg(feature = "jit")]\nextern crate rustc_structures;', 'extern crate rustc_structures;')
 splice("lib.rs", "        match (sess.target.requires_lto,", "        if sess.opts.cg.instrument_coverage()", """
         let lto = !matches!(sess.early_lto(), LtoCli::Unspecified | LtoCli::No);
@@ -61,9 +61,6 @@ replace("lib.rs", anchor, anchor + """
         let standalone = tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Object)
             || tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Assembly);
         let graph_lto = matches!(tcx.sess.lto(), rustc_session::config::Lto::Thin | rustc_session::config::Lto::Fat);
-        if graph_lto && standalone && tcx.sess.split_debuginfo() != rustc_target::spec::SplitDebuginfo::Off {
-            tcx.dcx().fatal("CLIF LTO object and assembly outputs require -Csplit-debuginfo=off");
-        }
         if graph_lto
             && (!(rlib || dynamic_lto || tcx.crate_types().iter().all(|ty| matches!(ty,
                 rustc_structures::CrateType::Executable | rustc_structures::CrateType::Cdylib | rustc_structures::CrateType::StaticLib)))
@@ -76,8 +73,8 @@ replace("lib.rs", anchor, anchor + """
 replace("base.rs", "    func: Function,\n    clif_comments:", "    pub(crate) func: Function,\n    clif_comments:")
 aot = "driver/aot.rs"
 replace(aot, "use std::convert::Infallible;", "pub(crate) mod lto;")
-replace(aot, "    global_asm: String,", "    global_asm: String,\n    summaries: Vec<u8>,\n    fat_slot: Option<(usize, String)>,")
-replace(aot, "        global_asm,\n    }", "        global_asm,\n        summaries: Vec::new(),\n        fat_slot: lto::FatScope::slot(tcx.sess, cgu_name),\n    }")
+replace(aot, "    global_asm: String,", "    global_asm: String,\n    summaries: Vec<u8>,\n    fat_slot: Option<(usize, String)>,\n    split_session: Option<usize>,")
+replace(aot, "        global_asm,\n    }", "        global_asm,\n        summaries: Vec::new(),\n        fat_slot: lto::FatScope::slot(tcx.sess, cgu_name),\n        split_session: lto::FatScope::split_key(tcx.sess),\n    }")
 anchor = "    for (mono_item, item_data) in mono_items {"
 replace(aot, anchor, """    // Cargo omits both graph LTO and linker-plugin flags for mixed
     // outputs. Preserve the rlib's leaves for later static consumers.
@@ -142,7 +139,7 @@ splice("lib.rs", "        ongoing_codegen\n            .downcast", "    }\n}", "
             .unwrap();
         let mut result = job.join(sess, incr_comp_session, crate_info);
         if let Some(pending) = pending {
-            pending.finish(&mut result.0.modules);
+            pending.finish(sess, &mut result.0.modules);
         }
         // Preserve rustc query caching but never publish reusable object
         // work products. Summaries cannot reconstruct a complete CGU.

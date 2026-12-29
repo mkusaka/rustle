@@ -481,7 +481,7 @@ pub fn check_flags<'a>(
         let output = if object || assembly {
             (!object || has("(rustle-obj-lto-v1)"))
                 && (!assembly || has("(rustle-asm-lto-v1)"))
-                && !split
+                && (!split || has("(rustle-split-output-v1)"))
                 && !dylib_lto
         } else {
             lto_link

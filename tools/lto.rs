@@ -14,6 +14,7 @@ use std::sync::Mutex;
 pub(super) const SECTION: &[u8] = b".rustle.clif.v3";
 #[derive(Default)]
 pub(crate) struct Index {
+    split_session: Option<usize>,
     bodies: FxHashMap<String, Option<Function>>,
     definitions: std::collections::HashSet<String>,
 }
@@ -584,16 +585,30 @@ use std::collections::BTreeMap;
 struct Pending {
     inputs: BTreeMap<String, AotModule>,
     split_objects: Vec<CompiledModule>,
+    replace_merged: bool,
 }
 static FAT: Mutex<BTreeMap<usize, Pending>> = Mutex::new(BTreeMap::new());
 pub(crate) struct FatScope(usize);
 
 impl FatScope {
+    pub(super) fn split_key(sess: &Session) -> Option<usize> {
+        use rustc_session::config::Lto;
+        let outputs = &sess.opts.output_types;
+        (matches!(sess.lto(), Lto::Thin | Lto::Fat)
+            && sess.split_debuginfo() != rustc_target::spec::SplitDebuginfo::Off
+            && outputs.contains_key(&OutputType::Exe)
+            && (outputs.contains_key(&OutputType::Object)
+                || outputs.contains_key(&OutputType::Assembly)))
+        .then(|| std::ptr::from_ref(sess).addr())
+    }
+
     fn key(sess: &Session) -> Option<usize> {
-        (sess.lto() == rustc_session::config::Lto::Fat
-            && (sess.opts.incremental.is_some()
-                || sess.split_debuginfo() != rustc_target::spec::SplitDebuginfo::Off))
-            .then(|| std::ptr::from_ref(sess).addr())
+        Self::split_key(sess).or_else(|| {
+            (sess.lto() == rustc_session::config::Lto::Fat
+                && (sess.opts.incremental.is_some()
+                    || sess.split_debuginfo() != rustc_target::spec::SplitDebuginfo::Off))
+                .then(|| std::ptr::from_ref(sess).addr())
+        })
     }
 
     pub(crate) fn begin(sess: &Session) -> Option<Self> {
@@ -604,13 +619,28 @@ impl FatScope {
     }
 
     pub(super) fn slot(sess: &Session, name: &str) -> Option<(usize, String)> {
+        if sess.lto() != rustc_session::config::Lto::Fat {
+            return None;
+        }
         sess.opts.incremental.as_ref()?;
         Some((Self::key(sess)?, name.to_owned()))
     }
 
-    pub(crate) fn finish(&self, modules: &mut Vec<CompiledModule>) {
+    pub(crate) fn finish(&self, sess: &Session, modules: &mut Vec<CompiledModule>) {
         let mut map = FAT.lock().unwrap();
-        modules.append(&mut map.get_mut(&self.0).unwrap().split_objects);
+        let pending = map.get_mut(&self.0).unwrap();
+        if pending.replace_merged {
+            // rustc has copied the named outputs. Restore every CGU and
+            // DWO before the final link, DWP packaging and archive creation.
+            for module in modules.drain(..) {
+                if !sess.opts.cg.save_temps
+                    && let Some(path) = module.object
+                {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+        modules.append(&mut pending.split_objects);
     }
 }
 
@@ -688,20 +718,28 @@ fn fat_inner(
     // The fat callback has a single return slot. A relocatable merge would
     // discard the per-unit DWO paths, or the objects themselves in single
     // mode. Preserve the optimized objects for rustc's final link and DWP.
-    if c.split_debuginfo != rustc_target::spec::SplitDebuginfo::Off {
+    if c.split_debuginfo != rustc_target::spec::SplitDebuginfo::Off
+        && !c.module_config.emit_asm
+        && !c.output_filenames.outputs.contains_key(&OutputType::Object)
+    {
         let first = compiled.remove(0);
         let key = FatScope::key(sess).ok_or("missing split DWARF LTO session")?;
         FAT.lock().unwrap().get_mut(&key).unwrap().split_objects = compiled;
         return Ok(first);
     }
-    merge(c, &stem, compiled)
+    merge(c, &stem, compiled, FatScope::split_key(sess))
 }
 
-fn merge(c: &CodegenContext, stem: &str, compiled: Vec<CompiledModule>) -> Result<CompiledModule> {
+fn merge(
+    c: &CodegenContext,
+    stem: &str,
+    compiled: Vec<CompiledModule>,
+    split_session: Option<usize>,
+) -> Result<CompiledModule> {
     let mut inputs = Vec::new();
-    for m in compiled {
-        inputs.push(m.object.ok_or("missing Cranelift object")?);
-        inputs.extend(m.global_asm_object);
+    for m in &compiled {
+        inputs.push(m.object.as_ref().ok_or("missing Cranelift object")?);
+        inputs.extend(m.global_asm_object.as_ref());
     }
     let output = c
         .output_filenames
@@ -720,7 +758,20 @@ fn merge(c: &CodegenContext, stem: &str, compiled: Vec<CompiledModule>) -> Resul
     if !status.success() {
         return Err(format!("CLIF LTO merge failed: {status}"));
     }
-    if !c.save_temps {
+    // For a simultaneous link keep the original objects for rustc's
+    // packager. Without a link, skeletons reference the original DWO
+    // paths, which in single-file mode are the CGU objects themselves.
+    if let Some(key) = split_session {
+        let mut map = FAT.lock().unwrap();
+        let pending = map
+            .get_mut(&key)
+            .ok_or("missing split DWARF output session")?;
+        pending.replace_merged = true;
+        pending.split_objects = compiled;
+    } else if !c.save_temps
+        && (c.split_debuginfo == rustc_target::spec::SplitDebuginfo::Off
+            || c.split_dwarf_kind != rustc_session::config::SplitDwarfKind::Single)
+    {
         for path in inputs {
             let _ = fs::remove_file(path);
         }
@@ -821,6 +872,7 @@ fn thin_inner(
         let cfg = {
             let guard = buffer.module.lock().unwrap();
             let module = guard.as_ref().unwrap();
+            index.split_session = module.split_session;
             index.local(module);
             module.module.target_config()
         };
@@ -874,7 +926,8 @@ pub(super) fn emit_thin(
 ) -> CompiledModule {
     if !c.module_config.emit_asm
         && (!c.output_filenames.outputs.contains_key(&OutputType::Object)
-            || thin.shared.modules.len() == 1)
+            || (thin.shared.modules.len() == 1
+                && c.split_debuginfo == rustc_target::spec::SplitDebuginfo::Off))
     {
         return emit_one(c, prof, emitter, thin);
     }
@@ -892,7 +945,7 @@ pub(super) fn emit_thin(
     }
     compiled.sort_by(|a, b| a.name.cmp(&b.name));
     let stem = compiled[0].name.clone();
-    merge(c, &stem, compiled)
+    merge(c, &stem, compiled, thin.shared.data.split_session)
         .unwrap_or_else(|err| rustle_failed_module(emitter, stem, ModuleKind::Regular, err))
 }
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Use the installed Ohm distribution in a private rustup home.
 set -euo pipefail
-repo=$(cd "$(dirname "$0")/.." && pwd -P)
+fixtures=$(cd "$(dirname "$0")/.." && pwd -P)
+repo=$(realpath -e "${RUSTLE_TEST_INSTALL:-$fixtures}")
 host=$(realpath -e "${1:-$repo/target/host}")
 product=$(realpath -e "${2:-$repo/target/portable}")
 ohm_cargo=$(rustup which --toolchain ohm cargo)
@@ -46,7 +47,7 @@ rm "$bundle/compilers/rustc"
 # A registered checkout also supports Ohm without shell activation.
 printf 'Hello\n' | PATH="$repo/bin:$PATH" LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/automatic/loader" \
     CARGO_BUILD_BUILD_DIR="$tmp/plain" cargo +ohm rustle run --offline --locked \
-    --target-dir "$tmp/plain" --manifest-path "$repo/examples/hosted/Cargo.toml" -- 32 \
+    --target-dir "$tmp/plain" --manifest-path "$fixtures/examples/hosted/Cargo.toml" -- 32 \
     >plain.stdout 2>plain.log
 grep -Fxq 'hELLO' plain.stdout
 source "$repo/tools/activate-ohm.sh" rustle
@@ -55,10 +56,10 @@ run_ohm() {
     LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" cargo +ohm rustle "$@"
 }
 printf 'Hello\n' | run_ohm run --offline --locked \
-    --manifest-path "$repo/examples/hosted/Cargo.toml" -- 32 >stdout 2>run.log
+    --manifest-path "$fixtures/examples/hosted/Cargo.toml" -- 32 >stdout 2>run.log
 grep -Fxq 'hELLO' stdout
 for example in hosted features; do
-    run_ohm test --offline --locked --manifest-path "$repo/examples/$example/Cargo.toml" \
+    run_ohm test --offline --locked --manifest-path "$fixtures/examples/$example/Cargo.toml" \
         >"$example.stdout" 2>"$example.log"
     grep -Fq '1 passed; 0 failed' "$example.stdout"
     grep -Fq 'rustle-clif: rustdoc' "$example.log"
@@ -70,15 +71,15 @@ if command -v cargo-nextest >/dev/null; then
     # Nextest invokes a separate Cargo metadata command before compilation.
     # Exercise this path without passing any Ohm overrides from the shell.
     unset CARGO_UNSTABLE_OHM_DEFAULTS
-    run_ohm nextest run --offline --locked --lib --manifest-path "$repo/examples/hosted/Cargo.toml" \
+    run_ohm nextest run --offline --locked --lib --manifest-path "$fixtures/examples/hosted/Cargo.toml" \
         >nextest.stdout 2>nextest.log
     grep -Fq '2 passed' nextest.log
     logs+=(nextest.log)
 fi
 # Keep source edits, logs and Cargo products outside one another's trees.
 mkdir -p watch/src
-cp "$repo/examples/hosted"/{Cargo.toml,Cargo.lock} watch/
-cp "$repo/examples/hosted/src/lib.rs" watch/src/
+cp "$fixtures/examples/hosted"/{Cargo.toml,Cargo.lock} watch/
+cp "$fixtures/examples/hosted/src/lib.rs" watch/src/
 # Probe the PATH that Cargo actually passes to a build script. Calling
 # env!("RUSTC") here would miss a fallback through rustup's Ohm proxy.
 cat >watch/build.rs <<'RS'
