@@ -65,6 +65,25 @@ class Loader(unittest.TestCase):
                      "calling init: libLLVM-cache/libstd.so"):
             self.assertFalse(self.audit(line))
 
+    def test_registered_routes_require_independent_evidence(self):
+        import sys
+        import tempfile
+        runner = Path(__file__).resolve().parents[1] / "tools/audit-registered.py"
+        report = ("calling init: lib/librustc_driver.so\n"
+                  "calling init: lib/librustc_codegen_cranelift.so\n"
+                  "calling init: lib/librustc_codegen_rustle.so\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            explicit, auto = Path(tmp, "explicit"), Path(tmp, "auto")
+            explicit.mkdir()
+            auto.mkdir()
+            (explicit / "loader.10").write_text(report)
+            for observation, ok in ((report, True), ("", False),
+                                    (report + "initialize program: bin/llvm-ar\n", False)):
+                (auto / "loader.11").write_text(observation)
+                proc = subprocess.run([sys.executable, runner, explicit, auto],
+                                      capture_output=True, timeout=30)
+                self.assertEqual(proc.returncode == 0, ok)
+
     def test_child_processes(self):
         for line in ("initialize program: private/bin/rust-lld", "initialize program: bin/ld.lld",
                      "initialize program: bin/clang++-19", "initialize program: bin/llvm-ar",

@@ -19,7 +19,7 @@ export RUSTUP_HOME="$tmp/home" CARGO_HOME="$tmp/cargo" CARGO_TARGET_DIR="$tmp/ta
 export CARGO_BUILD_BUILD_DIR="$tmp/target" CARGO_NET_OFFLINE=true
 export CARGO_PROFILE_DEV_DEBUG=0 RUSTLE_TRACE=1
 unset RUSTUP_TOOLCHAIN RUSTUP_TOOLCHAIN_SOURCE CARGO RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
-mkdir -p "$tmp/logs" "$RUSTUP_HOME" "$CARGO_HOME"
+mkdir -p "$tmp/automatic" "$tmp/logs" "$RUSTUP_HOME" "$CARGO_HOME"
 cd "$tmp"
 rustup toolchain link ohm "$ohm"
 "$repo/tools/link-toolchain.sh" "$host" "$product"
@@ -44,7 +44,7 @@ fi
 grep -Fq 'Expected Rustle rustc' stale.log
 rm "$bundle/compilers/rustc"
 # A registered checkout also supports Ohm without shell activation.
-printf 'Hello\n' | PATH="$repo/bin:$PATH" LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" \
+printf 'Hello\n' | PATH="$repo/bin:$PATH" LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/automatic/loader" \
     CARGO_BUILD_BUILD_DIR="$tmp/plain" cargo +ohm rustle run --offline --locked \
     --target-dir "$tmp/plain" --manifest-path "$repo/examples/hosted/Cargo.toml" -- 32 \
     >plain.stdout 2>plain.log
@@ -128,10 +128,6 @@ for log in "${logs[@]}"; do
     grep -Fq '"llvm":false' "$log"
     grep -Fq '"llvm_items":0' "$log"
 done
-grep -h 'calling init:' logs/loader.* >loaded
-grep -q '/librustc_codegen_cranelift' loaded
-if grep -Eq '/(libLLVM|libclang|librustc_codegen_llvm|liblld)' loaded; then
-    echo 'Unexpected LLVM dependency via Ohm' >&2
-    exit 1
-fi
+# The explicit selector must not mask missing observations on the automatic route.
+python3 "$repo/tools/audit-registered.py" "$tmp/automatic" "$tmp/logs"
 echo 'Ohm Cargo, Rustle code generation, tests and loader checks passed.'

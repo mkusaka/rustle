@@ -16,7 +16,7 @@ cleanup() {
 trap cleanup EXIT
 export RUSTUP_HOME="$tmp/home" RUSTLE_TRACE=1
 unset RUSTUP_TOOLCHAIN RUSTUP_TOOLCHAIN_SOURCE RUSTLE_MODE RUSTLE_RESIDENT
-mkdir -p "$RUSTUP_HOME" "$tmp/app/src" "$tmp/logs"
+mkdir -p "$tmp/automatic" "$RUSTUP_HOME" "$tmp/app/src" "$tmp/logs"
 cd "$tmp/app"
 # Stale compiler binaries in the product used to take priority over
 # the validated host, even for direct rustc calls in build scripts.
@@ -68,7 +68,7 @@ if PATH="$repo/bin:$PATH" RUSTC_WRAPPER=unexpected cargo rustle check --offline 
     exit 1
 fi
 grep -Fq 'conflicts with RUSTC_WRAPPER' conflict-log
-PATH="$repo/bin:$PATH" LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" \
+PATH="$repo/bin:$PATH" LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/automatic/loader" \
     cargo rustle run --offline -- 'default route' >stdout 2>default-log
 grep -Fxq 'default route' stdout
 grep -Fq '"backend":"cranelift"' default-log
@@ -117,10 +117,6 @@ for log in default-log run-log test-log instrument-log fentry-log; do
     grep -Fq '"llvm":false' "$log"
     grep -Fq '"llvm_items":0' "$log"
 done
-grep -h 'calling init:' "$tmp"/logs/loader.* >"$tmp/loaded"
-grep -q '/librustc_codegen_cranelift' "$tmp/loaded"
-if grep -Eq '/(libLLVM|libclang|librustc_codegen_llvm|liblld)' "$tmp/loaded"; then
-    echo 'Unexpected LLVM dependency via rustup' >&2
-    exit 1
-fi
+# The explicit selector must not mask missing observations on the automatic route.
+python3 "$repo/tools/audit-registered.py" "$tmp/automatic" "$tmp/logs"
 echo 'Toolchain registration, argument forwarding, tests and loader checks passed.'
