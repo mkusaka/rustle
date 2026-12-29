@@ -106,6 +106,7 @@ fi
 exec "$RUSTLE_STAGE0_WRAPPER" "$RUSTLE_STAGE0_RUSTC" "$@"
 SH
     chmod +x "$work/stage0-bin/rustc"
+    export LD_LIBRARY_PATH="$root/lib:$root/lib/rustlib/x86_64-unknown-linux-gnu/lib"
     export RUSTLE_STAGE0_RUSTC="$root/bin/rustc" RUSTLE_STAGE0_WRAPPER="$tools/clif-rustc"
     export PATH="$work/stage0-bin:$root/bin:$PATH" RUSTC="$work/stage0-bin/rustc"
     export RUSTLE_SEED_LIB="$root/lib" RUSTLE_BUILD_CLIF="$plugin"
