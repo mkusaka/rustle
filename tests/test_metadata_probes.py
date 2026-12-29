@@ -1,0 +1,64 @@
+"""Count actual metadata subprocesses during native Cargo command selection."""
+from pathlib import Path
+import os
+import subprocess
+import tempfile
+import unittest
+
+from test_hosted import CLI, NIGHTLY, ROOT
+
+
+@unittest.skipUnless(CLI.is_file(), "build native cargo-rustle first")
+class MetadataProbes(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.member = self.root / "app"
+        (self.member / "src").mkdir(parents=True)
+        (self.root / "Cargo.toml").write_text('[workspace]\nresolver="2"\nmembers=["app"]\n')
+        (self.member / "Cargo.toml").write_text(
+            '[package]\nname="app"\nversion="0.1.0"\nedition="2021"\n')
+        (self.member / "src/main.rs").write_text("fn main() {}\n")
+        self.log = self.root / "probes"
+        cargo = self.root / "trace-cargo"
+        cargo.write_text("""#!/bin/sh
+set -eu
+[ "$1" = metadata ]
+printf '%s\\n' "$*" >> "$PROBES"
+exec cargo "$PIN" "$@"
+""")
+        cargo.chmod(0o755)
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("RUSTLE_", "CARGO_", "RUSTC"))}
+        self.env.update(RUSTLE_ENGINE="auto", RUSTLE_ROOT=str(ROOT), PROBES=str(self.log),
+                        CARGO=str(cargo), PIN=NIGHTLY, CARGO_HOME=str(self.root / "home"))
+
+    def probes(self, action, *args):
+        self.log.write_text("")
+        # Stop after target selection, before backend discovery and codegen.
+        result = subprocess.run([CLI, "rustle", action, *args, "--target=unsupported"],
+                                cwd=self.member, env=self.env, capture_output=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(b"unsupported target" in result.stderr, "failed before target validation")
+        return self.log.read_text().splitlines()
+
+    def test_nested_selection_reuses_metadata(self):
+        for action in ("run", "build", "test"):
+            with self.subTest(action=action):
+                self.assertEqual(len(self.probes(action, "-p", "app")), 1)
+        # No cache persists across calls, even after changing the manifest.
+        with (self.member / "Cargo.toml").open("a") as f:
+            f.write('[features]\nchanged=[]\n')
+        self.assertEqual(len(self.probes("run", "--package=app")), 1)
+
+    def test_distinct_metadata_arguments_are_not_merged(self):
+        first, second = self.probes("run", "-p", "app", "--config", "build.jobs=1")
+        self.assertNotIn("--config", first)
+        self.assertIn("--config=build.jobs=1", second)
+        first, second = self.probes("run", "-p", "app", "--manifest-path", "src/../Cargo.toml")
+        self.assertNotEqual(first, second)
+
+
+if __name__ == "__main__":
+    unittest.main()

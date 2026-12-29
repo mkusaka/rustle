@@ -93,6 +93,7 @@ cargo_selection=()
 if (( fork )); then
     echo 'Building pinned Ohm Cargo from the isolated Rustle seed'
     "${clean[@]}" PATH=/usr/bin:/bin "$tools/build-ohm-cargo.sh" "$seed" "$tmp/fork" >fork.log 2>&1 || {
+        python3 -I "$tools/ohm-diagnostics.py" fork.log >&2
         if ! grep -q '^Staged Ohm Cargo ' fork.log; then
             fail 'Ohm Cargo source staging failed'
         elif grep -Fxq 'Pinned Ohm Cargo build failed' fork.log; then
@@ -100,6 +101,7 @@ if (( fork )); then
         fi
         fail 'Ohm Cargo failed its runtime or identity audit'
     }
+    echo 'Verified the pinned Ohm Cargo frontend and isolated loader trace'
     cargo_selection=(RUSTLE_STAGED_OHM_CARGO="$tmp/fork/bin/cargo")
 fi
 status=0
@@ -108,20 +110,9 @@ status=0
     | tee build.log | progress 2>/dev/null || status=$?
 check_guard
 # pipefail preserves a failed build even when the progress filter succeeds.
-# Keep diagnostics private except for numeric compiler error codes.
+# Keep diagnostics private except for fixed labels and numeric compiler codes.
 if (( status != 0 )); then
-    python3 - <<'PY'
-from pathlib import Path
-import re
-
-log = Path("build.log").read_text(errors="replace")
-for code in sorted(set(re.findall(r"^error\[(E[0-9]{4})\]", log, re.M))):
-    print("compiler error", code)
-for stage in ("rustdoc", "cli", "resident", "cargo", "instrumentation", "edits",
-              "benchmark", "shlex", "build-std"):
-    if f"Ohm probe failed [{stage}]" in log.splitlines():
-        print("failed Ohm check", stage)
-PY
+    python3 -I "$tools/ohm-diagnostics.py" build.log >&2
     fail 'Isolated Ohm driver build or verification failed'
 fi
 
@@ -136,10 +127,12 @@ clif=("$lib"/codegen-backends/librustc_codegen_cranelift*.so)
 [[ -f $plugin && ${#clif[@]} == 1 && -f ${clif[0]} ]] || fail 'Missing installed Ohm plugins'
 consumer=("${clean[@]}" "${trace[@]}" PATH="$root/bin:$guard:/usr/bin:/bin"
           LD_LIBRARY_PATH="$root/lib:$lib/lib" CARGO_NET_OFFLINE=true RUSTC_BOOTSTRAP=1)
-"${consumer[@]}" cargo --version >cargo-version 2>errors || fail 'Installed Cargo failed'
+"${consumer[@]}" cargo -vV >cargo-version 2>errors || fail 'Installed Cargo failed'
 if (( fork )); then
     cmp -s "$root/bin/cargo" "$tmp/fork/bin/cargo" || fail 'Wrong Cargo installed'
-    grep -Fq '(ohm-' cargo-version || fail 'Missing Ohm Cargo identity'
+    grep -Fxq 'commit-hash: 3abfb697692377d6b9228c1581127155f88e2ff2' cargo-version &&
+        grep -Fxq 'release: 1.100.0-dev' cargo-version &&
+        grep -Fq '(ohm-1.100.0-18)' cargo-version || fail 'Missing Ohm Cargo identity'
 fi
 for tool in rustc rustdoc; do
     "${consumer[@]}" "$tool" -vV >"$tool-version" 2>errors || fail 'Installed Ohm tool failed'

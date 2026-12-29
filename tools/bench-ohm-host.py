@@ -33,7 +33,7 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def host(root, plugin, work):
+def host(root, plugin, work, tuned=None):
     cargo = root / "bin/cargo"
     rustc = root / "bin/rustc"
     lib = root / "lib/rustlib" / TARGET
@@ -49,6 +49,11 @@ def host(root, plugin, work):
     flags = ["-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd"]
     if plugin:
         clif, = (lib / "codegen-backends").glob("librustc_codegen_cranelift*.so")
+        if tuned:
+            require(tuned.name == "librustc_codegen_cranelift.so" and not tuned.samefile(clif)
+                    and Path(str(tuned) + ".rustc-version").read_bytes() == version,
+                    "expected distinct, version-matched tuned Cranelift")
+            clif = tuned
         require(b"Cranelift version:" in version and b"LLVM version:" not in version and
                 b"RUSTLE_RUSTC_V1\0" + version + b"\0" in plugin.read_bytes(),
                 "expected matching Ohm and Rustle plugin")
@@ -93,7 +98,36 @@ def touch(path):
     require(path.read_bytes() == before, "shlex source changed during touch")
 
 
-def sample(mode, tools, source, target, phase):
+# These are wall-time intervals. The driver and Rustle intervals overlap,
+# so report each by name, never as a sum. Do not print user-controlled
+# labels, source paths, compiler arguments or raw rustc diagnostics.
+PASSES = {"total", "type_check_crate_bodies", "MIR_borrow_checking", "macro_expand_crate",
+          "partition_and_assert_distinct_symbols", "codegen_crate", "finish_ongoing_codegen",
+          "serialize_work_products", "run_linker"}
+BACKEND = {"stock_partition", "backend_codegen", "backend_join", "backend_link"}
+
+
+def intervals(stderr, rustle):
+    times = {}
+    for line in stderr.splitlines():
+        if line.startswith(b'time: {"pass":'):
+            record = json.loads(line[6:])
+            key = record["pass"]
+            if key in PASSES:
+                times[key] = times.get(key, 0) + record["time"] * 1000
+        elif line.startswith(b"rustle-timing: {"):
+            record = json.loads(line.removeprefix(b"rustle-timing: "))
+            key = record["phase"]
+            if key in BACKEND:
+                times[key] = times.get(key, 0) + record["elapsed_ns"] / 1e6
+    expected = {"total", "codegen_crate", "run_linker"}
+    if rustle:
+        expected.update(["backend_codegen", "backend_join", "backend_link"])
+    require(expected <= times.keys(), "incomplete compiler timings")
+    return {key: round(value, 3) for key, value in times.items()}
+
+
+def sample(mode, tools, source, target, phase, profile=False):
     cargo, env = tools
     label = f"{mode} {phase}"
     lib = BENCH["source_path"](source, TEST)
@@ -101,6 +135,10 @@ def sample(mode, tools, source, target, phase):
         touch(lib)
     command = [cargo, *TEST, "--frozen", "--target", TARGET, "--message-format=json",
                "--", "--format=pretty", "--color=never"]
+    if profile:
+        # Keep profiling out of all timed runs, including the cold Cargo probes.
+        flags = env["CARGO_ENCODED_RUSTFLAGS"] + "\x1f-Ztime-passes\x1f-Ztime-passes-format=json"
+        env = dict(env, CARGO_ENCODED_RUSTFLAGS=flags, RUSTLE_TIMINGS="1")
     result, ms = invoke(source, command, dict(env, CARGO_TARGET_DIR=str(target),
                                             CARGO_BUILD_BUILD_DIR=str(target)), label)
     artifacts = []
@@ -124,13 +162,16 @@ def sample(mode, tools, source, target, phase):
     require(passed and summaries == [(passed, len(tests) - passed)],
             f"{label} missing or inconsistent test results")
     # Cargo replays cached stderr on fresh runs. Only trust cold traces.
-    if mode == "ohm-rustle" and phase == "cold":
+    if mode != "nightly-llvm" and phase == "cold":
         traces = [json.loads(line[8:]) for line in result.stderr.splitlines()
                   if line.startswith(b"rustle: {")]
         require(traces and all(t["hosted"] and t["backend"] == "cranelift" and
                                t["cranelift_items"] > 0 and t["llvm"] is False and
                                t["llvm_items"] == 0 and t["rattle_functions"] == 0 for t in traces),
                 "missing Rustle Cranelift code generation")
+    if profile:
+        report = intervals(result.stderr, mode != "nightly-llvm")
+        print(json.dumps(dict(package=source.name, mode=mode, phase=phase, profile_ms=report)))
     return sorted(tests), ms
 
 
@@ -138,6 +179,10 @@ def measure(args, work):
     modes = ["nightly-llvm", "ohm-rustle"]
     hosts = {modes[0]: host(args.nightly.resolve(strict=True), None, work),
              modes[1]: host(args.driver.resolve(strict=True), args.plugin.resolve(strict=True), work)}
+    if args.tuned:
+        modes.append("ohm-rustle-tuned")
+        hosts[modes[-1]] = host(args.driver.resolve(strict=True), args.plugin.resolve(strict=True),
+                                work, args.tuned.resolve(strict=True))
     crate = archive(work, *hosts[modes[0]])
     # Both copies must come from the same verified bytes even if another
     # process modifies or evicts Cargo's shared cache during the benchmark.
@@ -150,7 +195,7 @@ def measure(args, work):
         with tarfile.open(fileobj=io.BytesIO(snapshot)) as data:
             data.extractall(work / mode, filter="data")
     # Reuse each target for exactly one warm run and one touched rebuild.
-    # Reverse both hosts' positions for every phase on the next round.
+    # Rotate positions so each host runs first equally often across six rounds.
     for _ in range(args.samples):
         with tempfile.TemporaryDirectory(dir=work) as tmp:
             for phase in phases:
@@ -161,7 +206,7 @@ def measure(args, work):
                         reference = tests
                     require(tests == reference, "shlex test names or outcomes differ")
                     times[mode][phase].append(ms)
-        modes.reverse()
+        modes.append(modes.pop(0))
     passed = sum(outcome == b"ok" for _, outcome in reference)
     for mode, runs in times.items():
         print(json.dumps(dict(package=crate.stem, mode=mode, command=" ".join(TEST),
@@ -171,6 +216,14 @@ def measure(args, work):
                               warm_median_ms=round(statistics.median(runs["warm"]), 2),
                               touched_median_ms=round(statistics.median(runs["touched"]), 2))))
 
+    if args.profile:
+        with tempfile.TemporaryDirectory(dir=work) as tmp:
+            for mode in modes:
+                for phase in ("cold", "touched"):
+                    tests, _ = sample(mode, hosts[mode], work / mode / crate.stem,
+                                      Path(tmp) / mode, phase, profile=True)
+                    require(tests == reference, "profiled shlex tests differ")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
@@ -178,6 +231,8 @@ if __name__ == "__main__":
     parser.add_argument("plugin", type=Path, metavar="PLUGIN")
     parser.add_argument("nightly", type=Path, metavar="NIGHTLY_SEED")
     parser.add_argument("-n", "--samples", type=int, default=6, help="cold, warm and touched runs per host")
+    parser.add_argument("--tuned", type=Path, help="second version-stamped Cranelift plugin for paired runs")
+    parser.add_argument("--profile", action="store_true", help="profile additional, separately compiled samples")
     args = parser.parse_args()
     if args.samples < 1:
         parser.error("expected a positive sample count")

@@ -91,11 +91,15 @@ fn mentions_workspace(text: &str) -> bool {
         .any(|token| token == "workspace")
 }
 
+// Only the same manifest and unmodified Cargo configuration may reuse
+// the target-selection probe. Keep it scoped to one launcher invocation.
+type WorkspaceProbe = (PathBuf, serde_json::Value);
+
 // Bare applications consume MIR from dependency rlibs. Give their entire
 // graph the same abort policy, including workspace members compiled before
 // the final rustc wrapper sees the binary. Preserve the single-Cargo fast
 // path for a conventional package with one default binary.
-fn bare_project(flags: &[String]) -> Result<bool> {
+fn bare_project(flags: &[String], probe: &mut Option<WorkspaceProbe>) -> Result<bool> {
     if flags
         .iter()
         .any(|f| matches!(f.as_str(), "--lib" | "--examples" | "--all-targets"))
@@ -118,7 +122,10 @@ fn bare_project(flags: &[String]) -> Result<bool> {
     {
         return Ok(bare_file(&dir.join("src/main.rs")));
     }
-    bare_target(flags, &metadata(manifest, &[])?)
+    let data = metadata(manifest, &[])?;
+    let bare = bare_target(flags, &data)?;
+    *probe = Some((std::path::absolute(manifest)?, data));
+    Ok(bare)
 }
 
 fn metadata(manifest: &Path, configs: &[&str]) -> Result<serde_json::Value> {
@@ -499,6 +506,7 @@ fn base_dir(
     cargo_home: &Path,
     clif: bool,
     configs: &[&str],
+    probe: Option<WorkspaceProbe>,
     workspace: &mut Option<serde_json::Value>,
 ) -> Result<Option<PathBuf>> {
     let configured = config(cargo_home)
@@ -533,26 +541,28 @@ fn base_dir(
         .ancestors()
         .skip(1)
         .any(|p| p.join("Cargo.toml").is_file());
-    let text = fs::read_to_string(&manifest)?;
-    if metadata_required
-        || nested
-        || (mentions_workspace(&text) && !text.lines().any(|line| line.trim() == "[workspace]"))
-    {
-        let data = metadata(&manifest, configs)?;
-        // Metadata resolves Cargo's config and environment, but does not
-        // accept --target-dir. Keep the workspace root even for overrides.
-        let base = match target_dir {
-            Some(dir) => std::path::absolute(dir)?,
-            None => PathBuf::from(
-                data["target_directory"]
-                    .as_str()
-                    .ok_or("missing Cargo target directory")?,
-            ),
-        };
-        *workspace = Some(data);
-        return Ok(Some(base));
+    if !metadata_required && !nested {
+        let text = fs::read_to_string(&manifest)?;
+        if !mentions_workspace(&text) || text.lines().any(|line| line.trim() == "[workspace]") {
+            return Ok(Some(dir.join("target")));
+        }
     }
-    Ok(Some(dir.join("target")))
+    let data = match probe {
+        Some((path, data)) if configs.is_empty() && path == manifest => data,
+        _ => metadata(&manifest, configs)?,
+    };
+    // Metadata resolves Cargo's config and environment, but does not
+    // accept --target-dir. Keep the workspace root even for overrides.
+    let base = match target_dir {
+        Some(dir) => std::path::absolute(dir)?,
+        None => PathBuf::from(
+            data["target_directory"]
+                .as_str()
+                .ok_or("missing Cargo target directory")?,
+        ),
+    };
+    *workspace = Some(data);
+    Ok(Some(base))
 }
 
 fn run(root: &Path, args: &[String]) -> Result<()> {
@@ -619,10 +629,11 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     };
     // Only bare entry points bypass the hosted backend in automatic mode.
     let automatic = !bridge && matches!(requested.as_str(), "" | "auto");
+    let mut probe = None;
     let bare = automatic
         && !testing
         && matches!(action, "build" | "run" | "watch")
-        && bare_project(flags)?;
+        && bare_project(flags, &mut probe)?;
     let clif = requested == "cranelift" || (automatic && !bare);
     let only = clif_only(clif)?
         || (staged
@@ -638,7 +649,8 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     };
     let cargo_home = home("CARGO_HOME", ".cargo")?;
     let mut workspace = None;
-    let Some(base) = base_dir(flags, &cargo_home, clif, &configs, &mut workspace)? else {
+    let base = base_dir(flags, &cargo_home, clif, &configs, probe, &mut workspace)?;
+    let Some(base) = base else {
         return Err(fallback().into());
     };
     if matches!(action, "bench" | "check" | "doc" | "rustc" | "rustdoc") && !clif {

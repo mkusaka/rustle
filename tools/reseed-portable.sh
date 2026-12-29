@@ -48,8 +48,10 @@ esac
 if (( seed_archive )); then
     rustle_unpack_seed "$seed" "$work"
     seed="$work/seed"
-    python3 "$tools/audit-native.py" --host "$seed"
 fi
+# The same native input requirements apply to unpacked and local hosts.
+# Check even when loader tracing is disabled, before executing any seed tool.
+python3 "$tools/audit-native.py" --host "$seed"
 host="$work/pair/host"
 RUSTLE_HOST_SEED="$seed" RUSTLE_REBUILD_HOST_STD=1 RUSTLE_REBUILD_CARGO=1 \
     "$tools/bootstrap-host.sh" "$host"

@@ -219,7 +219,8 @@ The runner checks a private snapshot before extracting it, audits the native
 host artifacts before running the seed and removes the copy when finished.
 Allow additional temporary space for both the archive and extracted host.
 Use Python 3.12+ for filtered tar extraction. The directory form requires
-`RUSTLE_SEED_SHA256` to be unset. `RUSTLE_HOST_ARCHIVE` still selects the
+`RUSTLE_SEED_SHA256` to be unset. Both forms check the host artifacts
+before executing a seed tool, including when loader tracing is disabled. `RUSTLE_HOST_ARCHIVE` still selects the
 compiler source archive independently.
 
 The build regenerates the host standard library, compiler, rustdoc, Cargo,
@@ -228,6 +229,13 @@ directories together. It blocks default rustup and compiler commands and
 uses the selected host for build scripts. Native dependencies use GCC and
 GNU binutils. The adapter builds with the pinned Rattle and AnTT tools.
 The Rust source archive and Cargo dependencies are still required.
+
+`tools/bootstrap.sh` runs the adapter and reference builds separately
+from the Rust compiler rebuild. Both use a private home, a restricted
+search path and glibc loader traces. The checks reject compiler fallbacks
+and observed LLVM loads, including late loads missed by `ldd`. The build
+scripts can use `JOBS` and `RUSTLE_FULL_RESERVE`. This check runs even when
+`RUSTLE_AUDIT_RESEED=0` and does not establish the origin of static code.
 
 By default the loader audit records glibc library loads and program starts
 in a private temporary directory. It checks for Cargo, rustc, rustdoc,

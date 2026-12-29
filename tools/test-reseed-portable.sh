@@ -6,7 +6,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cp "$tools"/{reseed-portable,host-seed,test-ohm-seed}.sh "$work/"
 mkdir "$work/tools"
-cp "$tools"/{verify-cranelift,bench-crate,audit-native}.py "$work/tools/"
+cp "$tools"/{verify-cranelift,bench-crate,audit-native,bootstrap-rattle}.py "$work/tools/"
 ln -s tools/verify-cranelift.py "$work/verify-cranelift.py"
 ln -s tools/audit-native.py "$work/audit-native.py"
 mkdir "$work/fallback-tools"
@@ -93,6 +93,30 @@ run() {
 run missing 2
 run nested 2 'seed host' 'seed host/out'
 [[ ! -s calls && ! -e 'seed host/out' ]]
+# A directory seed must meet the same native input checks as an archive.
+run incomplete-seed 1 'seed host' 'output pair'
+grep -q 'missing-executable' log
+[[ ! -s calls && ! -e 'output pair' ]]
+mkdir fixtures
+gcc -x c -c -o fixtures/seed.o - <<<'int main(void){return 0;}'
+gcc fixtures/seed.o -o fixtures/rustc
+for tool in rustdoc cargo; do cp fixtures/rustc "fixtures/$tool"; done
+for lib in librustc_driver librustc_codegen_cranelift; do
+    gcc -shared fixtures/seed.o -o "fixtures/$lib.so"
+done
+gcc-ar crs 'test archive.a' fixtures/seed.o
+seed='seed host'
+lib="$seed/lib/rustlib/x86_64-unknown-linux-gnu"
+mkdir -p "$seed/bin" "$lib/codegen-backends" "$lib/lib"
+cp fixtures/{rustc,cargo,rustdoc} "$seed/bin/"
+cp fixtures/librustc_driver.so "$seed/lib/"
+cp fixtures/librustc_codegen_cranelift.so "$lib/codegen-backends/"
+cp 'test archive.a' "$lib/lib/libstd-test.rlib"
+printf 'BC\300\336' >"$seed/lib/unexpected.o"
+RUSTLE_AUDIT_RESEED=0 run bitcode 1 "$seed" 'output pair'
+grep -Fq 'raw-bitcode=1' log
+[[ ! -s calls && ! -e 'output pair' ]]
+rm "$seed/lib/unexpected.o"
 run host-fail 11 'seed host' 'output pair'
 [[ $(cat calls) == host && ! -e 'output pair' ]]
 run product-fail 12 'seed host' 'output pair'
@@ -120,13 +144,6 @@ run existing 2 'seed host' 'output pair'
 [[ ! -s calls ]]
 # A transferred seed must pass both the caller's pinned digest and the
 # native artifact checks before bootstrap-host.sh gets control.
-seed='seed host'
-lib="$seed/lib/rustlib/x86_64-unknown-linux-gnu"
-mkdir -p "$seed/bin" "$lib/codegen-backends" "$lib/lib"
-cp fixtures/{rustc,cargo,rustdoc} "$seed/bin/"
-cp fixtures/librustc_driver.so "$seed/lib/"
-cp fixtures/librustc_codegen_cranelift.so "$lib/codegen-backends/"
-cp 'test archive.a' "$lib/lib/libstd-test.rlib"
 tar -cJf 'seed host.tar.xz' -C "$seed" .
 digest=$(sha256sum 'seed host.tar.xz')
 digest=${digest%% *}
@@ -179,4 +196,54 @@ if RUSTLE_SEED_SHA256="$digest" ./test-ohm-seed.sh ohm 'seed host.tar.xz' driver
 [[ -e ohm/entered && ! -e driver ]]
 grep -Fq 'Isolated Ohm driver build or verification failed' log
 if grep -Fq 'private build diagnostic' log; then exit 1; fi
+# Run the separate Rattle bootstrap dispatcher against miniature stages.
+# A late dlopen is invisible to ldd. A swallowed fallback with tracing
+# disabled must still leave the guard marker in the private build tree.
+cat >tools/build-verified.sh <<'BUILD'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ -z ${CARGO:-}${RUSTC:-}${RUSTUP_TOOLCHAIN:-}${HOST_CC:-}${CARGO_HOME:-} ]]
+[[ $HOME == "$TMPDIR/home" && $JOBS == 2 ]]
+antt "$1"
+"$RUSTLE_RATTLE" >"$2"
+BUILD
+cat >tools/build-mir-adapter.sh <<'BUILD'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ -f $TMPDIR/verified ]]
+echo "private adapter diagnostic" >&2
+if [[ -e $1/fallback ]]; then
+    unset LD_DEBUG LD_DEBUG_OUTPUT
+    cargo --version || true
+fi
+"$RUSTLE_RATTLE" >"$2"
+BUILD
+chmod +x tools/build-{verified,mir-adapter}.sh
+mkdir 'rattle source'
+gcc -x c - -o fixtures/antt -ldl <<'C'
+#include <dlfcn.h>
+#include <unistd.h>
+int main(void) {
+    if (access("rattle source/late-load", F_OK)) return 0;
+    return !dlopen("fixtures/libLLVM.so", RTLD_NOW);
+}
+C
+for kind in clean fallback late-load; do
+    stage="$PWD/stage $kind"
+    mkdir -p "$stage"/{bin,antt-x86_64-linux,rattle-x86_64-linux}
+    ln -s "$(type -P bash)" "$stage/bin/bash"
+    cp fixtures/antt "$stage/antt-x86_64-linux/antt"
+    cp /bin/true "$stage/rattle-x86_64-linux/rattle"
+    touch "rattle source/$kind"
+    status=0
+    JOBS=2 RUSTUP_TOOLCHAIN=bad CARGO=bad CARGO_HOME=bad python3 -I tools/bootstrap-rattle.py \
+        "$stage" 'rattle source' >log 2>&1 || status=$?
+    rm "rattle source/$kind"
+    case $kind in
+        clean) [[ $status == 0 && -f "$stage/rustle-mir-adapter" ]] ;;
+        fallback) [[ $status == 1 ]]; grep -q 'Unexpected compiler fallback' log ;;
+        late-load) [[ $status == 1 ]]; grep -q 'Unexpected LLVM library' log ;;
+    esac
+    if grep -Fq 'private adapter diagnostic' log || grep -Fq "$PWD" log; then exit 1; fi
+done
 echo 'Portable reseed control flow passed.'

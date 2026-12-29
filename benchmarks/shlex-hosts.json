@@ -1,0 +1,255 @@
+{
+  "target": "x86_64-unknown-linux-gnu",
+  "resident": {
+    "commit": "25bebb1b4d20f140471bedaa2603f9c201c82ac56ff15384cfb90330d9f59d5c",
+    "run": "https://github.com/mkusaka/rustle/actions/runs/52521752175",
+    "edits_per_run": 30,
+    "results": [
+      {
+        "package": "shlex-2.0.1",
+        "mode": "llvm",
+        "samples": 30,
+        "median_ms": 80.48,
+        "p95_ms": 81.96,
+        "paired_run": 1,
+        "first_edit_mode": "llvm",
+        "prewrite": false,
+        "sync": true
+      },
+      {
+        "package": "shlex-2.0.1",
+        "mode": "resident-watch",
+        "samples": 30,
+        "median_ms": 66.81,
+        "p95_ms": 68.68,
+        "paired_run": 1,
+        "first_edit_mode": "llvm",
+        "prewrite": false,
+        "sync": true,
+        "prepared_hits": 0,
+        "median_bytes_per_hit": {
+          "patch_bytes": 179,
+          "copied_bytes": 4961424,
+          "cloned_bytes": 0,
+          "prepared_bytes": 0
+        },
+        "total_bytes_on_hits": {
+          "patch_bytes": 5370,
+          "copied_bytes": 148842720,
+          "cloned_bytes": 0,
+          "prepared_bytes": 0
+        },
+        "prewrite_lifetime": {
+          "completed_images": 0,
+          "completed_bytes": 0,
+          "published_images": 0,
+          "published_bytes": 0,
+          "failed_attempts": 0,
+          "unused_completed_images": 0,
+          "unused_completed_bytes": 0
+        },
+        "delta_links": 30
+      },
+      {
+        "package": "shlex-2.0.1",
+        "mode": "llvm",
+        "samples": 30,
+        "median_ms": 80.56,
+        "p95_ms": 81.78,
+        "paired_run": 2,
+        "first_edit_mode": "resident-watch",
+        "prewrite": false,
+        "sync": true
+      },
+      {
+        "package": "shlex-2.0.1",
+        "mode": "resident-watch",
+        "samples": 30,
+        "median_ms": 67.38,
+        "p95_ms": 68.34,
+        "paired_run": 2,
+        "first_edit_mode": "resident-watch",
+        "prewrite": false,
+        "sync": true,
+        "prepared_hits": 0,
+        "median_bytes_per_hit": {
+          "patch_bytes": 179,
+          "copied_bytes": 4961424,
+          "cloned_bytes": 0,
+          "prepared_bytes": 0
+        },
+        "total_bytes_on_hits": {
+          "patch_bytes": 5370,
+          "copied_bytes": 148842720,
+          "cloned_bytes": 0,
+          "prepared_bytes": 0
+        },
+        "prewrite_lifetime": {
+          "completed_images": 0,
+          "completed_bytes": 0,
+          "published_images": 0,
+          "published_bytes": 0,
+          "failed_attempts": 0,
+          "unused_completed_images": 0,
+          "unused_completed_bytes": 0
+        },
+        "delta_links": 30
+      },
+      {
+        "package": "shlex-2.0.1",
+        "mode": "llvm",
+        "samples": 30,
+        "median_ms": 79.92,
+        "p95_ms": 81.22,
+        "paired_run": 3,
+        "first_edit_mode": "llvm",
+        "prewrite": false,
+        "sync": true
+      },
+      {
+        "package": "shlex-2.0.1",
+        "mode": "resident-watch",
+        "samples": 30,
+        "median_ms": 66.5,
+        "p95_ms": 68.76,
+        "paired_run": 3,
+        "first_edit_mode": "llvm",
+        "prewrite": false,
+        "sync": true,
+        "prepared_hits": 0,
+        "median_bytes_per_hit": {
+          "patch_bytes": 179,
+          "copied_bytes": 4961424,
+          "cloned_bytes": 0,
+          "prepared_bytes": 0
+        },
+        "total_bytes_on_hits": {
+          "patch_bytes": 5370,
+          "copied_bytes": 148842720,
+          "cloned_bytes": 0,
+          "prepared_bytes": 0
+        },
+        "prewrite_lifetime": {
+          "completed_images": 0,
+          "completed_bytes": 0,
+          "published_images": 0,
+          "published_bytes": 0,
+          "failed_attempts": 0,
+          "unused_completed_images": 0,
+          "unused_completed_bytes": 0
+        },
+        "delta_links": 30
+      },
+      {
+        "package": "shlex-2.0.1",
+        "mode": "llvm",
+        "samples": 30,
+        "median_ms": 81.59,
+        "p95_ms": 83.03,
+        "paired_run": 4,
+        "first_edit_mode": "resident-watch",
+        "prewrite": false,
+        "sync": true
+      },
+      {
+        "package": "shlex-2.0.1",
+        "mode": "resident-watch",
+        "samples": 30,
+        "median_ms": 67.78,
+        "p95_ms": 69.36,
+        "paired_run": 4,
+        "first_edit_mode": "resident-watch",
+        "prewrite": false,
+        "sync": true,
+        "prepared_hits": 0,
+        "median_bytes_per_hit": {
+          "patch_bytes": 179,
+          "copied_bytes": 4961424,
+          "cloned_bytes": 0,
+          "prepared_bytes": 0
+        },
+        "total_bytes_on_hits": {
+          "patch_bytes": 5370,
+          "copied_bytes": 148842720,
+          "cloned_bytes": 0,
+          "prepared_bytes": 0
+        },
+        "prewrite_lifetime": {
+          "completed_images": 0,
+          "completed_bytes": 0,
+          "published_images": 0,
+          "published_bytes": 0,
+          "failed_attempts": 0,
+          "unused_completed_images": 0,
+          "unused_completed_bytes": 0
+        },
+        "delta_links": 30
+      },
+      {
+        "package": "shlex-2.0.1",
+        "mode": "paired",
+        "sync": true,
+        "prewrite": false,
+        "paired_runs": 4,
+        "resident_minus_llvm": {
+          "samples": 120,
+          "median_ms": -13.488,
+          "p95_ms": -11.413
+        },
+        "delta_by_first_mode": {
+          "llvm": {
+            "samples": 60,
+            "median_ms": -13.043,
+            "p95_ms": -10.913
+          },
+          "resident-watch": {
+            "samples": 60,
+            "median_ms": -13.707,
+            "p95_ms": -11.898
+          }
+        },
+        "run_median_delta_ms": [
+          -13.59,
+          -13.485,
+          -13.397,
+          -13.462
+        ],
+        "run_median_delta_stdev_ms": 0.08
+      }
+    ]
+  },
+  "ohm": {
+    "commit": "1bcf6eadee107fee16334457f4bc18a5bf421706d84d16b290cd4c0e345c4ec7",
+    "run": "https://github.com/mkusaka/rustle/actions/runs/52513544603",
+    "results": [
+      {
+        "package": "shlex-2.0.1",
+        "mode": "nightly-llvm",
+        "command": "test --lib",
+        "mir_adapter": false,
+        "rattle_functions": 0,
+        "samples": 6,
+        "passed": 7,
+        "failed": 0,
+        "ignored": 0,
+        "cold_median_ms": 448.81,
+        "warm_median_ms": 13.5,
+        "touched_median_ms": 234.04
+      },
+      {
+        "package": "shlex-2.0.1",
+        "mode": "ohm-rustle",
+        "command": "test --lib",
+        "mir_adapter": false,
+        "rattle_functions": 0,
+        "samples": 6,
+        "passed": 7,
+        "failed": 0,
+        "ignored": 0,
+        "cold_median_ms": 3755.49,
+        "warm_median_ms": 14.08,
+        "touched_median_ms": 521.88
+      }
+    ]
+  }
+}

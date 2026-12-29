@@ -1,0 +1,50 @@
+# shlex 2.0.1 on x86-64 GNU/Linux
+
+The [measurements](shlex-hosts.json) cover two different workflows.
+Compare each row with the control on the same runner. An edit in a running
+watcher and a fresh Cargo invocation have different costs.
+
+## Edit to test result
+
+[Four fresh builds](https://github.com/mkusaka/rustle/actions/runs/52521752175)
+each had 30 edits. The test changed a quoting decision in a temporary copy
+and checked the result of a focused test. Each timer started before writing
+the source. The Rustle timer stopped on the watcher's completion marker.
+The LLVM timer stopped when the Cargo command exited. Cold builds are
+excluded. Compiler order alternated, with the initial order reversed
+on successive runs. The staged compiler used the optimized CI profile.
+
+| Run | LLVM median (ms) | Resident median (ms) | Median paired difference (ms) |
+| --- | ---: | ---: | ---: |
+| 1 | 80.48 | 66.81 | −13.590 |
+| 2 | 80.56 | 67.38 | −13.485 |
+| 3 | 79.92 | 66.50 | −13.397 |
+| 4 | 81.59 | 67.78 | −13.462 |
+
+Across 120 pairs, Rustle finished a median 13.488 ms earlier. The median
+advantage was 13.043 ms with LLVM first and 13.707 ms with Rustle first.
+Every edit used a delta link with sync enabled and prewrite disabled.
+The median patch was 179 bytes. Publication still copied 4,961,424 bytes
+per hit on this filesystem.
+
+```sh
+python3 tools/bench-resident-edits.py --package shlex --fetch --paired-runs 4 -n 30
+```
+
+## Ohm compiler with the seed Cargo frontend
+
+[Six samples per mode](https://github.com/mkusaka/rustle/actions/runs/52513544603)
+ran all seven library tests with Cargo. Each fresh target was reused for a
+warm run and a rebuild after a timestamp change. No source bytes changed.
+These measurements use Cranelift without Quick or the resident watcher.
+
+| Median (ms) | LLVM nightly | Ohm Rustle |
+| --- | ---: | ---: |
+| Fresh target | 448.81 | 3755.49 |
+| Unchanged | 13.50 | 14.08 |
+| Timestamp change | 234.04 | 521.88 |
+
+The host drivers, backend builds and compiler versions differ, so these
+numbers cannot isolate the cost of code generation alone. The initial
+compiler in this run was an LLVM-linked nightly. The audit of the installed
+compiler does not cover that bootstrap.

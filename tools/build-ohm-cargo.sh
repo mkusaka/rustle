@@ -32,9 +32,25 @@ env -i HOME="$work/home" PATH="$work/guard:/usr/bin:/bin" LC_ALL=C \
     bash -eu -o pipefail -s -- "$tools" "$seed" "${JOBS:-3}" <<'BUILD'
 tools=$1 seed=$2 jobs=$3 work=$PWD
 source "$tools/host-seed.sh"
+# Classify private child logs while they still exist. Report a fixed phase
+# even when grep, ldd or a tool exits silently.
+phase=seed
+diagnose() {
+    local status=$?
+    if (( status != 0 )); then
+        unset LD_DEBUG LD_DEBUG_OUTPUT
+        printf 'Ohm check: frontend %s\n' "$phase" >&2
+        case "$phase" in
+            compile) python3 -I "$tools/ohm-diagnostics.py" "$work/build.log" >&2 ;;
+            subcommand) python3 -I "$tools/ohm-diagnostics.py" "$work/probe/smoke.log" >&2 ;;
+        esac
+    fi
+}
+trap diagnose EXIT
 host=x86_64-unknown-linux-gnu
 export LD_DEBUG=libs LD_DEBUG_OUTPUT="$work/logs/loader.seed"
 rustle_use_host_seed "$seed" 8eb778d04094d3af4b26580cab327e0413eb1e02
+phase=compile
 (
     export CFG_RELEASE=1.100.0-dev CFG_RELEASE_CHANNEL=dev CFG_VER_DESCRIPTION=ohm-1.100.0-18
     export CARGO_TARGET_DIR="$work/target" LD_DEBUG_OUTPUT="$work/logs/loader.build"
@@ -44,6 +60,7 @@ rustle_use_host_seed "$seed" 8eb778d04094d3af4b26580cab327e0413eb1e02
         --message-format=json-render-diagnostics -j "$jobs" >events 2>build.log
 ) || { echo "Pinned Ohm Cargo build failed" >&2; exit 1; }
 unset LD_DEBUG LD_DEBUG_OUTPUT
+phase=artifact
 python3 - <<'PY'
 import json
 from pathlib import Path
@@ -59,6 +76,7 @@ if (len(artifacts) != 1 or "ohm-defaults" in artifacts[0]["features"] or
 PY
 ln target/debug/cargo product/bin/cargo
 cargo="$work/product/bin/cargo"
+phase=libraries
 env -u LD_LIBRARY_PATH ldd "$cargo" >deps
 if rustle_unexpected_libraries deps; then
     echo "Unexpected Ohm Cargo runtime dependency" >&2
@@ -80,17 +98,25 @@ echo 'fn main() { println!("ohm cargo ok"); }' >probe/src/main.rs
 export PATH="$work/product/bin:$work/probe:$PATH" EXPECTED_CARGO="$cargo"
 export LD_DEBUG=libs LD_DEBUG_OUTPUT="$work/logs/loader.smoke"
 cd probe
+phase=version
 "$cargo" -vV >version
 grep -Eq '^cargo 1\.100\.0-dev \(3abfb6976 [0-9-]+\) \(ohm-1\.100\.0-18\)$' version
+phase=revision
 grep -Fxq 'commit-hash: 3abfb697692377d6b9228c1581127155f88e2ff2' version
+phase=flags
 "$cargo" -Zhelp >flags
 grep -Fq 'ohm-defaults' flags
 grep -Fq 'ohm-shared-stages' flags
+phase=subcommand
 rustle_with_gnu_tools "$host" "$cargo" rustle run >result 2>smoke.log
+phase=output
 grep -Fxq 'ohm cargo ok' result
 BUILD
 
-[[ ! -e guard/called && ! -e guard/llvm-called ]]
+if [[ -e guard/called || -e guard/llvm-called ]]; then
+    echo 'Ohm check: frontend guard' >&2
+    exit 1
+fi
 python3 - "$tools/verify-cranelift.py" <<'PY'
 from pathlib import Path
 import runpy
@@ -102,8 +128,11 @@ try:
         Path("logs"), strict=True, rebuilding=True,
         stages={"seed": {"rustdoc": ()}, "build": compile_stage, "smoke": {**compile_stage, "ohm_probe": ()}},
     )
-except RuntimeError as error:
-    raise SystemExit(str(error)) from None
+except (OSError, RuntimeError) as error:
+    print("Ohm check: frontend loader", file=sys.stderr)
+    if isinstance(error, RuntimeError):
+        raise SystemExit(str(error)) from None
+    raise SystemExit("Could not audit loader trace") from None
 PY
 [[ ! -e $dest && ! -L $dest ]]
 mv -T product "$dest"
