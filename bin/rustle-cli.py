@@ -198,7 +198,9 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                     "(rustle-dylib-lto-v1)" in markers and setting in ("", "yes", "on", "true", "y")))
                 or (key == "linker-plugin-lto" and not disabled and not (
                     not rustdoc and lto_link and option(flags, "--crate-type") in ("lib", "rlib") and not setting))
-                or (key in ("thinlto", "split-lto-unit",
+                or (key == "thinlto" and not disabled and not (
+                    "(rustle-thin-local-v1)" in markers and setting in ("", "yes", "on", "true", "y")))
+                or (key in ("split-lto-unit",
                      "embed-bitcode",
                      "llvm-time-trace", "print-llvm-passes", "time-llvm-passes", "lint-llvm-ir",
                      "verify-llvm-ir") and not disabled)

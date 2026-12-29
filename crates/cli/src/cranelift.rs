@@ -372,10 +372,13 @@ pub fn check_flags<'a>(
                         && matches!(option(flags, "--crate-type")?, Some("lib" | "rlib"))
                         && setting.is_empty())
             }
-            "thinlto" | "split-lto-unit" | "embed-bitcode" | "llvm-time-trace"
-            | "print-llvm-passes" | "time-llvm-passes" | "lint-llvm-ir" | "verify-llvm-ir" => {
+            "thinlto" => {
                 !disabled
+                    && !(has("(rustle-thin-local-v1)")
+                        && matches!(setting, "" | "yes" | "on" | "true" | "y"))
             }
+            "split-lto-unit" | "embed-bitcode" | "llvm-time-trace" | "print-llvm-passes"
+            | "time-llvm-passes" | "lint-llvm-ir" | "verify-llvm-ir" => !disabled,
             "indirect-branch-cs-prefix" | "retpoline" | "retpoline-external-thunk" => {
                 !disabled && !has("(rustle-retpoline-v1)")
             }

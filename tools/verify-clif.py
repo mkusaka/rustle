@@ -16,6 +16,10 @@ with tempfile.TemporaryDirectory() as directory:
         return subprocess.run([*cmd, *args], env=env, cwd=directory, check=True,
                               text=True, stdout=subprocess.PIPE).stdout
 
+    if "(rustle-thin-local-v1)" in rustc("-vV").split():
+        subprocess.run([sys.executable, tools / "test-thin-local.py", compiler, backend],
+                       env=env, check=True)
+
     for flags, enabled, disabled in (
         ("+avx2", ("sse4.2", "avx", "avx2"), ()),
         ("+avx2,-avx2", ("avx",), ("avx2",)),

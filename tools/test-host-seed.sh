@@ -201,6 +201,48 @@ fi
 grep -Fq 'error[E0080]' bad.log
 grep -Fq 'invalid generic instance' bad.log
 
+# Shift DefIds ahead of a cached inline asm body, then change its operands.
+# Keep input paths, crate identity and consumed source positions stable.
+cat >assembly.in <<'RS'
+#![allow(dead_code)]
+/* spare item */
+extern "C" fn first(x: usize) -> usize { x + 1 }
+extern "C" fn other(x: usize) -> usize { x + 2 }
+static VALUE: usize = 41;
+static EXTRA: usize = 53;
+#[inline(never)]
+fn invoke() -> usize {
+    unsafe {
+        let function: extern "C" fn(usize) -> usize;
+        let address: *const usize;
+        core::arch::asm!(
+            "lea {f}, [rip + {callee}]",
+            "lea {a}, [rip + {data}]",
+            f = out(reg) function,
+            a = out(reg) address,
+            callee = sym first,
+            data = sym VALUE,
+        );
+        function(*address)
+    }
+}
+fn main() { println!("{}", invoke()); }
+RS
+for step in cold remap edit; do
+    cp assembly.in assembly.rs
+    expected=42
+    if [[ $step != cold ]]; then
+        sed -i 's@/\* spare item \*/@fn inserted() {}@' assembly.rs
+    fi
+    if [[ $step == edit ]]; then
+        sed -i 's/sym first/sym other/; s/sym VALUE/sym EXTRA/' assembly.rs
+        expected=55
+    fi
+    "$RUSTC_WRAPPER" "$RUSTC" --edition=2024 -Ccodegen-units=1 \
+        -Cincremental=assembly-cache -Zincremental-verify-ich=yes assembly.rs -o assembly
+    test "$(./assembly)" = "$expected"
+done
+
 # Each root pair reaches the same recursive inline graph. Keep one copy
 # per destination CGU, including when two modules require the whole graph.
 cat >graph.rs <<'RS'

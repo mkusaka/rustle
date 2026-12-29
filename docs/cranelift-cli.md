@@ -332,6 +332,12 @@ sharing. LLVM XRay sleds, runtime patching and XRay logs remain unsupported.
 
 ## Native CLIF LTO
 
+For local optimization across codegen units within a single crate, a
+matching backend accepts `-Zthinlto` on native links. An explicit `-Clto`
+setting takes precedence. This mode keeps Cargo dependencies as separate
+libraries. Object and assembly output requests are unsupported.
+
+
 Use `lto = "thin"` or `lto = true` in a non-incremental release profile.
 On x86-64 GNU/Linux the staged backend advertises `(rustle-lto-v1)`.
 Cargo's `-Clinker-plugin-lto` for rlibs writes native objects with optional

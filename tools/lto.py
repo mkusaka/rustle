@@ -21,12 +21,12 @@ def splice(name, first, last, text):
     p.write_text(s[:start] + text + s[end:])
 
 
-replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-proc-lto-v1) (rustle-dylib-lto-v1) (rustle-lto-ffi-v1) (rustle-lto-inc-v1) (rustle-lto-v1)")
+replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-thin-local-v1) (rustle-proc-lto-v1) (rustle-dylib-lto-v1) (rustle-lto-ffi-v1) (rustle-lto-inc-v1) (rustle-lto-v1)")
 replace("lib.rs", '#[cfg(feature = "jit")]\nextern crate rustc_structures;', 'extern crate rustc_structures;')
 splice("lib.rs", "        match (sess.target.requires_lto,", "        if sess.opts.cg.instrument_coverage()", """
         let lto = !matches!(sess.early_lto(), LtoCli::Unspecified | LtoCli::No);
         let producer = sess.opts.cg.linker_plugin_lto.enabled();
-        if sess.target.requires_lto || (lto || producer)
+        if sess.target.requires_lto || (lto || producer || sess.opts.unstable_opts.thinlto == Some(true))
             && sess.opts.target_triple.to_string() != "x86_64-unknown-linux-gnu" {
             sess.dcx().fatal("CLIF LTO requires x86-64 GNU/Linux");
         }
@@ -35,7 +35,9 @@ splice("lib.rs", "        match (sess.target.requires_lto,", "        if sess.op
         }
 
 """)
-replace("lib.rs","thin_lto_supported: false,", "thin_lto_supported: matches!(sess.early_lto(), LtoCli::Thin),")
+replace("lib.rs","thin_lto_supported: false,", "thin_lto_supported: matches!(sess.early_lto(), LtoCli::Thin) || sess.opts.unstable_opts.thinlto == Some(true),")
+replace("lib.rs", '(z.thinlto == Some(true), "-Zthinlto"),',
+        '(z.thinlto == Some(true) && (sess.opts.output_types.contains_key(&OutputType::Object) || sess.opts.output_types.contains_key(&OutputType::Assembly)), "-Zthinlto"),')
 replace("lib.rs", '(z.dylib_lto, "-Zdylib-lto"),',
         '(z.dylib_lto && (sess.opts.output_types.contains_key(&OutputType::Object) || sess.opts.output_types.contains_key(&OutputType::Assembly)), "-Zdylib-lto"),')
 replace("lib.rs", '(cg.linker_plugin_lto.enabled(), "-Clinker-plugin-lto"),', '''(cg.linker_plugin_lto.enabled() && !(
@@ -129,7 +131,7 @@ splice("lib.rs", "        ongoing_codegen\n            .downcast", "    }\n}", "
         // Preserve rustc query caching but never publish reusable object
         // work products. Summaries cannot reconstruct a complete CGU.
         if sess.opts.incremental.is_some()
-            && matches!(sess.lto(), rustc_session::config::Lto::Thin | rustc_session::config::Lto::Fat) {
+            && sess.lto() != rustc_session::config::Lto::No {
             return (result.0, WorkProductMap::default());
         }
         result
