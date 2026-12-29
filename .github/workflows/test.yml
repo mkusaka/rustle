@@ -98,7 +98,7 @@ jobs:
   portable:
     if: "!startsWith(github.ref, 'refs/heads/ci/cli-check-')"
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ startsWith(github.ref, 'refs/heads/ci/language-all-') && 240 || (inputs.reseed || github.ref == 'refs/heads/ci/reseed' || github.ref == 'refs/heads/ci/reseed-std' || startsWith(github.ref, 'refs/heads/ci/portable-seed-') || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/ci/first-clif-')) && 360 || (github.ref == 'refs/heads/ci/optimized' || startsWith(github.ref, 'refs/heads/ci/perf-')) && 180 || 90 }}
+    timeout-minutes: ${{ (startsWith(github.ref, 'refs/heads/ci/language-all-') || startsWith(github.ref, 'refs/heads/ci/host-clippy-')) && 240 || (inputs.reseed || github.ref == 'refs/heads/ci/reseed' || github.ref == 'refs/heads/ci/reseed-std' || startsWith(github.ref, 'refs/heads/ci/portable-seed-') || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/ci/first-clif-')) && 360 || (github.ref == 'refs/heads/ci/optimized' || startsWith(github.ref, 'refs/heads/ci/perf-')) && 180 || 90 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -137,6 +137,9 @@ jobs:
               export RUSTLE_REBUILD_HOST_STD=1 RUSTLE_REBUILD_CARGO=1
             fi
             RUSTLE_HOST_SEED=target/seed tools/bootstrap-host.sh target/host
+          elif [[ "$GITHUB_REF" == refs/heads/ci/host-clippy-* ]]; then
+            RUSTLE_STAGE0_CODEGEN=nightly RUSTLE_REBUILD_HOST_STD=1 RUSTLE_REBUILD_CARGO=1 \
+              RUSTLE_BUILD_CLIPPY=1 tools/bootstrap-host.sh
           elif [[ "$GITHUB_REF" == refs/heads/ci/cargo ]]; then
             RUSTLE_STAGE0_CODEGEN=nightly RUSTLE_REBUILD_CARGO=1 tools/bootstrap-host.sh
           elif [[ "$GITHUB_REF" == refs/heads/ci/optimized || "$GITHUB_REF" == refs/heads/ci/perf-* ]]; then

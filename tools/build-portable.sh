@@ -54,4 +54,7 @@ else
 fi
 python3 "$tools/stage-build-std.py" "$host" "$tmp/product/sysroot"
 python3 "$tools/audit-native.py" --portable "$tmp/product"
+if [[ -f $host/lib/rustlib/rustle-clippy.json ]]; then
+    python3 "$tools/test-host-clippy.py" "$host" "$tmp/product"
+fi
 mv -T "$tmp/product" "$out"

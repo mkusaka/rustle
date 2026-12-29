@@ -44,6 +44,14 @@ case ${RUSTLE_REBUILD_CARGO:-0} in
     0|1) ;;
     *) echo "Expected RUSTLE_REBUILD_CARGO=0 or 1" >&2; exit 1 ;;
 esac
+case ${RUSTLE_BUILD_CLIPPY:-0} in
+    0) ;;
+    1) [[ ${RUSTLE_REBUILD_HOST_STD:-0} == 1 && ${RUSTLE_REBUILD_CARGO:-0} == 1 ]] || {
+        echo "Clippy requires a rebuilt host std and Cargo" >&2
+        exit 2
+    } ;;
+    *) echo "Expected RUSTLE_BUILD_CLIPPY=0 or 1" >&2; exit 2 ;;
+esac
 case ${RUSTLE_REBUILD_HOST_STD:-0} in
     0) ;;
     1) [[ $initial == 1 || -n ${RUSTLE_HOST_SEED:-} || -n ${RUSTLE_STAGE0_CLIF:-} ]] || {
@@ -121,6 +129,9 @@ fi
 if [[ ${RUSTLE_REBUILD_CARGO:-0} == 1 ]]; then
     extra+=(rustc-nightly-src/src/tools/cargo)
 fi
+if [[ ${RUSTLE_BUILD_CLIPPY:-0} == 1 ]]; then
+    extra+=(rustc-nightly-src/src/tools/clippy rustc-nightly-src/Cargo.lock)
+fi
 tar -xJf "$archive" --strip-components=1 \
     "${extra[@]}" rustc-nightly-src/git-commit-hash rustc-nightly-src/tests/ui/attributes/doc_examples \
     rustc-nightly-src/src/librustdoc rustc-nightly-src/src/tools/rustdoc \
@@ -131,6 +142,9 @@ if [[ -n ${RUSTLE_HOST_SEED:-} ]]; then mv compiler library compiler-src/; fi
 mv tests compiler-src/
 if [[ ${RUSTLE_REBUILD_CARGO:-0} == 1 ]]; then
     mv src/tools/cargo cargo-src
+fi
+if [[ ${RUSTLE_BUILD_CLIPPY:-0} == 1 ]]; then
+    mv src/tools/clippy clippy-src
 fi
 mv src docs/
 cat > compiler-src/Cargo.toml <<'TOML'
@@ -282,6 +296,9 @@ if [[ ${RUSTLE_REBUILD_CARGO:-0} == 1 ]]; then
     rebuilt="$work/cargo-out/debug/cargo"
     "$rebuilt" --version | grep -Fx "cargo $CFG_RELEASE (ede6cefea 2026-11-11) (Rustle Cranelift)"
     mv -T "$rebuilt" "$root/bin/cargo"
+fi
+if [[ ${RUSTLE_BUILD_CLIPPY:-0} == 1 ]]; then
+    "$tools/build-host-clippy.sh" "$root" "$work/clippy-src" "$work/Cargo.lock"
 fi
 export LD_LIBRARY_PATH="$root/lib:$lib/lib"
 for exe in "$root/bin"/{cargo,rustc,rustdoc} "$lib"/codegen-backends/*.so; do

@@ -246,7 +246,7 @@ trace. For those metadata-only units Rustle omits Cargo's profile LTO flags.
 Units that emit code still require support for the selected link mode.
 A successful check does not verify linking or run the tests.
 
-## Running Clippy with the pinned nightly
+## Running Clippy
 
 Install the matching component with
 `rustup component add --toolchain nightly-2026-11-13 clippy`. From a
@@ -257,9 +257,23 @@ against rustc with the selected Cranelift backend and reserves a separate
 artifact directory for lint checks. Build scripts and procedural macros
 continue to use Cranelift.
 
-The distribution Clippy driver can load LLVM. LLVM-free portable and
-Ohm hosts do not ship a matched driver and reject this command. Use
-`cargo rustle check` on those hosts.
+The distribution Clippy driver can load LLVM. To build the pinned Clippy
+sources with a Cranelift host, enable the optional component when building
+a fresh host and product. Supply an existing audited seed to avoid a
+distribution compiler during this build.
+
+```sh
+RUSTLE_HOST_SEED=target/host RUSTLE_BUILD_CLIPPY=1 tools/bootstrap-host.sh target/lint-host
+tools/build-portable.sh target/lint-host target/lint-product
+```
+
+This option requires a rebuilt Cargo and host std. Before publishing the
+product, the builder runs Clippy on a local project with a build script
+and a proc macro. It checks a rejected lint, a corrected build and the
+compiler libraries loaded in both runs. Rustle checks local file digests
+for the host and both Clippy tools before launching them. Hosts without
+this component, including the Ohm build, reject the command without
+searching PATH for another driver.
 
 ## Passing options to rustc
 
