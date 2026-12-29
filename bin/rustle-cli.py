@@ -561,7 +561,7 @@ def configure_clif(env, key, compiler, version, rustle):
     # A parent native launcher may belong to a previous installation.
     # Bare rustdoc must follow the same Python wrapper as Cargo's RUSTDOC.
     for name in ("RUSTLE_RUSTC_PROXY", "RUSTLE_CARGO_RUSTC", "RUSTLE_FORWARDED_BACKEND",
-                 "RUSTLE_NATIVE_RUSTDOC"):
+                 "RUSTLE_NATIVE_RUSTC", "RUSTLE_NATIVE_RUSTDOC"):
         env.pop(name, None)
     if not clif_version_line(version):
         env.update(RUSTLE_RUSTC_PROXY=str(proxy), RUSTLE_CARGO_RUSTC=actual)

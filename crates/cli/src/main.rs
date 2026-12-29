@@ -436,6 +436,39 @@ fn save_stamp(path: Option<&Path>, bytes: &[u8]) {
     }
 }
 
+// The compatibility strings normally precede most code and debug data.
+// On a probe miss, read only through the last required marker. Keep an
+// overlap so even a short read can split either marker at any byte.
+fn check_markers(mut input: impl io::Read, marker: &[u8], clif: bool) -> Result<()> {
+    let capability = b"RUSTLE_CLIF_V1\0\0";
+    let overlap = marker.len().max(capability.len()) - 1;
+    let mut buf = vec![0; 128 * 1024 + overlap];
+    let mut kept = 0;
+    let mut version_ok = false;
+    let mut backend_ok = !clif;
+    loop {
+        let n = match input.read(&mut buf[kept..]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let data = &buf[..kept + n];
+        version_ok = version_ok || memchr::memmem::find(data, marker).is_some();
+        backend_ok = backend_ok || memchr::memmem::find(data, capability).is_some();
+        if version_ok && backend_ok {
+            return Ok(());
+        }
+        let end = data.len();
+        kept = end.min(overlap);
+        buf.copy_within(end - kept..end, 0);
+    }
+    if !backend_ok {
+        return Err("rebuild Rustle backend with Cranelift support".into());
+    }
+    Err(format!("backend/compiler mismatch; select RUSTLE_TOOLCHAIN={NIGHTLY} or rebuild the backend with matching rustc-dev").into())
+}
+
 fn check_compiler(
     cargo: Option<&Path>,
     compiler: &Path,
@@ -470,16 +503,7 @@ fn check_compiler(
         }
     } else {
         let marker = format!("RUSTLE_RUSTC_V1\0{}\n\0", version.trim_end());
-        let bytes = fs::read(backend)?;
-        let capability = b"RUSTLE_CLIF_V1\0\0";
-        if clif && memchr::memmem::find(&bytes, capability).is_none() {
-            return Err("rebuild Rustle backend with Cranelift support".into());
-        }
-        if memchr::memmem::find(&bytes, marker.as_bytes()).is_none() {
-            return Err(
-                format!("backend/compiler mismatch; select RUSTLE_TOOLCHAIN={NIGHTLY} or rebuild the backend with matching rustc-dev").into(),
-            );
-        }
+        check_markers(fs::File::open(backend)?, marker.as_bytes(), clif)?;
     }
     let ohm = if let Some(cargo) = cargo {
         let version = Command::new(cargo).arg("-V").output()?;
@@ -1061,6 +1085,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     // A portable Cranelift host already has the correct default backend.
     cmd.env("RUSTC", &compiler);
     if clif {
+        cmd.env("RUSTLE_NATIVE_RUSTC", &exe);
         cmd.env_remove("RUSTLE_CARGO_RUSTC");
         cmd.env_remove("RUSTLE_FORWARDED_BACKEND");
         cmd.env_remove("RUSTLE_RUSTC_PROXY");
@@ -1257,6 +1282,30 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::mentions_workspace;
+
+    #[test]
+    fn backend_probe_handles_split_markers_and_skips_tail() {
+        let version = b"RUSTLE_RUSTC_V1\0rustc version\n\0";
+        let capability = b"RUSTLE_CLIF_V1\0\0";
+        let chunk = 128 * 1024 + version.len() - 1;
+        for split in [version.as_slice(), capability.as_slice()] {
+            let other = if split == version {
+                capability.as_slice()
+            } else {
+                version.as_slice()
+            };
+            let mut bytes = vec![0; chunk * 4];
+            bytes[..other.len()].copy_from_slice(other);
+            let start = chunk - split.len() / 2;
+            bytes[start..start + split.len()].copy_from_slice(split);
+            let mut input = bytes.as_slice();
+            super::check_markers(&mut input, version, true).unwrap();
+            assert!(input.len() >= chunk);
+        }
+        assert!(super::check_markers(version.as_slice(), version, false).is_ok());
+        assert!(super::check_markers(version.as_slice(), version, true).is_err());
+        assert!(super::check_markers(capability.as_slice(), version, true).is_err());
+    }
 
     #[test]
     fn fingerprint_paths_preserve_non_utf8_names() {

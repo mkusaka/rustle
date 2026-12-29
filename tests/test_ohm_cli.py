@@ -1,13 +1,16 @@
-"""Exercise installation-relative defaults used by the Python CLI fallback."""
+"""Exercise installation-relative defaults for both CLI entry points."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import runpy
 import shutil
+import subprocess
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+NATIVE = ROOT / "crates/cli/target/release/cargo-rustle"
 
 
 class InstalledOhm(unittest.TestCase):
@@ -49,7 +52,8 @@ class InstalledOhm(unittest.TestCase):
         return env
 
     def test_relocated_compiler_and_plugin(self):
-        env = self.configure()
+        env = self.configure(RUSTLE_NATIVE_RUSTC="stale")
+        self.assertNotIn("RUSTLE_NATIVE_RUSTC", env)
         self.assertEqual(env["RUSTLE_BACKEND"], str(self.plugin))
         self.assertEqual(env["RUSTLE_SYSROOT"], str(self.root))
         self.assertEqual(env["RUSTLE_CLIF_BACKEND"], str(self.clif))
@@ -62,6 +66,61 @@ class InstalledOhm(unittest.TestCase):
         explicit = self.root / "alternate.so"
         shutil.copy(self.plugin, explicit)
         self.assertEqual(self.configure(RUSTLE_BACKEND=str(explicit))["RUSTLE_BACKEND"], str(explicit))
+
+    @unittest.skipUnless(NATIVE.is_file(), "build native CLI first")
+    def test_native_build_script_and_probe_cache(self):
+        root = self.root
+        (root / "rustle").mkdir()
+        (root / "home").mkdir(mode=0o700)
+        (root / "Cargo.toml").write_text('[package]\nname="fixture"\nversion="0.1.0"\n')
+        driver = root / "lib/librustc_driver.so"
+        driver.write_bytes(b"driver")
+        compiler = root / "bin/rustc"
+        compiler.write_text("""#!/bin/bash
+if [[ $1 == -vV || $2 == -vV ]]; then
+    echo probe >>calls
+    cat version
+else
+    printf '%s\\n' "$@"
+fi
+""")
+        (root / "version").write_text(json.loads(self.manifest.read_bytes())["version"] + "\n")
+        # Only the native wrapper may service the bare compiler request.
+        (root / "bin/rustle-cli.py").write_text("#!/bin/sh\nexit 95\n")
+        (root / "bin/cargo").write_text("#!/bin/sh\nexec rustc --print cfg\n")
+        env = dict(PATH="/usr/bin:/bin", CARGO_HOME=str(root / "home"), RUSTLE_ROOT=str(root),
+                   RUSTLE_NATIVE_RUSTC="stale")
+
+        def launch():
+            return subprocess.run([NATIVE, "test"], env=env, cwd=root, timeout=10,
+                                  capture_output=True, text=True)
+
+        def swap(path, old, new):
+            original = path.stat()
+            replacement = path.with_suffix(".new")
+            changed = path.read_bytes().replace(old, new)
+            self.assertEqual(len(changed), original.st_size)
+            self.assertNotEqual(changed, path.read_bytes())
+            replacement.write_bytes(changed)
+            replacement.chmod(original.st_mode)
+            os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+            replacement.replace(path)
+
+        for _ in range(2):
+            r = launch()
+            self.assertEqual(r.returncode, 0)
+            self.assertEqual(r.stdout.splitlines().count("-Zcodegen-backend=" + str(self.clif)), 1)
+            self.assertEqual((root / "calls").read_text().splitlines(), ["probe"] * 2)
+
+        for count, path, before, after in [(4, driver, b"driver", b"Driver"),
+                                           (6, compiler, b"echo probe", b"echo Probe")]:
+            swap(path, before, after)
+            self.assertEqual(launch().returncode, 0)
+            self.assertEqual(len((root / "calls").read_text().splitlines()), count)
+        swap(self.clif, b"compiler", b"Compiler")
+        self.assertIn("digest mismatch", launch().stderr)
+        swap(self.plugin, b"ohm-test", b"ohm-fail")
+        self.assertIn("backend/compiler mismatch", launch().stderr)
 
     def test_missing_plugin_and_invalid_overrides(self):
         for key in ("RUSTLE_BACKEND", "RUSTLE_SYSROOT", "RUSTLE_CLIF_BACKEND"):

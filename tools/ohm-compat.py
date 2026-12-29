@@ -105,8 +105,12 @@ def patch(root):
                    "module.define_function_bytes(id, u64::from(code.alignment),")
     base = src / "base.rs"
     spans = coverage(base.read_text())
+    # Ohm exposes array length conversion through a trait on ty::Const.
+    autodiff = src / "intrinsics/autodiff.rs"
+    ad = replace(autodiff.read_text(), "use crate::prelude::*;",
+                 "use crate::prelude::*;\nuse rustc_middle::ty::consts::ConstExt;")
     for dest, source in ((abi, arguments(regs)), (aot, output), (debug, dwarf),
-                         (unwind, data), (base, spans), (lto, links)):
+                         (unwind, data), (base, spans), (lto, links), (autodiff, ad)):
         dest.write_text(source)
 
 

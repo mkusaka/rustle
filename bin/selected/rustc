@@ -20,6 +20,11 @@ if [[ ${RUSTLE_WRAPPING-} == 1 && ${RUSTLE_ENGINE-} == cranelift ]]; then
     if [[ -z ${RUSTLE_FORWARDED_BACKEND-} ]]; then
         compiler=${RUSTLE_CARGO_RUSTC:-$compiler}
     fi
+    # Native launches already have the compiler wrapper. Reuse it for
+    # probes from build scripts as well as Cargo's own compilation jobs.
+    if [[ -n ${RUSTLE_NATIVE_RUSTC-} ]]; then
+        exec "$RUSTLE_NATIVE_RUSTC" "$compiler" "$@"
+    fi
     exec "${0%/*}/../rustle-cli.py" "$compiler" "$@"
 fi
 exec "${RUSTLE_REAL_RUSTC:?}" "$@"
