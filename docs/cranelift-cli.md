@@ -5,6 +5,12 @@ Use `RUSTLE_ENGINE=cranelift` for ordinary Cargo projects on
 run without libLLVM, follow the [host build](host.md) and activate it in
 your shell. Then use plain `cargo rustle run` and `cargo rustle test`.
 
+To use the Rustle plugin without a Quick adapter, set
+`RUSTLE_ENGINE=cranelift RUSTLE_CLIF_ONLY=1` and unset
+`RUSTLE_MIR_ADAPTER`. This selects Cranelift for all target functions
+and uses a separate Cargo output directory. The normal mode still
+requires the adapter. Both modes check the plugin and sysroot identity.
+
 ## Try it with the pinned rustup compiler
 
 Start in the Rustle repository after [setup](../README.md). This route
