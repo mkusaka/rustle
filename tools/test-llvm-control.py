@@ -10,7 +10,9 @@ import tempfile
 tools = Path(__file__).resolve().parent
 compiler = Path(sys.argv[1]).resolve(strict=True)
 env = dict(os.environ, RUSTC_BOOTSTRAP="1", LD_LIBRARY_PATH=str(compiler.parent.parent / "lib"))
-cmd = [compiler, "-Zcodegen-backend=llvm", "--edition=2024"]
+# The pinned LLVM intrinsic lowering requires fat LTO even in Test mode.
+# These flags apply only to this stock compiler's OpenMP control.
+cmd = [compiler, "-Zcodegen-backend=llvm", "--edition=2024", "-Clto=fat", "-Cembed-bitcode=yes"]
 
 with tempfile.TemporaryDirectory() as folder:
     def run(args, source=""):
