@@ -28,7 +28,7 @@ fn native_counter<'tcx>(
         return;
     };
     let mut record = vec![0u8; 16];
-    native_regions(fx.tcx, &mut record, info, |id| id == bcb);
+    native_regions(fx.tcx, &mut record, instance.def_id(), info, |id| id == bcb);
     if record.len() == 16 {
         return;
     }
@@ -111,7 +111,7 @@ pub(crate) fn native_missing_regions<'tcx>(
     let mut record = vec![0u8; 16];
     for (def, body) in bodies {
         if let Some(info) = &body.coverage_mir_info {
-            native_regions(tcx, &mut record, info, |bcb| {
+            native_regions(tcx, &mut record, def, info, |bcb| {
                 !counters.contains(&(def, bcb))
             });
         }
@@ -122,25 +122,34 @@ pub(crate) fn native_missing_regions<'tcx>(
 }
 
 // Source columns are UTF-8 byte offsets within a rustc source file, bounded
-// by u32. Reserve the high two bits of the first column for branch sides.
+// by u32. Reserve the high two bits of the first column for record kinds.
 // Regular source records remain byte-for-byte compatible.
 enum RegionKind {
-    Code = 0,
-    True = 1,
-    False = 2,
+    Code,
+    True,
+    False,
+    Function(DefId),
 }
 
 fn native_regions(
     tcx: TyCtxt<'_>,
     record: &mut Vec<u8>,
+    def: DefId,
     info: &mir::coverage::CoverageMirInfo,
     include: impl Fn(mir::coverage::BasicCoverageBlock) -> bool,
 ) {
-    use mir::coverage::MappingKind;
+    use mir::coverage::{MappingKind, START_BCB};
+    // START_BCB has no predecessors. Its virtual counter executes exactly
+    // once per invocation, even when a loop backedge hits the same line.
+    // There can be several mappings for it but only one function record.
+    let mut entry = None;
     for mapping in &info.mappings {
         match mapping.kind {
             MappingKind::Code { bcb } => {
                 if include(bcb) {
+                    if bcb == START_BCB {
+                        entry.get_or_insert(mapping.span);
+                    }
                     native_region(tcx, record, mapping.span, RegionKind::Code);
                 }
             }
@@ -156,6 +165,9 @@ fn native_regions(
                 }
             }
         }
+    }
+    if let Some(span) = entry {
+        native_region(tcx, record, span, RegionKind::Function(def));
     }
 }
 
@@ -186,16 +198,27 @@ fn native_region(tcx: TyCtxt<'_>, record: &mut Vec<u8>, span: Span, kind: Region
     if first == 0 || last < first {
         return;
     }
-    let tagged = (low as u64) | ((kind as u64) << 62);
-    for value in [
-        first as u64,
-        tagged,
-        last as u64,
-        high as u64,
-        filename.len() as u64,
-    ] {
+    let (tag, function) = match kind {
+        RegionKind::Code => (0u64, None),
+        RegionKind::True => (1, None),
+        RegionKind::False => (2, None),
+        RegionKind::Function(def) => {
+            // A source definition groups monomorphizations and inlined
+            // copies. Def paths distinguish closures and sibling impls
+            // without embedding unremapped file names in the identifier.
+            let path = tcx.def_path(def).to_string_no_crate_verbose();
+            (3, Some(format!("{}{}", tcx.crate_name(def.krate), path)))
+        }
+    };
+    let tagged = (low as u64) | (tag << 62);
+    let size = filename.len() + function.as_ref().map_or(0, |name| name.len() + 1);
+    for value in [first as u64, tagged, last as u64, high as u64, size as u64] {
         record.extend_from_slice(&value.to_le_bytes());
     }
     record.extend_from_slice(filename);
+    if let Some(name) = function {
+        record.push(0);
+        record.extend_from_slice(name.as_bytes());
+    }
     record.resize(record.len().next_multiple_of(8), 0);
 }

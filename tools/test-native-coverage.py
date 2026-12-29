@@ -46,7 +46,11 @@ with tempfile.TemporaryDirectory() as tmp:
             lines = list(report["lcov"](root))
             if any(line.startswith("BR") for line in lines):
                 raise SystemExit("Unexpected branches at default coverage level")
-            if not {"SF:/project/probe.rs", f"DA:4,{20000*i}", "DA:6,0"} <= set(lines):
+            if not {
+                "SF:/project/probe.rs", f"DA:4,{20000*i}", "DA:6,0",
+                "FN:2,probe::choose", f"FNDA:{20000*i},probe::choose",
+                f"FNDA:{i},probe::main", "FNF:4", "FNH:4",
+            } <= set(lines):
                 raise SystemExit(f"Unexpected Rustle coverage totals at O{opt}, run {i}")
         for path in root.glob("regions.*"):
             path.unlink()
@@ -65,6 +69,11 @@ with tempfile.TemporaryDirectory() as tmp:
     unused = list(report["read_regions"]((root / "unused").read_bytes()))
     if (("/project/generic.rs", 2, 4, 2, 12), 0) not in unused or any(n for _, n in unused):
         raise SystemExit("Missing zero-count UTF-8 region in unused generic")
+
+    (root / "regions.generic").write_bytes((root / "unused").read_bytes())
+    if not {"FN:1,generic::uncalled", "FNDA:0,generic::uncalled", "FNF:1", "FNH:0"} <= set(report["lcov"](root)):
+        raise SystemExit("Missing uncalled generic function")
+    (root / "regions.generic").unlink()
 
     inline = """#[inline(always)]
 fn adjust(n: u32) -> u32 {
@@ -86,7 +95,10 @@ fn main() {
         "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=collector.o", "-Copt-level=3",
         "-Zinline-mir=yes", "--remap-path-prefix=" + tmp + "=/project", "inline.rs")
     run("./inline")
-    if not {"SF:/project/inline.rs", "DA:2,3", "DA:4,1", "DA:6,2"} <= set(report["lcov"](root)):
+    if not {
+        "SF:/project/inline.rs", "DA:2,3", "DA:4,1", "DA:6,2",
+        "FN:2,inline::adjust", "FNDA:3,inline::adjust", "FNF:2", "FNH:2",
+    } <= set(report["lcov"](root)):
         raise SystemExit("Incorrect source counts for inlined function")
 
 
@@ -122,7 +134,13 @@ fn main() {
                 f"-Copt-level={opt}", "--remap-path-prefix=" + tmp + "=/project", "branch.rs")
             for i in (1, 2):
                 run("./branch")
-                branches = [line for line in report["lcov"](root) if line.startswith("BR")]
+                lines = list(report["lcov"](root))
+                if not {
+                    f"FNDA:{3*i},branch::check", "FNDA:0,branch::unused",
+                    f"FNDA:{i},branch::main", "FNF:3", "FNH:2",
+                } <= set(lines):
+                    raise SystemExit(f"Unexpected {level} function counts at O{opt}, run {i}")
+                branches = [line for line in lines if line.startswith("BR")]
                 if branches != [
                     f"BRDA:4,0,0,{2*i}", f"BRDA:4,0,1,{i}",
                     f"BRDA:4,1,0,{i}", f"BRDA:4,1,1,{i}",
@@ -130,3 +148,22 @@ fn main() {
                     "BRDA:12,3,0,-", "BRDA:12,3,1,-", "BRF:8", "BRH:5",
                 ]:
                     raise SystemExit(f"Unexpected {level} counts at O{opt}, run {i}")
+
+    # One source function, two type instantiations. Its loop visits the
+    # declaration line more than once per call.
+    (root / "calls.rs").write_text("""#[inline(never)]
+fn repeat<T: Copy>(x: T) { for _ in 0..9 { std::hint::black_box(x); } }
+fn main() {
+    repeat(1u8);
+    repeat(1u16);
+    repeat(2u16);
+}
+""")
+    for path in root.glob("regions.*"):
+        path.unlink()
+    run(compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Cinstrument-coverage",
+        "-Zno-profiler-runtime", "-Clinker=gcc", "-Clinker-features=-lld",
+        "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=collector.o", "calls.rs")
+    run("./calls")
+    if not {"FNDA:3,calls::repeat", "FNF:2", "FNH:2"} <= set(report["lcov"](root)):
+        raise SystemExit("Incorrect generic function entry counts")

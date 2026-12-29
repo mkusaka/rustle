@@ -1,4 +1,4 @@
-"""Collect Rustle source-region counts and export lines and branch outcomes as LCOV."""
+"""Collect Rustle source-region counts and export function, line and branch counts as LCOV."""
 import argparse
 from collections import Counter, defaultdict
 import os
@@ -21,41 +21,59 @@ def _records(data):
             pos += 40
             if pos + size > end or not size or not start or last < start:
                 raise ValueError("Invalid source region")
-            name = os.fsdecode(data[pos:pos + size])
-            if any(ch in name for ch in "\r\n\0"):
+            kind, low = divmod(low, 1 << 62)
+            payload = data[pos:pos + size]
+            function = None
+            if kind == 3:
+                payload, _, symbol = payload.partition(b"\0")
+                if not symbol or any(ch in symbol for ch in b"\r\n\0,"):
+                    raise ValueError("Invalid LCOV function name")
+                function = symbol.decode("utf-8")
+            name = os.fsdecode(payload)
+            if not name or any(ch in name for ch in "\r\n\0"):
                 raise ValueError("Invalid LCOV file name")
-            side, low = divmod(low, 1 << 62)
-            if side > 2:
-                raise ValueError("Invalid source region kind")
-            yield (name, start, low, last, high), side, hits
+            yield (name, start, low, last, high), kind, hits, function
             pos += (size + 7) & ~7
 
 
 def read_regions(data):
-    for region, side, hits in _records(data):
+    for region, side, hits, _ in _records(data):
         if not side:
             yield region, hits
 
 
 def lcov(folder):
     regions = Counter()
+    functions = defaultdict(dict)
     branches = defaultdict(lambda: defaultdict(Counter))
     for record in folder.glob("regions.*"):
-        for region, side, count in _records(record.read_bytes()):
-            if side:
+        for region, side, count, function in _records(record.read_bytes()):
+            if function is not None:
+                entries = functions[region[0]]
+                line, hits = entries.get(function, (region[1], 0))
+                entries[function] = min(line, region[1]), hits + count
+            elif side:
                 branches[region[0]][region[1:]][side] += count
             else:
                 regions[region] += count
-    if not regions and not branches:
+    if not regions and not branches and not functions:
         raise ValueError("No coverage records. Run an instrumented executable or test.")
     files = defaultdict(Counter)
     for (name, start, _, last, high), hits in regions.items():
         # Overlapping source expressions should not multiply a line's hit count.
         for line in range(start, last + int(high != 0 or start == last)):
             files[name][line] = max(files[name][line], hits)
-    for name in sorted(files.keys() | branches.keys()):
+    for name in sorted(files.keys() | branches.keys() | functions.keys()):
         counts = files[name]
         yield "SF:" + name
+        if name in functions:
+            entries = sorted(functions[name].items(), key=lambda item: (item[1][0], item[0]))
+            for function, (line, _) in entries:
+                yield f"FN:{line},{function}"
+            for function, (_, hits) in entries:
+                yield f"FNDA:{hits},{function}"
+            yield f"FNF:{len(entries)}"
+            yield f"FNH:{sum(hits > 0 for _, (_, hits) in entries)}"
         for line, hits in sorted(counts.items()):
             yield f"DA:{line},{hits}"
         yield f"LF:{len(counts)}"

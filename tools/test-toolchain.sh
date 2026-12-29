@@ -84,6 +84,7 @@ LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" \
     >stdout 2>coverage-log
 grep -Fq '1 passed; 0 failed' stdout
 grep -Eq '^DA:3,[1-9][0-9]*$' "$tmp/test.info"
+grep -Eq '^FNDA:1,toolchain_test::smoke(#[0-9]+)?$' "$tmp/test.info"
 for mode in generate use; do
     LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" \
         python3 "$repo/tools/pgo.py" "$mode" "$tmp/train.pgo" -- \
@@ -145,6 +146,7 @@ LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" \
     python3 "$repo/tools/coverage.py" --level branch -o "$tmp/doc.info" -- \
     cargo +rustle test --doc --offline >stdout 2>doc-log
 grep -Fq '1 passed; 0 failed' stdout
+grep -Fxq 'FNDA:500,toolchain_test::number' "$tmp/doc.info"
 grep -Fxq 'BRDA:6,0,0,500' "$tmp/doc.info"
 grep -Fxq 'BRDA:6,0,1,0' "$tmp/doc.info"
 for log in doc-log default-log run-log test-log coverage-log pgo-generate-log pgo-use-log instrument-log fentry-log; do

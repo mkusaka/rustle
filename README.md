@@ -214,7 +214,14 @@ the report, so review them before sharing. This mode counts emitted code
 and can omit functions or regions removed before code generation.
 It does not produce LLVM profiles or PGO data.
 
-Use `--level block` for line coverage, or `--level branch` or
+LCOV function counts (`FN`, `FNDA`, `FNF`, `FNH`) use the MIR entry
+counter when rustc maps it to source. A loop on the declaration line
+does not increase the call count. Instantiations and inlined copies of
+the same definition share an entry. Closures have separate entries.
+Rustdoc can also generate temporary test harness sources in the report.
+Older backends without function records still report line counts.
+
+Use `--level block` for line and function coverage, or `--level branch` or
 `--level condition` to request the corresponding rustc instrumentation.
 For each branch span, LCOV edge 0 counts true outcomes and edge 1 counts
 false outcomes. A dash marks a branch that was never evaluated. Spans
