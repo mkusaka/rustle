@@ -10,6 +10,8 @@ macro_rules! declarations {
         unsafe extern "llvm-intrinsic" {
             #[link_name = concat!("llvm.fabs.", $suffix)]
             fn fabs(x: $ty) -> $ty;
+            #[link_name = concat!("llvm.canonicalize.", $suffix)]
+            fn canonicalize(x: $ty) -> $ty;
             #[link_name = concat!("llvm.copysign.", $suffix)]
             fn copy(x: $ty, y: $ty) -> $ty;
             #[link_name = concat!("llvm.minimum.", $suffix)]
@@ -82,11 +84,18 @@ macro_rules! check_width {
         #[derive(Clone, Copy)]
         struct V([F; $n]);
 
-        fn verify(x: F, y: F, results: [F; 8]) {
-            let [abs, signed, low, high, lo, hi, lo_num, hi_num] = results;
+        fn verify(x: F, y: F, results: [F; 9]) {
+            let [abs, canonical, signed, low, high, lo, hi, lo_num, hi_num] = results;
             let sign = (-0.0 as F).to_bits();
             let magnitude = x.to_bits() & !sign;
             assert_eq!(abs.to_bits(), magnitude);
+            let quiet = F::MIN_POSITIVE.to_bits() >> 1;
+            let expected = if magnitude > F::INFINITY.to_bits() {
+                x.to_bits() | quiet
+            } else {
+                x.to_bits()
+            };
+            assert_eq!(canonical.to_bits(), expected);
             assert_eq!(signed.to_bits(), magnitude | (y.to_bits() & sign));
 
             if x.is_nan() || y.is_nan() {
@@ -123,6 +132,7 @@ macro_rules! check_width {
             unsafe {
                 let out = [
                     fabs(x),
+                    canonicalize(x),
                     copy(x, y),
                     minimum(x, y),
                     maximum(x, y),
@@ -141,6 +151,7 @@ macro_rules! check_width {
             unsafe {
                 let out = [
                     fabs(a),
+                    canonicalize(a),
                     copy(a, b),
                     minimum(a, b),
                     maximum(a, b),
@@ -541,9 +552,29 @@ macro_rules! check_half_storage {
                     assert_eq!(pack(expanded), bits);
                 }
             }
-            let mid: $ty = black_box(1.00048828125);
-            assert_eq!(pack(mid), 0x3c00);
-            assert_eq!(pack(mid + <$ty>::EPSILON), 0x3c01);
+            // Every binary16 midpoint fits in binary32. For the last gap
+            // use the next unbounded value, 65536, to test overflow at 65520.
+            for lower in 0u16..=0x7bff {
+                let a = f16::from_bits(lower) as f32;
+                let b = if lower == 0x7bff {
+                    65536.0
+                } else {
+                    f16::from_bits(lower + 1) as f32
+                };
+                let mid = black_box(((a + b) * 0.5) as $ty);
+                // Work in the source width. Narrowing through an intermediate
+                // float can erase the one-bit difference on either side.
+                for (x, expected) in [
+                    (mid.next_down(), lower),
+                    (mid, lower + (lower & 1)),
+                    (mid.next_up(), lower + 1),
+                ] {
+                    assert_eq!(pack(x), expected);
+                    assert_eq!(pack(-x), expected | 0x8000);
+                    assert_eq!((x as f16).to_bits(), expected);
+                    assert_eq!((-x as f16).to_bits(), expected | 0x8000);
+                }
+            }
         }
     }};
 }

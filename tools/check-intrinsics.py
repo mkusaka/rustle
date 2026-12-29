@@ -1497,7 +1497,7 @@ def patch(root):
             "llvm.fabs" | "llvm.copysign" | "llvm.minnum" | "llvm.maxnum"
             | "llvm.minimum" | "llvm.maximum" | "llvm.minimumnum" | "llvm.maximumnum"
             | "llvm.floor" | "llvm.ceil" | "llvm.trunc" | "llvm.round" | "llvm.roundeven"
-            | "llvm.rint" | "llvm.nearbyint" | "llvm.sqrt" | "llvm.fma"
+            | "llvm.canonicalize" | "llvm.rint" | "llvm.nearbyint" | "llvm.sqrt" | "llvm.fma"
             | "llvm.fmuladd" | "llvm.tan" | "llvm.asin" | "llvm.acos" | "llvm.atan" | "llvm.atan2"
             | "llvm.sinh" | "llvm.cosh" | "llvm.tanh" | "llvm.exp10"
             | "llvm.sin" | "llvm.cos" | "llvm.exp" | "llvm.exp2"
@@ -1622,6 +1622,9 @@ fn main() {{ unsafe {{ std::hint::black_box(count({arguments})); }} }}
             ("llvm.convert.to.fp16.f64", "(x: f64) -> u32", "1."),
             ("llvm.convert.from.fp16.f32", "(x: u32) -> f32", "1"),
             ("llvm.convert.from.fp16.f64", "(x: u16) -> f32", "1"),
+            ("llvm.canonicalize.f32", "(x: f64) -> f64", "1."),
+            ("llvm.canonicalize.v2f64", "(x: f64) -> f64", "1."),
+            ("llvm.canonicalize.f64", "(x: f64, y: f64) -> f64", "1., 2."),
             ("llvm.is.fpclass.f32", "(x: f32) -> bool", "1."),
             ("llvm.is.fpclass.f64", "(x: f32, mask: i32) -> bool", "1., 1"),
             ("llvm.is.fpclass.f32", "(x: f32, mask: i64) -> bool", "1., 1"),

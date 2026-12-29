@@ -92,6 +92,12 @@ through `-Zcrate-attr`. The comparison also requires the separate pipe
 subprocess test to complete. This suite covers integration tests only.
 It excludes unit tests embedded in `std/src`.
 
+The upstream `oneshot::recv_timeout_before_send` stays ignored because its
+one-second scheduling assumption can fail on a busy runner. A separate
+Rustle test holds the sender until the first timeout, then checks delivery
+through the returned receiver without assuming when the worker will run.
+`oneshot_timeout_then_send` reports that result outside the upstream counts.
+
 The sort tests in `alloctests` normally reseed every ten seconds. The
 comparison sets `OVERRIDE_SEED=20261113` on both sides by default. Supply
 another unsigned 64-bit value to exercise a different sequence. On failure,

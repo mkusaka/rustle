@@ -17,7 +17,7 @@ fn rustle_direct_float<'tcx>(
         "llvm.fma" | "llvm.fmuladd" => 3,
         "llvm.pow" | "llvm.atan2" => 2,
         _ if rustle_float_libm(opcode).is_some() => 1,
-        "llvm.fabs" | "llvm.sqrt" | "llvm.floor" | "llvm.ceil" | "llvm.trunc" | "llvm.round"
+        "llvm.canonicalize" | "llvm.fabs" | "llvm.sqrt" | "llvm.floor" | "llvm.ceil" | "llvm.trunc" | "llvm.round"
         | "llvm.roundeven" | "llvm.nearbyint" | "llvm.rint" => 1,
         _ => 2,
     };
@@ -127,6 +127,15 @@ fn rustle_float_lane(
     y: Option<Value>,
 ) -> Value {
     let ty = fx.bcx.func.dfg.value_type(x);
+    if opcode == "llvm.canonicalize" {
+        // Default IEEE mode preserves every non-NaN representation. Quiet
+        // signaling NaNs without losing the sign or payload to a libcall.
+        let parts = rustle_float_parts(fx, x);
+        let nan = fx.bcx.ins().icmp(IntCC::UnsignedGreaterThan, parts.mag, parts.infinity);
+        let quiet = fx.bcx.ins().bor(parts.raw, parts.quiet_bit);
+        let result = fx.bcx.ins().select(nan, quiet, parts.raw);
+        return codegen_bitcast(fx, ty, result);
+    }
     if matches!(opcode, "llvm.fabs" | "llvm.copysign") {
         // Never promote an f16 to change its sign. A promotion may quiet
         // signaling NaNs, but these operations must preserve every other bit.
@@ -348,6 +357,36 @@ fn rustle_saturating_float_cast<'tcx>(
     }
 }
 
+struct RustleFloatParts {
+    raw: Value,
+    mag: Value,
+    min_normal: Value,
+    infinity: Value,
+    quiet_bit: Value,
+}
+
+fn rustle_float_parts(fx: &mut FunctionCx<'_, '_, '_>, x: Value) -> RustleFloatParts {
+    let (bits, exponent_bits) = match fx.bcx.func.dfg.value_type(x) {
+        types::F16 => (types::I16, 5),
+        types::F32 => (types::I32, 8),
+        types::F64 => (types::I64, 11),
+        types::F128 => (types::I128, 15),
+        _ => unreachable!(),
+    };
+    let raw = codegen_bitcast(fx, bits, x);
+    let (sign, magnitude) = type_min_max_value(&mut fx.bcx, bits, true);
+    let mag = fx.bcx.ins().band(raw, magnitude);
+
+    // The smallest normal has a single bit immediately above the fraction.
+    // Derive all boundaries from the sign bit, including for binary128.
+    let shift = fx.bcx.ins().iconst(types::I32, exponent_bits);
+    let min_normal = fx.bcx.ins().ushr(sign, shift);
+    let infinity = fx.bcx.ins().isub(sign, min_normal);
+    let one = fx.bcx.ins().iconst(types::I32, 1);
+    let quiet_bit = fx.bcx.ins().ushr(min_normal, one);
+    RustleFloatParts { raw, mag, min_normal, infinity, quiet_bit }
+}
+
 // LLVM's i1 result maps to a Rust bool. Keep every comparison in the
 // integer domain so signaling NaNs survive and DAZ cannot erase subnormals.
 fn rustle_fpclass<'tcx>(
@@ -362,11 +401,11 @@ fn rustle_fpclass<'tcx>(
         tcx.dcx().span_fatal(span, format!("invalid signature for {intrinsic}"))
     };
     let [input, mask] = args else { invalid() };
-    let (ty, bits, exponent_bits) = match intrinsic {
-        "llvm.is.fpclass.f16" => (tcx.types.f16, types::I16, 5),
-        "llvm.is.fpclass.f32" => (tcx.types.f32, types::I32, 8),
-        "llvm.is.fpclass.f64" => (tcx.types.f64, types::I64, 11),
-        "llvm.is.fpclass.f128" => (tcx.types.f128, types::I128, 15),
+    let ty = match intrinsic {
+        "llvm.is.fpclass.f16" => tcx.types.f16,
+        "llvm.is.fpclass.f32" => tcx.types.f32,
+        "llvm.is.fpclass.f64" => tcx.types.f64,
+        "llvm.is.fpclass.f128" => tcx.types.f128,
         _ => invalid(),
     };
     let mask_ty = fx.monomorphize(mask.node.ty(fx.mir, tcx));
@@ -386,18 +425,8 @@ fn rustle_fpclass<'tcx>(
     }
 
     let x = codegen_operand(fx, &input.node).load_scalar(fx);
-    let raw = codegen_bitcast(fx, bits, x);
-    let (sign, magnitude) = type_min_max_value(&mut fx.bcx, bits, true);
-    let mag = fx.bcx.ins().band(raw, magnitude);
-    let negative = fx.bcx.ins().icmp(IntCC::UnsignedGreaterThan, raw, magnitude);
-
-    // The smallest normal has a single bit immediately above the fraction.
-    // Derive all boundaries from the sign bit, including for binary128.
-    let shift = fx.bcx.ins().iconst(types::I32, exponent_bits);
-    let min_normal = fx.bcx.ins().ushr(sign, shift);
-    let infinity = fx.bcx.ins().isub(sign, min_normal);
-    let one = fx.bcx.ins().iconst(types::I32, 1);
-    let quiet_bit = fx.bcx.ins().ushr(min_normal, one);
+    let RustleFloatParts { raw, mag, min_normal, infinity, quiet_bit } = rustle_float_parts(fx, x);
+    let negative = fx.bcx.ins().icmp(IntCC::NotEqual, raw, mag);
     let first_quiet = fx.bcx.ins().iadd(infinity, quiet_bit);
 
     // Bits 0 and 1 cover either NaN sign. Bits 2..5 encode negative
@@ -412,7 +441,7 @@ fn rustle_fpclass<'tcx>(
     let nan = fx.bcx.ins().select(quiet, matches[1], matches[0]);
     let is_nan = fx.bcx.ins().icmp(IntCC::UnsignedGreaterThan, mag, infinity);
     let special = fx.bcx.ins().select(is_nan, nan, inf);
-    let zero_bits = fx.bcx.ins().bxor(sign, sign);
+    let zero_bits = fx.bcx.ins().bxor(raw, raw);
     let is_zero = fx.bcx.ins().icmp(IntCC::Equal, mag, zero_bits);
     let tiny = fx.bcx.ins().select(is_zero, zero, subnormal);
     let small = fx.bcx.ins().icmp(IntCC::UnsignedLessThan, mag, min_normal);

@@ -97,7 +97,9 @@ multiple of the width, the left shift returns the first input and the
 right shift returns the second.
 
 Direct scalar and fixed-size vector calls also support `llvm.fabs` and
-`llvm.copysign` without altering NaN payload bits. The floating-point
+`llvm.copysign` without altering NaN payload bits. `llvm.canonicalize`
+quiets signaling NaNs while preserving their sign and payload. All other
+values retain their bit patterns, including subnormals. The floating-point
 `llvm.minimum` and `llvm.maximum` operations propagate NaNs. With one NaN,
 Rustle chooses the numeric operand for `llvm.minnum`, `llvm.maxnum`,
 `llvm.minimumnum` and `llvm.maximumnum`. All three pairs order negative

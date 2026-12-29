@@ -7,6 +7,7 @@ import subprocess
 
 CASES = """
 abi/extern-c-two-doubles-x86_64-5754.rs
+abi/large-byval-align.rs
 abi/extern/extern-c-method-return-struct.rs
 abi/return-ref-as-immediate-in-codegen.rs
 array-slice-vec/large-zst-array-compilation-time-68010.rs
@@ -202,15 +203,18 @@ def options(source, revision):
     if revision or lines.count("build-pass") != 1:
         raise RuntimeError("Expected one standalone build-pass directive")
     year = None
+    flags = []
     for line in lines:
         if year is None and (match := re.fullmatch(r"edition:\s*(2015|2018|2021|2024)", line)):
             year = match[1]
+        elif line == "compile-flags: -Copt-level=0" and not flags:
+            flags.append("-Copt-level=0")
         elif line not in {
             "build-pass", "compile-flags: --crate-type=lib", "needs-unwind", "needs-asm-support", "needs-threads", "only-x86_64",
             "only-x86_64-unknown-linux-gnu", "only-linux", "ignore-backends: gcc", "no-prefer-dynamic",
         }:
             raise RuntimeError("Unhandled build-pass directive")
-    return year or "2015", []
+    return year or "2015", flags
 
 
 def linked(path):

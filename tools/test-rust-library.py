@@ -76,6 +76,9 @@ def compare(host, product, suites):
         for name in suites:
             if name == "stdtests":
                 std_tests(library, root / name)
+                # Keep the ignored upstream test intact and distinguish our
+                # synchronization-based check from the upstream totals.
+                shutil.copy(ROOT / "tools/test-std-oneshot.rs", root / name / "tests/rustle_oneshot.rs")
             else:
                 shutil.copytree(library / name, root / name)
         (root / ".cargo").mkdir()
@@ -111,6 +114,11 @@ def compare(host, product, suites):
                 marker = "Test pipe_subprocess.rs success"
                 audit["require"](marker in reference.stdout and marker in stdout, "missing pipe test")
             audit["require"](expected == outcomes(stdout), f"{name} results differ from LLVM")
+            if name == "stdtests":
+                probe = ("rustle_oneshot_timeout_then_send", "ok")
+                audit["require"](expected.count(probe) == 1, "missing oneshot timeout probe")
+                expected.remove(probe)
+                row["oneshot_timeout_then_send"] = True
             print(json.dumps(dict(suite=name, seed=seed, passed=expected_count(expected, "ok"),
                                   ignored=expected_count(expected, "ignored"), **row)), flush=True)
 

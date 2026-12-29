@@ -85,6 +85,34 @@ number of samples per compiler to balance execution order. Use the samples
 to assess variation under load. For correctness coverage, run the full
 `--package memchr` comparison above.
 
+## Upstream compiler fixtures
+
+The nightly source archive is pinned by SHA-256 in
+`tools/test-rust-run-pass.py`. On x86-64 GNU/Linux the `--elf` suite
+compares alignment, symbol visibility, backtraces and tail-call diagnostics.
+The `--build-pass` suite inspects linked binaries and archive members without
+executing them. Run the additional object checks with a staged host:
+
+```sh
+python3 tools/test-rust-objects.py "$RUSTLE_HOST_ARCHIVE" target/host/bin/rustc \
+  target/host/lib/rustlib/x86_64-unknown-linux-gnu/codegen-backends/librustc_codegen_cranelift-*.so
+```
+
+Each of the 1,231 pinned sources must produce a fresh relocatable x86-64 ELF
+object with both compilers. This checks code generation only. It does not
+run upstream FileCheck directives or the build scripts from run-make.
+
+### Large stack frames
+
+The staged SysV adapter can reserve oversized array and ADT locals in the
+caller frame for Rust and C functions whose arguments use no registers
+or stack slots. A hidden return pointer is supported. For a single C
+argument passed by value with alignment of at least 4,096 bytes and no
+return value, the adapter copies the argument to an aligned stack area
+before the call. Both forms probe each page. Compiling a function with a
+large frame does not increase the thread stack limit. Other signatures
+remain subject to Cranelift's stack and argument size limits.
+
 ## Which compiler runs?
 
 - **Default or `RUSTLE_ENGINE=auto`** selects Quick plus Cranelift for ordinary binaries, libraries and libtest. For a program with an explicit leading `#![no_main]` attribute, Rustle attempts the bare entry convention. The launcher checks the crate root before compilation because bare code requires abort semantics across its dependency graph. For workspaces or custom binary targets, it consults Cargo metadata. This is a heuristic. Generated attributes, conditional startup, mixed workspaces or unusual target selection can require an explicit engine.
