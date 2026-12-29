@@ -197,6 +197,7 @@ jobs:
           for suite in compiler-options panics libtest check-run-results revisions build-pass elf; do
             python3 tools/test-rust-run-pass.py "$RUSTLE_HOST_ARCHIVE" "--$suite" || status=1
           done
+          python3 tools/test-rust-lto.py "$RUSTLE_HOST_ARCHIVE" target/host/bin/rustc target/host/lib/rustlib/x86_64-unknown-linux-gnu/codegen-backends/librustc_codegen_cranelift-*.so || status=1
           exit "$status"
       - name: Check x86-64 ELF emission for upstream compiler fixtures
         if: "!cancelled() && steps.upstream_language.outcome != 'skipped' && ((startsWith(github.ref, 'refs/heads/ci/language-all-') || startsWith(github.ref, 'refs/heads/ci/language-objects-')))"

@@ -127,3 +127,59 @@ int main(void) {
             "-Cpanic=abort", "-Copt-level=" + level, "--emit=obj", "byval.rs")
         run("gcc", "-fuse-ld=bfd", "-Wno-psabi", "caller.c", "byval.o", "-o", "caller")
         run("./caller")
+
+    # A page-aligned local uses the same path as an oversized slot, so
+    # exercise mixed register classes and actual stack spills at runtime.
+    Path(tmp, "mixed.rs").write_text("""
+#![no_std]
+#[repr(align(4096))]
+pub struct Buffer([u8; 4096]);
+unsafe extern "C" { fn inspect(p: *const u8); }
+#[unsafe(no_mangle)]
+pub extern "C" fn mixed(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,
+    x:f64,y:f64,z:f64,u:f64,v:f64,w:f64,r:f64,s:f64,t:f64,h:u64) -> f64 {
+    let mut local = Buffer([0;4096]);
+    unsafe { local.0.as_mut_ptr().add(4095).write(h as u8); }
+    unsafe { inspect(local.0.as_ptr()); }
+    a as f64+b as f64+c as f64+d as f64+e as f64+f as f64+g as f64+h as f64 + x+y+z+u+v+w+r+s+t
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn indirect(a:u64,_b:u64,_c:u64,_d:u64,e:u64,_f:u64,g:u64) -> Triple {
+    let local = Buffer([8;4096]);
+    unsafe { inspect(local.0.as_ptr()); }
+    Triple(a,e,g)
+}
+#[repr(C)]
+pub struct Triple(u64,u64,u64);
+#[unsafe(no_mangle)]
+pub extern "C" fn floated(x:f64,y:f64,z:f64,u:f64,v:f64,w:f64,r:f64,s:f64,t:f64) -> f64 {
+    let local = Buffer([8;4096]);
+    unsafe { inspect(local.0.as_ptr()); }
+    x+y+z+u+v+w+r+s+t
+}
+""")
+    Path(tmp, "mixed.c").write_text("""
+#include <stdint.h>
+#include <stdlib.h>
+#define NINE double,double,double,double,double,double,double,double,double
+extern double mixed(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,NINE,uint64_t);
+extern double floated(NINE);
+typedef struct { uint64_t a, e, g; } Triple;
+extern Triple indirect(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
+void inspect(const unsigned char *p) {
+    if ((uintptr_t)p % 4096 || p[4095] != 8) abort();
+}
+int main(void) {
+    Triple t = indirect(1,2,3,4,5,6,7);
+    if (t.a != 1 || t.e != 5 || t.g != 7) return 2;
+    if (mixed(1,2,3,4,5,6,7,1,2,3,4,5,6,7,8,9.5,8) != 81.5) return 1;
+    return floated(1,2,3,4,5,6,7,8,9.5) != 45.5;
+}
+""")
+    for level in ("0", "3"):
+        run(compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "--crate-type=lib",
+            "-Cpanic=abort", "-Copt-level=" + level, "--emit=obj", "mixed.rs")
+        if run("nm", "--defined-only", "mixed.o").count("__rustle_stack_") < 3:
+            raise SystemExit("Missing mixed frame wrappers")
+        run("gcc", "-fuse-ld=bfd", "mixed.c", "mixed.o", "-o", "mixed")
+        run("./mixed")

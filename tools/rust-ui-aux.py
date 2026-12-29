@@ -288,14 +288,14 @@ PRIVATE = {
 def files(case, cases=CASES):
     members = []
     for child in [*PRIVATE.get(case, ()), *cases[case]]:
-        name = child.removeprefix("proc:")
+        name = child.removeprefix("proc:").rpartition("=")[2]
         if not re.fullmatch(r"[\w-]+\.rs", name):
             raise RuntimeError("Unexpected auxiliary file name")
         members.append(f"ui/{Path(case).parent}/auxiliary/{name}")
     return members
 
 
-HELPER = re.compile(rb"^//@[ \t]*(aux-build|proc-macro):[ \t]*([\w.-]+\.rs)$", re.M)
+HELPER = re.compile(rb"^//@[ \t]*(aux-build|proc-macro|aux-crate):[ \t]*((?:\w+=)?[\w.-]+\.rs)$", re.M)
 
 
 def driver(case, source, cases=CASES):
@@ -303,6 +303,9 @@ def driver(case, source, cases=CASES):
     if case not in cases:
         raise RuntimeError("Unknown auxiliary driver")
     expected = cases[case]
+    for kind, value in HELPER.findall(source):
+        if (kind == b"aux-crate") != (b"=" in value):
+            raise RuntimeError("Invalid auxiliary crate alias")
     actual = [("proc:" if kind == b"proc-macro" else "") + name.decode()
               for kind, name in HELPER.findall(source)]
     if actual != expected:
@@ -310,11 +313,13 @@ def driver(case, source, cases=CASES):
     return HELPER.sub(b"", source)
 
 
-def dependencies(folder, names, prefix):
+def dependencies(folder, names, prefix, aliases=None):
     with (folder / "Cargo.toml").open("a") as stream:
         stream.write("[dependencies]\n")
         for name in sorted(names):
-            stream.write(f'{name} = {{ path = "{prefix}{name}" }}\n')
+            key = (aliases or {}).get(name, name)
+            package = f'package = "{name}", ' if key != name else ""
+            stream.write(f'{key} = {{ {package}path = "{prefix}{name}" }}\n')
 
 
 def stage(root, case, sources, cases=CASES):
@@ -326,13 +331,19 @@ def stage(root, case, sources, cases=CASES):
     private = PRIVATE.get(case, ())
     directives = [(b"aux-build", name.encode()) for name in private]
     directives.extend(HELPER.findall(sources["ui/" + case]))
-    for (kind, _), member in zip(directives, files(case, cases), strict=True):
+    aliases = {}
+    for (kind, value), member in zip(directives, files(case, cases), strict=True):
         body = sources[member]
         text = body.decode()
         declared = re.search(r'^#!\[crate_name\s*=\s*"(\w+)"\]', text, re.M)
         name = declared[1] if declared else Path(member).stem.replace("-", "_")
         if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", name) or name in packages or name == "ui_probe":
             raise RuntimeError("Invalid or duplicate helper crate name")
+        if kind == b"aux-crate":
+            alias = value.decode().partition("=")[0]
+            if not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", alias) or alias == "ui_probe":
+                raise RuntimeError("Invalid auxiliary crate alias")
+            aliases[name] = alias
         edition = "2015"
         profile = {}
         deps = packages.keys() & set(re.findall(r"\bextern crate (\w+)", text))
@@ -344,6 +355,13 @@ def stage(root, case, sources, cases=CASES):
                 continue
             elif line == "compile-flags: -C opt-level=3":
                 profile["opt-level"] = 3
+            elif line in {"compile-flags: --crate-type=lib",
+                          "compile-flags: -Ccodegen-units=2 --crate-type=lib"}:
+                # Both are ordinary Rust libraries in this path workspace.
+                if "-Ccodegen-units=2" in line:
+                    profile["codegen-units"] = 2
+            elif line in {"compile-flags: -C overflow-checks=no", "compile-flags: -C overflow-checks=yes"}:
+                profile["overflow-checks"] = "true" if line.endswith("=yes") else "false"
             elif line == "compile-flags: -g":
                 profile["debug"] = 2
             elif (dep := re.fullmatch(r"aux-build:\s*([\w.-]+\.rs)", line)) and dep[1] in by_file:
@@ -367,7 +385,9 @@ def stage(root, case, sources, cases=CASES):
         by_file[Path(member).name] = name
         packages[name] = deps
     direct = set(packages) - {by_file[name] for name in private}
-    dependencies(root, direct, "helpers/")
+    if len({aliases.get(name, name) for name in direct}) != len(direct):
+        raise RuntimeError("Duplicate auxiliary crate alias")
+    dependencies(root, direct, "helpers/", aliases)
     packages["ui_probe"] = direct
     # Keep the same --locked control and candidate builds, even with a
     # completely empty CARGO_HOME and no registry access.
@@ -377,3 +397,76 @@ def stage(root, case, sources, cases=CASES):
         if deps:
             lock += "dependencies = [\n" + "".join(f' "{dep}",\n' for dep in sorted(deps)) + "]\n"
     (root / "Cargo.lock").write_text(lock)
+
+
+# Child programs have their own compile options. Compiling them as bins of
+# the driver package would give both sides the same SIGPIPE disposition.
+AUX_BINS = {
+    "compiletest-self-test/test-aux-bin.rs": ["print-it-works.rs"],
+    "runtime/on-broken-pipe/child-processes.rs": ["assert-sigpipe-disposition.rs"],
+    "runtime/on-broken-pipe/inherit.rs": ["assert-inherit-sig_dfl.rs", "assert-inherit-sig_ign.rs"],
+}
+BIN_DIRECTIVES = {
+    "print-it-works.rs": [],
+    "assert-sigpipe-disposition.rs": ["compile-flags: -Cpanic=abort", "no-prefer-dynamic so panic=abort works"],
+    **{child: ["aux-crate: sigpipe_utils=sigpipe-utils.rs", "compile-flags: -Zon-broken-pipe=inherit"]
+       for child in AUX_BINS["runtime/on-broken-pipe/inherit.rs"]},
+}
+
+
+def bin_files(name):
+    if name not in AUX_BINS:
+        return []
+    folder = f"ui/{Path(name).parent}/auxiliary"
+    members = [f"{folder}/{child}" for child in AUX_BINS[name]]
+    if name == "runtime/on-broken-pipe/inherit.rs":
+        members.append(f"{folder}/sigpipe-utils.rs")
+    return members
+
+
+def build_bins(root, name, sources, command, env, build, check_trace):
+    children = AUX_BINS.get(name, [])
+    actual = re.findall(rb"^//@[ \t]*aux-bin:[ \t]*([-\w.]+)$", sources["ui/" + name], re.M)
+    if actual != [child.encode() for child in children]:
+        raise RuntimeError("Unexpected auxiliary executable list")
+    if not children:
+        return
+    dest = root / "auxiliary/bin"
+    dest.mkdir(parents=True, exist_ok=True)
+    rustle = "rustle" in command
+    for child in children:
+        member = f"ui/{Path(name).parent}/auxiliary/{child}"
+        body = sources[member]
+        lines = re.findall(r"^//@[ \t]*(.+)$", body.decode(), re.M)
+        if lines != BIN_DIRECTIVES[child]:
+            raise RuntimeError("Unexpected auxiliary executable directives")
+        folder = root / ("rustle-bin" if rustle else "control-bin") / Path(child).stem
+        folder.mkdir(parents=True)
+        (folder / "Cargo.toml").write_text(
+            '[package]\nname="ui_probe"\nversion="0.1.0"\nedition="2015"\n[workspace]\n'
+            '[[bin]]\nname="ui_probe"\npath="main.rs"\n')
+        (folder / "main.rs").write_bytes(body)
+        (folder / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "ui_probe"\nversion = "0.1.0"\n')
+        if lines and lines[0].startswith("aux-crate:"):
+            helper = Path(member).parent / "sigpipe-utils.rs"
+            stage(folder, name, {"ui/" + name: body, str(helper): sources[str(helper)]},
+                  {name: ["sigpipe_utils=sigpipe-utils.rs"]})
+        child_env = dict(env, CARGO_TARGET_DIR=str(folder / "target"))
+        args = [arg for arg in child_env.pop("CARGO_ENCODED_RUSTFLAGS", "").split("\x1f")
+                if arg.startswith("--extern=libc=")]
+        child_env.pop("RUSTFLAGS", None)
+        args.extend(line.partition(": ")[2] for line in lines if line.startswith("compile-flags:"))
+        if not rustle:
+            args.append("-Zcodegen-backend=llvm")
+        child_env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(args)
+        artifacts = []
+        _, diagnostics = build(folder, command, child_env,
+                               verify=lambda events, _: artifacts.extend(events))
+        if rustle:
+            check_trace(diagnostics)
+        exe, = [Path(event["executable"]) for event in artifacts if event.get("executable")]
+        if not exe.is_file() or not exe.resolve().is_relative_to(folder.resolve()):
+            raise RuntimeError("Missing auxiliary executable")
+        target = dest / Path(child).stem
+        target.unlink(missing_ok=True)
+        exe.replace(target)

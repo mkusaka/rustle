@@ -96,7 +96,7 @@ replace(abi, anchor, """    if rustle_big_byval(tcx, abi) && !tcx.codegen_instan
         tcx.symbol_name(instance).name.hash(&mut hash);
         return Some(format!("__rustle_byval_{:016x}", hash.finish()));
     }
-    if rustle_stack_register(abi).is_some()
+    if rustle_big_frame_args(abi).is_some()
         && !adapted_register(&abi.ret) && abi.ret.layout.is_sized()
         && !abi.c_variadic && !instance.def.requires_caller_location(tcx)
         && matches!(abi.conv, CanonAbi::Rust | CanonAbi::C)
@@ -119,8 +119,20 @@ replace(abi, anchor, """    let frame = if body.starts_with("__rustle_byval_") {
         rustle_frame(body, 0, 16, 0, cfi)
     } else if body.starts_with("__rustle_stack_") {
         let (_, _, bytes, alignment) = *entry.slots.last().unwrap();
-        setup += &format!("movq %rsp, {}", rustle_stack_register(abi).unwrap());
-        rustle_frame(body, 0, alignment.max(16), bytes, cfi)
+        let (count, spill) = rustle_big_frame_args(abi).unwrap();
+        let alignment = alignment.max(16);
+        // Stack arguments occupy their original offsets. The new pointer
+        // either fits in a register or follows the last SysV eightbyte.
+        let reg = ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"].get(count);
+        let start = (spill + if reg.is_some() { 0 } else { 8 }).next_multiple_of(alignment);
+        let total = bytes.checked_add(start).filter(|n| *n <= i64::MAX as u64)
+            .unwrap_or_else(|| tcx.dcx().fatal("oversized stack frame"));
+        if let Some(reg) = reg {
+            setup += &format!("leaq {start}(%rsp), {reg}");
+        } else {
+            setup += &format!("leaq {start}(%rsp), %rax\\nmovq %rax, {spill}(%rsp)");
+        }
+        rustle_frame(body, spill, alignment, total, cfi)
     } else {
         rustle_frame(body, plan.stack, align.max(64), offset, cfi)
     };""")
@@ -143,7 +155,6 @@ replace(base, anchor, """    let body = rustle_entry.map(|entry| entry.body.as_s
     if body.as_deref().is_some_and(|name| name.starts_with("__rustle_stack_")) {
         // The entry shim locates the CGU that declares the public Rust main.
         module.declare_function(&symbol_name, Linkage::Import, &sig).unwrap();
-        assert!(sig.params.len() < 6);
         sig.params.push(AbiParam::new(types::I64));
     } else if body.as_deref().is_some_and(|name| name.starts_with("__rustle_byval_")) {
         assert_eq!(sig.params.len(), 1);
@@ -171,9 +182,10 @@ replace(abi, anchor, '    assert!(slots.next().is_none(), "unused large stack sl
 with abi.open("a") as stream:
     stream.write("""
 // The page probe only uses rax and r10. Preserve the incoming SysV
-// arguments and append a private frame pointer in the first free GPR.
-fn rustle_stack_register<'tcx>(abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<&'static str> {
+// arguments and append a private frame pointer after the last argument.
+fn rustle_big_frame_args<'tcx>(abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<(usize, u64)> {
     let mut count = usize::from(matches!(abi.ret.mode, PassMode::Indirect { .. }));
+    let mut floats = 0usize;
     for arg in abi.args.iter() {
         match arg.mode {
             PassMode::Ignore => continue,
@@ -181,10 +193,12 @@ fn rustle_stack_register<'tcx>(abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<&'static s
                 arg.layout.ty.kind(), ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_)
                     | ty::Ref(..) | ty::RawPtr(..) | ty::FnPtr(..)
             ) => count += 1,
+            PassMode::Direct(_) if matches!(arg.layout.ty.kind(), ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64)) => floats += 1,
             _ => return None,
         }
     }
-    ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"].get(count).copied()
+    let spill = (count.saturating_sub(6) + floats.saturating_sub(8)) as u64 * 8;
+    Some((count, spill))
 }
 
 fn rustle_big_byval<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> bool {
@@ -210,7 +224,7 @@ fn rustle_big_arrays<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Vec<R
             tcx, env, ty::EarlyBinder::bind(tcx, ty),
         );
         let Ok(layout) = tcx.layout_of(env.as_query_input(ty)) else { continue };
-        if layout.size.bytes() < (1 << 29) { continue; }
+        if layout.size.bytes() < (1 << 29) && (layout.align.bytes() < 4096 || layout.is_zst()) { continue; }
         align = align.max(layout.align.bytes());
         let Some((offset, end)) = size.checked_next_multiple_of(layout.align.bytes())
             .and_then(|start| start.checked_add(layout.size.bytes()).map(|end| (start, end)))

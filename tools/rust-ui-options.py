@@ -5,6 +5,8 @@ import runpy
 
 
 CASES = """
+compiletest-self-test/test-aux-bin.rs
+runtime/on-broken-pipe/inherit.rs
 array-slice-vec/vec-macro-no-std.rs
 async-await/async-drop/ex-ice-132103.rs
 async-await/issue-60709.rs
@@ -131,17 +133,88 @@ CASES.extend(case for case in CHECKED if case != LIFETIME)
 CASES.extend(f"{LIFETIME}:{edition}" for edition in EDITIONS)
 
 
+PATH_DEPENDENCIES = {
+    "async-await/async-drop/async-drop-run-without-feature/async-drop-run-without-feature.rs":
+        ["async_drop_crate_dep=async-drop-crate-dep.rs"],
+    "delegation/generics/generics-aux-pass.rs": ["generics=generics.rs"],
+    "delegation/recursive-delegation-pass.rs": ["recursive_delegation_aux=recursive-delegation-aux.rs"],
+    "imports/simple-rlib-import.rs": ["bar=simple-rlib.rs"],
+    "attributes/main-removed-2/main.rs": ["proc:tokyo.rs"],
+    "rust-2018/uniform-paths/direct-renamed-extern-crate.rs": ["direct-renamed-extern-crate.rs"],
+    "rust-2018/uniform-paths/glob-import-renamed-crate.rs": ["glob-import-renamed-crate.rs"],
+    "rust-2018/uniform-paths/reexport-crate.rs": ["reexport-crate.rs"],
+    "allocator/custom-in-block.rs": ["custom.rs", "helper.rs"],
+    "allocator/custom-in-submodule.rs": ["custom.rs", "helper.rs"],
+    "allocator/custom.rs": ["helper.rs"],
+    "allocator/hygiene.rs": ["custom.rs", "helper.rs"],
+    "allocator/no_std-alloc-error-handler-custom.rs": ["helper.rs"],
+    "allocator/no_std-alloc-error-handler-default.rs": ["helper.rs"],
+    "allocator/xcrate-use.rs": ["custom.rs", "helper.rs"],
+    "allocator/xcrate-use2.rs": ["custom.rs", "custom-as-global.rs", "helper.rs"],
+    "const-generics/issues/issue-68104-print-stack-overflow.rs": ["impl-const.rs"],
+    "cross-crate/cci_capture_clause.rs": ["cci_capture_clause.rs"],
+    "cross-crate/llvm-miscompile-MarkValue-MaybeLive.rs": ["llvm-miscompile-MarkValue-MaybeLive.rs"],
+    "cross-crate/macro-generated-module-path-resolution.rs": ["macro-generated-module-path-resolution.rs"],
+    "cross-crate/mut-ref-write-visible-after-unwind.rs": ["mut-ref-write-visible-after-unwind.rs"],
+    "cross-crate/no-duplicate-symbols-with-codegen-units.rs": [
+        "no-duplicate-symbols-with-codegen-units-cgu-test.rs",
+        "no-duplicate-symbols-with-codegen-units-cgu-test-a.rs",
+        "no-duplicate-symbols-with-codegen-units-cgu-test-b.rs",
+    ],
+    "debuginfo/cross-crate-multibyte-debuginfo.rs": ["cross-crate-multibyte-debuginfo.rs"],
+    "drop/tail-expr-drop-order.rs": ["edition-2021-macros.rs", "edition-2024-macros.rs"],
+    "entry-point/imported_main_local_codegen.rs": ["main_functions.rs"],
+    "imports/import-crate-with-invalid-spans/main.rs": ["crate_with_invalid_spans.rs"],
+    "iterators/rangefrom-overflow-2crates.rs": ["rangefrom-overflow-2crates-ocno.rs", "rangefrom-overflow-2crates-ocyes.rs"],
+    "linkage-attr/linkage1.rs": ["linkage1.rs"],
+    "linkage-attr/msvc-static-data-import.rs": ["msvc-static-data-import-lib.rs"],
+    "macros/rfc-2011-nicer-assert-messages/all-not-available-cases.rs": ["common.rs"],
+    "macros/rfc-2011-nicer-assert-messages/assert-without-captures-does-not-create-unnecessary-code.rs": ["common.rs"],
+    "panic-handler/weak-lang-item-2.rs": ["weak-lang-items.rs"],
+    "panic-runtime/abort-link-to-unwinding-crates.rs": ["exit-success-if-unwind.rs"],
+    "privacy/reachable-unnameable-items.rs": ["reachable-unnameable-items.rs"],
+    "proc-macro/debug/dump-debug-span-debug.rs": ["proc:macro-dump-debug.rs"],
+    "proc-macro/expand-with-a-macro.rs": ["proc:expand-with-a-macro.rs"],
+    "proc-macro/nested-macro-rules.rs": ["nested-macro-rules.rs", "proc:test-macros.rs"],
+    "proc-macro/nodelim-groups.rs": ["proc:test-macros.rs"],
+    "proc-macro/span-api-tests.rs": ["proc:span-api-tests.rs", "span-test-macros.rs"],
+    "proc-macro/unsafe-mod.rs": ["proc:macro-only-syntax.rs"],
+    "runtime/on-broken-pipe/error.rs": ["sigpipe-utils.rs"],
+    "runtime/on-broken-pipe/kill.rs": ["sigpipe-utils.rs"],
+    "runtime/on-broken-pipe/not-used.rs": ["sigpipe-utils.rs"],
+    "sepcomp/sepcomp-cci.rs": ["sepcomp_cci_lib.rs"],
+    "sepcomp/sepcomp-extern.rs": ["sepcomp-extern-lib.rs"],
+    "target-feature/using-target-feature-unstable.rs": ["using-target-feature-unstable.rs"],
+    "threads-sendsync/thread-local-extern-static.rs": ["thread-local-extern-static.rs"],
+    "union/union-basic.rs": ["union.rs"],
+}
+CASES.extend(PATH_DEPENDENCIES)
+HELPERS.update(PATH_DEPENDENCIES)
+
+MINISIMD = ("simd/simd-bitmask.rs", "simd/simd-bitmask-notpow2.rs")
+CASES.extend(MINISIMD)
+HELPER_MODULES = {
+    "debuginfo/cross-crate-multibyte-debuginfo.rs": "cross-crate-multibyte-debuginfo-comments.rs",
+    "imports/import-crate-with-invalid-spans/main.rs": "crate_with_invalid_spans_macros.rs",
+}
+
+
 def output_file(name, stream):
     return "ui/" + name.removesuffix(".rs") + ".run." + stream
 
 
 def files(case):
     name = case.partition(":")[0]
+    if name in MINISIMD:
+        return ["auxiliary/minisimd.rs"]
     if name in SIBLINGS:
         return [f"ui/{Path(name).parent}/{SIBLINGS[name]}"]
     members = [output_file(name, stream) for stream in CHECKED.get(name, ())]
     if name in HELPERS:
         members.extend(AUX["files"](name, HELPERS))
+    if name in HELPER_MODULES:
+        members.append(f"ui/{Path(name).parent}/auxiliary/{HELPER_MODULES[name]}")
+    members.extend(AUX["bin_files"](name))
     return members
 
 
@@ -154,8 +227,14 @@ def stage(root, name, sources):
         AUX["stage"](root, name, sources, HELPERS)
     elif AUX["HELPER"].search(source):
         raise RuntimeError("Unexpected auxiliary crate")
-    if name in SIBLINGS:
+    if name in HELPER_MODULES:
+        helper, = HELPERS[name]
+        module = HELPER_MODULES[name]
+        folder = root / "helpers" / Path(helper).stem.replace("-", "_")
+        (folder / module).write_bytes(sources[f"ui/{Path(name).parent}/auxiliary/{module}"])
+    if name in SIBLINGS or name in MINISIMD:
         for path in files(name):
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
             (root / path).write_bytes(sources[path])
 
 
@@ -182,6 +261,15 @@ def check(name, sources, runs, compiler):
 # Keep argument order, duplicates, and quoted cfg values. Reject unrelated
 # flag combinations instead of forwarding arbitrary compiletest directives.
 FLAGS = {
+    "--cfg minisimd_const",
+    "-C codegen-units=3",
+    "-C opt-level=3",
+    "-Ccodegen-units=1024",
+    "-Z span-debug",
+    "-Z span-debug -Z macro-backtrace",
+    "-Z validate-mir",
+    "-Zon-broken-pipe=kill",
+    "-Ztranslate-remapped-path-to-local-path=yes",
     "--cap-lints allow",
     '--cfg FOURTY_TWO="42" --cfg TRUE --check-cfg=cfg(FOURTY_TWO,values("42")) --check-cfg=cfg(TRUE)',
     "--cfg bar --check-cfg=cfg(bar) -D warnings",
@@ -267,6 +355,13 @@ def options(source, revision):
             year = match[1]
         elif line.startswith("compile-flags:"):
             flags = line.partition(":")[2].strip()
+            if match := re.fullmatch(r"--extern (\w+)", flags):
+                # Cargo supplies --extern with the path it actually built.
+                # Do not put it in global RUSTFLAGS on the dependency itself.
+                helpers = AUX["HELPER"].findall(source)
+                if len(helpers) != 1 or Path(helpers[0][1].decode()).stem.replace("-", "_") != match[1]:
+                    raise RuntimeError("Unmatched explicit auxiliary extern")
+                continue
             if flags not in FLAGS:
                 raise RuntimeError("Unsupported upstream compiler options")
             args.extend(flags.split())
@@ -275,6 +370,21 @@ def options(source, revision):
         elif line.startswith("reference: "):
             continue
         elif line not in {
+            "aux-bin: assert-inherit-sig_dfl.rs",
+            "aux-bin: assert-inherit-sig_ign.rs",
+            "aux-bin: print-it-works.rs",
+            "ignore-cross-compile because aux-bin does not yet support it",
+            "ignore-remote because aux-bin does not yet support it",
+            "ignore-endian-big", "ignore-backends: gcc",
+            "ignore-android no libc",
+            "ignore-emscripten doesn't support this linkage",
+            "ignore-emscripten no libc",
+            "ignore-sgx no libc",
+            "ignore-sgx weak linkage not permitted",
+            "ignore-windows FIXME(134939): thread_local + no_mangle doesn't work on Windows",
+            "needs-unwind Asserting on contents of error message",
+            "only-unix because SIGPIPE is a unix thing",
+            "only-x86_64",
             "edition: 2015..", "check-run-results", "only-gnu", "only-linux", "ignore-apple",
             "ignore-emscripten", "exec-env:RUST_BACKTRACE=0", "ignore-fuchsia", "ignore-horizon",
             "ignore-android", "ignore-ios no 'head'", "ignore-tvos no 'head'", "ignore-watchos no 'head'",

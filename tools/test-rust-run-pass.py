@@ -758,6 +758,8 @@ def same_output(name, actual, expected):
             messages.append(stderr.replace(diagnostic, b"<checked bounds failure>\n"))
         return messages[0] == messages[1]
     panic_sources = {
+        "allocator/no_std-alloc-error-handler-default.rs": b"alloc/src/alloc.rs",
+        "iterators/rangefrom-overflow-2crates.rs": b"core/src/iter/range.rs",
         "process/println-with-broken-pipe.rs": b"std/src/io/stdio.rs",
         "iterators/iter-filter-count-debug-check.rs": b"core/src/iter/adapters/filter.rs",
         "iterators/iter-sum-overflow-overflow-checks.rs": b"core/src/iter/traits/accum.rs",
@@ -834,6 +836,13 @@ def same_output(name, actual, expected):
     return actual == expected
 
 
+def check_trace(diagnostics):
+    traces = [json.loads(line[8:]) for line in diagnostics.splitlines() if line.startswith(b"rustle: {")]
+    if not traces or any(t["backend"] != "cranelift" or t["llvm"] or t["llvm_items"] for t in traces):
+        raise RuntimeError("missing Cranelift codegen or unexpected LLVM")
+    return traces
+
+
 def compare(case, sources, host, product, stock=None, rust_aux=None):
     name, _, revision = case.partition(":")
     source = sources["ui/" + name]
@@ -869,6 +878,8 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
         # The async closure test asserts the full type name, including the
         # crate name assigned by compiletest from the original file stem.
         binary = "ui_probe"
+        if name == "type/issue-94187-verbose-type-name.rs":
+            binary = Path(name).stem.replace("-", "_")
         if name == "attributes/z-crate-attr/respect-existing-attrs.rs":
             binary = "override"  # Must match the fixture's explicit crate_name.
         if name in ("async-await/async-closures/type-name.rs", "typeck/type-name-intrinsic-usage-61894.rs",
@@ -920,7 +931,12 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
         if flags:
             control["RUSTFLAGS"] = env["RUSTFLAGS"] = " ".join(flags)
         control["RUSTFLAGS"] = " ".join([*flags, "-Zcodegen-backend=llvm"])
-        if b"extern crate libc" in source:
+        # sigpipe-utils imports rustc_private libc from the helper crate.
+        if b"extern crate libc" in source or name in {
+            "runtime/on-broken-pipe/child-processes.rs",
+            "runtime/on-broken-pipe/error.rs", "runtime/on-broken-pipe/kill.rs",
+            "runtime/on-broken-pipe/not-used.rs",
+        }:
             # rustc-dev also installs metadata for the compiler's own libc.
             # Pin each run to the library shipped with that target's std.
             for current, sysroot in ((control, stock), (env, host if stock else product / "sysroot")):
@@ -944,9 +960,15 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
         verify = rust_aux.get("verify") if rust_aux else None
         if library:
             verify = rust_aux["verify_library"]
+        bin_builder = rust_aux and rust_aux.get("AUX", {}).get("build_bins")
+        if bin_builder:
+            bin_builder(root, name, sources, command, control, build_and_run, check_trace)
         expected, _ = build_and_run(root, command, control, levels, fixture=name, panic=panic,
                                     test_args=test_args, verify=verify, messages=messages)
-        actual, diagnostics = build_and_run(root, [host / "bin/cargo", "rustle"], env, levels,
+        candidate = [host / "bin/cargo", "rustle"]
+        if bin_builder:
+            bin_builder(root, name, sources, candidate, env, build_and_run, check_trace)
+        actual, diagnostics = build_and_run(root, candidate, env, levels,
                                             fixture=name, panic=panic, test_args=test_args,
                                             verify=verify, messages=messages)
         if libtest:
@@ -956,10 +978,11 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
         if rust_aux and "check" in rust_aux:
             rust_aux["check"](name, sources, expected, "nightly")
             rust_aux["check"](name, sources, actual, "rustle")
+        if rust_aux and "check_revision" in rust_aux:
+            rust_aux["check_revision"](name, revision, sources, expected, "nightly")
+            rust_aux["check_revision"](name, revision, sources, actual, "rustle")
         AUDIT["audit_loader"](logs, True)
-        traces = [json.loads(line[8:]) for line in diagnostics.splitlines() if line.startswith(b"rustle: {")]
-        if not traces or any(t["backend"] != "cranelift" or t["llvm"] or t["llvm_items"] for t in traces):
-            raise RuntimeError("missing Cranelift codegen or unexpected LLVM")
+        traces = check_trace(diagnostics)
         if not same_output(name, actual, expected):
             raise RuntimeError("stdout or stderr differs from nightly")
         return sum(t["rattle_functions"] for t in traces)

@@ -1,7 +1,15 @@
 """Run complete upstream revision matrices and supported edition ranges."""
+from pathlib import Path
 import re
+import runpy
 
 CASES = """
+runtime/on-broken-pipe/child-processes.rs
+const-generics/const-argument-cross-crate.rs
+rfcs/rfc-2497-if-let-chains/edition-gate-macro.rs
+intrinsics/panic-uninitialized-zeroed.rs
+lifetimes/tail-expr-lock-poisoning.rs
+type/issue-94187-verbose-type-name.rs
 any/try_as_dyn.rs
 any/try_as_dyn_mut.rs
 any/try_as_dyn_soundness_test1.rs
@@ -72,6 +80,11 @@ transmute/transmute-zst-generics.rs
 """.split()
 YEARS = ("2015", "2018", "2021", "2024")
 FLAGS = {
+    "-Zunstable-options -Zon-broken-pipe=error", "-Zunstable-options -Zon-broken-pipe=kill",
+    "-Zunstable-options -Zon-broken-pipe=inherit",
+    "-Z lint-mir -Z validate-mir",
+    "-Zstrict-init-checks",
+    "-Zverbose-internals --verbose",
     "-Znext-solver", "-Zmir-opt-level=3", "-Zmir-opt-level=0", "-Zmir-opt-level=4",
     "-Z mir-opt-level=0", "-Zinline-mir=false", "-Zinline-mir=no", "-Z validate-mir",
     "-Z lint-mir", "-C opt-level=0",
@@ -81,6 +94,71 @@ FLAGS = {
     "--check-cfg=cfg(inherent_mut,bar_for_foo,mutbar_for_foo)",
     "--check-cfg=cfg(valbar_for_et_foo,valbar_for_etmut_foo)",
 }
+
+
+# Keep expected output tied to the specific upstream revision, including
+# revisions where an empty stream (absence of a .run.stdout file) is required.
+AUX = runpy.run_path(str(Path(__file__).with_name("rust-ui-aux.py")))
+HELPERS = {
+    "runtime/on-broken-pipe/child-processes.rs": ["sigpipe_utils=sigpipe-utils.rs"],
+    "const-generics/const-argument-cross-crate.rs": ["const_generic_lib.rs"],
+    "rfcs/rfc-2497-if-let-chains/edition-gate-macro.rs": ["macro-in-2021.rs", "macro-in-2024.rs"],
+    "async-await/async-closures/mut-ref-reborrow.rs": ["block-on.rs"],
+    "async-await/async-closures/precise-captures.rs": ["block-on.rs"],
+    "async-await/async-drop/dependency-dropped.rs": ["async-drop-dep.rs"],
+    "coherence/dyn-trait-overlap/pr-review-132289-3.rs": ["pr_review_132289_3_lib.rs"],
+}
+STDOUT = {
+    "async-await/async-closures/precise-captures.rs": ("call", "call_once", "force_once"),
+    "async-await/async-drop/dependency-dropped.rs": ("with_feature", "without_feature"),
+    "closures/2229_closure_analysis/preserve_field_drop_order2.rs": ("twenty_eighteen", "twenty_twentyone"),
+    "coherence/dyn-trait-overlap/pr-review-132289-3.rs": ("old",),
+    "editions/never-type-fallback.rs": ("e2021", "e2024"),
+}
+EMPTY = {
+    "async-await/async-closures/mut-ref-reborrow.rs": ("e2021", "e2018"),
+    "mir/hoist_deref_early_else.rs": ("noopt", "opt"),
+}
+CASES.extend(STDOUT)
+CASES.extend(EMPTY)
+
+
+def filename(name, tag):
+    return f"ui/{name.removesuffix('.rs')}.{tag}.run.stdout"
+
+
+def files(case):
+    name = case.partition(":")[0]
+    members = [filename(name, rev) for rev in STDOUT.get(name, ())]
+    if name in HELPERS:
+        members.extend(AUX["files"](name, HELPERS))
+    members.extend(AUX["bin_files"](name))
+    return members
+
+
+def stage(root, name, sources):
+    source = sources["ui/" + name]
+    if name in HELPERS:
+        AUX["stage"](root, name, sources, HELPERS)
+    elif AUX["HELPER"].search(source):
+        raise RuntimeError("Unexpected revision helper")
+    checked = set()
+    tags = matrix(source)
+    for tag in re.findall(r"^//@[ \t]*(?:\[([\w-]+)\]\s*)?check-run-results$", source.decode(), re.M):
+        checked.update((tag,) if tag else tags)
+    if checked != set(STDOUT.get(name, EMPTY.get(name, ()))):
+        raise RuntimeError("Unexpected checked revision list")
+
+
+def check_revision(name, revision, sources, runs, compiler):
+    if revision in STDOUT.get(name, ()):
+        expected = sources[filename(name, revision)]
+    elif revision in EMPTY.get(name, ()):
+        expected = b""
+    else:
+        return
+    if runs != [(expected, b"")]:
+        raise RuntimeError(f"{compiler} output differs from the upstream revision fixture")
 
 
 def editions(value):
@@ -154,7 +232,14 @@ def matrix(source):
                 years = editions(value)
             elif key == "compile-flags":
                 flags.extend(compile_flags(tag, value))
+            elif not tag and AUX["HELPER"].fullmatch(b"//@ " + directive.encode()):
+                continue  # stage verifies each helper
             elif directive not in {
+                "aux-bin:assert-sigpipe-disposition.rs",
+                "ignore-cross-compile because aux-bin does not yet support it",
+                "ignore-remote because aux-bin does not yet support it",
+                "only-unix because SIGPIPE is a unix thing",
+                "needs-subprocess", "check-run-results",
                 "needs-unwind",
                 "ignore-compare-mode-next-solver (explicit revisions)",
                 "reference: macro.decl.follow-set.token-pat",
