@@ -48,3 +48,23 @@ The host drivers, backend builds and compiler versions differ, so these
 numbers cannot isolate the cost of code generation alone. The initial
 compiler in this run was an LLVM-linked nightly. The audit of the installed
 compiler does not cover that bootstrap.
+
+## Isolating Cranelift optimization in Ohm
+
+[The three-way run](https://github.com/mkusaka/rustle/actions/runs/52525053868)
+kept the same Ohm compiler driver for both Rustle variants and rebuilt
+the backend for the tuned variant. All three configurations ran the same
+seven library tests six times per condition. Quick was disabled.
+
+| Median (ms) | LLVM nightly | Ohm Rustle | Ohm tuned |
+| --- | ---: | ---: | ---: |
+| Fresh target | 318.61 | 1966.08 | 1887.60 |
+| Unchanged | 9.69 | 9.92 | 9.63 |
+| Timestamp change | 171.42 | 314.29 | 300.21 |
+
+The separate phase profiles are single observations. With a fresh target,
+backend code generation took 375 ms before tuning and 318 ms after.
+The tuned compiler spent 510 ms in the partitioning query, including
+work requested by that query. After a timestamp change, backend code
+generation took 10 ms and the linker took 116 ms. Timings can overlap.
+Compare variants within this run because runner speeds vary across jobs.

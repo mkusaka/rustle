@@ -251,5 +251,161 @@
         "touched_median_ms": 521.88
       }
     ]
+  },
+  "ohm_tuned": {
+    "commit": "7de8ed8a0ff0da33a83b6d072642243e6324c0c704afa3b120f20209bcbbef9d",
+    "run": "https://github.com/mkusaka/rustle/actions/runs/52525053868",
+    "results": [
+      {
+        "package": "shlex-2.0.1",
+        "mode": "nightly-llvm",
+        "command": "test --lib",
+        "mir_adapter": false,
+        "rattle_functions": 0,
+        "samples": 6,
+        "passed": 7,
+        "failed": 0,
+        "ignored": 0,
+        "cold_median_ms": 318.61,
+        "warm_median_ms": 9.69,
+        "touched_median_ms": 171.42
+      },
+      {
+        "package": "shlex-2.0.1",
+        "mode": "ohm-rustle",
+        "command": "test --lib",
+        "mir_adapter": false,
+        "rattle_functions": 0,
+        "samples": 6,
+        "passed": 7,
+        "failed": 0,
+        "ignored": 0,
+        "cold_median_ms": 1966.08,
+        "warm_median_ms": 9.92,
+        "touched_median_ms": 314.29
+      },
+      {
+        "package": "shlex-2.0.1",
+        "mode": "ohm-rustle-tuned",
+        "command": "test --lib",
+        "mir_adapter": false,
+        "rattle_functions": 0,
+        "samples": 6,
+        "passed": 7,
+        "failed": 0,
+        "ignored": 0,
+        "cold_median_ms": 1887.6,
+        "warm_median_ms": 9.63,
+        "touched_median_ms": 300.21
+      },
+      {
+        "package": "shlex-2.0.1",
+        "mode": "nightly-llvm",
+        "phase": "cold",
+        "profile_ms": {
+          "macro_expand_crate": 4.305,
+          "partition_and_assert_distinct_symbols": 1.883,
+          "codegen_crate": 92.839,
+          "finish_ongoing_codegen": 0.879,
+          "serialize_work_products": 0.081,
+          "run_linker": 116.547,
+          "total": 270.7
+        }
+      },
+      {
+        "package": "shlex-2.0.1",
+        "mode": "nightly-llvm",
+        "phase": "touched",
+        "profile_ms": {
+          "macro_expand_crate": 4.197,
+          "partition_and_assert_distinct_symbols": 1.385,
+          "codegen_crate": 11.183,
+          "finish_ongoing_codegen": 0.859,
+          "serialize_work_products": 0.084,
+          "run_linker": 118.498,
+          "total": 158.003
+        }
+      },
+      {
+        "package": "shlex-2.0.1",
+        "mode": "ohm-rustle",
+        "phase": "cold",
+        "profile_ms": {
+          "macro_expand_crate": 24.782,
+          "type_check_crate_bodies": 338.94,
+          "MIR_borrow_checking": 257.134,
+          "partition_and_assert_distinct_symbols": 31.616,
+          "stock_partition": 510.228,
+          "backend_codegen": 375.253,
+          "codegen_crate": 886.24,
+          "backend_join": 1.052,
+          "finish_ongoing_codegen": 1.125,
+          "serialize_work_products": 0.162,
+          "run_linker": 113.081,
+          "backend_link": 116.783,
+          "total": 1851.834
+        }
+      },
+      {
+        "package": "shlex-2.0.1",
+        "mode": "ohm-rustle",
+        "phase": "touched",
+        "profile_ms": {
+          "macro_expand_crate": 25.468,
+          "type_check_crate_bodies": 3.432,
+          "MIR_borrow_checking": 1.977,
+          "partition_and_assert_distinct_symbols": 15.874,
+          "stock_partition": 38.677,
+          "backend_codegen": 10.746,
+          "codegen_crate": 50.17,
+          "backend_join": 1.026,
+          "finish_ongoing_codegen": 1.086,
+          "serialize_work_products": 0.155,
+          "run_linker": 111.415,
+          "backend_link": 114.936,
+          "total": 302.337
+        }
+      },
+      {
+        "package": "shlex-2.0.1",
+        "mode": "ohm-rustle-tuned",
+        "phase": "cold",
+        "profile_ms": {
+          "macro_expand_crate": 25.703,
+          "type_check_crate_bodies": 343.313,
+          "MIR_borrow_checking": 263.629,
+          "partition_and_assert_distinct_symbols": 31.814,
+          "stock_partition": 510.391,
+          "backend_codegen": 318.282,
+          "codegen_crate": 829.436,
+          "backend_join": 1.094,
+          "finish_ongoing_codegen": 1.177,
+          "serialize_work_products": 0.147,
+          "run_linker": 115.016,
+          "backend_link": 118.824,
+          "total": 1805.06
+        }
+      },
+      {
+        "package": "shlex-2.0.1",
+        "mode": "ohm-rustle-tuned",
+        "phase": "touched",
+        "profile_ms": {
+          "macro_expand_crate": 25.172,
+          "type_check_crate_bodies": 3.516,
+          "MIR_borrow_checking": 2.029,
+          "partition_and_assert_distinct_symbols": 15.828,
+          "stock_partition": 39.102,
+          "backend_codegen": 9.885,
+          "codegen_crate": 49.77,
+          "backend_join": 1.071,
+          "finish_ongoing_codegen": 1.14,
+          "serialize_work_products": 0.151,
+          "run_linker": 115.773,
+          "backend_link": 119.479,
+          "total": 297.728
+        }
+      }
+    ]
   }
 }
