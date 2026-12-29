@@ -111,6 +111,10 @@ range. These casts truncate toward zero, clamp overflows and map NaN to
 zero. Rustle also clamps ordinary Rust casts to 128-bit integers before
 calling GNU conversion helpers that can wrap out-of-range inputs.
 
+Scalar `llvm.is.fpclass` accepts a constant 10-bit class mask for f16, f32,
+f64 and f128. The backend classifies raw bits so signaling NaNs, signed
+zeros and subnormals keep their original encodings.
+
 Scalar `llvm.{s,u}{add,sub,mul}.with.overflow.iN` calls return a Rust
 `(integer, bool)` tuple. The first field contains the wrapped value and the
 second says whether the signed or unsigned result overflowed. The

@@ -164,7 +164,7 @@ pub(super) fn launch<'tcx>(
                 if fx.bcx.func.dfg.value_type(len) != types::I64 {
                     tcx.dcx().span_fatal(span, "offload slice requires a usize length");
                 }
-                fx.bcx.ins().imul_imm(len, element_size as i64)
+                fx.bcx.ins().imul_imm_u(len, element_size as i64)
             }
         };
         put(fx, bases, offset, base);

@@ -1452,12 +1452,16 @@ def patch(root):
     float_ops = ("fabs", "copysign", "minnum", "maxnum", "minimum", "maximum",
                  "minimumnum", "maximumnum", "floor", "ceil", "trunc", "round", "roundeven",
                  "rint", "nearbyint", "sqrt", "sin", "cos", "exp", "exp2", "log", "log2", "log10",
-                 "pow", "powi", "ldexp")
+                 "pow", "powi", "ldexp", "is.fpclass")
     if any(f"llvm.{op}." in source for op in float_ops if op != "roundeven"):
         raise SystemExit("Unexpected floating point dispatch, check compiler revision")
     updates[path] = source[:source.index(start)] + r'''
         _ if intrinsic.starts_with("llvm.fptosi.sat.") || intrinsic.starts_with("llvm.fptoui.sat.") => {
             rustle_saturating_float_cast(fx, intrinsic, args, ret, span);
+        }
+
+        "llvm.is.fpclass.f16" | "llvm.is.fpclass.f32" | "llvm.is.fpclass.f64" | "llvm.is.fpclass.f128" => {
+            rustle_fpclass(fx, intrinsic, args, ret, span);
         }
 
         _ if intrinsic.starts_with("llvm.powi.") || intrinsic.starts_with("llvm.ldexp.") => {
@@ -1574,6 +1578,10 @@ fn main() {{ unsafe {{ std::hint::black_box(count({arguments})); }} }}
             ("llvm.fptosi.sat.i32.f32", "(x: i32) -> i32", "1"),
             ("llvm.fptoui.sat.i32.f32", "(x: f32) -> f32", "1."),
             ("llvm.fptosi.sat.v4i32.v4f32", "(x: f32) -> i32", "1."),
+            ("llvm.is.fpclass.f32", "(x: f32) -> bool", "1."),
+            ("llvm.is.fpclass.f64", "(x: f32, mask: i32) -> bool", "1., 1"),
+            ("llvm.is.fpclass.f32", "(x: f32, mask: i64) -> bool", "1., 1"),
+            ("llvm.is.fpclass.f32", "(x: f32, mask: u32) -> u8", "1., 1"),
             ("llvm.fma.f64", "(x: f64, y: f64) -> f64", "1., 2."),
             ("llvm.fma.f32", "(x: f32, y: f32, z: f64) -> f32", "1., 2., 3."),
             ("llvm.pow.f32", "(x: f32, y: f64) -> f32", "1., 2."),
@@ -1609,6 +1617,23 @@ unsafe extern "llvm-intrinsic" {{
 fn main() {{ unsafe {{ std::hint::black_box(op({arguments})); }} }}
 '''
             reject(name, source, f"error: invalid signature for {name}")
+
+        for ty in ("f16", "f32", "f64", "f128"):
+            name = f"llvm.is.fpclass.{ty}"
+            for mask, message in (
+                ("std::hint::black_box(1)", f"{name} requires a constant i32 class mask"),
+                ("1024", f"unsupported bits in {name} class mask"),
+                ("-1", f"unsupported bits in {name} class mask"),
+            ):
+                source = f'''
+#![feature(f16, f128, link_llvm_intrinsics)]
+#![allow(internal_features, improper_ctypes)]
+unsafe extern "llvm-intrinsic" {{
+    #[link_name = "{name}"] fn classify(x: {ty}, mask: i32) -> bool;
+}}
+fn main() {{ unsafe {{ std::hint::black_box(classify(1., {mask})); }} }}
+'''
+                reject(name, source, f"error: {message}")
 
         # Malformed direct declarations must fail before code generation
         # can read a full XMM or YMM register from a smaller argument or result.

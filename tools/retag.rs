@@ -14,7 +14,12 @@ pub(crate) fn arguments(fx: &mut FunctionCx<'_, '_, '_>, fixed: usize) {
     }
     for local in fx.mir.args_iter().take(fixed) {
         let arg = fx.get_local_place(local);
-        place(fx, arg, true);
+        // SSA's UnsizedPlace stores a *mut T and retags that raw pointer
+        // (no hook). CLIF holds its data and metadata directly. Do not
+        // recurse into the dynamically sized pointee or its elements.
+        if arg.layout().is_sized() {
+            place(fx, arg, true);
+        }
     }
 }
 

@@ -10,7 +10,7 @@ backend = "llvm" if sys.argv[2] == "--llvm-control" else Path(sys.argv[2]).resol
 source = Path(__file__).resolve().with_suffix(".rs")
 env = dict(os.environ, RUSTC_BOOTSTRAP="1")
 flags = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Cpanic=abort",
-         "-Ccodegen-units=1", source]
+         "-Ccodegen-units=1"]
 
 
 def expected(level, precise):
@@ -29,8 +29,46 @@ def expected(level, precise):
     ]
 
 
+def check_invariant_signatures(tmp):
+    cases = (
+        ("", "", "*const u8"),
+        ("x: *const u8, y: *const u8", "x, y", "*const u8"),
+        ("x: usize", "x", "*const u8"),
+        ("x: *const [u8]", "x", "*const u8"),
+        ("x: *const u8", "x", "usize"),
+        ("x: *const u8", "x", "*const [u8]"),
+        ("x: *const u8", "x", "()"),
+        ("x: *const u8", "x", "!"),
+    )
+    for op in ("launder", "strip"):
+        name = f"llvm.{op}.invariant.group.p0"
+        for index, (params, args, ret) in enumerate(cases):
+            fixture = f"""
+#![feature(link_llvm_intrinsics)]
+#![allow(internal_features, improper_ctypes)]
+unsafe extern "llvm-intrinsic" {{
+    #[link_name = "{name}"]
+    fn transform({params}) -> {ret};
+}}
+#[unsafe(no_mangle)]
+pub fn invoke({params}) -> {ret} {{ unsafe {{ transform({args}) }} }}
+"""
+            obj = Path(tmp) / f"{op}_{index}.o"
+            mode = ["-Zcodegen-emit-retag"] if op == "strip" else []
+            result = subprocess.run(
+                [*flags, *mode, "--crate-name=invalid_invariant", "--crate-type=lib",
+                 "-Zmir-opt-level=0", "--emit=obj", "-o", obj, "-"],
+                cwd=tmp, env=env, input=fixture, text=True, capture_output=True, timeout=60)
+            if (result.returncode != 1 or obj.exists()
+                    or f"{name} requires one thin pointer" not in result.stderr
+                    or "internal compiler error" in result.stderr or "panicked at" in result.stderr):
+                raise SystemExit(f"Expected clean rejection of {op} signature {index}")
+
+
 with tempfile.TemporaryDirectory() as tmp:
-    build = [*flags, "--crate-name=retag_fixture", "--crate-type=lib", "--emit=obj",
+    if backend != "llvm":
+        check_invariant_signatures(tmp)
+    build = [*flags, source, "--crate-name=retag_fixture", "--crate-type=lib", "--emit=obj",
              "-o", "probe.o"]
     subprocess.run(build, cwd=tmp, env=env, check=True)
     symbols = subprocess.check_output(["gcc-nm", "-u", "probe.o"], cwd=tmp, text=True)
@@ -40,7 +78,7 @@ with tempfile.TemporaryDirectory() as tmp:
         for precise in (True, False):
             mode = "-Zcodegen-emit-retag" + ("" if precise else "=no-precise-im,no-precise-pin")
             subprocess.run([*build, mode, f"-Copt-level={level}"], cwd=tmp, env=env, check=True)
-            subprocess.run([*flags, "--cfg", "observer", "--crate-name=retag_observer",
+            subprocess.run([*flags, source, "--cfg", "observer", "--crate-name=retag_observer",
                             "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
                             "-Clink-arg=probe.o", "-o", "probe"], cwd=tmp, env=env, check=True)
             trace = subprocess.check_output(["./probe"], cwd=tmp, text=True).splitlines()

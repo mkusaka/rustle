@@ -118,7 +118,20 @@ replace("abi/mod.rs", anchor, """                    source_info.span,
 # CLIF has no invariant.group metadata. Preserve the pointer bits.
 anchor = '        "llvm.prefetch.p0" => {'
 replace("intrinsics/llvm.rs", anchor, """        "llvm.launder.invariant.group.p0" | "llvm.strip.invariant.group.p0" => {
-            intrinsic_args!(fx, args => (pointer); intrinsic);
+            // These extern declarations are user-defined. An integer may
+            // share the machine pointer width without having a pointer ABI.
+            let thin = |repr| matches!(repr, BackendRepr::Scalar(scalar)
+                if matches!(scalar.primitive(), rustc_abi::Primitive::Pointer(_)));
+            let valid = matches!(args, [arg] if {
+                let ty = fx.monomorphize(arg.node.ty(&fx.mir.local_decls, fx.tcx));
+                thin(fx.layout_of(ty).backend_repr)
+            });
+            if !valid || !thin(ret.layout().backend_repr) || target.is_none() {
+                fx.tcx.dcx().span_fatal(
+                    span, format!("{intrinsic} requires one thin pointer argument and a thin pointer result"),
+                );
+            }
+            let pointer = codegen_operand(fx, &args[0].node);
             let addr = pointer.load_scalar(fx);
             ret.write_cvalue(fx, CValue::by_val(addr, ret.layout()));
         }

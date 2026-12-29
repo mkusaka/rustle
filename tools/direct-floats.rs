@@ -316,3 +316,77 @@ fn rustle_saturating_float_cast<'tcx>(
         ret.write_cvalue(fx, CValue::by_val(result, ret.layout()));
     }
 }
+
+// LLVM's i1 result maps to a Rust bool. Keep every comparison in the
+// integer domain so signaling NaNs survive and DAZ cannot erase subnormals.
+fn rustle_fpclass<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    intrinsic: &str,
+    args: &[Spanned<mir::Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+    span: Span,
+) {
+    let tcx = fx.tcx;
+    let invalid = || -> ! {
+        tcx.dcx().span_fatal(span, format!("invalid signature for {intrinsic}"))
+    };
+    let [input, mask] = args else { invalid() };
+    let (ty, bits, exponent_bits) = match intrinsic {
+        "llvm.is.fpclass.f16" => (tcx.types.f16, types::I16, 5),
+        "llvm.is.fpclass.f32" => (tcx.types.f32, types::I32, 8),
+        "llvm.is.fpclass.f64" => (tcx.types.f64, types::I64, 11),
+        "llvm.is.fpclass.f128" => (tcx.types.f128, types::I128, 15),
+        _ => invalid(),
+    };
+    let mask_ty = fx.monomorphize(mask.node.ty(fx.mir, tcx));
+    if !ret.layout().ty.is_bool() || fx.monomorphize(input.node.ty(fx.mir, tcx)) != ty
+        || (mask_ty != tcx.types.i32 && mask_ty != tcx.types.u32)
+    {
+        invalid();
+    }
+    let Some(mask) = mask.node.constant()
+        .and_then(|c| crate::constant::eval_mir_constant(fx, c).0.try_to_scalar_int())
+    else {
+        tcx.dcx().span_fatal(span, format!("{intrinsic} requires a constant i32 class mask"));
+    };
+    let mask = mask.to_u32();
+    if mask & !0x3ff != 0 {
+        tcx.dcx().span_fatal(span, format!("unsupported bits in {intrinsic} class mask"));
+    }
+
+    let x = codegen_operand(fx, &input.node).load_scalar(fx);
+    let raw = codegen_bitcast(fx, bits, x);
+    let (sign, magnitude) = type_min_max_value(&mut fx.bcx, bits, true);
+    let mag = fx.bcx.ins().band(raw, magnitude);
+    let negative = fx.bcx.ins().icmp(IntCC::UnsignedGreaterThan, raw, magnitude);
+
+    // The smallest normal has a single bit immediately above the fraction.
+    // Derive all boundaries from the sign bit, including for binary128.
+    let shift = fx.bcx.ins().iconst(types::I32, exponent_bits);
+    let min_normal = fx.bcx.ins().ushr(sign, shift);
+    let infinity = fx.bcx.ins().isub(sign, min_normal);
+    let one = fx.bcx.ins().iconst(types::I32, 1);
+    let quiet_bit = fx.bcx.ins().ushr(min_normal, one);
+    let first_quiet = fx.bcx.ins().iadd(infinity, quiet_bit);
+
+    // Bits 0 and 1 cover either NaN sign. Bits 2..5 encode negative
+    // classes from infinity to zero and 6..9 mirror them for positives.
+    let matches: [Value; 10] = std::array::from_fn(|i| {
+        fx.bcx.ins().iconst(types::I8, i64::from((mask >> i) & 1))
+    });
+    let [inf, normal, subnormal, zero] = [2usize, 3, 4, 5].map(|i| {
+        fx.bcx.ins().select(negative, matches[i], matches[11 - i])
+    });
+    let quiet = fx.bcx.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, mag, first_quiet);
+    let nan = fx.bcx.ins().select(quiet, matches[1], matches[0]);
+    let is_nan = fx.bcx.ins().icmp(IntCC::UnsignedGreaterThan, mag, infinity);
+    let special = fx.bcx.ins().select(is_nan, nan, inf);
+    let zero_bits = fx.bcx.ins().bxor(sign, sign);
+    let is_zero = fx.bcx.ins().icmp(IntCC::Equal, mag, zero_bits);
+    let tiny = fx.bcx.ins().select(is_zero, zero, subnormal);
+    let small = fx.bcx.ins().icmp(IntCC::UnsignedLessThan, mag, min_normal);
+    let finite = fx.bcx.ins().select(small, tiny, normal);
+    let is_finite = fx.bcx.ins().icmp(IntCC::UnsignedLessThan, mag, infinity);
+    let result = fx.bcx.ins().select(is_finite, finite, special);
+    ret.write_cvalue(fx, CValue::by_val(result, ret.layout()));
+}

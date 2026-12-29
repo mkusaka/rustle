@@ -401,7 +401,49 @@ macro_rules! check_exponents {
     }};
 }
 
+macro_rules! check_fpclass {
+    ($float:ty, $suffix:literal, $mask:ty) => {{
+        type F = $float;
+        unsafe extern "llvm-intrinsic" {
+            #[link_name = concat!("llvm.is.fpclass.", $suffix)]
+            fn classify(x: F, mask: $mask) -> bool;
+        }
+        let inf = F::INFINITY.to_bits();
+        let sign = F::NEG_INFINITY.to_bits() ^ inf;
+        let normal = F::MIN_POSITIVE.to_bits();
+        let quiet = normal >> 1;
+        for (bits, class) in [
+            (inf | 1, 0), (sign | inf | (quiet - 1), 0),
+            (inf | quiet, 1), (sign | inf | quiet | 1, 1),
+            (sign | inf, 2), (sign | (inf - 1), 3), (sign | normal, 3),
+            (sign | 1, 4), (sign | (normal - 1), 4),
+            (sign, 5), (0, 6),
+            (1, 7), (normal - 1, 7), (normal, 8), (inf - 1, 8), (inf, 9),
+        ] {
+            let x = F::from_bits(black_box(bits));
+            // Every mask must be an immediate, including in debug builds.
+            unsafe {
+                let flags = [
+                    classify(x, 1), classify(x, 2), classify(x, 4), classify(x, 8),
+                    classify(x, 16), classify(x, 32), classify(x, 64), classify(x, 128),
+                    classify(x, 256), classify(x, 512),
+                ];
+                assert_eq!(flags, std::array::from_fn::<_, 10, _>(|i| i == class));
+                assert!(!classify(x, 0));
+                assert!(classify(x, 0x3ff));
+                assert_eq!(classify(x, 0x060), matches!(class, 5 | 6));
+                assert_eq!(classify(x, 0x1f8), (3..=8).contains(&class));
+                assert_eq!(classify(x, 0x003), class < 2);
+            }
+        }
+    }};
+}
+
 fn main() {
+    check_fpclass!(f16, "f16", i32);
+    check_fpclass!(f32, "f32", u32);
+    check_fpclass!(f64, "f64", i32);
+    check_fpclass!(f128, "f128", u32);
     check_pow!(f32, "f32", "v2f32");
     check_pow!(f64, "f64", "v2f64");
     check_exponents!(f16, "f16", "v2f16", -24);

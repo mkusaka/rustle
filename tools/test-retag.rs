@@ -1,5 +1,5 @@
 #![cfg_attr(not(observer), no_std)]
-#![feature(unsafe_pinned, link_llvm_intrinsics)]
+#![feature(unsafe_pinned, link_llvm_intrinsics, unsized_fn_params, ptr_metadata)]
 #![allow(internal_features)]
 
 extern crate alloc;
@@ -76,6 +76,11 @@ mod instrumented {
         x.len()
     }
     #[unsafe(no_mangle)]
+    pub extern "Rust" fn take_slice(x: [&'static u64]) -> usize {
+        // By-value DST. Reading raw metadata creates no new reference.
+        core::ptr::metadata(&raw const x)
+    }
+    #[unsafe(no_mangle)]
     pub extern "Rust" fn heap(x: Box<u64>) -> Box<u64> {
         x
     }
@@ -105,6 +110,7 @@ mod runtime {
         fn opt(x: Option<&u64>) -> u64;
         fn pin(x: &Pinned) -> u64;
         fn slice(x: &[u32]) -> usize;
+        fn take_slice(x: [&'static u64]) -> usize;
         fn heap(x: Box<u64>) -> Box<u64>;
         fn raw(x: *const u64) -> *const u64;
         fn borrowed_slot(x: &mut &u64, y: &'static u64);
@@ -177,6 +183,11 @@ mod runtime {
             assert_eq!(raw(&n), &n as *const u64);
             let mut slot = &n;
             static STABLE: u64 = 42;
+            // Neither a by-value slice nor its elements receive entry hooks.
+            let empty: Box<[&u64]> = Box::new([]);
+            let full: Box<[&u64]> = Box::new([&STABLE; 3]);
+            assert_eq!(take_slice(*empty), 0);
+            assert_eq!(take_slice(*full), 3);
             borrowed_slot(&mut slot, &STABLE);
             assert_eq!(*slot, 42);
             assert!(core::ptr::eq(through_intrinsics(&STABLE), &STABLE));
