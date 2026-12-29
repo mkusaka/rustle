@@ -188,10 +188,10 @@ jobs:
       - name: Compare upstream Rust path dependencies and procedural macros with LLVM
         if: startsWith(github.ref, 'refs/heads/ci/language-all-')
         run: python3 tools/test-rust-run-pass.py "$RUSTLE_HOST_ARCHIVE" --rust-auxiliary
-      - name: Compare panic status, libtest and upstream output fixtures
+      - name: Compare revision matrices, linked binaries and upstream output fixtures
         if: startsWith(github.ref, 'refs/heads/ci/language-all-') || startsWith(github.ref, 'refs/heads/ci/language-results-')
         run: |
-          for suite in panics libtest check-run-results; do
+          for suite in panics libtest check-run-results revisions build-pass; do
             python3 tools/test-rust-run-pass.py "$RUSTLE_HOST_ARCHIVE" "--$suite"
           done
       - name: Compare additional standalone run-pass fixtures with LLVM

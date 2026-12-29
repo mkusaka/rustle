@@ -99,6 +99,29 @@ class Discovery(unittest.TestCase):
         with patch.object(Path, "read_text", return_value=flags):
             self.assertEqual(runner["simd_levels"](), ["sse", "avx", "avx512"])
 
+    def test_revision_matrix(self):
+        matrix = runpy.run_path(str(runner["ROOT"] / "tools/rust-ui-revisions.py"))["matrix"]
+        self.assertEqual(matrix(b"//@ run-pass\n//@ edition: 2015..2021\n"), {
+            "@2015": ("2015", []), "@2018": ("2018", [])})
+        base = b"//@ run-pass\n//@ revisions: old mir-opt\n"
+        self.assertEqual(matrix(base + b"//@[mir-opt] compile-flags: -O\n"), {
+            "old": ("2015", ["--cfg=old"]), "mir-opt": ("2015", ["--cfg=mir_opt", "-O"])})
+        for invalid in (b"//@[other] run-pass", b"//@ compile-flags: -o tmp",
+                        b"//@ edition: 2024..2015", b"//@ revisions: new"):
+            with self.assertRaises(RuntimeError):
+                matrix(base + invalid)
+
+    def test_build_pass_requires_one_fresh_executable(self):
+        from sys import executable
+        verify = runpy.run_path(str(runner["ROOT"] / "tools/rust-ui-build.py"))["verify"]
+        binary = dict(reason="compiler-artifact", fresh=False, executable=executable,
+                      target=dict(name="ui_probe", kind=["bin"]))
+        verify([binary], "test")
+        for events in ([], [binary, binary], [dict(binary, fresh=True)],
+                       [dict(binary, executable=__file__)], [dict(binary, executable=None)]):
+            with self.assertRaises(RuntimeError):
+                verify(events, "test")
+
 
 if __name__ == "__main__":
     unittest.main()

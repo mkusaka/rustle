@@ -238,6 +238,12 @@ Three further suites run individually on the pinned source archive.
 - `--check-run-results` checks another 28 binaries against both upstream
   output streams, including empty streams. It expands the fixture directory
   placeholder in the debug macro snapshot.
+- `--revisions` runs 157 configurations of 67 files, including edition
+  ranges, trait solvers, MIR settings and method lookup combinations.
+- `--build-pass` compares 171 binary and 11 library builds. Each binary build must
+  produce a fresh x86-64 ELF executable whose entry point lies in a
+  file-backed executable segment. Library archives must contain x86-64 relocatable objects with
+  nonempty executable text. The harness never runs these binaries.
 
 ## Shared target std and offline builds
 

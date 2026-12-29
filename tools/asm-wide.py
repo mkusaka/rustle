@@ -15,7 +15,22 @@ def replace(old, new):
 
 replace('''    let operands = operands
         .iter()
-        .map(|operand| match *operand {''', '''    // CLIF x86-64 cannot legalize a 256/512-bit SSA value. Keep the
+        .map(|operand| match *operand {''', '''    // Evaluating an uninhabited input cannot reach the assembly or any
+    // successor, including an unwind edge. A place copy of ! can survive
+    // MIR simplification, but it cannot be loaded into a CLIF register.
+    if operands.iter().any(|operand| {
+        let value = match operand {
+            InlineAsmOperand::In { value, .. } => value,
+            InlineAsmOperand::InOut { in_value, .. } => in_value,
+            _ => return false,
+        };
+        fx.layout_of(fx.monomorphize(value.ty(fx.mir, fx.tcx))).is_uninhabited()
+    }) {
+        fx.bcx.ins().trap(TrapCode::user(1 /* unreachable */).unwrap());
+        return;
+    }
+
+    // CLIF x86-64 cannot legalize a 256/512-bit SSA value. Keep the
     // first word in the usual input operand and store the rest at offsets
     // within the same register slot. Move bit patterns, including NaNs.
     let mut extra_words = Vec::new();

@@ -1,0 +1,184 @@
+"""Run complete upstream revision matrices and supported edition ranges."""
+import re
+
+CASES = """
+any/try_as_dyn.rs
+any/try_as_dyn_mut.rs
+any/try_as_dyn_soundness_test1.rs
+any/try_as_dyn_soundness_test2.rs
+associated-consts/associated-const-range-match-patterns.rs
+async-await/track-caller/panic-track-caller.rs
+borrowck/issue-52967-edition-2018-needs-two-phase-borrows.rs
+codegen/subtyping-impacts-selection-1.rs
+codegen/subtyping-impacts-selection-2.rs
+const-generics/core-types.rs
+const-generics/transparent-maybeunit-array-wrapper.rs
+const-generics/type-dependent/const-arg-in-const-arg.rs
+consts/control-flow/drop-pass.rs
+consts/issue-64059.rs
+coroutine/conditional-drop.rs
+coroutine/control-flow.rs
+coroutine/drop-env.rs
+coroutine/gen_block_iterate.rs
+coroutine/non-static-is-unpin.rs
+coroutine/smoke-resume-args.rs
+drop/drop_order.rs
+drop/dynamic-drop.rs
+drop/if-let-guards.rs
+drop/if-let-super-let.rs
+drop/super-let-tail-expr-drop-order.rs
+field_representing_types/offset.rs
+field_representing_types/traits.rs
+fmt/format-args-capture.rs
+higher-ranked/leak-check/leak-check-in-selection-1.rs
+impl-trait/call_method_ambiguous.rs
+macros/macro-pat-pattern-followed-by-or.rs
+methods/method-lookup-order.rs
+mir/clone-canonicalization-miscompile-132353.rs
+mir/mir_calls_to_shims.rs
+mir/mir_match_guard_let_chains_drop_order.rs
+moves/bycopy_untupled.rs
+offset-of/offset-of-slice-normalized.rs
+pattern/deref-patterns/bindings.rs
+pattern/deref-patterns/branch.rs
+pattern/inc-range-pat.rs
+precondition-checks/cfg-ub-checks-default.rs
+rfcs/rfc-2091-track-caller/call-chain.rs
+rfcs/rfc-2091-track-caller/caller-location-intrinsic.rs
+rfcs/rfc-2091-track-caller/const-caller-location.rs
+rfcs/rfc-2091-track-caller/intrinsic-wrapper.rs
+rfcs/rfc-2091-track-caller/mir-inlined-macro.rs
+rfcs/rfc-2091-track-caller/pass.rs
+rfcs/rfc-2091-track-caller/std-panic-locations.rs
+rfcs/rfc-2091-track-caller/track-caller-attribute.rs
+rfcs/rfc-2091-track-caller/tracked-fn-ptr-with-arg.rs
+rfcs/rfc-2091-track-caller/tracked-fn-ptr.rs
+rfcs/rfc-2294-if-let-guard/compare-drop-order.rs
+rfcs/rfc-2294-if-let-guard/drop-order.rs
+rfcs/rfc-2294-if-let-guard/scope.rs
+self/conflicting_inner.rs
+self/conflicting_inner2.rs
+std/overflow-check-ops.rs
+traits/const-traits/const-drop.rs
+traits/dyn-any-prefer-vtable.rs
+traits/generic-cow-inference-regression.rs
+traits/index-trait-multiple-impls-15734.rs
+traits/issue-24010.rs
+traits/next-solver/alias-bound-preference.rs
+traits/vtable/impossible-method.rs
+traits/vtable/lack-of-implied-bounds-for-opaque-types-unsound.rs
+transmute/transmute-array-to-scalar.rs
+transmute/transmute-zst-generics.rs
+""".split()
+YEARS = ("2015", "2018", "2021", "2024")
+FLAGS = {
+    "-Znext-solver", "-Zmir-opt-level=3", "-Zmir-opt-level=0", "-Zmir-opt-level=4",
+    "-Z mir-opt-level=0", "-Zinline-mir=false", "-Zinline-mir=no", "-Z validate-mir",
+    "-Z lint-mir", "-C opt-level=0",
+    "-C opt-level=1", "-C opt-level=3", "-O", "-C overflow-checks=on -O",
+    "-C overflow-checks=true", "-C overflow-checks=false",
+    "-Cdebug-assertions=yes", "-Cdebug-assertions=no",
+    "--check-cfg=cfg(inherent_mut,bar_for_foo,mutbar_for_foo)",
+    "--check-cfg=cfg(valbar_for_et_foo,valbar_for_etmut_foo)",
+}
+
+
+def editions(value):
+    if value in YEARS:
+        return (value,)
+    # compiletest's range is half-open. Exercise each supported request,
+    # without inventing a --cfg for an edition-only run.
+    start, delim, stop = value.partition("..")
+    if delim and start in YEARS and (not stop or stop in YEARS):
+        allowed = YEARS[YEARS.index(start):YEARS.index(stop) if stop else len(YEARS)]
+        if allowed:
+            return allowed
+    raise RuntimeError("Invalid compiletest edition range")
+
+
+METHODS = ("inherent_mut", "bar_for_foo", "mutbar_for_foo", "valbar_for_et_foo", "valbar_for_etmut_foo")
+
+
+def compile_flags(tag, value):
+    if value in FLAGS:
+        return value.split()
+    # method-lookup-order encodes the five enabled cfgs in its revision.
+    # Derive the exact list, including order, to reject unrelated --cfgs.
+    if tag and re.fullmatch(r"b[01]{5}", tag):
+        wanted = [arg for bit, name in enumerate(METHODS) if int(tag[1:], 2) & (1 << bit)
+                  for arg in ("--cfg", name)]
+        if wanted and wanted == value.split():
+            return wanted
+    raise RuntimeError("Unhandled compiletest revision flags")
+
+
+def matrix(source):
+    lines = re.findall(r"^//@[ \t]*(.+)$", source.decode(), re.M)
+    revisions = []
+    unused = []
+    settings = []
+    for line in lines:
+        if line.startswith("revisions:"):
+            names = line.partition(":")[2].split()
+            if not names or revisions or not all(re.fullmatch(r"[A-Za-z_][A-Za-z_0-9-]*", x) for x in names):
+                raise RuntimeError("Invalid compiletest revision list")
+            revisions = names
+        elif line.startswith("unused-revision-names:"):
+            names = line.partition(":")[2].split()
+            if unused or not names or not all(re.fullmatch(r"b[01]{5}", x) for x in names):
+                raise RuntimeError("Invalid unused revision names")
+            unused = names
+        else:
+            match = re.fullmatch(r"(?:\[([\w-]+)\]\s*)?(.+)", line)
+            if not match or match[2].startswith("["):
+                raise RuntimeError("Invalid compiletest selector")
+            settings.append(match.groups())
+    # rustc cfg identifiers use the pinned compiletest normalization.
+    selectors = revisions + unused
+    names = [name.lower().replace("-", "_") for name in selectors]
+    if len(set(names)) != len(names) or any(tag and tag not in selectors for tag, _ in settings):
+        raise RuntimeError("Ambiguous or unknown compiletest revision")
+    runs = {}
+    for revision in selectors or [""]:
+        flags = ["--cfg=" + revision.lower().replace("-", "_")] if revision else []
+        years = None
+        run_pass = False
+        for tag, directive in settings:
+            if tag and tag != revision:
+                continue
+            key, _, value = directive.partition(":")
+            value = value.strip()
+            if directive == "run-pass":
+                run_pass = True
+            elif key == "edition" and years is None:
+                years = editions(value)
+            elif key == "compile-flags":
+                flags.extend(compile_flags(tag, value))
+            elif directive not in {
+                "needs-unwind",
+                "ignore-compare-mode-next-solver (explicit revisions)",
+                "reference: macro.decl.follow-set.token-pat",
+                "reference: macro.decl.follow-set.edition2021",
+            }:
+                raise RuntimeError("Unhandled compiletest revision directive")
+        if not run_pass:
+            raise RuntimeError("Missing run-pass for revision")
+        if revision in unused:
+            continue
+        for year in years or ["2015"]:
+            label = revision if revision and (not years or len(years) == 1) else f"{revision}@{year}"
+            runs[label] = (year, flags)
+    if len(runs) < 2:
+        raise RuntimeError("Expected multiple runs for this test")
+    return runs
+
+
+def expand(sources):
+    return [f"{case}:{label}" for case in CASES for label in matrix(sources["ui/" + case])]
+
+
+def options(source, revision):
+    runs = matrix(source)
+    if revision not in runs:
+        raise RuntimeError("Unknown compiletest revision")
+    return runs[revision]

@@ -16,6 +16,11 @@ with tempfile.TemporaryDirectory() as directory:
         return subprocess.run([*cmd, *args], env=env, cwd=directory, check=True,
                               text=True, stdout=subprocess.PIPE).stdout
 
+    for panic in ("abort", "unwind"):
+        for level in (0, 3):
+            rustc("--edition=2024", "--crate-type=lib", "--emit=obj", f"-Cpanic={panic}",
+                  f"-Copt-level={level}", tools / "test-unreachable-input.rs")
+
     if "(rustle-thin-local-v1)" in rustc("-vV").split():
         subprocess.run([sys.executable, tools / "test-thin-local.py", compiler, backend],
                        env=env, check=True)

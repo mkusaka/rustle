@@ -436,7 +436,7 @@ def read_cases(archive, cases, rust_aux=None):
     names = {"ui/" + case.partition(":")[0] for case in cases}
     for case in cases:
         names.update(module_files(case))
-        if rust_aux:
+        if rust_aux and "files" in rust_aux:
             names.update(rust_aux["files"](case))
     if rust_aux and "stage" in rust_aux:
         names.add("auxiliary/rust_test_helpers.c")
@@ -563,7 +563,7 @@ def simd_levels():
     return levels
 
 
-def build_and_run(root, command, env, levels=None, *, fixture="", panic=(), test_args=None):
+def build_and_run(root, command, env, levels=None, *, fixture="", panic=(), test_args=None, verify=None):
     label = "nightly" if "rustle" not in command else "rustle"
     mode = ["test", "--no-run", "--bin", "ui_probe"] if test_args is not None else ["build"]
     build = subprocess.run([*command, *mode, "--offline", "--locked", "--message-format=json"],
@@ -582,6 +582,11 @@ def build_and_run(root, command, env, levels=None, *, fixture="", panic=(), test
                     codes.add(code)
         raise RuntimeError(f"{label} build failed ({build.returncode}, {sorted(codes)})")
     artifacts = [json.loads(line) for line in build.stdout.splitlines() if line.startswith(b"{")]
+    if verify is not None:
+        # build-pass fixtures may diverge or invoke unresolved external
+        # services if run. Only inspect the artifact, never launch it.
+        verify(artifacts, label)
+        return [], build.stderr
     exe, = [event["executable"] for event in artifacts if event.get("executable")]
     runs = []
     arguments = [(level,) for level in levels] if levels and len(levels) < 3 else [()]
@@ -731,9 +736,13 @@ def same_output(name, actual, expected):
 def compare(case, sources, host, product, stock=None, rust_aux=None):
     name, _, revision = case.partition(":")
     source = sources["ui/" + name]
-    directives = rust_aux["driver"](name, source) if rust_aux else source
-    directives, panic = panic_requirements(directives)
-    year, flags = options(directives, revision)
+    if rust_aux and "options" in rust_aux:
+        year, flags = rust_aux["options"](source, revision)
+        panic = ()
+    else:
+        directives = rust_aux["driver"](name, source) if rust_aux else source
+        directives, panic = panic_requirements(directives)
+        year, flags = options(directives, revision)
     libtest = rust_aux and "arguments" in rust_aux
     test_args = None
     if libtest:
@@ -763,9 +772,11 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
                     "type/type-name-basic.rs", "const-generics/const-generic-type_name.rs",
                     "macros/module-path-in-nested-modules.rs"):
             binary = Path(name).stem.replace("-", "_")
+        library = rust_aux and name in rust_aux.get("LIBRARIES", ())
+        target_header = "[lib]" if library else "[[bin]]"
         (root / "Cargo.toml").write_text(
             f'[package]\nname="ui_probe"\nversion="0.1.0"\nedition="{year}"\n[workspace]\n'
-            f'[[bin]]\nname="{binary}"\npath="{main}"\n')
+            f'{target_header}\nname="{binary}"\npath="{main}"\n')
         (root / "Cargo.lock").write_text(
             'version = 4\n\n[[package]]\nname = "ui_probe"\nversion = "0.1.0"\n')
         if rust_aux and "stage" in rust_aux:
@@ -798,7 +809,7 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
             env = environment(host, product, False)
         env.update(CARGO_INCREMENTAL="0", LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(logs / "loader"))
         if ((case in AUXILIARY and name.startswith(("abi/", "macros/")))
-                or (rust_aux and (name.startswith("abi/") or name == "proc-macro/macros-in-extern.rs"))):
+                or (rust_aux and "stage" in rust_aux and (name.startswith("abi/") or name == "proc-macro/macros-in-extern.rs"))):
             build_helpers(root, sources["auxiliary/rust_test_helpers.c"], env)
             flags.append("-Lnative=.")
         if flags:
@@ -824,9 +835,13 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
         if levels:
             print(json.dumps(dict(simd_levels=levels, unsupported_cpu_levels=[
                 x for x in ("avx", "avx512") if x not in levels])), flush=True)
-        expected, _ = build_and_run(root, command, control, levels, fixture=name, panic=panic, test_args=test_args)
+        verify = rust_aux.get("verify") if rust_aux else None
+        if library:
+            verify = rust_aux["verify_library"]
+        expected, _ = build_and_run(root, command, control, levels, fixture=name, panic=panic,
+                                    test_args=test_args, verify=verify)
         actual, diagnostics = build_and_run(root, [host / "bin/cargo", "rustle"], env, levels,
-                                            fixture=name, panic=panic, test_args=test_args)
+                                            fixture=name, panic=panic, test_args=test_args, verify=verify)
         if libtest:
             for run in (actual, expected):
                 stdout, stderr = run[0]
@@ -927,14 +942,22 @@ def main():
                         help="run upstream --test crates including custom runners and listing checks")
     parser.add_argument("--rust-auxiliary", action="store_true",
                         help="run the separate Rust path dependency and proc-macro suite")
+    parser.add_argument("--revisions", action="store_true",
+                        help="run complete selected compiletest revision and edition matrices")
+    parser.add_argument("--build-pass", action="store_true",
+                        help="verify fresh linked binaries without running build-pass fixtures")
     opts = parser.parse_args()
-    if sum((opts.auxiliary, opts.panics, opts.additional, opts.rust_auxiliary, opts.libtest, opts.check_run_results)) > 1:
+    suites = {"aux": opts.rust_auxiliary, "libtest": opts.libtest,
+              "results": opts.check_run_results, "revisions": opts.revisions, "build": opts.build_pass}
+    if sum((opts.additional, opts.panics, opts.auxiliary)) > 1:
         parser.error("Choose one upstream comparison suite")
-    if opts.rust_auxiliary or opts.libtest or opts.check_run_results:
-        module = "rust-ui-libtest.py" if opts.libtest else "rust-ui-aux.py"
-        if opts.check_run_results:
-            module = "rust-ui-results.py"
-        rust_aux = runpy.run_path(str(ROOT / "tools" / module))
+    if any(suites.values()):
+        if opts.additional or opts.panics or opts.auxiliary or sum(suites.values()) != 1:
+            parser.error("Select one Rust UI suite")
+        module = next(name for name, active in suites.items() if active)
+        rust_aux = runpy.run_path(str(ROOT / "tools" / f"rust-ui-{module}.py"))
+        if opts.build_pass and not callable(rust_aux.get("verify")):
+            parser.error("Missing build-pass artifact verifier")
     if bool(opts.ohm) != bool(opts.control_host):
         parser.error("--ohm and --control-host must be used together")
     host = (opts.ohm or opts.host).resolve()
@@ -954,6 +977,8 @@ def main():
             cases = sorted(name.removeprefix("ui/") for name in sources)
         else:
             sources = read_cases(opts.archive, cases, rust_aux)
+            if opts.revisions:
+                cases = rust_aux["expand"](sources)
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from None
     except OSError:
@@ -972,7 +997,11 @@ def main():
     suite = "rust-ui-additional" if opts.additional else "rust-ui-run-pass"
     if opts.panics:
         suite = "rust-ui-panics"
-    if opts.check_run_results:
+    if opts.build_pass:
+        suite = "rust-ui-build-pass"
+    elif opts.revisions:
+        suite = "rust-ui-revisions"
+    elif opts.check_run_results:
         suite = "rust-ui-results"
     elif rust_aux:
         suite = "rust-ui-libtest" if opts.libtest else "rust-ui-auxiliary"
