@@ -30,6 +30,41 @@ jobs:
           cp .github/workflows/test.yml "$RUNNER_TEMP/test.yml"
           pinact run -u "$RUNNER_TEMP/test.yml"
           cmp -s .github/workflows/test.yml "$RUNNER_TEMP/test.yml" || echo "::notice::An action update is available"
+      - name: Time repeated output comparisons
+        run: |
+          python3 - <<'PY'
+          import os
+          import statistics
+          import tempfile
+          import time
+          from rustle import daemon
+
+          def baseline(src, image):
+              chunks = image.blocks if isinstance(image, daemon.Image) else (image,)
+              return all(src.read(len(block)) == block for block in chunks) and not src.read(1)
+
+          data = os.urandom(5030968)
+          with tempfile.TemporaryFile() as src:
+              src.write(data)
+              src.flush()
+              for image in (data, daemon.Image.capture(data, None)):
+                  methods = [baseline, daemon._matches_output]
+                  times = {fn: [] for fn in methods}
+                  for i in range(110):
+                      methods.reverse()
+                      for fn in methods:
+                          src.seek(0)
+                          start = time.monotonic_ns()
+                          ok = fn(src, image)
+                          elapsed = time.monotonic_ns() - start
+                          assert ok
+                          if i >= 10:
+                              times[fn].append(elapsed)
+                  for fn, samples in times.items():
+                      print("output comparison", type(image).__name__, fn.__name__,
+                            "median_us", statistics.median(samples) / 1000,
+                            "p95_us", sorted(samples)[94] / 1000)
+          PY
       - name: Install pinned compiler
         run: |
           rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src,rustc-codegen-cranelift-preview,llvm-tools-preview,rustfmt,clippy
