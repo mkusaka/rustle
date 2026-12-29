@@ -1,4 +1,5 @@
 """Check cross-crate CLIF inlining, native fallbacks and both LTO drivers."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -108,6 +109,46 @@ fn main() {
                 raise SystemExit(f"Incorrect CLIF LTO inlining of {leaf} for {mode}")
         if not {"rustle_unchanged", "rustle_shared", "rustle_guarded"}.issubset(symbols):
             raise SystemExit(f"Missing native CLIF LTO definition for {mode}")
+
+    version = subprocess.check_output([compiler, f"-Zcodegen-backend={backend}", "-vV"],
+                                      env=env, text=True, timeout=60)
+    if "(rustle-worker-errors-v1)" in version.split():
+        # Failure must reach the driver as a diagnostic, even from a worker.
+        # Returning a failed module must never produce an executable.
+        def reject(mode, expected, *args):
+            out = Path(tmp, "rejected")
+            result = subprocess.run([*cmd, "--error-format=json", f"-Clto={mode}",
+                                     *args, "-o", out], cwd=tmp, env=env,
+                                    stderr=subprocess.PIPE, text=True, timeout=120)
+            diagnostics = [json.loads(line) for line in result.stderr.splitlines() if line.startswith('{"')]
+            if (result.returncode != 1 or out.exists()
+                    or not any(d.get("level") == "error" and expected in d["message"] for d in diagnostics)):
+                raise SystemExit(f"Incorrect {mode} failure for {expected}: {result.stderr}")
+
+        # Preserve the Rust metadata and corrupt only the private CLIF payload.
+        archive = Path(tmp, "libbroken.rlib")
+        archive.write_bytes(Path(tmp, "libdep.rlib").read_bytes())
+        members = subprocess.check_output(["gcc-ar", "t", archive], cwd=tmp, text=True).splitlines()
+        Path(tmp, "broken.clif").write_bytes(b"truncated")
+        for member in members:
+            if not member.endswith(".o"):
+                continue
+            subprocess.run(["gcc-ar", "x", archive, member], cwd=tmp, check=True, timeout=30)
+            if ".rustle.clif.v3" in subprocess.check_output(["readelf", "-SW", member], cwd=tmp, text=True):
+                subprocess.run(["objcopy", "--update-section", ".rustle.clif.v3=broken.clif", member],
+                               cwd=tmp, check=True, timeout=30)
+                subprocess.run(["gcc-ar", "r", archive, member], cwd=tmp, check=True, timeout=30)
+                break
+        else:
+            raise SystemExit("Missing CLIF summary in rlib")
+        for mode in ("thin", "fat"):
+            reject(mode, "invalid CLIF symbol", "--extern", "dep=libbroken.rlib",
+                   "--extern", "other=libother.rlib", main)
+
+        invalid = Path(tmp, "invalid.rs")
+        invalid.write_text('core::arch::global_asm!(r#".error "rustle-test-error""#); fn main() {}')
+        for mode in ("off", "thin", "fat"):
+            reject(mode, "Failed to assemble", f"-Cincremental=failed-{mode}", invalid)
 
     # Both crates refer to dep. Rustc links it into the dylib, so the
     # executable must use that definition, not absorb a second copy.

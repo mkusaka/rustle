@@ -143,7 +143,7 @@ per checkout if the pinned Rattle tools are missing.
 
 ```bash
 tools/bootstrap.sh
-RUSTLE_AUDIT_RESEED=1 tools/reseed-portable.sh target/seed target/rebuilt
+tools/reseed-portable.sh target/seed target/rebuilt
 source tools/activate-portable.sh target/rebuilt/host target/rebuilt/portable
 cargo rustle test --manifest-path examples/hosted/Cargo.toml
 ```
@@ -155,10 +155,10 @@ uses the selected host for build scripts. Native dependencies use GCC and
 GNU binutils. The adapter builds with the pinned Rattle and AnTT tools.
 The Rust source archive and Cargo dependencies are still required.
 
-The optional loader audit records glibc library loads and program starts
+By default the loader audit records glibc library loads and program starts
 in a private temporary directory. It checks for Cargo, rustc, rustdoc,
 the driver and Cranelift and rejects observed LLVM, Clang and LLD use.
-Allow extra temporary space for the traces. This cannot establish the
+Allow extra temporary space for the traces. Set `RUSTLE_AUDIT_RESEED=0` to skip this check. This cannot establish the
 provenance of statically linked code, or observe programs that clear
 the loader environment. It does not cover creation of the seed.
 

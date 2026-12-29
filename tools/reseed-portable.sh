@@ -42,7 +42,8 @@ for name in nm ar ranlib; do
     chmod +x "$work/guard/$name"
 done
 export PATH="$work/guard:$PATH"
-case ${RUSTLE_AUDIT_RESEED:-0} in
+audit=${RUSTLE_AUDIT_RESEED:-1}
+case $audit in
     0) ;;
     1)
         mkdir "$work/trace"
@@ -59,14 +60,19 @@ if [[ -e $work/guard/called ]]; then
     echo 'A build step attempted to use the default toolchain' >&2
     exit 1
 fi
-if [[ ${RUSTLE_AUDIT_RESEED:-0} == 1 ]]; then
+if [[ $audit == 1 ]]; then
     unset LD_DEBUG LD_DEBUG_OUTPUT
     python3 - "$tools/verify-cranelift.py" "$work/trace" <<'PYTHON'
 from pathlib import Path
 import runpy
 import sys
 
-runpy.run_path(sys.argv[1])["audit_loader"](Path(sys.argv[2]), True, rebuilding=True)
+try:
+    runpy.run_path(sys.argv[1])["audit_loader"](Path(sys.argv[2]), True, rebuilding=True)
+except RuntimeError as error:
+    raise SystemExit(str(error)) from None
+except OSError:
+    raise SystemExit("Could not inspect the host rebuild loader traces") from None
 print("Staged host and portable product passed the loader audit.")
 PYTHON
 fi

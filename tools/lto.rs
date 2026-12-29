@@ -674,13 +674,13 @@ fn fat_inner(
     let mut compiled = Vec::new();
     for mut m in local {
         optimize(&mut m.module_llvm, &index)?;
-        compiled.push(AotDriver::codegen(
-            c,
-            &sess.prof,
-            emitter,
-            m,
-            &c.module_config,
-        ));
+        let module = AotDriver::codegen(c, &sess.prof, emitter, m, &c.module_config);
+        if module.object.is_none() {
+            // The shared emitter already has the error. Do not try to
+            // merge a failed CGU or replace its diagnostic with a new one.
+            return Ok(module);
+        }
+        compiled.push(module);
     }
     for (i, bytes) in objects.into_iter().enumerate() {
         compiled.push(native(c, format!("{stem}.upstream.{i}"), &bytes)?);
@@ -774,6 +774,23 @@ pub(super) fn thin(
     paths: &[PathBuf],
     inputs: Vec<ThinLtoInput<AotDriver>>,
 ) -> (Vec<ThinModule<AotDriver>>, Vec<WorkProduct>) {
+    // A fatal unwind here can bypass rustc's shared diagnostic receiver.
+    // Return no work on failure so the driver can report the queued error.
+    match thin_inner(c, exports, paths, inputs) {
+        Ok(modules) => (modules, vec![]),
+        Err(err) => {
+            dcx.err(err);
+            (vec![], vec![])
+        }
+    }
+}
+
+fn thin_inner(
+    c: &CodegenContext,
+    exports: &[String],
+    paths: &[PathBuf],
+    inputs: Vec<ThinLtoInput<AotDriver>>,
+) -> Result<Vec<ThinModule<AotDriver>>> {
     let mut modules = Vec::new();
     let mut module_names = Vec::new();
     let mut index = Index::default();
@@ -784,7 +801,7 @@ pub(super) fn thin(
             buffer: SerializedModule::Local(buffer),
         } = input
         else {
-            dcx.fatal("incremental CLIF ThinLTO is unsupported")
+            return Err("incremental CLIF ThinLTO is unsupported".into());
         };
         let cfg = {
             let guard = buffer.module.lock().unwrap();
@@ -793,11 +810,11 @@ pub(super) fn thin(
             module.module.target_config()
         };
         config = Some(cfg);
-        import(&mut index, buffer.data(), cfg, None).unwrap_or_else(|e| dcx.fatal(e));
+        import(&mut index, buffer.data(), cfg, None)?;
         modules.push(SerializedModule::Local(buffer));
         module_names.push(CString::new(name).unwrap());
     }
-    let cfg = config.unwrap_or_else(|| dcx.fatal("missing local ThinLTO module"));
+    let cfg = config.ok_or("missing local ThinLTO module")?;
     let stem = module_names
         .iter()
         .min()
@@ -805,7 +822,7 @@ pub(super) fn thin(
         .to_str()
         .unwrap()
         .to_owned();
-    let objects = dependencies(paths, &mut index, cfg).unwrap_or_else(|e| dcx.fatal(e));
+    let objects = dependencies(paths, &mut index, cfg)?;
     for (i, bytes) in objects.into_iter().enumerate() {
         modules.push(SerializedModule::FromRlib(bytes));
         module_names.push(CString::new(format!("{stem}.upstream.{i}")).unwrap());
@@ -816,15 +833,12 @@ pub(super) fn thin(
         modules,
         module_names,
     });
-    (
-        (0..shared.modules.len())
-            .map(|idx| ThinModule {
-                idx,
-                shared: Arc::clone(&shared),
-            })
-            .collect(),
-        vec![],
-    )
+    Ok((0..shared.modules.len())
+        .map(|idx| ThinModule {
+            idx,
+            shared: Arc::clone(&shared),
+        })
+        .collect())
 }
 
 pub(super) fn emit_thin(
@@ -833,13 +847,15 @@ pub(super) fn emit_thin(
     emitter: &SharedEmitter,
     thin: ThinModule<AotDriver>,
 ) -> CompiledModule {
-    let dcx = DiagCtxt::new(Box::new(emitter.clone()));
     let name = thin.name().to_owned();
     let SerializedModule::Local(buffer) = &thin.shared.modules[thin.idx] else {
-        return native(c, name, thin.data()).unwrap_or_else(|e| dcx.handle().fatal(e));
+        return native(c, name.clone(), thin.data())
+            .unwrap_or_else(|err| rustle_failed_module(emitter, name, ModuleKind::Regular, err));
     };
     let mut m = buffer.module.lock().unwrap().take().unwrap();
-    optimize(&mut m, &thin.shared.data).unwrap_or_else(|e| dcx.handle().fatal(e));
+    if let Err(err) = optimize(&mut m, &thin.shared.data) {
+        return rustle_failed_module(emitter, name, ModuleKind::Regular, err);
+    }
     AotDriver::codegen(
         c,
         prof,

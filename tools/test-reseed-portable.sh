@@ -5,6 +5,10 @@ tools=$(realpath -e "$(dirname "$0")")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cp "$tools"/{reseed-portable,host-seed}.sh "$work/"
+mkdir "$work/tools"
+cp "$tools"/{verify-cranelift,bench-crate}.py "$work/tools/"
+ln -s tools/verify-cranelift.py "$work/verify-cranelift.py"
+unset RUSTLE_AUDIT_RESEED
 cd "$work"
 source ./host-seed.sh
 rustle_unexpected_libraries <<<"LLVMgold-18.so"
@@ -19,6 +23,18 @@ cat >bootstrap-host.sh <<'HOST'
 set -euo pipefail
 [[ $RUSTLE_HOST_SEED == "$EXPECTED_SEED" && $RUSTLE_REBUILD_CARGO == 1 && $RUSTLE_REBUILD_HOST_STD == 1 ]]
 [[ ! -v RUSTLE_STAGE0_CODEGEN && ! -v RUSTC && ! -v CARGO_BUILD_TARGET && ! -v RUSTC_WRAPPER ]]
+if [[ $MODE == success || $MODE == llvm || $MODE == race ]]; then
+    # Miniature ELF fixtures exercise the real glibc loader and audit.
+    mkdir -p fixtures
+    for lib in librustc_driver librustc_codegen_cranelift libLLVM; do
+        echo 'int probe(void){return 0;}' | gcc -fPIC -shared -xc - -o "fixtures/$lib.so"
+    done
+    libs=(fixtures/librustc_driver.so fixtures/librustc_codegen_cranelift.so)
+    if [[ $MODE == llvm ]]; then libs+=(fixtures/libLLVM.so); fi
+    echo 'int main(void){return 0;}' | gcc -xc - -x none -Wl,--no-as-needed "${libs[@]}" -o fixtures/rustc
+    for tool in rustdoc cargo; do cp fixtures/rustc "fixtures/$tool"; done
+    for tool in rustdoc cargo rustc; do "fixtures/$tool"; done
+fi
 if [[ $MODE == success ]]; then
     printf 'int rustle_symbol(void){return 42;}' | gcc -x c -c - -o 'test object.o'
     unset LD_DEBUG_OUTPUT
@@ -72,10 +88,19 @@ run product-fail 12 'seed host' 'output pair'
 run fallback 1 'seed host' 'output pair'
 grep -Fq 'attempted to use the default toolchain' log
 [[ ! -e 'output pair' ]]
+run incomplete 1 'seed host' 'output pair'
+grep -Fq 'missing staged program observations' log
+test ! -e 'output pair'
+run llvm 1 'seed host' 'output pair'
+grep -Fq 'compiler subprocess used LLVM, Clang or LLD (libLLVM)' log
+test ! -e 'output pair'
+RUSTLE_AUDIT_RESEED=0 run unchecked 0 'seed host' unchecked
+test -x unchecked/host/bin/cargo
 run race 1 'seed host' 'output pair'
 rmdir 'output pair'
 run success 0 'seed host' 'output pair'
 [[ $(cat calls) == $'host\nportable' && -x 'output pair/host/bin/cargo' && -d 'output pair/portable' ]]
+grep -Fq 'passed the loader audit' log
 run existing 2 'seed host' 'output pair'
 [[ ! -s calls ]]
 echo 'Portable reseed control flow passed.'

@@ -29,23 +29,33 @@ replace(
             dcx.handle(),""",
     """        let debug_compression = module.module_llvm.debug_compression;
         let merge_asm = module.module_llvm.merge_asm;
-        let mut compiled = compile_cgu(
+        let mut compiled = match compile_cgu(
             prof,
             dcx.handle(),""",
 )
 replace(
-    """        .unwrap_or_else(|err| dcx.handle().fatal(err))
+    """            module.name,
+            module.kind,
+        )
+        .unwrap_or_else(|err| dcx.handle().fatal(err))
     }
 
     fn serialize_module""",
-    """        .unwrap_or_else(|err| dcx.handle().fatal(err));
+    """            module.name.clone(),
+            module.kind,
+        ) {
+            Ok(compiled) => compiled,
+            Err(err) => return rustle_failed_module(shared_emitter, module.name, module.kind, err),
+        };
         // rustc copies only the main object for --emit=obj. Fold assembly
         // into it before caching and don't link the second object again
         // when the caller also asks for --emit=link.
         if merge_asm && let Some(asm) = compiled.global_asm_object.take() {
             let object = compiled.object.as_ref().unwrap();
-            rustle_merge_asm(object, &asm, cgcx.save_temps)
-                .unwrap_or_else(|err| dcx.handle().fatal(format!("merging assembly: {err}")));
+            if let Err(err) = rustle_merge_asm(object, &asm, cgcx.save_temps) {
+                return rustle_failed_module(shared_emitter, compiled.name, compiled.kind,
+                    format!("merging assembly: {err}"));
+            }
         }
         compiled
     }
@@ -53,6 +63,32 @@ replace(
     fn serialize_module""",
 )
 text += r'''
+// The staged backend cannot unwind through every worker frame. Queue the
+// diagnostic and return no artifacts. rustc drains its shared emitter and
+// aborts before it publishes the compilation result.
+fn rustle_failed_module(
+    emitter: &SharedEmitter,
+    name: String,
+    kind: ModuleKind,
+    message: String,
+) -> CompiledModule {
+    // The pinned driver aborts immediately when it receives an ordinary
+    // diagnostic. Its assembly-error channel instead drains the workers
+    // first, releasing outstanding incremental session borrows. A dummy
+    // span reports a backend error without claiming a source location.
+    emitter.inline_asm_error(rustc_codegen_ssa::back::write::InlineAsmError {
+        lo: rustc_span::BytePos(0),
+        hi: rustc_span::BytePos(0),
+        level: rustc_errors::Level::Error,
+        msg: message,
+        source: None,
+    });
+    CompiledModule {
+        name, kind, object: None, global_asm_object: None, dwarf_object: None,
+        bytecode: None, assembly: None, llvm_ir: None,
+    }
+}
+
 fn rustle_merge_asm(
     object: &std::path::Path,
     asm: &std::path::Path,
@@ -87,8 +123,10 @@ replace('tcx.sess.opts.output_types.contains_key(&OutputType::Object),',
                 || tcx.sess.opts.output_types.contains_key(&OutputType::Assembly)),''')
 replace('        compiled\n    }\n\n    fn serialize_module', '''        if config.emit_asm && merge_asm {
             let output = cgcx.output_filenames.temp_path_for_cgu(OutputType::Assembly, &compiled.name);
-            rustle_emit_asm(compiled.object.as_ref().unwrap(), &output)
-                .unwrap_or_else(|err| dcx.handle().fatal(format!("writing GNU assembly: {err}")));
+            if let Err(err) = rustle_emit_asm(compiled.object.as_ref().unwrap(), &output) {
+                return rustle_failed_module(shared_emitter, compiled.name, compiled.kind,
+                    format!("writing GNU assembly: {err}"));
+            }
             compiled.assembly = Some(output);
         }
         // Emit GNU assembly first. Its section directives describe raw
@@ -115,8 +153,8 @@ replace('        compiled\n    }\n\n    fn serialize_module', '''        if conf
                     Ok(status) => status.to_string(),
                     Err(err) => err.to_string(),
                 };
-                dcx.handle().err(format!("objcopy {option} failed: {reason}"));
-                break;
+                return rustle_failed_module(shared_emitter, compiled.name, compiled.kind,
+                    format!("objcopy {option} failed: {reason}"));
             }
         }
         compiled
