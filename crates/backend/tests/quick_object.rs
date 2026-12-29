@@ -141,3 +141,92 @@ fn dwarf_maps_each_leaf_range_after_linking() {
         }
     }
 }
+
+fn frame_packet(body: u32, returns: &[u32], code: &[u8]) -> Vec<u8> {
+    let mut packet = b"CFI1".to_vec();
+    packet.extend(body.to_le_bytes());
+    packet.extend((returns.len() as u32).to_le_bytes());
+    for pc in returns {
+        packet.extend(pc.to_le_bytes());
+    }
+    packet.extend(code);
+    packet
+}
+
+#[test]
+fn unwind_table_covers_real_returns_and_restores_the_next_block() {
+    let mut code = vec![
+        0x53, 0x55, 0x41, 0x54, 0x41, 0x55, // push rbx, rbp, r12, r13
+        0x48, 0x81, 0xec, 136, 0, 0, 0, // sub rsp,136
+        0x85, 0xff, 0x74, 14, // test edi,edi; je second
+    ];
+    let leave = [
+        0x48, 0x81, 0xc4, 136, 0, 0, 0, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0xc3,
+    ];
+    code.extend(leave);
+    code.extend(leave);
+    let mut object = QuickObject::new();
+    for (name, packet) in [
+        ("_Rframed", frame_packet(13, &[31, 17], &code)),
+        // 0xc3 inside the immediate is not a return.
+        (
+            "_Rconstant",
+            frame_packet(0, &[5], &[0xb8, 0xc3, 0, 0, 0, 0xc3]),
+        ),
+    ] {
+        let (bytes, rows) = quick_object::cfi::decode(&packet).unwrap();
+        let id = object.add(name.into(), false, bytes.to_vec()).unwrap();
+        object.unwind(id, rows).unwrap();
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("quick.o"), object.finish().unwrap()).unwrap();
+    assert!(
+        Command::new("ld.bfd")
+            .args(["--eh-frame-hdr", "-e", "_Rframed", "-o", "quick", "quick.o"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let data = std::fs::read(root.join("quick")).unwrap();
+    let elf = object::File::parse(&*data).unwrap();
+    assert!(elf.section_by_name(".eh_frame_hdr").is_some());
+    let output = Command::new("readelf")
+        .args(["-wf", "quick"])
+        .env("LC_ALL", "C")
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let frames = String::from_utf8(output.stdout).unwrap();
+    for name in ["_Rframed", "_Rconstant"] {
+        let symbol = elf.symbol_by_name(name).unwrap();
+        let start = symbol.address();
+        let end = start + symbol.size();
+        assert!(frames.contains(&format!("pc={start:016x}..{end:016x}")));
+    }
+    assert!(frames.contains("DW_CFA_offset: r6 (rbp) at cfa-24"));
+    assert_eq!(frames.matches("DW_CFA_def_cfa_offset: 176").count(), 1);
+    assert_eq!(frames.matches("DW_CFA_remember_state").count(), 1);
+    assert_eq!(frames.matches("DW_CFA_restore_state").count(), 1);
+    assert_eq!(frames.matches("DW_CFA_same_value: r13").count(), 2);
+}
+
+#[test]
+fn unknown_or_inconsistent_frames_stay_with_cranelift() {
+    let code = [0x53, 0x48, 0x83, 0xec, 16, 0x48, 0x83, 0xc4, 16, 0x5b, 0xc3];
+    assert!(quick_object::cfi::decode(&frame_packet(5, &[5], &code)).is_some());
+    for packet in [
+        vec![],
+        b"CFI1".to_vec(),
+        frame_packet(1, &[1], &[0x90, 0xc3]),
+        frame_packet(1, &[1], &[0x53, 0x5d, 0xc3]),
+        frame_packet(5, &[5, 5], &code),
+        frame_packet(5, &[4], &code),
+        frame_packet(5, &[u32::MAX], &code),
+        frame_packet(5, &[5], &code[..10]),
+    ] {
+        assert!(quick_object::cfi::decode(&packet).is_none());
+    }
+}

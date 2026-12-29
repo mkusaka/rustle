@@ -44,7 +44,7 @@ def check(host, env):
 
         for step, expected in (("plain", 1), ("shifted", 1), ("annotated", 0), ("restored", 1),
                                ("dwarf5", 0), ("dwarf4", 1), ("types", 0), ("profile", 0),
-                               ("force", 0), ("abort", 1), ("multi", 1), ("multi-edit", 1),
+                               ("force", 1), ("abort", 1), ("multi", 1), ("multi-edit", 1),
                                ("release", 1), ("static", 1), ("small", 1), ("global", 0)):
             annotation = ANNOTATED if step == "annotated" else ""
             source = SOURCE.replace("fn regular", annotation + "fn regular")
@@ -108,11 +108,11 @@ mod aux {
                 return [int.from_bytes(raw[i:i+8], "little") for i in range(0, len(raw), 8)]
 
             regular = symbol("regular", "hot_swap" if annotation else ".text")
-            if step in ("force", "abort"):
+            if step in ("plain", "force", "abort", "multi-edit"):
                 frames = run("readelf", "-wf", "quick").stdout
                 covered = any(int(lo, 16) <= regular < int(hi, 16)
                               for lo, hi in re.findall(r"pc=([0-9a-f]+)\.\.([0-9a-f]+)", frames))
-                if covered != (step == "force"):
+                if covered != (step != "abort"):
                     raise SystemExit(f"Incorrect CFI coverage for regular after {step}")
             if expected:
                 line = source[:source.index("fn regular")].count("\n") + 1

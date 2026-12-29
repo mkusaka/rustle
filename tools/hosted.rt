@@ -24,7 +24,12 @@ fn ty(tag: u32) -> Option<Ty> {
 }
 
 fn one(words: &mut Input<'_>, quick: &mut flat::Backend) -> Option<Vec<u8>> {
-    let n = words.below(65)?;
+    // The high bit requests frame metadata. Old RSL2 clients still get
+    // raw code, and the daemon hashes this bit along with the body.
+    let header = words.word()?;
+    let frames = header >= 0x80000000;
+    let n = header & 0x7fffffff;
+    if n > 64 { return None; }
     let argc = words.below(7)?;
     if argc >= n { return None; }
     let mut types = Vec::new();
@@ -135,7 +140,16 @@ fn one(words: &mut Input<'_>, quick: &mut flat::Backend) -> Option<Vec<u8>> {
     let layouts = Layouts::new(&f.generics, &mut &items).ok()?;
     if let Some(result) = quick.compile(symbol(0), &f, &layouts, &Signatures::new())
         && result.code.relocations().is_empty() {
-        return Some(result.code.bytes().to_vec());
+        if !frames { return Some(result.code.bytes().to_vec()); }
+        let mut out = Vec::new();
+        out.extend_from_copies(b"CFI1".as_slice());
+        out.extend_from_copies(&quick.rustle_body().to_le_bytes());
+        out.extend_from_copies(&quick.rustle_returns().to_le_bytes());
+        for i in 0..quick.rustle_returns() {
+            out.extend_from_copies(&quick.rustle_pc(i).to_le_bytes());
+        }
+        out.extend_from_copies(result.code.bytes());
+        return Some(out);
     }
     Some(Vec::new())
 }

@@ -361,6 +361,18 @@ pub fn check_flags<'a>(
         {
             return Err("linker response files are unsupported in Cranelift flags".into());
         }
+        // Cargo passes a configured target linker as its own -C option.
+        // Accept only exact GNU settings and validate every occurrence.
+        if matches!(
+            (key, setting),
+            ("linker", "gcc")
+                | ("linker-flavor", "gcc" | "gnu-cc")
+                | ("linker-features", "-lld")
+                | ("link-self-contained", "n" | "no" | "off" | "-linker")
+                | ("link-arg" | "link-args", "-fuse-ld=bfd")
+        ) {
+            continue;
+        }
         if matches!(
             key,
             "codegen-backend"

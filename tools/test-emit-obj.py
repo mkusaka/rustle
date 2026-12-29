@@ -7,7 +7,7 @@ import sys
 import tempfile
 
 compiler, backend = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
-env = dict(os.environ, RUSTC_BOOTSTRAP="1")
+env = dict(os.environ, RUSTC_BOOTSTRAP="1", LC_ALL="C")
 
 LIB = r"""
 #![no_std]
@@ -230,6 +230,19 @@ int main(void) {
     def run(*args):
         subprocess.run(args, cwd=root, env=env, check=True, timeout=120)
 
+    def check_stack(obj, binary, executable=False):
+        def headers(flag, file):
+            return subprocess.check_output(["readelf", "-W", flag, file], cwd=root,
+                                           env=env, text=True, timeout=30).splitlines()
+
+        notes = [line.partition("]")[2].split() for line in headers("-S", obj)
+                 if line.partition("]")[2].strip().startswith(".note.GNU-stack ")]
+        if len(notes) != 1 or ("X" in "".join(notes[0][6:-3])) != executable:
+            raise SystemExit("Incorrect GNU stack section flags")
+        stacks = [line.split() for line in headers("-l", binary) if line.strip().startswith("GNU_STACK ")]
+        if len(stacks) != 1 or "".join(stacks[0][6:-1]) != ("RWE" if executable else "RW"):
+            raise SystemExit("Incorrect PT_GNU_STACK permissions")
+
     rustc = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024",
              "-Ccodegen-units=1", "-Clinker=gcc", "-Clinker-features=-lld",
              "-Clink-arg=-fuse-ld=bfd"]
@@ -239,6 +252,7 @@ int main(void) {
         if list(root.glob("*.asm.o")) or list(root.glob("*.merged.o")):
             raise SystemExit("Unexpected temporary object after --emit=obj")
         run("gcc", "main.c", "probe.o", "-o", "from-c")
+        check_stack("probe.o", "from-c")
         run(root / "from-c")
         run(*rustc, opt, "caller.rs", "-Clink-arg=probe.o", "-o", "from-rust")
         run(root / "from-rust")
@@ -251,9 +265,26 @@ int main(void) {
             raise SystemExit("incomplete standalone assembly")
         run("as", "--64", "--fatal-warnings", "probe.s", "-o", "roundtrip.o")
         run("gcc", "main.c", "roundtrip.o", "-o", "from-asm")
+        check_stack("roundtrip.o", "from-asm")
         run(root / "from-asm")
         run(*rustc, opt, "caller.rs", "-Clink-arg=roundtrip.o", "-o", "unwind-asm")
         run(root / "unwind-asm")
+
+    # GAS must honor a real stack declaration, but ignore an inactive
+    # directive. Never execute the deliberately executable-stack controls.
+    for mode in ("inactive", "global", "inline"):
+        declaration = r'.pushsection .note.GNU-stack,"x",@progbits' + "\n.popsection"
+        if mode == "inactive":
+            declaration = ".if 0\n" + declaration + "\n.endif"
+        body = f'core::arch::global_asm!(r#"{declaration}"#);'
+        if mode == "inline":
+            body = f'pub fn note() {{ unsafe {{ core::arch::asm!(r#"{declaration}"#); }} }}'
+        (root / "stack.rs").write_text("#![no_std]\npub fn emitted() -> u32 { 42 }\n" + body + "\n")
+        run(*rustc, "--crate-type=lib", "--emit=obj,asm", "-Cpanic=abort", "stack.rs")
+        run("as", "--64", "--fatal-warnings", "stack.s", "-o", "stack-asm.o")
+        for obj in ("stack.o", "stack-asm.o"):
+            run("ld.bfd", "-shared", obj, "-o", "stack.so")
+            check_stack(obj, "stack.so", executable=mode != "inactive")
 
     # Mirror the symbol ordering in two independent objects. The distinct
     # .L signatures must survive, while the shared strong definition must

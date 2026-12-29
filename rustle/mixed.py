@@ -32,8 +32,8 @@ def symbols(data, relocatable):
     sections = [unpack("IIQQQQIIQQ", start + stride*i) for i in range(count)]
     table, = [s for s in sections if s[1] == 2]
     if relocatable:
-        # Quick may reference text from DWARF. The linker writes only to
-        # debug data, which is compared byte for byte along with its RELAs.
+        # Keep all debug and unwind records and their RELAs in the key.
+        # Quick text itself must remain free of linker writes.
         for rel in sections:
             if rel[1] not in (4, 9):
                 continue
@@ -41,15 +41,34 @@ def symbols(data, relocatable):
             check(rel[9] == 24 and rel[5] % 24 == 0 and rel[4]+rel[5] <= len(data))
             target = sections[rel[7]]
             names = sections[unpack("H", 62)[0]]
-            check(target[1] == 1 and target[2] == 0 and names[1] == 3)
+            check(target[1] == 1 and names[1] == 3)
             check(target[4]+target[5] <= len(data) and names[4]+names[5] <= len(data))
             begin = names[4] + target[0]
             end = data.index(b"\0", begin, names[4]+names[5])
-            check(data[begin:end] in (b".debug_info", b".debug_line"))
+            frames = data[begin:end] == b".eh_frame"
+            if frames:
+                check(target[2] == 2 and target[8] == 8)
+            else:
+                check(target[2] == 0 and data[begin:end] in (b".debug_info", b".debug_line"))
             for pos in range(rel[4], rel[4]+rel[5], 24):
-                offset, kind, symbol = unpack("QII", pos)
-                check(kind in (1, 10) and 0 < symbol < table[5]//24)
-                check(offset + (8 if kind == 1 else 4) <= target[5])
+                offset, kind, symbol, addend = unpack("QIIq", pos)
+                check(0 < symbol < table[5]//24)
+                if not frames:
+                    check(kind in (1, 10) and offset + (8 if kind == 1 else 4) <= target[5])
+                    continue
+                # Only a PC32 initial-location field referencing the beginning
+                # of a Quick text section. A changed CFA program forces relink.
+                check(kind == 2 and addend == 0 and offset >= 32 and offset % 8 == 0)
+                check(offset + 9 <= target[5])
+                length, cie, initial, size, aug = unpack("IIIIB", target[4]+offset-8)
+                check(cie == offset-4 and initial == aug == 0)
+                check(length >= 13 and offset-4+length <= target[5])
+                _, info, _, sh, value, _ = unpack("IBBHQQ", table[4]+24*symbol)
+                check(info == 3 and value == 0 and 0 < sh < count)
+                text = sections[sh]
+                check(text[1] == 1 and text[2] == 6 and text[5] == size)
+                name = names[4] + text[0]
+                check(data[name:name+13] == b".text.rustle.")
     strings = sections[table[6]]
     check(table[9] == 24 and strings[1] == 3)
     for pos in range(table[4], table[4]+table[5], 24):

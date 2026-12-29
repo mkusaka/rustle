@@ -245,8 +245,21 @@ cargo rustle rustc --lib -- -Ctarget-cpu=native -Ccodegen-units=1 --emit=obj=sam
 Use `--bin NAME` to select one binary instead. Cargo handles flags before
 `--` and passes the remainder to rustc. Rustle checks the extra flags before
 compiling and checks the full compiler arguments again in its wrapper.
-Backend, sysroot and linker overrides are rejected. Keep options on the
-command line, since Rustle also rejects compiler and linker response files.
+Backend and sysroot overrides, alternative linkers and response files are
+rejected. Cargo projects can keep a matching target linker configuration.
+
+```toml
+[target.x86_64-unknown-linux-gnu]
+linker = "gcc"
+```
+
+Rustle accepts explicit `-Clinker=gcc`, `-Clinker-flavor=gcc`,
+`-Clinker-features=-lld`, `-Clink-self-contained=no` and
+`-Clink-arg=-fuse-ld=bfd` in compiler and doctest flags. These settings
+retain the GNU linker path. Each occurrence is checked, including options
+forwarded through `--doctest-build-arg`. Combining `+lld` with `-lld` is
+rejected even if the final option disables LLD.
+
 The selected CPU affects which machines can run the generated code.
 
 On x86-64 GNU/Linux, a backend with `(rustle-static-reloc-v1)` accepts

@@ -37,7 +37,65 @@ case ${RUSTLE_FULL_RESERVE:-0} in
     1) ;;
     *) echo "RUSTLE_FULL_RESERVE must be 0 or 1" >&2; exit 2 ;;
 esac
+# Record exact frame boundaries in the disposable Quick source tree.
+# Return points move with cold blocks and jump relaxation, just like
+# references. This changes neither the generated code nor its relocations.
+flat="$tmp/flat"
+cp -RL compiler/backend/codegen/quick/src "$flat"
+sed -i '
+    /^    whole: Vec<u8>,$/a\
+    rustle_returns: Table<Point>,\
+    pub rustle_offsets: Table<u32>,\
+    pub rustle_body: u32,
+    /^            whole: Vec::new(),$/a\
+            rustle_returns: Table::new(),\
+            rustle_offsets: Table::new(),\
+            rustle_body: 0,
+    /^        self.rare.clear();$/a\
+        self.rustle_returns.clear();\
+        self.rustle_offsets.clear();
+    /^        let relocations = finish::relocations/i\
+        for index in 0..self.rustle_returns.len() {\
+            let pc = outline::moved(&laid.starts, &self.jumps, self.rustle_returns.item(index));\
+            self.rustle_offsets.push(finish::offset(&self.routes.jumps, pc));\
+        }
+' "$flat/encode.rt"
+cat >> "$flat/encode.rt" <<'RT'
+
+impl Encoder {
+    pub fn rustle_enter(&mut self) {
+        self.rustle_body = self.bytes.len() as u32;
+    }
+
+    pub fn rustle_leave(&mut self) {
+        let pc = self.here();
+        self.rustle_returns.push(pc);
+    }
+}
+RT
+sed -i -e 's/^    starts: Table<Point>,/    pub starts: Table<Point>,/' \
+       -e 's/^fn moved(/pub fn moved(/' "$flat/encode/outline.rt"
+sed -i 's/^fn offset(/pub fn offset(/' "$flat/encode/finish.rt"
+sed -i '/^        frame::prologue(self);$/a\        self.out.rustle_enter();' "$flat/emit.rt"
+sed -i '/^    move_rsp(e.out, ADD, e.frame.size);$/i\    e.out.rustle_leave();' "$flat/emit/frame.rt"
+cat >> "$flat/lib.rt" <<'RT'
+
+impl Backend {
+    pub fn rustle_body(&self) -> u32 { self.encoder.rustle_body }
+    pub fn rustle_returns(&self) -> u32 { self.encoder.rustle_offsets.len() }
+    pub fn rustle_pc(&self, i: u32) -> u32 { self.encoder.rustle_offsets.item(i) }
+}
+RT
+for marker in 'self.rustle_offsets.push(' 'self.rustle_returns.clear();' \
+              'self.out.rustle_enter();' 'e.out.rustle_leave();'; do
+    if [[ $(grep -Fh "$marker" "$flat/encode.rt" "$flat/emit.rt" "$flat/emit/frame.rt" | wc -l) != 1 ]]; then
+        echo "unexpected Quick frame layout, check the pinned Rattle source" >&2
+        exit 1
+    fi
+done
+
 inputs=()
+patched_quick=0
 for crate in $({ crates compiler/cli/verified; crates compiler/backend/build/objects; } | awk '!seen[$0]++'); do
     [[ $crate != compiler/cli/verified ]] || continue
     file=$(root "$crate")
@@ -46,12 +104,22 @@ for crate in $({ crates compiler/cli/verified; crates compiler/backend/build/obj
         [[ $file == compiler/limits/src/lib.rt ]] || { echo "unexpected limits root" >&2; exit 1; }
         file="$tmp/limits/lib.rt"
     fi
+    # This target's Bazel label ends in :flat. Match the resolved root
+    # instead of assuming its directory is the full crate label.
+    if [[ $file == compiler/backend/codegen/quick/src/lib.rt ]]; then
+        file="$flat/lib.rt"
+        patched_quick=1
+    fi
     spec="$(name "$crate")=$file"
     for dep in $(dependencies "$crate"); do
         spec+=",$(name "$dep")"
     done
     inputs+=("$spec")
 done
+if [[ $patched_quick != 1 ]]; then
+    echo "missing Quick crate in Rattle build graph" >&2
+    exit 1
+fi
 cp "$adapter" "$tmp/main.rt"
 cp "$(dirname "$adapter")/hosted.rt" "$tmp/hosted.rt"
 inputs+=("rustle_adapter=$tmp/main.rt,core,std,base,cli,codegen,limits,mir,backend,pool,objects,mir_library,link,o3_worker,flat,layout,x64_backend")

@@ -111,10 +111,6 @@ fn quick(leaves: &[leaf::Leaf], path: &Path) -> io::Result<Vec<Vec<u8>>> {
 fn plain_codegen(s: &Session) -> bool {
     let cg = &s.opts.cg;
     let opts = &s.opts.unstable_opts;
-    // Respect explicit requests even on targets whose normal panic policy
-    // already enables tables. Quick does not yet supply frame metadata.
-    #[allow(rustc::bad_opt_access)]
-    let force_tables = cg.force_unwind_tables == Some(true);
     !cg.linker_plugin_lto.enabled()
         // Quick leaves have no code relocations, so both PIC and static
         // callers can use them under the default x64 small code model.
@@ -122,7 +118,6 @@ fn plain_codegen(s: &Session) -> bool {
         && cg.jump_tables
         && !s.instrument_coverage()
         && cg.force_frame_pointers == FramePointer::MayOmit
-        && !force_tables
         && opts.cf_protection == CFProtection::None
         && opts.function_return == FunctionReturn::Keep
         && !opts.indirect_branch_cs_prefix
@@ -183,11 +178,16 @@ fn partition(tcx: TyCtxt<'_>, (): ()) -> MonoItemPartitions<'_> {
         )
         && s.opts.cg.profile_use.is_none()
     {
+        let unwind = s.must_emit_unwind_tables();
         let mut items = vec![];
         let mut leaves = vec![];
         for unit in parts.codegen_units {
             for (&item, &data) in unit.items() {
-                if let Some(leaf) = leaf::lower(tcx, item, data) {
+                if let Some(mut leaf) = leaf::lower(tcx, item, data) {
+                    if unwind {
+                        // Request the adapter's post-layout frame boundaries.
+                        leaf.words[0] |= 1 << 31;
+                    }
                     leaves.push(leaf);
                     items.push(item);
                 }
@@ -204,12 +204,26 @@ fn partition(tcx: TyCtxt<'_>, (): ()) -> MonoItemPartitions<'_> {
                 if code.is_empty() {
                     continue;
                 }
+                let (code, rows) = if unwind {
+                    let Some((bytes, rows)) = super::quick_object::cfi::decode(&code) else {
+                        // Unknown frame shapes must stay in the original CGU.
+                        continue;
+                    };
+                    (bytes.to_vec(), Some(rows))
+                } else {
+                    (code, None)
+                };
                 if !selected.insert(item) {
                     s.dcx().fatal("Rustle: duplicate Quick symbol");
                 }
                 let section = object
                     .add(f.name, f.hidden, code)
                     .unwrap_or_else(|e| s.dcx().fatal(format!("Rustle: {e}")));
+                if let Some(rows) = rows {
+                    object
+                        .unwind(section, rows)
+                        .unwrap_or_else(|e| s.dcx().fatal(format!("Rustle: {e}")));
+                }
                 if s.opts.debuginfo != rustc_session::config::DebugInfo::None
                     && let rustc_middle::mono::MonoItem::Fn(instance) = item
                 {

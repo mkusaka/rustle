@@ -14,8 +14,23 @@ body = text[text.index("\n", start) + 1:fallback]
 text = text[:start] + "".join(line[4:] for line in body.splitlines(True)) + text[end:]
 start = text.index("            target: match &sess.opts.target_triple {")
 end = text.index("            },\n", start) + len("            },\n")
-text = text[:start] + text[end:]
-text = text.replace("    target: String,\n", "")
+text = text[:start] + """            elf_stack_note: sess.target.arch == rustc_target::spec::Arch::X86_64
+                && sess.target.os == rustc_target::spec::Os::Linux,
+""" + text[end:]
+text = text.replace("    target: String,\n", "    elf_stack_note: bool,\n")
+# The ordinary Cranelift object already declares a non-executable stack.
+# GNU as writes a separate object. Let GAS check the actual section symbol
+# after macros and conditionals, preserving a user-requested executable stack.
+anchor = "    // Assemble `global_asm`"
+if text.count(anchor) != 1:
+    raise SystemExit("Unexpected GNU assembly input")
+text = text.replace(anchor, r'''    if config.elf_stack_note {
+        global_asm.push_str(
+            ".ifndef \".note.GNU-stack\"\n.section .note.GNU-stack,\"\",@progbits\n.endif\n",
+        );
+    }
+
+''' + anchor)
 if "codegen-backend=llvm" in text or "config.target" in text:
     raise SystemExit("Unexpected assembler target dependency")
 path.write_text(text)

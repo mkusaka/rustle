@@ -1,5 +1,7 @@
 //! The Quick adapter supplies complete, relocation-free x86-64 functions.
 //! Keep each function independently discardable by the ELF linker.
+#[path = "quick_cfi.rs"]
+pub(super) mod cfi;
 #[path = "quick_dwarf.rs"]
 mod dwarf;
 use object::write::{Object, SectionId, Symbol, SymbolSection};
@@ -8,12 +10,13 @@ use object::{
 };
 use std::io;
 
-pub(super) struct QuickObject(Object<'static>, Option<dwarf::Sections>);
+pub(super) struct QuickObject(Object<'static>, Option<dwarf::Sections>, Option<SectionId>);
 
 impl QuickObject {
     pub(super) fn new() -> Self {
         Self(
             Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little),
+            None,
             None,
         )
     }
@@ -53,6 +56,10 @@ impl QuickObject {
             flags: SymbolFlags::None,
         });
         Ok(section)
+    }
+
+    pub(super) fn unwind(&mut self, section: SectionId, rows: Vec<u8>) -> io::Result<()> {
+        cfi::append(&mut self.0, &mut self.2, section, rows)
     }
 
     pub(super) fn source(

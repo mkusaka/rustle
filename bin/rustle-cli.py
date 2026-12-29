@@ -202,6 +202,14 @@ def check_clif_flags(flags, env, *, rustdoc=False):
         if (key in ("link-arg", "link-args", "pre-link-arg", "pre-link-args")
                 and any(arg.startswith("@") for arg in setting.replace(",", " ").split())):
             raise Error("linker response files are unsupported in Cranelift flags")
+        # Cargo can supply an explicit target linker. Validate each option
+        # separately, including the arguments forwarded to doctest compilers.
+        if ((key == "linker" and setting == "gcc")
+                or (key == "linker-flavor" and setting in ("gcc", "gnu-cc"))
+                or (key == "linker-features" and setting == "-lld")
+                or (key == "link-self-contained" and setting in ("n", "no", "off", "-linker"))
+                or (key in ("link-arg", "link-args") and setting == "-fuse-ld=bfd")):
+            continue
         if (key in ("codegen-backend", "linker", "linker-flavor", "linker-features",
                     "link-self-contained", "llvm-args")
                 or "-fuse-ld=" in value or "--ld-path=" in value):

@@ -20,6 +20,9 @@ class RustdocFlags(unittest.TestCase):
         env = dict(RUSTLE_CLIF_BACKEND="clif", RUSTLE_CLIF_PANIC="abort")
         arg = "--doctest-build-arg"
         for flags in ([arg], [arg + "=-Zcodegen-backend=other"],
+                      [arg + "=-C", arg + "=linker_features=-lld,+lld"],
+                      [arg + "=-Clinker=gcc", arg + "=-Clinker=clang"],
+                      [arg + "=-Clink-self-contained=+linker"],
                       [arg + "=-Z", arg + "=codegen_backend=other"],
                       [arg, "--codegen", arg, "linker=other"],
                       [arg + "=--codegen=instrument-coverage"],
@@ -28,9 +31,11 @@ class RustdocFlags(unittest.TestCase):
                       [arg + "=-Cpanic=unwind"], [arg + "=--sysroot=other"], [arg + "=@file"]):
             with self.subTest(flags=flags), self.assertRaises(cli["Error"]):
                 cli["clif_flags"](flags, env, rustdoc=True)
-        flags = [arg + "=--cfg=example"]
+        flags = [arg + "=--cfg=example", arg + "=-C", arg + "=linker_features=-lld",
+                 arg + "=-Clink-self-contained=no", arg + "=-Clink-arg=-fuse-ld=bfd"]
         cli["clif_flags"](flags, env, rustdoc=True)
         self.assertIn(arg + "=--cfg=example", flags)
+        self.assertIn(arg + "=-Clink-self-contained=no", flags)
         self.assertIn("-Zcodegen-backend=clif", flags)
 
 
@@ -960,6 +965,18 @@ fn unwind() { panic!("expected"); }
                 self.assertEqual(result.returncode, 0)
                 self.assertTrue(result.stdout.startswith("-Zcodegen-backend=clif "))
             for markers, flags, success in (
+                ("", ["-C", "linker=gcc", "--codegen=linker_flavor=gnu-cc",
+                      "-Clinker-features=-lld", "-Clink_self_contained=-linker",
+                      "-Clink-args=-fuse-ld=bfd"], True),
+                ("", ["-Clinker=clang", "-Clinker=gcc"], False),
+                ("", ["-Clinker=path/gcc"], False),
+                ("", ["-Clinker-flavor=gnu-lld-cc"], False),
+                ("", ["-Clinker-features=+lld,-lld"], False),
+                ("", ["--codegen", "linker_features=-lld,+lld"], False),
+                ("", ["-Clink-self-contained=+linker"], False),
+                ("", ["-Clink-self-contained=no", "-Clink-self-contained=yes"], False),
+                ("", ["-Clink-args=-fuse-ld=bfd -fuse-ld=lld"], False),
+                ("", ["-Clink-arg=-fuse-ld=bfd", "-Clink-arg=--ld-path=ld.lld"], False),
                 ("(rustle-lsan-v1)", ["-Zsanitizer=leak", "-Zexternal-clangrt",
                                        "-Zpre-link-arg=-Wl,--push-state,--no-as-needed,-l:liblsan.so,--pop-state"], True),
                 ("(rustle-lsan-v1)-suffix", ["-Zsanitizer=leak"], False),
@@ -1135,6 +1152,31 @@ fn unwind() { panic!("expected"); }
                                             text=True, capture_output=True, timeout=15)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertTrue("Cranelift does not support" in result.stderr)
+
+    def test_explicit_gnu_linker_and_doctest(self):
+        self.require_clif()
+        triple = "x86_64-unknown-linux-gnu"
+        config = self.root / ".cargo/config.toml"
+        config.parent.mkdir()
+        config.write_text(f'[target.{triple}]\nlinker = "gcc"\n')
+        source = self.root / "src/lib.rs"
+        source.write_text("""/// ```
+/// assert_eq!(clif_app::answer(), 42);
+/// ```
+pub fn answer() -> u8 { 42 }
+""")
+        original = (config.read_bytes(), source.read_bytes())
+        flags = "-Clinker-flavor=gcc -Clinker-features=-lld -Clink-self-contained=no -Clink-arg=-fuse-ld=bfd"
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_PYTHON=item, RUSTFLAGS=flags,
+                           RUSTDOCFLAGS=flags + " -Zunstable-options --doctest-build-arg=-Clinker-features=-lld")
+                result = self.invoke("run", "--target", triple, **env)
+                self.assertEqual(result.stdout.strip(), "ok")
+                result = self.invoke("test", "--target", triple, "--doc", **env)
+                self.assertIn("1 passed; 0 failed", result.stdout)
+                self.assertTrue("rustle-clif: rustdoc" in result.stderr, "missing rustdoc trace")
+                self.assertEqual(original, (config.read_bytes(), source.read_bytes()))
 
     def test_no_conflicting_codegen(self):
         self.require_clif()

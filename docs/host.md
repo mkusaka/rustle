@@ -428,7 +428,24 @@ explicit `extern "sysv64"` and `extern "win64"` declarations. For Win64
 it reserves the four home slots and mirrors register floating-point
 arguments in the corresponding general registers. A hidden result
 pointer uses the first slot. The checks cover calls from Rust into
-foreign code. Win64 variadic definitions in Rust remain unsupported.
+foreign code. On this target the pinned rustc frontend rejects ordinary
+Rust definitions with `extern "win64"` and `...`. Naked assembly definitions
+can still implement that calling convention.
+
+### Win64 calls with unwinding
+
+On this ELF target, `extern "win64-unwind"` uses the Win64 argument and
+return conventions. The system unwinder still delivers the exception
+payload in RAX and RDX. Rustle uses the System V clobber set for those
+exception edges. The [ABI test](../tools/test-win64-unwind.rs) checks
+normal returns, cleanup order, panic payloads, register preservation and
+a nested call with a hidden result pointer at optimization levels 0 and 3.
+
+**Known control discrepancy.** In the [pinned stock compiler comparison](https://github.com/mkusaka/rustle/actions/runs/52470075861),
+the direct Win64 call that unwinds ran both destructors at level 0.
+At level 3 only the callee's destructor ran. Rustle ran both destructors
+in the expected order at both levels. This difference remains open for
+LLVM parity. This check only covers x86-64 GNU/Linux.
 
 The [extended ABI checks](../tools/ffi-varargs/extended.rs) cover odd-sized
 aggregates, `f16`, `f16b`, `f128` and x86-64 Linux `long double`. Rust's
@@ -448,6 +465,14 @@ expected an XMM register. The 8-byte case passed. For the shorter widths,
 use a scalar or a struct with the same C layout on both sides.
 
 ## ELF data sections and thread-local storage
+
+The [visibility checks](../tools/test-visibility.py) inspect Rust functions
+and statics under default, hidden and protected visibility and link them
+into a shared library. [Weak and ODR definitions](../tools/test-odr.py)
+are also tested against strong definitions. For
+[`available_externally`](../tools/test-available.py), the provider must
+supply any symbol still referenced after optimization. Use `extern_weak`
+on a foreign declaration and `weak` on a replaceable definition.
 
 On this host the [static data checks](../tools/test-const-pool.rs) cover
 named thread-local storage (TLS), an initializer in `.init_array`, and a
