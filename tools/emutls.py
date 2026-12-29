@@ -67,10 +67,10 @@ replace("driver/aot.rs", anchor, """                let symbol = if crate::const
                 module.elf_visibility.push((symbol, item_data.visibility));""")
 # A debugger must not interpret the control object as the variable value.
 # Wrap both the ordinary expression and split-dwarf.py's address index.
-anchor = "        let mut expr = Expression::new();"
-replace("debuginfo/mod.rs", anchor, """        if !crate::constant::rustle_emutls(tcx) || !tcx.is_thread_local_static(def_id) {
-""" + anchor)
-anchor = "        entry.set(gimli::DW_AT_location, AttributeValue::Exprloc(expr));"
+anchor = "\n        let mut expr = Expression::new();"
+replace("debuginfo/mod.rs", anchor, """
+        if !crate::constant::rustle_emutls(tcx) || !tcx.is_thread_local_static(def_id) {""" + anchor)
+anchor = "\n        entry.set(gimli::DW_AT_location, AttributeValue::Exprloc(expr));"
 replace("debuginfo/mod.rs", anchor, anchor + "\n        }")
 # Assembly symbol operands cannot represent a call to resolve a TLS slot.
 anchor = "            InlineAsmOperand::SymStatic { def_id } => {"
