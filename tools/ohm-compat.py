@@ -48,6 +48,29 @@ def sections(source):
     return source
 
 
+def arguments(source):
+    # Ohm encodes unsized values in Indirect.meta_attrs. Do not let a
+    # fat pointer reuse a thin pointer's stack slot in either direction.
+    source = replace(source, "PassMode::Indirect { .. } | PassMode::IndirectUnsized { .. }",
+                     "PassMode::Indirect { .. }")
+    mode = "mode: IndirectMode::Pointer,"
+    if source.count(mode) != 2:
+        raise SystemExit("Unexpected Ohm indirect tail argument modes")
+    return source.replace(mode, mode + " meta_attrs: None,")
+
+
+def coverage(source):
+    # Old rustdoc passes a local PathBuf. Apply the same scope-aware path
+    # mapping as rustc does for normal source files before emitting bytes.
+    anchor = "let (source, offset) = match &file.name {"
+    source = replace(source, anchor, "let doctest;\n    " + anchor)
+    return replace(source, "rustc_span::FileName::DocTest(source, offset) => (source, *offset),",
+                   """rustc_span::FileName::DocTest(source, offset) => {
+            doctest = map.path_mapping().to_real_filename(map.working_dir(), source.as_path());
+            (&doctest, *offset)
+        },""")
+
+
 def patch(root):
     src = root / "src"
     abi = src / "abi/mod.rs"
@@ -68,7 +91,10 @@ def patch(root):
     dwarf = replace(debug.read_text(), "*sh_flags |= object::elf::SHF_EXCLUDE;",
                     "*sh_flags |= u64::from(object::elf::SHF_EXCLUDE);")
     data = sections(unwind.read_text())
-    for dest, source in ((abi, regs), (aot, output), (debug, dwarf), (unwind, data)):
+    base = src / "base.rs"
+    spans = coverage(base.read_text())
+    for dest, source in ((abi, arguments(regs)), (aot, output), (debug, dwarf),
+                         (unwind, data), (base, spans)):
         dest.write_text(source)
 
 

@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # Check the staged Ohm driver and backend in the same private workspace.
 set -euo pipefail
+driver=0
+if [[ ${1:-} == --driver ]]; then
+    driver=1
+    shift
+fi
 if (( $# != 2 )) || [[ ! -d $1 || -e $2 || -L $2 ]]; then
-    echo "Usage: tools/check-ohm-build.sh OHM_SOURCE NEW_BUILD_DIR" >&2
+    echo "Usage: tools/check-ohm-build.sh [--driver] OHM_SOURCE NEW_BUILD_DIR" >&2
     exit 2
 fi
 tools=$(realpath -e "$(dirname "$0")")
@@ -21,6 +26,9 @@ else
     rustle_use_stage0_clif "$sysroot" "$plugin"
 fi
 cd "$work"
+# A docs workspace must not inherit compiler-only feature resolution.
+OHM_SOURCE="$src" python3 "$tools/../tests/test_ohm_relink.py"
+python3 "$tools/stage-ohm-rustdoc.py" "$src" "$work/docs"
 mkdir -p compiler-src/library compiler-src/tests/ui/attributes
 cp -R "$src/compiler" compiler-src/
 cp -R "$src/library/proc_macro" compiler-src/library/
@@ -69,6 +77,32 @@ export CFG_COMPILER_HOST_TRIPLE="$host" CFG_DEFAULT_CODEGEN_BACKEND=cranelift RU
 export RUSTC_BOOTSTRAP=rustc_macros
 export CARGO_ENCODED_RUSTFLAGS=$'-Awarnings\x1f-Zunstable-options'
 cargo=(rustle_with_gnu_tools "$host" "$sysroot/bin/cargo")
+"${cargo[@]}" metadata --locked --format-version 1 --manifest-path docs/Cargo.toml --filter-platform "$host" >/dev/null
 args=(--manifest-path compiler-src/Cargo.toml --locked --features rustc_codegen_cranelift/unwinding,rustc_codegen_cranelift/inline_asm_sym)
 "${cargo[@]}" metadata "${args[@]}" --format-version 1 --filter-platform "$host" | python3 "$tools/stage-codegen.py"
 "${cargo[@]}" check --keep-going "${args[@]}" -j "${JOBS:-3}" -p rustc-main -p rustc_codegen_cranelift
+
+if (( !driver )); then
+    echo "Checked the Ohm driver and backend sources. No host was built."
+    exit 0
+fi
+"${cargo[@]}" build "${args[@]}" -j "${JOBS:-3}" -p rustc-main -p rustc_codegen_cranelift
+out="$work/target/debug"
+root="$work/driver"
+lib="$root/lib/rustlib/$host"
+mkdir -p "$lib/lib" "$lib/codegen-backends" "$root/bin"
+ln "$out/rustc-main" "$root/bin/rustc"
+plugin="$lib/codegen-backends/librustc_codegen_cranelift-$CFG_RELEASE.so"
+ln "$out/librustc_codegen_cranelift.so" "$plugin"
+# The running compiler needs its seed runtime. Never expose the seed
+# rlibs to target code compiled by the fork's different rustc ABI.
+cp "$sysroot/lib/rustlib/$host/lib"/libstd-*.so "$root/lib/"
+shopt -s nullglob
+for path in "$out"/build/*/*/out/lib*.{rmeta,so}; do
+    [[ $path == */librustc_codegen_cranelift* ]] && continue
+    ln "$path" "$lib/lib/"
+done
+shopt -u nullglob
+ln "$lib/lib"/librustc_driver*.so "$root/lib/"
+"$tools/smoke-ohm-host.sh" --driver-only "$root"
+LD_LIBRARY_PATH="$root/lib:$lib/lib" "$root/bin/rustc" -vV >"$plugin.rustc-version"
