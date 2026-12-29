@@ -84,6 +84,17 @@ env -i TMPDIR="$tmp" HOME="$tmp/home" PATH="$tmp/guard:/usr/bin:/bin" ROOT="$roo
     stage=doctest
     cargo rustle test --offline --doc >doc
     grep -Fq "1 passed; 0 failed" doc
+    if [[ -f $ROOT/target/host/lib/rustlib/rustle-clippy.json ]]; then
+        stage="relocated Clippy"
+        cp src/lib.rs original.rs
+        echo "pub fn lint(b: bool) -> bool { b == true }" >>src/lib.rs
+        if cargo rustle clippy --offline --lib -- -D clippy::bool_comparison >lint.out 2>lint.log; then
+            exit 1
+        fi
+        grep -Fq "clippy::bool" lint.log
+        mv original.rs src/lib.rs
+        cargo rustle clippy --offline --lib -- -D clippy::bool_comparison >lint.out
+    fi
     stage=coverage
     python3 "$ROOT/tools/coverage.py" --source-root . -o run.info -- cargo rustle test --offline --lib >coverage
     grep -Fxq "SF:src/lib.rs" run.info

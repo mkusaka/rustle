@@ -20,7 +20,7 @@ case "${1:-}" in
         exec "$CARGO" "$@" ;;
 esac
 case "${1:-}" in
-    b|build|c|check|d|doc|r|run|t|test|watch|bench|rustc|rustdoc|nextest)
+    b|build|c|check|clippy|d|doc|r|run|t|test|watch|bench|rustc|rustdoc|nextest)
         exec "$product/cargo-rustle" rustle "$@" ;;
     *)
         echo 'Rustle expects a supported subcommand first. Place Cargo options after it.' >&2

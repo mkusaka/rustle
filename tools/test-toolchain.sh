@@ -61,6 +61,9 @@ if RUSTLE_MODE=invalid proxy build --offline >stdout 2>mode-log; then
     exit 1
 fi
 grep -Fq 'unknown RUSTLE_MODE' mode-log
+if [[ -f $host/lib/rustlib/rustle-clippy.json ]]; then
+    proxy clippy --offline --all-targets -- -D clippy::bool_comparison >stdout 2>clippy-log
+fi
 source "$repo/tools/check-shared-std.sh"
 rustle_check_shared_std proxy "$product" "$tmp"
 # Only this temporary rustup home gets a default.
