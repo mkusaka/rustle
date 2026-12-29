@@ -38,6 +38,30 @@ parallelism. For a local source archive, set `RUSTLE_HOST_ARCHIVE` to the
 matching `rustc-nightly-src.tar.xz`. The bootstrap checks its SHA-256 and
 commit even when it is supplied locally.
 
+## Start with Cranelift code generation
+
+When a Rustle host is unavailable, the pinned nightly can bootstrap the
+first compiler with Cranelift. Install the preview component as well as
+rustc-dev and rust-src. Start with fresh output directories.
+
+```bash
+rustup component add --toolchain nightly-2026-11-13 rustc-codegen-cranelift-preview
+tools/build-cranelift.sh
+RUSTLE_STAGE0_CLIF=target/tools/librustc_codegen_cranelift.so tools/bootstrap-host.sh
+tools/build-portable.sh
+```
+
+The shipped preview normally starts a second rustc to assemble code with
+LLVM. A temporary compiler driver recognizes that specific request and
+passes the assembly to GNU as. The new plugin uses GNU as directly.
+The host builder checks the plugin's compiler stamp and assembler support.
+It builds host std and the compiler with that plugin. The resulting
+compiler builds rustdoc and Cargo. Both library and Cargo rebuilds default
+to enabled on this path. Use the resulting host as the seed for subsequent
+builds. The initial nightly driver still loads libLLVM and uses prebuilt
+dependencies. This route therefore still needs LLVM installed at stage zero.
+CI branches starting with `ci/first-clif-` exercise this configuration.
+
 ## Rebuild from a staged host
 
 An existing Rustle host from the pinned revision can compile another host

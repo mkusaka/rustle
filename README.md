@@ -222,6 +222,15 @@ The Cargo wrapper checks the backend version before enabling each option.
   dependencies keep their original protection settings. A whole-program
   protection claim requires rebuilding the dependencies and sysroot too.
 
+Cranelift currently writes DWARF into the object itself. With debug
+information enabled, Rustle rejects `-Csplit-debuginfo=packed` and
+`unpacked` on code generation requests. Use `-Csplit-debuginfo=off`
+or Cargo's `split-debuginfo = "off"`. Metadata checks still work.
+
+The patched compiler honors `-Cjump-tables=no` for integer matches and
+inline assembly label dispatch. It uses full-width direct comparisons for
+128-bit match keys even when jump tables are enabled.
+
 The backend checks unsupported instrumentation even for direct compiler
 invocations. Cargo and freshly bootstrapped Rustle hosts also reject an explicit
 request for embedded LLVM bitcode. With a stock rustc and a standalone

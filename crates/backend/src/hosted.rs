@@ -108,6 +108,24 @@ impl CodegenBackend for Hosted {
     fn init(&mut self, s: &EarlySession) -> CodegenBackendInit {
         if self.0.name() == "cranelift" {
             let cg = &s.opts.cg;
+            use rustc_session::config::{DebugInfo, OutputType};
+            use rustc_target::spec::SplitDebuginfo;
+            // The full Session accessor is unavailable at init. Match its
+            // default resolution before rustc writes any requested metadata.
+            #[allow(rustc::bad_opt_access)]
+            let split = cg.split_debuginfo.unwrap_or(s.target.split_debuginfo);
+            if split != SplitDebuginfo::Off
+                && s.opts.debuginfo != DebugInfo::None
+                && s.opts.output_types.keys().any(|kind| {
+                    matches!(
+                        kind,
+                        OutputType::Exe | OutputType::Object | OutputType::Assembly
+                    )
+                })
+            {
+                s.dcx()
+                    .fatal("Cranelift does not support split DWARF. Use -Csplit-debuginfo=off");
+            }
             if cg.linker_plugin_lto.enabled()
                 || cg.profile_use.is_some()
                 || !matches!(

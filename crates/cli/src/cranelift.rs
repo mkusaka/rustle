@@ -223,12 +223,31 @@ pub fn check_flags<'a>(flags: &'a [String], abort: bool, version: &str) -> Resul
     if target.is_some_and(|t| t != TARGET) {
         return Err("unsupported target".into());
     }
+    // Host build scripts and older Cranelift plugins can bypass the hosted
+    // backend. Apply the last debug setting and keep metadata checks usable.
+    let mut debug = false;
+    let mut split = false;
+    let mut emits_code = None;
     for (i, arg) in flags.iter().enumerate() {
+        if arg == "--g"
+            || arg.strip_prefix('-').is_some_and(|s| {
+                s.chars()
+                    .take_while(|c| "hgOVv".contains(*c))
+                    .any(|c| c == 'g')
+            })
+        {
+            debug = true;
+        }
         let emit = if i > 0 && flags[i - 1] == "--emit" {
             Some(arg.as_str())
         } else {
             arg.strip_prefix("--emit=")
         };
+        if let Some(kinds) = emit {
+            *emits_code.get_or_insert(false) |= kinds
+                .split(',')
+                .any(|item| matches!(item.split('=').next(), Some("asm" | "obj" | "link")));
+        }
         if let Some(kinds) = emit
             && !(i == 5 && autocfg_probe(flags))
             && kinds.split(',').any(|item| {
@@ -251,6 +270,11 @@ pub fn check_flags<'a>(flags: &'a [String], abort: bool, version: &str) -> Resul
         let (key, setting) = value.split_once('=').unwrap_or((value, ""));
         let normalized = key.replace('_', "-");
         let key = normalized.as_str();
+        match key {
+            "debuginfo" => debug = !matches!(setting, "0" | "none"),
+            "split-debuginfo" => split = matches!(setting, "packed" | "unpacked"),
+            _ => {}
+        }
         if matches!(
             key,
             "link-arg" | "link-args" | "pre-link-arg" | "pre-link-args"
@@ -314,6 +338,8 @@ pub fn check_flags<'a>(flags: &'a [String], abort: bool, version: &str) -> Resul
             "instrument-mcount" => {
                 !disabled && (!mcount || !matches!(setting, "" | "y" | "yes" | "on" | "true"))
             }
+            "codegen-emit-retag" => true,
+            "jump-tables" => disabled && !has("(rustle-switch-v1)"),
             "instrument-xray" => !disabled && setting != "never",
             "instrument-coverage" => !disabled && setting != "0",
             "debuginfo-compression" => {
@@ -343,6 +369,9 @@ pub fn check_flags<'a>(flags: &'a [String], abort: bool, version: &str) -> Resul
         if abort && value == "panic=unwind" {
             return Err("Cranelift abort mode conflicts with panic=unwind".into());
         }
+    }
+    if debug && split && emits_code.unwrap_or(true) {
+        return Err("Cranelift does not support split DWARF. Use -Csplit-debuginfo=off".into());
     }
     Ok(target)
 }

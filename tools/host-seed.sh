@@ -69,3 +69,45 @@ rustle_copy_host_std() {
     done
     cp "$from"/libstd-*.so "$to/"
 }
+
+# The official compiler driver still links libLLVM. Use a locally built
+# Cranelift backend and GNU assembler for code generation until the new
+# compiler can take over. This path must never pass the host seed audit.
+rustle_use_stage0_clif() {
+    local root=$1 plugin=$2 version
+    if [[ ! -f $plugin || ! -f $plugin.rustc-version ]] ||
+       ! cmp -s "$plugin.rustc-version" <("$root/bin/rustc" -vV); then
+        echo "Expected a matching stamped stage0 Cranelift plugin" >&2
+        return 1
+    fi
+    version=$("$root/bin/rustc" "-Zcodegen-backend=$plugin" -vV) || return 1
+    if ! grep -Eq '^Cranelift version: .*[(]rustle-gnu-as-v1[)] ' <<<"$version"; then
+        echo "Expected a patched Rustle stage0 Cranelift plugin" >&2
+        return 1
+    fi
+    # Cargo's wrapper does not intercept build scripts that invoke rustc
+    # by name or through RUSTC. Give both routes the same selection.
+    mkdir "$work/stage0-bin"
+    cat >"$work/stage0-bin/rustc" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+# The backend stamp describes the compiler that loads the plugin.
+if [[ $# == 1 && $1 == -vV ]]; then exec "$RUSTLE_STAGE0_RUSTC" -vV; fi
+selected=0
+for arg; do
+    case $arg in
+        "-Zcodegen-backend=$RUSTLE_BUILD_CLIF") selected=1 ;;
+        *codegen-backend*|*codegen_backend*) echo 'Conflicting stage0 backend' >&2; exit 1 ;;
+    esac
+done
+if (( selected )); then
+    exec "$RUSTLE_STAGE0_RUSTC" "$@" "-Zcodegen-backend=$RUSTLE_BUILD_CLIF"
+fi
+exec "$RUSTLE_STAGE0_WRAPPER" "$RUSTLE_STAGE0_RUSTC" "$@"
+SH
+    chmod +x "$work/stage0-bin/rustc"
+    export RUSTLE_STAGE0_RUSTC="$root/bin/rustc" RUSTLE_STAGE0_WRAPPER="$tools/clif-rustc"
+    export PATH="$work/stage0-bin:$root/bin:$PATH" RUSTC="$work/stage0-bin/rustc"
+    export RUSTLE_SEED_LIB="$root/lib" RUSTLE_BUILD_CLIF="$plugin"
+    export RUSTC_WRAPPER="$tools/host-seed.sh"
+}

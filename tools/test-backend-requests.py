@@ -17,6 +17,7 @@ with tempfile.TemporaryDirectory() as tmp:
            source, "--out-dir", output]
     for flag in (
         "--emit=llvm-ir", "--emit=llvm-bc", "--emit=thin-link-bitcode",
+        "-Zcodegen-emit-retag", "-Zcodegen-emit-retag=no-precise-im,no-precise-pin",
         "-Cremark=all", "-Zlint-llvm-ir", "-Zfunction-return=thunk-extern",
         "-Zindirect-branch-cs-prefix", "-Zretpoline", "-Zretpoline-external-thunk",
         "-Zllvm-target-feature=+avx2",

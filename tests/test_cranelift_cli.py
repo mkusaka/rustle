@@ -766,6 +766,9 @@ extern crate test;
                 self.assertEqual(result.returncode, 0)
                 self.assertTrue(result.stdout.startswith("-Zcodegen-backend=clif "))
             for markers, flags, success in (
+                ("(rustle-switch-v1)", ["-Zcodegen-emit-retag"], False),
+                ("(rustle-switch-v1)", ["-Cjump-tables=no"], True),
+                ("(rustle-ssp-v1)", ["-C", "jump_tables=no"], False),
                 ("(rustle-shstk-v1)", ["-Zcf-protection=return"], True),
                 ("(rustle-shstk-v1)", ["-Zcf-protection=branch"], False),
                 ("(rustle-shstk-v1)", ["-Zcf_protection=full"], False),
@@ -779,6 +782,13 @@ extern crate test;
                 ("(rustle-dwarf-v1)-suffix", ["-Zdebuginfo-compression=zstd"], False),
                 ("(rustle-pfe-v1)", ["-Zdebuginfo-compression=none"], True),
                 ("(rustle-pfe-v1)", ["-Zdebuginfo-compression=zlib"], False),
+                ("", ["-g", "-Csplit-debuginfo=packed"], False),
+                ("", ["-Og", "--codegen", "split_debuginfo=unpacked"], False),
+                ("", ["-C", "debuginfo=limited", "-Csplit-debuginfo=packed", "--emit=obj"], False),
+                ("", ["-Csplit-debuginfo=packed", "-g", "-Cdebuginfo=0"], True),
+                ("", ["-g", "-Csplit-debuginfo=packed", "-Csplit-debuginfo=off"], True),
+                ("", ["-g", "-Csplit-debuginfo=unpacked", "--emit=metadata,dep-info"], True),
+                ("", ["-g", "-Csplit-debuginfo=packed", "--emit=metadata", "--emit", "link"], False),
                 ("(rustle-pfe-v1)", ["-Zemit-stack-sizes"], False),
                 ("(rustle-sizes-v1)", ["-Zpatchable-function-entry=1"], False),
                 ("(rustle-mcount-v1)", ["-Zemit-stack-sizes"], False),

@@ -112,15 +112,19 @@ fn plain_codegen(s: &Session) -> bool {
     let cg = &s.opts.cg;
     let opts = &s.opts.unstable_opts;
     !cg.linker_plugin_lto.enabled()
+        && cg.jump_tables
         && cg.force_frame_pointers == FramePointer::MayOmit
         && cg.force_unwind_tables != Some(true)
         && opts.cf_protection == CFProtection::None
         && opts.function_return == FunctionReturn::Keep
         && !opts.indirect_branch_cs_prefix
+        && opts.codegen_emit_retag.is_none()
         && opts.instrument_mcount == InstrumentMcount::Disabled
         && opts.instrument_xray.is_none()
         && opts.patchable_function_entry == Default::default()
         && opts.debuginfo_compression == rustc_session::config::DebugInfoCompression::None
+        && (s.opts.debuginfo == rustc_session::config::DebugInfo::None
+            || s.split_debuginfo() == rustc_target::spec::SplitDebuginfo::Off)
         && !opts.emit_stack_sizes
         && s.stack_protector() == StackProtector::None
 }

@@ -26,15 +26,18 @@ trap 'rm -rf -- "$tmp"' EXIT
 # An isolated copy prevents Cargo from finding the compiler's parent workspace.
 cp -R "$src" "$tmp/clif"
 python3 "$repo/tools/stage-clif.py" "$tmp/clif"
+source "$repo/tools/host-seed.sh"
 cd "$tmp/clif"
 unset CARGO_ENCODED_RUSTFLAGS RUSTFLAGS RUSTC_WORKSPACE_WRAPPER
 export RUSTC="$root/bin/rustc" RUSTC_WRAPPER="$repo/tools/clif-rustc"
 export RUSTLE_BUILD_CLIF=cranelift CARGO_TARGET_DIR="$tmp/build" CARGO_BUILD_BUILD_DIR="$tmp/build"
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
-# This switch is read at compile time. Otherwise global assembly re-enters
-# rustc with -Zcodegen-backend=llvm even if codegen uses Cranelift.
-export CG_CLIF_FORCE_GNU_AS=1
-cargo "+$toolchain" build --locked --quiet --features unwinding,inline_asm_sym --target "$target" \
+# Assemble the shipped preview's recursive requests with GNU as. The staged
+# compiler itself uses GNU as directly.
+export LD_LIBRARY_PATH="$root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+python3 "$repo/tools/test-stage0-driver.py" "$root" "$tmp"
+RUSTC="$tmp/stage0-driver" rustle_with_gnu_tools "$target" "$root/bin/cargo" \
+    build --locked --quiet --features unwinding,inline_asm_sym --target "$target" \
     -Zembed-metadata=no -j "${JOBS:-2}"
 plugin=$tmp/build/$target/debug/librustc_codegen_cranelift.so
 cat > "$tmp/asm.rs" <<'RUST'
@@ -50,6 +53,19 @@ RUSTLE_BUILD_CLIF="$plugin" "$RUSTC_WRAPPER" "$RUSTC" "$tmp/asm.rs" -o "$tmp/asm
 "$tmp/asm"
 python3 "$repo/tools/verify-clif.py" "$RUSTC" "$plugin"
 "$RUSTC" -vV > "$tmp/version"
+(
+    work=$tmp
+    tools=$repo/tools
+    cp "$tmp/version" "$plugin.rustc-version"
+    rustle_use_stage0_clif "$root" "$plugin"
+    rustc "$tmp/asm.rs" -o "$tmp/direct"
+    "$tmp/direct"
+    "$RUSTC_WRAPPER" "$RUSTC" -vV | grep -q '^Cranelift version:'
+    if "$RUSTC" -Zcodegen-backend=llvm "$tmp/asm.rs" -o "$tmp/unexpected" 2>/dev/null; then
+        echo 'The stage0 wrapper accepted a conflicting backend' >&2
+        exit 1
+    fi
+)
 mv "$tmp/version" "$output.rustc-version"
 mv "$plugin" "$output"
 echo 'Cranelift with unwinding installed. Rebuild the sysroot with RUSTLE_CLIF_BACKEND pointing to this library.'

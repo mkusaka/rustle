@@ -101,9 +101,15 @@ def check_clif_flags(flags, env):
     line = clif_version_line(env.get("RUSTLE_CLIF_VERSION", ""))
     mcount = line.endswith(" (rustle-mcount-v1)")
     markers = line.split()
+    debug = split = False
+    emits_code = None
     for i, flag in enumerate(flags):
+        if flag == "--g" or re.match(r"^-[hgOVv]*g", flag):
+            debug = True
         if flag.startswith("--emit=") or (i and flags[i - 1] == "--emit"):
             kinds = flag.removeprefix("--emit=")
+            emits_code = emits_code or any(item.partition("=")[0] in ("obj", "asm", "link")
+                                           for item in kinds.split(","))
             if any(item.partition("=")[0] in ("llvm-ir", "llvm-bc") for item in kinds.split(",")):
                 raise Error("Cranelift cannot emit LLVM IR or bitcode")
         if flag == "--" or flag.startswith(("--sysroot", "--test-builder", "@")):
@@ -115,6 +121,10 @@ def check_clif_flags(flags, env):
             value = flag
         key, _, setting = value.partition("=")
         key = key.replace("_", "-")
+        if key == "debuginfo":
+            debug = setting not in ("0", "none")
+        elif key == "split-debuginfo":
+            split = setting in ("packed", "unpacked")
         if (key in ("link-arg", "link-args", "pre-link-arg", "pre-link-args")
                 and any(arg.startswith("@") for arg in setting.replace(",", " ").split())):
             raise Error("linker response files are unsupported in Cranelift flags")
@@ -139,6 +149,8 @@ def check_clif_flags(flags, env):
                             "remark", "autodiff", "offload") and setting.strip())
                 or (key == "instrument-mcount" and not disabled
                     and (not mcount or setting not in ("", "yes", "on", "true", "y")))
+                or key == "codegen-emit-retag"
+                or (key == "jump-tables" and disabled and "(rustle-switch-v1)" not in markers)
                 or (key == "instrument-xray" and not disabled and setting != "never")
                 or (key == "instrument-coverage" and not disabled and setting != "0")
                 or (key == "debuginfo-compression" and setting != "none"
@@ -153,6 +165,8 @@ def check_clif_flags(flags, env):
             raise Error(f"Cranelift does not support `{key}`. Remove this flag or select a compatible backend")
         if value == "panic=unwind" and env.get("RUSTLE_CLIF_PANIC") == "abort":
             raise Error("Cranelift abort mode conflicts with panic=unwind")
+    if debug and split and emits_code is not False:
+        raise Error("Cranelift does not support split DWARF. Use -Csplit-debuginfo=off")
     target = option(flags, "--target")
     if target and target != TARGET:
         raise Error("unsupported target")

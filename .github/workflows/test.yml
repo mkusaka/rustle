@@ -91,7 +91,7 @@ jobs:
           PATH="$RUNNER_TEMP:$PATH" PYTHONPATH=tests python3 -m unittest -v test_cranelift_cli test_nextest_cli
   portable:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (inputs.reseed || github.ref == 'refs/heads/ci/reseed' || github.ref == 'refs/heads/ci/reseed-std' || startsWith(github.ref, 'refs/heads/ci/portable-seed-')) && 360 || github.ref == 'refs/heads/ci/optimized' && 180 || 90 }}
+    timeout-minutes: ${{ (inputs.reseed || github.ref == 'refs/heads/ci/reseed' || github.ref == 'refs/heads/ci/reseed-std' || startsWith(github.ref, 'refs/heads/ci/portable-seed-') || startsWith(github.ref, 'refs/heads/ci/first-clif-')) && 360 || github.ref == 'refs/heads/ci/optimized' && 180 || 90 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -104,7 +104,11 @@ jobs:
         run: |
           tools/bootstrap.sh
           tools/test-reseed-portable.sh
-          if [[ "$GITHUB_REF" == refs/heads/ci/portable-seed-* ]]; then
+          if [[ "$GITHUB_REF" == refs/heads/ci/first-clif-* ]]; then
+            rustup component add --toolchain nightly-2026-11-13 rustc-codegen-cranelift-preview
+            tools/build-cranelift.sh
+            RUSTLE_STAGE0_CLIF=target/tools/librustc_codegen_cranelift.so tools/bootstrap-host.sh
+          elif [[ "$GITHUB_REF" == refs/heads/ci/portable-seed-* ]]; then
             CARGO_PROFILE_DEV_OPT_LEVEL=2 tools/bootstrap-host.sh target/seed
             RUSTLE_AUDIT_RESEED=1 tools/reseed-portable.sh target/seed target/rebuilt
             ln -s rebuilt/host target/host

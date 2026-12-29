@@ -32,3 +32,35 @@ with tempfile.TemporaryDirectory() as tmp:
                    cwd=tmp, env=env, check=True, timeout=60)
     if not output.read_bytes().startswith(b"\x7fELF"):
         raise SystemExit("Expected an ELF object when instrumentation is disabled")
+
+    # The GNU linker accepts an empty DWP when Cranelift supplies no
+    # DWARF units. Reject the request before producing an object or link.
+    source.write_text("fn main() {}\n")
+    cmd = [compiler, f"-Zcodegen-backend={backend}", "--crate-type=bin",
+           "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
+           source, "-o", output]
+    for mode in ("packed", "unpacked"):
+        split = f"-Csplit-debuginfo={mode}"
+        output.unlink(missing_ok=True)
+        Path(tmp, "debug.args").write_text(f"-g\n{split}\n")
+        for args in (["@debug.args"], ["-Cdebuginfo=limited", split, "--emit=obj"],
+                     ["-Cdebuginfo=line-tables-only", split, "-Zsplit-dwarf-kind=single"]):
+            result = subprocess.run([*cmd, *args], cwd=tmp, env=env, text=True,
+                                    capture_output=True, timeout=60)
+            if (result.returncode == 0 or output.exists() or list(Path(tmp).glob("*.dw[op]"))
+                    or "-Csplit-debuginfo=off" not in result.stderr):
+                raise SystemExit(f"Expected early diagnostic for {mode}: {result.stderr}")
+        for args in (["-g", split, "--emit=metadata"], ["-g", split, "-Cdebuginfo=0"],
+                     ["-g", split, "-Csplit-debuginfo=off"]):
+            subprocess.run([*cmd, *args], cwd=tmp, env=env, check=True, timeout=60)
+            if "--emit=metadata" not in args:
+                subprocess.run([output], cwd=tmp, env=env, check=True, timeout=60)
+            output.unlink()
+    mixed = Path(tmp, "mixed")
+    mixed.mkdir()
+    result = subprocess.run([compiler, f"-Zcodegen-backend={backend}", "--crate-type=lib",
+                             "--emit=metadata,link", "-g", "-Csplit-debuginfo=packed",
+                             source, "--out-dir", mixed], cwd=tmp, env=env, text=True,
+                            capture_output=True, timeout=60)
+    if result.returncode == 0 or any(mixed.iterdir()) or "-Csplit-debuginfo=off" not in result.stderr:
+        raise SystemExit("Expected split DWARF rejection before publishing metadata")

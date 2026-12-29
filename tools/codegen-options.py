@@ -12,12 +12,27 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
         // to true even when the user supplied no bitcode options.
         let cg = &sess.opts.cg;
         let z = &sess.opts.unstable_opts;
-        use rustc_session::config::{OutputType, Passes};
+        use rustc_session::config::Passes;
+        use rustc_session::config::{DebugInfo, OutputType};
+        use rustc_target::spec::SplitDebuginfo;
+        // The full Session accessor is unavailable at init. Match its
+        // default resolution before rustc writes any requested metadata.
+        #[allow(rustc::bad_opt_access)]
+        let split = cg.split_debuginfo.unwrap_or(sess.target.split_debuginfo);
+        if split != SplitDebuginfo::Off
+            && sess.opts.debuginfo != DebugInfo::None
+            && sess.opts.output_types.keys().any(|kind| {
+                matches!(kind, OutputType::Exe | OutputType::Object | OutputType::Assembly)
+            })
+        {
+            sess.dcx().fatal("Cranelift does not support split DWARF. Use -Csplit-debuginfo=off");
+        }
         for (requested, flag) in [
             (sess.opts.output_types.contains_key(&OutputType::LlvmAssembly), "--emit=llvm-ir"),
             (sess.opts.output_types.contains_key(&OutputType::Bitcode), "--emit=llvm-bc"),
             (sess.opts.output_types.contains_key(&OutputType::ThinLinkBitcode), "--emit=thin-link-bitcode"),
             (!matches!(&cg.remark, Passes::Some(list) if list.is_empty()), "-Cremark"),
+            (z.codegen_emit_retag.is_some(), "-Zcodegen-emit-retag"),
             (z.lint_llvm_ir, "-Zlint-llvm-ir"),
             (z.function_return != rustc_session::config::FunctionReturn::Keep, "-Zfunction-return"),
             (z.indirect_branch_cs_prefix, "-Zindirect-branch-cs-prefix"),

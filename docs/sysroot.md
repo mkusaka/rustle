@@ -16,7 +16,7 @@ This route uses the distributed Cranelift backend's abort strategy. The CLI uses
 
 ## Experimental unwinding
 
-The compiler sources shipped with the pinned `rustc-dev` include the Cranelift backend and its dependency lockfile. [The backend builder](../tools/build-cranelift.sh) enables `unwinding` and `inline_asm_sym`, sets `CG_CLIF_FORCE_GNU_AS=1` at backend build time, rejects unsupported LLVM intrinsics during code generation and tests both inline and global assembly. This needs the same components as above plus `rustc-dev`. Cargo may download locked dependencies on the first run.
+The compiler sources shipped with the pinned `rustc-dev` include the Cranelift backend and its dependency lockfile. [The backend builder](../tools/build-cranelift.sh) enables `unwinding` and `inline_asm_sym`, replaces the recursive LLVM assembler path with GNU as, rejects unsupported LLVM intrinsics during code generation and tests both inline and global assembly. This needs the same components as above plus `rustc-dev`. Cargo may download locked dependencies on the first run.
 
 ```sh
 tools/build-cranelift.sh

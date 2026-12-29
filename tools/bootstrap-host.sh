@@ -17,13 +17,22 @@ fi
 stage0=nightly-2026-11-13
 host=x86_64-unknown-linux-gnu
 source "$tools/host-seed.sh"
+if [[ -n ${RUSTLE_STAGE0_CLIF:-} ]]; then
+    if [[ -n ${RUSTLE_HOST_SEED:-} ]]; then
+        echo 'Choose either a Rustle seed or a stage0 Cranelift plugin' >&2
+        exit 2
+    fi
+    RUSTLE_STAGE0_CLIF=$(realpath -e "$RUSTLE_STAGE0_CLIF")
+    # A stock sysroot lacks the rebuilt Rustle host std and Cargo.
+    : "${RUSTLE_REBUILD_HOST_STD:=1}" "${RUSTLE_REBUILD_CARGO:=1}"
+fi
 case ${RUSTLE_REBUILD_CARGO:-0} in
     0|1) ;;
     *) echo "Expected RUSTLE_REBUILD_CARGO=0 or 1" >&2; exit 1 ;;
 esac
 case ${RUSTLE_REBUILD_HOST_STD:-0} in
     0) ;;
-    1) [[ -n ${RUSTLE_HOST_SEED:-} ]] || {
+    1) [[ -n ${RUSTLE_HOST_SEED:-} || -n ${RUSTLE_STAGE0_CLIF:-} ]] || {
         echo "Rebuilding host std requires RUSTLE_HOST_SEED" >&2
         exit 1
     } ;;
@@ -58,7 +67,12 @@ if [[ -n ${RUSTLE_HOST_SEED:-} ]]; then
     cargo=(rustle_with_gnu_tools "$host" env RUSTC_WORKSPACE_WRAPPER="$work/link-driver" "$sysroot/bin/cargo")
 else
     rustc "+$stage0" -vV | grep -Fx "commit-hash: $CFG_VER_HASH" >/dev/null
-    cargo=(cargo "+$stage0")
+    if [[ -n ${RUSTLE_STAGE0_CLIF:-} ]]; then
+        rustle_use_stage0_clif "$sysroot" "$RUSTLE_STAGE0_CLIF"
+        cargo=(rustle_with_gnu_tools "$host" env RUSTC_WORKSPACE_WRAPPER="$work/link-driver" "$sysroot/bin/cargo")
+    else
+        cargo=(cargo "+$stage0")
+    fi
 fi
 
 # A staged host needs no installed rustc-dev. The same pinned archive
@@ -159,7 +173,7 @@ if [[ ${RUSTLE_REBUILD_HOST_STD:-0} == 1 ]]; then
 fi
 # Cargo must apply the new sysroot to proc macros and build scripts too.
 RUSTC_WORKSPACE_WRAPPER="$work/link-driver" \
-CG_CLIF_FORCE_GNU_AS=1 RUSTC_BOOTSTRAP=rustc_macros \
+RUSTC_BOOTSTRAP=rustc_macros \
 CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; printf '%s' "${compiler_flags[*]}") \
     "${cargo[@]}" build --manifest-path compiler-src/Cargo.toml --locked -j "$jobs" \
     -p rustc-main -p rustc_codegen_cranelift --features rustc_codegen_cranelift/unwinding,rustc_codegen_cranelift/inline_asm_sym
@@ -169,7 +183,7 @@ lib=$root/lib/rustlib/$host
 mkdir -p "$lib/lib" "$lib/codegen-backends" "$root/bin" "$root/lib/rustlib/src"
 cp "$sysroot/bin/cargo" "$root/bin/"
 # Install the same host std used for the driver and its plugins.
-if [[ -n ${RUSTLE_HOST_SEED:-} ]]; then
+if [[ -n ${RUSTLE_HOST_SEED:-} || ${RUSTLE_REBUILD_HOST_STD:-0} == 1 ]]; then
     rustle_copy_host_std "$host_std" "$lib/lib"
 else
     while IFS=: read -r kind file; do
@@ -199,7 +213,7 @@ incremental=false
 TOML
 cp "$tools/host-rustdoc.lock" docs/Cargo.lock
 export DOC_RUST_LANG_ORG_CHANNEL=nightly
-if [[ -n ${RUSTLE_HOST_SEED:-} ]]; then
+if [[ -n ${RUSTLE_HOST_SEED:-} || -n ${RUSTLE_STAGE0_CLIF:-} ]]; then
     # Build rustdoc using the new compiler and its own backend and metadata.
     rustle_use_host_seed "$root" "$CFG_VER_HASH"
     cargo=(rustle_with_gnu_tools "$host" "$root/bin/cargo")
