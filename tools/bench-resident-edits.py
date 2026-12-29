@@ -172,7 +172,41 @@ def prewrite_lifetime(env, pid):
     return result
 
 
-def compare(folder, opts, name):
+def paired_runs(value):
+    count = int(value)
+    if count < 2 or count % 2:
+        raise argparse.ArgumentTypeError("--paired-runs requires an even count of at least two")
+    return count
+
+
+def edit_order(step, repetition):
+    # Step zero is the untimed cold build. Reverse every source position
+    # across consecutive runs, including the two alternating shlex variants.
+    if (step + repetition) % 2:
+        return "llvm", "resident-watch"
+    return "resident-watch", "llvm"
+
+
+def paired_summary(runs):
+    """Positive deltas mean the resident watcher took longer than stock Cargo."""
+    by_first = {"llvm": [], "resident-watch": []}
+    medians = []
+    for repetition, samples in enumerate(runs):
+        deltas = []
+        for step, (llvm, resident) in enumerate(
+                zip(samples["llvm"], samples["resident-watch"], strict=True), 1):
+            delta = resident - llvm
+            by_first[edit_order(step, repetition)[0]].append(delta)
+            deltas.append(delta)
+        medians.append(statistics.median(deltas))
+    return dict(paired_runs=len(runs),
+                resident_minus_llvm=distribution(by_first["llvm"] + by_first["resident-watch"]),
+                delta_by_first_mode={mode: distribution(values) for mode, values in by_first.items()},
+                run_median_delta_ms=[round(value, 3) for value in medians],
+                run_median_delta_stdev_ms=round(statistics.stdev(medians), 3))
+
+
+def compare(folder, opts, name, repetition=0):
     stock = {k: v for k, v in os.environ.items()
              if not k.startswith(("RUSTLE_", "RUSTC", "RUSTDOC", "CARGO_BUILD_", "CARGO_PROFILE_"))
              and k not in ("CARGO_TARGET_DIR", "CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS")}
@@ -196,14 +230,17 @@ def compare(folder, opts, name):
     if opts.timings:
         env["RUSTLE_TIMINGS"] = "1"
     samples = {"llvm": [], "resident-watch": []}
+    if edit_order(0, repetition)[0] == "llvm":
+        bench["run"](control, "llvm", stock, 0, trace)
     proc = subprocess.Popen(command, env=env, cwd=root, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     try:
         outcome(proc, args[0], edits[0][1])
         pid = daemon_status(env)["pid"]
-        bench["run"](control, "llvm", stock, 0, trace)
+        if edit_order(0, repetition)[0] != "llvm":
+            bench["run"](control, "llvm", stock, 0, trace)
         for step, (text, expected) in enumerate(edits[1:], 1):
-            for mode in (list(samples) if step % 2 else reversed(samples)):
+            for mode in edit_order(step, repetition):
                 if mode == "llvm":
                     ms = bench["run"](control, mode, stock, step, trace)["ms"]
                 else:
@@ -236,15 +273,32 @@ def compare(folder, opts, name):
         publication["prewrite_lifetime"] = lifetime
     if phases is not None:
         publication.update(timing_summary(samples["resident-watch"], phases, events[1:], opts.prewrite))
+    package = archive.stem if archive else "std-32"
     for mode, times in samples.items():
-        row = dict(package=archive.stem if archive else "std-32", mode=mode, samples=len(times),
+        row = dict(package=package, mode=mode, samples=len(times),
                    median_ms=round(statistics.median(times), 2),
                    p95_ms=round(sorted(times)[math.ceil(.95 * len(times)) - 1], 2))
+        if opts.paired_runs > 1:
+            row.update(paired_run=repetition + 1, first_edit_mode=edit_order(1, repetition)[0],
+                       prewrite=opts.prewrite, sync=not opts.no_sync)
         if mode != "llvm":
             row["sync"] = not opts.no_sync
             row["prewrite"] = opts.prewrite
             row.update(publication)
             row["delta_links"] = len(hits)
+        print(json.dumps(row), flush=True)
+    return package, samples
+
+
+def measure(opts, name):
+    runs = []
+    for repetition in range(opts.paired_runs):
+        with tempfile.TemporaryDirectory() as tmp:
+            package, samples = compare(Path(tmp), opts, name, repetition)
+        runs.append(samples)
+    if opts.paired_runs > 1:
+        row = dict(package=package, mode="paired", sync=not opts.no_sync,
+                   prewrite=opts.prewrite, **paired_summary(runs))
         print(json.dumps(row), flush=True)
 
 
@@ -261,6 +315,9 @@ def comparisons(opts, ref):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-n", type=int, default=30)
+    parser.add_argument("--paired-runs", type=paired_runs, default=1, metavar="N",
+                        help="repeat with fresh builds and reverse compiler order on alternate runs "
+                             "(even N >= 2). Positive deltas mean the watcher took longer.")
     parser.add_argument("--package", choices=("std", "shlex"), action="append")
     parser.add_argument("--no-sync", action="store_true",
                         help="skip Rustle file fsync for a separate development-mode comparison")
@@ -281,5 +338,4 @@ if __name__ == "__main__":
     runs = comparisons(opts, os.getenv("GITHUB_REF", ""))
     for name in opts.package or ("std", "shlex"):
         for options in runs:
-            with tempfile.TemporaryDirectory() as tmp:
-                compare(Path(tmp), options, name)
+            measure(options, name)

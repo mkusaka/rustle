@@ -189,6 +189,9 @@ jobs:
           python3 tools/bench-resident-edits.py --fetch -n 30
           if [[ "$GITHUB_REF" == refs/heads/ci/optimized || "$GITHUB_REF" == refs/heads/ci/perf-* ]]; then
             python3 tools/bench-resident-edits.py --fetch --timings -n 10
+            if [[ "$GITHUB_REF" == refs/heads/ci/perf-paired-* ]]; then
+              python3 tools/bench-resident-edits.py --package shlex --fetch --paired-runs 4 -n 30
+            fi
             python3 tools/bench-resident-edits.py --fetch --no-sync -n 10
           fi
       - name: Compare additional crates and measure packed-pair execution
