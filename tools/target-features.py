@@ -29,12 +29,18 @@ replace("Cranelift version: {}", "Cranelift version: {} (rustle-static-reloc-v1)
 anchor = "    fn init(&mut self, sess: &EarlySession) -> CodegenBackendInit {"
 replace(anchor, anchor + """
         // Reject incompatible requests before rustc can publish metadata.
-        // EarlySession has no relocation_model or code_model accessor.
         #[allow(rustc::bad_opt_access)]
-        let unsupported_static = sess.opts.cg.relocation_model == Some(rustc_target::spec::RelocModel::Static)
-            && !matches!(sess.opts.cg.code_model, None | Some(rustc_target::spec::CodeModel::Small));
-        if unsupported_static && sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu" {
-            sess.dcx().fatal("Rustle static relocation requires the default code model or -Ccode-model=small");
+        if sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu" {
+            use rustc_target::spec::{CodeModel, RelocModel, TlsModel};
+            if !matches!(sess.opts.cg.code_model, None | Some(CodeModel::Small)) {
+                sess.dcx().fatal("Rustle requires the default code model or -Ccode-model=small");
+            }
+            if !matches!(sess.opts.cg.relocation_model, None | Some(RelocModel::Pic | RelocModel::Static)) {
+                sess.dcx().fatal("Rustle supports -Crelocation-model=pic, default or static");
+            }
+            if !matches!(sess.opts.unstable_opts.tls_model, None | Some(TlsModel::GeneralDynamic)) {
+                sess.dcx().fatal("Rustle requires -Ztls-model=global-dynamic");
+            }
         }
 """)
 replace('    flags_builder.set("is_pic", if jit { "false" } else { "true" }).unwrap();', """

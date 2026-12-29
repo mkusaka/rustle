@@ -31,6 +31,16 @@ fn rustle_cmpxchg16b(
     let name = format!("__rustle_cx16_{:016x}", hash.finish());
     // SysV AMD64: pointer in rdi, expected in rdx:rsi, replacement in
     // r8:rcx, result in rdx:rax. Save the callee-saved rbx across the op.
+    let (start, save, restore, end) = if fx.tcx.sess.must_emit_unwind_tables() {
+        (
+            ".cfi_startproc",
+            ".cfi_adjust_cfa_offset 8\n.cfi_offset %rbx,-16",
+            ".cfi_restore %rbx\n.cfi_adjust_cfa_offset -8",
+            ".cfi_endproc",
+        )
+    } else {
+        ("", "", "", "")
+    };
     fx.inline_asm.push_str(&format!(
         r#"
 .pushsection .text.{name},"ax",@progbits
@@ -39,19 +49,17 @@ fn rustle_cmpxchg16b(
 .type {name},@function
 {name}:
 .att_syntax prefix
-.cfi_startproc
+{start}
 pushq %rbx
-.cfi_adjust_cfa_offset 8
-.cfi_offset %rbx,-16
+{save}
 movq %rsi,%rax
 movq %rcx,%rbx
 movq %r8,%rcx
 lock cmpxchg16b (%rdi)
 popq %rbx
-.cfi_restore %rbx
-.cfi_adjust_cfa_offset -8
+{restore}
 ret
-.cfi_endproc
+{end}
 .size {name},.-{name}
 .popsection
 "#

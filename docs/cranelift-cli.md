@@ -268,6 +268,9 @@ data addresses use absolute relocations. Link such objects into a non-PIE
 executable with `gcc -no-pie`. Use the default PIC model for shared libraries.
 This flag controls address generation. It does not select a static C runtime.
 Quick can still compile relocation-free scalar leaves in either mode.
+The staged backend supports only the small code model and global-dynamic
+TLS. It checks the final model settings before emitting metadata or code.
+Use default PIC for position-independent executables.
 
 ## Generating documentation
 
@@ -351,6 +354,12 @@ one-based line numbers and zero-based UTF-8 byte offsets within each line.
 The end position is exclusive. Branch `block` numbers match LCOV's IDs
 within the file. `evaluated` is the sum of `true_hits` and `false_hits`.
 `never_evaluated` means neither edge was taken in any recorded run.
+
+For standalone doctests, rustdoc supplies the original source path and a
+line offset. Function names end with `@<line>` to distinguish separate
+snippets in the same file. Byte offsets refer to the compiled snippet
+and exclude documentation comment prefixes. Merged doctests still
+measure the library calls, but the temporary runner and bundle are omitted.
 
 Use `--source-root .` before sharing a report. It includes only existing
 files inside that directory and emits relative paths. Without it, both

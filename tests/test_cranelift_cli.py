@@ -613,6 +613,12 @@ fn main() {
         self.require_clif()
         (self.root / "src/lib.rs").write_text(
             '#[no_mangle] pub fn rustle_value(x:u32) -> u32 { x ^ 3 }')
+        markers = self.backend_markers()
+        supported = {
+            ("-Clto=y",): {"(rustle-lto-v1)", "(rustle-rlib-lto-v1)"} <= markers,
+            ("-Zinstrument-mcount",): "(rustle-mcount-v1)" in markers,
+            ("-Z", "stack_protector=all"): "(rustle-ssp-v1)" in markers,
+        }
         (self.root / "inner.rsp").write_text("-Zcodegen-backend=llvm\n")
         (self.root / "outer.rsp").write_text("@inner.rsp\n")
         for item in ("0", "1"):
@@ -639,6 +645,9 @@ fn main() {
                     (("--codegen=passes=sancov-module",), "does not support `passes`"),
                 ):
                     with self.subTest(args=args):
+                        if supported.get(args):
+                            self.invoke("rustc", "--lib", "--", *args, CARGO_INCREMENTAL="0", **env)
+                            continue
                         bad = self.invoke("rustc", "--lib", "--", *args, ok=False, **env)
                         self.assertTrue(expected in bad.stderr)
                 obj = self.root / f"sample-{item}.o"
@@ -982,6 +991,17 @@ fn unwind() { panic!("expected"); }
                 ("(rustle-lsan-v1)-suffix", ["-Zsanitizer=leak"], False),
                 ("(rustle-lsan-v1)", ["-Zsanitizer=address"], False),
                 ("(rustle-lsan-v1)", ["-Zsanitizer=leak,address"], False),
+                ("", ["-Ccode-model=large"], False),
+                ("", ["-Ccode-model=small", "--codegen", "code_model=medium"], False),
+                ("", ["-Ccode-model=kernel", "-C", "code_model=small"], True),
+                ("", ["-Crelocation-model=pic", "--codegen=relocation_model=pie"], False),
+                ("", ["-Crelocation-model=dynamic-no-pic", "-Crelocation-model=pic"], True),
+                ("", ["-Ztls-model=local-exec"], False),
+                ("", ["-Ztls-model=global-dynamic", "-Z", "tls_model=initial-exec"], False),
+                ("", ["-Ztls-model=local-dynamic", "--Z=tls_model=global-dynamic"], True),
+                ("", ["-Ccode-model=large", "-Crelocation-model=pic", "-Ztls-model=global-dynamic"], False),
+                ("(rustle-static-reloc-v1)", ["-Crelocation-model=pie"], False),
+                ("(rustle-static-reloc-v1)-suffix", ["-Crelocation-model=static"], False),
                 ("", ["-Crelocation-model=static"], False),
                 ("", ["-Crelocation-model=static", "-Crelocation-model=default"], True),
                 ("(rustle-static-reloc-v1)", ["-C", "relocation_model=static"], True),
@@ -1178,6 +1198,12 @@ pub fn answer() -> u8 { 42 }
                 self.assertTrue("rustle-clif: rustdoc" in result.stderr, "missing rustdoc trace")
                 self.assertEqual(original, (config.read_bytes(), source.read_bytes()))
 
+    def backend_markers(self):
+        backend = self.env.get("RUSTLE_CLIF_BACKEND", "cranelift")
+        return set(subprocess.check_output(
+            ["rustc", NIGHTLY, f"-Zcodegen-backend={backend}", "-vV"],
+            env=self.env, text=True).split())
+
     def test_no_conflicting_codegen(self):
         self.require_clif()
         for item in ("0", "1"):
@@ -1190,8 +1216,12 @@ pub fn answer() -> u8 { 42 }
             for flags in ("-Clinker-plugin-lto=other.so", "-Cprofile-generate", "-Cinstrument-coverage", "-Zsanitizer=address"):
                 with self.subTest(python=item, instrumentation=flags):
                     failed = self.invoke("build", ok=False, RUSTLE_PYTHON=item, RUSTFLAGS=flags)
-                    self.assertTrue("Cranelift does not support" in failed.stderr,
-                                    "missing unsupported feature diagnostic")
+                    expected = "Cranelift does not support"
+                    if flags == "-Cprofile-generate" and "(rustle-pgo-v1)" in self.backend_markers():
+                        expected = "-Cprofile-generate is not supported by Rustle Cranelift"
+                    if flags == "-Cinstrument-coverage" and "(rustle-cov-v1)" in self.backend_markers():
+                        expected = "Rustle native coverage needs -Zno-profiler-runtime"
+                    self.assertIn(expected, failed.stderr, "missing unsupported feature diagnostic")
 
     def test_quick_supports_unwind_tables_but_delegates_frame_pointers(self):
         self.require_clif()

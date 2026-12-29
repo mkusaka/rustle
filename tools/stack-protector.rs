@@ -50,14 +50,20 @@ pub(crate) fn rustle_protect_stack(fx: &mut FunctionCx<'_, '_, '_>) {
         returns: vec![],
         call_conv: CallConv::SystemV,
     };
+    // The helpers never unwind. Only emit optional tables for stack walks.
+    let (start, end) = if fx.tcx.sess.must_emit_unwind_tables() {
+        (".cfi_startproc", ".cfi_endproc")
+    } else {
+        ("", "")
+    };
     let mut helper = |suffix: &str, body: &str| {
         let name = format!("{prefix}_{suffix}");
         if fx.module.get_name(&name).is_none() {
             fx.inline_asm.push_str(&format!(
                 "\n.pushsection .text.{name},\"ax\",@progbits\n\
                  .globl {name}\n.hidden {name}\n.type {name},@function\n\
-                 {name}:\n.att_syntax prefix\n.cfi_startproc\n\
-                 movq %fs:40, %rax\n{body}\n.cfi_endproc\n\
+                 {name}:\n.att_syntax prefix\n{start}\n\
+                 movq %fs:40, %rax\n{body}\n{end}\n\
                  .size {name}, .-{name}\n.popsection\n"
             ));
         }

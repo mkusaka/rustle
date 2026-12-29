@@ -168,8 +168,9 @@ def check_clif_flags(flags, env, *, rustdoc=False):
     debug = split = False
     emits_code = None
     native_lto = dylib_lto = local_lto = False
-    static_reloc = False
-    small_code = True
+    relocation = "default"
+    code_model = "small"
+    tls_model = "global-dynamic"
     obj = assembly = producer = False
     for i, flag in enumerate(flags):
         if flag == "--g" or re.match(r"^-[hgOVv]*g", flag):
@@ -196,9 +197,11 @@ def check_clif_flags(flags, env, *, rustdoc=False):
         elif key == "split-debuginfo":
             split = setting in ("packed", "unpacked")
         elif key == "relocation-model":
-            static_reloc = setting == "static"
+            relocation = setting
         elif key == "code-model":
-            small_code = setting == "small"
+            code_model = setting
+        elif key == "tls-model":
+            tls_model = setting
         if (key in ("link-arg", "link-args", "pre-link-arg", "pre-link-args")
                 and any(arg.startswith("@") for arg in setting.replace(",", " ").split())):
             raise Error("linker response files are unsupported in Cranelift flags")
@@ -270,8 +273,15 @@ def check_clif_flags(flags, env, *, rustdoc=False):
             raise Error(f"Cranelift does not support `{key}`. Remove this flag or select a compatible backend")
         if value == "panic=unwind" and env.get("RUSTLE_CLIF_PANIC") == "abort":
             raise Error("Cranelift abort mode conflicts with panic=unwind")
-    if static_reloc and (not small_code or "(rustle-static-reloc-v1)" not in markers):
-        raise Error("Static relocation needs a matching backend and small code model")
+    # Each model can be overridden independently by a later argument.
+    if code_model != "small":
+        raise Error("Cranelift requires -Ccode-model=small")
+    if relocation not in ("default", "pic", "static"):
+        raise Error("Cranelift supports -Crelocation-model=default, pic or static")
+    if relocation == "static" and "(rustle-static-reloc-v1)" not in markers:
+        raise Error("Static relocation needs a matching backend")
+    if tls_model != "global-dynamic":
+        raise Error("Cranelift requires -Ztls-model=global-dynamic")
     if (obj or assembly) and (local_lto or dylib_lto) and "(rustle-z-output-v1)" not in markers:
         raise Error("Cranelift does not support local or dylib LTO for this output")
     if producer and obj and "(rustle-obj-lto-v1)" not in markers:

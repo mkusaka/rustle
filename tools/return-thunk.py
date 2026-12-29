@@ -51,10 +51,10 @@ replace(module, anchor, """        if self.return_thunk {
 # Generated helper epilogues must obey the same policy. Do not rewrite any
 # instructions supplied by the user, including naked_asm! and global_asm!.
 asm = "inline_asm.rs"
-replace(asm, "Self::epilogue(&mut generated_asm, self.arch, may_unwind);",
-        "Self::epilogue(&mut generated_asm, self.arch, may_unwind, crate::rustle_return(self.tcx.sess));")
-replace(asm, "fn epilogue(generated_asm: &mut String, arch: InlineAsmArch, may_unwind: bool)",
-        "fn epilogue(generated_asm: &mut String, arch: InlineAsmArch, may_unwind: bool, ret: &str)")
+replace(asm, "Self::epilogue(&mut generated_asm, self.arch, may_unwind, rsp_cfi);",
+        "Self::epilogue(&mut generated_asm, self.arch, may_unwind, rsp_cfi, crate::rustle_return(self.tcx.sess));")
+replace(asm, "fn epilogue(generated_asm: &mut String, arch: InlineAsmArch, may_unwind: bool, rsp_cfi: bool)",
+        "fn epilogue(generated_asm: &mut String, arch: InlineAsmArch, may_unwind: bool, rsp_cfi: bool, ret: &str)")
 anchor = r'''                generated_asm.push_str("    ret\n");
             }
             InlineAsmArch::AArch64'''
@@ -77,4 +77,4 @@ anchor = r'"cmpq (%rdi), %rax\njne 1f\nret\n1: jmp __stack_chk_fail@PLT"'
 replace(abi, anchor, '&format!(' + anchor.replace('ret', '{ret}') + ')')
 anchor = '    let name = format!("__rustle_cx16_{:016x}", hash.finish());'
 replace("intrinsics/mod.rs", anchor, "    let ret = crate::rustle_return(fx.tcx.sess);\n" + anchor)
-replace("intrinsics/mod.rs", "\nret\n.cfi_endproc", "\n{ret}\n.cfi_endproc")
+replace("intrinsics/mod.rs", "\nret\n{end}", "\n{ret}\n{end}")

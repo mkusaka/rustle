@@ -2,6 +2,30 @@
 use std::cell::Cell;
 use std::hint::black_box;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+// Each case runs on the main thread and resets the counters before calling.
+static CALLS: AtomicU64 = AtomicU64::new(0);
+static TAG: AtomicU64 = AtomicU64::new(0);
+static ORDER: AtomicU64 = AtomicU64::new(0);
+
+struct Tagged(u64);
+
+impl Drop for Tagged {
+    #[inline(always)]
+    fn drop(&mut self) {
+        CALLS.fetch_add(1, SeqCst);
+        TAG.store(self.0, SeqCst);
+    }
+}
+
+struct Step(u64);
+
+impl Drop for Step {
+    fn drop(&mut self) {
+        ORDER.store(ORDER.load(SeqCst) * 10 + self.0, SeqCst);
+    }
+}
 
 struct Guard<'a>(&'a Cell<u64>, u64);
 
@@ -16,6 +40,36 @@ macro_rules! exercise {
         mod $name {
             use super::*;
 
+            // Keep the tag in the first SysV argument position. An ELF
+            // landing pad cannot rely on RDI surviving a Win64 unwind.
+            #[unsafe(export_name = concat!("rustle_raise_", stringify!($name)))]
+            #[inline(never)]
+            pub extern $abi fn raise(fail: bool) {
+                if fail {
+                    resume_unwind(Box::new(42u64));
+                }
+            }
+
+            #[unsafe(export_name = concat!("rustle_tag_", stringify!($name)))]
+            #[inline(never)]
+            pub extern "C-unwind" fn probe(tag: u64, fail: bool) {
+                let _guard = Tagged(tag);
+                raise(fail);
+            }
+
+            pub fn check_tag(fail: bool) {
+                CALLS.store(0, SeqCst);
+                TAG.store(0, SeqCst);
+                let result = catch_unwind(|| probe(black_box(1234567), black_box(fail)));
+                assert_eq!(CALLS.load(SeqCst), 1, "{} cleanup count", $abi);
+                assert!(TAG.load(SeqCst) == 1234567, "{} cleanup tag", $abi);
+                if fail {
+                    assert_eq!(result.unwrap_err().downcast_ref::<u64>(), Some(&42));
+                } else {
+                    result.unwrap();
+                }
+            }
+
             // Mix integer and floating registers and pass the last three
             // arguments beyond Win64's four register positions.
             #[inline(never)]
@@ -26,9 +80,9 @@ macro_rules! exercise {
                 d: f64,
                 e: u64,
                 fail: bool,
-                drops: &Cell<u64>,
+                step: u64,
             ) -> u64 {
-                let _callee = Guard(drops, 1);
+                let _callee = Step(step);
                 let total = a + b as u64 + c + d as u64 + e;
                 if fail {
                     resume_unwind(Box::new(total));
@@ -37,21 +91,27 @@ macro_rules! exercise {
             }
 
             #[inline(never)]
-            fn caller(drops: &Cell<u64>, indirect: bool, fail: bool) -> u64 {
-                let _caller = Guard(drops, 2);
+            fn caller(indirect: bool, fail: bool) -> u64 {
+                let _caller = Step(2);
                 if indirect {
-                    let ptr: extern $abi fn(u64, f64, u64, f64, u64, bool, &Cell<u64>) -> u64 =
-                        callee;
-                    black_box(ptr)(10, 3.0, 7, 1.0, 21, fail, drops)
+                    let ptr: extern $abi fn(u64, f64, u64, f64, u64, bool, u64) -> u64 = callee;
+                    black_box(ptr)(10, 3.0, 7, 1.0, 21, fail, 1)
                 } else {
-                    callee(10, 3.0, 7, 1.0, 21, fail, drops)
+                    callee(10, 3.0, 7, 1.0, 21, fail, 1)
                 }
             }
 
             pub fn check(indirect: bool, fail: bool) {
-                let drops = Cell::new(0);
-                let result = catch_unwind(AssertUnwindSafe(|| caller(&drops, indirect, fail)));
-                assert_eq!(drops.get(), 12, "{} indirect={} fail={}", $abi, indirect, fail);
+                ORDER.store(0, SeqCst);
+                let result = catch_unwind(|| caller(indirect, fail));
+                assert_eq!(
+                    ORDER.load(SeqCst),
+                    12,
+                    "{} indirect={} fail={}",
+                    $abi,
+                    indirect,
+                    fail
+                );
                 if fail {
                     assert_eq!(result.unwrap_err().downcast_ref::<u64>(), Some(&42));
                 } else {
@@ -176,6 +236,8 @@ fn main() {
     // home space plus 8 bytes for 16-byte pre-call stack alignment.
     assert_eq!(unsafe { rustle_probe() }, 1);
     for fail in [false, true] {
+        control::check_tag(fail);
+        windows::check_tag(fail);
         check_aggregate(fail);
     }
     for indirect in [false, true] {

@@ -50,3 +50,15 @@ class CoveragePaths(unittest.TestCase):
                 record("tmp/rustdoctestXYZ/ordinary.rs"))
             self.assertEqual([line for line in lcov(folder) if line.startswith("SF:")],
                              ["SF:remapped/src/doctest_bundle_2024.rs", "SF:tmp/rustdoctestXYZ/ordinary.rs"])
+
+    def test_existing_doctest_fixture_is_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            source = folder / "rustdoctest-fixtures" / "doctest_runner_2024.rs"
+            source.parent.mkdir()
+            source.touch()
+            (folder / "regions.a").write_bytes(record(source) + record(source, 3))
+            self.assertIn("SF:" + str(source), lcov(folder))
+            lines = list(lcov(folder, folder))
+            self.assertIn("SF:rustdoctest-fixtures/doctest_runner_2024.rs", lines)
+            self.assertIn("FNDA:2,example::run", lines)

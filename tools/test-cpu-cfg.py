@@ -107,11 +107,17 @@ int main(void) {
                                cwd=folder, env=env, check=True, timeout=30)
                 subprocess.run([root / "caller"], cwd=folder, env=env, check=True, timeout=10)
 
-        bad = subprocess.run([*flags, "-Crelocation-model=static", "-Ccode-model=large",
-                              "--emit=metadata=bad.rmeta,obj=bad.o", "-"],
-                             cwd=folder, input=source, text=True, capture_output=True, env=env, timeout=60)
-        if bad.returncode != 1 or "-Ccode-model=small" not in bad.stderr or any(root.glob("bad.*")):
-            raise SystemExit("Expected an early diagnostic for static relocation with a large code model")
+        for choices, diagnostic in (
+            (["-Crelocation-model=static", "-Ccode-model=large"], "-Ccode-model=small"),
+            (["-Ccode-model=medium"], "-Ccode-model=small"),
+            (["-Crelocation-model=dynamic-no-pic"], "-Crelocation-model=pic"),
+            (["-Ztls-model=local-exec"], "-Ztls-model=global-dynamic"),
+            (["-Ztls-model=initial-exec"], "-Ztls-model=global-dynamic"),
+        ):
+            bad = subprocess.run([*flags, *choices, "--emit=metadata=bad.rmeta,obj=bad.o", "-"],
+                                 cwd=folder, input=source, text=True, capture_output=True, env=env, timeout=60)
+            if bad.returncode != 1 or diagnostic not in bad.stderr or any(root.glob("bad.*")):
+                raise SystemExit(f"Expected an early diagnostic for {choices}")
 
 
 def check(compiler, backend):

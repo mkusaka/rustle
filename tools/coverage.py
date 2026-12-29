@@ -46,12 +46,13 @@ def read_regions(data):
 
 def _source_name(name, root):
     path = Path(name)
-    # rustdoc merges 2024 doctests into a temporary runner and bundle.
-    # Do not suppress user files with the same basename in other folders.
-    if (path.parent.name.startswith("rustdoctest") and
-            re.fullmatch(r"doctest_(bundle|runner)_[0-9]{4}\.rs", path.name)):
-        return None
     if root is None:
+        # The temporary runner and bundle disappear when rustdoc exits.
+        # Keep real sources even if the directory and file names match.
+        if (path.parent.name.startswith("rustdoctest") and
+                re.fullmatch(r"doctest_(bundle|runner)_[0-9]{4}\.rs", path.name)
+                and not path.is_file()):
+            return None
         return name
     try:
         source = path.resolve(strict=True)

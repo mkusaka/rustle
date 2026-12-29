@@ -190,18 +190,29 @@ fn native_region(tcx: TyCtxt<'_>, record: &mut Vec<u8>, span: Span, kind: Region
     if file.start_pos != end.sf.start_pos {
         return;
     }
-    let rustc_span::FileName::Real(source) = &file.name else {
-        return;
+    // Standalone doctests arrive on stdin with the original source
+    // filename and a signed line offset for rustdoc's generated wrapper.
+    let (source, offset) = match &file.name {
+        rustc_span::FileName::Real(source) => (source, 0),
+        rustc_span::FileName::DocTest(source, offset) => (source, *offset),
+        _ => return,
     };
-    let (directory, path) = source.embeddable_name(RemapPathScopeComponents::COVERAGE);
-    let filename = directory.join(path);
+    // rustc already embeds the compilation directory for relative inputs.
+    // Joining it again duplicates workspace members after a relative remap.
+    let (_, filename) = source.embeddable_name(RemapPathScopeComponents::COVERAGE);
     let filename = filename.as_os_str().as_encoded_bytes();
     // Zero-based UTF-8 byte columns, one-based line numbers.
     let low = (file.relative_position(span.lo()) - file.lines()[start.line]).to_usize();
     let high = (file.relative_position(span.hi()) - file.lines()[end.line]).to_usize();
-    let first = map.doctest_offset_line(&file.name, start.line + 1);
-    let last = map.doctest_offset_line(&file.name, end.line + 1);
-    if first == 0 || last < first {
+    // A generated prologue can precede line one in the original file.
+    // Do not let a negative offset wrap to a huge unsigned line number.
+    let Some(first) = (start.line + 1).checked_add_signed(offset) else {
+        return;
+    };
+    let Some(last) = (end.line + 1).checked_add_signed(offset) else {
+        return;
+    };
+    if first == 0 || last < first || last > u32::MAX as usize {
         return;
     }
     let (tag, function) = match kind {
@@ -213,7 +224,15 @@ fn native_region(tcx: TyCtxt<'_>, record: &mut Vec<u8>, span: Span, kind: Region
             // copies. Def paths distinguish closures and sibling impls
             // without embedding unremapped file names in the identifier.
             let path = tcx.def_path(def).to_string_no_crate_verbose();
-            (3, Some(format!("{}{}", tcx.crate_name(def.krate), path)))
+            let krate = tcx.crate_name(def.krate);
+            // Separate snippets in the same file often share a crate
+            // name and a main function. Do not combine their hit counts.
+            let name = if matches!(&file.name, rustc_span::FileName::DocTest(..)) {
+                format!("{krate}{path}@{first}")
+            } else {
+                format!("{krate}{path}")
+            };
+            (3, Some(name))
         }
     };
     let tagged = (low as u64) | (tag << 62);
