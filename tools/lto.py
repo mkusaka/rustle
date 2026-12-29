@@ -1,0 +1,102 @@
+"""Native x86-64 CLIF link-time optimization on the pinned rustc driver."""
+from pathlib import Path
+import sys
+
+src = Path(sys.argv[1]) / "src"
+
+
+def replace(name, old, new):
+    path = src / name
+    s = path.read_text()
+    if s.count(old) != 1:
+        raise SystemExit(f"Unexpected LTO anchor {name}: {old}")
+    path.write_text(s.replace(old, new))
+
+
+def splice(name, first, last, text):
+    p = src / name
+    s = p.read_text()
+    start = s.index(first)
+    end = s.index(last, start)
+    p.write_text(s[:start] + text + s[end:])
+
+
+replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-lto-v1)")
+replace("lib.rs", '#[cfg(feature = "jit")]\nextern crate rustc_structures;', 'extern crate rustc_structures;')
+splice("lib.rs", "        match (sess.target.requires_lto,", "        if sess.opts.cg.instrument_coverage()", """
+        let lto = !matches!(sess.early_lto(), LtoCli::Unspecified | LtoCli::No);
+        let producer = sess.opts.cg.linker_plugin_lto.enabled();
+        if sess.target.requires_lto || (lto || producer)
+            && sess.opts.target_triple.to_string() != "x86_64-unknown-linux-gnu" {
+            sess.dcx().fatal("CLIF LTO requires x86-64 GNU/Linux");
+        }
+        if lto && (sess.opts.incremental.is_some() || producer) {
+            sess.dcx().fatal("CLIF LTO does not support incremental or linker-plugin final links");
+        }
+
+""")
+replace("lib.rs","thin_lto_supported: false,", "thin_lto_supported: matches!(sess.early_lto(), LtoCli::Thin),")
+replace("lib.rs", '(cg.linker_plugin_lto.enabled(), "-Clinker-plugin-lto"),', '''(cg.linker_plugin_lto.enabled() && !(
+                matches!(cg.linker_plugin_lto, rustc_session::config::LinkerPluginLto::LinkerPluginAuto)
+                && matches!(&sess.opts.crate_types[..], [rustc_structures::CrateType::Rlib])
+                && sess.opts.output_types.contains_key(&OutputType::Exe)
+                && !sess.opts.output_types.contains_key(&OutputType::Object)
+            ), "-Clinker-plugin-lto"),''')
+anchor = '        info!("codegen crate {}", tcx.crate_name(LOCAL_CRATE));'
+replace("lib.rs", anchor, anchor + """
+        if matches!(tcx.sess.lto(), rustc_session::config::Lto::Thin | rustc_session::config::Lto::Fat)
+            && (!matches!(tcx.crate_types(), [rustc_structures::CrateType::Executable])
+                || !tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Exe)
+                || tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Assembly)
+                || tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Object)
+                || self.config.as_ref().unwrap().jit_mode
+                || tcx.sess.split_debuginfo() != rustc_target::spec::SplitDebuginfo::Off)
+        {
+            tcx.dcx().fatal("CLIF LTO requires an AOT executable link without split DWARF");
+        }
+""")
+replace("base.rs", "    func: Function,\n    clif_comments:", "    pub(crate) func: Function,\n    clif_comments:")
+aot = "driver/aot.rs"
+replace(aot, "use std::convert::Infallible;", "mod lto;")
+replace(aot, "    global_asm: String,", "    global_asm: String,\n    summaries: Vec<u8>,")
+replace(aot, "        global_asm,\n    }", "        global_asm,\n        summaries: Vec::new(),\n    }")
+anchor = "                module.codegened_functions.push(codegened_function);"
+replace(aot, anchor, """                if (tcx.sess.opts.cg.linker_plugin_lto.enabled() || tcx.sess.lto() != rustc_session::config::Lto::No)
+                    && item_data.linkage == RLinkage::External
+                    && !matches!(attrs.inline, rustc_attr_ir::InlineAttr::Never)
+                    && attrs.link_section.is_none() && attrs.patchable_function_entry.is_none()
+                    && attrs.target_features.is_empty()
+                    && tcx.sess.opts.unstable_opts.patchable_function_entry == Default::default()
+                    && matches!(tcx.sess.opts.unstable_opts.instrument_mcount, rustc_session::config::InstrumentMcount::Disabled)
+                {
+                    lto::record(&mut module, &codegened_function);
+                }
+""" + anchor)
+anchor = "    producer_str: &str,"
+replace(aot, anchor, anchor + "\n    summaries: &[u8],")
+anchor = "            &aot_module.producer,"
+replace(aot, anchor, anchor + "\n            &aot_module.summaries,")
+anchor = "    let (mut product, entry_pads) = module.finish();"
+replace(aot, anchor, anchor + """
+    if !summaries.is_empty() {
+        let id = product.object.add_section(Vec::new(), lto::SECTION.to_vec(), object::SectionKind::Other);
+        product.object.section_mut(id).flags = object::SectionFlags::Elf {
+            sh_flags: object::elf::SHF_EXCLUDE, sh_type: object::elf::SHT_PROGBITS,
+        };
+        product.object.set_section_data(id, summaries.to_vec(), 1);
+    }""")
+replace(aot, "type ModuleBuffer = Infallible;", "type ModuleBuffer = lto::Buffer;")
+replace(aot, "type ThinData = Infallible;", "type ThinData = lto::Index;")
+for method, body in [
+    ("optimize_and_codegen_fat_lto", "lto::fat(_sess, _cgcx, _shared_emitter, _each_linked_rlib_for_lto, _modules)"),
+    ("run_thin_lto", "lto::thin(_dcx, _each_linked_rlib_for_lto, _modules)"),
+    ("optimize_and_codegen_thin", "lto::emit_thin(_cgcx, _prof, _shared_emitter, _thin)"),
+    ("serialize_module", "lto::Buffer::new(_module)"),
+]:
+    text = (src/aot).read_text()
+    s = text.index('    fn ' + method + '(')
+    old = text[s:text.index('    }', s)]
+    replace(aot, old, old.replace('unreachable!()',body))
+
+(src/"driver/aot").mkdir(exist_ok=True)
+(src/"driver/aot/lto.rs").write_text(Path(__file__).with_suffix(".rs").read_text())

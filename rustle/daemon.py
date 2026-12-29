@@ -218,12 +218,13 @@ class _Sparse:
         # Only pages touched by this patch can become allocated or free.
         updated = _Sparse(b"")
         updated.holes = self.holes.copy()
-        for offset, data in edits:
-            for i in range(offset - offset % _PAGE, offset + len(data), _PAGE):
-                if _slice(image, i, i+_PAGE) == _ZERO:
-                    updated.holes.add(i)
-                else:
-                    updated.holes.discard(i)
+        pages = {i for offset, data in edits
+                 for i in range(offset - offset % _PAGE, offset + len(data), _PAGE)}
+        for i in pages:
+            if _slice(image, i, i+_PAGE) == _ZERO:
+                updated.holes.add(i)
+            else:
+                updated.holes.discard(i)
         return updated
 
     def write(self, dst, image):
@@ -286,15 +287,25 @@ def _publish(output, old, image, edits, base, retain, *, mode=0o755):
             # always comes from our private snapshot, never the public inode.
             patch = old is not None and (valid or info is None) and edits is not None
             cloned = patch and isinstance(base, _Clone) and _reflink(staged, base.file)
-            source = old if patch else image
             sparse = None
-            if not cloned:
-                sparse = base if patch and isinstance(base, _Sparse) else _Sparse(source)
-                copied = sparse.write(staged, source)
-            if patch:
+            replay = cloned
+            if not patch:
+                sparse = _Sparse(image)
+                sparse.write(staged, image)
+            elif not cloned:
+                layout = base if isinstance(base, _Sparse) else _Sparse(old)
+                sparse = layout.after(image, edits)
+                # The private image already includes every edit. Write it
+                # once when the sparse layout is stable. For hole changes
+                # keep the old layout and replay edits so a single byte
+                # in a hole does not force a whole page copy.
+                replay = layout.holes != sparse.holes
+                copied = layout.write(staged, old if replay else image)
+            if replay:
                 for offset, data in edits:
                     staged.seek(offset)
                     staged.write(data)
+            if patch:
                 result = ("patch", sum(len(data) for _, data in edits),
                           0 if cloned else copied, len(old) if cloned else 0)
             else:
@@ -309,10 +320,7 @@ def _publish(output, old, image, edits, base, retain, *, mode=0o755):
                 except OSError:
                     snapshot = None
             if retain and snapshot is None:
-                if sparse is None:
-                    snapshot = _Sparse(image)
-                else:
-                    snapshot = sparse.after(image, edits) if patch else sparse
+                snapshot = sparse if sparse is not None else _Sparse(image)
             os.fchmod(staged.fileno(), mode)
             # Only the explicit dev option omits the file durability barrier.
             # Closing and atomically replacing the staged file remain mandatory.

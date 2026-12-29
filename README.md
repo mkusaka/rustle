@@ -194,13 +194,14 @@ cd ../..
 
 The direct adapter reserves 64 KiB of code, 16 KiB of data, 128 pointers and 128 symbols for edits. Larger changes can trigger a full relink. The next edit can patch the replacement. To restore the upstream reserves, rebuild with `RUSTLE_FULL_RESERVE=1 tools/bootstrap.sh`. The build modifies a temporary copy of the limits module.
 
-## Native line coverage
+## Native coverage
 
 With a matching portable host, run the following from the checkout. Use a
 fresh output path for each report.
 
 ```bash
 python3 tools/coverage.py -o hosted.info -- cargo +rustle test --offline --manifest-path examples/hosted/Cargo.toml
+python3 tools/coverage.py --level branch -o branches.info -- cargo +rustle test --offline --manifest-path examples/hosted/Cargo.toml
 ```
 
 The runner builds a small collector with GCC and passes
@@ -211,7 +212,13 @@ identical regions and uses the highest region count on each line for LCOV.
 Use `CARGO_ENCODED_RUSTFLAGS` for additional flags. Source paths appear in
 the report, so review them before sharing. This mode counts emitted code
 and can omit functions or regions removed before code generation.
-It does not produce LLVM profiles, branch coverage or PGO data.
+It does not produce LLVM profiles or PGO data.
+
+Use `--level block` for line coverage, or `--level branch` or
+`--level condition` to request the corresponding rustc instrumentation.
+For each branch span, LCOV edge 0 counts true outcomes and edge 1 counts
+false outcomes. A dash marks a branch that was never evaluated. Spans
+on the same line have separate block IDs.
 
 ## Validation and profiling
 
@@ -338,7 +345,7 @@ Check for skips if any tools are missing. The strict `bench.py` benchmark interl
 
 ## Remaining limitations
 
-- **Rust compatibility.** Both mixed backends require pinned rustc internals. The default uses LLVM. Cranelift has gaps in target-specific intrinsics and does not support explicit LTO, PGO, sanitizers or coverage here. The standalone Rattle path still requires a custom entry point, panic abort and a restricted type model. Cross-compilation is unsupported.
+- **Rust compatibility.** Both mixed backends require pinned rustc internals. The default uses LLVM. Cranelift has gaps in target-specific intrinsics and supports [limited CLIF LTO](docs/cranelift-cli.md#native-clif-lto). PGO, sanitizers and LLVM coverage are unsupported here. The standalone Rattle path still requires a custom entry point, panic abort and a restricted type model. Cross-compilation is unsupported.
 - **Incremental compilation.** Rustc still walks the reachable graph. The next optimization to evaluate is caching lowering results with dependency tracking for constants, type changes and inlining. The adapter currently receives an assembled graph from the daemon. The rustc client only transfers changed bodies.
 - **Measurements.** Use the direct daemon for experiments. The defaults stay conservative because short workloads and tail latency vary by compiler and invocation. The current watch comparison starts the watcher once and includes file events. It should not be interpreted as a backend-only speedup.
 - **Trust.** The binary adapter accepts Rustle-generated inputs. It assumes the encoder has checked semantic types. Rustle validates the executable header, program bounds and a file-backed entry point before native one-shot publication. None of these checks establish semantic equivalence.

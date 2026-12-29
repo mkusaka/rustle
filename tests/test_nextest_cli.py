@@ -120,4 +120,5 @@ fn main() {
                 lto = self.invoke(item, *args[:-1], "--cargo-profile=with-lto", "--no-run")
                 self.assertNotEqual(lto.returncode, 0)
                 self.assertTrue("Cranelift does not support" in lto.stderr or
+                                "CLIF LTO does not support incremental" in lto.stderr or
                                 "conflicting backend or linker" in lto.stderr)

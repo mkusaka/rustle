@@ -307,7 +307,7 @@ dependencies that were never built.
 to build the Rustle plugin, CLI and [target standard library](sysroot.md).
 Cranelift's unwinding support is experimental. The staged compiler supports
 [GNU profiling, stack guards and ELF metadata](../README.md#validation-and-profiling).
-LLVM coverage, PGO, sanitizers and explicit LTO are unsupported.
+[CLIF LTO](cranelift-cli.md#native-clif-lto) supports integer leaf inlining. LLVM coverage, PGO and sanitizers are unsupported.
 The loader audit records initialized shared libraries and executable
 names in the Cargo process tree. It rejects the LLVM compiler backend,
 LLVM and Clang libraries, LLD, and recognized LLVM command names. A build

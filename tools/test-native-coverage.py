@@ -44,6 +44,8 @@ with tempfile.TemporaryDirectory() as tmp:
         for i in (1, 2):
             run("./probe")
             lines = list(report["lcov"](root))
+            if any(line.startswith("BR") for line in lines):
+                raise SystemExit("Unexpected branches at default coverage level")
             if not {"SF:/project/probe.rs", f"DA:4,{20000*i}", "DA:6,0"} <= set(lines):
                 raise SystemExit(f"Unexpected Rustle coverage totals at O{opt}, run {i}")
         for path in root.glob("regions.*"):
@@ -86,3 +88,45 @@ fn main() {
     run("./inline")
     if not {"SF:/project/inline.rs", "DA:2,3", "DA:4,1", "DA:6,2"} <= set(report["lcov"](root)):
         raise SystemExit("Incorrect source counts for inlined function")
+
+
+    # Two short-circuit operands share a line. Distinguish an untaken edge
+    # of an executed branch from both edges of an unused function.
+    (root / "branch.rs").write_text("""#[inline(never)]
+fn check(n: u32) -> bool {
+    let flag = n == 0;
+    if n > 0 && n < 3 {
+        if n == 2 { return false; }
+        return true;
+    }
+    flag
+}
+#[allow(dead_code)]
+fn unused(n: u32) -> bool {
+    if n == 0 { return false; }
+    true
+}
+fn main() {
+    for n in std::hint::black_box([0,1,3]) {
+        std::hint::black_box(check(n));
+    }
+}
+""")
+    for level in ("branch", "condition"):
+        for opt in (0, 3):
+            for path in root.glob("regions.*"):
+                path.unlink()
+            run(compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Cinstrument-coverage",
+                f"-Zcoverage-options={level}", "-Zno-profiler-runtime", "-Clinker=gcc",
+                "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=collector.o",
+                f"-Copt-level={opt}", "--remap-path-prefix=" + tmp + "=/project", "branch.rs")
+            for i in (1, 2):
+                run("./branch")
+                branches = [line for line in report["lcov"](root) if line.startswith("BR")]
+                if branches != [
+                    f"BRDA:4,0,0,{2*i}", f"BRDA:4,0,1,{i}",
+                    f"BRDA:4,1,0,{i}", f"BRDA:4,1,1,{i}",
+                    "BRDA:5,2,0,0", f"BRDA:5,2,1,{i}",
+                    "BRDA:12,3,0,-", "BRDA:12,3,1,-", "BRF:8", "BRH:5",
+                ]:
+                    raise SystemExit(f"Unexpected {level} counts at O{opt}, run {i}")

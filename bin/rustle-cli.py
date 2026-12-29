@@ -101,6 +101,7 @@ def check_clif_flags(flags, env):
     line = clif_version_line(env.get("RUSTLE_CLIF_VERSION", ""))
     mcount = line.endswith(" (rustle-mcount-v1)")
     markers = line.split()
+    lto_link = "(rustle-lto-v1)" in markers and "link" in (option(flags, "--emit") or "").split(",")
     debug = split = False
     emits_code = None
     for i, flag in enumerate(flags):
@@ -138,7 +139,12 @@ def check_clif_flags(flags, env):
                 continue
             raise Error("Cranelift does not support this fentry mode. Use -Zinstrument-mcount=yes for ordinary mcount.")
         disabled = setting in ("n", "no", "off", "false")
-        if ((key in ("lto", "linker-plugin-lto", "thinlto", "dylib-lto", "split-lto-unit",
+        if ((key == "lto" and not disabled and not (
+                    lto_link and (option(flags,"--crate-type") == "bin" or "--test" in flags)
+                    and setting in ("", "fat", "thin", "yes", "on", "true", "y")))
+                or (key == "linker-plugin-lto" and not disabled and not (
+                    lto_link and option(flags, "--crate-type") in ("lib", "rlib") and not setting))
+                or (key in ("thinlto", "dylib-lto", "split-lto-unit",
                      "embed-bitcode",
                      "llvm-time-trace", "print-llvm-passes", "time-llvm-passes", "lint-llvm-ir",
                      "verify-llvm-ir") and not disabled)

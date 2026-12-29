@@ -204,6 +204,21 @@ class CacheTests(unittest.TestCase):
             self.assertEqual(final[2], 4096)
             self.assertEqual(self.output.read_bytes(), changed)
 
+    def test_stable_sparse_layout_writes_patched_blocks_directly(self):
+        block = daemon._BLOCK
+        raw = b"\x7fELF".ljust(block * 2, b"x") + bytes(daemon._PAGE)
+        old = daemon.Image.capture(raw, None)
+        edits = [(block - 2, b"abcd"), (block, b"xy")]
+        image = old.patched(edits)
+        with patch.object(daemon, "_reflink", return_value=False):
+            base = daemon._publish(self.output, None, old, None, None, True)[-1]
+            self.output.unlink()
+            with patch.object(base, "write", wraps=base.write) as write:
+                result = daemon._publish(self.output, old, image, edits, base, True)
+            self.assertIs(write.call_args.args[1], image)
+        self.assertEqual(result[:4], ("patch", 6, block * 2, 0))
+        self.assertEqual(self.output.read_bytes(), raw[:block-2] + b"abxy" + raw[block+2:])
+
     def test_sparse_vector_writes_retry_short_counts_and_bound_batches(self):
         page, block = daemon._PAGE, daemon._BLOCK
         raw = (b"\x7fELF".ljust(page, b"x") + bytes(page)

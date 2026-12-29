@@ -238,6 +238,8 @@ fn codegen_arg(arg: &str) -> Option<&str> {
 pub fn check_flags<'a>(flags: &'a [String], abort: bool, version: &str) -> Result<Option<&'a str>> {
     let line = version_line(version);
     let has = |marker| line.split_ascii_whitespace().any(|token| token == marker);
+    let lto_link =
+        option(flags, "--emit")?.is_some_and(|kinds| kinds.split(',').any(|k| k == "link"));
     let mcount = line.ends_with(" (rustle-mcount-v1)");
     let target = option(flags, "--target")?;
     if target.is_some_and(|t| t != TARGET) {
@@ -332,9 +334,25 @@ pub fn check_flags<'a>(flags: &'a [String], abort: bool, version: &str) -> Resul
             return Err("Cranelift does not support this fentry mode. Use -Zinstrument-mcount=yes for ordinary mcount.".into());
         }
         let unsupported = match key {
-            "lto" | "linker-plugin-lto" | "thinlto" | "dylib-lto" | "split-lto-unit"
-            | "embed-bitcode" | "llvm-time-trace" | "print-llvm-passes" | "time-llvm-passes"
-            | "lint-llvm-ir" | "verify-llvm-ir" => !disabled,
+            "lto" => {
+                !disabled
+                    && !(has("(rustle-lto-v1)")
+                        && lto_link
+                        && (option(flags, "--crate-type")? == Some("bin")
+                            || flags.iter().any(|s| s == "--test"))
+                        && matches!(setting, "" | "fat" | "thin" | "yes" | "on" | "true" | "y"))
+            }
+            "linker-plugin-lto" => {
+                !disabled
+                    && !(has("(rustle-lto-v1)")
+                        && lto_link
+                        && matches!(option(flags, "--crate-type")?, Some("lib" | "rlib"))
+                        && setting.is_empty())
+            }
+            "thinlto" | "dylib-lto" | "split-lto-unit" | "embed-bitcode" | "llvm-time-trace"
+            | "print-llvm-passes" | "time-llvm-passes" | "lint-llvm-ir" | "verify-llvm-ir" => {
+                !disabled
+            }
             "indirect-branch-cs-prefix" | "retpoline" | "retpoline-external-thunk" => {
                 !disabled && !has("(rustle-retpoline-v1)")
             }

@@ -131,7 +131,11 @@ impl CodegenBackend for Hosted {
                 s.dcx()
                     .fatal("Cranelift does not support split DWARF. Use -Csplit-debuginfo=off");
             }
-            if cg.linker_plugin_lto.enabled()
+            let clif_lto = env::var("RUSTLE_CLIF_VERSION").is_ok_and(|line| {
+                line.split_ascii_whitespace()
+                    .any(|marker| marker == "(rustle-lto-v1)")
+            });
+            if (cg.linker_plugin_lto.enabled() && !clif_lto)
                 || cg.profile_use.is_some()
                 || !matches!(
                     cg.profile_generate,

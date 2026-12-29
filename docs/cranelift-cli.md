@@ -66,7 +66,8 @@ for `catch_unwind` and cleanup during panic.
 | One-shot builds, run, libtest, doctests | Supported |
 | Inline assembly and SIMD | The [CLI tests](../tests/test_cranelift_cli.py) exercise x86 register assembly, portable SIMD, SSE2 and AVX2 when detected. Other intrinsics may be missing. |
 | GNU mcount, stack protection, stack sizes, patchable entries | Supported on [matching staged compilers](../README.md#validation-and-profiling). The CLI checks each capability before codegen. |
-| Explicit thin or fat LTO, linker plugin LTO | Rejected |
+| Cargo thin or fat LTO | [Native CLIF leaf inlining](#native-clif-lto) on matching staged backends |
+| Native line and branch coverage | Use [the LCOV runner](../tools/coverage.py) with a matching portable host |
 | LLVM coverage, profile generation or use, XRay, sanitizers | Rejected to avoid silently omitting instrumentation |
 | Other compiler backends, custom linker selection or direct `--sysroot` flags | Rejected. Use `RUSTLE_SYSROOT` for a matching Rustle sysroot. |
 | Watch, nextest run, optional Rattle daemon | Supported with the native CLI |
@@ -254,6 +255,24 @@ check for explicit LTO. Both libtest and targets with `harness = false`
 receive arguments after `--`. Cargo adds `--bench` to benchmark invocations,
 so a custom benchmark must accept it. The custom harness decides which
 other options such as `--list` it supports.
+
+## Native CLIF LTO
+
+Use `lto = "thin"` or `lto = true` in a non-incremental release profile.
+On x86-64 GNU/Linux the staged backend advertises `(rustle-lto-v1)`.
+Cargo's `-Clinker-plugin-lto` for rlibs writes native objects with optional
+CLIF summaries in an excluded ELF section. No external LTO plugin or
+LLVM bitcode is used. Executable links import eligible integer leaves
+from other codegen units and rlibs into local callers. Only straight-line
+32- or 64-bit System V integer expressions with matching signatures,
+up to four arguments and no side effects qualify. Other functions and
+`#[inline(never)]` definitions retain their native implementations.
+There is no interprocedural optimization between precompiled dependencies.
+
+Thin mode emits separate objects. Fat mode merges the objects with
+`ld.bfd -r`. Both modes require native ELF inputs, a final executable
+link and split DWARF disabled. Dynamic library LTO, explicit plugin
+paths, incremental LTO and LLVM bitcode inputs are unsupported.
 
 ## Watch and nextest
 

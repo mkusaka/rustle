@@ -740,8 +740,13 @@ extern crate test;
                     fail = self.invoke("build", "--tests", "--profile=quick-check", ok=False,
                                        CARGO_PROFILE_QUICK_CHECK_PANIC="unwind", **env)
                     self.assertTrue("panic=unwind" in fail.stderr)
-                lto = self.invoke("build", "--profile=with-lto", ok=False, **env)
-                self.assertTrue("Cranelift does not support" in lto.stderr)
+                backend = self.env.get("RUSTLE_CLIF_BACKEND", "cranelift")
+                version = subprocess.check_output(["rustc", NIGHTLY, f"-Zcodegen-backend={backend}", "-vV"],
+                                                  env=self.env, text=True)
+                supported = "(rustle-lto-v1)" in version.split()
+                lto = self.invoke("build", "--profile=with-lto", ok=supported, **env)
+                if not supported:
+                    self.assertTrue("Cranelift does not support" in lto.stderr)
                 san = self.invoke("build", "--profile=quick-check", "--all-targets", ok=False,
                                   RUSTFLAGS="-Zsanitizer=address", **env)
                 self.assertTrue("Cranelift does not support" in san.stderr)
@@ -766,6 +771,12 @@ extern crate test;
                 self.assertEqual(result.returncode, 0)
                 self.assertTrue(result.stdout.startswith("-Zcodegen-backend=clif "))
             for markers, flags, success in (
+                ("(rustle-lto-v1)", ["--crate-type=bin", "--emit=link", "-Clto=thin"], True),
+                ("(rustle-lto-v1)", ["--test", "--emit=link", "-Clto=fat"], True),
+                ("(rustle-lto-v1)", ["--crate-type=lib", "--emit=metadata,link", "-Clinker-plugin-lto"], True),
+                ("(rustle-lto-v1)", ["--crate-type=lib", "--emit=obj", "-Clinker-plugin-lto"], False),
+                ("(rustle-lto-v1)", ["--crate-type=lib", "--emit=link", "-Clinker-plugin-lto=plugin.so"], False),
+                ("(rustle-lto-v1)-suffix", ["--crate-type=bin", "--emit=link", "-Clto=thin"], False),
                 ("(rustle-retpoline-v1)", ["-Zretpoline", "-Zindirect-branch-cs-prefix"], True),
                 ("(rustle-retpoline-v1)", ["-Z", "retpoline_external_thunk=on"], True),
                 ("(rustle-retpoline-v1)-suffix", ["-Zretpoline"], False),

@@ -7,7 +7,7 @@ fn native_counter<'tcx>(
     kind: &mir::coverage::CoverageKind,
 ) {
     use cranelift_codegen::ir::AtomicRmwOp;
-    use rustc_middle::mir::coverage::{CoverageKind, MappingKind};
+    use rustc_middle::mir::coverage::CoverageKind;
 
     if !fx.tcx.sess.instrument_coverage() {
         return;
@@ -28,14 +28,7 @@ fn native_counter<'tcx>(
         return;
     };
     let mut record = vec![0u8; 16];
-    for mapping in &info.mappings {
-        let MappingKind::Code { bcb: id } = mapping.kind else {
-            continue;
-        };
-        if id == bcb {
-            native_region(fx.tcx, &mut record, mapping.span);
-        }
-    }
+    native_regions(fx.tcx, &mut record, info, |id| id == bcb);
     if record.len() == 16 {
         return;
     }
@@ -77,7 +70,7 @@ pub(crate) fn native_missing_regions<'tcx>(
     dead_code_cgu: bool,
 ) {
     use rustc_data_structures::fx::{FxHashSet, FxIndexMap};
-    use rustc_middle::mir::coverage::{CoverageKind, MappingKind};
+    use rustc_middle::mir::coverage::CoverageKind;
     use rustc_middle::mono::MonoItem;
 
     let mut bodies = FxIndexMap::default();
@@ -118,13 +111,9 @@ pub(crate) fn native_missing_regions<'tcx>(
     let mut record = vec![0u8; 16];
     for (def, body) in bodies {
         if let Some(info) = &body.coverage_mir_info {
-            for mapping in &info.mappings {
-                if let MappingKind::Code { bcb } = mapping.kind
-                    && !counters.contains(&(def, bcb))
-                {
-                    native_region(tcx, &mut record, mapping.span);
-                }
-            }
+            native_regions(tcx, &mut record, info, |bcb| {
+                !counters.contains(&(def, bcb))
+            });
         }
     }
     if record.len() > 16 {
@@ -132,7 +121,45 @@ pub(crate) fn native_missing_regions<'tcx>(
     }
 }
 
-fn native_region(tcx: TyCtxt<'_>, record: &mut Vec<u8>, span: Span) {
+// Source columns are UTF-8 byte offsets within a rustc source file, bounded
+// by u32. Reserve the high two bits of the first column for branch sides.
+// Regular source records remain byte-for-byte compatible.
+enum RegionKind {
+    Code = 0,
+    True = 1,
+    False = 2,
+}
+
+fn native_regions(
+    tcx: TyCtxt<'_>,
+    record: &mut Vec<u8>,
+    info: &mir::coverage::CoverageMirInfo,
+    include: impl Fn(mir::coverage::BasicCoverageBlock) -> bool,
+) {
+    use mir::coverage::MappingKind;
+    for mapping in &info.mappings {
+        match mapping.kind {
+            MappingKind::Code { bcb } => {
+                if include(bcb) {
+                    native_region(tcx, record, mapping.span, RegionKind::Code);
+                }
+            }
+            MappingKind::Branch {
+                true_bcb,
+                false_bcb,
+            } => {
+                if include(true_bcb) {
+                    native_region(tcx, record, mapping.span, RegionKind::True);
+                }
+                if include(false_bcb) {
+                    native_region(tcx, record, mapping.span, RegionKind::False);
+                }
+            }
+        }
+    }
+}
+
+fn native_region(tcx: TyCtxt<'_>, record: &mut Vec<u8>, span: Span, kind: RegionKind) {
     use rustc_span::{Pos, RemapPathScopeComponents};
     if span.is_dummy() || span.is_empty() {
         return;
@@ -159,8 +186,15 @@ fn native_region(tcx: TyCtxt<'_>, record: &mut Vec<u8>, span: Span) {
     if first == 0 || last < first {
         return;
     }
-    for value in [first, low, last, high, filename.len()] {
-        record.extend_from_slice(&(value as u64).to_le_bytes());
+    let tagged = (low as u64) | ((kind as u64) << 62);
+    for value in [
+        first as u64,
+        tagged,
+        last as u64,
+        high as u64,
+        filename.len() as u64,
+    ] {
+        record.extend_from_slice(&value.to_le_bytes());
     }
     record.extend_from_slice(filename);
     record.resize(record.len().next_multiple_of(8), 0);
