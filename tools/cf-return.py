@@ -175,4 +175,4 @@ text = text.replace(r"{endbr}{start}\n", r"{start}\n{endbr}")
 path.write_text(text)
 anchor = '    let name = format!("__rustle_cx16_{:016x}", hash.finish());'
 replace("intrinsics/mod.rs", anchor, anchor + "\n    let endbr = crate::rustle_endbr(fx.tcx.sess);")
-replace("intrinsics/mod.rs", "{start}\npushq %rbx", "{start}\n{endbr}pushq %rbx")
+replace("intrinsics/mod.rs", "{start}\n{prologue}pushq %rbx", "{start}\n{endbr}{prologue}pushq %rbx")

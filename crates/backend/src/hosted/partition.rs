@@ -115,6 +115,7 @@ fn plain_codegen(s: &Session) -> bool {
         // Quick leaves have no code relocations, so both PIC and static
         // callers can use them under the default x64 small code model.
         && matches!(s.code_model(), None | Some(CodeModel::Small))
+        && matches!(&cg.remark, rustc_session::config::Passes::Some(list) if list.is_empty())
         && cg.jump_tables
         && !s.instrument_coverage()
         && cg.force_frame_pointers == FramePointer::MayOmit

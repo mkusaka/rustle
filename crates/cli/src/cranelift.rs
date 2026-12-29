@@ -439,12 +439,12 @@ pub fn check_flags<'a>(
             }
             "profile-use" | "profile-generate" => !has("(rustle-pgo-v1)"),
             "profile-sample-use" => true,
+            "remark" => !setting.trim().is_empty() && !has("(rustle-remark-v1)"),
             "sanitizer" => setting != "leak" || !has("(rustle-lsan-v1)"),
             "llvm-plugins"
             | "llvm-module-flag"
             | "llvm-target-feature"
             | "passes"
-            | "remark"
             | "autodiff"
             | "offload" => !setting.trim().is_empty(),
             "instrument-mcount" => {

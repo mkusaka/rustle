@@ -57,6 +57,21 @@ with `#[target_feature(enable = "sse3")]` behind a runtime feature check,
 or use `-Ctarget-feature=+sse3` for a deployment that guarantees SSE3.
 Without either feature setting the compiler rejects the call.
 
+For scalar integers and fixed-size integer vectors, Rustle also lowers
+`llvm.ctlz`, `llvm.cttz`, `llvm.sadd.sat`, `llvm.ssub.sat`, `llvm.uadd.sat`
+and `llvm.usub.sat` directly in Cranelift. The suffix describes the type,
+for example `i64` or `v16i8`. The zero counts take a second, constant
+`bool` argument. Pass `false` to count zero inputs as the lane width.
+Pass `true` only if every input lane is nonzero. The saturation opcode
+selects signed or unsigned arithmetic independently of Rust lane signedness.
+
+The same type suffixes work for `llvm.ctpop`, `llvm.bitreverse`,
+`llvm.bswap`, `llvm.abs`, `llvm.smin`, `llvm.smax`, `llvm.umin` and
+`llvm.umax`. Byte swapping requires a lane width divisible by 16.
+Absolute value takes a constant second argument. With `false`, the signed
+minimum keeps its bit pattern. Pass `true` only when no input lane is
+the signed minimum.
+
 Successful assembly of a hardware instruction does not enable that CPU
 feature. Use the same feature checks and safety preconditions as with
 stdarch. In particular, compile-only coverage of AMX, MOVRS and supervisor
@@ -88,7 +103,9 @@ It builds and runs standalone programs for the following cases.
   restores the original MXCSR and skips paths unavailable on the host CPU.
 - [Direct x86 calls](../tools/test-x86-direct.rs) compare masks, horizontal
   arithmetic and shifts with stdarch and explicit expected values.
-  The horizontal cases require SSE3. The runner also checks that
+  They compare zero counts and saturating arithmetic with Rust scalar
+  methods, including all 65,536 byte pairs. The horizontal cases require
+  SSE3. The runner also checks that
   malformed declarations fail compilation without producing an object.
 - [Dot products](../tools/test-vnni.rs), [bit operations](../tools/test-x86-bits.rs)
   and [half conversions](../tools/test-neconvert.rs) exercise scalar

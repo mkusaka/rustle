@@ -88,8 +88,9 @@ int main(void) {
     return !update(&value) || value != 42;
 }
 """)
-    for tables in ("no", "yes"):
+    for tables, frame in (("no", "no"), ("yes", "non-leaf"), ("no", "yes"), ("yes", "always")):
         subprocess.run([*cmd, "--crate-type=lib", "--emit=obj", "helpers.rs", "-Cpanic=abort",
+                        "-Zunstable-options", f"-Cforce-frame-pointers={frame}",
                         "-Ccodegen-units=1", "-Ctarget-feature=-cmpxchg16b",
                         "-Zstack-protector=all", "-Apartial_stack_protector",
                         "-Zallow-partial-mitigations=stack-protector", f"-Cforce-unwind-tables={tables}"],
@@ -99,11 +100,29 @@ int main(void) {
         subprocess.run([root / "helpers"], check=True, timeout=30)
         names = subprocess.check_output(["nm", "helpers"], cwd=root, text=True)
         info = subprocess.check_output(["readelf", "-wf", "helpers"], cwd=root, text=True)
-        frames = {int(pc, 16) for pc in re.findall(r"\bFDE\b[^\n]*pc=([0-9a-f]+)\.\.", info)}
+        frames = {int(pc, 16): rows for pc, rows in re.findall(
+            r"\bFDE\b[^\n]*pc=([0-9a-f]+)\.\.[0-9a-f]+(.*?)(?:\n\n|\Z)", info, re.S)}
         for pattern in ("cx16_[0-9a-f]+", "ssp_[0-9a-f]+_save", "ssp_[0-9a-f]+_check"):
             addrs = re.findall(rf"(?m)^([0-9a-f]+) [tT] __rustle_{pattern}$", names)
             if not addrs or any((int(pc, 16) in frames) != (tables == "yes") for pc in addrs):
                 raise SystemExit(f"Incorrect helper table policy for {pattern} with tables={tables}")
+        dump = subprocess.check_output(["objdump", "-d", "-Mintel", "helpers"], cwd=root, text=True)
+        expected = frame in ("yes", "always")
+        for pc, symbol in re.findall(r"(?m)^([0-9a-f]+) [tT] (__rustle_cx16_[0-9a-f]+)$", names):
+            code = dump.split(f"<{symbol}>:\n", 1)[1].split("\n\n", 1)[0]
+            for instruction in (r"push\s+rbp", r"mov\s+rbp,rsp", r"pop\s+rbp"):
+                if bool(re.search(instruction, code)) != expected:
+                    raise SystemExit(f"Incorrect CX16 leaf frame with frame-pointers={frame}")
+            if tables == "yes":
+                rows = frames[int(pc, 16)]
+                slot = 24 if expected else 16
+                if f"DW_CFA_offset: r3 (rbx) at cfa-{slot}" not in rows:
+                    raise SystemExit("Incorrect CX16 RBX save location")
+                if expected and not all(rule in rows for rule in (
+                    "DW_CFA_offset: r6 (rbp) at cfa-16", "DW_CFA_def_cfa_register: r6 (rbp)",
+                    "DW_CFA_def_cfa: r7 (rsp) ofs 8", "DW_CFA_restore: r6 (rbp)",
+                )):
+                    raise SystemExit("Incomplete CX16 frame description")
 
     # Exercise a variadic tail jump and a returning, realigned SysV adapter.
     (root / "calls.rs").write_text("""#![no_std]

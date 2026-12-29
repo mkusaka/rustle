@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 
 path = Path(sys.argv[1]) / "src/lib.rs"
-text = path.read_text().replace("Cranelift version: {}", "Cranelift version: {} (rustle-lsan-v1)")
+text = path.read_text().replace("Cranelift version: {}", "Cranelift version: {} (rustle-lsan-v1) (rustle-remark-v1)")
 anchor = "        // Set `config` if not already set."
 if text.count(anchor) != 1:
     raise SystemExit("Cranelift backend init changed")
@@ -45,7 +45,7 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
             (sess.opts.output_types.contains_key(&OutputType::LlvmAssembly), "--emit=llvm-ir"),
             (sess.opts.output_types.contains_key(&OutputType::Bitcode), "--emit=llvm-bc"),
             (sess.opts.output_types.contains_key(&OutputType::ThinLinkBitcode), "--emit=thin-link-bitcode"),
-            (!matches!(&cg.remark, Passes::Some(list) if list.is_empty()), "-Cremark"),
+            (matches!(&cg.remark, Passes::Some(list) if list.iter().any(|s| s != "clif-branch")), "-Cremark"),
             (z.lint_llvm_ir, "-Zlint-llvm-ir"),
             (!z.llvm_target_feature.is_empty(), "-Zllvm-target-feature"),
             (cg.profile_generate.enabled(), "-Cprofile-generate"),
@@ -90,3 +90,25 @@ path.write_text(text.replace(anchor, anchor + """
             tcx.dcx().fatal("System LeakSanitizer requires an AOT executable or rlib");
         }
 """))
+
+# Both decisions occur during MIR lowering while source spans are live.
+path = path.with_name("base.rs")
+text = path.read_text()
+anchor = "                    let test_zero = if is_inverted { !test_zero } else { test_zero };"
+taken = "                        if taken {"
+if text.count(anchor) != 1 or text.count(taken) != 1:
+    raise SystemExit("Unexpected CLIF branch peephole")
+text = text.replace(anchor, anchor + """
+                    use rustc_session::config::Passes;
+                    let remark = match &fx.tcx.sess.opts.cg.remark {
+                        Passes::All => true,
+                        Passes::Some(names) => names.iter().any(|s| s == "clif-branch"),
+                    };
+                    if remark && is_inverted {
+                        fx.tcx.dcx().span_note(source_info.span, "clif-branch: folded comparison with zero into branch");
+                    }""")
+text = text.replace(taken, """                        if remark {
+                            fx.tcx.dcx().span_note(source_info.span, "clif-branch: replaced known branch with a jump");
+                        }
+""" + taken)
+path.write_text(text)

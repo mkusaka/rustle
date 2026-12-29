@@ -34,8 +34,9 @@ rustle_activate_portable() {
         fi
     done
     # Cargo implicitly searches its home bin *before* PATH unless that
-    # directory is listed explicitly. Only add it when an installed plugin
-    # would shadow this product. Preserve Cargo's spelling (including "..").
+    # directory is listed explicitly. rustup does the same for +ohm, even
+    # when only compiler proxies are installed. Keep both behind the
+    # selected tools. Preserve Cargo's spelling (including "..").
     cargo_home=${CARGO_HOME-}
     if [[ -z $cargo_home ]]; then
         cargo_home=~
@@ -46,10 +47,11 @@ rustle_activate_portable() {
         cargo_home="$cwd/$cargo_home"
     fi
     cargo_bin=${cargo_home%/}/bin
-    if [[ -f $cargo_bin/cargo-rustle && -x $cargo_bin/cargo-rustle &&
+    if [[ ${3-} == --ohm ]] ||
+       [[ -f $cargo_bin/cargo-rustle && -x $cargo_bin/cargo-rustle &&
           ! $cargo_bin/cargo-rustle -ef $product/cargo-rustle ]]; then
         if [[ $cargo_bin == *:* ]]; then
-            echo 'Conflicting cargo-rustle under a Cargo home containing a PATH separator' >&2
+            echo 'Cannot order tools under a Cargo home containing a PATH separator' >&2
             return 1
         fi
         # Keep relative CARGO_HOME and PATH in agreement after a cd.

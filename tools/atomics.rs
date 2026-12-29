@@ -31,15 +31,26 @@ fn rustle_cmpxchg16b(
     let name = format!("__rustle_cx16_{:016x}", hash.finish());
     // SysV AMD64: pointer in rdi, expected in rdx:rsi, replacement in
     // r8:rcx, result in rdx:rax. Save the callee-saved rbx across the op.
-    let (start, save, restore, end) = if fx.tcx.sess.must_emit_unwind_tables() {
-        (
-            ".cfi_startproc",
+    use rustc_target::spec::FramePointer;
+    let sess = fx.tcx.sess;
+    let framed = { sess.target.options.frame_pointer }.ratchet(sess.opts.cg.force_frame_pointers)
+        == FramePointer::Always;
+    let tables = sess.must_emit_unwind_tables();
+    let (start, end) = if tables { (".cfi_startproc", ".cfi_endproc") } else { ("", "") };
+    let (prologue, save, restore) = match (framed, tables) {
+        (true, true) => (
+            "pushq %rbp\n.cfi_adjust_cfa_offset 8\n.cfi_offset %rbp,-16\n\
+             movq %rsp,%rbp\n.cfi_def_cfa_register %rbp\n",
+            ".cfi_offset %rbx,-24",
+            ".cfi_restore %rbx\npopq %rbp\n.cfi_def_cfa %rsp,8\n.cfi_restore %rbp",
+        ),
+        (true, false) => ("pushq %rbp\nmovq %rsp,%rbp\n", "", "popq %rbp"),
+        (false, true) => (
+            "",
             ".cfi_adjust_cfa_offset 8\n.cfi_offset %rbx,-16",
             ".cfi_restore %rbx\n.cfi_adjust_cfa_offset -8",
-            ".cfi_endproc",
-        )
-    } else {
-        ("", "", "", "")
+        ),
+        (false, false) => ("", "", ""),
     };
     fx.inline_asm.push_str(&format!(
         r#"
@@ -50,7 +61,7 @@ fn rustle_cmpxchg16b(
 {name}:
 .att_syntax prefix
 {start}
-pushq %rbx
+{prologue}pushq %rbx
 {save}
 movq %rsi,%rax
 movq %rcx,%rbx

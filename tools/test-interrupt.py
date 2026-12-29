@@ -42,6 +42,16 @@ pub extern "x86-interrupt" fn basic(_: *const u8) {}
 pub extern "x86-interrupt" fn exception(mut frame: Frame, error: u64) {
     unsafe { core::ptr::write_volatile(&raw mut frame.0[0], error); }
 }
+#[repr(transparent)]
+pub struct ErrorCode(u64);
+#[unsafe(no_mangle)]
+pub extern "x86-interrupt" fn wrapped(mut frame: Frame, error: ErrorCode) {
+    unsafe { core::ptr::write_volatile(&raw mut frame.0[0], error.0); }
+}
+#[unsafe(no_mangle)]
+pub extern "x86-interrupt" fn signed(mut frame: Frame, error: i64) {
+    unsafe { core::ptr::write_volatile(&raw mut frame.0[0], error as u64); }
+}
 #[unsafe(no_mangle)]
 pub static VECTOR: extern "x86-interrupt" fn(Frame, u64) = exception;
 #[unsafe(no_mangle)]
@@ -55,6 +65,11 @@ REJECT = (
     ('#[unsafe(no_mangle)] pub extern "x86-interrupt" fn big(_: [u64; 6]) {}',
      SAFE, "1..=40 byte frame"),
     ('#[unsafe(no_mangle)] pub extern "x86-interrupt" fn bad(_: u64, _: u32) {}',
+     SAFE, "optional u64"),
+    ('#[unsafe(no_mangle)] pub extern "x86-interrupt" fn floating(_: u64, _: f64) {}',
+     SAFE, "optional u64"),
+    ('#[repr(transparent)] pub struct Restricted(core::num::NonZeroU64); '
+     '#[unsafe(no_mangle)] pub extern "x86-interrupt" fn restricted(_: u64, _: Restricted) {}',
      SAFE, "optional u64"),
     (SYMBOLS + "pub fn call() { handler_one(0); }", (), "cannot be called"),
     (SYMBOLS + "pub fn call_ptr() { unsafe { FOREIGN(0) } }", (), "cannot be called"),
@@ -131,8 +146,10 @@ def check(compiler, backend):
                     raise SystemExit(f"Unexpected interrupt frame metadata for {marker}")
             dump = subprocess.check_output(["objdump", "-dr", obj], text=True,
                                            cwd=folder, env=env, timeout=30)
-            for name in ("basic", "exception", "divergent"):
-                check_entry(dump, name, name == "exception")
+            for name in ("basic", "divergent"):
+                check_entry(dump, name, False)
+            for name in ("exception", "wrapped", "signed"):
+                check_entry(dump, name, True)
 
         for index, (source, flags, message) in enumerate(REJECT):
             obj = Path(folder) / f"invalid-{index}.o"

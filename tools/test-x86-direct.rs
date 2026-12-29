@@ -30,7 +30,85 @@ struct Half([u16; 8]);
 #[derive(Clone, Copy)]
 struct Wide([u64; 2]);
 
+#[repr(simd)]
+#[derive(Clone, Copy)]
+struct Pair128([u128; 2]);
+
 unsafe extern "llvm-intrinsic" {
+    #[link_name = "llvm.sadd.sat.v2i128"]
+    fn signed_add_pair(x: Pair128, y: Pair128) -> Pair128;
+    #[link_name = "llvm.ssub.sat.v2i128"]
+    fn signed_sub_pair(x: Pair128, y: Pair128) -> Pair128;
+    #[link_name = "llvm.uadd.sat.v2i128"]
+    fn unsigned_add_pair(x: Pair128, y: Pair128) -> Pair128;
+    #[link_name = "llvm.usub.sat.v2i128"]
+    fn unsigned_sub_pair(x: Pair128, y: Pair128) -> Pair128;
+    #[link_name = "llvm.smin.v2i128"]
+    fn signed_min_pair(x: Pair128, y: Pair128) -> Pair128;
+    #[link_name = "llvm.bswap.v2i128"]
+    fn swap_pair(x: Pair128) -> Pair128;
+    #[link_name = "llvm.ctlz.v2i128"]
+    fn leading_pair(x: Pair128, poison: bool) -> Pair128;
+    #[link_name = "llvm.abs.v2i128"]
+    fn abs_pair(x: Pair128, poison: bool) -> Pair128;
+    #[link_name = "llvm.bitreverse.v2i128"]
+    fn reverse_pair(x: Pair128) -> Pair128;
+    #[link_name = "llvm.ctpop.i32"]
+    fn ctpop_i32(x: u32) -> u32;
+    #[link_name = "llvm.ctpop.v4i32"]
+    fn ctpop_v4i32(x: Words) -> Words;
+    #[link_name = "llvm.bitreverse.i32"]
+    fn bitreverse_i32(x: u32) -> u32;
+    #[link_name = "llvm.bitreverse.v4i32"]
+    fn bitreverse_v4i32(x: Words) -> Words;
+    #[link_name = "llvm.bswap.i32"]
+    fn bswap_i32(x: u32) -> u32;
+    #[link_name = "llvm.bswap.v4i32"]
+    fn bswap_v4i32(x: Words) -> Words;
+    #[link_name = "llvm.abs.i32"]
+    fn abs_i32(x: u32, poison: bool) -> u32;
+    #[link_name = "llvm.abs.v4i32"]
+    fn abs_v4i32(x: Words, poison: bool) -> Words;
+    #[link_name = "llvm.smin.i32"]
+    fn smin_i32(x: u32, y: u32) -> u32;
+    #[link_name = "llvm.smin.v4i32"]
+    fn smin_v4i32(x: Words, y: Words) -> Words;
+    #[link_name = "llvm.smax.i32"]
+    fn smax_i32(x: u32, y: u32) -> u32;
+    #[link_name = "llvm.smax.v4i32"]
+    fn smax_v4i32(x: Words, y: Words) -> Words;
+    #[link_name = "llvm.umin.i32"]
+    fn umin_i32(x: u32, y: u32) -> u32;
+    #[link_name = "llvm.umin.v4i32"]
+    fn umin_v4i32(x: Words, y: Words) -> Words;
+    #[link_name = "llvm.umax.i32"]
+    fn umax_i32(x: u32, y: u32) -> u32;
+    #[link_name = "llvm.umax.v4i32"]
+    fn umax_v4i32(x: Words, y: Words) -> Words;
+    #[link_name = "llvm.sadd.sat.i64"]
+    fn signed_add(x: i64, y: i64) -> i64;
+    #[link_name = "llvm.ssub.sat.i64"]
+    fn signed_sub(x: i64, y: i64) -> i64;
+    #[link_name = "llvm.uadd.sat.i64"]
+    fn unsigned_add(x: u64, y: u64) -> u64;
+    #[link_name = "llvm.usub.sat.i64"]
+    fn unsigned_sub(x: u64, y: u64) -> u64;
+    #[link_name = "llvm.sadd.sat.v16i8"]
+    fn signed_add_bytes(x: Bytes, y: Bytes) -> Bytes;
+    #[link_name = "llvm.ssub.sat.v16i8"]
+    fn signed_sub_bytes(x: Bytes, y: Bytes) -> Bytes;
+    #[link_name = "llvm.uadd.sat.v16i8"]
+    fn unsigned_add_bytes(x: Bytes, y: Bytes) -> Bytes;
+    #[link_name = "llvm.usub.sat.v16i8"]
+    fn unsigned_sub_bytes(x: Bytes, y: Bytes) -> Bytes;
+    #[link_name = "llvm.ctlz.i64"]
+    fn leading(x: u64, poison: bool) -> u64;
+    #[link_name = "llvm.cttz.i64"]
+    fn trailing(x: u64, poison: bool) -> u64;
+    #[link_name = "llvm.ctlz.v4i32"]
+    fn leading_words(x: Words, poison: bool) -> Words;
+    #[link_name = "llvm.cttz.v4i32"]
+    fn trailing_words(x: Words, poison: bool) -> Words;
     #[link_name = "llvm.x86.sse2.pslli.w"]
     fn left16(x: Half, count: i32) -> Half;
     #[link_name = "llvm.x86.sse2.psrli.w"]
@@ -97,7 +175,169 @@ fn horizontal() {
     }
 }
 
+fn check_pair128() {
+    let values = black_box([
+        0,
+        1,
+        u128::from(u64::MAX),
+        1 << 64,
+        i128::MAX as u128,
+        i128::MIN as u128,
+        u128::MAX - 1,
+        u128::MAX,
+    ]);
+    // SAFETY: both lanes are initialized. The poison flags are false
+    // so zero and the signed minimum have defined results.
+    unsafe {
+        let lanes = |v| transmute::<Pair128, [u128; 2]>(v);
+        // On little-endian x86, reverse the bytes within each 16-byte
+        // lane, without exchanging lanes or just reversing each u64.
+        let data = black_box(*b"abcdefghijklmnop0123456789ABCDEF");
+        let pair = transmute::<[u8; 32], Pair128>(data);
+        let bytes = transmute::<Pair128, [u8; 32]>(swap_pair(pair));
+        assert_eq!(&bytes, b"ponmlkjihgfedcbaFEDCBA9876543210");
+
+        for a in values {
+            let x = [a, !a];
+            let v = Pair128(x);
+            assert_eq!(lanes(swap_pair(v)), x.map(u128::swap_bytes));
+            assert_eq!(lanes(reverse_pair(v)), x.map(u128::reverse_bits));
+            assert_eq!(
+                lanes(leading_pair(v, false)),
+                x.map(|n| u128::from(n.leading_zeros()))
+            );
+            assert_eq!(
+                lanes(abs_pair(v, false)),
+                x.map(|n| (n as i128).unsigned_abs())
+            );
+            for b in values {
+                let y = [b, !b];
+                let w = Pair128(y);
+                let sa = lanes(signed_add_pair(v, w));
+                let ss = lanes(signed_sub_pair(v, w));
+                let ua = lanes(unsigned_add_pair(v, w));
+                let us = lanes(unsigned_sub_pair(v, w));
+                let min = lanes(signed_min_pair(v, w));
+                for i in 0..2 {
+                    assert_eq!(ua[i], x[i].saturating_add(y[i]));
+                    assert_eq!(us[i], x[i].saturating_sub(y[i]));
+                    let (left, right) = (x[i] as i128, y[i] as i128);
+                    assert_eq!(sa[i] as i128, left.saturating_add(right));
+                    assert_eq!(ss[i] as i128, left.saturating_sub(right));
+                    assert_eq!(min[i] as i128, left.min(right));
+                }
+            }
+        }
+    }
+}
+
+fn check_bit_operations() {
+    let values = black_box([0, 1, 1 << 31, 0x7fff_ffff, u32::MAX, 0x1234_5678]);
+    // SAFETY: the only call with the poison flag set excludes signed MIN.
+    unsafe {
+        for x in values {
+            assert_eq!(ctpop_i32(x), x.count_ones());
+            assert_eq!(bitreverse_i32(x), x.reverse_bits());
+            assert_eq!(bswap_i32(x), x.swap_bytes());
+            assert_eq!(abs_i32(x, false), (x as i32).unsigned_abs());
+            if x != 1 << 31 {
+                assert_eq!(abs_i32(x, true), (x as i32).unsigned_abs());
+            }
+            for y in values {
+                assert_eq!(smin_i32(x, y), (x as i32).min(y as i32) as u32);
+                assert_eq!(smax_i32(x, y), (x as i32).max(y as i32) as u32);
+                assert_eq!(umin_i32(x, y), x.min(y));
+                assert_eq!(umax_i32(x, y), x.max(y));
+            }
+        }
+
+        let lanes = |words| transmute::<Words, [u32; 4]>(words);
+        for bit in 0..32 {
+            let x = black_box([1u32 << bit, 0, 0x8000_0000, 0x8765_4321]);
+            let y = black_box([u32::MAX, 0x8000_0000, 0x7fff_ffff, 1u32 << bit]);
+            let (a, b) = (Words(x), Words(y));
+            assert_eq!(lanes(ctpop_v4i32(a)), x.map(u32::count_ones));
+            assert_eq!(lanes(bitreverse_v4i32(a)), x.map(u32::reverse_bits));
+            assert_eq!(lanes(bswap_v4i32(a)), x.map(u32::swap_bytes));
+            assert_eq!(lanes(abs_v4i32(a, false)), x.map(|v| (v as i32).unsigned_abs()));
+            let small = lanes(smin_v4i32(a, b));
+            let large = lanes(smax_v4i32(a, b));
+            let unsigned_small = lanes(umin_v4i32(a, b));
+            let unsigned_large = lanes(umax_v4i32(a, b));
+            for i in 0..4 {
+                assert_eq!(small[i], (x[i] as i32).min(y[i] as i32) as u32);
+                assert_eq!(large[i], (x[i] as i32).max(y[i] as i32) as u32);
+                assert_eq!(unsigned_small[i], x[i].min(y[i]));
+                assert_eq!(unsigned_large[i], x[i].max(y[i]));
+            }
+        }
+    }
+}
+
+fn check_saturation() {
+    // The vector declarations deliberately share an unsigned representation
+    // to check that the intrinsic name determines signedness.
+    let values = black_box([i64::MIN, -2, -1, 0, 1, 2, i64::MAX]);
+    unsafe {
+        for x in values {
+            for y in values {
+                assert_eq!(signed_add(x, y), x.saturating_add(y));
+                assert_eq!(signed_sub(x, y), x.saturating_sub(y));
+                let (x, y) = (x as u64, y as u64);
+                assert_eq!(unsigned_add(x, y), x.saturating_add(y));
+                assert_eq!(unsigned_sub(x, y), x.saturating_sub(y));
+            }
+        }
+        // Cover every pair of byte inputs, including both signed limits.
+        for x in 0..=u8::MAX {
+            let a = Bytes(black_box([x; 16]));
+            for base in (0..=u8::MAX).step_by(16) {
+                let lanes = black_box(std::array::from_fn(|i| base + i as u8));
+                let b = Bytes(lanes);
+                let sa: [i8; 16] = transmute(signed_add_bytes(a, b));
+                let ss: [i8; 16] = transmute(signed_sub_bytes(a, b));
+                let ua: [u8; 16] = transmute(unsigned_add_bytes(a, b));
+                let us: [u8; 16] = transmute(unsigned_sub_bytes(a, b));
+                assert_eq!(sa, lanes.map(|y| (x as i8).saturating_add(y as i8)));
+                assert_eq!(ss, lanes.map(|y| (x as i8).saturating_sub(y as i8)));
+                assert_eq!(ua, lanes.map(|y| x.saturating_add(y)));
+                assert_eq!(us, lanes.map(|y| x.saturating_sub(y)));
+            }
+        }
+    }
+}
+
+fn check_zero_counts() {
+    // SAFETY: true is used only for nonzero values, including every lane.
+    unsafe {
+        for x in black_box([0, 1, 0x8100, 1 << 63, u64::MAX]) {
+            assert_eq!(leading(x, false), u64::from(x.leading_zeros()));
+            assert_eq!(trailing(x, false), u64::from(x.trailing_zeros()));
+            if x != 0 {
+                assert_eq!(leading(x, true), u64::from(x.leading_zeros()));
+                assert_eq!(trailing(x, true), u64::from(x.trailing_zeros()));
+            }
+        }
+        for i in 0..32 {
+            let x = black_box([0, 1u32 << i, u32::MAX, 0x0010_8000]);
+            let left: [u32; 4] = transmute(leading_words(Words(x), false));
+            let right: [u32; 4] = transmute(trailing_words(Words(x), false));
+            assert_eq!(left, x.map(u32::leading_zeros));
+            assert_eq!(right, x.map(u32::trailing_zeros));
+            let y = black_box(x.map(|v| v.max(1)));
+            let left: [u32; 4] = transmute(leading_words(Words(y), true));
+            let right: [u32; 4] = transmute(trailing_words(Words(y), true));
+            assert_eq!(left, y.map(u32::leading_zeros));
+            assert_eq!(right, y.map(u32::trailing_zeros));
+        }
+    }
+}
+
 fn main() {
+    check_pair128();
+    check_bit_operations();
+    check_saturation();
+    check_zero_counts();
     // SAFETY: SSE2 is baseline on x86-64. Each vector view has 128 bits.
     unsafe {
         for n in 0..16 {

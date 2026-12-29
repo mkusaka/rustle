@@ -48,7 +48,7 @@ rustle_activate_ohm() {
             return 1
         fi
     done
-    source "$repo/tools/activate-portable.sh" "$bundle/host" "$product" || return 1
+    source "$repo/tools/activate-portable.sh" "$bundle/host" "$product" --ohm || return 1
     # Keep rustup's cargo proxy ahead of the host's plain cargo. Cargo
     # must resolve cargo-rustle from the portable distribution.
     # Remove the portable prefix but keep any Cargo home entry at the end.

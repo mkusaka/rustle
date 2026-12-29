@@ -14,6 +14,42 @@ fn main() {
     }
     assert_eq!(high, 0x12);
 
+    // Reserving AX, CX and DX for scratch outputs would force SIL
+    // for the byte and BH for the input, an unencodable combination.
+    let (x, y, z, upper): (u64, u64, u64, u8);
+    unsafe {
+        asm!(
+            "mov {}, 1", "mov {}, 2", "mov {}, 3", "mov {}, {:h}",
+            out(reg) x, out(reg) y, out(reg) z, out(reg_byte) upper,
+            in(reg_abcd) 0xabcd_u64,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    assert_eq!((x, y, z, upper), (1, 2, 3, 0xab));
+
+    // The low byte of a full register has the same restriction. Keep
+    // the upper bytes defined and exercise the other non-REX widths.
+    let (i, j, k, low): (u64, u64, u64, u64);
+    unsafe {
+        asm!(
+            "mov {0}, 1", "mov {1}, 2", "mov {2}, 3",
+            "mov {3}, 256", "mov {3:l}, {4:h}",
+            out(reg) i, out(reg) j, out(reg) k, out(reg) low,
+            in(reg_abcd) 0x7856_u64,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    assert_eq!((i, j, k, low), (1, 2, 3, 0x178));
+    let extended: u64;
+    unsafe {
+        asm!(
+            "movzx {0:e}, {1:h}", "movzx {0:x}, {1:h}",
+            out(reg) extended, in(reg_abcd) 0x9abc_u64,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    assert_eq!(extended, 0x9a);
+
     let (a, b, c, d): (u64, u64, u64, u64);
     let (byte, total): (u8, u64);
     unsafe {

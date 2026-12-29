@@ -251,7 +251,8 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                 or (key == "sanitizer" and (setting != "leak" or "(rustle-lsan-v1)" not in markers))
                 or (key in ("profile-use", "profile-generate") and "(rustle-pgo-v1)" not in markers)
                 or (key in ("llvm-plugins", "llvm-module-flag", "llvm-target-feature", "passes",
-                            "remark", "autodiff", "offload") and setting.strip())
+                            "autodiff", "offload") and setting.strip())
+                or (key == "remark" and setting.strip() and "(rustle-remark-v1)" not in markers)
                 or (key == "instrument-mcount" and not disabled
                     and (not mcount or setting not in ("", "yes", "on", "true", "y")))
                 or (key == "codegen-emit-retag" and "(rustle-retag-v1)" not in markers)

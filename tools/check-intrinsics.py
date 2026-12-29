@@ -1315,6 +1315,29 @@ def patch(root):
         if count != 1 or "replacing with trap" in patched:
             raise SystemExit(f"Unexpected intrinsic fallback in {path.name}, check compiler revision")
         updates[path] = patched
+
+    # The pinned vector ctlz arm assumes one argument. Both zero counts
+    # take a second i1 immarg indicating whether zero inputs are poison.
+    path = root / "src/intrinsics/llvm.rs"
+    source = updates[path]
+    start = '        _ if intrinsic.starts_with("llvm.ctlz.v") => {'
+    end = '        _ if intrinsic.starts_with("llvm.fma.v") => {'
+    new_ops = ("cttz", "abs", "bitreverse", "bswap", "smin", "smax", "umin", "umax",
+               "sadd.sat", "ssub.sat", "uadd.sat", "usub.sat")
+    if (source.count(start) != 1 or source.count(end) != 1
+            or source.count("llvm.ctpop.v") != 1 or any(f"llvm.{op}." in source for op in new_ops)):
+        raise SystemExit("Unexpected integer dispatch, check compiler revision")
+    updates[path] = source[:source.index(start)] + r'''
+        _ if matches!(intrinsic.rsplit_once('.'), Some((
+            "llvm.ctlz" | "llvm.cttz" | "llvm.ctpop" | "llvm.abs" | "llvm.bswap" | "llvm.bitreverse"
+            | "llvm.smin" | "llvm.smax" | "llvm.umin" | "llvm.umax"
+            | "llvm.sadd.sat" | "llvm.uadd.sat" | "llvm.ssub.sat" | "llvm.usub.sat", _
+        ))) => {
+            rustle_direct_integer(fx, intrinsic, args, ret, span);
+        }
+
+''' + source[source.index(end):]
+    updates[path] += "\n" + Path(__file__).with_name("direct-integers.rs").read_text()
     for path, text in updates.items():
         path.write_text(text)
 
@@ -1346,6 +1369,42 @@ fn main() {{ unsafe {{ missing() }} }}
             if prefix == "x86.":
                 reject(name, source, f"error: unsupported {arch}llvm intrinsic {name}",
                        ("-Copt-level=3",))
+
+        for signature, arguments in (
+            ("(x: u32) -> u32", "1"),
+            ("(x: u32, poison: bool) -> u64", "1, false"),
+            ("(x: u32, poison: bool) -> u32", "1, std::hint::black_box(false)"),
+        ):
+            name = "llvm.ctlz.i32"
+            source = f'''
+#![feature(link_llvm_intrinsics)]
+#![allow(internal_features)]
+unsafe extern "llvm-intrinsic" {{
+    #[link_name = "{name}"] fn count{signature};
+}}
+fn main() {{ unsafe {{ std::hint::black_box(count({arguments})); }} }}
+'''
+            reject(name, source, f"error: invalid signature for {name}")
+
+        for name, signature, arguments in (
+            ("llvm.bswap.i8", "(x: u8) -> u8", "1"),
+            ("llvm.bitreverse.i32", "(x: u32, y: bool) -> u32", "1, false"),
+            ("llvm.ctpop.v4i32", "(x: u32) -> u32", "1"),
+            ("llvm.abs.i32", "(x: i32) -> i32", "1"),
+            ("llvm.smin.i32", "(x: i32, y: i16) -> i32", "1, 2"),
+            ("llvm.sadd.sat.i32", "(x: u32, y: u16) -> u32", "1, 2"),
+            ("llvm.usub.sat.v4i32", "(x: u32, y: u32) -> u32", "1, 2"),
+            ("llvm.uadd.sat.i32", "(x: u32, y: u32) -> f32", "1, 2"),
+        ):
+            source = f'''
+#![feature(link_llvm_intrinsics)]
+#![allow(internal_features)]
+unsafe extern "llvm-intrinsic" {{
+    #[link_name = "{name}"] fn op{signature};
+}}
+fn main() {{ unsafe {{ std::hint::black_box(op({arguments})); }} }}
+'''
+            reject(name, source, f"error: invalid signature for {name}")
 
         # Malformed direct declarations must fail before code generation
         # can read a full XMM register from a smaller argument or result.

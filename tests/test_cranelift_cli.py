@@ -1302,6 +1302,20 @@ pub fn answer() -> u8 { 42 }
                         expected = "Rustle native coverage needs -Zno-profiler-runtime"
                     self.assertIn(expected, failed.stderr, "missing unsupported feature diagnostic")
 
+    def test_native_branch_remarks(self):
+        self.require_clif()
+        if "(rustle-remark-v1)" not in self.backend_markers():
+            self.skipTest("compiler without native branch remarks")
+        (self.root / "src/main.rs").write_text(
+            '#[inline(never)] fn branch(n:u32)->u32 { if n == 0 { 7 } else { 5 } }\n'
+            'fn main(){ println!("{}", branch(0)); }\n')
+        for python, selection in (("0", "clif-branch"), ("1", "all")):
+            with self.subTest(python=python):
+                result = self.invoke("run", RUSTLE_PYTHON=python,
+                                     RUSTFLAGS=f"-Cremark={selection} -Zmir-opt-level=0")
+                self.assertIn("clif-branch: folded comparison", result.stderr)
+                self.assertEqual(result.stdout.strip(), "7")
+
     def test_quick_supports_unwind_tables_but_delegates_frame_pointers(self):
         self.require_clif()
         (self.root / "src/main.rs").write_text(

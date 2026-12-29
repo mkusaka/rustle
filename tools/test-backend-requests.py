@@ -17,7 +17,7 @@ with tempfile.TemporaryDirectory() as tmp:
            source, "--out-dir", output]
     for flag in (
         "--emit=llvm-ir", "--emit=llvm-bc", "--emit=thin-link-bitcode",
-        "-Cremark=all", "-Zlint-llvm-ir",
+        "-Cremark=unknown", "-Zlint-llvm-ir",
         "-Zllvm-target-feature=+avx2",
     ):
         result = subprocess.run([*cmd, flag], cwd=tmp, env=env, text=True,
@@ -29,3 +29,16 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([*cmd, "--emit=obj", "-Zfunction-return=keep", "-Zlint-llvm-ir=no",
                     "-Zindirect-branch-cs-prefix=no", "-Zretpoline=no",
                     "-Zretpoline-external-thunk=no"], cwd=tmp, env=env, check=True, timeout=60)
+
+    source.write_text("""#![no_std]
+#[unsafe(no_mangle)]
+pub fn branch(n: u32) -> u32 {
+    if n == 0 { 7 } else { 5 }
+}
+""")
+    for flags in ([], ["-Cremark=all"], ["-Cremark=clif-branch"]):
+        result = subprocess.run([*cmd, "--emit=obj", "-Zmir-opt-level=0", *flags],
+                                cwd=tmp, env=env, check=True, text=True,
+                                capture_output=True, timeout=60)
+        if ("clif-branch: folded comparison" in result.stderr) != bool(flags):
+            raise SystemExit(f"Wrong branch remark selection {flags}: {result.stderr}")

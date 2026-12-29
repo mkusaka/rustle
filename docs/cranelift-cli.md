@@ -75,6 +75,7 @@ for `catch_unwind` and cleanup during panic.
 | LeakSanitizer | [Optional GCC runtime](#optional-system-leaksanitizer) on x86-64 GNU/Linux |
 | Native function tracing | [Entry, return and tail events](#native-function-tracing) on matching staged compilers |
 | Native function, line, branch and condition coverage | [LCOV and source-span JSON](#native-source-coverage) with a matching portable host |
+| `-Cremark=clif-branch` or `-Cremark=all` | Report folded zero comparisons and known branches with source locations on the staged compiler. Other pass names are rejected. Quick is disabled for these requests. |
 | LLVM coverage, LLVM profiles, XRay, other sanitizers | Rejected to avoid silently omitting instrumentation |
 | Other compiler backends, custom linker selection or direct `--sysroot` flags | Rejected. Use `RUSTLE_SYSROOT` for a matching Rustle sysroot. |
 | Watch, nextest run, optional Rattle daemon | Supported with the native CLI |

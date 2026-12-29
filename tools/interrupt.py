@@ -117,13 +117,27 @@ fn rustle_check_interrupt<'tcx>(
             && arg.layout.align.bytes() <= 8
     });
     let error_ok = abi.args.get(1).is_none_or(|arg| {
-        matches!(arg.mode, PassMode::Direct(_))
-            && (arg.layout.ty == tcx.types.u64 || arg.layout.ty == tcx.types.usize)
+        // The error word goes straight from the hardware slot to RSI.
+        // Accept signed words and transparent integer wrappers only when
+        // every bit pattern is valid, including the zero error code.
+        let integer = match arg.layout.ty.kind() {
+            ty::Int(_) | ty::Uint(_) => true,
+            ty::Adt(def, _) => def.is_struct() && def.repr().transparent(),
+            _ => false,
+        };
+        integer && matches!(arg.mode, PassMode::Direct(_))
+            && matches!(
+                arg.layout.backend_repr,
+                rustc_abi::BackendRepr::Scalar(rustc_abi::Scalar::Initialized {
+                    value: rustc_abi::Primitive::Int(rustc_abi::Integer::I64, _),
+                    valid_range,
+                }) if valid_range.is_full_for(arg.layout.size)
+            )
     });
     if !frame_ok || !error_ok || abi.args.len() > 2 || !matches!(abi.ret.mode, PassMode::Ignore) {
         tcx.dcx().span_fatal(
             span,
-            "x86-interrupt requires a 1..=40 byte frame aligned to at most 8 and an optional u64 or usize error code",
+            "x86-interrupt requires a 1..=40 byte frame aligned to at most 8 and an optional u64, i64, usize, isize or transparent full-range 64-bit integer error code",
         );
     }
 }

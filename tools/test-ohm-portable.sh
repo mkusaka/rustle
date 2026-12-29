@@ -51,14 +51,25 @@ printf 'Hello\n' | PATH="$repo/bin:$PATH" LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/au
     --target-dir "$tmp/plain" --manifest-path "$fixtures/examples/hosted/Cargo.toml" -- 32 \
     >plain.stdout 2>plain.log
 grep -Fxq 'hELLO' plain.stdout
-# Cargo can prefer an installed plugin even if its directory is off PATH.
+# rustup can prepend compiler proxies even without an installed plugin.
 mkdir -p "$CARGO_HOME/bin"
-cat >"$CARGO_HOME/bin/cargo-rustle" <<'SH'
+cat >"$CARGO_HOME/bin/rustc" <<'SH'
 #!/bin/sh
 : > "${0%/*}/called"
 exit 98
 SH
-chmod +x "$CARGO_HOME/bin/cargo-rustle"
+chmod +x "$CARGO_HOME/bin/rustc"
+ln -s rustc "$CARGO_HOME/bin/rustdoc"
+(
+    source "$repo/tools/activate-ohm.sh" rustle
+    [[ :$PATH: == *":$CARGO_HOME/bin:"* ]]
+    for compiler in rustc rustdoc; do
+        rustup run ohm sh -c 'exec "$1" -vV' sh "$compiler" 2>proxy.log |
+            grep -F "Cranelift version:" >/dev/null
+    done
+)
+# Cargo can also prefer a stale plugin from its home over the product.
+ln -s rustc "$CARGO_HOME/bin/cargo-rustle"
 source "$repo/tools/activate-ohm.sh" rustle
 [[ $CARGO_HOME == "$tmp/cargo" && $(command -v cargo-rustle) -ef "$product/cargo-rustle" ]]
 cargo +ohm -V | grep -q '(ohm-'
@@ -137,7 +148,7 @@ with Path("watch.log").open("w") as log:
 PYTHON
 logs+=(watch.log)
 if [[ -e "$tmp/cargo/bin/called" ]]; then
-    echo "Ohm selected a stale installed cargo-rustle" >&2
+    echo "Ohm selected a stale compiler or plugin from Cargo home" >&2
     exit 1
 fi
 for log in "${logs[@]}"; do
