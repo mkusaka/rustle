@@ -1193,14 +1193,13 @@ pub fn answer() -> u8 { 42 }
                     self.assertTrue("Cranelift does not support" in failed.stderr,
                                     "missing unsupported feature diagnostic")
 
-    def test_forced_unwind_tables_and_frame_pointers_disable_quick(self):
+    def test_quick_supports_unwind_tables_but_delegates_frame_pointers(self):
         self.require_clif()
         (self.root / "src/main.rs").write_text(
             '#[inline(never)] fn flip(x:u8)->u8 { x ^ 3 }\n'
             'fn main(){ println!("{}", flip(41)); }\n')
-        # The same function must qualify with the default settings. Quick
-        # emits raw instructions without the requested frame metadata.
-        for flags, quick in (("", 1), ("-Cforce-unwind-tables=yes", 0),
+        # Quick emits CFI for the leaf. Cranelift handles forced frame pointers.
+        for flags, quick in (("", 1), ("-Cforce-unwind-tables=yes", 1),
                              ("-Cforce-frame-pointers=yes", 0)):
             with self.subTest(flags=flags):
                 result = self.invoke("run", RUSTFLAGS=flags)

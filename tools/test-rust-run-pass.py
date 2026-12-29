@@ -15,6 +15,8 @@ AUDIT = runpy.run_path(str(ROOT / "tools/verify-cranelift.py"))
 environment = runpy.run_path(str(ROOT / "tools/check-portable-edits.py"))["environment"]
 SHA256 = "6a29f7a52fcbd208ecfecd3774d7d6fa9a40f862460168dd05e584487bbefc71"
 CASES = """
+c-variadic/naked.rs
+c-variadic/same-program-multiple-abis-x86_64.rs
 abi/abi-sysv64-register-usage.rs
 abi/custom.rs
 abi/extern/extern-call-direct.rs
@@ -264,6 +266,7 @@ union/union_destructure.rs
 
 # Extra cases require one of two shared upstream files, or a revision.
 AUXILIARY = """
+macros/macros-in-extern.rs
 asm/cfg.rs:reva
 asm/cfg.rs:revb
 asm/label-operand.rs:x86_64
@@ -327,8 +330,40 @@ simd/target-feature-mixup.rs
 """.split()
 
 
+# Some upstream run-pass files are module bodies without a main function.
+# Compile them via their actual crate roots, keeping relative paths intact.
+SIMPLE = "mod_dir_simple/test.rs"
+MODULES = {
+    "modules/mod_dir_implicit.rs": ["mod_dir_implicit_aux/mod.rs"],
+    "modules/mod_dir_path.rs": [SIMPLE, "auxiliary/two_macros_2.rs"],
+    "modules/mod_dir_path2.rs": [SIMPLE],
+    "modules/mod_dir_path3.rs": [SIMPLE],
+    "modules/mod_dir_path_multi.rs": [SIMPLE],
+    "modules/mod_dir_recursive.rs": [SIMPLE, "mod_dir_simple/load_another_mod.rs"],
+    "modules/mod_dir_simple.rs": [SIMPLE],
+    "modules/mod_file.rs": ["mod_file_aux.rs"],
+    "modules/mod_file_with_path_attr.rs": ["mod_file_aux.rs"],
+    "non_modrs_mods/non_modrs_mods.rs": [
+        "foors_mod.rs", "modrs_mod/mod.rs",
+        "some_crazy_attr_mod_dir/arbitrary_name.rs",
+        "some_crazy_attr_mod_dir/inner_modrs_mod/mod.rs",
+        "some_crazy_attr_mod_dir/inner_modrs_mod/innest.rs",
+        *(f"{parent}/{child}" for parent in ("foors_mod", "modrs_mod")
+          for child in ("inline/somename.rs", "inner_modrs_mod/mod.rs",
+                        "inner_modrs_mod/innest.rs", "inner_foors_mod.rs",
+                        "inner_foors_mod/innest.rs")),
+    ],
+}
+
+
+def module_files(name):
+    return [f"ui/{Path(name).parent}/{child}" for child in MODULES.get(name, ())]
+
+
 def read_cases(archive, cases):
     names = {"ui/" + case.partition(":")[0] for case in cases}
+    for case in cases:
+        names.update(module_files(case))
     if any(case in AUXILIARY for case in cases):
         names.update(("auxiliary/minisimd.rs", "auxiliary/rust_test_helpers.c"))
     with archive.open("rb") as stream, tempfile.TemporaryDirectory() as folder:
@@ -419,9 +454,12 @@ def compare(case, sources, host, product):
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         # Preserve the test tree for relative #[path] references to minisimd.
-        main = "ui/" + name if simd else "src/main.rs"
+        main = "ui/" + name if simd or name in MODULES else "src/main.rs"
         (root / main).parent.mkdir(parents=True)
         (root / main).write_bytes(source)
+        for member in module_files(name):
+            (root / member).parent.mkdir(parents=True, exist_ok=True)
+            (root / member).write_bytes(sources[member])
         if simd:
             (root / "auxiliary").mkdir()
             (root / "auxiliary/minisimd.rs").write_bytes(sources["auxiliary/minisimd.rs"])
@@ -444,7 +482,7 @@ def compare(case, sources, host, product):
         logs.mkdir()
         env = environment(host, product, False)
         env.update(CARGO_INCREMENTAL="0", LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(logs / "loader"))
-        if case in AUXILIARY and name.startswith("abi/"):
+        if case in AUXILIARY and name.startswith(("abi/", "macros/")):
             build_helpers(root, sources["auxiliary/rust_test_helpers.c"], env)
             flags.append("-Lnative=.")
         if flags:
@@ -468,7 +506,7 @@ def main():
     parser.add_argument("--auxiliary", action="store_true",
                         help="also run C ABI, minisimd and assembly revision tests")
     opts = parser.parse_args()
-    cases = CASES + (AUXILIARY if opts.auxiliary else [])
+    cases = CASES + list(MODULES) + (AUXILIARY if opts.auxiliary else [])
     try:
         sources = read_cases(opts.archive, cases)
     except RuntimeError as exc:

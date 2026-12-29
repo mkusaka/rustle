@@ -55,9 +55,11 @@ pub(crate) fn decode(packet: &[u8]) -> Option<(&[u8], Vec<u8>)> {
         return None;
     }
     let mut returns = offsets
-        .chunks_exact(4)
-        .map(|bytes| word(bytes).map(|pc| pc as usize))
-        .collect::<Option<Vec<_>>>()?;
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| u32::from_le_bytes(*bytes) as usize)
+        .collect::<Vec<_>>();
     // Cold blocks need not retain emission order.
     returns.sort_unstable();
     let mut rows = Rows::default();

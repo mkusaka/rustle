@@ -149,6 +149,38 @@ class HostedReferences(unittest.TestCase):
 
 @unittest.skipUnless(ADAPTER, "build Rustle adapter")
 class LeafServer(unittest.TestCase):
+    def test_frame_metadata_survives_register_pressure(self):
+        # Keep sixteen loads live across the first store. The pinned Quick
+        # allocator must save registers and spill, even though this is a leaf.
+        ops = []
+        for i in range(16):
+            ops.extend((22, 2+i, 0, 8*i))
+        for i in range(16):
+            ops.extend((23, 2+i, 0, 8*(15-i)))
+        body = [18, 1, 9, 10, *([4]*16), 1, 32, *ops, 14]
+
+        def compile_leaf(words):
+            packet = b"RSL2" + struct.pack(f"<{len(words)+1}I", 1, *words)
+            reply = subprocess.check_output([ADAPTER, "--leaves"], input=packet, timeout=10)
+            self.assertEqual(struct.unpack_from("<I", reply)[0], len(reply)-4)
+            return reply[4:]
+
+        plain = compile_leaf(body)
+        self.assertTrue(plain)
+        body[0] |= 1 << 31
+        tagged = compile_leaf(body)
+        magic, begin, count = struct.unpack_from("<4sII", tagged)
+        self.assertEqual(magic, b"CFI1")
+        self.assertGreater(begin, 0)
+        self.assertEqual(count, 1)
+        end, = struct.unpack_from("<I", tagged, 12)
+        self.assertEqual(tagged[16:], plain)
+        self.assertLess(begin, end)
+        self.assertLess(end, len(plain))
+        self.assertEqual(plain[-1], 0xc3)
+        add_rsp = (bytes.fromhex("48 83 c4"), bytes.fromhex("48 81 c4"))
+        self.assertTrue(plain[end:].startswith(add_rsp))
+
     def test_multiple_batches(self):
         frames, replies = [], []
         for value in (0, 42, 255):
