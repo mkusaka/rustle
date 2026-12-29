@@ -384,7 +384,7 @@ fn evaluate<'tcx>(
                 expansion.active.pop();
                 return None;
             }
-            TerminatorKind::Goto { target } => block = *target,
+            TerminatorKind::Goto { target, .. } => block = *target,
             TerminatorKind::SwitchInt { discr, targets } => {
                 if output.is_none() {
                     fail("branches in non-inlined callees");
