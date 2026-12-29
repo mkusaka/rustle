@@ -145,6 +145,9 @@ jobs:
           echo "RUSTLE_TEST_INSTALL=$RUNNER_TEMP/relocated" >> "$GITHUB_ENV"
       - name: Check cargo +rustle in an isolated rustup home
         run: tools/test-toolchain.sh
+      - name: Rebuild std and libtest with an empty Cargo home
+        if: startsWith(github.ref, 'refs/heads/ci/dynamic-') || github.event_name == 'workflow_dispatch'
+        run: bash tools/test-build-std.sh
       - name: Check Ohm Cargo with the registered Rustle compiler
         run: |
           tools/ci-install.sh ohm

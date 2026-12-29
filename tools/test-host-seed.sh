@@ -76,7 +76,8 @@ RS
 set -eu
 [[ $(command -v rustc) == "$RUSTLE_STD_RUSTC" && $(command -v rustdoc) == "$RUSTDOC" ]]
 [[ $RUSTLE_CLIF_BACKEND == "$RUSTLE_BUILD_CLIF" && $TARGET_CC == gcc && -z $CFLAGS ]]
-lib=$1/lib/rustlib/x86_64-unknown-linux-gnu/lib
+[[ $1 == --shared-std ]]
+lib=$2/lib/rustlib/x86_64-unknown-linux-gnu/lib
 mkdir -p "$lib"
 echo "int probe(void){return 42;}" | gcc -x c -c - -o probe.o
 gcc-ar crs "$lib/libstd-probe.rlib" probe.o

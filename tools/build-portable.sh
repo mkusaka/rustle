@@ -52,7 +52,7 @@ if [[ -n ${RUSTLE_BOOTSTRAP_SYSROOT:-} ]]; then
     "$repo/tools/pair-sysroot.sh" "$seed" "$producer" "$host" "$tmp/product/sysroot"
 else
     RUSTLE_STD_RUSTC="$RUSTC" RUSTLE_CLIF_BACKEND="$RUSTLE_BUILD_CLIF" \
-        rustle_with_gnu_tools "$target" "$repo/tools/build-sysroot.sh" "$tmp/product/sysroot"
+        rustle_with_gnu_tools "$target" "$repo/tools/build-sysroot.sh" --shared-std "$tmp/product/sysroot"
 fi
 python3 "$tools/stage-build-std.py" "$host" "$tmp/product/sysroot"
 python3 "$tools/audit-native.py" --portable "$tmp/product"

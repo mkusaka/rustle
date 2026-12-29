@@ -5,12 +5,19 @@ toolchain=nightly-2026-11-13
 target=x86_64-unknown-linux-gnu
 repo=$(cd "$(dirname "$0")/.." && pwd)
 mode=target
-if [[ ${1:-} == --host-std ]]; then
+metadata=rustle-clif
+if [[ ${1:-} == --shared-std ]]; then
+    # The compiler also loads libstd. Keep its SONAME distinct from the
+    # target library even when both are built with the same flags.
+    metadata=rustle-clif-target
+    mode=host
+    shift
+elif [[ ${1:-} == --host-std ]]; then
     mode=host
     shift
 fi
 if (( $# > 1 )); then
-    echo 'Usage: tools/build-sysroot.sh [--host-std] [new directory]' >&2
+    echo 'Usage: tools/build-sysroot.sh [--host-std|--shared-std] [new directory]' >&2
     exit 2
 fi
 dest=$(realpath -m "${1:-$repo/target/sysroot}")
@@ -71,7 +78,7 @@ tmp=$(mktemp -d "$(dirname "$dest")/.sysroot.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 export CARGO_TARGET_DIR="$tmp/build" CARGO_BUILD_BUILD_DIR="$tmp/build"
 export RUSTC_WRAPPER="$repo/tools/clif-rustc" RUSTLE_BUILD_CLIF="$backend"
-export __CARGO_DEFAULT_LIB_METADATA=rustle-clif CARGO_INCREMENTAL=0
+export __CARGO_DEFAULT_LIB_METADATA="$metadata" CARGO_INCREMENTAL=0
 unset RUSTFLAGS RUSTC_WORKSPACE_WRAPPER
 # Keep host build scripts on their own std. Target source spans, panic
 # locations and metadata should not record the install or staging directory.
