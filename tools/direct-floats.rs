@@ -225,7 +225,7 @@ fn rustle_integer_exponent<'tcx>(
     let exp_lanes = if powi { None } else { lanes };
     if split(fx.monomorphize(base.node.ty(fx.mir, tcx))) != (lanes, elem)
         || split(fx.monomorphize(exponent.node.ty(fx.mir, tcx))) != (exp_lanes, tcx.types.i32)
-        || (elem != tcx.types.f32 && elem != tcx.types.f64)
+        || ![tcx.types.f16, tcx.types.f32, tcx.types.f64, tcx.types.f128].contains(&elem)
     {
         invalid();
     }
@@ -237,15 +237,18 @@ fn rustle_integer_exponent<'tcx>(
         invalid();
     }
 
-    // Casting to f32 for powf would turn 16_777_217 into an even exponent.
+    // Match core::intrinsics::powi. Preserve the signed i32 exponent
+    // even for f16, where a floating exponent would lose odd parity.
     let name = match (powi, width) {
-        (true, 32) => "__powisf2",
+        (true, 16 | 32) => "__powisf2",
         (true, 64) => "__powidf2",
-        (false, 32) => "ldexpf",
+        (true, 128) => "__powitf2",
+        (false, 16 | 32) => "ldexpf",
         (false, 64) => "ldexp",
+        (false, 128) => "ldexpf128",
         _ => unreachable!(),
     };
-    let param = AbiParam::new(fx.clif_type(elem).unwrap());
+    let exponent_param = lib_call_arg_param(fx.tcx, types::I32, true);
     let x = codegen_operand(fx, &base.node);
     let n = codegen_operand(fx, &exponent.node);
     let scalar = exp_lanes.is_none().then(|| n.load_scalar(fx));
@@ -257,12 +260,12 @@ fn rustle_integer_exponent<'tcx>(
         };
         let x = x.load_scalar(fx);
         let power = scalar.unwrap_or_else(|| n.value_lane(fx, i).load_scalar(fx));
-        let value = fx.lib_call(
-            name,
-            vec![param, AbiParam::new(types::I32)],
-            vec![param],
-            &[x, power],
-        )[0];
+        // Widen only binary16. In particular, __powitf2 takes a full
+        // binary128 value and returns binary128 without narrowing.
+        let value = codegen_f16_f128::maybe_with_f16_to_f32(fx, x, |fx, x| {
+            let param = AbiParam::new(fx.bcx.func.dfg.value_type(x));
+            fx.lib_call(name, vec![param, exponent_param], vec![param], &[x, power])[0]
+        });
         dst.write_cvalue(fx, CValue::by_val(value, dst.layout()));
     }
 }

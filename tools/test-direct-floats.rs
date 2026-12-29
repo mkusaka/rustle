@@ -317,6 +317,32 @@ macro_rules! check_math_widths {
     }};
 }
 
+macro_rules! check_pow {
+    ($ty:ty, $scalar:literal, $vector:literal) => {{
+        type F = $ty;
+        #[repr(simd)]
+        #[derive(Clone, Copy)]
+        struct V([F; 2]);
+
+        unsafe extern "llvm-intrinsic" {
+            #[link_name = concat!("llvm.pow.", $scalar)]
+            fn pow(x: F, y: F) -> F;
+            #[link_name = concat!("llvm.pow.", $vector)]
+            fn powers(x: V, y: V) -> V;
+        }
+
+        let lanes = |v| unsafe { transmute::<V, [F; 2]>(v) };
+        unsafe {
+            let x: [F; 2] = black_box([9.0, -2.0]);
+            let y: [F; 2] = black_box([0.5, -3.0]);
+            let expected = [x[0].powf(y[0]), x[1].powf(y[1])];
+            assert_eq!(lanes(powers(V(x), V(y))), expected);
+            assert_eq!(pow(x[0], y[0]), expected[0]);
+            assert!(pow(x[1], y[0]).is_nan());
+        }
+    }};
+}
+
 macro_rules! check_exponents {
     ($ty:ty, $scalar:literal, $vector:literal, $min_exp:literal) => {{
         type F = $ty;
@@ -328,10 +354,6 @@ macro_rules! check_exponents {
         struct I([i32; 2]);
 
         unsafe extern "llvm-intrinsic" {
-            #[link_name = concat!("llvm.pow.", $scalar)]
-            fn pow(x: F, y: F) -> F;
-            #[link_name = concat!("llvm.pow.", $vector)]
-            fn powers(x: V, y: V) -> V;
             #[link_name = concat!("llvm.powi.", $scalar, ".i32")]
             fn powi(x: F, n: i32) -> F;
             #[link_name = concat!("llvm.powi.", $vector, ".i32")]
@@ -344,13 +366,6 @@ macro_rules! check_exponents {
 
         let lanes = |v| unsafe { transmute::<V, [F; 2]>(v) };
         unsafe {
-            let x: [F; 2] = black_box([9.0, -2.0]);
-            let y: [F; 2] = black_box([0.5, -3.0]);
-            let expected = [x[0].powf(y[0]), x[1].powf(y[1])];
-            assert_eq!(lanes(powers(V(x), V(y))), expected);
-            assert_eq!(pow(x[0], y[0]), expected[0]);
-            assert!(pow(x[1], y[0]).is_nan());
-
             for n in black_box([16_777_217, -16_777_217, i32::MAX, i32::MIN, 0]) {
                 let sign: F = if n & 1 == 0 { 1.0 } else { -1.0 };
                 assert_eq!(powi(black_box(-1.0), n), sign);
@@ -359,8 +374,19 @@ macro_rules! check_exponents {
             assert_eq!(powi(black_box(-2.0), -3), -0.125);
             assert_eq!(powi(black_box(-0.0), 3).to_bits(), (-0.0 as F).to_bits());
 
+            // The low bit of this binary128 significand would disappear
+            // if either side of the compiler-builtins call used binary64.
+            let next = F::from_bits((1.0 as F).to_bits() + 1);
+            let bases = black_box([next, -next]);
+            for n in black_box([1, 2, 3, -1, -2]) {
+                let expected = bases.map(|x| x.powi(n).to_bits());
+                assert_eq!(lanes(powis(V(bases), n)).map(F::to_bits), expected);
+                assert_eq!(powi(bases[0], n).to_bits(), expected[0]);
+            }
+
             let tiny = F::from_bits(1);
             for (x, n, expected) in black_box([
+                ([next, -next], [0, 0], [next, -next]),
                 ([1.5, -2.0], [2, -3], [6.0, -0.25]),
                 ([1.0, -1.0], [$min_exp, $min_exp - 1], [tiny, -0.0]),
                 ([F::MAX, -0.0], [i32::MAX, i32::MIN], [F::INFINITY, -0.0]),
@@ -376,8 +402,12 @@ macro_rules! check_exponents {
 }
 
 fn main() {
+    check_pow!(f32, "f32", "v2f32");
+    check_pow!(f64, "f64", "v2f64");
+    check_exponents!(f16, "f16", "v2f16", -24);
     check_exponents!(f32, "f32", "v2f32", -149);
     check_exponents!(f64, "f64", "v2f64", -1074);
+    check_exponents!(f128, "f128", "v2f128", -16494);
     check_math_widths!("sin", sin);
     check_math_widths!("cos", cos);
     check_math_widths!("exp", exp);

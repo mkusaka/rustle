@@ -26,6 +26,29 @@ fn check_four_lanes() {
     assert_eq!(x.round_ties_even().to_array(), [0., 2., -2., 4.]);
 }
 
+fn check_saturating_casts() {
+    // Use literal expectations so a bug shared with scalar casts is visible.
+    macro_rules! check {
+        ($lane:ident) => {{
+            let values = Simd::from_array(black_box([
+                $lane::NAN,
+                $lane::INFINITY,
+                $lane::NEG_INFINITY,
+                -2.75,
+                -129.0,
+                126.75,
+                254.5,
+                256.0,
+            ]));
+            assert_eq!(values.cast::<i8>().to_array(), [0, 127, -128, -2, -128, 126, 127, 127]);
+            assert_eq!(values.cast::<u8>().to_array(), [0, 255, 0, 0, 0, 126, 254, 255]);
+        }};
+    }
+    check!(f16);
+    check!(f32);
+    check!(f64);
+}
+
 fn check_simd_rounding() {
     macro_rules! check {
         ($lane:ident) => {{
@@ -205,6 +228,7 @@ fn main() {
     check_wide_integers();
     check_sign();
     check_four_lanes();
+    check_saturating_casts();
     check_simd_rounding();
     check_scalar_rounding();
     check_arithmetic();

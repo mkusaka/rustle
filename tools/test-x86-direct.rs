@@ -219,6 +219,12 @@ unsafe extern "llvm-intrinsic" {
     fn mask_pd(x: Doubles) -> i32;
     #[link_name = "llvm.x86.sse2.pmovmskb.128"]
     fn mask_bytes(x: Bytes) -> i32;
+    #[link_name = "llvm.x86.avx.movmsk.ps.256"]
+    fn mask_ps256(x: EightFloats) -> i32;
+    #[link_name = "llvm.x86.avx.movmsk.pd.256"]
+    fn mask_pd256(x: FourDoubles) -> i32;
+    #[link_name = "llvm.x86.avx2.pmovmskb"]
+    fn mask_bytes256(x: Bytes256) -> i32;
     #[link_name = "llvm.x86.sse3.hsub.ps"]
     fn hsub(x: Floats, y: Floats) -> Floats;
     #[link_name = "llvm.x86.sse3.hadd.pd"]
@@ -267,6 +273,46 @@ fn blend128() {
     blend!(blend_bytes, _mm_blendv_epi8, Bytes, u8, 16);
     blend!(blend_ps, _mm_blendv_ps, Floats, u32, 4);
     blend!(blend_pd, _mm_blendv_pd, Doubles, u64, 2);
+}
+
+#[target_feature(enable = "avx")]
+fn float_masks256() {
+    // Each odd lane holds a NaN and each even lane holds a zero.
+    // Only the sign bit contributes, including for negative zero.
+    unsafe {
+        for n in 0..256 {
+            let x = EightFloats(black_box(std::array::from_fn(|i| {
+                let bits = if i % 2 == 0 { 0 } else { 0x7fc0_1234 };
+                f32::from_bits(bits | (((n as u32 >> i) & 1) << 31))
+            })));
+            let public = _mm256_movemask_ps(transmute::<EightFloats, __m256>(x));
+            assert_eq!(mask_ps256(x), n);
+            assert_eq!(mask_ps256(x), public);
+        }
+        for n in 0..16 {
+            let x = FourDoubles(black_box(std::array::from_fn(|i| {
+                let bits = if i % 2 == 0 { 0 } else { 0x7ff8_0000_0000_1234 };
+                f64::from_bits(bits | (((n as u64 >> i) & 1) << 63))
+            })));
+            let public = _mm256_movemask_pd(transmute::<FourDoubles, __m256d>(x));
+            assert_eq!(mask_pd256(x), n);
+            assert_eq!(mask_pd256(x), public);
+        }
+    }
+}
+
+#[target_feature(enable = "avx2")]
+fn byte_masks256() {
+    for n in [0, 1, 0x8000_0000_u32, 0xaaaa_5555, u32::MAX] {
+        let x = Bytes256(black_box(std::array::from_fn(|i| {
+            if n & (1 << i) != 0 { 0x80 } else { 0x7f }
+        })));
+        unsafe {
+            let public = _mm256_movemask_epi8(transmute::<Bytes256, __m256i>(x));
+            assert_eq!(mask_bytes256(x), n as i32);
+            assert_eq!(mask_bytes256(x), public);
+        }
+    }
 }
 
 #[target_feature(enable = "avx")]
@@ -683,11 +729,13 @@ fn main() {
         }
         if is_x86_feature_detected!("avx") {
             vector_tests();
+            float_masks256();
             blend256();
             float_masked_io();
         }
         if is_x86_feature_detected!("avx2") {
             integer_masked_io();
+            byte_masks256();
             blend256_bytes();
         }
         if is_x86_feature_detected!("sse3") {

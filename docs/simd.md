@@ -57,6 +57,12 @@ with `#[target_feature(enable = "sse3")]` behind a runtime feature check,
 or use `-Ctarget-feature=+sse3` for a deployment that guarantees SSE3.
 Without either feature setting the compiler rejects the call.
 
+The 256-bit sign masks `llvm.x86.avx.movmsk.ps.256` and
+`llvm.x86.avx.movmsk.pd.256` require AVX. The byte mask
+`llvm.x86.avx2.pmovmskb` requires AVX2. Each returns a 32-bit integer
+with bit zero taken from the sign bit of lane zero. All 32 bits are
+significant for the byte mask.
+
 For scalar integers and fixed-size integer vectors, Rustle also lowers
 `llvm.ctlz`, `llvm.cttz`, `llvm.sadd.sat`, `llvm.ssub.sat`, `llvm.uadd.sat`
 and `llvm.usub.sat` directly in Cranelift. The suffix describes the type,
