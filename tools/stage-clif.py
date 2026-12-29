@@ -9,7 +9,7 @@ for script in (
     "varargs", "va-list", "target-features", "atomics", "volatile",
     "integer-intrinsics", "black-box", "tail-calls", "sysv-stack", "const-pool",
     "codegen-options", "mcount", "emit-obj", "stack-protector", "stack-sizes", "patchable-entry",
-    "function-sections", "pair-transmute", "vectorcall", "simd-views", "slice-debug", "cf-return", "jump-tables", "retag", "gnu-as", "return-thunk", "retpoline", "split-dwarf", "debug-locals",
+    "function-sections", "pair-transmute", "vectorcall", "simd-views", "slice-debug", "cf-return", "jump-tables", "retag", "gnu-as", "return-thunk", "retpoline", "split-dwarf", "debug-locals", "asm-frame",
 ):
     subprocess.run([sys.executable, Path(__file__).with_name(script + ".py"), *sys.argv[1:]],
                    check=True)

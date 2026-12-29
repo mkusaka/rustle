@@ -234,6 +234,12 @@ The Cargo wrapper checks the backend version before enabling each option.
   dependencies keep their original protection settings. A whole-program
   protection claim requires rebuilding the dependencies and sysroot too.
 
+On x86-64 Cranelift, single `mov` reads of RBP or RSP into a 64-bit
+`out(reg)` or `lateout(reg)` with `options(nomem)` use the Rust function's
+own registers in Intel and AT&T syntax. General inline assembly uses
+out-of-line helpers with their own stack pointer. Helpers preserve
+the enclosing RBP unless `may_unwind` requires a separate frame.
+
 For unoptimized x86-64 builds with full debuginfo (`-g`), Cranelift
 keeps directly named MIR locals and arguments in addressable stack
 slots. GDB can inspect their values in the function body after
