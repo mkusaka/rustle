@@ -1727,6 +1727,7 @@ dependencies = [
  "rustc_errors",
  "rustc_hir",
  "rustc_index",
+ "rustc_lint_defs",
  "rustc_log",
  "rustc_metadata",
  "rustc_middle",
