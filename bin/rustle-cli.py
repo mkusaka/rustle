@@ -149,20 +149,22 @@ def clif_crate_types(flags):
     return kinds
 
 
-def forced_xray(setting, filters, exits):
+def forced_xray(setting, filters, exits, skip_entry):
     seen = set()
     for option in setting.split(","):
         key, _, value = option.partition("=")
         if key in seen:
             return False
         seen.add(key)
-        if option in ("always", "skip-exit") or (filters and option == "ignore-loops"):
+        if (option in ("always", "skip-exit") or (filters and option == "ignore-loops")
+                or (skip_entry and option == "skip-entry")):
             continue
         digits = value.lstrip("0") or "0"
         if not (filters and key == "instruction-threshold" and value.isascii() and value.isdigit()
                 and len(digits) <= 20 and int(digits) < 1 << 64):
             return False
-    return "always" in seen and (exits or "skip-exit" in seen)
+    return ("always" in seen and (exits or "skip-exit" in seen)
+            and not {"skip-entry", "skip-exit"} <= seen)
 
 
 def check_clif_flags(flags, env, *, rustdoc=False):
@@ -183,6 +185,7 @@ def check_clif_flags(flags, env, *, rustdoc=False):
     relocation = "default"
     code_model = "small"
     tls_model = "global-dynamic"
+    offload_test = False
     obj = assembly = producer = False
     for i, flag in enumerate(flags):
         if flag == "--g" or re.match(r"^-[hgOVv]*g", flag):
@@ -229,6 +232,13 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                     "link-self-contained", "llvm-args")
                 or "-fuse-ld=" in value or "--ld-path=" in value):
             raise Error("conflicting backend or linker in Cranelift flags")
+        # rustc accumulates repeated values. Only a single Test is supported.
+        if (key == "offload" and setting == "Test" and not offload_test
+                and "(rustle-offload-test-v1)" in markers):
+            switch = flag.removesuffix(value) or flags[i - 1]
+            if switch.endswith("Z") or switch == "--Z=":
+                offload_test = True
+                continue
         if (mcount and key == "instrument-mcount"
                 and setting in ("fentry", "fentry-record", "fentry-nop-record")):
             if setting == "fentry" and "(rustle-fentry-v1)" in markers:
@@ -273,7 +283,8 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                 or (key == "instrument-xray" and not disabled and setting != "never"
                     and ("(rustle-xray-entry-v1)" not in markers
                          or not forced_xray(setting, "(rustle-xray-filter-v1)" in markers,
-                                            "(rustle-xray-exit-v1)" in markers)))
+                                            "(rustle-xray-exit-v1)" in markers,
+                                            "(rustle-xray-skip-entry-v1)" in markers)))
                 or (key == "instrument-coverage" and not disabled and setting != "0" and "(rustle-cov-v1)" not in markers)
                 or (key == "debuginfo-compression" and setting != "none"
                     and ("(rustle-dwarf-v1)" not in markers or setting not in ("zlib", "zstd")))

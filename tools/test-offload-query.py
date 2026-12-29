@@ -37,8 +37,9 @@ LAUNCH = HEADER + """
 #![feature(gpu_offload)]
 
 #[core::offload::offload_kernel]
-fn rustle_launch(value: u32, input: &u32, output: &mut u32) {
+fn rustle_launch(value: u32, input: &u32, output: &mut u32, data: &mut [u16]) {
     *output = value.wrapping_add(*input);
+    *data.last_mut().unwrap() = 0x4567;
 }
 
 unsafe extern "C" { fn verify_calls(); }
@@ -48,11 +49,16 @@ fn launch(i: u32) {
     let value = 0x8000_0042u32 + i;
     let input = 31 + i;
     let mut output = 0u32;
+    let mut data = [0x1234u16; 6];
+    let len = 3 + i as usize;
     let () = core::intrinsics::offload(
         rustle_launch, [2 + i, 3, 5], [7, 4 + i, 2], 192 + i, -1 + 4 * i as i32,
-        (value, &input, &mut output),
+        (value, &input, &mut output, &mut data[1..=len]),
     );
     assert_eq!(output, value + input);
+    assert_eq!(data[len], 0x4567);
+    data[len] = 0x1234;
+    assert_eq!(data, [0x1234; 6]);
 }
 
 fn main() {
@@ -92,15 +98,19 @@ struct kernel {
 static unsigned phase, i;
 
 static void check_args(uintptr_t *base, void **ptr, uint64_t *size, uint64_t *type) {
-    const uint64_t masks[3][3] = {
-        {0x300, 1, 1}, {0x320, 0x20, 0x20}, {0, 0, 2}
+    const uint64_t masks[3][5] = {
+        {0x300, 1, 1, 1, 0x300}, {0x320, 0x20, 0x20, 0x20, 0x320}, {0, 0, 2, 2, 0}
     };
+    const uint64_t len = 3 + i;
+    const uint64_t sizes[5] = {4, 4, 4, 2 * len, 8};
     assert(i < 2 && base && ptr && size && type);
-    for (int j = 0; j < 3; ++j) {
-        assert(size[j] == 4 && type[j] == masks[phase][j]);
+    for (int j = 0; j < 5; ++j) {
+        assert(size[j] == sizes[j] && type[j] == masks[phase][j]);
         assert(ptr[j]);
-        if (j) assert(base[j] == (uintptr_t)ptr[j]);
+        if (j && j != 4) assert(base[j] == (uintptr_t)ptr[j]);
     }
+    assert(base[4] == len && *(uint64_t *)ptr[4] == len);
+    assert(((uint16_t *)ptr[3])[len - 1] == (phase == 2 ? 0x4567 : 0x1234));
     assert(base[0] == 0x80000042u + i && *(uint64_t *)ptr[0] == base[0]);
     assert(*(uint32_t *)ptr[1] == 31 + i);
     assert(*(uint32_t *)ptr[2] == (phase == 2 ? base[0] + 31 + i : 0));
@@ -108,7 +118,7 @@ static void check_args(uintptr_t *base, void **ptr, uint64_t *size, uint64_t *ty
 
 void __tgt_target_data_begin_mapper(void *id, int64_t dev, int32_t count,
         uintptr_t *base, void **ptr, uint64_t *size, uint64_t *type, void *names, void *mappers) {
-    assert(phase == 0 && id && dev == -1 && count == 3 && !names && !mappers);
+    assert(phase == 0 && id && dev == -1 && count == 5 && !names && !mappers);
     check_args(base, ptr, size, type);
     phase = 1;
 }
@@ -121,7 +131,7 @@ int32_t __tgt_target_kernel(void *id, int64_t dev, int32_t teams, int32_t thread
     assert(!e->reserved && e->version == 1 && e->kind == 1 && !e->flags);
     assert(region && e->address == region && e->name && strstr(e->name, "rustle_launch"));
     assert(!e->size && !e->data && !e->aux);
-    assert(k && k->version == 3 && k->count == 3);
+    assert(k && k->version == 3 && k->count == 5);
     assert(!k->names && !k->mappers && !k->tripcount && k->flags == 64);
     assert(k->grid[0] == 2 + i && k->grid[1] == 3 && k->grid[2] == 5);
     assert(k->threads[0] == 7 && k->threads[1] == 4 + i && k->threads[2] == 2);
@@ -129,13 +139,14 @@ int32_t __tgt_target_kernel(void *id, int64_t dev, int32_t teams, int32_t thread
     assert(k->cache == 192 + i);
     check_args(k->base, k->ptr, k->size, k->type);
     *(uint32_t *)k->ptr[2] = k->base[0] + *(uint32_t *)k->ptr[1];
+    ((uint16_t *)k->ptr[3])[k->base[4] - 1] = 0x4567;
     phase = 2;
     return 0;
 }
 
 void __tgt_target_data_end_mapper(void *id, int64_t dev, int32_t count,
         uintptr_t *base, void **ptr, uint64_t *size, uint64_t *type, void *names, void *mappers) {
-    assert(phase == 2 && id && dev == -1 && count == 3 && !names && !mappers);
+    assert(phase == 2 && id && dev == -1 && count == 5 && !names && !mappers);
     check_args(base, ptr, size, type);
     phase = 0;
     ++i;
@@ -166,6 +177,40 @@ def check_launch(cmd, run):
             raise SystemExit(f"OpenMP Test launch failed at opt-level {level} ({probe.returncode})")
 
 
+def check_invalid_launches(flags, run, folder):
+    # The intrinsic takes an unconstrained function item, tuple and return
+    # type. Check both rustc's signature checks and CLIF's ABI restrictions.
+    abi_error = "unsupported offload kernel argument ABI"
+    cases = [
+        ("result", REJECT["offload"], "offload requires a unit result"),
+    ]
+    for name, ty, args, message in (
+        ("arity", "u32", "()", "offload kernel expects 1 arguments"),
+        ("type", "u32", "(7u64,)", "type mismatch in offload kernel argument 0"),
+        ("wide", "u128", "(7u128,)", abi_error),
+        ("array", "[u32; 8]", "([7u32; 8],)", abi_error),
+        # An i64 register containing an integer is not a pointer, even
+        # when the ADT's mapping flags describe a transfer to the device.
+        ("transparent", "Word", "(Word(7),)", abi_error),
+    ):
+        source = f"""
+#[repr(transparent)]
+struct Word(u64);
+fn kernel(_: {ty}) {{}}
+pub fn invoke() {{
+    let () = core::intrinsics::offload(kernel, [1; 3], [1; 3], 0, -1, {args});
+}}
+"""
+        cases.append((name, source, message))
+    for name, source, message in cases:
+        obj = Path(folder) / f"invalid_{name}.o"
+        result = run([*flags, "-Zoffload=Test", "-Zmir-opt-level=0",
+                      "--emit=obj", "-o", obj, "-"], HEADER + source)
+        if (result.returncode != 1 or obj.exists() or message not in result.stderr
+                or "internal compiler error" in result.stderr or "panicked at" in result.stderr):
+            raise SystemExit(f"Expected clean rejection of offload Test {name} without an object")
+
+
 def check(compiler, backend):
     env = dict(os.environ, RUSTC_BOOTSTRAP="1")
     cmd = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024"]
@@ -191,6 +236,7 @@ def check(compiler, backend):
         # kernel instances. Use a real kernel attribute and no runtime.
         metadata = [*cmd, "-Zunstable-options", "-Csymbol-mangling-version=v0",
                     "--crate-type=lib", "--crate-name", "host_probe"]
+        check_invalid_launches(metadata, run, folder)
         kernel = """#![feature(gpu_offload)]
 #[core::offload::offload_kernel]
 pub fn rustle_manifest_kernel(value: u32) { let _ = value; }
@@ -211,6 +257,7 @@ pub fn rustle_manifest_kernel(value: u32) { let _ = value; }
             ("metadata", ["HostMetadata=a", "HostMetadata=b"]),
             ("metadata", ["HostMetadata=a,Device"]),
             ("metadata", ["Test,Device"]),
+            ("metadata", ["Test", "Test"]),
             ("metadata", ["Host=a"]),
             ("metadata", ["Device"]),
             ("metadata,obj", ["HostMetadata=a"]),

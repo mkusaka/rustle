@@ -90,6 +90,9 @@ pub(super) fn launch<'tcx>(
     let ty::FnDef(def, params) = *kernel.layout().ty.kind() else {
         tcx.dcx().span_fatal(span, "expected a kernel function item");
     };
+    let Some(params) = params.no_bound_vars() else {
+        tcx.dcx().span_fatal(span, "offload kernel requires concrete parameters");
+    };
     let Ok(Some(instance)) = Instance::try_resolve(tcx, fx.typing_env(), def, params) else {
         tcx.dcx().span_fatal(span, "cannot resolve offload kernel");
     };
@@ -105,13 +108,23 @@ pub(super) fn launch<'tcx>(
         if value.layout().ty != arg.layout.ty {
             tcx.dcx().span_fatal(span, "offload argument type mismatch");
         }
+        // The OpenMP mapper distinguishes pointer values from literals.
+        // A transparent integer wrapper can be I64 but still has TO
+        // metadata. It must never be passed to the runtime as an address.
+        match arg.layout.ty.kind() {
+            ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) => {}
+            ty::RawPtr(inner, _) | ty::Ref(_, inner, _)
+                if fx.layout_of(*inner).is_sized() || matches!(inner.kind(), ty::Slice(_)) => {}
+            _ => tcx.dcx().span_fatal(span, "unsupported offload kernel argument ABI"),
+        }
         let fields = OffloadMetadata::handle_abi(&*fx, tcx, arg.layout.ty, arg);
         match (&arg.layout.backend_repr, fields.as_slice()) {
             (BackendRepr::Scalar(_), [(meta, _)]) if arg.layout.size.bytes() <= 8 => {
                 values.push((value.load_scalar(fx), *meta));
             }
-            (BackendRepr::ScalarPair { .. }, [(a, ty_a), (b, ty_b)])
-                if fx.layout_of(*ty_a).size.bytes() <= 8 && fx.layout_of(*ty_b).size.bytes() <= 8 =>
+            (BackendRepr::ScalarPair { .. }, [(a, _), (b, _)])
+                if arg.layout.field(&*fx, 0).size.bytes() <= 8
+                    && arg.layout.field(&*fx, 1).size.bytes() <= 8 =>
             {
                 let (x, y) = value.load_scalar_pair(fx);
                 values.extend([(x, *a), (y, *b)]);

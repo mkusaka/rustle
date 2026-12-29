@@ -82,6 +82,7 @@ for `catch_unwind` and cleanup during panic.
 | Inline assembly and SIMD | The [CLI tests](../tests/test_cranelift_cli.py) exercise x86 register assembly, portable SIMD, SSE2 and AVX2 when detected. Other intrinsics may be missing. |
 | GNU mcount, stack protection, stack sizes, patchable entries | Supported on [matching staged compilers](../README.md#validation-and-profiling). The CLI checks each capability before codegen. |
 | Cargo thin or fat LTO | [Native CLIF leaf inlining](#native-clif-lto) on matching staged backends |
+| OpenMP host launches | [Test mode](#openmp-test-mode) with a matching staged compiler and a caller-provided runtime |
 | LeakSanitizer | [Optional GCC runtime](#optional-system-leaksanitizer) on x86-64 GNU/Linux |
 | Native function tracing | [Entry, return and tail events](#native-function-tracing) on matching staged compilers |
 | Native function, line, branch and condition coverage | [LCOV and source-span JSON](#native-source-coverage) with a matching portable host |
@@ -356,6 +357,21 @@ receive arguments after `--`. Cargo adds `--bench` to benchmark invocations,
 so a custom benchmark must accept it. The custom harness decides which
 other options such as `--list` it supports.
 
+## OpenMP Test mode
+
+A staged x86-64 GNU/Linux Cranelift backend advertising
+`(rustle-offload-test-v1)` accepts a single `-Zoffload=Test`. For a nightly
+crate using the experimental offload intrinsics, pass the flags to the
+kernel's host crate with
+`cargo rustle rustc --bin myapp -- -Zunstable-options -Csymbol-mangling-version=v0 -Zoffload=Test`.
+
+Test mode emits OpenMP registration records and host calls. Link a provider
+for `__tgt_target_data_begin_mapper`, `__tgt_target_kernel` and
+`__tgt_target_data_end_mapper`. The [ABI test](../tools/test-offload-query.py)
+uses a C stub to check scalar and borrowed arguments without a GPU. This
+mode does not compile a device image. The Cargo wrappers reject `Host`,
+`HostMetadata`, `Device` and combinations of modes.
+
 ## Optional system LeakSanitizer
 
 A matching staged Cranelift backend can link GCC's shared `liblsan.so`
@@ -467,6 +483,12 @@ nine NOPs before the final branch. The version 2 map uses kind 1 for
 returns and kind 2 for tail transfers. Self-recursion lowered to a loop
 stays inside the function. Unwinding can bypass the return sled.
 
+For exits alone, use `-Zinstrument-xray=always,skip-entry` with a
+backend advertising `(rustle-xray-skip-entry-v1)`. The reader resolves
+each return or tail event using the function address in its own map
+record. Functions without a machine return or tail transfer emit no
+events in this mode.
+
 The program runs normally with the sleds inactive. To collect all three events
 from one executable, link the optional GNU/Linux runtime into the final
 binary. For example, from the repository root with your binary name
@@ -516,7 +538,7 @@ With `always,skip-exit`, the compiler accepts `ignore-loops` and
 instrumentation even for small functions with no loop. For example,
 `-Zinstrument-xray=ignore-loops,instruction-threshold=200,always,skip-exit`
 emits the same entries as `-Zinstrument-xray=always,skip-exit`.
-Selection by loop or instruction count without `always`, exit-only mode,
+Selection by loop or instruction count without `always`, skipping both event types,
 JIT and combinations with patchable entries, mcount or CET remain unsupported.
 Exit sleds conflict with external return thunks and wide ABI tail transfers.
 Use `-Zinstrument-xray=never` to disable instrumentation.

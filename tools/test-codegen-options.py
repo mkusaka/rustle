@@ -19,7 +19,8 @@ with tempfile.TemporaryDirectory() as tmp:
     for flag in (
         "-Cprofile-generate", "-Cprofile-use=probe.rs", "-Cprofile-sample-use=probe.rs",
         "-Clinker-plugin-lto", "-Cpasses=unavailable", "-Zsanitizer=address", "-Zsanitizer=leak",
-        "-Zinstrument-xray=skip-exit", "-Zinstrument-xray=always,skip-entry",
+        "-Zinstrument-xray=skip-exit",
+        *(() if "(rustle-xray-skip-entry-v1)" in version.split() else ("-Zinstrument-xray=always,skip-entry",)),
         "-Zinstrument-xray=always,skip-entry,skip-exit",
         "-Zinstrument-xray=skip-exit,ignore-loops",
         "-Zinstrument-xray=skip-exit,instruction-threshold=7",

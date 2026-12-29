@@ -366,12 +366,18 @@ pub extern "C" fn transfer(x: u64) -> u64 { become active(x) }
         "int main(void) {", "extern uint64_t transfer(uint64_t);\nint main(void) {\n"
         "    if (transfer(41) != 40) return 5;")
     (root / "sled.c").write_text(source)
-    for level in (0, 3):
-        output(*cmd, "-Zinstrument-xray=always", "--emit=obj,asm", f"-Copt-level={level}")
+    for level, skip_entry in ((0, False), (3, False), (0, True), (3, True)):
+        mode = "always,skip-entry" if skip_entry else "always"
+        output(*cmd, f"-Zinstrument-xray={mode}", "--emit=obj,asm", f"-Copt-level={level}")
         output("as", "--64", "--fatal-warnings", "sled.s", "-o", "reassembled.o")
         for obj in ("sled.o", "reassembled.o"):
             output(*link, "sled.c", obj, "runtime.o", "-o", "probe")
             expected_stdout = output("./probe")
+            output("objcopy", "--dump-section", "xray_instr_map=map.bin", "probe")
+            records = struct.iter_unpack("<qq16s", (root / "map.bin").read_bytes())
+            kinds = {flags[0] for _, _, flags in records}
+            if kinds != ({1, 2} if skip_entry else {0, 1, 2}):
+                raise SystemExit(f"Unexpected XRay sled kinds for {mode}: {kinds}")
             active = subprocess.run(["./probe"], cwd=root, env=dict(live, RUSTLE_XRAY_TIMED="1"),
                                     capture_output=True, check=True, text=True, timeout=30)
             if active.stdout != expected_stdout:
@@ -384,6 +390,9 @@ pub extern "C" fn transfer(x: u64) -> u64 { become active(x) }
             main = [("transfer", "entry"), ("transfer", "tail")] + pair * 2
             if active.stdout == "avx2\n":
                 main += [("wide", "entry"), ("wide", "return")]
+            if skip_entry:
+                main = [item for item in main if item[1] != "entry"]
+                pair = [("active", "return")]
             if sorted(threads.values()) != sorted([main, pair * 128, pair * 128]):
                 raise SystemExit(f"Wrong XRay exit sequence in {obj} at opt-level={level}")
             result.unlink()

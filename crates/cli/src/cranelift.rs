@@ -288,7 +288,7 @@ enum Driver {
     Doctest,
 }
 
-fn forced_xray(setting: &str, filters: bool, exits: bool) -> bool {
+fn forced_xray(setting: &str, filters: bool, exits: bool, skip_entry: bool) -> bool {
     let mut seen = std::collections::HashSet::new();
     for option in setting.split(',') {
         let (key, value) = option.split_once('=').unwrap_or((option, ""));
@@ -297,6 +297,7 @@ fn forced_xray(setting: &str, filters: bool, exits: bool) -> bool {
         }
         match option {
             "always" | "skip-exit" => {}
+            "skip-entry" if skip_entry => {}
             "ignore-loops" if filters => {}
             _ if filters && key == "instruction-threshold" => {
                 if !value.bytes().all(|b| b.is_ascii_digit()) || value.parse::<usize>().is_err() {
@@ -306,7 +307,9 @@ fn forced_xray(setting: &str, filters: bool, exits: bool) -> bool {
             _ => return false,
         }
     }
-    seen.contains("always") && (exits || seen.contains("skip-exit"))
+    seen.contains("always")
+        && (exits || seen.contains("skip-exit"))
+        && !(seen.contains("skip-entry") && seen.contains("skip-exit"))
 }
 
 fn check_driver_flags<'a>(
@@ -364,6 +367,7 @@ fn check_driver_flags<'a>(
     let mut relocation = "default";
     let mut code_model = "small";
     let mut tls_model = "global-dynamic";
+    let mut offload_test = false;
     for (i, arg) in flags.iter().enumerate() {
         if arg == "--g"
             || arg.strip_prefix('-').is_some_and(|s| {
@@ -466,6 +470,23 @@ fn check_driver_flags<'a>(
         // rustc accepts y/n as well as yes/no. Only coverage has a legacy
         // numeric disable spelling. A PGO path named "off" is still a path.
         let disabled = matches!(setting, "n" | "no" | "off" | "false");
+        // rustc accumulates repeated values. Only a single Test is supported.
+        if key == "offload"
+            && setting == "Test"
+            && !offload_test
+            && has("(rustle-offload-test-v1)")
+        {
+            let prefix = arg.strip_suffix(value).unwrap_or(arg);
+            let switch = if prefix.is_empty() {
+                flags[i - 1].as_str()
+            } else {
+                prefix
+            };
+            if switch.ends_with('Z') || switch == "--Z=" {
+                offload_test = true;
+                continue;
+            }
+        }
         if mcount
             && key == "instrument-mcount"
             && matches!(setting, "fentry" | "fentry-record" | "fentry-nop-record")
@@ -536,6 +557,7 @@ fn check_driver_flags<'a>(
                             setting,
                             has("(rustle-xray-filter-v1)"),
                             has("(rustle-xray-exit-v1)"),
+                            has("(rustle-xray-skip-entry-v1)"),
                         ))
             }
             "instrument-coverage" => !disabled && setting != "0" && !has("(rustle-cov-v1)"),

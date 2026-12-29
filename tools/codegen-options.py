@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 
 path = Path(sys.argv[1]) / "src/lib.rs"
-text = path.read_text().replace("Cranelift version: {}", "Cranelift version: {} (rustle-lsan-v1) (rustle-remark-v1) (rustle-xray-entry-v1) (rustle-xray-filter-v1) (rustle-xray-exit-v1) (rustle-offload-test-v1)")
+text = path.read_text().replace("Cranelift version: {}", "Cranelift version: {} (rustle-lsan-v1) (rustle-offload-test-v1) (rustle-remark-v1) (rustle-xray-entry-v1) (rustle-xray-filter-v1) (rustle-xray-exit-v1) (rustle-xray-skip-entry-v1)")
 anchor = "        // Set `config` if not already set."
 if text.count(anchor) != 1:
     raise SystemExit("Cranelift backend init changed")
@@ -62,7 +62,7 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
             (system_lsan && !z.sanitizer_recover.is_empty(), "-Zsanitizer-recover"),
             (z.instrument_xray.as_ref().is_some_and(|x| !x.never && !(
                 // Forced entries bypass loop and instruction-count filters.
-                x.always && !x.skip_entry
+                x.always && !(x.skip_entry && x.skip_exit)
                 && (x.skip_exit || !matches!(z.function_return, rustc_session::config::FunctionReturn::ThunkExtern))
                 && z.patchable_function_entry == Default::default()
                 && matches!(z.instrument_mcount, rustc_session::config::InstrumentMcount::Disabled)

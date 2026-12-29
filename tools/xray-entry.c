@@ -114,7 +114,6 @@ static int activate(struct dl_phdr_info *image, size_t size, void *arg) {
     if (*image->dlpi_name || !start || end <= start || (end - start) % sizeof(struct entry))
         unavailable();
     bias = image->dlpi_addr;
-    uintptr_t owner = 0;
     for (uintptr_t pos = start; pos < end; pos += sizeof(struct entry)) {
         struct entry e;
         memcpy(&e, (const void *)pos, sizeof(e));
@@ -124,10 +123,11 @@ static int activate(struct dl_phdr_info *image, size_t size, void *arg) {
         unsigned int kind = e.flags[0];
         int returning = kind == 1;
         intptr_t disp = (uintptr_t)rustle_entry_event - (pc + sizeof(sled) - returning);
-        if (kind == 0)
-            owner = pc;
-        if ((pc & 1) || kind > 2 || !owner || owner != pos + 8 + e.function
-            || (kind && pc < owner + sizeof(sled)) || memcmp(e.flags + 1, flags, sizeof(flags))
+        /* With skip-entry the first sled can be a RET at offset zero.
+         * Every record independently identifies its enclosing function. */
+        uintptr_t owner = pos + 8 + e.function;
+        if (((pc | owner) & 1) || kind > 2 || owner > pc || (!kind && owner != pc)
+            || !executable(image, owner) || memcmp(e.flags + 1, flags, sizeof(flags))
             || !executable(image, pc)
             || memcmp((const void *)pc, returning ? exit_sled : sled, sizeof(sled))
             || disp < INT32_MIN || disp > INT32_MAX

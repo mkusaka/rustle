@@ -66,7 +66,7 @@ replace(driver, anchor, """                let xray = tcx.sess.opts.unstable_opt
                 let mut entry_pad = crate::unwind_module::EntryPad::new(
                     &tcx.sess.opts.unstable_opts.patchable_function_entry,
                     attrs.patchable_function_entry,
-                    xray,
+                    xray && tcx.sess.opts.unstable_opts.instrument_xray.as_ref().is_some_and(|x| !x.skip_entry),
                     xray && tcx.sess.opts.unstable_opts.instrument_xray.as_ref().is_some_and(|x| !x.skip_exit),
                     matches!(tcx.sess.opts.unstable_opts.instrument_mcount,
                              rustc_session::config::InstrumentMcount::Fentry(_))

@@ -22,7 +22,7 @@ impl EntryPad {
     ) -> Option<Self> {
         let mut prefix = options.prefix();
         let mut entry = options.entry();
-        if prefix == 0 && entry == 0 && attr.is_none() && !xray && !fentry && !ibt {
+        if prefix == 0 && entry == 0 && attr.is_none() && !xray && !xray_exit && !fentry && !ibt {
             return None;
         }
         let mut section = options
@@ -38,7 +38,7 @@ impl EntryPad {
                 entry = attr.entry().unwrap_or(0);
             }
         }
-        (prefix != 0 || entry != 0 || xray || fentry || ibt).then_some(Self {
+        (prefix != 0 || entry != 0 || xray || xray_exit || fentry || ibt).then_some(Self {
             ibt,
             prefix,
             entry,
@@ -52,9 +52,17 @@ impl EntryPad {
     }
 
     pub(crate) fn assembly(self, body: &str) -> (String, String) {
-        if self.xray {
+        if self.xray || self.xray_exit {
             // Wide SysV functions expose an assembly adapter. The map
             // belongs to this public entry alone, never the private body.
+            let (sled, record) = if self.xray {
+                (".byte 0xeb,0x09\n.fill 10,1,0x90\n", format!(
+                    ".quad .L{body}_xray - .\n.quad .L{body}_xray - .\n\
+                     .byte 0,1,2\n.zero 13\n"
+                ))
+            } else {
+                ("", String::new())
+            };
             let exit = if self.xray_exit {
                 format!(
                     ".quad .L{body}_xray_exit - .\n.quad .L{body}_xray - .\n\
@@ -64,10 +72,9 @@ impl EntryPad {
                 String::new()
             };
             let entry = format!(
-                ".L{body}_xray:\n.byte 0xeb,0x09\n.fill 10,1,0x90\n\
+                ".L{body}_xray:\n{sled}\
                  .pushsection xray_instr_map,\"ao\",@progbits,.L{body}_xray\n\
-                 .balign 8\n.quad .L{body}_xray - .\n.quad .L{body}_xray - .\n\
-                 .byte 0,1,2\n.zero 13\n{exit}.popsection\n"
+                 .balign 8\n{record}{exit}.popsection\n"
             );
             return (".p2align 1\n".to_owned(), entry);
         }
@@ -110,8 +117,12 @@ impl EntryPad {
         self.exits.extend_from_slice(&code.rustle_xray);
         // Preserve the alignment CLIF assumed for embedded constants. Any
         // alignment padding precedes the first recorded patch point.
-        let total = u32::from(self.prefix) + self.entry_size();
-        self.body = total.next_multiple_of(code.min_alignment);
+        // Even an exit-only leaf can begin directly at its RET sled.
+        // Request the necessary alignment without inserting an entry pad.
+        let exit_only = self.xray_exit && !self.xray;
+        let total = if exit_only { 2 } else { u32::from(self.prefix) + self.entry_size() };
+        let rounded = total.next_multiple_of(code.min_alignment);
+        self.body = if exit_only { 0 } else { rounded };
         let mut bytes = vec![0x90; self.body as usize];
         const ENDBR64: [u8; 4] = [0xf3, 0x0f, 0x1e, 0xfa];
         if self.ibt {
@@ -164,10 +175,8 @@ impl EntryPad {
             }
             relocs.push(reloc);
         }
-        if self.xray {
-            // The entry must be two-byte aligned even in shared .text.
-            // body is already rounded up to the code's minimum alignment.
-            let alignment = u64::from(self.body).next_power_of_two();
+        if self.xray || self.xray_exit {
+            let alignment = u64::from(rounded).next_power_of_two();
             return module.define_function_bytes(id, alignment, &bytes, &relocs);
         }
         module.define_function_bytes(id, u64::from(code.min_alignment), &bytes, &relocs)
@@ -195,17 +204,20 @@ impl EntryPad {
         let entry_size = u64::from(self.entry_size());
         f.value -= entry_size;
         f.size += entry_size;
-        if self.xray {
+        if self.xray || !self.exits.is_empty() {
             let obj = &mut product.object;
             let (text, start) = obj.symbol_section_and_offset(symbol).unwrap();
             let map = obj.add_section(Vec::new(), b"xray_instr_map".to_vec(), SectionKind::ReadOnlyData);
             link_order(obj.section_flags_mut(map));
             // Every location is relative to its own field. Exit offsets
-            // come from the CLIF body, twelve bytes after the public entry.
+            // refer to the CLIF body, after any public entry sled.
             let mut records = Vec::new();
-            let mut targets = vec![start, start];
-            records.extend_from_slice(&[0; 32]);
-            records[16..19].copy_from_slice(&[0, 1, 2]);
+            let mut targets = Vec::new();
+            if self.xray {
+                targets.extend([start, start]);
+                records.extend_from_slice(&[0; 32]);
+                records[16..19].copy_from_slice(&[0, 1, 2]);
+            }
             for (offset, kind) in self.exits {
                 targets.extend([start + entry_size + u64::from(offset), start]);
                 let mut record = [0; 32];

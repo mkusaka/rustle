@@ -57,24 +57,23 @@ def entry_names(binary):
     if not data or len(data) % 32:
         raise ValueError("Expected complete XRay v2 entry records")
     entries = {}
-    owner = None
     for index, (offset, function, flags) in enumerate(struct.iter_unpack("<qq16s", data)):
         pos = base + 32 * index
         pc = pos + offset
         kind = flags[0]
-        if kind == 0:
-            owner = pc
-        if (pc % 2 or pc in entries or kind > 2 or owner != pos + 8 + function
-                or (kind and pc < owner + 11) or flags[1:] != bytes([1, 2]) + bytes(13)):
+        owner = pos + 8 + function
+        if (pc % 2 or pc in entries or kind > 2 or owner % 2 or not 0 < owner <= pc
+                or (not kind and owner != pc) or flags[1:] != bytes([1, 2]) + bytes(13)):
             raise ValueError("Invalid or unsupported XRay v2 entry map")
         entries[pc] = (owner, ("entry", "return", "tail")[kind])
 
+    owners = {owner for owner, _ in entries.values()}
     names = {}
     for row in lines("gcc-nm", "-n", "--defined-only", "-C"):
         fields = row.split(None, 2)
         if len(fields) == 3 and fields[1] in ("t", "T", "w", "W"):
             pc = int(fields[0], 16)
-            if pc in entries:
+            if pc in owners:
                 names.setdefault(pc, fields[2])
     if not names:
         raise ValueError("No XRay function symbols found. Use the original unstripped executable.")

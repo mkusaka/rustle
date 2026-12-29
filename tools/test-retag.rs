@@ -23,7 +23,7 @@ pub struct Pinned {
 mod instrumented {
     use super::*;
 
-    unsafe extern "C" {
+    unsafe extern "llvm-intrinsic" {
         #[link_name = "llvm.launder.invariant.group.p0"]
         fn launder(x: &u64) -> &u64;
         #[link_name = "llvm.strip.invariant.group.p0"]

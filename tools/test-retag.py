@@ -5,7 +5,8 @@ import subprocess
 import sys
 import tempfile
 
-compiler, backend = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
+compiler = Path(sys.argv[1]).resolve(strict=True)
+backend = "llvm" if sys.argv[2] == "--llvm-control" else Path(sys.argv[2]).resolve(strict=True)
 source = Path(__file__).resolve().with_suffix(".rs")
 env = dict(os.environ, RUSTC_BOOTSTRAP="1")
 flags = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Cpanic=abort",
