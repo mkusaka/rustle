@@ -248,6 +248,27 @@ fn codegen_arg(arg: &str) -> Option<&str> {
         .strip_prefix(['C', 'Z'])
 }
 
+// Cargo repeats --crate-type for mixed outputs. rustc also accepts one
+// comma-separated list. A producer must consist exclusively of rlibs.
+fn crate_types(flags: &[String]) -> Result<Vec<&str>> {
+    let mut kinds = Vec::new();
+    for (i, arg) in flags.iter().enumerate() {
+        let values = if arg == "--crate-type" {
+            flags.get(i + 1).ok_or("missing argument to --crate-type")?
+        } else if let Some(values) = arg.strip_prefix("--crate-type=") {
+            values
+        } else {
+            continue;
+        };
+        kinds.extend(values.split(','));
+    }
+    Ok(kinds)
+}
+
+fn rlib(kinds: &[&str]) -> bool {
+    !kinds.is_empty() && kinds.iter().all(|k| matches!(*k, "lib" | "rlib"))
+}
+
 pub fn check_flags<'a>(
     flags: &'a [String],
     abort: bool,
@@ -255,8 +276,11 @@ pub fn check_flags<'a>(
 ) -> Result<(Option<&'a str>, bool)> {
     let line = version_line(version);
     let has = |marker| line.split_ascii_whitespace().any(|token| token == marker);
-    let lto_link =
-        option(flags, "--emit")?.is_some_and(|kinds| kinds.split(',').any(|k| k == "link"));
+    let lto_link = option(flags, "--emit")?.is_none_or(|kinds| {
+        kinds
+            .split(',')
+            .any(|k| k == "link" || k.starts_with("link="))
+    });
     let mcount = has("(rustle-mcount-v1)");
     let target = option(flags, "--target")?;
     if target.is_some_and(|t| t != TARGET) {
@@ -369,7 +393,7 @@ pub fn check_flags<'a>(
                 !disabled
                     && !(has("(rustle-lto-v1)")
                         && lto_link
-                        && matches!(option(flags, "--crate-type")?, Some("lib" | "rlib"))
+                        && rlib(&crate_types(flags)?)
                         && setting.is_empty())
             }
             "thinlto" => {
@@ -435,21 +459,24 @@ pub fn check_flags<'a>(
         }
     }
     if native_lto {
-        let kind = option(flags, "--crate-type")?;
-        // Cargo target queries and the cargo rustc preflight have no link
-        // output. The wrapper validates the final argv again at codegen.
-        let preflight = emits_code.is_none()
-            && (kind.is_none()
-                || flags
-                    .iter()
-                    .any(|s| s == "--print" || s.starts_with("--print=")));
+        let kinds = crate_types(flags)?;
+        // Cargo asks about all crate types at once. The real invocation
+        // is validated separately. rustc defaults to a binary and link
+        // output when the user supplies neither option.
+        let query = emits_code.is_none()
+            && flags
+                .iter()
+                .any(|s| s == "--print" || s.starts_with("--print="));
         let supported = lto_link
-            && (kind == Some("bin")
+            && (kinds.is_empty()
+                || kinds == ["bin"]
                 || flags.iter().any(|s| s == "--test")
-                || (has("(rustle-lto-ffi-v1)") && matches!(kind, Some("cdylib" | "staticlib")))
-                || (dylib_lto && matches!(kind, Some("dylib" | "rlib" | "lib")))
-                || (dylib_lto && has("(rustle-proc-lto-v1)") && kind == Some("proc-macro")));
-        if !(supported || (dylib_lto && preflight)) {
+                || (has("(rustle-lto-ffi-v1)")
+                    && kinds.iter().all(|k| matches!(*k, "cdylib" | "staticlib")))
+                || (rlib(&kinds) && (dylib_lto || has("(rustle-rlib-lto-v1)")))
+                || (dylib_lto && kinds == ["dylib"])
+                || (dylib_lto && has("(rustle-proc-lto-v1)") && kinds == ["proc-macro"]));
+        if !(supported || query) {
             return Err("Cranelift does not support `lto` for this output".into());
         }
     }

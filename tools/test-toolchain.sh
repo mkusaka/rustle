@@ -106,6 +106,22 @@ echo '// check the explicit selector' >>build.rs
 proxy run --offline -- 'two words' >stdout 2>run-log
 grep -Fxq 'two words' stdout
 rm build.rs probe.c
+# Resolve both build-std graphs with an empty registry cache, without
+# recompiling core and std in this registration smoke test.
+for kind in core std; do
+    CARGO_HOME="$tmp/empty-home" proxy build --offline -Zunstable-options \
+        --unit-graph "-Zbuild-std=$kind" >graph.json 2>graph-log
+    python3 - "$kind" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+units = json.loads(Path("graph.json").read_text())["units"]
+names = {unit["target"]["name"] for unit in units if unit.get("is_std")}
+assert {"core", "compiler_builtins"} <= names
+assert ("std" in names) == (sys.argv[1] == "std")
+PYTHON
+done
 proxy test --offline >stdout 2>test-log
 grep -Fq '1 passed; 0 failed' stdout
 # Check native coverage and keep the loader audit active.

@@ -799,7 +799,7 @@ extern crate test;
                 self.assertTrue("increment: benchmark" in listed.stdout)
                 test = self.invoke("test", "--test", "runner", "--", "--user-arg", **env)
                 self.assertEqual(test.stdout.strip(), "bench=false debug=true")
-                failed = self.invoke("bench", "--no-run", RUSTFLAGS="-Clto=thin", ok=False, **env)
+                failed = self.invoke("bench", "--no-run", RUSTFLAGS="-Clinker-plugin-lto=other.so", ok=False, **env)
                 self.assertTrue("Cranelift does not support" in failed.stderr)
 
     def test_release_lto_proc_macro_and_libtest(self):
@@ -909,6 +909,17 @@ fn unwind() { panic!("expected"); }
                                   RUSTFLAGS="-Zsanitizer=address", **env)
                 self.assertTrue("Cranelift does not support" in san.stderr)
 
+    def test_rustc_implicit_lto_output(self):
+        self.require_clif()
+        backend = self.env.get("RUSTLE_CLIF_BACKEND", "cranelift")
+        version = subprocess.check_output(["rustc", NIGHTLY, f"-Zcodegen-backend={backend}", "-vV"],
+                                          env=self.env, text=True)
+        if "(rustle-lto-v1)" not in version.split():
+            self.skipTest("stage a backend with native CLIF LTO")
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                self.invoke("rustc", "--release", "--", "-Clto=thin", RUSTLE_PYTHON=item)
+
     def test_native_lto_negative_bitcode_option(self):
         env = dict(self.env, RUSTLE_WRAPPING="1", RUSTLE_CLIF_BACKEND="clif",
                    RUSTLE_CLIF_VERSION="Cranelift version: X (rustle-lto-v1)")
@@ -960,6 +971,22 @@ fn unwind() { panic!("expected"); }
                 ("(rustle-lto-v1)", ["-Zthinlto"], False),
                 ("(rustle-lto-v1)", ["--crate-type=bin", "--emit=link", "-Clto=thin"], True),
                 ("(rustle-lto-v1)", ["--test", "--emit=link", "-Clto=fat"], True),
+                ("(rustle-lto-v1)", ["-Clto=thin"], True),
+                ("(rustle-lto-v1)", ["--emit=link", "-Clto=fat"], True),
+                ("(rustle-lto-v1)", ["--emit=obj", "-Clto=thin"], False),
+                ("(rustle-lto-v1)", ["--crate-type", "bin", "--crate-type", "rlib",
+                                    "--print=file-names", "-Clto=thin"], True),
+                ("(rustle-lto-v1)", ["--crate-type=lib", "--emit=link", "-Clto=thin"], False),
+                ("(rustle-lto-v1) (rustle-rlib-lto-v1)",
+                 ["--crate-type=lib", "--emit=link", "-Clto=thin"], True),
+                ("(rustle-lto-v1) (rustle-rlib-lto-v1)",
+                 ["--crate-type=lib", "--crate-type=dylib", "--emit=link", "-Clto=thin"], False),
+                ("(rustle-lto-v1) (rustle-lto-ffi-v1)",
+                 ["--crate-type=staticlib,cdylib", "--emit=link", "-Clto=thin"], True),
+                ("(rustle-lto-v1) (rustle-lto-ffi-v1)",
+                 ["--crate-type=cdylib", "--crate-type=rlib", "--emit=link", "-Clto=thin"], False),
+                ("(rustle-lto-v1)", ["--crate-type=rlib", "--crate-type=dylib",
+                                    "--emit=link", "-Clinker-plugin-lto"], False),
                 ("(rustle-lto-v1)", ["--crate-type=cdylib", "--emit=link", "-Clto=fat"], False),
                 ("(rustle-lto-v1) (rustle-lto-ffi-v1)", ["--crate-type=cdylib", "--emit=link", "-Clto"], True),
                 ("(rustle-lto-v1) (rustle-lto-ffi-v1)", ["--crate-type=staticlib", "--emit=link", "-Clto"], True),
@@ -1087,7 +1114,7 @@ fn unwind() { panic!("expected"); }
                     failed = self.invoke("build", ok=False, RUSTLE_PYTHON=item, RUSTFLAGS=flags)
                     self.assertTrue("conflicting" in failed.stderr, "missing conflict diagnostic")
             self.invoke("build", ok=False, RUSTLE_PYTHON=item, RUSTLE_SYSROOT="bogus")
-            for flags in ("-Clto=thin", "-Cprofile-generate", "-Cinstrument-coverage", "-Zsanitizer=address"):
+            for flags in ("-Clinker-plugin-lto=other.so", "-Cprofile-generate", "-Cinstrument-coverage", "-Zsanitizer=address"):
                 with self.subTest(python=item, instrumentation=flags):
                     failed = self.invoke("build", ok=False, RUSTLE_PYTHON=item, RUSTFLAGS=flags)
                     self.assertTrue("Cranelift does not support" in failed.stderr,

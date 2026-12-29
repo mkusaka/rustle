@@ -1,0 +1,52 @@
+"""Portable std source staging stays relocatable and scoped to Cargo's std graph."""
+from pathlib import Path
+import runpy
+import tempfile
+import tomllib
+import unittest
+
+stage = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/stage-build-std.py"))["stage"]
+
+
+class BuildStd(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.host = Path(tmp.name) / "compiler"
+        self.sysroot = Path(tmp.name) / "target"
+        self.library = Path("lib/rustlib/src/rust/library")
+        source = self.host / self.library
+        source.mkdir(parents=True)
+        (source / "Cargo.toml").write_text(
+            '[workspace]\n[patch.crates-io]\nwindows-sys = { path = "windows-sys" }\n[profile.dev]\n')
+        (source / "Cargo.lock").write_text('''[[package]]
+name = "core"
+version = "0.0.0"
+[[package]]
+name = "cc"
+version = "1.0.0"
+source = "registry"
+[[package]]
+name = "example"
+version = "2.1.0"
+source = "registry"
+''')
+
+    def test_paths_stay_in_standard_library_workspace(self):
+        vendor = self.library / "vendor/example-2.1.0"
+        (self.host / vendor).mkdir(parents=True)
+        (self.host / vendor / "Cargo.toml").write_text("[package]\n")
+        stage(self.host, self.sysroot)
+        self.assertNotIn("example", (self.host / self.library / "Cargo.toml").read_text())
+        staged = (self.sysroot / self.library / "Cargo.toml").read_text()
+        self.assertEqual(tomllib.loads(staged)["patch"]["crates-io"], {
+            "windows-sys": {"path": "windows-sys"}, "example": {"path": "vendor/example-2.1.0"},
+        })
+        self.assertFalse((self.sysroot / ".cargo").exists())
+        self.assertTrue((self.sysroot / vendor / "Cargo.toml").is_file())
+        self.assertFalse((self.sysroot / vendor / "Cargo.toml").samefile(self.host / vendor / "Cargo.toml"))
+
+    def test_missing_vendor_fails_before_install(self):
+        with self.assertRaisesRegex(SystemExit, "Missing vendored"):
+            stage(self.host, self.sysroot)
+        self.assertFalse(self.sysroot.exists())

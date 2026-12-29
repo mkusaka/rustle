@@ -76,8 +76,7 @@ fn main() {
             self.assertTrue("RUSTLE_ENGINE=cranelift" in fail.stderr)
         self.assertFalse((self.cwd / "target").exists())
 
-    @unittest.skipUnless(shutil.which("cargo-nextest"), "install cargo-nextest")
-    def test_run_filters_profiles_and_failure(self):
+    def require_clif(self):
         if not self.env.get("RUSTLE_MIR_ADAPTER") and not shutil.which("rustle-mir-adapter"):
             self.skipTest("build the MIR adapter")
         if "RUSTLE_CLIF_BACKEND" not in self.env:
@@ -85,6 +84,34 @@ fn main() {
                                                 text=True, timeout=30).strip())
             if not list(path.glob("lib/rustlib/*/codegen-backends/librustc_codegen_cranelift*.so")):
                 self.skipTest("install the matching Cranelift component")
+
+    @unittest.skipUnless(shutil.which("cargo-nextest"), "install cargo-nextest")
+    def test_release_lto_with_explicit_rustflags(self):
+        self.require_clif()
+        backend = self.env.get("RUSTLE_CLIF_BACKEND", "cranelift")
+        version = subprocess.check_output(["rustc", NIGHTLY, f"-Zcodegen-backend={backend}", "-vV"],
+                                          env=self.env, text=True)
+        if "(rustle-rlib-lto-v1)" not in version.split():
+            self.skipTest("stage a backend with deferred rlib LTO")
+        with (self.cwd / "Cargo.toml").open("a") as cargo:
+            cargo.write('[profile.release]\nopt-level=1\nlto="thin"\n')
+        member = self.cwd / "member"
+        with (member / "src/lib.rs").open("a") as lib:
+            lib.write('pub fn answer() -> u32 { 42 }\n')
+        (member / "tests").mkdir()
+        (member / "tests/external.rs").write_text(
+            '#[test] fn external() { assert_eq!(runner::answer(), 42); }')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                result = self.invoke(item, "run", "--offline", "--release", "--", "--skip", "excluded",
+                                     RUSTFLAGS="-Clto=thin")
+                self.assertEqual(result.returncode, 0, "nextest failed" if os.getenv("CI") else result.stderr)
+                self.assertIn("3 passed", result.stderr)
+                self.assertIn("1 skipped", result.stderr)
+
+    @unittest.skipUnless(shutil.which("cargo-nextest"), "install cargo-nextest")
+    def test_run_filters_profiles_and_failure(self):
+        self.require_clif()
         # Resolve both relative paths from a caller outside the workspace.
         self.cwd = self.root / "caller"
         self.cwd.mkdir()

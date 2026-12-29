@@ -141,15 +141,30 @@ def clif_version_line(version):
     return next((line for line in version.splitlines() if line.startswith("Cranelift version: ")), "")
 
 
+def clif_crate_types(flags):
+    kinds = set()
+    for i, arg in enumerate(flags):
+        if arg == "--crate-type":
+            if i + 1 == len(flags):
+                raise Error("missing argument to --crate-type")
+            kinds.update(flags[i + 1].split(","))
+        elif arg.startswith("--crate-type="):
+            kinds.update(arg.partition("=")[2].split(","))
+    return kinds
+
+
 def check_clif_flags(flags, env, *, rustdoc=False):
     line = clif_version_line(env.get("RUSTLE_CLIF_VERSION", ""))
     markers = line.split()
     mcount = "(rustle-mcount-v1)" in markers
     # Cargo passes the profile LTO setting to rustdoc --test without
     # --emit. Its doctest programs still require an executable link.
+    emit = option(flags, "--emit")
     lto_link = "(rustle-lto-v1)" in markers and (
-        "link" in (option(flags, "--emit") or "").split(",")
-        or (rustdoc and "--test" in flags and option(flags, "--emit") is None))
+        any(k.partition("=")[0] == "link" for k in (emit or "").split(","))
+        or (emit is None and (not rustdoc or "--test" in flags)))
+    crate_types = clif_crate_types(flags)
+    rlib = bool(crate_types) and crate_types <= {"lib", "rlib"}
     debug = split = False
     emits_code = None
     native_lto = dylib_lto = False
@@ -197,7 +212,7 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                 or (key == "dylib-lto" and not disabled and not (
                     "(rustle-dylib-lto-v1)" in markers and setting in ("", "yes", "on", "true", "y")))
                 or (key == "linker-plugin-lto" and not disabled and not (
-                    not rustdoc and lto_link and option(flags, "--crate-type") in ("lib", "rlib") and not setting))
+                    not rustdoc and lto_link and rlib and not setting))
                 or (key == "thinlto" and not disabled and not (
                     "(rustle-thin-local-v1)" in markers and setting in ("", "yes", "on", "true", "y")))
                 or (key in ("split-lto-unit",
@@ -235,14 +250,14 @@ def check_clif_flags(flags, env, *, rustdoc=False):
         if value == "panic=unwind" and env.get("RUSTLE_CLIF_PANIC") == "abort":
             raise Error("Cranelift abort mode conflicts with panic=unwind")
     if native_lto:
-        kind = option(flags, "--crate-type")
-        preflight = emits_code is None and (kind is None or any(
-            s == "--print" or s.startswith("--print=") for s in flags))
-        supported = lto_link and (kind == "bin" or "--test" in flags
-                                  or ("(rustle-lto-ffi-v1)" in markers and kind in ("cdylib", "staticlib"))
-                                  or (dylib_lto and kind in ("dylib", "rlib", "lib"))
-                                  or (dylib_lto and "(rustle-proc-lto-v1)" in markers and kind == "proc-macro"))
-        if not (supported or (dylib_lto and preflight)):
+        query = emits_code is None and any(s == "--print" or s.startswith("--print=") for s in flags)
+        supported = lto_link and (not crate_types or crate_types == {"bin"} or "--test" in flags
+                                  or ("(rustle-lto-ffi-v1)" in markers and crate_types <= {"cdylib", "staticlib"})
+                                  or (rlib and (dylib_lto or "(rustle-rlib-lto-v1)" in markers))
+                                  or (dylib_lto and crate_types == {"dylib"})
+                                  or (dylib_lto and "(rustle-proc-lto-v1)" in markers
+                                      and crate_types == {"proc-macro"}))
+        if not (supported or query):
             raise Error("Cranelift does not support `lto` for this output")
     if debug and split and emits_code is not False and "(rustle-dwo-v1)" not in markers:
         raise Error("Cranelift does not support split DWARF. Use -Csplit-debuginfo=off")

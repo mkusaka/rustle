@@ -44,7 +44,7 @@ expect_bootstrap_error 2 "$seed" 'Expected RUSTLE_REBUILD_HOST_STD=0 or 1'
 # rustup proxies unavailable. Keep the full sysroot build in its own job.
 (
     mkdir -p portable/tools portable/crates/backend/src/bin
-    cp "$tools"/{build-portable.sh,host-seed.sh,clif-rustc,audit-native.py} portable/tools/
+    cp "$tools"/{build-portable.sh,host-seed.sh,clif-rustc,audit-native.py,stage-build-std.py} portable/tools/
     cd portable
     ln -s backend crates/cli
     cat >crates/backend/Cargo.toml <<'TOML'
@@ -93,7 +93,8 @@ LOCK
     unset RUSTLE_BOOTSTRAP_SYSROOT RUSTLE_BOOTSTRAP_CLIF
     HOST_CC=clang TARGET_CC=clang AR=llvm-ar CFLAGS=-flto CARGO_BUILD_RUSTFLAGS=-Cembed-bitcode=yes \
         RUSTC_WORKSPACE_WRAPPER=reject tools/build-portable.sh "$seed" product
-    test -d product/sysroot
+    test -f product/sysroot/lib/rustlib/src/rust/library/Cargo.lock
+    grep -Fq 'path = "vendor/' product/sysroot/lib/rustlib/src/rust/library/Cargo.toml
 )
 rustle_use_host_seed "$seed" "$hash"
 if (rustle_use_host_seed "$seed" invalid) 2>/dev/null; then
@@ -204,12 +205,14 @@ grep -Fq 'invalid generic instance' bad.log
 # Shift DefIds ahead of a cached inline asm body, then change its operands.
 # Keep input paths, crate identity and consumed source positions stable.
 cat >assembly.in <<'RS'
-#![allow(dead_code)]
+#![feature(rustc_attrs)]
+#![allow(dead_code, internal_features)]
 /* spare item */
 extern "C" fn first(x: usize) -> usize { x + 1 }
 extern "C" fn other(x: usize) -> usize { x + 2 }
 static VALUE: usize = 41;
 static EXTRA: usize = 53;
+#[rustc_clean(cfg = "remap", loaded_from_disk = "rustle_asm_symbols")]
 #[inline(never)]
 fn invoke() -> usize {
     unsafe {
@@ -239,7 +242,8 @@ for step in cold remap edit; do
         expected=55
     fi
     "$RUSTC_WRAPPER" "$RUSTC" --edition=2024 -Ccodegen-units=1 \
-        -Cincremental=assembly-cache -Zincremental-verify-ich=yes assembly.rs -o assembly
+        -Cincremental=assembly-cache -Zincremental-verify-ich=yes -Zquery-dep-graph \
+        --cfg "$step" assembly.rs -o assembly
     test "$(./assembly)" = "$expected"
 done
 

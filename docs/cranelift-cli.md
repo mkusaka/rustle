@@ -357,6 +357,16 @@ resolve them to a definition in the executable. Other functions and
 `#[inline(never)]` definitions retain their native implementations.
 There is no interprocedural optimization between precompiled dependencies.
 
+For a single binary, `cargo rustle rustc --release -- -Clto=thin`
+selects LTO for the final link. Backends with `(rustle-rlib-lto-v1)`
+also accept `RUSTFLAGS="-Clto=thin" cargo rustle nextest run --release`
+when the library is an rlib. rustc defers the rlib's graph optimization
+to the consuming binary. The same applies to fat LTO.
+
+Use the Cargo profile for packages that emit both an rlib and a shared
+library. Cargo can choose the correct mode per target. The pinned rustc
+rejects forcing graph LTO on these mixed outputs in a single invocation.
+
 Both modes require native ELF inputs. Thin mode emits separate objects.
 Fat mode normally merges optimized objects with `ld.bfd -r`. With packed or
 unpacked split DWARF, it preserves each optimized object and its debug
@@ -378,6 +388,11 @@ executable consumer, use a workspace with a `dylib` dependency and run
 ```sh
 RUSTFLAGS="-Cprefer-dynamic -Zdylib-lto -Clto=thin" cargo rustle run --release
 ```
+
+For a dylib-only library with integration tests, use
+`RUSTFLAGS="-Cprefer-dynamic -Zdylib-lto" cargo rustle nextest run --release`
+with the release LTO profile. This lets the test executable and dylib
+share the same Rust standard library.
 
 The dylib can import eligible leaves from statically linked rlibs.
 Its consumer retains dynamic symbol references, including references to

@@ -272,6 +272,16 @@ watch rebuilds, runs nextest when installed and inspects backend traces
 and loaded libraries for unexpected LLVM dependencies.
 The installed Ohm distribution and the default toolchain stay unchanged.
 
+## Rebuild the standard library with Cargo
+
+New portable builds include the matching Rust library sources. Use
+`cargo +rustle build --offline -Zbuild-std=core` for a no_std library or
+`cargo +rustle run --offline -Zbuild-std` for an ordinary executable.
+Cargo recompiles these libraries under the project's profile. The first
+build can take several minutes. The pinned standard library dependencies
+come from the bundled vendor directory. The application's own dependencies
+still use its configured sources and must be cached for offline use.
+
 ## Inspect installed artifacts
 
 The default host and portable builders inspect native artifacts before

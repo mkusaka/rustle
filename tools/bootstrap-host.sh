@@ -294,7 +294,14 @@ fn main() {
 }
 RS
 probe_compiler=("$root/bin/rustc" --edition=2024 -Clinker=gcc -Clinker-features=-lld -Clink-arg=-fuse-ld=bfd)
-"${probe_compiler[@]}" -Cpanic=unwind probe.rs -o probe
+# Verify the standalone host as well as the explicit Cargo linker path.
+# Bare cc and ld may resolve to Clang or LLD on the user's system.
+mkdir linker-guard
+for name in cc ld ld.lld; do
+    printf '#!/bin/sh\nexit 97\n' >"linker-guard/$name"
+    chmod +x "linker-guard/$name"
+done
+PATH="$PWD/linker-guard:$PATH" "$root/bin/rustc" --edition=2024 -Cpanic=unwind probe.rs -o probe
 ./probe
 printf '%s\n' '-C' 'embed_bitcode=yes' >bitcode.args
 if "${probe_compiler[@]}" @bitcode.args --emit=obj probe.rs -o unexpected.o 2>bitcode.log; then
