@@ -1,6 +1,7 @@
 """Check a scalar leaf crossing between Quick and annotated Cranelift code."""
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -42,11 +43,22 @@ def check(host, env):
             return result
 
         for step, expected in (("plain", 1), ("shifted", 1), ("annotated", 0), ("restored", 1),
-                               ("dwarf5", 0), ("dwarf4", 1),
+                               ("dwarf5", 0), ("dwarf4", 1), ("types", 0), ("profile", 0),
+                               ("force", 0), ("abort", 1), ("multi", 1), ("multi-edit", 1),
                                ("release", 1), ("static", 1), ("small", 1), ("global", 0)):
             annotation = ANNOTATED if step == "annotated" else ""
             source = SOURCE.replace("fn regular", annotation + "fn regular")
-            if step == "shifted":
+            multi = step in ("multi", "multi-edit")
+            if multi:
+                source = source.replace("std::hint::black_box(42)", "aux::input(std::hint::black_box(42))")
+                source += """
+mod aux {
+    #[inline(never)]
+    #[unsafe(link_section = "aux_input")]
+    pub(super) fn input(x: u64) -> u64 { x }
+}
+"""
+            if step in ("shifted", "multi-edit"):
                 source = "\n" * 75 + source
             (root / "quick.rs").write_text(source)
             flags = ["-Zpatchable-function-entry=8,3,global_records"] if step == "global" else []
@@ -58,11 +70,17 @@ def check(host, env):
                 flags.append("-Zdwarf-version=5")
                 if step == "dwarf4":
                     flags.append("-Cdwarf-version=4")
+            if step == "types":
+                flags.append("-Zdebug-info-type-line-numbers=yes")
+            if step == "profile":
+                flags.append("-Zdebuginfo-for-profiling=yes")
+            if step in ("force", "abort"):
+                flags += ["-Cpanic=abort", "-Cforce-unwind-tables=" + ("yes" if step == "force" else "no")]
             flags += ["-Cdebuginfo=2", f"--remap-path-prefix={root}=mapped"]
             level = 3 if step == "release" else 1
             result = run(host / "bin/rustc", "--edition=2024", "quick.rs", "--sysroot",
                          env["RUSTLE_SYSROOT"], "-Zcodegen-backend=" + env["RUSTLE_BACKEND"],
-                         "-Ccodegen-units=1", "-Cincremental=inc", f"-Copt-level={level}",
+                         f"-Ccodegen-units={4 if multi else 1}", "-Cincremental=inc", f"-Copt-level={level}",
                          "-Cembed-bitcode=no", "-Clinker=gcc", "-Clinker-features=-lld",
                          "-Clink-arg=-fuse-ld=bfd", *flags)
             trace, = [json.loads(line[8:]) for line in result.stderr.splitlines()
@@ -90,6 +108,12 @@ def check(host, env):
                 return [int.from_bytes(raw[i:i+8], "little") for i in range(0, len(raw), 8)]
 
             regular = symbol("regular", "hot_swap" if annotation else ".text")
+            if step in ("force", "abort"):
+                frames = run("readelf", "-wf", "quick").stdout
+                covered = any(int(lo, 16) <= regular < int(hi, 16)
+                              for lo, hi in re.findall(r"pc=([0-9a-f]+)\.\.([0-9a-f]+)", frames))
+                if covered != (step == "force"):
+                    raise SystemExit(f"Incorrect CFI coverage for regular after {step}")
             if expected:
                 line = source[:source.index("fn regular")].count("\n") + 1
                 actual = run("addr2line", "-e", "quick", hex(regular)).stdout.strip()

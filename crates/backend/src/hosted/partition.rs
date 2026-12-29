@@ -111,6 +111,10 @@ fn quick(leaves: &[leaf::Leaf], path: &Path) -> io::Result<Vec<Vec<u8>>> {
 fn plain_codegen(s: &Session) -> bool {
     let cg = &s.opts.cg;
     let opts = &s.opts.unstable_opts;
+    // Respect explicit requests even on targets whose normal panic policy
+    // already enables tables. Quick does not yet supply frame metadata.
+    #[allow(rustc::bad_opt_access)]
+    let force_tables = cg.force_unwind_tables == Some(true);
     !cg.linker_plugin_lto.enabled()
         // Quick leaves have no code relocations, so both PIC and static
         // callers can use them under the default x64 small code model.
@@ -118,7 +122,7 @@ fn plain_codegen(s: &Session) -> bool {
         && cg.jump_tables
         && !s.instrument_coverage()
         && cg.force_frame_pointers == FramePointer::MayOmit
-        && cg.force_unwind_tables != Some(true)
+        && !force_tables
         && opts.cf_protection == CFProtection::None
         && opts.function_return == FunctionReturn::Keep
         && !opts.indirect_branch_cs_prefix
@@ -133,9 +137,12 @@ fn plain_codegen(s: &Session) -> bool {
         && opts.patchable_function_entry == Default::default()
         && opts.debuginfo_compression == rustc_session::config::DebugInfoCompression::None
         && (s.opts.debuginfo == rustc_session::config::DebugInfo::None
-            // Quick's line program and compilation unit both use DWARF 4.
+            // Quick only has a DWARF 4 range at the definition line. Keep
+            // type locations and path discriminators with Cranelift.
             || (s.split_debuginfo() == rustc_target::spec::SplitDebuginfo::Off
-                && s.dwarf_version() == 4))
+                && s.dwarf_version() == 4
+                && !opts.debug_info_type_line_numbers
+                && !opts.debuginfo_for_profiling))
         && !opts.emit_stack_sizes
         && s.stack_protector() == StackProtector::None
 }
