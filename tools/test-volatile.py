@@ -20,10 +20,19 @@ with tempfile.TemporaryDirectory() as tmp:
             cwd=tmp, env=env, check=True)
         subprocess.run([binary], cwd=tmp, env=env, check=True, timeout=30)
         dump = subprocess.check_output(["objdump", "-dr", "-Mintel", obj], text=True)
-        for label in ("copy", "fill"):
+        for label in ("copy", "fill", "large", "volatile"):
             body = dump.partition(f"<direct_inline_{label}>:")[2].partition("\n\n")[0]
             if not body or re.search(r"\bcallq?\s|R_X86_64_(?:PLT32|GOTPCREL)", body):
                 raise SystemExit(f"Expected call-free inline {label} at opt-level={opt}")
+            if label in ("large", "volatile") and len(body.splitlines()) > 250:
+                raise SystemExit("Large inline transfer expanded without a bounded loop")
+            if label == "volatile":
+                # Pinned x86-64 lowers atomic byte stores to MOV + MFENCE,
+                # with no implicit read from the destination.
+                if (body.count("mfence") < 4 or re.search(r"\b(?:lock|xchg)\s+.*PTR", body)
+                        or len(re.findall(r"\bmovzx\s+\w+,BYTE PTR", body)) < 2
+                        or len(re.findall(r"\bmov\s+BYTE PTR", body)) < 4):
+                    raise SystemExit(f"Unexpected volatile inline byte accesses at opt-level={opt}")
         if opt == "3":
             # An unused load and a repeated load/store are semantically
             # observable even if ordinary RAM returns the same values.
@@ -52,12 +61,6 @@ with tempfile.TemporaryDirectory() as tmp:
         ("llvm.memset.p0.i32", "p: *mut u8, b: u8, n: u32, v: bool", "p, 0, 0, std::hint::black_box(true)"),
         ("llvm.memcpy.inline.p0.p0.i64", "p: *mut u8, q: *const u8, n: u64, v: bool",
          "p, p, std::hint::black_box(1), false", "requires a constant length"),
-        ("llvm.memset.inline.p0.i32", "p: *mut u8, b: u8, n: u32, v: bool",
-         "p, 0, 65, false", "supports at most 64 bytes"),
-        ("llvm.memcpy.inline.p0.p0.i32", "p: *mut u8, q: *const u8, n: u32, v: bool",
-         "p, p, 1, true", "unsupported volatile"),
-        ("llvm.memset.inline.p0.i64", "p: *mut u8, b: u8, n: u64, v: bool",
-         "p, 0, 1, true", "unsupported volatile"),
     ):
         expected = error[0] if error else f"invalid signature for {name}"
         probe = f'''

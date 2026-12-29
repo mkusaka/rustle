@@ -1395,6 +1395,10 @@ def patch(root):
     # take a second i1 immarg indicating whether zero inputs are poison.
     path = root / "src/intrinsics/llvm.rs"
     source = updates[path]
+    anchor = '        "llvm.prefetch.p0" => {'
+    if source.count(anchor) != 1 or "llvm.vector.reduce." in source:
+        raise SystemExit("Unexpected vector reduction dispatch, check compiler revision")
+    source = source.replace(anchor, Path(__file__).with_name("direct-reductions.rs").read_text() + anchor)
     start = '        _ if intrinsic.starts_with("llvm.ctlz.v") => {'
     if (source.count("llvm.fptosi.") != 1 or "llvm.fptoui." in source
             or '"llvm.fptosi.sat.v4i32.v4f32" => {' not in source):
@@ -1461,6 +1465,27 @@ def verify(compiler, backend):
             if (result.returncode != 1 or output.exists() or message not in result.stderr
                     or "internal compiler error" in result.stderr or "panicked at" in result.stderr):
                 raise SystemExit(f"Expected a compile error and no object for {name}")
+
+        for suffix, signature, arguments in (
+            ("add.v4i32", "(x: u32) -> u32", "1"),
+            ("umax.v2i64", "(x: W) -> u64", "w"),
+            ("smin.v4i32", "(x: W) -> i64", "w"),
+            ("xor.v4i32", "(x: W, y: W) -> u32", "w, W([1; 4])"),
+        ):
+            name = "llvm.vector.reduce." + suffix
+            source = f'''
+#![feature(link_llvm_intrinsics, simd_ffi, repr_simd)]
+#![allow(internal_features, improper_ctypes, unused_variables)]
+#[repr(simd)] struct W([u32; 4]);
+unsafe extern "llvm-intrinsic" {{
+    #[link_name = "{name}"] fn bad{signature};
+}}
+fn main() {{
+    let w = W([0; 4]);
+    unsafe {{ std::hint::black_box(bad({arguments})); }}
+}}
+'''
+            reject(name, source, f"error: invalid signature for {name}")
 
         for prefix, arch in (("", ""), ("x86.", "x86 "), ("aarch64.", "AArch64 ")):
             name = f"llvm.{prefix}rustle.missing"
@@ -1653,7 +1678,7 @@ fn main() {{
 '''
         reject(name, source, "error: XABORT requires a constant control")
 
-        direct = ("x86-direct", "direct-floats", "direct-casts", "direct-overflow")
+        direct = ("direct-reductions", "x86-direct", "direct-floats", "direct-casts", "direct-overflow")
         for test in (*direct, "simd", "vnni", "x86-bits", "neconvert",
                      "x86-hardware", "simd-generic", "simd-extended"):
             binary = Path(folder) / test

@@ -126,6 +126,47 @@ unsafe fn direct_inline_fill(dst: *mut u8, dst2: *mut u8, value: u8) {
     }
 }
 
+#[unsafe(no_mangle)]
+#[inline(never)]
+unsafe fn direct_inline_large(dst: *mut u8, src: *const u8, pad: *mut u8, value: u8) {
+    unsafe {
+        inline_copy64(dst, src, 4095, false);
+        inline_set32(pad, value, 65, false);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+unsafe fn direct_inline_volatile(dst: *mut u8, src: *const u8, pad: *mut u8, value: u8) {
+    unsafe {
+        // Even the overwritten transfers must still be present.
+        inline_set64(dst, value, 4095, true);
+        inline_copy32(dst, src, 4095, true);
+        inline_copy64(pad, src, 65, true);
+        inline_set32(pad, value, 65, true);
+    }
+}
+
+fn check_large_inline() {
+    let src: [u8; 4097] = std::array::from_fn(|i| i as u8);
+    for transfer in [direct_inline_large, direct_inline_volatile] {
+        let mut dst = [0xee; 4097];
+        let mut pad = [0x31; 67];
+        unsafe {
+            transfer(
+                dst.as_mut_ptr().add(1),
+                src.as_ptr().add(1),
+                pad.as_mut_ptr().add(1),
+                std::hint::black_box(0x92),
+            );
+        }
+        assert_eq!(&dst[1..4096], &src[1..4096]);
+        assert_eq!((dst[0], dst[4096]), (0xee, 0xee));
+        assert_eq!(&pad[1..66], &[0x92; 65]);
+        assert_eq!((pad[0], pad[66]), (0x31, 0x31));
+    }
+}
+
 fn check_inline() {
     let src: [u8; 98] = std::array::from_fn(|i| i as u8);
     let mut dst = [0xee; 98];
@@ -201,6 +242,7 @@ fn check_direct() {
 fn main() {
     check_direct();
     check_inline();
+    check_large_inline();
     check_aggregate();
     let mut cell = 0u32;
     volatile_discard(&cell);
