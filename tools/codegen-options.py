@@ -63,7 +63,6 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
             (z.instrument_xray.as_ref().is_some_and(|x| !x.never && !(
                 !(x.skip_entry && x.skip_exit)
                 && (x.skip_exit || !matches!(z.function_return, rustc_session::config::FunctionReturn::ThunkExtern))
-                && z.patchable_function_entry == Default::default()
                 && matches!(z.instrument_mcount, rustc_session::config::InstrumentMcount::Disabled)
                 && sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
             )), "-Zinstrument-xray"),

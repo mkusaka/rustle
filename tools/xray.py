@@ -63,7 +63,7 @@ def entry_names(binary):
         kind = flags[0]
         owner = pos + 8 + function
         if (pc % 2 or pc in entries or kind > 2 or owner % 2 or not 0 < owner <= pc
-                or (not kind and pc - owner not in (0, 4)) or flags[1:] != bytes([1, 2]) + bytes(13)):
+                or (not kind and pc - owner > 260) or flags[1:] != bytes([1, 2]) + bytes(13)):
             raise ValueError("Invalid or unsupported XRay v2 entry map")
         entries[pc] = (owner, ("entry", "return", "tail")[kind])
 

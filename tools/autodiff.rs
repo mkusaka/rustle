@@ -1,4 +1,5 @@
 //! Batched forward and scalar reverse differentiation for local scalar float MIR.
+mod counters;
 mod loops;
 
 use crate::prelude::*;
@@ -268,6 +269,7 @@ fn block_effects<'tcx>(
     expansion: &mut Expansion,
     locals: &mut [Option<ScalarValue>],
     predicates: &mut [Option<Value>],
+    integers: &[Option<CPlace<'tcx>>],
     span: Span,
 ) {
     let tcx = fx.tcx;
@@ -290,6 +292,11 @@ fn block_effects<'tcx>(
         let (dst, rhs) = &**assign;
         if !dst.projection.is_empty() {
             fail("expected an unprojected local");
+        }
+        if !integers.is_empty() && counters::assign(
+            fx, body, integers, predicates, dst.local, rhs, span,
+        ) {
+            continue;
         }
         let dst_ty = body.local_decls[dst.local].ty;
         // Loop expressions can leave explicit, effect-free unit values.
@@ -404,7 +411,10 @@ fn evaluate<'tcx>(
     let body = tcx.optimized_mir(def);
     if body.local_decls[mir::RETURN_PLACE].ty != ty
         || body.arg_count != inputs.len()
-        || body.args_iter().any(|arg| body.local_decls[arg].ty != ty)
+        || body.args_iter().any(|arg| {
+            let arg_ty = body.local_decls[arg].ty;
+            arg_ty != ty && !(output.is_some() && counters::integer(arg_ty))
+        })
     {
         fail("expected a matching scalar callee signature");
     }
@@ -427,7 +437,7 @@ fn evaluate<'tcx>(
     let mut splits = 0;
     loop {
         let term = &body.basic_blocks[block].terminator().kind;
-        block_effects(fx, body, block, ty, expansion, &mut locals, &mut predicates, span);
+        block_effects(fx, body, block, ty, expansion, &mut locals, &mut predicates, &[], span);
         match term {
             TerminatorKind::Return => {
                 let result = locals[0].unwrap_or_else(|| fail("missing return value"));
@@ -532,7 +542,11 @@ pub(super) fn differentiate<'tcx>(
     let ty = body.local_decls[mir::RETURN_PLACE].ty;
     if (ty != tcx.types.f32 && ty != tcx.types.f64)
         || body.arg_count != attrs.input_activity.len()
-        || body.args_iter().any(|arg| body.local_decls[arg].ty != ty)
+        || body.args_iter().zip(attrs.input_activity.iter()).any(|(arg, activity)| {
+            let arg_ty = body.local_decls[arg].ty;
+            arg_ty != ty && !(!reverse && *activity == Const && counters::integer(arg_ty)
+                && rustc_data_structures::graph::is_cyclic(&body.basic_blocks))
+        })
     {
         fail("expected matching scalar f32 or f64 inputs and result");
     }
@@ -555,7 +569,22 @@ pub(super) fn differentiate<'tcx>(
     }
     let ty::Tuple(fields) = tuple.layout().ty.kind() else { fail("expected an argument tuple") };
     let count = body.arg_count + if reverse { 1 } else { active_count * width };
-    if fields.len() != count || (0..fields.len()).any(|i| fields[i] != ty) {
+    let mut position = 0;
+    for (arg, activity) in body.args_iter().zip(attrs.input_activity.iter()) {
+        if position >= fields.len() || fields[position] != body.local_decls[arg].ty {
+            fail("primal tuple argument type mismatch");
+        }
+        position += 1;
+        if !reverse && *activity == active {
+            for _ in 0..width {
+                if position >= fields.len() || fields[position] != ty {
+                    fail("direction seed type mismatch");
+                }
+                position += 1;
+            }
+        }
+    }
+    if fields.len() != count || (reverse && fields[position] != ty) {
         fail("argument tuple does not match derivative activities");
     }
     let (ptr, _) = tuple.force_stack(fx);

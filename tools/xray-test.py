@@ -203,12 +203,32 @@ int main(void) { return broken[0]; }
     output(*link, "-Wl,--no-gc-sections", "invalid.c", "runtime.o", "-o", "probe")
     output("./probe")
     unavailable()
+    # An entry map may skip a run of patch NOPs, never arbitrary code.
+    (root / "invalid.s").write_text("""
+.text
+.balign 2
+.Lowner:
+.byte 0x90,0xcc
+.Lsled:
+.byte 0xeb,9
+.fill 9,1,0x90
+ret
+.pushsection xray_instr_map,"ao",@progbits,.Lowner
+.balign 8
+.quad .Lsled-.,.Lowner-.
+.byte 0,1,2
+.zero 13
+.popsection
+.section .note.GNU-stack,"",@progbits
+""")
+    output(*link, "-Wl,--no-gc-sections", "empty.c", "invalid.s", "runtime.o", "-o", "probe")
+    unavailable()
     if (root / "entries.bin").exists():
         raise SystemExit("XRay created output without a valid entry map")
     cmd = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Ccodegen-units=1",
            "-Cpanic=abort", "--crate-type=lib", "-Zfunction-sections=yes", "sled.rs"]
     forced = "-Zinstrument-xray=always,skip-exit"
-    for conflict in ("-Zinstrument-mcount=fentry", "-Zpatchable-function-entry=5"):
+    for conflict in ("-Zinstrument-mcount=fentry",):
         error = subprocess.run([*cmd, forced, "--emit=obj", conflict], cwd=root, env=env,
                                capture_output=True, timeout=60)
         if error.returncode != 1 or b"-Zinstrument-xray is not supported" not in error.stderr:
@@ -462,3 +482,56 @@ pub extern "C" fn looped(mut n: u64) -> u64 {
         if traced & checked != expected:
             raise SystemExit(f"Unexpected live XRay selection for {flag}")
         trace.unlink()
+
+    # Odd prefix and entry counts exercise XRay's two-byte alignment.
+    # A local override with no prefix records its pad after ENDBR64.
+    source = (root / "sled.rs").read_text().replace(
+        'pub extern "C" fn active', '#[patchable_function_entry(entry_nops = 5, section = "own")]\n'
+        'pub extern "C" fn active')
+    (root / "sled.rs").write_text("#![feature(patchable_function_entry)]\n" + source)
+    for mode, cet in (
+        ("always", "none"), ("always", "branch"), ("always,skip-entry", "branch"),
+        ("always,skip-exit", "none"), ("ignore-loops,instruction-threshold=1000000", "branch"),
+    ):
+        wanted = all_functions if mode.startswith("always") else {"forced_marker"}
+        output(*cmd, f"-Zinstrument-xray={mode}", f"-Zcf-protection={cet}",
+               "-Zpatchable-function-entry=8,3,patched", "--emit=obj,asm", "-Copt-level=3")
+        output("as", "--64", "--fatal-warnings", "sled.s", "-o", "reassembled.o")
+        for obj in ("sled.o", "reassembled.o"):
+            output(*link, "sled.c", obj, "runtime.o", "-o", "probe")
+            landing = 4 if cet == "branch" else 0
+            if landing:
+                check_landing("probe")
+            sites = lookup(root / "probe")
+            symbols = {row[2]: int(row[0], 16) for line in output("gcc-nm", "probe").splitlines()
+                       if len(row := line.split()) == 3}
+            base = next(int(row[3], 16) for line in output("objdump", "-h", "probe").splitlines()
+                        if len(row := line.split()) > 3 and row[1] == ".text")
+            output("objcopy", "--dump-section", ".text=code.bin", "--dump-section", "own=own.bin",
+                   "--dump-section", "patched=patched.bin", "probe")
+            code = (root / "code.bin").read_bytes()
+            for name in checked:
+                table, before = ("own.bin", 0) if name == "active" else ("patched.bin", 3)
+                addresses = [a for a, in struct.iter_unpack("<Q", (root / table).read_bytes())]
+                owner = symbols[name]
+                pos = owner - base
+                if (addresses.count(owner - before if before else owner + landing) != 1
+                        or code[pos-before:pos] != b"\x90" * before
+                        or code[pos+landing:pos+landing+5] != b"\x90" * 5):
+                    raise SystemExit(f"Incorrect patch table or NOPs for {name} under {mode}")
+                entry = [pc for pc, record in sites.items() if record == (name, "entry")]
+                expected = [owner + landing + 6] if name in wanted and "skip-entry" not in mode else []
+                if entry != expected:
+                    raise SystemExit(f"Incorrect XRay entry for {name} with patchable NOPs")
+            subprocess.run(["./probe"], cwd=root, env=live, check=True, capture_output=True, timeout=30)
+            traced = {sites[pc] for _, pc in struct.iter_unpack("<QQ", trace.read_bytes())}
+            for name in checked:
+                kinds = set()
+                if name in wanted and (name != "wide" or expected_stdout == "avx2\n"):
+                    if "skip-entry" not in mode:
+                        kinds.add("entry")
+                    if "skip-exit" not in mode:
+                        kinds.add("tail" if name == "transfer" else "return")
+                if {kind for fn, kind in traced if fn == name} != kinds:
+                    raise SystemExit(f"Wrong live XRay events for padded {name} under {mode}")
+            trace.unlink()

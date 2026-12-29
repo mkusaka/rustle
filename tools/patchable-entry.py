@@ -15,7 +15,7 @@ def replace(file, anchor, new):
 
 driver = "driver/aot.rs"
 module = "unwind_module.rs"
-replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-pfe-v1)")
+replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-pfe-v1) (rustle-xray-pfe-v1)")
 anchor = "    let target_tuple = crate::target_tuple(sess);"
 replace("lib.rs", anchor, anchor + """
     if jit && sess.opts.unstable_opts.instrument_xray.as_ref().is_some_and(|x| !x.never) {
@@ -60,9 +60,6 @@ replace(driver, "                let flags = tcx.codegen_instance_attrs(instance
 anchor = "                if let Some(body) = crate::abi::wide_body(tcx, instance) {"
 replace(driver, anchor, """                let xray = tcx.sess.opts.unstable_opts.instrument_xray.as_ref().is_some_and(|x| !x.never)
                     && !matches!(attrs.instrument_fn, Some(rustc_attr_ir::InstrumentFnAttr::Off));
-                if xray && attrs.patchable_function_entry.is_some() {
-                    tcx.dcx().fatal("XRay entry instrumentation conflicts with patchable function entries");
-                }
                 let filter = tcx.sess.opts.unstable_opts.instrument_xray.as_ref()
                     .filter(|x| xray && !x.always
                         && !matches!(attrs.instrument_fn, Some(rustc_attr_ir::InstrumentFnAttr::On)))
@@ -82,9 +79,9 @@ replace(driver, anchor, """                let xray = tcx.sess.opts.unstable_opt
                 }
 """ + anchor)
 anchor = "                    module.global_asm.push_str(&crate::abi::wide_entry(tcx, instance, &body, linkage));"
-replace(driver, anchor, """                    let wrapper = crate::abi::wide_entry(tcx, instance, &body, linkage, entry_pad.take());
+replace(driver, anchor, """                    let untraced = entry_pad.as_ref().filter(|_| filter.is_some()).map(|pad| pad.untraced());
+                    let wrapper = crate::abi::wide_entry(tcx, instance, &body, linkage, entry_pad.take());
                     if let Some(filter) = filter {
-                        let untraced = crate::unwind_module::EntryPad::untraced(module.module.ibt);
                         let plain = crate::abi::wide_entry(tcx, instance, &body, linkage, untraced);
                         entry_pad = Some(crate::unwind_module::EntryPad::deferred(filter, wrapper, plain));
                     } else {

@@ -383,7 +383,8 @@ multiplication, division and direct scalar calls with available non-generic
 MIR. It differentiates `sqrt`, `exp`, `ln`, `sin` and `cos` through the
 compiler intrinsics used by the standard library. Expansion is bounded to
 32 nested functions and 256 bodies per derivative. Arguments and result
-must all be the same scalar type (`f32` or `f64`).
+use the same scalar type (`f32` or `f64`), except for inactive integer
+loop counters described below.
 Forward inputs can be `Dual` or `Const`, with a `Dual` or `DualOnly` result.
 
 Forward mode accepts widths 1 through 16. To compute multiple directions
@@ -411,7 +412,11 @@ gradient to `x` at a tie. For acyclic functions, the compiler expands up
 to 32 conditional splits per derivative.
 
 Forward mode also supports loops in the differentiated function with
-scalar float arithmetic and float comparisons. Each iteration evaluates
+scalar float arithmetic and comparisons. Loop counters may be integer
+locals or `Const` integer parameters up to 64 bits, including `usize`.
+They support copies, comparisons, addition and subtraction with the
+primal's overflow checks. For example, `while i < n { acc *= x; i += 1; }`
+can use a `usize` counter and a `Const` iteration count. Each iteration evaluates
 the primal once and carries one tangent per direction. All directions
 follow the same branches and iteration count. Loops in reverse mode,
 branches or loops in non-inlined callees, recursion, indirect calls and
@@ -626,7 +631,14 @@ test alone. Zero selects all eligible functions. Counts come from Cranelift
 VCode before binary emission, so functions near the threshold can differ
 from LLVM builds. A wide ABI wrapper follows its private body's selection.
 `#[instrument_fn = "on"]` forces selection. Skipping both event types, JIT
-and combinations with patchable entries or mcount remain unsupported.
+and combinations with mcount remain unsupported.
+
+With `(rustle-xray-pfe-v1)`, XRay and `-Zpatchable-function-entry` can be
+combined. Per-function patch attributes override the global pad. Prefix NOPs
+precede the public symbol. Entry NOPs follow the optional ENDBR64 and precede
+the XRay sled. Odd counts may require one extra NOP for alignment. The
+patch table and the XRay map use separate addresses. Use a matching
+`xray-entry.c` runtime and leave the entry NOPs intact until activation.
 
 For `-Zcf-protection=branch` or `full`, each entry sled follows the
 four-byte ENDBR64 instruction. The map retains the function's original

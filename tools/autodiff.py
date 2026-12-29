@@ -15,6 +15,15 @@ if "extern crate rustc_attr_ir;" not in (path.parent.parent / "lib.rs").read_tex
 modules = path.parent / "autodiff"
 modules.mkdir(exist_ok=True)
 (modules / "loops.rs").write_text(Path(__file__).with_name("autodiff-loop.rs").read_text())
+(modules / "counters.rs").write_text(Path(__file__).with_name("autodiff-counters.rs").read_text())
+
+# Use the normal assert panic ABI and unwind machinery for checked updates.
+base = path.parent.parent / "base.rs"
+lowering = base.read_text()
+panic = "\nfn codegen_panic_inner<'tcx>("
+if lowering.count(panic) != 1:
+    raise SystemExit("Unexpected Cranelift panic lowering")
+base.write_text(lowering.replace(panic, "\npub(crate) fn codegen_panic_inner<'tcx>("))
 path.write_text(source.replace(anchor, """        sym::autodiff if matches!(fx.tcx.sess.opts.unstable_opts.autodiff.as_slice(),
             [rustc_session::config::AutoDiff::Enable]) =>
         {

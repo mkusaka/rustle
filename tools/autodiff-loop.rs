@@ -90,6 +90,7 @@ pub(super) fn lower<'tcx>(
         active: fx.bcx.ins().iconst(types::I8, 0),
     };
     let active = fx.bcx.ins().iconst(types::I8, 1);
+    let integers = counters::places(fx, body, &inputs);
     let mut floats = Vec::new();
     let mut bools = Vec::new();
     for (local, decl) in body.local_decls.iter_enumerated() {
@@ -136,7 +137,7 @@ pub(super) fn lower<'tcx>(
         for &(i, var) in &bools {
             predicates[i] = Some(fx.bcx.use_var(var));
         }
-        block_effects(fx, body, bb, ty, expansion, &mut locals, &mut predicates, span);
+        block_effects(fx, body, bb, ty, expansion, &mut locals, &mut predicates, &integers, span);
         propagate(fx, &expansion.graph, &mut slopes, zero);
         for (index, &(i, ref slot)) in floats.iter().enumerate() {
             let x = locals[i].unwrap();
@@ -162,6 +163,9 @@ pub(super) fn lower<'tcx>(
             }
             TerminatorKind::Goto { target, .. } | TerminatorKind::Call { target: Some(target), .. } => {
                 fx.bcx.ins().jump(blocks[target.index()], &[]);
+            }
+            TerminatorKind::Assert { target, .. } => {
+                counters::assert_update(fx, &integers, &predicates, data.terminator(), blocks[target.index()]);
             }
             TerminatorKind::SwitchInt { discr, targets } => {
                 let Some(p) = discr.place() else { fail("expected a boolean loop condition") };

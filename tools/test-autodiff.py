@@ -113,12 +113,49 @@ fn step(mut x: f32, y: f32, mut n: f32) -> f32 {
     x
 }
 
+#[autodiff_forward(dpower, 2, Dual, Const, Dual)]
+fn power(x: f64, n: usize) -> f64 {
+    let mut acc = 1.;
+    let mut i = 0usize;
+    while i < n {
+        acc *= x;
+        i += 1;
+    }
+    acc
+}
+
+#[autodiff_forward(dcountdown, Const, Dual, DualOnly)]
+fn countdown(mut n: i32, mut x: f32) -> f32 {
+    while n > 0 {
+        x *= 0.5;
+        n -= 1;
+    }
+    x
+}
+
+#[autodiff_forward(dwrap, Dual, Const, Dual)]
+fn wrap(mut x: f64, mut i: u8) -> f64 {
+    while i > 1 {
+        x *= 2.;
+        i += 1;
+    }
+    x
+}
+
 #[autodiff_reverse(rmaxsq, Active, Active, Active)]
 fn maxsq(x: f32, y: f32) -> f32 {
     if x >= y { x*x } else { y*y }
 }
 
 fn main() {
+    if std::env::args_os().nth(1).is_some() {
+        assert_eq!(dwrap(black_box(3.), 4., black_box(255)), (6., 8.));
+        return;
+    }
+    assert_eq!(dpower(black_box(2.), 1., -3., black_box(3)), [8., 12., -36.]);
+    assert_eq!(dpower(black_box(2.), 1., -3., black_box(0)), [1., 0., 0.]);
+    assert_eq!(dcountdown(black_box(3), 5., 4.), 0.5);
+    assert_eq!(dcountdown(black_box(-1), 5., 4.), 4.);
     assert_eq!(drecurrence(black_box(2.), 1., 0., 1., 0., 1., 2.), [26., 40., 11.]);
     assert_eq!(drecurrence(black_box(2.), 1., 0., 1., 0., 1., 0.), [2., 1., 0.]);
     assert_eq!(dstep(black_box(-2.), 1., 0., 5., 2., 0., 1., -3., 2.), [0., 0.5, -1.5]);
@@ -222,6 +259,7 @@ with tempfile.TemporaryDirectory() as directory:
     exe = Path(directory) / "probe"
     for opt in ("0", "3"):
         built = subprocess.run([*cmd, enable, "-Copt-level=" + opt, "-Clinker=gcc",
+                       "-Coverflow-checks=" + ("yes" if opt == "0" else "no"),
                         "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "-o", exe, "-"],
                        cwd=directory, env=env, text=True, input=POSITIVE, capture_output=True)
         if built.returncode:
@@ -236,6 +274,13 @@ with tempfile.TemporaryDirectory() as directory:
             raise SystemExit(f"Autodiff compilation failed at level {opt}")
         if subprocess.run([exe], cwd=directory, env=env, capture_output=True).returncode:
             raise SystemExit(f"Unexpected autodiff output at level {opt}")
+        update = subprocess.run([exe, "overflow"], cwd=directory, env=env, timeout=15,
+                                capture_output=True)
+        if opt == "0":
+            if not update.returncode or b"attempt to add with overflow" not in update.stderr:
+                raise SystemExit("Missing checked counter panic")
+        elif update.returncode:
+            raise SystemExit("Unexpected wrapping counter result")
         symbols = subprocess.check_output(["readelf", "-Ws", exe], text=True).lower()
         if "enzyme" in symbols or "llvm." in symbols:
             raise SystemExit("Unexpected external autodiff implementation")

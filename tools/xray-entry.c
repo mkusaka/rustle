@@ -101,6 +101,20 @@ static int executable(const struct dl_phdr_info *image, uintptr_t pc) {
     return 0;
 }
 
+/* An optional ENDBR64 and at most 255 patch NOPs, rounded up to
+ * keep the sled aligned. Never step over arbitrary instructions. */
+static int valid_entry_gap(const struct dl_phdr_info *image, uintptr_t owner, uintptr_t pc) {
+    if (pc - owner > 260) return 0;
+    if (pc - owner >= 4 && !memcmp((const void *)owner, "\xf3\x0f\x1e\xfa", 4))
+        owner += 4;
+    if (pc - owner > 256) return 0;
+    for (; owner < pc; ++owner) {
+        if (!executable(image, owner) || *(const unsigned char *)owner != 0x90)
+            return 0;
+    }
+    return 1;
+}
+
 static int activate(struct dl_phdr_info *image, size_t size, void *arg) {
     (void)size;
     (void)arg;
@@ -128,9 +142,7 @@ static int activate(struct dl_phdr_info *image, size_t size, void *arg) {
         uintptr_t owner = pos + 8 + e.function;
         if (((pc | owner) & 1) || kind > 2 || owner > pc
             || !executable(image, owner) || memcmp(e.flags + 1, flags, sizeof(flags))
-            /* An IBT entry has exactly one ENDBR64 before its sled. */
-            || (!kind && owner != pc && (pc - owner != 4
-                || memcmp((const void *)owner, "\xf3\x0f\x1e\xfa", 4)))
+            || (!kind && !valid_entry_gap(image, owner, pc))
             || !executable(image, pc)
             || memcmp((const void *)pc, returning ? exit_sled : sled, sizeof(sled))
             || disp < INT32_MIN || disp > INT32_MAX
