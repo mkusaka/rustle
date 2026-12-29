@@ -438,6 +438,44 @@ macro_rules! packed_horizontal {
     }};
 }
 
+#[target_feature(enable = "fma")]
+fn alternating_fma() {
+    macro_rules! check {
+        ($suffix:literal, $public:ident, $ty:ty, $n:literal) => {{
+            #[repr(simd)]
+            struct V([$ty; $n]);
+            unsafe extern "llvm-intrinsic" {
+                #[link_name = concat!("llvm.x86.fma.vfmaddsub.", $suffix)]
+                fn fused(a: V, b: V, c: V) -> V;
+            }
+            let eps = <$ty>::EPSILON;
+            let max = <$ty>::MAX;
+            // Even lanes subtract, odd lanes add. Rounding the product
+            // first would lose the residual or overflow to infinity.
+            for (a, b, c, expected) in [
+                (1.0 + eps, 1.0 - eps, 1.0, -(eps * eps)),
+                (max, 2.0, max, max),
+                (-0.0, 2.0, 0.0, -0.0),
+            ] {
+                let x = black_box([a; $n]);
+                let y = black_box([b; $n]);
+                let z: [$ty; $n] = black_box(std::array::from_fn(|i| if i % 2 == 0 { c } else { -c }));
+                // SAFETY: CPUID guards this function and all vector widths match.
+                unsafe {
+                    let direct: [$ty; $n] = transmute(fused(V(x), V(y), V(z)));
+                    let public: [$ty; $n] = transmute($public(transmute(x), transmute(y), transmute(z)));
+                    assert_eq!(direct.map(<$ty>::to_bits), [expected.to_bits(); $n], $suffix);
+                    assert_eq!(public.map(<$ty>::to_bits), [expected.to_bits(); $n], stringify!($public));
+                }
+            }
+        }};
+    }
+    check!("ps", _mm_fmaddsub_ps, f32, 4);
+    check!("pd", _mm_fmaddsub_pd, f64, 2);
+    check!("ps.256", _mm256_fmaddsub_ps, f32, 8);
+    check!("pd.256", _mm256_fmaddsub_pd, f64, 4);
+}
+
 #[target_feature(enable = "sse3")]
 fn alternating() {
     packed_horizontal!("sse3.addsub.ps", _mm_addsub_ps, f32, 4, [1., 2., 3., 4.], [5.; 4], [-4., 7., -2., 9.]);
@@ -821,6 +859,9 @@ fn main() {
             integer_masked_io();
             byte_masks256();
             blend256_bytes();
+        }
+        if is_x86_feature_detected!("fma") {
+            alternating_fma();
         }
         if is_x86_feature_detected!("ssse3") {
             horizontal_ssse3();

@@ -60,6 +60,13 @@ with `#[target_feature(enable = "sse3")]` behind a runtime feature check,
 or use `-Ctarget-feature=+sse3` for a deployment that guarantees SSE3.
 Without either feature setting the compiler rejects the call.
 
+The FMA3 names `llvm.x86.fma.vfmaddsub.ps` and `llvm.x86.fma.vfmaddsub.pd`
+use 128-bit vectors. Append `.256` for 256-bit vectors. Both widths require
+the `fma` target feature. Each lane multiplies the first two inputs and
+subtracts the third on even lanes or adds it on odd lanes. A single
+rounding step preserves the residual when the product nearly cancels
+the third input.
+
 The 256-bit sign masks `llvm.x86.avx.movmsk.ps.256` and
 `llvm.x86.avx.movmsk.pd.256` require AVX. The byte mask
 `llvm.x86.avx2.pmovmskb` requires AVX2. Each returns a 32-bit integer

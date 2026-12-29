@@ -21,6 +21,15 @@ with tempfile.TemporaryDirectory() as directory:
             rustc("--edition=2024", "--crate-type=lib", "--emit=obj", f"-Cpanic={panic}",
                   f"-Copt-level={level}", tools / "test-unreachable-input.rs")
 
+    for level in (0, 3):
+        rustc("--edition=2024", "--crate-type=rlib", "-Ccodegen-units=1", f"-Copt-level={level}",
+              tools / "test-big-stack.rs", "-o", "stack.rlib")
+        for symbol in ("large_five", "large_return"):
+            code = subprocess.check_output(["objdump", "-d", "--disassemble=" + symbol, "stack.rlib"],
+                                           cwd=directory, text=True)
+            if "%rsp,%r9" not in code or "0x40000000000" not in code:
+                raise SystemExit(f"Missing large stack adapter for {symbol}")
+
     if "(rustle-thin-local-v1)" in rustc("-vV").split():
         subprocess.run([sys.executable, tools / "test-thin-local.py", compiler, backend],
                        env=env, check=True)

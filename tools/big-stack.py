@@ -20,7 +20,7 @@ replace(abi, anchor, """    if rustle_big_byval(tcx, abi) && !tcx.codegen_instan
         tcx.symbol_name(instance).name.hash(&mut hash);
         return Some(format!("__rustle_byval_{:016x}", hash.finish()));
     }
-    if abi.args.iter().all(|arg| matches!(arg.mode, PassMode::Ignore))
+    if rustle_stack_register(abi).is_some()
         && !adapted_register(&abi.ret) && abi.ret.layout.is_sized()
         && !abi.c_variadic && !instance.def.requires_caller_location(tcx)
         && matches!(abi.conv, CanonAbi::Rust | CanonAbi::C)
@@ -40,11 +40,7 @@ replace(abi, anchor, """    let frame = if body.starts_with("__rustle_byval_") {
         rustle_frame(body, 0, 16, 0, cfi)
     } else if body.starts_with("__rustle_stack_") {
         let (_, _, bytes, alignment) = *rustle_big_arrays(tcx, instance).last().unwrap();
-        setup += if matches!(abi.ret.mode, PassMode::Indirect { .. }) {
-            "movq %rsp, %rsi"
-        } else {
-            "movq %rsp, %rdi"
-        };
+        setup += &format!("movq %rsp, {}", rustle_stack_register(abi).unwrap());
         rustle_frame(body, 0, alignment.max(16), bytes, cfi)
     } else {
         rustle_frame(body, plan.stack, align.max(64), offset, cfi)
@@ -67,7 +63,7 @@ replace(base, anchor, anchor + """
     if body.as_deref().is_some_and(|name| name.starts_with("__rustle_stack_")) {
         // The entry shim locates the CGU that declares the public Rust main.
         module.declare_function(&symbol_name, Linkage::Import, &sig).unwrap();
-        assert!(sig.params.len() <= 1);
+        assert!(sig.params.len() < 6);
         sig.params.push(AbiParam::new(types::I64));
     } else if body.as_deref().is_some_and(|name| name.starts_with("__rustle_byval_")) {
         assert_eq!(sig.params.len(), 1);
@@ -76,7 +72,7 @@ replace(base, anchor, anchor + """
 anchor = "    let mut incoming = fx.bcx.func.dfg.block_params(start_block).to_vec();"
 replace(abi, anchor, anchor + """
     let mut large = None;
-    if !incoming.is_empty() && fx.fn_abi.args.iter().all(|arg| matches!(arg.mode, PassMode::Ignore))
+    if !incoming.is_empty() && rustle_stack_register(fx.fn_abi).is_some()
         && wide_body(fx.tcx, fx.instance).is_some_and(|name| name.starts_with("__rustle_stack_"))
     {
         large = Some((incoming.pop().unwrap(), rustle_big_arrays(fx.tcx, fx.instance)));
@@ -95,6 +91,23 @@ replace(abi, anchor, anchor + """
         }""")
 with abi.open("a") as stream:
     stream.write("""
+// The page probe only uses rax and r10. Preserve the incoming SysV
+// arguments and append a private frame pointer in the first free GPR.
+fn rustle_stack_register<'tcx>(abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<&'static str> {
+    let mut count = usize::from(matches!(abi.ret.mode, PassMode::Indirect { .. }));
+    for arg in abi.args.iter() {
+        match arg.mode {
+            PassMode::Ignore => continue,
+            PassMode::Direct(_) if arg.layout.size.bytes() <= 8 && matches!(
+                arg.layout.ty.kind(), ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_)
+                    | ty::Ref(..) | ty::RawPtr(..) | ty::FnPtr(..)
+            ) => count += 1,
+            _ => return None,
+        }
+    }
+    ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"].get(count).copied()
+}
+
 fn rustle_big_byval<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> bool {
     abi.args.len() == 1 && !abi.c_variadic && matches!(abi.ret.mode, PassMode::Ignore)
         && matches!(abi.conv, CanonAbi::C | CanonAbi::X86(X86Call::SysV64))

@@ -464,12 +464,20 @@ def simd(root):
                 operations[name] = f"{mnemonic} xmm0, xmm1"
             else:
                 operations[name] = f"v{mnemonic} ymm0, ymm0, ymm1"
-            controls[name] = f'Pairs("{feature}", {width // bits}, {bits}, {floating})'
+            controls[name] = f'Packed("{feature}", 2, {width // bits}, {bits}, {floating})'
 
         for op in ("hadd", "hsub", "addsub"):
             for suffix, bits in (("ps", 32), ("pd", 64)):
                 name = f"{op}.{suffix}" + (".256" if width == 256 else "")
                 horizontal(fp, name, op + suffix, bits, "true")
+        # VFMADDSUB213 computes (a * b) - c on even lanes and
+        # (a * b) + c on odd lanes, rounding once for either result.
+        reg = "xmm" if width == 128 else "ymm"
+        for suffix, bits in (("ps", 32), ("pd", 64)):
+            name = f"fma.vfmaddsub.{suffix}" + (".256" if width == 256 else "")
+            operations[name] = f"vfmaddsub213{suffix} {reg}0, {reg}1, {reg}2"
+            controls[name] = f'Packed("fma", 3, {width // bits}, {bits}, true)'
+
         for op in ("phadd", "phsub"):
             for suffix, bits in (("w", 16), ("sw", 16), ("d", 32)):
                 name = f"{op}.{suffix}" + (".128" if width == 128 else "")
@@ -486,7 +494,8 @@ def simd(root):
     #[derive(Clone, Copy)]
     enum Mode {
         Plain, Mask, MaskRound, MaskSae, Load, Store, Byte, Compare, Current, Sae, Round,
-        Pairs(&'static str, u64, u64, bool),
+        // Feature, argument count, lanes, lane bits, floating point.
+        Packed(&'static str, usize, u64, u64, bool),
     }
     let (op, mode) = match intrinsic {
 """ + "\n".join(arms) + r"""
@@ -540,13 +549,13 @@ def simd(root):
             _ if shift_width != 0 =>
                 args.len() == 2 && ints(arg(0)) && int32(arg(1)) && ints(result),
             _ => match mode {
-                Mode::Pairs(_, lanes, bits, floating) => {
+                Mode::Packed(_, arity, lanes, bits, floating) => {
                     let fits = |ty: Ty<'tcx>| ty.is_simd() && {
                         let (n, elem) = ty.simd_size_and_type(fx.tcx);
                         n == lanes && fx.layout_of(elem).size.bits() == bits
                             && if floating { elem.is_floating_point() } else { elem.is_integral() }
                     };
-                    args.len() == 2 && fits(arg(0)) && fits(arg(1)) && fits(result)
+                    args.len() == arity && (0..arity).all(|i| fits(arg(i))) && fits(result)
                 }
                 _ => true,
             },
@@ -559,7 +568,7 @@ def simd(root):
             "llvm.x86.avx.movmsk.ps.256" | "llvm.x86.avx.movmsk.pd.256" => Some("avx"),
             "llvm.x86.avx2.pmovmskb" => Some("avx2"),
             _ => match mode {
-                Mode::Pairs(feature, ..) => Some(feature),
+                Mode::Packed(feature, ..) => Some(feature),
                 _ => None,
             },
         };
@@ -571,7 +580,7 @@ def simd(root):
         let memory = matches!(mode, Mode::Store | Mode::Load);
         let masked = memory || matches!(mode, Mode::Mask | Mode::MaskSae | Mode::MaskRound);
         let mut prefix = "";
-        let (args, suffix) = if memory || matches!(mode, Mode::Plain | Mode::Mask | Mode::Pairs(..)) {
+        let (args, suffix) = if memory || matches!(mode, Mode::Plain | Mode::Mask | Mode::Packed(..)) {
             (args, String::new())
         } else {
             let (imm, args) = args.split_last().unwrap();
@@ -1729,6 +1738,9 @@ fn main() {{ unsafe {{ std::hint::black_box(classify(1., {mask})); }} }}
             ("avx.movmsk.ps.256", "(x: F) -> i32", "f"),
             ("avx.movmsk.pd.256", "(x: F) -> i32", "f"),
             ("avx2.pmovmskb", "(x: W) -> i32", "w"),
+            ("fma.vfmaddsub.ps", "(x: F, y: F) -> F", "f, F([0.; 4])"),
+            ("fma.vfmaddsub.ps", "(x: F, y: F, z: W) -> F", "f, F([0.; 4]), w"),
+            ("fma.vfmaddsub.ps.256", "(x: F, y: F, z: F) -> F", "f, F([0.; 4]), F([0.; 4])"),
             ("sse3.addsub.ps", "(x: F, y: W) -> F", "f, w"),
             ("avx.hadd.ps.256", "(x: F, y: F) -> F", "f, F([0.; 4])"),
             ("ssse3.phsub.sw.128", "(x: W, y: W) -> W", "w, W([0; 4])"),
@@ -1798,17 +1810,20 @@ pub fn probe(a: V) -> i32 {{ unsafe {{ mask(a) }} }}
             ("sse3", "hsub.ps", "f32; 4"), ("sse3", "hsub.pd", "f64; 2"),
             ("sse3", "addsub.ps", "f32; 4"), ("avx", "hadd.ps.256", "f32; 8"),
             ("ssse3", "phsub.sw.128", "i16; 8"), ("avx2", "phadd.d", "i32; 8"),
+            ("fma", "vfmaddsub.ps", "f32; 4"), ("fma", "vfmaddsub.pd", "f64; 2"),
+            ("fma", "vfmaddsub.ps.256", "f32; 8"), ("fma", "vfmaddsub.pd.256", "f64; 4"),
         ):
             name = f"llvm.x86.{feature}.{suffix}"
+            params, values = ("a: F, b: F, c: F", "a, b, c") if feature == "fma" else ("a: F, b: F", "a, b")
             source = f'''
 #![feature(link_llvm_intrinsics, simd_ffi, repr_simd)]
 #![allow(internal_features, improper_ctypes)]
 #[repr(simd)] pub struct F([{lanes}]);
 unsafe extern "llvm-intrinsic" {{
-    #[link_name = "{name}"] fn add(a: F, b: F) -> F;
+    #[link_name = "{name}"] fn operation({params}) -> F;
 }}
 #[unsafe(no_mangle)]
-pub fn probe(a: F, b: F) -> F {{ unsafe {{ add(a, b) }} }}
+pub fn probe({params}) -> F {{ unsafe {{ operation({values}) }} }}
 '''
             release = ("--crate-type=lib", "-Copt-level=3", "-Ctarget-cpu=x86-64")
             reject(name, source, f"error: {name} requires target feature {feature}",
@@ -1820,6 +1835,12 @@ pub fn probe(a: F, b: F) -> F {{ unsafe {{ add(a, b) }} }}
                 subprocess.run([*cmd, "--edition=2024", *release, f"-Ctarget-feature={flags}",
                                 "--emit=obj", "-o", "horizontal.o", "-"],
                                env=env, cwd=folder, input=code, text=True, check=True)
+                if feature == "fma":
+                    asm = subprocess.check_output(["objdump", "-d", "horizontal.o"], cwd=folder, text=True)
+                    mnemonic = "vfmaddsub213" + suffix.split(".")[1]
+                    reg = "%ymm" if suffix.endswith(".256") else "%xmm"
+                    if not any(mnemonic in line and reg in line for line in asm.splitlines()):
+                        raise SystemExit(f"Missing {mnemonic} {reg} for {name}")
 
         # Both assignments must reach the intrinsic. Choosing the last
         # constant in MIR would silently change the other branch's result.
