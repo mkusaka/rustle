@@ -258,6 +258,13 @@ PY
     fi
     python3 "$tools/bench-ohm-host.py" "$root" "$rustle" "$sysroot" "${perf_args[@]}" || probe_failure benchmark
     python3 "$tools/test-ohm-shlex.py" "$root" "$sysroot" || probe_failure shlex
+    if [[ ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-crates-* ]]; then
+        # The comparison compiler must stay outside isolated seed builds.
+        for package in shlex cfg-if autocfg rustc-demangle rustfilt clru aho-corasick memchr; do
+            python3 "$tools/verify-cranelift.py" --ohm "$root" --control-host "$sysroot" \
+                --compare --fetch --package "$package" || probe_failure "$package"
+        done
+    fi
 else
     python3 "$tools/test-ohm-shlex.py" "$root" || probe_failure shlex
 fi

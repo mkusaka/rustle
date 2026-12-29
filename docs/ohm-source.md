@@ -219,3 +219,25 @@ standalone lock against both upstream graphs before fetching and
 retries metadata offline. `--vendor` uses an
 existing standard Cargo vendor directory with a temporary source
 replacement. It never requests a network fetch.
+
+## Compare installed Ohm with nightly on registry crates
+
+Set `OHM_DRIVER` to the full driver directory and run
+
+```sh
+python3 tools/verify-cranelift.py --ohm "$OHM_DRIVER" --fetch --compare \
+  --control-host "$(rustc +nightly-2026-11-13 --print sysroot)" \
+  --package shlex --package cfg-if --package autocfg --package rustc-demangle \
+  --package rustfilt --package clru --package aho-corasick --package memchr
+```
+
+The check verifies archive checksums and compares test names and outcomes
+across separate build directories. The installed driver must report
+Cranelift code generation with zero Quick or LLVM items and pass the
+dynamic loader audit. The control intentionally uses LLVM. Keep it outside
+the isolated compiler rebuild.
+
+Branches starting with `ci/ohm-host-full-crates-` run the comparison after
+the full driver probes. The autocfg selection excludes the upstream test
+that assumes a pre-1.100 Cargo layout. The aho-corasick and memchr runs
+select library tests only.

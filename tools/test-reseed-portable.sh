@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Exercise the dispatcher and publication rules without fetching Rust sources.
 set -euo pipefail
+trap 'echo "Portable reseed regression failed at line $LINENO" >&2' ERR
 tools=$(realpath -e "$(dirname "$0")")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-cp "$tools"/{reseed-portable,host-seed,test-ohm-seed}.sh "$work/"
+cp "$tools"/{reseed-portable,host-seed,test-ohm-seed}.sh "$tools/ohm-diagnostics.py" "$work/"
 mkdir "$work/tools"
 cp "$tools"/{verify-cranelift,bench-crate,audit-native,bootstrap-rattle}.py "$work/tools/"
 ln -s tools/verify-cranelift.py "$work/verify-cranelift.py"

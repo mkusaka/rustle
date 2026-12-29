@@ -179,7 +179,7 @@ def fingerprint(root):
             for p in root.rglob("*") if p.is_file() and "target" not in p.relative_to(root).parts}
 
 
-def compare_tests(src, stdout, skip_unwind, args, *, rustflags=None):
+def compare_tests(src, stdout, skip_unwind, args, *, rustflags=None, stock=None):
     # The LLVM control must never share Cargo artifacts with the audited run.
     with tempfile.TemporaryDirectory() as target:
         env = {k: v for k, v in os.environ.items()
@@ -187,7 +187,14 @@ def compare_tests(src, stdout, skip_unwind, args, *, rustflags=None):
                and k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")}
         if rustflags:
             env["RUSTFLAGS"] = rustflags
-        control = subprocess.run(["cargo", NIGHTLY, *args, "--offline", "--locked"],
+        command = ["cargo", NIGHTLY]
+        if stock:
+            command = [stock / "bin/cargo"]
+            env.update(PATH=f"{stock}/bin:/usr/bin:/bin", RUSTC=str(stock / "bin/rustc"),
+                       RUSTDOC=str(stock / "bin/rustdoc"), CARGO_INCREMENTAL="0",
+                       CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0",
+                       LD_LIBRARY_PATH=f"{stock}/lib:{stock}/lib/rustlib/{BENCH['TARGET']}/lib")
+        control = subprocess.run([*command, *args, "--offline", "--locked"],
                                  cwd=src, text=True, capture_output=True, timeout=400,
                                  env=dict(env, CARGO_TARGET_DIR=target))
         require(control.returncode == 0, "LLVM control failed")
@@ -201,6 +208,8 @@ def compare_tests(src, stdout, skip_unwind, args, *, rustflags=None):
 
 
 def validate(opts):
+    ohm = getattr(opts, "ohm", None)
+    stock = getattr(opts, "control_host", None)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("RUSTC", "CARGO_BUILD_", "RUSTLE_"))
            and k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "RUSTDOCFLAGS")}
     env["PATH"] = os.pathsep.join([str(ROOT / "bin"), str(ROOT / "target/tools"), env["PATH"]])
@@ -209,7 +218,27 @@ def validate(opts):
         if key in os.environ:
             env[key] = os.environ[key] if name == "TOOLCHAIN" else str(Path(os.environ[key]).resolve())
     env.update(RUSTLE_ENGINE="cranelift", RUSTLE_TRACE="1")
-    if opts.portable:
+    if ohm:
+        host = ohm.resolve(strict=True)
+        target = BENCH["TARGET"]
+        tools = runpy.run_path(str(ROOT / "tools/bench-ohm-host.py"))
+        with tempfile.TemporaryDirectory() as probe:
+            tools["host"](host, host / "lib/rustle/librustc_codegen_rustle.so", Path(probe))
+            if stock:
+                stock = stock.resolve(strict=True)
+                tools["host"](stock, None, Path(probe))
+        # Only the installed CLI may select the plugin and driver. Use the
+        # existing registry cache, with no inherited compiler or wrapper.
+        env = dict(HOME=os.environ["HOME"], PATH=f"{host}/bin:/usr/bin:/bin",
+                   RUSTC_BOOTSTRAP="1", LC_ALL="C", RUSTLE_TRACE="1", CI="1",
+                   CARGO_HOME=str(Path(os.getenv("CARGO_HOME", Path.home() / ".cargo")).absolute()),
+                   CARGO_INCREMENTAL="0", CARGO_PROFILE_TEST_DEBUG="0", CARGO_PROFILE_DEV_DEBUG="0",
+                   AUDIT_CARGO=str(host / "bin/cargo"),
+                   LD_LIBRARY_PATH=f"{host}/lib:{host}/lib/rustlib/{target}/lib")
+        require(shutil.which("cargo-rustle", path=env["PATH"]) == str(host / "bin/cargo-rustle"),
+                "missing installed Ohm CLI")
+        opts.strict_host = True
+    elif opts.portable:
         host = opts.host.resolve(strict=True)
         product = opts.portable.resolve(strict=True)
         # Invoke the staged Cargo directly. No rustup override, global defaults
@@ -235,7 +264,7 @@ def validate(opts):
         producer = json.loads(source.read_bytes())
         require(producer["backend"] == "cranelift" and producer["panic"] == "unwind",
                 "expected a Cranelift sysroot with panic unwinding")
-    if opts.strict_host:
+    if opts.strict_host and not ohm:
         require(env.get("RUSTLE_SYSROOT"), "strict audit requires a rebuilt sysroot")
     if opts.portable and opts.compare and not opts.package:
         # The control object is built outside the audited Cargo invocation.
@@ -256,7 +285,7 @@ def validate(opts):
                 src = root / name
                 shutil.copytree(ROOT / "examples" / name, src, ignore=shutil.ignore_patterns("target"))
             else:
-                if opts.portable and opts.fetch:
+                if (opts.portable or ohm) and opts.fetch:
                     # Cargo may query rustc while resolving dependencies. Pin
                     # both commands here without overriding the Rustle CLI's
                     # own compiler selection during the measured build.
@@ -266,7 +295,7 @@ def validate(opts):
                                      RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="")
                     archive = BENCH["package"](name, root, fetch_env, True, cargo=(str(cargo),))
                 else:
-                    archive = BENCH["package"](name, root, env if opts.portable else dict(os.environ), opts.fetch)
+                    archive = BENCH["package"](name, root, env if opts.portable or ohm else dict(os.environ), opts.fetch)
                 with tarfile.open(archive) as tar:
                     tar.extractall(root, filter="data")
                 src = root / archive.stem
@@ -291,12 +320,15 @@ def validate(opts):
             row.update(package=src.name, passed=sum(int(n) for n, _ in summary))
             unwind = "tests::destructor_on_unwind ... ok" in stdout
             if name == "features":
-                if opts.portable:
+                if opts.portable or ohm:
                     require(unwind, "missing catch_unwind and Drop test")
                 row.update(unwind=unwind)
             require(row["passed"] == EXPECTED[name] + int(name == "features" and unwind),
                     "unexpected libtest results")
-            if name in ("simdutf8", "memchr"):
+            if ohm:
+                row["compiler"] = "ohm"
+                require(not row["quick"] and row["cranelift_items"], "expected only Cranelift code")
+            elif name in ("simdutf8", "memchr"):
                 # These SIMD builds can have no functions eligible for Rattle.
                 require(row["cranelift_items"], "expected Cranelift SIMD code")
             else:
@@ -308,9 +340,11 @@ def validate(opts):
                 row.update(features=["public_imp"], target_features=["avx2", "sse4.2"])
             if opts.compare:
                 row["matched_llvm"] = compare_tests(src, stdout, name == "features" and not unwind, args,
-                                                    rustflags=package_env.get("RUSTFLAGS"))
+                                                    rustflags=package_env.get("RUSTFLAGS"), stock=stock)
             if name == "rustfilt":
-                stdout, _ = run(src, env, ["run", "--release"], "_ZN3foo3barE\n", strict=opts.strict_host)
+                stdout, release = run(src, env, ["run", "--release"], "_ZN3foo3barE\n", strict=opts.strict_host)
+                if ohm:
+                    require(not release["quick"] and release["cranelift_items"], "expected Cranelift release code")
                 require(stdout == "foo::bar\n", "incorrect demangling")
                 row["release_run"] = True
             require(fingerprint(src) == before, "package changed")
@@ -321,11 +355,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compare", action="store_true", help="check test names and outcomes against a separate LLVM build")
     parser.add_argument("--fetch", action="store_true")
-    parser.add_argument("--portable", type=Path, help="use a Rustle product from build-portable.sh and require a clean host")
+    staged = parser.add_mutually_exclusive_group()
+    staged.add_argument("--ohm", type=Path, help="audit the installed Ohm driver and cargo rustle CLI")
+    staged.add_argument("--portable", type=Path, help="use a Rustle product from build-portable.sh and require a clean host")
     parser.add_argument("--host", type=Path, default=ROOT / "target/host", help="compiler directory for --portable")
     parser.add_argument("--strict-host", action="store_true", help="fail if the dynamic loader observes libLLVM")
     parser.add_argument("--package", choices=tuple(EXPECTED), action="append")
+    parser.add_argument("--control-host", type=Path, help="explicit pinned nightly for --ohm --compare")
     opts = parser.parse_args()
+    if opts.control_host and not (opts.ohm and opts.compare):
+        parser.error("--control-host requires --ohm --compare")
     for package in opts.package or ():
         if package in OPTIONAL and not opts.compare:
             parser.error(f"--package {package} requires --compare for test parity")
