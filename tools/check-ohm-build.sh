@@ -136,6 +136,8 @@ python3 "$tools/ohm-relink.py" compiler-src/compiler
 python3 "$tools/ohm-drop.py" compiler-src/compiler
 python3 "$tools/ohm-async.py" compiler-src/compiler
 python3 "$tools/ohm-math.py" compiler-src/compiler "$library"
+python3 "$tools/ohm-core.py" "$library"
+python3 "$tools/ohm-collections.py" "$library"
 python3 "$tools/host-asm.py" compiler-src/compiler --ohm-1.100.0-18
 python3 "$tools/host-bitcode.py" compiler-src/compiler
 python3 "$tools/stage-clif.py" --ohm-1.100.0-18 compiler-src/compiler/rustc_codegen_cranelift
@@ -271,6 +273,8 @@ for level in 0 3; do
     ohm_probe "direct-fixed-$level" ohm_direct direct-fixed "$level" --cfg rustle_wide
     ohm_probe "generic-floats-$level" ohm_direct generic-floats "$level"
     ohm_probe "funnel-shifts-$level" ohm_direct funnel-shifts "$level"
+    ohm_probe "core-apis-$level" ohm_direct core-apis "$level"
+    ohm_probe "collections-apis-$level" ohm_direct collections-apis "$level"
     ohm_probe "direct-cmp-$level" ohm_direct direct-cmp "$level"
 done
 ohm_probe autodiff python3 "$tools/test-autodiff.py" "$root/bin/rustc" "$plugin"
