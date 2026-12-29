@@ -41,6 +41,9 @@ python3 "$repo/tools/test-stage0-driver.py" "$root" "$tmp"
 # lib directory is present even without the separate llvm-tools component.
 mkdir "$tmp/bin"
 ln -s ../stage0-driver "$tmp/bin/rustc"
+PATH="$tmp/bin:$PATH" RUSTC="$tmp/stage0-driver" rustle_with_gnu_tools "$target" "$root/bin/cargo" \
+    metadata --locked --format-version 1 --filter-platform "$target" --features unwinding,inline_asm_sym \
+    | python3 "$repo/tools/stage-codegen.py"
 PATH="$tmp/bin:$PATH" CARGO_ENCODED_RUSTFLAGS="-Lnative=$root/lib" \
     RUSTC="$tmp/stage0-driver" rustle_with_gnu_tools "$target" "$root/bin/cargo" \
     build --locked --quiet --features unwinding,inline_asm_sym --target "$target" \

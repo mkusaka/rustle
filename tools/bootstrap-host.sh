@@ -162,6 +162,9 @@ fi
 exec "$@"
 SH
 chmod +x link-driver
+"${cargo[@]}" metadata --manifest-path compiler-src/Cargo.toml --locked --format-version 1 \
+    --filter-platform "$host" --features rustc_codegen_cranelift/unwinding,rustc_codegen_cranelift/inline_asm_sym \
+    | python3 "$tools/stage-codegen.py"
 host_std="$sysroot/lib/rustlib/$host/lib"
 compiler_flags=(-Awarnings -Zunstable-options)
 if [[ ${RUSTLE_REBUILD_HOST_STD:-0} == 1 ]]; then

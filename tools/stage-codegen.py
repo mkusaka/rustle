@@ -1,0 +1,75 @@
+"""Patch the exact Cranelift emitter selected by the locked Cargo graph."""
+import json
+from pathlib import Path
+import re
+import shutil
+import sys
+
+metadata = json.load(sys.stdin)
+workspace = Path(metadata["workspace_root"])
+package, = (p for p in metadata["packages"] if p["name"] == "cranelift-codegen")
+if package["version"] not in ("0.137.0", "0.137.5") or package["source"] != "registry+https://github.com/rust-lang/crates.io-index":
+    raise SystemExit("Unrecognized Cranelift source")
+# Keep the registry cache immutable. A sibling avoids adding a workspace member.
+root = workspace.parent / "rustle-codegen-emitter"
+shutil.copytree(Path(package["manifest_path"]).parent, root)
+lock = workspace / "Cargo.lock"
+text, n = re.subn(
+    r'(\[\[package\]\]\nname = "cranelift-codegen"\nversion = "[^"]+"\n)'
+    r'source = "[^"]+"\nchecksum = "[0-9a-f]{64}"\n', r'\1', lock.read_text())
+if n != 1:
+    raise SystemExit("Unexpected Cranelift lock entry")
+lock.write_text(text)
+with (workspace / "Cargo.toml").open("a") as manifest:
+    manifest.write('\n[patch.crates-io.cranelift-codegen]\npath = "../rustle-codegen-emitter"\n')
+
+
+def replace(path, anchor, new):
+    p = root / "src" / path
+    text = p.read_text()
+    if text.count(anchor) != 1:
+        raise SystemExit(f"Unexpected {path} anchor {anchor!r}")
+    p.write_text(text.replace(anchor, new))
+
+
+# Part of the stencil so reusing a compiler context cannot leak the previous
+# function's choice. Preserve the VersionMarker as the first field.
+f = "ir/function.rs"
+replace(f, "    pub version_marker: VersionMarker,", """    pub version_marker: VersionMarker,
+    /// Optional x86-64 external return thunk.
+    pub rustle_return: Option<UserExternalNameRef>,""")
+replace(f, "                signature: sig,", "                rustle_return: None,\n                signature: sig,")
+replace(f, "        self.signature.clear(CallConv::Fast);", """        self.rustle_return = None;
+        self.signature.clear(CallConv::Fast);""")
+f = "isa/x64/inst/mod.rs"
+replace(f, "pub struct EmitInfo {", """pub struct EmitInfo {
+    pub(super) rustle_return: Option<crate::ir::UserExternalNameRef>,""")
+replace(f, "Self { flags, isa_flags }", "Self { flags, isa_flags, rustle_return: None }")
+# A callee-pop return may expand into two moves, stack adjustment and JMP.
+replace(f, "fn worst_case_size() -> CodeOffset {\n        15", "fn worst_case_size() -> CodeOffset {\n        24")
+f = "isa/x64/mod.rs"
+anchor = "        let emit_info = EmitInfo::new(self.flags.clone(), self.x64_flags.clone());"
+replace(f, anchor, anchor.replace("let emit_info", "let mut emit_info") + """
+        emit_info.rustle_return = func.rustle_return;""")
+# Use an actual direct jump with a relocation while the machine-code buffer
+# is open. Branch layout, unwind records and debug offsets see its real size.
+f = "isa/x64/inst/emit.rs"
+anchor = "        Inst::External { inst } => {\n            let frame = state.frame_layout();"
+replace(f, anchor, """        Inst::External { inst: inst @ (AsmInst::retq_zo(_) | AsmInst::retq_i(_)) }
+            if info.rustle_return.is_some() => {
+            if let AsmInst::retq_i(ret) = inst {
+                // The Tail ABI reserves R11 as scratch. Relocate the saved
+                // return address over the outgoing stack arguments, just as
+                // emit_return_call_common_sequence does for a smaller callee.
+                let bytes = i32::from(ret.imm16.value());
+                let tmp = Writable::from_reg(regs::r11());
+                asm::inst::movq_rm::new(tmp, Amode::imm_reg(0, regs::rsp())).emit(sink, info, state);
+                asm::inst::movq_mr::new(Amode::imm_reg(bytes, regs::rsp()), Gpr::unwrap_new(regs::r11()))
+                    .emit(sink, info, state);
+                Inst::addq_mi(Writable::from_reg(regs::rsp()), bytes).emit(sink, info, state);
+            }
+            let name = crate::ir::ExternalName::user(info.rustle_return.unwrap());
+            asm::inst::jmp_d32::new(0).emit(sink, info, state);
+            sink.add_reloc_at_offset(sink.cur_offset() - 4, Reloc::X86CallPLTRel4, &name, -4);
+        }
+""" + anchor)

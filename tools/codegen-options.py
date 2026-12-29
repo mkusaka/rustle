@@ -33,7 +33,6 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
             (sess.opts.output_types.contains_key(&OutputType::ThinLinkBitcode), "--emit=thin-link-bitcode"),
             (!matches!(&cg.remark, Passes::Some(list) if list.is_empty()), "-Cremark"),
             (z.lint_llvm_ir, "-Zlint-llvm-ir"),
-            (z.function_return != rustc_session::config::FunctionReturn::Keep, "-Zfunction-return"),
             (z.indirect_branch_cs_prefix, "-Zindirect-branch-cs-prefix"),
             (z.retpoline_external_thunk, "-Zretpoline-external-thunk"),
             (z.retpoline, "-Zretpoline"),

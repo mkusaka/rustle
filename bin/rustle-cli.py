@@ -143,7 +143,8 @@ def check_clif_flags(flags, env):
                      "llvm-time-trace", "print-llvm-passes", "time-llvm-passes", "lint-llvm-ir",
                      "verify-llvm-ir", "indirect-branch-cs-prefix", "retpoline",
                      "retpoline-external-thunk") and not disabled)
-                or (key == "function-return" and setting != "keep")
+                or (key == "function-return" and setting != "keep"
+                    and (setting != "thunk-extern" or "(rustle-return-thunk-v1)" not in markers))
                 or key in ("profile-use", "profile-sample-use", "profile-generate", "sanitizer")
                 or (key in ("llvm-plugins", "llvm-module-flag", "llvm-target-feature", "passes",
                             "remark", "autodiff", "offload") and setting.strip())

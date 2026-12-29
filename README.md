@@ -251,6 +251,13 @@ On x86-64 GNU/Linux, the patched AOT backend supports
 on whether the backend keeps the pointer in a register or in memory.
 Unsized places and raw LLVM intrinsic results requiring retags are rejected.
 
+On x86-64 GNU/Linux, `-Zfunction-return=thunk-extern` redirects compiler
+returns and generated assembly helper epilogues to `__x86_return_thunk`.
+Supply this symbol at link time. Returns inside user-written assembly and
+prebuilt dependencies are unchanged. The build stages a private copy of
+the locked Cranelift emitter resolved by Cargo and leaves its registry
+cache untouched.
+
 The backend checks unsupported instrumentation even for direct compiler
 invocations. Cargo and freshly bootstrapped Rustle hosts also reject an explicit
 request for embedded LLVM bitcode. With a stock rustc and a standalone

@@ -326,7 +326,9 @@ pub fn check_flags<'a>(flags: &'a [String], abort: bool, version: &str) -> Resul
             | "indirect-branch-cs-prefix"
             | "retpoline"
             | "retpoline-external-thunk" => !disabled,
-            "function-return" => setting != "keep",
+            "function-return" => {
+                setting != "keep" && (setting != "thunk-extern" || !has("(rustle-return-thunk-v1)"))
+            }
             "profile-use" | "profile-sample-use" | "profile-generate" | "sanitizer" => true,
             "llvm-plugins"
             | "llvm-module-flag"
