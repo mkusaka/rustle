@@ -42,6 +42,11 @@ impl NativeProfile {
                 .unwrap_or_else(|e| tcx.dcx().fatal(format!("Cannot read sample text profile: {e}")));
             let samples = read_samples(&data)
                 .unwrap_or_else(|e| tcx.dcx().fatal(format!("Invalid sample text profile: {e}")));
+            // Header counts alone cannot guide block placement. A profile
+            // from a valid empty run can still contain function headers.
+            if samples.values().all(|rows| rows.is_empty()) {
+                tcx.dcx().warn("Sample profile contains no line records. Function totals alone cannot guide block layout.");
+            }
             let report = (std::env::var("RUSTLE_PGO_REPORT").as_deref() == Ok("1"))
                 .then(ProfileReport::default);
             return Self { samples, report, ..Default::default() };
@@ -178,6 +183,12 @@ impl SampleLines<'_> {
         data.statements.iter().map(|s| s.source_info)
             .chain(std::iter::once(data.terminator().source_info))
             .filter_map(|info| {
+                // source_callsite resolves macro expansions, not MIR inlining.
+                // A callee in this same file can share a caller-relative offset.
+                let scope = &fx.mir.source_scopes[info.scope];
+                if scope.inlined.is_some() || scope.inlined_parent_scope.is_some() {
+                    return None;
+                }
                 let line = map.lookup_line(info.span.source_callsite().lo()).ok()?;
                 if line.sf.start_pos != self.file {
                     return None;

@@ -274,7 +274,118 @@ macro_rules! check_width {
     }};
 }
 
+macro_rules! check_math {
+    ($ty:ty, $scalar:literal, $n:literal, $vector:literal, $op:literal, $method:ident) => {{
+        type F = $ty;
+        #[repr(simd)]
+        #[derive(Clone, Copy)]
+        struct V([F; $n]);
+
+        unsafe extern "llvm-intrinsic" {
+            #[link_name = concat!("llvm.", $op, ".", $scalar)]
+            fn scalar(x: F) -> F;
+            #[link_name = concat!("llvm.", $op, ".", $vector)]
+            fn vector(x: V) -> V;
+        }
+
+        let cases: [F; 16] = black_box([
+            -0.0, 0.0, -1.0, 1.0, 0.25, -0.75, 2.0, 10.0,
+            F::from_bits(1), F::MIN_POSITIVE, F::MAX, F::MIN,
+            F::INFINITY, F::NEG_INFINITY, F::NAN, 3.125,
+        ]);
+        for batch in cases.chunks_exact($n) {
+            let lanes: [F; $n] = batch.try_into().unwrap();
+            let results = unsafe { transmute::<V, [F; $n]>(vector(V(lanes))) };
+            for (x, lane) in lanes.into_iter().zip(results) {
+                let expected = x.$method();
+                for got in [unsafe { scalar(x) }, lane] {
+                    if expected.is_nan() {
+                        assert!(got.is_nan(), "{}({x})", $op);
+                    } else {
+                        assert_eq!(got.to_bits(), expected.to_bits(), "{}({x})", $op);
+                    }
+                }
+            }
+        }
+    }};
+}
+
+macro_rules! check_math_widths {
+    ($op:literal, $method:ident) => {{
+        check_math!(f32, "f32", 4, "v4f32", $op, $method);
+        check_math!(f64, "f64", 2, "v2f64", $op, $method);
+    }};
+}
+
+macro_rules! check_exponents {
+    ($ty:ty, $scalar:literal, $vector:literal, $min_exp:literal) => {{
+        type F = $ty;
+        #[repr(simd)]
+        #[derive(Clone, Copy)]
+        struct V([F; 2]);
+        #[repr(simd)]
+        #[derive(Clone, Copy)]
+        struct I([i32; 2]);
+
+        unsafe extern "llvm-intrinsic" {
+            #[link_name = concat!("llvm.pow.", $scalar)]
+            fn pow(x: F, y: F) -> F;
+            #[link_name = concat!("llvm.pow.", $vector)]
+            fn powers(x: V, y: V) -> V;
+            #[link_name = concat!("llvm.powi.", $scalar, ".i32")]
+            fn powi(x: F, n: i32) -> F;
+            #[link_name = concat!("llvm.powi.", $vector, ".i32")]
+            fn powis(x: V, n: i32) -> V;
+            #[link_name = concat!("llvm.ldexp.", $scalar, ".i32")]
+            fn ldexp(x: F, n: i32) -> F;
+            #[link_name = concat!("llvm.ldexp.", $vector, ".v2i32")]
+            fn scale(x: V, n: I) -> V;
+        }
+
+        let lanes = |v| unsafe { transmute::<V, [F; 2]>(v) };
+        unsafe {
+            let x: [F; 2] = black_box([9.0, -2.0]);
+            let y: [F; 2] = black_box([0.5, -3.0]);
+            let expected = [x[0].powf(y[0]), x[1].powf(y[1])];
+            assert_eq!(lanes(powers(V(x), V(y))), expected);
+            assert_eq!(pow(x[0], y[0]), expected[0]);
+            assert!(pow(x[1], y[0]).is_nan());
+
+            for n in black_box([16_777_217, -16_777_217, i32::MAX, i32::MIN, 0]) {
+                let sign: F = if n & 1 == 0 { 1.0 } else { -1.0 };
+                assert_eq!(powi(black_box(-1.0), n), sign);
+                assert_eq!(lanes(powis(black_box(V([-1.0, 1.0])), n)), [sign, 1.0]);
+            }
+            assert_eq!(powi(black_box(-2.0), -3), -0.125);
+            assert_eq!(powi(black_box(-0.0), 3).to_bits(), (-0.0 as F).to_bits());
+
+            let tiny = F::from_bits(1);
+            for (x, n, expected) in black_box([
+                ([1.5, -2.0], [2, -3], [6.0, -0.25]),
+                ([1.0, -1.0], [$min_exp, $min_exp - 1], [tiny, -0.0]),
+                ([F::MAX, -0.0], [i32::MAX, i32::MIN], [F::INFINITY, -0.0]),
+            ]) {
+                let result = lanes(scale(V(x), I(n)));
+                for i in 0..2 {
+                    assert_eq!(result[i].to_bits(), expected[i].to_bits());
+                    assert_eq!(ldexp(x[i], n[i]).to_bits(), expected[i].to_bits());
+                }
+            }
+        }
+    }};
+}
+
 fn main() {
+    check_exponents!(f32, "f32", "v2f32", -149);
+    check_exponents!(f64, "f64", "v2f64", -1074);
+    check_math_widths!("sin", sin);
+    check_math_widths!("cos", cos);
+    check_math_widths!("exp", exp);
+    check_math_widths!("exp2", exp2);
+    check_math_widths!("log", ln);
+    check_math_widths!("log2", log2);
+    check_math_widths!("log10", log10);
+
     // Last argument is the nearest square root of the least positive
     // subnormal. Its exponent is even except for binary32 (-149).
     check_width!(f16, "f16", 8, "v8f16", 0x0c00);

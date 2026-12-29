@@ -234,7 +234,9 @@ fn win64_mirrors(
     let mut mirrors = String::new();
     for (index, param) in params.iter().enumerate() {
         let ty = param.value_type;
-        if ty.bytes() > 8 || !(ty.is_int() || ty == types::F32 || ty == types::F64) {
+        // Fixed half arguments occupy the low 16 bits of the positional
+        // XMM register. Mirror their bits without widening or rounding.
+        if ty.bytes() > 8 || !(ty.is_int() || ty.is_float()) {
             fx.tcx
                 .dcx()
                 .fatal(format!("unsupported Win64 variadic argument {ty:?}"));

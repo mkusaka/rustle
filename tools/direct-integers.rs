@@ -176,7 +176,7 @@ fn rustle_direct_integer<'tcx>(
                 let ty = fx.bcx.func.dfg.value_type(x);
                 let (min, max) = type_min_max_value(&mut fx.bcx, ty, signed);
                 let limit = if signed {
-                    let negative = fx.bcx.ins().icmp_imm(IntCC::SignedLessThan, x, 0);
+                    let negative = fx.bcx.ins().icmp_imm_s(IntCC::SignedLessThan, x, 0);
                     fx.bcx.ins().select(negative, min, max)
                 } else {
                     max

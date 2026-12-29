@@ -14,6 +14,13 @@ fn rustle_direct_float<'tcx>(
     let (opcode, suffix) = intrinsic.rsplit_once('.').unwrap();
     let arity = match opcode {
         "llvm.fma" => 3,
+        "llvm.sin" | "llvm.cos" | "llvm.exp" | "llvm.exp2"
+        | "llvm.log" | "llvm.log2" | "llvm.log10" | "llvm.pow" => {
+            if !suffix.ends_with("f32") && !suffix.ends_with("f64") {
+                tcx.dcx().span_fatal(span, format!("unsupported llvm intrinsic {intrinsic}"));
+            }
+            if opcode == "llvm.pow" { 2 } else { 1 }
+        }
         "llvm.fabs" | "llvm.sqrt" | "llvm.floor" | "llvm.ceil" | "llvm.trunc" | "llvm.round"
         | "llvm.roundeven" | "llvm.nearbyint" | "llvm.rint" => 1,
         _ => 2,
@@ -119,6 +126,20 @@ fn rustle_float_lane(
         return codegen_f16_f128::maybe_with_f16_to_f32(fx, x, |fx, value| {
             let ty = fx.bcx.func.dfg.value_type(value);
             let name = match (opcode, ty) {
+                ("llvm.sin", types::F32) => "sinf",
+                ("llvm.sin", types::F64) => "sin",
+                ("llvm.cos", types::F32) => "cosf",
+                ("llvm.cos", types::F64) => "cos",
+                ("llvm.exp", types::F32) => "expf",
+                ("llvm.exp", types::F64) => "exp",
+                ("llvm.exp2", types::F32) => "exp2f",
+                ("llvm.exp2", types::F64) => "exp2",
+                ("llvm.log", types::F32) => "logf",
+                ("llvm.log", types::F64) => "log",
+                ("llvm.log2", types::F32) => "log2f",
+                ("llvm.log2", types::F64) => "log2",
+                ("llvm.log10", types::F32) => "log10f",
+                ("llvm.log10", types::F64) => "log10",
                 ("llvm.sqrt", types::F128) => "sqrtf128",
                 ("llvm.sqrt", _) => return fx.bcx.ins().sqrt(value),
                 ("llvm.floor", types::F128) => "floorf128",
@@ -144,6 +165,11 @@ fn rustle_float_lane(
             fx.lib_call(name, vec![param], vec![param], &[value])[0]
         });
     };
+    if opcode == "llvm.pow" {
+        let name = if ty == types::F32 { "powf" } else { "pow" };
+        let param = AbiParam::new(ty);
+        return fx.lib_call(name, vec![param; 2], vec![param], &[x, y])[0];
+    }
     let minimum = opcode.starts_with("llvm.min");
     let extreme = if ty == types::F128 {
         if minimum {
@@ -171,6 +197,74 @@ fn rustle_float_lane(
     let one_nan = fx.bcx.ins().bxor(x_num, y_num);
     let number = fx.bcx.ins().select(x_num, x, y);
     fx.bcx.ins().select(one_nan, number, extreme)
+}
+
+// powi broadcasts one signed exponent. ldexp has one exponent per lane.
+fn rustle_integer_exponent<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    intrinsic: &str,
+    args: &[Spanned<mir::Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+    span: Span,
+) {
+    let tcx = fx.tcx;
+    let invalid = || -> ! {
+        tcx.dcx().span_fatal(span, format!("invalid signature for {intrinsic}"))
+    };
+    let [base, exponent] = args else { invalid() };
+    let split = |ty: Ty<'tcx>| {
+        if ty.is_simd() {
+            let (n, elem) = ty.simd_size_and_type(tcx);
+            (Some(n), elem)
+        } else {
+            (None, ty)
+        }
+    };
+    let (lanes, elem) = split(ret.layout().ty);
+    let powi = intrinsic.starts_with("llvm.powi.");
+    let exp_lanes = if powi { None } else { lanes };
+    if split(fx.monomorphize(base.node.ty(fx.mir, tcx))) != (lanes, elem)
+        || split(fx.monomorphize(exponent.node.ty(fx.mir, tcx))) != (exp_lanes, tcx.types.i32)
+        || (elem != tcx.types.f32 && elem != tcx.types.f64)
+    {
+        invalid();
+    }
+    let prefix = lanes.map_or_else(String::new, |n| format!("v{n}"));
+    let exp_prefix = if powi { "" } else { prefix.as_str() };
+    let opcode = if powi { "powi" } else { "ldexp" };
+    let width = fx.layout_of(elem).size.bits();
+    if intrinsic != format!("llvm.{opcode}.{prefix}f{width}.{exp_prefix}i32") {
+        invalid();
+    }
+
+    // Casting to f32 for powf would turn 16_777_217 into an even exponent.
+    let name = match (powi, width) {
+        (true, 32) => "__powisf2",
+        (true, 64) => "__powidf2",
+        (false, 32) => "ldexpf",
+        (false, 64) => "ldexp",
+        _ => unreachable!(),
+    };
+    let param = AbiParam::new(fx.clif_type(elem).unwrap());
+    let x = codegen_operand(fx, &base.node);
+    let n = codegen_operand(fx, &exponent.node);
+    let scalar = exp_lanes.is_none().then(|| n.load_scalar(fx));
+    for i in 0..lanes.unwrap_or(1) {
+        let (x, dst) = if lanes.is_some() {
+            (x.value_lane(fx, i), ret.place_lane(fx, i))
+        } else {
+            (x, ret)
+        };
+        let x = x.load_scalar(fx);
+        let power = scalar.unwrap_or_else(|| n.value_lane(fx, i).load_scalar(fx));
+        let value = fx.lib_call(
+            name,
+            vec![param, AbiParam::new(types::I32)],
+            vec![param],
+            &[x, power],
+        )[0];
+        dst.write_cvalue(fx, CValue::by_val(value, dst.layout()));
+    }
 }
 
 // Signedness comes from the operation even for a raw unsigned Rust result.

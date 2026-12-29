@@ -152,7 +152,35 @@ fn check_packed() {
     check!(i16, 7); // Padding must stay outside the vectorized path.
 }
 
+fn check_masked_indexing() {
+    use std::simd::Mask;
+
+    let source = black_box([10i32, 20, 30, 40, 50]);
+    let indices = black_box([4, 0, 5, 2, 0, usize::MAX, 1, 4]);
+    let values = black_box([-1, -2, -3, -4, -5, -6, -7, -8]);
+    let idx = Simd::from_array(indices);
+    let lanes = Simd::from_array(values);
+    for bits in 0u64..256 {
+        let mask = Mask::<isize, 8>::from_bitmask(black_box(bits));
+        let mut gathered = values;
+        let mut scattered = source;
+        // The last enabled lane wins when several lanes target the same index.
+        for (lane, &index) in indices.iter().enumerate() {
+            if bits & (1 << lane) != 0 && index < source.len() {
+                gathered[lane] = source[index];
+                scattered[index] = values[lane];
+            }
+        }
+        let result = Simd::gather_select(&source, mask, idx, lanes);
+        assert_eq!(result.to_array(), gathered, "gather mask {bits:#x}");
+        let mut output = source;
+        lanes.scatter_select(&mut output, mask, idx);
+        assert_eq!(output, scattered, "scatter mask {bits:#x}");
+    }
+}
+
 fn main() {
+    check_masked_indexing();
     check_packed();
     check_wide_integers();
     check_sign();

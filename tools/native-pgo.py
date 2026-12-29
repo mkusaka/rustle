@@ -37,10 +37,13 @@ change("base.rs", anchor, anchor + """
     let samples = profile.lines(fx);
     let generate = fx.tcx.sess.opts.cg.profile_generate.enabled();
     let report = profile.report.as_ref().filter(|_| fx.instance.def_id().is_local());
-    let key = (generate || !profile.cold.is_empty() || report.is_some()).then(|| profile_key(fx));
-    if let (Some(report), Some(key)) = (report, key) {
+    // Text samples use linker symbols and never need a counter profile's MIR hash.
+    let need_key = generate || !profile.cold.is_empty()
+        || report.is_some_and(|r| !r.trained.is_empty());
+    let key = need_key.then(|| profile_key(fx));
+    if let Some(report) = report {
         report.local.set(report.local.get() + 1);
-        if samples.is_some() || report.trained.contains_key(&key) {
+        if samples.is_some() || key.is_some_and(|k| report.trained.contains_key(&k)) {
             report.matched.set(report.matched.get() + 1);
         }
     }""")

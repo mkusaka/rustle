@@ -1418,7 +1418,8 @@ def patch(root):
         raise SystemExit("Unexpected roundeven dispatch, check compiler revision")
     float_ops = ("fabs", "copysign", "minnum", "maxnum", "minimum", "maximum",
                  "minimumnum", "maximumnum", "floor", "ceil", "trunc", "round", "roundeven",
-                 "rint", "nearbyint", "sqrt")
+                 "rint", "nearbyint", "sqrt", "sin", "cos", "exp", "exp2", "log", "log2", "log10",
+                 "pow", "powi", "ldexp")
     if any(f"llvm.{op}." in source for op in float_ops if op != "roundeven"):
         raise SystemExit("Unexpected floating point dispatch, check compiler revision")
     updates[path] = source[:source.index(start)] + r'''
@@ -1426,11 +1427,17 @@ def patch(root):
             rustle_saturating_float_cast(fx, intrinsic, args, ret, span);
         }
 
+        _ if intrinsic.starts_with("llvm.powi.") || intrinsic.starts_with("llvm.ldexp.") => {
+            rustle_integer_exponent(fx, intrinsic, args, ret, span);
+        }
+
         _ if matches!(intrinsic.rsplit_once('.'), Some((
             "llvm.fabs" | "llvm.copysign" | "llvm.minnum" | "llvm.maxnum"
             | "llvm.minimum" | "llvm.maximum" | "llvm.minimumnum" | "llvm.maximumnum"
             | "llvm.floor" | "llvm.ceil" | "llvm.trunc" | "llvm.round" | "llvm.roundeven"
-            | "llvm.rint" | "llvm.nearbyint" | "llvm.sqrt" | "llvm.fma", _
+            | "llvm.rint" | "llvm.nearbyint" | "llvm.sqrt" | "llvm.fma"
+            | "llvm.sin" | "llvm.cos" | "llvm.exp" | "llvm.exp2"
+            | "llvm.log" | "llvm.log2" | "llvm.log10" | "llvm.pow", _
         ))) => {
             rustle_direct_float(fx, intrinsic, args, ret, span);
         }
@@ -1536,6 +1543,12 @@ fn main() {{ unsafe {{ std::hint::black_box(count({arguments})); }} }}
             ("llvm.fptosi.sat.v4i32.v4f32", "(x: f32) -> i32", "1."),
             ("llvm.fma.f64", "(x: f64, y: f64) -> f64", "1., 2."),
             ("llvm.fma.f32", "(x: f32, y: f32, z: f64) -> f32", "1., 2., 3."),
+            ("llvm.pow.f32", "(x: f32, y: f64) -> f32", "1., 2."),
+            ("llvm.powi.f32.i32", "(x: f32, y: f32) -> f32", "1., 2."),
+            ("llvm.ldexp.f64.i32", "(x: f64, y: i64) -> f64", "1., 2"),
+            ("llvm.sin.v4f32", "(x: f32) -> f32", "1."),
+            ("llvm.log2.f64", "(x: f32) -> f64", "1."),
+            ("llvm.exp2.f32", "(x: f32, y: f32) -> f32", "1., 2."),
             ("llvm.sqrt.f32", "(x: f32) -> f64", "1."),
             ("llvm.roundeven.v4f32", "(x: f32) -> f32", "1."),
             ("llvm.floor.f64", "(x: f64, y: f64) -> f64", "1., 2."),

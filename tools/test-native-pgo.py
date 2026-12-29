@@ -164,7 +164,46 @@ fn main() { assert_eq!(choose(1), 3); assert_eq!(choose(-1), 6); }
         variants.append(re.findall(rb"\t([a-z]+)\s", obj))
     if not variants[0] or variants[0] == variants[1]:
         raise SystemExit("Sampled branches did not affect layout")
+    # A header-only profile is valid, but cannot supply block layout hints.
+    for rows, warn in (("", True), (" 2: 0\n", False)):
+        samples.write_text(f"choose:2001:10\n{rows}other:0:0\n")
+        run = subprocess.run([*cmd, f"-Cprofile-sample-use={samples}"], env=env,
+                             check=True, capture_output=True)
+        if (b"Sample profile contains no line records" in run.stderr) != warn:
+            raise SystemExit(f"Unexpected sample profile warning: {run.stderr}")
+        subprocess.run([exe], check=True, timeout=30)
     samples.write_text("choose:2001:10\n 2.1: 18\n")
     bad = subprocess.run([*cmd, f"-Cprofile-sample-use={samples}"], env=env, capture_output=True)
     if bad.returncode == 0 or b"Invalid sample text profile" not in bad.stderr:
         raise SystemExit("Unsupported sample discriminator was not rejected")
+
+    # A stale caller offset now points at a callee in the same source file.
+    # Inlining must not transfer the caller's flat samples into that body.
+    program = """
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn choose(x: i32) -> i32 {
+    if x > 0 {
+        helper(x)
+    } else {
+        std::hint::black_box(x + 7)
+    }
+}
+#[inline(always)]
+fn helper(x: i32) -> i32 {
+    let value = x * 3;
+    std::hint::black_box(value)
+}
+fn main() { assert_eq!(choose(1), 3); assert_eq!(choose(-1), 6); }
+"""
+    source.write_text(program)
+    lines = program.splitlines()
+    first = lines.index("pub fn choose(x: i32) -> i32 {")
+    stale = lines.index("    let value = x * 3;") - first
+    samples.write_text(f"choose:2002:10\n 4: 2000\n {stale}: 1\n {stale + 1}: 1\n")
+    run = subprocess.run([*cmd, "-Zinline-mir=yes", "-Ccodegen-units=1",
+                          f"-Cprofile-sample-use={samples}"], check=True,
+                         env=dict(env, RUSTLE_PGO_REPORT="1"), capture_output=True)
+    if not re.search(rb"matched=1 cold_blocks=0\b", run.stderr):
+        raise SystemExit(f"Flat samples leaked into an inlined function: {run.stderr}")
+    subprocess.run([exe], check=True, timeout=30)

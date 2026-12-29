@@ -740,10 +740,13 @@ choose:2001:10
 ```
 
 Here `choose` is an unmangled symbol. Rust symbols may change between builds.
-Only explicit line counts drive layout. For each non-entry, non-cleanup
+Only explicit line counts drive layout. Rustle accepts a file containing
+only function headers and warns that it cannot guide block layout. An
+explicit zero count is a line record. For each non-entry, non-cleanup
 block, Rustle takes the highest matching count among its statements and
-terminator. With a peak of at least 100 in that function, blocks below
-1% of the peak are cold. Missing lines have no vote. Nonzero discriminators,
+terminator. Source locations from MIR-inlined callees do not vote, even
+when they share the caller's file. With a peak of at least 100 in that
+function, blocks below 1% of the peak are cold. Missing lines have no vote. Nonzero discriminators,
 call contexts, indirect targets and binary profiles are rejected. Sample
 use cannot be combined with counter training, counter profiles or
 incremental compilation. Quick is disabled during sample use.
