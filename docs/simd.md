@@ -115,6 +115,13 @@ Scalar `llvm.is.fpclass` accepts a constant 10-bit class mask for f16, f32,
 f64 and f128. The backend classifies raw bits so signaling NaNs, signed
 zeros and subnormals keep their original encodings.
 
+The signed and unsigned three-way comparisons `llvm.scmp` and `llvm.ucmp`
+produce -1, 0 or 1 per lane. The return and input widths are independent.
+For example, `llvm.ucmp.v4i16.v4i32` compares four unsigned 32-bit lanes
+and produces four 16-bit results. Both suffixes must describe matching
+lane counts. [The comparison tests](../tools/test-direct-cmp.rs) include
+opposite-sign inputs and 128-bit scalars.
+
 Scalar `llvm.{s,u}{add,sub,mul}.with.overflow.iN` calls return a Rust
 `(integer, bool)` tuple. The first field contains the wrapped value and the
 second says whether the signed or unsigned result overflowed. The

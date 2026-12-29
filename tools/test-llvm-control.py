@@ -12,7 +12,8 @@ compiler = Path(sys.argv[1]).resolve(strict=True)
 env = dict(os.environ, RUSTC_BOOTSTRAP="1", LD_LIBRARY_PATH=str(compiler.parent.parent / "lib"))
 # The pinned LLVM intrinsic lowering requires fat LTO even in Test mode.
 # These flags apply only to this stock compiler's OpenMP control.
-cmd = [compiler, "-Zcodegen-backend=llvm", "--edition=2024", "-Clto=fat", "-Cembed-bitcode=yes"]
+cmd = [compiler, "-Zcodegen-backend=llvm", "--edition=2024"]
+offload = [*cmd, "-Clto=fat", "-Cembed-bitcode=yes"]
 
 with tempfile.TemporaryDirectory() as folder:
     def run(args, source=""):
@@ -38,10 +39,18 @@ with tempfile.TemporaryDirectory() as folder:
                     print("Observed retags", re.findall(r"'(\d+:\d+(?::(?:im|pin)\d+-\d+)*)'", line))
         return result
 
-    # Run both controls even if the first one fails.
+    # The integer comparisons use the same declarations and assertions on
+    # the staged backend and the pinned LLVM backend.
+    for level in (0, 3):
+        binary = Path(folder) / "compare"
+        if run([*cmd, f"-Copt-level={level}", tools / "test-direct-cmp.rs",
+                "-o", binary]).returncode or run([binary]).returncode:
+            raise SystemExit("LLVM integer comparison control failed")
+    print("LLVM integer comparison control passed", flush=True)
+
     failed = False
     try:
-        runpy.run_path(str(tools / "test-offload-query.py"))["check_launch"](cmd, run)
+        runpy.run_path(str(tools / "test-offload-query.py"))["check_launch"](offload, run)
         print("LLVM OpenMP host launch control passed", flush=True)
     except SystemExit as error:
         print(error, file=sys.stderr)

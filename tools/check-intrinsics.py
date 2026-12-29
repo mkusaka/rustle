@@ -1479,6 +1479,10 @@ def patch(root):
             rustle_direct_float(fx, intrinsic, args, ret, span);
         }
 
+        _ if intrinsic.starts_with("llvm.scmp.") || intrinsic.starts_with("llvm.ucmp.") => {
+            rustle_direct_integer(fx, intrinsic, args, ret, span);
+        }
+
         _ if matches!(intrinsic.rsplit_once('.'), Some((
             "llvm.ctlz" | "llvm.cttz" | "llvm.ctpop" | "llvm.abs" | "llvm.bswap" | "llvm.bitreverse"
             | "llvm.smin" | "llvm.smax" | "llvm.umin" | "llvm.umax" | "llvm.fshl" | "llvm.fshr"
@@ -1569,6 +1573,10 @@ fn main() {{ unsafe {{ std::hint::black_box(count({arguments})); }} }}
             reject(name, source, f"error: invalid signature for {name}")
 
         for name, signature, arguments in (
+            ("llvm.scmp.i8.i32", "(x: i32, y: i32) -> i16", "1, 2"),
+            ("llvm.scmp.i8.i32", "(x: i32, y: i16) -> i8", "1, 2"),
+            ("llvm.ucmp.v2i8.i32", "(x: u32, y: u32) -> i8", "1, 2"),
+            ("llvm.scmp.i32", "(x: i32, y: i32) -> i32", "1, 2"),
             ("llvm.sadd.with.overflow.i32", "(x: i32, y: i32) -> i32", "1, 2"),
             ("llvm.umul.with.overflow.i32", "(x: u32, y: u32) -> (u32, u8)", "1, 2"),
             ("llvm.smul.with.overflow.i32", "(x: i32, y: i32) -> (i64, bool)", "1, 2"),
@@ -1814,7 +1822,7 @@ pub fn nearest(x: [{lane}; 4]) -> [{lane}; 4] {{
 }}
 """)
 
-        direct = ("direct-reductions", "x86-direct", "direct-floats", "direct-casts", "direct-overflow", "direct-shifts")
+        direct = ("direct-reductions", "x86-direct", "direct-floats", "direct-casts", "direct-overflow", "direct-shifts", "direct-cmp")
         for test in (*direct, "simd", "vnni", "x86-bits", "neconvert",
                      "x86-hardware", "simd-generic", "simd-extended"):
             binary = Path(folder) / test

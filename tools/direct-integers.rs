@@ -13,11 +13,21 @@ fn rustle_direct_integer<'tcx>(
     };
     let Some((input, rest)) = args.split_first() else { invalid() };
     let (opcode, suffix) = intrinsic.rsplit_once('.').unwrap();
+    let (opcode, output_suffix) = if intrinsic.starts_with("llvm.scmp.")
+        || intrinsic.starts_with("llvm.ucmp.")
+    {
+        let Some((name @ ("llvm.scmp" | "llvm.ucmp"), result)) = opcode.rsplit_once('.') else {
+            invalid()
+        };
+        (name, result)
+    } else {
+        (opcode, suffix)
+    };
     let ty = fx.monomorphize(input.node.ty(fx.mir, tcx));
 
     // Validate all types before emitting loads or stores. In particular,
     // distinguish a one-element vector from a scalar of the same width.
-    let validate = |ty: Ty<'tcx>| {
+    let validate = |ty: Ty<'tcx>, suffix: &str| {
         let (lanes, elem) = if ty.is_simd() {
             let (count, elem) = ty.simd_size_and_type(tcx);
             (Some(count), elem)
@@ -37,7 +47,7 @@ fn rustle_direct_integer<'tcx>(
         }
         (lanes, width)
     };
-    let (lanes, width) = validate(ty);
+    let (lanes, width) = validate(ty, suffix);
     let with_overflow = opcode.ends_with(".with.overflow");
     if with_overflow {
         // Scalar intrinsics return { iN, i1 }. Rust's (integer, bool)
@@ -51,9 +61,11 @@ fn rustle_direct_integer<'tcx>(
         {
             invalid();
         }
-        validate(fields[0]);
+        validate(fields[0], suffix);
     } else {
-        validate(ret.layout().ty);
+        if validate(ret.layout().ty, output_suffix).0 != lanes {
+            invalid();
+        }
     }
     let flag = matches!(opcode, "llvm.ctlz" | "llvm.cttz" | "llvm.abs");
     if flag || matches!(opcode, "llvm.ctpop" | "llvm.bitreverse" | "llvm.bswap") {
@@ -90,13 +102,13 @@ fn rustle_direct_integer<'tcx>(
 
     let (other, shift) = if matches!(opcode, "llvm.fshl" | "llvm.fshr") {
         let [other, shift] = rest else { invalid() };
-        validate(fx.monomorphize(shift.node.ty(fx.mir, tcx)));
+        validate(fx.monomorphize(shift.node.ty(fx.mir, tcx)), suffix);
         (other, Some(shift))
     } else {
         let [other] = rest else { invalid() };
         (other, None)
     };
-    validate(fx.monomorphize(other.node.ty(fx.mir, tcx)));
+    validate(fx.monomorphize(other.node.ty(fx.mir, tcx)), suffix);
 
     let (signed_ty, unsigned_ty) = match width {
         8 => (tcx.types.i8, tcx.types.u8),
@@ -183,6 +195,26 @@ fn rustle_direct_integer<'tcx>(
                 };
                 let fits = fx.bcx.ins().icmp(IntCC::Equal, original, x);
                 fx.bcx.ins().select(fits, shifted, limit)
+            }
+            "llvm.scmp" | "llvm.ucmp" => {
+                // Unlike subtraction, two strict comparisons cannot overflow.
+                let cc = if opcode == "llvm.scmp" {
+                    IntCC::SignedLessThan
+                } else {
+                    IntCC::UnsignedLessThan
+                };
+                let lt = fx.bcx.ins().icmp(cc, x, y);
+                let gt = fx.bcx.ins().icmp(cc, y, x);
+                let ordering = fx.bcx.ins().isub(gt, lt);
+                let result = match dst.layout().size.bits() {
+                    8 => types::I8,
+                    16 => types::I16,
+                    32 => types::I32,
+                    64 => types::I64,
+                    128 => types::I128,
+                    _ => invalid(),
+                };
+                clif_intcast(fx, ordering, result, true)
             }
             "llvm.smin" => fx.bcx.ins().smin(x, y),
             "llvm.smax" => fx.bcx.ins().smax(x, y),
