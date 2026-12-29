@@ -223,7 +223,7 @@ fn rustle_print_target(
             out.push('\n');
         }
         PrintKind::CodeModels if portable => {
-            out.push_str("Available code models:\n    small\n    medium\n\n");
+            out.push_str("Available code models:\n    small\n    kernel\n    medium\n\n");
         }
         _ => {}
     }

@@ -21,15 +21,15 @@ replace("            internal_target_features: UnordSet::from_iter(target_featur
             } else {
                 UnordSet::from_iter(target_features)
             },""")
-replace("Cranelift version: {}", "Cranelift version: {} (rustle-medium-v1) (rustle-static-reloc-v1) (rustle-tls-exec-v1) (rustle-tls-ld-v1) (rustle-emutls-v1)")
+replace("Cranelift version: {}", "Cranelift version: {} (rustle-medium-v1) (rustle-kernel-v1) (rustle-static-reloc-v1) (rustle-tls-exec-v1) (rustle-tls-ld-v1) (rustle-emutls-v1)")
 anchor = "    fn init(&mut self, sess: &EarlySession) -> CodegenBackendInit {"
 replace(anchor, anchor + """
         // Reject incompatible requests before rustc can publish metadata.
         #[allow(rustc::bad_opt_access)]
         if sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu" {
             use rustc_target::spec::{CodeModel, RelocModel, TlsModel};
-            if !matches!(sess.opts.cg.code_model, None | Some(CodeModel::Small | CodeModel::Medium)) {
-                sess.dcx().fatal("Rustle requires the default code model, -Ccode-model=small or medium");
+            if !matches!(sess.opts.cg.code_model, None | Some(CodeModel::Small | CodeModel::Kernel | CodeModel::Medium)) {
+                sess.dcx().fatal("Rustle requires the default code model, -Ccode-model=small, kernel or medium");
             }
             if !matches!(sess.opts.cg.relocation_model, None | Some(RelocModel::Pic | RelocModel::Pie | RelocModel::Static)) {
                 sess.dcx().fatal("Rustle supports -Crelocation-model=pic, pie, default or static");
@@ -53,7 +53,8 @@ replace(anchor, anchor + """
 replace('    flags_builder.set("is_pic", if jit { "false" } else { "true" }).unwrap();', """
     // PIE keeps PIC addressing. rustc selects the executable link mode.
     // Imported data uses an absolute address in static x64 code. Local
-    // symbols can retain RIP-relative addressing in the small code model.
+    // symbols can retain RIP-relative addressing in the small and kernel
+    // models. Both place the image within a signed 32-bit displacement.
     let static_x64 = sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
         && sess.relocation_model() == rustc_target::spec::RelocModel::Static;
     flags_builder.set("is_pic", if jit || static_x64 { "false" } else { "true" }).unwrap();""")

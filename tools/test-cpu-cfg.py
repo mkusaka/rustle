@@ -250,7 +250,7 @@ def check_models(cmd, env):
         ("stack-protector-strategies", ["all", "strong", "none"]),
         ("relocation-models", ["pic", "default", "pie", "static"]),
         ("tls-models", ["global-dynamic", "local-dynamic", "initial-exec", "local-exec", "emulated"]),
-        ("code-models", ["small", "medium"]),
+        ("code-models", ["small", "kernel", "medium"]),
     ):
         out = subprocess.check_output([*cmd, "-Zunstable-options", "--print=" + query],
                                       text=True, env=env, timeout=60)
@@ -352,6 +352,40 @@ int main(void) { return advance() != 42 || advance() != 84; }
                                 "-o", "distant"], cwd=folder, env=env, check=True, timeout=30)
                 subprocess.run([root / "distant"], cwd=folder, env=env, check=True, timeout=10)
 
+        # Kernel code and data live in the top 2 GiB. Link both object
+        # paths at their real addresses, then execute the same code low.
+        kernel = """
+#![no_std]
+unsafe extern "C" { static IMPORTED: u64; fn callee(x: u64) -> u64; }
+#[unsafe(no_mangle)]
+pub static LOCAL: u64 = 19;
+#[unsafe(no_mangle)]
+pub extern "C" fn entry() -> u64 {
+    unsafe { callee(core::ptr::read_volatile(&raw const LOCAL).wrapping_add(IMPORTED)) }
+}
+"""
+        (root / "support.c").write_text("""
+const unsigned long IMPORTED = 22;
+unsigned long callee(unsigned long x) { return x + 1; }
+extern unsigned long entry(void);
+int main(void) { return entry() != 42; }
+""")
+        subprocess.run(["gcc", "-ffreestanding", "-fno-pic", "-mcmodel=kernel", "-mno-red-zone",
+                        "-c", "support.c"], cwd=folder, env=env, check=True, timeout=30)
+        for model in ("static", "pic"):
+            subprocess.run([*flags, "--emit=obj=kernel.o,asm=kernel.s", "-Ccode-model=kernel",
+                            "-Cno-redzone=yes", "-Cdebug-assertions=no", f"-Crelocation-model={model}", "-"],
+                           cwd=folder, input=kernel, text=True, env=env, check=True, timeout=120)
+            subprocess.run(["as", "--64", "--fatal-warnings", "kernel.s", "-o", "reassembled.o"],
+                           cwd=folder, env=env, check=True, timeout=30)
+            for obj in ("kernel.o", "reassembled.o"):
+                subprocess.run(["ld.bfd", "--no-relax", "-Ttext=0xffffffff80100000",
+                                "-Tdata=0xfffffffff0000000", "-e", "entry", obj, "support.o",
+                                "-o", "high"], cwd=folder, env=env, check=True, timeout=30)
+                subprocess.run(["gcc", "-no-pie", "-fuse-ld=bfd", obj, "support.o", "-o", "low"],
+                               cwd=folder, env=env, check=True, timeout=30)
+                subprocess.run([root / "low"], cwd=folder, env=env, check=True, timeout=10)
+
         # Check rustc's own executable link as well as the C driver above.
         # No explicit -pie here. rustc must choose the link mode itself.
         binary = root / "pie"
@@ -369,7 +403,7 @@ int main(void) { return advance() != 42 || advance() != 84; }
 
         for choices, diagnostic in (
             (["-Crelocation-model=static", "-Ccode-model=large"], "-Ccode-model=small"),
-            (["-Ccode-model=kernel"], "-Ccode-model=small"),
+            (["-Ccode-model=tiny"], "-Ccode-model=small"),
             (["-Crelocation-model=dynamic-no-pic"], "-Crelocation-model=pic"),
             (["-Ztls-model=local-exec", "--crate-type=cdylib"], "local-exec TLS cannot"),
         ):

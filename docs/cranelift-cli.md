@@ -291,6 +291,13 @@ The default code model is small. With `(rustle-medium-v1)`, select
 code and via absolute addresses in static code. Keep code and the GOT
 within signed 32-bit relative range. Place large allocations in dedicated
 sections via `#[unsafe(link_section = "...")]` and a linker script.
+With `(rustle-kernel-v1)`, `-Ccode-model=kernel` supports an image in the
+upper 2 GiB of the x86-64 address space. Relative displacements within
+that image fit signed 32 bits. Select `-Crelocation-model=static` for
+absolute imported addresses and `-Cno-redzone=yes` separately when needed.
+The test links objects at high virtual addresses and executes a second
+low-address link in user space. It does not boot a kernel.
+
 The default TLS model remains global-dynamic. On x86-64 GNU/Linux, use `-Ztls-model=initial-exec` for TLS available at
 process startup, including in startup-loaded shared libraries. Use
 `-Ztls-model=local-exec` only for TLS defined in the executable. Rustle rejects
