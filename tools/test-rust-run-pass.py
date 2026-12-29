@@ -585,6 +585,31 @@ def build_and_run(root, command, env, levels=None, *, fixture="", panic=(), test
                 code = (msg.get("code") or {}).get("code", "")
                 if msg.get("level") == "error" and re.fullmatch("E[0-9]{4}", code):
                     codes.add(code)
+        # Keep linker and wrapper failures actionable without exposing argv,
+        # source paths or diagnostics from user-controlled build scripts.
+        diagnostic = (build.stderr + build.stdout).lower()
+        for needle, tag in (
+            (b"linking with", "link"),
+            (b"version node not found", "version-node"),
+            (b"no symbol version section", "symbol-version"),
+            (b"undefined reference", "undefined"),
+            (b"multiple definition", "duplicate"),
+            (b"relocation truncated", "relocation"),
+            (b"cannot find -l", "library"),
+            (b"nftw@", "nftw-version"),
+            (b"exit@GLIBC", "exit-version"),
+            (b"as: error", "assembler"),
+            (b"assembler messages", "assembly"),
+            (b"rust-lld", "lld"),
+            (b"internal compiler error", "ice"),
+            (b"panicked at", "panic"),
+            (b"not supported", "unsupported"),
+            (b"rustle: error", "wrapper"),
+            (b"could not execute process", "spawn"),
+            (b"failed to run custom build command", "build-script"),
+        ):
+            if needle.lower() in diagnostic:
+                codes.add(tag)
         raise RuntimeError(f"{label} build failed ({build.returncode}, {sorted(codes)})")
     artifacts = [json.loads(line) for line in build.stdout.splitlines() if line.startswith(b"{")]
     if messages is not None:
@@ -727,6 +752,14 @@ def same_output(name, actual, expected):
         "iterators/iter-sum-overflow-debug.rs": b"core/src/iter/traits/accum.rs",
         "std/linux-getrandom-fallback.rs": b"std/src/sys/random/linux.rs",
     }
+    # The checked revision exercises several operations implemented across
+    # different core modules. Keep every module, source coordinate and payload.
+    if name == "std/overflow-check-ops.rs":
+        location = rb"( panicked at )(?:[^\r\n]*/)?(core/src/[a-z0-9_/]+\.rs:[0-9]+:[0-9]+:)"
+
+        def core_paths(runs):
+            return [(out, re.sub(location, rb"\1\2", err)) for out, err in runs]
+        return core_paths(actual) == core_paths(expected)
     if name in panic_sources:
         # Preserve the expected module, line, column and entire panic payload.
         module = re.escape(panic_sources[name])

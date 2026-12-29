@@ -126,6 +126,17 @@ class Discovery(unittest.TestCase):
                         other.replace(b"overflow", b"unexpected")):
                 self.assertFalse(match(case, [(b"", diag)], [(b"", bad)]))
 
+    def test_checked_overflow_preserves_each_location(self):
+        match = runner["same_output"]
+        case = "std/overflow-check-ops.rs"
+        diag = (b"thread 'main' panicked at build/core/src/num/mod.rs:12:6:\nadd\n"
+                b"thread 'main' panicked at build/core/src/num/int_macros.rs:54:1:\nsub\n")
+        other = diag.replace(b"build/", b"alternative/")
+        self.assertTrue(match(case, [(b"", diag)], [(b"", other)]))
+        for bad in (other.replace(b"int_macros", b"uint_macros"),
+                    other.replace(b":54:", b":50:"), other.replace(b"sub", b"mul")):
+            self.assertFalse(match(case, [(b"", diag)], [(b"", bad)]))
+
     def test_hashmap_debug_output(self):
         match = runner["same_output"]
         case = "collections/hashmap/hashmap-debug-format.rs"

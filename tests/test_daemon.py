@@ -1,5 +1,6 @@
 """Incremental protocol tests using a tiny independent x86-64 fixture linker."""
 
+import io
 import multiprocessing
 import os
 from pathlib import Path
@@ -146,6 +147,30 @@ class CacheTests(unittest.TestCase):
             self.assertEqual(barrier.call_count, 2)
             self.assertFalse(self.compile({"entry": "44"})["synced"])
             self.assertEqual(barrier.call_count, 2)
+
+    def test_full_output_comparison_is_bounded(self):
+        class Reader(io.BytesIO):
+            def __init__(self, data):
+                super().__init__(data)
+                self.buffers = []
+
+            def readinto(self, dest):
+                self.buffers.append(dest.obj)
+                return super().readinto(dest)
+
+        block = daemon._BLOCK
+        data = bytes(range(256)) * (block * 9 // 256) + b"tail"
+        for image in (data, daemon.Image.capture(data, None)):
+            source = Reader(data)
+            self.assertTrue(daemon._matches_output(source, image))
+            self.assertEqual(len(source.buffers), 0 if isinstance(image, bytes) else 3)
+            self.assertTrue(all(buf is source.buffers[0] for buf in source.buffers))
+            for index in (0, block - 1, block, block * 4, len(data) - 1):
+                changed = bytearray(data)
+                changed[index] ^= 1
+                self.assertFalse(daemon._matches_output(Reader(changed), image))
+            for changed in (data[:-1], data + b"x"):
+                self.assertFalse(daemon._matches_output(Reader(changed), image))
 
     def test_external_change_and_hard_links(self):
         self.compile({"entry": "1"})

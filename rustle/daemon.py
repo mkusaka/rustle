@@ -259,6 +259,27 @@ class _Sparse:
         return len(image) - len(self.holes) * _PAGE
 
 
+def _matches_output(src, image):
+    """Batch reads of segmented images into a reusable buffer."""
+    if isinstance(image, bytes):
+        return src.read(len(image)) == image and not src.read(1)
+    if len(image) <= _BLOCK:
+        return src.read(len(image) + 1) == _slice(image, 0, len(image))
+    with memoryview(bytearray(min(len(image), 4 * _BLOCK))) as buf:
+        for start in range(0, len(image), len(buf)):
+            size = min(len(buf), len(image) - start)
+            if src.readinto(buf[:size]) != size:
+                return False
+            # startswith compares the buffer directly in C. Comparing two
+            # memoryviews with == would visit elements individually.
+            for offset in range(0, size, _BLOCK):
+                block = image.blocks[(start + offset) // _BLOCK]
+                part = buf[offset:min(size, offset + _BLOCK)]
+                if len(block) != len(part) or not block.startswith(part):
+                    return False
+    return not src.read(1)
+
+
 def _publish(output, old, image, edits, base, retain, *, mode=0o755, prewrite=None):
     """Never patch a published inode. A failed write leaves the old file in place."""
     if not isinstance(image, (bytes, Image)) or len(image) < 4 or _slice(image, 0, 4) != b"\x7fELF":
@@ -276,8 +297,7 @@ def _publish(output, old, image, edits, base, retain, *, mode=0o755, prewrite=No
         # Check content, not only mtimes. Hard links are safe because we replace
         # the directory entry and never write through the old file descriptor.
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
-            blocks = old.blocks if isinstance(old, Image) else (old,)
-            valid = all(src.read(len(block)) == block for block in blocks) and not src.read(1)
+            valid = _matches_output(src, old)
     if valid and old == image:
         return "unchanged", 0, 0, 0, base
     patch = old is not None and (valid or info is None) and edits is not None
