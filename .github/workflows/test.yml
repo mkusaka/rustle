@@ -36,7 +36,7 @@ jobs:
           python3 - <<'PYTHON'
           import struct, subprocess
           data = b"RSL2"+struct.pack("<11I",1,0x80000001,0,1,1,1,0,0,42,0,14)
-          raw = subprocess.check_output(["target/tools/rustle-mir-adapter"], input=data)
+          raw = subprocess.check_output(["target/tools/rustle-mir-adapter", "--leaves"], input=data)
           print("CFI fixture:", raw.hex()[:160])
           assert raw[4:8] == b"CFI1" and len(raw) == 4 + int.from_bytes(raw[:4], "little")
           PYTHON
