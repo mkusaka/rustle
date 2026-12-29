@@ -1437,7 +1437,7 @@ def patch(root):
             or '"llvm.fptosi.sat.v4i32.v4f32" => {' not in source):
         raise SystemExit("Unexpected saturating float conversion dispatch")
     new_ops = ("cttz", "abs", "bitreverse", "bswap", "smin", "smax", "umin", "umax",
-               "sadd.sat", "ssub.sat", "uadd.sat", "usub.sat", "fshl", "fshr")
+               "smul.fix", "umul.fix", "sadd.sat", "ssub.sat", "uadd.sat", "usub.sat", "fshl", "fshr")
     if (source.count(start) != 1 or ".with.overflow." in source
             or source.count("llvm.ctpop.v") != 1 or any(f"llvm.{op}." in source for op in new_ops)):
         raise SystemExit("Unexpected integer dispatch, check compiler revision")
@@ -1495,6 +1495,7 @@ def patch(root):
             "llvm.ctlz" | "llvm.cttz" | "llvm.ctpop" | "llvm.abs" | "llvm.bswap" | "llvm.bitreverse"
             | "llvm.smin" | "llvm.smax" | "llvm.umin" | "llvm.umax" | "llvm.fshl" | "llvm.fshr"
             | "llvm.sshl.sat" | "llvm.ushl.sat"
+            | "llvm.smul.fix" | "llvm.umul.fix" | "llvm.smul.fix.sat" | "llvm.umul.fix.sat"
             | "llvm.sadd.sat" | "llvm.uadd.sat" | "llvm.ssub.sat" | "llvm.usub.sat"
             | "llvm.sadd.with.overflow" | "llvm.uadd.with.overflow"
             | "llvm.ssub.with.overflow" | "llvm.usub.with.overflow"
@@ -1581,6 +1582,7 @@ fn main() {{ unsafe {{ std::hint::black_box(count({arguments})); }} }}
             reject(name, source, f"error: invalid signature for {name}")
 
         for name, signature, arguments in (
+            ("llvm.smul.fix.i8", "(x: i8, y: i8, scale: i32) -> i8", "1, 2, 9"),
             ("llvm.scmp.i8.i32", "(x: i32, y: i32) -> i16", "1, 2"),
             ("llvm.scmp.i8.i32", "(x: i32, y: i16) -> i8", "1, 2"),
             ("llvm.ucmp.v2i8.i32", "(x: u32, y: u32) -> i8", "1, 2"),
@@ -1838,7 +1840,7 @@ pub fn nearest(x: [{lane}; 4]) -> [{lane}; 4] {{
 }}
 """)
 
-        direct = ("direct-reductions", "x86-direct", "direct-floats", "direct-casts", "direct-overflow", "direct-shifts", "direct-cmp")
+        direct = ("direct-reductions", "x86-direct", "direct-floats", "direct-casts", "direct-overflow", "direct-shifts", "direct-cmp", "direct-fixed")
         for test in (*direct, "simd", "vnni", "x86-bits", "neconvert",
                      "x86-hardware", "simd-generic", "simd-extended"):
             binary = Path(folder) / test
@@ -1846,6 +1848,7 @@ pub fn nearest(x: [{lane}; 4]) -> [{lane}; 4] {{
                 subprocess.run(
                     [*cmd, "--edition=2024", f"-Copt-level={level}", "-Clinker=gcc",
                      "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
+                     *(["--cfg", "rustle_wide"] if test == "direct-fixed" else []),
                      Path(__file__).resolve().with_name(f"test-{test}.rs"), "-o", binary],
                     env=env, cwd=folder, check=True)
                 subprocess.run([binary], cwd=folder, check=True)

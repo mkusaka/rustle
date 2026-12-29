@@ -48,7 +48,10 @@ with tempfile.TemporaryDirectory() as folder:
         if run([*cmd, f"-Copt-level={level}", tools / "test-direct-cmp.rs",
                 "-o", binary]).returncode or run([binary]).returncode:
             raise SystemExit("LLVM integer comparison control failed")
-    print("LLVM integer comparison control passed", flush=True)
+        if run([*cmd, f"-Copt-level={level}", tools / "test-direct-fixed.rs",
+                "-o", binary]).returncode or run([binary]).returncode:
+            raise SystemExit("LLVM fixed-point multiplication control failed")
+    print("LLVM integer comparison and fixed-point controls passed", flush=True)
 
     failed = False
     try:

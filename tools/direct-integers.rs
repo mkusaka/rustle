@@ -100,6 +100,27 @@ fn rustle_direct_integer<'tcx>(
         return;
     }
 
+    let (rest, scale) = if matches!(opcode,
+        "llvm.smul.fix" | "llvm.umul.fix" | "llvm.smul.fix.sat" | "llvm.umul.fix.sat"
+    ) {
+        let [_, scale] = rest else { invalid() };
+        let ty = fx.monomorphize(scale.node.ty(fx.mir, tcx));
+        if (ty != tcx.types.i32 && ty != tcx.types.u32)
+            || scale.node.constant().is_none()
+        {
+            invalid();
+        }
+        let Some(scale) = crate::constant::mir_operand_get_const_val(fx, &scale.node) else {
+            invalid()
+        };
+        let scale = u64::from(scale.to_u32());
+        if scale > width || (scale == width && opcode.starts_with("llvm.smul")) {
+            invalid();
+        }
+        (&rest[..1], Some(scale))
+    } else {
+        (rest, None)
+    };
     let (other, shift) = if matches!(opcode, "llvm.fshl" | "llvm.fshr") {
         let [other, shift] = rest else { invalid() };
         validate(fx.monomorphize(shift.node.ty(fx.mir, tcx)), suffix);
@@ -153,6 +174,9 @@ fn rustle_direct_integer<'tcx>(
         let x = x.load_scalar(fx);
         let y = y.load_scalar(fx);
         let value = match opcode {
+            "llvm.smul.fix" | "llvm.umul.fix" | "llvm.smul.fix.sat" | "llvm.umul.fix.sat" => {
+                rustle_fixed_product(fx, x, y, scale.unwrap(), opcode)
+            }
             "llvm.fshl" | "llvm.fshr" => {
                 let shifts = shifts.unwrap();
                 let shift = if lanes.is_some() { shifts.value_lane(fx, index) } else { shifts };
@@ -236,4 +260,98 @@ fn rustle_direct_integer<'tcx>(
         };
         dst.write_cvalue(fx, CValue::by_val(value, dst.layout()));
     }
+}
+
+// Compute both halves before applying the scale, so neither precision nor
+// overflow information is lost. Use four 64-bit limbs for a 256-bit product.
+fn rustle_fixed_product(
+    fx: &mut FunctionCx<'_, '_, '_>,
+    x: Value,
+    y: Value,
+    scale: u64,
+    opcode: &str,
+) -> Value {
+    let signed = opcode.starts_with("llvm.smul");
+    let ty = fx.bcx.func.dfg.value_type(x);
+    let width = i64::from(ty.bits());
+    let scale = scale.cast_signed();
+    let shift = |fx: &mut FunctionCx<'_, '_, '_>, value, bits: i64, signed| {
+        let count = fx.bcx.ins().iconst(types::I32, bits);
+        if signed {
+            fx.bcx.ins().sshr(value, count)
+        } else {
+            fx.bcx.ins().ushr(value, count)
+        }
+    };
+    let low = fx.bcx.ins().imul(x, y);
+    let high = if ty == types::I128 {
+        let lower = |fx: &mut FunctionCx<'_, '_, '_>, v| {
+            let half = fx.bcx.ins().ireduce(types::I64, v);
+            fx.bcx.ins().uextend(types::I128, half)
+        };
+        let a = lower(fx, x);
+        let b = lower(fx, y);
+        let c = shift(fx, x, 64, false);
+        let d = shift(fx, y, 64, false);
+        let ab = fx.bcx.ins().imul(a, b);
+        let carry = shift(fx, ab, 64, false);
+        let bc = fx.bcx.ins().imul(b, c);
+        let s = fx.bcx.ins().iadd(bc, carry);
+        let carry = shift(fx, s, 64, false);
+        let rem = lower(fx, s);
+        let ad = fx.bcx.ins().imul(a, d);
+        let t = fx.bcx.ins().iadd(ad, rem);
+        let next = shift(fx, t, 64, false);
+        let cd = fx.bcx.ins().imul(c, d);
+        let top = fx.bcx.ins().iadd(cd, next);
+        let top = fx.bcx.ins().iadd(top, carry);
+        if signed {
+            let sx = shift(fx, x, 127, true);
+            let sy = shift(fx, y, 127, true);
+            let dx = fx.bcx.ins().band(sx, y);
+            let dy = fx.bcx.ins().band(sy, x);
+            let top = fx.bcx.ins().isub(top, dx);
+            fx.bcx.ins().isub(top, dy)
+        } else {
+            top
+        }
+    } else {
+        let wide = match ty {
+            types::I8 => types::I16,
+            types::I16 => types::I32,
+            types::I32 => types::I64,
+            types::I64 => types::I128,
+            _ => unreachable!(),
+        };
+        let a = clif_intcast(fx, x, wide, signed);
+        let b = clif_intcast(fx, y, wide, signed);
+        let product = fx.bcx.ins().imul(a, b);
+        let upper = shift(fx, product, width, false);
+        fx.bcx.ins().ireduce(ty, upper)
+    };
+    if scale == width {
+        return high;
+    }
+    let result = if scale == 0 {
+        low
+    } else {
+        let count = fx.bcx.ins().iconst(types::I32, width - scale);
+        let hi = fx.bcx.ins().ishl(high, count);
+        let lo = shift(fx, low, scale, false);
+        fx.bcx.ins().bor(hi, lo)
+    };
+    if !opcode.ends_with(".sat") {
+        return result;
+    }
+    let (min, max) = type_min_max_value(&mut fx.bcx, ty, signed);
+    let (extra, expected, limit) = if signed {
+        let negative = fx.bcx.ins().icmp_imm_s(IntCC::SignedLessThan, high, 0);
+        let limit = fx.bcx.ins().select(negative, min, max);
+        let expected = shift(fx, result, width - 1, true);
+        (shift(fx, high, scale, true), expected, limit)
+    } else {
+        (shift(fx, high, scale, false), min, max)
+    };
+    let fits = fx.bcx.ins().icmp(IntCC::Equal, extra, expected);
+    fx.bcx.ins().select(fits, result, limit)
 }
