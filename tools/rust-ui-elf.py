@@ -3,8 +3,10 @@ import re
 
 
 CASES = """
+abi/stack-probes.rs:x64
 attributes/fn-align-dyn.rs
 backtrace/backtrace.rs
+backtrace/std-backtrace.rs
 codegen/no-segfault-with-multiple-codegen-units.rs
 explicit-tail-calls/become-cast-return.rs
 explicit-tail-calls/become-indirect-return.rs
@@ -12,6 +14,8 @@ explicit-tail-calls/callee_is_track_caller.rs
 explicit-tail-calls/callee_is_track_caller_polymorphic.rs
 explicit-tail-calls/indirect.rs
 explicit-tail-calls/tailcc-no-signature-restriction.rs:x86_64
+extern/extern-vectorcall.rs:x64
+extern/lgamma-linkage.rs
 linkage-attr/linkage-attr-does-not-panic-llvm-issue-33992.rs
 linkage-attr/raw-dylib/elf/glibc-x86_64.rs
 linking/executable-no-mangle-strip.rs
@@ -19,6 +23,8 @@ linking/export-executable-symbols.rs
 panics/lsda-multiple-action.rs
 panics/panic-abort-backtrace-without-debuginfo.rs
 panics/unwind-force-no-unwind-tables.rs
+runtime/out-of-stack.rs
+runtime/signal-alternate-stack-cleanup.rs
 """.split()
 
 TAIL_CC = [
@@ -29,6 +35,25 @@ TAIL_CC = [
 ]
 
 
+VECTORCALL = [
+    "revisions: x64 x32",
+    "[x64]only-x86_64",
+    "[x32]only-x86",
+    "[x32]compile-flags: -Ctarget-feature=+sse2",
+]
+
+STACK_PROBES = [
+    "revisions: aarch64 x32 x64",
+    "[aarch64] only-aarch64",
+    "[x32] only-x86",
+    "[x64] only-x86_64",
+]
+
+
+def files(case):
+    return ["auxiliary/rust_test_helpers.c"] if case == "abi/stack-probes.rs:x64" else []
+
+
 def options(source, revision):
     lines = re.findall(r"^//@[ \t]*(.+)$", source.decode(), re.M)
     if "run-pass" not in lines:
@@ -37,9 +62,11 @@ def options(source, revision):
     year = "2015"
     targets = [line for line in lines if line.startswith(("revisions:", "["))]
     if targets or revision:
-        if targets != TAIL_CC or revision != "x86_64":
-            raise RuntimeError("Unexpected tail ABI revision")
-        flags.append("--cfg=x86_64")
+        if (targets, revision) not in (
+            (TAIL_CC, "x86_64"), (VECTORCALL, "x64"), (STACK_PROBES, "x64")
+        ):
+            raise RuntimeError("Unexpected ABI revision")
+        flags.append("--cfg=" + revision)
     for line in lines:
         if line == "edition: 2024":
             year = "2024"
@@ -65,6 +92,8 @@ def options(source, revision):
             "ignore-cross-compile", "ignore-csky", "ignore-fuchsia", "ignore-loongarch32",
             "ignore-loongarch64", "ignore-mips", "ignore-mips64", "ignore-msvc",
             "ignore-openbsd", "ignore-powerpc", "ignore-powerpc64", "ignore-riscv64",
+            "ignore-nto", "ignore-qnx", "ignore-ios", "ignore-tvos", "ignore-visionos",
+            "ignore-watchos", "ignore-ohos", "ignore-sgx", "ignore-vxworks",
             "ignore-wasm", "ignore-wasm32", "ignore-windows", "ignore-windows-gnu",
         }:
             raise RuntimeError("Unsupported ELF test directive")

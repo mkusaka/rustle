@@ -683,6 +683,20 @@ def valid_thread_output(name, stdout):
 
 
 def same_output(name, actual, expected):
+    if name == "abi/stack-probes.rs":
+        # The driver prints stderr from two separate child processes.
+        # OS thread IDs in the SIGSEGV handler differ on every invocation.
+        if len(actual) != 1 or len(expected) != 1 or actual[0][1] != expected[0][1]:
+            return False
+        outputs = []
+        for stdout, _ in (actual[0], expected[0]):
+            normalized, count = re.subn(
+                rb"^(thread '[^'\r\n]*' \()[0-9]+(\) has overflowed its stack)$",
+                rb"\1<tid>\2", stdout, flags=re.M)
+            if count != 2:
+                return False
+            outputs.append(normalized)
+        return outputs[0] == outputs[1]
     if name == "collections/hashmap/hashmap-debug-format.rs":
         # The fixture prints only when its first ordering check fails.
         reverse = b'Found {"two": 2, "one": 1}, but expected {"one": 1, "two": 2}\n'
@@ -804,7 +818,8 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
         binary = "ui_probe"
         if name in ("async-await/async-closures/type-name.rs", "typeck/type-name-intrinsic-usage-61894.rs",
                     "type/type-name-basic.rs", "const-generics/const-generic-type_name.rs",
-                    "macros/module-path-in-nested-modules.rs", "backtrace/backtrace.rs"):
+                    "macros/module-path-in-nested-modules.rs", "backtrace/backtrace.rs",
+                    "backtrace/std-backtrace.rs"):
             binary = Path(name).stem.replace("-", "_")
         library = rust_aux and name in rust_aux.get("LIBRARIES", ())
         target_header = "[lib]" if library else "[[bin]]"
@@ -842,7 +857,8 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
         else:
             env = environment(host, product, False)
         env.update(CARGO_INCREMENTAL="0", LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(logs / "loader"))
-        if ((case in AUXILIARY and name.startswith(("abi/", "macros/")))
+        if (name == "abi/stack-probes.rs"
+                or (case in AUXILIARY and name.startswith(("abi/", "macros/")))
                 or (rust_aux and "stage" in rust_aux and (name.startswith("abi/") or name == "proc-macro/macros-in-extern.rs"))):
             build_helpers(root, sources["auxiliary/rust_test_helpers.c"], env)
             flags.append("-Lnative=.")
