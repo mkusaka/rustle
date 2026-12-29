@@ -24,6 +24,15 @@ EXPECTED = {"hosted": 4, "features": 8, "shlex": 8, "cfg-if": 4, "autocfg": 21, 
 DEFAULT_PACKAGES = tuple(EXPECTED)
 # More expensive or hardware-specific suites require an explicit selection.
 OPTIONAL = {
+    "quote": ("1.0.45", "41f2619966050689382d2b44f664f4bc593e129785a36d6ee376ddf37259b924",
+              41, ["test", "--test", "test"]),
+    "proc-macro2": ("1.0.106", "8fd00f0bb2e90d81d1044c2b32617f68fcb9fa3bb7640c23e9c748e53fb30934",
+                    51, ["test", "--test", "test", "--features", "span-locations",
+                         "--test", "comments", "--test", "test_fmt"]),
+    "darling": ("0.20.11", "fc7f46116c46ff9ab3eb1597a45688b6715c6e628b5c133e288e709a29bcb4ee",
+                42, ["test", "--test", "from_meta", "--test", "happy_path", "--test", "flatten",
+                     "--test", "generics", "--test", "defaults", "--test", "from_variant",
+                     "--test", "hash_map"]),
     "anyhow": ("1.0.103", "2a4385e2e34eb35d6b3efe798b9eb88096925d87726c0798709bf56d9ed84af3",
                36, ["test", "--test", "test_autotrait", "--test", "test_boxed", "--test", "test_chain",
                     "--test", "test_context", "--test", "test_downcast", "--test", "test_fmt",
@@ -45,7 +54,8 @@ OPTIONAL = {
     "clru": ("0.6.3", "197fd99cb113a8d5d9b6376f3aa817f32c1078f2343b714fff7d2ca44fdf67d5",
              51, ["test"]),
 }
-DERIVES = {"anyhow": "thiserror-impl", "thiserror": "thiserror-impl", "serde_json": "serde_derive"}
+DERIVES = {"anyhow": "thiserror-impl", "thiserror": "thiserror-impl",
+           "serde_json": "serde_derive", "darling": "darling_macro"}
 for name, (version, checksum, count, command) in OPTIONAL.items():
     BENCH["PACKAGES"][name] = (version, checksum, [command])
     EXPECTED[name] = count
@@ -350,22 +360,25 @@ def validate(opts):
             elif name in OPTIONAL:
                 args = OPTIONAL[name][3]
             # memchr runs generated packed-pair tests after an optimized build.
-            script = name if ohm and name in ("anyhow", "serde_json") else None
+            script = name if ohm and name in ("anyhow", "serde_json", "quote", "proc-macro2") else None
             stdout, row = run(src, package_env, args, strict=opts.strict_host,
                               timeout=1800 if name == "memchr" else 900,
                               proc_macro=DERIVES.get(name) if ohm else None,
                               build_script=script)
             if name == "autocfg":
                 row["targets"] = ["lib", "no_std", "tests"]
-            elif name in DERIVES or name == "tempfile":
+            elif "--test" in args:
                 row["targets"] = [args[i + 1] for i, arg in enumerate(args) if arg == "--test"]
                 if ohm and name in DERIVES:
                     row["proc_macro_loaded"] = DERIVES[name]
                 if script:
                     row["build_script"] = script
-                if name == "serde_json":
-                    row["features"] = ["raw_value", "float_roundtrip"]
+                if "--features" in args:
+                    row["features"] = args[args.index("--features") + 1].split(",")
                 required = {
+                    "quote": ("test_quote_spanned_impl", "test_duplicate_name_repetition_no_copy"),
+                    "proc-macro2": ("test_use_span_after_invalidation - should panic", "source_text", "test_fmt_group"),
+                    "darling": ("recursive_flattening", "expansion", "parse_map"),
                     "serde_json": ("test_roundtrip_f64", "test_borrowed_raw_value", "test_json_stream_newlines"),
                     "anyhow": ("test_large_alignment", "test_boxed_thiserror", "test_null_pointer_optimization"),
                     "tempfile": ("test_rm_tempdir_threading", "dont_double_panic", "test_sparse_write_rollover"),

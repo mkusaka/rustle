@@ -18,7 +18,7 @@ with tempfile.TemporaryDirectory() as tmp:
     def run(*args):
         return subprocess.run(args, cwd=tmp, env=env, capture_output=True, timeout=120)
 
-    for invalid in (flags[:-1], flags[::2], [*flags, "-Zsanitizer-recover=address"],
+    for invalid in (flags[:-1], flags[::2], [*flags, "-Zsanitizer-recover=memory"],
                     [*flags, "-Ctarget-feature=+crt-static"]):
         result = run(*cmd, *invalid, "--emit=obj", "-o", "bad.o")
         if (not result.returncode or b"internal compiler error" in result.stderr
@@ -37,4 +37,13 @@ with tempfile.TemporaryDirectory() as tmp:
             if (report.returncode != 87 or b"AddressSanitizer: use-after-poison" not in report.stderr
                     or f"{mode.upper()} of size 8".encode() not in report.stderr):
                 raise SystemExit(f"Expected an 8-byte {mode} report at level {level}")
-        print(f"Verified libasan clean, exempt, read and write cases at level {level}")
+        recovered = run(*cmd, *flags, "-Zsanitizer-recover=address", f"-Copt-level={level}", "-o", "recover")
+        if recovered.returncode:
+            raise SystemExit(f"Failed to compile recovering libasan probe at level {level}")
+        for mode in ("read", "write"):
+            report = subprocess.run(["./recover", mode], cwd=tmp, capture_output=True, timeout=120,
+                                    env=dict(env, ASAN_OPTIONS="detect_leaks=0:halt_on_error=0"))
+            if (report.returncode or report.stderr.count(b"ERROR: AddressSanitizer: use-after-poison") != 1
+                    or f"{mode.upper()} of size 8".encode() not in report.stderr):
+                raise SystemExit(f"Expected one recoverable {mode} report at level {level}")
+        print(f"Verified libasan clean, exempt, fatal and recoverable accesses at level {level}")

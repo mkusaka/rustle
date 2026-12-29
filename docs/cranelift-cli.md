@@ -542,7 +542,9 @@ Functions marked `#[sanitize(address = "off")]` skip these checks.
 The implementation does not add stack or global redzones, instrument
 inline assembly or rebuild precompiled dependencies. Bulk memory calls
 depend on runtime interceptors. This mode cannot establish that all
-accesses are safe. Ignorelists and recovery are rejected.
+accesses are safe. Use `-Zsanitizer-recover=address` with
+`ASAN_OPTIONS=halt_on_error=0` to continue after an outlined check reports
+an error. The default callbacks terminate the process. Ignorelists are rejected.
 
 ## Optional system LeakSanitizer
 

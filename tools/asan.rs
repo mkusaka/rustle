@@ -1,6 +1,6 @@
 // Outlined checks for the system libasan ABI. Collect the original CLIF
 // accesses first, preserving the location of each instruction in the IR.
-fn rustle_address_checks(module: &mut dyn Module, func: &mut cranelift_codegen::ir::Function) {
+fn rustle_address_checks(module: &mut dyn Module, func: &mut cranelift_codegen::ir::Function, recover: bool) {
     use cranelift_codegen::cursor::{Cursor, FuncCursor};
     use cranelift_codegen::ir::{InstructionData as Data, Opcode};
     use cranelift_module::Linkage;
@@ -65,10 +65,11 @@ fn rustle_address_checks(module: &mut dyn Module, func: &mut cranelift_codegen::
     let mut hooks = [None, None];
     for (inst, base, offset, bytes, write) in accesses {
         let hook = *hooks[usize::from(write)].get_or_insert_with(|| {
-            let name = if write {
-                "__asan_storeN"
-            } else {
-                "__asan_loadN"
+            let name = match (write, recover) {
+                (false, false) => "__asan_loadN",
+                (true, false) => "__asan_storeN",
+                (false, true) => "__asan_loadN_noabort",
+                (true, true) => "__asan_storeN_noabort",
             };
             let id = module
                 .declare_function(name, Linkage::Import, &sig)

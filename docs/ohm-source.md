@@ -304,3 +304,25 @@ rustc loaded the serde_derive macro. The LLVM build runs in a separate
 target directory and must match the test names and outcomes.
 Branches starting with `ci/ohm-host-full-serde-` or a full driver build
 with `RUSTLE_OHM_SERDE=1` select this suite outside the isolated seed build.
+
+### Token streams and derive inputs
+
+The `ci/ohm-host-full-macros-` branch prefix selects a separate suite.
+To run it locally, use the same installed driver and nightly reference.
+
+```sh
+python3 tools/verify-cranelift.py --ohm "$OHM_DRIVER" --fetch --compare \
+  --control-host "$(rustc +nightly-2026-11-13 --print sysroot)" \
+  --package quote --package proc-macro2 --package darling
+```
+
+| Package | Selected tests | Checks |
+| --- | ---: | --- |
+| quote 1.0.45 | 41 | Token repetition, interpolation and spans |
+| proc-macro2 1.0.106 | 51 | Token parsing, comments, formatting and source spans with `span-locations` |
+| darling 0.20.11 | 42 | Derive input parsing with syn, generics, nested attributes and defaults |
+
+The installed compiler must load darling_macro during the darling build.
+The loader audit also checks that the quote and proc-macro2 build scripts
+ran. The selection excludes compiler diagnostic snapshots and network
+corpus tests. Syn is exercised through darling's published dependencies.

@@ -368,6 +368,12 @@ PY
         python3 "$tools/verify-cranelift.py" --ohm "$root" --control-host "$sysroot" \
             --compare --fetch --package serde_json || probe_failure serde_json
     fi
+    if [[ ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-macros-* ]]; then
+        for package in quote proc-macro2 darling; do
+            python3 "$tools/verify-cranelift.py" --ohm "$root" --control-host "$sysroot" \
+                --compare --fetch --package "$package" || probe_failure "$package"
+        done
+    fi
     if [[ ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-crates-* ]]; then
         # The comparison compiler must stay outside isolated seed builds.
         python3 "$tools/../tests/test_bench_ohm.py"
