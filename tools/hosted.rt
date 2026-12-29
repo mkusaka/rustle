@@ -77,7 +77,9 @@ fn one(words: &mut Input<'_>, quick: &mut flat::Backend) -> Option<Vec<u8>> {
                 match op {
                     1 => Rvalue::Operand(a),
                     2 => Rvalue::Unary(UnaryOp::Not, t, a),
-                    21 => Rvalue::Cast(t, types[dst as usize], a),
+                    // New encoders use 24 so old adapters cannot silently keep high bits.
+                    24 => Rvalue::TruncatingCast(t, types[dst as usize], a),
+                    21 => Rvalue::TruncatingCast(t, types[dst as usize], a),
                     _ => {
                         let b = Operand::Copy(words.below(n)?);
                         let operation = if op == 20 { BinaryOp::Mul(Mode::Wrapping) } else { binary(op)? };

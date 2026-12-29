@@ -34,6 +34,13 @@ def fixture():
         leaf(f"switch_i{width}", f"(a:i{width})->u8",
              "match a { -7 => 4, -1 => 1, 0 => 3, 45 => 2, _ => 17 }", f"x as i{width}")
 
+    # An ABI return can mask missing truncation. Observe the intermediate
+    # value through another cast or a comparison inside the Quick leaf.
+    leaf("sign_after_narrow", "(a:u64)->i64", "a as i8 as i64", "x")
+    leaf("compare_after_narrow", "(a:u64)->bool", "(a as u8) < 1", "x")
+    leaf("widen_unsigned", "(a:i8)->u64", "a as u16 as u64", "x as i8")
+    leaf("reinterpret_signed", "(a:u8)->i64", "a as i8 as i64", "x as u8")
+    leaf("reinterpret_unsigned", "(a:i16)->u64", "a as u16 as u64", "x as i16")
     leaf("choose", "(flag:bool,x:u8,y:i16,k:i32)->i64",
          "if flag { (x as i64) - (y as i64) } else { (k as i64) ^ -7 }",
          "x & 1 == 1, x as u8, y as i16, z as i32")
@@ -73,7 +80,7 @@ class MixedAbi(unittest.TestCase):
             stats, = [json.loads(s[8:]) for s in build.stderr.splitlines() if s.startswith("rustle: {")]
             self.assertTrue(stats["hosted"] and stats["llvm"])
             self.assertGreater(stats["llvm_items"], 0)
-            self.assertGreaterEqual(stats["rattle_functions"], 47)
+            self.assertGreaterEqual(stats["rattle_functions"], 52)
         proc = subprocess.run([folder / "app"], cwd=folder, capture_output=True, timeout=20, text=True)
         self.assertEqual(proc.returncode, 0)
         return proc.stdout.splitlines()
@@ -86,7 +93,7 @@ class MixedAbi(unittest.TestCase):
                 with self.subTest(optimization=optimization):
                     expected = self.run_fixture(folder, optimization, False)
                     actual = self.run_fixture(folder, optimization, True)
-                    self.assertEqual(len(expected), 80 * 47)
+                    self.assertEqual(len(expected), 80 * 52)
                     self.assertEqual(len(expected), len(actual))
                     for i, (lhs, rhs) in enumerate(zip(expected, actual)):
-                        self.assertEqual(lhs, rhs, f"sample {i // 47}")
+                        self.assertEqual(lhs, rhs, f"sample {i // 52}")

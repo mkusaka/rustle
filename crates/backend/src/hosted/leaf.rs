@@ -104,7 +104,7 @@ impl<'tcx> Encoder<'tcx> {
                     }
                     Rvalue::Cast(CastKind::IntToInt, operand, _) => {
                         let src = self.operand(operand)?;
-                        self.code.extend([21, dst, src]);
+                        self.code.extend([24, dst, src]);
                     }
                     Rvalue::BinaryOp(op, args) => {
                         let opcode = match op {
