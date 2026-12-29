@@ -1,6 +1,7 @@
 """Check installed native compiler and sysroot artifacts without executing them."""
 import argparse
 from collections import Counter
+import mmap
 import os
 from pathlib import Path
 import re
@@ -79,6 +80,38 @@ def guard_path(directory):
             stub.chmod(0o700)
 
 
+# Match actual symbol names, not diagnostic strings or Rust paths that
+# mention LLVM. These include common libLLVM exports and Itanium C++ names.
+LLVM_SYMBOL = re.compile(
+    rb"(?:LLVM(?:ContextCreate|ContextDispose|ModuleCreateWithName(?:InContext)?|"
+    rb"CreateTargetMachine|TargetMachineEmitTo(?:File|MemoryBuffer)|RunPasses|"
+    rb"InitializeX86(?:Target(?:Info|MC)?|AsmPrinter|AsmParser)|CreateBuilderInContext|"
+    rb"Build(?:Call2|Ret|Br)|ParseIRInContext|DisposeModule)|"
+    rb"_ZN[K]?4llvm(?:11LLVMContext|13TargetMachine|6Module|11PassBuilder)[0-9CD].*)"
+)
+
+
+def has_llvm_symbols(path):
+    # Skip the potentially large symbol dump for uninteresting files.
+    with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        if data.find(b"LLVM") < 0 and data.find(b"4llvm") < 0:
+            return False
+    found = False
+    with subprocess.Popen(["readelf", "-Ws", "--", path], stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, env=dict(os.environ, LC_ALL="C")) as proc:
+        for line in proc.stdout:
+            if found or (b"LLVM" not in line and b"4llvm" not in line):
+                continue
+            fields = line.split()
+            if (len(fields) >= 8 and fields[0][:-1].isdigit() and fields[0].endswith(b":")
+                    and fields[3] not in (b"FILE", b"SECTION")
+                    and LLVM_SYMBOL.fullmatch(fields[7].split(b"@", 1)[0])):
+                found = True
+        if proc.wait():
+            raise AuditError("Native symbol inspection failed")
+    return found
+
+
 def _inspect(path, problems):
     with path.open("rb") as stream:
         header = stream.read(8)
@@ -115,6 +148,8 @@ def _inspect(path, problems):
                             capture_output=True, env=dict(os.environ, LC_ALL="C"))
     if result.returncode or result.stderr or not SECTION.search(result.stdout):
         problems["readelf-failure"] += 1
+    elif has_llvm_symbols(path):
+        problems["llvm-symbol"] += 1
     # Include every member of an rlib, not only standalone objects. The
     # x32 ABI has the same machine number as the supported LP64 target.
     if any(value != HOST_FIELDS[key] for key, value in ELF_HEADER.findall(result.stdout)):

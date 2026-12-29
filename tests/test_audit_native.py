@@ -121,6 +121,22 @@ class NativeAudit(unittest.TestCase):
         (self.plugin.parent / "plugin.so.rustc-version").write_text("version")
         audit(host=self.host, portable=self.product)
 
+    def test_static_and_undefined_llvm_symbols(self):
+        build("gcc", "-x", "c", "-c", "-", "-o", self.std / "strings.o",
+              source='const char *LLVMContextCreateExample = "LLVMContextCreate";')
+        audit(host=self.host, portable=self.product)
+        build("gcc", "-x", "c", "-c", "-", "-o", self.plugin,
+              source="void LLVMContextCreate(void) {}")
+        build("gcc", "-x", "c", "-c", "-", "-o", self.std / "private.o",
+              source="extern void LLVMRunPasses(void); void invoke(void) { LLVMRunPasses(); }")
+        member = self.root / "private-member.o"
+        build("gcc", "-x", "c", "-c", "-", "-o", member,
+              source="void _ZN4llvm11LLVMContextC1Ev(void) {}")
+        build("gcc-ar", "crs", self.std / "libstd-test.rlib", member)
+        with self.assertRaises(AuditError) as caught:
+            audit(host=self.host, portable=self.product)
+        self.assertEqual(str(caught.exception), "Native artifact audit failed (llvm-symbol=3)")
+
     def test_nested_sections_and_dynamic_objects(self):
         embedded = self.root / "embedded.o"
         build("gcc", "-x", "assembler", "-c", "-", "-o", embedded, source="""
