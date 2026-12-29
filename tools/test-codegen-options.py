@@ -42,9 +42,9 @@ with tempfile.TemporaryDirectory() as tmp:
     for mode in ("packed", "unpacked"):
         split = f"-Csplit-debuginfo={mode}"
         output.unlink(missing_ok=True)
-        Path(tmp, "debug.args").write_text(f"-g\n{split}\n-Cdwarf-version=3\n")
-        for args in (["@debug.args"], ["-Cdebuginfo=limited", split, "--emit=obj", "-Cdwarf-version=3"],
-                     ["-Cdebuginfo=line-tables-only", split, "-Zsplit-dwarf-kind=single", "-Cdwarf-version=3"]):
+        Path(tmp, "debug.args").write_text(f"-g\n{split}\n-Cdwarf-version=6\n")
+        for args in (["@debug.args"], ["-Cdebuginfo=limited", split, "--emit=obj", "-Cdwarf-version=6"],
+                     ["-Cdebuginfo=line-tables-only", split, "-Zsplit-dwarf-kind=single", "-Cdwarf-version=6"]):
             result = subprocess.run([*cmd, *args], cwd=tmp, env=env, text=True,
                                     capture_output=True, timeout=60)
             if (result.returncode == 0 or output.exists() or list(Path(tmp).glob("*.dw[op]"))
@@ -59,7 +59,7 @@ with tempfile.TemporaryDirectory() as tmp:
     mixed = Path(tmp, "mixed")
     mixed.mkdir()
     result = subprocess.run([compiler, f"-Zcodegen-backend={backend}", "--crate-type=lib",
-                             "--emit=metadata,link", "-g", "-Csplit-debuginfo=packed", "-Cdwarf-version=3",
+                             "--emit=metadata,link", "-g", "-Csplit-debuginfo=packed", "-Cdwarf-version=6",
                              source, "--out-dir", mixed], cwd=tmp, env=env, text=True,
                             capture_output=True, timeout=60)
     if result.returncode == 0 or any(mixed.iterdir()) or "-Csplit-debuginfo=off" not in result.stderr:

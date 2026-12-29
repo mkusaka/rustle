@@ -1,4 +1,4 @@
-"""Emit split DWARF 4 and 5 for x86-64 Linux ahead-of-time objects."""
+"""Emit split DWARF 2 through 5 for x86-64 Linux ahead-of-time objects."""
 from pathlib import Path
 import sys
 
@@ -61,6 +61,24 @@ replace(module, "            entry.set(gimli::DW_AT_low_pc, AttributeValue::Addr
                 AttributeValue::Address(addr)
             };
             entry.set(gimli::DW_AT_low_pc, value);""")
+# Before DWARF 4 DW_AT_high_pc must be an address, not a byte count.
+anchor = "            let entry = debug_context.dwarf.unit.get_mut(entry_id);"
+replace(module, anchor, "            let absolute_end = debug_context.dwarf.unit.version() < 4;\n" + anchor)
+replace(module, """            // Using Udata for DW_AT_high_pc requires at least DWARF4
+            entry.set(gimli::DW_AT_high_pc, AttributeValue::Udata(u64::from(end)));""", """            let high_pc = if absolute_end {
+                let Address::Symbol { symbol, addend } = addr else { unreachable!() };
+                let end_addr = Address::Symbol { symbol, addend: addend + i64::from(end) };
+                if debug_context.split.is_some() {
+                    let slot = debug_context.addresses.len();
+                    debug_context.addresses.push(end_addr);
+                    AttributeValue::Udata(slot as u64)
+                } else {
+                    AttributeValue::Address(end_addr)
+                }
+            } else {
+                AttributeValue::Udata(u64::from(end))
+            };
+            entry.set(gimli::DW_AT_high_pc, high_pc);""")
 emit = "debuginfo/emit.rs"
 replace(emit, "pub(crate) fn emit(&mut self, product: &mut ObjectProduct) {",
         "pub(crate) fn emit(&mut self, product: &mut ObjectProduct) -> std::io::Result<()> {")
@@ -75,7 +93,7 @@ replace(emit, anchor, anchor + """
             split_header(&mut bytes, gimli::DW_UT_skeleton)?;
             info.write(&bytes).unwrap();
             let abbrev = &mut sections.debug_abbrev.writer;
-            let bytes = split_abbrev(abbrev.slice(), true, true)?;
+            let bytes = split_abbrev(abbrev.slice(), 5, true)?;
             abbrev.take();
             abbrev.write(&bytes).unwrap();
         }

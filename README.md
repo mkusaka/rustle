@@ -235,7 +235,7 @@ The Cargo wrapper checks the backend version before enabling each option.
   protection claim requires rebuilding the dependencies and sysroot too.
 
 With debug information enabled, `-Csplit-debuginfo=unpacked` stores
-GNU DWARF 4 or DWARF 5 units in separate `.dwo` files. The `packed` mode
+GNU DWARF 2–4 or DWARF 5 units in separate `.dwo` files. The `packed` mode
 lets rustc combine them into a `.dwp` alongside the executable. Both support
 `-Zsplit-dwarf-kind=single`, which keeps the units inside object files
 until packaging. Other DWARF versions and older Cranelift builds require

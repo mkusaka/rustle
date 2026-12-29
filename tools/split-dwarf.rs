@@ -12,8 +12,9 @@ fn split_header(info: &mut [u8], kind: gimli::DwUt) -> std::io::Result<()> {
 
 // Split CUs use address indices. Gimli emits ULEB128 for
 // DW_FORM_udata, exactly the required payload. Rewrite only the abbreviation
-// forms for low_pc attributes. All DIE offsets and unit references stay valid.
-fn split_abbrev(mut bytes: &[u8], v5: bool, skeleton: bool) -> std::io::Result<Vec<u8>> {
+// forms for PC attributes. All DIE offsets and unit references stay valid.
+fn split_abbrev(mut bytes: &[u8], version: u16, skeleton: bool) -> std::io::Result<Vec<u8>> {
+    let v5 = version == 5;
     fn take(bytes: &mut &[u8]) -> std::io::Result<u64> {
         let mut result = 0;
         for shift in (0..35).step_by(7) {
@@ -51,7 +52,10 @@ fn split_abbrev(mut bytes: &[u8], v5: bool, skeleton: bool) -> std::io::Result<V
             if v5 && name == u64::from(gimli::DW_AT_GNU_dwo_id.0) {
                 continue;
             }
-            if !skeleton && name == u64::from(gimli::DW_AT_low_pc.0) {
+            if !skeleton
+                && (name == u64::from(gimli::DW_AT_low_pc.0)
+                    || (version < 4 && name == u64::from(gimli::DW_AT_high_pc.0)))
+            {
                 if form != u64::from(gimli::DW_FORM_udata.0) {
                     return Err(std::io::Error::other("unexpected split address form"));
                 }
@@ -130,9 +134,9 @@ impl DebugContext {
         let mut sections = Sections::new(EndianVec::new(self.endian));
         full.write(&mut sections)
             .map_err(|err| Error::other(err.to_string()))?;
-        let abbrev = split_abbrev(sections.debug_abbrev.slice(), v5, false)?;
+        let abbrev = split_abbrev(sections.debug_abbrev.slice(), encoding.version, false)?;
         let mut info = sections.debug_info.take();
-        // DWARF32 v4 header (11 bytes), root abbreviation 1, reserved ID.
+        // DWARF32 v2–4 header (11 bytes), root abbreviation 1, reserved ID.
         if v5 {
             split_header(&mut info, gimli::DW_UT_split_compile)?;
         } else if info.get(11..20) != Some(&[1, 0, 0, 0, 0, 0, 0, 0, 0]) {

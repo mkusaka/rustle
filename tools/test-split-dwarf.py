@@ -29,9 +29,9 @@ def run(*args):
                           text=True, capture_output=True).stdout
 
 
-for version, mode, kind in product((4, 5), ("unpacked", "packed"), ("split", "single")):
-    addr = "DW_AT_GNU_addr_base" if version == 4 else "DW_AT_addr_base"
-    opcode = "DW_OP_GNU_addr_index" if version == 4 else "DW_OP_addrx"
+for version, mode, kind in product((2, 3, 4, 5), ("unpacked", "packed"), ("split", "single")):
+    addr = "DW_AT_GNU_addr_base" if version < 5 else "DW_AT_addr_base"
+    opcode = "DW_OP_GNU_addr_index" if version < 5 else "DW_OP_addrx"
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "split_probe.rs").write_text(source)
@@ -50,7 +50,7 @@ for version, mode, kind in product((4, 5), ("unpacked", "packed"), ("split", "si
             index = (root / "index.bin").read_bytes()
             fmt, _, count, slots = struct.unpack_from("<4I", index)
             signatures = struct.unpack_from(f"<{slots}Q", index, 16)
-            if (fmt != (2 if version == 4 else 5) or count != len(expected)
+            if (fmt != (2 if version < 5 else 5) or count != len(expected)
                     or sorted(filter(None, signatures)) != sorted(int(x, 16) for x in expected)):
                 raise SystemExit("Packed compilation unit index does not match skeletons")
         else:

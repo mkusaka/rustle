@@ -27,10 +27,10 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
         {
             #[allow(rustc::bad_opt_access)]
             let dwarf = cg.dwarf_version.or(z.dwarf_version).unwrap_or(sess.target.default_dwarf_version);
-            if !matches!(dwarf, 4 | 5)
+            if !(2..=5).contains(&dwarf)
                 || sess.opts.target_triple.to_string() != "x86_64-unknown-linux-gnu"
             {
-                sess.dcx().fatal("Cranelift needs DWARF 4 or 5. Use -Csplit-debuginfo=off");
+                sess.dcx().fatal("Cranelift needs DWARF 2 through 5. Use -Csplit-debuginfo=off");
             }
         }
         for (requested, flag) in [
