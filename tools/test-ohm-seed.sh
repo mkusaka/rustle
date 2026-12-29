@@ -50,7 +50,25 @@ status=0
 "${clean[@]}" "${trace[@]}" PATH="$guard:/usr/bin:/bin" RUSTLE_HOST_SEED="$seed" \
     "$tools/check-ohm-build.sh" --driver "$src" "$out" >build.log 2>&1 || status=$?
 check_guard
-(( status == 0 )) || fail 'Isolated Ohm driver build or verification failed'
+# Report only compiler error codes and fixed stage names, never raw
+# diagnostic text, build paths or command lines.
+if (( status != 0 )); then
+    python3 - <<'PY'
+from pathlib import Path
+import re
+
+log = Path("build.log").read_text(errors="replace")
+for marker in ("Ohm sysroot routing passed", "Ohm driver and no_core object passed",
+               "Verified Ohm driver, Cranelift and Rustle plugin identity",
+               "Ohm driver, relink markers and native std program passed",
+               "Ohm Rustle plugin passed", "Ohm Cargo run and test passed"):
+    if marker in log:
+        print(marker)
+for code in sorted(set(re.findall(r"^error\[(E[0-9]{4})\]", log, re.M))):
+    print("compiler error", code)
+PY
+    fail 'Isolated Ohm driver build or verification failed'
+fi
 
 # Probe the installed tools with no seed on PATH or in the library search
 # path. Nested smoke tests can run their own loader audits, so capture
