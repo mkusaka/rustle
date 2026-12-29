@@ -14,6 +14,76 @@ ROOT = Path(__file__).resolve().parents[1]
 environment = runpy.run_path(str(ROOT / "tools/check-portable-edits.py"))["environment"]
 
 
+def check_profile_watch(host, product, *, late=False):
+    # Once configured, only the profile in the normally ignored Cargo output
+    # tree changes. Exercise warm discovery and adding the first config.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        project = root / "workspace"
+        (project / "member/src").mkdir(parents=True)
+        (project / "Cargo.toml").write_text(
+            '[workspace]\nresolver="2"\nmembers=["member"]\n'
+            '[profile.training]\ninherits="dev"\nincremental=false\ndebug=0\n')
+        (project / "member/Cargo.toml").write_text(
+            '[package]\nname="sample_check"\nversion="0.1.0"\nedition="2024"\n')
+        (project / "member/src/lib.rs").write_text(
+            '#[test]\nfn check(){assert_eq!(std::hint::black_box(7), 7);}\n')
+        profile = project / "target/samples input.prof"
+        profile.parent.mkdir()
+        valid = "choose:2001:10\n 2: 2000\n 4.0: 1\n"
+        profile.write_text(valid)
+        env = environment(host, product, False)
+        (project / ".cargo").mkdir()
+        config = project / ".cargo/config.toml"
+        contents = ("[target.'cfg(unix)']\nrustflags=" +
+                    json.dumps(["-C", f"profile-sample-use={profile}"]) + "\n")
+        if late:
+            env["CARGO_HOME"] = str(root / "cargo-home")
+        else:
+            config.write_text(contents)
+        env.update(CARGO_INCREMENTAL="0", LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(root / "loader"))
+        cargo = host / "bin/cargo"
+        subprocess.run([cargo, "generate-lockfile", "--offline"], cwd=project, env=env,
+                       check=True, capture_output=True, timeout=60)
+        # A fresh unit need not call the wrapper again when watch starts.
+        subprocess.run([cargo, "rustle", "test", "--workspace", "--lib", "--profile",
+                        "training", "--offline", "--locked"], cwd=project, env=env,
+                       check=True, capture_output=True, timeout=90)
+        log = root / "events"
+        with log.open("w") as out:
+            watch = subprocess.Popen(
+                [cargo, "rustle", "watch", "--run-tests", "--workspace", "--lib",
+                 "--profile", "training", "--offline", "--locked"],
+                cwd=project, env=env, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+
+            def expect(status, count=1):
+                deadline = time.monotonic() + 90
+                while watch.poll() is None and time.monotonic() < deadline:
+                    events = log.read_text(errors="replace")
+                    if events.count(f"cargo test exit status: {status}") >= count:
+                        return events
+                    time.sleep(0.05)
+                raise SystemExit(f"Missing workspace sample watch status {status}")
+
+            try:
+                expect(0)
+                if late:
+                    config.write_text(contents)
+                    expect(0, count=2)
+                staged = profile.with_suffix(".tmp")
+                staged.write_text(valid.replace("4.0:", "4.1:"))
+                stamp = time.time() + 2
+                os.utime(staged, (stamp, stamp))
+                staged.replace(profile)
+                if "Invalid sample text profile" not in expect(101):
+                    raise SystemExit("Failed to revalidate workspace sample profile")
+            finally:
+                if watch.poll() is None:
+                    os.killpg(watch.pid, signal.SIGTERM)
+                watch.wait(timeout=15)
+        runpy.run_path(str(ROOT / "tools/verify-cranelift.py"))["audit_loader"](root, strict=True)
+
+
 def check(host, product):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -107,3 +177,5 @@ if __name__ == "__main__":
     parser.add_argument("--portable", type=Path, default=ROOT / "target/portable")
     args = parser.parse_args()
     check(args.host.resolve(strict=True), args.portable.resolve(strict=True))
+    check_profile_watch(args.host.resolve(strict=True), args.portable.resolve(strict=True))
+    check_profile_watch(args.host.resolve(strict=True), args.portable.resolve(strict=True), late=True)

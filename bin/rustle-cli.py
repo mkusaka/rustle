@@ -318,11 +318,6 @@ def native_lto_args(flags):
     while i < len(flags):
         flag = flags[i]
         i += 1
-        if flag == "--doctest-build-arg":
-            yield flag
-            yield flags[i]
-            i += 1
-            continue
         value = codegen_arg(flag)
         if value is not None:
             prefix = flag[:len(flag) - len(value)]
@@ -354,11 +349,12 @@ def clif_flags(flags, env, *, rustdoc=False):
             and flags[2:4] == ["--crate-type=lib", "--out-dir"]
             and flags[5] == "--emit=llvm-ir" and flags[-1] == "-"):
         flags[5] = "--emit=obj=/dev/null"
-    target, native_lto = check_clif_flags(flags, env, rustdoc=rustdoc)
+    nested = []
     if rustdoc:
-        # rustdoc appends these options to the child compiler's command
-        # line. Check them as one argv to catch split -C and -Z values.
-        nested = []
+        # generate_args_file appends build args after all inherited -C / -Z
+        # options. Separate them first so a split child flag cannot be
+        # mistaken for an option on rustdoc itself.
+        outer = []
         args = iter(flags)
         for arg in args:
             if arg == "--doctest-build-arg":
@@ -368,15 +364,26 @@ def clif_flags(flags, env, *, rustdoc=False):
                 nested.append(value)
             elif arg.startswith("--doctest-build-arg="):
                 nested.append(arg.partition("=")[2])
-        check_clif_flags(nested, env)
+            else:
+                outer.append(arg)
+        flags[:] = outer
+    target, native_lto = check_clif_flags(flags, env, rustdoc=rustdoc)
+    if nested:
+        _, child_lto = check_clif_flags(nested, env)
+        # Either stream may add the LTO request or the redundant negative
+        # bitcode setting. Validate both before removing any argument.
+        native_lto |= child_lto
     if native_lto:
         flags[:] = native_lto_args(flags)
+        nested = list(native_lto_args(nested))
+    flags.extend("--doctest-build-arg=" + value for value in nested)
     probe = any(f in ("-vV", "-V", "--version", "--print") or f.startswith("--print=")
                 for f in flags)
     backend = env["RUSTLE_CLIF_BACKEND"]
     if env.get("RUSTLE_CLIF_PANIC") == "abort":
         flags.extend(["-Cpanic=abort", "-Zpanic-abort-tests"])
     if not rustdoc and target and not probe:
+        remember_profiles(flags, env)
         env["RUSTLE_HOSTED"] = "1"
         backend = env["RUSTLE_BACKEND"]
         if option(flags, "--crate-type") in ("lib", "rlib"):
@@ -775,7 +782,106 @@ def bare_project(metadata, flags):
     return found
 
 
-def plan(command, args, env):
+def profile_inputs(env, metadata):
+    # Cargo resolves relative rustflags paths from each package directory.
+    # Follow explicitly selected inputs even under target/ or outside the tree.
+    for name in ("CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS",
+                 "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS"):
+        if name in env:
+            separator = "\x1f" if name.startswith("CARGO_ENCODED_") else " "
+            break
+    else:
+        return set()
+    paths = set()
+    for path in profile_args(filter(None, env[name].split(separator))):
+        if path.is_absolute():
+            paths.add(path)
+        else:
+            paths.update(Path(p["manifest_path"]).parent / path for p in metadata["packages"])
+    return paths
+
+
+def profile_args(flags):
+    flags = iter(flags)
+    for arg in flags:
+        option = codegen_arg(arg)
+        if option is None:
+            continue
+        key, _, value = (option or next(flags, "")).partition("=")
+        if value and key.replace("_", "-") in ("profile-use", "profile-sample-use"):
+            yield Path(value)
+
+
+def profile_stamp(path):
+    try:
+        st = path.stat()
+        return [st.st_dev, st.st_ino, *divmod(st.st_mtime_ns, 1_000_000_000)]
+    except (OSError, ValueError):
+        return None
+
+
+def profile_directory(out, workspace):
+    key = hashlib.sha256(os.fsencode(workspace) + b"\0" + os.fsencode(out)).hexdigest()
+    return Path(out) / ".rustle-profiles" / key
+
+
+def remember_profiles(flags, env):
+    # Record only final target arguments after Cargo applied its cfg and
+    # config merges. Keep the index in the private target, even for warm builds.
+    registry = env.get("RUSTLE_WATCH_PROFILES")
+    package = env.get("CARGO_MANIFEST_DIR")
+    if not registry or not package:
+        return
+    directory = Path(registry)
+    inputs = {str(path.absolute()): profile_stamp(path) for path in profile_args(flags)}
+    if not inputs and not directory.exists():
+        return
+    file = directory / (hashlib.sha256(os.fsencode(package)).hexdigest() + ".json")
+    if not inputs:
+        file.unlink(missing_ok=True)
+        return
+    try:
+        if json.loads(file.read_bytes()) == inputs:
+            return
+    except (OSError, ValueError):
+        pass
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as tmp:
+        json.dump(inputs, tmp)
+    Path(tmp.name).replace(file)
+
+
+class ProfileRegistry:
+    def __init__(self, directory):
+        self.directory = Path(directory) if directory else None
+        self.stamp = None
+        self.inputs = {}
+        self.generation = 0
+        self.poll()
+
+    def poll(self):
+        if self.directory is None:
+            return 0
+        stamp = profile_stamp(self.directory)
+        if self.stamp != stamp:
+            self.stamp = stamp
+            inputs = {}
+            for file in self.directory.glob("*.json"):
+                try:
+                    data = json.loads(file.read_bytes())
+                except (OSError, ValueError):
+                    continue
+                if isinstance(data, dict):
+                    inputs.update(data)
+            self.inputs = {name: self.inputs.get(name, old) for name, old in inputs.items()}
+        current = {name: profile_stamp(Path(name)) for name in self.inputs}
+        if current != self.inputs:
+            self.inputs = current
+            self.generation += 1
+        return self.generation
+
+
+def plan(command, args, env, watch_inputs=None):
     split = args.index("--") if "--" in args else len(args)
     flags, tail = args[:split], args[split:]
     if any(env.get(k) for k in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
@@ -880,6 +986,8 @@ def plan(command, args, env):
         metadata = workspace_metadata()
     if command == "rustc":
         check_clif_flags(tail[1:], env)
+    if watch_inputs is not None and requested == "cranelift":
+        watch_inputs.update(profile_inputs(env, metadata))
     base = option(flags, "--target-dir") or metadata["target_directory"]
     if "--target-dir" in flags:
         index = flags.index("--target-dir")
@@ -896,6 +1004,10 @@ def plan(command, args, env):
     # Dash removes non-shell identifiers such as CARGO_BIN_EXE_my-program.
     # Preserve Cargo's complete environment on the way to hosted libtest.
     wrapper_path = Path(__file__).resolve() if hosted else ROOT / "bin/rustle-wrapper"
+    if requested == "cranelift":
+        env.pop("RUSTLE_WATCH_PROFILES", None)
+        if "RUSTFLAGS" not in env and "CARGO_ENCODED_RUSTFLAGS" not in env:
+            env["RUSTLE_WATCH_PROFILES"] = str(profile_directory(out, metadata["workspace_root"]))
     if requested == "cranelift" and "RUSTLE_RUSTC_PROXY" in env:
         # Build scripts may invoke $RUSTC without Cargo's outer wrapper.
         env["RUSTC"] = env["RUSTLE_RUSTC_PROXY"]
@@ -910,7 +1022,7 @@ def plan(command, args, env):
     return cmd, Path(metadata["workspace_root"]), Path(metadata["target_directory"])
 
 
-def fingerprint(root, excludes):
+def fingerprint(root, excludes, inputs=()):
     values = []
     for directory, dirs, files in os.walk(root):
         path = Path(directory)
@@ -923,16 +1035,27 @@ def fingerprint(root, excludes):
                     values.append((p, st.st_mtime_ns, st.st_size))
             except FileNotFoundError:
                 pass
+    for path in sorted(inputs):
+        try:
+            st = path.stat()
+            values.append((path, st.st_dev, st.st_ino, st.st_mtime_ns))
+        except OSError:
+            values.append((path, None))
     return values
 
 
-def watch(cmd, root, excludes, env):
+def watch(cmd, root, excludes, env, inputs=()):
+    registry = ProfileRegistry(env.get("RUSTLE_WATCH_PROFILES"))
+
+    def snapshot():
+        return fingerprint(root, excludes, inputs), registry.poll()
+
     previous = None
     while True:
-        state = fingerprint(root, excludes)
+        state = snapshot()
         if state != previous:
             time.sleep(0.1)
-            previous = fingerprint(root, excludes)
+            previous = snapshot()
             if env.get("RUSTLE_ENGINE") == "cranelift":
                 check_inline_configs(cmd[:cmd.index("--")] if "--" in cmd else cmd)
             if cmd[1] == "run":
@@ -941,7 +1064,7 @@ def watch(cmd, root, excludes, env):
                         while child.poll() is None:
                             time.sleep(0.1)
                             executable = Path(f"/proc/{child.pid}/exe")
-                            if (fingerprint(root, excludes) != previous and
+                            if (snapshot() != previous and
                                     executable.resolve().is_relative_to(env["CARGO_TARGET_DIR"])):
                                 child.kill()
                                 break
@@ -978,9 +1101,10 @@ def main(args):
         os.execvp(driver, [driver, command, *rest])
     if command not in ("build", "check", "doc", "rustc", "rustdoc", "run", "watch", "test", "bench", "nextest"):
         raise Error(f"unsupported command {command}; see cargo rustle help")
-    cmd, root, target = plan(command, rest, env)
+    inputs = set() if command == "watch" else None
+    cmd, root, target = plan(command, rest, env, inputs)
     if command == "watch":
-        watch(cmd, root, {target, Path(env["CARGO_TARGET_DIR"])}, env)
+        watch(cmd, root, {target, Path(env["CARGO_TARGET_DIR"])}, env, inputs)
     else:
         os.execvpe(cmd[0], cmd, env)
 

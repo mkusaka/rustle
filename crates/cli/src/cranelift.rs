@@ -238,7 +238,7 @@ pub fn configure(
 
 // rustc's getopts accepts clustered short options (-OgC...), and also
 // accepts a one-character name with long-option syntax (--Z=...).
-fn codegen_arg(arg: &str) -> Option<&str> {
+pub(super) fn codegen_arg(arg: &str) -> Option<&str> {
     if let Some(long) = arg.strip_prefix("--") {
         let (key, value) = long.split_once('=').unwrap_or((long, ""));
         return matches!(key, "codegen" | "C" | "Z").then_some(value);
@@ -617,6 +617,7 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
     let mut cmd = Command::new(compiler);
     let mut backend = env::var("RUSTLE_CLIF_BACKEND")?;
     if target.is_some() && !probe {
+        super::watch::profiles::record(flags)?;
         cmd.env("RUSTLE_HOSTED", "1");
         backend = env::var("RUSTLE_BACKEND")?;
         if matches!(option(flags, "--crate-type")?, Some("lib" | "rlib")) {

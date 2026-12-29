@@ -406,9 +406,11 @@ python3 tools/xray.py -o trace.json -- cargo +rustle test --offline --manifest-p
 The runner adds `--cfg=rustle_native_trace` and a GCC-built collector to
 Cargo and doctest builds. Open the resulting Trace Event JSON in a local
 viewer. Each instant event carries a symbol, a monotonic timestamp, a
-process and thread ID, and a category (`entry`, `return` or `tail`). A panic
-can leave a function without a return event. A self tail call lowered to
-a loop stays in the same function. Build scripts can contribute events.
+process and thread ID, and a category (`entry`, `return`, `tail` or `unwind`).
+The `unwind` event records a MIR cleanup resuming exception propagation
+after local drops. The unwinder can skip frames without cleanup, so an
+entry may have no matching exit. A self tail call lowered to a loop stays
+in the same function. Build scripts can contribute events.
 
 Instrumentation covers emitted MIR functions, excluding naked functions
 and `#[instrument_fn = "off"]`. Prebuilt dependencies and inlined calls
@@ -634,6 +636,15 @@ that command queues another run. A failed test or compilation keeps the
 watcher alive. Each run prints Cargo's exit status. Use either `--run`
 or `--run-tests`. Arguments after `--` are forwarded to the test harness.
 Tests that write files under watched directories can trigger another run.
+Watch also checks `-Cprofile-use` and `-Cprofile-sample-use` inputs outside
+the workspace or under `target/`. For flags from Cargo configuration,
+the compiler wrapper records the selected paths and file timestamps in
+`.rustle-profiles` inside the local Rustle target directory so warm builds
+can pick them up too. Records are scoped to the workspace and target paths.
+Like Cargo dep-info they can contain absolute paths, so exclude build output
+when archiving project sources. Cargo resolves relative profile paths
+from each package directory. Give replacements a newer modification time
+so Cargo notices the update when the watcher wakes it.
 
 On Linux the native watcher keeps directory watches across file edits.
 With `--run` or `--run-tests`, a single `IN_CLOSE_WRITE` event starts the

@@ -14,6 +14,67 @@ import unittest
 from test_hosted import ROOT, PLUGIN, CLI, NIGHTLY
 
 
+class WatchProfiles(unittest.TestCase):
+    def test_watch_final_cargo_config_inputs(self):
+        cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            records = cli["profile_directory"](root / "target", root)
+            self.assertNotEqual(records, cli["profile_directory"](root / "target", root / "moved"))
+            self.assertNotEqual(records, cli["profile_directory"](root / "copied", root))
+            env = {"RUSTLE_WATCH_PROFILES": str(records), "CARGO_MANIFEST_DIR": str(root)}
+            cold = cli["ProfileRegistry"](records)
+            profile = root / "samples input"
+            profile.write_text("valid")
+            cli["remember_profiles"](["-C", f"profile-sample-use={profile}"], env)
+            self.assertEqual(cold.poll(), 0)
+            stamp = cli["profile_stamp"](records)
+            cli["remember_profiles"](["-C", f"profile-sample-use={profile}"], env)
+            self.assertEqual(cli["profile_stamp"](records), stamp)
+            warm = cli["ProfileRegistry"](records)
+            other = profile.with_name("new")
+            other.write_text("other")
+            self.assertEqual(warm.poll(), 0)
+            other.replace(profile)
+            self.assertEqual(cold.poll(), 1)
+            self.assertEqual(warm.poll(), 1)
+            cli["remember_profiles"]([], env)
+            profile.unlink()
+            self.assertEqual(warm.poll(), 1)
+
+    def test_input_outside_workspace_members(self):
+        cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "target").mkdir()
+            packages = []
+            for member in ("first", "second"):
+                (root / member).mkdir()
+                packages.append({"manifest_path": str(root / member / "Cargo.toml")})
+            metadata = {"packages": packages}
+            profile = root / "target" / "samples input"
+            env = {"RUSTFLAGS": "-Cprofile-use=ignore",
+                   "CARGO_ENCODED_RUSTFLAGS": "-C\x1fprofile_sample_use=../target/samples input"}
+            inputs = cli["profile_inputs"](env, metadata)
+            self.assertEqual(len(inputs), 2)
+            self.assertEqual({p.resolve() for p in inputs}, {profile})
+            self.assertEqual(cli["profile_inputs"]({"RUSTFLAGS": f"-Cprofile-use={root}/data"}, metadata),
+                             {root / "data"})
+
+            def state():
+                return cli["fingerprint"](root, set(), inputs)
+
+            before = state()
+            profile.write_text("first")
+            self.assertNotEqual(before, state())
+            before = state()
+            other = profile.with_name("new")
+            other.write_text("other")
+            self.assertEqual(before, state())
+            other.replace(profile)
+            self.assertNotEqual(before, state())
+
+
 class RustdocFlags(unittest.TestCase):
     def test_bare_rustdoc_uses_the_same_backend(self):
         cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
@@ -68,6 +129,30 @@ class RustdocFlags(unittest.TestCase):
                     self.assertEqual(result.returncode, 0)
                     self.assertTrue("-Zcodegen-backend=" + str(plugin.resolve()) in result.stdout.splitlines())
                     self.assertTrue("-Clinker-features=-lld" in result.stdout.splitlines())
+
+    def test_doctest_lto_options(self):
+        cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
+        env = dict(RUSTLE_CLIF_BACKEND="clif",
+                   RUSTLE_CLIF_VERSION="Cranelift version: X (rustle-lto-v1)")
+        arg = "--doctest-build-arg"
+        for outer, inner in [(["-Cembed-bitcode=no"], ["-C", "lto=thin"]),
+                             (["-Clto=fat"], ["-C", "embed_bitcode=off"]),
+                             ([], ["-Clto=thin", "--codegen=embed-bitcode=no"])]:
+            for split in (False, True):
+                with self.subTest(outer=outer, inner=inner, split=split):
+                    args = ["--test", *outer]
+                    for item in [*inner, "--cfg=example"]:
+                        args.extend([arg, item] if split else [arg + "=" + item])
+                    cli["clif_flags"](args, env, rustdoc=True)
+                    self.assertFalse(any("embed-bitcode=" in s or "embed_bitcode=" in s for s in args))
+                    self.assertTrue(any("lto=" in s for s in args))
+                    self.assertTrue(any("--cfg=example" in s for s in args))
+        args = ["--test", arg + "=-Cembed-bitcode=no", arg + "=-Clto=off"]
+        cli["clif_flags"](args, env, rustdoc=True)
+        self.assertIn(arg + "=-Cembed-bitcode=no", args)
+        for bad in ("-Cembed-bitcode=yes", "-Zcodegen-backend=llvm", "--emit=llvm-ir"):
+            with self.subTest(bad=bad), self.assertRaises(cli["Error"]):
+                cli["clif_flags"](["--test", "-Clto=fat", arg + "=" + bad], env, rustdoc=True)
 
     def test_child_compiler_options(self):
         cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
@@ -1041,7 +1126,9 @@ fn unwind() { panic!("expected"); }
         for mode, python in (("thin", "0"), ("true", "1")):
             with self.subTest(mode=mode, python=python):
                 env = dict(CARGO_PROFILE_RELEASE_LTO=mode, RUSTLE_PYTHON=python,
-                           RUSTFLAGS="-Cembed-bitcode=no", RUSTDOCFLAGS="-C embed_bitcode=off")
+                           RUSTFLAGS="-Cembed-bitcode=no",
+                           RUSTDOCFLAGS="-C embed_bitcode=off -Zunstable-options "
+                                        "--doctest-build-arg=-Cembed-bitcode=no")
                 run = self.invoke("run", "--release", **env)
                 self.assertEqual(run.stdout.strip(), "38")
                 self.assertTrue("inlined a CLIF LTO leaf" in run.stderr)

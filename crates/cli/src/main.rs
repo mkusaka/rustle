@@ -910,6 +910,13 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         cmd.env("RUSTLE_MIR_OUT", path);
     }
     let out = base.join("rustle").join(format!("{:016x}", key.finish()));
+    if clif && !watching {
+        let root = workspace
+            .as_ref()
+            .and_then(|data| data["workspace_root"].as_str())
+            .map(Path::new);
+        watch::profiles::configure(&mut cmd, &out, root);
+    }
     if !from_cargo {
         // Cargo fingerprints rustup's proxy by joining this name to the
         // toolchains directory. Short aliases force repeated compiler probes.
@@ -1014,6 +1021,11 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     if watching {
         let manifest =
             Path::new(option(flags, "--manifest-path")?.unwrap_or("Cargo.toml")).canonicalize()?;
+        let profiles = if clif {
+            watch::profile_inputs(&manifest, &configs, workspace.as_ref())?
+        } else {
+            Vec::new()
+        };
         let workspace = match &workspace {
             Some(data) => Path::new(
                 data["workspace_root"]
@@ -1032,6 +1044,10 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
                 dir
             }
         };
+        if clif {
+            // A first .cargo/config.toml can appear while watch is running.
+            watch::profiles::configure(&mut cmd, &out, Some(workspace));
+        }
         // An initial target-directory creation would itself wake inotify
         // and could stop the first application before any source edit.
         fs::create_dir_all(&out)?;
@@ -1055,6 +1071,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
             workspace,
             &exclude,
             &configs,
+            &profiles,
             rerun.then_some(out.as_path()),
             retest,
         )?;
