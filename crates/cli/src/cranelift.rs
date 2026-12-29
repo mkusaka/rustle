@@ -845,6 +845,15 @@ fn autocfg_probe(flags: &[String]) -> bool {
         && crate_type == "--crate-type=lib"
         && flags.get(3).is_some_and(|s| s == "--out-dir")
         && flags.get(5).is_some_and(|s| s == "--emit=llvm-ir")
+        // Inherited rustflags must not turn the disposable probe into a
+        // request for an additional artifact or a named output.
+        && !flags[6..].iter().any(|arg| {
+            matches!(arg.split('=').next(), Some("--emit" | "--o"))
+                || arg.strip_prefix('-').is_some_and(|s| {
+                    let short = s.trim_start_matches(['h', 'g', 'O', 'V', 'v']);
+                    short.starts_with('o')
+                })
+        })
         && flags.last().is_some_and(|s| s == "-")
 }
 
@@ -874,9 +883,11 @@ mod tests {
             .split_whitespace().map(str::to_owned).collect::<Vec<_>>();
         assert!(super::autocfg_probe(&args));
         assert!(super::check_flags(&args, false, "").is_ok());
-        let mut extra = args.clone();
-        extra.insert(extra.len() - 1, "--emit=llvm-ir".into());
-        assert!(super::check_flags(&extra, false, "").is_err());
+        for output in ["--emit=llvm-ir", "--emit=metadata", "-ofoo", "-gofoo"] {
+            let mut extra = args.clone();
+            extra.insert(extra.len() - 1, output.into());
+            assert!(super::check_flags(&extra, false, "").is_err());
+        }
         args[1] = "autocfg_example".into();
         assert!(!super::autocfg_probe(&args));
         args[1] = "autocfg_0123456789abcdef_19".into();

@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import tempfile
@@ -66,8 +67,8 @@ def stage(root):
     compiler = root / "compiler"
     dest = root / "rustle"
     require(not dest.exists() and not dest.is_symlink(), "Expected a fresh Ohm workspace")
-    require(hashlib.sha256(lock.read_bytes()).hexdigest() ==
-            "5610d4a469326e43e5501a0dca379c0183ed768c08d0e8968ec9e9dedd604a2c",
+    pin = runpy.run_path(str(TOOLS / "check-ohm-source.py"))["HOST_LOCK_SHA256"]
+    require(hashlib.sha256(lock.read_bytes()).hexdigest() == pin,
             "Expected pristine ohm-host.lock before staging the Cranelift emitter")
     old = 'members=["compiler/rustc", "compiler/rustc_codegen_cranelift"]'
     workspace = replace(manifest.read_text(), old, old[:-1] + ', "rustle/backend"]')

@@ -14,6 +14,7 @@ import tomllib
 
 TOOLS = Path(__file__).resolve().parent
 REVISION = "0b38077174b1df40ae83c6f02897361f5af1d321"
+HOST_LOCK_SHA256 = "af1fb6f7c0f639cc10962b7ca75c1d8388c77ab292805ef17af65f5cca989e94"
 CLIF = "compiler/rustc_codegen_cranelift"
 TRIPLE = "x86_64-unknown-linux-gnu"
 
@@ -135,8 +136,7 @@ def main():
     if args.require_lock:
         lock = (TOOLS / "ohm-host.lock").read_bytes()
         require(version(lock.decode()) == locked, "Ohm Cranelift lock version mismatch")
-        require(hashlib.sha256(lock).hexdigest() ==
-                "af1fb6f7c0f639cc10962b7ca75c1d8388c77ab292805ef17af65f5cca989e94",
+        require(hashlib.sha256(lock).hexdigest() == HOST_LOCK_SHA256,
                 "Regenerate the pinned Ohm host lock and verify its graph")
         print(f"Verified the standalone Ohm host lock for Cranelift {locked}.")
     return 0

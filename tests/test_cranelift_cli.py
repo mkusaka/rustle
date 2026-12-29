@@ -381,6 +381,36 @@ fn main() {
             self.env["RUSTLE_CLIF_BACKEND"] = str(backend)
         self.env.update(RUSTLE_CLIF_ONLY="1", RUSTLE_HOSTED="1")
 
+    def test_autocfg_stdin_probe_is_disposable_only(self):
+        self.configure_direct_clif()
+        env = dict(self.env, RUSTLE_WRAPPING="1", RUSTUP_TOOLCHAIN=NIGHTLY.removeprefix("+"))
+        out = self.root / "probe output"
+        out.mkdir()
+        probe = ["--crate-name", "autocfg_0123456789abcdef_2", "--crate-type=lib",
+                 "--out-dir", str(out), "--emit=llvm-ir", "--edition", "2021",
+                 "--target", "x86_64-unknown-linux-gnu", "-Cpanic=abort"]
+        for wrapper in (CLI, ROOT / "bin/rustle-cli.py"):
+            with self.subTest(wrapper=wrapper.name):
+                def run(extra, source="#![no_std]\npub fn step(x: u32) -> u32 { x + 1 }"):
+                    return subprocess.run([wrapper, "rustc", *probe, *extra, "-"],
+                                          input=source, cwd=self.root, env=env,
+                                          capture_output=True, text=True, timeout=30)
+
+                # The real autocfg probe uses the status of a stdin compile.
+                # Its IR is disposable, but invalid source must still fail.
+                self.assertEqual(run([]).returncode, 0)
+                invalid = run([], "#![no_std]\npub fn step() { missing_item(); }")
+                self.assertNotEqual(invalid.returncode, 0)
+                self.assertIn("missing_item", invalid.stderr)
+                for extra in (["-o", "requested.ll"], ["-orequested.ll"],
+                              ["--emit=metadata"], ["--emit", "llvm-bc=out.bc"]):
+                    blocked = run(extra)
+                    self.assertNotEqual(blocked.returncode, 0)
+                    self.assertIn("Cranelift cannot emit LLVM IR or bitcode", blocked.stderr)
+                self.assertFalse(list(out.iterdir()))
+                self.assertFalse((self.root / "requested.ll").exists())
+                self.assertFalse((self.root / "out.bc").exists())
+
     def test_direct_plugin_rejects_llvm_outputs_before_metadata(self):
         out = self.root / "out"
         out.mkdir()

@@ -21,6 +21,16 @@ for flag, check in [("generate", "cg.profile_generate.enabled()"), ("use", "cg.p
     change("lib.rs", f'({check}, "-Cprofile-{flag}"),',
            f'({check} && (!z.no_profiler_runtime || sess.opts.incremental.is_some() || '
            f'sess.opts.target_triple.to_string() != "x86_64-unknown-linux-gnu"), "-Cprofile-{flag}"),')
+# Only the AOT driver owns a module with a loaded profile and training
+# directory. Check the resolved configuration even if JIT was compiled out.
+anchor = "        if config.jit_mode && !sess.opts.output_types.should_codegen() {"
+change("lib.rs", anchor, """        if config.jit_mode
+            && (cg.profile_generate.enabled() || cg.profile_use.is_some()
+                || cg.profile_sample_use.is_some())
+        {
+            sess.dcx().fatal("Rustle native profiles require ahead-of-time code generation");
+        }
+""" + anchor)
 anchor = "    let mut constant_pool = crate::constant::Pool::default();"
 change("driver/aot.rs", anchor,
        anchor + "\n    let profile = crate::base::NativeProfile::load(tcx, &mut module.module);")

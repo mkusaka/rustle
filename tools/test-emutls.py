@@ -327,6 +327,35 @@ fn main() {
             raise SystemExit("Native TLS type on emulated descriptor in symbols.o")
         run(binary)
 
+    # A native user symbol can have exactly the same spelling as the
+    # preceding descriptor. -Zlink-only must not guess from the prefix.
+    native = [*cmd[:-1], "-Ztls-model=global-dynamic"]
+    run(*native, "--crate-type=rlib", "-Cpanic=abort", "--crate-name=ordinary",
+        "-o", "libordinary.rlib", "-", source="""
+#![no_std]
+#![feature(thread_local)]
+#[thread_local] #[used] #[unsafe(export_name = "__emutls_v.RETAIN_ONLY")]
+pub static mut SLOT: u64 = 67;
+""")
+    out = root / "native"
+    out.mkdir()
+    run(*native, "--extern=ordinary=libordinary.rlib", "-Cpanic=abort", "--crate-name=native_tls",
+        "--out-dir", out, "-Zno-link", "-", source="""
+#![feature(thread_local)]
+fn main() {
+    let value = unsafe { ordinary::SLOT };
+    assert_eq!(value, 67);
+}
+""")
+    run(*cmd[:-1], "-Cpanic=abort", "-Clinker=gcc", "-Clinker-features=-lld",
+        "-Clink-arg=-fuse-ld=bfd", "-Csave-temps", "-Zlink-only", out / "native_tls.rlink")
+    objects = list(out.glob("rustc*/symbols.o"))
+    if len(objects) != 1 or not re.search(
+            r"\bTLS\s+GLOBAL\s+\w+\s+UND\s+__emutls_v\.RETAIN_ONLY$",
+            run("readelf", "-Ws", objects[0]), re.M):
+        raise SystemExit("Lost native TLS type on descriptor-shaped export")
+    run(out / "native_tls")
+
     mismatch = subprocess.run([*cmd[:-1], "-Ztls-model=global-dynamic", *link, "-o", "mixed", "-"],
                               input=consumer, **options)
     if not mismatch.returncode or "CROSS_SLOT" not in mismatch.stderr:

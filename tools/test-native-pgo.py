@@ -211,6 +211,16 @@ fn main() { assert_eq!(choose(1), 3); assert_eq!(choose(-1), 6); }
         variants.append(re.findall(rb"\t([a-z]+)\s", obj))
     if not variants[0] or variants[0] == variants[1]:
         raise SystemExit("Sampled branches did not affect layout")
+    # Both inputs were accepted above. JIT must not silently substitute
+    # the empty default profile, even on a build without JIT support.
+    jit = [compiler, f"-Zcodegen-backend={backend}", "-Zno-profiler-runtime",
+           "-Cllvm-args=jit-mode", "--emit=obj", source, "-o", root / "jit.o"]
+    for flag in ("-Cprofile-generate", f"-Cprofile-use={flat}", f"-Cprofile-sample-use={samples}"):
+        bad = subprocess.run([*jit, flag], env=env, capture_output=True, timeout=30)
+        if (not bad.returncode or (root / "jit.o").exists()
+                or b"Rustle native profiles require ahead-of-time code generation" not in bad.stderr):
+            raise SystemExit("Missing native profile diagnostic in JIT mode")
+
     # A header-only profile is valid, but cannot supply block layout hints.
     for rows, warn in (("", True), (" 2: 0\n", False)):
         samples.write_text(f"choose:2001:10\n{rows}other:0:0\n")

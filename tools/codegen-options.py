@@ -56,6 +56,10 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
             (cg.linker_plugin_lto.enabled(), "-Clinker-plugin-lto"),
             (!cg.passes.is_empty(), "-Cpasses"),
             (!sess.sanitizers().is_empty() && !system_lsan, "-Zsanitizer"),
+            // Standalone liblsan does not consume compiler-side ignorelists
+            // or instrument recoverable accesses.
+            (system_lsan && !z.sanitizer_ignorelist.is_empty(), "-Zsanitizer-ignorelist"),
+            (system_lsan && !z.sanitizer_recover.is_empty(), "-Zsanitizer-recover"),
             (z.instrument_xray.as_ref().is_some_and(|x| !x.never && !(
                 // Forced entries bypass loop and instruction-count filters.
                 x.always && x.skip_exit && !x.skip_entry

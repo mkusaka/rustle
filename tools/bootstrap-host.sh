@@ -334,6 +334,20 @@ if "${probe_compiler[@]}" @bitcode.args --emit=obj probe.rs -o unexpected.o 2>bi
 fi
 grep -Fq -- "-Cembed-bitcode=yes is not supported" bitcode.log
 "${probe_compiler[@]}" @bitcode.args -Cembed-bitcode=no --emit=obj probe.rs -o plain.o
+# The compiler itself must reject LLVM output even when Cargo and the
+# launchers are absent. Check response file expansion and mixed outputs.
+mkdir emit-probe
+for kind in llvm-ir llvm-bc; do
+    printf '%s\n' '--emit' "metadata=emit-probe/partial,$kind=emit-probe/requested" >emit.args
+    if "${probe_compiler[@]}" @emit.args probe.rs 2>emit.log; then
+        echo "Accepted unsupported output $kind" >&2
+        exit 1
+    fi
+    grep -Fq -- "--emit=$kind is not supported by Rustle Cranelift" emit.log
+    [[ ! -e emit-probe/partial && ! -e emit-probe/requested ]]
+done
+"${probe_compiler[@]}" --crate-type=lib --emit=metadata=emit-probe/llvm-ir probe.rs
+[[ -s emit-probe/llvm-ir ]]
 "${probe_compiler[@]}" "$tools/test-mulhi.rs" -o mulhi
 ./mulhi
 if "${probe_compiler[@]}" -Zcodegen-backend=llvm probe.rs -o unexpected 2>/dev/null; then

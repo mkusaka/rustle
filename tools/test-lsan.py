@@ -42,6 +42,13 @@ with tempfile.TemporaryDirectory() as tmp:
                     [*flags, "--crate-type=cdylib"], [*flags, "-Zsanitizer=address"]):
         if run(*cmd, *invalid, "--emit=obj", "-o", "bad.o", check=False).returncode == 0:
             raise SystemExit("Unsupported LeakSanitizer configuration accepted")
+    # A valid shared runtime must not mask an ignored compiler-side request.
+    Path(tmp, "ignore.txt").write_text("fun:main\n")
+    for option in ("-Zsanitizer-ignorelist=ignore.txt", "-Zsanitizer-recover=leak"):
+        rejected = run(*cmd, *flags, option, "--emit=obj", "-o", "ignored.o", check=False)
+        diagnostic = option.split("=")[0] + " is not supported by Rustle Cranelift"
+        if not rejected.returncode or diagnostic not in rejected.stderr or Path(tmp, "ignored.o").exists():
+            raise SystemExit("Missing diagnostic for unsupported LeakSanitizer option")
     result = run(*cmd, *flags, "--print=link-args", "-o", "probe")
     if "_rt.lsan" in result.stdout or "clang_rt" in result.stdout:
         raise SystemExit("Unexpected compiler sanitizer runtime")

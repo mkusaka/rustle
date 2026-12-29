@@ -125,22 +125,46 @@ replace("global_asm.rs", anchor, anchor + """
 # the archive supplies ordinary writable descriptor objects. Normalize only
 # this linker's copy, including for a separate -Zlink-only invocation.
 replace("lib.rs", "extern crate rustc_middle;", "extern crate rustc_metadata;\nextern crate rustc_middle;")
+# The model is not serialized in CrateInfo. In particular, the user can
+# name a *native* symbol __emutls_v.X. Mark only emulated -Zno-link jobs
+# after LTO has finalized their CGUs and work products. CompiledModule.name
+# is a serialized String, separate from every on-disk artifact path. A
+# NUL cannot occur in a real CGU name. Remove the suffix before linking.
+anchor = "extern crate rustc_middle;"
+replace("lib.rs", anchor, anchor + r"""
+const RUSTLE_EMUTLS_RLINK: &str = "\0rustle-emutls-v1";""")
+anchor = "        // Preserve rustc query caching but never publish reusable object"
+replace("lib.rs", anchor, """        if sess.opts.unstable_opts.no_link
+            && sess.tls_model() == rustc_target::spec::TlsModel::Emulated
+            && sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
+            && let Some(module) = result.0.modules.first_mut().or(result.0.allocator_module.as_mut())
+        {
+            module.name.push_str(RUSTLE_EMUTLS_RLINK);
+        }
+""" + anchor)
 anchor = "    fn join_codegen("
 replace("lib.rs", anchor, """    fn link(
         &self,
         sess: &Session,
-        modules: CompiledModules,
+        mut modules: CompiledModules,
         mut info: CrateInfo,
         metadata: rustc_metadata::EncodedMetadata,
         outputs: &OutputFilenames,
     ) {
         use rustc_middle::middle::exported_symbols::SymbolExportKind;
-        // -Zlink-only loads the producer's decorated symbols but starts a
-        // fresh session, potentially with the default native TLS model.
-        if (sess.tls_model() == rustc_target::spec::TlsModel::Emulated
-            || sess.opts.unstable_opts.link_only)
-            && sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
-        {
+        let emulated = if sess.opts.unstable_opts.link_only {
+            let module = modules.modules.first_mut().or(modules.allocator_module.as_mut());
+            module.is_some_and(|module| {
+                if !module.name.ends_with(RUSTLE_EMUTLS_RLINK) {
+                    return false;
+                }
+                module.name.truncate(module.name.len() - RUSTLE_EMUTLS_RLINK.len());
+                true
+            })
+        } else {
+            sess.tls_model() == rustc_target::spec::TlsModel::Emulated
+        };
+        if emulated && sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu" {
             for (name, kind) in info.linked_symbols.values_mut().flatten() {
                 if name.starts_with("__emutls_v.") && matches!(*kind, SymbolExportKind::Tls) {
                     *kind = SymbolExportKind::Data;

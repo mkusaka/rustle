@@ -366,7 +366,9 @@ def clif_flags(flags, env, *, rustdoc=False):
     if (not rustdoc and len(flags) >= 7 and flags[0] == "--crate-name"
             and re.fullmatch(r"autocfg_[0-9a-fA-F]{16}_[0-9]+", flags[1])
             and flags[2:4] == ["--crate-type=lib", "--out-dir"]
-            and flags[5] == "--emit=llvm-ir" and flags[-1] == "-"):
+            and flags[5] == "--emit=llvm-ir" and flags[-1] == "-"
+            and not any(re.match(r"^(?:--(?:emit|o)(?:=|$)|-[hgOVv]*o)", arg)
+                        for arg in flags[6:])):
         flags[5] = "--emit=obj=/dev/null"
     nested = []
     if rustdoc:
