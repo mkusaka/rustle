@@ -234,6 +234,14 @@ The Cargo wrapper checks the backend version before enabling each option.
   dependencies keep their original protection settings. A whole-program
   protection claim requires rebuilding the dependencies and sysroot too.
 
+For unoptimized x86-64 builds with full debuginfo (`-g`), Cranelift
+keeps directly named MIR locals and arguments in addressable stack
+slots. GDB can inspect their values in the function body after
+initialization. This can increase debug stack usage. Locations are
+function-wide, without lexical lifetimes. Shadowed names, projections,
+split bindings and indirect arguments without fixed stack slots are
+not covered. Quick objects retain their existing line information.
+
 With debug information enabled, `-Csplit-debuginfo=unpacked` stores
 GNU DWARF 2–4 or DWARF 5 units in separate `.dwo` files. The `packed` mode
 lets rustc combine them into a `.dwp` alongside the executable. Both support
