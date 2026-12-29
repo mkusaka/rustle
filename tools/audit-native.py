@@ -1,0 +1,137 @@
+"""Check installed native compiler and sysroot artifacts without executing them."""
+import argparse
+from collections import Counter
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+
+TARGET = "x86_64-unknown-linux-gnu"
+SECTION = re.compile(rb"^\s*\[\s*[0-9]+\]\s+(\S+)", re.M)
+LLVM_LIB = re.compile(rb"\(NEEDED\).*\[(?:libLLVM|libclang|liblld|libLTO|librustc_codegen_llvm|LLVMgold)")
+BITCODE = (b"BC\xc0\xde", b"\xde\xc0\x17\x0b")
+
+
+class AuditError(RuntimeError):
+    """Diagnostics are fixed labels and counts, safe for public CI."""
+
+
+def _inspect(path, problems):
+    with path.open("rb") as stream:
+        header = stream.read(8)
+    if path.suffix == ".a":
+        # A rebuilt sysroot ships rlibs, not the distribution's standalone
+        # compiler-rt sanitizer archives. Reject unfamiliar static archives too.
+        problems["unexpected-static-archive"] += 1
+        return
+    if header.startswith(BITCODE):
+        problems["raw-bitcode"] += 1
+        return
+    elf = header.startswith(b"\x7fELF")
+    archive = header == b"!<arch>\n"
+    dynamic = ".so." in path.name and not path.name.endswith(".rustc-version")
+    expected_elf = (dynamic or path.suffix in (".o", ".so", ".dylib")
+                    or os.access(path, os.X_OK))
+    if ((expected_elf and not elf) or (path.suffix == ".rlib" and not archive)
+            or path.suffix == ".bc" or header == b"!<thin>\n"):
+        problems["unrecognized-artifact"] += 1
+    if not (elf or archive):
+        return
+    if path.name.startswith(("libLLVM", "libclang", "liblld", "libLTO", "librustc_codegen_llvm", "LLVMgold")):
+        problems["llvm-library"] += 1
+    if re.fullmatch(r"(?:rust-lld|ld\.lld|lld|llc|clang(?:\+\+)?|llvm-[a-z0-9-]+)(?:-[0-9.]+)?",
+                    path.name):
+        problems["llvm-tool"] += 1
+    # GNU readelf walks every rlib member without loading binutils plugins.
+    # A raw bitcode member or a malformed object must fail the whole audit.
+    result = subprocess.run(["readelf", "-SW", *(["-d"] if elf else []), "--", path],
+                            capture_output=True, env=dict(os.environ, LC_ALL="C"))
+    if result.returncode or result.stderr or not SECTION.search(result.stdout):
+        problems["readelf-failure"] += 1
+    if LLVM_LIB.search(result.stdout):
+        problems["llvm-dependency"] += 1
+    for name in SECTION.findall(result.stdout):
+        if name in (b".llvmbc", b".llvmcmd", b".llvm.lto"):
+            problems[name.decode("ascii")] += 1
+        elif name.startswith((b".llvm", b"__llvm_", b".__llvm_")):
+            problems["other-llvm-section"] += 1
+
+
+def _tree(root, host, problems):
+    sysroot = root if host else root / "sysroot"
+    rustlib = sysroot / "lib/rustlib"
+    target = rustlib / TARGET
+    if host:
+        programs = ["bin/cargo", "bin/rustc", "bin/rustdoc"]
+        libraries = ["lib/librustc_driver*.so",
+                     f"lib/rustlib/{TARGET}/codegen-backends/librustc_codegen_cranelift*.so"]
+    else:
+        programs = ["cargo-rustle", "rustle-rustc"]
+        libraries = ["librustc_codegen_rustle.so"]
+    for program in programs:
+        if not (root / program).is_file() or not os.access(root / program, os.X_OK):
+            problems["missing-executable"] += 1
+    for pattern in libraries:
+        if not any(file.is_file() for file in root.glob(pattern)):
+            problems["missing-artifact"] += 1
+    if not any(file.is_file() for file in (target / "lib").glob("libstd-*.rlib")):
+        problems["missing-std"] += 1
+
+    pending = [root]
+    seen = set()
+    while pending:
+        directory = pending.pop()
+        info = directory.stat()
+        identity = info.st_dev, info.st_ino
+        if identity in seen:
+            continue
+        seen.add(identity)
+        for path in directory.iterdir():
+            if path == rustlib / "src":
+                # Vendored source fixtures are not installed runtime objects.
+                continue
+            mode = path.stat().st_mode
+            if stat.S_ISDIR(mode):
+                pending.append(path)
+            elif stat.S_ISREG(mode):
+                _inspect(path, problems)
+            else:
+                problems["unrecognized-artifact"] += 1
+
+
+def audit(*, host=None, portable=None):
+    if host is None and portable is None:
+        raise AuditError("Select --host and/or --portable")
+    problems = Counter()
+    try:
+        for root, is_host in ((host, True), (portable, False)):
+            if root is not None:
+                _tree(Path(root), is_host, problems)
+    except (OSError, ValueError):
+        raise AuditError("Native artifact inspection failed") from None
+    if problems:
+        counts = ", ".join(f"{key}={value}" for key, value in sorted(problems.items()))
+        raise AuditError(f"Native artifact audit failed ({counts})")
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, "Expected --host DIR and/or --portable DIR\n")
+
+
+def main():
+    parser = Parser(description=__doc__)
+    parser.add_argument("--host", type=Path)
+    parser.add_argument("--portable", type=Path)
+    args = parser.parse_args()
+    try:
+        audit(**vars(args))
+    except AuditError as error:
+        sys.exit(str(error))
+    print("Native artifact audit passed")
+
+
+if __name__ == "__main__":
+    main()

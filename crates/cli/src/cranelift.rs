@@ -136,6 +136,19 @@ pub fn configure(
         return Err("RUSTLE_CLIF_BACKEND must point to Cranelift, not Rustle".into());
     }
     identify(&backend, key)?;
+    // Match portable activation for native dependencies built by cc-rs.
+    // Respect explicit choices, including target-specific overrides.
+    for (var, default) in [
+        ("CC", "gcc"),
+        ("CXX", "g++"),
+        ("AR", "gcc-ar"),
+        ("RANLIB", "gcc-ranlib"),
+        ("NM", "gcc-nm"),
+    ] {
+        if env::var_os(var).is_none() {
+            cmd.env(var, default);
+        }
+    }
     cmd.env("RUSTLE_CLIF_BACKEND", &backend);
     let mut panic = "abort";
     let mut stamp = backend.as_os_str().to_owned();

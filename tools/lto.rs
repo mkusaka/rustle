@@ -11,7 +11,7 @@ use std::ffi::CString;
 use std::fs;
 use std::process::Command;
 use std::sync::Mutex;
-pub(super) const SECTION: &[u8] = b".rustle.clif.v2";
+pub(super) const SECTION: &[u8] = b".rustle.clif.v3";
 #[derive(Default)]
 pub(crate) struct Index {
     bodies: FxHashMap<String, Option<Function>>,
@@ -38,9 +38,8 @@ impl Index {
     }
 }
 
-// Serialize only one-entry integer expressions. Never infer semantics from
-// native bytes. A branch, side effect, pointer access or unknown operation
-// excludes the entire body.
+// Only serialize pure, non-trapping integer expressions. A conditional
+// can become a select only if both paths meet that same requirement.
 pub(super) fn record(module: &mut AotModule, f: &CodegenedFunction) {
     let Some(name) = &module
         .module
@@ -57,51 +56,156 @@ pub(super) fn record(module: &mut AotModule, f: &CodegenedFunction) {
     module.summaries.extend(bytes);
 }
 
+const CONDITIONS: [IntCC; 10] = [
+    IntCC::Equal,
+    IntCC::NotEqual,
+    IntCC::SignedLessThan,
+    IntCC::SignedLessThanOrEqual,
+    IntCC::SignedGreaterThan,
+    IntCC::SignedGreaterThanOrEqual,
+    IntCC::UnsignedLessThan,
+    IntCC::UnsignedLessThanOrEqual,
+    IntCC::UnsignedGreaterThan,
+    IntCC::UnsignedGreaterThanOrEqual,
+];
+
+fn width(n: u8) -> Option<ir::Type> {
+    match n {
+        1 => Some(types::I8),
+        2 => Some(types::I16),
+        4 => Some(types::I32),
+        8 => Some(types::I64),
+        _ => None,
+    }
+}
+
+fn abi(n: u8) -> Option<AbiParam> {
+    let p = AbiParam::new(width(n & 63)?);
+    match n >> 6 {
+        0 => Some(p),
+        1 => Some(p.uext()),
+        2 => Some(p.sext()),
+        _ => None,
+    }
+}
+
 fn encode(f: &Function) -> Option<Vec<u8>> {
     let sig = &f.signature;
     if sig.call_conv != CallConv::SystemV || sig.returns.len() != 1 || sig.params.len() > 4 {
         return None;
     }
-    let ty = sig.returns[0].value_type;
-    if !matches!(ty, types::I64 | types::I32)
-        || sig.params.iter().chain(&sig.returns).any(|p| {
-            !matches!(p.value_type, types::I32 | types::I64) || *p != AbiParam::new(p.value_type)
-        })
-    {
+    let param = |p: &AbiParam| {
+        let n = p.value_type.bytes() as u8;
+        [n, n | 64, n | 128]
+            .into_iter()
+            .find(|&tag| abi(tag).as_ref() == Some(p))
+    };
+    let mut bytes = vec![param(&sig.returns[0])?, sig.params.len() as u8];
+    for p in &sig.params {
+        bytes.push(param(p)?);
+    }
+    let entry = f.layout.entry_block()?;
+    let params = f.dfg.block_params(entry);
+    if params.len() != sig.params.len() {
         return None;
     }
-    let mut bytes = vec![ty.bytes() as u8, sig.params.len() as u8];
-    bytes.extend(sig.params.iter().map(|p| p.value_type.bytes() as u8));
-    let mut current = f.layout.entry_block()?;
-    let mut values = f.dfg.block_params(current).to_vec();
-    if values.len() != sig.params.len() {
-        return None;
+    let values = params.iter().copied().zip(0u8..).collect();
+    let mut expr = Expression {
+        bytes,
+        params: params.len() as u8,
+        offsets: Vec::new(),
+        budget: 32,
+    };
+    let ret = expr.path(f, entry, values)?;
+    expr.bytes.extend([7, ret]);
+    Some(expr.bytes)
+}
+
+struct Expression {
+    bytes: Vec<u8>,
+    params: u8,
+    offsets: Vec<usize>,
+    budget: u8,
+}
+
+impl Expression {
+    // Share identical expressions when a join is reached from multiple paths.
+    // Operand indices, widths and immediates are part of each encoding.
+    fn emit(&mut self, data: &[u8]) -> Option<u8> {
+        if let Some(i) = self
+            .offsets
+            .iter()
+            .position(|&n| self.bytes[n..].starts_with(data))
+        {
+            return Some(self.params + i as u8);
+        }
+        if self.bytes.len() + data.len() > 180 {
+            return None;
+        }
+        let id = self.params + self.offsets.len() as u8;
+        self.offsets.push(self.bytes.len());
+        self.bytes.extend(data);
+        Some(id)
     }
-    for _ in 0..16 {
-        let mut next = None;
-        for inst in f.layout.block_insts(current) {
-            if bytes.len() > 180 {
-                return None;
-            }
+
+    fn path(&mut self, f: &Function, block: ir::Block, mut values: Vec<(Value, u8)>) -> Option<u8> {
+        // A single budget across the entire expansion also rejects loops.
+        self.budget = self.budget.checked_sub(1)?;
+        for inst in f.layout.block_insts(block) {
             let id = |v| {
-                values
-                    .iter()
-                    .position(|&x| x == f.dfg.resolve_aliases(v))
-                    .map(|n| n as u8)
+                let v = f.dfg.resolve_aliases(v);
+                values.iter().rev().find(|(x, _)| *x == v).map(|(_, n)| *n)
+            };
+            let mut follow = |destination: ir::BlockCall| {
+                let pool = &f.dfg.value_lists;
+                let block = destination.block(pool);
+                let mut env = values.clone();
+                for (&p, arg) in f.dfg.block_params(block).iter().zip(destination.args(pool)) {
+                    let ir::BlockArg::Value(v) = arg else {
+                        return None;
+                    };
+                    env.push((p, id(v)?));
+                }
+                self.path(f, block, env)
             };
             let op = f.dfg.insts[inst].opcode();
             match f.dfg.insts[inst] {
                 InstructionData::Jump { destination, .. } if op == Opcode::Jump => {
-                    let block = destination.block(&f.dfg.value_lists);
-                    if !f.dfg.block_params(block).is_empty() {
-                        return None;
-                    }
-                    next = Some(block);
-                    break;
+                    return follow(destination);
                 }
+                InstructionData::Brif {
+                    blocks: [yes, no], ..
+                } if op == Opcode::Brif => {
+                    let cond = id(*f.dfg.inst_args(inst).first()?)?;
+                    let yes = follow(yes)?;
+                    let no = follow(no)?;
+                    return self.emit(&[32, cond, yes, no]);
+                }
+                _ if op == Opcode::Return => return id(*f.dfg.inst_args(inst).first()?),
+                _ if op == Opcode::Nop => continue,
+                _ => {}
+            }
+            let [result] = *f.dfg.inst_results(inst) else {
+                return None;
+            };
+            let ty = f.dfg.value_type(result);
+            let n = ty.bytes() as u8;
+            if width(n)? != ty {
+                return None;
+            }
+            let value = match f.dfg.insts[inst] {
                 InstructionData::UnaryImm { imm, .. } if op == Opcode::Iconst => {
-                    bytes.extend([0, f.dfg.value_type(f.dfg.first_result(inst)).bytes() as u8]);
-                    bytes.extend(imm.bits().to_le_bytes());
+                    let mut data = [0; 10];
+                    data[1] = n;
+                    data[2..].copy_from_slice(&imm.bits().to_le_bytes());
+                    self.emit(&data[..2 + n as usize])?
+                }
+                InstructionData::IntCompare { cond, args, .. } if op == Opcode::Icmp => {
+                    let tag = 22 + CONDITIONS.iter().position(|&c| c == cond)? as u8;
+                    self.emit(&[tag, id(args[0])?, id(args[1])?])?
+                }
+                InstructionData::Ternary { args, .. } if op == Opcode::Select => {
+                    self.emit(&[32, id(args[0])?, id(args[1])?, id(args[2])?])?
                 }
                 InstructionData::Unary { arg, .. } => {
                     let code = match op {
@@ -116,7 +220,7 @@ fn encode(f: &Function) -> Option<Vec<u8>> {
                         Opcode::Popcnt => 21,
                         _ => return None,
                     };
-                    bytes.extend([code, id(arg)?]);
+                    self.emit(&[code, id(arg)?, n])?
                 }
                 InstructionData::Binary { args, .. } => {
                     let code = match op {
@@ -133,24 +237,14 @@ fn encode(f: &Function) -> Option<Vec<u8>> {
                         Opcode::Rotr => 12,
                         _ => return None,
                     };
-                    bytes.extend([code, id(args[0])?, id(args[1])?]);
+                    self.emit(&[code, id(args[0])?, id(args[1])?])?
                 }
-                _ if op == Opcode::Return => {
-                    bytes.extend([7, id(*f.dfg.inst_args(inst).first()?)?]);
-                    return Some(bytes);
-                }
-                _ if op == Opcode::Nop => continue,
                 _ => return None,
-            }
-            let result = f.dfg.first_result(inst);
-            if !matches!(f.dfg.value_type(result), types::I32 | types::I64) {
-                return None;
-            }
-            values.push(result);
+            };
+            values.push((result, value));
         }
-        current = next?;
+        None
     }
-    None
 }
 
 fn decode(
@@ -158,12 +252,8 @@ fn decode(
     config: cranelift_codegen::isa::TargetFrontendConfig,
 ) -> Option<Function> {
     use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-    let width = |n: u8| match n {
-        8 => Some(types::I64),
-        4 => Some(types::I32),
-        _ => None,
-    };
-    let ty = width(*bytes.first()?)?;
+    let ret = abi(*bytes.first()?)?;
+    let ty = ret.value_type;
     let count = usize::from(*bytes.get(1)?);
     if count > 4 {
         return None;
@@ -172,10 +262,10 @@ fn decode(
     let mut f = Function::new();
     f.signature.call_conv = CallConv::SystemV;
     for &n in bytes.get(..count)? {
-        f.signature.params.push(AbiParam::new(width(n)?));
+        f.signature.params.push(abi(n)?);
     }
     bytes = &bytes[count..];
-    f.signature.returns.push(AbiParam::new(ty));
+    f.signature.returns.push(ret);
     let mut cx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut f, &mut cx);
     let block = b.create_block();
@@ -190,15 +280,18 @@ fn decode(
             0 => {
                 let ty = width(*bytes.first()?)?;
                 bytes = &bytes[1..];
-                let imm = i64::from_le_bytes(bytes.get(..8)?.try_into().ok()?);
-                bytes = &bytes[8..];
-                b.ins().iconst(ty, imm)
+                let n = ty.bytes() as usize;
+                let mut data = [0; 8];
+                data[..n].copy_from_slice(bytes.get(..n)?);
+                bytes = &bytes[n..];
+                b.ins().iconst(ty, i64::from_le_bytes(data))
             }
-            1..=6 | 8..=12 => {
+            1..=6 | 8..=12 | 22..=31 => {
                 let x = *values.get(usize::from(*bytes.first()?))?;
                 let y = *values.get(usize::from(*bytes.get(1)?))?;
                 bytes = &bytes[2..];
-                if tag <= 6 && b.func.dfg.value_type(x) != b.func.dfg.value_type(y) {
+                if !(8..=12).contains(&tag) && b.func.dfg.value_type(x) != b.func.dfg.value_type(y)
+                {
                     return None;
                 }
                 match tag {
@@ -212,25 +305,38 @@ fn decode(
                     9 => b.ins().ushr(x, y),
                     10 => b.ins().sshr(x, y),
                     11 => b.ins().rotl(x, y),
-                    _ => b.ins().rotr(x, y),
+                    12 => b.ins().rotr(x, y),
+                    _ => b.ins().icmp(CONDITIONS[(tag - 22) as usize], x, y),
                 }
             }
             13..=21 => {
                 let arg = *values.get(usize::from(*bytes.first()?))?;
-                bytes = &bytes[1..];
+                let dst = width(*bytes.get(1)?)?;
+                bytes = &bytes[2..];
                 let src = b.func.dfg.value_type(arg);
                 match tag {
-                    13 if src == types::I64 => b.ins().ireduce(types::I32, arg),
-                    14 if src == types::I32 => b.ins().sextend(types::I64, arg),
-                    15 if src == types::I32 => b.ins().uextend(types::I64, arg),
+                    13 if src.bits() > dst.bits() => b.ins().ireduce(dst, arg),
+                    14 if src.bits() < dst.bits() => b.ins().sextend(dst, arg),
+                    15 if src.bits() < dst.bits() => b.ins().uextend(dst, arg),
+                    _ if src != dst => return None,
                     16 => b.ins().bnot(arg),
                     17 => b.ins().ineg(arg),
-                    18 => b.ins().bswap(arg),
+                    18 if src != types::I8 => b.ins().bswap(arg),
                     19 => b.ins().clz(arg),
                     20 => b.ins().ctz(arg),
                     21 => b.ins().popcnt(arg),
                     _ => return None,
                 }
+            }
+            32 => {
+                let cond = *values.get(usize::from(*bytes.first()?))?;
+                let yes = *values.get(usize::from(*bytes.get(1)?))?;
+                let no = *values.get(usize::from(*bytes.get(2)?))?;
+                bytes = &bytes[3..];
+                if b.func.dfg.value_type(yes) != b.func.dfg.value_type(no) {
+                    return None;
+                }
+                b.ins().select(cond, yes, no)
             }
             7 if bytes.len() == 1 => {
                 let ret = *values.get(usize::from(bytes[0]))?;

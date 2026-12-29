@@ -83,7 +83,7 @@ jobs:
           PATH="$RUNNER_TEMP:$PATH" PYTHONPATH=tests python3 -m unittest -v test_cranelift_cli test_nextest_cli
   portable:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (inputs.reseed || github.ref == 'refs/heads/ci/reseed' || github.ref == 'refs/heads/ci/reseed-std' || startsWith(github.ref, 'refs/heads/ci/portable-seed-') || startsWith(github.ref, 'refs/heads/ci/first-clif-')) && 360 || github.ref == 'refs/heads/ci/optimized' && 180 || 90 }}
+    timeout-minutes: ${{ (inputs.reseed || github.ref == 'refs/heads/ci/reseed' || github.ref == 'refs/heads/ci/reseed-std' || startsWith(github.ref, 'refs/heads/ci/portable-seed-') || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/ci/first-clif-')) && 360 || github.ref == 'refs/heads/ci/optimized' && 180 || 90 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -96,27 +96,28 @@ jobs:
         run: |
           tools/bootstrap.sh
           tools/test-reseed-portable.sh
-          if [[ "$GITHUB_REF" == refs/heads/ci/first-clif-* ]]; then
+          # Also exercise the faster nightly bootstrap in branch CI. Main
+          # and first-clif runs use the same defaults as a fresh install.
+          if [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/ci/first-clif-* ]]; then
             rustup component add --toolchain nightly-2026-11-13 rustc-codegen-cranelift-preview
-            tools/build-cranelift.sh
-            RUSTLE_STAGE0_CLIF=target/tools/librustc_codegen_cranelift.so tools/bootstrap-host.sh
+            tools/bootstrap-host.sh
           elif [[ "$GITHUB_REF" == refs/heads/ci/portable-seed-* ]]; then
-            CARGO_PROFILE_DEV_OPT_LEVEL=2 tools/bootstrap-host.sh target/seed
+            RUSTLE_STAGE0_CODEGEN=nightly CARGO_PROFILE_DEV_OPT_LEVEL=2 tools/bootstrap-host.sh target/seed
             RUSTLE_AUDIT_RESEED=1 tools/reseed-portable.sh target/seed target/rebuilt
             ln -s rebuilt/host target/host
             ln -s rebuilt/portable target/portable
           elif [[ "${{ inputs.reseed }}" == true || "$GITHUB_REF" == refs/heads/ci/reseed || "$GITHUB_REF" == refs/heads/ci/reseed-std ]]; then
-            CARGO_PROFILE_DEV_OPT_LEVEL=2 tools/bootstrap-host.sh target/seed
+            RUSTLE_STAGE0_CODEGEN=nightly CARGO_PROFILE_DEV_OPT_LEVEL=2 tools/bootstrap-host.sh target/seed
             if [[ "$GITHUB_REF" == refs/heads/ci/reseed-std ]]; then
               export RUSTLE_REBUILD_HOST_STD=1 RUSTLE_REBUILD_CARGO=1
             fi
             RUSTLE_HOST_SEED=target/seed tools/bootstrap-host.sh target/host
           elif [[ "$GITHUB_REF" == refs/heads/ci/cargo ]]; then
-            RUSTLE_REBUILD_CARGO=1 tools/bootstrap-host.sh
+            RUSTLE_STAGE0_CODEGEN=nightly RUSTLE_REBUILD_CARGO=1 tools/bootstrap-host.sh
           elif [[ "$GITHUB_REF" == refs/heads/ci/optimized ]]; then
-            CARGO_PROFILE_DEV_OPT_LEVEL=2 tools/bootstrap-host.sh
+            RUSTLE_STAGE0_CODEGEN=nightly CARGO_PROFILE_DEV_OPT_LEVEL=2 tools/bootstrap-host.sh
           else
-            tools/bootstrap-host.sh
+            RUSTLE_STAGE0_CODEGEN=nightly tools/bootstrap-host.sh
           fi
       - name: Test compiler reseeding with the default toolchain unavailable
         run: tools/test-host-seed.sh target/host

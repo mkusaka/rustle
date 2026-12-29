@@ -9,13 +9,14 @@ different backend handles code generation.
 
 ## Build and activate
 
-Start in the repository root, in Bash, with rustup on PATH. Install GCC, GNU patch,
+Start in the repository root, in Bash, with rustup on PATH. Install GCC,
+G++, pkg-config, development headers for OpenSSL, libcurl and zlib, GNU patch,
 GNU binutils (including as, objcopy and ld.bfd), Python 3.12+, curl, GNU tar and xz. Allow
 several GiB of free disk space for the temporary compiler build and Cargo
 caches. The first command installs the bootstrap compiler.
 
 ```bash
-rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src
+rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src,rustc-codegen-cranelift-preview
 tools/bootstrap.sh
 tools/bootstrap-host.sh
 tools/build-portable.sh
@@ -46,27 +47,32 @@ commit even when it is supplied locally.
 
 ## Start with Cranelift code generation
 
-When a Rustle host is unavailable, the pinned nightly can bootstrap the
-first compiler with Cranelift. Install the preview component as well as
-rustc-dev and rust-src. Start with fresh output directories.
+On the first build, `tools/bootstrap-host.sh` uses the nightly driver and
+its Cranelift preview to build a matching Cranelift plugin in a temporary
+directory. The plugin builds the host standard library and compiler.
+The new compiler then builds rustdoc and Cargo. The target libraries
+are built separately by `tools/build-portable.sh`.
+
+To reuse a previously verified plugin for multiple builds, prepare it
+once with `tools/build-cranelift.sh`. Then use a fresh host directory.
 
 ```bash
-rustup component add --toolchain nightly-2026-11-13 rustc-codegen-cranelift-preview
-tools/build-cranelift.sh
-RUSTLE_STAGE0_CLIF=target/tools/librustc_codegen_cranelift.so tools/bootstrap-host.sh
-tools/build-portable.sh
+RUSTLE_STAGE0_CLIF=target/tools/librustc_codegen_cranelift.so tools/bootstrap-host.sh target/another-host
 ```
 
 The shipped preview normally starts a second rustc to assemble code with
 LLVM. A temporary compiler driver recognizes that specific request and
 passes the assembly to GNU as. The new plugin uses GNU as directly.
 The host builder checks the plugin's compiler stamp and assembler support.
-It builds host std and the compiler with that plugin. The resulting
-compiler builds rustdoc and Cargo. Both library and Cargo rebuilds default
-to enabled on this path. Use the resulting host as the seed for subsequent
-builds. The initial nightly driver still loads libLLVM and uses prebuilt
-dependencies. This route therefore still needs LLVM installed at stage zero.
-CI branches starting with `ci/first-clif-` exercise this configuration.
+The initial nightly driver still loads libLLVM and uses prebuilt
+dependencies. With an existing host, the following section explains how to
+skip the nightly driver entirely.
+
+Main and `ci/first-clif-*` exercise the default first build. For faster
+comparisons on other branches, `RUSTLE_STAGE0_CODEGEN=nightly` explicitly
+selects the nightly code generator and copies its host standard library.
+That development configuration retains LLVM-generated objects and embedded
+bitcode. It is unsuitable for a clean host distribution.
 
 ## Rebuild from a staged host
 
@@ -90,25 +96,18 @@ the dynamic loader's search path. Both drivers have the filename
 search path before launching rustc. The new compiler builds rustdoc
 against its own private metadata.
 The builder checks the seed's host triple, compiler commit and runtime
-dependencies. By default it copies the seed's host standard library
-and leaves out sanitizer runtime archives. The portable builder compiles
-target libraries separately.
-
-To rebuild the host standard library too, use the experimental command
-
-```bash
-RUSTLE_REBUILD_HOST_STD=1 RUSTLE_HOST_SEED=target/host tools/bootstrap-host.sh target/host-next
-```
+dependencies. By default it rebuilds both the host standard library and
+Cargo. The portable builder compiles target libraries separately.
 
 This builds static and dynamic std with the seed's Cranelift backend,
 runs static and dynamic smoke tests, and selects the resulting sysroot
 for the whole compiler workspace, including build scripts and procedural
 macros. The new compiler then builds rustdoc. The loader check requires
 rustc, its backend and rustdoc to resolve the new libstd in the installed
-host. By default the builder copies Cargo from the seed.
+host. Set `RUSTLE_REBUILD_HOST_STD=0` or `RUSTLE_REBUILD_CARGO=0`
+only for development builds that can reuse those artifacts from the seed.
 
-To compile Cargo as well, set `RUSTLE_REBUILD_CARGO=1`. This option also
-works independently on the first host. The new compiler builds Cargo from
+The new compiler builds Cargo from
 the pinned Rust source archive using Cargo's own lockfile. The build needs
 a C and C++ toolchain, pkg-config and development headers for OpenSSL,
 libcurl and zlib. The builder checks the revision and version before
@@ -273,6 +272,21 @@ watch rebuilds, runs nextest when installed and inspects backend traces
 and loaded libraries for unexpected LLVM dependencies.
 The installed Ohm distribution and the default toolchain stay unchanged.
 
+## Inspect installed artifacts
+
+The default host and portable builders inspect native artifacts before
+publishing their output. To repeat this check with GNU readelf, run
+
+```bash
+python3 tools/audit-native.py --host target/host --portable target/portable
+```
+
+The audit inspects compiler tools, libraries, plugins and object members
+of Rust archives. It rejects LLVM bitcode, LLVM sections and unexpected
+standalone archives such as bundled sanitizer runtimes. It excludes
+vendored source fixtures. Machine code alone cannot establish which compiler
+produced it. Use the loader audit during reseeding to check the running tools.
+
 ## Scope of the checks
 
 [The host builder](../tools/bootstrap-host.sh) uses the 2026-11-13
@@ -320,11 +334,9 @@ LLVM and Clang libraries, LLD, and recognized LLVM command names. A build
 script can remove the tracing environment or run statically linked
 code under another name. The audit cannot rule those cases out.
 
-The initial bootstrap uses the nightly LLVM driver to build the compiler
-and rustdoc. Rebuilding with `RUSTLE_HOST_SEED` avoids that driver while
-reusing prebuilt Cargo and, by default, the seed's host libraries. This preserves the
-original bootstrap provenance. These checks do not prove code generation
-correctness.
+The first build starts with a nightly driver linked to libLLVM.
+Rebuilding with `RUSTLE_HOST_SEED` avoids the nightly driver. These checks
+do not prove code generation correctness.
 
 The staged backend lowers the high half of signed and unsigned 16-bit
 vector products by widening each lane before multiplication. The

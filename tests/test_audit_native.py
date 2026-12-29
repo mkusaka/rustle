@@ -1,0 +1,110 @@
+"""Exercise the installed-tool audit with GNU ELF and archive fixtures."""
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "tools/audit-native.py"
+module = runpy.run_path(str(SCRIPT))
+audit = module["audit"]
+AuditError = module["AuditError"]
+TARGET = module["TARGET"]
+
+
+def build(*args, source=""):
+    result = subprocess.run(args, text=True, capture_output=True, input=source)
+    if result.returncode:
+        raise AssertionError("Native audit fixture failed to build")
+
+
+class NativeAudit(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "private-directory"
+        self.host = self.root / "host"
+        self.product = self.root / "portable"
+        self.target = self.host / "lib/rustlib" / TARGET
+        self.std = self.product / "sysroot/lib/rustlib" / TARGET / "lib"
+        self.plugin = self.target / "codegen-backends/librustc_codegen_cranelift.so"
+        for folder in (self.host / "bin", self.plugin.parent, self.target / "lib", self.std):
+            folder.mkdir(parents=True)
+        self.obj = self.root / "native.o"
+        build("gcc", "-x", "c", "-c", "-", "-o", self.obj, source="int example;")
+        for lib in (self.host / "lib/librustc_driver.so", self.plugin,
+                    self.product / "librustc_codegen_rustle.so"):
+            shutil.copy(self.obj, lib)
+        for exe in (self.host / "bin/cargo", self.host / "bin/rustc", self.host / "bin/rustdoc",
+                    self.product / "cargo-rustle", self.product / "rustle-rustc"):
+            shutil.copy(self.obj, exe)
+            exe.chmod(0o755)
+        for folder in (self.std, self.target / "lib"):
+            build("gcc-ar", "crs", folder / "libstd-test.rlib", self.obj)
+
+    def test_clean_products_and_source_fixtures(self):
+        source = self.host / "lib/rustlib/src/vendor"
+        source.mkdir(parents=True)
+        (source / "unused.a").write_bytes(b"BC\xc0\xde")
+        (self.std / "libstd-test.rmeta").write_bytes(b"rust\0")
+        (self.plugin.parent / "plugin.so.rustc-version").write_text("version")
+        audit(host=self.host, portable=self.product)
+
+    def test_nested_sections_and_dynamic_objects(self):
+        embedded = self.root / "embedded.o"
+        build("gcc", "-x", "assembler", "-c", "-", "-o", embedded, source="""
+.section .llvmbc,"e"
+.byte 1
+.section .llvmcmd,"e"
+.byte 2
+.section .llvm.lto,"e"
+.byte 3
+.section .llvm.custom_private_name,"e"
+.byte 4
+""")
+        build("gcc-ar", "crs", self.std / "libstd-test.rlib", embedded)
+        shutil.copy(embedded, self.plugin)
+        shutil.copy(embedded, self.host / "bin/rustdoc")
+        shutil.copy(embedded, self.product / "librustc_codegen_rustle.so")
+        shutil.copy(embedded, self.std / "libextra.so.1")
+        with self.assertRaises(AuditError) as caught:
+            audit(host=self.host, portable=self.product)
+        message = str(caught.exception)
+        for key in (".llvmbc", ".llvmcmd", ".llvm.lto", "other-llvm-section"):
+            self.assertIn(key + "=5", message)
+        self.assertNotIn("private", message)
+
+    def test_bitcode_and_static_runtimes(self):
+        (self.target / "lib/librustc-nightly_rt.asan.a").write_bytes(b"!<arch>\n")
+        (self.target / "lib/libother.a").write_bytes(b"!<arch>\n")
+        (self.std / "module.o").write_bytes(b"BC\xc0\xde")
+        (self.product / "extra").write_bytes(b"\xde\xc0\x17\x0b")
+        with self.assertRaisesRegex(AuditError, "raw-bitcode=2, unexpected-static-archive=2"):
+            audit(host=self.host, portable=self.product)
+
+    def test_invalid_archive_member_and_private_diagnostics(self):
+        member = self.root / "private-input.o"
+        member.write_bytes(b"BC\xc0\xde")
+        build("gcc-ar", "crs", self.std / "libprivate.rlib", self.obj, member)
+        for flags in (["--portable", self.product], ["--host", self.root / "missing"],
+                      ["--unexpected", self.root]):
+            result = subprocess.run([sys.executable, SCRIPT, *flags], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("private", result.stdout + result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+    def test_native_dependency_and_tool_names(self):
+        fake = self.root / "provider.so"
+        build("gcc", "-shared", "-Wl,-soname,libLLVM-test.so", self.obj, "-o", fake)
+        build("gcc", "-shared", "-Wl,--no-as-needed", fake, "-o", self.std / "consumer.so")
+        shutil.copy(self.obj, self.host / "bin/rust-lld")
+        with self.assertRaisesRegex(AuditError, "llvm-dependency=1, llvm-tool=1"):
+            audit(host=self.host, portable=self.product)
+
+    def test_missing_compiler_and_backend(self):
+        self.plugin.unlink()
+        (self.host / "bin/rustdoc").chmod(0o644)
+        with self.assertRaisesRegex(AuditError, "missing-artifact=1, missing-executable=1"):
+            audit(host=self.host)

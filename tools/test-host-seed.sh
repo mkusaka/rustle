@@ -36,13 +36,15 @@ RUSTLE_REBUILD_CARGO=invalid expect_bootstrap_error 0 "$seed" 'Expected RUSTLE_R
 RUSTLE_REBUILD_CARGO=1 expect_bootstrap_error 1 "$seed" 'Host source archive checksum mismatch'
 expect_bootstrap_error 0 "$seed" 'Host source archive checksum mismatch'
 expect_bootstrap_error 1 "$seed" 'Host source archive checksum mismatch'
-expect_bootstrap_error 1 "" 'Rebuilding host std requires RUSTLE_HOST_SEED'
+RUSTLE_STAGE0_CODEGEN=nightly expect_bootstrap_error 1 "" 'Rebuilding host std requires Cranelift'
+RUSTLE_STAGE0_CODEGEN=nightly expect_bootstrap_error 0 "$seed" 'Nightly codegen conflicts'
+RUSTLE_STAGE0_CODEGEN=invalid expect_bootstrap_error 0 "" 'Expected RUSTLE_STAGE0_CODEGEN'
 expect_bootstrap_error 2 "$seed" 'Expected RUSTLE_REBUILD_HOST_STD=0 or 1'
 # Exercise the portable builder with an offline workspace and default
 # rustup proxies unavailable. Keep the full sysroot build in its own job.
 (
     mkdir -p portable/tools portable/crates/backend/src/bin
-    cp "$tools"/{build-portable.sh,host-seed.sh,clif-rustc} portable/tools/
+    cp "$tools"/{build-portable.sh,host-seed.sh,clif-rustc,audit-native.py} portable/tools/
     cd portable
     ln -s backend crates/cli
     cat >crates/backend/Cargo.toml <<'TOML'
@@ -74,7 +76,10 @@ RS
 set -eu
 [[ $(command -v rustc) == "$RUSTLE_STD_RUSTC" && $(command -v rustdoc) == "$RUSTDOC" ]]
 [[ $RUSTLE_CLIF_BACKEND == "$RUSTLE_BUILD_CLIF" && $TARGET_CC == gcc && -z $CFLAGS ]]
-mkdir "$1"
+lib=$1/lib/rustlib/x86_64-unknown-linux-gnu/lib
+mkdir -p "$lib"
+echo "int probe(void){return 42;}" | gcc -x c -c - -o probe.o
+gcc-ar crs "$lib/libstd-probe.rlib" probe.o
 SH
     chmod +x tools/build-sysroot.sh
     export CARGO_NET_OFFLINE=true

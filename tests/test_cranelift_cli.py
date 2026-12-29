@@ -84,6 +84,37 @@ class CraneliftCLI(unittest.TestCase):
             if not list(path.glob("lib/rustlib/*/codegen-backends/librustc_codegen_cranelift*.so")):
                 self.skipTest("install the matching Cranelift component")
 
+    def test_native_build_script_defaults(self):
+        self.require_clif()
+        # Exercise the automatic checkout path without portable activation.
+        self.env.pop("RUSTLE_ENGINE")
+        for key in ("CC", "CXX", "AR", "RANLIB", "NM"):
+            self.env.pop(key, None)
+        (self.root / "answer.c").write_text("int answer(void) { return 42; }")
+        (self.root / "build.rs").write_text("""
+use std::{env, path::PathBuf, process::Command};
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    for (key, name) in [("CC", "gcc"), ("CXX", "g++"), ("AR", "gcc-ar"),
+                        ("RANLIB", "gcc-ranlib"), ("NM", "gcc-nm")] {
+        assert_eq!(env::var(key).unwrap(), name);
+    }
+    assert!(Command::new(env::var_os("CC").unwrap())
+        .args(["-c", "answer.c", "-o"]).arg(out.join("answer.o")).status().unwrap().success());
+    assert!(Command::new(env::var_os("AR").unwrap()).current_dir(&out)
+        .args(["crs", "libanswer.a", "answer.o"]).status().unwrap().success());
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=answer");
+}
+""")
+        (self.root / "src/main.rs").write_text(
+            'extern "C" { fn answer() -> i32; } fn main() { println!("{}", unsafe { answer() }); }')
+        for python in ("0", "1"):
+            with self.subTest(python=python):
+                result = self.invoke("run", RUSTLE_PYTHON=python)
+                self.assertEqual(result.stdout.strip(), "42")
+                self.assertIn('"backend":"cranelift"', result.stderr)
+
     def test_target_sysroot_cannot_authorize_unstamped_backend(self):
         # Exercise the plugin itself, independently of the two CLI checks.
         directory = self.root / "lib/rustlib/x86_64-unknown-linux-gnu/codegen-backends"
@@ -626,9 +657,16 @@ use proc_macro::TokenStream;
             'fn main(){println!("cargo:rustc-env=TAG=BuildMarker-{}",std::env::var("OPT_LEVEL").unwrap());}')
         (self.root / "src/lib.rs").write_text(
             'maker::generate!(); #[doc=env!("TAG")] pub fn marker(){} fn hidden(){}')
+        # A different rustdoc earlier on PATH must not select a second
+        # compiler driver when the Python CLI handles documentation.
+        shadow = self.root / "shadow"
+        shadow.mkdir()
+        (shadow / "rustdoc").write_text("#!/bin/sh\nexit 41\n")
+        (shadow / "rustdoc").chmod(0o755)
         for item in ("0", "1"):
             with self.subTest(python=item):
-                env = dict(RUSTLE_PYTHON=item)
+                env = dict(RUSTLE_PYTHON=item, RUSTDOC=str(shadow / "rustdoc"),
+                           PATH=str(shadow) + os.pathsep + self.env["PATH"])
                 out = self.root / ("docs-" + item)
                 flags = ("--lib", "--target-dir", str(out))
                 for command in ("d", "rustdoc"):
@@ -645,15 +683,20 @@ use proc_macro::TokenStream;
                 private = self.invoke("rustdoc", *flags, "--", "--document-private-items", **env)
                 self.assertTrue("rustle-clif: rustdoc" in private.stderr)
                 self.assertTrue(any(out.rglob("clif_app/fn.hidden.html")))
+                self.invoke("rustdoc", *flags, "--", "-Zunstable-options",
+                            "--output-format=json", **env)
+                docs, = out.rglob("doc/clif_app.json")
+                index = json.loads(docs.read_text())["index"]
+                self.assertTrue(any(item["name"] == "generated" for item in index.values()))
                 bad = self.invoke("doc", *flags, ok=False, RUSTDOCFLAGS="-Zcodegen-backend=llvm", **env)
                 self.assertTrue("conflicting backend" in bad.stderr)
                 bad = self.invoke("rustdoc", *flags, "--", "--codegen", "linker=cc", ok=False, **env)
                 self.assertTrue("conflicting backend" in bad.stderr)
-                bad = self.invoke("rustdoc", *flags, "--", "-Zemit_stack_sizes", ok=False, **env)
-                self.assertIn("does not support `emit-stack-sizes`", bad.stderr)
+                bad = self.invoke("rustdoc", *flags, "--", "-Zllvm_time_trace", ok=False, **env)
+                self.assertIn("does not support `llvm-time-trace`", bad.stderr)
                 bad = self.invoke("test", "--doc", "--target-dir", str(out), ok=False,
-                                  RUSTDOCFLAGS="--doctest-build-arg=-Zcf-protection=branch", **env)
-                self.assertIn("does not support `cf-protection`", bad.stderr)
+                                  RUSTDOCFLAGS="--doctest-build-arg=-Zverify-llvm-ir", **env)
+                self.assertIn("does not support `verify-llvm-ir`", bad.stderr)
 
     def test_check_all_targets(self):
         self.require_clif()

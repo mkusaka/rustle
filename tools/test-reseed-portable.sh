@@ -11,14 +11,14 @@ rustle_unexpected_libraries <<<"LLVMgold-18.so"
 if rustle_unexpected_libraries <<<"liblto_plugin.so"; then exit 1; fi
 mkdir 'seed host'
 export EXPECTED_SEED="$PWD/seed host"
-export RUSTLE_HOST_SEED=bad RUSTLE_REBUILD_CARGO=0 RUSTLE_REBUILD_HOST_STD=0
+export RUSTLE_STAGE0_CODEGEN=nightly RUSTLE_HOST_SEED=bad RUSTLE_REBUILD_CARGO=0 RUSTLE_REBUILD_HOST_STD=0
 export RUSTLE_BOOTSTRAP_SYSROOT=bad RUSTLE_BOOTSTRAP_CLIF=bad
 export RUSTC=bad CARGO_BUILD_TARGET=bad HOST_CC=clang RUSTC_WRAPPER=bad
 cat >bootstrap-host.sh <<'HOST'
 #!/usr/bin/env bash
 set -euo pipefail
 [[ $RUSTLE_HOST_SEED == "$EXPECTED_SEED" && $RUSTLE_REBUILD_CARGO == 1 && $RUSTLE_REBUILD_HOST_STD == 1 ]]
-[[ ! -v RUSTC && ! -v CARGO_BUILD_TARGET && ! -v RUSTC_WRAPPER ]]
+[[ ! -v RUSTLE_STAGE0_CODEGEN && ! -v RUSTC && ! -v CARGO_BUILD_TARGET && ! -v RUSTC_WRAPPER ]]
 if [[ $MODE == success ]]; then
     printf 'int rustle_symbol(void){return 42;}' | gcc -x c -c - -o 'test object.o'
     unset LD_DEBUG_OUTPUT

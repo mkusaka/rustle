@@ -48,9 +48,14 @@ cargo rustle t --workspace --exclude server
 * Host build scripts, procedural macros and doctests use Cranelift directly.
   Look for `rustle-clif: host` and `rustle-clif: rustdoc` on a fresh build.
   The rustdoc wrapper requires Python 3. Cargo can reuse cached artifacts
-  without producing compiler traces.
-* The wrappers select GCC with GNU ld.bfd. Build scripts can invoke native
-  tools independently. Trace records describe Rust compilation only.
+  without producing compiler traces. With `RUSTLE_TOOLCHAIN` selected,
+  build scripts invoking bare `rustc` or `rustdoc` also see that toolchain.
+  The caller's Cargo remains on PATH, including when running Ohm.
+* The wrappers select GCC with GNU ld.bfd. For native build dependencies,
+  the CLI defaults unset `CC`, `CXX`, `AR`, `RANLIB` and `NM` to `gcc`, `g++`,
+  `gcc-ar`, `gcc-ranlib` and `gcc-nm`. Explicit environment choices take
+  precedence. Build scripts can invoke other tools independently. Trace
+  records describe Rust compilation only.
 * The engine has its own Cargo artifact cache. A missing or incompatible
   backend stops the build. There is no automatic fallback to LLVM.
 
@@ -252,9 +257,12 @@ the index location inside Rustle's target directory. Omit `--no-deps`
 to also document dependencies. Use `cargo rustle rustdoc --lib -- --document-private-items`
 to forward options to rustdoc for one library target.
 
-Both commands require Cranelift. The Python rustdoc wrapper selects the
-same backend and sysroot used for doctests. Rustle checks `RUSTDOCFLAGS`
-and forwarded rustdoc options for conflicting backend and linker settings.
+Both commands require Cranelift. Rustle runs the rustdoc installed with
+the selected compiler, including when an explicit `RUSTC` selects the
+Python CLI. This takes precedence over `RUSTDOC` and the shell search path.
+The wrapper uses the same backend and target sysroot for doctests. Rustle
+checks `RUSTDOCFLAGS` and forwarded rustdoc options for conflicting backend
+and linker settings.
 Use `cargo rustle test --doc` to execute documentation examples.
 
 ## Benchmarks and custom harnesses
@@ -329,11 +337,13 @@ On x86-64 GNU/Linux the staged backend advertises `(rustle-lto-v1)`.
 Cargo's `-Clinker-plugin-lto` for rlibs writes native objects with optional
 CLIF summaries in an excluded ELF section. No external LTO plugin or
 LLVM bitcode is used. Final links import eligible integer leaves
-from other codegen units and rlibs into local callers. Only straight-line
-32- or 64-bit System V integer expressions with matching signatures,
-up to four arguments and no side effects qualify. The pass handles
+from other codegen units and rlibs into local callers. The pass handles
+8-, 16-, 32- and 64-bit System V integer expressions with matching ABI
+signatures and up to four arguments. Supported operations include
 arithmetic and bitwise operations, shifts, rotates, byte swaps, bit
-counts, and widening or narrowing conversions. Multiple definitions
+counts, comparisons and integer conversions. Small conditionals become
+selects only when both paths are free of side effects and cannot trap.
+Loops and operations such as division and memory access stay native. Multiple definitions
 of a symbol, including weak alternatives, prevent inlining across
 the participating Rust objects. Other functions and
 `#[inline(never)]` definitions retain their native implementations.

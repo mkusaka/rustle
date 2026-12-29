@@ -382,7 +382,8 @@ def sysroot_manifest(root, key, panic):
 def configure_clif(env, key, compiler, version, rustle):
     if env.get("RUSTLE_OHM_MIR") == "1":
         raise Error("hosted builds require a native rustc plugin")
-    directory = Path(output(compiler, "--print", "sysroot", env=env)) / "lib/rustlib" / TARGET / "codegen-backends"
+    compiler_root = Path(output(compiler, "--print", "sysroot", env=env))
+    directory = compiler_root / "lib/rustlib" / TARGET / "codegen-backends"
     if "RUSTLE_CLIF_BACKEND" in env:
         path = Path(env["RUSTLE_CLIF_BACKEND"])
     else:
@@ -395,8 +396,22 @@ def configure_clif(env, key, compiler, version, rustle):
     with rustle.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as blob:
         if blob.find(b"RUSTLE_CLIF_V1\0\0") < 0:
             raise Error("rebuild Rustle backend with Cranelift support")
+    for name, default in (("CC", "gcc"), ("CXX", "g++"), ("AR", "gcc-ar"),
+                          ("RANLIB", "gcc-ranlib"), ("NM", "gcc-nm")):
+        env.setdefault(name, default)
+    # Match the native CLI, including its fallback for an explicit RUSTC.
+    # A PATH lookup may load another toolchain's LLVM-linked rustdoc.
     env.update(RUSTLE_CLIF_BACKEND=str(path.resolve()), RUSTLE_HOSTED="1",
-               RUSTLE_REAL_RUSTDOC=env.get("RUSTDOC", "rustdoc"), RUSTDOC=str(ROOT / "bin/rustle-rustdoc"))
+               RUSTLE_REAL_RUSTDOC=str(compiler_root / "bin/rustdoc"),
+               RUSTDOC=str(ROOT / "bin/rustle-rustdoc"))
+    if env.get("RUSTLE_TOOLCHAIN"):
+        tools = ROOT / "bin/selected"
+        for name in ("rustc", "rustdoc"):
+            if not os.access(tools / name, os.X_OK):
+                raise Error(f"expected executable selected {name} proxy")
+            key.update(file_identity(tools / name))
+        env["RUSTLE_REAL_RUSTC"] = compiler
+        env["PATH"] = str(tools) + os.pathsep + env.get("PATH", os.defpath)
     key.update(file_identity(path.resolve()))
     key.update(file_identity(ROOT / "bin/rustle-rustdoc"))
     panic = "abort"

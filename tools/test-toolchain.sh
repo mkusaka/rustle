@@ -158,11 +158,33 @@ binary=$(artifact)
 gcc-nm -u "$binary" >imports
 grep -Fq __fentry__ imports
 "$binary"
+# Share a proc macro and a target directory across both documentation formats.
+mkdir -p maker/src
+cat >>Cargo.toml <<'TOML'
+[dependencies]
+maker = { path = "maker" }
+TOML
+cat >maker/Cargo.toml <<'TOML'
+[package]
+name = "maker"
+edition = "2024"
+version = "0.1.0"
+[lib]
+proc-macro = true
+TOML
+cat >maker/src/lib.rs <<'RS'
+extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn make(_: TokenStream) -> TokenStream {
+    "pub fn generated() -> i32 { 3 }".parse().unwrap()
+}
+RS
 # Doctests use a separate rustdoc invocation. Their collector must see
 # the same instrumented rlib and count calls from the test executable.
 cat >src/lib.rs <<'RS'
 /// ```
-/// for i in 1..=500 { assert_eq!(toolchain_test::number(i), i * 3); }
+/// for i in 1..=500 { assert_eq!(toolchain_test::number(i), i * toolchain_test::generated()); }
 /// ```
 #[inline(never)]
 pub fn number(value: i32) -> i32 {
@@ -172,10 +194,32 @@ pub fn number(value: i32) -> i32 {
         value - 10
     }
 }
+maker::make!();
 RS
+docs=(--offline --lib --target-dir "$tmp/docs")
+PATH="$repo/bin:$PATH" LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/automatic/loader" \
+    cargo rustle doc "${docs[@]}" --no-deps >stdout 2>html-log
+grep -Fq 'rustle-clif: rustdoc' html-log
+python3 - "$tmp/docs" <<'PYTHON'
+from pathlib import Path
+import sys
+page, = Path(sys.argv[1]).rglob("toolchain_test/fn.generated.html")
+assert "generated" in page.read_text()
+PYTHON
+PATH="$repo/bin:$PATH" LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/automatic/loader" \
+    cargo rustle rustdoc "${docs[@]}" -- -Zunstable-options --output-format=json >stdout 2>json-log
+grep -Fq 'rustle-clif: rustdoc' json-log
+python3 - "$tmp/docs" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+report, = Path(sys.argv[1]).rglob("doc/toolchain_test.json")
+index = json.loads(report.read_text())["index"]
+assert any(item["name"] == "generated" and "function" in item["inner"] for item in index.values())
+PYTHON
 LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" \
     python3 "$repo/tools/coverage.py" --level branch -o "$tmp/doc.info" -- \
-    cargo +rustle test --doc --offline >stdout 2>doc-log
+    cargo +rustle test --doc --offline --target-dir "$tmp/docs" >stdout 2>doc-log
 grep -Fq '1 passed; 0 failed' stdout
 if grep -Eq '^SF:.*/rustdoctest[^/]*/doctest_(bundle|runner)_' "$tmp/doc.info"; then
     echo 'Generated doctest harnesses leaked into the coverage report' >&2

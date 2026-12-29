@@ -278,6 +278,22 @@ fn current_binary() {
             check = rustup_cargo("-V")
             if "(ohm-" not in check.stdout:
                 self.skipTest("requires cargo from rustup on PATH")
+            # Some native probes launch tools by name. They must see the
+            # selected compilers while Cargo remains the Ohm proxy.
+            (self.root / "build.rs").write_text("""
+use std::{env, ffi::OsStr, process::Command};
+fn version(tool: impl AsRef<OsStr>) -> Vec<u8> {
+    let output = Command::new(tool).arg("-V").output().unwrap();
+    assert!(output.status.success());
+    output.stdout
+}
+fn main() {
+    for (name, key) in [("rustc", "RUSTC"), ("rustdoc", "RUSTDOC")] {
+        assert_eq!(version(name), version(env::var_os(key).unwrap()));
+    }
+    assert!(String::from_utf8_lossy(&version("cargo")).contains("(ohm-"));
+}
+""")
             for fallback in ("0", "1"):
                 with self.subTest(python=fallback):
                     options = {"RUSTLE_PYTHON": fallback}

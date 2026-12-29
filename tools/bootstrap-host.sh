@@ -17,14 +17,28 @@ fi
 stage0=nightly-2026-11-13
 host=x86_64-unknown-linux-gnu
 source "$tools/host-seed.sh"
+# Only the first host needs a nightly driver. Build a private Cranelift
+# plugin for it unless an existing one was supplied explicitly.
+initial=0
+case ${RUSTLE_STAGE0_CODEGEN:-cranelift} in
+    cranelift)
+        if [[ -z ${RUSTLE_HOST_SEED:-} && -z ${RUSTLE_STAGE0_CLIF:-} ]]; then initial=1; fi
+        : "${RUSTLE_REBUILD_HOST_STD:=1}" "${RUSTLE_REBUILD_CARGO:=1}"
+        ;;
+    nightly)
+        if [[ -n ${RUSTLE_HOST_SEED:-} || -n ${RUSTLE_STAGE0_CLIF:-} ]]; then
+            echo "Nightly codegen conflicts with an explicit seed or Cranelift plugin" >&2
+            exit 2
+        fi
+        ;;
+    *) echo "Expected RUSTLE_STAGE0_CODEGEN=cranelift or nightly" >&2; exit 2 ;;
+esac
 if [[ -n ${RUSTLE_STAGE0_CLIF:-} ]]; then
     if [[ -n ${RUSTLE_HOST_SEED:-} ]]; then
         echo 'Choose either a Rustle seed or a stage0 Cranelift plugin' >&2
         exit 2
     fi
     RUSTLE_STAGE0_CLIF=$(realpath -e "$RUSTLE_STAGE0_CLIF")
-    # A stock sysroot lacks the rebuilt Rustle host std and Cargo.
-    : "${RUSTLE_REBUILD_HOST_STD:=1}" "${RUSTLE_REBUILD_CARGO:=1}"
 fi
 case ${RUSTLE_REBUILD_CARGO:-0} in
     0|1) ;;
@@ -32,8 +46,8 @@ case ${RUSTLE_REBUILD_CARGO:-0} in
 esac
 case ${RUSTLE_REBUILD_HOST_STD:-0} in
     0) ;;
-    1) [[ -n ${RUSTLE_HOST_SEED:-} || -n ${RUSTLE_STAGE0_CLIF:-} ]] || {
-        echo "Rebuilding host std requires RUSTLE_HOST_SEED" >&2
+    1) [[ $initial == 1 || -n ${RUSTLE_HOST_SEED:-} || -n ${RUSTLE_STAGE0_CLIF:-} ]] || {
+        echo "Rebuilding host std requires Cranelift" >&2
         exit 1
     } ;;
     *) echo "Expected RUSTLE_REBUILD_HOST_STD=0 or 1" >&2; exit 1 ;;
@@ -55,6 +69,10 @@ fi
 if [[ -n ${RUSTLE_HOST_ARCHIVE:-} ]]; then RUSTLE_HOST_ARCHIVE=$(realpath -e "$RUSTLE_HOST_ARCHIVE"); fi
 work=$(mktemp -d "$(dirname "$dest")/.host-build.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
+if (( initial )); then
+    RUSTLE_STAGE0_CLIF=$work/librustc_codegen_cranelift.so
+    "$tools/build-cranelift.sh" "$RUSTLE_STAGE0_CLIF"
+fi
 cd "$work"
 unset RUSTFLAGS CARGO_BUILD_TARGET CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER
 unset RUSTC RUSTDOC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
@@ -192,7 +210,7 @@ if [[ -n ${RUSTLE_HOST_SEED:-} || ${RUSTLE_REBUILD_HOST_STD:-0} == 1 ]]; then
     rustle_copy_host_std "$host_std" "$lib/lib"
 else
     while IFS=: read -r kind file; do
-        if [[ $kind == file && $file == lib/rustlib/$host/lib/* ]]; then
+        if [[ $kind == file && $file == lib/rustlib/$host/lib/* && $file != *.a ]]; then
             cp "$sysroot/$file" "$root/$file"
         fi
     done < "$sysroot/lib/rustlib/manifest-rust-std-$host"
@@ -290,6 +308,11 @@ grep -Fq -- "-Cembed-bitcode=yes is not supported" bitcode.log
 if "${probe_compiler[@]}" -Zcodegen-backend=llvm probe.rs -o unexpected 2>/dev/null; then
     echo "Unexpected LLVM backend" >&2
     exit 1
+fi
+if [[ ${RUSTLE_REBUILD_HOST_STD:-0} == 1 && ${RUSTLE_REBUILD_CARGO:-0} == 1 ]]; then
+    python3 "$tools/audit-native.py" --host "$root"
+else
+    echo "Development host reused bootstrap artifacts. Native artifact audit skipped." >&2
 fi
 mv -T "$root" "$dest"
 echo "Host compiler ready. See docs/host.md for setup and limitations."

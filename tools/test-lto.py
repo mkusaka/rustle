@@ -38,6 +38,25 @@ pub extern "C" fn rustle_zero(x: u32) -> u64 { x as u64 + 1 }
 #[unsafe(no_mangle)]
 pub extern "C" fn rustle_bits(x: u32) -> u32 { (x.count_ones() + x.leading_zeros()) ^ x.trailing_zeros() }
 #[unsafe(no_mangle)]
+pub fn rustle_word(x: u8) -> bool {
+    matches!(x, b'_' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z')
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn rustle_signed(x: i8, y: i16) -> i32 {
+    if x < 0 { x as i32 } else { y as i32 }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn rustle_byte(x: u16) -> u8 { (x as u8).count_ones() as u8 }
+#[unsafe(no_mangle)]
+pub extern "C" fn rustle_merge(x: u8) -> i16 {
+    let k = if x < 128 { x as i16 } else { -300i16 };
+    k + x as i16
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn rustle_guarded(x: u8) -> u8 {
+    if x == 0 { 0 } else { 255 / x }
+}
+#[unsafe(no_mangle)]
 pub extern "C" fn rustle_shared(x: u64) -> u64 { x + 4 }
 #[unsafe(no_mangle)]
 pub extern "C" fn rustle_transform(x: u64) -> u64 { x * 7 + 3 }
@@ -50,6 +69,13 @@ pub extern "C" fn rustle_unchanged(x: u64) -> u64 { x * 2 }
 fn main() {
     let n = std::hint::black_box(other::marker());
     assert_eq!(dep::rustle_shared(n), 9);
+    for x in 0..=255u8 {
+        assert_eq!(dep::rustle_word(x), x.is_ascii_alphanumeric() || x == b'_');
+        assert_eq!(dep::rustle_signed(x as i8, -300), if x < 128 { -300 } else { x as i8 as i32 });
+        assert_eq!(dep::rustle_byte(x as u16 + 256), x.count_ones() as u8);
+        assert_eq!(dep::rustle_merge(x), if x < 128 { x as i16 * 2 } else { x as i16 - 300 });
+        assert_eq!(dep::rustle_guarded(x), 255u8.checked_div(x).unwrap_or(0));
+    }
     assert_eq!(dep::rustle_rotate(n, 65), !10u64);
     assert_eq!(dep::rustle_shift(-(n as i32), 1), -12);
     assert_eq!(dep::rustle_narrow(n + (1 << 32)), 5u32 << 24);
@@ -68,10 +94,10 @@ fn main() {
         if subprocess.check_output([binary], timeout=10) != b"38 10\n":
             raise SystemExit(f"Incorrect CLIF LTO result for {mode}")
         symbols = subprocess.check_output(["gcc-nm", "--defined-only", binary], text=True).split()
-        for leaf in ("transform", "rotate", "shift", "narrow", "zero", "bits"):
+        for leaf in ("transform", "rotate", "shift", "narrow", "zero", "bits", "word", "signed", "byte", "merge"):
             if (f"rustle_{leaf}" in symbols) != (mode == "off"):
                 raise SystemExit(f"Incorrect CLIF LTO inlining of {leaf} for {mode}")
-        if not {"rustle_unchanged", "rustle_shared"}.issubset(symbols):
+        if not {"rustle_unchanged", "rustle_shared", "rustle_guarded"}.issubset(symbols):
             raise SystemExit(f"Missing native CLIF LTO definition for {mode}")
 
     # Both crates refer to dep. Rustc links it into the dylib, so the

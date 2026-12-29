@@ -1,0 +1,2 @@
+#!/bin/sh
+exec "${RUSTLE_REAL_RUSTC:?}" "$@"
