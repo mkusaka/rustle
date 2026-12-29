@@ -1,4 +1,4 @@
-"""Install the direct MIR forward-mode transform before the rejection arm."""
+"""Install the direct MIR scalar transform before the rejection arm."""
 from pathlib import Path
 import sys
 
@@ -19,7 +19,7 @@ path.write_text(source.replace(anchor, """        sym::autodiff if matches!(fx.t
                 fx.tcx.dcx().span_fatal(source_info.span, "expected three autodiff arguments");
             };
             let tuple = codegen_operand(fx, &tuple.node);
-            autodiff::forward(fx, &source.node, &derivative.node, tuple, ret, source_info.span);
+            autodiff::differentiate(fx, &source.node, &derivative.node, tuple, ret, source_info.span);
         }
 
 """ + anchor) + "\nmod autodiff;\n")

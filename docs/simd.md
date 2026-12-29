@@ -98,9 +98,23 @@ The same widths support `llvm.floor`, `llvm.ceil`, `llvm.trunc`,
 the default rounding mode. Tests include positive and negative subnormals,
 halfway values, signed zeros, infinities and NaNs.
 
+The direct trigonometric, hyperbolic, exponential, logarithm and power
+operations use GNU libm. Rustle saves and restores errno around these
+calls. Half-precision inputs use binary32 for the library call and round
+back to binary16. Binary128 uses the matching GNU f128 symbols. The
+`llvm.convert.to.fp16` and `llvm.convert.from.fp16` scalar operations
+exchange raw 16-bit encodings with f32, f64 and f128.
+
+The element-wise unordered atomic forms of memcpy, memmove and memset
+use Cranelift atomic accesses for 1, 2, 4 and 8 byte elements. Use a
+constant element size, aligned regions and a byte count divisible by the
+element size. The [memory tests](../tools/test-volatile.rs) cover both
+overlap directions and zero lengths.
+
 Direct `llvm.sqrt` and `llvm.fma` also support all four scalar and vector
 widths. The fused operation uses a single rounding at the destination
-precision. Tests cover cancellation, a result just below a rounding
+precision. Rustle also selects a fused operation for `llvm.fmuladd`.
+Tests cover cancellation, a result just below a rounding
 midpoint and a finite result whose standalone product would overflow.
 
 Direct `llvm.fptosi.sat` and `llvm.fptoui.sat` convert scalar floats or

@@ -77,6 +77,18 @@ fn check_aggregate() {
 }
 
 unsafe extern "llvm-intrinsic" {
+    #[link_name = "llvm.memcpy.element.unordered.atomic.p0.p0.i32"]
+    fn atomic_copy32(dst: *mut u8, src: *const u8, len: u32, width: u32);
+    #[link_name = "llvm.memcpy.element.unordered.atomic.p0.p0.i64"]
+    fn atomic_copy64(dst: *mut u8, src: *const u8, len: usize, width: u32);
+    #[link_name = "llvm.memmove.element.unordered.atomic.p0.p0.i32"]
+    fn atomic_move32(dst: *mut u8, src: *const u8, len: u32, width: u32);
+    #[link_name = "llvm.memmove.element.unordered.atomic.p0.p0.i64"]
+    fn atomic_move64(dst: *mut u8, src: *const u8, len: usize, width: u32);
+    #[link_name = "llvm.memset.element.unordered.atomic.p0.i32"]
+    fn atomic_set32(dst: *mut u8, src: u8, len: u32, width: u32);
+    #[link_name = "llvm.memset.element.unordered.atomic.p0.i64"]
+    fn atomic_set64(dst: *mut u8, src: u8, len: usize, width: u32);
     #[link_name = "llvm.memcpy.inline.p0.p0.i32"]
     fn inline_copy32(dst: *mut u8, src: *const u8, len: u32, volatile: bool);
     #[link_name = "llvm.memcpy.inline.p0.p0.i64"]
@@ -239,7 +251,80 @@ fn check_direct() {
     }
 }
 
+// Dedicated symbols allow the object check to verify the store widths.
+macro_rules! atomic_copy {
+    ($name:ident, $width:literal) => {
+        #[unsafe(no_mangle)]
+        #[inline(never)]
+        unsafe fn $name(dst: *mut u8, src: *const u8, bytes: usize) {
+            unsafe { atomic_copy64(dst, src, bytes, $width) }
+        }
+    };
+}
+
+atomic_copy!(atomic_byte, 1);
+atomic_copy!(atomic_word, 2);
+atomic_copy!(atomic_dword, 4);
+atomic_copy!(atomic_qword, 8);
+
+fn check_atomic<const W: u32>(copy: unsafe fn(*mut u8, *const u8, usize)) {
+    let width = W as usize;
+    let zero = std::hint::black_box(0usize);
+    for p in [std::ptr::null_mut::<u8>(), std::ptr::without_provenance_mut(1)] {
+        unsafe {
+            copy(p, p, zero);
+            atomic_copy32(p, p, zero as u32, W);
+            atomic_move32(p, p, zero as u32, W);
+            atomic_move64(p, p, zero, W);
+            atomic_set32(p, 0xab, zero as u32, W);
+            atomic_set64(p, 0xcd, zero, W);
+        }
+    }
+    #[derive(Clone, Copy)]
+    #[repr(align(8))]
+    struct Aligned([u8; 80]);
+    let src = Aligned(std::array::from_fn(|i| (i * 37) as u8));
+    for n in std::hint::black_box([0, 1, 2, 7]) {
+        let len = n * width;
+        let mut dst = Aligned([0xa5; 80]);
+        let mut expected = dst.0;
+        let s = src.0.as_ptr();
+        unsafe {
+            copy(dst.0.as_mut_ptr().add(width), s, len);
+            expected[width..width + len].copy_from_slice(&src.0[..len]);
+            assert_eq!(dst.0, expected);
+            atomic_set32(dst.0.as_mut_ptr().add(width), 0xee, len as u32, W);
+            expected[width..width + len].fill(0xee);
+            assert_eq!(dst.0, expected);
+            atomic_copy32(dst.0.as_mut_ptr().add(width), s, len as u32, W);
+            expected[width..width + len].copy_from_slice(&src.0[..len]);
+            assert_eq!(dst.0, expected);
+            atomic_set64(dst.0.as_mut_ptr().add(width), 0x91, len, W);
+            expected[width..width + len].fill(0x91);
+            assert_eq!(dst.0, expected);
+        }
+        for (from, to) in [(0, width), (width, 0), (width, width)] {
+            let mut a = src;
+            let mut b = src;
+            let x = a.0.as_mut_ptr();
+            let y = b.0.as_mut_ptr();
+            let mut expected = src.0;
+            expected.copy_within(from..from + len, to);
+            unsafe {
+                atomic_move32(x.add(to), x.add(from), len as u32, W);
+                atomic_move64(y.add(to), y.add(from), len, W);
+            }
+            assert_eq!(a.0, expected);
+            assert_eq!(b.0, expected);
+        }
+    }
+}
+
 fn main() {
+    check_atomic::<1>(atomic_byte);
+    check_atomic::<2>(atomic_word);
+    check_atomic::<4>(atomic_dword);
+    check_atomic::<8>(atomic_qword);
     check_direct();
     check_inline();
     check_large_inline();

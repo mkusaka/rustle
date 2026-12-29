@@ -357,7 +357,7 @@ receive arguments after `--`. Cargo adds `--bench` to benchmark invocations,
 so a custom benchmark must accept it. The custom harness decides which
 other options such as `--list` it supports.
 
-## Forward automatic differentiation
+## Scalar automatic differentiation
 
 On GNU/Linux x86-64, a staged backend advertising
 `(rustle-autodiff-forward-v1)` accepts one `-Zautodiff=Enable`. Use
@@ -377,12 +377,24 @@ fn main() {
 }
 ```
 
-The initial implementation handles local, non-generic functions whose
-optimized MIR is one straight-line block of copies, constants, negation,
-addition, subtraction, multiplication and division. Arguments and result
+The implementation follows straight-line optimized MIR in local, non-generic
+functions. It supports copies, constants, negation, addition, subtraction,
+multiplication, division and direct scalar calls with available non-generic
+MIR. It differentiates `sqrt`, `exp`, `ln`, `sin` and `cos` through the
+compiler intrinsics used by the standard library. Expansion is bounded to
+32 nested functions and 256 bodies per derivative. Arguments and result
 must all be the same scalar type (`f32` or `f64`). Width must be one.
-Inputs can be `Dual` or `Const`, and results `Dual` or `DualOnly`.
-Reverse mode, remaining branches or calls, and Enzyme options produce
+Forward inputs can be `Dual` or `Const`, with a `Dual` or `DualOnly` result.
+
+A backend also advertising `(rustle-autodiff-reverse-v1)` accepts
+`#[autodiff_reverse]` with `Active` or `Const` inputs, at least one
+`Active` input, and an `Active` or `ActiveOnly` result. Pass the output
+seed last. For `#[autodiff_reverse(grad, Active, Active, Active)]` on
+`fn f(x: f64, y: f64) -> f64 { x * y }`, calling `grad(2., 3., 4.)` yields
+`(6., 12., 8.)`. The first field holds the primal result. `ActiveOnly`
+omits that field and always returns a tuple.
+
+Remaining branches, recursion, indirect calls and Enzyme options produce
 compile errors. No external differentiation pass or LTO is required.
 
 ## OpenMP Test mode

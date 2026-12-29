@@ -1,4 +1,4 @@
-//! Width-one forward differentiation for local, straight-line float MIR.
+//! Width-one forward and reverse differentiation for local, straight-line float MIR.
 use crate::prelude::*;
 use rustc_ast::expand::autodiff_attrs::DiffActivity;
 use rustc_attr_ir::find_attr;
@@ -8,6 +8,10 @@ use rustc_middle::ty::adjustment::PointerCoercion;
 // The macro casts the primal function item to a function pointer. MIR may
 // fold that cast to a pointer constant. Never guess a dynamic target.
 fn primal<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, source: &Operand<'tcx>) -> Option<DefId> {
+    use mir::visit::{PlaceContext, VisitPlacesWith, Visitor};
+    if !matches!(source.ty(fx.mir, fx.tcx).kind(), ty::FnPtr(..)) {
+        return None;
+    }
     if let Some(c) = source.constant() {
         let (value, _) = crate::constant::eval_mir_constant(fx, c);
         let ConstValue::Scalar(InterpScalar::Ptr(ptr, _)) = value else { return None };
@@ -19,6 +23,19 @@ fn primal<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, source: &Operand<'tcx>) -> Option
     }
     let place = source.place()?;
     if !place.projection.is_empty() || place.local.index() <= fx.mir.arg_count {
+        return None;
+    }
+    // A direct intrinsic call can pass a mutable local. Looking only at
+    // Assign statements misses call destinations, asm and pointer writes.
+    let mut writes = 0usize;
+    let mut borrowed = false;
+    VisitPlacesWith(|p: Place<'tcx>, context: PlaceContext| {
+        if p.local == place.local {
+            borrowed |= context.is_borrow() || context.is_address_of();
+            writes += usize::from(context.is_mutating_use());
+        }
+    }).visit_body(fx.mir);
+    if writes != 1 || borrowed {
         return None;
     }
     let mut result = None;
@@ -46,44 +63,133 @@ fn primal<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, source: &Operand<'tcx>) -> Option
     result
 }
 
-// A structurally inactive value has no tangent. Omitting that term avoids
-// introducing 0 * infinity when differentiating an active expression.
+// A scalar has a primal CLIF value and, only if structurally active, an
+// index into the derivative graph. No graph or tape escapes codegen.
 #[derive(Clone, Copy)]
-struct Dual(Value, Option<Value>);
+struct ScalarValue(Value, Option<usize>);
 
-fn combine(
-    fx: &mut FunctionCx<'_, '_, '_>, a: Option<Value>, b: Option<Value>, subtract: bool,
-) -> Option<Value> {
-    match (a, b) {
-        (Some(x), Some(y)) if subtract => Some(fx.bcx.ins().fsub(x, y)),
-        (Some(x), Some(y)) => Some(fx.bcx.ins().fadd(x, y)),
-        (None, Some(y)) if subtract => Some(fx.bcx.ins().fneg(y)),
-        _ => a.or(b),
+#[derive(Clone, Copy)]
+enum Weight {
+    Unit,
+    Neg,
+    Product(Value),
+    NegativeProduct(Value),
+}
+
+impl Weight {
+    fn apply(self, fx: &mut FunctionCx<'_, '_, '_>, d: Value) -> Value {
+        match self {
+            Self::Unit => d,
+            Self::Neg => fx.bcx.ins().fneg(d),
+            Self::Product(v) => fx.bcx.ins().fmul(d, v),
+            Self::NegativeProduct(v) => {
+                let product = fx.bcx.ins().fmul(d, v);
+                fx.bcx.ins().fneg(product)
+            }
+        }
     }
 }
 
-fn binary(fx: &mut FunctionCx<'_, '_, '_>, op: BinOp, a: Dual, b: Dual) -> Option<Dual> {
-    Some(match op {
-        BinOp::Add => Dual(fx.bcx.ins().fadd(a.0, b.0), combine(fx, a.1, b.1, false)),
-        BinOp::Sub => Dual(fx.bcx.ins().fsub(a.0, b.0), combine(fx, a.1, b.1, true)),
-        BinOp::Mul => {
-            let dx = a.1.map(|v| fx.bcx.ins().fmul(v, b.0));
-            let dy = b.1.map(|v| fx.bcx.ins().fmul(a.0, v));
-            Dual(fx.bcx.ins().fmul(a.0, b.0), combine(fx, dx, dy, false))
+type Edge = Option<(usize, Weight)>;
+
+#[derive(Clone, Copy)]
+struct Node {
+    parents: [Edge; 2],
+    divisor: Option<Value>,
+    derivative: Option<Value>,
+}
+
+#[derive(Default)]
+struct Graph(Vec<Node>);
+
+fn accumulate(fx: &mut FunctionCx<'_, '_, '_>, dst: &mut Option<Value>, value: Value) {
+    *dst = Some(match *dst {
+        Some(old) => fx.bcx.ins().fadd(old, value),
+        None => value,
+    });
+}
+
+fn divide(fx: &mut FunctionCx<'_, '_, '_>, d: Value, divisor: Option<Value>) -> Value {
+    match divisor {
+        Some(v) => fx.bcx.ins().fdiv(d, v),
+        None => d,
+    }
+}
+
+impl ScalarValue {
+    fn edge(self, weight: Weight) -> Edge {
+        self.1.map(|i| (i, weight))
+    }
+}
+
+impl Graph {
+    fn input(&mut self, x: Value, seed: Option<Value>) -> ScalarValue {
+        let index = self.0.len();
+        self.0.push(Node { parents: [None; 2], divisor: None, derivative: seed });
+        ScalarValue(x, Some(index))
+    }
+
+    fn record(&mut self, x: Value, a: Edge, b: Edge, divisor: Option<Value>) -> ScalarValue {
+        if a.is_none() && b.is_none() {
+            return ScalarValue(x, None);
         }
+        let index = self.0.len();
+        self.0.push(Node { parents: [a, b], divisor, derivative: None });
+        ScalarValue(x, Some(index))
+    }
+
+    fn forward(&mut self, fx: &mut FunctionCx<'_, '_, '_>) {
+        for i in 0..self.0.len() {
+            let node = self.0[i];
+            let mut sum = None;
+            for (parent, weight) in node.parents.into_iter().flatten() {
+                if let Some(d) = self.0[parent].derivative {
+                    let term = weight.apply(fx, d);
+                    accumulate(fx, &mut sum, term);
+                }
+            }
+            if let Some(d) = sum {
+                self.0[i].derivative = Some(divide(fx, d, node.divisor));
+            }
+        }
+    }
+
+    // Transpose the same local linear maps. In particular the derivative
+    // of a/b is (da - (a/b)*db)/b, so divide the incoming seed first.
+    fn reverse(&mut self, fx: &mut FunctionCx<'_, '_, '_>, result: ScalarValue, seed: Value) {
+        let Some(index) = result.1 else { return };
+        self.0[index].derivative = Some(seed);
+        for i in (0..=index).rev() {
+            let node = self.0[i];
+            let Some(d) = node.derivative else { continue };
+            let d = divide(fx, d, node.divisor);
+            for (parent, weight) in node.parents.into_iter().flatten() {
+                let term = weight.apply(fx, d);
+                accumulate(fx, &mut self.0[parent].derivative, term);
+            }
+        }
+    }
+}
+
+fn binary(
+    fx: &mut FunctionCx<'_, '_, '_>, graph: &mut Graph, op: BinOp, a: ScalarValue, b: ScalarValue,
+) -> Option<ScalarValue> {
+    use Weight::*;
+    Some(match op {
+        BinOp::Add => graph.record(fx.bcx.ins().fadd(a.0, b.0), a.edge(Unit), b.edge(Unit), None),
+        BinOp::Sub => graph.record(fx.bcx.ins().fsub(a.0, b.0), a.edge(Unit), b.edge(Neg), None),
+        BinOp::Mul => graph.record(fx.bcx.ins().fmul(a.0, b.0), a.edge(Product(b.0)), b.edge(Product(a.0)), None),
         BinOp::Div => {
             let q = fx.bcx.ins().fdiv(a.0, b.0);
-            let dy = b.1.map(|v| fx.bcx.ins().fmul(q, v));
-            let dq = combine(fx, a.1, dy, true).map(|v| fx.bcx.ins().fdiv(v, b.0));
-            Dual(q, dq)
+            graph.record(q, a.edge(Unit), b.edge(NegativeProduct(q)), Some(b.0))
         }
         _ => return None,
     })
 }
 
 fn read<'tcx>(
-    fx: &mut FunctionCx<'_, '_, 'tcx>, locals: &[Option<Dual>], op: &Operand<'tcx>, ty: Ty<'tcx>,
-) -> Option<Dual> {
+    fx: &mut FunctionCx<'_, '_, 'tcx>, locals: &[Option<ScalarValue>], op: &Operand<'tcx>, ty: Ty<'tcx>,
+) -> Option<ScalarValue> {
     if let Some(p) = op.place() {
         if !p.projection.is_empty() {
             return None;
@@ -93,10 +199,153 @@ fn read<'tcx>(
     if op.constant()?.const_.ty() != ty {
         return None;
     }
-    Some(Dual(codegen_operand(fx, op).load_scalar(fx), None))
+    Some(ScalarValue(codegen_operand(fx, op).load_scalar(fx), None))
 }
 
-pub(super) fn forward<'tcx>(
+// Match only compiler intrinsics. Inherent float methods and local helpers
+// are followed through their MIR, never identified by a spelling alone.
+fn math(
+    fx: &mut FunctionCx<'_, '_, '_>, graph: &mut Graph, name: &str, single: bool, x: ScalarValue,
+) -> Option<ScalarValue> {
+    let abi = AbiParam::new(if single { types::F32 } else { types::F64 });
+    let call = |fx: &mut FunctionCx<'_, '_, '_>, f32_name: &str, f64_name: &str| {
+        fx.lib_call(if single { f32_name } else { f64_name }, vec![abi], vec![abi], &[x.0])[0]
+    };
+    use Weight::*;
+    let y = match name {
+        "sqrt" | "sqrtf32" | "sqrtf64" => fx.bcx.ins().sqrt(x.0),
+        "exp" => call(fx, "expf", "exp"),
+        "log" => call(fx, "logf", "log"),
+        "sin" => call(fx, "sinf", "sin"),
+        "cos" => call(fx, "cosf", "cos"),
+        _ => return None,
+    };
+    if x.1.is_none() {
+        return Some(ScalarValue(y, None));
+    }
+    let (weight, divisor) = match name {
+        "sqrt" | "sqrtf32" | "sqrtf64" => (Unit, Some(fx.bcx.ins().fadd(y, y))),
+        "exp" => (Product(y), None),
+        "log" => (Unit, Some(x.0)),
+        "sin" => (Product(call(fx, "cosf", "cos")), None),
+        "cos" => (NegativeProduct(call(fx, "sinf", "sin")), None),
+        _ => return None,
+    };
+    Some(graph.record(y, x.edge(weight), None, divisor))
+}
+
+// Bound both call depth and total expansion. A nonrecursive chain of
+// repeated calls could otherwise expand exponentially during lowering.
+struct Expansion {
+    active: Vec<DefId>,
+    remaining: usize,
+    graph: Graph,
+}
+
+fn evaluate<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    def: DefId,
+    ty: Ty<'tcx>,
+    inputs: Vec<ScalarValue>,
+    expansion: &mut Expansion,
+    span: Span,
+) -> ScalarValue {
+    let tcx = fx.tcx;
+    let fail = |why: &str| -> ! {
+        tcx.dcx().span_fatal(span, format!("unsupported Rustle autodiff: {why}"))
+    };
+    if expansion.active.contains(&def) {
+        fail("recursive calls");
+    }
+    if expansion.active.len() >= 32 || expansion.remaining == 0 {
+        fail("scalar call expansion limit exceeded");
+    }
+    expansion.active.push(def);
+    expansion.remaining -= 1;
+    let body = tcx.optimized_mir(def);
+    if body.local_decls[mir::RETURN_PLACE].ty != ty
+        || body.arg_count != inputs.len()
+        || body.args_iter().any(|arg| body.local_decls[arg].ty != ty)
+    {
+        fail("expected a matching scalar callee signature");
+    }
+    let mut locals = vec![None; body.local_decls.len()];
+    for (arg, input) in body.args_iter().zip(inputs) {
+        locals[arg.index()] = Some(input);
+    }
+    let mut block = mir::START_BLOCK;
+    for _ in 0..body.basic_blocks.len() {
+        let term = &body.basic_blocks[block].terminator().kind;
+        if !matches!(term, TerminatorKind::Return | TerminatorKind::Call { .. }) {
+            fail("expected straight-line arithmetic and direct scalar calls");
+        }
+        for stmt in &body.basic_blocks[block].statements {
+            let assign = match &stmt.kind {
+                StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => continue,
+                StatementKind::Assign(assign) => assign,
+                _ => fail("unsupported primal statement"),
+            };
+            let (dst, rhs) = &**assign;
+            if !dst.projection.is_empty() || body.local_decls[dst.local].ty != ty {
+                fail("expected a scalar float local");
+            }
+            let mut load = |op: &Operand<'tcx>| read(fx, &locals, op, ty)
+                .unwrap_or_else(|| fail("unsupported primal operand"));
+            let value = match rhs {
+                Rvalue::Use(x, _) => load(x),
+                Rvalue::UnaryOp(UnOp::Neg, x) => {
+                    let x = load(x);
+                    expansion.graph.record(fx.bcx.ins().fneg(x.0), x.edge(Weight::Neg), None, None)
+                }
+                Rvalue::BinaryOp(op, operands) => {
+                    let a = load(&operands.0);
+                    let b = load(&operands.1);
+                    binary(fx, &mut expansion.graph, *op, a, b).unwrap_or_else(|| fail("unsupported arithmetic operation"))
+                }
+                _ => fail("unsupported primal expression"),
+            };
+            locals[dst.local.index()] = Some(value);
+        }
+        match term {
+            TerminatorKind::Return => {
+                expansion.active.pop();
+                return locals[0].unwrap_or_else(|| fail("missing return value"));
+            }
+            TerminatorKind::Call { func, args, destination, target: Some(next), .. } => {
+                if !destination.projection.is_empty() || body.local_decls[destination.local].ty != ty {
+                    fail("expected a scalar call result");
+                }
+                let Some((callee, generics)) = func.const_fn_def() else {
+                    fail("expected a direct function call")
+                };
+                let values: Vec<_> = args.iter().map(|arg| {
+                    read(fx, &locals, &arg.node, ty).unwrap_or_else(|| fail("unsupported call argument"))
+                }).collect();
+                let result = if tcx.intrinsic(callee).is_some() {
+                    let [x] = values.as_slice() else { fail("unsupported intrinsic arity") };
+                    math(fx, &mut expansion.graph, tcx.item_name(callee).as_str(), ty == tcx.types.f32, *x)
+                        .unwrap_or_else(|| fail("unsupported math intrinsic"))
+                } else {
+                    use rustc_hir::def::DefKind;
+                    if !generics.is_empty()
+                        || !matches!(tcx.def_kind(callee), DefKind::Fn | DefKind::AssocFn)
+                        || tcx.generics_of(callee).count() != 0
+                        || !tcx.is_mir_available(callee)
+                    {
+                        fail("expected a non-generic callee with available MIR");
+                    }
+                    evaluate(fx, callee, ty, values, expansion, span)
+                };
+                locals[destination.local.index()] = Some(result);
+                block = *next;
+            }
+            _ => fail("expected straight-line arithmetic and direct scalar calls"),
+        }
+    }
+    fail("cyclic control flow")
+}
+
+pub(super) fn differentiate<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     source: &Operand<'tcx>,
     derivative: &Operand<'tcx>,
@@ -111,13 +360,23 @@ pub(super) fn forward<'tcx>(
     let diff_ty = fx.monomorphize(derivative.ty(fx.mir, tcx));
     let ty::FnDef(diff, _) = *diff_ty.kind() else { fail("expected a derivative function") };
     let Some(Some(attrs)) = find_attr!(tcx, diff, RustcAutodiff(attr) => attr.clone()) else {
-        fail("expected an autodiff_forward wrapper")
+        fail("expected a generated autodiff wrapper")
     };
-    if !attrs.mode.is_fwd() || attrs.width != 1
-        || !matches!(attrs.ret_activity, DiffActivity::Dual | DiffActivity::DualOnly)
-        || !attrs.input_activity.iter().all(|a| matches!(a, DiffActivity::Dual | DiffActivity::Const))
+    use DiffActivity::{Active, ActiveOnly, Const, Dual, DualOnly};
+    let reverse = attrs.mode.is_rev();
+    let active = if reverse { Active } else { Dual };
+    let active_count = attrs.input_activity.iter().filter(|a| **a == active).count();
+    if attrs.width != 1 || !(reverse || attrs.mode.is_fwd())
+        || !attrs.input_activity.iter().all(|a| *a == active || *a == Const)
     {
-        fail("expected width-one forward mode, Dual or Const inputs and a Dual or DualOnly result");
+        fail("expected width-one scalar activities");
+    }
+    if reverse {
+        if active_count == 0 || !matches!(attrs.ret_activity, Active | ActiveOnly) {
+            fail("reverse mode requires an Active input and an Active or ActiveOnly result");
+        }
+    } else if !matches!(attrs.ret_activity, Dual | DualOnly) {
+        fail("forward mode requires a Dual or DualOnly result");
     }
     let Some(def) = primal(fx, source) else { fail("expected a known primal function") };
     if !def.is_local() || !matches!(tcx.def_kind(def), rustc_hir::def::DefKind::Fn)
@@ -133,29 +392,24 @@ pub(super) fn forward<'tcx>(
     {
         fail("expected matching scalar f32 or f64 inputs and result");
     }
-    let pair = attrs.ret_activity == DiffActivity::Dual;
+    let keep_primal = attrs.ret_activity == active;
+    let outputs = (if reverse { active_count } else { 1 }) + usize::from(keep_primal);
     let result_ty = ret.layout().ty;
-    if pair {
+    // ActiveOnly returns a tuple even when there is just one gradient.
+    if reverse || keep_primal {
         if !matches!(result_ty.kind(), ty::Tuple(fields)
-            if fields.len() == 2 && fields[0] == ty && fields[1] == ty)
+            if fields.len() == outputs && (0..outputs).all(|i| fields[i] == ty))
         {
-            fail("expected a primal and tangent result pair");
+            fail("result tuple does not match derivative activities");
         }
     } else if result_ty != ty {
         fail("expected a scalar tangent result");
     }
     let ty::Tuple(fields) = tuple.layout().ty.kind() else { fail("expected an argument tuple") };
-    let count = body.arg_count + attrs.input_activity.iter()
-        .filter(|a| matches!(a, DiffActivity::Dual)).count();
+    let count = body.arg_count + if reverse { 1 } else { active_count };
     if fields.len() != count || (0..fields.len()).any(|i| fields[i] != ty) {
         fail("argument tuple does not match derivative activities");
     }
-    if body.basic_blocks.len() != 1
-        || !matches!(body.basic_blocks[mir::START_BLOCK].terminator().kind, TerminatorKind::Return)
-    {
-        fail("expected straight-line arithmetic without control flow or calls");
-    }
-    let mut locals = vec![None; body.local_decls.len()];
     let (ptr, _) = tuple.force_stack(fx);
     let tuple = CValue::by_ref(ptr, tuple.layout());
     let mut index = 0;
@@ -164,50 +418,47 @@ pub(super) fn forward<'tcx>(
         index += 1;
         field.load_scalar(fx)
     };
-    for (arg, activity) in body.args_iter().zip(attrs.input_activity.iter()) {
+    let mut expansion = Expansion { active: Vec::new(), remaining: 256, graph: Graph::default() };
+    let mut inputs = Vec::with_capacity(body.arg_count);
+    let mut gradients = Vec::with_capacity(active_count);
+    for activity in attrs.input_activity.iter() {
         let x = next();
-        let dx = if *activity == DiffActivity::Dual { Some(next()) } else { None };
-        locals[arg.index()] = Some(Dual(x, dx));
-    }
-    for stmt in &body.basic_blocks[mir::START_BLOCK].statements {
-        let assign = match &stmt.kind {
-            StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => continue,
-            StatementKind::Assign(assign) => assign,
-            _ => fail("unsupported primal statement"),
-        };
-        let (dst, rhs) = &**assign;
-        if !dst.projection.is_empty() || body.local_decls[dst.local].ty != ty {
-            fail("expected a scalar float local");
+        if *activity == active {
+            let seed = if reverse { None } else { Some(next()) };
+            let input = expansion.graph.input(x, seed);
+            gradients.push(input);
+            inputs.push(input);
+        } else {
+            inputs.push(ScalarValue(x, None));
         }
-        let mut load = |op: &Operand<'tcx>| read(fx, &locals, op, ty)
-            .unwrap_or_else(|| fail("unsupported primal operand"));
-        let value = match rhs {
-            Rvalue::Use(x, _) => load(x),
-            Rvalue::UnaryOp(UnOp::Neg, x) => {
-                let x = load(x);
-                Dual(fx.bcx.ins().fneg(x.0), x.1.map(|v| fx.bcx.ins().fneg(v)))
-            }
-            Rvalue::BinaryOp(op, operands) => {
-                let a = load(&operands.0);
-                let b = load(&operands.1);
-                binary(fx, *op, a, b).unwrap_or_else(|| fail("unsupported arithmetic operation"))
-            }
-            _ => fail("unsupported primal expression"),
-        };
-        locals[dst.local.index()] = Some(value);
     }
-    let Dual(value, tangent) = locals[0].unwrap_or_else(|| fail("missing return value"));
-    let tangent = tangent.unwrap_or_else(|| {
-        let bits = if ty == tcx.types.f32 { types::I32 } else { types::I64 };
-        let zero = fx.bcx.ins().iconst(bits, 0);
-        codegen_bitcast(fx, if ty == tcx.types.f32 { types::F32 } else { types::F64 }, zero)
-    });
-    if pair {
-        let primal = ret.place_field(fx, FieldIdx::from_usize(0));
-        primal.write_cvalue(fx, CValue::by_val(value, primal.layout()));
-        let shadow = ret.place_field(fx, FieldIdx::from_usize(1));
-        shadow.write_cvalue(fx, CValue::by_val(tangent, shadow.layout()));
+    let seed = if reverse { Some(next()) } else { None };
+    let result = evaluate(fx, def, ty, inputs, &mut expansion, span);
+    let graph = &mut expansion.graph;
+    if let Some(seed) = seed {
+        graph.reverse(fx, result, seed);
     } else {
-        ret.write_cvalue(fx, CValue::by_val(tangent, ret.layout()));
+        graph.forward(fx);
+        gradients.clear();
+        gradients.push(result);
+    }
+    let mut values = Vec::with_capacity(outputs);
+    if keep_primal {
+        values.push(result.0);
+    }
+    for value in gradients {
+        values.push(value.1.and_then(|i| graph.0[i].derivative).unwrap_or_else(|| {
+            let bits = if ty == tcx.types.f32 { types::I32 } else { types::I64 };
+            let zero = fx.bcx.ins().iconst(bits, 0);
+            codegen_bitcast(fx, if ty == tcx.types.f32 { types::F32 } else { types::F64 }, zero)
+        }));
+    }
+    if outputs == 1 {
+        ret.write_cvalue(fx, CValue::by_val(values[0], ret.layout()));
+    } else {
+        for (i, value) in values.into_iter().enumerate() {
+            let field = ret.place_field(fx, FieldIdx::from_usize(i));
+            field.write_cvalue(fx, CValue::by_val(value, field.layout()));
+        }
     }
 }

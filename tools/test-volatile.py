@@ -20,6 +20,13 @@ with tempfile.TemporaryDirectory() as tmp:
             cwd=tmp, env=env, check=True)
         subprocess.run([binary], cwd=tmp, env=env, check=True, timeout=30)
         dump = subprocess.check_output(["objdump", "-dr", "-Mintel", obj], text=True)
+        if "__llvm_mem" in dump:
+            raise SystemExit("Unexpected runtime helper for atomic transfer")
+        for width in ("BYTE", "WORD", "DWORD", "QWORD"):
+            body = dump.partition(f"<atomic_{width.lower()}>:")[2].partition("\n\n")[0]
+            if ("mfence" not in body or not re.search(rf"\bmov\s+{width} PTR", body)
+                    or not re.search(rf"\bmov(?:zx)?\s+\w+,{width} PTR", body)):
+                raise SystemExit(f"Missing {width} atomic transfer at opt-level={opt}")
         for label in ("copy", "fill", "large", "volatile"):
             body = dump.partition(f"<direct_inline_{label}>:")[2].partition("\n\n")[0]
             if not body or re.search(r"\bcallq?\s|R_X86_64_(?:PLT32|GOTPCREL)", body):
@@ -55,6 +62,15 @@ with tempfile.TemporaryDirectory() as tmp:
     if len(re.findall(r"\bcallq?\s", direct)) != 2:
         raise SystemExit("Repeated volatile memset calls did not survive optimization")
     for name, signature, args, *error in (
+        ("llvm.memset.element.unordered.atomic.p0.i32", "p: *mut u8, b: u8, n: u32, w: bool",
+         "p, 0, 0, true"),
+        ("llvm.memmove.element.unordered.atomic.p0.p0.i64", "p: *mut u8, q: *const u8, n: u64, w: u32",
+         "p, p, 0, std::hint::black_box(4)", "requires a constant element size"),
+        ("llvm.memset.element.unordered.atomic.p0.i32", "p: *mut u8, b: u8, n: u32, w: u32",
+         "p, 0, 0, { let mut w = 4; *std::hint::black_box(&mut w) = 8; w }",
+         "requires a constant element size"),
+        *(("llvm.memcpy.element.unordered.atomic.p0.p0.i32", "p: *mut u8, q: *const u8, n: u32, w: u32",
+           f"p, p, 0, {size}", "requires a constant element size") for size in (0, 3, 16)),
         ("llvm.memcpy.p0.p0.i64", "p: *mut u8, q: *const u8, n: u32, v: bool", "p, p, 0, true"),
         ("llvm.memmove.p0.p0.i32", "p: *mut u8, q: u64, n: u32, v: bool", "p, 0, 0, false"),
         ("llvm.memset.p0.i64", "p: *mut u8, b: u32, n: u64, v: bool", "p, 0, 0, false"),

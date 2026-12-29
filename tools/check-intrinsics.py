@@ -1452,12 +1452,18 @@ def patch(root):
     float_ops = ("fabs", "copysign", "minnum", "maxnum", "minimum", "maximum",
                  "minimumnum", "maximumnum", "floor", "ceil", "trunc", "round", "roundeven",
                  "rint", "nearbyint", "sqrt", "sin", "cos", "exp", "exp2", "log", "log2", "log10",
-                 "pow", "powi", "ldexp", "is.fpclass")
+                 "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "exp10", "fmuladd",
+                 "pow", "powi", "ldexp", "is.fpclass", "convert.to.fp16", "convert.from.fp16")
     if any(f"llvm.{op}." in source for op in float_ops if op != "roundeven"):
         raise SystemExit("Unexpected floating point dispatch, check compiler revision")
     updates[path] = source[:source.index(start)] + r'''
         _ if intrinsic.starts_with("llvm.fptosi.sat.") || intrinsic.starts_with("llvm.fptoui.sat.") => {
             rustle_saturating_float_cast(fx, intrinsic, args, ret, span);
+        }
+
+        "llvm.convert.to.fp16.f32" | "llvm.convert.to.fp16.f64" | "llvm.convert.to.fp16.f128"
+        | "llvm.convert.from.fp16.f32" | "llvm.convert.from.fp16.f64" | "llvm.convert.from.fp16.f128" => {
+            rustle_convert_fp16(fx, intrinsic, args, ret, span);
         }
 
         "llvm.is.fpclass.f16" | "llvm.is.fpclass.f32" | "llvm.is.fpclass.f64" | "llvm.is.fpclass.f128" => {
@@ -1473,6 +1479,8 @@ def patch(root):
             | "llvm.minimum" | "llvm.maximum" | "llvm.minimumnum" | "llvm.maximumnum"
             | "llvm.floor" | "llvm.ceil" | "llvm.trunc" | "llvm.round" | "llvm.roundeven"
             | "llvm.rint" | "llvm.nearbyint" | "llvm.sqrt" | "llvm.fma"
+            | "llvm.fmuladd" | "llvm.tan" | "llvm.asin" | "llvm.acos" | "llvm.atan" | "llvm.atan2"
+            | "llvm.sinh" | "llvm.cosh" | "llvm.tanh" | "llvm.exp10"
             | "llvm.sin" | "llvm.cos" | "llvm.exp" | "llvm.exp2"
             | "llvm.log" | "llvm.log2" | "llvm.log10" | "llvm.pow", _
         ))) => {
@@ -1586,10 +1594,18 @@ fn main() {{ unsafe {{ std::hint::black_box(count({arguments})); }} }}
             ("llvm.fptosi.sat.i32.f32", "(x: i32) -> i32", "1"),
             ("llvm.fptoui.sat.i32.f32", "(x: f32) -> f32", "1."),
             ("llvm.fptosi.sat.v4i32.v4f32", "(x: f32) -> i32", "1."),
+            ("llvm.convert.to.fp16.f32", "(x: f64) -> u16", "1."),
+            ("llvm.convert.to.fp16.f64", "(x: f64) -> u32", "1."),
+            ("llvm.convert.from.fp16.f32", "(x: u32) -> f32", "1"),
+            ("llvm.convert.from.fp16.f64", "(x: u16) -> f32", "1"),
             ("llvm.is.fpclass.f32", "(x: f32) -> bool", "1."),
             ("llvm.is.fpclass.f64", "(x: f32, mask: i32) -> bool", "1., 1"),
             ("llvm.is.fpclass.f32", "(x: f32, mask: i64) -> bool", "1., 1"),
             ("llvm.is.fpclass.f32", "(x: f32, mask: u32) -> u8", "1., 1"),
+            ("llvm.atan2.f32", "(x: f32) -> f32", "1."),
+            ("llvm.acos.f32", "(x: f32, y: f32) -> f32", "1., 2."),
+            ("llvm.exp10.v2f64", "(x: f64) -> f64", "1."),
+            ("llvm.fmuladd.f64", "(x: f64, y: f64) -> f64", "1., 2."),
             ("llvm.fma.f64", "(x: f64, y: f64) -> f64", "1., 2."),
             ("llvm.fma.f32", "(x: f32, y: f32, z: f64) -> f32", "1., 2., 3."),
             ("llvm.pow.f32", "(x: f32, y: f64) -> f32", "1., 2."),

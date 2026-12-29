@@ -66,10 +66,12 @@ macro_rules! fused_and_root {
         unsafe extern "llvm-intrinsic" {
             #[link_name = concat!("llvm.fma.", $suffix)]
             fn fused(x: $ty, y: $ty, z: $ty) -> $ty;
+            #[link_name = concat!("llvm.fmuladd.", $suffix)]
+            fn contract(x: $ty, y: $ty, z: $ty) -> $ty;
             #[link_name = concat!("llvm.sqrt.", $suffix)]
             fn root(x: $ty) -> $ty;
         }
-        unsafe { (fused($x, $y, $z), root($radicand)) }
+        unsafe { (fused($x, $y, $z), contract($x, $y, $z), root($radicand)) }
     }};
 }
 
@@ -202,19 +204,22 @@ macro_rules! check_width {
         }
         for i in 0..cases.len() {
             let [x, y, z, expected] = cases[i];
-            let (result, root) = fused_and_root!(F, $scalar, x, y, z, roots[i][0]);
+            let (result, contracted, root) = fused_and_root!(F, $scalar, x, y, z, roots[i][0]);
             check_result(result, expected);
+            check_result(contracted, expected);
             check_result(root, roots[i][1]);
 
             let index = |k: usize| (i + k) % cases.len();
             let inputs = |j: usize| V(std::array::from_fn(|k| cases[index(k)][j]));
             let radicands = V(std::array::from_fn(|k| roots[index(k)][0]));
-            let (products, square_roots) =
+            let (products, contracted, square_roots) =
                 fused_and_root!(V, $vector, inputs(0), inputs(1), inputs(2), radicands);
             let products = unsafe { transmute::<V, [F; $n]>(products) };
+            let contracted = unsafe { transmute::<V, [F; $n]>(contracted) };
             let square_roots = unsafe { transmute::<V, [F; $n]>(square_roots) };
             for k in 0..$n {
                 check_result(products[k], cases[index(k)][3]);
+                check_result(contracted[k], cases[index(k)][3]);
                 check_result(square_roots[k], roots[index(k)][1]);
             }
         }
@@ -329,6 +334,14 @@ macro_rules! check_pow {
             fn pow(x: F, y: F) -> F;
             #[link_name = concat!("llvm.pow.", $vector)]
             fn powers(x: V, y: V) -> V;
+            #[link_name = concat!("llvm.atan2.", $scalar)]
+            fn angle(y: F, x: F) -> F;
+            #[link_name = concat!("llvm.atan2.", $vector)]
+            fn angles(y: V, x: V) -> V;
+            #[link_name = concat!("llvm.exp10.", $scalar)]
+            fn exp10(x: F) -> F;
+            #[link_name = concat!("llvm.exp10.", $vector)]
+            fn exp10s(x: V) -> V;
         }
 
         let lanes = |v| unsafe { transmute::<V, [F; 2]>(v) };
@@ -339,6 +352,16 @@ macro_rules! check_pow {
             assert_eq!(lanes(powers(V(x), V(y))), expected);
             assert_eq!(pow(x[0], y[0]), expected[0]);
             assert!(pow(x[1], y[0]).is_nan());
+            for y in [y, black_box([-0.0, 0.0])] {
+                let result = lanes(angles(V(y), V(x)));
+                for i in 0..2 {
+                    let expected = y[i].atan2(x[i]).to_bits();
+                    assert_eq!(result[i].to_bits(), expected);
+                    assert_eq!(angle(y[i], x[i]).to_bits(), expected);
+                }
+            }
+            assert_eq!(exp10(black_box(0.0)), 1.0);
+            assert_eq!(lanes(exp10s(V(black_box([F::NEG_INFINITY, F::INFINITY])))), [0.0, F::INFINITY]);
         }
     }};
 }
@@ -439,7 +462,119 @@ macro_rules! check_fpclass {
     }};
 }
 
+macro_rules! check_extended_math {
+    ($ty:ty, $scalar:literal, $vector:literal, $tiny_exp:literal) => {{
+        type F = $ty;
+        #[repr(simd)]
+        #[derive(Clone, Copy)]
+        struct V([F; 2]);
+
+        macro_rules! unary {
+            ($op:literal, $x:expr, $expected:expr) => {{
+                unsafe extern "llvm-intrinsic" {
+                    #[link_name = concat!("llvm.", $op, ".", $scalar)]
+                    fn scalar(x: F) -> F;
+                    #[link_name = concat!("llvm.", $op, ".", $vector)]
+                    fn vector(x: V) -> V;
+                }
+                let input: F = black_box($x);
+                let expected: F = $expected;
+                unsafe {
+                    assert_eq!(scalar(input).to_bits(), expected.to_bits(), "{}", $op);
+                    let v = transmute::<V, [F; 2]>(vector(V([input, F::NAN])));
+                    assert_eq!(v[0].to_bits(), expected.to_bits(), "{}", $op);
+                    assert!(v[1].is_nan(), "{}", $op);
+                }
+            }};
+        }
+
+        unary!("sin", -0.0, -0.0);
+        unary!("cos", 0.0, 1.0);
+        unary!("tan", -0.0, -0.0);
+        unary!("asin", -0.0, -0.0);
+        unary!("acos", 1.0, 0.0);
+        unary!("atan", -0.0, -0.0);
+        unary!("sinh", -0.0, -0.0);
+        unary!("cosh", 0.0, 1.0);
+        unary!("tanh", -0.0, -0.0);
+        unary!("exp", 0.0, 1.0);
+        unary!("exp10", 0.0, 1.0);
+        unary!("log", 1.0, 0.0);
+        unary!("log10", 1.0, 0.0);
+        // Do not truncate quad inputs or results through f64.
+        let tiny = F::from_bits(1);
+        unary!("exp2", $tiny_exp, tiny);
+        unary!("log2", tiny, $tiny_exp);
+        unsafe extern "llvm-intrinsic" {
+            #[link_name = concat!("llvm.atan2.", $vector)]
+            fn angle(y: V, x: V) -> V;
+            #[link_name = concat!("llvm.pow.", $vector)]
+            fn powers(x: V, y: V) -> V;
+        }
+        unsafe {
+            let xy = angle(V(black_box([-0.0, 0.0])), V([1.0, 1.0]));
+            let signs = transmute::<V, [F; 2]>(xy).map(F::to_bits);
+            assert_eq!(signs, [(-0.0 as F).to_bits(), 0]);
+            let z = powers(V(black_box([2.0, -2.0])), V([$tiny_exp, 3.0]));
+            assert_eq!(transmute::<V, [F; 2]>(z), [tiny, -8.0]);
+        }
+    }};
+}
+
+macro_rules! check_half_storage {
+    ($ty:ty, $suffix:literal) => {{
+        unsafe extern "llvm-intrinsic" {
+            #[link_name = concat!("llvm.convert.to.fp16.", $suffix)]
+            fn pack(x: $ty) -> u16;
+            #[link_name = concat!("llvm.convert.from.fp16.", $suffix)]
+            fn unpack(bits: u16) -> $ty;
+        }
+        unsafe {
+            for bits in 0..=u16::MAX {
+                let expected = f16::from_bits(bits);
+                let expanded = unpack(bits);
+                if expected.is_nan() {
+                    assert!(expanded.is_nan());
+                    assert!(f16::from_bits(pack(expanded)).is_nan());
+                } else {
+                    assert_eq!(expanded.to_bits(), (expected as $ty).to_bits());
+                    assert_eq!(pack(expanded), bits);
+                }
+            }
+            let mid: $ty = black_box(1.00048828125);
+            assert_eq!(pack(mid), 0x3c00);
+            assert_eq!(pack(mid + <$ty>::EPSILON), 0x3c01);
+        }
+    }};
+}
+
+fn check_errno() {
+    unsafe extern "C" {
+        fn __errno_location() -> *mut i32;
+    }
+    unsafe extern "llvm-intrinsic" {
+        #[link_name = "llvm.acos.f64"]
+        fn acos(x: f64) -> f64;
+    }
+    unsafe {
+        let errno = __errno_location();
+        let saved = *errno;
+        *errno = 42;
+        let value = acos(black_box(2.0));
+        let observed = *errno;
+        *errno = saved;
+        assert!(value.is_nan());
+        assert_eq!(observed, 42);
+    }
+}
+
 fn main() {
+    check_errno();
+    check_half_storage!(f32, "f32");
+    check_half_storage!(f64, "f64");
+    check_half_storage!(f128, "f128");
+    check_extended_math!(f16, "f16", "v2f16", -24.0);
+    check_extended_math!(f128, "f128", "v2f128", -16494.0);
     check_fpclass!(f16, "f16", i32);
     check_fpclass!(f32, "f32", u32);
     check_fpclass!(f64, "f64", i32);
@@ -450,6 +585,13 @@ fn main() {
     check_exponents!(f32, "f32", "v2f32", -149);
     check_exponents!(f64, "f64", "v2f64", -1074);
     check_exponents!(f128, "f128", "v2f128", -16494);
+    check_math_widths!("asin", asin);
+    check_math_widths!("acos", acos);
+    check_math_widths!("atan", atan);
+    check_math_widths!("tan", tan);
+    check_math_widths!("sinh", sinh);
+    check_math_widths!("cosh", cosh);
+    check_math_widths!("tanh", tanh);
     check_math_widths!("sin", sin);
     check_math_widths!("cos", cos);
     check_math_widths!("exp", exp);

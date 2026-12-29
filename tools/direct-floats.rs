@@ -13,14 +13,10 @@ fn rustle_direct_float<'tcx>(
     };
     let (opcode, suffix) = intrinsic.rsplit_once('.').unwrap();
     let arity = match opcode {
-        "llvm.fma" => 3,
-        "llvm.sin" | "llvm.cos" | "llvm.exp" | "llvm.exp2"
-        | "llvm.log" | "llvm.log2" | "llvm.log10" | "llvm.pow" => {
-            if !suffix.ends_with("f32") && !suffix.ends_with("f64") {
-                tcx.dcx().span_fatal(span, format!("unsupported llvm intrinsic {intrinsic}"));
-            }
-            if opcode == "llvm.pow" { 2 } else { 1 }
-        }
+        // fmuladd permits contraction. Choose fused semantics on every lane.
+        "llvm.fma" | "llvm.fmuladd" => 3,
+        "llvm.pow" | "llvm.atan2" => 2,
+        _ if rustle_float_libm(opcode).is_some() => 1,
         "llvm.fabs" | "llvm.sqrt" | "llvm.floor" | "llvm.ceil" | "llvm.trunc" | "llvm.round"
         | "llvm.roundeven" | "llvm.nearbyint" | "llvm.rint" => 1,
         _ => 2,
@@ -56,6 +52,15 @@ fn rustle_direct_float<'tcx>(
     let a = codegen_operand(fx, &args[0].node);
     let b = args.get(1).map(|arg| codegen_operand(fx, &arg.node));
     let c = args.get(2).map(|arg| codegen_operand(fx, &arg.node));
+    // GNU libm may set errno on domain or range errors. Direct LLVM
+    // math intrinsics leave it unchanged. Save once across all lanes.
+    let errno = if rustle_x64(fx) && rustle_float_libm(opcode).is_some() {
+        let ptr = AbiParam::new(fx.pointer_type);
+        let address = fx.lib_call("__errno_location", vec![], vec![ptr], &[])[0];
+        Some((address, fx.bcx.ins().load(types::I32, MemFlagsData::new(), address, 0)))
+    } else {
+        None
+    };
     for i in 0..lanes.unwrap_or(1) {
         let (x, y, z, dst) = if lanes.is_some() {
             (
@@ -87,6 +92,32 @@ fn rustle_direct_float<'tcx>(
         };
         dst.write_cvalue(fx, CValue::by_val(value, dst.layout()));
     }
+    if let Some((address, saved)) = errno {
+        fx.bcx.ins().store(MemFlagsData::new(), saved, address, 0);
+    }
+}
+
+fn rustle_float_libm(opcode: &str) -> Option<[&'static str; 3]> {
+    Some(match opcode {
+        "llvm.asin" => ["asinf", "asin", "asinf128"],
+        "llvm.acos" => ["acosf", "acos", "acosf128"],
+        "llvm.atan" => ["atanf", "atan", "atanf128"],
+        "llvm.atan2" => ["atan2f", "atan2", "atan2f128"],
+        "llvm.tan" => ["tanf", "tan", "tanf128"],
+        "llvm.sinh" => ["sinhf", "sinh", "sinhf128"],
+        "llvm.cosh" => ["coshf", "cosh", "coshf128"],
+        "llvm.tanh" => ["tanhf", "tanh", "tanhf128"],
+        "llvm.exp10" => ["exp10f", "exp10", "exp10f128"],
+        "llvm.sin" => ["sinf", "sin", "sinf128"],
+        "llvm.cos" => ["cosf", "cos", "cosf128"],
+        "llvm.exp" => ["expf", "exp", "expf128"],
+        "llvm.exp2" => ["exp2f", "exp2", "exp2f128"],
+        "llvm.log" => ["logf", "log", "logf128"],
+        "llvm.log2" => ["log2f", "log2", "log2f128"],
+        "llvm.log10" => ["log10f", "log10", "log10f128"],
+        "llvm.pow" => ["powf", "pow", "powf128"],
+        _ => return None,
+    })
 }
 
 fn rustle_float_lane(
@@ -120,26 +151,31 @@ fn rustle_float_lane(
         return codegen_bitcast(fx, ty, result);
     }
 
+    if let Some([single, double, quad]) = rustle_float_libm(opcode) {
+        // GNU libm has binary128 symbols. Half operands instead promote
+        // exactly to f32 and the result narrows just once per lane.
+        let (name, arg_ty) = match ty {
+            types::F16 | types::F32 => (single, types::F32),
+            types::F64 => (double, types::F64),
+            types::F128 => (quad, types::F128),
+            _ => unreachable!(),
+        };
+        let param = AbiParam::new(arg_ty);
+        return match y {
+            None => codegen_f16_f128::maybe_with_f16_to_f32(fx, x, |fx, x| {
+                fx.lib_call(name, vec![param], vec![param], &[x])[0]
+            }),
+            Some(y) => codegen_f16_f128::maybe_with_f16_to_f32_pair(fx, x, y, |fx, x, y| {
+                fx.lib_call(name, vec![param; 2], vec![param], &[x, y])[0]
+            }),
+        };
+    }
     let Some(y) = y else {
         // As for Rust SIMD, promote half-precision operands exactly
         // before applying the unary operation and narrowing once.
         return codegen_f16_f128::maybe_with_f16_to_f32(fx, x, |fx, value| {
             let ty = fx.bcx.func.dfg.value_type(value);
             let name = match (opcode, ty) {
-                ("llvm.sin", types::F32) => "sinf",
-                ("llvm.sin", types::F64) => "sin",
-                ("llvm.cos", types::F32) => "cosf",
-                ("llvm.cos", types::F64) => "cos",
-                ("llvm.exp", types::F32) => "expf",
-                ("llvm.exp", types::F64) => "exp",
-                ("llvm.exp2", types::F32) => "exp2f",
-                ("llvm.exp2", types::F64) => "exp2",
-                ("llvm.log", types::F32) => "logf",
-                ("llvm.log", types::F64) => "log",
-                ("llvm.log2", types::F32) => "log2f",
-                ("llvm.log2", types::F64) => "log2",
-                ("llvm.log10", types::F32) => "log10f",
-                ("llvm.log10", types::F64) => "log10",
                 ("llvm.sqrt", types::F128) => "sqrtf128",
                 ("llvm.sqrt", _) => return fx.bcx.ins().sqrt(value),
                 ("llvm.floor", types::F128) => "floorf128",
@@ -165,11 +201,6 @@ fn rustle_float_lane(
             fx.lib_call(name, vec![param], vec![param], &[value])[0]
         });
     };
-    if opcode == "llvm.pow" {
-        let name = if ty == types::F32 { "powf" } else { "pow" };
-        let param = AbiParam::new(ty);
-        return fx.lib_call(name, vec![param; 2], vec![param], &[x, y])[0];
-    }
     let minimum = opcode.starts_with("llvm.min");
     let extreme = if ty == types::F128 {
         if minimum {
@@ -388,5 +419,45 @@ fn rustle_fpclass<'tcx>(
     let finite = fx.bcx.ins().select(small, tiny, normal);
     let is_finite = fx.bcx.ins().icmp(IntCC::UnsignedLessThan, mag, infinity);
     let result = fx.bcx.ins().select(is_finite, finite, special);
+    ret.write_cvalue(fx, CValue::by_val(result, ret.layout()));
+}
+
+// The storage side of convert.*.fp16 is an i16 bit pattern, never a
+// numeric integer cast. In particular, narrowing f64 or f128 via f32
+// would round twice for inputs just above a binary16 halfway point.
+fn rustle_convert_fp16<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    intrinsic: &str,
+    args: &[Spanned<mir::Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+    span: Span,
+) {
+    let tcx = fx.tcx;
+    let invalid = || -> ! {
+        tcx.dcx().span_fatal(span, format!("invalid signature for {intrinsic}"))
+    };
+    let [input] = args else { invalid() };
+    let (opcode, width) = intrinsic.rsplit_once('.').unwrap();
+    let to_half = opcode == "llvm.convert.to.fp16";
+    let src = fx.monomorphize(input.node.ty(fx.mir, tcx));
+    let dst = ret.layout().ty;
+    let (float, bits) = if to_half { (src, dst) } else { (dst, src) };
+    if !bits.is_integral() || fx.layout_of(bits).size.bits() != 16 || !float.is_floating_point() {
+        invalid();
+    }
+    let ty = match (width, fx.layout_of(float).size.bits()) {
+        ("f32", 32) => types::F32,
+        ("f64", 64) => types::F64,
+        ("f128", 128) => types::F128,
+        _ => invalid(),
+    };
+    let input = codegen_operand(fx, &input.node).load_scalar(fx);
+    let result = if to_half {
+        let half = clif_int_or_float_cast(fx, input, false, types::F16, false);
+        codegen_bitcast(fx, types::I16, half)
+    } else {
+        let half = codegen_bitcast(fx, types::F16, input);
+        clif_int_or_float_cast(fx, half, false, ty, false)
+    };
     ret.write_cvalue(fx, CValue::by_val(result, ret.layout()));
 }

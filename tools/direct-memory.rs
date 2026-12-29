@@ -54,10 +54,13 @@ fn rustle_direct_memory<'tcx>(
     };
     let [dst, src, len, flag] = args else { invalid() };
     let (name, suffix) = intrinsic.rsplit_once('.').unwrap();
+    let atomic = name.contains(".element.unordered.atomic.");
     let op = match name {
-        "llvm.memset.p0" | "llvm.memset.inline.p0" => RustleMemory::Fill,
-        "llvm.memcpy.p0.p0" | "llvm.memcpy.inline.p0.p0" => RustleMemory::Copy,
-        "llvm.memmove.p0.p0" => RustleMemory::Move,
+        "llvm.memset.p0" | "llvm.memset.inline.p0"
+        | "llvm.memset.element.unordered.atomic.p0" => RustleMemory::Fill,
+        "llvm.memcpy.p0.p0" | "llvm.memcpy.inline.p0.p0"
+        | "llvm.memcpy.element.unordered.atomic.p0.p0" => RustleMemory::Copy,
+        "llvm.memmove.p0.p0" | "llvm.memmove.element.unordered.atomic.p0.p0" => RustleMemory::Move,
         _ => invalid(),
     };
     let dst_ty = fx.monomorphize(dst.node.ty(fx.mir, tcx));
@@ -74,9 +77,36 @@ fn rustle_direct_memory<'tcx>(
         || !valid_src
         || !len_ty.is_integral()
         || fx.layout_of(len_ty).size.bits() != bits
-        || !flag.node.ty(fx.mir, tcx).is_bool()
-        || flag.node.constant().is_none()
     {
+        invalid();
+    }
+    if atomic {
+        let width_ty = fx.monomorphize(flag.node.ty(fx.mir, tcx));
+        if !width_ty.is_integral() || fx.layout_of(width_ty).size.bits() != 32 {
+            invalid();
+        }
+        // Require a MIR immediate. The fallback search for a local's
+        // defining assignment cannot exclude writes through aliases.
+        let width = flag.node.constant()
+            .and_then(|c| crate::constant::eval_mir_constant(fx, c).0.try_to_scalar_int())
+            .map(|v| v.to_u32());
+        let ty = match width {
+            Some(1) => types::I8,
+            Some(2) => types::I16,
+            Some(4) => types::I32,
+            Some(8) => types::I64,
+            _ => tcx.dcx().span_fatal(span, format!(
+                "{intrinsic} requires a constant element size of 1, 2, 4 or 8 bytes"
+            )),
+        };
+        let dst = codegen_operand(fx, &dst.node).load_scalar(fx);
+        let src = codegen_operand(fx, &src.node).load_scalar(fx);
+        let len = codegen_operand(fx, &len.node).load_scalar(fx);
+        let bytes = clif_intcast(fx, len, types::I64, false);
+        rustle_atomic_memory(fx, op, dst, src, bytes, ty);
+        return;
+    }
+    if !flag.node.ty(fx.mir, tcx).is_bool() || flag.node.constant().is_none() {
         invalid();
     }
     if name.contains(".inline.") {
@@ -188,4 +218,74 @@ fn rustle_inline_memory(
             }
         }
     }
+}
+
+// Element-wise atomics have a stronger contract than byte transfers. Use
+// exactly one CLIF atomic operation per element per side. CLIF's ordering
+// is stronger than unordered, and requires no LLVM runtime helper.
+fn rustle_atomic_memory(
+    fx: &mut FunctionCx<'_, '_, '_>,
+    op: RustleMemory,
+    dst: Value,
+    src: Value,
+    bytes: Value,
+    ty: cranelift_codegen::ir::Type,
+) {
+    let width = i64::from(ty.bytes());
+    let zero = fx.bcx.ins().iconst(types::I64, 0);
+    let stride = fx.bcx.ins().iconst(types::I64, width);
+    let empty = fx.bcx.ins().icmp(IntCC::Equal, bytes, zero);
+    let fill = matches!(op, RustleMemory::Fill);
+    if width > 1 {
+        // A bad length would otherwise wrap around and run forever.
+        // Raw Rust pointers do not carry LLVM's required align attribute.
+        let mut check = fx.bcx.ins().bor(bytes, dst);
+        if !fill {
+            check = fx.bcx.ins().bor(check, src);
+        }
+        let mask = fx.bcx.ins().iconst(types::I64, width - 1);
+        let bad = fx.bcx.ins().band(check, mask);
+        // A zero-length transfer never accesses either pointer.
+        let bad = fx.bcx.ins().select(empty, zero, bad);
+        fx.bcx.ins().trapnz(bad, TrapCode::user(1).unwrap());
+    }
+    let pattern = if fill && width > 1 {
+        let byte = clif_intcast(fx, src, types::I64, false);
+        let ones = fx.bcx.ins().iconst(types::I64, 0x0101010101010101);
+        let repeated = fx.bcx.ins().imul(byte, ones);
+        clif_intcast(fx, repeated, ty, false)
+    } else {
+        src
+    };
+    let reverse = if matches!(op, RustleMemory::Move) {
+        let backwards = fx.bcx.ins().icmp(IntCC::UnsignedGreaterThan, dst, src);
+        Some((backwards, fx.bcx.ins().isub(bytes, stride)))
+    } else {
+        None
+    };
+    let body = fx.bcx.create_block();
+    let done = fx.bcx.create_block();
+    let index = fx.bcx.append_block_param(body, types::I64);
+    fx.bcx.ins().brif(empty, done, &[], body, &[zero.into()]);
+    fx.bcx.switch_to_block(body);
+    let offset = if let Some((backwards, last)) = reverse {
+        let descending = fx.bcx.ins().isub(last, index);
+        fx.bcx.ins().select(backwards, descending, index)
+    } else {
+        index
+    };
+    let value = if fill {
+        pattern
+    } else {
+        let from = fx.bcx.ins().iadd(src, offset);
+        fx.bcx.ins().atomic_load(ty, MemFlagsData::new(), from)
+    };
+    let to = fx.bcx.ins().iadd(dst, offset);
+    fx.bcx.ins().atomic_store(MemFlagsData::new(), value, to);
+    let next = fx.bcx.ins().iadd(index, stride);
+    let finished = fx.bcx.ins().icmp(IntCC::Equal, next, bytes);
+    fx.bcx.ins().brif(finished, done, &[], body, &[next.into()]);
+    fx.bcx.seal_block(body);
+    fx.bcx.seal_block(done);
+    fx.bcx.switch_to_block(done);
 }
