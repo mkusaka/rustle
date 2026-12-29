@@ -24,6 +24,9 @@ EXPECTED = {"hosted": 4, "features": 8, "shlex": 8, "cfg-if": 4, "autocfg": 21, 
 DEFAULT_PACKAGES = tuple(EXPECTED)
 # More expensive or hardware-specific suites require an explicit selection.
 OPTIONAL = {
+    "thiserror": ("2.0.17", "f63587ca0f12b72a0600bcba1d40081f830876000bb46dd2337a3051618f4fc8",
+                  39, ["test", "--test", "test_display", "--test", "test_from",
+                       "--test", "test_source", "--test", "test_transparent"]),
     "simdutf8": ("0.1.5", "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e",
                  13, ["test", "--test", "tests", "--features", "public_imp"]),
     "aho-corasick": ("1.1.4", "ddd31a130427c27518df266943a5308ed92d4b226cc639f5a8f1002816174301",
@@ -157,7 +160,7 @@ def audit_loader(logs, strict, *, rebuilding=False, doctest_pid=None, doctest_to
     return bool(found)
 
 
-def run(root, env, args, data="", *, strict=False, timeout=900, reference=()):
+def run(root, env, args, data="", *, strict=False, timeout=900, reference=(), proc_macro=False):
     with tempfile.TemporaryDirectory() as tmp:
         logs = Path(tmp)
         child = dict(env, LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(logs / "loader"))
@@ -171,7 +174,10 @@ def run(root, env, args, data="", *, strict=False, timeout=900, reference=()):
             print(result.stderr[-3000:])
         if result.returncode:
             raise RuntimeError("Rustle build or execution failed " + failure_summary(result, reference))
-        llvm = audit_loader(logs, strict)
+        # Unprefixed LD_DEBUG_OUTPUT creates loader.PID traces. A dependency
+        # in the lockfile alone does not prove the driver ran its derive macro.
+        stages = {"loader": {"rustc": ("librustc_driver", "libthiserror_impl-")}} if proc_macro else None
+        llvm = audit_loader(logs, strict, stages=stages)
     traces = [json.loads(line[8:]) for line in result.stderr.splitlines() if line.startswith("rustle: {")]
     require(traces and all(t["backend"] == "cranelift" and t["llvm"] is False and t["llvm_items"] == 0
                            for t in traces), "wrong codegen backend")
@@ -321,9 +327,14 @@ def validate(opts):
                 args = OPTIONAL[name][3]
             # memchr runs generated packed-pair tests after an optimized build.
             stdout, row = run(src, package_env, args, strict=opts.strict_host,
-                              timeout=1800 if name == "memchr" else 900)
+                              timeout=1800 if name == "memchr" else 900,
+                              proc_macro=bool(ohm and name == "thiserror"))
             if name == "autocfg":
                 row["targets"] = ["lib", "no_std", "tests"]
+            elif name == "thiserror":
+                row["targets"] = args[2::2]
+                if ohm:
+                    row["proc_macro_loaded"] = "thiserror-impl"
             elif "--lib" in args:
                 row["targets"] = ["lib"]
             if opts.portable:

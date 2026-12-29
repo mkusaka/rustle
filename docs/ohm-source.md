@@ -228,7 +228,8 @@ Set `OHM_DRIVER` to the full driver directory and run
 python3 tools/verify-cranelift.py --ohm "$OHM_DRIVER" --fetch --compare \
   --control-host "$(rustc +nightly-2026-11-13 --print sysroot)" \
   --package shlex --package cfg-if --package autocfg --package rustc-demangle \
-  --package rustfilt --package clru --package aho-corasick --package memchr
+  --package rustfilt --package clru --package aho-corasick --package memchr \
+  --package thiserror
 ```
 
 The check verifies archive checksums and compares test names and outcomes
@@ -241,6 +242,13 @@ Branches starting with `ci/ohm-host-full-crates-` run the comparison after
 the full driver probes. The autocfg selection excludes the upstream test
 that assumes a pre-1.100 Cargo layout. The aho-corasick and memchr runs
 select library tests only.
+
+The thiserror 2.0.17 comparison selects 39 integration tests for display,
+conversion, error sources and transparent forwarding. The Ohm check also
+requires the compiler to load the thiserror-impl procedural macro alongside
+its driver in the same process. It excludes the compile-fail suite, whose
+diagnostics vary between compiler releases. The historical results below
+predate this addition.
 
 [The full Ohm job](https://github.com/mkusaka/rustle/actions/runs/52528783287/job/162516555817)
 at `a64d242f0` matched all 458 selected tests against the stock LLVM

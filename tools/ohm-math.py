@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Backport generic fmuladd and the stable optimize attribute to staged Ohm."""
+"""Backport generic float intrinsics and the stable optimize attribute to staged Ohm."""
 
 import argparse
 from pathlib import Path
@@ -9,6 +9,71 @@ def once(path, text, old, new):
     if text.count(old) != 1:
         raise SystemExit(f"Unexpected Ohm source in {path.name}")
     return text.replace(old, new)
+
+
+def dispatch(traits, source):
+    if "pub unsafe trait FloatPrimitive:" not in traits or "ConstFloatOps" in traits:
+        raise SystemExit("Unexpected Ohm float primitive bounds")
+    widths = ("f16", "f32", "f64", "f128")
+    # name, per-width prefix, arguments. powf32 is powf::<f32>, whereas
+    # powif32 takes a signed i32 exponent.
+    runtime = (
+        ("sqrt", "sqrt", "x: T"),
+        ("powi", "powi", "a: T, x: i32"),
+        ("powf", "pow", "a: T, x: T"),
+    )
+    constant = (
+        ("fma", "fma", "a: T, b: T, c: T"),
+        ("fmuladd", "fmuladd", "a: T, b: T, c: T"),
+        ("floor", "floor", "x: T"),
+        ("ceil", "ceil", "x: T"),
+        ("trunc", "trunc", "x: T"),
+        ("round", "round", "x: T"),
+        ("round_ties_even", "round_ties_even_", "x: T"),
+    )
+    gate = '#[rustc_const_unstable(feature = "core_intrinsics", issue = "none")]'
+    traits += f"""
+/// Dispatch const math operations to the corresponding primitive intrinsic.
+{gate}
+pub const trait ConstFloatOps: FloatPrimitive {{
+"""
+    implementations = {ty: f"\n{gate}\nconst impl ConstFloatOps for {ty} {{\n" for ty in widths}
+    for name, prefix, args in runtime + constant:
+        is_const = (name, prefix, args) in constant
+        if f"fn {name}<" in source:
+            raise SystemExit(f"Unexpected existing generic {name}")
+        values = ", ".join(arg.split(":")[0] for arg in args.split(", "))
+        method = f"fn {name}({args.replace('T', 'Self')}) -> Self"
+        if is_const:
+            traits += f"    {method};\n"
+            source += f"""
+/// Dispatches {name} to the corresponding primitive intrinsic.
+#[inline]
+{gate}
+pub const fn {name}<T: [const] bounds::ConstFloatOps>({args}) -> T {{
+    T::{name}({values})
+}}
+"""
+        else:
+            source += f"""
+intrinsic_dispatch_on_type! {{
+    /// Dispatches {name} to the corresponding primitive intrinsic.
+    #[inline]
+    pub fn {name}<T: bounds::FloatPrimitive>({args}) -> T;
+"""
+        for ty in widths:
+            target = prefix + ty
+            signature = f"pub {'const ' if is_const else ''}fn {target}({args.replace('T', ty)}) -> {ty}"
+            if source.count(signature) != 1:
+                raise SystemExit(f"Unexpected Ohm signature for {target}")
+            if is_const:
+                implementations[ty] += f"    #[inline]\n    {method} {{ super::{target}({values}) }}\n"
+            else:
+                source += f"    {ty} => {{ {target}({values}) }}\n"
+        if not is_const:
+            source += "}\n"
+    traits += "}\n" + "".join(body + "}\n" for body in implementations.values())
+    return traits, source
 
 
 def stage(compiler, library):
@@ -36,41 +101,8 @@ def stage(compiler, library):
         accepted: once(accepted, accepted.read_text(), anchor, anchor + docs + new),
     }
 
-    # Keep the compiler's per-width intrinsic ABI and its CTFE implementations.
-    # The private bound limits dispatch to the same four primitives as core.
-    source = module.read_text()
-    traits = bounds.read_text()
-    if "fn fmuladd<" in source or "RelaxedMulAdd" in traits or "pub unsafe trait FloatPrimitive:" not in traits:
-        raise SystemExit("Unexpected Ohm float primitive bounds")
-    traits += '''
-/// Dispatch relaxed multiply-add to the matching primitive intrinsic.
-#[rustc_const_unstable(feature = "core_intrinsics", issue = "none")]
-pub const trait RelaxedMulAdd: FloatPrimitive {
-    fn relaxed_mul_add(a: Self, b: Self, c: Self) -> Self;
-}
-'''
-    for ty in ("f16", "f32", "f64", "f128"):
-        signature = f"pub const fn fmuladd{ty}(a: {ty}, b: {ty}, c: {ty}) -> {ty}"
-        if source.count(signature) != 1:
-            raise SystemExit(f"Missing Ohm relaxed multiply-add for {ty}")
-        traits += f'''
-#[rustc_const_unstable(feature = "core_intrinsics", issue = "none")]
-const impl RelaxedMulAdd for {ty} {{
-    #[inline]
-    fn relaxed_mul_add(a: Self, b: Self, c: Self) -> Self {{
-        super::fmuladd{ty}(a, b, c)
-    }}
-}}
-'''
-    updates[bounds] = traits
-    updates[module] = source + '''
-/// Returns the product plus the addend, with or without intermediate rounding.
-#[inline]
-#[rustc_const_unstable(feature = "core_intrinsics", issue = "none")]
-pub const fn fmuladd<T: [const] bounds::RelaxedMulAdd>(a: T, b: T, c: T) -> T {
-    T::relaxed_mul_add(a, b, c)
-}
-'''
+    # Preserve Ohm's existing width-specific ABI and CTFE implementations.
+    updates[bounds], updates[module] = dispatch(bounds.read_text(), module.read_text())
     for path, text in updates.items():
         path.write_text(text)
 

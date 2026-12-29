@@ -269,6 +269,7 @@ ohm_direct() {
 }
 for level in 0 3; do
     ohm_probe "direct-fixed-$level" ohm_direct direct-fixed "$level" --cfg rustle_wide
+    ohm_probe "generic-floats-$level" ohm_direct generic-floats "$level"
     ohm_probe "direct-cmp-$level" ohm_direct direct-cmp "$level"
 done
 ohm_probe autodiff python3 "$tools/test-autodiff.py" "$root/bin/rustc" "$plugin"
@@ -356,7 +357,7 @@ PY
     fi
     if [[ ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-crates-* ]]; then
         # The comparison compiler must stay outside isolated seed builds.
-        for package in shlex cfg-if autocfg rustc-demangle rustfilt clru aho-corasick memchr; do
+        for package in shlex cfg-if autocfg rustc-demangle rustfilt clru aho-corasick memchr thiserror; do
             python3 "$tools/verify-cranelift.py" --ohm "$root" --control-host "$sysroot" \
                 --compare --fetch --package "$package" || probe_failure "$package"
         done
