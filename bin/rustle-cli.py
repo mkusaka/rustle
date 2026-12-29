@@ -144,8 +144,8 @@ def clif_version_line(version):
 
 def check_clif_flags(flags, env, *, rustdoc=False):
     line = clif_version_line(env.get("RUSTLE_CLIF_VERSION", ""))
-    mcount = line.endswith(" (rustle-mcount-v1)")
     markers = line.split()
+    mcount = "(rustle-mcount-v1)" in markers
     # Cargo passes the profile LTO setting to rustdoc --test without
     # --emit. Its doctest programs still require an executable link.
     lto_link = "(rustle-lto-v1)" in markers and (
@@ -238,6 +238,14 @@ def check_clif_flags(flags, env, *, rustdoc=False):
 
 
 def clif_flags(flags, env, *, rustdoc=False):
+    # Match Cargo's metadata-only units. Preserve every codegen request,
+    # plugin path and forwarded rustdoc option for normal validation.
+    if not rustdoc and [arg for arg in flags if arg == "--emit" or arg.startswith("--emit=")] == [
+            "--emit=dep-info,metadata"]:
+        for i, flag in enumerate(flags[:-1]):
+            if flag == "-C" and flags[i + 1] in ("linker-plugin-lto", "lto", "lto=thin", "lto=fat"):
+                del flags[i:i + 2]
+                break
     # autocfg 1.5 only checks the exit status of these disposable stdin probes.
     if (not rustdoc and len(flags) >= 7 and flags[0] == "--crate-name"
             and re.fullmatch(r"autocfg_[0-9a-fA-F]{16}_[0-9]+", flags[1])

@@ -14,6 +14,7 @@ cleanup() {
     rm -rf -- "$tmp"
 }
 trap cleanup EXIT
+trap 'echo "Toolchain smoke test failed at line $LINENO" >&2' ERR
 export RUSTUP_HOME="$tmp/home" RUSTLE_TRACE=1
 unset RUSTUP_TOOLCHAIN RUSTUP_TOOLCHAIN_SOURCE RUSTLE_MODE RUSTLE_RESIDENT
 mkdir -p "$tmp/automatic" "$RUSTUP_HOME" "$tmp/app/src" "$tmp/logs"

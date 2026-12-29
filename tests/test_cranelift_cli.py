@@ -622,7 +622,7 @@ use proc_macro::TokenStream;
         with (self.root / "Cargo.toml").open("a") as manifest:
             manifest.write('[dependencies]\nmaker={path="maker"}\n')
         (self.root / "build.rs").write_text(
-            'fn main(){println!("cargo:rustc-env=TAG=BuildMarker");}')
+            'fn main(){println!("cargo:rustc-env=TAG=BuildMarker-{}",std::env::var("OPT_LEVEL").unwrap());}')
         (self.root / "src/lib.rs").write_text(
             'maker::generate!(); #[doc=env!("TAG")] pub fn marker(){} fn hidden(){}')
         for item in ("0", "1"):
@@ -633,11 +633,11 @@ use proc_macro::TokenStream;
                 for command in ("d", "rustdoc"):
                     unsupported = self.invoke(command, ok=False, RUSTLE_ENGINE="", **env)
                     self.assertTrue("RUSTLE_ENGINE=cranelift" in unsupported.stderr)
-                public = self.invoke("d", "--no-deps", *flags, **env)
+                public = self.invoke("d", "--no-deps", *flags, "--config=profile.dev.opt-level='s'", **env)
                 self.assertTrue("rustle-clif: rustdoc" in public.stderr)
                 self.assertGreaterEqual(public.stderr.count("rustle-clif: host"), 2)
                 self.assertTrue(any(out.rglob("clif_app/fn.generated.html")))
-                self.assertTrue(any("BuildMarker" in p.read_text()
+                self.assertTrue(any("BuildMarker-s" in p.read_text()
                                     for p in out.rglob("clif_app/fn.marker.html")))
                 self.assertFalse(any(out.rglob("clif_app/fn.hidden.html")))
                 private = self.invoke("rustdoc", *flags, "--", "--document-private-items", **env)
@@ -684,6 +684,7 @@ use proc_macro::TokenStream;
                 self.assertTrue("E0308" in broken.stderr and "examples/sample.rs" in broken.stderr)
                 example.write_text('fn main(){panic!()}')
                 checked = self.invoke("c", "--all-targets", "--profile=quick",
+                                      "--config=profile.quick.lto='thin'", "--config=profile.quick.incremental=false",
                                       "--message-format=json", **env)
                 artifacts = [row for line in checked.stdout.splitlines()
                              if (row := json.loads(line))["reason"] == "compiler-artifact"
@@ -721,13 +722,19 @@ extern crate test;
                 env = dict(RUSTLE_PYTHON=item)
                 unsupported = self.invoke("bench", ok=False, RUSTLE_ENGINE="", **env)
                 self.assertTrue("RUSTLE_ENGINE=cranelift" in unsupported.stderr)
-                built = self.invoke("bench", "--bench=custom", "--no-run", **env)
+                bench_flags = ("--config", 'profile.bench.opt-level="s"', "--config=profile.bench.opt-level='z'")
+                built = self.invoke("bench", "--bench=custom", "--no-run", "--message-format=json",
+                                    *bench_flags, **env)
+                levels = [a["profile"]["opt_level"] for line in built.stdout.splitlines()
+                          if (a := json.loads(line))["reason"] == "compiler-artifact"
+                          and a["target"]["name"] == "custom"]
+                self.assertEqual(levels, ["z"])
                 self.assertFalse("bench=true" in built.stdout)
                 traces = [json.loads(line[8:]) for line in built.stderr.splitlines()
                           if line.startswith("rustle: {")]
                 self.assertTrue(traces and all(t["backend"] == "cranelift" and
                                                 not t["llvm"] and not t["llvm_items"] for t in traces))
-                run = self.invoke("bench", "--bench", "custom", "--", "--user-arg", **env)
+                run = self.invoke("bench", "--bench", "custom", *bench_flags, "--", "--user-arg", **env)
                 self.assertEqual(run.stdout.strip(), "bench=true debug=false")
                 listed = self.invoke("bench", "--bench", "standard", "--profile=quick",
                                      "--", "--list", **env)
@@ -917,6 +924,10 @@ fn unwind() { panic!("expected"); }
                 ("", ["-C", "debuginfo=limited", "-Csplit-debuginfo=packed", "--emit=obj"], False),
                 ("", ["-Csplit-debuginfo=packed", "-g", "-Cdebuginfo=0"], True),
                 ("", ["-g", "-Csplit-debuginfo=packed", "-Csplit-debuginfo=off"], True),
+                ("", ["--emit=dep-info,metadata", "-C", "linker-plugin-lto"], True),
+                ("", ["--emit=dep-info,metadata", "-C", "lto"], True),
+                ("", ["--emit=dep-info,metadata", "-C", "linker-plugin-lto=other.so"], False),
+                ("", ["--emit=dep-info,metadata", "--emit", "link", "-C", "lto=thin"], False),
                 ("", ["-g", "-Csplit-debuginfo=unpacked", "--emit=metadata,dep-info"], True),
                 ("", ["-g", "-Csplit-debuginfo=packed", "--emit=metadata", "--emit", "link"], False),
                 ("(rustle-pfe-v1)", ["-Zemit-stack-sizes"], False),
@@ -925,7 +936,9 @@ fn unwind() { panic!("expected"); }
                 ("(rustle-ssp-v1)", ["-Zinstrument-mcount"], False),
                 ("(rustle-sizes-v1)", ["-Zstack-protector=all"], False),
                 ("(rustle-sizes-v1)-suffix", ["-Zemit-stack-sizes"], False),
-                ("(rustle-mcount-v1) extra", ["-Zinstrument-mcount"], False),
+                ("(rustle-mcount-v1)-suffix", ["-Zinstrument-mcount"], False),
+                ("(rustle-mcount-v1) (rustle-lsan-v1)", ["-Zinstrument-mcount"], True),
+                ("(rustle-fentry-v1) (rustle-mcount-v1) (rustle-lsan-v1)", ["-Zinstrument-mcount=fentry"], True),
                 ("(rustle-fentry-v1) (rustle-mcount-v1)", ["-Zinstrument-mcount=fentry"], True),
                 ("(rustle-fentry-v1) (rustle-mcount-v1)", ["-Z", "instrument_mcount=fentry"], True),
                 ("(rustle-fentry-v1)", ["-Zinstrument-mcount=fentry"], False),

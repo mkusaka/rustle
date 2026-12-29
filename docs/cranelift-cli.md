@@ -223,7 +223,9 @@ Both spellings require Cranelift and accept Cargo's `--profile` option.
 Cargo can compile and run build scripts and procedural macros during a
 check. These host tools use Cranelift. Cargo normally requests metadata
 only for the selected target crates, so there may be no target codegen
-trace. A successful check does not verify linking or run the tests.
+trace. For those metadata-only units Rustle omits Cargo's profile LTO flags.
+Units that emit code still require support for the selected link mode.
+A successful check does not verify linking or run the tests.
 
 ## Passing options to rustc
 

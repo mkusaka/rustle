@@ -240,7 +240,7 @@ pub fn check_flags<'a>(flags: &'a [String], abort: bool, version: &str) -> Resul
     let has = |marker| line.split_ascii_whitespace().any(|token| token == marker);
     let lto_link =
         option(flags, "--emit")?.is_some_and(|kinds| kinds.split(',').any(|k| k == "link"));
-    let mcount = line.ends_with(" (rustle-mcount-v1)");
+    let mcount = has("(rustle-mcount-v1)");
     let target = option(flags, "--target")?;
     if target.is_some_and(|t| t != TARGET) {
         return Err("unsupported target".into());
@@ -419,7 +419,34 @@ pub fn check_flags<'a>(flags: &'a [String], abort: bool, version: &str) -> Resul
     Ok(target)
 }
 
+// Cargo passes the profile's link mode to metadata-only units during
+// check and doc. There is no link step for these units. Restrict this
+// exception to Cargo's exact output list and plain two-argument options.
+fn metadata_lto(flags: &[String]) -> Option<usize> {
+    let mut emits = flags
+        .iter()
+        .filter(|arg| *arg == "--emit" || arg.starts_with("--emit="));
+    if emits.next()?.as_str() != "--emit=dep-info,metadata" || emits.next().is_some() {
+        return None;
+    }
+    flags.windows(2).position(|pair| {
+        pair[0] == "-C"
+            && matches!(
+                pair[1].as_str(),
+                "linker-plugin-lto" | "lto" | "lto=thin" | "lto=fat"
+            )
+    })
+}
+
 pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
+    let mut metadata;
+    let flags = if let Some(i) = metadata_lto(flags) {
+        metadata = flags.to_vec();
+        metadata.drain(i..i + 2);
+        metadata.as_slice()
+    } else {
+        flags
+    };
     let abort = var("RUSTLE_CLIF_PANIC") == "abort";
     let target = check_flags(flags, abort, &var("RUSTLE_CLIF_VERSION"))?;
     let probe = flags.iter().any(|f| {
