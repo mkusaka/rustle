@@ -1,0 +1,60 @@
+"""Check opt-in staging on a disposable copy of the pinned Ohm compiler."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+STAGE = Path(__file__).resolve().parents[1] / "tools/stage-clif.py"
+
+
+def stage(crate):
+    return subprocess.run([sys.executable, STAGE, "--ohm-1.100.0-18", crate],
+                          timeout=90, capture_output=True)
+
+
+class OhmStaging(unittest.TestCase):
+    def test_wrong_source_fails_before_edits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "src/debuginfo/unwind.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text("wrong source")
+            (root / "Cargo.toml").write_text('[dependencies.cranelift-codegen]\nversion="0.135.0"\n')
+            result = stage(root)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"Expected the pinned Ohm Cranelift", result.stderr)
+            self.assertEqual(source.read_text(), "wrong source")
+
+    @unittest.skipUnless(os.environ.get("OHM_SOURCE"), "set OHM_SOURCE to the pinned source tree")
+    def test_pinned_fork(self):
+        compiler = Path(os.environ["OHM_SOURCE"]) / "compiler"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            crate = root / "rustc_codegen_cranelift"
+            source = compiler / crate.name
+            shutil.copytree(source / "src", crate / "src")
+            shutil.copyfile(source / "Cargo.toml", crate / "Cargo.toml")
+            planner = Path("rustc_codegen_ssa/src/mir/retag.rs")
+            (root / planner).parent.mkdir(parents=True)
+            shutil.copyfile(compiler / planner, root / planner)
+            self.assertEqual(stage(crate).returncode, 0, "Ohm Cranelift staging failed")
+            unwind = (crate / "src/debuginfo/unwind.rs").read_text()
+            self.assertIn("landings.get(&landingpad)", unwind)
+            self.assertEqual(unwind.count("landing_pad: u64::from(landingpad)"), 2)
+            entry = (crate / "src/unwind_module.rs").read_text()
+            self.assertIn("FinalizedMachExceptionHandler::Tag(_, dest)", entry)
+            self.assertIn("let target = *dest;", entry)
+            hooks = (crate / "src/retag.rs").read_text()
+            self.assertIn("for (&ix, field) in field_plans", hooks)
+            self.assertNotIn("RetagFields", hooks)
+            for name in ("driver/aot.rs", "abi/mod.rs"):
+                text = (crate / "src" / name).read_text()
+                self.assertNotIn("rustc_attr_ir::", text)
+                self.assertIn("rustc_hir::attrs::", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

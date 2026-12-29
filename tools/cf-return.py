@@ -150,8 +150,18 @@ replace(module, "self.unwind_context.add_function(&mut self.module, func, ctx);"
         "self.unwind_context.add_function(&mut self.module, func, ctx, &landings);")
 replace("debuginfo/unwind.rs", "        context: &Context,",
         "        context: &Context,\n        landings: &std::collections::BTreeMap<u32, u32>,")
-replace("debuginfo/unwind.rs", "let landing_pad = u64::from(landingpad.as_offset());",
-        """let target = landingpad.as_offset();
+if sys.argv[2:] == ["--ohm-1.100.0-18"]:
+    # CLIF 0.135 stores final code offsets directly, before the relocation
+    # target wrapper was introduced. Map both catch and cleanup entries.
+    old = "cranelift_codegen::MachExceptionHandler::Tag(_, dest)"
+    replace(module, old, "cranelift_codegen::FinalizedMachExceptionHandler::Tag(_, dest)")
+    replace(module, "let target = dest.as_offset();", "let target = *dest;")
+    anchor = "FinalizedMachExceptionHandler::Tag(tag, landingpad) => {"
+    replace("debuginfo/unwind.rs", anchor, anchor + """
+                                    let landingpad = *landings.get(&landingpad).unwrap_or(&landingpad);""")
+else:
+    replace("debuginfo/unwind.rs", "let landing_pad = u64::from(landingpad.as_offset());",
+            """let target = landingpad.as_offset();
                                     let landing_pad = u64::from(*landings.get(&target).unwrap_or(&target));""")
 
 # Generated assembly entry points and inline asm label operands can also
