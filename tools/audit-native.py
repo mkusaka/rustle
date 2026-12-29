@@ -4,6 +4,7 @@ from collections import Counter
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -32,6 +33,34 @@ def llvm_program(name):
 
 class AuditError(RuntimeError):
     """Diagnostics are fixed labels and counts, safe for public CI."""
+
+
+def guard_path(directory):
+    """Catch PATH fallbacks even when a child ignores failure or clears LD_DEBUG."""
+    # Shadow installed LLVM commands only. Inventing a missing llvm-config
+    # would change feature detection in native build scripts.
+    forbidden = set()
+    for path in set(os.get_exec_path()):
+        try:
+            with os.scandir(path or ".") as entries:
+                for entry in entries:
+                    if llvm_program(entry.name) and os.access(entry.path, os.X_OK) and entry.is_file():
+                        forbidden.add(entry.name)
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            continue
+    # Distribution alternatives may expose clang or LLVM binutils without
+    # an LLVM name. Only the first executable on PATH would be selected.
+    for alias in ("cc", "c++", "ld", "ar", "nm", "ranlib"):
+        tool = shutil.which(alias)
+        if tool and llvm_program(Path(os.path.realpath(tool)).name):
+            forbidden.add(alias)
+    directory.mkdir(mode=0o700)
+    for names, marker in ((forbidden, "llvm-called"),
+                          (("cargo", "rustc", "rustdoc", "rustup"), "called")):
+        for name in names:
+            stub = directory / name
+            stub.write_text('#!/bin/sh\n: > "${0%/*}/' + marker + '"\nexit 99\n')
+            stub.chmod(0o700)
 
 
 def _inspect(path, problems):
@@ -133,16 +162,25 @@ def audit(*, host=None, portable=None):
 
 class Parser(argparse.ArgumentParser):
     def error(self, message):
-        self.exit(2, "Expected --host DIR and/or --portable DIR\n")
+        self.exit(2, "Expected --host DIR and/or --portable DIR, or --guard-path NEW_DIR\n")
 
 
 def main():
     parser = Parser(description=__doc__)
     parser.add_argument("--host", type=Path)
     parser.add_argument("--portable", type=Path)
+    parser.add_argument("--guard-path", type=Path, help="create command guards for a clean build")
     args = parser.parse_args()
+    if args.guard_path is not None:
+        if args.host is not None or args.portable is not None:
+            parser.error("conflicting arguments")
+        try:
+            guard_path(args.guard_path)
+        except OSError:
+            sys.exit("Cannot create clean build command guards")
+        return
     try:
-        audit(**vars(args))
+        audit(host=args.host, portable=args.portable)
     except AuditError as error:
         sys.exit(str(error))
     print("Native artifact audit passed")

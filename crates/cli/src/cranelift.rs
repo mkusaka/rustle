@@ -296,6 +296,7 @@ pub fn check_flags<'a>(
     let mut producer = false;
     let mut native_lto = false;
     let mut dylib_lto = false;
+    let mut local_lto = false;
     for (i, arg) in flags.iter().enumerate() {
         if arg == "--g"
             || arg.strip_prefix('-').is_some_and(|s| {
@@ -405,6 +406,7 @@ pub fn check_flags<'a>(
                         && setting.is_empty())
             }
             "thinlto" => {
+                local_lto = !disabled;
                 !disabled
                     && !(has("(rustle-thin-local-v1)")
                         && matches!(setting, "" | "yes" | "on" | "true" | "y"))
@@ -466,6 +468,9 @@ pub fn check_flags<'a>(
             return Err("Cranelift abort mode conflicts with panic=unwind".into());
         }
     }
+    if (object || assembly) && (local_lto || dylib_lto) && !has("(rustle-z-output-v1)") {
+        return Err("Cranelift does not support local or dylib LTO for this output".into());
+    }
     if producer && object && !has("(rustle-obj-lto-v1)") {
         return Err("Cranelift does not support linker-plugin LTO object output".into());
     }
@@ -482,7 +487,6 @@ pub fn check_flags<'a>(
             (!object || has("(rustle-obj-lto-v1)"))
                 && (!assembly || has("(rustle-asm-lto-v1)"))
                 && (!split || has("(rustle-split-output-v1)"))
-                && !dylib_lto
         } else {
             lto_link
         };

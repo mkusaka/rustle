@@ -8,6 +8,11 @@ cp "$tools"/{reseed-portable,host-seed}.sh "$work/"
 mkdir "$work/tools"
 cp "$tools"/{verify-cranelift,bench-crate,audit-native}.py "$work/tools/"
 ln -s tools/verify-cranelift.py "$work/verify-cranelift.py"
+ln -s tools/audit-native.py "$work/audit-native.py"
+mkdir "$work/fallback-tools"
+printf '#!/bin/sh\n: > unexpected-compiler\n' >"$work/fallback-tools/clang-91"
+chmod +x "$work/fallback-tools/clang-91"
+export PATH="$work/fallback-tools:$PATH"
 unset RUSTLE_AUDIT_RESEED
 cd "$work"
 source ./host-seed.sh
@@ -63,6 +68,7 @@ mkdir "$2"
 case $MODE in
     product-fail) exit 12 ;;
     fallback) rustup show || true ;;
+    hidden-llvm) env -u LD_DEBUG -u LD_DEBUG_OUTPUT clang-91 --version || true ;;
     race) mkdir 'output pair' ;;
 esac
 PRODUCT
@@ -88,6 +94,9 @@ run product-fail 12 'seed host' 'output pair'
 run fallback 1 'seed host' 'output pair'
 grep -Fq 'attempted to use the default toolchain' log
 [[ ! -e 'output pair' ]]
+run hidden-llvm 1 'seed host' 'output pair'
+grep -Fq 'attempted to use an LLVM tool' log
+[[ ! -e 'output pair' && ! -e unexpected-compiler ]]
 run incomplete 1 'seed host' 'output pair'
 grep -Fq 'missing staged program observations' log
 test ! -e 'output pair'

@@ -13,11 +13,14 @@ with tempfile.TemporaryDirectory() as tmp:
     source.write_text("#![no_std]\npub fn identity(x: u32) -> u32 { x }\n")
     cmd = [compiler, f"-Zcodegen-backend={backend}", "--crate-type=lib", "--emit=obj",
            source, "-o", output]
+    version = subprocess.check_output([compiler, f"-Zcodegen-backend={backend}", "-vV"],
+                                      env=env, text=True)
+    z_outputs = "(rustle-z-output-v1)" in version.split()
     for flag in (
         "-Cprofile-generate", "-Cprofile-use=probe.rs", "-Cprofile-sample-use=probe.rs",
         "-Clinker-plugin-lto", "-Cpasses=unavailable", "-Zsanitizer=address", "-Zsanitizer=leak",
         "-Zinstrument-xray=always",
-        "-Zthinlto", "-Zdylib-lto",
+        *(() if z_outputs else ("-Zthinlto", "-Zdylib-lto")),
         "-Zllvm-plugins=unavailable", "-Zllvm-time-trace", "-Zprint-llvm-passes",
         "-Ztime-llvm-passes", "-Zverify-llvm-ir",
     ):
@@ -26,6 +29,12 @@ with tempfile.TemporaryDirectory() as tmp:
         expected = flag.split("=")[0] + " is not supported by Rustle Cranelift"
         if result.returncode == 0 or output.exists() or expected not in result.stderr:
             raise SystemExit(f"Missing backend diagnostic for {flag}: {result.stderr}")
+    if z_outputs:
+        result = subprocess.run([*cmd, "-Zthinlto"], cwd=tmp, env=env, text=True, check=True,
+                                capture_output=True, timeout=60)
+        if "rustc disabled local ThinLTO" not in result.stderr or not output.is_file():
+            raise SystemExit("Expected a diagnostic for forced single-unit recompilation")
+        output.unlink()
     subprocess.run([*cmd, "-Clinker-plugin-lto=no", "-Zinstrument-xray=never",
                     "-Zcf-protection=none", "-Zstack-protector=none", "-Zemit-stack-sizes=no",
                     "-Zthinlto=no", "-Zdylib-lto=no", "-Zverify-llvm-ir=no"],

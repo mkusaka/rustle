@@ -269,6 +269,24 @@ obj_asm:
                                    cwd=tmp, check=True, timeout=60)
                     subprocess.run(["./asm_caller"], cwd=tmp, check=True, timeout=10)
 
+        if "(rustle-z-output-v1)" in version.split():
+            # Exercise the local pass with multiple CGUs. Using -o would
+            # force the pinned driver to disable the pass before codegen.
+            for flags in (["--crate-type=rlib", "-Zthinlto", "-Ccodegen-units=4"],
+                          ["--crate-type=dylib", "-Zdylib-lto", "-Cprefer-dynamic", "-Clto=thin"],
+                          ["--crate-type=dylib", "-Zdylib-lto", "-Cprefer-dynamic", "-Clto=fat"]):
+                subprocess.run([*obj_cmd, *flags, "--emit=obj=z.o,asm=z.s", "obj_api.rs"],
+                               cwd=tmp, env=env, check=True, timeout=120)
+                subprocess.run(["as", "--64", "--fatal-warnings", "-o", "again.o", "z.s"],
+                               cwd=tmp, check=True, timeout=60)
+                for obj in ("z.o", "again.o"):
+                    subprocess.run(["gcc", "-fuse-ld=bfd", "-Wl,--gc-sections", "obj_caller.c",
+                                    obj, "-lpthread", "-ldl", "-lm", "-o", "z_caller"],
+                                   cwd=tmp, check=True, timeout=60)
+                    subprocess.run(["./z_caller"], cwd=tmp, check=True, timeout=10)
+                    Path(tmp, obj).unlink()
+                Path(tmp, "z.s").unlink()
+
     # Both crates refer to dep. Rustc links it into the dylib, so the
     # executable must use that definition, not absorb a second copy.
     dynapi = Path(tmp, "dynapi.rs")
@@ -287,7 +305,18 @@ fn main() {
     runtime = dict(env, LD_LIBRARY_PATH=os.pathsep.join(filter(None, (tmp, libdir, env.get("LD_LIBRARY_PATH")))))
     for mode in ("thin", "fat"):
         link = [*cmd, "-Cprefer-dynamic", "-Zdylib-lto", f"-Clto={mode}", "--extern", "dep=libdep.rlib"]
-        subprocess.run([*link, "--crate-type=dylib", dynapi], cwd=tmp, env=env, check=True, timeout=120)
+        outputs = []
+        if "(rustle-z-output-v1)" in version.split() and mode == "thin":
+            outputs = ["--emit=obj=dynapi.o,asm=dynapi.s"]
+        subprocess.run([*link, "--crate-type=dylib", *outputs, dynapi],
+                       cwd=tmp, env=env, check=True, timeout=120)
+        if outputs:
+            subprocess.run(["as", "--64", "--fatal-warnings", "-o", "dynapi-again.o", "dynapi.s"],
+                           cwd=tmp, check=True, timeout=60)
+            for obj in ("dynapi.o", "dynapi-again.o"):
+                names = subprocess.check_output(["gcc-nm", "--defined-only", obj], cwd=tmp, text=True)
+                if "rustle_transform" not in names.split():
+                    raise SystemExit("Missing statically linked dependency in Rust dylib LTO output")
         subprocess.run([*link, "--extern", "dynapi=libdynapi.so", "-Ldependency=.", consumer],
                        cwd=tmp, env=env, check=True, timeout=120)
         dynamic = subprocess.check_output(["readelf", "-d", "consumer"], cwd=tmp, text=True)

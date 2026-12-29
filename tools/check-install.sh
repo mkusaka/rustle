@@ -7,9 +7,8 @@ tmp=$(mktemp -d)
 tmp=$(realpath -e "$tmp")
 trap 'rm -rf -- "$tmp"' EXIT
 cd "$tmp"
-mkdir src home logs guard
-printf '#!/bin/sh\nexit 99\n' >guard/rustup
-chmod +x guard/rustup
+mkdir src home logs
+PATH=/usr/bin:/bin "$(command -v python3)" "$root/tools/audit-native.py" --guard-path "$tmp/guard"
 cat >Cargo.toml <<'TOML'
 [package]
 name = "relocated"
@@ -36,10 +35,26 @@ env -i TMPDIR="$tmp" HOME="$tmp/home" PATH="$tmp/guard:/usr/bin:/bin" ROOT="$roo
     grep -Fq "1 passed; 0 failed" unit
     cargo rustle test --offline --doc >doc
     grep -Fq "1 passed; 0 failed" doc
+    python3 "$ROOT/tools/coverage.py" --source-root . -o run.info -- cargo rustle test --offline --lib >coverage
+    grep -Fxq "SF:src/lib.rs" run.info
+    python3 "$ROOT/tools/xray.py" -o events.json -- cargo rustle run --offline >traced
+    grep -Fxq 42 traced
+    for phase in generate use; do
+        python3 "$ROOT/tools/pgo.py" "$phase" train.pgo -- cargo rustle run --release --offline >trained
+        grep -Fxq 42 trained
+    done
 ' 2>build.log || { echo 'Relocated Cargo smoke test failed.' >&2; exit 1; }
+if [[ -e guard/called || -e guard/llvm-called ]]; then
+    echo 'The relocated build attempted to use a default compiler or LLVM tool' >&2
+    exit 1
+fi
 python3 - <<'PYTHON'
 import json
 from pathlib import Path
+
+events = json.loads(Path("events.json").read_text())["traceEvents"]
+if not {"entry", "return"} <= {e["cat"] for e in events if "answer" in e["name"]}:
+    raise SystemExit("Missing relocated function trace")
 
 records = [json.loads(line[8:]) for line in Path("build.log").read_text().splitlines()
            if line.startswith("rustle: {")]
@@ -49,4 +64,4 @@ if (not all(r["backend"] == "cranelift" and not r["llvm"] and not r["llvm_items"
     raise SystemExit("Expected both Quick and Cranelift in the relocated installation")
 PYTHON
 python3 "$root/tools/audit-registered.py" logs
-echo 'Relocated build, libtest, doctest and loader checks passed.'
+echo 'Relocated build, libtest, doctest, instrumentation and loader checks passed.'

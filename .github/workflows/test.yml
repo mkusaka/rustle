@@ -84,7 +84,7 @@ jobs:
           PATH="$RUNNER_TEMP:$PATH" PYTHONPATH=tests python3 -m unittest -v test_cranelift_cli test_nextest_cli
   portable:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (inputs.reseed || github.ref == 'refs/heads/ci/reseed' || github.ref == 'refs/heads/ci/reseed-std' || startsWith(github.ref, 'refs/heads/ci/portable-seed-') || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/ci/first-clif-')) && 360 || github.ref == 'refs/heads/ci/optimized' && 180 || 90 }}
+    timeout-minutes: ${{ (inputs.reseed || github.ref == 'refs/heads/ci/reseed' || github.ref == 'refs/heads/ci/reseed-std' || startsWith(github.ref, 'refs/heads/ci/portable-seed-') || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/ci/first-clif-')) && 360 || (github.ref == 'refs/heads/ci/optimized' || startsWith(github.ref, 'refs/heads/ci/perf-')) && 180 || 90 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -122,7 +122,7 @@ jobs:
             RUSTLE_HOST_SEED=target/seed tools/bootstrap-host.sh target/host
           elif [[ "$GITHUB_REF" == refs/heads/ci/cargo ]]; then
             RUSTLE_STAGE0_CODEGEN=nightly RUSTLE_REBUILD_CARGO=1 tools/bootstrap-host.sh
-          elif [[ "$GITHUB_REF" == refs/heads/ci/optimized ]]; then
+          elif [[ "$GITHUB_REF" == refs/heads/ci/optimized || "$GITHUB_REF" == refs/heads/ci/perf-* ]]; then
             RUSTLE_STAGE0_CODEGEN=nightly CARGO_PROFILE_DEV_OPT_LEVEL=2 tools/bootstrap-host.sh
           else
             RUSTLE_STAGE0_CODEGEN=nightly tools/bootstrap-host.sh
@@ -132,7 +132,7 @@ jobs:
       - name: Build Rustle and the target libraries with the staged compiler
         if: "!startsWith(github.ref, 'refs/heads/ci/portable-seed-')"
         run: |
-          if [[ "$GITHUB_REF" == refs/heads/ci/optimized ]]; then
+          if [[ "$GITHUB_REF" == refs/heads/ci/optimized || "$GITHUB_REF" == refs/heads/ci/perf-* ]]; then
             export CARGO_PROFILE_DEV_OPT_LEVEL=2
           fi
           tools/build-portable.sh
@@ -181,16 +181,16 @@ jobs:
         if: github.ref == 'refs/heads/ci/reseed-std' || startsWith(github.ref, 'refs/heads/ci/portable-seed-') || github.ref == 'refs/heads/ci/cargo'
         run: python3 tools/test-std-unit.py
       - name: Measure command and resident edit latency
-        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/ci/reseed' || github.ref == 'refs/heads/ci/reseed-std' || startsWith(github.ref, 'refs/heads/ci/portable-seed-') || github.ref == 'refs/heads/ci/optimized'
+        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/ci/reseed' || github.ref == 'refs/heads/ci/reseed-std' || startsWith(github.ref, 'refs/heads/ci/portable-seed-') || (github.ref == 'refs/heads/ci/optimized' || startsWith(github.ref, 'refs/heads/ci/perf-'))
         run: |
           python3 tools/bench-hosted-edits.py --portable target/portable --fetch -n 10
           python3 tools/bench-resident-edits.py --fetch -n 30
-          if [[ "$GITHUB_REF" == refs/heads/ci/optimized ]]; then
+          if [[ "$GITHUB_REF" == refs/heads/ci/optimized || "$GITHUB_REF" == refs/heads/ci/perf-* ]]; then
             python3 tools/bench-resident-edits.py --fetch --timings -n 10
             python3 tools/bench-resident-edits.py --fetch --no-sync -n 10
           fi
       - name: Compare additional crates and measure packed-pair execution
-        if: github.ref == 'refs/heads/ci/optimized'
+        if: (github.ref == 'refs/heads/ci/optimized' || startsWith(github.ref, 'refs/heads/ci/perf-'))
         run: |
           python3 tools/verify-cranelift.py --portable target/portable --fetch --compare \
             --package clru --package aho-corasick --package memchr

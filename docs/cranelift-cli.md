@@ -335,7 +335,11 @@ sharing. LLVM XRay sleds, runtime patching and XRay logs remain unsupported.
 For local optimization across codegen units within a single crate, a
 matching backend accepts `-Zthinlto` on native links. An explicit `-Clto`
 setting takes precedence. This mode keeps Cargo dependencies as separate
-libraries. Object and assembly output requests are unsupported.
+libraries. With `(rustle-z-output-v1)`, local ThinLTO supports native
+object and assembly output. Use `-Ccodegen-units=4 --emit=obj=unit.o`.
+Without multiple explicit units, or with `-o`, the pinned rustc forces
+one codegen unit and disables local ThinLTO. Rustle issues a warning
+when this happens.
 
 
 Use `lto = "thin"` or `lto = true` in a non-incremental release profile.
@@ -393,7 +397,10 @@ With `(rustle-asm-lto-v1)`, replace `--emit=obj=app.o` above with
 The listing uses byte and relocation directives with a commented
 disassembly. Run `as --64 -o app.o app.s` to reassemble it. Including a
 link can make this file large because it includes standard library code.
-Graph LTO object and assembly requests do not support `-Zdylib-lto`.
+With `(rustle-z-output-v1)`, both requests support `-Zdylib-lto`. A
+relocatable object can be linked with C callers through exported C ABI
+symbols. Include `link` in the request to produce a Rust dylib with the
+compiler metadata required by downstream Rust crates.
 
 With `(rustle-split-output-v1)`, both outputs support packed and unpacked
 split DWARF. A simultaneous link uses the original optimized units to

@@ -16,17 +16,8 @@ fi
 mkdir -p "$(dirname "$out")"
 work=$(mktemp -d "$(dirname "$out")/.reseed.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-mkdir "$work/pair" "$work/guard"
-# Fail even when a caller ignores a failed lookup of a default toolchain.
-for name in rustup cargo rustc rustdoc; do
-    cat >"$work/guard/$name" <<'GUARD'
-#!/usr/bin/env bash
-echo "Unexpected default toolchain command: ${0##*/}" >&2
-touch "${0%/*}/called"
-exit 99
-GUARD
-    chmod +x "$work/guard/$name"
-done
+mkdir "$work/pair"
+python3 "$tools/audit-native.py" --guard-path "$work/guard"
 unset CARGO RUSTC RUSTDOC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTUP_TOOLCHAIN \
       CARGO_BUILD_TARGET CARGO_BUILD_RUSTC CARGO_BUILD_RUSTDOC CARGO_BUILD_RUSTC_WRAPPER \
       CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER RUSTLE_BOOTSTRAP_SYSROOT RUSTLE_BOOTSTRAP_CLIF \
@@ -37,6 +28,10 @@ unset CARGO RUSTC RUSTDOC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTUP_TOOLCHAIN
 plugin=$(gcc -print-file-name=liblto_plugin.so)
 [[ $plugin == /* && -f $plugin ]] || { echo 'Missing GCC linker plugin' >&2; exit 1; }
 for name in nm ar ranlib; do
+    if [[ -e $work/guard/$name ]]; then
+        echo "Expected GNU binutils for the portable rebuild" >&2
+        exit 1
+    fi
     tool=$(realpath -e "$(type -P "$name")")
     printf '#!/usr/bin/env bash\nexec %q --plugin=%q "$@"\n' "$tool" "$plugin" >"$work/guard/$name"
     chmod +x "$work/guard/$name"
@@ -56,6 +51,10 @@ RUSTLE_HOST_SEED="$seed" RUSTLE_REBUILD_HOST_STD=1 RUSTLE_REBUILD_CARGO=1 \
     "$tools/bootstrap-host.sh" "$host"
 PATH="$host/bin:$PATH" rustle_with_gnu_tools x86_64-unknown-linux-gnu \
     "$tools/build-portable.sh" "$host" "$work/pair/portable"
+if [[ -e $work/guard/llvm-called ]]; then
+    echo 'A build step attempted to use an LLVM tool' >&2
+    exit 1
+fi
 if [[ -e $work/guard/called ]]; then
     echo 'A build step attempted to use the default toolchain' >&2
     exit 1

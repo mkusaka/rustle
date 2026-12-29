@@ -14,8 +14,14 @@ with tempfile.TemporaryDirectory() as tmp:
 
     source = Path(tmp, "main.rs")
     executable = Path(tmp, "probe")
-    for mask, flag, inline in [(42, "-Zthinlto=no", False), (44, "-Zthinlto", True),
-                               (46, "-Zthinlto", True), (48, "-Zthinlto=off", False)]:
+    version = run(compiler, f"-Zcodegen-backend={backend}", "-vV")
+    named = "(rustle-z-output-v1)" in version.split()
+    cases = [(42, "-Zthinlto=no", False), (44, "-Zthinlto", True),
+             (46, "-Zthinlto", True), (48, "-Zthinlto=off", False)]
+    requests = [(*case, False) for case in cases]
+    if named:
+        requests.extend((mask, "-Zthinlto", True, True) for mask in (50, 52))
+    for mask, flag, inline, emit_object in requests:
         source.write_text("""
 mod inner {
     #[unsafe(no_mangle)]
@@ -23,11 +29,22 @@ mod inner {
 }
 fn main() { println!("{}", inner::rustle_local_leaf(std::hint::black_box(3))); }
 """.replace("MASK", str(mask)))
+        outputs = ["--emit=link", "-o", executable]
+        if emit_object:
+            # Named paths preserve multiple CGUs. Rustc forces one unit
+            # with -o, even when the user supplied -Ccodegen-units=8.
+            outputs = ["--emit=link=probe,obj=unit.o,asm=unit.s", "-g", "-Csplit-debuginfo=packed"]
+            for path in ("unit.o", "unit.s", "probe.dwp", "probe"):
+                Path(tmp, path).unlink(missing_ok=True)
         items = run(compiler, f"-Zcodegen-backend={backend}", "-Clinker=gcc",
                     "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
                     "-Zinline-mir=no", "-Ccodegen-units=8", "-Copt-level=2",
-                    "-Cincremental=cache", flag, "--emit=link", "-Zprint-mono-items=yes",
-                    source, "-o", executable)
+                    "-Cincremental=cache", flag, "-Zprint-mono-items=yes", source, *outputs)
+        if emit_object:
+            for path in ("unit.o", "unit.s", "probe.dwp"):
+                if not Path(tmp, path).stat().st_size:
+                    raise SystemExit(f"Empty local ThinLTO output {path}")
+            run("as", "--64", "--fatal-warnings", "unit.s", "-o", "again.o")
         units = [line.split(" @@ ")[1].split("[")[0] for line in items.splitlines()
                  if line.startswith(("MONO_ITEM fn inner::rustle_local_leaf @@ ", "MONO_ITEM fn main @@ "))]
         if len(set(units)) != 2:

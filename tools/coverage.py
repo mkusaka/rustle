@@ -62,6 +62,42 @@ def _source_name(name, root):
     return relative.as_posix()
 
 
+def _line_counts(regions):
+    # LCOV counts the region continuing from the previous line and any
+    # regions starting here. Resuming an outer scope midway through a line
+    # is not a new entry. In particular a taken outer scope must not turn
+    # all continuation lines of an untaken inner expression into hits.
+    starts = defaultdict(lambda: defaultdict(list))
+    for (name, first, low, last, high), hits in regions.items():
+        starts[name][first].append((low, last, high, hits))
+
+    files = defaultdict(Counter)
+    for name, by_line in starts.items():
+        counts = files[name]
+        pending = sorted(by_line, reverse=True)
+        active = []
+        while pending or active:
+            if not active:
+                line = pending[-1]  # Skip unmapped gaps between functions.
+            hits = active[-1][1] if active else 0
+            if pending and pending[-1] == line:
+                spans = by_line[pending.pop()]
+                # For a shared start location only the innermost region
+                # begins a segment. The others may resume on later lines.
+                entries = {}
+                for low, last, high, count in sorted(spans, key=lambda s: (s[0], -s[1], -s[2])):
+                    entries[low] = count
+                    # Rustc's end column is exclusive, with byte offsets
+                    # starting at zero. Do not count the next empty line.
+                    active.append((last - int(high == 0), count))
+                hits = max(hits, max(entries.values()))
+            counts[line] = hits
+            line += 1
+            while active and active[-1][0] < line:
+                active.pop()
+    return files
+
+
 def lcov(folder, source_root=None):
     root = Path(source_root).resolve(strict=True) if source_root is not None else None
     names = {}
@@ -88,11 +124,7 @@ def lcov(folder, source_root=None):
         if root is not None and names:
             raise ValueError("No source files matched --source-root")
         raise ValueError("No coverage records. Run an instrumented executable or test.")
-    files = defaultdict(Counter)
-    for (name, start, _, last, high), hits in regions.items():
-        # Overlapping source expressions should not multiply a line's hit count.
-        for line in range(start, last + int(high != 0 or start == last)):
-            files[name][line] = max(files[name][line], hits)
+    files = _line_counts(regions)
     for name in sorted(files.keys() | branches.keys() | functions.keys()):
         counts = files[name]
         yield "SF:" + name

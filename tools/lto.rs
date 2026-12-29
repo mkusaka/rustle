@@ -594,7 +594,7 @@ impl FatScope {
     pub(super) fn split_key(sess: &Session) -> Option<usize> {
         use rustc_session::config::Lto;
         let outputs = &sess.opts.output_types;
-        (matches!(sess.lto(), Lto::Thin | Lto::Fat)
+        (matches!(sess.lto(), Lto::Thin | Lto::ThinLocal | Lto::Fat)
             && sess.split_debuginfo() != rustc_target::spec::SplitDebuginfo::Off
             && outputs.contains_key(&OutputType::Exe)
             && (outputs.contains_key(&OutputType::Object)

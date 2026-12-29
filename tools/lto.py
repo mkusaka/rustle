@@ -21,7 +21,7 @@ def splice(name, first, last, text):
     p.write_text(s[:start] + text + s[end:])
 
 
-replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-split-output-v1) (rustle-asm-lto-v1) (rustle-obj-lto-v1) (rustle-mixed-rlib-v1) (rustle-rlib-lto-v1) (rustle-worker-errors-v1) (rustle-thin-local-v1) (rustle-proc-lto-v1) (rustle-dylib-lto-v1) (rustle-lto-ffi-v1) (rustle-lto-inc-v1) (rustle-lto-v1)")
+replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-z-output-v1) (rustle-split-output-v1) (rustle-asm-lto-v1) (rustle-obj-lto-v1) (rustle-mixed-rlib-v1) (rustle-rlib-lto-v1) (rustle-worker-errors-v1) (rustle-thin-local-v1) (rustle-proc-lto-v1) (rustle-dylib-lto-v1) (rustle-lto-ffi-v1) (rustle-lto-inc-v1) (rustle-lto-v1)")
 replace("lib.rs", '#[cfg(feature = "jit")]\nextern crate rustc_structures;', 'extern crate rustc_structures;')
 splice("lib.rs", "        match (sess.target.requires_lto,", "        if sess.opts.cg.instrument_coverage()", """
         let lto = !matches!(sess.early_lto(), LtoCli::Unspecified | LtoCli::No);
@@ -29,6 +29,16 @@ splice("lib.rs", "        match (sess.target.requires_lto,", "        if sess.op
         // EarlySession needs the explicit flag to construct Session::lto.
         #[allow(rustc::bad_opt_access)]
         let rustle_local_thin = sess.opts.unstable_opts.thinlto == Some(true);
+        // The pinned driver forces local ThinLTO off for some single-unit
+        // outputs. Only warn about an explicit request without a -Clto override.
+        #[allow(rustc::bad_opt_access)]
+        let forced_off = sess.opts.cli_forced_local_thinlto_off;
+        if rustle_local_thin && matches!(sess.early_lto(), LtoCli::Unspecified)
+            && forced_off && (sess.opts.output_types.contains_key(&OutputType::Object)
+                || sess.opts.output_types.contains_key(&OutputType::Assembly))
+        {
+            sess.dcx().warn("rustc disabled local ThinLTO for this output. Use -Ccodegen-units=2 or higher and avoid -o");
+        }
         if sess.target.requires_lto || (lto || producer || rustle_local_thin)
             && sess.opts.target_triple.to_string() != "x86_64-unknown-linux-gnu" {
             sess.dcx().fatal("CLIF LTO requires x86-64 GNU/Linux");
@@ -36,10 +46,8 @@ splice("lib.rs", "        match (sess.target.requires_lto,", "        if sess.op
 
 """)
 replace("lib.rs","thin_lto_supported: false,", "thin_lto_supported: matches!(sess.early_lto(), LtoCli::Thin) || rustle_local_thin,")
-replace("lib.rs", '(z.thinlto == Some(true), "-Zthinlto"),',
-        '(z.thinlto == Some(true) && (sess.opts.output_types.contains_key(&OutputType::Object) || sess.opts.output_types.contains_key(&OutputType::Assembly)), "-Zthinlto"),')
-replace("lib.rs", '(z.dylib_lto, "-Zdylib-lto"),',
-        '(z.dylib_lto && (sess.opts.output_types.contains_key(&OutputType::Object) || sess.opts.output_types.contains_key(&OutputType::Assembly)), "-Zdylib-lto"),')
+replace("lib.rs", '            (z.thinlto == Some(true), "-Zthinlto"),\n', '')
+replace("lib.rs", '            (z.dylib_lto, "-Zdylib-lto"),\n', '')
 replace("lib.rs", '(cg.linker_plugin_lto.enabled(), "-Clinker-plugin-lto"),', '''(cg.linker_plugin_lto.enabled() && !(
                 matches!(cg.linker_plugin_lto, rustc_session::config::LinkerPluginLto::LinkerPluginAuto)
                 && sess.opts.output_types.contains_key(&OutputType::Exe)

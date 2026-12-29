@@ -1,4 +1,5 @@
 """Exercise the installed-tool audit with GNU ELF and archive fixtures."""
+import os
 from pathlib import Path
 import runpy
 import shutil
@@ -43,6 +44,27 @@ class NativeAudit(unittest.TestCase):
             exe.chmod(0o755)
         for folder in (self.std, self.target / "lib"):
             build("gcc-ar", "crs", folder / "libstd-test.rlib", self.obj)
+
+    def test_path_fallbacks_without_loader_diagnostics(self):
+        commands = self.root / "installed tools"
+        commands.mkdir()
+        guard = self.root / "command guard"
+        names = ("clang-91", "llvm-ar", "x86_64-linux-gnu-ld.lld-18")
+        for name in names:
+            tool = commands / name
+            tool.write_text("#!/bin/sh\nexit 0\n")
+            tool.chmod(0o755)
+        (commands / "cc").symlink_to("clang-91")
+        env = {"PATH": str(commands)}
+        subprocess.run([sys.executable, SCRIPT, "--guard-path", guard], env=env, check=True)
+        self.assertFalse((guard / "llvm-config").exists())
+        self.assertFalse((guard / "gcc").exists())
+        env["PATH"] = os.pathsep.join([str(guard), str(commands)])
+        for name in (*names, "cc", "rustc", "rustdoc", "cargo", "rustup"):
+            result = subprocess.run([name, "--version"], env=env)
+            self.assertEqual(result.returncode, 99)
+            marker = "llvm-called" if name in names or name == "cc" else "called"
+            (guard / marker).unlink()
 
     def test_clean_products_and_source_fixtures(self):
         source = self.host / "lib/rustlib/src/vendor"
