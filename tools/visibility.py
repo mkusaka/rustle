@@ -51,7 +51,7 @@ replace(driver, anchor, """    let adjust_visibility = tcx.sess.default_visibili
 
 # Naked functions already get .protected from rustc_codegen_ssa.
 # Wide SIMD entry wrappers are emitted in a separate assembly object.
-anchor = "                    module.global_asm.push_str(&crate::abi::wide_entry("
+anchor = "                    let wrapper = crate::abi::wide_entry(tcx, instance, &body, linkage, entry_pad.take());"
 replace(driver, anchor, r"""                    if item_data.visibility == Visibility::Protected && linkage == Linkage::Export {
                         let name = crate::abi::vectorcall_symbol(tcx, instance).name;
                         module.global_asm.push_str(&format!("\n.protected {name:?}\n"));

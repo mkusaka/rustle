@@ -138,7 +138,15 @@ lib="$root/lib/rustlib/$host"
 mkdir -p "$work/compiler-lib" "$lib/lib" "$lib/codegen-backends" "$root/bin"
 ln "$out/rustc-main" "$root/bin/rustc"
 plugin="$lib/codegen-backends/librustc_codegen_cranelift-$CFG_RELEASE.so"
-ln "$out/librustc_codegen_cranelift.so" "$plugin"
+paired=0
+if [[ ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-perf-* || ${RUSTLE_OHM_PERF:-} == 1 ]]; then
+    # The second Cargo build reuses this target. Preserve an independent
+    # copy of the original backend even if Cargo overwrites its output.
+    paired=1
+    cp "$out/librustc_codegen_cranelift.so" "$plugin"
+else
+    ln "$out/librustc_codegen_cranelift.so" "$plugin"
+fi
 # The running compiler needs its seed runtime. Never expose the seed
 # rlibs to target code compiled by the fork's different rustc ABI.
 cp "$sysroot/lib/rustlib/$host/lib"/libstd-*.so "$root/lib/"
@@ -200,8 +208,55 @@ python3 "$tools/test-ohm-resident.py" "$root" || probe_failure resident
 python3 "$tools/test-ohm-instrumentation.py" "$root" || probe_failure instrumentation
 python3 "$tools/test-ohm-build-std.py" "$root" "${edits[@]}" || probe_failure build-std
 python3 "$tools/test-ohm-cargo-edits.py" "$root" "$sysroot/bin/cargo" "${edits[@]}" || probe_failure edits
-if [[ ${GITHUB_ACTIONS:-} == true && -n ${RUSTLE_STAGE0_CLIF:-} ]]; then
-    python3 "$tools/bench-ohm-host.py" "$root" "$rustle" "$sysroot" || probe_failure benchmark
+if [[ -n ${RUSTLE_STAGE0_CLIF:-} && ( ${GITHUB_ACTIONS:-} == true || $paired == 1 ) ]]; then
+    perf_args=()
+    if (( paired )); then
+        python3 "$tools/../tests/test_bench_ohm.py"
+        # Same Cargo graph, rustc_driver, Rustle plugin, target libraries
+        # and application profile. Tune only the backend's own hot crates.
+        hot=(cranelift-codegen cranelift-frontend regalloc2 rustc_codegen_cranelift)
+        tune=()
+        for crate in "${hot[@]}"; do
+            tune+=(--config "profile.dev.package.$crate.opt-level=2")
+        done
+        start=$SECONDS
+        rustle_with_gnu_tools "$host" env RUSTC_WORKSPACE_WRAPPER="$work/link-driver" \
+            "$sysroot/bin/cargo" build -Zembed-metadata=no --offline "${args[@]}" "${tune[@]}" \
+            -j "${JOBS:-3}" -p rustc-main -p rustc_codegen_cranelift -p rustc_codegen_rustle \
+            --message-format=json-render-diagnostics >"$work/tuned.jsonl"
+        python3 - "$work/tuned.jsonl" "${hot[@]}" <<'PY'
+import json
+import sys
+
+required = {name.replace("-", "_") for name in sys.argv[2:]}
+unchanged = {"rustc_driver", "rustc_codegen_rustle"}
+with open(sys.argv[1]) as records:
+    for event in map(json.loads, records):
+        if event["reason"] != "compiler-artifact":
+            continue
+        name = event["target"]["name"]
+        if name in required and not event["fresh"] and event["profile"]["opt_level"] == "2":
+            required.remove(name)
+        if name in unchanged and event["fresh"]:
+            unchanged.remove(name)
+if required or unchanged:
+    raise SystemExit("Unexpected Ohm backend profile or rebuilt driver")
+PY
+        echo "Rebuilt tuned Ohm Cranelift in $((SECONDS - start)) seconds"
+        tuned="$out/librustc_codegen_cranelift.so"
+        if cmp -s "$tuned" "$plugin"; then
+            echo "Expected a distinct optimized Ohm backend" >&2
+            exit 1
+        fi
+        LD_LIBRARY_PATH="$root/lib:$lib/lib" RUSTC_BOOTSTRAP=1 \
+            "$root/bin/rustc" "-Zcodegen-backend=$tuned" -vV >"$tuned.rustc-version"
+        cmp -s "$plugin.rustc-version" "$tuned.rustc-version" || {
+            echo "Unexpected tuned Ohm compiler version" >&2
+            exit 1
+        }
+        perf_args=(--tuned "$tuned" --profile)
+    fi
+    python3 "$tools/bench-ohm-host.py" "$root" "$rustle" "$sysroot" "${perf_args[@]}" || probe_failure benchmark
     python3 "$tools/test-ohm-shlex.py" "$root" "$sysroot" || probe_failure shlex
 else
     python3 "$tools/test-ohm-shlex.py" "$root" || probe_failure shlex

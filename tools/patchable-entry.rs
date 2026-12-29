@@ -8,6 +8,8 @@ pub(crate) struct EntryPad {
     xray: bool,
     pub(crate) xray_exit: bool,
     exits: Vec<(u32, u8)>,
+    pub(crate) filter: Option<(usize, bool)>,
+    wide: Option<Box<(String, String)>>,
     fentry: bool,
 }
 
@@ -17,6 +19,7 @@ impl EntryPad {
         attr: Option<rustc_middle::middle::codegen_fn_attrs::PatchableFunctionEntry>,
         xray: bool,
         xray_exit: bool,
+        filter: Option<(usize, bool)>,
         fentry: bool,
         ibt: bool,
     ) -> Option<Self> {
@@ -47,7 +50,26 @@ impl EntryPad {
             xray,
             xray_exit,
             exits: Vec::new(),
+            filter,
+            wide: None,
             fentry,
+        })
+    }
+
+    // Wide functions have a public assembly adapter and a private CLIF
+    // body. Use the body's decision, but never instrument both addresses.
+    pub(crate) fn deferred(filter: (usize, bool), traced: String, plain: String) -> Self {
+        Self {
+            filter: Some(filter),
+            wide: Some(Box::new((traced, plain))),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn take_wrapper(&mut self) -> Option<String> {
+        self.wide.take().map(|options| {
+            let (traced, plain) = *options;
+            if self.filter.is_some() { traced } else { plain }
         })
     }
 
@@ -111,9 +133,15 @@ impl EntryPad {
         ctrl_plane: &mut ControlPlane,
         landings: &mut std::collections::BTreeMap<u32, u32>,
     ) -> ModuleResult<()> {
+        ctx.func.rustle_xray_filter = self.filter;
         ctx.func.rustle_xray_exit = self.xray_exit;
         ctx.compile(module.isa(), ctrl_plane)?;
         let code = &ctx.compiled_code().unwrap().buffer;
+        if !code.rustle_xray_selected {
+            self.filter = None;
+            self.xray = false;
+            self.xray_exit = false;
+        }
         self.exits.extend_from_slice(&code.rustle_xray);
         // Preserve the alignment CLIF assumed for embedded constants. Any
         // alignment padding precedes the first recorded patch point.
@@ -130,10 +158,10 @@ impl EntryPad {
             bytes[entry..entry + 4].copy_from_slice(&ENDBR64);
         }
         if self.xray {
-            // Skip nine NOPs. The twelfth byte is ordinary padding, so
-            // both the entry and the CLIF body can remain even-aligned.
-            let start = bytes.len() - 12;
-            bytes[start..start + 2].copy_from_slice(&[0xeb, 9]);
+            // Put alignment padding *after* the eleven-byte sled. If a
+            // constant pool needs 16-byte alignment, beginning the sled
+            // twelve bytes before the body would misalign the public symbol.
+            bytes[..2].copy_from_slice(&[0xeb, 9]);
         }
         if self.fentry {
             // Direct call before the first prologue instruction. x86 fentry
@@ -201,7 +229,7 @@ impl EntryPad {
         // body. Calls and function pointers resolve against the entry symbol.
         let symbol = product.function_symbol(id);
         let f = product.object.symbol_mut(symbol);
-        let entry_size = u64::from(self.entry_size());
+        let entry_size = u64::from(if self.xray { self.body } else { self.entry_size() });
         f.value -= entry_size;
         f.size += entry_size;
         if self.xray || !self.exits.is_empty() {

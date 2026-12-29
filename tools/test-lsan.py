@@ -30,6 +30,37 @@ fn main() {
     }).join().unwrap();
 }
 """
+
+# Keep the observer outside the instrumented crate: the hooks themselves
+# must not receive recursive retags. Count shared u64 entry events only.
+observer = """
+#include <stdint.h>
+static unsigned seen;
+void *__rust_retag_reg(void *p, uintptr_t n, uint8_t flags, void *im, void *pin) {
+    if (n == 8 && flags == 9) ++seen;
+    return p;
+}
+void __rust_retag_mem(void *slot, uintptr_t n, uint8_t flags, void *im, void *pin) {
+    if (n == 8 && flags == 9) ++seen;
+}
+unsigned observed(void) { return seen; }
+"""
+combined = """#![feature(cfg_sanitize)]
+#[cfg(not(sanitize = "leak"))]
+compile_error!("missing leak sanitizer cfg");
+unsafe extern "C" { fn observed() -> u32; }
+#[inline(never)]
+fn read_word(word: &u64) -> u64 { *word }
+fn main() {
+    let word = std::hint::black_box(41u64);
+    let result = read_word(&word);
+    let count = unsafe { observed() };
+    if result != 41 || count == 0 {
+        std::process::exit(3);
+    }
+}
+"""
+
 with tempfile.TemporaryDirectory() as tmp:
     def run(*cmd, check=True):
         return subprocess.run(cmd, cwd=tmp, env=env, check=check, timeout=90,
@@ -49,18 +80,29 @@ with tempfile.TemporaryDirectory() as tmp:
         diagnostic = option.split("=")[0] + " is not supported by Rustle Cranelift"
         if not rejected.returncode or diagnostic not in rejected.stderr or Path(tmp, "ignored.o").exists():
             raise SystemExit("Missing diagnostic for unsupported LeakSanitizer option")
-    result = run(*cmd, *flags, "--print=link-args", "-o", "probe")
-    if "_rt.lsan" in result.stdout or "clang_rt" in result.stdout:
-        raise SystemExit("Unexpected compiler sanitizer runtime")
-    needed = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", run("readelf", "-d", "probe").stdout)
-    if not needed or not needed[0].startswith("liblsan.so") or any("LLVM" in n for n in needed):
-        raise SystemExit("Expected system liblsan before libc and no LLVM dependency")
+    Path(tmp, "observer.c").write_text(observer)
+    run("gcc", "-c", "observer.c", "-o", "observer.o")
+    for binary, code, extra in (
+        ("probe", source, []),
+        ("combined", combined, ["-Zcodegen-emit-retag", "-Clink-arg=observer.o"]),
+    ):
+        Path(tmp, "probe.rs").write_text(code)
+        result = run(*cmd, *flags, *extra, "--print=link-args", "-o", binary, check=False)
+        if result.returncode:
+            raise SystemExit(f"Could not link LeakSanitizer fixture {binary}")
+        if "_rt.lsan" in result.stdout or "clang_rt" in result.stdout:
+            raise SystemExit("Unexpected compiler sanitizer runtime")
+        needed = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", run("readelf", "-d", binary).stdout)
+        if not needed or not needed[0].startswith("liblsan.so") or any("LLVM" in n for n in needed):
+            raise SystemExit("Expected system liblsan before libc and no LLVM dependency")
     if args.link_only:
         print("Verified dynamic LeakSanitizer linkage only. Runtime checks were skipped.")
     else:
         clean = run("./probe", check=False)
         if clean.returncode:
             raise SystemExit("LeakSanitizer could not run the clean probe. Check ptrace support.")
+        if run("./combined", check=False).returncode:
+            raise SystemExit("LeakSanitizer and retag hooks failed to run together")
         leaked = run("./probe", "leak", check=False)
         if leaked.returncode != 86 or "Direct leak of 1193 byte(s)" not in leaked.stderr:
             raise SystemExit("LeakSanitizer failed to report the deliberate leak")

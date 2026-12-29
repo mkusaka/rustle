@@ -144,7 +144,7 @@ pub extern "C" fn active(x: u64) -> u64 { x ^ 1 }
 #[instrument_fn = "off"]
 pub extern "C" fn inactive(x: u64) -> u64 { x ^ 2 }
 #[unsafe(no_mangle)]
-pub extern "C" fn discarded(x: u64) -> u64 { x ^ 3 }
+pub extern "C" fn discarded(x: f64) -> f64 { x + 1.23456789 }
 #[unsafe(no_mangle)]
 #[target_feature(enable = "avx2")]
 pub unsafe extern "C" fn wide(x: __m256i) -> __m256i { x }
@@ -228,8 +228,13 @@ int main(void) { return broken[0]; }
         for obj in ("sled.o", "reassembled.o"):
             # Before final GC, require one separate link-ordered v2 map per
             # instrumented public entry, including the otherwise dead function.
-            functions = {row[7]: row[6] for line in output("readelf", "-sW", obj).splitlines()
-                         if len(row := line.split()) >= 8 and row[3] == "FUNC"}
+            symbols = [row for line in output("readelf", "-sW", obj).splitlines()
+                       if len(row := line.split()) >= 8 and row[3] == "FUNC"]
+            functions = {row[7]: row[6] for row in symbols}
+            # Per-function sections begin at the aligned public entry,
+            # even if CLIF requires extra padding for embedded constants.
+            if any(int(row[1], 16) for row in symbols if row[7] in ("active", "wide", "discarded")):
+                raise SystemExit("XRay shifted a public symbol off its section alignment")
             maps = [line.split() for line in output("readelf", "-SW", obj).splitlines()
                     if "xray_instr_map" in line.split()]
             relocations = [part for part in output("readelf", "-rW", obj).split("Relocation section ")
@@ -397,3 +402,52 @@ pub extern "C" fn transfer(x: u64) -> u64 { become active(x) }
                 raise SystemExit(f"Wrong XRay exit sequence in {obj} at opt-level={level}")
             result.unlink()
             trace.unlink()
+
+    # Unforced selection uses the private body even for a public wide
+    # wrapper. Keep a tiny forced function so every link has a live map.
+    with (root / "sled.rs").open("a") as rust:
+        rust.write("""
+#[unsafe(no_mangle)]
+#[instrument_fn = "on"]
+pub extern "C" fn forced_marker(x: u64) -> u64 { x ^ 4 }
+#[unsafe(no_mangle)]
+pub extern "C" fn looped(mut n: u64) -> u64 {
+    let mut sum = 0u64;
+    while n != 0 {
+        sum = sum.wrapping_add(n);
+        n = n.wrapping_sub(1);
+    }
+    sum
+}
+""")
+    source = (root / "sled.c").read_text().replace(
+        "int main(void) {", "extern uint64_t forced_marker(uint64_t), looped(uint64_t);\n"
+        "int main(void) {\n    if (forced_marker(46) != 42 || looped(8) != 36) return 6;")
+    (root / "sled.c").write_text(source)
+    all_functions = {"active", "wide", "transfer", "forced_marker", "looped"}
+    lookup = runpy.run_path(str(tools / "xray.py"))["entry_names"]
+    for flag, wanted in (
+        ("-Zinstrument-xray", {"looped", "forced_marker"}),
+        ("-Zinstrument-xray=instruction-threshold=1000000", {"looped", "forced_marker"}),
+        ("-Zinstrument-xray=ignore-loops,instruction-threshold=1000000", {"forced_marker"}),
+        ("-Zinstrument-xray=instruction-threshold=0,ignore-loops", all_functions),
+        ("-Zinstrument-xray=instruction-threshold=1,ignore-loops", all_functions),
+        ("-Zinstrument-xray=instruction-threshold=18446744073709551615", {"forced_marker"}),
+    ):
+        output(*cmd, flag, "--emit=obj", "-Copt-level=3")
+        output(*link, "sled.c", "sled.o", "runtime.o", "-o", "probe")
+        sites = lookup(root / "probe")
+        checked = all_functions | {"inactive"}
+        selected = {name for name, _ in sites.values() if name in checked}
+        if selected != wanted:
+            raise SystemExit(f"Unexpected XRay selection for {flag}: {sorted(selected)}")
+        for name in wanted:
+            kinds = {kind for owner, kind in sites.values() if owner == name}
+            if kinds != {"entry", "tail" if name == "transfer" else "return"}:
+                raise SystemExit(f"Wrong event kinds for {name} under {flag}")
+        subprocess.run(["./probe"], cwd=root, env=live, check=True, capture_output=True, timeout=30)
+        traced = {sites[pc][0] for _, pc in struct.iter_unpack("<QQ", trace.read_bytes())}
+        expected = wanted if expected_stdout == "avx2\n" else wanted - {"wide"}
+        if traced & checked != expected:
+            raise SystemExit(f"Unexpected live XRay selection for {flag}")
+        trace.unlink()

@@ -391,8 +391,9 @@ uses `-nodefaultlibs`. Only AOT executables and rlibs are supported. Avoid
 static CRT, custom allocators and other sanitizers. Leak checks require a
 host where LSan can suspend threads. Some sandboxes and debuggers prevent
 this. Run `python3 tools/test-lsan.py <rustc> <backend>` to check a clean
-process and an intentional leak. Its `--link-only` mode checks dependency
-order and compiler diagnostics without testing leak detection.
+process, an intentional leak and a program using `-Zcodegen-emit-retag`
+with separate C hooks. Its `--link-only` mode checks dependency order
+and compiler diagnostics without testing leak detection.
 
 ## Native source coverage
 
@@ -538,8 +539,15 @@ With `always,skip-exit`, the compiler accepts `ignore-loops` and
 instrumentation even for small functions with no loop. For example,
 `-Zinstrument-xray=ignore-loops,instruction-threshold=200,always,skip-exit`
 emits the same entries as `-Zinstrument-xray=always,skip-exit`.
-Selection by loop or instruction count without `always`, skipping both event types,
-JIT and combinations with patchable entries, mcount or CET remain unsupported.
+On hosts advertising `(rustle-xray-select-v1)`, `-Zinstrument-xray` selects
+functions with at least 200 Cranelift machine instructions or a natural
+loop in the optimized control-flow graph. For example,
+`-Zinstrument-xray=instruction-threshold=80,ignore-loops` uses the size
+test alone. Zero selects all eligible functions. Counts come from Cranelift
+VCode before binary emission, so functions near the threshold can differ
+from LLVM builds. A wide ABI wrapper follows its private body's selection.
+`#[instrument_fn = "on"]` forces selection. Skipping both event types, JIT
+and combinations with patchable entries, mcount or CET remain unsupported.
 Exit sleds conflict with external return thunks and wide ABI tail transfers.
 Use `-Zinstrument-xray=never` to disable instrumentation.
 

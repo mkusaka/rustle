@@ -38,14 +38,17 @@ f = "ir/function.rs"
 replace(f, "    pub version_marker: VersionMarker,", """    pub version_marker: VersionMarker,
     /// Reserve space for ELF local-dynamic TLS addressing before layout.
     pub rustle_local_dynamic: bool,
+    /// Optional machine-instruction threshold and ignore-loops switch.
+    pub rustle_xray_filter: Option<(usize, bool)>,
     /// Emit aligned XRay v2 return and tail-transfer sleds.
     pub rustle_xray_exit: bool,
     /// Optional x86-64 external return thunk.
     pub rustle_return: Option<UserExternalNameRef>,
     /// Optional x86-64 indirect thunk and CS prefix.
     pub rustle_indirect: Option<(UserExternalNameRef, bool)>,""")
-replace(f, "                signature: sig,", "                rustle_local_dynamic: false,\n                rustle_xray_exit: false,\n                rustle_return: None,\n                rustle_indirect: None,\n                signature: sig,")
+replace(f, "                signature: sig,", "                rustle_local_dynamic: false,\n                rustle_xray_filter: None,\n                rustle_xray_exit: false,\n                rustle_return: None,\n                rustle_indirect: None,\n                signature: sig,")
 replace(f, "        self.signature.clear(CallConv::Fast);", """        self.rustle_local_dynamic = false;
+        self.rustle_xray_filter = None;
         self.rustle_xray_exit = false;
         self.rustle_return = None;
         self.rustle_indirect = None;
@@ -54,6 +57,8 @@ replace(f, "        self.signature.clear(CallConv::Fast);", """        self.rust
 # instruction scanning, placeholder relocations or post-layout insertion.
 f = "machinst/buffer.rs"
 field = """
+    /// Whether the x64 function met its XRay selection criteria.
+    pub rustle_xray_selected: bool,
     /// Byte offset and XRay v2 kind for each emitted exit sled.
     pub rustle_xray: Vec<(u32, u8)>,"""
 if package["version"] == "0.135.0":
@@ -63,12 +68,23 @@ if package["version"] == "0.135.0":
                    "    pub(crate) relocs: SmallVec<[FinalizedMachReloc; 16]>,"):
         replace(f, anchor, anchor + field)
     for anchor in ("            relocs: self.relocs,", "            relocs: finalized_relocs,"):
-        replace(f, anchor, anchor + "\n            rustle_xray: self.rustle_xray,")
+        replace(f, anchor, anchor + "\n            rustle_xray_selected: self.rustle_xray_selected,\n            rustle_xray: self.rustle_xray,")
 else:
     anchor = "    pub(crate) relocs: SmallVec<[MachReloc; 16]>,"
     replace(f, anchor, anchor + field)
 anchor = "            relocs: SmallVec::new(),"
-replace(f, anchor, anchor + "\n            rustle_xray: Vec::new(),")
+replace(f, anchor, anchor + "\n            rustle_xray_selected: true,\n            rustle_xray: Vec::new(),")
+
+# The backend decides after instruction selection but before emission.
+f = "machinst/vcode.rs"
+anchor = "    /// immutable across function compilations within the same module.\n    emit_info: I::Info,"
+replace(f, anchor, anchor.replace("    emit_info:", "    pub(crate) emit_info:"))
+anchor = "    pub fn num_insts(&self) -> usize {\n        self.insts.len()\n    }"
+replace(f, anchor, anchor + """
+
+    pub(crate) fn rustle_xray_insts(&self) -> &[I] {
+        &self.insts
+    }""")
 
 f = "isa/x64/inst/mod.rs"
 replace(f, "pub struct EmitInfo {", """pub struct EmitInfo {
@@ -86,6 +102,36 @@ replace(f, anchor, anchor.replace("let emit_info", "let mut emit_info") + """
         emit_info.rustle_xray_exit = func.rustle_xray_exit;
         emit_info.rustle_return = func.rustle_return;
         emit_info.rustle_indirect = func.rustle_indirect;""")
+anchor = "        let vcode = self.compile_vcode(func, domtree, regalloc_ctx, ctrl_plane)?;"
+replace(f, anchor, anchor.replace("let vcode", "let mut vcode") + """
+        // Count target instructions, never bytes or MIR statements. The
+        // dominator tree belongs to the optimized graph lowered above.
+        let selected = func.rustle_xray_filter.is_none_or(|(threshold, ignore_loops)| {
+            if threshold == usize::MAX {
+                return false; // XRay's disabled threshold sentinel on x86-64.
+            }
+            // Args, DummyUse and Unwind describe allocation or metadata.
+            // Rets represents the real epilogue return. Each RetCall
+            // likewise counts once, before inserting any instrumentation.
+            if threshold == 0 || (vcode.num_insts() >= threshold
+                && vcode.rustle_xray_insts().iter().filter(|op| !matches!(
+                    op, inst::Inst::Args { .. } | inst::Inst::DummyUse { .. }
+                        | inst::Inst::Unwind { .. }
+                )).nth(threshold - 1).is_some())
+            {
+                return true;
+            }
+            if ignore_loops {
+                return false;
+            }
+            let cfg = crate::flowgraph::ControlFlowGraph::with_function(func);
+            let mut loops = crate::loop_analysis::LoopAnalysis::new();
+            loops.compute(func, &cfg, domtree);
+            loops.loops().next().is_some()
+        });
+        vcode.emit_info.rustle_xray_exit &= selected;""")
+replace(f, "        let buffer = emit_result.buffer;", """        let mut buffer = emit_result.buffer;
+        buffer.rustle_xray_selected = selected;""")
 # Use an actual direct jump with a relocation while the machine-code buffer
 # is open. Branch layout, unwind records and debug offsets see its real size.
 f = "isa/x64/inst/emit.rs"

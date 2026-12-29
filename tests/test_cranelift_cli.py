@@ -1460,6 +1460,11 @@ fn unwind() { panic!("expected"); }
                 ("(rustle-offload-test-v1)", ["-Zoffload=Test", "-Zoffload=Device"], False),
                 ("(rustle-offload-test-v1)", ["-Coffload=Test"], False),
                 ("(rustle-offload-test-v1)", ["-Zoffload=Test", "-Cllvm-args=mode=jit"], False),
+                ("(rustle-lsan-v1)", ["-Zsanitizer=leak", "-Zcodegen-emit-retag"], False),
+                ("(rustle-retag-v1)", ["-Zcodegen-emit-retag", "-Zsanitizer=leak"], False),
+                ("(rustle-retag-v1) (rustle-lsan-v1)",
+                 ["-Zcodegen-emit-retag", "-Zsanitizer=leak", "-Zexternal-clangrt",
+                  "-Zpre-link-arg=-Wl,--push-state,--no-as-needed,-l:liblsan.so,--pop-state"], True),
                 ("(rustle-lsan-v1)-suffix", ["-Zsanitizer=leak"], False),
                 ("(rustle-lsan-v1)", ["-Zsanitizer=address"], False),
                 ("(rustle-lsan-v1)", ["-Zsanitizer=leak,address"], False),
@@ -1604,6 +1609,14 @@ fn unwind() { panic!("expected"); }
                  ["-Zinstrument-xray=skip-entry,always"], True),
                 ("(rustle-xray-entry-v1) (rustle-xray-exit-v1) (rustle-xray-skip-entry-v1)",
                  ["-Zinstrument-xray=always,skip-entry,skip-exit"], False),
+                ("(rustle-xray-entry-v1) (rustle-xray-exit-v1) (rustle-xray-select-v1)",
+                 ["-Zinstrument-xray"], True),
+                ("(rustle-xray-entry-v1) (rustle-xray-exit-v1) (rustle-xray-select-v1)",
+                 ["-Zinstrument-xray=yes"], True),
+                ("(rustle-xray-entry-v1) (rustle-xray-filter-v1) (rustle-xray-select-v1)",
+                 ["-Zinstrument-xray=skip-exit,instruction-threshold=3,ignore-loops"], True),
+                ("(rustle-xray-entry-v1) (rustle-xray-exit-v1)",
+                 ["-Zinstrument-xray=yes"], False),
                 ("(rustle-xray-entry-v1)", ["-Zinstrument-xray=skip-exit"], False),
                 ("(rustle-xray-entry-v1)", ["-Zinstrument-xray=always,skip-entry"], False),
                 ("(rustle-sizes-v1) (rustle-ssp-v1) (rustle-mcount-v1)",
@@ -1767,6 +1780,41 @@ pub fn answer() -> u8 { 42 }
                 profile.write_text(valid)
                 recovered = self.invoke("run", **env)
                 self.assertEqual(recovered.stdout.strip(), "7")
+
+    def test_leak_and_retag_rlib(self):
+        if "RUSTLE_CLIF_BACKEND" not in self.env:
+            self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        if not {"(rustle-lsan-v1)", "(rustle-retag-v1)"} <= self.backend_markers():
+            self.skipTest("compiler without both leak and retag support")
+        # Exercise both options on a real Cargo unit without loading a
+        # sanitizer runtime in the LLVM-free test environment.
+        (self.root / "src/lib.rs").write_text("""
+#![feature(cfg_sanitize)]
+#[cfg(not(sanitize = "leak"))]
+compile_error!("missing sanitizer cfg");
+#[unsafe(no_mangle)]
+pub fn read_word(word: &u64) -> u64 { *word }
+""")
+        flags = ("-Zsanitizer=leak -Zexternal-clangrt "
+                 "-Zpre-link-arg=-Wl,--push-state,--no-as-needed,-l:liblsan.so,--pop-state "
+                 "-Zcodegen-emit-retag")
+        for python in ("0", "1"):
+            with self.subTest(python=python):
+                result = self.invoke("build", "--lib", "--target=x86_64-unknown-linux-gnu",
+                                     "--message-format=json", RUSTLE_PYTHON=python,
+                                     RUSTLE_CLIF_ONLY="1", RUSTFLAGS=flags,
+                                     CARGO_TARGET_DIR=str(self.root / f"target-{python}"))
+                libraries = [name for line in result.stdout.splitlines()
+                             if (row := json.loads(line))["reason"] == "compiler-artifact"
+                             and row["target"]["name"] == "clif_app" and not row["fresh"]
+                             for name in row["filenames"] if name.endswith(".rlib")]
+                self.assertEqual(len(libraries), 1)
+                symbols = subprocess.run(["gcc-nm", "-u", libraries[0]], capture_output=True,
+                                         text=True, timeout=15)
+                self.assertEqual(symbols.returncode, 0)
+                self.assertTrue(any(name in symbols.stdout.split()
+                                    for name in ("__rust_retag_reg", "__rust_retag_mem")))
 
     def test_native_branch_remarks(self):
         self.require_clif()

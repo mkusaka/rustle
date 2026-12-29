@@ -63,11 +63,16 @@ replace(driver, anchor, """                let xray = tcx.sess.opts.unstable_opt
                 if xray && attrs.patchable_function_entry.is_some() {
                     tcx.dcx().fatal("XRay entry instrumentation conflicts with patchable function entries");
                 }
+                let filter = tcx.sess.opts.unstable_opts.instrument_xray.as_ref()
+                    .filter(|x| xray && !x.always
+                        && !matches!(attrs.instrument_fn, Some(rustc_attr_ir::InstrumentFnAttr::On)))
+                    .map(|x| (x.instruction_threshold.unwrap_or(200), x.ignore_loops));
                 let mut entry_pad = crate::unwind_module::EntryPad::new(
                     &tcx.sess.opts.unstable_opts.patchable_function_entry,
                     attrs.patchable_function_entry,
                     xray && tcx.sess.opts.unstable_opts.instrument_xray.as_ref().is_some_and(|x| !x.skip_entry),
                     xray && tcx.sess.opts.unstable_opts.instrument_xray.as_ref().is_some_and(|x| !x.skip_exit),
+                    filter,
                     matches!(tcx.sess.opts.unstable_opts.instrument_mcount,
                              rustc_session::config::InstrumentMcount::Fentry(_))
                         && !matches!(attrs.instrument_fn, Some(rustc_attr_ir::InstrumentFnAttr::Off)),
@@ -76,8 +81,23 @@ replace(driver, anchor, """                let xray = tcx.sess.opts.unstable_opt
                     tcx.dcx().fatal("patchable entries require x86-64 GNU/Linux code generation");
                 }
 """ + anchor)
-replace(driver, "crate::abi::wide_entry(tcx, instance, &body, linkage)",
-        "crate::abi::wide_entry(tcx, instance, &body, linkage, entry_pad.take())")
+anchor = "                    module.global_asm.push_str(&crate::abi::wide_entry(tcx, instance, &body, linkage));"
+replace(driver, anchor, """                    let wrapper = crate::abi::wide_entry(tcx, instance, &body, linkage, entry_pad.take());
+                    if let Some(filter) = filter {
+                        let plain = crate::abi::wide_entry(tcx, instance, &body, linkage, None);
+                        entry_pad = Some(crate::unwind_module::EntryPad::deferred(filter, wrapper, plain));
+                    } else {
+                        module.global_asm.push_str(&wrapper);
+                    }""")
+anchor = "        for codegened_func in aot_module.codegened_functions {"
+replace(driver, anchor, anchor + "\n            let compiled_id = codegened_func.func_id;")
+anchor = "                codegened_func,\n            );"
+replace(driver, anchor, anchor + """
+            if let Some(wrapper) = aot_module.module.entry_pads.get_mut(&compiled_id)
+                .and_then(|pad| pad.take_wrapper())
+            {
+                aot_module.global_asm.push_str(&wrapper);
+            }""")
 anchor = "                module.codegened_functions.push(codegened_function);"
 replace(driver, anchor, """                if let Some(pad) = entry_pad {
                     module.module.entry_pads.insert(codegened_function.func_id, pad);

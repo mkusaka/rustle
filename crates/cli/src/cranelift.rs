@@ -288,7 +288,10 @@ enum Driver {
     Doctest,
 }
 
-fn forced_xray(setting: &str, filters: bool, exits: bool, skip_entry: bool) -> bool {
+fn xray_mode(setting: &str, filters: bool, exits: bool, skip_entry: bool, select: bool) -> bool {
+    if matches!(setting, "" | "yes" | "y" | "on" | "true") {
+        return select && exits;
+    }
     let mut seen = std::collections::HashSet::new();
     for option in setting.split(',') {
         let (key, value) = option.split_once('=').unwrap_or((option, ""));
@@ -307,7 +310,7 @@ fn forced_xray(setting: &str, filters: bool, exits: bool, skip_entry: bool) -> b
             _ => return false,
         }
     }
-    seen.contains("always")
+    (select || seen.contains("always"))
         && (exits || seen.contains("skip-exit"))
         && !(seen.contains("skip-entry") && seen.contains("skip-exit"))
 }
@@ -553,11 +556,12 @@ fn check_driver_flags<'a>(
                 !disabled
                     && setting != "never"
                     && (!has("(rustle-xray-entry-v1)")
-                        || !forced_xray(
+                        || !xray_mode(
                             setting,
                             has("(rustle-xray-filter-v1)"),
                             has("(rustle-xray-exit-v1)"),
                             has("(rustle-xray-skip-entry-v1)"),
+                            has("(rustle-xray-select-v1)"),
                         ))
             }
             "instrument-coverage" => !disabled && setting != "0" && !has("(rustle-cov-v1)"),

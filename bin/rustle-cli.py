@@ -149,7 +149,9 @@ def clif_crate_types(flags):
     return kinds
 
 
-def forced_xray(setting, filters, exits, skip_entry):
+def supported_xray(setting, filters, exits, skip_entry, select):
+    if setting in ("", "yes", "y", "on", "true"):
+        return select and exits
     seen = set()
     for option in setting.split(","):
         key, _, value = option.partition("=")
@@ -163,7 +165,7 @@ def forced_xray(setting, filters, exits, skip_entry):
         if not (filters and key == "instruction-threshold" and value.isascii() and value.isdigit()
                 and len(digits) <= 20 and int(digits) < 1 << 64):
             return False
-    return ("always" in seen and (exits or "skip-exit" in seen)
+    return ((select or "always" in seen) and (exits or "skip-exit" in seen)
             and not {"skip-entry", "skip-exit"} <= seen)
 
 
@@ -282,9 +284,10 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                 or (key == "jump-tables" and disabled and "(rustle-switch-v1)" not in markers)
                 or (key == "instrument-xray" and not disabled and setting != "never"
                     and ("(rustle-xray-entry-v1)" not in markers
-                         or not forced_xray(setting, "(rustle-xray-filter-v1)" in markers,
-                                            "(rustle-xray-exit-v1)" in markers,
-                                            "(rustle-xray-skip-entry-v1)" in markers)))
+                         or not supported_xray(setting, "(rustle-xray-filter-v1)" in markers,
+                                               "(rustle-xray-exit-v1)" in markers,
+                                               "(rustle-xray-skip-entry-v1)" in markers,
+                                               "(rustle-xray-select-v1)" in markers)))
                 or (key == "instrument-coverage" and not disabled and setting != "0" and "(rustle-cov-v1)" not in markers)
                 or (key == "debuginfo-compression" and setting != "none"
                     and ("(rustle-dwarf-v1)" not in markers or setting not in ("zlib", "zstd")))
