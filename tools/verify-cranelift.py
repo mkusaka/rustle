@@ -64,22 +64,43 @@ def failure_summary(result, reference=()):
                            stages=[k for k, v in kinds.items() if v]))
 
 
-def audit_loader(logs, strict, *, rebuilding=False, doctest_pid=None):
+def audit_loader(logs, strict, *, rebuilding=False, doctest_pid=None, doctest_tools=None):
     # Read actual loads and process starts. Search paths may contain an
     # LLVM installation even if none of its artifacts were used.
     objects = set()
     programs = set()
     ran_doctest = False
+    if doctest_pid is not None:
+        require(doctest_tools is not None, "missing staged doctest tools")
+        rustc, driver, backend = (Path(tool).resolve(strict=True) for tool in doctest_tools)
     for path in logs.glob("loader.*"):
+        compiler = False
+        libraries = set()
         with path.open(errors="replace") as lines:
             for line in lines:
                 for marker, names in (("calling init:", objects), ("initialize program:", programs)):
                     if marker in line:
-                        name = line.split(marker, 1)[1].strip().rsplit("/", 1)[-1]
+                        raw = line.split(marker, 1)[1].strip()
+                        name = raw.rsplit("/", 1)[-1]
                         names.add(name)
-                        if names is programs and name == "rust_out" and path.name == f"loader.{doctest_pid}":
-                            ran_doctest = True
+                        if doctest_pid is not None:
+                            pid = line.partition(":")[0].strip()
+                            require(pid.isdecimal() and path.name == f"loader.{pid}",
+                                    "inconsistent doctest trace PID")
+                            if names is programs and name == "rust_out" and int(pid) == doctest_pid:
+                                ran_doctest = True
+                            if names is programs and name == "rustc":
+                                require(Path(raw).is_absolute() and Path(raw).resolve() == rustc,
+                                        "unexpected doctest compiler")
+                                compiler = True
+                            if names is objects and name.startswith(("librustc_driver", "librustc_codegen_cranelift")):
+                                require(Path(raw).is_absolute(), "unresolved doctest library")
+                                libraries.add(Path(raw).resolve())
                         break
+        # rustdoc itself loads both libraries. Its observations must not
+        # mask a different compiler or incomplete tracing in the child.
+        if compiler:
+            require(libraries == {driver, backend}, "unexpected doctest compiler libraries")
     required = ["librustc_driver", "librustc_codegen_cranelift"]
     if doctest_pid is not None:
         require(not rebuilding, "doctest requires a separate loader trace")

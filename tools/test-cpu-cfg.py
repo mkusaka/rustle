@@ -49,6 +49,43 @@ fn main() {
 """
 
 
+def check_apx(cmd, env, native, has_apx):
+    # Cranelift 0.137 uses the APX NDD form for an i64 add with two
+    # register operands. Check bytes because older binutils cannot decode
+    # this instruction. Never execute the forced high-ISA object.
+    source = """
+#![no_std]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".text.rustle_apx")]
+pub extern "C" fn probe(x: u64, y: u64) -> u64 { x.wrapping_add(y) }
+"""
+    with tempfile.TemporaryDirectory() as folder:
+        for cpu, features, expected in (
+            ("x86-64", "", False),
+            ("x86-64", "+apxf", True),
+            ("native", "", native),
+            ("native", "+apxf,-apxf", False),
+            ("native", "-apxf,+apxf", True),
+        ):
+            flags = [f"-Ctarget-cpu={cpu}"]
+            if features:
+                flags.append(f"-Ctarget-feature={features}")
+            subprocess.run([*cmd, "--edition=2024", "--crate-type=lib", "--emit=obj=probe.o",
+                            "-Cpanic=abort", "-Copt-level=3", "-Ccodegen-units=1", *flags, "-"],
+                           cwd=folder, env=env, input=source, text=True, check=True, timeout=120)
+            dump = subprocess.check_output(["readelf", "-x", ".text.rustle_apx", "probe.o"],
+                                           cwd=folder, env=env, text=True, timeout=30)
+            # The four hex groups precede the ASCII column on each line.
+            code = bytes.fromhex("".join(line.split(None, 1)[1][:35] for line in dump.splitlines()
+                                         if line.lstrip().startswith("0x")))
+            # EVEX map 4, W=1, ND=1, opcode 01 /r with register ModR/M.
+            ndd = any(code[i] == 0x62 and code[i+1] & 7 == 4 and code[i+2] & 0x80
+                      and code[i+3] & 0x10 and code[i+4] == 1 and code[i+5] >= 0xc0
+                      for i in range(len(code) - 5))
+            if not code or ndd != (has_apx and expected):
+                raise SystemExit(f"APX instruction mismatch for {cpu} {features}")
+
+
 def check_tls_ld(cmd, env):
     source = """
 #![no_std]
@@ -335,6 +372,9 @@ def check(compiler, backend):
         cmd.append(f"-Zcodegen-backend={backend.resolve(strict=True)}")
     env = dict(os.environ, RUSTC_BOOTSTRAP="1")
 
+    version = subprocess.check_output([*cmd, "-vV"], text=True, env=env, timeout=60)
+    has_apx = not re.search(r"^Cranelift version: 0\.135\.0(?: |$)", version, re.M)
+    ohm = bool(re.search(r"^release: 1\.100\.0-dev$", version, re.M))
     check_models(cmd, env)
     check_tls_exec(cmd, env)
     check_tls_ld(cmd, env)
@@ -368,10 +408,14 @@ def check(compiler, backend):
     for line in presets:
         aliases, features = line.split(": ")
         cpus.update(aliases.split())
-        available.update(features.split())
+        expected = set(features.split())
+        if ohm:
+            # The shared presets come from 1.102. These two Rust feature
+            # names are absent from the pinned Ohm compiler's cfg table.
+            expected -= {"movdir64b", "movdiri"}
+        available.update(expected)
         for cpu in aliases.split():
             if cpu in {"haswell", "znver3", "znver5", "sapphirerapids", "skylake_avx512"}:
-                expected = set(features.split())
                 if cfg(cpu) != expected:
                     raise SystemExit(f"Unexpected target features for {cpu}")
 
@@ -390,7 +434,10 @@ def check(compiler, backend):
                 if defaults != ["x86-64"]:
                     raise SystemExit("Expected only x86-64 to be marked as the target default")
         if query == "target-features":
-            for name, description in (("avx2", "Rust cfg and Cranelift ISA setting"),
+            apx_description = ("Rust cfg and Cranelift ISA setting" if has_apx else
+                               "Rust cfg without a separate Cranelift ISA setting")
+            for name, description in (("apxf", apx_description),
+                                      ("avx2", "Rust cfg and Cranelift ISA setting"),
                                       ("aes", "Rust cfg without a separate Cranelift ISA setting")):
                 if not re.search(rf"^    {name} +- {re.escape(description)}", output, re.M):
                     raise SystemExit(f"Missing ISA distinction for {name}")
@@ -421,6 +468,8 @@ def check(compiler, backend):
         actual = cfg("native") & (NATIVE | {"lahfsahf"})
         if actual != detected:
             raise SystemExit(f"Native cfg differs from CPU detection for {sorted(actual ^ detected)}")
+
+        check_apx(cmd, env, "apxf" in detected, has_apx)
 
         if backend:
             # Explicitly disable a feature normally included in v2. The

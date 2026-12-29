@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Check the staged Ohm driver and backend in the same private workspace.
+set -euo pipefail
+driver=0
+if [[ ${GITHUB_ACTIONS:-} == true && ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-* ]]; then
+    driver=1
+fi
+if [[ ${1:-} == --driver ]]; then
+    driver=1
+    shift
+fi
+if (( $# != 2 )) || [[ ! -d $1 || -e $2 || -L $2 ]]; then
+    echo "Usage: tools/check-ohm-build.sh [--driver] OHM_SOURCE NEW_BUILD_DIR" >&2
+    exit 2
+fi
+tools=$(realpath -e "$(dirname "$0")")
+src=$(realpath -e "$1")
+work=$(realpath -m "$2")
+host=x86_64-unknown-linux-gnu
+source "$tools/host-seed.sh"
+python3 "$tools/check-ohm-source.py" "$src" --require-lock
+mkdir "$work"
+# Build the seed outside the compiler workspace. The initial nightly
+# still links LLVM. Only the subsequent Ohm build can use an audited host.
+if [[ -n ${RUSTLE_HOST_SEED:-} && -n ${RUSTLE_STAGE0_CLIF:-} ]]; then
+    echo "Choose either a staged seed or a stage0 Cranelift plugin" >&2
+    exit 2
+fi
+if [[ -z ${RUSTLE_HOST_SEED:-} && ${GITHUB_ACTIONS:-} == true &&
+      ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-seed-* ]]; then
+    initial=$(realpath -e "$tools/../target/tools/librustc_codegen_cranelift.so")
+    RUSTLE_STAGE0_CLIF="$initial" "$tools/bootstrap-host.sh" "$work/seed"
+    # Re-enter with only the new seed and the GNU tools visible. The
+    # isolated runner removes all CI branch variables before calling us.
+    exec "$tools/test-ohm-seed.sh" "$src" "$work/seed" "$work/rebuilt"
+fi
+if [[ -n ${RUSTLE_HOST_SEED:-} ]]; then
+    sysroot=$(realpath -e "$RUSTLE_HOST_SEED")
+    rustle_use_host_seed "$sysroot" 8eb778d04094d3af4b26580cab327e0413eb1e02
+else
+    sysroot=$(rustc +nightly-2026-11-13 --print sysroot)
+    plugin=$(realpath -e "${RUSTLE_STAGE0_CLIF:-$tools/../target/tools/librustc_codegen_cranelift.so}")
+    export RUSTLE_STAGE0_CLIF="$plugin"
+    rustle_use_stage0_clif "$sysroot" "$plugin"
+fi
+cd "$work"
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR RUSTC_OVERRIDE_VERSION_STRING
+export GIT_CEILING_DIRECTORIES="$work"
+"$tools/test-ohm-sysroot.sh"
+python3 "$tools/../tests/test_ohm_plugin.py"
+python3 "$tools/../tests/test_ohm_doctest_loader.py"
+python3 "$tools/../tests/test_ohm_library.py"
+# A docs workspace must not inherit compiler-only feature resolution.
+OHM_SOURCE="$src" python3 "$tools/../tests/test_ohm_relink.py"
+python3 "$tools/stage-ohm-rustdoc.py" "$src" "$work/docs"
+# Validate vendoring and relocation before the expensive compiler build.
+root="$work/driver"
+library="$root/lib/rustlib/src/rust/library"
+python3 "$tools/stage-ohm-library.py" "$src" "$library" --cargo "$sysroot/bin/cargo" --fetch
+python3 "$tools/../tests/check-ohm-library.py" "$src" "$library" --cargo "$sysroot/bin/cargo"
+mkdir -p compiler-src/library compiler-src/tests/ui/attributes
+cp -R "$src/compiler" compiler-src/
+cp -R "$src/library/proc_macro" compiler-src/library/
+cp -R "$src/tests/ui/attributes/doc_examples" compiler-src/tests/ui/attributes/
+cat >compiler-src/Cargo.toml <<'TOML'
+[workspace]
+resolver="3"
+members=["compiler/rustc", "compiler/rustc_codegen_cranelift"]
+[profile.dev]
+incremental=false
+debug=0
+debug-assertions=false
+overflow-checks=false
+TOML
+python3 - "$tools" "$src" <<'PY'
+from pathlib import Path
+import runpy
+import sys
+probe = runpy.run_path(str(Path(sys.argv[1]) / "check-ohm-source.py"))
+manifest = Path("compiler-src/compiler/rustc_codegen_cranelift/Cargo.toml")
+_, wired = probe["wire"](Path(sys.argv[2]), manifest.read_text())
+manifest.write_text(wired)
+
+# The 1.102 seed has folded pattern_type_macro into pattern_types.
+# Keep the gate that both the seed and the index macro still require.
+for crate, gate in (("rustc_data_structures", "#![feature(pattern_type_macro)]"),
+                    ("rustc_index_macros", "        pattern_type_macro,")):
+    path = Path("compiler-src/compiler") / crate / "src/lib.rs"
+    source = path.read_text()
+    if source.count(gate + "\n") != 1 or "pattern_types" not in source:
+        raise SystemExit(f"Unexpected pattern-type gates in {crate}")
+    path.write_text(source.replace(gate + "\n", ""))
+PY
+python3 "$tools/ohm-relink.py" compiler-src/compiler
+python3 "$tools/host-asm.py" compiler-src/compiler --ohm-1.100.0-18
+python3 "$tools/host-bitcode.py" compiler-src/compiler
+python3 "$tools/stage-clif.py" --ohm-1.100.0-18 compiler-src/compiler/rustc_codegen_cranelift
+cp "$tools/ohm-host.lock" compiler-src/Cargo.lock
+python3 "$tools/stage-ohm-plugin.py" compiler-src
+unset RUSTFLAGS RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_TARGET
+unset CFG_DEFAULT_LINKER CFG_DISABLE_UNSTABLE_FEATURES CFG_DEFAULT_NEXT_SOLVER_GLOBALLY CFG_DEFAULT_POLONIUS_NEXT CFG_DEFAULT_LINKER_SELF_CONTAINED_LLD_CC
+export CARGO_TARGET_DIR="$work/target" CARGO_BUILD_BUILD_DIR="$work/target"
+export CFG_RELEASE=1.100.0-dev CFG_RELEASE_CHANNEL=dev
+export CFG_VERSION='1.100.0-dev (0b3807717 2026-12-13) (ohm-1.100.0-18)'
+export CFG_VER_HASH=0b38077174b1df40ae83c6f02897361f5af1d321 CFG_VER_DATE=2026-12-13
+export CFG_COMPILER_HOST_TRIPLE="$host" CFG_DEFAULT_CODEGEN_BACKEND=cranelift RUSTC_INSTALL_BINDIR=bin CFG_LIBDIR_RELATIVE=lib
+export RUSTC_BOOTSTRAP=rustc_macros
+export CARGO_ENCODED_RUSTFLAGS=$'-Awarnings\x1f-Zunstable-options'
+cargo=(rustle_with_gnu_tools "$host" "$sysroot/bin/cargo")
+"${cargo[@]}" metadata --locked --format-version 1 --manifest-path docs/Cargo.toml --filter-platform "$host" >/dev/null
+args=(--manifest-path compiler-src/Cargo.toml --locked --features rustc_codegen_cranelift/unwinding,rustc_codegen_cranelift/inline_asm_sym)
+"${cargo[@]}" metadata "${args[@]}" --format-version 1 --filter-platform "$host" | python3 "$tools/stage-codegen.py"
+if (( !driver )); then
+    "${cargo[@]}" check --keep-going "${args[@]}" -j "${JOBS:-3}" -p rustc-main -p rustc_codegen_cranelift -p rustc_codegen_rustle
+    echo "Checked the Ohm driver and backend sources. No host was built."
+    exit 0
+fi
+# GNU ld binds calls within the driver locally. Apply this only to
+# rustc_driver, leaving interposition for plugins and the standard library.
+cat >"$work/link-driver" <<'SH'
+#!/usr/bin/env bash
+set -eu
+if [[ ${2:-} == --crate-name && ${3:-} == rustc_driver ]]; then
+    exec "$@" -Clink-arg=-Wl,-Bsymbolic-functions
+fi
+exec "$@"
+SH
+chmod +x "$work/link-driver"
+rustle_with_gnu_tools "$host" env RUSTC_WORKSPACE_WRAPPER="$work/link-driver" \
+    "$sysroot/bin/cargo" build -Zembed-metadata=no --keep-going "${args[@]}" -j "${JOBS:-3}" -p rustc-main -p rustc_codegen_cranelift -p rustc_codegen_rustle
+out="$work/target/debug"
+lib="$root/lib/rustlib/$host"
+mkdir -p "$work/compiler-lib" "$lib/lib" "$lib/codegen-backends" "$root/bin"
+ln "$out/rustc-main" "$root/bin/rustc"
+plugin="$lib/codegen-backends/librustc_codegen_cranelift-$CFG_RELEASE.so"
+ln "$out/librustc_codegen_cranelift.so" "$plugin"
+# The running compiler needs its seed runtime. Never expose the seed
+# rlibs to target code compiled by the fork's different rustc ABI.
+cp "$sysroot/lib/rustlib/$host/lib"/libstd-*.so "$root/lib/"
+shopt -s nullglob
+for path in "$out"/build/*/*/out/lib*.{rmeta,so} "$out"/deps/lib*.{rmeta,so}; do
+    [[ $path == */librustc_codegen_*so ]] && continue
+    ln "$path" "$work/compiler-lib/"
+done
+shopt -u nullglob
+ln "$work/compiler-lib"/librustc_driver*.so "$root/lib/"
+"$tools/smoke-ohm-host.sh" --driver-only "$root"
+LD_LIBRARY_PATH="$root/lib:$lib/lib" "$root/bin/rustc" -vV >"$plugin.rustc-version"
+python3 "$tools/stage-ohm-plugin.py" --verify "$root" "$out"
+"$tools/build-ohm-sysroot.sh" "$root" "$sysroot" "$work/ohm-std"
+for path in "$work/ohm-std/lib/rustlib/$host/lib/"*; do
+    ln "$path" "$lib/lib/"
+done
+ln "$work/ohm-std/rustle-sysroot.json" "$root/"
+LD_LIBRARY_PATH="$root/lib:$lib/lib" RUSTC_BOOTSTRAP=1 \
+    python3 "$tools/verify-sysroot.py" "$root" --mode host --rustc "$root/bin/rustc" --backend "$plugin"
+"$tools/smoke-ohm-host.sh" "$root"
+python3 "$tools/smoke-ohm-plugin.py" "$root" "$out/librustc_codegen_rustle.so"
+mkdir "$root/lib/rustle"
+rustle="$root/lib/rustle/librustc_codegen_rustle.so"
+ln "$out/librustc_codegen_rustle.so" "$rustle"
+# Keep independent Cargo and benchmark probes available if rustdoc fails.
+# Every failed probe still fails the full build.
+status=0
+RUSTLE_HOST_SEED="$sysroot" RUSTLE_OHM_PRIVATE="$work/compiler-lib" \
+    "$tools/build-ohm-rustdoc.sh" "$work/docs" "$root" "$sysroot/bin/cargo" || status=1
+RUSTLE_HOST_SEED="$sysroot" RUSTLE_OHM_PRIVATE="$work/compiler-lib" \
+    "$tools/build-ohm-cli.sh" "$root" "$rustle" "$sysroot/bin/cargo"
+python3 "$tools/test-ohm-resident.py" "$root" || status=1
+"$tools/test-ohm-cargo.sh" "$root" "$rustle" "$root/bin/cargo" "$tools/.." || status=1
+if [[ ${GITHUB_ACTIONS:-} == true && -n ${RUSTLE_STAGE0_CLIF:-} ]]; then
+    python3 "$tools/bench-ohm-host.py" "$root" "$rustle" "$sysroot" || status=1
+    python3 "$tools/test-ohm-shlex.py" "$root" "$sysroot" || status=1
+else
+    python3 "$tools/test-ohm-shlex.py" "$root" || status=1
+fi
+exit "$status"

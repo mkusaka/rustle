@@ -1,14 +1,25 @@
 #!/usr/bin/env bash
 set -eu
 dir=${0%/*}
-# Only use registrations made from this checkout. Preserve explicit choices.
+# Preserve explicit compiler/backend choices. An unregistered host Cargo
+# can invoke this checkout launcher without a rustup proxy or activation.
 if [[ ${1:-} == rustle && -n ${CARGO:-} && -z ${RUSTLE_ENGINE:-} &&
       -z ${RUSTLE_BACKEND:-} && -z ${RUSTLE_TOOLCHAIN:-} &&
       -z ${RUSTLE_SYSROOT:-} && -z ${RUSTLE_CLIF_BACKEND:-} &&
-      ${RUSTLE_OHM_MIR:-0} != 1 && ${RUSTLE_PYTHON:-0} != 1 &&
-      ( ${RUSTUP_TOOLCHAIN_SOURCE:-} == default || ${RUSTUP_TOOLCHAIN:-} == ohm ) ]]; then
+      ${RUSTLE_OHM_MIR:-0} != 1 && ${RUSTLE_PYTHON:-0} != 1 ]]; then
     bundle=${RUSTUP_HOME:-${HOME:-}/.rustup}/toolchains/rustle
-    if [[ -L $bundle && $bundle/repo -ef $dir/.. ]]; then
+    local_host="$dir/../target/host"
+    local_product="$dir/../target/portable"
+    if [[ -z ${RUSTUP_TOOLCHAIN:-} && -z ${RUSTUP_TOOLCHAIN_SOURCE:-} &&
+          $CARGO -ef $local_host/bin/cargo ]]; then
+        route=local
+    elif [[ ( ${RUSTUP_TOOLCHAIN_SOURCE:-} == default || ${RUSTUP_TOOLCHAIN:-} == ohm ) &&
+            -L $bundle && $bundle/repo -ef $dir/.. ]]; then
+        route=registered
+    else
+        route=
+    fi
+    if [[ -n $route ]]; then
         for key in RUSTC RUSTDOC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER \
                    CARGO_BUILD_RUSTC CARGO_BUILD_RUSTDOC CARGO_BUILD_RUSTC_WRAPPER \
                    CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER; do
@@ -17,15 +28,21 @@ if [[ ${1:-} == rustle && -n ${CARGO:-} && -z ${RUSTLE_ENGINE:-} &&
                 exit 2
             fi
         done
-        if [[ ${RUSTUP_TOOLCHAIN:-} == ohm ]]; then
+        if [[ $route == local || ${RUSTUP_TOOLCHAIN:-} == ohm ]]; then
             caller=$CARGO
             mode=${RUSTLE_MODE-}
             resident=${RUSTLE_RESIDENT-}
-            source "$dir/../tools/activate-ohm.sh" rustle
-            export CARGO="$caller"
+            if [[ $route == local ]]; then
+                source "$dir/../tools/activate-portable.sh" "$local_host" "$local_product"
+                launcher="$local_product/cargo-rustle"
+            else
+                source "$dir/../tools/activate-ohm.sh" rustle
+                export CARGO="$caller"
+                launcher="$bundle/product/cargo-rustle"
+            fi
             if [[ -n $mode ]]; then export RUSTLE_MODE="$mode"; fi
             if [[ -n $resident ]]; then export RUSTLE_RESIDENT="$resident"; fi
-            exec "$bundle/product/cargo-rustle" "$@"
+            exec "$launcher" "$@"
         fi
         exec "$bundle/bin/cargo" "$@"
     fi

@@ -1,6 +1,7 @@
 // Only settings present in the pinned Cranelift x64 ISA. rustc expands
 // implications and handles explicit disables before we set these flags.
 const RUSTLE_X86_FLAGS: &[(&str, &str)] = &[
+    ("apxf", "has_apx"),
     ("cmpxchg16b", "has_cmpxchg16b"),
     ("sse3", "has_sse3"),
     ("ssse3", "has_ssse3"),

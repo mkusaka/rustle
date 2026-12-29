@@ -197,3 +197,22 @@ jobs:
           python3 tools/verify-cranelift.py --portable target/portable --fetch --compare \
             --package clru --package aho-corasick --package memchr
           python3 tools/bench-packedpair.py --fetch
+  ohm-source:
+    if: startsWith(github.ref, 'refs/heads/ci/ohm-host-') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ startsWith(github.ref, 'refs/heads/ci/ohm-host-full-seed-') && 240 || 120 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the pinned Ohm source and compiler lock
+        run: |
+          rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src,rustc-codegen-cranelift-preview
+          tools/fetch-ohm-source.sh "$RUNNER_TEMP/ohm"
+          OHM_SOURCE="$RUNNER_TEMP/ohm" python3 tests/test_ohm_staging.py
+          python3 tools/ohm-lock.py "$RUNNER_TEMP/ohm" "$RUNNER_TEMP/ohm.lock" --fetch
+          cmp tools/ohm-host.lock "$RUNNER_TEMP/ohm.lock"
+      - name: Check the Ohm compiler with the Rustle backend
+        run: |
+          tools/build-cranelift.sh
+          tools/check-ohm-build.sh "$RUNNER_TEMP/ohm" "$RUNNER_TEMP/ohm-build"

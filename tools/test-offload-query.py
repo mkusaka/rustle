@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the OpenMP query ABI and direct unsupported intrinsic diagnostics."""
+"""Exercise the OpenMP query ABI, host manifest and unavailable transforms."""
 from pathlib import Path
 import os
 import subprocess
@@ -53,6 +53,41 @@ def check(compiler, backend):
                          f"-Copt-level={level}", "-o", "query", "-"], QUERY)
             if build.returncode or run(["./query"]).returncode:
                 raise SystemExit(f"OpenMP query ABI check failed at opt-level {level}")
+        # The host pass runs before backend codegen and writes a list of
+        # kernel instances. Use a real kernel attribute and no runtime.
+        metadata = [*cmd, "-Zunstable-options", "-Csymbol-mangling-version=v0",
+                    "--crate-type=lib", "--crate-name", "host_probe"]
+        kernel = """#![feature(gpu_offload)]
+#[core::offload::offload_kernel]
+pub fn rustle_manifest_kernel(value: u32) { let _ = value; }
+"""
+        empty = Path(folder) / "empty.manifest"
+        populated = Path(folder) / "kernels.manifest"
+        for path, src in ((empty, "pub fn plain() {}"), (populated, kernel)):
+            result = run([*metadata, "--emit=metadata", f"-Zoffload=HostMetadata={path.name}", "-"],
+                         src)
+            if result.returncode or not path.is_file() or (Path(folder) / "host_probe.o").exists():
+                raise SystemExit("Host-only offload manifest emission failed")
+        if (populated.stat().st_size <= empty.stat().st_size
+                or b"rustle_manifest_kernel" not in populated.read_bytes()):
+            raise SystemExit("Host-only offload manifest lost its kernel")
+
+        for emit, settings in (
+            ("metadata", ["HostMetadata="]),
+            ("metadata", ["HostMetadata=a", "HostMetadata=b"]),
+            ("metadata", ["HostMetadata=a,Device"]),
+            ("metadata", ["Test"]),
+            ("metadata", ["Host=a"]),
+            ("metadata", ["Device"]),
+            ("metadata,obj", ["HostMetadata=a"]),
+            ("link", ["HostMetadata=a"]),
+        ):
+            flags = ["-Zoffload=" + value for value in settings]
+            result = run([*metadata, "--emit=" + emit, *flags, "-"], "pub fn plain() {}")
+            if (result.returncode != 1 or "-Zoffload is not supported" not in result.stderr
+                    or any((Path(folder) / name).exists() for name in ("a", "b", "host_probe.o"))):
+                raise SystemExit("Expected rejection before offload output was written")
+
         for name, source in REJECT.items():
             obj = Path(folder) / f"{name}.o"
             result = run([*cmd, "--crate-type=lib", "-Zmir-opt-level=0",

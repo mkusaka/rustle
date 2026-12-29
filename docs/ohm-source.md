@@ -1,5 +1,92 @@
 # Building the Ohm compiler from source
 
+This is an experimental port for x86-64 GNU/Linux. The regular
+[Ohm Cargo route](host.md) runs the Rustle compiler. This workspace
+builds the fork's driver and backend against the same compiler crates.
+The released Ohm driver and the upstream Rustle plugin have different ABIs.
+
+## Checking a clean workspace
+
+From a checkout with the [pinned nightly and compiler components](host.md),
+use new output directories for each run.
+
+```sh
+tools/fetch-ohm-source.sh target/ohm-src
+tools/build-cranelift.sh
+tools/check-ohm-build.sh target/ohm-src target/ohm-check
+```
+
+The first command checks the archive digest before extraction. The next
+step builds the Rustle backend for the nightly driver. When a validated
+Rustle host is already available, set `RUSTLE_HOST_SEED` to its root
+and omit `tools/build-cranelift.sh`. The nightly route loads LLVM during
+bootstrap. The host seed route checks the seed binaries and their
+dynamic dependencies before use.
+
+The default command checks the driver, the patched Cranelift backend and
+the Rustle plugin with Cargo. It resolves rustdoc in a separate workspace.
+For an experimental full build with target libraries and doctests, run
+
+```sh
+tools/check-ohm-build.sh --driver target/ohm-src target/ohm-build
+```
+
+The full build creates a disposable compiler under `target/ohm-build/driver`.
+The driver probe checks its dynamic dependencies, requires Cranelift as
+the default backend, rejects an explicit LLVM request and runs a Rust
+function called from C. It checks the Rustle plugin against the new
+driver before compiling programs with it.
+
+The compiler process loads the seed's runtime from the driver's `lib`.
+Target programs use a separate standard library and libtest built by
+Ohm under `lib/rustlib/x86_64-unknown-linux-gnu/lib`. The bootstrap
+builds rustdoc with the same seed as the compiler, using private compiler
+metadata outside the target directory. The doctest must compile and run
+using the new driver. A partial build directory is unsafe to reuse.
+The full build needs network access for locked crates and backtrace-rs.
+
+This port is under development. The CI branch prefix `ci/ohm-host-full-`
+selects the full build. The `ci/ohm-host-full-seed-` variant also stages
+a Cranelift seed first. That initial seed still needs the pinned nightly.
+
+## Rebuilding with a staged seed
+
+Start with a native Rustle host built at the pinned revision. To create
+one locally, first install the pinned nightly and components listed above.
+Creating that initial seed requires an LLVM-linked compiler.
+
+```sh
+RUSTLE_STAGE0_CODEGEN=cranelift RUSTLE_REBUILD_HOST_STD=1 RUSTLE_REBUILD_CARGO=1 \
+    tools/bootstrap-host.sh target/ohm-seed
+```
+
+Once the seed and the extracted Ohm source are available, run
+
+```sh
+tools/test-ohm-seed.sh target/ohm-src target/ohm-seed target/ohm-clean
+```
+
+This starts with an empty Cargo home. It needs network access for pinned
+inputs. It guards against rustup fallback and inspects loaded libraries.
+The staged Cargo acceptance test exercises a build script, a procedural
+macro, a path dependency, the binary and both unit and integration tests.
+It runs with the plugin selected directly and through the installed
+`cargo rustle` subcommand in Cranelift-only mode.
+
+For a separate LLVM comparison use the original nightly installation
+as the third argument. The benchmark checks the names and outcomes of
+shlex library tests for cold builds, unchanged runs and timestamp-only
+rebuilds. It exercises the plugin directly. It does not measure Quick.
+
+```sh
+driver=target/ohm-clean/driver
+python3 tools/bench-ohm-host.py "$driver" \
+    "$driver/lib/rustle/librustc_codegen_rustle.so" \
+    "$(rustc +nightly-2026-11-13 --print sysroot)"
+```
+
+## Source inputs
+
 The source check uses Python 3.11+ and a local Git object database or
 an unpacked archive. It reads [Ohm 1.100.0-18](https://github.com/astral-experiments/ohm-rust/tree/0b38077174b1df40ae83c6f02897361f5af1d321)
 by commit, even when another branch is checked out. No development

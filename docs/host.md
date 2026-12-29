@@ -37,6 +37,20 @@ Portable activation, including the registered Rustle and Ohm routes, defaults
 settings and target-specific cc-rs overrides still apply. Build scripts that
 choose their own compilers can load LLVM independently of Rustle.
 
+For a single invocation with the default output directories, place this
+checkout's `bin` on PATH and use the matching host Cargo directly. The
+launcher checks the Cargo executable against this checkout's host. It
+activates the portable pair for that command only, without rustup or a
+registered toolchain.
+
+```bash
+PATH="$PWD/bin:$PATH" target/host/bin/cargo rustle test --manifest-path examples/features/Cargo.toml
+```
+
+If another `cargo-rustle` is installed, list `$CARGO_HOME/bin` (normally
+`$HOME/.cargo/bin`) later in PATH so Cargo respects the search order. For custom output
+directories use shell activation.
+
 The default output directories are `target/host` and `target/portable`.
 The builders require fresh destinations. For custom directories, pass the
 host directory to `bootstrap-host.sh` and both directories in the same order
@@ -434,6 +448,26 @@ The standard library was compiled with Cranelift under a rustup host
 that loads LLVM. The default portable build compiles it under the
 Cranelift-only host. The audit reports which route was used.
 
+## Offload host metadata
+
+The staged compiler can write rustc's kernel manifest for a single host
+crate. Use a matching compiler and run this from the checkout with a
+source file that declares kernels using `#![feature(gpu_offload)]`.
+
+```bash
+target/host/bin/rustc --edition=2024 --crate-type=lib --emit=metadata \
+    -Zunstable-options -Csymbol-mangling-version=v0 \
+    -Zoffload=HostMetadata=kernels.manifest kernels.rs
+```
+
+This pass collects kernel instances and skips machine code and linking.
+Use one nonempty manifest path and metadata output, optionally with
+`dep-info`. Cargo wrappers reject this setting because a shared output path
+would overwrite manifests across crates. Device compilation, host launch
+code and `-Zoffload=Test` remain unsupported. The separate
+`core::intrinsics::offload_get_num_devices` query calls
+`omp_get_num_devices` and needs a linked provider at runtime.
+
 ## Native interoperation checks
 
 These checks target ahead-of-time code generation for x86-64 GNU/Linux
@@ -526,6 +560,14 @@ link. Archive member selection remains a separate linker decision.
 Run
 `python3 tools/test-feature-crate.py --fetch` to check that an explicit
 `+avx2` reaches a locked `no_std` dependency on a compatible machine.
+
+On x86-64 with Cranelift 0.137, `-Ctarget-cpu=native` enables APX integer
+addition only when the standard detector sees both CPU and OS support.
+Explicit `-Ctarget-feature=-apxf` disables it. Forcing `+apxf` can produce
+instructions that older machines cannot execute. The
+[CPU checks](../tools/test-cpu-cfg.py) inspect the object bytes without
+executing forced-APX code. Ohm's Cranelift 0.135 keeps `apxf` available
+for Rust cfg and has no APX instruction selector.
 
 The baseline CPU build supports runtime dispatch to the unsafe stdarch
 `cmpxchg16b` operation. Callers must check CPU support and ensure the

@@ -33,7 +33,8 @@ fi
 export RUSTC
 host=$("$RUSTC" --print sysroot)
 src=$host/lib/rustlib/src/rust/library
-if [[ ! -f "$src/sysroot/Cargo.toml" || ! -d "$src/vendor" || ! -x "$host/bin/cargo" ]]; then
+cargo=("${RUSTLE_OHM_STD_SEED:-$host}/bin/cargo")
+if [[ ! -f "$src/sysroot/Cargo.toml" || ! -d "$src/vendor" || ! -x "${cargo[0]}" ]]; then
     echo 'Expected cargo and vendored rust-src in the selected compiler sysroot' >&2
     exit 1
 fi
@@ -64,7 +65,8 @@ else
     echo 'Missing matching .rustc-version stamp for external Cranelift' >&2
     exit 1
 fi
-"$RUSTC" -Zcodegen-backend="$backend" -vV | grep -q '^Cranelift version:' || {
+report=$("$RUSTC" -Zcodegen-backend="$backend" -vV)
+grep -q '^Cranelift version:' <<<"$report" || {
     echo 'The selected codegen backend does not report Cranelift' >&2
     exit 1
 }
@@ -130,7 +132,24 @@ STAGE
 cd "$tmp/library"
 # Optimizing the proc_macro bridge takes several minutes on debug Cranelift.
 # Keep runtime libraries optimized and lower the compiler-only bridge at O0.
-"$host/bin/cargo" build --locked --offline --quiet --release -j "${JOBS:-2}" \
+# The compiler wrapper selects BFD for Rust links. Give native build scripts
+# the same GNU tools as a portable rebuild, including standalone invocations.
+source "$repo/tools/host-seed.sh"
+if [[ -n ${RUSTLE_OHM_STD_SEED:-} ]]; then
+    # Limit the mixed-version bootstrap to Cargo. All validation and
+    # smoke tests below must run with the new compiler and new std.
+    cargo=(env RUSTC="${RUSTLE_OHM_STD_PROXY:?}" RUSTC_WRAPPER=
+           PATH="$(dirname "$RUSTLE_OHM_STD_PROXY"):$PATH"
+           LD_LIBRARY_PATH="${RUSTLE_OHM_SEED_LIBS:?}" "${cargo[0]}")
+    # stage-ohm-library.py already defines this directory as a source.
+    # Cargo rejects two names for one source. Only supply a replacement
+    # for a plain cargo vendor tree without its own configuration.
+    if [[ ! -f .cargo/config.toml && ! -f .cargo/config ]]; then
+        cargo+=(--config 'source.crates-io.replace-with="vendored-sources"'
+                --config 'source.vendored-sources.directory="vendor"')
+    fi
+fi
+rustle_with_gnu_tools "$target" "${cargo[@]}" build --locked --offline --quiet --release -j "${JOBS:-2}" \
     --config 'profile.release.package.proc_macro.opt-level=0' \
     --manifest-path sysroot/Cargo.toml --features backtrace,panic-unwind \
     --target "$target" -Zembed-metadata=no --message-format=json-render-diagnostics > "$tmp/artifacts"
@@ -155,7 +174,6 @@ if [[ $mode == host ]]; then
     export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     ldd ./dynamic >deps
     grep -Fq "=> $lib/libstd-" deps
-    source "$repo/tools/host-seed.sh"
     if rustle_unexpected_libraries deps; then
         echo "Unexpected dependency in the new host libraries" >&2
         exit 1
