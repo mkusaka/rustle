@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise native coverage and PGO through the installed Ohm cargo rustle run."""
+"""Exercise native coverage, PGO and XRay through the installed Ohm cargo rustle run."""
 import argparse
 import json
 from pathlib import Path
@@ -64,13 +64,13 @@ def check_use(stderr):
 
 def run(work, env, cargo, phase, options, args=()):
     logs = work / phase
-    logs.mkdir()
+    logs.mkdir(exist_ok=True)
     target = logs / "target"
     child = dict(env, LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(logs / "loader"),
                  CARGO_TARGET_DIR=str(target))
-    command = [sys.executable, *options, "--", cargo, "rustle", "run", "--offline",
-               "--message-format=json-render-diagnostics", "--target", HOST["TARGET"],
-               "--release", "--", *args]
+    wrapper = [sys.executable, *options, "--"] if options else []
+    command = [*wrapper, cargo, "rustle", "run", "--offline", "--message-format=json-render-diagnostics",
+               "--target", HOST["TARGET"], "--release", "--", *args]
     result, _ = invoke(work, command, child, f"Ohm {phase}")
     audit_loader(logs, strict=True)
     traces = [json.loads(line[8:]) for line in result.stderr.splitlines()
@@ -86,6 +86,31 @@ def run(work, env, cargo, phase, options, args=()):
     exe = Path(outputs[0]["executable"]).resolve(strict=True)
     require(exe.is_relative_to(target), "unexpected Ohm executable location")
     return exe, result.stderr
+
+
+def check_xray(work, env, cargo, installed):
+    logs = work / "xray"
+    logs.mkdir()
+    tools = dict(env, LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(logs / "loader.tools"))
+    runtime = logs / "runtime.o"
+    raw = logs / "events.bin"
+    report = logs / "events.json"
+    invoke(work, ["gcc", "-fPIE", "-O2", "-fcf-protection=branch", "-c", installed / "xray-entry.c",
+                  "-o", runtime], tools, "compile installed Ohm XRay runtime")
+    # Entry PCs must resolve back to choose even after ENDBR64 and odd pads.
+    flags = ["-Zinstrument-xray=always", "-Zpatchable-function-entry=8,3", "-Zcf-protection=branch",
+             f"-Clink-arg={runtime}", "-Clink-arg=-lc", "-Clink-arg=-Wl,-z,start-stop-gc,--build-id=sha1"]
+    child = dict(env, CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags), CARGO_PROFILE_RELEASE_STRIP="none",
+                 RUSTLE_XRAY_FILE=str(raw), RUSTLE_XRAY_BUILD_ID="1", RUSTLE_XRAY_TIMED="1")
+    exe, _ = run(work, child, cargo, "xray", [])
+    with raw.open("rb") as stream:
+        require(stream.read(8) == b"RXELF001", "missing Ohm XRay build ID")
+    invoke(work, [sys.executable, installed / "xray.py", "--elf", exe, "--entries", raw, "-o", report],
+           tools, "decode installed Ohm XRay trace")
+    audit_loader(logs, strict=True)
+    events = [event["cat"] for event in json.loads(report.read_text())["traceEvents"]
+              if event["name"] == "choose"]
+    require(events == ["entry", "return"] * 500, "wrong Ohm XRay function or event order")
 
 
 def verify(root, work):
@@ -120,6 +145,7 @@ def verify(root, work):
         disasm, _ = invoke(work, ["objdump", "--disassemble=choose", exe], env, "inspect Ohm layout")
         require(b"lock add" not in disasm.stdout and re.search(rb"\b" + jump + rb"\b", disasm.stdout),
                 f"unexpected {name} native profile layout")
+    check_xray(work, env, cargo, installed)
     require(not any((guard / flag).exists() for flag in ("called", "llvm-called")),
             "unexpected tool fallback during instrumentation")
 
@@ -130,7 +156,7 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         verify(args.driver.resolve(strict=True), Path(tmp).resolve())
-    print("Ohm native coverage and both PGO branch layouts passed with no observed LLVM loads")
+    print("Ohm native coverage, both PGO branch layouts and XRay passed with no observed LLVM loads")
 
 
 if __name__ == "__main__":

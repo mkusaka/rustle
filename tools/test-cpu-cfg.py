@@ -324,8 +324,8 @@ unsafe extern "C" { static mut FOREIGN: u64; }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn advance() -> u64 {
     unsafe {
-        let old = (&raw mut LOCAL).read_volatile();
-        (&raw mut LOCAL).write_volatile(old + 1);
+        let old = LOCAL;
+        LOCAL = old + 1;
         FOREIGN += old;
         FOREIGN
     }
@@ -339,6 +339,7 @@ int main(void) { return advance() != 42 || advance() != 84; }
 """)
         for model in ("pic", "pie", "static"):
             subprocess.run([*flags, "--emit=obj=far.o,asm=far.s", "-Ccode-model=medium",
+                            "-Coverflow-checks=no", "-Cdebug-assertions=no",
                             f"-Crelocation-model={model}", "-"],
                            cwd=folder, input=far, text=True, env=env, check=True, timeout=120)
             subprocess.run(["as", "--64", "--fatal-warnings", "far.s", "-o", "again.o"],
