@@ -12,9 +12,14 @@ fn rustle_direct_float<'tcx>(
         tcx.dcx().span_fatal(span, format!("invalid signature for {intrinsic}"))
     };
     let (opcode, suffix) = intrinsic.rsplit_once('.').unwrap();
-    let (first, second) = match (opcode, args) {
-        ("llvm.fabs", [a]) => (a, None),
-        (_, [a, b]) if opcode != "llvm.fabs" => (a, Some(b)),
+    let unary = matches!(
+        opcode,
+        "llvm.fabs" | "llvm.floor" | "llvm.ceil" | "llvm.trunc" | "llvm.round"
+            | "llvm.roundeven" | "llvm.nearbyint" | "llvm.rint"
+    );
+    let (first, second) = match (unary, args) {
+        (true, [a]) => (a, None),
+        (false, [a, b]) => (a, Some(b)),
         _ => invalid(),
     };
     let validate = |ty: Ty<'tcx>| {
@@ -92,7 +97,35 @@ fn rustle_float_lane(
         return codegen_bitcast(fx, ty, result);
     }
 
-    let y = y.unwrap();
+    let Some(y) = y else {
+        // Every finite half is exact in f32 and rounding to an integer
+        // introduces no second rounding when the result narrows to f16.
+        return codegen_f16_f128::maybe_with_f16_to_f32(fx, x, |fx, value| {
+            let ty = fx.bcx.func.dfg.value_type(value);
+            let name = match (opcode, ty) {
+                ("llvm.floor", types::F128) => "floorf128",
+                ("llvm.ceil", types::F128) => "ceilf128",
+                ("llvm.trunc", types::F128) => "truncf128",
+                ("llvm.roundeven", types::F128) => "roundevenf128",
+                ("llvm.floor", _) => return fx.bcx.ins().floor(value),
+                ("llvm.ceil", _) => return fx.bcx.ins().ceil(value),
+                ("llvm.trunc", _) => return fx.bcx.ins().trunc(value),
+                ("llvm.roundeven", _) => return fx.bcx.ins().nearest(value),
+                ("llvm.round", types::F32) => "roundf",
+                ("llvm.round", types::F64) => "round",
+                ("llvm.round", types::F128) => "roundf128",
+                ("llvm.rint", types::F32) => "rintf",
+                ("llvm.rint", types::F64) => "rint",
+                ("llvm.rint", types::F128) => "rintf128",
+                ("llvm.nearbyint", types::F32) => "nearbyintf",
+                ("llvm.nearbyint", types::F64) => "nearbyint",
+                ("llvm.nearbyint", types::F128) => "nearbyintf128",
+                _ => unreachable!(),
+            };
+            let param = AbiParam::new(ty);
+            fx.lib_call(name, vec![param], vec![param], &[value])[0]
+        });
+    };
     let minimum = opcode.starts_with("llvm.min");
     let extreme = if ty == types::F128 {
         if minimum {

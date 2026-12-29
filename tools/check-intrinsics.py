@@ -1338,14 +1338,24 @@ def patch(root):
     if (source.count(start) != 1 or source.count(end) != 1
             or source.count("llvm.ctpop.v") != 1 or any(f"llvm.{op}." in source for op in new_ops)):
         raise SystemExit("Unexpected integer dispatch, check compiler revision")
+    # The pinned roundeven vector arm calls CLIF nearest even for f16
+    # and f128, where the x86 selector has no native lowering.
+    rounding = '        _ if intrinsic.starts_with("llvm.roundeven.v") => {'
+    fallback = '        _ => {\n            fx.tcx'
+    if source.count(rounding) != 1 or source.count(fallback) != 1:
+        raise SystemExit("Unexpected roundeven dispatch, check compiler revision")
+    source = source[:source.index(rounding)] + source[source.index(fallback):]
     float_ops = ("fabs", "copysign", "minnum", "maxnum", "minimum", "maximum",
-                 "minimumnum", "maximumnum")
+                 "minimumnum", "maximumnum", "floor", "ceil", "trunc", "round", "roundeven",
+                 "rint", "nearbyint")
     if any(f"llvm.{op}." in source for op in float_ops):
         raise SystemExit("Unexpected floating point dispatch, check compiler revision")
     updates[path] = source[:source.index(start)] + r'''
         _ if matches!(intrinsic.rsplit_once('.'), Some((
             "llvm.fabs" | "llvm.copysign" | "llvm.minnum" | "llvm.maxnum"
-            | "llvm.minimum" | "llvm.maximum" | "llvm.minimumnum" | "llvm.maximumnum", _
+            | "llvm.minimum" | "llvm.maximum" | "llvm.minimumnum" | "llvm.maximumnum"
+            | "llvm.floor" | "llvm.ceil" | "llvm.trunc" | "llvm.round" | "llvm.roundeven"
+            | "llvm.rint" | "llvm.nearbyint", _
         ))) => {
             rustle_direct_float(fx, intrinsic, args, ret, span);
         }
@@ -1410,6 +1420,8 @@ fn main() {{ unsafe {{ std::hint::black_box(count({arguments})); }} }}
             reject(name, source, f"error: invalid signature for {name}")
 
         for name, signature, arguments in (
+            ("llvm.roundeven.v4f32", "(x: f32) -> f32", "1."),
+            ("llvm.floor.f64", "(x: f64, y: f64) -> f64", "1., 2."),
             ("llvm.fabs.f32", "(x: f32, y: f32) -> f32", "1., 2."),
             ("llvm.copysign.f32", "(x: f32, y: i32) -> f32", "1., 2"),
             ("llvm.minimum.v4f32", "(x: f32, y: f32) -> f32", "1., 2."),

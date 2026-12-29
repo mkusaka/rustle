@@ -86,6 +86,12 @@ Rustle chooses the numeric operand for `llvm.minnum`, `llvm.maxnum`,
 zero below positive zero. The [float regression](../tools/test-direct-floats.rs)
 checks both operand orders at 16, 32, 64 and 128 bits.
 
+The same widths support `llvm.floor`, `llvm.ceil`, `llvm.trunc`,
+`llvm.round` (ties away from zero), `llvm.roundeven`, `llvm.rint` and
+`llvm.nearbyint`. The last two use the system math library and follow
+the default rounding mode. Tests include positive and negative subnormals,
+halfway values, signed zeros, infinities and NaNs.
+
 Successful assembly of a hardware instruction does not enable that CPU
 feature. Use the same feature checks and safety preconditions as with
 stdarch. In particular, compile-only coverage of AMX, MOVRS and supervisor

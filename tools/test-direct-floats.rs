@@ -28,6 +28,39 @@ macro_rules! declarations {
     };
 }
 
+macro_rules! rounding {
+    ($ty:ty, $suffix:literal, $x:expr) => {{
+        unsafe extern "llvm-intrinsic" {
+            #[link_name = concat!("llvm.floor.", $suffix)]
+            fn floor(x: $ty) -> $ty;
+            #[link_name = concat!("llvm.ceil.", $suffix)]
+            fn ceil(x: $ty) -> $ty;
+            #[link_name = concat!("llvm.trunc.", $suffix)]
+            fn trunc(x: $ty) -> $ty;
+            #[link_name = concat!("llvm.round.", $suffix)]
+            fn round(x: $ty) -> $ty;
+            #[link_name = concat!("llvm.roundeven.", $suffix)]
+            fn even(x: $ty) -> $ty;
+            #[link_name = concat!("llvm.rint.", $suffix)]
+            fn rint(x: $ty) -> $ty;
+            #[link_name = concat!("llvm.nearbyint.", $suffix)]
+            fn nearby(x: $ty) -> $ty;
+        }
+        let x = $x;
+        unsafe {
+            [
+                floor(x),
+                ceil(x),
+                trunc(x),
+                round(x),
+                even(x),
+                rint(x),
+                nearby(x),
+            ]
+        }
+    }};
+}
+
 macro_rules! check_width {
     ($ty:ty, $scalar:literal, $n:literal, $vector:literal) => {{
         type F = $ty;
@@ -106,6 +139,51 @@ macro_rules! check_width {
                 for i in 0..$n {
                     verify(x[i], y[i], out.map(|lanes| lanes[i]));
                 }
+            }
+        }
+
+        fn check_rounding(row: [F; 6], results: [F; 7]) {
+            let [x, floor, ceil, trunc, away, even] = row;
+            // The process uses the default nearest-even rounding mode.
+            let expected = [floor, ceil, trunc, away, even, even, even];
+            for (got, want) in results.into_iter().zip(expected) {
+                if x.is_nan() {
+                    assert!(got.is_nan());
+                } else {
+                    assert_eq!(got.to_bits(), want.to_bits());
+                }
+            }
+        }
+
+        let tiny = F::from_bits(1);
+        let rows: [[F; 6]; 18] = black_box([
+            // Input, floor, ceil, trunc, halfway away, halfway even.
+            [0.0; 6],
+            [-0.0; 6],
+            [tiny, 0.0, 1.0, 0.0, 0.0, 0.0],
+            [-tiny, -1.0, -0.0, -0.0, -0.0, -0.0],
+            [0.5, 0.0, 1.0, 0.0, 1.0, 0.0],
+            [-0.5, -1.0, -0.0, -0.0, -1.0, -0.0],
+            [1.5, 1.0, 2.0, 1.0, 2.0, 2.0],
+            [-1.5, -2.0, -1.0, -1.0, -2.0, -2.0],
+            [2.5, 2.0, 3.0, 2.0, 3.0, 2.0],
+            [-2.5, -3.0, -2.0, -2.0, -3.0, -2.0],
+            [2.75, 2.0, 3.0, 2.0, 3.0, 3.0],
+            [-2.25, -3.0, -2.0, -2.0, -2.0, -2.0],
+            [F::MAX; 6],
+            [F::MIN; 6],
+            [F::INFINITY; 6],
+            [F::NEG_INFINITY; 6],
+            [F::NAN; 6],
+            [F::from_bits(F::NEG_INFINITY.to_bits() | 3); 6],
+        ]);
+        for (i, &row) in rows.iter().enumerate() {
+            check_rounding(row, rounding!(F, $scalar, row[0]));
+            let batch = std::array::from_fn::<_, $n, _>(|k| rows[(i + k) % rows.len()]);
+            let x = V(batch.map(|lane| lane[0]));
+            let results = rounding!(V, $vector, x).map(|v| unsafe { transmute::<V, [F; $n]>(v) });
+            for k in 0..$n {
+                check_rounding(batch[k], results.map(|v| v[k]));
             }
         }
 
