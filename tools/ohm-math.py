@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Backport generic float intrinsics and the stable optimize attribute to staged Ohm."""
+"""Backport generic float intrinsics, stable funnel shifts and optimize to staged Ohm."""
 
 import argparse
 from pathlib import Path
@@ -76,6 +76,38 @@ intrinsic_dispatch_on_type! {{
     return traits, source
 
 
+def stabilize_funnel_shifts(library, updates, module):
+    # 1.101 stabilized the four unsigned methods, not the underlying
+    # intrinsics. Ohm's CTFE still evaluates their const trait fallback.
+    # Keep it, including the track_caller and precondition checks.
+    macro = library / "core/src/num/uint_macros.rs"
+    methods = macro.read_text()
+    old = 'feature = "funnel_shifts", issue = "145686"'
+    new = 'feature = "funnel_shifts", since = "1.101.0"'
+    for prefix in ("rustc_const_", ""):
+        before = f'#[{prefix}unstable({old})]'
+        if methods.count(before) != 4:
+            raise SystemExit("Unexpected Ohm funnel shift gates")
+        methods = methods.replace(before, f'#[{prefix}stable({new})]')
+    for direction in ("shl", "shr"):
+        signature = f"        pub const unsafe fn unchecked_funnel_{direction}("
+        methods = once(macro, methods, signature,
+                       "        #[rustc_allow_const_fn_unstable(const_trait_impl, core_intrinsics)]\n"
+                       + signature)
+    updates[macro] = methods.replace("        /// #![feature(funnel_shifts)]\n", "")
+
+    intrinsics = updates[module]
+    rotate = "rustc_allow_const_fn_unstable(const_trait_impl, funnel_shifts)"
+    if intrinsics.count(old) != 4 or intrinsics.count(rotate) != 2:
+        raise SystemExit("Unexpected Ohm funnel shift fallback")
+    updates[module] = intrinsics.replace(old, 'feature = "core_intrinsics", issue = "none"').replace(
+        rotate, "rustc_allow_const_fn_unstable(const_trait_impl, core_intrinsics)")
+    for crate in ("core", "std", "stdarch/crates/core_arch"):
+        path = library / crate / "src/lib.rs"
+        gate = "    funnel_shifts,\n" if crate.startswith("stdarch/") else "#![feature(funnel_shifts)]\n"
+        updates[path] = once(path, path.read_text(), gate, "")
+
+
 def stage(compiler, library):
     attrs = compiler / "rustc_attr_parsing/src/attributes/codegen_attrs.rs"
     features = compiler / "rustc_feature/src"
@@ -103,6 +135,7 @@ def stage(compiler, library):
 
     # Preserve Ohm's existing width-specific ABI and CTFE implementations.
     updates[bounds], updates[module] = dispatch(bounds.read_text(), module.read_text())
+    stabilize_funnel_shifts(library, updates, module)
     for path, text in updates.items():
         path.write_text(text)
 

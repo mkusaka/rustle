@@ -1844,7 +1844,7 @@ pub fn nearest(x: [{lane}; 4]) -> [{lane}; 4] {{
 """)
 
         direct = ("direct-reductions", "x86-direct", "direct-floats", "direct-casts", "direct-overflow", "direct-shifts", "direct-cmp", "direct-fixed",
-                  "generic-floats")
+                  "generic-floats", "funnel-shifts")
         for test in (*direct, "simd", "vnni", "x86-bits", "neconvert",
                      "x86-hardware", "simd-generic", "simd-extended"):
             binary = Path(folder) / test

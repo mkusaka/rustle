@@ -268,3 +268,22 @@ required fat LTO and was [fixed and rerun](https://github.com/mkusaka/rustle/act
 | clru 0.6.3 | 51 |
 | aho-corasick 1.1.4 | 163 |
 | memchr 2.8.4 | 142 |
+
+### Serde derive and build scripts
+
+Run this separate suite on an installed Ohm driver with a stock nightly control.
+
+```sh
+python3 tools/verify-cranelift.py --ohm "$OHM_DRIVER" --fetch --compare \
+  --control-host "$(rustc +nightly-2026-11-13 --print sysroot)" \
+  --package serde_json
+```
+
+The suite selects 94 tests from the `test` and `stream` integration targets
+in serde_json 1.0.145. It retains default std support and enables `raw_value`
+and `float_roundtrip`. Both builds use the published package and its lockfile.
+The Ohm loader audit checks that the package build script ran and that
+rustc loaded the serde_derive macro. The LLVM build runs in a separate
+target directory and must match the test names and outcomes.
+Branches starting with `ci/ohm-host-full-serde-` or a full driver build
+with `RUSTLE_OHM_SERDE=1` select this suite outside the isolated seed build.

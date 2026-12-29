@@ -24,6 +24,9 @@ EXPECTED = {"hosted": 4, "features": 8, "shlex": 8, "cfg-if": 4, "autocfg": 21, 
 DEFAULT_PACKAGES = tuple(EXPECTED)
 # More expensive or hardware-specific suites require an explicit selection.
 OPTIONAL = {
+    "serde_json": ("1.0.145", "402a6f66d8c709116cf22f558eab210f5a50187f702eb4d7e5ef38d9a7f1c79c",
+                   94, ["test", "--test", "test", "--test", "stream",
+                        "--features", "raw_value,float_roundtrip"]),
     "thiserror": ("2.0.17", "f63587ca0f12b72a0600bcba1d40081f830876000bb46dd2337a3051618f4fc8",
                   39, ["test", "--test", "test_display", "--test", "test_from",
                        "--test", "test_source", "--test", "test_transparent"]),
@@ -36,6 +39,7 @@ OPTIONAL = {
     "clru": ("0.6.3", "197fd99cb113a8d5d9b6376f3aa817f32c1078f2343b714fff7d2ca44fdf67d5",
              51, ["test"]),
 }
+DERIVES = {"thiserror": "thiserror-impl", "serde_json": "serde_derive"}
 for name, (version, checksum, count, command) in OPTIONAL.items():
     BENCH["PACKAGES"][name] = (version, checksum, [command])
     EXPECTED[name] = count
@@ -68,11 +72,12 @@ def failure_summary(result, reference=()):
 
 
 def audit_loader(logs, strict, *, rebuilding=False, doctest_pid=None, doctest_tools=None, stages=None,
-                 runtime_program=None):
+                 runtime_program=None, build_script=None):
     # Read actual loads and process starts. Search paths may contain an
     # LLVM installation even if none of its artifacts were used.
     objects = set()
     programs = set()
+    ran_build_script = False
     ran_doctest = False
     observed = set()
     if doctest_pid is not None:
@@ -96,6 +101,10 @@ def audit_loader(logs, strict, *, rebuilding=False, doctest_pid=None, doctest_to
                         raw = line.split(marker, 1)[1].strip()
                         name = raw.rsplit("/", 1)[-1]
                         names.add(name)
+                        if build_script and names is programs and name == "build-script-build":
+                            directory = Path(raw).parent.name
+                            if re.fullmatch(re.escape(build_script) + r"-[0-9a-f]+", directory):
+                                ran_build_script = True
                         if stages is not None or doctest_pid is not None:
                             pid = line.partition(":")[0].strip()
                             require(pid.isdecimal(), "invalid loader process ID")
@@ -129,6 +138,8 @@ def audit_loader(logs, strict, *, rebuilding=False, doctest_pid=None, doctest_to
         # mask a different compiler or incomplete tracing in the child.
         if compiler:
             require(libraries == {driver, backend}, "unexpected doctest compiler libraries")
+    if build_script:
+        require(ran_build_script, "missing package build script execution")
     for phase, requirements in (stages or {}).items():
         for program in requirements:
             require((phase, program) in observed, f"missing {phase} loader observation for {program}")
@@ -160,7 +171,7 @@ def audit_loader(logs, strict, *, rebuilding=False, doctest_pid=None, doctest_to
     return bool(found)
 
 
-def run(root, env, args, data="", *, strict=False, timeout=900, reference=(), proc_macro=False):
+def run(root, env, args, data="", *, strict=False, timeout=900, reference=(), proc_macro=None, build_script=None):
     with tempfile.TemporaryDirectory() as tmp:
         logs = Path(tmp)
         child = dict(env, LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(logs / "loader"))
@@ -176,8 +187,11 @@ def run(root, env, args, data="", *, strict=False, timeout=900, reference=(), pr
             raise RuntimeError("Rustle build or execution failed " + failure_summary(result, reference))
         # Unprefixed LD_DEBUG_OUTPUT creates loader.PID traces. A dependency
         # in the lockfile alone does not prove the driver ran its derive macro.
-        stages = {"loader": {"rustc": ("librustc_driver", "libthiserror_impl-")}} if proc_macro else None
-        llvm = audit_loader(logs, strict, stages=stages)
+        stages = None
+        if proc_macro:
+            prefix = "lib" + proc_macro.replace("-", "_") + "-"
+            stages = {"loader": {"rustc": ("librustc_driver", prefix)}}
+        llvm = audit_loader(logs, strict, stages=stages, build_script=build_script)
     traces = [json.loads(line[8:]) for line in result.stderr.splitlines() if line.startswith("rustle: {")]
     require(traces and all(t["backend"] == "cranelift" and t["llvm"] is False and t["llvm_items"] == 0
                            for t in traces), "wrong codegen backend")
@@ -328,13 +342,20 @@ def validate(opts):
             # memchr runs generated packed-pair tests after an optimized build.
             stdout, row = run(src, package_env, args, strict=opts.strict_host,
                               timeout=1800 if name == "memchr" else 900,
-                              proc_macro=bool(ohm and name == "thiserror"))
+                              proc_macro=DERIVES.get(name) if ohm else None,
+                              build_script=name if ohm and name == "serde_json" else None)
             if name == "autocfg":
                 row["targets"] = ["lib", "no_std", "tests"]
-            elif name == "thiserror":
-                row["targets"] = args[2::2]
+            elif name in DERIVES:
+                row["targets"] = [args[i + 1] for i, arg in enumerate(args) if arg == "--test"]
                 if ohm:
-                    row["proc_macro_loaded"] = "thiserror-impl"
+                    row["proc_macro_loaded"] = DERIVES[name]
+                if name == "serde_json":
+                    row["features"] = ["raw_value", "float_roundtrip"]
+                    if ohm:
+                        row["build_script"] = name
+                    for test in ("test_roundtrip_f64", "test_borrowed_raw_value", "test_json_stream_newlines"):
+                        require(f"test {test} ... ok" in stdout, "missing serde_json feature or stream test")
             elif "--lib" in args:
                 row["targets"] = ["lib"]
             if opts.portable:

@@ -270,6 +270,7 @@ ohm_direct() {
 for level in 0 3; do
     ohm_probe "direct-fixed-$level" ohm_direct direct-fixed "$level" --cfg rustle_wide
     ohm_probe "generic-floats-$level" ohm_direct generic-floats "$level"
+    ohm_probe "funnel-shifts-$level" ohm_direct funnel-shifts "$level"
     ohm_probe "direct-cmp-$level" ohm_direct direct-cmp "$level"
 done
 ohm_probe autodiff python3 "$tools/test-autodiff.py" "$root/bin/rustc" "$plugin"
@@ -284,7 +285,8 @@ runpy.run_path(script)["check_models"]([rustc, f"-Zcodegen-backend={backend}"], 
 PY
 python3 "$tools/test-ohm-build-std.py" "$root" "${edits[@]}" || probe_failure build-std
 python3 "$tools/test-ohm-cargo-edits.py" "$root" "$sysroot/bin/cargo" "${edits[@]}" || probe_failure edits
-if [[ -n ${RUSTLE_STAGE0_CLIF:-} && ( ${GITHUB_ACTIONS:-} == true || $paired == 1 ) ]]; then
+if [[ -n ${RUSTLE_STAGE0_CLIF:-} &&
+      ( ${GITHUB_ACTIONS:-} == true || $paired == 1 || ${RUSTLE_OHM_SERDE:-} == 1 ) ]]; then
     perf_args=()
     if (( paired )); then
         python3 "$tools/../tests/test_bench_ohm.py"
@@ -354,6 +356,11 @@ PY
             https://static.rust-lang.org/dist/2026-11-13/rustc-nightly-src.tar.xz -o "$archive"
         python3 "$tools/test-rust-run-pass.py" "$archive" --auxiliary \
             --ohm "$root" --control-host "$sysroot" || probe_failure language
+    fi
+    if [[ ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-serde-* || ${RUSTLE_OHM_SERDE:-} == 1 ]]; then
+        python3 "$tools/../tests/test_ohm_derives.py"
+        python3 "$tools/verify-cranelift.py" --ohm "$root" --control-host "$sysroot" \
+            --compare --fetch --package serde_json || probe_failure serde_json
     fi
     if [[ ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-crates-* ]]; then
         # The comparison compiler must stay outside isolated seed builds.
