@@ -785,7 +785,8 @@ fn unwind() { panic!("expected"); }
                            '[profile.release]\ncodegen-units=4\n')
         for mode, python in (("thin", "0"), ("true", "1")):
             with self.subTest(mode=mode, python=python):
-                env = dict(CARGO_PROFILE_RELEASE_LTO=mode, RUSTLE_PYTHON=python)
+                env = dict(CARGO_PROFILE_RELEASE_LTO=mode, RUSTLE_PYTHON=python,
+                           RUSTFLAGS="-Cembed-bitcode=no", RUSTDOCFLAGS="-C embed_bitcode=off")
                 run = self.invoke("run", "--release", **env)
                 self.assertEqual(run.stdout.strip(), "38")
                 self.assertTrue("inlined a CLIF LTO leaf" in run.stderr)
@@ -849,6 +850,26 @@ fn unwind() { panic!("expected"); }
                 san = self.invoke("build", "--profile=quick-check", "--all-targets", ok=False,
                                   RUSTFLAGS="-Zsanitizer=address", **env)
                 self.assertTrue("Cranelift does not support" in san.stderr)
+
+    def test_native_lto_negative_bitcode_option(self):
+        env = dict(self.env, RUSTLE_WRAPPING="1", RUSTLE_CLIF_BACKEND="clif",
+                   RUSTLE_CLIF_VERSION="Cranelift version: X (rustle-lto-v1)")
+        for wrapper in (CLI, ROOT / "bin/rustle-cli.py"):
+            command = [wrapper, "echo", "--crate-type=bin", "--emit=link"]
+            with self.subTest(wrapper=wrapper.name):
+                args = ["-Cembed-bitcode=no", "-C", "embed_bitcode=off", "-OgCembed-bitcode=n",
+                        "--codegen=embed-bitcode=false", "-C", "lto=thin", "--cfg", "embed_bitcode"]
+                out = subprocess.check_output([*command, *args], env=env, text=True, timeout=15)
+                self.assertIn("-Og -C lto=thin --cfg embed_bitcode", out)
+                self.assertNotIn("embed-bitcode=", out)
+                self.assertNotIn("embed_bitcode=", out)
+                plain = subprocess.check_output([*command, "-Cembed-bitcode=no"],
+                                                env=env, text=True, timeout=15)
+                self.assertIn("-Cembed-bitcode=no", plain)
+                for flag in ("-Cembed-bitcode=yes", "--emit=llvm-bc"):
+                    failed = subprocess.run([*command, "-Clto=fat", flag], env=env,
+                                            capture_output=True, timeout=15)
+                    self.assertNotEqual(failed.returncode, 0)
 
     def test_instrumentation_aliases(self):
         # Exercise both rustc wrappers before compiler validation. Cargo and

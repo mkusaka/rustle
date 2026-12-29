@@ -153,6 +153,7 @@ def check_clif_flags(flags, env, *, rustdoc=False):
         or (rustdoc and "--test" in flags and option(flags, "--emit") is None))
     debug = split = False
     emits_code = None
+    native_lto = False
     for i, flag in enumerate(flags):
         if flag == "--g" or re.match(r"^-[hgOVv]*g", flag):
             debug = True
@@ -188,6 +189,8 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                 continue
             raise Error("Cranelift does not support this fentry mode. Use -Zinstrument-mcount=yes for ordinary mcount.")
         disabled = setting in ("n", "no", "off", "false")
+        if key == "lto":
+            native_lto = not disabled
         if ((key == "lto" and not disabled and not (
                     lto_link and (option(flags, "--crate-type") == "bin" or "--test" in flags
                                   or ("(rustle-lto-ffi-v1)" in markers
@@ -234,7 +237,35 @@ def check_clif_flags(flags, env, *, rustdoc=False):
     target = option(flags, "--target")
     if target and target != TARGET:
         raise Error("unsupported target")
-    return target
+    return target, native_lto
+
+
+def native_lto_args(flags):
+    # rustc rejects a redundant embed-bitcode=no before loading CLIF.
+    # Leave LLVM output requests and unrelated option values untouched.
+    i = 0
+    while i < len(flags):
+        flag = flags[i]
+        i += 1
+        if flag == "--doctest-build-arg":
+            yield flag
+            yield flags[i]
+            i += 1
+            continue
+        value = codegen_arg(flag)
+        if value is not None:
+            prefix = flag[:len(flag) - len(value)]
+            split = not value
+            if split and i < len(flags):
+                value = flags[i]
+            if ((prefix.endswith("C") or prefix == "--codegen"
+                 or (not split and prefix in ("--codegen=", "--C=")))
+                    and re.fullmatch(r"embed[-_]bitcode=(?:n|no|off|false)", value)):
+                i += int(split)
+                if not prefix.startswith("--") and len(prefix) > 2:
+                    yield prefix[:-1]
+                continue
+        yield flag
 
 
 def clif_flags(flags, env, *, rustdoc=False):
@@ -252,7 +283,7 @@ def clif_flags(flags, env, *, rustdoc=False):
             and flags[2:4] == ["--crate-type=lib", "--out-dir"]
             and flags[5] == "--emit=llvm-ir" and flags[-1] == "-"):
         flags[5] = "--emit=obj=/dev/null"
-    target = check_clif_flags(flags, env, rustdoc=rustdoc)
+    target, native_lto = check_clif_flags(flags, env, rustdoc=rustdoc)
     if rustdoc:
         # rustdoc appends these options to the child compiler's command
         # line. Check them as one argv to catch split -C and -Z values.
@@ -267,6 +298,8 @@ def clif_flags(flags, env, *, rustdoc=False):
             elif arg.startswith("--doctest-build-arg="):
                 nested.append(arg.partition("=")[2])
         check_clif_flags(nested, env)
+    if native_lto:
+        flags[:] = native_lto_args(flags)
     probe = any(f in ("-vV", "-V", "--version", "--print") or f.startswith("--print=")
                 for f in flags)
     backend = env["RUSTLE_CLIF_BACKEND"]

@@ -196,6 +196,35 @@ fi
 grep -Fq 'error[E0080]' bad.log
 grep -Fq 'invalid generic instance' bad.log
 
+# Each root pair reaches the same recursive inline graph. Keep one copy
+# per destination CGU, including when two modules require the whole graph.
+cat >graph.rs <<'RS'
+mod shared {
+    #[inline] pub fn even(n: u32) -> bool { n == 0 || odd(n - 1) }
+    #[inline] pub fn odd(n: u32) -> bool { n != 0 && even(n - 1) }
+}
+macro_rules! roots {
+    ($module:ident) => {
+        mod $module {
+            #[inline(never)] pub fn left(n: u32) -> bool { super::shared::even(n) }
+            #[inline(never)] pub fn right(n: u32) -> bool { super::shared::odd(n) }
+        }
+    };
+}
+roots!(a);
+roots!(b);
+fn main() {
+    let n = std::hint::black_box(42);
+    assert!(a::left(n) && !a::right(n) && b::left(n) && !b::right(n));
+}
+RS
+"$RUSTC_WRAPPER" "$RUSTC" --edition=2024 -Copt-level=2 -Zinline-mir=no \
+    -Ccodegen-units=8 -Cincremental=graph-cache -Zprint-mono-items=yes graph.rs -o graph >items
+./graph
+for name in even odd; do
+    test "$(grep "^MONO_ITEM fn shared::$name " items | grep -oF '[Internal]' | wc -l)" = 2
+done
+
 # Check the private driver ABI and Cargo's host proc-macro path together.
 mkdir -p src macros/src
 cat >Cargo.toml <<'TOML'

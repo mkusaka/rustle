@@ -1,6 +1,15 @@
 --- a/rustc_monomorphize/src/collector.rs
 +++ b/rustc_monomorphize/src/collector.rs
-@@ -270,15 +270,12 @@
+@@ -220,7 +220,7 @@
+ use rustc_middle::mir::interpret::{AllocId, ErrorHandled, GlobalAlloc, Scalar};
+ use rustc_middle::mir::visit::Visitor as MirVisitor;
+ use rustc_middle::mir::{self, Body, Location, MentionedItem, traversal};
+-use rustc_middle::mono::{CollectionMode, InstantiationMode, MonoItem, NormalizationErrorInMono};
++use rustc_middle::mono::{CollectionMode, MonoItem, NormalizationErrorInMono};
+ use rustc_middle::query::TyCtxtAt;
+ use rustc_middle::ty::adjustment::{CustomCoerceUnsized, PointerCoercion};
+ use rustc_middle::ty::layout::ValidityRequirement;
+@@ -270,38 +270,17 @@
          UsageMap { used_map: Default::default(), user_map: Default::default() }
      }
 
@@ -20,7 +29,30 @@
      }
 
      pub(crate) fn get_user_items(&self, item: MonoItem<'tcx>) -> &[MonoItem<'tcx>] {
-@@ -315,19 +312,11 @@
+         self.user_map.get(&item).map(|items| items.as_slice()).unwrap_or(&[])
+     }
+-
+-    /// Internally iterate over all inlined items used by `item`.
+-    pub(crate) fn for_each_inlined_used_item<F>(
+-        &self,
+-        tcx: TyCtxt<'tcx>,
+-        item: MonoItem<'tcx>,
+-        mut f: F,
+-    ) where
+-        F: FnMut(MonoItem<'tcx>),
+-    {
+-        let used_items = self.used_map.get(&item).unwrap();
+-        for used_item in used_items.iter() {
+-            let is_inlined = used_item.instantiation_mode(tcx) == InstantiationMode::LocalCopy;
+-            if is_inlined {
+-                f(*used_item);
+-            }
+-        }
+-    }
+ }
+
+ struct MonoItems<'tcx> {
+@@ -315,19 +294,11 @@
          Self { items: FxIndexMap::default() }
      }
 
@@ -40,7 +72,7 @@
  }
 
  impl<'tcx> IntoIterator for MonoItems<'tcx> {
-@@ -387,8 +376,6 @@
+@@ -387,8 +358,6 @@
      recursion_limit: Limit,
      mode: CollectionMode,
  ) {
@@ -49,7 +81,7 @@
      let recursion_depth_reset;
 
      // Post-monomorphization errors MVP
-@@ -419,8 +406,9 @@
+@@ -419,8 +388,9 @@
      // In `mentioned_items` we collect items that were mentioned in this MIR but possibly do not
      // need to be monomorphized. This is done to ensure that optimizing away function calls does not
      // hide const-eval errors that those calls would otherwise have triggered.
@@ -60,7 +92,7 @@
              recursion_depth_reset = None;
 
              // Statics always get evaluated (which is possible because they can't be generic), so for
-@@ -458,6 +446,7 @@
+@@ -458,6 +428,7 @@
              // mentioned_items stays empty since there's no codegen for statics. statics don't get
              // optimized, and if they did then the const-eval interpreter would have to worry about
              // mentioned_items.
@@ -68,7 +100,7 @@
          }
          MonoItem::Fn(instance) => {
              // Sanity check whether this ended up being collected accidentally
-@@ -488,10 +477,11 @@
+@@ -488,10 +459,11 @@
                      def_path_str,
                  });
              };
@@ -82,7 +114,7 @@
              assert!(
                  mode == CollectionMode::UsedItems,
                  "should never encounter global_asm when collecting mentioned items"
-@@ -540,6 +530,7 @@
+@@ -540,6 +512,7 @@
              }
 
              // mention_items stays empty as nothing gets optimized here.
@@ -90,7 +122,7 @@
          }
      };
 
-@@ -579,13 +570,12 @@
+@@ -579,13 +552,12 @@
      {
          let mut visited = OnceCell::default();
          if mode == CollectionMode::UsedItems {
@@ -107,3 +139,108 @@
              !visited.get_or_init(|| state.visited.lock()).contains(k)
                  && mentioned.get_mut_or_init(|| state.mentioned.lock()).insert(*k)
          });
+--- a/rustc_monomorphize/src/partitioning.rs
++++ b/rustc_monomorphize/src/partitioning.rs
+@@ -101,7 +101,7 @@
+ use rustc_attr_ir::lang_items::LangItem;
+ use rustc_attr_ir::{InlineAttr, Linkage};
+ use rustc_data_structures::either::Either;
+-use rustc_data_structures::fx::{FxIndexMap, FxIndexSet};
++use rustc_data_structures::fx::{FxIndexMap, IndexEntry};
+ use rustc_data_structures::sync::par_join;
+ use rustc_data_structures::unord::{UnordMap, UnordSet};
+ use rustc_hir::def::DefKind;
+@@ -216,16 +216,20 @@
+     let cgu_name_builder = &mut CodegenUnitNameBuilder::new(cx.tcx);
+     let cgu_name_cache = &mut UnordMap::default();
+
+-    for mono_item in mono_items {
+-        // Handle only root (GloballyShared) items directly here. Inlined (LocalCopy) items
+-        // are handled at the bottom of the loop based on reachability, with one exception.
+-        // The #[lang = "start"] item is the program entrypoint, so there are no calls to it in MIR.
+-        // So even if its mode is LocalCopy, we need to treat it like a root.
+-        match mono_item.instantiation_mode(cx.tcx) {
+-            InstantiationMode::GloballyShared { .. } => {}
+-            InstantiationMode::LocalCopy => continue,
++    // The instantiation mode depends on the item, not the incoming edge.
++    // Classify each item once and keep the collector's stable root order.
++    let mut local_copies = UnordSet::default();
++    let mut roots = Vec::with_capacity(mono_items.size_hint().0);
++    for item in mono_items {
++        match item.instantiation_mode(cx.tcx) {
++            InstantiationMode::GloballyShared { .. } => roots.push(item),
++            InstantiationMode::LocalCopy => {
++                local_copies.insert(item);
++            }
+         }
++    }
+
++    for mono_item in roots {
+         let characteristic_def_id = characteristic_def_id_of_mono_item(cx.tcx, mono_item);
+         let is_volatile = is_incremental_build && mono_item.is_generic_fn();
+
+@@ -259,24 +263,8 @@
+         cgu.items_mut()
+             .insert(mono_item, MonoItemData { inlined: false, linkage, visibility, size_estimate });
+
+-        // Get all inlined items that are reachable from `mono_item` without
+-        // going via another root item. This includes drop-glue, functions from
+-        // external crates, and local functions the definition of which is
+-        // marked with `#[inline]`.
+-        let mut reachable_inlined_items = FxIndexSet::default();
+-        get_reachable_inlined_items(cx.tcx, mono_item, cx.usage_map, &mut reachable_inlined_items);
+-
+-        // Add those inlined items. It's possible an inlined item is reachable
+-        // from multiple root items within a CGU, which is fine, it just means
+-        // the `insert` will be a no-op.
+-        for inlined_item in reachable_inlined_items {
+-            // This is a CGU-private copy.
+-            cgu.items_mut().entry(inlined_item).or_insert_with(|| MonoItemData {
+-                inlined: true,
+-                linkage: Linkage::Internal,
+-                visibility: Visibility::Default,
+-                size_estimate: inlined_item.size_estimate(cx.tcx),
+-            });
++        if !local_copies.is_empty() {
++            place_inlined_items(cx, mono_item, &local_copies, cgu);
+         }
+     }
+
+@@ -297,19 +285,28 @@
+
+     return PlacedMonoItems { codegen_units, internalization_candidates };
+
+-    fn get_reachable_inlined_items<'tcx>(
+-        tcx: TyCtxt<'tcx>,
++    fn place_inlined_items<'tcx>(
++        cx: &PartitioningCx<'_, 'tcx>,
+         item: MonoItem<'tcx>,
+-        usage_map: &UsageMap<'tcx>,
+-        visited: &mut FxIndexSet<MonoItem<'tcx>>,
++        local_copies: &UnordSet<MonoItem<'tcx>>,
++        cgu: &mut CodegenUnit<'tcx>,
+     ) {
+-        usage_map.for_each_inlined_used_item(tcx, item, |inlined_item| {
+-            let is_new = visited.insert(inlined_item);
+-            if is_new {
+-                get_reachable_inlined_items(tcx, inlined_item, usage_map, visited);
++        // A local copy is never a root. A prior insertion in this CGU
++        // means this subtree has already been visited or is on our stack.
++        for &callee in cx.usage_map.used_map.get(&item).unwrap() {
++            if local_copies.contains(&callee)
++                && let IndexEntry::Vacant(entry) = cgu.items_mut().entry(callee)
++            {
++                entry.insert(MonoItemData {
++                    inlined: true,
++                    linkage: Linkage::Internal,
++                    visibility: Visibility::Default,
++                    size_estimate: callee.size_estimate(cx.tcx),
++                });
++                place_inlined_items(cx, callee, local_copies, cgu);
+             }
+-        });
++        }
+     }
+ }
+
+ // This function requires the CGUs to be sorted by name on input, and ensures

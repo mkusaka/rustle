@@ -351,6 +351,12 @@ Final links support executables and, with `(rustle-lto-ffi-v1)`, C-facing
 `staticlib` and `cdylib` outputs. Rust `dylib` LTO, explicit plugin paths
 and LLVM bitcode inputs are unsupported.
 
+Cargo projects can keep `-Cembed-bitcode=no` in their rustflags.
+On a validated native LTO link, the wrappers omit this redundant option
+because rustc checks it against `-Clto` before loading the backend.
+Rustle continues to use native ELF objects. Explicit bitcode generation
+and `-Cembed-bitcode=yes` remain unsupported.
+
 With `(rustle-lto-inc-v1)`, both modes retain rustc query caching for incremental builds.
 The final crate regenerates every codegen unit on recompilation. CLIF
 summaries do not contain enough information to rebuild an arbitrary

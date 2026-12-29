@@ -235,7 +235,11 @@ fn codegen_arg(arg: &str) -> Option<&str> {
         .strip_prefix(['C', 'Z'])
 }
 
-pub fn check_flags<'a>(flags: &'a [String], abort: bool, version: &str) -> Result<Option<&'a str>> {
+pub fn check_flags<'a>(
+    flags: &'a [String],
+    abort: bool,
+    version: &str,
+) -> Result<(Option<&'a str>, bool)> {
     let line = version_line(version);
     let has = |marker| line.split_ascii_whitespace().any(|token| token == marker);
     let lto_link =
@@ -250,6 +254,7 @@ pub fn check_flags<'a>(flags: &'a [String], abort: bool, version: &str) -> Resul
     let mut debug = false;
     let mut split = false;
     let mut emits_code = None;
+    let mut native_lto = false;
     for (i, arg) in flags.iter().enumerate() {
         if arg == "--g"
             || arg.strip_prefix('-').is_some_and(|s| {
@@ -335,6 +340,7 @@ pub fn check_flags<'a>(flags: &'a [String], abort: bool, version: &str) -> Resul
         }
         let unsupported = match key {
             "lto" => {
+                native_lto = !disabled;
                 !disabled
                     && !(has("(rustle-lto-v1)")
                         && lto_link
@@ -416,7 +422,47 @@ pub fn check_flags<'a>(flags: &'a [String], abort: bool, version: &str) -> Resul
     if debug && split && emits_code.unwrap_or(true) && !has("(rustle-dwo-v1)") {
         return Err("Cranelift does not support split DWARF. Use -Csplit-debuginfo=off".into());
     }
-    Ok(target)
+    Ok((target, native_lto))
+}
+
+// rustc rejects -Cembed-bitcode=no together with LTO before loading any
+// backend. The staged CLIF linker always uses native ELF. Only omit a
+// redundant negative option after checking the complete argument list.
+fn native_lto_args(flags: &[String]) -> Vec<&str> {
+    let mut output = Vec::with_capacity(flags.len());
+    let mut args = flags.iter().map(String::as_str).peekable();
+    while let Some(arg) = args.next() {
+        if let Some(value) = codegen_arg(arg) {
+            let prefix = &arg[..arg.len() - value.len()];
+            let split = value.is_empty();
+            let option = if split {
+                args.peek().copied().unwrap_or("")
+            } else {
+                value
+            };
+            if matches!(
+                option.split_once('='),
+                Some((
+                    "embed-bitcode" | "embed_bitcode",
+                    "no" | "off" | "false" | "n"
+                ))
+            ) && (prefix.ends_with('C')
+                || prefix == "--codegen"
+                || (!split && matches!(prefix, "--codegen=" | "--C=")))
+            {
+                if split {
+                    args.next();
+                }
+                // Preserve clustered short options such as -OgC...
+                if !prefix.starts_with("--") && prefix.len() > 2 {
+                    output.push(&prefix[..prefix.len() - 1]);
+                }
+                continue;
+            }
+        }
+        output.push(arg);
+    }
+    output
 }
 
 // Cargo passes the profile's link mode to metadata-only units during
@@ -448,7 +494,7 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
         flags
     };
     let abort = var("RUSTLE_CLIF_PANIC") == "abort";
-    let target = check_flags(flags, abort, &var("RUSTLE_CLIF_VERSION"))?;
+    let (target, native_lto) = check_flags(flags, abort, &var("RUSTLE_CLIF_VERSION"))?;
     let probe = flags.iter().any(|f| {
         matches!(f.as_str(), "-V" | "-vV" | "--version" | "--print") || f.starts_with("--print=")
     });
@@ -476,6 +522,8 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
             "--emit=llvm-ir" => "--emit=obj=/dev/null",
             other => other,
         }));
+    } else if native_lto {
+        cmd.args(native_lto_args(flags));
     } else {
         cmd.args(flags);
     }
