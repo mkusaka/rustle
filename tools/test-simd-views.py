@@ -27,3 +27,9 @@ with tempfile.TemporaryDirectory() as directory:
             raise SystemExit(f"Unexpected core SIMD view call lowering under {extra}")
         if "-Zinstrument-mcount" in extra and "mcount" not in text:
             raise SystemExit("Missing instrumentation at the SIMD caller")
+        if not extra:
+            copy = subprocess.check_output(
+                ["objdump", "-drC", "--disassemble=copy_104", "simd_views.o"],
+                cwd=directory, text=True)
+            if "%xmm" not in copy or "memcpy" in copy:
+                raise SystemExit("Expected inline SIMD copy for a byte-aligned array")

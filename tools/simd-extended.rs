@@ -91,22 +91,37 @@ sym::simd_eq | sym::simd_lt | sym::simd_bitmask
     };
     let bytes = a.layout().size.bytes();
     let a = a.force_stack(fx).0;
-    let output = CPlace::new_stack_slot(fx, ret.layout());
-    for offset in (0..bytes).step_by(16) {
-        let offset = offset.cast_signed();
-        let x = a.offset_i64(fx, offset).load(fx, types::I8X16, MemFlagsData::new());
-        let (value, dest) = if let Some(b) = b {
+    if let Some(b) = b {
+        let cc = if intrinsic == sym::simd_eq { IntCC::Equal } else { IntCC::SignedLessThan };
+        let mut chunks = smallvec::SmallVec::<[(i64, Value); 4]>::new();
+        for offset in (0..bytes).step_by(16) {
+            let offset = offset.cast_signed();
+            let x = a.offset_i64(fx, offset).load(fx, types::I8X16, MemFlagsData::new());
             let y = b.offset_i64(fx, offset).load(fx, types::I8X16, MemFlagsData::new());
-            let cc = if intrinsic == sym::simd_eq { IntCC::Equal } else { IntCC::SignedLessThan };
-            (fx.bcx.ins().icmp(cc, x, y), offset)
-        } else {
-            // On little-endian x86 the first lane is bit zero of the low word.
-            (fx.bcx.ins().vhigh_bits(types::I16, x), offset / 8)
-        };
-        output.to_ptr().offset_i64(fx, dest).store(fx, value, MemFlagsData::new());
+            chunks.push((offset, fx.bcx.ins().icmp(cc, x, y)));
+        }
+        let output = if ret.try_to_ptr().is_some() { ret } else { CPlace::new_stack_slot(fx, ret.layout()) };
+        for (offset, value) in chunks {
+            output.to_ptr().offset_i64(fx, offset).store(fx, value, MemFlagsData::new());
+        }
+        if ret.try_to_ptr().is_none() {
+            let value = output.to_cvalue(fx);
+            ret.write_cvalue(fx, value);
+        }
+    } else {
+        // Lane zero is the low bit on x86. Join the 16-bit masks directly
+        // in an integer register instead of reloading a temporary array.
+        let ty = fx.clif_type(ret.layout().ty).unwrap();
+        let mut bits = fx.bcx.ins().iconst(ty, 0);
+        for offset in (0..bytes).step_by(16) {
+            let x = a.offset_i64(fx, offset.cast_signed()).load(fx, types::I8X16, MemFlagsData::new());
+            let mask = fx.bcx.ins().vhigh_bits(types::I16, x);
+            let mask = if ty == types::I16 { mask } else { fx.bcx.ins().uextend(ty, mask) };
+            let mask = fx.bcx.ins().ishl_imm_u(mask, offset.cast_signed());
+            bits = fx.bcx.ins().bor(bits, mask);
+        }
+        ret.write_cvalue(fx, CValue::by_val(bits, ret.layout()));
     }
-    let value = output.to_cvalue(fx);
-    ret.write_cvalue(fx, value);
 }
 
 // Widening a signaling half-precision NaN quiets it. An absolute value
