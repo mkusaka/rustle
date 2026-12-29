@@ -93,6 +93,13 @@ jobs:
         run: |
           rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src
           python3 tools/generate-cpu-presets.py --check
+      - name: Keep the pinned compiler archive for upstream language tests
+        if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/ci/language-')
+        run: |
+          archive="$RUNNER_TEMP/rustc-nightly-src.tar.xz"
+          curl -fsSL --connect-timeout 20 --speed-limit 1024 --speed-time 45 --max-time 1200 --retry 3 --retry-max-time 1800 \
+            https://static.rust-lang.org/dist/2026-11-13/rustc-nightly-src.tar.xz -o "$archive"
+          echo "RUSTLE_HOST_ARCHIVE=$archive" >> "$GITHUB_ENV"
       - name: Bootstrap Cranelift host
         run: |
           tools/bootstrap.sh
@@ -148,6 +155,9 @@ jobs:
         run: |
           export LD_LIBRARY_PATH="$PWD/target/host/lib:$PWD/target/host/lib/rustlib/x86_64-unknown-linux-gnu/lib"
           python3 tools/test-lsan.py target/host/bin/rustc target/host/lib/rustlib/x86_64-unknown-linux-gnu/codegen-backends/librustc_codegen_cranelift-*.so
+      - name: Compare upstream Rust language fixtures with LLVM
+        if: env.RUSTLE_HOST_ARCHIVE != ''
+        run: python3 tools/test-rust-run-pass.py "$RUSTLE_HOST_ARCHIVE"
       - name: Compare core_arch behavior with LLVM
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/ci/stdarch-')
         run: python3 tools/test-core-arch.py --fetch
