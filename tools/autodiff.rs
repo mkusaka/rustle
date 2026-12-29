@@ -80,6 +80,7 @@ enum Weight {
     Logarithm { x: Value, factor: Value },
     Power { factor: Value, nonzero: Value, zero: Value },
     CopySign { negate: Value },
+    Selected { enabled: Value, zero: Value },
 }
 
 impl Weight {
@@ -92,6 +93,7 @@ impl Weight {
                 let tangent = fx.bcx.ins().fmul(d, factor);
                 fx.bcx.ins().select(nonzero, tangent, zero)
             }
+            Self::Selected { enabled, zero } => fx.bcx.ins().select(enabled, d, zero),
             Self::CopySign { negate } => {
                 let negative = fx.bcx.ins().fneg(d);
                 fx.bcx.ins().select(negate, negative, d)
@@ -406,6 +408,23 @@ fn math(
         }
     };
     let abi = AbiParam::new(if single { types::F32 } else { types::F64 });
+    let comparison = match name {
+        "minimum_number_nsz_f32" | "minimum_number_nsz_f64" => Some(FloatCC::GreaterThanOrEqual),
+        "maximum_number_nsz_f32" | "maximum_number_nsz_f64" => Some(FloatCC::LessThanOrEqual),
+        _ => None,
+    };
+    if let ([a, b], Some(cc)) = (args, comparison) {
+        // Follow the same operand as codegen_float_min/max, including ties
+        // and NaNs. Mask the seed before accumulation to avoid 0 * infinity.
+        let nan = fx.bcx.ins().fcmp(FloatCC::NotEqual, a.0, a.0);
+        let ordered = fx.bcx.ins().fcmp(cc, a.0, b.0);
+        let right = fx.bcx.ins().bor(nan, ordered);
+        let left = fx.bcx.ins().icmp_imm_u(IntCC::Equal, right, 0);
+        let value = fx.bcx.ins().select(right, b.0, a.0);
+        let zero = constant(fx, 0.);
+        return Some(graph.record(value, a.edge(Selected { enabled: left, zero }),
+                                 b.edge(Selected { enabled: right, zero }), None));
+    }
     if let [x, n] = args && matches!(name, "powf" | "powf32" | "powf64") {
         let pow = |fx: &mut FunctionCx<'_, '_, '_>, exponent| {
             fx.lib_call(if single { "powf" } else { "pow" }, vec![abi, abi], vec![abi], &[x.0, exponent])[0]

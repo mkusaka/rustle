@@ -470,6 +470,21 @@ def simd(root):
     for op in ("vsm4key4", "vsm4rnds4"):
         for bits, reg in ((128, "xmm"), (256, "ymm")):
             operations[f"{op}{bits}"] = f"{op} {reg}0, {reg}0, {reg}1"
+    # The legacy scalar forms retain the first input's high lanes.
+    # SQRTSD has one vector operand here, unlike stdarch's _mm_sqrt_sd.
+    for feature, scalar, packed, bits in (("sse", "ss", "ps", 32), ("sse2", "sd", "pd", 64)):
+        for op in ("add", "sub", "mul", "div"):
+            name = f"{feature}.{op}.{scalar}"
+            operations[name] = f"{op}{scalar} xmm0, xmm1"
+            controls[name] = f'Packed("{feature}", 2, {128 // bits}, {bits}, true)'
+        for suffix in (scalar, packed):
+            name = f"{feature}.sqrt.{suffix}"
+            operations[name] = f"sqrt{suffix} xmm0, xmm0"
+            controls[name] = f'Packed("{feature}", 1, {128 // bits}, {bits}, true)'
+        name = f"avx.sqrt.{packed}.256"
+        operations[name] = f"vsqrt{packed} ymm0, ymm0"
+        controls[name] = f'Packed("avx", 1, {256 // bits}, {bits}, true)'
+
     # Older stdarch bindings use direct horizontal arithmetic intrinsics.
     # Keep the ISA and exact lane shape beside each fixed-width instruction.
     # The SSSE3 names without .128 refer to MMX, not XMM registers.
@@ -1809,6 +1824,12 @@ fn main() {{ unsafe {{ std::hint::black_box(classify(1., {mask})); }} }}
             ("avx.vtestc.pd", "(x: F, y: F) -> i32", "f, F([0.0; 4])"),
             ("avx.ptestc.256", "(x: W) -> i32", "w"),
             ("sse2.pmovmskb.128", "(x: W) -> i32", "w"),
+            ("sse.add.ss", "(x: F) -> F", "f"),
+            ("sse.div.ss", "(x: F, y: W) -> F", "f, w"),
+            ("sse2.mul.sd", "(x: F, y: F) -> F", "f, F([1.; 4])"),
+            ("sse2.sqrt.sd", "(x: F, y: F) -> F", "f, F([1.; 4])"),
+            ("sse.sqrt.ps", "(x: F) -> W", "f"),
+            ("avx.sqrt.ps.256", "(x: F) -> F", "f"),
             ("sse.cvtsi2ss", "(x: F, n: i64) -> F", "f, 1"),
             ("sse.cvtsi642ss", "(x: F, n: i32) -> F", "f, 1"),
             ("sse2.cvtsi2sd", "(x: F, n: i32) -> F", "f, 1"),
@@ -1921,6 +1942,12 @@ pub fn probe({params}, _mode: i32) -> F {{ unsafe {{ round({values}, 8) }} }}
 
         # Check exact source/destination register widths even without AVX.
         for suffix, src, dst, expected in (
+            ("sse.sqrt.ss", "f32; 4", "f32; 4", "sqrtss xmm0,xmm0"),
+            ("sse.sqrt.ps", "f32; 4", "f32; 4", "sqrtps xmm0,xmm0"),
+            ("sse2.sqrt.sd", "f64; 2", "f64; 2", "sqrtsd xmm0,xmm0"),
+            ("sse2.sqrt.pd", "f64; 2", "f64; 2", "sqrtpd xmm0,xmm0"),
+            ("avx.sqrt.ps.256", "f32; 8", "f32; 8", "vsqrtps ymm0,ymm0"),
+            ("avx.sqrt.pd.256", "f64; 4", "f64; 4", "vsqrtpd ymm0,ymm0"),
             ("sse2.cvtdq2ps", "i32; 4", "f32; 4", "cvtdq2ps xmm0,xmm0"),
             ("sse2.cvtdq2pd", "i32; 4", "f64; 2", "cvtdq2pd xmm0,xmm0"),
             ("sse2.cvtps2pd", "f32; 4", "f64; 2", "cvtps2pd xmm0,xmm0"),
@@ -1937,18 +1964,18 @@ pub fn probe({params}, _mode: i32) -> F {{ unsafe {{ round({values}, 8) }} }}
 #[repr(simd)] pub struct Input([{src}]);
 #[repr(simd)] pub struct Output([{dst}]);
 unsafe extern "llvm-intrinsic" {{
-    #[link_name = "{name}"] fn convert(a: Input) -> Output;
+    #[link_name = "{name}"] fn unary(a: Input) -> Output;
 }}
 #[unsafe(no_mangle)]
-pub fn probe(a: Input) -> Output {{ unsafe {{ convert(a) }} }}
+pub fn probe(a: Input) -> Output {{ unsafe {{ unary(a) }} }}
 '''
             flags = ["--crate-type=lib", "-Copt-level=3", "-Ctarget-cpu=x86-64"]
             if suffix.startswith("avx."):
                 reject(name, source, f"error: {name} requires target feature avx", (*flags, "-Ctarget-feature=-avx"))
                 flags.append("-Ctarget-feature=+avx")
-            subprocess.run([*cmd, "--edition=2024", *flags, "--emit=obj", "-o", "convert.o", "-"],
+            subprocess.run([*cmd, "--edition=2024", *flags, "--emit=obj", "-o", "unary.o", "-"],
                            env=env, cwd=folder, input=source, text=True, check=True)
-            asm = subprocess.check_output(["objdump", "-d", "-M", "intel", "convert.o"], cwd=folder, text=True)
+            asm = subprocess.check_output(["objdump", "-d", "-M", "intel", "unary.o"], cwd=folder, text=True)
             mnemonic, registers = expected.split()
             if not any(mnemonic in line.split() and registers in "".join(line.split())
                        for line in asm.splitlines()):
@@ -2112,7 +2139,7 @@ pub fn nearest(x: [{lane}; 4]) -> [{lane}; 4] {{
 }}
 """)
 
-        direct = ("direct-reductions", "x86-direct", "direct-floats", "direct-casts", "direct-overflow", "direct-shifts", "direct-cmp", "direct-fixed",
+        direct = ("direct-reductions", "x86-direct", "x86-arithmetic", "direct-floats", "direct-casts", "direct-overflow", "direct-shifts", "direct-cmp", "direct-fixed",
                   "generic-floats", "funnel-shifts", "core-apis", "collections-apis")
         for test in (*direct, "simd", "vnni", "x86-bits", "neconvert",
                      "x86-hardware", "simd-generic", "simd-extended"):

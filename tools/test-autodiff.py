@@ -246,6 +246,12 @@ fn cross(x: f64, y: f64) -> f64 { shifted(x, y)*bigger_square(y, x) + y }
 #[autodiff_reverse(rcross, Active, Active, Active)]
 fn reverse_cross(x: f64, y: f64) -> f64 { shifted(x, y)*bigger_square(y, x) + y }
 
+#[autodiff_forward(dleast, Dual, Dual, Dual)]
+fn least(x: f64, y: f64) -> f64 { x.min(y) }
+
+#[autodiff_reverse(rgreatest, Active, Active, Active)]
+fn greatest(x: f32, y: f32) -> f32 { x.max(y) }
+
 #[autodiff_forward(dpow_real, Dual, Const, Dual)]
 fn pow_real(x: f64, n: f64) -> f64 { x.powf(n) }
 
@@ -348,6 +354,15 @@ fn main() {
     assert_eq!(dx, -3.);
     drefs(&x, &mut dx, &y, &mut dy, 2.);
     assert_eq!((dx, dy), (3., 5.));
+    assert_eq!(dleast(black_box(1.), 3., 2., f64::INFINITY), (1., 3.));
+    assert_eq!(dleast(black_box(f64::NAN), 3., 2., 5.), (2., 5.));
+    assert_eq!(dleast(black_box(2.), 3., f64::NAN, 5.), (2., 3.));
+    let (value, slope) = dleast(black_box(0.), 3., -0., 5.);
+    assert_eq!((value.to_bits(), slope), ((-0.0f64).to_bits(), 5.));
+    assert_eq!(rgreatest(black_box(1.), 2., 3.), (2., 0., 3.));
+    assert_eq!(rgreatest(black_box(2.), 1., 3.), (2., 3., 0.));
+    assert_eq!(rgreatest(black_box(2.), 2., 3.), (2., 0., 3.));
+    assert_eq!(rgreatest(black_box(2.), f32::NAN, 3.), (2., 3., 0.));
     assert_eq!(dpow_real(black_box(4.), 2., 0.5), (2., 0.5));
     assert_eq!(dpow_real(black_box(-2.), 2., 3.), (-8., 24.));
     assert_eq!(dpow_real(black_box(0.), 2., 1.), (0., 2.));

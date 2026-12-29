@@ -417,7 +417,9 @@ The implementation follows optimized MIR in local, non-generic
 functions. It supports copies, constants, negation, addition, subtraction,
 multiplication, division and direct scalar calls with available non-generic
 MIR. It differentiates `sqrt`, `exp`, `exp2`, `ln`, `log2`, `log10`, `sin`,
-`cos`, `mul_add`, `powi`, `powf` and `copysign` through standard library intrinsics.
+`cos`, `min`, `max`, `mul_add`, `powi`, `powf` and `copysign` through standard library intrinsics.
+`min` and `max` route the derivative to the chosen input. Equal values
+select the second argument. A single NaN selects the other argument.
 For `x.powf(n)` the base derivative uses `n * x.powf(n - 1)`.
 When the preceding integral exponent is outside the exact range of the
 float, the implementation uses the primal divided by the nonzero base to

@@ -69,7 +69,9 @@ int bcmp(const void *a, const void *b, __SIZE_TYPE__ n) {
 }
 """)
     run("gcc", "-c", "-fno-builtin", "strong.c", "-o", "strong.o")
-    for extra in ([], ["--cfg=strong", "-Clink-arg=strong.o"]):
+    run("gcc-ar", "rcs", "libprovider.a", "strong.o")
+    for extra in ([], ["--cfg=strong", "-Clink-arg=strong.o"],
+                  ["--cfg=strong", "-Lnative=.", "-lstatic=provider"]):
         run(*cmd, "probe.rs", "-Clink-arg=-lc", "-o", "probe", *extra)
         run("./probe")
         symbols = run("gcc-nm", "--defined-only", "probe")

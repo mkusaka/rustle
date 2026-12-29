@@ -60,6 +60,15 @@ with `#[target_feature(enable = "sse3")]` behind a runtime feature check,
 or use `-Ctarget-feature=+sse3` for a deployment that guarantees SSE3.
 Without either feature setting the compiler rejects the call.
 
+Legacy scalar arithmetic accepts `add`, `sub`, `mul`, `div` and `sqrt`
+under `llvm.x86.sse.*.ss` and `llvm.x86.sse2.*.sd`. Only lane zero
+changes. The square root declarations take one vector, including
+`llvm.x86.sse2.sqrt.sd`. Packed square roots use `sse.sqrt.ps`,
+`sse2.sqrt.pd` or the AVX `sqrt.ps.256` and `sqrt.pd.256` forms.
+The [arithmetic fixture](../tools/test-x86-arithmetic.rs) checks
+signed zero, infinities, invalid square roots and unchanged upper
+lanes containing signaling NaNs.
+
 Scalar conversions include `llvm.x86.sse.cvtsi2ss`, `cvtsi642ss` and
 the SSE2 `cvtsi2sd`, `cvtsi642sd`, `cvtss2sd`, `cvtsd2ss` names.
 They replace only the low destination lane. Converting a signaling NaN
