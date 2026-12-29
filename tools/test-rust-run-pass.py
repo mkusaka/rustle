@@ -432,10 +432,14 @@ def module_files(name):
     return [f"ui/{Path(name).parent}/{child}" for child in MODULES.get(name, ())]
 
 
-def read_cases(archive, cases):
+def read_cases(archive, cases, rust_aux=None):
     names = {"ui/" + case.partition(":")[0] for case in cases}
     for case in cases:
         names.update(module_files(case))
+        if rust_aux:
+            names.update(rust_aux["files"](case))
+    if rust_aux:
+        names.add("auxiliary/rust_test_helpers.c")
     if any(case in AUXILIARY for case in cases):
         names.update(("auxiliary/minisimd.rs", "auxiliary/rust_test_helpers.c"))
     with archive.open("rb") as stream, tempfile.TemporaryDirectory() as folder:
@@ -529,7 +533,7 @@ def simd_levels():
     return levels
 
 
-def build_and_run(root, command, env, levels=None, *, no_runtime=False):
+def build_and_run(root, command, env, levels=None, *, fixture=""):
     label = "nightly" if "rustle" not in command else "rustle"
     build = subprocess.run([*command, "build", "--offline", "--locked", "--message-format=json"],
                            cwd=root, env=env, capture_output=True, timeout=180)
@@ -551,18 +555,24 @@ def build_and_run(root, command, env, levels=None, *, no_runtime=False):
     runs = []
     arguments = [(level,) for level in levels] if levels and len(levels) < 3 else [()]
     run_env = dict(env, RUST_BACKTRACE="0")
+    no_runtime = fixture == "runtime/running-with-no-runtime.rs"
     if no_runtime:
         # Child 5 asserts that spawning a program named "test" fails.
         # Do not let the host's coreutils installation change this result.
         run_env["PATH"] = str(root / "empty-path")
     for args in arguments:
-        result = subprocess.run([exe, *args], cwd=root, env=run_env,
+        # This test echoes argv[0]. Give it identical input despite the
+        # separate build directories. Self-spawning tests need real paths.
+        command_name = "ui_probe" if fixture == "match/match-string-slice.rs" else exe
+        result = subprocess.run([command_name, *args], executable=exe, cwd=root, env=run_env,
                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
         if result.returncode:
             raise RuntimeError(f"{label} run failed ({result.returncode})")
         if levels and not args and any(f"success with {level}".encode() not in result.stdout
                                        for level in levels):
             raise RuntimeError(f"{label} SIMD child failed on a supported CPU")
+        if fixture == "match/match-string-slice.rs" and result.stdout != b"ui_probe\n":
+            raise RuntimeError(f"{label} argv[0] was not preserved")
         if no_runtime and result.stdout:
             raise RuntimeError(f"{label} no-runtime subprocess failed")
         runs.append((result.stdout, normalize_thread_ids(result.stderr)))
@@ -573,6 +583,13 @@ def valid_thread_output(name, stdout):
     lines = stdout.splitlines(keepends=True)
     if name == "std/park-timeout-wakeup-59020.rs":
         return Counter(lines) == Counter({b"Parking1\n": 100, b"Parking2\n": 100})
+    if name == "threads-sendsync/task-comm-0.rs":
+        sent = [b"sent 10\n", b"sent 20\n", b"sent 30\n"]
+        received = [b"10\n", b"20\n", b"30\n"]
+        return ([line for line in lines if line in sent] == sent
+                and [line for line in lines if line in received] == received
+                and len(lines) == 6 and lines.index(sent[0]) < lines.index(received[1])
+                and lines.index(sent[1]) < lines.index(received[2]))
     if name == "threads-sendsync/comm.rs":
         # The sender logs before sending. Only its second line may float.
         return (lines[:1] == [b"sending\n"] and lines.count(b"value sent\n") == 1
@@ -607,6 +624,13 @@ def valid_thread_output(name, stdout):
 
 
 def same_output(name, actual, expected):
+    if name == "io-checks/write-macro-error.rs":
+        # The two sysroots embed different source roots. Keep the exact
+        # module, line, column, thread IDs and both formatter diagnostics.
+        def formatter_log(runs):
+            return [(out, re.sub(rb"( panicked at )(?:[^\r\n]*/)?(core/src/io/write\.rs:[0-9]+:[0-9]+:)",
+                                 rb"\1\2", err)) for out, err in runs]
+        return formatter_log(actual) == formatter_log(expected)
     if name == "panics/nested_panic_caught.rs":
         # A second panic forces a backtrace even with RUST_BACKTRACE=0.
         # Check both diagnostics, allowing only stack frames to vary.
@@ -644,7 +668,7 @@ def same_output(name, actual, expected):
         def child_log(runs):
             return [(normalize_thread_ids(out, escaped=True), err) for out, err in runs]
         return child_log(actual) == child_log(expected)
-    if name in ("threads-sendsync/comm.rs", "threads-sendsync/spawn-fn.rs",
+    if name in ("threads-sendsync/task-comm-0.rs", "threads-sendsync/comm.rs", "threads-sendsync/spawn-fn.rs",
                 "threads-sendsync/task-comm-3.rs", "threads-sendsync/task-comm-14.rs",
                 "std/park-timeout-wakeup-59020.rs"):
         return (len(actual) == len(expected) == 1 and actual[0][1] == expected[0][1]
@@ -652,15 +676,16 @@ def same_output(name, actual, expected):
     return actual == expected
 
 
-def compare(case, sources, host, product, stock=None):
+def compare(case, sources, host, product, stock=None, rust_aux=None):
     name, _, revision = case.partition(":")
     source = sources["ui/" + name]
-    year, flags = options(source, revision)
+    directives = rust_aux["driver"](name, source) if rust_aux else source
+    year, flags = options(directives, revision)
     simd = case in AUXILIARY and name.startswith("simd/")
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         # Preserve the test tree for relative #[path] references to minisimd.
-        main = "ui/" + name if simd or name in MODULES else "src/main.rs"
+        main = "ui/" + name if simd or rust_aux or name in MODULES else "src/main.rs"
         # The issue-26873 driver refers to its sibling tree by directory
         # name. Place the driver one level above it without editing the source.
         if name == MULTIFILE:
@@ -685,6 +710,8 @@ def compare(case, sources, host, product, stock=None):
             f'[[bin]]\nname="{binary}"\npath="{main}"\n')
         (root / "Cargo.lock").write_text(
             'version = 4\n\n[[package]]\nname = "ui_probe"\nversion = "0.1.0"\n')
+        if rust_aux:
+            rust_aux["stage"](root, name, sources)
         control = {key: val for key, val in os.environ.items()
                    if not key.startswith(("RUSTC", "RUSTDOC", "RUSTLE_", "CARGO_BUILD_",
                                           "CARGO_PROFILE_", "CARGO_ENCODED_"))
@@ -712,7 +739,8 @@ def compare(case, sources, host, product, stock=None):
         else:
             env = environment(host, product, False)
         env.update(CARGO_INCREMENTAL="0", LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(logs / "loader"))
-        if case in AUXILIARY and name.startswith(("abi/", "macros/")):
+        if ((case in AUXILIARY and name.startswith(("abi/", "macros/")))
+                or (rust_aux and (name.startswith("abi/") or name == "proc-macro/macros-in-extern.rs"))):
             build_helpers(root, sources["auxiliary/rust_test_helpers.c"], env)
             flags.append("-Lnative=.")
         if flags:
@@ -738,10 +766,9 @@ def compare(case, sources, host, product, stock=None):
         if levels:
             print(json.dumps(dict(simd_levels=levels, unsupported_cpu_levels=[
                 x for x in ("avx", "avx512") if x not in levels])), flush=True)
-        no_runtime = name == "runtime/running-with-no-runtime.rs"
-        expected, _ = build_and_run(root, command, control, levels, no_runtime=no_runtime)
+        expected, _ = build_and_run(root, command, control, levels, fixture=name)
         actual, diagnostics = build_and_run(root, [host / "bin/cargo", "rustle"], env, levels,
-                                            no_runtime=no_runtime)
+                                            fixture=name)
         AUDIT["audit_loader"](logs, True)
         traces = [json.loads(line[8:]) for line in diagnostics.splitlines() if line.startswith(b"rustle: {")]
         if not traces or any(t["backend"] != "cranelift" or t["llvm"] or t["llvm_items"] for t in traces):
@@ -807,14 +834,15 @@ def discover(archive):
     return files
 
 
-def check_one(case, sources, host, product, stock):
+def check_one(case, sources, host, product, stock, rust_aux=None):
     try:
-        return compare(case, sources, host, product, stock), None
+        return compare(case, sources, host, product, stock, rust_aux), None
     except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
         return 0, str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
 
 
 def main():
+    rust_aux = None
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path, help="2026-11-13 rustc-nightly-src.tar.xz")
     parser.add_argument("--host", type=Path, default=ROOT / "target/host")
@@ -825,7 +853,13 @@ def main():
     parser.add_argument("--control-host", type=Path, help="pinned LLVM nightly for --ohm")
     parser.add_argument("--additional", action="store_true",
                         help="run additional standalone upstream cases outside the curated suite")
+    parser.add_argument("--rust-auxiliary", action="store_true",
+                        help="run the separate Rust path dependency and proc-macro suite")
     opts = parser.parse_args()
+    if opts.rust_auxiliary:
+        if opts.additional or opts.auxiliary:
+            parser.error("--rust-auxiliary selects a separate suite")
+        rust_aux = runpy.run_path(str(ROOT / "tools/rust-ui-aux.py"))
     if bool(opts.ohm) != bool(opts.control_host):
         parser.error("--ohm and --control-host must be used together")
     host = (opts.ohm or opts.host).resolve()
@@ -837,12 +871,14 @@ def main():
             probe(host, host / "lib/rustle/librustc_codegen_rustle.so", Path(folder))
             probe(stock, None, Path(folder))
     cases = CASES + list(MODULES) + (AUXILIARY if opts.auxiliary else [])
+    if rust_aux:
+        cases = list(rust_aux["CASES"])
     try:
         if opts.additional:
             sources = discover(opts.archive)
             cases = sorted(name.removeprefix("ui/") for name in sources)
         else:
-            sources = read_cases(opts.archive, cases)
+            sources = read_cases(opts.archive, cases, rust_aux)
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from None
     except OSError:
@@ -850,7 +886,7 @@ def main():
     passed = quick = 0
     with ThreadPoolExecutor(max_workers=2 if opts.additional else 1) as pool:
         product = opts.portable.resolve()
-        results = pool.map(lambda case: check_one(case, sources, host, product, stock), cases)
+        results = pool.map(lambda case: check_one(case, sources, host, product, stock, rust_aux), cases)
         for name, (count, reason) in zip(cases, results, strict=True):
             if reason is not None:
                 print(f"FAILED {name}: {reason}", flush=True)
@@ -858,7 +894,8 @@ def main():
                 quick += count
                 passed += 1
                 print(f"ok {name}", flush=True)
-    print(json.dumps(dict(suite="rust-ui-additional" if opts.additional else "rust-ui-run-pass", cases=len(cases), passed=passed,
+    suite = "rust-ui-additional" if opts.additional else "rust-ui-run-pass"
+    print(json.dumps(dict(suite="rust-ui-auxiliary" if rust_aux else suite, cases=len(cases), passed=passed,
                           compiler="ohm" if stock else "portable",
                           failed=len(cases) - passed, quick_functions=quick)))
     if passed != len(cases):

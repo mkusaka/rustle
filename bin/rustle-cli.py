@@ -315,8 +315,11 @@ def check_clif_flags(flags, env, *, rustdoc=False):
         if value == "panic=unwind" and env.get("RUSTLE_CLIF_PANIC") == "abort":
             raise Error("Cranelift abort mode conflicts with panic=unwind")
     # Each model can be overridden independently by a later argument.
-    if code_model != "small" and not (code_model == "medium" and "(rustle-medium-v1)" in markers):
-        raise Error("Cranelift requires -Ccode-model=small or supported medium mode")
+    if not (code_model == "small"
+            or code_model == "medium" and "(rustle-medium-v1)" in markers
+            or code_model == "kernel" and "(rustle-kernel-v1)" in markers
+            or code_model == "large" and relocation == "static" and "(rustle-large-static-v1)" in markers):
+        raise Error("Cranelift requires -Ccode-model=small or supported kernel, medium or static large mode")
     if relocation not in ("default", "pic", "pie", "static"):
         raise Error("Cranelift supports -Crelocation-model=default, pic, pie or static")
     if relocation == "static" and "(rustle-static-reloc-v1)" not in markers:
