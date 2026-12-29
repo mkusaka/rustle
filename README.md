@@ -21,6 +21,16 @@ printf 'Hello' | cargo +rustle run --manifest-path examples/hosted/Cargo.toml --
 cargo +rustle test --manifest-path examples/features/Cargo.toml
 ```
 
+With this checkout's `bin` on PATH and the default registration name
+`rustle`, a rustup shell can also run `cargo rustle run`, `cargo rustle test`
+and `cargo +ohm rustle run` without activation. The first two use the
+registered Cargo when rustup reports the default toolchain. Explicit
+project toolchains and backend selections retain their own behavior.
+The Ohm selector keeps Ohm's Cargo and uses the registered Rustle compiler.
+Automatic selection rejects conflicting compiler and wrapper environment
+variables. Use `cargo +rustle` for an unambiguous selection, including on
+older rustup versions without toolchain source reporting.
+
 See [toolchain selection](docs/host.md#select-rustle-with-rustup) for custom
 directories and removal.
 

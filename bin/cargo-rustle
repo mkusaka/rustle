@@ -1,5 +1,35 @@
-#!/bin/sh
+#!/usr/bin/env bash
+set -eu
 dir=${0%/*}
+# Only use registrations made from this checkout. Preserve explicit choices.
+if [[ ${1:-} == rustle && -n ${CARGO:-} && -z ${RUSTLE_ENGINE:-} &&
+      -z ${RUSTLE_BACKEND:-} && -z ${RUSTLE_TOOLCHAIN:-} &&
+      -z ${RUSTLE_SYSROOT:-} && -z ${RUSTLE_CLIF_BACKEND:-} &&
+      ${RUSTLE_OHM_MIR:-0} != 1 && ${RUSTLE_PYTHON:-0} != 1 &&
+      ( ${RUSTUP_TOOLCHAIN_SOURCE:-} == default || ${RUSTUP_TOOLCHAIN:-} == ohm ) ]]; then
+    bundle=${RUSTUP_HOME:-${HOME:-}/.rustup}/toolchains/rustle
+    if [[ -L $bundle && $bundle/repo -ef $dir/.. ]]; then
+        for key in RUSTC RUSTDOC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER \
+                   CARGO_BUILD_RUSTC CARGO_BUILD_RUSTDOC CARGO_BUILD_RUSTC_WRAPPER \
+                   CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER; do
+            if [[ -n ${!key:-} ]]; then
+                echo "Rustle automatic toolchain selection conflicts with $key. Unset it or select a toolchain explicitly." >&2
+                exit 2
+            fi
+        done
+        if [[ ${RUSTUP_TOOLCHAIN:-} == ohm ]]; then
+            caller=$CARGO
+            mode=${RUSTLE_MODE-}
+            resident=${RUSTLE_RESIDENT-}
+            source "$dir/../tools/activate-ohm.sh" rustle
+            export CARGO="$caller"
+            if [[ -n $mode ]]; then export RUSTLE_MODE="$mode"; fi
+            if [[ -n $resident ]]; then export RUSTLE_RESIDENT="$resident"; fi
+            exec "$bundle/product/cargo-rustle" "$@"
+        fi
+        exec "$bundle/bin/cargo" "$@"
+    fi
+fi
 native="$dir/../crates/cli/target/release/cargo-rustle"
 if [ -x "$native" ] && [ "${RUSTLE_PYTHON:-}" != 1 ]; then
     exec "$native" "$@"

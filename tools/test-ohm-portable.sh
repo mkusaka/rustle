@@ -43,6 +43,12 @@ if (source "$repo/tools/activate-ohm.sh" rustle) 2>stale.log; then
 fi
 grep -Fq 'Expected Rustle rustc' stale.log
 rm "$bundle/compilers/rustc"
+# A registered checkout also supports Ohm without shell activation.
+printf 'Hello\n' | PATH="$repo/bin:$PATH" LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" \
+    CARGO_BUILD_BUILD_DIR="$tmp/plain" cargo +ohm rustle run --offline --locked \
+    --target-dir "$tmp/plain" --manifest-path "$repo/examples/hosted/Cargo.toml" -- 32 \
+    >plain.stdout 2>plain.log
+grep -Fxq 'hELLO' plain.stdout
 source "$repo/tools/activate-ohm.sh" rustle
 cargo +ohm -V | grep -q '(ohm-'
 run_ohm() {
@@ -59,7 +65,7 @@ for example in hosted features; do
 done
 grep -Fq 'rustle-clif: host' features.log
 grep -Fq 'tests::host_tools_and_assembly ... ok' features.stdout
-logs=(run.log hosted.log features.log)
+logs=(plain.log run.log hosted.log features.log)
 if command -v cargo-nextest >/dev/null; then
     # Nextest invokes a separate Cargo metadata command before compilation.
     # Exercise this path without passing any Ohm overrides from the shell.

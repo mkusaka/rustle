@@ -60,6 +60,19 @@ if RUSTLE_MODE=invalid proxy build --offline >stdout 2>mode-log; then
     exit 1
 fi
 grep -Fq 'unknown RUSTLE_MODE' mode-log
+# Only this temporary rustup home gets a default.
+rustup toolchain link smoke-default "$host"
+rustup default smoke-default
+if PATH="$repo/bin:$PATH" RUSTC_WRAPPER=unexpected cargo rustle check --offline 2>conflict-log; then
+    echo 'Unexpectedly ignored a compiler wrapper' >&2
+    exit 1
+fi
+grep -Fq 'conflicts with RUSTC_WRAPPER' conflict-log
+PATH="$repo/bin:$PATH" LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" \
+    cargo rustle run --offline -- 'default route' >stdout 2>default-log
+grep -Fxq 'default route' stdout
+grep -Fq '"backend":"cranelift"' default-log
+echo '// check the explicit selector' >>src/main.rs
 proxy run --offline -- 'two words' >stdout 2>run-log
 grep -Fxq 'two words' stdout
 proxy test --offline >stdout 2>test-log
@@ -99,7 +112,7 @@ binary=$(artifact)
 nm -u "$binary" >imports
 grep -Fq __fentry__ imports
 "$binary"
-for log in run-log test-log instrument-log fentry-log; do
+for log in default-log run-log test-log instrument-log fentry-log; do
     grep -Fq '"backend":"cranelift"' "$log"
     grep -Fq '"llvm":false' "$log"
     grep -Fq '"llvm_items":0' "$log"
