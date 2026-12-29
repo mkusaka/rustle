@@ -124,7 +124,10 @@ jobs:
             rustup component add --toolchain nightly-2026-11-13 rustc-codegen-cranelift-preview
             tools/bootstrap-host.sh
           elif [[ "$GITHUB_REF" == refs/heads/ci/portable-seed-* ]]; then
-            RUSTLE_STAGE0_CODEGEN=nightly CARGO_PROFILE_DEV_OPT_LEVEL=2 tools/bootstrap-host.sh target/seed
+            # The seed itself must pass the native audit before use.
+            # Stock rlibs can contain embedded LLVM bitcode.
+            rustup component add --toolchain nightly-2026-11-13 rustc-codegen-cranelift-preview
+            tools/bootstrap-host.sh target/seed
             RUSTLE_AUDIT_RESEED=1 tools/reseed-portable.sh target/seed target/rebuilt
             ln -s rebuilt/host target/host
             ln -s rebuilt/portable target/portable
