@@ -110,7 +110,33 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
             }
         }
 
-""" + anchor))
+        if let [rustc_session::config::Offload::Host(path)] = z.offload.as_slice() {
+            use std::io::Read as _;
+            // Validate even if this crate contains no live launch site.
+            // The dep-info writer escapes spaces but not line boundaries.
+            if path.contains(['\\n', '\\r']) {
+                sess.dcx().fatal("OpenMP device path cannot contain a line break");
+            }
+            let mut header = [0; 64];
+            if std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut header)).is_err()
+                || !rustle_device_header(&header)
+            {
+                sess.dcx().fatal("expected a little-endian ELF64 OpenMP device image");
+            }
+        }
+
+""" + anchor) + r'''
+// Validate the ELF header only. Device-specific loading belongs to the
+// runtime. Also check the bytes being embedded in case the file changed.
+fn rustle_device_header(bytes: &[u8]) -> bool {
+    bytes.len() >= 64
+        && bytes.starts_with(b"\x7fELF\x02\x01\x01")
+        && bytes[16..18] != [0, 0] // e_type
+        && bytes[18..20] != [0, 0] // e_machine
+        && bytes[20..24] == 1u32.to_le_bytes() // e_version
+        && bytes[52..54] == 64u16.to_le_bytes() // e_ehsize
+}
+''')
 
 # Both pinned drivers ask the backend for supported crate types before
 # rustc_interface writes dep-info. Recording the image in codegen_crate

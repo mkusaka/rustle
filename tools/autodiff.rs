@@ -1,4 +1,4 @@
-//! Width-one forward and reverse differentiation for local, straight-line float MIR.
+//! Width-one forward and reverse differentiation for local scalar float MIR.
 use crate::prelude::*;
 use rustc_ast::expand::autodiff_attrs::DiffActivity;
 use rustc_attr_ir::find_attr;
@@ -99,7 +99,7 @@ struct Node {
     derivative: Option<Value>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Graph(Vec<Node>);
 
 fn accumulate(fx: &mut FunctionCx<'_, '_, '_>, dst: &mut Option<Value>, value: Value) {
@@ -242,6 +242,18 @@ struct Expansion {
     graph: Graph,
 }
 
+// One deferred false edge per split. Values from the common prefix
+// dominate both successors. Each leaf writes its own derivative before
+// jumping to the shared exit, so inactive paths never run math calls.
+struct Pending {
+    entry: Block,
+    block: BasicBlock,
+    graph: Graph,
+    locals: Vec<Option<ScalarValue>>,
+    predicates: Vec<Option<Value>>,
+    visited: Vec<bool>,
+}
+
 fn evaluate<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     def: DefId,
@@ -249,7 +261,8 @@ fn evaluate<'tcx>(
     inputs: Vec<ScalarValue>,
     expansion: &mut Expansion,
     span: Span,
-) -> ScalarValue {
+    output: Option<&Output<'tcx>>,
+) -> Option<ScalarValue> {
     let tcx = fx.tcx;
     let fail = |why: &str| -> ! {
         tcx.dcx().span_fatal(span, format!("unsupported Rustle autodiff: {why}"))
@@ -274,11 +287,16 @@ fn evaluate<'tcx>(
         locals[arg.index()] = Some(input);
     }
     let mut block = mir::START_BLOCK;
-    for _ in 0..body.basic_blocks.len() {
-        let term = &body.basic_blocks[block].terminator().kind;
-        if !matches!(term, TerminatorKind::Return | TerminatorKind::Call { .. }) {
-            fail("expected straight-line arithmetic and direct scalar calls");
+    let mut predicates = vec![None; body.local_decls.len()];
+    let mut visited = vec![false; body.basic_blocks.len()];
+    let mut pending: Vec<Pending> = Vec::new();
+    let mut exit: Option<Block> = None;
+    let mut splits = 0;
+    loop {
+        if std::mem::replace(&mut visited[block.index()], true) {
+            fail("cyclic control flow");
         }
+        let term = &body.basic_blocks[block].terminator().kind;
         for stmt in &body.basic_blocks[block].statements {
             let assign = match &stmt.kind {
                 StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => continue,
@@ -286,7 +304,43 @@ fn evaluate<'tcx>(
                 _ => fail("unsupported primal statement"),
             };
             let (dst, rhs) = &**assign;
-            if !dst.projection.is_empty() || body.local_decls[dst.local].ty != ty {
+            if !dst.projection.is_empty() {
+                fail("expected an unprojected local");
+            }
+            let dst_ty = body.local_decls[dst.local].ty;
+            if dst_ty == tcx.types.bool {
+                let predicate = |x: &Operand<'tcx>| {
+                    let Some(p) = x.place() else { fail("expected a comparison result") };
+                    if !p.projection.is_empty() {
+                        fail("expected a boolean local");
+                    }
+                    predicates[p.local.index()].unwrap_or_else(|| fail("expected a comparison result"))
+                };
+                let value = match rhs {
+                    Rvalue::Use(x, _) => predicate(x),
+                    Rvalue::UnaryOp(UnOp::Not, x) => fx.bcx.ins().icmp_imm_u(IntCC::Equal, predicate(x), 0),
+                    Rvalue::BinaryOp(op, operands) => {
+                        let cc = match op {
+                            BinOp::Eq => FloatCC::Equal,
+                            BinOp::Ne => FloatCC::NotEqual,
+                            BinOp::Lt => FloatCC::LessThan,
+                            BinOp::Le => FloatCC::LessThanOrEqual,
+                            BinOp::Gt => FloatCC::GreaterThan,
+                            BinOp::Ge => FloatCC::GreaterThanOrEqual,
+                            _ => fail("expected a float comparison"),
+                        };
+                        let mut load = |x: &Operand<'tcx>| read(fx, &locals, x, ty)
+                            .unwrap_or_else(|| fail("expected float comparison operands")).0;
+                        let a = load(&operands.0);
+                        let b = load(&operands.1);
+                        fx.bcx.ins().fcmp(cc, a, b)
+                    }
+                    _ => fail("unsupported boolean operation"),
+                };
+                predicates[dst.local.index()] = Some(value);
+                continue;
+            }
+            if dst_ty != ty {
                 fail("expected a scalar float local");
             }
             let mut load = |op: &Operand<'tcx>| read(fx, &locals, op, ty)
@@ -308,8 +362,56 @@ fn evaluate<'tcx>(
         }
         match term {
             TerminatorKind::Return => {
+                let result = locals[0].unwrap_or_else(|| fail("missing return value"));
+                let Some(output) = output else {
+                    expansion.active.pop();
+                    return Some(result);
+                };
+                emit_result(fx, ty, result, &mut expansion.graph, output);
+                if let Some(done) = exit {
+                    fx.bcx.ins().jump(done, &[]);
+                    if let Some(path) = pending.pop() {
+                        fx.bcx.switch_to_block(path.entry);
+                        block = path.block;
+                        locals = path.locals;
+                        predicates = path.predicates;
+                        visited = path.visited;
+                        expansion.graph = path.graph;
+                        continue;
+                    }
+                    fx.bcx.switch_to_block(done);
+                }
                 expansion.active.pop();
-                return locals[0].unwrap_or_else(|| fail("missing return value"));
+                return None;
+            }
+            TerminatorKind::Goto { target } => block = *target,
+            TerminatorKind::SwitchInt { discr, targets } => {
+                if output.is_none() {
+                    fail("branches in non-inlined callees");
+                }
+                if splits >= 32 {
+                    fail("conditional expansion limit exceeded");
+                }
+                splits += 1;
+                let Some(p) = discr.place() else { fail("expected a boolean condition") };
+                if !p.projection.is_empty() || body.local_decls[p.local].ty != tcx.types.bool {
+                    fail("expected a boolean condition");
+                }
+                let cond = predicates[p.local.index()].unwrap_or_else(|| fail("missing condition"));
+                let yes = fx.bcx.create_block();
+                let no = fx.bcx.create_block();
+                exit.get_or_insert_with(|| fx.bcx.create_block());
+                fx.bcx.ins().brif(cond, yes, &[], no, &[]);
+                pending.push(Pending {
+                    entry: no,
+                    block: targets.target_for_value(0),
+                    graph: expansion.graph.clone(),
+                    locals: locals.clone(),
+                    predicates: predicates.clone(),
+                    visited: visited.clone(),
+                });
+                fx.bcx.switch_to_block(yes);
+                block = targets.target_for_value(1);
             }
             TerminatorKind::Call { func, args, destination, target: Some(next), .. } => {
                 if !destination.projection.is_empty() || body.local_decls[destination.local].ty != ty {
@@ -334,15 +436,15 @@ fn evaluate<'tcx>(
                     {
                         fail("expected a non-generic callee with available MIR");
                     }
-                    evaluate(fx, callee, ty, values, expansion, span)
+                    evaluate(fx, callee, ty, values, expansion, span, None)
+                        .unwrap_or_else(|| fail("missing scalar callee result"))
                 };
                 locals[destination.local.index()] = Some(result);
                 block = *next;
             }
-            _ => fail("expected straight-line arithmetic and direct scalar calls"),
+            _ => fail("unsupported control flow"),
         }
     }
-    fail("cyclic control flow")
 }
 
 pub(super) fn differentiate<'tcx>(
@@ -395,8 +497,8 @@ pub(super) fn differentiate<'tcx>(
     let keep_primal = attrs.ret_activity == active;
     let outputs = (if reverse { active_count } else { 1 }) + usize::from(keep_primal);
     let result_ty = ret.layout().ty;
-    // ActiveOnly returns a tuple even when there is just one gradient.
-    if reverse || keep_primal {
+    // The macro returns a bare scalar for one ActiveOnly gradient.
+    if outputs > 1 {
         if !matches!(result_ty.kind(), ty::Tuple(fields)
             if fields.len() == outputs && (0..outputs).all(|i| fields[i] == ty))
         {
@@ -433,15 +535,35 @@ pub(super) fn differentiate<'tcx>(
         }
     }
     let seed = if reverse { Some(next()) } else { None };
-    let result = evaluate(fx, def, ty, inputs, &mut expansion, span);
-    let graph = &mut expansion.graph;
-    if let Some(seed) = seed {
+    let output = Output { ret, seed, gradients, keep_primal };
+    let _ = evaluate(fx, def, ty, inputs, &mut expansion, span, Some(&output));
+}
+
+struct Output<'tcx> {
+    ret: CPlace<'tcx>,
+    seed: Option<Value>,
+    gradients: Vec<ScalarValue>,
+    keep_primal: bool,
+}
+
+fn emit_result<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    ty: Ty<'tcx>,
+    result: ScalarValue,
+    graph: &mut Graph,
+    output: &Output<'tcx>,
+) {
+    let tcx = fx.tcx;
+    let ret = output.ret;
+    let keep_primal = output.keep_primal;
+    let gradients = if let Some(seed) = output.seed {
         graph.reverse(fx, result, seed);
+        output.gradients.as_slice()
     } else {
         graph.forward(fx);
-        gradients.clear();
-        gradients.push(result);
-    }
+        std::slice::from_ref(&result)
+    };
+    let outputs = gradients.len() + usize::from(keep_primal);
     let mut values = Vec::with_capacity(outputs);
     if keep_primal {
         values.push(result.0);

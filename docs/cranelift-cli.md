@@ -377,7 +377,7 @@ fn main() {
 }
 ```
 
-The implementation follows straight-line optimized MIR in local, non-generic
+The implementation follows optimized MIR in local, non-generic
 functions. It supports copies, constants, negation, addition, subtraction,
 multiplication, division and direct scalar calls with available non-generic
 MIR. It differentiates `sqrt`, `exp`, `ln`, `sin` and `cos` through the
@@ -392,10 +392,15 @@ A backend also advertising `(rustle-autodiff-reverse-v1)` accepts
 seed last. For `#[autodiff_reverse(grad, Active, Active, Active)]` on
 `fn f(x: f64, y: f64) -> f64 { x * y }`, calling `grad(2., 3., 4.)` yields
 `(6., 12., 8.)`. The first field holds the primal result. `ActiveOnly`
-omits that field and always returns a tuple.
+omits that field. A single gradient is returned as a scalar, and multiple
+gradients are returned as a tuple.
 
-Remaining branches, recursion, indirect calls and Enzyme options produce
-compile errors. No external differentiation pass or LTO is required.
+A float comparison in the differentiated function can select an `if` arm.
+Each arm runs its own derivative, following Rust's comparison semantics at
+ties and for NaN. For example, `if x >= y { x } else { y }` routes the
+gradient to `x` at a tie. The compiler expands up to 32 conditional splits
+per derivative. Loops, branches remaining in non-inlined callees, recursion,
+indirect calls and Enzyme options produce compile errors. No external differentiation pass or LTO is required.
 
 ## OpenMP Test mode
 

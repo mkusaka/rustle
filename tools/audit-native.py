@@ -165,7 +165,19 @@ def _inspect(path, problems):
             problems["other-llvm-section"] += 1
 
 
-def _tree(root, host, problems):
+# Exact files copied by build-ohm-cli.sh. Some have executable bits but
+# are scripts, not ELF. Accept only the source bytes of this checkout.
+OHM_RUNTIME = (
+    "bin/rustle-cli.py", "bin/rustle-driver", "bin/rustle-rustdoc", "bin/rustle-wrapper",
+    "bin/selected/rustc", "bin/selected/rustdoc",
+    "rustle/__init__.py", "rustle/codegen.py", "rustle/daemon.py", "rustle/direct.py",
+    "rustle/engine.py", "rustle/mixed.py", "rustle/verified.py",
+    "tools/coverage.py", "tools/pgo.py", "tools/native_flags.py", "tools/native-coverage.c",
+    "tools/xray.py", "tools/xray.c", "tools/xray-entry.c",
+)
+
+
+def _tree(root, host, problems, *, ohm=False):
     sysroot = root if host else root / "sysroot"
     rustlib = sysroot / "lib/rustlib"
     target = rustlib / TARGET
@@ -176,6 +188,20 @@ def _tree(root, host, problems):
     else:
         programs = ["cargo-rustle", "rustle-rustc"]
         libraries = ["librustc_codegen_rustle.so"]
+    sources = set()
+    if ohm:
+        programs.extend(["bin/cargo-rustle", "bin/rustle-rustc"])
+        libraries.append("lib/rustle/librustc_codegen_rustle.so")
+        checkout = Path(__file__).resolve().parents[1]
+        for relative in OHM_RUNTIME:
+            path = root / relative
+            reference = checkout / relative
+            if (not path.is_file() or path.resolve() != root.resolve() / relative
+                    or path.stat().st_size != reference.stat().st_size
+                    or path.read_bytes() != reference.read_bytes()):
+                problems["unexpected-ohm-source"] += 1
+            else:
+                sources.add(path)
     for program in programs:
         if not (root / program).is_file() or not os.access(root / program, os.X_OK):
             problems["missing-executable"] += 1
@@ -202,13 +228,16 @@ def _tree(root, host, problems):
             if stat.S_ISDIR(mode):
                 pending.append(path)
             elif stat.S_ISREG(mode):
-                _inspect(path, problems)
+                if path not in sources:
+                    _inspect(path, problems)
             else:
                 problems["unrecognized-artifact"] += 1
 
 
-def audit(*, host=None, portable=None):
-    if host is None and portable is None:
+def audit(*, host=None, portable=None, ohm=None):
+    if ohm is not None and (host is not None or portable is not None):
+        raise AuditError("Audit an installed Ohm driver separately")
+    if host is None and portable is None and ohm is None:
         raise AuditError("Select --host and/or --portable")
     # An llvm-readelf alternative could itself load LLVM before any
     # artifact has been checked, even when invoked outside the rebuild.
@@ -216,10 +245,12 @@ def audit(*, host=None, portable=None):
         raise AuditError("Native artifact inspection requires GNU readelf")
     problems = Counter()
     try:
+        if ohm is not None:
+            _tree(Path(ohm), True, problems, ohm=True)
         for root, is_host in ((host, True), (portable, False)):
             if root is not None:
                 _tree(Path(root), is_host, problems)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         raise AuditError("Native artifact inspection failed") from None
     if problems:
         counts = ", ".join(f"{key}={value}" for key, value in sorted(problems.items()))
@@ -228,17 +259,18 @@ def audit(*, host=None, portable=None):
 
 class Parser(argparse.ArgumentParser):
     def error(self, message):
-        self.exit(2, "Expected --host DIR and/or --portable DIR, or --guard-path NEW_DIR\n")
+        self.exit(2, "Expected --host DIR and/or --portable DIR, --ohm DIR, or --guard-path NEW_DIR\n")
 
 
 def main():
     parser = Parser(description=__doc__)
     parser.add_argument("--host", type=Path)
     parser.add_argument("--portable", type=Path)
+    parser.add_argument("--ohm", type=Path, help="final Ohm driver with matching launcher sources")
     parser.add_argument("--guard-path", type=Path, help="create command guards for a clean build")
     args = parser.parse_args()
     if args.guard_path is not None:
-        if args.host is not None or args.portable is not None:
+        if args.host is not None or args.portable is not None or args.ohm is not None:
             parser.error("conflicting arguments")
         try:
             guard_path(args.guard_path)
@@ -246,7 +278,7 @@ def main():
             sys.exit("Cannot create clean build command guards")
         return
     try:
-        audit(host=args.host, portable=args.portable)
+        audit(host=args.host, portable=args.portable, ohm=args.ohm)
     except AuditError as error:
         sys.exit(str(error))
     print("Native artifact audit passed")

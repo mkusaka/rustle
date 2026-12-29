@@ -32,7 +32,7 @@ fn register_image(fx: &mut FunctionCx<'_, '_, '_>) {
     let bytes = std::fs::read(path).unwrap_or_else(|_| {
         fx.tcx.dcx().fatal("could not read OpenMP device image")
     });
-    if bytes.len() < 64 || !bytes.starts_with(b"\x7fELF\x02\x01\x01") {
+    if !crate::rustle_device_header(&bytes) {
         fx.tcx.dcx().fatal("expected a little-endian ELF64 OpenMP device image");
     }
     let len = bytes.len();

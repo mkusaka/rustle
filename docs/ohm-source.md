@@ -241,3 +241,22 @@ Branches starting with `ci/ohm-host-full-crates-` run the comparison after
 the full driver probes. The autocfg selection excludes the upstream test
 that assumes a pre-1.100 Cargo layout. The aho-corasick and memchr runs
 select library tests only.
+
+[The full Ohm job](https://github.com/mkusaka/rustle/actions/runs/52528783287/job/162516555817)
+at `a64d242f0` matched all 458 selected tests against the stock LLVM
+compiler. With the installed Ohm driver, each audited Cargo operation
+reported zero Quick functions and no LLVM loads. This observation applies
+to the execution of the staged toolchain. Its initial compiler used the
+LLVM-linked nightly. The separate LLVM OpenMP control in the same workflow
+required fat LTO and was [fixed and rerun](https://github.com/mkusaka/rustle/actions/runs/52531568004).
+
+| Published crate | Matched tests |
+| --- | ---: |
+| shlex 2.0.1 | 8 |
+| cfg-if 1.0.5 | 4 |
+| autocfg 1.5.0 | 21 |
+| rustc-demangle 0.1.28 | 62 |
+| rustfilt 0.2.2 | 7 |
+| clru 0.6.3 | 51 |
+| aho-corasick 1.1.4 | 163 |
+| memchr 2.8.4 | 142 |

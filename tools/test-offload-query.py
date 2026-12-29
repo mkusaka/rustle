@@ -218,13 +218,31 @@ def check_host_image(cmd, run, folder):
              "--crate-name=host_image", "-Clinker=gcc", "-Clinker-features=-lld",
              "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=runtime.o", f"-Lnative={root}",
              f"-Clink-arg=-Wl,-rpath,{root}", "-Ccodegen-units=2", "-o", "host"]
+    payload = (root / "libomp.so").read_bytes()
+    unsupported = "-Zoffload is not supported"
+    invalid_header = "expected a little-endian ELF64 OpenMP device image"
+    (root / "device.ptx").write_bytes(payload)
+    newline = root / "broken\npath.elf"
+    newline.write_bytes(payload)
     image.write_bytes(b"invalid")
-    for path in (image, image.name, root / "missing.elf", root / "device.ptx"):
-        failed = run([*flags, f"-Zoffload=Host={path}", "-"], LAUNCH)
-        if (failed.returncode != 1 or (root / "host").exists()
-                or "internal compiler error" in failed.stderr or "panicked at" in failed.stderr):
-            raise SystemExit("Expected diagnostic for invalid OpenMP Host image")
-    image.write_bytes((root / "libomp.so").read_bytes())
+    for label, path, expected in (
+        ("truncated", image, invalid_header),
+        ("relative", image.name, unsupported),
+        ("missing", root / "missing.elf", unsupported),
+        ("extension", root / "device.ptx", unsupported),
+        ("line break", newline, "OpenMP device path cannot contain a line break"),
+        ("corrupt", image, invalid_header),
+    ):
+        if label == "corrupt":
+            image.write_bytes(payload[:16] + bytes(48))
+        # No launch site: reject at session initialization before dep-info.
+        failed = run([*flags, "--emit=link,dep-info=invalid.d", f"-Zoffload=Host={path}", "-"],
+                     "fn main() {}")
+        if (failed.returncode != 1 or (root / "host").exists() or (root / "invalid.d").exists()
+                or expected not in failed.stderr or "internal compiler error" in failed.stderr
+                or "panicked at" in failed.stderr):
+            raise SystemExit(f"Missing OpenMP Host image diagnostic ({label})")
+    image.write_bytes(payload)
     for invalid in ("--emit=obj", "--emit=link,metadata", "-Cincremental=work", "-Zno-link"):
         failed = run([*flags, f"-Zoffload=Host={image}", invalid, "-"], LAUNCH)
         if failed.returncode != 1 or "-Zoffload is not supported" not in failed.stderr:
@@ -232,7 +250,16 @@ def check_host_image(cmd, run, folder):
     source = LAUNCH.replace("unsafe { verify_calls(); }", 'unsafe { verify_calls(); } println!("main");')
     built = run([*flags, "--emit=link,dep-info=image.d", f"-Zoffload=Host={image}", "-"], source)
     if built.returncode:
-        raise SystemExit("OpenMP Host image build failed")
+        # Keep compiler paths and link lines out of public CI diagnostics.
+        stage = next((label for token, label in (
+            ("undefined reference", "undefined symbol"),
+            ("cannot find -l", "missing library"),
+            ("linking with", "linker"),
+            ("internal compiler error", "compiler panic"),
+            ("-Zoffload is not supported", "options"),
+            ("expected a little-endian ELF64", "image header"),
+        ) if token in built.stderr), "compiler")
+        raise SystemExit(f"OpenMP Host image build failed ({stage}, exit {built.returncode})")
     depfile = (root / "image.d").read_text()
     if str(image) not in depfile.replace(r"\ ", " "):
         raise SystemExit("OpenMP Host dependency tracking omitted the device image")

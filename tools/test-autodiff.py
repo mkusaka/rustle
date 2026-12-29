@@ -1,6 +1,7 @@
 """Exercise the pinned autodiff macro, tuple ABI and rejection paths."""
 from pathlib import Path
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -57,7 +58,24 @@ fn log_sqrt(x: f64) -> f64 { (x + 4.).sqrt().ln() }
 #[autodiff_reverse(runused, Active, Active, Active)]
 fn unused(x: f32, _y: f32) -> f32 { x }
 
+#[autodiff_forward(dpiece, Dual, Dual, Dual)]
+fn piece(x: f64, y: f64) -> f64 {
+    let z = if x > 0. { x.sqrt() } else if x < 0. { -(-x).sqrt() } else { y };
+    z*y
+}
+
+#[autodiff_reverse(rmaxsq, Active, Active, Active)]
+fn maxsq(x: f32, y: f32) -> f32 {
+    if x >= y { x*x } else { y*y }
+}
+
 fn main() {
+    assert_eq!(dpiece(black_box(4.), 2., 3., 1.), (6., 3.5));
+    assert_eq!(dpiece(black_box(-4.), 2., 3., 1.), (-6., -0.5));
+    assert_eq!(dpiece(black_box(-0.), 2., 3., 1.), (9., 6.));
+    assert_eq!(dpiece(black_box(f64::NAN), 2., 3., 1.), (9., 6.));
+    assert_eq!(rmaxsq(black_box(2.), 2., -0.5), (4., -2., 0.));
+    assert_eq!(rmaxsq(black_box(f32::NAN), 3., 2.), (9., 0., 12.));
     // The inactive operand has no tangent, even with nonfinite primals.
     let (p, d) = dscale(black_box(f64::INFINITY), 2., 0.5);
     assert_eq!((p, d), (f64::INFINITY, 1.));
@@ -69,7 +87,8 @@ fn main() {
     assert_eq!(d.to_bits(), (-0.0f64).to_bits());
     assert_eq!(rchain(black_box(2.), 4., -2.), (37., -32., -26.));
     assert_eq!(rloss(black_box(6.), 4., 2., 0.5), (1., -3.));
-    assert_eq!(rlog(black_box(0.), 4.), (0.5,));
+    let slope: f64 = rlog(black_box(0.), 4.);
+    assert_eq!(slope, 0.5);
     assert_eq!(runused(black_box(1.), 2., 3.), (1., 3., 0.));
     assert_eq!(dchain(black_box(2.), 3., 4., 1.), (37., 61.));
     assert_eq!(dmath(black_box(0.), 4.), (3., 9.));
@@ -80,9 +99,16 @@ fn main() {
     assert_eq!(dbias(black_box(4.), 1., 3.), (3., 0.));
 }
 """
-BRANCH = HEADER + """
+LOOP = HEADER + """
 #[autodiff_forward(df, Dual, Dual)]
-fn f(x: f64) -> f64 { if x > 0. { x } else { -x } }
+fn f(mut x: f64) -> f64 { while x > 1. { x = x*0.5; } x }
+fn main() { black_box(df(black_box(2.), 1.)); }
+"""
+CALLEE_BRANCH = HEADER + """
+#[inline(never)]
+fn helper(x: f64) -> f64 { if x > 0. { x } else { -x } }
+#[autodiff_forward(df, Dual, Dual)]
+fn f(x: f64) -> f64 { helper(x) }
 fn main() { black_box(df(black_box(2.), 1.)); }
 """
 RECURSIVE = HEADER + """
@@ -133,7 +159,14 @@ with tempfile.TemporaryDirectory() as directory:
                         "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "-o", exe, "-"],
                        cwd=directory, env=env, text=True, input=POSITIVE, capture_output=True)
         if built.returncode:
-            print([line for line in built.stderr.splitlines() if line.startswith("error: unsupported Rustle autodiff:")])
+            print("Derivative probe", built.returncode,
+                  sorted(set(re.findall(r"error\[(E[0-9]{4})\]", built.stderr))),
+                  [t for t in ("unsupported Rustle autodiff", "error: linking", "internal compiler error",
+                               "panicked at", "requires", "invalid", "expected", "LLVM", "unresolved")
+                   if t in built.stderr])
+            for line in built.stderr.splitlines():
+                if line.startswith("error: unsupported Rustle autodiff:"):
+                    print(line)
             raise SystemExit(f"Autodiff compilation failed at level {opt}")
         if subprocess.run([exe], cwd=directory, env=env, capture_output=True).returncode:
             raise SystemExit(f"Unexpected autodiff output at level {opt}")
@@ -141,8 +174,10 @@ with tempfile.TemporaryDirectory() as directory:
         if "enzyme" in symbols or "llvm." in symbols:
             raise SystemExit("Unexpected external autodiff implementation")
 
+    failures = 0
     for source, flags, diagnostic in (
-        (BRANCH, [enable], "expected straight-line arithmetic"),
+        (LOOP, [enable], "cyclic control flow"),
+        (CALLEE_BRANCH, [enable], "branches in non-inlined callees"),
         (RECURSIVE, [enable], "recursive calls"),
         (WIDE, [enable], "expected width-one scalar activities"),
         (MIXED, [enable], "expected matching scalar f32 or f64 inputs and result"),
@@ -157,4 +192,8 @@ with tempfile.TemporaryDirectory() as directory:
                                 env=env, cwd=directory, text=True, input=source, capture_output=True)
         if (not result.returncode or diagnostic not in result.stderr
                 or "internal compiler error" in result.stderr):
-            raise SystemExit(f"Expected {diagnostic!r} for {flags}")
+            print(f"Expected {diagnostic!r} for {flags}", result.returncode,
+                  sorted(set(re.findall(r"error\[(E[0-9]{4})\]", result.stderr))))
+            failures += 1
+    if failures:
+        raise SystemExit(f"{failures} unexpected autodiff diagnostics")

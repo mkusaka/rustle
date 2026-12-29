@@ -176,6 +176,58 @@ binary=$(artifact)
 gcc-nm -u "$binary" >imports
 grep -Fq __fentry__ imports
 "$binary"
+# Only the registered compiler has the staged Host image path. Verify
+# Cargo caches an unchanged image but relinks on a same-path replacement.
+(
+    mkdir -p "$tmp/openmp/src"
+    cp Cargo.toml "$tmp/openmp/"
+    cd "$tmp/openmp"
+    export CARGO_INCREMENTAL=0
+    python3 - "$repo/tools/test-offload-query.py" <<'PYTHON' 2>fixture-log
+import runpy
+import sys
+from pathlib import Path
+fixture = runpy.run_path(sys.argv[1])
+for path, key in (("src/main.rs", "LAUNCH"), ("runtime.c", "RUNTIME"), ("host.c", "HOST_RUNTIME")):
+    Path(path).write_text(fixture[key])
+PYTHON
+    gcc -fPIC -shared host.c -o libomptarget.so 2>host-log
+    gcc -fPIC -c runtime.c -o runtime.o 2>runtime-log
+    echo 'int stub;' | gcc -fPIC -shared -x c - -o libomp.so 2>stub-log
+    image="$PWD/device image.elf"
+    for stage in initial cached replaced; do
+        if [[ $stage != cached ]]; then
+            cat libomp.so >replacement
+            printf '%s' "$stage" >>replacement
+            mv replacement "$image"
+            cp "$image" reference.elf
+        fi
+        proxy rustc --offline --target-dir "$PWD/target" --message-format=json -- \
+            -Zunstable-options -Csymbol-mangling-version=v0 "-Zoffload=Host=$image" \
+            "-Lnative=$PWD" "-Clink-arg=$PWD/runtime.o" "-Clink-arg=-Wl,-rpath,$PWD" \
+            >artifacts.jsonl 2>cargo-log
+        if ! python3 - "$stage" <<'PYTHON' 2>artifact-log
+import json
+import sys
+from pathlib import Path
+fresh = [row["fresh"] for line in Path("artifacts.jsonl").read_text().splitlines()
+         if (row := json.loads(line)).get("executable")]
+sys.exit(fresh != [sys.argv[1] == "cached"])
+PYTHON
+        then
+            echo "Unexpected Cargo OpenMP image freshness ($stage)" >&2
+            exit 1
+        fi
+        if [[ $stage != cached ]]; then
+            grep -Fq '"backend":"cranelift"' cargo-log
+            grep -Fq '"llvm":false' cargo-log
+            grep -Fq '"llvm_items":0' cargo-log
+        fi
+        binary=$(artifact 2>artifact-log)
+        LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" "$binary" >events 2>program-log
+        diff -q <(printf 'register\nunregister\n') events >/dev/null
+    done
+)
 # Share a proc macro and a target directory across both documentation formats.
 mkdir -p maker/src
 cat >>Cargo.toml <<'TOML'

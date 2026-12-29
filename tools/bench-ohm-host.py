@@ -176,11 +176,12 @@ def sample(mode, tools, source, target, phase, profile=False):
 
 
 def measure(args, work):
-    modes = ["nightly-llvm", "ohm-rustle"]
+    ohm = "ohm-rustle-driver" if args.optimized_driver else "ohm-rustle"
+    modes = ["nightly-llvm", ohm]
     hosts = {modes[0]: host(args.nightly.resolve(strict=True), None, work),
              modes[1]: host(args.driver.resolve(strict=True), args.plugin.resolve(strict=True), work)}
     if args.tuned:
-        modes.append("ohm-rustle-tuned")
+        modes.append(ohm + "-tuned")
         hosts[modes[-1]] = host(args.driver.resolve(strict=True), args.plugin.resolve(strict=True),
                                 work, args.tuned.resolve(strict=True))
     crate = archive(work, *hosts[modes[0]])
@@ -232,6 +233,7 @@ if __name__ == "__main__":
     parser.add_argument("nightly", type=Path, metavar="NIGHTLY_SEED")
     parser.add_argument("-n", "--samples", type=int, default=6, help="cold, warm and touched runs per host")
     parser.add_argument("--tuned", type=Path, help="second version-stamped Cranelift plugin for paired runs")
+    parser.add_argument("--optimized-driver", action="store_true", help="label the validated optimized driver")
     parser.add_argument("--profile", action="store_true", help="profile additional, separately compiled samples")
     args = parser.parse_args()
     if args.samples < 1:

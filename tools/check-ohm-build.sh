@@ -77,6 +77,22 @@ debug=0
 debug-assertions=false
 overflow-checks=false
 TOML
+driver_hot=()
+if [[ ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-perf-driver-* || ${RUSTLE_OHM_PERF_DRIVER:-} == 1 ]]; then
+    # Build the whole installation against one compiler ABI. Limit the
+    # optimization cost to the front-end and query paths measured on shlex.
+    # The separate backend comparison below keeps these packages unchanged.
+    driver_hot=(
+        rustc_driver rustc_driver_impl rustc_interface rustc_middle rustc_data_structures
+        rustc_query_impl rustc_incremental rustc_metadata rustc_monomorphize
+        rustc_hir_analysis rustc_hir_typeck rustc_infer rustc_trait_selection
+        rustc_mir_build rustc_mir_transform rustc_mir_dataflow rustc_borrowck
+    )
+    for crate in "${driver_hot[@]}"; do
+        printf '\n[profile.dev.package.%s]\nopt-level=2\n' "$crate" >>compiler-src/Cargo.toml
+    done
+    echo "Optimizing ${#driver_hot[@]} Ohm compiler packages for the driver comparison"
+fi
 python3 - "$tools" "$src" <<'PY'
 from pathlib import Path
 import runpy
@@ -139,7 +155,8 @@ mkdir -p "$work/compiler-lib" "$lib/lib" "$lib/codegen-backends" "$root/bin"
 ln "$out/rustc-main" "$root/bin/rustc"
 plugin="$lib/codegen-backends/librustc_codegen_cranelift-$CFG_RELEASE.so"
 paired=0
-if [[ ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-perf-* || ${RUSTLE_OHM_PERF:-} == 1 ]]; then
+if [[ ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-perf-* || ${RUSTLE_OHM_PERF:-} == 1 ]] ||
+    (( ${#driver_hot[@]} )); then
     # The second Cargo build reuses this target. Preserve an independent
     # copy of the original backend even if Cargo overwrites its output.
     paired=1
@@ -224,11 +241,13 @@ if [[ -n ${RUSTLE_STAGE0_CLIF:-} && ( ${GITHUB_ACTIONS:-} == true || $paired == 
             "$sysroot/bin/cargo" build -Zembed-metadata=no --offline "${args[@]}" "${tune[@]}" \
             -j "${JOBS:-3}" -p rustc-main -p rustc_codegen_cranelift -p rustc_codegen_rustle \
             --message-format=json-render-diagnostics >"$work/tuned.jsonl"
-        python3 - "$work/tuned.jsonl" "${hot[@]}" <<'PY'
+        python3 - "$work/tuned.jsonl" "${hot[@]}" -- "${driver_hot[@]}" <<'PY'
 import json
 import sys
 
-required = {name.replace("-", "_") for name in sys.argv[2:]}
+split = sys.argv.index("--")
+required = {name.replace("-", "_") for name in sys.argv[2:split]}
+driver = set(sys.argv[split + 1:])
 unchanged = {"rustc_driver", "rustc_codegen_rustle"}
 with open(sys.argv[1]) as records:
     for event in map(json.loads, records):
@@ -239,7 +258,9 @@ with open(sys.argv[1]) as records:
             required.remove(name)
         if name in unchanged and event["fresh"]:
             unchanged.remove(name)
-if required or unchanged:
+        if name in driver and event["fresh"] and event["profile"]["opt_level"] == "2":
+            driver.remove(name)
+if required or unchanged or driver:
     raise SystemExit("Unexpected Ohm backend profile or rebuilt driver")
 PY
         echo "Rebuilt tuned Ohm Cranelift in $((SECONDS - start)) seconds"
@@ -255,6 +276,9 @@ PY
             exit 1
         }
         perf_args=(--tuned "$tuned" --profile)
+        if (( ${#driver_hot[@]} )); then
+            perf_args+=(--optimized-driver)
+        fi
     fi
     python3 "$tools/bench-ohm-host.py" "$root" "$rustle" "$sysroot" "${perf_args[@]}" || probe_failure benchmark
     python3 "$tools/test-ohm-shlex.py" "$root" "$sysroot" || probe_failure shlex
