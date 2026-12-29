@@ -1,28 +1,50 @@
-// Intrinsics in stdarch use a mix of 8-, 32-, and 64-bit integer lanes
-// for packed byte operations. Never read padding from odd lane counts.
-sym::simd_and | sym::simd_or | sym::simd_xor
+// Keep complete 128-bit chunks in XMM registers. SSE2 supports integer
+// add/sub up to 64-bit lanes, but saturation only for bytes and words.
+// Check live bytes rather than ABI size to exclude padded, odd lane counts.
+sym::simd_and | sym::simd_or | sym::simd_xor | sym::simd_add | sym::simd_sub
+| sym::simd_saturating_add | sym::simd_saturating_sub
     if rustle_x64(fx) && ret.try_to_ptr().is_some() && ret.layout().ty.is_simd() && {
         let (n, elem) = ret.layout().ty.simd_size_and_type(fx.tcx);
-        let bytes = match elem.kind() {
+        let width = match elem.kind() {
             ty::Int(i) => i.bit_width(),
             ty::Uint(i) => i.bit_width(),
             _ => None,
-        }.map(|bits| n * (bits / 8));
-        matches!(bytes, Some(16 | 32 | 64))
+        };
+        width.is_some_and(|bits| matches!(n * (bits / 8), 16 | 32 | 64)
+            && match intrinsic {
+                sym::simd_saturating_add | sym::simd_saturating_sub => bits <= 16,
+                sym::simd_add | sym::simd_sub => bits <= 64,
+                _ => true,
+            })
     } =>
 {
     intrinsic_args!(fx, args => (x, y); intrinsic);
+    let (_, elem) = ret.layout().ty.simd_size_and_type(fx.tcx);
+    let signed = matches!(elem.kind(), ty::Int(_));
+    let chunk_ty = match fx.layout_of(elem).size.bytes() {
+        2 => types::I16X8,
+        4 => types::I32X4,
+        8 => types::I64X2,
+        _ => types::I8X16, // Includes bitwise operations on 128-bit integers.
+    };
     let a = x.force_stack(fx).0;
     let b = y.force_stack(fx).0;
     // Read all chunks before storing to a potentially overlapping return place.
     let chunks: Vec<_> = (0..ret.layout().size.bytes()).step_by(16).map(|offset| {
         let offset = offset.cast_signed();
-        let x = a.offset_i64(fx, offset).load(fx, types::I8X16, MemFlagsData::new());
-        let y = b.offset_i64(fx, offset).load(fx, types::I8X16, MemFlagsData::new());
+        let x = a.offset_i64(fx, offset).load(fx, chunk_ty, MemFlagsData::new());
+        let y = b.offset_i64(fx, offset).load(fx, chunk_ty, MemFlagsData::new());
         let value = match intrinsic {
             sym::simd_and => fx.bcx.ins().band(x, y),
             sym::simd_or => fx.bcx.ins().bor(x, y),
-            _ => fx.bcx.ins().bxor(x, y),
+            sym::simd_xor => fx.bcx.ins().bxor(x, y),
+            sym::simd_add => fx.bcx.ins().iadd(x, y),
+            sym::simd_sub => fx.bcx.ins().isub(x, y),
+            sym::simd_saturating_add if signed => fx.bcx.ins().sadd_sat(x, y),
+            sym::simd_saturating_add => fx.bcx.ins().uadd_sat(x, y),
+            sym::simd_saturating_sub if signed => fx.bcx.ins().ssub_sat(x, y),
+            sym::simd_saturating_sub => fx.bcx.ins().usub_sat(x, y),
+            _ => unreachable!(),
         };
         (offset, value)
     }).collect();

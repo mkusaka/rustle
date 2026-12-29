@@ -110,7 +110,41 @@ fn check_wide_integers() {
     }
 }
 
+fn check_packed() {
+    use std::simd::num::{SimdInt, SimdUint};
+
+    macro_rules! check {
+        ($ty:ty, $n:literal) => {{
+            let x = black_box(std::array::from_fn::<_, $n, _>(|i| {
+                if i % 2 == 0 { <$ty>::MAX } else { <$ty>::MIN }
+            }));
+            let y = black_box(std::array::from_fn(|i| (i + 1) as $ty));
+            let a = Simd::from_array(x);
+            let b = Simd::from_array(y);
+            let add = (a + b).to_array();
+            let sub = (a - b).to_array();
+            let sat_add = a.saturating_add(b).to_array();
+            let sat_sub = a.saturating_sub(b).to_array();
+            for i in 0..$n {
+                assert_eq!(add[i], x[i].wrapping_add(y[i]));
+                assert_eq!(sub[i], x[i].wrapping_sub(y[i]));
+                assert_eq!(sat_add[i], x[i].saturating_add(y[i]));
+                assert_eq!(sat_sub[i], x[i].saturating_sub(y[i]));
+            }
+        }};
+    }
+
+    check!(u8, 64);
+    check!(i8, 16);
+    check!(u16, 16);
+    check!(i16, 8);
+    check!(u32, 4);
+    check!(i64, 4);
+    check!(i16, 7); // Padding must stay outside the vectorized path.
+}
+
 fn main() {
+    check_packed();
     check_wide_integers();
     check_sign();
     check_four_lanes();
