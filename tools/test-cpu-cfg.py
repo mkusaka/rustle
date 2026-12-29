@@ -52,7 +52,7 @@ fn main() {
 def check_models(cmd, env):
     for query, expected in (
         ("stack-protector-strategies", ["all", "strong", "none"]),
-        ("relocation-models", ["pic", "default"]),
+        ("relocation-models", ["pic", "default", "static"]),
         ("tls-models", ["global-dynamic"]),
         ("code-models", ["small"]),
     ):
@@ -70,21 +70,48 @@ def check_models(cmd, env):
 pub static mut TLS: u64 = 5;
 unsafe extern "C" { static EXTERN: i32; }
 #[unsafe(no_mangle)]
-pub fn extern_ptr() -> *const i32 { &raw const EXTERN }
+pub extern "C" fn extern_ptr() -> *const i32 { &raw const EXTERN }
 #[unsafe(no_mangle)]
-pub fn tls_ptr() -> *mut u64 { &raw mut TLS }
+pub extern "C" fn tls_ptr() -> *mut u64 { &raw mut TLS }
 """
     with tempfile.TemporaryDirectory() as folder:
-        for model in ("pic", "default"):
-            subprocess.run([*cmd, "--edition=2024", "--crate-type=lib", "--emit=obj",
-                            "-Ztls-model=global-dynamic", "-Ccode-model=small",
-                            f"-Crelocation-model={model}", "-o", "model.o", "-"],
+        root = Path(folder)
+        (root / "caller.c").write_text("""
+#include <stdint.h>
+const int32_t EXTERN = 42;
+extern const int32_t *extern_ptr(void);
+extern uint64_t *tls_ptr(void);
+int main(void) {
+    if (extern_ptr() != &EXTERN || *extern_ptr() != 42 || *tls_ptr() != 5) return 1;
+    *tls_ptr() = 97;
+    return *tls_ptr() != 97;
+}
+""")
+        flags = [*cmd, "--edition=2024", "--crate-type=lib", "-Cpanic=abort",
+                 "-Ztls-model=global-dynamic", "-Ccodegen-units=1"]
+        for model in ("pic", "static", "default"):
+            subprocess.run([*flags, "--emit=obj=model.o,asm=model.s", "-Ccode-model=small",
+                            f"-Crelocation-model={model}", "-"],
                            cwd=folder, input=source, text=True, env=env, check=True, timeout=120)
-            relocs = subprocess.check_output(["readelf", "-Wr", "model.o"], cwd=folder,
-                                             text=True, env=env, timeout=30)
-            for kind, symbol in (("GOTPCREL", "EXTERN"), ("TLSGD", "TLS"), ("PLT32", "__tls_get_addr")):
-                if not re.search(rf"R_X86_64_{kind} +[0-9a-fA-F]+ +{symbol} ", relocs):
-                    raise SystemExit(f"Unexpected {model} relocation for {symbol}")
+            subprocess.run(["as", "--64", "--fatal-warnings", "model.s", "-o", "roundtrip.o"],
+                           cwd=folder, env=env, check=True, timeout=30)
+            address = "64" if model == "static" else "GOTPCREL"
+            output = "-no-pie" if model == "static" else "-pie"
+            for obj in ("model.o", "roundtrip.o"):
+                relocs = subprocess.check_output(["readelf", "-Wr", obj], cwd=folder,
+                                                 text=True, env=env, timeout=30)
+                for kind, symbol in ((address, "EXTERN"), ("TLSGD", "TLS"), ("PLT32", "__tls_get_addr")):
+                    if not re.search(rf"R_X86_64_{kind} +[0-9a-fA-F]+ +{symbol} ", relocs):
+                        raise SystemExit(f"Unexpected {model} relocation for {symbol} in {obj}")
+                subprocess.run(["gcc", "-fuse-ld=bfd", "-Wl,-z,text", output, "caller.c", obj, "-o", "caller"],
+                               cwd=folder, env=env, check=True, timeout=30)
+                subprocess.run([root / "caller"], cwd=folder, env=env, check=True, timeout=10)
+
+        bad = subprocess.run([*flags, "-Crelocation-model=static", "-Ccode-model=large",
+                              "--emit=metadata=bad.rmeta,obj=bad.o", "-"],
+                             cwd=folder, input=source, text=True, capture_output=True, env=env, timeout=60)
+        if bad.returncode != 1 or "-Ccode-model=small" not in bad.stderr or any(root.glob("bad.*")):
+            raise SystemExit("Expected an early diagnostic for static relocation with a large code model")
 
 
 def check(compiler, backend):

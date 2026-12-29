@@ -246,7 +246,52 @@ fi
 grep -Fxq 'FNDA:500,toolchain_test::number' "$tmp/doc.info"
 grep -Fxq 'BRDA:6,0,0,500' "$tmp/doc.info"
 grep -Fxq 'BRDA:6,0,1,0' "$tmp/doc.info"
-for log in doc-log default-log run-log test-log coverage-log pgo-generate-log pgo-use-log instrument-log fentry-log; do
+# Distinguish callbacks in the rustdoc-generated executable from those
+# in the Cargo-built library. Both must receive the runner's flags.
+cat >>src/lib.rs <<'RS'
+/// ```
+/// #[unsafe(no_mangle)]
+/// #[inline(never)]
+/// fn rustle_doc_snippet(value: usize) -> usize { std::hint::black_box(value) }
+/// for n in 0..137 { assert_eq!(rustle_doc_snippet(n), n); }
+/// for n in 0..233 { assert_eq!(toolchain_test::rustle_doc_library(n), n); }
+/// ```
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn rustle_doc_library(value: usize) -> usize { std::hint::black_box(value) }
+RS
+doctests=(cargo +rustle test --doc --offline --target-dir "$tmp/docs")
+LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" \
+    python3 "$repo/tools/xray.py" -o "$tmp/doc.json" -- \
+    "${doctests[@]}" >stdout 2>doc-trace-log
+grep -Fq '2 passed; 0 failed' stdout
+for mode in generate use; do
+    LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" \
+        python3 "$repo/tools/pgo.py" "$mode" "$tmp/doc.pgo" -- \
+        "${doctests[@]}" >stdout 2>"doc-pgo-$mode-log"
+    grep -Fq '2 passed; 0 failed' stdout
+done
+python3 - "$tmp/doc.json" "$tmp/doc.pgo" <<'PYTHON'
+from collections import Counter
+import json
+from pathlib import Path
+import struct
+import sys
+
+trace, profile = map(Path, sys.argv[1:])
+counts = Counter((event["name"], event["cat"]) for event in json.loads(trace.read_bytes())["traceEvents"])
+for symbol, calls in (("rustle_doc_snippet", 137), ("rustle_doc_library", 233)):
+    if counts[symbol, "entry"] != calls or counts[symbol, "return"] != calls:
+        raise SystemExit("Missing or duplicated native doctest trace callbacks")
+data = profile.read_bytes()
+if not data.startswith(b"RUSTPGO1"):
+    raise SystemExit("Unexpected native doctest profile format")
+entries = {hits for _, block, hits in struct.iter_unpack("<QQQ", data[8:]) if block == 0}
+if not {137, 233} <= entries:
+    raise SystemExit("Missing native doctest PGO entry counts")
+PYTHON
+for log in doc-trace-log doc-pgo-generate-log doc-pgo-use-log \
+        doc-log default-log run-log test-log coverage-log pgo-generate-log pgo-use-log instrument-log fentry-log; do
     grep -Fq '"backend":"cranelift"' "$log"
     grep -Fq '"llvm":false' "$log"
     grep -Fq '"llvm_items":0' "$log"

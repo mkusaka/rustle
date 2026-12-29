@@ -297,6 +297,8 @@ pub fn check_flags<'a>(
     let mut native_lto = false;
     let mut dylib_lto = false;
     let mut local_lto = false;
+    let mut static_reloc = false;
+    let mut small_code = true;
     for (i, arg) in flags.iter().enumerate() {
         if arg == "--g"
             || arg.strip_prefix('-').is_some_and(|s| {
@@ -344,6 +346,8 @@ pub fn check_flags<'a>(
         let normalized = key.replace('_', "-");
         let key = normalized.as_str();
         match key {
+            "relocation-model" => static_reloc = setting == "static",
+            "code-model" => small_code = setting == "small",
             "debuginfo" => debug = !matches!(setting, "0" | "none"),
             "split-debuginfo" => split = matches!(setting, "packed" | "unpacked"),
             _ => {}
@@ -467,6 +471,9 @@ pub fn check_flags<'a>(
         if abort && value == "panic=unwind" {
             return Err("Cranelift abort mode conflicts with panic=unwind".into());
         }
+    }
+    if static_reloc && (!small_code || !has("(rustle-static-reloc-v1)")) {
+        return Err("Static relocation needs a matching backend and small code model".into());
     }
     if (object || assembly) && (local_lto || dylib_lto) && !has("(rustle-z-output-v1)") {
         return Err("Cranelift does not support local or dylib LTO for this output".into());

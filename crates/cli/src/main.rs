@@ -686,7 +686,14 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         return Err("choose either RUSTLE_OHM_MIR or RUSTLE_TOOLCHAIN".into());
     }
 
-    let from_cargo = external && !var("CARGO").is_empty();
+    // Portable activation supplies the paired Cargo even for direct
+    // cargo-rustle commands, without a registered rustup toolchain.
+    let portable = clif
+        && selected.is_empty()
+        && var("RUSTUP_TOOLCHAIN").is_empty()
+        && !var("RUSTLE_ROOT").is_empty()
+        && !var("RUSTLE_SYSROOT").is_empty();
+    let from_cargo = (external || portable) && !var("CARGO").is_empty();
     let cargo = if from_cargo {
         PathBuf::from(var("CARGO")).canonicalize()?
     } else {

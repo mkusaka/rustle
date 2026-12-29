@@ -49,3 +49,30 @@ fn main() {
     bad = subprocess.run([*cmd, f"-Cprofile-use={profile}"], env=env, capture_output=True)
     if bad.returncode == 0 or b"Malformed Rustle profile" not in bad.stderr:
         raise SystemExit("Malformed native profile was not diagnosed")
+
+    # Multiple CGUs request one path relative to the workload's working
+    # directory. Native records must still be consumable by the normal merger.
+    env.pop("RUSTLE_PGO_DIR", None)
+    generate = [*cmd, "-Ccodegen-units=2", f"-Clink-arg={collector}"]
+    subprocess.run([*generate, "-Cprofile-generate=training files/counts"], env=env, check=True)
+    outputs = root / "training files" / "counts"
+    subprocess.run([exe], cwd=root, env=env, check=True)
+    merge(outputs, root / "compiled.pgo")
+    override = root / "override"
+    subprocess.run([exe], cwd=root, env=dict(env, RUSTLE_PGO_DIR=str(override)), check=True)
+    merge(override, root / "override.pgo")
+    if len(list(outputs.glob("regions.*"))) != 1:
+        raise SystemExit("Unexpected native training destination")
+
+    # A regular file in place of the output directory must make the
+    # workload fail visibly instead of silently discarding the profile.
+    blocked = root / "blocked"
+    blocked.write_text("keep")
+    bad = subprocess.run([exe], cwd=root, env=dict(env, RUSTLE_PGO_DIR=str(blocked)),
+                         capture_output=True)
+    if (bad.returncode != 125 or bad.stderr != b"Rustle counter output failed\n"
+            or blocked.read_text() != "keep"):
+        raise SystemExit("Invalid native training destination was not diagnosed")
+    bad = subprocess.run([*generate, "-Cprofile-generate="], env=env, capture_output=True)
+    if not bad.returncode:
+        raise SystemExit("Accepted an empty native training directory")

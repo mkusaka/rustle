@@ -8,9 +8,38 @@
 #ifdef RUSTLE_PGO
 #define __start_rustle_cov __start_rustle_pgo
 #define __stop_rustle_cov __stop_rustle_pgo
-#define OUTPUT_DIR "RUSTLE_PGO_DIR"
-#else
-#define OUTPUT_DIR "RUSTLE_COVERAGE_DIR"
+#include <errno.h>
+#include <string.h>
+#include <sys/stat.h>
+
+extern const char __start_rustle_pgo_dir[] __attribute__((weak, visibility("hidden")));
+extern const char __stop_rustle_pgo_dir[] __attribute__((weak, visibility("hidden")));
+
+// An explicit runtime directory overrides the compiled-in default. Otherwise
+// all linked training units must agree on one directory for the combined data.
+static const char *profile_dir(void) {
+    const char *dir = getenv("RUSTLE_PGO_DIR");
+    if (dir) return dir;
+    uintptr_t end = (uintptr_t)__stop_rustle_pgo_dir;
+    for (uintptr_t pos = (uintptr_t)__start_rustle_pgo_dir; pos && pos < end;) {
+        const char *path = (const char *)pos;
+        const char *nul = memchr(path, 0, end - pos);
+        if (!nul || !*path || (dir && strcmp(dir, path))) return "";
+        dir = path;
+        pos = (uintptr_t)nul + 1;
+    }
+    return dir;
+}
+
+static int make_dirs(char *path) {
+    for (char *p = path + 1; *p; ++p) {
+        if (*p != '/') continue;
+        *p = 0;
+        if (mkdir(path, 0700) && errno != EEXIST) return -1;
+        *p = '/';
+    }
+    return 0;
+}
 #endif
 
 extern uint64_t __start_rustle_cov[] __attribute__((weak, visibility("hidden")));
@@ -18,12 +47,26 @@ extern uint64_t __stop_rustle_cov[] __attribute__((weak, visibility("hidden")));
 
 __attribute__((destructor))
 static void dump_regions(void) {
-    const char *dir = getenv(OUTPUT_DIR);
-    if (!dir || !__start_rustle_cov || !__stop_rustle_cov) return;
+    if (!__start_rustle_cov || !__stop_rustle_cov) return;
+#ifdef RUSTLE_PGO
+    const char *dir = profile_dir();
+#else
+    const char *dir = getenv("RUSTLE_COVERAGE_DIR");
+#endif
+    if (!dir) return;
+    if (!*dir) goto fail;
     char path[4096];
     int length = snprintf(path, sizeof path, "%s/regions.XXXXXX", dir);
     if (length < 0 || (size_t)length >= sizeof path) goto fail;
     int fd = mkstemp(path);
+#ifdef RUSTLE_PGO
+    if (fd < 0 && errno == ENOENT) {
+        // mkstemp may have modified the template even on failure.
+        if (make_dirs(path)) goto fail;
+        memcpy(path + length - 6, "XXXXXX", 6);
+        fd = mkstemp(path);
+    }
+#endif
     if (fd < 0) goto fail;
     FILE *out = fdopen(fd, "wb");
     if (!out) goto fail;

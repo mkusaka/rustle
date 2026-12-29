@@ -249,6 +249,13 @@ Backend, sysroot and linker overrides are rejected. Keep options on the
 command line, since Rustle also rejects compiler and linker response files.
 The selected CPU affects which machines can run the generated code.
 
+On x86-64 GNU/Linux, a backend with `(rustle-static-reloc-v1)` accepts
+`-Crelocation-model=static` with the default or small code model. Imported
+data addresses use absolute relocations. Link such objects into a non-PIE
+executable with `gcc -no-pie`. Use the default PIC model for shared libraries.
+This flag controls address generation. It does not select a static C runtime.
+Quick can still compile relocation-free scalar leaves in either mode.
+
 ## Generating documentation
 
 With Cranelift selected, run `cargo rustle doc --no-deps` or
@@ -326,7 +333,7 @@ a loop stays in the same function. Build scripts can contribute events.
 Instrumentation covers emitted MIR functions, excluding naked functions
 and `#[instrument_fn = "off"]`. Prebuilt dependencies and inlined calls
 have no separate events. The collector appends each event to a private
-file and can lose events on I/O failure. Use short runs because logging
+file and exits with status 125 on I/O failure. Use short runs because logging
 changes timings and traces grow with call count. Review symbols before
 sharing. LLVM XRay sleds, runtime patching and XRay logs remain unsupported.
 
@@ -590,6 +597,31 @@ profile with the same source, compiler and optimization settings.
 ```sh
 python3 tools/pgo.py generate train.pgo -- cargo +rustle run --release
 python3 tools/pgo.py use train.pgo -- cargo +rustle build --release
+```
+
+To train on doctests, use `cargo +rustle test --doc --offline` as the command
+in both steps. The runner sends the instrumentation flags to Cargo and
+rustdoc so that both the library and the doctest executable participate.
+
+For direct rustc builds, link the collector compiled from
+`tools/native-coverage.c` with `-DRUSTLE_PGO -fPIC` and pass
+`-Zno-profiler-runtime -Cprofile-generate=DIR` with incremental compilation
+off. Pass the collector object to rustc with `-Clink-arg=collector.o`.
+The training binary embeds `DIR`. Prefer a relative path to avoid
+recording a local absolute path. At normal exit the collector resolves
+relative paths from the process's current directory, creates missing
+directories and writes native `regions.*` files. Set `RUSTLE_PGO_DIR` at
+runtime to override the embedded directory. Without an override, conflicting
+directories in linked codegen units cause exit status 125. The direct
+collector produces raw records. To convert them from the checkout root,
+substitute your output directory for `DIR` in the following example.
+
+```sh
+python3 - <<'PYTHON'
+from pathlib import Path
+from tools.pgo import merge
+merge(Path("DIR"), Path("train.pgo"))
+PYTHON
 ```
 
 The runner disables incremental compilation. Training adds an atomic

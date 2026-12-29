@@ -6,7 +6,25 @@ pub(crate) struct NativeProfile {
 }
 
 impl NativeProfile {
-    pub(crate) fn load(tcx: TyCtxt<'_>) -> Self {
+    pub(crate) fn load(tcx: TyCtxt<'_>, module: &mut dyn Module) -> Self {
+        use rustc_session::config::SwitchWithOptPath;
+
+        // Each linked CGU contributes its requested output directory once.
+        // Keep the training records independent of this runtime setting.
+        if let SwitchWithOptPath::Enabled(Some(dir)) = &tcx.sess.opts.cg.profile_generate {
+            if dir.as_os_str().is_empty() {
+                tcx.dcx().fatal("Expected a nonempty Rustle profile directory");
+            }
+            let mut bytes = dir.as_os_str().as_encoded_bytes().to_vec();
+            bytes.push(0);
+            let mut data = cranelift_module::DataDescription::new();
+            data.set_custom_section("rustle_pgo_dir");
+            data.set_align(1);
+            data.set_used(true);
+            data.define(bytes.into_boxed_slice());
+            let id = module.declare_anonymous_data(false, false).unwrap();
+            module.define_data(id, &data).unwrap();
+        }
         let Some(path) = &tcx.sess.opts.cg.profile_use else {
             return Self::default();
         };

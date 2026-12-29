@@ -31,6 +31,11 @@ env -i TMPDIR="$tmp" HOME="$tmp/home" PATH="$tmp/guard:/usr/bin:/bin" ROOT="$roo
     source "$ROOT/tools/activate-portable.sh"
     cargo rustle run --offline >result
     grep -Fxq 42 result
+    # Exercise both direct entry points with bare cargo/rustc blocked.
+    PATH="$TMPDIR/guard:$PATH" cargo-rustle run --offline >direct
+    grep -Fxq 42 direct
+    PATH="$TMPDIR/guard:$PATH" "$ROOT/bin/rustle-cli.py" run --offline >direct-python
+    grep -Fxq 42 direct-python
     cargo rustle test --offline --lib >unit
     grep -Fq "1 passed; 0 failed" unit
     cargo rustle test --offline --doc >doc

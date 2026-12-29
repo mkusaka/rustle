@@ -64,3 +64,11 @@ with tempfile.TemporaryDirectory() as tmp:
                     ("traced", "entry"), ("traced", "return")]
         if len(threads) != 3 or any(seq != expected for seq in threads.values()):
             raise SystemExit(f"Unexpected native trace events at O{level}")
+
+    # An open error or full output device must fail the command, even if
+    # another process has already contributed valid events to the trace.
+    for bad in (root / "absent", Path("/dev/full")):
+        failed = subprocess.run(["./trace"], cwd=root, timeout=30, capture_output=True,
+                                env=dict(env, RUSTLE_TRACE_FILE=str(bad)))
+        if failed.returncode != 125 or b"Rustle trace output failed" not in failed.stderr:
+            raise SystemExit("Native trace output failure was not propagated")

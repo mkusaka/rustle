@@ -42,13 +42,17 @@ def check(host, env):
             return result
 
         for step, expected in (("plain", 1), ("shifted", 1), ("annotated", 0), ("restored", 1),
-                               ("release", 1), ("global", 0)):
+                               ("release", 1), ("static", 1), ("small", 1), ("global", 0)):
             annotation = ANNOTATED if step == "annotated" else ""
             source = SOURCE.replace("fn regular", annotation + "fn regular")
             if step == "shifted":
                 source = "\n" * 75 + source
             (root / "quick.rs").write_text(source)
             flags = ["-Zpatchable-function-entry=8,3,global_records"] if step == "global" else []
+            if step in ("static", "small"):
+                flags.append("-Crelocation-model=static")
+                if step == "small":
+                    flags.append("-Ccode-model=small")
             flags += ["-Cdebuginfo=2", f"--remap-path-prefix={root}=mapped"]
             level = 3 if step == "release" else 1
             result = run(host / "bin/rustc", "--edition=2024", "quick.rs", "--sysroot",
@@ -60,6 +64,10 @@ def check(host, env):
                       if line.startswith("rustle: {")]
             if trace["llvm"] or trace["rattle_functions"] != expected:
                 raise SystemExit(f"Unexpected Quick partition after {step}")
+            if step in ("static", "small"):
+                # ET_EXEC is 2 in little-endian ELF64.
+                if (root / "quick").read_bytes()[16:18] != b"\x02\x00":
+                    raise SystemExit("Expected a non-PIE executable with static relocation")
             run("./quick")
             table = run("objdump", "-t", "quick").stdout.splitlines()
 

@@ -1,4 +1,4 @@
-"""Enable native source counters only for explicit runtime-free instrumentation."""
+"""Enable native training and profile-based block layout."""
 from pathlib import Path
 import sys
 
@@ -9,7 +9,7 @@ def change(name, old, new):
     file = src / name
     s = file.read_text()
     if s.count(old) != 1:
-        raise SystemExit(f"Unexpected coverage anchor in {name}")
+        raise SystemExit(f"Unexpected native PGO anchor in {name}")
     file.write_text(s.replace(old, new))
 
 change("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-pgo-v1)")
@@ -18,7 +18,8 @@ for flag, check in [("generate", "cg.profile_generate.enabled()"), ("use", "cg.p
            f'({check} && (!z.no_profiler_runtime || sess.opts.incremental.is_some() || '
            f'sess.opts.target_triple.to_string() != "x86_64-unknown-linux-gnu"), "-Cprofile-{flag}"),')
 anchor = "    let mut constant_pool = crate::constant::Pool::default();"
-change("driver/aot.rs", anchor, anchor + "\n    let profile = crate::base::NativeProfile::load(tcx);")
+change("driver/aot.rs", anchor,
+       anchor + "\n    let profile = crate::base::NativeProfile::load(tcx, &mut module.module);")
 for name, arg, extra in [("driver/aot.rs", "                    &mut constant_pool,", "&profile"),
                          ("driver/jit.rs", "            &mut crate::constant::Pool::default(),", "&Default::default()"),
                          ("base.rs", "    pool: &mut crate::constant::Pool,", "profile: &NativeProfile")]:

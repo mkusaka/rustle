@@ -37,10 +37,13 @@ with tempfile.TemporaryDirectory() as tmp:
     run("gcc", "-Wall", "-Wextra", "-Werror", "-fPIC", "-c",
         tools / "native-coverage.c", "-o", "collector.o")
     for opt in (0, 3):
+        # The default remaps all scopes. Explicit coverage-only remapping
+        # must work even when debug information keeps the original paths.
+        scope = ["--remap-path-scope=coverage"] if opt else []
         run(compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Cinstrument-coverage",
             "-Zno-profiler-runtime", "-Clinker=gcc", "-Clinker-features=-lld",
             "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=collector.o", "-Ccodegen-units=2",
-            f"-Copt-level={opt}", "--remap-path-prefix=" + tmp + "=/project", "probe.rs")
+            f"-Copt-level={opt}", "--remap-path-prefix=" + tmp + "=/project", *scope, "probe.rs")
         for i in (1, 2):
             run("./probe")
             lines = list(report["lcov"](root))
@@ -74,6 +77,26 @@ with tempfile.TemporaryDirectory() as tmp:
     if not {"FN:1,generic::uncalled", "FNDA:0,generic::uncalled", "FNF:1", "FNH:0"} <= set(report["lcov"](root)):
         raise SystemExit("Missing uncalled generic function")
     (root / "regions.generic").unlink()
+
+    # Debug-info remapping alone must not change the coverage path. Keep
+    # the original name private, including when the assertion fails.
+    run(compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Cinstrument-coverage",
+        "-Zno-profiler-runtime", "--crate-type=lib", "--emit=obj", "-Ccodegen-units=1",
+        "--remap-path-prefix=" + tmp + "=/project", "--remap-path-scope=debuginfo", "generic.rs")
+    run("objcopy", "--dump-section=rustle_cov=original", "generic.o", "copy.o")
+    original = list(report["read_regions"]((root / "original").read_bytes()))
+    if not original or {region[0] for region, _ in original} != {str(root / "generic.rs")}:
+        raise SystemExit("Debug remapping unexpectedly affected coverage paths")
+
+    # Exercise live code, branch spans and an unused generic function.
+    (root / "discard.rs").write_text(empty + source)
+    run(compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Cinstrument-coverage",
+        "-Zno-profiler-runtime", "-Zcoverage-options=branch,discard-all-spans-in-codegen",
+        "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
+        "-Clink-arg=collector.o", "discard.rs")
+    run("./discard")
+    if any(root.glob("regions.*")):
+        raise SystemExit("Discarded coverage spans produced native records")
 
     inline = """#[inline(always)]
 fn adjust(n: u32) -> u32 {

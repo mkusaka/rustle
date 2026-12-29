@@ -11,7 +11,7 @@ use rustc_session::{
     config::{CFProtection, FunctionReturn, InstrumentMcount, Lto, OutputType},
 };
 use rustc_structures::CrateType;
-use rustc_target::spec::{FramePointer, StackProtector};
+use rustc_target::spec::{CodeModel, FramePointer, StackProtector};
 use std::{
     collections::BTreeMap,
     env,
@@ -112,6 +112,9 @@ fn plain_codegen(s: &Session) -> bool {
     let cg = &s.opts.cg;
     let opts = &s.opts.unstable_opts;
     !cg.linker_plugin_lto.enabled()
+        // Quick leaves have no code relocations, so both PIC and static
+        // callers can use them under the default x64 small code model.
+        && matches!(s.code_model(), None | Some(CodeModel::Small))
         && cg.jump_tables
         && !s.instrument_coverage()
         && cg.force_frame_pointers == FramePointer::MayOmit

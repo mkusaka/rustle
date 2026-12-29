@@ -168,6 +168,8 @@ def check_clif_flags(flags, env, *, rustdoc=False):
     debug = split = False
     emits_code = None
     native_lto = dylib_lto = local_lto = False
+    static_reloc = False
+    small_code = True
     obj = assembly = producer = False
     for i, flag in enumerate(flags):
         if flag == "--g" or re.match(r"^-[hgOVv]*g", flag):
@@ -193,6 +195,10 @@ def check_clif_flags(flags, env, *, rustdoc=False):
             debug = setting not in ("0", "none")
         elif key == "split-debuginfo":
             split = setting in ("packed", "unpacked")
+        elif key == "relocation-model":
+            static_reloc = setting == "static"
+        elif key == "code-model":
+            small_code = setting == "small"
         if (key in ("link-arg", "link-args", "pre-link-arg", "pre-link-args")
                 and any(arg.startswith("@") for arg in setting.replace(",", " ").split())):
             raise Error("linker response files are unsupported in Cranelift flags")
@@ -256,6 +262,8 @@ def check_clif_flags(flags, env, *, rustdoc=False):
             raise Error(f"Cranelift does not support `{key}`. Remove this flag or select a compatible backend")
         if value == "panic=unwind" and env.get("RUSTLE_CLIF_PANIC") == "abort":
             raise Error("Cranelift abort mode conflicts with panic=unwind")
+    if static_reloc and (not small_code or "(rustle-static-reloc-v1)" not in markers):
+        raise Error("Static relocation needs a matching backend and small code model")
     if (obj or assembly) and (local_lto or dylib_lto) and "(rustle-z-output-v1)" not in markers:
         raise Error("Cranelift does not support local or dylib LTO for this output")
     if producer and obj and "(rustle-obj-lto-v1)" not in markers:
@@ -568,6 +576,11 @@ def configure(env, doctor=False):
         if "(ohm-" in output(env.get("CARGO", "cargo"), "-V"):
             env["RUSTLE_OHM_HYBRID"] = "1"
         print(f"rustle: using selected Cargo with {selected} rustc", file=sys.stderr)
+    elif (env.get("RUSTLE_ENGINE") == "cranelift" and env.get("RUSTLE_ROOT")
+          and env.get("RUSTLE_SYSROOT") and not env.get("RUSTUP_TOOLCHAIN")
+          and not env.get("RUSTC") and Path(env.get("CARGO", "")).is_absolute()):
+        # As in the native CLI, use the compiler paired with portable Cargo.
+        env["RUSTC"] = str(Path(env["CARGO"]).resolve().with_name("rustc"))
     compiler = env.get("RUSTC") or "rustc"
     env["RUSTC"] = compiler
     vv = output(compiler, "-vV", env=env)

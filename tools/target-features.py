@@ -25,6 +25,24 @@ replace("            internal_target_features: UnordSet::from_iter(target_featur
             } else {
                 UnordSet::from_iter(target_features)
             },""")
+replace("Cranelift version: {}", "Cranelift version: {} (rustle-static-reloc-v1)")
+anchor = "    fn init(&mut self, sess: &EarlySession) -> CodegenBackendInit {"
+replace(anchor, anchor + """
+        // Reject incompatible requests before rustc can publish metadata.
+        // EarlySession has no relocation_model or code_model accessor.
+        #[allow(rustc::bad_opt_access)]
+        let unsupported_static = sess.opts.cg.relocation_model == Some(rustc_target::spec::RelocModel::Static)
+            && !matches!(sess.opts.cg.code_model, None | Some(rustc_target::spec::CodeModel::Small));
+        if unsupported_static && sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu" {
+            sess.dcx().fatal("Rustle static relocation requires the default code model or -Ccode-model=small");
+        }
+""")
+replace('    flags_builder.set("is_pic", if jit { "false" } else { "true" }).unwrap();', """
+    // Imported data uses an absolute address in static x64 code. Local
+    // symbols can retain RIP-relative addressing in the small code model.
+    let static_x64 = sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
+        && sess.relocation_model() == rustc_target::spec::RelocModel::Static;
+    flags_builder.set("is_pic", if jit || static_x64 { "false" } else { "true" }).unwrap();""")
 replace("    let isa_builder = match sess.opts.cg.target_cpu.as_deref() {",
         "    let mut isa_builder = match sess.opts.cg.target_cpu.as_deref() {")
 replace("    match isa_builder.finish(flags) {", """

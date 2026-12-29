@@ -37,6 +37,9 @@ rustle_activate_portable() {
           CARGO_BUILD_RUSTC CARGO_BUILD_RUSTDOC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER \
           RUSTC RUSTDOC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTLE_TOOLCHAIN RUSTLE_CLIF_BACKEND \
           RUSTLE_OHM_MIR RUSTLE_MODE RUSTLE_DRIVER RUSTLE_RESIDENT RUSTLE_PYTHON RUSTUP_TOOLCHAIN_SOURCE
+    # Direct cargo-rustle commands have no parent Cargo to set this.
+    # Keep the exact host selected above, including out-of-tree builds.
+    export CARGO="$host/bin/cargo"
     export RUSTLE_ROOT="$repo" RUSTLE_ENGINE=cranelift
     export RUSTLE_MIR_ADAPTER="$repo/target/tools/rustle-mir-adapter"
     export RUSTLE_BACKEND="$product/librustc_codegen_rustle.so" RUSTLE_SYSROOT="$product/sysroot"

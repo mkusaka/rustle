@@ -139,6 +139,12 @@ fn native_regions(
     include: impl Fn(mir::coverage::BasicCoverageBlock) -> bool,
 ) {
     use mir::coverage::{MappingKind, START_BCB};
+    // The compiler's discard test must cover both live virtual counters
+    // and zero-count mappings emitted by the dead-code CGU.
+    let options = &tcx.sess.opts.unstable_opts.coverage_options;
+    if options.discard_all_spans_in_codegen {
+        return;
+    }
     // START_BCB has no predecessors. Its virtual counter executes exactly
     // once per invocation, even when a loop backedge hits the same line.
     // There can be several mappings for it but only one function record.
@@ -187,7 +193,7 @@ fn native_region(tcx: TyCtxt<'_>, record: &mut Vec<u8>, span: Span, kind: Region
     let rustc_span::FileName::Real(source) = &file.name else {
         return;
     };
-    let (directory, path) = source.embeddable_name(RemapPathScopeComponents::DEBUGINFO);
+    let (directory, path) = source.embeddable_name(RemapPathScopeComponents::COVERAGE);
     let filename = directory.join(path);
     let filename = filename.as_os_str().as_encoded_bytes();
     // Zero-based UTF-8 byte columns, one-based line numbers.
