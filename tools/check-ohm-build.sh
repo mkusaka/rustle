@@ -303,6 +303,14 @@ PY
     fi
     python3 "$tools/bench-ohm-host.py" "$root" "$rustle" "$sysroot" "${perf_args[@]}" || probe_failure benchmark
     python3 "$tools/test-ohm-shlex.py" "$root" "$sysroot" || probe_failure shlex
+    if [[ ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-language-* ]]; then
+        archive="$work/rustc-nightly-src.tar.xz"
+        curl -fsSL --connect-timeout 20 --speed-limit 1024 --speed-time 45 --max-time 1200 \
+            --retry 3 --retry-max-time 1800 \
+            https://static.rust-lang.org/dist/2026-11-13/rustc-nightly-src.tar.xz -o "$archive"
+        python3 "$tools/test-rust-run-pass.py" "$archive" --auxiliary \
+            --ohm "$root" --control-host "$sysroot" || probe_failure language
+    fi
     if [[ ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-crates-* ]]; then
         # The comparison compiler must stay outside isolated seed builds.
         for package in shlex cfg-if autocfg rustc-demangle rustfilt clru aho-corasick memchr; do

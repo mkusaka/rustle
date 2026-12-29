@@ -432,7 +432,7 @@ def normalize_thread_ids(stderr):
 
 
 def build_and_run(root, command, env):
-    label = "nightly" if command[0] == "cargo" else "rustle"
+    label = "nightly" if "rustle" not in command else "rustle"
     build = subprocess.run([*command, "build", "--offline", "--locked", "--message-format=json"],
                            cwd=root, env=env, capture_output=True, timeout=180)
     if build.returncode:
@@ -446,7 +446,7 @@ def build_and_run(root, command, env):
     return (result.stdout, normalize_thread_ids(result.stderr)), build.stderr
 
 
-def compare(case, sources, host, product):
+def compare(case, sources, host, product, stock=None):
     name, _, revision = case.partition(":")
     source = sources["ui/" + name]
     year, flags = options(source, revision)
@@ -480,14 +480,31 @@ def compare(case, sources, host, product):
                        CARGO_PROFILE_DEV_DEBUG="0")
         logs = root / "logs"
         logs.mkdir()
-        env = environment(host, product, False)
+        command = ["cargo", AUDIT["NIGHTLY"]]
+        if stock:
+            target = "x86_64-unknown-linux-gnu"
+            command = [stock / "bin/cargo"]
+            control = dict(PATH=f"{stock}/bin:/usr/bin:/bin", HOME=str(root),
+                           CARGO_HOME=str(root / "nightly-home"), LC_ALL="C",
+                           RUSTC=str(stock / "bin/rustc"), CARGO_TARGET_DIR=str(root / "control"),
+                           CARGO_INCREMENTAL="0", CARGO_PROFILE_DEV_DEBUG="0",
+                           LD_LIBRARY_PATH=f"{stock}/lib:{stock}/lib/rustlib/{target}/lib")
+            # Exercise the installed cargo-rustle command, including its
+            # own backend selection. Do not inherit the bootstrap wrapper.
+            env = dict(PATH=f"{host}/bin:/usr/bin:/bin", HOME=str(root),
+                       CARGO_HOME=str(root / "ohm-home"), LC_ALL="C", RUSTC_BOOTSTRAP="1",
+                       RUSTLE_TRACE="1", CARGO_PROFILE_DEV_DEBUG="0",
+                       LD_LIBRARY_PATH=f"{host}/lib:{host}/lib/rustlib/{target}/lib")
+        else:
+            env = environment(host, product, False)
         env.update(CARGO_INCREMENTAL="0", LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(logs / "loader"))
         if case in AUXILIARY and name.startswith(("abi/", "macros/")):
             build_helpers(root, sources["auxiliary/rust_test_helpers.c"], env)
             flags.append("-Lnative=.")
         if flags:
             control["RUSTFLAGS"] = env["RUSTFLAGS"] = " ".join(flags)
-        expected, _ = build_and_run(root, ["cargo", AUDIT["NIGHTLY"]], control)
+        control["RUSTFLAGS"] = " ".join([*flags, "-Zcodegen-backend=llvm"])
+        expected, _ = build_and_run(root, command, control)
         actual, diagnostics = build_and_run(root, [host / "bin/cargo", "rustle"], env)
         AUDIT["audit_loader"](logs, True)
         traces = [json.loads(line[8:]) for line in diagnostics.splitlines() if line.startswith(b"rustle: {")]
@@ -505,7 +522,19 @@ def main():
     parser.add_argument("--portable", type=Path, default=ROOT / "target/portable")
     parser.add_argument("--auxiliary", action="store_true",
                         help="also run C ABI, minisimd and assembly revision tests")
+    parser.add_argument("--ohm", type=Path, help="installed Ohm driver with cargo-rustle")
+    parser.add_argument("--control-host", type=Path, help="pinned LLVM nightly for --ohm")
     opts = parser.parse_args()
+    if bool(opts.ohm) != bool(opts.control_host):
+        parser.error("--ohm and --control-host must be used together")
+    host = (opts.ohm or opts.host).resolve()
+    stock = None
+    if opts.ohm:
+        stock = opts.control_host.resolve()
+        probe = runpy.run_path(str(ROOT / "tools/bench-ohm-host.py"))["host"]
+        with tempfile.TemporaryDirectory() as folder:
+            probe(host, host / "lib/rustle/librustc_codegen_rustle.so", Path(folder))
+            probe(stock, None, Path(folder))
     cases = CASES + list(MODULES) + (AUXILIARY if opts.auxiliary else [])
     try:
         sources = read_cases(opts.archive, cases)
@@ -516,7 +545,7 @@ def main():
     passed = quick = 0
     for name in cases:
         try:
-            quick += compare(name, sources, opts.host.resolve(), opts.portable.resolve())
+            quick += compare(name, sources, host, opts.portable.resolve(), stock)
         except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
             reason = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
             print(f"FAILED {name}: {reason}", flush=True)
@@ -524,6 +553,7 @@ def main():
             passed += 1
             print(f"ok {name}", flush=True)
     print(json.dumps(dict(suite="rust-ui-run-pass", cases=len(cases), passed=passed,
+                          compiler="ohm" if stock else "portable",
                           failed=len(cases) - passed, quick_functions=quick)))
     if passed != len(cases):
         raise SystemExit(1)
