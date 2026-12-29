@@ -229,14 +229,6 @@ def simd(root):
         "avx.movmsk.ps.256": "vmovmskps eax, ymm0",
         "avx.movmsk.pd.256": "vmovmskpd eax, ymm0",
         "avx2.pmovmskb": "vpmovmskb eax, ymm0",
-        "sse2.pslli.w": "movd xmm1, edx; psllw xmm0, xmm1",
-        "sse2.psrli.w": "movd xmm1, edx; psrlw xmm0, xmm1",
-        "sse2.psrai.w": "movd xmm1, edx; psraw xmm0, xmm1",
-        "sse2.pslli.q": "movd xmm1, edx; psllq xmm0, xmm1",
-        "sse2.psrli.q": "movd xmm1, edx; psrlq xmm0, xmm1",
-        "sse2.psrli.d": "movd xmm1, edx; psrld xmm0, xmm1",
-        "sse2.psrai.d": "movd xmm1, edx; psrad xmm0, xmm1",
-        "sse2.pslli.d": "movd xmm1, edx; pslld xmm0, xmm1",
         "sse41.insertps": "insertps xmm0, xmm1",
         "sse41.dppd": "dppd xmm0, xmm1",
         "sse41.dpps": "dpps xmm0, xmm1",
@@ -248,6 +240,11 @@ def simd(root):
         "sse2.cvtsi642sd": "cvtsi2sd xmm0, rdx",
         "sse2.cvtss2sd": "cvtss2sd xmm0, xmm1",
         "sse2.cvtsd2ss": "cvtsd2ss xmm0, xmm1",
+        # These multiplies widen only the even dwords to full qword products.
+        "sse2.pmulu.dq": "pmuludq xmm0, xmm1",
+        "sse41.pmuldq": "pmuldq xmm0, xmm1",
+        "avx2.pmulu.dq": "vpmuludq ymm0, ymm0, ymm1",
+        "avx2.pmul.dq": "vpmuldq ymm0, ymm0, ymm1",
         # Packed conversions may change register width. In particular
         # VCVTPD2PS consumes all four doubles but produces only an XMM.
         "sse2.cvtdq2ps": "cvtdq2ps xmm0, xmm0",
@@ -311,6 +308,19 @@ def simd(root):
         for suffix in ("ss", "ps"):
             controls[f"sse.{op}.{suffix}"] = 'Packed("sse", 1, 4, 32, true)'
         controls[f"avx.{op}.ps.256"] = 'Packed("avx", 1, 8, 32, true)'
+    # These "immediate" spellings also accept dynamic i32 counts.
+    # The low 64 bits of XMM1 must contain the zero-extended count.
+    for width, feature in ((128, "sse2"), (256, "avx2")):
+        for suffix, bits in (("w", 16), ("d", 32), ("q", 64)):
+            for shift in ("psll", "psrl", "psra"):
+                if shift == "psra" and bits == 64:
+                    continue
+                name = f"{feature}.{shift}i.{suffix}"
+                if width == 128:
+                    operations[name] = f"movd xmm1, edx; {shift}{suffix} xmm0, xmm1"
+                else:
+                    operations[name] = f"vmovd xmm1, edx; v{shift}{suffix} ymm0, ymm0, xmm1"
+                controls[name] = f'Shift("{feature}", {width // bits}, {bits})'
     # Generic comparisons lose the distinction between quiet and signaling NaNs.
     for size in ("ss", "sd", "ps", "pd"):
         isa = "sse" if size.endswith("s") else "sse2"
@@ -492,22 +502,39 @@ def simd(root):
         operations[name] = f"vsqrt{packed} ymm0, ymm0"
         controls[name] = f'Packed("avx", 1, {256 // bits}, {bits}, true)'
 
-    # Older stdarch bindings use direct horizontal arithmetic intrinsics.
+    # Older stdarch bindings use direct packed arithmetic intrinsics.
     # Keep the ISA and exact lane shape beside each fixed-width instruction.
     # The SSSE3 names without .128 refer to MMX, not XMM registers.
     for width, fp, integer in ((128, "sse3", "ssse3"), (256, "avx", "avx2")):
-        def horizontal(feature, suffix, mnemonic, bits, floating):
-            name = f"{feature}.{suffix}"
+        def packed_binary(feature, suffix, mnemonic, bits, floating):
+            name = f"{feature.replace('.', '')}.{suffix}"
             if width == 128:
                 operations[name] = f"{mnemonic} xmm0, xmm1"
             else:
                 operations[name] = f"v{mnemonic} ymm0, ymm0, ymm1"
             controls[name] = f'Packed("{feature}", 2, {width // bits}, {bits}, {floating})'
 
+        for op in ("padds", "paddus", "psubs", "psubus"):
+            isa = "sse2" if width == 128 else "avx2"
+            for suffix, bits in (("b", 8), ("w", 16)):
+                packed_binary(isa, f"{op}.{suffix}", op + suffix, bits, "false")
+
+        # SSE4.1 fills the signedness/width combinations missing in SSE2.
+        # Its older LLVM names omit the dot before the lane width.
+        for op in ("pmin", "pmax"):
+            for sign in ("s", "u"):
+                for suffix, bits in (("b", 8), ("w", 16), ("d", 32)):
+                    mnemonic = op + sign + suffix
+                    if width == 128 and sign + suffix not in ("ub", "sw"):
+                        packed_binary("sse4.1", mnemonic, mnemonic, bits, "false")
+                    else:
+                        isa = "sse2" if width == 128 else "avx2"
+                        packed_binary(isa, f"{op}{sign}.{suffix}", mnemonic, bits, "false")
+
         for op in ("hadd", "hsub", "addsub"):
             for suffix, bits in (("ps", 32), ("pd", 64)):
                 name = f"{op}.{suffix}" + (".256" if width == 256 else "")
-                horizontal(fp, name, op + suffix, bits, "true")
+                packed_binary(fp, name, op + suffix, bits, "true")
         # VFMADDSUB213 computes (a * b) - c on even lanes and
         # (a * b) + c on odd lanes, rounding once for either result.
         reg = "xmm" if width == 128 else "ymm"
@@ -519,7 +546,7 @@ def simd(root):
         for op in ("phadd", "phsub"):
             for suffix, bits in (("w", 16), ("sw", 16), ("d", 32)):
                 name = f"{op}.{suffix}" + (".128" if width == 128 else "")
-                horizontal(integer, name, op + suffix, bits, "false")
+                packed_binary(integer, name, op + suffix, bits, "false")
     if any(f'"llvm.x86.{name}"' in text for name in operations):
         raise SystemExit("Unexpected hardware SIMD lowering, check compiler revision")
     arms = []
@@ -534,6 +561,7 @@ def simd(root):
         Plain, Mask, MaskRound, MaskSae, Load, Store, Byte, Compare, Current, Sae, Round,
         // Feature, argument count, lanes, lane bits, floating point.
         Packed(&'static str, usize, u64, u64, bool),
+        Shift(&'static str, u64, u64),
     }
     let (op, mode) = match intrinsic {
 """ + "\n".join(arms) + r"""
@@ -556,6 +584,10 @@ def simd(root):
             let (len, elem) = ty.simd_size_and_type(fx.tcx);
             len == lanes && int32(elem)
         };
+        let qwords = |ty: Ty<'tcx>, lanes| ty.is_simd() && {
+            let (len, elem) = ty.simd_size_and_type(fx.tcx);
+            len == lanes && (elem == fx.tcx.types.i64 || elem == fx.tcx.types.u64)
+        };
         let bytes = |ty: Ty<'tcx>, lanes| ty.is_simd() && {
             let (len, elem) = ty.simd_size_and_type(fx.tcx);
             len == lanes && (elem == fx.tcx.types.i8 || elem == fx.tcx.types.u8)
@@ -564,21 +596,6 @@ def simd(root):
             "llvm.x86.sse.cvtsi2ss" | "llvm.x86.sse2.cvtsi2sd" => 32,
             "llvm.x86.sse.cvtsi642ss" | "llvm.x86.sse2.cvtsi642sd" => 64,
             _ => 0,
-        };
-        let shift_width = match intrinsic {
-            "llvm.x86.sse2.pslli.w" | "llvm.x86.sse2.psrli.w" | "llvm.x86.sse2.psrai.w" => 16,
-            "llvm.x86.sse2.pslli.d" | "llvm.x86.sse2.psrli.d" | "llvm.x86.sse2.psrai.d" => 32,
-            "llvm.x86.sse2.pslli.q" | "llvm.x86.sse2.psrli.q" => 64,
-            _ => 0,
-        };
-        let ints = |ty: Ty<'tcx>| ty.is_simd() && {
-            let (len, elem) = ty.simd_size_and_type(fx.tcx);
-            match shift_width {
-                16 => len == 8 && (elem == fx.tcx.types.i16 || elem == fx.tcx.types.u16),
-                32 => len == 4 && int32(elem),
-                64 => len == 2 && (elem == fx.tcx.types.i64 || elem == fx.tcx.types.u64),
-                _ => false,
-            }
         };
         let arg = |i: usize| fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx));
         let result = ret.layout().ty;
@@ -634,6 +651,10 @@ def simd(root):
                 args.len() == 2 && wide_floats(arg(0)) && int32(arg(1)) && wide_floats(result),
             "llvm.x86.avx.round.pd.256" =>
                 args.len() == 2 && wide_doubles(arg(0)) && int32(arg(1)) && wide_doubles(result),
+            "llvm.x86.sse2.pmulu.dq" | "llvm.x86.sse41.pmuldq" =>
+                args.len() == 2 && dwords(arg(0), 4) && dwords(arg(1), 4) && qwords(result, 2),
+            "llvm.x86.avx2.pmulu.dq" | "llvm.x86.avx2.pmul.dq" =>
+                args.len() == 2 && dwords(arg(0), 8) && dwords(arg(1), 8) && qwords(result, 4),
             "llvm.x86.sse2.cvtdq2ps" =>
                 args.len() == 1 && dwords(arg(0), 4) && floats(result),
             "llvm.x86.sse2.cvtdq2pd" =>
@@ -652,9 +673,14 @@ def simd(root):
                 args.len() == 1 && wide_doubles(arg(0)) && floats(result),
             "llvm.x86.avx2.pmovmskb" =>
                 args.len() == 1 && bytes(arg(0), 32) && int32(result),
-            _ if shift_width != 0 =>
-                args.len() == 2 && ints(arg(0)) && int32(arg(1)) && ints(result),
             _ => match mode {
+                Mode::Shift(_, lanes, bits) => {
+                    let fits = |ty: Ty<'tcx>| ty.is_simd() && {
+                        let (n, elem) = ty.simd_size_and_type(fx.tcx);
+                        n == lanes && elem.is_integral() && fx.layout_of(elem).size.bits() == bits
+                    };
+                    args.len() == 2 && fits(arg(0)) && int32(arg(1)) && fits(result)
+                }
                 Mode::Packed(_, arity, lanes, bits, floating) => {
                     let fits = |ty: Ty<'tcx>| ty.is_simd() && {
                         let (n, elem) = ty.simd_size_and_type(fx.tcx);
@@ -671,7 +697,7 @@ def simd(root):
         }
         // Honor both crate flags and the enclosing function's features.
         let required = match intrinsic {
-            "llvm.x86.sse41.dpps" | "llvm.x86.sse41.dppd"
+            "llvm.x86.sse41.pmuldq" | "llvm.x86.sse41.dpps" | "llvm.x86.sse41.dppd"
             | "llvm.x86.sse41.round.ss" | "llvm.x86.sse41.round.sd"
             | "llvm.x86.sse41.round.ps" | "llvm.x86.sse41.round.pd" => Some("sse4.1"),
             "llvm.x86.avx.cmp.ps.256" | "llvm.x86.avx.cmp.pd.256" | "llvm.x86.avx.dp.ps.256"
@@ -679,9 +705,10 @@ def simd(root):
             | "llvm.x86.avx.movmsk.ps.256" | "llvm.x86.avx.movmsk.pd.256"
             | "llvm.x86.avx.cvtdq2.ps.256" | "llvm.x86.avx.cvtdq2.pd.256"
             | "llvm.x86.avx.cvt.ps2.pd.256" | "llvm.x86.avx.cvt.pd2.ps.256" => Some("avx"),
-            "llvm.x86.avx2.pmovmskb" => Some("avx2"),
+            "llvm.x86.avx2.pmovmskb" | "llvm.x86.avx2.pmulu.dq"
+            | "llvm.x86.avx2.pmul.dq" => Some("avx2"),
             _ => match mode {
-                Mode::Packed(feature, ..) => Some(feature),
+                Mode::Packed(feature, ..) | Mode::Shift(feature, ..) => Some(feature),
                 _ => None,
             },
         };
@@ -693,7 +720,7 @@ def simd(root):
         let memory = matches!(mode, Mode::Store | Mode::Load);
         let masked = memory || matches!(mode, Mode::Mask | Mode::MaskSae | Mode::MaskRound);
         let mut prefix = "";
-        let (args, suffix) = if memory || matches!(mode, Mode::Plain | Mode::Mask | Mode::Packed(..)) {
+        let (args, suffix) = if memory || matches!(mode, Mode::Plain | Mode::Mask | Mode::Packed(..) | Mode::Shift(..)) {
             (args, String::new())
         } else {
             let (imm, args) = args.split_last().unwrap();
@@ -735,7 +762,7 @@ def simd(root):
         for (i, arg) in args.iter().enumerate() {
             let (reg, addr) = [(Reg::ax, "rax"), (Reg::dx, "rdx"), (Reg::si, "rsi")][i];
             let value = codegen_operand(fx, &arg.node);
-            if i == 1 && (shift_width != 0 || scalar_int != 0) {
+            if i == 1 && (matches!(mode, Mode::Shift(..)) || scalar_int != 0) {
                 // Preserve the entire register input, including dynamic
                 // shift counts above 255 and signed 64-bit conversion inputs.
                 operands.push(input(reg, value.load_scalar(fx)));
@@ -1858,6 +1885,11 @@ fn main() {{ unsafe {{ std::hint::black_box(classify(1., {mask})); }} }}
             ("sse41.dpps", "(x: F, y: F) -> F", "f, F([0.; 4])"),
             ("avx.min.pd.256", "(x: F, y: F) -> F", "f, F([0.; 4])"),
             ("sse.rsqrt.ps", "(x: W) -> F", "w"),
+            ("sse2.pmulu.dq", "(x: W, y: W) -> W", "w, W([0; 4])"),
+            ("avx2.pmul.dq", "(x: W, y: W) -> W", "w, W([0; 4])"),
+            ("sse2.padds.w", "(x: W, y: W) -> W", "w, W([0; 4])"),
+            ("sse41.pmaxud", "(x: W, y: W) -> F", "w, W([0; 4])"),
+            ("avx2.pminu.d", "(x: W, y: W) -> W", "w, W([0; 4])"),
             ("sse.add.ss", "(x: F) -> F", "f"),
             ("sse.div.ss", "(x: F, y: W) -> F", "f, w"),
             ("sse2.mul.sd", "(x: F, y: F) -> F", "f, F([1.; 4])"),
@@ -1892,6 +1924,9 @@ fn main() {{ unsafe {{ std::hint::black_box(classify(1., {mask})); }} }}
             ("sse3.hsub.pd", "(x: F, y: W) -> F", "f, w"),
             ("sse3.hadd.ps", "(x: F) -> F", "f"),
             ("sse3.hadd.ps", "(x: F, y: W) -> F", "f, w"),
+            ("avx2.pslli.d", "(x: W, n: i32) -> W", "w, 1"),
+            ("avx2.psrai.w", "(x: W, n: i32) -> W", "w, 1"),
+            ("avx2.psrli.q", "(x: W, n: i32) -> W", "w, 1"),
             ("sse2.pslli.w", "(x: W, n: i32) -> W", "w, 3"),
             ("sse2.psrli.q", "(x: W, n: i32) -> W", "w, 3"),
             ("sse2.psrli.d", "(x: W, n: i8) -> W", "w, 3"),
@@ -1945,6 +1980,27 @@ pub fn probe(a: V) -> i32 {{ unsafe {{ mask(a) }} }}
                 asm = subprocess.check_output(["objdump", "-d", "mask.o"], cwd=folder, text=True)
                 if opcode not in asm:
                     raise SystemExit(f"Missing native {name} instruction at O{level}")
+
+        # Dynamic counts stay 32-bit even for the legacy "immediate" names.
+        name = "llvm.x86.avx2.pslli.d"
+        source = '''
+#![feature(link_llvm_intrinsics, repr_simd, simd_ffi)]
+#![allow(internal_features, improper_ctypes)]
+#[repr(simd)] pub struct V([i32; 8]);
+unsafe extern "llvm-intrinsic" {
+    #[link_name="llvm.x86.avx2.pslli.d"] fn shift(x: V, n: i32) -> V;
+}
+#[unsafe(no_mangle)]
+pub fn probe(x: V, n: i32) -> V { unsafe { shift(x, n) } }
+'''
+        flags = ("--crate-type=lib", "-Ctarget-cpu=x86-64", "-Ctarget-feature=-avx2")
+        reject(name, source, f"error: {name} requires target feature avx2", flags)
+        code = source.replace("pub fn probe", '#[target_feature(enable="avx2")] pub fn probe')
+        subprocess.run([*cmd, "--edition=2024", *flags, "--emit=obj", "-o", "shift.o", "-"],
+                       env=env, cwd=folder, input=code, text=True, check=True)
+        asm = subprocess.check_output(["objdump", "-d", "-M", "intel", "shift.o"], cwd=folder, text=True)
+        if "vpslld ymm0,ymm0,xmm1" not in " ".join(asm.split()):
+            raise SystemExit("Missing dynamic AVX2 shift")
 
         # The same 128-bit name supports legacy and AVX-only predicates.
         # Check the boundary with crate-wide AVX disabled.
@@ -2043,6 +2099,7 @@ pub fn probe(a: Input) -> Output {{ unsafe {{ unary(a) }} }}
 
         # Compile on every host. Runtime tests guard execution with CPUID.
         for feature, suffix, lanes in (
+            ("sse4.1", "pminud", "u32; 4"), ("avx2", "paddus.b", "u8; 32"),
             ("sse3", "hadd.ps", "f32; 4"), ("sse3", "hadd.pd", "f64; 2"),
             ("sse3", "hsub.ps", "f32; 4"), ("sse3", "hsub.pd", "f64; 2"),
             ("sse3", "addsub.ps", "f32; 4"), ("avx", "hadd.ps.256", "f32; 8"),
@@ -2050,7 +2107,7 @@ pub fn probe(a: Input) -> Output {{ unsafe {{ unary(a) }} }}
             ("fma", "vfmaddsub.ps", "f32; 4"), ("fma", "vfmaddsub.pd", "f64; 2"),
             ("fma", "vfmaddsub.ps.256", "f32; 8"), ("fma", "vfmaddsub.pd.256", "f64; 4"),
         ):
-            name = f"llvm.x86.{feature}.{suffix}"
+            name = f"llvm.x86.{feature.replace('.', '')}.{suffix}"
             params, values = ("a: F, b: F, c: F", "a, b, c") if feature == "fma" else ("a: F, b: F", "a, b")
             source = f'''
 #![feature(link_llvm_intrinsics, simd_ffi, repr_simd)]
@@ -2199,7 +2256,7 @@ pub fn nearest(x: [{lane}; 4]) -> [{lane}; 4] {{
 }}
 """)
 
-        direct = ("direct-reductions", "x86-direct", "x86-arithmetic", "direct-floats", "direct-casts", "direct-overflow", "direct-shifts", "direct-cmp", "direct-fixed",
+        direct = ("direct-reductions", "x86-direct", "x86-arithmetic", "x86-shift", "x86-packed", "direct-floats", "direct-casts", "direct-overflow", "direct-shifts", "direct-cmp", "direct-fixed",
                   "generic-floats", "funnel-shifts", "core-apis", "collections-apis")
         for test in (*direct, "simd", "vnni", "x86-bits", "neconvert",
                      "x86-hardware", "simd-generic", "simd-extended"):

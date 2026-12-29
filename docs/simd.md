@@ -60,6 +60,25 @@ with `#[target_feature(enable = "sse3")]` behind a runtime feature check,
 or use `-Ctarget-feature=+sse3` for a deployment that guarantees SSE3.
 Without either feature setting the compiler rejects the call.
 
+Legacy packed integer operations include signed and unsigned saturating
+addition and subtraction on byte and word lanes (SSE2 and AVX2). Minima
+and maxima support byte, word and dword lanes. For 128-bit vectors,
+unsigned bytes and signed words use SSE2, and the other combinations use
+SSE4.1. The [packed arithmetic fixture](../tools/test-x86-packed.rs)
+checks these operations against scalar Rust at both vector widths.
+
+Widening multiplies read the even 32-bit lanes of both inputs and write
+the full 64-bit products. SSE2 `pmulu.dq` and AVX2 `pmulu.dq` interpret
+the inputs as unsigned. SSE4.1 `pmuldq` and AVX2 `pmul.dq` use signed
+inputs. The 128-bit forms return two lanes and the 256-bit forms four.
+
+The AVX2 scalar-count shifts use `llvm.x86.avx2.pslli.{w,d,q}`,
+`psrli.{w,d,q}` and `psrai.{w,d}` with 256-bit data. Like the SSE2 forms
+they accept a dynamic 32-bit count. Counts at least as large as a lane's
+width produce zero for logical shifts and sign-fill arithmetic right
+shifts. The [shift fixture](../tools/test-x86-shift.rs) covers both vector
+widths, including counts of 256, 257 and negative bit patterns.
+
 For 128-bit floating comparisons, predicates 0 through 7 use the baseline
 SSE or SSE2 instructions. Predicates 8 through 31 require AVX on the
 enclosing function, even when the intrinsic name starts with `sse` or

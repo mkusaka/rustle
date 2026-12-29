@@ -307,7 +307,27 @@ fn maxsq(x: f32, y: f32) -> f32 {
     if x >= y { x*x } else { y*y }
 }
 
+#[autodiff_reverse(rindex, Duplicated, Const, Active)]
+fn array_pick(x: &[f32; 3], n: usize) -> f32 { x[n] }
+
+#[autodiff_forward(findex, 2, Dual, Const, Dual)]
+fn lookup(x: &[f64; 3], n: usize) -> f64 { x[n] * x[n] }
+
 fn main() {
+    let a = black_box([2., 3., 4.]);
+    if std::env::args().nth(1).as_deref() == Some("bounds") {
+        black_box(rindex(&a, &mut [0.; 3], black_box(3), 1.));
+        return;
+    }
+    for i in 0..3 {
+        let mut dx = [1., 2., 3.];
+        let mut expected = dx;
+        expected[i] += f32::INFINITY;
+        assert_eq!(rindex(&a, &mut dx, black_box(i), f32::INFINITY), a[i]);
+        assert_eq!(dx, expected);
+    }
+    assert_eq!(findex(&[2., 3., 4.], &[f64::NAN, 4., 5.], &[1., -2., 3.],
+                       black_box(1)), [9., 24., -12.]);
     if std::env::args_os().nth(1).is_some() {
         assert_eq!(dwrap(black_box(3.), 4., black_box(255)), (6., 8.));
         return;
@@ -542,12 +562,6 @@ fn main() {
 }
 """
 
-DYNAMIC_INDEX = HEADER + """
-#[autodiff_reverse(df, Duplicated, Const, Active)]
-fn f(x: &[f32; 3], n: usize) -> f32 { x[n] }
-fn main() { black_box(df(&[2.; 3], &mut [0.; 3], black_box(1), 1.)); }
-"""
-
 MIXED_TUPLE = HEADER + """
 #[autodiff_reverse(df, Duplicated, Active)]
 fn f(x: &(f64, f32)) -> f64 { x.0 }
@@ -629,6 +643,10 @@ with tempfile.TemporaryDirectory() as directory:
             raise SystemExit(f"Autodiff compilation failed at level {opt}")
         if subprocess.run([exe], cwd=directory, env=env, capture_output=True).returncode:
             raise SystemExit(f"Unexpected autodiff output at level {opt}")
+        bounds = subprocess.run([exe, "bounds"], cwd=directory, env=env, timeout=15,
+                                capture_output=True)
+        if not bounds.returncode or b"index out of bounds: the len is 3 but the index is 3" not in bounds.stderr:
+            raise SystemExit("Missing dynamic array bounds panic")
         update = subprocess.run([exe, "overflow"], cwd=directory, env=env, timeout=15,
                                 capture_output=True)
         if opt == "0":
@@ -668,7 +686,6 @@ with tempfile.TemporaryDirectory() as directory:
         (DYNAMIC, [enable], "expected a known primal function"),
         (MULTIPLE_OUTPUTS, [enable], "expected one mutable output reference"),
         (FORWARD_MUTATION, [enable], "expected an unprojected local"),
-        (DYNAMIC_INDEX, [enable], "expected matching scalar f32 or f64 inputs and result"),
         (MIXED_TUPLE, [enable], "expected matching scalar f32 or f64 inputs and result"),
         (MUTATION, [enable], "expected an unprojected local"),
         (NO_ACTIVE, [enable], "reverse mode requires an Active input"),

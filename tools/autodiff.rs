@@ -315,7 +315,7 @@ fn reference_input<'tcx>(tcx: TyCtxt<'tcx>, arg: Ty<'tcx>, ty: Ty<'tcx>) -> bool
 
 fn read<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>,
-    locals: &[Option<ScalarValue>], fields: &[Vec<ScalarValue>],
+    locals: &[Option<ScalarValue>], fields: &[Vec<ScalarValue>], graph: &mut Graph,
     op: &Operand<'tcx>, ty: Ty<'tcx>,
 ) -> Option<ScalarValue> {
     if op.ty(body, fx.tcx) != ty {
@@ -327,7 +327,27 @@ fn read<'tcx>(
             let values = fields.get(p.local.index())?;
             let index = match p.projection[1] {
                 PlaceElem::Field(index, _) => index.index(),
-                PlaceElem::Index(local) => usize::try_from(index_local(fx, body, local)?).ok()?,
+                PlaceElem::Index(local) => {
+                    if let Some(n) = index_local(fx, body, local) {
+                        return values.get(usize::try_from(n).ok()?).copied();
+                    }
+                    // Safe indexing is dominated by the primal bounds assert.
+                    // Mask inactive edges, even for a non-finite seed.
+                    let n = locals[local.index()]?.0;
+                    let mut result = *values.first()?;
+                    let single = ty == fx.tcx.types.f32;
+                    let bits = fx.bcx.ins().iconst(if single { types::I32 } else { types::I64 }, 0);
+                    let zero = codegen_bitcast(fx, if single { types::F32 } else { types::F64 }, bits);
+                    for (i, &field) in values.iter().enumerate().skip(1) {
+                        let take = fx.bcx.ins().icmp_imm_u(IntCC::Equal, n, i as i64);
+                        let keep = fx.bcx.ins().icmp_imm_u(IntCC::NotEqual, n, i as i64);
+                        let value = fx.bcx.ins().select(take, field.0, result.0);
+                        result = graph.record(value,
+                            field.edge(Weight::Selected { enabled: take, zero }),
+                            result.edge(Weight::Selected { enabled: keep, zero }), None);
+                    }
+                    return Some(result);
+                }
                 PlaceElem::ConstantIndex { offset, from_end, .. } => {
                     let n = usize::try_from(offset).ok()?;
                     if from_end { values.len().checked_sub(n)? } else { n }
@@ -633,18 +653,26 @@ fn block_effects<'tcx>(
             continue;
         }
         if !fields.is_empty() && dst_ty == tcx.types.usize {
-            index_local(fx, body, dst.local).unwrap_or_else(|| fail("expected a literal array index"));
+            let Rvalue::Use(x, _) = rhs else { fail("expected an inactive index copy") };
+            locals[dst.local.index()] = Some(read(fx, body, locals, fields, &mut expansion.graph, x, dst_ty)
+                .unwrap_or_else(|| fail("unsupported array index")));
             continue;
         }
         if !fields.is_empty() && dst_ty == tcx.types.bool
-            && let Some(in_range) = bounds(fx, body, rhs)
+            && let Rvalue::BinaryOp(BinOp::Lt, operands) = rhs
+            && operands.0.ty(body, tcx) == tcx.types.usize
         {
-            predicates[dst.local.index()] = Some(fx.bcx.ins().iconst(types::I8, i64::from(in_range)));
+            let mut load = |x: &Operand<'tcx>| {
+                read(fx, body, locals, fields, &mut expansion.graph, x, tcx.types.usize)
+                    .unwrap_or_else(|| fail("unsupported array bound")).0
+            };
+            let (a, b) = (load(&operands.0), load(&operands.1));
+            predicates[dst.local.index()] = Some(fx.bcx.ins().icmp(IntCC::UnsignedLessThan, a, b));
             continue;
         }
         if dst_ty == tcx.types.i32 && integers.is_empty() {
             let Rvalue::Use(x, _) = rhs else { fail("expected an inactive exponent copy") };
-            locals[dst.local.index()] = Some(read(fx, body, locals, fields, x, dst_ty)
+            locals[dst.local.index()] = Some(read(fx, body, locals, fields, &mut expansion.graph, x, dst_ty)
                 .unwrap_or_else(|| fail("unsupported integer exponent")));
             continue;
         }
@@ -669,7 +697,7 @@ fn block_effects<'tcx>(
                         BinOp::Ge => FloatCC::GreaterThanOrEqual,
                         _ => fail("expected a float comparison"),
                     };
-                    let mut load = |x: &Operand<'tcx>| read(fx, body, locals, fields, x, ty)
+                    let mut load = |x: &Operand<'tcx>| read(fx, body, locals, fields, &mut expansion.graph, x, ty)
                         .unwrap_or_else(|| fail("expected float comparison operands")).0;
                     let a = load(&operands.0);
                     let b = load(&operands.1);
@@ -683,7 +711,7 @@ fn block_effects<'tcx>(
         if dst_ty != ty {
             fail("expected a scalar float local");
         }
-        let mut load = |op: &Operand<'tcx>| read(fx, body, locals, fields, op, ty)
+        let mut load = |op: &Operand<'tcx>| read(fx, body, locals, fields, &mut expansion.graph, op, ty)
             .unwrap_or_else(|| fail("unsupported primal operand"));
         let value = match rhs {
             Rvalue::Use(x, _) => load(x),
@@ -724,7 +752,7 @@ fn block_effects<'tcx>(
             } else if arg_ty != ty {
                 fail("unsupported call argument");
             }
-            read(fx, body, locals, fields, &arg.node, arg_ty).unwrap_or_else(|| fail("unsupported call argument"))
+            read(fx, body, locals, fields, &mut expansion.graph, &arg.node, arg_ty).unwrap_or_else(|| fail("unsupported call argument"))
         }).collect();
         let result = if tcx.intrinsic(callee).is_some() {
             let name = tcx.item_name(callee);
@@ -898,6 +926,29 @@ fn evaluate<'tcx>(
             {
                 block = *target;
             }
+            TerminatorKind::Assert { cond, expected, msg, target, unwind }
+                if let AssertKind::BoundsCheck { len, index } = &**msg
+                    && expansion.active.len() == 1 && !expansion.ref_fields.is_empty() =>
+            {
+                let flag = cond.place().filter(|p| p.projection.is_empty())
+                    .and_then(|p| predicates[p.local.index()])
+                    .unwrap_or_else(|| fail("missing index condition"));
+                let success = fx.bcx.create_block();
+                let failure = fx.bcx.create_block();
+                let (yes, no) = if *expected { (success, failure) } else { (failure, success) };
+                fx.bcx.ins().brif(flag, yes, &[], no, &[]);
+                fx.bcx.switch_to_block(failure);
+                let mut load = |x: &Operand<'tcx>| {
+                    read(fx, body, &locals, &[], &mut expansion.graph, x, tcx.types.usize)
+                        .unwrap_or_else(|| fail("unsupported panic argument")).0
+                };
+                let args = [load(index), load(len),
+                    fx.get_caller_location(SourceInfo::outermost(span)).load_scalar(fx)];
+                crate::base::codegen_panic_inner(fx, rustc_attr_ir::lang_items::LangItem::PanicBoundsCheck,
+                    &args, *unwind, span);
+                fx.bcx.switch_to_block(success);
+                block = *target;
+            }
             TerminatorKind::Goto { target, .. } => block = *target,
             TerminatorKind::SwitchInt { discr, targets } => {
                 if output.is_none() {
@@ -1011,6 +1062,7 @@ pub(super) fn differentiate<'tcx>(
                 return !reference_input(tcx, arg_ty, ty);
             }
             arg_ty != ty && !(*activity == Const && (arg_ty == tcx.types.i32
+                || (arg_ty == tcx.types.usize && body.args_iter().any(|a| matches!(body.local_decls[a].ty.kind(), ty::Ref(..))))
                 || (counters::integer(arg_ty) && rustc_data_structures::graph::is_cyclic(&body.basic_blocks))))
         })
     {

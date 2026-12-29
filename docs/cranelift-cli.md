@@ -447,8 +447,8 @@ Forward inputs can be `Dual` or `Const`, with a `Dual` or `DualOnly` result.
 
 Read-only references to scalar floats, homogeneous tuples or fixed arrays
 of 1 to 32 floats can be `Dual` inputs. Give each direction a separate seed
-reference of the same type as its primal. Mutating the referenced value
-and dynamic indexing are unsupported.
+reference of the same type as its primal. Array indexing supports literal indices
+and inactive `usize` inputs with bounds checks. Mutation is unsupported.
 
 Forward mode accepts widths 1 through 16. To compute multiple directions
 with one primal evaluation, place the width after the derivative name and
@@ -475,9 +475,9 @@ For example, differentiating `fn square(x: &f64) -> f64 { *x * *x }` with
 `#[autodiff_reverse(grad, Duplicated, Active)]` makes
 `grad(&3.0, &mut dx, 2.0)` return 9 and add 12 to `dx`. The same rules
 apply to `f32` and to references to homogeneous tuples or arrays with
-1 to 32 elements of the result type. Use literal indices for arrays.
+1 to 32 elements of the result type. Arrays accept literal or inactive `usize` indices.
 Only the selected branch contributes to each gradient. Writes through
-the primal reference, dynamic indexing and loops with duplicated
+the primal reference and loops with duplicated
 arguments are currently rejected for these scalar-returning functions.
 
 For a unit-returning reverse-mode function, one `Duplicated` argument
