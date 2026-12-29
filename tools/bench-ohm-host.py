@@ -130,7 +130,25 @@ def intervals(stderr, rustle):
     return {key: round(value, 3) for key, value in times.items()}
 
 
-def sample(mode, tools, source, target, phase, profile=False):
+def dynamic_pair(modes, hosts):
+    for mode in list(modes):
+        cargo, env = hosts[mode]
+        flags = env["CARGO_ENCODED_RUSTFLAGS"] + "\x1f-Cprefer-dynamic"
+        modes.append(mode + "-dynamic")
+        hosts[modes[-1]] = cargo, dict(env, CARGO_ENCODED_RUSTFLAGS=flags)
+
+
+def check_std(executable, env, dynamic):
+    # Inspect after the timer stops. The driver's own shared std can live
+    # in a separate directory, so match the target sysroot by SONAME.
+    output = invoke(executable.parent, ["readelf", "-dW", executable], env, "ELF inspection")[0].stdout
+    needed = re.findall(rb"\(NEEDED\)[^\n]*\[(libstd-[a-zA-Z0-9_]+\.so)\]", output)
+    lib = Path(env["RUSTC"]).parent.parent / "lib/rustlib" / TARGET / "lib"
+    require(len(needed) == int(dynamic) and all((lib / name.decode()).is_file() for name in needed),
+            "unexpected shlex target std linkage")
+
+
+def sample(mode, tools, source, target, phase, profile=False, check_linkage=False):
     cargo, env = tools
     label = f"{mode} {phase}"
     lib = BENCH["source_path"](source, TEST)
@@ -161,11 +179,15 @@ def sample(mode, tools, source, target, phase, profile=False):
                 Path(a["target"]["src_path"]).resolve() == lib and
                 a["executable"] and Path(a["executable"]).is_relative_to(target)
                 for a in artifacts), f"{label} unexpected Cargo artifacts or freshness")
+    if check_linkage:
+        executable, = [Path(a["executable"]) for a in artifacts if a["target"]["name"] == "shlex"
+                       and a["profile"]["test"] and a["executable"]]
+        check_std(executable, env, mode.endswith("-dynamic"))
     passed = sum(outcome == b"ok" for _, outcome in tests)
     require(passed and summaries == [(passed, len(tests) - passed)],
             f"{label} missing or inconsistent test results")
     # Cargo replays cached stderr on fresh runs. Only trust cold traces.
-    if mode != "nightly-llvm" and phase == "cold":
+    if not mode.startswith("nightly-llvm") and phase == "cold":
         traces = [json.loads(line[8:]) for line in result.stderr.splitlines()
                   if line.startswith(b"rustle: {")]
         require(traces and all(t["hosted"] and t["backend"] == "cranelift" and
@@ -173,7 +195,7 @@ def sample(mode, tools, source, target, phase, profile=False):
                                t["llvm_items"] == 0 and t["rattle_functions"] == 0 for t in traces),
                 "missing Rustle Cranelift code generation")
     if profile:
-        report = intervals(result.stderr, mode != "nightly-llvm")
+        report = intervals(result.stderr, not mode.startswith("nightly-llvm"))
         print(json.dumps(dict(package=source.name, mode=mode, phase=phase, profile_ms=report)))
     return sorted(tests), ms
 
@@ -189,6 +211,8 @@ def measure(args, work):
         modes.append(ohm + "-tuned")
         hosts[modes[-1]] = host(args.driver.resolve(strict=True), args.plugin.resolve(strict=True),
                                 work, args.tuned.resolve(strict=True))
+    if args.prefer_dynamic:
+        dynamic_pair(modes, hosts)
     crate = archive(work, *hosts[modes[0]])
     # Both copies must come from the same verified bytes even if another
     # process modifies or evicts Cargo's shared cache during the benchmark.
@@ -201,13 +225,14 @@ def measure(args, work):
         with tarfile.open(fileobj=io.BytesIO(snapshot)) as data:
             data.extractall(work / mode, filter="data")
     # Reuse each target for exactly one warm run and one touched rebuild.
-    # Rotate positions so each host runs first equally often across six rounds.
+    # Rotate the starting host across rounds to limit order bias.
     for _ in range(args.samples):
         with tempfile.TemporaryDirectory(dir=work) as tmp:
             for phase in phases:
                 for mode in modes:
                     source = work / mode / crate.stem
-                    tests, ms = sample(mode, hosts[mode], source, Path(tmp) / mode, phase)
+                    tests, ms = sample(mode, hosts[mode], source, Path(tmp) / mode, phase,
+                                       check_linkage=args.prefer_dynamic)
                     if reference is None:
                         reference = tests
                     require(tests == reference, "shlex test names or outcomes differ")
@@ -227,7 +252,7 @@ def measure(args, work):
             for mode in modes:
                 for phase in ("cold", "touched"):
                     tests, _ = sample(mode, hosts[mode], work / mode / crate.stem,
-                                      Path(tmp) / mode, phase, profile=True)
+                                      Path(tmp) / mode, phase, profile=True, check_linkage=args.prefer_dynamic)
                     require(tests == reference, "profiled shlex tests differ")
 
 
@@ -241,6 +266,8 @@ if __name__ == "__main__":
     labels = parser.add_mutually_exclusive_group()
     labels.add_argument("--optimized-driver", action="store_true", help="label the validated optimized driver")
     labels.add_argument("--all-driver", action="store_true", help="label the optimized driver and dependencies")
+    parser.add_argument("--prefer-dynamic", action="store_true",
+                        help="also benchmark -Cprefer-dynamic variants and check ELF std dependencies")
     parser.add_argument("--profile", action="store_true", help="profile additional, separately compiled samples")
     args = parser.parse_args()
     if args.samples < 1:

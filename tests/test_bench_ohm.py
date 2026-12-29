@@ -40,6 +40,35 @@ class BenchOhm(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 host(self.root, plugin, self.root, baseline)
 
+    def test_dynamic_pair(self):
+        modes = ["nightly-llvm", "ohm-rustle"]
+        hosts = {name: ("cargo", dict(CARGO_ENCODED_RUSTFLAGS=name)) for name in modes}
+        self.bench["dynamic_pair"](modes, hosts)
+        self.assertEqual(modes, ["nightly-llvm", "ohm-rustle", "nightly-llvm-dynamic", "ohm-rustle-dynamic"])
+        for name in modes[:2]:
+            self.assertEqual(hosts[name][1]["CARGO_ENCODED_RUSTFLAGS"], name)
+            self.assertEqual(hosts[name + "-dynamic"][1]["CARGO_ENCODED_RUSTFLAGS"],
+                             name + "\x1f-Cprefer-dynamic")
+
+    def test_target_std_dependency(self):
+        lib = self.root / "lib/rustlib" / self.bench["TARGET"] / "lib"
+        lib.mkdir(parents=True)
+        check = self.bench["check_std"]
+        env = {"RUSTC": str(self.root / "bin/rustc")}
+        std = b" 0x01 (NEEDED) Shared library: [libstd-0123abc.so]\n"
+        result = SimpleNamespace(stdout=b" 0x01 (NEEDED) Shared library: [libc.so.6]\n")
+        with patch.dict(check.__globals__, invoke=lambda *_: (result, 0)):
+            check(self.root / "test", env, False)
+            with self.assertRaises(RuntimeError):
+                check(self.root / "test", env, True)
+            result.stdout += std
+            with self.assertRaises(RuntimeError):
+                check(self.root / "test", env, True)
+            (lib / "libstd-0123abc.so").touch()
+            check(self.root / "test", env, True)
+            with self.assertRaises(RuntimeError):
+                check(self.root / "test", env, False)
+
     def test_separate_profiles(self):
         source = self.root / "src/lib.rs"
         source.parent.mkdir()

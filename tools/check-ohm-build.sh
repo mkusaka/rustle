@@ -133,6 +133,9 @@ for crate, gate in (("rustc_data_structures", "#![feature(pattern_type_macro)]")
     path.write_text(source.replace(gate + "\n", ""))
 PY
 python3 "$tools/ohm-relink.py" compiler-src/compiler
+python3 "$tools/ohm-drop.py" compiler-src/compiler
+python3 "$tools/ohm-async.py" compiler-src/compiler
+python3 "$tools/ohm-math.py" compiler-src/compiler "$library"
 python3 "$tools/host-asm.py" compiler-src/compiler --ohm-1.100.0-18
 python3 "$tools/host-bitcode.py" compiler-src/compiler
 python3 "$tools/stage-clif.py" --ohm-1.100.0-18 compiler-src/compiler/rustc_codegen_cranelift
@@ -335,6 +338,11 @@ PY
         elif (( ${#driver_hot[@]} )); then
             perf_args+=(--optimized-driver)
         fi
+    fi
+    if [[ ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-dynamic-* || ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-language-* || ${RUSTLE_OHM_DYNAMIC:-} == 1 ]]; then
+        (( paired )) || python3 "$tools/../tests/test_bench_ohm.py"
+        perf_args+=(--prefer-dynamic)
+        (( paired )) || perf_args+=(--profile)
     fi
     python3 "$tools/bench-ohm-host.py" "$root" "$rustle" "$sysroot" "${perf_args[@]}" || probe_failure benchmark
     python3 "$tools/test-ohm-shlex.py" "$root" "$sysroot" || probe_failure shlex

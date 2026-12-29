@@ -431,19 +431,55 @@ def normalize_thread_ids(stderr):
     return re.sub(rb"^(thread '[^'\r\n]*' \()([0-9]+)(\) panicked at )", thread, stderr, flags=re.M)
 
 
-def build_and_run(root, command, env):
+def simd_levels():
+    # The upstream parent accepts SIGILL and prints a different line if
+    # a child executes an unavailable ISA. A scalarized implementation may
+    # succeed on that same CPU. Only invoke supported child modes when
+    # the parent would call a target_feature function outside its contract.
+    flags = [set(line.partition(":")[2].split())
+             for line in Path("/proc/cpuinfo").read_text().splitlines()
+             if line.partition(":")[0].strip() == "flags"]
+    if not flags or "sse2" not in (available := set.intersection(*flags)):
+        raise RuntimeError("missing x86-64 baseline CPU flags")
+    levels = ["sse"]
+    if "avx" in available:
+        levels.append("avx")
+        if {"avx512f", "avx512bw"} <= available:
+            levels.append("avx512")
+    return levels
+
+
+def build_and_run(root, command, env, levels=None):
     label = "nightly" if "rustle" not in command else "rustle"
     build = subprocess.run([*command, "build", "--offline", "--locked", "--message-format=json"],
                            cwd=root, env=env, capture_output=True, timeout=180)
     if build.returncode:
-        raise RuntimeError(f"{label} build failed ({build.returncode})")
+        # Only print stable codes. Cargo diagnostics can contain local paths.
+        codes = set()
+        for line in build.stdout.splitlines():
+            if not line.startswith(b"{"):
+                continue
+            event = json.loads(line)
+            if event.get("reason") == "compiler-message":
+                msg = event["message"]
+                code = (msg.get("code") or {}).get("code", "")
+                if msg.get("level") == "error" and re.fullmatch("E[0-9]{4}", code):
+                    codes.add(code)
+        raise RuntimeError(f"{label} build failed ({build.returncode}, {sorted(codes)})")
     artifacts = [json.loads(line) for line in build.stdout.splitlines() if line.startswith(b"{")]
     exe, = [event["executable"] for event in artifacts if event.get("executable")]
-    result = subprocess.run([exe], cwd=root, env=dict(env, RUST_BACKTRACE="0"),
-                            stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
-    if result.returncode:
-        raise RuntimeError(f"{label} run failed ({result.returncode})")
-    return (result.stdout, normalize_thread_ids(result.stderr)), build.stderr
+    runs = []
+    arguments = [(level,) for level in levels] if levels and len(levels) < 3 else [()]
+    for args in arguments:
+        result = subprocess.run([exe, *args], cwd=root, env=dict(env, RUST_BACKTRACE="0"),
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+        if result.returncode:
+            raise RuntimeError(f"{label} run failed ({result.returncode})")
+        if levels and not args and any(f"success with {level}".encode() not in result.stdout
+                                       for level in levels):
+            raise RuntimeError(f"{label} SIMD child failed on a supported CPU")
+        runs.append((result.stdout, normalize_thread_ids(result.stderr)))
+    return runs, build.stderr
 
 
 def compare(case, sources, host, product, stock=None):
@@ -504,8 +540,12 @@ def compare(case, sources, host, product, stock=None):
         if flags:
             control["RUSTFLAGS"] = env["RUSTFLAGS"] = " ".join(flags)
         control["RUSTFLAGS"] = " ".join([*flags, "-Zcodegen-backend=llvm"])
-        expected, _ = build_and_run(root, command, control)
-        actual, diagnostics = build_and_run(root, [host / "bin/cargo", "rustle"], env)
+        levels = simd_levels() if name == "simd/target-feature-mixup.rs" else None
+        if levels:
+            print(json.dumps(dict(simd_levels=levels, unsupported_cpu_levels=[
+                x for x in ("avx", "avx512") if x not in levels])), flush=True)
+        expected, _ = build_and_run(root, command, control, levels)
+        actual, diagnostics = build_and_run(root, [host / "bin/cargo", "rustle"], env, levels)
         AUDIT["audit_loader"](logs, True)
         traces = [json.loads(line[8:]) for line in diagnostics.splitlines() if line.startswith(b"rustle: {")]
         if not traces or any(t["backend"] != "cranelift" or t["llvm"] or t["llvm_items"] for t in traces):
