@@ -321,6 +321,50 @@ fn main() {
                 self.assertEqual(result.stdout.strip(), "42")
                 self.assertIn('"backend":"cranelift"', result.stderr)
 
+    def test_direct_plugin_rejects_clif_only_conflicts(self):
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        self.env.update(RUSTLE_CLIF_ONLY="1", RUSTLE_HOSTED="1")
+        for change in ({"RUSTLE_MIR_ADAPTER": "unexpected-adapter"},
+                       {"RUSTLE_MIR_ADAPTER": "", "RUSTLE_MODE": "daemon"},
+                       {"RUSTLE_ENGINE": "hosted"}, {"RUSTLE_HOSTED": "0"},
+                       {"RUSTLE_OHM_MIR": "1"}, {"RUSTLE_CLIF_ONLY": "yes"}):
+            with self.subTest(change=change):
+                result = subprocess.run(
+                    ["rustc", NIGHTLY, f"-Zcodegen-backend={PLUGIN.resolve()}", "--print=cfg"],
+                    cwd=self.root, env={**self.env, **change}, capture_output=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"RUSTLE_CLIF_ONLY", result.stderr)
+                self.assertNotIn(b"internal compiler error", result.stderr)
+
+    def test_direct_plugin_without_quick(self):
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        if "RUSTLE_CLIF_BACKEND" not in self.env:
+            sysroot = Path(subprocess.check_output(["rustc", NIGHTLY, "--print", "sysroot"],
+                                                   text=True).strip())
+            backend = next(sysroot.glob("lib/rustlib/*/codegen-backends/librustc_codegen_cranelift*.so"), None)
+            if backend is None:
+                self.skipTest("install the matching Cranelift component")
+            self.env["RUSTLE_CLIF_BACKEND"] = str(backend)
+        self.env.update(RUSTLE_CLIF_ONLY="1", RUSTLE_HOSTED="1")
+        (self.root / "leaf.rs").write_text("#![no_std]\npub fn leaf(x: u32) -> u32 { x.wrapping_add(1) }\n")
+        for mode in ("oneshot", "daemon"):
+            with self.subTest(mode=mode):
+                output = self.root / f"lib{mode}.rlib"
+                result = subprocess.run(
+                    ["rustc", NIGHTLY, f"-Zcodegen-backend={PLUGIN.resolve()}", "-Cpanic=abort",
+                     "-Cembed-bitcode=no", "--crate-type=rlib", "leaf.rs", "-o", output],
+                    cwd=self.root, env={**self.env, "RUSTLE_MODE": mode}, text=True,
+                    capture_output=True, timeout=60)
+                self.assertEqual(result.returncode, 0, "direct Cranelift compilation failed")
+                self.assertTrue(output.is_file())
+                rows = [json.loads(line[8:]) for line in result.stderr.splitlines()
+                        if line.startswith("rustle: {")]
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["backend"], "cranelift")
+                self.assertGreater(rows[0]["cranelift_items"], 0)
+                self.assertEqual(rows[0]["rattle_functions"], 0)
+                self.assertFalse(rows[0]["llvm"])
+
     def test_target_sysroot_cannot_authorize_unstamped_backend(self):
         # Exercise the plugin itself, independently of the two CLI checks.
         directory = self.root / "lib/rustlib/x86_64-unknown-linux-gnu/codegen-backends"

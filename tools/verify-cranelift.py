@@ -64,20 +64,28 @@ def failure_summary(result, reference=()):
                            stages=[k for k, v in kinds.items() if v]))
 
 
-def audit_loader(logs, strict, *, rebuilding=False):
+def audit_loader(logs, strict, *, rebuilding=False, doctest_pid=None):
     # Read actual loads and process starts. Search paths may contain an
     # LLVM installation even if none of its artifacts were used.
     objects = set()
     programs = set()
+    ran_doctest = False
     for path in logs.glob("loader.*"):
         with path.open(errors="replace") as lines:
             for line in lines:
                 for marker, names in (("calling init:", objects), ("initialize program:", programs)):
                     if marker in line:
-                        names.add(line.split(marker, 1)[1].strip().rsplit("/", 1)[-1])
+                        name = line.split(marker, 1)[1].strip().rsplit("/", 1)[-1]
+                        names.add(name)
+                        if names is programs and name == "rust_out" and path.name == f"loader.{doctest_pid}":
+                            ran_doctest = True
                         break
     required = ["librustc_driver", "librustc_codegen_cranelift"]
-    if rebuilding:
+    if doctest_pid is not None:
+        require(not rebuilding, "doctest requires a separate loader trace")
+        require({"rustdoc", "rustc"} <= programs, "missing doctest compiler observations")
+        require(ran_doctest, "missing generated doctest process observation")
+    elif rebuilding:
         # The bootstrap creates the Rustle plugin. Only consumer builds load it.
         require({"cargo", "rustc", "rustdoc"} <= programs, "missing staged program observations")
     else:
@@ -167,6 +175,8 @@ def validate(opts):
                    PATH=os.pathsep.join(map(str, [product, host / "bin", env["PATH"]])),
                    LD_LIBRARY_PATH=os.pathsep.join(map(str, [host / "lib",
                        host / "lib/rustlib" / BENCH["TARGET"] / "lib"])))
+        if env.get("CARGO_HOME"):
+            env["CARGO_HOME"] = str(Path(env["CARGO_HOME"]).absolute())
         env["RUSTLE_MIR_ADAPTER"] = str(ROOT / "target/tools/rustle-mir-adapter")
         env.pop("CARGO_ALIAS_RUSTLE", None)
         require(shutil.which("cargo-rustle", path=env["PATH"]) == str(product / "cargo-rustle"),
@@ -198,7 +208,17 @@ def validate(opts):
                 src = root / name
                 shutil.copytree(ROOT / "examples" / name, src, ignore=shutil.ignore_patterns("target"))
             else:
-                archive = BENCH["package"](name, root, dict(os.environ), opts.fetch)
+                if opts.portable and opts.fetch:
+                    # Cargo may query rustc while resolving dependencies. Pin
+                    # both commands here without overriding the Rustle CLI's
+                    # own compiler selection during the measured build.
+                    cargo = Path(env["AUDIT_CARGO"])
+                    require(cargo.is_file() and os.access(cargo, os.X_OK), "missing staged Cargo")
+                    fetch_env = dict(env, RUSTC=str(host / "bin/rustc"), RUSTDOC=str(host / "bin/rustdoc"),
+                                     RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="")
+                    archive = BENCH["package"](name, root, fetch_env, True, cargo=(str(cargo),))
+                else:
+                    archive = BENCH["package"](name, root, env if opts.portable else dict(os.environ), opts.fetch)
                 with tarfile.open(archive) as tar:
                     tar.extractall(root, filter="data")
                 src = root / archive.stem

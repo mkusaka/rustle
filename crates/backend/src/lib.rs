@@ -54,9 +54,37 @@ pub static RUSTLE_LLVM_V1: [u8; 16] = *b"RUSTLE_LLVM_V1\0\0";
 
 struct Backend;
 
+// The plugin may be loaded directly without either Cargo wrapper.
+fn check_clif_only(hosted: bool, adapter: bool) -> Result<(), &'static str> {
+    let Some(mode) = env::var_os("RUSTLE_CLIF_ONLY") else {
+        return Ok(());
+    };
+    if mode == "0" {
+        return Ok(());
+    }
+    if mode != "1" {
+        return Err("expected RUSTLE_CLIF_ONLY=0 or 1");
+    }
+    if !hosted
+        || env::var("RUSTLE_ENGINE").as_deref() != Ok("cranelift")
+        || env::var_os("RUSTLE_OHM_MIR").is_some_and(|v| v == "1")
+    {
+        return Err("RUSTLE_CLIF_ONLY=1 requires hosted Cranelift");
+    }
+    if adapter {
+        return Err("RUSTLE_CLIF_ONLY=1 conflicts with RUSTLE_MIR_ADAPTER");
+    }
+    Ok(())
+}
+
 #[unsafe(no_mangle)]
 pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
-    if env::var_os("RUSTLE_HOSTED").is_some_and(|v| v == "1") {
+    let hosted = env::var_os("RUSTLE_HOSTED").is_some_and(|v| v == "1");
+    if let Err(error) = check_clif_only(hosted, env::var_os("RUSTLE_MIR_ADAPTER").is_some()) {
+        eprintln!("rustle: {error}");
+        std::process::exit(1);
+    }
+    if hosted {
         return hosted::backend();
     }
     Box::new(Backend)
