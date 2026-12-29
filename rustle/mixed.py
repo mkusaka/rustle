@@ -408,24 +408,59 @@ def linked_image(output):
         return data, base, info.st_mode & 0o777
 
 
+def _prewrite_enabled():
+    return os.getenv("RUSTLE_PREWRITE") == "1" and os.getenv("RUSTLE_SYNC", "1") != "0"
+
+
+def _counts():
+    return dict(completed_images=0, completed_bytes=0, published_images=0,
+                published_bytes=0, failed_attempts=0)
+
+
+def prewrite_status(server):
+    if server is None or server.prewrite is None:
+        return dict(enabled=server is None and _prewrite_enabled(), busy=False, **_counts())
+    slot = server.prewrite
+    with slot.lock:
+        # A client may receive its reply before prepare() starts the next
+        # worker. Observe that interval without waiting on the link lock.
+        busy = slot.busy or server.link_lock.locked()
+        return dict(enabled=True, busy=busy, **slot.counts)
+
+
 class _Prewrite:
     """Prepare at most one private executable for the next hosted edit."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.ready = None
+        self.pending = None
         self.busy = False
         self.used = 0
+        self.counts = _counts()
 
     def __del__(self):
         if self.ready:
             self.ready[1].close()
+
+    def failed(self):
+        with self.lock:
+            self.counts["failed_attempts"] += 1
+
+    def published(self):
+        with self.lock:
+            self.counts["published_images"] += 1
+            self.counts["published_bytes"] += self.used
 
     def prepare(self, path, image, base):
         if isinstance(base, _Clone) or not hasattr(os, "O_TMPFILE"):
             return
         with self.lock:
             if self.busy:
+                # A fallback can publish before the previous fdatasync
+                # finishes. Keep only the latest immutable generation so
+                # the next edit need not fall back again for stale bytes.
+                self.pending = path.parent, image, base
                 return
             if self.ready:
                 if self.ready[0] is image:
@@ -438,27 +473,46 @@ class _Prewrite:
                              daemon=True).start()
         except RuntimeError:
             with self.lock:
+                self.counts["failed_attempts"] += 1
+                self.pending = None
                 self.busy = False
 
     def _write(self, directory, image, layout):
-        dst = None
         try:
-            fd = os.open(directory, os.O_TMPFILE | os.O_RDWR, 0o600)
-            dst = os.fdopen(fd, "r+b")
-            count = (layout or _Sparse(image)).write(dst, image)
-            dst.flush()
-            os.fdatasync(fd)
-            with self.lock:
-                self.ready = image, dst, count
+            while True:
                 dst = None
-        except OSError:
-            # The existing synchronous publisher remains available.
-            pass
-        finally:
+                try:
+                    fd = os.open(directory, os.O_TMPFILE | os.O_RDWR, 0o600)
+                    dst = os.fdopen(fd, "r+b")
+                    count = (layout or _Sparse(image)).write(dst, image)
+                    dst.flush()
+                    os.fdatasync(fd)
+                except OSError:
+                    if dst is not None:
+                        dst.close()
+                    dst = None
+                with self.lock:
+                    if dst is None:
+                        self.counts["failed_attempts"] += 1
+                    else:
+                        self.counts["completed_images"] += 1
+                        self.counts["completed_bytes"] += count
+                    pending, self.pending = self.pending, None
+                    if pending is None or pending[1] is image:
+                        if dst is not None:
+                            self.ready = image, dst, count
+                        self.busy = False
+                        return
+                # Discard the old inode outside the lock. Do not start a
+                # second worker or let status observe an idle interval.
+                if dst is not None:
+                    dst.close()
+                directory, image, layout = pending
+        except BaseException:
             with self.lock:
+                self.pending = None
                 self.busy = False
-            if dst is not None:
-                dst.close()
+            raise
 
     def take(self, path, old):
         with self.lock:
@@ -477,6 +531,7 @@ class _Prewrite:
             finally:
                 os.close(directory)
         except (OSError, NotImplementedError):
+            self.failed()
             dst.close()
             return None
         self.used = count
@@ -493,8 +548,7 @@ class Mixed:
         self.leaves = OrderedDict()
         self.images = OrderedDict()
         self.worker = None
-        self.prewrite = (_Prewrite() if os.getenv("RUSTLE_PREWRITE") == "1"
-                         and os.getenv("RUSTLE_SYNC", "1") != "0" else None)
+        self.prewrite = _Prewrite() if _prewrite_enabled() else None
 
     def compile(self, packet):
         if self.worker is None or self.worker.poll() is not None:

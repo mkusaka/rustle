@@ -336,8 +336,12 @@ def _publish(output, old, image, edits, base, retain, *, mode=0o755, prewrite=No
                 os.fsync(staged.fileno())
         os.replace(name, path)
     except BaseException:
+        if ready:
+            prewrite.failed()
         Path(name).unlink(missing_ok=True)
         raise
+    if ready:
+        prewrite.published()
     return (*result, snapshot)
 
 
@@ -509,9 +513,12 @@ def _process(cache, reader, writer, identity=None):
             _send(writer, stopping=True)
             return "stop"
         if op == "status":
+            from .mixed import prewrite_status
             with cache.lock:
                 count = len(cache.targets)
-            _send(writer, targets=count, pid=os.getpid(), identity=identity)
+                server = getattr(cache, "mixed", None)
+            _send(writer, targets=count, pid=os.getpid(), identity=identity,
+                  prewrite=prewrite_status(server))
         elif op in ("mixed", "leaves"):
             if not identity or msg.get("identity") != identity:
                 raise RuntimeError("stale direct daemon")

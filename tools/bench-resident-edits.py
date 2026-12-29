@@ -45,19 +45,131 @@ def outcome(proc, action, expected, phases=None):
             or any(u["backend"] != "cranelift" or u["llvm"] or u["llvm_items"] for u in units)):
         raise RuntimeError("expected fresh resident Quick and Cranelift codegen")
     if phases is not None:
-        # Nested intervals may overlap. Sum repeated calls per phase and
-        # edit only, never across phases or including the cold build.
-        totals = {}
-        for line in lines:
-            if line.startswith("rustle-timing: "):
-                record = json.loads(line.removeprefix("rustle-timing: "))
-                name = record["phase"]
-                totals[name] = totals.get(name, 0) + record["elapsed_ns"]
-        if not totals:
-            raise RuntimeError("missing resident backend timings")
-        for name, value in totals.items():
-            phases.setdefault(name, []).append(value / 1e6)
+        phases.append([line.removeprefix("rustle-timing: ") for line in lines
+                       if line.startswith("rustle-timing: ")])
     return end
+
+
+# Only emit phase labels from the compiler and linker protocols. In
+# particular, never copy arbitrary event fields or child output to CI.
+BACKEND_PHASES = frozenset((
+    "backend_codegen", "backend_join", "backend_link", "leaf_scan",
+    "quick_assemble", "quick_compile", "quick_format", "repartition", "stock_partition",
+))
+
+
+def phase_times(lines, event):
+    # Intervals may nest. Sum only repeated occurrences of the same
+    # phase within this edit, and leave absent phases unsampled.
+    totals = {}
+    for line in lines:
+        record = json.loads(line)
+        name = record["phase"]
+        ns = record["elapsed_ns"]
+        if name not in BACKEND_PHASES or type(ns) is not int or ns < 0:
+            raise RuntimeError("invalid resident timing record")
+        totals[name] = totals.get(name, 0) + ns
+    if not totals:
+        raise RuntimeError("missing resident backend timings")
+    if event["hit"]:
+        for name in ("link_setup", "link_exchange"):
+            ns = event[name + "_ns"]
+            if type(ns) is not int or ns < 0:
+                raise RuntimeError("invalid link timing record")
+            totals[name] = ns
+    return {name: value / 1e6 for name, value in totals.items()}
+
+
+def distribution(values):
+    if not values:
+        return dict(samples=0)
+    return dict(samples=len(values), median_ms=round(statistics.median(values), 3),
+                p95_ms=round(sorted(values)[math.ceil(.95 * len(values)) - 1], 3))
+
+
+def phase_summary(edits):
+    groups = {}
+    for _, _, _, phases in edits:
+        for name, value in phases.items():
+            groups.setdefault(name, []).append(value)
+    return {name: distribution(values) for name, values in sorted(groups.items())}
+
+
+def timing_summary(times, records, events, prewrite):
+    # The watcher processes one edit at a time. Pair all three streams
+    # before filtering hits, so a relink cannot shift the next sample.
+    if not times or len(times) != len(records) or len(times) != len(events):
+        raise RuntimeError("unmatched resident edits and link events")
+    edits = []
+    for index, (ms, lines, event) in enumerate(zip(times, records, events, strict=True), 1):
+        if type(event.get("hit")) is not bool:
+            raise RuntimeError("invalid link event")
+        if not event["hit"]:
+            kind = "delta_miss"
+        elif not prewrite:
+            kind = "baseline"
+        elif event.get("prepared_bytes", 0):
+            kind = "prepared_hit"
+        else:
+            kind = "prepared_miss"
+        edits.append((index, ms, kind, phase_times(lines, event)))
+
+    # Report the actual end-to-end p95 edit alongside independent phase
+    # quantiles. The slowest link need not occur on the slowest edit.
+    rank = math.ceil(.95 * len(edits)) - 1
+    index, ms, kind, phases = sorted(edits, key=lambda edit: edit[1])[rank]
+    result = dict(phases=phase_summary(edits), p95_edit=dict(
+        edit=index, elapsed_ms=round(ms, 3), publication=kind,
+        phases_ms={name: round(value, 3) for name, value in sorted(phases.items())}))
+    if prewrite:
+        groups = {}
+        for kind in ("prepared_hit", "prepared_miss", "delta_miss"):
+            selected = [edit for edit in edits if edit[2] == kind]
+            groups[kind] = distribution([edit[1] for edit in selected])
+            if selected:
+                groups[kind]["phases"] = phase_summary(selected)
+        result["by_publication"] = groups
+    return result
+
+
+def daemon_status(env):
+    reply = subprocess.run([ROOT / "bin/rustle-driver", "daemon", "status"],
+                           env=dict(env, RUSTLE_ENGINE="direct"), check=True,
+                           capture_output=True, timeout=10)
+    return json.loads(reply.stdout)
+
+
+def prewrite_lifetime(env, pid):
+    # This socket belongs to just one fixture. Count the complete lifetime,
+    # including cold-start preparation and the unused image after the last edit.
+    deadline = time.monotonic() + 10
+    while True:
+        status = daemon_status(env)
+        if status["pid"] != pid:
+            raise RuntimeError("resident daemon restarted during benchmark")
+        stats = status.get("prewrite")
+        enabled = env["RUSTLE_PREWRITE"] == "1"
+        if stats is None and not enabled:
+            return None  # Older daemons have no counters.
+        if (not isinstance(stats, dict) or stats.get("enabled") is not enabled
+                or type(stats.get("busy")) is not bool):
+            raise RuntimeError("missing or mismatched prewrite status")
+        if not stats["busy"]:
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError("prewrite did not finish after the last edit")
+        time.sleep(0.025)
+    fields = ("completed_images", "completed_bytes", "published_images", "published_bytes",
+              "failed_attempts")
+    if any(type(stats.get(k)) is not int or stats[k] < 0 for k in fields):
+        raise RuntimeError("invalid prewrite counters")
+    result = {k: stats[k] for k in fields}
+    for unit in ("images", "bytes"):
+        unused = stats["completed_" + unit] - stats["published_" + unit]
+        if unused < 0:
+            raise RuntimeError("prewrite publications exceeded completions")
+        result["unused_completed_" + unit] = unused
+    return result
 
 
 def compare(folder, opts, name):
@@ -80,7 +192,7 @@ def compare(folder, opts, name):
                RUSTLE_SYNC="0" if opts.no_sync else "1")
     command = ["cargo", "rustle", "watch", "--run-tests" if archive else "--run",
                "--offline", "--quiet", "--target", crates["TARGET"], *args[1:]]
-    phases = {} if opts.timings else None
+    phases = [] if opts.timings else None
     if opts.timings:
         env["RUSTLE_TIMINGS"] = "1"
     samples = {"llvm": [], "resident-watch": []}
@@ -88,6 +200,7 @@ def compare(folder, opts, name):
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     try:
         outcome(proc, args[0], edits[0][1])
+        pid = daemon_status(env)["pid"]
         bench["run"](control, "llvm", stock, 0, trace)
         for step, (text, expected) in enumerate(edits[1:], 1):
             for mode in (list(samples) if step % 2 else reversed(samples)):
@@ -98,6 +211,8 @@ def compare(folder, opts, name):
                     source.write_text(text)
                     ms = (outcome(proc, args[0], expected, phases) - start) / 1e6
                 samples[mode].append(ms)
+        # No status polling or waiting for the worker inside a timed sample.
+        lifetime = prewrite_lifetime(env, pid)
     finally:
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGTERM)
@@ -112,9 +227,15 @@ def compare(folder, opts, name):
     hits = [event for event in events[1:] if event["hit"]]
     if any(event["changed"] != 1 for event in hits):
         raise RuntimeError("expected exactly one changed function per delta link")
-    if phases is not None and hits:
-        for name in ("link_setup", "link_exchange"):
-            phases[name] = [event[name + "_ns"] / 1e6 for event in hits]
+    publication = bench["link_summary"](hits)
+    if lifetime is not None:
+        published = sum(event.get("prepared_bytes", 0) for event in hits)
+        if (lifetime["published_bytes"] != published
+                or lifetime["published_images"] != publication["prepared_hits"]):
+            raise RuntimeError("daemon and link trace disagree on prewritten publications")
+        publication["prewrite_lifetime"] = lifetime
+    if phases is not None:
+        publication.update(timing_summary(samples["resident-watch"], phases, events[1:], opts.prewrite))
     for mode, times in samples.items():
         row = dict(package=archive.stem if archive else "std-32", mode=mode, samples=len(times),
                    median_ms=round(statistics.median(times), 2),
@@ -122,12 +243,7 @@ def compare(folder, opts, name):
         if mode != "llvm":
             row["sync"] = not opts.no_sync
             row["prewrite"] = opts.prewrite
-            row.update(bench["link_summary"](hits))
-            if phases:
-                row["phases"] = {
-                    name: dict(samples=len(values), median_ms=round(statistics.median(values), 3))
-                    for name, values in sorted(phases.items())
-                }
+            row.update(publication)
             row["delta_links"] = len(hits)
         print(json.dumps(row), flush=True)
 
@@ -153,7 +269,7 @@ if __name__ == "__main__":
         parser.error("expected RUSTLE_PREWRITE=0 or 1")
     parser.add_argument("--prewrite", action="store_true", default=prewrite == "1",
                         help="prepare the next link image off the edit path")
-    parser.add_argument("--timings", action="store_true", help="report per-edit backend phase medians")
+    parser.add_argument("--timings", action="store_true", help="report phase and publication latency distributions")
     parser.add_argument("--fetch", action="store_true")
     parser.add_argument("--portable", type=Path, default=ROOT / "target/portable")
     parser.add_argument("--host", type=Path, default=ROOT / "target/host")

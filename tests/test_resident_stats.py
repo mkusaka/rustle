@@ -1,8 +1,11 @@
 """Resident publication accounting requires no compiler or running daemon."""
 import argparse
+import json
+import subprocess
 from pathlib import Path
 import runpy
 import unittest
+from unittest.mock import patch
 
 
 resident = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/bench-resident-edits.py"))
@@ -34,3 +37,32 @@ class ResidentStats(unittest.TestCase):
         for override in (dict(no_sync=True), dict(timings=False), dict(prewrite=True)):
             other = argparse.Namespace(**{**vars(opts), **override})
             self.assertEqual(resident["comparisons"](other, ref), [other])
+
+    def test_lifetime_waits_for_last_prewrite_and_counts_unused_work(self):
+        stats = dict(enabled=True, busy=False, completed_images=3, completed_bytes=12288,
+                     published_images=2, published_bytes=8192, failed_attempts=1)
+        replies = [dict(pid=7, prewrite=dict(stats, busy=True, completed_images=2)),
+                   dict(pid=7, prewrite=stats)]
+        with patch.object(subprocess, "run", side_effect=[
+                subprocess.CompletedProcess([], 0, json.dumps(reply)) for reply in replies]) as run:
+            result = resident["prewrite_lifetime"]({"RUSTLE_PREWRITE": "1"}, 7)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(result["unused_completed_bytes"], 4096)
+        self.assertEqual(result["unused_completed_images"], 1)
+        self.assertEqual(result["failed_attempts"], 1)
+        self.assertNotIn("pid", result)
+
+    def test_lifetime_rejects_restarts_and_inconsistent_status(self):
+        stats = dict(enabled=True, busy=False, completed_images=1, completed_bytes=4096,
+                     published_images=1, published_bytes=4096, failed_attempts=0)
+        for reply in (dict(pid=8, prewrite=stats), dict(pid=7),
+                      dict(pid=7, prewrite=dict(stats, enabled=False)),
+                      dict(pid=7, prewrite=dict(stats, published_bytes=8192)),
+                      dict(pid=7, prewrite=dict(stats, completed_images=False))):
+            with self.subTest(reply=reply), patch.object(subprocess, "run") as run:
+                run.return_value.stdout = json.dumps(reply)
+                with self.assertRaises(RuntimeError):
+                    resident["prewrite_lifetime"]({"RUSTLE_PREWRITE": "1"}, 7)
+        with patch.object(subprocess, "run") as run:
+            run.return_value.stdout = '{"pid": 7}'
+            self.assertIsNone(resident["prewrite_lifetime"]({"RUSTLE_PREWRITE": "0"}, 7))
