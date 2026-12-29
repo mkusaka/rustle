@@ -31,6 +31,8 @@ with tempfile.TemporaryDirectory() as folder:
                 "Unexpected retag trace", "Unexpected retag call", "requires", "not found",
                 "not supported", "No such file", "could not find", "LLVM bitcode",
                 "linker-plugin-lto", "fat LTO", "lto", "unknown argument", "no matching",
+                "lifetime", "non-primitive", "type mismatch", "does not live", "does not implement",
+                "type annotations", "region", "intrinsics", "has private", "unexpected",
             )
             print("Control status", result.returncode, [tag for tag in labels if tag in result.stderr],
                   sorted(set(re.findall(r"error\[(E[0-9]{4})\]", result.stderr))), flush=True)
@@ -50,7 +52,9 @@ with tempfile.TemporaryDirectory() as folder:
 
     failed = False
     try:
-        runpy.run_path(str(tools / "test-offload-query.py"))["check_launch"](offload, run)
+        checks = runpy.run_path(str(tools / "test-offload-query.py"))
+        checks["check_launch"](offload, run)
+        checks["check_mapper_forms"](offload, run)
         print("LLVM OpenMP host launch control passed", flush=True)
     except SystemExit as error:
         print(error, file=sys.stderr)
