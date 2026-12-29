@@ -60,6 +60,12 @@ with `#[target_feature(enable = "sse3")]` behind a runtime feature check,
 or use `-Ctarget-feature=+sse3` for a deployment that guarantees SSE3.
 Without either feature setting the compiler rejects the call.
 
+For 128-bit floating comparisons, predicates 0 through 7 use the baseline
+SSE or SSE2 instructions. Predicates 8 through 31 require AVX on the
+enclosing function, even when the intrinsic name starts with `sse` or
+`sse2`. The 256-bit comparisons always require AVX. Comparison predicates
+and dot-product controls take a constant 8-bit integer.
+
 Legacy scalar arithmetic accepts `add`, `sub`, `mul`, `div` and `sqrt`
 under `llvm.x86.sse.*.ss` and `llvm.x86.sse2.*.sd`. Only lane zero
 changes. The square root declarations take one vector, including
@@ -257,6 +263,38 @@ It builds and runs standalone programs for the following cases.
 
 These are regression tests for particular inputs and target configurations.
 A green run does not imply runtime coverage of every recognized name.
+
+### Optional differential test with stock nightly
+
+The [x86 differential runner](../tools/check-x86-differential.py) compiles
+one program twice at each optimization level (0 and 3), selecting LLVM
+and the staged Rustle backend explicitly. Use the stock compiler and
+its matching staged backend. This command is separate from the portable
+host checks because the reference build requires LLVM.
+
+```sh
+compiler=$(rustup which --toolchain nightly-2026-11-13 rustc)
+python3 tools/check-x86-differential.py "$compiler" "$backend" --seed 0x52555354 --samples 4096
+```
+
+On a fully capable host the runner exercises 129 direct intrinsic names,
+including scalar and packed conversions, ROUND with five controls,
+scalar arithmetic, square roots, horizontal arithmetic and alternating
+FMA. It also covers reciprocal estimates, dot products, min/max, all
+32 predicates for each of six CMP forms and ordered and unordered scalar
+comparisons. It adds nine fixed edge cases to the seeded random inputs. Each
+backend detects CPU features independently. The tool reports skipped
+groups and fails if the backends disagree on available features.
+Use `--require-all` on an AVX2 and FMA runner to disallow skips.
+
+Results are compared bitwise. When arithmetic permits a choice of NaN
+payload or sign, both outputs must be quiet NaNs derived from a participating
+input. These choices are counted separately. Use `--strict-nans` to make
+any bit difference fatal. Copied lanes, conversions, square roots and
+ROUND always require exact agreement. Failures identify the seed, sample
+count, optimization level, intrinsic, immediate if present, zero-based
+case and lane, operand bits and both output lanes. Rerun with the same
+seed and sample count to reproduce an input. The first random case is 9.
 
 ### Upstream portable SIMD tests
 

@@ -21,7 +21,9 @@ pub(crate) fn record_debug_homes<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     type_dbg: &mut TypeDebugContext<'tcx>,
 ) {
-    if !debug_homes(fx) {
+    // An uninhabited argument lowers to a trap before the MIR prelude.
+    // That function has debug names but no live homes to describe.
+    if fx.local_map.is_empty() || !debug_homes(fx) {
         return;
     }
     let Some(function) = fx.func_debug_cx.as_mut() else {

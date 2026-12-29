@@ -105,13 +105,24 @@ run upstream FileCheck directives or the build scripts from run-make.
 ### Large stack frames
 
 The staged SysV adapter can reserve oversized array and ADT locals in the
-caller frame for Rust and C functions whose arguments use no registers
-or stack slots. A hidden return pointer is supported. For a single C
+caller frame for Rust and C functions whose arguments fit in
+up to five general-purpose registers, counting a hidden return pointer
+if present. The adapter accepts scalar integer and thin pointer arguments
+up to 64 bits and ignored zero-sized arguments. For a single C
 argument passed by value with alignment of at least 4,096 bytes and no
 return value, the adapter copies the argument to an aligned stack area
 before the call. Both forms probe each page. Compiling a function with a
 large frame does not increase the thread stack limit. Other signatures
 remain subject to Cranelift's stack and argument size limits.
+
+### Externally implementable items
+
+On the pinned x86-64 Linux compiler, `extern_item_impls` supports default
+and explicit implementations across rlibs. A direct tail jump preserves
+the caller location and indirect return pointer. Static aliases use the
+same storage as the implementation. The regression test in
+`tools/test-eii.py` checks both the default and an override at two
+optimization levels.
 
 ## Which compiler runs?
 

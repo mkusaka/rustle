@@ -307,13 +307,20 @@ def simd(root):
             for size in ("ps", "pd"):
                 add(f"vpermilvar.{size}", f"vpermil{size} {a}, {a}, {b}")
     controls = {}
+    for op in ("rcp", "rsqrt"):
+        for suffix in ("ss", "ps"):
+            controls[f"sse.{op}.{suffix}"] = 'Packed("sse", 1, 4, 32, true)'
+        controls[f"avx.{op}.ps.256"] = 'Packed("avx", 1, 8, 32, true)'
     # Generic comparisons lose the distinction between quiet and signaling NaNs.
     for size in ("ss", "sd", "ps", "pd"):
         isa = "sse" if size.endswith("s") else "sse2"
+        bits = 32 if isa == "sse" else 64
         for op in ("min", "max"):
+            controls[f"{isa}.{op}.{size}"] = f'Packed("{isa}", 2, {128 // bits}, {bits}, true)'
             operations[f"{isa}.{op}.{size}"] = f"{op}{size} xmm0, xmm1"
             if size.startswith("p"):
                 operations[f"avx.{op}.{size}.256"] = f"v{op}{size} ymm0, ymm0, ymm1"
+                controls[f"avx.{op}.{size}.256"] = f'Packed("avx", 2, {256 // bits}, {bits}, true)'
         name = f"{isa}.cmp.{size}"
         operations[name] = f"cmp{size}"
         controls[name] = "Compare"
@@ -575,7 +582,22 @@ def simd(root):
         };
         let arg = |i: usize| fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx));
         let result = ret.layout().ty;
+        let byte = |ty| ty == fx.tcx.types.i8 || ty == fx.tcx.types.u8;
         let valid = match intrinsic {
+            "llvm.x86.sse.cmp.ss" | "llvm.x86.sse.cmp.ps" | "llvm.x86.sse41.dpps" =>
+                args.len() == 3 && floats(arg(0)) && floats(arg(1)) && byte(arg(2)) && floats(result),
+            "llvm.x86.sse2.cmp.sd" | "llvm.x86.sse2.cmp.pd" | "llvm.x86.sse41.dppd" =>
+                args.len() == 3 && doubles(arg(0)) && doubles(arg(1)) && byte(arg(2)) && doubles(result),
+            "llvm.x86.avx.cmp.ps.256" | "llvm.x86.avx.dp.ps.256" =>
+                args.len() == 3 && wide_floats(arg(0)) && wide_floats(arg(1))
+                    && byte(arg(2)) && wide_floats(result),
+            "llvm.x86.avx.cmp.pd.256" =>
+                args.len() == 3 && wide_doubles(arg(0)) && wide_doubles(arg(1))
+                    && byte(arg(2)) && wide_doubles(result),
+            name if name.starts_with("llvm.x86.sse.comi") || name.starts_with("llvm.x86.sse.ucomi") =>
+                args.len() == 2 && floats(arg(0)) && floats(arg(1)) && int32(result),
+            name if name.starts_with("llvm.x86.sse2.comi") || name.starts_with("llvm.x86.sse2.ucomi") =>
+                args.len() == 2 && doubles(arg(0)) && doubles(arg(1)) && int32(result),
             "llvm.x86.sse.movmsk.ps" =>
                 args.len() == 1 && floats(arg(0)) && int32(result),
             "llvm.x86.sse2.movmsk.pd" =>
@@ -649,9 +671,11 @@ def simd(root):
         }
         // Honor both crate flags and the enclosing function's features.
         let required = match intrinsic {
-            "llvm.x86.sse41.round.ss" | "llvm.x86.sse41.round.sd"
+            "llvm.x86.sse41.dpps" | "llvm.x86.sse41.dppd"
+            | "llvm.x86.sse41.round.ss" | "llvm.x86.sse41.round.sd"
             | "llvm.x86.sse41.round.ps" | "llvm.x86.sse41.round.pd" => Some("sse4.1"),
-            "llvm.x86.avx.round.ps.256" | "llvm.x86.avx.round.pd.256"
+            "llvm.x86.avx.cmp.ps.256" | "llvm.x86.avx.cmp.pd.256" | "llvm.x86.avx.dp.ps.256"
+            | "llvm.x86.avx.round.ps.256" | "llvm.x86.avx.round.pd.256"
             | "llvm.x86.avx.movmsk.ps.256" | "llvm.x86.avx.movmsk.pd.256"
             | "llvm.x86.avx.cvtdq2.ps.256" | "llvm.x86.avx.cvtdq2.pd.256"
             | "llvm.x86.avx.cvt.ps2.pd.256" | "llvm.x86.avx.cvt.pd2.ps.256" => Some("avx"),
@@ -681,6 +705,9 @@ def simd(root):
                 // wrappers usable on the baseline CPU.
                 (Mode::Compare, n @ 0..=7) => format!(" xmm0, xmm1, {n}"),
                 (Mode::Compare, n) => {
+                    if !fx.tcx.asm_target_features(fx.instance.def_id()).contains(&Symbol::intern("avx")) {
+                        fx.tcx.dcx().span_fatal(span, format!("{intrinsic} predicate {n} requires target feature avx"));
+                    }
                     prefix = "v";
                     format!(" xmm0, xmm0, xmm1, {n}")
                 }
@@ -1824,6 +1851,13 @@ fn main() {{ unsafe {{ std::hint::black_box(classify(1., {mask})); }} }}
             ("avx.vtestc.pd", "(x: F, y: F) -> i32", "f, F([0.0; 4])"),
             ("avx.ptestc.256", "(x: W) -> i32", "w"),
             ("sse2.pmovmskb.128", "(x: W) -> i32", "w"),
+            ("sse.cmp.ss", "(x: F, y: F, predicate: i32) -> F", "f, F([0.; 4]), 1"),
+            ("sse2.cmp.pd", "(x: F, y: F, predicate: i8) -> F", "f, F([0.; 4]), 1"),
+            ("sse.comieq.ss", "(x: F, y: F) -> F", "f, F([0.; 4])"),
+            ("sse2.ucomilt.sd", "(x: F, y: F) -> i32", "f, F([0.; 4])"),
+            ("sse41.dpps", "(x: F, y: F) -> F", "f, F([0.; 4])"),
+            ("avx.min.pd.256", "(x: F, y: F) -> F", "f, F([0.; 4])"),
+            ("sse.rsqrt.ps", "(x: W) -> F", "w"),
             ("sse.add.ss", "(x: F) -> F", "f"),
             ("sse.div.ss", "(x: F, y: W) -> F", "f, w"),
             ("sse2.mul.sd", "(x: F, y: F) -> F", "f, F([1.; 4])"),
@@ -1911,6 +1945,32 @@ pub fn probe(a: V) -> i32 {{ unsafe {{ mask(a) }} }}
                 asm = subprocess.check_output(["objdump", "-d", "mask.o"], cwd=folder, text=True)
                 if opcode not in asm:
                     raise SystemExit(f"Missing native {name} instruction at O{level}")
+
+        # The same 128-bit name supports legacy and AVX-only predicates.
+        # Check the boundary with crate-wide AVX disabled.
+        for suffix, lanes in (("sse.cmp.ss", "f32; 4"), ("sse.cmp.ps", "f32; 4"),
+                              ("sse2.cmp.sd", "f64; 2"), ("sse2.cmp.pd", "f64; 2")):
+            name = f"llvm.x86.{suffix}"
+            source = f'''
+#![feature(link_llvm_intrinsics, repr_simd, simd_ffi)]
+#![allow(internal_features, improper_ctypes)]
+#[repr(simd)] pub struct F([{lanes}]);
+unsafe extern "llvm-intrinsic" {{
+    #[link_name = "{name}"] fn compare(a: F, b: F, predicate: i8) -> F;
+}}
+#[unsafe(no_mangle)]
+pub fn probe(a: F, b: F) -> F {{ unsafe {{ compare(a, b, 8) }} }}
+'''
+            flags = ("--crate-type=lib", "-Ctarget-cpu=x86-64", "-Ctarget-feature=-avx")
+            reject(name, source, f"error: {name} predicate 8 requires target feature avx", flags)
+            for avx in (False, True):
+                code = (source.replace("pub fn probe", '#[target_feature(enable="avx")] pub fn probe')
+                        if avx else source.replace("compare(a, b, 8)", "compare(a, b, 7)"))
+                subprocess.run([*cmd, "--edition=2024", *flags, "--emit=obj", "-o", "cmp.o", "-"],
+                               env=env, cwd=folder, input=code, text=True, check=True)
+                asm = subprocess.check_output(["objdump", "-d", "cmp.o"], cwd=folder, text=True)
+                if ("vcmp" in asm) != avx or "cmp" not in asm.split("<probe>:")[-1]:
+                    raise SystemExit(f"Wrong instruction set for {name} (avx={avx})")
 
         # ROUNDSS/SD copy high lanes from a separate first operand.
         for suffix, lanes, feature in (

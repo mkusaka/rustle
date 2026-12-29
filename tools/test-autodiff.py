@@ -246,6 +246,12 @@ fn cross(x: f64, y: f64) -> f64 { shifted(x, y)*bigger_square(y, x) + y }
 #[autodiff_reverse(rcross, Active, Active, Active)]
 fn reverse_cross(x: f64, y: f64) -> f64 { shifted(x, y)*bigger_square(y, x) + y }
 
+#[autodiff_forward(drem, Dual, Dual, Dual)]
+fn remainder(x: f64, y: f64) -> f64 { x % y }
+
+#[autodiff_reverse(rrem, Active, Active, Active)]
+fn rem_grad(x: f32, y: f32) -> f32 { x % y }
+
 #[autodiff_forward(dleast, Dual, Dual, Dual)]
 fn least(x: f64, y: f64) -> f64 { x.min(y) }
 
@@ -354,6 +360,11 @@ fn main() {
     assert_eq!(dx, -3.);
     drefs(&x, &mut dx, &y, &mut dy, 2.);
     assert_eq!((dx, dy), (3., 5.));
+    assert_eq!(drem(black_box(-7.), 2., 3., 4.), (-1., 10.));
+    assert_eq!(drem(black_box(7.), 2., -3., 4.), (1., 10.));
+    assert_eq!(drem(black_box(1.), 0., 0.1, 1.), (1.0 % 0.1, -9.));
+    assert_eq!(rrem(black_box(7.), 2., 3.), (1., 3., -9.));
+    assert_eq!(rrem(black_box(-7.), 2., 3.), (-1., 3., 9.));
     assert_eq!(dleast(black_box(1.), 3., 2., f64::INFINITY), (1., 3.));
     assert_eq!(dleast(black_box(f64::NAN), 3., 2., 5.), (2., 5.));
     assert_eq!(dleast(black_box(2.), 3., f64::NAN, 5.), (2., 3.));

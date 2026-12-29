@@ -35,6 +35,10 @@ pub extern "C" fn plain(plain_arg: u64) -> u64 {
     std::hint::black_box(plain_local)
 }
 
+pub enum Never {}
+#[unsafe(no_mangle)]
+pub fn empty(normal: usize, _impossible: Never) -> usize { normal }
+
 fn main() {
     assert_eq!(measured(39, 2), 42);
     assert_eq!(plain(41), 42);

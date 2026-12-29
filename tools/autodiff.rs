@@ -210,6 +210,21 @@ fn binary(
         BinOp::Add => graph.record(fx.bcx.ins().fadd(a.0, b.0), a.edge(Unit), b.edge(Unit), None),
         BinOp::Sub => graph.record(fx.bcx.ins().fsub(a.0, b.0), a.edge(Unit), b.edge(Neg), None),
         BinOp::Mul => graph.record(fx.bcx.ins().fmul(a.0, b.0), a.edge(Product(b.0)), b.edge(Product(a.0)), None),
+        BinOp::Rem => {
+            let ty = fx.bcx.func.dfg.value_type(a.0);
+            let name = if ty == types::F32 { "fmodf" } else { "fmod" };
+            let abi = AbiParam::new(ty);
+            let r = fx.lib_call(name, vec![abi, abi], vec![abi], &[a.0, b.0])[0];
+            let divisor = b.1.map(|index| {
+                // Recover the integer quotient from the actual remainder.
+                // Truncating the rounded division alone can cross a boundary.
+                let multiple = fx.bcx.ins().fsub(a.0, r);
+                let ratio = fx.bcx.ins().fdiv(multiple, b.0);
+                let quotient = fx.bcx.ins().nearest(ratio);
+                (index, NegativeProduct(quotient))
+            });
+            graph.record(r, a.edge(Unit), divisor, None)
+        }
         BinOp::Div => {
             let q = fx.bcx.ins().fdiv(a.0, b.0);
             graph.record(q, a.edge(Unit), b.edge(NegativeProduct(q)), Some(b.0))
