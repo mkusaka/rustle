@@ -88,6 +88,7 @@ jobs:
           tools/build-sysroot.sh
           export RUSTLE_BACKEND="$PWD/crates/backend/target/release/librustc_codegen_rustle.so"
           export RUSTLE_SYSROOT="$PWD/target/sysroot"
+          python3 tools/probe-raw.py
           python3 tools/verify-cranelift.py --fetch --compare
           PATH="$RUNNER_TEMP:$PATH" PYTHONPATH=tests python3 -m unittest -v \
             test_cranelift_cli test_nextest_cli test_hosted_references.QuickBoolReferences \
