@@ -13,7 +13,7 @@ permissions:
 jobs:
   tests:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -141,6 +141,13 @@ jobs:
         run: python3 tools/test-feature-crate.py --fetch
       - name: Audit dynamic dependencies and compare with LLVM control builds
         run: python3 tools/verify-cranelift.py --portable target/portable --fetch --compare
+      - name: Check optional system LeakSanitizer linkage and diagnostics
+        run: |
+          export LD_LIBRARY_PATH="$PWD/target/host/lib:$PWD/target/host/lib/rustlib/x86_64-unknown-linux-gnu/lib"
+          python3 tools/test-lsan.py target/host/bin/rustc target/host/lib/rustlib/x86_64-unknown-linux-gnu/codegen-backends/librustc_codegen_cranelift-*.so
+      - name: Compare core_arch behavior with LLVM
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/ci/stdarch-')
+        run: python3 tools/test-core-arch.py --fetch
       - name: Compare core, alloc and std integration tests with LLVM
         if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/ci/reseed' || github.ref == 'refs/heads/ci/reseed-std' || startsWith(github.ref, 'refs/heads/ci/portable-seed-')
         run: python3 tools/test-rust-library.py --suite coretests --suite alloctests --suite stdtests

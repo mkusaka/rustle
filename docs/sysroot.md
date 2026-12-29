@@ -169,3 +169,15 @@ cases. Four more entries were ignored and the offline selection excluded
 89 entries. The two fixtures and five external packages matched on 115
 tests. No LLVM load was observed in the audited Rustle builds. This
 observation excludes the initial bootstrap and the LLVM control builds.
+
+## Comparing x86 intrinsics
+
+Run `python3 tools/test-core-arch.py --fetch` with the pinned nightly,
+rust-src and the portable product. Subsequent runs can omit `--fetch`.
+The driver builds the upstream core_arch tests twice with isolated
+build directories. It keeps the Rust sources intact and omits Windows
+and WebAssembly test dependencies on Linux. It compares test names
+and outcomes, including CPU-dependent skips, and audits the Rustle
+process tree for LLVM loads. Instruction spelling checks are disabled
+because the two backends can emit different equivalent instructions.
+The comparison covers the available CPU features only.

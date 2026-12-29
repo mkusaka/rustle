@@ -1,0 +1,109 @@
+--- a/rustc_monomorphize/src/collector.rs
++++ b/rustc_monomorphize/src/collector.rs
+@@ -270,15 +270,12 @@
+         UsageMap { used_map: Default::default(), user_map: Default::default() }
+     }
+
+-    fn record_used<'a>(&mut self, user_item: MonoItem<'tcx>, used_items: &'a MonoItems<'tcx>)
+-    where
+-        'tcx: 'a,
+-    {
+-        for used_item in used_items.items() {
++    fn record_used(&mut self, user_item: MonoItem<'tcx>, edges: &[Spanned<MonoItem<'tcx>>]) {
++        let used_items: Vec<_> = edges.iter().map(|edge| edge.node).collect();
++        for &used_item in &used_items {
+             self.user_map.entry(used_item).or_default().push(user_item);
+         }
+-
+-        assert!(self.used_map.insert(user_item, used_items.items().collect()).is_none());
++        assert!(self.used_map.insert(user_item, used_items).is_none());
+     }
+
+     pub(crate) fn get_user_items(&self, item: MonoItem<'tcx>) -> &[MonoItem<'tcx>] {
+@@ -315,19 +312,11 @@
+         Self { items: FxIndexMap::default() }
+     }
+
+-    fn is_empty(&self) -> bool {
+-        self.items.is_empty()
+-    }
+-
+     fn push(&mut self, item: Spanned<MonoItem<'tcx>>) {
+         // Insert only if the entry does not exist. A normal insert would stomp the first span that
+         // got inserted.
+         self.items.entry(item.node).or_insert(item.span);
+     }
+-
+-    fn items(&self) -> impl Iterator<Item = MonoItem<'tcx>> {
+-        self.items.keys().cloned()
+-    }
+ }
+
+ impl<'tcx> IntoIterator for MonoItems<'tcx> {
+@@ -387,8 +376,6 @@
+     recursion_limit: Limit,
+     mode: CollectionMode,
+ ) {
+-    let mut used_items = MonoItems::new();
+-    let mut mentioned_items = MonoItems::new();
+     let recursion_depth_reset;
+
+     // Post-monomorphization errors MVP
+@@ -419,8 +406,9 @@
+     // In `mentioned_items` we collect items that were mentioned in this MIR but possibly do not
+     // need to be monomorphized. This is done to ensure that optimizing away function calls does not
+     // hide const-eval errors that those calls would otherwise have triggered.
+-    match starting_item.node {
++    let (mut used_items, mut mentioned_items) = match starting_item.node {
+         MonoItem::Static(def_id) => {
++            let mut used_items = MonoItems::new();
+             recursion_depth_reset = None;
+
+             // Statics always get evaluated (which is possible because they can't be generic), so for
+@@ -458,6 +446,7 @@
+             // mentioned_items stays empty since there's no codegen for statics. statics don't get
+             // optimized, and if they did then the const-eval interpreter would have to worry about
+             // mentioned_items.
++            (used_items.into_iter().collect(), Vec::new())
+         }
+         MonoItem::Fn(instance) => {
+             // Sanity check whether this ended up being collected accidentally
+@@ -488,10 +477,11 @@
+                     def_path_str,
+                 });
+             };
+-            used_items.extend(used.into_iter().copied());
+-            mentioned_items.extend(mentioned.into_iter().copied());
++            // items_of_instance already preserves first spans and insertion order.
++            (used.to_vec(), mentioned.to_vec())
+         }
+         MonoItem::GlobalAsm(item_id) => {
++            let mut used_items = MonoItems::new();
+             assert!(
+                 mode == CollectionMode::UsedItems,
+                 "should never encounter global_asm when collecting mentioned items"
+@@ -540,6 +530,7 @@
+             }
+
+             // mention_items stays empty as nothing gets optimized here.
++            (used_items.into_iter().collect(), Vec::new())
+         }
+     };
+
+@@ -579,13 +570,12 @@
+     {
+         let mut visited = OnceCell::default();
+         if mode == CollectionMode::UsedItems {
+-            used_items
+-                .items
+-                .retain(|k, _| visited.get_mut_or_init(|| state.visited.lock()).insert(*k));
++            used_items.retain(|edge| visited.get_mut_or_init(|| state.visited.lock()).insert(edge.node));
+         }
+
+         let mut mentioned = OnceCell::default();
+-        mentioned_items.items.retain(|k, _| {
++        mentioned_items.retain(|edge| {
++            let k = &edge.node;
+             !visited.get_or_init(|| state.visited.lock()).contains(k)
+                 && mentioned.get_mut_or_init(|| state.mentioned.lock()).insert(*k)
+         });

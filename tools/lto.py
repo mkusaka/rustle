@@ -30,8 +30,8 @@ splice("lib.rs", "        match (sess.target.requires_lto,", "        if sess.op
             && sess.opts.target_triple.to_string() != "x86_64-unknown-linux-gnu" {
             sess.dcx().fatal("CLIF LTO requires x86-64 GNU/Linux");
         }
-        if lto && ((sess.opts.incremental.is_some() && !matches!(sess.early_lto(), LtoCli::Thin)) || producer) {
-            sess.dcx().fatal("CLIF LTO does not support incremental fat LTO or linker-plugin final links");
+        if lto && producer {
+            sess.dcx().fatal("CLIF LTO does not support linker-plugin final links");
         }
 
 """)
@@ -61,9 +61,9 @@ replace("lib.rs", anchor, anchor + """
 """)
 replace("base.rs", "    func: Function,\n    clif_comments:", "    pub(crate) func: Function,\n    clif_comments:")
 aot = "driver/aot.rs"
-replace(aot, "use std::convert::Infallible;", "mod lto;")
-replace(aot, "    global_asm: String,", "    global_asm: String,\n    summaries: Vec<u8>,")
-replace(aot, "        global_asm,\n    }", "        global_asm,\n        summaries: Vec::new(),\n    }")
+replace(aot, "use std::convert::Infallible;", "pub(crate) mod lto;")
+replace(aot, "    global_asm: String,", "    global_asm: String,\n    summaries: Vec<u8>,\n    fat_slot: Option<(usize, String)>,")
+replace(aot, "        global_asm,\n    }", "        global_asm,\n        summaries: Vec::new(),\n        fat_slot: lto::FatScope::slot(tcx.sess, cgu_name),\n    }")
 anchor = "                module.codegened_functions.push(codegened_function);"
 replace(aot, anchor, """                if (tcx.sess.opts.cg.linker_plugin_lto.enabled() || tcx.sess.lto() != rustc_session::config::Lto::No)
                     && item_data.linkage == RLinkage::External
@@ -105,12 +105,21 @@ for method, body in [
 (src/"driver/aot").mkdir(exist_ok=True)
 (src/"driver/aot/lto.rs").write_text(Path(__file__).with_suffix(".rs").read_text())
 
-# CLIF summaries are insufficient to reconstruct a complete pre-LTO CGU.
-# Keep rustc query caching but never publish reusable object work products.
-replace("lib.rs", "        ongoing_codegen\n            .downcast", "        let result = ongoing_codegen\n            .downcast")
-anchor = "            .join(sess, incr_comp_session, crate_info)"
-replace("lib.rs", anchor, anchor + """;
-        if sess.opts.incremental.is_some() && sess.lto() == rustc_session::config::Lto::Thin {
+# Retain full local modules only until the matching session finishes.
+replace("lib.rs", "            Box::new(rustc_codegen_ssa::base::codegen_crate(driver::aot::AotDriver, tcx))",
+        """            let pending = driver::aot::lto::FatScope::begin(tcx.sess);
+            Box::new((rustc_codegen_ssa::base::codegen_crate(driver::aot::AotDriver, tcx), pending))""")
+splice("lib.rs", "        ongoing_codegen\n            .downcast", "    }\n}", """
+        type Job = rustc_codegen_ssa::back::write::OngoingCodegen<driver::aot::AotDriver>;
+        let (job, _pending) = *ongoing_codegen
+            .downcast::<(Job, Option<driver::aot::lto::FatScope>)>()
+            .unwrap();
+        let result = job.join(sess, incr_comp_session, crate_info);
+        // Preserve rustc query caching but never publish reusable object
+        // work products. Summaries cannot reconstruct a complete CGU.
+        if sess.opts.incremental.is_some()
+            && matches!(sess.lto(), rustc_session::config::Lto::Thin | rustc_session::config::Lto::Fat) {
             return (result.0, WorkProductMap::default());
         }
-        result""")
+        result
+""")

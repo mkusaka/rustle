@@ -415,6 +415,42 @@ fn native(c: &CodegenContext, name: String, bytes: &[u8]) -> Result<CompiledModu
     })
 }
 
+// With incremental compilation rustc serializes each local module before
+// calling fat LTO. Keep the live CLIF units until join_codegen returns.
+// Session identity stays in process. Neither pointers nor handles go into
+// cache files, and an old summary cannot stand in for a missing body.
+use std::collections::BTreeMap;
+type Pending = BTreeMap<String, AotModule>;
+static FAT: Mutex<BTreeMap<usize, Pending>> = Mutex::new(BTreeMap::new());
+pub(crate) struct FatScope(usize);
+
+impl FatScope {
+    fn key(sess: &Session) -> Option<usize> {
+        (sess.opts.incremental.is_some() && sess.lto() == rustc_session::config::Lto::Fat)
+            .then(|| std::ptr::from_ref(sess).addr())
+    }
+
+    pub(crate) fn begin(sess: &Session) -> Option<Self> {
+        let key = Self::key(sess)?;
+        let previous = FAT.lock().unwrap().insert(key, Pending::new());
+        assert!(previous.is_none());
+        Some(Self(key))
+    }
+
+    pub(super) fn slot(sess: &Session, name: &str) -> Option<(usize, String)> {
+        Some((Self::key(sess)?, name.to_owned()))
+    }
+}
+
+impl Drop for FatScope {
+    fn drop(&mut self) {
+        let _pending = FAT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
 pub(super) fn fat(
     sess: &Session,
     c: &CodegenContext,
@@ -434,8 +470,18 @@ fn fat_inner(
     let mut local = Vec::new();
     let mut index = Index::default();
     for input in modules {
-        let FatLtoInput::InMemory(m) = input else {
-            return Err("incremental CLIF LTO is unsupported".into());
+        let m = match input {
+            FatLtoInput::InMemory(m) => m,
+            FatLtoInput::Serialized { name, .. } => {
+                let key = FatScope::key(sess).ok_or("unexpected serialized CLIF input")?;
+                let module = FAT
+                    .lock()
+                    .unwrap()
+                    .get_mut(&key)
+                    .and_then(|pending| pending.remove(&name))
+                    .ok_or("missing live CLIF input for incremental fat LTO")?;
+                ModuleCodegen::new_regular(name, module)
+            }
         };
         index.local(&m.module_llvm);
         import(
@@ -504,6 +550,20 @@ pub(crate) struct Buffer {
 }
 impl Buffer {
     pub(super) fn new(mut module: AotModule) -> Self {
+        if let Some((key, name)) = module.fat_slot.take() {
+            let summaries = module.summaries.clone();
+            let previous = FAT
+                .lock()
+                .unwrap()
+                .get_mut(&key)
+                .expect("active incremental CLIF fat LTO session")
+                .insert(name, module);
+            assert!(previous.is_none());
+            return Self {
+                module: Mutex::new(None),
+                summaries,
+            };
+        }
         let summaries = std::mem::take(&mut module.summaries);
         Self {
             module: Mutex::new(Some(module)),

@@ -9,7 +9,7 @@ different backend handles code generation.
 
 ## Build and activate
 
-Start in the repository root, in Bash, with rustup on PATH. Install GCC,
+Start in the repository root, in Bash, with rustup on PATH. Install GCC, GNU patch,
 GNU binutils (including as, objcopy and ld.bfd), Python 3.12+, curl, GNU tar and xz. Allow
 several GiB of free disk space for the temporary compiler build and Cargo
 caches. The first command installs the bootstrap compiler.

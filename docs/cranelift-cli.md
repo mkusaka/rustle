@@ -323,12 +323,13 @@ There is no interprocedural optimization between precompiled dependencies.
 Thin mode emits separate objects. Fat mode merges the objects with
 `ld.bfd -r`. Both modes require native ELF inputs, a final executable
 link and split DWARF disabled. Dynamic library LTO, explicit plugin
-paths, incremental fat LTO and LLVM bitcode inputs are unsupported.
+paths and LLVM bitcode inputs are unsupported.
 
-With `(rustle-lto-inc-v1)`, incremental ThinLTO retains rustc query caching.
+With `(rustle-lto-inc-v1)`, both modes retain rustc query caching for incremental builds.
 The final crate regenerates every codegen unit on recompilation. CLIF
 summaries do not contain enough information to rebuild an arbitrary
-caller when an imported function changes. Cargo can still reuse fresh
+caller when an imported function changes. Fat LTO holds the current
+compilation’s live CLIF units in memory until linking. Cargo can still reuse fresh
 dependencies and skip an unchanged build.
 
 ## Watch and nextest

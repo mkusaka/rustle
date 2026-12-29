@@ -103,7 +103,9 @@ def run(root, env, args, data="", *, strict=False, timeout=900, reference=()):
         logs = Path(tmp)
         child = dict(env, LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(logs / "loader"))
         cargo = [env["AUDIT_CARGO"]] if "AUDIT_CARGO" in env else ["cargo", NIGHTLY]
-        result = subprocess.run([*cargo, "rustle", *args, "--offline", "--locked"],
+        # Cargo flags must precede any libtest arguments.
+        split = args.index("--") if "--" in args else len(args)
+        result = subprocess.run([*cargo, "rustle", *args[:split], "--offline", "--locked", *args[split:]],
                                 text=True, input=data, capture_output=True, cwd=root, env=child,
                                 timeout=timeout)
         if result.returncode and not env.get("CI"):

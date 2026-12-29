@@ -148,6 +148,8 @@ manifest.write_text(manifest.read_text().replace("[dependencies]", "[dependencie
 PY
 python3 "$tools/host-asm.py" compiler-src/compiler
 python3 "$tools/host-bitcode.py" compiler-src/compiler
+# Reuse the edges already deduplicated by items_of_instance.
+patch --batch --forward --fuzz=0 -p1 -d compiler-src/compiler < "$tools/host-mono.patch"
 python3 "$tools/stage-clif.py" compiler-src/compiler/rustc_codegen_cranelift
 cp "$tools/host.lock" compiler-src/Cargo.lock
 jobs=${JOBS:-3}

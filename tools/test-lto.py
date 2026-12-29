@@ -79,17 +79,18 @@ fn main() {
     main.write_text("""
 fn main() { println!("{}", dep::transform(std::hint::black_box(5))); }
 """)
-    for scale in (2, 3, 3):
-        dep.write_text(f"""
-#[unsafe(no_mangle)]
-pub extern "C" fn transform(x: u32) -> u32 {{ x * {scale} }}
-""")
-        subprocess.run([*cmd, "--crate-type=rlib", "-Clinker-plugin-lto", "-Cincremental=dep-cache", dep],
-                       cwd=tmp, env=env, check=True, timeout=120)
-        subprocess.run([*cmd, "--crate-type=bin", "--extern", "dep=libdep.rlib",
-                        "-Cincremental=caller-cache", "-Clto=thin", main],
-                       cwd=tmp, env=env, check=True, timeout=120)
-        if subprocess.check_output([binary], timeout=10, text=True).strip() != str(5 * scale):
-            raise SystemExit("Stale incremental CLIF ThinLTO result")
-        if "transform" in subprocess.check_output(["nm", "--defined-only", binary], text=True).split():
-            raise SystemExit("Incremental CLIF ThinLTO did not inline the updated body")
+    for mode in ("thin", "fat"):
+        for scale in (2, 3, 3):
+            dep.write_text(f"""
+    #[unsafe(no_mangle)]
+    pub extern "C" fn transform(x: u32) -> u32 {{ x * {scale} }}
+    """)
+            subprocess.run([*cmd, "--crate-type=rlib", "-Clinker-plugin-lto", "-Cincremental=dep-cache", dep],
+                           cwd=tmp, env=env, check=True, timeout=120)
+            subprocess.run([*cmd, "--crate-type=bin", "--extern", "dep=libdep.rlib",
+                            f"-Cincremental=caller-{mode}", f"-Clto={mode}", main],
+                           cwd=tmp, env=env, check=True, timeout=120)
+            if subprocess.check_output([binary], timeout=10, text=True).strip() != str(5 * scale):
+                raise SystemExit(f"Stale incremental CLIF {mode} LTO result")
+            if "transform" in subprocess.check_output(["nm", "--defined-only", binary], text=True).split():
+                raise SystemExit(f"Incremental CLIF {mode} LTO did not inline the updated body")
