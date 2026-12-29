@@ -121,8 +121,19 @@ fn rustle_print_target(
                 .flat_map(|(names, _)| names.split_ascii_whitespace())
                 .chain(RUSTLE_CLIF_PRESETS.iter().copied())
                 .collect();
+            // The target default is independent of a -Ctarget-cpu override.
+            let default_cpu: &str = &sess.target.cpu;
             for name in names {
-                writeln!(out, "    {name}").unwrap();
+                if name == default_cpu && !sess.target.need_explicit_cpu {
+                    writeln!(
+                        out,
+                        "    {name} - This is the default target CPU for the current build target (currently {}).",
+                        sess.target.llvm_target
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(out, "    {name}").unwrap();
+                }
             }
         }
         PrintKind::TargetFeatures => {

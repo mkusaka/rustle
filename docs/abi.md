@@ -47,7 +47,7 @@ Only returns, jumps and integer switches are accepted as terminators. Calls, dro
 
 A Quick leaf cannot call a function that panics or start a Rust panic itself. Panic handling and cleanup stay with the selected backend. In Cranelift mode, the [distribution backend](sysroot.md#distribution-backend) uses `panic=abort`. The [experimental unwinding build](sysroot.md#experimental-unwinding) supports panic recovery.
 
-Quick emits raw instructions without source-level debug information or call frame information (CFI). A profiler or signal handler that samples execution **inside a Quick leaf** may be unable to walk back to the caller, even on Linux where rustc normally emits unwind tables by default. Pass `-Cforce-unwind-tables=yes` in `RUSTFLAGS` to keep target functions on the selected backend. This disables Quick selection and preserves the backend's own stack-trace support.
+Quick emits call frame information (CFI) when the target or `-Cforce-unwind-tables=yes` requires it. The adapter records stack changes in the leaf's prologue and epilogue. If Rustle cannot describe a frame, the original backend retains the function. Forced frame pointers still disable Quick selection. Source-level debug information for Quick instructions remains unavailable.
 
 ## Selection and verification
 

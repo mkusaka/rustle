@@ -32,6 +32,33 @@ fn main() {
     subprocess.run([*cmd, "-Cprofile-generate", f"-Clink-arg={collector}"], env=env, check=True)
     training = root / "train"
     exe.rename(training)
+
+    # A bare training flag uses the workload's cwd without a runner.
+    env.pop("RUSTLE_PGO_DIR", None)
+    default = root / "default"
+    default.mkdir()
+    subprocess.run([training], cwd=default, env=env, check=True)
+    merge(default, root / "default.pgo")
+    bad = subprocess.run([training], cwd=default, env=dict(env, RUSTLE_PGO_DIR=""),
+                         capture_output=True)
+    if bad.returncode != 125 or len(list(default.glob("regions.*"))) != 1:
+        raise SystemExit("Empty native training override fell back to the current directory")
+
+    # Even if both collectors are linked, a coverage-only executable
+    # must not emit a PGO file or default to writing coverage in cwd.
+    coverage = root / "coverage.o"
+    subprocess.run(["gcc", "-fPIC", "-c", Path(__file__).with_name("native-coverage.c"),
+                    "-o", coverage], check=True)
+    subprocess.run([*cmd, "-Cinstrument-coverage", f"-Clink-arg={collector}",
+                    f"-Clink-arg={coverage}"], env=env, check=True)
+    env.pop("RUSTLE_COVERAGE_DIR", None)
+    subprocess.run([exe], cwd=root, env=env, check=True)
+    reports = root / "reports"
+    reports.mkdir()
+    subprocess.run([exe], cwd=root, env=dict(env, RUSTLE_COVERAGE_DIR=str(reports)), check=True)
+    if any(root.glob("regions.*")) or len(list(reports.glob("regions.*"))) != 1:
+        raise SystemExit("Unexpected coverage-only output destination")
+
     for direction, args in (("jle", []), ("jg", ["negative"])):
         folder = root / direction
         folder.mkdir()
@@ -52,7 +79,6 @@ fn main() {
 
     # Multiple CGUs request one path relative to the workload's working
     # directory. Native records must still be consumable by the normal merger.
-    env.pop("RUSTLE_PGO_DIR", None)
     generate = [*cmd, "-Ccodegen-units=2", f"-Clink-arg={collector}"]
     subprocess.run([*generate, "-Cprofile-generate=training files/counts"], env=env, check=True)
     outputs = root / "training files" / "counts"

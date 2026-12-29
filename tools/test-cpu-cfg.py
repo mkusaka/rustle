@@ -182,6 +182,14 @@ def check(compiler, backend):
         if set(names) != expected or len(names) != len(expected):
             raise SystemExit(f"Unexpected --print={query} output: missing {sorted(expected - set(names))}, "
                              f"extra {sorted(set(names) - expected)} or duplicate entries")
+        if query == "target-cpus":
+            overridden = subprocess.check_output(
+                [*cmd, "-Ctarget-cpu=x86-64-v2", "--print=target-cpus"],
+                text=True, env=env, timeout=60)
+            for listing in (output, overridden):
+                defaults = re.findall(r"^    (\S+) +- This is the default target CPU\b", listing, re.M)
+                if defaults != ["x86-64"]:
+                    raise SystemExit("Expected only x86-64 to be marked as the target default")
         if query == "target-features":
             for name, description in (("avx2", "Rust cfg and Cranelift ISA setting"),
                                       ("aes", "Rust cfg without a separate Cranelift ISA setting")):

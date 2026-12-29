@@ -547,3 +547,23 @@ convention for both definitions and calls, including function pointers.
 Build both sides with the same backend. A separately compiled LLVM function
 can use a different register assignment. The preserve-none optimization
 itself is unavailable.
+
+## x86 interrupt entry points
+
+On x86-64 GNU/Linux the staged backend can emit ordinary
+`extern "x86-interrupt"` definitions with `-Cpanic=abort -Cno-redzone=yes`
+and the baseline x86-64 CPU. The first argument uses the hardware frame
+and must occupy 1 to 40 bytes with alignment at most 8. A second argument,
+if present, is a `u64` or `usize` error code. Calls through this ABI are
+rejected. Naked definitions and foreign symbols remain addressable.
+
+The assembly entry saves the general registers and legacy floating-point
+and SSE state before calling a private body. This assumes FXSAVE64 is
+available. Extended vector state is outside this contract. All code
+reachable from the body, including assembly and dependencies, must also
+respect the baseline and red-zone restrictions. The backend cannot
+verify these conditions across a linked image.
+
+The [object checks](../tools/test-interrupt.py) inspect emitted symbols,
+relocations, instructions and unwind tables. They do not install or execute
+an interrupt handler.
