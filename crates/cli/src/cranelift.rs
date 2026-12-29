@@ -186,9 +186,29 @@ pub fn configure(
         eprintln!("rustle: Cranelift target, host and doctest codegen with prebuilt sysroot");
     }
     panic.hash(key);
-    // Override inherited capability flags when switching compilers.
+    // A standalone plugin may have different capabilities than the host's
+    // default backend. Probe it only after compiler and sysroot validation.
+    let capabilities = if stamp.is_file() {
+        let probe = probes.map(|dir| dir.join(format!("clif-{:016x}", key.finish())));
+        if let Some(bytes) = super::read_stamp(probe.as_deref()) {
+            String::from_utf8(bytes)?
+        } else {
+            let result = Command::new(compiler_root.join("bin/rustc"))
+                .arg(format!("-Zcodegen-backend={}", backend.display()))
+                .arg("-vV")
+                .output()?;
+            let line = version_line(&String::from_utf8(result.stdout)?).to_owned();
+            if !result.status.success() || line.is_empty() {
+                return Err("could not identify the selected Cranelift plugin".into());
+            }
+            super::save_stamp(probe.as_deref(), line.as_bytes());
+            line
+        }
+    } else {
+        version_line(version).to_owned()
+    };
     cmd.env("RUSTLE_CLIF_PANIC", panic)
-        .env("RUSTLE_CLIF_VERSION", version_line(version));
+        .env("RUSTLE_CLIF_VERSION", capabilities);
     if panic == "abort" {
         if ["CARGO_PROFILE_DEV_PANIC", "CARGO_PROFILE_RELEASE_PANIC"]
             .iter()
@@ -335,7 +355,7 @@ pub fn check_flags<'a>(flags: &'a [String], abort: bool, version: &str) -> Resul
             "codegen-emit-retag" => !has("(rustle-retag-v1)"),
             "jump-tables" => disabled && !has("(rustle-switch-v1)"),
             "instrument-xray" => !disabled && setting != "never",
-            "instrument-coverage" => !disabled && setting != "0",
+            "instrument-coverage" => !disabled && setting != "0" && !has("(rustle-cov-v1)"),
             "debuginfo-compression" => {
                 setting != "none"
                     && (!has("(rustle-dwarf-v1)") || !matches!(setting, "zlib" | "zstd"))

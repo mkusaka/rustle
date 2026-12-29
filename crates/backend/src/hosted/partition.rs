@@ -113,6 +113,7 @@ fn plain_codegen(s: &Session) -> bool {
     let opts = &s.opts.unstable_opts;
     !cg.linker_plugin_lto.enabled()
         && cg.jump_tables
+        && !s.instrument_coverage()
         && cg.force_frame_pointers == FramePointer::MayOmit
         && cg.force_unwind_tables != Some(true)
         && opts.cf_protection == CFProtection::None

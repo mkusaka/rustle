@@ -77,6 +77,12 @@ proxy run --offline -- 'two words' >stdout 2>run-log
 grep -Fxq 'two words' stdout
 proxy test --offline >stdout 2>test-log
 grep -Fq '1 passed; 0 failed' stdout
+# Check native coverage and keep the loader audit active.
+LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" \
+    python3 "$repo/tools/coverage.py" -o "$tmp/test.info" -- cargo +rustle test --offline \
+    >stdout 2>coverage-log
+grep -Fq '1 passed; 0 failed' stdout
+grep -Eq '^DA:3,[1-9][0-9]*$' "$tmp/test.info"
 # Exercise the same backend through the Cargo rustc subcommand. Request
 # all four forms of instrumentation on the final crate only.
 cp "$repo/tools/mcount-test.rs" src/main.rs
@@ -112,7 +118,7 @@ binary=$(artifact)
 nm -u "$binary" >imports
 grep -Fq __fentry__ imports
 "$binary"
-for log in default-log run-log test-log instrument-log fentry-log; do
+for log in default-log run-log test-log coverage-log instrument-log fentry-log; do
     grep -Fq '"backend":"cranelift"' "$log"
     grep -Fq '"llvm":false' "$log"
     grep -Fq '"llvm_items":0' "$log"

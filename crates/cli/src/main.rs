@@ -762,13 +762,6 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         clif,
         stamp.as_deref(),
     )?;
-    if action == "rustc"
-        && let Some(extra) = tail.get(1..)
-    {
-        // Reject conflicts before Cargo starts host builds. The wrapper
-        // validates the final arguments again, including merged rustflags.
-        cranelift::check_flags(extra, false, &version)?;
-    }
     identify(&driver, &mut key)?;
     // Invoke the runner directly so a workspace Cargo alias cannot replace
     // the subcommand. nextest launches the selected Cargo with our wrapper.
@@ -793,6 +786,18 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         cmd.env("RUSTDOC", sysroot.join("bin/rustdoc"));
         false
     };
+    if action == "rustc"
+        && let Some(extra) = tail.get(1..)
+    {
+        // Reject conflicts before Cargo starts host builds. The wrapper
+        // validates the final arguments again, including merged rustflags.
+        let selected = cmd
+            .get_envs()
+            .find(|(key, _)| *key == "RUSTLE_CLIF_VERSION")
+            .and_then(|(_, value)| value?.to_str())
+            .unwrap_or(&version);
+        cranelift::check_flags(extra, false, selected)?;
+    }
     for &(variable, default) in engines {
         let name = env::var(variable).unwrap_or_else(|_| default.to_owned());
         if hosted && !clif {

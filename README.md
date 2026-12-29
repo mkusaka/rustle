@@ -194,6 +194,25 @@ cd ../..
 
 The direct adapter reserves 64 KiB of code, 16 KiB of data, 128 pointers and 128 symbols for edits. Larger changes can trigger a full relink. The next edit can patch the replacement. To restore the upstream reserves, rebuild with `RUSTLE_FULL_RESERVE=1 tools/bootstrap.sh`. The build modifies a temporary copy of the limits module.
 
+## Native line coverage
+
+With a matching portable host, run the following from the checkout. Use a
+fresh output path for each report.
+
+```bash
+python3 tools/coverage.py -o hosted.info -- cargo +rustle test --offline --manifest-path examples/hosted/Cargo.toml
+```
+
+The runner builds a small collector with GCC and passes
+`-Cinstrument-coverage -Zno-profiler-runtime` to target crates. The patched
+compiler emits atomic counters for MIR source regions. Each normally
+exiting test process writes a private file. The runner sums counts for
+identical regions and uses the highest region count on each line for LCOV.
+Use `CARGO_ENCODED_RUSTFLAGS` for additional flags. Source paths appear in
+the report, so review them before sharing. This mode counts emitted code
+and can omit functions or regions removed before code generation.
+It does not produce LLVM profiles, branch coverage or PGO data.
+
 ## Validation and profiling
 
 See [benchmark results](BENCHMARKS.md) for measured latency, reuse and limitations.

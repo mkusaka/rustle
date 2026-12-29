@@ -154,7 +154,7 @@ def check_clif_flags(flags, env):
                 or (key == "codegen-emit-retag" and "(rustle-retag-v1)" not in markers)
                 or (key == "jump-tables" and disabled and "(rustle-switch-v1)" not in markers)
                 or (key == "instrument-xray" and not disabled and setting != "never")
-                or (key == "instrument-coverage" and not disabled and setting != "0")
+                or (key == "instrument-coverage" and not disabled and setting != "0" and "(rustle-cov-v1)" not in markers)
                 or (key == "debuginfo-compression" and setting != "none"
                     and ("(rustle-dwarf-v1)" not in markers or setting not in ("zlib", "zstd")))
                 or (key == "stack-protector" and setting != "none"
@@ -314,6 +314,10 @@ def configure_clif(env, key, compiler, version, rustle):
             key.update(file_identity(lib))
     key.update(panic.encode())
     env["RUSTLE_CLIF_PANIC"] = panic
+    if marker.is_file():
+        version = output(compiler, f"-Zcodegen-backend={path}", "-vV", env=env)
+        if not clif_version_line(version):
+            raise Error("could not identify the selected Cranelift plugin")
     env["RUSTLE_CLIF_VERSION"] = clif_version_line(version)
     if panic == "abort":
         if "unwind" in (env.get("CARGO_PROFILE_DEV_PANIC"), env.get("CARGO_PROFILE_RELEASE_PANIC")):
