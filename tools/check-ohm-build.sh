@@ -22,7 +22,12 @@ python3 "$tools/check-ohm-source.py" "$src" --require-lock
 mkdir "$work"
 # Build the seed outside the compiler workspace. The initial nightly
 # still links LLVM. Only the subsequent Ohm build can use an audited host.
-if [[ ${GITHUB_ACTIONS:-} == true && ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-seed-* ]]; then
+if [[ -n ${RUSTLE_HOST_SEED:-} && -n ${RUSTLE_STAGE0_CLIF:-} ]]; then
+    echo "Choose either a staged seed or a stage0 Cranelift plugin" >&2
+    exit 2
+fi
+if [[ -z ${RUSTLE_HOST_SEED:-} && ${GITHUB_ACTIONS:-} == true &&
+      ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-seed-* ]]; then
     initial=$(realpath -e "$tools/../target/tools/librustc_codegen_cranelift.so")
     RUSTLE_STAGE0_CLIF="$initial" "$tools/bootstrap-host.sh" "$work/seed"
     export RUSTLE_HOST_SEED="$work/seed"
@@ -41,6 +46,7 @@ unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR RUSTC_OVERRIDE_VERSION_STRING
 export GIT_CEILING_DIRECTORIES="$work"
 "$tools/test-ohm-sysroot.sh"
 python3 "$tools/../tests/test_ohm_plugin.py"
+python3 "$tools/../tests/test_ohm_doctest_loader.py"
 python3 "$tools/../tests/test_ohm_library.py"
 # A docs workspace must not inherit compiler-only feature resolution.
 OHM_SOURCE="$src" python3 "$tools/../tests/test_ohm_relink.py"
@@ -145,5 +151,13 @@ done
 ln "$work/ohm-std/rustle-sysroot.json" "$root/"
 "$tools/smoke-ohm-host.sh" "$root"
 python3 "$tools/smoke-ohm-plugin.py" "$root" "$out/librustc_codegen_rustle.so"
+mkdir "$root/lib/rustle"
+rustle="$root/lib/rustle/librustc_codegen_rustle.so"
+ln "$out/librustc_codegen_rustle.so" "$rustle"
 RUSTLE_HOST_SEED="$sysroot" RUSTLE_OHM_PRIVATE="$work/compiler-lib" \
     "$tools/build-ohm-rustdoc.sh" "$work/docs" "$root" "$sysroot/bin/cargo"
+"$tools/build-ohm-cli.sh" "$root" "$rustle" "$sysroot/bin/cargo"
+"$tools/test-ohm-cargo.sh" "$root" "$rustle" "$root/bin/cargo" "$tools/.."
+if [[ ${GITHUB_ACTIONS:-} == true && -n ${RUSTLE_STAGE0_CLIF:-} ]]; then
+    python3 "$tools/bench-ohm-host.py" "$root" "$rustle" "$sysroot"
+fi

@@ -49,6 +49,42 @@ This port is under development. The CI branch prefix `ci/ohm-host-full-`
 selects the full build. The `ci/ohm-host-full-seed-` variant also stages
 a Cranelift seed first. That initial seed still needs the pinned nightly.
 
+## Rebuilding with a staged seed
+
+Start with a native Rustle host built at the pinned revision. To create
+one locally, first install the pinned nightly and components listed above.
+Creating that initial seed requires an LLVM-linked compiler.
+
+```sh
+RUSTLE_STAGE0_CODEGEN=cranelift RUSTLE_REBUILD_HOST_STD=1 RUSTLE_REBUILD_CARGO=1 \
+    tools/bootstrap-host.sh target/ohm-seed
+```
+
+Once the seed and the extracted Ohm source are available, run
+
+```sh
+tools/test-ohm-seed.sh target/ohm-src target/ohm-seed target/ohm-clean
+```
+
+This starts with an empty Cargo home. It needs network access for pinned
+inputs. It guards against rustup fallback and inspects loaded libraries.
+The staged Cargo acceptance test exercises a build script, a procedural
+macro, a path dependency, the binary and both unit and integration tests.
+It runs with the plugin selected directly and through the installed
+`cargo rustle` subcommand in Cranelift-only mode.
+
+For a separate LLVM comparison use the original nightly installation
+as the third argument. The benchmark checks the names and outcomes of
+shlex library tests for cold builds, unchanged runs and timestamp-only
+rebuilds. It exercises the plugin directly. It does not measure Quick.
+
+```sh
+driver=target/ohm-clean/driver
+python3 tools/bench-ohm-host.py "$driver" \
+    "$driver/lib/rustle/librustc_codegen_rustle.so" \
+    "$(rustc +nightly-2026-11-13 --print sysroot)"
+```
+
 ## Source inputs
 
 The source check uses Python 3.11+ and a local Git object database or

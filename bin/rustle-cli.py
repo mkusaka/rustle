@@ -30,6 +30,7 @@ Set RUSTLE_TOOLCHAIN to explicitly select a different rustup rustc for this Carg
 Set RUSTLE_OHM_MIR=1 for the experimental single-bin Ohm MIR text bridge.
 Set RUSTLE_MODE=daemon to keep incremental compiler state and RUSTLE_TRACE=1 for counters.
 Ordinary builds use Quick plus Cranelift. Bare binaries use Rattle.
+Set RUSTLE_CLIF_ONLY=1 with the Cranelift engine to disable Quick.
 Use hosted for the optional LLVM build or direct to require Rattle.
 Set RUSTLE_ENGINE=baseline or verified with RUSTLE_VERIFIED for reference builds.
 Use --release for oneshot O3 builds with the MIR adapter.
@@ -537,9 +538,24 @@ def configure_clif(env, key, compiler, version, rustle):
     print(f"rustle: Cranelift target, host and doctest codegen with {name} sysroot", file=sys.stderr)
 
 
+def clif_only(env):
+    value = env.get("RUSTLE_CLIF_ONLY", "0")
+    if value == "0":
+        return False
+    if value != "1":
+        raise Error("expected RUSTLE_CLIF_ONLY=0 or 1")
+    if env.get("RUSTLE_ENGINE") != "cranelift" or env.get("RUSTLE_OHM_MIR") == "1":
+        raise Error("RUSTLE_CLIF_ONLY=1 requires the Cranelift engine")
+    if "RUSTLE_MIR_ADAPTER" in env:
+        raise Error("RUSTLE_CLIF_ONLY=1 conflicts with RUSTLE_MIR_ADAPTER")
+    return True
+
+
 def wrapper(args):
     """Cargo passes the compiler as argv[1]. Preserve host and probe invocations."""
     rustc, *flags = args
+    # Cargo configuration may introduce an adapter after launch.
+    clif_only(os.environ)
     if os.environ.get("RUSTLE_ENGINE") == "cranelift":
         if rustc == os.environ.get("RUSTLE_RUSTC_PROXY"):
             rustc = os.environ["RUSTLE_CARGO_RUSTC"]
@@ -624,6 +640,7 @@ def configure(env, doctor=False):
     import mmap
     import shutil
 
+    only = clif_only(env)
     if env.get("RUSTLE_SYNC", "1") not in ("0", "1"):
         raise Error("expected RUSTLE_SYNC=0 or 1")
     bridge = env.get("RUSTLE_OHM_MIR") == "1"
@@ -716,6 +733,10 @@ def configure(env, doctor=False):
         raise Error(f"{engine} only supports oneshot builds")
     if engine == "cranelift":
         configure_clif(env, key, compiler, vv, backend)
+        if only:
+            key.update(b"rustle-clif-only-v1")
+            print("rustle: Cranelift only, Quick disabled", file=sys.stderr)
+            return key.hexdigest()[:20]
         adapter = shutil.which(env.get("RUSTLE_MIR_ADAPTER", "rustle-mir-adapter"))
         if not adapter and "RUSTLE_MIR_ADAPTER" not in env:
             adapter = shutil.which(str(ROOT / "target/tools/rustle-mir-adapter"))

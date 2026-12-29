@@ -48,7 +48,7 @@ def invoke(cwd, command, env, label, data=b""):
     return process, elapsed
 
 
-def package(name, root, env, fetch):
+def package(name, root, env, fetch, *, cargo=("cargo", TOOLCHAIN)):
     version, checksum, _ = PACKAGES[name]
     crate = f"{name}-{version}"
     cache = Path(env.get("CARGO_HOME", Path.home() / ".cargo")) / "registry/cache"
@@ -59,14 +59,14 @@ def package(name, root, env, fetch):
 
     archive = lookup()
     if not archive and fetch:
-        invoke(root, ["cargo", TOOLCHAIN, "info", f"{name}@{version}"], env, f"fetch {crate}")
+        invoke(root, [*cargo, "info", f"{name}@{version}"], env, f"fetch {crate}")
         archive = lookup()
     if not archive:
         raise RuntimeError(f"no matching archive for {crate}; pass --fetch to populate Cargo's cache")
     if fetch:
         with tarfile.open(archive) as data:
             data.extractall(root, filter="data")
-        invoke(root / crate, ["cargo", TOOLCHAIN, "fetch", "--locked", "--target", TARGET],
+        invoke(root / crate, [*cargo, "fetch", "--locked", "--target", TARGET],
                env, f"fetch {crate} dependencies")
     return archive
 

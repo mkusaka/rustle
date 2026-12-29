@@ -173,8 +173,30 @@ fn bare_target(flags: &[String], data: &serde_json::Value) -> Result<bool> {
     Ok(found)
 }
 
+fn clif_only(clif: bool) -> Result<bool> {
+    let Some(value) = env::var_os("RUSTLE_CLIF_ONLY") else {
+        return Ok(false);
+    };
+    if value == "0" {
+        return Ok(false);
+    }
+    if value != "1" {
+        return Err("expected RUSTLE_CLIF_ONLY=0 or 1".into());
+    }
+    if !clif || var("RUSTLE_OHM_MIR") == "1" {
+        return Err("RUSTLE_CLIF_ONLY=1 requires the Cranelift engine".into());
+    }
+    if env::var_os("RUSTLE_MIR_ADAPTER").is_some() {
+        return Err("RUSTLE_CLIF_ONLY=1 conflicts with RUSTLE_MIR_ADAPTER".into());
+    }
+    Ok(true)
+}
+
 fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
-    if var("RUSTLE_ENGINE") == "cranelift" {
+    let clif = var("RUSTLE_ENGINE") == "cranelift";
+    // Cargo configuration may introduce an adapter after launch.
+    clif_only(clif)?;
+    if clif {
         // Cargo nests a configured rustc-workspace-wrapper between our
         // wrapper and RUSTC. Do not pass it compiler-specific options.
         if let Some(first) = flags.first()
@@ -574,6 +596,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         && matches!(action, "build" | "run" | "watch")
         && bare_project(flags)?;
     let clif = requested == "cranelift" || (automatic && !bare);
+    let only = clif_only(clif)?;
     let configs = if clif {
         inline_config::overrides(flags)?
     } else if option(flags, "--config")?.is_some() {
@@ -753,7 +776,9 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         .unwrap_or_else(|| root.join("bin/rustle-driver"))
         .canonicalize()?;
     let direct = matches!(engine.as_str(), "direct" | "o3");
-    let engines: &[(&str, &str)] = if clif {
+    let engines: &[(&str, &str)] = if only {
+        &[]
+    } else if clif {
         &[("RUSTLE_MIR_ADAPTER", "rustle-mir-adapter")]
     } else if hosted {
         &[
@@ -871,6 +896,11 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
             .and_then(|(_, value)| value?.to_str())
             .unwrap_or(&version);
         cranelift::check_flags(extra, false, selected)?;
+    }
+    if only {
+        "rustle-clif-only-v1".hash(&mut key);
+        cmd.env_remove("RUSTLE_MIR_ADAPTER");
+        eprintln!("rustle: Cranelift only, Quick disabled");
     }
     for &(variable, default) in engines {
         let name = env::var(variable).unwrap_or_else(|_| default.to_owned());

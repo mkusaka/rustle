@@ -153,6 +153,10 @@ fn partition(tcx: TyCtxt<'_>, (): ()) -> MonoItemPartitions<'_> {
         ..Plan::default()
     };
     let adapter = env::var_os("RUSTLE_MIR_ADAPTER");
+    // Check the same value that gates Quick, including its daemon path.
+    if let Err(error) = crate::check_clif_only(true, adapter.is_some()) {
+        s.dcx().fatal(error);
+    }
     if let Some(path) = adapter
         && s.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
         && matches!(

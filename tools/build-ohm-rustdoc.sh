@@ -41,7 +41,7 @@ plugins=("$target"/codegen-backends/librustc_codegen_cranelift*.so)
 work=$(mktemp -d "$root/.rustdoc.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
-mkdir bin logs
+mkdir bin logs logs/doctest
 ln -s "$root/lib" lib
 ln -s "$cargo" bin/cargo
 ln -s "$root/bin/rustc" bin/rustc
@@ -162,24 +162,29 @@ cat > smoke.rs <<'RS'
 #![doc(test(no_crate_inject))]
 //! ```
 //! assert_eq!(std::hint::black_box(6) * 7, 42);
-//! std::fs::write(std::env::var_os("OHM_TEST_MARKER").unwrap(), b"ok").unwrap();
+//! std::fs::write(std::env::var_os("OHM_TEST_MARKER").unwrap(), std::process::id().to_string()).unwrap();
 //! ```
 RS
 export OHM_TEST_MARKER="$work/ran"
+# A version check must not substitute for tracing the actual doctest.
+export LD_DEBUG_OUTPUT="$work/logs/doctest/loader"
 timeout 120 "$candidate" --test --edition=2021 --sysroot "$root" \
     -Zunstable-options --test-builder "$RUSTC" "-Zcodegen-backend=$RUSTLE_BUILD_CLIF" \
     -Clinker=gcc -Clinker-features=-lld -Clink-arg=-fuse-ld=bfd smoke.rs | tee results
 unset LD_DEBUG LD_DEBUG_OUTPUT
-grep -Fq '1 passed; 0 failed' results && [[ -f ran && $(<ran) == ok ]] ||
+grep -Fq '1 passed; 0 failed' results && [[ -f ran && $(<ran) =~ ^[1-9][0-9]*$ ]] ||
     fail "Expected a successful executable Ohm doctest"
 [[ ! -e guard/called && ! -e guard/llvm-called ]] || fail "Unexpected build tool fallback"
-python3 - "$tools/verify-cranelift.py" "$work/logs" <<'PY'
+python3 - "$tools/verify-cranelift.py" "$work/logs" "$(<ran)" <<'PY'
 from pathlib import Path
 import runpy
 import sys
 
 try:
-    runpy.run_path(sys.argv[1])["audit_loader"](Path(sys.argv[2]), strict=True, rebuilding=True)
+    audit = runpy.run_path(sys.argv[1])["audit_loader"]
+    logs = Path(sys.argv[2])
+    audit(logs, strict=True, rebuilding=True)
+    audit(logs / "doctest", strict=True, doctest_pid=int(sys.argv[3]))
 except RuntimeError as error:
     raise SystemExit(str(error)) from None
 PY
