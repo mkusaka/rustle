@@ -619,8 +619,8 @@ fn check_driver_flags<'a>(
     }
     // Cargo can override each target model independently. Validate the
     // effective settings after processing the full compiler command line.
-    if code_model != "small" {
-        return Err("Cranelift requires -Ccode-model=small".into());
+    if code_model != "small" && !(code_model == "medium" && has("(rustle-medium-v1)")) {
+        return Err("Cranelift requires -Ccode-model=small or supported medium mode".into());
     }
     if !matches!(relocation, "default" | "pic" | "pie" | "static") {
         return Err("Cranelift supports -Crelocation-model=default, pic, pie or static".into());

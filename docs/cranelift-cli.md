@@ -286,8 +286,12 @@ data addresses use absolute relocations. Link such objects into a non-PIE
 executable with `gcc -no-pie`. Use the default PIC model for shared libraries.
 This flag controls address generation. It does not select a static C runtime.
 Quick can still compile relocation-free scalar leaves in all three modes.
-The staged backend supports the small code model and defaults to global-dynamic
-TLS. On x86-64 GNU/Linux, use `-Ztls-model=initial-exec` for TLS available at
+The default code model is small. With `(rustle-medium-v1)`, select
+`-Ccode-model=medium` to access distant data via the GOT in PIC or PIE
+code and via absolute addresses in static code. Keep code and the GOT
+within signed 32-bit relative range. Place large allocations in dedicated
+sections via `#[unsafe(link_section = "...")]` and a linker script.
+The default TLS model remains global-dynamic. On x86-64 GNU/Linux, use `-Ztls-model=initial-exec` for TLS available at
 process startup, including in startup-loaded shared libraries. Use
 `-Ztls-model=local-exec` only for TLS defined in the executable. Rustle rejects
 local-exec for shared-library outputs.

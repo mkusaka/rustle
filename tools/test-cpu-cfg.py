@@ -250,7 +250,7 @@ def check_models(cmd, env):
         ("stack-protector-strategies", ["all", "strong", "none"]),
         ("relocation-models", ["pic", "default", "pie", "static"]),
         ("tls-models", ["global-dynamic", "local-dynamic", "initial-exec", "local-exec", "emulated"]),
-        ("code-models", ["small"]),
+        ("code-models", ["small", "medium"]),
     ):
         out = subprocess.check_output([*cmd, "-Zunstable-options", "--print=" + query],
                                       text=True, env=env, timeout=60)
@@ -314,6 +314,43 @@ int main(void) {
                                cwd=folder, env=env, check=True, timeout=30)
                 subprocess.run([root / "caller"], cwd=folder, env=env, check=True, timeout=10)
 
+        # Put writable private data and a C definition outside the signed
+        # RIP-relative range, without allocating a multi-gigabyte file.
+        far = """
+#![no_std]
+#[unsafe(link_section = ".far_data")]
+static mut LOCAL: u64 = 41;
+unsafe extern "C" { static mut FOREIGN: u64; }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn advance() -> u64 {
+    unsafe {
+        let old = (&raw mut LOCAL).read_volatile();
+        (&raw mut LOCAL).write_volatile(old + 1);
+        FOREIGN += old;
+        FOREIGN
+    }
+}
+"""
+        (root / "far.c").write_text("""
+#include <stdint.h>
+__attribute__((section(".far_data"))) uint64_t FOREIGN = 1;
+extern uint64_t advance(void);
+int main(void) { return advance() != 42 || advance() != 84; }
+""")
+        for model in ("pic", "pie", "static"):
+            subprocess.run([*flags, "--emit=obj=far.o,asm=far.s", "-Ccode-model=medium",
+                            f"-Crelocation-model={model}", "-"],
+                           cwd=folder, input=far, text=True, env=env, check=True, timeout=120)
+            subprocess.run(["as", "--64", "--fatal-warnings", "far.s", "-o", "again.o"],
+                           cwd=folder, env=env, check=True, timeout=30)
+            for obj in ("far.o", "again.o"):
+                # Fix the text base to test the actual distance. PIC objects
+                # are valid inputs to this non-PIE executable too.
+                subprocess.run(["gcc", "-no-pie", "-fuse-ld=bfd", "-Wl,--no-relax",
+                                "-Wl,--section-start=.far_data=0x110000000", "far.c", obj,
+                                "-o", "distant"], cwd=folder, env=env, check=True, timeout=30)
+                subprocess.run([root / "distant"], cwd=folder, env=env, check=True, timeout=10)
+
         # Check rustc's own executable link as well as the C driver above.
         # No explicit -pie here. rustc must choose the link mode itself.
         binary = root / "pie"
@@ -331,7 +368,7 @@ int main(void) {
 
         for choices, diagnostic in (
             (["-Crelocation-model=static", "-Ccode-model=large"], "-Ccode-model=small"),
-            (["-Ccode-model=medium"], "-Ccode-model=small"),
+            (["-Ccode-model=kernel"], "-Ccode-model=small"),
             (["-Crelocation-model=dynamic-no-pic"], "-Crelocation-model=pic"),
             (["-Ztls-model=local-exec", "--crate-type=cdylib"], "local-exec TLS cannot"),
         ):
