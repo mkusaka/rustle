@@ -252,7 +252,7 @@ def matrix(source):
                 "ignore-cross-compile because aux-bin does not yet support it",
                 "ignore-remote because aux-bin does not yet support it",
                 "only-unix because SIGPIPE is a unix thing",
-                "needs-subprocess", "check-run-results",
+                "needs-threads", "needs-subprocess", "check-run-results",
                 "needs-unwind",
                 "ignore-compare-mode-next-solver (explicit revisions)",
                 "reference: macro.decl.follow-set.token-pat",

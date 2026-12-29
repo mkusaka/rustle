@@ -30,6 +30,13 @@ with tempfile.TemporaryDirectory() as directory:
             if "%rsp,%r9" not in code or "0x40000000000" not in code:
                 raise SystemExit(f"Missing large stack adapter for {symbol}")
 
+        code = subprocess.check_output(["objdump", "-d", "--disassemble=large_tuple", "stack.rlib"],
+                                       cwd=directory, text=True)
+        # The seventh argument remains first on the stack. The frame
+        # pointer follows it, pointing beyond both outgoing eightbytes.
+        if not all(part in code for part in ("movabs", "-0x1000(%rsp)", "%rax,0x8(%rsp)")):
+            raise SystemExit("Missing oversized tuple frame or private stack argument")
+
     if "(rustle-thin-local-v1)" in rustc("-vV").split():
         subprocess.run([sys.executable, tools / "test-thin-local.py", compiler, backend],
                        env=env, check=True)

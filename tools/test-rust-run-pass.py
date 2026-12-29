@@ -902,7 +902,10 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
     else:
         directives = rust_aux["driver"](name, source) if rust_aux else source
         directives, panic = panic_requirements(directives)
-        year, flags = options(directives, revision)
+        if revision and rust_aux and name in rust_aux.get("REVISED", ()):
+            year, flags = rust_aux["MATRIX"](directives)[revision]
+        else:
+            year, flags = options(directives, revision)
     libtest = rust_aux and "arguments" in rust_aux
     test_args = None
     if libtest:
@@ -1162,7 +1165,7 @@ def main():
             cases = sorted(name.removeprefix("ui/") for name in sources)
         else:
             sources = read_cases(opts.archive, cases, rust_aux)
-            if opts.revisions:
+            if opts.revisions or opts.libtest:
                 cases = rust_aux["expand"](sources)
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from None

@@ -5,6 +5,10 @@ import runpy
 
 AUX = runpy.run_path(str(Path(__file__).with_name("rust-ui-aux.py")))
 CASES = {name: [] for name in """
+macros/stringify.rs
+proc-macro/derive-test.rs
+process/core-run-destroy.rs
+threads-sendsync/mpsc_stress.rs
 attributes/reexport-test-harness-entry-point.rs
 custom_test_frameworks/dynamic.rs
 custom_test_frameworks/full.rs
@@ -37,6 +41,11 @@ test-attrs/tests-listing-format-terse.rs
 CASES["custom_test_frameworks/dynamic.rs"] = ["dynamic_runner.rs"]
 CASES["custom_test_frameworks/full.rs"] = ["example_runner.rs"]
 
+MATRIX = runpy.run_path(str(Path(__file__).with_name("rust-ui-revisions.py")))["matrix"]
+REVISED = ("coroutine/smoke.rs", "macros/macro-comma-behavior-rpass.rs", "macros/macro-comma-support-rpass.rs")
+CASES.update({name: [] for name in REVISED})
+INCLUDE = "ui/macros/auxiliary/macro-comma-support.rs"
+
 CHECKED = {
     "test-attrs/test-filter-multiple.rs": ("--test-threads=1", "test1", "test2"),
     "test-attrs/test-passed.rs": ("--test-threads=1",),
@@ -48,13 +57,16 @@ CHECKED = {
 
 
 def files(case):
+    case = case.partition(":")[0]
     members = AUX["files"](case, CASES)
+    if case == "macros/macro-comma-support-rpass.rs":
+        members.append(INCLUDE)
     if case in CHECKED:
         members.append("ui/" + case.removesuffix(".rs") + ".run.stdout")
     return members
 
 
-COMPILE = re.compile(r"compile-flags:\s*--test(?: (-O|-Zpanic_abort_tests|-Zpanic-abort-tests))?")
+COMPILE = re.compile(r"compile-flags:\s*--test(?: (-O|-Zpanic_abort_tests|-Zpanic-abort-tests|-C debug_assertions=yes))?")
 
 
 def driver(case, source):
@@ -67,6 +79,14 @@ def driver(case, source):
     for line in re.findall(r"^//@[ \t]*(.+)$", source.decode(), re.M):
         if COMPILE.fullmatch(line):
             seen.add("compile")
+        elif case == "proc-macro/derive-test.rs" and line == "no-prefer-dynamic":
+            continue
+        elif case == "process/core-run-destroy.rs" and line in {
+            "ignore-vxworks no 'cat' and 'sleep'", "ignore-fuchsia no 'cat'",
+            "ignore-ios no 'cat' and 'sleep'", "ignore-tvos no 'cat' and 'sleep'",
+            "ignore-watchos no 'cat' and 'sleep'", "ignore-visionos no 'cat' and 'sleep'",
+        }:
+            continue
         elif args and line == "run-flags: " + " ".join(args):
             seen.add("run")
         elif args and line == "check-run-results":
@@ -85,16 +105,32 @@ def driver(case, source):
     return "".join("//@ " + line + "\n" for line in lines).encode()
 
 
+def expand(sources):
+    cases = []
+    for name in CASES:
+        if name in REVISED:
+            for label in MATRIX(driver(name, sources["ui/" + name])):
+                cases.append(f"{name}:{label}")
+        else:
+            cases.append(name)
+    return cases
+
+
 def stage(root, case, sources):
+    if case == "macros/macro-comma-support-rpass.rs":
+        (root / INCLUDE).parent.mkdir(parents=True)
+        (root / INCLUDE).write_bytes(sources[INCLUDE])
     AUX["stage"](root, case, sources, CASES)
 
 
 def compile_flags(source):
+    static = b"//@ no-prefer-dynamic\n" in source and b'#![crate_type = "proc-macro"]' in source
     values = [match[1] for line in re.findall(r"^//@[ \t]*(.+)$", source.decode(), re.M)
               if (match := COMPILE.fullmatch(line))]
     if len(values) != 1:
         raise RuntimeError("Expected one libtest compiler directive")
-    return [values[0]] if values[0] else []
+    flags = values[0].split() if values[0] else []
+    return [*flags, "-Cprefer-dynamic=no"] if static else flags
 
 
 def arguments(case):

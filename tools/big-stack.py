@@ -244,7 +244,7 @@ fn rustle_big_arrays<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Vec<R
     let mut align = 1;
     for local in mir.vars_and_temps_iter() {
         let ty = mir.local_decls[local].ty;
-        if !matches!(ty.kind(), ty::Array(..) | ty::Adt(..)) { continue; }
+        if !matches!(ty.kind(), ty::Array(..) | ty::Adt(..) | ty::Tuple(..) | ty::Param(..) | ty::Alias(..)) { continue; }
         let ty = instance.instantiate_mir_and_normalize_erasing_regions(
             tcx, env, ty::EarlyBinder::bind(tcx, ty),
         );

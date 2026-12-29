@@ -364,6 +364,19 @@ python3 tools/verify-cranelift.py --portable target/portable --package wide --co
 Omit `--fetch` once the checksum-pinned archive and locked dependencies
 are cached. This check leaves the default package suite unchanged.
 
+### SIMD wrapper integration tests
+
+On Linux with AVX2 and SSE4.2, compare the 227 integration tests from
+`safe_arch` 1.2.0 with the pinned nightly. Both builds enable
+`+avx2,+sse4.2`. The check requires named tests for packed conversions,
+horizontal addition, rounding, saturating multiply-add and comparison.
+It runs the unchanged integration target separately from the crate's
+documentation tests.
+
+```sh
+python3 tools/verify-cranelift.py --portable target/portable --package safe_arch --compare --fetch
+```
+
 ### Streaming UTF-8 validation
 
 On a Linux host with AVX2 and SSE4.2, run the 13 integration tests from
