@@ -256,6 +256,12 @@ uses optimization level 2 to reduce the second build's compiler overhead.
 The `ci/reseed-std` branch sets both `RUSTLE_REBUILD_HOST_STD=1` and
 `RUSTLE_REBUILD_CARGO=1` for the second host. Both `ci/reseed-std` and
 `ci/cargo` also run the offline std unit tests.
+On Linux with loopback networking and local name resolution,
+`python3 tools/test-std-unit.py --network` compares the full 476-entry
+pinned harness including socket tests and libtest's single-run checks of
+benchmarks. Rustle traces the test binary separately from compilation.
+Use `ci/std-unit-*` for this check on a branch. Portable reseed branches
+exercise both the default offline selection and the full harness.
 
 ### Slice and string debug types
 

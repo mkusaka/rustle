@@ -108,7 +108,7 @@ def outcomes_json(text, selected):
     return sorted(rows)
 
 
-def run_tests(messages, reference=None):
+def run_tests(messages, reference=None, *, network=False):
     artifacts = [json.loads(line) for line in messages.splitlines() if line.startswith("{")]
     exe, = [a["executable"] for a in artifacts if a.get("executable")
             and a["target"]["name"] == "stdunit" and a["profile"]["test"]]
@@ -116,22 +116,31 @@ def run_tests(messages, reference=None):
     # environment out of the harness and never print raw subprocess logs.
     with tempfile.TemporaryDirectory() as tmp:
         def invoke(*args):
+            child = dict(PATH="/usr/bin:/bin", LC_ALL="C", HOME=tmp, TMPDIR=tmp, RUST_BACKTRACE="0")
+            if reference is not None:
+                logs = Path(tmp) / ("list" if "--list" in args else "run")
+                logs.mkdir()
+                child.update(LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(logs / "loader"))
             result = subprocess.run(
                 ["env", "--default-signal=INT", "timeout", "-k", "10s", "600s", exe, *args],
-                cwd=tmp, env=dict(PATH="/usr/bin:/bin", LC_ALL="C", HOME=tmp, TMPDIR=tmp, RUST_BACKTRACE="0"),
+                cwd=tmp, env=child,
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", start_new_session=True)
-            require(result.returncode == 0, "std unit tests failed")
+            if result.returncode:
+                errors = re.findall(r'"event"\s*:\s*"failed",\s*"name"\s*:\s*"([a-zA-Z0-9_:]+)"', result.stdout)
+                raise RuntimeError(f"std unit tests failed ({result.returncode}): {errors[:8]}")
+            if reference is not None:
+                audit["audit_loader"](logs, True, runtime_program=Path(exe).name)
             return result.stdout
 
         inventory = inventory_of(invoke("--list"))
         require(reference is None or reference == inventory, "std unit test inventories differ")
-        selected = [name for name, _ in inventory if offline_case(name)]
-        require(len(selected) == 387, "unexpected pinned offline std selection")
+        selected = [name for name, _ in inventory if network or offline_case(name)]
+        require(len(selected) == (476 if network else 387), "unexpected pinned std selection")
         output = invoke("--test-threads=1", "-Zunstable-options", "--format=json", "--exact", *selected)
         return inventory, outcomes_json(output, selected)
 
 
-def compare(host, product):
+def compare(host, product, network=False):
     control = {k: v for k, v in os.environ.items() if not k.startswith(
         ("RUSTC", "RUSTDOC", "RUSTLE_", "CARGO_BUILD_", "CARGO_PROFILE_", "CARGO_ENCODED_"))
         and k not in ("RUSTFLAGS", "CARGO_TARGET_DIR")}
@@ -144,15 +153,15 @@ def compare(host, product):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         prepare(root, stock / "lib/rustlib/src/rust/library")
-        control.update(RUSTC_BOOTSTRAP="1", CARGO_ENCODED_RUSTFLAGS=flags(stock),
+        control.update(RUSTC_BOOTSTRAP="1", CARGO_ENCODED_RUSTFLAGS=flags(stock) + "\x1f-Zcodegen-backend=llvm",
                        CARGO_TARGET_DIR=str(root / "control"))
         result = subprocess.run(["cargo", NIGHTLY, *args, "--offline"], cwd=root, env=control,
                                 text=True, capture_output=True, timeout=1200)
         require(result.returncode == 0, "LLVM std unit test compilation failed")
-        inventory, expected = run_tests(result.stdout)
+        inventory, expected = run_tests(result.stdout, network=network)
         messages, row = audit["run"](root, rustle, args, strict=True, timeout=3600)
-        require(run_tests(messages, inventory)[1] == expected, "std unit test names or outcomes differ")
-    print(json.dumps(dict(suite="stdunit", passed=suite["expected_count"](expected, "ok"),
+        require(run_tests(messages, inventory, network=network)[1] == expected, "std unit test names or outcomes differ")
+    print(json.dumps(dict(suite="stdunit", network=network, passed=suite["expected_count"](expected, "ok"),
                           ignored=suite["expected_count"](expected, "ignored"), **row)))
 
 
@@ -160,6 +169,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", type=Path, default=ROOT / "target/host")
     parser.add_argument("--portable", type=Path, default=ROOT / "target/portable")
+    parser.add_argument("--network", action="store_true",
+                        help="include socket, hostname and kernel-copy tests on a normal Linux host")
     options = parser.parse_args()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    compare(options.host.resolve(strict=True), options.portable.resolve(strict=True))
+    compare(options.host.resolve(strict=True), options.portable.resolve(strict=True), options.network)
