@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the OpenMP query ABI, host manifest and unavailable transforms."""
+"""Exercise OpenMP query and launch ABIs, host manifest and unavailable transforms."""
 from pathlib import Path
 import os
 import subprocess
@@ -33,6 +33,139 @@ pub fn derivative(x: f64) -> f64 {
 }
 
 
+LAUNCH = HEADER + """
+#![feature(gpu_offload)]
+
+#[core::offload::offload_kernel]
+fn rustle_launch(value: u32, input: &u32, output: &mut u32) {
+    *output = value.wrapping_add(*input);
+}
+
+unsafe extern "C" { fn verify_calls(); }
+
+#[inline(never)]
+fn launch(i: u32) {
+    let value = 0x8000_0042u32 + i;
+    let input = 31 + i;
+    let mut output = 0u32;
+    let () = core::intrinsics::offload(
+        rustle_launch, [2 + i, 3, 5], [7, 4 + i, 2], 192 + i, -1 + 4 * i as i32,
+        (value, &input, &mut output),
+    );
+    assert_eq!(output, value + input);
+}
+
+fn main() {
+    for i in 0..2 { launch(std::hint::black_box(i)); }
+    unsafe { verify_calls(); }
+}
+"""
+
+# Mirror the pinned rustc OpenMP host layouts and check the final linked
+# registration record against the region ID supplied at runtime.
+RUNTIME = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+
+struct entry {
+    uint64_t reserved;
+    uint16_t version, kind;
+    uint32_t flags;
+    void *address;
+    const char *name;
+    uint64_t size, data;
+    void *aux;
+};
+extern const struct entry __start_llvm_offload_entries[], __stop_llvm_offload_entries[];
+
+struct kernel {
+    uint32_t version, count;
+    uintptr_t *base;
+    void **ptr;
+    uint64_t *size, *type;
+    void *names, *mappers;
+    uint64_t tripcount, flags;
+    uint32_t grid[3], threads[3], cache;
+};
+
+static unsigned phase, i;
+
+static void check_args(uintptr_t *base, void **ptr, uint64_t *size, uint64_t *type) {
+    const uint64_t masks[3][3] = {
+        {0x300, 1, 1}, {0x320, 0x20, 0x20}, {0, 0, 2}
+    };
+    assert(i < 2 && base && ptr && size && type);
+    for (int j = 0; j < 3; ++j) {
+        assert(size[j] == 4 && type[j] == masks[phase][j]);
+        assert(ptr[j]);
+        if (j) assert(base[j] == (uintptr_t)ptr[j]);
+    }
+    assert(base[0] == 0x80000042u + i && *(uint64_t *)ptr[0] == base[0]);
+    assert(*(uint32_t *)ptr[1] == 31 + i);
+    assert(*(uint32_t *)ptr[2] == (phase == 2 ? base[0] + 31 + i : 0));
+}
+
+void __tgt_target_data_begin_mapper(void *id, int64_t dev, int32_t count,
+        uintptr_t *base, void **ptr, uint64_t *size, uint64_t *type, void *names, void *mappers) {
+    assert(phase == 0 && id && dev == -1 && count == 3 && !names && !mappers);
+    check_args(base, ptr, size, type);
+    phase = 1;
+}
+
+int32_t __tgt_target_kernel(void *id, int64_t dev, int32_t teams, int32_t threads,
+                            void *region, struct kernel *k) {
+    assert(phase == 1 && id && dev == -1 + 4 * (int)i);
+    const struct entry *e = __start_llvm_offload_entries;
+    assert((uintptr_t)__stop_llvm_offload_entries - (uintptr_t)e == sizeof(*e));
+    assert(!e->reserved && e->version == 1 && e->kind == 1 && !e->flags);
+    assert(region && e->address == region && e->name && strstr(e->name, "rustle_launch"));
+    assert(!e->size && !e->data && !e->aux);
+    assert(k && k->version == 3 && k->count == 3);
+    assert(!k->names && !k->mappers && !k->tripcount && k->flags == 64);
+    assert(k->grid[0] == 2 + i && k->grid[1] == 3 && k->grid[2] == 5);
+    assert(k->threads[0] == 7 && k->threads[1] == 4 + i && k->threads[2] == 2);
+    assert(teams == (2 + (int)i) * 15 && threads == 14 * (4 + (int)i));
+    assert(k->cache == 192 + i);
+    check_args(k->base, k->ptr, k->size, k->type);
+    *(uint32_t *)k->ptr[2] = k->base[0] + *(uint32_t *)k->ptr[1];
+    phase = 2;
+    return 0;
+}
+
+void __tgt_target_data_end_mapper(void *id, int64_t dev, int32_t count,
+        uintptr_t *base, void **ptr, uint64_t *size, uint64_t *type, void *names, void *mappers) {
+    assert(phase == 2 && id && dev == -1 && count == 3 && !names && !mappers);
+    check_args(base, ptr, size, type);
+    phase = 0;
+    ++i;
+}
+
+void verify_calls(void) { assert(!phase && i == 2); }
+"""
+
+
+def check_launch(cmd, run):
+    flags = [*cmd, "-Zunstable-options", "-Csymbol-mangling-version=v0",
+             "-Zoffload=Test", "--crate-name", "host_launch"]
+    if run([*flags, "--emit=metadata", "-"], LAUNCH).returncode:
+        raise SystemExit("Offload Test metadata emission failed")
+    if run(["gcc", "-x", "c", "-std=c11", "-c", "-", "-o", "runtime.o"], RUNTIME).returncode:
+        raise SystemExit("Could not compile OpenMP launch test provider")
+    for level in ("0", "3"):
+        build = run([*flags, "-Clinker=gcc", "-Clinker-features=-lld",
+                     "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=runtime.o",
+                     "-Ccodegen-units=1", f"-Copt-level={level}", "-o", "launch", "-"], LAUNCH)
+        if build.returncode:
+            raise SystemExit(f"OpenMP Test host build failed at opt-level {level}")
+        sections = run(["readelf", "-SW", "launch"])
+        if sections.returncode or "llvm_offload_entries" not in sections.stdout.split():
+            raise SystemExit("Missing OpenMP Test registration section")
+        probe = run(["./launch"])
+        if probe.returncode:
+            raise SystemExit(f"OpenMP Test launch failed at opt-level {level} ({probe.returncode})")
+
+
 def check(compiler, backend):
     env = dict(os.environ, RUSTC_BOOTSTRAP="1")
     cmd = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024"]
@@ -53,6 +186,7 @@ def check(compiler, backend):
                          f"-Copt-level={level}", "-o", "query", "-"], QUERY)
             if build.returncode or run(["./query"]).returncode:
                 raise SystemExit(f"OpenMP query ABI check failed at opt-level {level}")
+        check_launch(cmd, run)
         # The host pass runs before backend codegen and writes a list of
         # kernel instances. Use a real kernel attribute and no runtime.
         metadata = [*cmd, "-Zunstable-options", "-Csymbol-mangling-version=v0",
@@ -76,7 +210,7 @@ pub fn rustle_manifest_kernel(value: u32) { let _ = value; }
             ("metadata", ["HostMetadata="]),
             ("metadata", ["HostMetadata=a", "HostMetadata=b"]),
             ("metadata", ["HostMetadata=a,Device"]),
-            ("metadata", ["Test"]),
+            ("metadata", ["Test,Device"]),
             ("metadata", ["Host=a"]),
             ("metadata", ["Device"]),
             ("metadata,obj", ["HostMetadata=a"]),

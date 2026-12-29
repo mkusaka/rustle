@@ -79,6 +79,25 @@ fn main() {
     let bare = Command::new("rustc").arg("-vV").output().unwrap();
     assert!(selected.status.success() && bare.status.success());
     assert_eq!(selected.stdout, bare.stdout);
+    // A version probe alone never exercises the backend used by nested
+    // compilations. Keep the host objects in Cargo's private output directory.
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let src = out.join("nested.rs");
+    std::fs::write(&src, "#![no_std]\n#[unsafe(no_mangle)] pub fn nested(v: u32) -> u32 { v ^ 7 }\n").unwrap();
+    for (tool, file) in [(std::env::var_os("RUSTC").unwrap(), "selected.o"), ("rustc".into(), "bare.o")] {
+        let compile = Command::new(tool)
+            .args(["--edition=2024", "--crate-type=lib", "--emit=obj", "-Cpanic=abort"])
+            .arg(&src).arg("-o").arg(out.join(file)).output().unwrap();
+        assert!(compile.status.success());
+    }
+    if let Some(expected) = std::env::var_os("EXPECTED_INSTALLED_CARGO") {
+        let cargo = std::env::var_os("CARGO").unwrap();
+        assert_eq!(std::fs::canonicalize(&cargo).unwrap(), std::fs::canonicalize(expected).unwrap());
+        let selected = Command::new(cargo).arg("--version").output().unwrap();
+        let bare = Command::new("cargo").arg("--version").output().unwrap();
+        assert!(selected.status.success() && bare.status.success());
+        assert_eq!(selected.stdout, bare.stdout);
+    }
     let version = String::from_utf8(selected.stdout).unwrap();
     let revision = version.lines().find_map(|line| line.strip_prefix("commit-hash: ")).unwrap();
     println!("cargo:rustc-env=BUILD_COMPILER_REVISION={revision}");
@@ -135,7 +154,11 @@ RS
 
 # Keep child diagnostics and glibc loader paths private.
 cd project
-clean=(env -i HOME="$tmp/home" PATH="$driver/bin:/usr/bin:/bin" LC_ALL=C
+# env -i also removes the outer bootstrap guard. Reinstall it after the
+# staged binaries so failed or ignored PATH fallbacks remain observable.
+guard="$tmp/guard"
+PATH="$driver/bin:/usr/bin:/bin" python3 "$tools/audit-native.py" --guard-path "$guard"
+clean=(env -i HOME="$tmp/home" PATH="$driver/bin:$guard:/usr/bin:/bin" LC_ALL=C
        LD_LIBRARY_PATH="$driver/lib:$libs/lib" RUSTC_BOOTSTRAP=1)
 "${clean[@]}" "$driver/bin/rustc" -vV >../version 2>../errors || fail 'Ohm identity probe failed'
 cmp -s ../version "${clif[0]}.rustc-version" || fail 'Ohm backend stamp mismatch'
@@ -150,7 +173,7 @@ run_suite() (
     out="$tmp/$route"
     mkdir -p "$out/logs"
     if [[ $route == cli ]]; then
-        envs=()
+        envs=(EXPECTED_INSTALLED_CARGO="$driver/bin/cargo")
         command=("$driver/bin/cargo" rustle)
     else
         envs=(RUSTLE_CLIF_BACKEND="${clif[0]}" RUSTLE_ENGINE=cranelift
@@ -169,12 +192,14 @@ run_suite() (
             "${envs[@]}" "${command[@]}" "$action" "${opts[@]}" >"$out/$action.out" 2>"$out/$action.err" ||
             fail "Ohm $route cargo $action failed"
     done
+    [[ ! -e $guard/called && ! -e $guard/llvm-called ]] || fail 'Ohm child tool fallback detected'
     cd "$out"
     grep -Fxq 42 run.out || fail 'Unexpected Ohm Cargo program output'
     for name in unit_answer installed_cli cross_crate_unwind; do
         grep -Fxq "test $name ... ok" test.out || fail 'Missing Ohm Cargo test result'
     done
     python3 - "$tools" "$plugin" "${clif[0]}" "$route" "$driver/bin/cargo-rustle" <<'PY'
+from collections import Counter
 import json
 from pathlib import Path
 import runpy
@@ -183,6 +208,7 @@ import sys
 tools, plugin, clif = map(Path, sys.argv[1:4])
 route, cli = sys.argv[4:]
 audit = runpy.run_path(str(tools / "verify-cranelift.py"))["audit_loader"]
+inspect = runpy.run_path(str(tools / "audit-native.py"))["_inspect"]
 for action in ("run", "test"):
     logs = Path("logs") / action
     audit(logs, strict=True)
@@ -220,12 +246,15 @@ for action in ("run", "test"):
     print(f"Ohm {route} {action} compiled {count} Cranelift items, zero LLVM or Quick items")
     artifacts = {}
     build_env = {}
+    host_objects = set()
     for line in Path(action + ".out").read_text().splitlines():
         if not line.startswith("{"):
             continue
         item = json.loads(line)
         if item.get("reason") == "build-script-executed":
             build_env.update(item["env"])
+            if any(key == "BUILD_COMPILER_REVISION" for key, _ in item["env"]):
+                host_objects.update(Path(item["out_dir"]) / name for name in ("selected.o", "bare.o"))
         if item.get("reason") != "compiler-artifact":
             continue
         target = item["target"]
@@ -235,7 +264,20 @@ for action in ("run", "test"):
                 if not path.is_file() or not path.resolve().is_relative_to(Path("target").resolve()):
                     raise SystemExit("Unexpected Ohm Cargo artifact location")
                 artifacts.setdefault((target["name"], kind), []).append(path)
+    # Compiler launch traces cannot identify embedded bitcode. Inspect
+    # build-script, proc-macro, target and nested host outputs themselves.
+    problems = Counter()
+    outputs = {path for paths in artifacts.values() for path in paths}
+    for path in outputs | host_objects:
+        if (not path.is_file() or not path.resolve().is_relative_to(Path("target").resolve())
+                or (path in host_objects and path.stat().st_size == 0)):
+            raise SystemExit("Missing or misplaced Ohm Cargo output")
+        inspect(path, problems)
+    if problems:
+        raise SystemExit("Invalid Ohm Cargo artifacts: " + ", ".join(sorted(problems)))
     if action == "run":
+        if len(host_objects) != 2:
+            raise SystemExit("Missing nested compiler outputs")
         if build_env.get("BUILD_COMPILER_REVISION") != "0b38077174b1df40ae83c6f02897361f5af1d321":
             raise SystemExit("Build script did not observe the pinned Ohm compiler")
         if not any(p.suffix == ".rlib" for p in artifacts.get(("ohm_helper", "lib"), [])):

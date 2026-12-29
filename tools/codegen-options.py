@@ -75,7 +75,10 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
             // HostMetadata is implemented entirely by rustc_interface
             // and rustc_monomorphize. It skips codegen and linking, and
             // the writer consumes only the first manifest path.
-            (!z.offload.is_empty() && !(matches!(z.offload.as_slice(),
+            (!z.offload.is_empty()
+                && !(matches!(z.offload.as_slice(), [rustc_session::config::Offload::Test])
+                    && sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu")
+                && !(matches!(z.offload.as_slice(),
                 [rustc_session::config::Offload::HostMetadata(path)] if !path.is_empty())
                 && sess.opts.output_types.contains_key(&OutputType::Metadata)
                 && sess.opts.output_types.keys().all(|kind| {
@@ -102,6 +105,9 @@ text = path.read_text()
 if text.count(anchor) != 1:
     raise SystemExit("Cranelift codegen entry changed")
 path.write_text(text.replace(anchor, anchor + """
+        if !tcx.sess.opts.unstable_opts.offload.is_empty() && self.config.as_ref().unwrap().jit_mode {
+            tcx.dcx().fatal("Offload launch requires ahead-of-time code generation");
+        }
         if !tcx.sess.sanitizers().is_empty()
             && (self.config.as_ref().unwrap().jit_mode
                 || !tcx.crate_types().iter().all(|t| matches!(

@@ -463,8 +463,15 @@ target/host/bin/rustc --edition=2024 --crate-type=lib --emit=metadata \
 This pass collects kernel instances and skips machine code and linking.
 Use one nonempty manifest path and metadata output, optionally with
 `dep-info`. Cargo wrappers reject this setting because a shared output path
-would overwrite manifests across crates. Device compilation, host launch
-code and `-Zoffload=Test` remain unsupported. The separate
+would overwrite manifests across crates. On x86-64 GNU/Linux, direct AOT compilation also supports
+`-Zoffload=Test` with `-Zunstable-options -Csymbol-mangling-version=v0`.
+This emits the OpenMP entry table and calls the begin mapper, kernel
+launcher and end mapper. Supply those symbols at link time. Test mode
+does not generate a device image or execute the kernel on the CPU.
+Kernels must return unit. Arguments use the pinned compiler's mapping
+rules for scalars up to 64 bits and supported scalar pairs. Other
+argument ABIs are rejected. Device compilation and embedding a device
+image with `Host` remain unsupported. The separate
 `core::intrinsics::offload_get_num_devices` query calls
 `omp_get_num_devices` and needs a linked provider at runtime.
 
