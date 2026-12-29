@@ -76,6 +76,57 @@ class WatchProfiles(unittest.TestCase):
 
 
 class RustdocFlags(unittest.TestCase):
+    @unittest.skipUnless(CLI.is_file(), "build the native CLI first")
+    def test_native_rustdoc_matches_python(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tool = root / "record-args"
+            tool.write_text('#!/bin/bash\nprintf "%s\\0" "$@"\n')
+            tool.chmod(0o755)
+            # A silent fall back to Python must fail this comparison.
+            blocker = root / "python3"
+            blocker.write_text("#!/bin/bash\nexit 91\n")
+            blocker.chmod(0o755)
+            env = dict(PATH=os.environ["PATH"], RUSTLE_WRAPPING="1",
+                       RUSTLE_ENGINE="cranelift", RUSTLE_CLIF_BACKEND="selected clif",
+                       RUSTLE_CLIF_VERSION=("Cranelift version: X (rustle-lto-v1) "
+                                            "(rustle-dylib-lto-v1) (rustle-proc-lto-v1)"),
+                       RUSTLE_REAL_RUSTDOC=str(tool), RUSTLE_SYSROOT="test sysroot",
+                       RUSTLE_TRACE="1", RUSTLE_CLIF_PANIC="abort")
+            native = dict(env, RUSTLE_NATIVE_RUSTDOC=str(CLI),
+                          PATH=tmp + os.pathsep + env["PATH"])
+            child = "--doctest-build-arg"
+            for args in [
+                ["-vV"], ["--test", "a file.rs"], ["--crate-name", "doc"],
+                ["--test", "-Cembed-bitcode=no", child, "-C", child + "=lto=thin"],
+                ["--test", "-Clto=fat", child + "=-Cembed-bitcode=off", child, "--cfg=x"],
+                ["--test", child], ["--test-builder=other"], ["-Clto=thin"],
+                [child + "=-Zcodegen-backend=other"], [child, "--sysroot=other"],
+                [child, "-C", child, "panic=unwind"], [child, "--emit=llvm-ir"],
+                # A valid outer linker cannot hide a conflicting split child option.
+                [child, "-C", "-Clinker=gcc", child + "=linker=clang"],
+                ["-C", child + "=-Clinker=gcc", "linker=clang"],
+                ["--test", child + "=-Z", "--cfg=example", child, "codegen_backend=other"],
+                ["--target=other", "-Zcodegen-backend=other"],
+                [child, "--target=other", child, "-Zcodegen-backend=other"],
+                ["--test", "--crate-type=rlib", "-Clinker-plugin-lto"],
+                ["--emit=link", "--crate-type=proc-macro", "-Clto=thin"],
+                ["--emit=link", "--crate-type=proc-macro,rlib", "-Clto", "-Zdylib-lto"],
+                ["--emit=link", "--crate-type=proc-macro", "--crate-type", "proc-macro",
+                 "-Clto", "-Zdylib-lto"],
+                [child, "--crate-type=proc-macro", child, "-Clto=thin"],
+                [child, "--crate-type=proc-macro", child, "--crate-type=proc-macro",
+                 child, "-Clto=thin", child, "-Zdylib-lto"],
+            ]:
+                with self.subTest(args=args):
+                    def run(path, environ):
+                        result = subprocess.run([ROOT / path, *args], env=environ,
+                                                capture_output=True, timeout=10)
+                        return result.returncode, result.stdout, result.stderr
+
+                    self.assertEqual(run("bin/selected/rustdoc", native),
+                                     run("bin/rustle-rustdoc", env))
+
     def test_bare_rustdoc_uses_the_same_backend(self):
         cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
         with tempfile.TemporaryDirectory() as tmp:

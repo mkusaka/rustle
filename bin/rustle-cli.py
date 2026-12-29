@@ -1,16 +1,11 @@
 #!/usr/bin/env python3
 """Cargo external subcommand and rustc wrapper for Rustle."""
-import hashlib
-import json
-import mmap
+# rustle-rustdoc loads this file for every doctest. Keep Cargo planning,
+# artifact hashing and process management imports off its forwarding path.
 import os
 import re
 from pathlib import Path
-import shutil
-import subprocess
 import sys
-import tempfile
-import time
 
 ROOT = Path(__file__).resolve().parents[1]
 BRIDGE = str(ROOT / "bin/rustle-ohm-mir")
@@ -412,6 +407,8 @@ def clif_rustdoc(flags):
 
 
 def sysroot_manifest(root, key, panic):
+    import json
+
     stamp = root / "rustle-sysroot.json"
     if not stamp.is_file():
         raise Error("missing RUSTLE_SYSROOT/rustle-sysroot.json")
@@ -448,6 +445,9 @@ def sysroot_manifest(root, key, panic):
 
 
 def configure_clif(env, key, compiler, version, rustle):
+    import mmap
+    import shutil
+
     if env.get("RUSTLE_OHM_MIR") == "1":
         raise Error("hosted builds require a native rustc plugin")
     compiler_root = Path(output(compiler, "--print", "sysroot", env=env))
@@ -597,6 +597,8 @@ def wrapper(args):
 
 
 def output(*cmd, env=None):
+    import subprocess
+
     return subprocess.check_output(cmd, env=env).decode().strip()
 
 
@@ -608,6 +610,8 @@ def file_identity(path):
 
 
 def sha256(path):
+    import hashlib
+
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for data in iter(lambda: stream.read(1 << 20), b""):
@@ -616,6 +620,10 @@ def sha256(path):
 
 
 def configure(env, doctor=False):
+    import hashlib
+    import mmap
+    import shutil
+
     if env.get("RUSTLE_SYNC", "1") not in ("0", "1"):
         raise Error("expected RUSTLE_SYNC=0 or 1")
     bridge = env.get("RUSTLE_OHM_MIR") == "1"
@@ -743,6 +751,9 @@ def configure(env, doctor=False):
 
 
 def probe(env):
+    import subprocess
+    import tempfile
+
     compiler = env.get("RUSTC") or "rustc"
     cmd = [compiler, "--target", TARGET, "-Cpanic=abort"]
     if env.get("RUSTLE_OHM_MIR") == "1":
@@ -841,6 +852,8 @@ def profile_stamp(path):
 
 
 def profile_directory(out, workspace):
+    import hashlib
+
     key = hashlib.sha256(os.fsencode(workspace) + b"\0" + os.fsencode(out)).hexdigest()
     return Path(out) / ".rustle-profiles" / key
 
@@ -856,6 +869,10 @@ def remember_profiles(flags, env):
     inputs = {str(path.absolute()): profile_stamp(path) for path in profile_args(flags)}
     if not inputs and not directory.exists():
         return
+    import hashlib
+    import json
+    import tempfile
+
     file = directory / (hashlib.sha256(os.fsencode(package)).hexdigest() + ".json")
     if not inputs:
         file.unlink(missing_ok=True)
@@ -886,6 +903,8 @@ class ProfileRegistry:
         if self.stamp != stamp:
             self.stamp = stamp
             inputs = {}
+            import json
+
             for file in self.directory.glob("*.json"):
                 try:
                     data = json.loads(file.read_bytes())
@@ -902,6 +921,9 @@ class ProfileRegistry:
 
 
 def plan(command, args, env, watch_inputs=None):
+    import json
+    import shutil
+
     split = args.index("--") if "--" in args else len(args)
     flags, tail = args[:split], args[split:]
     if any(env.get(k) for k in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
@@ -1065,6 +1087,9 @@ def fingerprint(root, excludes, inputs=()):
 
 
 def watch(cmd, root, excludes, env, inputs=()):
+    import subprocess
+    import time
+
     registry = ProfileRegistry(env.get("RUSTLE_WATCH_PROFILES"))
 
     def snapshot():
@@ -1130,6 +1155,8 @@ def main(args):
 
 
 if __name__ == "__main__":
+    import subprocess
+
     try:
         main(sys.argv[1:])
     except KeyboardInterrupt:

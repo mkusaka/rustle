@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
 # A build script invoking rustdoc by name must use the same backend and
 # linker as Cargo's RUSTDOC, including with a standalone Cranelift plugin.
+if [[ ${RUSTLE_WRAPPING-} == 1 && ${RUSTLE_ENGINE-} == cranelift && -n ${RUSTLE_NATIVE_RUSTDOC-} ]]; then
+    exec "$RUSTLE_NATIVE_RUSTDOC" --rustle-rustdoc "$@"
+fi
 exec "${0%/*}/../rustle-rustdoc" "$@"

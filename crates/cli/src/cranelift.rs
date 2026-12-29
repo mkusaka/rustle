@@ -168,7 +168,9 @@ pub fn configure(
     let rustdoc = root.join("bin/rustle-rustdoc");
     identify(&rustdoc, key)?;
     identify(&root.join("bin/rustle-cli.py"), key)?;
-    cmd.env("RUSTDOC", rustdoc)
+    // The selected proxy retains its Python fallback for non-native launches.
+    cmd.env("RUSTDOC", root.join("bin/selected/rustdoc"))
+        .env("RUSTLE_NATIVE_RUSTDOC", env::current_exe()?)
         .env("RUSTLE_REAL_RUSTDOC", compiler_root.join("bin/rustdoc"));
     if let Some(path) = env::var_os("RUSTLE_SYSROOT") {
         let root = PathBuf::from(path)
@@ -274,18 +276,57 @@ pub fn check_flags<'a>(
     abort: bool,
     version: &str,
 ) -> Result<(Option<&'a str>, bool)> {
+    check_driver_flags(flags, abort, version, Driver::Rustc)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Driver {
+    Rustc,
+    Rustdoc,
+    Doctest,
+}
+
+fn check_driver_flags<'a>(
+    flags: &'a [String],
+    abort: bool,
+    version: &str,
+    driver: Driver,
+) -> Result<(Option<&'a str>, bool)> {
+    let rustdoc = driver == Driver::Rustdoc;
     let line = version_line(version);
     let has = |marker| line.split_ascii_whitespace().any(|token| token == marker);
-    let lto_link = option(flags, "--emit")?.is_none_or(|kinds| {
-        kinds
-            .split(',')
-            .any(|k| k == "link" || k.starts_with("link="))
-    });
+    let lto_link = option(flags, "--emit")?.map_or_else(
+        || !rustdoc || flags.iter().any(|arg| arg == "--test"),
+        |kinds| {
+            kinds
+                .split(',')
+                .any(|k| k == "link" || k.starts_with("link="))
+        },
+    );
+    // rustdoc treats repeated crate types as a set. Keep mixed outputs
+    // distinct, and diagnose incomplete declarations even without LTO.
+    let doc_kinds = if driver == Driver::Rustc {
+        None
+    } else {
+        let mut kinds = crate_types(flags)?;
+        kinds.sort_unstable();
+        kinds.dedup();
+        Some(kinds)
+    };
     let mcount = has("(rustle-mcount-v1)");
-    let target = option(flags, "--target")?;
-    if target.is_some_and(|t| t != TARGET) {
-        return Err("unsupported target".into());
-    }
+    let validate_target = || -> Result<Option<&'a str>> {
+        let value = option(flags, "--target")?;
+        if value.is_some_and(|t| t != TARGET && (driver == Driver::Rustc || !t.is_empty())) {
+            return Err("unsupported target".into());
+        }
+        Ok(value)
+    };
+    // Match the Python rustdoc driver's diagnostic order for compound errors.
+    let rustc_target = if driver == Driver::Rustc {
+        validate_target()?
+    } else {
+        None
+    };
     // Host build scripts and older Cranelift plugins can bypass the hosted
     // backend. Apply the last debug setting and keep metadata checks usable.
     let mut debug = false;
@@ -325,7 +366,7 @@ pub fn check_flags<'a>(
             }
         }
         if let Some(kinds) = emit
-            && !(i == 5 && autocfg_probe(flags))
+            && !(driver == Driver::Rustc && i == 5 && autocfg_probe(flags))
             && kinds.split(',').any(|item| {
                 let kind = item.split_once('=').map_or(item, |(name, _)| name);
                 matches!(kind, "llvm-ir" | "llvm-bc")
@@ -333,7 +374,16 @@ pub fn check_flags<'a>(
         {
             return Err("Cranelift cannot emit LLVM IR or bitcode".into());
         }
-        if arg == "--" || arg.starts_with("--sysroot") || arg.starts_with('@') {
+        if arg == "--"
+            || arg.starts_with("--sysroot")
+            || arg.starts_with('@')
+            || (driver != Driver::Rustc && arg.starts_with("--test-builder"))
+        {
+            if driver != Driver::Rustc {
+                return Err(
+                    "conflicting sysroot, test builder or response file in Cranelift flags".into(),
+                );
+            }
             return Err("conflicting sysroot or response file in Cranelift flags".into());
         }
         // Distinguish actual -C/-Z options from package names like "lto".
@@ -419,6 +469,7 @@ pub fn check_flags<'a>(
                 producer = !disabled;
                 !disabled
                     && !(has("(rustle-lto-v1)")
+                        && !rustdoc
                         && lto_link
                         && rlib(&crate_types(flags)?)
                         && setting.is_empty())
@@ -507,7 +558,10 @@ pub fn check_flags<'a>(
         return Err("Cranelift does not support linker-plugin LTO object output".into());
     }
     if native_lto {
-        let kinds = crate_types(flags)?;
+        let kinds = match doc_kinds {
+            Some(kinds) => kinds,
+            None => crate_types(flags)?,
+        };
         // Cargo asks about all crate types at once. The real invocation
         // is validated separately. rustc defaults to a binary and link
         // output when the user supplies neither option.
@@ -516,7 +570,8 @@ pub fn check_flags<'a>(
                 .iter()
                 .any(|s| s == "--print" || s.starts_with("--print="));
         let output = if object || assembly {
-            (!object || has("(rustle-obj-lto-v1)"))
+            !rustdoc
+                && (!object || has("(rustle-obj-lto-v1)"))
                 && (!assembly || has("(rustle-asm-lto-v1)"))
                 && (!split || has("(rustle-split-output-v1)"))
         } else {
@@ -538,7 +593,12 @@ pub fn check_flags<'a>(
     if debug && split && emits_code.unwrap_or(true) && !has("(rustle-dwo-v1)") {
         return Err("Cranelift does not support split DWARF. Use -Csplit-debuginfo=off".into());
     }
-    Ok((target, native_lto))
+    let selected = if driver == Driver::Rustc {
+        rustc_target
+    } else {
+        validate_target()?
+    };
+    Ok((selected, native_lto))
 }
 
 // rustc rejects -Cembed-bitcode=no together with LTO before loading any
@@ -600,7 +660,76 @@ fn metadata_lto(flags: &[String]) -> Option<usize> {
     })
 }
 
+// rustdoc appends child flags after inherited options. Never let a split
+// argument in one stream consume the next argument in the other.
+fn rustdoc_args(flags: &[String], abort: bool, version: &str) -> Result<Vec<String>> {
+    let mut outer = Vec::with_capacity(flags.len());
+    let mut child = Vec::new();
+    let mut args = flags.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--doctest-build-arg" {
+            let value = args
+                .next()
+                .ok_or("missing argument to --doctest-build-arg")?;
+            child.push(value.clone());
+        } else if let Some(value) = arg.strip_prefix("--doctest-build-arg=") {
+            child.push(value.to_owned());
+        } else {
+            outer.push(arg.clone());
+        }
+    }
+    let (_, mut lto) = check_driver_flags(&outer, abort, version, Driver::Rustdoc)?;
+    if !child.is_empty() {
+        lto |= check_driver_flags(&child, abort, version, Driver::Doctest)?.1;
+    }
+    if lto {
+        let normalize = |args: &[String]| {
+            native_lto_args(args)
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        outer = normalize(&outer);
+        child = normalize(&child);
+    }
+    outer.extend(child.iter().map(|arg| format!("--doctest-build-arg={arg}")));
+    Ok(outer)
+}
+
+fn rustdoc(flags: &[String]) -> Result<()> {
+    let abort = var("RUSTLE_CLIF_PANIC") == "abort";
+    let args = rustdoc_args(flags, abort, &var("RUSTLE_CLIF_VERSION"))?;
+    if var("RUSTLE_TRACE") == "1" && !is_probe(&args) {
+        eprintln!("rustle-clif: rustdoc");
+    }
+    let mut cmd = Command::new(env::var_os("RUSTLE_REAL_RUSTDOC").ok_or("missing rustdoc")?);
+    let backend = env::var("RUSTLE_CLIF_BACKEND")?;
+    cmd.arg(format!("-Zcodegen-backend={backend}"));
+    if let Some(root) = env::var_os("RUSTLE_SYSROOT") {
+        cmd.arg("--sysroot").arg(root);
+    }
+    cmd.args(args);
+    if abort {
+        cmd.args(["-Cpanic=abort", "-Zpanic-abort-tests"]);
+    }
+    cmd.args([
+        "-Clinker=gcc",
+        "-Clinker-features=-lld",
+        "-Clink-arg=-fuse-ld=bfd",
+    ]);
+    Err(cmd.exec().into())
+}
+
+fn is_probe(flags: &[String]) -> bool {
+    flags.iter().any(|f| {
+        matches!(f.as_str(), "-V" | "-vV" | "--version" | "--print") || f.starts_with("--print=")
+    })
+}
+
 pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
+    if compiler == "--rustle-rustdoc" {
+        return rustdoc(flags);
+    }
     let mut metadata;
     let flags = if let Some(i) = metadata_lto(flags) {
         metadata = flags.to_vec();
@@ -611,9 +740,7 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
     };
     let abort = var("RUSTLE_CLIF_PANIC") == "abort";
     let (target, native_lto) = check_flags(flags, abort, &var("RUSTLE_CLIF_VERSION"))?;
-    let probe = flags.iter().any(|f| {
-        matches!(f.as_str(), "-V" | "-vV" | "--version" | "--print") || f.starts_with("--print=")
-    });
+    let probe = is_probe(flags);
     let mut cmd = Command::new(compiler);
     let mut backend = env::var("RUSTLE_CLIF_BACKEND")?;
     if target.is_some() && !probe {
