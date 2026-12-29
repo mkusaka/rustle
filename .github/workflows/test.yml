@@ -30,9 +30,15 @@ jobs:
           cp .github/workflows/test.yml "$RUNNER_TEMP/test.yml"
           pinact run -u "$RUNNER_TEMP/test.yml"
           cmp -s .github/workflows/test.yml "$RUNNER_TEMP/test.yml" || echo "::notice::An action update is available"
-      - name: Install pinned compiler and build plugin
+      - name: Install pinned compiler
         run: |
           rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src,rustc-codegen-cranelift-preview,llvm-tools-preview,rustfmt,clippy
+      - name: Check the retag and OpenMP launch fixtures against LLVM
+        run: |
+          compiler=$(rustup which --toolchain nightly-2026-11-13 rustc)
+          python3 tools/test-llvm-control.py "$compiler"
+      - name: Format, lint and build the plugin
+        run: |
           for crate in codegen transport backend cli; do
             manifest="crates/$crate/Cargo.toml"
             cargo +nightly-2026-11-13 fmt --manifest-path "$manifest" --check
@@ -41,10 +47,6 @@ jobs:
           cargo +nightly-2026-11-13 clippy --manifest-path crates/backend/Cargo.toml --locked --features llvm --all-targets -- -D warnings
           cargo +nightly-2026-11-13 build --manifest-path crates/cli/Cargo.toml --locked --release --features resident --quiet
           cargo +nightly-2026-11-13 clippy --manifest-path crates/cli/Cargo.toml --locked --all-targets --features resident -- -D warnings
-      - name: Check the retag and OpenMP launch fixtures against LLVM
-        run: |
-          compiler=$(rustup which --toolchain nightly-2026-11-13 rustc)
-          python3 tools/test-llvm-control.py "$compiler"
       - name: Run plugin tests with nextest
         run: |
           tools/ci-install.sh nextest
@@ -89,6 +91,7 @@ jobs:
             test_cranelift_cli test_nextest_cli test_hosted_references.QuickBoolReferences \
             test_cast_matrix
   portable:
+    if: "!startsWith(github.ref, 'refs/heads/ci/cli-check-')"
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ (inputs.reseed || github.ref == 'refs/heads/ci/reseed' || github.ref == 'refs/heads/ci/reseed-std' || startsWith(github.ref, 'refs/heads/ci/portable-seed-') || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/ci/first-clif-')) && 360 || (github.ref == 'refs/heads/ci/optimized' || startsWith(github.ref, 'refs/heads/ci/perf-')) && 180 || 90 }}
     steps:

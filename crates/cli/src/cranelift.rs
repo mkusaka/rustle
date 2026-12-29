@@ -474,10 +474,7 @@ fn check_driver_flags<'a>(
         // numeric disable spelling. A PGO path named "off" is still a path.
         let disabled = matches!(setting, "n" | "no" | "off" | "false");
         // rustc accumulates repeated values. Only a single Test is supported.
-        if key == "offload"
-            && setting == "Test"
-            && !offload_test
-            && has("(rustle-offload-test-v1)")
+        if key == "offload" && setting == "Test" && !offload_test && has("(rustle-offload-test-v1)")
         {
             let prefix = arg.strip_suffix(value).unwrap_or(arg);
             let switch = if prefix.is_empty() {
