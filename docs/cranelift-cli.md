@@ -48,8 +48,9 @@ cargo rustle t --workspace --exclude server
 * Host build scripts, procedural macros and doctests use Cranelift directly.
   Look for `rustle-clif: host` and `rustle-clif: rustdoc` on a fresh build.
   The rustdoc wrapper requires Python 3. Cargo can reuse cached artifacts
-  without producing compiler traces. With `RUSTLE_TOOLCHAIN` selected,
-  build scripts invoking bare `rustc` or `rustdoc` also see that toolchain.
+  without producing compiler traces. Build scripts invoking bare `rustc`
+  see the selected compiler. Bare `rustdoc` goes through the same Cranelift
+  wrapper as Cargo's `RUSTDOC`, including without `RUSTLE_TOOLCHAIN`.
   The caller's Cargo remains on PATH, including when running Ohm.
 * The wrappers select GCC with GNU ld.bfd. For native build dependencies,
   the CLI defaults unset `CC`, `CXX`, `AR`, `RANLIB` and `NM` to `gcc`, `g++`,
@@ -383,6 +384,13 @@ Use `--source-root .` before sharing a report. It includes only existing
 files inside that directory and emits relative paths. Without it, both
 formats can include absolute compiler source paths.
 
+If rustc remaps the checkout to `/project`, pass
+`--source-root . --source-prefix /project` to the coverage runner.
+Only recorded paths under that prefix are considered. The runner looks
+up each suffix under the local root and checks that the file stays
+inside it. Use `--source-prefix .` for workspace-relative records when
+running from another directory.
+
 ## Native function tracing
 
 With a matching portable x86-64 GNU/Linux host, run from the checkout
@@ -701,8 +709,30 @@ Cargo's cache and emits no training counters. When the busiest block
 has at least 100 hits, Cranelift marks non-entry blocks with fewer than
 1% of that count as cold. Unmatched functions retain their usual
 layout. Function and control-flow hashes are hints, so retrain after
-source changes. This only affects code layout. LLVM profdata, sampling
-and value profiling remain unsupported.
+source changes. This only affects code layout. LLVM profdata and value profiling
+remain unsupported.
+
+For a flat text sample profile, use the staged backend with
+`CARGO_INCREMENTAL=0 RUSTFLAGS="-Cprofile-sample-use=flat.prof" cargo rustle build --release`.
+Use an absolute profile path for workspaces. A record begins with the
+exact linker symbol, total samples and entry samples. Each indented row
+gives a line offset relative to the line containing the function name,
+followed by its sample count.
+
+```text
+choose:2001:10
+ 2: 2000
+ 4.0: 1
+```
+
+Here `choose` is an unmangled symbol. Rust symbols may change between builds.
+Only explicit line counts drive layout. For each non-entry, non-cleanup
+block, Rustle takes the highest matching count among its statements and
+terminator. With a peak of at least 100 in that function, blocks below
+1% of the peak are cold. Missing lines have no vote. Nonzero discriminators,
+call contexts, indirect targets and binary profiles are rejected. Sample
+use cannot be combined with counter training, counter profiles or
+incremental compilation. Quick is disabled during sample use.
 
 Set `RUSTLE_PGO_REPORT=1` during profile use to check whether the training
 data matches the code being compiled. Each rebuilt codegen unit with local

@@ -1,2 +1,4 @@
-#!/bin/sh
-exec "${RUSTLE_REAL_RUSTDOC:?}" "$@"
+#!/usr/bin/env bash
+# A build script invoking rustdoc by name must use the same backend and
+# linker as Cargo's RUSTDOC, including with a standalone Cranelift plugin.
+exec "${0%/*}/../rustle-rustdoc" "$@"

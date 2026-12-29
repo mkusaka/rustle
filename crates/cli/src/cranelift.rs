@@ -438,7 +438,7 @@ pub fn check_flags<'a>(
                 setting != "keep" && (setting != "thunk-extern" || !has("(rustle-return-thunk-v1)"))
             }
             "profile-use" | "profile-generate" => !has("(rustle-pgo-v1)"),
-            "profile-sample-use" => true,
+            "profile-sample-use" => !has("(rustle-samples-v1)"),
             "remark" => !setting.trim().is_empty() && !has("(rustle-remark-v1)"),
             "sanitizer" => setting != "leak" || !has("(rustle-lsan-v1)"),
             "llvm-plugins"

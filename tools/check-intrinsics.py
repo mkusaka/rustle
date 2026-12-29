@@ -1293,6 +1293,17 @@ def patch(root):
     let ty = scalar_to_clif_type(tcx, element);
     let lanes = count.as_u32().next_power_of_two();
     debug_assert_eq!(u64::from(lanes * ty.bytes()), layout.size.bytes());
+    // I64.by(1) is scalar I64 in CLIF. SysV AMD64 still passes a
+    // one-lane 64-bit integer vector in XMM, as it does a repr(C)
+    // wrapper around that vector. Use the same raw eight-byte SSE
+    // carrier for direct arguments, return values and stack loads.
+    if lanes == 1 && ty == types::I64
+        && tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+        && tcx.sess.target.os == rustc_target::spec::Os::Linux
+        && tcx.sess.target.pointer_width == 64
+    {
+        return types::F64;
+    }
     ty.by(lanes).unwrap()""")
     values = root / "src/value_and_place.rs"
     source = values.read_text()
@@ -1327,7 +1338,18 @@ def patch(root):
     if (source.count(start) != 1 or source.count(end) != 1
             or source.count("llvm.ctpop.v") != 1 or any(f"llvm.{op}." in source for op in new_ops)):
         raise SystemExit("Unexpected integer dispatch, check compiler revision")
+    float_ops = ("fabs", "copysign", "minnum", "maxnum", "minimum", "maximum",
+                 "minimumnum", "maximumnum")
+    if any(f"llvm.{op}." in source for op in float_ops):
+        raise SystemExit("Unexpected floating point dispatch, check compiler revision")
     updates[path] = source[:source.index(start)] + r'''
+        _ if matches!(intrinsic.rsplit_once('.'), Some((
+            "llvm.fabs" | "llvm.copysign" | "llvm.minnum" | "llvm.maxnum"
+            | "llvm.minimum" | "llvm.maximum" | "llvm.minimumnum" | "llvm.maximumnum", _
+        ))) => {
+            rustle_direct_float(fx, intrinsic, args, ret, span);
+        }
+
         _ if matches!(intrinsic.rsplit_once('.'), Some((
             "llvm.ctlz" | "llvm.cttz" | "llvm.ctpop" | "llvm.abs" | "llvm.bswap" | "llvm.bitreverse"
             | "llvm.smin" | "llvm.smax" | "llvm.umin" | "llvm.umax" | "llvm.fshl" | "llvm.fshr"
@@ -1337,7 +1359,8 @@ def patch(root):
         }
 
 ''' + source[source.index(end):]
-    updates[path] += "\n" + Path(__file__).with_name("direct-integers.rs").read_text()
+    for helper in ("direct-integers.rs", "direct-floats.rs"):
+        updates[path] += "\n" + Path(__file__).with_name(helper).read_text()
     for path, text in updates.items():
         path.write_text(text)
 
@@ -1387,6 +1410,10 @@ fn main() {{ unsafe {{ std::hint::black_box(count({arguments})); }} }}
             reject(name, source, f"error: invalid signature for {name}")
 
         for name, signature, arguments in (
+            ("llvm.fabs.f32", "(x: f32, y: f32) -> f32", "1., 2."),
+            ("llvm.copysign.f32", "(x: f32, y: i32) -> f32", "1., 2"),
+            ("llvm.minimum.v4f32", "(x: f32, y: f32) -> f32", "1., 2."),
+            ("llvm.maxnum.f64", "(x: f64, y: f64) -> f32", "1., 2."),
             ("llvm.fshl.i32", "(a: u32, b: u32) -> u32", "1, 2"),
             ("llvm.fshr.i64", "(a: u64, b: u64, s: u32) -> u64", "1, 2, 3"),
             ("llvm.bswap.i8", "(x: u8) -> u8", "1"),
@@ -1525,10 +1552,10 @@ fn main() {{
 '''
         reject(name, source, "error: XABORT requires a constant control")
 
-        for test in ("x86-direct", "simd", "vnni", "x86-bits", "neconvert",
+        for test in ("x86-direct", "direct-floats", "simd", "vnni", "x86-bits", "neconvert",
                      "x86-hardware", "simd-generic", "simd-extended"):
             binary = Path(folder) / test
-            for level in ((0, 3) if test == "x86-direct" else (0,)):
+            for level in ((0, 3) if test in ("x86-direct", "direct-floats") else (0,)):
                 subprocess.run(
                     [*cmd, "--edition=2024", f"-Copt-level={level}", "-Clinker=gcc",
                      "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",

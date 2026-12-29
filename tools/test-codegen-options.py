@@ -27,6 +27,8 @@ with tempfile.TemporaryDirectory() as tmp:
         result = subprocess.run([*cmd, flag], cwd=tmp, env=env, text=True,
                                 capture_output=True, timeout=60)
         expected = flag.split("=")[0] + " is not supported by Rustle Cranelift"
+        if flag.startswith("-Cprofile-sample-use=") and "(rustle-samples-v1)" in version.split():
+            expected = "Invalid sample text profile"
         if result.returncode == 0 or output.exists() or expected not in result.stderr:
             raise SystemExit(f"Missing backend diagnostic for {flag}: {result.stderr}")
     if z_outputs:

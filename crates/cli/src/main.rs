@@ -788,21 +788,19 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     let clif_abort = if clif {
         // Bare compiler calls in build scripts should match Cargo's selected
         // compiler without redirecting the user's cargo or rustup proxies.
-        if !selected.is_empty() {
-            let tools = root.join("bin/selected");
-            for name in ["rustc", "rustdoc"] {
-                let path = tools.join(name);
-                identify(&path, &mut key)?;
-                if fs::metadata(&path)?.mode() & 0o111 == 0 {
-                    return Err(format!("expected executable selected {name} proxy").into());
-                }
+        let tools = root.join("bin/selected");
+        for name in ["rustc", "rustdoc"] {
+            let path = tools.join(name);
+            identify(&path, &mut key)?;
+            if fs::metadata(&path)?.mode() & 0o111 == 0 {
+                return Err(format!("expected executable selected {name} proxy").into());
             }
-            let path = env::var_os("PATH").unwrap_or_default();
-            cmd.env("RUSTLE_REAL_RUSTC", &compiler).env(
-                "PATH",
-                env::join_paths(std::iter::once(tools).chain(env::split_paths(&path)))?,
-            );
         }
+        let path = env::var_os("PATH").unwrap_or_default();
+        cmd.env("RUSTLE_REAL_RUSTC", &compiler).env(
+            "PATH",
+            env::join_paths(std::iter::once(tools).chain(env::split_paths(&path)))?,
+        );
         cranelift::configure(
             &mut cmd,
             root,

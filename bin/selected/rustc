@@ -1,2 +1,3 @@
-#!/bin/sh
+#!/usr/bin/env bash
+# Dash drops non-shell environment keys such as CARGO_BIN_EXE_my-program.
 exec "${RUSTLE_REAL_RUSTC:?}" "$@"

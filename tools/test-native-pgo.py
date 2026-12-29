@@ -137,3 +137,34 @@ fn main() {
     bad = subprocess.run([*generate, "-Cprofile-generate="], env=env, capture_output=True)
     if not bad.returncode:
         raise SystemExit("Accepted an empty native training directory")
+
+    # Line offsets are relative to the function identifier.
+    source.write_text("""
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn choose(x: i32) -> i32 {
+    if x > 0 {
+        std::hint::black_box(x * 3)
+    } else {
+        std::hint::black_box(x + 7)
+    }
+}
+fn main() { assert_eq!(choose(1), 3); assert_eq!(choose(-1), 6); }
+""")
+    samples = root / "flat.prof"
+    variants = []
+    for yes, no in ((2000, 1), (1, 2000)):
+        samples.write_text(f"choose:2001:10\n 2: {yes}\n 4.0: {no}\n")
+        run = subprocess.run([*cmd, f"-Cprofile-sample-use={samples}"], check=True,
+                             env=dict(env, RUSTLE_PGO_REPORT="1"), capture_output=True)
+        if not re.search(rb"matched=[1-9]\d* cold_blocks=[1-9]", run.stderr):
+            raise SystemExit(f"Sampled cold block missing: {run.stderr}")
+        subprocess.run([exe], check=True, timeout=30)
+        obj = subprocess.check_output(["objdump", "-d", "--disassemble=choose", exe])
+        variants.append(re.findall(rb"\t([a-z]+)\s", obj))
+    if not variants[0] or variants[0] == variants[1]:
+        raise SystemExit("Sampled branches did not affect layout")
+    samples.write_text("choose:2001:10\n 2.1: 18\n")
+    bad = subprocess.run([*cmd, f"-Cprofile-sample-use={samples}"], env=env, capture_output=True)
+    if bad.returncode == 0 or b"Invalid sample text profile" not in bad.stderr:
+        raise SystemExit("Unsupported sample discriminator was not rejected")

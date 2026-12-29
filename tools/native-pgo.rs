@@ -2,6 +2,7 @@
 // successive compilations in a resident compiler process.
 #[derive(Default)]
 pub(crate) struct NativeProfile {
+    samples: std::collections::HashMap<String, std::collections::HashMap<u32, u64>>,
     cold: std::collections::HashSet<(u64, u64)>,
     report: Option<ProfileReport>,
 }
@@ -35,6 +36,15 @@ impl NativeProfile {
             data.define(bytes.into_boxed_slice());
             let id = module.declare_anonymous_data(false, false).unwrap();
             module.define_data(id, &data).unwrap();
+        }
+        if let Some(path) = &tcx.sess.opts.cg.profile_sample_use {
+            let data = std::fs::read_to_string(path)
+                .unwrap_or_else(|e| tcx.dcx().fatal(format!("Cannot read sample text profile: {e}")));
+            let samples = read_samples(&data)
+                .unwrap_or_else(|e| tcx.dcx().fatal(format!("Invalid sample text profile: {e}")));
+            let report = (std::env::var("RUSTLE_PGO_REPORT").as_deref() == Ok("1"))
+                .then(ProfileReport::default);
+            return Self { samples, report, ..Default::default() };
         }
         let Some(path) = &tcx.sess.opts.cg.profile_use else {
             return Self::default();
@@ -71,7 +81,7 @@ impl NativeProfile {
                 ..Default::default()
             }
         });
-        Self { cold, report }
+        Self { cold, report, ..Default::default() }
     }
 
     pub(crate) fn emit_report(&self) {
@@ -129,4 +139,52 @@ fn profile_counter(fx: &mut FunctionCx<'_, '_, '_>, key: u64, index: u64) {
         ptr,
         one,
     );
+}
+
+// Only explicitly sampled source lines vote. Missing samples are unknown.
+// Do not let a cold statement override a hot statement in the same block.
+struct SampleLines<'a> {
+    counts: &'a std::collections::HashMap<u32, u64>,
+    peak: u64,
+    file: rustc_span::BytePos,
+    first: usize,
+}
+
+impl NativeProfile {
+    fn lines(&self, fx: &FunctionCx<'_, '_, '_>) -> Option<SampleLines<'_>> {
+        if self.samples.is_empty() {
+            return None;
+        }
+        let symbol = fx.tcx.symbol_name(fx.instance);
+        let counts = self.samples.get(symbol.name)?;
+        let def = fx.instance.def_id();
+        let span = fx.tcx.def_ident_span(def).unwrap_or_else(|| fx.tcx.def_span(def));
+        let start = fx.tcx.sess.source_map().lookup_line(span.lo()).ok()?;
+        Some(SampleLines {
+            counts,
+            peak: counts.values().copied().max()?,
+            file: start.sf.start_pos,
+            first: start.line,
+        })
+    }
+}
+
+impl SampleLines<'_> {
+    fn cold(&self, fx: &FunctionCx<'_, '_, '_>, data: &rustc_middle::mir::BasicBlockData<'_>) -> bool {
+        if self.peak < 100 {
+            return false;
+        }
+        let map = fx.tcx.sess.source_map();
+        data.statements.iter().map(|s| s.source_info)
+            .chain(std::iter::once(data.terminator().source_info))
+            .filter_map(|info| {
+                let line = map.lookup_line(info.span.source_callsite().lo()).ok()?;
+                if line.sf.start_pos != self.file {
+                    return None;
+                }
+                let offset = u32::try_from(line.line.checked_sub(self.first)?).ok()?;
+                self.counts.get(&offset).copied()
+            })
+            .max().is_some_and(|hits| hits.saturating_mul(100) < self.peak)
+    }
 }

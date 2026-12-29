@@ -44,7 +44,7 @@ def read_regions(data):
             yield region, hits
 
 
-def _source_name(name, root):
+def _source_name(name, root, source_prefix=None):
     path = Path(name)
     if root is None:
         # The temporary runner and bundle disappear when rustdoc exits.
@@ -55,6 +55,13 @@ def _source_name(name, root):
             return None
         return name
     try:
+        if source_prefix is not None:
+            # Prefixes from rustc's --remap-path-prefix are logical paths.
+            # Strip them before resolving any directories on this machine.
+            suffix = path.relative_to(source_prefix)
+            if ".." in suffix.parts:
+                return None
+            path = root / suffix
         source = path.resolve(strict=True)
         relative = source.relative_to(root)
     except (OSError, RuntimeError, ValueError):
@@ -100,7 +107,9 @@ def _line_counts(regions):
     return files
 
 
-def _counts(folder, source_root):
+def _counts(folder, source_root, source_prefix=None):
+    if source_prefix is not None and source_root is None:
+        raise ValueError("--source-prefix requires --source-root")
     root = Path(source_root).resolve(strict=True) if source_root is not None else None
     names = {}
     regions = Counter()
@@ -110,7 +119,7 @@ def _counts(folder, source_root):
         for region, side, count, function in _records(record.read_bytes()):
             raw = region[0]
             if raw not in names:
-                names[raw] = _source_name(raw, root)
+                names[raw] = _source_name(raw, root, source_prefix)
             if names[raw] is None:
                 continue
             region = (names[raw], *region[1:])
@@ -140,8 +149,8 @@ def _span(first, low, last, high):
     return dict(start_line=first, start_byte=low, end_line=last, end_byte=high)
 
 
-def span_report(folder, source_root=None):
-    regions, functions, branches = _counts(folder, source_root)
+def span_report(folder, source_root=None, source_prefix=None):
+    regions, functions, branches = _counts(folder, source_root, source_prefix)
     code = defaultdict(list)
     for (name, *span), hits in sorted(regions.items()):
         code[name].append(dict(_span(*span), hits=hits))
@@ -160,8 +169,8 @@ def span_report(folder, source_root=None):
     return dict(format="rustle-spans-v1", files=files)
 
 
-def lcov(folder, source_root=None):
-    regions, functions, branches = _counts(folder, source_root)
+def lcov(folder, source_root=None, source_prefix=None):
+    regions, functions, branches = _counts(folder, source_root, source_prefix)
     files = _line_counts(regions)
     for name in sorted(files.keys() | branches.keys() | functions.keys()):
         counts = files[name]
@@ -276,6 +285,8 @@ def main():
                         help="LCOV (default) or JSON with exact source spans")
     parser.add_argument("--source-root", type=Path,
                         help="include only existing files under this directory and emit relative paths")
+    parser.add_argument("--source-prefix", type=Path,
+                        help="map this recorded source prefix to --source-root before filtering")
     parser.add_argument("--standalone-doctests", action="store_true",
                         help="compile doctests separately so snippet hits map to the original files")
     parser.add_argument("--level", choices=LEVELS,
@@ -285,6 +296,8 @@ def main():
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command or args.o.exists():
         parser.error("provide a test or run command and a fresh output path")
+    if args.source_prefix is not None and args.source_root is None:
+        parser.error("--source-prefix requires --source-root")
     if args.source_root is not None and not args.source_root.is_dir():
         parser.error("--source-root must be an existing directory")
     if os.environ.get("RUSTFLAGS"):
@@ -306,9 +319,9 @@ def main():
         if code := subprocess.call(command, env=env):
             raise SystemExit(code)
         if args.format == "json":
-            report = json.dumps(span_report(folder, args.source_root), indent=2) + "\n"
+            report = json.dumps(span_report(folder, args.source_root, args.source_prefix), indent=2) + "\n"
         else:
-            report = "\n".join(lcov(folder, args.source_root)) + "\n"
+            report = "\n".join(lcov(folder, args.source_root, args.source_prefix)) + "\n"
         with args.o.open("x", errors="surrogateescape") as out:
             out.write(report)
 

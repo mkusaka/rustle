@@ -10,7 +10,29 @@ struct CacheLine {
     hi: u64,
 }
 
+type One = std::simd::Simd<u64, 1>;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Single {
+    v: One,
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rust_one(a: One, b: Single, n: u64) -> One {
+    One::from_array([a.to_array()[0] ^ b.v.to_array()[0] ^ n])
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_one_args(first: One, mut args: ...) -> u64 {
+    let n = unsafe { args.next_arg::<u64>() };
+    let x = unsafe { args.next_arg::<f64>() };
+    first.to_array()[0] ^ n ^ x.to_bits()
+}
+
 unsafe extern "C" {
+    fn c_one(a: One, b: Single, n: u64) -> One;
+    fn check_one_args() -> u64;
     fn c_vector(v: __m128i, x: CacheLine, ...) -> Triple;
     fn call_vector() -> Triple;
     fn check_named() -> i32;
@@ -28,12 +50,35 @@ unsafe extern "C" fn rust_vector(v: __m128i, x: CacheLine, mut ap: ...) -> Tripl
     }
 }
 
+// Exercise the same eight-byte value through Rust and the Fn call shim.
+// Arithmetic must operate on integer lanes even for NaN-shaped bit patterns.
+#[inline(never)]
+fn apply_one(op: &dyn Fn(One) -> One, value: One) -> One {
+    op(value)
+}
+
 pub fn check() {
+    let mask = std::hint::black_box(0x8000_0000_0000_003du64);
+    let op = |x: One| ((x + One::splat(5)) * One::splat(3)) ^ One::splat(mask);
+    for value in [0u64, u64::MAX, 0x7ff0_0000_0000_0001, 0xfff8_0000_0000_0021] {
+        let expected = value.wrapping_add(5).wrapping_mul(3) ^ mask;
+        let lane = One::splat(std::hint::black_box(value));
+        assert_eq!(apply_one(std::hint::black_box(&op), lane).to_array(), [expected]);
+    }
+
     let v = unsafe { transmute::<[i64; 2], __m128i>([2, 4]) };
     let line = CacheLine { lo: 5, hi: 6 };
     let extra = CacheLine { lo: 7, hi: 9 };
     let indirect: unsafe extern "C" fn(__m128i, CacheLine, ...) -> Triple = c_vector;
     unsafe {
+        let bits = 0xfff8_0000_0000_0021u64;
+        let first = One::from_array([bits]);
+        let second = Single { v: One::from_array([61]) };
+        let expected = (bits + 4) ^ 61 ^ 5 ^ (1u64 << 63);
+        assert_eq!(c_one(first, second, 4).to_array(), [expected]);
+        let one_indirect: unsafe extern "C" fn(One, Single, u64) -> One = c_one;
+        assert_eq!(std::hint::black_box(one_indirect)(first, second, 4).to_array(), [expected]);
+        assert_eq!(check_one_args(), bits ^ 45 ^ 7f64.to_bits());
         assert_eq!(check_named(), 1);
         assert_eq!(call_vector(), Triple { a: 6, b: 17, c: 15 });
         assert_eq!(

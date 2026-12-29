@@ -247,7 +247,7 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                     and not disabled and "(rustle-retpoline-v1)" not in markers)
                 or (key == "function-return" and setting != "keep"
                     and (setting != "thunk-extern" or "(rustle-return-thunk-v1)" not in markers))
-                or key == "profile-sample-use"
+                or (key == "profile-sample-use" and "(rustle-samples-v1)" not in markers)
                 or (key == "sanitizer" and (setting != "leak" or "(rustle-lsan-v1)" not in markers))
                 or (key in ("profile-use", "profile-generate") and "(rustle-pgo-v1)" not in markers)
                 or (key in ("llvm-plugins", "llvm-module-flag", "llvm-target-feature", "passes",
@@ -465,14 +465,25 @@ def configure_clif(env, key, compiler, version, rustle):
     env.update(RUSTLE_CLIF_BACKEND=str(path.resolve()), RUSTLE_HOSTED="1",
                RUSTLE_REAL_RUSTDOC=str(compiler_root / "bin/rustdoc"),
                RUSTDOC=str(ROOT / "bin/rustle-rustdoc"))
-    if env.get("RUSTLE_TOOLCHAIN"):
-        tools = ROOT / "bin/selected"
-        for name in ("rustc", "rustdoc"):
-            if not os.access(tools / name, os.X_OK):
-                raise Error(f"expected executable selected {name} proxy")
-            key.update(file_identity(tools / name))
-        env["RUSTLE_REAL_RUSTC"] = compiler
-        env["PATH"] = str(tools) + os.pathsep + env.get("PATH", os.defpath)
+    tools = ROOT / "bin/selected"
+    for name in ("rustc", "rustdoc"):
+        if not os.access(tools / name, os.X_OK):
+            raise Error(f"expected executable selected {name} proxy")
+        key.update(file_identity(tools / name))
+    # A bare "rustc" would recurse into bin/selected/rustc. Keep Cargo's
+    # explicit RUSTC wrapper intact, even if it delegates to bare rustc.
+    env["RUSTLE_REAL_RUSTC"] = (compiler if env.get("RUSTLE_TOOLCHAIN") and os.path.isabs(compiler)
+                                else str(compiler_root / "bin/rustc"))
+    search_path = env.get("PATH", os.defpath)
+    if compiler == "rustc":
+        # Cargo must retain the compiler we probed before prepending our
+        # proxies. Preserve the invocation name of rustup symlinks.
+        executable = shutil.which(compiler, path=search_path)
+        if not executable:
+            raise Error("missing rustc on PATH")
+        env["RUSTC"] = (env["RUSTLE_REAL_RUSTC"] if (tools / "rustc").samefile(executable)
+                        else str(Path(executable).absolute()))
+    env["PATH"] = str(tools) + os.pathsep + search_path
     key.update(file_identity(path.resolve()))
     key.update(file_identity(ROOT / "bin/rustle-rustdoc"))
     panic = "abort"

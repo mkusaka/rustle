@@ -58,6 +58,34 @@ class CoveragePaths(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "No source files matched"):
                 list(lcov(folder, root))
 
+    def test_virtual_prefix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            root = folder / "checkout"
+            src = root / "member" / "src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").touch()
+            (folder / "external.rs").touch()
+            (src / "link.rs").symlink_to(folder / "external.rs")
+            data = folder / "regions.a"
+            for prefix in (Path("/project"), Path("workspace"), Path(".")):
+                source = prefix / "member/src/lib.rs"
+                data.write_bytes(
+                    record(source) + record(source, 3) + record(source, 1) +
+                    record(prefix / "member/src/link.rs") +
+                    record(prefix / "../checkout/member/src/lib.rs") +
+                    record(prefix / "missing.rs") + record("/project2/member/src/lib.rs"))
+                lines = list(lcov(folder, root, prefix))
+                self.assertEqual([s for s in lines if s.startswith("SF:")], ["SF:member/src/lib.rs"])
+                self.assertIn("DA:1,2", lines)
+                self.assertIn("FNDA:2,example::run", lines)
+                self.assertIn("BRDA:1,0,0,2", lines)
+                file, = coverage["span_report"](folder, root, prefix)["files"]
+                self.assertEqual(file["path"], "member/src/lib.rs")
+                self.assertEqual(file["regions"][0]["hits"], 2)
+            with self.assertRaisesRegex(ValueError, "requires --source-root"):
+                list(lcov(folder, source_prefix="/project"))
+
     def test_doctest_filter_is_scoped(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

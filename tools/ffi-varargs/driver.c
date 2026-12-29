@@ -282,3 +282,18 @@ int32_t check_named(void) {
         && rust_spilled(1, 2, 3, 4, 5, 6, 7, 1., 2., 3., 4., 5., 6., 7., 8., 9.,
                         10., WIDE(11), UINT64_C(12));
 }
+
+// A vector of one integer word is still in XMM. The high bits of each
+// value also check that no floating-point conversion takes place.
+typedef uint64_t One __attribute__((vector_size(8)));
+typedef struct { One v; } Single;
+extern One rust_one(One, Single, uint64_t);
+extern uint64_t rust_one_args(One, ...);
+
+One c_one(One a, Single b, uint64_t n) {
+    return rust_one(a + (One){n}, b, n + 1) ^ (One){UINT64_C(0x8000000000000000)};
+}
+
+uint64_t check_one_args(void) {
+    return rust_one_args((One){UINT64_C(0xfff8000000000021)}, UINT64_C(45), 7.);
+}

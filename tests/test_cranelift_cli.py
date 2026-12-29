@@ -15,6 +15,41 @@ from test_hosted import ROOT, PLUGIN, CLI, NIGHTLY
 
 
 class RustdocFlags(unittest.TestCase):
+    def test_bare_rustdoc_uses_the_same_backend(self):
+        cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plugin = root / "lib/rustlib" / cli["TARGET"] / "codegen-backends/librustc_codegen_cranelift.so"
+            plugin.parent.mkdir(parents=True)
+            plugin.touch()
+            backend = root / "rustle.so"
+            backend.write_bytes(b"RUSTLE_CLIF_V1\0\0")
+            for name, body in (("bin/rustc", 'echo "$PROBE"'), ("bin/rustdoc", 'printf "%s\\n" "$@"'),
+                               ("shadow/rustdoc", "exit 87")):
+                tool = root / name
+                tool.parent.mkdir(exist_ok=True)
+                tool.write_text("#!/usr/bin/env bash\nprintenv CARGO_BIN_EXE_my-program >/dev/null || exit 86\n"
+                                + body + "\n")
+                tool.chmod(0o755)
+            (root / "shadow/rustc").symlink_to("../bin/rustc")
+            for selected in ("", "custom"):
+                env = dict(PATH=os.pathsep.join((str(root / "shadow"), str(root / "bin"), os.environ["PATH"])),
+                           RUSTLE_TOOLCHAIN=selected, PROBE=tmp, RUSTC="rustc")
+                env["CARGO_BIN_EXE_my-program"] = "probe"
+                cli["configure_clif"](env, hashlib.sha256(), "rustc", "test", backend)
+                self.assertTrue(env["RUSTC"] == str(root / "shadow/rustc"))
+                # Reusing this PATH must not chain the proxy back into itself.
+                cli["configure_clif"](env, hashlib.sha256(), "rustc", "test", backend)
+                self.assertTrue(env["RUSTC"] == str(root / "bin/rustc"))
+                compiler = subprocess.check_output(["rustc", "-vV"], env=env, timeout=10, text=True)
+                self.assertTrue(compiler.strip() == tmp)
+                for tool in ("rustdoc", env["RUSTDOC"]):
+                    result = subprocess.run([tool, "--test", "demo.rs"], env=env,
+                                            text=True, capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, 0)
+                    self.assertTrue("-Zcodegen-backend=" + str(plugin.resolve()) in result.stdout.splitlines())
+                    self.assertTrue("-Clinker-features=-lld" in result.stdout.splitlines())
+
     def test_child_compiler_options(self):
         cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
         env = dict(RUSTLE_CLIF_BACKEND="clif", RUSTLE_CLIF_PANIC="abort")
@@ -755,8 +790,18 @@ use proc_macro::TokenStream;
 """)
         with (self.root / "Cargo.toml").open("a") as manifest:
             manifest.write('[dependencies]\nmaker={path="maker"}\n')
-        (self.root / "build.rs").write_text(
-            'fn main(){println!("cargo:rustc-env=TAG=BuildMarker-{}",std::env::var("OPT_LEVEL").unwrap());}')
+        (self.root / "build.rs").write_text("""
+fn main() {
+    // Both bare rustdoc and Cargo's configured wrapper must bypass a
+    // shadowing compiler, even with no explicit Rustle toolchain.
+    for tool in [std::ffi::OsString::from("rustdoc"), std::env::var_os("RUSTDOC").unwrap()] {
+        let output = std::process::Command::new(tool).arg("-vV").output().unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8(output.stdout).unwrap().contains("Cranelift version:"));
+    }
+    println!("cargo:rustc-env=TAG=BuildMarker-{}", std::env::var("OPT_LEVEL").unwrap());
+}
+""")
         (self.root / "src/lib.rs").write_text(
             'maker::generate!(); #[doc=env!("TAG")] pub fn marker(){} fn hidden(){}')
         # A different rustdoc earlier on PATH must not select a second
@@ -799,6 +844,44 @@ use proc_macro::TokenStream;
                 bad = self.invoke("test", "--doc", "--target-dir", str(out), ok=False,
                                   RUSTDOCFLAGS="--doctest-build-arg=-Zverify-llvm-ir", **env)
                 self.assertIn("does not support `verify-llvm-ir`", bad.stderr)
+
+    def test_bare_rustc_preserves_hyphenated_binary(self):
+        self.require_clif()
+        (self.root / "Cargo.toml").write_text(
+            '[package]\nname="my-program"\nversion="0.1.0"\nedition="2021"\n')
+        (self.root / "tests").mkdir()
+        (self.root / "tests/binary.rs").write_text("""
+#[test]
+fn runs_binary() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_my-program")).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"ok\\n");
+}
+""")
+        (self.root / "build.rs").write_text("""
+fn main() {
+    let output = std::process::Command::new("rustdoc").arg("-vV").output().unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stdout).unwrap().contains("Cranelift version:"));
+}
+""")
+        shadow = self.root / "shadow"
+        shadow.mkdir()
+        # Observe the test compilation, not only rustc's initial -vV probe.
+        (shadow / "rustc").write_text("""#!/usr/bin/env bash
+if printenv CARGO_BIN_EXE_my-program >/dev/null; then : > "$OBSERVED"; fi
+exec "$ORIGINAL_RUSTC" "$@"
+""")
+        (shadow / "rustdoc").write_text("#!/bin/sh\nexit 41\n")
+        for tool in shadow.iterdir():
+            tool.chmod(0o755)
+        marker = self.root / "observed"
+        result = self.invoke("test", "--test", "binary", RUSTLE_PYTHON="1", RUSTC="rustc",
+                             ORIGINAL_RUSTC=shutil.which("rustc", path=self.env["PATH"]),
+                             PATH=str(shadow) + os.pathsep + self.env["PATH"],
+                             OBSERVED=str(marker), RUSTDOC=str(shadow / "rustdoc"))
+        self.assertTrue(marker.is_file(), "the requested rustc missed the binary environment")
+        self.assertIn("1 passed; 0 failed", result.stdout)
 
     def test_check_all_targets(self):
         self.require_clif()
@@ -1301,6 +1384,41 @@ pub fn answer() -> u8 { 42 }
                     if flags == "-Cinstrument-coverage" and "(rustle-cov-v1)" in self.backend_markers():
                         expected = "Rustle native coverage needs -Zno-profiler-runtime"
                     self.assertIn(expected, failed.stderr, "missing unsupported feature diagnostic")
+
+    def test_sample_profile_replaced_at_same_path(self):
+        self.require_clif()
+        if "(rustle-samples-v1)" not in self.backend_markers():
+            self.skipTest("compiler without flat sample profiles")
+        (self.root / "src/main.rs").write_text(
+            '#[no_mangle]\n#[inline(never)]\npub fn choose(n: u32) -> u32 {\n'
+            '    if n == 0 {\n        7\n    } else {\n        5\n    }\n}\n'
+            'fn main() { println!("{}", choose(0)); }\n')
+        valid = "choose:2001:10\n 2: 2000\n 4.0: 1\n"
+        for python in ("0", "1"):
+            with self.subTest(python=python):
+                profile = self.root / f"samples-{python}.prof"
+                env = dict(RUSTLE_PYTHON=python, CARGO_INCREMENTAL="0",
+                           CARGO_ENCODED_RUSTFLAGS=f"-Cprofile-sample-use={profile}")
+                profile.write_text(valid)
+                build = ("build", "--message-format=json")
+                self.invoke(*build, **env)
+                cached = self.invoke(*build, **env)
+                fresh = [a["fresh"] for line in cached.stdout.splitlines()
+                         if (a := json.loads(line))["reason"] == "compiler-artifact"
+                         and a["target"]["name"] == "clif_app"]
+                self.assertEqual(fresh, [True])
+
+                # Keep the path, byte length, flags and Rust source unchanged.
+                # Ensure the replacement is newer even on coarse filesystems.
+                profile.write_text(valid.replace("4.0:", "4.1:"))
+                stamp = time.time() + 2
+                os.utime(profile, (stamp, stamp))
+                failed = self.invoke(*build, ok=False, **env)
+                self.assertTrue("Invalid sample text profile" in failed.stderr + failed.stdout,
+                                "Cargo did not revalidate the changed profile")
+                profile.write_text(valid)
+                recovered = self.invoke("run", **env)
+                self.assertEqual(recovered.stdout.strip(), "7")
 
     def test_native_branch_remarks(self):
         self.require_clif()

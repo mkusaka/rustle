@@ -178,6 +178,7 @@ fn partition(tcx: TyCtxt<'_>, (): ()) -> MonoItemPartitions<'_> {
             rustc_session::config::SwitchWithOptPath::Disabled
         )
         && s.opts.cg.profile_use.is_none()
+        && s.opts.cg.profile_sample_use.is_none()
     {
         let unwind = s.must_emit_unwind_tables();
         let mut items = vec![];

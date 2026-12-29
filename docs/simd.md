@@ -78,6 +78,14 @@ provides the low bits. Counts wrap modulo the lane width. At zero or a
 multiple of the width, the left shift returns the first input and the
 right shift returns the second.
 
+Direct scalar and fixed-size vector calls also support `llvm.fabs` and
+`llvm.copysign` without altering NaN payload bits. The floating-point
+`llvm.minimum` and `llvm.maximum` operations propagate NaNs. With one NaN,
+Rustle chooses the numeric operand for `llvm.minnum`, `llvm.maxnum`,
+`llvm.minimumnum` and `llvm.maximumnum`. All three pairs order negative
+zero below positive zero. The [float regression](../tools/test-direct-floats.rs)
+checks both operand orders at 16, 32, 64 and 128 bits.
+
 Successful assembly of a hardware instruction does not enable that CPU
 feature. Use the same feature checks and safety preconditions as with
 stdarch. In particular, compile-only coverage of AMX, MOVRS and supervisor

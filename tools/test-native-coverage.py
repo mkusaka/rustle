@@ -55,6 +55,11 @@ with tempfile.TemporaryDirectory() as tmp:
                 f"FNDA:{i},probe::main", "FNF:4", "FNH:4",
             } <= set(lines):
                 raise SystemExit(f"Unexpected Rustle coverage totals at O{opt}, run {i}")
+        # The recorded prefix is not a real checkout. Resolve source files
+        # only after translating it to the local root.
+        relative = set(report["lcov"](root, root, "/project"))
+        if not {"SF:probe.rs", "DA:4,40000", "FNDA:40000,probe::choose"} <= relative:
+            raise SystemExit("Incorrect source filtering after path remapping")
         for path in root.glob("regions.*"):
             path.unlink()
 
@@ -241,8 +246,18 @@ fn choose(value: bool) -> u8 {
     if value { 1 } else { 0 }
 }
 """)
-        (directory / "src/main.rs").write_text("""include!("rustdoctest-fixtures/doctest_runner_2024.rs");
-fn main() { std::hint::black_box(choose(true)); }
+        # Neither live counters nor the dead-code CGU may bring excluded
+        # files into either the raw or source-filtered workspace report.
+        (directory / "src/excluded.rs").write_text("""#[coverage(off)]
+pub fn active() -> bool { std::hint::black_box(true) }
+#[coverage(off)]
+pub fn unused<T>(value: T) -> T { value }
+""")
+        (directory / "src/main.rs").write_text("""#![feature(coverage_attribute)]
+#![allow(dead_code)]
+mod excluded;
+include!("rustdoctest-fixtures/doctest_runner_2024.rs");
+fn main() { std::hint::black_box(choose(excluded::active())); }
 """)
     for remap in ([], ["--remap-path-prefix=" + tmp + "=."]):
         for path in root.glob("regions.*"):

@@ -77,6 +77,6 @@ with tempfile.TemporaryDirectory() as directory:
 
 for script in ("xray-test.py", "ffi-varargs/test.py", "test-emit-obj.py", "test-cpu-cfg.py", "test-movrs.py",
                "test-simd-views.py", "test-volatile.py", "test-small-fill.py", "test-intrinsic-fallback.py",
-               "test-native-coverage.py", "test-native-pgo.py", "test-compression.py", "test-codegen-options.py", "test-unwind-tables.py", "test-visibility.py", "test-odr.py", "test-available.py", "test-offload-query.py", "test-debug-profile.py", "test-interrupt.py", "test-split-dwarf.py", "test-slice-debug.py", "test-debug-locals.py", "cf-return-test.py", "test-jump-tables.py", "test-retag.py", "test-return-thunk.py", "test-retpoline.py", "test-lto.py", "mcount-test.py", "test-stack-sizes.py",
+               "test-native-coverage.py", "test-native-pgo.py", "test-sample-reader.py", "test-compression.py", "test-codegen-options.py", "test-unwind-tables.py", "test-visibility.py", "test-odr.py", "test-available.py", "test-offload-query.py", "test-debug-profile.py", "test-interrupt.py", "test-split-dwarf.py", "test-slice-debug.py", "test-debug-locals.py", "cf-return-test.py", "test-jump-tables.py", "test-retag.py", "test-return-thunk.py", "test-retpoline.py", "test-lto.py", "mcount-test.py", "test-stack-sizes.py",
                "stack-protector-test.py", "patchable-entry-test.py", "function-sections-test.py", "test-backend-requests.py"):
     subprocess.run([sys.executable, tools / script, compiler, backend], env=env, check=True)
