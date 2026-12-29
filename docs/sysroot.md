@@ -203,7 +203,7 @@ archive into both binaries. GNU tar extracts just the selected files
 from the checksum-verified source archive. Only the LLVM control needs
 the pinned nightly installed in rustup. No default toolchain is needed.
 
-Use `--rust-auxiliary` separately to run 115 upstream tests with Rust path
+Use `--rust-auxiliary` separately to run 265 upstream tests with Rust path
 dependencies. The driver stages each helper as a local library or procedural
 macro using its declared edition and a generated lockfile. Both Cargo runs
 build offline. The fixtures include transitive dependencies and C helpers.

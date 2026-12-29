@@ -21,7 +21,12 @@ fn second() -> &'static &'static [u8; 2] {
     const { &&SECOND }
 }
 
+static ORIGINAL: &i32 = &43;
+static COPY: &i32 = ORIGINAL;
+
 fn main() {
+    assert!(std::ptr::eq(black_box(ORIGINAL), black_box(COPY)));
+    assert!(!std::ptr::eq(black_box(&ORIGINAL), black_box(&COPY)));
     check_sections();
     assert_eq!(black_box(&BYTES as *const u8), black_box(ADDRESS));
     assert_eq!(black_box(&WIDE.0).as_ptr().addr() % 64, 0);

@@ -11,6 +11,54 @@ abi/cross-crate/anon-extern-mod-cross-crate-2.rs anon-extern-mod-cross-crate-1.r
 abi/extern/extern-crosscrate.rs extern-crosscrate-source.rs
 abi/foreign/foreign-dupe.rs foreign_lib.rs
 abi/foreign/invoke-external-foreign.rs foreign_lib.rs
+associated-consts/associated-const-cross-crate-const-eval.rs associated-const-cc-lib.rs
+associated-consts/associated-const-cross-crate-defaults.rs associated-const-cc-lib.rs
+associated-consts/associated-const-cross-crate.rs associated-const-cc-lib.rs
+associated-consts/associated-const-match-patterns.rs empty-struct.rs
+associated-type-bounds/fn-apit.rs fn-aux.rs
+associated-type-bounds/fn-aux.rs fn-aux.rs
+associated-type-bounds/fn-inline.rs fn-aux.rs
+associated-type-bounds/fn-where.rs fn-aux.rs
+associated-type-bounds/fn-wrap-apit.rs fn-aux.rs
+associated-types/associated-types-cc.rs associated-types-cc-lib.rs
+async-await/async-closures/async-fn-mut-for-async-fn.rs block-on.rs
+async-await/async-closures/async-fn-once-for-async-fn.rs block-on.rs
+async-await/async-closures/await-inference-guidance.rs block-on.rs
+async-await/async-closures/box-deref-in-debuginfo.rs block-on.rs
+async-await/async-closures/mutate.rs block-on.rs
+async-await/async-fn-size.rs arc_wake.rs
+async-await/await-into-future.rs issue-72470-lib.rs
+async-await/drop-order/drop-order-for-async-fn-parameters-by-ref-binding.rs arc_wake.rs
+async-await/drop-order/drop-order-for-locals-when-cancelled.rs arc_wake.rs
+async-await/futures-api.rs arc_wake.rs
+binop/augmented-assignments-cross-crate.rs augmented_assignments.rs
+borrowck/trait-method-lifetime-substitution-5518.rs aux-5518.rs
+builtin-superkinds/builtin-superkinds-capabilities-xc.rs trait_superkinds_in_metadata.rs
+cfg/cfg_inner_static.rs cfg_inner_static.rs
+codegen/llvm-pr32379.rs llvm_pr32379.rs
+coercion/issue-39823.rs issue-39823.rs
+coherence/coherence-bigint-int.rs coherence_lib.rs
+coherence/coherence-bigint-vecint.rs coherence_lib.rs
+coherence/coherence-blanket.rs coherence_lib.rs
+coherence/coherence-covered-type-parameter.rs coherence_lib.rs
+coherence/coherence-iterator-vec-any-elem.rs coherence_lib.rs
+coherence/coherence-iterator-vec.rs coherence_lib.rs
+coherence/coherence_copy_like.rs coherence_copy_like_lib.rs
+coherence/cross-crate-specialization-check.rs cross-crate-specialization-check.rs
+coherence/re-rebalance-coherence-default-generic-associated-type.rs re_rebalance_coherence_lib-rpass.rs
+coherence/re-rebalance-coherence.rs re_rebalance_coherence_lib.rs
+const-generics/cross_crate_complex.rs crayte.rs
+const-generics/defaults/trait_object_lt_defaults.rs trait_object_lt_defaults_lib.rs
+const-generics/generic_const_exprs/cross_crate.rs const_evaluatable_lib.rs
+const-generics/legacy-const-generics.rs legacy-const-generics.rs
+const-generics/type-dependent/non-local.rs type_dependent_lib.rs
+consts/const-block-cross-crate-fn.rs cci_const_block.rs
+consts/const-fn-stability-calls.rs const_fn_lib.rs
+consts/const-mut-refs-crate.rs const_mut_refs_crate.rs
+consts/const_in_pattern/cross-crate-pass.rs consts.rs
+consts/issue-17718.rs issue-17718-aux.rs
+coroutine/xcrate-reachable.rs xcrate-reachable.rs
+coroutine/xcrate.rs xcrate.rs
 cross-crate/address-insignificant.rs xcrate_address_insignificant.rs
 cross-crate/associated-type-defaults.rs xcrate_associated_type_defaults.rs
 cross-crate/cci_borrow.rs cci_borrow_lib.rs
@@ -48,6 +96,7 @@ cross-crate/metadata-trait-serialization.rs kinds_in_metadata.rs
 cross-crate/monomorphize-index-op-cross-crate.rs monomorphize-index-op-cross-crate.rs
 cross-crate/moves-based-on-type-cross-crate.rs moves_based_on_type_lib.rs
 cross-crate/nested-struct-in-polymorphic-impl-method.rs nested-struct-in-polymorphic-impl-method.rs
+cross-crate/optimized-closure-with-debug-info-cross-crate.rs optimized-closure-with-debug-info-cross-crate-1.rs optimized-closure-with-debug-info-cross-crate-2.rs
 cross-crate/reexported-static-methods-cross-crate.rs reexported_static_methods.rs
 cross-crate/reexported-structs-impls-link-error-9906.rs aux-9906.rs
 cross-crate/stable-hash-for-trait-object-type.rs stable-hash-for-trait-object-type.rs
@@ -61,22 +110,73 @@ cross-crate/trait-object-projection-bounds-with-interning-order.rs trait-object-
 cross-crate/transitive-crate-dependency-with-trait-impl.rs transitive-crate-dependency-with-trait-impl-a.rs transitive-crate-dependency-with-trait-impl-b.rs
 cross-crate/tuple-struct-cross-crate-7899.rs aux-7899.rs
 cross-crate/unit-struct-2.rs xcrate_unit_struct.rs
+definition-reachable/field-method.rs field-method-macro.rs
+definition-reachable/nested-fn.rs nested-fn-macro.rs
+definition-reachable/private-use.rs private-use-macro.rs
+derives/derive-no-std.rs derive-no-std.rs
+drop/dropck-eyepatch-extern-crate.rs dropck_eyepatch_extern_crate.rs
+drop/issue-10028.rs issue-10028.rs
+drop/use_inline_dtor.rs inline_dtor.rs
+duplicate/inherent-impls-overlap-check/no-overlap.rs proc:repeat.rs
+dyn-keyword/methods-with-mut-trait-and-polymorphic-objects-issue-8401.rs aux-8401.rs
+editions/edition-keywords-2015-2015.rs edition-kw-macro-2015.rs
+editions/edition-keywords-2015-2018.rs edition-kw-macro-2018.rs
+editions/edition-keywords-2018-2015.rs edition-kw-macro-2015.rs
+editions/edition-keywords-2018-2018.rs edition-kw-macro-2018.rs
+entry-point/imported_main_from_extern_crate.rs main_functions.rs
+enum-discriminant/issue-41394-rpass.rs issue-41394.rs
 enum/issue-19340-1.rs issue-19340-1.rs
 enum/namespaced-enum-emulate-flat-xc.rs namespaced_enum_emulate_flat.rs
 enum/namespaced-enum-glob-import-xcrate.rs namespaced_enums.rs
 enum/namespaced-enums-xcrate.rs namespaced_enums.rs
+extern/extern-calling-convention-test.rs extern_calling_convention.rs
+extern/extern-mod-ordering-exe.rs extern_mod_ordering_lib.rs
+extern/extern-take-value.rs extern-take-value.rs
+extern/extern_fat_drop.rs fat_drop.rs
+extern/no-mangle-associated-fn.rs no-mangle-associated-fn.rs
+feature-gates/feature-gate-public_private_dependencies.rs pub_dep.rs
+functions-closures/fn-abi.rs fn-abi.rs
+generics/generic-default-type-params-cross-crate.rs default_type_params_xc.rs
+generics/generic-impl-method-match-autoderef-18514.rs generic-impl-method-match-autoderef-18514.rs
+hygiene/cross-crate-codegen-attrs.rs codegen-attrs.rs
+hygiene/cross-crate-fields.rs fields.rs
+hygiene/cross-crate-methods.rs methods.rs
+hygiene/cross-crate-variants.rs variants.rs
+hygiene/nested-dollar-crate.rs nested-dollar-crate.rs
+hygiene/xcrate.rs xcrate.rs
+impl-trait/xcrate.rs xcrate.rs
+impl-trait/xcrate_simple.rs xcrate.rs
+imports/extern-crate-alias-impl-method.rs extern-crate-alias-impl-method-aux.rs
+imports/extern-crate-indirect-fn-ptr.rs extern-crate-indirect-fn-ptr-aux-1.rs extern-crate-indirect-fn-ptr-aux-2.rs
+imports/extern-crate-no-prefer-dynamic.rs extern-crate-no-prefer-dynamic-aux-1.rs extern-crate-no-prefer-dynamic-aux-2.rs
+imports/extern-transmute.rs extern-transmute-aux.rs
+imports/pub-use-link-errors-9968.rs aux-9968.rs
+imports/typeid-cross-crate.rs typeid-cross-crate-aux.rs
+imports/unused-cross-crate-import.rs unused-cross-crate-import-aux-1.rs unused-cross-crate-import-aux-2.rs
+imports/unused-extern-crate.rs unused-extern-crate-aux.rs
+inference/inference_unstable.rs inference_unstable_iterator.rs inference_unstable_itertools.rs
+inference/issue-81522.rs inference_unstable_iterator.rs inference_unstable_itertools.rs
+intrinsics/intrinsic-inline-cc.rs cci_intrinsic.rs
+lifetimes/lifetime-inference-across-mods.rs lifetime-inference-across-mods.rs
+lint/unused-qualification-in-derive-expansion.rs proc:add-impl.rs
 macros/attr-from-macro.rs attr-from-macro.rs
 macros/macro-crate-def-only.rs macro_crate_def_only.rs
 macros/macro-crate-nonterminal-renamed.rs macro_crate_nonterminal.rs
 macros/macro-crate-nonterminal.rs macro_crate_nonterminal.rs
 macros/macro-export-inner-module.rs macro_export_inner_module.rs
+macros/macro-quote-test.rs proc:hello_macro.rs
 macros/macro-stability-rpass.rs unstable-macros.rs
 macros/macro_with_super_2.rs macro_with_super_1.rs
 macros/paths-in-macro-invocations.rs two_macros-rpass.rs
 macros/proc_macro.rs proc:proc_macro_def.rs
 methods/method-self-arg-aux1.rs method_self_arg1.rs
 methods/method-self-arg-aux2.rs method_self_arg2.rs
+mir/mir_refs_correct.rs mir_external_refs.rs
 modules/issue-13872.rs issue-13872-1.rs issue-13872-2.rs issue-13872-3.rs
+overloaded/overloaded-autoderef-xcrate.rs overloaded_autoderef_xc.rs
+packed/packed-struct-size-xc.rs packed.rs
+pattern/cross-crate-enum-pattern.rs cross-crate-enum-pattern.rs
+pattern/tuple-struct-cross-crate.rs tuple-struct-cross-crate-aux.rs
 privacy/deref-separate-compile-unit-6919.rs iss-6919.rs
 privacy/impl-privacy-cross-crate-1.rs impl-privacy-cross-crate-1.rs
 privacy/impl-privacy-cross-crate-2.rs impl-privacy-cross-crate-2.rs
@@ -118,19 +218,76 @@ proc-macro/quote/basic.rs proc:basic.rs
 proc-macro/smoke.rs proc:derive-a.rs
 proc-macro/struct-field-macro.rs proc:derive-nothing.rs
 proc-macro/unsafe-foreign-mod.rs proc:macro-only-syntax.rs
+reachable/issue-11225-1.rs issue-11225-1.rs
+reachable/issue-11225-2.rs issue-11225-2.rs
+reachable/issue-11225-3.rs issue-11225-3.rs
+resolve/blind-item-mixed-crate-use-item.rs blind-item-mixed-crate-use-item-foo.rs blind-item-mixed-crate-use-item-foo2.rs
+resolve/resolve-conflict-local-vs-glob-import.rs resolve-conflict-local-vs-glob-import-a.rs resolve-conflict-local-vs-glob-import-b.rs
+resolve/shadow-primitives.rs i8.rs
 rust-2021/reserved-prefixes-via-macro.rs proc:reserved-prefixes-macro-2018.rs
 rust-2024/reserved-guarded-strings-via-macro.rs proc:reserved-guarded-strings-macro-2021.rs
+self/explicit_self_xcrate_exe.rs explicit_self_xcrate.rs
+specialization/cross-crate-defaults.rs cross_crates_defaults.rs
+specialization/defaultimpl/allowed-cross-crate.rs go_trait.rs
+specialization/specialization-allowed-cross-crate.rs go_trait.rs
+specialization/specialization-cross-crate-no-gate.rs specialization_cross_crate.rs
+specialization/specialization-cross-crate.rs specialization_cross_crate.rs
+static/nested_item_main.rs nested_item.rs
+statics/check-recursion-foreign.rs check_static_recursion_foreign_helper.rs
+statics/inner-static.rs inner_static.rs
+statics/static-fn-inline-xc.rs static_fn_inline_xc_aux.rs
+statics/static-fn-trait-xc.rs static_fn_trait_xc_aux.rs
+statics/static-function-pointer-xc.rs static-function-pointer-aux.rs
+statics/static-method-xcrate.rs static-methods-crate.rs
+statics/static-mut-xc.rs static_mut_xc.rs
+structs-enums/class-poly-methods-cross-crate.rs cci_class_6.rs
+structs-enums/classes-cross-crate.rs cci_class_4.rs
+structs-enums/empty-struct-braces.rs empty-struct.rs
+structs-enums/struct-aliases-xcrate.rs xcrate_struct_aliases.rs
+structs-enums/struct-destructuring-cross-crate.rs struct_destructuring_cross_crate.rs
+structs-enums/struct_variant_xc.rs struct_variant_xc_aux.rs
+structs-enums/struct_variant_xc_match.rs struct_variant_xc_aux.rs
+structs/btree-struct-usage-8044.rs aux-8044.rs
+structs/cross-crate-newtype-struct-pat.rs newtype_struct_xc.rs
+structs/default-field-values/support.rs struct_field_default.rs
+structs/newtype-struct-xc-2.rs newtype_struct_xc.rs
+structs/newtype-struct-xc.rs newtype_struct_xc.rs
+symbol-names/same-symbol-name-for-inner-statics-9188.rs aux-9188.rs
+traits/alias/import-cross-crate.rs greeter.rs
+traits/anon_trait_static_method_exe.rs anon_trait_static_method_lib.rs
+traits/conditional-model-fn.rs go_trait.rs
+traits/default-method-fn-call-9123.rs aux-9123.rs
 traits/default-method/xc-2.rs xc.rs xc_2.rs
 traits/default-method/xc.rs xc.rs
+traits/impl.rs traitimpl.rs
+traits/inheritance/auto-xc-2.rs auto_xc_2.rs
+traits/inheritance/auto-xc.rs auto_xc.rs
+traits/inheritance/cross-trait-call-xc.rs xc_call.rs
+traits/inheritance/overloading-xc-exe.rs overloading_xc.rs
+traits/safety-ok-cc.rs trait_safety_lib.rs
+type/typeid-consistency.rs typeid-consistency-aux1.rs typeid-consistency-aux2.rs
+unboxed-closures/cross-crate-generic-fn-in-closure.rs cross-crate-generic-fn-in-closure.rs
+unboxed-closures/unboxed-closures-cross-crate.rs unboxed-closures-cross-crate.rs
+uniform-paths/issue-53691.rs issue-53691.rs
+unstable-feature-bound/unstable_impl_codegen.rs unstable_impl_codegen_aux2.rs
+view-types/hygiene.rs hygiene.rs
+where-clauses/where-clauses-cross-crate.rs where_clauses_xc.rs
 """.splitlines():
     if row:
         case, *helpers = row.split()
         CASES[case] = helpers
 
 
+# Support crates pulled in only by another auxiliary. Keep these out of
+# the driver crate's extern prelude and preserve their build order.
+PRIVATE = {
+    "unstable-feature-bound/unstable_impl_codegen.rs": ["unstable_impl_codegen_aux1.rs"],
+}
+
+
 def files(case, cases=CASES):
     members = []
-    for child in cases[case]:
+    for child in [*PRIVATE.get(case, ()), *cases[case]]:
         name = child.removeprefix("proc:")
         if not re.fullmatch(r"[\w-]+\.rs", name):
             raise RuntimeError("Unexpected auxiliary file name")
@@ -166,7 +323,9 @@ def stage(root, case, sources, cases=CASES):
         return
     packages = {}
     by_file = {}
-    directives = HELPER.findall(sources["ui/" + case])
+    private = PRIVATE.get(case, ())
+    directives = [(b"aux-build", name.encode()) for name in private]
+    directives.extend(HELPER.findall(sources["ui/" + case]))
     for (kind, _), member in zip(directives, files(case, cases), strict=True):
         body = sources[member]
         text = body.decode()
@@ -175,14 +334,26 @@ def stage(root, case, sources, cases=CASES):
         if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", name) or name in packages or name == "ui_probe":
             raise RuntimeError("Invalid or duplicate helper crate name")
         edition = "2015"
+        profile = {}
         deps = packages.keys() & set(re.findall(r"\bextern crate (\w+)", text))
         for line in re.findall(r"^//@[ \t]*(.+)$", text, re.M):
             if match := re.fullmatch(r"edition:\s*(2015|2018|2021|2024)", line):
                 edition = match[1]
+            elif line == "no-prefer-dynamic":
+                continue
+            elif line == "compile-flags: -C opt-level=3":
+                profile["opt-level"] = 3
+            elif line == "compile-flags: -g":
+                profile["debug"] = 2
             elif (dep := re.fullmatch(r"aux-build:\s*([\w.-]+\.rs)", line)) and dep[1] in by_file:
                 deps.add(by_file[dep[1]])
             else:
                 raise RuntimeError("Unexpected helper directive")
+        if profile:
+            with (root / "Cargo.toml").open("a") as stream:
+                stream.write(f"[profile.dev.package.{name}]\n")
+                for key, value in profile.items():
+                    stream.write(f"{key} = {value}\n")
         folder = root / "helpers" / name
         folder.mkdir(parents=True)
         (folder / "lib.rs").write_bytes(body)
@@ -194,8 +365,9 @@ def stage(root, case, sources, cases=CASES):
         dependencies(folder, deps, "../")
         by_file[Path(member).name] = name
         packages[name] = deps
-    dependencies(root, packages, "helpers/")
-    packages["ui_probe"] = set(packages)
+    direct = set(packages) - {by_file[name] for name in private}
+    dependencies(root, direct, "helpers/")
+    packages["ui_probe"] = direct
     # Keep the same --locked control and candidate builds, even with a
     # completely empty CARGO_HOME and no registry access.
     lock = "version = 4\n"

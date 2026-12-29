@@ -14,7 +14,7 @@ def change(name, old, new, count=1):
 
 
 # DataId belongs to exactly one module. Preserve the per-function work
-# queue and keep statics on their separate symbol-identity path.
+# queue and keep named static symbols on their separate identity path.
 change("driver/aot.rs", "    for (mono_item, item_data) in mono_items {",
        """    let mut constant_pool = crate::constant::Pool::default();
     for (mono_item, item_data) in mono_items {""")
@@ -42,6 +42,20 @@ change("constant.rs", """module: &mut dyn Module) {
        """module: &mut dyn Module) -> Pool {
         define_all_allocs(tcx, module, &mut self);
         self.pool""")
+# Two distinct statics may refer to the same immutable allocation. Intern
+# their anonymous pointees across the entire object, just as for functions.
+# Do not share the work queue or merge the named statics themselves.
+change("constant.rs", """module: &mut dyn Module, def_id: DefId) -> DataId {
+    let mut constants_cx = ConstantCx::new();""",
+       """module: &mut dyn Module, def_id: DefId, pool: &mut Pool) -> DataId {
+    let mut constants_cx = ConstantCx::new();
+    constants_cx.pool = std::mem::take(pool);""")
+change("constant.rs", "    constants_cx.finalize(tcx, module);",
+       "    *pool = constants_cx.finalize(tcx, module);")
+change("driver/aot.rs", "crate::constant::codegen_static(tcx, &mut module.module, def_id)",
+       "crate::constant::codegen_static(tcx, &mut module.module, def_id, &mut constant_pool)")
+change("driver/jit.rs", "crate::constant::codegen_static(tcx, &mut jit_module, def_id)",
+       "crate::constant::codegen_static(tcx, &mut jit_module, def_id, &mut crate::constant::Pool::default())")
 change("constant.rs", "fn data_id_for_alloc_id(\n", "fn data_id_for_alloc_id(\n    tcx: TyCtxt<'_>,\n")
 change("constant.rs", "    cx.todo.push(TodoItem::Alloc(alloc_id));",
        """    if !mutability.is_mut() {

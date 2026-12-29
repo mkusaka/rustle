@@ -623,6 +623,12 @@ def valid_thread_output(name, stdout):
     lines = stdout.splitlines(keepends=True)
     if name == "std/park-timeout-wakeup-59020.rs":
         return Counter(lines) == Counter({b"Parking1\n": 100, b"Parking2\n": 100})
+    if name == "threads-sendsync/yield1.rs":
+        return sorted(lines) == [b"1\n", b"2\n"]
+    if name == "threads-sendsync/unwind-resource.rs":
+        parent = b"hiiiiiiiii\n"
+        return (lines.count(parent) == 1 and [line for line in lines if line != parent]
+                == [b"Hello!\n", b"About to send!\n", b"Sent!\n"])
     if name == "threads-sendsync/yield.rs":
         # Yield does not force the scheduler to switch threads.
         parent = [b"1\n", b"2\n", b"3\n"]
@@ -670,6 +676,11 @@ def valid_thread_output(name, stdout):
 
 
 def same_output(name, actual, expected):
+    if name == "collections/hashmap/hashmap-debug-format.rs":
+        # The fixture prints only when its first ordering check fails.
+        reverse = b'Found {"two": 2, "one": 1}, but expected {"one": 1, "two": 2}\n'
+        return (len(actual) == len(expected) == 1 and actual[0][1] == expected[0][1]
+                and all(out in (b"", reverse) for out, _ in (actual[0], expected[0])))
     if name == "array-slice-vec/vec-index-bounds-check-overflow.rs":
         if len(actual) != 1 or len(expected) != 1:
             return False
@@ -738,6 +749,7 @@ def same_output(name, actual, expected):
         return child_log(actual) == child_log(expected)
     if name in ("threads-sendsync/task-comm-0.rs", "threads-sendsync/comm.rs", "threads-sendsync/spawn-fn.rs",
                 "threads-sendsync/task-comm-3.rs", "threads-sendsync/task-comm-14.rs",
+                "threads-sendsync/unwind-resource.rs", "threads-sendsync/yield1.rs",
                 "std/park-timeout-wakeup-59020.rs", "threads-sendsync/yield.rs"):
         return (len(actual) == len(expected) == 1 and actual[0][1] == expected[0][1]
                 and all(valid_thread_output(name, stdout) for stdout, _ in (actual[0], expected[0])))

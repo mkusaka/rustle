@@ -46,6 +46,15 @@ fn squares(x: &[f32; 3]) -> f32 { x[0]*x[0] + x[1]*x[1] + x[2]*x[2] }
 #[autodiff_reverse(darray_sum, Duplicated, Active)]
 fn array_sum(x: &[f64; 5]) -> f64 { x[0] + x[1] + x[2] + x[3] + x[4] }
 
+#[autodiff_forward(dshared_pair, 2, Dual, Dual, Dual, Dual)]
+fn shared_pair(x: &f64, y: &f64, z: f64) -> f64 { *x * *y + *x * z }
+
+#[autodiff_forward(ddot, 2, Dual, Dual, Dual)]
+fn dot(x: &[f32; 2], y: &(f32, f32)) -> f32 { x[0] * y.0 + x[1] * y.1 }
+
+#[autodiff_forward(dmut_input, Dual, DualOnly)]
+fn mut_input(x: &mut f32) -> f32 { *x * *x }
+
 #[autodiff_forward(dpoly, Dual, Const, Dual)]
 #[inline(never)]
 fn poly(x: f64, bias: f64) -> f64 { -(x*x) + 3.0*x - bias }
@@ -270,6 +279,13 @@ fn main() {
         assert_eq!(dwrap(black_box(3.), 4., black_box(255)), (6., 8.));
         return;
     }
+    assert_eq!(dshared_pair(&black_box(2.), &1., &-1., &black_box(3.), &2., &4., 5., 3., 5.),
+               [16., 18., 10.]);
+    assert_eq!(ddot(&black_box([2., 3.]), &[1., 0.], &[0., 1.],
+                    &black_box((4., 5.)), &(2., 1.), &(-1., 3.)), [23., 11., 12.]);
+    let (mut primal, mut direction) = black_box((3., -2.));
+    assert_eq!(dmut_input(&mut primal, &mut direction), -12.);
+    assert_eq!((primal, direction), (3., -2.));
     let vector = black_box([1., 2., 3.]);
     let mut grad = [0.; 3];
     assert_eq!(dsquares(&vector, &mut grad, 1.), 14.);
@@ -440,6 +456,15 @@ fn main() {
     black_box(result);
 }
 """
+FORWARD_MUTATION = HEADER + """
+#[autodiff_forward(df, Dual, Dual)]
+fn f(x: &mut f32) -> f32 { *x = *x * 2.; *x }
+fn main() {
+    let (mut x, mut dx) = (black_box(2.), 1.);
+    black_box(df(&mut x, &mut dx));
+}
+"""
+
 DYNAMIC_INDEX = HEADER + """
 #[autodiff_reverse(df, Duplicated, Const, Active)]
 fn f(x: &[f32; 3], n: usize) -> f32 { x[n] }
@@ -564,6 +589,7 @@ with tempfile.TemporaryDirectory() as directory:
         (WIDE, [enable], "expected forward width 1 through 16 or reverse width 1"),
         (MIXED, [enable], "expected matching scalar f32 or f64 inputs and result"),
         (DYNAMIC, [enable], "expected a known primal function"),
+        (FORWARD_MUTATION, [enable], "expected an unprojected local"),
         (DYNAMIC_INDEX, [enable], "expected matching scalar f32 or f64 inputs and result"),
         (MIXED_TUPLE, [enable], "expected matching scalar f32 or f64 inputs and result"),
         (MUTATION, [enable], "expected an unprojected local"),

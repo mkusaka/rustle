@@ -418,6 +418,11 @@ use the same scalar type (`f32` or `f64`), except for inactive integer
 exponents and loop counters.
 Forward inputs can be `Dual` or `Const`, with a `Dual` or `DualOnly` result.
 
+Read-only references to scalar floats, homogeneous tuples or fixed arrays
+of 1 to 32 floats can be `Dual` inputs. Give each direction a separate seed
+reference of the same type as its primal. Mutating the referenced value
+and dynamic indexing are unsupported.
+
 Forward mode accepts widths 1 through 16. To compute multiple directions
 with one primal evaluation, place the width after the derivative name and
 pass each `Dual` argument followed by its seeds. For example,

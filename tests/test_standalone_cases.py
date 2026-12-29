@@ -113,6 +113,14 @@ class Discovery(unittest.TestCase):
                     other.replace(b"linux.rs", b"other.rs")):
             self.assertFalse(match(case, [(b"", diag)], [(b"", bad)]))
 
+    def test_hashmap_debug_output(self):
+        match = runner["same_output"]
+        case = "collections/hashmap/hashmap-debug-format.rs"
+        diagnostic = b'Found {"two": 2, "one": 1}, but expected {"one": 1, "two": 2}\n'
+        self.assertTrue(match(case, [(b"", b"")], [(diagnostic, b"")]))
+        self.assertFalse(match(case, [(b"", b"")], [(diagnostic * 2, b"")]))
+        self.assertFalse(match(case, [(b"", b"")], [(diagnostic, b"warning")]))
+
     def test_revision_matrix(self):
         matrix = runpy.run_path(str(runner["ROOT"] / "tools/rust-ui-revisions.py"))["matrix"]
         self.assertEqual(matrix(b"//@ run-pass\n//@ edition: 2015..2021\n"), {

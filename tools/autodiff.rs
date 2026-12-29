@@ -287,7 +287,7 @@ fn proven<'tcx>(
     crate::constant::eval_mir_constant(fx, cond.constant()?).0.try_to_bool()
 }
 
-fn duplicated_input<'tcx>(tcx: TyCtxt<'tcx>, arg: Ty<'tcx>, ty: Ty<'tcx>) -> bool {
+fn reference_input<'tcx>(tcx: TyCtxt<'tcx>, arg: Ty<'tcx>, ty: Ty<'tcx>) -> bool {
     let ty::Ref(_, target, _) = *arg.kind() else { return false };
     match *target.kind() {
         ty::Tuple(fields) => (1..=32).contains(&fields.len()) && (0..fields.len()).all(|i| fields[i] == ty),
@@ -319,7 +319,7 @@ fn read<'tcx>(
             };
             return values.get(index).copied();
         }
-        // A Duplicated reference input is stored as its loaded scalar.
+        // A reference input is stored as its loaded scalar.
         // Reject aliases and arbitrary projections, including nested derefs.
         if !p.projection.is_empty() && !(p.local.index() <= body.arg_count
             && p.projection.len() == 1 && matches!(p.projection[0], PlaceElem::Deref)
@@ -701,7 +701,7 @@ fn enter<'tcx>(
         || body.args_iter().any(|arg| {
             let arg_ty = body.local_decls[arg].ty;
             arg_ty != ty && arg_ty != tcx.types.i32 && !(root && counters::integer(arg_ty))
-                && !(root && duplicated_input(tcx, arg_ty, ty))
+                && !(root && reference_input(tcx, arg_ty, ty))
         })
     {
         fail("expected a matching scalar callee signature");
@@ -896,8 +896,8 @@ pub(super) fn differentiate<'tcx>(
         || body.arg_count != attrs.input_activity.len()
         || body.args_iter().zip(attrs.input_activity.iter()).any(|(arg, activity)| {
             let arg_ty = body.local_decls[arg].ty;
-            if *activity == Duplicated {
-                return !duplicated_input(tcx, arg_ty, ty);
+            if *activity == Duplicated || (*activity == Dual && matches!(arg_ty.kind(), ty::Ref(..))) {
+                return !reference_input(tcx, arg_ty, ty);
             }
             arg_ty != ty && !(*activity == Const && (arg_ty == tcx.types.i32
                 || (counters::integer(arg_ty) && rustc_data_structures::graph::is_cyclic(&body.basic_blocks))))
@@ -905,7 +905,8 @@ pub(super) fn differentiate<'tcx>(
     {
         fail("expected matching scalar f32 or f64 inputs and result");
     }
-    if duplicated != 0 && rustc_data_structures::graph::is_cyclic(&body.basic_blocks) {
+    let has_refs = body.args_iter().any(|arg| matches!(body.local_decls[arg].ty.kind(), ty::Ref(..)));
+    if has_refs && rustc_data_structures::graph::is_cyclic(&body.basic_blocks) {
         fail("reference inputs in loops");
     }
     let keep_primal = attrs.ret_activity == active;
@@ -947,7 +948,7 @@ pub(super) fn differentiate<'tcx>(
             position += 1;
         } else if !reverse && *activity == active {
             for _ in 0..width {
-                if position >= fields.len() || fields[position] != ty {
+                if position >= fields.len() || fields[position] != body.local_decls[arg].ty {
                     fail("direction seed type mismatch");
                 }
                 position += 1;
@@ -967,7 +968,7 @@ pub(super) fn differentiate<'tcx>(
     };
     let mut expansion = Expansion {
         active: Vec::new(), remaining: 256, graph: Graph::default(),
-        ref_fields: if duplicated == 0 { Vec::new() } else { vec![Vec::new(); body.arg_count + 1] },
+        ref_fields: if !has_refs { Vec::new() } else { vec![Vec::new(); body.arg_count + 1] },
     };
     let mut inputs = Vec::with_capacity(body.arg_count);
     let mut gradients = Vec::with_capacity(active_count);
@@ -975,36 +976,43 @@ pub(super) fn differentiate<'tcx>(
     let mut directions = vec![Vec::new(); if reverse { 0 } else { width }];
     for (arg, activity) in body.args_iter().zip(attrs.input_activity.iter()) {
         let x = next(fx);
-        if *activity == Duplicated {
-            // All projected writes are rejected in block_effects. Snapshot
-            // the read-only primal, but keep the shadow address for +=.
-            let ty::Ref(_, target, _) = *body.local_decls[arg].ty.kind() else {
-                fail("expected a reference input");
-            };
+        if let ty::Ref(_, target, _) = *body.local_decls[arg].ty.kind() {
+            // Both macro versions place each direction's reference after
+            // its primal. Graph inputs are field-major, so transpose here.
             let layout = fx.layout_of(target);
-            let value = CValue::by_ref(Pointer::new(x), layout);
-            let shadow = CPlace::for_ptr(Pointer::new(next(fx)), layout);
-            if target != ty {
-                for i in 0..layout.fields.count() {
-                    let (scalar, slot) = if matches!(target.kind(), ty::Array(..)) {
+            let primal = CPlace::for_ptr(Pointer::new(x), layout);
+            let slots: Vec<_> = (0..width)
+                .map(|_| CPlace::for_ptr(Pointer::new(next(fx)), layout)).collect();
+            let count = if target == ty { 1 } else { layout.fields.count() };
+            for i in 0..count {
+                let field = |fx: &mut FunctionCx<'_, '_, 'tcx>, place: CPlace<'tcx>| {
+                    if target == ty {
+                        place
+                    } else if matches!(target.kind(), ty::Array(..)) {
                         let index = fx.bcx.ins().iconst(types::I64, i as i64);
-                        let base = CPlace::for_ptr(Pointer::new(x), layout);
-                        let primal = base.place_index(fx, index).to_cvalue(fx);
-                        (primal.load_scalar(fx), shadow.place_index(fx, index))
+                        place.place_index(fx, index)
                     } else {
-                        let index = FieldIdx::from_usize(i);
-                        (value.value_field(fx, index).load_scalar(fx), shadow.place_field(fx, index))
-                    };
-                    let input = expansion.graph.input(scalar);
-                    expansion.ref_fields[arg.index()].push(input);
-                    shadows.push((input, slot));
+                        place.place_field(fx, FieldIdx::from_usize(i))
+                    }
+                };
+                let scalar = field(fx, primal).to_cvalue(fx).load_scalar(fx);
+                let input = expansion.graph.input(scalar);
+                if reverse {
+                    shadows.push((input, field(fx, slots[0])));
+                } else {
+                    for (lane, &slot) in directions.iter_mut().zip(&slots) {
+                        lane.push(field(fx, slot).to_cvalue(fx).load_scalar(fx));
+                    }
                 }
+                if target == ty {
+                    inputs.push(input);
+                } else {
+                    expansion.ref_fields[arg.index()].push(input);
+                }
+            }
+            if target != ty {
                 // Only the projected scalar fields can be read by the body.
                 inputs.push(ScalarValue(x, None));
-            } else {
-                let input = expansion.graph.input(value.load_scalar(fx));
-                shadows.push((input, shadow));
-                inputs.push(input);
             }
         } else if *activity == active {
             let input = expansion.graph.input(x);
