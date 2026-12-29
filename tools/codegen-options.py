@@ -65,7 +65,6 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
                 && (x.skip_exit || !matches!(z.function_return, rustc_session::config::FunctionReturn::ThunkExtern))
                 && z.patchable_function_entry == Default::default()
                 && matches!(z.instrument_mcount, rustc_session::config::InstrumentMcount::Disabled)
-                && matches!(z.cf_protection, rustc_session::config::CFProtection::None)
                 && sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
             )), "-Zinstrument-xray"),
             (z.thinlto == Some(true), "-Zthinlto"),
@@ -113,9 +112,10 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
         if let [rustc_session::config::Offload::Host(path)] = z.offload.as_slice() {
             use std::io::Read as _;
             // Validate even if this crate contains no live launch site.
-            // The dep-info writer escapes spaces but not line boundaries.
-            if path.contains(['\\n', '\\r']) {
-                sess.dcx().fatal("OpenMP device path cannot contain a line break");
+            // Cargo splits dep-info on Unicode whitespace. rustc only
+            // escapes ASCII spaces, so the rest cannot round-trip.
+            if path.chars().any(|c| c != ' ' && c.is_whitespace()) {
+                sess.dcx().fatal("OpenMP device path contains unsupported whitespace");
             }
             let mut header = [0; 64];
             if std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut header)).is_err()

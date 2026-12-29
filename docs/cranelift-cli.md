@@ -383,11 +383,20 @@ multiplication, division and direct scalar calls with available non-generic
 MIR. It differentiates `sqrt`, `exp`, `ln`, `sin` and `cos` through the
 compiler intrinsics used by the standard library. Expansion is bounded to
 32 nested functions and 256 bodies per derivative. Arguments and result
-must all be the same scalar type (`f32` or `f64`). Width must be one.
+must all be the same scalar type (`f32` or `f64`).
 Forward inputs can be `Dual` or `Const`, with a `Dual` or `DualOnly` result.
 
+Forward mode accepts widths 1 through 16. To compute multiple directions
+with one primal evaluation, place the width after the derivative name and
+pass each `Dual` argument followed by its seeds. For example,
+`#[autodiff_forward(dp, 2, Dual, Dual, Dual)]` on
+`fn product(x: f64, y: f64) -> f64 { x*y }` makes
+`dp(3., 1., 0., 4., 0., 1.)` return `[12., 4., 3.]`. For widths above
+one, the result is an array with one tangent per direction and a leading
+primal value only for `Dual`.
+
 A backend also advertising `(rustle-autodiff-reverse-v1)` accepts
-`#[autodiff_reverse]` with `Active` or `Const` inputs, at least one
+width-one `#[autodiff_reverse]` with `Active` or `Const` inputs, at least one
 `Active` input, and an `Active` or `ActiveOnly` result. Pass the output
 seed last. For `#[autodiff_reverse(grad, Active, Active, Active)]` on
 `fn f(x: f64, y: f64) -> f64 { x * y }`, calling `grad(2., 3., 4.)` yields
@@ -610,7 +619,14 @@ test alone. Zero selects all eligible functions. Counts come from Cranelift
 VCode before binary emission, so functions near the threshold can differ
 from LLVM builds. A wide ABI wrapper follows its private body's selection.
 `#[instrument_fn = "on"]` forces selection. Skipping both event types, JIT
-and combinations with patchable entries, mcount or CET remain unsupported.
+and combinations with patchable entries or mcount remain unsupported.
+
+For `-Zcf-protection=branch` or `full`, each entry sled follows the
+four-byte ENDBR64 instruction. The map retains the function's original
+address. Build the runtime and other native code with compatible GCC
+`-fcf-protection` flags. The runtime verifies the landing instruction
+before activating an entry. Existing shadow-stack restrictions on wide
+tail transfers still apply.
 Exit sleds conflict with external return thunks and wide ABI tail transfers.
 Use `-Zinstrument-xray=never` to disable instrumentation.
 

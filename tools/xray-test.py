@@ -181,7 +181,7 @@ int main(void) {
     return 0;
 }
 """)
-    output("gcc", "-O2", "-fPIE", "-Wall", "-Wextra", "-Werror", "-c",
+    output("gcc", "-O2", "-fPIE", "-fcf-protection=full", "-Wall", "-Wextra", "-Werror", "-c",
            tools / "xray-entry.c", "-o", "runtime.o")
     link = ["gcc", "-pthread", "-fuse-ld=bfd", "-pie", "-fPIE",
             "-Wl,--gc-sections,-z,text,-z,start-stop-gc"]
@@ -208,8 +208,7 @@ int main(void) { return broken[0]; }
     cmd = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Ccodegen-units=1",
            "-Cpanic=abort", "--crate-type=lib", "-Zfunction-sections=yes", "sled.rs"]
     forced = "-Zinstrument-xray=always,skip-exit"
-    for conflict in ("-Zinstrument-mcount=fentry", "-Zpatchable-function-entry=5",
-                     "-Zcf-protection=branch"):
+    for conflict in ("-Zinstrument-mcount=fentry", "-Zpatchable-function-entry=5"):
         error = subprocess.run([*cmd, forced, "--emit=obj", conflict], cwd=root, env=env,
                                capture_output=True, timeout=60)
         if error.returncode != 1 or b"-Zinstrument-xray is not supported" not in error.stderr:
@@ -371,12 +370,23 @@ pub extern "C" fn transfer(x: u64) -> u64 { become active(x) }
         "int main(void) {", "extern uint64_t transfer(uint64_t);\nint main(void) {\n"
         "    if (transfer(41) != 40) return 5;")
     (root / "sled.c").write_text(source)
-    for level, skip_entry in ((0, False), (3, False), (0, True), (3, True)):
+    def check_landing(exe):
+        for symbol in ("active", "transfer", "wide"):
+            code = output("objdump", "-d", f"--disassemble={symbol}", exe)
+            if f"<{symbol}>:" not in code or "endbr64" not in code.split(f"<{symbol}>:")[1].splitlines()[1]:
+                raise SystemExit(f"Missing indirect entry at {symbol}")
+
+    for level, skip_entry, cet in (
+        (0, False, "none"), (3, False, "none"), (0, True, "none"), (3, True, "none"),
+        (0, False, "branch"), (3, True, "branch"), (3, False, "full"), (0, True, "return"),
+    ):
         mode = "always,skip-entry" if skip_entry else "always"
-        output(*cmd, f"-Zinstrument-xray={mode}", "--emit=obj,asm", f"-Copt-level={level}")
+        output(*cmd, f"-Zinstrument-xray={mode}", f"-Zcf-protection={cet}", "--emit=obj,asm", f"-Copt-level={level}")
         output("as", "--64", "--fatal-warnings", "sled.s", "-o", "reassembled.o")
         for obj in ("sled.o", "reassembled.o"):
             output(*link, "sled.c", obj, "runtime.o", "-o", "probe")
+            if cet in ("branch", "full"):
+                check_landing("probe")
             expected_stdout = output("./probe")
             output("objcopy", "--dump-section", "xray_instr_map=map.bin", "probe")
             records = struct.iter_unpack("<qq16s", (root / "map.bin").read_bytes())
@@ -434,8 +444,9 @@ pub extern "C" fn looped(mut n: u64) -> u64 {
         ("-Zinstrument-xray=instruction-threshold=1,ignore-loops", all_functions),
         ("-Zinstrument-xray=instruction-threshold=18446744073709551615", {"forced_marker"}),
     ):
-        output(*cmd, flag, "--emit=obj", "-Copt-level=3")
+        output(*cmd, flag, "-Zcf-protection=branch", "--emit=obj", "-Copt-level=3")
         output(*link, "sled.c", "sled.o", "runtime.o", "-o", "probe")
+        check_landing("probe")
         sites = lookup(root / "probe")
         checked = all_functions | {"inactive"}
         selected = {name for name, _ in sites.values() if name in checked}

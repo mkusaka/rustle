@@ -1,4 +1,4 @@
-//! Width-one forward and reverse differentiation for local scalar float MIR.
+//! Batched forward and scalar reverse differentiation for local scalar float MIR.
 use crate::prelude::*;
 use rustc_ast::expand::autodiff_attrs::DiffActivity;
 use rustc_attr_ir::find_attr;
@@ -123,9 +123,9 @@ impl ScalarValue {
 }
 
 impl Graph {
-    fn input(&mut self, x: Value, seed: Option<Value>) -> ScalarValue {
+    fn input(&mut self, x: Value) -> ScalarValue {
         let index = self.0.len();
-        self.0.push(Node { parents: [None; 2], divisor: None, derivative: seed });
+        self.0.push(Node { parents: [None; 2], divisor: None, derivative: None });
         ScalarValue(x, Some(index))
     }
 
@@ -138,8 +138,13 @@ impl Graph {
         ScalarValue(x, Some(index))
     }
 
-    fn forward(&mut self, fx: &mut FunctionCx<'_, '_, '_>) {
-        for i in 0..self.0.len() {
+    // Inputs occupy the graph prefix in argument order. Reuse primal
+    // values and local weights, but reset every tangent for each direction.
+    fn forward(&mut self, fx: &mut FunctionCx<'_, '_, '_>, seeds: &[Value]) {
+        for (i, node) in self.0.iter_mut().enumerate() {
+            node.derivative = seeds.get(i).copied();
+        }
+        for i in seeds.len()..self.0.len() {
             let node = self.0[i];
             let mut sum = None;
             for (parent, weight) in node.parents.into_iter().flatten() {
@@ -468,10 +473,14 @@ pub(super) fn differentiate<'tcx>(
     let reverse = attrs.mode.is_rev();
     let active = if reverse { Active } else { Dual };
     let active_count = attrs.input_activity.iter().filter(|a| **a == active).count();
-    if attrs.width != 1 || !(reverse || attrs.mode.is_fwd())
+    let width = attrs.width as usize;
+    if !(1..=16).contains(&width) || (reverse && width != 1) {
+        fail("expected forward width 1 through 16 or reverse width 1");
+    }
+    if !(reverse || attrs.mode.is_fwd())
         || !attrs.input_activity.iter().all(|a| *a == active || *a == Const)
     {
-        fail("expected width-one scalar activities");
+        fail("expected scalar activities");
     }
     if reverse {
         if active_count == 0 || !matches!(attrs.ret_activity, Active | ActiveOnly) {
@@ -495,10 +504,14 @@ pub(super) fn differentiate<'tcx>(
         fail("expected matching scalar f32 or f64 inputs and result");
     }
     let keep_primal = attrs.ret_activity == active;
-    let outputs = (if reverse { active_count } else { 1 }) + usize::from(keep_primal);
+    let outputs = (if reverse { active_count } else { width }) + usize::from(keep_primal);
     let result_ty = ret.layout().ty;
-    // The macro returns a bare scalar for one ActiveOnly gradient.
-    if outputs > 1 {
+    if width > 1 {
+        let ty::Array(elem, len) = *result_ty.kind() else { fail("expected a tangent array") };
+        if elem != ty || fx.monomorphize(len).try_to_target_usize(tcx) != Some(outputs as u64) {
+            fail("array does not match derivative width");
+        }
+    } else if outputs > 1 {
         if !matches!(result_ty.kind(), ty::Tuple(fields)
             if fields.len() == outputs && (0..outputs).all(|i| fields[i] == ty))
         {
@@ -508,7 +521,7 @@ pub(super) fn differentiate<'tcx>(
         fail("expected a scalar tangent result");
     }
     let ty::Tuple(fields) = tuple.layout().ty.kind() else { fail("expected an argument tuple") };
-    let count = body.arg_count + if reverse { 1 } else { active_count };
+    let count = body.arg_count + if reverse { 1 } else { active_count * width };
     if fields.len() != count || (0..fields.len()).any(|i| fields[i] != ty) {
         fail("argument tuple does not match derivative activities");
     }
@@ -523,19 +536,26 @@ pub(super) fn differentiate<'tcx>(
     let mut expansion = Expansion { active: Vec::new(), remaining: 256, graph: Graph::default() };
     let mut inputs = Vec::with_capacity(body.arg_count);
     let mut gradients = Vec::with_capacity(active_count);
+    let mut directions = vec![Vec::new(); if reverse { 0 } else { width }];
     for activity in attrs.input_activity.iter() {
         let x = next();
         if *activity == active {
-            let seed = if reverse { None } else { Some(next()) };
-            let input = expansion.graph.input(x, seed);
-            gradients.push(input);
+            let input = expansion.graph.input(x);
+            if reverse {
+                gradients.push(input);
+            } else {
+                // Each input is followed by all of its direction seeds.
+                for lane in &mut directions {
+                    lane.push(next());
+                }
+            }
             inputs.push(input);
         } else {
             inputs.push(ScalarValue(x, None));
         }
     }
     let seed = if reverse { Some(next()) } else { None };
-    let output = Output { ret, seed, gradients, keep_primal };
+    let output = Output { ret, seed, gradients, directions, keep_primal };
     let _ = evaluate(fx, def, ty, inputs, &mut expansion, span, Some(&output));
 }
 
@@ -543,6 +563,7 @@ struct Output<'tcx> {
     ret: CPlace<'tcx>,
     seed: Option<Value>,
     gradients: Vec<ScalarValue>,
+    directions: Vec<Vec<Value>>,
     keep_primal: bool,
 }
 
@@ -556,20 +577,25 @@ fn emit_result<'tcx>(
     let tcx = fx.tcx;
     let ret = output.ret;
     let keep_primal = output.keep_primal;
-    let gradients = if let Some(seed) = output.seed {
+    let mut derivatives = Vec::new();
+    if let Some(seed) = output.seed {
         graph.reverse(fx, result, seed);
-        output.gradients.as_slice()
+        for input in &output.gradients {
+            derivatives.push(input.1.and_then(|i| graph.0[i].derivative));
+        }
     } else {
-        graph.forward(fx);
-        std::slice::from_ref(&result)
-    };
-    let outputs = gradients.len() + usize::from(keep_primal);
+        for lane in &output.directions {
+            graph.forward(fx, lane);
+            derivatives.push(result.1.and_then(|i| graph.0[i].derivative));
+        }
+    }
+    let outputs = derivatives.len() + usize::from(keep_primal);
     let mut values = Vec::with_capacity(outputs);
     if keep_primal {
         values.push(result.0);
     }
-    for value in gradients {
-        values.push(value.1.and_then(|i| graph.0[i].derivative).unwrap_or_else(|| {
+    for derivative in derivatives {
+        values.push(derivative.unwrap_or_else(|| {
             let bits = if ty == tcx.types.f32 { types::I32 } else { types::I64 };
             let zero = fx.bcx.ins().iconst(bits, 0);
             codegen_bitcast(fx, if ty == tcx.types.f32 { types::F32 } else { types::F64 }, zero)
@@ -579,7 +605,12 @@ fn emit_result<'tcx>(
         ret.write_cvalue(fx, CValue::by_val(values[0], ret.layout()));
     } else {
         for (i, value) in values.into_iter().enumerate() {
-            let field = ret.place_field(fx, FieldIdx::from_usize(i));
+            let field = if output.directions.len() > 1 {
+                let index = fx.bcx.ins().iconst(types::I64, i as i64);
+                ret.place_index(fx, index)
+            } else {
+                ret.place_field(fx, FieldIdx::from_usize(i))
+            };
             field.write_cvalue(fx, CValue::by_val(value, field.layout()));
         }
     }

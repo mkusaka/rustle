@@ -66,6 +66,10 @@ impl EntryPad {
         }
     }
 
+    pub(crate) fn untraced(ibt: bool) -> Option<Self> {
+        ibt.then_some(Self { ibt, ..Self::default() })
+    }
+
     pub(crate) fn take_wrapper(&mut self) -> Option<String> {
         self.wide.take().map(|options| {
             let (traced, plain) = *options;
@@ -77,9 +81,10 @@ impl EntryPad {
         if self.xray || self.xray_exit {
             // Wide SysV functions expose an assembly adapter. The map
             // belongs to this public entry alone, never the private body.
+            let landing = if self.ibt { "endbr64\n" } else { "" };
             let (sled, record) = if self.xray {
                 (".byte 0xeb,0x09\n.fill 10,1,0x90\n", format!(
-                    ".quad .L{body}_xray - .\n.quad .L{body}_xray - .\n\
+                    ".quad .L{body}_sled - .\n.quad .L{body}_xray - .\n\
                      .byte 0,1,2\n.zero 13\n"
                 ))
             } else {
@@ -94,7 +99,7 @@ impl EntryPad {
                 String::new()
             };
             let entry = format!(
-                ".L{body}_xray:\n{sled}\
+                ".L{body}_xray:\n{landing}.L{body}_sled:\n{sled}\
                  .pushsection xray_instr_map,\"ao\",@progbits,.L{body}_xray\n\
                  .balign 8\n{record}{exit}.popsection\n"
             );
@@ -147,21 +152,22 @@ impl EntryPad {
         // alignment padding precedes the first recorded patch point.
         // Even an exit-only leaf can begin directly at its RET sled.
         // Request the necessary alignment without inserting an entry pad.
-        let exit_only = self.xray_exit && !self.xray;
+        let exit_only = self.xray_exit && !self.xray && !self.ibt;
         let total = if exit_only { 2 } else { u32::from(self.prefix) + self.entry_size() };
         let rounded = total.next_multiple_of(code.min_alignment);
         self.body = if exit_only { 0 } else { rounded };
         let mut bytes = vec![0x90; self.body as usize];
         const ENDBR64: [u8; 4] = [0xf3, 0x0f, 0x1e, 0xfa];
         if self.ibt {
-            let entry = (self.body - self.entry_size()) as usize;
+            let entry = if self.xray { 0 } else { (self.body - self.entry_size()) as usize };
             bytes[entry..entry + 4].copy_from_slice(&ENDBR64);
         }
         if self.xray {
             // Put alignment padding *after* the eleven-byte sled. If a
             // constant pool needs 16-byte alignment, beginning the sled
             // twelve bytes before the body would misalign the public symbol.
-            bytes[..2].copy_from_slice(&[0xeb, 9]);
+            let sled = if self.ibt { ENDBR64.len() } else { 0 };
+            bytes[sled..sled + 2].copy_from_slice(&[0xeb, 9]);
         }
         if self.fentry {
             // Direct call before the first prologue instruction. x86 fentry
@@ -242,7 +248,9 @@ impl EntryPad {
             let mut records = Vec::new();
             let mut targets = Vec::new();
             if self.xray {
-                targets.extend([start, start]);
+                // Keep the public ENDBR64 intact when the sled is activated.
+                let sled = if self.ibt { start + 4 } else { start };
+                targets.extend([sled, start]);
                 records.extend_from_slice(&[0; 32]);
                 records[16..19].copy_from_slice(&[0, 1, 2]);
             }

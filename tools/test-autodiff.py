@@ -64,12 +64,22 @@ fn piece(x: f64, y: f64) -> f64 {
     z*y
 }
 
+#[autodiff_forward(dproduct, 2, Dual, Dual, Dual)]
+fn product(x: f64, y: f64) -> f64 { x*y }
+
+#[autodiff_forward(dscaled, 3, Dual, Const, DualOnly)]
+fn scaled(x: f32, c: f32) -> f32 { if x > 0. { c*x } else { -x } }
+
 #[autodiff_reverse(rmaxsq, Active, Active, Active)]
 fn maxsq(x: f32, y: f32) -> f32 {
     if x >= y { x*x } else { y*y }
 }
 
 fn main() {
+    assert_eq!(dproduct(black_box(3.), 1., 0., 4., 0., 1.), [12., 4., 3.]);
+    assert_eq!(dproduct(black_box(3.), -2., 5., 4., 7., 0.), [12., 13., 20.]);
+    assert_eq!(dscaled(black_box(2.), 1., -3., 5., 0.5), [0.5, -1.5, 2.5]);
+    assert_eq!(dscaled(black_box(-2.), 1., -3., 5., 0.5), [-1., 3., -5.]);
     assert_eq!(dpiece(black_box(4.), 2., 3., 1.), (6., 3.5));
     assert_eq!(dpiece(black_box(-4.), 2., 3., 1.), (-6., -0.5));
     assert_eq!(dpiece(black_box(-0.), 2., 3., 1.), (9., 6.));
@@ -125,9 +135,12 @@ fn f(x: f64, n: i32) -> f64 { x * n as f64 }
 fn main() { black_box(df(black_box(2.), 1., 3)); }
 """
 WIDE = HEADER + """
-#[autodiff_forward(df, 2, Dual, Dual)]
+#[autodiff_forward(df, 17, Dual, Dual)]
 fn f(x: f64) -> f64 { x*x }
-fn main() { black_box(df(black_box(2.), 1., 2.)); }
+fn main() {
+    black_box(df(black_box(2.), 1., 2., 3., 4., 5., 6., 7., 8., 9.,
+                 10., 11., 12., 13., 14., 15., 16., 17.));
+}
 """
 DYNAMIC = "#![feature(core_intrinsics)]\n#![allow(internal_features)]\n" + HEADER + """
 #[autodiff_forward(df, Dual, Dual)]
@@ -179,7 +192,7 @@ with tempfile.TemporaryDirectory() as directory:
         (LOOP, [enable], "cyclic control flow"),
         (CALLEE_BRANCH, [enable], "branches in non-inlined callees"),
         (RECURSIVE, [enable], "recursive calls"),
-        (WIDE, [enable], "expected width-one scalar activities"),
+        (WIDE, [enable], "expected forward width 1 through 16 or reverse width 1"),
         (MIXED, [enable], "expected matching scalar f32 or f64 inputs and result"),
         (DYNAMIC, [enable], "expected a known primal function"),
         (NO_ACTIVE, [enable], "reverse mode requires an Active input"),

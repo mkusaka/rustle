@@ -175,13 +175,27 @@ pub(super) fn launch<'tcx>(
         // The OpenMP mapper distinguishes pointer values from literals.
         // A transparent integer wrapper can be I64 but still has TO
         // metadata. It must never be passed to the runtime as an address.
-        match arg.layout.ty.kind() {
-            ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) => {}
+        let region = match arg.layout.ty.kind() {
+            ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) => false,
             ty::RawPtr(inner, _) | ty::Ref(_, inner, _)
-                if fx.layout_of(*inner).is_sized() || matches!(inner.kind(), ty::Slice(_)) => {}
+                if fx.layout_of(*inner).is_sized() || matches!(inner.kind(), ty::Slice(_)) => false,
+            // Only rustc's own Region has the dynamic mapping contract.
+            // The older Ohm pin has neither this item nor its ABI handler.
+            ty::Adt(def, _) if Some(def.did()) == tcx.get_diagnostic_item(
+                rustc_span::Symbol::intern("offload_region"),
+            ) => true,
             _ => tcx.dcx().span_fatal(span, "unsupported offload kernel argument ABI"),
-        }
+        };
         let fields = OffloadMetadata::handle_abi(&*fx, tcx, arg.layout.ty, arg);
+        // handle_abi reports nonzero fields in increasing memory order.
+        // The mapper reads the length immediately after the data pointer.
+        // Reject a reordered layout before inspecting another argument.
+        if region && !matches!(fields.as_slice(), [(a, _), (b, len)]
+            if matches!(a.payload_size, OffloadSize::Slice { .. })
+                && *len == tcx.types.usize && b.mode.contains(Flags::LITERAL))
+        {
+            tcx.dcx().span_fatal(span, "unsupported offload Region field order");
+        }
         match (&arg.layout.backend_repr, fields.as_slice()) {
             (BackendRepr::Scalar(_), [(meta, _)]) if arg.layout.size.bytes() <= 8 => {
                 values.push((value.load_scalar(fx), *meta));

@@ -84,7 +84,8 @@ replace(driver, anchor, """                let xray = tcx.sess.opts.unstable_opt
 anchor = "                    module.global_asm.push_str(&crate::abi::wide_entry(tcx, instance, &body, linkage));"
 replace(driver, anchor, """                    let wrapper = crate::abi::wide_entry(tcx, instance, &body, linkage, entry_pad.take());
                     if let Some(filter) = filter {
-                        let plain = crate::abi::wide_entry(tcx, instance, &body, linkage, None);
+                        let untraced = crate::unwind_module::EntryPad::untraced(module.module.ibt);
+                        let plain = crate::abi::wide_entry(tcx, instance, &body, linkage, untraced);
                         entry_pad = Some(crate::unwind_module::EntryPad::deferred(filter, wrapper, plain));
                     } else {
                         module.global_asm.push_str(&wrapper);

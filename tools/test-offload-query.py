@@ -206,6 +206,55 @@ void __tgt_unregister_lib(struct descriptor *d) {
 """
 
 
+# The same C provider must see pointer, element count and byte extent
+# regardless of how the caller constructed the mapped argument.
+RAW_KERNEL = """
+#[core::offload::offload_kernel]
+fn rustle_launch(_: u32, _: *const u32, _: *mut u32, _: *mut [u16]) {}
+"""
+REGION_KERNEL = """
+use core::offload::{LaunchError, PartitioningStrategy, Region};
+use core::ptr::NonNull;
+
+// This ABI fixture never exposes a device view, so its views are disjoint.
+struct NoView;
+unsafe impl PartitioningStrategy for NoView {
+    type View<'a, T: 'a> = ();
+    type ViewMut<'a, T: 'a> = ();
+    fn index() -> usize { 0 }
+    unsafe fn get<'a, T>(_: NonNull<T>, _: usize) -> Option<Self::View<'a, T>> { None }
+    unsafe fn get_mut<'a, T>(_: NonNull<T>, _: usize) -> Option<Self::ViewMut<'a, T>> { None }
+    fn check_launch(_: usize, _: [u32; 3], _: [u32; 3]) -> Result<(), LaunchError> { Ok(()) }
+}
+
+#[core::offload::offload_kernel]
+fn rustle_launch(_: u32, _: &u32, _: &mut u32, _: Region<'_, u16, NoView>) {}
+"""
+
+
+def check_mapper_forms(cmd, run):
+    flags = [*cmd, "-Zunstable-options", "-Csymbol-mangling-version=v0",
+             "-Zoffload=Test", "--crate-name", "mapper", "-Clinker=gcc",
+             "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=runtime.o",
+             "-Ccodegen-units=1", "-o", "mapper", "-"]
+    forms = [("raw", RAW_KERNEL, "&raw const input, &raw mut output, &raw mut data[1..=len]")]
+    # Ohm 1.100 has no Region type or diagnostic item.
+    version = run([*cmd, "-vV"])
+    if version.returncode:
+        raise SystemExit("Could not identify OpenMP mapper compiler")
+    if "release: 1.100." not in version.stdout:
+        forms.append(("Region", REGION_KERNEL,
+                      "&input, &mut output, Region::<u16, NoView>::new(&mut data[1..=len])"))
+    for name, kernel, args in forms:
+        source = LAUNCH[:LAUNCH.index("#[core::offload::offload_kernel]")] + kernel
+        source += LAUNCH[LAUNCH.index('unsafe extern "C"'):].replace(
+            "&input, &mut output, &mut data[1..=len]", args)
+        if run(flags, source).returncode:
+            raise SystemExit(f"OpenMP {name} mapper compilation failed")
+        if run(["./mapper"]).returncode:
+            raise SystemExit(f"OpenMP {name} mapper ABI mismatch")
+
+
 def check_host_image(cmd, run, folder):
     # Exercise rustc's built-in -lomptarget / -lomp link path with private
     # providers. The mock device payload is a real ELF, never executed.
@@ -222,15 +271,17 @@ def check_host_image(cmd, run, folder):
     unsupported = "-Zoffload is not supported"
     invalid_header = "expected a little-endian ELF64 OpenMP device image"
     (root / "device.ptx").write_bytes(payload)
-    newline = root / "broken\npath.elf"
-    newline.write_bytes(payload)
+    paths = [root / f"broken{c}path.elf" for c in ("\n", "\r", "\t", "\u2003")]
+    for path in paths:
+        path.write_bytes(payload)
     image.write_bytes(b"invalid")
     for label, path, expected in (
         ("truncated", image, invalid_header),
         ("relative", image.name, unsupported),
         ("missing", root / "missing.elf", unsupported),
         ("extension", root / "device.ptx", unsupported),
-        ("line break", newline, "OpenMP device path cannot contain a line break"),
+        *(("whitespace", path, "OpenMP device path contains unsupported whitespace")
+          for path in paths),
         ("corrupt", image, invalid_header),
     ):
         if label == "corrupt":
@@ -284,10 +335,12 @@ def check_invalid_launches(flags, run, folder):
         # An i64 register containing an integer is not a pointer, even
         # when the ADT's mapping flags describe a transfer to the device.
         ("transparent", "Word", "(Word(7),)", abi_error),
+        ("lookalike", "Region", "(Region(core::ptr::null_mut(), 1),)", abi_error),
     ):
         source = f"""
 #[repr(transparent)]
 struct Word(u64);
+struct Region(*mut u16, usize);
 fn kernel(_: {ty}) {{}}
 pub fn invoke() {{
     let () = core::intrinsics::offload(kernel, [1; 3], [1; 3], 0, -1, {args});
@@ -324,6 +377,7 @@ def check(compiler, backend):
             if build.returncode or run(["./query"]).returncode:
                 raise SystemExit(f"OpenMP query ABI check failed at opt-level {level}")
         check_launch(cmd, run)
+        check_mapper_forms(cmd, run)
         check_host_image(cmd, run, folder)
         # The host pass runs before backend codegen and writes a list of
         # kernel instances. Use a real kernel attribute and no runtime.

@@ -126,8 +126,11 @@ static int activate(struct dl_phdr_info *image, size_t size, void *arg) {
         /* With skip-entry the first sled can be a RET at offset zero.
          * Every record independently identifies its enclosing function. */
         uintptr_t owner = pos + 8 + e.function;
-        if (((pc | owner) & 1) || kind > 2 || owner > pc || (!kind && owner != pc)
+        if (((pc | owner) & 1) || kind > 2 || owner > pc
             || !executable(image, owner) || memcmp(e.flags + 1, flags, sizeof(flags))
+            /* An IBT entry has exactly one ENDBR64 before its sled. */
+            || (!kind && owner != pc && (pc - owner != 4
+                || memcmp((const void *)owner, "\xf3\x0f\x1e\xfa", 4)))
             || !executable(image, pc)
             || memcmp((const void *)pc, returning ? exit_sled : sled, sizeof(sled))
             || disp < INT32_MIN || disp > INT32_MAX
