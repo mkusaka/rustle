@@ -312,20 +312,12 @@ pub fn check_flags<'a>(flags: &'a [String], abort: bool, version: &str) -> Resul
             return Err("Cranelift does not support this fentry mode. Use -Zinstrument-mcount=yes for ordinary mcount.".into());
         }
         let unsupported = match key {
-            "lto"
-            | "linker-plugin-lto"
-            | "thinlto"
-            | "dylib-lto"
-            | "split-lto-unit"
-            | "embed-bitcode"
-            | "llvm-time-trace"
-            | "print-llvm-passes"
-            | "time-llvm-passes"
-            | "lint-llvm-ir"
-            | "verify-llvm-ir"
-            | "indirect-branch-cs-prefix"
-            | "retpoline"
-            | "retpoline-external-thunk" => !disabled,
+            "lto" | "linker-plugin-lto" | "thinlto" | "dylib-lto" | "split-lto-unit"
+            | "embed-bitcode" | "llvm-time-trace" | "print-llvm-passes" | "time-llvm-passes"
+            | "lint-llvm-ir" | "verify-llvm-ir" => !disabled,
+            "indirect-branch-cs-prefix" | "retpoline" | "retpoline-external-thunk" => {
+                !disabled && !has("(rustle-retpoline-v1)")
+            }
             "function-return" => {
                 setting != "keep" && (setting != "thunk-extern" || !has("(rustle-return-thunk-v1)"))
             }

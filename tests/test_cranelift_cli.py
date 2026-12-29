@@ -766,6 +766,9 @@ extern crate test;
                 self.assertEqual(result.returncode, 0)
                 self.assertTrue(result.stdout.startswith("-Zcodegen-backend=clif "))
             for markers, flags, success in (
+                ("(rustle-retpoline-v1)", ["-Zretpoline", "-Zindirect-branch-cs-prefix"], True),
+                ("(rustle-retpoline-v1)", ["-Z", "retpoline_external_thunk=on"], True),
+                ("(rustle-retpoline-v1)-suffix", ["-Zretpoline"], False),
                 ("(rustle-return-thunk-v1)", ["-Zfunction-return=thunk-extern"], True),
                 ("(rustle-return-thunk-v1)", ["-Z", "function_return=thunk-extern"], True),
                 ("(rustle-return-thunk-v1)", ["-Zfunction-return=unknown"], False),

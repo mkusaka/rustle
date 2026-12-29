@@ -141,8 +141,9 @@ def check_clif_flags(flags, env):
         if ((key in ("lto", "linker-plugin-lto", "thinlto", "dylib-lto", "split-lto-unit",
                      "embed-bitcode",
                      "llvm-time-trace", "print-llvm-passes", "time-llvm-passes", "lint-llvm-ir",
-                     "verify-llvm-ir", "indirect-branch-cs-prefix", "retpoline",
-                     "retpoline-external-thunk") and not disabled)
+                     "verify-llvm-ir") and not disabled)
+                or (key in ("indirect-branch-cs-prefix", "retpoline", "retpoline-external-thunk")
+                    and not disabled and "(rustle-retpoline-v1)" not in markers)
                 or (key == "function-return" and setting != "keep"
                     and (setting != "thunk-extern" or "(rustle-return-thunk-v1)" not in markers))
                 or key in ("profile-use", "profile-sample-use", "profile-generate", "sanitizer")

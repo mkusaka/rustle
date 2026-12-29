@@ -118,6 +118,8 @@ fn plain_codegen(s: &Session) -> bool {
         && opts.cf_protection == CFProtection::None
         && opts.function_return == FunctionReturn::Keep
         && !opts.indirect_branch_cs_prefix
+        && !opts.retpoline
+        && !opts.retpoline_external_thunk
         && opts.codegen_emit_retag.is_none()
         && opts.instrument_mcount == InstrumentMcount::Disabled
         && opts.instrument_xray.is_none()

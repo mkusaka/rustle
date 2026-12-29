@@ -260,6 +260,14 @@ prebuilt dependencies are unchanged. The build stages a private copy of
 the locked Cranelift emitter resolved by Cargo and leaves its registry
 cache untouched.
 
+On the same target, `-Zretpoline` routes indirect calls and tail jumps
+through an internal R11 thunk and disables jump tables.
+`-Zretpoline-external-thunk` requests a link-time definition of
+`__x86_indirect_thunk_r11` instead. `-Zindirect-branch-cs-prefix` prefixes
+calls and jumps to these thunks. These ABI flags must match across crates,
+including the sysroot. Retpolines with shadow stacks are rejected.
+User-written assembly retains its original instructions.
+
 The backend checks unsupported instrumentation even for direct compiler
 invocations. Cargo and freshly bootstrapped Rustle hosts also reject an explicit
 request for embedded LLVM bitcode. With a stock rustc and a standalone

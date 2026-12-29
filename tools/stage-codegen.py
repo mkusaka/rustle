@@ -37,20 +37,25 @@ def replace(path, anchor, new):
 f = "ir/function.rs"
 replace(f, "    pub version_marker: VersionMarker,", """    pub version_marker: VersionMarker,
     /// Optional x86-64 external return thunk.
-    pub rustle_return: Option<UserExternalNameRef>,""")
-replace(f, "                signature: sig,", "                rustle_return: None,\n                signature: sig,")
+    pub rustle_return: Option<UserExternalNameRef>,
+    /// Optional x86-64 indirect thunk and CS prefix.
+    pub rustle_indirect: Option<(UserExternalNameRef, bool)>,""")
+replace(f, "                signature: sig,", "                rustle_return: None,\n                rustle_indirect: None,\n                signature: sig,")
 replace(f, "        self.signature.clear(CallConv::Fast);", """        self.rustle_return = None;
+        self.rustle_indirect = None;
         self.signature.clear(CallConv::Fast);""")
 f = "isa/x64/inst/mod.rs"
 replace(f, "pub struct EmitInfo {", """pub struct EmitInfo {
-    pub(super) rustle_return: Option<crate::ir::UserExternalNameRef>,""")
-replace(f, "Self { flags, isa_flags }", "Self { flags, isa_flags, rustle_return: None }")
+    pub(super) rustle_return: Option<crate::ir::UserExternalNameRef>,
+    pub(super) rustle_indirect: Option<(crate::ir::UserExternalNameRef, bool)>,""")
+replace(f, "Self { flags, isa_flags }", "Self { flags, isa_flags, rustle_return: None, rustle_indirect: None }")
 # A callee-pop return may expand into two moves, stack adjustment and JMP.
 replace(f, "fn worst_case_size() -> CodeOffset {\n        15", "fn worst_case_size() -> CodeOffset {\n        24")
 f = "isa/x64/mod.rs"
 anchor = "        let emit_info = EmitInfo::new(self.flags.clone(), self.x64_flags.clone());"
 replace(f, anchor, anchor.replace("let emit_info", "let mut emit_info") + """
-        emit_info.rustle_return = func.rustle_return;""")
+        emit_info.rustle_return = func.rustle_return;
+        emit_info.rustle_indirect = func.rustle_indirect;""")
 # Use an actual direct jump with a relocation while the machine-code buffer
 # is open. Branch layout, unwind records and debug offsets see its real size.
 f = "isa/x64/inst/emit.rs"
@@ -73,3 +78,18 @@ replace(f, anchor, """        Inst::External { inst: inst @ (AsmInst::retq_zo(_)
             sink.add_reloc_at_offset(sink.cur_offset() - 4, Reloc::X86CallPLTRel4, &name, -4);
         }
 """ + anchor)
+
+# Both the ordinary and tail-call ABIs reserve R11 as caller scratch.
+# Leave the return PC at the actual end of CALL for try-call and stack maps.
+for target, opcode, direct in (("dest", "callq_m", "callq_d"), ("callee", "jmpq_m", "jmp_d32")):
+    anchor = f"            asm::inst::{opcode}::new({target}).emit(sink, info, state);"
+    replace(f, anchor, f"""            if let Some((thunk, prefix)) = info.rustle_indirect {{
+                let tmp = Writable::from_reg(regs::r11());
+                asm::inst::movq_rm::new(tmp, {target}).emit(sink, info, state);
+                if prefix {{ sink.put1(0x2e); }}
+                asm::inst::{direct}::new(0).emit(sink, info, state);
+                let name = crate::ir::ExternalName::user(thunk);
+                sink.add_reloc_at_offset(sink.cur_offset() - 4, Reloc::X86CallPLTRel4, &name, -4);
+            }} else {{
+    {anchor}
+            }}""")

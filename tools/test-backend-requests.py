@@ -18,7 +18,6 @@ with tempfile.TemporaryDirectory() as tmp:
     for flag in (
         "--emit=llvm-ir", "--emit=llvm-bc", "--emit=thin-link-bitcode",
         "-Cremark=all", "-Zlint-llvm-ir",
-        "-Zindirect-branch-cs-prefix", "-Zretpoline", "-Zretpoline-external-thunk",
         "-Zllvm-target-feature=+avx2",
     ):
         result = subprocess.run([*cmd, flag], cwd=tmp, env=env, text=True,
