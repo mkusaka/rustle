@@ -13,7 +13,7 @@ mkdir "$work/fallback-tools"
 printf '#!/bin/sh\n: > unexpected-compiler\n' >"$work/fallback-tools/clang-91"
 chmod +x "$work/fallback-tools/clang-91"
 export PATH="$work/fallback-tools:$PATH"
-unset RUSTLE_AUDIT_RESEED
+unset RUSTLE_AUDIT_RESEED RUSTLE_SEED_SHA256
 cd "$work"
 source ./host-seed.sh
 rustle_unexpected_libraries <<<"LLVMgold-18.so"
@@ -26,7 +26,13 @@ export RUSTC=bad CARGO_BUILD_TARGET=bad HOST_CC=clang RUSTC_WRAPPER=bad
 cat >bootstrap-host.sh <<'HOST'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ $RUSTLE_HOST_SEED == "$EXPECTED_SEED" && $RUSTLE_REBUILD_CARGO == 1 && $RUSTLE_REBUILD_HOST_STD == 1 ]]
+if [[ $EXPECTED_SEED == archived ]]; then
+    [[ $RUSTLE_HOST_SEED == "$PWD"/.reseed.*/seed && -x $RUSTLE_HOST_SEED/bin/rustc ]]
+    [[ ! -v RUSTLE_SEED_SHA256 ]]
+else
+    [[ $RUSTLE_HOST_SEED == "$EXPECTED_SEED" ]]
+fi
+[[ $RUSTLE_REBUILD_CARGO == 1 && $RUSTLE_REBUILD_HOST_STD == 1 ]]
 [[ ! -v RUSTLE_STAGE0_CODEGEN && ! -v RUSTC && ! -v CARGO_BUILD_TARGET && ! -v RUSTC_WRAPPER ]]
 if [[ $MODE == success || $MODE == llvm || $MODE == race ]]; then
     # Miniature ELF fixtures exercise the real glibc loader and audit.
@@ -112,4 +118,38 @@ run success 0 'seed host' 'output pair'
 grep -Fq 'passed the loader audit' log
 run existing 2 'seed host' 'output pair'
 [[ ! -s calls ]]
+# A transferred seed must pass both the caller's pinned digest and the
+# native artifact checks before bootstrap-host.sh gets control.
+seed='seed host'
+lib="$seed/lib/rustlib/x86_64-unknown-linux-gnu"
+mkdir -p "$seed/bin" "$lib/codegen-backends" "$lib/lib"
+cp fixtures/{rustc,cargo,rustdoc} "$seed/bin/"
+cp fixtures/librustc_driver.so "$seed/lib/"
+cp fixtures/librustc_codegen_cranelift.so "$lib/codegen-backends/"
+cp 'test archive.a' "$lib/lib/libstd-test.rlib"
+tar -cJf 'seed host.tar.xz' -C "$seed" .
+digest=$(sha256sum 'seed host.tar.xz')
+digest=${digest%% *}
+run missing-digest 2 'seed host.tar.xz' rebuilt
+grep -Fq 'requires a trusted RUSTLE_SEED_SHA256' log
+RUSTLE_SEED_SHA256="$digest" run directory-digest 2 "$seed" rebuilt
+grep -Fq 'requires an archived seed' log
+export EXPECTED_SEED=archived
+RUSTLE_SEED_SHA256=$(printf '%064d' 0) run checksum 1 'seed host.tar.xz' rebuilt
+grep -Fq 'Host seed archive checksum mismatch' log
+[[ ! -s calls && ! -e rebuilt ]]
+printf 'invalid xz' >invalid.tar.xz
+bad=$(sha256sum invalid.tar.xz)
+RUSTLE_SEED_SHA256=${bad%% *} run invalid-archive 1 invalid.tar.xz rebuilt
+grep -Fq 'Cannot unpack host seed archive' log
+[[ ! -s calls && ! -e rebuilt ]]
+cp fixtures/libLLVM.so "$seed/lib/"
+tar -cJf invalid.tar.xz -C "$seed" .
+bad=$(sha256sum invalid.tar.xz)
+RUSTLE_SEED_SHA256=${bad%% *} run llvm-seed 1 invalid.tar.xz rebuilt
+grep -Fq 'llvm-library=1' log
+[[ ! -s calls && ! -e rebuilt ]]
+RUSTLE_SEED_SHA256="$digest" run success 0 'seed host.tar.xz' rebuilt
+[[ $(cat calls) == $'host\nportable' && -x rebuilt/host/bin/cargo && -d rebuilt/portable ]]
+grep -Fq 'passed the loader audit' log
 echo 'Portable reseed control flow passed.'

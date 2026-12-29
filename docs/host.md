@@ -181,6 +181,33 @@ source tools/activate-portable.sh target/rebuilt/host target/rebuilt/portable
 cargo rustle test --manifest-path examples/hosted/Cargo.toml
 ```
 
+To transfer only the seed privately, start with a complete host built
+with the default Cranelift settings. On the trusted source machine run
+
+```bash
+python3 tools/audit-native.py --host target/host
+tar -cJf seed.tar.xz -C target/host .
+sha256sum seed.tar.xz
+```
+
+Keep the archive private because compiler artifacts may include build
+paths. Supply the SHA-256 through a separate trusted channel. A checksum
+verifies the bytes but cannot establish who built them. On the receiving
+machine, set `RUSTLE_SEED_SHA256` to the trusted 64-digit hex digest and run
+
+```bash
+tools/bootstrap.sh
+RUSTLE_SEED_SHA256="${RUSTLE_SEED_SHA256:?}" tools/reseed-portable.sh seed.tar.xz target/rebuilt
+source tools/activate-portable.sh target/rebuilt/host target/rebuilt/portable
+```
+
+The runner checks a private snapshot before extracting it, audits the native
+host artifacts before running the seed and removes the copy when finished.
+Allow additional temporary space for both the archive and extracted host.
+Use Python 3.12+ for filtered tar extraction. The directory form requires
+`RUSTLE_SEED_SHA256` to be unset. `RUSTLE_HOST_ARCHIVE` still selects the
+compiler source archive independently.
+
 The build regenerates the host standard library, compiler, rustdoc, Cargo,
 Rustle plugin and CLI, and target standard library. It publishes both
 directories together. It blocks default rustup and compiler commands and

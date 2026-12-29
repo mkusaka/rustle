@@ -70,6 +70,49 @@ class NativeAudit(unittest.TestCase):
             marker = "llvm-called" if name in names or name == "cc" else "called"
             (guard / marker).unlink()
 
+    def test_prefixed_and_shadowed_binutils(self):
+        first = self.root / "first"
+        second = self.root / "second"
+        first.mkdir()
+        second.mkdir()
+        tool = second / "llvm-objdump-19"
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+        aliases = ("objdump", "x86_64-linux-gnu-objcopy", TARGET + "-strip")
+        for name in (*aliases, "readelf"):
+            (second / name).symlink_to(tool.name)
+        # The earlier GNU readelf wins, regardless of the LLVM shadow.
+        (first / "readelf").write_text("#!/bin/sh\nexit 0\n")
+        (first / "readelf").chmod(0o755)
+        guard = self.root / "guard"
+        env = {"PATH": os.pathsep.join(map(str, (first, second)))}
+        subprocess.run([sys.executable, SCRIPT, "--guard-path", guard], env=env, check=True)
+        self.assertFalse((guard / "readelf").exists())
+        for name in aliases:
+            self.assertTrue((guard / name).is_file())
+
+    def test_alternatives_rejected_before_audit_or_reseed_probe(self):
+        # Neither the inspector nor the first GCC plugin probe can rely
+        # on the subsequent compiler-process loader audit.
+        marker = self.root / "invoked"
+        for alias, target in (("readelf", "llvm-readelf-19"), ("gcc", "clang-19")):
+            fake = self.root / target
+            fake.write_text('#!/bin/sh\n: > "$MARKER"\nexit 1\n')
+            fake.chmod(0o755)
+            (self.root / alias).symlink_to(target)
+        env = dict(os.environ, MARKER=str(marker),
+                   PATH=os.pathsep.join((str(self.root), os.environ["PATH"])))
+        for cmd, message in (
+            ([sys.executable, SCRIPT, "--host", self.host], "requires GNU readelf"),
+            (["bash", SCRIPT.with_name("reseed-portable.sh"), self.host, self.root / "out"],
+             "Expected GNU gcc"),
+        ):
+            result = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=30)
+            self.assertFalse(marker.exists())
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(message, result.stderr)
+            self.assertNotIn(str(self.root), result.stderr)
+
     def test_clean_products_and_source_fixtures(self):
         source = self.host / "lib/rustlib/src/vendor"
         source.mkdir(parents=True)

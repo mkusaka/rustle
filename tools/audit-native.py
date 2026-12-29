@@ -40,6 +40,13 @@ class AuditError(RuntimeError):
     """Diagnostics are fixed labels and counts, safe for public CI."""
 
 
+def llvm_alias(name):
+    # A distribution alternative can retain its generic argv[0] in loader
+    # observations. Resolve only the executable PATH would actually use.
+    tool = shutil.which(name)
+    return tool is not None and llvm_program(Path(os.path.realpath(tool)).name) is not None
+
+
 def guard_path(directory):
     """Catch PATH fallbacks even when a child ignores failure or clears LD_DEBUG."""
     # Shadow installed LLVM commands only. Inventing a missing llvm-config
@@ -53,13 +60,16 @@ def guard_path(directory):
                         forbidden.add(entry.name)
         except (FileNotFoundError, NotADirectoryError, PermissionError):
             continue
-    # Distribution alternatives may expose clang or LLVM binutils without
-    # an LLVM name. Only the first executable on PATH would be selected.
-    for alias in ("cc", "c++", "as", "ld", "ar", "nm", "ranlib", "ld.bfd",
-                  "gcc", "g++", "gcc-ar", "gcc-nm", "gcc-ranlib"):
-        tool = shutil.which(alias)
-        if tool and llvm_program(Path(os.path.realpath(tool)).name):
-            forbidden.add(alias)
+    # Include binary inspection, not just compilation. Native build
+    # scripts may use either host-prefixed or unprefixed binutils.
+    tools = ("cc", "c++", "as", "ld", "ar", "nm", "ranlib", "ld.bfd",
+             "gcc", "g++", "gcc-ar", "gcc-nm", "gcc-ranlib", "readelf",
+             "objcopy", "objdump", "strip", "size", "strings", "addr2line", "c++filt")
+    for prefix in ("", "x86_64-linux-gnu-", TARGET + "-"):
+        for name in tools:
+            alias = prefix + name
+            if llvm_alias(alias):
+                forbidden.add(alias)
     directory.mkdir(mode=0o700)
     for names, marker in ((forbidden, "llvm-called"),
                           (("cargo", "rustc", "rustdoc", "rustup"), "called")):
@@ -165,6 +175,10 @@ def _tree(root, host, problems):
 def audit(*, host=None, portable=None):
     if host is None and portable is None:
         raise AuditError("Select --host and/or --portable")
+    # An llvm-readelf alternative could itself load LLVM before any
+    # artifact has been checked, even when invoked outside the rebuild.
+    if llvm_alias("readelf"):
+        raise AuditError("Native artifact inspection requires GNU readelf")
     problems = Counter()
     try:
         for root, is_host in ((host, True), (portable, False)):
