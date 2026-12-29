@@ -40,6 +40,12 @@ fn rustle_emit_asm(
     {
         local.push('_');
     }
+    // COMDAT deduplication uses the signature spelling across objects.
+    // In particular, two unrelated local .L keys may have the same symbol
+    // index. Renaming both to a generated local would discard one group.
+    let signatures: std::collections::BTreeSet<_> =
+        file.comdats().map(|group| group.symbol().0).collect();
+    let mut retained_names = std::collections::BTreeSet::new();
     // ld -r can keep two local symbols with the same name. GAS .set
     // would silently redirect both relocations to the last definition.
     let mut counts = std::collections::BTreeMap::new();
@@ -48,6 +54,10 @@ fn rustle_emit_asm(
     }
     for symbol in file.symbols() {
         let sym = symbol.elf_symbol();
+        let signature = signatures.contains(&symbol.index().0);
+        if signature && matches!(sym.st_type(), elf::STT_FILE | elf::STT_SECTION) {
+            return Err("COMDAT signature requires a named symbol".into());
+        }
         if sym.st_type() == elf::STT_FILE {
             continue;
         }
@@ -56,11 +66,15 @@ fn rustle_emit_asm(
             labels.insert(symbol.index().0, format!("{prefix}{}", index.0));
             continue;
         }
-        let name = if sym.st_bind() == elf::STB_LOCAL
+        let name = if !signature
+            && sym.st_bind() == elf::STB_LOCAL
             && (symbol.name()?.starts_with(".L") || counts[symbol.name()?] > 1)
         {
             format!("{local}{}", symbol.index().0)
         } else {
+            if !retained_names.insert(symbol.name()?) {
+                return Err("ambiguous assembler symbol or COMDAT signature".into());
+            }
             quote(symbol.name()?)?
         };
         labels.insert(symbol.index().0, name.clone());
@@ -85,6 +99,14 @@ fn rustle_emit_asm(
             _ => return Err("unsupported symbol type".into()),
         }
         if let Some(section) = symbol.section_index() {
+            if signature
+                && file.section_by_index(section)?.elf_section_header().sh_type(endian)
+                    == elf::SHT_GROUP
+            {
+                // GAS creates this symbol on the group it synthesizes.
+                // No section label is emitted for the original SHT_GROUP.
+                continue;
+            }
             writeln!(
                 out,
                 ".set {name}, {prefix}{}+{}",

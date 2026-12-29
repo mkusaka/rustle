@@ -11,7 +11,12 @@ import sys
 
 TARGET = "x86_64-unknown-linux-gnu"
 SECTION = re.compile(rb"^\s*\[\s*[0-9]+\]\s+(\S+)", re.M)
-LLVM_LIB = re.compile(rb"\(NEEDED\).*\[(?:libLLVM|libclang|liblld|libLTO|librustc_codegen_llvm|LLVMgold)")
+LLVM_LIBS = ("libLLVM", "libclang", "liblld", "libLTO", "librustc_codegen_llvm", "LLVMgold",
+             "libcompiler_rt", "libcompiler-rt")
+NEEDED = re.compile(rb"\(NEEDED\).*?\[(.*)\]$", re.M)
+ELF_HEADER = re.compile(rb"^ *(Class|Machine|Data): +(.+)$", re.M)
+HOST_FIELDS = {b"Class": b"ELF64", b"Machine": b"Advanced Micro Devices X86-64",
+               b"Data": b"2's complement, little endian"}
 BITCODE = (b"BC\xc0\xde", b"\xde\xc0\x17\x0b")
 
 
@@ -50,7 +55,8 @@ def guard_path(directory):
             continue
     # Distribution alternatives may expose clang or LLVM binutils without
     # an LLVM name. Only the first executable on PATH would be selected.
-    for alias in ("cc", "c++", "ld", "ar", "nm", "ranlib"):
+    for alias in ("cc", "c++", "as", "ld", "ar", "nm", "ranlib", "ld.bfd",
+                  "gcc", "g++", "gcc-ar", "gcc-nm", "gcc-ranlib"):
         tool = shutil.which(alias)
         if tool and llvm_program(Path(os.path.realpath(tool)).name):
             forbidden.add(alias)
@@ -74,6 +80,11 @@ def _inspect(path, problems):
     if header.startswith(BITCODE):
         problems["raw-bitcode"] += 1
         return
+    # Check standalone modules only. Payloads inside native sections may
+    # contain arbitrary application data and are not loaded by the host.
+    if header.startswith(b"\0asm"):
+        problems["foreign-target"] += 1
+        return
     elf = header.startswith(b"\x7fELF")
     archive = header == b"!<arch>\n"
     dynamic = ".so." in path.name and not path.name.endswith(".rustc-version")
@@ -84,17 +95,23 @@ def _inspect(path, problems):
         problems["unrecognized-artifact"] += 1
     if not (elf or archive):
         return
-    if path.name.startswith(("libLLVM", "libclang", "liblld", "libLTO", "librustc_codegen_llvm", "LLVMgold")):
+    if path.name.startswith(LLVM_LIBS):
         problems["llvm-library"] += 1
     if llvm_program(path.name):
         problems["llvm-tool"] += 1
     # GNU readelf walks every rlib member without loading binutils plugins.
     # A raw bitcode member or a malformed object must fail the whole audit.
-    result = subprocess.run(["readelf", "-SW", *(["-d"] if elf else []), "--", path],
+    result = subprocess.run(["readelf", "-hSW", "-d", "--", path],
                             capture_output=True, env=dict(os.environ, LC_ALL="C"))
     if result.returncode or result.stderr or not SECTION.search(result.stdout):
         problems["readelf-failure"] += 1
-    if LLVM_LIB.search(result.stdout):
+    # Include every member of an rlib, not only standalone objects. The
+    # x32 ABI has the same machine number as the supported LP64 target.
+    if any(value != HOST_FIELDS[key] for key, value in ELF_HEADER.findall(result.stdout)):
+        problems["foreign-target"] += 1
+    # DT_NEEDED may store the path given to ld when the provider has no SONAME.
+    if any(os.path.basename(os.fsdecode(name)).startswith(LLVM_LIBS)
+           for name in NEEDED.findall(result.stdout)):
         problems["llvm-dependency"] += 1
     for name in SECTION.findall(result.stdout):
         if name in (b".llvmbc", b".llvmcmd", b".llvm.lto"):

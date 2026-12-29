@@ -55,10 +55,14 @@ class NativeAudit(unittest.TestCase):
             tool.write_text("#!/bin/sh\nexit 0\n")
             tool.chmod(0o755)
         (commands / "cc").symlink_to("clang-91")
+        (commands / "as").symlink_to("clang-91")
+        (commands / "gcc-nm").symlink_to("llvm-ar")
         env = {"PATH": str(commands)}
         subprocess.run([sys.executable, SCRIPT, "--guard-path", guard], env=env, check=True)
         self.assertFalse((guard / "llvm-config").exists())
         self.assertFalse((guard / "gcc").exists())
+        self.assertTrue((guard / "as").exists())
+        self.assertTrue((guard / "gcc-nm").exists())
         env["PATH"] = os.pathsep.join([str(guard), str(commands)])
         for name in (*names, "cc", "rustc", "rustdoc", "cargo", "rustup"):
             result = subprocess.run([name, "--version"], env=env)
@@ -124,6 +128,49 @@ class NativeAudit(unittest.TestCase):
         shutil.copy(self.obj, self.host / "bin/rust-lld")
         with self.assertRaisesRegex(AuditError, "llvm-dependency=1, llvm-tool=1"):
             audit(host=self.host, portable=self.product)
+
+    def test_foreign_members_and_embedded_payloads(self):
+        # Neither source fixtures nor opaque data within ELF are additional
+        # target executables. A standalone WebAssembly file is a foreign target.
+        wasm = b"\0asm\x01\0\0\0"
+        source = self.host / "lib/rustlib/src"
+        source.mkdir()
+        (source / "fixture.wasm").write_bytes(wasm)
+        build("gcc", "-x", "assembler", "-c", "-", "-o", self.std / "opaque.o",
+              source=".section .rodata\n.byte 0,97,115,109,1,0,0,0\n")
+        audit(host=self.host, portable=self.product)
+        foreign = self.root / "foreign.o"
+        build("gcc", "-m32", "-x", "c", "-c", "-", "-o", foreign, source="int other;")
+        build("gcc-ar", "crs", self.std / "libstd-test.rlib", foreign)
+        shutil.copy(foreign, self.target / "lib/other.o")
+        (self.std / "module.wasm").write_bytes(wasm)
+        with self.assertRaisesRegex(AuditError, "foreign-target=3"):
+            audit(host=self.host, portable=self.product)
+
+    def test_path_dependencies_and_compiler_runtime(self):
+        provider = self.root / "libLLVM-path.so"
+        build("gcc", "-shared", self.obj, "-o", provider)
+        build("gcc", "-shared", "-Wl,--no-as-needed", provider, "-o", self.std / "user.so")
+        shutil.copy(self.obj, self.std / "libcompiler_rt.so")
+        with self.assertRaises(AuditError) as caught:
+            audit(portable=self.product)
+        self.assertIn("llvm-dependency=1", str(caught.exception))
+        self.assertIn("llvm-library=1", str(caught.exception))
+        self.assertNotIn("private", str(caught.exception))
+
+    def test_compiler_runtime_loader_and_seed_checks(self):
+        check = runpy.run_path(str(SCRIPT.with_name("verify-cranelift.py")))["audit_loader"]
+        observations = "".join("calling init: " + name + ".so\n"
+                               for name in ("librustc_driver", "librustc_codegen_cranelift",
+                                            "librustc_codegen_rustle"))
+        for name in ("libcompiler_rt.so", "libcompiler-rt.so.1", "liblto_plugin.so"):
+            (self.root / "loader.1").write_text(observations + "calling init: " + name + "\n")
+            forbidden = name != "liblto_plugin.so"
+            self.assertEqual(check(self.root, False), forbidden)
+            result = subprocess.run(["bash", "-c", 'source "$1"; rustle_unexpected_libraries',
+                                     "bash", SCRIPT.with_name("host-seed.sh")],
+                                    text=True, input=f"{name} => {name} (0x1000)\n")
+            self.assertEqual(result.returncode, 0 if forbidden else 1)
 
     def test_missing_compiler_and_backend(self):
         self.plugin.unlink()

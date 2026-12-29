@@ -93,3 +93,19 @@ for target, opcode, direct in (("dest", "callq_m", "callq_d"), ("callee", "jmpq_
             }} else {{
     {anchor}
             }}""")
+
+# On this x86-64 ELF host, win64-unwind changes argument and result
+# placement, but the unwinder still delivers its two System V values.
+# Keep verifier payload types and physical registers in sync.
+f = "isa/call_conv.rs"
+anchor = "            | CallConv::Winch\n            | CallConv::PreserveAll"
+replace(f, anchor, "            | CallConv::WindowsFastcall\n" + anchor)
+anchor = "CallConv::Tail | CallConv::SystemV | CallConv::PreserveAll | CallConv::AppleAarch64 => {"
+replace(f, anchor, "CallConv::WindowsFastcall | " + anchor)
+f = "isa/x64/abi.rs"
+anchor = "isa::CallConv::SystemV | isa::CallConv::Tail | isa::CallConv::PreserveAll => {"
+replace(f, anchor, "isa::CallConv::WindowsFastcall | " + anchor)
+# A landing pad cannot rely on the ELF unwinder preserving RSI, RDI
+# or XMM6..15. SYSV_CLOBBERS also covers every normal Win64 clobber.
+anchor = "            (isa::CallConv::WindowsFastcall, false) => WINDOWS_CLOBBERS,"
+replace(f, anchor, anchor + "\n            (isa::CallConv::WindowsFastcall, true) => SYSV_CLOBBERS,")

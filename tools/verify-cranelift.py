@@ -15,7 +15,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 BENCH = runpy.run_path(str(ROOT / "tools/bench-crate.py"))
-llvm_program = runpy.run_path(str(ROOT / "tools/audit-native.py"))["llvm_program"]
+NATIVE = runpy.run_path(str(ROOT / "tools/audit-native.py"))
+llvm_program = NATIVE["llvm_program"]
 NIGHTLY = BENCH["TOOLCHAIN"]
 BENCH["PACKAGES"]["rustc-demangle"] = (
     "0.1.28", "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb", [["test"]])
@@ -84,9 +85,7 @@ def audit_loader(logs, strict, *, rebuilding=False):
     for prefix in required:
         require(any(obj.startswith(prefix) for obj in objects), "incomplete dynamic loader observations")
     # LLD and Clang can be standalone executables with LLVM linked statically.
-    prefixes = ("libLLVM", "libclang", "liblld", "libLTO", "LLVMgold.", "LLVMgold-",
-                "librustc_codegen_llvm")
-    found = {prefix for prefix in prefixes if any(name.startswith(prefix) for name in objects)}
+    found = {prefix for prefix in NATIVE["LLVM_LIBS"] if any(name.startswith(prefix) for name in objects)}
     for name in programs:
         if label := llvm_program(name):
             found.add(label)

@@ -104,6 +104,7 @@ if (rustle_use_host_seed "$seed" invalid) 2>/dev/null; then
 fi
 (
     export HOST_CC=clang CXX_x86_64_unknown_linux_gnu=clang++ AR=llvm-ar HOST_RANLIB=llvm-ranlib
+    export NM=llvm-nm HOST_LD=ld.lld TARGET_AS=clang ASFLAGS=-flto NMFLAGS=--plugin
     export CFLAGS=-flto HOST_CXXFLAGS=-flto LDFLAGS=-fuse-ld=lld RUSTC_WORKSPACE_WRAPPER=reject
     CFG_VER_DESCRIPTION="Rustle Cranelift" rustle_with_gnu_tools "$triple" python3 - "$triple" <<'PY'
 import os
@@ -115,19 +116,21 @@ env = os.environ
 assert env["CFG_VER_DESCRIPTION"] == "Rustle Cranelift"
 assert env["RUSTC_WRAPPER"].endswith("/host-seed.sh") and env["RUSTLE_BUILD_CLIF"]
 assert not env["RUSTC_WORKSPACE_WRAPPER"]
-tools = dict(CC="gcc", CXX="g++", AR="gcc-ar", RANLIB="gcc-ranlib")
-for name in [*tools, "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "ARFLAGS", "RANLIBFLAGS"]:
+tools = dict(CC="gcc", CXX="g++", AR="gcc-ar", RANLIB="gcc-ranlib", NM="gcc-nm", AS="as", LD="ld.bfd")
+for name in [*tools, "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "ARFLAGS", "RANLIBFLAGS", "ASFLAGS", "NMFLAGS"]:
     for key in (name, "HOST_" + name, "TARGET_" + name, name + "_" + triple, name + "_" + triple.replace("-", "_")):
         assert env[key] == tools.get(name, ""), key
 run([env["CC_" + triple], "-xc", "-c", "-", "-o", "native.o"], check=True,
     input=b"int answer(void) { return 42; }")
 run([env["AR"], "rc", "native.a", "native.o"], check=True)
 run([env["HOST_RANLIB"], "native.a"], check=True)
+run([env["NM"], "native.a"], check=True, capture_output=True)
 run([env["CXX"], "-fuse-ld=bfd", "-xc++", "-", "-xnone", "native.a", "-o", "native"], check=True,
     input=b'extern "C" int answer(); int main() { return answer() != 42; }')
 run(["./native"], check=True)
 PY
     [[ $HOST_CC == clang && $AR == llvm-ar && $CFLAGS == -flto && $RUSTC_WORKSPACE_WRAPPER == reject ]]
+    [[ $NM == llvm-nm && $HOST_LD == ld.lld && $TARGET_AS == clang ]]
     # Restore only the compiler's own workspace wrapper for the driver build.
     cargo=(rustle_with_gnu_tools "$triple" env RUSTC_WORKSPACE_WRAPPER="$work/link-driver")
     RUSTC_BOOTSTRAP=rustc_macros "${cargo[@]}" bash -eu -c '

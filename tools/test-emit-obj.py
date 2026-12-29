@@ -255,6 +255,52 @@ int main(void) {
         run(*rustc, opt, "caller.rs", "-Clink-arg=roundtrip.o", "-o", "unwind-asm")
         run(root / "unwind-asm")
 
+    # Mirror the symbol ordering in two independent objects. The distinct
+    # .L signatures must survive, while the shared strong definition must
+    # coalesce. Include a hidden weak group whose member has a relocation.
+    for name, value in (("alpha", 11), ("beta", 22)):
+        (root / f"{name}.rs").write_text(f"""
+#![no_std]
+core::arch::global_asm!(r#"
+.section .rodata.{name},"aG",@progbits,.Lgroup_{name},comdat
+.globl {name}
+.type {name},@object
+{name}: .byte {value}
+.size {name},1
+.section .rodata.shared,"aG",@progbits,.Lgroup_shared,comdat
+.globl shared
+.type shared,@object
+shared: .byte 42
+.size shared,1
+.section .data.rel.ro.shared,"awG",@progbits,shared_addr,comdat
+.weak shared_addr
+.hidden shared_addr
+.type shared_addr,@object
+shared_addr: .quad shared
+.size shared_addr,8
+"#);
+""")
+        run(*rustc, "--crate-type=lib", "--emit=obj,asm", "-Cpanic=abort", f"{name}.rs")
+        run("as", "--64", "--fatal-warnings", f"{name}.s", "-o", f"{name}-asm.o")
+    (root / "groups.c").write_text("""
+extern const unsigned char alpha, beta, shared, *const shared_addr;
+int main(void) {
+    return alpha != 11 || beta != 22 || shared != 42 || shared_addr != &shared;
+}
+""")
+    for suffix in (".o", "-asm.o"):
+        run("ld.bfd", "-r", "alpha" + suffix, "beta" + suffix, "-o", "groups.o")
+        groups = subprocess.check_output(["readelf", "-Wg", "groups.o"], cwd=root, text=True)
+        for key in (".Lgroup_alpha", ".Lgroup_beta", ".Lgroup_shared", "shared_addr"):
+            if groups.count(f"[{key}]") != 1:
+                raise SystemExit(f"Lost or duplicated COMDAT key {key}")
+        symbols = subprocess.check_output(["readelf", "-Ws", "groups.o"], cwd=root, text=True)
+        if not any(row.split()[3:6] == ["OBJECT", "WEAK", "HIDDEN"]
+                   and row.split()[-1] == "shared_addr" for row in symbols.splitlines()):
+            raise SystemExit("Lost weak hidden COMDAT symbol")
+        run("gcc", "-fuse-ld=bfd", "groups.c", "groups.o", "-o", "from-groups")
+        run(root / "from-groups")
+
     # Observe the real call return PC. Wide SysV arguments pass through a
     # public assembly adapter and a private body. Only the adapter should
     # call __fentry__, before it changes the incoming register state.
