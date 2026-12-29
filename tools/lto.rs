@@ -403,12 +403,51 @@ fn native(c: &CodegenContext, name: String, bytes: &[u8]) -> Result<CompiledModu
         .output_filenames
         .temp_path_for_cgu(OutputType::Object, &name);
     fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    let mut dwarf_object = None;
+    // For single-file DWARF rustc's packager reads both local objects and
+    // the original rlibs. Remove only the duplicate DWO sections from our
+    // private upstream copies, preserving the skeletons and original rlibs.
+    if c.split_debuginfo == rustc_target::spec::SplitDebuginfo::Packed
+        && c.split_dwarf_kind == rustc_session::config::SplitDwarfKind::Single
+        && !matches!(&c.crate_types[..], [rustc_structures::CrateType::StaticLib])
+    {
+        let obj = object::File::parse(bytes).map_err(|e| e.to_string())?;
+        if obj.section_by_name(".debug_info.dwo").is_some()
+            || obj.section_by_name(".zdebug_info.dwo").is_some()
+        {
+            // A simultaneous staticlib has no DWP of its own. Give its
+            // archive the upstream debug unit as an additional member.
+            if c.crate_types
+                .contains(&rustc_structures::CrateType::StaticLib)
+            {
+                let dwo = path.with_extension("dwo");
+                let status = Command::new("objcopy")
+                    .arg("--extract-dwo")
+                    .arg(&path)
+                    .arg(&dwo)
+                    .status()
+                    .map_err(|e| e.to_string())?;
+                if !status.success() {
+                    return Err(format!("CLIF LTO objcopy --extract-dwo failed: {status}"));
+                }
+                dwarf_object = Some(dwo);
+            }
+            let status = Command::new("objcopy")
+                .arg("--strip-dwo")
+                .arg(&path)
+                .status()
+                .map_err(|e| e.to_string())?;
+            if !status.success() {
+                return Err(format!("CLIF LTO objcopy --strip-dwo failed: {status}"));
+            }
+        }
+    }
     Ok(CompiledModule {
         name,
         kind: ModuleKind::Regular,
         object: Some(path),
         global_asm_object: None,
-        dwarf_object: None,
+        dwarf_object,
         bytecode: None,
         assembly: None,
         llvm_ir: None,
@@ -420,25 +459,37 @@ fn native(c: &CodegenContext, name: String, bytes: &[u8]) -> Result<CompiledModu
 // Session identity stays in process. Neither pointers nor handles go into
 // cache files, and an old summary cannot stand in for a missing body.
 use std::collections::BTreeMap;
-type Pending = BTreeMap<String, AotModule>;
+#[derive(Default)]
+struct Pending {
+    inputs: BTreeMap<String, AotModule>,
+    split_objects: Vec<CompiledModule>,
+}
 static FAT: Mutex<BTreeMap<usize, Pending>> = Mutex::new(BTreeMap::new());
 pub(crate) struct FatScope(usize);
 
 impl FatScope {
     fn key(sess: &Session) -> Option<usize> {
-        (sess.opts.incremental.is_some() && sess.lto() == rustc_session::config::Lto::Fat)
+        (sess.lto() == rustc_session::config::Lto::Fat
+            && (sess.opts.incremental.is_some()
+                || sess.split_debuginfo() != rustc_target::spec::SplitDebuginfo::Off))
             .then(|| std::ptr::from_ref(sess).addr())
     }
 
     pub(crate) fn begin(sess: &Session) -> Option<Self> {
         let key = Self::key(sess)?;
-        let previous = FAT.lock().unwrap().insert(key, Pending::new());
+        let previous = FAT.lock().unwrap().insert(key, Pending::default());
         assert!(previous.is_none());
         Some(Self(key))
     }
 
     pub(super) fn slot(sess: &Session, name: &str) -> Option<(usize, String)> {
+        sess.opts.incremental.as_ref()?;
         Some((Self::key(sess)?, name.to_owned()))
+    }
+
+    pub(crate) fn finish(&self, modules: &mut Vec<CompiledModule>) {
+        let mut map = FAT.lock().unwrap();
+        modules.append(&mut map.get_mut(&self.0).unwrap().split_objects);
     }
 }
 
@@ -478,7 +529,7 @@ fn fat_inner(
                     .lock()
                     .unwrap()
                     .get_mut(&key)
-                    .and_then(|pending| pending.remove(&name))
+                    .and_then(|pending| pending.inputs.remove(&name))
                     .ok_or("missing live CLIF input for incremental fat LTO")?;
                 ModuleCodegen::new_regular(name, module)
             }
@@ -496,19 +547,33 @@ fn fat_inner(
     let first = local.first().ok_or("missing local LTO module")?;
     let stem = first.name.clone();
     let objects = dependencies(paths, &mut index, first.module_llvm.module.target_config())?;
-    let mut inputs = Vec::new();
+    let mut compiled = Vec::new();
     for mut m in local {
         optimize(&mut m.module_llvm, &index)?;
-        let compiled = AotDriver::codegen(c, &sess.prof, emitter, m, &c.module_config);
-        inputs.push(compiled.object.ok_or("missing Cranelift object")?);
-        inputs.extend(compiled.global_asm_object);
+        compiled.push(AotDriver::codegen(
+            c,
+            &sess.prof,
+            emitter,
+            m,
+            &c.module_config,
+        ));
     }
     for (i, bytes) in objects.into_iter().enumerate() {
-        inputs.push(
-            native(c, format!("{stem}.upstream.{i}"), &bytes)?
-                .object
-                .unwrap(),
-        );
+        compiled.push(native(c, format!("{stem}.upstream.{i}"), &bytes)?);
+    }
+    // The fat callback has a single return slot. A relocatable merge would
+    // discard the per-unit DWO paths, or the objects themselves in single
+    // mode. Preserve the optimized objects for rustc's final link and DWP.
+    if c.split_debuginfo != rustc_target::spec::SplitDebuginfo::Off {
+        let first = compiled.remove(0);
+        let key = FatScope::key(sess).ok_or("missing split DWARF LTO session")?;
+        FAT.lock().unwrap().get_mut(&key).unwrap().split_objects = compiled;
+        return Ok(first);
+    }
+    let mut inputs = Vec::new();
+    for m in compiled {
+        inputs.push(m.object.ok_or("missing Cranelift object")?);
+        inputs.extend(m.global_asm_object);
     }
     let output = c
         .output_filenames
@@ -557,6 +622,7 @@ impl Buffer {
                 .unwrap()
                 .get_mut(&key)
                 .expect("active incremental CLIF fat LTO session")
+                .inputs
                 .insert(name, module);
             assert!(previous.is_none());
             return Self {

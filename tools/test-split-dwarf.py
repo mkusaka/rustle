@@ -29,14 +29,31 @@ def run(*args):
                           text=True, capture_output=True).stdout
 
 
-for version, mode, kind in product((2, 3, 4, 5), ("unpacked", "packed"), ("split", "single")):
+modes = ("unpacked", "packed")
+kinds = ("split", "single")
+cases = list(product((2, 3, 4, 5), modes, kinds, (None,)))
+cases.extend(product((5,), modes, kinds, ("thin", "fat")))
+for version, mode, kind, lto in cases:
     addr = "DW_AT_GNU_addr_base" if version < 5 else "DW_AT_addr_base"
     opcode = "DW_OP_GNU_addr_index" if version < 5 else "DW_OP_addrx"
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        (root / "split_probe.rs").write_text(source)
-        run(*cmd, f"-Cdwarf-version={version}", f"-Csplit-debuginfo={mode}", f"-Zsplit-dwarf-kind={kind}",
-            "split_probe.rs", "-o", "probe")
+        flags = [*cmd, f"-Cdwarf-version={version}", f"-Csplit-debuginfo={mode}",
+                 f"-Zsplit-dwarf-kind={kind}"]
+        program = source
+        if lto:
+            # Exercise a referenced upstream CU and an imported CLIF leaf.
+            (root / "dep.rs").write_text("""
+#[unsafe(no_mangle)]
+pub extern "C" fn split_plus(x: u64) -> u64 { x + 1 }
+#[inline(never)]
+pub fn keep(x: u64) -> u64 { x - 1 }
+""")
+            run(*flags, "-O", "--crate-type=rlib", "-Clinker-plugin-lto", "dep.rs")
+            flags.extend(("-O", "--extern", "dep=libdep.rlib", f"-Clto={lto}", "-Cincremental=cache"))
+            program = program.replace("v + 1", "dep::split_plus(dep::keep(v)) + 1")
+        (root / "split_probe.rs").write_text(program)
+        run(*flags, "split_probe.rs", "-o", "probe")
         run("./probe")
         skeleton = run("readelf", "-wN", "-wi", "--dwarf-depth=1", "probe")
         expected = ids.findall(skeleton)
@@ -57,6 +74,10 @@ for version, mode, kind in product((2, 3, 4, 5), ("unpacked", "packed"), ("split
             files = list(root.glob("*.dwo" if kind == "split" else "*.o"))
             units = []
             for path in files:
+                # The original per-unit file is what the skeleton references.
+                # Skip temporary copies extracted from upstream archives.
+                if lto and ".upstream." in path.name:
+                    continue
                 info = run("readelf", "-wN", "-wi", path)
                 if ".debug_info.dwo" in info:
                     units.append(info.split(".debug_info.dwo", 1)[1].split("Contents of the ", 1)[0])

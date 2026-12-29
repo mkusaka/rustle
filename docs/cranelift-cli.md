@@ -337,8 +337,14 @@ the participating Rust objects. Other functions and
 `#[inline(never)]` definitions retain their native implementations.
 There is no interprocedural optimization between precompiled dependencies.
 
-Thin mode emits separate objects. Fat mode merges the objects with
-`ld.bfd -r`. Both modes require native ELF inputs and split DWARF disabled.
+Both modes require native ELF inputs. Thin mode emits separate objects.
+Fat mode normally merges optimized objects with `ld.bfd -r`. With packed or
+unpacked split DWARF, it preserves each optimized object and its debug
+file for the final link. For packed single-file DWARF, GNU `objcopy`
+removes duplicate DWO sections from temporary copies of upstream objects.
+The packager reads the original debug units from their rlibs. If the
+build also produces a static library, its archive retains these debug
+units as separate members.
 Final links support executables and, with `(rustle-lto-ffi-v1)`, C-facing
 `staticlib` and `cdylib` outputs. Rust `dylib` LTO, explicit plugin paths
 and LLVM bitcode inputs are unsupported.

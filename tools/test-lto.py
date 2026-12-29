@@ -89,8 +89,17 @@ extern uint64_t rustle_answer(uint64_t);
 int main(void) { return rustle_answer(5) != 48; }
 """)
     for mode in ("thin", "fat"):
-        subprocess.run([*cmd, "--crate-type=staticlib,cdylib", "--extern", "dep=libdep.rlib",
+        split = ["-g", "-Csplit-debuginfo=packed", "-Zsplit-dwarf-kind=single"] if mode == "fat" else []
+        if split:
+            subprocess.run([*cmd, *split, "--crate-type=rlib", "-Clinker-plugin-lto", dep],
+                           cwd=tmp, env=env, check=True, timeout=120)
+        subprocess.run([*cmd, *split, "--crate-type=staticlib,cdylib", "--extern", "dep=libdep.rlib",
                         f"-Clto={mode}", api], cwd=tmp, env=env, check=True, timeout=120)
+        if split:
+            members = subprocess.check_output(["gcc-ar", "t", "libapi.a"], cwd=tmp, text=True)
+            if (not any(name.endswith(".dwo") for name in members.splitlines())
+                    or not Path(tmp, "libapi.so.dwp").stat().st_size):
+                raise SystemExit("Missing upstream debug units for simultaneous staticlib and cdylib")
         for suffix in ("a", "so"):
             subprocess.run(["gcc", "-fuse-ld=bfd", caller, f"./libapi.{suffix}", "-lpthread",
                             "-ldl", "-lm", "-o", "caller"], cwd=tmp, check=True, timeout=60)

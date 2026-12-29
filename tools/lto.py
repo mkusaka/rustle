@@ -54,10 +54,9 @@ replace("lib.rs", anchor, anchor + """
                 || !tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Exe)
                 || tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Assembly)
                 || tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Object)
-                || self.config.as_ref().unwrap().jit_mode
-                || tcx.sess.split_debuginfo() != rustc_target::spec::SplitDebuginfo::Off)
+                || self.config.as_ref().unwrap().jit_mode)
         {
-            tcx.dcx().fatal("CLIF LTO requires a bin, cdylib or staticlib link without split DWARF");
+            tcx.dcx().fatal("CLIF LTO requires a bin, cdylib or staticlib link");
         }
 """)
 replace("base.rs", "    func: Function,\n    clif_comments:", "    pub(crate) func: Function,\n    clif_comments:")
@@ -112,10 +111,13 @@ replace("lib.rs", "            Box::new(rustc_codegen_ssa::base::codegen_crate(d
             Box::new((rustc_codegen_ssa::base::codegen_crate(driver::aot::AotDriver, tcx), pending))""")
 splice("lib.rs", "        ongoing_codegen\n            .downcast", "    }\n}", """
         type Job = rustc_codegen_ssa::back::write::OngoingCodegen<driver::aot::AotDriver>;
-        let (job, _pending) = *ongoing_codegen
+        let (job, pending) = *ongoing_codegen
             .downcast::<(Job, Option<driver::aot::lto::FatScope>)>()
             .unwrap();
-        let result = job.join(sess, incr_comp_session, crate_info);
+        let mut result = job.join(sess, incr_comp_session, crate_info);
+        if let Some(pending) = pending {
+            pending.finish(&mut result.0.modules);
+        }
         // Preserve rustc query caching but never publish reusable object
         // work products. Summaries cannot reconstruct a complete CGU.
         if sess.opts.incremental.is_some()
