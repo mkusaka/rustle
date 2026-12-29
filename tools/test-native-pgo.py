@@ -3,12 +3,14 @@ import re
 from pgo import merge
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
 
 compiler, backend = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
 env = dict(os.environ, RUSTC_BOOTSTRAP="1")
+env.pop("RUSTLE_PGO_REPORT", None)
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     source = root / "probe.rs"
@@ -59,6 +61,16 @@ fn main() {
     if any(root.glob("regions.*")) or len(list(reports.glob("regions.*"))) != 1:
         raise SystemExit("Unexpected coverage-only output destination")
 
+    def profile_counts(path, *extra):
+        build = subprocess.run([*cmd, f"-Cprofile-use={path}", *extra],
+                               env=dict(env, RUSTLE_PGO_REPORT="1"), check=True, capture_output=True)
+        rows = [line for line in build.stderr.splitlines() if line.startswith(b"rustle-pgo:")]
+        pattern = rb"rustle-pgo: local=(\d+) matched=(\d+) cold_blocks=(\d+)"
+        counts = [re.fullmatch(pattern, row) for row in rows]
+        if not counts or not all(counts):
+            raise SystemExit("Missing or malformed native profile report")
+        return tuple(sum(int(m[i]) for m in counts) for i in (1, 2, 3))
+
     for direction, args in (("jle", []), ("jg", ["negative"])):
         folder = root / direction
         folder.mkdir()
@@ -66,12 +78,35 @@ fn main() {
             subprocess.run([training, *args], env=dict(env, RUSTLE_PGO_DIR=str(folder)), check=True)
         profile = folder / "profile"
         merge(folder, profile)
-        subprocess.run([*cmd, f"-Cprofile-use={profile}"], env=env, check=True)
+        if direction == "jle":
+            local, matched, cold = profile_counts(profile)
+            if not (0 < matched <= local and cold > 0):
+                raise SystemExit("Expected matching native profile and cold blocks")
+        else:
+            silent = subprocess.run([*cmd, f"-Cprofile-use={profile}"], env=env,
+                                    check=True, capture_output=True)
+            if b"rustle-pgo:" in silent.stderr:
+                raise SystemExit("Unexpected native profile report")
         for test in ([], ["negative"]):
             subprocess.run([exe, *test], check=True)
         asm = subprocess.check_output(["objdump", "--disassemble=choose", exe], text=True)
         if "lock add" in asm or not re.search(rf"\b{direction}\b", asm):
             raise SystemExit(f"Unexpected branch layout: {asm}")
+    # A flat profile still matches even though it has no cold blocks.
+    flat = root / "flat.pgo"
+    records = struct.iter_unpack("<QQQ", profile.read_bytes()[8:])
+    flat.write_bytes(b"RUSTPGO1" + b"".join(struct.pack("<QQQ", key, block, 1)
+                                            for key, block, _ in records))
+    local, matched, cold = profile_counts(flat)
+    if not (0 < matched <= local and cold == 0):
+        raise SystemExit("A matching flat profile was reported as stale")
+    # Changing the crate name invalidates all local keys. This is a
+    # diagnostic only and must not prevent compiling or running.
+    local, matched, cold = profile_counts(profile, "--crate-name", "untrained")
+    if not local or matched or cold:
+        raise SystemExit("Unexpected matches for an untrained crate")
+    subprocess.run([exe], check=True)
+
     profile.write_bytes(b"RUSTPGO1bad")
     bad = subprocess.run([*cmd, f"-Cprofile-use={profile}"], env=env, capture_output=True)
     if bad.returncode == 0 or b"Malformed Rustle profile" not in bad.stderr:

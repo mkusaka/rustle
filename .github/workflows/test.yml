@@ -81,7 +81,9 @@ jobs:
           export RUSTLE_BACKEND="$PWD/crates/backend/target/release/librustc_codegen_rustle.so"
           export RUSTLE_SYSROOT="$PWD/target/sysroot"
           python3 tools/verify-cranelift.py --fetch --compare
-          PATH="$RUNNER_TEMP:$PATH" PYTHONPATH=tests python3 -m unittest -v test_cranelift_cli test_nextest_cli
+          PATH="$RUNNER_TEMP:$PATH" PYTHONPATH=tests python3 -m unittest -v \
+            test_cranelift_cli test_nextest_cli test_hosted_references.QuickBoolReferences \
+            test_cast_matrix
   portable:
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ (inputs.reseed || github.ref == 'refs/heads/ci/reseed' || github.ref == 'refs/heads/ci/reseed-std' || startsWith(github.ref, 'refs/heads/ci/portable-seed-') || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/ci/first-clif-')) && 360 || (github.ref == 'refs/heads/ci/optimized' || startsWith(github.ref, 'refs/heads/ci/perf-')) && 180 || 90 }}

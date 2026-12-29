@@ -3,6 +3,17 @@
 #[derive(Default)]
 pub(crate) struct NativeProfile {
     cold: std::collections::HashSet<(u64, u64)>,
+    report: Option<ProfileReport>,
+}
+
+// Each CGU lowers its own functions sequentially. Count local instances
+// only, so shared dependency code cannot hide a stale application profile.
+#[derive(Default)]
+struct ProfileReport {
+    trained: std::collections::HashMap<u64, u64>,
+    local: std::cell::Cell<usize>,
+    matched: std::cell::Cell<usize>,
+    cold_blocks: std::cell::Cell<usize>,
 }
 
 impl NativeProfile {
@@ -47,14 +58,32 @@ impl NativeProfile {
             let max = peak.entry(key).or_insert(0);
             *max = (*max).max(count);
         }
-        Self {
-            cold: values
-                .into_iter()
-                .filter_map(|((key, bb), hits)| {
-                    (bb != 0 && peak[&key] >= 100 && hits.saturating_mul(100) < peak[&key])
-                        .then_some((key, bb))
-                })
-                .collect(),
+        let cold = values
+            .into_iter()
+            .filter_map(|((key, bb), hits)| {
+                (bb != 0 && peak[&key] >= 100 && hits.saturating_mul(100) < peak[&key])
+                    .then_some((key, bb))
+            })
+            .collect();
+        let report = (std::env::var("RUSTLE_PGO_REPORT").as_deref() == Ok("1")).then(|| {
+            ProfileReport {
+                trained: peak,
+                ..Default::default()
+            }
+        });
+        Self { cold, report }
+    }
+
+    pub(crate) fn emit_report(&self) {
+        if let Some(report) = &self.report
+            && report.local.get() > 0
+        {
+            eprintln!(
+                "rustle-pgo: local={} matched={} cold_blocks={}",
+                report.local.get(),
+                report.matched.get(),
+                report.cold_blocks.get()
+            );
         }
     }
 }

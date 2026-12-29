@@ -1,4 +1,4 @@
-"""Check the LLVM caller and Quick callee agree on reference and field layout."""
+"""Check the hosted caller and Quick callee agree on reference and field layout."""
 import json
 import os
 from pathlib import Path
@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
-from test_hosted import requires_llvm
+from test_hosted import ROOT, requires_llvm
 from test_mixed_abi import ADAPTER, BACKEND, NIGHTLY
 
 
@@ -145,6 +145,89 @@ class HostedReferences(unittest.TestCase):
 
     def test_unsupported_calling_conventions_stay_with_llvm(self):
         self.compare(NEGATIVE, 0, 0)
+
+
+@unittest.skipUnless(ADAPTER and BACKEND.is_file(), "build Rustle backend and adapter")
+class QuickBoolReferences(unittest.TestCase):
+    # The stock compiler is only the control. This test does not require
+    # Rustle to be built with the optional LLVM backend.
+    SOURCE = """
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Flags(u8, bool, u8);
+
+#[inline(never)]
+fn mix(p: &mut Flags, q: &bool, x: bool) -> u64 {
+    p.1 = !((p.1 & *q) ^ x);
+    (p.1 | *q) as u64
+}
+
+fn main() {
+    use std::hint::black_box;
+    for bits in 0u8..8 {
+        let mut p = Flags(0xa5, black_box(bits & 1 != 0), 0x5a);
+        let q = Flags(0xc3, black_box(bits & 2 != 0), 0x3c);
+        let result = mix(&mut p, &q.1, black_box(bits & 4 != 0));
+        // Inspect the stored byte directly, before a typed bool load
+        // could mask noncanonical high bits. repr(C) has no padding here.
+        let dst = black_box(std::ptr::addr_of!(p)).cast::<[u8; 3]>();
+        let src = black_box(std::ptr::addr_of!(q)).cast::<[u8; 3]>();
+        let [a, b, c] = unsafe { dst.read() };
+        let [d, e, f] = unsafe { src.read() };
+        println!("{a} {b} {c} {d} {e} {f} {result}");
+    }
+}
+"""
+
+    def test_bool_field_store_and_widen(self):
+        expected = []
+        for bits in range(8):
+            p, q, x = (bool(bits & mask) for mask in (1, 2, 4))
+            stored = int((p and q) == x)
+            expected.append(f"165 {stored} 90 195 {int(q)} 60 {int(stored or q)}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src/main.rs").write_text(self.SOURCE)
+            (root / "Cargo.toml").write_text(
+                '[package]\nname="bool_fields"\nversion="0.1.0"\nedition="2024"\n[workspace]\n')
+            env = {k: v for k, v in os.environ.items()
+                   if not k.startswith(("RUSTLE_", "RUSTC", "CARGO_BUILD_", "CARGO_PROFILE_"))
+                   and k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR")}
+            if not os.getenv("RUSTLE_CLIF_BACKEND"):
+                sysroot = subprocess.check_output(["rustc", NIGHTLY, "--print", "sysroot"],
+                                                  env=env, text=True).strip()
+                if not list(Path(sysroot).glob("lib/rustlib/*/codegen-backends/librustc_codegen_cranelift*.so")):
+                    self.skipTest("install the matching Cranelift component")
+            clif = dict(env, PATH=str(ROOT / "bin") + os.pathsep + env["PATH"],
+                        RUSTLE_ENGINE="cranelift", RUSTLE_TRACE="1",
+                        RUSTLE_BACKEND=str(BACKEND.resolve()),
+                        RUSTLE_MIR_ADAPTER=str(Path(ADAPTER).resolve()))
+            for key in ("RUSTLE_SYSROOT", "RUSTLE_CLIF_BACKEND"):
+                if os.getenv(key):
+                    clif[key] = str(Path(os.environ[key]).resolve())
+            for level in (0, 3):
+                with self.subTest(level=level):
+                    flags = [f"-Copt-level={level}", "-Ccodegen-units=1", "-Clto=off", "-Cpanic=abort"]
+                    result = subprocess.run(["cargo", NIGHTLY, "rustle", "run", "--offline"],
+                                            cwd=root, env=dict(clif, RUSTFLAGS=" ".join(flags)),
+                                            text=True, capture_output=True, timeout=120)
+                    self.assertEqual(result.returncode, 0,
+                                     "Cranelift run failed" if env.get("CI") else result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), expected)
+                    trace, = [json.loads(line[8:]) for line in result.stderr.splitlines()
+                              if line.startswith("rustle: {")]
+                    self.assertEqual(trace["backend"], "cranelift")
+                    self.assertFalse(trace["llvm"] or trace["llvm_items"])
+                    self.assertGreater(trace["cranelift_items"], 0)
+                    self.assertEqual(trace["rattle_functions"], 1)
+                    subprocess.run(["rustc", NIGHTLY, "--edition=2024", "src/main.rs", *flags,
+                                    "-o", "control"], cwd=root, env=env, capture_output=True,
+                                   check=True, timeout=90)
+                    control = subprocess.check_output([root / "control"], cwd=root, env=env,
+                                                      text=True, timeout=10)
+                    self.assertEqual(result.stdout, control)
 
 
 @unittest.skipUnless(ADAPTER, "build Rustle adapter")

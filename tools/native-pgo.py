@@ -20,6 +20,8 @@ for flag, check in [("generate", "cg.profile_generate.enabled()"), ("use", "cg.p
 anchor = "    let mut constant_pool = crate::constant::Pool::default();"
 change("driver/aot.rs", anchor,
        anchor + "\n    let profile = crate::base::NativeProfile::load(tcx, &mut module.module);")
+anchor = "    crate::main_shim::maybe_create_entry_wrapper("
+change("driver/aot.rs", anchor, "    profile.emit_report();\n" + anchor)
 for name, arg, extra in [("driver/aot.rs", "                    &mut constant_pool,", "&profile"),
                          ("driver/jit.rs", "            &mut crate::constant::Pool::default(),", "&Default::default()"),
                          ("base.rs", "    pool: &mut crate::constant::Pool,", "profile: &NativeProfile")]:
@@ -29,7 +31,14 @@ change("base.rs", "start_block: Block) {\n    let arg_uninhabited", "start_block
 anchor = "    let reachable_blocks = traversal::mono_reachable_as_bitset(fx.mir, fx.tcx, fx.instance);"
 change("base.rs", anchor, anchor + """
     let generate = fx.tcx.sess.opts.cg.profile_generate.enabled();
-    let key = (generate || !profile.cold.is_empty()).then(|| profile_key(fx));""")
+    let report = profile.report.as_ref().filter(|_| fx.instance.def_id().is_local());
+    let key = (generate || !profile.cold.is_empty() || report.is_some()).then(|| profile_key(fx));
+    if let (Some(report), Some(key)) = (report, key) {
+        report.local.set(report.local.get() + 1);
+        if report.trained.contains_key(&key) {
+            report.matched.set(report.matched.get() + 1);
+        }
+    }""")
 anchor = "        fx.bcx.ins().nop();\n        for stmt"
 change("base.rs", anchor, """        if let Some(key) = key {
             let index = bb.index() as u64;
@@ -37,6 +46,9 @@ change("base.rs", anchor, """        if let Some(key) = key {
                 profile_counter(fx, key, index);
             } else if !bb_data.is_cleanup && profile.cold.contains(&(key, index)) {
                 fx.bcx.set_cold_block(block);
+                if let Some(report) = report {
+                    report.cold_blocks.set(report.cold_blocks.get() + 1);
+                }
             }
         }
 """ + anchor)

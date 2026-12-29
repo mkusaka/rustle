@@ -694,3 +694,12 @@ has at least 100 hits, Cranelift marks non-entry blocks with fewer than
 layout. Function and control-flow hashes are hints, so retrain after
 source changes. This only affects code layout. LLVM profdata, sampling
 and value profiling remain unsupported.
+
+Set `RUSTLE_PGO_REPORT=1` during profile use to check whether the training
+data matches the code being compiled. Each rebuilt codegen unit with local
+functions prints a line such as `rustle-pgo: local=12 matched=10 cold_blocks=3`.
+`local` counts local function instances considered for profiling, `matched`
+counts those with a training key, and `cold_blocks` counts applied layout
+hints for those functions. A flat profile can match without marking any
+blocks cold. Zero matches can indicate new code or stale data. The build
+still succeeds. Cached Cargo artifacts produce no new report.
