@@ -74,6 +74,8 @@ def lcov(folder):
 
 
 def main():
+    from native_flags import instrument
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-o", type=Path, required=True, help="new LCOV file")
     parser.add_argument("--level", choices=("block", "branch", "condition"),
@@ -93,10 +95,8 @@ def main():
         flags = ["-Cinstrument-coverage", "-Zno-profiler-runtime", f"-Clink-arg={collector}"]
         if args.level:
             flags.append(f"-Zcoverage-options={args.level}")
-        if extra := os.environ.get("CARGO_ENCODED_RUSTFLAGS"):
-            flags.insert(0, extra)
-        env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags),
-                   RUSTLE_COVERAGE_DIR=str(folder))
+        env = dict(os.environ, RUSTLE_COVERAGE_DIR=str(folder))
+        instrument(env, flags)
         if code := subprocess.call(command, env=env):
             raise SystemExit(code)
         report = "\n".join(lcov(folder)) + "\n"

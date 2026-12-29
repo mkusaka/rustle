@@ -23,6 +23,8 @@ def merge(folder, output):
 
 
 def main():
+    from native_flags import instrument
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("generate", "use"))
     parser.add_argument("profile", type=Path)
@@ -52,9 +54,7 @@ def main():
                 parser.error("expected a native RUSTPGO1 profile")
             flags.extend([f"-Cprofile-use={path}", "--cfg",
                           "rustle_pgo_" + hashlib.sha256(data).hexdigest()])
-        if extra := env.get("CARGO_ENCODED_RUSTFLAGS"):
-            flags.insert(0, extra)
-        env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
+        instrument(env, flags)
         if code := subprocess.call(args.command, env=env):
             raise SystemExit(code)
         if generate:

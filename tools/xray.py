@@ -27,6 +27,8 @@ def events(stream):
 
 
 def main():
+    from native_flags import instrument
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-o", type=Path, required=True, help="new JSON trace file")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="-- cargo +rustle test")
@@ -44,16 +46,8 @@ def main():
         subprocess.run(["gcc", "-fPIC", "-O2", "-c", Path(__file__).with_suffix(".c"),
                         "-o", collector], check=True)
         flags = ["--cfg=rustle_native_trace", f"-Clink-arg={collector}"]
-        # Doctest binaries may link instrumented rlibs. Cargo sends them
-        # rustdoc flags separately from the flags used to build the library.
-        docs = os.environ.get("CARGO_ENCODED_RUSTDOCFLAGS")
-        if docs is None:
-            docs = "\x1f".join(os.environ.get("RUSTDOCFLAGS", "").split())
-        docflags = "\x1f".join(([docs] if docs else []) + flags)
-        if extra := os.environ.get("CARGO_ENCODED_RUSTFLAGS"):
-            flags.insert(0, extra)
-        env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags),
-                   CARGO_ENCODED_RUSTDOCFLAGS=docflags, RUSTLE_TRACE_FILE=str(raw))
+        env = dict(os.environ, RUSTLE_TRACE_FILE=str(raw))
+        instrument(env, flags)
         if code := subprocess.call(command, env=env):
             raise SystemExit(code)
         if not raw.stat().st_size:

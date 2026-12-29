@@ -205,7 +205,7 @@ python3 tools/coverage.py --level branch -o branches.info -- cargo +rustle test 
 ```
 
 The runner builds a small collector with GCC and passes
-`-Cinstrument-coverage -Zno-profiler-runtime` to target crates. The patched
+`-Cinstrument-coverage -Zno-profiler-runtime` to target crates and doctest binaries. The patched
 compiler emits atomic counters for MIR source regions. Each normally
 exiting test process writes a private file. The runner sums counts for
 identical regions and uses the highest region count on each line for LCOV.

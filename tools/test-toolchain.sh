@@ -125,7 +125,28 @@ binary=$(artifact)
 gcc-nm -u "$binary" >imports
 grep -Fq __fentry__ imports
 "$binary"
-for log in default-log run-log test-log coverage-log pgo-generate-log pgo-use-log instrument-log fentry-log; do
+# Doctests use a separate rustdoc invocation. Their collector must see
+# the same instrumented rlib and count calls from the test executable.
+cat >src/lib.rs <<'RS'
+/// ```
+/// for i in 1..=500 { assert_eq!(toolchain_test::number(i), i * 3); }
+/// ```
+#[inline(never)]
+pub fn number(value: i32) -> i32 {
+    if value > 0 {
+        value * 3
+    } else {
+        value - 10
+    }
+}
+RS
+LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" \
+    python3 "$repo/tools/coverage.py" --level branch -o "$tmp/doc.info" -- \
+    cargo +rustle test --doc --offline >stdout 2>doc-log
+grep -Fq '1 passed; 0 failed' stdout
+grep -Fxq 'BRDA:6,0,0,500' "$tmp/doc.info"
+grep -Fxq 'BRDA:6,0,1,0' "$tmp/doc.info"
+for log in doc-log default-log run-log test-log coverage-log pgo-generate-log pgo-use-log instrument-log fentry-log; do
     grep -Fq '"backend":"cranelift"' "$log"
     grep -Fq '"llvm":false' "$log"
     grep -Fq '"llvm_items":0' "$log"
