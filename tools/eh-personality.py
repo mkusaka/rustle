@@ -13,6 +13,14 @@ def replace(old, new):
     text = text.replace(old, new)
 
 
+# Ohm's constructor predates the personality parameter. Bind its fixed
+# symbol locally so both plain and lazy CIEs can share the same helper.
+legacy = "pub(crate) fn new(module: &mut dyn Module, pic_eh_frame: bool) -> Self {"
+if legacy in text:
+    replace('"rust_eh_personality",', 'eh_personality,')
+    replace('"DW.ref.rust_eh_personality"', '&format!("DW.ref.{eh_personality}")')
+    replace(legacy, legacy + '\n        let eh_personality = "rust_eh_personality";')
+
 replace("    cie_id: Option<CieId>,", """    cie_id: Option<CieId>,
     eh_cie_id: Option<CieId>,
     eh_personality: String,

@@ -2,6 +2,9 @@
 # Check the staged Ohm driver and backend in the same private workspace.
 set -euo pipefail
 driver=0
+if [[ ${GITHUB_ACTIONS:-} == true && ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-* ]]; then
+    driver=1
+fi
 if [[ ${1:-} == --driver ]]; then
     driver=1
     shift
@@ -23,9 +26,15 @@ if [[ -n ${RUSTLE_HOST_SEED:-} ]]; then
 else
     sysroot=$(rustc +nightly-2026-11-13 --print sysroot)
     plugin=$(realpath -e "${RUSTLE_STAGE0_CLIF:-$tools/../target/tools/librustc_codegen_cranelift.so}")
+    export RUSTLE_STAGE0_CLIF="$plugin"
     rustle_use_stage0_clif "$sysroot" "$plugin"
 fi
 cd "$work"
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR RUSTC_OVERRIDE_VERSION_STRING
+export GIT_CEILING_DIRECTORIES="$work"
+"$tools/test-ohm-sysroot.sh"
+python3 "$tools/../tests/test_ohm_plugin.py"
+python3 "$tools/../tests/test_ohm_library.py"
 # A docs workspace must not inherit compiler-only feature resolution.
 OHM_SOURCE="$src" python3 "$tools/../tests/test_ohm_relink.py"
 python3 "$tools/stage-ohm-rustdoc.py" "$src" "$work/docs"
@@ -67,6 +76,7 @@ python3 "$tools/host-asm.py" compiler-src/compiler --ohm-1.100.0-18
 python3 "$tools/host-bitcode.py" compiler-src/compiler
 python3 "$tools/stage-clif.py" --ohm-1.100.0-18 compiler-src/compiler/rustc_codegen_cranelift
 cp "$tools/ohm-host.lock" compiler-src/Cargo.lock
+python3 "$tools/stage-ohm-plugin.py" compiler-src
 unset RUSTFLAGS RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_TARGET
 unset CFG_DEFAULT_LINKER CFG_DISABLE_UNSTABLE_FEATURES CFG_DEFAULT_NEXT_SOLVER_GLOBALLY CFG_DEFAULT_POLONIUS_NEXT CFG_DEFAULT_LINKER_SELF_CONTAINED_LLD_CC
 export CARGO_TARGET_DIR="$work/target" CARGO_BUILD_BUILD_DIR="$work/target"
@@ -80,17 +90,16 @@ cargo=(rustle_with_gnu_tools "$host" "$sysroot/bin/cargo")
 "${cargo[@]}" metadata --locked --format-version 1 --manifest-path docs/Cargo.toml --filter-platform "$host" >/dev/null
 args=(--manifest-path compiler-src/Cargo.toml --locked --features rustc_codegen_cranelift/unwinding,rustc_codegen_cranelift/inline_asm_sym)
 "${cargo[@]}" metadata "${args[@]}" --format-version 1 --filter-platform "$host" | python3 "$tools/stage-codegen.py"
-"${cargo[@]}" check --keep-going "${args[@]}" -j "${JOBS:-3}" -p rustc-main -p rustc_codegen_cranelift
-
 if (( !driver )); then
+    "${cargo[@]}" check --keep-going "${args[@]}" -j "${JOBS:-3}" -p rustc-main -p rustc_codegen_cranelift -p rustc_codegen_rustle
     echo "Checked the Ohm driver and backend sources. No host was built."
     exit 0
 fi
-"${cargo[@]}" build "${args[@]}" -j "${JOBS:-3}" -p rustc-main -p rustc_codegen_cranelift
+"${cargo[@]}" build "${args[@]}" -j "${JOBS:-3}" -p rustc-main -p rustc_codegen_cranelift -p rustc_codegen_rustle
 out="$work/target/debug"
 root="$work/driver"
 lib="$root/lib/rustlib/$host"
-mkdir -p "$lib/lib" "$lib/codegen-backends" "$root/bin"
+mkdir -p "$work/compiler-lib" "$lib/lib" "$lib/codegen-backends" "$root/bin"
 ln "$out/rustc-main" "$root/bin/rustc"
 plugin="$lib/codegen-backends/librustc_codegen_cranelift-$CFG_RELEASE.so"
 ln "$out/librustc_codegen_cranelift.so" "$plugin"
@@ -100,9 +109,21 @@ cp "$sysroot/lib/rustlib/$host/lib"/libstd-*.so "$root/lib/"
 shopt -s nullglob
 for path in "$out"/build/*/*/out/lib*.{rmeta,so}; do
     [[ $path == */librustc_codegen_cranelift* ]] && continue
-    ln "$path" "$lib/lib/"
+    ln "$path" "$work/compiler-lib/"
 done
 shopt -u nullglob
-ln "$lib/lib"/librustc_driver*.so "$root/lib/"
+ln "$work/compiler-lib"/librustc_driver*.so "$root/lib/"
 "$tools/smoke-ohm-host.sh" --driver-only "$root"
 LD_LIBRARY_PATH="$root/lib:$lib/lib" "$root/bin/rustc" -vV >"$plugin.rustc-version"
+python3 "$tools/stage-ohm-plugin.py" --verify "$root" "$out"
+library="$root/lib/rustlib/src/rust/library"
+python3 "$tools/stage-ohm-library.py" "$src" "$library" --cargo "$sysroot/bin/cargo" --fetch
+python3 "$tools/../tests/check-ohm-library.py" "$src" "$library" --cargo "$sysroot/bin/cargo"
+"$tools/build-ohm-sysroot.sh" "$root" "$sysroot" "$work/ohm-std"
+for path in "$work/ohm-std/lib/rustlib/$host/lib/"*; do
+    ln "$path" "$lib/lib/"
+done
+ln "$work/ohm-std/rustle-sysroot.json" "$root/"
+"$tools/smoke-ohm-host.sh" "$root"
+RUSTLE_HOST_SEED="$sysroot" RUSTLE_OHM_PRIVATE="$work/compiler-lib" \
+    "$tools/build-ohm-rustdoc.sh" "$work/docs" "$root" "$sysroot/bin/cargo"

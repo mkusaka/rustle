@@ -90,11 +90,23 @@ def patch(root):
     output = replace(output, "hdr.sh_flags(endian).0", "hdr.sh_flags(endian)")
     dwarf = replace(debug.read_text(), "*sh_flags |= object::elf::SHF_EXCLUDE;",
                     "*sh_flags |= u64::from(object::elf::SHF_EXCLUDE);")
+    regs = replace(regs, "fx.tcx, fx.typing_env(), def_id, fn_args.no_bound_vars().unwrap(),",
+                   "fx.tcx, rustc_middle::ty::layout::HasTypingEnv::typing_env(fx), "
+                   "def_id, fn_args.no_bound_vars().unwrap(),")
+    output = replace(output, "lo: rustc_span::BytePos(0),\n        hi: rustc_span::BytePos(0),",
+                     "span: rustc_span::DUMMY_SP,")
+    lto = src / "driver/aot/lto.rs"
+    links = replace(lto.read_text(), "rmeta_link::read_from_data(&data, path, false)",
+                    "rmeta_link::read_from_data(&data, path)")
     data = sections(unwind.read_text())
+    data = replace(data, "total.next_multiple_of(code.min_alignment)",
+                   "total.next_multiple_of(code.alignment)")
+    data = replace(data, "module.define_function_bytes(id, u64::from(code.min_alignment),",
+                   "module.define_function_bytes(id, u64::from(code.alignment),")
     base = src / "base.rs"
     spans = coverage(base.read_text())
     for dest, source in ((abi, arguments(regs)), (aot, output), (debug, dwarf),
-                         (unwind, data), (base, spans)):
+                         (unwind, data), (base, spans), (lto, links)):
         dest.write_text(source)
 
 

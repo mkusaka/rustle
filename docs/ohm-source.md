@@ -1,5 +1,44 @@
 # Building the Ohm compiler from source
 
+This is an experimental port for x86-64 GNU/Linux. The regular
+[Ohm Cargo route](host.md) runs the Rustle compiler. This workspace
+builds the fork's driver and backend against the same compiler crates.
+The released Ohm driver and the upstream Rustle plugin have different ABIs.
+
+## Checking a clean workspace
+
+From a checkout with the [pinned nightly and compiler components](host.md),
+use new output directories for each run.
+
+```sh
+tools/fetch-ohm-source.sh target/ohm-src
+tools/build-cranelift.sh
+tools/check-ohm-build.sh target/ohm-src target/ohm-check
+```
+
+The first command checks the archive digest before extraction. The next
+step builds the Rustle backend for the nightly driver. When a validated
+Rustle host is already available, set `RUSTLE_HOST_SEED` to its root
+and omit `tools/build-cranelift.sh`. The nightly route loads LLVM during
+bootstrap. The host seed route checks the seed binaries and their
+dynamic dependencies before use.
+
+The default build checks the driver and backend with Cargo. It also resolves
+rustdoc in a separate workspace. It does not install a compiler. To link the
+driver and run a native object test without a target standard library, use
+
+```sh
+tools/check-ohm-build.sh --driver target/ohm-src target/ohm-build
+```
+
+This places the compiler under `target/ohm-build/driver`. The compiler
+process uses the seed's runtime library. Target code still requires a
+standard library built with the fork. The driver probe checks dynamic
+dependencies, requires Cranelift as the default backend, rejects an
+explicit LLVM request and runs a Rust function called from C.
+
+## Source inputs
+
 The source check uses Python 3.11+ and a local Git object database or
 an unpacked archive. It reads [Ohm 1.100.0-18](https://github.com/astral-experiments/ohm-rust/tree/0b38077174b1df40ae83c6f02897361f5af1d321)
 by commit, even when another branch is checked out. No development

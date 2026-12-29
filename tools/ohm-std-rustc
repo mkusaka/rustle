@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# The explicit --target on the sysroot build separates target crates
+# from host build scripts even though the two triples are identical.
+set -euo pipefail
+target=
+pending=0
+seen=0
+for arg; do
+    if (( pending )); then
+        target=$arg
+        pending=0
+    else
+        case $arg in
+            --target|--target=*)
+                seen=$((seen + 1))
+                if [[ $arg == --target ]]; then pending=1; else target=${arg#--target=}; fi
+                ;;
+            *codegen_backend*) echo 'Conflicting codegen backend' >&2; exit 1 ;;
+        esac
+    fi
+done
+if (( pending || seen > 1 )) || [[ $seen == 1 && $target != x86_64-unknown-linux-gnu ]]; then
+    echo 'Unexpected Ohm sysroot target' >&2
+    exit 1
+fi
+if [[ -n $target ]] || { (( $# == 1 )) && [[ $1 == -vV || $1 == --version || $1 == -V ]]; }; then
+    root=${RUSTLE_OHM_STD_DRIVER:?}
+    export LD_LIBRARY_PATH="$root/lib"
+else
+    root=${RUSTLE_OHM_STD_SEED:?}
+    export LD_LIBRARY_PATH="${RUSTLE_OHM_SEED_LIBS:?}"
+    export RUSTLE_BUILD_CLIF="${RUSTLE_OHM_SEED_BACKEND:?}"
+fi
+exec "${RUSTLE_OHM_STD_TOOLS:?}/clif-rustc" "$root/bin/rustc" "$@"
