@@ -209,6 +209,16 @@ fn main() {
     std::hint::black_box(both(false, true));
     std::hint::black_box(both(true, false));
     std::hint::black_box(both(true, true));
+    std::hint::black_box(pred(None, true));
+    std::hint::black_box(pred(Some(false), false));
+    std::hint::black_box(pred(Some(false), true));
+    std::hint::black_box(pred(Some(true), false));
+}
+#[inline(never)]
+fn pred(value: Option<bool>, b: bool) -> bool {
+    let Some(v) = value else { return false; };
+    if !v || b { return true; }
+    false
 }
 """
     (root / "lazy.rs").write_text(lazy)
@@ -225,13 +235,17 @@ fn main() {
             raise SystemExit("Unexpected lazy condition source")
         actual = []
         for edge in spans[0]["branches"]:
-            if edge["start_line"] != 3 or edge["end_line"] != 3:
-                raise SystemExit("Unexpected lazy condition line")
-            operand = lazy.splitlines()[2].encode()[edge["start_byte"]:edge["end_byte"]]
-            actual.append((operand, edge["true_hits"], edge["false_hits"]))
-        expected = [(b"a", 2, 1)]
+            line = edge["start_line"]
+            if edge["end_line"] != line:
+                raise SystemExit("Unexpected multiline condition")
+            operand = lazy.splitlines()[line - 1].encode()[edge["start_byte"]:edge["end_byte"]]
+            actual.append((line, operand, edge["true_hits"], edge["false_hits"]))
+        expected = [(3, b"a", 2, 1)]
         if level == "condition":
-            expected.append((b"b", 1, 1))
+            expected.append((3, b"b", 1, 1))
+        # A failed pattern skips both operands. The negation reverses the
+        # value of v, and a true LHS prevents evaluation of the OR's RHS.
+        expected.extend([(17, b"Some(v)", 3, 1), (18, b"!v", 2, 1), (18, b"b", 0, 1)])
         if actual != expected or f"BRF:{2 * len(expected)}" not in report["lcov"](root):
             raise SystemExit(f"Incorrect short-circuit counts for {level} coverage")
 
