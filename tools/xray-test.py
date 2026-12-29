@@ -171,8 +171,19 @@ int main(void) {
         output(*cmd, "--emit=obj,asm", f"-Copt-level={level}")
         output("as", "--64", "--fatal-warnings", "sled.s", "-o", "reassembled.o")
         for obj in ("sled.o", "reassembled.o"):
-            if output("readelf", "-rW", obj).count("R_X86_64_PC64") < 6:
-                raise SystemExit("Missing XRay PC-relative relocations")
+            # Before final GC, require one separate link-ordered v2 map per
+            # instrumented public entry, including the otherwise dead function.
+            functions = {row[7]: row[6] for line in output("readelf", "-sW", obj).splitlines()
+                         if len(row := line.split()) >= 8 and row[3] == "FUNC"}
+            maps = [line.split() for line in output("readelf", "-SW", obj).splitlines()
+                    if "xray_instr_map" in line.split()]
+            relocations = [part for part in output("readelf", "-rW", obj).split("Relocation section ")
+                           if part.startswith("'.relaxray_instr_map'")]
+            expected = {functions[name] for name in ("active", "wide", "discarded")}
+            if (len(maps) != 3 or len(expected) != 3 or {row[-3] for row in maps} != expected
+                    or any(int(row[-6], 16) != 32 or "L" not in row[-4] for row in maps)
+                    or len(relocations) != 3 or any(r.count("R_X86_64_PC64") != 2 for r in relocations)):
+                raise SystemExit(f"Incorrect XRay sections or relocations in {obj} at opt-level={level}")
             output("gcc", "-fuse-ld=bfd", "-pie", "-fPIE", "-Wl,--gc-sections,-z,text",
                    "sled.c", obj, "-o", "probe")
             output("./probe")
@@ -194,5 +205,11 @@ int main(void) {
                 if code[offset:offset + 11] != b"\xeb\x09" + b"\x90" * 9:
                     raise SystemExit("Incorrect XRay function entry")
                 targets.append(pc)
-            if sorted(targets) != sorted([symbols["active"], symbols["wide"]]):
-                raise SystemExit("Unexpected XRay entry, missing adapter or failed section GC")
+            names = ("active", "wide", "inactive", "discarded")
+            counts = [targets.count(symbols.get(name)) for name in names]
+            if counts != [1, 1, 0, 0] or len(targets) != 2 or "discarded" in symbols:
+                raise SystemExit(
+                    f"Unexpected XRay entries in {obj} at opt-level={level}: "
+                    f"{dict(zip(names, counts))}, other={len(targets) - sum(counts)}, "
+                    f"discarded_live={'discarded' in symbols}"
+                )

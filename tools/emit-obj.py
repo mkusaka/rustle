@@ -100,6 +100,10 @@ fn rustle_merge_asm(
     let merged = object.with_extension("merged.o");
     let status = Command::new("ld.bfd")
         .arg("-r")
+        // CLIF gives distinct per-function sections the same name. Keep
+        // them separate so the final link can GC each function and its
+        // SHF_LINK_ORDER records independently after adding assembly.
+        .arg("--unique=.text.subsection")
         .arg("-o")
         .arg(&merged)
         .arg(&object)
