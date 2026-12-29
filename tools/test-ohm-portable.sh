@@ -55,6 +55,8 @@ cargo +ohm -V | grep -q '(ohm-'
 run_ohm() {
     LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" cargo +ohm rustle "$@"
 }
+source "$fixtures/tools/check-shared-std.sh"
+rustle_check_shared_std run_ohm "$product" "$tmp"
 printf 'Hello\n' | run_ohm run --offline --locked \
     --manifest-path "$fixtures/examples/hosted/Cargo.toml" -- 32 >stdout 2>run.log
 grep -Fxq 'hELLO' stdout

@@ -33,18 +33,40 @@ try:
 name = "std_smoke"
 version = "0.1.0"
 edition = "2024"
+[dependencies]
+maker = { path = "maker" }
 """)
         (root / "Cargo.lock").write_text("""version = 4
 [[package]]
+name = "maker"
+version = "0.1.0"
+
+[[package]]
 name = "std_smoke"
 version = "0.1.0"
+dependencies = ["maker"]
+""")
+        (root / "maker/src").mkdir(parents=True)
+        (root / "maker/Cargo.toml").write_text("""[package]
+name = "maker"
+version = "0.1.0"
+edition = "2024"
+[lib]
+proc-macro = true
+""")
+        (root / "maker/src/lib.rs").write_text("""use proc_macro::TokenStream;
+#[proc_macro]
+pub fn six(_: TokenStream) -> TokenStream {
+    "6usize".parse().unwrap()
+}
 """)
         (root / "src/main.rs").write_text("""fn main() {
-    println!("six={}", [2usize, 3].into_iter().product::<usize>());
+    assert_eq!([2usize, 3].into_iter().product::<usize>(), maker::six!());
+    println!("six={}", maker::six!());
 }
 #[test]
 fn works() {
-    assert_eq!([1, 2, 3].iter().sum::<u8>(), 6);
+    assert_eq!([1, 2, 3].iter().sum::<usize>(), maker::six!());
 }
 """)
         # Use the activated Cargo, keep compiler logs private even outside CI,

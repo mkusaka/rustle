@@ -203,6 +203,31 @@ archive into both binaries. GNU tar extracts just the selected files
 from the checksum-verified source archive. Only the LLVM control needs
 the pinned nightly installed in rustup. No default toolchain is needed.
 
+## Shared target std and offline builds
+
+New portable builds keep the target `libstd` shared library alongside its
+rlib. This allows Cargo projects with multiple Rust dylib dependencies to
+use a single copy of std. The target uses a distinct Cargo metadata suffix
+to avoid colliding with the compiler's own shared library. Cargo sets the
+runtime search path for `run` and `test`. When launching a dynamically
+linked executable directly, also include the target library directory
+and any project dylibs in the loader path.
+
+For an explicitly paired, prebuilt sysroot, the available artifacts depend
+on the producer. Rebuild the portable product from source for shared std.
+
+After `tools/build-portable.sh`, exercise both normal Cargo and libtest
+with the bundled library sources and a local procedural macro.
+
+```bash
+bash tools/test-build-std.sh
+```
+
+This starts with an empty Cargo home and a fresh target directory.
+It checks the compiler traces, dynamic loader logs and rebuilt native
+artifacts. The first compile can be slow. To use non-default directories,
+pass the host and portable directories in that order.
+
 ## Comparing x86 intrinsics
 
 Run `python3 tools/test-core-arch.py --fetch` with the pinned nightly,
