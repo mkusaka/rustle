@@ -107,10 +107,21 @@ fn rustle_check_interrupt<'tcx>(
     {
         tcx.dcx().span_fatal(span, "x86-interrupt requires the baseline ISA without target features");
     }
-    if sess.opts.unstable_opts.instrument_mcount != InstrumentMcount::Disabled
-        || sess.opts.unstable_opts.instrument_xray.as_ref().is_some_and(|x| !x.never)
+    // The interrupt wrapper cannot run userspace callbacks or XRay
+    // sleds. Match the function-level opt-out used by all three paths.
+    let instrument = !matches!(
+        tcx.codegen_instance_attrs(instance.def).instrument_fn,
+        Some(rustc_attr_ir::InstrumentFnAttr::Off)
+    );
+    if instrument
+        && (sess.opts.unstable_opts.instrument_mcount != InstrumentMcount::Disabled
+            || sess.opts.unstable_opts.instrument_xray.as_ref().is_some_and(|x| !x.never)
+            || sess.config.contains(&(rustc_span::Symbol::intern("rustle_native_trace"), None)))
     {
-        tcx.dcx().span_fatal(span, "x86-interrupt does not support entry instrumentation");
+        tcx.dcx().span_fatal(
+            span,
+            "x86-interrupt does not support entry instrumentation, disable it on this handler with instrument_fn",
+        );
     }
     let frame_ok = abi.args.first().is_some_and(|arg| {
         matches!(arg.mode, PassMode::Indirect { mode: IndirectMode::OnStack, .. })

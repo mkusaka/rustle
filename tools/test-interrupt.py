@@ -57,9 +57,18 @@ pub static VECTOR: extern "x86-interrupt" fn(Frame, u64) = exception;
 #[unsafe(no_mangle)]
 pub extern "x86-interrupt" fn divergent(_: u64) -> ! { loop {} }
 """
+OPTED_OUT = """
+#![feature(instrument_fn)]
+#[unsafe(no_mangle)]
+#[instrument_fn = "off"]
+pub extern "x86-interrupt" fn excluded(_: *const u8) {}
+"""
 SAFE = ("-Cno-redzone=yes",)
+INSTRUMENT = ("-Zinstrument-xray=always", "-Zinstrument-mcount=yes",
+              "-Zinstrument-mcount=fentry", "--cfg=rustle_native_trace")
 REJECT = (
     (ORDINARY, (), "-Cno-redzone=yes"),
+    *((ORDINARY, (*SAFE, flag), "does not support entry instrumentation") for flag in INSTRUMENT),
     (ORDINARY, (*SAFE, "-Cpanic=unwind"), "-Cpanic=abort"),
     (ORDINARY, (*SAFE, "-Ctarget-feature=+avx"), "baseline ISA"),
     ('#[unsafe(no_mangle)] pub extern "x86-interrupt" fn big(_: [u64; 6]) {}',
@@ -150,6 +159,18 @@ def check(compiler, backend):
                 check_entry(dump, name, False)
             for name in ("exception", "wrapped", "signed"):
                 check_entry(dump, name, True)
+
+        for index, flag in enumerate(INSTRUMENT):
+            obj = f"excluded-{index}.o"
+            if build(OPTED_OUT, obj, flags=(*SAFE, flag)).returncode:
+                raise SystemExit(f"Interrupt instrumentation opt-out failed for {flag}")
+            metadata = inspect("-r", obj) + inspect("-S", obj)
+            if any(marker in metadata for marker in ("xray_instr_map", "mcount", "__fentry__",
+                                                       "__rustle_trace_v1")):
+                raise SystemExit(f"Unexpected callback on opted-out interrupt handler for {flag}")
+            dump = subprocess.check_output(["objdump", "-dr", obj], text=True,
+                                           cwd=folder, env=env, timeout=30)
+            check_entry(dump, "excluded", False)
 
         for index, (source, flags, message) in enumerate(REJECT):
             obj = Path(folder) / f"invalid-{index}.o"

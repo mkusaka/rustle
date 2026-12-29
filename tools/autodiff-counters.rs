@@ -35,7 +35,7 @@ pub(super) fn places<'tcx>(
     slots
 }
 
-fn operand<'tcx>(
+pub(super) fn operand<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     slots: &[Option<CPlace<'tcx>>],
     op: &Operand<'tcx>,

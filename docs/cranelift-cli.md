@@ -385,11 +385,15 @@ The implementation follows optimized MIR in local, non-generic
 functions. It supports copies, constants, negation, addition, subtraction,
 multiplication, division and direct scalar calls with available non-generic
 MIR. It differentiates `sqrt`, `exp`, `exp2`, `ln`, `log2`, `log10`, `sin`,
-`cos` and `mul_add` through the compiler intrinsics used by the standard
-library. The primal `mul_add` retains fused rounding. Expansion is bounded to
+`cos`, `mul_add`, `powi` and `copysign` through standard library intrinsics.
+The primal `mul_add` retains fused rounding. The exponent of `powi` can be
+a literal or a `Const` input of type `i32`. It stays integral for the
+power calculation, including `i32::MIN`. The derivative of `copysign`
+uses the input sign bits, including at signed zero, and treats the sign
+source as locally constant. Expansion is bounded to
 32 nested functions and 256 bodies per derivative. Arguments and result
 use the same scalar type (`f32` or `f64`), except for inactive integer
-loop counters described below.
+exponents and loop counters.
 Forward inputs can be `Dual` or `Const`, with a `Dual` or `DualOnly` result.
 
 Forward mode accepts widths 1 through 16. To compute multiple directions

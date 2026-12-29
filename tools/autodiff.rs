@@ -78,6 +78,8 @@ enum Weight {
     Product(Value),
     NegativeProduct(Value),
     Logarithm { x: Value, factor: Value },
+    Power { factor: Value, nonzero: Value, zero: Value },
+    CopySign { negate: Value },
 }
 
 impl Weight {
@@ -86,6 +88,14 @@ impl Weight {
             Self::Unit => d,
             Self::Neg => fx.bcx.ins().fneg(d),
             Self::Product(v) => fx.bcx.ins().fmul(d, v),
+            Self::Power { factor, nonzero, zero } => {
+                let tangent = fx.bcx.ins().fmul(d, factor);
+                fx.bcx.ins().select(nonzero, tangent, zero)
+            }
+            Self::CopySign { negate } => {
+                let negative = fx.bcx.ins().fneg(d);
+                fx.bcx.ins().select(negate, negative, d)
+            }
             Self::Logarithm { x, factor } => {
                 // Divide before scaling so a seed equal to a very large
                 // argument gives log_base(e) without intermediate overflow.
@@ -207,18 +217,60 @@ fn binary(
 }
 
 fn read<'tcx>(
-    fx: &mut FunctionCx<'_, '_, 'tcx>, locals: &[Option<ScalarValue>], op: &Operand<'tcx>, ty: Ty<'tcx>,
+    fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>,
+    locals: &[Option<ScalarValue>], op: &Operand<'tcx>, ty: Ty<'tcx>,
 ) -> Option<ScalarValue> {
+    if op.ty(body, fx.tcx) != ty {
+        return None;
+    }
     if let Some(p) = op.place() {
         if !p.projection.is_empty() {
             return None;
         }
         return locals[p.local.index()];
     }
-    if op.constant()?.const_.ty() != ty {
-        return None;
-    }
+    op.constant()?;
     Some(ScalarValue(codegen_operand(fx, op).load_scalar(fx), None))
+}
+
+// Keep the exponent integral throughout the power evaluation. Converting
+// to f32 first would lose the parity of odd exponents above 2^24.
+fn power(
+    fx: &mut FunctionCx<'_, '_, '_>, graph: &mut Graph, x: ScalarValue, n: Value, single: bool,
+) -> ScalarValue {
+    let (name, ty, int) = if single {
+        ("__powisf2", types::F32, types::I32)
+    } else {
+        ("__powidf2", types::F64, types::I64)
+    };
+    let pow = |fx: &mut FunctionCx<'_, '_, '_>, exponent| {
+        let args = vec![AbiParam::new(ty), lib_call_arg_param(fx.tcx, types::I32, true)];
+        fx.lib_call(name, args, vec![AbiParam::new(ty)], &[x.0, exponent])[0]
+    };
+    let y = pow(fx, n);
+    if x.1.is_none() {
+        return ScalarValue(y, None);
+    }
+    // For MIN, x^(n-1) is x^n / x. Never feed a wrapped exponent to
+    // the libcall. For zero, the differential is identically zero.
+    let minimum = fx.bcx.ins().iconst(types::I32, i32::MIN as i64);
+    let min = fx.bcx.ins().icmp(IntCC::Equal, n, minimum);
+    let nonzero = fx.bcx.ins().icmp_imm_u(IntCC::NotEqual, n, 0);
+    let zero_i = fx.bcx.ins().iconst(types::I32, 0);
+    let one_i = fx.bcx.ins().iconst(types::I32, 1);
+    let safe = fx.bcx.ins().select(min, one_i, n);
+    let prior = fx.bcx.ins().isub(safe, one_i);
+    let exponent = fx.bcx.ins().select(nonzero, prior, zero_i);
+    let p = pow(fx, exponent);
+    let numerator = fx.bcx.ins().select(min, y, p);
+    let one = fx.bcx.ins().fcvt_from_sint(ty, one_i);
+    let divisor = fx.bcx.ins().select(min, x.0, one);
+    let previous = fx.bcx.ins().fdiv(numerator, divisor);
+    let scale = fx.bcx.ins().fcvt_from_sint(ty, n);
+    let factor = fx.bcx.ins().fmul(scale, previous);
+    let bits = fx.bcx.ins().iconst(int, 0);
+    let zero = codegen_bitcast(fx, ty, bits);
+    graph.record(y, x.edge(Weight::Power { factor, nonzero, zero }), None, None)
 }
 
 // Match only compiler intrinsics. Inherent float methods and local helpers
@@ -227,6 +279,17 @@ fn math(
     fx: &mut FunctionCx<'_, '_, '_>, graph: &mut Graph, name: &str, single: bool, args: &[ScalarValue],
 ) -> Option<ScalarValue> {
     use Weight::*;
+    if let [x, sign] = args && matches!(name, "copysignf32" | "copysignf64") {
+        // Use sign bits even for signed zero and NaNs. The sign operand
+        // controls the selected branch and contributes no tangent.
+        let y = fx.bcx.ins().fcopysign(x.0, sign.0);
+        let bits = if single { types::I32 } else { types::I64 };
+        let a = codegen_bitcast(fx, bits, x.0);
+        let b = codegen_bitcast(fx, bits, sign.0);
+        let diff = fx.bcx.ins().bxor(a, b);
+        let negate = fx.bcx.ins().icmp_imm_s(IntCC::SignedLessThan, diff, 0);
+        return Some(graph.record(y, x.edge(CopySign { negate }), None, None));
+    }
     if let [a, b, c] = args && matches!(name, "fma" | "fmaf32" | "fmaf64") {
         // Keep the primal fused, even when a*b would overflow or round.
         let y = fx.bcx.ins().fma(a.0, b.0, c.0);
@@ -362,6 +425,12 @@ fn block_effects<'tcx>(
         if dst_ty.is_unit() && matches!(rhs, Rvalue::Use(_, _) | Rvalue::Aggregate(_, _)) {
             continue;
         }
+        if dst_ty == tcx.types.i32 && integers.is_empty() {
+            let Rvalue::Use(x, _) = rhs else { fail("expected an inactive exponent copy") };
+            locals[dst.local.index()] = Some(read(fx, body, locals, x, dst_ty)
+                .unwrap_or_else(|| fail("unsupported integer exponent")));
+            continue;
+        }
         if dst_ty == tcx.types.bool {
             let predicate = |x: &Operand<'tcx>| {
                 let Some(p) = x.place() else { fail("expected a comparison result") };
@@ -383,7 +452,7 @@ fn block_effects<'tcx>(
                         BinOp::Ge => FloatCC::GreaterThanOrEqual,
                         _ => fail("expected a float comparison"),
                     };
-                    let mut load = |x: &Operand<'tcx>| read(fx, locals, x, ty)
+                    let mut load = |x: &Operand<'tcx>| read(fx, body, locals, x, ty)
                         .unwrap_or_else(|| fail("expected float comparison operands")).0;
                     let a = load(&operands.0);
                     let b = load(&operands.1);
@@ -397,7 +466,7 @@ fn block_effects<'tcx>(
         if dst_ty != ty {
             fail("expected a scalar float local");
         }
-        let mut load = |op: &Operand<'tcx>| read(fx, locals, op, ty)
+        let mut load = |op: &Operand<'tcx>| read(fx, body, locals, op, ty)
             .unwrap_or_else(|| fail("unsupported primal operand"));
         let value = match rhs {
             Rvalue::Use(x, _) => load(x),
@@ -423,12 +492,32 @@ fn block_effects<'tcx>(
         let Some((callee, generics)) = func.const_fn_def() else {
             fail("expected a direct function call")
         };
-        let values: Vec<_> = args.iter().map(|arg| {
-            read(fx, locals, &arg.node, ty).unwrap_or_else(|| fail("unsupported call argument"))
+        let mut exponent = false;
+        let values: Vec<_> = args.iter().enumerate().map(|(i, arg)| {
+            let arg_ty = arg.node.ty(body, tcx);
+            if arg_ty == tcx.types.i32 && i == 1 && args.len() == 2 {
+                exponent = true;
+                if !integers.is_empty() {
+                    let n = counters::operand(fx, integers, &arg.node)
+                        .unwrap_or_else(|| fail("unsupported integer exponent"));
+                    return ScalarValue(n.load_scalar(fx), None);
+                }
+            } else if arg_ty != ty {
+                fail("unsupported call argument");
+            }
+            read(fx, body, locals, &arg.node, arg_ty).unwrap_or_else(|| fail("unsupported call argument"))
         }).collect();
         let result = if tcx.intrinsic(callee).is_some() {
-            math(fx, &mut expansion.graph, tcx.item_name(callee).as_str(), ty == tcx.types.f32, &values)
-                .unwrap_or_else(|| fail("unsupported math intrinsic"))
+            let name = tcx.item_name(callee);
+            if exponent {
+                if !matches!(name.as_str(), "powi" | "powif32" | "powif64") {
+                    fail("expected an integer power intrinsic");
+                }
+                power(fx, &mut expansion.graph, values[0], values[1].0, ty == tcx.types.f32)
+            } else {
+                math(fx, &mut expansion.graph, name.as_str(), ty == tcx.types.f32, &values)
+                    .unwrap_or_else(|| fail("unsupported math intrinsic"))
+            }
         } else {
             use rustc_hir::def::DefKind;
             if !generics.is_empty()
@@ -475,7 +564,7 @@ fn enter<'tcx>(
         || body.arg_count != arity
         || body.args_iter().any(|arg| {
             let arg_ty = body.local_decls[arg].ty;
-            arg_ty != ty && !(root && counters::integer(arg_ty))
+            arg_ty != ty && arg_ty != tcx.types.i32 && !(root && counters::integer(arg_ty))
         })
     {
         fail("expected a matching scalar callee signature");
@@ -663,8 +752,8 @@ pub(super) fn differentiate<'tcx>(
         || body.arg_count != attrs.input_activity.len()
         || body.args_iter().zip(attrs.input_activity.iter()).any(|(arg, activity)| {
             let arg_ty = body.local_decls[arg].ty;
-            arg_ty != ty && !(*activity == Const && counters::integer(arg_ty)
-                && rustc_data_structures::graph::is_cyclic(&body.basic_blocks))
+            arg_ty != ty && !(*activity == Const && (arg_ty == tcx.types.i32
+                || (counters::integer(arg_ty) && rustc_data_structures::graph::is_cyclic(&body.basic_blocks))))
         })
     {
         fail("expected matching scalar f32 or f64 inputs and result");

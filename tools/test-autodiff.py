@@ -189,6 +189,18 @@ fn cross(x: f64, y: f64) -> f64 { shifted(x, y)*bigger_square(y, x) + y }
 #[autodiff_reverse(rcross, Active, Active, Active)]
 fn reverse_cross(x: f64, y: f64) -> f64 { shifted(x, y)*bigger_square(y, x) + y }
 
+#[autodiff_forward(dpow_int, Dual, Const, Dual)]
+fn pow_int(x: f64, exponent: i32) -> f64 { x.powi(exponent) }
+
+#[autodiff_reverse(rpow_int, Active, Const, Active)]
+fn pow_small(x: f32, exponent: i32) -> f32 { x.powi(exponent) }
+
+#[autodiff_forward(dsign, Dual, Dual, Dual)]
+fn copy_sign(x: f64, y: f64) -> f64 { x.copysign(y) }
+
+#[autodiff_reverse(rsign, Active, Active, ActiveOnly)]
+fn copy_sign_grad(x: f32, y: f32) -> f32 { x.copysign(y) }
+
 #[autodiff_forward(dlogs, Dual, DualOnly)]
 fn logs(x: f64) -> f64 { x.log2() + x.log10() }
 
@@ -211,6 +223,17 @@ fn main() {
         assert_eq!(dwrap(black_box(3.), 4., black_box(255)), (6., 8.));
         return;
     }
+    assert_eq!(dpow_int(black_box(2.), 2., -3), (0.125, -0.375));
+    assert_eq!(dpow_int(black_box(0.), 2., 1), (0., 2.));
+    assert_eq!(dpow_int(black_box(f64::NAN), f64::INFINITY, 0), (1., 0.));
+    assert_eq!(dpow_int(black_box(-1.), 1., i32::MIN), (1., 2147483648.));
+    assert_eq!(dpow_int(black_box(-1.), 1., i32::MAX), (-1., 2147483647.));
+    assert_eq!(rpow_int(black_box(-1.), 16_777_217, 2.), (-1., 33_554_432.));
+    let (p, d) = dsign(black_box(-0.), 3., 0., f64::NAN);
+    assert_eq!((p.to_bits(), d), (0, -3.));
+    assert_eq!(dsign(black_box(2.), 3., -0., 7.), (-2., -3.));
+    assert_eq!(rsign(black_box(-2.), 1., 3.), (-3., 0.));
+    assert_eq!(rsign(black_box(-2.), -1., 3.), (3., 0.));
     let expected = std::f64::consts::LOG2_E + std::f64::consts::LOG10_E;
     assert_eq!(dlogs(black_box(f64::MAX), f64::MAX), expected);
     assert_eq!(rexp(black_box(3.), -2.), (8., -16. * std::f32::consts::LN_2));
@@ -306,7 +329,7 @@ fn main() { black_box(df(black_box(2.), 1.)); }
 """
 MIXED = HEADER + """
 #[autodiff_forward(df, Dual, Const, Dual)]
-fn f(x: f64, n: i32) -> f64 { x * n as f64 }
+fn f(x: f64, n: u64) -> f64 { x * n as f64 }
 fn main() { black_box(df(black_box(2.), 1., 3)); }
 """
 WIDE = HEADER + """
@@ -336,6 +359,40 @@ fn f(x: f64) -> f64 { x*x }
 fn main() { black_box(df(black_box(2.), 1.)); }
 """
 
+def external_autodiff(symbols, dynamic):
+    # A defined function such as fma.llvm.123 is a local compiler clone.
+    # Match actual intrinsic entry points, runtime imports and dependencies.
+    for line in symbols.splitlines():
+        fields = line.split()
+        if len(fields) < 8 or not fields[0].endswith(":") or not fields[0][:-1].isdigit():
+            continue
+        name = fields[7].partition("@")[0].lower()
+        if name.lstrip("_").startswith(("enzyme", "llvm.")):
+            return True
+        if fields[6] == "UND" and ("enzyme" in name or "llvm" in name):
+            return True
+    return any("(NEEDED)" in line and re.search(r"lib(?:LLVM|Enzyme)", line, re.I)
+               for line in dynamic.splitlines())
+
+
+def check_symbol_filter():
+    local = " 12: 0000000000001000 64 FUNC LOCAL DEFAULT 15 "
+    imported = " 13: 0000000000000000 0 FUNC GLOBAL DEFAULT UND "
+    if external_autodiff(local + "fma.llvm.123", "(NEEDED) Shared library: [libm.so.6]"):
+        raise SystemExit("False positive for a defined math function")
+    for symbols, dynamic in (
+        (local + "__enzyme_autodiff", ""),
+        (local + "llvm.fma.f64", ""),
+        (imported + "LLVMCreateModule@LLVM_20", ""),
+        (imported + "__enzyme_fwddiff", ""),
+        ("", "(NEEDED) Shared library: [libLLVM.so.20]"),
+        ("", "(NEEDED) Shared library: [libEnzyme.so]"),
+    ):
+        if not external_autodiff(symbols, dynamic):
+            raise SystemExit("Missing external autodiff implementation")
+
+
+check_symbol_filter()
 compiler, backend = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
 cmd = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "--crate-name=ad_probe"]
 enable = "-Zautodiff=Enable"
@@ -345,7 +402,8 @@ with tempfile.TemporaryDirectory() as directory:
     for opt in ("0", "3"):
         built = subprocess.run([*cmd, enable, "-Copt-level=" + opt, "-Clinker=gcc",
                        "-Coverflow-checks=" + ("yes" if opt == "0" else "no"),
-                        "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "-o", exe, "-"],
+                        "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "-Ccodegen-units=1",
+                        "--emit=obj=primal.o,link=probe", "-"],
                        cwd=directory, env=env, text=True, input=POSITIVE, capture_output=True)
         if built.returncode:
             print("Derivative probe", built.returncode,
@@ -366,8 +424,18 @@ with tempfile.TemporaryDirectory() as directory:
                 raise SystemExit("Missing checked counter panic")
         elif update.returncode:
             raise SystemExit("Unexpected wrapping counter result")
-        symbols = subprocess.check_output(["readelf", "-Ws", exe], text=True).lower()
-        if "enzyme" in symbols or "llvm." in symbols:
+        # Check the emitted Rust object separately from the host sysroot.
+        # No compiler clone suffix or LLVM payload belongs in this unit.
+        obj = Path(directory) / "primal.o"
+        names = subprocess.check_output(["readelf", "-Ws", obj], text=True).lower()
+        sections = subprocess.check_output(["readelf", "-WS", obj], text=True).lower()
+        if "enzyme" in names or "llvm." in names or ".llvmbc" in sections or ".llvm.lto" in sections:
+            raise SystemExit("Unexpected LLVM or Enzyme artifact in generated derivative object")
+        symbols = subprocess.check_output(["readelf", "-Ws", exe], text=True)
+        print("Defined compiler clone suffixes in linked executable:",
+              len(re.findall(r"\.llvm\.[0-9]+\b", symbols)))
+        dynamic = subprocess.check_output(["readelf", "-Wd", exe], text=True)
+        if external_autodiff(symbols, dynamic):
             raise SystemExit("Unexpected external autodiff implementation")
 
     failures = 0
