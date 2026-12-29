@@ -53,6 +53,27 @@ class Discovery(unittest.TestCase):
         self.assertFalse(match(name, expected, unordered))
         self.assertFalse(match(name, unordered, unordered))
 
+    def test_racing_panic_hooks(self):
+        match = runner["same_output"]
+        name = "panics/panic-handler-flail-wildly.rs"
+        note = b"note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+
+        def panic(tid, line=24):
+            return (f"\nthread '<unnamed>' ({tid}) panicked at src/main.rs:{line}:5:\nexplicit panic\n"
+                    .encode() + (note if tid == 0 else b""))
+
+        usual = b"".join(panic(i) for i in range(100))
+        control = [(b"", usual)]
+        racing = [(b"hello yes this is a\nhello yes this is a part 2\n", panic(0, 34) + panic(1))]
+        self.assertTrue(match(name, racing, control))
+        self.assertFalse(match("other.rs", racing, control))
+        for invalid in [(b"unexpected\n", usual), (b"", usual + panic(100)),
+                        (b"hello yes this is a\n" * 101, usual), (b"", panic(0, 25)),
+                        (b"", panic(0) + panic(1) + panic(1)), (b"", panic(0) + note),
+                        (b"", panic(0)[:-1]), (b"", usual.replace(b"explicit panic", b"error"))]:
+            self.assertFalse(match(name, [invalid], control))
+            self.assertFalse(match(name, control, [invalid]))
+
     def test_addresses_and_embedded_child_ids(self):
         match = runner["same_output"]
         good = [(b"q = 100, r = 110\n", b"")]

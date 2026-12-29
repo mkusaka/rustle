@@ -49,6 +49,8 @@ OPTIONAL = {
     "thiserror": ("2.0.17", "f63587ca0f12b72a0600bcba1d40081f830876000bb46dd2337a3051618f4fc8",
                   39, ["test", "--test", "test_display", "--test", "test_from",
                        "--test", "test_source", "--test", "test_transparent"]),
+    "wide": ("1.7.1", "d920ac99c3c8edce110cb8d07dbb324d6d026011dce85b1e9355b70f0adacc4f",
+             182, ["test", "--test", "tests"]),
     "simdutf8": ("0.1.5", "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e",
                  13, ["test", "--test", "tests", "--features", "public_imp"]),
     "aho-corasick": ("1.1.4", "ddd31a130427c27518df266943a5308ed92d4b226cc639f5a8f1002816174301",
@@ -427,6 +429,9 @@ def validate(opts):
                     "async-trait": ("issue45::tracing", "issue57::test", "drop_order::test_drop_order", "issue199::test"),
                     "serde_json": ("test_roundtrip_f64", "test_borrowed_raw_value", "test_json_stream_newlines"),
                     "anyhow": ("test_large_alignment", "test_boxed_thiserror", "test_null_pointer_optimization"),
+                    "wide": ("simd::test_shuffle", "simd_integer::test_saturating_add",
+                             "simd_integer::test_widening_mul", "simd_float::test_round_ties_even",
+                             "simd_float::test_mul_add"),
                     "tempfile": ("test_rm_tempdir_threading", "dont_double_panic", "test_sparse_write_rollover"),
                 }
                 for test in required.get(name, ()):
@@ -447,7 +452,7 @@ def validate(opts):
             if ohm:
                 row["compiler"] = "ohm"
                 require(not row["quick"] and row["cranelift_items"], "expected only Cranelift code")
-            elif name in ("simdutf8", "memchr"):
+            elif name in ("simdutf8", "memchr", "wide"):
                 # These SIMD builds can have no functions eligible for Rattle.
                 require(row["cranelift_items"], "expected Cranelift SIMD code")
             else:

@@ -128,7 +128,8 @@ replace(abi, anchor, """    let frame = if body.starts_with("__rustle_byval_") {
         let total = bytes.checked_add(start).filter(|n| *n <= i64::MAX as u64)
             .unwrap_or_else(|| tcx.dcx().fatal("oversized stack frame"));
         if let Some(reg) = reg {
-            setup += &format!("leaq {start}(%rsp), {reg}");
+            if start == 0 { setup += &format!("movq %rsp, {reg}"); }
+            else { setup += &format!("leaq {start}(%rsp), {reg}"); }
         } else {
             setup += &format!("leaq {start}(%rsp), %rax\\nmovq %rax, {spill}(%rsp)");
         }

@@ -349,6 +349,21 @@ each target and audits the Rustle side for LLVM loads. It leaves test
 generation to the upstream harness. Matching outcomes do not establish
 exhaustive coverage of floating-point inputs.
 
+### Packed integer and floating-point integration tests
+
+The optional `wide` check runs the unchanged `wide` 1.7.1 integration
+target with its published lockfile, including `safe_arch` 1.2.0. It uses
+the default target features and checks all 182 test outcomes against a
+separate LLVM build. Required cases include shuffle, saturating addition,
+widening multiplication, ties-to-even rounding and multiply-add.
+
+```sh
+python3 tools/verify-cranelift.py --portable target/portable --package wide --compare --fetch
+```
+
+Omit `--fetch` once the checksum-pinned archive and locked dependencies
+are cached. This check leaves the default package suite unchanged.
+
 ### Streaming UTF-8 validation
 
 On a Linux host with AVX2 and SSE4.2, run the 13 integration tests from
