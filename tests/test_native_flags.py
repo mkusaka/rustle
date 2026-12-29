@@ -34,3 +34,33 @@ class NativeFlags(unittest.TestCase):
         instrument(env, ["--cfg=collect"])
         self.assertEqual(env["CARGO_ENCODED_RUSTFLAGS"], "--cfg=collect")
         self.assertEqual(env["CARGO_ENCODED_RUSTDOCFLAGS"], "--cfg=docs\x1f--cfg=collect")
+
+
+class StandaloneCoverage(unittest.TestCase):
+    def prepare(self, *args):
+        coverage = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/coverage.py"))
+        env = {"CARGO_ENCODED_RUSTDOCFLAGS": "\x1f".join(args)}
+        instrument(env, ["-Cinstrument-coverage", "-Zno-profiler-runtime"])
+        coverage["coverage_levels"](env, "condition")
+        coverage["standalone_doctests"](env)
+        return env["CARGO_ENCODED_RUSTDOCFLAGS"].split("\x1f")
+
+    def test_snippet_hits_cannot_be_silently_disabled(self):
+        child = "--doctest-build-arg"
+        for args in (
+            [child + "=-Cinstrument-coverage=off"],
+            [child, "-C", child + "=instrument_coverage=0"],
+            [child + "=--codegen=instrument-coverage=false"],
+            [child, "--codegen", child, "instrument-coverage=n"],
+            [child + "=-Zcoverage-options=condition,discard-all-spans-in-codegen"],
+            ["-Z", "coverage_options=discard-all-spans-in-codegen"],
+        ):
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, "--standalone-doctests"):
+                self.prepare(*args)
+
+    def test_final_doctest_codegen_setting_wins(self):
+        child = "--doctest-build-arg"
+        flags = self.prepare("-Cinstrument-coverage=no", child + "=-Cinstrument-coverage=no",
+                             child, "-Zunstable-options", child, "-Cinstrument-coverage=all")
+        self.assertEqual(flags[-2:], ["-Zunstable-options", "--merge-doctests=no"])
+        self.assertIn("-Zcoverage-options=condition", flags)

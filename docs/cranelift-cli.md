@@ -528,7 +528,10 @@ within the file. `evaluated` is the sum of `true_hits` and `false_hits`.
 
 Use `--standalone-doctests` to measure each snippet in a separate process,
 including in Rust 2024 crates. This passes `--merge-doctests=no` to rustdoc
-only. Use the matching Rustle rustdoc for snippet coverage. The pinned
+only. This mode rejects doctest compiler options that disable coverage or
+discard all source spans. Otherwise, a successful test run could report
+only calls into the library. Use the matching Rustle rustdoc for snippet
+coverage. The pinned
 upstream version reports lines one too high when it inserts an `extern crate`
 declaration. The Rustle host corrects this offset during native coverage.
 

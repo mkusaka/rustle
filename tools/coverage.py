@@ -224,10 +224,7 @@ def _coverage_level(flags):
     return level
 
 
-def coverage_levels(env, requested):
-    rust = "CARGO_ENCODED_RUSTFLAGS"
-    doc = "CARGO_ENCODED_RUSTDOCFLAGS"
-    flags = env[doc].split("\x1f")
+def _doc_flags(flags):
     # rustdoc appends doctest build arguments after its own -Z flags.
     # Keep split values together even across repeated --doctest-build-arg.
     direct, nested = [], []
@@ -239,6 +236,13 @@ def coverage_levels(env, requested):
             nested.append(arg.partition("=")[2])
         else:
             direct.append(arg)
+    return direct, nested
+
+
+def coverage_levels(env, requested):
+    rust = "CARGO_ENCODED_RUSTFLAGS"
+    doc = "CARGO_ENCODED_RUSTDOCFLAGS"
+    direct, nested = _doc_flags(env[doc].split("\x1f"))
     levels = {rust: _coverage_level(env[rust].split("\x1f")), doc: _coverage_level(direct)}
     selected = {requested, *levels.values(), _coverage_level(nested)} - {None}
     if len(selected) > 1:
@@ -250,22 +254,52 @@ def coverage_levels(env, requested):
                 env[key] += "\x1f-Zcoverage-options=" + level
 
 
+def _check_snippet_coverage(flags):
+    # The collector's -C flag follows direct rustdoc options, but rustdoc
+    # appends --doctest-build-arg values after it in its rustc response file.
+    # A successful test could otherwise produce a report of library hits only.
+    enabled = True
+    args = iter(flags)
+    for arg in args:
+        if arg in ("-C", "--codegen", "-Z"):
+            unstable = arg == "-Z"
+            option = next(args, "")
+        elif arg.startswith(("-C", "-Z")):
+            unstable = arg.startswith("-Z")
+            option = arg[2:]
+        elif arg.startswith("--codegen="):
+            unstable = False
+            option = arg.partition("=")[2]
+        else:
+            continue
+        name, _, value = option.partition("=")
+        name = name.replace("_", "-")
+        if not unstable and name == "instrument-coverage":
+            enabled = value not in ("0", "n", "no", "off", "false")
+        if unstable and name == "coverage-options" and "discard-all-spans-in-codegen" in value.split(","):
+            raise ValueError("--standalone-doctests conflicts with discard-all-spans-in-codegen")
+    if not enabled:
+        raise ValueError("--standalone-doctests requires coverage in doctest builds")
+
+
 def standalone_doctests(env):
     # native_flags.instrument has already resolved encoded/plain flag
     # precedence. Only rustdoc accepts the merge option.
     key = "CARGO_ENCODED_RUSTDOCFLAGS"
     flags = env[key].split("\x1f")
+    direct, nested = _doc_flags(flags)
+    _check_snippet_coverage([*direct, *nested])
     merge = False
     unstable = False
-    for i, flag in enumerate(flags):
+    for i, flag in enumerate(direct):
         name, sep, value = flag.partition("=")
         if name == "--merge-doctests":
             if not sep:
-                value = flags[i + 1] if i + 1 < len(flags) else ""
+                value = direct[i + 1] if i + 1 < len(direct) else ""
             if merge or value not in ("n", "no", "off", "false"):
                 raise ValueError("--standalone-doctests conflicts with --merge-doctests")
             merge = True
-        if name == "-Zunstable-options" or (name == "unstable-options" and i and flags[i - 1] == "-Z"):
+        if name == "-Zunstable-options" or (name == "unstable-options" and i and direct[i - 1] == "-Z"):
             if sep and value not in ("yes", "on", "true", "y", "1"):
                 raise ValueError("--standalone-doctests requires -Zunstable-options")
             unstable = True

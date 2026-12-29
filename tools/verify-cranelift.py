@@ -64,7 +64,8 @@ def failure_summary(result, reference=()):
                            stages=[k for k, v in kinds.items() if v]))
 
 
-def audit_loader(logs, strict, *, rebuilding=False, doctest_pid=None, doctest_tools=None, stages=None):
+def audit_loader(logs, strict, *, rebuilding=False, doctest_pid=None, doctest_tools=None, stages=None,
+                 runtime_program=None):
     # Read actual loads and process starts. Search paths may contain an
     # LLVM installation even if none of its artifacts were used.
     objects = set()
@@ -129,7 +130,12 @@ def audit_loader(logs, strict, *, rebuilding=False, doctest_pid=None, doctest_to
         for program in requirements:
             require((phase, program) in observed, f"missing {phase} loader observation for {program}")
     required = ["librustc_driver", "librustc_codegen_cranelift"]
-    if doctest_pid is not None:
+    if runtime_program is not None:
+        require(strict and not rebuilding and stages is None and doctest_pid is None,
+                "runtime-only audit requires separate loader logs")
+        require(runtime_program in programs, "missing test executable loader observation")
+        required = []
+    elif doctest_pid is not None:
         require(not rebuilding, "doctest requires a separate loader trace")
         require({"rustdoc", "rustc"} <= programs, "missing doctest compiler observations")
         require(ran_doctest, "missing generated doctest process observation")

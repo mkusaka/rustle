@@ -256,6 +256,31 @@ uses optimization level 2 to reduce the second build's compiler overhead.
 The `ci/reseed-std` branch sets both `RUSTLE_REBUILD_HOST_STD=1` and
 `RUSTLE_REBUILD_CARGO=1` for the second host. Both `ci/reseed-std` and
 `ci/cargo` also run the offline std unit tests.
+On Linux with loopback networking and local name resolution,
+`python3 tools/test-std-unit.py --network` compares the full 476-entry
+pinned harness including socket tests and libtest's single-run checks of
+benchmarks. Rustle traces the test binary separately from compilation.
+Use `ci/std-unit-*` for this check on a branch. Portable reseed branches
+exercise both the default offline selection and the full harness.
+
+[The initial reseed run](https://github.com/mkusaka/rustle/actions/runs/52533304999)
+passed the native artifact and dynamic loader checks for the rebuilt host
+and product. The initial seed used a nightly driver linked to LLVM.
+The rebuilt toolchain matched the nightly control on the following pinned
+library tests.
+
+| Suite | Passed | Ignored |
+| --- | ---: | ---: |
+| coretests | 3043 | 2 |
+| alloctests | 1502 | 0 |
+| stdtests | 483 | 1 |
+| stdunit (offline selection) | 386 | 1 |
+
+[A separate full harness run](https://github.com/mkusaka/rustle/actions/runs/52560511745)
+passed 475 entries with one ignored and observed no LLVM loads during the
+staged build or test run. It includes the offline selection. These counts
+cover the test workspaces constructed by the scripts, including their
+specified feature gates and vendored dependencies.
 
 ### Slice and string debug types
 

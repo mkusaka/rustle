@@ -97,7 +97,8 @@ def compare(host, product, suites):
             with tempfile.TemporaryDirectory() as output:
                 reference = subprocess.run(
                     [*cargo, *args, "--target", audit["BENCH"]["TARGET"], "--offline", "--locked"],
-                    env=dict(control, **flags, CARGO_TARGET_DIR=output, CARGO_BUILD_BUILD_DIR=output),
+                    env=dict(control, RUSTFLAGS=(flags.get("RUSTFLAGS", "") + " -Zcodegen-backend=llvm").strip(),
+                             CARGO_TARGET_DIR=output, CARGO_BUILD_BUILD_DIR=output),
                     cwd=root, capture_output=True, text=True, timeout=1200)
             if reference.returncode:
                 if not control.get("CI"):

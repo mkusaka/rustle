@@ -197,6 +197,9 @@ jobs:
       - name: Compare offline unit tests embedded in std
         if: github.ref == 'refs/heads/ci/reseed-std' || startsWith(github.ref, 'refs/heads/ci/portable-seed-') || github.ref == 'refs/heads/ci/cargo'
         run: python3 tools/test-std-unit.py
+      - name: Compare the full pinned std harness including local socket tests
+        if: startsWith(github.ref, 'refs/heads/ci/std-unit-') || startsWith(github.ref, 'refs/heads/ci/portable-seed-')
+        run: python3 tools/test-std-unit.py --network
       - name: Measure command and resident edit latency
         if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/ci/reseed' || github.ref == 'refs/heads/ci/reseed-std' || startsWith(github.ref, 'refs/heads/ci/portable-seed-') || (github.ref == 'refs/heads/ci/optimized' || startsWith(github.ref, 'refs/heads/ci/perf-'))
         run: |

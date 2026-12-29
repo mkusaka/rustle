@@ -133,6 +133,45 @@ the shlex Quick request took 0.99 ms, the stock partition query 16.84 ms
 and the backend link 26.41 ms at the median. The change in the LLVM
 control across runs makes comparisons between runners unreliable.
 
+## Ohm driver and Cranelift optimization
+
+The [full-driver run](https://github.com/mkusaka/rustle/actions/runs/52550001056)
+timed `cargo test --lib` on shlex 2.0.1. Each cell is the median in
+milliseconds of six runs with rotating order. All seven tests passed.
+Cold starts with an empty target directory. Warm reuses fresh artifacts.
+Touched changes the timestamp of `src/lib.rs` without changing its bytes
+and verifies Cargo rebuilt the test executable. All timings include
+running the tests. These builds use the Rustle plugin directly, without
+the watcher, Quick or the MIR adapter.
+
+| Compiler | Cold | Warm | Touched |
+| --- | ---: | ---: | ---: |
+| Nightly LLVM | 485.52 | 14.53 | 249.29 |
+| Ohm with optimized driver and dependencies | 2083.22 | 15.37 | 368.59 |
+| Same driver with tuned Cranelift | 1939.49 | 15.14 | 353.01 |
+
+Tuning Cranelift reduced the cold median by 6.9% and the touched
+median by 4.2%. Cold builds still took 3.99 times as long as nightly,
+and timestamp rebuilds took 1.42 times as long. Compiler versions and
+standard libraries differ between nightly and Ohm. Only the two Ohm
+rows isolate the cost of tuning the backend.
+
+The [measurements and separate compiler profiles](benchmarks/ohm-driver-all.json)
+show 431.83 ms in monomorphization graph traversal within 469.20 ms in
+stock partitioning on the tuned cold build. Backend code generation
+took 362.95 ms. The touched profile spent 170.01 of 330.97 ms running
+the linker, close to nightly's 167.99 ms. The graph walk took 16.97 ms
+and backend code generation took 12.38 ms. These individual probes are
+outside the timed series and their intervals can overlap.
+
+To reproduce, follow the [Ohm source build](docs/ohm-source.md) with
+`RUSTLE_OHM_PERF_DRIVER=all` set for `tools/check-ohm-build.sh` and a
+stock nightly reference. The driver and dependencies use Cargo's dev
+profile with optimization level 2. The first Ohm variant keeps
+`cranelift-codegen`, `cranelift-frontend`, `regalloc2` and
+`rustc_codegen_cranelift` at level 0. The second rebuilds those four at
+level 2 and verifies Cargo reused the driver and Rustle plugin.
+
 ## Hosted source edits
 
 The release Rustle plugin and native CLI compiled dev-profile applications on x86-64 Linux with nightly-2026-11-13. These measurements cover source writes, Cargo, compilation, linking and execution through process exit. Each cell shows median / p95 in milliseconds across 30 edits per mode. The first series shared the host with verification tasks. The repeat ran after the other builds finished. Both used Cargo incremental builds, dev debug info off, one discarded cold launch per mode, isolated targets and rotating order. The optional preloaded rustc watcher was off. All expected outputs were checked after timing.
