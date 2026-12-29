@@ -1,0 +1,96 @@
+"""Reuse the pinned SSA planner with Cranelift values and Rustle's constant pool."""
+import hashlib
+from pathlib import Path
+import sys
+
+crate = Path(sys.argv[1])
+src = crate / "src"
+source = crate / "retag-source.rs"
+if not source.exists():
+    source = crate.parent / "rustc_codegen_ssa/src/mir/retag.rs"
+if hashlib.sha256(source.read_bytes()).hexdigest() != "52d82e532e4b6aed7b9da28a200fc04e4cab559c0fa66566ccd06aa49f23f303":
+    raise SystemExit("Unexpected rustc retag planner, verify the hook ABI and lowering")
+
+# Keep the compiler's recursion, ordering, flag policy and range encoding.
+# Its BuilderMethods abstraction is LLVM-oriented. Specialize just the
+# planning portion for FunctionCx and substitute the constant materializer.
+text = source.read_text()
+plan = text[text.index("pub(crate) fn rvalue_needs_retag"):text.index("impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx")]
+plan = plan.replace("impl<'a, 'tcx, V> RetagPlan<V>", "impl RetagPlan<Value>")
+plan = plan.replace("<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>", "<'tcx>")
+plan = plan.replace("PerByteTracking<'a, 'tcx, Bx>", "PerByteTracking<'tcx>")
+plan = plan.replace("<Bx: BuilderMethods<'a, 'tcx>>", "<'tcx>")
+plan = plan.replace("bx: &mut Bx", "bx: &mut FunctionCx<'_, '_, 'tcx>").replace("Bx::Value", "Value")
+plan = plan.replace("bx.tcx()", "bx.tcx").replace("bx.cx().typing_env()", "bx.typing_env()")
+plan = plan.replace("bx.const_null(bx.type_ptr())", "bx.bcx.ins().iconst(bx.pointer_type, 0)")
+start = plan.index("        let global_alloc = tcx.global_alloc(alloc_id);")
+end = plan.index("\n    }", start)
+plan = plan[:start] + "        crate::constant::pointer_for_allocation(bx, alloc_id)" + plan[end:]
+(src / "retag.rs").write_text(Path(__file__).with_suffix(".rs").read_text() + "\n" + plan)
+
+
+def replace(name, old, new):
+    path = src / name
+    text = path.read_text()
+    if text.count(old) != 1:
+        raise SystemExit(f"Unexpected retag anchor in {name}: {old}")
+    path.write_text(text.replace(old, new))
+
+
+replace("lib.rs", "mod base;", "mod base;\nmod retag;")
+replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-retag-v1)")
+anchor = "    let target_tuple = crate::target_tuple(sess);"
+replace("lib.rs", anchor, anchor + """
+    if sess.opts.unstable_opts.codegen_emit_retag.is_some()
+        && (jit || !crate::rustle_can_pad(sess)
+            || sess.opts.target_triple.to_string() != "x86_64-unknown-linux-gnu")
+    {
+        sess.dcx().fatal("retag hooks require x86-64 GNU/Linux AOT code generation");
+    }
+""")
+replace("constant.rs", "fn pointer_for_allocation<'tcx>", "pub(crate) fn pointer_for_allocation<'tcx>")
+anchor = "    fx.bcx.ins().jump(*fx.block_map.get(START_BLOCK).unwrap(), &[]);"
+replace("abi/mod.rs", anchor, "    crate::retag::arguments(fx, fixed);\n" + anchor)
+anchor = "                let entry = fx.get_block(START_BLOCK);"
+replace("base.rs", anchor, "                crate::retag::arguments(fx, fx.mir.arg_count);\n" + anchor)
+anchor = "                    let ref_ = place.place_ref(fx, lval.layout());"
+replace("base.rs", anchor, anchor + """
+                    let ref_ = if matches!(to_place_and_rval.1, Rvalue::Ref(..)) {
+                        crate::retag::reference(fx, ref_)
+                    } else {
+                        ref_
+                    };""")
+anchor = '                Rvalue::CopyForDeref(_) => bug!("CopyForDeref in codegen"),'
+if anchor not in (src / "base.rs").read_text():
+    anchor = '                Rvalue::CopyForDeref(_) => bug!("\x60CopyForDeref\x60 in codegen"),'
+anchor += "\n            }"
+replace("base.rs", anchor, anchor + """
+            if fx.tcx.sess.opts.unstable_opts.codegen_emit_retag.is_some()
+                && crate::retag::rvalue_needs_retag(&to_place_and_rval.1)
+            {
+                crate::retag::place(fx, lval, false);
+            }""")
+# SSA retags stored call results. An indirect result written directly
+# into the caller's place uses ReturnDest::Nothing and has no extra hook.
+anchor = "    if let Some(dest) = target {\n        let ret_block = fx.get_block(dest);"
+replace("abi/mod.rs", anchor, """    if let Some(dest) = target {
+        if fx.tcx.sess.opts.unstable_opts.codegen_emit_retag.is_some()
+            && !matches!(fn_abi.ret.mode, PassMode::Ignore)
+            && !(matches!(fn_abi.ret.mode, PassMode::Indirect { .. })
+                && ret_place.try_to_ptr().is_some())
+        {
+            crate::retag::place(fx, ret_place, false);
+        }
+        let ret_block = fx.get_block(dest);""")
+anchor = "            InstanceKind::LlvmIntrinsic(_) => {"
+replace("abi/mod.rs", anchor, anchor + """
+                crate::retag::check_intrinsic(fx, ret_place.layout());""")
+# Borrowing a pointee leaves the pointer itself in a register. Forcing it
+# into a slot would replace the register hook with a memory hook.
+anchor = "                flag_map[place.local] = SsaKind::NotSsa;"
+replace("analyze.rs", anchor, """                if fx.tcx.sess.opts.unstable_opts.codegen_emit_retag.is_some()
+                    && matches!(place.projection.first(), Some(ProjectionElem::Deref))
+                {
+                    continue;
+                }
+""" + anchor)

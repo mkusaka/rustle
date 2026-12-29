@@ -766,6 +766,8 @@ extern crate test;
                 self.assertEqual(result.returncode, 0)
                 self.assertTrue(result.stdout.startswith("-Zcodegen-backend=clif "))
             for markers, flags, success in (
+                ("(rustle-retag-v1)", ["-Zcodegen-emit-retag"], True),
+                ("(rustle-retag-v1)", ["-Z", "codegen_emit_retag=no-precise-im,no-precise-pin"], True),
                 ("(rustle-switch-v1)", ["-Zcodegen-emit-retag"], False),
                 ("(rustle-switch-v1)", ["-Cjump-tables=no"], True),
                 ("(rustle-ssp-v1)", ["-C", "jump_tables=no"], False),

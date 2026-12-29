@@ -231,6 +231,14 @@ The patched compiler honors `-Cjump-tables=no` for integer matches and
 inline assembly label dispatch. It uses full-width direct comparisons for
 128-bit match keys even when jump tables are enabled.
 
+On x86-64 GNU/Linux, the patched AOT backend supports
+`-Zcodegen-emit-retag` using the pinned compiler’s retag planner, including
+`no-precise-im` and `no-precise-pin`. Supply the non-unwinding C hooks
+`__rust_retag_reg` (return the retagged pointer at the same address) and
+`__rust_retag_mem` (update the pointer slot in place). Hook selection depends
+on whether the backend keeps the pointer in a register or in memory.
+Unsized places and raw LLVM intrinsic results requiring retags are rejected.
+
 The backend checks unsupported instrumentation even for direct compiler
 invocations. Cargo and freshly bootstrapped Rustle hosts also reject an explicit
 request for embedded LLVM bitcode. With a stock rustc and a standalone

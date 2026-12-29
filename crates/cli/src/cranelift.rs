@@ -338,7 +338,7 @@ pub fn check_flags<'a>(flags: &'a [String], abort: bool, version: &str) -> Resul
             "instrument-mcount" => {
                 !disabled && (!mcount || !matches!(setting, "" | "y" | "yes" | "on" | "true"))
             }
-            "codegen-emit-retag" => true,
+            "codegen-emit-retag" => !has("(rustle-retag-v1)"),
             "jump-tables" => disabled && !has("(rustle-switch-v1)"),
             "instrument-xray" => !disabled && setting != "never",
             "instrument-coverage" => !disabled && setting != "0",

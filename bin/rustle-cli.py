@@ -149,7 +149,7 @@ def check_clif_flags(flags, env):
                             "remark", "autodiff", "offload") and setting.strip())
                 or (key == "instrument-mcount" and not disabled
                     and (not mcount or setting not in ("", "yes", "on", "true", "y")))
-                or key == "codegen-emit-retag"
+                or (key == "codegen-emit-retag" and "(rustle-retag-v1)" not in markers)
                 or (key == "jump-tables" and disabled and "(rustle-switch-v1)" not in markers)
                 or (key == "instrument-xray" and not disabled and setting != "never")
                 or (key == "instrument-coverage" and not disabled and setting != "0")

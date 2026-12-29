@@ -25,6 +25,7 @@ tmp=$(mktemp -d "$(dirname "$output")/.clif.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 # An isolated copy prevents Cargo from finding the compiler's parent workspace.
 cp -R "$src" "$tmp/clif"
+cp "$src/../rustc_codegen_ssa/src/mir/retag.rs" "$tmp/clif/retag-source.rs"
 python3 "$repo/tools/stage-clif.py" "$tmp/clif"
 source "$repo/tools/host-seed.sh"
 cd "$tmp/clif"
