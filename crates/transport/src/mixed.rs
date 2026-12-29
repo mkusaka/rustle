@@ -136,6 +136,10 @@ fn link() -> io::Result<()> {
             result["link_setup_ns"] = json!(setup.as_nanos());
             result["link_exchange_ns"] = json!(exchange.as_nanos());
         }
+        // Older daemons publish entirely during the link request.
+        if result.get("prepared_bytes").is_none() {
+            result["prepared_bytes"] = json!(0);
+        }
         trace(&result);
         return Ok(());
     }

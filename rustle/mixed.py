@@ -11,7 +11,7 @@ import subprocess
 import threading
 import shutil
 
-from .daemon import Image, _Clone, _publish, _receive, _reflink, _send
+from .daemon import Image, _Clone, _Sparse, _publish, _receive, _reflink, _send
 
 
 def check(condition):
@@ -408,6 +408,115 @@ def linked_image(output):
         return data, base, info.st_mode & 0o777
 
 
+def _prewrite_enabled():
+    return os.getenv("RUSTLE_PREWRITE") == "1" and os.getenv("RUSTLE_SYNC", "1") != "0"
+
+
+def _counts():
+    return dict(completed_images=0, completed_bytes=0, published_images=0,
+                published_bytes=0, failed_attempts=0)
+
+
+def prewrite_status(server):
+    if server is None or server.prewrite is None:
+        return dict(enabled=server is None and _prewrite_enabled(), busy=False, **_counts())
+    slot = server.prewrite
+    with slot.lock:
+        # A client may receive its reply before prepare() starts the next
+        # worker. Observe that interval without waiting on the link lock.
+        busy = slot.busy or server.link_lock.locked()
+        return dict(enabled=True, busy=busy, **slot.counts)
+
+
+class _Prewrite:
+    """Prepare at most one private executable for the next hosted edit."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.ready = None
+        self.busy = False
+        self.used = 0
+        self.counts = _counts()
+
+    def __del__(self):
+        if self.ready:
+            self.ready[1].close()
+
+    def failed(self):
+        with self.lock:
+            self.counts["failed_attempts"] += 1
+
+    def published(self):
+        with self.lock:
+            self.counts["published_images"] += 1
+            self.counts["published_bytes"] += self.used
+
+    def prepare(self, path, image, base):
+        if isinstance(base, _Clone) or not hasattr(os, "O_TMPFILE"):
+            return
+        with self.lock:
+            if self.busy:
+                return
+            if self.ready:
+                if self.ready[0] is image:
+                    return
+                self.ready[1].close()
+                self.ready = None
+            self.busy = True
+        try:
+            threading.Thread(target=self._write, args=(path.parent, image, base),
+                             daemon=True).start()
+        except RuntimeError:
+            with self.lock:
+                self.counts["failed_attempts"] += 1
+                self.busy = False
+
+    def _write(self, directory, image, layout):
+        dst = None
+        try:
+            fd = os.open(directory, os.O_TMPFILE | os.O_RDWR, 0o600)
+            dst = os.fdopen(fd, "r+b")
+            count = (layout or _Sparse(image)).write(dst, image)
+            dst.flush()
+            os.fdatasync(fd)
+            with self.lock:
+                self.counts["completed_images"] += 1
+                self.counts["completed_bytes"] += count
+                self.ready = image, dst, count
+                dst = None
+        except OSError:
+            # The existing synchronous publisher remains available.
+            self.failed()
+        finally:
+            with self.lock:
+                self.busy = False
+            if dst is not None:
+                dst.close()
+
+    def take(self, path, old):
+        with self.lock:
+            if self.ready is None or self.ready[0] is not old:
+                return None
+            _, dst, count = self.ready
+            self.ready = None
+        # Force linkat(AT_SYMLINK_FOLLOW) with dst_dir_fd. A plain link
+        # call would try to link the procfs symlink across filesystems.
+        try:
+            name = ".rustle-" + os.urandom(16).hex()
+            directory = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+            try:
+                os.link(f"/proc/self/fd/{dst.fileno()}", name, dst_dir_fd=directory,
+                        follow_symlinks=True)
+            finally:
+                os.close(directory)
+        except (OSError, NotImplementedError):
+            self.failed()
+            dst.close()
+            return None
+        self.used = count
+        return dst, path.parent / name
+
+
 class Mixed:
     def __init__(self, adapter):
         self.adapter = adapter
@@ -418,6 +527,7 @@ class Mixed:
         self.leaves = OrderedDict()
         self.images = OrderedDict()
         self.worker = None
+        self.prewrite = _Prewrite() if _prewrite_enabled() else None
 
     def compile(self, packet):
         if self.worker is None or self.worker.poll() is not None:
@@ -490,10 +600,18 @@ class Mixed:
             edits = [(offsets[n], body) for n, body in code.items()
                      if old.region(offsets[n], offsets[n]+len(body)) != body]
             image = old.patched(edits)
-            kind, written, copied, cloned, base = _publish(output, old, image, edits, base, True, mode=mode)
+            if self.prewrite:
+                self.prewrite.used = 0
+            kind, written, copied, cloned, base = _publish(
+                output, old, image, edits, base, True, mode=mode, prewrite=self.prewrite)
+            if kind == "unchanged":
+                image = old
             self.images[output] = key, image, offsets, base, deps, mode
             _send(writer, hit=True, publish=kind, patch_bytes=written, copied_bytes=copied,
-                  cloned_bytes=cloned, changed=len(edits))
+                  cloned_bytes=cloned, changed=len(edits),
+                  prepared_bytes=self.prewrite.used if self.prewrite else 0)
+            if self.prewrite:
+                self.prewrite.prepare(output, image, base)
             return
         _send(writer, hit=False, record=True)
         reply = _receive(reader)
@@ -515,7 +633,10 @@ class Mixed:
         except (OSError, ValueError, struct.error, IndexError):
             _send(writer, hit=False, reason="layout")
             return
-        self.images[output] = key, Image.capture(data, None), offsets, base, deps, mode
+        image = Image.capture(data, None)
+        self.images[output] = key, image, offsets, base, deps, mode
         while len(self.images) > 4:
             self.images.popitem(last=False)
         _send(writer, hit=False, reason="inputs" if prior else "cold")
+        if self.prewrite:
+            self.prewrite.prepare(output, image, base)

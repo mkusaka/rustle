@@ -259,7 +259,7 @@ class _Sparse:
         return len(image) - len(self.holes) * _PAGE
 
 
-def _publish(output, old, image, edits, base, retain, *, mode=0o755):
+def _publish(output, old, image, edits, base, retain, *, mode=0o755, prewrite=None):
     """Never patch a published inode. A failed write leaves the old file in place."""
     if not isinstance(image, (bytes, Image)) or len(image) < 4 or _slice(image, 0, 4) != b"\x7fELF":
         raise ValueError("linker did not produce an ELF image")
@@ -280,16 +280,24 @@ def _publish(output, old, image, edits, base, retain, *, mode=0o755):
             valid = all(src.read(len(block)) == block for block in blocks) and not src.read(1)
     if valid and old == image:
         return "unchanged", 0, 0, 0, base
-    staged = tempfile.NamedTemporaryFile(dir=path.parent, prefix=".rustle-", delete=False)
+    patch = old is not None and (valid or info is None) and edits is not None
+    ready = prewrite.take(path, old) if patch and prewrite else None
+    if ready:
+        staged, name = ready
+    else:
+        staged = tempfile.NamedTemporaryFile(dir=path.parent, prefix=".rustle-", delete=False)
+        name = staged.name
     try:
         with staged:
             # A missing output is normal when Cargo unlinks it. The base
             # always comes from our private snapshot, never the public inode.
-            patch = old is not None and (valid or info is None) and edits is not None
             cloned = patch and isinstance(base, _Clone) and _reflink(staged, base.file)
             sparse = None
-            replay = cloned
-            if not patch:
+            replay = cloned or bool(ready)
+            if ready:
+                sparse = (base or _Sparse(old)).after(image, edits)
+                copied = 0
+            elif not patch:
                 sparse = _Sparse(image)
                 sparse.write(staged, image)
             elif not cloned:
@@ -326,10 +334,14 @@ def _publish(output, old, image, edits, base, retain, *, mode=0o755):
             # Closing and atomically replacing the staged file remain mandatory.
             if os.getenv("RUSTLE_SYNC", "1") != "0":
                 os.fsync(staged.fileno())
-        os.replace(staged.name, path)
+        os.replace(name, path)
     except BaseException:
-        Path(staged.name).unlink(missing_ok=True)
+        if ready:
+            prewrite.failed()
+        Path(name).unlink(missing_ok=True)
         raise
+    if ready:
+        prewrite.published()
     return (*result, snapshot)
 
 
@@ -501,9 +513,12 @@ def _process(cache, reader, writer, identity=None):
             _send(writer, stopping=True)
             return "stop"
         if op == "status":
+            from .mixed import prewrite_status
             with cache.lock:
                 count = len(cache.targets)
-            _send(writer, targets=count, pid=os.getpid(), identity=identity)
+                server = getattr(cache, "mixed", None)
+            _send(writer, targets=count, pid=os.getpid(), identity=identity,
+                  prewrite=prewrite_status(server))
         elif op in ("mixed", "leaves"):
             if not identity or msg.get("identity") != identity:
                 raise RuntimeError("stale direct daemon")

@@ -96,12 +96,47 @@ cost. These are logical byte counts. Actual disk I/O depends on the filesystem.
 The separate `rustle-leaves` trace reports sent and reused function bodies.
 Cargo may replay diagnostics for fresh targets.
 
+### Optional preparation between edits
+
+`RUSTLE_PREWRITE=1` enables background preparation for synchronized mixed
+links. The default is `0`. The daemon prefers reflinks. Otherwise it can
+write nonzero pages from one immutable image to an anonymous temporary file
+and call `fdatasync`. The next edit can consume this file only for that
+exact image. It falls back to normal staging if preparation is late or
+unavailable. The publisher still applies the current edits, calls `fsync`,
+closes the file and atomically replaces the executable. It does not sync
+the containing directory. Preparation uses extra space and can increase
+total writes. Setting `RUSTLE_SYNC=0` disables preparation.
+
+`prepared_bytes` in a link trace counts bytes prepared for that successful
+publication. In benchmark summaries `prepared_hits` counts hits with
+nonzero prepared bytes. The sum in `total_bytes_on_hits.prepared_bytes`
+excludes unused preparations, including any ready file after the last edit.
+
+The daemon's `status` response includes a `prewrite` object with counters
+for its entire lifetime, across outputs and including cold links.
+
+- `enabled` reports the selected policy. `busy` covers the worker and the
+  link request that can schedule it.
+- `completed_images` and `completed_bytes` count successful background
+  preparations after `fdatasync`.
+- `published_images` and `published_bytes` count those preparations only
+  after the executable has been replaced.
+- `failed_attempts` counts failed worker starts, preparation errors, failed
+  links of anonymous files into staging and failed publications of those
+  files. A stale or unused image alone is not a failure.
+
+For an isolated run, query status after the last edit and before stopping
+the daemon. Once `busy` is false, subtract `published_bytes` from
+`completed_bytes` to include discarded images and the last unused file.
+These logical counts exclude partial writes from failed preparations.
+
 ## Verification and timing
 
 Run the cache and publication tests from the repository root.
 
 ```sh
-PYTHONPATH=tests:. python3 -m unittest test_mixed_cache test_bfd_cache test_daemon
+PYTHONPATH=tests:. python3 -m unittest test_mixed_cache test_bfd_cache test_daemon test_prewrite
 ```
 
 [GNU linker tests](../tests/test_bfd_cache.py) link and execute small programs,

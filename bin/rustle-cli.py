@@ -649,6 +649,8 @@ def configure(env, doctor=False):
     only = clif_only(env)
     if env.get("RUSTLE_SYNC", "1") not in ("0", "1"):
         raise Error("expected RUSTLE_SYNC=0 or 1")
+    if env.get("RUSTLE_PREWRITE", "0") not in ("0", "1"):
+        raise Error("expected RUSTLE_PREWRITE=0 or 1")
     bridge = env.get("RUSTLE_OHM_MIR") == "1"
     if env.get("RUSTLE_EXTENDED", "0") not in ("0", "1"):
         raise Error("expected RUSTLE_EXTENDED=0 or 1")
@@ -727,7 +729,7 @@ def configure(env, doctor=False):
         # Cargo may invoke rustc from a workspace member directory.
         env["RUSTLE_MIR_OUT"] = str(Path(dump).absolute())
     for name in ("RUSTLE_TOOLCHAIN", "RUSTLE_ENGINE", "RUSTLE_MODE", "RUSTLE_RATTLE",
-                 "RUSTLE_SOCKET", "RUSTLE_SYNC", "RUSTLE_MIR_OUT",
+                 "RUSTLE_SOCKET", "RUSTLE_SYNC", "RUSTLE_PREWRITE", "RUSTLE_MIR_OUT",
                  "RUSTLE_EXTENDED", "RUSTLE_SHARE_GENERICS", "RUSTLE_HOSTED"):
         key.update(name.encode() + b"=" + env.get(name, "").encode() + b"\0")
     engine = env.get("RUSTLE_ENGINE", "rattle")
