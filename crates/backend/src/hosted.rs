@@ -135,12 +135,12 @@ impl CodegenBackend for Hosted {
                 line.split_ascii_whitespace()
                     .any(|marker| marker == "(rustle-lto-v1)")
             });
+            let clif_pgo = env::var("RUSTLE_CLIF_VERSION").is_ok_and(|line| {
+                line.split_ascii_whitespace()
+                    .any(|marker| marker == "(rustle-pgo-v1)")
+            });
             if (cg.linker_plugin_lto.enabled() && !clif_lto)
-                || cg.profile_use.is_some()
-                || !matches!(
-                    cg.profile_generate,
-                    rustc_session::config::SwitchWithOptPath::Disabled
-                )
+                || (!clif_pgo && (cg.profile_use.is_some() || cg.profile_generate.enabled()))
                 || !s.sanitizers().is_empty()
             {
                 s.dcx().fatal(

@@ -359,7 +359,8 @@ pub fn check_flags<'a>(flags: &'a [String], abort: bool, version: &str) -> Resul
             "function-return" => {
                 setting != "keep" && (setting != "thunk-extern" || !has("(rustle-return-thunk-v1)"))
             }
-            "profile-use" | "profile-sample-use" | "profile-generate" | "sanitizer" => true,
+            "profile-use" | "profile-generate" => !has("(rustle-pgo-v1)"),
+            "profile-sample-use" | "sanitizer" => true,
             "llvm-plugins"
             | "llvm-module-flag"
             | "llvm-target-feature"

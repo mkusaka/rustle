@@ -1,0 +1,66 @@
+"""Check native trace opt-in, argument preservation, tail calls and per-thread order."""
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+
+tools = Path(__file__).resolve().parent
+compiler, backend = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
+events = runpy.run_path(str(tools / "xray.py"))["events"]
+source = """#![feature(explicit_tail_calls, instrument_fn)]
+#![allow(incomplete_features)]
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn traced(x: u64, y: f64) -> f64 {
+    std::hint::black_box(x) as f64 + y
+}
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn tail(x: u64, y: f64) -> f64 {
+    become traced(x, y)
+}
+#[inline(never)]
+#[instrument_fn = "off"]
+#[unsafe(no_mangle)]
+pub fn excluded(x: u64, y: f64) -> f64 {
+    tail(x, y)
+}
+fn main() {
+    let handles: Vec<_> = (0..3).map(|i| std::thread::spawn(move || {
+        assert_eq!(excluded(i, 0.25), i as f64 + 0.25);
+    })).collect();
+    for h in handles { h.join().unwrap(); }
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    raw = root / "events"
+    (root / "trace.rs").write_text(source)
+    env = dict(os.environ, RUSTC_BOOTSTRAP="1", RUSTLE_TRACE_FILE=str(raw))
+
+    def run(*cmd):
+        subprocess.run(cmd, cwd=root, env=env, check=True, timeout=120)
+
+    run("gcc", "-Wall", "-Wextra", "-Werror", "-O2", "-fPIC", "-c",
+        tools / "xray.c", "-o", "trace-hook.o")
+    cmd = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Clinker=gcc",
+           "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "trace.rs"]
+    # Without the opt-in cfg, linking needs no trace runtime.
+    run(*cmd)
+    run("./trace")
+    for level in (0, 3):
+        raw.write_bytes(b"")
+        run(*cmd, "--cfg=rustle_native_trace", "-Clink-arg=trace-hook.o", f"-Copt-level={level}")
+        run("./trace")
+        threads = {}
+        with raw.open("rb") as stream:
+            for event in events(stream):
+                name = event["name"]
+                if name in ("traced", "tail", "excluded"):
+                    threads.setdefault(event["tid"], []).append((name, event["cat"]))
+        expected = [("tail", "entry"), ("tail", "tail"),
+                    ("traced", "entry"), ("traced", "return")]
+        if len(threads) != 3 or any(seq != expected for seq in threads.values()):
+            raise SystemExit(f"Unexpected native trace events at O{level}")

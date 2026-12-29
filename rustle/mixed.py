@@ -450,10 +450,14 @@ class Mixed:
             check(pos == len(result))
             self.leaves.update(entries)
         check(sum(len(self.leaves[h]) for h in hashes) <= 4 << 20)
-        code = [list(self.leaves[h]) for h in hashes]
+        # Negotiate compact code only with clients that requested it.
+        if delta.get("hex") is True:
+            reply = dict(code_hex=[self.leaves[h].hex() for h in hashes])
+        else:
+            reply = dict(code=[list(self.leaves[h]) for h in hashes])
         while len(self.leaves) > 4096:
             self.leaves.popitem(last=False)
-        _send(writer, code=code)
+        _send(writer, **reply)
 
     def link(self, msg, reader, writer):
         try:

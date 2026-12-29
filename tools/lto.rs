@@ -1,9 +1,9 @@
 //! CLIF link-time optimization of closed integer leaf functions.
-use object::{Object as _, ObjectSymbol as _};
 use super::*;
 use cranelift_codegen::inline::{Inline, InlineCommand};
 use cranelift_codegen::ir::{self, InstructionData, Opcode};
 use cranelift_codegen::isa::CallConv;
+use object::{Object as _, ObjectSymbol as _};
 use rustc_codegen_ssa::back::lto::{SerializedModule, ThinShared};
 use rustc_codegen_ssa::traits::ModuleBufferMethods;
 use std::borrow::Cow;
@@ -11,8 +11,32 @@ use std::ffi::CString;
 use std::fs;
 use std::process::Command;
 use std::sync::Mutex;
-pub(super) const SECTION: &[u8] = b".rustle.clif.v1";
-pub(crate) type Index = FxHashMap<String, Option<Function>>;
+pub(super) const SECTION: &[u8] = b".rustle.clif.v2";
+#[derive(Default)]
+pub(crate) struct Index {
+    bodies: FxHashMap<String, Option<Function>>,
+    definitions: std::collections::HashSet<String>,
+}
+
+impl Index {
+    // An alternative definition can come from a unit without summaries,
+    // including weak symbols. Leave resolution to the native linker.
+    fn define(&mut self, name: &str) {
+        if !self.definitions.insert(name.to_owned()) {
+            self.bodies.insert(name.to_owned(), None);
+        }
+    }
+
+    fn local(&mut self, module: &AotModule) {
+        for (_, decl) in module.module.declarations().get_functions() {
+            if !matches!(decl.linkage, Linkage::Import | Linkage::Local) {
+                if let Some(name) = &decl.name {
+                    self.define(name);
+                }
+            }
+        }
+    }
+}
 
 // Serialize only one-entry integer expressions. Never infer semantics from
 // native bytes. A branch, side effect, pointer access or unknown operation
@@ -40,15 +64,14 @@ fn encode(f: &Function) -> Option<Vec<u8>> {
     }
     let ty = sig.returns[0].value_type;
     if !matches!(ty, types::I64 | types::I32)
-        || sig
-            .params
-            .iter()
-            .chain(&sig.returns)
-            .any(|p| *p != AbiParam::new(ty))
+        || sig.params.iter().chain(&sig.returns).any(|p| {
+            !matches!(p.value_type, types::I32 | types::I64) || *p != AbiParam::new(p.value_type)
+        })
     {
         return None;
     }
     let mut bytes = vec![ty.bytes() as u8, sig.params.len() as u8];
+    bytes.extend(sig.params.iter().map(|p| p.value_type.bytes() as u8));
     let mut current = f.layout.entry_block()?;
     let mut values = f.dfg.block_params(current).to_vec();
     if values.len() != sig.params.len() {
@@ -77,8 +100,23 @@ fn encode(f: &Function) -> Option<Vec<u8>> {
                     break;
                 }
                 InstructionData::UnaryImm { imm, .. } if op == Opcode::Iconst => {
-                    bytes.push(0);
+                    bytes.extend([0, f.dfg.value_type(f.dfg.first_result(inst)).bytes() as u8]);
                     bytes.extend(imm.bits().to_le_bytes());
+                }
+                InstructionData::Unary { arg, .. } => {
+                    let code = match op {
+                        Opcode::Ireduce => 13,
+                        Opcode::Sextend => 14,
+                        Opcode::Uextend => 15,
+                        Opcode::Bnot => 16,
+                        Opcode::Ineg => 17,
+                        Opcode::Bswap => 18,
+                        Opcode::Clz => 19,
+                        Opcode::Ctz => 20,
+                        Opcode::Popcnt => 21,
+                        _ => return None,
+                    };
+                    bytes.extend([code, id(arg)?]);
                 }
                 InstructionData::Binary { args, .. } => {
                     let code = match op {
@@ -88,6 +126,11 @@ fn encode(f: &Function) -> Option<Vec<u8>> {
                         Opcode::Band => 4,
                         Opcode::Bor => 5,
                         Opcode::Bxor => 6,
+                        Opcode::Ishl => 8,
+                        Opcode::Ushr => 9,
+                        Opcode::Sshr => 10,
+                        Opcode::Rotl => 11,
+                        Opcode::Rotr => 12,
                         _ => return None,
                     };
                     bytes.extend([code, id(args[0])?, id(args[1])?]);
@@ -100,7 +143,7 @@ fn encode(f: &Function) -> Option<Vec<u8>> {
                 _ => return None,
             }
             let result = f.dfg.first_result(inst);
-            if f.dfg.value_type(result) != ty {
+            if !matches!(f.dfg.value_type(result), types::I32 | types::I64) {
                 return None;
             }
             values.push(result);
@@ -115,11 +158,12 @@ fn decode(
     config: cranelift_codegen::isa::TargetFrontendConfig,
 ) -> Option<Function> {
     use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-    let ty = match bytes.first()? {
-        8 => types::I64,
-        4 => types::I32,
-        _ => return None,
+    let width = |n: u8| match n {
+        8 => Some(types::I64),
+        4 => Some(types::I32),
+        _ => None,
     };
+    let ty = width(*bytes.first()?)?;
     let count = usize::from(*bytes.get(1)?);
     if count > 4 {
         return None;
@@ -127,7 +171,10 @@ fn decode(
     bytes = &bytes[2..];
     let mut f = Function::new();
     f.signature.call_conv = CallConv::SystemV;
-    f.signature.params = vec![AbiParam::new(ty); count];
+    for &n in bytes.get(..count)? {
+        f.signature.params.push(AbiParam::new(width(n)?));
+    }
+    bytes = &bytes[count..];
     f.signature.returns.push(AbiParam::new(ty));
     let mut cx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut f, &mut cx);
@@ -141,25 +188,56 @@ fn decode(
         bytes = rest;
         let result = match tag {
             0 => {
+                let ty = width(*bytes.first()?)?;
+                bytes = &bytes[1..];
                 let imm = i64::from_le_bytes(bytes.get(..8)?.try_into().ok()?);
                 bytes = &bytes[8..];
                 b.ins().iconst(ty, imm)
             }
-            1..=6 => {
+            1..=6 | 8..=12 => {
                 let x = *values.get(usize::from(*bytes.first()?))?;
                 let y = *values.get(usize::from(*bytes.get(1)?))?;
                 bytes = &bytes[2..];
+                if tag <= 6 && b.func.dfg.value_type(x) != b.func.dfg.value_type(y) {
+                    return None;
+                }
                 match tag {
                     1 => b.ins().iadd(x, y),
                     2 => b.ins().isub(x, y),
                     3 => b.ins().imul(x, y),
                     4 => b.ins().band(x, y),
                     5 => b.ins().bor(x, y),
-                    _ => b.ins().bxor(x, y),
+                    6 => b.ins().bxor(x, y),
+                    8 => b.ins().ishl(x, y),
+                    9 => b.ins().ushr(x, y),
+                    10 => b.ins().sshr(x, y),
+                    11 => b.ins().rotl(x, y),
+                    _ => b.ins().rotr(x, y),
+                }
+            }
+            13..=21 => {
+                let arg = *values.get(usize::from(*bytes.first()?))?;
+                bytes = &bytes[1..];
+                let src = b.func.dfg.value_type(arg);
+                match tag {
+                    13 if src == types::I64 => b.ins().ireduce(types::I32, arg),
+                    14 if src == types::I32 => b.ins().sextend(types::I64, arg),
+                    15 if src == types::I32 => b.ins().uextend(types::I64, arg),
+                    16 => b.ins().bnot(arg),
+                    17 => b.ins().ineg(arg),
+                    18 => b.ins().bswap(arg),
+                    19 => b.ins().clz(arg),
+                    20 => b.ins().ctz(arg),
+                    21 => b.ins().popcnt(arg),
+                    _ => return None,
                 }
             }
             7 if bytes.len() == 1 => {
-                b.ins().return_(&[*values.get(usize::from(bytes[0]))?]);
+                let ret = *values.get(usize::from(bytes[0]))?;
+                if b.func.dfg.value_type(ret) != ty {
+                    return None;
+                }
+                b.ins().return_(&[ret]);
                 b.finalize(config);
                 return Some(f);
             }
@@ -201,6 +279,7 @@ fn import(
             .ok_or("invalid CLIF length")?;
         let body = decode(payload, config).ok_or("invalid CLIF expression")?;
         index
+            .bodies
             .entry(name.into())
             .and_modify(|x| *x = None)
             .or_insert(Some(body));
@@ -240,7 +319,7 @@ impl Inline for Imports<'_> {
         let Some(name) = target.name.as_deref() else {
             return InlineCommand::KeepCall;
         };
-        let Some(Some(body)) = self.index.get(name) else {
+        let Some(Some(body)) = self.index.bodies.get(name) else {
             return InlineCommand::KeepCall;
         };
         if caller.dfg.signatures[decl.signature] != body.signature {
@@ -292,6 +371,13 @@ fn dependencies(paths: &[PathBuf], index: &mut Index, config: Config) -> Result<
                 || obj.kind() != object::ObjectKind::Relocatable
             {
                 return Err("Cranelift LTO needs native x86-64 ELF inputs".into());
+            }
+            for symbol in obj.symbols() {
+                if symbol.is_definition() && symbol.is_global() {
+                    if let Ok(name) = symbol.name() {
+                        index.define(name);
+                    }
+                }
             }
             for section in obj.sections() {
                 if section.name_bytes().ok() == Some(SECTION) {
@@ -351,6 +437,7 @@ fn fat_inner(
         let FatLtoInput::InMemory(m) = input else {
             return Err("incremental CLIF LTO is unsupported".into());
         };
+        index.local(&m.module_llvm);
         import(
             &mut index,
             &m.module_llvm.summaries,
@@ -447,14 +534,12 @@ pub(super) fn thin(
         else {
             dcx.fatal("incremental CLIF ThinLTO is unsupported")
         };
-        let cfg = buffer
-            .module
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .module
-            .target_config();
+        let cfg = {
+            let guard = buffer.module.lock().unwrap();
+            let module = guard.as_ref().unwrap();
+            index.local(module);
+            module.module.target_config()
+        };
         config = Some(cfg);
         import(&mut index, buffer.data(), cfg, None).unwrap_or_else(|e| dcx.fatal(e));
         modules.push(SerializedModule::Local(buffer));

@@ -28,8 +28,8 @@ pub fn leaves(words: &[&[u32]]) -> io::Result<Vec<Vec<u8>>> {
             format!("{:x}", sha.finalize())
         })
         .collect();
-    let reply = c.exchange(json!({"v":1,"op":"leaves","identity":id,"hashes":hashes}))?;
-    let need: Vec<usize> = serde_json::from_value(reply["need"].clone())?;
+    let mut reply = c.exchange(json!({"v":1,"op":"leaves","identity":id,"hashes":hashes}))?;
+    let need: Vec<usize> = serde_json::from_value(reply["need"].take())?;
     let mut delta = Vec::new();
     for &i in &need {
         delta.push(
@@ -38,8 +38,8 @@ pub fn leaves(words: &[&[u32]]) -> io::Result<Vec<Vec<u8>>> {
                 .ok_or_else(|| io::Error::other("unknown leaf"))?,
         );
     }
-    let result = c.exchange(json!({"v":1,"op":"finish","bodies":delta}))?;
-    let bytes: Vec<Vec<u8>> = serde_json::from_value(result["code"].clone())?;
+    let result = c.exchange(json!({"v":1,"op":"finish","bodies":delta,"hex":true}))?;
+    let bytes = decode_leaves(result)?;
     if bytes.len() != words.len() {
         return Err(io::Error::other("wrong leaf count"));
     }
@@ -175,4 +175,59 @@ fn link() -> io::Result<()> {
 
 pub fn dispatch() -> Option<io::Result<()>> {
     (env::var("RUSTLE_MIXED_LINK").as_deref() == Ok("1")).then(link)
+}
+
+// Avoid a JSON number and a serde_json::Value allocation for each byte.
+// An older daemon ignores the request flag and returns integer arrays.
+fn decode_leaves(mut reply: Value) -> io::Result<Vec<Vec<u8>>> {
+    let Some(encoded) = reply.get("code_hex") else {
+        return Ok(serde_json::from_value(reply["code"].take())?);
+    };
+    let invalid = || io::Error::other("invalid Quick code");
+    encoded
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|leaf| {
+            let text = leaf.as_str().ok_or_else(invalid)?;
+            let (pairs, tail) = text.as_bytes().as_chunks::<2>();
+            if !tail.is_empty() {
+                return Err(invalid());
+            }
+            pairs
+                .iter()
+                .map(|&[a, b]| {
+                    let digit = |byte: u8| (byte as char).to_digit(16).ok_or_else(invalid);
+                    Ok((digit(a)? * 16 + digit(b)?) as u8)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_and_legacy_quick_code() {
+        let expected = vec![vec![0, 16, 255], vec![]];
+        assert_eq!(
+            decode_leaves(json!({"code_hex":["0010ff", ""]})).unwrap(),
+            expected
+        );
+        assert_eq!(
+            decode_leaves(json!({"code":[[0,16,255], []]})).unwrap(),
+            expected
+        );
+        for bad in [
+            json!(0),
+            json!(["f"]),
+            json!(["gg"]),
+            json!([3]),
+            json!(["é"]),
+        ] {
+            assert!(decode_leaves(json!({"code_hex":bad})).is_err());
+        }
+    }
 }

@@ -26,6 +26,21 @@ def archive(metadata=b"meta", native=b"body", name="a.rcgu.o/"):
 
 
 class MixedCache(unittest.TestCase):
+    def test_compact_and_legacy_code_replies(self):
+        server = mixed.Mixed(None)
+        server.leaves.update(a=b"\x00\xff", b=b"\x10")
+        for flags, field, data in [
+            ({}, "code", [[0, 255], [16], [0, 255]]),
+            ({"hex": True}, "code_hex", ["00ff", "10", "00ff"]),
+        ]:
+            reader, writer = BytesIO(), BytesIO()
+            _send(reader, op="finish", bodies=[], **flags)
+            reader.seek(0)
+            server.bodies({"hashes": ["a", "b", "a"]}, reader, writer)
+            writer.seek(0)
+            self.assertEqual(_receive(writer)["need"], [])
+            self.assertEqual(_receive(writer)[field], data)
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

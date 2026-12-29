@@ -152,7 +152,8 @@ def check_clif_flags(flags, env):
                     and not disabled and "(rustle-retpoline-v1)" not in markers)
                 or (key == "function-return" and setting != "keep"
                     and (setting != "thunk-extern" or "(rustle-return-thunk-v1)" not in markers))
-                or key in ("profile-use", "profile-sample-use", "profile-generate", "sanitizer")
+                or key in ("profile-sample-use", "sanitizer")
+                or (key in ("profile-use", "profile-generate") and "(rustle-pgo-v1)" not in markers)
                 or (key in ("llvm-plugins", "llvm-module-flag", "llvm-target-feature", "passes",
                             "remark", "autodiff", "offload") and setting.strip())
                 or (key == "instrument-mcount" and not disabled

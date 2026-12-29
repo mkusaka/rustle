@@ -11,8 +11,34 @@ cmd = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "--emit=link"
        "-Copt-level=3", "-Ccodegen-units=4", "-Clinker=gcc", "-Clinker-features=-lld",
        "-Clink-arg=-fuse-ld=bfd"]
 with tempfile.TemporaryDirectory() as tmp:
+    # An unsummarized weak definition in another rlib makes the strong
+    # symbol ineligible for substitution. Leave the choice to ld.
+    other = Path(tmp, "other.rs")
+    other.write_text("""
+#![feature(linkage)]
+#[unsafe(export_name = "rustle_shared")]
+#[linkage = "weak"]
+pub extern "C" fn alternate(x: u64) -> u64 { x + 100 }
+#[inline(never)]
+pub fn marker() -> u64 { 5 }
+""")
+    # Model two versions of the same crate with distinct metadata.
+    subprocess.run([*cmd, "--crate-type=rlib", "--crate-name=dep", "-Cmetadata=other",
+                    other, "-o", "libother.rlib"], cwd=tmp, env=env, check=True, timeout=120)
     dep = Path(tmp, "dep.rs")
     dep.write_text("""
+#[unsafe(no_mangle)]
+pub extern "C" fn rustle_rotate(x: u64, n: u32) -> u64 { !x.rotate_left(n) }
+#[unsafe(no_mangle)]
+pub extern "C" fn rustle_shift(x: i32, y: u32) -> i64 { ((x >> y) as i64) << 2 }
+#[unsafe(no_mangle)]
+pub extern "C" fn rustle_narrow(x: u64) -> u32 { (x as u32).swap_bytes() }
+#[unsafe(no_mangle)]
+pub extern "C" fn rustle_zero(x: u32) -> u64 { x as u64 + 1 }
+#[unsafe(no_mangle)]
+pub extern "C" fn rustle_bits(x: u32) -> u32 { (x.count_ones() + x.leading_zeros()) ^ x.trailing_zeros() }
+#[unsafe(no_mangle)]
+pub extern "C" fn rustle_shared(x: u64) -> u64 { x + 4 }
 #[unsafe(no_mangle)]
 pub extern "C" fn rustle_transform(x: u64) -> u64 { x * 7 + 3 }
 #[unsafe(no_mangle)]
@@ -22,7 +48,13 @@ pub extern "C" fn rustle_unchanged(x: u64) -> u64 { x * 2 }
     main = Path(tmp, "main.rs")
     main.write_text("""
 fn main() {
-    let n = std::hint::black_box(5);
+    let n = std::hint::black_box(other::marker());
+    assert_eq!(dep::rustle_shared(n), 9);
+    assert_eq!(dep::rustle_rotate(n, 65), !10u64);
+    assert_eq!(dep::rustle_shift(-(n as i32), 1), -12);
+    assert_eq!(dep::rustle_narrow(n + (1 << 32)), 5u32 << 24);
+    assert_eq!(dep::rustle_zero(!(n as u32)), 4294967291);
+    assert_eq!(dep::rustle_bits(n as u32), 31);
     println!("{} {}", dep::rustle_transform(n), dep::rustle_unchanged(n));
 }
 """)
@@ -30,10 +62,14 @@ fn main() {
                    cwd=tmp, env=env, check=True, timeout=120)
     for mode in ("off", "thin", "fat"):
         subprocess.run([*cmd, "--crate-type=bin", "--extern", "dep=libdep.rlib",
-                        f"-Clto={mode}", main], cwd=tmp, env=env, check=True, timeout=120)
+                        "--extern", "other=libother.rlib", f"-Clto={mode}", main],
+                       cwd=tmp, env=env, check=True, timeout=120)
         binary = Path(tmp, "main")
         if subprocess.check_output([binary], timeout=10) != b"38 10\n":
             raise SystemExit(f"Incorrect CLIF LTO result for {mode}")
         symbols = subprocess.check_output(["nm", "--defined-only", binary], text=True).split()
-        if ("rustle_transform" in symbols) != (mode == "off") or "rustle_unchanged" not in symbols:
-            raise SystemExit(f"Incorrect CLIF LTO inlining for {mode}")
+        for leaf in ("transform", "rotate", "shift", "narrow", "zero", "bits"):
+            if (f"rustle_{leaf}" in symbols) != (mode == "off"):
+                raise SystemExit(f"Incorrect CLIF LTO inlining of {leaf} for {mode}")
+        if not {"rustle_unchanged", "rustle_shared"}.issubset(symbols):
+            raise SystemExit(f"Missing native CLIF LTO definition for {mode}")

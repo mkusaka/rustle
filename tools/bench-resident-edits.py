@@ -37,6 +37,8 @@ def outcome(proc, action, expected, phases=None):
         raise RuntimeError("incorrect output after edit")
     if action == "test" and "test result: ok. 1 passed; 0 failed;" not in data.decode():
         raise RuntimeError("missing successful test")
+    if not any(s.startswith("rustle-leaves: {") for s in lines):
+        raise RuntimeError("resident Quick transport fell back to one-shot compilation")
     units = [json.loads(s[8:]) for s in lines if s.startswith("rustle: {")]
     if ("rustle: resident compiler status 0" not in lines or not units
             or not any(u["rattle_functions"] for u in units)

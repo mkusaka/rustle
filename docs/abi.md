@@ -51,7 +51,7 @@ Quick emits raw instructions without source-level debug information or call fram
 
 ## Selection and verification
 
-[Partitioning](../crates/backend/src/hosted/partition.rs) excludes the entry point, generic instances, special linkage and unsupported codegen options. Forced frame pointers and bitcode-bearing rlibs also prevent Quick selection. The staged Cranelift backend supports [limited CLIF LTO](cranelift-cli.md#native-clif-lto). The CLI rejects LLVM coverage, sanitizers and profile-guided optimization. In LLVM hosted mode these options exclude Quick. Quick must produce relocation-free code. The Cranelift CLI requires the adapter. LLVM hosted builds can proceed without it. An adapter error can stop either build.
+[Partitioning](../crates/backend/src/hosted/partition.rs) excludes the entry point, generic instances, special linkage and unsupported codegen options. Forced frame pointers and bitcode-bearing rlibs also prevent Quick selection. The staged Cranelift backend supports [limited CLIF LTO](cranelift-cli.md#native-clif-lto). The CLI rejects LLVM coverage, sanitizers and LLVM profile formats. In LLVM hosted mode these options exclude Quick. Quick must produce relocation-free code. The Cranelift CLI requires the adapter. LLVM hosted builds can proceed without it. An adapter error can stop either build.
 
 Set `RUSTLE_TRACE=1` on a clean build to inspect `backend`, `rattle_functions`, `cranelift_items` and `llvm_items`. `rattle_functions` counts functions Quick emitted. The backend item counts can include non-function items. Cargo can replay prior compiler diagnostics. See [compatibility](compatibility.md) for engine and compiler selection.
 

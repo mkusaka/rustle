@@ -695,6 +695,49 @@ extern crate test;
                 failed = self.invoke("bench", "--no-run", RUSTFLAGS="-Clto=thin", ok=False, **env)
                 self.assertTrue("Cranelift does not support" in failed.stderr)
 
+    def test_release_lto_proc_macro_and_libtest(self):
+        self.require_clif()
+        backend = self.env.get("RUSTLE_CLIF_BACKEND", "cranelift")
+        version = subprocess.check_output(["rustc", NIGHTLY, f"-Zcodegen-backend={backend}", "-vV"],
+                                          env=self.env, text=True)
+        if "(rustle-lto-v1)" not in version.split():
+            self.skipTest("stage a backend with native CLIF LTO")
+        for name in ("expand", "math"):
+            folder = self.root / name
+            (folder / "src").mkdir(parents=True)
+            (folder / "Cargo.toml").write_text(
+                f'[package]\nname="{name}"\nversion="0.1.0"\nedition="2024"\n'
+                + ('[lib]\nproc-macro=true\n' if name == "expand" else ''))
+        (self.root / "expand/src/lib.rs").write_text("""
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn input(_: TokenStream) -> TokenStream { "5u32".parse().unwrap() }
+""")
+        (self.root / "math/src/lib.rs").write_text("""
+#[unsafe(no_mangle)]
+pub extern "C" fn scale(x: u32) -> u64 { (x as u64) * 7 + 3 }
+""")
+        (self.root / "src/main.rs").write_text("""
+fn main() { println!("{}", math::scale(expand::input!())); }
+#[test]
+fn generated() { assert_eq!(math::scale(expand::input!()), 38); }
+#[test]
+#[should_panic]
+fn unwind() { panic!("expected"); }
+""")
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[dependencies]\nexpand={path="expand"}\nmath={path="math"}\n'
+                           '[profile.release]\ncodegen-units=4\n')
+        for mode, python in (("thin", "0"), ("true", "1")):
+            with self.subTest(mode=mode, python=python):
+                env = dict(CARGO_PROFILE_RELEASE_LTO=mode, RUSTLE_PYTHON=python)
+                run = self.invoke("run", "--release", **env)
+                self.assertEqual(run.stdout.strip(), "38")
+                self.assertTrue("inlined a CLIF LTO leaf" in run.stderr)
+                test = self.invoke("test", "--release", **env)
+                self.assertIn("2 passed", test.stdout)
+                self.assertTrue("inlined a CLIF LTO leaf" in test.stderr)
+
     def test_custom_profile_and_target_selection(self):
         self.require_clif()
         with (self.root / "Cargo.toml").open("a") as manifest:

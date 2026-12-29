@@ -119,12 +119,16 @@ impl Channel {
     }
 
     pub fn exchange(&mut self, request: Value) -> io::Result<Value> {
-        let packet = serde_json::to_vec(&request)?;
-        if packet.len() > LIMIT {
+        // Send header and payload together. On a FIFO each write also
+        // requires a poll and can wake a reader waiting for the payload.
+        let mut packet = Vec::with_capacity(128);
+        packet.extend_from_slice(&[0; 4]);
+        serde_json::to_writer(&mut packet, &request)?;
+        let size = packet.len() - 4;
+        if size > LIMIT {
             return Err(io::Error::other("Rustle request too large"));
         }
-        self.writer
-            .write_all(&(packet.len() as u32).to_be_bytes())?;
+        packet[..4].copy_from_slice(&(size as u32).to_be_bytes());
         self.writer.write_all(&packet)?;
         self.writer.flush()?;
         receive(&mut self.reader)
@@ -155,6 +159,29 @@ fn receive(mut reader: impl Read) -> io::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exchange_writes_one_complete_frame() {
+        struct CheckFrame;
+        impl Write for CheckFrame {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                assert_eq!(receive(buf)?, serde_json::json!({"v":1,"message":"修正"}));
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut channel = Channel {
+            reader: Box::new(&b"\0\0\0\x07{\"v\":1}"[..]),
+            writer: Box::new(CheckFrame),
+            _ticket: None,
+        };
+        let reply = channel
+            .exchange(serde_json::json!({"v":1,"message":"修正"}))
+            .unwrap();
+        assert_eq!(reply["v"], 1);
+    }
 
     #[test]
     fn reject_bad_frames() {

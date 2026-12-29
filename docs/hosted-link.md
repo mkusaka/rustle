@@ -35,8 +35,10 @@ Use one-shot builds for release artifacts.
 1. Rustc processes the crate and the plugin checks optimized MIR against
    the [Rust ABI](abi.md). The daemon requests only missing bodies by hash,
    deduplicates them and submits one RSL2 batch to a persistent Quick
-   adapter. It returns machine code for the full selection. The plugin
-   writes a relocatable ELF object directly, with one 16-byte-aligned text
+   adapter. It returns machine code for the full selection. Clients can
+   request one hex string per function to avoid parsing a JSON number per
+   byte. Both sides still accept the original integer-array protocol.
+   The plugin writes a relocatable ELF object with one 16-byte-aligned text
    section per function and the requested symbol visibility.
 2. A cacheable first link runs the local compiler driver. Rustle requests
    a linker dependency file and disables the ELF build ID to avoid stale
@@ -83,8 +85,10 @@ original bytes. Writing through a shared mapping of the published executable
 would violate that guarantee.
 
 When supported, a private reflink snapshot allows a copy-on-write update even
-after Cargo removes the old output. Otherwise Rustle copies nonzero pages
-to a temporary file and applies the edits. A dense executable may require
+after Cargo removes the old output. Otherwise Rustle writes nonzero pages
+from the edited snapshot directly to a temporary file. If the set of zero
+pages changes, Rustle copies the old nonzero pages and applies the edits
+separately to preserve sparse writes. A dense executable may require
 copying nearly its entire size for one changed function. In the JSON link
 log, `hit` means the final linker was skipped. Compare `changed` and
 `patch_bytes` with `copied_bytes` and `cloned_bytes` to see the publication

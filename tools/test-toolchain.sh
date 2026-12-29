@@ -83,6 +83,13 @@ LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" \
     >stdout 2>coverage-log
 grep -Fq '1 passed; 0 failed' stdout
 grep -Eq '^DA:3,[1-9][0-9]*$' "$tmp/test.info"
+for mode in generate use; do
+    LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" \
+        python3 "$repo/tools/pgo.py" "$mode" "$tmp/train.pgo" -- \
+        cargo +rustle run --release --offline -- trained >stdout 2>"pgo-$mode-log"
+    grep -Fxq trained stdout
+done
+
 # Exercise the same backend through the Cargo rustc subcommand. Request
 # all four forms of instrumentation on the final crate only.
 cp "$repo/tools/mcount-test.rs" src/main.rs
@@ -118,7 +125,7 @@ binary=$(artifact)
 nm -u "$binary" >imports
 grep -Fq __fentry__ imports
 "$binary"
-for log in default-log run-log test-log coverage-log instrument-log fentry-log; do
+for log in default-log run-log test-log coverage-log pgo-generate-log pgo-use-log instrument-log fentry-log; do
     grep -Fq '"backend":"cranelift"' "$log"
     grep -Fq '"llvm":false' "$log"
     grep -Fq '"llvm_items":0' "$log"

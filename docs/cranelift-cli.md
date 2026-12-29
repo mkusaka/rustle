@@ -67,8 +67,9 @@ for `catch_unwind` and cleanup during panic.
 | Inline assembly and SIMD | The [CLI tests](../tests/test_cranelift_cli.py) exercise x86 register assembly, portable SIMD, SSE2 and AVX2 when detected. Other intrinsics may be missing. |
 | GNU mcount, stack protection, stack sizes, patchable entries | Supported on [matching staged compilers](../README.md#validation-and-profiling). The CLI checks each capability before codegen. |
 | Cargo thin or fat LTO | [Native CLIF leaf inlining](#native-clif-lto) on matching staged backends |
+| Native function tracing | [Entry, return and tail events](#native-function-tracing) on matching staged compilers |
 | Native line and branch coverage | Use [the LCOV runner](../tools/coverage.py) with a matching portable host |
-| LLVM coverage, profile generation or use, XRay, sanitizers | Rejected to avoid silently omitting instrumentation |
+| LLVM coverage, LLVM profiles, XRay, sanitizers | Rejected to avoid silently omitting instrumentation |
 | Other compiler backends, custom linker selection or direct `--sysroot` flags | Rejected. Use `RUSTLE_SYSROOT` for a matching Rustle sysroot. |
 | Watch, nextest run, optional Rattle daemon | Supported with the native CLI |
 | Cargo configuration files | The native CLI reads the target directory through Cargo metadata. Cargo applies `rustflags` and the compiler wrapper validates the resulting arguments. |
@@ -256,6 +257,29 @@ receive arguments after `--`. Cargo adds `--bench` to benchmark invocations,
 so a custom benchmark must accept it. The custom harness decides which
 other options such as `--list` it supports.
 
+## Native function tracing
+
+With a matching portable x86-64 GNU/Linux host, run from the checkout
+and choose a fresh trace path.
+
+```bash
+python3 tools/xray.py -o trace.json -- cargo +rustle test --offline --manifest-path examples/hosted/Cargo.toml
+```
+
+The runner adds `--cfg=rustle_native_trace` and a GCC-built collector to
+Cargo and doctest builds. Open the resulting Trace Event JSON in a local
+viewer. Each instant event carries a symbol, a monotonic timestamp, a
+process and thread ID, and a category (`entry`, `return` or `tail`). A panic
+can leave a function without a return event. A self tail call lowered to
+a loop stays in the same function. Build scripts can contribute events.
+
+Instrumentation covers emitted MIR functions, excluding naked functions
+and `#[instrument_fn = "off"]`. Prebuilt dependencies and inlined calls
+have no separate events. The collector appends each event to a private
+file and can lose events on I/O failure. Use short runs because logging
+changes timings and traces grow with call count. Review symbols before
+sharing. LLVM XRay sleds, runtime patching and XRay logs remain unsupported.
+
 ## Native CLIF LTO
 
 Use `lto = "thin"` or `lto = true` in a non-incremental release profile.
@@ -265,7 +289,11 @@ CLIF summaries in an excluded ELF section. No external LTO plugin or
 LLVM bitcode is used. Executable links import eligible integer leaves
 from other codegen units and rlibs into local callers. Only straight-line
 32- or 64-bit System V integer expressions with matching signatures,
-up to four arguments and no side effects qualify. Other functions and
+up to four arguments and no side effects qualify. The pass handles
+arithmetic and bitwise operations, shifts, rotates, byte swaps, bit
+counts, and widening or narrowing conversions. Multiple definitions
+of a symbol, including weak alternatives, prevent inlining across
+the participating Rust objects. Other functions and
 `#[inline(never)]` definitions retain their native implementations.
 There is no interprocedural optimization between precompiled dependencies.
 
@@ -393,3 +421,24 @@ file modification, execution and process exit.
 Every warm daemon build patched one function. The daemon was still
 about 21% and 20% slower than stock Cargo respectively. These numbers
 exclude the separate resident watch workflow described above.
+
+## Native profile-guided block layout
+
+Run a representative workload with the portable host and use the resulting
+profile with the same source, compiler and optimization settings.
+
+```sh
+python3 tools/pgo.py generate train.pgo -- cargo +rustle run --release
+python3 tools/pgo.py use train.pgo -- cargo +rustle build --release
+```
+
+The runner disables incremental compilation. Training adds an atomic
+counter per reachable MIR block. GCC builds a small collector that writes
+per-process records at normal exit. The runner merges these into a new
+`RUSTPGO1` file. The second build uses the profile digest to invalidate
+Cargo's cache and emits no training counters. When the busiest block
+has at least 100 hits, Cranelift marks non-entry blocks with fewer than
+1% of that count as cold. Unmatched functions retain their usual
+layout. Function and control-flow hashes are hints, so retrain after
+source changes. This only affects code layout. LLVM profdata, sampling
+and value profiling remain unsupported.
