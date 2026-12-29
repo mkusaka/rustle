@@ -23,19 +23,31 @@ and omit `tools/build-cranelift.sh`. The nightly route loads LLVM during
 bootstrap. The host seed route checks the seed binaries and their
 dynamic dependencies before use.
 
-The default build checks the driver and backend with Cargo. It also resolves
-rustdoc in a separate workspace. It does not install a compiler. To link the
-driver and run a native object test without a target standard library, use
+The default command checks the driver, the patched Cranelift backend and
+the Rustle plugin with Cargo. It resolves rustdoc in a separate workspace.
+For an experimental full build with target libraries and doctests, run
 
 ```sh
 tools/check-ohm-build.sh --driver target/ohm-src target/ohm-build
 ```
 
-This places the compiler under `target/ohm-build/driver`. The compiler
-process uses the seed's runtime library. Target code still requires a
-standard library built with the fork. The driver probe checks dynamic
-dependencies, requires Cranelift as the default backend, rejects an
-explicit LLVM request and runs a Rust function called from C.
+The full build creates a disposable compiler under `target/ohm-build/driver`.
+The driver probe checks its dynamic dependencies, requires Cranelift as
+the default backend, rejects an explicit LLVM request and runs a Rust
+function called from C. It checks the Rustle plugin against the new
+driver before compiling programs with it.
+
+The compiler process loads the seed's runtime from the driver's `lib`.
+Target programs use a separate standard library and libtest built by
+Ohm under `lib/rustlib/x86_64-unknown-linux-gnu/lib`. The bootstrap
+builds rustdoc with the same seed as the compiler, using private compiler
+metadata outside the target directory. The doctest must compile and run
+using the new driver. A partial build directory is unsafe to reuse.
+The full build needs network access for locked crates and backtrace-rs.
+
+This port is under development. The CI branch prefix `ci/ohm-host-full-`
+selects the full build. The `ci/ohm-host-full-seed-` variant also stages
+a Cranelift seed first. That initial seed still needs the pinned nightly.
 
 ## Source inputs
 

@@ -66,7 +66,7 @@ class OhmStaging(unittest.TestCase):
             abi = (crate / "src/abi/mod.rs").read_text()
             self.assertNotIn("PassMode::IndirectUnsized", abi)
             self.assertIn("HasTypingEnv::typing_env(fx)", abi)
-            self.assertIn("span: rustc_span::DUMMY_SP,", aot)
+            self.assertIn("span: rustc_span::DUMMY_SP.data(),", aot)
             self.assertEqual(abi.count("mode: IndirectMode::Pointer, meta_attrs: None,"), 2)
             base = (crate / "src/base.rs").read_text()
             self.assertIn("to_real_filename(map.working_dir(), source.as_path())", base)

@@ -74,6 +74,9 @@ class OhmPlugin(unittest.TestCase):
         self.assertIn("rustc_ast", backend["dependencies"])
         self.assertIn("rustc_driver", backend["dependencies"])
         self.assertEqual(backend["dependencies"]["object"]["version"], "=0.39.1")
+        for module in ("aggregate", "boxed"):
+            body = (copies / "backend/src/lower" / f"{module}.rs").read_text()
+            self.assertEqual(body.count("use rustc_middle::ty::consts::ConstExt;"), 1)
         stamp = (copies / "backend/build.rs").read_text()
         self.assertIn("Cranelift version: 0.135.0 (rustle-gnu-as-v1)", stamp)
         self.assertNotIn("Command::new", stamp)

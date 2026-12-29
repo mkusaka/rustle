@@ -20,6 +20,13 @@ host=x86_64-unknown-linux-gnu
 source "$tools/host-seed.sh"
 python3 "$tools/check-ohm-source.py" "$src" --require-lock
 mkdir "$work"
+# Build the seed outside the compiler workspace. The initial nightly
+# still links LLVM. Only the subsequent Ohm build can use an audited host.
+if [[ ${GITHUB_ACTIONS:-} == true && ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-seed-* ]]; then
+    initial=$(realpath -e "$tools/../target/tools/librustc_codegen_cranelift.so")
+    RUSTLE_STAGE0_CLIF="$initial" "$tools/bootstrap-host.sh" "$work/seed"
+    export RUSTLE_HOST_SEED="$work/seed"
+fi
 if [[ -n ${RUSTLE_HOST_SEED:-} ]]; then
     sysroot=$(realpath -e "$RUSTLE_HOST_SEED")
     rustle_use_host_seed "$sysroot" 8eb778d04094d3af4b26580cab327e0413eb1e02
@@ -95,7 +102,19 @@ if (( !driver )); then
     echo "Checked the Ohm driver and backend sources. No host was built."
     exit 0
 fi
-"${cargo[@]}" build "${args[@]}" -j "${JOBS:-3}" -p rustc-main -p rustc_codegen_cranelift -p rustc_codegen_rustle
+# GNU ld binds calls within the driver locally. Apply this only to
+# rustc_driver, leaving interposition for plugins and the standard library.
+cat >"$work/link-driver" <<'SH'
+#!/usr/bin/env bash
+set -eu
+if [[ ${2:-} == --crate-name && ${3:-} == rustc_driver ]]; then
+    exec "$@" -Clink-arg=-Wl,-Bsymbolic-functions
+fi
+exec "$@"
+SH
+chmod +x "$work/link-driver"
+rustle_with_gnu_tools "$host" env RUSTC_WORKSPACE_WRAPPER="$work/link-driver" \
+    "$sysroot/bin/cargo" build -Zembed-metadata=no --keep-going "${args[@]}" -j "${JOBS:-3}" -p rustc-main -p rustc_codegen_cranelift -p rustc_codegen_rustle
 out="$work/target/debug"
 root="$work/driver"
 lib="$root/lib/rustlib/$host"
@@ -107,8 +126,8 @@ ln "$out/librustc_codegen_cranelift.so" "$plugin"
 # rlibs to target code compiled by the fork's different rustc ABI.
 cp "$sysroot/lib/rustlib/$host/lib"/libstd-*.so "$root/lib/"
 shopt -s nullglob
-for path in "$out"/build/*/*/out/lib*.{rmeta,so}; do
-    [[ $path == */librustc_codegen_cranelift* ]] && continue
+for path in "$out"/build/*/*/out/lib*.{rmeta,so} "$out"/deps/lib*.{rmeta,so}; do
+    [[ $path == */librustc_codegen_*so ]] && continue
     ln "$path" "$work/compiler-lib/"
 done
 shopt -u nullglob
@@ -125,5 +144,6 @@ for path in "$work/ohm-std/lib/rustlib/$host/lib/"*; do
 done
 ln "$work/ohm-std/rustle-sysroot.json" "$root/"
 "$tools/smoke-ohm-host.sh" "$root"
+python3 "$tools/smoke-ohm-plugin.py" "$root" "$out/librustc_codegen_rustle.so"
 RUSTLE_HOST_SEED="$sysroot" RUSTLE_OHM_PRIVATE="$work/compiler-lib" \
     "$tools/build-ohm-rustdoc.sh" "$work/docs" "$root" "$sysroot/bin/cargo"

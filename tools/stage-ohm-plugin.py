@@ -89,6 +89,13 @@ def stage(root):
                 # Nested lowering modules also use rustc_ast.
                 imports = {dep for rs in (out / "src").rglob("*.rs")
                            for dep in re.findall(r"^\s*extern crate (rustc_\w+);", rs.read_text(), re.M)}
+                # Ohm exposes target-sized constant evaluation through a trait.
+                for module in ("aggregate", "boxed"):
+                    rs = out / "src/lower" / f"{module}.rs"
+                    body = rs.read_text()
+                    require("try_to_target_usize(" in body, "Unexpected constant evaluation site")
+                    rs.write_text(replace(body, "use super::*;",
+                                          "use super::*;\nuse rustc_middle::ty::consts::ConstExt;"))
                 imports.remove("rustc_codegen_llvm")
                 require({"rustc_ast", "rustc_driver", "rustc_codegen_ssa"} <= imports,
                         "Unexpected Rustle compiler imports")

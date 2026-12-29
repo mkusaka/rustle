@@ -12,12 +12,23 @@ root=$(realpath -e "$2")
 cargo=$(realpath -e "$3")
 host=x86_64-unknown-linux-gnu
 seed=
+stage0=
 if [[ -n ${RUSTLE_HOST_SEED:-} ]]; then
     seed=$(realpath -e "$RUSTLE_HOST_SEED")
     host_std=$(realpath -e "${RUSTLE_OHM_HOST_STD:-$seed/lib/rustlib/$host/lib}")
+    seed_libs="$seed/lib:$seed/lib/rustlib/$host/lib"
+    private=$(realpath -e "${RUSTLE_OHM_PRIVATE:-$root/lib/rustlib/$host/lib}")
+    if [[ -n ${RUSTLE_STAGE0_CLIF:-} ]]; then
+        deps=$(LD_LIBRARY_PATH="$seed_libs" ldd "$seed/bin/rustc")
+        # An inherited plugin setting cannot exempt a clean seed from tracing.
+        if grep -Eq '(^|[[:space:]/])libLLVM[^/[:space:]]*[[:space:]]+=>' <<<"$deps"; then
+            stage0=$(realpath -e "$RUSTLE_STAGE0_CLIF")
+        fi
+    fi
 fi
 target="$root/lib/rustlib/$host"
 revision=0b38077174b1df40ae83c6f02897361f5af1d321
+seed_revision=8eb778d04094d3af4b26580cab327e0413eb1e02
 
 fail() { echo "$1" >&2; exit 1; }
 cmp -s "$tools/ohm-rustdoc.lock" "$docs/Cargo.lock" || fail "Expected the pinned Ohm rustdoc lock"
@@ -86,17 +97,28 @@ export LD_DEBUG=libs LD_DEBUG_OUTPUT="$work/logs/loader"
 [[ $(gcc -v 2>&1) == *'gcc version '* && $(ld.bfd --version) == 'GNU ld '* ]] ||
     fail "Expected GNU GCC and ld.bfd"
 check_version "$RUSTC"
+if [[ -n $stage0 ]]; then
+    # Audit Cargo itself under the same loader as the staged tools. Its
+    # compiler subprocesses below intentionally use the stock seed instead.
+    "$work/bin/cargo" --version
+fi
 # A stage1 driver and its private libraries were compiled by the seed.
 # Only the seed can consume that metadata. Use the exact host std from
 # that build, never the target std installed later for Ohm programs.
 (
     sysroot="$root"
     if [[ -n $seed ]]; then
-        private=${RUSTLE_OHM_PRIVATE:-$target/lib}
-        if [[ -n ${RUSTLE_STAGE0_CLIF:-} ]]; then
-            rustle_use_stage0_clif "$seed" "$RUSTLE_STAGE0_CLIF"
+        # Set the seed loader path before even the helper's first -vV.
+        # Seed and staged compiler can share a driver soname.
+        export LD_LIBRARY_PATH="$seed_libs"
+        if [[ -n $stage0 ]]; then
+            echo "Stock LLVM-linked stage0 compiles rustdoc. Loader audit covers the staged driver, Cargo version, rustdoc and doctest only." >&2
+            unset LD_DEBUG LD_DEBUG_OUTPUT
+            rustle_use_stage0_clif "$seed" "$stage0"
+            "$RUSTC" -vV | grep -Fx "commit-hash: $seed_revision" >/dev/null ||
+                fail "Expected the pinned stage0 compiler for rustdoc"
         else
-            rustle_use_host_seed "$seed" 8eb778d04094d3af4b26580cab327e0413eb1e02 --building-rustdoc
+            rustle_use_host_seed "$seed" "$seed_revision" --building-rustdoc
         fi
         sysroot="$work/compile"
         libs="$sysroot/lib/rustlib/$host/lib"

@@ -94,7 +94,7 @@ def patch(root):
                    "fx.tcx, rustc_middle::ty::layout::HasTypingEnv::typing_env(fx), "
                    "def_id, fn_args.no_bound_vars().unwrap(),")
     output = replace(output, "lo: rustc_span::BytePos(0),\n        hi: rustc_span::BytePos(0),",
-                     "span: rustc_span::DUMMY_SP,")
+                     "span: rustc_span::DUMMY_SP.data(),")
     lto = src / "driver/aot/lto.rs"
     links = replace(lto.read_text(), "rmeta_link::read_from_data(&data, path, false)",
                     "rmeta_link::read_from_data(&data, path)")
