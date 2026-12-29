@@ -82,7 +82,12 @@ fn one(words: &mut Input<'_>, quick: &mut flat::Backend) -> Option<Vec<u8>> {
                     21 => Rvalue::TruncatingCast(t, types[dst as usize], a),
                     _ => {
                         let b = Operand::Copy(words.below(n)?);
-                        let operation = if op == 20 { BinaryOp::Mul(Mode::Wrapping) } else { binary(op)? };
+                        let operation = match op {
+                            20 => BinaryOp::Mul(Mode::Wrapping),
+                            25 => BinaryOp::Shl(Mode::Strict),
+                            26 => BinaryOp::Shr(Mode::Strict),
+                            _ => binary(op)?,
+                        };
                         Rvalue::Binary(operation, t, a, b)
                     }
                 }

@@ -82,6 +82,29 @@ fn main() {
                     self.assertEqual(len(result), 192 * len(leaves))
                     self.assertEqual(result, baseline)
 
+    def test_mixed_width_shifts(self):
+        leaves, calls = [], []
+        for i, (lhs, rhs, op) in enumerate(itertools.product(TYPES, TYPES, ("<<", ">>"))):
+            leaves.append(f"#[inline(never)] fn s{i}(x:{lhs},y:{rhs})->{lhs} {{ x {op} y }}")
+            calls.append(f"s{i}(x as {lhs}, y as {rhs}) as u64")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "main.rs").write_text("\n".join(leaves) + """
+fn main() {
+    for x in std::hint::black_box([0x8123_4567_89ab_cdefu64, 1, !0, 127]) {
+        for y in std::hint::black_box([0u64, 1, 7, 8, 15, 16, 31, 32, 63, 64, 65, !0, !127]) {
+            for result in [""" + ",".join(calls) + """] { println!("{result}"); }
+        }
+    }
+}
+""")
+            for opt in (0, 3):
+                with self.subTest(opt=opt):
+                    baseline = self.run_build(root, opt, False, 0, "-Coverflow-checks=no")
+                    result = self.run_build(root, opt, True, len(leaves), "-Coverflow-checks=no")
+                    self.assertEqual(len(result), 52 * len(leaves))
+                    self.assertEqual(baseline, result)
+
     def run_build(self, root, opt, quick, minimum=len(CHAINS), *flags):
         cmd = ["rustc", NIGHTLY, "--edition=2024", "main.rs", "-Cpanic=abort",
                f"-Copt-level={opt}", "-Cembed-bitcode=no", "-Clinker=gcc",

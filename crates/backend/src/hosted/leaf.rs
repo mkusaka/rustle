@@ -135,10 +135,31 @@ impl<'tcx> Encoder<'tcx> {
                             BinOp::Gt => 12,
                             BinOp::Ge => 13,
                             BinOp::Mul | BinOp::MulUnchecked => 20,
+                            BinOp::Shl | BinOp::ShlUnchecked => 25,
+                            BinOp::Shr | BinOp::ShrUnchecked => 26,
                             _ => return None,
                         };
                         let left = self.operand(&args.0)?;
-                        let right = self.operand(&args.1)?;
+                        let mut right = self.operand(&args.1)?;
+                        if matches!(opcode, 25 | 26) {
+                            // Rust masks by the LHS width. Quick strict shifts
+                            // require an in-range count even for mixed types.
+                            let mask = match self.types[left as usize] {
+                                1 | 5 => 7,
+                                2 | 6 => 15,
+                                3 | 7 => 31,
+                                4 | 8 => 63,
+                                _ => return None,
+                            };
+                            let limit = self.temp(3);
+                            let count = self.temp(3);
+                            let masked = self.temp(3);
+                            self.code.extend([0, limit, mask, 0]);
+                            self.code.extend([24, count, right]);
+                            self.code.extend([5, masked, count, limit]);
+                            self.count += 3;
+                            right = masked;
+                        }
                         self.code.extend([opcode, dst, left, right]);
                     }
                     _ => return None,
