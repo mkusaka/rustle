@@ -298,6 +298,15 @@ absolute imported addresses and `-Cno-redzone=yes` separately when needed.
 The test links objects at high virtual addresses and executes a second
 low-address link in user space. It does not boot a kernel.
 
+With `(rustle-large-static-v1)`, use `-Ccode-model=large` together with
+`-Crelocation-model=static` for absolute data and function references.
+Rustle also emits absolute function addresses in the unwind records. For
+widely separated sections, use a non-PIE link with `--no-eh-frame-hdr`
+and ensure all input objects support the distances in the linker script.
+The GNU frame index and ordinary PC-relative relocations in assembly,
+instrumentation and third-party objects can still impose a 2 GiB limit.
+PIC and PIE large-model output are rejected.
+
 The default TLS model remains global-dynamic. On x86-64 GNU/Linux, use `-Ztls-model=initial-exec` for TLS available at
 process startup, including in startup-loaded shared libraries. Use
 `-Ztls-model=local-exec` only for TLS defined in the executable. Rustle rejects

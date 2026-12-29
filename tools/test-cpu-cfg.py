@@ -250,7 +250,7 @@ def check_models(cmd, env):
         ("stack-protector-strategies", ["all", "strong", "none"]),
         ("relocation-models", ["pic", "default", "pie", "static"]),
         ("tls-models", ["global-dynamic", "local-dynamic", "initial-exec", "local-exec", "emulated"]),
-        ("code-models", ["small", "kernel", "medium"]),
+        ("code-models", ["small", "kernel", "medium", "large"]),
     ):
         out = subprocess.check_output([*cmd, "-Zunstable-options", "--print=" + query],
                                       text=True, env=env, timeout=60)
@@ -386,6 +386,38 @@ int main(void) { return entry() != 42; }
                                cwd=folder, env=env, check=True, timeout=30)
                 subprocess.run([root / "low"], cwd=folder, env=env, check=True, timeout=10)
 
+        # Both a local call and an imported call cross the 4 GiB boundary.
+        # Keep .eh_frame enabled for Rust. GNU C's default PC32 CFI for
+        # the distant helper and the linker's 32-bit index cannot span it.
+        large = """
+#![no_std]
+unsafe extern "C" { fn other(x: u64) -> u64; }
+#[unsafe(no_mangle)]
+pub extern "C" fn first(x: u64) -> u64 { unsafe { other(x) } }
+#[unsafe(no_mangle)]
+pub extern "C" fn second(x: u64) -> u64 { third(x) }
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".far_text")]
+#[inline(never)]
+pub extern "C" fn third(x: u64) -> u64 { x.wrapping_add(1) }
+"""
+        (root / "large.c").write_text("""
+extern unsigned long first(unsigned long), second(unsigned long);
+__attribute__((section(".distant"))) unsigned long other(unsigned long x) { return x + 1; }
+int main(void) { return first(41) != 42 || second(41) != 42; }
+""")
+        subprocess.run([*flags, "--emit=obj=large.o,asm=large.s", "-Ccode-model=large",
+                        "-Cforce-unwind-tables=yes", "-Crelocation-model=static", "-"],
+                       cwd=folder, input=large, text=True, env=env, check=True, timeout=120)
+        subprocess.run(["as", "--64", "--fatal-warnings", "large.s", "-o", "large-asm.o"],
+                       cwd=folder, env=env, check=True, timeout=30)
+        for obj in ("large.o", "large-asm.o"):
+            subprocess.run(["gcc", "-no-pie", "-fuse-ld=bfd", "-fno-asynchronous-unwind-tables",
+                            "-Wl,--no-eh-frame-hdr", "-Wl,--section-start=.far_text=0x110000000",
+                            "-Wl,--section-start=.distant=0x220000000", "large.c", obj, "-o", "wide"],
+                           cwd=folder, env=env, check=True, timeout=30)
+            subprocess.run([root / "wide"], cwd=folder, env=env, check=True, timeout=10)
+
         # Check rustc's own executable link as well as the C driver above.
         # No explicit -pie here. rustc must choose the link mode itself.
         binary = root / "pie"
@@ -402,7 +434,7 @@ int main(void) { return entry() != 42; }
         subprocess.run([binary], cwd=folder, env=env, check=True, timeout=10)
 
         for choices, diagnostic in (
-            (["-Crelocation-model=static", "-Ccode-model=large"], "-Ccode-model=small"),
+            (["-Crelocation-model=pic", "-Ccode-model=large"], "-Ccode-model=small"),
             (["-Ccode-model=tiny"], "-Ccode-model=small"),
             (["-Crelocation-model=dynamic-no-pic"], "-Crelocation-model=pic"),
             (["-Ztls-model=local-exec", "--crate-type=cdylib"], "local-exec TLS cannot"),

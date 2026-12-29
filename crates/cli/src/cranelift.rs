@@ -621,9 +621,10 @@ fn check_driver_flags<'a>(
     // effective settings after processing the full compiler command line.
     if !(code_model == "small"
         || code_model == "medium" && has("(rustle-medium-v1)")
-        || code_model == "kernel" && has("(rustle-kernel-v1)"))
+        || code_model == "kernel" && has("(rustle-kernel-v1)")
+        || code_model == "large" && relocation == "static" && has("(rustle-large-static-v1)"))
     {
-        return Err("Cranelift requires -Ccode-model=small or supported kernel or medium mode".into());
+        return Err("Cranelift requires -Ccode-model=small or supported kernel, medium or static large mode".into());
     }
     if !matches!(relocation, "default" | "pic" | "pie" | "static") {
         return Err("Cranelift supports -Crelocation-model=default, pic, pie or static".into());
