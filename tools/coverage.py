@@ -104,7 +104,7 @@ def _counts(folder, source_root):
     root = Path(source_root).resolve(strict=True) if source_root is not None else None
     names = {}
     regions = Counter()
-    functions = defaultdict(dict)
+    entries = defaultdict(lambda: defaultdict(Counter))
     branches = defaultdict(lambda: defaultdict(Counter))
     for record in folder.glob("regions.*"):
         for region, side, count, function in _records(record.read_bytes()):
@@ -115,13 +115,20 @@ def _counts(folder, source_root):
                 continue
             region = (names[raw], *region[1:])
             if function is not None:
-                entries = functions[region[0]]
-                line, hits = entries.get(function, (region[1], 0))
-                entries[function] = min(line, region[1]), hits + count
+                entries[region[0]][function][region[1:3]] += count
             elif side:
                 branches[region[0]][region[1:]][side] += count
             else:
                 regions[region] += count
+    # Unit and integration tests can select different #[cfg] definitions
+    # of the same function. Combine monomorphizations at one declaration,
+    # but do not credit a hit to a different definition in the same file.
+    functions = defaultdict(dict)
+    for name, definitions in entries.items():
+        for function, locations in definitions.items():
+            for (line, column), hits in locations.items():
+                label = function if len(locations) == 1 else f"{function}@{line}:{column}"
+                functions[name][label] = line, hits
     if not regions and not branches and not functions:
         if root is not None and names:
             raise ValueError("No source files matched --source-root")

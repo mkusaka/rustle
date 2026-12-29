@@ -12,13 +12,28 @@ lcov = coverage["lcov"]
 instrument = runpy.run_path(str(tools / "native_flags.py"))["instrument"]
 
 
-def record(path, kind=0):
+def record(path, kind=0, *, line=1, column=0, hits=2):
     data = os.fsencode(path) + (b"\0example::run" if kind == 3 else b"")
     pad = bytes(-len(data) % 8)
-    return struct.pack("<7Q", 2, 56 + len(data) + len(pad), 1, kind << 62, 1, 3, len(data)) + data + pad
+    return struct.pack("<7Q", hits, 56 + len(data) + len(pad), line, (kind << 62) | column,
+                       line, column + 3, len(data)) + data + pad
 
 
 class CoveragePaths(unittest.TestCase):
+    def test_distinct_definitions_sharing_a_function_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "regions.a").write_bytes(
+                record("lib.rs", 3, line=5) + record("lib.rs", 3, line=5, hits=3))
+            (folder / "regions.b").write_bytes(
+                record("lib.rs", 3, line=9, hits=0) + record("lib.rs", 3, line=9, column=16, hits=1))
+            lines = set(lcov(folder))
+            self.assertTrue({"FNDA:5,example::run@5:0", "FNDA:0,example::run@9:0",
+                             "FNDA:1,example::run@9:16", "FNF:3", "FNH:2"} <= lines)
+            file, = coverage["span_report"](folder)["files"]
+            self.assertEqual([(f["line"], f["hits"]) for f in file["functions"]],
+                             [(5, 5), (9, 0), (9, 1)])
+
     def test_relative_report(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

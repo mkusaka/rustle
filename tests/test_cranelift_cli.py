@@ -179,6 +179,83 @@ fn main() {
             elif event["hit"]:
                 self.assertEqual(event["changed"], 1)
 
+    def test_watch_daemon_quick_cast_edits(self):
+        self.require_clif()
+        source = self.root / "src/main.rs"
+        adapter = self.env.get("RUSTLE_MIR_ADAPTER") or shutil.which("rustle-mir-adapter")
+        subprocess.run(["cargo", NIGHTLY, "generate-lockfile", "--offline"], env=self.env,
+                       cwd=self.root, check=True, capture_output=True, timeout=30)
+        # Changing only the signedness of the intermediate cast (opcode 24)
+        # must invalidate one body. Reverting should reuse both cached bodies.
+        original = """#[inline(never)]
+fn widen(x: u64) -> i64 { x as i8 as i64 }
+#[inline(never)]
+fn zero(x: u64) -> bool { (x as u8) < 1 }
+fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
+"""
+        edits = ((original, "casts -1 -128 true", 2),
+                 (original.replace("as i8", "as u8"), "casts 255 128 true", 1),
+                 (original, "casts -1 -128 true", 0))
+        cases = [("0", "0"), ("1", "0")]
+        if CLI.with_name("rustle-rustc").is_file():
+            cases.append(("0", "1"))
+        for item, resident in cases:
+            with self.subTest(python=item, resident=resident), tempfile.TemporaryDirectory() as temp:
+                # Keep daemon traffic and the log outside the watched tree.
+                state = Path(temp)
+                log = state / "log"
+                starts = state / "workers"
+                wrapper = state / "adapter"
+                wrapper.write_text('#!/bin/sh\nif [ "$1" = --leaves-server ]; then\n'
+                                   '    echo started >> "$TEST_WORKERS"\nfi\n'
+                                   'exec "$TEST_ADAPTER" "$@"\n')
+                wrapper.chmod(0o700)
+                env = dict(self.env, RUSTLE_PYTHON=item, RUSTLE_MODE="daemon",
+                           RUSTLE_RESIDENT=resident,
+                           RUSTLE_MIR_ADAPTER=str(wrapper), RUSTLE_SOCKET=str(state / "ipc/d"),
+                           TEST_ADAPTER=str(Path(adapter).resolve()), TEST_WORKERS=str(starts),
+                           CARGO_INCREMENTAL="0", CARGO_PROFILE_DEV_DEBUG="0", CARGO_TERM_COLOR="never")
+                source.write_text(original)
+                with log.open("w") as stream:
+                    watch = subprocess.Popen(
+                        ["cargo", NIGHTLY, "rustle", "watch", "--run", "--locked", "--offline"],
+                        cwd=self.root, env=env, stdout=stream, stderr=subprocess.STDOUT,
+                        start_new_session=True)
+                marker = "rustle: cargo run exit status: 0, waiting for edits"
+                try:
+                    for index, (code, expected, sent) in enumerate(edits):
+                        if index:
+                            source.write_text(code)
+                        deadline = time.monotonic() + 90
+                        while time.monotonic() < deadline and watch.poll() is None:
+                            runs = log.read_text(errors="replace").split(marker)
+                            if len(runs) > index + 1:
+                                break
+                            if any(s.startswith("rustle: cargo run exit status: ")
+                                   and s.endswith(", waiting for edits") for s in runs[-1].splitlines()):
+                                self.fail(f"cast build failed at edit {index}")
+                            time.sleep(0.05)
+                        else:
+                            self.fail(f"missing cast watch result at edit {index}")
+                        lines = runs[index].splitlines()
+                        self.assertEqual([s for s in lines if s.startswith("casts ")], [expected])
+                        if resident == "1":
+                            self.assertTrue(any("resident compiler status 0" in s for s in lines))
+                        leaves = [json.loads(s.split(": ", 1)[1]) for s in lines
+                                  if s.startswith("rustle-leaves: ")]
+                        self.assertEqual(leaves, [{"sent": sent, "reused": 2 - sent}])
+                        traces = [json.loads(s[8:]) for s in lines if s.startswith("rustle: {")]
+                        self.assertEqual(sum(t["rattle_functions"] for t in traces), 2)
+                        self.assertTrue(all(t["backend"] == "cranelift" and not t["llvm"]
+                                            and not t["llvm_items"] for t in traces))
+                    self.assertEqual(starts.read_text().splitlines(), ["started"])
+                finally:
+                    if watch.poll() is None:
+                        os.killpg(watch.pid, signal.SIGTERM)
+                    watch.wait(timeout=15)
+                    subprocess.run([ROOT / "bin/rustle-driver", "daemon", "stop"],
+                                   env=env, capture_output=True, timeout=15)
+
     def test_daemon_libtest_and_doctest_after_edit(self):
         links = self.daemon_links()
         (self.root / "src/main.rs").unlink()

@@ -5,7 +5,7 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
 fi
 
 rustle_activate_ohm() {
-    local name=${1:-rustle} repo cargo bundle product original_path=$PATH version tool
+    local name=${1:-rustle} repo cargo bundle product search_path version tool
     repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P) || return 1
     version=$(cargo +ohm -V) || {
         echo "Start in a rustup shell with Ohm registered as ohm" >&2
@@ -51,8 +51,10 @@ rustle_activate_ohm() {
     source "$repo/tools/activate-portable.sh" "$bundle/host" "$product" || return 1
     # Keep rustup's cargo proxy ahead of the host's plain cargo. Cargo
     # must resolve cargo-rustle from the portable distribution.
+    # Remove the portable prefix but keep any Cargo home entry at the end.
+    search_path=${PATH#"$product:${CARGO%/*}:"}
     unset CARGO
-    export PATH="$product:$bundle/compilers:$original_path" RUSTLE_TOOLCHAIN="$name"
+    export PATH="$product:$bundle/compilers:$search_path" RUSTLE_TOOLCHAIN="$name"
 }
 rustle_activate_ohm "$@" || return 1
 unset -f rustle_activate_ohm

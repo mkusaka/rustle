@@ -13,10 +13,21 @@ def replace(anchor, new):
     text = text.replace(anchor, new)
 
 
-# Keep the saved word for SysV alignment. Only an unwindable wrapper needs
-# its own frame pointer to describe the CFA across pushes in the template.
+# A proven stack-neutral wrapper can also participate in forced frame
+# chains. Keep its CFI RSP-relative, independent of the frame policy.
+replace("let rsp_cfi = !may_unwind", "let neutral = !may_unwind")
+replace("            && self.tcx.sess.must_emit_unwind_tables()\n", "")
+anchor = "            && rustle_stack_neutral(self.template);"
+replace(anchor, anchor + """
+        let rsp_cfi = neutral && self.tcx.sess.must_emit_unwind_tables();
+        let frame = may_unwind || (neutral && self.tcx.sess.opts.cg.force_frame_pointers
+            == rustc_target::spec::FramePointer::Always);""")
+anchor = "Self::prologue(&mut generated_asm, self.arch, may_unwind, rsp_cfi"
+replace(anchor + ");", anchor + ", frame);")
+anchor = "fn prologue(generated_asm: &mut String, arch: InlineAsmArch, may_unwind: bool, rsp_cfi: bool"
+replace(anchor + ")", anchor + ", frame: bool)")
 anchor = r'                generated_asm.push_str("    mov rbp,rsp\n");'
-replace(anchor, "                if may_unwind {\n    " + anchor + "\n                }")
+replace(anchor, "                if frame {\n    " + anchor + "\n                }")
 anchor = "    let edge = options.contains(InlineAsmOptions::MAY_UNWIND).then_some((span, unwind));"
 replace(anchor, """    if let Some(target) = destination
         && rustle_frame_read(fx, template, &operands, options)

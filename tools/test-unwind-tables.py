@@ -35,8 +35,8 @@ pub extern "C" fn wrappers() {
 }
 """)
     (root / "driver.c").write_text("void wrappers(void); int main(void) { wrappers(); return 0; }\n")
-    for tables in ("no", "yes"):
-        subprocess.run([*cmd, "--crate-type=lib", "--emit=obj", "wrappers.rs", "-Cpanic=abort",
+    for tables, force in (("no", "no"), ("no", "yes"), ("yes", "no"), ("yes", "yes")):
+        subprocess.run([*cmd, f"-Cforce-frame-pointers={force}", "--crate-type=lib", "--emit=obj", "wrappers.rs", "-Cpanic=abort",
                         "-Ccodegen-units=1", f"-Cforce-unwind-tables={tables}"],
                        cwd=root, env=env, check=True)
         subprocess.run(["gcc", "-fuse-ld=bfd", "-no-pie", "driver.c", "wrappers.o", "-o", "probe"],
@@ -50,8 +50,8 @@ pub extern "C" fn wrappers() {
         for instruction in ("pause", "lfence"):
             [(pc, code)] = [(int(addr, 16), body) for addr, body in functions
                             if instruction in body and re.search(r"\blea\s+rsp,\[rsp-0x8\]", body)]
-            if re.search(r"\bmov\s+rbp,rsp", code):
-                raise SystemExit("Ordinary asm unexpectedly replaced the caller's frame pointer")
+            if bool(re.search(r"\bmov\s+rbp,rsp", code)) != (force == "yes" and instruction == "pause"):
+                raise SystemExit("Unexpected frame pointer policy for ordinary asm")
             if tables == "no" or instruction == "lfence":
                 if pc in frames:
                     raise SystemExit("Unexpected CFI for disabled or unrecognized asm")

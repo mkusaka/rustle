@@ -8,6 +8,7 @@ product=$(realpath -e "${2:-$repo/target/portable}")
 ohm_cargo=$(rustup which --toolchain ohm cargo)
 ohm=$(realpath -e "$(dirname "$ohm_cargo")/..")
 tmp=$(mktemp -d)
+tmp=$(realpath -e "$tmp")
 bundle=
 cleanup() {
     if [[ $bundle == "$repo"/target/toolchains/rustle.* && -L $bundle/repo ]]; then
@@ -50,7 +51,16 @@ printf 'Hello\n' | PATH="$repo/bin:$PATH" LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/au
     --target-dir "$tmp/plain" --manifest-path "$fixtures/examples/hosted/Cargo.toml" -- 32 \
     >plain.stdout 2>plain.log
 grep -Fxq 'hELLO' plain.stdout
+# Cargo can prefer an installed plugin even if its directory is off PATH.
+mkdir -p "$CARGO_HOME/bin"
+cat >"$CARGO_HOME/bin/cargo-rustle" <<'SH'
+#!/bin/sh
+: > "${0%/*}/called"
+exit 98
+SH
+chmod +x "$CARGO_HOME/bin/cargo-rustle"
 source "$repo/tools/activate-ohm.sh" rustle
+[[ $CARGO_HOME == "$tmp/cargo" && $(command -v cargo-rustle) -ef "$product/cargo-rustle" ]]
 cargo +ohm -V | grep -q '(ohm-'
 run_ohm() {
     LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" cargo +ohm rustle "$@"
@@ -126,6 +136,10 @@ with Path("watch.log").open("w") as log:
         watcher.wait(timeout=15)
 PYTHON
 logs+=(watch.log)
+if [[ -e "$tmp/cargo/bin/called" ]]; then
+    echo "Ohm selected a stale installed cargo-rustle" >&2
+    exit 1
+fi
 for log in "${logs[@]}"; do
     grep -Fq '"backend":"cranelift"' "$log"
     grep -Fq '"llvm":false' "$log"

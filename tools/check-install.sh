@@ -9,6 +9,9 @@ trap 'rm -rf -- "$tmp"' EXIT
 cd "$tmp"
 mkdir src home logs
 PATH=/usr/bin:/bin "$(command -v python3)" "$root/tools/audit-native.py" --guard-path "$tmp/guard"
+# A stale installed plugin must not outrank the selected Cargo plugin.
+mkdir -p home/.cargo/bin
+ln -s "$tmp/guard/cargo" home/.cargo/bin/cargo-rustle
 cat >Cargo.toml <<'TOML'
 [package]
 name = "relocated"
@@ -36,6 +39,15 @@ env -i TMPDIR="$tmp" HOME="$tmp/home" PATH="$tmp/guard:/usr/bin:/bin" ROOT="$roo
         fi
     }
     trap report_failure EXIT
+    (
+        expected_home="$HOME/.cargo"
+        unset HOME
+        export CARGO_HOME=home/.cargo
+        source "$ROOT/tools/activate-portable.sh"
+        cd src
+        [[ $CARGO_HOME == "$expected_home" && :$PATH: == *":$expected_home/bin:"* ]]
+    )
+    [[ $HOME == "$TMPDIR/home" && ! -v CARGO_HOME ]]
     source "$ROOT/tools/activate-portable.sh"
     [[ $CARGO -ef "$ROOT/target/host/bin/cargo" && $(command -v cargo) -ef $CARGO ]]
     [[ $(command -v cargo-rustle) -ef "$ROOT/target/portable/cargo-rustle" ]]
@@ -74,7 +86,8 @@ env -i TMPDIR="$tmp" HOME="$tmp/home" PATH="$tmp/guard:/usr/bin:/bin" ROOT="$roo
         grep -Fxq 42 trained
     done
 ' 3>&2 2>build.log
-if [[ -e guard/called || -e guard/llvm-called ]]; then
+# The guard records calls beside argv[0], including the plugin symlink.
+if [[ -e guard/called || -e guard/llvm-called || -e home/.cargo/bin/called ]]; then
     echo 'The relocated build attempted to use a default compiler or LLVM tool' >&2
     exit 1
 fi

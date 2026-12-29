@@ -38,6 +38,35 @@ fn rustle_cpu_preset(cpu: &str) -> Option<&'static str> {
 // accepts raw boolean settings like has_avx2, which are not CPU names.
 const RUSTLE_CLIF_PRESETS: &[&str] = &["baseline", "icelake", "sse3", "ssse3", "sse41", "sse42"];
 
+// Cranelift always uses the x86-64 hard-float ABI. Check the resolved
+// set so later toggles and implied features can restore the ABI.
+fn rustle_target_features(sess: &EarlySession, defaults: &[Symbol]) -> UnordSet<Symbol> {
+    let base = rustle_base_features(sess);
+    let features = rustc_codegen_ssa::target_features::internal_target_features::<0>(
+        sess,
+        |_| Default::default(),
+        |name| defaults.contains(&Symbol::intern(name)) || base.contains(&name),
+    );
+    if sess.target.env == Env::Gnu && sess.target.pointer_width == 64 {
+        let abi = sess.target.abi_required_features();
+        for &name in abi.required {
+            if !features.contains(&Symbol::intern(name)) {
+                sess.dcx().fatal(format!(
+                    "Rustle's x86-64 GNU/Linux ABI requires -Ctarget-feature=+{name}"
+                ));
+            }
+        }
+        for &name in abi.incompatible {
+            if features.contains(&Symbol::intern(name)) {
+                sess.dcx().fatal(format!(
+                    "Rustle's x86-64 GNU/Linux ABI forbids -Ctarget-feature=+{name}"
+                ));
+            }
+        }
+    }
+    features
+}
+
 fn rustle_base_features(sess: &EarlySession) -> Vec<&'static str> {
     for toggle in sess.opts.cg.target_feature.split(',') {
         let Some(name) = toggle.strip_prefix(['+', '-']) else {
@@ -45,6 +74,10 @@ fn rustle_base_features(sess: &EarlySession) -> Vec<&'static str> {
             continue;
         };
         if rustc_target::target_features::RUSTC_SPECIFIC_FEATURES.contains(&name) {
+            continue;
+        }
+        // Handle soft-float together with the other ABI constraints above.
+        if name == "soft-float" && sess.target.env == Env::Gnu && sess.target.pointer_width == 64 {
             continue;
         }
         let features = sess.target.rust_target_features();

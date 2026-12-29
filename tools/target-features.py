@@ -16,12 +16,7 @@ def replace(old, new):
 replace("        // FIXME return the actually used target features. this is necessary for #[cfg(target_feature)]\n", "")
 replace("            internal_target_features: UnordSet::from_iter(target_features),", """
             internal_target_features: if sess.target.arch == Arch::X86_64 && sess.target.os == Os::Linux {
-                let base = rustle_base_features(sess);
-                rustc_codegen_ssa::target_features::internal_target_features::<0>(
-                    sess,
-                    |_| Default::default(),
-                    |name| target_features.contains(&Symbol::intern(name)) || base.contains(&name),
-                )
+                rustle_target_features(sess, &target_features)
             } else {
                 UnordSet::from_iter(target_features)
             },""")

@@ -299,3 +299,25 @@ fn main() { std::hint::black_box(choose(true)); }
     if len(files) != 1 or [(b["start_line"], b["true_hits"], b["false_hits"])
                            for b in files[0]["branches"]] != [(3, 1, 0), (8, 1, 0)]:
         raise SystemExit("Incorrect standalone doctest branch offsets")
+
+    # A unit test and its integration-test dependency can have identical
+    # def paths for different cfg-selected definitions in the same file.
+    for path in root.glob("regions.*"):
+        path.unlink()
+    (root / "variants.rs").write_text("""#[cfg(unit)]
+fn pick() -> u8 { 1 }
+#[cfg(not(unit))]
+fn pick() -> u8 { 2 }
+fn main() {
+    if std::hint::black_box(cfg!(unit)) { std::hint::black_box(pick()); }
+}
+""")
+    for flags in ([], ["--cfg", "unit"]):
+        run(compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Cinstrument-coverage",
+            "-Zno-profiler-runtime", "-Clinker=gcc", "-Clinker-features=-lld",
+            "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=collector.o", *flags, "variants.rs")
+        run("./variants")
+    lines = set(report["lcov"](root))
+    if not {"FNDA:1,variants::pick@2:0", "FNDA:0,variants::pick@4:0",
+            "FNDA:2,variants::main", "FNF:3", "FNH:2"} <= lines:
+        raise SystemExit("Merged distinct cfg-selected function definitions")

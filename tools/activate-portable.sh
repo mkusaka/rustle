@@ -5,7 +5,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 fi
 
 rustle_activate_portable() {
-    local repo host product triple backend
+    local repo host product triple backend cargo_home cargo_bin cwd
     triple=x86_64-unknown-linux-gnu
     repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd) || return 1
     host=$(realpath -e "${1:-$repo/target/host}") || return 1
@@ -33,6 +33,31 @@ rustle_activate_portable() {
             return 1
         fi
     done
+    # Cargo implicitly searches its home bin *before* PATH unless that
+    # directory is listed explicitly. Only add it when an installed plugin
+    # would shadow this product. Preserve Cargo's spelling (including "..").
+    cargo_home=${CARGO_HOME-}
+    if [[ -z $cargo_home ]]; then
+        cargo_home=~
+        cargo_home=${cargo_home:+$cargo_home/}.cargo
+    fi
+    if [[ $cargo_home != /* ]]; then
+        cwd=$(pwd -P) || return 1
+        cargo_home="$cwd/$cargo_home"
+    fi
+    cargo_bin=${cargo_home%/}/bin
+    if [[ -f $cargo_bin/cargo-rustle && -x $cargo_bin/cargo-rustle &&
+          ! $cargo_bin/cargo-rustle -ef $product/cargo-rustle ]]; then
+        if [[ $cargo_bin == *:* ]]; then
+            echo 'Conflicting cargo-rustle under a Cargo home containing a PATH separator' >&2
+            return 1
+        fi
+        # Keep relative CARGO_HOME and PATH in agreement after a cd.
+        export CARGO_HOME="$cargo_home"
+        if [[ :$PATH: != *":$cargo_bin:"* ]]; then
+            PATH="$PATH:$cargo_bin"
+        fi
+    fi
     unset CARGO RUSTUP_TOOLCHAIN CARGO_ALIAS_RUSTLE RUSTLE_WRAPPING \
           CARGO_BUILD_RUSTC CARGO_BUILD_RUSTDOC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER \
           RUSTC RUSTDOC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTLE_TOOLCHAIN RUSTLE_CLIF_BACKEND \

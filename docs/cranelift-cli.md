@@ -261,6 +261,11 @@ forwarded through `--doctest-build-arg`. Combining `+lld` with `-lld` is
 rejected even if the final option disables LLD.
 
 The selected CPU affects which machines can run the generated code.
+The x86-64 GNU/Linux ABI requires `sse2` (which implies `sse`) and `x87`,
+and forbids `soft-float`. Rustle checks the CPU preset and all
+`-Ctarget-feature` options together before writing metadata or machine code.
+For example, `-Ctarget-feature=-sse2,+sse2` restores SSE2, while
+`-Ctarget-feature=+avx2,-sse2` fails because the last option removes SSE2.
 
 On x86-64 GNU/Linux, a backend with `(rustle-static-reloc-v1)` accepts
 `-Crelocation-model=static` with the default or small code model. Imported
@@ -352,7 +357,10 @@ does not record combinations of condition outcomes needed for MC/DC.
 The default LCOV report summarizes line and function hits and includes
 branch edges when available. JSON format `rustle-spans-v1` has a `files`
 array with `path`, `functions`, `regions` and `branches` per file. Function
-entries include the name, first line and hits. Regions and branches use
+entries include the name, first line and hits. When different definitions
+share a function path in one file (for example, under different `#[cfg]`
+conditions), their names include `@line:byte`. Repeated calls and generic
+instantiations of one definition share its count. Regions and branches use
 one-based line numbers and zero-based UTF-8 byte offsets within each line.
 The end position is exclusive. Branch `block` numbers match LCOV's IDs
 within the file. `evaluated` is the sum of `true_hits` and `false_hits`.

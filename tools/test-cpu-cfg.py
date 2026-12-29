@@ -135,6 +135,31 @@ int main(void) {
                 raise SystemExit(f"Expected an early diagnostic for {choices}")
 
 
+def check_float_abi(cmd, env):
+    source = """
+#![no_std]
+#[unsafe(no_mangle)]
+pub fn add(x: f64, y: f64) -> f64 { x + y }
+"""
+    with tempfile.TemporaryDirectory() as folder:
+        flags = [*cmd, "--edition=2024", "--crate-type=lib", "-Ctarget-cpu=x86-64",
+                 "--emit=metadata=add.rmeta,obj=add.o"]
+        for toggles, diagnostic in (
+            (["-sse"], "requires -Ctarget-feature=+sse2"),
+            (["-sse2"], "requires -Ctarget-feature=+sse2"),
+            (["+avx2", "-sse2"], "requires -Ctarget-feature=+sse2"),
+            (["-x87"], "requires -Ctarget-feature=+x87"),
+            (["+soft-float"], "forbids -Ctarget-feature=+soft-float"),
+        ):
+            options = [f"-Ctarget-feature={value}" for value in toggles]
+            bad = subprocess.run([*flags, *options, "-"], cwd=folder, input=source, text=True,
+                                 env=env, capture_output=True, timeout=60)
+            if bad.returncode != 1 or diagnostic not in bad.stderr or any(Path(folder).glob("add.*")):
+                raise SystemExit(f"Expected an early ABI diagnostic for {toggles}")
+        subprocess.run([*flags, "-Ctarget-feature=-sse,-x87", "-Ctarget-feature=+sse2,+x87", "-"],
+                       cwd=folder, input=source, text=True, env=env, timeout=60, check=True)
+
+
 def check(compiler, backend):
     cmd = [compiler.resolve(strict=True)]
     if backend:
@@ -142,6 +167,7 @@ def check(compiler, backend):
     env = dict(os.environ, RUSTC_BOOTSTRAP="1")
 
     check_models(cmd, env)
+    check_float_abi(cmd, env)
 
     def cfg(cpu, *extra):
         output = subprocess.check_output([*cmd, f"-Ctarget-cpu={cpu}", *extra, "--print", "cfg"],
@@ -150,6 +176,8 @@ def check(compiler, backend):
 
     for cpu, expected, extra in (
         ("x86-64", BASE, ()),
+        ("x86-64", BASE, ("-Ctarget-feature=-sse2,+sse2",)),
+        ("x86-64", BASE, ("-Ctarget-feature=+soft-float,-soft-float",)),
         ("x86-64-v2", V2, ()),
         ("x86-64-v3", V3, ()),
         ("x86-64-v4", V4, ()),
