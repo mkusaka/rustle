@@ -259,6 +259,8 @@ ohm_probe() {
             >"$probes/$name.log" 2>&1; then
         printf 'Ohm probe passed [%s]\n' "$name"
     else
+        # Keep compiler diagnostics private. Only expose stable error codes.
+        LC_ALL=C grep -Eo '^error\[E[0-9]{4}\]' "$probes/$name.log" | sort | uniq -c || true
         probe_failure "$name"
     fi
 }

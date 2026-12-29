@@ -31,6 +31,9 @@ def dispatch(traits, source):
         ("round", "round", "x: T"),
         ("round_ties_even", "round_ties_even_", "x: T"),
     )
+    # Require a const implementation at definition time. A conditional
+    # [const] bound would require downstream const calls to opt into
+    # const_trait_impl, even for a concrete primitive.
     gate = '#[rustc_const_unstable(feature = "core_intrinsics", issue = "none")]'
     traits += f"""
 /// Dispatch const math operations to the corresponding primitive intrinsic.
@@ -50,7 +53,7 @@ pub const trait ConstFloatOps: FloatPrimitive {{
 /// Dispatches {name} to the corresponding primitive intrinsic.
 #[inline]
 {gate}
-pub const fn {name}<T: [const] bounds::ConstFloatOps>({args}) -> T {{
+pub const fn {name}<T: const bounds::ConstFloatOps>({args}) -> T {{
     T::{name}({values})
 }}
 """
