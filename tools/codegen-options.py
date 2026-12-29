@@ -25,7 +25,13 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
                 matches!(kind, OutputType::Exe | OutputType::Object | OutputType::Assembly)
             })
         {
-            sess.dcx().fatal("Cranelift does not support split DWARF. Use -Csplit-debuginfo=off");
+            #[allow(rustc::bad_opt_access)]
+            let dwarf = cg.dwarf_version.or(z.dwarf_version).unwrap_or(sess.target.default_dwarf_version);
+            if dwarf != 4
+                || sess.opts.target_triple.to_string() != "x86_64-unknown-linux-gnu"
+            {
+                sess.dcx().fatal("Cranelift needs GNU DWARF 4. Use -Csplit-debuginfo=off");
+            }
         }
         for (requested, flag) in [
             (sess.opts.output_types.contains_key(&OutputType::LlvmAssembly), "--emit=llvm-ir"),

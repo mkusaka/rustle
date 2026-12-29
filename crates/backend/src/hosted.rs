@@ -115,6 +115,11 @@ impl CodegenBackend for Hosted {
             #[allow(rustc::bad_opt_access)]
             let split = cg.split_debuginfo.unwrap_or(s.target.split_debuginfo);
             if split != SplitDebuginfo::Off
+                && !env::var("RUSTLE_CLIF_VERSION").is_ok_and(|version| {
+                    version
+                        .split_ascii_whitespace()
+                        .any(|token| token == "(rustle-dwo-v1)")
+                })
                 && s.opts.debuginfo != DebugInfo::None
                 && s.opts.output_types.keys().any(|kind| {
                     matches!(

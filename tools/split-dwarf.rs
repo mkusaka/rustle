@@ -1,0 +1,178 @@
+// DWARF 4 split CUs use GNU address indices. Gimli emits ULEB128 for
+// DW_FORM_udata, exactly the required payload. Rewrite only the abbreviation
+// forms for low_pc attributes. All DIE offsets and unit references stay valid.
+fn split_abbrev(mut bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    fn take(bytes: &mut &[u8]) -> std::io::Result<u64> {
+        let mut result = 0;
+        for shift in (0..35).step_by(7) {
+            let Some((byte, rest)) = bytes.split_first() else {
+                break;
+            };
+            *bytes = rest;
+            result |= u64::from(byte & 127) << shift;
+            if byte & 128 == 0 {
+                return Ok(result);
+            }
+        }
+        Err(std::io::Error::other("invalid DWARF abbreviation"))
+    }
+    let mut out = Vec::new();
+    loop {
+        let start = bytes;
+        if take(&mut bytes)? == 0 {
+            out.push(0);
+            return Ok(out);
+        }
+        take(&mut bytes)?; // tag
+        take(&mut bytes)?; // children flag
+        out.extend_from_slice(&start[..start.len() - bytes.len()]);
+        loop {
+            let name = take(&mut bytes)?;
+            let mut form = take(&mut bytes)?;
+            if name == u64::from(gimli::DW_AT_low_pc.0) {
+                if form != u64::from(gimli::DW_FORM_udata.0) {
+                    return Err(std::io::Error::other("unexpected split address form"));
+                }
+                form = u64::from(gimli::DW_FORM_GNU_addr_index.0);
+            }
+            gimli::leb128::write::unsigned(&mut out, name)?;
+            gimli::leb128::write::unsigned(&mut out, form)?;
+            if name == 0 {
+                break;
+            }
+        }
+    }
+}
+
+impl DebugContext {
+    pub(crate) fn write_dwo(
+        &mut self,
+        product: &mut ObjectProduct,
+    ) -> std::io::Result<Option<std::path::PathBuf>> {
+        use gimli::write::{DwarfUnit, LineProgram};
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        use std::io::Error;
+
+        let Some((path, name)) = self.split.take() else {
+            return Ok(None);
+        };
+        let encoding = self.dwarf.unit.encoding();
+        let mut full = std::mem::replace(&mut self.dwarf, DwarfUnit::new(encoding));
+        self.dwarf.unit.line_program =
+            std::mem::replace(&mut full.unit.line_program, LineProgram::none());
+        // With no functions, only the full unit has file references.
+        // Keep the source table on the skeleton even for static-only CGUs.
+        if self.dwarf.unit.line_program.is_empty() {
+            self.dwarf
+                .unit
+                .line_program
+                .begin_sequence(Some(Address::Constant(0)));
+            self.dwarf.unit.line_program.end_sequence(0);
+        }
+        let root = full.unit.root();
+        let die = full.unit.get_mut(root);
+        let Some(AttributeValue::StringRef(dir)) = die.get(gimli::DW_AT_comp_dir) else {
+            return Err(Error::other("missing compilation directory"));
+        };
+        let dir = full.strings.get(*dir).to_vec();
+        die.delete(gimli::DW_AT_comp_dir);
+        die.delete(gimli::DW_AT_low_pc);
+        die.set(
+            gimli::DW_AT_GNU_dwo_name,
+            AttributeValue::String(name.clone()),
+        );
+
+        // Inline strings avoid relocations and remain valid when rustc's
+        // packager combines multiple independent units into one .dwp.
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            let die = full.unit.get_mut(id);
+            pending.extend(die.children().copied());
+            for attr in die.attrs_mut() {
+                if let AttributeValue::StringRef(id) = attr.get() {
+                    attr.set(AttributeValue::String(full.strings.get(*id).to_vec()));
+                }
+            }
+        }
+        let mut sections = Sections::new(EndianVec::new(self.endian));
+        full.write(&mut sections)
+            .map_err(|err| Error::other(err.to_string()))?;
+        let abbrev = split_abbrev(sections.debug_abbrev.slice())?;
+        let mut info = sections.debug_info.take();
+        // DWARF32 v4 header (11 bytes), root abbreviation 1, reserved ID.
+        if info.get(11..20) != Some(&[1, 0, 0, 0, 0, 0, 0, 0, 0]) {
+            return Err(Error::other("unexpected split CU header"));
+        }
+        let mut hash = DefaultHasher::new();
+        info.hash(&mut hash);
+        abbrev.hash(&mut hash);
+        let id = hash.finish().max(1);
+        info[12..20].copy_from_slice(&id.to_le_bytes());
+
+        let skeleton = self.dwarf.unit.root();
+        let skeleton = self.dwarf.unit.get_mut(skeleton);
+        skeleton.set(gimli::DW_AT_comp_dir, AttributeValue::String(dir));
+        skeleton.set(gimli::DW_AT_GNU_dwo_name, AttributeValue::String(name));
+        skeleton.set(gimli::DW_AT_GNU_dwo_id, AttributeValue::Data8(id));
+        skeleton.set(
+            gimli::DW_AT_low_pc,
+            AttributeValue::Address(Address::Constant(0)),
+        );
+        if !self.addresses.is_empty() {
+            // Gimli has no typed debug_addr offset. Retarget this
+            // DW_FORM_sec_offset relocation when installing the sections.
+            skeleton.set(
+                gimli::DW_AT_GNU_addr_base,
+                AttributeValue::DebugMacinfoRef(gimli::DebugMacinfoOffset(0)),
+            );
+        }
+        let mut separate = object::write::Object::new(
+            object::BinaryFormat::Elf,
+            object::Architecture::X86_64,
+            object::Endianness::Little,
+        );
+        let dwo = if self.single_dwo {
+            &mut product.object
+        } else {
+            &mut separate
+        };
+        for (name, data) in [(".debug_info.dwo", info), (".debug_abbrev.dwo", abbrev)] {
+            let section = dwo.add_section(
+                Vec::new(),
+                name.as_bytes().to_vec(),
+                object::SectionKind::Debug,
+            );
+            if let object::SectionFlags::Elf { sh_flags, .. } = dwo.section_flags_mut(section) {
+                *sh_flags |= object::elf::SHF_EXCLUDE;
+            }
+            dwo.set_section_data(section, data, 1);
+        }
+        if self.single_dwo {
+            return Ok(None);
+        }
+        std::fs::write(&path, dwo.write().map_err(Error::other)?)?;
+        Ok(Some(path))
+    }
+
+    fn write_addresses(
+        &self,
+        product: &mut ObjectProduct,
+        sections: &mut Sections<WriterRelocate>,
+        map: &mut FxHashMap<SectionId, <ObjectProduct as WriteDebugInfo>::SectionId>,
+    ) {
+        let mut addresses = WriterRelocate::new(self.endian);
+        for &addr in &self.addresses {
+            addresses.write_address(addr, 8).unwrap();
+        }
+        let section = product.add_debug_section(SectionId::DebugAddr, addresses.writer.take());
+        map.insert(SectionId::DebugAddr, section);
+        for reloc in &addresses.relocs {
+            product.add_debug_reloc(map, &section, reloc, true);
+        }
+        for reloc in &mut sections.debug_info.relocs {
+            if matches!(reloc.name, DebugRelocName::Section(SectionId::DebugMacinfo)) {
+                reloc.name = DebugRelocName::Section(SectionId::DebugAddr);
+            }
+        }
+    }
+}

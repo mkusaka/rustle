@@ -101,7 +101,10 @@ replace('        compiled\n    }\n\n    fn serialize_module', '''        if conf
             DebugInfoCompression::Zstd => Some("--compress-debug-sections=zstd"),
         };
         if let Some(option) = option {
-            for object in compiled.object.iter().chain(compiled.global_asm_object.iter()) {
+            for object in compiled.object.iter()
+                .chain(compiled.global_asm_object.iter())
+                .chain(compiled.dwarf_object.iter())
+            {
                 let result = std::path::absolute(object).and_then(|input| {
                     std::process::Command::new("objcopy").arg(option).arg(input).status()
                 });

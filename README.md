@@ -234,10 +234,12 @@ The Cargo wrapper checks the backend version before enabling each option.
   dependencies keep their original protection settings. A whole-program
   protection claim requires rebuilding the dependencies and sysroot too.
 
-Cranelift currently writes DWARF into the object itself. With debug
-information enabled, Rustle rejects `-Csplit-debuginfo=packed` and
-`unpacked` on code generation requests. Use `-Csplit-debuginfo=off`
-or Cargo's `split-debuginfo = "off"`. Metadata checks still work.
+With debug information enabled, `-Csplit-debuginfo=unpacked` stores
+GNU DWARF 4 units in separate `.dwo` files. The `packed` mode lets rustc
+combine them into a `.dwp` alongside the executable. Both support
+`-Zsplit-dwarf-kind=single`, which keeps the units inside object files
+until packaging. Other DWARF versions and older Cranelift builds require
+`-Csplit-debuginfo=off` for code generation.
 
 The patched compiler honors `-Cjump-tables=no` for integer matches and
 inline assembly label dispatch. It uses full-width direct comparisons for

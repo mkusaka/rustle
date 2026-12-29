@@ -169,7 +169,7 @@ def check_clif_flags(flags, env):
             raise Error(f"Cranelift does not support `{key}`. Remove this flag or select a compatible backend")
         if value == "panic=unwind" and env.get("RUSTLE_CLIF_PANIC") == "abort":
             raise Error("Cranelift abort mode conflicts with panic=unwind")
-    if debug and split and emits_code is not False:
+    if debug and split and emits_code is not False and "(rustle-dwo-v1)" not in markers:
         raise Error("Cranelift does not support split DWARF. Use -Csplit-debuginfo=off")
     target = option(flags, "--target")
     if target and target != TARGET:

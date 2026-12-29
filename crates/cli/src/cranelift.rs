@@ -376,7 +376,7 @@ pub fn check_flags<'a>(flags: &'a [String], abort: bool, version: &str) -> Resul
             return Err("Cranelift abort mode conflicts with panic=unwind".into());
         }
     }
-    if debug && split && emits_code.unwrap_or(true) {
+    if debug && split && emits_code.unwrap_or(true) && !has("(rustle-dwo-v1)") {
         return Err("Cranelift does not support split DWARF. Use -Csplit-debuginfo=off".into());
     }
     Ok(target)
