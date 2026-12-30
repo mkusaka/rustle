@@ -33,6 +33,9 @@ after("let mut plan = WideAbi::default();", """    if let Some(map) = vectorcall
     }""")
 after("rustle_stack_signature(fx.tcx, fn_abi, &mut abi_params);", """        if let Some(map) = vectorcall(fx.tcx, fn_abi) {
             abi_params = map.signature;
+            if fx.tcx.sess.target.is_like_windows && !wide.registers.is_empty() {
+                return win64_vector_leaf(fx, target, sig_ref, abi_params, call_args, wide);
+            }
         }""")
 anchor = "let ptr = fx.bcx.ins().load(types::I64, MemFlagsData::trusted(), slot, 0);"
 if src.count(anchor) != 1:

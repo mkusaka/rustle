@@ -223,6 +223,64 @@ extern WIN void {engine}_send_{key}(void (*)(void),const void*,const void*,void*
                         "assert(out[0]==101 && out[1]==11 && out[2]==104 && out[3]==88 && out[4]==123);",
                     ])
             tests.append("count += 6; }")
+        # A hand-written receiver checks every direct YMM/ZMM slot. Only
+        # the sending side of this vectorcall shape is implemented here.
+        c.append("_Alignas(64) uint64_t saved_lanes[16];")
+        for width, feature in pointer_vectors:
+            for index in range(6):
+                key = f"register_{width}_{index}"
+                src.append(f"""
+#[unsafe(no_mangle)] #[target_feature(enable="{feature}")]
+pub unsafe extern "C" fn send_{key}(
+    sink:unsafe extern "vectorcall" fn({"u64,"*index}V{width})->u64, src:*const V{width}
+) -> u64 {{ unsafe {{ sink({"0,"*index}*src) }} }}
+""")
+                store = "vmovdqu %ymm" if width == 32 else "vmovdqu64 %zmm"
+                body = [".pushsection .text", f"check_{key}:",
+                        f"{store}{index}, saved_lanes(%rip)",
+                        f"movq saved_lanes+{width-8}(%rip), %rax",
+                        "vzeroupper", "ret", ".popsection"]
+                c.append(f"extern void check_{key}(void);")
+                c.append('__asm__("' + "\\n".join(body) + '");')
+                tests.append(f'if (__builtin_cpu_supports("{feature}")) {{')
+                for engine in ("llvm", "rustle"):
+                    c.append(f"extern WIN uint64_t {engine}_send_{key}(void (*)(void),const void*);")
+                    tests.extend([
+                        "memset(saved_lanes,0,sizeof(saved_lanes));",
+                        f"assert({engine}_send_{key}(check_{key},data)==data[{width//8-1}]);",
+                        f"assert(!memcmp(saved_lanes,data,{width}));",
+                    ])
+                tests.append("count += 2; }")
+        # The hidden return pointer shifts the two vectors to positions
+        # four and five. A public scalar argument follows on the stack.
+        src.append("""
+#[unsafe(no_mangle)] #[target_feature(enable="avx512f")]
+pub unsafe extern "C" fn send_register_mix(
+    sink:unsafe extern "vectorcall" fn(u64,f64,u64,V32,V64,u64)->Triple,
+    x:*const V32, y:*const V64, out:*mut Triple
+) { unsafe {
+    *out = sink(0,*(&raw const *x as *const f64),42,*x,*y,123)
+} }
+""")
+        c.append(r"""
+extern void check_register_mix(void);
+__asm__(".pushsection .text\ncheck_register_mix:\n"
+        "vmovdqu %ymm4, saved_lanes(%rip)\n"
+        "vmovdqu64 %zmm5, saved_lanes+64(%rip)\n"
+        "movq %xmm2, (%rcx)\nmovq %r9, 8(%rcx)\n"
+        "movq 56(%rsp), %r10\nmovq %r10, 16(%rcx)\n"
+        "movq %rcx, %rax\nvzeroupper\nret\n.popsection");
+""")
+        tests.append('if (__builtin_cpu_supports("avx512f")) { uint64_t out[3];')
+        for engine in ("llvm", "rustle"):
+            c.append(f"extern WIN void {engine}_send_register_mix(void (*)(void),const void*,const void*,void*);")
+            tests.extend([
+                "memset(out,0,sizeof(out)); memset(saved_lanes,0,sizeof(saved_lanes));",
+                f"{engine}_send_register_mix(check_register_mix,other,data,out);",
+                "assert(out[0]==101 && out[1]==42 && out[2]==123);",
+                "assert(!memcmp(saved_lanes,other,32) && !memcmp(saved_lanes+8,data,64));",
+            ])
+        tests.append("count += 2; }")
     # Vectors of 128-bit integers become independent words and a hidden
     # result pointer. Check both register and stack arguments, and compare
     # only logical lanes, since three-lane vectors have trailing padding.
@@ -308,6 +366,7 @@ def assembly(engine, code, copies):
 def check_guards(compiler, plugin, target):
     for abi, element, count, signature in (
         ("C", "u8", 32, "(x:*const V) -> V { unsafe { *x } }"),
+        ("vectorcall", "u8", 32, "(x:*const V) -> V { unsafe { *x } }"),
         ("vectorcall", "u8", 32, "(x:V) {}"),
         ("vectorcall", "u8", 32, "(a:u64,b:u64,c:u64,d:u64,e:u64,x:V) {}"),
     ):

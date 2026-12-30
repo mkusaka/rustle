@@ -34,7 +34,7 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
     if native && (win64 || native_vector) {
         // Win64 takes wide vector arguments by aligned pointer, with no
         // vector register adapter. Vectorcall also uses a pointer after
-        // position five. Direct YMM/ZMM transfers still need an adapter.
+        // position five. Direct wide vector returns need a non-leaf adapter.
         if adapted_register(&abi.ret)
             || abi.args.iter().any(|arg| {
                 adapted_register(arg)
@@ -81,10 +81,14 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
             tcx.dcx().fatal("unsupported vectorcall parameter width");
         }
         if native_vector {
-            let kind = if ty.bytes() > 16 {
-                if i < 6 {
-                    tcx.dcx().fatal("wide SIMD by-value ABI requires SysV AMD64");
-                }
+            let kind = if ty.bytes() > 16 && i < 6 {
+                // Preserve the slot until the leaf can load YMMi or ZMMi.
+                let mut direct = AbiParam::new(types::F64);
+                direct.rustle_vectorcall = true;
+                signature.push(direct);
+                plan.registers.push((i, u64::from(ty.bytes())));
+                VectorArg::WideRegister
+            } else if ty.bytes() > 16 {
                 signature.push(AbiParam::new(types::I64));
                 VectorArg::WideSpill(ty.bytes())
             } else if i < 6 && (ty.is_float() || ty.is_vector()) {
@@ -319,4 +323,60 @@ fn win64_mirrors(
         args.push(fx.bcx.ins().iconst(types::I64, 0));
     }
     mirrors
+}
+
+// The external callee returns to the original caller. This leaf does not
+// touch RSP, spill nonvolatile state or need a Windows unwind record.
+// Load each vector after CLIF has finished preparing arguments, including
+// any AVX cleanup. Never issue vzeroupper between these loads and the jump.
+fn win64_vector_leaf(
+    fx: &mut FunctionCx<'_, '_, '_>,
+    target: CallTarget,
+    sig_ref: SigRef,
+    mut params: Vec<AbiParam>,
+    args: &mut Vec<Value>,
+    wide: &WideAbi,
+) -> CallTarget {
+    let mut sig = fx.bcx.func.dfg.signatures[sig_ref].clone();
+    assert_eq!(sig.call_conv, CallConv::WindowsFastcall);
+    assert_eq!(params.len(), args.len());
+    assert_eq!(wide.result, 0);
+    // Every physical argument consumes one position, including a hidden
+    // result pointer and the home slots reserved for XMM4 and XMM5.
+    if params.iter().enumerate().any(|(i, p)| {
+        matches!(p.purpose, ArgumentPurpose::StructArgument(_))
+            || (p.rustle_vectorcall && i >= 6)
+            || (!p.rustle_vectorcall && p.value_type.bytes() > 8)
+    }) {
+        fx.tcx.dcx().fatal("unsupported Windows vectorcall argument layout");
+    }
+    let mut bytes = Vec::new();
+    for &(i, width) in &wide.registers {
+        assert!(i < 6 && params[i].rustle_vectorcall);
+        let reg = (i as u8) << 3;
+        bytes.extend([0x66, 0x48, 0x0f, 0x7e, 0xc0 | reg]); // movq xmmN -> rax
+        match width {
+            32 => bytes.extend([0xc5, 0xfe, 0x6f, reg]), // vmovdqu (rax) -> ymmN
+            64 => bytes.extend([0x62, 0xf1, 0xfe, 0x48, 0x6f, reg]), // vmovdqu64 (rax) -> zmmN
+            _ => unreachable!(),
+        }
+    }
+    while params.len() < 4 {
+        params.push(AbiParam::new(types::I64));
+        args.push(fx.bcx.ins().iconst(types::I64, 0));
+    }
+    // Keep the target after all public slots, beyond the four home words.
+    let offset = i32::try_from((params.len() + 1) * 8).unwrap();
+    bytes.extend([0xff, 0xa4, 0x24]); // jmp *disp32(%rsp)
+    bytes.extend(offset.to_le_bytes());
+    let address = match target {
+        CallTarget::Direct(func) => fx.bcx.ins().func_addr(types::I64, func),
+        CallTarget::Indirect(_, addr) => addr,
+    };
+    args.push(address);
+    params.push(AbiParam::new(types::I64));
+    sig.params = params;
+    let id = fx.module.declare_anonymous_function(&sig).unwrap();
+    fx.module.define_function_bytes(id, 16, &bytes, &[]).unwrap();
+    CallTarget::Direct(fx.module.declare_func_in_func(id, fx.bcx.func))
 }

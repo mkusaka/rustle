@@ -580,8 +580,10 @@ Linux host. AVX-512F is required for the 64-byte cases.
 For Windows `vectorcall`, the probes cover aligned pointers to 32- and
 64-byte vectors after the first six parameter slots, including the slot
 used by a hidden result pointer. Other probes check binary128 lanes
-returned in separate XMM registers. Rustle still rejects native Windows calls
-that require passing or returning vectors in YMM or ZMM registers.
+returned in separate XMM registers. Native Windows `vectorcall` callers
+can send 32-byte arguments in YMM0–5 and 64-byte arguments in ZMM0–5.
+Rustle rejects definitions receiving wide vectors in those registers
+and calls or definitions returning wide vectors in YMM or ZMM registers.
 
 ### Windows x64 frame recovery
 
