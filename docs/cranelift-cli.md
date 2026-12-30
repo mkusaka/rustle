@@ -17,6 +17,9 @@ Cargo invocation. The library keeps native objects and encoded MIR.
 The strict binary recompiles reachable functions from that MIR and uses
 aborting panics. Only propagation-only unwind edges on imported calls
 can be elided in this abort build. Cleanup edges remain unsupported.
+Rustle recognizes `#![no_main]` across line breaks, neighboring attributes
+and nested comments. Text inside documentation or string literals does
+not count as a function declaration.
 A C `main` uses the hosted backend, including a Rust function with
 `#[unsafe(export_name = r#"main"#)]`. A build script may also link a
 C startup object that calls an exported Rust callback. In automatic

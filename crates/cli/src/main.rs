@@ -90,15 +90,21 @@ fn bare_root(flags: &[String]) -> bool {
     bare_file(Path::new(source), env::var_os("OUT_DIR").is_some())
 }
 
-// Scan crate attributes up to the first item. Only unquoted, top-level
-// #![no_main] selects a Rustle entry point. The attribute can span lines,
-// share a line with other attributes, or contain comments between tokens.
-fn entry_body(text: &str) -> Option<&str> {
-    let mut rest = text.trim_start_matches('\u{feff}');
-    let mut depth = 0;
-    let mut prefix = "#![".chars();
-    let mut start = true;
-    let mut entry = false;
+// Keep only string contents relevant to an ABI or exported main name.
+// Example code in documentation and other strings must not select C startup.
+fn entry_literal(value: &str) -> &'static str {
+    match value {
+        "main" => r#""main""#,
+        "C" => r#""C""#,
+        "C-unwind" => r#""C-unwind""#,
+        "system" => r#""system""#,
+        "system-unwind" => r#""system-unwind""#,
+        _ => r#""""#,
+    }
+}
+
+fn source_token<'a>(text: &mut &'a str) -> Option<&'a str> {
+    let mut rest = *text;
     while !rest.is_empty() {
         let source = rest.trim_start();
         if let Some(line) = source.strip_prefix("//") {
@@ -122,36 +128,7 @@ fn entry_body(text: &str) -> Option<&str> {
             rest = &source[i..];
             continue;
         }
-        if depth == 0 {
-            let expected = prefix.next()?;
-            if expected == '[' {
-                prefix = "#![".chars();
-                if !source.starts_with('[') {
-                    // Script shebang.
-                    rest = source.split_once('\n')?.1;
-                    continue;
-                }
-                depth = 1;
-                start = true;
-                entry = false;
-            }
-            rest = source.strip_prefix(expected)?;
-            continue;
-        }
-        if let Some(tail) = source.strip_prefix(']') {
-            depth -= 1;
-            if entry && depth == 0 {
-                return Some(tail);
-            }
-            rest = tail;
-            continue;
-        }
-        let name = source.strip_prefix("r#").unwrap_or(source);
-        entry = start && name.starts_with("no_main");
-        start = false;
-        if entry {
-            rest = &name["no_main".len()..];
-        } else if let Some(tail) = source.strip_prefix('\'').and_then(|s| {
+        if let Some(tail) = source.strip_prefix('\'').and_then(|s| {
             // Character literals in macros such as doc = concat!(']').
             // Don't treat lifetime tokens as quoted text.
             let mut chars = s.strip_prefix('\\').unwrap_or(s).chars();
@@ -159,27 +136,71 @@ fn entry_body(text: &str) -> Option<&str> {
             chars.as_str().strip_prefix('\'')
         }) {
             rest = tail;
-        } else if let Some(s) = source.strip_prefix('r')
+        } else if let Some(s) = source
+            .strip_prefix(['b', 'c'])
+            .unwrap_or(source)
+            .strip_prefix('r')
             && let Some(body) = s.trim_start_matches('#').strip_prefix('"')
         {
             let hashes = &s[..s.len() - body.len() - 1];
-            rest = body.split_once(&format!("\"{hashes}"))?.1;
+            let (value, tail) = body.split_once(&format!("\"{hashes}"))?;
+            *text = tail;
+            return Some(entry_literal(value));
         } else if let Some(mut body) = source.strip_prefix('"') {
             loop {
                 let i = body.find(['"', '\\'])?;
                 if body.as_bytes()[i] == b'"' {
-                    rest = &body[i + 1..];
-                    break;
+                    *text = &body[i + 1..];
+                    return Some(entry_literal(&source[1..source.len() - text.len() - 1]));
                 }
                 let mut chars = body[i + 1..].chars();
                 chars.next()?;
                 body = chars.as_str();
             }
         } else {
-            if source.starts_with('[') {
-                depth += 1;
+            let word = source.strip_prefix("r#").unwrap_or(source);
+            let tail = word.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_');
+            rest = if tail.len() == word.len() {
+                &source[source.chars().next()?.len_utf8()..]
+            } else {
+                tail
+            };
+        }
+        *text = rest;
+        return Some(&source[..source.len() - rest.len()]);
+    }
+    None
+}
+
+// Scan crate attributes up to the first item. Only unquoted, top-level
+// #![no_main] selects a Rustle entry point. The attribute can span lines,
+// share a line with other attributes, or contain comments between tokens.
+fn entry_body(text: &str) -> Option<&str> {
+    let mut rest = text.trim_start_matches('\u{feff}');
+    while source_token(&mut rest)? == "#" && source_token(&mut rest)? == "!" {
+        if source_token(&mut rest)? != "[" {
+            // Script shebang.
+            rest = rest.split_once('\n')?.1;
+            continue;
+        }
+        let mut depth = 1;
+        let mut first = true;
+        let mut entry = false;
+        while depth > 0 {
+            let item = source_token(&mut rest)?;
+            match item {
+                "[" => depth += 1,
+                "]" => {
+                    depth -= 1;
+                    continue;
+                }
+                _ => {}
             }
-            rest = &source[source.chars().next()?.len_utf8()..];
+            entry = first && matches!(item, "no_main" | "r#no_main");
+            first = false;
+        }
+        if entry {
+            return Some(rest);
         }
     }
     None
@@ -189,64 +210,42 @@ fn bare_file(source: &Path, build_script: bool) -> bool {
     let Ok(text) = fs::read_to_string(source) else {
         return false;
     };
-    let Some(source) = entry_body(&text) else {
+    let Some(mut source) = entry_body(&text) else {
         return false;
     };
     // A C startup symbol can use a Rust name other than main.
     // Declarations and attributes can both span lines.
-    let tokens = source
-        .lines()
-        .flat_map(|line| line.split("//").next().unwrap().split_whitespace())
-        .collect::<String>()
-        .replace("fnr#main(", "fnmain(");
-    // An omitted ABI defaults to C. On the supported Linux
-    // targets the system ABI uses the same calling convention.
-    let abi = [
-        "externfn",
-        r#"extern"C"fn"#,
-        r#"extern"C-unwind"fn"#,
-        r#"extern"system"fn"#,
-        r#"extern"system-unwind"fn"#,
-    ];
-    let mut functions = abi.iter().flat_map(|prefix| tokens.split(*prefix).skip(1));
-    let named_main = functions.clone().any(|tail| tail.starts_with("main("));
-    let exported_main = ["#[export_name=", "#[unsafe(export_name="]
-        .iter()
-        .any(|prefix| {
-            tokens.split(*prefix).skip(1).any(|tail| {
-                if tail.starts_with(r#""main""#) {
-                    return true;
-                }
-                let Some((hashes, suffix)) = tail
-                    .strip_prefix('r')
-                    .and_then(|raw| raw.split_once(r#""main""#))
-                else {
+    // Preserve token boundaries: a helper named externfnmain is not a
+    // foreign entry point. An omitted ABI defaults to C.
+    let tokens = std::iter::from_fn(|| source_token(&mut source)).collect::<Vec<_>>();
+    let (mut entry, mut foreign, mut exported) = (false, false, false);
+    for i in 0..tokens.len() {
+        match &tokens[i..] {
+            ["extern", "fn", name, "(", ..]
+            | [
+                "extern",
+                r#""C""# | r#""C-unwind""# | r#""system""# | r#""system-unwind""#,
+                "fn",
+                name,
+                "(",
+                ..,
+            ] => {
+                if matches!(*name, "main" | "r#main") {
                     return false;
-                };
-                hashes.bytes().all(|c| c == b'#')
-                    && suffix
-                        .strip_prefix(hashes)
-                        .is_some_and(|rest| rest.starts_with(']') || rest.starts_with(")]"))
-            })
-        });
-    if named_main || exported_main {
-        return false;
+                }
+                foreign = true;
+            }
+            ["fn", "entry" | "r#entry", "(", ..] => entry = true,
+            ["#", "[", "unsafe", "(", attr @ ..] | ["#", "[", attr @ ..] => match attr {
+                ["export_name", "=", r#""main""#, ..] => return false,
+                ["export_name", "=", ..] | ["no_mangle", ..] => exported = true,
+                _ => {}
+            },
+            _ => {}
+        }
     }
-    // A build script may link a C startup object that calls Rust.
-    // Keep ordinary helpers in a Rustle entry binary on the bare path.
-    let callback = build_script
-        && !tokens.contains("fnentry(")
-        && !tokens.contains("fnr#entry(")
-        && functions.next().is_some()
-        && [
-            "#[no_mangle]",
-            "#[unsafe(no_mangle)]",
-            "#[export_name=",
-            "#[unsafe(export_name=",
-        ]
-        .iter()
-        .any(|marker| tokens.contains(marker));
-    !callback
+    // A build script can link a C startup object that calls Rust helpers.
+    !(build_script && !entry && foreign && exported)
 }
 
 // Keep TOML bare keys intact so a dependency like rustc-std-workspace-core
@@ -4187,6 +4186,37 @@ mod tests {
         for header in ["/* #![no_main] */ fn main() {}", "/* open\n#![no_main]"] {
             std::fs::write(&src, header)?;
             assert!(!super::bare_file(&src, false));
+        }
+        for (source, expected) in [
+            ("#![no_main]\nfn externfnmain() {} fn entry() {}", true),
+            (
+                "#![no_main]\nconst B: &[u8] = br#\"text \"extern fn main()\"#; fn entry() {}",
+                true,
+            ),
+            ("#![no_main]\n/* extern fn main() {} */ fn entry() {}", true),
+            (
+                "#![no_main]\n#[doc = \"extern fn main()\"] fn entry() {}",
+                true,
+            ),
+            (
+                "#![no_main]\nconst TEXT: &str = r#\"#[unsafe(export_name=\"main\")]\"#; fn entry() {}",
+                true,
+            ),
+            (
+                "#![no_main]\n/* outer /* #[export_name=\"main\"] */ */ fn entry() {}",
+                true,
+            ),
+            (
+                "#![no_main]\nextern /* comment */ \"C\" fn main() {}",
+                false,
+            ),
+            (
+                "#![no_main]\n#[unsafe(export_name /* ... */ = r#\"main\"#)] extern fn start() {}",
+                false,
+            ),
+        ] {
+            std::fs::write(&src, source)?;
+            assert_eq!(super::bare_file(&src, false), expected, "{source}");
         }
         for signature in [
             "extern fn main",

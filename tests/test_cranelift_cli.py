@@ -478,6 +478,23 @@ class WorkspaceSelection(unittest.TestCase):
                 src.write_text(header)
                 self.assertFalse(bare([str(src)]))
 
+    def test_foreign_entry_tokens(self):
+        bare = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["bare_root"]
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "main.rs"
+            for text, expected in (
+                ('#![no_main]\nfn externfnmain() {} fn entry() {}', True),
+                ('#![no_main]\nconst B: &[u8] = br#"text "extern fn main()"#; fn entry() {}', True),
+                ('#![no_main]\n/* extern fn main() {} */ fn entry() {}', True),
+                ('#![no_main]\n#[doc = "extern fn main()"] fn entry() {}', True),
+                ('#![no_main]\nconst TEXT: &str = r#"#[unsafe(export_name="main")]"#; fn entry() {}', True),
+                ('#![no_main]\n/* outer /* #[export_name="main"] */ */ fn entry() {}', True),
+                ('#![no_main]\nextern /* comment */ "C" fn main() {}', False),
+                ('#![no_main]\n#[unsafe(export_name /* ... */ = r#"main"#)] extern fn start() {}', False),
+            ):
+                src.write_text(text)
+                self.assertEqual(bare([str(src)]), expected, text)
+
     def test_foreign_main_requires_build_script_and_no_entry(self):
         bare = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["bare_project"]
         with tempfile.TemporaryDirectory() as tmp:

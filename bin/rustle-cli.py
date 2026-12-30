@@ -817,10 +817,11 @@ def expand_config_files(flags, track=None):
 
 
 def entry_body(text):
-    # Look only at the initial inner attributes. Quoted brackets and
-    # no_main in a nested attribute or comment do not select a bare entry.
-    token = re.compile(r"""\s+|//[^\n]*|/\*|r#no_main|r(#*)"|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)'|no_main|.""", re.S)
+    # Return tokens after a top-level no_main inner attribute. Ignore
+    # comments, nested attributes and brackets inside quoted literals.
+    token = re.compile(r"""\s+|//[^\n]*|/\*|[bc]?r(#*)"|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)'|(?:r#)?\w+|.""", re.S)
     i = depth = 0
+    body = None
     start = entry = False
     prefix = "#!["
     while i < len(text):
@@ -838,6 +839,19 @@ def entry_body(text):
                     break
             else:
                 return None
+            continue
+        if match[1] is not None:
+            close = '"' + match[1]
+            end = text.find(close, i)
+            if end < 0:
+                return None
+            item = '"' + text[i:end] + '"'
+            i = end + len(close)
+        if body is not None:
+            # Suppress declarations in doc examples and other quoted text.
+            if item.startswith('"') and item[1:-1] not in ("main", "C", "C-unwind", "system", "system-unwind"):
+                item = '""'
+            body.append(item)
             continue
         if not depth:
             if prefix == "[":
@@ -858,19 +872,13 @@ def entry_body(text):
         if item == "]":
             depth -= 1
             if entry and not depth:
-                return text[i:]
+                body = []
             continue
         entry = start and item in ("no_main", "r#no_main")
         start = False
         if item == "[":
             depth += 1
-        elif match[1] is not None:
-            close = '"' + match[1]
-            end = text.find(close, i)
-            if end < 0:
-                return None
-            i = end + len(close)
-    return None
+    return body
 
 
 def bare_root(flags, *, build_script=None):
@@ -879,20 +887,27 @@ def bare_root(flags, *, build_script=None):
         try:
             body = entry_body(Path(source).read_text(encoding="utf-8-sig"))
             if body is not None:
-                tokens = "".join(part for line in body.splitlines()
-                                 for part in line.partition("//")[0].split())
-                tokens = tokens.replace("fnr#main(", "fnmain(")
-                abi = r'extern(?:"(?:C|system)(?:-unwind)?")?fn'
-                if (re.search(abi + r'main\(', tokens)
-                        or re.search(r'#\[(?:unsafe\()?export_name=(?:"main"|r(#*)"main"\1)\)?\]', tokens)):
-                    return False
+                # Compare tokens so helpers such as externfnmain stay on the bare path.
+                entry = foreign = exported = False
+                for i, token in enumerate(body):
+                    if token == "extern":
+                        j = i + 1
+                        if j < len(body) and body[j] in ('"C"', '"C-unwind"', '"system"', '"system-unwind"'):
+                            j += 1
+                        if j + 2 < len(body) and body[j] == "fn" and body[j + 2] == "(":
+                            if body[j + 1] in ("main", "r#main"):
+                                return False
+                            foreign = True
+                    elif token == "fn" and i + 2 < len(body) and body[i + 2] == "(":
+                        entry |= body[i + 1] in ("entry", "r#entry")
+                    elif token == "#" and body[i + 1:i + 2] == ["["]:
+                        j = i + 4 if body[i + 2:i + 4] == ["unsafe", "("] else i + 2
+                        if body[j:j + 3] == ["export_name", "=", '"main"']:
+                            return False
+                        exported |= body[j:j + 2] == ["export_name", "="] or body[j:j + 1] == ["no_mangle"]
                 if build_script is None:
                     build_script = "OUT_DIR" in os.environ
-                # C startup objects can call Rust callbacks. A visible
-                # Rustle entry still takes precedence over such helpers.
-                return not (build_script and "fnentry(" not in tokens and "fnr#entry(" not in tokens
-                            and re.search(abi, tokens)
-                            and re.search(r'#\[(?:unsafe\()?(?:no_mangle\)?\]|export_name=)', tokens))
+                return not (build_script and not entry and foreign and exported)
         except (OSError, UnicodeError):
             pass
     return False
