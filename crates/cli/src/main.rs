@@ -19,6 +19,8 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const TARGET: &str = "x86_64-unknown-linux-gnu";
 const CARGO_HOST_TARGETS: [&str; 2] = [TARGET, "host-tuple"];
+const ARM64: &str = "aarch64-unknown-linux-gnu";
+const ARM64_LINKER: &str = "aarch64-linux-gnu-gcc";
 const NIGHTLY: &str = "nightly-2026-11-13";
 const INSTALLED_BACKEND: &str = "lib/rustle/librustc_codegen_rustle.so";
 
@@ -707,9 +709,10 @@ fn config(dir: &Path) -> bool {
 
 // Cargo expands host-tuple before invoking rustc. Keep compiler-level
 // checks restricted to the concrete target, including repeated flags.
-fn has_cargo_target(flags: &[String]) -> Result<bool> {
+fn cargo_targets(flags: &[String]) -> Result<(bool, bool)> {
     let mut args = flags.iter();
     let mut found = false;
+    let mut cross = false;
     while let Some(arg) = args.next() {
         let target = if arg == "--target" {
             args.next().ok_or("missing argument to --target")?.as_str()
@@ -718,12 +721,14 @@ fn has_cargo_target(flags: &[String]) -> Result<bool> {
         } else {
             continue;
         };
-        if !CARGO_HOST_TARGETS.contains(&target) {
+        if target == ARM64 {
+            cross = true;
+        } else if !CARGO_HOST_TARGETS.contains(&target) {
             return Err("unsupported target".into());
         }
         found = true;
     }
-    Ok(found)
+    Ok((found, cross))
 }
 
 // Rustle consumes this option to isolate artifacts, so Cargo cannot catch
@@ -885,14 +890,30 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     };
     // Only bare entry points bypass the hosted backend in automatic mode.
     let automatic = !bridge && matches!(requested.as_str(), "" | "auto");
+    let (explicit_target, cross) = cargo_targets(flags)?;
+    if cross
+        && (!(automatic || requested == "cranelift")
+            || !matches!(
+                action,
+                "build" | "check" | "rustc" | "run" | "test" | "doc" | "rustdoc"
+            )
+            || var("RUSTLE_MODE") == "daemon"
+            || var("RUSTLE_CLIF_ONLY") == "0")
+    {
+        return Err(
+                "AArch64 requires a oneshot Cranelift-only build, check, run, test, doc, rustdoc or rustc".into(),
+            );
+    }
     let mut probe = None;
     let mut mixed = false;
     let bare = automatic
+        && !cross
         && !testing
         && matches!(action, "build" | "run" | "watch")
         && bare_project(flags, &mut probe, &mut mixed)?;
     let clif = requested == "cranelift" || (automatic && (!bare || mixed));
     let only = clif_only(clif)?
+        || cross
         || (staged
             && !mixed
             && clif
@@ -1012,7 +1033,6 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         "1" => true,
         _ => return Err("expected RUSTLE_EXTENDED=0 or 1".into()),
     };
-    let explicit_target = has_cargo_target(flags)?;
     if !matches!(var("RUSTLE_MODE").as_str(), "" | "oneshot" | "daemon") {
         return Err("unknown RUSTLE_MODE".into());
     }
@@ -1599,6 +1619,21 @@ mod tests {
             std::fs::write(path, []).unwrap();
         }
         assert_eq!(super::sorted_paths(dir.path()).unwrap(), paths);
+    }
+
+    #[test]
+    fn cargo_target_selection() {
+        use super::{ARM64, cargo_targets};
+        let parse =
+            |args: &[&str]| cargo_targets(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(parse(&[]).unwrap(), (false, false));
+        assert_eq!(parse(&["--target=host-tuple"]).unwrap(), (true, false));
+        assert_eq!(
+            parse(&["--target", ARM64, "--target=host-tuple"]).unwrap(),
+            (true, true)
+        );
+        assert!(parse(&["--target", ARM64, "--target=other"]).is_err());
+        assert!(parse(&["--target"]).is_err());
     }
 
     #[test]

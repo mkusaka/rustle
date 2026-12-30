@@ -11,6 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 BRIDGE = str(ROOT / "bin/rustle-ohm-mir")
 TARGET = "x86_64-unknown-linux-gnu"
 CARGO_HOST_TARGETS = (TARGET, "host-tuple")
+ARM64 = "aarch64-unknown-linux-gnu"
+ARM64_LINKER = "aarch64-linux-gnu-gcc"
 NIGHTLY = "nightly-2026-11-13"
 MARKER = b"RUSTLE_RUSTC_V1\0"
 USAGE = """cargo [+toolchain] rustle build|run [Cargo arguments]
@@ -40,7 +42,7 @@ Use hosted for the optional LLVM build or direct to require Rattle.
 Set RUSTLE_ENGINE=baseline or verified with RUSTLE_VERIFIED for reference builds.
 Use --release for oneshot O3 builds with the MIR adapter.
 Set RUSTLE_EXTENDED=1 for experimental optimized MIR with the native plugin.
-Target x86_64-unknown-linux-gnu only.
+Host x86_64-unknown-linux-gnu. Cross-compile with --target aarch64-unknown-linux-gnu.
 """
 
 
@@ -78,6 +80,8 @@ def inline_config_allowed(text):
         return any(value in (f'"{target}"', f"'{target}'") for target in CARGO_HOST_TARGETS)
     if key == f"target.{TARGET}.linker":
         return quoted == "gcc"
+    if key == f"target.{ARM64}.linker":
+        return quoted == ARM64_LINKER
     if key == "build.jobs":
         return quoted == "default" or (number is not None and -(2**31) <= number < 2**31 and number != 0)
     if key in ("build.incremental", "net.offline"):
@@ -262,7 +266,7 @@ def check_clif_flags(flags, env, *, rustdoc=False):
             raise Error("linker response files are unsupported in Cranelift flags")
         # Cargo can supply an explicit target linker. Validate each option
         # separately, including the arguments forwarded to doctest compilers.
-        if ((key == "linker" and setting == "gcc")
+        if ((key == "linker" and setting == (ARM64_LINKER if option(flags, "--target") == ARM64 else "gcc"))
                 or (key == "linker-flavor" and setting in ("gcc", "gnu-cc"))
                 or (key == "linker-features" and setting == "-lld")
                 or (key == "link-self-contained" and setting in ("n", "no", "off", "-linker"))
@@ -394,7 +398,7 @@ def check_clif_flags(flags, env, *, rustdoc=False):
     if debug and split and emits_code is not False and "(rustle-dwo-v1)" not in markers:
         raise Error("Cranelift does not support split DWARF. Use -Csplit-debuginfo=off")
     target = option(flags, "--target")
-    if target and target != TARGET:
+    if target and target not in (TARGET, ARM64):
         raise Error("unsupported target")
     return target, native_lto
 
@@ -480,6 +484,8 @@ def clif_flags(flags, env, *, rustdoc=False):
     backend = env["RUSTLE_CLIF_BACKEND"]
     if env.get("RUSTLE_CLIF_PANIC") == "abort":
         flags.extend(["-Cpanic=abort", "-Zpanic-abort-tests"])
+    if target == ARM64 and env.get("RUSTLE_CLIF_ONLY") != "1":
+        raise Error("AArch64 requires Cranelift-only mode")
     if not rustdoc and target and not probe:
         remember_profiles(flags, env)
         mode = env.get("RUSTLE_HOSTED")
@@ -503,14 +509,17 @@ def clif_flags(flags, env, *, rustdoc=False):
     if "RUSTLE_SYSROOT" in env:
         prefix.extend(["--sysroot", env["RUSTLE_SYSROOT"]])
     flags[:0] = prefix
-    linker = "gcc"
+    linker = ARM64_LINKER if target == ARM64 else "gcc"
     native = ROOT / "crates/cli/target/release/cargo-rustle"
     if (not rustdoc and target and not probe and env.get("RUSTLE_MODE") == "daemon"
             and ("--test" in flags or option(flags, "--crate-type") == "bin") and os.access(native, os.X_OK)):
         linker = str(native)
         env["RUSTLE_MIXED_LINK"] = "1"
         flags.append("-Clinker-flavor=gcc")
-    flags.extend(["-Clinker=" + linker, "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd"])
+    flags.append("-Clinker=" + linker)
+    if target != ARM64:
+        flags.append("-Clinker-features=-lld")
+    flags.append("-Clink-arg=-fuse-ld=bfd")
 
 
 def clif_rustdoc(flags):
@@ -1252,6 +1261,17 @@ def plan(command, args, env, watch_inputs=None):
         return json.loads(output(cargo, "metadata", "--format-version=1", "--no-deps",
                                  *(["--manifest-path", manifest] if manifest else []), *configs, env=probe))
 
+    targets = list(option_values(flags, "--target"))
+    if any(t not in (*CARGO_HOST_TARGETS, ARM64) for t in targets):
+        raise Error("unsupported target; expected " + TARGET + " or " + ARM64)
+    if ARM64 in targets:
+        if (bridge or requested not in ("", "auto", "cranelift")
+                or command not in ("build", "check", "rustc", "run", "test", "doc", "rustdoc")
+                or env.get("RUSTLE_MODE") == "daemon" or env.get("RUSTLE_CLIF_ONLY") == "0"):
+            raise Error("AArch64 requires a oneshot Cranelift-only build, check, run, test, doc, rustdoc or rustc")
+        requested = env["RUSTLE_ENGINE"] = "cranelift"
+        env.setdefault("RUSTLE_CLIF_ONLY", "1")
+        env.pop("RUSTLE_MIR_ADAPTER", None)
     metadata = None
     mixed = False
     if not bridge and not env.get("RUSTLE_DRIVER") and requested in ("", "auto"):
@@ -1303,9 +1323,6 @@ def plan(command, args, env, watch_inputs=None):
         if "--tests" not in flags and option(flags, "--test") is None:
             flags.append("--tests")
         flags.append("-Zpanic-abort-tests")
-    targets = list(option_values(flags, "--target"))
-    if any(target not in CARGO_HOST_TARGETS for target in targets):
-        raise Error("unsupported target; expected " + TARGET)
     if env.get("RUSTLE_MODE", "oneshot") not in ("oneshot", "daemon"):
         raise Error("expected RUSTLE_MODE=oneshot or daemon")
     if command == "watch":

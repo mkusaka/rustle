@@ -1,6 +1,6 @@
 //! The target uses Rustle. Host tools and rustdoc-generated test programs
 //! select the same Cranelift dylib directly.
-use super::{Result, TARGET, identify, option, var};
+use super::{ARM64, ARM64_LINKER, Result, TARGET, identify, option, var};
 use sha2::{Digest, Sha256};
 use std::{
     collections::hash_map::DefaultHasher,
@@ -345,7 +345,9 @@ fn check_driver_flags<'a>(
     let mcount = has("(rustle-mcount-v1)");
     let validate_target = || -> Result<Option<&'a str>> {
         let value = option(flags, "--target")?;
-        if value.is_some_and(|t| t != TARGET && (driver == Driver::Rustc || !t.is_empty())) {
+        if value.is_some_and(|t| {
+            !matches!(t, TARGET | ARM64) && (driver == Driver::Rustc || !t.is_empty())
+        }) {
             return Err("unsupported target".into());
         }
         Ok(value)
@@ -356,6 +358,7 @@ fn check_driver_flags<'a>(
     } else {
         None
     };
+    let linker = target_linker(option(flags, "--target")?);
     // Host build scripts and older Cranelift plugins can bypass the hosted
     // backend. Apply the last debug setting and keep metadata checks usable.
     let mut debug = false;
@@ -454,14 +457,15 @@ fn check_driver_flags<'a>(
         }
         // Cargo passes a configured target linker as its own -C option.
         // Accept only exact GNU settings and validate every occurrence.
-        if matches!(
-            (key, setting),
-            ("linker", "gcc")
-                | ("linker-flavor", "gcc" | "gnu-cc")
-                | ("linker-features", "-lld")
-                | ("link-self-contained", "n" | "no" | "off" | "-linker")
-                | ("link-arg" | "link-args", "-fuse-ld=bfd")
-        ) {
+        if (key == "linker" && setting == linker)
+            || matches!(
+                (key, setting),
+                ("linker-flavor", "gcc" | "gnu-cc")
+                    | ("linker-features", "-lld")
+                    | ("link-self-contained", "n" | "no" | "off" | "-linker")
+                    | ("link-arg" | "link-args", "-fuse-ld=bfd")
+            )
+        {
             continue;
         }
         if matches!(
@@ -815,6 +819,23 @@ fn rustdoc_args(flags: &[String], abort: bool, version: &str) -> Result<Vec<Stri
     Ok(outer)
 }
 
+fn target_linker(target: Option<&str>) -> &'static str {
+    if target == Some(ARM64) {
+        ARM64_LINKER
+    } else {
+        "gcc"
+    }
+}
+
+fn configure_linker(cmd: &mut Command, target: Option<&str>) {
+    cmd.arg(format!("-Clinker={}", target_linker(target)));
+    // Only the host defaults to rust-lld. The linker-features switch itself
+    // is unstable on aarch64-unknown-linux-gnu.
+    if target != Some(ARM64) {
+        cmd.arg("-Clinker-features=-lld");
+    }
+}
+
 fn rustdoc(flags: &[String]) -> Result<()> {
     let abort = var("RUSTLE_CLIF_PANIC") == "abort";
     let args = rustdoc_args(flags, abort, &var("RUSTLE_CLIF_VERSION"))?;
@@ -827,15 +848,16 @@ fn rustdoc(flags: &[String]) -> Result<()> {
     if let Some(root) = env::var_os("RUSTLE_SYSROOT") {
         cmd.arg("--sysroot").arg(root);
     }
-    cmd.args(args);
+    let target = option(&args, "--target")?;
+    if target == Some(ARM64) && var("RUSTLE_CLIF_ONLY") != "1" {
+        return Err("AArch64 requires Cranelift-only mode".into());
+    }
+    cmd.args(&args);
     if abort {
         cmd.args(["-Cpanic=abort", "-Zpanic-abort-tests"]);
     }
-    cmd.args([
-        "-Clinker=gcc",
-        "-Clinker-features=-lld",
-        "-Clink-arg=-fuse-ld=bfd",
-    ]);
+    configure_linker(&mut cmd, target);
+    cmd.arg("-Clink-arg=-fuse-ld=bfd");
     Err(cmd.exec().into())
 }
 
@@ -870,6 +892,9 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
         check_flags(flags, abort || strict_bin, &var("RUSTLE_CLIF_VERSION"))?;
     let mut cmd = Command::new(compiler);
     let mut backend = env::var("RUSTLE_CLIF_BACKEND")?;
+    if target == Some(ARM64) && var("RUSTLE_CLIF_ONLY") != "1" {
+        return Err("AArch64 requires Cranelift-only mode".into());
+    }
     if target.is_some() && !probe {
         super::watch::profiles::record(flags)?;
         cmd.env("RUSTLE_HOSTED", "1");
@@ -927,10 +952,11 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
         cmd.arg(format!("-Clinker={}", env::current_exe()?.display()))
             .arg("-Clinker-flavor=gcc")
             .env("RUSTLE_MIXED_LINK", "1");
+        cmd.arg("-Clinker-features=-lld");
     } else {
-        cmd.arg("-Clinker=gcc");
+        configure_linker(&mut cmd, target);
     }
-    cmd.args(["-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd"]);
+    cmd.arg("-Clink-arg=-fuse-ld=bfd");
     if target.is_some() && !probe {
         super::resident::compile(&cmd)?;
     }
@@ -968,6 +994,19 @@ fn autocfg_probe(flags: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cross_linker_only_applies_to_arm64() {
+        for (target, linker, valid) in [
+            (super::ARM64, super::ARM64_LINKER, true),
+            (super::ARM64, "gcc", false),
+            (super::TARGET, super::ARM64_LINKER, false),
+            (super::TARGET, "gcc", true),
+        ] {
+            let flags = [format!("--target={target}"), format!("-Clinker={linker}")];
+            assert_eq!(super::check_flags(&flags, false, "").is_ok(), valid);
+        }
+    }
+
     #[test]
     fn rustdoc_test_filters_are_not_compiler_options() {
         let mut args = vec!["--test".to_string()];

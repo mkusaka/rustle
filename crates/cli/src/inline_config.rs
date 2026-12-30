@@ -84,6 +84,7 @@ fn allowed(text: &str) -> bool {
                 .is_some_and(|target| crate::CARGO_HOST_TARGETS.contains(&target))
         }
         ["target", target, "linker"] if *target == crate::TARGET => quoted == Some("gcc"),
+        ["target", crate::ARM64, "linker"] => quoted == Some(crate::ARM64_LINKER),
         ["build", "jobs"] => {
             value.parse::<i32>().is_ok_and(|n| n != 0) || quoted == Some("default")
         }
@@ -183,6 +184,7 @@ mod tests {
             "profile.dev.package.'dep@1.2.3'.strip=true",
             "profile.test.package.\"libc:0.2.189\".opt-level=2",
             "target.x86_64-unknown-linux-gnu.linker='gcc'",
+            "target.aarch64-unknown-linux-gnu.linker='aarch64-linux-gnu-gcc'",
             "profile.fast.inherits='release'",
             "profile.fast.panic='abort'",
             "profile.fast.strip=true",
@@ -221,6 +223,7 @@ mod tests {
             "profile.dev.package.libc@0.2.189.debug=1",
             "target.x86_64-unknown-linux-gnu.linker='other'",
             "target.unknown.linker='gcc'",
+            "target.aarch64-unknown-linux-gnu.linker='gcc'",
             "profile.dev.package.lib.panic='abort'",
             "profile.dev.build-override.inherits='dev'",
             "profile.fast.inherits='release' # comment",

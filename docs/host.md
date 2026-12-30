@@ -308,6 +308,40 @@ steps use the same application profile on both compilers. The final
 `--no-sync` comparison skips file fsync in the Rustle daemon and still
 uses atomic replacement. The normal measurement keeps fsync enabled.
 
+## Cross-compile to AArch64 Linux
+
+On a Linux x86-64 GNU host, use an explicit `--target aarch64-unknown-linux-gnu`
+with `check`, `build`, `rustc`, `run`, `test`, `doc` or `rustdoc`. The launcher uses Cranelift
+in oneshot mode for this target. Host build scripts and procedural macros
+stay on x86-64. Target executables link with `aarch64-linux-gnu-gcc` and
+GNU ld.bfd. Configure a Cargo runner to execute binaries, tests and doctests.
+
+To exercise both launchers with rustup's pinned nightly, install the Debian
+packages `gcc-aarch64-linux-gnu`, `libc6-dev-arm64-cross`, `binutils-aarch64-linux-gnu`
+and `qemu-user`. From the checkout, before activating another Rustle toolchain,
+run the following commands.
+
+```bash
+rustup target add --toolchain nightly-2026-11-13 aarch64-unknown-linux-gnu
+tools/build-cranelift.sh
+tools/test-arm64-cli.sh target/tools/librustc_codegen_cranelift.so
+export RUSTLE_CLIF_BACKEND="$PWD/target/tools/librustc_codegen_cranelift.so"
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -L /usr/aarch64-linux-gnu"
+printf 'Hello' | PATH="$PWD/bin:$PATH" cargo +nightly-2026-11-13 rustle run --target aarch64-unknown-linux-gnu --manifest-path examples/hosted/Cargo.toml -- 32
+```
+
+The CLI smoke test uses the nightly compiler and its prebuilt target standard
+library. Its Rustle trace reports target code generation only. A portable
+host needs a matching AArch64 standard library in its selected sysroot or
+a source build of the target libraries.
+
+To test the target runtime separately, run
+`tools/test-arm64-std.sh target/tools/librustc_codegen_cranelift.so`.
+The script uses the pinned nightly host and rebuilds the target's
+`std` and abort runtime from vendored source with Rustle's patched
+Cranelift backend. It runs a threaded application with QEMU. This
+does not audit the host compiler's own dynamic dependencies.
+
 ## Select Rustle with rustup
 
 After building the portable host and product, run this from a normal

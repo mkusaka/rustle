@@ -107,7 +107,7 @@ python3 tools/test-aarch64-va-forward.py "$root/bin/rustc" "$plugin"
 # GNU AArch64 binutils must be on PATH for the linked atomic probe.
 rustup target add --toolchain nightly-2026-11-13 aarch64-unknown-linux-gnu
 python3 tools/test-aarch64-atomic.py "$root/bin/rustc" "$plugin"
-tools/test-arm64-cargo.sh "$plugin"
+python3 tools/test-cross-cargo.py "$root/bin/rustc" "$plugin" aarch64
 ```
 
 The first probe traces the trailing argument in 27 Linux, Darwin and
@@ -252,6 +252,8 @@ probes above.
 ```bash
 python3 tools/test-riscv64-abi.py "$root/bin/rustc" "$plugin"
 python3 tools/test-riscv64-variadic.py "$root/bin/rustc" "$plugin"
+# Install binutils-riscv64-linux-gnu to link the static library.
+python3 tools/test-cross-cargo.py "$root/bin/rustc" "$plugin" riscv64
 ```
 
 Both probes check 16-byte alignment at callee entry and restoration of
