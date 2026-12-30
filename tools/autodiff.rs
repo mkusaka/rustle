@@ -2,6 +2,7 @@
 mod arrays;
 mod counters;
 mod loops;
+mod reductions;
 
 use crate::prelude::*;
 use rustc_ast::expand::autodiff_attrs::DiffActivity;
@@ -1901,6 +1902,16 @@ pub(super) fn differentiate<'tcx>(
     let active_count = attrs.input_activity.iter().filter(|a| **a == active).count();
     let duplicated = attrs.input_activity.iter().filter(|a| **a == Duplicated).count();
     let width = attrs.width as usize;
+    if reverse && (1..=16).contains(&width) && attrs.ret_activity == DiffActivity::None
+        && attrs.input_activity.iter().copied().eq([Duplicated, Const, Duplicated])
+        && matches!(tuple.layout().ty.kind(), ty::Tuple(fields) if !fields.is_empty()
+            && matches!(*fields[0].kind(), ty::Ref(_, t, _) if matches!(t.kind(), ty::Array(..)))
+            && matches!(*fields[fields.len() - 1].kind(), ty::Ref(_, t, _) if matches!(t.kind(), ty::Array(..))))
+    {
+        reductions::lower(fx, source, tuple, ret, width)
+            .unwrap_or_else(|| fail("unsupported array reduction"));
+        return;
+    }
     if !(1..=16).contains(&width) || (reverse && width != 1) {
         fail("expected forward width 1 through 16 or reverse width 1");
     }

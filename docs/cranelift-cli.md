@@ -575,7 +575,19 @@ without an element access. A function taking a single floating-point slice
 can return `a.iter().sum()` in forward or reverse mode. Every shadow must
 cover the primal length. Reverse mode adds the seed to each corresponding
 element and leaves any trailing shadow elements unchanged. Other iterator
-adapters and user-defined folds remain unsupported.
+adapters and user-defined folds on dynamic slices remain unsupported.
+
+Reverse mode supports widths 1 through 16 for a unit-returning function
+with one `Duplicated` input array, one `Const` parameter array and one
+`Duplicated` writable output array. Each array has 1 to 16 elements of
+the same `f32` or `f64` type. Assign each output once in index order from
+`x.iter().map(...).sum()` or `x.windows(k).map(...).sum()`, with constant
+window size between one and the input length. Each closure captures the
+parameter array by shared reference and can combine constant indices,
+scalar arithmetic and constant-exponent `powi`. Each lane adds its
+contributions to the input gradient, including overlapping windows,
+and consumes its output seeds. The compiler limits closure expansion
+to 16,384 MIR statements and terminators.
 
 A non-packed dynamically sized struct containing a float followed by a
 slice of the same float type supports `p.bias + p.data.iter().sum::<f32>()`

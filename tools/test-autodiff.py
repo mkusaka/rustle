@@ -697,7 +697,21 @@ fn half(a: &f16, b: &f16) -> f16 { *a * *a - *a / *b + -*b }
 #[autodiff_reverse(dquad, Duplicated, Active)]
 fn quad(a: &f128) -> f128 { *a * *a }
 
+#[autodiff_reverse(dwindows, 2, Duplicated, Const, Duplicated)]
+fn windows(x: &[f32; 4], args: &[f32; 2], out: &mut [f32; 2]) {
+    out[0] = x.iter().map(|v| args[1] * *v).sum();
+    out[1] = x.windows(3).map(|w| args[0] * w[0] * w[2]).sum();
+}
+
 fn main() {
+    let mut out = [99.; 2];
+    let (mut dx, mut dx2) = ([1.; 4], [2.; 4]);
+    let (mut seed, mut seed2) = ([2., -1.], [0., 3.]);
+    dwindows(&[1., 2., 3., 4.], &mut dx, &mut dx2, &[2., 3.], &mut out, &mut seed, &mut seed2);
+    assert_eq!(out, [30., 22.]);
+    assert_eq!(dx, [1., -1., 5., 3.]);
+    assert_eq!(dx2, [20., 26., 8., 14.]);
+    assert_eq!((seed, seed2), ([0.; 2], [0.; 2]));
     let (mut da, mut db) = (1.0_f16, 3.0_f16);
     assert!(rhalf(&3., &mut da, &2., &mut db, 4.) == 5.5);
     assert!(da == 23. && db == 2.);
@@ -1073,6 +1087,14 @@ fn main() {
     assert_eq!(dbias(black_box(4.), 1., 3.), (3., 0.));
 }
 """
+OPAQUE_MAP = HEADER + """
+#[autodiff_reverse(df, 2, Duplicated, Const, Duplicated)]
+fn f(a: &[f64; 3], b: &[f64; 1], y: &mut [f64; 1]) {
+    y[0] = a.iter().map(|x| black_box(*x) * b[0]).sum();
+}
+fn main() { df(&[1.; 3], &mut [0.; 3], &mut [0.; 3], &[5.], &mut [0.], &mut [1.], &mut [1.]); }
+"""
+
 QUAD_REMAINDER = "#![feature(f128)]\n" + HEADER + """
 #[autodiff_reverse(df, Duplicated, Active)]
 fn f(a: &f128) -> f128 { *a % 2.0 }
@@ -1431,7 +1453,7 @@ with tempfile.TemporaryDirectory() as directory:
     # Run unchanged Rust sources. The upstream LLVM FileCheck patterns
     # exercise a different implementation of automatic differentiation.
     if upstream is not None:
-        for case in ("memcpy-typetree/memcpy.rs", "slice-typetree/test.rs", "array-typetree/test.rs", "tuple-typetree/test.rs",
+        for case in ("iter/window.rs", "memcpy-typetree/memcpy.rs", "slice-typetree/test.rs", "array-typetree/test.rs", "tuple-typetree/test.rs",
                      "struct-typetree/test.rs", "mixed-struct-typetree/test.rs",
                      "recursion-typetree/test.rs", "nott-flag/test.rs",
                      "scalar-types/f16-typetree/test.rs", "scalar-types/f128-typetree/test.rs",
@@ -1496,7 +1518,7 @@ with tempfile.TemporaryDirectory() as directory:
                 raise SystemExit(f"Incorrect cross-crate autodiff result at level {opt}")
 
     for opt in ("0", "3"):
-        for name, source in (("quad remainder", QUAD_REMAINDER), ("header product", HEADER_PRODUCT), ("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array control", ARRAY_CONTROL), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
+        for name, source in (("opaque map", OPAQUE_MAP), ("quad remainder", QUAD_REMAINDER), ("header product", HEADER_PRODUCT), ("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array control", ARRAY_CONTROL), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
                              ("mutating copy", MUTATING_COPY)):
             result = subprocess.run([*cmd, enable, "-Copt-level=" + opt, "--emit=obj", "-"],
                                     env=env, cwd=directory, text=True, input=source, capture_output=True)
