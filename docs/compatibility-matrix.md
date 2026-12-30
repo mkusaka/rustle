@@ -843,6 +843,17 @@ The test runs under QEMU at optimization levels 0 and 3 with local and
 global ISA selection. Pass `--target riscv64gc-unknown-linux-musl` to run
 the same comparisons in static musl executables.
 
+The [RV64 vector assembly probe](../tools/test-riscv64-vector-asm.py)
+runs integer inputs through a vector register with `v`, `zve64x` and
+`zve32x` under QEMU. It checks single- and double-precision additions
+with `zve32f`, `zve64f` and `zve64d`, including signed zero and infinity.
+It compares function-local `#[target_feature]` and
+module-level `-Ctarget-feature` assembly, including a declared vector
+register clobber and the sign extension of a 32-bit result. This covers
+explicit assembly only. CPU presets still omit vector features and
+the test makes no assumption about automatic vectorization or the
+vector calling convention.
+
 For integer-only LP64, `tools/test-riscv64-lp64.py` runs RV64IM and
 RV64IMAC bare-metal objects and RV64IMAC NuttX objects on a QEMU
 SiFive E51 CPU model. A ten-argument call returns the final stack argument
@@ -1016,6 +1027,9 @@ argument and the values after it. The caller checks the returned value.
 All four backend combinations at levels 0 and 3 give 4,160 calls. These
 tests compare the pinned compiler's ABI for SIMD types across Rust crates
 without assuming a stable C representation.
+Pass `--target riscv64gc-unknown-linux-musl` to `test-riscv64-float.py`
+or `test-riscv64-aggregate.py` to repeat the caller and library checks
+in static executables with the pinned musl standard library.
 
 The [GNU C variadic probe](../tools/test-riscv64-varargs-ffi.py) and
 its [AArch64 entry point](../tools/test-aarch64-varargs-ffi.py) use 81

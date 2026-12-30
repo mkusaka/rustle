@@ -73,6 +73,7 @@ pub(crate) const RUSTLE_RV64_ASM_EXTENSIONS: &[&str] = &[
     "zba", "zbb", "zbc", "zbkb", "zbkx", "zbs", "zcb", "zfa", "zfh", "zfhmin", "zicond",
     "zknd", "zkne", "zknh", "zksed", "zksh",
     "zicbom", "zicbop", "zicboz", "zihintntl", "zihintpause",
+    "zve32x", "zve64x", "zve32f", "zve64f", "zve64d", "v",
 ];
 """)
 

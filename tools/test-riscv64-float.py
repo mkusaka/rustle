@@ -1,9 +1,6 @@
 """Check RV64 FP exhaustion and quad alignment with mixed Rust and C ABI calls."""
-import os
-from pathlib import Path
-import subprocess
-import sys
-import tempfile
+from rv64_abi import compare
+
 
 LIB = """#![feature(f16, f128, rust_preserve_none_cc)]
 #[inline(never)]
@@ -149,30 +146,5 @@ fn main() {
 """
 
 
-def main(compiler, plugin):
-    triple = "riscv64gc-unknown-linux-gnu"
-    native = f"host: {triple}" in subprocess.check_output([compiler, "-vV"], text=True, timeout=60)
-    prefix = os.getenv("QEMU_RISCV64_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", "/usr/riscv64-linux-gnu"))
-    runner = [] if native else ["qemu-riscv64", "-L", prefix]
-    gcc = "gcc" if native else "riscv64-linux-gnu-gcc"
-    flags = [compiler, "--target", triple, "--edition=2024", f"-Clinker={gcc}",
-             "-Clink-arg=-fuse-ld=bfd", "-Ccodegen-units=1"]
-    backends = {"stock": "llvm", "rustle": plugin}
-    with tempfile.TemporaryDirectory() as tmp:
-        opts = dict(cwd=tmp, timeout=240, env=dict(os.environ, RUSTC_BOOTSTRAP="1"))
-        Path(tmp, "float_abi.rs").write_text(LIB)
-        Path(tmp, "main.rs").write_text(MAIN)
-        for level in (0, 3):
-            for label, producer in backends.items():
-                rlib = f"libfloat_abi_{label}.rlib"
-                subprocess.run([*flags, f"-Zcodegen-backend={producer}", f"-Copt-level={level}",
-                                "--crate-type=rlib", "float_abi.rs", "-o", rlib], check=True, **opts)
-                for caller, backend in backends.items():
-                    subprocess.run([*flags, f"-Zcodegen-backend={backend}", f"-Copt-level={level}",
-                                    "--extern", f"float_abi={rlib}", "main.rs", "-o", "probe"], check=True, **opts)
-                    subprocess.run([*runner, "./probe"], check=True, **opts)
-                    print(f"RV64 FP ABI O{level}: {caller} caller, {label} library passed", flush=True)
-
-
 if __name__ == "__main__":
-    main(*(Path(a).resolve(strict=True) for a in sys.argv[1:]))
+    compare(__doc__, "float_abi", LIB, MAIN, "FP ABI")

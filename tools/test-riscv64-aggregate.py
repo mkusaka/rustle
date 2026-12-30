@@ -1,9 +1,6 @@
 """Exercise LP64D aggregates, SIMD and over-aligned stack tails between Rust compilers."""
-import os
-from pathlib import Path
-import subprocess
-import sys
-import tempfile
+from rv64_abi import compare
+
 
 PRELUDE = """#![feature(portable_simd, f16)]
 #![allow(improper_ctypes_definitions)]
@@ -62,31 +59,6 @@ pub {conv}fn {name}({sig}) -> {ty} {{
     return '\n'.join(lib), '\n'.join(main), count
 
 
-def main(compiler, plugin):
-    lib, main_src, count = fixture()
-    triple = "riscv64gc-unknown-linux-gnu"
-    native = f"host: {triple}" in subprocess.check_output([compiler, "-vV"], text=True, timeout=60)
-    prefix = os.getenv("QEMU_RISCV64_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", "/usr/riscv64-linux-gnu"))
-    runner = [] if native else ["qemu-riscv64", "-L", prefix]
-    gcc = "gcc" if native else "riscv64-linux-gnu-gcc"
-    flags = [compiler, "--target", triple, "--edition=2024", f"-Clinker={gcc}",
-             "-Clink-arg=-fuse-ld=bfd", "-Ccodegen-units=1"]
-    backends = {"stock": "llvm", "rustle": plugin}
-    with tempfile.TemporaryDirectory() as tmp:
-        opts = dict(cwd=tmp, timeout=240, env=dict(os.environ, RUSTC_BOOTSTRAP="1"))
-        Path(tmp, "aggregate.rs").write_text(lib)
-        Path(tmp, "main.rs").write_text(main_src)
-        for level in (0, 3):
-            for label, producer in backends.items():
-                rlib = f"libaggregate_{label}.rlib"
-                subprocess.run([*flags, f"-Zcodegen-backend={producer}", f"-Copt-level={level}",
-                                "--crate-type=rlib", "aggregate.rs", "-o", rlib], check=True, **opts)
-                for caller, backend in backends.items():
-                    subprocess.run([*flags, f"-Zcodegen-backend={backend}", f"-Copt-level={level}",
-                                    "--extern", f"aggregate={rlib}", "main.rs", "-o", "probe"], check=True, **opts)
-                    subprocess.run([*runner, "./probe"], check=True, **opts)
-                    print(f"RV64 {count} aggregate signatures, direct and indirect O{level}: {caller} caller, {label} library passed", flush=True)
-
-
 if __name__ == "__main__":
-    main(*(Path(a).resolve(strict=True) for a in sys.argv[1:]))
+    library, caller, count = fixture()
+    compare(__doc__, "aggregate", library, caller, f"{count} aggregate signatures, direct and indirect")
