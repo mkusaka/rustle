@@ -1,4 +1,4 @@
-"""Exercise ARM64 retag hooks, OpenMP launches and autodiff on GNU/Linux."""
+"""Exercise AArch64 and RV64 retag hooks, OpenMP launches and autodiff on GNU/Linux."""
 import os
 from pathlib import Path
 import subprocess
@@ -34,8 +34,9 @@ fn main() {
 """
 
 
-def main(compiler, backend):
-    target = "aarch64-unknown-linux-gnu"
+def main(compiler, backend, arch="aarch64"):
+    marker = "rv64" if arch == "riscv64" else arch
+    target = "riscv64gc-unknown-linux-gnu" if arch == "riscv64" else "aarch64-unknown-linux-gnu"
     env = dict(os.environ, RUSTC_BOOTSTRAP="1")
     for script in ("test-retag.py", "test-offload-query.py"):
         subprocess.run([sys.executable, Path(__file__).with_name(script),
@@ -43,12 +44,12 @@ def main(compiler, backend):
     report = subprocess.check_output([compiler, f"-Zcodegen-backend={backend}", "-vV"],
                                      env=env, text=True, timeout=120)
     for feature in ("retag", "offload", "autodiff"):
-        if f"(rustle-aarch64-{feature}-v1)" not in report.split():
-            raise SystemExit(f"Missing AArch64 {feature} marker")
+        if f"(rustle-{marker}-{feature}-v1)" not in report.split():
+            raise SystemExit(f"Missing {arch} {feature} marker")
     runner, linker = [], "gcc"
     if f"host: {target}" not in report:
-        runner = ["qemu-aarch64", "-L", os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")]
-        linker = "aarch64-linux-gnu-gcc"
+        runner = [f"qemu-{arch}", "-L", os.environ.get("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
+        linker = f"{arch}-linux-gnu-gcc"
     with tempfile.TemporaryDirectory() as tmp:
         # The optional launch and hook ABIs have not been enabled for COFF.
         for flag, message in (

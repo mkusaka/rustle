@@ -80,6 +80,12 @@ the NaN payload for negation, `abs` and `copysign`. The probe checks
 69,060 conversions from `f128` to `f32` or `f64`. It tests exact midpoints
 and both adjacent `f128` values for five significands at every finite
 destination exponent, with both signs and ties rounded to even.
+On GNU/Linux the probe also compares 30 math results for 512 pairs
+at each optimization level, including logarithms, trigonometric and
+hyperbolic functions, gamma and error functions. The comparison uses
+the same target math library for both compilers. It does not test the
+accuracy of that library. The pinned musl target lacks
+`target_has_reliable_f128_math` and skips this part.
 
 [The bfloat16 probe](../tools/test-aarch64-bfloat.py) checks all 65,536
 bit patterns of `core::num::f16b` on AArch64 GNU/Linux. To repeat the
@@ -1054,13 +1060,23 @@ and guard checks for short stores.
 ### AArch64 NEON floating-point operations
 
 Run `python3 tools/test-aarch64-neon-fp.py "$root/bin/rustc" "$plugin"`
-with the GNU cross linker and QEMU. The test compares 183 public
-`core::arch::aarch64` intrinsics on 512 input pairs at optimization
+with the GNU cross linker and QEMU. The test compares 370 calls to public
+`core::arch::aarch64` intrinsics on 512 sets of operands at optimization
 levels 0 and 3. The processor must support FP16, FCMA, FHM and FRINTTS.
 The cases include complex rotations, widening fused multiply-add and
-multiply-subtract, rounding to integer ranges and narrowing to odd. It compares the output bits directly, including NaN
+multiply-subtract, half-precision absolute differences and comparisons,
+rounding to integer ranges and narrowing to odd.
+Signed and unsigned fixed-point conversions run in both directions
+with fraction widths of one bit, half the permitted maximum and the maximum.
+The test compares the output bits directly, including NaN
 payloads and signed zero. Both compilers run on the same CPU model
 because reciprocal and square-root estimates can vary across CPUs.
+
+For the scalar FP16 fixed-point overloads, the pinned LLVM backend
+converts in a 16-bit SIMD lane even for 32- and 64-bit integer arguments
+and results. Rustle matches the low input bits and the zeroed upper
+result bits. The reference build disables SLP vectorization at level 3
+because combining those calls causes an LLVM instruction-selection error.
 
 The wrapper loads each scalar or vector at its declared width and
 executes the corresponding Arm instruction. The four-lane f32 sum

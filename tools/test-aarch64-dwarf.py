@@ -72,6 +72,24 @@ int main(void) { return compressed_21(21) != 42; }
             run(*runner, "./probe")
         print(f"{arch} DWARF compression passed uncompressed, zlib and zstd")
 
+        # Merge the emitted GNU listing back into an object while preserving
+        # split units, stack records and link-order patchable-entry sections.
+        run(*flags, "--crate-type=lib", "--emit=asm,obj", "-Zdebuginfo-compression=zlib",
+            "-Csplit-debuginfo=unpacked", "-Zsplit-dwarf-kind=single", "-Zemit-stack-sizes",
+            "-Zpatchable-function-entry=7,3", "funcs.rs")
+        run(prefix + "as", "--compress-debug-sections=zlib", "funcs.s", "-o", "replay.o")
+        for obj in ("funcs.o", "replay.o"):
+            sections = run(readelf, "-tW", obj)
+            details = sections.split("] .debug_info.dwo\n", 1)[1].splitlines()
+            if ("COMPRESSED" not in details[1] or not details[2].strip().startswith("ZLIB,")
+                    or ".stack_sizes" not in sections or "__patchable_function_entries" not in sections):
+                raise SystemExit(f"Incorrect {arch} combined object metadata in {obj}")
+            if "compressed_21" not in run(readelf, "-wN", "-wi", obj):
+                raise SystemExit(f"Missing {arch} split function in {obj}")
+            run(gcc, "-fuse-ld=bfd", "-Wl,--gc-sections", "caller.c", obj, "-o", "probe")
+            run(*runner, "./probe")
+        print(f"{arch} compressed split units passed directly and after reassembly")
+
     for version, mode, kind in product((2, 3, 4, 5), ("unpacked", "packed"), ("split", "single")):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)

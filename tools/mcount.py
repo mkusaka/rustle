@@ -1,4 +1,4 @@
-"""Instrument x86-64 and AArch64 GNU/Linux MIR function entries for gprof."""
+"""Instrument x86-64, AArch64 and RV64 GNU/Linux MIR function entries for gprof."""
 from pathlib import Path
 import sys
 
@@ -21,14 +21,14 @@ insert_after("lib.rs", "    let target_tuple = crate::target_tuple(sess);", """
         InstrumentMcount::Disabled => {}
         InstrumentMcount::Mcount(opts)
             if !jit && !opts.no_call && !opts.record
-                && matches!(sess.target.arch, rustc_target::spec::Arch::X86_64 | rustc_target::spec::Arch::AArch64)
-                && (sess.target.arch != rustc_target::spec::Arch::AArch64
-                    || sess.opts.target_triple.to_string() == "aarch64-unknown-linux-gnu")
+                && (sess.target.arch == rustc_target::spec::Arch::X86_64
+                    || matches!(sess.opts.target_triple.to_string().as_str(),
+                        "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu"))
                 && sess.target.os == rustc_target::spec::Os::Linux
                 && sess.target.env == rustc_target::spec::Env::Gnu
                 && sess.target.pointer_width == 64 => {}
         InstrumentMcount::Mcount(_) => sess.dcx().fatal(
-            "mcount requires ahead-of-time x86-64 or AArch64 GNU/Linux code generation"),
+            "mcount requires ahead-of-time x86-64, AArch64 or RV64 GNU/Linux code generation"),
         InstrumentMcount::Fentry(opts)
             if !jit && !opts.no_call && !opts.record && crate::rustle_can_pad(sess) => {}
         InstrumentMcount::Fentry(_) => sess.dcx().fatal(
@@ -46,10 +46,10 @@ insert_after("abi/mod.rs", "    fx.bcx.switch_to_block(start_block);", """
                      Some(rustc_attr_ir::InstrumentFnAttr::Off))
     {
         let hook = fx.tcx.sess.target.mcount.as_ref();
-        if fx.tcx.sess.target.arch == Arch::AArch64 {
-            // glibc _mcount receives the caller PC in x0. The target
-            // uses an LLVM symbol prefix which is not part of the ELF
-            // name. AAPCS64 frame records are already forced on Linux.
+        if matches!(fx.tcx.sess.target.arch, Arch::AArch64 | Arch::RiscV64) {
+            // glibc _mcount receives the caller PC in x0 (AArch64) or
+            // a0 (RV64). Both targets force frame records and use an
+            // LLVM symbol prefix which is not part of the ELF name.
             let caller = fx.bcx.ins().get_return_address(types::I64);
             let name = hook.strip_prefix(char::from(1)).unwrap_or(hook);
             let _ = fx.lib_call(name, vec![AbiParam::new(types::I64)], vec![], &[caller]);
@@ -66,4 +66,4 @@ text = lib.read_text()
 version = "Cranelift version: {}"
 if text.count(version) != 1:
     raise SystemExit("Unexpected Cranelift version output")
-lib.write_text(text.replace(version, version + " (rustle-fentry-v1) (rustle-mcount-v1) (rustle-aarch64-mcount-v1)"))
+lib.write_text(text.replace(version, version + " (rustle-fentry-v1) (rustle-mcount-v1) (rustle-aarch64-mcount-v1) (rustle-rv64-mcount-v1)"))

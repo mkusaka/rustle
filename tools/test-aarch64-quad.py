@@ -31,16 +31,25 @@ def main(compiler, plugin, triple):
 
             expected = run("llvm")
             actual = run(plugin)
-            if len(expected) != 2048 * 23 * 16 or len(actual) != len(expected):
+            arithmetic = 2048 * 23
+            math = 0 if musl else 512 * 30
+            if len(expected) != (arithmetic + math) * 16 or len(actual) != len(expected):
                 raise SystemExit(f"{triple} O{level}: unexpected quad output size")
             if expected != actual:
                 offset = next(i for i, (x, y) in enumerate(zip(expected, actual)) if x != y)
-                pair, op = divmod(offset // 16, 23)
+                index = offset // 16
+                if index < arithmetic:
+                    group = "arithmetic"
+                    pair, op = divmod(index, 23)
+                else:
+                    group = "math"
+                    pair, op = divmod(index - arithmetic, 30)
                 first = offset & ~15
                 want = expected[first:first + 16].hex()
                 got = actual[first:first + 16].hex()
-                raise SystemExit(f"{triple} O{level}: binary128 pair {pair} op {op}, {want} != {got}")
-            print(f"{triple} O{level}: 2048 binary128 pairs, 23 operations passed")
+                raise SystemExit(f"{triple} O{level}: binary128 {group} pair {pair} op {op}, {want} != {got}")
+            detail = f" and {math} math" if math else ""
+            print(f"{triple} O{level}: {arithmetic} binary128 arithmetic{detail} results passed")
 
 
 if __name__ == "__main__":

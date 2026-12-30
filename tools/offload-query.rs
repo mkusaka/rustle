@@ -74,6 +74,22 @@ b atexit
 adrp x0, .Lrustle_omp_bin
 add x0, x0, :lo12:.Lrustle_omp_bin
 b __tgt_unregister_lib"#)
+    } else if fx.tcx.sess.target.arch == rustc_target::spec::Arch::RiscV64 {
+        // Keep the LP64D stack aligned across registration. Both tails
+        // forward the return address supplied by the runtime.
+        r#".balign 4
+.Lrustle_omp_register:
+addi sp, sp, -16
+sd ra, 8(sp)
+lla a0, .Lrustle_omp_bin
+call __tgt_register_lib
+lla a0, .Lrustle_omp_unregister
+ld ra, 8(sp)
+addi sp, sp, 16
+tail atexit
+.Lrustle_omp_unregister:
+lla a0, .Lrustle_omp_bin
+tail __tgt_unregister_lib"#.to_owned()
     } else {
         r#".att_syntax prefix
 .Lrustle_omp_register:

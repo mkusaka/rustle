@@ -1,4 +1,4 @@
-"""Check AArch64 caller PCs and exclusions using real glibc mcount and GNU gprof."""
+"""Check GNU/Linux caller PCs and exclusions using real glibc mcount and GNU gprof."""
 import os
 from pathlib import Path
 import subprocess
@@ -6,16 +6,17 @@ import sys
 import tempfile
 
 
-def main(compiler, plugin):
-    target = "aarch64-unknown-linux-gnu"
+def main(compiler, plugin, arch="aarch64"):
+    marker = "rv64" if arch == "riscv64" else arch
+    target = "riscv64gc-unknown-linux-gnu" if arch == "riscv64" else "aarch64-unknown-linux-gnu"
     rustc = [compiler, f"-Zcodegen-backend={plugin}"]
     report = subprocess.check_output([*rustc, "-vV"], text=True, timeout=120)
-    if "(rustle-aarch64-mcount-v1)" not in report:
-        raise SystemExit("Expected ARM64 mcount support")
+    if f"(rustle-{marker}-mcount-v1)" not in report.split():
+        raise SystemExit(f"Expected {arch} mcount support")
     prefix, runner = "", []
     if f"host: {target}" not in report:
-        prefix = "aarch64-linux-gnu-"
-        runner = ["qemu-aarch64", "-L", os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")]
+        prefix = f"{arch}-linux-gnu-"
+        runner = [f"qemu-{arch}", "-L", os.environ.get("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
     source = Path(__file__).resolve().with_name("mcount-test.rs")
     rustc += ["--target=" + target, "--edition=2024", "-Ccodegen-units=1",
               "-Clinker=" + prefix + "gcc", "-Clink-arg=-fuse-ld=bfd", source]
@@ -28,10 +29,10 @@ def main(compiler, plugin):
 
         run(*rustc, "-Zinstrument-mcount=no", "--emit=obj=plain.o")
         if "_mcount" in run(prefix + "nm", "-u", "plain.o").stdout.split():
-            raise SystemExit("Unexpected ARM64 _mcount reference")
+            raise SystemExit(f"Unexpected {arch} _mcount reference")
         bad = run(*rustc, "-Zinstrument-mcount=fentry", "--emit=obj=bad.o", check=False)
         if bad.returncode != 1 or "fentry" not in bad.stderr:
-            raise SystemExit("Expected unsupported ARM64 fentry diagnostic")
+            raise SystemExit(f"Expected unsupported {arch} fentry diagnostic")
         for level in ("0", "3"):
             (Path(work) / "gmon.out").unlink(missing_ok=True)
             run(*rustc, "-Copt-level=" + level, "-Zinstrument-mcount=yes", "-o", "probe")
@@ -44,8 +45,8 @@ def main(compiler, plugin):
                     calls[columns[-1]] = int(columns[3])
             for name, count in (("profiled", 37), ("opted_in", 37), ("opted_out", 0), ("untouched", 0)):
                 if calls.get(name, 0) != count:
-                    raise SystemExit(f"Incorrect ARM64 gprof count at -O{level}: {name}\n{profile}")
-    print("AArch64 GNU mcount: profiled calls and exclusions passed at opt-level 0 and 3")
+                    raise SystemExit(f"Incorrect {arch} gprof count at -O{level}: {name}\n{profile}")
+    print(f"{arch} GNU mcount: profiled calls and exclusions passed at opt-level 0 and 3")
 
 
 if __name__ == "__main__":

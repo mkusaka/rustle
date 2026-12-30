@@ -895,12 +895,19 @@ def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
         target = inherited_target
     musl = target == ARM64_MUSL
     arm = musl or (target or TARGET) == "aarch64-unknown-linux-gnu"
-    dwarf = "(rustle-dwarf-v1)" in markers and (not arm or "(rustle-aarch64-dwarf-v1)" in markers)
-    dwo = "(rustle-dwo-v1)" in markers and (not arm or "(rustle-aarch64-dwo-v1)" in markers)
+    rv64 = (target or TARGET) == "riscv64gc-unknown-linux-gnu"
+
+    def output_supported(name):
+        return (f"(rustle-{name}-v1)" in markers
+                and (not arm or f"(rustle-aarch64-{name}-v1)" in markers)
+                and (not rv64 or f"(rustle-rv64-{name}-v1)" in markers))
+
+    dwarf = output_supported("dwarf")
+    dwo = output_supported("dwo")
     ssp = "(rustle-ssp-v1)" in markers and (not arm or "(rustle-aarch64-ssp-v1)" in markers)
-    sizes = "(rustle-sizes-v1)" in markers and (not arm or "(rustle-aarch64-sizes-v1)" in markers)
-    patchable = "(rustle-pfe-v1)" in markers and (not arm or "(rustle-aarch64-pfe-v1)" in markers)
-    mcount = "(rustle-mcount-v1)" in markers and (not arm or "(rustle-aarch64-mcount-v1)" in markers)
+    sizes = output_supported("sizes")
+    patchable = output_supported("pfe")
+    mcount = output_supported("mcount")
     # Cargo passes the profile LTO setting to rustdoc --test without
     # --emit. Its doctest programs still require an executable link.
     emit = option(flags, "--emit")
@@ -976,13 +983,15 @@ def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
                 or "-fuse-ld=" in value or "--ld-path=" in value):
             raise Error("conflicting backend or linker in Cranelift flags")
         if (key == "autodiff" and "(rustle-autodiff-forward-v1)" in markers
-                and (not arm or "(rustle-aarch64-autodiff-v1)" in markers)):
+                and (not arm or "(rustle-aarch64-autodiff-v1)" in markers)
+                and (not rv64 or "(rustle-rv64-autodiff-v1)" in markers)):
             switch = flag.removesuffix(value) or flags[i - 1]
             if switch.endswith("Z") or switch == "--Z=":
                 autodiff.extend(setting.split(","))
                 continue
         # rustc accumulates repeated modes. Accept exactly one.
-        if key == "offload" and not offload and (not arm or "(rustle-aarch64-offload-v1)" in markers):
+        if (key == "offload" and not offload and (not arm or "(rustle-aarch64-offload-v1)" in markers)
+                and (not rv64 or "(rustle-rv64-offload-v1)" in markers)):
             test = setting == "Test" and "(rustle-offload-test-v1)" in markers
             host = (not rustdoc and "(rustle-offload-elf-v1)" in markers
                     and setting.startswith("Host=/") and setting.endswith(".elf") and "," not in setting)
@@ -992,7 +1001,7 @@ def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
                 continue
         if (mcount and key == "instrument-mcount"
                 and setting in ("fentry", "fentry-record", "fentry-nop-record")):
-            if not arm and setting == "fentry" and "(rustle-fentry-v1)" in markers:
+            if not arm and not rv64 and setting == "fentry" and "(rustle-fentry-v1)" in markers:
                 continue
             raise Error("Cranelift does not support this fentry mode. Use -Zinstrument-mcount=yes for ordinary mcount.")
         disabled = setting in ("n", "no", "off", "false")
@@ -1037,8 +1046,7 @@ def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
                 or (key == "remark" and setting.strip() and "(rustle-remark-v1)" not in markers)
                 or (key == "instrument-mcount" and not disabled
                     and (not mcount or setting not in ("", "yes", "on", "true", "y")))
-                or (key == "codegen-emit-retag" and ("(rustle-retag-v1)" not in markers
-                        or arm and "(rustle-aarch64-retag-v1)" not in markers))
+                or (key == "codegen-emit-retag" and not output_supported("retag"))
                 or (key == "jump-tables" and disabled and "(rustle-switch-v1)" not in markers)
                 or (key == "instrument-xray" and not disabled and setting != "never"
                     and ("(rustle-xray-entry-v1)" not in markers
@@ -1100,6 +1108,8 @@ def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
         raise Error("Unsupported TLS model for this Cranelift backend")
     if assembly and arm and "(rustle-aarch64-asm-v1)" not in markers:
         raise Error("Cranelift does not support AArch64 assembly output")
+    if assembly and rv64 and "(rustle-rv64-asm-v1)" not in markers:
+        raise Error("Cranelift does not support RV64 assembly output")
     if (obj or assembly) and (local_lto or dylib_lto) and "(rustle-z-output-v1)" not in markers:
         raise Error("Cranelift does not support local or dylib LTO for this output")
     if producer and obj and "(rustle-obj-lto-v1)" not in markers:
@@ -1797,6 +1807,26 @@ def unit_graph(action, flags, env):
     return graph
 
 
+def selection_graph_flags(flags):
+    # Keep nextest profiles, test filters and fix permissions out of probes.
+    args = iter(flags)
+    for arg in args:
+        key, inline, _ = arg.partition("=")
+        short = re.fullmatch(r"-[qvr]*[pZF](.*)", arg)
+        if short or key in ("--package", "--exclude", "--manifest-path", "--target",
+                            "--features", "--config", "--bin", "--example", "--test", "--bench"):
+            yield arg
+            if not inline and (not short or not short[1]):
+                value = next(args, None)
+                if value is None:
+                    raise Error("missing argument to " + key)
+                yield value
+        elif key in ("--offline", "--frozen", "--locked", "--workspace", "--all",
+                     "--all-features", "--no-default-features", "--lib", "--bins",
+                     "--examples", "--tests", "--benches", "--all-targets"):
+            yield arg
+
+
 def workspace_platforms(action, flags, env, metadata, targets):
     configured = bool(targets)
     overrides = {}
@@ -1816,6 +1846,9 @@ def workspace_platforms(action, flags, env, metadata, targets):
         check_inline_configs(flags)
         if action == "watch":
             action = "test" if "--run-tests" in flags else "build"
+        if action in ("nextest", "fix", "clippy"):
+            flags = selection_graph_flags(flags)
+            action = "test" if action == "nextest" else "check"
         graph = unit_graph("build" if action == "run" else action, flags, env)
         return sorted({graph["units"][i]["platform"] or TARGET for i in graph["roots"]})
 
@@ -2494,6 +2527,13 @@ def plan(command, args, env, watch_inputs=None, config_files=None, workspace=Non
     env.pop("RUSTLE_CLIPPY_FIX_CARGO", None)
     env.pop("RUSTLE_CLIPPY_FIX", None)
     nextest = command == "nextest"
+    if nextest:
+        if bridge or requested not in ("", "auto", "cranelift") or nextest_command(flags) not in ("run", "r", "list"):
+            raise Error("use RUSTLE_ENGINE=cranelift with cargo rustle nextest run or list")
+        if any(arg.partition("=")[0] in (
+                "--archive-file", "--binaries-metadata", "--cargo-metadata",
+                "--workspace-remap", "--target-dir-remap", "--build-dir-remap") for arg in flags):
+            raise Error("nextest reuse options cannot verify Rustle codegen")
     testing = command in ("test", "bench") or nextest or retest
 
     # Cargo install --path discovers configuration in the package directory.
@@ -2529,6 +2569,7 @@ def plan(command, args, env, watch_inputs=None, config_files=None, workspace=Non
 
     targets = cargo_targets(flags, env, install_dir, record, report=command == "report")
     explicit_target = bool(targets)
+    requested_targets = {TARGET if t == "host-tuple" else t for t in targets}
     data = target_manifest(selection_manifest(flags, install_dir), workspace=True) or {}
     package_triple = package_target(flags, install_dir, explicit_target, manifest=data)
     supported = (*CARGO_HOST_TARGETS, *CROSS_LINKERS)
@@ -2550,7 +2591,9 @@ def plan(command, args, env, watch_inputs=None, config_files=None, workspace=Non
 
     if package_triple:
         targets = [package_triple]
-    elif (command in ("build", "run", "check", "rustc", "rustdoc", "doc", "test", "bench", "watch")
+    elif (command in ("build", "run", "check", "rustc", "rustdoc", "doc", "test", "bench",
+                      "nextest", "fix", "clippy", "watch")
+          and not (command == "clippy" and clippy_query(flags))
           and (selecting_members(flags) or isinstance(data.get("workspace"), dict) and (
               "package" not in data or "default-members" in data["workspace"]))):
         platforms = workspace_platforms(command, flags, env, selection_metadata(), targets)
@@ -2586,13 +2629,6 @@ def plan(command, args, env, watch_inputs=None, config_files=None, workspace=Non
             requested = env["RUSTLE_ENGINE"] = "rattle"
     if command in ("bench", "check", "fix", "clippy", "doc", "install", "package", "rustc", "rustdoc") and requested != "cranelift":
         raise Error(f"use RUSTLE_ENGINE=cranelift with cargo rustle {command}")
-    if nextest:
-        if requested != "cranelift" or nextest_command(flags) not in ("run", "r", "list"):
-            raise Error("use RUSTLE_ENGINE=cranelift with cargo rustle nextest run or list")
-        if any(arg.partition("=")[0] in (
-                "--archive-file", "--binaries-metadata", "--cargo-metadata",
-                "--workspace-remap", "--target-dir-remap", "--build-dir-remap") for arg in flags):
-            raise Error("nextest reuse options cannot verify Rustle codegen")
     check_inline_configs(flags, targets_only=requested != "cranelift")
     if bridge and requested in ("hosted", "cranelift"):
         raise Error("hosted builds require a native rustc plugin")
@@ -2704,6 +2740,19 @@ def plan(command, args, env, watch_inputs=None, config_files=None, workspace=Non
         index = flags.index("--target-dir")
         del flags[index:index + 2]
     flags = [f for f in flags if not f.startswith("--target-dir=")]
+    # Stock Cargo indexes runners by requested target. A forced-target
+    # can change the only selected platform even with an explicit target.
+    if (package_triple and len(requested_targets) == 1
+            and (TARGET if package_triple == "host-tuple" else package_triple) not in requested_targets
+            and (command in ("run", "test", "bench") or nextest or retest or command == "watch" and "--run" in flags)):
+        explicit_target = False
+        for i, arg in enumerate(flags):
+            if arg.startswith("--target="):
+                flags[i] = "--target=" + package_triple
+                explicit_target = True
+            elif arg == "--target" and i + 1 < len(flags) and not flags[i + 1].startswith("-"):
+                flags[i + 1] = package_triple
+                explicit_target = True
     if not explicit_target and command != "report":
         flags.extend(["--target", package_triple or TARGET])
     base = Path(base).resolve()

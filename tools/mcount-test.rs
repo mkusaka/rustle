@@ -30,6 +30,8 @@ pub extern "C" fn untouched(x: u64) -> u64 {
     core::arch::naked_asm!("lea rax, [rdi + 3]", "ret");
     #[cfg(target_arch = "aarch64")]
     core::arch::naked_asm!("add x0, x0, #3", "ret");
+    #[cfg(target_arch = "riscv64")]
+    core::arch::naked_asm!("addi a0, a0, 3", "ret");
 }
 
 fn main() {

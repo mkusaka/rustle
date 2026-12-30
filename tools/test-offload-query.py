@@ -386,12 +386,13 @@ def check(compiler, backend, target=None):
     cmd = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024"]
     runner, linker = [], "gcc"
     if target is not None:
-        if target != "aarch64-unknown-linux-gnu":
-            raise SystemExit("Expected aarch64-unknown-linux-gnu")
+        if target not in ("aarch64-unknown-linux-gnu", "riscv64gc-unknown-linux-gnu"):
+            raise SystemExit("Expected a GNU AArch64 or RV64 target")
+        arch = "riscv64" if target.startswith("riscv64") else "aarch64"
         report = subprocess.check_output([compiler, "-vV"], env=env, text=True, timeout=120)
         if f"host: {target}" not in report:
-            runner = ["qemu-aarch64", "-L", os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")]
-            linker = "aarch64-linux-gnu-gcc"
+            runner = [f"qemu-{arch}", "-L", os.environ.get("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
+            linker = f"{arch}-linux-gnu-gcc"
         cmd.extend(["--target=" + target, "-Zunstable-options", "-Clinker=" + linker])
     with tempfile.TemporaryDirectory() as folder:
         def run(args, source=""):

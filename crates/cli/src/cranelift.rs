@@ -370,12 +370,23 @@ fn check_driver_flags<'a>(
     let target = option(flags, "--target")?.or(inherited_target);
     let musl = target == Some(crate::ARM64_MUSL);
     let arm = musl || target.unwrap_or(TARGET) == crate::ARM64;
-    let dwarf = has("(rustle-dwarf-v1)") && (!arm || has("(rustle-aarch64-dwarf-v1)"));
-    let dwo = has("(rustle-dwo-v1)") && (!arm || has("(rustle-aarch64-dwo-v1)"));
+    let rv64 = target.unwrap_or(TARGET) == crate::RV64;
+    let dwarf = has("(rustle-dwarf-v1)")
+        && (!arm || has("(rustle-aarch64-dwarf-v1)"))
+        && (!rv64 || has("(rustle-rv64-dwarf-v1)"));
+    let dwo = has("(rustle-dwo-v1)")
+        && (!arm || has("(rustle-aarch64-dwo-v1)"))
+        && (!rv64 || has("(rustle-rv64-dwo-v1)"));
     let ssp = has("(rustle-ssp-v1)") && (!arm || has("(rustle-aarch64-ssp-v1)"));
-    let sizes = has("(rustle-sizes-v1)") && (!arm || has("(rustle-aarch64-sizes-v1)"));
-    let patchable = has("(rustle-pfe-v1)") && (!arm || has("(rustle-aarch64-pfe-v1)"));
-    let mcount = has("(rustle-mcount-v1)") && (!arm || has("(rustle-aarch64-mcount-v1)"));
+    let sizes = has("(rustle-sizes-v1)")
+        && (!arm || has("(rustle-aarch64-sizes-v1)"))
+        && (!rv64 || has("(rustle-rv64-sizes-v1)"));
+    let patchable = has("(rustle-pfe-v1)")
+        && (!arm || has("(rustle-aarch64-pfe-v1)"))
+        && (!rv64 || has("(rustle-rv64-pfe-v1)"));
+    let mcount = has("(rustle-mcount-v1)")
+        && (!arm || has("(rustle-aarch64-mcount-v1)"))
+        && (!rv64 || has("(rustle-rv64-mcount-v1)"));
     let linker = target_linker(target);
     // Host build scripts and older Cranelift plugins can bypass the hosted
     // backend. Apply the last debug setting and keep metadata checks usable.
@@ -519,6 +530,7 @@ fn check_driver_flags<'a>(
         if key == "autodiff"
             && has("(rustle-autodiff-forward-v1)")
             && (!arm || has("(rustle-aarch64-autodiff-v1)"))
+            && (!rv64 || has("(rustle-rv64-autodiff-v1)"))
         {
             let prefix = arg.strip_suffix(value).unwrap_or(arg);
             let switch = if prefix.is_empty() {
@@ -532,7 +544,11 @@ fn check_driver_flags<'a>(
             }
         }
         // rustc accumulates repeated modes. Accept exactly one.
-        if key == "offload" && !offload && (!arm || has("(rustle-aarch64-offload-v1)")) {
+        if key == "offload"
+            && !offload
+            && (!arm || has("(rustle-aarch64-offload-v1)"))
+            && (!rv64 || has("(rustle-rv64-offload-v1)"))
+        {
             let test = setting == "Test" && has("(rustle-offload-test-v1)");
             let host = driver != Driver::Rustdoc
                 && has("(rustle-offload-elf-v1)")
@@ -554,7 +570,7 @@ fn check_driver_flags<'a>(
             && key == "instrument-mcount"
             && matches!(setting, "fentry" | "fentry-record" | "fentry-nop-record")
         {
-            if !arm && setting == "fentry" && has("(rustle-fentry-v1)") {
+            if !arm && !rv64 && setting == "fentry" && has("(rustle-fentry-v1)") {
                 continue;
             }
             return Err("Cranelift does not support this fentry mode. Use -Zinstrument-mcount=yes for ordinary mcount.".into());
@@ -627,7 +643,9 @@ fn check_driver_flags<'a>(
                 !disabled && (!mcount || !matches!(setting, "" | "y" | "yes" | "on" | "true"))
             }
             "codegen-emit-retag" => {
-                !has("(rustle-retag-v1)") || (arm && !has("(rustle-aarch64-retag-v1)"))
+                !has("(rustle-retag-v1)")
+                    || (arm && !has("(rustle-aarch64-retag-v1)"))
+                    || (rv64 && !has("(rustle-rv64-retag-v1)"))
             }
             "jump-tables" => disabled && !has("(rustle-switch-v1)"),
             "instrument-xray" => {
@@ -753,6 +771,9 @@ fn check_driver_flags<'a>(
     }
     if assembly && arm && !has("(rustle-aarch64-asm-v1)") {
         return Err("Cranelift does not support AArch64 assembly output".into());
+    }
+    if assembly && rv64 && !has("(rustle-rv64-asm-v1)") {
+        return Err("Cranelift does not support RV64 assembly output".into());
     }
     if (object || assembly) && (local_lto || dylib_lto) && !has("(rustle-z-output-v1)") {
         return Err("Cranelift does not support local or dylib LTO for this output".into());
@@ -1161,6 +1182,39 @@ mod tests {
     }
 
     #[test]
+    fn rv64_output_flags_require_matching_markers() {
+        for (base, marker, flag) in [
+            ("dwarf", "dwarf", "-Zdebuginfo-compression=zstd"),
+            ("dwo", "dwo", "-Csplit-debuginfo=unpacked"),
+            ("sizes", "sizes", "-Zemit-stack-sizes"),
+            ("pfe", "pfe", "-Zpatchable-function-entry=7,3"),
+            ("gnu-as", "asm", "--emit=asm=entry.s,obj"),
+            ("mcount", "mcount", "-Zinstrument-mcount=yes"),
+            ("retag", "retag", "-Zcodegen-emit-retag"),
+            ("autodiff-forward", "autodiff", "-Zautodiff=Enable"),
+            ("offload-test", "offload", "-Zoffload=Test"),
+            ("offload-elf", "offload", "-Zoffload=Host=/device.elf"),
+        ] {
+            let args = ["-g".to_string(), flag.to_string()];
+            let flags = [
+                format!("--target={}", crate::RV64),
+                args[0].clone(),
+                args[1].clone(),
+            ];
+            let old =
+                format!("Cranelift version: test (rustle-{base}-v1) (rustle-aarch64-{marker}-v1)");
+            let current = format!("{old} (rustle-rv64-{marker}-v1)");
+            let malformed = format!("{current}-suffix");
+            for version in [&old, &malformed] {
+                assert!(super::check_flags(&flags, false, version).is_err());
+                assert!(super::check_extra_flags(&args, version, crate::RV64).is_err());
+            }
+            assert!(super::check_flags(&flags, false, &current).is_ok());
+            assert!(super::check_extra_flags(&args, &current, crate::RV64).is_ok());
+        }
+    }
+
+    #[test]
     fn arm_debug_outputs_require_backend_support() {
         let old = "Cranelift version: test (rustle-dwo-v1) (rustle-dwarf-v1)";
         let new = format!("{old} (rustle-aarch64-dwarf-v1) (rustle-aarch64-dwo-v1)");
@@ -1232,6 +1286,14 @@ mod tests {
         assert!(super::check_flags(&flags, false, &new).is_ok());
         flags[1] = "-Zpatchable-function-entry=0".to_string();
         assert!(super::check_flags(&flags, false, old).is_ok());
+    }
+
+    #[test]
+    fn rv64_mcount_rejects_fentry() {
+        let version =
+            "Cranelift version: test (rustle-mcount-v1) (rustle-rv64-mcount-v1) (rustle-fentry-v1)";
+        let flags = ["-Zinstrument-mcount=fentry".to_string()];
+        assert!(super::check_extra_flags(&flags, version, crate::RV64).is_err());
     }
 
     #[test]

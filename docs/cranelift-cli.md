@@ -351,12 +351,20 @@ Cross-compilation uses Cranelift alone and requires a target toolchain.
 Rustle reads the nightly `per-package-target` manifest feature.
 An explicit `--target` or a configured `build.target` overrides the package's
 `default-target`. A `forced-target` takes precedence over both.
-For workspace builds, checks, runs, tests, benches and documentation,
-Rustle follows Cargo's default members, `-p`, `--workspace` and `--exclude`.
+For workspace builds, checks, runs, tests, benches, documentation,
+`fix` and `clippy`, Rustle follows Cargo's default members, `-p`,
+`--workspace` and `--exclude`.
 A workspace can build a host tool and an ARM64 binary in one invocation.
 Exact member names use Cargo metadata without dependencies. Globs and
 versioned package specifications use Cargo's unstable unit graph when
 per-package target selection is active.
+
+For tests that mix host and cross targets in one workspace, use the
+[rebuilt Cargo](host.md) to pick up the runner and linker for every
+package target. The stock pinned Cargo can skip tools for a target that
+only appears in a manifest. With stock Cargo, test each target separately,
+for example `cargo rustle test -p guest --target aarch64-unknown-linux-gnu`
+and `cargo rustle test -p host --target host-tuple`.
 
 For a static ARM64 musl executable, install the pinned prebuilt
 `aarch64-unknown-linux-musl` Rust standard library and put
@@ -1062,16 +1070,17 @@ other options such as `--list` it supports.
 
 ## Retag instrumentation
 
-On x86-64 and AArch64 GNU/Linux, a backend advertising `(rustle-retag-v1)`
+On x86-64, AArch64 and RV64 GNU/Linux, a backend advertising `(rustle-retag-v1)`
 accepts `-Zcodegen-emit-retag` for ahead-of-time builds. AArch64 also
-requires `(rustle-aarch64-retag-v1)`. Supply an
+requires `(rustle-aarch64-retag-v1)` and RV64GC requires
+`(rustle-rv64-retag-v1)`. Supply an
 uninstrumented observer when linking. [The retag test](../tools/test-retag.py)
 checks the hook payloads at optimization levels 0 and 3, with and without
 precise interior mutability and pinning information.
 
 ## Scalar automatic differentiation
 
-On x86-64 and AArch64 GNU/Linux, a staged backend advertising
+On x86-64, AArch64 and RV64 GNU/Linux, a staged backend advertising
 `(rustle-autodiff-forward-v1)` accepts one `-Zautodiff=Enable`. A backend
 advertising `(rustle-autodiff-nott-v1)` also accepts `NoTT` to omit
 Enzyme type trees. With `(rustle-autodiff-nopostopt-v1)`, `NoPostopt`
@@ -1080,7 +1089,8 @@ neither type trees nor that pipeline. Normal Cranelift optimization
 still follows `-Copt-level`. Each modifier may occur once, either in
 a comma list with `Enable` or as a separate `-Zautodiff` option. Use
 `cargo rustle rustc --bin myapp -- -Zautodiff=Enable` on the pinned nightly.
-AArch64 requires `(rustle-aarch64-autodiff-v1)`.
+AArch64 requires `(rustle-aarch64-autodiff-v1)` and RV64GC requires
+`(rustle-rv64-autodiff-v1)`.
 For example, this computes the primal value and the directional derivative
 with seed 2 using Cranelift operations directly.
 
@@ -1545,13 +1555,17 @@ unchanged-source checks.
 
 ## OpenMP Test mode
 
-A staged x86-64 or AArch64 GNU/Linux Cranelift backend advertising
+A staged x86-64, AArch64 or RV64 GNU/Linux Cranelift backend advertising
 `(rustle-offload-test-v1)` accepts a single `-Zoffload=Test`. For a nightly
 crate using the experimental offload intrinsics, pass the flags to the
 kernel's host crate with
 `cargo rustle rustc --bin myapp -- -Zunstable-options -Csymbol-mangling-version=v0 -Zoffload=Test`.
 
-AArch64 requires `(rustle-aarch64-offload-v1)` for Test and Host modes.
+Test and Host modes require `(rustle-aarch64-offload-v1)` on AArch64
+and `(rustle-rv64-offload-v1)` on RV64GC. The
+[RV64 instrumentation test](../tools/test-riscv64-instrumentation.py)
+uses private host providers to check query and launch arguments, image
+registration and unregistration. It does not execute code on a GPU.
 Test mode emits OpenMP registration records and host calls. Link a provider
 for `__tgt_target_data_begin_mapper`, `__tgt_target_kernel` and
 `__tgt_target_data_end_mapper`. The [ABI test](../tools/test-offload-query.py)
@@ -1830,6 +1844,13 @@ advertising `(rustle-aarch64-mcount-v1)`. It passes the caller return
 address in x0 to glibc's `_mcount`. GNU gprof records calls to MIR
 functions unless excluded with `#[instrument_fn = "off"]`. Naked
 functions keep their own entry sequence. FENTRY remains x86-64 only.
+
+On RV64GC GNU/Linux, use `-Zinstrument-mcount=yes` with
+`(rustle-rv64-mcount-v1)`. The backend passes the caller return address
+to glibc's `_mcount` in a0. The [RV64 profiling test](../tools/test-riscv64-mcount.py)
+checks GNU gprof call counts at optimization levels 0 and 3, including
+exclusions for naked functions and `#[instrument_fn = "off"]`. The
+`fentry` option remains unavailable on RV64.
 
 With `(rustle-xray-mcount-v1)`, XRay can run alongside ordinary GNU
 `-Zinstrument-mcount=yes` or `-Zinstrument-mcount=fentry`. The XRay entry
@@ -2132,6 +2153,12 @@ The nextest alias `r` runs the selected tests. Use `cargo rustle nextest --versi
 or `cargo rustle nextest list --help` even outside a workspace.
 Rustle rejects imported binary metadata and archived builds because it
 cannot verify their code generator.
+
+Nextest uses a single target runner for each invocation. In a workspace
+with `per-package-target`, use `-p` or `--workspace --exclude` to select
+packages for one architecture at a time. For instance,
+`cargo rustle nextest run -p guest` uses the guest package's default target
+and its configured runner.
 
 On an x86-64 GNU/Linux host, nextest uses Cargo's target runner to list and
 run AArch64 or RV64 tests. Install the corresponding cross tools and target

@@ -287,6 +287,22 @@ if [[ ${RUSTLE_REBUILD_CARGO:-0} == 1 ]]; then
     # Build Cargo last with the finished host. Its own lockfile lives
     # outside the synthetic compiler and rustdoc workspaces.
     [[ $(cat cargo-src/git-commit-hash) == ede6cefea9731cb595942338824c2f9a610b8189 ]]
+    # Cargo's requested_kinds omits additional per-package targets.
+    # Use the same complete set as rustdocflags and sysroot libdirs.
+    python3 - <<'PYTHON'
+from pathlib import Path
+
+source = Path("cargo-src/src/compiler/compilation.rs")
+text = source.read_text()
+requested = """            .build_config
+            .requested_kinds
+            .iter()
+            .chain(Some(&CompileKind::Host))"""
+if text.count(requested) != 2:
+    raise SystemExit("Unexpected Cargo runner or linker map initialization")
+source.write_text(text.replace(requested, """            .all_kinds
+            .iter()"""))
+PYTHON
     unset CFG_OMIT_GIT_HASH
     CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false \
         CFG_VER_DESCRIPTION="Rustle Cranelift" \
@@ -296,6 +312,8 @@ if [[ ${RUSTLE_REBUILD_CARGO:-0} == 1 ]]; then
     rebuilt="$work/cargo-out/debug/cargo"
     "$rebuilt" --version | grep -Fx "cargo $CFG_RELEASE (ede6cefea 2026-11-11) (Rustle Cranelift)"
     mv -T "$rebuilt" "$root/bin/cargo"
+    # The bootstrap compiler wrapper intentionally prohibits custom linkers.
+    RUSTC_WRAPPER= "$tools/test-cargo-target-tools.sh" "$root"
 fi
 if [[ ${RUSTLE_BUILD_CLIPPY:-0} == 1 ]]; then
     "$tools/build-host-clippy.sh" "$root" "$work/clippy-src" "$work/Cargo.lock"

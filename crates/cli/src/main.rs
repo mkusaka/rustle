@@ -527,6 +527,61 @@ fn unit_graph(action: &str, flags: &[String]) -> Result<serde_json::Value> {
     Ok(graph)
 }
 
+// Keep nextest profiles, test filters and fix permissions out of probes.
+// Only Cargo's package, target and dependency options affect selection.
+fn selection_graph_flags(action: &str, flags: &[String]) -> Result<Vec<String>> {
+    let mut result = vec![action.to_owned()];
+    let mut args = flags.iter().skip(1);
+    while let Some(arg) = args.next() {
+        let key = arg.split('=').next().unwrap_or_default();
+        let value = matches!(
+            key,
+            "--package"
+                | "--exclude"
+                | "--manifest-path"
+                | "--target"
+                | "--features"
+                | "--config"
+                | "--bin"
+                | "--example"
+                | "--test"
+                | "--bench"
+        );
+        let short = ['p', 'Z', 'F']
+            .into_iter()
+            .find_map(|c| short_value(arg, c));
+        if value
+            || short.is_some()
+            || matches!(
+                key,
+                "--offline"
+                    | "--frozen"
+                    | "--locked"
+                    | "--workspace"
+                    | "--all"
+                    | "--all-features"
+                    | "--no-default-features"
+                    | "--lib"
+                    | "--bins"
+                    | "--examples"
+                    | "--tests"
+                    | "--benches"
+                    | "--all-targets"
+            )
+        {
+            result.push(arg.clone());
+            if (value && !arg.contains('=')) || short == Some("") {
+                result.push(
+                    args.next()
+                        .ok_or_else(|| format!("missing argument to {arg}"))?
+                        .clone(),
+                );
+            }
+        }
+    }
+    Ok(result)
+}
+
 // Resolve exact Cargo roots, including package specs, exclusions, workspace
 // default members and forced targets. An ordinary workspace needs no graph.
 fn workspace_platforms(
@@ -540,7 +595,17 @@ fn workspace_platforms(
     let mut platforms = std::collections::BTreeSet::new();
     if !matches!(
         action,
-        "build" | "run" | "check" | "rustc" | "rustdoc" | "doc" | "test" | "bench" | "watch"
+        "build"
+            | "run"
+            | "check"
+            | "rustc"
+            | "rustdoc"
+            | "doc"
+            | "test"
+            | "bench"
+            | "nextest"
+            | "fix"
+            | "watch"
     ) {
         return Ok(platforms);
     }
@@ -604,7 +669,11 @@ fn workspace_platforms(
         "watch" | "run" => "build",
         other => other,
     };
-    let graph = unit_graph(action, flags)?;
+    let graph = match action {
+        "nextest" => unit_graph("test", &selection_graph_flags("test", flags)?)?,
+        "fix" => unit_graph("check", &selection_graph_flags("check", flags)?)?,
+        _ => unit_graph(action, flags)?,
+    };
     for root in graph["roots"]
         .as_array()
         .ok_or("missing Cargo unit graph roots")?
@@ -2054,6 +2123,28 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
     };
     // Only bare entry points bypass the hosted backend in automatic mode.
     let automatic = !bridge && matches!(requested.as_str(), "" | "auto");
+    if nextest {
+        let sub = nextest_position(&flags[1..]).map(|i| flags[1 + i].as_str());
+        if !(automatic || requested == "cranelift") || !matches!(sub, Some("run" | "r" | "list")) {
+            return Err("use RUSTLE_ENGINE=cranelift with cargo rustle nextest run or list".into());
+        }
+        // Reuse options can supply test executables built outside Rustle.
+        if flags.iter().any(|arg| {
+            matches!(
+                arg.split('=').next(),
+                Some(
+                    "--archive-file"
+                        | "--binaries-metadata"
+                        | "--cargo-metadata"
+                        | "--workspace-remap"
+                        | "--target-dir-remap"
+                        | "--build-dir-remap"
+                )
+            )
+        }) {
+            return Err("nextest reuse options cannot verify Rustle codegen".into());
+        }
+    }
     let cargo_home = home("CARGO_HOME", ".cargo")?;
     let configs = inline_config::overrides(flags)?;
     let explicit = cargo_targets(flags)?;
@@ -2095,6 +2186,15 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
     } else if let Some(target) = package_target(&data, explicit_target) {
         platforms.insert(target);
     }
+    // Stock Cargo indexes runners by requested target. A forced-target
+    // can change the only selected platform even with an explicit target.
+    let forced_runner = platforms.first().map(String::as_str).filter(|&target| {
+        (matches!(action, "run" | "test" | "bench") || nextest || rerun || retest)
+            && usize::from(host_target) + cross_targets.len() == 1
+            && platforms.len() == 1
+            && !(cross_targets.contains(target)
+                || host_target && CARGO_HOST_TARGETS.contains(&target))
+    });
     let (host_target, cross_targets) = if platforms.is_empty() {
         (host_target, cross_targets)
     } else {
@@ -2167,28 +2267,6 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
     ) && !clif
     {
         return Err(format!("use RUSTLE_ENGINE=cranelift with cargo rustle {action}").into());
-    }
-    if nextest {
-        let sub = nextest_position(&flags[1..]).map(|i| flags[1 + i].as_str());
-        if !clif || !matches!(sub, Some("run" | "r" | "list")) {
-            return Err("use RUSTLE_ENGINE=cranelift with cargo rustle nextest run or list".into());
-        }
-        // Reuse options can supply test executables built outside Rustle.
-        if flags.iter().any(|arg| {
-            matches!(
-                arg.split('=').next(),
-                Some(
-                    "--archive-file"
-                        | "--binaries-metadata"
-                        | "--cargo-metadata"
-                        | "--workspace-remap"
-                        | "--target-dir-remap"
-                        | "--build-dir-remap"
-                )
-            )
-        }) {
-            return Err("nextest reuse options cannot verify Rustle codegen".into());
-        }
     }
     let mode_hosted = match requested.as_str() {
         "hosted" | "cranelift" if bridge => {
@@ -2658,7 +2736,19 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
     } else {
         action
     });
+    let mut supplied_runner_target = false;
     while let Some(arg) = it.next() {
+        if let Some(target) = forced_runner
+            && (arg.starts_with("--target=")
+                || (arg == "--target" && it.peek().is_some_and(|v| !v.starts_with('-'))))
+        {
+            if arg == "--target" {
+                it.next();
+            }
+            cmd.args(["--target", target]);
+            supplied_runner_target = true;
+            continue;
+        }
         if (rerun && arg == "--run") || (retest && arg == "--run-tests") {
             continue;
         }
@@ -2696,7 +2786,9 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
     // Reports read the same isolated Cargo directories as the build.
     // Cargo report does not accept a compiler target argument.
     // A single synthetic target would override a mixed workspace's defaults.
-    if !explicit_target && platforms.len() <= 1 && action != "report" {
+    if (!explicit_target && platforms.len() <= 1 && action != "report")
+        || (forced_runner.is_some() && !supplied_runner_target)
+    {
         cmd.args(["--target", platforms.first().map_or(TARGET, String::as_str)]);
     }
     if clif_abort {
@@ -3346,6 +3438,30 @@ mod tests {
         ] {
             assert!(parse(name).is_err());
         }
+    }
+
+    #[test]
+    fn fix_graph_options() {
+        let flags: Vec<_> = "fix --allow-no-vcs -p guest@1 --features a --offline --broken-code --config net.offline=true"
+            .split_whitespace().map(String::from).collect();
+        assert_eq!(
+            super::selection_graph_flags("check", &flags)
+                .unwrap()
+                .join(" "),
+            "check -p guest@1 --features a --offline --config net.offline=true"
+        );
+    }
+
+    #[test]
+    fn nextest_graph_options() {
+        let flags: Vec<_> = "nextest -P ci run --locked -p guest@1 --features a -Zbindeps --offline --target=host-tuple -E all() --config net.offline=true"
+            .split_whitespace().map(String::from).collect();
+        assert_eq!(
+            super::selection_graph_flags("test", &flags)
+                .unwrap()
+                .join(" "),
+            "test --locked -p guest@1 --features a -Zbindeps --offline --target=host-tuple --config net.offline=true"
+        );
     }
 
     #[test]

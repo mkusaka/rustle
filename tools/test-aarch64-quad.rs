@@ -40,6 +40,15 @@ fn boundaries() {
     check!(f64, u64, 52);
 }
 
+fn emit(out: &mut impl Write, value: f128) {
+    let bits = if value.is_nan() {
+        f128::NAN.to_bits()
+    } else {
+        value.to_bits()
+    };
+    out.write_all(&bits.to_le_bytes()).unwrap();
+}
+
 fn main() {
     boundaries();
     let mut out = BufWriter::new(std::io::stdout().lock());
@@ -101,12 +110,7 @@ fn main() {
             (x as f32) as f128,
             (x as f16) as f128,
         ] {
-            let bits = if value.is_nan() {
-                f128::NAN.to_bits()
-            } else {
-                value.to_bits()
-            };
-            out.write_all(&bits.to_le_bytes()).unwrap();
+            emit(&mut out, value);
         }
     };
     for &a in &inputs {
@@ -122,5 +126,80 @@ fn main() {
         check(word, next);
         word = next;
     }
+    #[cfg(target_env = "gnu")]
+    math(&mut out);
     out.flush().unwrap();
+}
+
+// Of the two tested targets, only GNU/Linux reports reliable binary128
+// math. Exercise the same target library with both compilers.
+#[cfg(target_env = "gnu")]
+fn math(out: &mut impl Write) {
+    let values = [
+        0.0f128,
+        -0.0,
+        f128::from_bits(1),
+        f128::MIN_POSITIVE,
+        -1.0,
+        1.0,
+        0.5,
+        -0.5,
+        2.0,
+        -2.0,
+        1.0 + f128::EPSILON,
+        1.0 - f128::EPSILON,
+        f128::MAX,
+        f128::NEG_INFINITY,
+        f128::INFINITY,
+        f128::NAN,
+    ];
+    // All ordered pairs of the 16 boundary values, then 256 ordinary
+    // argument pairs inside and outside the inverse-function domains.
+    for i in 0..512 {
+        let x = black_box(if i < 256 {
+            values[i / 16]
+        } else {
+            ((i - 256) as i32 - 128) as f128 / 31.0
+        });
+        let y = black_box(if i < 256 {
+            values[i % 16]
+        } else {
+            ((i - 256) as i32 - 56) as f128 / 13.0
+        });
+        let (sin, cos) = x.sin_cos();
+        for v in [
+            x.powf(y),
+            x.exp(),
+            x.exp2(),
+            x.ln(),
+            x.log(y),
+            x.log2(),
+            x.log10(),
+            x.cbrt(),
+            x.hypot(y),
+            x.sin(),
+            x.cos(),
+            x.tan(),
+            x.asin(),
+            x.acos(),
+            x.atan(),
+            x.atan2(y),
+            sin,
+            cos,
+            x.exp_m1(),
+            x.ln_1p(),
+            x.sinh(),
+            x.cosh(),
+            x.tanh(),
+            x.asinh(),
+            x.acosh(),
+            x.atanh(),
+            x.gamma(),
+            x.ln_gamma().0,
+            x.erf(),
+            x.erfc(),
+        ] {
+            emit(out, v);
+        }
+    }
 }

@@ -692,6 +692,22 @@ for shape, size, reg in (("f16", "h", "h0"), ("v4f16", "d", "v0.4h"), ("v8f16", 
     vector = reg.startswith("v")
     unary = ["frecpe", "frsqrte"]
     binary = ["fmulx", "frecps", "frsqrts"]
+    if shape.endswith("f16"):
+        if vector:
+            binary.append("fabd")
+        cmp_ty = "i32" if scalar else shape.replace("f", "i")
+        for op in ("facge", "facgt"):
+            asm = f"{op} {reg}, {reg}, {reg.replace('0', '1')}"
+            instructions[2][f"{op}.{cmp_ty}.{shape}"] = (size, asm, "s" if scalar else size)
+        for mode in ("a", "m", "n", "p"):
+            for sign in ("s", "u"):
+                op = f"fcvt{mode}{sign}"
+                integer = shape.replace("f", "i")
+                instructions[1][f"{op}.{integer}.{shape}"] = (size, f"{op} {reg}, {reg}", size)
+                if scalar:
+                    for bits, gpr, dest in ((32, "w2", "s"), (64, "x2", "d")):
+                        asm = f"{op} {gpr}, h0\nfmov {dest}0, {gpr}"
+                        instructions[1][f"{op}.i{bits}.f16"] = (size, asm, dest)
     if scalar:
         unary.append("frecpx")
     if not scalar or shape == "f16":
@@ -743,24 +759,63 @@ instructions[1]["fcvtxn.v2f32.v2f64"] = ("q", "fcvtxn v0.2s, v0.2d", "d")
 # The scalar FRINT intrinsics live directly under llvm.aarch64.
 for op in ("frint32x", "frint32z", "frint64x", "frint64z"):
     instructions[1][f"{op}.f64"] = ("d", f"{op} d0, d0", "d")
+# Fixed-point conversions take an immediate fraction width. Use the
+# architectural operation to retain single rounding and saturation.
+fixed = {}
+for sign in ("s", "u"):
+    def conversion(fp, integer, float_reg, int_reg, float_mem, int_mem, bits):
+        fixed[f"vcvtfp2fx{sign}.{integer}.{fp}"] = (
+            float_mem, f"fcvtz{sign} {int_reg}, {float_reg}", int_mem, bits)
+        fixed[f"vcvtfx{sign}2fp.{fp}.{integer}"] = (
+            int_mem, f"{sign}cvtf {float_reg}, {int_reg}", float_mem, bits)
+
+    for width, letter in ((16, "h"), (32, "s"), (64, "d")):
+        for total, size in ((64, "d"), (128, "q")):
+            lanes = total // width
+            reg = "d0" if lanes == 1 else f"v0.{lanes}{letter}"
+            conversion(f"v{lanes}f{width}", f"v{lanes}i{width}", reg, reg, size, size, width)
+        # Pinned stdarch uses i32/i64 overloads with f16. Its LLVM
+        # backend converts in an H register and stores the zero-extended
+        # lane. A GP destination would change both saturation and sign.
+        for bits, size in ((32, "s"), (64, "d")):
+            if width in (16, bits):
+                reg = letter + "0"
+                conversion(f"f{width}", f"i{bits}", reg, reg, letter, size, width)
+
 arms = []
-for count, mapping in instructions.items():
+for count, mapping in [*instructions.items(), (1, fixed)]:
     patterns = []
     bodies = []
-    for name, (size, instruction, dest) in mapping.items():
+    for name, (size, instruction, dest, *limit) in mapping.items():
         namespace = "aarch64" if name.startswith("frint") and name.endswith(".f64") else "aarch64.neon"
         pattern = f'"llvm.{namespace}.{name}"'
         patterns.append(pattern)
+        if mapping is fixed:
+            template = f"ldr {size}0, [x0]\\n{instruction}, #{{scale}}\\nstr {dest}0, [x1]"
+            bodies.append(f'                {pattern} if scale <= {limit[0]} => format!("{template}"),')
+            continue
         loads = "".join(f"ldr {size}{i}, [x{i}]\n" for i in range(count))
         template = (loads + instruction + f"\nstr {dest}0, [x{count}]").replace("\n", "\\n")
         bodies.append(f'                {pattern} => "{template}",')
     inputs = ["a", "b", "c"][:count]
     arms.append("        " + "\n        | ".join(patterns) + " => {")
-    arms.append(f"            intrinsic_args!(fx, args => ({', '.join(inputs)}); intrinsic);")
+    if mapping is fixed:
+        arms.append("""            intrinsic_args!(fx, args => (a, _scale); intrinsic);
+            let Some(scale) = crate::constant::mir_operand_get_const_val(fx, &args[1].node) else {
+                fx.tcx.dcx().fatal("expected a constant fixed-point scale")
+            };
+            let scale = scale.to_u32();
+            if scale == 0 {
+                fx.tcx.dcx().fatal("fixed-point scale must be positive");
+            }""")
+        fallback = 'fx.tcx.dcx().fatal("fixed-point scale exceeds integer width")'
+    else:
+        arms.append(f"            intrinsic_args!(fx, args => ({', '.join(inputs)}); intrinsic);")
+        fallback = "unreachable!()"
     arms.append("            let asm = match intrinsic {")
     arms.extend(bodies)
-    arms.append("""                _ => unreachable!(),
-            };
+    arms.append(f"                _ => {fallback},")
+    arms.append("""            };
             let result = CPlace::new_stack_slot(fx, ret.layout());""")
     for name in inputs:
         arms.append(f"            let {name} = {name}.force_stack(fx).0.get_addr(fx);")

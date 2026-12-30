@@ -35,6 +35,22 @@ def cases():
                 for op in ("vfmlal", "vfmlsl"):
                     for half in ("low", "high"):
                         yield f"{op}{q}_{half}_f16", 3
+    for suffix in ("", "h", "q"):
+        for op in ("abd", "cage", "cagt", "cale", "calt"):
+            yield f"v{op}{suffix}_f16", 2
+        for width in ((16, 32, 64) if suffix == "h" else (16,)):
+            for mode in ("a", "m", "n", "p"):
+                for sign in ("s", "u"):
+                    yield f"vcvt{mode}{suffix}_{sign}{width}_f16", 1
+    for width, scalar in ((16, "h"), (32, "s"), (64, "d")):
+        variants = [("", width), ("q", width), (scalar, width)]
+        if width == 16:
+            variants.extend([("h", 32), ("h", 64)])
+        for suffix, bits in variants:
+            for sign in ("s", "u"):
+                for scale in (1, width // 2, width):
+                    for pair in (f"f{width}_{sign}{bits}", f"{sign}{bits}_f{width}"):
+                        yield f"vcvt{suffix}_n_{pair}::<{scale}>", 1
     yield "vcvtx_f32_f64", 1
     for op in ("max", "min", "maxnm", "minnm"):
         yield f"v{op}h_f16", 2
@@ -106,6 +122,10 @@ def main(compiler, plugin):
                 command = [compiler, "--target=aarch64-unknown-linux-gnu", "--edition=2024",
                            f"-Clinker={linker}", "-Clink-arg=-fuse-ld=bfd", f"-Copt-level={level}",
                            f"-Zcodegen-backend={backend}", source, "-o", "neon"]
+                # LLVM combines scalar f16 conversions into an unselectable
+                # v4f32 intrinsic in this fixture on the pinned nightly.
+                if backend == "llvm" and level == 3:
+                    command.append("-Cno-vectorize-slp")
                 subprocess.run(command, cwd=folder, check=True, timeout=300)
                 outputs.append(subprocess.check_output([*runner, "./neon"], cwd=folder, timeout=120))
             expected, actual = outputs

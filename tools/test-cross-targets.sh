@@ -75,6 +75,10 @@ TOML
         RUSTLE_CLIF_ONLY=1 "$cli" rustle run --offline --config "build.target='host-tuple'" >stdout
         grep -Fx "$host" stdout
         sed -i 's/^default-target/forced-target/' Cargo.toml
+        "$cli" rustle run --offline --target=host-tuple -- --target=host-tuple >stdout
+        grep -Fx "$arch" stdout
+        "$cli" rustle run --offline --config "build.target='host-tuple'" >stdout
+        grep -Fx "$arch" stdout
         "$cli" rustle rustc --offline --target host-tuple -- --print=cfg >stdout
         grep -Fx "target_arch=\"$arch\"" stdout
     done
@@ -85,6 +89,7 @@ TOML
     mkdir -p mixed-targets/{guest,host}/src
     cp src/main.rs mixed-targets/guest/src/
     cp src/main.rs mixed-targets/host/src/
+    echo "#[cfg(not(target_arch = \"$arch\"))] compile_error!(\"wrong target for guest\");" >>mixed-targets/guest/src/main.rs
     cd mixed-targets
     cat >Cargo.toml <<'TOML'
 [workspace]
@@ -112,6 +117,10 @@ TOML
         grep -Fx "$arch" stdout
         "$cli" rustle run --offline -p guest@0.1.0 >stdout
         grep -Fx "$arch" stdout
+        "$cli" rustle fix --offline --allow-no-vcs -p guest@0.1.0
+        if [[ -n ${CARGO:-} && -x "${CARGO%/*}/clippy-driver" ]]; then
+            "$cli" rustle clippy --offline -p guest -- -Dwarnings
+        fi
         "$cli" rustle build --offline --workspace --message-format=json >artifacts
         python3 - "$arch" "$host" <<'PYTHON'
 import json
@@ -130,6 +139,9 @@ for line in Path("artifacts").read_text().splitlines():
 assert actual == {"guest": machines[sys.argv[1]], "host": machines[sys.argv[2]]}, actual
 PYTHON
         "$cli" rustle build --offline --workspace --exclude host
+        sed -i 's/^default-target/forced-target/' guest/Cargo.toml
+        "$cli" rustle test --offline -p guest --target host-tuple
+        sed -i 's/^forced-target/default-target/' guest/Cargo.toml
         RUSTLE_CLIF_ONLY=1 "$cli" rustle run --offline -p host >stdout
         grep -Fx "$host" stdout
     done

@@ -170,6 +170,11 @@ The output includes `(Rustle Cranelift)`. The `ci/cargo` branch exercises
 the Cargo option with the first host. The first compiler still requires
 a bootstrap toolchain.
 
+The rebuild also patches the pinned Cargo revision to load each package's
+configured linker and runner for targets introduced by `per-package-target`.
+The bootstrap checks this by forcing one package to the host triple while
+requesting a different target and verifying both tools ran.
+
 In [the first Cargo rebuild](https://github.com/mkusaka/rustle/actions/runs/52394999599/job/162068827965),
 the staged compiler built Cargo in 12 min 58 s. The resulting Cargo built
 Rustle and the target libraries. All 115 package and fixture tests matched

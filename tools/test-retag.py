@@ -12,14 +12,15 @@ env = dict(os.environ, RUSTC_BOOTSTRAP="1")
 flags = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Cpanic=abort",
          "-Ccodegen-units=1"]
 runner, linker, nm = [], "gcc", "gcc-nm"
-if len(sys.argv) == 4 and sys.argv[3] == "aarch64-unknown-linux-gnu":
+if len(sys.argv) == 4 and sys.argv[3] in ("aarch64-unknown-linux-gnu", "riscv64gc-unknown-linux-gnu"):
+    arch = "riscv64" if sys.argv[3].startswith("riscv64") else "aarch64"
     report = subprocess.check_output([compiler, "-vV"], env=env, text=True, timeout=120)
     if f"host: {sys.argv[3]}" not in report:
-        runner = ["qemu-aarch64", "-L", os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")]
-        linker, nm = "aarch64-linux-gnu-gcc", "aarch64-linux-gnu-nm"
+        runner = [f"qemu-{arch}", "-L", os.environ.get("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
+        linker, nm = f"{arch}-linux-gnu-gcc", f"{arch}-linux-gnu-nm"
     flags.extend(["--target=" + sys.argv[3], "-Zunstable-options", "-Clinker=" + linker])
 elif len(sys.argv) != 3:
-    raise SystemExit("Expected compiler and backend, optionally followed by aarch64-unknown-linux-gnu")
+    raise SystemExit("Expected compiler and backend, optionally followed by a GNU AArch64 or RV64 target")
 
 
 def expected(level, precise):

@@ -39,6 +39,18 @@ class WorkspaceSelection(unittest.TestCase):
                 manifest.write_text(text + "[workspace]\ndefault-members=['other']\n")
                 self.assertIsNone(package(args, None, False))
 
+    def test_fix_graph_options(self):
+        project = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["selection_graph_flags"]
+        flags = "--allow-no-vcs -p guest@1 --features a --offline --broken-code --config net.offline=true"
+        self.assertEqual(" ".join(project(flags.split())),
+                         "-p guest@1 --features a --offline --config net.offline=true")
+
+    def test_nextest_graph_options(self):
+        project = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["selection_graph_flags"]
+        flags = "-P ci run --locked -p guest@1 --features a -Zbindeps --offline --target=host-tuple -E all() --config net.offline=true"
+        self.assertEqual(" ".join(project(flags.split())),
+                         "--locked -p guest@1 --features a -Zbindeps --offline --target=host-tuple --config net.offline=true")
+
     def test_workspace_target_defaults(self):
         cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
         with tempfile.TemporaryDirectory() as tmp:
@@ -2748,13 +2760,16 @@ fn main() { println!("{}", rustle_live_marker(41)); }
             ["rustc", NIGHTLY, f"-Zcodegen-backend={plugin}", "-vV"], env=self.env, text=True)
         target = self.env.get("CARGO_BUILD_TARGET", f"{os.uname().machine}-unknown-linux-gnu")
         if ("(rustle-dwo-v1)" not in report or
-                (target.startswith("aarch64-") and "(rustle-aarch64-dwo-v1)" not in report)):
+                (target.startswith("aarch64-") and "(rustle-aarch64-dwo-v1)" not in report) or
+                (target.startswith("riscv64") and "(rustle-rv64-dwo-v1)" not in report)):
             self.skipTest("backend lacks split DWARF for this target")
         self.env.pop("RUSTLE_MIR_ADAPTER", None)
         for item, level in (("0", "-g"), ("1", "-Cdebuginfo=limited")):
             with self.subTest(python=item):
                 out = self.root / ("symbols-" + item)
                 flags = [level, "-Csplit-debuginfo=unpacked", "-Cstrip=none"]
+                if target.startswith("riscv64"):
+                    flags.append("-Zunstable-options")
                 self.invoke("build", "--target", target, "--target-dir", str(out),
                             "--config", f"target.{target}.rustflags=" + json.dumps(flags),
                             RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1")
