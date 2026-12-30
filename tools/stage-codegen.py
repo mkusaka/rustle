@@ -32,6 +32,31 @@ def replace(path, anchor, new):
     p.write_text(text.replace(anchor, new))
 
 
+if package["version"] != "0.135.0":
+    # AArch64 and x64 can clamp an out-of-range br_table index to a final
+    # entry holding the default destination. Classify that successor before
+    # edge splitting so both the block and any trampoline get BTI/ENDBR.
+    f = "machinst/blockorder.rs"
+    replace(f, "visit_block_succs(f, block, |_, succ, from_table| {",
+            "visit_block_succs(f, block, |inst, succ, from_table| {")
+    replace(f, "if from_table {",
+            "if from_table || f.dfg.insts[inst].opcode() == Opcode::BrTable {")
+
+
+# During unwinding the runtime jumps indirectly to a catch handler.
+# Classify handlers before critical edge splitting, preserving the direct
+# normal return. All three pinned exception tables put that return last.
+replace("inst_predicates.rs", """                for dest in exdata.all_branches() {
+                    visit(inst, dest.block(pool), false);
+                }""", """                // The unwinder reaches handlers by an indirect jump. Keep
+                // the final normal continuation as a direct successor.
+                let (normal, catches) = exdata.all_branches().split_last().unwrap();
+                for dest in catches {
+                    visit(inst, dest.block(pool), true);
+                }
+                visit(inst, normal.block(pool), false);""")
+
+
 # RV64 gen_sp_reg_adjust materializes a large frame size across several
 # MachInsts. An intervening branch-island veneer uses x31 (t6) for AUIPC
 # and JALR. Keep the adjustment in x30 (t5), also reserved by regalloc,

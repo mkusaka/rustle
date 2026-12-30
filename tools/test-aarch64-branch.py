@@ -33,6 +33,16 @@ pub extern "C-unwind" fn wrapped(mut n: u64) -> u64 {
 global_asm!(".pushsection .data.extra, \\"aw\\"", ".globl extra", "extra:", ".long 5", ".popsection");
 unsafe extern "C" { fn callback(x: u64) -> u64; }
 #[unsafe(no_mangle)]
+pub extern "C" fn dispatch(x: u64) -> u64 {
+    unsafe {
+        match x {
+            0 => callback(7), 1 => callback(3), 2 => callback(1), 3 => callback(4),
+            4 => callback(6), 5 => callback(2), 6 => callback(8), 7 => callback(5),
+            _ => 99,
+        }
+    }
+}
+#[unsafe(no_mangle)]
 pub extern "C" fn leaf(x: u64) -> u64 { x }
 #[unsafe(no_mangle)]
 pub extern "C" fn outer(x: u64) -> u64 { unsafe { callback(callback(x)) } }
@@ -47,12 +57,17 @@ _Unwind_Reason_Code rust_eh_personality(int v, _Unwind_Action action, _Unwind_Ex
     struct _Unwind_Exception *exc, struct _Unwind_Context *ctx) {
     return __gcc_personality_v0(v, action, cls, exc, ctx);
 }
+extern unsigned long dispatch(unsigned long);
 extern unsigned extra;
 extern unsigned long wrapped(unsigned long);
 extern unsigned long outer(unsigned long), leaf(unsigned long);
 unsigned long callback(unsigned long x) { return x * 2; }
 int main(void) {
     unsigned long (*volatile indirect)(unsigned long) = outer;
+    const unsigned long expected[] = {14, 6, 2, 8, 12, 4, 16, 10, 99};
+    for (unsigned long i = 0; i < sizeof expected / sizeof *expected; ++i)
+        if (dispatch(i) != expected[i]) return 1;
+    if (dispatch(~0ul) != 99) return 2;
     return extra != 5 || wrapped(extra) != 9 || leaf(extra) != 5 || indirect(extra) != 20;
 }
 """
@@ -121,7 +136,13 @@ def main(compiler, plugin):
                     cfi = run("readelf", "-wf", obj)
                     if "DW_OP_lit1" not in cfi or "r34" not in cfi:
                         raise SystemExit("Missing signed return address unwind state")
-                run(gcc, "-fuse-ld=bfd", "main.c", obj, "-o", "probe")
+                if mask & 1 and "Cranelift version: 0.137." in report:
+                    # JTSequence clamps an out-of-range index to its last
+                    # table entry. The default block needs BTI j too.
+                    asm = run(prefix + "objdump", "-d", "--disassemble=dispatch", obj)
+                    if len(re.findall(r"^\s*[0-9a-f]+:\s+d503249f\b", asm, re.M)) < 9:
+                        raise SystemExit(f"Missing BTI jump-table landing in {obj}")
+                run(gcc, "-mbranch-protection=standard", "-fuse-ld=bfd", "main.c", obj, "-o", "probe")
                 run(*runner, "./probe")
             print(f"AArch64 branch protection {mode or 'default'} passed")
         # BTI remains the public entry. Prefix NOPs precede that point

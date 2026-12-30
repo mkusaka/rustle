@@ -2045,10 +2045,15 @@ matching sysroot or rebuild the standard library and dependencies with
 the same settings. The C interoperability probe uses a core-free crate
 so the test does not mix Rust libraries compiled with different options.
 
-Full libtest support is still under investigation. With a standard
-library rebuilt for `bti,pac-ret,leaf`, the smoke application ran under
-QEMU but its unit-test executable stopped with SIGILL. The C and
-object-file probes do not cover that execution path.
+The staged emitter marks jump-table default destinations and unwind
+handlers as indirect branch targets. The latter lets the unwinder
+transfer control to a catch handler with BTI enabled. To test both the
+application and libtest with a matching standard library, run
+`bash tools/test-aarch64-branch-std.sh "$plugin"`. This offline probe
+needs rust-src and cached build-std dependencies for the pinned nightly,
+AArch64 GNU GCC and binutils, and qemu-aarch64 with BTI support.
+It rebuilds with `bti,pac-ret,leaf` and checks an indirect callback,
+a spawned thread and a panic caught with `catch_unwind`.
 
 The compiler records the requested features in the ELF GNU property
 note. The final executable also depends on compatible startup files and
