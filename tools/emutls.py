@@ -1,4 +1,4 @@
-"""Lower x86-64 and AArch64 GNU/Linux TLS descriptors and accesses before CLIF selection."""
+"""Lower GNU/Linux and Android emulated TLS descriptors and accesses before CLIF selection."""
 from pathlib import Path
 import sys
 
@@ -136,7 +136,7 @@ const RUSTLE_EMUTLS_RLINK: &str = "\0rustle-emutls-v1";""")
 anchor = "        // Preserve rustc query caching but never publish reusable object"
 replace("lib.rs", anchor, """        if sess.opts.unstable_opts.no_link
             && sess.tls_model() == rustc_target::spec::TlsModel::Emulated
-            && matches!(sess.opts.target_triple.to_string().as_str(), "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu")
+            && crate::constant::rustle_emutls_target(&sess.opts.target_triple.to_string())
             && let Some(module) = result.0.modules.first_mut().or(result.0.allocator_module.as_mut())
         {
             module.name.push_str(RUSTLE_EMUTLS_RLINK);
@@ -164,7 +164,7 @@ replace("lib.rs", anchor, """    fn link(
         } else {
             sess.tls_model() == rustc_target::spec::TlsModel::Emulated
         };
-        if emulated && matches!(sess.opts.target_triple.to_string().as_str(), "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu") {
+        if emulated && crate::constant::rustle_emutls_target(&sess.opts.target_triple.to_string()) {
             for (name, kind) in info.linked_symbols.values_mut().flatten() {
                 if name.starts_with("__emutls_v.") && matches!(*kind, SymbolExportKind::Tls) {
                     *kind = SymbolExportKind::Data;

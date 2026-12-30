@@ -132,10 +132,10 @@ replace(anchor, anchor + """
             }
         }
         #[allow(rustc::bad_opt_access)]
-        if !matches!(triple.as_str(), "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu")
+        if !crate::constant::rustle_emutls_target(&triple)
             && sess.opts.unstable_opts.tls_model == Some(rustc_target::spec::TlsModel::Emulated)
         {
-            sess.dcx().fatal("Rustle emulated TLS requires x86-64 or AArch64 GNU/Linux");
+            sess.dcx().fatal("Rustle emulated TLS requires x86-64 or AArch64 GNU/Linux or 64-bit Android");
         }
 """)
 replace('    flags_builder.set("is_pic", if jit { "false" } else { "true" }).unwrap();', """
@@ -189,7 +189,7 @@ replace("    fn print_version(&self) {", """
     fn print_version(&self) {""")
 anchor = "        if config.jit_mode && !sess.opts.output_types.should_codegen() {"
 replace(anchor, """        if config.jit_mode
-            && matches!(sess.opts.target_triple.to_string().as_str(), "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu")
+            && crate::constant::rustle_emutls_target(&sess.opts.target_triple.to_string())
             && matches!(sess.tls_model(),
             rustc_target::spec::TlsModel::LocalDynamic | rustc_target::spec::TlsModel::InitialExec
                 | rustc_target::spec::TlsModel::LocalExec | rustc_target::spec::TlsModel::Emulated)

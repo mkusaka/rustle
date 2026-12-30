@@ -91,6 +91,36 @@ check("x86_64-apple-darwin", ("mach64", "0700000103000000", 1))
 zero_base = matrix["SOURCE"] + b"""
 #[lang="drop_glue"] unsafe fn drop_glue<T: PointeeSized>(_: &mut T) {}
 """
+# Android defaults to compiler-rt emutls. Check the public descriptor ABI
+# and its template relocation without requiring a target sysroot or NDK.
+for arch, machine in (("x86_64", 62), ("aarch64", 183), ("riscv64", 243)):
+    target = arch + "-linux-android"
+    obj = check(target, ("elf", 2, 1, 0, 0, machine, 5 if machine == 243 else 0),
+                source=b"#![feature(thread_local)]\n" + zero_base + b"""
+#[thread_local] #[unsafe(no_mangle)] pub static mut SAVED: u64 = 7;
+unsafe extern "C" { #[thread_local] static mut FOREIGN: u64; }
+#[unsafe(no_mangle)] pub extern "C" fn local() -> *mut u64 { &raw mut SAVED }
+#[unsafe(no_mangle)] pub extern "C" fn imported() -> *mut u64 { &raw mut FOREIGN }
+""")
+    shoff, = struct.unpack_from("<Q", obj, 40)
+    stride, count = struct.unpack_from("<HH", obj, 58)
+    headers = [struct.unpack_from("<IIQQQQIIQQ", obj, shoff + i * stride) for i in range(count)]
+    assert not any(s[2] & 0x400 for s in headers), target
+    table, = (s for s in headers if s[1] == 2)
+    strings = headers[table[6]][4]
+    symbols = {}
+    for at in range(table[4], table[4] + table[5], table[9]):
+        name, info, _, section, offset, size = struct.unpack_from("<IBBHQQ", obj, at)
+        assert info & 15 != 6, target
+        symbols[obj[strings + name:].split(b"\0", 1)[0]] = section, offset, size
+    assert symbols[b"__emutls_get_address"][0] == symbols[b"__emutls_v.FOREIGN"][0] == 0, target
+    section, offset, size = symbols[b"__emutls_v.SAVED"]
+    assert size == 32 and headers[section][2] & 1, target
+    assert struct.unpack_from("<QQQ", obj, headers[section][4] + offset) == (8, 8, 0), target
+    assert any(struct.unpack_from("<Q", obj, at)[0] == offset + 24
+               for s in headers if s[1] == 4 and s[7] == section
+               for at in range(s[4], s[4] + s[5], s[9])), target
+
 for target, machine in (("x86_64-pc-windows-msvc", "6486"), ("aarch64-pc-windows-msvc", "64aa"),
                         ("x86_64-unknown-uefi", "6486")):
     obj = check(target, ("coff", machine), source=zero_base + b"""
