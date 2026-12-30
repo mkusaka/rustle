@@ -60,7 +60,7 @@ source for the baseline. Neither the revision nor the fixture digest
 authenticates the file or identifies local compiler patches.
 
 The survey on nightly-2026-11-13 after the object fixes produced
-113 matching headers, 221 candidate failures and two control failures
+114 matching headers, 220 candidate failures and two control failures
 (`amdgcn-amd-amdhsa` and `avr-none`) across 336 built-in targets.
 No compiler crashed on this fixture. Both the input and the counts are
 specific to this probe. It uses `no_core` and aborting panics. No target
@@ -76,7 +76,7 @@ expected headers and rejection of incompatible requests, including
 RISC-V soft-float signatures, big-endian AArch64 and AArch64 ILP32.
 
 
-The 221 candidate failures break down by first diagnostic as follows.
+The 220 candidate failures break down by first diagnostic as follows.
 A target can have further problems behind that diagnostic.
 
 | Diagnostic group | Targets |
@@ -84,7 +84,7 @@ A target can have further problems behind that diagnostic.
 | Cranelift ISA unavailable | 129 |
 | Required ABI feature missing | 62 |
 | Target triple unrecognized | 19 |
-| Required sanitizer unsupported | 2 |
+| Required sanitizer unsupported | 1 |
 | Big-endian AArch64 | 5 |
 | AArch64 ILP32 | 2 |
 | SGX hardening unavailable | 1 |
@@ -95,6 +95,22 @@ LVI mitigations. On x86-64, s390x and AArch64 soft-float targets an integer
 identity function can compile, but floating-point and SIMD signatures or
 intermediate values can require the wrong registers. Rustle rejects
 those cases. These checks do not inspect instructions inside assembly.
+
+### x86-64 ThreadSanitizer objects
+
+The `x86_64-unknown-linux-gnutsan` probe uses `--emit=obj -Cpanic=abort`.
+The object imports runtime initialization, function entry and exit, and
+range callbacks for explicit CLIF loads and stores. Run
+`python3 tools/test-asan.py "$root/bin/rustc" "$plugin"` to check the
+addresses, sizes, order and effects of a word copy at O0 and O3 using a
+C callback recorder. A separate manual comparison linked both compilers'
+objects with a C driver and GCC's system libtsan. The system runtime is
+external to the standalone backend.
+
+Direct executable links, unwinding, atomic intrinsics, inline assembly,
+ignorelists and recovery overrides are outside this subset. Precompiled
+code and calls to memory routines depend on the instrumented runtime.
+The probe does not establish race detection across an entire program.
 
 ### AArch64 PAuth test target
 
@@ -687,10 +703,18 @@ checks do not exercise a platform loader or a target runtime.
 
 Run `python3 tools/test-aarch64-windows-imports.py "$root/bin/rustc" "$plugin"`
 with the pinned toolchain. The producer exports a mutable static in a Rust
-archive. A Rust consumer compiled with LLVM reads its address through the
-import cell. The probe links the two and inspects the address and value in
-the PE image on x64 MSVC, x64 GNU, ARM64 MSVC and x64 Cygwin. It checks
-one direction of interoperability. It does not execute the image.
+archive. The probe links a Rust consumer against the archive, then
+checks the address and value in the PE image on x64 MSVC, x64 GNU,
+ARM64 MSVC and x64 Cygwin. Both mixed compiler directions and a
+Rustle-only pair are covered. The probe does not execute the image.
+
+Run `python3 tools/test-aarch64-windows-dll.py "$root/bin/rustc" "$plugin"`
+with Unicorn and the pinned toolchain to exercise DLL imports. The test
+links a Rustle consumer to an LLVM provider's import library. On x64
+MSVC, ARM64 MSVC and x64 GNU, it places two addresses in the import
+table and checks the data address returned by the consumer. On MSVC
+it also checks function addresses. MinGW permits a local thunk for
+function pointers. This simulates import resolution without a Windows loader.
 
 ### Windows x64 frame recovery
 

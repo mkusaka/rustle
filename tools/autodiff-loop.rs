@@ -176,7 +176,7 @@ pub(super) fn lower<'tcx>(
             predicates[i] = Some(fx.bcx.use_var(var));
         }
         if let Some(call) = block_effects(
-            fx, body, bb, ty, expansion, &mut locals, &mut predicates, &integers, span,
+            fx, body, bb, ty, expansion, &mut locals, &mut predicates, &integers, Some(output), span,
         ) {
             let result = evaluate(fx, call.callee, ty, call.arguments, expansion, span, None, call.body)
                 .unwrap_or_else(|| fail("missing scalar callee result"));

@@ -132,6 +132,13 @@ for target, machine, abi in (
                for s in headers if s[1] == 4 and s[7] == section
                for at in range(s[4], s[4] + s[5], s[9])), target
 
+# The synthetic import cell and a user definition can collide in either order.
+check("x86_64-pc-windows-msvc", b"Duplicate definition of identifier: __imp_SAVED",
+      "-Ccodegen-units=1", source=zero_base + b"""
+#[unsafe(no_mangle)] pub static mut SAVED: u64 = 7;
+#[unsafe(no_mangle)] pub static mut __imp_SAVED: u64 = 19;
+""")
+
 # A consumer may reference the import cell from a static Rust archive.
 # Validate the COFF address relocation, not just the symbol spelling.
 for target, machine, addr64 in (("x86_64-pc-windows-msvc", "6486", 1),

@@ -333,6 +333,15 @@ The launcher resolves these paths before applying Rustle cache isolation.
 For terminal output, use `term.color`, `term.quiet`, `term.verbose`,
 `term.progress.when` and `term.progress.width`.
 
+To run tests serially, use
+`cargo rustle test --config 'env.RUST_TEST_THREADS="1"'`.
+The `env` overrides also support `RUST_TEST_NOCAPTURE` (`"0"` or `"1"`),
+`RUST_BACKTRACE` and `RUST_LIB_BACKTRACE` (`"0"`, `"1"` or `"full"`).
+Use `NO_COLOR`, `CLICOLOR` and `CLICOLOR_FORCE` (`""`, `"0"` or `"1"`) to
+control color in applications that read those variables.
+Cargo keeps inherited values unless you set `force = true` alongside
+`value` in your config file.
+
 For conditional compilation, pass `--cfg` and `--check-cfg` in `build.rustflags`,
 `build.rustdocflags` or the corresponding `target.<triple>` keys. For example,
 `cargo rustle run --config 'build.rustflags=["--cfg","project_ci","--check-cfg=cfg(project_ci)"]'`.
@@ -863,11 +872,12 @@ the return and stored values. Reverse mode uses `Duplicated`: the
 incoming shadow seeds the final stored value and the explicit seed
 weights the return. The shadow receives the combined gradient with respect
 to the original stored value. Both modes accept arithmetic, branches and
-loops without calls in the primal MIR. A loop may instead return `()`
+loops with scalar helper calls. A helper can return its result directly
+into the mutable scalar. A loop may instead return `()`
 and update just the mutable scalar. In reverse mode its incoming shadow
 is then the only output seed. Integer arithmetic checks are
-supported. On a failed check, prior primal writes are committed before
-the panic. Shadow updates require a normal return. In reverse loops the
+supported. Prior primal writes are committed before scalar calls and
+on failed checks. Shadow updates require a normal return. In reverse loops the
 mutable input counts toward the limit of 16 independent inputs.
 
 Forward-over-reverse supports one Hessian-vector product for a primal

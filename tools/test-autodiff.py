@@ -2492,6 +2492,31 @@ fn f(x: f64) -> f64 { recurse(x) }
 fn main() { black_box(df(black_box(2.), 1.)); }
 """
 INTEGER_OPS = HEADER + """
+#[inline(never)]
+fn inc(x: f32) -> f32 { x + 1. }
+
+#[inline(never)]
+fn square_mut_input(x: f32) -> f32 { x * x }
+
+#[autodiff_forward(jby_call, Dual, Const, Dual)]
+#[autodiff_reverse(rby_call, Duplicated, Const, Active)]
+fn by_call(x: &mut f32, mut n: usize) -> f32 {
+    while n > 0 { *x = inc(*x); n -= 1; }
+    *x = square_mut_input(*x);
+    *x + 2.
+}
+
+#[inline(never)]
+fn checked_helper(x: f32, n: u8) -> f32 { x + (n + 1) as f32 }
+
+#[autodiff_forward(jnested_check, Dual, Const, Dual)]
+#[autodiff_reverse(rnested_check, Duplicated, Const, Active)]
+fn nested_check(x: &mut f32, n: u8) -> f32 {
+    *x *= 2.;
+    *x = checked_helper(*x, n);
+    *x
+}
+
 #[autodiff_forward(jadvance, Dual, Const, Dual)]
 #[autodiff_reverse(radvance, Duplicated, Const, Active)]
 fn advance(x: &mut f32, mut n: u8) -> f32 {
@@ -2583,21 +2608,23 @@ fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("unwind") => {
             use std::panic::{catch_unwind, AssertUnwindSafe};
-            for case in 0..4 {
+            for case in 0..6 {
                 let (mut x, mut dx) = (black_box(2.), 3.);
-                let n = black_box(if case < 2 { 255 } else { 254 });
+                let n = black_box(if matches!(case, 2 | 3) { 254 } else { 255 });
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     match case {
                         0 => { black_box(jafter(&mut x, &mut dx, n)); }
                         1 => { black_box(rafter(&mut x, &mut dx, n, 4.)); }
                         2 => { black_box(jrollover(&mut x, &mut dx, n)); }
-                        _ => { black_box(rrollover(&mut x, &mut dx, n, 4.)); }
+                        3 => { black_box(rrollover(&mut x, &mut dx, n, 4.)); }
+                        4 => { black_box(jnested_check(&mut x, &mut dx, n)); }
+                        _ => { black_box(rnested_check(&mut x, &mut dx, n, 4.)); }
                     }
                 }));
                 assert!(result.is_err());
                 // Either one write before the assertion, or two loop
                 // iterations before incrementing 255. No shadow commit.
-                assert_eq!((x, dx), (if case < 2 { 4. } else { 8. }, 3.));
+                assert_eq!((x, dx), (if matches!(case, 2 | 3) { 8. } else { 4. }, 3.));
             }
         }
         Some("after") => {
@@ -2620,6 +2647,15 @@ fn main() {
         Some("mul") => assert_eq!(dmul(2., black_box(i64::MAX), 3.), (-4., -6.)),
         Some("loop") => assert_eq!(dloop_mul(2., 3., black_box(64), 1), (-256., -384.)),
         _ => {
+            let (mut x, mut dx) = (2., 3.);
+            assert_eq!(jby_call(&mut x, &mut dx, black_box(1)), (11., 18.));
+            assert_eq!((x, dx), (9., 18.));
+            let (mut x, mut dx) = (1., 5.);
+            assert_eq!(rby_call(&mut x, &mut dx, black_box(2), 7.), 11.);
+            assert_eq!((x, dx), (9., 72.));
+            let (mut x, mut dx) = (2., 3.);
+            assert_eq!(jnested_check(&mut x, &mut dx, black_box(4)), (9., 6.));
+            assert_eq!((x, dx), (9., 6.));
             let (mut x, mut dx) = (2., 3.);
             assert_eq!(jadvance(&mut x, &mut dx, black_box(3)), (17., 24.));
             assert_eq!((x, dx), (16., 24.));
@@ -2760,16 +2796,14 @@ fn main() { black_box(df(&black_box((1., 2.)), &mut (0., 0.), 1.)); }
 """
 
 MUTABLE_LOOP = HEADER + """
-#[inline(never)]
-fn inc(x: f32) -> f32 { x + 1. }
-#[autodiff_forward(df, Dual, Const, Dual)]
-fn f(x: &mut f32, mut n: usize) -> f32 {
-    while n > 0 { *x = inc(*x); n -= 1; }
+#[autodiff_forward(df, Dual, Const, Const, Dual)]
+fn f(x: &mut f32, y: &f32, mut n: usize) -> f32 {
+    while n > 0 { *x += *y; n -= 1; }
     *x
 }
 fn main() {
     let (mut x, mut dx) = (black_box(2.), 1.);
-    black_box(df(&mut x, &mut dx, black_box(3)));
+    black_box(df(&mut x, &mut dx, &1., black_box(3)));
 }
 """
 

@@ -7,7 +7,8 @@ text = path.read_text()
 anchor = "        module.define_data(data_id, &data).unwrap();"
 if text.count(anchor) != 1:
     raise SystemExit("Unexpected Windows import cell anchor")
-path.write_text(text.replace(anchor, anchor + """
+path.write_text(text.replace(anchor, """        module.define_data(data_id, &data)
+            .unwrap_or_else(|err| tcx.dcx().fatal(err.to_string()));
         // A Rust consumer may lower a reference to an rlib's public
         // static as dllimport. COFF linkers can synthesize import thunks
         // for functions but a data reference needs a real address cell.
@@ -23,7 +24,8 @@ path.write_text(text.replace(anchor, anchor + """
             && !name.starts_with("__llvm_profile_")
         {
             let name = format!("__imp_{name}");
-            let id = module.declare_data(&name, linkage, true, false).unwrap();
+            let id = module.declare_data(&name, linkage, true, false)
+                .unwrap_or_else(|err| tcx.dcx().fatal(err.to_string()));
             let mut cell = DataDescription::new();
             cell.set_align(8);
             cell.define(vec![0; 8].into_boxed_slice());

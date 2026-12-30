@@ -2054,6 +2054,7 @@ fn block_effects<'tcx>(
     locals: &mut [Option<ScalarValue>],
     predicates: &mut [Option<Value>],
     integers: &[Option<CPlace<'tcx>>],
+    output: Option<&Output<'tcx>>,
     span: Span,
 ) -> Option<Call<'tcx>> {
     let tcx = fx.tcx;
@@ -2385,6 +2386,11 @@ fn block_effects<'tcx>(
     if let TerminatorKind::Call { func, args, destination, target: Some(next), .. } =
         &body.basic_blocks[block].terminator().kind
     {
+        // A scalar helper can panic before producing its result. Make
+        // earlier writes visible first, even if it is called in a loop.
+        if let Some((place, value)) = pending_store(expansion, locals, output) {
+            place.write_cvalue(fx, CValue::by_val(value, place.layout()));
+        }
         // Before inlining, std's sin_cos returns a pair projected by the
         // following block. Save the original scalar and derivative node in
         // this local's frame. Reading a field then emits the same operation
@@ -2666,7 +2672,7 @@ fn evaluate<'tcx>(
     loop {
         let term = &body.basic_blocks[block].terminator().kind;
         if let Some(call) = block_effects(
-            fx, body, block, ty, expansion, &mut locals, &mut predicates, &[], span,
+            fx, body, block, ty, expansion, &mut locals, &mut predicates, &[], output, span,
         ) {
             callers.push(Caller {
                 body,
@@ -3152,6 +3158,8 @@ pub(super) fn differentiate<'tcx>(
         }) && body.basic_blocks.iter().all(|bb| match &bb.terminator().kind {
             TerminatorKind::Return | TerminatorKind::Goto { .. } | TerminatorKind::SwitchInt { .. } => true,
             TerminatorKind::Assert { msg, .. } => counters::integer_assertion(msg),
+            TerminatorKind::Call { target: Some(_), unwind, .. } =>
+                !matches!(unwind, mir::UnwindAction::Cleanup(_)),
             _ => false,
         })
     };
@@ -3178,17 +3186,20 @@ pub(super) fn differentiate<'tcx>(
             fail("expected one mutable output reference");
         }
     } else {
-        // Keep one exclusive scalar in SSA until normal return or a
-        // checked integer operation fails. Calls may observe earlier stores.
+        // The exclusive scalar can be written by an assignment or be
+        // the destination of a scalar call before MIR inlining.
         destination = body.args_iter().find(|&arg| {
             matches!(*body.local_decls[arg].ty.kind(), ty::Ref(_, target, m)
                 if target == ty && m.is_mut())
                 && attrs.input_activity.get(arg.index() - 1) == Some(if reverse { &Duplicated } else { &Dual })
                 && scalar_update_body(arg, ty)
-                && body.basic_blocks.iter().any(|bb| bb.statements.iter().any(|s| {
-                    matches!(&s.kind, StatementKind::Assign(a) if a.0.local == arg
-                        && matches!(a.0.projection.as_ref(), [PlaceElem::Deref]))
-                }))
+                && body.basic_blocks.iter().any(|bb| {
+                    let writes = |p: Place<'tcx>| p.local == arg
+                        && matches!(p.projection.as_ref(), [PlaceElem::Deref]);
+                    bb.statements.iter().any(|s| matches!(&s.kind, StatementKind::Assign(a) if writes(a.0)))
+                        || matches!(&bb.terminator().kind, TerminatorKind::Call { destination, .. }
+                            if writes(*destination))
+                })
         });
     }
     // Integer-only derivatives call the original primal. Unlike inactive
@@ -3273,7 +3284,7 @@ pub(super) fn differentiate<'tcx>(
     let has_refs = body.args_iter().any(|arg| value_record(body.local_decls[arg].ty) || matches!(body.local_decls[arg].ty.kind(), ty::Ref(..) | ty::RawPtr(..)));
     let mut dims = Vec::new();
     // The sole mutable scalar is represented by a loop-carried local.
-    // The destination check excludes calls and other references.
+    // The destination check excludes other references and cleanup edges.
     let scalar_update = destination.is_some_and(|arg| !stored || scalar_update_body(arg, ty));
     if has_refs && !scalar_update && rustc_data_structures::graph::is_cyclic(&body.basic_blocks) {
         let input = body.args_iter().next().unwrap();
@@ -3624,7 +3635,7 @@ struct Output<'tcx> {
     keep_primal: bool,
 }
 
-// Preserve completed writes if a later integer operation panics. The
+// Preserve completed writes if a later operation panics. The
 // derivative/shadow is only defined and committed on normal return.
 fn pending_store<'tcx>(
     expansion: &Expansion, locals: &[Option<ScalarValue>], output: Option<&Output<'tcx>>,
