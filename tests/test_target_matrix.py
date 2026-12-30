@@ -151,6 +151,9 @@ class CompilerFailures(unittest.TestCase):
         self.assertEqual(report["observations"], {"test": {"backend": "classified"}})
 
     def test_offline_header_comparison(self):
+        def metadata(command, **kwargs):
+            return "commit-hash: " + "a" * 40 if command[-1] == "-vV" else "one\ntwo"
+
         def run(args, engine, obj, *, fail=False):
             def compile_probe(command, *, cwd, **kwargs):
                 Path(cwd, "probe.o").write_bytes(obj)
@@ -158,7 +161,7 @@ class CompilerFailures(unittest.TestCase):
 
             output = io.StringIO()
             with patch("sys.argv", [str(SCRIPT), str(SCRIPT), *args]), redirect_stdout(output), \
-                    patch("subprocess.check_output", return_value="one\ntwo") as query, \
+                    patch("subprocess.check_output", side_effect=metadata) as query, \
                     patch("subprocess.run", side_effect=compile_probe) as build:
                 if fail:
                     with self.assertRaises(SystemExit) as exc:
@@ -166,9 +169,10 @@ class CompilerFailures(unittest.TestCase):
                     self.assertEqual(exc.exception.code, 1)
                 else:
                     matrix["main"]()
-            for mock in (query, build):
-                mock.assert_called_once()
-                self.assertEqual(mock.call_args.args[0][1], "-Zcodegen-backend=" + engine)
+            build.assert_called_once()
+            self.assertEqual(query.call_count, 2)
+            for call in [*query.call_args_list, build.call_args]:
+                self.assertEqual(call.args[0][1], "-Zcodegen-backend=" + engine)
             self.assertIn("one", build.call_args.args[0])
             return json.loads(output.getvalue())
 
@@ -185,10 +189,12 @@ class CompilerFailures(unittest.TestCase):
                 self.assertEqual(diff["targets"], {"one": "header-difference"})
             incomplete = run(record, "llvm", b"unknown", fail=True)
             for invalid, extra in ((incomplete, []), (dict(control, fixture="other"), []),
+                                   (dict(control, rustc_commit="b" * 40), []),
+                                   (dict(control, rustc_commit=None), []),
                                    (control, ["--target", "two"])):
                 report.write_text(json.dumps(invalid))
                 with patch("sys.argv", [str(SCRIPT), str(SCRIPT), *replay, *extra]), \
-                        patch("sys.stderr"), patch("subprocess.check_output", return_value="one\ntwo"), \
+                        patch("sys.stderr"), patch("subprocess.check_output", side_effect=metadata), \
                         patch("subprocess.run") as build, self.assertRaises(SystemExit) as exc:
                     matrix["main"]()
                 self.assertEqual(exc.exception.code, 2)

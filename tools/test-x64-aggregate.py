@@ -74,7 +74,7 @@ def compile_code(compiler, objdump, target, engine, source, *, win_copies=None):
         if line.startswith("Disassembly of section"):
             active = None
             continue
-        label = re.fullmatch(r"([0-9a-f]+) <_?((?:read|send)_\w+(?:@@\d+)?|\.Lfn[0-9a-f]+)>:", line)
+        label = re.fullmatch(r"([0-9a-f]+) <_?((?:read|send)_\w+(?:@@\d+)?|\.Lfn[0-9a-f]+|__rustle_winvec_[0-9a-f]+)>:", line)
         if label:
             address, name = label.groups()
             if name in code:
@@ -84,7 +84,7 @@ def compile_code(compiler, objdump, target, engine, source, *, win_copies=None):
             continue
         if active is None or not line.strip() or re.fullmatch(r"[0-9a-f]+ <[^>]+>:", line):
             continue
-        branch = re.fullmatch(r"\s*([0-9a-f]+):\s+(?:X86_64_RELOC_BRANCH\s+_|IMAGE_REL_AMD64_REL32\s+)(\.Lfn[0-9a-f]+)", line)
+        branch = re.fullmatch(r"\s*([0-9a-f]+):\s+(?:X86_64_RELOC_BRANCH\s+_|IMAGE_REL_AMD64_REL32\s+)(\.Lfn[0-9a-f]+|__rustle_winvec_[0-9a-f]+)", line)
         if not branch:
             branch = re.fullmatch(r"\s*([0-9a-f]+):\s+R_X86_64_PLT32\s+(\.Lfn[0-9a-f]+)-0x4", line)
         if branch:
@@ -119,6 +119,8 @@ def compile_code(compiler, objdump, target, engine, source, *, win_copies=None):
         # Place the local, relocation-free adapter immediately after the caller.
         body = code[name]
         body[offset:offset+4] = (len(body) - offset - 4).to_bytes(4, "little", signed=True)
+        if win_copies is not None and dest in win_copies:
+            win_copies.setdefault(name, []).extend(len(body) + pos for pos in win_copies[dest])
         body.extend(code[dest])
     if not code or any(not 0 < len(body) < READ-SEND for body in code.values()):
         raise AssertionError("invalid probe size")

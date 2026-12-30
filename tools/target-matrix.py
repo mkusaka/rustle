@@ -125,12 +125,20 @@ def main():
     available = subprocess.check_output([*query, "--print", "target-list"], env=env,
                                         text=True, timeout=30).splitlines()
     fixture = hashlib.sha256(SOURCE).hexdigest()
+    if args.control_only or args.baseline:
+        version = subprocess.check_output([*query, "-vV"], env=env, text=True, timeout=30)
+        hashes = re.findall(r"^commit-hash: ([0-9a-f]{40})$", version, re.M)
+        if len(hashes) != 1:
+            parser.error("offline comparison needs a known rustc revision")
+        revision = hashes[0]
     baseline = {}
     if args.baseline:
         report = json.loads(args.baseline.read_text())
         if (not isinstance(report, dict) or report.get("mode") != "control-only"
                 or report.get("fixture") != fixture or not isinstance(report.get("headers"), dict)):
             parser.error("expected a control-only report for this fixture")
+        if report.get("rustc_commit") != revision:
+            parser.error("control and candidate rustc revisions must match")
         baseline = report["headers"]
         if not baseline or any(not isinstance(value, list) or not value for value in baseline.values()):
             parser.error("control did not classify every requested target")
@@ -185,7 +193,7 @@ def main():
     counts = Counter(rows.values())
     output = dict(counts=counts, targets=rows, observations=observations)
     if args.control_only:
-        output.update(mode="control-only", fixture=fixture,
+        output.update(mode="control-only", fixture=fixture, rustc_commit=revision,
                       headers={t: header for t, (_, _, header) in results.items()})
     print(json.dumps(output, sort_keys=True))
     if args.control_only:

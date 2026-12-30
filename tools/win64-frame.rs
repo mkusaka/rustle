@@ -115,3 +115,19 @@ fn emit_win64_frames(product: &mut ObjectProduct, frames: Vec<(FuncId, u32, Vec<
         }
     }
 }
+
+impl UnwindContext {
+    // The COFF vectorcall entry has exactly one prologue operation,
+    // sub rsp,imm32, followed by a fixed frame until add rsp,imm32; ret.
+    pub(crate) fn add_win64_entry(&mut self, id: FuncId, length: u32, frame: u32) {
+        assert!(frame < 4096 && frame % 16 == 8);
+        let slots = (frame / 8) as u16;
+        let record = if slots <= 16 {
+            vec![1, 7, 1, 0, 7, ((slots as u8 - 1) << 4) | 2, 0, 0]
+        } else {
+            let [lo, hi] = slots.to_le_bytes();
+            vec![1, 7, 2, 0, 7, 1, lo, hi]
+        };
+        self.win64.push((id, length, record));
+    }
+}
