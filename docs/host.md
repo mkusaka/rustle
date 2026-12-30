@@ -506,7 +506,9 @@ Use `cargo +rustle -Zunstable-options -C app run` to select the working
 directory before project discovery. `cargo +rustle -Z help` and
 `cargo +rustle --explain E0382` query the host Cargo.
 Run a single-file package with `cargo +rustle -Zscript tool.rs arg`.
-Arguments following the script path are passed directly to the program.
+Use an explicit path for extensionless scripts, such as
+`cargo +rustle -Zscript ./tool arg`. Arguments following the script path
+are passed directly to the program.
 For a nightly workspace with artifact dependencies, use
 `cargo +rustle -Zbindeps build`. Record a session with
 `cargo +rustle -Zbuild-analysis --config build.analysis.enabled=true build`

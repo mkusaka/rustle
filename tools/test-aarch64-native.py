@@ -33,6 +33,20 @@ def main(compiler, plugin):
         runner = ["qemu-aarch64", "-L", os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")]
         linker = "aarch64-linux-gnu-gcc"
 
+    cmd = [compiler, "--target=" + arm, "-Zcodegen-backend=" + str(plugin)]
+    tls = runpy.run_path(str(tools / "test-cpu-cfg.py"))
+    models = subprocess.check_output([*cmd, "-Zunstable-options", "--print=tls-models"],
+                                     text=True, timeout=60)
+    if [line.strip() for line in models.splitlines() if line.startswith("    ")] != list(tls["ARM_TLS_MODELS"]):
+        raise SystemExit("Unexpected AArch64 --print=tls-models output")
+    tls["check_tls_exec"](cmd, os.environ, arm=True, runner=runner, linker=linker)
+    with tempfile.TemporaryDirectory() as cwd:
+        bad = subprocess.run([*cmd, "-Ztls-model=local-exec", "--crate-type=cdylib",
+                              "--emit=metadata=bad.rmeta", "-"], cwd=cwd, input="pub fn f() {}",
+                             text=True, capture_output=True, timeout=60)
+        if bad.returncode != 1 or "local-exec TLS cannot" not in bad.stderr or (Path(cwd) / "bad.rmeta").exists():
+            raise SystemExit("Expected local-exec TLS to reject shared libraries before metadata")
+
     def compile(source, level, *flags):
         subprocess.run([compiler, "--edition=2024", "--target=" + arm,
                         "-Zcodegen-backend=" + str(plugin), "-Copt-level=" + level,
@@ -71,7 +85,7 @@ def main(compiler, plugin):
                 compile(source, level, "-Cpanic=unwind", "-o", binary)
                 inspect(binary, arm)
                 subprocess.run([*runner, binary], check=True, timeout=60, cwd=directory)
-        print(f"Linux ARM64 verified 8 objects and {21 if runner else 19} executions " +
+        print(f"Linux ARM64 verified 8 objects, {21 if runner else 19} Rust runs and 4 TLS interop runs " +
               ("under QEMU" if runner else "on the native host"))
 
 

@@ -358,7 +358,8 @@ fn check_driver_flags<'a>(
     } else {
         None
     };
-    let linker = target_linker(option(flags, "--target")?);
+    let target = option(flags, "--target")?;
+    let linker = target_linker(target);
     // Host build scripts and older Cranelift plugins can bypass the hosted
     // backend. Apply the last debug setting and keep metadata checks usable.
     let mut debug = false;
@@ -669,11 +670,19 @@ fn check_driver_flags<'a>(
     if relocation == "static" && !has("(rustle-static-reloc-v1)") {
         return Err("Static relocation needs a matching backend".into());
     }
+    // Older backends advertise the x86 TLS models even for cross targets.
+    // Both dynamic models use TLSDESC on AArch64.
+    let arm_tls = target.unwrap_or(TARGET) == crate::ARM64;
+    let exec_marker = if arm_tls {
+        "(rustle-aarch64-tls-exec-v1)"
+    } else {
+        "(rustle-tls-exec-v1)"
+    };
     match tls_model {
         "global-dynamic" => {}
         "local-dynamic" if has("(rustle-tls-ld-v1)") => {}
-        "emulated" if has("(rustle-emutls-v1)") => {}
-        "initial-exec" | "local-exec" if has("(rustle-tls-exec-v1)") => {}
+        "emulated" if !arm_tls && has("(rustle-emutls-v1)") => {}
+        "initial-exec" | "local-exec" if has(exec_marker) => {}
         _ => return Err("Unsupported TLS model for this Cranelift backend".into()),
     }
     if (object || assembly) && (local_lto || dylib_lto) && !has("(rustle-z-output-v1)") {
@@ -1035,6 +1044,28 @@ mod tests {
             let flags: Vec<_> = opts.split(' ').map(|s| format!("-Zautodiff={s}")).collect();
             assert_eq!(super::check_flags(&flags, false, &current).is_ok(), ok);
             assert!(super::check_flags(&flags, false, older).is_err());
+        }
+    }
+
+    #[test]
+    fn arm_exec_tls_requires_arm_backend_support() {
+        let older = "Cranelift version: test (rustle-tls-exec-v1) (rustle-emutls-v1)";
+        let current = format!("{older} (rustle-aarch64-tls-exec-v1)");
+        let dynamic = [
+            format!("--target={}", crate::ARM64),
+            "-Ztls-model=local-dynamic".to_string(),
+        ];
+        assert!(super::check_flags(&dynamic, false, &current).is_err());
+        let ld = format!("{older} (rustle-tls-ld-v1)");
+        assert!(super::check_flags(&dynamic, false, &ld).is_ok());
+        for model in ["initial-exec", "local-exec", "emulated"] {
+            let flags = [
+                format!("--target={}", crate::ARM64),
+                format!("-Ztls-model={model}"),
+            ];
+            assert!(super::check_flags(&flags, false, older).is_err());
+            let supported = super::check_flags(&flags, false, &current).is_ok();
+            assert_eq!(supported, model != "emulated");
         }
     }
 

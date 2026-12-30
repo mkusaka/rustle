@@ -83,13 +83,14 @@ replace("            internal_target_features: UnordSet::from_iter(target_featur
             } else {
                 UnordSet::from_iter(target_features)
             },""")
-replace("Cranelift version: {}", "Cranelift version: {} (rustle-medium-v1) (rustle-kernel-v1) (rustle-large-static-v1) (rustle-static-reloc-v1) (rustle-tls-exec-v1) (rustle-tls-ld-v1) (rustle-emutls-v1)")
+replace("Cranelift version: {}", "Cranelift version: {} (rustle-medium-v1) (rustle-kernel-v1) (rustle-large-static-v1) (rustle-static-reloc-v1) (rustle-tls-exec-v1) (rustle-aarch64-tls-exec-v1) (rustle-tls-ld-v1) (rustle-emutls-v1)")
 anchor = "    fn init(&mut self, sess: &EarlySession) -> CodegenBackendInit {"
 replace(anchor, anchor + """
         // Reject incompatible requests before rustc can publish metadata.
+        let triple = sess.opts.target_triple.to_string();
         #[allow(rustc::bad_opt_access)]
-        if sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu" {
-            use rustc_target::spec::{CodeModel, RelocModel, TlsModel};
+        if triple == "x86_64-unknown-linux-gnu" {
+            use rustc_target::spec::{CodeModel, RelocModel};
             if !matches!(sess.opts.cg.code_model, None | Some(CodeModel::Small | CodeModel::Kernel | CodeModel::Medium))
                 && !(sess.opts.cg.code_model == Some(CodeModel::Large)
                     && sess.relocation_model() == RelocModel::Static)
@@ -99,6 +100,9 @@ replace(anchor, anchor + """
             if !matches!(sess.opts.cg.relocation_model, None | Some(RelocModel::Pic | RelocModel::Pie | RelocModel::Static)) {
                 sess.dcx().fatal("Rustle supports -Crelocation-model=pic, pie, default or static");
             }
+        }
+        if matches!(triple.as_str(), "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu") {
+            use rustc_target::spec::TlsModel;
             // Cargo probes output filenames for every crate type in one
             // request, including shared libraries even for an executable.
             use rustc_session::config::PrintKind;
@@ -111,7 +115,11 @@ replace(anchor, anchor + """
             {
                 sess.dcx().fatal("local-exec TLS cannot be linked into a shared library");
             }
-        } else if sess.opts.unstable_opts.tls_model == Some(rustc_target::spec::TlsModel::Emulated) {
+        }
+        #[allow(rustc::bad_opt_access)]
+        if triple != "x86_64-unknown-linux-gnu"
+            && sess.opts.unstable_opts.tls_model == Some(rustc_target::spec::TlsModel::Emulated)
+        {
             sess.dcx().fatal("Rustle emulated TLS requires x86-64 GNU/Linux");
         }
 """)
@@ -149,6 +157,8 @@ replace("    fn print_version(&self) {", """
         if (sess.target.arch == Arch::X86_64 && sess.target.os == Os::Linux)
             || (matches!(sess.target.arch, Arch::AArch64 | Arch::RiscV64) && !rustle_softfloat(sess)
                 && matches!(req.kind, rustc_session::config::PrintKind::TargetCPUs))
+            || (matches!(req.kind, rustc_session::config::PrintKind::TlsModels)
+                && sess.opts.target_triple.to_string() == "aarch64-unknown-linux-gnu")
         {
             let jit = self.config.as_ref().is_some_and(|config| config.jit_mode);
             rustle_print_target(req, out, sess, jit);
@@ -157,7 +167,8 @@ replace("    fn print_version(&self) {", """
 
     fn print_version(&self) {""")
 anchor = "        if config.jit_mode && !sess.opts.output_types.should_codegen() {"
-replace(anchor, """        if config.jit_mode && sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
+replace(anchor, """        if config.jit_mode
+            && matches!(sess.opts.target_triple.to_string().as_str(), "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu")
             && matches!(sess.tls_model(),
             rustc_target::spec::TlsModel::LocalDynamic | rustc_target::spec::TlsModel::InitialExec
                 | rustc_target::spec::TlsModel::LocalExec | rustc_target::spec::TlsModel::Emulated)
@@ -168,7 +179,7 @@ replace(anchor, """        if config.jit_mode && sess.opts.target_triple.to_stri
 # The crate type can also be supplied through source attributes.
 anchor = "    fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {"
 replace(anchor, anchor + """
-        if tcx.sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
+        if matches!(tcx.sess.opts.target_triple.to_string().as_str(), "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu")
             && tcx.sess.tls_model() == rustc_target::spec::TlsModel::LocalExec
             && rustle_shared_output(tcx.crate_types())
         {
@@ -190,9 +201,9 @@ if module.count(anchor) != 1:
 aot.write_text(module.replace(anchor, """{
             use rustc_target::spec::TlsModel;
             let module = ObjectModule::new(builder);
-            if tcx.sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu" {
+            if matches!(tcx.sess.opts.target_triple.to_string().as_str(), "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu") {
                 match tcx.sess.tls_model() {
-                    TlsModel::LocalDynamic => module.rustle_local_dynamic(),
+                    TlsModel::LocalDynamic if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 => module.rustle_local_dynamic(),
                     TlsModel::InitialExec => module.rustle_initial_exec(),
                     TlsModel::LocalExec => module.rustle_local_exec(),
                     _ => module,

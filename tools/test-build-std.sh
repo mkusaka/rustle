@@ -13,7 +13,8 @@ if [[ ! -f $RUSTLE_SYSROOT/lib/rustlib/src/rust/library/Cargo.lock ]]; then
 fi
 unset CARGO_BUILD_BUILD_DIR CARGO_BUILD_TARGET CARGO_BUILD_TARGET_DIR \
       RUSTFLAGS RUSTDOCFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_ENCODED_RUSTDOCFLAGS \
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS CARGO_BUILD_RUSTFLAGS
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS \
+      CARGO_BUILD_RUSTFLAGS
 python3 - <<'PYTHON'
 from collections import Counter
 import hashlib
@@ -24,14 +25,23 @@ import subprocess
 import tempfile
 
 tools = Path(os.environ["RUSTLE_ROOT"]) / "tools"
-triple = "x86_64-unknown-linux-gnu"
-models = {
-    "global-dynamic": {b"R_X86_64_TLSGD"},
-    "local-dynamic": {b"R_X86_64_TLSLD", b"R_X86_64_DTPOFF32"},
-    "initial-exec": {b"R_X86_64_GOTTPOFF"},
-    "local-exec": {b"R_X86_64_TPOFF32"},
-    "emulated": set(),
-}
+verify = runpy.run_path(str(tools / "verify-cranelift.py"))
+triple = verify["HOST_TARGET"]
+arm = triple == verify["NATIVE"]["ARM64"]
+if arm:
+    prefix = b"R_AARCH64_"
+    kinds = runpy.run_path(str(tools / "test-cpu-cfg.py"))["ARM_TLS_MODELS"]
+    models = {name: {prefix + kind.encode() for kind in entries} for name, entries in kinds.items()}
+    print("build-std: ARM64 supports native TLS models only (emulated TLS requires x86-64)")
+else:
+    prefix = b"R_X86_64_"
+    models = {
+        "global-dynamic": {b"R_X86_64_TLSGD"},
+        "local-dynamic": {b"R_X86_64_TLSLD", b"R_X86_64_DTPOFF32"},
+        "initial-exec": {b"R_X86_64_GOTTPOFF"},
+        "local-exec": {b"R_X86_64_TPOFF32"},
+        "emulated": set(),
+    }
 native = set.union(*models.values())
 
 
@@ -56,7 +66,7 @@ def check_relocations(archive, model, *, standard=False):
                        check=True, timeout=120)
         out.seek(0)
         for line in out:
-            if b"R_X86_64_" not in line:
+            if prefix not in line:
                 continue
             if b"__emutls_get_address" in line:
                 resolver = True
@@ -73,7 +83,7 @@ def check_relocations(archive, model, *, standard=False):
 
 phase = "setup"
 try:
-    run = runpy.run_path(str(tools / "verify-cranelift.py"))["run"]
+    run = verify["run"]
     inspect = runpy.run_path(str(tools / "audit-native.py"))["_inspect"]
     with tempfile.TemporaryDirectory() as tmp:
         installed = sysroot_snapshot()
@@ -185,7 +195,7 @@ fn works() {
 }
 """)
         # The installed std is never replaced. Exercise a regular build-std
-        # baseline and the emulated rebuild, including libtest. The four
+        # baseline and, on x86-64, an emulated rebuild with libtest. The four
         # native models link against the installed std so local-exec never
         # has to be forced onto std's shared-library output.
         for model in ("default", *models):
@@ -209,7 +219,9 @@ fn works() {
                     if rebuild:
                         args.append("-Zbuild-std")
                     try:
-                        output, _ = run(root, env, args, strict=True, timeout=3600)
+                        output, row = run(root, env, args, strict=True, timeout=3600)
+                        if arm and (row["quick"] or not row["cranelift_items"]):
+                            raise RuntimeError("expected Cranelift-only ARM64 output")
                     except RuntimeError as error:
                         raise SystemExit(f"build-std: {phase}: {error}") from None
                     if expected not in output:
@@ -246,7 +258,7 @@ fn works() {
                     raise SystemExit(f"build-std: {model} missing executable outputs")
                 problems = Counter()
                 for path in archives + programs + macros:
-                    inspect(path, problems)
+                    inspect(path, problems, target=triple)
                 if problems:
                     raise SystemExit(f"build-std: {model} rejected artifacts: " + ", ".join(sorted(problems)))
                 print(f"build-std: {model} checked {len(archives)} archives and {len(programs)} executables")

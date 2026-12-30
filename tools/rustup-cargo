@@ -10,7 +10,7 @@ repo=$(realpath -e "$bundle/repo")
 globals=()
 directory=
 unstable_options=false
-script=false
+script=${CARGO_UNSTABLE_SCRIPT:-false}
 while (( $# )); do
     case "$1" in
         --locked|--offline|--frozen|--quiet|-q|--verbose|--color=*|--config=*)
@@ -72,12 +72,18 @@ while (( $# )); do
     esac
     shift
 done
+# Cargo also accepts extensionless scripts with a directory component.
+# Leave a bare command name alone even when a file of that name exists.
+direct_script=false
+if [[ $script == true && $# -gt 0 && ( $1 == *.rs || ( $1 == */* && ${1##*/} != *.* ) ) ]]; then
+    direct_script=true
+fi
 if [[ -n $directory ]]; then
     # Cargo also accepts -Zunstable-options after the subcommand. A trailing
     # program or rustc argument cannot enable a Cargo option.
     previous=
     for arg in "$@"; do
-        [[ $arg != -- && ! ( $script == true && ${1:-} == *.rs ) ]] || break
+        [[ $arg != -- && $direct_script == false ]] || break
         if [[ $arg == -Zunstable-options || ( $previous == -Z && $arg == unstable-options ) ]]; then
             unstable_options=true
         fi
@@ -118,14 +124,13 @@ if [[ -n $resident ]]; then export RUSTLE_RESIDENT="$resident"; fi
 # Never re-enter this shim via Cargo's environment, an alias or PATH.
 export CARGO="$host/bin/cargo"
 if [[ $nested == false ]]; then
+    if [[ $direct_script == true ]]; then
+        manifest=$1
+        shift
+        # Cargo treats everything after the script path as program arguments.
+        exec "$product/cargo-rustle" rustle run "${globals[@]}" "--manifest-path=$manifest" -- "$@"
+    fi
     case "${1:-}" in
-        *.rs)
-            if [[ $script == true ]]; then
-                manifest=$1
-                shift
-                # Cargo treats everything after the script path as program arguments.
-                exec "$product/cargo-rustle" rustle run "${globals[@]}" "--manifest-path=$manifest" -- "$@"
-            fi ;;
         --version|-V|-vV|version|--help|-h|help|--list|--explain|--explain=*|-Zhelp|clean)
             exec "$CARGO" "${globals[@]}" "$@" ;;
     esac

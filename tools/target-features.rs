@@ -245,6 +245,8 @@ fn rustle_print_target(
             out.push_str("Available TLS models:\n    global-dynamic\n");
             if sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu" {
                 out.push_str("    local-dynamic\n    initial-exec\n    local-exec\n    emulated\n");
+            } else if sess.opts.target_triple.to_string() == "aarch64-unknown-linux-gnu" {
+                out.push_str("    local-dynamic\n    initial-exec\n    local-exec\n");
             }
             out.push('\n');
         }

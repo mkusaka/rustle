@@ -85,6 +85,10 @@ RS
     CARGO_HOME="$tmp/script-home" proxy --offline -Zscript script.rs --help -- -Zother >script-out 2>script-log
     grep -Fxq -- '--help|--|-Zother' script-out
     grep -Fq '"backend":"cranelift"' script-log
+    cp script.rs tool
+    CARGO_UNSTABLE_SCRIPT=true CARGO_HOME="$tmp/script-home" proxy --offline ./tool arg >tool-out 2>tool-log
+    grep -Fxq arg tool-out
+    grep -Fq '"backend":"cranelift"' tool-log
     proxy --offline new --lib --vcs none consumer
     cat >>consumer/Cargo.toml <<'TOML'
 [dev-dependencies]

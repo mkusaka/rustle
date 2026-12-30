@@ -52,6 +52,10 @@ class RustupCargo(unittest.TestCase):
         self.assertEqual(self.invoke("-Z", "script", "--offline", "my app.rs", "--help", "--", "-Zother"),
                          ["cargo-rustle", "rustle", "run", "-Zscript", "--offline",
                           "--manifest-path=my app.rs", "--", "--help", "--", "-Zother"])
+        for path in ("./tool", "/tmp/tool", "dir.with.dots/tool"):
+            self.assertEqual(self.invoke("-Zscript", path, "--help"),
+                             ["cargo-rustle", "rustle", "run", "-Zscript", "--manifest-path=" + path,
+                              "--", "--help"])
         self.assertEqual(self.invoke("-Zscript", "test", "-m", "src.rs"),
                          ["cargo-rustle", "rustle", "test", "-Zscript", "-m", "src.rs"])
 
@@ -142,6 +146,8 @@ class RustupCargo(unittest.TestCase):
 
     def test_no_fallback(self):
         for args in (("--config",), ("--offline", "unknown"), ("--unknown", "build"),
+                     ("-Zscript", "tool"), ("-Zscript", "./Cargo.toml"),
+                     ("-C.", "-Zscript", "./tool", "-Zunstable-options"),
                      ("tool.rs",), ("-C.", "-Zscript", "tool.rs", "-Zunstable-options"),
                      ("-C",), ("-C", ".", "run", "--", "-Zunstable-options"),
                      ("-Zunstable-options", "-C.", "-C=.", "run"),

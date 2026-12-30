@@ -224,7 +224,10 @@ fn bare_project(
     let Some(text) = fs::read_to_string(&manifest).ok() else {
         return Ok(false);
     };
-    if !mentions_workspace(&text)
+    // A single-file package may sit beside an unrelated src/main.rs.
+    // Let Cargo identify its entry point before choosing the engine.
+    if manifest.ends_with("Cargo.toml")
+        && !mentions_workspace(&text)
         && !text.contains("[[bin]]")
         && !text.contains("[lib]")
         && !dir.join("src/lib.rs").exists()
@@ -354,21 +357,49 @@ fn enabled_bin(flags: &[String], package: &serde_json::Value, target: &serde_jso
     {
         enabled.extend(features.keys().map(String::as_str));
     }
-    // Follow only local feature edges. Cycles are legal in Cargo manifests.
+    // Follow local feature edges, including optional dependencies renamed
+    // in this package. A weak dep?/feature edge never enables the dep.
+    let mut dependencies = std::collections::HashSet::new();
+    let mut weak = std::collections::HashSet::new();
     while let Some(item) = enabled.pop() {
         let name = match item.split_once('/') {
             Some((pkg, name)) if package["name"] == pkg => name,
             _ => item,
         };
-        if active.insert(name)
-            && let Some(edges) = package["features"][name].as_array()
-        {
+        if !active.insert(name) {
+            continue;
+        }
+        if let Some(dep) = name.strip_prefix("dep:") {
+            dependencies.insert(dep);
+        } else if let Some((dep, feature)) = name.split_once('/') {
+            if let Some(dep) = dep.strip_suffix('?') {
+                weak.insert((dep, feature));
+            } else {
+                dependencies.insert(dep);
+                if package["features"].get(dep).is_some()
+                    && package["dependencies"].as_array().is_some_and(|deps| {
+                        deps.iter().any(|d| {
+                            d["optional"] == true
+                                && d["rename"].as_str().or_else(|| d["name"].as_str()) == Some(dep)
+                        })
+                    })
+                {
+                    enabled.push(dep);
+                }
+            }
+        }
+        if let Some(edges) = package["features"][name].as_array() {
             enabled.extend(edges.iter().filter_map(serde_json::Value::as_str));
         }
     }
-    required
-        .iter()
-        .all(|req| req.as_str().is_some_and(|name| active.contains(name)))
+    required.iter().all(|req| {
+        req.as_str().is_some_and(|name| {
+            active.contains(name)
+                || name
+                    .split_once('/')
+                    .is_some_and(|edge| dependencies.contains(edge.0) && weak.contains(&edge))
+        })
+    })
 }
 
 #[cfg(test)]
@@ -938,7 +969,7 @@ fn base_dir(
     let manifest = project_manifest(flags)?;
     // Single-file packages use Cargo's per-script cache. Cargo also
     // accepts the script opt-in from the environment or configuration.
-    let metadata_required = manifest.extension().is_some_and(|ext| ext == "rs")
+    let metadata_required = !manifest.ends_with("Cargo.toml")
         || env::var_os("CARGO_BUILD_BUILD_DIR").is_some()
         || configs.iter().any(|value| inline_config::directory(value))
         || clif && (configured || env::var_os("CARGO_BUILD_TARGET_DIR").is_some());
@@ -2095,6 +2126,36 @@ mod tests {
             assert_eq!(super::bare_target(&flags, &data)?, expected, "{flags:?}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn optional_dependency_feature_selection() {
+        let mut package = serde_json::json!({
+            "name": "app",
+            "dependencies": [{"name": "wire", "rename": "codec", "optional": true}],
+            "features": {
+                "codec": ["dep:codec"], "full": ["codec/json"], "weak": ["codec?/json"],
+                "activate": ["dep:codec"]
+            }
+        });
+        let enabled = |pkg: &serde_json::Value, features: &str, required: &str| {
+            super::enabled_bin(
+                &["--features".into(), features.into()],
+                pkg,
+                &serde_json::json!({"required-features": [required]}),
+            )
+        };
+        for flags in ["codec/json", "full", "app/full"] {
+            assert!(enabled(&package, flags, "codec"));
+            assert!(enabled(&package, flags, "codec/json"));
+        }
+        assert!(!enabled(&package, "weak", "codec"));
+        assert!(!enabled(&package, "weak", "codec/json"));
+        assert!(enabled(&package, "weak,codec", "codec/json"));
+        assert!(enabled(&package, "activate,weak", "codec/json"));
+        assert!(!enabled(&package, "activate", "codec"));
+        package["dependencies"][0]["optional"] = false.into();
+        assert!(!enabled(&package, "codec/json", "codec"));
     }
 
     #[test]

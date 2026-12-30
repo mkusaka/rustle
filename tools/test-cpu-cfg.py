@@ -181,7 +181,18 @@ int main(void) {
                 subprocess.run([root / "caller"], **options)
 
 
-def check_tls_exec(cmd, env):
+# AArch64 uses the same descriptor sequence for its two dynamic
+# models, including references to possibly interposable slots.
+ARM_TLSDESC = ["TLSDESC_ADR_PAGE21", "TLSDESC_LD64_LO12", "TLSDESC_ADD_LO12", "TLSDESC_CALL"]
+ARM_TLS_MODELS = {
+    "global-dynamic": ARM_TLSDESC,
+    "local-dynamic": ARM_TLSDESC,
+    "initial-exec": ["TLSIE_ADR_GOTTPREL_PAGE21", "TLSIE_LD64_GOTTPREL_LO12_NC"],
+    "local-exec": ["TLSLE_MOVW_TPREL_G2", "TLSLE_MOVW_TPREL_G1_NC", "TLSLE_MOVW_TPREL_G0_NC"],
+}
+
+
+def check_tls_exec(cmd, env, *, arm=False, runner=(), linker="gcc"):
     source = """
 #![no_std]
 #![feature(thread_local)]
@@ -222,27 +233,39 @@ int main(void) {
 }
 """)
         options = dict(cwd=folder, env=env, check=True, timeout=30)
-        gcc = ["gcc", "-fuse-ld=bfd", "-Wl,-z,text"]
-        for model, kind, addend in (("initial-exec", "GOTTPOFF", "- 4"), ("local-exec", "TPOFF32", "+ 0")):
+        gcc = [linker, "-fuse-ld=bfd", "-Wl,-z,text"]
+        if arm:
+            models = ARM_TLS_MODELS
+            prefix, addend = "R_AARCH64_", "+ 0"
+        else:
+            models = {"initial-exec": ["GOTTPOFF"], "local-exec": ["TPOFF32"]}
+            prefix = "R_X86_64_"
+        for model, kinds in models.items():
+            emit = "--emit=obj=tls.o" if arm else "--emit=obj=tls.o,asm=tls.s"
             subprocess.run([*cmd, "--edition=2024", "--crate-type=lib", "-Cpanic=abort",
                             "-Ccodegen-units=1", "-Crelocation-model=pic", f"-Ztls-model={model}",
-                            "--emit=obj=tls.o,asm=tls.s", "-"],
+                            emit, "-"],
                            cwd=folder, input=source, text=True, env=env, check=True, timeout=120)
-            subprocess.run(["as", "--64", "--fatal-warnings", "tls.s", "-o", "roundtrip.o"], **options)
-            for obj in ("tls.o", "roundtrip.o"):
+            objects = ["tls.o"]
+            if not arm:
+                addend = "- 4" if model == "initial-exec" else "+ 0"
+                subprocess.run(["as", "--64", "--fatal-warnings", "tls.s", "-o", "roundtrip.o"], **options)
+                objects.append("roundtrip.o")
+            for obj in objects:
                 relocs = subprocess.run(["readelf", "-Wrs", obj], text=True, capture_output=True, **options).stdout
-                if "TLSGD" in relocs or "__tls_get_addr" in relocs:
+                if model.endswith("-exec") and any(tag in relocs for tag in ("TLSGD", "__tls_get_addr", "TLSDESC")):
                     raise SystemExit(f"Unexpected dynamic TLS call for {model} in {obj}")
                 for symbol in ("TLS", "OTHER"):
-                    if not re.search(rf"R_X86_64_{kind} +[0-9a-fA-F]+ +{symbol} {re.escape(addend)}$", relocs, re.M):
-                        raise SystemExit(f"Unexpected {model} relocation for {symbol} in {obj}")
+                    for kind in kinds:
+                        if not re.search(rf"{prefix}{kind} +[0-9a-fA-F]+ +{symbol} {re.escape(addend)}$", relocs, re.M):
+                            raise SystemExit(f"Unexpected {model} relocation for {symbol} in {obj}")
                 link = [obj]
-                if model == "initial-exec":
-                    # A startup DSO forces an actual GOT access instead of linker relaxation.
+                if model != "local-exec":
+                    # A startup DSO forces a GOT or descriptor access instead of linker relaxation.
                     subprocess.run([*gcc, "-shared", obj, "-o", "libtlsfixture.so"], **options)
                     link = ["-Wl,-E", "-L.", "-ltlsfixture", "-Wl,-rpath,$ORIGIN"]
                 subprocess.run([*gcc, "-pthread", "-fPIC", "-pie", "caller.c", *link, "-o", "caller"], **options)
-                subprocess.run([root / "caller"], **options)
+                subprocess.run([*runner, root / "caller"], **options)
 
 
 def check_models(cmd, env):

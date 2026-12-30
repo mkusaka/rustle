@@ -149,6 +149,29 @@ class WorkspaceSelection(unittest.TestCase):
                          ["-F", "app/extra"], ["--all-features"], ["--no-default-features", "-Ffull"]):
                 self.assertTrue(bare(data, args), args)
 
+    def test_optional_dependency_feature_selection(self):
+        enabled = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["enabled_bin"]
+        package = {
+            "name": "app",
+            "dependencies": [{"name": "wire", "rename": "codec", "optional": True}],
+            "features": {"codec": ["dep:codec"], "full": ["codec/json"],
+                         "weak": ["codec?/json"], "activate": ["dep:codec"]},
+        }
+
+        def selected(features, required):
+            return enabled(["--features", features], package, {"required-features": [required]})
+
+        for features in ("codec/json", "full", "app/full"):
+            self.assertTrue(selected(features, "codec"))
+            self.assertTrue(selected(features, "codec/json"))
+        self.assertFalse(selected("weak", "codec"))
+        self.assertFalse(selected("weak", "codec/json"))
+        self.assertTrue(selected("weak,codec", "codec/json"))
+        self.assertTrue(selected("activate,weak", "codec/json"))
+        self.assertFalse(selected("activate", "codec"))
+        package["dependencies"][0]["optional"] = False
+        self.assertFalse(selected("codec/json", "codec"))
+
     def test_bare_workspace_exclusions(self):
         bare = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["bare_project"]
         with tempfile.TemporaryDirectory() as tmp:
@@ -1665,6 +1688,20 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                 self.assertTrue("script_passes ... ok" in tests.stdout)
                 missing = self.invoke("test", "-m", "src/nested.rs", "--", "-Zscript", ok=False, **env)
                 self.assertTrue("requires `-Zscript`" in missing.stderr)
+
+    def test_script_ignores_neighboring_bare_package(self):
+        self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        (self.root / "src/main.rs").write_text('#![no_main]\ncompile_error!("wrong package");')
+        for name in ("tool", "tool.rs"):
+            (self.root / name).write_text('fn main() { println!("standalone"); }')
+            for item in ("0", "1"):
+                with self.subTest(name=name, python=item):
+                    result = self.invoke("run", "-Zscript", "-m", name, RUSTLE_PYTHON=item,
+                                         CARGO_HOME=str(self.root / "cache"),
+                                         RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1")
+                    self.assertEqual(result.stdout.strip(), "standalone")
+                    self.assertFalse((self.root / "target").exists())
 
     def test_workspace_artifact_dependency(self):
         self.require_clif()

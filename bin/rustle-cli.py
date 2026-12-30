@@ -516,10 +516,12 @@ def check_clif_flags(flags, env, *, rustdoc=False):
         raise Error("Cranelift supports -Crelocation-model=default, pic, pie or static")
     if relocation == "static" and "(rustle-static-reloc-v1)" not in markers:
         raise Error("Static relocation needs a matching backend")
+    arm_tls = (option(flags, "--target") or TARGET) == "aarch64-unknown-linux-gnu"
+    exec_marker = "(rustle-aarch64-tls-exec-v1)" if arm_tls else "(rustle-tls-exec-v1)"
     if tls_model != "global-dynamic" and not (
         (tls_model == "local-dynamic" and "(rustle-tls-ld-v1)" in markers)
-        or (tls_model == "emulated" and "(rustle-emutls-v1)" in markers)
-        or (tls_model in ("initial-exec", "local-exec") and "(rustle-tls-exec-v1)" in markers)
+        or (tls_model == "emulated" and not arm_tls and "(rustle-emutls-v1)" in markers)
+        or (tls_model in ("initial-exec", "local-exec") and exec_marker in markers)
     ):
         raise Error("Unsupported TLS model for this Cranelift backend")
     if (obj or assembly) and (local_lto or dylib_lto) and "(rustle-z-output-v1)" not in markers:
@@ -1165,12 +1167,27 @@ def enabled_bin(flags, package, target):
             continue
         for item in re.split("[, ]", value):
             enabled.update((item, item.removeprefix(package["name"] + "/")))
+    optional = {d.get("rename") or d["name"] for d in package.get("dependencies", []) if d.get("optional")}
+    dependencies, weak = set(), set()
     pending = list(enabled)
     while pending:
-        for edge in features.get(pending.pop(), []):
+        name = pending.pop()
+        edges = features.get(name, [])
+        if name.startswith("dep:"):
+            dependencies.add(name[4:])
+        elif "/" in name:
+            dep, feature = name.split("/", 1)
+            if dep.endswith("?"):
+                weak.add((dep[:-1], feature))
+            else:
+                dependencies.add(dep)
+                if dep in optional and dep in features:
+                    edges = [*edges, dep]
+        for edge in edges:
             if edge not in enabled:
                 enabled.add(edge)
                 pending.append(edge)
+    enabled.update(f"{dep}/{feature}" for dep, feature in weak if dep in dependencies)
     return enabled.issuperset(required)
 
 

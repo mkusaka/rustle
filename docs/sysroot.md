@@ -269,6 +269,33 @@ python3 tools/test-rust-objects.py "$RUSTLE_HOST_ARCHIVE" target/host/bin/rustc 
   target/host/lib/rustlib/x86_64-unknown-linux-gnu/codegen-backends/librustc_codegen_cranelift-*.so
 ```
 
+### Cross-target run-pass checks
+
+On a GNU/Linux x86-64 host with the pinned ARM64 and RV64 standard
+libraries, install both cross GCC toolchains and QEMU user emulation.
+Use the same checksum-pinned Rust archive as the native run-pass suite.
+
+```bash
+plugin=target/tools/librustc_codegen_cranelift.so
+python3 tools/test-cross-ui.py "$plugin" "$RUSTLE_HOST_ARCHIVE"
+tools/test-cross-unwind.sh "$plugin" aarch64
+tools/test-cross-unwind.sh "$plugin" riscv64
+tools/test-riscv64-frame.sh "$plugin"
+```
+
+The UI driver builds the unmodified sources twice per target, with the
+stock LLVM backend and the Rustle Cranelift plugin. It checks successful
+execution and compares stdout and stderr after normalizing panic thread
+IDs. The 16 shared cases include async functions, coroutines, FFI and
+the target-specific revision of `asm/label-operand.rs`. Five more ARM64
+cases cover constants, symbol references, unwinding, register widths and
+half-precision assembly. Override `QEMU_AARCH64_LD_PREFIX` or
+`QEMU_RISCV64_LD_PREFIX` to use a different guest library directory.
+
+The separate RV64 frame test exercises wrapping arithmetic, including
+copies with larger stack frames. It checks that branch veneers cannot
+overwrite a pending stack adjustment during function entry or return.
+
 ## Shared target std and offline builds
 
 New portable builds keep the target `libstd` shared library alongside its
@@ -293,6 +320,12 @@ This starts with an empty Cargo home and a fresh target directory.
 It checks the compiler traces, dynamic loader logs and rebuilt native
 artifacts. The first compile can be slow. To use non-default directories,
 pass the host and portable directories in that order.
+
+On x86-64 and AArch64 GNU/Linux, the check exercises all four native TLS
+models against the installed sysroot. It inspects unlinked archive
+relocations before the linker can relax them and checks thread isolation
+and destructor counts at runtime. On x86-64 it also rebuilds and runs
+the standard library with emulated TLS.
 
 ## Comparing x86 intrinsics
 

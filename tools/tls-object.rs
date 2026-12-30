@@ -14,13 +14,13 @@ impl ObjectModule {
         self
     }
 
-    /// Select the x86-64 ELF initial-exec TLS sequence for this object.
+    /// Select the ELF initial-exec TLS sequence for this object.
     pub fn rustle_initial_exec(mut self) -> Self {
         self.rustle_tls = Some(RustleTls::InitialExec);
         self
     }
 
-    /// Select the x86-64 ELF local-exec TLS sequence for this object.
+    /// Select the ELF local-exec TLS sequence for this object.
     pub fn rustle_local_exec(mut self) -> Self {
         self.rustle_tls = Some(RustleTls::LocalExec);
         self
@@ -28,7 +28,7 @@ impl ObjectModule {
 }
 
 fn rustle_is_tlsgd(record: &ObjectRelocRecord) -> bool {
-    matches!(record.flags, RelocationFlags::Elf { r_type: elf::R_X86_64_TLSGD })
+    matches!(record.flags, RelocationFlags::Elf { r_type: elf::R_X86_64_TLSGD | elf::R_AARCH64_TLSDESC_ADR_PAGE21 })
 }
 
 fn rustle_relax_tls(
@@ -47,6 +47,10 @@ fn rustle_relax_tls(
     let mut out = Vec::with_capacity(relocs.len());
     let mut input = relocs.into_iter();
     while let Some(mut tls) = input.next() {
+        if matches!(tls.flags, RelocationFlags::Elf { r_type: elf::R_AARCH64_TLSDESC_ADR_PAGE21 }) {
+            rustle_relax_arm_tls(model, bytes, tls, &mut input, &mut out)?;
+            continue;
+        }
         if !rustle_is_tlsgd(&tls) {
             out.push(tls);
             continue;
@@ -127,4 +131,74 @@ fn rustle_relax_tls(
         out.push(tls);
     }
     Ok(out)
+}
+
+// AArch64 TLSDESC computes a TP-relative offset in x0. Replace its four
+// instructions without touching the subsequent MRS and ADD, the temporary
+// register, branch offsets, or unwind information.
+fn rustle_relax_arm_tls(
+    model: RustleTls,
+    bytes: &mut [u8],
+    first: ObjectRelocRecord,
+    input: &mut impl Iterator<Item = ObjectRelocRecord>,
+    out: &mut Vec<ObjectRelocRecord>,
+) -> Result<(), ModuleError> {
+    let invalid = || ModuleError::Backend(anyhow!("unexpected Cranelift AArch64 TLSDESC sequence"));
+    let start = first.offset as usize;
+    let ModuleRelocTarget::User { namespace: 1, index } = first.name else {
+        return Err(invalid());
+    };
+    if first.addend != 0 || start % 4 != 0 {
+        return Err(invalid());
+    }
+    for (offset, kind) in [
+        (4, elf::R_AARCH64_TLSDESC_LD64_LO12),
+        (8, elf::R_AARCH64_TLSDESC_ADD_LO12),
+        (12, elf::R_AARCH64_TLSDESC_CALL),
+    ] {
+        let next = input.next().ok_or_else(invalid)?;
+        if next.offset as usize != start + offset
+            || next.addend != 0
+            || !matches!(next.name, ModuleRelocTarget::User { namespace: 1, index: id } if id == index)
+            || !matches!(next.flags, RelocationFlags::Elf { r_type } if r_type == kind)
+        {
+            return Err(invalid());
+        }
+    }
+    let code = bytes.get_mut(start..start + 24).ok_or_else(invalid)?;
+    let tmp = u32::from(code[4] & 31);
+    let desc = [
+        0x90000000, 0xf9400000 | tmp, 0x91000000, 0xd63f0000 | (tmp << 5),
+        0xd53bd040 | tmp, 0x8b000000 | (tmp << 16),
+    ];
+    if tmp == 0 || tmp == 31 || code.chunks_exact(4).zip(desc).any(|(b, op)| b != op.to_le_bytes()) {
+        return Err(invalid());
+    }
+    const NOP: u32 = 0xd503201f;
+    let (ops, kinds): ([u32; 4], &[_]) = match model {
+        // adrp x0, :gottprel:symbol; ldr x0, [x0, :gottprel_lo12:symbol]
+        RustleTls::InitialExec => (
+            [0x90000000, 0xf9400000, NOP, NOP],
+            &[elf::R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21, elf::R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC],
+        ),
+        // movz x0, :tprel_g2:symbol; movk x0, :tprel_g1_nc:symbol; movk x0, :tprel_g0_nc:symbol
+        RustleTls::LocalExec => (
+            [0xd2c00000, 0xf2a00000, 0xf2800000, NOP],
+            &[elf::R_AARCH64_TLSLE_MOVW_TPREL_G2, elf::R_AARCH64_TLSLE_MOVW_TPREL_G1_NC,
+              elf::R_AARCH64_TLSLE_MOVW_TPREL_G0_NC],
+        ),
+        RustleTls::LocalDynamic => return Err(invalid()),
+    };
+    for (word, op) in code.chunks_exact_mut(4).zip(ops) {
+        word.copy_from_slice(&op.to_le_bytes());
+    }
+    for (i, &r_type) in kinds.iter().enumerate() {
+        out.push(ObjectRelocRecord {
+            offset: first.offset + 4 * i as u32,
+            name: first.name.clone(),
+            flags: RelocationFlags::Elf { r_type },
+            addend: 0,
+        });
+    }
+    Ok(())
 }

@@ -443,13 +443,20 @@ The GNU frame index and ordinary PC-relative relocations in assembly,
 instrumentation and third-party objects can still impose a 2 GiB limit.
 PIC and PIE large-model output are rejected.
 
-The default TLS model remains global-dynamic. On x86-64 GNU/Linux, use `-Ztls-model=initial-exec` for TLS available at
+The default TLS model is global-dynamic. On x86-64 and AArch64 GNU/Linux,
+use `-Ztls-model=initial-exec` for TLS available at
 process startup, including in startup-loaded shared libraries. Use
 `-Ztls-model=local-exec` only for TLS defined in the executable. Rustle rejects
 local-exec for shared-library outputs.
 
 For libraries loaded later with `dlopen`, use the default or
-`-Ztls-model=local-dynamic`. Local-dynamic resolves the current module's TLS
+`-Ztls-model=local-dynamic`. AArch64 uses the ELF TLS descriptor sequence
+(TLSDESC) for both dynamic models. Initial-exec uses a GOT entry with the
+thread-pointer offset. Local-exec materializes that offset directly.
+Check for `(rustle-aarch64-tls-exec-v1)` in the backend version before
+requesting these executable models on AArch64.
+
+On x86-64, local-dynamic resolves the current module's TLS
 base and adds the variable's offset for local and hidden definitions.
 Imported, weak and exported symbols retain global-dynamic addressing because
 they can resolve in another module.
