@@ -335,6 +335,13 @@ the same conditional flags work in profile, build-override and package
 `rustflags` arrays, for example `--config 'profile.dev.rustflags=["--cfg=project_ci"]'`.
 Compiler, linker and codegen options are outside this subset.
 
+Use `build.rustdocflags` or `target.<triple>.rustdocflags` to pass these
+conditional compilation options only to rustdoc. For example, to enable
+documentation gated by `#[cfg(docsrs)]`, run
+`cargo rustle doc --no-deps --config 'build.rustdocflags=["--cfg","docsrs"]'`.
+Cargo gives `CARGO_ENCODED_RUSTDOCFLAGS` and then `RUSTDOCFLAGS` precedence
+over these settings.
+
 Other supported keys are `build.jobs`, `build.incremental`, `build.target-dir`, `build.build-dir`, `net.offline`, `net.retry`
 and `profile.<name>.<field>`, where the field is `opt-level`, `codegen-units`,
 `debug`, `debug-assertions`, `overflow-checks`, `strip`, `split-debuginfo`, `inherits`,
@@ -680,6 +687,15 @@ branch contributes to the derivative. The backend differentiates `sqrt`, `exp`, 
 `cos`, `min`, `max`, `mul_add`, `powi`, `powf` and `copysign` through standard library intrinsics.
 For `f32` and `f64`, the backend also differentiates individual fields of
 a standard `sin_cos()` result before MIR inlining, including destructuring.
+The `is_normal` and `is_subnormal` predicates use the IEEE magnitude
+bits for `f32` and `f64`, including when the call is not inlined.
+For `clamp`, the input carries the derivative at either bound and for a
+NaN input. Outside the interval the selected bound carries it. The backend
+calls the original method, including its panic for reversed or NaN bounds.
+For `cbrt` lowered through `core`, both modes divide the seed by
+`3 * cbrt(x)²`, including on the negative real axis.
+The nightly `float_erf` methods `erf` and `erfc` use opposite derivatives
+computed from the input, even when the primal has rounded to 0 or 1.
 It also supports `hypot`, `atan2`, `atan`, `asin`, `acos`, `asinh`, `acosh`,
 `tan`, `tanh`, `sinh`, `cosh`, `ln_1p` and `exp_m1` for `f32` and
 `f64` when they lower to the standard library's C math declarations. User-defined
