@@ -82,6 +82,9 @@ exec cargo "$PIN" "$@"
         for action in ("run", "build", "test"):
             with self.subTest(action=action):
                 self.assertEqual(len(self.probes(action, "-p", "app")), 1)
+        # Preserve Cargo's lexical manifest path for both discovery steps.
+        probe, = self.probes("run", "-p", "app", "--manifest-path", "src/../Cargo.toml")
+        self.assertIn("--manifest-path src/../Cargo.toml", probe)
         # No cache persists across calls, even after changing the manifest.
         with (self.member / "Cargo.toml").open("a") as f:
             f.write('[features]\nchanged=[]\n')
@@ -91,8 +94,15 @@ exec cargo "$PIN" "$@"
         first, second = self.probes("run", "-p", "app", "--config", "build.jobs=1")
         self.assertNotIn("--config", first)
         self.assertIn("--config=build.jobs=1", second)
-        first, second = self.probes("run", "-p", "app", "--manifest-path", "src/../Cargo.toml")
-        self.assertNotEqual(first, second)
+        # A directory override changes Cargo's resolved build directory,
+        # even though the same manifest is used for target selection.
+        override = 'build.build-dir="{workspace-root}/intermediate"'
+        first, second = self.probes("run", "-p", "app", "--manifest-path", "src/../Cargo.toml",
+                                    "--config", override)
+        self.assertNotIn("--config", first)
+        self.assertIn("--config=" + override, second)
+        for probe in (first, second):
+            self.assertIn("src/../Cargo.toml", probe)
 
 
 if __name__ == "__main__":

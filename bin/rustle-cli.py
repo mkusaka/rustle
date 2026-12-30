@@ -1292,6 +1292,13 @@ def installed_defaults(env):
         env.setdefault("CARGO", str(ROOT / "bin/cargo"))
 
 
+def pin_hosted_toolchain(env):
+    if (not installed() and env.get("CARGO") and not env.get("RUSTLE_TOOLCHAIN")
+            and not env.get("RUSTC") and env.get("RUSTUP_TOOLCHAIN_SOURCE") == "default"
+            and env.get("RUSTUP_TOOLCHAIN") not in (NIGHTLY, f"{NIGHTLY}-{TARGET}")):
+        env["RUSTLE_TOOLCHAIN"] = NIGHTLY
+
+
 def configure(env, doctor=False):
     import hashlib
     import mmap
@@ -2209,11 +2216,8 @@ def plan(command, args, env, watch_inputs=None, config_files=None, watch_dirs=No
             env["RUSTLE_MODE"] = "daemon"
         command = "test" if retest else ("run" if "--run" in flags else "build")
         flags = [flag for flag in flags if flag not in ("--run", "--run-tests")]
-    auto_pin = (hosted and not installed() and env.get("CARGO") and not env.get("RUSTLE_TOOLCHAIN")
-                and not env.get("RUSTC") and env.get("RUSTUP_TOOLCHAIN_SOURCE") == "default"
-                and env.get("RUSTUP_TOOLCHAIN") not in (NIGHTLY, f"{NIGHTLY}-{TARGET}"))
-    if auto_pin:
-        env["RUSTLE_TOOLCHAIN"] = NIGHTLY
+    if hosted:
+        pin_hosted_toolchain(env)
     key = configure(env)
     cross = sorted(set(targets).intersection(CROSS_LINKERS))
     if cross:
@@ -2501,6 +2505,14 @@ def main(args):
                 cargo = env.get("CARGO") or "cargo"
                 os.execvpe(cargo, [cargo, command, *sub, arg], env)
     if command == "doctor":
+        # Doctor has no project target to classify. Explicit automatic
+        # selection uses the same hosted probe as an ordinary library.
+        if env.get("RUSTLE_OHM_MIR") != "1":
+            if env.get("RUSTLE_ENGINE") in ("", "auto") or (
+                    "RUSTLE_ENGINE" not in env and env.get("RUSTLE_CLIF_ONLY") == "1"):
+                env["RUSTLE_ENGINE"] = "cranelift"
+            if env.get("RUSTLE_ENGINE") == "cranelift":
+                pin_hosted_toolchain(env)
         configure(env, doctor=True)
         probe(env)
         return

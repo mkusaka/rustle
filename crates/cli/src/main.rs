@@ -1125,7 +1125,9 @@ fn base_dir(
     if !manifest.is_file() {
         return Ok(None);
     }
-    let manifest = manifest.canonicalize()?;
+    // Cargo discovers workspace ancestors from the supplied manifest
+    // path. Resolving a symlink here can select a different workspace.
+    let manifest = std::path::absolute(manifest)?;
     let dir = manifest.parent().unwrap();
     let nested = dir
         .ancestors()

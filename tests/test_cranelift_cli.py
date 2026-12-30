@@ -1882,6 +1882,15 @@ rustflags = ["--cfg=arm_ci"]
                                             "riscv64gc-unknown-linux-gnu"})
                 config.unlink()
 
+    def test_auto_doctor_uses_temporary_outputs(self):
+        if not self.env.get("RUSTLE_CLIF_BACKEND"):
+            self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        result = self.invoke("doctor", RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1",
+                             CARGO_TARGET_DIR="output", CARGO_BUILD_BUILD_DIR="output/intermediate")
+        self.assertIn("ELF execution: ok (42)", result.stdout)
+        self.assertFalse((self.root / "output").exists())
+
     def test_missing_target_with_another_explicit_target(self):
         if not self.env.get("RUSTLE_CLIF_BACKEND"):
             self.require_clif()
@@ -2646,6 +2655,31 @@ panic="immediate-abort"
                 self.assertIn("1 passed", result.stdout)
                 self.assertIn("1 filtered out", result.stdout)
                 self.assertIn("rustle-clif: rustdoc", result.stderr)
+
+    def test_linked_manifest_keeps_cargo_workspace(self):
+        if not self.env.get("RUSTLE_CLIF_BACKEND"):
+            self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        member = self.root / "physical/member"
+        (member / "src").mkdir(parents=True)
+        (member / "Cargo.toml").write_text(
+            '[package]\nname="linked"\nversion="0.1.0"\nedition="2021"\n[features]\nextra=[]\n')
+        (member / "src/lib.rs").write_text(
+            '#[cfg(feature="extra")]\n/// ```\n/// assert!(true);\n/// ```\npub fn selected() {}\n')
+        # The physical parent is unrelated and intentionally cannot load.
+        (member.parent / "Cargo.toml").write_text('[workspace]\nmembers=["missing"]\n')
+        (self.root / "Cargo.toml").write_text('[workspace]\nmembers=["linked"]\nresolver="2"\n')
+        (self.root / "linked").symlink_to(member, target_is_directory=True)
+        (self.root / "docs.toml").write_text('[build]\nbuild-dir="{workspace-root}/intermediate"\n')
+        for python in ("0", "1"):
+            with self.subTest(python=python):
+                result = self.invoke("test", "--doc", "--manifest-path", "linked/Cargo.toml",
+                                     "--config", "docs.toml", "--features", "extra", "--", "--list",
+                                     RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=python)
+                self.assertIn("selected", result.stdout)
+                self.assertTrue((self.root / "target/rustle").is_dir())
+                self.assertTrue((self.root / "intermediate/rustle").is_dir())
+                self.assertFalse((member.parent / "target").exists())
 
     def test_doctest_config_and_harness_args(self):
         if not self.env.get("RUSTLE_CLIF_BACKEND"):

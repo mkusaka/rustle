@@ -28,6 +28,23 @@ class WrapperTests(unittest.TestCase):
             API["wrapper"](["rustc", *flags])
             return invoke.call_args.args[1][1:]
 
+    def test_doctor_auto_selection(self):
+        seen = []
+        hooks = {"installed": lambda: False, "configure": lambda env, doctor: seen.append(env),
+                 "probe": lambda env: None}
+        base = {"CARGO": "cargo", "RUSTUP_TOOLCHAIN_SOURCE": "default"}
+        with patch.dict(API["main"].__globals__, hooks):
+            for extra, engine, pin in [
+                    ({"RUSTLE_ENGINE": "auto"}, "cranelift", NIGHTLY),
+                    ({"RUSTLE_CLIF_ONLY": "1"}, "cranelift", NIGHTLY),
+                    ({"RUSTLE_ENGINE": "auto", "RUSTLE_TOOLCHAIN": "custom"}, "cranelift", "custom"),
+                    ({"RUSTLE_ENGINE": "direct"}, "direct", None),
+                    ({"RUSTLE_OHM_MIR": "1"}, None, None), ({}, None, None)]:
+                with patch.dict(os.environ, {**base, **extra}, clear=True):
+                    API["main"](["rustle", "doctor"])
+                    self.assertEqual(seen[-1].get("RUSTLE_ENGINE"), engine)
+                    self.assertEqual(seen[-1].get("RUSTLE_TOOLCHAIN"), pin)
+
     def test_host_tools_unchanged(self):
         for flags in (["--crate-name", "build_script_build", "--crate-type", "bin"],
                       ["--crate-name", "derive", "--crate-type", "proc-macro"],
