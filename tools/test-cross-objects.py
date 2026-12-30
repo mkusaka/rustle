@@ -145,3 +145,15 @@ if {s.split()[0] for s in listing.splitlines()[1:] if s.strip()} - {"native"} !=
 check_cfg("aarch64-unknown-linux-gnu", {"fp16", "lse"}, {"dotprod", "i8mm"},
           "-Ctarget-cpu=apple-m2", "-Ctarget-feature=-dotprod,-i8mm")
 check("aarch64-unknown-linux-gnu", b"unsupported AArch64 target CPU", "-Ctarget-cpu=has_lse")
+
+for target, expected in (
+    ("aarch64-unknown-linux-gnu", ("elf", 2, 1, 0, 0, 183, 0)),
+    ("aarch64-apple-darwin", ("mach64", "0c00000100000000", 1)),
+    ("aarch64-pc-windows-msvc", ("coff", "64aa")),
+):
+    check(target, expected, source=matrix["SOURCE"] + b"""
+unsafe extern "C" { fn sink(first: i32, ...) -> u64; }
+#[unsafe(no_mangle)] pub extern "C" fn send(n: i32, d: f64) -> u64 {
+    unsafe { sink(1, d, n, 3i32) }
+}
+""")

@@ -1,0 +1,127 @@
+"""Lower Linux and Darwin AArch64 VaList definitions and scalar va_arg reads."""
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1]) / "src"
+
+
+def inject(file, old, new):
+    path = root / file
+    text = path.read_text()
+    if text.count(old) != 1:
+        raise SystemExit("Unexpected AArch64 va_list anchor in " + file)
+    path.write_text(text.replace(old, new))
+
+
+# The AArch64 emitter does not support a zero-byte StructArgument. Its
+# linkage frame puts x29 and x30 immediately below the incoming SP.
+anchor = "    let preserve_frame_pointer = sess.target.arch == rustc_target::spec::Arch::X86_64"
+inject("lib.rs", anchor, anchor + """
+        || (sess.target.arch == Arch::AArch64 && (sess.target.os == Os::Linux || sess.target.is_like_darwin))""")
+
+anchor = "fn prepare_va_list(fx: &mut FunctionCx<'_, '_, '_>) -> (usize, usize, bool) {"
+inject("abi/mod.rs", anchor, anchor + """
+    if fx.tcx.sess.target.arch == Arch::AArch64 && fx.fn_abi.conv == CanonAbi::C
+        && fx.pointer_type == types::I64 && fx.tcx.sess.target.endian == rustc_abi::Endian::Little
+        && !crate::rustle_softfloat(fx.tcx.sess)
+        && (fx.tcx.sess.target.is_like_darwin || fx.tcx.sess.target.os == rustc_target::spec::Os::Linux)
+    {
+        let (gp, fp, _) = rustle_aarch64_va_layout(fx);
+        if !fx.tcx.sess.target.is_like_darwin {
+            let sig = &mut fx.bcx.func.signature;
+            sig.params.extend((gp..8).map(|_| AbiParam::new(types::I64)));
+            sig.params.extend((fp..8).map(|_| AbiParam::new(types::I64X2)));
+        }
+        return (gp, fp, false);
+    }""")
+anchor = "    // SysV's save area contains six 8-byte GPR slots and eight 16-byte"
+inject("abi/mod.rs", anchor, """
+    if fx.tcx.sess.target.arch == Arch::AArch64 {
+        let (_, _, stack) = rustle_aarch64_va_layout(fx);
+        let base = place.to_ptr().get_addr(fx);
+        let flags = MemFlagsData::trusted();
+        let frame = fx.bcx.ins().get_frame_pointer(types::I64);
+        let cursor = fx.bcx.ins().iadd_imm_u(frame, 16 + stack);
+        fx.bcx.ins().store(flags, cursor, base, 0);
+        if fx.tcx.sess.target.is_like_darwin {
+            assert_eq!(place.layout().size.bytes(), 8);
+            return;
+        }
+        assert_eq!(place.layout().size.bytes(), 32);
+        let area = fx.create_stack_slot(192, 16).get_addr(fx);
+        for offset in (gp..8).map(|i| 8 * i).chain((fp..8).map(|i| 64 + 16 * i)) {
+            fx.bcx.ins().store(flags, params.next().unwrap(), area, offset as i32);
+        }
+        for (i, used, end, size) in [(0, gp, 64, 8), (1, fp, 192, 16)] {
+            let top = fx.bcx.ins().iadd_imm_u(area, end);
+            let offs = fx.bcx.ins().iconst(types::I32, (used as i64 - 8) * size);
+            fx.bcx.ins().store(flags, top, base, 8 + i * 8);
+            fx.bcx.ins().store(flags, offs, base, 24 + i * 4);
+        }
+        return;
+    }
+""" + anchor)
+
+with (root / "abi/mod.rs").open("a") as out:
+    out.write("""
+
+fn rustle_aarch64_va_layout(fx: &FunctionCx<'_, '_, '_>) -> (usize, usize, i64) {
+    let (mut gp, mut fp, mut stack) = (0, 0, 0u64);
+    for arg in fx.fn_abi.args.iter() {
+        if !matches!(arg.mode, PassMode::Direct(_) | PassMode::Ignore) {
+            fx.tcx.dcx().span_fatal(fx.mir.span, "unsupported AArch64 variadic fixed argument");
+        }
+        for arg in arg.get_abi_param(fx.tcx) {
+            let ty = arg.value_type;
+            let bank = match ty {
+                types::F32 | types::F64 => &mut fp,
+                types::I8 | types::I16 | types::I32 | types::I64 => &mut gp,
+                _ => fx.tcx.dcx().span_fatal(fx.mir.span, "unsupported AArch64 variadic fixed type"),
+            };
+            if *bank < 8 {
+                *bank += 1;
+            } else {
+                let bytes = if fx.tcx.sess.target.is_like_darwin { u64::from(ty.bytes()) } else { 8 };
+                stack = stack.next_multiple_of(bytes) + bytes;
+            }
+        }
+    }
+    (gp, fp, stack.next_multiple_of(8) as i64)
+}
+""")
+
+path = root / "intrinsics/mod.rs"
+old = path.read_text().split("        sym::va_arg => {", 1)[1].split("\n        }", 1)[0]
+start, old_impl = old.split("            if fx.tcx.sess.target.arch != Arch::X86_64", 1)
+inject("intrinsics/mod.rs", old, start + """
+            let spec = &fx.tcx.sess.target;
+            if spec.arch == Arch::AArch64 && fx.pointer_type == types::I64
+                && spec.endian == rustc_abi::Endian::Little && !crate::rustle_softfloat(fx.tcx.sess)
+                && (spec.os == Os::Linux || spec.is_like_darwin || spec.is_like_windows) {
+                let Some(ty @ (types::I32 | types::I64 | types::F64)) = ty else {
+                    fx.tcx.dcx().span_fatal(source_info.span, "unsupported AArch64 va_arg type");
+                };
+                let base = ap.load_scalar(fx);
+                let flags = MemFlagsData::trusted();
+                let stack = fx.bcx.ins().load(types::I64, flags, base, 0);
+                let next = fx.bcx.ins().iadd_imm_u(stack, 8);
+                let (address, next) = if spec.os == Os::Linux {
+                    let (top, field, stride) = if ty == types::F64 { (16, 28, 16) } else { (8, 24, 8) };
+                    let cursor = fx.bcx.ins().load(types::I32, flags, base, field);
+                    let limit = fx.bcx.ins().load(types::I64, flags, base, top);
+                    let in_reg = fx.bcx.ins().icmp_imm_s(IntCC::SignedLessThan, cursor, 0);
+                    let offset = fx.bcx.ins().sextend(types::I64, cursor);
+                    let reg = fx.bcx.ins().iadd(limit, offset);
+                    let advanced = fx.bcx.ins().iadd_imm_u(cursor, stride);
+                    let advanced = fx.bcx.ins().select(in_reg, advanced, cursor);
+                    fx.bcx.ins().store(flags, advanced, base, field);
+                    (fx.bcx.ins().select(in_reg, reg, stack), fx.bcx.ins().select(in_reg, stack, next))
+                } else {
+                    (stack, next)
+                };
+                let value = fx.bcx.ins().load(ty, MemFlagsData::new().with_notrap(), address, 0);
+                fx.bcx.ins().store(flags, next, base, 0);
+                ret.write_cvalue(fx, CValue::by_val(value, ret.layout()));
+            } else {
+                if fx.tcx.sess.target.arch != Arch::X86_64""" + old_impl.replace("\n", "\n    ") + """
+            }""")
