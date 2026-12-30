@@ -100,6 +100,7 @@ export CARGO_ENCODED_RUSTFLAGS
 # Patch private copies of core and compiler-builtins only.
 python3 - "$src" "$tmp/library" "$repo/tools/stage-build-std.py" <<'STAGE'
 from pathlib import Path
+import os
 import runpy
 import shutil
 import sys
@@ -121,7 +122,12 @@ simd = Path("portable-simd/crates/core_simd/src/vendor/x86.rs")
 if not (dst / simd).is_file() or not (dst / simd).samefile(src / simd):
     raise SystemExit("Missing staged core_simd x86 vendor module")
 patches["patch_unit"](dst / unit)
-patches["patch_outline"](dst / patches["OUTLINE"])
+# stage-ohm-library.py already patched the pinned 1.100 implementation.
+outline = dst / patches["OUTLINE"]
+if os.environ.get("RUSTLE_OHM_STD_SEED"):
+    patches["patch_ohm_outline"](outline, verify=True)
+else:
+    patches["patch_outline"](outline)
 STAGE
 cd "$tmp/library"
 # Optimizing the proc_macro bridge takes several minutes on debug Cranelift.

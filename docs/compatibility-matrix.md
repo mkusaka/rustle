@@ -477,6 +477,14 @@ the stack. Rustle rejects that case, unnamed quads, and variadic calls
 with half or bfloat16 parameters. The probe also checks that unsupported
 signatures produce a diagnostic and no object file.
 
+The Windows ARM64 variadic SIMD probe checks 64- and 128-bit named
+vectors on those three targets. It includes integer lanes of every
+width from 8 to 64 bits, plus binary16, binary32 and binary64 lanes.
+Vectors and named scalar quads share the eight SIMD registers.
+Each target runs 306 LLVM controls and 612 mixed calls at O0 and again
+at O3. It checks that Rustle rejects a ninth SIMD argument, unnamed
+vectors and homogeneous vector records.
+
 The quad-precision probe uses eleven AArch64 targets. It checks
 named f16, f64 and f128 arguments followed by variadic values, including
 f128 across the register and stack boundary. Linux GNU and musl each

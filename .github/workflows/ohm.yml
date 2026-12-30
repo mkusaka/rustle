@@ -9,6 +9,8 @@ on:
       - 'tests/test_ohm*.py'
       - tools/host-seed.sh
       - tools/bootstrap-host.sh
+      - tools/build-sysroot.sh
+      - tools/stage-build-std.py
       - tools/stage-codegen.py
       - tools/audit-native.py
 permissions:

@@ -108,4 +108,7 @@ done
 bash "$repo/tools/test-cross-install.sh"
 "$repo/tools/test-cross-nextest.sh"
 python3 "$repo/tools/test-cross-watch.py"
+if [[ $arch != s390x ]]; then
+    python3 "$repo/tools/test-cross-collectors.py"
+fi
 "$repo/tools/test-cross-build-std.sh" "$root"

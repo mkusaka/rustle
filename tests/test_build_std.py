@@ -41,6 +41,26 @@ version = "2.1.0"
 source = "registry"
 ''')
 
+    def test_ohm_outline_is_patched_once_and_verified_during_bootstrap(self):
+        outline = self.host / self.outline
+        outline.write_text("\n".join(" " * 20 + line for line in (
+            '"ccmp   x1, x17, #0, eq",', '"bne    1f",',
+            'concat!(stxp!($ordering), " w15, x2, x3, [x4]"),',
+            '"cbnz   w15, 0b",', '"1:",', '"ret",',
+        )))
+        patch = patches["patch_ohm_outline"]
+        with self.assertRaises(SystemExit):
+            patch(outline, verify=True)
+        patch(outline)
+        staged = outline.read_bytes()
+        patch(outline, verify=True)
+        self.assertEqual(outline.read_bytes(), staged)
+        with self.assertRaises(SystemExit):
+            patch(outline)
+        outline.write_bytes(staged.replace(b"stxp   w15, x0, x1", b"stxp   w15, x2, x3"))
+        with self.assertRaises(SystemExit):
+            patch(outline, verify=True)
+
     def test_paths_stay_in_standard_library_workspace(self):
         vendor = self.library / "vendor/example-2.1.0"
         (self.host / vendor).mkdir(parents=True)

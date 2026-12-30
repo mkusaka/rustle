@@ -252,7 +252,9 @@ def package_target(flags, install_dir, configured, *, manifest=None):
     if selecting_members(flags):
         return None
     data = manifest if manifest is not None else target_manifest(selection_manifest(flags, install_dir)) or {}
-    if isinstance(data.get("workspace"), dict) and "default-members" in data["workspace"]:
+    # Cargo install --path selects the package at that path, even when
+    # workspace.default-members excludes the root package.
+    if install_dir is None and isinstance(data.get("workspace"), dict) and "default-members" in data["workspace"]:
         return None
     return member_target(data, configured)
 
@@ -1831,10 +1833,14 @@ def selection_graph_flags(flags):
             yield arg
 
 
+def package_list(arg):
+    return arg == "--list" or bool(re.fullmatch(r"-[qv]*l[qvl]*", arg))
+
+
 def verifies_package(flags):
     # File lists and unverified archives need no dependency graph.
     for index, arg in enumerate(flags):
-        if arg in ("--no-verify", "--list") or re.match(r"-[qvr]*l", arg):
+        if arg == "--no-verify" or package_list(arg):
             return False
         if ((arg == "--package" or re.fullmatch(r"-[qvr]*p", arg))
                 and (index + 1 == len(flags) or flags[index + 1].startswith("-"))):
@@ -2756,11 +2762,12 @@ def plan(command, args, env, watch_inputs=None, config_files=None, workspace=Non
         index = flags.index("--target-dir")
         del flags[index:index + 2]
     flags = [f for f in flags if not f.startswith("--target-dir=")]
-    # Stock Cargo indexes runners by requested target. A forced-target
-    # can change the only selected platform even with an explicit target.
+    # Cargo uses the requested target for runners and install records.
+    # A forced-target can change it even with an explicit --target.
     if (package_triple and len(requested_targets) == 1
             and (TARGET if package_triple == "host-tuple" else package_triple) not in requested_targets
-            and (command in ("run", "test", "bench") or nextest or retest or command == "watch" and "--run" in flags)):
+            and (command in ("run", "test", "bench", "install") or nextest or retest
+                 or command == "watch" and "--run" in flags)):
         explicit_target = False
         for i, arg in enumerate(flags):
             if arg.startswith("--target="):
@@ -2993,16 +3000,16 @@ def main(args):
             raise CargoUsageError("could not change to requested directory") from exc
     env = os.environ.copy()
     installed_defaults(env)
-    if command == "install":
+    if command in ("install", "package"):
         # Force list mode before forwarding options. A command after -- or
         # a value ending in --list must never turn a build into a query.
         for index, arg in enumerate(rest):
             if arg == "--":
                 break
-            if arg == "--list":
+            if arg == "--list" or (command == "package" and package_list(arg)):
                 cargo = env.get("CARGO") or "cargo"
                 del rest[index]
-                os.execvpe(cargo, [cargo, "install", "--list", *rest], env)
+                os.execvpe(cargo, [cargo, command, arg, *rest], env)
     if command in ("metadata", "locate-project", "tree", "pkgid", "vendor", "fetch", "generate-lockfile",
                    "info", "config", "read-manifest", "verify-project",
                    "new", "init", "add", "remove", "update", "uninstall"):

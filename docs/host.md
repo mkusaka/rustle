@@ -800,11 +800,16 @@ Cargo verbosity settings as `--cargo-quiet` or `--cargo-verbose` and keeps
 nextest options and test filters separate.
 `cargo +rustle package` verifies the extracted crate with Rustle and writes
 the archive under `target/rustle/<cache-key>/package/` by default.
+To inspect the file list before building the backend, use
+`cargo +rustle package --list` or `cargo rustle package -l`.
 
 Use `cargo +rustle install --path . --root ./local` to build a local
 executable with Rustle and install it under `./local/bin`. Cargo reads
 target configuration from the package directory. The launcher accepts
-a single local path and rejects Git and registry installs.
+a single local path and rejects Git and registry installs. A workspace
+root package keeps its own target settings for installation even when
+`workspace.default-members` lists only other packages. The target in
+Cargo's installation record reflects a package's `forced-target`.
 Inspect that installation with `cargo +rustle install --list --root ./local`
 and remove a package with `cargo +rustle uninstall --root ./local NAME`.
 

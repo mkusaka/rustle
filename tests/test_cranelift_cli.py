@@ -38,6 +38,8 @@ class WorkspaceSelection(unittest.TestCase):
                     self.assertIsNone(package([*args, arg], None, False))
                 manifest.write_text(text + "[workspace]\ndefault-members=['other']\n")
                 self.assertIsNone(package(args, None, False))
+                self.assertEqual(package([], manifest.parent, False), target)
+                self.assertEqual(package([], manifest.parent, True), target if forced else None)
 
     def test_fix_graph_options(self):
         project = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["selection_graph_flags"]

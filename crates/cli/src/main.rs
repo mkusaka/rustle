@@ -582,6 +582,13 @@ fn selection_graph_flags(action: &str, flags: &[String]) -> Result<Vec<String>> 
     Ok(result)
 }
 
+fn package_list(arg: &str) -> bool {
+    arg == "--list"
+        || arg.strip_prefix('-').is_some_and(|cluster| {
+            cluster.contains('l') && cluster.bytes().all(|b| matches!(b, b'v' | b'q' | b'l'))
+        })
+}
+
 // Resolve exact Cargo roots, including package specs, exclusions, workspace
 // default members and forced targets. An ordinary workspace needs no graph.
 fn workspace_platforms(
@@ -597,8 +604,8 @@ fn workspace_platforms(
     // unverified archives must never trigger a dependency graph probe.
     let verifying = action == "package"
         && !flags.iter().enumerate().any(|(i, arg)| {
-            matches!(arg.as_str(), "--no-verify" | "--list")
-                || short_value(arg, 'l').is_some()
+            arg == "--no-verify"
+                || package_list(arg)
                 || ((arg == "--package" || short_value(arg, 'p') == Some(""))
                     && flags.get(i + 1).is_none_or(|value| value.starts_with('-')))
         });
@@ -2075,6 +2082,19 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
     }
     let (flags, tail) = command.split_at(split);
     let flags = utf8_args(flags)?;
+    // Put list mode before any option that could consume the token as a
+    // value. A verified package must always go through the compiler wrapper.
+    if action == "package"
+        && let Some(index) = flags.iter().position(|arg| package_list(arg))
+    {
+        return Err(query_cargo()?
+            .arg("package")
+            .arg(&command[index])
+            .args(&command[1..index])
+            .args(&command[index + 1..])
+            .exec()
+            .into());
+    }
     // Consult only Cargo options. The executable may have its own --help.
     if (action == "nextest" && matches!(flags.get(1).map(String::as_str), Some("-V" | "--version")))
         || flags.iter().any(|arg| {

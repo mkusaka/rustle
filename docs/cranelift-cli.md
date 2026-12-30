@@ -1690,6 +1690,19 @@ python3 tools/coverage.py --source-root . --level branch -o coverage.info -- car
 python3 tools/coverage.py --source-root . --level condition --format json -o spans.json -- cargo +rustle test --offline
 ```
 
+For GNU/Linux cross runs, the coverage, native trace and PGO runners
+compile their collector with the target GCC. They read Cargo's
+`--target` option before the workload's `--`, then fall back to
+`CARGO_BUILD_TARGET`. If you select the target in a Cargo configuration
+file, repeat it explicitly here. Use one architecture per run and
+configure the Cargo runner for that target. For example, with QEMU and
+the RV64GC GNU cross toolchain installed, run the following command.
+
+```sh
+export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER="qemu-riscv64 -L /usr/riscv64-linux-gnu"
+python3 tools/coverage.py --source-root . --level branch -o rv.info -- cargo +rustle run --target riscv64gc-unknown-linux-gnu
+```
+
 The default `block` level records code regions and function entries.
 `branch` adds true and false outcomes. `condition` also measures the last
 operand in expressions such as `let enabled = a && b;`. If `a` is false,
@@ -1736,8 +1749,9 @@ running from another directory.
 
 ## Native function tracing
 
-With a matching portable x86-64 GNU/Linux host, run from the checkout
-and choose a fresh trace path.
+With a matching portable GNU/Linux host, run from the checkout and
+choose a fresh trace path. The [cross-run instructions](#native-source-coverage)
+also apply to native function tracing.
 
 ```bash
 python3 tools/xray.py -o trace.json -- cargo +rustle test --offline --manifest-path examples/hosted/Cargo.toml

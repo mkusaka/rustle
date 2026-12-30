@@ -36,7 +36,7 @@ def patched_manifest(source):
 OUTLINE = Path("compiler-builtins/compiler-builtins/src/aarch64_outline_atomics.rs")
 
 
-def patch_ohm_outline(source):
+def patch_ohm_outline(source, *, verify=False):
     # Ohm 1.100 uses a naked assembly implementation with the original
     # expected value saved in x16:x17. Validate mismatches just as we do
     # in the nightly compiler-builtins implementation below.
@@ -47,15 +47,17 @@ def patch_ohm_outline(source):
                     "ret","""
     branch = '''"ccmp   x1, x17, #0, eq",
                     "bne    1f",'''
-    if text.count(anchor) != 1 or text.count(branch) != 1:
-        raise SystemExit("Unexpected Ohm AArch64 CAS16 fallback")
-    source.write_text(text.replace(anchor, """                    concat!(stxp!($ordering), " w15, x2, x3, [x4]"),
+    patched = """                    concat!(stxp!($ordering), " w15, x2, x3, [x4]"),
                     "cbnz   w15, 0b",
                     "ret",
                     "1:",
                     "stxp   w15, x0, x1, [x4]",
                     "cbnz   w15, 0b",
-                    "ret","""))
+                    "ret","""
+    if text.count(branch) != 1 or text.count(patched if verify else anchor) != 1:
+        raise SystemExit("Unexpected Ohm AArch64 CAS16 fallback")
+    if not verify:
+        source.write_text(text.replace(anchor, patched))
 
 
 def patch_outline(source):

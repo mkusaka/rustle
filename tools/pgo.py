@@ -1,4 +1,4 @@
-"""Train or apply a native Rustle basic block profile on x86-64 or AArch64 GNU/Linux."""
+"""Train or apply a native Rustle basic block profile on x86-64, AArch64 or RV64 GNU/Linux."""
 import argparse
 from collections import Counter
 import hashlib
@@ -23,7 +23,7 @@ def merge(folder, output):
 
 
 def main():
-    from native_flags import counter_flags, instrument
+    from native_flags import collector_compiler, counter_flags, instrument
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("generate", "use"))
@@ -42,7 +42,7 @@ def main():
         env = dict(os.environ, CARGO_INCREMENTAL="0")
         if generate:
             collector = folder / "collector.o"
-            subprocess.run(["gcc", "-DRUSTLE_PGO", "-fPIC", "-c",
+            subprocess.run([collector_compiler(args.command), "-DRUSTLE_PGO", "-fPIC", "-c",
                             Path(__file__).with_name("native-coverage.c"), "-o", collector],
                            check=True)
             flags.extend(["-Cprofile-generate", *counter_flags(collector)])

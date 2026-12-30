@@ -40,3 +40,40 @@ for cli in "$RUSTLE_ROOT/crates/cli/target/debug/cargo-rustle" "$RUSTLE_ROOT/bin
     test ! -e "$prefix/bin/install_probe"
     echo "$PROBE_ARCH ${cli##*/} installed, ran and removed local executable"
 done
+
+# A local install always selects the root package at --path.
+mkdir -p ../install-ws/{src,member/src}
+cp "../local app/src/main.rs" ../install-ws/src/
+printf '[package]\nname="member"\nversion="0.1.0"\nedition="2024"\n' >../install-ws/member/Cargo.toml
+echo 'fn main() {}' >../install-ws/member/src/main.rs
+for key in default-target forced-target; do
+    cat >../install-ws/Cargo.toml <<TOML
+cargo-features = ["per-package-target"]
+[package]
+name = "workspace_app"
+edition = "2024"
+version = "0.1.0"
+$key = "$PROBE_TARGET"
+[workspace]
+members = ["member"]
+default-members = ["member"]
+TOML
+    flags=()
+    if [[ $key == forced-target ]]; then flags+=(--target host-tuple); fi
+    for cli in "$RUSTLE_ROOT/crates/cli/target/debug/cargo-rustle" "$RUSTLE_ROOT/bin/rustle-cli.py"; do
+        prefix="$key ${cli##*/}"
+        "$cli" rustle install --offline --debug --path ../install-ws --root "$prefix" "${flags[@]}" \
+            >stdout 2>log || { cat log >&2; exit 1; }
+        test "$("${run[@]}" "$prefix/bin/workspace_app")" = "$PROBE_ARCH"
+        python3 - "$prefix/.crates2.json" "$PROBE_TARGET" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+record, = json.loads(Path(sys.argv[1]).read_text())["installs"].values()
+assert record["target"] == sys.argv[2], record
+PY
+        "$cli" rustle uninstall --offline --root "$prefix" workspace_app
+        test ! -e "$prefix/bin/workspace_app"
+    done
+done

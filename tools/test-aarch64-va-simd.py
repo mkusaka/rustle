@@ -10,8 +10,8 @@ mixed = h["mixed"]
 TAIL = 0x7ff8000034567890
 
 
-def vectors():
-    src = ["#![feature(repr_simd, simd_ffi, f16)]\n" + h["PRELUDE"]]
+def vectors(windows=False):
+    src = ["#![feature(repr_simd, simd_ffi, f16, f128)]\n" + h["PRELUDE"]]
     cases = []
     elements = ("u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f16", "f32", "f64")
     for elt, width in product(elements, (64, 128)):
@@ -22,11 +22,24 @@ def vectors():
         values = [word, word ^ 0xff, TAIL]
         # Test the last register and the first spill for each lane type.
         prefix = (1, 7, 8, 9, 10) if elt in ("u8", "u32", "f32") else (8, 9)
-        for gp, fp in product((7, 9), prefix):
+        if windows:
+            # The Windows save area can only be walked as a contiguous
+            # list when all named vectors remain in SIMD registers.
+            prefix = (1, 7, 8) if elt in ("u8", "u32", "f32") else (8,)
+        for gp, fp in product((0, 7, 9) if windows else (7, 9), prefix):
             key = f"{ty}_{gp}_{fp}"
             fields = [f"g{i}:u64" for i in range(gp)] + [f"f{i}:{ty}" for i in range(fp)]
+            inputs = ["word"] * gp + ["first"] * (fp - 1) + ["value", "tail", "last"]
+            extra = ""
+            payload = values
+            if windows and gp == fp == 7:
+                # A quad and seven vectors exactly fill v0..v7.
+                fields.insert(gp, "q:f128")
+                inputs.insert(gp, "quad")
+                extra = "quad:f128,"
+                payload = values + [0x4001000000000000123456789abcdef0]
             sig = ", ".join(fields)
-            args = ", ".join(["word"] * gp + ["first"] * (fp - 1) + ["value", "tail", "last"])
+            args = ", ".join(inputs)
             for result, expr, register, expected in (
                 (ty, f"f{fp - 1}", f"f{width}", values[1]),
                 ("f64", "tail", "f64", TAIL),
@@ -36,7 +49,7 @@ def vectors():
                 src.append(f"""
 #[unsafe(no_mangle)] pub unsafe extern "C" fn {sender}(
     sink: unsafe extern "C" fn({sig}, ...) -> {result}, word:u64, last:u64,
-    first:{ty}, value:{ty}, tail:f64,
+    first:{ty}, value:{ty}, tail:f64,{extra}
 ) -> {result} {{ unsafe {{ sink({args}) }} }}
 #[unsafe(no_mangle)] pub unsafe extern "C" fn {recv}({sig},mut ap:...)->{result}{{
     let tail:f64=unsafe{{va_arg(&mut ap)}};
@@ -44,8 +57,39 @@ def vectors():
     {expr}
 }}
 """)
-                cases.append((sender, recv, values, register, expected))
+                cases.append((sender, recv, payload, register, expected))
     return "\n".join(src).encode(), cases
+
+
+def check_windows(compiler, plugin, target):
+    reject = runpy.run_path(str(Path(__file__).with_name("test-aarch64-va-half.py")))["reject"]
+    # Include one-lane vectors, which CLIF carries as scalar F64.
+    for elt, count in (("u32", 2), ("u32", 4), ("u64", 1), ("f64", 1)):
+        prelude = "#![feature(repr_simd, simd_ffi, f128)]\n" + h["PRELUDE"] + f"""
+#[repr(simd)] pub struct V([{elt}; {count}]);
+impl Copy for V {{}}
+#[repr(C)] pub struct Pair(V, V);
+"""
+        for fields, args in (
+            (["u64"], ["word", "v"]),
+            (["V"] * 9, ["v"] * 9 + ["word"]),
+            (["f128"] + ["V"] * 8, ["0.0"] + ["v"] * 8 + ["word"]),
+            (["Pair"], ["Pair(v, v)", "word"]),
+        ):
+            sig = ", ".join(f"p{i}:{t}" for i, t in enumerate(fields))
+            send = prelude + f"""
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn send(sink: unsafe extern "C" fn({sig}, ...) -> u64, v:V, word:u64) -> u64 {{
+    unsafe {{ sink({", ".join(args)}) }}
+}}
+"""
+            reject(compiler, plugin, target, send, b"unsupported AArch64 variadic argument class")
+            if fields != ["u64"]:
+                read = prelude + f"""
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn read({sig}, mut ap: ...) -> u64 {{ unsafe {{ va_arg(&mut ap) }} }}
+"""
+                reject(compiler, plugin, target, read, b"unsupported Windows ARM64 fixed parameter")
 
 
 def main(compiler, plugin):
@@ -54,9 +98,13 @@ def main(compiler, plugin):
     targets = (
         "aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl", "aarch64-unknown-freebsd",
         "aarch64-apple-darwin", "aarch64-apple-ios-sim",
+        "aarch64-pc-windows-msvc", "aarch64-pc-windows-gnullvm", "aarch64-uwp-windows-msvc",
     )
-    source, cases = vectors()
     for target, level in product(targets, (0, 3)):
+        windows = "windows" in target
+        if windows and level == 0:
+            check_windows(compiler, plugin, target)
+        source, cases = vectors(windows)
         flag = f"-Copt-level={level}"
         stock = mixed["compile_code"](compiler, objdump, target, "llvm", source, flag)
         rustle = mixed["compile_code"](compiler, objdump, target, plugin, source, flag)

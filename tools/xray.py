@@ -177,7 +177,7 @@ def main():
             parser.error(str(error))
         return
 
-    from native_flags import instrument
+    from native_flags import collector_compiler, instrument
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command or args.o.exists():
         parser.error("provide a test or run command and a fresh output path")
@@ -188,7 +188,7 @@ def main():
         collector = root / "trace.o"
         raw = root / "events"
         raw.touch(mode=0o600)
-        subprocess.run(["gcc", "-fPIC", "-O2", "-c", Path(__file__).with_suffix(".c"),
+        subprocess.run([collector_compiler(command), "-fPIC", "-O2", "-c", Path(__file__).with_suffix(".c"),
                         "-o", collector], check=True)
         flags = ["--cfg=rustle_native_trace", f"-Clink-arg={collector}"]
         env = dict(os.environ, RUSTLE_TRACE_FILE=str(raw))

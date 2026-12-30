@@ -34,11 +34,12 @@ path.write_text(head + """
                 if fn_abi.args.iter().enumerate().any(|(i, a)| {
                     !rustle_va_supported(fx.tcx, a, i < fn_abi.fixed_count as usize)
                 })
-                    || (windows && abi_params.iter().filter(|p| p.value_type == types::F128).count() > 8)
+                    || (windows && abi_params.iter().filter(|p| rustle_windows_simd_slot(p.value_type)).count() > 8)
                     || abi_params.iter().enumerate().any(|(i, p)| !(matches!(p.value_type,
                         types::I8 | types::I16 | types::I32 | types::I64 | types::I128 | types::F32 | types::F64)
-                        // rustle_va_supported limits Windows quads to named scalars.
-                        || (windows && p.value_type == types::F128)
+                        // Windows accepts named scalar quads and direct
+                        // short vectors only while the SIMD bank fits.
+                        || (windows && rustle_windows_simd_slot(p.value_type))
                         // Darwin uses the ordinary FP bank for the named
                         // prefix. Keep wide and half carriers out of the
                         // unnamed suffix, which uses integer stack slots.
