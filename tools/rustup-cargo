@@ -37,7 +37,11 @@ while (( $# )); do
 done
 case "${1:-}" in
     rustle) shift ;;
-    --version|-V|-vV|version|--help|-h|help|metadata|locate-project|tree|fetch|generate-lockfile|clean|new|init|pkgid)
+    rm)
+        # Do not resolve a user-defined alias outside the Rustle build path.
+        shift
+        exec "$CARGO" "${globals[@]}" remove "$@" ;;
+    --version|-V|-vV|version|--help|-h|help|metadata|locate-project|tree|fetch|generate-lockfile|clean|new|init|pkgid|add|remove|update)
         exec "$CARGO" "${globals[@]}" "$@" ;;
 esac
 case "${1:-}" in

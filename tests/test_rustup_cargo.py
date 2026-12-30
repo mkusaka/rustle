@@ -43,6 +43,13 @@ class RustupCargo(unittest.TestCase):
                 self.assertEqual(self.invoke("--offline", command, "example"),
                                  ["cargo", "--offline", command, "example"])
 
+    def test_dependency_commands(self):
+        for cmd, args in (("add", ["--path", "../library"]), ("update", ["-p", "library"]),
+                          ("remove", ["library"]), ("rm", ["library"])):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.invoke("--offline", cmd, *args),
+                                 ["cargo", "--offline", "remove" if cmd == "rm" else cmd, *args])
+
     def test_no_fallback(self):
         for args in (("--config",), ("--offline", "unknown"), ("--unknown", "build")):
             result = subprocess.run([self.shim, *args], capture_output=True)

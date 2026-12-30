@@ -66,6 +66,12 @@ proxy() {
     cd hello
     proxy --offline generate-lockfile
     proxy --offline pkgid | grep -Fq 'hello'
+    proxy --offline add --path ../library 2>add-log
+    grep -q '^library =' Cargo.toml
+    proxy --offline update -p library 2>update-log
+    grep -Fxq 'name = "library"' Cargo.lock
+    proxy --offline remove library 2>remove-log
+    if grep -q '^library =' Cargo.toml; then exit 1; fi
     proxy --offline run >stdout 2>run-log
     grep -Fxq 'Hello, world!' stdout
 )

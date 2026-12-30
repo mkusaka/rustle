@@ -335,7 +335,8 @@ check, run, test, bench, doc, rustdoc, rustc, watch and nextest through
 the portable CLI. It also accepts Cargo's short aliases b, c, d, r and t.
 It forwards a small set of Cargo operations such as metadata and fetch
 to the host Cargo, including project creation with `new` and `init` and
-package identification with `pkgid`. For example, run
+package identification with `pkgid`. Host Cargo also handles dependency
+edits with `add`, `remove` (or `rm`) and `update`. For example, run
 `cargo +rustle new hello` followed by `cd hello` and `cargo +rustle run`.
 Other commands fail explicitly. Direct `rustc +rustle` and
 `rustdoc +rustle` select the host binaries and their host sysroot.
