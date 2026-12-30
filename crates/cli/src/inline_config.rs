@@ -10,6 +10,41 @@ pub(crate) fn directory(text: &str) -> bool {
     })
 }
 
+fn bare_name(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+// Cargo accepts a quoted package ID in addition to a bare dependency name.
+// Only join the portion between "package" and the known scalar field. Dots
+// inside the quotes belong to the version, not to additional config keys.
+fn package_key(parts: &[&str]) -> bool {
+    if let [name] = parts
+        && bare_name(name)
+    {
+        return true;
+    }
+    let key = parts.join(".");
+    let Some(spec) = key
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| key.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+    else {
+        return false;
+    };
+    if let Some((name, version)) = spec.split_once(['@', ':']) {
+        bare_name(name)
+            && version.starts_with(|c: char| c.is_ascii_digit())
+            && version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+    } else {
+        spec == "*" || bare_name(spec)
+    }
+}
+
 fn allowed(text: &str) -> bool {
     let Some((key, value)) = text.split_once('=') else {
         return false;
@@ -29,21 +64,22 @@ fn allowed(text: &str) -> bool {
     match key.as_slice() {
         ["build", "build-dir" | "target-dir"] => quoted
             .is_some_and(|path| !path.is_empty() && !path.contains(['\n', '\r', '\\', '\'', '"'])),
+        ["target", target, "linker"] if *target == crate::TARGET => quoted == Some("gcc"),
         ["build", "jobs"] => {
             value.parse::<i32>().is_ok_and(|n| n != 0) || quoted == Some("default")
         }
         ["net", "offline"] | ["build", "incremental"] => boolean,
         ["net", "retry"] => number.is_some(),
-        ["profile", profile, field]
-            if !profile.is_empty()
-                && profile
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) =>
-        {
+        ["profile", profile, path @ ..] if bare_name(profile) => {
+            let field = match path {
+                [field] | ["build-override", field] => field,
+                ["package", spec @ .., field] if package_key(spec) => field,
+                _ => return false,
+            };
             match *field {
                 "opt-level" => matches!(number, Some(0..=3)) || matches!(quoted, Some("s" | "z")),
                 "codegen-units" => number.is_some_and(|n| n > 0),
-                "incremental" => boolean,
+                "incremental" | "debug-assertions" | "overflow-checks" => boolean,
                 "debug" => {
                     boolean
                         || matches!(number, Some(0..=2))
@@ -58,7 +94,13 @@ fn allowed(text: &str) -> bool {
                             )
                         )
                 }
-                "lto" => boolean || matches!(quoted, Some("off" | "thin" | "fat")),
+                "strip" => boolean || matches!(quoted, Some("none" | "debuginfo" | "symbols")),
+                "split-debuginfo" => matches!(quoted, Some("off" | "packed" | "unpacked")),
+                "inherits" if path.len() == 1 => quoted.is_some_and(bare_name),
+                "panic" if path.len() == 1 => matches!(quoted, Some("unwind" | "abort")),
+                "lto" if path.len() == 1 => {
+                    boolean || matches!(quoted, Some("off" | "thin" | "fat"))
+                }
                 _ => false,
             }
         }
@@ -115,6 +157,20 @@ mod tests {
             "profile.test.debug=1",
             "profile.dev.debug='line-tables-only'",
             "profile.dev.debug=true",
+            "profile.dev.package.'dep'.debug=1",
+            "profile.dev.package.'dep@1.2.3'.strip=true",
+            "profile.test.package.\"libc:0.2.189\".opt-level=2",
+            "target.x86_64-unknown-linux-gnu.linker='gcc'",
+            "profile.fast.inherits='release'",
+            "profile.fast.panic='abort'",
+            "profile.fast.strip=true",
+            "profile.test.package.'*'.strip='debuginfo'",
+            "profile.dev.build-override.split-debuginfo='unpacked'",
+            "profile.dev.build-override.opt-level=1",
+            "profile.dev.package.lib.incremental=true",
+            "profile.test.package.serde_derive.debug=0",
+            "profile.test.package.'*'.overflow-checks=false",
+            "profile.test.package.\"*\".debug-assertions=true",
             "profile.dev.incremental=false",
             "profile.test.lto='thin'",
             "profile.test.lto=false",
@@ -133,7 +189,25 @@ mod tests {
             "net.retry=2\nnet.offline=false",
             "net.offline=true\r",
             "profile.dev.debug=4",
-            "profile.dev.package.lib.incremental=true",
+            "profile.dev.package.'libc@'.debug=1",
+            "profile.dev.package.'libc@0.2.189'.extra.debug=1",
+            "profile.dev.package.'libc@0.2.189'.rustflags=[]",
+            "profile.dev.package.'libc@1\nbuild.rustc'.debug=1",
+            "profile.dev.package.libc@0.2.189.debug=1",
+            "target.x86_64-unknown-linux-gnu.linker='other'",
+            "target.unknown.linker='gcc'",
+            "profile.dev.package.lib.panic='abort'",
+            "profile.dev.build-override.inherits='dev'",
+            "profile.fast.inherits='release' # comment",
+            "profile.fast.panic=true",
+            "profile.dev.strip='full'",
+            "profile.dev.split-debuginfo=true",
+            "profile.dev.package.lib.incremental=0",
+            "profile.dev.package.*.debug=0",
+            "profile.dev.package..debug=1",
+            "profile.dev.build-override.lto='fat'",
+            "profile.dev.package.lib.lto=false",
+            "profile.dev.package.lib.rustflags=[]",
             "profile...lto='fat'",
             "profile.dev.codegen-units=0",
             "profile.dev.opt-level='s' # comment",

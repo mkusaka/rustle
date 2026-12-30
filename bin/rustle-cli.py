@@ -69,6 +69,8 @@ def inline_config_allowed(text):
     number = int(value) if re.fullmatch(r"[+-]?(?:0|[1-9][0-9]{0,9})", value) else None
     if key in ("build.build-dir", "build.target-dir"):
         return bool(quoted) and not any(char in quoted for char in "\n\r\\'\"")
+    if key == f"target.{TARGET}.linker":
+        return quoted == "gcc"
     if key == "build.jobs":
         return quoted == "default" or (number is not None and -(2**31) <= number < 2**31 and number != 0)
     if key in ("build.incremental", "net.offline"):
@@ -77,20 +79,32 @@ def inline_config_allowed(text):
         return False
     if key == "net.retry":
         return number is not None
-    profile = re.fullmatch(r"profile\.[a-zA-Z0-9_-]+\.([a-z-]+)", key)
+    name = r"[a-zA-Z0-9_-]+"
+    spec = rf"(?:\*|{name}(?:[@:][0-9][a-zA-Z0-9.+-]*)?)"
+    profile = re.fullmatch(
+        rf"profile\.{name}\."
+        rf"(build-override\.|package\.(?:{name}|'{spec}'|\"{spec}\")\.)?([a-z-]+)", key)
     if not profile:
         return False
-    field = profile[1]
+    scope, field = profile.groups()
     if field == "opt-level":
         return number in (0, 1, 2, 3) or quoted in ("s", "z")
     if field == "codegen-units":
         return number is not None and number > 0
-    if field == "incremental":
+    if field in ("incremental", "debug-assertions", "overflow-checks"):
         return boolean
     if field == "debug":
         return boolean or number in (0, 1, 2) or quoted in (
             "none", "line-directives-only", "line-tables-only", "limited", "full")
-    if field == "lto":
+    if field == "strip":
+        return boolean or quoted in ("none", "debuginfo", "symbols")
+    if field == "split-debuginfo":
+        return quoted in ("off", "packed", "unpacked")
+    if field == "inherits" and scope is None:
+        return bool(quoted and re.fullmatch(r"[a-zA-Z0-9_-]+", quoted))
+    if field == "panic" and scope is None:
+        return quoted in ("unwind", "abort")
+    if field == "lto" and scope is None:
         return boolean or quoted in ("off", "thin", "fat")
     return False
 

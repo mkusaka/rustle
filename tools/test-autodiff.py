@@ -637,7 +637,48 @@ fn slice_reverse(a: &[f32], i: usize, scale: f32) -> f32 {
     if i < a.len() { a[i] * a[i] * scale } else { scale }
 }
 
+#[autodiff_reverse(dsum_reverse, Duplicated, Active)]
+fn sum_reverse(a: &[f64]) -> f64 { a.iter().sum() }
+
+#[autodiff_forward(dsum_forward, 2, Dual, Dual)]
+fn sum_forward(a: &[f32]) -> f32 { a.iter().sum() }
+
+#[inline(never)]
+fn transfer(src: *const f32, dst: *mut f32, n: usize) {
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, n); }
+}
+
+#[autodiff_forward(dcopied, Dual, Dual)]
+#[autodiff_reverse(rcopied, Duplicated, Active)]
+fn copied(a: &[f32; 128]) -> f32 {
+    let mut scratch = [0.; 128];
+    transfer(a.as_ptr(), scratch.as_mut_ptr(), 128);
+    scratch[2] * scratch[2] + scratch[127]
+}
+
 fn main() {
+    let mut source = [f32::NAN; 128];
+    source[2] = 4.;
+    source[127] = -3.;
+    let mut direction = [1.; 128];
+    direction[127] = 3.;
+    assert_eq!(dcopied(&source, &direction), (13., 11.));
+    assert_eq!(rcopied(&source, &mut direction, 2.), 13.);
+    let mut expected = [1.; 128];
+    expected[2] = 17.;
+    expected[127] = 5.;
+    assert_eq!(direction, expected);
+    let mut gradient = [1., 2., 3., 4.];
+    assert_eq!(dsum_reverse(&[3., -2., 5.], &mut gradient, -2.), 6.);
+    assert_eq!(gradient, [-1., 0., 1., 4.]);
+    assert_eq!(dsum_reverse(&[], &mut [], 3.).to_bits(), (-0f64).to_bits());
+    assert_eq!(dsum_forward(&[2., 4., -1.], &[1., 2., 3.], &[2., -5., -4.]), [5., 6., -7.]);
+    assert_eq!(dsum_forward(&[], &[], &[]), [0., 0., 0.]);
+    assert!(dsum_reverse(&[f64::NAN], &mut gradient, 1.).is_nan());
+    assert_eq!(gradient, [0., 0., 1., 4.]);
+    if std::env::args().nth(1).as_deref() == Some("slice-sum") {
+        black_box(dsum_reverse(&[1., 2.], &mut gradient[..1], 1.));
+    }
     let mut dx = [1., 2., 3.];
     let arr = [2., 3., 5.];
     assert_eq!(dslice_reverse(&arr, &mut dx, black_box(1), 4., 2.), (36., 18.));
@@ -955,6 +996,27 @@ fn main() {
     assert_eq!(dbias(black_box(4.), 1., 3.), (3., 0.));
 }
 """
+PARTIAL_COPY = HEADER + """
+#[inline(never)]
+fn copy(src: *const f32, dst: *mut f32, n: usize) {
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, n); }
+}
+#[autodiff_reverse(df, Duplicated, Active)]
+fn f(a: &[f32; 4]) -> f32 {
+    let mut tmp = [0.; 4];
+    copy(a.as_ptr(), tmp.as_mut_ptr(), 3);
+    tmp[3]
+}
+fn main() { black_box(df(&[1.; 4], &mut [0.; 4], 1.)); }
+"""
+MUTATING_COPY = PARTIAL_COPY.replace("(), 3);", "(), 4);").replace("dst, n);", "dst, n); *dst = 7.;")
+
+CUSTOM_FOLD = HEADER + """
+#[autodiff_reverse(df, Duplicated, Active)]
+fn product(a: &[f64]) -> f64 { a.iter().fold(1., |x, y| x * y) }
+fn main() { black_box(df(&[2., 3.], &mut [0.; 2], 1.)); }
+"""
+
 LOOP = HEADER + """
 #[inline(never)]
 fn helper(mut x: f64) -> f64 { while x > 1. { x = x*0.5; } x }
@@ -1189,7 +1251,7 @@ with tempfile.TemporaryDirectory() as directory:
             raise SystemExit(f"Unexpected autodiff output at level {opt}")
         if b"autodiff: page residency unavailable" in executed.stderr:
             print(f"Skipped page residency check at level {opt}, arithmetic assertions passed")
-        for case in ("slice-primal", "slice-shadow", "slice-direction"):
+        for case in ("slice-sum", "slice-primal", "slice-shadow", "slice-direction"):
             run = subprocess.run([exe, case], cwd=directory, env=env, timeout=15, capture_output=True)
             if not run.returncode or b"index out of bounds: the len is 1 but the index is 1" not in run.stderr:
                 raise SystemExit(f"Missing {case} bounds panic at level {opt}")
@@ -1250,7 +1312,7 @@ with tempfile.TemporaryDirectory() as directory:
     # Run unchanged Rust sources. The upstream LLVM FileCheck patterns
     # exercise a different implementation of automatic differentiation.
     if upstream is not None:
-        for case in ("array-typetree/test.rs", "tuple-typetree/test.rs",
+        for case in ("memcpy-typetree/memcpy.rs", "slice-typetree/test.rs", "array-typetree/test.rs", "tuple-typetree/test.rs",
                      "struct-typetree/test.rs", "mixed-struct-typetree/test.rs",
                      "recursion-typetree/test.rs", "nott-flag/test.rs",
                      "scalar-types/f32-typetree/test.rs", "scalar-types/f64-typetree/test.rs",
@@ -1295,6 +1357,15 @@ with tempfile.TemporaryDirectory() as directory:
                 b"output1: 4.488727439718245", b"output2: 3.3108023673168265"
             ]:
                 raise SystemExit(f"Incorrect cross-crate autodiff result at level {opt}")
+
+    for opt in ("0", "3"):
+        for name, source in (("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
+                             ("mutating copy", MUTATING_COPY)):
+            result = subprocess.run([*cmd, enable, "-Copt-level=" + opt, "--emit=obj", "-"],
+                                    env=env, cwd=directory, text=True, input=source, capture_output=True)
+            if (not result.returncode or "unsupported Rustle autodiff" not in result.stderr
+                    or "internal compiler error" in result.stderr):
+                raise SystemExit(f"Unexpected {name} lowering at level {opt}")
 
     failures = 0
     for source, flags, diagnostic in (

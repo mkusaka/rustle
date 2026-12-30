@@ -381,7 +381,8 @@ fn reference_input<'tcx>(tcx: TyCtxt<'tcx>, arg: Ty<'tcx>, ty: Ty<'tcx>) -> bool
         ty::Slice(elem) => elem == ty,
         ty::Tuple(fields) => (1..=32).contains(&fields.len())
             && (0..fields.len()).all(|i| fields[i] == ty || record_type(fields[i])),
-        ty::Array(elem, n) => (elem == ty || record_type(elem))
+        ty::Array(elem, n) if elem == ty => matches!(n.try_to_target_usize(tcx), Some(1..=128)),
+        ty::Array(elem, n) => record_type(elem)
             && matches!(n.try_to_target_usize(tcx), Some(1..=32)),
         // place_field follows rustc's field offsets for both the primal and
         // shadow. Packed fields may not satisfy the scalar's load alignment.
@@ -448,12 +449,9 @@ fn record_field<'tcx>(
     (current == ty).then_some(key)
 }
 
-fn slice_address(
-    fx: &mut FunctionCx<'_, '_, '_>, (ptr, len): (Value, Value), index: Value, size: i64,
-) -> Value {
-    // Each shadow is a separate safe Rust slice and can be shorter than
-    // the primal. Never assume equal lengths or preload unselected paths.
-    let ok = fx.bcx.ins().icmp(IntCC::UnsignedLessThan, index, len);
+fn require_slice_bounds(
+    fx: &mut FunctionCx<'_, '_, '_>, ok: Value, index: Value, len: Value,
+) {
     let success = fx.bcx.create_block();
     let failure = fx.bcx.create_block();
     fx.bcx.ins().brif(ok, success, &[], failure, &[]);
@@ -463,9 +461,294 @@ fn slice_address(
     crate::base::codegen_panic_inner(fx, crate::base::RUSTLE_BOUNDS_PANIC,
         &args, mir::UnwindAction::Continue, span);
     fx.bcx.switch_to_block(success);
+}
+
+fn slice_address(
+    fx: &mut FunctionCx<'_, '_, '_>, (ptr, len): (Value, Value), index: Value, size: i64,
+) -> Value {
+    // Each shadow is a separate safe Rust slice and can be shorter than
+    // the primal. Never assume equal lengths or preload unselected paths.
+    let ok = fx.bcx.ins().icmp(IntCC::UnsignedLessThan, index, len);
+    require_slice_bounds(fx, ok, index, len);
     let stride = fx.bcx.ins().iconst(fx.pointer_type, size);
     let offset = fx.bcx.ins().imul(index, stride);
     fx.bcx.ins().iadd(ptr, offset)
+}
+
+// Accept only a complete std slice iterator sum. An arbitrary fold, adapter,
+// subslice, side effect or change to the returned value must go through the
+// general MIR path instead. In optimized MIR the two core methods can both
+// be inlined, leaving an iterator constructor and a call to Iterator::fold.
+fn is_slice_sum<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> bool {
+    if body.arg_count != 1 {
+        return false;
+    }
+    let input = body.args_iter().next().unwrap();
+    let core_method = |id: DefId, name: &str| {
+        !id.is_local() && tcx.crate_name(id.krate).as_str() == "core"
+            && tcx.opt_item_name(id).is_some_and(|symbol| symbol.as_str() == name)
+    };
+    let iterator = |id: DefId, name: &str| {
+        core_method(id, name) && tcx.trait_of_assoc(id).is_some()
+            && tcx.trait_of_assoc(id) == tcx.lang_items().iterator_trait()
+    };
+    let outer = |mut scope: mir::SourceScope| {
+        let mut root = None;
+        loop {
+            let data = &body.source_scopes[scope];
+            if let Some((instance, _)) = data.inlined {
+                root = Some((scope, instance.def_id()));
+            }
+            let Some(parent) = data.parent_scope else { return root };
+            scope = parent;
+        }
+    };
+    let inert = |s: &mir::Statement<'tcx>| matches!(s.kind,
+        StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop);
+    let first = &body.basic_blocks[mir::START_BLOCK];
+    let TerminatorKind::Call { func, args, destination, target: Some(next), .. } = &first.terminator().kind
+        else { return false };
+    let Some((callee, _)) = func.const_fn_def() else { return false };
+    let (iter, reduce) = if core_method(callee, "iter") {
+        if !first.statements.iter().all(inert) || args.len() != 1
+            || args[0].node.place() != Some(Place::from(input)) || !destination.projection.is_empty()
+        {
+            return false;
+        }
+        let reduce = &body.basic_blocks[*next];
+        if !reduce.statements.iter().all(inert) { return false; }
+        (*destination, reduce)
+    } else {
+        let mut scope = None;
+        let mut length = false;
+        let mut pointer = false;
+        let mut value = None;
+        for stmt in first.statements.iter().filter(|s| !inert(s)) {
+            let Some((id, method)) = outer(stmt.source_info.scope) else { return false };
+            if !core_method(method, "iter") || scope.replace(id).is_some_and(|old| old != id) {
+                return false;
+            }
+            let StatementKind::Assign(assign) = &stmt.kind else { return false };
+            match &assign.1 {
+                Rvalue::UnaryOp(mir::UnOp::PtrMetadata, op) => {
+                    if op.place() != Some(Place::from(input)) { return false; }
+                    length = true;
+                }
+                Rvalue::RawPtr(_, p) => {
+                    if p.local != input || !matches!(&p.projection[..], [PlaceElem::Deref]) { return false; }
+                    pointer = true;
+                }
+                Rvalue::Aggregate(..) => {
+                    if value.replace(assign.0).is_some() { return false; }
+                }
+                Rvalue::Cast(..) | Rvalue::BinaryOp(BinOp::Offset, _) => {}
+                _ => return false,
+            }
+        }
+        let Some(iter) = value else { return false };
+        if !pointer || !length { return false; }
+        (iter, first)
+    };
+    let term = reduce.terminator();
+    let TerminatorKind::Call { func, args, destination, target: Some(next), .. } = &term.kind
+        else { return false };
+    let Some((method, _)) = func.const_fn_def() else { return false };
+    if *destination != Place::from(mir::RETURN_PLACE)
+        || args.first().and_then(|a| a.node.place()) != Some(iter)
+    {
+        return false;
+    }
+    let ret = &body.basic_blocks[*next];
+    ret.statements.iter().all(inert) && matches!(ret.terminator().kind, TerminatorKind::Return)
+        && ((args.len() == 1 && iterator(method, "sum"))
+            || (args.len() == 3 && iterator(method, "fold")
+                && outer(term.source_info.scope).is_some_and(|(_, id)| iterator(id, "sum"))))
+}
+
+fn slice_sum<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>, slices: &[(Value, Value)], output: &Output<'tcx>,
+) {
+    let layout = fx.layout_of(ty);
+    // Check the entire shadow range before writing any gradient. Report
+    // the first missing element, including for an empty shadow.
+    for &(_, len) in &slices[1..] {
+        let ok = fx.bcx.ins().icmp(IntCC::UnsignedLessThanOrEqual, slices[0].1, len);
+        require_slice_bounds(fx, ok, len, len);
+    }
+    let stride = fx.bcx.ins().iconst(fx.pointer_type, layout.size.bytes() as i64);
+    let float = fx.clif_type(ty).unwrap();
+    let header = fx.bcx.create_block();
+    let body = fx.bcx.create_block();
+    let done = fx.bcx.create_block();
+    let index = fx.bcx.append_block_param(header, fx.pointer_type);
+    let zero = fx.bcx.ins().iconst(fx.pointer_type, 0);
+    let negative_zero = if ty == fx.tcx.types.f32 {
+        fx.bcx.ins().f32const(-0.0)
+    } else {
+        fx.bcx.ins().f64const(-0.0)
+    };
+    let tangent_zero = fx.bcx.ins().fneg(negative_zero);
+    let mut start = vec![zero.into()];
+    let mut sums = Vec::new();
+    for i in 0..=output.directions.len() {
+        sums.push(fx.bcx.append_block_param(header, float));
+        start.push(if i == 0 { negative_zero } else { tangent_zero }.into());
+    }
+    fx.bcx.ins().jump(header, &start);
+    fx.bcx.switch_to_block(header);
+    let more = fx.bcx.ins().icmp(IntCC::UnsignedLessThan, index, slices[0].1);
+    fx.bcx.ins().brif(more, body, &[], done, &[]);
+    fx.bcx.switch_to_block(body);
+    let one = fx.bcx.ins().iconst(fx.pointer_type, 1);
+    let next = fx.bcx.ins().iadd(index, one);
+    let mut updated = vec![next.into()];
+    let offset = fx.bcx.ins().imul(index, stride);
+    for (i, &(ptr, _)) in slices.iter().enumerate() {
+        let address = fx.bcx.ins().iadd(ptr, offset);
+        let place = CPlace::for_ptr(Pointer::new(address), layout);
+        let value = place.to_cvalue(fx).load_scalar(fx);
+        if i != 0 && let Some(seed) = output.seed {
+            let sum = fx.bcx.ins().fadd(value, seed);
+            place.write_cvalue(fx, CValue::by_val(sum, layout));
+        } else {
+            updated.push(fx.bcx.ins().fadd(sums[i], value).into());
+        }
+    }
+    fx.bcx.ins().jump(header, &updated);
+    fx.bcx.switch_to_block(done);
+    if !output.keep_primal { sums.remove(0); }
+    write_result(fx, output, sums);
+}
+
+// Recognize a transparent copy wrapper from its actual operations. In
+// particular a user helper with the same signature may modify the buffer.
+fn copies_elements<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, ty: Ty<'tcx>) -> bool {
+    if tcx.is_diagnostic_item(rustc_span::sym::ptr_copy_nonoverlapping, id) {
+        return true;
+    }
+    if !matches!(tcx.def_kind(id), rustc_hir::def::DefKind::Fn)
+        || tcx.generics_of(id).count() != 0 || !tcx.is_mir_available(id)
+    {
+        return false;
+    }
+    let body = tcx.optimized_mir(id);
+    let args: Vec<_> = body.args_iter().collect();
+    let [src, dst, count] = args.as_slice() else { return false };
+    if !matches!(*body.local_decls[*src].ty.kind(), ty::RawPtr(t, m) if t == ty && !m.is_mut())
+        || !matches!(*body.local_decls[*dst].ty.kind(), ty::RawPtr(t, m) if t == ty && m.is_mut())
+        || body.local_decls[*count].ty != tcx.types.usize
+        || !body.local_decls[mir::RETURN_PLACE].ty.is_unit()
+    {
+        return false;
+    }
+    let same = |ops: [&Operand<'tcx>; 3]| ops.into_iter().zip(&args)
+        .all(|(op, local)| op.place() == Some(Place::from(*local)));
+    let mut block = mir::START_BLOCK;
+    let mut copied = false;
+    loop {
+        for s in &body.basic_blocks[block].statements {
+            match &s.kind {
+                StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
+                StatementKind::Assign(a) if a.0 == Place::from(mir::RETURN_PLACE)
+                    && matches!(&a.1, Rvalue::Use(Operand::Constant(_), _)) => {}
+                StatementKind::Intrinsic(op) if !copied => {
+                    let mir::NonDivergingIntrinsic::CopyNonOverlapping(c) = &**op else { return false };
+                    if !same([&c.src, &c.dst, &c.count]) { return false; }
+                    copied = true;
+                }
+                _ => return false,
+            }
+        }
+        match &body.basic_blocks[block].terminator().kind {
+            TerminatorKind::Return => return copied,
+            TerminatorKind::Call { func, args, target: Some(next), .. } if !copied => {
+                let Some((copy, _)) = func.const_fn_def() else { return false };
+                if !tcx.is_diagnostic_item(rustc_span::sym::ptr_copy_nonoverlapping, copy)
+                    || args.len() != 3 || !same([&args[0].node, &args[1].node, &args[2].node])
+                {
+                    return false;
+                }
+                block = *next;
+                copied = true;
+            }
+            _ => return false,
+        }
+    }
+}
+
+// Follow only address-preserving casts from a borrowed array to a fresh,
+// equal-sized local. Require a full-length copy before the first read.
+fn array_copy<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>, ty: Ty<'tcx>,
+) -> Option<(mir::Local, BasicBlock)> {
+    let tcx = fx.tcx;
+    let input = body.args_iter().next()?;
+    let ty::Ref(_, array, _) = *body.local_decls[input].ty.kind() else { return None };
+    let ty::Array(elem, n) = *array.kind() else { return None };
+    if elem != ty || body.arg_count != 1 { return None; }
+    let len = n.try_to_target_usize(tcx)?;
+    #[derive(Clone, Copy, PartialEq)]
+    enum Origin { Input, Local }
+    let mut origins = vec![None; body.local_decls.len()];
+    origins[input.index()] = Some(Origin::Input);
+    let mut buffer = None;
+    let mut block = mir::START_BLOCK;
+    for _ in 0..3 {
+        for s in &body.basic_blocks[block].statements {
+            let assign = match &s.kind {
+                StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => continue,
+                StatementKind::Assign(a) => a,
+                _ => return None,
+            };
+            let (dst, rhs) = &**assign;
+            if !dst.projection.is_empty() || dst.local.index() <= body.arg_count
+                || Some(dst.local) == buffer || origins[dst.local.index()].is_some()
+            {
+                return None;
+            }
+            let origin = match rhs {
+                Rvalue::Repeat(Operand::Constant(_), _) if body.local_decls[dst.local].ty == array => {
+                    if buffer.replace(dst.local).is_some() { return None; }
+                    continue;
+                }
+                Rvalue::Ref(_, _, p) if p.projection.is_empty() && Some(p.local) == buffer => Origin::Local,
+                Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::Unsize, _) | CastKind::PtrToPtr, op, _) =>
+                    origins[op.place()?.as_local()?.index()]?,
+                Rvalue::RawPtr(_, p) if matches!(&p.projection[..], [PlaceElem::Deref]) =>
+                    origins[p.local.index()]?,
+                _ => return None,
+            };
+            origins[dst.local.index()] = Some(origin);
+        }
+        let TerminatorKind::Call { func, args, destination, target: Some(next), .. } =
+            &body.basic_blocks[block].terminator().kind else { return None };
+        let (id, _) = func.const_fn_def()?;
+        let source = |i: usize| origins[args.get(i)?.node.place()?.as_local()?.index()];
+        if args.len() == 3 {
+            if source(0)? != Origin::Input || source(1)? != Origin::Local
+                || !matches!(*args[0].node.ty(body, tcx).kind(), ty::RawPtr(t, m) if t == ty && !m.is_mut())
+                || !matches!(*args[1].node.ty(body, tcx).kind(), ty::RawPtr(t, m) if t == ty && m.is_mut())
+                || !body.local_decls[destination.as_local()?].ty.is_unit()
+                || index_value(fx, body, &args[2].node)? != len
+                || !copies_elements(tcx, id, ty)
+            {
+                return None;
+            }
+            return Some((buffer?, *next));
+        }
+        let origin = source(0)?;
+        let method = if origin == Origin::Input { "as_ptr" } else { "as_mut_ptr" };
+        if args.len() != 1 || id.is_local() || tcx.crate_name(id.krate).as_str() != "core"
+            || tcx.opt_item_name(id)?.as_str() != method
+            || !matches!(*args[0].node.ty(body, tcx).kind(), ty::Ref(_, t, _) if matches!(*t.kind(), ty::Slice(e) if e == ty))
+        {
+            return None;
+        }
+        let local = destination.as_local()?;
+        if local.index() <= body.arg_count || origins[local.index()].replace(origin).is_some() { return None; }
+        block = *next;
+    }
+    None
 }
 
 fn read<'tcx>(
@@ -483,6 +766,15 @@ fn read<'tcx>(
         if let Some(record) = fields.get(p.local.index()) && let Some(keys) = &record.keys {
             let key = record_field(fx, body, p, ty)?;
             return record.values.get(keys.iter().position(|k| k == &key)?).copied();
+        }
+        // A copied local array shares the original derivative nodes.
+        if p.local.index() > body.arg_count && let [projection] = &p.projection[..] {
+            let n = match *projection {
+                PlaceElem::Index(local) => index_local(fx, body, local)?,
+                PlaceElem::ConstantIndex { offset, from_end: false, .. } => offset,
+                _ => return None,
+            };
+            return fields.get(p.local.index())?.values.get(usize::try_from(n).ok()?).copied();
         }
         // The reference and every shadow field use Rust's actual layout.
         if p.projection.len() == 2 && matches!(p.projection[0], PlaceElem::Deref) {
@@ -1191,6 +1483,14 @@ fn evaluate<'tcx>(
     };
     let (mut locals, mut predicates) = frame(body, inputs);
     let mut block = mir::START_BLOCK;
+    if output.is_some() && !expansion.ref_fields.is_empty()
+        && let Some((buffer, next)) = array_copy(fx, body, ty)
+    {
+        let fields = &mut expansion.ref_fields;
+        fields.resize_with(buffer.index() + 1, RefFields::default);
+        fields[buffer.index()].values = fields[1].values.clone();
+        block = next;
+    }
     let mut pending: Vec<Pending<'tcx>> = Vec::new();
     let mut callers: Vec<Caller<'tcx>> = Vec::new();
     let mut exit: Option<Block> = None;
@@ -1627,6 +1927,12 @@ pub(super) fn differentiate<'tcx>(
         None
     };
     let output = Output { ret, seed, gradients, shadows, memory, directions, keep_primal };
+    if body.arg_count == 1 && has_refs && !expansion.ref_fields[1].slices.is_empty()
+        && is_slice_sum(tcx, body)
+    {
+        slice_sum(fx, ty, &expansion.ref_fields[1].slices, &output);
+        return;
+    }
     let _ = evaluate(fx, def, ty, inputs, &mut expansion, span, Some(&output));
 }
 

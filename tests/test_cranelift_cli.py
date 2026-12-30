@@ -799,6 +799,50 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                 self.assertEqual(result.stdout.strip(), "1 --config=app-argument")
                 self.assertTrue((self.root / "target/rustle").is_dir())
 
+    def test_inline_build_and_proc_macro_overrides(self):
+        self.require_clif()
+        macro = self.root / "demo-macro"
+        (macro / "src").mkdir(parents=True)
+        (macro / "Cargo.toml").write_text(
+            '[package]\nname="demo-macro"\nversion="0.1.0"\nedition="2021"\n'
+            '[lib]\nproc-macro=true\n')
+        (macro / "src/lib.rs").write_text(
+            'use proc_macro::TokenStream;\n'
+            '#[proc_macro] pub fn assertions(_: TokenStream) -> TokenStream {'
+            'cfg!(debug_assertions).to_string().parse().unwrap()}\n')
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[dependencies]\ndemo-macro={path="demo-macro"}\n')
+        (self.root / "build.rs").write_text(
+            'fn main(){println!("cargo:rustc-env=BUILD_DEBUG={}",cfg!(debug_assertions));}')
+        (self.root / "src/main.rs").write_text(
+            'fn main(){println!("{} {}", env!("BUILD_DEBUG"), demo_macro::assertions!());}')
+        for item in ("0", "1"):
+            for build, package, selector in (
+                ("false", "true", "demo-macro"),
+                ("true", "false", '"demo-macro@0.1.0"'),
+                ("false", "true", "'demo-macro:0.1.0'"),
+            ):
+                with self.subTest(python=item, build=build, selector=selector):
+                    result = self.invoke(
+                        "run", "--config", f"profile.dev.build-override.debug-assertions={build}",
+                        f"--config=profile.dev.package.{selector}.debug-assertions={package}",
+                        RUSTLE_PYTHON=item)
+                    self.assertEqual(result.stdout.strip(), f"{build} {package}")
+
+    def test_inline_custom_profile_and_gnu_linker(self):
+        self.require_clif()
+        (self.root / "src/main.rs").write_text(
+            'fn main() {println!("{}", cfg!(panic = "abort"));}')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                result = self.invoke(
+                    "run", "--profile", "local", "--config", 'profile.local.inherits="dev"',
+                    "--config=profile.local.panic='abort'", "--config=profile.local.strip='debuginfo'",
+                    "--config=profile.local.split-debuginfo='off'",
+                    '--config=profile.local.package."*".strip=false',
+                    "--config=target.x86_64-unknown-linux-gnu.linker='gcc'", RUSTLE_PYTHON=item)
+                self.assertEqual(result.stdout.strip(), "true")
+
     def test_inline_config_unsafe_or_ambiguous(self):
         # Cargo reads an existing config filename in preference to a dotted key.
         (self.root / "build.jobs=2").write_text('[build]\ntarget-dir="wrong"\n')
@@ -808,7 +852,16 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                 "build.jobs=2", "extra.toml", "../settings", 'build.target-dir="wrong"',
                 'build.target="other"', 'build.rustc-wrapper="other"',
                 'target.x86_64-unknown-linux-gnu.linker="other"', 'build.rustflags=["-Clto"]',
-                'profile.dev.package.dep.debug=1', 'profile.dev.build-override.opt-level=1',
+                'target.other.linker="gcc"', 'target.x86_64-unknown-linux-gnu.linker="gcc -v"',
+                'profile.local.inherits="dev" # comment', 'profile.dev.package.dep.panic="abort"',
+                'profile.local.strip="everything"', 'profile.local.split-debuginfo=false',
+                'profile.dev.package.dep.lto=true', 'profile.dev.build-override.lto=false',
+                'profile.dev.package.dep.debug=1 # comment', 'profile.dev.build-override.rustflags=[]',
+                'profile.dev.package.*.debug=0', 'profile.dev.package..debug=1',
+                'profile.dev.package."dep@0.1.0".extra.debug=0',
+                'profile.dev.package."dep:0.1.0".rustflags=[]',
+                'profile.dev.package."dep@0.1.0\nbuild.rustc".debug=0',
+                'profile.dev.package.dep.debug=1\nbuild.rustc="other"',
                 'profile.dev.lto="thin" # comment', 'profile.dev.incremental=1',
                 'net.offline=true\nbuild.rustc="other"', 'net.offline=true\r\nnet.retry=0',
                 'build.jobs=1 net.offline=true', 'build={ jobs=1, incremental=true }',

@@ -232,7 +232,24 @@ cargo rustle build --config build.jobs=2 --config net.offline=true --config 'pro
 
 Supported keys are `build.jobs`, `build.incremental`, `build.target-dir`, `build.build-dir`, `net.offline`, `net.retry`
 and `profile.<name>.<field>`, where the field is `opt-level`, `codegen-units`,
-`debug`, `lto` or `incremental`. Use plain decimal integers, booleans or quoted
+`debug`, `debug-assertions`, `overflow-checks`, `strip`, `split-debuginfo`, `inherits`,
+`panic`, `lto` or `incremental`.
+Build scripts and procedural macros accept `profile.<name>.build-override.<field>`.
+Use `profile.<name>.package.<package>.<field>` for a package name with ASCII
+letters, digits, hyphens or underscores. To select one version of a dependency,
+quote its package ID, for example `profile.dev.package."libc@0.2.189".debug=0`.
+Both `@` and `:` can separate the package and version. Use `"*"` for all
+non-workspace dependencies.
+Use `inherits`, `panic` and `lto` only at the profile level. A custom profile can
+inherit a base profile without changing the manifest. Inline linker configuration
+is limited to `target.x86_64-unknown-linux-gnu.linker="gcc"`.
+
+```bash
+cargo rustle test --config profile.dev.build-override.opt-level=1 --config profile.dev.package.serde_derive.debug=0
+cargo rustle run --profile local --config 'profile.local.inherits="dev"' --config 'profile.local.strip="debuginfo"'
+```
+
+Use plain decimal integers, booleans or quoted
 Cargo keywords, with one assignment per argument. The selected backend
 must support the resulting codegen options. Inline config file paths,
 additional keys, tables, comments and multiline values are rejected. Cargo
@@ -497,8 +514,9 @@ addition, subtraction and multiplication preserve the primal's overflow
 checks. General integer arithmetic such as division remains unsupported.
 Forward inputs can be `Dual` or `Const`, with a `Dual` or `DualOnly` result.
 
-Read-only references to scalar floats, homogeneous tuples, ordinary
-structs and fixed arrays of 1 to 32 floats can be `Dual` inputs. Non-packed
+Read-only references to scalar floats, homogeneous tuples of 1 to 32
+floats, ordinary structs and fixed arrays of 1 to 128 floats can be
+`Dual` inputs. Non-packed
 structs with up to 32 fields may mix the primal float type with nested
 tuples, non-packed structs and fixed arrays. Each path supports up to eight
 field or constant-index steps, with at most 32 distinct scalar locations
@@ -534,13 +552,23 @@ For example, differentiating `fn square(x: &f64) -> f64 { *x * *x }` with
 `#[autodiff_reverse(grad, Duplicated, Active)]` makes
 `grad(&3.0, &mut dx, 2.0)` return 9 and add 12 to `dx`. The same rules
 apply to `f32`, the non-packed structs described above, homogeneous tuples
-and arrays with 1 to 32 elements of the result type. Arrays accept literal or inactive `usize` indices.
+of up to 32 elements and arrays of up to 128 elements of the result type.
+Arrays accept literal or inactive `usize` indices. In both modes, a function
+with one array input can copy the entire input to a fresh local array
+of the same type via a non-inlined helper wrapping `ptr::copy_nonoverlapping`.
+The helper must only perform that copy. Subsequent reads of the local array
+must use constant indices. Partial copies and writes after copying are
+unsupported.
 Shared scalar inputs support arithmetic with or without explicit dereferencing
 (for example, `x * x` for `x: &f64`) and can be passed to scalar helpers.
 In acyclic functions, floating-point slices support `.len()` and indexing
 by a literal or an inactive `usize`. The selected element must be in bounds
 for both the primal slice and each shadow slice. Empty slices work on paths
-without an element access. Iterator reductions remain unsupported.
+without an element access. A function taking a single floating-point slice
+can return `a.iter().sum()` in forward or reverse mode. Every shadow must
+cover the primal length. Reverse mode adds the seed to each corresponding
+element and leaves any trailing shadow elements unchanged. Other iterator
+adapters and user-defined folds remain unsupported.
 Only the selected branch contributes to each gradient. Writes through
 the primal reference and loops with duplicated
 arguments are currently rejected for these scalar-returning functions.
