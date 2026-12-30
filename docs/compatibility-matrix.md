@@ -664,6 +664,21 @@ implementation uses the thread environment block in X18 and the loader's
 `_tls_index`. Native Windows loader behavior and JIT execution remain
 unverified.
 
+On x86-64 and AArch64 OpenHarmony, and on x86-64, AArch64 and RV64
+Android and OpenBSD, the object probe checks the default emulated TLS
+descriptor's size, alignment, writable storage and initializer relocation.
+On x86-64 Cygwin it checks the descriptor and runtime symbols. These
+checks do not exercise a platform loader or a target runtime.
+
+### Windows static data imports
+
+Run `python3 tools/test-aarch64-windows-imports.py "$root/bin/rustc" "$plugin"`
+with the pinned toolchain. The producer exports a mutable static in a Rust
+archive. A Rust consumer compiled with LLVM reads its address through the
+import cell. The probe links the two and inspects the address and value in
+the PE image on x64 MSVC, x64 GNU, ARM64 MSVC and x64 Cygwin. It checks
+one direction of interoperability. It does not execute the image.
+
 ### Windows x64 frame recovery
 
 `python3 tools/test-win64-frame.py "$root/bin/rustc" "$plugin"` links
