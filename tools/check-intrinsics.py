@@ -1588,7 +1588,8 @@ def patch(root):
     let ty = scalar_to_clif_type(tcx, element);
     let lanes = count.as_u32().next_power_of_two();
     debug_assert_eq!(u64::from(lanes * ty.bytes()), layout.size.bytes());
-    // LLVM passes a direct one-lane integer vector as a scalar.
+    // CLIF represents a one-lane vector as a scalar. AArch64 GNU/Linux
+    // uses a separate ABI carrier for direct integer vector calls.
     // repr(C) records wrapping it use rustc's separate Cast classification.
     ty.by(lanes).unwrap()""")
     values = root / "src/value_and_place.rs"

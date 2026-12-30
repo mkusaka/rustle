@@ -775,6 +775,7 @@ impl ObjectModule {
                 segment.as_bytes().to_vec(), section.as_bytes().to_vec(), SectionKind::Text,
             );
             if let SectionFlags::MachO { flags, .. } = self.object.section_flags_mut(id) {
+                use object::macho;
                 *flags = attrs | macho::S_ATTR_PURE_INSTRUCTIONS | macho::S_ATTR_SOME_INSTRUCTIONS;
             }
             self.rustle_text_sections.insert(name.to_owned(), id);

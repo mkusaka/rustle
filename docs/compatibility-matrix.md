@@ -35,6 +35,11 @@ signaling NaNs in scalar `copysign`. The level 0 control preserved
 those bits. Rustle passes the cast and sign checks at both levels.
 The differential rows also exercise 17-lane gathers and mask selection.
 
+For narrowing to `f16`, the numeric probe checks 63,488 signed rounding
+boundaries, including the transition to infinity. It tests each midpoint
+and both adjacent values in scalar `f32`, `f64` and `f128`, plus three-lane
+`f32` and `f64` vectors. At exact ties it expects the even significand.
+
 [The bfloat16 probe](../tools/test-aarch64-bfloat.py) checks all 65,536
 bit patterns of `core::num::f16b` on AArch64 GNU/Linux. It compares the
 widening to `f32` against the expected bits and checks ordering against
@@ -42,6 +47,27 @@ zero. At optimization levels 0 and 3, the stock and Rustle backends
 each build callers and libraries in all four combinations. The calls
 cover Rust scalar arguments, the ninth C argument on the stack, and
 homogeneous triples in floating-point registers.
+
+### Compare libm on AArch64 GNU/Linux
+
+The [libm probe](../tools/test-cross-libm.py) checks the checksum of the
+published archive and compiles the library and caller directly with each
+backend at optimization level 0. It enables the architecture paths and
+unstable float widths. The 163 functions cover 19 for `f16`, 62 each for
+`f32` and `f64`, and 20 for `f128`. The comparison preserves signed zero
+and normalizes NaN payloads. It checks agreement between the backends,
+without establishing the accuracy of libm itself.
+
+Use an AArch64 GNU/Linux host or install the pinned AArch64 standard
+library, cross GCC and QEMU user emulation on x86-64.
+
+```bash
+cargo info libm@0.2.16
+root=$(rustc +nightly-2026-11-13 --print sysroot)
+LD_LIBRARY_PATH="$root/lib" python3 tools/test-cross-libm.py \
+  "$root/bin/rustc" target/tools/librustc_codegen_cranelift.so \
+  "${CARGO_HOME:-$HOME/.cargo}"/registry/cache/*/libm-0.2.16.crate
+```
 
 ## Reproduce the object survey
 
@@ -531,7 +557,7 @@ python3 tools/test-riscv64-sret.py "$root/bin/rustc" "$plugin"
 python3 tools/test-cross-cargo.py "$root/bin/rustc" "$plugin" riscv64
 ```
 
-All three ABI probes check 16-byte alignment at callee entry and restoration of
+The three Unicorn ABI probes check 16-byte alignment at callee entry and restoration of
 the stack and frame pointer registers. They run both directions against
 LLVM on GNU, musl and bare-metal RV64GC with the LP64D calling convention.
 
@@ -549,6 +575,23 @@ The indirect-return probe adds 786 mixed-compiler calls and 393 controls.
 It reserves a0 for a 32-byte record's destination and verifies all four
 words plus the adjacent bytes. Both fixed and variadic functions return
 the record with a named or unnamed 128-bit input.
+
+The GNU Linux cross-crate probe runs under QEMU with the pinned
+`riscv64gc-unknown-linux-gnu` standard library, `riscv64-linux-gnu-gcc`
+and the cross libc installed. The cross-ABI CI job picks it up through
+`tools/test-riscv64-*.py`.
+
+```bash
+python3 tools/test-riscv64-float.py "$root/bin/rustc" "$plugin"
+```
+
+The probe checks all four LLVM and Rustle caller/library combinations
+at optimization levels 0 and 3, with 256 bit patterns per run. It checks
+that the ninth and tenth `f16`, `f32` and `f64` arguments use integer
+slots after the eight Rust ABI floating-point registers fill. C ABI
+cases include `f16` overflow with an indirect result, a 16-byte-aligned
+`f128` after nine integer arguments, and a variadic callee with named
+`f16` and `f128` parameters followed by two unnamed integer arguments.
 
 The Cargo probe builds core and alloc for GNU Linux, links a static
 library with GNU ld and runs 28 sorting cases and four `VaList` cases

@@ -65,8 +65,11 @@ while (( $# )); do
                 unstable-options)
                     unstable_options=true
                     globals+=("-Z$unstable") ;;
+                host-config|target-applies-to-host|any-build-script-metadata|dual-proc-macros|\
                 avoid-dev-deps|bindeps|feature-unification|build-analysis|sbom|\
-                binary-dep-depinfo|rustdoc-depinfo|build-std|build-std=*|build-std-features=*|\
+                binary-dep-depinfo|rustdoc-depinfo|rustdoc-scrape-examples|rustdoc-mergeable-info|rustdoc-map|\
+                embed-metadata|embed-metadata=*|build-dir-new-layout|build-dir-new-layout=*|\
+                build-std|build-std=*|build-std-features=*|\
                 profile-rustflags|codegen-backend|panic-immediate-abort|public-dependency|\
                 profile-hint-mostly-unused|hint-min-opt-level|minimal-versions|direct-minimal-versions)
                     globals+=("-Z$unstable") ;;

@@ -173,7 +173,7 @@ impl ConfigFiles {
             .push((path.to_owned(), metadata_stamp(fs::symlink_metadata(path))));
     }
 
-    fn changed(&self) -> bool {
+    pub fn changed(&self) -> bool {
         self.0
             .iter()
             .any(|(path, old)| metadata_stamp(fs::symlink_metadata(path)) != *old)
@@ -465,12 +465,19 @@ fn run(cmd: &mut Command, fd: &OwnedFd, target: &Path, profiles: &mut Profiles<'
     }
 }
 
+pub struct Inputs<'a> {
+    pub paths: &'a [PathBuf],
+    pub files: &'a ConfigFiles,
+    pub sources: &'a [PathBuf],
+    pub refresh: &'a dyn Fn() -> Result<bool>,
+}
+
 pub fn build(
     cmd: &mut Command,
     root: &Path,
     exclude: &[PathBuf],
     configs: &[&str],
-    inputs: (&[PathBuf], &ConfigFiles, &[PathBuf]),
+    inputs: Inputs<'_>,
     rerun: Option<&Path>,
     retest: bool,
 ) -> Result<Option<Replan>> {
@@ -487,7 +494,12 @@ pub fn build(
             });
         }
     }
-    let (paths, files, sources) = inputs;
+    let Inputs {
+        paths,
+        files,
+        sources,
+        refresh,
+    } = inputs;
     let mut profiles = Profiles::new(paths);
     profiles.files = Some(files);
     profiles.registry = profiles::Registry::new(cmd);
@@ -508,6 +520,22 @@ pub fn build(
             }
             // A config filename may have appeared since the last build.
             crate::inline_config::validate(configs)?;
+            match refresh() {
+                Ok(true) => {
+                    eprintln!("rustle: workspace manifest changed, refreshing build plan");
+                    return Ok(Some(Replan));
+                }
+                // An editor can temporarily leave an invalid Cargo.toml. Keep
+                // the old subscriptions until Cargo can read the workspace.
+                Err(err) => {
+                    eprintln!("{err}rustle: invalid workspace, waiting for edits");
+                    if needs_rescan(&fd, rerun.is_some() || retest, &mut profiles)? {
+                        break;
+                    }
+                    continue;
+                }
+                Ok(false) => {}
+            }
             if let Some(target) = rerun {
                 run(
                     cmd,

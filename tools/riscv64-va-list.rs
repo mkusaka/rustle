@@ -2,8 +2,8 @@
 // Fixed FP overflow and all unnamed floats have already become integer words.
 fn rustle_rv64_words(tcx: TyCtxt<'_>, sig: &Signature) -> usize {
     sig.params.iter().map(|p| match p.value_type {
-        types::F32 | types::F64 => 0,
-        types::I128 => 2,
+        types::F16 | types::F32 | types::F64 => 0,
+        types::I128 | types::F128 => 2,
         t if t.is_int() && !matches!(p.purpose, ArgumentPurpose::StructArgument(_)) => 1,
         _ => tcx.dcx().fatal("unsupported RV64 variadic fixed argument"),
     }).sum()

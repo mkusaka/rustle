@@ -75,7 +75,9 @@ fn rustle_stack_fixes<'tcx>(
     let mut plan = WideAbi::default();
     let mut alignment = 16;
     let mut fixes = Vec::new();
-    if tcx.sess.target.arch == Arch::RiscV64 && abi.conv == CanonAbi::C {
+    if tcx.sess.target.arch == Arch::RiscV64
+        && matches!(abi.conv, CanonAbi::C | CanonAbi::Rust | CanonAbi::RustCold)
+    {
         riscv64_stack_fixes(tcx, abi, &mut fixes);
     }
     if tcx.sess.target.arch == Arch::AArch64 && abi.conv == CanonAbi::C && abi.c_variadic
@@ -227,7 +229,7 @@ fn rustle_stack_signature<'tcx>(
         let stack = |n| AbiParam::special(types::I64, ArgumentPurpose::StructArgument(n));
         match fix {
             RustleStackFix::FloatBits(ty) => {
-                params[index] = AbiParam::new(if ty == types::F32 { types::I32 } else { types::I64 });
+                params[index] = AbiParam::new(ty.as_int());
             }
             RustleStackFix::SkipWord => params.insert(index, AbiParam::new(types::I64)),
             RustleStackFix::DarwinWord(_) => params[index] = AbiParam::new(types::I64),
@@ -276,7 +278,7 @@ fn rustle_stack_args<'tcx>(
                 args[index] = codegen_bitcast(fx, types::F64, bits);
             }
             RustleStackFix::FloatBits(ty) => {
-                let bits = if ty == types::F32 { types::I32 } else { types::I64 };
+                let bits = ty.as_int();
                 args[index] = codegen_bitcast(fx, bits, args[index]);
             }
             RustleStackFix::SkipWord => {
@@ -460,8 +462,8 @@ fn aarch64_hfa_fixes<'tcx>(
     }
 }
 
-// LP64D passes a fixed scalar float via the integer convention after
-// fa0..fa7. The back end also splits I128 into two I64s before allocating
+// LP64D passes fixed half/single/double floats in integer slots after
+// fa0..fa7. The back end also splits I128 and F128 into two I64s before allocating
 // stack slots, so explicitly preserve the original 16-byte alignment.
 fn riscv64_stack_fixes<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -475,13 +477,13 @@ fn riscv64_stack_fixes<'tcx>(
         let unnamed = abi.c_variadic && ordinal >= abi.fixed_count as usize;
         for param in arg.get_abi_param(tcx) {
             let ty = param.value_type;
-            if matches!(ty, types::F32 | types::F64) && !unnamed && fp < 8 {
+            if matches!(ty, types::F16 | types::F32 | types::F64) && !unnamed && fp < 8 {
                 fp += 1;
             } else {
-                if matches!(ty, types::F32 | types::F64) {
+                if matches!(ty, types::F16 | types::F32 | types::F64) {
                     fixes.push((index, RustleStackFix::FloatBits(ty)));
                 }
-                if ty == types::I128 {
+                if matches!(ty, types::I128 | types::F128) {
                     // Fixed parameters may straddle a7 and the first stack
                     // word. Unnamed aligned pairs always start at an even word.
                     if (unnamed || words >= 8) && words % 2 != 0 {

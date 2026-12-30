@@ -53,3 +53,35 @@ for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py
     "$cli" rustle build --offline --config "build.target=['$target', 'host-tuple', ]"
     test "$(find "$CARGO_TARGET_DIR/rustle" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 3
 done
+
+# A target proc macro must coexist with the host library used for expansion.
+mkdir -p generator/src
+cat >> Cargo.toml <<'TOML'
+[dependencies]
+generator = { path = "generator" }
+TOML
+cat > generator/Cargo.toml <<'TOML'
+[package]
+name = "generator"
+version = "0.1.0"
+edition = "2024"
+[lib]
+proc-macro = true
+TOML
+cat > generator/src/lib.rs <<'RUST'
+#[proc_macro]
+pub fn source(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    format!("{:?}", std::env::consts::ARCH).parse().unwrap()
+}
+RUST
+cat > src/main.rs <<'RUST'
+fn main() { println!("{} {}", generator::source!(), std::env::consts::ARCH); }
+RUST
+for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py"; do
+    export CARGO_TARGET_DIR="$work/$(basename "$cli")"
+    "$cli" rustle run --offline --target "$target" --config unstable.dual-proc-macros=true >stdout
+    grep -Fx "$host $arch" stdout
+    for profile in debug "$target/debug"; do
+        find "$CARGO_TARGET_DIR"/rustle/*/"$profile" -name 'libgenerator-*.so' -print -quit | grep -q .
+    done
+done

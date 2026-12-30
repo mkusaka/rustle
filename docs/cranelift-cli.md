@@ -24,6 +24,8 @@ mode this needs both a build script and an exported C ABI function.
 A visible Rustle `fn entry()` keeps the bare startup for such callbacks.
 If the package has a build script or a procedural macro library, automatic
 mode uses Cranelift for these host units and Rustle for the entry binary.
+For a bare binary with dependencies, Rustle checks Cargo's unit graph for
+host units pulled in by active features and transitive dependencies.
 
 The same package can also expose a `staticlib` or `cdylib`. A default
 build includes those outputs. Selecting a single binary skips an FFI-only
@@ -403,6 +405,19 @@ For profiling, use
 These options also work in `build.rustdocflags` and in target-specific flags.
 Other codegen options, backend selectors and linker flags remain outside this subset.
 
+For host build scripts and procedural macros, use `-Zhost-config` together
+with `-Ztarget-applies-to-host`. Set `target-applies-to-host = false` and
+put conditional flags in `host.rustflags` or `host.<host-triple>.rustflags`.
+Cargo keeps these separate from the flags for the final target.
+With `-Zany-build-script-metadata`, a dependency without a `links` key can
+pass `cargo::metadata=val=42` to its dependent's build script. For example,
+the dependency `meta-child` sets `CARGO_DEP_META_CHILD_VAL` to `42`.
+
+For a cross build, `-Zdual-proc-macros` builds the macro library for both
+architectures. Expansion still runs on the host. You can also use
+`--config unstable.dual-proc-macros=true`. Use a target different from the
+host to avoid Cargo presenting two matching macro libraries to rustc.
+
 For reproducible source paths, use `--remap-path-prefix=FROM=TO`. For
 example, `build.rustflags=["--remap-path-prefix=src=project","--remap-path-scope=diagnostics"]`
 changes paths in rustc diagnostics. Rustdoc also accepts the prefix option.
@@ -475,11 +490,26 @@ Set `--config 'build.dep-info-basedir="."'` to make paths under the current
 directory relative in Cargo's Makefile-style `.d` files. In a TOML file,
 relative values follow Cargo's normal config-file base. The setting reaches
 Cargo unchanged after path resolution and does not move the artifact cache.
+To distribute a standalone `.rlib` for use with `rustc --extern`, set
+`--config unstable.embed-metadata=true` or `-Zembed-metadata=yes`. The
+pinned Cargo otherwise stores full metadata separately in a `.rmeta` file.
+For tools expecting hashed libraries under `debug/deps`, the pinned Cargo
+honors `--config unstable.build-dir-new-layout=false`. Its old
+`-Zbuild-dir-new-layout` flag only prints a stabilization warning.
+
 To include linked libraries in the dependency list, pass `-Zbinary-dep-depinfo`.
 For generated documentation inputs such as a Markdown file under `target/`
 read via `include_str!`, use `cargo rustle doc -Zrustdoc-depinfo` so Cargo
-can notice changes to that file. Both nightly options also accept booleans
-in the `[unstable]` table of a `--config` file.
+can notice changes to that file. To show calls from a package's examples in
+its API docs, pass `-Zrustdoc-scrape-examples`. Use `-Zrustdoc-mergeable-info`
+to let Cargo merge the generated documentation across crates. These nightly
+options also accept booleans in the `[unstable]` table of a `--config` file.
+
+To link registry types from `doc --no-deps`, use `-Zrustdoc-map` and an
+HTTP or HTTPS base URL such as
+`--config='doc.extern-map.registries.crates-io="https://docs.rs/"'`.
+Cargo expands `{pkg_name}` and `{version}` in URL templates. The setting
+controls generated links and works with offline vendored dependencies.
 
 Other supported keys are `build.jobs`, `build.incremental`, `build.target-dir`, `build.build-dir`, `net.offline`, `net.retry`
 and `profile.<name>.<field>`, where the field is `opt-level`, `codegen-units`,
@@ -1797,7 +1827,9 @@ the workspace, it monitors `src/`, `build.rs` and `Cargo.toml`. Changes to
 the dependency manifest refresh the paths for `lib.path` and `package.build`.
 Watch tracks those package-relative files individually. It skips paths with
 `..` and does not scan additional directories outside `src/` or transitive
-packages. Restart watch after adding a new external dependency.
+packages. Editing the workspace or a member manifest refreshes the list of
+direct path dependencies. If Cargo cannot parse the edited manifest, watch
+reports the error and waits for another edit.
 
 The second command also keeps a
 compiler process loaded and forks a child for each eligible primary-package

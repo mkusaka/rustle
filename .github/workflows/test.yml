@@ -131,6 +131,7 @@ jobs:
           done
           for target in aarch64-unknown-linux-gnu riscv64gc-unknown-linux-gnu; do
             python3 tools/test-portable-simd.py "$root/bin/rustc" "$plugin" --target "$target" || status=1
+            python3 tools/test-cross-simd-lanes.py "$root/bin/rustc" "$plugin" --target "$target" || status=1
           done
           for arch in aarch64 riscv64; do
             python3 tools/test-cross-cargo.py "$root/bin/rustc" "$plugin" "$arch" || status=1

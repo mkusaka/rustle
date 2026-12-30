@@ -2,6 +2,7 @@
 """Exercise OpenMP query and launch ABIs, host manifest and unavailable transforms."""
 from pathlib import Path
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -156,6 +157,33 @@ void verify_calls(void) { assert(!phase && i == 2); }
 """
 
 
+def build_failure(result):
+    # Never expose source paths, linker command lines or arbitrary stderr in CI.
+    codes = sorted(set(re.findall(r"error\[(E[0-9]{4})\]", result.stderr)))
+    if codes:
+        return ", ".join(codes)
+    for token, label in (
+        ("unsupported offload Region field order", "field order"),
+        ("unsupported offload kernel argument ABI", "argument ABI"),
+        ("offload argument type mismatch", "layout"),
+        ("type mismatch in offload kernel", "type check"),
+        ("-Zoffload is not supported", "options"),
+        ("expected a little-endian ELF64", "image header"),
+        ("internal compiler error", "compiler panic"),
+        ("panicked at", "panic"),
+        ("undefined reference", "undefined symbol"),
+        ("cannot find -l", "missing library"),
+        ("relocation truncated", "relocation range"),
+        ("relocation R_AARCH64", "AArch64 relocation"),
+        ("multiple definition", "duplicate symbol"),
+        ("linking with", "linker"),
+        ("Assembler messages:", "assembler"),
+    ):
+        if token in result.stderr:
+            return label
+    return "compiler"
+
+
 def check_launch(cmd, run, linker, runner):
     flags = [*cmd, "-Zunstable-options", "-Csymbol-mangling-version=v0",
              "-Zoffload=Test", "--crate-name", "host_launch"]
@@ -168,7 +196,8 @@ def check_launch(cmd, run, linker, runner):
                      "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=runtime.o",
                      "-Ccodegen-units=1", f"-Copt-level={level}", "-o", "launch", "-"], LAUNCH)
         if build.returncode:
-            raise SystemExit(f"OpenMP Test host build failed at opt-level {level}")
+            raise SystemExit(f"OpenMP Test host build failed at opt-level {level} "
+                             f"({build_failure(build)}, exit {build.returncode})")
         sections = run(["readelf", "-SW", "launch"])
         if sections.returncode or "llvm_offload_entries" not in sections.stdout.split():
             raise SystemExit("Missing OpenMP Test registration section")
@@ -251,17 +280,7 @@ def check_mapper_forms(cmd, run, linker, runner):
             "&input, &mut output, &mut data[1..=len]", args)
         build = run(flags, source)
         if build.returncode:
-            import re
-            codes = sorted(set(re.findall(r"error\[(E[0-9]{4})\]", build.stderr)))
-            stage = next((label for token, label in (
-                ("unsupported offload Region field order", "field order"),
-                ("unsupported offload kernel argument ABI", "argument ABI"),
-                ("offload argument type mismatch", "layout"),
-                ("type mismatch in offload kernel", "type check"),
-                ("internal compiler error", "compiler panic"),
-                ("linking with", "link"),
-            ) if token in build.stderr), "compiler")
-            detail = ", ".join(codes) or stage
+            detail = build_failure(build)
             raise SystemExit(f"OpenMP {name} mapper compilation failed ({detail})")
         if run([*runner, "./mapper"]).returncode:
             raise SystemExit(f"OpenMP {name} mapper ABI mismatch")
@@ -313,15 +332,7 @@ def check_host_image(cmd, run, linker, runner, folder):
     source = LAUNCH.replace("unsafe { verify_calls(); }", 'unsafe { verify_calls(); } println!("main");')
     built = run([*flags, "--emit=link,dep-info=image.d", f"-Zoffload=Host={image}", "-"], source)
     if built.returncode:
-        # Keep compiler paths and link lines out of public CI diagnostics.
-        stage = next((label for token, label in (
-            ("undefined reference", "undefined symbol"),
-            ("cannot find -l", "missing library"),
-            ("linking with", "linker"),
-            ("internal compiler error", "compiler panic"),
-            ("-Zoffload is not supported", "options"),
-            ("expected a little-endian ELF64", "image header"),
-        ) if token in built.stderr), "compiler")
+        stage = build_failure(built)
         raise SystemExit(f"OpenMP Host image build failed ({stage}, exit {built.returncode})")
     depfile = (root / "image.d").read_text()
     if str(image) not in depfile.replace(r"\ ", " "):

@@ -627,6 +627,34 @@ class CraneliftCLI(unittest.TestCase):
             self.assertEqual(result.stdout.strip(), "started")
 
     @unittest.skipUnless(shutil.which("cc"), "requires a C compiler")
+    def test_host_config_and_build_script_metadata(self):
+        self.require_clif()
+        child = self.root / "dep"
+        (child / "src").mkdir(parents=True)
+        (child / "Cargo.toml").write_text('[package]\nname="meta-child"\nversion="0.1.0"\nedition="2021"\n')
+        (child / "src/lib.rs").write_text("pub fn value() -> i32 { 1 }")
+        (child / "build.rs").write_text('fn main() { println!("cargo::metadata=val=42"); }')
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[dependencies]\nmeta-child={path="dep"}\n')
+        (self.root / "build.rs").write_text(
+            'fn main() { assert!(cfg!(host_probe)); '
+            'println!("cargo::rustc-env=CHILD_VALUE={}", std::env::var("CARGO_DEP_META_CHILD_VAL").unwrap()); }')
+        (self.root / "src/main.rs").write_text(
+            '#![allow(unexpected_cfgs)] fn main() { assert!(!cfg!(host_probe)); '
+            'println!("metadata {} child {}", env!("CHILD_VALUE"), meta_child::value()); }')
+        flags = '["--cfg=host_probe","--check-cfg=cfg(host_probe)"]'
+        (self.root / "host.toml").write_text(
+            'target-applies-to-host=false\n[unstable]\nhost-config=true\ntarget-applies-to-host=true\n'
+            'any-build-script-metadata=true\n[host]\nrustflags=' + flags + '\n')
+        for item, args in (("0", ["--config", "host.toml"]),
+                           ("1", ["-Ztarget-applies-to-host", "--config=unstable.host-config=true",
+                                  "--config=target-applies-to-host=false", "-Zany-build-script-metadata",
+                                  "--config=host.rustflags=" + flags])):
+            with self.subTest(python=item):
+                out = self.root / ("host-" + item)
+                result = self.invoke("run", "--target-dir", str(out), *args, RUSTLE_PYTHON=item)
+                self.assertIn("metadata 42 child 1", result.stdout)
+
     def test_build_script_linked_c_main(self):
         self.require_clif()
         (self.root / "src/main.rs").write_text(
@@ -689,6 +717,41 @@ pub fn entry() -> u8 { clif_app::answer!() }
                                  RUSTLE_RATTLE=str(Path(rattle).resolve()))
             self.assertEqual(result.returncode, 42)
             self.assertIn("rustle-clif: host", result.stderr)
+
+    def test_feature_gated_host_dependency_of_bare_entry(self):
+        self.require_clif()
+        rattle = os.getenv("RUSTLE_RATTLE") or shutil.which("rattle") or ROOT / "target/tools/rattle"
+        if not Path(rattle).is_file():
+            self.skipTest("install Rattle")
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[dependencies]\nbridge={path="bridge",optional=true}\n')
+        for name, settings in (("bridge", '[dependencies]\nmacros={path="../macros"}'),
+                               ("macros", "[lib]\nproc-macro=true")):
+            dep = self.root / name
+            (dep / "src").mkdir(parents=True)
+            (dep / "Cargo.toml").write_text(
+                f'[package]\nname="{name}"\nversion="0.1.0"\nedition="2021"\n{settings}\n')
+        (self.root / "macros/src/lib.rs").write_text("""
+extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro] pub fn answer(_: TokenStream) -> TokenStream { "42".parse().unwrap() }
+""")
+        (self.root / "bridge/src/lib.rs").write_text("#![no_std]\npub use macros::answer;")
+        (self.root / "src/main.rs").write_text("""
+#![no_std]
+#![no_main]
+#[cfg(feature="bridge")] pub fn entry() -> u8 { bridge::answer!() }
+#[cfg(not(feature="bridge"))] pub fn entry() -> u8 { 41 }
+#[panic_handler] fn panic(_: &core::panic::PanicInfo) -> ! { loop {} }
+""")
+        for item in ("0", "1"):
+            for flags, expected in (([], 41), (["-Fbridge"], 42)):
+                with self.subTest(python=item, flags=flags):
+                    result = self.invoke("run", *flags, ok=False, RUSTLE_ENGINE="auto", RUSTLE_PYTHON=item,
+                                         CARGO_TARGET_DIR=str(self.root / ("out" + item)),
+                                         RUSTLE_RATTLE=str(Path(rattle).resolve()))
+                    self.assertEqual(result.returncode, expected)
+                    self.assertEqual("rustle-clif: host" in result.stderr, bool(flags))
 
     def test_no_std_exported_main_with_custom_harnesses(self):
         self.require_clif()
@@ -1438,6 +1501,51 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                 check("shared", "t", "--no-run", "--target-dir=explicit")
                 check("temp", "t", "--no-run", inline, "--config", "build.build-dir='temp'")
 
+    def test_watch_new_path_dependency(self):
+        self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        with tempfile.TemporaryDirectory() as outer:
+            dep = Path(outer) / "dep"
+            (dep / "src").mkdir(parents=True)
+            (dep / "Cargo.toml").write_text('[package]\nname="dep"\nversion="0.1.0"\nedition="2021"\n')
+            source = dep / "src/lib.rs"
+            app = self.root / "src/main.rs"
+            manifest = self.root / "Cargo.toml"
+            package = manifest.read_text()
+            for item in ("0", "1"):
+                with self.subTest(python=item), tempfile.NamedTemporaryFile() as log:
+                    manifest.write_text(package)
+                    app.write_text('fn main(){ println!("initial run"); }')
+                    source.write_text("pub const VALUE: u32 = 41;")
+                    self.invoke("generate-lockfile")
+                    env = dict(self.env, RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1")
+                    proc = subprocess.Popen(
+                        ["cargo", NIGHTLY, "rustle", "watch", "--run", "--offline"],
+                        cwd=self.root, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+
+                    def wait_for(marker):
+                        deadline = time.monotonic() + 100
+                        while time.monotonic() < deadline and proc.poll() is None:
+                            if marker in Path(log.name).read_text(errors="replace"):
+                                return
+                            time.sleep(0.05)
+                        self.fail(f"missing watch output: {marker}")
+
+                    try:
+                        wait_for("initial run")
+                        manifest.write_text("[package")
+                        wait_for("invalid workspace, waiting for edits")
+                        app.write_text('fn main(){ println!("newdep {}", dep::VALUE); }')
+                        manifest.write_text(package + '[dependencies]\ndep={path=' + json.dumps(str(dep)) + '}\n')
+                        wait_for("workspace manifest changed")
+                        wait_for("newdep 41")
+                        source.write_text("pub const VALUE: u32 = 42;")
+                        wait_for("newdep 42")
+                    finally:
+                        if proc.poll() is None:
+                            os.killpg(proc.pid, signal.SIGTERM)
+                        proc.wait(timeout=15)
+
     def test_watch_external_path_dependency(self):
         self.require_clif()
         self.env.pop("RUSTLE_MIR_ADAPTER", None)
@@ -1592,6 +1700,80 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
         self.assertTrue((self.root / "output dir/rustle").is_dir())
         self.assertTrue((self.root / "separate build/rustle").is_dir())
         self.assertFalse((self.root / "target").exists())
+
+    def test_embedded_rlib_metadata(self):
+        self.require_clif()
+        producer = self.root / "producer"
+        (producer / "src").mkdir(parents=True)
+        (producer / "Cargo.toml").write_text(
+            '[package]\nname="simple_lib"\nversion="0.1.0"\nedition="2021"\n')
+        (producer / "src/lib.rs").write_text("pub fn value() -> u32 {42}")
+        (self.root / "src/main.rs").write_text('fn main(){ println!("value {}", bundle::value()); }')
+        (self.root / "library.toml").write_text(
+            "[unstable]\nembed-metadata=true\nbuild-dir-new-layout=false\n")
+        for item, args in (("0", ["--config", "library.toml"]),
+                           ("1", ["--config=unstable.embed-metadata=true",
+                                  "--config=unstable.build-dir-new-layout=false"])):
+            with self.subTest(python=item):
+                with tempfile.TemporaryDirectory() as out:
+                    self.invoke("build", "--lib", "--manifest-path", "producer/Cargo.toml",
+                                "--target-dir", out, *args, RUSTLE_PYTHON=item)
+                    archive, = Path(out).rglob("debug/deps/libsimple_lib-*.rlib")
+                    bundle = self.root / ("libbundle" + item + ".rlib")
+                    shutil.copyfile(archive, bundle)
+                # The producer's .rmeta is gone. Only the copied .rlib can
+                # supply both the types and the compiled implementation.
+                self.invoke("rustc", "--bin", "clif_app", "--target-dir", "consumer-" + item,
+                            "--", "--extern=bundle=" + str(bundle), RUSTLE_PYTHON=item)
+
+    def test_rustdoc_registry_map(self):
+        self.require_clif()
+        dep = self.root / "vendor/vendor_probe"
+        (dep / "src").mkdir(parents=True)
+        (dep / "src/lib.rs").write_text("pub struct Report;")
+        (dep / "Cargo.toml").write_text(
+            '[package]\nname="vendor_probe"\nversion="1.0.0"\nedition="2021"\n')
+        (dep / ".cargo-checksum.json").write_text('{"files":{},"package":null}')
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[dependencies]\nvendor_probe="1"\n')
+        (self.root / "src/lib.rs").write_text("pub fn report() -> vendor_probe::Report { vendor_probe::Report }")
+        (self.root / ".cargo").mkdir()
+        (self.root / ".cargo/config.toml").write_text(
+            '[source.crates-io]\nreplace-with="vendored"\n[source.vendored]\ndirectory="vendor"\n')
+        (self.root / "docs.toml").write_text(
+            '[unstable]\nrustdoc-map=true\n[doc.extern-map.registries]\n'
+            'crates-io="https://docs.invalid/releases/{version}/{pkg_name}/"\n')
+        for item, args, expected in (("0", ["--config", "docs.toml"], "releases/1.0.0/vendor_probe"),
+                                     ("1", ["-Zrustdoc-map",
+                                            '--config=doc.extern-map.registries.crates-io="https://docs.invalid/"'],
+                                      "vendor_probe/1.0.0")):
+            with self.subTest(python=item):
+                out = self.root / ("docs-" + item)
+                self.invoke("doc", "--lib", "--no-deps", "--target-dir", str(out), *args, RUSTLE_PYTHON=item)
+                page, = out.rglob("fn.report.html")
+                self.assertIn(f'href="https://docs.invalid/{expected}/vendor_probe/struct.Report.html"',
+                              page.read_text())
+
+    def test_rustdoc_example_scraping_and_merge(self):
+        self.require_clif()
+        (self.root / "src/lib.rs").write_text("pub fn summarize(input: &str) -> usize { input.len() }")
+        (self.root / "examples").mkdir()
+        (self.root / "examples/consumer.rs").write_text(
+            'fn main() { println!("{}", clif_app::summarize("example-call")); }')
+        (self.root / "docs.toml").write_text(
+            "[unstable]\nrustdoc-scrape-examples=true\nrustdoc-mergeable-info=true\n")
+        for item, args in (("0", ["--config", "docs.toml"]),
+                           ("1", ["--config=unstable.rustdoc-scrape-examples=true",
+                                  "--config=unstable.rustdoc-mergeable-info=true"])):
+            with self.subTest(python=item):
+                out = self.root / ("docs-" + item)
+                self.invoke("doc", "--lib", "--no-deps", "--target-dir", str(out), *args, RUSTLE_PYTHON=item)
+                page, = out.rglob("fn.summarize.html")
+                html = page.read_text()
+                self.assertIn("consumer.rs", html)
+                self.assertIn("example-call", html)
+                self.assertIn("clif_app", (page.parent.parent / "crates.js").read_text())
+                self.assertTrue(any(out.rglob("clif_app.json")))
 
     def test_binary_and_rustdoc_dependency_tracking(self):
         self.require_clif()

@@ -90,7 +90,8 @@ def option(args, name):
 MANIFEST_OPTIONS = ("bindeps", "script", "profile-rustflags", "codegen-backend",
                     "panic-immediate-abort", "feature-unification", "public-dependency",
                     "profile-hint-mostly-unused", "hint-min-opt-level", "minimal-versions",
-                    "direct-minimal-versions", "avoid-dev-deps", "sbom")
+                    "direct-minimal-versions", "avoid-dev-deps", "sbom", "host-config",
+                    "target-applies-to-host")
 
 
 def manifest_setting(key):
@@ -267,7 +268,7 @@ def profile_key(key):
 
 def flag_key(key):
     return ((key.endswith(".rustflags") and profile_key(key) is not None) or
-            key in ("build.rustflags", "build.rustdocflags") or
+            key in ("build.rustflags", "build.rustdocflags", "host.rustflags", f"host.{TARGET}.rustflags") or
             target_field(key) in ("rustflags", "rustdocflags"))
 
 
@@ -411,6 +412,8 @@ def inline_config_allowed(text, *, targets_only=False):
             return len(table) == 1 and isinstance(args, list) and config_args(args) is not None and all(args)
         return len(table) == 1 and (config_args(args) is not None if runner else
                                     allowed_flags(args, rustdoc=key.endswith(".rustdocflags")))
+    if re.fullmatch(r"doc\.extern-map\.registries\.[A-Za-z0-9_-]+", key):
+        return bool(quoted and re.fullmatch(r"https?://[A-Za-z0-9][A-Za-z0-9._:/%~{}-]*", quoted))
     if re.fullmatch(r"source\.[A-Za-z0-9_-]+\.replace-with", key):
         return bool(quoted and re.fullmatch(r"[A-Za-z0-9_-]+", quoted))
     if directory_assignment(text) or build_assignment(text, "dep-info-basedir") or dependency_path(key):
@@ -447,7 +450,10 @@ def inline_config_allowed(text, *, targets_only=False):
             return boolean
         return (not dot or field == "value") and valid
     if key in ("build.incremental", "build.analysis.enabled", "build.sbom", "net.offline",
-               "unstable.binary-dep-depinfo", "unstable.rustdoc-depinfo") or manifest_setting(key):
+               "target-applies-to-host", "unstable.any-build-script-metadata", "unstable.dual-proc-macros",
+               "unstable.embed-metadata", "unstable.build-dir-new-layout",
+               "unstable.binary-dep-depinfo", "unstable.rustdoc-depinfo", "unstable.rustdoc-scrape-examples",
+               "unstable.rustdoc-mergeable-info", "unstable.rustdoc-map") or manifest_setting(key):
         return boolean
     if value.startswith("-") or (number is not None and number >= 2**32):
         return False
@@ -1611,11 +1617,14 @@ def build_roots(flags, env, *, harness=None):
                               *(f for f in flags if f not in ("--unit-graph", "--run", "--run-tests")), env=env))
     if graph.get("version") != 1:
         raise Error("unsupported Cargo unit graph version")
+    host_units = any(u["target"]["kind"][0] in ("custom-build", "proc-macro") for u in graph["units"])
     if harness:
         # CARGO_BIN_EXE_* binaries can be dependencies of the test roots.
-        return [unit for unit in graph["units"] if unit["mode"] == "build"
-                and unit["target"]["kind"][0] in ("bin", "example")]
-    return [graph["units"][i] for i in graph["roots"]]
+        roots = [unit for unit in graph["units"] if unit["mode"] == "build"
+                 and unit["target"]["kind"][0] in ("bin", "example")]
+    else:
+        roots = [graph["units"][i] for i in graph["roots"]]
+    return roots, host_units
 
 
 def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
@@ -1642,13 +1651,13 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
         return any(t["kind"][0] in ("bin", "example") and bare_root([t["src_path"]], build_script=False)
                    for p in metadata["packages"] for t in p["targets"])
 
-    resolved = None
+    resolved = host_units = None
     if complex_selection or harness:
         if (running and glob) or not metadata.get("workspace_root"):
             return False, False
         if not possible():
             return False, False
-        resolved = build_roots(flags, env if env is not None else os.environ, harness=harness)
+        resolved, host_units = build_roots(flags, env if env is not None else os.environ, harness=harness)
     workspace = bool({"--workspace", "--all"} & set(flags))
     bins, examples = groups["--bin"], groups["--example"]
     hosted = bool(harness) or "--lib" in flags
@@ -1672,7 +1681,7 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
     if len(choices) > 1:
         return False, False
     roots = resolved
-    found = needs_hosted = run_seen = False
+    found = needs_hosted = run_seen = has_dependencies = False
     for p in members:
         build_script = any(t["kind"][0] == "custom-build" for t in p["targets"])
         member_selected = False
@@ -1697,7 +1706,7 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
                     if roots is None:
                         if not possible():
                             return False, False
-                        roots = build_roots(flags, env if env is not None else os.environ)
+                        roots, host_units = build_roots(flags, env if env is not None else os.environ)
                     active = any(unit["pkg_id"] == p["id"] and all(
                         unit["target"][k] == target[k] for k in ("kind", "name", "src_path"))
                         for unit in roots)
@@ -1721,7 +1730,14 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
             kind in ("lib", "rlib", "dylib", "proc-macro") or
             (defaults and not running and kind in ("cdylib", "staticlib"))
             for t in p["targets"] for kind in t["kind"]))
+        has_dependencies |= member_selected and any(
+            dep.get("kind") != "dev" for dep in p.get("dependencies", []))
         found |= member_selected
+    if has_dependencies and not (hosted or needs_hosted):
+        if host_units is None:
+            check_inline_configs(flags)
+            _, host_units = build_roots(flags, env if env is not None else os.environ)
+        needs_hosted = host_units
     return found and not hosted, found and (hosted or needs_hosted)
 
 
@@ -2165,7 +2181,7 @@ def dependency_sources(metadata, inputs, track=None):
     return sources
 
 
-def plan(command, args, env, watch_inputs=None, config_files=None, watch_dirs=None):
+def plan(command, args, env, watch_inputs=None, config_files=None, workspace=None):
     import json
     import shutil
 
@@ -2207,7 +2223,7 @@ def plan(command, args, env, watch_inputs=None, config_files=None, watch_dirs=No
 
     configs = ["--config=" + value for value in option_values(flags, "--config")]
 
-    def workspace_metadata(overrides):
+    def workspace_metadata(overrides, flags=flags, env=env):
         cargo = env.get("CARGO") or "cargo"
         manifest = manifest_path(flags)
         # Metadata lacks --target-dir. Let Cargo resolve whether build-dir
@@ -2345,8 +2361,24 @@ def plan(command, args, env, watch_inputs=None, config_files=None, watch_dirs=No
         check_clif_flags(tail[1:], env)
     if watch_inputs is not None and requested == "cranelift":
         watch_inputs.update(profile_inputs(env, metadata, targets))
-    if watch_dirs is not None and watch_inputs is not None:
-        watch_dirs.update(dependency_sources(metadata, watch_inputs, record))
+    if workspace is not None and watch_inputs is not None:
+        workspace["dirs"] = dependency_sources(metadata, watch_inputs, record)
+        # Include the virtual workspace root. Scripts use their own source as
+        # the manifest and must not replan on every ordinary source edit.
+        paths = {Path(metadata["workspace_root"]) / "Cargo.toml"}
+        paths.update(Path(pkg["manifest_path"]) for pkg in metadata["packages"]
+                     if Path(pkg["manifest_path"]).name == "Cargo.toml")
+        watch_inputs.update(path for path in paths if path.is_symlink())
+        stamps = {path: profile_stamp(path) for path in paths}
+        probe_flags, probe_env = flags.copy(), env.copy()
+
+        def refresh():
+            if all(profile_stamp(path) == stamp for path, stamp in stamps.items()):
+                return False
+            workspace_metadata(configs, probe_flags, probe_env)
+            return True
+
+        workspace["refresh"] = refresh
     base = target_dir or metadata["target_directory"]
     if "--target-dir" in flags:
         index = flags.index("--target-dir")
@@ -2479,7 +2511,7 @@ def running_application(proc, target):
         return False
 
 
-def watch(cmd, root, excludes, env, inputs=(), config_files=None, watch_dirs=()):
+def watch(cmd, root, excludes, env, inputs, config_files, workspace):
     import subprocess
     import time
 
@@ -2489,7 +2521,7 @@ def watch(cmd, root, excludes, env, inputs=(), config_files=None, watch_dirs=())
         changed = bool(config_files) and any(
             profile_stamp(path, follow_symlinks=False) != stamp for path, stamp in config_files.items())
         files = fingerprint(root, excludes, inputs)
-        for directory in sorted(watch_dirs):
+        for directory in sorted(workspace["dirs"]):
             if not directory.is_symlink() and not any(directory.is_relative_to(path) for path in excludes):
                 files.extend(fingerprint(directory, excludes))
         return files, registry.poll(), changed
@@ -2505,6 +2537,13 @@ def watch(cmd, root, excludes, env, inputs=(), config_files=None, watch_dirs=())
                 return
             if env.get("RUSTLE_ENGINE") == "cranelift":
                 check_inline_configs(cmd[:cmd.index("--")] if "--" in cmd else cmd)
+            try:
+                if workspace["refresh"]():
+                    print("rustle: workspace manifest changed, refreshing build plan", file=sys.stderr)
+                    return
+            except subprocess.CalledProcessError:
+                print("rustle: invalid workspace, waiting for edits", file=sys.stderr)
+                continue
             if cmd[1] == "run":
                 with subprocess.Popen(cmd, env=env) as child:
                     try:
@@ -2620,11 +2659,11 @@ def main(args):
     while True:
         # Reset derived wrappers, targets and cache directories on each replan.
         current = env.copy()
-        inputs, config_files, sources = set(), {}, set()
-        cmd, root, target = plan(command, rest, current, inputs, config_files, sources)
+        inputs, config_files, workspace = set(), {}, {}
+        cmd, root, target = plan(command, rest, current, inputs, config_files, workspace)
         build = Path(current["CARGO_BUILD_BUILD_DIR"])
         excludes = {target, Path(current["CARGO_TARGET_DIR"]), build.parent, build}
-        watch(cmd, root, excludes, current, inputs, config_files, sources)
+        watch(cmd, root, excludes, current, inputs, config_files, workspace)
 
 
 if __name__ == "__main__":

@@ -339,6 +339,24 @@ QEMU user mode for both binaries. Set `QEMU_AARCH64_LD_PREFIX` or
 `QEMU_RISCV64_LD_PREFIX` to override `/usr/aarch64-linux-gnu` or
 `/usr/riscv64-linux-gnu`. Native binaries run directly.
 
+### AArch64 narrow integer SIMD calls
+
+For the GNU/Linux AArch64 target, the stock compiler passes a one-lane
+integer or pointer vector in the low bits of a SIMD register. It widens each lane
+of a two-lane byte or halfword vector to 32 bits, and each lane of a
+four-lane byte vector to 16 bits. Rustle uses the same locations for
+arguments and results. When the SIMD registers run out, these widened
+vectors occupy eight-byte stack slots.
+
+The [cross-crate check](../tools/test-cross-simd-lanes.py) runs on
+AArch64 by default. Pass `--target riscv64gc-unknown-linux-gnu` for
+the same Rust calls under the RV64 calling convention. The runner builds
+each caller and library with both backends at optimization levels 0
+and 3. It tests direct calls and function pointers for 28 signed and
+unsigned vector types, including odd lane counts, and checks pointer
+identity with one and two lanes. On AArch64 a separate mixed
+signature exercises seven stack arguments.
+
 ### Cargo workspace and property tests
 
 Run the upstream portable SIMD workspace, including its test helpers and

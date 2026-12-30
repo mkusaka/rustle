@@ -156,7 +156,10 @@ echo 'alias."ci.check.rs" = ["check", "--locked"]'
         for name in ("profile-rustflags", "codegen-backend", "panic-immediate-abort", "feature-unification",
                      "public-dependency", "profile-hint-mostly-unused", "hint-min-opt-level",
                      "minimal-versions", "direct-minimal-versions", "avoid-dev-deps", "sbom",
-                     "binary-dep-depinfo", "rustdoc-depinfo"):
+                     "host-config", "target-applies-to-host", "any-build-script-metadata", "dual-proc-macros",
+                     "embed-metadata", "embed-metadata=no", "build-dir-new-layout", "build-dir-new-layout=no",
+                     "binary-dep-depinfo", "rustdoc-depinfo",
+                     "rustdoc-scrape-examples", "rustdoc-mergeable-info", "rustdoc-map"):
             self.assertEqual(self.invoke("-Z", name, "build"),
                              ["cargo-rustle", "rustle", "build", "-Z" + name])
 

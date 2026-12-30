@@ -4,6 +4,47 @@
 use std::hint::black_box;
 use std::simd::{Simd, prelude::*};
 
+// Each midpoint of adjacent finite binary16 magnitudes is exact in f32.
+// At the last transition, 65536 stands in for the next power of two,
+// so the midpoint 65520 ties toward infinity. Include both signs.
+fn narrowing() {
+    for i in 0..0x7c00u16 {
+        let a = f16::from_bits(i) as f32;
+        let b = if i == 0x7bff {
+            65536.0
+        } else {
+            f16::from_bits(i + 1) as f32
+        };
+        let mid = black_box((a + b) * 0.5);
+        for sign in [0, 0x8000] {
+            let expected = [i, i + (i & 1), i + 1].map(|v| v | sign);
+            let x = if sign == 0 { mid } else { -mid };
+            macro_rules! around {
+                ($v:expr) => {{
+                    let v = black_box($v);
+                    let mut values = [v.next_down(), v, v.next_up()];
+                    if sign != 0 {
+                        values.reverse();
+                    }
+                    assert_eq!(values.map(|f| (f as f16).to_bits()), expected, "{i:04x}");
+                    values
+                }};
+            }
+            let p = around!(x);
+            let q = around!(x as f64);
+            around!(x as f128);
+            assert_eq!(
+                Simd::from_array(p).cast::<f16>().to_bits().to_array(),
+                expected
+            );
+            assert_eq!(
+                Simd::from_array(q).cast::<f16>().to_bits().to_array(),
+                expected
+            );
+        }
+    }
+}
+
 fn binary16() {
     for bits in 0..=u16::MAX {
         let h = black_box(f16::from_bits(bits));
@@ -76,6 +117,7 @@ fn main() {
         return;
     }
     binary16();
+    narrowing();
     let mut word = 1u128;
     for i in 0..1024 {
         word = black_box(

@@ -238,7 +238,10 @@ fn bare_project(
             return Ok(false);
         }
         // Cargo resolves build = false and custom build script paths.
-        if !dir.join("build.rs").is_file() && !text.contains("build") {
+        if !dir.join("build.rs").is_file()
+            && !text.contains("build")
+            && !text.contains("dependencies")
+        {
             return Ok(true);
         }
     }
@@ -444,7 +447,7 @@ fn harness_action(flags: &[String]) -> Option<&'static str> {
 // Metadata --no-deps cannot tell which dependency features are active:
 // target cfg, dependency kinds, renames and workspace unification all matter.
 // Ask the same Cargo for build roots without running a compiler or build script.
-fn build_roots(flags: &[String]) -> Result<Vec<serde_json::Value>> {
+fn build_roots(flags: &[String], host_units: &mut Option<bool>) -> Result<Vec<serde_json::Value>> {
     let harness = harness_action(flags);
     if harness.is_some() {
         inline_config::validate(&inline_config::overrides(flags)?)?;
@@ -469,6 +472,20 @@ fn build_roots(flags: &[String]) -> Result<Vec<serde_json::Value>> {
     if graph["version"] != 1 {
         return Err("unsupported Cargo unit graph version".into());
     }
+    // Only activated dependencies appear here. Even a no_std dependency
+    // can pull in a build script or a procedural macro several levels deep.
+    *host_units = Some(
+        graph["units"]
+            .as_array()
+            .ok_or("missing Cargo units")?
+            .iter()
+            .any(|unit| {
+                matches!(
+                    unit["target"]["kind"][0].as_str(),
+                    Some("custom-build" | "proc-macro")
+                )
+            }),
+    );
     // Cargo builds package binaries for CARGO_BIN_EXE_* even when only
     // the integration test or benchmark appears in the graph roots.
     if harness.is_some() {
@@ -563,6 +580,7 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
                         .is_some_and(|s| bare_file(Path::new(s), false))
             })
     };
+    let mut host_units = None;
     let harnesses = harness_action(flags).is_some();
     let resolved = if complex || harnesses {
         if (running && glob)
@@ -576,7 +594,7 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
         if !possible() {
             return Ok(false);
         }
-        Some(build_roots(flags)?)
+        Some(build_roots(flags, &mut host_units)?)
     } else {
         None
     };
@@ -620,6 +638,7 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
     let mut roots = None;
     let mut found = false;
     let mut run_seen = false;
+    let mut has_dependencies = false;
     for p in members {
         let build_script = p["targets"].as_array().is_some_and(|targets| {
             targets
@@ -671,7 +690,7 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
                     if !possible() {
                         return Ok(false);
                     }
-                    roots = Some(build_roots(flags)?);
+                    roots = Some(build_roots(flags, &mut host_units)?);
                 }
                 let selected = match resolved.as_ref().or(roots.as_ref().filter(|_| need_graph)) {
                     Some(units) => units.iter().any(|unit| {
@@ -710,10 +729,21 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
         // A default build includes library-only members. A run or explicit
         // target selection can legitimately skip every target in a member.
         hosted |= defaults && !running && !member_selected;
+        has_dependencies |= member_selected
+            && p["dependencies"]
+                .as_array()
+                .is_some_and(|deps| deps.iter().any(|dep| dep["kind"] != "dev"));
         *mixed |= needs_hosted && member_selected;
         found |= member_selected;
     }
     *mixed |= hosted && found;
+    if has_dependencies && !*mixed {
+        if host_units.is_none() {
+            inline_config::validate(&inline_config::overrides(flags)?)?;
+            build_roots(flags, &mut host_units)?;
+        }
+        *mixed = host_units == Some(true);
+    }
     Ok(found && !hosted)
 }
 
@@ -2431,6 +2461,33 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
             Vec::new()
         };
         let sources = watch::dependency_sources(data, workspace, &mut inputs, &mut config_files);
+        // Include the virtual root, which Cargo omits from packages. Ordinary
+        // source edits should never trigger an extra metadata query.
+        let mut manifests = watch::ConfigFiles::default();
+        let mut paths = std::collections::BTreeSet::from([workspace.join("Cargo.toml")]);
+        for package in data["packages"].as_array().into_iter().flatten() {
+            if let Some(path) = package["manifest_path"].as_str().map(Path::new)
+                && path.ends_with("Cargo.toml")
+            {
+                paths.insert(path.to_owned());
+            }
+        }
+        for path in paths {
+            manifests.record(&path);
+            if path.is_symlink() {
+                inputs.push(path.clone());
+                if let Ok(real) = path.canonicalize() {
+                    manifests.record(&real);
+                }
+            }
+        }
+        let refresh = || {
+            if !manifests.changed() {
+                return Ok(false);
+            }
+            metadata(&project_manifest(flags)?, &configs, flags)?;
+            Ok(true)
+        };
         if clif {
             // A first .cargo/config.toml can appear while watch is running.
             watch::profiles::configure(&mut cmd, &out, Some(workspace));
@@ -2463,7 +2520,12 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
             workspace,
             &exclude,
             &configs,
-            (&inputs, &config_files, &sources),
+            watch::Inputs {
+                paths: &inputs,
+                files: &config_files,
+                sources: &sources,
+                refresh: &refresh,
+            },
             rerun.then_some(out.as_path()),
             retest,
         )? {

@@ -103,6 +103,14 @@ fn target_field(key: &str) -> Option<&str> {
 }
 
 fn flag_key(key: &str) -> bool {
+    if key == "host.rustflags"
+        || key
+            .strip_prefix("host.")
+            .and_then(|s| s.strip_suffix(".rustflags"))
+            == Some(crate::TARGET)
+    {
+        return true;
+    }
     if let Some(profile) = key
         .strip_prefix("profile.")
         .and_then(|s| s.strip_suffix(".rustflags"))
@@ -277,6 +285,9 @@ pub(crate) const MANIFEST_OPTIONS: &[&str] = &[
     "minimal-versions",
     "direct-minimal-versions",
     "avoid-dev-deps",
+    // Cargo validates this pair together, including metadata probes.
+    "host-config",
+    "target-applies-to-host",
     "sbom",
     "codegen-backend",
     "panic-immediate-abort",
@@ -381,6 +392,18 @@ fn allowed(text: &str) -> bool {
     let number = value.parse::<u32>().ok();
     match key.as_slice() {
         ["source", name, "replace-with"] if bare_name(name) => quoted.is_some_and(bare_name),
+        ["doc", "extern-map", "registries", name] if bare_name(name) => quoted.is_some_and(|url| {
+            // Cargo expands the package and version placeholders. Only
+            // forward simple web URLs in the inline configuration.
+            url.strip_prefix("https://")
+                .or_else(|| url.strip_prefix("http://"))
+                .is_some_and(|rest| {
+                    rest.starts_with(|c: char| c.is_ascii_alphanumeric())
+                        && rest
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._:/%~-{}".contains(&b))
+                })
+        }),
         _ if directory(text)
             || build_assignment(text, "dep-info-basedir")
             || dependency_path(&key) =>
@@ -435,10 +458,25 @@ fn allowed(text: &str) -> bool {
             }
         }
         _ if manifest_setting(text) => boolean,
-        ["net", "offline"]
+        ["target-applies-to-host"]
+        | [
+            "unstable",
+            "any-build-script-metadata"
+            | "dual-proc-macros"
+            | "embed-metadata"
+            | "build-dir-new-layout",
+        ]
+        | ["net", "offline"]
         | ["build", "incremental" | "sbom"]
         | ["build", "analysis", "enabled"]
-        | ["unstable", "binary-dep-depinfo" | "rustdoc-depinfo"] => boolean,
+        | [
+            "unstable",
+            "binary-dep-depinfo"
+            | "rustdoc-depinfo"
+            | "rustdoc-scrape-examples"
+            | "rustdoc-mergeable-info"
+            | "rustdoc-map",
+        ] => boolean,
         ["resolver", "feature-unification"] => {
             matches!(quoted, Some("package" | "selected" | "workspace"))
         }
@@ -1062,6 +1100,14 @@ mod tests {
             "unstable.minimal-versions=true",
             "unstable.direct-minimal-versions=true",
             "unstable.avoid-dev-deps=true",
+            "unstable.host-config=true",
+            "unstable.target-applies-to-host=true",
+            "target-applies-to-host=false",
+            "unstable.any-build-script-metadata=true",
+            "unstable.dual-proc-macros=true",
+            "unstable.embed-metadata=true",
+            "unstable.build-dir-new-layout=false",
+            "host.rustflags=['--cfg=build_probe']",
             "resolver.feature-unification='workspace'",
             "resolver.feature-unification='selected'",
             "resolver.feature-unification='package'",
@@ -1116,6 +1162,10 @@ mod tests {
             "unstable.sbom=true",
             "unstable.binary-dep-depinfo=true",
             "unstable.rustdoc-depinfo=false",
+            "unstable.rustdoc-scrape-examples=true",
+            "unstable.rustdoc-mergeable-info=false",
+            "unstable.rustdoc-map=true",
+            "doc.extern-map.registries.crates-io='https://docs.invalid/{pkg_name}/{version}/'",
             "build.sbom=true",
             "build.sbom=false",
             "profile.release.opt-level='z'",
@@ -1175,6 +1225,15 @@ mod tests {
             "unstable.minimal-versions='all'",
             "unstable.direct-minimal-versions=1",
             "unstable.avoid-dev-deps='yes'",
+            "unstable.host-config='yes'",
+            "target-applies-to-host=0",
+            "unstable.any-build-script-metadata='true'",
+            "unstable.dual-proc-macros=1",
+            "unstable.embed-metadata='yes'",
+            "unstable.build-dir-new-layout=0",
+            "host.rustflags=['-Cpanic=abort']",
+            "host.unknown.rustflags=['--cfg=host']",
+            "host.linker='other'",
             "unstable.profile-hint-mostly-unused=[]",
             "profile.dev.hint-mostly-unused=2",
             "resolver.feature-unification='all'",
@@ -1235,6 +1294,12 @@ mod tests {
             "unstable.sbom=1",
             "unstable.binary-dep-depinfo='true'",
             "unstable.rustdoc-depinfo=1",
+            "unstable.rustdoc-scrape-examples='true'",
+            "unstable.rustdoc-mergeable-info=1",
+            "unstable.rustdoc-map=1",
+            "doc.extern-map.registries.demo='file:///tmp'",
+            "doc.extern-map.registries.demo='https://'",
+            "doc.extern-map.registries.demo='https://example.org'\nbuild.jobs=3",
             "build.sbom='true'",
             "build.analysis.enabled=\"true\"",
             "build.analysis.path=\"out\"",
