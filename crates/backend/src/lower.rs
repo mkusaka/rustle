@@ -201,6 +201,16 @@ impl<'tcx> Function<'_, 'tcx> {
         );
     }
 
+    // Imported MIR can retain a propagation-only edge from an unwind
+    // library. The strict backend compiles every callee again for the
+    // abort binary. Never elide a cleanup or termination edge.
+    fn abort_call(&self, unwind: &UnwindAction) -> bool {
+        matches!(unwind, UnwindAction::Unreachable)
+            || (matches!(unwind, UnwindAction::Continue)
+                && !self.id.is_local()
+                && self.graph.tcx.sess.panic_strategy() == rustc_target::spec::PanicStrategy::Abort)
+    }
+
     fn ty(&self, ty: Ty<'tcx>) -> &'static str {
         match ty.kind() {
             ty::Uint(UintTy::U8) => "u8",
@@ -393,9 +403,9 @@ impl<'tcx> Function<'_, 'tcx> {
                     args,
                     destination,
                     target: Some(next),
-                    unwind: UnwindAction::Unreachable,
+                    unwind,
                     ..
-                } => {
+                } if self.abort_call(unwind) => {
                     let (id, generic_args) = func
                         .const_fn_def()
                         .unwrap_or_else(|| self.unsupported("indirect call"));

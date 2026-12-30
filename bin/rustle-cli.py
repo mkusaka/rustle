@@ -134,7 +134,8 @@ def bare_root(flags):
                     if not line.startswith("#!"):
                         break
                     if "".join(line.split("//", 1)[0].split()).startswith("#![no_main]"):
-                        return True
+                        return not any('extern"C"fnmain(' in "".join(rest.partition("//")[0].split())
+                                       for rest in stream)
         except (OSError, UnicodeError):
             pass
     return False
@@ -471,7 +472,17 @@ def clif_flags(flags, env, *, rustdoc=False):
         flags.extend(["-Cpanic=abort", "-Zpanic-abort-tests"])
     if not rustdoc and target and not probe:
         remember_profiles(flags, env)
+        mode = env.get("RUSTLE_HOSTED")
         env["RUSTLE_HOSTED"] = "1"
+        if mode in ("mixed-rattle", "mixed-o3"):
+            flags.append("-Zalways-encode-mir")
+            if option(flags, "--crate-type") == "bin" and bare_root(flags):
+                check_clif_flags(flags, dict(env, RUSTLE_CLIF_PANIC="abort"))
+                if env.get("RUSTLE_EXTENDED") == "1":
+                    flags.append("-Zmir-opt-level=4")
+                flags.append("-Cpanic=abort")
+                env.pop("RUSTLE_HOSTED", None)
+                env["RUSTLE_ENGINE"] = mode.removeprefix("mixed-")
         backend = env["RUSTLE_BACKEND"]
         if option(flags, "--crate-type") in ("lib", "rlib"):
             env.pop("RUSTLE_MIR_OUT", None)
@@ -760,7 +771,9 @@ def configure(env, doctor=False):
     import mmap
     import shutil
 
-    if installed() and env.get("RUSTLE_ENGINE") == "cranelift" and "RUSTLE_MIR_ADAPTER" not in env:
+    mode = env.get("RUSTLE_HOSTED")
+    mixed = mode in ("mixed-rattle", "mixed-o3")
+    if not mixed and installed() and env.get("RUSTLE_ENGINE") == "cranelift" and "RUSTLE_MIR_ADAPTER" not in env:
         env.setdefault("RUSTLE_CLIF_ONLY", "1")
     only = clif_only(env)
     if env.get("RUSTLE_SYNC", "1") not in ("0", "1"):
@@ -864,6 +877,18 @@ def configure(env, doctor=False):
         raise Error(f"{engine} only supports oneshot builds")
     if engine == "cranelift":
         configure_clif(env, key, compiler, vv, backend)
+        if mixed:
+            if only:
+                raise Error("Cranelift-only mode cannot produce a Rustle entry binary")
+            env["RUSTLE_HOSTED"] = mode
+            if mode == "mixed-rattle":
+                binary = shutil.which(env.get("RUSTLE_RATTLE", "rattle"))
+                if not binary and "RUSTLE_RATTLE" not in env:
+                    binary = shutil.which(str(ROOT / "target/tools/rattle"))
+                if not binary:
+                    raise Error("set RUSTLE_RATTLE to the rattle executable")
+                env["RUSTLE_RATTLE"] = str(Path(binary).resolve())
+                key.update(file_identity(Path(binary).resolve()))
         if only:
             key.update(b"rustle-clif-only-v1")
             print("rustle: Cranelift only, Quick disabled", file=sys.stderr)
@@ -948,7 +973,7 @@ def enabled_bin(flags, package, target):
     features = package.get("features", {})
     enabled = set(features if "--all-features" in flags else ())
     if "--no-default-features" not in flags:
-        enabled.update(features.get("default", []))
+        enabled.add("default")
     args = iter(flags)
     for arg in args:
         if arg in ("--features", "-F"):
@@ -961,10 +986,16 @@ def enabled_bin(flags, package, target):
             continue
         for item in re.split("[, ]", value):
             enabled.update((item, item.removeprefix(package["name"] + "/")))
+    pending = list(enabled)
+    while pending:
+        for edge in features.get(pending.pop(), []):
+            if edge not in enabled:
+                enabled.add(edge)
+                pending.append(edge)
     return enabled.issuperset(required)
 
 
-def bare_project(metadata, flags, *, running=False):
+def bare_project(metadata, flags, *, running=False, libraries=None):
     groups = {key: set() for key in ("--package", "--exclude", "--bin", "--example")}
     args = iter(flags)
     for arg in args:
@@ -1008,6 +1039,9 @@ def bare_project(metadata, flags, *, running=False):
             member_selected |= not defaults or running or enabled_bin(flags, p, target)
         if defaults and not running and not member_selected:
             return False
+        if member_selected and libraries is not None and any(
+                t["kind"][0] in ("lib", "rlib") for t in p["targets"]):
+            libraries.add(p["name"])
         found |= member_selected
     return found
 
@@ -1203,11 +1237,15 @@ def plan(command, args, env, watch_inputs=None):
                                  *(["--manifest-path", manifest] if manifest else []), *configs, env=probe))
 
     metadata = None
+    libraries = set()
     if not bridge and not env.get("RUSTLE_DRIVER") and requested in ("", "auto"):
         if not testing and command in ("build", "run", "watch"):
             metadata = workspace_metadata()
         running = command == "run" or (command == "watch" and "--run" in flags)
-        if metadata is None or not bare_project(metadata, flags, running=running):
+        if metadata is None or not bare_project(metadata, flags, running=running, libraries=libraries):
+            libraries.clear()
+            requested = env["RUSTLE_ENGINE"] = "cranelift"
+        elif libraries:
             requested = env["RUSTLE_ENGINE"] = "cranelift"
         else:
             requested = env["RUSTLE_ENGINE"] = "rattle"
@@ -1233,7 +1271,9 @@ def plan(command, args, env, watch_inputs=None):
         raise Error("expected --profile dev or release")
     short_release = any(flag.startswith("-") and flag[1:].lstrip("qv").startswith("r") for flag in flags)
     release = "--release" in flags or short_release or profile == "release"
-    if release and requested != "cranelift" and (env.get("RUSTLE_MODE") == "daemon" or command == "watch"):
+    if libraries:
+        env["RUSTLE_HOSTED"] = "mixed-o3" if release else "mixed-rattle"
+    if release and (libraries or requested != "cranelift") and (env.get("RUSTLE_MODE") == "daemon" or command == "watch"):
         raise Error("release only supports oneshot builds")
     if not hosted and release:
         if env.get("RUSTLE_ENGINE", "rattle") not in ("rattle", "direct", "o3"):

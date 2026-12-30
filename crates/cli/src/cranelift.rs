@@ -857,15 +857,34 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
     } else {
         flags
     };
+    let mode = var("RUSTLE_HOSTED");
+    let mixed = matches!(mode.as_str(), "mixed-rattle" | "mixed-o3");
     let abort = var("RUSTLE_CLIF_PANIC") == "abort";
-    let (target, native_lto) = check_flags(flags, abort, &var("RUSTLE_CLIF_VERSION"))?;
     let probe = is_probe(flags);
+    let strict_bin = mixed
+        && option(flags, "--target")?.is_some()
+        && !probe
+        && option(flags, "--crate-type")? == Some("bin")
+        && super::bare_root(flags);
+    let (target, native_lto) =
+        check_flags(flags, abort || strict_bin, &var("RUSTLE_CLIF_VERSION"))?;
     let mut cmd = Command::new(compiler);
     let mut backend = env::var("RUSTLE_CLIF_BACKEND")?;
     if target.is_some() && !probe {
         super::watch::profiles::record(flags)?;
         cmd.env("RUSTLE_HOSTED", "1");
         backend = env::var("RUSTLE_BACKEND")?;
+        if mixed {
+            // Native library objects remain linkable. The Rustle executable
+            // consumes encoded MIR from the same rlibs.
+            cmd.arg("-Zalways-encode-mir");
+            if strict_bin {
+                cmd.env_remove("RUSTLE_HOSTED").env(
+                    "RUSTLE_ENGINE",
+                    if mode == "mixed-o3" { "o3" } else { "rattle" },
+                );
+            }
+        }
         if matches!(option(flags, "--crate-type")?, Some("lib" | "rlib")) {
             cmd.env_remove("RUSTLE_MIR_OUT");
         }
@@ -892,7 +911,12 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
     } else {
         cmd.args(flags);
     }
-    if abort {
+    if strict_bin {
+        if var("RUSTLE_EXTENDED") == "1" {
+            cmd.arg("-Zmir-opt-level=4");
+        }
+        cmd.arg("-Cpanic=abort");
+    } else if abort {
         cmd.arg("-Cpanic=abort").arg("-Zpanic-abort-tests");
     }
     if target.is_some()

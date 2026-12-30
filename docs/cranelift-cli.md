@@ -11,6 +11,16 @@ To use the Rustle plugin without a Quick adapter, set
 and uses a separate Cargo output directory. The normal mode still
 requires the adapter. Both modes check the plugin and sysroot identity.
 
+With `RUSTLE_ENGINE=auto`, a package can contain a library and a bare
+Rustle `entry()` binary. The library keeps native objects and encoded MIR.
+The strict binary recompiles reachable functions from that MIR and uses
+aborting panics. Only propagation-only unwind edges on imported calls
+can be elided in this abort build. Cleanup edges remain unsupported.
+An ordinary C `main` uses the hosted backend. A mixed build needs the
+MIR adapter and cannot use `RUSTLE_CLIF_ONLY=1`. Backend selection
+uses Cargo metadata, local feature aliases and source markers. Macros
+that generate an entry point can evade detection.
+
 ## Try it with the pinned rustup compiler
 
 Start in the Rustle repository after [setup](../README.md). This route

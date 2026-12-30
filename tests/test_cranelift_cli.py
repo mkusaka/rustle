@@ -32,14 +32,15 @@ class WorkspaceSelection(unittest.TestCase):
             src = Path(tmp) / "main.rs"
             src.write_text("#![no_main]")
             data = {"workspace_default_members": ["app"], "packages": [{
-                "name": "app", "id": "app", "features": {"boot": [], "extra": [], "default": ["boot"]},
+                "name": "app", "id": "app", "features": {"boot": [], "extra": [], "default": ["boot"],
+                    "full": ["alias"], "alias": ["full", "boot", "extra"]},
                 "targets": [{"kind": ["lib"], "name": "app"}, {"kind": ["bin"], "name": "boot",
                              "required-features": ["boot", "extra"], "src_path": str(src)}],
             }]}
             for args in ([], ["--features", "boot"], ["--no-default-features", "-Fextra"]):
                 self.assertFalse(bare(data, args), args)
             for args in (["--features", "extra"], ["--no-default-features", "--features=boot,extra"],
-                         ["-F", "app/extra"], ["--all-features"]):
+                         ["-F", "app/extra"], ["--all-features"], ["--no-default-features", "-Ffull"]):
                 self.assertTrue(bare(data, args), args)
 
     def test_bare_workspace_exclusions(self):
@@ -381,6 +382,70 @@ class CraneliftCLI(unittest.TestCase):
                                                 text=True).strip())
             if not list(path.glob("lib/rustlib/*/codegen-backends/librustc_codegen_cranelift*.so")):
                 self.skipTest("install the matching Cranelift component")
+
+    def test_no_main_with_c_entry_point(self):
+        self.require_clif()
+        (self.root / "src/main.rs").write_text(
+            '#![no_main]\n#[no_mangle] pub extern "C" fn main() -> i32 { 7 }\n')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                result = self.invoke("build", "--message-format=json", RUSTLE_ENGINE="auto", RUSTLE_PYTHON=item,
+                                     CARGO_TARGET_DIR=str(self.root / ("target" + item)))
+                artifacts = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+                exe = next(row["executable"] for row in artifacts if row.get("executable"))
+                self.assertEqual(subprocess.run([exe], timeout=10).returncode, 7)
+
+    def test_feature_gated_entry_and_linkable_library(self):
+        self.require_clif()
+        rattle = os.getenv("RUSTLE_RATTLE") or shutil.which("rattle") or ROOT / "target/tools/rattle"
+        if not Path(rattle).is_file():
+            self.skipTest("install Rattle")
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write("""
+[[bin]]
+name = "boot"
+path = "src/main.rs"
+required-features = ["boot"]
+[features]
+boot = []
+alias = ["boot"]
+full = ["alias"]
+""")
+        (self.root / "src/lib.rs").write_text("""
+#![no_std]
+#[inline(never)]
+pub fn compute(x: u8) -> u8 { x.wrapping_add(2) }
+""")
+        (self.root / "src/main.rs").write_text("""
+#![no_std]
+#![no_main]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop {} }
+pub fn entry() -> u8 { clif_app::compute(40) }
+""")
+        consumer = self.root / "consumer.rs"
+        consumer.write_text("fn main() { assert_eq!(clif_app::compute(40), 42); }")
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_ENGINE="auto", RUSTLE_PYTHON=item, RUSTLE_RATTLE=str(Path(rattle).resolve()),
+                           CARGO_TARGET_DIR=str(self.root / ("target" + item)))
+                result = self.invoke("build", "--features=full", "--message-format=json", **env)
+                artifacts = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+                exe = next(row["executable"] for row in artifacts if row.get("executable"))
+                self.assertEqual(subprocess.run([exe], timeout=10).returncode, 42)
+                lib = next(Path(f) for row in artifacts for f in row.get("filenames", []) if f.endswith(".rlib"))
+                for panic in ("unwind", "abort"):
+                    args = ["rustc", NIGHTLY, "--edition=2021", f"-Cpanic={panic}",
+                            "--extern", f"clif_app={lib}", "--extern", f"clif_app={lib.with_suffix('.rmeta')}"]
+                    if "RUSTLE_SYSROOT" in self.env:
+                        args.extend(["--sysroot", self.env["RUSTLE_SYSROOT"]])
+                    binary = self.root / "consumer"
+                    compiled = subprocess.run([*args, str(consumer), "-o", str(binary)], env=self.env,
+                                              capture_output=True, timeout=30)
+                    self.assertEqual(compiled.returncode, 0, "consumer failed to link")
+                    self.assertEqual(subprocess.run([str(binary)], timeout=10).returncode, 0)
+                result = self.invoke("build", "--features=full", RUSTFLAGS="-Cpanic=unwind", ok=False, **env)
+                self.assertIn("panic=unwind", result.stderr)
 
     def test_native_build_script_defaults(self):
         self.require_clif()

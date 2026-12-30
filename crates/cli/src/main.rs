@@ -78,7 +78,15 @@ fn bare_file(source: &Path) -> bool {
             .split_whitespace()
             .collect::<String>();
         if attr.starts_with("#![no_main]") {
-            return true;
+            // A native C main is a hosted Rust binary, not a Rustle entry().
+            return !text.lines().any(|line| {
+                line.split("//")
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .collect::<String>()
+                    .contains("extern\"C\"fnmain(")
+            });
         }
     }
     false
@@ -111,10 +119,14 @@ fn project_manifest(flags: &[String]) -> Result<PathBuf> {
 type WorkspaceProbe = (PathBuf, serde_json::Value);
 
 // Bare applications consume MIR from dependency rlibs. Give their entire
-// graph the same abort policy, including workspace members compiled before
+// graph the correct policy, including workspace members compiled before
 // the final rustc wrapper sees the binary. Preserve the single-Cargo fast
 // path for a conventional package with one default binary.
-fn bare_project(flags: &[String], probe: &mut Option<WorkspaceProbe>) -> Result<bool> {
+fn bare_project(
+    flags: &[String],
+    probe: &mut Option<WorkspaceProbe>,
+    mixed: &mut bool,
+) -> Result<bool> {
     if flags.iter().any(|f| {
         matches!(
             f.split('=').next(),
@@ -140,6 +152,8 @@ fn bare_project(flags: &[String], probe: &mut Option<WorkspaceProbe>) -> Result<
     };
     if !mentions_workspace(&text)
         && !text.contains("[[bin]]")
+        && !text.contains("[lib]")
+        && !dir.join("src/lib.rs").exists()
         && !dir.join("src/bin").exists()
         && !flags.iter().any(|f| {
             matches!(f.as_str(), "--workspace" | "--all")
@@ -151,7 +165,7 @@ fn bare_project(flags: &[String], probe: &mut Option<WorkspaceProbe>) -> Result<
         return Ok(bare_file(&dir.join("src/main.rs")));
     }
     let data = metadata_for_target(&manifest, &[], target_directory(flags)?)?;
-    let bare = bare_target(flags, &data)?;
+    let bare = classify_bare(flags, &data, mixed)?;
     *probe = Some((std::path::absolute(manifest)?, data));
     Ok(bare)
 }
@@ -239,26 +253,38 @@ fn enabled_bin(flags: &[String], package: &serde_json::Value, target: &serde_jso
             enabled.extend(list.split([',', ' ']));
         }
     }
-    let defaults = !flags.iter().any(|a| a == "--no-default-features");
-    let all = flags.iter().any(|a| a == "--all-features");
-    required.iter().all(|req| {
-        let Some(name) = req.as_str() else {
-            return false;
+    let mut active = std::collections::HashSet::new();
+    if !flags.iter().any(|a| a == "--no-default-features") {
+        enabled.push("default");
+    }
+    if flags.iter().any(|a| a == "--all-features")
+        && let Some(features) = package["features"].as_object()
+    {
+        enabled.extend(features.keys().map(String::as_str));
+    }
+    // Follow only local feature edges. Cycles are legal in Cargo manifests.
+    while let Some(item) = enabled.pop() {
+        let name = match item.split_once('/') {
+            Some((pkg, name)) if package["name"] == pkg => name,
+            _ => item,
         };
-        (all && package["features"].get(name).is_some())
-            || (defaults
-                && package["features"]["default"]
-                    .as_array()
-                    .is_some_and(|features| features.contains(req)))
-            || enabled.contains(&name)
-            || enabled.iter().any(|item| {
-                item.split_once('/')
-                    .is_some_and(|(pkg, feat)| package["name"] == pkg && feat == name)
-            })
-    })
+        if active.insert(name)
+            && let Some(edges) = package["features"][name].as_array()
+        {
+            enabled.extend(edges.iter().filter_map(serde_json::Value::as_str));
+        }
+    }
+    required
+        .iter()
+        .all(|req| req.as_str().is_some_and(|name| active.contains(name)))
 }
 
+#[cfg(test)]
 fn bare_target(flags: &[String], data: &serde_json::Value) -> Result<bool> {
+    classify_bare(flags, data, &mut false)
+}
+
+fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -> Result<bool> {
     let mut packages = Vec::new();
     let mut exclusions = Vec::new();
     let mut bins = Vec::new();
@@ -326,9 +352,14 @@ fn bare_target(flags: &[String], data: &serde_json::Value) -> Result<bool> {
             continue;
         }
         let mut member_selected = false;
+        let mut library = false;
         for target in p["targets"].as_array().into_iter().flatten() {
             let name = target["name"].as_str().unwrap_or_default();
             let selected = match target["kind"][0].as_str() {
+                Some("lib" | "rlib") => {
+                    library = true;
+                    continue;
+                }
                 Some("bin") => defaults || all_bins || bins.contains(&name),
                 Some("example") => examples.contains(&name),
                 _ => false,
@@ -349,6 +380,7 @@ fn bare_target(flags: &[String], data: &serde_json::Value) -> Result<bool> {
         if defaults && !running && !member_selected {
             return Ok(false);
         }
+        *mixed |= library && member_selected;
         found |= member_selected;
     }
     Ok(found)
@@ -831,16 +863,22 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     // Only bare entry points bypass the hosted backend in automatic mode.
     let automatic = !bridge && matches!(requested.as_str(), "" | "auto");
     let mut probe = None;
+    let mut mixed = false;
     let bare = automatic
         && !testing
         && matches!(action, "build" | "run" | "watch")
-        && bare_project(flags, &mut probe)?;
-    let clif = requested == "cranelift" || (automatic && !bare);
+        && bare_project(flags, &mut probe, &mut mixed)?;
+    let mixed = bare && mixed;
+    let clif = requested == "cranelift" || (automatic && (!bare || mixed));
     let only = clif_only(clif)?
         || (staged
+            && !mixed
             && clif
             && env::var_os("RUSTLE_CLIF_ONLY").is_none()
             && env::var_os("RUSTLE_MIR_ADAPTER").is_none());
+    if mixed && only {
+        return Err("Cranelift-only mode cannot produce a Rustle entry binary".into());
+    }
     let configs = if clif {
         inline_config::overrides(flags)?
     } else if option(flags, "--config")?.is_some() {
@@ -920,6 +958,11 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
                 || a.strip_prefix('-')
                     .is_some_and(|short| short.trim_start_matches(['q', 'v']).starts_with('r'))
         });
+    let mode_hosted = if mixed {
+        if release { "mixed-o3" } else { "mixed-rattle" }
+    } else {
+        mode_hosted
+    };
     let engine = if clif {
         "cranelift".to_owned()
     } else if hosted {
@@ -931,7 +974,10 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     } else {
         requested
     };
-    if !clif && (engine == "o3" || release) && (watching || var("RUSTLE_MODE") == "daemon") {
+    if (!clif || mixed)
+        && (engine == "o3" || release)
+        && (watching || var("RUSTLE_MODE") == "daemon")
+    {
         return Err("O3 only supports oneshot builds".into());
     }
     let extended = match var("RUSTLE_EXTENDED").as_str() {
@@ -1032,6 +1078,11 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     let direct = matches!(engine.as_str(), "direct" | "o3");
     let engines: &[(&str, &str)] = if only {
         &[]
+    } else if mixed && !release {
+        &[
+            ("RUSTLE_MIR_ADAPTER", "rustle-mir-adapter"),
+            ("RUSTLE_RATTLE", "rattle"),
+        ]
     } else if clif {
         &[("RUSTLE_MIR_ADAPTER", "rustle-mir-adapter")]
     } else if hosted {
@@ -1555,7 +1606,8 @@ mod tests {
             "workspace_default_members": ["app"],
             "packages": [{
                 "name": "app", "id": "app",
-                "features": {"boot": [], "extra": [], "default": ["boot"]},
+                "features": {"boot": [], "extra": [], "default": ["boot"],
+                    "full": ["alias"], "alias": ["full", "boot", "extra"]},
                 "targets": [
                     {"kind": ["lib"], "name": "app"},
                     {"kind": ["bin"], "name": "boot", "required-features": ["boot", "extra"], "src_path": source}
@@ -1572,6 +1624,7 @@ mod tests {
                 true,
             ),
             (&["build", "-F", "app/extra"], true),
+            (&["build", "--no-default-features", "-Ffull"], true),
             (&["build", "--all-features"], true),
         ] {
             let flags = flags.iter().map(|s| s.to_string()).collect::<Vec<_>>();
