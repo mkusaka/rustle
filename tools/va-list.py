@@ -1,4 +1,4 @@
-"""Lower Linux AMD64 SysV variadic definitions and VaList::next_arg."""
+"""Lower Win64 and Linux AMD64 SysV variadic definitions and VaList::next_arg."""
 
 import sys
 from pathlib import Path
@@ -20,6 +20,23 @@ prelude = r'''// Capture the remaining SysV register banks as ordinary incoming 
 // overflow cursor, even when there are no stack arguments to read.
 fn prepare_va_list(fx: &mut FunctionCx<'_, '_, '_>) -> (usize, usize, bool) {
     let sig = &mut fx.bcx.func.signature;
+    if fx.tcx.sess.target.arch == Arch::X86_64 && fx.tcx.sess.target.is_like_windows
+        && fx.pointer_type == types::I64 && sig.call_conv == CallConv::WindowsFastcall
+        && matches!(fx.fn_abi.conv, CanonAbi::C | CanonAbi::X86(X86Call::Win64))
+    {
+        if sig.params.iter().any(|p| {
+            let ty = p.value_type;
+            ty.bytes() > 8 || !(ty.is_int() || ty.is_float())
+                || matches!(p.purpose, ArgumentPurpose::StructArgument(_))
+        }) {
+            fx.tcx.dcx().span_fatal(fx.mir.span, "unsupported Win64 variadic fixed argument");
+        }
+        // Count positional slots including a possible hidden result pointer.
+        let used = sig.params.len().min(4);
+        sig.params.extend((used..4).map(|_| AbiParam::new(types::I64)));
+        sig.params.push(AbiParam::special(types::I64, ArgumentPurpose::StructArgument(0)));
+        return (used, 0, false);
+    }
     if fx.tcx.sess.target.arch != Arch::X86_64
         || fx.tcx.sess.target.os != rustc_target::spec::Os::Linux
         || fx.pointer_type != types::I64
@@ -58,6 +75,21 @@ fn init_va_list(
     (gp, fp, wrapped): (usize, usize, bool),
     params: &mut impl Iterator<Item = Value>,
 ) {
+    if fx.tcx.sess.target.arch == Arch::X86_64 && fx.tcx.sess.target.is_like_windows {
+        // The caller reserved a home slot for each of the first four arguments.
+        // Save only the unused GPRs, directly before the unnamed stack suffix.
+        assert_eq!(place.layout().size.bytes(), 8);
+        let flags = MemFlagsData::trusted();
+        let regs: Vec<_> = params.by_ref().take(4 - gp).collect();
+        let stack = params.next().unwrap();
+        let start = fx.bcx.ins().iadd_imm_u(stack, (gp as i64 - 4) * 8);
+        for (i, reg) in regs.into_iter().enumerate() {
+            fx.bcx.ins().store(flags, reg, start, (i * 8) as i32);
+        }
+        let base = place.to_ptr().get_addr(fx);
+        fx.bcx.ins().store(flags, start, base, 0);
+        return;
+    }
     // SysV's save area contains six 8-byte GPR slots and eight 16-byte
     // XMM slots. A forwarded va_list may read all 128 bits using va_arg.
     assert_eq!(place.layout().size.bytes(), 24);
@@ -132,7 +164,7 @@ intr = replace(
             intrinsic_args!(fx, args => (ap); intrinsic);
             let ty = fx.clif_type(ret.layout().ty);
             if fx.tcx.sess.target.arch != Arch::X86_64
-                || fx.tcx.sess.target.os != Os::Linux
+                || !(fx.tcx.sess.target.os == Os::Linux || fx.tcx.sess.target.is_like_windows)
                 || fx.pointer_type != types::I64
                 || !matches!(ty, Some(types::I32 | types::I64 | types::I128 | types::F64 | types::F128))
             {
@@ -141,36 +173,50 @@ intr = replace(
             let ty = ty.unwrap();
             let base = ap.load_scalar(fx);
             let flags = MemFlagsData::trusted();
-            let (field, limit, stride) = match ty {
-                types::F64 | types::F128 => (4, 176, 16),
-                // Require a complete pair of GPR slots. Leave a single
-                // remaining slot available for the next scalar.
-                types::I128 => (0, 40, 16),
-                _ => (0, 48, 8),
-            };
-            let cursor = fx.bcx.ins().load(types::I32, flags, base, field);
-            let stack = fx.bcx.ins().load(types::I64, flags, base, 8);
-            let save = fx.bcx.ins().load(types::I64, flags, base, 16);
-            let in_reg = fx.bcx.ins().icmp_imm_u(IntCC::UnsignedLessThan, cursor, limit);
-            let offset = fx.bcx.ins().uextend(types::I64, cursor);
-            let reg = fx.bcx.ins().iadd(save, offset);
-            // A 128-bit stack argument starts on a 16-byte boundary.
-            // The integer register save area only guarantees 8-byte
-            // alignment. Do not advance the stack cursor for a register.
-            let (overflow, bytes) = if ty.bytes() == 16 {
-                let rounded = fx.bcx.ins().iadd_imm_u(stack, 15);
-                (fx.bcx.ins().band_imm_u(rounded, -16i64), 16)
+            let value = if fx.tcx.sess.target.is_like_windows {
+                let cursor = fx.bcx.ins().load(types::I64, flags, base, 0);
+                let address = if ty.bytes() > 8 {
+                    fx.bcx.ins().load(types::I64, flags, cursor, 0)
+                } else {
+                    cursor
+                };
+                let value = fx.bcx.ins().load(ty, MemFlagsData::new().with_notrap(), address, 0);
+                let next = fx.bcx.ins().iadd_imm_u(cursor, 8);
+                fx.bcx.ins().store(flags, next, base, 0);
+                value
             } else {
-                (stack, 8)
+                let (field, limit, stride) = match ty {
+                    types::F64 | types::F128 => (4, 176, 16),
+                    // Require a complete pair of GPR slots. Leave a single
+                    // remaining slot available for the next scalar.
+                    types::I128 => (0, 40, 16),
+                    _ => (0, 48, 8),
+                };
+                let cursor = fx.bcx.ins().load(types::I32, flags, base, field);
+                let stack = fx.bcx.ins().load(types::I64, flags, base, 8);
+                let save = fx.bcx.ins().load(types::I64, flags, base, 16);
+                let in_reg = fx.bcx.ins().icmp_imm_u(IntCC::UnsignedLessThan, cursor, limit);
+                let offset = fx.bcx.ins().uextend(types::I64, cursor);
+                let reg = fx.bcx.ins().iadd(save, offset);
+                // A 128-bit stack argument starts on a 16-byte boundary.
+                // The integer register save area only guarantees 8-byte
+                // alignment. Do not advance the stack cursor for a register.
+                let (overflow, bytes) = if ty.bytes() == 16 {
+                    let rounded = fx.bcx.ins().iadd_imm_u(stack, 15);
+                    (fx.bcx.ins().band_imm_u(rounded, -16i64), 16)
+                } else {
+                    (stack, 8)
+                };
+                let addr = fx.bcx.ins().select(in_reg, reg, overflow);
+                let value = fx.bcx.ins().load(ty, MemFlagsData::new().with_notrap(), addr, 0);
+                let next = fx.bcx.ins().iadd_imm_u(cursor, stride);
+                let next = fx.bcx.ins().select(in_reg, next, cursor);
+                fx.bcx.ins().store(flags, next, base, field);
+                let popped = fx.bcx.ins().iadd_imm_u(overflow, bytes);
+                let popped = fx.bcx.ins().select(in_reg, stack, popped);
+                fx.bcx.ins().store(flags, popped, base, 8);
+                value
             };
-            let addr = fx.bcx.ins().select(in_reg, reg, overflow);
-            let value = fx.bcx.ins().load(ty, MemFlagsData::new().with_notrap(), addr, 0);
-            let next = fx.bcx.ins().iadd_imm_u(cursor, stride);
-            let next = fx.bcx.ins().select(in_reg, next, cursor);
-            fx.bcx.ins().store(flags, next, base, field);
-            let popped = fx.bcx.ins().iadd_imm_u(overflow, bytes);
-            let popped = fx.bcx.ins().select(in_reg, stack, popped);
-            fx.bcx.ins().store(flags, popped, base, 8);
             ret.write_cvalue(fx, CValue::by_val(value, ret.layout()));
         }''',
 )

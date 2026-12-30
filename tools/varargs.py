@@ -122,6 +122,24 @@ replace(
 
             // The local adapter handles only the native integer/XMM banks.
             // A wide vector or x87 result needs the ELF register wrapper.
+            if fx.tcx.sess.target.is_like_windows && win64 {
+                // Win64 varargs mirror every FP argument in the corresponding
+                // GPR. Jump to the private target beyond the home space, leaving
+                // the frame and return address intact (leaf, no unwind info).
+                let mut bytes = Vec::new();
+                for (i, param) in thunk_sig.params.iter().take(4).enumerate() {
+                    if param.value_type.is_float() {
+                        // movq xmm0..3 -> rcx,rdx,r8,r9
+                        let rex = if i < 2 { 0x48 } else { 0x49 };
+                        bytes.extend([0x66, rex, 0x0f, 0x7e, [0xc1, 0xca, 0xd0, 0xd9][i]]);
+                    }
+                }
+                bytes.extend([0xff, 0xa4, 0x24]); // jmp *disp32(%rsp)
+                bytes.extend(i32::try_from(stack + 8).unwrap().to_le_bytes());
+                let id = fx.module.declare_anonymous_function(&thunk_sig).unwrap();
+                fx.module.define_function_bytes(id, 16, &bytes, &[]).unwrap();
+                return CallTarget::Direct(fx.module.declare_func_in_func(id, fx.bcx.func));
+            }
             if rustle_local_sysv(fx.tcx) && !wide.needed() {
                 if stack_align > 16 && fn_abi.can_unwind && fx.tcx.sess.target.is_like_darwin {
                     fx.tcx.dcx().span_fatal(source_info.span, "unwinding through a realigned Darwin x64 call is unsupported");

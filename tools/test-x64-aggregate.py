@@ -84,7 +84,7 @@ def compile_code(compiler, objdump, target, engine, source):
             continue
         if active is None or not line.strip() or re.fullmatch(r"[0-9a-f]+ <[^>]+>:", line):
             continue
-        branch = re.fullmatch(r"\s*([0-9a-f]+):\s+X86_64_RELOC_BRANCH\s+_(\.Lfn[0-9a-f]+)", line)
+        branch = re.fullmatch(r"\s*([0-9a-f]+):\s+(?:X86_64_RELOC_BRANCH\s+_|IMAGE_REL_AMD64_REL32\s+)(\.Lfn[0-9a-f]+)", line)
         if not branch:
             branch = re.fullmatch(r"\s*([0-9a-f]+):\s+R_X86_64_PLT32\s+(\.Lfn[0-9a-f]+)-0x4", line)
         if branch:

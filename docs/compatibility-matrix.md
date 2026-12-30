@@ -296,3 +296,12 @@ optimized byte repeats of 1 through 64 bytes on AArch64 Linux with NEON.
 The emulator checks all 16 destination offsets with three byte values
 and verifies guard bytes on both sides. Both probes require Unicorn and
 pyelftools and reject unresolved relocations in the extracted functions.
+
+### Windows x86-64 variadic calls
+
+Run `python3 tools/test-win64-variadic.py "$root/bin/rustc" "$plugin"`
+with Unicorn and the pinned llvm-tools installed. Each of MSVC, GNU
+and GNU-LLVM has 169 control calls, 169 Rustle caller cases and 169
+Rustle callee cases. The fixtures include fixed floating-point slots,
+indirect arguments and a hidden return pointer. These are COFF object
+execution tests under emulation. No Windows runtime is linked.
