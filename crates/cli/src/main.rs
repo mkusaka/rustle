@@ -287,14 +287,17 @@ fn bare_project(
     let Some(text) = fs::read_to_string(&manifest).ok() else {
         return Ok(false);
     };
+    let bindeps = manifest_opt_in(flags, "bindeps")
+        || configs
+            .iter()
+            .any(|s| s.split_whitespace().collect::<String>() == "unstable.bindeps=true")
+        || var("CARGO_UNSTABLE_BINDEPS") == "true";
     // A single-file package may sit beside an unrelated src/main.rs.
     // Let Cargo identify its entry point before choosing the engine.
     if manifest.ends_with("Cargo.toml")
         && !mentions_workspace(&text)
         && !text.contains("artifact")
-        && !manifest_opt_in(flags, "bindeps")
-        && !configs.iter().any(|s| s.contains("bindeps"))
-        && var("CARGO_UNSTABLE_BINDEPS") != "true"
+        && !bindeps
         && harness_action(flags).is_none()
         && !text.contains("[[bin]]")
         && !text.contains("[lib]")
@@ -321,6 +324,7 @@ fn bare_project(
     classify_bare(
         flags,
         selection_metadata(&manifest, flags, configs, probe)?,
+        bindeps,
         mixed,
     )
 }
@@ -511,7 +515,7 @@ fn enabled_bin(flags: &[String], package: &serde_json::Value, target: &serde_jso
 
 #[cfg(test)]
 fn bare_target(flags: &[String], data: &serde_json::Value) -> Result<bool> {
-    classify_bare(flags, data, &mut false)
+    classify_bare(flags, data, false, &mut false)
 }
 
 fn harness_action(flags: &[String]) -> Option<&'static str> {
@@ -1001,7 +1005,12 @@ fn bare_executable(target: &serde_json::Value, build_script: bool) -> bool {
             .is_some_and(|s| bare_file(Path::new(s), build_script))
 }
 
-fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -> Result<bool> {
+fn classify_bare(
+    flags: &[String],
+    data: &serde_json::Value,
+    bindeps: bool,
+    mixed: &mut bool,
+) -> Result<bool> {
     let members = data["packages"]
         .as_array()
         .ok_or("missing Cargo packages")?;
@@ -1043,14 +1052,16 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
     let include_dev = all_examples || !examples.is_empty();
     let mut hosted = harnesses || flags.iter().any(|flag| flag == "--lib");
     let defaults = bins.is_empty() && examples.is_empty() && !all_bins && !all_examples && !hosted;
-    // Unselected members can supply -Zbindeps artifacts. A test
-    // harness can also pull in external dependencies unseen in metadata.
-    let declared = members.iter().any(|p| {
-        p["dependencies"]
-            .as_array()
-            .is_some_and(|deps| deps.iter().any(|dep| !dep["artifact"].is_null()))
-    });
-    let scan_all = (harnesses || declared) && may_build_artifact(members, selected, harnesses);
+    // Even a hosted build can require binary dependencies through a
+    // package outside --no-deps metadata when bindeps is enabled.
+    let declared = bindeps
+        || members.iter().any(|p| {
+            p["dependencies"]
+                .as_array()
+                .is_some_and(|deps| deps.iter().any(|dep| !dep["artifact"].is_null()))
+        });
+    let scan_all =
+        (harnesses || declared) && may_build_artifact(members, selected, harnesses || bindeps);
     let possible = || {
         members
             .iter()

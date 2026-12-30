@@ -1242,6 +1242,27 @@ pub fn entry() -> u8 { clif_app::answer!() }
             self.assertEqual(result.returncode, 42)
             self.assertIn("rustle-clif: host", result.stderr)
 
+    def test_external_transitive_binary_artifact(self):
+        self.require_clif()
+        # No [workspace]. Cargo metadata --no-deps omits both path packages.
+        for name in ("support", "bare"):
+            dep = self.root / name
+            (dep / "src").mkdir(parents=True)
+            (dep / "Cargo.toml").write_text(f'[package]\nname="{name}"\nversion="0.1.0"\nedition="2021"\n')
+        (self.root / "support/src/lib.rs").write_text("")
+        (self.root / "support/build.rs").write_text("fn main() {}")
+        (self.root / "bare/src/main.rs").write_text("#![no_main]\npub fn entry() -> u8 { 42 }")
+        with (self.root / "support/Cargo.toml").open("a") as manifest:
+            manifest.write('[build-dependencies]\nbare={path="../bare",artifact="bin"}\n')
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[dependencies]\nsupport={path="support"}\n')
+        for item in ("0", "1"):
+            for args in (("-Zbindeps",), ("--config", "unstable.bindeps=true")):
+                with self.subTest(python=item, args=args):
+                    result = self.invoke("build", *args, RUSTLE_ENGINE="auto", RUSTLE_PYTHON=item,
+                                         RUSTLE_CLIF_ONLY="1", ok=False)
+                    self.assertIn("cannot produce a Rustle entry binary", result.stderr)
+
     def test_hosted_build_runs_bare_artifact(self):
         self.require_clif()
         rattle = os.getenv("RUSTLE_RATTLE") or shutil.which("rattle") or ROOT / "target/tools/rattle"

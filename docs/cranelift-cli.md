@@ -671,8 +671,8 @@ workspace using `per-package-target`, use the member name, matching version
 or exact package ID to avoid a unit graph for target selection.
 In automatic mode, a separate bare binary in another member does not
 force a graph for an exact selection of a hosted package with ordinary
-workspace dependencies. A harness with artifact or external dependencies
-may still need Cargo to identify binary artifacts.
+workspace dependencies. A harness or a build with `-Zbindeps` can still require
+Cargo's graph to identify binary artifacts in external dependencies.
 
 If an offline vendor directory omits dev-dependencies, use
 `cargo rustle build --offline -Zavoid-dev-deps` or

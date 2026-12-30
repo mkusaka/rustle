@@ -2076,8 +2076,12 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
     hosted = bool(harness) or "--lib" in flags
     defaults = not bins and not examples and "--bins" not in flags and "--examples" not in flags and not hosted
 
-    declared = any(d.get("artifact") for p in metadata["packages"] for d in p.get("dependencies", ()))
-    scan_all = (harness or declared) and may_build_artifact(metadata["packages"], selected, external=bool(harness))
+    # A package outside --no-deps metadata can itself require a binary.
+    bindeps = (manifest_opt_in(flags, "bindeps") or
+               (env if env is not None else os.environ).get("CARGO_UNSTABLE_BINDEPS") == "true" or
+               any("".join(c.split()) == "unstable.bindeps=true" for c in option_values(flags, "--config")))
+    declared = bindeps or any(d.get("artifact") for p in metadata["packages"] for d in p.get("dependencies", ()))
+    scan_all = (harness or declared) and may_build_artifact(metadata["packages"], selected, external=bool(harness or bindeps))
     bare_artifact = False
 
     def candidate(target):
