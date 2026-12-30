@@ -92,6 +92,28 @@ class Discovery(unittest.TestCase):
         self.assertEqual(executed, [b"control"])
         self.assertIn("compiler produced no executable", str(report.call_args_list))
 
+    def test_cross_ui_recreates_module_trees_for_each_backend(self):
+        cross = runpy.run_path(str(Path(runner["__file__"]).with_name("test-cross-ui.py")))
+        name = runner["MULTIFILE"]
+        self.assertIn(name, cross["COMMON"])
+        files = {"ui/" + name: b"//@ run-pass\nfn main() {}"}
+        files.update({member: b"// original" for member in runner["module_files"](name)})
+        builds = []
+
+        def run(command, *, cwd, **kwargs):
+            if "-o" in command:
+                builds.append(command[1])
+                for member in runner["module_files"](name):
+                    self.assertEqual((cwd / member).read_bytes(), files[member])
+                    (cwd / member).unlink()
+                (cwd / "program").touch()
+            return subprocess.CompletedProcess(command, 0, b"", b"")
+
+        with patch("subprocess.check_output", return_value="sysroot"), \
+                patch("subprocess.run", side_effect=run):
+            self.assertEqual(cross["compare"]("candidate", "aarch64", files, [name]), [])
+        self.assertEqual(builds, ["./ui/imports/issue-26873-multifile.rs"] * 2)
+
     def test_no_runtime_child_failure_is_not_a_matching_result(self):
         compare = runpy.run_path(str(Path(runner["__file__"]).with_name("test-cross-ui.py")))["compare"]
         name = "runtime/running-with-no-runtime.rs"

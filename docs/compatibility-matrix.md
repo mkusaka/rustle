@@ -311,6 +311,19 @@ objects and deferred links with `-Zno-link` and `-Zlink-only`.
 PIC, PIE and static objects before and after GNU assembly round trips.
 It places a large-model data section at virtual address `0x140000000`.
 
+`tools/test-available.py` accepts an optional `aarch64-unknown-linux-gnu`
+argument. It calls an optional weak function through a TLS pointer with
+and without a provider, across threads and all five TLS models.
+
+`tools/test-aarch64-instrumentation.py` checks retag observer traces,
+OpenMP launches with a C test runtime, and forward and reverse autodiff.
+It checks registration and mapping without using a GPU.
+
+`tools/test-aarch64-lto.py` links a Rust archive with LTO disabled,
+then with ThinLTO and fat LTO. It checks which symbols remain in the
+executable, rejects an archive for the wrong architecture, and runs
+a C caller against a merged object containing global assembly.
+
 ### AArch64 CPU selection
 
 The pinned compiler supplies 87 accepted names including three Apple

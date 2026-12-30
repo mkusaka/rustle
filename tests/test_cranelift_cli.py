@@ -113,6 +113,14 @@ class WorkspaceSelection(unittest.TestCase):
             (local / "config").write_text("include=['cross.toml']")
             (local / "cross.toml").write_text(f"build.target='{target}'")
             self.assertEqual(cli["project_targets"](cwd, env), [target])
+            tracked = set()
+            self.assertEqual(cli["project_targets"](cwd, env, tracked.add), [target])
+            self.assertIn(home / "config.toml", tracked)
+            self.assertNotIn(local / "config.toml", tracked)
+            tracked.clear()
+            self.assertEqual(cli["cargo_targets"](["--target=host-tuple"], env, cwd, tracked.add),
+                             ["host-tuple"])
+            self.assertIn(local / "cross.toml", tracked)
             env["CARGO_BUILD_TARGET"] = "host-tuple"
             self.assertEqual(cli["project_targets"](cwd, env), ["host-tuple"])
             (local / "cross.toml").write_text(f"build.target=['{target}']")
@@ -354,7 +362,7 @@ class RustdocFlags(unittest.TestCase):
             blocker.chmod(0o755)
             env = dict(PATH=os.environ["PATH"], RUSTLE_WRAPPING="1",
                        RUSTLE_ENGINE="cranelift", RUSTLE_CLIF_BACKEND="selected clif",
-                       RUSTLE_CLIF_VERSION=("Cranelift version: X (rustle-lto-v1) "
+                       RUSTLE_CLIF_VERSION=("Cranelift version: X (rustle-lto-v1) (rustle-aarch64-lto-v1) "
                                             "(rustle-dylib-lto-v1) (rustle-proc-lto-v1)"),
                        RUSTLE_REAL_RUSTDOC=str(tool), RUSTLE_SYSROOT="test sysroot",
                        RUSTLE_TRACE="1", RUSTLE_CLIF_PANIC="abort")
@@ -464,7 +472,7 @@ class RustdocFlags(unittest.TestCase):
     def test_doctest_lto_options(self):
         cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
         env = dict(RUSTLE_CLIF_BACKEND="clif",
-                   RUSTLE_CLIF_VERSION="Cranelift version: X (rustle-lto-v1)")
+                   RUSTLE_CLIF_VERSION="Cranelift version: X (rustle-lto-v1) (rustle-aarch64-lto-v1)")
         arg = "--doctest-build-arg"
         for outer, inner in [(["-Cembed-bitcode=no"], ["-C", "lto=thin"]),
                              (["-Clto=fat"], ["-C", "embed_bitcode=off"]),
@@ -1261,13 +1269,58 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                 check("shared", "t", "--no-run", "--target-dir=explicit")
                 check("temp", "t", "--no-run", inline, "--config", "build.build-dir='temp'")
 
+    def test_watch_external_path_dependency(self):
+        self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        with tempfile.TemporaryDirectory() as outer:
+            dep = Path(outer) / "dep"
+            (dep / "src").mkdir(parents=True)
+            (dep / "Cargo.toml").write_text('[package]\nname="dep"\nversion="0.1.0"\nedition="2021"\n')
+            (dep / "src/lib.rs").write_text("pub mod detail;")
+            source = dep / "src/detail.rs"
+            with (self.root / "Cargo.toml").open("a") as manifest:
+                manifest.write('[dependencies]\ndep={path=' + json.dumps(str(dep)) + '}\n')
+            (self.root / "src/main.rs").write_text('fn main() {println!("external {}", dep::detail::VALUE);}')
+            self.invoke("generate-lockfile")
+            for item in ("0", "1"):
+                with self.subTest(python=item), tempfile.NamedTemporaryFile() as log:
+                    source.write_text("pub const VALUE: u32 = 41;")
+                    env = dict(self.env, RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1")
+                    proc = subprocess.Popen(
+                        ["cargo", NIGHTLY, "rustle", "watch", "--run", "--locked", "--offline"],
+                        cwd=self.root, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                    try:
+                        for value in (41, 42):
+                            if value == 42:
+                                changed = source.with_suffix(".new")
+                                changed.write_text("pub const VALUE: u32 = 42;")
+                                changed.replace(source)
+                            deadline = time.monotonic() + 100
+                            while time.monotonic() < deadline and proc.poll() is None:
+                                if f"external {value}" in Path(log.name).read_text(errors="replace"):
+                                    break
+                                time.sleep(0.05)
+                            else:
+                                self.fail(f"missing output for dependency value {value}")
+                    finally:
+                        if proc.poll() is None:
+                            os.killpg(proc.pid, signal.SIGTERM)
+                        proc.wait(timeout=15)
+
     def test_watch_external_config_include(self):
         self.require_clif()
         self.env.pop("RUSTLE_MIR_ADAPTER", None)
         (self.root / "src/main.rs").write_text(
-            'fn main() { println!("watch profile {}", cfg!(debug_assertions)); }')
+            'fn main() { println!("watch profile {} cfg {}", cfg!(debug_assertions), cfg!(project_cfg)); }')
+        project = self.root / ".cargo/config.toml"
+        project.parent.mkdir()
         for item in ("0", "1"):
             with self.subTest(python=item), tempfile.TemporaryDirectory() as outer, tempfile.NamedTemporaryFile() as log:
+                # A scalar settles target selection. An implicit include
+                # below it can still change the cache and compiler flags.
+                defaults = Path(outer) / "defaults.toml"
+                defaults.write_text('build.rustflags=["--check-cfg=cfg(project_cfg)"]\n')
+                project.write_text(f'build.target="host-tuple"\ninclude=[{json.dumps(str(defaults))}]\n')
                 config = Path(outer) / "ci/flags.toml"
                 config.parent.mkdir()
                 config.write_text('include=[{path="profile.toml",optional=true}]\n')
@@ -1291,6 +1344,12 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                     included.write_text('build.target-dir="cache"\nprofile.dev.debug-assertions=false\n')
                     wait_for("watch profile false")
                     self.assertTrue((Path(outer) / "cache/rustle").is_dir())
+                    changed = defaults.with_suffix(".new")
+                    changed.write_text('build.build-dir="{workspace-root}/separate"\n'
+                                       'build.rustflags=["--check-cfg=cfg(project_cfg)","--cfg=project_cfg"]\n')
+                    changed.replace(defaults)
+                    wait_for("watch profile false cfg true")
+                    self.assertTrue((self.root / "separate/rustle").is_dir())
                     # Atomic replacement must revalidate before starting Cargo.
                     disabled = config.with_name("bad.toml")
                     disabled.write_text('build.rustc="other"\n')
@@ -1410,6 +1469,30 @@ debug-assertions = false
                     result = self.invoke("run", *flags, RUSTLE_PYTHON=item,
                                          CARGO_HOME=str(self.root / "empty-home"))
                     self.assertEqual(result.stdout.strip(), "42")
+
+    def test_minimum_rust_dependency_resolution(self):
+        self.require_clif()
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('rust-version="1.70"\n[dependencies]\nvendor_probe="1"\n')
+        for version, minimum in (("1.0.0", "1.65"), ("1.1.0", "1.89")):
+            dep = self.root / "vendor" / version
+            (dep / "src").mkdir(parents=True)
+            (dep / "Cargo.toml").write_text(
+                f'[package]\nname="vendor_probe"\nversion="{version}"\nedition="2021"\nrust-version="{minimum}"\n')
+            (dep / "src/lib.rs").touch()
+            (dep / ".cargo-checksum.json").write_text('{"files":{},"package":null}')
+        config = self.root / "ci/deps.toml"
+        config.parent.mkdir()
+        config.write_text('[source.crates-io]\nreplace-with="local"\n[source.local]\ndirectory="vendor"\n'
+                          '[resolver]\nincompatible-rust-versions="fallback"\n')
+        lock = self.root / "Cargo.lock"
+        for item in ("0", "1"):
+            for extra, version in (([], "1.0.0"), (['--config=resolver.incompatible-rust-versions="allow"'], "1.1.0")):
+                with self.subTest(python=item, version=version):
+                    lock.unlink(missing_ok=True)
+                    self.invoke("build", "-Zunstable-options", "--unit-graph", "--config=ci/deps.toml", *extra,
+                                RUSTLE_PYTHON=item, CARGO_HOME=str(self.root / "empty-home"))
+                    self.assertIn(f'name = "vendor_probe"\nversion = "{version}"', lock.read_text())
 
     def test_dependency_path_overrides(self):
         self.require_clif()
@@ -2333,19 +2416,45 @@ panic="immediate-abort"
                 bad = self.invoke("--config", "--", "build", ok=False, **env)
                 self.assertIn("unsupported command", bad.stderr)
 
+    def test_configured_short_build_aliases(self):
+        config = self.root / ".cargo/config.toml"
+        config.parent.mkdir()
+        config.write_text('[alias]\nb="check --help"\nr="doc --help"\nt="fix"\nci="b"\nrm="check --help"\n')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                for name, action in (("b", "check"), ("ci", "check"), ("r", "doc"), ("rm", "check")):
+                    result = self.invoke(name, RUSTLE_PYTHON=item)
+                    self.assertIn(f"Usage: cargo {action}", result.stdout)
+                result = self.invoke("r", CARGO_ALIAS_R="test --help", RUSTLE_PYTHON=item)
+                self.assertIn("Usage: cargo test", result.stdout)
+                denied = self.invoke("rm", CARGO_ALIAS_RM="remove", ok=False, RUSTLE_PYTHON=item)
+                self.assertIn("unsupported Rustle command or alias", denied.stderr)
+                denied = self.invoke("t", ok=False, RUSTLE_PYTHON=item)
+                self.assertIn("unsupported Rustle command or alias", denied.stderr)
+
+    def test_alias_directory_error_before_script_or_build(self):
+        for item in ("0", "1"):
+            for name in ("demo.rs", "ci.quick"):
+                with self.subTest(python=item, name=name):
+                    result = self.invoke("-Cmissing", "-Zunstable-options", "-Zscript", name,
+                                         RUSTLE_PYTHON=item, ok=False)
+                    self.assertEqual(result.returncode, 101)
+                    self.assertIn("could not change to requested directory", result.stderr)
+
     def test_nested_alias_options_and_application_arguments(self):
         self.require_clif()
         config = self.root / ".cargo/config.toml"
         config.parent.mkdir()
         config.write_text(
-            '[alias]\n"suite.quick"="outer"\nouter=["--offline","start","last arg"]\n'
+            '[alias]\n"demo.rs"="suite.quick"\n"suite.quick"="outer"\nouter=["--offline","start","last arg"]\n'
             'start=["--config","profile.dev.debug-assertions=false","--color=never","run","--","fixed"]\n')
         (self.root / "src/main.rs").write_text(
             'fn main(){println!("{}",cfg!(debug_assertions));for a in std::env::args().skip(1){println!("{a}");}}')
+        (self.root / "demo.rs").write_text('compile_error!("the alias takes precedence");')
         for item in ("0", "1"):
             with self.subTest(python=item):
                 result = subprocess.run(
-                    ["cargo", NIGHTLY, "rustle", "--offline", "suite.quick", "extra"], cwd=self.root,
+                    ["cargo", NIGHTLY, "rustle", "--offline", "-Zscript", "demo.rs", "extra"], cwd=self.root,
                     env=dict(self.env, RUSTLE_PYTHON=item), text=True, capture_output=True, timeout=100)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.splitlines(), ["false", "fixed", "last arg", "extra"])
@@ -2877,7 +2986,7 @@ fn unwind() { panic!("expected"); }
 
     def test_native_lto_negative_bitcode_option(self):
         env = dict(self.env, RUSTLE_WRAPPING="1", RUSTLE_CLIF_BACKEND="clif",
-                   RUSTLE_CLIF_VERSION="Cranelift version: X (rustle-lto-v1)")
+                   RUSTLE_CLIF_VERSION="Cranelift version: X (rustle-lto-v1) (rustle-aarch64-lto-v1)")
         for wrapper in (CLI, ROOT / "bin/rustle-cli.py"):
             command = [wrapper, "echo", "--crate-type=bin", "--emit=link"]
             with self.subTest(wrapper=wrapper.name):

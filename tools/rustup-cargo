@@ -203,13 +203,12 @@ else
     esac
 fi
 case "${1:-}" in
-    rm)
-        # Do not resolve a user-defined alias outside the Rustle build path.
-        shift
-        exec "$CARGO" "${globals[@]}" remove "$@" ;;
+    b|c|d|r|t|rm)
+        # Resolve overrides before routing. Globals must precede alias arguments.
+        exec "$product/cargo-rustle" rustle "${globals[@]}" "$@" ;;
     new|init|add|remove|update|uninstall|metadata|locate-project|tree|fetch|vendor|generate-lockfile|pkgid|info|config|read-manifest|verify-project)
         exec "$CARGO" "${globals[@]}" "$@" ;;
-    b|build|c|check|fix|clippy|d|doc|r|run|t|test|watch|bench|install|package|report|rustc|rustdoc|nextest)
+    build|check|fix|clippy|doc|run|test|watch|bench|install|package|report|rustc|rustdoc|nextest)
         action=("$1")
         shift
         if [[ ${action[0]} == nextest && ${#globals[@]} -gt 0 ]]; then

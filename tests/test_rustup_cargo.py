@@ -28,12 +28,12 @@ class RustupCargo(unittest.TestCase):
         self.assertEqual(
             self.invoke("-vv", "--config", "profile.dev.opt-level = 1", "--color=never",
                         "r", "--offline", "--", "--config", "x"),
-            ["cargo-rustle", "rustle", "r", "-vv", "--config=profile.dev.opt-level = 1",
-             "--color=never", "--offline", "--", "--config", "x"])
+            ["cargo-rustle", "rustle", "-vv", "--config=profile.dev.opt-level = 1",
+             "--color=never", "r", "--offline", "--", "--config", "x"])
 
     def test_nested_globals(self):
         self.assertEqual(self.invoke("--offline", "rustle", "--color", "never", "-q", "t", "--", "-q"),
-                         ["cargo-rustle", "rustle", "t", "--offline", "--color=never", "-q", "--", "-q"])
+                         ["cargo-rustle", "rustle", "--offline", "--color=never", "-q", "t", "--", "-q"])
 
     def test_change_directory_before_planning(self):
         project = self.shim.parents[1] / "local app"
@@ -50,7 +50,7 @@ class RustupCargo(unittest.TestCase):
         self.assertEqual(self.invoke("-C.", "-qZunstable-options", "locate-project"),
                          ["cargo", "-q", "-Zunstable-options", "locate-project"])
         self.assertEqual(self.invoke("-vvC=.", "-Zunstable-options", "r", "--", "-qCchild"),
-                         ["cargo-rustle", "rustle", "r", "-vv", "-Zunstable-options", "--", "-qCchild"])
+                         ["cargo-rustle", "rustle", "-vv", "-Zunstable-options", "r", "--", "-qCchild"])
         self.assertEqual(self.invoke("-vZ", "bindeps", "nextest", "run"),
                          ["cargo-rustle", "rustle", "nextest", "run", "--cargo-verbose", "-Zbindeps"])
 
@@ -140,6 +140,8 @@ echo 'alias."ci.check.rs" = ["check", "--locked"]'
             self.assertEqual(self.invoke(name, "--offline"),
                              ["cargo-rustle", "rustle", name, "--offline"])
             self.assertEqual(self.invoke("-Zscript", name),
+                             ["cargo-rustle", "rustle", "-Zscript", name])
+            self.assertEqual(self.invoke("rustle", "-Zscript", name),
                              ["cargo-rustle", "rustle", "-Zscript", name])
         for path in ("./demo.rs", "other.rs", "check.rs"):
             self.assertEqual(self.invoke("-Zscript", path),
@@ -264,7 +266,7 @@ echo 'alias."ci.check.rs" = ["check", "--locked"]'
                 self.assertEqual(self.invoke("--offline", "rustle", cmd, *args),
                                  ["cargo", "--offline", cmd, *args])
 
-        self.assertEqual(self.invoke("rustle", "rm", "lib"), ["cargo", "remove", "lib"])
+        self.assertEqual(self.invoke("rustle", "rm", "lib"), ["cargo-rustle", "rustle", "rm", "lib"])
 
     def test_project_commands(self):
         for command in ("new", "init", "pkgid"):
@@ -274,10 +276,12 @@ echo 'alias."ci.check.rs" = ["check", "--locked"]'
 
     def test_dependency_commands(self):
         for cmd, args in (("add", ["--path", "../library"]), ("update", ["-p", "library"]),
-                          ("remove", ["library"]), ("rm", ["library"])):
+                          ("remove", ["library"])):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.invoke("--offline", cmd, *args),
-                                 ["cargo", "--offline", "remove" if cmd == "rm" else cmd, *args])
+                                 ["cargo", "--offline", cmd, *args])
+        self.assertEqual(self.invoke("--offline", "rm", "library"),
+                         ["cargo-rustle", "rustle", "--offline", "rm", "library"])
 
     def test_directory_error_status(self):
         missing = str(self.shim.parent / "absent")

@@ -11,6 +11,15 @@ source = Path(__file__).resolve().with_suffix(".rs")
 env = dict(os.environ, RUSTC_BOOTSTRAP="1")
 flags = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Cpanic=abort",
          "-Ccodegen-units=1"]
+runner, linker, nm = [], "gcc", "gcc-nm"
+if len(sys.argv) == 4 and sys.argv[3] == "aarch64-unknown-linux-gnu":
+    report = subprocess.check_output([compiler, "-vV"], env=env, text=True, timeout=120)
+    if f"host: {sys.argv[3]}" not in report:
+        runner = ["qemu-aarch64", "-L", os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")]
+        linker, nm = "aarch64-linux-gnu-gcc", "aarch64-linux-gnu-nm"
+    flags.extend(["--target=" + sys.argv[3], "-Zunstable-options", "-Clinker=" + linker])
+elif len(sys.argv) != 3:
+    raise SystemExit("Expected compiler and backend, optionally followed by aarch64-unknown-linux-gnu")
 
 
 def expected(level, precise):
@@ -71,7 +80,7 @@ with tempfile.TemporaryDirectory() as tmp:
     build = [*flags, source, "--crate-name=retag_fixture", "--crate-type=lib", "--emit=obj",
              "-o", "probe.o"]
     subprocess.run(build, cwd=tmp, env=env, check=True)
-    symbols = subprocess.check_output(["gcc-nm", "-u", "probe.o"], cwd=tmp, text=True)
+    symbols = subprocess.check_output([nm, "-u", "probe.o"], cwd=tmp, text=True)
     if "__rust_retag_" in symbols:
         raise SystemExit("Unexpected retag call without instrumentation")
     for level in (0, 3):
@@ -79,8 +88,8 @@ with tempfile.TemporaryDirectory() as tmp:
             mode = "-Zcodegen-emit-retag" + ("" if precise else "=no-precise-im,no-precise-pin")
             subprocess.run([*build, mode, f"-Copt-level={level}"], cwd=tmp, env=env, check=True)
             subprocess.run([*flags, source, "--cfg", "observer", "--crate-name=retag_observer",
-                            "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
+                            "-Clinker=" + linker, "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
                             "-Clink-arg=probe.o", "-o", "probe"], cwd=tmp, env=env, check=True)
-            trace = subprocess.check_output(["./probe"], cwd=tmp, text=True).splitlines()
+            trace = subprocess.check_output([*runner, "./probe"], cwd=tmp, text=True).splitlines()
             if trace != expected(level, precise):
                 raise SystemExit(f"Unexpected retag trace at opt-level={level}, {mode}: {trace}")

@@ -118,6 +118,17 @@ class WrapperTests(unittest.TestCase):
                             ["--deny", "-Zcodegen-backend=other"], ["--allow=warnings\x1f-Zbad"]):
                     self.assertFalse(API["inline_config_allowed"](key + "=" + json.dumps(bad)))
 
+    def test_version_resolution_policy(self):
+        key = "resolver.incompatible-rust-versions"
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "policy.toml"
+            for value in ("allow", "fallback"):
+                config.write_text(f'[resolver]\nincompatible-rust-versions="{value}"\n')
+                self.assertEqual(API["expand_config_files"](["--config", str(config)]),
+                                 [f'--config={key}="{value}"'])
+            for value in ('"deny"', "true", '["fallback"]', '"fallback"\nterm.quiet=true'):
+                self.assertFalse(API["inline_config_allowed"](key + "=" + value))
+
     def test_cfg_rustflags(self):
         options = ["--cfg", 'flavor="some value"', "--check-cfg", 'cfg(flavor, values("some value"))']
         with tempfile.TemporaryDirectory() as tmp:
@@ -212,6 +223,35 @@ class WrapperTests(unittest.TestCase):
                     with self.assertRaises(API["Error"]):
                         API["expand_config_files"](["--config", str(config)], False)
             self.assertFalse(API["inline_config_allowed"]('target.other.rustdocflags=["--cfg=docsrs"]'))
+
+    def test_auto_manifest_permissions_and_lint_settings(self):
+        permissions = ["--config=unstable . profile-rustflags=true", "--config=unstable.bindeps=true"]
+        lint = '--config=build.rustflags=["-Dwarnings"]'
+        directory = '--config=build.target-dir="other"'
+        probes = []
+
+        def metadata(*args, **kwargs):
+            probes.append([a for a in args if a.startswith("--config=")])
+            base = "other" if directory in args else "target"
+            return json.dumps({"workspace_root": ".", "packages": [], "target_directory": base})
+
+        mocked = {"configure": lambda env: "key", "output": metadata}
+        with patch.dict(API["plan"].__globals__, mocked):
+            for command in ("build", "run", "watch"):
+                for extra in ([], [lint, directory]):
+                    with self.subTest(command=command, extra=extra):
+                        probes.clear()
+                        flags = [*permissions, *extra]
+                        env = dict(RUSTLE_ENGINE="auto", RUSTLE_CLIF_PANIC="unwind", RUSTFLAGS="")
+                        cmd, _, target = API["plan"](command, [*flags, "--", "--config=child"], env)
+                        self.assertEqual(probes, [permissions, flags] if extra else [permissions])
+                        self.assertEqual(target, Path("other" if extra else "target"))
+                        self.assertEqual(lint in cmd, bool(extra))
+                        self.assertEqual(cmd[-2:], ["--", "--config=child"])
+            probes.clear()
+            with self.assertRaisesRegex(API["Error"], "unsupported inline --config"):
+                API["plan"]("watch", ["--config=unstable.bindeps=invalid"], {"RUSTLE_ENGINE": "auto"})
+            self.assertEqual(probes, [])
 
     def test_explicit_hosted_config_still_reaches_cargo(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -383,6 +423,7 @@ class WrapperTests(unittest.TestCase):
 
     def test_build_aliases_stay_in_rustle(self):
         aliases = {"unit": ["t", "--manifest-path", "some app/Cargo.toml"],
+                   "demo.rs": "start", "missing-script": "unknown.rs",
                    "ci.test": "unit --locked", "ci..test": "run", "ci.-test": "run",
                    "ci": "unit --locked", "start": ["run", "--", "--frozen", "some text"],
                    "outer": "--offline start trailing", "short": "--locked r -- fixed",
@@ -393,6 +434,9 @@ class WrapperTests(unittest.TestCase):
                    "edit": "fix --allow-no-vcs", "foreign": "!other", "empty": []}
 
         def query(argv, *, capture_output, cwd):
+            if argv[1] == '--config=alias.""=""':
+                self.assertEqual(argv[-1], "alias")
+                argv = [argv[0], *argv[2:]]
             self.assertEqual(argv[:-1], ["cargo", "config", "get", "-Zunstable-options",
                                          "--offline", "--format=json"])
             if argv[-1] == "alias":
@@ -421,6 +465,13 @@ class WrapperTests(unittest.TestCase):
                     API["cargo_globals"](["-Cproject", "-Zunstable-options", *args])
             self.assertEqual(API["build_alias"]("info-doc", "project"), ["rustdoc", "--lib"])
             self.assertEqual(API["build_alias"]("ci.test", "project"), API["build_alias"]("ci", "project"))
+            self.assertEqual(API["build_alias"]("demo.rs", "project"), API["build_alias"]("start", "project"))
+            args = ["-Cproject", "-Zunstable-options", "-Zscript", "standalone.rs", "--", "--help"]
+            API["cargo_globals"](args)
+            self.assertEqual(args, ["run", "-Zunstable-options", "-Zscript", "--manifest-path=standalone.rs",
+                                    "--", "--", "--help"])
+            with self.assertRaises(API["Error"]):
+                API["build_alias"]("missing-script", "project")
             for name in ("missing", "loop", "tool", "edit", "foreign", "empty", "bad", "bad-color",
                          "ci..test", "ci.-test"):
                 with self.subTest(name=name), self.assertRaises(API["Error"]):
@@ -438,11 +489,36 @@ class WrapperTests(unittest.TestCase):
                 self.assertEqual(launch.call_args.args[1], ["cargo", "build", option])
                 self.assertEqual(API["split_arguments"]("run", ["arg", option]), ([], ["--", "arg", option]))
 
+    def test_short_alias_queries_require_success(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"CARGO_HOME": tmp}, clear=True):
+            Path(tmp, "config.toml").touch()
+            missing = subprocess.CompletedProcess([], 0, b'{"alias":{"":""}}')
+            with patch("subprocess.run", return_value=missing) as query:
+                self.assertEqual(API["build_alias"]("rm", tmp), ["rm"])
+                self.assertEqual(query.call_args.args[0][-1], "alias")
+                self.assertIn('--config=alias.""=""', query.call_args.args[0])
+                with patch.dict(os.environ, {"CARGO_ALIAS_RM": "build"}):
+                    with self.assertRaisesRegex(API["Error"], "could not determine Cargo alias"):
+                        API["build_alias"]("rm", tmp)
+                    self.assertEqual(query.call_args.args[0][-1], "alias.rm")
+            failed = subprocess.CompletedProcess([], 101, b"", b"error: config value `alias.rm` is not set")
+            with patch("subprocess.run", return_value=failed):
+                with self.assertRaisesRegex(API["Error"], "could not determine Cargo alias"):
+                    API["build_alias"]("rm", tmp)
+
+    def test_failed_alias_query_never_removes_dependencies(self):
+        with patch.dict(os.environ, {"CARGO_ALIAS_RM": "check"}), \
+                patch("subprocess.run", return_value=subprocess.CompletedProcess([], 101, b"", b"error")), \
+                patch("os.execvpe") as launch:
+            with self.assertRaisesRegex(API["Error"], "could not determine Cargo alias"):
+                API["main"](["rustle", "rm", "dependency"])
+            launch.assert_not_called()
+
     def test_global_options_precede_project_commands(self):
         class Forwarded(Exception):
             pass
 
-        with patch.dict(os.environ, {"CARGO": "cargo", "CARGO_ALIAS_RM": "build"}, clear=True), \
+        with patch.dict(os.environ, {"CARGO": "cargo"}, clear=True), \
                 patch("os.execvpe", side_effect=Forwarded) as launch:
             for action in ("fetch", "metadata", "tree", "vendor", "install", "rm", "uninstall"):
                 with self.subTest(action=action):

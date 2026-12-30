@@ -156,15 +156,15 @@ void verify_calls(void) { assert(!phase && i == 2); }
 """
 
 
-def check_launch(cmd, run):
+def check_launch(cmd, run, linker, runner):
     flags = [*cmd, "-Zunstable-options", "-Csymbol-mangling-version=v0",
              "-Zoffload=Test", "--crate-name", "host_launch"]
     if run([*flags, "--emit=metadata", "-"], LAUNCH).returncode:
         raise SystemExit("Offload Test metadata emission failed")
-    if run(["gcc", "-x", "c", "-std=c11", "-c", "-", "-o", "runtime.o"], RUNTIME).returncode:
+    if run([linker, "-x", "c", "-std=c11", "-c", "-", "-o", "runtime.o"], RUNTIME).returncode:
         raise SystemExit("Could not compile OpenMP launch test provider")
     for level in ("0", "3"):
-        build = run([*flags, "-Clinker=gcc", "-Clinker-features=-lld",
+        build = run([*flags, "-Clinker=" + linker, "-Clinker-features=-lld",
                      "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=runtime.o",
                      "-Ccodegen-units=1", f"-Copt-level={level}", "-o", "launch", "-"], LAUNCH)
         if build.returncode:
@@ -172,7 +172,7 @@ def check_launch(cmd, run):
         sections = run(["readelf", "-SW", "launch"])
         if sections.returncode or "llvm_offload_entries" not in sections.stdout.split():
             raise SystemExit("Missing OpenMP Test registration section")
-        probe = run(["./launch"])
+        probe = run([*runner, "./launch"])
         if probe.returncode:
             raise SystemExit(f"OpenMP Test launch failed at opt-level {level} ({probe.returncode})")
 
@@ -232,9 +232,9 @@ fn rustle_launch(_: u32, _: &u32, _: &mut u32, _: Region<'_, u16, NoView>) {}
 """
 
 
-def check_mapper_forms(cmd, run):
+def check_mapper_forms(cmd, run, linker, runner):
     flags = [*cmd, "-Zunstable-options", "-Csymbol-mangling-version=v0",
-             "-Zoffload=Test", "--crate-name", "mapper", "-Clinker=gcc",
+             "-Zoffload=Test", "--crate-name", "mapper", "-Clinker=" + linker,
              "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=runtime.o",
              "-Ccodegen-units=1", "-o", "mapper", "-"]
     forms = [("raw", RAW_KERNEL, "&raw const input, &raw mut output, &raw mut data[1..=len]")]
@@ -263,20 +263,20 @@ def check_mapper_forms(cmd, run):
             ) if token in build.stderr), "compiler")
             detail = ", ".join(codes) or stage
             raise SystemExit(f"OpenMP {name} mapper compilation failed ({detail})")
-        if run(["./mapper"]).returncode:
+        if run([*runner, "./mapper"]).returncode:
             raise SystemExit(f"OpenMP {name} mapper ABI mismatch")
 
 
-def check_host_image(cmd, run, folder):
+def check_host_image(cmd, run, linker, runner, folder):
     # Exercise rustc's built-in -lomptarget / -lomp link path with private
     # providers. The mock device payload is a real ELF, never executed.
     root = Path(folder)
     image = root / "device image.elf"
     for name, source in (("libomptarget.so", HOST_RUNTIME), ("libomp.so", "int stub;")):
-        if run(["gcc", "-x", "c", "-fPIC", "-shared", "-", "-o", name], source).returncode:
+        if run([linker, "-x", "c", "-fPIC", "-shared", "-", "-o", name], source).returncode:
             raise SystemExit("OpenMP Host fixture failed to build")
     flags = [*cmd, "-Zunstable-options", "-Csymbol-mangling-version=v0",
-             "--crate-name=host_image", "-Clinker=gcc", "-Clinker-features=-lld",
+             "--crate-name=host_image", "-Clinker=" + linker, "-Clinker-features=-lld",
              "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=runtime.o", f"-Lnative={root}",
              f"-Clink-arg=-Wl,-rpath,{root}", "-Ccodegen-units=2", "-o", "host"]
     payload = (root / "libomp.so").read_bytes()
@@ -327,7 +327,7 @@ def check_host_image(cmd, run, folder):
     if str(image) not in depfile.replace(r"\ ", " "):
         raise SystemExit("OpenMP Host dependency tracking omitted the device image")
     image.rename(root / "reference.elf")
-    probe = run(["./host"])
+    probe = run([*runner, "./host"])
     if probe.returncode or probe.stdout.splitlines() != ["register", "main", "unregister"]:
         raise SystemExit("OpenMP Host image lifecycle or byte comparison failed")
 
@@ -368,9 +368,18 @@ pub fn invoke() {{
             raise SystemExit(f"Expected clean rejection of offload Test {name} without an object")
 
 
-def check(compiler, backend):
+def check(compiler, backend, target=None):
     env = dict(os.environ, RUSTC_BOOTSTRAP="1")
     cmd = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024"]
+    runner, linker = [], "gcc"
+    if target is not None:
+        if target != "aarch64-unknown-linux-gnu":
+            raise SystemExit("Expected aarch64-unknown-linux-gnu")
+        report = subprocess.check_output([compiler, "-vV"], env=env, text=True, timeout=120)
+        if f"host: {target}" not in report:
+            runner = ["qemu-aarch64", "-L", os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")]
+            linker = "aarch64-linux-gnu-gcc"
+        cmd.extend(["--target=" + target, "-Zunstable-options", "-Clinker=" + linker])
     with tempfile.TemporaryDirectory() as folder:
         def run(args, source=""):
             return subprocess.run(args, cwd=folder, env=env, text=True, input=source,
@@ -380,17 +389,17 @@ def check(compiler, backend):
         # without requiring an OpenMP installation or any offload hardware.
         provider_obj = Path(folder) / "provider.o"
         provider = "int omp_get_num_devices(void) { static int n; return n++ ? 37 : 0; }"
-        if run(["gcc", "-x", "c", "-c", "-", "-o", provider_obj], provider).returncode:
+        if run([linker, "-x", "c", "-c", "-", "-o", provider_obj], provider).returncode:
             raise SystemExit("Could not compile OpenMP query test provider")
         for level in ("0", "3"):
-            build = run([*cmd, "-Clinker=gcc", "-Clinker-features=-lld",
+            build = run([*cmd, "-Clinker=" + linker, "-Clinker-features=-lld",
                          "-Clink-arg=-fuse-ld=bfd", f"-Clink-arg={provider_obj}",
                          f"-Copt-level={level}", "-o", "query", "-"], QUERY)
-            if build.returncode or run(["./query"]).returncode:
+            if build.returncode or run([*runner, "./query"]).returncode:
                 raise SystemExit(f"OpenMP query ABI check failed at opt-level {level}")
-        check_launch(cmd, run)
-        check_mapper_forms(cmd, run)
-        check_host_image(cmd, run, folder)
+        check_launch(cmd, run, linker, runner)
+        check_mapper_forms(cmd, run, linker, runner)
+        check_host_image(cmd, run, linker, runner, folder)
         # The host pass runs before backend codegen and writes a list of
         # kernel instances. Use a real kernel attribute and no runtime.
         metadata = [*cmd, "-Zunstable-options", "-Csymbol-mangling-version=v0",
@@ -439,4 +448,4 @@ pub fn rustle_manifest_kernel(value: u32) { let _ = value; }
 
 
 if __name__ == "__main__":
-    check(*(Path(arg).resolve(strict=True) for arg in sys.argv[1:]))
+    check(*(Path(arg).resolve(strict=True) for arg in sys.argv[1:3]), *sys.argv[3:])

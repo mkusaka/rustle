@@ -129,3 +129,106 @@ if len(sys.argv) == 2:
 else:
     change(file, "*sh_flags |= cranelift_object::object::elf::SHF_ALLOC;",
            "*sh_flags |= u64::from(cranelift_object::object::elf::SHF_ALLOC);")
+
+# The nightly driver exposes the effective BranchProtection through Session.
+# Keep the older Ohm driver's target handling independent of this API.
+if len(sys.argv) == 2:
+    change("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-aarch64-branch-v1)")
+    anchor = "    match isa_builder.finish(flags) {"
+    change("lib.rs", anchor, """    if let Some(bp) = sess.branch_protection() {
+        if jit || !rustle_arm64_pad(sess) {
+            sess.dcx().fatal("branch protection requires AArch64 GNU/Linux AOT code generation");
+        }
+        if bp.gcs || bp.pac_ret.is_some_and(|pac| pac.pc
+            || pac.key == rustc_session::config::PAuthKey::B)
+        {
+            sess.dcx().fatal("AArch64 branch protection supports bti, pac-ret and leaf");
+        }
+        if bp.bti {
+            isa_builder.set("use_bti", "true").unwrap();
+        }
+        if let Some(pac) = bp.pac_ret {
+            // The generic CPU must retain the backward-compatible HINT
+            // encodings for authentication. Do not implicitly enable pauth.
+            isa_builder.set("sign_return_address", "true").unwrap();
+            if pac.leaf {
+                isa_builder.set("sign_return_address_all", "true").unwrap();
+            }
+        }
+    }
+""" + anchor)
+    with (src / "lib.rs").open("a") as out:
+        out.write("""
+fn rustle_arm_property(sess: &Session) -> u32 {
+    sess.branch_protection().map_or(0, |bp| {
+        u32::from(bp.bti) | (u32::from(bp.pac_ret.is_some()) << 1)
+    })
+}
+""")
+    # Reuse the CGU's GNU property validation and sidecar assembly note.
+    # The bits have target-specific semantics. Do not enable x86 ENDBR pads.
+    driver = "driver/aot.rs"
+    change(driver, "cet: crate::rustle_cet(tcx.sess),",
+           "cet: crate::rustle_cet(tcx.sess) | crate::rustle_arm_property(tcx.sess),")
+    change(driver, """            use object::elf::GNU_PROPERTY_X86_FEATURE_1_AND;
+            product.object.add_elf_gnu_property_u32(
+                GNU_PROPERTY_X86_FEATURE_1_AND, cet,
+            );""", """            let property = if product.object.architecture() == object::Architecture::Aarch64 {
+                object::elf::GNU_PROPERTY_AARCH64_FEATURE_1_AND
+            } else {
+                object::elf::GNU_PROPERTY_X86_FEATURE_1_AND
+            };
+            product.object.add_elf_gnu_property_u32(property, cet);""")
+    anchor = "                aot_module.global_asm.insert_str(0, &format!("
+    change(driver, anchor, """                let property = if matches!(aot_module.module.isa().triple().architecture,
+                    target_lexicon::Architecture::Aarch64(_))
+                { "0xc0000000" } else { "0xc0000002" };
+""" + anchor)
+    change(driver, "0x00554e47,0xc0000002,4,{},0", "0x00554e47,{property},4,{},0")
+    anchor = "                let arm64 = crate::rustle_arm64_pad(tcx.sess);"
+    change(driver, anchor, anchor + """
+                if arm64 && module.cet != 0 && entry_pad.is_some() {
+                    tcx.dcx().fatal("AArch64 branch protection cannot be combined with patchable or XRay entries");
+                }""")
+    change("base.rs", "    if crate::rustle_cet(tcx.sess) != 0 {",
+           "    if crate::rustle_cet(tcx.sess) != 0 || crate::rustle_arm_property(tcx.sess) != 0 {")
+
+    # asm! wrappers are real callees, emitted outside the ISA backend.
+    # Protect their saved LR before the wrapper changes SP. The PACIASP
+    # HINT is also a valid BTI call landing pad.
+    asm = "inline_asm.rs"
+    anchor = "        Self::prologue(&mut generated_asm, self.arch, may_unwind, rsp_cfi, frame);"
+    change(asm, anchor, r'''        let arm = crate::rustle_arm_property(self.tcx.sess);
+        if arm & 2 != 0 {
+            generated_asm.push_str("    .inst 0xd503233f\n");
+            if may_unwind {
+                generated_asm.push_str("    .cfi_negate_ra_state\n");
+            }
+        } else if arm & 1 != 0 {
+            generated_asm.push_str("    .inst 0xd503245f\n");
+        }
+''' + anchor)
+    anchor = "            Self::epilogue(&mut generated_asm, self.arch, may_unwind, rsp_cfi, crate::rustle_return(self.tcx.sess));"
+    change(asm, anchor, r'''            let ret = if arm & 2 != 0 {
+                if may_unwind {
+                    ".inst 0xd50323bf\n    .cfi_negate_ra_state\n    ret"
+                } else {
+                    ".inst 0xd50323bf\n    ret"
+                }
+            } else {
+                crate::rustle_return(self.tcx.sess)
+            };
+            Self::epilogue(&mut generated_asm, self.arch, may_unwind, rsp_cfi, ret);''')
+    change(asm, r'''                         .cfi_restore 29\n    .cfi_restore 30\n    ret\n",
+                    );''', r'''                         .cfi_restore 29\n    .cfi_restore 30\n",
+                    );
+                    writeln!(generated_asm, "    {ret}").unwrap();''')
+    change(asm, r'''                generated_asm.push_str("    ldp fp, lr, [sp], #32\n");
+                generated_asm.push_str("    ret\n");''', r'''                generated_asm.push_str("    ldp fp, lr, [sp], #32\n");
+                writeln!(generated_asm, "    {ret}").unwrap();''')
+    anchor = '                        writeln!(generated_asm, ".L{asm_name}_exit_{index}:").unwrap();\n                        exit(&mut generated_asm,'
+    change(asm, anchor, anchor.splitlines()[0] + r'''
+                        if crate::rustle_arm_property(self.tcx.sess) & 1 != 0 {
+                            generated_asm.push_str("    .inst 0xd50324df\n");
+                        }
+                        exit(&mut generated_asm,''')

@@ -65,22 +65,11 @@ fn profile_env<'a>(
 }
 
 pub fn profile_inputs<'a>(
-    manifest: &Path,
-    configs: &[&str],
-    flags: &[String],
-    workspace: Option<&serde_json::Value>,
+    workspace: &serde_json::Value,
     targets: impl IntoIterator<Item = &'a str>,
 ) -> Result<Vec<PathBuf>> {
     let mut paths = profile_env(targets, |name| std::env::var(name).ok());
     if paths.iter().any(|p| p.is_relative()) {
-        let data;
-        let workspace = match workspace {
-            Some(value) => value,
-            None => {
-                data = super::metadata(manifest, configs, flags)?;
-                &data
-            }
-        };
         // Cargo starts rustc in each package, even with --workspace.
         let packages = workspace["packages"].as_array().ok_or("missing packages")?;
         let relative: Vec<_> = paths.iter().filter(|p| p.is_relative()).cloned().collect();
@@ -98,6 +87,33 @@ pub fn profile_inputs<'a>(
     paths.sort();
     paths.dedup();
     Ok(paths)
+}
+
+// Cargo metadata --no-deps still reports direct path dependencies. Watch
+// their normal sources without walking unrelated sibling projects or caches.
+pub fn dependency_sources(
+    data: &serde_json::Value,
+    root: &Path,
+    inputs: &mut Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut sources = std::collections::BTreeSet::new();
+    for package in data["packages"].as_array().into_iter().flatten() {
+        for dep in package["dependencies"].as_array().into_iter().flatten() {
+            let Some(dir) = dep["path"].as_str().and_then(|p| fs::canonicalize(p).ok()) else {
+                continue;
+            };
+            if dir.starts_with(root) || root.starts_with(&dir) || !dir.join("Cargo.toml").is_file()
+            {
+                continue;
+            }
+            let src = dir.join("src");
+            if sources.insert(src.clone()) {
+                // Also notice removal and recreation of the source directory.
+                inputs.extend([dir.join("Cargo.toml"), dir.join("build.rs"), src]);
+            }
+        }
+    }
+    sources.into_iter().collect()
 }
 
 // Poll only the named inputs. Watching an entire output directory would
@@ -163,7 +179,9 @@ impl<'a> Profiles<'a> {
 
     fn tracked(&self) -> bool {
         !self.paths.is_empty()
-            || self.files.is_some_and(|files| !files.0.is_empty())
+            // Keep the idle watcher asleep with no config files. The first
+            // workspace config will arrive through directory events.
+            || self.files.is_some_and(|files| files.0.iter().any(|(_, state)| state.is_some()))
             || self
                 .registry
                 .as_ref()
@@ -186,9 +204,16 @@ impl<'a> Profiles<'a> {
     }
 }
 
-fn subscribe(root: &Path, exclude: &[PathBuf]) -> io::Result<OwnedFd> {
+fn subscribe(root: &Path, exclude: &[PathBuf], sources: &[PathBuf]) -> io::Result<OwnedFd> {
     let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
     let mut pending = vec![root.to_owned()];
+    for src in sources {
+        if !exclude.iter().any(|dir| src.starts_with(dir))
+            && src.symlink_metadata().is_ok_and(|m| m.is_dir())
+        {
+            pending.push(src.clone());
+        }
+    }
     while let Some(dir) = pending.pop() {
         let flags = WatchFlags::CLOSE_WRITE
             | WatchFlags::MOVE
@@ -406,7 +431,7 @@ pub fn build(
     root: &Path,
     exclude: &[PathBuf],
     configs: &[&str],
-    inputs: (&[PathBuf], &ConfigFiles),
+    inputs: (&[PathBuf], &ConfigFiles, &[PathBuf]),
     rerun: Option<&Path>,
     retest: bool,
 ) -> Result<Option<Replan>> {
@@ -423,13 +448,13 @@ pub fn build(
             });
         }
     }
-    let (paths, files) = inputs;
+    let (paths, files, sources) = inputs;
     let mut profiles = Profiles::new(paths);
     profiles.files = Some(files);
     profiles.registry = profiles::Registry::new(cmd);
     loop {
         // Subscribe before building so writes during a build stay queued.
-        let fd = match subscribe(root, exclude) {
+        let fd = match subscribe(root, exclude, sources) {
             Ok(fd) => fd,
             Err(err) => {
                 eprintln!("rustle: workspace events unavailable ({err}), falling back to polling");
@@ -457,7 +482,9 @@ pub fn build(
             } else if !cmd.status()?.success() {
                 eprintln!("rustle: build failed, waiting for edits");
             }
-            if needs_rescan(&fd, rerun.is_some() || retest, &mut profiles)? {
+            if needs_rescan(&fd, rerun.is_some() || retest, &mut profiles)?
+                || (!sources.is_empty() && profiles.changed())
+            {
                 break;
             }
         }
@@ -532,12 +559,37 @@ mod tests {
     }
 
     #[test]
+    fn sibling_source_edits_wake_watch() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("app");
+        let lib = dir.path().join("lib");
+        fs::create_dir(&root)?;
+        fs::create_dir_all(lib.join("src/module"))?;
+        fs::write(lib.join("Cargo.toml"), "")?;
+        let data = serde_json::json!({"packages":[{"dependencies":[
+            {"path": lib}, {"path": lib}, {"path": root}, {"name":"registry_dep"}
+        ]}]});
+        let mut inputs = Vec::new();
+        let sources = dependency_sources(&data, &root, &mut inputs);
+        assert_eq!(sources, [lib.join("src")]);
+        let mut profiles = Profiles::new(&inputs);
+        let fd = subscribe(&root, &[], &sources)?;
+        fs::write(lib.join("notes"), "ignored")?;
+        assert_eq!(drain(&fd)?, Changes::Empty);
+        fs::write(lib.join("src/module/file.rs"), "changed")?;
+        assert_ne!(drain(&fd)?, Changes::Empty);
+        fs::write(lib.join("build.rs"), "fn main() {}")?;
+        assert!(profiles.changed());
+        Ok(())
+    }
+
+    #[test]
     fn file_saves_keep_the_watch_and_consume_the_batch() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("main.rs");
         let temp = dir.path().join("edit.tmp");
         fs::write(&path, "first")?;
-        let fd = subscribe(dir.path(), &[])?;
+        let fd = subscribe(dir.path(), &[], &[])?;
         fs::write(&path, "second")?;
         assert_eq!(drain(&fd)?, Changes::SingleWrite);
         fs::write(&temp, "third")?;
@@ -587,7 +639,7 @@ mod tests {
         fs::create_dir(&target)?;
         let tracked = [dir.path().join(&paths[0])];
         let profile = &tracked[0];
-        let fd = subscribe(dir.path(), &[])?;
+        let fd = subscribe(dir.path(), &[], &[])?;
         let mut absent = Profiles::new(&tracked);
         fs::write(profile, "first")?;
         assert!(absent.changed());
@@ -609,7 +661,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("main.rs");
         fs::write(&path, "first")?;
-        let fd = subscribe(dir.path(), &[])?;
+        let fd = subscribe(dir.path(), &[], &[])?;
         fs::write(&path, "second")?;
         fs::create_dir(dir.path().join("src"))?;
         assert_eq!(drain(&fd)?, Changes::Rescan);

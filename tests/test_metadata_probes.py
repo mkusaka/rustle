@@ -63,6 +63,7 @@ exec cargo "$PIN" "$@"
             '[profile.release]\npanic="immediate-abort"\ncodegen-backend="llvm"\n')
         permissions = ["--config=unstable." + name + "=true" for name in
                        ("profile-rustflags", "panic-immediate-abort", "codegen-backend", "bindeps")]
+        permissions[0] = "--config=unstable . profile-rustflags=true"
         first, second = self.probes("run", "-p", "app", *permissions, "--config=build.jobs=1")
         for permission in permissions:
             self.assertIn(permission, first)

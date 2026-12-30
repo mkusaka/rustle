@@ -89,6 +89,8 @@ def patch(root):
     output = replace(output, "*st_other = st_other.with_visibility(vis);",
                      "*st_other = (*st_other & !3) | vis;")
     output = replace(output, "hdr.sh_flags(endian).0", "hdr.sh_flags(endian)")
+    output = replace(output, "section.elf_section_header().sh_flags(endian).0 & elf::SHF_TLS.0",
+                     "section.elf_section_header().sh_flags(endian) & u64::from(elf::SHF_TLS)")
     dwarf = replace(debug.read_text(), "*sh_flags |= object::elf::SHF_EXCLUDE;",
                     "*sh_flags |= u64::from(object::elf::SHF_EXCLUDE);")
     regs = replace(regs, "fx.tcx, fx.typing_env(), def_id, fn_args.no_bound_vars().unwrap(),",

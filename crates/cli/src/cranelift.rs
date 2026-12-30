@@ -493,7 +493,10 @@ fn check_driver_flags<'a>(
         // rustc accepts y/n as well as yes/no. Only coverage has a legacy
         // numeric disable spelling. A PGO path named "off" is still a path.
         let disabled = matches!(setting, "n" | "no" | "off" | "false");
-        if key == "autodiff" && has("(rustle-autodiff-forward-v1)") {
+        if key == "autodiff"
+            && has("(rustle-autodiff-forward-v1)")
+            && (!arm || has("(rustle-aarch64-autodiff-v1)"))
+        {
             let prefix = arg.strip_suffix(value).unwrap_or(arg);
             let switch = if prefix.is_empty() {
                 flags[i - 1].as_str()
@@ -506,7 +509,7 @@ fn check_driver_flags<'a>(
             }
         }
         // rustc accumulates repeated modes. Accept exactly one.
-        if key == "offload" && !offload {
+        if key == "offload" && !offload && (!arm || has("(rustle-aarch64-offload-v1)")) {
             let test = setting == "Test" && has("(rustle-offload-test-v1)");
             let host = driver != Driver::Rustdoc
                 && has("(rustle-offload-elf-v1)")
@@ -532,6 +535,13 @@ fn check_driver_flags<'a>(
                 continue;
             }
             return Err("Cranelift does not support this fentry mode. Use -Zinstrument-mcount=yes for ordinary mcount.".into());
+        }
+        if arm
+            && !disabled
+            && matches!(key, "lto" | "dylib-lto" | "thinlto" | "linker-plugin-lto")
+            && !has("(rustle-aarch64-lto-v1)")
+        {
+            return Err("Cranelift requires AArch64 LTO support".into());
         }
         let unsupported = match key {
             "lto" => {
@@ -589,7 +599,9 @@ fn check_driver_flags<'a>(
             "instrument-mcount" => {
                 !disabled && (!mcount || !matches!(setting, "" | "y" | "yes" | "on" | "true"))
             }
-            "codegen-emit-retag" => !has("(rustle-retag-v1)"),
+            "codegen-emit-retag" => {
+                !has("(rustle-retag-v1)") || (arm && !has("(rustle-aarch64-retag-v1)"))
+            }
             "jump-tables" => disabled && !has("(rustle-switch-v1)"),
             "instrument-xray" => {
                 !disabled
@@ -612,6 +624,12 @@ fn check_driver_flags<'a>(
                 setting != "none" && (!ssp || !matches!(setting, "all" | "strong"))
             }
             "emit-stack-sizes" => !disabled && !sizes,
+            "branch-protection" => {
+                !arm || !has("(rustle-aarch64-branch-v1)")
+                    || setting
+                        .split(',')
+                        .any(|item| !matches!(item, "bti" | "pac-ret" | "leaf"))
+            }
             // A bare -Zcf-protection selects None in the pinned rustc.
             "cf-protection" if setting == "return" => !has("(rustle-shstk-v1)"),
             "cf-protection" if setting == "branch" => !has("(rustle-ibt-v1)"),
@@ -1026,8 +1044,27 @@ fn autocfg_probe(flags: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn arm_markers_require_an_exact_match() {
+        for (flag, generic, model) in [
+            ("-Zcodegen-emit-retag", "retag", "retag"),
+            ("-Zoffload=Test", "offload-test", "offload"),
+            ("-Zautodiff=Enable", "autodiff-forward", "autodiff"),
+            ("-Clto=thin", "lto", "lto"),
+            ("-Zthinlto=yes", "thin-local", "lto"),
+        ] {
+            let flags = [format!("--target={}", crate::ARM64), flag.to_string()];
+            let old = format!("Cranelift version: test (rustle-{generic}-v1)");
+            let current = format!("{old} (rustle-aarch64-{model}-v1)");
+            assert!(super::check_flags(&flags, false, &old).is_err());
+            assert!(super::check_flags(&flags, false, &format!("{current}-suffix")).is_err());
+            assert!(super::check_flags(&flags, false, &current).is_ok());
+        }
+    }
+
+    #[test]
     fn autodiff_nott_requires_support_and_enable() {
-        let base = "Cranelift version: test (rustle-autodiff-forward-v1)";
+        let base =
+            "Cranelift version: test (rustle-autodiff-forward-v1) (rustle-aarch64-autodiff-v1)";
         let current = format!("{base} (rustle-autodiff-nott-v1)");
         for (options, ok) in [
             ("Enable,NoTT", true),
@@ -1044,8 +1081,7 @@ mod tests {
 
     #[test]
     fn autodiff_postopt_modifier_tracks_all_occurrences() {
-        let older =
-            "Cranelift version: test (rustle-autodiff-forward-v1) (rustle-autodiff-nott-v1)";
+        let older = "Cranelift version: test (rustle-autodiff-forward-v1) (rustle-aarch64-autodiff-v1) (rustle-autodiff-nott-v1)";
         let current = format!("{older} (rustle-autodiff-nopostopt-v1)");
         for (opts, ok) in [
             ("Enable,NoPostopt", true),

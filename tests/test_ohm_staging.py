@@ -62,6 +62,8 @@ class OhmStaging(unittest.TestCase):
             aot = (crate / "src/driver/aot.rs").read_text()
             self.assertIn("(*st_other & !3) | vis", aot)
             self.assertNotIn("hdr.sh_flags(endian).0", aot)
+            self.assertIn("section.elf_section_header().sh_flags(endian) & u64::from(elf::SHF_TLS) != 0", aot)
+            self.assertNotIn("elf::SHF_TLS.0", aot)
             self.assertNotIn("Reg::x87_f80()", (crate / "src/abi/mod.rs").read_text())
             abi = (crate / "src/abi/mod.rs").read_text()
             self.assertNotIn("PassMode::IndirectUnsized", abi)

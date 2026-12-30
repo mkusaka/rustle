@@ -225,6 +225,15 @@ pub(crate) const MANIFEST_OPTIONS: &[&str] = &[
     "panic-immediate-abort",
 ];
 
+pub(crate) fn manifest_setting(text: &str) -> bool {
+    text.split_once('=').is_some_and(|(key, _)| {
+        key.split_once('.').is_some_and(|(table, name)| {
+            table.trim_matches([' ', '\t']) == "unstable"
+                && MANIFEST_OPTIONS.contains(&name.trim_matches([' ', '\t']))
+        })
+    })
+}
+
 fn allowed(text: &str) -> bool {
     // An equals sign inside the quoted predicate belongs to the key. Let
     // TOML identify the one setting and Cargo evaluate the predicate.
@@ -316,8 +325,9 @@ fn allowed(text: &str) -> bool {
         ["build", "jobs"] => {
             value.parse::<i32>().is_ok_and(|n| n != 0) || quoted == Some("default")
         }
-        ["unstable", name] => boolean && MANIFEST_OPTIONS.contains(name),
+        _ if manifest_setting(text) => boolean,
         ["net", "offline"] | ["build", "incremental"] | ["build", "analysis", "enabled"] => boolean,
+        ["resolver", "incompatible-rust-versions"] => matches!(quoted, Some("allow" | "fallback")),
         ["net", "retry"] => number.is_some(),
         ["term", "quiet" | "verbose"] => boolean,
         ["term", "color"] | ["term", "progress", "when"] => {
@@ -802,6 +812,8 @@ mod tests {
             r#"'build' . "target-dir" = 'output dir'"#,
             r#""build".'build-dir' = "cache dir""#,
             "term.color='never'",
+            "resolver.incompatible-rust-versions='allow'",
+            "resolver.incompatible-rust-versions='fallback'",
             "source.crates-io.replace-with='vendored-sources'",
             "source.vendored-sources.directory='vendor root'",
             "patch.crates-io.vendor_probe.path='local checkout'",
@@ -816,6 +828,7 @@ mod tests {
             "unstable.codegen-backend=true",
             "unstable.panic-immediate-abort=true",
             "unstable.bindeps=true",
+            "unstable . profile-rustflags = true",
             "paths=['ci/path fork', 'local']",
             "profile.dev.rustflags=['--cfg=project_ci']",
             "profile.dev.build-override.rustflags=['--cfg','build_cfg']",
@@ -886,6 +899,9 @@ mod tests {
             "target.'cfg(unix)'.rustflags=['--cfg=ok']\nbuild.rustc='other'",
             "unstable.codegen-backend='llvm'",
             "unstable.other=true",
+            "resolver.incompatible-rust-versions='deny'",
+            "resolver.incompatible-rust-versions=true",
+            "unstable . profile-rustflags = 1",
             "paths='fork'",
             "paths=['fork', '']",
             "paths=['fork', 42]",

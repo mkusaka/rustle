@@ -110,7 +110,7 @@ class ProjectQueries(unittest.TestCase):
                        if not key.startswith(("RUSTLE_", "CARGO_BUILD_", "RUSTC", "RUSTDOC"))
                        and key not in ("CARGO_TARGET_DIR", "CARGO", "RUSTFLAGS")}
                 env.update(PATH=str(ROOT / "bin") + os.pathsep + env["PATH"], RUSTLE_PYTHON=python,
-                           RUSTLE_BACKEND=str(root / "absent.so"), CARGO_ALIAS_RM="build")
+                           RUSTLE_BACKEND=str(root / "absent.so"), CARGO_ALIAS_RM="build --help")
 
                 def invoke(*args):
                     subprocess.run(["cargo", TOOLCHAIN, "rustle", *args, "--offline"],
@@ -124,6 +124,9 @@ class ProjectQueries(unittest.TestCase):
                 self.assertIn("lib =", manifest.read_text())
                 invoke("update", "--manifest-path", str(manifest), "-p", "lib")
                 self.assertIn('name = "lib"', (root / "app/Cargo.lock").read_text())
+                invoke("rm", "--manifest-path", str(manifest), "lib")
+                self.assertIn("lib =", manifest.read_text())
+                del env["CARGO_ALIAS_RM"]
                 invoke("rm", "--manifest-path", str(manifest), "lib")
                 self.assertNotIn("lib =", manifest.read_text())
                 self.assertFalse((root / "app/target").exists())
@@ -143,13 +146,13 @@ class ProjectQueries(unittest.TestCase):
                 result = invoke("rustle", "install", "--root", prefix, "--list", "--offline")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, b"")
-            # Rustle resolves r to run even if a user's alias maps it elsewhere.
+            # Cargo permits an override of its r shortcut.
             env["CARGO_ALIAS_R"] = "build"
             for args in (("build", "--help"), ("build", "-vh"), ("r", "-h"), ("run", "-h"), ("install", "--help"),
                          ("report", "future-incompatibilities", "--help"),
                          ("report", "-Zbuild-analysis", "sessions", "--help"),
                          ("report", "timings", "-h"), ("report", "rebuilds", "--help")):
-                expected = invoke("run", "-h") if args[0] == "r" else invoke(*args)
+                expected = invoke("build", "-h") if args[0] == "r" else invoke(*args)
                 self.assertEqual(expected.returncode, 0)
                 for python in ("0", "1"):
                     with self.subTest(args=args, python=python):

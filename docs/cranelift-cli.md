@@ -112,6 +112,10 @@ A literal alias such as `"demo.rs"` takes precedence over a script with the
 same name. Run `cargo +rustle -Zscript ./demo.rs` to select the file.
 
 Rustle resolves up to eight aliases via Cargo's read-only `config get` command.
+The short forms `b`, `c`, `d`, `r`, `t` and `rm` use their usual Cargo defaults
+unless explicitly redefined in the project, user configuration or environment.
+Only a direct, unconfigured `rm` resolves to `remove`. An alias cannot invoke
+a dependency removal.
 The final command must be `build`, `check`, `doc`, `run`, `test`, `bench`,
 `rustc`, `rustdoc`, `clippy` or a corresponding built-in abbreviation.
 Clippy aliases such as `lint = "clippy --all-targets -- -D warnings"` use the
@@ -369,6 +373,11 @@ The same restrictions on flag values apply to every target table. The
 selected linker must match the active target, such as `gcc` for the host
 or `aarch64-linux-gnu-gcc` for a cross-build targeting AArch64 Linux.
 
+Use `--config 'resolver.incompatible-rust-versions="fallback"'` to prefer
+dependencies compatible with the workspace's declared Rust version during
+resolution. Use `"allow"` to ignore that preference. Cargo keeps existing
+locked versions when possible.
+
 Other supported keys are `build.jobs`, `build.incremental`, `build.target-dir`, `build.build-dir`, `net.offline`, `net.retry`
 and `profile.<name>.<field>`, where the field is `opt-level`, `codegen-units`,
 `debug`, `debug-assertions`, `overflow-checks`, `strip`, `split-debuginfo`, `inherits`,
@@ -422,8 +431,9 @@ load other TOML files relative to the including file, for example
 Each included file keeps its own path base. Settings apply in list order,
 then the including file wins for scalar values. Rustle rejects repeated
 includes, compiler wrappers and fields outside the supported list.
-For `watch`, changes to `--config` files and their includes refresh the
-build plan, including target and cache selection. This also covers files
+For `watch`, changes to Cargo's project and home configuration files,
+`--config` files and their includes refresh the build plan, including
+target and cache selection. This also covers files
 outside the workspace and the creation of a missing optional include.
 An invalid override stops the watcher before the next build.
 
@@ -679,9 +689,18 @@ receive arguments after `--`. Cargo adds `--bench` to benchmark invocations,
 so a custom benchmark must accept it. The custom harness decides which
 other options such as `--list` it supports.
 
+## Retag instrumentation
+
+On x86-64 and AArch64 GNU/Linux, a backend advertising `(rustle-retag-v1)`
+accepts `-Zcodegen-emit-retag` for ahead-of-time builds. AArch64 also
+requires `(rustle-aarch64-retag-v1)`. Supply an
+uninstrumented observer when linking. [The retag test](../tools/test-retag.py)
+checks the hook payloads at optimization levels 0 and 3, with and without
+precise interior mutability and pinning information.
+
 ## Scalar automatic differentiation
 
-On GNU/Linux x86-64, a staged backend advertising
+On x86-64 and AArch64 GNU/Linux, a staged backend advertising
 `(rustle-autodiff-forward-v1)` accepts one `-Zautodiff=Enable`. A backend
 advertising `(rustle-autodiff-nott-v1)` also accepts `NoTT` to omit
 Enzyme type trees. With `(rustle-autodiff-nopostopt-v1)`, `NoPostopt`
@@ -690,6 +709,7 @@ neither type trees nor that pipeline. Normal Cranelift optimization
 still follows `-Copt-level`. Each modifier may occur once, either in
 a comma list with `Enable` or as a separate `-Zautodiff` option. Use
 `cargo rustle rustc --bin myapp -- -Zautodiff=Enable` on the pinned nightly.
+AArch64 requires `(rustle-aarch64-autodiff-v1)`.
 For example, this computes the primal value and the directional derivative
 with seed 2 using Cranelift operations directly.
 
@@ -1068,12 +1088,13 @@ unchanged-source checks.
 
 ## OpenMP Test mode
 
-A staged x86-64 GNU/Linux Cranelift backend advertising
+A staged x86-64 or AArch64 GNU/Linux Cranelift backend advertising
 `(rustle-offload-test-v1)` accepts a single `-Zoffload=Test`. For a nightly
 crate using the experimental offload intrinsics, pass the flags to the
 kernel's host crate with
 `cargo rustle rustc --bin myapp -- -Zunstable-options -Csymbol-mangling-version=v0 -Zoffload=Test`.
 
+AArch64 requires `(rustle-aarch64-offload-v1)` for Test and Host modes.
 Test mode emits OpenMP registration records and host calls. Link a provider
 for `__tgt_target_data_begin_mapper`, `__tgt_target_kernel` and
 `__tgt_target_data_end_mapper`. The [ABI test](../tools/test-offload-query.py)
@@ -1380,6 +1401,27 @@ follows the wrapper even when the body is filtered by size or loop count.
 The shadow-stack restriction on these transfers still applies.
 Use `-Zinstrument-xray=never` to disable instrumentation.
 
+## AArch64 GNU branch protection
+
+On AArch64 GNU/Linux, a nightly backend advertising
+`(rustle-aarch64-branch-v1)` accepts `-Zbranch-protection=bti`,
+`-Zbranch-protection=pac-ret` and combinations such as
+`-Zbranch-protection=bti,pac-ret,leaf`. Return addresses use key A.
+The `leaf` modifier also signs functions without a stack frame.
+The pinned compiler treats branch protection as an ABI setting. Use a
+matching sysroot or rebuild the standard library and dependencies with
+the same settings. The C interoperability probe uses a core-free crate
+so the test does not mix Rust libraries compiled with different options.
+
+The compiler records the requested features in the ELF GNU property
+note. The final executable also depends on compatible startup files and
+libraries. Handwritten assembly remains responsible for its own landing
+instructions.
+
+The backend rejects GCS, B-key and PC-modified signing, patchable
+entries and XRay instrumentation when combined with branch protection.
+The separate `aarch64-unknown-linux-pauthtest` target keeps its own ABI.
+
 ## AArch64 GNU debug information
 
 With `(rustle-aarch64-dwarf-v1)`, `-Zdebuginfo-compression=zlib` and
@@ -1412,7 +1454,10 @@ when this happens.
 
 
 Use `lto = "thin"` or `lto = true` in a non-incremental release profile.
-On x86-64 GNU/Linux the staged backend advertises `(rustle-lto-v1)`.
+On x86-64 and AArch64 GNU/Linux the staged backend advertises
+`(rustle-lto-v1)`. The Rust objects in each input archive must match
+the selected target architecture. AArch64 also requires
+`(rustle-aarch64-lto-v1)`.
 Cargo's `-Clinker-plugin-lto` for rlibs writes native objects with optional
 CLIF summaries in an excluded ELF section. No external LTO plugin or
 LLVM bitcode is used. Final links import eligible integer leaves
@@ -1454,7 +1499,9 @@ cargo rustle rustc --release -- -Clto=thin -Ccodegen-units=1 --emit=obj=app.o
 ```
 
 For a named object, ThinLTO processes the units in one worker and merges
-their output with `ld.bfd -r`. A simultaneous link includes the Rust
+their output with `ld.bfd -r`. Cross builds use the target GNU linker,
+for example `aarch64-linux-gnu-ld.bfd` for AArch64 on x86-64.
+A simultaneous link includes the Rust
 dependencies selected by rustc for LTO. With `--emit=obj` alone, rustc can
 leave external symbols for a later linker. Rlib-only invocations still
 defer graph LTO. Cargo can emit a native object alongside its rlib using the
@@ -1464,7 +1511,8 @@ unsupported.
 With `(rustle-asm-lto-v1)`, replace `--emit=obj=app.o` above with
 `--emit=asm=app.s` to get one GNU assembler listing of the merged object.
 The listing uses byte and relocation directives with a commented
-disassembly. Run `as --64 -o app.o app.s` to reassemble it. Including a
+disassembly. Reassemble with `as --64 -o app.o app.s` on x86-64 or
+`as -o app.o app.s` on AArch64. Including a
 link can make this file large because it includes standard library code.
 With `(rustle-z-output-v1)`, both requests support `-Zdylib-lto`. A
 relocatable object can be linked with C callers through exported C ABI
@@ -1542,7 +1590,12 @@ cargo rustle nextest list --locked --lib --message-format json
 cargo rustle nextest run --locked --lib
 ```
 
-Watch reruns Cargo on workspace edits. The second command also keeps a
+Watch reruns Cargo on workspace edits. For direct path dependencies outside
+the workspace, it also monitors `src/`, `build.rs` and `Cargo.toml`. Restart
+watch after adding a new external dependency. External transitive packages
+and custom source locations outside `src/` are not automatically scanned.
+
+The second command also keeps a
 compiler process loaded and forks a child for each eligible primary-package
 invocation. This needs the native CLI and the matching `rustle-rustc`
 executable included by the portable builder. Dependencies and build scripts

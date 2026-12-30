@@ -45,8 +45,51 @@ fn register_image(fx: &mut FunctionCx<'_, '_, '_>) {
     // constructor priority 101 and unregister via atexit, after registration.
     // GAS sees only a numeric length, never a user-controlled path.
     use std::fmt::Write as _;
+    let constructor = if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
+        let flags = fx.module.isa().isa_flags();
+        let signed = flags.iter().any(|f| f.name == "sign_return_address"
+            && f.as_bool() == Some(true));
+        let leaf = signed && flags.iter().any(|f| f.name == "sign_return_address_all"
+            && f.as_bool() == Some(true));
+        // PACIASP is a valid call landing. Restore the original SP before
+        // authenticating LR and tail-transferring it to atexit.
+        let landing = if signed { ".inst 0xd503233f" } else { ".inst 0xd503245f" };
+        let auth = if signed { ".inst 0xd50323bf" } else { "" };
+        let tail = if leaf { ".inst 0xd503233f\n.inst 0xd50323bf" } else { ".inst 0xd503245f" };
+        format!(r#".balign 4
+.Lrustle_omp_register:
+{landing}
+stp x29, x30, [sp, #-16]!
+mov x29, sp
+adrp x0, .Lrustle_omp_bin
+add x0, x0, :lo12:.Lrustle_omp_bin
+bl __tgt_register_lib
+adrp x0, .Lrustle_omp_unregister
+add x0, x0, :lo12:.Lrustle_omp_unregister
+ldp x29, x30, [sp], #16
+{auth}
+b atexit
+.Lrustle_omp_unregister:
+{tail}
+adrp x0, .Lrustle_omp_bin
+add x0, x0, :lo12:.Lrustle_omp_bin
+b __tgt_unregister_lib"#)
+    } else {
+        r#".att_syntax prefix
+.Lrustle_omp_register:
+endbr64
+subq $8, %rsp
+leaq .Lrustle_omp_bin(%rip), %rdi
+call __tgt_register_lib@PLT
+leaq .Lrustle_omp_unregister(%rip), %rdi
+addq $8, %rsp
+jmp atexit@PLT
+.Lrustle_omp_unregister:
+endbr64
+leaq .Lrustle_omp_bin(%rip), %rdi
+jmp __tgt_unregister_lib@PLT"#.to_owned()
+    };
     writeln!(fx.inline_asm, r#"
-.att_syntax prefix
 .hidden __rustle_omp_image_v1
 .hidden __start_llvm_offload_entries
 .hidden __stop_llvm_offload_entries
@@ -60,18 +103,7 @@ fn register_image(fx: &mut FunctionCx<'_, '_, '_>) {
 .quad .Lrustle_omp_image, __start_llvm_offload_entries, __stop_llvm_offload_entries
 .popsection
 .pushsection .text.rustle_omp,"axG",@progbits,__rustle_omp_registration_v1,comdat
-.Lrustle_omp_register:
-endbr64
-subq $8, %rsp
-leaq .Lrustle_omp_bin(%rip), %rdi
-call __tgt_register_lib@PLT
-leaq .Lrustle_omp_unregister(%rip), %rdi
-addq $8, %rsp
-jmp atexit@PLT
-.Lrustle_omp_unregister:
-endbr64
-leaq .Lrustle_omp_bin(%rip), %rdi
-jmp __tgt_unregister_lib@PLT
+{constructor}
 .popsection
 .pushsection .init_array.00101,"awG",@init_array,__rustle_omp_registration_v1,comdat
 .balign 8
@@ -260,7 +292,7 @@ pub(super) fn launch<'tcx>(
         }
     }
 
-    // Version 3 of __tgt_kernel_arguments on x86-64 SysV.
+    // Version 3 of __tgt_kernel_arguments on x86-64 SysV and AAPCS64.
     let packet = stack(fx, 104);
     let version = fx.bcx.ins().iconst(types::I32, 3);
     let flags = fx.bcx.ins().iconst(types::I64, 64); // StrictBlocksAndThreads

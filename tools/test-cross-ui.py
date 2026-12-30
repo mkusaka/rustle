@@ -43,7 +43,7 @@ packed/packed-struct-drop-aligned.rs
 traits/clone-unwind-rc-cleanup.rs
 traits/trait-object-mut-to-shared-coercion.rs
 simd/array-type.rs
-""".split()
+""".split() + list(ui["MODULES"])
 ARM = ["asm/aarch64/" + name + ".rs" for name in ("const", "sym", "may_unwind", "llvm-58384", "type-f16")]
 TARGETS = {"aarch64": "aarch64-unknown-linux-gnu", "riscv64": "riscv64gc-unknown-linux-gnu"}
 
@@ -63,6 +63,9 @@ def compare(plugin, arch, files, names):
         source = files["ui/" + name]
         # rustc derives crate names used by type_name and module_path! from the input.
         filename = Path(name).name
+        if name in ui["MODULES"]:
+            # issue-26873 references its sibling tree by the directory's name.
+            filename = "ui/" + ("imports/" + filename if name == ui["MULTIFILE"] else name)
         revision = arch if name == "asm/label-operand.rs" else ""
         directives, panic = ui["panic_requirements"](source)
         year, flags = ui["options"](directives, revision, target_arch=arch)
@@ -75,7 +78,11 @@ def compare(plugin, arch, files, names):
                 # Neither backend should see the other run's artifacts.
                 cwd = Path(root, label)
                 cwd.mkdir()
+                (cwd / filename).parent.mkdir(parents=True, exist_ok=True)
                 (cwd / filename).write_bytes(source)
+                for member in ui["module_files"](name):
+                    (cwd / member).parent.mkdir(parents=True, exist_ok=True)
+                    (cwd / member).write_bytes(files[member])
                 binary = "./program"
                 try:
                     subprocess.run([sysroot / "bin/rustc", "./" + filename, "--edition", year, "--target", target,
@@ -158,7 +165,7 @@ if __name__ == "__main__":
         names = shard(sources, *(args.shard or (1, 1)))
         failed = compare(plugin, args.arch, sources, names)
     else:
-        sources = ui["extract_sources"](args.archive, ["ui/" + name for name in COMMON + ARM])
+        sources = ui["read_cases"](args.archive, COMMON + ARM)
         failed = []
         for arch in ([args.arch] if args.arch else TARGETS):
             failed.extend(compare(plugin, arch, sources, COMMON + (ARM if arch == "aarch64" else [])))

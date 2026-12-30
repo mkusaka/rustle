@@ -52,14 +52,15 @@ def replace(name, old, new):
 
 
 replace("lib.rs", "mod base;", "mod base;\nmod retag;")
-replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-retag-v1)")
+replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-retag-v1) (rustle-aarch64-retag-v1)")
 anchor = "    let target_tuple = crate::target_tuple(sess);"
 replace("lib.rs", anchor, anchor + """
     if sess.opts.unstable_opts.codegen_emit_retag.is_some()
-        && (jit || !crate::rustle_can_pad(sess)
-            || sess.opts.target_triple.to_string() != "x86_64-unknown-linux-gnu")
+        && (jit || !crate::rustle_named_elf(sess)
+            || !matches!(sess.opts.target_triple.to_string().as_str(),
+                "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu"))
     {
-        sess.dcx().fatal("retag hooks require x86-64 GNU/Linux AOT code generation");
+        sess.dcx().fatal("retag hooks require x86-64 or AArch64 GNU/Linux AOT code generation");
     }
 """)
 replace("constant.rs", "fn pointer_for_allocation<'tcx>", "pub(crate) fn pointer_for_allocation<'tcx>")

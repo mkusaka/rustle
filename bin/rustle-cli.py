@@ -87,6 +87,14 @@ def option(args, name):
     return next(option_values(args, name), None)
 
 
+MANIFEST_OPTIONS = ("bindeps", "script", "profile-rustflags", "codegen-backend", "panic-immediate-abort")
+
+
+def manifest_setting(key):
+    table, _, name = key.partition(".")
+    return table.strip(" \t") == "unstable" and name.strip(" \t") in MANIFEST_OPTIONS
+
+
 def manifest_opt_in(flags, name):
     # Cargo also parses manifests for metadata --no-deps.
     return any(re.fullmatch(r"-[qvr]*Z=?" + re.escape(name), arg) or
@@ -140,19 +148,26 @@ def inline_targets(value):
     return result
 
 
-def project_targets(cwd, env):
+def project_targets(cwd, env, track=None):
     # Like Cargo, start in the invocation directory, even with --manifest-path.
     home = Path(env["CARGO_HOME"]) if env.get("CARGO_HOME") else Path.home() / ".cargo"
     paths = []
     for directory in [home, *(parent / ".cargo" for parent in reversed((cwd, *cwd.parents)))]:
         legacy = directory / "config"
+        if track:
+            track(legacy)
         if legacy.is_file():
             paths.append(legacy)
-        elif (directory / "config.toml").is_file():
-            paths.append(directory / "config.toml")
+        else:
+            modern = directory / "config.toml"
+            if track:
+                track(modern)
+            if modern.is_file():
+                paths.append(modern)
 
     targets = [env["CARGO_BUILD_TARGET"]] if "CARGO_BUILD_TARGET" in env else []
     seen = set()
+    selected = False
     while paths:
         import tomllib
 
@@ -160,6 +175,8 @@ def project_targets(cwd, env):
         if not path.is_file():
             continue
         resolved = path.resolve()
+        if track and resolved != path:
+            track(resolved)
         if resolved in seen:
             continue
         seen.add(resolved)
@@ -170,9 +187,12 @@ def project_targets(cwd, env):
             raise Error(f"invalid Cargo configuration in {path}") from exc
         build = table.get("build", {})
         value = build.get("target") if isinstance(build, dict) else None
-        if isinstance(value, str):
-            return targets or [value]
-        if isinstance(value, list):
+        if not selected and isinstance(value, str):
+            targets = targets or [value]
+            if not track:
+                return targets
+            selected = True
+        if not selected and isinstance(value, list):
             if not all(isinstance(item, str) for item in value):
                 raise Error("invalid build.target")
             targets.extend(value)
@@ -182,15 +202,21 @@ def project_targets(cwd, env):
         for item in includes:
             name = item.get("path") if isinstance(item, dict) else item
             if isinstance(name, str):
-                paths.append(path.parent / name)
+                include = path.parent / name
+                if track:
+                    track(include)
+                paths.append(include)
     return targets
 
 
-def cargo_targets(flags, env, cwd=None):
+def cargo_targets(flags, env, cwd=None, track=None):
     targets = list(option_values(flags, "--target"))
+    if targets and not track:
+        return targets
+    defaults = project_targets(cwd or Path.cwd(), env, track)
     if targets:
         return targets
-    targets = project_targets(cwd or Path.cwd(), env)
+    targets = defaults
     for config in option_values(flags, "--config"):
         if target_assignment(config):
             value = config.partition("=")[2]
@@ -348,9 +374,7 @@ def inline_config_allowed(text, *, targets_only=False):
             return quoted == linker
     if key == "build.jobs":
         return quoted == "default" or (number is not None and -(2**31) <= number < 2**31 and number != 0)
-    if key in ("build.incremental", "build.analysis.enabled", "net.offline", "unstable.script",
-               "unstable.bindeps", "unstable.profile-rustflags", "unstable.codegen-backend",
-               "unstable.panic-immediate-abort"):
+    if key in ("build.incremental", "build.analysis.enabled", "net.offline") or manifest_setting(key):
         return boolean
     if value.startswith("-") or (number is not None and number >= 2**32):
         return False
@@ -360,6 +384,8 @@ def inline_config_allowed(text, *, targets_only=False):
         return quoted in ("auto", "always", "never")
     if key == "term.progress.width":
         return number is not None and number > 0
+    if key == "resolver.incompatible-rust-versions":
+        return quoted in ("allow", "fallback")
     if key == "net.retry":
         return number is not None
     profile = profile_key(key)
@@ -691,13 +717,14 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                     "link-self-contained", "llvm-args")
                 or "-fuse-ld=" in value or "--ld-path=" in value):
             raise Error("conflicting backend or linker in Cranelift flags")
-        if key == "autodiff" and "(rustle-autodiff-forward-v1)" in markers:
+        if (key == "autodiff" and "(rustle-autodiff-forward-v1)" in markers
+                and (not arm or "(rustle-aarch64-autodiff-v1)" in markers)):
             switch = flag.removesuffix(value) or flags[i - 1]
             if switch.endswith("Z") or switch == "--Z=":
                 autodiff.extend(setting.split(","))
                 continue
         # rustc accumulates repeated modes. Accept exactly one.
-        if key == "offload" and not offload:
+        if key == "offload" and not offload and (not arm or "(rustle-aarch64-offload-v1)" in markers):
             test = setting == "Test" and "(rustle-offload-test-v1)" in markers
             host = (not rustdoc and "(rustle-offload-elf-v1)" in markers
                     and setting.startswith("Host=/") and setting.endswith(".elf") and "," not in setting)
@@ -719,6 +746,9 @@ def check_clif_flags(flags, env, *, rustdoc=False):
             dylib_lto = not disabled
         if key == "linker-plugin-lto":
             producer = not disabled
+        if (arm and not disabled and key in ("lto", "dylib-lto", "thinlto", "linker-plugin-lto")
+                and "(rustle-aarch64-lto-v1)" not in markers):
+            raise Error("Cranelift requires AArch64 LTO support")
         if ((key == "lto" and not disabled and not (
                     "(rustle-lto-v1)" in markers and setting in ("", "fat", "thin", "yes", "on", "true", "y")))
                 or (key == "dylib-lto" and not disabled and not (
@@ -747,7 +777,8 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                 or (key == "remark" and setting.strip() and "(rustle-remark-v1)" not in markers)
                 or (key == "instrument-mcount" and not disabled
                     and (not mcount or setting not in ("", "yes", "on", "true", "y")))
-                or (key == "codegen-emit-retag" and "(rustle-retag-v1)" not in markers)
+                or (key == "codegen-emit-retag" and ("(rustle-retag-v1)" not in markers
+                        or arm and "(rustle-aarch64-retag-v1)" not in markers))
                 or (key == "jump-tables" and disabled and "(rustle-switch-v1)" not in markers)
                 or (key == "instrument-xray" and not disabled and setting != "never"
                     and ("(rustle-xray-entry-v1)" not in markers
@@ -762,6 +793,8 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                 or (key == "stack-protector" and setting != "none"
                     and (not ssp or setting not in ("all", "strong")))
                 or (key == "emit-stack-sizes" and not disabled and not sizes)
+                or (key == "branch-protection" and (not arm or "(rustle-aarch64-branch-v1)" not in markers
+                    or any(item not in ("bti", "pac-ret", "leaf") for item in setting.split(","))))
                 or (key == "cf-protection" and not disabled and setting not in ("", "none")
                     and not (setting == "return" and "(rustle-shstk-v1)" in markers)
                     and not (setting == "branch" and "(rustle-ibt-v1)" in markers)
@@ -1784,9 +1817,16 @@ def alias_name(name):
     return re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_][A-Za-z0-9_-]*)*", name)
 
 
+def has_cargo_config(directory):
+    cwd = Path(directory).resolve() if directory else Path.cwd()
+    home = cwd / os.environ["CARGO_HOME"] if os.environ.get("CARGO_HOME") else Path.home() / ".cargo"
+    dirs = [home, *(parent / ".cargo" for parent in (cwd, *cwd.parents))]
+    return any((d / "config").is_file() or (d / "config.toml").is_file() for d in dirs)
+
+
 def build_alias(name, directory):
-    # Alias discovery precedes explicit
-    # --config overrides, which are validated by the normal build path.
+    # Alias discovery precedes explicit --config overrides, which are
+    # validated by the normal build path.
     import json
     import subprocess
 
@@ -1798,26 +1838,45 @@ def build_alias(name, directory):
             raise Error("recursive or excessive Cargo alias expansion")
         seen.add(name)
         if not alias_name(name) or name in (
-                "add", "remove", "rm", "new", "init", "update", "clean", "install", "uninstall",
+                "add", "remove", "new", "init", "update", "clean", "install", "uninstall",
                 "fix", "publish", "package", "rustc", "rustdoc", "clippy", "nextest", "rustle",
                 "config", "metadata", "tree", "vendor", "fetch", "report", "watch"):
             raise Error("unsupported Rustle command or alias")
-        # Dots in a key would be interpreted as nested tables by config get.
-        key = "alias" if "." in name else "alias." + name
+        short = name in ("b", "c", "d", "r", "t", "rm")
+        default = short and (name != "rm" or len(seen) == 1)
+        # Cargo includes environment overrides only in exact-key queries.
+        from_env = short and "CARGO_ALIAS_" + name.upper() in os.environ
+        if default and not from_env and not has_cargo_config(directory):
+            return [name, *flags]
         # Make an absent alias table distinguishable from a config error.
         # The empty name cannot match a command and never reaches the build.
-        marker = ['--config=alias.""=""'] if name.endswith(".rs") else []
-        result = subprocess.run([cargo, *marker, "config", "get", "-Zunstable-options", "--offline",
-                                 "--format=json", key], capture_output=True, cwd=directory)
+        marker = ['--config=alias.""=""'] if name.endswith(".rs") or (short and not from_env) else []
+        # Dots in a key would be interpreted as nested tables by config get.
+        key = "alias" if marker or "." in name else "alias." + name
+        try:
+            result = subprocess.run([cargo, *marker, "config", "get", "-Zunstable-options", "--offline",
+                                     "--format=json", key], capture_output=True, cwd=directory)
+        except OSError as exc:
+            if directory and not Path(directory).is_dir():
+                raise DirectoryError("could not change to requested directory") from exc
+            raise
         if result.returncode:
+            if short:
+                raise Error("could not determine Cargo alias override")
             raise Error("unsupported Rustle command or alias")
         aliases = json.loads(result.stdout).get("alias")
         if not isinstance(aliases, dict):
             raise Error("invalid Cargo alias table")
+        if from_env and name not in aliases:
+            raise Error("could not determine Cargo alias override")
         # Only an absent top-level alias can be an implicit script.
-        if len(seen) == 1 and name.endswith(".rs") and name not in aliases:
-            return ["run", "--manifest-path=" + name, "--"]
-        value = aliases.get(name)
+        if name not in aliases:
+            if default:
+                return [name, *flags]
+            if len(seen) == 1 and name.endswith(".rs"):
+                return ["run", "--manifest-path=" + name, "--"]
+            raise Error("unsupported Rustle command or alias")
+        value = aliases[name]
         if isinstance(value, str):
             value = value.split()
         if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
@@ -1827,10 +1886,8 @@ def build_alias(name, directory):
         # Keep outer alias arguments, but never leak its Cargo prefix into
         # a nested command's application or test arguments.
         flags = value[index + 1:] + flags
-        if name in ("build", "b", "check", "c", "doc", "d", "test", "t", "run", "r", "bench",
-                    "rustc", "rustdoc", "clippy"):
-            prefix = value[:index] if len(name) > 1 else []
-            return [name, *prefix, *flags]
+        if name in ("build", "check", "doc", "test", "run", "bench", "rustc", "rustdoc", "clippy"):
+            return [name, *value[:index], *flags]
 
 
 def cargo_globals(args, *, changed=None):
@@ -1866,15 +1923,10 @@ def cargo_globals(args, *, changed=None):
             return directory
         if arg.startswith(("--config=", "--color=", "-Z")) or re.fullmatch(r"-v+", arg):
             continue
-        # Cargo validates -C before expanding a built-in alias.
-        if changed and arg in ("b", "c", "d", "r", "t", "rm") and not manifest_opt_in(
-                args[:index], "unstable-options"):
-            raise DirectoryError("Cargo -C requires -Zunstable-options before an alias")
-        if arg in ("b", "build", "c", "check", "clippy", "d", "doc", "r", "run",
-                             "t", "test", "bench", "rustc", "rustdoc", "fix", "install", "package",
+        if arg in ("build", "check", "clippy", "doc", "run", "test", "bench", "rustc", "rustdoc", "fix", "install", "package",
                              "report", "watch", "metadata", "locate-project", "tree", "pkgid", "vendor",
                              "fetch", "generate-lockfile", "info", "config", "read-manifest",
-                             "verify-project", "new", "init", "add", "remove", "rm", "update", "uninstall"):
+                             "verify-project", "new", "init", "add", "remove", "update", "uninstall"):
             if index:
                 args.insert(0, args.pop(index))
         elif index and arg == "nextest":
@@ -1957,16 +2009,35 @@ def split_arguments(command, args):
     return flags, tail
 
 
-def plan(command, args, env, watch_inputs=None, config_files=None):
+def dependency_sources(metadata, inputs):
+    # Bound the scan to direct local dependencies' source trees.
+    root = Path(metadata["workspace_root"]).resolve()
+    sources = set()
+    for package in metadata.get("packages", []):
+        for dep in package.get("dependencies", []):
+            if not dep.get("path"):
+                continue
+            directory = Path(dep["path"]).resolve()
+            if directory.is_relative_to(root) or root.is_relative_to(directory):
+                continue
+            if (directory / "Cargo.toml").is_file():
+                sources.add(directory / "src")
+                inputs.update(directory / name for name in ("Cargo.toml", "build.rs", "src"))
+    return sources
+
+
+def plan(command, args, env, watch_inputs=None, config_files=None, watch_dirs=None):
     import json
     import shutil
 
     flags, tail = split_arguments(command, args)
+    def track(path):
+        config_files.setdefault(path, profile_stamp(path, follow_symlinks=False))
+
+    record = track if config_files is not None else None
     # Preserve Cargo's own config handling for the explicit legacy hosted engine.
     if env.get("RUSTLE_ENGINE") != "hosted":
-        def track(path):
-            config_files[path] = profile_stamp(path, follow_symlinks=False)
-        flags = expand_config_files(flags, track if config_files is not None else None)
+        flags = expand_config_files(flags, record)
     target_dir = target_directory(flags)
     if any(env.get(k) for k in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
                                 "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")):
@@ -1995,26 +2066,26 @@ def plan(command, args, env, watch_inputs=None, config_files=None):
         if not (install_dir / "Cargo.toml").is_file():
             raise Error("expected Cargo.toml in install --path directory")
 
-    def workspace_metadata():
+    configs = ["--config=" + value for value in option_values(flags, "--config")]
+
+    def workspace_metadata(overrides):
         cargo = env.get("CARGO") or "cargo"
         manifest = manifest_path(flags)
-        configs = ["--config=" + value for value in option_values(flags, "--config")]
         # Metadata lacks --target-dir. Let Cargo resolve whether build-dir
         # follows that override or has its own value in the config file.
         probe = dict(env, CARGO_TARGET_DIR=target_dir) if target_dir else env
         # Even a dormant profile needs its opt-in while parsing the manifest.
-        manifest_features = ("bindeps", "script", "profile-rustflags", "codegen-backend", "panic-immediate-abort")
-        unstable = ["-Z" + name for name in manifest_features if manifest_opt_in(flags, name)]
+        unstable = ["-Z" + name for name in MANIFEST_OPTIONS if manifest_opt_in(flags, name)]
         if install_dir:
             probe = probe.copy()
             for key in ("CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
                 if probe.get(key):
                     probe[key] = str(Path(probe[key]).absolute())
         return json.loads(output(cargo, "metadata", *unstable, "--format-version=1", "--no-deps",
-                                 *(["--manifest-path", manifest] if manifest else []), *configs,
+                                 *(["--manifest-path", manifest] if manifest else []), *overrides,
                                  env=probe, cwd=install_dir))
 
-    targets = cargo_targets(flags, env, install_dir)
+    targets = cargo_targets(flags, env, install_dir, record)
     if any(t not in (*CARGO_HOST_TARGETS, *CROSS_LINKERS) for t in targets):
         raise Error("unsupported target; expected " + ", ".join((TARGET, *CROSS_LINKERS)))
     if any(t in CROSS_LINKERS for t in targets):
@@ -2030,10 +2101,17 @@ def plan(command, args, env, watch_inputs=None, config_files=None):
     metadata = None
     mixed = False
     if not bridge and not env.get("RUSTLE_DRIVER") and requested in ("", "auto"):
+        selection = None
         if not testing and command in ("build", "run", "watch"):
-            metadata = workspace_metadata()
+            # Match native discovery. Only validated manifest opt-ins belong
+            # in the first probe, before the engine's config policy is known.
+            permissions = [arg for arg in configs if manifest_setting(arg[len("--config="):].partition("=")[0])]
+            check_inline_configs(permissions)
+            selection = workspace_metadata(permissions)
+            if permissions == configs:
+                metadata = selection
         running = command == "run" or (command == "watch" and "--run" in flags)
-        bare, mixed = classify_bare(metadata, flags, running=running, env=env) if metadata else (False, False)
+        bare, mixed = classify_bare(selection, flags, running=running, env=env) if selection else (False, False)
         if not bare or mixed:
             requested = env["RUSTLE_ENGINE"] = "cranelift"
         else:
@@ -2123,11 +2201,13 @@ def plan(command, args, env, watch_inputs=None, config_files=None):
         env["CARGO_UNSTABLE_OHM_DEFAULTS"] = "false"
         flags.append("-Zohm-defaults=no")
     if metadata is None:
-        metadata = workspace_metadata()
+        metadata = workspace_metadata(configs)
     if command == "rustc":
         check_clif_flags(tail[1:], env)
     if watch_inputs is not None and requested == "cranelift":
         watch_inputs.update(profile_inputs(env, metadata, targets))
+    if watch_dirs is not None and watch_inputs is not None:
+        watch_dirs.update(dependency_sources(metadata, watch_inputs))
     base = target_dir or metadata["target_directory"]
     if "--target-dir" in flags:
         index = flags.index("--target-dir")
@@ -2259,7 +2339,7 @@ def running_application(proc, target):
         return False
 
 
-def watch(cmd, root, excludes, env, inputs=(), config_files=None):
+def watch(cmd, root, excludes, env, inputs=(), config_files=None, watch_dirs=()):
     import subprocess
     import time
 
@@ -2268,7 +2348,11 @@ def watch(cmd, root, excludes, env, inputs=(), config_files=None):
     def snapshot():
         changed = bool(config_files) and any(
             profile_stamp(path, follow_symlinks=False) != stamp for path, stamp in config_files.items())
-        return fingerprint(root, excludes, inputs), registry.poll(), changed
+        files = fingerprint(root, excludes, inputs)
+        for directory in sorted(watch_dirs):
+            if not directory.is_symlink() and not any(directory.is_relative_to(path) for path in excludes):
+                files.extend(fingerprint(directory, excludes))
+        return files, registry.poll(), changed
 
     previous = None
     while True:
@@ -2388,11 +2472,11 @@ def main(args):
     while True:
         # Reset derived wrappers, targets and cache directories on each replan.
         current = env.copy()
-        inputs, config_files = set(), {}
-        cmd, root, target = plan(command, rest, current, inputs, config_files)
+        inputs, config_files, sources = set(), {}, set()
+        cmd, root, target = plan(command, rest, current, inputs, config_files, sources)
         build = Path(current["CARGO_BUILD_BUILD_DIR"])
         excludes = {target, Path(current["CARGO_TARGET_DIR"]), build.parent, build}
-        watch(cmd, root, excludes, current, inputs, config_files)
+        watch(cmd, root, excludes, current, inputs, config_files, sources)
 
 
 if __name__ == "__main__":

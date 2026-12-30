@@ -470,8 +470,18 @@ fn optimize(module: &mut AotModule, index: &Index) -> Result<()> {
 
 // rustc strips these exact members from the original archives at final link.
 // Keep all native definitions, even those without an importable CLIF body.
-fn dependencies(paths: &[PathBuf], index: &mut Index, config: Config) -> Result<Vec<Vec<u8>>> {
+fn dependencies(
+    c: &CodegenContext,
+    paths: &[PathBuf],
+    index: &mut Index,
+    config: Config,
+) -> Result<Vec<Vec<u8>>> {
     use object::{ObjectSection as _, read::archive::ArchiveFile};
+    let arch = match c.target_arch.as_str() {
+        "aarch64" => object::Architecture::Aarch64,
+        "x86_64" => object::Architecture::X86_64,
+        _ => return Err("unsupported Cranelift LTO architecture".into()),
+    };
     let mut objects = Vec::new();
     for path in paths {
         let data = fs::read(path).map_err(|e| e.to_string())?;
@@ -487,12 +497,16 @@ fn dependencies(paths: &[PathBuf], index: &mut Index, config: Config) -> Result<
             }
             let bytes = member.data(&*data).map_err(|e| e.to_string())?;
             let obj = object::File::parse(bytes)
-                .map_err(|_| "Cranelift LTO needs native x86-64 ELF inputs")?;
+                .map_err(|_| "Cranelift LTO needs native ELF64 objects for the selected target")?;
             if obj.format() != object::BinaryFormat::Elf
-                || obj.architecture() != object::Architecture::X86_64
+                || obj.architecture() != arch
+                || !obj.is_64()
+                || !obj.is_little_endian()
                 || obj.kind() != object::ObjectKind::Relocatable
             {
-                return Err("Cranelift LTO needs native x86-64 ELF inputs".into());
+                return Err(
+                    "Cranelift LTO needs native ELF64 objects for the selected target".into(),
+                );
             }
             for symbol in obj.symbols() {
                 if symbol.is_definition() && symbol.is_global() {
@@ -699,7 +713,12 @@ fn fat_inner(
     local.sort_by(|a, b| a.name.cmp(&b.name));
     let first = local.first().ok_or("missing local LTO module")?;
     let stem = first.name.clone();
-    let objects = dependencies(paths, &mut index, first.module_llvm.module.target_config())?;
+    let objects = dependencies(
+        c,
+        paths,
+        &mut index,
+        first.module_llvm.module.target_config(),
+    )?;
     index.preserve_exports(c, exports);
     let mut compiled = Vec::new();
     for mut m in local {
@@ -744,7 +763,14 @@ fn merge(
     let output = c
         .output_filenames
         .temp_path_for_cgu(OutputType::Object, &format!("{stem}.lto"));
-    let status = Command::new("ld.bfd")
+    // BFD defaults to the host emulation. Cross links require the target
+    // tools even though the input is relocatable and no libraries are linked.
+    let linker = match c.target_arch.as_str() {
+        "aarch64" if !cfg!(target_arch = "aarch64") => "aarch64-linux-gnu-ld.bfd",
+        "x86_64" if !cfg!(target_arch = "x86_64") => "x86_64-linux-gnu-ld.bfd",
+        _ => "ld.bfd",
+    };
+    let status = Command::new(linker)
         .arg("-r")
         .arg("--unique=.text*")
         .arg("--unique=.rodata*")
@@ -889,7 +915,7 @@ fn thin_inner(
         .to_str()
         .unwrap()
         .to_owned();
-    let objects = dependencies(paths, &mut index, cfg)?;
+    let objects = dependencies(c, paths, &mut index, cfg)?;
     for (i, bytes) in objects.into_iter().enumerate() {
         modules.push(SerializedModule::FromRlib(bytes));
         module_names.push(CString::new(format!("{stem}.upstream.{i}")).unwrap());

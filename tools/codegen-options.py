@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 
 path = Path(sys.argv[1]) / "src/lib.rs"
-text = path.read_text().replace("Cranelift version: {}", "Cranelift version: {} (rustle-lsan-v1) (rustle-offload-test-v1) (rustle-offload-elf-v1) (rustle-autodiff-forward-v1) (rustle-autodiff-nott-v1) (rustle-autodiff-nopostopt-v1) (rustle-autodiff-reverse-v1) (rustle-remark-v1) (rustle-xray-entry-v1) (rustle-xray-filter-v1) (rustle-xray-exit-v1) (rustle-xray-skip-entry-v1) (rustle-xray-select-v1) (rustle-xray-mcount-v1) (rustle-xray-thunk-v1) (rustle-aarch64-xray-v1)")
+text = path.read_text().replace("Cranelift version: {}", "Cranelift version: {} (rustle-lsan-v1) (rustle-offload-test-v1) (rustle-offload-elf-v1) (rustle-aarch64-offload-v1) (rustle-aarch64-autodiff-v1) (rustle-autodiff-forward-v1) (rustle-autodiff-nott-v1) (rustle-autodiff-nopostopt-v1) (rustle-autodiff-reverse-v1) (rustle-remark-v1) (rustle-xray-entry-v1) (rustle-xray-filter-v1) (rustle-xray-exit-v1) (rustle-xray-skip-entry-v1) (rustle-xray-select-v1) (rustle-xray-mcount-v1) (rustle-xray-thunk-v1) (rustle-aarch64-xray-v1)")
 anchor = "        // Set `config` if not already set."
 if text.count(anchor) != 1:
     raise SystemExit("Cranelift backend init changed")
@@ -79,7 +79,8 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
             (z.split_lto_unit == Some(true), "-Zsplit-lto-unit"),
             (!z.autodiff.is_empty()
                 && !(crate::intrinsics::rustle_autodiff_enabled(&z.autodiff)
-                    && sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"), "-Zautodiff"),
+                    && matches!(sess.opts.target_triple.to_string().as_str(),
+                        "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu")), "-Zautodiff"),
             (z.autodiff_post_passes.is_some(), "-Zautodiff-post-passes"),
             // HostMetadata is implemented entirely by rustc_interface
             // and rustc_monomorphize. It skips codegen and linking, and
@@ -89,7 +90,8 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
                     if std::path::Path::new(path).is_absolute()
                        && std::path::Path::new(path).is_file()
                        && path.ends_with(".elf"))
-                    && sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
+                    && matches!(sess.opts.target_triple.to_string().as_str(),
+                        "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu")
                     && sess.opts.output_types.contains_key(&OutputType::Exe)
                     && sess.opts.output_types.keys().all(|kind| {
                         matches!(kind, OutputType::Exe | OutputType::DepInfo)
@@ -97,7 +99,8 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
                     && sess.opts.incremental.is_none()
                     && !z.no_link && !z.link_only)
                 && !(matches!(z.offload.as_slice(), [rustc_session::config::Offload::Test])
-                    && sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu")
+                    && matches!(sess.opts.target_triple.to_string().as_str(),
+                        "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu"))
                 && !(matches!(z.offload.as_slice(),
                 [rustc_session::config::Offload::HostMetadata(path)] if !path.is_empty())
                 && sess.opts.output_types.contains_key(&OutputType::Metadata)

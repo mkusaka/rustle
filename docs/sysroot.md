@@ -286,9 +286,11 @@ tools/test-riscv64-frame.sh "$plugin"
 The UI driver builds the unmodified sources twice per target, with the
 stock LLVM backend and the Rustle Cranelift plugin. It checks successful
 execution and compares stdout and stderr after normalizing panic thread
-IDs. The 33 shared cases cover async cancellation and drop order, panic
+IDs. The 44 shared cases cover async cancellation and drop order, panic
 cleanup, const-generic type names, atomics, volatile accesses, packed fields, trait objects, SIMD,
-FFI and the target-specific revision of `asm/label-operand.rs`. Five more ARM64
+FFI and the target-specific revision of `asm/label-operand.rs`. These include
+11 multi-file programs. Each build receives a fresh module tree so relative paths
+and nested imports resolve independently. Five more ARM64
 cases cover constants, symbol references, unwinding, register widths and
 half-precision assembly. Override `QEMU_AARCH64_LD_PREFIX` or
 `QEMU_RISCV64_LD_PREFIX` to use a different guest library directory.

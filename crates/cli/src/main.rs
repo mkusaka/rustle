@@ -254,14 +254,7 @@ fn bare_project(
     let permissions: Vec<_> = configs
         .iter()
         .copied()
-        .filter(|value| {
-            value.split_once('=').is_some_and(|(key, _)| {
-                key.split_once('.').is_some_and(|(table, name)| {
-                    table.trim() == "unstable"
-                        && inline_config::MANIFEST_OPTIONS.contains(&name.trim())
-                })
-            })
-        })
+        .filter(|value| inline_config::manifest_setting(value))
         .collect();
     inline_config::validate(&permissions)?;
     let data = metadata(&manifest, &permissions, flags)?;
@@ -1074,6 +1067,7 @@ fn target_directory(flags: &[String]) -> Result<Option<&str>> {
 // target selection for bare detection without caching it across edits.
 fn base_dir(
     flags: &[String],
+    watching: bool,
     cargo_home: &Path,
     clif: bool,
     configs: &[&str],
@@ -1093,7 +1087,9 @@ fn base_dir(
     let manifest = project_manifest(flags)?;
     // Single-file packages use Cargo's per-script cache. Cargo also
     // accepts the script opt-in from the environment or configuration.
-    let metadata_required = !manifest.ends_with("Cargo.toml")
+    // Watch needs Cargo's resolved paths even for a standalone package.
+    let metadata_required = watching
+        || !manifest.ends_with("Cargo.toml")
         || env::var_os("CARGO_BUILD_BUILD_DIR").is_some()
         || configs.iter().any(|value| inline_config::directory(value))
         || clif && (configured || env::var_os("CARGO_BUILD_TARGET_DIR").is_some());
@@ -1148,19 +1144,45 @@ impl std::fmt::Display for DirectoryError {
 
 impl std::error::Error for DirectoryError {}
 
+fn short_alias(name: &str) -> bool {
+    matches!(name, "b" | "c" | "d" | "r" | "t" | "rm")
+}
+
+// Avoid a Cargo subprocess for the default shortcuts when there is no
+// configuration to override them. Cargo resolves includes and precedence.
+fn has_cargo_config(directory: Option<&OsStr>) -> bool {
+    let Ok(cwd) = directory.map_or_else(env::current_dir, fs::canonicalize) else {
+        return false;
+    };
+    home("CARGO_HOME", ".cargo").is_ok_and(|home| config(&cwd.join(home)))
+        || cwd.ancestors().any(|parent| config(&parent.join(".cargo")))
+}
+
 // Query only Cargo's built-in config command. Never invoke an alias or an
 // external subcommand through Cargo. Explicit --config overrides are applied
 // after alias discovery and still pass through the normal build checks.
 fn build_alias(name: &str, directory: Option<&OsStr>) -> Result<Vec<OsString>> {
     resolve_alias(name, |name| {
+        let short = short_alias(name);
+        // Whole-table queries omit environment overrides. In that case
+        // request the exact key to get Cargo's merged string or array.
+        let from_env =
+            short && env::var_os(format!("CARGO_ALIAS_{}", name.to_ascii_uppercase())).is_some();
+        if short && !from_env && !has_cargo_config(directory) {
+            return Ok(None);
+        }
         let mut cmd = query_cargo()?;
         if let Some(dir) = directory {
+            if !Path::new(dir).is_dir() {
+                return Err(DirectoryError("could not change to requested directory").into());
+            }
             cmd.current_dir(dir);
         }
         // Ensure Cargo returns an alias table even in an empty project.
         // The empty name cannot match a command and is only used by this
         // read-only query. Any actual config error must stop dispatch.
-        if name.ends_with(".rs") {
+        let marker = name.ends_with(".rs") || (short && !from_env);
+        if marker {
             cmd.arg(r#"--config=alias.""="""#);
         }
         let result = cmd
@@ -1173,13 +1195,17 @@ fn build_alias(name: &str, directory: Option<&OsStr>) -> Result<Vec<OsString>> {
             ])
             // Config get splits dotted keys at every period, even inside
             // quotes. Select a literal dotted alias from the alias table.
-            .arg(if name.contains('.') {
+            .arg(if marker || name.contains('.') {
                 "alias".to_owned()
             } else {
                 format!("alias.{name}")
             })
             .output()?;
         if !result.status.success() {
+            // Never turn a failed lookup into an unintended run or removal.
+            if short {
+                return Err("could not determine Cargo alias override".into());
+            }
             return Err("unsupported Rustle command or alias".into());
         }
         let data: serde_json::Value = serde_json::from_slice(&result.stdout)?;
@@ -1187,6 +1213,9 @@ fn build_alias(name: &str, directory: Option<&OsStr>) -> Result<Vec<OsString>> {
             .get("alias")
             .and_then(serde_json::Value::as_object)
             .ok_or("invalid Cargo alias table")?;
+        if from_env && !aliases.contains_key(name) {
+            return Err("could not determine Cargo alias override".into());
+        }
         Ok(aliases.get(name).cloned())
     })
 }
@@ -1246,7 +1275,6 @@ fn resolve_alias(
                 next.as_str(),
                 "add"
                     | "remove"
-                    | "rm"
                     | "new"
                     | "init"
                     | "update"
@@ -1273,8 +1301,12 @@ fn resolve_alias(
             return Err("unsupported Rustle command or alias".into());
         }
         let Some(value) = lookup(&next)? else {
-            // A literal alias wins over a same-named file. Only the user's
-            // original argument can fall back to Cargo's script handling.
+            if short_alias(&next) && (next != "rm" || seen.len() == 1) {
+                flags.insert(0, next.into());
+                return Ok(flags);
+            }
+            // A bare .rs command can also be a literal Cargo alias. Only
+            // the original command may fall back to an embedded manifest.
             if seen.len() == 1 && next.ends_with(".rs") {
                 return Ok(vec![
                     "run".into(),
@@ -1304,11 +1336,9 @@ fn resolve_alias(
         expanded.extend(flags);
         flags = expanded;
         match words[index] {
-            action @ ("build" | "b" | "check" | "c" | "doc" | "d" | "test" | "t" | "run" | "r"
-            | "bench" | "rustc" | "rustdoc" | "clippy") => {
-                if action.len() > 1 {
-                    flags.splice(..0, words[..index].iter().map(OsString::from));
-                }
+            action @ ("build" | "check" | "doc" | "test" | "run" | "bench" | "rustc"
+            | "rustdoc" | "clippy") => {
+                flags.splice(..0, words[..index].iter().map(OsString::from));
                 flags.insert(0, action.into());
                 return Ok(flags);
             }
@@ -1378,21 +1408,11 @@ fn cargo_globals(args: &mut Vec<OsString>) -> Result<Option<OsString>> {
                 || arg
                     .strip_prefix("-v")
                     .is_some_and(|v| v.bytes().all(|c| c == b'v')) => {}
-            "b" | "build" | "c" | "check" | "clippy" | "d" | "doc" | "r" | "run" | "t" | "test"
-            | "bench" | "rustc" | "rustdoc" | "fix" | "install" | "package" | "report"
-            | "watch" | "metadata" | "locate-project" | "tree" | "pkgid" | "vendor" | "fetch"
-            | "generate-lockfile" | "info" | "config" | "read-manifest" | "verify-project"
-            | "new" | "init" | "add" | "remove" | "rm" | "update" | "uninstall" => {
-                // Cargo validates -C before expanding a built-in alias.
-                if directory.is_some()
-                    && matches!(arg, "b" | "c" | "d" | "r" | "t" | "rm")
-                    && !manifest_opt_in(&utf8_args(&args[offset..index])?, "unstable-options")
-                {
-                    return Err(DirectoryError(
-                        "Cargo -C requires -Zunstable-options before an alias",
-                    )
-                    .into());
-                }
+            "build" | "check" | "clippy" | "doc" | "run" | "test" | "bench" | "rustc"
+            | "rustdoc" | "fix" | "install" | "package" | "report" | "watch" | "metadata"
+            | "locate-project" | "tree" | "pkgid" | "vendor" | "fetch" | "generate-lockfile"
+            | "info" | "config" | "read-manifest" | "verify-project" | "new" | "init" | "add"
+            | "remove" | "update" | "uninstall" => {
                 args[offset..=index].rotate_right(1);
                 return Ok(directory);
             }
@@ -1570,7 +1590,7 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
         ) => {
             return Err(query_cargo()?.args(command).exec().into());
         }
-        // Resolve the built-in alias before Cargo can look up a user alias.
+        // Only an unconfigured direct rm may take this path.
         Some("rm") => {
             return Err(query_cargo()?
                 .arg("remove")
@@ -1666,16 +1686,23 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
     let automatic = !bridge && matches!(requested.as_str(), "" | "auto");
     let cargo_home = home("CARGO_HOME", ".cargo")?;
     let configs = inline_config::overrides(flags)?;
-    let (host_target, cross_targets) = match cargo_targets(flags)? {
-        (false, cross) if cross.is_empty() => {
-            let defaults = target_config::defaults(
-                &env::current_dir()?,
-                &cargo_home,
-                env::var("CARGO_BUILD_TARGET").ok(),
-            )?;
-            configured_targets(&configs, defaults.iter().map(String::as_str))?
-        }
-        explicit => explicit,
+    let explicit = cargo_targets(flags)?;
+    let use_defaults = !explicit.0 && explicit.1.is_empty();
+    // Even with --target, a changed Cargo config can move the build cache.
+    let defaults = if use_defaults || watching {
+        target_config::defaults(
+            &env::current_dir()?,
+            &cargo_home,
+            env::var("CARGO_BUILD_TARGET").ok(),
+            watching.then_some(&mut config_files),
+        )?
+    } else {
+        Vec::new()
+    };
+    let (host_target, cross_targets) = if use_defaults {
+        configured_targets(&configs, defaults.iter().map(String::as_str))?
+    } else {
+        explicit
     };
     let cross = !cross_targets.is_empty();
     let explicit_target = host_target || cross;
@@ -1729,7 +1756,15 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
         return Err(fallback().into());
     }
     let mut workspace = None;
-    let base = base_dir(flags, &cargo_home, clif, &configs, probe, &mut workspace)?;
+    let base = base_dir(
+        flags,
+        watching,
+        &cargo_home,
+        clif,
+        &configs,
+        probe,
+        &mut workspace,
+    )?;
     let Some(base) = base else {
         return Err(fallback().into());
     };
@@ -2284,34 +2319,22 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
     }
     cmd.args(tail);
     if watching {
-        let manifest = project_manifest(flags)?.canonicalize()?;
-        let profiles = if clif {
+        let data = workspace.as_ref().ok_or("missing watch metadata")?;
+        let workspace = Path::new(
+            data["workspace_root"]
+                .as_str()
+                .ok_or("missing workspace root")?,
+        );
+        let mut inputs = if clif {
             let targets = (host_target || !cross)
                 .then_some(TARGET)
                 .into_iter()
                 .chain(cross_targets.iter().map(String::as_str));
-            watch::profile_inputs(&manifest, &configs, flags, workspace.as_ref(), targets)?
+            watch::profile_inputs(data, targets)?
         } else {
             Vec::new()
         };
-        let workspace = match &workspace {
-            Some(data) => Path::new(
-                data["workspace_root"]
-                    .as_str()
-                    .ok_or("missing workspace root")?,
-            ),
-            None => {
-                let dir = manifest.parent().ok_or("missing manifest parent")?;
-                if dir
-                    .ancestors()
-                    .skip(1)
-                    .any(|p| p.join("Cargo.toml").is_file())
-                {
-                    return Err(fallback().into());
-                }
-                dir
-            }
-        };
+        let sources = watch::dependency_sources(data, workspace, &mut inputs);
         if clif {
             // A first .cargo/config.toml can appear while watch is running.
             watch::profiles::configure(&mut cmd, &out, Some(workspace));
@@ -2344,7 +2367,7 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
             workspace,
             &exclude,
             &configs,
-            (&profiles, &config_files),
+            (&inputs, &config_files, &sources),
             rerun.then_some(out.as_path()),
             retest,
         )? {
@@ -2687,6 +2710,11 @@ mod tests {
     fn build_alias_arguments() {
         let aliases = serde_json::json!({
             "ci": "unit --locked",
+            "b": "check --lib",
+            "quick": "b --offline",
+            "c": "fix",
+            "child.rs": "child",
+            "missing-script": "unknown.rs",
             "ci.fast": "ci",
             "demo.rs": "ci",
             "nested.rs": "missing.rs",
@@ -2703,9 +2731,23 @@ mod tests {
             "short": "--offline r -- fixed",
             "nested": "nested --more",
             "danger": "fix --allow-no-vcs",
+            "indirect": "rm dependency",
             "plus": "+nightly test"
         });
         let parse = |name| super::resolve_alias(name, |key| Ok(aliases.get(key).cloned()));
+        assert_eq!(
+            parse("quick").unwrap(),
+            ["check", "--lib", "--offline"].map(std::ffi::OsString::from)
+        );
+        assert!(parse("c").is_err());
+        assert!(parse("indirect").is_err());
+        assert_eq!(parse("rm").unwrap(), [std::ffi::OsString::from("rm")]);
+        assert_eq!(parse("child.rs").unwrap(), parse("child").unwrap());
+        assert_eq!(
+            parse("standalone.rs").unwrap(),
+            ["run", "--manifest-path=standalone.rs", "--"].map(std::ffi::OsString::from)
+        );
+        assert!(parse("missing-script").is_err());
         assert_eq!(parse("demo.rs").unwrap(), parse("ci").unwrap());
         assert_eq!(
             parse("plain.rs").unwrap(),
