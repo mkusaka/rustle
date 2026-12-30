@@ -282,6 +282,10 @@ for level in 0 3; do
 done
 ohm_probe large-uninit "$root/bin/rustc" "-Zcodegen-backend=$plugin" --edition=2024 \
     -O --crate-type=lib --emit=obj "$tools/test-big-uninit.rs" -o big-uninit.o
+if [[ ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-gates-* || ${RUSTLE_OHM_GATES:-} == 1 ]]; then
+    ohm_probe compiler-gates python3 "$tools/compiler-inventory.py" --ohm-source "$src" \
+        --probe ohm --mode candidate --compiler "$root/bin/rustc" --backend "$plugin"
+fi
 ohm_probe autodiff python3 "$tools/test-autodiff.py" "$root/bin/rustc" "$plugin" \
     "$src/tests/run-make/autodiff/type-trees"
 ohm_probe xray python3 "$tools/xray-test.py" "$root/bin/rustc" "$plugin"
