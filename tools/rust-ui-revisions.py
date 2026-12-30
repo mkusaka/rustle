@@ -107,7 +107,26 @@ FLAGS = {
 # Keep expected output tied to the specific upstream revision, including
 # revisions where an empty stream (absence of a .run.stdout file) is required.
 AUX = runpy.run_path(str(Path(__file__).with_name("rust-ui-aux.py")))
+ARRAY_ITER = "iterators/into-iter-on-arrays-lint.rs"
+BOX_ITER = "iterators/into-iter-on-boxed-slices-lint.rs"
+FLOAT_FALLBACK = "float/f32-into-f32.rs"
+EXTERN_PATH = "rust-2018/extern-crate-idiomatic.rs"
+SELF_PATH = "rust-2018/extern-crate-referenced-by-self-path.rs"
+ENUM_DISCR = "enum/enum-disr-val-pretty.rs"
+# Exercise the unchanged program. Rustfix and pretty-printer comparisons
+# remain compiletest responsibilities. Cargo supplies the explicit extern
+# for EXTERN_PATH using the checked dependency below.
+EXTRA_DIRECTIVES = {
+    ARRAY_ITER: ("run-rustfix", "rustfix-only-machine-applicable"),
+    BOX_ITER: ("run-rustfix", "rustfix-only-machine-applicable"),
+    FLOAT_FALLBACK: ("run-rustfix",),
+    ENUM_DISCR: ("pp-exact",),
+    EXTERN_PATH: ("run-rustfix", "compile-flags:--extern edition_lint_paths"),
+    SELF_PATH: ("run-rustfix",),
+}
 HELPERS = {
+    EXTERN_PATH: ["edition-lint-paths.rs"],
+    SELF_PATH: ["edition-lint-paths.rs"],
     "supertrait-shadowing/unstable.rs": ["shadowed_stability.rs"],
     "proc-macro/attr-cfg.rs": ["proc:attr-cfg.rs"],
     "async-await/async-await.rs": ["arc_wake.rs"],
@@ -145,6 +164,9 @@ SHUFFLE = "simd/monomorphize-shuffle-index.rs"
 DROP_ORDER = "drop/drop-order-comparisons.rs"
 MIXED = {
     DROP_ORDER: (("e2021", "e2024"), ()),
+    ARRAY_ITER: (("@2015", "@2018"), ()),
+    FLOAT_FALLBACK: (("old-solver", "next-solver"), ()),
+    **{case: (("@2015",), ()) for case in (BOX_ITER, ENUM_DISCR, EXTERN_PATH, SELF_PATH)},
     PATTERN + "mut-ref-mut.rs": (OLD, NEW),
     PATTERN + "well-typed-edition-2024.rs": (NEW, OLD),
     PATTERN + "trait-selection-sanity.rs": (("with_impl",), ("without_impl",)),
@@ -188,6 +210,23 @@ def stage(root, name, sources):
         checked.update((tag,) if tag else tags)
     if checked != set(STDOUT.get(name, EMPTY.get(name, ()))):
         raise RuntimeError("Unexpected checked revision list")
+
+
+def messages(name, artifacts, compiler):
+    lints = {
+        ARRAY_ITER: ("array_into_iter", 4),
+        BOX_ITER: ("boxed_slice_into_iter", 3),
+        FLOAT_FALLBACK: ("float_literal_f32_fallback", 5),
+    }
+    if name not in lints:
+        return
+    code, expected = lints[name]
+    count = sum(event.get("reason") == "compiler-message"
+                and event["message"]["level"] == "warning"
+                and (event["message"].get("code") or {}).get("code") == code
+                for event in artifacts)
+    if count != expected:
+        raise RuntimeError(f"{compiler} expected {expected} {code} warnings, found {count}")
 
 
 def check_revision(name, revision, sources, runs, compiler):
@@ -274,6 +313,8 @@ def matrix(source, name=""):
             elif tag in negative and directive == "check-fail":
                 continue
             elif name.startswith(PATTERN) and directive == "dont-require-annotations: NOTE":
+                continue
+            elif not tag and directive in EXTRA_DIRECTIVES.get(name, ()):
                 continue
             elif name == DROP_ORDER and tag == "e2021" and directive in {
                 "run-rustfix", "rustfix-only-machine-applicable",

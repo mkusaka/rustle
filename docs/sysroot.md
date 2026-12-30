@@ -252,6 +252,10 @@ The following suites run individually on the pinned source archive.
   ranges, trait solvers, MIR settings and method lookup combinations.
   Drop order comparisons exercise the original 2021 and 2024 programs
   without applying or validating the separate rustfix migration edits.
+  The runner also checks the expected warning counts for array and boxed
+  slice iteration and `f32` fallback, runs both extern path forms against
+  a local helper crate and checks signed enum discriminants. It does not
+  check pretty-printer output.
   Float classification runs with optimizations, with MIR optimization
   disabled and in constant evaluation, including the optional `f16` and
   `f128` branches when enabled by the compiler.

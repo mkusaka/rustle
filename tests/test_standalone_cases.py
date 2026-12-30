@@ -444,6 +444,23 @@ class Discovery(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             matrix(source.replace(b"version: 23", b"version: 24"))
 
+    def test_iterator_revisions_and_warning_counts(self):
+        suite = runpy.run_path(str(runner["ROOT"] / "tools/rust-ui-revisions.py"))
+        name = suite["ARRAY_ITER"]
+        source = (b"//@ edition:2015..2021\n//@ run-pass\n//@ run-rustfix\n"
+                  b"//@ rustfix-only-machine-applicable\n")
+        self.assertEqual(suite["matrix"](source, name), {"@2015": ("2015", []), "@2018": ("2018", [])})
+        for other in ("", suite["ENUM_DISCR"], suite["SELF_PATH"]):
+            with self.assertRaises(RuntimeError):
+                suite["matrix"](source, other)
+        with self.assertRaises(RuntimeError):
+            suite["matrix"](source + b"//@ compile-flags:--extern edition_lint_paths", name)
+        warning = dict(reason="compiler-message", message=dict(level="warning", code=dict(code="array_into_iter")))
+        suite["messages"](name, [warning] * 4, "test")
+        for events in ([warning] * 3, [warning] * 5, [dict(warning, reason="compiler-artifact")] * 4):
+            with self.assertRaises(RuntimeError):
+                suite["messages"](name, events, "test")
+
     def test_revision_matrix(self):
         matrix = runpy.run_path(str(runner["ROOT"] / "tools/rust-ui-revisions.py"))["matrix"]
         self.assertEqual(matrix(b"//@ run-pass\n//@ edition: 2015..2021\n"), {
