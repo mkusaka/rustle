@@ -43,12 +43,17 @@ change("unwind_module.rs", """        _relocs: &[ModuleReloc],
         if triple.binary_format == target_lexicon::BinaryFormat::Coff
             && triple.architecture == target_lexicon::Architecture::X86_64
             && self.module.declarations().get_function_decl(_func_id).name.is_none()
-            && _bytes.starts_with(&[0x48, 0x81, 0xec])
+            && (_bytes.starts_with(&[0x48, 0x81, 0xec])
+                || matches!(_bytes, [0xb8, _, _, _, _, 0xe8, 0, 0, 0, 0, 0x48, 0x81, 0xec, ..]))
         {
             // Only the private result adapter allocates a frame among
             // anonymous COFF byte functions. Require its exact epilogue.
-            let frame = u32::from_le_bytes(_bytes[3..7].try_into().unwrap());
-            assert!(frame < 4096 && frame % 16 == 8);
+            let pos = if _bytes[0] == 0xb8 { 10 } else { 0 };
+            let frame = u32::from_le_bytes(_bytes[pos+3..pos+7].try_into().unwrap());
+            assert_eq!(frame >= 4096, pos == 10);
+            if pos != 0 {
+                assert_eq!(_bytes[1..5], frame.to_le_bytes());
+            }
             let tail = &_bytes[_bytes.len()-11..];
             assert_eq!(&tail[..6], &[0xc5, 0xf8, 0x77, 0x48, 0x81, 0xc4]);
             assert_eq!(tail[6..10], frame.to_le_bytes());

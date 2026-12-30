@@ -120,13 +120,18 @@ impl UnwindContext {
     // The COFF vectorcall entry has exactly one prologue operation,
     // sub rsp,imm32, followed by a fixed frame until add rsp,imm32; ret.
     pub(crate) fn add_win64_entry(&mut self, id: FuncId, length: u32, frame: u32) {
-        assert!(frame < 4096 && frame % 16 == 8);
-        let slots = (frame / 8) as u16;
-        let record = if slots <= 16 {
-            vec![1, 7, 1, 0, 7, ((slots as u8 - 1) << 4) | 2, 0, 0]
-        } else {
+        assert_eq!(frame % 16, 8);
+        // MOV EAX,frame / CALL __chkstk preserves RSP. Register the
+        // allocation only at the end of the following SUB instruction.
+        let end = if frame >= 4096 { 17 } else { 7 };
+        let record = if frame <= 128 {
+            vec![1, end, 1, 0, end, (((frame / 8) as u8 - 1) << 4) | 2, 0, 0]
+        } else if let Ok(slots) = u16::try_from(frame / 8) {
             let [lo, hi] = slots.to_le_bytes();
-            vec![1, 7, 2, 0, 7, 1, lo, hi]
+            vec![1, end, 2, 0, end, 1, lo, hi]
+        } else {
+            let [a, b, c, d] = frame.to_le_bytes();
+            vec![1, end, 3, 0, end, 0x11, a, b, c, d, 0, 0]
         };
         self.win64.push((id, length, record));
     }

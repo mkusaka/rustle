@@ -689,6 +689,47 @@ with (workspace / "Cargo.toml").open("a") as manifest:
 f = "backend.rs"
 replace(f, "pub struct ObjectModule {", "pub struct ObjectModule {\n    rustle_tls: Option<RustleTls>,")
 replace(f, "            isa: builder.isa,", "            rustle_tls: None,\n            isa: builder.isa,")
+# Named section selection must happen before appending bytes. The
+# symbol and its relocations then agree even for split SIMD adapters.
+replace(f, "pub struct ObjectModule {", """pub struct ObjectModule {
+    rustle_text_functions: HashMap<String, SectionId>,
+    rustle_text_sections: HashMap<String, SectionId>,""")
+replace(f, "            isa: builder.isa,", """            rustle_text_functions: HashMap::new(),
+            rustle_text_sections: HashMap::new(),
+            isa: builder.isa,""")
+anchor = "        let section = if self.per_function_section {"
+replace(f, anchor, """        let section = if let Some(id) = self.rustle_text_functions.remove(&*decl_name) {
+            id
+        } else if self.per_function_section {""")
+with (root / "src" / f).open("a") as output:
+    output.write("""
+impl ObjectModule {
+    /// Place a defined function in its requested executable section.
+    pub fn rustle_text_function(&mut self, symbol: &str, name: &str) -> anyhow::Result<()> {
+        let format = self.object.format();
+        let id = if let Some(&id) = self.rustle_text_sections.get(name) {
+            id
+        } else {
+            let (segment, section, attrs) = parse_section(name, format)?;
+            if section.is_empty() || (format == BinaryFormat::MachO
+                && (segment.is_empty() || !matches!(name.split(',').nth(2), None | Some("regular" | "coalesced"))))
+            {
+                return Err(anyhow!("unsupported executable section: {name}"));
+            }
+            let id = self.object.add_section(
+                segment.as_bytes().to_vec(), section.as_bytes().to_vec(), SectionKind::Text,
+            );
+            if let SectionFlags::MachO { flags, .. } = self.object.section_flags_mut(id) {
+                *flags = attrs | macho::S_ATTR_PURE_INSTRUCTIONS | macho::S_ATTR_SOME_INSTRUCTIONS;
+            }
+            self.rustle_text_sections.insert(name.to_owned(), id);
+            id
+        };
+        self.rustle_text_functions.insert(symbol.to_owned(), id);
+        Ok(())
+    }
+}
+""")
 anchor = '        info!("defining function {func_id} with bytes");'
 replace(f, anchor, anchor + """
         let mut body = std::borrow::Cow::Borrowed(bytes);

@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import runpy
+import struct
 import subprocess
 import sys
 import tempfile
@@ -26,7 +27,7 @@ def check(target, expected, *flags, source=matrix["SOURCE"]):
             if actual and expected[0] == "mach64":
                 # Deployment targets can be overridden by the environment.
                 if actual[:-1] == expected and actual[-1] > 0:
-                    return
+                    return obj.read_bytes()
             elif actual == expected:
                 return obj.read_bytes()
         raise SystemExit(f"Unexpected object or diagnostic for {target} {flags}")
@@ -84,6 +85,49 @@ for target, cpu, platform in (
 
 check("x86_64h-apple-darwin", ("mach64", "0700000108000000", 1))
 check("x86_64-apple-darwin", ("mach64", "0700000103000000", 1))
+
+
+# Verify that executable function data was placed in its named section,
+# independently of the linker and the host's supported object formats.
+for name, machine, abi, flags in (
+    ("x86_64-unknown-freebsd", 62, 9, 0),
+    ("riscv64gc-unknown-linux-gnu", 243, 0, 5),
+):
+    obj = check(name, ("elf", 2, 1, abi, 0, machine, flags), source=matrix["SOURCE"] + b"""
+#[unsafe(link_section=".rustle.custom")] #[unsafe(no_mangle)]
+pub extern "C" fn section_word(x: u64) -> u64 { x }
+""")
+    table, = struct.unpack_from("<Q", obj, 40)
+    size, count, strings = struct.unpack_from("<HHH", obj, 58)
+    names, = struct.unpack_from("<Q", obj, table + strings * size + 24)
+    found = []
+    for pos in range(table, table + count * size, size):
+        offset, kind, attrs, _, _, length = struct.unpack_from("<IIQQQQ", obj, pos)
+        if obj.startswith(b".rustle.custom\0", names + offset):
+            found.append(kind == 1 and attrs & 6 == 6 and length > 0)
+    assert found == [True], (name, found)
+
+for name, cpu in (("x86_64-apple-darwin", "0700000103000000"), ("aarch64-apple-darwin", "0c00000100000000")):
+    obj = check(name, ("mach64", cpu, 1), source=matrix["SOURCE"] + b"""
+#[unsafe(link_section="__TEXT,__rustle,regular,pure_instructions")] #[unsafe(no_mangle)]
+pub extern "C" fn section_word(x: u64) -> u64 { x }
+""")
+    count, = struct.unpack_from("<I", obj, 16)
+    pos = 32
+    found = []
+    for _ in range(count):
+        kind, size = struct.unpack_from("<II", obj, pos)
+        if kind == 0x19:  # LC_SEGMENT_64
+            sections, = struct.unpack_from("<I", obj, pos + 64)
+            for index in range(sections):
+                addr = pos + 72 + index * 80
+                if obj.startswith(b"__rustle\0", addr):
+                    length, = struct.unpack_from("<Q", obj, addr + 40)
+                    flags, = struct.unpack_from("<I", obj, addr + 64)
+                    found.append(obj.startswith(b"__TEXT\0", addr + 16)
+                                 and flags & 0x80000400 == 0x80000400 and length > 0)
+        pos += size
+    assert found == [True], (name, found)
 
 
 def check_cfg(target, required, forbidden, *flags):

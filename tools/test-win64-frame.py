@@ -61,10 +61,19 @@ def fixture():
         src.append(f"""
 #[repr(simd)] pub struct V{width}([u8;{width}]);
 #[unsafe(no_mangle)] #[target_feature(enable="{feature}")]
+#[unsafe(link_section=".vcode$enter")]
 pub unsafe extern "vectorcall" fn enter{width}(x:V{width}, keep:u64) -> u64 {{ keep }}
 #[unsafe(no_mangle)] #[target_feature(enable="{feature}")]
 pub unsafe extern "C" fn send{width}(sink:unsafe extern "C" fn()->V{width}, out:*mut V{width}) {{
     unsafe {{ *out = sink() }}
+}}
+""")
+    src.append(f"""
+#[unsafe(no_mangle)] #[target_feature(enable="avx")]
+pub unsafe extern "vectorcall" fn enterbig(x:V32, {"_:u64,"*600}) {{}}
+#[unsafe(no_mangle)] #[target_feature(enable="avx")]
+pub unsafe extern "C" fn sendbig(sink:unsafe extern "C" fn({"u64,"*600})->V32, n:u64, out:*mut V32) {{
+    unsafe {{ *out = sink({"n,"*600}) }}
 }}
 """)
     return "\n".join(src).encode()
@@ -212,15 +221,16 @@ def check(dll, records, rva, rustle, name, probe):
         raise AssertionError("normal return disagrees with virtual unwind")
 
 
-def check_vector_entry(dll, records, rva, *, outgoing=False):
+def check_vector_entry(dll, records, rva, probe, *, outgoing=False):
     # Check actual linked prologue and epilogue boundaries. The separate
     # native wide-call test executes the AVX section between these points.
     [(start, end, info)] = [r for r in records if r[0] == rva]
     code = dll[start:end]
-    if code[:3] != b"\x48\x81\xec" or code[-8:-5] != b"\x48\x81\xc4" or code[-1] != 0xc3:
+    prefix = 10 if code[0] == 0xb8 else 0
+    if code[prefix:prefix+3] != b"\x48\x81\xec" or code[-8:-5] != b"\x48\x81\xc4" or code[-1] != 0xc3:
         raise AssertionError("invalid vectorcall stack adjustment")
     if outgoing:
-        if code[7:10] != bytes.fromhex("ff9424") or code[-11:-8] != bytes.fromhex("c5f877"):
+        if bytes.fromhex("ff9424") not in code or code[-11:-8] != bytes.fromhex("c5f877"):
             raise AssertionError("missing indirect call or AVX cleanup")
     else:
         if code[-13] != 0xe8:
@@ -229,28 +239,35 @@ def check_vector_entry(dll, records, rva, *, outgoing=False):
         if not 0 < body < len(dll) or start <= body < end:
             raise AssertionError("invalid vectorcall body relocation")
     version, prologue, slots, base, offset, opcode = dll[info:info+6]
-    if (version, prologue, base, offset) != (1, 7, 0, 7):
+    if (version, prologue, base, offset) != (1, prefix + 7, 0, prefix + 7):
         raise AssertionError("invalid vectorcall unwind header")
     if slots == 1 and opcode & 15 == 2:
         frame = 8 * (1 + (opcode >> 4))
     elif slots == 2 and opcode == 1:
         frame = 8 * struct.unpack_from("<H", dll, info+6)[0]
+    elif slots == 3 and opcode == 0x11:
+        frame = struct.unpack_from("<I", dll, info+6)[0]
     else:
         raise AssertionError("invalid vectorcall allocation record")
-    if frame >= 4096 or frame % 16 != 8:
-        raise AssertionError("vectorcall frame must be aligned and fit one page")
+    if (frame >= 4096) != bool(prefix) or frame % 16 != 8:
+        raise AssertionError("vectorcall stack probe or alignment mismatch")
+    if prefix:
+        if code[5] != 0xe8 or start + 10 + struct.unpack_from("<i", code, 6)[0] != probe:
+            raise AssertionError("wrong target in vectorcall stack probe")
+        if struct.unpack_from("<I", code, 1)[0] != frame:
+            raise AssertionError("wrong frame size passed to stack probe")
     cpu = Uc(UC_ARCH_X86, UC_MODE_64)
     cpu.mem_map(BASE, 0x200000 - BASE)
     cpu.mem_write(BASE, bytes(dll))
     cpu.mem_write(STACK, (SINK + 16).to_bytes(8, "little"))
     cpu.reg_write(x86.UC_X86_REG_RSP, STACK)
-    cpu.emu_start(BASE + start, BASE + start + 7, count=1)
+    cpu.emu_start(BASE + start, BASE + start + prologue, count=128)
     if cpu.reg_read(x86.UC_X86_REG_RSP) + frame != STACK:
         raise AssertionError("vectorcall prologue disagrees with unwind data")
     cpu.emu_start(BASE + end - 8, SINK + 16, count=2)
     if cpu.reg_read(x86.UC_X86_REG_RSP) != STACK + 8 or cpu.reg_read(x86.UC_X86_REG_RIP) != SINK + 16:
         raise AssertionError("vectorcall epilogue did not restore caller")
-    return slots
+    return slots, bool(prefix)
 
 
 def probe_helper(target, lld, tmp):
@@ -291,21 +308,21 @@ def main(compiler, plugin):
                 symbols = (Path(tmp) / "probe.map").read_text()
                 rvas = re.findall(r"^ \w+:\w+\s+(read_\w+)\s+([0-9a-fA-F]+)\s", symbols, re.M)
                 assert len(rvas) == 33
-                if engine == plugin:
-                    entries = re.findall(r"^ \w+:\w+\s+enter(?:32|64)@@\d+\s+([0-9a-fA-F]+)\s", symbols, re.M)
-                    assert len(entries) == 2
-                    sizes = {check_vector_entry(dll, records, int(addr, 16) - preferred) for addr in entries}
-                    assert sizes == {1, 2}
-                    # Each no-argument wide result needs a returning adapter
-                    # with only the public home space and stack alignment.
-                    outgoing = [start for start, end, _ in records
-                                if dll[start:start+3] == bytes.fromhex("4881ec")
-                                and dll[end-11:end-8] == bytes.fromhex("c5f877")]
-                    assert len(outgoing) == 2
-                    for start in outgoing:
-                        assert check_vector_entry(dll, records, start, outgoing=True) == 1
                 [probe] = re.findall(r"^ \w+:\w+\s+_+chkstk(?:_ms)?\s+([0-9a-fA-F]+)\s", symbols, re.M)
                 probe = int(probe, 16) - preferred
+                if engine == plugin:
+                    entries = re.findall(r"^ \w+:\w+\s+enter(?:32|64|big)@@\d+\s+([0-9a-fA-F]+)\s", symbols, re.M)
+                    assert len(entries) == 3
+                    sizes = {check_vector_entry(dll, records, int(addr, 16) - preferred, probe)
+                             for addr in entries}
+                    assert sizes == {(1, False), (2, False), (2, True)}
+                    # Two small frames and one 600-argument result call.
+                    outgoing = [start for start, end, _ in records
+                                if dll[end-11:end-8] == bytes.fromhex("c5f877")]
+                    assert len(outgoing) == 3
+                    sizes = [check_vector_entry(dll, records, start, probe, outgoing=True)
+                             for start in outgoing]
+                    assert sorted(sizes) == [(1, False), (1, False), (2, True)]
                 for name, addr in rvas:
                     check(dll, records, int(addr, 16) - preferred, engine == plugin, name, probe)
             print(f"{target} recovered thirty-three interrupted calls and matching controls")

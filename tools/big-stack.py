@@ -335,9 +335,9 @@ with (src / "unwind_module.rs").open("a") as out:
     out.write("""
 impl UnwindModule<ObjectModule> {
     pub(crate) fn define_win64_entry(
-        &mut self, public: FuncId, code: &[u8], reloc: ModuleReloc, frame: u32, align: u64,
+        &mut self, public: FuncId, code: &[u8], relocs: &[ModuleReloc], frame: u32, align: u64,
     ) {
-        self.module.define_function_bytes(public, align, code, &[reloc]).unwrap();
+        self.module.define_function_bytes(public, align, code, relocs).unwrap();
         self.unwind_context.add_win64_entry(public, code.len() as u32, frame);
     }
 }

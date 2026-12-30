@@ -1,4 +1,4 @@
-"""Preserve #[link_section] on x86-64 and AArch64 GNU/Linux functions."""
+"""Preserve #[link_section] on ELF, COFF and Mach-O functions."""
 from pathlib import Path
 import sys
 
@@ -39,15 +39,24 @@ replace(module, anchor, anchor + """
 replace(module, "gnu_retain: false,", "gnu_retain: false, function_sections: Default::default(),")
 anchor = "                if let Some(body) = crate::abi::wide_body(tcx, instance) {"
 replace(driver, anchor, """                let wide = crate::abi::wide_body(tcx, instance);
-                if let Some(section) = attrs.link_section
-                    && crate::rustle_named_elf(tcx.sess)
-                {
+                if let Some(section) = attrs.link_section {
                     let name = section.as_str();
                     if name.is_empty() || name.contains('\\0') {
                         tcx.dcx().fatal("invalid function section name");
                     }
                     let symbol = wide.as_deref().unwrap_or_else(|| tcx.symbol_name(instance).name);
-                    module.module.function_sections.insert(symbol.to_owned(), name.to_owned());
+                    if crate::rustle_named_elf(tcx.sess) {
+                        module.module.function_sections.insert(symbol.to_owned(), name.to_owned());
+                    } else {
+                        let object = &mut module.module.module;
+                        object.rustle_text_function(symbol, name)
+                            .unwrap_or_else(|err| tcx.dcx().fatal(err.to_string()));
+                        if tcx.sess.target.is_like_windows && wide.is_some() {
+                            let public = tcx.symbol_name(instance).name;
+                            object.rustle_text_function(public, name)
+                                .unwrap_or_else(|err| tcx.dcx().fatal(err.to_string()));
+                        }
+                    }
                 }
                 if let Some(body) = wide {""")
 anchor = "    let stack_sizes = module.stack_sizes.is_some();"

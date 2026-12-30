@@ -450,31 +450,49 @@ def assembly(engine, code, copies):
             start = end + 4
 
 
-def check_guards(compiler, plugin, target):
-    for abi, element, count, signature in (
-        ("C", "u8", 32, "(x:*const V," + "_:u64," * 504 + ") -> V { unsafe { *x } }"),
-        ("vectorcall", "u8", 32, "(x:*const V," + "_:u64," * 504 + ") -> V { unsafe { *x } }"),
-        ("vectorcall", "u8", 32, "(x:V," + "_:u64," * 504 + ") {}"),
-    ):
-        feature = "avx"
-        source = f"""#![feature(repr_simd,abi_vectorcall,f128)]
+def check_sections(compiler, plugin, target):
+    # Short and long COFF section names, multiple symbols in one
+    # section, and a split vectorcall entry with a decorated name.
+    source = f"""#![feature(repr_simd,abi_vectorcall)]
 {h["SOURCE"].decode()}
-#[repr(simd)] pub struct V([{element}; {count}]);
-impl Copy for V {{}}
-#[unsafe(no_mangle)] #[target_feature(enable="{feature}")]
-pub unsafe extern "{abi}" fn read_guard{signature}
+#[unsafe(no_mangle)] #[unsafe(link_section=".xshort")]
+pub extern "C" fn section_one(x:u64) -> u64 {{ x }}
+#[unsafe(no_mangle)] #[unsafe(link_section=".text$rustle_long")]
+pub extern "C" fn section_two(x:u32) -> u32 {{ x }}
+#[unsafe(no_mangle)] #[unsafe(link_section=".text$rustle_long")]
+pub extern "C" fn section_three(x:u16) -> u16 {{ x }}
+#[cfg(target_arch="x86_64")]
+#[repr(simd)] pub struct V([u8;32]);
+#[cfg(target_arch="x86_64")]
+#[unsafe(no_mangle)] #[target_feature(enable="avx")]
+#[unsafe(link_section=".text$rustle_long")]
+pub unsafe extern "vectorcall" fn section_vector(x:V) -> V {{ x }}
 """
-        with tempfile.TemporaryDirectory() as directory:
+    root = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
+    dump, = (root / "lib/rustlib").glob("*/bin/llvm-objdump")
+    expected = {"section_one": ".xshort", "section_two": ".text$rustle_long",
+                "section_three": ".text$rustle_long"}
+    if target.startswith("x86_64-"):
+        expected["section_vector@@32"] = ".text$rustle_long"
+    with tempfile.TemporaryDirectory() as directory:
+        for backend in ("llvm", plugin):
             cmd = [compiler, "--target", target, "--crate-type=lib", "--emit=obj",
-                   "-Cpanic=abort", "-Awarnings", "-o", "guard.o", "-"]
-            subprocess.run([*cmd, "-Zcodegen-backend=llvm"], input=source, text=True,
-                           cwd=directory, timeout=60, check=True)
-            result = subprocess.run([*cmd, "-Zcodegen-backend=" + plugin], input=source,
-                                    text=True, cwd=directory, capture_output=True, timeout=60)
-            error = ("Windows vectorcall entry requires a stack probe" if "_:u64," in signature
-                     else "wide SIMD by-value ABI requires")
-            if not result.returncode or error not in result.stderr:
-                raise AssertionError((abi, element, signature))
+                   "-Zcodegen-backend=" + backend, "-Cpanic=abort", "-Awarnings",
+                   "-o", "sections.o", "-"]
+            subprocess.run(cmd, input=source, text=True, cwd=directory, check=True, timeout=90)
+            out = subprocess.check_output([dump, "-h", "-t", "sections.o"], cwd=directory,
+                                          text=True, timeout=30)
+            sections = {}
+            seen = {}
+            for line in out.splitlines():
+                fields = line.split()
+                if len(fields) > 3 and fields[0].isdigit() and "TEXT" in fields:
+                    sections[int(fields[0]) + 1] = fields[1]
+                if "(sec " in line and fields[-1] in expected:
+                    index = int(line.split("(sec ", 1)[1].split(")", 1)[0])
+                    seen[fields[-1]] = sections[index]
+            if seen != expected:
+                raise AssertionError((target, expected, seen))
 
 
 def check_linux(compiler, plugin):
@@ -507,7 +525,8 @@ def check_linux(compiler, plugin):
 
 def main(compiler, plugin):
     if plugin != "llvm":
-        check_guards(compiler, plugin, "x86_64-pc-windows-msvc")
+        for target in ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"):
+            check_sections(compiler, plugin, target)
     check_linux(compiler, plugin)
     src, c = fixtures()
     root = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())

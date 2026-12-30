@@ -352,20 +352,20 @@ fn win64_vector_call(
         fx.tcx.dcx().fatal("unsupported Windows vectorcall argument layout");
     }
     let mut bytes = Vec::new();
-    let frame = if wide.result == 0 {
-        0
+    let (frame, relocs) = if wide.result == 0 {
+        (0, Vec::new())
     } else {
         // The private result address occupies the final stack word.
         // Forward only public slots to the native callee.
         let public = params.len() - 1;
         assert!(public >= 4);
         let frame = (public as u64 * 8).next_multiple_of(16) + 8;
-        if frame >= 4096 {
-            fx.tcx.dcx().fatal("Windows SIMD return call requires a stack probe");
+        if frame > (i32::MAX as u64 - 16) / 2 {
+            fx.tcx.dcx().fatal("Windows SIMD return call exceeds signed stack displacements");
         }
         let frame = frame as u32;
-        win64_forward_slots(&mut bytes, frame, &params[..public]);
-        frame
+        let relocs = win64_forward_slots(fx.tcx, &mut bytes, frame, &params[..public]);
+        (frame, relocs)
     };
     if variadic {
         // The Win64 va_list reads all unnamed words from a contiguous
@@ -417,6 +417,6 @@ fn win64_vector_call(
     params.push(AbiParam::new(types::I64));
     sig.params = params;
     let id = fx.module.declare_anonymous_function(&sig).unwrap();
-    fx.module.define_function_bytes(id, 16, &bytes, &[]).unwrap();
+    fx.module.define_function_bytes(id, 16, &bytes, &relocs).unwrap();
     CallTarget::Direct(fx.module.declare_func_in_func(id, fx.bcx.func))
 }

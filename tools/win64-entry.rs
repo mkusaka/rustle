@@ -16,7 +16,7 @@ pub(crate) fn win64_vector_entry<'tcx>(
     assert!(map.plan.needed());
     let result = map.plan.result;
     let attrs = tcx.codegen_instance_attrs(instance.def);
-    if attrs.link_section.is_some() || sig.params.iter().enumerate().any(|(i, p)| {
+    if sig.params.iter().enumerate().any(|(i, p)| {
         matches!(p.purpose, ArgumentPurpose::StructArgument(_))
             || (p.rustle_vectorcall && i >= 6)
             || (!p.rustle_vectorcall && p.value_type.bytes() > 8)
@@ -24,17 +24,18 @@ pub(crate) fn win64_vector_entry<'tcx>(
         tcx.dcx().fatal("unsupported Windows vectorcall entry layout");
     }
     // Reserve room for dynamic alignment without changing RSP after the
-    // prologue. Stay below one page until this adapter has a stack probe.
+    // prologue. Source displacements include both the private frame
+    // and a caller argument area no larger than that frame.
     let outgoing = 8 * (sig.params.len().max(4) as u64 + u64::from(abi.c_variadic));
     let space: u64 = map.plan.registers.iter().map(|&(_, width)| width * 2).sum::<u64>() + result * 2;
     let frame = (outgoing + space).next_multiple_of(16) + 8;
-    if frame >= 4096 {
-        tcx.dcx().fatal("Windows vectorcall entry requires a stack probe");
+    if frame > (i32::MAX as u64 - 16) / 2 {
+        tcx.dcx().fatal("Windows vectorcall entry exceeds signed stack displacements");
     }
     let frame = frame as u32;
     let mut code = Vec::new();
     let public = sig.params.len() - usize::from(result != 0);
-    win64_forward_slots(&mut code, frame, &sig.params[..public]);
+    let mut relocs = win64_forward_slots(tcx, &mut code, frame, &sig.params[..public]);
     if abi.c_variadic {
         // Unknown trailing arguments remain in the caller's stack. Make
         // the unused home slots contiguous with that stack suffix, then
@@ -100,10 +101,33 @@ pub(crate) fn win64_vector_entry<'tcx>(
     }
     win64_restore(&mut code, frame);
     let align = attrs.alignment.map_or(16, |align| align.bytes().max(16));
-    module.define_win64_entry(public, &code, call, frame, align);
+    relocs.push(call);
+    module.define_win64_entry(public, &code, &relocs, frame, align);
 }
 
-fn win64_forward_slots(code: &mut Vec<u8>, frame: u32, params: &[AbiParam]) {
+fn win64_forward_slots(
+    tcx: TyCtxt<'_>, code: &mut Vec<u8>, frame: u32, params: &[AbiParam],
+) -> Vec<cranelift_module::ModuleReloc> {
+    let mut relocs = Vec::new();
+    if frame >= 4096 {
+        // The platform helper preserves positional arguments and probes
+        // guard pages while RSP still points at the caller's return PC.
+        if crate::rustle_win64_probe(tcx.sess).is_none() {
+            tcx.dcx().fatal("Windows vector adapter has no target stack probe");
+        }
+        code.push(0xb8); // mov eax, frame
+        code.extend(frame.to_le_bytes());
+        code.push(0xe8); // call __chkstk or ___chkstk_ms
+        relocs.push(cranelift_module::ModuleReloc {
+            offset: code.len() as u32,
+            kind: cranelift_codegen::binemit::Reloc::X86CallPCRel4,
+            name: cranelift_module::ModuleRelocTarget::LibCall(
+                cranelift_codegen::ir::LibCall::Probestack,
+            ),
+            addend: -4,
+        });
+        code.extend([0; 4]);
+    }
     code.extend([0x48, 0x81, 0xec]); // sub rsp, frame
     code.extend(frame.to_le_bytes());
     for (i, p) in params.iter().enumerate().skip(4) {
@@ -117,6 +141,7 @@ fn win64_forward_slots(code: &mut Vec<u8>, frame: u32, params: &[AbiParam]) {
         code.extend([0x4c, 0x89, 0x94, 0x24]); // mov r10, (rsp + offset)
         code.extend(offset.to_le_bytes());
     }
+    relocs
 }
 
 fn win64_restore(code: &mut Vec<u8>, frame: u32) {

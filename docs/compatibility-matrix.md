@@ -616,14 +616,26 @@ returned in separate XMM registers. Windows x64 `vectorcall` functions
 can send and receive 32-byte arguments in YMM0–5 and 64-byte arguments
 in ZMM0–5. A COFF entry wrapper copies the incoming vectors into aligned
 storage in its own stack frame and calls the private body. The wrapper
-has PE unwind records. It rejects custom link sections and frames of
-4096 bytes or more. For the tested `C`, `win64` and `vectorcall` signatures,
+has PE unwind records. Named executable sections contain the public
+entry and its private body. Frames of 4096 bytes or more use the target
+stack probe before moving the stack pointer. The unwind record accounts
+for the probe call. The linked tests exercise a caller and a callee with
+600 trailing integer arguments. For the tested `C`, `win64` and `vectorcall` signatures,
 32-byte and 64-byte vectors return through YMM0 and ZMM0 respectively.
 The caller saves the result to private storage before clearing the upper
 register lanes. The frame probe checks unwind records for both sides
 of the call. Variadic `C` probes return wide vectors assembled from a
 fixed double and unnamed doubles. The tests vary the number of named
 arguments so that the cursor starts in a register slot or on the stack.
+
+The COFF section probes compare short and long function section names
+on x86-64 and AArch64 Windows MSVC. They include two functions in one
+section and a decorated x86-64 vectorcall entry. The PE frame test
+also links two vectorcall entries in a custom executable section.
+`tools/test-cross-objects.py` checks the section headers and executable
+flags for functions on x86-64 FreeBSD, RV64GC Linux and both x86-64 and
+AArch64 Darwin. These checks cover functions with `#[link_section]`.
+They do not establish support for custom TLS or static data sections.
 
 ### Windows x64 frame recovery
 
@@ -634,7 +646,7 @@ recover the caller's stack pointer and nonvolatile GPRs and XMM registers,
 then resumes execution to check the normal return. The emitter checks
 spill instructions and uses RSP-based records above 240 bytes for
 Windows fastcall and System V functions. Cases up to 1,100,000 bytes exercise large allocations
-and far save offsets. The harness provides probe and memset helpers.
+and far save offsets. The harness provides stack probe, memcpy and memset helpers.
 Language-specific handlers and native Windows exception dispatch remain
 unverified.
 
