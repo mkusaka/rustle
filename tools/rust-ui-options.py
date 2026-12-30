@@ -2,6 +2,7 @@
 from pathlib import Path
 import re
 import runpy
+import subprocess
 
 
 CASES = """
@@ -173,7 +174,34 @@ CASES.extend(case for case in CHECKED if case != LIFETIME)
 CASES.extend(f"{LIFETIME}:{edition}" for edition in EDITIONS)
 
 
+DYLIBS = {
+    "sepcomp/sepcomp-lib.rs": ("sepcomp_lib",),
+    "cross-crate/issue-64872/issue-64872.rs": ("b_reexport_obj",),
+    "attributes/no_link/multiple-crates-and-no_link.rs": ("empty_crate_1",),
+    "cross-crate/exporting-impl-from-root-causes-ice-2472.rs": ("exporting_impl_from_root_causes_ice_2472_b",),
+    "imports/simple-dylib-import.rs": ("simple_dylib",),
+    "link-native-libs/link-cfg-works.rs": ("link_cfg_works_transitive_dylib",),
+    "linkage-attr/issue-12133-1.rs": ("issue_12133_dylib",),
+    "linkage-attr/issue-12133-2.rs": ("issue_12133_dylib",),
+    "linkage-attr/issue-12133-3.rs": ("issue_12133_dylib", "issue_12133_dylib2"),
+    "linking/rlib-to-dylib-native-deps-inclusion-25185.rs": ("aux_25185_2",),
+    "thread-local/tls-dylib-access.rs": ("tls_export",),
+}
+NATIVE += ("linking/rlib-to-dylib-native-deps-inclusion-25185.rs",)
 PATH_DEPENDENCIES = {
+    "sepcomp/sepcomp-lib.rs": ["sepcomp_lib.rs"],
+    "cross-crate/issue-64872/issue-64872.rs": [
+        "a_def_obj.rs", "b_reexport_obj.rs", "c_another_vtable_for_obj.rs", "d_chain_of_rlibs_and_dylibs.rs",
+    ],
+    "attributes/no_link/multiple-crates-and-no_link.rs": ["empty-crate-1.rs", "empty-crate-2.rs", "no_link-crate.rs"],
+    "cross-crate/exporting-impl-from-root-causes-ice-2472.rs": ["exporting-impl-from-root-causes-ice-2472-b.rs"],
+    "imports/simple-dylib-import.rs": ["bar=simple-dylib.rs"],
+    "link-native-libs/link-cfg-works.rs": ["link-cfg-works-transitive-rlib.rs", "link-cfg-works-transitive-dylib.rs"],
+    "linkage-attr/issue-12133-1.rs": ["issue-12133-rlib.rs", "issue-12133-dylib.rs"],
+    "linkage-attr/issue-12133-2.rs": ["issue-12133-rlib.rs", "issue-12133-dylib.rs"],
+    "linkage-attr/issue-12133-3.rs": ["issue-12133-rlib.rs", "issue-12133-dylib.rs", "issue-12133-dylib2.rs"],
+    "linking/rlib-to-dylib-native-deps-inclusion-25185.rs": ["aux-25185-1.rs", "aux-25185-2.rs"],
+    "thread-local/tls-dylib-access.rs": ["tls-rlib.rs", "tls-export.rs"],
     "compiletest-self-test/rustc-env.rs": ["env.rs"],
     "compiletest-self-test/aux-has-props.rs": ["aux_with_props.rs"],
     "proc-macro/env.rs": ["proc:env.rs"],
@@ -269,8 +297,11 @@ def stage(root, name, sources):
     checked = len(re.findall(rb"^//@[ \t]*check-run-results$", source, re.M))
     if checked != int(name in CHECKED):
         raise RuntimeError("Unexpected upstream output requirement")
+    if name == "cross-crate/issue-64872/issue-64872.rs":
+        manifest = root / "Cargo.toml"
+        manifest.write_text('cargo-features = ["profile-rustflags"]\n' + manifest.read_text())
     if name in HELPERS:
-        AUX["stage"](root, name, sources, HELPERS)
+        AUX["stage"](root, name, sources, HELPERS, DYLIBS.get(name, ()))
     elif AUX["HELPER"].search(source):
         raise RuntimeError("Unexpected auxiliary crate")
     if name == "compiletest-self-test/rustc-env.rs":
@@ -288,6 +319,32 @@ def stage(root, name, sources):
         for path in files(name):
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             (root / path).write_bytes(sources[path])
+
+
+def messages(name, artifacts, label):
+    if name not in DYLIBS:
+        return ()
+    paths = {}
+    for item in artifacts:
+        if item.get("reason") == "compiler-artifact" and "dylib" in item["target"]["crate_types"]:
+            if name == "sepcomp/sepcomp-lib.rs" and not any(
+                    path.endswith(".rlib") and Path(path).is_file() for path in item["filenames"]):
+                raise RuntimeError(f"{label} missing multiformat rlib")
+            library, = [Path(path) for path in item["filenames"] if path.endswith(".so")]
+            if not library.is_file() or item["fresh"]:
+                raise RuntimeError(f"{label} missing fresh Rust dylib")
+            paths[item["target"]["name"]] = library
+    if set(paths) != set(DYLIBS[name]):
+        raise RuntimeError(f"{label} unexpected Rust dylib targets")
+    if name == "thread-local/tls-dylib-access.rs":
+        # A static fallback would also pass the address-equality assertions.
+        exe, = [item["executable"] for item in artifacts if item.get("executable")]
+        dynamic = subprocess.run(["readelf", "-dW", exe], capture_output=True, timeout=15)
+        needle = b"[" + paths["tls_export"].name.encode() + b"]"
+        if dynamic.returncode or not any(b"(NEEDED)" in line and needle in line
+                                         for line in dynamic.stdout.splitlines()):
+            raise RuntimeError(f"{label} missing dynamic TLS access")
+    return sorted({library.parent for library in paths.values()})
 
 
 def check(name, sources, runs, compiler):
@@ -434,6 +491,9 @@ def options(source, revision):
         elif line.startswith("reference: "):
             continue
         elif line not in {
+            "needs-crate-type: dylib", "needs-dynamic-linking",
+            *(f"ignore-{os} FIXME(madsmtm): For some reason the necessary dylib isn't copied to the remote?"
+              for os in ("ios", "tvos", "watchos", "visionos")),
             "rustc-env:COMPILETEST_FOO=foo", "unset-rustc-env:PWD",
             "rustc-env: THE_CONST=1", "rustc-env:RUSTC_OVERRIDE_VERSION_STRING=1.50.3",
             "ignore-fuchsia Needs directory creation privilege",

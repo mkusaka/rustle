@@ -49,6 +49,8 @@ OPTIONAL = {
     "thiserror": ("2.0.17", "f63587ca0f12b72a0600bcba1d40081f830876000bb46dd2337a3051618f4fc8",
                   39, ["test", "--test", "test_display", "--test", "test_from",
                        "--test", "test_source", "--test", "test_transparent"]),
+    "pulp": ("0.22.3", "046aa45b989642ec2e4717c8e72d677b13edd831a4d3b6cf37d9a3e54912496a",
+             17, ["test", "--lib"]),
     "wide": ("1.7.1", "d920ac99c3c8edce110cb8d07dbb324d6d026011dce85b1e9355b70f0adacc4f",
              182, ["test", "--test", "tests"]),
     "safe_arch": ("1.2.0", "42c6efa15875e6ecb39ca61fb0b0c1a40b84fac5a5ffe71eef7d1000c8eb3f5f",
@@ -408,7 +410,9 @@ def validate(opts):
             elif name in OPTIONAL:
                 args = OPTIONAL[name][3]
             # memchr runs generated packed-pair tests after an optimized build.
-            script = name if ohm and name in ("anyhow", "serde_json", "quote", "proc-macro2", "rustversion") else None
+            script = None
+            if name == "pulp" or (ohm and name in ("anyhow", "serde_json", "quote", "proc-macro2", "rustversion")):
+                script = name
             stdout, row = run(src, package_env, args, strict=opts.strict_host,
                               timeout=1800 if name == "memchr" else 900,
                               proc_macro=DERIVES.get(name) if ohm else None,
@@ -445,6 +449,10 @@ def validate(opts):
                     require(f"test {test} ... ok" in stdout, f"missing {name} integration test")
             elif "--lib" in args:
                 row["targets"] = ["lib"]
+                if name == "pulp":
+                    row["build_script"] = script
+                    for test in ("test_interleave", "test_mul_add", "test_partial", "test_widening_mul_i32"):
+                        require(f"test x86::tests::{test} ... ok" in stdout, f"missing pulp test {test}")
             if opts.portable:
                 row["paired_sysroot"] = (product / "sysroot" / "rustle-consumer.json").is_file()
             summary = re.findall(r"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored;", stdout)
@@ -459,7 +467,7 @@ def validate(opts):
             if ohm:
                 row["compiler"] = "ohm"
                 require(not row["quick"] and row["cranelift_items"], "expected only Cranelift code")
-            elif name in ("simdutf8", "memchr", "wide", "safe_arch"):
+            elif name in ("simdutf8", "memchr", "wide", "safe_arch", "pulp"):
                 # These SIMD builds can have no functions eligible for Rattle.
                 require(row["cranelift_items"], "expected Cranelift SIMD code")
             else:

@@ -50,6 +50,8 @@ with tempfile.TemporaryDirectory() as directory:
         for feature in (*enabled, *disabled):
             if (f'target_feature="{feature}"' in cfg) != (feature in enabled):
                 raise SystemExit(f"Incorrect cfg for {feature} with {flags}")
+    subprocess.run([sys.executable, tools / "test-verbatim-symbols.py", compiler, backend],
+                   env=env, check=True)
     binary = Path(directory) / "varargs"
     # The small worker stack deliberately cannot hold the intermediate
     # arrays. Only optimized lowering promises to forward their fills.

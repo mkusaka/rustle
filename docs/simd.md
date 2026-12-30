@@ -394,3 +394,15 @@ run. It compares each test name and outcome against a separate stock
 nightly build with the same CPU flags. It audits the Rustle build for LLVM
 loads and accepts a fully Cranelift-generated SIMD crate. The default
 package suite excludes this hardware-specific check.
+
+### Generated assembly in pulp
+
+The `pulp` 0.22.3 build script generates assembly labels and foreign
+Rust declarations with verbatim symbol names. The ELF backend consumes
+one leading SOH byte before decoration. The check requires an observed
+build script execution and compares all 17 library tests by name and
+outcome against the pinned LLVM build.
+
+```sh
+python3 tools/verify-cranelift.py --portable target/portable --package pulp --compare --fetch
+```

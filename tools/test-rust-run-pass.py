@@ -641,8 +641,7 @@ def build_and_run(root, command, env, levels=None, *, fixture="", panic=(), test
                 codes.add(tag)
         raise RuntimeError(f"{label} build failed ({build.returncode}, {sorted(codes)})")
     artifacts = [json.loads(line) for line in build.stdout.splitlines() if line.startswith(b"{")]
-    if messages is not None:
-        messages(fixture, artifacts, label)
+    libdirs = messages(fixture, artifacts, label) if messages else ()
     if verify is not None:
         # build-pass fixtures may diverge or invoke unresolved external
         # services if run. Only inspect the artifact, never launch it.
@@ -654,6 +653,11 @@ def build_and_run(root, command, env, levels=None, *, fixture="", panic=(), test
     if test_args is not None:
         arguments = [test_args]
     run_env = dict(env, RUST_BACKTRACE="0")
+    if libdirs:
+        paths = list(map(str, libdirs))
+        if run_env.get("LD_LIBRARY_PATH"):
+            paths.append(run_env["LD_LIBRARY_PATH"])
+        run_env["LD_LIBRARY_PATH"] = os.pathsep.join(paths)
     if fixture in ("process/process-envs.rs", "process/process-remove-from-env.rs"):
         # These execute env. Keep unrelated CI variables out of the child.
         run_env = {k: v for k, v in run_env.items()
@@ -1013,6 +1017,10 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
                 or (rust_aux and "stage" in rust_aux and (name.startswith("abi/") or name == "proc-macro/macros-in-extern.rs"))):
             build_helpers(root, sources["auxiliary/rust_test_helpers.c"], env)
             flags.append("-Lnative=.")
+        if not stock and rust_aux and name in rust_aux.get("DYLIBS", ()):
+            control["LD_LIBRARY_PATH"] = subprocess.check_output(
+                ["rustc", AUDIT["NIGHTLY"], "--print", "target-libdir"],
+                env=control, text=True, timeout=30).strip()
         if flags:
             control["RUSTFLAGS"] = env["RUSTFLAGS"] = " ".join(flags)
         control["RUSTFLAGS"] = " ".join([*flags, "-Zcodegen-backend=llvm"])
