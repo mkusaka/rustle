@@ -12,7 +12,7 @@ mixed = h["mixed"]
 TAIL = 0x7ff8000034567890
 
 
-def fixture(kinds, windows=False):
+def fixture(kinds, windows=False, unnamed=False):
     src = ["#![feature(f16,f128,repr_simd,simd_ffi)]\n" + h["PRELUDE"] + """
 #[lang = "f16b"]
 #[repr(transparent)]
@@ -50,6 +50,11 @@ impl Copy for V128 {}
             src.append(f"#[repr(simd)] pub struct V{elt}([{elt}; 1]); impl Copy for V{elt} {{}}")
             payloads[f"V{elt}"] = payloads["V64"]
         layouts.extend((1, ty, "transparent", 0) for ty in (*kinds, "Vu64", "Vf64"))
+    if unnamed:
+        layouts = [(n, ty, "", 0) for n, ty in product((1, 2, 3, 4), kinds)]
+        layouts.extend((1, ty, "direct", 0) for ty in ("V64", "V128"))
+        layouts.extend((2, ty, "named", 16) for ty in ("f64", "V64"))
+        layouts.extend((2, ty, "named", 1) for ty in ("f16", "V64"))
     for n, ty, mode, alignment in layouts:
         tag = mode if alignment in (0, 16) else f"{mode}A{alignment}_"
         record = f"Record{tag}{n}{ty}"
@@ -77,6 +82,8 @@ impl Copy for V128 {}
                 prefixes += ((8, 8), (9, 8))
                 if n > 1:
                     prefixes += ((8, 7), (9, 7))
+        if unnamed:
+            prefixes = ((1, 4), (7, 7), (9, 7), (9, 8))
         for gp, fp in prefixes:
             key = f"{tag}{ty}_{n}_{gp}_{fp}"
             # Windows passes a scalar double in the integer bank, so
@@ -84,16 +91,24 @@ impl Copy for V128 {}
             double = ty.startswith("V") and not windows
             prefix = "f64" if double else ty
             fields = [f"g{i}:u64" for i in range(gp)] + [f"f{i}:{prefix}" for i in range(fp)]
-            sig = ",".join(fields + [f"record:{record}"])
+            carrier = ty if mode == "direct" else record
+            sig = ",".join(fields + [f"record:{carrier}"])
+            # AAPCS64 allocates the unnamed record like a named one.
+            # A typed receiver can inspect its members while va_arg
+            # reads the following unnamed integer and double.
+            sender = ",".join(fields) if unnamed else sig
             init = ",".join(f"x{i}:x{i}" for i in range(n))
-            args = ",".join(["word"]*gp + (["0.0"] if double else ["x0"])*fp + [f"{record}{{{init}}}", "tail", "last"])
+            data = "x0" if mode == "direct" else f"{record}{{{init}}}"
+            args = ",".join(["word"]*gp + (["0.0"] if double else ["x0"])*fp + [data, "tail", "last"])
             for result in sorted({ty,"u64","f64"}):
                 src.append(f"""
 #[unsafe(no_mangle)] pub unsafe extern "C" fn send_{key}_{result}(
-    sink:unsafe extern "C" fn({sig},{suffix})->{result},word:u64,last:u64,{decl},tail:f64
+    sink:unsafe extern "C" fn({sender},{suffix})->{result},word:u64,last:u64,{decl},tail:f64
 )->{result} {{unsafe{{sink({args})}}}}
 """)
             reads = [(f"record.x{i}",ty,values[i]) for i in range(n)]
+            if mode == "direct":
+                reads = [("record", ty, values[0])]
             reads += [("tail","f64",TAIL), ("last","u64",mixed["FIRST"])]
             for i,(expr,result,expected) in enumerate(reads):
                 recv = f"read_{key}_{i}"
@@ -109,9 +124,10 @@ impl Copy for V128 {}
 
 
 def check_unnamed(compiler, plugin, target):
-    # Linux receivers support binary16 records. Identical register widths
+    # These AAPCS64 targets support binary16 records. Identical register widths
     # must not make unnamed bfloat16 records look like binary16.
-    if target in ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"):
+    if target in ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl",
+                  "aarch64-linux-android", "aarch64-unknown-freebsd"):
         kinds = ("BFloatPair", "BFloatArray", "NestedBFloat", "NestedPairs", "PackedQuad", "PackedHV")
     else:
         kinds = ("Vector", "Record", "Quad", "AlignedPair", "AlignedVectors")
@@ -153,6 +169,16 @@ def main(compiler, plugin):
     wide = ("aarch64-unknown-linux-gnu", "aarch64-unknown-freebsd")
     apple = ("aarch64-apple-darwin", "aarch64-apple-ios-sim")
     windows = ("aarch64-pc-windows-msvc", "aarch64-pc-windows-gnullvm", "aarch64-uwp-windows-msvc")
+    def verify(target, source, cases):
+        stock = mixed["compile_code"](compiler, target, "llvm", source)
+        rustle = mixed["compile_code"](compiler, target, plugin, source)
+        for label, sender, receiver in (("control",stock,stock),("send",rustle,stock),("receive",stock,rustle)):
+            for send,recv,values,result,expected in cases:
+                value = mixed["execute"](sender[send], receiver[recv], values, result)
+                if value != expected:
+                    raise AssertionError((target,label,recv,hex(value),hex(expected)))
+        print(f"{target} passed {2*len(cases)} HFA/HVA cross-calls and {len(cases)} controls")
+
     for target in (*apple, *wide, "aarch64-unknown-linux-musl", *windows):
         if target in (apple[0], *wide, "aarch64-unknown-linux-musl", *windows):
             check_unnamed(compiler, plugin, target)
@@ -162,14 +188,10 @@ def main(compiler, plugin):
         if target in wide:
             kinds += ("f32", "f64")
         source, cases = fixture(kinds, target in windows)
-        stock = mixed["compile_code"](compiler, target, "llvm", source)
-        rustle = mixed["compile_code"](compiler, target, plugin, source)
-        for label, sender, receiver in (("control",stock,stock),("send",rustle,stock),("receive",stock,rustle)):
-            for send,recv,values,result,expected in cases:
-                value = mixed["execute"](sender[send], receiver[recv], values, result)
-                if value != expected:
-                    raise AssertionError((target,label,recv,hex(value),hex(expected)))
-        print(f"{target} passed {2*len(cases)} HFA/HVA cross-calls and {len(cases)} controls")
+        verify(target, source, cases)
+    check_unnamed(compiler, plugin, "aarch64-linux-android")
+    for target in ("aarch64-linux-android", "aarch64-unknown-freebsd"):
+        verify(target, *fixture(("f16", "f128", "V64", "V128"), unnamed=True))
 
 
 if __name__ == "__main__":

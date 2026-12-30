@@ -597,6 +597,13 @@ with only the low bits corresponding to actual fields checked. The
 simulator. It uses a machine-code receiver because the pinned
 `va_arg` intrinsic accepts scalar types only.
 
+For Android and FreeBSD, the [record probe](../tools/test-aarch64-va-hfa.py)
+also passes unnamed short vectors and records with one to four half,
+quad or vector fields. A typed receiver checks the record fields,
+then reads the next double and integer using `va_arg`. Each target
+runs 376 LLVM controls and 752 mixed calls, including cases where
+the record cannot fit in the remaining SIMD registers.
+
 The variadic SIMD probe checks named 64- and 128-bit vectors on
 GNU/Linux, musl Linux, FreeBSD, macOS and the iOS simulator. It reads
 the final vector and two unnamed scalars. With eight and nine named

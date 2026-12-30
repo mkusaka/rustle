@@ -528,7 +528,7 @@ fn aarch64_half_hfa<'tcx>(
     }
     // A half register can also carry bfloat16. Check every leaf of
     // nested records instead of inferring binary16 from the ABI class.
-    if !aarch64_linux_varargs(tcx) && !tcx.sess.target.is_like_darwin {
+    if !aarch64_elf_varargs(tcx) && !tcx.sess.target.is_like_darwin {
         return false;
     }
     let cx = FullyMonomorphizedLayoutCx(tcx);
@@ -611,11 +611,12 @@ fn aarch64_aligned_record<'tcx>(
         && crate::rustle_aarch64_fp_abi(tcx.sess)
 }
 
-// Linux GNU and musl use the ordinary AAPCS64 bank for direct short
+// These ELF targets use the ordinary AAPCS64 bank for direct short
 // vectors, HVAs and homogeneous half and quad records in the unnamed suffix.
-fn aarch64_linux_varargs(tcx: TyCtxt<'_>) -> bool {
+fn aarch64_elf_varargs(tcx: TyCtxt<'_>) -> bool {
     matches!(tcx.sess.opts.target_triple.to_string().as_str(),
-        "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl")
+        "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl"
+        | "aarch64-linux-android" | "aarch64-unknown-freebsd")
 }
 
 // Restrict unnamed Darwin records to natural homogeneous layouts.
@@ -653,7 +654,7 @@ fn aarch64_hfa_fixes<'tcx>(
         let half = aarch64_half_hfa(tcx, arg, &params, fixed);
         let wide = (aarch64_hva(tcx, arg, &params, fixed)
             || aarch64_quad_hfa(tcx, arg, &params, fixed))
-            && (fixed || aarch64_linux_varargs(tcx));
+            && (fixed || aarch64_elf_varargs(tcx));
         let hfa = matches!(arg.mode, PassMode::Cast { .. })
             && (half || wide || aarch64_hfa_params(&params));
         // Apple passes all unnamed fields on the stack via integer

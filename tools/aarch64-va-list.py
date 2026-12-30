@@ -159,7 +159,7 @@ fn rustle_va_supported<'tcx>(
         return fixed;
     }
     let apple_unnamed = !fixed && tcx.sess.target.is_like_darwin;
-    let allow_vector = fixed || aarch64_linux_varargs(tcx);
+    let allow_vector = fixed || aarch64_elf_varargs(tcx);
     let allow_wide = allow_vector && !tcx.sess.target.is_like_windows;
     match arg.mode {
         PassMode::Direct(_) => arg.get_abi_param(tcx).iter().all(|p| {
