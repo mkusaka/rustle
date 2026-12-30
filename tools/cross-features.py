@@ -16,21 +16,31 @@ def insert(anchor, addition):
     text = text.replace(anchor, addition + anchor)
 
 
-lib.with_name("arm-cfg.txt").write_bytes(Path(__file__).with_name("arm-cfg.txt").read_bytes())
+for table in ("arm-cfg.txt", "x86-cfg.txt"):
+    lib.with_name(table).write_bytes(Path(__file__).with_name(table).read_bytes())
 
-insert("            } else if sess.target.arch == Arch::RiscV64 {", """            } else if sess.target.arch == Arch::Arm {
+insert("            } else if sess.target.arch == Arch::RiscV64 {", """            } else if matches!(sess.target.arch, Arch::Arm | Arch::X86) {
                 // Cargo asks about every workspace platform, even when no
                 // selected package emits code there. Describe the built-in
                 // default CPU without relaxing the Cranelift ISA check.
                 let triple = sess.opts.target_triple.to_string();
-                let defaults = include_str!("arm-cfg.txt").lines().find_map(|line| {
+                let table = if sess.target.arch == Arch::X86 {
+                    include_str!("x86-cfg.txt")
+                } else {
+                    include_str!("arm-cfg.txt")
+                };
+                let defaults = table.lines().find_map(|line| {
                     let (names, flags) = line.split_once(": ")?;
                     names.split_ascii_whitespace().any(|t| t == triple).then_some(flags)
                 }).unwrap_or("");
                 rustc_codegen_ssa::target_features::internal_target_features::<0>(
                     sess,
                     |_| Default::default(),
-                    |name| defaults.split_ascii_whitespace().any(|flag| flag == name),
+                    // x86 soft-float is an internal ABI feature, absent
+                    // from the public target_feature list on i686 UEFI.
+                    |name| defaults.split_ascii_whitespace().any(|flag| flag == name)
+                        || (name == "soft-float" && sess.target.arch == Arch::X86
+                            && sess.target.rustc_abi == Some(rustc_target::spec::RustcAbi::Softfloat)),
                 )
             } else if sess.target.arch == Arch::AArch64 {
                 rustle_aarch64_features(sess, &target_features)

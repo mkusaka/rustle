@@ -1,0 +1,8 @@
+i386-apple-ios i686-apple-darwin: cmpxchg16b fxsr lahfsahf sse sse2 sse3 sse4.1 ssse3 x87
+i686-oe-linux-gnu: cmpxchg16b fxsr lahfsahf sse sse2 sse3 ssse3 x87
+i686-unknown-linux-musl i686-wrs-vxworks: crt-static fxsr sse sse2 x87
+i586-unknown-linux-musl i586-unknown-redox: crt-static x87
+i686-linux-android: fxsr sse sse2 sse3 ssse3 x87
+i686-pc-nto-qnx700 i686-pc-windows-gnu i686-pc-windows-gnullvm i686-pc-windows-msvc i686-unknown-freebsd i686-unknown-haiku i686-unknown-helenos i686-unknown-hurd-gnu i686-unknown-linux-gnu i686-unknown-netbsd i686-unknown-openbsd i686-uwp-windows-gnu i686-uwp-windows-msvc i686-win7-windows-gnu i686-win7-windows-msvc: fxsr sse sse2 x87
+i686-unknown-uefi: fxsr x87
+i586-unknown-linux-gnu i586-unknown-netbsd: x87
