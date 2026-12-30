@@ -59,17 +59,22 @@ for os_name in ("hermit", "none-softfloat"):
 impl Copy for u32 {}
 #[unsafe(no_mangle)] pub unsafe extern "C" fn read(p: *const u32) -> u32 { *p }
 """)
-for signature in (b"x: u128", b"x: f32", b"x: Pair"):
-    check("aarch64_be-unknown-linux-gnu", b"scalar integer or pointer",
+check("aarch64_be-unknown-hermit", b"unsupported big-endian AArch64",
+      source=matrix["SOURCE"] + b'#[unsafe(no_mangle)] pub extern "C" fn fp(x: f64) -> f64 { x }')
+check("aarch64_be-unknown-none-softfloat", b"soft-float signatures",
+      source=matrix["SOURCE"] + b'#[unsafe(no_mangle)] pub extern "C" fn fp(x: f64) -> f64 { x }')
+for signature in (b"x: u128", b"_: f32," * 9 + b"x: u128", b"x: Pair", b"x: Padded", b"x: Large"):
+    check("aarch64_be-unknown-linux-gnu", b"unsupported big-endian AArch64",
           source=matrix["SOURCE"] + b'#[repr(C)] pub struct Pair(u16, u16);'
+          + b'#[repr(C)] pub struct Padded(u8, u32); #[repr(C)] pub struct Large(u64, u64, u64);'
           + b'#[unsafe(no_mangle)] pub extern "C" fn unsupported('
           + signature + b') {}')
-check("aarch64_be-unknown-linux-gnu", b"scalar integer or pointer",
+check("aarch64_be-unknown-linux-gnu", b"unsupported big-endian AArch64",
       source=b"#![feature(repr_simd)]\n" + matrix["SOURCE"] + b"""
 #[repr(simd)] pub struct Vector([u8; 16]);
 #[unsafe(no_mangle)] pub extern "C" fn vector(x: Vector) -> Vector { x }
 """)
-check("aarch64_be-unknown-linux-gnu", b"scalar integers up to 64 bits",
+check("aarch64_be-unknown-linux-gnu", b"supported scalar values up to 64 bits",
       source=matrix["SOURCE"] + b"""
 impl Copy for i128 {}
 #[unsafe(no_mangle)] pub unsafe extern "C" fn narrow(p: *const i128) -> u64 { *p as u64 }

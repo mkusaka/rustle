@@ -210,13 +210,20 @@ For LP64 Linux GNU, Linux musl and NetBSD, the staged backend supports
 aborting AOT code with the default CPU and features. It retains the
 big-endian target for data, relocations and ELF metadata. The processor
 fetches A64 instructions in little-endian order (BE8). The scalar ABI
-accepts integer or pointer arguments and a single result, each up to
-64 bits. After the first eight arguments, narrow values occupy the low
-bits of eight-byte stack slots. The backend rejects variadic or aggregate
-signatures, assembly and TLS accesses. It rejects floating-point, SIMD
-and wider integer values in the lowered IR. Memory-only vector construction
-can still compile when the backend stores each lane as a scalar.
-It lowers dense switches to comparisons to avoid inline jump tables.
+accepts integers and pointers up to 64 bits, plus `f32` and `f64`. A
+function can return one such value. Integer and FP arguments use separate
+register banks. Once a bank fills, narrow integers and `f32` values in
+that class occupy the low bits of eight-byte stack slots. The remaining
+registers in the other bank stay available.
+
+The C ABI also accepts unpacked `#[repr(C)]` structs with contiguous
+integer fields, size 8 or 16 bytes and alignment up to 8 bytes, when
+rustc classifies them as one or two 64-bit words. A two-word argument
+goes entirely on the stack if only x7 remains. The backend rejects
+other aggregate signatures, variadics, assembly, TLS accesses, SIMD
+values and wider integers in the lowered IR. Memory-only vector
+construction can compile when the backend stores each lane as a scalar.
+Dense switches use comparisons to avoid inline jump tables.
 
 Run `python3 tools/test-aarch64-be.py "$root/bin/rustc" "$plugin"`
 with Unicorn and rust-lld. The probe runs mixed LLVM and Rustle caller
@@ -225,11 +232,14 @@ the first two bytes of a static 64-bit integer, stores the prefix in
 a 32-bit output slot and updates the original through an external
 function with eight register arguments and five stack arguments. The
 callee checks sign extension of narrow signed values passed on the stack.
-A second call verifies the write. The probe runs at O0 and O3,
-disabling linker relaxation in the optimized run.
+A second call verifies the write. Additional calls check both scalar FP
+return widths and exhaust the FP bank before the integer registers.
+The probe checks interleaved `f32`, `f64`, `u16` and `f32` stack arguments,
+plus struct argument and return order across the x7 boundary.
+It runs at O0 and O3, disabling linker relaxation in the optimized run.
 
-For Hermit and bare-metal soft-float the target also requires strict
-alignment. The backend limits ordinary loads and stores to byte accesses
+Hermit and bare-metal soft-float reject FP and aggregate signatures.
+The targets require strict alignment. Ordinary loads and stores use bytes
 because the lowered IR may have lost the alignment of packed fields.
 The linked probe uses the same register boundary with byte reads and
 writes to the high byte of the 64-bit initializer on those two targets.

@@ -78,13 +78,24 @@ fn rustle_stack_fixes<'tcx>(
     if crate::rustle_be8(tcx.sess) {
         // Narrow stack arguments are right-justified in eight-byte
         // AAPCS64 slots on BE8. Pass a whole word and discard the
-        // unspecified high bits on entry. The separate ABI guard
-        // excludes aggregates, variadics and non-integer registers.
-        for (i, param) in abi.args.iter().flat_map(|arg| arg.get_abi_param(tcx)).enumerate().skip(8) {
-            if param.value_type.is_int() && param.value_type.bytes() < 8 {
+        // unspecified high bits on entry. For an f32 spill, keep a
+        // floating-point carrier so it cannot consume a free GPR.
+        // A two-word record cannot straddle x7 and the stack. The
+        // skipped x7 is only needed at the original register boundary,
+        // so any following narrow integer still counts as a spill.
+        if abi.conv == CanonAbi::C && !crate::rustle_be8_strict(tcx.sess) {
+            aarch64_gp_fixes(tcx, abi, &mut fixes);
+        }
+        let params = abi.args.iter().flat_map(|arg| arg.get_abi_param(tcx));
+        let (mut gp, mut fp) = (0, 0);
+        for (i, param) in params.enumerate() {
+            let bank = if param.value_type.is_float() { &mut fp } else { &mut gp };
+            *bank += 1;
+            if *bank > 8 && param.value_type.bytes() < 8 {
                 fixes.push((i, RustleStackFix::StackWord(param.value_type)));
             }
         }
+        fixes.sort_by_key(|&(index, _)| index);
         return (fixes, alignment, plan);
     }
     if tcx.sess.target.arch == Arch::RiscV64
@@ -244,6 +255,7 @@ fn rustle_stack_signature<'tcx>(
                 params[index] = AbiParam::new(ty.as_int());
             }
             RustleStackFix::SkipWord => params.insert(index, AbiParam::new(types::I64)),
+            RustleStackFix::StackWord(types::F32) => params[index] = AbiParam::new(types::F64),
             RustleStackFix::StackWord(_) => params[index] = AbiParam::new(types::I64),
             RustleStackFix::SkipV => params.insert(index, AbiParam::new(types::F64)),
             RustleStackFix::PackF32 => {
@@ -272,6 +284,11 @@ fn rustle_stack_args<'tcx>(
     let (fixes, alignment, plan) = rustle_stack_fixes(fx.tcx, abi);
     for (index, fix) in fixes.into_iter().rev() {
         match fix {
+            RustleStackFix::StackWord(types::F32) => {
+                let bits = codegen_bitcast(fx, types::I32, args[index]);
+                let word = fx.bcx.ins().uextend(types::I64, bits);
+                args[index] = codegen_bitcast(fx, types::F64, word);
+            }
             RustleStackFix::StackWord(_) => {
                 args[index] = fx.bcx.ins().uextend(types::I64, args[index]);
             }

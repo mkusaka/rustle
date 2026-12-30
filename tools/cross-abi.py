@@ -111,6 +111,11 @@ fn rustle_be8(sess: &rustc_session::Session) -> bool {
         | "aarch64_be-unknown-netbsd" | "aarch64_be-unknown-none-softfloat"
         | "aarch64_be-unknown-hermit")
 }
+
+fn rustle_be8_strict(sess: &rustc_session::Session) -> bool {
+    matches!(sess.opts.target_triple.to_string().as_str(),
+        "aarch64_be-unknown-none-softfloat" | "aarch64_be-unknown-hermit")
+}
 """)
 after("lib.rs", "    let target_tuple = crate::target_tuple(sess);", """
     if rustle_be8(sess) && (jit || sess.panic_strategy().unwinds()
@@ -128,13 +133,36 @@ after("abi/mod.rs", """fn rustle_stack_signature<'tcx>(
         && (abi.c_variadic || !matches!(abi.conv, CanonAbi::C | CanonAbi::Rust)
             || abi.args.iter().chain(std::iter::once(&abi.ret)).any(|arg| match arg.mode {
                 PassMode::Ignore => false,
+                PassMode::Direct(_) if matches!(arg.layout.ty.kind(),
+                    ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64)) => crate::rustle_be8_strict(tcx.sess),
                 PassMode::Direct(_) => arg.layout.size.bytes() > 8 || !matches!(arg.layout.ty.kind(),
                     ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_)
                     | ty::Ref(..) | ty::RawPtr(..) | ty::FnPtr(..)),
+                // One or two complete native words transfer in memory
+                // order. Partial words and padding need separate handling.
+                PassMode::Cast { ref cast, pad_i32_count: 0 }
+                    if abi.conv == CanonAbi::C && !crate::rustle_be8_strict(tcx.sess)
+                        && matches!(arg.layout.ty.kind(), ty::Adt(def, _)
+                            if def.is_struct() && def.repr().c() && def.repr().pack.is_none())
+                        && matches!(arg.layout.size.bytes(), 8 | 16) && arg.layout.align.bytes() <= 8
+                        && cast.prefix.is_empty() && cast.rest_offset.is_none()
+                        && cast.rest.unit.kind == rustc_abi::RegKind::Integer
+                        && cast.rest.unit.size.bytes() == 8 && cast.rest.total == arg.layout.size =>
+                {
+                    let cx = FullyMonomorphizedLayoutCx(tcx);
+                    let mut size = 0;
+                    let complete = (0..arg.layout.fields.count()).all(|i| {
+                        let field = arg.layout.field(&cx, i);
+                        let contiguous = arg.layout.fields.offset(i).bytes() == size;
+                        size += field.size.bytes();
+                        contiguous && field.ty.is_integral() && field.size.bytes() <= 8
+                    });
+                    !complete || size != arg.layout.size.bytes()
+                }
                 _ => true,
             }))
     {
-        tcx.dcx().fatal("big-endian AArch64 requires scalar integer or pointer arguments and results");
+        tcx.dcx().fatal("unsupported big-endian AArch64 ABI");
     }""")
 # Native CLIF loads and stores become architectural LDR/STR instructions.
 # Do not accept explicit overrides, multi-register values or inline tables
@@ -142,18 +170,22 @@ after("abi/mod.rs", """fn rustle_stack_signature<'tcx>(
 after("base.rs", "    fx.bcx.seal_all_blocks();", """
     if crate::rustle_be8(tcx.sess) {
         use cranelift_codegen::ir::Opcode;
-        let strict = matches!(tcx.sess.opts.target_triple.to_string().as_str(),
-            "aarch64_be-unknown-none-softfloat" | "aarch64_be-unknown-hermit");
+        let strict = crate::rustle_be8_strict(tcx.sess);
         let func = &fx.bcx.func;
         let dfg = &func.dfg;
-        if dfg.values().any(|v| {
-            let ty = dfg.value_type(v);
-            !ty.is_int() || ty.bytes() > 8
-        }) || dfg.signatures.values().any(|s| s.returns.len() > 1
-            || s.params.iter().skip(8).any(|p| p.value_type != types::I64)
-            || s.params.iter().chain(&s.returns).any(|p| !p.value_type.is_int() || p.value_type.bytes() > 8))
+        let scalar = |ty: cranelift_codegen::ir::Type| {
+            (ty.is_int() && ty.bytes() <= 8) || (!strict && matches!(ty, types::F32 | types::F64))
+        };
+        if dfg.values().any(|v| !scalar(dfg.value_type(v)))
+            || dfg.signatures.values().any(|s| (s.returns.len() > 1
+                && (strict || s.returns.len() != 2 || s.returns.iter().any(|p| p.value_type != types::I64)))
+                || s.params.iter().filter(|p| p.value_type.is_float()).skip(8)
+                    .any(|p| p.value_type != types::F64)
+                || s.params.iter().filter(|p| p.value_type.is_int()).skip(8)
+                    .any(|p| p.value_type != types::I64)
+                || s.params.iter().chain(&s.returns).any(|p| !scalar(p.value_type)))
         {
-            tcx.dcx().fatal("big-endian AArch64 requires scalar integers up to 64 bits");
+            tcx.dcx().fatal("big-endian AArch64 requires supported scalar values up to 64 bits");
         }
         for block in func.layout.blocks() {
             for inst in func.layout.block_insts(block) {
@@ -168,8 +200,14 @@ after("base.rs", "    fx.bcx.seal_all_blocks();", """
                 {
                     tcx.dcx().fatal("strict-alignment big-endian AArch64 requires byte accesses");
                 }
+                // Bitcast uses the LoadNoOffset instruction format but
+                // never accesses memory. A native scalar bitcast only
+                // moves bits between the GPR and FP register banks.
+                let explicit = data.memflags_data(dfg).and_then(|flags| flags.explicit_endianness());
+                let native_bits = op == Opcode::Bitcast
+                    && explicit == Some(cranelift_codegen::ir::Endianness::Big);
                 if matches!(op, Opcode::BrTable | Opcode::TlsValue)
-                    || data.memflags_data(dfg).is_some_and(|flags| flags.explicit_endianness().is_some())
+                    || (explicit.is_some() && !native_bits)
                 {
                     tcx.dcx().fatal("big-endian AArch64 requires native-endian memory without jump tables or TLS");
                 }
