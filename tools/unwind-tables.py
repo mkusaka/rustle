@@ -80,3 +80,63 @@ change(file, anchor, anchor + """
         rustle_emit_winarm64(product, self.winarm64);""")
 with (src / file).open("a") as out:
     out.write("\n" + Path(__file__).with_name("winarm64-object.rs").read_text())
+
+path = "debuginfo/unwind.rs"
+change(path, "pub(crate) struct UnwindContext {", """pub(crate) struct UnwindContext {
+    win64: Vec<(FuncId, u32, Vec<u8>)>,""")
+change(path, "        UnwindContext {\n            endian,", """        UnwindContext {
+            win64: Vec::new(),
+            endian,""")
+anchor = "            UnwindInfo::WindowsX64(_) => {"
+change(path, anchor, """            UnwindInfo::WindowsX64(info) => {
+                // Windows frame metadata only. A language-specific exception
+                // handler and its scope table require separate lowering.
+                let code = &context.compiled_code().unwrap().buffer;
+                if module.isa().triple().binary_format == target_lexicon::BinaryFormat::Coff
+                    && code.call_sites().all(|site| site.exception_handlers.is_empty())
+                    && let Some(frame) = code.frame_layout()
+                    && (frame.frame_to_fp_offset <= 240
+                        || matches!(context.func.signature.call_conv,
+                            cranelift_codegen::isa::CallConv::WindowsFastcall
+                            | cranelift_codegen::isa::CallConv::SystemV))
+                {
+                    let mut raw = vec![0; info.emit_size()];
+                    info.emit(&mut raw);
+                    if let Some(record) = win64_frame(code.data(), frame.frame_to_fp_offset, &raw) {
+                        self.win64.push((func_id, code.data().len() as u32, record));
+                    }
+                }
+""")
+anchor = "    pub(crate) fn emit(self, product: &mut ObjectProduct) {"
+change(path, anchor, anchor + """
+        if !self.win64.is_empty() {
+            emit_win64_frames(product, self.win64);
+        }""")
+with (src / path).open("a") as out:
+    out.write("\n" + Path(__file__).with_name("win64-frame.rs").read_text())
+
+# Native Windows uses an outline check before reserving a large frame.
+# The platform helper probes pages without changing the caller's RSP.
+anchor = '        flags_builder.set("probestack_strategy", "inline").unwrap();'
+change("lib.rs", anchor, """
+        let outline = !jit && rustle_win64_probe(sess).is_some();
+        flags_builder.set("probestack_strategy", if outline { "outline" } else { "inline" }).unwrap();""")
+with (src / "lib.rs").open("a") as out:
+    out.write("""
+fn rustle_win64_probe(sess: &rustc_session::Session) -> Option<&'static str> {
+    match sess.opts.target_triple.to_string().as_str() {
+        "x86_64-pc-windows-msvc" | "x86_64-win7-windows-msvc" => Some("__chkstk"),
+        "x86_64-pc-windows-gnu" | "x86_64-win7-windows-gnu" | "x86_64-pc-windows-gnullvm" =>
+            Some("___chkstk_ms"),
+        _ => None,
+    }
+}
+""")
+anchor = '            let defaults = cranelift_module::default_libcall_names();'
+change("driver/aot.rs", anchor, anchor + """
+            let defaults = if let Some(probe) = crate::rustle_win64_probe(tcx.sess) {
+                Box::new(move |call| match call {
+                    cranelift_codegen::ir::LibCall::Probestack => probe.to_owned(),
+                    _ => defaults(call),
+                }) as Box<dyn Fn(cranelift_codegen::ir::LibCall) -> String + Send + Sync>
+            } else { defaults };""")

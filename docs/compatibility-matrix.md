@@ -396,9 +396,24 @@ excludes FPSR effects.
 Run `python3 tools/test-aarch64-dot.py "$root/bin/rustc" "$plugin"`
 to check widening sums, four-byte dot products and two-by-two matrix
 multiply-accumulates. Inputs cover signed and unsigned bytes and
-accumulator wraparound. The model checks all 21 forms. The LLVM comparison
-executes 16 forms because Unicorn 2.1.4 cannot execute the I8MM instructions
-used for mixed-sign dot products and the three matrix operations.
+accumulator wraparound. With QEMU user mode and AArch64 GNU binutils on
+PATH, both backends execute all 21 forms and check 2,688 lane results
+each. Unicorn 2.1.4 cannot execute the five LLVM controls using I8MM.
+Without QEMU or binutils, the script lists those skipped forms and checks
+1,536 LLVM results. All candidate functions run under Unicorn.
+
+### Windows x64 frame recovery
+
+`python3 tools/test-win64-frame.py "$root/bin/rustc" "$plugin"` links
+DLLs with rust-lld and uses Unicorn to suspend 33 calls per backend
+on each of MSVC and GNU. It decodes the linked PE unwind records to
+recover the caller's stack pointer and nonvolatile GPRs and XMM registers,
+then resumes execution to check the normal return. The emitter checks
+spill instructions and uses RSP-based records above 240 bytes for
+Windows fastcall and System V functions. Cases up to 1,100,000 bytes exercise large allocations
+and far save offsets. The harness provides probe and memset helpers.
+Language-specific handlers and native Windows exception dispatch remain
+unverified.
 
 ### x86-64 variadic calls
 

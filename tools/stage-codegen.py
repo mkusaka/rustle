@@ -326,6 +326,45 @@ replace(f, anchor, "isa::CallConv::WindowsFastcall | " + anchor)
 anchor = "            (isa::CallConv::WindowsFastcall, false) => WINDOWS_CLOBBERS,"
 replace(f, anchor, anchor + "\n            (isa::CallConv::WindowsFastcall, true) => SYSV_CLOBBERS,")
 
+# Win64 epilogues must end with a contiguous ADD/POP/RET. An intervening
+# MOV could cause a fallback unwind from already released save slots.
+# gen_clobber_restore has already deallocated the entire fixed frame.
+# Rustle enables implicit multi-return sret on x64 only for Windows.
+anchor = """        // `mov %rbp, %rsp`
+        insts.push(Inst::External {
+            inst: asm::inst::movq_mr::new(Writable::from_reg(rsp), rbp).into(),
+        });"""
+replace(f, anchor, """        let frame = _frame_layout.fixed_frame_storage_size
+            + _frame_layout.clobber_size + _frame_layout.outgoing_args_size;
+        if !(_flags.enable_multi_ret_implicit_sret()
+            && matches!(_call_conv, isa::CallConv::WindowsFastcall | isa::CallConv::SystemV)
+            && frame > 0)
+        {
+            insts.push(Inst::External {
+                inst: asm::inst::movq_mr::new(Writable::from_reg(rsp), rbp).into(),
+            });
+        }""")
+
+# Outline probes on Windows x64 start after the setup area has been
+# pushed. Checking it again would touch memory below the actual frame.
+anchor = """                    ProbestackStrategy::Outline => {
+                        if total_stacksize >= guard_size {
+                            M::gen_probestack(&mut insts, total_stacksize);
+                        }
+                    }"""
+replace("machinst/abi.rs", anchor, """                    ProbestackStrategy::Outline => {
+                        let probe = if self.flags.enable_multi_ret_implicit_sret()
+                            && frame_layout.function_calls != FunctionCalls::None
+                        {
+                            total_stacksize - frame_layout.setup_area_size
+                        } else {
+                            total_stacksize
+                        };
+                        if probe >= guard_size {
+                            M::gen_probestack(&mut insts, probe);
+                        }
+                    }""")
+
 # Apply TLS relaxation before cranelift-object interns relocation targets.
 # This avoids emitting an unused undefined __tls_get_addr symbol in every
 # object. Work in a private copy just like the code emitter above.

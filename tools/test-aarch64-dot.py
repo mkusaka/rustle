@@ -2,7 +2,10 @@
 from pathlib import Path
 import random
 import runpy
+import shutil
+import subprocess
 import sys
+import tempfile
 
 from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM
 from unicorn.arm64_const import (UC_CPU_ARM64_MAX, UC_ARM64_REG_LR, UC_ARM64_REG_PC,
@@ -42,13 +45,59 @@ pub unsafe extern "C" fn {name}(dst:*mut Y{name}, acc:*const Y{name}, a:*const X
     return b"\n".join(lines)
 
 
+def i8mm_results(body, inputs, size):
+    # Run the relocation-free LLVM function in a minimal static Linux
+    # executable. Unicorn 2.1.4 cannot execute the I8MM instructions.
+    source = f"""
+    .text
+    .globl _start
+_start:
+    sub sp,sp,#16
+    adr x19,inputs
+    mov x20,#{len(inputs)//48}
+1:
+    mov x0,sp
+    mov x1,x19
+    add x2,x19,#16
+    add x3,x19,#32
+    bl probe
+    mov x0,#1
+    mov x1,sp
+    mov x2,#{size}
+    mov x8,#64
+    svc #0
+    add x19,x19,#48
+    subs x20,x20,#1
+    b.ne 1b
+    mov x0,#0
+    mov x8,#93
+    svc #0
+probe:
+    .incbin "probe.bin"
+    .balign 16
+inputs:
+    .incbin "inputs.bin"
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp)/"probe.bin").write_bytes(body)
+        (Path(tmp)/"inputs.bin").write_bytes(inputs)
+        subprocess.run(["aarch64-linux-gnu-as", "-o", "probe.o"], cwd=tmp, check=True,
+                       input=source, text=True, timeout=30)
+        subprocess.run(["aarch64-linux-gnu-ld", "-static", "-o", "probe", "probe.o"],
+                       cwd=tmp, check=True, timeout=30)
+        return subprocess.check_output(["qemu-aarch64", "-cpu", "max", "./probe"],
+                                       cwd=tmp, timeout=30)
+
+
 def execute(code, control=False):
     total = 0
     for op, n, bits in forms:
-        # Unicorn 2.1.4 does not execute I8MM. Compare those five forms
-        # against the integer model only, and execute the other LLVM controls.
-        if control and (op.endswith("mmla") or op == "usdot"):
+        qemu = control and (op.endswith("mmla") or op == "usdot")
+        if qemu and not all(shutil.which(exe) for exe in (
+                "qemu-aarch64", "aarch64-linux-gnu-as", "aarch64-linux-gnu-ld")):
+            print("skipping LLVM I8MM control without QEMU and GNU binutils", op, n)
             continue
+        inputs, results = bytearray(), bytearray()
         rng = random.Random(49 + bits + n)
         name = f"dot_{op}_{n}_{bits}"
         cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
@@ -61,12 +110,15 @@ def execute(code, control=False):
             acc, a, b = data(), data(), data()
             if case == 2:
                 acc, a, b = bytes([255]*16), bytes([128]*16), bytes([255]*16)
-            for j, x in enumerate((bytes(16), acc, a, b)):
-                cpu.mem_write(0x20000+j*16, x)
-                cpu.reg_write(UC_ARM64_REG_X0+j, 0x20000+j*16)
-            cpu.reg_write(UC_ARM64_REG_SP, 0x48000)
-            cpu.reg_write(UC_ARM64_REG_LR, 0x30000)
-            cpu.emu_start(0x10000, 0x30000, count=4096)
+            if qemu:
+                inputs.extend(acc+a+b)
+            else:
+                for j, x in enumerate((bytes(16), acc, a, b)):
+                    cpu.mem_write(0x20000+j*16, x)
+                    cpu.reg_write(UC_ARM64_REG_X0+j, 0x20000+j*16)
+                cpu.reg_write(UC_ARM64_REG_SP, 0x48000)
+                cpu.reg_write(UC_ARM64_REG_LR, 0x30000)
+                cpu.emu_start(0x10000, 0x30000, count=4096)
             def lanes(buf, width, count, signed):
                 return [int.from_bytes(buf[i*width:(i+1)*width], "little", signed=signed)
                         for i in range(count)]
@@ -83,10 +135,15 @@ def execute(code, control=False):
                         for v,(r,c) in zip(lanes(acc,4,n//4,False),pairs)]
             width = max(4,bits//4)
             expected = b"".join((v % (1 << (width*8))).to_bytes(width,"little") for v in want)
-            actual = cpu.mem_read(0x20000, len(expected))
-            if cpu.reg_read(UC_ARM64_REG_PC) != 0x30000 or actual != expected:
-                raise AssertionError((name, case, actual.hex(), expected.hex()))
+            if qemu:
+                results.extend(expected)
+            else:
+                actual = cpu.mem_read(0x20000, len(expected))
+                if cpu.reg_read(UC_ARM64_REG_PC) != 0x30000 or actual != expected:
+                    raise AssertionError((name, case, actual.hex(), expected.hex()))
             total += len(want)
+        if qemu and i8mm_results(code[name], inputs, n) != results:
+            raise AssertionError((name, "QEMU I8MM result mismatch"))
     return total
 
 
