@@ -816,47 +816,83 @@ def expand_config_files(flags, track=None):
     return result
 
 
-def header_lines(stream):
-    # Skip Rust's nested block comments only in leading header trivia.
-    depth = 0
-    for line in stream:
-        line = line.lstrip()
-        while depth or line.startswith("/*"):
-            for marker in re.finditer(r"/\*|\*/", line):
-                depth += 1 if marker[0] == "/*" else -1
-                if not depth:
-                    line = line[marker.end():].lstrip()
+def entry_body(text):
+    # Look only at the initial inner attributes. Quoted brackets and
+    # no_main in a nested attribute or comment do not select a bare entry.
+    token = re.compile(r'\s+|//[^\n]*|/\*|r#no_main|r(\#*)"|"(?:[^"\\]|\\.)*"|no_main|.', re.S)
+    i = depth = 0
+    start = entry = False
+    prefix = "#!["
+    while i < len(text):
+        match = token.match(text, i)
+        item = match[0]
+        i = match.end()
+        if item.isspace() or item.startswith("//"):
+            continue
+        if item == "/*":
+            nested = 1
+            for marker in re.compile(r"/\*|\*/").finditer(text, i):
+                nested += 1 if marker[0] == "/*" else -1
+                if not nested:
+                    i = marker.end()
                     break
             else:
-                line = ""
-                break
-        if line and not line.startswith("//"):
-            yield line
+                return None
+            continue
+        if not depth:
+            if prefix == "[":
+                prefix = "#!["
+                if item != "[":  # Script shebang.
+                    end = text.find("\n", i - 1)
+                    if end < 0:
+                        return None
+                    i = end + 1
+                    continue
+                depth = 1
+                start, entry = True, False
+            elif item == prefix[0]:
+                prefix = prefix[1:]
+            else:
+                return None
+            continue
+        if item == "]":
+            depth -= 1
+            if entry and not depth:
+                return text[i:]
+            continue
+        entry = start and item in ("no_main", "r#no_main")
+        start = False
+        if item == "[":
+            depth += 1
+        elif match[1] is not None:
+            close = '"' + match[1]
+            end = text.find(close, i)
+            if end < 0:
+                return None
+            i = end + len(close)
+    return None
 
 
 def bare_root(flags, *, build_script=None):
     source = next((s for s in flags if s.endswith(".rs") and not s.startswith("-")), None)
     if source is not None:
         try:
-            with open(source, encoding="utf-8-sig") as stream:
-                for line in header_lines(stream):
-                    if not line.startswith("#!"):
-                        break
-                    if "".join(line.split("//", 1)[0].split()).startswith("#![no_main]"):
-                        tokens = "".join(part for rest in [line, *stream]
-                                         for part in rest.partition("//")[0].split())
-                        tokens = tokens.replace("fnr#main(", "fnmain(")
-                        abi = r'extern(?:"(?:C|system)(?:-unwind)?")?fn'
-                        if (re.search(abi + r'main\(', tokens)
-                                or re.search(r'#\[(?:unsafe\()?export_name=(?:"main"|r(#*)"main"\1)\)?\]', tokens)):
-                            return False
-                        if build_script is None:
-                            build_script = "OUT_DIR" in os.environ
-                        # C startup objects can call Rust callbacks. A visible
-                        # Rustle entry still takes precedence over such helpers.
-                        return not (build_script and "fnentry(" not in tokens and "fnr#entry(" not in tokens
-                                    and re.search(abi, tokens)
-                                    and re.search(r'#\[(?:unsafe\()?(?:no_mangle\)?\]|export_name=)', tokens))
+            body = entry_body(Path(source).read_text(encoding="utf-8-sig"))
+            if body is not None:
+                tokens = "".join(part for line in body.splitlines()
+                                 for part in line.partition("//")[0].split())
+                tokens = tokens.replace("fnr#main(", "fnmain(")
+                abi = r'extern(?:"(?:C|system)(?:-unwind)?")?fn'
+                if (re.search(abi + r'main\(', tokens)
+                        or re.search(r'#\[(?:unsafe\()?export_name=(?:"main"|r(#*)"main"\1)\)?\]', tokens)):
+                    return False
+                if build_script is None:
+                    build_script = "OUT_DIR" in os.environ
+                # C startup objects can call Rust callbacks. A visible
+                # Rustle entry still takes precedence over such helpers.
+                return not (build_script and "fnentry(" not in tokens and "fnr#entry(" not in tokens
+                            and re.search(abi, tokens)
+                            and re.search(r'#\[(?:unsafe\()?(?:no_mangle\)?\]|export_name=)', tokens))
         except (OSError, UnicodeError):
             pass
     return False
@@ -2082,6 +2118,12 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
                any("".join(c.split()) == "unstable.bindeps=true" for c in option_values(flags, "--config")))
     declared = bindeps or any(d.get("artifact") for p in metadata["packages"] for d in p.get("dependencies", ()))
     scan_all = (harness or declared) and may_build_artifact(metadata["packages"], selected, external=bool(harness or bindeps))
+    # Explicit unit tests and doctests have no CARGO_BIN_EXE_* dependencies.
+    # Integration tests, benches and binary artifact edges still need Cargo.
+    direct = bins or examples or any(f in ("--lib", "--doc", "--bins", "--examples") for f in flags)
+    if (harness and direct and not (scan_all and declared)
+            and not any(flag.partition("=")[0] in HARNESS_FLAGS for flag in flags)):
+        return False, False
     bare_artifact = False
 
     def candidate(target):

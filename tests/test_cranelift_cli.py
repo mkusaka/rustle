@@ -455,6 +455,23 @@ class WorkspaceSelection(unittest.TestCase):
             src = Path(tmp) / "main.rs"
             src.write_text("/* 説明 /* extern fn main() */ */\n#![no_std]\n/* multi\nline */ #![no_main]\nfn entry() {}")
             self.assertTrue(bare([str(src)]))
+            for header in ('# ! [no_main]',
+                           '#! /* c */ [no_main]',
+                           '#![r#no_main]',
+                           '#![no_std] #![no_main] fn entry() {}',
+                           '#![\n /* attr */ no_main // entry\n] fn entry() {}',
+                           '#![doc = "多行\n] #![no_main]"] #![no_main]',
+                           '#![doc = r##"a"] // #![no_main]"##] #![no_main]',
+                           '#![allow(\n dead_code,\n)]\n#![no_main]'):
+                src.write_text(header)
+                self.assertTrue(bare([str(src)]), header)
+            for header in ('#![doc = "多行\n] #![no_main]"] fn main() {}',
+                           '#![doc = r##"a"] // #![no_main]"##] fn main() {}',
+                           '#![cfg_attr(any(), no_main)] fn main() {}',
+                           '#![no_std] /* #![no_main] */ fn main() {}',
+                           '#![no_main_extra] fn main() {}'):
+                src.write_text(header)
+                self.assertFalse(bare([str(src)]), header)
             for header in ("/* #![no_main] */ fn main() {}", "/* open\n#![no_main]"):
                 src.write_text(header)
                 self.assertFalse(bare([str(src)]))
@@ -1609,6 +1626,20 @@ pub fn entry() -> u8 { 42 }
                     message = ("cannot produce a Rustle entry binary" if mixed else
                                "requires the Cranelift engine")
                     self.assertIn(message, result.stderr)
+
+    def test_direct_harness_ignores_bare_binary(self):
+        self.require_clif()
+        (self.root / "src/main.rs").write_text("#![no_main]")
+        for src in ("src/lib.rs", "src/bin/host.rs", "examples/demo.rs"):
+            path = self.root / src
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#[test] fn smoke() {}")
+        for item in ("0", "1"):
+            for target in ("--lib", "--bin=host", "--example=demo"):
+                with self.subTest(python=item, target=target):
+                    test = self.invoke("test", target, "--config", 'unstable.allow-features=["panic-abort-tests"]',
+                                       RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item)
+                    self.assertIn("smoke ... ok", test.stdout)
 
     def test_unselected_bare_example(self):
         self.env.pop("RUSTLE_MIR_ADAPTER", None)

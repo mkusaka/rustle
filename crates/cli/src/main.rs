@@ -90,22 +90,28 @@ fn bare_root(flags: &[String]) -> bool {
     bare_file(Path::new(source), env::var_os("OUT_DIR").is_some())
 }
 
-fn bare_file(source: &Path, build_script: bool) -> bool {
-    let Ok(text) = fs::read_to_string(source) else {
-        return false;
-    };
+// Scan crate attributes up to the first item. Only unquoted, top-level
+// #![no_main] selects a Rustle entry point. The attribute can span lines,
+// share a line with other attributes, or contain comments between tokens.
+fn entry_body(text: &str) -> Option<&str> {
     let mut rest = text.trim_start_matches('\u{feff}');
+    let mut depth = 0;
+    let mut prefix = "#![".chars();
+    let mut start = true;
+    let mut entry = false;
     while !rest.is_empty() {
         let source = rest.trim_start();
+        if let Some(line) = source.strip_prefix("//") {
+            rest = line.split_once('\n')?.1;
+            continue;
+        }
         if source.starts_with("/*") {
-            // Rust allows nested block comments in the crate header.
-            let mut depth = 1;
+            let mut nested = 1;
             let mut i = 2;
-            while depth > 0 {
-                match source.as_bytes().get(i..i + 2) {
-                    Some(b"/*") => depth += 1,
-                    Some(b"*/") => depth -= 1,
-                    None => return false,
+            while nested > 0 {
+                match source.as_bytes().get(i..i + 2)? {
+                    b"/*" => nested += 1,
+                    b"*/" => nested -= 1,
                     _ => {
                         i += 1;
                         continue;
@@ -116,79 +122,123 @@ fn bare_file(source: &Path, build_script: bool) -> bool {
             rest = &source[i..];
             continue;
         }
-        let (line, tail) = source.split_once('\n').unwrap_or((source, ""));
-        rest = tail;
-        if line.starts_with("//") {
+        if depth == 0 {
+            let expected = prefix.next()?;
+            if expected == '[' {
+                prefix = "#![".chars();
+                if !source.starts_with('[') {
+                    // Script shebang.
+                    rest = source.split_once('\n')?.1;
+                    continue;
+                }
+                depth = 1;
+                start = true;
+                entry = false;
+            }
+            rest = source.strip_prefix(expected)?;
             continue;
         }
-        if !line.starts_with("#!") {
-            break;
-        }
-        let attr = line
-            .split("//")
-            .next()
-            .unwrap()
-            .split_whitespace()
-            .collect::<String>();
-        if attr.starts_with("#![no_main]") {
-            // A C startup symbol can use a Rust name other than main.
-            // Declarations and attributes can both span lines.
-            let tokens = source
-                .lines()
-                .flat_map(|line| line.split("//").next().unwrap().split_whitespace())
-                .collect::<String>()
-                .replace("fnr#main(", "fnmain(");
-            // An omitted ABI defaults to C. On the supported Linux
-            // targets the system ABI uses the same calling convention.
-            let abi = [
-                "externfn",
-                r#"extern"C"fn"#,
-                r#"extern"C-unwind"fn"#,
-                r#"extern"system"fn"#,
-                r#"extern"system-unwind"fn"#,
-            ];
-            let mut functions = abi.iter().flat_map(|prefix| tokens.split(*prefix).skip(1));
-            let named_main = functions.clone().any(|tail| tail.starts_with("main("));
-            let exported_main = ["#[export_name=", "#[unsafe(export_name="]
-                .iter()
-                .any(|prefix| {
-                    tokens.split(*prefix).skip(1).any(|tail| {
-                        if tail.starts_with(r#""main""#) {
-                            return true;
-                        }
-                        let Some((hashes, suffix)) = tail
-                            .strip_prefix('r')
-                            .and_then(|raw| raw.split_once(r#""main""#))
-                        else {
-                            return false;
-                        };
-                        hashes.bytes().all(|c| c == b'#')
-                            && suffix
-                                .strip_prefix(hashes)
-                                .is_some_and(|rest| rest.starts_with(']') || rest.starts_with(")]"))
-                    })
-                });
-            if named_main || exported_main {
-                return false;
+        if let Some(tail) = source.strip_prefix(']') {
+            depth -= 1;
+            if entry && depth == 0 {
+                return Some(tail);
             }
-            // A build script may link a C startup object that calls Rust.
-            // Keep ordinary helpers in a Rustle entry binary on the bare path.
-            let callback = build_script
-                && !tokens.contains("fnentry(")
-                && !tokens.contains("fnr#entry(")
-                && functions.next().is_some()
-                && [
-                    "#[no_mangle]",
-                    "#[unsafe(no_mangle)]",
-                    "#[export_name=",
-                    "#[unsafe(export_name=",
-                ]
-                .iter()
-                .any(|marker| tokens.contains(marker));
-            return !callback;
+            rest = tail;
+            continue;
+        }
+        let name = source.strip_prefix("r#").unwrap_or(source);
+        entry = start && name.starts_with("no_main");
+        start = false;
+        if entry {
+            rest = &name["no_main".len()..];
+        } else if let Some(s) = source.strip_prefix('r')
+            && let Some(body) = s.trim_start_matches('#').strip_prefix('"')
+        {
+            let hashes = &s[..s.len() - body.len() - 1];
+            rest = body.split_once(&format!("\"{hashes}"))?.1;
+        } else if let Some(mut body) = source.strip_prefix('"') {
+            loop {
+                let i = body.find(['"', '\\'])?;
+                if body.as_bytes()[i] == b'"' {
+                    rest = &body[i + 1..];
+                    break;
+                }
+                let mut chars = body[i + 1..].chars();
+                chars.next()?;
+                body = chars.as_str();
+            }
+        } else {
+            if source.starts_with('[') {
+                depth += 1;
+            }
+            rest = &source[source.chars().next()?.len_utf8()..];
         }
     }
-    false
+    None
+}
+
+fn bare_file(source: &Path, build_script: bool) -> bool {
+    let Ok(text) = fs::read_to_string(source) else {
+        return false;
+    };
+    let Some(source) = entry_body(&text) else {
+        return false;
+    };
+    // A C startup symbol can use a Rust name other than main.
+    // Declarations and attributes can both span lines.
+    let tokens = source
+        .lines()
+        .flat_map(|line| line.split("//").next().unwrap().split_whitespace())
+        .collect::<String>()
+        .replace("fnr#main(", "fnmain(");
+    // An omitted ABI defaults to C. On the supported Linux
+    // targets the system ABI uses the same calling convention.
+    let abi = [
+        "externfn",
+        r#"extern"C"fn"#,
+        r#"extern"C-unwind"fn"#,
+        r#"extern"system"fn"#,
+        r#"extern"system-unwind"fn"#,
+    ];
+    let mut functions = abi.iter().flat_map(|prefix| tokens.split(*prefix).skip(1));
+    let named_main = functions.clone().any(|tail| tail.starts_with("main("));
+    let exported_main = ["#[export_name=", "#[unsafe(export_name="]
+        .iter()
+        .any(|prefix| {
+            tokens.split(*prefix).skip(1).any(|tail| {
+                if tail.starts_with(r#""main""#) {
+                    return true;
+                }
+                let Some((hashes, suffix)) = tail
+                    .strip_prefix('r')
+                    .and_then(|raw| raw.split_once(r#""main""#))
+                else {
+                    return false;
+                };
+                hashes.bytes().all(|c| c == b'#')
+                    && suffix
+                        .strip_prefix(hashes)
+                        .is_some_and(|rest| rest.starts_with(']') || rest.starts_with(")]"))
+            })
+        });
+    if named_main || exported_main {
+        return false;
+    }
+    // A build script may link a C startup object that calls Rust.
+    // Keep ordinary helpers in a Rustle entry binary on the bare path.
+    let callback = build_script
+        && !tokens.contains("fnentry(")
+        && !tokens.contains("fnr#entry(")
+        && functions.next().is_some()
+        && [
+            "#[no_mangle]",
+            "#[unsafe(no_mangle)]",
+            "#[export_name=",
+            "#[unsafe(export_name=",
+        ]
+        .iter()
+        .any(|marker| tokens.contains(marker));
+    !callback
 }
 
 // Keep TOML bare keys intact so a dependency like rustc-std-workspace-core
@@ -518,20 +568,19 @@ fn bare_target(flags: &[String], data: &serde_json::Value) -> Result<bool> {
     classify_bare(flags, data, false, &mut false)
 }
 
+fn harness_flag(f: &str) -> bool {
+    matches!(
+        f.split('=').next(),
+        Some("--all-targets" | "--test" | "--tests" | "--bench" | "--benches")
+    )
+}
+
 fn harness_action(flags: &[String]) -> Option<&'static str> {
     match flags.first()?.as_str() {
         "test" | "t" => Some("test"),
         "bench" => Some("bench"),
         "watch" if flags.iter().any(|arg| arg == "--run-tests") => Some("test"),
-        _ => flags
-            .iter()
-            .any(|f| {
-                matches!(
-                    f.split('=').next(),
-                    Some("--all-targets" | "--test" | "--tests" | "--bench" | "--benches")
-                )
-            })
-            .then_some("build"),
+        _ => flags.iter().any(|f| harness_flag(f)).then_some("build"),
     }
 }
 
@@ -1062,6 +1111,18 @@ fn classify_bare(
         });
     let scan_all =
         (harnesses || declared) && may_build_artifact(members, selected, harnesses || bindeps);
+    // Explicit unit tests and doctests have no CARGO_BIN_EXE_* dependencies.
+    // Integration tests, benches and binary artifact edges still need Cargo.
+    let direct = !bins.is_empty()
+        || !examples.is_empty()
+        || all_bins
+        || all_examples
+        || flags
+            .iter()
+            .any(|f| matches!(f.as_str(), "--lib" | "--doc"));
+    if harnesses && direct && !(scan_all && declared) && !flags.iter().any(|f| harness_flag(f)) {
+        return Ok(false);
+    }
     let possible = || {
         members
             .iter()
@@ -4081,6 +4142,27 @@ mod tests {
             "/* 説明 /* extern fn main() */ */\n#![no_std]\n/* multi\nline */ #![no_main]\nfn entry() {}",
         )?;
         assert!(super::bare_file(&src, false));
+        for header in [
+            "# ! [no_main]",
+            "#! /* c */ [no_main]",
+            "#![r#no_main]",
+            "#![no_std] #![no_main] fn entry() {}",
+            "#![\n /* attr */ no_main // entry\n] fn entry() {}",
+            "#![doc = \"多行\n] #![no_main]\"] #![no_main]",
+            "#![doc = r##\"a\"] // #![no_main]\"##] #![no_main]",
+            "#![allow(\n dead_code,\n)]\n#![no_main]",
+        ] {
+            assert!(super::entry_body(header).is_some(), "{header}");
+        }
+        for header in [
+            "#![doc = \"多行\n] #![no_main]\"] fn main() {}",
+            "#![doc = r##\"a\"] // #![no_main]\"##] fn main() {}",
+            "#![cfg_attr(any(), no_main)] fn main() {}",
+            "#![no_std] /* #![no_main] */ fn main() {}",
+            "#![no_main_extra] fn main() {}",
+        ] {
+            assert!(super::entry_body(header).is_none(), "{header}");
+        }
         for header in ["/* #![no_main] */ fn main() {}", "/* open\n#![no_main]"] {
             std::fs::write(&src, header)?;
             assert!(!super::bare_file(&src, false));
