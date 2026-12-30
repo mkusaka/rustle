@@ -4,6 +4,9 @@ import sys
 
 lib = Path(sys.argv[1]) / "src/lib.rs"
 text = lib.read_text()
+lib.with_name("aarch64-presets.txt").write_bytes(
+    Path(__file__).with_name("aarch64-presets.txt").read_bytes()
+)
 
 
 def insert(anchor, addition):
@@ -36,17 +39,22 @@ const RUSTLE_AARCH64_FLAGS: &[(&str, &str)] = &[
 fn rustle_aarch64_features(sess: &EarlySession, defaults: &[Symbol]) -> UnordSet<Symbol> {
     // Restrict the pinned compiler's CPU defaults to supported operations.
     // rustc expands architectural revisions and applies ordered user toggles.
-    let cpu: &[&str] = match sess.target.cpu.as_ref() {
-        "apple-a7" => &["aes", "sha2"],
-        "apple-a12" => &["aes", "sha2", "v8.3a", "fp16"],
-        "apple-m1" => &["v8.4a", "fp16"],
-        _ => &[],
-    };
+    let explicit = sess.opts.cg.target_cpu.as_deref().filter(|&name| name != "native");
+    let selected = explicit.unwrap_or(sess.target.cpu.as_ref());
+    let preset = include_str!("aarch64-presets.txt").lines().find_map(|line| {
+        let (names, flags) = line.split_once(": ")?;
+        names.split_ascii_whitespace().any(|cpu| cpu == selected).then_some(flags)
+    });
+    if explicit.is_some() && (preset.is_none() || rustle_softfloat(sess)) {
+        sess.dcx().fatal(format!("unsupported AArch64 target CPU {selected}"));
+    }
+    let cpu = preset.filter(|_| !rustle_softfloat(sess)).unwrap_or("");
     let features = rustc_codegen_ssa::target_features::internal_target_features::<0>(
         sess,
         |_| Default::default(),
         |name| {
-            defaults.contains(&Symbol::intern(name)) || cpu.contains(&name)
+            (explicit.is_none() && defaults.contains(&Symbol::intern(name)))
+                || cpu.split_ascii_whitespace().any(|flag| flag == name)
                 || sess.target.features.split(',').any(|flag| match flag {
                     "+v8r" => matches!(name, "crc" | "lse"),
                     "+crypto" => matches!(name, "aes" | "sha2"),

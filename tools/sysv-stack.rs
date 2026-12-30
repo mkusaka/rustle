@@ -5,6 +5,9 @@
 enum RustleStackFix {
     Pad(u32),
     SkipX7,
+    SkipV,
+    PackF32,
+    DarwinWord(Type),
     MemoryI128,
     Wide,
     WideStack(u32),
@@ -55,9 +58,14 @@ fn rustle_stack_fixes<'tcx>(
     let mut alignment = 16;
     let mut fixes = Vec::new();
     if tcx.sess.target.arch == Arch::AArch64 && abi.conv == CanonAbi::C && !abi.c_variadic
-        && let Some(index) = aarch64_x7_pad(tcx, abi)
     {
-        fixes.push((index, RustleStackFix::SkipX7));
+        if let Some(index) = aarch64_x7_pad(tcx, abi) {
+            fixes.push((index, RustleStackFix::SkipX7));
+        }
+        aarch64_hfa_fixes(tcx, abi, &mut fixes);
+        // Every index refers to the original, flattened arguments. SkipV
+        // must precede PackF32 at a shared index during entry decoding.
+        fixes.sort_by_key(|&(index, _)| index);
     }
     if tcx.sess.target.arch != Arch::X86_64
         || tcx.sess.target.os != rustc_target::spec::Os::Linux
@@ -170,6 +178,12 @@ fn rustle_stack_signature<'tcx>(
         let stack = |n| AbiParam::special(types::I64, ArgumentPurpose::StructArgument(n));
         match fix {
             RustleStackFix::SkipX7 => params.insert(index, AbiParam::new(types::I64)),
+            RustleStackFix::DarwinWord(_) => params[index] = AbiParam::new(types::I64),
+            RustleStackFix::SkipV => params.insert(index, AbiParam::new(types::F64)),
+            RustleStackFix::PackF32 => {
+                params[index] = AbiParam::new(types::F64);
+                params.remove(index + 1);
+            }
             RustleStackFix::Pad(n) => params.insert(index, stack(n)),
             RustleStackFix::WideStack(n) => params[index] = stack(n),
             RustleStackFix::Wide => params[index] = AbiParam::new(types::F64),
@@ -192,6 +206,23 @@ fn rustle_stack_args<'tcx>(
     let (fixes, alignment, plan) = rustle_stack_fixes(fx.tcx, abi);
     for (index, fix) in fixes.into_iter().rev() {
         match fix {
+            RustleStackFix::DarwinWord(_) => {
+                args[index] = fx.bcx.ins().uextend(types::I64, args[index]);
+            }
+            RustleStackFix::SkipV => {
+                let zero = cranelift_codegen::ir::immediates::Ieee64::with_bits(0);
+                args.insert(index, fx.bcx.ins().f64const(zero));
+            }
+            RustleStackFix::PackF32 => {
+                let lo = codegen_bitcast(fx, types::I32, args[index]);
+                let hi = codegen_bitcast(fx, types::I32, args.remove(index + 1));
+                let lo = fx.bcx.ins().uextend(types::I64, lo);
+                let hi = fx.bcx.ins().uextend(types::I64, hi);
+                let shift = fx.bcx.ins().iconst(types::I32, 32);
+                let high = fx.bcx.ins().ishl(hi, shift);
+                let bits = fx.bcx.ins().bor(lo, high);
+                args[index] = codegen_bitcast(fx, types::F64, bits);
+            }
             RustleStackFix::SkipX7 => {
                 let zero = fx.bcx.ins().iconst(types::I64, 0);
                 args.insert(index, zero);
@@ -313,4 +344,51 @@ fn rustle_frame(name: &str, stack: u64, align: u64, size: u64, cfi: bool) -> Str
         );
     }
     frame
+}
+
+
+fn aarch64_hfa_fixes<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    abi: &FnAbi<'tcx, Ty<'tcx>>,
+    fixes: &mut Vec<(usize, RustleStackFix)>,
+) {
+    let mut index = usize::from(abi.ret.get_abi_return(tcx).0.is_some());
+    let mut fp = 0;
+    for arg in abi.args.iter() {
+        let params = arg.get_abi_param(tcx);
+        let n = params.len();
+        // Darwin packs scalar stack arguments, but an integer aggregate
+        // classified in i64 units still consumes a full final word.
+        if tcx.sess.target.is_like_darwin
+            && let PassMode::Cast { cast, .. } = &arg.mode
+            && cast.prefix.is_empty() && cast.rest.unit.size.bytes() == 8
+            && let Some(last) = params.last()
+            && last.value_type.is_int() && last.value_type.bytes() < 8
+        {
+            fixes.push((index + n - 1, RustleStackFix::DarwinWord(last.value_type)));
+        }
+        let hfa = matches!(arg.mode, PassMode::Cast { .. })
+            && (2..=4).contains(&n)
+            && matches!(params[0].value_type, types::F32 | types::F64)
+            && params.iter().all(|p| p.value_type == params[0].value_type);
+        if hfa && fp + n > 8 {
+            // Stage C: exhaust the SIMD argument bank before the first
+            // member when the entire HFA cannot fit in v0..v7.
+            for _ in fp..8 {
+                fixes.push((index, RustleStackFix::SkipV));
+            }
+            fp = 8;
+            // Non-Apple CLIF rounds each scalar spill up to 8 bytes.
+            // Pass adjacent f32 bits in a single slot, without FP conversion.
+            if params[0].value_type == types::F32 && !tcx.sess.target.is_like_darwin {
+                for pair in 0..n / 2 {
+                    fixes.push((index + 2 * pair, RustleStackFix::PackF32));
+                }
+            }
+        } else {
+            fp += params.iter().filter(|p| p.value_type.is_float() || p.value_type.is_vector()).count();
+            fp = fp.min(8);
+        }
+        index += n;
+    }
 }

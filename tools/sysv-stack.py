@@ -141,7 +141,21 @@ replace("for (index, fix) in rustle_stack_fixes(fx.tcx, fx.fn_abi).0 {",
     for (index, fix) in rustle_stack_fixes(fx.tcx, fx.fn_abi).0 {
         let index = index + first;""")
 replace("RustleStackFix::Pad(_) => { incoming.remove(index); }",
-        """RustleStackFix::Pad(_) | RustleStackFix::SkipX7 => { incoming.remove(index); }
+        """RustleStackFix::Pad(_) | RustleStackFix::SkipX7 | RustleStackFix::SkipV => {
+                incoming.remove(index);
+            }
+            RustleStackFix::DarwinWord(ty) => {
+                incoming[index] = fx.bcx.ins().ireduce(ty, incoming[index]);
+            }
+            RustleStackFix::PackF32 => {
+                let bits = codegen_bitcast(fx, types::I64, incoming[index]);
+                let shift = fx.bcx.ins().iconst(types::I32, 32);
+                let high = fx.bcx.ins().ushr(bits, shift);
+                let lo = fx.bcx.ins().ireduce(types::I32, bits);
+                let hi = fx.bcx.ins().ireduce(types::I32, high);
+                incoming[index] = codegen_bitcast(fx, types::F32, lo);
+                incoming.insert(index + 1, codegen_bitcast(fx, types::F32, hi));
+            }
             RustleStackFix::WideStack(_) => {}
             RustleStackFix::Wide => incoming[index] = codegen_bitcast(fx, types::I64, incoming[index]),""")
 replace("let stack_align = rustle_stack_args(fx, fn_abi, &mut call_args);",

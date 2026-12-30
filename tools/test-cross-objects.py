@@ -105,3 +105,42 @@ check("aarch64-pc-windows-msvc", ("coff", "64aa"), source=matrix["SOURCE"] + b""
 unsafe extern "C" { fn imported(n: u64) -> u64; }
 #[unsafe(no_mangle)] pub extern "C" fn caller(n: u64) -> u64 { unsafe { imported(n) } }
 """)
+
+# Exercise both register banks and a packed pair of f32s even when
+# the optional cross-compiler emulator probes are unavailable.
+for target, header in (
+    ("aarch64-unknown-linux-gnu", ("elf", 2, 1, 0, 0, 183, 0)),
+    ("aarch64-apple-darwin", ("mach64", "0c00000100000000", 1)),
+    ("aarch64-pc-windows-msvc", ("coff", "64aa")),
+):
+    check(target, header, source=matrix["SOURCE"] + b"""
+#[repr(C)] pub struct Floats { a: f32, b: f32 }
+#[repr(C)] pub struct Ints { a: u64, b: u64 }
+#[unsafe(no_mangle)] pub extern "C" fn receive(
+    _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64,
+    _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32,
+    pair: Floats, _: Ints, _: f32, _: u64,
+) -> f32 { pair.b }
+""")
+
+# Exercise a representative of every distinct supported feature combination.
+# The portable audit uses only the checked-in table, with no LLVM invocation.
+known = set()
+profiles = Path(__file__).with_name("aarch64-presets.txt").read_text().splitlines()
+mapped = {f for row in profiles for f in row.split(": ")[1].split()}
+for row in profiles:
+    names, flags = row.split(": ")
+    cpus = names.split()
+    known.update(cpus)
+    enabled = set(flags.split())
+    flag = "-Ctarget-cpu=" + cpus[0]
+    check_cfg("aarch64-unknown-linux-gnu", enabled, mapped - enabled, flag)
+    check("aarch64-unknown-linux-gnu", ("elf", 2, 1, 0, 0, 183, 0), flag)
+listing = subprocess.check_output(
+    [compiler, f"-Zcodegen-backend={backend}", "--target=aarch64-unknown-linux-gnu",
+     "--print=target-cpus"], text=True, env=dict(os.environ, RUSTC_BOOTSTRAP="1"), timeout=60)
+if {s.split()[0] for s in listing.splitlines()[1:] if s.strip()} - {"native"} != known:
+    raise SystemExit("Unexpected AArch64 CPU list")
+check_cfg("aarch64-unknown-linux-gnu", {"fp16", "lse"}, {"dotprod", "i8mm"},
+          "-Ctarget-cpu=apple-m2", "-Ctarget-feature=-dotprod,-i8mm")
+check("aarch64-unknown-linux-gnu", b"unsupported AArch64 target CPU", "-Ctarget-cpu=has_lse")

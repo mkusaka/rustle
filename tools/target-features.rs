@@ -161,16 +161,23 @@ fn rustle_print_target(
     use std::fmt::Write as _;
 
     let portable = !jit && sess.target.env == Env::Gnu && sess.target.pointer_width == 64;
-    let presets = include_str!("cpu-presets.txt")
+    let arm = sess.target.arch == Arch::AArch64;
+    let presets = if arm {
+        include_str!("aarch64-presets.txt")
+    } else {
+        include_str!("cpu-presets.txt")
+    }
         .lines()
         .filter_map(|line| line.split_once(": "));
     match req.kind {
         PrintKind::TargetCPUs => {
             out.push_str("Available CPUs for this target:\n");
-            out.push_str("    native - Select the CPU of the current host.\n");
+            if !arm || sess.opts.target_triple.to_string() == rustc_session::config::host_tuple() {
+                out.push_str("    native - Select the CPU of the current host.\n");
+            }
             let names: BTreeSet<_> = presets
                 .flat_map(|(names, _)| names.split_ascii_whitespace())
-                .chain(RUSTLE_CLIF_PRESETS.iter().copied())
+                .chain(RUSTLE_CLIF_PRESETS.iter().copied().filter(|_| !arm))
                 .collect();
             // The target default is independent of a -Ctarget-cpu override.
             let default_cpu: &str = &sess.target.cpu;

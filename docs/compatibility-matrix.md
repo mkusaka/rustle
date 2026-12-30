@@ -95,12 +95,30 @@ python3 tools/test-aarch64-args.py "$root/bin/rustc" "$plugin"
 # Optional emulator probe in a Python virtual environment
 python3 -m pip install unicorn==2.1.4 pyelftools==0.33
 python3 tools/test-aarch64-interop.py "$root/bin/rustc" "$plugin"
+python3 tools/test-aarch64-mixed.py "$root/bin/rustc" "$plugin"
 ```
 
 The first probe traces the trailing argument in 27 Linux, Darwin and
-Windows disassembly comparisons. The second executes 160 mixed-compiler
+Windows disassembly comparisons. The second executes 400 mixed-compiler
 Linux ELF calls in both directions at optimization levels 0 and 3.
-It checks the selected field or trailing argument and restoration of the
-stack pointer. The probes omit variadic calls, system libraries, dynamic
+It covers integer arguments and homogeneous aggregates of two to four
+f32 or f64 fields. It checks the last field or trailing argument and the
+restored stack pointer. The probes omit variadic calls, system libraries, dynamic
 linking and native hardware. Windows ARM64 external calls have a separate
 COFF object emission check with no execution coverage.
+
+The third probe executes 5,400 mixed integer and floating-point calls
+from Linux, Darwin and Windows objects under Unicorn. The comparison
+includes small integer records and NaN payload bits. These fixtures use indirect calls between
+relocation-free code fragments, so they do not test the platform linker.
+
+### AArch64 CPU selection
+
+The pinned compiler supplies 87 accepted names including three Apple
+aliases. The standalone check emitted a Linux AArch64 identity object
+and compared the mapped cfg features for each. The table covers neon,
+aes, sha2, sha3, crc, lse, fp16, dotprod and i8mm. These are the only
+features compared here. The check does not establish equivalent CPU
+tuning or instruction selection. Run `python3 tools/generate-cpu-presets.py
+--check` with the stock pinned toolchain to verify the table. The staged
+backend uses the packaged data and never queries the control.

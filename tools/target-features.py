@@ -139,12 +139,17 @@ replace("    match isa_builder.finish(flags) {", """
 # A preset unavailable to the CLIF selector can still describe the
 # supported cfg and mapped ISA flags. Keep rejecting unknown names.
 replace("            if builder.enable(value).is_err() {", """
-            if builder.enable(value).is_err()
+            // AArch64 CPU names are validated in target_config. Apply the
+            // resolved feature set below, never a raw Cranelift setting.
+            if sess.target.arch != Arch::AArch64 && builder.enable(value).is_err()
                 && !(sess.target.arch == Arch::X86_64 && !rustle_softfloat(sess)
                      && rustle_cpu_preset(value).is_some()) {""")
 replace("    fn print_version(&self) {", """
     fn print(&self, req: &rustc_session::config::PrintRequest, out: &mut String, sess: &Session) {
-        if sess.target.arch == Arch::X86_64 && sess.target.os == Os::Linux {
+        if (sess.target.arch == Arch::X86_64 && sess.target.os == Os::Linux)
+            || (sess.target.arch == Arch::AArch64 && !rustle_softfloat(sess)
+                && matches!(req.kind, rustc_session::config::PrintKind::TargetCPUs))
+        {
             let jit = self.config.as_ref().is_some_and(|config| config.jit_mode);
             rustle_print_target(req, out, sess, jit);
         }
