@@ -544,6 +544,22 @@ for arch in aarch64 riscv64; do
 done
 ```
 
+### Encoding, text differences and scoped thread-local storage
+
+The optional suite compares 34 cases from `leb128fmt`, 12 from
+`dissimilar` and eight from `scoped-tls`. Each of the three targets
+runs the same 54 tests and doctests per compiler.
+
+```bash
+for package in leb128fmt@0.1.0 dissimilar@1.0.10 scoped-tls@1.0.1; do
+  cargo +nightly-2026-11-13 info "$package"
+done
+for arch in aarch64 riscv64 x86_64; do
+  python3 tools/test-cross-crates.py "$RUSTLE_CLIF_BACKEND" "$arch" \
+    --package leb128fmt-0.1.0 --package dissimilar-1.0.10 --package scoped-tls-1.0.1
+done
+```
+
 ### String similarity on AArch64, RV64 and x86-64
 
 Compare all 107 tests and doctests in `strsim` 0.11.1, including Unicode

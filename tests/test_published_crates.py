@@ -64,7 +64,8 @@ class PublishedCrates(unittest.TestCase):
 
     def test_optional_cross_and_host_suites(self):
         for name, count in (("num-traits-0.2.19", 67), ("strsim-0.11.1", 107),
-                            ("shlex-2.0.1", 8), ("rustc-demangle-0.1.28", 62)):
+                            ("leb128fmt-0.1.0", 34), ("dissimilar-1.0.10", 12),
+                            ("scoped-tls-1.0.1", 8), ("shlex-2.0.1", 8), ("rustc-demangle-0.1.28", 62)):
             rows = [(f"case_{n}", "ok") for n in range(count)]
             for arch in ("x86_64", "aarch64", "riscv64"):
                 RUNNER["validate"](name, rows, arch)
