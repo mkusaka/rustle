@@ -41,7 +41,7 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
     {
         tcx.dcx().fatal("vectorcall requires x86-64 Linux");
     }
-    let (sret, _) = abi.ret.get_abi_return(tcx);
+    let (sret, _) = x64_abi_return(tcx, abi);
     let params = sret
         .into_iter()
         .chain(abi.args.iter().flat_map(|arg| arg.get_abi_param(tcx)));
@@ -58,7 +58,6 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
         let ty = param.value_type;
         if (ty.bytes() > 16 && !(ty.is_vector() && matches!(ty.bytes(), 32 | 64)))
             || ty == types::I128
-            || ty == types::F128
         {
             tcx.dcx().fatal("unsupported vectorcall parameter width");
         }
@@ -68,7 +67,7 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
                 direct.rustle_vectorcall = true;
                 signature.push(direct);
                 VectorArg::Direct
-            } else if ty.is_vector() {
+            } else if ty.is_vector() || ty == types::F128 {
                 signature.push(AbiParam::new(types::I64));
                 VectorArg::Spill(ty)
             } else {
@@ -84,7 +83,7 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
             let kind = if ty.bytes() > 16 {
                 signature.push(AbiParam::new(types::I64));
                 VectorArg::WideSpill(ty.bytes())
-            } else if ty.is_vector() {
+            } else if ty.is_vector() || ty == types::F128 {
                 // Even a two-byte SIMD value is passed by pointer to a
                 // 16-byte aligned slot on Win64. One-lane scalars stay direct.
                 signature.push(AbiParam::new(types::I64));
@@ -118,7 +117,7 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
             } else {
                 VectorArg::WideSpill(ty.bytes())
             }
-        } else if ty.is_vector() && i >= 6 {
+        } else if (ty.is_vector() || ty == types::F128) && i >= 6 {
             VectorArg::Spill(ty)
         } else {
             signature[index] = param;
@@ -250,7 +249,7 @@ pub(crate) fn vectorcall_symbol<'tcx>(
         .map(|arg| {
             // Scalarized lanes still decorate as one vector.
             if x64_lanes(tcx, arg).is_some() {
-                return 8;
+                return arg.layout.size.bytes().max(8) as u32;
             }
             arg.get_abi_param(tcx)
                 .iter()

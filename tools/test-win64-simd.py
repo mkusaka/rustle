@@ -13,7 +13,7 @@ BITS = 0xfff80000aabbccdd7faabbcc12345678
 
 
 def fixture(abi, sysv=False):
-    src = ["#![feature(repr_simd,abi_vectorcall)]", h["SOURCE"].decode()]
+    src = ["#![feature(repr_simd,abi_vectorcall,f128)]", h["SOURCE"].decode()]
     cases = []
     regular = (("f32", 0, 4), ("f64", 0, 8),
                ("u8", 1, 1), ("u32", 1, 4), ("f32", 1, 4), ("u8", 2, 2),
@@ -40,14 +40,20 @@ def fixture(abi, sysv=False):
             xmm = abi == "vectorcall" and not one_int and index < 6
             suffix = f"@@{index*8 + max(8, width)}" if abi == "vectorcall" else ""
             cases.append((key, width, result, index if xmm or lanes > 1 else None, xmm, suffix))
-    # LLVM splits narrow, odd integer vectors on both x86-64 ABIs.
+    # LLVM splits narrow odd vectors and single i128 lanes on both
+    # x86-64 ABIs. A single i128 lane can straddle the last GPR and the
+    # first stack slot, even when a scalar i128 would not.
+    # Win64 also passes and returns a single binary128 lane indirectly,
+    # while vectorcall assigns it to XMM registers when available.
     # Store the return to memory to compare the independent lanes, including
     # the third result register and hidden result-pointer paths.
     for ty, lanes, width in (("u8", 3, 3), ("u16", 3, 6), ("u8", 5, 5),
-                             ("u8", 6, 6), ("u8", 7, 7), ("u32", 3, 12)):
+                             ("u8", 6, 6), ("u8", 7, 7), ("u32", 3, 12),
+                             ("u128", 1, 16), ("i128", 1, 16), ("f128", 1, 16)):
         vector = f"V{ty}_{lanes}"
         src.append(f"#[repr(simd)] pub struct {vector}([{ty};{lanes}]); impl Copy for {vector} {{}}")
-        for index in (0, 1, 3, 5):
+        positions = (0, 1, 3, 4, 5, 6, 7) if lanes == 1 else (0, 1, 3, 5)
+        for index in positions:
             key = f"{vector}_{index}"
             args = "u64," * index
             named = "".join(f"a{i}:u64," for i in range(index))
@@ -76,6 +82,27 @@ def fixture(abi, sysv=False):
                 cases.append((key, 8, x86.UC_X86_REG_XMM0, 0, True, suffix))
             else:
                 cases.append((key, 8, x86.UC_X86_REG_XMM0, lanes if xmm else None, xmm, suffix))
+    # A direct one-lane integer vector uses the integer ABI. On SysV
+    # repr(C) wraps it as an SSE-class record, while repr(transparent)
+    # keeps the direct classification. Returning the second argument
+    # prevents stale XMM0 contents from making a wrong return look valid.
+    for element in ("u64", "i64"):
+        base = f"Single{element}"
+        src.append(f"#[repr(simd)] pub struct {base}([{element};1]); impl Copy for {base} {{}}")
+        for style in ("direct", "transparent", "C"):
+            vector = base if style == "direct" else f"{base}{style}"
+            if style != "direct":
+                src.append(f"#[repr({style})] pub struct {vector}({base}); impl Copy for {vector} {{}}")
+            src.append(f"""
+#[repr(C)] pub struct Pair{vector} {{ bits: {vector}, zero: {vector} }}
+#[unsafe(no_mangle)] pub extern "{abi}" fn read_{vector}(x:{vector}, y:{vector})->{vector} {{ y }}
+#[unsafe(no_mangle)] pub unsafe extern "C" fn send_{vector}(
+    sink:extern "{abi}" fn({vector}, {vector})->{vector}, src:*const Pair{vector}, dst:*mut {vector}
+) {{ unsafe {{ *dst = sink((*src).zero, (*src).bits); }} }}
+""")
+            suffix = "@@16" if abi == "vectorcall" else ""
+            xmm = sysv and abi in ("C", "sysv64") and style == "C"
+            cases.append((vector, 8, None, 1 if xmm else None, xmm, suffix))
     return "\n".join(src).encode(), cases
 
 

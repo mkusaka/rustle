@@ -1588,17 +1588,8 @@ def patch(root):
     let ty = scalar_to_clif_type(tcx, element);
     let lanes = count.as_u32().next_power_of_two();
     debug_assert_eq!(u64::from(lanes * ty.bytes()), layout.size.bytes());
-    // I64.by(1) is scalar I64 in CLIF. SysV AMD64 still passes a
-    // one-lane 64-bit integer vector in XMM, as it does a repr(C)
-    // wrapper around that vector. Use the same raw eight-byte SSE
-    // carrier for direct arguments, return values and stack loads.
-    if lanes == 1 && ty == types::I64
-        && tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
-        && tcx.sess.target.os == rustc_target::spec::Os::Linux
-        && tcx.sess.target.pointer_width == 64
-    {
-        return types::F64;
-    }
+    // LLVM passes a direct one-lane integer vector as a scalar.
+    // repr(C) records wrapping it use rustc's separate Cast classification.
     ty.by(lanes).unwrap()""")
     values = root / "src/value_and_place.rs"
     source = values.read_text()
