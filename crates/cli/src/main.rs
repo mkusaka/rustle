@@ -94,9 +94,31 @@ fn bare_file(source: &Path, build_script: bool) -> bool {
     let Ok(text) = fs::read_to_string(source) else {
         return false;
     };
-    for line in text.trim_start_matches('\u{feff}').lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with("//") {
+    let mut rest = text.trim_start_matches('\u{feff}');
+    while !rest.is_empty() {
+        let source = rest.trim_start();
+        if source.starts_with("/*") {
+            // Rust allows nested block comments in the crate header.
+            let mut depth = 1;
+            let mut i = 2;
+            while depth > 0 {
+                match source.as_bytes().get(i..i + 2) {
+                    Some(b"/*") => depth += 1,
+                    Some(b"*/") => depth -= 1,
+                    None => return false,
+                    _ => {
+                        i += 1;
+                        continue;
+                    }
+                }
+                i += 2;
+            }
+            rest = &source[i..];
+            continue;
+        }
+        let (line, tail) = source.split_once('\n').unwrap_or((source, ""));
+        rest = tail;
+        if line.starts_with("//") {
             continue;
         }
         if !line.starts_with("#!") {
@@ -111,7 +133,7 @@ fn bare_file(source: &Path, build_script: bool) -> bool {
         if attr.starts_with("#![no_main]") {
             // A C startup symbol can use a Rust name other than main.
             // Declarations and attributes can both span lines.
-            let tokens = text
+            let tokens = source
                 .lines()
                 .flat_map(|line| line.split("//").next().unwrap().split_whitespace())
                 .collect::<String>()
@@ -711,7 +733,17 @@ fn workspace_platforms(
     }
     // A report's -p filters diagnostics without selecting build roots.
     let options = member_options(if action == "report" { &[] } else { flags }, members)?;
-    if !options.complex {
+    // A binary or example pattern cannot change the platform of a
+    // single selected package, including one with a forced target.
+    let single_member = !options.all
+        && match options.packages.as_slice() {
+            [] => selection["workspace_default_members"]
+                .as_array()
+                .is_some_and(|ids| ids.len() == 1),
+            [name] => members.iter().any(|p| p["name"] == *name),
+            _ => false,
+        };
+    if !options.complex || single_member {
         // Exact names and default members need only metadata --no-deps.
         for package in members {
             let name = package["name"]
@@ -3975,6 +4007,15 @@ mod tests {
     fn hosted_entry_spellings() -> super::Result<()> {
         let dir = tempfile::tempdir()?;
         let src = dir.path().join("main.rs");
+        std::fs::write(
+            &src,
+            "/* 説明 /* extern fn main() */ */\n#![no_std]\n/* multi\nline */ #![no_main]\nfn entry() {}",
+        )?;
+        assert!(super::bare_file(&src, false));
+        for header in ["/* #![no_main] */ fn main() {}", "/* open\n#![no_main]"] {
+            std::fs::write(&src, header)?;
+            assert!(!super::bare_file(&src, false));
+        }
         for signature in [
             "extern fn main",
             "extern \"C\" fn r#main",

@@ -816,15 +816,30 @@ def expand_config_files(flags, track=None):
     return result
 
 
+def header_lines(stream):
+    # Skip Rust's nested block comments only in leading header trivia.
+    depth = 0
+    for line in stream:
+        line = line.lstrip()
+        while depth or line.startswith("/*"):
+            for marker in re.finditer(r"/\*|\*/", line):
+                depth += 1 if marker[0] == "/*" else -1
+                if not depth:
+                    line = line[marker.end():].lstrip()
+                    break
+            else:
+                line = ""
+                break
+        if line and not line.startswith("//"):
+            yield line
+
+
 def bare_root(flags, *, build_script=None):
     source = next((s for s in flags if s.endswith(".rs") and not s.startswith("-")), None)
     if source is not None:
         try:
             with open(source, encoding="utf-8-sig") as stream:
-                for line in stream:
-                    line = line.strip()
-                    if not line or line.startswith("//"):
-                        continue
+                for line in header_lines(stream):
                     if not line.startswith("#!"):
                         break
                     if "".join(line.split("//", 1)[0].split()).startswith("#![no_main]"):
@@ -1875,7 +1890,13 @@ def workspace_platforms(action, flags, env, metadata, targets):
         return []
 
     groups, complex_selection, _, _ = member_options(flags, metadata)
-    if complex_selection:
+    workspace = bool({"--workspace", "--all"} & set(flags))
+    # Within a single package, target globs cannot change its platform.
+    packages = groups["--package"]
+    single_member = not workspace and (
+        any(packages == {p["name"]} for p in metadata["packages"]) if packages
+        else len(metadata["workspace_default_members"]) == 1)
+    if complex_selection and not single_member:
         # Use Cargo's package spec and glob resolution. The pinned Cargo
         # cannot run the run subcommand with --unit-graph.
         check_inline_configs(flags)
@@ -1888,7 +1909,6 @@ def workspace_platforms(action, flags, env, metadata, targets):
         return sorted({graph["units"][i]["platform"] or TARGET for i in graph["roots"]})
 
     # Exact names and default members need only metadata --no-deps.
-    workspace = bool({"--workspace", "--all"} & set(flags))
     platforms = set()
     for package in metadata["packages"]:
         if workspace:

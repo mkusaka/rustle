@@ -76,6 +76,8 @@ class WorkspaceSelection(unittest.TestCase):
             self.assertEqual(platforms("--package=guest", targets=[host]), [target])
             data["packages"][0]["version"] = "0.1.0"
             self.assertEqual(platforms("-p", "guest@0.1.0", "--bin", "guest"), [target])
+            self.assertEqual(platforms("-pguest@0.1", "--bin=g*", targets=[host]), [target])
+            self.assertEqual(platforms("--example", "demo-*"), [target])
             self.assertEqual(platforms("--workspace", "--exclude=guest@0.1.0"), [host])
             self.assertEqual(platforms("-p", "guest@0.1"), [target])
             self.assertEqual(platforms("--workspace", "--exclude=guest:0"), [host])
@@ -446,6 +448,16 @@ class WorkspaceSelection(unittest.TestCase):
                           'build . "target" = ["host-tuple","other"]'):
                 with self.assertRaises(cli["Error"]):
                     check(["--config", value], targets_only=strict)
+
+    def test_nested_comments_before_entry(self):
+        bare = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["bare_root"]
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "main.rs"
+            src.write_text("/* 説明 /* extern fn main() */ */\n#![no_std]\n/* multi\nline */ #![no_main]\nfn entry() {}")
+            self.assertTrue(bare([str(src)]))
+            for header in ("/* #![no_main] */ fn main() {}", "/* open\n#![no_main]"):
+                src.write_text(header)
+                self.assertFalse(bare([str(src)]))
 
     def test_foreign_main_requires_build_script_and_no_entry(self):
         bare = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["bare_project"]
@@ -1429,6 +1441,7 @@ pub extern "C" fn boot() -> i32 { clif_app::value() }
         if not Path(rattle).is_file():
             self.skipTest("install Rattle")
         (self.root / "src/main.rs").write_text("""
+/* Firmware /* bare executable */ */
 #![no_std]
 #![no_main]
 pub fn entry() -> u8 { 42 }

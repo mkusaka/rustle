@@ -71,6 +71,15 @@ exec cargo "$PIN" "$@"
         self.assertNotIn("build.jobs", first)
         self.assertIn("build.jobs", second)
 
+    def test_forced_target_with_binary_pattern_needs_only_metadata(self):
+        manifest = self.member / "Cargo.toml"
+        manifest.write_text('cargo-features=["per-package-target"]\n' + manifest.read_text()
+                            + 'forced-target="aarch64-unknown-linux-gnu"\n')
+        # The trace wrapper has no sibling rustc. Keep this on the native launcher.
+        self.env["RUSTLE_TOOLCHAIN"] = NIGHTLY.removeprefix("+")
+        probe, = self.probes("build", "-papp@0.1", "--bin=a*")
+        self.assertIn("--no-deps", probe)
+
     def test_unsupported_target_stops_before_metadata(self):
         result = subprocess.run([CLI, "rustle", "build", "--target=unsupported"],
                                 cwd=self.member, env=self.env, capture_output=True, timeout=30)
