@@ -505,6 +505,16 @@ The shim also accepts `-Zbuild-std`, `-Zbuild-std-features=...` and
 Use `cargo +rustle -Zunstable-options -C app run` to select the working
 directory before project discovery. `cargo +rustle -Z help` and
 `cargo +rustle --explain E0382` query the host Cargo.
+Run a single-file package with `cargo +rustle -Zscript tool.rs arg`.
+Arguments following the script path are passed directly to the program.
+For a nightly workspace with artifact dependencies, use
+`cargo +rustle -Zbindeps build`. Record a session with
+`cargo +rustle -Zbuild-analysis --config build.analysis.enabled=true build`
+and inspect it with
+`cargo +rustle -Zbuild-analysis report sessions` in the same workspace.
+Cargo stores these sessions under `$CARGO_HOME/log` across targets and
+build directories. Use `report timings --id ID` or `report rebuilds --id ID`
+to inspect a particular session with `-Zbuild-analysis`.
 Rustle builds still reject `--config` files and unsupported overrides.
 Place other supported flags after the subcommand. The shim sends build,
 check, fix, run, test, bench, doc, rustdoc, rustc, install, package, watch and nextest

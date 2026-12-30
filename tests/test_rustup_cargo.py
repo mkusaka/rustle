@@ -48,6 +48,21 @@ class RustupCargo(unittest.TestCase):
         self.assertEqual(self.invoke("--explain", "E0382"), ["cargo", "--explain", "E0382"])
         self.assertEqual(self.invoke("--explain=E0382"), ["cargo", "--explain=E0382"])
 
+    def test_script_arguments(self):
+        self.assertEqual(self.invoke("-Z", "script", "--offline", "my app.rs", "--help", "--", "-Zother"),
+                         ["cargo-rustle", "rustle", "run", "-Zscript", "--offline",
+                          "--manifest-path=my app.rs", "--", "--help", "--", "-Zother"])
+        self.assertEqual(self.invoke("-Zscript", "test", "-m", "src.rs"),
+                         ["cargo-rustle", "rustle", "test", "-Zscript", "-m", "src.rs"])
+
+    def test_artifact_and_report_globals(self):
+        self.assertEqual(self.invoke("-Z=bindeps", "build"),
+                         ["cargo-rustle", "rustle", "build", "-Zbindeps"])
+        self.assertEqual(self.invoke("-Z", "bindeps", "metadata"),
+                         ["cargo", "-Zbindeps", "metadata"])
+        self.assertEqual(self.invoke("-Z", "build-analysis", "rustle", "report", "sessions"),
+                         ["cargo-rustle", "rustle", "report", "-Zbuild-analysis", "sessions"])
+
     def test_build_std_globals(self):
         self.assertEqual(
             self.invoke("-Z", "build-std=core,alloc", "--offline", "-Zunstable-options",
@@ -127,6 +142,7 @@ class RustupCargo(unittest.TestCase):
 
     def test_no_fallback(self):
         for args in (("--config",), ("--offline", "unknown"), ("--unknown", "build"),
+                     ("tool.rs",), ("-C.", "-Zscript", "tool.rs", "-Zunstable-options"),
                      ("-C",), ("-C", ".", "run", "--", "-Zunstable-options"),
                      ("-Zunstable-options", "-C.", "-C=.", "run"),
                      ("-Z",), ("-Z", "unknown", "run"), ("-Zbuild-std-other", "check")):

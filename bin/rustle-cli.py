@@ -29,6 +29,7 @@ cargo [+toolchain] rustle uninstall [Cargo arguments]
 cargo [+toolchain] rustle install --path DIR [Cargo arguments] (Cranelift only)
 cargo [+toolchain] rustle package [Cargo arguments] (Cranelift only)
 cargo [+toolchain] rustle report future-incompatibilities [Cargo arguments]
+cargo [+toolchain] rustle report (sessions|timings|rebuilds) -Zbuild-analysis [Cargo arguments]
 cargo [+toolchain] rustle rustc [Cargo arguments] [-- rustc arguments] (Cranelift only)
 cargo [+toolchain] rustle rustdoc [Cargo arguments] [-- rustdoc arguments] (Cranelift only)
 cargo [+toolchain] rustle test [Cargo arguments] [-- libtest arguments]
@@ -207,7 +208,7 @@ def inline_config_allowed(text, *, targets_only=False):
             return quoted == linker
     if key == "build.jobs":
         return quoted == "default" or (number is not None and -(2**31) <= number < 2**31 and number != 0)
-    if key in ("build.incremental", "net.offline"):
+    if key in ("build.incremental", "build.analysis.enabled", "net.offline"):
         return boolean
     if value.startswith("-") or (number is not None and number >= 2**32):
         return False
@@ -1145,12 +1146,12 @@ def enabled_bin(flags, package, target):
         enabled.add("default")
     args = iter(flags)
     for arg in args:
-        if arg in ("--features", "-F"):
+        if short := re.fullmatch(r"-[qvr]*F(.*)", arg):
+            value = short[1].removeprefix("=") if short[1] else next(args, "")
+        elif arg == "--features":
             value = next(args, "")
         elif arg.startswith("--features="):
             value = arg.partition("=")[2]
-        elif arg.startswith("-F"):
-            value = arg[2:].removeprefix("=")
         else:
             continue
         for item in re.split("[, ]", value):
@@ -1752,13 +1753,14 @@ def main(args):
     # Forward only the help request. Everything after -- belongs to the child.
     if command in ("build", "check", "fix", "doc", "install", "package", "rustc", "rustdoc",
                    "run", "test", "bench", "report"):
+        sub = []
         for arg in rest:
             if arg == "--":
                 break
+            if command == "report" and arg in ("future-incompatibilities", "sessions", "timings", "rebuilds"):
+                sub = [arg]
             if arg in ("-h", "--help"):
                 cargo = env.get("CARGO") or "cargo"
-                sub = ["future-incompatibilities"] if (
-                    command == "report" and rest[:1] == ["future-incompatibilities"]) else []
                 os.execvpe(cargo, [cargo, command, *sub, arg], env)
     if command == "doctor":
         configure(env, doctor=True)

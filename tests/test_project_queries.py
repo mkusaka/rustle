@@ -104,7 +104,9 @@ class ProjectQueries(unittest.TestCase):
             # Rustle resolves r to run even if a user's alias maps it elsewhere.
             env["CARGO_ALIAS_R"] = "build"
             for args in (("build", "--help"), ("r", "-h"), ("run", "-h"), ("install", "--help"),
-                         ("report", "future-incompatibilities", "--help")):
+                         ("report", "future-incompatibilities", "--help"),
+                         ("report", "-Zbuild-analysis", "sessions", "--help"),
+                         ("report", "timings", "-h"), ("report", "rebuilds", "--help")):
                 expected = invoke("run", "-h") if args[0] == "r" else invoke(*args)
                 self.assertEqual(expected.returncode, 0)
                 for python in ("0", "1"):

@@ -66,8 +66,40 @@ proxy() {
     grep -Fq 'build-std' unstable-flags
     proxy --explain E0382 >explanation
     test -s explanation
-    proxy -C hello -Zunstable-options --offline check >check-out 2>check-log
+    CARGO_HOME="$tmp/analysis-home" proxy -C hello -Zunstable-options --offline -Zbuild-analysis \
+        --config build.analysis.enabled=true check >check-out 2>check-log
     test -d hello/target/rustle
+    CARGO_HOME="$tmp/analysis-home" proxy -C hello -Zunstable-options --offline \
+        -Z build-analysis report sessions >sessions 2>&1
+    grep -Fq 'Session IDs' sessions
+    CARGO_HOME="$tmp/analysis-home" proxy -C hello -Zunstable-options --offline \
+        -Zbuild-analysis report rebuilds >rebuilds 2>&1
+    grep -Fq 'Session:' rebuilds
+    cat >script.rs <<'RS'
+---
+[package]
+edition = "2024"
+---
+fn main() { println!("{}", std::env::args().skip(1).collect::<Vec<_>>().join("|")); }
+RS
+    CARGO_HOME="$tmp/script-home" proxy --offline -Zscript script.rs --help -- -Zother >script-out 2>script-log
+    grep -Fxq -- '--help|--|-Zother' script-out
+    grep -Fq '"backend":"cranelift"' script-log
+    proxy --offline new --lib --vcs none consumer
+    cat >>consumer/Cargo.toml <<'TOML'
+[dev-dependencies]
+hello = { path = "../hello", artifact = "bin" }
+TOML
+    cat >consumer/src/lib.rs <<'RS'
+#[test]
+fn binary_artifact() {
+    let out = std::process::Command::new(env!("CARGO_BIN_FILE_HELLO")).output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"Hello, world!\n");
+}
+RS
+    proxy --offline -Zbindeps test --lib -m consumer/Cargo.toml >artifact-out 2>artifact-log
+    grep -Fq 'binary_artifact ... ok' artifact-out
     proxy --offline install --path hello --root "$tmp/local prefix" >install-out 2>install-log
     grep -Fq '"backend":"cranelift"' install-log
     grep -Fq '"llvm":false' install-log

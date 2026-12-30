@@ -23,6 +23,13 @@ class WorkspaceSelection(unittest.TestCase):
         for args in (["-Z", "other", "bindeps"], ["-pZbindeps"], ["-Zbindeps=no"]):
             self.assertFalse(enabled(args, "bindeps"))
 
+    def test_build_analysis_boolean(self):
+        allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
+        self.assertTrue(allowed("build.analysis.enabled=true"))
+        self.assertTrue(allowed("build.analysis.enabled=false"))
+        self.assertFalse(allowed("build.analysis.enabled=1"))
+        self.assertFalse(allowed("build.analysis.path=\"out\""))
+
     def test_short_manifest_selection(self):
         cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
         parse = cli["manifest_path"]
@@ -111,9 +118,10 @@ class WorkspaceSelection(unittest.TestCase):
                 "targets": [{"kind": ["lib"], "name": "app"}, {"kind": ["bin"], "name": "boot",
                              "required-features": ["boot", "extra"], "src_path": str(src)}],
             }]}
-            for args in ([], ["--features", "boot"], ["--no-default-features", "-Fextra"]):
+            for args in ([], ["--features", "boot"], ["--no-default-features", "-Fextra"], ["-mFextra"]):
                 self.assertFalse(bare(data, args), args)
             for args in (["--features", "extra"], ["--no-default-features", "--features=boot,extra"],
+                         ["-qFextra"], ["-vF=extra"], ["-rF", "app/extra"],
                          ["-F", "app/extra"], ["--all-features"], ["--no-default-features", "-Ffull"]):
                 self.assertTrue(bare(data, args), args)
 

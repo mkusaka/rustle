@@ -142,10 +142,7 @@ fn project_manifest(flags: &[String]) -> Result<PathBuf> {
     // Cargo accepts -m PATH, -mPATH, -m=PATH and short-option clusters.
     // Stop at a value-taking option so -pmember never selects a manifest.
     for (i, arg) in flags.iter().enumerate() {
-        if let Some(suffix) = arg
-            .strip_prefix('-')
-            .and_then(|s| s.trim_start_matches(['q', 'v', 'r']).strip_prefix('m'))
-        {
+        if let Some(suffix) = short_value(arg, 'm') {
             let path = if suffix.is_empty() {
                 flags.get(i + 1).ok_or("missing argument to -m")?.as_str()
             } else {
@@ -194,7 +191,7 @@ fn bare_project(
             matches!(f.as_str(), "--workspace" | "--all" | "--lib")
                 || f.starts_with("--example")
                 || f.starts_with("--package")
-                || short_package(f).is_some()
+                || short_value(f, 'p').is_some()
         })
     {
         return Ok(bare_file(&dir.join("src/main.rs")));
@@ -230,10 +227,7 @@ fn query_cargo() -> Result<Command> {
 // opt-ins needed for that parser, leaving other -Z options on the build.
 fn manifest_opt_in(flags: &[String], name: &str) -> bool {
     flags.iter().enumerate().any(|(i, arg)| {
-        let Some(value) = arg
-            .strip_prefix('-')
-            .and_then(|s| s.trim_start_matches(['q', 'v', 'r']).strip_prefix('Z'))
-        else {
+        let Some(value) = short_value(arg, 'Z') else {
             return false;
         };
         match value {
@@ -267,11 +261,12 @@ fn metadata(manifest: &Path, configs: &[&str], flags: &[String]) -> Result<serde
     Ok(serde_json::from_slice(&result.stdout)?)
 }
 
-// Cargo accepts -p NAME, -pNAME and clusters such as -vpNAME.
-fn short_package(arg: &str) -> Option<&str> {
+// Cargo accepts -F NAME, -FNAME and clusters such as -vFNAME.
+// Stop at the first option taking a value, so -pFoo is a package.
+fn short_value(arg: &str, key: char) -> Option<&str> {
     arg.strip_prefix('-')?
         .trim_start_matches(['q', 'v', 'r'])
-        .strip_prefix('p')
+        .strip_prefix(key)
 }
 
 // Metadata without dependency resolution still lists disabled binaries.
@@ -287,12 +282,16 @@ fn enabled_bin(flags: &[String], package: &serde_json::Value, target: &serde_jso
     let mut enabled = Vec::new();
     let mut args = flags.iter();
     while let Some(arg) = args.next() {
-        let value = match arg.as_str() {
-            "--features" | "-F" => args.next().map(String::as_str),
-            _ => arg.strip_prefix("--features=").or_else(|| {
-                arg.strip_prefix("-F")
-                    .map(|v| v.strip_prefix('=').unwrap_or(v))
-            }),
+        let value = if let Some(feature) = short_value(arg, 'F') {
+            if feature.is_empty() {
+                args.next().map(String::as_str)
+            } else {
+                Some(feature.strip_prefix('=').unwrap_or(feature))
+            }
+        } else if arg == "--features" {
+            args.next().map(String::as_str)
+        } else {
+            arg.strip_prefix("--features=")
         };
         if let Some(list) = value {
             enabled.extend(list.split([',', ' ']));
@@ -338,7 +337,7 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
     let mut all_bins = false;
     let mut args = flags.iter();
     while let Some(arg) = args.next() {
-        let (key, value) = if let Some(package) = short_package(arg) {
+        let (key, value) = if let Some(package) = short_value(arg, 'p') {
             (
                 "--package",
                 (!package.is_empty()).then(|| package.strip_prefix('=').unwrap_or(package)),
@@ -1967,6 +1966,10 @@ mod tests {
             ),
             (&["build", "-F", "app/extra"], true),
             (&["build", "--no-default-features", "-Ffull"], true),
+            (&["build", "-qFextra"], true),
+            (&["build", "-vF=extra"], true),
+            (&["build", "-rF", "app/extra"], true),
+            (&["build", "-mFextra"], false),
             (&["build", "--all-features"], true),
         ] {
             let flags = flags.iter().map(|s| s.to_string()).collect::<Vec<_>>();

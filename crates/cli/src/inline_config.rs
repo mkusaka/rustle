@@ -115,7 +115,7 @@ fn allowed(text: &str) -> bool {
         ["build", "jobs"] => {
             value.parse::<i32>().is_ok_and(|n| n != 0) || quoted == Some("default")
         }
-        ["net", "offline"] | ["build", "incremental"] => boolean,
+        ["net", "offline"] | ["build", "incremental"] | ["build", "analysis", "enabled"] => boolean,
         ["net", "retry"] => number.is_some(),
         ["profile", profile, path @ ..] if bare_name(profile) => {
             let field = match path {
@@ -205,6 +205,7 @@ mod tests {
             "net.retry=0",
             "net.offline=true",
             "build.incremental=false",
+            "build.analysis.enabled=true",
             "profile.release.opt-level='z'",
             "profile.quick-build.opt-level = 2",
             "profile.bench.codegen-units=16",
@@ -258,6 +259,9 @@ mod tests {
             "build.build-dir=123",
             "build.target-dir='out' # comment",
             "build.jobs=0",
+            "build.analysis.enabled=1",
+            "build.analysis.enabled=\"true\"",
+            "build.analysis.path=\"out\"",
             "build.jobs=01",
             "net.retry=-1",
             "net.retry=2\nnet.offline=false",
