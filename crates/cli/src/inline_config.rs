@@ -399,35 +399,41 @@ fn allowed(text: &str) -> bool {
         }
         // Cargo applies defaults and force to the child process. Keep
         // compiler, tool selection and other environment overrides out.
-        ["env", name, field @ ..] => match (*name, field) {
-            (
+        ["env", name, field @ ..] => {
+            let valid = match *name {
                 "RUST_TEST_THREADS"
                 | "RAYON_NUM_THREADS"
-                | "RUST_TEST_NOCAPTURE"
-                | "RUST_BACKTRACE"
-                | "RUST_LIB_BACKTRACE"
-                | "NO_COLOR"
-                | "CLICOLOR"
-                | "CLICOLOR_FORCE",
-                ["force"],
-            ) => boolean,
-            ("RUST_TEST_THREADS" | "RAYON_NUM_THREADS", [] | ["value"]) => {
-                quoted.is_some_and(|threads| {
-                    threads.bytes().all(|b| b.is_ascii_digit())
-                        && threads
-                            .parse::<usize>()
-                            .is_ok_and(|n| n > 0 || *name == "RAYON_NUM_THREADS")
-                })
+                | "QUICKCHECK_TESTS"
+                | "QUICKCHECK_MAX_TESTS"
+                | "QUICKCHECK_GENERATOR_SIZE"
+                | "QUICKCHECK_MIN_TESTS_PASSED" => quoted.is_some_and(|value| {
+                    value.bytes().all(|b| b.is_ascii_digit())
+                        && value
+                            .parse::<u64>()
+                            .is_ok_and(|n| n > 0 || *name != "RUST_TEST_THREADS")
+                }),
+                "TERM" => quoted.is_some_and(|term| {
+                    term.starts_with(|c: char| c.is_ascii_alphanumeric())
+                        && term.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+')
+                        })
+                }),
+                "COLORTERM" => matches!(quoted, Some("" | "truecolor" | "24bit")),
+                "NO_COLOR" | "CLICOLOR" | "CLICOLOR_FORCE" => {
+                    matches!(quoted, Some("" | "0" | "1"))
+                }
+                "RUST_TEST_NOCAPTURE" => matches!(quoted, Some("0" | "1")),
+                "RUST_BACKTRACE" | "RUST_LIB_BACKTRACE" => {
+                    matches!(quoted, Some("0" | "1" | "full"))
+                }
+                _ => return false,
+            };
+            match field {
+                [] | ["value"] => valid,
+                ["force"] => boolean,
+                _ => false,
             }
-            ("NO_COLOR" | "CLICOLOR" | "CLICOLOR_FORCE", [] | ["value"]) => {
-                matches!(quoted, Some("" | "0" | "1"))
-            }
-            ("RUST_TEST_NOCAPTURE", [] | ["value"]) => matches!(quoted, Some("0" | "1")),
-            ("RUST_BACKTRACE" | "RUST_LIB_BACKTRACE", [] | ["value"]) => {
-                matches!(quoted, Some("0" | "1" | "full"))
-            }
-            _ => false,
-        },
+        }
         _ if manifest_setting(text) => boolean,
         ["net", "offline"]
         | ["build", "incremental" | "sbom"]
@@ -1000,6 +1006,12 @@ mod tests {
             "env.RAYON_NUM_THREADS='0'",
             "env.RAYON_NUM_THREADS.value='2'",
             "env.RAYON_NUM_THREADS.force=true",
+            "env.QUICKCHECK_TESTS.value='5'",
+            "env.QUICKCHECK_MAX_TESTS='10'",
+            "env.QUICKCHECK_MIN_TESTS_PASSED='0'",
+            "env.QUICKCHECK_GENERATOR_SIZE.force=true",
+            "env.TERM='xterm-256color'",
+            "env.COLORTERM='24bit'",
             "env.NO_COLOR='1'",
             "env.CLICOLOR.force=false",
             "env.CLICOLOR_FORCE.value=''",
@@ -1018,6 +1030,11 @@ mod tests {
             "env.RAYON_NUM_THREADS='-1'",
             "env.RAYON_NUM_THREADS='18446744073709551616'",
             "env.RAYON_NUM_THREADS.relative=true",
+            "env.QUICKCHECK_TESTS='-1'",
+            "env.QUICKCHECK_TESTS=5",
+            "env.QUICKCHECK_OTHER.force=true",
+            "env.TERM='../term'",
+            "env.COLORTERM='full'",
             "env.RUST_BACKTRACE.relative=true",
             "env.RUST_TEST_NOCAPTURE='full'",
             "env.RUSTC.force=true",

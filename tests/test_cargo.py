@@ -269,6 +269,9 @@ class WrapperTests(unittest.TestCase):
         allowed = API["inline_config_allowed"]
         for setting in ('env.RUST_TEST_THREADS="2"', "env.RUST_TEST_THREADS.force=true",
                         "env.RAYON_NUM_THREADS='0'", "env.RAYON_NUM_THREADS.value='2'", "env.RAYON_NUM_THREADS.force=true",
+                        "env.QUICKCHECK_TESTS.value='5'", "env.QUICKCHECK_MAX_TESTS='10'",
+                        "env.QUICKCHECK_MIN_TESTS_PASSED='0'", "env.QUICKCHECK_GENERATOR_SIZE.force=true",
+                        "env.TERM='xterm-256color'", "env.COLORTERM='24bit'",
                         "env.NO_COLOR='1'", "env.CLICOLOR.force=false", "env.CLICOLOR_FORCE.value=''",
                         "env.RUST_TEST_NOCAPTURE.value='1'", "env.RUST_BACKTRACE='full'",
                         "env.RUST_LIB_BACKTRACE='0'"):
@@ -276,6 +279,8 @@ class WrapperTests(unittest.TestCase):
         for setting in ("env.NO_COLOR='full'", "env.RUST_TEST_THREADS='0'", "env.RUST_TEST_THREADS=2",
                         "env.RAYON_NUM_THREADS=2", "env.RAYON_NUM_THREADS=''", "env.RAYON_NUM_THREADS='-1'",
                         "env.RAYON_NUM_THREADS='18446744073709551616'", "env.RAYON_NUM_THREADS.relative=true",
+                        "env.QUICKCHECK_TESTS='-1'", "env.QUICKCHECK_TESTS=5", "env.QUICKCHECK_OTHER.force=true",
+                        "env.TERM='../term'", "env.COLORTERM='full'",
                         "env.RUST_BACKTRACE.relative=true", "env.RUST_TEST_NOCAPTURE='full'",
                         "env.RUSTC.force=true", "env.RUSTFLAGS='1'", "env.RUSTLE_BACKEND.value='1'",
                         "env.RUST_BACKTRACE='1'\nenv.RUSTC='1'"):

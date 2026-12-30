@@ -3007,18 +3007,28 @@ panic="immediate-abort"
             '#[test] fn runtime_env() {\n'
             '    assert_eq!(std::env::var("RUST_TEST_THREADS").unwrap(), "1");\n'
             '    assert_eq!(std::env::var("RAYON_NUM_THREADS").unwrap(), "2");\n'
+            '    assert_eq!(std::env::var("TERM").unwrap(), "xterm-256color");\n'
+            '    assert_eq!(option_env!("COLORTERM"), Some("24bit"));\n'
+            '    assert_eq!(env!("QUICKCHECK_TESTS"), std::env::var("QUICKCHECK_TESTS").unwrap());\n'
+            '    println!("count={}", env!("QUICKCHECK_TESTS"));\n'
             '    assert_eq!(std::env::var("RUST_BACKTRACE").unwrap(), "full");\n'
             '    assert_eq!(std::env::var("NO_COLOR").unwrap(), "1");\n'
             '}\n')
         (self.root / "runtime.toml").write_text(
             '[env]\nRUST_TEST_THREADS={value="1",force=true}\nRUST_BACKTRACE="0"\n'
-            'RAYON_NUM_THREADS={value="2",force=true}\nNO_COLOR={value="1",force=true}\n')
+            'RAYON_NUM_THREADS={value="2",force=true}\nNO_COLOR={value="1",force=true}\n'
+            'TERM="dumb"\nCOLORTERM={value="24bit",force=true}\nQUICKCHECK_TESTS={value="5",force=true}\n')
         for python in ("0", "1"):
             with self.subTest(python=python):
-                result = self.invoke("test", "--lib", "--config", "runtime.toml",
-                                     RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=python,
-                                     RUST_TEST_THREADS="2", RAYON_NUM_THREADS="1", RUST_BACKTRACE="full", NO_COLOR="")
-                self.assertIn("1 passed", result.stdout)
+                env = dict(RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=python, RUST_TEST_THREADS="2",
+                           RAYON_NUM_THREADS="1", RUST_BACKTRACE="full", NO_COLOR="", TERM="xterm-256color",
+                           COLORTERM="truecolor", QUICKCHECK_TESTS="9")
+                # Cargo must invalidate env! when the effective value changes.
+                for count, extra in (("5", []), ("7", ['--config=env.QUICKCHECK_TESTS.value="7"'])):
+                    result = self.invoke("test", "--lib", "--config", "runtime.toml", *extra,
+                                         "--", "--no-capture", **env)
+                    self.assertIn("1 passed", result.stdout)
+                    self.assertIn("count=" + count, result.stdout)
 
     def test_docsrs_cfg_and_environment(self):
         self.env.update(RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1")

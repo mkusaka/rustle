@@ -363,6 +363,14 @@ The `env` overrides also support `RUST_TEST_NOCAPTURE` (`"0"` or `"1"`),
 `RUST_BACKTRACE` and `RUST_LIB_BACKTRACE` (`"0"`, `"1"` or `"full"`).
 Use `NO_COLOR`, `CLICOLOR` and `CLICOLOR_FORCE` (`""`, `"0"` or `"1"`) to
 control color in applications that read those variables.
+Use `TERM` for a terminal name such as `xterm-256color` or `dumb`, and
+`COLORTERM` for `"truecolor"`, `"24bit"` or an empty string.
+
+QuickCheck accepts decimal strings for `QUICKCHECK_TESTS`, `QUICKCHECK_MAX_TESTS`,
+`QUICKCHECK_GENERATOR_SIZE` and `QUICKCHECK_MIN_TESTS_PASSED`. For example,
+`cargo rustle test --config 'env.QUICKCHECK_TESTS="500"'` requests 500
+successful checks per property.
+
 Cargo keeps inherited values unless you set `force = true` alongside
 `value` in your config file.
 

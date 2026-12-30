@@ -426,24 +426,26 @@ def inline_config_allowed(text, *, targets_only=False):
     if key == "build.jobs":
         return quoted == "default" or (number is not None and -(2**31) <= number < 2**31 and number != 0)
     if key.startswith("env."):
-        # Cargo handles inheritance for thread counts, test output, backtraces and color.
+        # Check the name before accepting either the value or the force flag.
         name, dot, field = key[4:].partition(".")
-        color = name in ("NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE")
-        pool = name in ("RUST_TEST_THREADS", "RAYON_NUM_THREADS")
-        if not color and not pool and name not in ("RUST_TEST_NOCAPTURE", "RUST_BACKTRACE", "RUST_LIB_BACKTRACE"):
+        if name in ("RUST_TEST_THREADS", "RAYON_NUM_THREADS", "QUICKCHECK_TESTS", "QUICKCHECK_MAX_TESTS",
+                    "QUICKCHECK_MIN_TESTS_PASSED", "QUICKCHECK_GENERATOR_SIZE"):
+            digits = (quoted or "").lstrip("0") or "0"
+            valid = bool(quoted and quoted.isascii() and quoted.isdecimal() and len(digits) <= 20
+                         and int(digits) < 2**64 and (name != "RUST_TEST_THREADS" or digits != "0"))
+        elif name == "TERM":
+            valid = re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]*", quoted or "") is not None
+        elif name == "COLORTERM":
+            valid = quoted in ("", "truecolor", "24bit")
+        elif name in ("NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE"):
+            valid = quoted in ("", "0", "1")
+        elif name in ("RUST_TEST_NOCAPTURE", "RUST_BACKTRACE", "RUST_LIB_BACKTRACE"):
+            valid = quoted in ("0", "1") or (name != "RUST_TEST_NOCAPTURE" and quoted == "full")
+        else:
             return False
         if field == "force":
             return boolean
-        if dot and field != "value":
-            return False
-        if color:
-            return quoted in ("", "0", "1")
-        if pool:
-            if not quoted or not quoted.isascii() or not quoted.isdecimal():
-                return False
-            threads = quoted.lstrip("0") or "0"
-            return len(threads) <= 20 and int(threads) < 2**64 and (name == "RAYON_NUM_THREADS" or threads != "0")
-        return quoted in ("0", "1") or (name != "RUST_TEST_NOCAPTURE" and quoted == "full")
+        return (not dot or field == "value") and valid
     if key in ("build.incremental", "build.analysis.enabled", "build.sbom", "net.offline",
                "unstable.binary-dep-depinfo", "unstable.rustdoc-depinfo") or manifest_setting(key):
         return boolean
