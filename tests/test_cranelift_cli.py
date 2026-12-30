@@ -44,6 +44,7 @@ class WorkspaceSelection(unittest.TestCase):
         arm = "aarch64-unknown-linux-gnu"
         env = {"CARGO_BUILD_TARGET": arm}
         self.assertEqual(parse([], env), [arm])
+        self.assertEqual(parse(["--config", "'build' . 'target' = 'host-tuple'"], env), ["host-tuple"])
         self.assertEqual(parse(["--target=host-tuple"], env), ["host-tuple"])
         self.assertEqual(parse(["--config", "build.target='host-tuple'"], env), ["host-tuple"])
         self.assertEqual(parse(["--config=build.target=['host-tuple']"], env), [arm, "host-tuple"])
@@ -1136,6 +1137,72 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                 for name in ("app/src/lib.rs", "app/tests/roundtrip.rs"):
                     self.assertIn("r#gen", (self.root / name).read_text())
 
+    def checked_targets(self, *args, **env):
+        result = self.invoke("check", "--message-format=json", *args, **env)
+        artifacts = (json.loads(line) for line in result.stdout.splitlines())
+        return {part for row in artifacts if row["reason"] == "compiler-artifact"
+                and row["target"]["name"] == "clif_app" for name in row["filenames"]
+                for part in Path(name).parts if part.endswith("-unknown-linux-gnu")}
+
+    def test_inline_cross_targets(self):
+        self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        # Checking an empty no_core library needs no cross sysroots or linkers.
+        (self.root / "src/main.rs").unlink()
+        (self.root / "src/lib.rs").write_text("#![feature(no_core)]\n#![no_core]\n")
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                targets = self.checked_targets(
+                    "--config", 'build.target=["host-tuple","aarch64-unknown-linux-gnu","riscv64gc-unknown-linux-gnu"]',
+                    RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1")
+                self.assertEqual(targets, {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
+                                           "riscv64gc-unknown-linux-gnu"})
+
+    def test_target_overrides_and_mixed_lists(self):
+        self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        (self.root / "src/main.rs").unlink()
+        (self.root / "src/lib.rs").write_text("#![feature(no_core)]\n#![no_core]\n")
+        config = self.root / ".cargo/config.toml"
+        config.parent.mkdir()
+        foreign = "build.target='thumbv7em-none-eabihf'"
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1")
+                for override in (["--target=host-tuple"], ["--config", "build.target='host-tuple'"]):
+                    selected = self.checked_targets("--config", foreign, *override, **env)
+                    self.assertEqual(selected, {"x86_64-unknown-linux-gnu"})
+                for args in (["--target=host-tuple", "--target", "thumbv7em-none-eabihf"],
+                             ["--config", "build.target=['host-tuple','thumbv7em-none-eabihf']"]):
+                    failed = self.invoke("check", *args, ok=False, **env)
+                    self.assertTrue("unsupported target" in failed.stderr)
+                config.write_text('[build]\ntarget=["aarch64-unknown-linux-gnu"]\n')
+                selected = self.checked_targets(
+                    "--config", """'build' . "target" = ['riscv64gc-unknown-linux-gnu']""",
+                    "--config=build.target=['host-tuple']", **env)
+                self.assertEqual(selected, {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
+                                            "riscv64gc-unknown-linux-gnu"})
+                config.unlink()
+
+    def test_configured_target_precedence(self):
+        self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        config = self.root / ".cargo/config.toml"
+        config.parent.mkdir()
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1")
+                config.write_text('[build]\ntarget=["host-tuple","unsupported"]\n')
+                failed = self.invoke("check", ok=False, **env)
+                self.assertTrue("unsupported target" in failed.stderr)
+                self.invoke("check", "--target=host-tuple", **env)
+                config.write_text('[build]\ntarget="aarch64-unknown-linux-gnu"\n')
+                selected = self.checked_targets("--config", 'build.target="host-tuple"', **env)
+                self.assertEqual(selected, {"x86_64-unknown-linux-gnu"})
+                config.unlink()
+                failed = self.invoke("check", CARGO_BUILD_TARGET="unsupported", ok=False, **env)
+                self.assertTrue("unsupported target" in failed.stderr)
+
     def test_cargo_host_tuple(self):
         self.require_clif()
         (self.root / "build.rs").write_text(
@@ -1175,6 +1242,8 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
             for value in (
                 "build.jobs=2", "extra.toml", "../settings", 'build.target-dir="wrong"',
                 'build.target="other"', 'build.rustc-wrapper="other"',
+                'build.target="foo-bar.json"', '"build.target"="host-tuple"',
+                'build . "target" = "host-tuple" # comment',
                 'build.target=["x86_64-unknown-linux-gnu","other"]',
                 'build.target=["x86_64-unknown-linux-gnu"]\nbuild.rustc="other"',
                 'target.x86_64-unknown-linux-gnu.linker="other"', 'build.rustflags=["-Clto"]',
@@ -1711,9 +1780,17 @@ fn main() { assert_eq!(answer(), 42); }
                 missing = self.invoke(*report, "--id", "999", ok=False, **env)
                 self.assertTrue("report with ID 999" in missing.stderr)
                 cross = "--target=aarch64-unknown-linux-gnu"
-                for flags in ([cross], [cross, "--target", "host-tuple"]):
+                for flags in ([cross], [cross, "--target", "host-tuple"],
+                              ["--config", "build.target='riscv64gc-unknown-linux-gnu'"],
+                              ["--config=build.target=['host-tuple','aarch64-unknown-linux-gnu']"]):
                     other = self.invoke(*report, *flags, ok=False, **env)
                     self.assertTrue("no reports" in other.stderr)
+                config = self.root / ".cargo/config.toml"
+                config.parent.mkdir(exist_ok=True)
+                config.write_text('[build]\ntarget=["host-tuple","riscv64gc-unknown-linux-gnu"]\n')
+                other = self.invoke(*report, ok=False, **env)
+                self.assertTrue("no reports" in other.stderr)
+                config.unlink()
 
     def test_check_all_targets(self):
         self.require_clif()

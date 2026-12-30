@@ -52,6 +52,20 @@ fn unquote(value: &str) -> Option<&str> {
         .or_else(|| value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
 }
 
+// Only the two known TOML key segments are accepted, with optional
+// quotes and horizontal whitespace around the dot.
+pub(crate) fn target_assignment(text: &str) -> bool {
+    let Some((key, _)) = text.split_once('=') else {
+        return false;
+    };
+    key.split('.')
+        .map(|part| {
+            let part = part.trim_matches([' ', '\t']);
+            unquote(part).unwrap_or(part)
+        })
+        .eq(["build", "target"])
+}
+
 // Target triples contain neither commas nor escapes. Reject empty entries
 // and extra assignments before handing an inline override to Cargo.
 pub(crate) fn targets(value: &str) -> Option<Vec<&str>> {
@@ -70,8 +84,9 @@ pub(crate) fn targets(value: &str) -> Option<Vec<&str>> {
         .split(',')
         .map(|item| {
             let target = unquote(item.trim_matches([' ', '\t']))?;
-            (crate::CARGO_HOST_TARGETS.contains(&target) || crate::cross_linker(target).is_some())
-                .then_some(target)
+            // --target or a later scalar can override a target. target_set
+            // verifies backend support after Cargo's precedence rules.
+            (target.contains('-') && target.split('-').all(bare_name)).then_some(target)
         })
         .collect()
 }
@@ -92,7 +107,7 @@ fn allowed(text: &str) -> bool {
     match key.as_slice() {
         ["build", "build-dir" | "target-dir"] => quoted
             .is_some_and(|path| !path.is_empty() && !path.contains(['\n', '\r', '\\', '\'', '"'])),
-        ["build", "target"] => targets(value).is_some(),
+        _ if target_assignment(text) => targets(value).is_some(),
         ["target", target, "linker"] if *target == crate::TARGET => quoted == Some("gcc"),
         ["target", target, "linker"] => {
             crate::cross_linker(target).is_some_and(|linker| quoted == Some(linker))
@@ -184,6 +199,7 @@ mod tests {
             "build.target='aarch64-unknown-linux-gnu'",
             "build.target=['host-tuple', 'riscv64gc-unknown-linux-gnu', ]",
             r#"build.target = [ "x86_64-unknown-linux-gnu", ]"#,
+            r#"'build' . "target" = 'thumbv7em-none-eabihf'"#,
             "build.jobs=-1",
             "build.jobs='default'",
             "net.retry=0",
@@ -221,6 +237,10 @@ mod tests {
             "config.toml",
             "build.target='other'",
             "build.target=[]",
+            "build.target='foo-bar.json'",
+            "build.target=['thumbv7em-none-eabihf','bad/name']",
+            "'build.target'='x86_64-unknown-linux-gnu'",
+            "build . 'target' = 'x86_64-unknown-linux-gnu' # comment",
             "build.target=['host-tuple',,'host-tuple']",
             "build.target=['host-tuple',,]",
             "build.target='host-tuple','aarch64-unknown-linux-gnu'",

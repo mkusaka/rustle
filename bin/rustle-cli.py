@@ -69,6 +69,13 @@ def option(args, name):
     return next(option_values(args, name), None)
 
 
+def target_assignment(text):
+    key, sep, _ = text.partition("=")
+    parts = [part.strip(" \t") for part in key.split(".")]
+    return bool(sep) and len(parts) == 2 and all(
+        part in (name, f"'{name}'", f'"{name}"') for part, name in zip(parts, ("build", "target")))
+
+
 def inline_targets(value):
     value = value.strip(" \t")
     if value.startswith("[") and value.endswith("]"):
@@ -78,7 +85,7 @@ def inline_targets(value):
     result = []
     for item in items:
         item = item.strip(" \t")
-        if item not in (f"{q}{target}{q}" for q in ("'", '"') for target in (*CARGO_HOST_TARGETS, *CROSS_LINKERS)):
+        if not re.fullmatch(r"""(["'])[a-zA-Z0-9_]+(?:-[a-zA-Z0-9_]+)+\1""", item):
             return None
         result.append(item[1:-1])
     return result
@@ -136,8 +143,8 @@ def cargo_targets(flags, env):
         return targets
     targets = project_targets(Path.cwd(), env)
     for config in option_values(flags, "--config"):
-        key, _, value = config.partition("=")
-        if key.strip(" \t") == "build.target":
+        if target_assignment(config):
+            value = config.partition("=")[2]
             values = inline_targets(value)
             if not values:
                 raise Error("unsupported inline --config override for Cranelift")
@@ -155,7 +162,7 @@ def inline_config_allowed(text, *, targets_only=False):
     number = int(value) if re.fullmatch(r"[+-]?(?:0|[1-9][0-9]{0,9})", value) else None
     if key in ("build.build-dir", "build.target-dir"):
         return bool(quoted) and not any(char in quoted for char in "\n\r\\'\"")
-    if key == "build.target":
+    if target_assignment(text):
         items = inline_targets(value)
         return bool(items) and (not targets_only or all(item in CARGO_HOST_TARGETS for item in items))
     if key == f"target.{TARGET}.linker":

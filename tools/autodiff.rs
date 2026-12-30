@@ -4,6 +4,7 @@ mod counters;
 mod loops;
 mod reductions;
 mod stores;
+mod hessian;
 
 use crate::prelude::*;
 use rustc_ast::expand::autodiff_attrs::DiffActivity;
@@ -2128,6 +2129,16 @@ pub(super) fn differentiate<'tcx>(
     let active_count = attrs.input_activity.iter().filter(|a| **a == active).count();
     let duplicated = attrs.input_activity.iter().filter(|a| **a == Duplicated).count();
     let width = attrs.width as usize;
+    if attrs.mode.is_fwd() && width == 1 && attrs.ret_activity == DiffActivity::None
+        && attrs.input_activity.iter().copied().eq([Dual; 4]) && ret.layout().ty.is_unit()
+        && matches!(tuple.layout().ty.kind(), ty::Tuple(fields) if fields.len() == 8
+            && matches!(*fields[2].kind(), ty::Ref(_, a, m) if m.is_mut() && matches!(a.kind(), ty::Array(..))))
+    {
+        let instance = primal(fx, source).unwrap_or_else(|| fail("expected a known primal function"));
+        hessian::forward_reverse(fx, instance, tuple)
+            .unwrap_or_else(|| fail("unsupported forward-over-reverse wrapper"));
+        return;
+    }
     if attrs.mode.is_fwd() && (1..=16).contains(&width) && attrs.ret_activity == DiffActivity::None
         && ret.layout().ty.is_unit() && attrs.input_activity.len() == 2
         && attrs.input_activity[0] == attrs.input_activity[1]

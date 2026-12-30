@@ -762,8 +762,8 @@ fn configured_targets<'a>(
 ) -> Result<(bool, std::collections::BTreeSet<String>)> {
     let mut targets: Vec<&str> = default.into_iter().collect();
     for config in configs {
-        if let Some((key, value)) = config.split_once('=')
-            && key.trim_matches([' ', '\t']) == "build.target"
+        if let Some((_, value)) = config.split_once('=')
+            && inline_config::target_assignment(config)
         {
             let values = inline_config::targets(value)
                 .ok_or("unsupported inline --config override for Cranelift")?;
@@ -1749,6 +1749,13 @@ mod tests {
             (true, cross)
         );
         assert!(configured_targets(&[], Some("other")).is_err());
+        let foreign = "build.target='thumbv7em-none-eabihf'";
+        let quoted_host = r#"'build' . "target" = 'host-tuple'"#;
+        assert!(configured_targets(&[host, foreign], None).is_err());
+        assert_eq!(
+            configured_targets(&[foreign, quoted_host], None).unwrap(),
+            (true, Default::default())
+        );
     }
 
     #[test]

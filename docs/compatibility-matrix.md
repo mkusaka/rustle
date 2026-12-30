@@ -308,6 +308,13 @@ each object into a shared library with text relocations forbidden.
 It also checks integer codegen and the floating-point diagnostic on
 bare-metal s390x. These are compile and link checks only.
 
+For execution, run `python3 tools/test-s390x-calls.py "$root/bin/rustc" "$plugin"`
+with GNU s390x binutils and qemu-s390x. The Linux test passes seven
+integers interleaved with seven doubles across the register and stack
+boundary. An assembler entry point checks each returned argument.
+Both mixed compiler directions and both same-compiler controls pass
+at optimization levels 0 and 3. This fixture needs no target sysroot.
+
 Run `python3 tools/test-x64-aggregate.py "$root/bin/rustc" "$plugin"`
 with Unicorn to exercise C aggregate calls and returns on Linux,
 Darwin and Windows. On Darwin, x86-64 C calls use a local

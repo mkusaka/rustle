@@ -251,6 +251,8 @@ when using `--manifest-path`. Target arrays combine across files and includes.
 Use either host spelling, `aarch64-unknown-linux-gnu` or `riscv64gc-unknown-linux-gnu` as a
 string or an array. For example, to build for both the host and AArch64,
 pass `--config 'build.target=["host-tuple","aarch64-unknown-linux-gnu"]'`.
+A later scalar assignment can replace an earlier scalar. Rustle checks
+backend support for every effective target after applying these overrides.
 Cross-compilation uses Cranelift alone and requires a target toolchain.
 
 Other supported keys are `build.jobs`, `build.incremental`, `build.target-dir`, `build.build-dir`, `net.offline`, `net.retry`
@@ -591,6 +593,16 @@ direction after that output. On normal return, assignments replace the
 primal value and its tangents. Reading the output first includes its old
 value and tangents in the computation. A branch with no assignment
 preserves them.
+
+Forward-over-reverse supports one Hessian-vector product for a primal
+that reads a fixed array of 1–32 floats and assigns one scalar output.
+The reverse macro uses `Duplicated, Duplicated`. Its enclosing forward
+function must pass all four arguments directly to the generated reverse
+function and do nothing else. The forward macro uses four `Dual` inputs.
+With output seed `s`, seed tangent `ds` and direction `v`, the gradient
+accumulates `s ∇f` and its tangent accumulates `ds ∇f + s H v`. Both seeds
+are cleared. This path accepts fixed indices, copies, constants, addition,
+subtraction and multiplication in straight-line code up to 1,024 nodes.
 
 A forward function of the form `fn f(x: &[f32], y: &mut [f32])` (also
 `f64`) can write fixed indices of `y` using scalar arithmetic on fixed

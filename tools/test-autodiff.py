@@ -861,7 +861,31 @@ fn outer_tangent(x: f64, seed: f64) -> f64 {
     dnested(x, seed)
 }
 
+#[autodiff_reverse(rpoly_hessian, Duplicated, Duplicated)]
+fn poly_hessian(x: &[f32; 2], y: &mut f32) {
+    *y = x[0] * x[0] * x[1] + x[0] * x[1] - 2. * x[1];
+}
+
+#[autodiff_forward(hpoly_hessian, Dual, Dual, Dual, Dual)]
+fn pullback(x: &[f32; 2], g: &mut [f32; 2], y: &mut f32, seed: &mut f32) {
+    rpoly_hessian(x, g, y, seed);
+}
+
 fn main() {
+    // At (2,3), gradient = (15,4), Hessian = [[6,5],[5,0]].
+    // For v = (3,-2), H v = (8,15). Include nonzero s, ds, g and dg.
+    let (mut y, mut dy, mut seed, mut dseed) = (f32::NAN, f32::NAN, 2., -1.);
+    let (mut g, mut dg) = ([1., 2.], [-1., 3.]);
+    hpoly_hessian(&[2., 3.], &[3., -2.], &mut g, &mut dg,
+                  &mut y, &mut dy, &mut seed, &mut dseed);
+    assert_eq!((y, dy, seed, dseed), (12., 37., 0., 0.));
+    assert_eq!((g, dg), ([31., 10.], [0., 29.]));
+    // Zero seed still propagates the seed tangent times the gradient.
+    dseed = 2.;
+    hpoly_hessian(&[2., 3.], &[0., 0.], &mut g, &mut dg,
+                  &mut y, &mut dy, &mut seed, &mut dseed);
+    assert_eq!((y, dy, seed, dseed), (12., 0., 0., 0.));
+    assert_eq!((g, dg), ([31., 10.], [30., 37.]));
     assert_eq!(outer_tangent(3.14, 1.), 6.28);
     assert_eq!(outer_tangent(-2., 3.), -12.);
     assert_eq!(outer_tangent(5., 0.), 0.);
@@ -1344,6 +1368,17 @@ fn main() {
     assert_eq!(dlinear(black_box(3.), 4., 0.5), (12., 1.5));
     assert_eq!(dbias(black_box(4.), 1., 3.), (3., 0.));
 }
+"""
+MODIFIED_PULLBACK = HEADER + """
+#[autodiff_reverse(df, Duplicated, Duplicated)]
+fn f(x: &[f64; 2], out: &mut f64) { *out = x[0] * x[1]; }
+#[autodiff_forward(h, Dual, Dual, Dual, Dual)]
+fn wrap(x: &[f64; 2], g: &mut [f64; 2], y: &mut f64, s: &mut f64) {
+    df(x, g, y, s);
+    *y += 1.;
+}
+fn main() { h(&[2.; 2], &[3.; 2], &mut [0.; 2], &mut [0.; 2],
+              &mut 0., &mut 0., &mut 1., &mut 0.); }
 """
 # Object-only failure case. Never execute this incompatible function ABI.
 MISMATCHED_POINTER = HEADER + """
@@ -1866,7 +1901,7 @@ with tempfile.TemporaryDirectory() as directory:
                 raise SystemExit(f"Incorrect cross-crate autodiff result at level {opt}")
 
     for opt in ("0", "3"):
-        for name, source in (("pointer signature", MISMATCHED_POINTER), ("pointer parameter", POINTER_ARG), ("pointer reassignment", REASSIGNED), ("output read", READ_OUTPUT), ("packed value", PACKED_VALUE), ("float bits", FLOAT_BITS), ("opaque map", OPAQUE_MAP), ("quad remainder", QUAD_REMAINDER), ("header product", HEADER_PRODUCT), ("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array control", ARRAY_CONTROL), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
+        for name, source in (("extra pullback write", MODIFIED_PULLBACK), ("pointer signature", MISMATCHED_POINTER), ("pointer parameter", POINTER_ARG), ("pointer reassignment", REASSIGNED), ("output read", READ_OUTPUT), ("packed value", PACKED_VALUE), ("float bits", FLOAT_BITS), ("opaque map", OPAQUE_MAP), ("quad remainder", QUAD_REMAINDER), ("header product", HEADER_PRODUCT), ("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array control", ARRAY_CONTROL), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
                              ("mutating copy", MUTATING_COPY)):
             result = subprocess.run([*cmd, enable, "-Copt-level=" + opt, "--emit=obj", "-"],
                                     env=env, cwd=directory, text=True, input=source, capture_output=True)
