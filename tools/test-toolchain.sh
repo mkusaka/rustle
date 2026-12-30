@@ -62,6 +62,10 @@ proxy() {
     grep -Eq '^[[:space:]]+vendor[[:space:]]' commands
     proxy --offline new --vcs none hello
     test -s hello/src/main.rs
+    proxy --offline install --path hello --root "$tmp/local prefix" >install-out 2>install-log
+    grep -Fq '"backend":"cranelift"' install-log
+    grep -Fq '"llvm":false' install-log
+    "$tmp/local prefix/bin/hello" | grep -Fxq 'Hello, world!'
     mkdir library
     proxy --offline init --lib --vcs none library
     test -s library/src/lib.rs
@@ -78,10 +82,14 @@ proxy() {
     grep -Fq '"llvm_items":0' package-log
     cd hello
     proxy --offline generate-lockfile
+    proxy --offline info hello >info-log
+    grep -Fxq hello info-log
+    proxy --offline -Zunstable-options --config build.jobs=2 rustle config get build.jobs >config-log
+    grep -Fxq "build.jobs = 2" config-log
     proxy --offline pkgid | grep -Fq 'hello'
     proxy --offline add --path ../library 2>add-log
     grep -q '^library =' Cargo.toml
-    proxy --offline update -p library 2>update-log
+    proxy --offline rustle update -p library 2>update-log
     grep -Fxq 'name = "library"' Cargo.lock
     proxy --offline remove library 2>remove-log
     if grep -q '^library =' Cargo.toml; then exit 1; fi

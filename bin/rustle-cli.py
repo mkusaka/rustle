@@ -24,6 +24,7 @@ cargo [+toolchain] rustle check [Cargo arguments] (Cranelift only)
 cargo [+toolchain] rustle fix [Cargo arguments] (Cranelift only)
 cargo [+toolchain] rustle clippy [Cargo arguments] [-- lint flags] (matching Clippy only)
 cargo [+toolchain] rustle doc [Cargo arguments] (Cranelift only)
+cargo [+toolchain] rustle install --path DIR [Cargo arguments] (Cranelift only)
 cargo [+toolchain] rustle package [Cargo arguments] (Cranelift only)
 cargo [+toolchain] rustle report future-incompatibilities [Cargo arguments]
 cargo [+toolchain] rustle rustc [Cargo arguments] [-- rustc arguments] (Cranelift only)
@@ -33,6 +34,8 @@ cargo [+toolchain] rustle bench [Cargo arguments] [-- benchmark arguments] (Cran
 cargo [+toolchain] rustle nextest run [nextest arguments] (Cranelift only)
 cargo [+toolchain] rustle watch [--run | --run-tests] [Cargo arguments]
 cargo [+toolchain] rustle (metadata|locate-project|tree|pkgid|vendor|fetch|generate-lockfile) [Cargo arguments]
+cargo [+toolchain] rustle (info|config|read-manifest|verify-project) [Cargo arguments]
+cargo [+toolchain] rustle (new|init|add|remove|rm|update) [Cargo arguments]
 cargo [+toolchain] rustle doctor
 cargo [+toolchain] rustle daemon start|status|stop
 
@@ -167,11 +170,11 @@ def project_targets(cwd, env):
     return targets
 
 
-def cargo_targets(flags, env):
+def cargo_targets(flags, env, cwd=None):
     targets = list(option_values(flags, "--target"))
     if targets:
         return targets
-    targets = project_targets(Path.cwd(), env)
+    targets = project_targets(cwd or Path.cwd(), env)
     for config in option_values(flags, "--config"):
         if target_assignment(config):
             value = config.partition("=")[2]
@@ -880,10 +883,10 @@ def wrapper(args):
     os.execvp(rustc, [rustc, *flags])
 
 
-def output(*cmd, env=None):
+def output(*cmd, env=None, cwd=None):
     import subprocess
 
-    return subprocess.check_output(cmd, env=env).decode().strip()
+    return subprocess.check_output(cmd, env=env, cwd=cwd).decode().strip()
 
 
 def file_identity(path):
@@ -1211,22 +1214,28 @@ def classify_bare(metadata, flags, *, running=False):
     return found and not hosted, found and (hosted or library)
 
 
-def profile_inputs(env, metadata):
-    # Cargo resolves relative rustflags paths from each package directory.
-    # Follow explicitly selected inputs even under target/ or outside the tree.
-    for name in ("CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS",
-                 "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS"):
-        if name in env:
-            separator = "\x1f" if name.startswith("CARGO_ENCODED_") else " "
-            break
+def profile_inputs(env, metadata, targets=()):
+    # Global flags override every target. Resolve Cargo's build fallback
+    # separately for each target in a multi-target watch.
+    if "CARGO_ENCODED_RUSTFLAGS" in env:
+        groups = [env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")]
+    elif "RUSTFLAGS" in env:
+        groups = [env["RUSTFLAGS"].split(" ")]
     else:
-        return set()
+        groups = []
+        for target in targets or [TARGET]:
+            if target == "host-tuple":
+                target = TARGET
+            key = "CARGO_TARGET_" + target.upper().replace("-", "_") + "_RUSTFLAGS"
+            groups.append(env.get(key, env.get("CARGO_BUILD_RUSTFLAGS", "")).split(" "))
+    # Relative paths are resolved from each Cargo package directory.
     paths = set()
-    for path in profile_args(filter(None, env[name].split(separator))):
-        if path.is_absolute():
-            paths.add(path)
-        else:
-            paths.update(Path(p["manifest_path"]).parent / path for p in metadata["packages"])
+    for group in groups:
+        for path in profile_args(filter(None, group)):
+            if path.is_absolute():
+                paths.add(path)
+            else:
+                paths.update(Path(p["manifest_path"]).parent / path for p in metadata["packages"])
     return paths
 
 
@@ -1392,6 +1401,18 @@ def plan(command, args, env, watch_inputs=None):
     nextest = command == "nextest"
     testing = command in ("test", "bench") or nextest or retest
 
+    # Cargo install --path discovers configuration in the package directory.
+    # Keep Cargo's original cwd for relative --root and --target-dir arguments.
+    install_dir = None
+    if command == "install":
+        paths = list(option_values(flags, "--path"))
+        if len(paths) != 1 or not paths[0] or any(
+                f.partition("=")[0] in ("--git", "--index", "--registry") for f in flags):
+            raise Error("rustle install requires a single local --path")
+        install_dir = Path(paths[0]).resolve()
+        if not (install_dir / "Cargo.toml").is_file():
+            raise Error("expected Cargo.toml in install --path directory")
+
     def workspace_metadata():
         cargo = env.get("CARGO") or "cargo"
         manifest = manifest_path(flags)
@@ -1400,19 +1421,25 @@ def plan(command, args, env, watch_inputs=None):
         # follows that override or has its own value in the config file.
         probe = dict(env, CARGO_TARGET_DIR=target_dir) if target_dir else env
         unstable = ["-Zbindeps"] if bindeps(flags) else []
+        if install_dir:
+            probe = probe.copy()
+            for key in ("CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
+                if probe.get(key):
+                    probe[key] = str(Path(probe[key]).absolute())
         return json.loads(output(cargo, "metadata", *unstable, "--format-version=1", "--no-deps",
-                                 *(["--manifest-path", manifest] if manifest else []), *configs, env=probe))
+                                 *(["--manifest-path", manifest] if manifest else []), *configs,
+                                 env=probe, cwd=install_dir))
 
-    targets = cargo_targets(flags, env)
+    targets = cargo_targets(flags, env, install_dir)
     if any(t not in (*CARGO_HOST_TARGETS, *CROSS_LINKERS) for t in targets):
         raise Error("unsupported target; expected " + ", ".join((TARGET, *CROSS_LINKERS)))
     if any(t in CROSS_LINKERS for t in targets):
         if (bridge or requested not in ("", "auto", "cranelift")
                 or command not in ("build", "check", "rustc", "run", "test", "doc", "rustdoc",
-                                   "report", "bench", "fix", "package", "clippy", "nextest", "watch")
+                                   "report", "bench", "fix", "install", "package", "clippy", "nextest", "watch")
                 or env.get("RUSTLE_MODE") == "daemon" or env.get("RUSTLE_CLIF_ONLY") == "0"):
             raise Error("Cross-compilation requires a oneshot Cranelift-only build, check, run, test, "
-                        "bench, fix, package, clippy, nextest run, non-resident watch, doc, rustdoc, report or rustc")
+                        "bench, fix, install, package, clippy, nextest run, non-resident watch, doc, rustdoc, report or rustc")
         requested = env["RUSTLE_ENGINE"] = "cranelift"
         env.setdefault("RUSTLE_CLIF_ONLY", "1")
         env.pop("RUSTLE_MIR_ADAPTER", None)
@@ -1427,7 +1454,7 @@ def plan(command, args, env, watch_inputs=None):
             requested = env["RUSTLE_ENGINE"] = "cranelift"
         else:
             requested = env["RUSTLE_ENGINE"] = "rattle"
-    if command in ("bench", "check", "fix", "clippy", "doc", "package", "rustc", "rustdoc") and requested != "cranelift":
+    if command in ("bench", "check", "fix", "clippy", "doc", "install", "package", "rustc", "rustdoc") and requested != "cranelift":
         raise Error(f"use RUSTLE_ENGINE=cranelift with cargo rustle {command}")
     if nextest:
         if requested != "cranelift" or flags[:1] != ["run"]:
@@ -1512,7 +1539,7 @@ def plan(command, args, env, watch_inputs=None):
     if command == "rustc":
         check_clif_flags(tail[1:], env)
     if watch_inputs is not None and requested == "cranelift":
-        watch_inputs.update(profile_inputs(env, metadata))
+        watch_inputs.update(profile_inputs(env, metadata, targets))
     base = target_dir or metadata["target_directory"]
     if "--target-dir" in flags:
         index = flags.index("--target-dir")
@@ -1685,10 +1712,13 @@ def main(args):
         print(USAGE)
         return
     command, *rest = args
-    command = {"b": "build", "c": "check", "d": "doc", "r": "run", "t": "test"}.get(command, command)
+    command = {"b": "build", "c": "check", "d": "doc", "r": "run", "t": "test",
+               "rm": "remove"}.get(command, command)
     env = os.environ.copy()
     installed_defaults(env)
-    if command in ("metadata", "locate-project", "tree", "pkgid", "vendor", "fetch", "generate-lockfile"):
+    if command in ("metadata", "locate-project", "tree", "pkgid", "vendor", "fetch", "generate-lockfile",
+                   "info", "config", "read-manifest", "verify-project",
+                   "new", "init", "add", "remove", "update"):
         cargo = env.get("CARGO") or "cargo"
         os.execvpe(cargo, [cargo, command, *rest], env)
     if command == "doctor":
@@ -1698,7 +1728,7 @@ def main(args):
     if command == "daemon" and rest in (["start"], ["status"], ["stop"]):
         driver = env.get("RUSTLE_DRIVER", str(ROOT / "bin/rustle-driver"))
         os.execvp(driver, [driver, command, *rest])
-    if command not in ("build", "check", "fix", "clippy", "doc", "package", "rustc", "rustdoc", "run", "watch", "test", "bench", "nextest", "report"):
+    if command not in ("build", "check", "fix", "clippy", "doc", "install", "package", "rustc", "rustdoc", "run", "watch", "test", "bench", "nextest", "report"):
         raise Error(f"unsupported command {command}; see cargo rustle help")
     inputs = set() if command == "watch" else None
     cmd, root, target = plan(command, rest, env, inputs)

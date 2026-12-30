@@ -910,13 +910,22 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     let command = &args[usize::from(external)..];
     // Resolve Cargo's built-in aliases before applying command-specific checks.
     let action = match command.first().map(String::as_str) {
-        // Workspace queries and dependency preparation use Cargo's unmodified view of the project.
+        // Workspace queries and project edits use Cargo's unmodified view of the project.
         // Keep this list limited to built-ins that do not compile targets.
         Some(
             "metadata" | "locate-project" | "tree" | "pkgid" | "vendor" | "fetch"
-            | "generate-lockfile",
+            | "generate-lockfile" | "info" | "config" | "read-manifest" | "verify-project" | "new"
+            | "init" | "add" | "remove" | "update",
         ) => {
             return Err(query_cargo()?.args(command).exec().into());
+        }
+        // Resolve the built-in alias before Cargo can look up a user alias.
+        Some("rm") => {
+            return Err(query_cargo()?
+                .arg("remove")
+                .args(&command[1..])
+                .exec()
+                .into());
         }
         Some("b") => "build",
         Some("c") => "check",
@@ -1593,7 +1602,11 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     if watching {
         let manifest = project_manifest(flags)?.canonicalize()?;
         let profiles = if clif {
-            watch::profile_inputs(&manifest, &configs, flags, workspace.as_ref())?
+            let targets = (host_target || !cross)
+                .then_some(TARGET)
+                .into_iter()
+                .chain(cross_targets.iter().map(String::as_str));
+            watch::profile_inputs(&manifest, &configs, flags, workspace.as_ref(), targets)?
         } else {
             Vec::new()
         };

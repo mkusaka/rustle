@@ -72,6 +72,7 @@ for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py
 done
 "$repo/tools/test-cross-targets.sh"
 "$repo/tools/test-cross-tools.sh"
+bash "$repo/tools/test-cross-install.sh"
 "$repo/tools/test-cross-nextest.sh"
 python3 "$repo/tools/test-cross-watch.py"
 "$repo/tools/test-cross-build-std.sh" "$root"

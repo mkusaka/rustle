@@ -43,25 +43,35 @@ fn parse_profiles<'a>(args: &mut impl Iterator<Item = &'a str>) -> Vec<PathBuf> 
     paths
 }
 
-pub fn profile_inputs(
+fn profile_env<'a>(
+    targets: impl IntoIterator<Item = &'a str>,
+    get: impl Fn(&str) -> Option<String>,
+) -> Vec<PathBuf> {
+    for (name, sep) in [("CARGO_ENCODED_RUSTFLAGS", '\x1f'), ("RUSTFLAGS", ' ')] {
+        if let Some(flags) = get(name) {
+            return profile_flags(&flags, sep);
+        }
+    }
+    let mut paths = Vec::new();
+    for target in targets {
+        let key = target.replace('-', "_").to_ascii_uppercase();
+        if let Some(flags) =
+            get(&format!("CARGO_TARGET_{key}_RUSTFLAGS")).or_else(|| get("CARGO_BUILD_RUSTFLAGS"))
+        {
+            paths.extend(profile_flags(&flags, ' '));
+        }
+    }
+    paths
+}
+
+pub fn profile_inputs<'a>(
     manifest: &Path,
     configs: &[&str],
     flags: &[String],
     workspace: Option<&serde_json::Value>,
+    targets: impl IntoIterator<Item = &'a str>,
 ) -> Result<Vec<PathBuf>> {
-    let variables = [
-        ("CARGO_ENCODED_RUSTFLAGS", '\x1f'),
-        ("RUSTFLAGS", ' '),
-        ("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", ' '),
-        ("CARGO_BUILD_RUSTFLAGS", ' '),
-    ];
-    let mut paths = Vec::new();
-    for (name, sep) in variables {
-        if let Ok(flags) = std::env::var(name) {
-            paths = profile_flags(&flags, sep);
-            break;
-        }
-    }
+    let mut paths = profile_env(targets, |name| std::env::var(name).ok());
     if paths.iter().any(|p| p.is_relative()) {
         let data;
         let workspace = match workspace {
@@ -421,6 +431,27 @@ pub fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_inputs_respect_each_target_and_precedence() {
+        let targets = [crate::ARM64, crate::RV64];
+        let local = |name: &str| match name {
+            "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS" => Some("-Cprofile-use=arm".into()),
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS" => Some("-Cprofile-use=x86".into()),
+            "CARGO_BUILD_RUSTFLAGS" => Some("-Cprofile-sample-use=fallback".into()),
+            _ => None,
+        };
+        assert_eq!(
+            profile_env(targets, local),
+            [PathBuf::from("arm"), PathBuf::from("fallback")]
+        );
+        let global = |name: &str| match name {
+            "CARGO_ENCODED_RUSTFLAGS" => Some("-C\x1fprofile-use=all".into()),
+            "RUSTFLAGS" => Some("-Cprofile-use=ignored".into()),
+            _ => local(name),
+        };
+        assert_eq!(profile_env(targets, global), [PathBuf::from("all")]);
+    }
 
     #[test]
     fn qemu_must_be_running_a_guest_from_this_build() -> io::Result<()> {

@@ -38,6 +38,11 @@ class ProjectQueries(unittest.TestCase):
             for args in (
                 ("metadata", "--locked", "--format-version=1", "--no-deps",
                  "--config", 'build.target-dir="custom directory"'),
+                ("info", "app"),
+                ("config", "get", "-Zunstable-options", "--config", "build.jobs=2",
+                 "--format=json", "build.jobs"),
+                ("read-manifest", "--manifest-path", "../Cargo.toml"),
+                ("verify-project",),
                 ("locate-project", "--workspace", "--message-format=plain"),
                 ("tree", "--locked", "--edges", "normal", "-p", "app"),
                 ("pkgid", "--locked", "--manifest-path", "../Cargo.toml", "-p", "lib"),
@@ -54,3 +59,29 @@ class ProjectQueries(unittest.TestCase):
                         if reference.returncode:
                             self.assertIn(b"missing", actual.stderr)
             self.assertFalse((root / "target/rustle").exists())
+
+    def test_project_edits_without_backend(self):
+        for python in ("0", "1"):
+            with self.subTest(python=python), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                env = {key: value for key, value in os.environ.items()
+                       if not key.startswith(("RUSTLE_", "CARGO_BUILD_", "RUSTC", "RUSTDOC"))
+                       and key not in ("CARGO_TARGET_DIR", "CARGO", "RUSTFLAGS")}
+                env.update(PATH=str(ROOT / "bin") + os.pathsep + env["PATH"], RUSTLE_PYTHON=python,
+                           RUSTLE_BACKEND=str(root / "absent.so"), CARGO_ALIAS_RM="build")
+
+                def invoke(*args):
+                    subprocess.run(["cargo", TOOLCHAIN, "rustle", *args, "--offline"],
+                                   env=env, cwd=root, check=True, capture_output=True, timeout=30)
+
+                invoke("new", "--vcs=none", "app")
+                (root / "lib").mkdir()
+                invoke("init", "--lib", "--vcs=none", "lib")
+                manifest = root / "app/Cargo.toml"
+                invoke("add", "--manifest-path", str(manifest), "--path", "lib")
+                self.assertIn("lib =", manifest.read_text())
+                invoke("update", "--manifest-path", str(manifest), "-p", "lib")
+                self.assertIn('name = "lib"', (root / "app/Cargo.lock").read_text())
+                invoke("rm", "--manifest-path", str(manifest), "lib")
+                self.assertNotIn("lib =", manifest.read_text())
+                self.assertFalse((root / "app/target").exists())

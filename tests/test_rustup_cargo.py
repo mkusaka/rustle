@@ -56,23 +56,36 @@ class RustupCargo(unittest.TestCase):
                          ["cargo", "--locked", "vendor", "offline sources"])
         self.assertEqual(self.invoke("--list"), ["cargo", "--list"])
 
-    def test_fix_diagnoses_wrapper_before_activation(self):
-        for key in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
-                    "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"):
-            with self.subTest(key=key):
-                result = subprocess.run([self.shim, "--offline", "rustle", "fix"],
-                                        env={**os.environ, key: "wrapper"}, capture_output=True, text=True)
-                self.assertEqual(result.returncode, 2)
-                self.assertIn(key, result.stderr)
-                self.assertFalse(result.stdout)
+    def test_install_routes(self):
+        for prefix in ([], ["rustle"]):
+            args = ["--path", "local project", "--root", "install prefix"]
+            self.assertEqual(self.invoke("--offline", *prefix, "install", *args),
+                             ["cargo-rustle", "rustle", "install", "--offline", *args])
+
+    def test_mutations_diagnose_wrapper_before_activation(self):
+        for command in ("fix", "install"):
+            for key in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
+                        "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"):
+                with self.subTest(command=command, key=key):
+                    result = subprocess.run([self.shim, "--offline", "rustle", command],
+                                            env={**os.environ, key: "wrapper"}, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(key, result.stderr)
+                    self.assertFalse(result.stdout)
 
     def test_nested_workspace_commands(self):
-        for cmd, args in (("metadata", ["--format-version=1"]), ("locate-project", []),
+        for cmd, args in (("new", ["app"]), ("init", ["."]), ("add", ["--path", "../lib"]),
+                          ("update", ["-p", "lib"]), ("remove", ["lib"]),
+                          ("metadata", ["--format-version=1"]), ("locate-project", []),
+                          ("info", ["app"]), ("config", ["get", "build.jobs"]),
+                          ("read-manifest", []), ("verify-project", []),
                           ("tree", []), ("pkgid", []), ("generate-lockfile", []),
                           ("vendor", ["offline sources"]), ("fetch", ["--target", "aarch64-unknown-linux-gnu"])):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.invoke("--offline", "rustle", cmd, *args),
                                  ["cargo", "--offline", cmd, *args])
+
+        self.assertEqual(self.invoke("rustle", "rm", "lib"), ["cargo", "remove", "lib"])
 
     def test_project_commands(self):
         for command in ("new", "init", "pkgid"):

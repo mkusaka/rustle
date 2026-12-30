@@ -477,17 +477,23 @@ The shim also accepts `-Zbuild-std`, `-Zbuild-std-features=...` and
 `cargo +rustle -Z build-std=core build --offline` for a no_std library.
 Rustle builds still reject `--config` files and unsupported overrides.
 Place other supported flags after the subcommand. The shim sends build,
-check, fix, run, test, bench, doc, rustdoc, rustc, package, watch and nextest
+check, fix, run, test, bench, doc, rustdoc, rustc, install, package, watch and nextest
 through the portable CLI. The short aliases b, c, d, r and t also work.
 `cargo +rustle package` verifies the extracted crate with Rustle and writes
 the archive under `target/rustle/<cache-key>/package/` by default.
 
+Use `cargo +rustle install --path . --root ./local` to build a local
+executable with Rustle and install it under `./local/bin`. Cargo reads
+target configuration from the package directory. The launcher accepts
+a single local path and rejects Git and registry installs.
+
 Both `cargo +rustle` and `cargo rustle` accept metadata, locate-project, tree,
-pkgid, fetch, generate-lockfile and vendor. For example,
+pkgid, info, config, read-manifest, verify-project, fetch, generate-lockfile
+and vendor. Cargo requires `-Zunstable-options` for `config get`. For example,
 `cargo rustle fetch --target aarch64-unknown-linux-gnu` resolves dependencies
 without compiling the project.
 
-The shim also forwards new, init, add, remove (or rm),
+Both forms forward new, init, add, remove (or rm),
 and update to the host Cargo. For example, run `cargo +rustle new hello`
 followed by `cd hello` and `cargo +rustle run`. Use `cargo +rustle vendor`
 to copy registry and Git dependencies for offline builds. Merge the printed

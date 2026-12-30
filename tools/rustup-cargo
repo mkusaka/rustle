@@ -48,13 +48,13 @@ if [[ ${1:-} == rustle ]]; then
     nested=true
     shift
 fi
-# Activation clears parent wrappers. Diagnose conflicts before Cargo fix
-# can change any source files under a different compiler configuration.
-if [[ ${1:-} == fix ]]; then
+# Activation clears parent wrappers. Diagnose conflicts before Cargo fix or install
+# can change source files or installed binaries under a different compiler configuration.
+if [[ ${1:-} == fix || ${1:-} == install ]]; then
     for name in RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER \
                 CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER; do
         if [[ -n ${!name:-} ]]; then
-            echo "Rustle fix conflicts with $name" >&2
+            echo "Rustle $1 conflicts with $name" >&2
             exit 2
         fi
     done
@@ -70,18 +70,18 @@ if [[ -n $resident ]]; then export RUSTLE_RESIDENT="$resident"; fi
 export CARGO="$host/bin/cargo"
 if [[ $nested == false ]]; then
     case "${1:-}" in
-        rm)
-            # Do not resolve a user-defined alias outside the Rustle build path.
-            shift
-            exec "$CARGO" "${globals[@]}" remove "$@" ;;
-        --version|-V|-vV|version|--help|-h|help|--list|clean|new|init|add|remove|update)
+        --version|-V|-vV|version|--help|-h|help|--list|clean)
             exec "$CARGO" "${globals[@]}" "$@" ;;
     esac
 fi
 case "${1:-}" in
-    metadata|locate-project|tree|fetch|vendor|generate-lockfile|pkgid)
+    rm)
+        # Do not resolve a user-defined alias outside the Rustle build path.
+        shift
+        exec "$CARGO" "${globals[@]}" remove "$@" ;;
+    new|init|add|remove|update|metadata|locate-project|tree|fetch|vendor|generate-lockfile|pkgid|info|config|read-manifest|verify-project)
         exec "$CARGO" "${globals[@]}" "$@" ;;
-    b|build|c|check|fix|clippy|d|doc|r|run|t|test|watch|bench|package|report|rustc|rustdoc|nextest)
+    b|build|c|check|fix|clippy|d|doc|r|run|t|test|watch|bench|install|package|report|rustc|rustdoc|nextest)
         action=("$1")
         shift
         if [[ ${action[0]} == nextest && ${1:-} == run ]]; then
