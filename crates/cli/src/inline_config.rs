@@ -1,5 +1,10 @@
-//! Scalar overrides that leave the compiler, linker and Cargo directories intact.
+//! Scalar overrides. The launcher consumes build-dir before the actual build.
 use std::{fs, io};
+
+pub(crate) fn build_directory(text: &str) -> bool {
+    text.split_once('=')
+        .is_some_and(|(key, _)| key.trim_matches([' ', '\t']) == "build.build-dir")
+}
 
 fn allowed(text: &str) -> bool {
     let Some((key, value)) = text.split_once('=') else {
@@ -18,6 +23,8 @@ fn allowed(text: &str) -> bool {
     }
     let number = value.parse::<u32>().ok();
     match key.as_slice() {
+        ["build", "build-dir"] => quoted
+            .is_some_and(|path| !path.is_empty() && !path.contains(['\n', '\r', '\\', '\'', '"'])),
         ["build", "jobs"] => {
             value.parse::<i32>().is_ok_and(|n| n != 0) || quoted == Some("default")
         }
@@ -90,6 +97,8 @@ mod tests {
     #[test]
     fn scalar_values_only() {
         for value in [
+            "build.build-dir='cache dir'",
+            "build.build-dir = \"{workspace-root}/tmp\"",
             "build.jobs=-1",
             "build.jobs='default'",
             "net.retry=0",
@@ -109,6 +118,9 @@ mod tests {
         }
         for value in [
             "config.toml",
+            "build.build-dir=''",
+            "build.build-dir='x'\nbuild.rustc='other'",
+            "build.build-dir=123",
             "build.jobs=0",
             "build.jobs=01",
             "net.retry=-1",

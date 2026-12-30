@@ -66,6 +66,8 @@ def inline_config_allowed(text):
     quoted = value[1:-1] if len(value) >= 2 and value[0] in ("'", '"') and value[0] == value[-1] else None
     boolean = value in ("true", "false")
     number = int(value) if re.fullmatch(r"[+-]?(?:0|[1-9][0-9]{0,9})", value) else None
+    if key == "build.build-dir":
+        return bool(quoted) and not any(char in quoted for char in "\n\r\\'\"")
     if key == "build.jobs":
         return quoted == "default" or (number is not None and -(2**31) <= number < 2**31 and number != 0)
     if key in ("build.incremental", "net.offline"):
@@ -1229,7 +1231,23 @@ def plan(command, args, env, watch_inputs=None):
         flags.extend(["--target", TARGET])
     base = Path(base).resolve()
     build_base = base
-    if "CARGO_BUILD_BUILD_DIR" in env:
+    # --config outranks the environment. Consume only the build-dir options
+    # already resolved by metadata so the actual build keeps its isolated path.
+    overrides = {value for value in option_values(flags, "--config")
+                 if value.partition("=")[0].strip(" \t") == "build.build-dir"}
+    if overrides:
+        forwarded = []
+        it = iter(flags)
+        for arg in it:
+            if arg == "--config":
+                value = next(it)
+                if value not in overrides:
+                    forwarded.extend((arg, value))
+            elif not (arg.startswith("--config=") and arg[len("--config="):] in overrides):
+                forwarded.append(arg)
+        flags = forwarded
+    if ("CARGO_BUILD_BUILD_DIR" in env or overrides
+            or metadata.get("build_directory") != metadata["target_directory"]):
         build_base = Path(metadata.get("build_directory", base)).resolve()
         if build_base != base:
             # A fresh target must never reuse another target's intermediate artifacts.

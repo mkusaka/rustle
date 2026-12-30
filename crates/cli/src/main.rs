@@ -604,6 +604,9 @@ fn base_dir(
     }
     let target_dir = target_directory(flags)?;
     let metadata_required = env::var_os("CARGO_BUILD_BUILD_DIR").is_some()
+        || configs
+            .iter()
+            .any(|value| inline_config::build_directory(value))
         || clif && (configured || env::var_os("CARGO_BUILD_TARGET_DIR").is_some());
     if !metadata_required {
         if let Some(dir) = target_dir {
@@ -1126,15 +1129,18 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     }
     // Resolve Cargo's build-dir templates in the workspace that selected the
     // targets. Isolate both halves of a split cache when either root changes.
-    let build_base = if env::var_os("CARGO_BUILD_BUILD_DIR").is_some() {
-        workspace
-            .as_ref()
-            .and_then(|data| data["build_directory"].as_str())
-            .map(Path::new)
-            .unwrap_or(&base)
-    } else {
-        &base
-    };
+    let build_base = workspace
+        .as_ref()
+        .and_then(|data| {
+            let build = data["build_directory"].as_str()?;
+            // With no independent setting, --target-dir moves both directories.
+            let explicit = env::var_os("CARGO_BUILD_BUILD_DIR").is_some()
+                || configs
+                    .iter()
+                    .any(|value| inline_config::build_directory(value));
+            (explicit || data["target_directory"] != build).then_some(Path::new(build))
+        })
+        .unwrap_or(&base);
     if build_base != base {
         base.hash(&mut key);
         build_base.hash(&mut key);
@@ -1203,7 +1209,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     } else {
         cmd.env("RUSTC_WRAPPER", exe).env("RUSTLE_WRAPPING", "1");
     }
-    let mut it = flags[1..].iter();
+    let mut it = flags[1..].iter().peekable();
     cmd.arg(if rerun {
         "run"
     } else if retest {
@@ -1217,9 +1223,20 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         if (rerun && arg == "--run") || (retest && arg == "--run-tests") {
             continue;
         }
-        if arg == "--target-dir" {
+        // Inline config outranks the environment. Cargo metadata already
+        // resolved the original value; only forward the isolated build path.
+        if arg == "--target-dir"
+            || (arg == "--config"
+                && it
+                    .peek()
+                    .is_some_and(|value| inline_config::build_directory(value)))
+        {
             it.next();
-        } else if !arg.starts_with("--target-dir=") {
+        } else if !arg.starts_with("--target-dir=")
+            && !arg
+                .strip_prefix("--config=")
+                .is_some_and(inline_config::build_directory)
+        {
             cmd.arg(arg);
         }
     }

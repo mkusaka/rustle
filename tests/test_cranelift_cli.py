@@ -685,6 +685,28 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                 result = self.invoke("test", "--target-dir", "final", **env)
                 self.assertIn("probe ... ok", result.stdout)
 
+    def test_build_directory_config_precedence(self):
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        config = self.root / ".cargo/config.toml"
+        config.parent.mkdir()
+        config.write_text('[build]\ntarget-dir="results"\nbuild-dir="{workspace-root}/configured"\n')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                def check(folder, *args, **extra):
+                    run = self.invoke("t", "--no-run", "--message-format=json",
+                                      "--config=build.jobs=1", *args, RUSTLE_PYTHON=item,
+                                      RUSTLE_CLIF_ONLY="1", **extra)
+                    event, = [row for line in run.stdout.splitlines()
+                              if (row := json.loads(line))["reason"] == "compiler-artifact"
+                              and row["executable"]]
+                    self.assertTrue(Path(event["executable"]).is_relative_to(self.root / folder / "rustle"))
+
+                check("configured", "--target-dir", "separate")
+                check("from env", CARGO_BUILD_BUILD_DIR="from env")
+                check("inline", "--config", "build.build-dir='inline'", CARGO_BUILD_BUILD_DIR="from env")
+                check("other", '--config=build.build-dir="{workspace-root}/other"')
+        self.assertTrue((self.root / "results/rustle").is_dir())
+
     def test_workspace_config_watch(self):
         self.require_clif()
         if not CLI.with_name("rustle-rustc").is_file():
@@ -1267,7 +1289,7 @@ exec "$ORIGINAL_RUSTC" "$@"
                 self.assertTrue("RUSTLE_ENGINE=cranelift" in rejected.stderr)
                 env["RUSTLE_ENGINE"] = "auto"
                 self.invoke("c", "--profile=quick", "--config=profile.quick.debug=0", **env)
-                rejected = self.invoke("c", "--config=build.build-dir='other'", ok=False, **env)
+                rejected = self.invoke("c", "--config=build.build-dir='other'\nbuild.rustc='other'", ok=False, **env)
                 self.assertTrue("inline --config" in rejected.stderr)
                 rejected = self.invoke("check", "--all-targets", ok=False,
                                        RUSTFLAGS="-Zcodegen-backend=llvm", **env)

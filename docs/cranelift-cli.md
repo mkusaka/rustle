@@ -223,7 +223,7 @@ override individual settings for one invocation.
 cargo rustle build --config build.jobs=2 --config net.offline=true --config 'profile.dev.opt-level="s"'
 ```
 
-Supported keys are `build.jobs`, `build.incremental`, `net.offline`, `net.retry`
+Supported keys are `build.jobs`, `build.incremental`, `build.build-dir`, `net.offline`, `net.retry`
 and `profile.<name>.<field>`, where the field is `opt-level`, `codegen-units`,
 `debug`, `lto` or `incremental`. Use plain decimal integers, booleans or quoted
 Cargo keywords, with one assignment per argument. The selected backend
@@ -231,6 +231,13 @@ must support the resulting codegen options. Inline config file paths,
 additional keys, tables, comments and multiline values are rejected. Cargo
 treats an existing file named like an assignment as a path, so Rustle also
 rejects that case. Use `--target-dir` for a different output directory.
+
+To put intermediate files on a separate volume, use Cargo's `build.build-dir`
+setting or `CARGO_BUILD_BUILD_DIR`. For example, `cargo rustle test --config
+'build.build-dir="{workspace-root}/intermediate"'` uses Cargo to resolve
+the workspace placeholder. Inline paths require a nonempty quoted string
+without embedded quotes or backslashes. Rustle keeps a separate `rustle`
+subdirectory under each root. Changing either root selects a new cache.
 
 ## Checking code
 
