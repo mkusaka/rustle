@@ -78,3 +78,29 @@ feature overrides and mandatory ABI checks. A matching header alone does
 not imply matching `cfg(target_feature)`. In particular, AArch64 only
 exposes a subset of the features supported by the stock compiler. The
 Windows GNU backend still withholds reliable f128 support.
+
+### AArch64 C calls
+
+With seven integer argument registers occupied, a two-register C
+aggregate or a u128 must spill as a unit. The trailing integer also goes
+on the stack. The standalone probes compare both sides of this boundary
+with the pinned stock compiler. They require the stock llvm-tools
+component and stay separate from the LLVM-free runtime audit.
+
+```bash
+root=$(rustc +nightly-2026-11-13 --print sysroot)
+export LD_LIBRARY_PATH="$root/lib"
+plugin=target/tools/librustc_codegen_cranelift.so
+python3 tools/test-aarch64-args.py "$root/bin/rustc" "$plugin"
+# Optional emulator probe in a Python virtual environment
+python3 -m pip install unicorn==2.1.4 pyelftools==0.33
+python3 tools/test-aarch64-interop.py "$root/bin/rustc" "$plugin"
+```
+
+The first probe traces the trailing argument in 27 Linux, Darwin and
+Windows disassembly comparisons. The second executes 160 mixed-compiler
+Linux ELF calls in both directions at optimization levels 0 and 3.
+It checks the selected field or trailing argument and restoration of the
+stack pointer. The probes omit variadic calls, system libraries, dynamic
+linking and native hardware. Windows ARM64 external calls have a separate
+COFF object emission check with no execution coverage.

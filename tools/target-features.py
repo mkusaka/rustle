@@ -122,7 +122,10 @@ replace('    flags_builder.set("is_pic", if jit { "false" } else { "true" }).unw
     // models. Both place the image within a signed 32-bit displacement.
     let static_x64 = sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
         && sess.relocation_model() == rustc_target::spec::RelocModel::Static;
-    flags_builder.set("is_pic", if jit || static_x64 { "false" } else { "true" }).unwrap();""")
+    // COFF has no ELF GOT page relocations. Use native address relocations.
+    let arm_coff = sess.target.arch == Arch::AArch64
+        && target_tuple.binary_format == BinaryFormat::Coff;
+    flags_builder.set("is_pic", if jit || static_x64 || arm_coff { "false" } else { "true" }).unwrap();""")
 replace("    let isa_builder = match sess.opts.cg.target_cpu.as_deref() {",
         "    let mut isa_builder = match sess.opts.cg.target_cpu.as_deref() {")
 replace("    match isa_builder.finish(flags) {", """

@@ -141,7 +141,7 @@ replace("for (index, fix) in rustle_stack_fixes(fx.tcx, fx.fn_abi).0 {",
     for (index, fix) in rustle_stack_fixes(fx.tcx, fx.fn_abi).0 {
         let index = index + first;""")
 replace("RustleStackFix::Pad(_) => { incoming.remove(index); }",
-        """RustleStackFix::Pad(_) => { incoming.remove(index); }
+        """RustleStackFix::Pad(_) | RustleStackFix::SkipX7 => { incoming.remove(index); }
             RustleStackFix::WideStack(_) => {}
             RustleStackFix::Wide => incoming[index] = codegen_bitcast(fx, types::I64, incoming[index]),""")
 replace("let stack_align = rustle_stack_args(fx, fn_abi, &mut call_args);",

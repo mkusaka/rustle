@@ -99,3 +99,9 @@ check_cfg("aarch64-apple-darwin", {"dotprod", "lse", "fp16", "neon"}, {"sve"})
 check_cfg("aarch64-unknown-linux-gnu", {"neon"}, {"dotprod", "lse"})
 check_cfg("aarch64-unknown-linux-gnu", {"dotprod", "lse"}, {"sve"}, "-Ctarget-feature=+dotprod,+lse")
 check("aarch64-unknown-linux-gnu", b"requires feature neon", "-Ctarget-feature=-neon")
+
+# A direct call must not require an ELF GOT relocation in Windows ARM64 COFF.
+check("aarch64-pc-windows-msvc", ("coff", "64aa"), source=matrix["SOURCE"] + b"""
+unsafe extern "C" { fn imported(n: u64) -> u64; }
+#[unsafe(no_mangle)] pub extern "C" fn caller(n: u64) -> u64 { unsafe { imported(n) } }
+""")

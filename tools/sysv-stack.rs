@@ -4,9 +4,47 @@
 #[derive(Clone, Copy)]
 enum RustleStackFix {
     Pad(u32),
+    SkipX7,
     MemoryI128,
     Wide,
     WideStack(u32),
+}
+
+// AAPCS64 Stage C assigns a small composite to consecutive registers
+// only if the whole value fits. CLIF sees the two halves as separate
+// arguments after rustc's Cast lowering. A dummy argument consumes x7
+// so both halves and any following GPR arguments use the stack. For
+// i128 this also prevents reusing x7 for the next argument after a spill.
+fn aarch64_x7_pad<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<usize> {
+    // The indirect result uses x8, outside the ordinary argument bank.
+    let mut index = usize::from(abi.ret.get_abi_return(tcx).0.is_some());
+    let mut gp = 0;
+    for arg in abi.args.iter() {
+        let params = arg.get_abi_param(tcx);
+        let composite = matches!(arg.mode, PassMode::Cast { .. })
+            && params.len() == 2 && params.iter().all(|p| p.value_type.is_int());
+        if gp == 7 && composite {
+            return Some(index);
+        }
+        for p in params {
+            if p.value_type == types::I128 {
+                if gp == 7 {
+                    return Some(index);
+                }
+                if !tcx.sess.target.is_like_darwin {
+                    gp += gp % 2;
+                }
+                gp += 2;
+            } else if p.value_type.is_int() {
+                gp += 1;
+            }
+            if gp >= 8 {
+                return None;
+            }
+            index += 1;
+        }
+    }
+    None
 }
 
 fn rustle_stack_fixes<'tcx>(
@@ -16,6 +54,11 @@ fn rustle_stack_fixes<'tcx>(
     let mut plan = WideAbi::default();
     let mut alignment = 16;
     let mut fixes = Vec::new();
+    if tcx.sess.target.arch == Arch::AArch64 && abi.conv == CanonAbi::C && !abi.c_variadic
+        && let Some(index) = aarch64_x7_pad(tcx, abi)
+    {
+        fixes.push((index, RustleStackFix::SkipX7));
+    }
     if tcx.sess.target.arch != Arch::X86_64
         || tcx.sess.target.os != rustc_target::spec::Os::Linux
         || tcx.sess.target.pointer_width != 64
@@ -126,6 +169,7 @@ fn rustle_stack_signature<'tcx>(
     for (index, fix) in rustle_stack_fixes(tcx, abi).0.into_iter().rev() {
         let stack = |n| AbiParam::special(types::I64, ArgumentPurpose::StructArgument(n));
         match fix {
+            RustleStackFix::SkipX7 => params.insert(index, AbiParam::new(types::I64)),
             RustleStackFix::Pad(n) => params.insert(index, stack(n)),
             RustleStackFix::WideStack(n) => params[index] = stack(n),
             RustleStackFix::Wide => params[index] = AbiParam::new(types::F64),
@@ -148,6 +192,10 @@ fn rustle_stack_args<'tcx>(
     let (fixes, alignment, plan) = rustle_stack_fixes(fx.tcx, abi);
     for (index, fix) in fixes.into_iter().rev() {
         match fix {
+            RustleStackFix::SkipX7 => {
+                let zero = fx.bcx.ins().iconst(types::I64, 0);
+                args.insert(index, zero);
+            }
             RustleStackFix::Pad(n) => {
                 let slot = fx.create_stack_slot(n, 8);
                 let addr = slot.get_addr(fx);
