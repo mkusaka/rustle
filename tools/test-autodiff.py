@@ -349,6 +349,115 @@ fn inv64(x: f64) -> f64 { x.recip() }
 #[autodiff_reverse(rinv32, Active, Active)]
 fn inv32(x: f32) -> f32 { -1. / x }
 
+#[autodiff_forward(jexponent64, Const, Dual, Dual)]
+#[autodiff_reverse(rexponent64, Const, Active, Active)]
+fn exponent64(x: f64, n: f64) -> f64 { x.powf(n) }
+
+#[autodiff_forward(jexponent32, Const, Dual, Dual)]
+#[autodiff_reverse(rexponent32, Const, Active, Active)]
+fn exponent32(x: f32, n: f32) -> f32 { x.powf(n) }
+
+#[autodiff_forward(jbigpower, Dual, Const, Dual)]
+#[autodiff_reverse(rbigpower, Active, Const, Active)]
+fn bigpower(x: f64, n: i32) -> f64 { x.powi(n) }
+
+#[autodiff_forward(jbigreal, Dual, Const, Dual)]
+#[autodiff_reverse(rbigreal, Active, Const, Active)]
+fn bigreal(x: f32, n: f32) -> f32 { x.powf(n) }
+
+#[autodiff_forward(jfractional_power, Dual, Const, Dual)]
+#[autodiff_reverse(rfractional_power, Active, Const, Active)]
+fn fractional_power(x: f64, n: f64) -> f64 { x.powf(n) }
+
+#[autodiff_forward(jfixed_ratio, Const, Dual, Dual)]
+#[autodiff_reverse(rfixed_ratio, Const, Active, Active)]
+fn fixed_ratio(a: f64, b: f64) -> f64 { a / b }
+
+#[autodiff_forward(jratio, Dual, Dual, Dual)]
+#[autodiff_reverse(rratio, Active, Active, Active)]
+fn active_ratio(a: f64, b: f64) -> f64 { a / b }
+
+#[autodiff_forward(jratio_loop, Dual, Dual, Const, Dual)]
+fn active_ratio_loop(a: f32, b: f32, mut n: usize) -> f32 {
+    let mut acc = 0.;
+    while n != 0 {
+        acc += a / b;
+        n -= 1;
+    }
+    acc
+}
+
+#[autodiff_forward(jself_ratio, Dual, Dual)]
+#[autodiff_reverse(rself_ratio, Active, Active)]
+fn self_ratio(x: f64) -> f64 { x / x }
+
+#[autodiff_forward(jself_root, Dual, Dual)]
+fn self_root(x: f32) -> f32 {
+    let y = x.sqrt();
+    y / y
+}
+
+#[autodiff_forward(jself_narrow, Dual, Dual)]
+#[autodiff_reverse(rself_narrow, Active, Active)]
+fn self_narrow(x: f64) -> f64 {
+    let y = x as f32;
+    (y / y) as f64
+}
+
+#[autodiff_forward(jself_wide, Dual, Dual)]
+#[autodiff_reverse(rself_wide, Active, Active)]
+fn self_wide(x: f32) -> f32 {
+    let y = x as f64;
+    (y / y) as f32
+}
+
+#[autodiff_forward(jscaled_offset, Dual, Const, Dual, Dual)]
+fn scaled_offset(x: f64, scale: f64, offset: f64) -> f64 { x.mul_add(scale, offset) }
+
+#[autodiff_forward(joffset_scaled, Const, Dual, Dual, Dual)]
+#[autodiff_reverse(roffset_scaled, Const, Active, Active, Active)]
+fn offset_scaled(scale: f32, x: f32, offset: f32) -> f32 { scale.mul_add(x, offset) }
+
+#[autodiff_forward(jwide_branch, Dual, Dual, Dual)]
+#[autodiff_reverse(rwide_branch, Active, Active, Active)]
+fn wide_branch(x: f32, y: f64) -> f64 {
+    if x < 0. { (x * x) as f64 } else { y * 2. }
+}
+
+#[autodiff_forward(jnarrow_branch, Dual, Dual, Const, Dual)]
+#[autodiff_reverse(rnarrow_branch, Duplicated, Active, Const, Active)]
+fn narrow_branch(x: &f64, y: f32, enabled: bool) -> f32 {
+    if enabled && *x > -2. { (*x as f32) * y } else { y }
+}
+
+#[autodiff_forward(jmetric, Dual, Const, Dual, Dual)]
+#[autodiff_reverse(rmetric, Active, Const, Active, Active)]
+fn metric(x: f32, index: i16, scale: f64) -> f64 {
+    let k = index + x as i16;
+    if k > 0 { scale * ((x + k as f32) as f64) } else { scale }
+}
+
+#[autodiff_forward(jnarrow_count, Dual, Dual, Dual)]
+#[autodiff_reverse(rnarrow_count, Active, Active, Active)]
+fn narrow_count(x: f64, y: f32) -> f32 { y * (x as u8) as f32 }
+
+#[autodiff_forward(jwide_root, Dual, Dual, Dual)]
+#[autodiff_reverse(rwide_root, Active, Active, Active)]
+fn wide_root(x: f32, y: f64) -> f64 { (x as f64 * y).sqrt() }
+
+#[inline(never)]
+fn signed_cube(x: f32) -> f32 { if x > 0. { x * x * x } else { -x } }
+
+#[autodiff_forward(jnarrow_cube, Dual, Dual, Dual)]
+#[autodiff_reverse(rnarrow_cube, Active, Active, Active)]
+fn narrow_cube(x: f64, bias: f32) -> f32 { signed_cube(x as f32) + bias }
+
+#[autodiff_forward(jend_power, Dual, Const, Dual)]
+fn end_power(x: f64, n: f64) -> f64 { x.powf(n) }
+
+#[autodiff_reverse(rend_power, Active, Const, Active)]
+fn reverse_end_power(x: f32, n: f32) -> f32 { x.powf(n) }
+
 // A reverse void-return wrapper seeds the last stored value from d_out.
 #[autodiff_reverse(dstore, Duplicated, Duplicated)]
 fn store(x: &f64, out: &mut f64) { *out = *x * *x; }
@@ -2340,6 +2449,160 @@ fn main() {
         assert_eq!(rinv32(-x, -seed), (f32::INFINITY, -exact));
         assert_eq!(rinv32(-x, -0.).1.to_bits(), (-0f32).to_bits());
     }
+    {
+        let p = |e: i32| f64::from_bits(((1023 + e) as u64) << 52);
+        let q = |e: i32| f32::from_bits(((127 + e) as u32) << 23);
+        for k in [1, -1] {
+            let (n, d) = (black_box(1100. * k as f64), p(-1000 * k));
+            let exact = p(100 * k) * std::f64::consts::LN_2;
+            assert_eq!(jexponent64(2., n, d).1, exact);
+            assert_eq!(rexponent64(0.5, -n, d).1, -exact);
+            let (n, d) = (black_box(160. * k as f32), q(-100 * k));
+            let exact = q(60 * k) * std::f32::consts::LN_2;
+            assert_eq!(jexponent32(0.5, -n, d).1, -exact);
+            assert_eq!(rexponent32(2., n, d).1, exact);
+        }
+        assert_eq!(jexponent64(2., f64::MAX, -0.).1.to_bits(), (-0f64).to_bits());
+        assert_eq!(rexponent32(0.5, -f32::MAX, 0.).1.to_bits(), (-0f32).to_bits());
+        assert!(jexponent64(-2., 1100., 1.).1.is_nan());
+        assert_eq!(rexponent32(1., f32::NAN, f32::NAN).1, 0.);
+    }
+    {
+        let p = |e: i32| f64::from_bits(((1023 + e) as u64) << 52);
+        let q = |e: i32| f32::from_bits(((127 + e) as u32) << 23);
+        let two = black_box(2.);
+        assert_eq!(jbigpower(two, p(-1000), 1101).1, 1101. * p(100));
+        assert_eq!(rbigpower(-16., 276, p(-1000)).1, -276. * p(100));
+        assert_eq!(jbigpower(two, p(1000), -1099).1, -1099. * p(-100));
+        assert_eq!(rbigpower(-16., -276, p(1000)).1, 276. * p(-108));
+        assert_eq!(rbigpower(-two, 10000, 0.).1.to_bits(), (-0f64).to_bits());
+        assert_eq!(jbigreal(2., q(-100), 161.).1, 161. * q(60));
+        assert_eq!(rbigreal(-16., -40., q(100)).1, 40. * q(-64));
+        assert_eq!(jbigreal(-2., -0., 160.).1.to_bits(), 0);
+    }
+    {
+        let p = |e: i32| f64::from_bits(((1023 + e) as u64) << 52);
+        let x = black_box(p(512));
+        assert_eq!(jfractional_power(x, p(-1000), 3.5).1, 3.5 * p(280));
+        assert_eq!(rfractional_power(x, -1.5, p(1000)).1, -1.5 * p(-280));
+        assert_eq!(jfractional_power(x, -0., 3.5).1.to_bits(), (-0f64).to_bits());
+        assert!(rfractional_power(-x, 3.5, 1.).1.is_nan());
+        // A small n can underflow the coefficient even for a normal x^(n-1).
+        assert_eq!(rfractional_power(x, p(-1000), p(1000)).1, p(-512));
+    }
+    {
+        let huge = black_box(f64::MAX);
+        let tiny = f64::from_bits(1);
+        assert_eq!(jfixed_ratio(huge, huge / 2., huge), (2., -4.));
+        assert_eq!(rfixed_ratio(huge, huge / 2., huge), (2., -4.));
+        assert_eq!(jfixed_ratio(tiny, 4., 16.), (0., -tiny));
+        assert_eq!(rfixed_ratio(tiny, 4., 16.), (0., -tiny));
+        let scaled = f64::from_bits((1023 + 1000) << 52);
+        let result = -f64::from_bits((1023 - 78) << 52);
+        assert_eq!(jfixed_ratio(tiny, 4., scaled), (0., result));
+        assert_eq!(rfixed_ratio(tiny, 4., scaled), (0., result));
+        assert_eq!(rfixed_ratio(3., huge, huge).1, -3. / huge);
+        assert_eq!(jfixed_ratio(tiny, 0.5, 0.5).1, -(tiny + tiny));
+        assert_eq!(rfixed_ratio(0.125, 0.5, huge), (0.25, -huge / 2.));
+        assert_eq!(jfixed_ratio(huge, 0.5, 0.).1.to_bits(), (-0f64).to_bits());
+        assert_eq!(rfixed_ratio(-0., 0.5, huge).1.to_bits(), 0);
+    }
+    {
+        let huge = black_box(f64::MAX);
+        let tiny = f64::from_bits(1);
+        assert_eq!(jratio(huge, huge, huge / 2., huge), (2., -2.));
+        assert_eq!(jratio(tiny, 0., 4., 16.), (0., -tiny));
+        assert_eq!(jratio(tiny, huge, tiny, huge), (1., 0.));
+        assert_eq!(rratio(0.125, 0.5, huge), (0.25, f64::INFINITY, -huge / 2.));
+        assert_eq!(rratio(tiny, 4., 16.), (0., 4., -tiny));
+        let huge = black_box(f32::MAX);
+        let tiny = f32::from_bits(1);
+        assert_eq!(jratio_loop(huge, huge, huge / 2., huge, 2), (4., -4.));
+        assert_eq!(jratio_loop(tiny, huge, tiny, huge, 2), (2., 0.));
+        assert_eq!(jratio_loop(tiny, 0., 4., 16., 2), (0., -2. * tiny));
+    }
+    {
+        let tiny = black_box(f64::from_bits(1));
+        assert_eq!(rself_ratio(tiny, f64::MAX), (1., 0.));
+        assert_eq!(rself_ratio(-tiny, f64::MAX), (1., 0.));
+        assert_eq!(jself_ratio(tiny, f64::MAX), (1., 0.));
+        assert_eq!(jself_root(f32::from_bits(1), f32::MAX), (1., 0.));
+        for v in [0., -0., f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert!(jself_ratio(v, 1.).1.is_nan());
+            assert!(rself_ratio(v, 1.).1.is_nan());
+        }
+        // Numerically equal inputs with different derivative nodes remain independent.
+        assert_eq!(rratio(2., 2., 4.), (1., 2., -2.));
+    }
+    {
+        let tiny = black_box(f32::from_bits(1));
+        assert_eq!(jself_narrow(tiny as f64, f64::MAX), (1., 0.));
+        assert_eq!(rself_narrow(tiny as f64, f64::MAX), (1., 0.));
+        assert_eq!(jself_wide(tiny, -0.), (1., 0.));
+        assert_eq!(rself_wide(tiny, -0.), (1., 0.));
+        for x in [-0., f64::from_bits(1), f64::MAX, f64::NAN] {
+            assert!(jself_narrow(x, 0.).1.is_nan());
+            assert!(rself_narrow(x, -0.).1.is_nan());
+        }
+        assert!(rself_wide(-0., -0.).1.is_nan());
+    }
+    {
+        let huge = black_box(f64::MAX);
+        assert_eq!(jscaled_offset(1., huge, 2., 3., -huge), (5., huge));
+        let delta = f64::EPSILON;
+        assert_eq!(jscaled_offset(1., 1. + delta, 1. - delta, 0., -1.).1, -delta * delta);
+        let huge = black_box(f32::MAX);
+        assert_eq!(joffset_scaled(2., 1., huge, 3., -huge), (5., huge));
+        assert_eq!(joffset_scaled(2., 1., -0., 3., -0.).1.to_bits(), (-0f32).to_bits());
+        assert_eq!(roffset_scaled(2., 1., 3., 4.), (5., 8., 4.));
+    }
+    {
+        let x = black_box(-3f32);
+        assert_eq!(jwide_branch(x, 2., f64::NAN, f64::NAN), (9., -12.));
+        assert_eq!(rwide_branch(x, f64::NAN, 2.), (9., -12., 0.));
+        assert_eq!(rwide_branch(f32::NAN, 3., 2.), (6., 0., 4.));
+        assert_eq!(jwide_branch(-0., f32::INFINITY, 3., -0.).1.to_bits(), (-0f64).to_bits());
+        let mut dx = -0f64;
+        assert_eq!(rnarrow_branch(&f64::NAN, &mut dx, 2., true, 4.), (2., 4.));
+        assert_eq!(dx.to_bits(), (-0f64).to_bits());
+        assert_eq!(jnarrow_branch(&3., &5., 2., 1., true), (6., 13.));
+        assert_eq!(rnarrow_branch(&3., &mut dx, 2., true, 4.), (6., 12.));
+        assert_eq!(dx, 8.);
+        assert_eq!(jnarrow_branch(&f64::INFINITY, &0., 2., -0., false).1.to_bits(), (-0f32).to_bits());
+    }
+    {
+        let x = black_box(2.75f32);
+        assert_eq!(jmetric(x, 4., 3, 2., 1.), (15.5, 15.75));
+        assert_eq!(rmetric(x, 3, 2., 2.), (15.5, 4., 15.5));
+        assert_eq!(rmetric(f32::NAN, -1, 2., -3.), (2., 0., -3.));
+        assert_eq!(jmetric(f32::NAN, f32::NAN, -1, 2., -0.).1.to_bits(), (-0f64).to_bits());
+        assert_eq!(jnarrow_count(f64::INFINITY, f64::NAN, 3., 2.), (765., 510.));
+        assert_eq!(rnarrow_count(f64::INFINITY, 3., -2.), (765., 0., -510.));
+        assert_eq!(rnarrow_count(f64::NAN, 3., 2.), (0., 0., 0.));
+    }
+    {
+        let x = black_box(2f32);
+        assert_eq!(jwide_root(x, 1., 8., 4.), (4., 2.));
+        assert_eq!(rwide_root(x, 8., 4.), (4., 4., 1.));
+        assert_eq!(jnarrow_cube(2., 3., 4., 1.), (12., 37.));
+        assert_eq!(rnarrow_cube(2., 4., 2.), (12., 24., 2.));
+        assert_eq!(rnarrow_cube(-2., 4., 2.), (6., -2., 2.));
+        assert_eq!(rnarrow_cube(-2., 4., 0.).1.to_bits(), (-0f64).to_bits());
+    }
+    {
+        let n = black_box(18014398509481984f64); // 2^54
+        assert_eq!(jend_power(-0., 1., n).1.to_bits(), (-0f64).to_bits());
+        assert_eq!(jend_power(-0., 1., -n).1, f64::INFINITY);
+        assert_eq!(jend_power(f64::INFINITY, 1., n).1, f64::INFINITY);
+        assert_eq!(jend_power(f64::NEG_INFINITY, 1., n).1, f64::NEG_INFINITY);
+        assert_eq!(jend_power(f64::NEG_INFINITY, 1., -n).1.to_bits(), 0);
+        let n = black_box(33554432f32); // 2^25
+        assert_eq!(rend_power(-0., n, 1.).1.to_bits(), (-0f32).to_bits());
+        assert_eq!(rend_power(-0., -n, 1.).1, f32::INFINITY);
+        assert_eq!(rend_power(f32::NEG_INFINITY, n, 1.).1, f32::NEG_INFINITY);
+        assert_eq!(rend_power(f32::INFINITY, -n, 1.).1.to_bits(), (-0f32).to_bits());
+        assert!(rend_power(f32::NAN, n, 1.).1.is_nan());
+    }
     assert_eq!(dmut_input(&mut primal, &mut direction), -12.);
     assert_eq!((primal, direction), (3., -2.));
     let vector = black_box([1., 2., 3.]);
@@ -2736,6 +2999,44 @@ unsafe extern "C" {
 #[autodiff_reverse(df, Active, Active)]
 fn f(x: f64) -> f64 { unsafe { cbrt(x) } }
 fn main() { black_box(df(2., 1.)); }
+"""
+
+MIXED_FOREIGN_SQRT = HEADER + """
+unsafe extern "C" {
+    #[link_name = "fabs"]
+    fn sqrt(x: f64) -> f64;
+}
+#[autodiff_forward(df, Dual, Dual)]
+fn f(x: f32) -> f64 { unsafe { sqrt(x as f64) } }
+fn main() { black_box(df(black_box(2.), 1.)); }
+"""
+
+MIXED_MUTABLE = HEADER + """
+#[autodiff_reverse(df, Duplicated, Active)]
+fn f(x: &mut f32) -> f64 { *x *= *x; *x as f64 }
+fn main() { black_box(df(&mut black_box(2.), &mut 1., 1.)); }
+"""
+
+MIXED_CYCLIC = HEADER + """
+#[autodiff_forward(df, Dual, Const, Dual)]
+fn f(x: f32, mut n: usize) -> f64 {
+    let mut s = 0.;
+    while n > 0 { s += x as f64; n -= 1; }
+    s
+}
+fn main() { black_box(df(black_box(2.), 1., black_box(2))); }
+"""
+
+MIXED_LOOP_HELPER = HEADER + """
+#[inline(never)]
+fn repeat(x: f64, mut n: usize) -> f64 {
+    let mut s = 0.;
+    while n > 0 { s += x; n -= 1; }
+    s
+}
+#[autodiff_forward(df, Dual, Const, Dual)]
+fn f(x: f32, n: usize) -> f64 { repeat(x as f64, n) }
+fn main() { black_box(df(black_box(2.), 1., black_box(2))); }
 """
 
 FOREIGN_TANH = HEADER + """
@@ -3476,6 +3777,10 @@ fn memcpy_pullback() {
                              ("custom sin_cos", CUSTOM_SIN_COS),
                              ("foreign cbrt", FOREIGN_CBRT),
                              ("foreign tanh", FOREIGN_TANH),
+                             ("mixed foreign sqrt", MIXED_FOREIGN_SQRT),
+                             ("mixed mutable reference", MIXED_MUTABLE),
+                             ("mixed loop", MIXED_CYCLIC),
+                             ("mixed loop helper", MIXED_LOOP_HELPER),
                              ("mutable Const array", CONST_ARRAY_WRITE), ("mutable Const slice", CONST_SLICE_WRITE),
                              ("marker destructor", DROPPED_MARKER), ("short union field", PARTIAL_UNION), ("pointer union", POINTER_UNION),
                              ("packed union", PACKED_UNION), ("custom vector view", CUSTOM_VEC_VIEW), ("mutating copy", MUTATING_COPY)):

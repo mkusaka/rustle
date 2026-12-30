@@ -48,8 +48,11 @@ fn propagate(
             });
         }
         let mut d = sum.expect("a non-input graph node has a parent");
-        for value in &mut d.values {
+        for (lane, value) in d.values.iter_mut().enumerate() {
             let quotient = Differential::seed(*value).divide(fx, node.divisor).value;
+            let quotient = node.forward_sum(fx, quotient, |j| Some(Differential {
+                value: slopes[j].values[lane], gate: Some((slopes[j].active, zero)),
+            }));
             *value = fx.bcx.ins().select(d.active, quotient, zero);
         }
         slopes.push(d);

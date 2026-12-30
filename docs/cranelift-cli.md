@@ -342,7 +342,9 @@ Cargo directory overrides allow quoted key segments and whitespace
 around the dot, for example `--config '"build" . target-dir="out dir"'`.
 The launcher resolves these paths before applying Rustle cache isolation.
 For terminal output, use `term.color`, `term.quiet`, `term.verbose`,
-`term.progress.when` and `term.progress.width`.
+`term.hyperlinks`, `term.unicode`, `term.progress.when`, `term.progress.width`
+and `term.progress.term-integration`. For example, use `--config term.hyperlinks=false`
+to turn off hyperlinks in CI logs.
 
 To run tests serially, use
 `cargo rustle test --config 'env.RUST_TEST_THREADS="1"'`.
@@ -383,6 +385,21 @@ documentation gated by `#[cfg(docsrs)]`, run
 For internal API documentation, set
 `build.rustdocflags=["--document-private-items","--default-theme=ayu"]`.
 The built-in themes are `light`, `dark` and `ayu`. These options apply only to rustdoc.
+For items marked `#[doc(hidden)]`, use nightly rustdoc with
+`--config 'build.rustdocflags=["-Zunstable-options","--document-hidden-items"]'`.
+The same explicit opt-in also enables `--sort-modules-by-appearance` for
+module ordering and `--display-doctest-warnings` for doctest diagnostics.
+
+To compile doctests without running them, disable merging explicitly.
+
+```bash
+cargo rustle test --doc --config 'build.rustdocflags=["-Zunstable-options","--merge-doctests=no","--no-run"]'
+```
+
+The pinned nightly rustdoc can still execute merged Rust 2024 doctests with
+`--no-run` alone, with `--merge-doctests=auto` or with `--merge-doctests=yes`.
+Forcing a merge can fail if the snippets or crate edition prevent merging.
+Nightly rustdoc also accepts `--no-capture` to show test output.
 
 For doctest filters, use one `--test-args` per argument. For example,
 `cargo rustle test --doc --config 'build.rustdocflags=["--test-args=--ignored"]'`
@@ -464,7 +481,8 @@ Inline paths such as `--config 'patch.crates-io.my_crate.path="local/my_crate"'`
 are relative to the invocation directory. For a local dependency override
 that keeps the same dependency graph, set `paths = ["local/my_crate"]`
 at the top level of the config file. The same path rules apply.
-Use a regular file with a path that contains no `=`. An `include` list can
+Use a regular file. If its name contains `=`, give an explicit path such as
+`--config ./os=linux.toml` or `--config ci/os=linux.toml`. An `include` list can
 load other TOML files relative to the including file, for example
 `include = ["base.toml", { path = "local.toml", optional = true }]`.
 Each included file keeps its own path base. Settings apply in list order,
@@ -821,7 +839,14 @@ foreign declarations with the same names remain unsupported. The derivatives of
 `tanh` and `exp_m1` use the input to preserve gradients when the result rounds
 to 1 or −1. For divisions with a literal +1 or −1 numerator, the
 derivative divides the seed twice so an overflowing reciprocal can still
-have a finite seeded derivative. For `log2` and `log10`, a subnormal or overflowing
+have a finite seeded derivative. With other inactive numerators and
+an active divisor, Rustle scales both factors of the derivative before
+multiplication when both ratios are normal. When both operands are
+active, forward mode first combines the numerator terms for cancellation.
+If their sum overflows or the denominator contribution underflows,
+it retries with separate scaling. Dividing a finite nonzero value by
+itself disables both derivative contributions when both operands have
+the same primal value and derivative node in the graph. For `log2` and `log10`, a subnormal or overflowing
 seed-to-input ratio triggers rescaling before division. For extreme `exp`, `exp2`, `exp_m1`, `sinh` and `cosh` inputs,
 the backend
 applies four quarter powers to the seed so an overflowing or underflowing
@@ -835,18 +860,26 @@ For `x.powf(n)` the base derivative uses `n * x.powf(n - 1)`.
 For integral exponents from −16 through 16, `powi` and `powf` apply the
 base factors directly to the seed if the ordinary coefficient is zero,
 subnormal or infinite. This preserves finite gradients for large or tiny
-inputs. The primal and the derivative with respect to the exponent are unchanged.
+inputs. Larger integral powers and positive-base fractional powers with
+`|n| < 2^24` use four quarter powers of the absolute base on this path for
+finite nonzero inputs.
+The ordinary coefficient supplies the sign. The primal is unchanged.
 When the preceding integral exponent is outside the exact range of the
-float, the implementation uses the primal divided by the nonzero base to
-preserve parity. The exponent derivative uses `x.powf(n) * x.ln()`
-for positive bases. A negative base with an active exponent gives a NaN
+float, the implementation divides the primal by a finite nonzero base to
+preserve parity. At signed zero and infinity it uses the sign of the base
+and the primal magnitude for the preceding odd power. The exponent derivative uses `x.powf(n) * x.ln()`
+for positive bases. For finite positive bases and finite exponents, four
+quarter powers preserve the seeded exponent derivative when the power or
+the derivative coefficient overflows or underflows. A negative base with an active exponent gives a NaN
 exponent derivative. Inactive exponents avoid the logarithm. The exponent
 derivative is zero for a unit base or a zero base with a positive exponent.
 For `a % b` the primal uses the system floating-point remainder function.
 The derivative treats the integer quotient as constant, including at a
 multiple of the divisor. The `*_algebraic` and `*_fast` intrinsics use the same
 derivatives as the corresponding scalar operators. Fast arithmetic still requires
-finite inputs and results. The primal `mul_add` and `fmuladd` retain fused rounding. The exponent of `powi` can be
+finite inputs and results. The primal `mul_add` and `fmuladd` retain fused rounding.
+When one multiplier is inactive, forward mode also fuses the tangent's
+multiplication and addition. The exponent of `powi` can be
 a literal or a `Const` input of type `i32`. It stays integral for the
 power calculation, including `i32::MIN`. The derivative of `copysign`
 uses the input sign bits, including at signed zero, and treats the sign
@@ -960,8 +993,15 @@ seed last. For `#[autodiff_reverse(grad, Active, Active, Active)]` on
 omits that field. A single gradient is returned as a scalar, and multiple
 gradients are returned as a tuple.
 
-A straight-line scalar function can mix `f32` and `f64` inputs
-and use explicit casts in either direction. This includes shared scalar
+A scalar function without loops can mix `f32` and `f64` inputs,
+use explicit casts in either direction and branch on booleans, integer
+controls or float comparisons. Integer casts and checked arithmetic
+follow the operand types, including conversions through a narrower float.
+Scalar helpers and math intrinsics may be called at the result width
+when their float arguments and return type all have that width.
+Mixed widths do not extend to mutable float references or loop helpers.
+User-defined foreign declarations remain unsupported even when they
+have the name of a standard math function. Only the selected branch contributes a derivative. This includes shared scalar
 references (`Dual`, `Duplicated` or `Const`) and float fields
 of tuples and non-packed structs, borrowed or passed by value with the
 supported activities. Unused fields retain their shadow values.

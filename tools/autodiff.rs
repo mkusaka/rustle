@@ -99,13 +99,17 @@ enum Weight {
     FloatCast,
     Neg,
     Product(Value),
+    FusedProduct(Value),
     Polar { factor: Value, coordinate: Value, scale: Value, angular: bool },
     SquaredQuotient { divisor: Value, negate: bool },
+    FixedNumerator { numerator: Value, divisor: Value, quotient: Value },
     Exponential { first: Value, repeat: Value },
     SquaredProduct(Value),
     NegativeProduct(Value),
+    JointDivisor { numerator: Value, divisor: Value, quotient: Value },
     Logarithm { x: Value, factor: Value, ln_base: Value },
-    Power { factor: Value, nonzero: Value, zero: Value, base: Option<(Value, Value)> },
+    Power { factor: Value, nonzero: Value, zero: Value, base: (Value, Value) },
+    PowerExponent { first: Value, repeat: Value, enabled: Value, zero: Value },
     CopySign { negate: Value },
     Selected { enabled: Value, zero: Value },
 }
@@ -139,7 +143,8 @@ fn negate_float(fx: &mut FunctionCx<'_, '_, '_>, value: Value) -> Value {
 impl Weight {
     fn gate(self) -> Option<(Value, Value)> {
         match self {
-            Self::Selected { enabled, zero } | Self::Power { nonzero: enabled, zero, .. } =>
+            Self::Selected { enabled, zero } | Self::Power { nonzero: enabled, zero, .. }
+            | Self::PowerExponent { enabled, zero, .. } =>
                 Some((enabled, zero)),
             _ => None,
         }
@@ -152,7 +157,7 @@ impl Weight {
             // crosses the same edge in the opposite direction.
             Self::FloatCast => convert_float(fx, d),
             Self::Neg => negate_float(fx, d),
-            Self::Product(v) => arithmetic(fx, BinOp::Mul, d, v),
+            Self::Product(v) | Self::FusedProduct(v) => arithmetic(fx, BinOp::Mul, d, v),
             Self::Polar { factor, coordinate, scale, angular } => {
                 let single = fx.bcx.func.dfg.value_type(scale) == types::F32;
                 let smallest = if single { fx.bcx.ins().f32const(f32::MIN_POSITIVE) }
@@ -190,6 +195,49 @@ impl Weight {
                 let alternate = if angular { fx.bcx.ins().fdiv(alternate, scale) } else { alternate };
                 fx.bcx.ins().select(retry, alternate, direct)
             }
+            Self::FixedNumerator { numerator, divisor, quotient } => {
+                // The derivative is -d*a/b². Scale both operands before
+                // multiplying to avoid overflowing the product. If either
+                // ratio leaves the normal range, multiply first instead.
+                let single = fx.bcx.func.dfg.value_type(divisor) == types::F32;
+                let minimum = if single { fx.bcx.ins().f32const(f32::MIN_POSITIVE) }
+                    else { fx.bcx.ins().f64const(f64::MIN_POSITIVE) };
+                let infinity = if single { fx.bcx.ins().f32const(f32::INFINITY) }
+                    else { fx.bcx.ins().f64const(f64::INFINITY) };
+                let normal = |fx: &mut FunctionCx<'_, '_, '_>, value| {
+                    let abs = fx.bcx.ins().fabs(value);
+                    let large = fx.bcx.ins().fcmp(FloatCC::GreaterThanOrEqual, abs, minimum);
+                    let finite = fx.bcx.ins().fcmp(FloatCC::LessThan, abs, infinity);
+                    fx.bcx.ins().band(large, finite)
+                };
+                let ratio = fx.bcx.ins().fdiv(d, divisor);
+                let ordinary = fx.bcx.ins().fmul(quotient, ratio);
+                let a = normal(fx, quotient);
+                let b = normal(fx, ratio);
+                let regular = fx.bcx.ins().band(a, b);
+                let product = fx.bcx.ins().fmul(d, numerator);
+                // Avoid a product that overflowed or one whose subnormal
+                // rounding would be magnified by division. An actual zero
+                // input remains safe to use.
+                let zero = if single { fx.bcx.ins().f32const(0.) } else { fx.bcx.ins().f64const(0.) };
+                let zero_seed = fx.bcx.ins().fcmp(FloatCC::Equal, d, zero);
+                let zero_numerator = fx.bcx.ins().fcmp(FloatCC::Equal, numerator, zero);
+                let has_zero = fx.bcx.ins().bor(zero_seed, zero_numerator);
+                let one = if single { fx.bcx.ins().f32const(1.) } else { fx.bcx.ins().f64const(1.) };
+                let abs_b = fx.bcx.ins().fabs(divisor);
+                let shrinking = fx.bcx.ins().fcmp(FloatCC::GreaterThanOrEqual, abs_b, one);
+                let abs_p = fx.bcx.ins().fabs(product);
+                let finite = fx.bcx.ins().fcmp(FloatCC::LessThan, abs_p, infinity);
+                let large = fx.bcx.ins().fcmp(FloatCC::GreaterThanOrEqual, abs_p, minimum);
+                let accurate = fx.bcx.ins().bor(large, shrinking);
+                let safe = fx.bcx.ins().band(accurate, finite);
+                let safe = fx.bcx.ins().bor(safe, has_zero);
+                let retry = fx.bcx.ins().band_not(safe, regular);
+                let first = fx.bcx.ins().fdiv(product, divisor);
+                let alternate = fx.bcx.ins().fdiv(first, divisor);
+                let value = fx.bcx.ins().select(retry, alternate, ordinary);
+                fx.bcx.ins().fneg(value)
+            }
             Self::SquaredQuotient { divisor, negate } => {
                 let partial = fx.bcx.ins().fdiv(d, divisor);
                 let value = fx.bcx.ins().fdiv(partial, divisor);
@@ -208,8 +256,8 @@ impl Weight {
                 let partial = fx.bcx.ins().fmul(d, v);
                 fx.bcx.ins().fmul(partial, v)
             }
-            Self::Power { factor, base: Some((x, n)), .. } => power_seed(fx, d, factor, x, n),
-            Self::Power { factor, base: None, .. } => fx.bcx.ins().fmul(d, factor),
+            Self::Power { factor, base: (x, n), .. } => power_seed(fx, d, factor, x, n),
+            Self::PowerExponent { first, repeat, .. } => Self::Exponential { first, repeat }.apply(fx, d),
             Self::Selected { .. } => d,
             Self::CopySign { negate } => {
                 let negative = negate_float(fx, d);
@@ -249,7 +297,7 @@ impl Weight {
                 let adjust = fx.bcx.ins().bor(underflow, overflow);
                 fx.bcx.ins().select(adjust, scaled, direct)
             }
-            Self::NegativeProduct(v) => {
+            Self::NegativeProduct(v) | Self::JointDivisor { quotient: v, .. } => {
                 let product = arithmetic(fx, BinOp::Mul, d, v);
                 negate_float(fx, product)
             }
@@ -258,6 +306,70 @@ impl Weight {
 }
 
 type Edge = Option<(usize, Weight)>;
+
+impl Node {
+    fn forward_sum(
+        self, fx: &mut FunctionCx<'_, '_, '_>, ordinary: Value,
+        input: impl Fn(usize) -> Option<Differential>,
+    ) -> Value {
+        // With one inactive multiplier, a fused multiply-add has an
+        // equally simple fused tangent. Preserve the masked result when
+        // either input was inactive on the actual path.
+        if let [Some((left, Weight::FusedProduct(factor))), Some((right, Weight::Unit))]
+            = self.parents
+            && let (Some(a), Some(c)) = (input(left), input(right))
+        {
+            let mut value = fx.bcx.ins().fma(a.value, factor, c.value);
+            for (enabled, _) in [a.gate, c.gate].into_iter().flatten() {
+                value = fx.bcx.ins().select(enabled, value, ordinary);
+            }
+            return value;
+        }
+        // Keep the ordinary (da - q*db)/b for cancellation, including
+        // da == db with a == b close to zero. If the numerator overflowed
+        // or q*db lost precision before division, scale each term separately.
+        let [Some((left, _)), Some((right, Weight::JointDivisor { numerator, divisor, quotient }))]
+            = self.parents else { return ordinary };
+        let Some(db) = input(right) else { return ordinary };
+        let ty = fx.bcx.func.dfg.value_type(divisor);
+        let (zero, minimum, infinity) = if ty == types::F32 {
+            (fx.bcx.ins().f32const(0.), fx.bcx.ins().f32const(f32::MIN_POSITIVE), fx.bcx.ins().f32const(f32::INFINITY))
+        } else {
+            (fx.bcx.ins().f64const(0.), fx.bcx.ins().f64const(f64::MIN_POSITIVE), fx.bcx.ins().f64const(f64::INFINITY))
+        };
+        let abs = fx.bcx.ins().fabs(ordinary);
+        let finite = fx.bcx.ins().fcmp(FloatCC::LessThan, abs, infinity);
+        let exceptional = fx.bcx.ins().icmp_imm_u(IntCC::Equal, finite, 0);
+        let product = fx.bcx.ins().fmul(quotient, db.value);
+        let magnitude = fx.bcx.ins().fabs(product);
+        let tiny = fx.bcx.ins().fcmp(FloatCC::LessThan, magnitude, minimum);
+        let seed = fx.bcx.ins().fcmp(FloatCC::NotEqual, db.value, zero);
+        let nonzero = fx.bcx.ins().fcmp(FloatCC::NotEqual, numerator, zero);
+        let nonzero = fx.bcx.ins().band(seed, nonzero);
+        let loss = fx.bcx.ins().band(tiny, nonzero);
+        let retry = fx.bcx.ins().bor(exceptional, loss);
+        let retry = if let Some((enabled, _)) = db.gate {
+            fx.bcx.ins().band(enabled, retry)
+        } else { retry };
+        let slow = fx.bcx.create_block();
+        let join = fx.bcx.create_block();
+        let result = fx.bcx.append_block_param(join, ty);
+        fx.bcx.ins().brif(retry, slow, &[], join, &[ordinary.into()]);
+        fx.bcx.switch_to_block(slow);
+        let weight = Weight::FixedNumerator { numerator, divisor, quotient };
+        let second = weight.apply(fx, db.value);
+        let alternate = if let Some(da) = input(left) {
+            let first = fx.bcx.ins().fdiv(da.value, divisor);
+            let sum = fx.bcx.ins().fadd(first, second);
+            if let Some((enabled, _)) = da.gate {
+                fx.bcx.ins().select(enabled, sum, second)
+            } else { sum }
+        } else { second };
+        fx.bcx.ins().jump(join, &[alternate.into()]);
+        fx.bcx.switch_to_block(join);
+        result
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Node {
@@ -321,6 +433,12 @@ impl Differential {
         let gate = match (self.gate, weight.gate()) {
             (Some((a, zero)), Some((b, _))) => Some((fx.bcx.ins().band(a, b), zero)),
             (gate, None) | (None, gate) => gate,
+        };
+        // The disabled value must have the same type as the tangent,
+        // including when traversing a precision cast in reverse.
+        let gate = match (weight, gate) {
+            (Weight::FloatCast, Some((enabled, zero))) => Some((enabled, convert_float(fx, zero))),
+            _ => gate,
         };
         Self { value: weight.apply(fx, self.value), gate }
     }
@@ -390,7 +508,9 @@ impl Graph {
                 }
             }
             if let Some(d) = sum {
-                self.0[i].derivative = Some(d.divide(fx, node.divisor));
+                let mut value = d.divide(fx, node.divisor);
+                value.value = node.forward_sum(fx, value.value, |j| self.0[j].derivative);
+                self.0[i].derivative = Some(value);
             }
         }
     }
@@ -406,9 +526,14 @@ impl Graph {
         for i in (0..self.0.len()).rev() {
             let node = self.0[i];
             let Some(d) = node.derivative else { continue };
-            let d = d.divide(fx, node.divisor);
+            let divided = d.divide(fx, node.divisor);
             for (parent, weight) in node.parents.into_iter().flatten() {
-                d.apply(fx, weight).accumulate(fx, &mut self.0[parent].derivative);
+                let term = match weight {
+                    Weight::JointDivisor { numerator, divisor, quotient } =>
+                        d.apply(fx, Weight::FixedNumerator { numerator, divisor, quotient }),
+                    _ => divided.apply(fx, weight),
+                };
+                term.accumulate(fx, &mut self.0[parent].derivative);
             }
         }
     }
@@ -458,7 +583,27 @@ fn binary(
         }
         BinOp::Div => {
             let q = arithmetic(fx, BinOp::Div, a.0, b.0);
-            graph.record(q, a.edge(Unit), b.edge(NegativeProduct(q)), Some(b.0))
+            let ty = fx.bcx.func.dfg.value_type(q);
+            let native = matches!(ty, types::F32 | types::F64);
+            if native && a.1.is_some() && a.1 == b.1 && a.0 == b.0 {
+                // The same primal SSA value and derivative node on both
+                // sides give a constant one wherever the quotient exists.
+                // Mask before propagating a seed that might overflow on
+                // either edge. At zero, infinity or NaN, propagate NaN.
+                let undefined = fx.bcx.ins().fcmp(FloatCC::NotEqual, q, q);
+                let zero = if ty == types::F32 { fx.bcx.ins().f32const(0.) }
+                    else { fx.bcx.ins().f64const(0.) };
+                let gated = graph.record(q, a.edge(Selected { enabled: undefined, zero }), None, None);
+                graph.record(q, gated.edge(Product(q)), None, None)
+            } else if native && a.1.is_none() {
+                let weight = FixedNumerator { numerator: a.0, divisor: b.0, quotient: q };
+                graph.record(q, None, b.edge(weight), None)
+            } else {
+                let weight = if native {
+                    JointDivisor { numerator: a.0, divisor: b.0, quotient: q }
+                } else { NegativeProduct(q) };
+                graph.record(q, a.edge(Unit), b.edge(weight), Some(b.0))
+            }
         }
         _ => return None,
     })
@@ -1420,7 +1565,7 @@ fn read<'tcx>(
 // The usual coefficient n*x^(n-1) can overflow or underflow before
 // meeting the seed. For small integral powers only, retry exceptional
 // coefficients by applying each multiplication or division directly to
-// the seed. Preserve powf semantics for fractional or non-finite powers.
+// the seed. Use quarter powers for eligible remaining exponents.
 fn power_seed(
     fx: &mut FunctionCx<'_, '_, '_>, d: Value, factor: Value, x: Value, n: Value,
 ) -> Value {
@@ -1463,7 +1608,55 @@ fn power_seed(
     let absolute = fx.bcx.ins().fabs(scaled);
     let early = fx.bcx.ins().fcmp(FloatCC::LessThan, absolute, infinity);
     let start = fx.bcx.ins().select(early, scaled, d);
-    fx.bcx.ins().brif(retry, header, &[count.into(), start.into()], join, &[direct.into()]);
+    let large = fx.bcx.create_block();
+    fx.bcx.ins().brif(retry, header, &[count.into(), start.into()], large, &[]);
+
+    // Scale larger integral powers and positive-base fractional powers
+    // without an unbounded loop. Bound |n| below 2^24 so powi's integer
+    // input and its predecessor are exact in either float type.
+    fx.bcx.switch_to_block(large);
+    let magnitude = fx.bcx.ins().iabs(integer);
+    let bounded = fx.bcx.ins().icmp_imm_u(IntCC::UnsignedLessThan, magnitude, 1 << 24);
+    let abs_x = fx.bcx.ins().fabs(x);
+    let zero = if single { fx.bcx.ins().f32const(0.) } else { fx.bcx.ins().f64const(0.) };
+    let positive = fx.bcx.ins().fcmp(FloatCC::GreaterThan, x, zero);
+    let eligible = fx.bcx.ins().bor(exact, positive);
+    let eligible = fx.bcx.ins().band(eligible, bounded);
+    let magnitude_n = fx.bcx.ins().fabs(n);
+    let active = fx.bcx.ins().fcmp(FloatCC::GreaterThan, magnitude_n, zero);
+    let eligible = fx.bcx.ins().band(eligible, active);
+    let finite = fx.bcx.ins().fcmp(FloatCC::LessThan, abs_x, infinity);
+    let nonzero = fx.bcx.ins().fcmp(FloatCC::GreaterThan, abs_x, zero);
+    let regular = fx.bcx.ins().band(finite, nonzero);
+    let split = fx.bcx.ins().band(eligible, regular);
+    let slow = fx.bcx.create_block();
+    fx.bcx.ins().brif(split, slow, &[], join, &[direct.into()]);
+
+    fx.bcx.switch_to_block(slow);
+    let quarter = if single { fx.bcx.ins().f32const(0.25) } else { fx.bcx.ins().f64const(0.25) };
+    let one = if single { fx.bcx.ins().f32const(1.) } else { fx.bcx.ins().f64const(1.) };
+    let previous = fx.bcx.ins().fsub(n, one);
+    let exponent = fx.bcx.ins().fmul(previous, quarter);
+    let abi = AbiParam::new(ty);
+    let root = fx.lib_call(if single { "powf" } else { "pow" },
+                           vec![abi, abi], vec![abi], &[abs_x, exponent])[0];
+    // Keep zero seeds finite even for very large powers. Use the sign
+    // of the original coefficient for odd powers of negative inputs.
+    let cap = if single { fx.bcx.ins().f32const(1e30) } else { fx.bcx.ins().f64const(1e300) };
+    let huge = fx.bcx.ins().fcmp(FloatCC::GreaterThan, root, cap);
+    let repeat = fx.bcx.ins().select(huge, cap, root);
+    let term = fx.bcx.ins().fmul(n, repeat);
+    let first = fx.bcx.ins().fcopysign(term, factor);
+    // For a tiny exponent, n * repeat may vanish before the first
+    // multiplication. Combine n with the seed if that stays normal.
+    let small_n = fx.bcx.ins().fcmp(FloatCC::LessThan, magnitude_n, one);
+    let normal = fx.bcx.ins().fcmp(FloatCC::GreaterThanOrEqual, absolute, smallest);
+    let normal_scale = fx.bcx.ins().band(early, normal);
+    let pre_scale = fx.bcx.ins().band(small_n, normal_scale);
+    let power_seed = fx.bcx.ins().select(pre_scale, scaled, d);
+    let first = fx.bcx.ins().select(pre_scale, repeat, first);
+    let value = Weight::Exponential { first, repeat }.apply(fx, power_seed);
+    fx.bcx.ins().jump(join, &[value.into()]);
 
     fx.bcx.switch_to_block(header);
     let product = fx.bcx.ins().fmul(seed, x);
@@ -1517,7 +1710,7 @@ fn power(
     let factor = fx.bcx.ins().fmul(scale, previous);
     let bits = fx.bcx.ins().iconst(int, 0);
     let zero = codegen_bitcast(fx, ty, bits);
-    graph.record(y, x.edge(Weight::Power { factor, nonzero, zero, base: Some((x.0, scale)) }), None, None)
+    graph.record(y, x.edge(Weight::Power { factor, nonzero, zero, base: (x.0, scale) }), None, None)
 }
 
 // Float methods may expand to foreign functions. Verify both the
@@ -1731,6 +1924,12 @@ fn math(
     {
         // Keep the primal fused, even when a*b would overflow or round.
         let y = fx.bcx.ins().fma(a.0, b.0, c.0);
+        if b.1.is_none() {
+            return Some(graph.record(y, a.edge(FusedProduct(b.0)), c.edge(Unit), None));
+        }
+        if a.1.is_none() {
+            return Some(graph.record(y, b.edge(FusedProduct(a.0)), c.edge(Unit), None));
+        }
         let product = graph.node(a.edge(Product(b.0)), b.edge(Product(a.0)), None);
         return Some(graph.record(y, product.map(|i| (i, Unit)), c.edge(Unit), None));
     }
@@ -1823,15 +2022,29 @@ fn math(
             let magnitude = fx.bcx.ins().fabs(n.0);
             let limit = constant(fx, if single { 16777216. } else { 9007199254740992. });
             let large = fx.bcx.ins().fcmp(FloatCC::GreaterThanOrEqual, magnitude, limit);
-            let regular = fx.bcx.ins().fcmp(FloatCC::NotEqual, x.0, zero);
-            let use_ratio = fx.bcx.ins().band(large, regular);
+            // Every finite exponent at or above the precision limit in
+            // magnitude is even. At signed zero and infinity, x^(n-1)
+            // has the magnitude of x^n and the sign of x. Dividing by
+            // the base would form 0/0 or infinity/infinity.
+            let infinity = constant(fx, f64::INFINITY);
+            let finite_n = fx.bcx.ins().fcmp(FloatCC::LessThan, magnitude, infinity);
+            let absolute = fx.bcx.ins().fabs(x.0);
+            let infinite = fx.bcx.ins().fcmp(FloatCC::Equal, absolute, infinity);
+            let is_zero = fx.bcx.ins().fcmp(FloatCC::Equal, absolute, zero);
+            let endpoint = fx.bcx.ins().bor(is_zero, infinite);
+            let even = fx.bcx.ins().band(large, finite_n);
+            let special = fx.bcx.ins().band(endpoint, even);
+            let excluded = fx.bcx.ins().bor(special, is_zero);
+            let use_ratio = fx.bcx.ins().band_not(large, excluded);
             let safe = fx.bcx.ins().select(nonzero, prior, zero);
             let previous = pow(fx, safe);
             let divisor = fx.bcx.ins().select(use_ratio, x.0, one);
             let ratio = fx.bcx.ins().fdiv(y, divisor);
             let scale = fx.bcx.ins().select(use_ratio, ratio, previous);
+            let signed = fx.bcx.ins().fcopysign(y, x.0);
+            let scale = fx.bcx.ins().select(special, signed, scale);
             let factor = fx.bcx.ins().fmul(n.0, scale);
-            (index, Power { factor, nonzero, zero, base: Some((x.0, n.0)) })
+            (index, Power { factor, nonzero, zero, base: (x.0, n.0) })
         });
         let exponent = n.1.map(|index| {
             // The function is constant in the exponent for 1^n and for
@@ -1845,7 +2058,42 @@ fn math(
             let safe = fx.bcx.ins().select(nonzero, x.0, one);
             let log = fx.lib_call(if single { "logf" } else { "log" }, vec![abi], vec![abi], &[safe])[0];
             let factor = fx.bcx.ins().fmul(y, log);
-            (index, Power { factor, nonzero, zero, base: None })
+            // If either x^n or x^n ln(x) leaves the normal range, apply
+            // four quarter powers to the seed. Only positive finite bases
+            // and finite exponents admit this rewrite.
+            let minimum = constant(fx, if single { f32::MIN_POSITIVE as f64 } else { f64::MIN_POSITIVE });
+            let infinity = constant(fx, f64::INFINITY);
+            let magnitude = fx.bcx.ins().fabs(factor);
+            let tiny_power = fx.bcx.ins().fcmp(FloatCC::LessThan, y, minimum);
+            let tiny_factor = fx.bcx.ins().fcmp(FloatCC::LessThan, magnitude, minimum);
+            let tiny = fx.bcx.ins().bor(tiny_power, tiny_factor);
+            let huge = fx.bcx.ins().fcmp(FloatCC::Equal, magnitude, infinity);
+            let exceptional = fx.bcx.ins().bor(tiny, huge);
+            let positive = fx.bcx.ins().fcmp(FloatCC::GreaterThan, x.0, zero);
+            let finite = fx.bcx.ins().fcmp(FloatCC::LessThan, x.0, infinity);
+            let valid = fx.bcx.ins().band(positive, finite);
+            let abs_n = fx.bcx.ins().fabs(n.0);
+            let finite_n = fx.bcx.ins().fcmp(FloatCC::LessThan, abs_n, infinity);
+            let valid = fx.bcx.ins().band(valid, finite_n);
+            let split = fx.bcx.ins().band(valid, exceptional);
+            let slow = fx.bcx.create_block();
+            let join = fx.bcx.create_block();
+            let first = fx.bcx.append_block_param(join, abi.value_type);
+            let repeat = fx.bcx.append_block_param(join, abi.value_type);
+            fx.bcx.ins().brif(split, slow, &[], join, &[factor.into(), one.into()]);
+            fx.bcx.switch_to_block(slow);
+            let quarter = constant(fx, 0.25);
+            let exponent = fx.bcx.ins().fmul(n.0, quarter);
+            let root = pow(fx, exponent);
+            // Beyond this bound every nonzero finite seed overflows.
+            // Keep the factors finite for either sign of a zero seed.
+            let cap = constant(fx, if single { 1e30 } else { 1e300 });
+            let large = fx.bcx.ins().fcmp(FloatCC::GreaterThan, root, cap);
+            let root = fx.bcx.ins().select(large, cap, root);
+            let term = fx.bcx.ins().fmul(root, log);
+            fx.bcx.ins().jump(join, &[term.into(), root.into()]);
+            fx.bcx.switch_to_block(join);
+            (index, PowerExponent { first, repeat, enabled: nonzero, zero })
         });
         return Some(graph.record(y, base, exponent, None));
     }
@@ -2125,21 +2373,33 @@ fn native_float(t: Ty<'_>) -> bool {
     matches!(*t.kind(), ty::Float(FloatTy::F32 | FloatTy::F64))
 }
 
-// Control flow and helper signatures outside this straight-line path
-// still require one floating-point type throughout the primal.
+// Mixed widths are confined to an acyclic root body with discrete
+// control flow. Calls still have one width, that of the root result.
 fn mixed_float_body(body: &Body<'_>) -> bool {
     let result = body.local_decls[mir::RETURN_PLACE].ty;
-    let start = &body.basic_blocks[mir::START_BLOCK];
-    native_float(result) && body.basic_blocks.len() == 1
-        && matches!(start.terminator().kind, TerminatorKind::Return)
+    native_float(result)
         && body.local_decls.iter_enumerated().all(|(local, decl)| {
-            native_float(decl.ty) || (local.index() <= body.arg_count
+            native_float(decl.ty) || matches!(decl.ty.kind(), ty::Bool) || counters::integer(decl.ty)
+                || matches!(decl.ty.kind(), ty::Tuple(fields) if fields.len() == 2
+                    && counters::integer(fields[0]) && matches!(fields[1].kind(), ty::Bool))
+                || (local.index() <= body.arg_count
                 && (value_record(decl.ty) || matches!(*decl.ty.kind(), ty::Ref(_, t, m)
                     if !m.is_mut() && (value_record(t) || native_float(t)))))
         })
         && (body.local_decls.iter().any(|l| native_float(l.ty) && l.ty != result)
-            || start.statements.iter().any(|s| matches!(&s.kind, StatementKind::Assign(a)
-                if matches!(a.1, Rvalue::Cast(CastKind::FloatToFloat, ..)))))
+            || body.basic_blocks.iter().any(|block| block.statements.iter().any(|s|
+                matches!(&s.kind, StatementKind::Assign(a)
+                    if matches!(a.1, Rvalue::Cast(CastKind::FloatToFloat, ..))))))
+        && body.basic_blocks.iter().all(|block| match &block.terminator().kind {
+            TerminatorKind::Return | TerminatorKind::Goto { .. } | TerminatorKind::SwitchInt { .. } => true,
+            TerminatorKind::Assert { msg, .. } => counters::integer_assertion(msg),
+            // block_effects checks the argument widths and actual callee
+            // signature before admitting an intrinsic or scalar helper.
+            TerminatorKind::Call { destination, target: Some(_), .. } =>
+                destination.projection.is_empty() && body.local_decls[destination.local].ty == result,
+            _ => false,
+        })
+        && !rustc_data_structures::graph::is_cyclic(&body.basic_blocks)
 }
 
 fn bit_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> {
@@ -2214,8 +2474,9 @@ fn block_effects<'tcx>(
                     let flag = predicate(fx, predicates, x);
                     Some(counters::cast(fx, flag, tcx.types.bool, *to))
                 }
-                CastKind::FloatToInt if x.ty(body, tcx) == ty => {
-                    let src = read(fx, body, locals, fields, &mut expansion.graph, x, ty)
+                CastKind::FloatToInt if x.ty(body, tcx) == ty || (mixed && native_float(x.ty(body, tcx))) => {
+                    let from = x.ty(body, tcx);
+                    let src = read(fx, body, locals, fields, &mut expansion.graph, x, from)
                         .unwrap_or_else(|| fail("expected a float operand")).0;
                     let dst = fx.clif_type(*to).unwrap();
                     Some(crate::cast::clif_int_or_float_cast(fx, src, false, dst, matches!(to.kind(), ty::Int(_))))
@@ -2296,7 +2557,9 @@ fn block_effects<'tcx>(
         }
         // Loop counters live in CPlaces. Acyclic integer operands live in
         // the current branch's scalar frame, with no derivative node.
-        if dst_ty == ty && let Rvalue::Cast(mir::CastKind::IntToFloat, x, _) = rhs {
+        if (dst_ty == ty || (mixed && native_float(dst_ty)))
+            && let Rvalue::Cast(mir::CastKind::IntToFloat, x, _) = rhs
+        {
             let src = x.ty(body, tcx);
             if !counters::integer(src) {
                 fail("unsupported integer cast");
@@ -2307,7 +2570,7 @@ fn block_effects<'tcx>(
             } else {
                 counters::operand(fx, integers, x).unwrap_or_else(|| fail("expected a counter")).load_scalar(fx)
             };
-            let to = fx.clif_type(ty).unwrap();
+            let to = fx.clif_type(dst_ty).unwrap();
             let float = crate::cast::clif_int_or_float_cast(fx, value, matches!(src.kind(), ty::Int(_)), to, false);
             locals[dst.local.index()] = Some(ScalarValue(float, None));
             continue;
@@ -2457,7 +2720,8 @@ fn block_effects<'tcx>(
                         BinOp::Ge => FloatCC::GreaterThanOrEqual,
                         _ => fail("expected a float comparison"),
                     };
-                    let mut load = |x: &Operand<'tcx>| read(fx, body, locals, fields, &mut expansion.graph, x, ty)
+                    let comparison_ty = if mixed { operands.0.ty(body, tcx) } else { ty };
+                    let mut load = |x: &Operand<'tcx>| read(fx, body, locals, fields, &mut expansion.graph, x, comparison_ty)
                         .unwrap_or_else(|| fail("expected float comparison operands")).0;
                     let a = load(&operands.0);
                     let b = load(&operands.1);
@@ -2858,6 +3122,7 @@ fn evaluate<'tcx>(
             if let Some(out) = output
                 && expansion.active.len() == 1 && expansion.ref_fields.is_empty()
                 && callers.is_empty() && pending.is_empty() && exit.is_none()
+                && !mixed_float_body(body)
                 && body.local_decls[call.destination].ty == ty
                 && matches!(resume.terminator().kind, TerminatorKind::Return)
                 && call.body.local_decls[mir::RETURN_PLACE].ty == ty
