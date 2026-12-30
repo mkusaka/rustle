@@ -233,3 +233,26 @@ Run `python3 tools/test-x64-aggregate.py "$root/bin/rustc" "$plugin"`
 with Unicorn to exercise C aggregate calls and returns on Linux,
 Darwin and Windows. On Darwin, x86-64 C stack arguments support
 alignment up to 16 bytes. Greater alignment is rejected.
+
+### Standard library guide examples
+
+With rust-src installed, run the pinned compiler and its matching backend.
+
+```bash
+python3 tools/compare-library-guides.py "$root/bin/rustc" "$plugin"
+```
+
+The comparison uses the leading block of inner line documentation in
+top-level Rust files and direct child module roots under core, alloc and
+std. It extracts blocks containing fenced examples, builds them as modules
+in an edition 2024 crate and compares every test name and status across
+rustdoc suites. It requires an invocation of the selected doctest builder.
+It excludes item docs and deeper modules. Examples marked no_run only
+check compilation. This exercise uses the installed sysroot.
+
+The pinned nightly comparison produced 135 passes and four ignored cases
+in 27 modules. For a separate Ohm control, use the pinned stock Ohm rustc
+with `--control-only` and omit the plugin argument. This produced 140 passes
+and four ignored cases across 28 modules. The Ohm host build uses
+`--expect` with the digest of the sorted control results so that it can
+verify the same cases without invoking LLVM on the candidate host.

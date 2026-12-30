@@ -286,6 +286,10 @@ if [[ ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-gates-* || ${RUSTLE_OHM_GAT
     ohm_probe compiler-gates python3 "$tools/compiler-inventory.py" --ohm-source "$src" \
         --probe ohm --mode candidate --compiler "$root/bin/rustc" --backend "$plugin"
 fi
+# Compare every test name and status with the pinned Ohm LLVM control.
+# The candidate host never runs the control compiler.
+ohm_probe library-guides python3 "$tools/compare-library-guides.py" "$root/bin/rustc" "$plugin" \
+    --expect cac753207792989a37ffb2513ce047d2575105817da2fe70a297878d0739a2da
 ohm_probe autodiff python3 "$tools/test-autodiff.py" "$root/bin/rustc" "$plugin" \
     "$src/tests/run-make/autodiff/type-trees"
 ohm_probe xray python3 "$tools/xray-test.py" "$root/bin/rustc" "$plugin"
