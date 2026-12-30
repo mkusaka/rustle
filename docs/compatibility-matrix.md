@@ -101,6 +101,7 @@ python3 tools/test-aarch64-varargs.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-valist.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-wide.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-quad.py "$root/bin/rustc" "$plugin"
+python3 tools/test-aarch64-va-hfa.py "$root/bin/rustc" "$plugin"
 ```
 
 The first probe traces the trailing argument in 27 Linux, Darwin and
@@ -130,10 +131,14 @@ integers. Its Linux and Darwin executions include 616 mixed-compiler
 round trips and 308 controls. Windows variadic definitions and general
 aggregate reads through va_arg remain outside this coverage.
 
-The quad-precision probe uses Linux GNU and musl objects. It checks
+The quad-precision probe uses eleven AArch64 targets. It checks
 named f16, f64 and f128 arguments followed by variadic values, including
-f128 across the register and stack boundary. Each target runs 612
-mixed-compiler calls and 306 LLVM controls under emulation.
+f128 across the register and stack boundary. Linux GNU and musl each
+run 612 mixed-compiler calls and 306 LLVM controls. Nine further
+targets each run 136 mixed calls and 68 controls. The homogeneous
+floating-point aggregate probe tests fixed parameters on Linux GNU
+and FreeBSD, with 576 mixed calls and 288 controls each. These probes
+execute under emulation.
 
 ### AArch64 CPU selection
 
@@ -319,3 +324,32 @@ execution tests under emulation. No Windows runtime is linked.
 The same variadic probe checks Darwin and the eleven additional LP64
 SysV targets used by the aggregate test. Including Windows, it runs
 5,070 mixed compiler calls and 2,535 control calls in total.
+
+### Library stability labels and Cargo command inventory
+
+```bash
+LD_LIBRARY_PATH="$root/lib" python3 tools/library-inventory.py "$root" --control --backend "$plugin"
+ohm=$(rustc +ohm --print sysroot)
+LD_LIBRARY_PATH="$ohm/lib" python3 tools/library-inventory.py "$ohm" --control
+```
+
+The inventory reads direct stability attributes with a leading feature
+name in the installed core, alloc and std source trees. It omits labels
+generated through macros and declarations in other trees. The probe
+enables labels in batches on one Vec and String function and splits
+rejected batches to identify individual diagnostics. It adds the
+required adt_const_params prerequisite for two gates. Each result is
+a feature admission check on x86-64 Linux. It gives no assurance that
+the APIs behind that gate execute correctly.
+
+| Toolchain | Labels | Object emitted | Unknown feature E0635 | Cargo help commands |
+| --- | ---: | ---: | ---: | ---: |
+| Pinned nightly, stock and Rustle | 1,783 | 1,747 | 36 | 38 |
+| Ohm distribution, stock | 1,751 | 1,716 | 35 | 40 |
+
+All nightly admission outcomes agreed by name. The unknown labels include
+platform-specific APIs. To compare with a separate host, pass the control
+digest using `--expect` and omit `--control`. The digest covers the labels
+and gate results only. The Cargo check isolates configuration and PATH,
+excludes aliases and removed commands, and exercises help only. Ohm also
+lists gc and worktree. This inventory does not execute their operations.

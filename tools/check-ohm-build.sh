@@ -283,6 +283,8 @@ done
 ohm_probe large-uninit "$root/bin/rustc" "-Zcodegen-backend=$plugin" --edition=2024 \
     -O --crate-type=lib --emit=obj "$tools/test-big-uninit.rs" -o big-uninit.o
 if [[ ${GITHUB_REF:-} == refs/heads/ci/ohm-host-full-gates-* || ${RUSTLE_OHM_GATES:-} == 1 ]]; then
+    ohm_probe library-gates python3 "$tools/library-inventory.py" "$root" --backend "$plugin" \
+        --expect 22416ffc34a96c9822ba73b3869900f28f39c413d6378ec73dbc0104d027119f
     ohm_probe compiler-gates python3 "$tools/compiler-inventory.py" --ohm-source "$src" \
         --probe ohm --mode candidate --compiler "$root/bin/rustc" --backend "$plugin"
 fi
