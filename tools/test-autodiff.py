@@ -2500,12 +2500,14 @@ fn advance(x: &mut f32, mut n: u8) -> f32 {
 }
 
 #[autodiff_forward(jafter, Dual, Const, Dual)]
+#[autodiff_reverse(rafter, Duplicated, Const, Active)]
 fn after(x: &mut f32, n: u8) -> f32 {
     *x *= 2.;
     *x + (n + 1) as f32
 }
 
 #[autodiff_reverse(rrollover, Duplicated, Const, Active)]
+#[autodiff_forward(jrollover, Dual, Const, Dual)]
 fn rollover(x: &mut f32, mut n: u8) -> f32 {
     while n != 0 { *x *= 2.; n += 1; }
     *x
@@ -2579,6 +2581,25 @@ fn loop_mul(x: f32, mut factor: i8, mut n: u32) -> f32 {
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
+        Some("unwind") => {
+            use std::panic::{catch_unwind, AssertUnwindSafe};
+            for case in 0..4 {
+                let (mut x, mut dx) = (black_box(2.), 3.);
+                let n = black_box(if case < 2 { 255 } else { 254 });
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    match case {
+                        0 => { black_box(jafter(&mut x, &mut dx, n)); }
+                        1 => { black_box(rafter(&mut x, &mut dx, n, 4.)); }
+                        2 => { black_box(jrollover(&mut x, &mut dx, n)); }
+                        _ => { black_box(rrollover(&mut x, &mut dx, n, 4.)); }
+                    }
+                }));
+                assert!(result.is_err());
+                // Either one write before the assertion, or two loop
+                // iterations before incrementing 255. No shadow commit.
+                assert_eq!((x, dx), (if case < 2 { 4. } else { 8. }, 3.));
+            }
+        }
         Some("after") => {
             let (mut x, mut dx) = (2., 3.);
             assert_eq!(jafter(&mut x, &mut dx, black_box(255)), (4., 6.));
@@ -2913,11 +2934,17 @@ with tempfile.TemporaryDirectory() as directory:
             for overflow in ("yes", "no"):
                 exe = Path(directory) / f"arithmetic-{opt}-{debug}-{overflow}"
                 flags = [f"-Copt-level={opt}", f"-Cdebug-assertions={debug}", f"-Coverflow-checks={overflow}"]
+                if overflow == "yes":
+                    flags.append("-Cpanic=unwind")
                 built = subprocess.run([*cmd, enable, *flags, "-Clinker=gcc", "-Clinker-features=-lld",
                                         "-Clink-arg=-fuse-ld=bfd", "-o", exe.name, "-"],
                                        cwd=directory, env=env, text=True, input=INTEGER_OPS, capture_output=True)
                 if built.returncode:
                     raise SystemExit(f"Autodiff integer compilation failed for {flags}")
+                if overflow == "yes":
+                    run = subprocess.run([exe, "unwind"], cwd=directory, env=env, timeout=15, capture_output=True)
+                    if run.returncode:
+                        raise SystemExit(f"Autodiff write visibility during unwind failed for {flags}")
                 for case, verb in (("normal", None), ("add", "add"), ("sub", "subtract"),
                                    ("mul", "multiply"), ("loop", "multiply"),
                                    ("after", "add"), ("rollover", "add"),

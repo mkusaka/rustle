@@ -1,4 +1,4 @@
-"""Stage optional outlined GNU libasan memory checks on x86-64 Linux."""
+"""Stage outlined ASan and TSan memory checks on x86-64 Linux."""
 from pathlib import Path
 import sys
 
@@ -16,6 +16,14 @@ gate = text[text.index(start):text.index(end, text.index(start))]
 # The built-in gnuasan target enables ADDRESS implicitly. Standalone
 # objects import callbacks. Link steps require the explicit shared runtime.
 address = """
+        // Standalone TSan objects import callbacks. Do not accept link
+        // requests without a supported instrumented runtime and sysroot.
+        let thread_object = sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnutsan"
+            && sess.sanitizers() == rustc_target::spec::SanitizerSet::THREAD
+            && sess.opts.output_types.contains_key(&OutputType::Object)
+            && !sess.opts.output_types.contains_key(&OutputType::Exe)
+            && !sess.panic_strategy().unwinds()
+            && z.sanitizer_ignorelist.is_empty() && z.sanitizer_recover.is_empty();
         let address_target = sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnuasan";
         let address_object = address_target
             && sess.opts.output_types.contains_key(&OutputType::Object)
@@ -29,7 +37,7 @@ address = """
 text = text.replace(gate, gate + address)
 if text.count("!system_lsan,") != 1:
     raise SystemExit("Unexpected sanitizer selection gate")
-text = text.replace("!system_lsan,", "!system_lsan && !system_asan,")
+text = text.replace("!system_lsan,", "!system_lsan && !system_asan && !thread_object,")
 text = text.replace("(system_lsan && !z.sanitizer_", "((system_asan || system_lsan) && !z.sanitizer_")
 recover = "(system_asan || system_lsan) && !z.sanitizer_recover.is_empty()"
 if text.count(recover) != 1:
@@ -43,7 +51,16 @@ source = source.replace(anchor, anchor + """
             .contains(rustc_target::spec::SanitizerSet::ADDRESS)
     {
         let recover = tcx.sess.opts.unstable_opts.sanitizer_recover.contains(rustc_target::spec::SanitizerSet::ADDRESS);
-        rustle_address_checks(module, &mut func, recover);
+        rustle_memory_checks(tcx, module, &mut func, recover, false);
+    }
+    if tcx.sess.sanitizers().contains(rustc_target::spec::SanitizerSet::THREAD)
+        && !tcx.codegen_instance_attrs(instance.def).sanitizers.disabled
+            .contains(rustc_target::spec::SanitizerSet::THREAD)
+    {
+        if !inline_asm.is_empty() {
+            tcx.dcx().fatal("Rustle ThreadSanitizer does not support inline assembly");
+        }
+        rustle_memory_checks(tcx, module, &mut func, false, true);
     }
 """)
 base.write_text(source + "\n" + Path(__file__).with_suffix(".rs").read_text())
@@ -57,7 +74,8 @@ anchor = "    super::predefine_mono_items(tcx, &mut module.module, &mono_items);
 if text.count(anchor) != 1:
     raise SystemExit("Unexpected AOT sanitizer staging")
 driver.write_text(text.replace(anchor, anchor + """
-    if tcx.sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnuasan"
+    let tsan = tcx.sess.sanitizers().contains(rustc_target::spec::SanitizerSet::THREAD);
+    if tsan || tcx.sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnuasan"
         && tcx.sess.sanitizers().contains(rustc_target::spec::SanitizerSet::ADDRESS)
     {
         use cranelift_module::{DataDescription, Linkage, Module};
@@ -66,11 +84,16 @@ driver.write_text(text.replace(anchor, anchor + """
         init.set_custom_section(".init_array.00001");
         init.set_align(8);
         init.set_used(true);
-        init.define(vec![0; 16].into_boxed_slice());
+        init.define(vec![0; if tsan { 8 } else { 16 }].into_boxed_slice());
         let sig = m.make_signature();
-        for (offset, name) in [(0, "__asan_init"), (8, "__asan_version_mismatch_check_v8")] {
+        let hooks: &[(u32, &str)] = if tsan {
+            &[(0, "__tsan_init")]
+        } else {
+            &[(0, "__asan_init"), (8, "__asan_version_mismatch_check_v8")]
+        };
+        for &(offset, name) in hooks {
             let id = m.declare_function(name, Linkage::Import, &sig)
-                .unwrap_or_else(|_| tcx.dcx().fatal("incompatible AddressSanitizer runtime symbol"));
+                .unwrap_or_else(|_| tcx.dcx().fatal("incompatible sanitizer runtime symbol"));
             let func = m.declare_func_in_data(id, &mut init);
             init.write_function_addr(offset, func);
         }
@@ -78,3 +101,17 @@ driver.write_text(text.replace(anchor, anchor + """
         m.define_data(id, &init).unwrap();
     }
 """))
+
+
+# Reject atomics before CLIF lowers them into ordinary memory instructions.
+intrinsics = src / "intrinsics/mod.rs"
+text = intrinsics.read_text()
+anchor = "    let intrinsic = fx.tcx.item_name(instance.def_id());"
+if text.count(anchor) != 1:
+    raise SystemExit("Unexpected sanitizer intrinsic dispatch")
+intrinsics.write_text(text.replace(anchor, anchor + """
+    if intrinsic.as_str().starts_with("atomic_")
+        && fx.tcx.sess.sanitizers().contains(rustc_target::spec::SanitizerSet::THREAD)
+    {
+        fx.tcx.dcx().fatal("Rustle ThreadSanitizer does not support atomic intrinsics");
+    }"""))

@@ -42,12 +42,7 @@ if text.count(anchor) != 1:
     raise SystemExit("Unexpected Windows dllimport access anchor")
 path.write_text(text.replace(anchor, """                    GlobalAlloc::Static(def_id) if rustle_dllimport(fx.tcx, def_id) => {
                         let instance = Instance::mono(fx.tcx, def_id);
-                        let name = format!("__imp_{}", fx.tcx.symbol_name(instance).name);
-                        let cell = fx.module.declare_data(&name, Linkage::Import, false, false)
-                            .unwrap_or_else(|err| fx.tcx.dcx().fatal(err.to_string()));
-                        let id = fx.module.declare_data_in_func(cell, fx.bcx.func);
-                        let address = fx.bcx.ins().symbol_value(fx.pointer_type, id);
-                        fx.bcx.ins().load(fx.pointer_type, MemFlagsData::trusted(), address, 0)
+                        rustle_import_address(fx, instance)
                     }
 """ + anchor) + """
 #[allow(rustc::bad_opt_access)]
@@ -72,4 +67,57 @@ fn rustle_dllimport(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
         && !tcx.sess.opts.cg.linker_plugin_lto.enabled()
         && !tcx.is_codegened_item(def_id)
 }
+
+fn rustle_import_address<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    instance: Instance<'tcx>,
+) -> Value {
+    let name = format!("__imp_{}", crate::abi::vectorcall_symbol(fx.tcx, instance).name);
+    let cell = fx.module.declare_data(&name, Linkage::Import, false, false)
+        .unwrap_or_else(|err| fx.tcx.dcx().fatal(err.to_string()));
+    let id = fx.module.declare_data_in_func(cell, fx.bcx.func);
+    let address = fx.bcx.ins().symbol_value(fx.pointer_type, id);
+    fx.bcx.ins().load(fx.pointer_type, MemFlagsData::trusted(), address, 0)
+}
+
+pub(crate) fn rustle_fn_address<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    instance: Instance<'tcx>,
+) -> Value {
+    use rustc_target::spec::Env;
+    // An import thunk is callable but has a different address from the
+    // function exported by the provider. Match rustc's MinGW exception.
+    if fx.tcx.sess.target.is_like_windows
+        && !matches!(fx.tcx.sess.target.env, Env::Gnu | Env::Uclibc)
+        && matches!(instance.def, ty::InstanceKind::Item(_))
+        && fx.tcx.is_foreign_item(instance.def_id())
+        && fx.tcx.native_library(instance.def_id()).is_some_and(|lib| lib.kind.is_dllimport())
+    {
+        return rustle_import_address(fx, instance);
+    }
+    let func = fx.get_function_ref(instance);
+    fx.bcx.ins().func_addr(fx.pointer_type, func)
+}
 """)
+
+# Reification can survive as a MIR cast or be folded into a constant.
+text = path.read_text()
+anchor = """                        let func_id = crate::abi::import_function(fx.tcx, fx.module, instance);
+                        let local_func_id = fx.module.declare_func_in_func(func_id, fx.bcx.func);
+                        fx.bcx.ins().func_addr(fx.pointer_type, local_func_id)"""
+if text.count(anchor) != 1:
+    raise SystemExit("Unexpected function address constant")
+path.write_text(text.replace(anchor, "                        rustle_fn_address(fx, instance)"))
+
+path = path.with_name("base.rs")
+text = path.read_text()
+start = """                            let func_ref = fx.get_function_ref(
+                                Instance::resolve_for_fn_ptr("""
+end = """                                .unwrap(),
+                            );
+                            let func_addr = fx.bcx.ins().func_addr(fx.pointer_type, func_ref);"""
+if text.count(start) != 1 or text.count(end) != 1:
+    raise SystemExit("Unexpected function address cast")
+path.write_text(text.replace(start, "                            let instance = Instance::resolve_for_fn_ptr(")
+                .replace(end, """                                .unwrap();
+                            let func_addr = crate::constant::rustle_fn_address(fx, instance);"""))

@@ -83,3 +83,47 @@ with tempfile.TemporaryDirectory() as tmp:
             raise SystemExit("Expected an explicit system runtime for gnuasan")
         if run("./explicit").returncode:
             raise SystemExit("Failed to execute gnuasan probe")
+
+# Record the outlined TSan events without depending on whether a system
+# ThreadSanitizer runtime can reserve its shadow mapping on the CI host.
+recorder = r"""
+#include <stdint.h>
+#include <stddef.h>
+extern void copy_word(const uint64_t *, uint64_t *);
+static uint64_t source_word = 97, destination_word;
+static int ready, depth, reads, writes, errors;
+void __tsan_init(void) { ready = 1; }
+void __tsan_func_entry(void *pc) { if (!pc || !ready) ++errors; ++depth; }
+void __tsan_func_exit(void) { if (--depth < 0) ++errors; }
+void __tsan_read_range(void *address, size_t size) {
+    if (address == &source_word) {
+        if (size != 8 || depth != 1 || writes) ++errors;
+        ++reads;
+    }
+}
+void __tsan_write_range(void *address, size_t size) {
+    if (address == &destination_word) {
+        if (size != 8 || depth != 1 || reads != 1 || destination_word) ++errors;
+        ++writes;
+    }
+}
+int main(void) {
+    copy_word(&source_word, &destination_word);
+    return errors || depth || reads != 1 || writes != 1 || destination_word != 97;
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    Path(tmp, "probe.rs").write_bytes(fixture.split(b'#[unsafe(no_mangle)] pub extern "C" fn main')[0])
+    Path(tmp, "record.c").write_text(recorder)
+    args = [*cmd[:3], "--target=x86_64-unknown-linux-gnutsan", "--crate-type=lib",
+            "-Cpanic=abort", "probe.rs"]
+    for level in (0, 3):
+        build = [*args, f"-Copt-level={level}"]
+        if run(*build, "--emit=obj", "-o", "probe.o").returncode:
+            raise SystemExit("Failed to emit gnutsan object")
+        if run("gcc", "record.c", "probe.o", "-o", "record").returncode or run("./record").returncode:
+            raise SystemExit("Unexpected TSan callbacks or memory effects")
+    for opts in (["--emit=obj,link"], ["--emit=obj", "-Cpanic=unwind"]):
+        result = run(*args, *opts)
+        if not result.returncode or b"-Zsanitizer is not supported" not in result.stderr:
+            raise SystemExit("Expected rejection outside the gnutsan object subset")

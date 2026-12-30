@@ -37,6 +37,7 @@ for arch, machine in (("x86_64", 62), ("aarch64", 183), ("riscv64gc", 243)):
     for os_name, abi in (("freebsd", 9), ("hermit", 255), ("openbsd", 12)):
         check(f"{arch}-unknown-{os_name}", ("elf", 2, 1, abi, 0, machine, 5 if machine == 243 else 0))
 check("x86_64-unknown-linux-gnuasan", ("elf", 2, 1, 3, 0, 62, 0))
+check("x86_64-unknown-linux-gnutsan", ("elf", 2, 1, 3, 0, 62, 0))
 check("x86_64-unknown-illumos", ("elf", 2, 1, 6, 0, 62, 0))
 check("x86_64-pc-solaris", ("elf", 2, 1, 6, 0, 62, 0))
 check("x86_64-unknown-uefi", ("coff", "6486"))
@@ -164,6 +165,13 @@ unsafe extern "C" { static mut SAVED: u64; }
 #[unsafe(no_mangle)] pub extern "C" fn address() -> *mut u64 { &raw mut SAVED }
 """)
         assert (b"__imp_SAVED\0" in obj) == imported, (target, kind)
+    for level in (0, 3):
+        obj = check(target, ("coff", machine), f"-Copt-level={level}", source=zero_base + b"""
+#[link(name="supplier", kind="raw-dylib")]
+unsafe extern "C" { fn fetch() -> u64; }
+#[unsafe(no_mangle)] pub extern "C" fn addr() -> unsafe extern "C" fn() -> u64 { fetch }
+""")
+        assert (b"__imp_fetch\0" in obj) == target.endswith("msvc"), (target, level)
 
 for target, machine in (("x86_64-pc-windows-msvc", "6486"), ("aarch64-pc-windows-msvc", "64aa"),
                         ("x86_64-unknown-uefi", "6486")):
