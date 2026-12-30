@@ -381,7 +381,14 @@ fn running_application(proc: &Path, target: &Path) -> bool {
     }
     if !matches!(
         exe.file_name().and_then(|name| name.to_str()),
-        Some("qemu-aarch64" | "qemu-aarch64-static" | "qemu-riscv64" | "qemu-riscv64-static")
+        Some(
+            "qemu-x86_64"
+                | "qemu-x86_64-static"
+                | "qemu-aarch64"
+                | "qemu-aarch64-static"
+                | "qemu-riscv64"
+                | "qemu-riscv64-static"
+        )
     ) {
         return false;
     }
@@ -585,6 +592,11 @@ mod tests {
         assert!(running_application(&proc, &target));
         fs::write(&cmdline, format!("qemu\0-L\0/usr\0{}\0", guest.display()))?;
         assert!(running_application(&proc, &target));
+        for name in ["qemu-x86_64", "qemu-x86_64-static"] {
+            fs::remove_file(&exe)?;
+            symlink(root.path().join(name), &exe)?;
+            assert!(running_application(&proc, &target));
+        }
         fs::set_permissions(&guest, fs::Permissions::from_mode(0o644))?;
         assert!(!running_application(&proc, &target));
         Ok(())

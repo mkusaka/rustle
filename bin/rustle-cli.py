@@ -2467,7 +2467,8 @@ def running_application(proc, target):
         exe = (proc / "exe").readlink()
         if exe.is_relative_to(target):
             return True
-        if exe.name not in ("qemu-aarch64", "qemu-aarch64-static", "qemu-riscv64", "qemu-riscv64-static"):
+        if exe.name not in ("qemu-x86_64", "qemu-x86_64-static",
+                            "qemu-aarch64", "qemu-aarch64-static", "qemu-riscv64", "qemu-riscv64-static"):
             return False
         guest = qemu_guest((proc / "cmdline").read_bytes())
         if not guest:
