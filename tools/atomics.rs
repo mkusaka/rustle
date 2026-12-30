@@ -5,6 +5,10 @@ fn rustle_arm64_atomic(fx: &FunctionCx<'_, '_, '_>) -> bool {
         && fx.pointer_type == types::I64
 }
 
+fn rustle_s390_atomic(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    fx.tcx.sess.opts.target_triple.to_string() == "s390x-unknown-linux-gnu"
+}
+
 fn rustle_x64(fx: &FunctionCx<'_, '_, '_>) -> bool {
     use rustc_target::spec::{Arch, Os};
     fx.tcx.sess.target.arch == Arch::X86_64
@@ -71,6 +75,40 @@ fn rustle_compare_exchange128(
     let mut hash = DefaultHasher::new();
     (&fx.symbol_name, fx.cgu_name.as_str(), fx.inline_asm_index).hash(&mut hash);
     fx.inline_asm_index += 1;
+    if rustle_s390_atomic(fx) {
+        // Keep 128-bit values in memory at the ABI boundary. CDSG replaces
+        // the expected register pair on failure and leaves it intact on
+        // success. The pointer arguments and both pairs are caller-saved.
+        let name = format!("__rustle_cdsg_{:016x}", hash.finish());
+        fx.inline_asm.push_str(&format!(
+            r#"
+.pushsection .text.{name},"ax",@progbits
+.balign 2
+.globl {name}
+.hidden {name}
+.type {name},@function
+{name}:
+.cfi_startproc
+lmg %r0,%r1,0(%r3)
+lmg %r4,%r5,0(%r4)
+cdsg %r0,%r4,0(%r2)
+stmg %r0,%r1,0(%r3)
+br %r14
+.cfi_endproc
+.size {name},.-{name}
+.popsection
+.pushsection .note.GNU-stack,"",@progbits
+.popsection
+"#
+        ));
+        let old = fx.create_stack_slot(16, 16);
+        let new = fx.create_stack_slot(16, 16);
+        old.store(fx, expected, MemFlagsData::trusted());
+        new.store(fx, replacement, MemFlagsData::trusted());
+        let args = [ptr, old.get_addr(fx), new.get_addr(fx)];
+        let _ = fx.lib_call(&name, vec![AbiParam::new(types::I64); 3], vec![], &args);
+        return old.load(fx, types::I128, MemFlagsData::trusted());
+    }
     let name = format!("__rustle_cx16_{:016x}", hash.finish());
     // SysV AMD64: pointer in rdi, expected in rdx:rsi, replacement in
     // r8:rcx, result in rdx:rax. Save the callee-saved rbx across the op.

@@ -626,7 +626,12 @@ pinned `s390x-unknown-linux-gnu` standard library, s390x GNU cross GCC,
 GNU ld and qemu-s390x. Set `QEMU_LD_PREFIX` for a non-default guest root.
 At O0 and O3 the test compares sorting, thread-local state and thread
 results with LLVM under panic abort. Both libtest harnesses also check
-unwinding and a destructor count under panic unwind. This probe links
+unwinding and a destructor count under panic unwind. The contention test
+checks signed and unsigned 128-bit operations and 16,384 updates across
+four threads. It uses s390x GNU objdump to check for CDSG in the Rustle
+binary. Rustle passes both operands to a leaf routine by address and
+retries failed read-modify-write operations with the observed pair.
+This probe links
 prebuilt target libraries and does not establish LLVM independence.
 
 Run `python3 tools/test-x64-aggregate.py "$root/bin/rustc" "$plugin"`

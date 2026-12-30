@@ -4,6 +4,7 @@ set -euo pipefail
 rustc=$(realpath -e "${1:?expected pinned rustc}")
 plugin=$(realpath -e "${2:?expected matching backend}")
 source=$(realpath -e "${BASH_SOURCE[0]%.sh}.rs")
+atomic=$(dirname "$source")/test-atomic-contention.rs
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
@@ -30,7 +31,15 @@ for level in 0 3; do
                 grep -Fq '2 passed; 0 failed' "$engine.$mode"
             fi
         done
+        "$rustc" "${flags[@]}" "-Zcodegen-backend=$backend" "-Copt-level=$level" \
+            -Cpanic=abort "$atomic" -o contention
+        if [[ $engine == rustle ]]; then
+            s390x-linux-gnu-objdump -d contention >disassembly
+            grep -Eq '[[:space:]]cdsg[[:space:]]' disassembly
+            grep -q '<__rustle_cdsg_' disassembly
+        fi
+        timeout 120 qemu-s390x -L "${QEMU_LD_PREFIX:-/usr/s390x-linux-gnu}" ./contention
     done
     cmp llvm.run rustle.run
-    echo "s390x std, TLS and unwind passed at O$level"
+    echo "s390x std, TLS, unwind and atomic contention passed at O$level"
 done
