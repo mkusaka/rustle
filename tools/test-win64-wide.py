@@ -64,6 +64,49 @@ extern WIN uint64_t {engine}_send_{key}(Sink_{key},const uint64_t*);
                         tests.append(f"assert({sender}_send_{key}({receiver}_{key}, data) == data[{width//8-1}]);")
                 tests.append("count += 6; }")
     if windows:
+        src.insert(0, "#![feature(intrinsics,rustc_attrs)]")
+        src.append("""
+#[lang="destruct"] pub trait Destruct {}
+#[lang = "va_list"]
+#[repr(C)] pub struct VaList<'a> { pub stack:*mut u8, pub phantom:[&'a u8;0] }
+#[rustc_intrinsic] pub const unsafe fn va_arg<T>(ap:&mut VaList<'_>)->T;
+#[rustc_intrinsic] pub unsafe fn volatile_store<T>(dst:*mut T,val:T);
+""")
+        for width, feature in pointer_vectors:
+            lanes = width // 8
+            fields = ",".join(f"a{i}:f64" for i in range(lanes))
+            src.append(f"#[repr(C,align(64))] pub struct Words{width} {{ {fields} }}")
+            for count in (1, 2, 3, 4, 6):
+                # A fixed double, then every remaining GPR and the stack.
+                key = f"var{width}_{count}"
+                params = "".join(f"n{i}:u64," for i in range(count-1))
+                args = "0,"*(count-1) + ",".join(f"(*input).a{i}" for i in range(lanes))
+                values = "".join(f"volatile_store(&raw mut words.a{i},va_arg(&mut ap));" for i in range(1, lanes))
+                fields = ",".join(f"a{i}:0.0" for i in range(lanes))
+                src.append(f"""
+#[unsafe(no_mangle)] #[target_feature(enable="{feature}")]
+pub unsafe extern "C" fn read_{key}({params}a0:f64, mut ap:...) -> V{width} {{
+    unsafe {{
+        let mut words = Words{width} {{ {fields} }};
+        volatile_store(&raw mut words.a0,a0);
+        {values}
+        *(&raw const words as *const V{width})
+    }}
+}}
+#[unsafe(no_mangle)] #[target_feature(enable="{feature}")]
+pub unsafe extern "C" fn send_{key}(
+    sink:unsafe extern "C" fn({"u64,"*(count-1)}f64, ...)->V{width},
+    input:*const Words{width}, out:*mut V{width}
+) {{ unsafe {{ *out = sink({args}) }} }}
+""")
+                tests.append(f'if (__builtin_cpu_supports("{feature}")) {{ _Alignas(64) uint64_t out[8];')
+                for engine in ("llvm", "rustle"):
+                    c.append(f"extern void {engine}_read_{key}(void);")
+                    c.append(f"extern WIN void {engine}_send_{key}(void (*)(void),const void*,void*);")
+                    for receiver in ("llvm", "rustle"):
+                        tests.append(f"memset(out,0,sizeof(out)); {engine}_send_{key}({receiver}_read_{key},data,out);")
+                        tests.append(f"assert(!memcmp(out,data,{width}));")
+                tests.append("count += 4; }")
         # Register positions four and five occupy XMM4/5 and still reserve
         # stack slots. Read two consecutive vector pointers and a sentinel.
         src.append("""
@@ -301,6 +344,30 @@ __asm__(".pushsection .text\ncheck_register_mix:\n"
                 tests.append(f"{engine}_send_register_mix({receiver}_read_pair_vectorcall_3,other,data,out);")
                 tests.append("assert(out[0]==104 && out[1]==88 && out[2]==123);")
         tests.append("count += 6; }")
+        # An independent producer returns all bits directly in YMM0/ZMM0.
+        for width, feature in pointer_vectors:
+            reg = "vmovdqu data(%rip), %ymm0" if width == 32 else "vmovdqu64 data(%rip), %zmm0"
+            c.append(f'extern void produce{width}(void);')
+            c.append(f'__asm__(".pushsection .text\\nproduce{width}:\\n{reg}\\nret\\n.popsection");')
+            for abi in ("C", "win64", "vectorcall"):
+                for index in (0, 4, 7):
+                    key = f"direct{width}_{abi}_{index}"
+                    names = "".join(f"a{i}:u64," for i in range(index))
+                    attrs = f'#[unsafe(no_mangle)] #[target_feature(enable="{feature}")]'
+                    src.append(f"""
+{attrs} pub unsafe extern "{abi}" fn read_{key}({names}x:V{width}) -> V{width} {{ x }}
+{attrs} pub unsafe extern "C" fn send_{key}(
+    sink:unsafe extern "{abi}" fn({"u64,"*index}V{width})->V{width}, src:*const V{width}, out:*mut V{width}
+) {{ unsafe {{ *out = sink({"0,"*index}*src) }} }}
+""")
+                    tests.append(f'if (__builtin_cpu_supports("{feature}")) {{ _Alignas(64) uint64_t out[8];')
+                    for engine in ("llvm", "rustle"):
+                        c.append(f"extern void {engine}_read_{key}(void);")
+                        c.append(f"extern WIN void {engine}_send_{key}(void (*)(void),const void*,void*);")
+                        for reader in (f"llvm_read_{key}", f"rustle_read_{key}", f"produce{width}"):
+                            tests.append(f"memset(out,0,sizeof(out)); {engine}_send_{key}({reader},data,out);")
+                            tests.append(f"assert(!memcmp(out,data,{width}));")
+                    tests.append("count += 6; }")
     # Vectors of 128-bit integers become independent words and a hidden
     # result pointer. Check both register and stack arguments, and compare
     # only logical lanes, since three-lane vectors have trailing padding.
@@ -365,7 +432,7 @@ def assembly(engine, code, copies):
         if "_vectorcall_" in name and name.startswith("read_"):
             symbol, suffix = name.split("@@")
             _, ty, _, position = symbol.split("_")
-            width = 32 if ty in ("I2", "F2", "V32") else 64
+            width = 32 if ty in ("I2", "F2", "V32", "direct32") else 64
             if ty in ("mixed", "odd"):
                 width = 32 + 64 + 8 + 8
             elif ty in ("sret", "both", "shift", "pair"):
@@ -385,8 +452,8 @@ def assembly(engine, code, copies):
 
 def check_guards(compiler, plugin, target):
     for abi, element, count, signature in (
-        ("C", "u8", 32, "(x:*const V) -> V { unsafe { *x } }"),
-        ("vectorcall", "u8", 32, "(x:*const V) -> V { unsafe { *x } }"),
+        ("C", "u8", 32, "(x:*const V," + "_:u64," * 504 + ") -> V { unsafe { *x } }"),
+        ("vectorcall", "u8", 32, "(x:*const V," + "_:u64," * 504 + ") -> V { unsafe { *x } }"),
         ("vectorcall", "u8", 32, "(x:V," + "_:u64," * 504 + ") {}"),
     ):
         feature = "avx"
@@ -404,7 +471,7 @@ pub unsafe extern "{abi}" fn read_guard{signature}
                            cwd=directory, timeout=60, check=True)
             result = subprocess.run([*cmd, "-Zcodegen-backend=" + plugin], input=source,
                                     text=True, cwd=directory, capture_output=True, timeout=60)
-            error = ("Windows vectorcall entry requires a stack probe" if signature.startswith("(x:V,")
+            error = ("Windows vectorcall entry requires a stack probe" if "_:u64," in signature
                      else "wide SIMD by-value ABI requires")
             if not result.returncode or error not in result.stderr:
                 raise AssertionError((abi, element, signature))

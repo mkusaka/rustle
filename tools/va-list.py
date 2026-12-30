@@ -31,6 +31,13 @@ fn prepare_va_list(fx: &mut FunctionCx<'_, '_, '_>) -> (usize, usize, bool) {
         }) {
             fx.tcx.dcx().span_fatal(fx.mir.span, "unsupported Win64 variadic fixed argument");
         }
+        if adapted_register(&fx.fn_abi.ret) {
+            // The SEH adapter already homed all remaining GPRs in the
+            // original caller frame. Read its explicit cursor after the
+            // private result pointer as an all-stack suffix.
+            sig.params.push(AbiParam::new(types::I64));
+            return (4, 0, false);
+        }
         // Count positional slots including a possible hidden result pointer.
         let used = sig.params.len().min(4);
         sig.params.extend((used..4).map(|_| AbiParam::new(types::I64)));

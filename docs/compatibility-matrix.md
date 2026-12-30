@@ -617,7 +617,13 @@ can send and receive 32-byte arguments in YMM0–5 and 64-byte arguments
 in ZMM0–5. A COFF entry wrapper copies the incoming vectors into aligned
 storage in its own stack frame and calls the private body. The wrapper
 has PE unwind records. It rejects custom link sections and frames of
-4096 bytes or more. Wide YMM and ZMM returns remain unsupported.
+4096 bytes or more. For the tested `C`, `win64` and `vectorcall` signatures,
+32-byte and 64-byte vectors return through YMM0 and ZMM0 respectively.
+The caller saves the result to private storage before clearing the upper
+register lanes. The frame probe checks unwind records for both sides
+of the call. Variadic `C` probes return wide vectors assembled from a
+fixed double and unnamed doubles. The tests vary the number of named
+arguments so that the cursor starts in a register slot or on the stack.
 
 ### Windows x64 frame recovery
 

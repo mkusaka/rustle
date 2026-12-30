@@ -39,6 +39,22 @@ change("unwind_module.rs", """        _relocs: &[ModuleReloc],
     }""", """        _relocs: &[ModuleReloc],
     ) -> ModuleResult<()> {
         self.module.define_function_bytes(_func_id, _alignment, _bytes, _relocs)?;
+        let triple = self.module.isa().triple();
+        if triple.binary_format == target_lexicon::BinaryFormat::Coff
+            && triple.architecture == target_lexicon::Architecture::X86_64
+            && self.module.declarations().get_function_decl(_func_id).name.is_none()
+            && _bytes.starts_with(&[0x48, 0x81, 0xec])
+        {
+            // Only the private result adapter allocates a frame among
+            // anonymous COFF byte functions. Require its exact epilogue.
+            let frame = u32::from_le_bytes(_bytes[3..7].try_into().unwrap());
+            assert!(frame < 4096 && frame % 16 == 8);
+            let tail = &_bytes[_bytes.len()-11..];
+            assert_eq!(&tail[..6], &[0xc5, 0xf8, 0x77, 0x48, 0x81, 0xc4]);
+            assert_eq!(tail[6..10], frame.to_le_bytes());
+            assert_eq!(tail[10], 0xc3);
+            self.unwind_context.add_win64_entry(_func_id, _bytes.len() as u32, frame);
+        }
         if self.module.isa().triple().binary_format == target_lexicon::BinaryFormat::Elf {
             let rv64 = matches!(self.module.isa().triple().architecture, target_lexicon::Architecture::Riscv64(_));
             self.unwind_context.add_local_call(_func_id, _bytes, rv64);

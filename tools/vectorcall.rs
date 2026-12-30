@@ -35,8 +35,7 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
         // Win64 takes wide vector arguments by aligned pointer, with no
         // vector register adapter. Vectorcall also uses a pointer after
         // position five. Direct wide vector returns need a non-leaf adapter.
-        if adapted_register(&abi.ret)
-            || abi.args.iter().any(|arg| {
+        if std::iter::once(&abi.ret).chain(abi.args.iter()).any(|arg| {
                 adapted_register(arg)
                     && (!matches!(arg.mode, PassMode::Direct(_))
                         || !matches!(arg.layout.size.bytes(), 32 | 64)
@@ -154,7 +153,7 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
         };
         positions.push((index, kind));
     }
-    if win64 {
+    if win64 || native_vector {
         // Reserve the four register positions, so that the private target
         // pointer also lands on the stack after the result slot.
         if signature.len() < 4 && adapted_register(&abi.ret) {
@@ -171,7 +170,7 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
         positions.push((signature.len(), VectorArg::Direct));
         // CLIF lowers a StructArgument copy using the callee's memcpy
         // convention. A Win64 memcpy would not match the Linux runtime.
-        signature.push(if win64 {
+        signature.push(if win64 || native_vector {
             AbiParam::new(types::I64)
         } else {
             AbiParam::special(types::I64, ArgumentPurpose::StructArgument(8))
@@ -325,22 +324,24 @@ fn win64_mirrors(
     mirrors
 }
 
-// The external callee returns to the original caller. This leaf does not
-// touch RSP, spill nonvolatile state or need a Windows unwind record.
+// A register argument alone needs just a leaf jump. A wide return must
+// be stored before CLIF can issue AVX cleanup, so call with a private
+// frame and publish its allocation through the Windows unwind table.
 // Load each vector after CLIF has finished preparing arguments, including
 // any AVX cleanup. Never issue vzeroupper between these loads and the jump.
-fn win64_vector_leaf(
+fn win64_vector_call(
     fx: &mut FunctionCx<'_, '_, '_>,
     target: CallTarget,
     sig_ref: SigRef,
     mut params: Vec<AbiParam>,
     args: &mut Vec<Value>,
     wide: &WideAbi,
+    variadic: bool,
 ) -> CallTarget {
     let mut sig = fx.bcx.func.dfg.signatures[sig_ref].clone();
     assert_eq!(sig.call_conv, CallConv::WindowsFastcall);
     assert_eq!(params.len(), args.len());
-    assert_eq!(wide.result, 0);
+
     // Every physical argument consumes one position, including a hidden
     // result pointer and the home slots reserved for XMM4 and XMM5.
     if params.iter().enumerate().any(|(i, p)| {
@@ -351,6 +352,31 @@ fn win64_vector_leaf(
         fx.tcx.dcx().fatal("unsupported Windows vectorcall argument layout");
     }
     let mut bytes = Vec::new();
+    let frame = if wide.result == 0 {
+        0
+    } else {
+        // The private result address occupies the final stack word.
+        // Forward only public slots to the native callee.
+        let public = params.len() - 1;
+        assert!(public >= 4);
+        let frame = (public as u64 * 8).next_multiple_of(16) + 8;
+        if frame >= 4096 {
+            fx.tcx.dcx().fatal("Windows SIMD return call requires a stack probe");
+        }
+        let frame = frame as u32;
+        win64_forward_slots(&mut bytes, frame, &params[..public]);
+        frame
+    };
+    if variadic {
+        // The Win64 va_list reads all unnamed words from a contiguous
+        // integer save area, even for named or unnamed XMM parameters.
+        for (i, param) in params.iter().take(4).enumerate() {
+            if param.value_type.is_float() {
+                let rex = if i < 2 { 0x48 } else { 0x49 };
+                bytes.extend([0x66, rex, 0x0f, 0x7e, [0xc1, 0xca, 0xd0, 0xd9][i]]);
+            }
+        }
+    }
     for &(i, width) in &wide.registers {
         assert!(i < 6 && params[i].rustle_vectorcall);
         let reg = (i as u8) << 3;
@@ -366,9 +392,23 @@ fn win64_vector_leaf(
         args.push(fx.bcx.ins().iconst(types::I64, 0));
     }
     // Keep the target after all public slots, beyond the four home words.
-    let offset = i32::try_from((params.len() + 1) * 8).unwrap();
-    bytes.extend([0xff, 0xa4, 0x24]); // jmp *disp32(%rsp)
-    bytes.extend(offset.to_le_bytes());
+    let offset = i32::try_from((params.len() + 1) * 8).unwrap() + frame as i32;
+    if frame == 0 {
+        bytes.extend([0xff, 0xa4, 0x24]); // jmp *disp32(%rsp)
+        bytes.extend(offset.to_le_bytes());
+    } else {
+        bytes.extend([0xff, 0x94, 0x24]); // call *disp32(%rsp)
+        bytes.extend(offset.to_le_bytes());
+        bytes.extend([0x48, 0x8b, 0x84, 0x24]); // mov disp32(%rsp), rax
+        bytes.extend((offset - 8).to_le_bytes());
+        match wide.result {
+            32 => bytes.extend([0xc5, 0xfe, 0x7f, 0]), // vmovdqu ymm0, (rax)
+            64 => bytes.extend([0x62, 0xf1, 0xfe, 0x48, 0x7f, 0]), // vmovdqu64 zmm0, (rax)
+            _ => unreachable!(),
+        }
+        bytes.extend([0xc5, 0xf8, 0x77]); // vzeroupper
+        win64_restore(&mut bytes, frame);
+    }
     let address = match target {
         CallTarget::Direct(func) => fx.bcx.ins().func_addr(types::I64, func),
         CallTarget::Indirect(_, addr) => addr,

@@ -62,6 +62,10 @@ def fixture():
 #[repr(simd)] pub struct V{width}([u8;{width}]);
 #[unsafe(no_mangle)] #[target_feature(enable="{feature}")]
 pub unsafe extern "vectorcall" fn enter{width}(x:V{width}, keep:u64) -> u64 {{ keep }}
+#[unsafe(no_mangle)] #[target_feature(enable="{feature}")]
+pub unsafe extern "C" fn send{width}(sink:unsafe extern "C" fn()->V{width}, out:*mut V{width}) {{
+    unsafe {{ *out = sink() }}
+}}
 """)
     return "\n".join(src).encode()
 
@@ -208,18 +212,22 @@ def check(dll, records, rva, rustle, name, probe):
         raise AssertionError("normal return disagrees with virtual unwind")
 
 
-def check_vector_entry(dll, records, rva):
+def check_vector_entry(dll, records, rva, *, outgoing=False):
     # Check actual linked prologue and epilogue boundaries. The separate
     # native wide-call test executes the AVX section between these points.
     [(start, end, info)] = [r for r in records if r[0] == rva]
     code = dll[start:end]
     if code[:3] != b"\x48\x81\xec" or code[-8:-5] != b"\x48\x81\xc4" or code[-1] != 0xc3:
         raise AssertionError("invalid vectorcall stack adjustment")
-    if code[-13] != 0xe8:
-        raise AssertionError("missing inner vectorcall body")
-    body = end - 8 + struct.unpack_from("<i", code, len(code)-12)[0]
-    if not 0 < body < len(dll) or start <= body < end:
-        raise AssertionError("invalid vectorcall body relocation")
+    if outgoing:
+        if code[7:10] != bytes.fromhex("ff9424") or code[-11:-8] != bytes.fromhex("c5f877"):
+            raise AssertionError("missing indirect call or AVX cleanup")
+    else:
+        if code[-13] != 0xe8:
+            raise AssertionError("missing inner vectorcall body")
+        body = end - 8 + struct.unpack_from("<i", code, len(code)-12)[0]
+        if not 0 < body < len(dll) or start <= body < end:
+            raise AssertionError("invalid vectorcall body relocation")
     version, prologue, slots, base, offset, opcode = dll[info:info+6]
     if (version, prologue, base, offset) != (1, 7, 0, 7):
         raise AssertionError("invalid vectorcall unwind header")
@@ -254,6 +262,9 @@ def probe_helper(target, lld, tmp):
              "movq %r10,%r11", "subq %rax,%r11", "1:", "subq $4096,%r10",
              "cmpq %r11,%r10", "jbe 2f", "testb $0,(%r10)", "jmp 1b",
              "2:", "testb $0,(%r11)", "retq",
+             ".globl memcpy", "memcpy:", "pushq %rsi", "pushq %rdi", "movq %rcx,%rax",
+             "movq %rcx,%rdi", "movq %rdx,%rsi", "movq %r8,%rcx", "rep movsb",
+             "popq %rdi", "popq %rsi", "retq",
              ".globl memset", "memset:", "pushq %rdi", "movq %rcx,%r10", "movq %rcx,%rdi",
              "movq %r8,%rcx", "movl %edx,%eax", "rep stosb", "movq %r10,%rax", "popq %rdi", "retq"]
     ir = f'target triple = "{target}"\n' + "".join(f'module asm "{line}"\n' for line in lines)
@@ -285,6 +296,14 @@ def main(compiler, plugin):
                     assert len(entries) == 2
                     sizes = {check_vector_entry(dll, records, int(addr, 16) - preferred) for addr in entries}
                     assert sizes == {1, 2}
+                    # Each no-argument wide result needs a returning adapter
+                    # with only the public home space and stack alignment.
+                    outgoing = [start for start, end, _ in records
+                                if dll[start:start+3] == bytes.fromhex("4881ec")
+                                and dll[end-11:end-8] == bytes.fromhex("c5f877")]
+                    assert len(outgoing) == 2
+                    for start in outgoing:
+                        assert check_vector_entry(dll, records, start, outgoing=True) == 1
                 [probe] = re.findall(r"^ \w+:\w+\s+_+chkstk(?:_ms)?\s+([0-9a-fA-F]+)\s", symbols, re.M)
                 probe = int(probe, 16) - preferred
                 for name, addr in rvas:

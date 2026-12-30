@@ -33,14 +33,14 @@ after("let mut plan = WideAbi::default();", """    if let Some(map) = vectorcall
     }""")
 after("rustle_stack_signature(fx.tcx, fn_abi, &mut abi_params);", """        if let Some(map) = vectorcall(fx.tcx, fn_abi) {
             abi_params = map.signature;
-            if fx.tcx.sess.target.is_like_windows && !wide.registers.is_empty() {
-                return win64_vector_leaf(fx, target, sig_ref, abi_params, call_args, wide);
+            if fx.tcx.sess.target.is_like_windows && wide.needed() {
+                return win64_vector_call(fx, target, sig_ref, abi_params, call_args, wide, fn_abi.c_variadic);
             }
         }""")
 anchor = "let ptr = fx.bcx.ins().load(types::I64, MemFlagsData::trusted(), slot, 0);"
 if src.count(anchor) != 1:
     raise SystemExit("unexpected wide incoming pointer")
-src = src.replace(anchor, """let ptr = if fx.fn_abi.conv == CanonAbi::X86(X86Call::Win64) {
+src = src.replace(anchor, """let ptr = if fx.tcx.sess.target.is_like_windows || fx.fn_abi.conv == CanonAbi::X86(X86Call::Win64) {
             slot
         } else {
             fx.bcx.ins().load(types::I64, MemFlagsData::trusted(), slot, 0)
@@ -52,7 +52,7 @@ anchor = """let ptr = call_args.remove(0);
 if src.count(anchor) != 1:
     raise SystemExit("unexpected wide outgoing pointer")
 src = src.replace(anchor, """let ptr = call_args.remove(0);
-            if fn_abi.conv == CanonAbi::X86(X86Call::Win64) {
+            if fx.tcx.sess.target.is_like_windows || fn_abi.conv == CanonAbi::X86(X86Call::Win64) {
                 call_args.push(ptr);
             } else {
                 let slot = fx.create_stack_slot(8, 8);
@@ -60,8 +60,8 @@ src = src.replace(anchor, """let ptr = call_args.remove(0);
                 call_args.push(slot.get_addr(fx));
             }""")
 src = src.replace("incoming.remove(fixed_count - 1)", """incoming.remove(
-            if matches!(fx.fn_abi.conv, CanonAbi::X86(X86Call::Vectorcall | X86Call::Win64)) {
-                incoming.len() - 1
+            if fx.tcx.sess.target.is_like_windows || matches!(fx.fn_abi.conv, CanonAbi::X86(X86Call::Vectorcall | X86Call::Win64)) {
+                incoming.len() - 1 - usize::from(fx.tcx.sess.target.is_like_windows && fx.fn_abi.c_variadic)
             } else {
                 fixed_count - 1
             },
