@@ -38,6 +38,8 @@ f = "ir/function.rs"
 replace(f, "    pub version_marker: VersionMarker,", """    pub version_marker: VersionMarker,
     /// Reserve space for ELF local-dynamic TLS addressing before layout.
     pub rustle_local_dynamic: bool,
+    /// Contiguous Windows ARM64 variadic register homes.
+    pub rustle_winarm64_va: bool,
     /// Optional machine-instruction threshold and ignore-loops switch.
     pub rustle_xray_filter: Option<(usize, bool)>,
     /// Emit aligned XRay v2 return and tail-transfer sleds.
@@ -46,13 +48,43 @@ replace(f, "    pub version_marker: VersionMarker,", """    pub version_marker: 
     pub rustle_return: Option<UserExternalNameRef>,
     /// Optional x86-64 indirect thunk and CS prefix.
     pub rustle_indirect: Option<(UserExternalNameRef, bool)>,""")
-replace(f, "                signature: sig,", "                rustle_local_dynamic: false,\n                rustle_xray_filter: None,\n                rustle_xray_exit: false,\n                rustle_return: None,\n                rustle_indirect: None,\n                signature: sig,")
+replace(f, "                signature: sig,", "                rustle_local_dynamic: false,\n                rustle_winarm64_va: false,\n                rustle_xray_filter: None,\n                rustle_xray_exit: false,\n                rustle_return: None,\n                rustle_indirect: None,\n                signature: sig,")
 replace(f, "        self.signature.clear(CallConv::Fast);", """        self.rustle_local_dynamic = false;
+        self.rustle_winarm64_va = false;
         self.rustle_xray_filter = None;
         self.rustle_xray_exit = false;
         self.rustle_return = None;
         self.rustle_indirect = None;
         self.signature.clear(CallConv::Fast);""")
+# Windows ARM64 passes a va_list as a pointer. Reserve the eight GPR
+# homes immediately below the caller's SP, above the saved FP/LR pair.
+# Keep the frame size visible to incoming stack references, tail returns
+# and both unwind formats. This flag only applies to variadic definitions.
+f = "machinst/abi.rs"
+replace(f, "    ir_sig: ir::Signature,", """    ir_sig: ir::Signature,
+    rustle_winarm64_va: bool,""")
+replace(f, "            ir_sig: ensure_struct_return_ptr_is_returned(&f.signature),", """
+            ir_sig: ensure_struct_return_ptr_is_returned(&f.signature),
+            rustle_winarm64_va: f.rustle_winarm64_va,""")
+anchor = "        if Self::frame_layout_exceeds_limit(&frame_layout, M::maximum_frame_size()) {"
+replace(f, anchor, """        let mut frame_layout = frame_layout;
+        if self.rustle_winarm64_va {
+            assert_eq!(frame_layout.setup_area_size, 16);
+            frame_layout.setup_area_size += 64;
+        }
+""" + anchor)
+f = "isa/aarch64/abi.rs"
+for sign in ("-", ""):
+    replace(f, f"SImm7Scaled::maybe_from_i64({sign}16, types::I64).unwrap(),",
+            f"SImm7Scaled::maybe_from_i64({sign}i64::from(frame_layout.setup_area_size), types::I64).unwrap(),")
+f = "isa/unwind/winarm64.rs"
+replace(f, """            &UnwindInst::PushFrameRegs { .. } => {
+                unwind_codes.push(UnwindCode::SaveFpLrPair { stack_offset: 16 });""",
+        """            &UnwindInst::PushFrameRegs { offset_upward_to_caller_sp } => {
+                unwind_codes.push(UnwindCode::SaveFpLrPair {
+                    stack_offset: offset_upward_to_caller_sp.try_into().unwrap(),
+                });""")
+
 # Preserve exact offsets in the compiler's own finalized metadata. No
 # instruction scanning, placeholder relocations or post-layout insertion.
 f = "machinst/buffer.rs"

@@ -103,6 +103,7 @@ python3 tools/test-aarch64-va-wide.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-quad.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-hfa.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-hfa-cross.py "$root/bin/rustc" "$plugin"
+python3 tools/test-aarch64-va-forward.py "$root/bin/rustc" "$plugin"
 # GNU AArch64 binutils must be on PATH for the linked atomic probe.
 rustup target add --toolchain nightly-2026-11-13 aarch64-unknown-linux-gnu
 python3 tools/test-aarch64-atomic.py "$root/bin/rustc" "$plugin"
@@ -127,14 +128,13 @@ The fourth probe checks 1,536 calls with a hidden return pointer in x8.
 Each platform contributes 512 calls. They combine ordinary and over-aligned
 indirect records with 16-byte arguments and different integer prefixes.
 
-The varargs and valist probes compare 54 scalar variadic call sites on all three
-platforms and 996 mixed-compiler calls into variadic definitions on Linux
-and Darwin. There are also 498 LLVM-only controls. The fixtures read
-i32, u64 and f64 values across register and stack boundaries. The wide probe adds
-396 argument layouts for integer records, indirect records and 128-bit
-integers. Its Linux and Darwin executions include 616 mixed-compiler
-round trips and 308 controls. Windows variadic definitions and general
-aggregate reads through va_arg remain outside this coverage.
+The varargs and valist probes compare 54 scalar variadic call sites and
+1,494 mixed-compiler calls into variadic definitions on Linux, Darwin
+and Windows. There are also 747 LLVM-only controls. The fixtures read
+i32, u64 and f64 values across register and stack boundaries. The wide
+probe adds 396 argument layouts for integer records, indirect records
+and 128-bit integers, with 924 mixed-compiler round trips and 462
+controls. Reading aggregates directly through va_arg remains untested.
 
 The quad-precision probe uses eleven AArch64 targets. It checks
 named f16, f64 and f128 arguments followed by variadic values, including
@@ -145,10 +145,21 @@ floating-point aggregate probe tests fixed parameters on Linux GNU
 and FreeBSD, with 576 mixed calls and 288 controls each. These probes
 execute under emulation.
 
-The additional aggregate probe exercises register exhaustion, NaN payloads
-and variadic tails. Linux GNU and musl each run 1,152 mixed calls, Darwin
-runs 720 and Windows runs 504 with LLVM receivers only. The probe checks
-16-byte stack alignment on entry and stack restoration on return.
+The cross-platform HFA probe checks named and unnamed records of
+one to four f32 or f64 fields. It compares every field's NaN payload
+and both a floating-point and integer tail with LLVM. Linux GNU and
+musl each exercise 1,152 mixed-compiler calls, Darwin exercises 720
+and Windows exercises 1,008. Each receiver names the record and reads
+scalar tails through va_arg. The test checks 16-byte stack alignment
+on entry and stack restoration on return.
+
+On Windows ARM64, a variadic definition saves unused argument registers
+immediately below the incoming stack arguments. This lets a callback
+advance the same va_list across the register boundary. The forwarding
+probe verifies the initial cursor, the value read after the callback,
+and restoration of the stack and frame pointers in 400 calls. These
+include 100 LLVM controls and 100 Rustle-only calls. No probe exercises
+the Windows OS unwinder or links a Windows runtime.
 
 On little-endian Linux AArch64, 128-bit atomics use a load-exclusive and
 store-exclusive pair. The linked test runs both compilers' code with

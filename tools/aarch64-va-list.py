@@ -1,4 +1,4 @@
-"""Lower ELF and Darwin AArch64 VaList definitions and scalar va_arg reads."""
+"""Lower ELF, Windows and Darwin AArch64 VaList definitions and scalar va_arg reads."""
 from pathlib import Path
 import sys
 
@@ -25,15 +25,37 @@ fn rustle_elf_aapcs64(target: &rustc_target::spec::Target) -> bool {
 # linkage frame puts x29 and x30 immediately below the incoming SP.
 anchor = "    let preserve_frame_pointer = sess.target.arch == rustc_target::spec::Arch::X86_64"
 inject("lib.rs", anchor, anchor + """
-        || (sess.target.arch == Arch::AArch64 && (rustle_elf_aapcs64(&sess.target) || sess.target.is_like_darwin))""")
+        || (sess.target.arch == Arch::AArch64 && (rustle_elf_aapcs64(&sess.target) || sess.target.is_like_darwin || sess.target.is_like_windows))""")
 
 anchor = "fn prepare_va_list(fx: &mut FunctionCx<'_, '_, '_>) -> (usize, usize, bool) {"
 inject("abi/mod.rs", anchor, anchor + """
     if fx.tcx.sess.target.arch == Arch::AArch64 && fx.fn_abi.conv == CanonAbi::C
         && fx.pointer_type == types::I64 && fx.tcx.sess.target.endian == rustc_abi::Endian::Little
         && !crate::rustle_softfloat(fx.tcx.sess)
-        && (fx.tcx.sess.target.is_like_darwin || crate::rustle_elf_aapcs64(&fx.tcx.sess.target))
+        && (fx.tcx.sess.target.is_like_darwin || fx.tcx.sess.target.is_like_windows
+            || crate::rustle_elf_aapcs64(&fx.tcx.sess.target))
     {
+        if fx.tcx.sess.target.is_like_windows {
+            // Count flattened GPR slots after float bitcasts and any
+            // whole-record fillers. The indirect return lives in x8.
+            let mut words = 0usize;
+            for p in &fx.bcx.func.signature.params {
+                if p.purpose == ArgumentPurpose::StructReturn {
+                    continue;
+                }
+                match p.value_type {
+                    types::I8 | types::I16 | types::I32 | types::I64 => words += 1,
+                    types::I128 => words = words.next_multiple_of(2) + 2,
+                    _ => fx.tcx.dcx().span_fatal(fx.mir.span, "unsupported Windows ARM64 fixed parameter"),
+                }
+            }
+            let gp = words.min(8);
+            if gp < 8 {
+                fx.bcx.func.rustle_winarm64_va = true;
+                fx.bcx.func.signature.params.extend((gp..8).map(|_| AbiParam::new(types::I64)));
+            }
+            return (gp, words - gp, false);
+        }
         let (gp, fp, _) = rustle_aarch64_va_layout(fx);
         if !fx.tcx.sess.target.is_like_darwin {
             let sig = &mut fx.bcx.func.signature;
@@ -45,10 +67,23 @@ inject("abi/mod.rs", anchor, anchor + """
 anchor = "    // SysV's save area contains six 8-byte GPR slots and eight 16-byte"
 inject("abi/mod.rs", anchor, """
     if fx.tcx.sess.target.arch == Arch::AArch64 {
-        let (_, _, stack) = rustle_aarch64_va_layout(fx);
         let base = place.to_ptr().get_addr(fx);
         let flags = MemFlagsData::trusted();
         let frame = fx.bcx.ins().get_frame_pointer(types::I64);
+        if fx.tcx.sess.target.is_like_windows {
+            assert_eq!(place.layout().size.bytes(), 8);
+            // With unused registers, the emitter reserves 64 bytes
+            // between the saved FP/LR and first incoming stack argument.
+            // Otherwise fp counts fixed parameters spilled in 8-byte slots.
+            let offset = if gp < 8 { gp } else { fp };
+            let cursor = fx.bcx.ins().iadd_imm_u(frame, 16 + (offset as i64) * 8);
+            for i in 0..8 - gp {
+                fx.bcx.ins().store(flags, params.next().unwrap(), cursor, (i * 8) as i32);
+            }
+            fx.bcx.ins().store(flags, cursor, base, 0);
+            return;
+        }
+        let (_, _, stack) = rustle_aarch64_va_layout(fx);
         let cursor = fx.bcx.ins().iadd_imm_u(frame, 16 + stack);
         fx.bcx.ins().store(flags, cursor, base, 0);
         if fx.tcx.sess.target.is_like_darwin {

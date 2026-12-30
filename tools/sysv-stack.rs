@@ -83,10 +83,23 @@ fn rustle_stack_fixes<'tcx>(
             || crate::rustle_elf_aapcs64(&tcx.sess.target))
     {
         aarch64_gp_fixes(tcx, abi, &mut fixes);
-        if tcx.sess.target.is_like_darwin || crate::rustle_elf_aapcs64(&tcx.sess.target) {
+        if tcx.sess.target.is_like_windows {
+            // Windows variadic calls pass even named floats in integer
+            // slots. Use the same bitcasts on entry and exit. At a shared
+            // index the GPR fillers must be removed before decoding.
+            let mut index = usize::from(abi.ret.get_abi_return(tcx).0.is_some());
+            for arg in abi.args.iter() {
+                for param in arg.get_abi_param(tcx) {
+                    if matches!(param.value_type, types::F32 | types::F64) {
+                        fixes.push((index, RustleStackFix::FloatBits(param.value_type)));
+                    }
+                    index += 1;
+                }
+            }
+        } else {
             aarch64_hfa_fixes(tcx, abi, &mut fixes);
-            fixes.sort_by_key(|&(index, _)| index);
         }
+        fixes.sort_by_key(|&(index, _)| index);
     }
     if tcx.sess.target.arch == Arch::AArch64 && abi.conv == CanonAbi::C && !abi.c_variadic
     {

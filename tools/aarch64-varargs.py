@@ -43,7 +43,7 @@ path.write_text(head + """
                 for (i, param) in abi_params.iter_mut().enumerate() {
                     let unnamed = i >= fixed_arg_count;
                     let ty = param.value_type;
-                    if (windows || (apple && unnamed)) && ty.is_float() {
+                    if apple && unnamed && ty.is_float() {
                         let bits = if ty == types::F32 { types::I32 } else { types::I64 };
                         call_args[i] = codegen_bitcast(fx, bits, call_args[i]);
                         *param = AbiParam::new(bits);

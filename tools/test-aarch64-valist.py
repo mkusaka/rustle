@@ -65,7 +65,7 @@ def main(compiler, plugin):
     sysroot = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
     objdump, = (sysroot / "lib/rustlib").glob("*/bin/llvm-objdump")
     source, cases = fixture()
-    for target in mixed["TARGETS"][:2]:
+    for target in mixed["TARGETS"]:
         stock = mixed["compile_code"](compiler, objdump, target, "llvm", source)
         rustle = mixed["compile_code"](compiler, objdump, target, plugin, source)
         for label, sender, receiver in (("control", stock, stock), ("send", rustle, stock), ("receive", stock, rustle)):

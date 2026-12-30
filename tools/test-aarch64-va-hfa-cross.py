@@ -55,8 +55,7 @@ def fixture(apple=False, windows=False):
 """)
                     cases.append((send, recv, values, result, expected))
     source = "\n".join(src + receivers).encode()
-    # Windows VaList definitions are currently LLVM-only.
-    return source, "\n".join(src).encode() if windows else source, cases
+    return source, cases
 
 
 def main(compiler, plugin):
@@ -64,18 +63,16 @@ def main(compiler, plugin):
     objdump, = (sysroot / "lib/rustlib").glob("*/bin/llvm-objdump")
     for target in (*mixed["TARGETS"], "aarch64-unknown-linux-musl"):
         windows = "windows" in target
-        source, plugin_source, cases = fixture("apple" in target, windows)
+        source, cases = fixture("apple" in target, windows)
         stock = mixed["compile_code"](compiler, objdump, target, "llvm", source)
-        rustle = mixed["compile_code"](compiler, objdump, target, plugin, plugin_source)
+        rustle = mixed["compile_code"](compiler, objdump, target, plugin, source)
         for label, sender, receiver in (("control", stock, stock), ("send", rustle, stock),
                                         ("receive", stock, rustle)):
-            if windows and label == "receive":
-                continue
             for send, recv, values, result, expected in cases:
                 actual = mixed["execute"](sender[send], receiver[recv], values, result)
                 if actual != expected:
                     raise AssertionError((target, label, send, recv, actual, expected))
-        print(f"{target} passed {(1 if windows else 2) * len(cases)} variadic HFA calls and {len(cases)} controls")
+        print(f"{target} passed {2 * len(cases)} variadic HFA calls and {len(cases)} controls")
 
 
 if __name__ == "__main__":

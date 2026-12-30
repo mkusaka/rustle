@@ -15,7 +15,7 @@ CALLER, CALLEE, END, STACK = (mixed[k] for k in ("CALLER", "CALLEE", "END", "STA
 LO, HI, TAIL = (mixed[k] for k in ("FIRST", "SECOND", "LAST"))
 
 
-def fixture(windows):
+def fixture():
     src = [h["PRELUDE"], """
 #[repr(C)] pub struct Tiny { a:u8,b:u8,c:u8 }
 #[repr(C)] pub struct Odd { a:u64,b:u32 }
@@ -35,7 +35,7 @@ def fixture(windows):
     sink:unsafe extern "C" fn({sig}, ...)->u64, lo:u64, hi:u64, v:u128, tail:u64
 ) -> u64 {{unsafe {{ sink({args}) }} }}
 """)
-        if not windows and (fixed or ty == "u128"):
+        if fixed or ty == "u128":
             named = ",".join(f"a{i}:{t}" for i,t in enumerate(params))
             skip = "" if fixed else "let _:u64 = unsafe{va_arg(&mut ap)};" * (count - 1)
             read = f"a{count}" if fixed else "unsafe{va_arg::<u128>(&mut ap)}"
@@ -116,15 +116,14 @@ def main(compiler, plugin):
     sysroot = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
     objdump, = (sysroot / "lib/rustlib").glob("*/bin/llvm-objdump")
     for target in mixed["TARGETS"]:
-        windows = "windows" in target
         apple = "apple" in target
-        source, cases = fixture(windows)
+        source, cases = fixture()
         stock = mixed["compile_code"](compiler, objdump, target, "llvm", source)
         rustle = mixed["compile_code"](compiler, objdump, target, plugin, source)
         n = 0
         for key, ty, count, fixed in cases:
             check_calls(stock, rustle, target, key, ty, count, fixed)
-            if windows or (not fixed and ty != "u128"):
+            if not fixed and ty != "u128":
                 continue
             for field, expected in (("word", {"u128":LO,"Tiny":2,"Odd":HI & 0xffffffff}.get(ty, HI)), ("tail", TAIL)):
                 for sender, receiver in ((stock, stock), (stock, rustle), (rustle, stock)):
