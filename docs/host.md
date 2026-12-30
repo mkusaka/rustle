@@ -655,9 +655,13 @@ also matched LLVM on both targets. Including it brings the totals
 across runs to 482 passes on AArch64 and 481 on RV64, with one upstream
 ignore each. These counts exclude the separate process fixtures.
 
-The default probe excludes Windows-only crates, the compile-only
-`ambiguous-hash_map` fixture and two process tests. Stage the latter
-in a new directory for a matching GNU/Linux host or full-system guest.
+Both targets also compile the upstream `ambiguous-hash_map` macro
+resolution fixture. Its empty test harness runs with both backends
+and contributes zero cases to the totals above.
+
+The default probe excludes Windows-only crates and two process tests.
+Stage the latter in a new directory for a matching GNU/Linux host or
+full-system guest.
 
 ```bash
 python3 tools/test-cross-std-integration.py "$root/bin/rustc" "$RUSTLE_CLIF_BACKEND" aarch64 --stage-process arm-process

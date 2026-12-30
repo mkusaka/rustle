@@ -2606,7 +2606,7 @@ def plan(command, args, env, watch_inputs=None, config_files=None, workspace=Non
         env["RUSTC"] = env["RUSTLE_RUSTC_PROXY"]
     # Scope isolated caches to this Cargo invocation. A nested Cargo in a
     # build script must never inherit the outer build directory lock.
-    if requested == "cranelift" and command not in ("clippy", "nextest", "report", "package", "install"):
+    if requested == "cranelift" and command != "report":
         flags.extend(["--target-dir", out, "--config=build.build-dir=" + json.dumps(build_out, ensure_ascii=False)])
     else:
         env.update(CARGO_TARGET_DIR=out, CARGO_BUILD_BUILD_DIR=build_out)

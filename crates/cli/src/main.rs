@@ -2466,7 +2466,7 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
     }
     // Build scripts can invoke Cargo for another manifest. Inheriting
     // our build directory deadlocks even a child with its own --target-dir.
-    if clif && !matches!(action, "nextest" | "report" | "package") {
+    if clif && action != "report" {
         cmd.arg("--target-dir").arg(&out);
         cmd.arg(format!(
             "--config=build.build-dir={}",

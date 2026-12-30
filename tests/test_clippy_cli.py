@@ -93,7 +93,8 @@ class ClippyCLI(unittest.TestCase):
                 'extern crate proc_macro;\nuse proc_macro::TokenStream;\n'
                 '#[proc_macro] pub fn flag(_:TokenStream)->TokenStream { "true".parse().unwrap() }\n')
             (root / "build.rs").write_text(
-                'fn main() { println!("cargo::rustc-env=PROBE=enabled"); }\n')
+                'fn main() { assert!(std::env::var_os("CARGO_BUILD_BUILD_DIR").is_none()); '
+                'println!("cargo::rustc-env=PROBE=enabled"); }\n')
             source = root / "src/lib.rs"
             valid = 'pub fn flag() -> bool { maker::flag!() && env!("PROBE") == "enabled" }\n'
             env = {k: v for k, v in os.environ.items() if not k.startswith(

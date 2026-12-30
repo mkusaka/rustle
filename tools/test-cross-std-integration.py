@@ -12,6 +12,8 @@ TARGETS = {"riscv64": "riscv64gc-unknown-linux-gnu", "aarch64": "aarch64-unknown
 # Re-execution and PATH search require a target kernel or binfmt support.
 PROCESS = ("process_spawning", "pipe-subprocess")
 SUITES = {
+    # This upstream macro-resolution regression has no #[test] functions.
+    "ambiguous-hash_map": 0,
     "builtin-clone": 1, "create_dir_all_bare": 1, "env": 8, "env_modify": 8,
     "eq-multidispatch": 1, "error": 14, "istr": 5, "log-knows-the-names-of-variants-in-std": 1,
     "minmax-stability-issue-23687": 1, "num": 25, "panic": 1, "path": 35, "seq-compare": 1,
@@ -121,7 +123,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(skip_unsupported_miri_test
             counts = re.findall(r'^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; 0 measured; (\d+) filtered out;',
                                 result.stdout, re.M)
             expected = [(str(sum(s == "ok" for _, s in rows)), str(sum(s == "ignored" for _, s in rows)), str(int(exclude)))]
+            ignored_names = [test for test, status in rows if status == "ignored"]
+            allowed = ["oneshot::recv_timeout_before_send"] if name == "sync" else []
             if (len(rows) + int(exclude) != suites[name] or counts != expected
+                    or ignored_names != allowed
                     or len({test for test, _ in rows}) != len(rows)):
                 raise RuntimeError(f"incomplete {name} results: {result.stdout[-1000:]}")
             results.append(rows)
@@ -130,6 +135,9 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(skip_unsupported_miri_test
             continue
         if results[0] != results[1]:
             raise RuntimeError(f"{name} differs from LLVM: {set(results[0]) ^ set(results[1])}")
+        if name == "ambiguous-hash_map":
+            print(f"{target} {name} compiled and ran both empty harnesses", flush=True)
+            continue
         passed = sum(s == "ok" for _, s in results[0])
         total += passed
         ignored += len(results[0]) - passed

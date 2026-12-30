@@ -472,17 +472,25 @@ The variadic receivers read a double and an integer with `va_arg`.
 Darwin keeps unnamed `f128` values and vector records unsupported.
 These probes execute under emulation.
 
-The variadic SIMD probe checks named 64- and 128-bit vectors of `u8`,
-`u32` and `f32` on GNU/Linux, musl Linux, FreeBSD, macOS and the iOS
-simulator. It reads the final vector and two unnamed scalars after
-one, seven, eight, nine or ten named vectors. Each target runs 180 LLVM
-controls and 360 mixed calls at each of O0 and O3.
+The variadic SIMD probe checks named 64- and 128-bit vectors on
+GNU/Linux, musl Linux, FreeBSD, macOS and the iOS simulator. It reads
+the final vector and two unnamed scalars. With eight and nine named
+vectors, it checks signed and unsigned 8-, 16-, 32- and 64-bit lanes
+and `f16`, `f32` and `f64` lanes. It also checks one, seven and ten
+named vectors of `u8`, `u32` and `f32`. Each target runs 372 LLVM
+controls and 744 mixed calls at each of O0 and O3.
 
 On AArch64 GNU/Linux, the GNU C receiver uses `va_arg` to read unnamed
-64- and 128-bit vectors of `u8`, `u32` and `f32`, plus records containing
-one to four `f128` fields. It checks the raw bytes and the following
-double and integer. LLVM and Rustle each compile 140 caller layouts at
-O0 and O3. Reading these records through Rust's `va_arg` remains untested.
+vectors of the same widths and lane types, plus records containing
+one to four `f16` or `f128` fields or one to four vectors of `u32`. It
+checks the raw bytes and the following double and integer. LLVM and Rustle
+each compile 372 caller layouts at O0 and O3. Unnamed bfloat16 records
+remain unsupported. Reading these records through Rust's `va_arg` remains
+untested.
+
+Only the C receiver for vector records uses GCC defaults. At
+O2, GCC 14.2 returned incorrect fields in eight C-to-C control cases.
+They passed at O0 and at O2 with `-fno-strict-aliasing`.
 
 The cross-platform HFA probe checks named and unnamed records of
 one to four f32 or f64 fields. It compares every field's NaN payload
@@ -758,6 +766,12 @@ to C. Separate calls pass unnamed records from Rust to C and forward a
 C list through a Rust variadic definition back to C. The latter uses C
 `va_arg` because Rust's `VaArgSafe` excludes records. The three paths
 run with LLVM and Rustle at levels 0 and 3 for 972 checks per target.
+
+Three more record layouts contain two to four `f16` fields, as both
+named and unnamed arguments. The C side uses `__fp16` on AArch64 and
+`_Float16` on RV64. This brings each target to 108 prefixes and 1,296
+checks. When the RV64 GCC lacks binary16 support the runner reports
+the 27 omitted prefixes and exercises the original 81.
 
 Run `tools/test-cross-ffi.sh "$plugin" riscv64` or substitute `aarch64`
 to compare Rust `f128` with GNU C `long double` in variadic calls. The

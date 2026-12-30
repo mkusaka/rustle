@@ -68,9 +68,12 @@ impl Copy for V128 {}
 
 
 def check_unnamed(compiler, plugin, target):
-    # GNU C receivers cover direct vectors and quad records separately.
-    # Keep rejecting unnamed homogeneous vector aggregates everywhere.
-    kinds = ("Record",) if target == "aarch64-unknown-linux-gnu" else ("Vector", "Record", "Quad")
+    # GNU receivers support binary16 records. Identical register widths
+    # must not make unnamed bfloat16 records look like binary16.
+    if target == "aarch64-unknown-linux-gnu":
+        kinds = ("BFloatPair", "BFloatArray")
+    else:
+        kinds = ("Vector", "Record", "Quad")
     if target.startswith("aarch64-apple-"):
         kinds += ("f128",)
     for ty in kinds:
@@ -78,6 +81,9 @@ def check_unnamed(compiler, plugin, target):
 #[repr(simd)] pub struct Vector([u32; 4]);
 #[repr(C)] pub struct Record(Vector, Vector);
 #[repr(C)] pub struct Quad(f128, f128);
+#[lang = "f16b"] #[repr(transparent)] pub struct BFloat(u16);
+#[repr(C)] pub struct BFloatPair(BFloat, BFloat);
+#[repr(C)] pub struct BFloatArray([BFloat; 2]);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn send_unnamed(
     sink: unsafe extern "C" fn(u64, ...) -> u64, word: u64, x: {ty},

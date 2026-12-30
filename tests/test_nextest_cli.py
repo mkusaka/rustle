@@ -55,6 +55,7 @@ class NextestCLI(unittest.TestCase):
         (member / "build.rs").write_text('''
 fn main() {
     assert!(!cfg!(debug_assertions), "ignored build override");
+    assert!(std::env::var_os("CARGO_BUILD_BUILD_DIR").is_none(), "leaked outer build lock");
     println!("cargo::rustc-env=TARGET_PANIC={}", std::env::var("CARGO_CFG_PANIC").unwrap());
     println!("cargo::rustc-env=TARGET_OPT={}", std::env::var("OPT_LEVEL").unwrap());
 }

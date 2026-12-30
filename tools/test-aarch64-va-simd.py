@@ -11,15 +11,18 @@ TAIL = 0x7ff8000034567890
 
 
 def vectors():
-    src = ["#![feature(repr_simd, simd_ffi)]\n" + h["PRELUDE"]]
+    src = ["#![feature(repr_simd, simd_ffi, f16)]\n" + h["PRELUDE"]]
     cases = []
-    for elt, width in product(("u8", "u32", "f32"), (64, 128)):
+    elements = ("u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f16", "f32", "f64")
+    for elt, width in product(elements, (64, 128)):
         ty = f"V{width}{elt}"
         src.append(f"#[repr(simd)] pub struct {ty}([{elt}; {width // int(elt[1:])}]);")
         src.append(f"impl Copy for {ty} {{}}")
         word = 0x102030405060708090a0b0c0d0e0f101 & ((1 << width) - 1)
         values = [word, word ^ 0xff, TAIL]
-        for gp, fp in product((7, 9), (1, 7, 8, 9, 10)):
+        # Test the last register and the first spill for each lane type.
+        prefix = (1, 7, 8, 9, 10) if elt in ("u8", "u32", "f32") else (8, 9)
+        for gp, fp in product((7, 9), prefix):
             key = f"{ty}_{gp}_{fp}"
             fields = [f"g{i}:u64" for i in range(gp)] + [f"f{i}:{ty}" for i in range(fp)]
             sig = ", ".join(fields)

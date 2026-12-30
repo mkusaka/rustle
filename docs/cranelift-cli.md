@@ -765,9 +765,10 @@ without embedded quotes or backslashes. Rustle keeps a separate `rustle`
 subdirectory under each root. Changing either root selects a new cache.
 
 When a build script launches Cargo for a helper package, give the helper
-its own `--target-dir`. For Cranelift builds, runs and tests, Rustle passes
-both isolated cache paths to the outer Cargo command. The helper inherits
-the compiler wrappers, without waiting for the outer cache lock.
+its own `--target-dir`. Rustle passes both isolated cache paths to the outer
+Cranelift build command, including Clippy, nextest, package verification and
+local installs. The helper inherits the compiler wrappers without waiting
+for the outer cache lock.
 
 For concurrent builds sharing a cache, use
 `cargo +rustle -Zfine-grain-locking build` or

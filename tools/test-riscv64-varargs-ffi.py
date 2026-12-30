@@ -9,6 +9,7 @@ RECORDS = {
     "IF": ("u64", "f64"), "FI": ("f64", "u64"), "FF": ("f64", "f64"),
     "Aligned": ("u64", "f64"), "Singles": ("f32", "f32"),
     "Singles3": ("f32",) * 3, "Doubles3": ("f64",) * 3,
+    "Half2": ("f16",) * 2, "Half3": ("f16",) * 3, "Half4": ("f16",) * 4,
     "Singles4": ("f32",) * 4, "Doubles4": ("f64",) * 4,
 }
 C_TYPES = {"u64": "uint64_t", "f64": "double", "f32": "float"}
@@ -25,20 +26,23 @@ def check_value(ty, name, seed):
     return " && ".join(f"{name}.m{i} == {seed + 26*i}" for i in range(len(RECORDS[ty])))
 
 
-def fixture():
-    rust = ['#![feature(c_variadic_int128)]', 'use std::ffi::VaList;']
+def fixture(half):
+    records = {ty: fields for ty, fields in RECORDS.items() if half or "f16" not in fields}
+    c_types = {**C_TYPES, "f16": half}
+    features = "c_variadic_int128, f16" if half else "c_variadic_int128"
+    rust = [f'#![feature({features})]', 'use std::ffi::VaList;']
     c = ['''#include <stdint.h>
 #include <stdarg.h>
 typedef unsigned __int128 Wide;
 #define WIDE (((Wide)0xfedcba9876543210ULL << 64) | 0x123456789abcdefULL)''']
     main = ['fn main() { unsafe {']
-    for ty, fields in RECORDS.items():
+    for ty, fields in records.items():
         attr = ", align(16)" if ty == "Aligned" else ""
         cattr = " __attribute__((aligned(16)))" if ty == "Aligned" else ""
         rust.append(f'''#[repr(C{attr})]
 #[derive(Copy, Clone, PartialEq)]
 struct {ty}({", ".join(fields)});''')
-        members = ' '.join(f'{C_TYPES[t]} m{i};' for i, t in enumerate(fields))
+        members = ' '.join(f'{c_types[t]} m{i};' for i, t in enumerate(fields))
         c.append(f'typedef struct{cattr} {{ {members} }} {ty};')
     rust.append('unsafe extern "C" { fn check_copy(ap: VaList<\'_>) -> u64; }')
     c.append('''uint64_t check_copy(va_list ap) {
@@ -46,21 +50,21 @@ struct {ty}({", ".join(fields)});''')
         && va_arg(ap, uint64_t) == 0x1122334455667788ULL && va_arg(ap, int) == -37;
 }''')
     cases = 0
-    for ty in RECORDS:
+    for ty in records:
         for gp, fp in PREFIXES:
             name = f"{ty.lower()}_{gp}_{fp}"
             names = [f"i{i}" for i in range(gp)] + [f"f{i}" for i in range(fp)]
             types = ["u64"] * gp + ["f64"] * fp
             vals = [str(i+1) for i in range(gp)] + [f"{i}.25" for i in range(fp)]
             rsig = ", ".join([f"{n}: {t}" for n, t in zip(names, types)] + [f"fixed: {ty}"])
-            csig = ", ".join([f"{C_TYPES[t]} {n}" for n, t in zip(names, types)] + [f"{ty} fixed"])
+            csig = ", ".join([f"{c_types[t]} {n}" for n, t in zip(names, types)] + [f"{ty} fixed"])
             rargs = ", ".join(vals + [make_value(ty, 27)])
             cargs = ", ".join(vals + [make_value(ty, 27, c=True)])
             checks = [f"{n} == {v}" for n, v in zip(names, vals)]
             rc = ' && '.join(checks + [f'fixed == {make_value(ty, 27)}'])
             cc = ' && '.join(checks + [check_value(ty, 'fixed', 27)])
             # Change the first anonymous aggregate so each shape sees the register boundary.
-            order = [ty] + [other for other in RECORDS if other != ty]
+            order = [ty] + [other for other in records if other != ty]
             extra = ', '.join(make_value(t, i+31) for i, t in enumerate(order))
             cextra = ', '.join(make_value(t, i+31, c=True) for i, t in enumerate(order))
             reads = '\n'.join(f'    {t} v{i} = va_arg(ap, {t});' for i, t in enumerate(order))
@@ -119,7 +123,13 @@ def main(compiler, plugin, arch):
     native = f"host: {target}" in subprocess.check_output([compiler, "-vV"], text=True, timeout=60)
     gcc = "gcc" if native else f"{arch}-linux-gnu-gcc"
     runner = [] if native else [f"qemu-{arch}", "-L", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
-    rust, c, count = fixture()
+    half = "__fp16"
+    if arch == "riscv64":
+        macros = subprocess.check_output([gcc, "-dM", "-E", "-"], input="", text=True, timeout=30)
+        half = "_Float16" if "#define __FLT16_MANT_DIG__ 11" in macros else None
+        if not half:
+            print("RV64 GCC lacks binary16 support, omitting the 27 half-record prefixes", flush=True)
+    rust, c, count = fixture(half)
     with tempfile.TemporaryDirectory() as tmp:
         def run(*cmd):
             subprocess.run(cmd, check=True, cwd=tmp, timeout=240, env=dict(os.environ, RUSTC_BOOTSTRAP="1"))
