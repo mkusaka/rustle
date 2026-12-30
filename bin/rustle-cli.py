@@ -305,7 +305,7 @@ def cargo_targets(flags, env, cwd=None, track=None, *, report=False):
 
 
 def dependency_path(key):
-    return re.fullmatch(r"source\.[A-Za-z0-9_-]+\.directory|patch\.crates-io\.[A-Za-z0-9_-]+\.path", key)
+    return re.fullmatch(r"source\.[A-Za-z0-9_-]+\.(?:directory|local-registry)|patch\.crates-io\.[A-Za-z0-9_-]+\.path", key)
 
 
 def target_field(key):
@@ -359,7 +359,7 @@ def config_args(value):
     return None
 
 
-def allowed_codegen_option(arg, allow_panic=False):
+def allowed_codegen_option(arg, target_rustflags=False):
     # The backend validates the merged set for the selected architecture.
     def valid(name):
         return name != "help" and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name) is not None
@@ -383,8 +383,10 @@ def allowed_codegen_option(arg, allow_panic=False):
         return value in ("no", "off", "n")
     if key in ("link-arg", "link-args"):
         return value == "-fuse-ld=bfd"
+    if key.replace("_", "-") in ("profile-use", "profile-sample-use"):
+        return target_rustflags and bool(value) and not value.startswith(("@", "-"))
     if key == "panic":
-        return allow_panic and value in ("abort", "unwind")
+        return target_rustflags and value in ("abort", "unwind")
     if key == "debuginfo":
         return value in ("0", "1", "2", "none", "line-directives-only", "line-tables-only", "limited", "full")
     if key == "split-debuginfo":
@@ -404,7 +406,7 @@ def allowed_codegen_option(arg, allow_panic=False):
         item.startswith(("+", "-")) and valid(item[1:]) for item in value.split(","))
 
 
-def allowed_flags(value, *, rustdoc=False, allow_panic=False):
+def allowed_flags(value, *, rustdoc=False, target_rustflags=False):
     # Cargo merges the original settings. Never turn an option value into
     # a response file or a second CARGO_ENCODED_RUSTFLAGS argument.
     def control(text):
@@ -434,7 +436,7 @@ def allowed_flags(value, *, rustdoc=False, allow_panic=False):
         if control(arg):
             return False
         if option in ("-C", "--codegen"):
-            if not allowed_codegen_option(arg, allow_panic):
+            if not allowed_codegen_option(arg, target_rustflags):
                 return False
         elif option == "-L" or (rustdoc and option == "--library-path"):
             if not arg.startswith("native=/"):
@@ -521,7 +523,7 @@ def inline_config_allowed(text, *, targets_only=False):
             # check_clif_flags also verifies Cargo's choice per compilation.
             return any(matches_linker(args, driver) for driver in ("gcc", *CROSS_LINKERS.values()))
         return field in ("rustflags", "rustdocflags") and allowed_flags(
-            args, rustdoc=field == "rustdocflags", allow_panic=field == "rustflags")
+            args, rustdoc=field == "rustdocflags", target_rustflags=field == "rustflags")
     key, _, value = text.partition("=")
     key, value = key.strip(" \t"), value.strip(" \t")
     quoted = value[1:-1] if len(value) >= 2 and value[0] in ("'", '"') and value[0] == value[-1] else None
@@ -552,7 +554,7 @@ def inline_config_allowed(text, *, targets_only=False):
             return len(table) == 1 and config_args(args) is not None
         return len(table) == 1 and allowed_flags(
             args, rustdoc=key.endswith(".rustdocflags"),
-            allow_panic=key == "build.rustflags" or target_field(key) == "rustflags")
+            target_rustflags=key == "build.rustflags" or target_field(key) == "rustflags")
     if key == "doc.extern-map.std" and quoted in ("local", "remote"):
         return True
     if key == "doc.extern-map.std" or re.fullmatch(r"doc\.extern-map\.registries\.[A-Za-z0-9_-]+", key):
@@ -1097,7 +1099,11 @@ def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
         raise Error("Cranelift does not support address checks without explicit system libasan linkage")
     large_marker = "(rustle-aarch64-large-static-v1)" if arm else "(rustle-large-static-v1)"
     static_marker = "(rustle-aarch64-static-reloc-v1)" if arm else "(rustle-static-reloc-v1)"
-    if not (code_model == "small"
+    if rv64:
+        static_marker = "(rustle-rv64-static-reloc-v1)"
+        if code_model not in ("small", "medium") or code_model == "medium" and static_marker not in markers:
+            raise Error("Cranelift requires RV64 small or supported medium code model")
+    elif not (code_model == "small"
             or not arm and code_model == "medium" and "(rustle-medium-v1)" in markers
             or not arm and code_model == "kernel" and "(rustle-kernel-v1)" in markers
             or code_model == "large" and relocation == "static" and large_marker in markers):
@@ -2898,7 +2904,7 @@ def fingerprint(root, excludes, inputs=()):
     for path in sorted(inputs):
         try:
             st = path.stat()
-            values.append((path, st.st_dev, st.st_ino, st.st_mtime_ns))
+            values.append((path, st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size))
         except OSError:
             values.append((path, None))
     return values

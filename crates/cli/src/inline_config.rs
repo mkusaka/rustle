@@ -93,7 +93,7 @@ pub(crate) fn targets(value: &str) -> Option<Vec<&str>> {
 // Dependency roots follow Cargo's config-file base. They must reach the
 // final build unchanged, unlike target-dir and build-dir overrides.
 fn dependency_path(key: &[&str]) -> bool {
-    matches!(key, ["source", name, "directory"] | ["patch", "crates-io", name, "path"] if bare_name(name))
+    matches!(key, ["source", name, "directory" | "local-registry"] | ["patch", "crates-io", name, "path"] if bare_name(name))
 }
 
 fn target_field(key: &str) -> Option<&str> {
@@ -198,9 +198,25 @@ fn lint_name(name: &str) -> bool {
         })
 }
 
+pub(crate) fn uses_profile(text: &str) -> bool {
+    let uses = |table: &toml::Value| {
+        table
+            .get("rustflags")
+            .and_then(config_args)
+            .is_some_and(|args| !super::watch::parse_profiles(&mut args.into_iter()).is_empty())
+    };
+    toml::from_str::<toml::Table>(text).is_ok_and(|table| {
+        table.get("build").is_some_and(uses)
+            || table
+                .get("target")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|targets| targets.values().any(uses))
+    })
+}
+
 // Validate option boundaries here. The selected backend checks CPU names,
 // feature availability and ABI requirements after Cargo merges all flags.
-fn allowed_codegen_option(arg: &str, allow_panic: bool) -> bool {
+fn allowed_codegen_option(arg: &str, target_rustflags: bool) -> bool {
     let valid = |name: &str| {
         name != "help"
             && name.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -230,7 +246,15 @@ fn allowed_codegen_option(arg: &str, allow_panic: bool) -> bool {
         ("symbol-mangling-version", Some("v0")) => true,
         ("opt-level", Some("0" | "1" | "2" | "3" | "s" | "z")) => true,
         ("codegen-units", Some(n)) => n.parse::<usize>().is_ok_and(|n| n > 0),
-        ("panic", Some("abort" | "unwind")) => allow_panic,
+        (key, Some(path))
+            if matches!(
+                key.replace('_', "-").as_str(),
+                "profile-use" | "profile-sample-use"
+            ) =>
+        {
+            target_rustflags && !path.is_empty() && !path.starts_with(['@', '-'])
+        }
+        ("panic", Some("abort" | "unwind")) => target_rustflags,
         ("lto" | "embed-bitcode", Some("no" | "off" | "false" | "n"))
         | ("linker-flavor", Some("gcc"))
         | ("linker-features", Some("-lld"))
@@ -264,7 +288,7 @@ fn allowed_codegen_option(arg: &str, allow_panic: bool) -> bool {
 // Keep Cargo in charge of merging rustflags and choosing their precedence.
 // Accept only complete options. Keep response files, backend selectors and
 // encoded argument separators out of both compiler and rustdoc flags.
-fn allowed_flags(value: &toml::Value, rustdoc: bool, allow_panic: bool) -> bool {
+fn allowed_flags(value: &toml::Value, rustdoc: bool, target_rustflags: bool) -> bool {
     if value.as_str().is_some_and(|s| s.contains(char::is_control)) {
         return false;
     }
@@ -310,7 +334,7 @@ fn allowed_flags(value: &toml::Value, rustdoc: bool, allow_panic: bool) -> bool 
             return false;
         }
         match option {
-            "-C" | "--codegen" if allowed_codegen_option(arg, allow_panic) => {}
+            "-C" | "--codegen" if allowed_codegen_option(arg, target_rustflags) => {}
             // Only native libraries. Do not add Rust crate search paths or linker arguments.
             "-L" if arg.starts_with("native=/") => {}
             "--library-path" if rustdoc && arg.starts_with("native=/") => {}
@@ -517,10 +541,10 @@ fn allowed(text: &str) -> bool {
                         } else if runner {
                             config_args(args).is_some()
                         } else {
-                            // Leave host, profile and rustdoc panic policy unchanged.
-                            let allow_panic =
+                            // Restrict panic policy and profile inputs to build and target rustflags.
+                            let target_rustflags =
                                 key == "build.rustflags" || target_field(key) == Some("rustflags");
-                            allowed_flags(args, key.ends_with(".rustdocflags"), allow_panic)
+                            allowed_flags(args, key.ends_with(".rustdocflags"), target_rustflags)
                         }
                     })
             });
@@ -1140,6 +1164,42 @@ mod tests {
     }
 
     #[test]
+    fn profile_input_flags() {
+        for key in [
+            "build.rustflags",
+            "target.aarch64-unknown-linux-gnu.rustflags",
+            "target.'cfg(unix)'.rustflags",
+        ] {
+            for args in [
+                r#"["-Cprofile-sample-use=/data/arm sample=1.prof"]"#,
+                r#"["--codegen","profile_use=../host.prof"]"#,
+                r#"["-C","profile_sample_use=sample.txt"]"#,
+            ] {
+                assert!(super::allowed(&format!("{key}={args}")));
+                assert!(super::uses_profile(&format!("{key}={args}")));
+            }
+            assert!(!super::uses_profile(&format!("{key}=['-Cdebuginfo=2']")));
+            for arg in [
+                "profile-use=",
+                "profile-sample-use=@args",
+                "profile-use=-Clinker=other",
+                "profile-generate=logs",
+                r"profile-use=data\u001f-Clinker=other",
+            ] {
+                assert!(!super::allowed(&format!(r#"{key}=["-C{arg}"]"#)));
+            }
+        }
+        for key in [
+            "host.rustflags",
+            "profile.dev.rustflags",
+            "build.rustdocflags",
+            "target.aarch64-unknown-linux-gnu.rustdocflags",
+        ] {
+            assert!(!super::allowed(&format!("{key}=['-Cprofile-use=input']")));
+        }
+    }
+
+    #[test]
     fn cpu_and_stack_settings() {
         for flag in ["-g", "-O"] {
             assert!(super::allowed(&format!(r#"build.rustflags=["{flag}"]"#)));
@@ -1460,6 +1520,7 @@ mod tests {
             "resolver.incompatible-rust-versions='fallback'",
             "source.crates-io.replace-with='vendored-sources'",
             "source.vendored-sources.directory='vendor root'",
+            "source.cache.local-registry='archive root'",
             "patch.crates-io.vendor_probe.path='local checkout'",
             "target.x86_64-unknown-linux-gnu.runner='./runner --verbose'",
             "target.aarch64-unknown-linux-gnu.runner=['qemu-aarch64','-L','guest root']",
@@ -1635,6 +1696,8 @@ mod tests {
             "source.crates-io.replace-with='other.key'",
             "source.local.directory='vendor'\nbuild.rustc='other'",
             "source.local.registry='other'",
+            "source.local.local-registry=''",
+            "source.local.local-registry=['cache']",
             "patch.crates-io.vendor_probe.git='other'",
             "patch.crates-io.vendor_probe.path='dir'\nbuild.rustc='other'",
             "source.local.directory=''",

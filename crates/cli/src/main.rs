@@ -1515,6 +1515,9 @@ fn base_dir(
         || !manifest.ends_with("Cargo.toml")
         || env::var_os("CARGO_BUILD_BUILD_DIR").is_some()
         || configs.iter().any(|value| inline_config::directory(value))
+        // A non-watch build must populate the workspace-scoped registry
+        // before a warm watch reuses its artifacts without running rustc.
+        || clif && configs.iter().any(|value| inline_config::uses_profile(value))
         || clif && (configured || env::var_os("CARGO_BUILD_TARGET_DIR").is_some());
     if !metadata_required {
         if let Some(dir) = target_dir {

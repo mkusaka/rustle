@@ -263,6 +263,19 @@ class WorkspaceSelection(unittest.TestCase):
             for bad in ("-Cdebuginfo=3", "-Csplit-debuginfo=unpacked -Cstrip=none"):
                 self.assertFalse(allowed(f'{key}=["{bad}"]'))
 
+    def test_profile_input_flags(self):
+        allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
+        for key in ("build.rustflags", "target.aarch64-unknown-linux-gnu.rustflags", "target.'cfg(unix)'.rustflags"):
+            for args in ('["-Cprofile-sample-use=/data/arm sample=1.prof"]',
+                         '["--codegen","profile_use=../host.prof"]', '["-C","profile_sample_use=sample.txt"]'):
+                self.assertTrue(allowed(f"{key}={args}"))
+            for arg in ("profile-use=", "profile-sample-use=@args", "profile-use=-Clinker=other",
+                        "profile-generate=logs", r"profile-use=data\u001f-Clinker=other"):
+                self.assertFalse(allowed(f'{key}=["-C{arg}"]'))
+        for key in ("host.rustflags", "profile.dev.rustflags", "build.rustdocflags",
+                    "target.aarch64-unknown-linux-gnu.rustdocflags"):
+            self.assertFalse(allowed(f"{key}=['-Cprofile-use=input']"))
+
     def test_relocation_and_strip_options(self):
         allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
         for key in ("build.rustflags", "target.aarch64-unknown-linux-gnu.rustdocflags"):
@@ -2117,7 +2130,11 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                                     (dep / "Cargo.toml").write_text(
                                         package + 'build="generate.rs"\n[lib]\npath="entry.rs"\n' + dependency)
                             elif value == 45:
-                                (dep / "entry.rs").write_text("pub mod detail { pub use leaf::VALUE; }")
+                                # In-place edits can preserve both the inode and mtime.
+                                entry = dep / "entry.rs"
+                                before = entry.stat()
+                                entry.write_text("pub mod detail { pub use leaf::VALUE; }".ljust(before.st_size))
+                                os.utime(entry, ns=(before.st_atime_ns, before.st_mtime_ns))
                             elif value == 46:
                                 nested.write_text("pub const VALUE: u32 = 46;")
                             deadline = time.monotonic() + 100
@@ -2403,6 +2420,39 @@ debug-assertions = false
                 self.assertEqual(result.stdout.strip(), "true --config=app")
         self.assertFalse((self.root / "ci/ci target").exists())
 
+    def test_local_registry_config(self):
+        import tarfile
+
+        self.require_clif()
+        registry = self.root / "local registry"
+        index = registry / "index/lo/ca/local_probe"
+        index.parent.mkdir(parents=True)
+        package = self.root / "local_probe-1.0.0"
+        (package / "src").mkdir(parents=True)
+        (package / "Cargo.toml").write_text('[package]\nname="local_probe"\nversion="1.0.0"\nedition="2021"\n')
+        (package / "src/lib.rs").write_text("pub const VALUE: u32 = 42;")
+        archive = registry / "local_probe-1.0.0.crate"
+        with tarfile.open(archive, "w:gz") as output:
+            output.add(package, arcname=package.name)
+        checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
+        index.write_text(json.dumps({"name": "local_probe", "vers": "1.0.0", "deps": [], "features": {},
+                                     "cksum": checksum, "yanked": False}) + "\n")
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[dependencies]\nlocal_probe="1"\n')
+        (self.root / "src/main.rs").write_text('fn main(){println!("{}",local_probe::VALUE);}')
+        config = self.root / "ci/registry.toml"
+        config.parent.mkdir()
+        config.write_text('[source.crates-io]\nreplace-with="cache"\n'
+                          '[source.cache]\nlocal-registry="local registry"\n')
+        for item in ("0", "1"):
+            for flags in (["--config", "ci/registry.toml"],
+                          ['--config=source.crates-io.replace-with="cache"',
+                           '--config=source.cache.local-registry="local registry"']):
+                with self.subTest(python=item, flags=flags), tempfile.TemporaryDirectory() as home:
+                    result = self.invoke("run", *flags, RUSTLE_PYTHON=item, CARGO_HOME=home)
+                    self.assertEqual(result.stdout.strip(), "42")
+                    self.assertIn(checksum, (self.root / "Cargo.lock").read_text())
+
     def test_local_dependency_config(self):
         self.require_clif()
         vendor = self.root / "vendor root/probe"
@@ -2646,6 +2696,7 @@ rustflags = ["--cfg=arm_ci"]
                         'patch.crates-io.vendor_probe.git="other"', 'patch.crates-io.vendor_probe.path=""',
                         'source.local.directory=""', 'source.local.replace-with="local.other"',
                         'source.local.registry="other"', 'source.local.directory=["path"]',
+                        'source.local.local-registry=""', 'source.local.local-registry=["path"]',
                         '"build.jobs"=1', 'target.other.linker="gcc"', 'build.target=["invalid"]'):
             config.write_text('build.target-dir="wrong"\n' + setting)
             for item in ("0", "1"):
@@ -4898,6 +4949,13 @@ pub fn answer() -> u8 { 42 }
                 profile.write_text(valid)
                 recovered = self.invoke("run", **env)
                 self.assertEqual(recovered.stdout.strip(), "7")
+
+                # A warm watch will not invoke rustc to rediscover this input.
+                target = self.root / f"target-{python}"
+                self.invoke("build", "--config", "build.rustflags=" + json.dumps([f"-Cprofile-sample-use={profile}"]),
+                            RUSTLE_PYTHON=python, CARGO_INCREMENTAL="0", CARGO_TARGET_DIR=str(target))
+                records = target.glob("rustle/*/.rustle-profiles/*/*.json")
+                self.assertTrue(any(str(profile) in json.loads(path.read_bytes()) for path in records))
 
     def test_leak_and_retag_rlib(self):
         if "RUSTLE_CLIF_BACKEND" not in self.env:

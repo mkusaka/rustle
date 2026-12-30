@@ -239,7 +239,7 @@ fn rustle_print_target(
             out.push_str("Available relocation models:\n    pic\n    default\n");
             if matches!(
                 sess.opts.target_triple.to_string().as_str(),
-                "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu"
+                "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu"
             ) {
                 out.push_str("    pie\n    static\n");
             }
@@ -254,6 +254,9 @@ fn rustle_print_target(
         }
         PrintKind::CodeModels if portable && sess.target.arch == Arch::AArch64 => {
             out.push_str("Available code models:\n    small\n    large\n\n");
+        }
+        PrintKind::CodeModels if !jit && sess.opts.target_triple.to_string() == "riscv64gc-unknown-linux-gnu" => {
+            out.push_str("Available code models:\n    small\n    medium\n\n");
         }
         PrintKind::CodeModels if portable => {
             out.push_str("Available code models:\n    small\n    kernel\n    medium\n    large\n\n");

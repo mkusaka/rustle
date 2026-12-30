@@ -507,6 +507,11 @@ For a stripped position-independent executable, use
 Cargo merges these flags before the backend checks which code models and
 relocation modes the selected architecture supports. For `-Cstrip`, use
 `none`, `debuginfo` or `symbols`.
+For an existing sample or instrumentation profile, pass `-Cprofile-sample-use`
+or `-Cprofile-use` in `build.rustflags` or target rustflags. For example,
+`--config 'target.aarch64-unknown-linux-gnu.rustflags=["-Cprofile-sample-use=/data/arm.txt"]'`
+selects samples for ARM64. Use an absolute path to share the same input
+across workspace packages. The selected backend must support the profile format.
 Other codegen options, backend selectors and linker flags remain outside this subset.
 
 To link a prebuilt native archive without a build script, use an absolute
@@ -741,8 +746,11 @@ For offline builds with vendored crates.io dependencies, save the configuration
 printed by `cargo vendor` in `ci/vendor.toml` and run
 `cargo rustle build --offline --config ci/vendor.toml`. Rustle accepts
 `source.<name>.replace-with` and `source.<name>.directory` with bare source names
-such as `vendored-sources`. The same file-relative base applies to the vendor
-directory and to local crates.io patches such as
+such as `vendored-sources`. For a local registry of packaged crates, use
+`source.<name>.local-registry` instead of `directory`. Point it to the
+directory containing `index/` and the `.crate` archives. Cargo checks the
+archives against their index checksums. The same file-relative base applies
+to both layouts and to local crates.io patches such as
 `[patch.crates-io]` with `my_crate = { path = "local/my_crate" }`.
 Inline paths such as `--config 'patch.crates-io.my_crate.path="local/my_crate"'`
 are relative to the invocation directory. For a local dependency override
@@ -1005,7 +1013,16 @@ On AArch64 GNU/Linux, `(rustle-aarch64-static-reloc-v1)` enables
 The small model can address nearby symbols with ADRP and ADD.
 For data beyond the ADRP range, `(rustle-aarch64-large-static-v1)`
 enables `-Ccode-model=large` with static relocation. Use the small model
-for PIC or PIE code. The kernel and medium models remain x86-64 only.
+for PIC or PIE code. The kernel model remains x86-64 only.
+
+On RV64GC GNU/Linux, `(rustle-rv64-static-reloc-v1)` supports
+`-Crelocation-model=static` for non-PIE links. The default medium
+code model uses PC-relative AUIPC and ADDI. The small code model
+uses absolute LUI and ADDI. PIC and PIE retain GOT addressing.
+RV64GC rejects the kernel and large models. The
+[relocation probe](../tools/test-riscv64-relocation.py) checks data
+and function addresses against pinned rustc, reassembles GNU listings,
+and executes Rust programs with both dynamic and static glibc.
 
 The default TLS model is global-dynamic. On x86-64 and AArch64 GNU/Linux,
 use `-Ztls-model=initial-exec` for TLS available at

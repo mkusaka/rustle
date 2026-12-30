@@ -753,7 +753,18 @@ fn check_driver_flags<'a>(
     } else {
         ("(rustle-large-static-v1)", "(rustle-static-reloc-v1)")
     };
-    if !(code_model == "small"
+    let static_marker = if rv64 {
+        "(rustle-rv64-static-reloc-v1)"
+    } else {
+        static_marker
+    };
+    if rv64 {
+        if !matches!(code_model, "small" | "medium")
+            || code_model == "medium" && !has(static_marker)
+        {
+            return Err("Cranelift requires RV64 small or supported medium code model".into());
+        }
+    } else if !(code_model == "small"
         || !arm && code_model == "medium" && has("(rustle-medium-v1)")
         || !arm && code_model == "kernel" && has("(rustle-kernel-v1)")
         || code_model == "large" && relocation == "static" && has(large_marker))
@@ -1190,6 +1201,24 @@ mod tests {
         ];
         assert!(super::check_flags(&flags, false, older).is_err());
         assert!(super::check_flags(&flags, false, &current).is_ok());
+    }
+
+    #[test]
+    fn rv64_models_require_matching_markers() {
+        let old = "Cranelift version: test (rustle-static-reloc-v1) (rustle-large-static-v1) (rustle-medium-v1) (rustle-kernel-v1)";
+        let new = format!("{old} (rustle-rv64-static-reloc-v1)");
+        for model in ["small", "medium", "large", "kernel"] {
+            let flags = [
+                format!("--target={}", crate::RV64),
+                "-Crelocation-model=static".to_string(),
+                format!("-Ccode-model={model}"),
+            ];
+            assert!(super::check_flags(&flags, false, old).is_err());
+            assert_eq!(
+                super::check_flags(&flags, false, &new).is_ok(),
+                matches!(model, "small" | "medium")
+            );
+        }
     }
 
     #[test]

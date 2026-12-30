@@ -24,7 +24,7 @@ fn profile_flags(flags: &str, separator: char) -> Vec<PathBuf> {
     parse_profiles(&mut flags.split(separator).filter(|arg| !arg.is_empty()))
 }
 
-fn parse_profiles<'a>(args: &mut impl Iterator<Item = &'a str>) -> Vec<PathBuf> {
+pub(super) fn parse_profiles<'a>(args: &mut impl Iterator<Item = &'a str>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     while let Some(arg) = args.next() {
         let value = match super::cranelift::codegen_arg(arg) {
@@ -247,16 +247,34 @@ impl ConfigFiles {
 
 pub struct Replan;
 
+// Explicit external sources can be rewritten in place with their old mtime.
+// Wake Cargo to check content freshness without changing the on-disk registry.
+type InputStamp = Option<(u64, u64, i64, i64, i64, i64, u64)>;
+
+fn input_stamp(path: &Path) -> InputStamp {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(path).ok()?;
+    Some((
+        m.dev(),
+        m.ino(),
+        m.ctime(),
+        m.ctime_nsec(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.size(),
+    ))
+}
+
 struct Profiles<'a> {
     paths: &'a [PathBuf],
-    stamps: Vec<Stamp>,
+    stamps: Vec<InputStamp>,
     files: Option<&'a ConfigFiles>,
     registry: Option<profiles::Registry>,
 }
 
 impl<'a> Profiles<'a> {
     fn new(paths: &'a [PathBuf]) -> Self {
-        let stamps = paths.iter().map(|p| stamp(p)).collect();
+        let stamps = paths.iter().map(|p| input_stamp(p)).collect();
         Self {
             paths,
             stamps,
@@ -267,7 +285,7 @@ impl<'a> Profiles<'a> {
 
     fn reset(&mut self) {
         for (path, old) in self.paths.iter().zip(&mut self.stamps) {
-            *old = stamp(path);
+            *old = input_stamp(path);
         }
         if let Some(registry) = &mut self.registry {
             registry.reset();
@@ -296,7 +314,7 @@ impl<'a> Profiles<'a> {
         }
         self.paths
             .iter()
-            .map(|p| stamp(p))
+            .map(|p| input_stamp(p))
             .ne(self.stamps.iter().copied())
     }
 }
@@ -818,7 +836,14 @@ dev = { path = "../dev" }
         );
         let mut profiles = Profiles::new(&inputs);
         for file in ["generate.rs", "entry.rs"] {
-            fs::write(lib.join(file), "changed")?;
+            let path = lib.join(file);
+            fs::write(&path, "changed")?;
+            assert!(profiles.changed());
+            profiles.reset();
+            let entry = fs::File::open(&path)?;
+            let before = entry.metadata()?.modified()?;
+            fs::write(&path, "edited in place")?;
+            entry.set_modified(before)?;
             assert!(profiles.changed());
             profiles.reset();
         }

@@ -14,6 +14,25 @@ class RV64CodegenCli(unittest.TestCase):
             CLI["check_clif_flags"](["-Zinstrument-mcount=fentry"],
                                     {"RUSTLE_CLIF_VERSION": version}, inherited_target=RV64)
 
+    def test_code_models(self):
+        old = ("Cranelift version: test (rustle-static-reloc-v1) (rustle-large-static-v1) "
+               "(rustle-medium-v1) (rustle-kernel-v1)")
+        new = old + " (rustle-rv64-static-reloc-v1)"
+        check = CLI["check_clif_flags"]
+        for prefix, target in ((["--target=" + RV64], None), ([], RV64)):
+            for model in ("small", "medium", "kernel", "large"):
+                args = [*prefix, "-Crelocation-model=static", "-Ccode-model=" + model]
+                for version in (old, new + "-suffix", new):
+                    with self.subTest(target=target, model=model, version=version):
+                        env = {"RUSTLE_CLIF_VERSION": version}
+                        if version == new and model in ("small", "medium"):
+                            check(args, env, inherited_target=target)
+                        else:
+                            with self.assertRaises(CLI["Error"]):
+                                check(args, env, inherited_target=target)
+            check([*prefix, "-Ccode-model=large", "-Ccode-model=medium", "-Crelocation-model=pie"],
+                  {"RUSTLE_CLIF_VERSION": new}, inherited_target=target)
+
     def test_output_markers(self):
         check = CLI["check_clif_flags"]
         for base, marker, flag in (

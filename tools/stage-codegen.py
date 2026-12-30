@@ -829,8 +829,8 @@ flags = "*flags" if obj["version"] == "0.135.0" else "flags.0"
 anchor = f"                    assert_eq!({flags}, 0);"
 replace(f, anchor, f"                    assert!(matches!(init, Init::Zeros {{ .. }}) || {flags} == 0);")
 
-replace(f, "pub struct ObjectModule {", "pub struct ObjectModule {\n    rustle_tls: Option<RustleTls>,")
-replace(f, "            isa: builder.isa,", "            rustle_tls: None,\n            isa: builder.isa,")
+replace(f, "pub struct ObjectModule {", "pub struct ObjectModule {\n    rustle_tls: Option<RustleTls>,\n    rustle_rv64_model: Option<RustleRv64Model>,")
+replace(f, "            isa: builder.isa,", "            rustle_tls: None,\n            rustle_rv64_model: None,\n            isa: builder.isa,")
 # Named section selection must happen before appending bytes. The
 # symbol and its relocations then agree even for split SIMD adapters.
 replace(f, "pub struct ObjectModule {", """pub struct ObjectModule {
@@ -876,7 +876,7 @@ impl ObjectModule {
 anchor = '        info!("defining function {func_id} with bytes");'
 replace(f, anchor, anchor + """
         let mut body = std::borrow::Cow::Borrowed(bytes);
-        let relocs = match self.rustle_tls {
+        let mut relocs = match self.rustle_tls {
             Some(model) if matches!(self.isa.triple().architecture, target_lexicon::Architecture::S390x) => {
                 if relocs.iter().any(rustle_is_s390_tls) {
                     rustle_relax_s390_tls(model, &self.declarations, body.to_mut(), relocs)?
@@ -896,6 +896,12 @@ replace(f, anchor, anchor + """
             }
             _ => relocs,
         };
+        if let Some(model) = self.rustle_rv64_model {
+            if relocs.iter().any(rustle_rv64_got) {
+                rustle_rv64_address_pairs(model, func_id, body.to_mut(), &mut relocs)?;
+            }
+        }
         let bytes = body.as_ref();""")
 with (root / "src" / f).open("a") as output:
     output.write("\n" + Path(__file__).with_name("tls-object.rs").read_text())
+    output.write("\n" + Path(__file__).with_name("riscv64-reloc.rs").read_text())

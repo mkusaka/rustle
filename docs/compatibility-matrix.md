@@ -136,8 +136,12 @@ C calling conventions on AArch64 GNU/Linux, macOS and Windows MSVC.
 For `#[repr(simd)]`, the pinned LLVM backend passes and returns three
 separate 32-bit integer values. The fourth byte of the in-memory layout
 is padding. The probe rotates the lanes, reads a trailing integer and
-checks the packed representation separately. Each target runs 192 LLVM
-controls and 384 mixed calls at O0 and again at O3.
+checks the packed representation separately. Variadic C calls name
+the vector and use `va_arg` to read the trailing integer. Prefixes of
+zero or four through nine integers place the vector before, across or
+after the register boundary. Each target runs 336 LLVM controls and
+672 mixed calls at O0 and again at O3. Windows callers still reject
+unnamed padded byte triples.
 
 ### Compare libm on four GNU/Linux architectures
 

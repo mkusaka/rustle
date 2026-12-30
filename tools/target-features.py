@@ -104,7 +104,7 @@ replace("            internal_target_features: UnordSet::from_iter(target_featur
             } else {
                 UnordSet::from_iter(target_features)
             },""")
-replace("Cranelift version: {}", "Cranelift version: {} (rustle-medium-v1) (rustle-kernel-v1) (rustle-large-static-v1) (rustle-static-reloc-v1) (rustle-aarch64-static-reloc-v1) (rustle-aarch64-large-static-v1) (rustle-tls-exec-v1) (rustle-aarch64-tls-exec-v1) (rustle-tls-ld-v1) (rustle-emutls-v1) (rustle-aarch64-emutls-v1)")
+replace("Cranelift version: {}", "Cranelift version: {} (rustle-medium-v1) (rustle-kernel-v1) (rustle-large-static-v1) (rustle-static-reloc-v1) (rustle-aarch64-static-reloc-v1) (rustle-aarch64-large-static-v1) (rustle-rv64-static-reloc-v1) (rustle-tls-exec-v1) (rustle-aarch64-tls-exec-v1) (rustle-tls-ld-v1) (rustle-emutls-v1) (rustle-aarch64-emutls-v1)")
 anchor = "    fn init(&mut self, sess: &EarlySession) -> CodegenBackendInit {"
 replace(anchor, anchor + """
         // Reject incompatible requests before rustc can publish metadata.
@@ -128,6 +128,14 @@ replace(anchor, anchor + """
                     && sess.relocation_model() == RelocModel::Static)
             {
                 sess.dcx().fatal("AArch64 GNU/Linux requires -Ccode-model=small or large with static relocation");
+            }
+            if !matches!(sess.opts.cg.relocation_model, None | Some(RelocModel::Pic | RelocModel::Pie | RelocModel::Static)) {
+                sess.dcx().fatal("Rustle supports -Crelocation-model=pic, pie, default or static");
+            }
+        } else if triple == "riscv64gc-unknown-linux-gnu" {
+            use rustc_target::spec::{CodeModel, RelocModel};
+            if !matches!(sess.opts.cg.code_model, None | Some(CodeModel::Small | CodeModel::Medium)) {
+                sess.dcx().fatal("RV64GC GNU/Linux requires -Ccode-model=small or medium");
             }
             if !matches!(sess.opts.cg.relocation_model, None | Some(RelocModel::Pic | RelocModel::Pie | RelocModel::Static)) {
                 sess.dcx().fatal("Rustle supports -Crelocation-model=pic, pie, default or static");
@@ -198,7 +206,8 @@ replace("    fn print_version(&self) {", """
                 && matches!(req.kind, rustc_session::config::PrintKind::TargetCPUs))
             || (rustle_elf_tls_models(&sess.opts.target_triple.to_string())
                 && matches!(req.kind, rustc_session::config::PrintKind::TlsModels))
-            || (sess.opts.target_triple.to_string() == "aarch64-unknown-linux-gnu"
+            || (matches!(sess.opts.target_triple.to_string().as_str(),
+                   "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu")
                 && matches!(req.kind, rustc_session::config::PrintKind::StackProtectorStrategies
                     | rustc_session::config::PrintKind::CodeModels
                     | rustc_session::config::PrintKind::RelocationModels))
@@ -250,6 +259,17 @@ aot.write_text(module.replace(anchor, """{
             use rustc_target::spec::TlsModel;
             let module = ObjectModule::new(builder);
             let triple = tcx.sess.opts.target_triple.to_string();
+            // Keep the emitter's fixed-width GOT pairs until object lowering,
+            // where medlow and medany can select their exact relocation kinds.
+            #[allow(rustc::bad_opt_access)]
+            let module = if triple == "riscv64gc-unknown-linux-gnu"
+                && tcx.sess.relocation_model() == rustc_target::spec::RelocModel::Static
+            {
+                module.rustle_rv64_static(
+                    tcx.sess.opts.cg.code_model == Some(rustc_target::spec::CodeModel::Small))
+            } else {
+                module
+            };
             if crate::rustle_elf_tls_models(&triple)
                 && matches!(tcx.sess.relocation_model(),
                     rustc_target::spec::RelocModel::Static | rustc_target::spec::RelocModel::Pie)

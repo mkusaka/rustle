@@ -131,6 +131,11 @@ fn rustle_va_supported<'tcx>(
     arg: &rustc_target::callconv::ArgAbi<'tcx, Ty<'tcx>>,
     fixed: bool,
 ) -> bool {
+    // Padded byte triples use three independent integer slots on
+    // AArch64. They do not count against the Windows SIMD bank.
+    if tcx.sess.target.is_like_windows && x64_lanes(tcx, arg) == Some(3) {
+        return fixed;
+    }
     let allow_vector = fixed || aarch64_linux_varargs(tcx);
     let allow_wide = allow_vector && !tcx.sess.target.is_like_windows;
     match arg.mode {
