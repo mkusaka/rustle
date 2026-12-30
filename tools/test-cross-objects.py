@@ -179,6 +179,26 @@ unsafe extern "C" { fn external_call(); }
     obj = check(target, signature, "-Ztls-model=emulated", source=emutls_source)
     assert b"__emutls_get_address\0" in obj and b"__emutls_v.SAVED\0" in obj, target
 
+# Hermit has executable TLS by default. Also exercise native overrides on
+# emulated targets and the same ELF sequences on the BSD and OE triples.
+for target, machine, abi, expected, options in (
+    ("x86_64-unknown-hermit", 62, 255, {22}, ()),
+    ("aarch64-unknown-hermit", 183, 255, {541, 542}, ()),
+    ("riscv64gc-unknown-hermit", 243, 255, {29, 30, 32}, ()),
+    ("x86_64-unknown-freebsd", 62, 9, {20, 21}, ("-Ztls-model=local-dynamic",)),
+    ("aarch64-unknown-netbsd", 183, 0, {541, 542}, ("-Ztls-model=initial-exec",)),
+    ("riscv64gc-unknown-openbsd", 243, 12, {29, 30, 32}, ("-Ztls-model=local-exec",)),
+    ("x86_64-linux-android", 62, 0, {23}, ("-Ztls-model=local-exec",)),
+    ("aarch64-unknown-linux-ohos", 183, 0, {541, 542}, ("-Ztls-model=initial-exec",)),
+    ("riscv64-oe-linux-gnu", 243, 0, {21, 24}, ("-Ztls-model=initial-exec",)),
+):
+    obj = check(target, ("elf", 2, 1, abi, 0, machine, 5 if machine == 243 else 0), *options,
+                source=b"#![feature(thread_local)]\n" + zero_base + b"""
+#[thread_local] static mut SAVED: u64 = 7;
+#[unsafe(no_mangle)] pub extern "C" fn address() -> *mut u64 { &raw mut SAVED }
+""")
+    assert expected <= elf64_relocations(obj) and b"__emutls_get_address" not in obj, target
+
 # The synthetic import cell and a user definition can collide in either order.
 check("x86_64-pc-windows-msvc", b"Duplicate definition of identifier: __imp_SAVED",
       "-Ccodegen-units=1", source=zero_base + b"""

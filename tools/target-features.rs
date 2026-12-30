@@ -160,7 +160,7 @@ fn rustle_print_target(
     use std::collections::BTreeSet;
     use std::fmt::Write as _;
 
-    let linux_tls = !jit && rustle_linux_tls_models(&sess.opts.target_triple.to_string());
+    let elf_tls = !jit && rustle_elf_tls_models(&sess.opts.target_triple.to_string());
     let portable = !jit && sess.target.env == Env::Gnu && sess.target.pointer_width == 64;
     let x86 = sess.target.arch == Arch::X86_64;
     let presets = if sess.target.arch == Arch::RiscV64 {
@@ -245,9 +245,9 @@ fn rustle_print_target(
             }
             out.push('\n');
         }
-        PrintKind::TlsModels if portable || linux_tls => {
+        PrintKind::TlsModels if portable || elf_tls => {
             out.push_str("Available TLS models:\n    global-dynamic\n");
-            if linux_tls {
+            if elf_tls {
                 out.push_str("    local-dynamic\n    initial-exec\n    local-exec\n    emulated\n");
             }
             out.push('\n');
@@ -269,8 +269,20 @@ fn rustle_shared_output(kinds: &[rustc_structures::CrateType]) -> bool {
     ))
 }
 
-fn rustle_linux_tls_models(triple: &str) -> bool {
-    matches!(triple, "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu"
-        | "x86_64-unknown-linux-musl" | "aarch64-unknown-linux-musl"
-        | "riscv64gc-unknown-linux-gnu" | "riscv64gc-unknown-linux-musl")
+// LP64 targets using the ELF thread-pointer and dynamic-relocation
+// sequences supported by tls-object.rs. Keep the allowlist independent
+// of the default model; Android and OpenBSD normally use emulated TLS.
+fn rustle_elf_tls_models(triple: &str) -> bool {
+    matches!(
+        triple,
+        "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu"
+        | "x86_64-unknown-linux-musl" | "aarch64-unknown-linux-musl" | "riscv64gc-unknown-linux-musl"
+        | "x86_64-oe-linux-gnu" | "aarch64-oe-linux-gnu" | "riscv64-oe-linux-gnu"
+        | "x86_64-unknown-hermit" | "aarch64-unknown-hermit" | "riscv64gc-unknown-hermit"
+        | "x86_64-unknown-freebsd" | "aarch64-unknown-freebsd" | "riscv64gc-unknown-freebsd"
+        | "x86_64-unknown-netbsd" | "aarch64-unknown-netbsd" | "riscv64gc-unknown-netbsd"
+        | "x86_64-unknown-openbsd" | "aarch64-unknown-openbsd" | "riscv64gc-unknown-openbsd"
+        | "x86_64-unknown-linux-ohos" | "aarch64-unknown-linux-ohos"
+        | "x86_64-linux-android" | "aarch64-linux-android"
+    )
 }
