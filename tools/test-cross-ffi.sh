@@ -13,13 +13,15 @@ root=$(rustc +nightly-2026-11-13 --print sysroot)
 export LD_LIBRARY_PATH="$root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
+# GCC may reference the loader stack guard. Revisit the GNU libc linker
+# script after ffi.o so its AS_NEEDED loader is considered for this object.
 for level in 0 3; do
-    "$arch-linux-gnu-gcc" -std=c11 -Wall -Wextra -Werror "-O$level" -fPIC \
+    "$arch-linux-gnu-gcc" -std=c11 -Wall -Wextra -Werror "-O$level" -fPIC -fstack-protector-strong \
         -c "$tools/test-cross-ffi.c" -o "$work/ffi.o"
     for backend in llvm "$plugin"; do
         "$root/bin/rustc" --edition=2024 --target "$target" "-Clinker=$arch-linux-gnu-gcc" \
             -Zunstable-options -Clinker-features=-lld -Clink-arg=-fuse-ld=bfd \
-            "-Zcodegen-backend=$backend" "-Copt-level=$level" "-Clink-arg=$work/ffi.o" \
+            "-Zcodegen-backend=$backend" "-Copt-level=$level" "-Clink-arg=$work/ffi.o" -Clink-arg=-lc \
             "$tools/test-cross-ffi.rs" -o "$work/probe"
         timeout 60 "qemu-$arch" -L "${QEMU_LD_PREFIX:-/usr/$arch-linux-gnu}" "$work/probe" >"$work/out"
         grep -Fxq ok "$work/out"
