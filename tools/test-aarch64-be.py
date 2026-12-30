@@ -20,7 +20,8 @@ impl Copy for u8 {}
 provider = base.replace(b"rustle_identity", b"provider_identity") + b"""
 #[unsafe(no_mangle)] pub static mut DATA: u64 = 0x1020304050607080;
 #[unsafe(no_mangle)] pub unsafe extern "C" fn swap(
-    a: u8, p: *mut u64, c: u32, d: u64, e: u16, f: u32, g: u16, new: u64,
+    a: u8, p: *mut u64, c: u32, d: u64, e: u16, f: u32, g: u16,
+    h: u64, i: u8, j: i16, k: i32, n: i8, new: u64,
 ) -> u64 {
     match a { 0 => return 9, 1 => {}, 2 => return 7, 3 => return 6, 4 => return 5,
               5 => return 8, _ => return 11 }
@@ -29,6 +30,11 @@ provider = base.replace(b"rustle_identity", b"provider_identity") + b"""
     match e { 5 => {}, _ => return 13 }
     match f { 6 => {}, _ => return 14 }
     match g { 7 => {}, _ => return 15 }
+    match h { 8 => {}, _ => return 26 }
+    match i { 0xf1 => {}, _ => return 17 }
+    match j as i64 as u64 { 0xffff_ffff_ffff_a2b3 => {}, _ => return 18 }
+    match k as i64 as u64 { 0xffff_ffff_c4d5_e6f7 => {}, _ => return 19 }
+    match n as i64 as u64 { 0xffff_ffff_ffff_ff87 => {}, _ => return 20 }
     let old = *p;
     *p = new;
     old
@@ -40,13 +46,15 @@ provider = base.replace(b"rustle_identity", b"provider_identity") + b"""
 caller = base + b"""
 unsafe extern "C" {
     static mut DATA: u64;
-    fn swap(_a: u8, p: *mut u64, _c: u32, _d: u64, _e: u16, _f: u32, _g: u16, new: u64) -> u64;
+    fn swap(_a: u8, p: *mut u64, _c: u32, _d: u64, _e: u16, _f: u32, _g: u16,
+    h: u64, i: u8, j: i16, k: i32, n: i8, new: u64) -> u64;
     fn prefix(p: *const u16) -> u16;
 }
 #[unsafe(no_mangle)] pub unsafe extern "C" fn update(out: *mut u32) -> u64 {
     let p = &raw mut DATA;
     *out = prefix(p as *const u16) as u32;
-    swap(1, p, 3, 4, 5, 6, 7, 0xfedcba9876543210)
+    swap(1, p, 3, 4, 5, 6, 7, 8, 0xf1, 0xa2b3u16 as i16,
+         0xc4d5e6f7u32 as i32, 0x87u8 as i8, 0xfedcba9876543210)
 }
 """
 
@@ -56,7 +64,8 @@ unsafe extern "C" {
 strict_provider = base.replace(b"rustle_identity", b"provider_identity") + b"""
 #[unsafe(no_mangle)] pub static mut DATA: u64 = 0x1020304050607080;
 #[unsafe(no_mangle)] pub unsafe extern "C" fn swap(
-    a: u8, p: *mut u64, c: u32, d: u64, e: u16, f: u32, g: u16, new: u64,
+    a: u8, p: *mut u64, c: u32, d: u64, e: u16, f: u32, g: u16,
+    h: u64, i: u8, j: i16, k: i32, n: i8, new: u64,
 ) -> u64 {
     match a { 0 => return 9, 1 => {}, 2 => return 7, 3 => return 6, 4 => return 5,
               5 => return 8, _ => return 11 }
@@ -65,6 +74,11 @@ strict_provider = base.replace(b"rustle_identity", b"provider_identity") + b"""
     match e { 5 => {}, _ => return 13 }
     match f { 6 => {}, _ => return 14 }
     match g { 7 => {}, _ => return 15 }
+    match h { 8 => {}, _ => return 26 }
+    match i { 0xf1 => {}, _ => return 17 }
+    match j as i64 as u64 { 0xffff_ffff_ffff_a2b3 => {}, _ => return 18 }
+    match k as i64 as u64 { 0xffff_ffff_c4d5_e6f7 => {}, _ => return 19 }
+    match n as i64 as u64 { 0xffff_ffff_ffff_ff87 => {}, _ => return 20 }
     let old = *(p as *const u8);
     *(p as *mut u8) = new as u8;
     old as u64
@@ -73,10 +87,12 @@ strict_provider = base.replace(b"rustle_identity", b"provider_identity") + b"""
 strict_caller = base + b"""
 unsafe extern "C" {
     static mut DATA: u64;
-    fn swap(a: u8, p: *mut u64, c: u32, d: u64, e: u16, f: u32, g: u16, new: u64) -> u64;
+    fn swap(a: u8, p: *mut u64, c: u32, d: u64, e: u16, f: u32, g: u16,
+    h: u64, i: u8, j: i16, k: i32, n: i8, new: u64) -> u64;
 }
 #[unsafe(no_mangle)] pub unsafe extern "C" fn update(_out: *mut u32) -> u64 {
-    swap(1, &raw mut DATA, 3, 4, 5, 6, 7, 0xfedcba98765432ac)
+    swap(1, &raw mut DATA, 3, 4, 5, 6, 7, 8, 0xf1, 0xa2b3u16 as i16,
+         0xc4d5e6f7u32 as i32, 0x87u8 as i8, 0xfedcba98765432ac)
 }
 """
 

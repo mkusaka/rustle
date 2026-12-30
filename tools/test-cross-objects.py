@@ -59,10 +59,21 @@ for os_name in ("hermit", "none-softfloat"):
 impl Copy for u32 {}
 #[unsafe(no_mangle)] pub unsafe extern "C" fn read(p: *const u32) -> u32 { *p }
 """)
-for signature in (b"x: u128", b"x: f32", b"_: u64," * 9):
-    check("aarch64_be-unknown-linux-gnu", b"integer or pointer register",
-          source=matrix["SOURCE"] + b'#[unsafe(no_mangle)] pub extern "C" fn unsupported('
+for signature in (b"x: u128", b"x: f32", b"x: Pair"):
+    check("aarch64_be-unknown-linux-gnu", b"scalar integer or pointer",
+          source=matrix["SOURCE"] + b'#[repr(C)] pub struct Pair(u16, u16);'
+          + b'#[unsafe(no_mangle)] pub extern "C" fn unsupported('
           + signature + b') {}')
+check("aarch64_be-unknown-linux-gnu", b"scalar integer or pointer",
+      source=b"#![feature(repr_simd)]\n" + matrix["SOURCE"] + b"""
+#[repr(simd)] pub struct Vector([u8; 16]);
+#[unsafe(no_mangle)] pub extern "C" fn vector(x: Vector) -> Vector { x }
+""")
+check("aarch64_be-unknown-linux-gnu", b"scalar integers up to 64 bits",
+      source=matrix["SOURCE"] + b"""
+impl Copy for i128 {}
+#[unsafe(no_mangle)] pub unsafe extern "C" fn narrow(p: *const i128) -> u64 { *p as u64 }
+""")
 check("aarch64_be-unknown-linux-gnu", b"big-endian AArch64 requires AOT", "-Cpanic=unwind")
 check("aarch64-unknown-none-softfloat", ("elf", 2, 1, 0, 0, 183, 0))
 check("s390x-unknown-none-softfloat", ("elf", 2, 2, 0, 0, 22, 0))

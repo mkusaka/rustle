@@ -125,7 +125,7 @@ after("abi/mod.rs", """fn rustle_stack_signature<'tcx>(
     params: &mut Vec<AbiParam>,
 ) {""", """
     if crate::rustle_be8(tcx.sess)
-        && (abi.c_variadic || params.len() > 8 || !matches!(abi.conv, CanonAbi::C | CanonAbi::Rust)
+        && (abi.c_variadic || !matches!(abi.conv, CanonAbi::C | CanonAbi::Rust)
             || abi.args.iter().chain(std::iter::once(&abi.ret)).any(|arg| match arg.mode {
                 PassMode::Ignore => false,
                 PassMode::Direct(_) => arg.layout.size.bytes() > 8 || !matches!(arg.layout.ty.kind(),
@@ -134,7 +134,7 @@ after("abi/mod.rs", """fn rustle_stack_signature<'tcx>(
                 _ => true,
             }))
     {
-        tcx.dcx().fatal("big-endian AArch64 requires integer or pointer register arguments and results");
+        tcx.dcx().fatal("big-endian AArch64 requires scalar integer or pointer arguments and results");
     }""")
 # Native CLIF loads and stores become architectural LDR/STR instructions.
 # Do not accept explicit overrides, multi-register values or inline tables
@@ -149,7 +149,8 @@ after("base.rs", "    fx.bcx.seal_all_blocks();", """
         if dfg.values().any(|v| {
             let ty = dfg.value_type(v);
             !ty.is_int() || ty.bytes() > 8
-        }) || dfg.signatures.values().any(|s| s.params.len() > 8 || s.returns.len() > 1
+        }) || dfg.signatures.values().any(|s| s.returns.len() > 1
+            || s.params.iter().skip(8).any(|p| p.value_type != types::I64)
             || s.params.iter().chain(&s.returns).any(|p| !p.value_type.is_int() || p.value_type.bytes() > 8))
         {
             tcx.dcx().fatal("big-endian AArch64 requires scalar integers up to 64 bits");

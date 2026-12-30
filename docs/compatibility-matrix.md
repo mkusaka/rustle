@@ -210,9 +210,12 @@ For LP64 Linux GNU, Linux musl and NetBSD, the staged backend supports
 aborting AOT code with the default CPU and features. It retains the
 big-endian target for data, relocations and ELF metadata. The processor
 fetches A64 instructions in little-endian order (BE8). The scalar ABI
-accepts up to eight integer or pointer arguments and one result of up
-to 64 bits. The backend rejects variadic or aggregate signatures,
-floating-point, SIMD, wider values, assembly and accesses to TLS.
+accepts integer or pointer arguments and a single result, each up to
+64 bits. After the first eight arguments, narrow values occupy the low
+bits of eight-byte stack slots. The backend rejects variadic or aggregate
+signatures, assembly and TLS accesses. It rejects floating-point, SIMD
+and wider integer values in the lowered IR. Memory-only vector construction
+can still compile when the backend stores each lane as a scalar.
 It lowers dense switches to comparisons to avoid inline jump tables.
 
 Run `python3 tools/test-aarch64-be.py "$root/bin/rustc" "$plugin"`
@@ -220,7 +223,10 @@ with Unicorn and rust-lld. The probe runs mixed LLVM and Rustle caller
 and callee pairs in both directions and a Rustle-only pair. It reads
 the first two bytes of a static 64-bit integer, stores the prefix in
 a 32-bit output slot and updates the original through an external
-eight-argument function. A second call verifies the write.
+function with eight register arguments and five stack arguments. The
+callee checks sign extension of narrow signed values passed on the stack.
+A second call verifies the write. The probe runs at O0 and O3,
+disabling linker relaxation in the optimized run.
 
 For Hermit and bare-metal soft-float the target also requires strict
 alignment. The backend limits ordinary loads and stores to byte accesses

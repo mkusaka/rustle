@@ -8,7 +8,7 @@ enum RustleStackFix {
     FloatBits(Type),
     SkipV,
     PackF32,
-    DarwinWord(Type),
+    StackWord(Type),
     MemoryI128,
     Wide,
     WideStack(u32),
@@ -75,6 +75,18 @@ fn rustle_stack_fixes<'tcx>(
     let mut plan = WideAbi::default();
     let mut alignment = 16;
     let mut fixes = Vec::new();
+    if crate::rustle_be8(tcx.sess) {
+        // Narrow stack arguments are right-justified in eight-byte
+        // AAPCS64 slots on BE8. Pass a whole word and discard the
+        // unspecified high bits on entry. The separate ABI guard
+        // excludes aggregates, variadics and non-integer registers.
+        for (i, param) in abi.args.iter().flat_map(|arg| arg.get_abi_param(tcx)).enumerate().skip(8) {
+            if param.value_type.is_int() && param.value_type.bytes() < 8 {
+                fixes.push((i, RustleStackFix::StackWord(param.value_type)));
+            }
+        }
+        return (fixes, alignment, plan);
+    }
     if tcx.sess.target.arch == Arch::RiscV64
         && matches!(abi.conv, CanonAbi::C | CanonAbi::Rust | CanonAbi::RustCold)
     {
@@ -232,7 +244,7 @@ fn rustle_stack_signature<'tcx>(
                 params[index] = AbiParam::new(ty.as_int());
             }
             RustleStackFix::SkipWord => params.insert(index, AbiParam::new(types::I64)),
-            RustleStackFix::DarwinWord(_) => params[index] = AbiParam::new(types::I64),
+            RustleStackFix::StackWord(_) => params[index] = AbiParam::new(types::I64),
             RustleStackFix::SkipV => params.insert(index, AbiParam::new(types::F64)),
             RustleStackFix::PackF32 => {
                 params[index] = AbiParam::new(types::F64);
@@ -260,7 +272,7 @@ fn rustle_stack_args<'tcx>(
     let (fixes, alignment, plan) = rustle_stack_fixes(fx.tcx, abi);
     for (index, fix) in fixes.into_iter().rev() {
         match fix {
-            RustleStackFix::DarwinWord(_) => {
+            RustleStackFix::StackWord(_) => {
                 args[index] = fx.bcx.ins().uextend(types::I64, args[index]);
             }
             RustleStackFix::SkipV => {
@@ -429,7 +441,7 @@ fn aarch64_hfa_fixes<'tcx>(
             && let Some(last) = params.last()
             && last.value_type.is_int() && last.value_type.bytes() < 8
         {
-            fixes.push((index + n - 1, RustleStackFix::DarwinWord(last.value_type)));
+            fixes.push((index + n - 1, RustleStackFix::StackWord(last.value_type)));
         }
         let hfa = matches!(arg.mode, PassMode::Cast { .. })
             && aarch64_hfa_params(&params);

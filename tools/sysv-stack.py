@@ -152,7 +152,7 @@ replace("RustleStackFix::Pad(_) => { incoming.remove(index); }",
             RustleStackFix::FloatBits(ty) => {
                 incoming[index] = codegen_bitcast(fx, ty, incoming[index]);
             }
-            RustleStackFix::DarwinWord(ty) => {
+            RustleStackFix::StackWord(ty) => {
                 incoming[index] = fx.bcx.ins().ireduce(ty, incoming[index]);
             }
             RustleStackFix::PackF32 => {
