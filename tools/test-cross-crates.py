@@ -73,23 +73,34 @@ def snapshot(root):
             for file in root.rglob("*") if file.is_file()}
 
 
+def configure_target(env, arch, host):
+    triple = ("riscv64gc" if arch == "riscv64" else arch) + "-unknown-linux-gnu"
+    if arch == host:
+        return triple, "gcc"
+    runner = "CARGO_TARGET_" + triple.upper().replace("-", "_") + "_RUNNER"
+    if runner not in env:
+        # Pass the prefix separately so Cargo never splits a path containing spaces.
+        env[runner] = f"qemu-{arch}"
+        prefix = env.get("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")
+        env["QEMU_LD_PREFIX"] = env.get(f"QEMU_{arch.upper()}_LD_PREFIX", prefix)
+    return triple, f"{arch}-linux-gnu-gcc"
+
+
 def compare(name, arch, plugin, cli, backend):
     checksum = CASES[name][0]
     count, ignored = counts(name, arch)
-    cache = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "registry/cache"
+    cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).absolute()
+    cache = cargo_home / "registry/cache"
     archive = next((p for p in cache.glob(f"*/{name}.crate")
                     if hashlib.sha256(p.read_bytes()).hexdigest() == checksum), None)
     if not archive:
         raise RuntimeError(f"Missing pinned Cargo archive for {name}")
-    target = ("riscv64gc" if arch == "riscv64" else arch) + "-unknown-linux-gnu"
-    compiler = arch + "-linux-gnu-gcc"
     nightly = library["audit"]["NIGHTLY"]
     sysroot = Path(subprocess.check_output(["rustc", nightly, "--print", "sysroot"], text=True).strip())
     env = dict(os.environ, RUSTUP_TOOLCHAIN=nightly.removeprefix("+"), CARGO=str(sysroot / "bin/cargo"),
                CARGO_INCREMENTAL="0", CARGO_PROFILE_DEV_DEBUG="0", RUST_TEST_THREADS="2")
-    if arch != "x86_64":
-        env.setdefault("CARGO_TARGET_" + target.upper().replace("-", "_") + "_RUNNER",
-                       f"qemu-{arch} -L /usr/{arch}-linux-gnu")
+    env["CARGO_HOME"] = str(cargo_home)
+    target, compiler = configure_target(env, arch, os.uname().machine)
     reference = None
     reference_lock = None
     for engine in ("llvm", "rustle"):

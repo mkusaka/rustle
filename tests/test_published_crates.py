@@ -11,6 +11,31 @@ RUNNER = runpy.run_path(str(TOOL))
 
 
 class PublishedCrates(unittest.TestCase):
+    def test_native_and_cross_runners(self):
+        configure = RUNNER["configure_target"]
+        for arch in ("aarch64", "x86_64", "riscv64"):
+            env = {}
+            target, linker = configure(env, arch, arch)
+            self.assertEqual((linker, env), ("gcc", {}))
+            host = "x86_64" if arch == "aarch64" else "aarch64"
+            self.assertEqual(configure(env, arch, host), (target, f"{arch}-linux-gnu-gcc"))
+            key = "CARGO_TARGET_" + target.upper().replace("-", "_") + "_RUNNER"
+            self.assertEqual(env[key], f"qemu-{arch}")
+            self.assertEqual(env["QEMU_LD_PREFIX"], f"/usr/{arch}-linux-gnu")
+
+    def test_runner_overrides(self):
+        configure = RUNNER["configure_target"]
+        key = "CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER"
+        env = {"QEMU_LD_PREFIX": "/shared", "QEMU_RISCV64_LD_PREFIX": "/rv libs"}
+        configure(env, "riscv64", "aarch64")
+        self.assertEqual((env[key], env["QEMU_LD_PREFIX"]), ("qemu-riscv64", "/rv libs"))
+        env = {"QEMU_LD_PREFIX": "/shared"}
+        configure(env, "aarch64", "x86_64")
+        self.assertEqual(env["QEMU_LD_PREFIX"], "/shared")
+        env = {key: "custom --run", "QEMU_LD_PREFIX": "/shared"}
+        configure(env, "riscv64", "aarch64")
+        self.assertEqual(env, {key: "custom --run", "QEMU_LD_PREFIX": "/shared"})
+
     def test_host_totals(self):
         cases = [RUNNER["CASES"][name] for name in RUNNER["HOST_SUITE"]]
         self.assertEqual(sum(count for _, count, _ in cases), 142)

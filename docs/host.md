@@ -491,6 +491,13 @@ for arch in x86_64 aarch64 riscv64 s390x; do
 done
 ```
 
+The published-crate probe uses the host architecture to select native
+execution and GCC. For a different architecture it defaults to QEMU.
+An explicit Cargo runner such as `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER`
+takes precedence. For the default runner, select a guest library directory
+with `QEMU_AARCH64_LD_PREFIX` or `QEMU_RISCV64_LD_PREFIX`. Otherwise the
+probe uses `QEMU_LD_PREFIX` or the target's GNU directory under `/usr`.
+
 The offline probe verifies each archive checksum, unpacks separate
 copies for LLVM and Rustle and compares individual test names and
 outcomes, including doctests. It expects four passing cases for cfg-if
