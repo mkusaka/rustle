@@ -6,7 +6,8 @@ import subprocess
 import sys
 
 ARM_SETTINGS = {"dotprod", "fp16", "i8mm", "lse"}
-ARM_INTRINSICS = {"aes", "crc", "neon", "rdm", "sha2", "sha3"}
+ARM_INTRINSICS = {"aes", "bf16", "crc", "faminmax", "fcma", "fhm", "fp8",
+                  "frintts", "jsconv", "lut", "neon", "rdm", "sha2", "sha3"}
 RV_SETTINGS = {"c", "zba", "zbb", "zbc", "zbkb", "zbs", "zca", "zcb",
                "zfa", "zfh", "zfhmin", "zicond"}
 
@@ -42,6 +43,18 @@ def main(compiler, backend, rv64=False):
         cfg = set(re.findall(r'^target_feature="([^"]+)"$', query(plugin, "cfg", switches), re.M))
         if not enabled <= cfg:
             raise AssertionError(f"{target} missing enabled cfg: {sorted(enabled - cfg)}")
+    if not rv64:
+        fp8 = {"fp8", "bf16", "faminmax", "lut"}
+        for plugin in ("llvm", backend):
+            cfg = set(re.findall(r'^target_feature="([^"]+)"$', query(plugin, "cfg", "-Ctarget-feature=+fp8"), re.M))
+            if not fp8 <= cfg:
+                raise AssertionError(f"{target} missing FP8 implication: {sorted(fp8 - cfg)}")
+        floating = {"fcma", "fhm", "frintts", "jsconv"} | fp8
+        disable = "-Ctarget-feature=" + ",".join("-" + name for name in sorted(floating))
+        for plugin in ("llvm", backend):
+            cfg = set(re.findall(r'^target_feature="([^"]+)"$', query(plugin, "cfg", switches, disable), re.M))
+            if cfg & floating:
+                raise AssertionError(f"{target} disabled cfg still present: {sorted(cfg & floating)}")
     print(f"{target}: {len(actual)} Rust features, {len(settings)} ISA settings, cfg checked")
 
 

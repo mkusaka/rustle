@@ -7,8 +7,13 @@ import subprocess
 import tempfile
 
 TARGETS = ("riscv64gc-unknown-linux-gnu", "riscv64gc-unknown-linux-musl")
-MAPPED = set(("b zba zbb zbc zbkb zbkx zbs zcb zfa zfh zfhmin zicbom zicbop zicboz zicond "
-              "zihintntl zihintpause za64rs za128rs zic64b ziccamoa ziccif zicclsm ziccrse zicntr zihpm").split())
+# All stable rows in pinned rustc RISCV_FEATURES, plus zfa, zfh, zfhmin and zmmul.
+MAPPED = set("""
+    a b c d f m za128rs za64rs zaamo zabha zacas zalrsc zama16b zawrs zba zbb zbc zbkb zbkc zbkx zbs
+    zca zcb zcmop zfa zfh zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif zicclsm ziccrse zicntr
+    zicond zicsr zifencei zihintntl zihintpause zihpm zimop zk zkn zknd zkne zknh zkr zks zksed zksh
+    zkt zmmul ztso
+""".split())
 SOURCE = """
 #![feature(riscv_ext_intrinsics)]
 #[cfg(target_feature="zihintpause")]
@@ -80,7 +85,7 @@ def main(compiler, backend, target):
         for plugin in ("llvm", backend):
             text = query(plugin, *flags, "--print=cfg")
             values.append(set(re.findall(r'^target_feature="([^"]+)"$', text, re.M)))
-        unexpected = values[1] & {"v", "zkn", "zks", "zkne", "zksed"}
+        unexpected = {f for f in values[1] if f == "v" or f.startswith("zv")}
         delta = (values[0] ^ values[1]) & MAPPED
         if delta or unexpected:
             raise AssertionError(f"{flags} differing flags {delta}, unsupported defaults {unexpected}")
@@ -94,6 +99,7 @@ def main(compiler, backend, target):
         raise AssertionError("Unexpected RV64 CPU list")
     for cpu in cpus:
         check(cpu)
+    check("xiangshan-kunminghu", "-Ctarget-feature=-zknd,-zksed,-zcmop,-zacas")
     modes = [check("sifive-p450"), check("sifive-s76"),
              check("sifive-p450", "-Ctarget-feature=-za128rs,-zic64b,-zihpm"), check("syntacore-scr7"),
              check("syntacore-scr7", "-Ctarget-feature=-zbkx"),

@@ -26,7 +26,8 @@ def generate(arm=False):
         flags = sorted(re.findall(r'^target_feature="([^"]+)"$', cfg, re.M))
         # Pre-x86-64 CPUs are not valid targets for the staged host.
         if arm:
-            mapped = {"neon", "aes", "sha2", "sha3", "crc", "lse", "fp16", "dotprod", "i8mm", "rdm"}
+            mapped = {"neon", "aes", "sha2", "sha3", "crc", "lse", "fp16", "dotprod", "i8mm", "rdm",
+                      "fcma", "fhm", "frintts", "jsconv", "faminmax", "bf16", "lut", "fp8"}
             if "neon" in flags:
                 groups[" ".join(sorted(mapped.intersection(flags)))].append(cpu)
         elif {"sse", "sse2", "x87", "fxsr"} <= set(flags):
@@ -38,9 +39,9 @@ def generate(arm=False):
 
 def generate_rv64():
     # The reference lists RV32 CPUs too, even for RV64. Keep only CPUs
-    # previously checked by emitting RV64 objects. Include the aggregate B
-    # feature, assembler extensions and CPU memory properties. Do not inherit unsupported
-    # vector or scalar intrinsic sets from CPU defaults.
+    # previously checked by emitting RV64 objects. Keep baseline features
+    # from the target specification so that RV64IM does not inherit A/F/D.
+    # CPU defaults exclude vector extensions; explicit assembly can opt in.
     names = """
         an-erbium andes-ax25 andes-ax45 andes-ax45mpv andes-nx45 et-soc1 generic generic-rv64
         mips-p8700 rocket-rv64 sifive-p450 sifive-p470 sifive-p550 sifive-p670 sifive-p870-d
@@ -49,8 +50,11 @@ def generate_rv64():
         syntacore-scr3-rv64 syntacore-scr4-rv64 syntacore-scr5-rv64 syntacore-scr7
         tt-ascalon-x veyron-v1 xiangshan-kunminghu xiangshan-nanhu xt-c910v2 xt-c920v2
     """.split()
-    mapped = set(("b zba zbb zbc zbkb zbkx zbs zcb zfa zfh zfhmin zicbom zicbop zicboz zicond "
-                  "zihintntl zihintpause za64rs za128rs zic64b ziccamoa ziccif zicclsm ziccrse zicntr zihpm").split())
+    mapped = set("""
+        b za128rs za64rs zabha zacas zama16b zawrs zba zbb zbc zbkb zbkc zbkx zbs zcb zcmop zfa zfh
+        zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif zicclsm ziccrse zicntr zicond zihintntl
+        zihintpause zihpm zimop zk zkn zknd zkne zknh zkr zks zksed zksh zkt ztso
+    """.split())
     rustc = ["rustc", "+nightly-2026-11-13", "--target", "riscv64gc-unknown-linux-gnu"]
     available = subprocess.check_output([*rustc, "--print", "target-cpus"], text=True)
     if set(names) - {line.split()[0] for line in available.splitlines()[1:] if line.strip()}:

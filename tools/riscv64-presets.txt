@@ -1,15 +1,16 @@
 an-erbium andes-ax25 andes-ax45 andes-ax45mpv andes-nx45 et-soc1 generic generic-rv64 rocket-rv64 sifive-s21 sifive-s51 sifive-s54 sifive-u54 sifive-u74 syntacore-scr3-rv64 syntacore-scr4-rv64 syntacore-scr5-rv64: -
-xiangshan-kunminghu: b za128rs za64rs zba zbb zbc zbkb zbkx zbs zcb zfa zfh zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif zicclsm ziccrse zicntr zicond zihintntl zihintpause zihpm
-spacemit-a100 spacemit-x100 xt-c910v2: b za128rs za64rs zba zbb zbc zbs zcb zfa zfh zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif zicclsm ziccrse zicntr zicond zihintntl zihintpause zihpm
-xt-c920v2: b za128rs za64rs zba zbb zbc zbs zcb zfa zfh zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif ziccrse zicntr zicond zihintntl zihintpause zihpm
-spacemit-x60: b za128rs za64rs zba zbb zbc zbs zfh zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif zicclsm ziccrse zicntr zicond zihintpause zihpm
-sifive-p870-d tt-ascalon-x: b za128rs za64rs zba zbb zbs zcb zfa zfh zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif zicclsm ziccrse zicntr zicond zihintntl zihintpause zihpm
-sifive-x390: b za128rs za64rs zba zbb zbs zcb zfa zfh zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif ziccrse zicntr zicond zihintntl zihintpause zihpm
-sifive-x180: b za128rs za64rs zba zbb zbs zcb zfa zfh zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif ziccrse zicond zihintntl zihintpause zihpm
-sifive-p450 sifive-p470 sifive-p670: b za128rs za64rs zba zbb zbs zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif zicclsm ziccrse zihintntl zihintpause zihpm
+xiangshan-kunminghu: b za128rs za64rs zacas zawrs zba zbb zbc zbkb zbkc zbkx zbs zcb zcmop zfa zfh zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif zicclsm ziccrse zicntr zicond zihintntl zihintpause zihpm zimop zkn zknd zkne zknh zks zksed zksh zkt
+sifive-p870-d: b za128rs za64rs zama16b zawrs zba zbb zbs zcb zcmop zfa zfh zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif zicclsm ziccrse zicntr zicond zihintntl zihintpause zihpm zimop zkr zkt
+spacemit-a100 spacemit-x100 xt-c910v2: b za128rs za64rs zawrs zba zbb zbc zbkc zbs zcb zcmop zfa zfh zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif zicclsm ziccrse zicntr zicond zihintntl zihintpause zihpm zimop zkt
+xt-c920v2: b za128rs za64rs zawrs zba zbb zbc zbkc zbs zcb zcmop zfa zfh zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif ziccrse zicntr zicond zihintntl zihintpause zihpm zimop zkt
+tt-ascalon-x: b za128rs za64rs zawrs zba zbb zbs zcb zcmop zfa zfh zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif zicclsm ziccrse zicntr zicond zihintntl zihintpause zihpm zimop zkr zkt
+sifive-x390: b za128rs za64rs zawrs zba zbb zbs zcb zcmop zfa zfh zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif ziccrse zicntr zicond zihintntl zihintpause zihpm zimop zkr zkt
+sifive-x180: b za128rs za64rs zawrs zba zbb zbs zcb zcmop zfa zfh zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif ziccrse zicond zihintntl zihintpause zihpm zimop zkt
+spacemit-x60: b za128rs za64rs zba zbb zbc zbkc zbs zfh zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif zicclsm ziccrse zicntr zicond zihintpause zihpm zkt
+sifive-p450 sifive-p470 sifive-p670: b za128rs za64rs zba zbb zbs zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif zicclsm ziccrse zihintntl zihintpause zihpm zkt
 mips-p8700 sifive-p550: zba zbb
-syntacore-scr7: zba zbb zbc zbkb zbkx zbs
-xiangshan-nanhu: zba zbb zbc zbkb zbkx zbs zicbom zicboz
-veyron-v1: zba zbb zbc zbs zicbom zicbop zicboz zicntr zihintpause zihpm
+xiangshan-nanhu: zba zbb zbc zbkb zbkc zbkx zbs zicbom zicboz zkn zknd zkne zknh zksed zksh
+syntacore-scr7: zba zbb zbc zbkb zbkc zbkx zbs zkn zknd zkne zknh
+veyron-v1: zba zbb zbc zbkc zbs zicbom zicbop zicboz zicntr zihintpause zihpm
 sifive-x280: zba zbb zfh zfhmin
 sifive-s76: zihintpause

@@ -768,7 +768,7 @@ a C caller against a merged object containing global assembly.
 On hard-float AArch64 and RV64, `--print=target-features` distinguishes
 Rust cfg features from options that also set a Cranelift ISA flag.
 Use `--print=cfg` to see which features are enabled. The
-[AArch64 probe](../tools/test-aarch64-feature-list.py) checks the ten
+[AArch64 probe](../tools/test-aarch64-feature-list.py) checks the 18
 features below plus `crt-static`. The
 [RV64 probe](../tools/test-riscv64-feature-list.py) compares names against
 the pinned compiler's Rust feature list and checks all twelve mapped
@@ -778,10 +778,11 @@ instruction selection or intrinsic support.
 ### AArch64 CPU selection
 
 The pinned compiler supplies 87 accepted names including three Apple
-aliases. The standalone check emitted a Linux AArch64 identity object
-and compared the mapped cfg features for each. The table covers neon,
-aes, sha2, sha3, crc, lse, fp16, dotprod, rdm and i8mm. These are the only
-features compared here. The check does not establish equivalent CPU
+aliases. The standalone check compared the mapped cfg features for
+each. The table covers neon, aes, sha2, sha3, crc, lse, fp16, dotprod,
+rdm, i8mm, fcma, fhm, frintts, jsconv, faminmax, bf16, lut and fp8.
+Enabling `+fp8` also enables bf16, faminmax and lut. These checks
+cover the listed cfg values but do not establish equivalent CPU
 tuning or instruction selection. Run `python3 tools/generate-cpu-presets.py
 --check` with the stock pinned toolchain to verify the table. The staged
 backend uses the packaged data and never queries the control.
@@ -807,11 +808,13 @@ or prove that every dependency was compiled without LLVM.
 ### RV64 CPU selection
 
 On RV64GC Linux with glibc or musl, the [CPU probe](../tools/test-riscv64-cpu.py)
-compares 37 CPU presets with the pinned compiler across 26 cfg flags.
-Nine describe reservation sets, cache lines, atomicity, alignment and
-counters. These CPU properties affect Rust conditional compilation
-without a separate Cranelift ISA setting.
-Ten map to ISA settings (`zba`, `zbb`, `zbc`, `zbkb`, `zbs`, `zcb`, `zfa`,
+compares all 37 RV64 CPU presets with the pinned compiler for 55 cfg flags.
+These include all 51 RISC-V target features declared stable in the pinned
+compiler, plus `zfa`, `zfh`, `zfhmin` and `zmmul`. The comparison covers
+CPU defaults and selected overrides. It does not establish instruction
+support for every feature. The target specification supplies the baseline
+features and the CPU presets add optional features.
+Ten optional features map to ISA settings (`zba`, `zbb`, `zbc`, `zbkb`, `zbs`, `zcb`, `zfa`,
 `zfh`, `zfhmin`, `zicond`). The aggregate `b` flag, register lookup
 extension `zbkx`, hints `zihintntl` and `zihintpause`, and cache block
 extensions `zicbom`, `zicbop` and `zicboz` have no independent Cranelift
@@ -820,8 +823,8 @@ switch. The probe checks instruction encodings for `cbo.clean`,
 selection. It does not execute these instructions, since cache block
 size and user-mode access depend on the system.
 The probe executes cfg-selected code for `sifive-p450`, `sifive-s76`,
-`syntacore-scr7` and explicit feature disables. The presets omit vector features and other
-extensions with unimplemented intrinsics. The standalone object test checks
+`syntacore-scr7` and explicit feature disables. CPU defaults omit vector
+extensions. The standalone object test checks
 `clz` with `generic-rv64`, `sifive-p550` and explicit overrides.
 
 The [RV64 bit operation probe](../tools/test-riscv64-zb.py) checks
@@ -1194,6 +1197,21 @@ subnormal inputs, infinities and both NaN classes. `FSCALE` reads a
 separate signed exponent per lane. These tests require GNU as and a
 QEMU CPU supporting FEAT_FAMINMAX and FEAT_FP8. They ran with GNU
 binutils 2.44 and QEMU 11.1.4 using `-cpu max`.
+
+The [bfloat16 probe](../tools/test-aarch64-bf16-cvt.sh) uses
+`-Ctarget-feature=+fp8` and exercises BFCVT in inline assembly. It
+checks 327,680 binary32 inputs against round-to-nearest, ties-to-even,
+and widens the result through Rust's `f32::from(f16b)`. For NaNs the
+probe checks the class only.
+
+### AArch64 vector table lookups and polynomial multiplication
+
+Run `python3 tools/test-neon-lut.py "$root/bin/rustc" "$plugin"`
+with a CPU model supporting FEAT_LUT. At O0 and O3 the probe checks
+45 immediate forms of LUTI2 and LUTI4 over 256 input sets, comparing
+both compilers against an integer model. The [PMUL probe](../tools/test-aarch64-pmul.sh)
+compares all 65,536 input byte pairs with stock Rust using eight-
+and sixteen-lane vectors.
 
 ### AArch64 rounding arithmetic
 

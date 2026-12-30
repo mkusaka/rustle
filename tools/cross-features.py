@@ -36,7 +36,10 @@ const RUSTLE_AARCH64_FLAGS: &[(&str, &str)] = &[
     ("dotprod", "has_dotprod"), ("i8mm", "has_i8mm"),
 ];
 
-const RUSTLE_AARCH64_INTRINSICS: &[&str] = &["neon", "aes", "sha2", "sha3", "crc", "rdm"];
+const RUSTLE_AARCH64_INTRINSICS: &[&str] = &[
+    "neon", "aes", "sha2", "sha3", "crc", "rdm",
+    "fcma", "fhm", "frintts", "jsconv", "faminmax", "bf16", "lut", "fp8",
+];
 
 fn rustle_aarch64_features(sess: &EarlySession, defaults: &[Symbol]) -> UnordSet<Symbol> {
     // Restrict the pinned compiler's CPU defaults to supported operations.
@@ -687,6 +690,11 @@ anchor = '        "llvm.aarch64.isb" => {'
 if text.count(anchor) != 1:
     raise SystemExit("Unexpected AArch64 floating-point dispatcher")
 instructions = {1: {}, 2: {}, 3: {}}
+# PMUL keeps the low byte in each input lane. PMULL widens the result.
+for lanes, size in ((8, "d"), (16, "q")):
+    asm = f"pmul v0.{lanes}b, v0.{lanes}b, v1.{lanes}b"
+    instructions[2][f"pmul.v{lanes}i8"] = (size, asm, size)
+
 for shape, size, reg in (("f16", "h", "h0"), ("v4f16", "d", "v0.4h"), ("v8f16", "q", "v0.8h"),
                          ("f32", "s", "s0"), ("f64", "d", "d0"), ("v1f64", "d", "d0"),
                          ("v2f32", "d", "v0.2s"), ("v4f32", "q", "v0.4s"), ("v2f64", "q", "v0.2d")):
@@ -803,8 +811,24 @@ for sign in ("s", "u"):
                 reg = letter + "0"
                 conversion(f"f{width}", f"i{bits}", reg, reg, letter, size, width)
 
+# LUTI2/4 consume an immediate selecting a group of packed indices.
+# Keep each input width so a 64-bit table or index never loads 16 bytes.
+lookup = {2: {}, 3: {}}
+for suffix, index_size, groups in (("lane", "d", 1), ("laneq", "q", 2)):
+    for table_size, lanes in (("d", 8), ("q", 16)):
+        sizes = table_size + index_size
+        lookup[2][f"vluti2.{suffix}.v16i8.v{lanes}i8"] = (
+            sizes, "luti2 v0.16b, {{v0.16b}}, v1[{lane}]", "q", 2 * groups)
+        lookup[2][f"vluti2.{suffix}.v8i16.v{lanes // 2}i16"] = (
+            sizes, "luti2 v0.8h, {{v0.8h}}, v1[{lane}]", "q", 4 * groups)
+    lookup[2][f"vluti4q.{suffix}.v16i8"] = (
+        "q" + index_size, "luti4 v0.16b, {{v0.16b}}, v1[{lane}]", "q", groups)
+    lookup[3][f"vluti4q.{suffix}.x2.v8i16"] = (
+        "qq" + index_size, "luti4 v0.8h, {{v0.8h, v1.8h}}, v2[{lane}]", "q", 2 * groups)
+
 arms = []
-for count, mapping in [*instructions.items(), (1, fixed)]:
+for count, mapping in [*instructions.items(), (1, fixed), *lookup.items()]:
+    is_lookup = mapping is lookup.get(count)
     patterns = []
     bodies = []
     for name, (size, instruction, dest, *limit) in mapping.items():
@@ -815,12 +839,24 @@ for count, mapping in [*instructions.items(), (1, fixed)]:
             template = f"ldr {size}0, [x0]\\n{instruction}, #{{scale}}\\nstr {dest}0, [x1]"
             bodies.append(f'                {pattern} if scale <= {limit[0]} => format!("{template}"),')
             continue
+        if is_lookup:
+            loads = "".join(f"ldr {reg}{i}, [x{i}]\\n" for i, reg in enumerate(size))
+            template = f"{loads}{instruction}\\nstr {dest}0, [x{count}]"
+            bodies.append(f'                {pattern} if lane < {limit[0]} => format!("{template}"),')
+            continue
         loads = "".join(f"ldr {size}{i}, [x{i}]\n" for i in range(count))
         template = (loads + instruction + f"\nstr {dest}0, [x{count}]").replace("\n", "\\n")
         bodies.append(f'                {pattern} => "{template}",')
     inputs = ["a", "b", "c"][:count]
     arms.append("        " + "\n        | ".join(patterns) + " => {")
-    if mapping is fixed:
+    if is_lookup:
+        arms.append(f"            intrinsic_args!(fx, args => ({', '.join(inputs)}, _lane); intrinsic);")
+        arms.append("""            let Some(lane) = crate::constant::mir_operand_get_const_val(fx, &args.last().unwrap().node) else {
+                fx.tcx.dcx().fatal("expected a constant LUT index")
+            };
+            let lane = lane.to_u32();""")
+        fallback = 'fx.tcx.dcx().fatal("LUT index out of range")'
+    elif mapping is fixed:
         arms.append("""            intrinsic_args!(fx, args => (a, _scale); intrinsic);
             let Some(scale) = crate::constant::mir_operand_get_const_val(fx, &args[1].node) else {
                 fx.tcx.dcx().fatal("expected a constant fixed-point scale")
