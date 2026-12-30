@@ -22,6 +22,7 @@ cargo [+toolchain] rustle test [Cargo arguments] [-- libtest arguments]
 cargo [+toolchain] rustle bench [Cargo arguments] [-- benchmark arguments] (Cranelift only)
 cargo [+toolchain] rustle nextest run [nextest arguments] (Cranelift only)
 cargo [+toolchain] rustle watch [--run | --run-tests] [Cargo arguments]
+cargo [+toolchain] rustle (metadata|locate-project|tree|pkgid) [Cargo arguments]
 cargo [+toolchain] rustle doctor
 cargo [+toolchain] rustle daemon start|status|stop
 
@@ -66,7 +67,7 @@ def inline_config_allowed(text):
     quoted = value[1:-1] if len(value) >= 2 and value[0] in ("'", '"') and value[0] == value[-1] else None
     boolean = value in ("true", "false")
     number = int(value) if re.fullmatch(r"[+-]?(?:0|[1-9][0-9]{0,9})", value) else None
-    if key == "build.build-dir":
+    if key in ("build.build-dir", "build.target-dir"):
         return bool(quoted) and not any(char in quoted for char in "\n\r\\'\"")
     if key == "build.jobs":
         return quoted == "default" or (number is not None and -(2**31) <= number < 2**31 and number != 0)
@@ -1131,8 +1132,11 @@ def plan(command, args, env, watch_inputs=None):
         cargo = env.get("CARGO") or "cargo"
         manifest = option(flags, "--manifest-path")
         configs = ["--config=" + value for value in option_values(flags, "--config")]
+        # Metadata lacks --target-dir. Let Cargo resolve whether build-dir
+        # follows that override or has its own value in the config file.
+        probe = dict(env, CARGO_TARGET_DIR=target_dir) if target_dir else env
         return json.loads(output(cargo, "metadata", "--format-version=1", "--no-deps",
-                                 *(["--manifest-path", manifest] if manifest else []), *configs, env=env))
+                                 *(["--manifest-path", manifest] if manifest else []), *configs, env=probe))
 
     metadata = None
     if not bridge and not env.get("RUSTLE_DRIVER") and requested in ("", "auto"):
@@ -1230,11 +1234,9 @@ def plan(command, args, env, watch_inputs=None):
     if option(flags, "--target") is None:
         flags.extend(["--target", TARGET])
     base = Path(base).resolve()
-    build_base = base
-    # --config outranks the environment. Consume only the build-dir options
-    # already resolved by metadata so the actual build keeps its isolated path.
+    # Consume directory overrides resolved by metadata to preserve isolation.
     overrides = {value for value in option_values(flags, "--config")
-                 if value.partition("=")[0].strip(" \t") == "build.build-dir"}
+                 if value.partition("=")[0].strip(" \t") in ("build.build-dir", "build.target-dir")}
     if overrides:
         forwarded = []
         it = iter(flags)
@@ -1246,14 +1248,12 @@ def plan(command, args, env, watch_inputs=None):
             elif not (arg.startswith("--config=") and arg[len("--config="):] in overrides):
                 forwarded.append(arg)
         flags = forwarded
-    if ("CARGO_BUILD_BUILD_DIR" in env or overrides
-            or metadata.get("build_directory") != metadata["target_directory"]):
-        build_base = Path(metadata.get("build_directory", base)).resolve()
-        if build_base != base:
-            # A fresh target must never reuse another target's intermediate artifacts.
-            import hashlib
-            key = hashlib.sha256(key.encode() + os.fsencode(base) + b"\0" +
-                                 os.fsencode(build_base)).hexdigest()[:20]
+    build_base = Path(metadata.get("build_directory", base)).resolve()
+    if build_base != base:
+        # A fresh target must never reuse another target's intermediate artifacts.
+        import hashlib
+        key = hashlib.sha256(key.encode() + os.fsencode(base) + b"\0" +
+                             os.fsencode(build_base)).hexdigest()[:20]
     out = str(base / "rustle" / key)
     build_out = str(build_base / "rustle" / key)
     if hosted and requested != "cranelift":
@@ -1359,6 +1359,9 @@ def main(args):
     command = {"b": "build", "c": "check", "d": "doc", "r": "run", "t": "test"}.get(command, command)
     env = os.environ.copy()
     installed_defaults(env)
+    if command in ("metadata", "locate-project", "tree", "pkgid"):
+        cargo = env.get("CARGO") or "cargo"
+        os.execvpe(cargo, [cargo, command, *rest], env)
     if command == "doctor":
         configure(env, doctor=True)
         probe(env)

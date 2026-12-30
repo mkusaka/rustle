@@ -735,49 +735,42 @@ fn block_effects<'tcx>(
         if dst_ty.is_unit() && matches!(rhs, Rvalue::Use(_, _) | Rvalue::Aggregate(_, _)) {
             continue;
         }
-        if !fields.is_empty() && dst_ty == tcx.types.usize {
-            let Rvalue::Use(x, _) = rhs else { fail("expected an inactive index copy") };
-            locals[dst.local.index()] = Some(read(fx, body, locals, fields, &mut expansion.graph, x, dst_ty)
-                .unwrap_or_else(|| fail("unsupported array index")));
-            continue;
-        }
-        if !fields.is_empty() && dst_ty == tcx.types.bool
-            && let Rvalue::BinaryOp(BinOp::Lt, operands) = rhs
-            && operands.0.ty(body, tcx) == tcx.types.usize
-        {
-            let mut load = |x: &Operand<'tcx>| {
-                read(fx, body, locals, fields, &mut expansion.graph, x, tcx.types.usize)
-                    .unwrap_or_else(|| fail("unsupported array bound")).0
+        // Loop counters live in CPlaces. Acyclic integer operands live in
+        // the current branch's scalar frame, with no derivative node.
+        if dst_ty == ty && let Rvalue::Cast(mir::CastKind::IntToFloat, x, _) = rhs {
+            let src = x.ty(body, tcx);
+            if !counters::integer(src) {
+                fail("unsupported integer cast");
+            }
+            let value = if integers.is_empty() {
+                read(fx, body, locals, fields, &mut expansion.graph, x, src)
+                    .unwrap_or_else(|| fail("expected an integer operand")).0
+            } else {
+                counters::operand(fx, integers, x).unwrap_or_else(|| fail("expected a counter")).load_scalar(fx)
             };
-            let (a, b) = (load(&operands.0), load(&operands.1));
-            predicates[dst.local.index()] = Some(fx.bcx.ins().icmp(IntCC::UnsignedLessThan, a, b));
+            let to = fx.clif_type(ty).unwrap();
+            let float = crate::cast::clif_int_or_float_cast(fx, value, matches!(src.kind(), ty::Int(_)), to, false);
+            locals[dst.local.index()] = Some(ScalarValue(float, None));
             continue;
         }
-        if dst_ty == tcx.types.i32 && integers.is_empty() {
-            let Rvalue::Use(x, _) = rhs else { fail("expected an inactive exponent copy") };
-            locals[dst.local.index()] = Some(read(fx, body, locals, fields, &mut expansion.graph, x, dst_ty)
-                .unwrap_or_else(|| fail("unsupported integer exponent")));
-            continue;
-        }
-        let bits = bit_ty(tcx, ty);
-        if integers.is_empty() && dst_ty == bits {
-            let mut load_bits = |x: &Operand<'tcx>| {
-                read(fx, body, locals, fields, &mut expansion.graph, x, bits)
-                    .unwrap_or_else(|| fail("expected a bit pattern")).0
+        if integers.is_empty() && counters::integer(dst_ty) {
+            let mut load = |x: &Operand<'tcx>| {
+                read(fx, body, locals, fields, &mut expansion.graph, x, dst_ty)
+                    .unwrap_or_else(|| fail("expected an integer operand")).0
             };
             let value = match rhs {
-                Rvalue::Cast(mir::CastKind::Transmute, x, _) if x.ty(body, tcx) == ty => {
+                Rvalue::Cast(mir::CastKind::Transmute, x, _) if dst_ty == bit_ty(tcx, ty) && x.ty(body, tcx) == ty => {
                     let float = read(fx, body, locals, fields, &mut expansion.graph, x, ty)
                         .unwrap_or_else(|| fail("expected a scalar bitcast")).0;
                     codegen_bitcast(fx, if ty == tcx.types.f32 { types::I32 } else { types::I64 }, float)
                 }
-                Rvalue::Use(x, _) => load_bits(x),
+                Rvalue::Use(x, _) => load(x),
                 Rvalue::BinaryOp(BinOp::BitAnd, pair) => {
-                    let a = load_bits(&pair.0);
-                    let b = load_bits(&pair.1);
+                    let a = load(&pair.0);
+                    let b = load(&pair.1);
                     fx.bcx.ins().band(a, b)
                 }
-                _ => fail("unsupported bit pattern operation"),
+                _ => fail("unsupported integer operation"),
             };
             locals[dst.local.index()] = Some(ScalarValue(value, None));
             continue;
@@ -807,17 +800,17 @@ fn block_effects<'tcx>(
                         _ => fail("unsupported boolean operation"),
                     }
                 }
-                Rvalue::BinaryOp(op @ (BinOp::Eq | BinOp::Ne), pair)
-                    if integers.is_empty() && pair.0.ty(body, tcx) == bits =>
-                {
-                    let mut load_bits = |x: &Operand<'tcx>| {
-                        read(fx, body, locals, fields, &mut expansion.graph, x, bits)
-                            .unwrap_or_else(|| fail("expected a bit pattern")).0
+                Rvalue::BinaryOp(op, pair) if integers.is_empty() && counters::integer(pair.0.ty(body, tcx)) => {
+                    let int_ty = pair.0.ty(body, tcx);
+                    let layout = fx.layout_of(int_ty);
+                    let mut load = |x: &Operand<'tcx>| {
+                        let value = read(fx, body, locals, fields, &mut expansion.graph, x, int_ty)
+                            .unwrap_or_else(|| fail("expected integer comparison operands"));
+                        CValue::by_val(value.0, layout)
                     };
-                    let a = load_bits(&pair.0);
-                    let b = load_bits(&pair.1);
-                    let cc = if *op == BinOp::Eq { IntCC::Equal } else { IntCC::NotEqual };
-                    fx.bcx.ins().icmp(cc, a, b)
+                    let a = load(&pair.0);
+                    let b = load(&pair.1);
+                    crate::num::codegen_binop(fx, *op, a, b).load_scalar(fx)
                 }
                 Rvalue::BinaryOp(op, operands) => {
                     let cc = match op {
@@ -880,8 +873,13 @@ fn block_effects<'tcx>(
             if arg_ty == tcx.types.bool && tcx.intrinsic(callee).is_none() {
                 return ScalarValue(predicate(fx, predicates, &arg.node), None);
             }
-            if arg_ty == tcx.types.i32 && i == 1 && args.len() == 2 {
-                exponent = true;
+            if counters::integer(arg_ty) {
+                if tcx.intrinsic(callee).is_some() {
+                    if arg_ty != tcx.types.i32 || i != 1 || args.len() != 2 {
+                        fail("unsupported intrinsic argument");
+                    }
+                    exponent = true;
+                }
                 if !integers.is_empty() {
                     let n = counters::operand(fx, integers, &arg.node)
                         .unwrap_or_else(|| fail("unsupported integer exponent"));
@@ -951,8 +949,7 @@ fn enter<'tcx>(
         || body.arg_count != arity
         || body.args_iter().any(|arg| {
             let arg_ty = body.local_decls[arg].ty;
-            arg_ty != ty && arg_ty != tcx.types.i32 && arg_ty != tcx.types.bool
-                && !(root && counters::integer(arg_ty))
+            arg_ty != ty && arg_ty != tcx.types.bool && !counters::integer(arg_ty)
                 && !(root && reference_input(tcx, arg_ty, ty))
         })
     {
@@ -1110,14 +1107,46 @@ fn evaluate<'tcx>(
                 if output.is_none() {
                     fail("branches in non-inlined callees of a loop");
                 }
+                let Some(p) = discr.place() else { fail("expected a branch condition") };
+                if !p.projection.is_empty() {
+                    fail("expected a local branch condition");
+                }
+                let cond_ty = body.local_decls[p.local].ty;
+                if counters::integer(cond_ty) {
+                    // Optimized MIR can replace equality with a direct
+                    // SwitchInt. Each extra successor costs one path split.
+                    splits += targets.iter().count();
+                    if splits > 32 {
+                        fail("conditional expansion limit exceeded");
+                    }
+                    let value = locals[p.local.index()].unwrap_or_else(|| fail("missing integer condition")).0;
+                    let mut switch = cranelift_frontend::Switch::new();
+                    for (case, target) in targets.iter() {
+                        let entry = fx.bcx.create_block();
+                        switch.set_entry(case, entry);
+                        pending.push(Pending {
+                            entry, body, block: target,
+                            active: expansion.active.clone(),
+                            callers: callers.clone(),
+                            graph: expansion.graph.clone(),
+                            locals: locals.clone(),
+                            predicates: predicates.clone(),
+                        });
+                    }
+                    let default = fx.bcx.create_block();
+                    exit.get_or_insert_with(|| fx.bcx.create_block());
+                    switch.emit(&mut fx.bcx, value, default);
+                    fx.bcx.switch_to_block(default);
+                    block = targets.otherwise();
+                    continue;
+                }
+                if cond_ty != tcx.types.bool {
+                    fail("expected a boolean condition");
+                }
                 if splits >= 32 {
                     fail("conditional expansion limit exceeded");
                 }
                 splits += 1;
-                let Some(p) = discr.place() else { fail("expected a boolean condition") };
-                if !p.projection.is_empty() || body.local_decls[p.local].ty != tcx.types.bool {
-                    fail("expected a boolean condition");
-                }
                 let cond = predicates[p.local.index()].unwrap_or_else(|| fail("missing condition"));
                 let yes = fx.bcx.create_block();
                 let no = fx.bcx.create_block();
@@ -1217,9 +1246,7 @@ pub(super) fn differentiate<'tcx>(
             if *activity == Duplicated || (*activity == Dual && matches!(arg_ty.kind(), ty::Ref(..))) {
                 return !reference_input(tcx, arg_ty, ty);
             }
-            arg_ty != ty && !(*activity == Const && (arg_ty == tcx.types.bool || arg_ty == tcx.types.i32
-                || (arg_ty == tcx.types.usize && body.args_iter().any(|a| matches!(body.local_decls[a].ty.kind(), ty::Ref(..))))
-                || (counters::integer(arg_ty) && rustc_data_structures::graph::is_cyclic(&body.basic_blocks))))
+            arg_ty != ty && !(*activity == Const && (arg_ty == tcx.types.bool || counters::integer(arg_ty)))
         })
     {
         fail("expected matching scalar f32 or f64 inputs and result");

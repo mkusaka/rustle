@@ -140,13 +140,13 @@ fn bare_project(flags: &[String], probe: &mut Option<WorkspaceProbe>) -> Result<
     {
         return Ok(bare_file(&dir.join("src/main.rs")));
     }
-    let data = metadata(&manifest, &[])?;
+    let data = metadata_for_target(&manifest, &[], target_directory(flags)?)?;
     let bare = bare_target(flags, &data)?;
     *probe = Some((std::path::absolute(manifest)?, data));
     Ok(bare)
 }
 
-fn metadata(manifest: &Path, configs: &[&str]) -> Result<serde_json::Value> {
+fn query_cargo() -> Result<Command> {
     // A direct installed command can reach metadata before run() selects
     // its compiler. Keep workspace and relative profile probes on the same
     // packaged Cargo even when PATH points to a different toolchain.
@@ -164,7 +164,25 @@ fn metadata(manifest: &Path, configs: &[&str]) -> Result<serde_json::Value> {
             PathBuf::from("cargo")
         }
     };
-    let result = Command::new(cargo)
+    Ok(Command::new(cargo))
+}
+
+fn metadata(manifest: &Path, configs: &[&str]) -> Result<serde_json::Value> {
+    metadata_for_target(manifest, configs, None)
+}
+
+fn metadata_for_target(
+    manifest: &Path,
+    configs: &[&str],
+    target: Option<&str>,
+) -> Result<serde_json::Value> {
+    let mut cmd = query_cargo()?;
+    // Metadata does not accept --target-dir. Mirror its precedence so Cargo
+    // can distinguish a default build directory from an explicit equal path.
+    if let Some(dir) = target {
+        cmd.env("CARGO_TARGET_DIR", dir);
+    }
+    let result = cmd
         .args([
             "metadata",
             "--no-deps",
@@ -604,9 +622,7 @@ fn base_dir(
     }
     let target_dir = target_directory(flags)?;
     let metadata_required = env::var_os("CARGO_BUILD_BUILD_DIR").is_some()
-        || configs
-            .iter()
-            .any(|value| inline_config::build_directory(value))
+        || configs.iter().any(|value| inline_config::directory(value))
         || clif && (configured || env::var_os("CARGO_BUILD_TARGET_DIR").is_some());
     if !metadata_required {
         if let Some(dir) = target_dir {
@@ -637,18 +653,13 @@ fn base_dir(
     }
     let data = match probe {
         Some((path, data)) if configs.is_empty() && path == manifest => data,
-        _ => metadata(&manifest, configs)?,
+        _ => metadata_for_target(&manifest, configs, target_dir)?,
     };
-    // Metadata resolves Cargo's config and environment, but does not
-    // accept --target-dir. Keep the workspace root even for overrides.
-    let base = match target_dir {
-        Some(dir) => std::path::absolute(dir)?,
-        None => PathBuf::from(
-            data["target_directory"]
-                .as_str()
-                .ok_or("missing Cargo target directory")?,
-        ),
-    };
+    let base = PathBuf::from(
+        data["target_directory"]
+            .as_str()
+            .ok_or("missing Cargo target directory")?,
+    );
     *workspace = Some(data);
     Ok(Some(base))
 }
@@ -663,6 +674,11 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     let command = &args[usize::from(external)..];
     // Resolve Cargo's built-in aliases before applying command-specific checks.
     let action = match command.first().map(String::as_str) {
+        // Workspace queries use Cargo's unmodified view of the project.
+        // Keep this list limited to built-ins that do not compile targets.
+        Some("metadata" | "locate-project" | "tree" | "pkgid") => {
+            return Err(query_cargo()?.args(command).exec().into());
+        }
         Some("b") => "build",
         Some("c") => "check",
         Some("d") => "doc",
@@ -1131,15 +1147,8 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     // targets. Isolate both halves of a split cache when either root changes.
     let build_base = workspace
         .as_ref()
-        .and_then(|data| {
-            let build = data["build_directory"].as_str()?;
-            // With no independent setting, --target-dir moves both directories.
-            let explicit = env::var_os("CARGO_BUILD_BUILD_DIR").is_some()
-                || configs
-                    .iter()
-                    .any(|value| inline_config::build_directory(value));
-            (explicit || data["target_directory"] != build).then_some(Path::new(build))
-        })
+        .and_then(|data| data["build_directory"].as_str())
+        .map(Path::new)
         .unwrap_or(&base);
     if build_base != base {
         base.hash(&mut key);
@@ -1223,19 +1232,19 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         if (rerun && arg == "--run") || (retest && arg == "--run-tests") {
             continue;
         }
-        // Inline config outranks the environment. Cargo metadata already
-        // resolved the original value; only forward the isolated build path.
+        // Metadata already resolved directory precedence. Only forward
+        // the isolated directories to the build.
         if arg == "--target-dir"
             || (arg == "--config"
                 && it
                     .peek()
-                    .is_some_and(|value| inline_config::build_directory(value)))
+                    .is_some_and(|value| inline_config::directory(value)))
         {
             it.next();
         } else if !arg.starts_with("--target-dir=")
             && !arg
                 .strip_prefix("--config=")
-                .is_some_and(inline_config::build_directory)
+                .is_some_and(inline_config::directory)
         {
             cmd.arg(arg);
         }

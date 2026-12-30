@@ -707,6 +707,29 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                 check("other", '--config=build.build-dir="{workspace-root}/other"')
         self.assertTrue((self.root / "results/rustle").is_dir())
 
+    def test_target_directory_config_precedence(self):
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        config = self.root / ".cargo/config.toml"
+        config.parent.mkdir()
+        config.write_text('[build]\ntarget-dir="shared"\nbuild-dir="shared"\n')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                def check(folder, *args, **extra):
+                    result = self.invoke(*args, "--message-format=json", RUSTLE_PYTHON=item,
+                                         RUSTLE_CLIF_ONLY="1", **extra)
+                    artifact, = [row for line in result.stdout.splitlines()
+                                 if (row := json.loads(line))["reason"] == "compiler-artifact"
+                                 and row["executable"]]
+                    self.assertTrue(Path(artifact["executable"]).is_relative_to(self.root / folder / "rustle"))
+
+                inline = "--config=build.target-dir='inline dir'"
+                check("inline dir", "b", inline, CARGO_BUILD_TARGET_DIR="from build env")
+                check("from env", "b", inline, CARGO_TARGET_DIR="from env")
+                check("explicit", "b", "--config", "build.target-dir='inline dir'",
+                      "--target-dir=explicit", CARGO_TARGET_DIR="from env")
+                check("shared", "t", "--no-run", "--target-dir=explicit")
+                check("temp", "t", "--no-run", inline, "--config", "build.build-dir='temp'")
+
     def test_workspace_config_watch(self):
         self.require_clif()
         if not CLI.with_name("rustle-rustc").is_file():
@@ -776,6 +799,7 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
     def test_inline_config_unsafe_or_ambiguous(self):
         # Cargo reads an existing config filename in preference to a dotted key.
         (self.root / "build.jobs=2").write_text('[build]\ntarget-dir="wrong"\n')
+        (self.root / 'build.target-dir="wrong"').write_text('[build]\nrustc="other"\n')
         for item in ("0", "1"):
             for value in (
                 "build.jobs=2", "extra.toml", "../settings", 'build.target-dir="wrong"',
@@ -807,7 +831,7 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
         self.assertTrue((self.root / "from_build_env/rustle").is_dir())
         self.invoke("check", "--config=build.jobs=1", "--config", "net.offline=true")
         self.assertTrue((self.root / "configured/rustle").is_dir())
-        rejected = self.invoke("check", "--config=build.target-dir='other'", ok=False)
+        rejected = self.invoke("check", "--config=build.target-dir='other' # comment", ok=False)
         self.assertTrue("inline --config" in rejected.stderr)
         rejected = self.invoke("check", RUSTC_WORKSPACE_WRAPPER="other", ok=False)
         self.assertTrue("conflicting rustc wrapper" in rejected.stderr)

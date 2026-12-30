@@ -454,7 +454,52 @@ fn toggle(mut flag: bool, mut x: f32, mut n: u32) -> f32 {
     x
 }
 
+#[inline(never)]
+fn scale_int(k: i16, x: f32) -> f32 {
+    if k < 0 { x * (k as f32) } else { x }
+}
+
+#[autodiff_forward(dscale_int, Const, Dual, Dual)]
+fn scale_control(k: i16, x: f32) -> f32 { scale_int(k, x) }
+
+#[autodiff_reverse(rscale_int, Active, Const, Active)]
+fn scale_u64(x: f64, k: u64) -> f64 {
+    if k > 0x8000_0000_0000_0000 { x * (k as f64) } else { -x }
+}
+
+#[autodiff_reverse(rscale_loop, Active, Const, Active)]
+fn scale_loop(mut x: f64, mut n: i32) -> f64 {
+    while n < 0 {
+        x *= n as f64;
+        n += 1;
+    }
+    x
+}
+
+#[autodiff_forward(du64, Dual, Const, Dual)]
+fn multiply_u64(x: f64, n: u64) -> f64 { x * n as f64 }
+
+#[autodiff_reverse(rmatch, Active, Const, Active)]
+fn match_input(x: f32, key: i8) -> f32 {
+    match key {
+        -1 => -x,
+        0 => 5.,
+        1 => x * x,
+        _ => x,
+    }
+}
+
 fn main() {
+    assert_eq!(du64(black_box(2.), 1., 3), (6., 3.));
+    for (key, expected) in [(-1, (-3., -2.)), (0, (5., 0.)), (1, (9., 12.)), (127, (3., 2.))] {
+        assert_eq!(rmatch(3., black_box(key), 2.), expected);
+    }
+    assert_eq!(dscale_int(black_box(-3), 2., 4.), (-6., -12.));
+    assert_eq!(dscale_int(black_box(1), 2., 4.), (2., 4.));
+    assert_eq!(rscale_int(2., black_box(u64::MAX), 3.), (2. * u64::MAX as f64, 3. * u64::MAX as f64));
+    assert_eq!(rscale_int(2., black_box(1 << 63), 3.), (-2., -3.));
+    assert_eq!(rscale_loop(2., black_box(-3), 3.), (-12., -18.));
+    assert_eq!(rscale_loop(2., black_box(0), 3.), (2., 3.));
     assert_eq!(dbranch(black_box(true), 3., 2., -1.), [9., 12., -6.]);
     assert_eq!(dbranch(black_box(false), 3., 2., -1.), [-3., -2., 1.]);
     assert_eq!(rbranch(black_box(f64::NAN), black_box(false), 2., 3.), (2., 0., 3.));
@@ -731,7 +776,7 @@ fn main() { black_box(df(black_box(2.), 1.)); }
 """
 MIXED = HEADER + """
 #[autodiff_forward(df, Dual, Const, Dual)]
-fn f(x: f64, n: u64) -> f64 { x * n as f64 }
+fn f(x: f64, n: u128) -> f64 { x * n as f64 }
 fn main() { black_box(df(black_box(2.), 1., 3)); }
 """
 WIDE = HEADER + """

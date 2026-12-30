@@ -33,6 +33,13 @@ cargo +nightly-2026-11-13 rustle test --manifest-path examples/hosted/Cargo.toml
 The first program prints `hELLO`. Keep the environment and change to a
 project directory to run these commands without `--manifest-path`.
 
+Use `cargo rustle metadata`, `cargo rustle locate-project`, `cargo rustle tree`
+or `cargo rustle pkgid` to inspect a workspace with the selected Cargo.
+These commands do not require a Rustle plugin build. Cargo reports its
+configured directories before Rustle adds isolated build subdirectories.
+Use `--offline --locked` to query an existing lockfile without fetching
+packages or changing dependency resolution.
+
 In Cranelift mode Rustle accepts Cargo's built-in `b`, `c`, `d`, `r` and `t`
 aliases for `build`, `check`, `doc`, `run` and `test`. Cargo handles package
 selection. In a workspace with packages named `runner` and `server`,
@@ -223,7 +230,7 @@ override individual settings for one invocation.
 cargo rustle build --config build.jobs=2 --config net.offline=true --config 'profile.dev.opt-level="s"'
 ```
 
-Supported keys are `build.jobs`, `build.incremental`, `build.build-dir`, `net.offline`, `net.retry`
+Supported keys are `build.jobs`, `build.incremental`, `build.target-dir`, `build.build-dir`, `net.offline`, `net.retry`
 and `profile.<name>.<field>`, where the field is `opt-level`, `codegen-units`,
 `debug`, `lto` or `incremental`. Use plain decimal integers, booleans or quoted
 Cargo keywords, with one assignment per argument. The selected backend
@@ -231,6 +238,10 @@ must support the resulting codegen options. Inline config file paths,
 additional keys, tables, comments and multiline values are rejected. Cargo
 treats an existing file named like an assignment as a path, so Rustle also
 rejects that case. Use `--target-dir` for a different output directory.
+
+For final artifacts Cargo uses `--target-dir`, then `CARGO_TARGET_DIR`,
+then `--config build.target-dir=...`, `CARGO_BUILD_TARGET_DIR`, and config
+files in that order.
 
 To put intermediate files on a separate volume, use Cargo's `build.build-dir`
 setting or `CARGO_BUILD_BUILD_DIR`. For example, `cargo rustle test --config
@@ -475,8 +486,10 @@ standard `x - x.trunc()` implementation of `fract` propagates the tangent
 of `x`. These conventions also apply at discontinuities.
 Expansion is bounded to
 32 nested functions and 256 bodies per derivative. Arguments and result
-use the same scalar type (`f32` or `f64`), except for inactive integer
-exponents and loop counters.
+use the same scalar float type (`f32` or `f64`), except for inactive controls.
+Signed and unsigned integer inputs up to 64 bits marked `Const` can be
+compared, passed to helpers, or cast to that float type. A cast contributes
+its primal value without a tangent, including for loop counters.
 Forward inputs can be `Dual` or `Const`, with a `Dual` or `DualOnly` result.
 
 Read-only references to scalar floats, homogeneous tuples or fixed arrays
