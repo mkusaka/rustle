@@ -2,6 +2,7 @@
 // Rustle functions with extra entry bytes reach define_function_inner.
 #[derive(Clone, Copy)]
 enum RustleTls {
+    Static,
     Descriptor,
     LocalDynamic,
     InitialExec,
@@ -9,6 +10,12 @@ enum RustleTls {
 }
 
 impl ObjectModule {
+    /// Select executable TLS by symbol binding in static relocation mode.
+    pub fn rustle_static_tls(mut self) -> Self {
+        self.rustle_tls = Some(RustleTls::Static);
+        self
+    }
+
     /// Select ELF TLSDESC for x86-64 and RV64 dynamic TLS references.
     pub fn rustle_tlsdesc(mut self) -> Self {
         self.rustle_tls = Some(RustleTls::Descriptor);
@@ -34,6 +41,30 @@ impl ObjectModule {
     }
 }
 
+// A static executable can encode a TP offset for its own definitions.
+// Imports may come from a DSO or another codegen unit, so use a GOT
+// offset for those and for weak symbols until the linker resolves them.
+fn rustle_symbol_tls(
+    model: RustleTls,
+    declarations: &ModuleDeclarations,
+    name: &ModuleRelocTarget,
+) -> Result<RustleTls, ModuleError> {
+    if !matches!(model, RustleTls::Static) {
+        return Ok(model);
+    }
+    if !matches!(name, ModuleRelocTarget::User { namespace: 1, .. }) {
+        return Err(ModuleError::Backend(anyhow!("expected a static TLS symbol")));
+    }
+    let decl = declarations.get_data_decl(DataId::from_name(name));
+    if !decl.tls {
+        return Err(ModuleError::Backend(anyhow!("expected a TLS data declaration")));
+    }
+    Ok(match decl.linkage {
+        Linkage::Local | Linkage::Hidden | Linkage::Export => RustleTls::LocalExec,
+        _ => RustleTls::InitialExec,
+    })
+}
+
 fn rustle_is_tlsgd(record: &ObjectRelocRecord) -> bool {
     matches!(record.flags, RelocationFlags::Elf { r_type: elf::R_X86_64_TLSGD | elf::R_AARCH64_TLSDESC_ADR_PAGE21 })
 }
@@ -54,12 +85,13 @@ fn rustle_relax_tls(
     let mut out = Vec::with_capacity(relocs.len());
     let mut input = relocs.into_iter();
     while let Some(mut tls) = input.next() {
-        if matches!(tls.flags, RelocationFlags::Elf { r_type: elf::R_AARCH64_TLSDESC_ADR_PAGE21 }) {
-            rustle_relax_arm_tls(model, bytes, tls, &mut input, &mut out)?;
-            continue;
-        }
         if !rustle_is_tlsgd(&tls) {
             out.push(tls);
+            continue;
+        }
+        let model = rustle_symbol_tls(model, declarations, &tls.name)?;
+        if matches!(tls.flags, RelocationFlags::Elf { r_type: elf::R_AARCH64_TLSDESC_ADR_PAGE21 }) {
+            rustle_relax_arm_tls(model, bytes, tls, &mut input, &mut out)?;
             continue;
         }
         let mut call = input.next().ok_or_else(invalid)?;
@@ -86,6 +118,7 @@ fn rustle_relax_tls(
             return Err(invalid());
         }
         match model {
+            RustleTls::Static => return Err(invalid()),
             RustleTls::Descriptor => {
                 if code[16..] != [0x90; 3] {
                     return Err(invalid());
@@ -213,7 +246,7 @@ fn rustle_relax_arm_tls(
             &[elf::R_AARCH64_TLSLE_MOVW_TPREL_G2, elf::R_AARCH64_TLSLE_MOVW_TPREL_G1_NC,
               elf::R_AARCH64_TLSLE_MOVW_TPREL_G0_NC],
         ),
-        RustleTls::LocalDynamic | RustleTls::Descriptor => return Err(invalid()),
+        RustleTls::Static | RustleTls::LocalDynamic | RustleTls::Descriptor => return Err(invalid()),
     };
     for (word, op) in code.chunks_exact_mut(4).zip(ops) {
         word.copy_from_slice(&op.to_le_bytes());
@@ -237,6 +270,7 @@ fn rustle_is_riscv_tlsgd(record: &ObjectRelocRecord) -> bool {
 
 fn rustle_relax_riscv_tls(
     model: RustleTls,
+    declarations: &ModuleDeclarations,
     func: FuncId,
     bytes: &mut [u8],
     relocs: Vec<ObjectRelocRecord>,
@@ -249,6 +283,7 @@ fn rustle_relax_riscv_tls(
             out.push(high);
             continue;
         }
+        let model = rustle_symbol_tls(model, declarations, &high.name)?;
         let low = input.next().ok_or_else(invalid)?;
         let call = input.next().ok_or_else(invalid)?;
         let start = high.offset as usize;
@@ -273,6 +308,7 @@ fn rustle_relax_riscv_tls(
             return Err(invalid());
         }
         let words: [u32; 4] = match model {
+            RustleTls::Static => return Err(invalid()),
             RustleTls::Descriptor => {
                 // The three trailing relocations all point at the AUIPC
                 // label, unlike TPREL which references the TLS object.

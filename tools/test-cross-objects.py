@@ -191,6 +191,11 @@ for target, machine, abi, expected, options in (
     ("x86_64-linux-android", 62, 0, {23}, ("-Ztls-model=local-exec",)),
     ("aarch64-unknown-linux-ohos", 183, 0, {541, 542}, ("-Ztls-model=initial-exec",)),
     ("riscv64-oe-linux-gnu", 243, 0, {21, 24}, ("-Ztls-model=initial-exec",)),
+    ("x86_64-unknown-illumos", 62, 6, {20, 21}, ("-Ztls-model=local-dynamic",)),
+    ("aarch64-unknown-illumos", 183, 6, {541, 542}, ("-Ztls-model=initial-exec",)),
+    ("x86_64-pc-solaris", 62, 6, {23}, ("-Ztls-model=local-exec",)),
+    ("x86_64-unknown-dragonfly", 62, 0, {22}, ("-Ztls-model=initial-exec",)),
+    ("riscv64a23-unknown-linux-gnu", 243, 0, {29, 30, 32}, ("-Ztls-model=local-exec",)),
 ):
     obj = check(target, ("elf", 2, 1, abi, 0, machine, 5 if machine == 243 else 0), *options,
                 source=b"#![feature(thread_local)]\n" + zero_base + b"""
@@ -211,6 +216,29 @@ for target, machine, expected, options in (
                 *options, source=emutls_source)
     assert expected <= elf64_relocations(obj) and b"__tls_get_addr" not in obj, target
     assert b"__emutls_get_address" not in obj, target
+
+# Static and PIE relocation allow local-exec for definitions but imports need
+# initial-exec. Unikraft selects static relocation by default.
+for target, machine, expected in (
+    ("x86_64-unknown-linux-gnu", 62, {22, 23}),
+    ("x86_64-unikraft-linux-musl", 62, {22, 23}),
+    ("aarch64-unknown-linux-gnu", 183, {541, 542}),
+    ("riscv64gc-unknown-linux-gnu", 243, {21, 24, 29, 30, 32}),
+):
+    cases = [((), emutls_source)] if "unikraft" in target else [
+        (("-Crelocation-model=static",), emutls_source),
+        # The two LLVM versions disagree on whether a public PIE definition
+        # is preemptible. Both lower private definitions to local-exec.
+        (("-Crelocation-model=pie",), emutls_source.replace(
+            b"#[unsafe(no_mangle)] pub static mut SAVED", b"static mut SAVED")),
+    ]
+    for options, tls_source in cases:
+        obj = check(target, ("elf", 2, 1, 0, 0, machine, 5 if machine == 243 else 0),
+                    *options, source=tls_source)
+        relocations = elf64_relocations(obj)
+        assert expected <= relocations and b"__tls_get_addr" not in obj, (target, relocations)
+        if machine == 183:
+            assert {549, 551} <= relocations or {544, 546, 548} <= relocations, target
 
 # The synthetic import cell and a user definition can collide in either order.
 check("x86_64-pc-windows-msvc", b"Duplicate definition of identifier: __imp_SAVED",

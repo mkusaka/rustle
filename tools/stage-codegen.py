@@ -774,7 +774,7 @@ replace(f, anchor, anchor + """
         let relocs = match self.rustle_tls {
             Some(model) if matches!(self.isa.triple().architecture, target_lexicon::Architecture::Riscv64(_)) => {
                 if relocs.iter().any(rustle_is_riscv_tlsgd) {
-                    rustle_relax_riscv_tls(model, func_id, body.to_mut(), relocs)?
+                    rustle_relax_riscv_tls(model, &self.declarations, func_id, body.to_mut(), relocs)?
                 } else {
                     relocs
                 }

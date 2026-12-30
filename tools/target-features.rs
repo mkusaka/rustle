@@ -277,6 +277,10 @@ fn rustle_elf_tls_models(triple: &str) -> bool {
         triple,
         "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu"
         | "x86_64-unknown-linux-musl" | "aarch64-unknown-linux-musl" | "riscv64gc-unknown-linux-musl"
+        | "x86_64-unikraft-linux-musl" | "x86_64-unknown-linux-none" | "riscv64a23-unknown-linux-gnu"
+        | "x86_64-unknown-linux-gnuasan" | "x86_64-unknown-linux-gnumsan" | "x86_64-unknown-linux-gnutsan"
+        | "x86_64-unknown-dragonfly" | "x86_64-pc-solaris"
+        | "x86_64-unknown-illumos" | "aarch64-unknown-illumos"
         | "x86_64-oe-linux-gnu" | "aarch64-oe-linux-gnu" | "riscv64-oe-linux-gnu"
         | "x86_64-unknown-hermit" | "aarch64-unknown-hermit" | "riscv64gc-unknown-hermit"
         | "x86_64-unknown-freebsd" | "aarch64-unknown-freebsd" | "riscv64gc-unknown-freebsd"

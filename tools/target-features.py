@@ -229,7 +229,14 @@ aot.write_text(module.replace(anchor, """{
             use rustc_target::spec::TlsModel;
             let module = ObjectModule::new(builder);
             let triple = tcx.sess.opts.target_triple.to_string();
-            if crate::rustle_tlsdesc(&triple, tcx.sess.tls_model()) {
+            if crate::rustle_elf_tls_models(&triple)
+                && matches!(tcx.sess.relocation_model(),
+                    rustc_target::spec::RelocModel::Static | rustc_target::spec::RelocModel::Pie)
+                && !matches!(tcx.sess.tls_model(), TlsModel::LocalExec | TlsModel::Emulated)
+                && !crate::rustle_shared_output(tcx.crate_types())
+            {
+                module.rustle_static_tls()
+            } else if crate::rustle_tlsdesc(&triple, tcx.sess.tls_model()) {
                 module.rustle_tlsdesc()
             } else if crate::rustle_elf_tls_models(&triple) {
                 match tcx.sess.tls_model() {
