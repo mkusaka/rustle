@@ -2628,7 +2628,7 @@ fn evaluate<'tcx>(
         let Some(out) = output else {
             fail("cyclic control flow in a non-inlined callee");
         };
-        if out.gradients.len() > 16 {
+        if out.gradients.len() + usize::from(out.memory.is_some()) > 16 {
             fail("reverse loops support at most 16 Active inputs");
         }
         loops::lower(fx, body, ty, inputs, expansion, out, span);
@@ -2904,8 +2904,8 @@ fn inactive_primal<'tcx>(
         _ => return None,
     };
     let keep = activity == DiffActivity::Active;
-    // A Const scalar reference occupies one ABI argument. Forward the
-    // pointer itself so the primal sees and updates the original storage.
+    // Pass references without reading their targets. In particular a
+    // zero-length slice need not point at any accessible element.
     let scalar = |t: Ty<'tcx>| counters::integer(t)
         || matches!(*t.kind(), ty::Bool | ty::Float(FloatTy::F32 | FloatTy::F64));
     // The wrapper's trailing reverse seed has no input gradient to
@@ -2914,7 +2914,8 @@ fn inactive_primal<'tcx>(
         || fields.len() != body.arg_count + usize::from(seeded)
         || (seeded && fields[body.arg_count] != result)
         || body.args_iter().enumerate().any(|(i, arg)| fields[i] != body.local_decls[arg].ty
-            || !(scalar(fields[i]) || matches!(*fields[i].kind(), ty::Ref(_, t, _) if scalar(t))))
+            || !(scalar(fields[i]) || matches!(*fields[i].kind(), ty::Ref(_, t, _)
+                if scalar(t) || matches!(*t.kind(), ty::Slice(e) | ty::Array(e, _) if scalar(e)))))
     {
         return None;
     }
@@ -2922,17 +2923,32 @@ fn inactive_primal<'tcx>(
     let sig = &fx.bcx.func.dfg.signatures[fx.bcx.func.dfg.ext_funcs[callee].signature];
     if sig.returns.len() != usize::from(seeded)
         || (seeded && Some(sig.returns[0].value_type) != fx.clif_type(result))
-        || sig.params.len() != body.arg_count
-        || sig.params.iter().enumerate().any(|(i, p)| Some(p.value_type) != fx.clif_type(fields[i]))
     {
         return None;
     }
-    let mut args = Vec::with_capacity(body.arg_count);
+    // A slice occupies a pointer and a length. Validate the complete
+    // flattened ABI before constructing any arguments.
+    let mut params = sig.params.iter().map(|p| p.value_type);
+    for i in 0..body.arg_count {
+        if let Some((ptr, len)) = fx.clif_pair_type(fields[i]) {
+            if params.next()? != ptr || params.next()? != len { return None; }
+        } else if params.next()? != fx.clif_type(fields[i])? {
+            return None;
+        }
+    }
+    if params.next().is_some() { return None; }
+    let mut args = Vec::with_capacity(sig.params.len());
     if !fields.is_empty() {
         let (ptr, _) = tuple.force_stack(fx);
         let tuple = CValue::by_ref(ptr, tuple.layout());
         for i in 0..body.arg_count {
-            args.push(tuple.value_field(fx, FieldIdx::from_usize(i)).load_scalar(fx));
+            let arg = tuple.value_field(fx, FieldIdx::from_usize(i));
+            if fx.clif_pair_type(fields[i]).is_some() {
+                let (ptr, len) = arg.load_scalar_pair(fx);
+                args.extend([ptr, len]);
+            } else {
+                args.push(arg.load_scalar(fx));
+            }
         }
     }
     let out = crate::abi::codegen_call_with_unwind_action(fx, span, crate::abi::CallTarget::Direct(callee),
@@ -3122,7 +3138,7 @@ pub(super) fn differentiate<'tcx>(
     };
     if no_derivatives && attrs.input_activity.len() == body.arg_count {
         inactive_primal(fx, instance, body, tuple, ret, attrs.ret_activity, span)
-            .unwrap_or_else(|| fail("expected Const scalars or scalar references and a supported scalar or unit result"));
+            .unwrap_or_else(|| fail("expected supported Const arguments and a scalar or unit result"));
         return;
     }
     let mut ty = body.local_decls[mir::RETURN_PLACE].ty;
@@ -3249,7 +3265,10 @@ pub(super) fn differentiate<'tcx>(
     }
     let has_refs = body.args_iter().any(|arg| value_record(body.local_decls[arg].ty) || matches!(body.local_decls[arg].ty.kind(), ty::Ref(..) | ty::RawPtr(..)));
     let mut dims = Vec::new();
-    if has_refs && rustc_data_structures::graph::is_cyclic(&body.basic_blocks) {
+    // The sole mutable scalar is represented by a loop-carried local.
+    // The destination check excludes calls, assertions and other references.
+    let scalar_update = !stored && destination.is_some();
+    if has_refs && !scalar_update && rustc_data_structures::graph::is_cyclic(&body.basic_blocks) {
         let input = body.args_iter().next().unwrap();
         let ty::Ref(_, mut element, _) = *body.local_decls[input].ty.kind() else {
             fail("expected a fixed array reference");

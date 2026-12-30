@@ -94,7 +94,9 @@ pub(super) fn lower<'tcx>(
     // partial per Active argument. This keeps runtime storage independent
     // of iteration count, with no replay of the primal or its branches.
     let reverse = output.seed.is_some();
-    let groups = if reverse { output.gradients.len() } else { 1 };
+    // The mutable input also owns a Jacobian column, in graph order.
+    // Its adjoint replaces its shadow instead of appearing in the return.
+    let groups = if reverse { output.gradients.len() + usize::from(output.memory.is_some()) } else { 1 };
     let width = if reverse { 1 } else { output.directions.len() };
     let one = if reverse {
         let raw = if ty == tcx.types.f32 { 1.0f32.to_bits() as i64 } else { 1.0f64.to_bits() as i64 };
@@ -113,7 +115,7 @@ pub(super) fn lower<'tcx>(
     let mut floats = Vec::new();
     let mut bools = Vec::new();
     for (local, decl) in body.local_decls.iter_enumerated() {
-        if decl.ty == ty {
+        if decl.ty == ty || expansion.destination == Some(local) {
             let slot = Slot {
                 primal: fx.bcx.declare_var(float_ty),
                 channels: (0..groups).map(|_| Channel {
@@ -206,16 +208,51 @@ pub(super) fn lower<'tcx>(
                 if output.keep_primal {
                     values.push(x.0);
                 }
-                for partial in &slopes {
+                let update = expansion.destination.map(|dst| locals[dst.index()].unwrap());
+                if let (Some(final_value), Some((place, _, _))) = (update, output.memory) {
+                    place.write_cvalue(fx, CValue::by_val(final_value.0, place.layout()));
+                }
+                for (column, partial) in slopes.iter().enumerate() {
                     let dx = x.1.map_or(&inactive, |node| &partial[node]);
                     if let Some(seed) = output.seed {
                         let scaled = fx.bcx.ins().fmul(dx.values[0], seed);
-                        values.push(fx.bcx.ins().select(dx.active, scaled, zero));
+                        if let (Some(final_value), Some((_, original, shadow_seed))) = (update, output.memory) {
+                            let dy = final_value.1.map_or(&inactive, |node| &partial[node]);
+                            // Gate each partial independently. A disconnected
+                            // output must not introduce a NaN from its seed.
+                            let mut sum = Some(Differential { value: scaled, gate: Some((dx.active, zero)) });
+                            let extra = fx.bcx.ins().fmul(dy.values[0], shadow_seed);
+                            Differential { value: extra, gate: Some((dy.active, zero)) }
+                                .accumulate(fx, &mut sum);
+                            let value = sum.unwrap().value(fx);
+                            if original.1 == Some(column) {
+                                let shadow = output.shadows[0].1;
+                                shadow.write_cvalue(fx, CValue::by_val(value, shadow.layout()));
+                            } else {
+                                values.push(value);
+                            }
+                        } else {
+                            values.push(fx.bcx.ins().select(dx.active, scaled, zero));
+                        }
                     } else {
                         values.extend_from_slice(&dx.values);
                     }
                 }
-                write_result(fx, output, values);
+                if let Some(final_value) = update && !reverse {
+                    // Forward scalar updates carry all lanes in one group.
+                    // On a zero-trip path these still hold the input seeds.
+                    let dx = final_value.1.map_or(&inactive, |node| &slopes[0][node]);
+                    let memory = &output.forward_memory;
+                    assert_eq!(memory.len(), 1 + dx.values.len());
+                    for (&slot, value) in memory.iter().zip(
+                        std::iter::once(final_value.0).chain(dx.values.iter().copied()))
+                    {
+                        slot.write_cvalue(fx, CValue::by_val(value, slot.layout()));
+                    }
+                    write_return(fx, output, values);
+                } else {
+                    write_result(fx, output, values);
+                }
                 fx.bcx.ins().jump(done, &[]);
                 returned = true;
             }

@@ -619,7 +619,8 @@ Use this model consistently for declarations and definitions of shared TLS
 variables. A direct TLS import named `foo` requires a writable
 `__emutls_v.foo` descriptor. Linking it against only a native ELF TLS symbol
 `foo` fails. Normal functions can call into code that uses native TLS internally.
-Android on x86-64, AArch64 and RV64 defaults to this descriptor ABI.
+Android and OpenBSD on x86-64, AArch64 and RV64 default to this descriptor
+ABI, as do the x86-64 and AArch64 OpenHarmony targets.
 The final link must provide the matching emutls runtime, such as compiler-rt
 on Android or libgcc on GNU/Linux. For emulated TLS,
 `#[unsafe(link_section = ".my_section")]` places the initializer template
@@ -829,8 +830,9 @@ scalar arguments. Forward mode uses `Dual` with separate tangents for
 the return and stored values. Reverse mode uses `Duplicated`: the
 incoming shadow seeds the final stored value and the explicit seed
 weights the return. The shadow receives the combined gradient with respect
-to the original stored value. This form accepts arithmetic and branches without
-loops, calls or assertions in the primal MIR.
+to the original stored value. Both modes accept arithmetic, branches and
+loops without calls or assertions in the primal MIR. In reverse loops the
+mutable input counts toward the limit of 16 independent inputs.
 
 Forward-over-reverse supports one Hessian-vector product for a primal
 that reads a fixed array of 1–32 floats and assigns one scalar output.
@@ -988,7 +990,8 @@ fixed-index arithmetic including constant-exponent `powi`, and an
 A width-one wrapper for a function returning `()` with no inputs or
 only `Const` arguments calls the original function once. Supported inputs
 are `f32`, `f64`, `bool`, integers up to 64 bits and shared or mutable
-references to those scalars. Forward and reverse modes preserve primal
+references to those scalars or arrays and slices of them. Slice arguments
+preserve both the pointer and length. Forward and reverse modes preserve primal
 side effects, including updates to borrowed storage, without additional
 seed or shadow arguments. A width-one reverse wrapper with only `Const`
 inputs also accepts an `Active` or `ActiveOnly` scalar float result. The
