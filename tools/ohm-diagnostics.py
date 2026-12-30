@@ -31,6 +31,9 @@ MARKERS = {
 PREFIX = b"Ohm check: "
 KNOWN = {label.encode() for label in MARKERS}
 KNOWN.update(b"package " + pkg.encode() for pkg in PACKAGES)
+KNOWN.update(b"instrumentation " + step.encode() for step in (
+    "setup", "coverage", "train-positive", "train-negative", "use-positive",
+    "use-negative", "layout-positive", "layout-negative", "trace", "guard"))
 KNOWN.update(b"frontend " + stage.encode() for stage in CARGO_PHASES)
 
 

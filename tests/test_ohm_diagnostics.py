@@ -23,6 +23,16 @@ class Diagnostics(unittest.TestCase):
         self.assertEqual(first, sorted(expected))
         self.assertEqual(classify(s.encode() for s in first), first)
 
+    def test_instrumentation_steps_survive_both_filters(self):
+        labels = ["Ohm check: instrumentation " + step for step in (
+            "coverage", "layout-negative", "trace", "train-positive", "use-negative")]
+        supplied = [line.encode() for line in labels]
+        supplied.extend([b"Ohm check: instrumentation trace confidential",
+                         b"Ohm check: instrumentation unknown"])
+        first = classify(supplied)
+        self.assertEqual(first, labels)
+        self.assertEqual(classify(line.encode() for line in first), labels)
+
     def test_seed_probes_and_resource_failures(self):
         result = classify([b"Ohm probe failed [resident]\n",
                            b"Ohm probe failed [cargo] confidential\n",

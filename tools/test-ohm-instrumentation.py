@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise native coverage, PGO and XRay through the installed Ohm cargo rustle run."""
 import argparse
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import re
@@ -125,49 +126,66 @@ def check_xray(work, env, cargo, installed):
     require(events == ["entry", "return"] * 500, "wrong Ohm XRay function or event order")
 
 
+@contextmanager
+def stage(name):
+    # Keep compiler output and workspace details in the private build log.
+    try:
+        yield
+    except Exception:
+        print(f"Ohm check: instrumentation {name}", file=sys.stderr)
+        raise
+
+
 def verify(root, work):
-    plugin = root / "lib/rustle/librustc_codegen_rustle.so"
-    cargo, env = HOST["host"](root, plugin, work)
-    for key in ("RUSTC", "RUSTLE_HOSTED", "CARGO_ENCODED_RUSTFLAGS"):
-        del env[key]
-    guard = work / "guard"
-    invoke(work, [sys.executable, TOOLS / "audit-native.py", "--guard-path", guard],
-           env, "create Ohm instrumentation guards")
-    env.update(PATH=f"{root}/bin:{guard}:/usr/bin:/bin",
-               RUSTLE_CLIF_ONLY="1", RUSTLE_MODE="oneshot", RUSTLE_SYSROOT=str(root),
-               RUSTLE_BACKEND=str(plugin), RUSTLE_PGO_REPORT="1", CARGO_INCREMENTAL="0")
-    installed = root / "tools"
-    (work / "Cargo.toml").write_text(
-        '[package]\nname = "ohm_probe"\nversion = "0.1.0"\nedition = "2024"\n')
-    (work / "src").mkdir()
-    (work / "src/main.rs").write_text(SOURCE)
-    report = work / "coverage.info"
-    run(work, env, cargo, "coverage",
-        [installed / "coverage.py", "--level", "branch", "--source-root", ".", "-o", report])
-    check_coverage(report)
+    with stage("setup"):
+        plugin = root / "lib/rustle/librustc_codegen_rustle.so"
+        cargo, env = HOST["host"](root, plugin, work)
+        for key in ("RUSTC", "RUSTLE_HOSTED", "CARGO_ENCODED_RUSTFLAGS"):
+            del env[key]
+        guard = work / "guard"
+        invoke(work, [sys.executable, TOOLS / "audit-native.py", "--guard-path", guard],
+               env, "create Ohm instrumentation guards")
+        env.update(PATH=f"{root}/bin:{guard}:/usr/bin:/bin",
+                   RUSTLE_CLIF_ONLY="1", RUSTLE_MODE="oneshot", RUSTLE_SYSROOT=str(root),
+                   RUSTLE_BACKEND=str(plugin), RUSTLE_PGO_REPORT="1", CARGO_INCREMENTAL="0")
+        installed = root / "tools"
+        (work / "Cargo.toml").write_text(
+            '[package]\nname = "ohm_probe"\nversion = "0.1.0"\nedition = "2024"\n')
+        (work / "src").mkdir()
+        (work / "src/main.rs").write_text(SOURCE)
+    with stage("coverage"):
+        report = work / "coverage.info"
+        run(work, env, cargo, "coverage",
+            [installed / "coverage.py", "--level", "branch", "--source-root", ".", "-o", report])
+        check_coverage(report)
 
     # Reverse the workload without changing source. Verify the backend consumed
     # each profile and put the opposite arm on the fall-through path.
     arm = HOST["TARGET"] == "aarch64-unknown-linux-gnu"
     for name, args in (("positive", []), ("negative", ["negative"])):
-        profile = work / f"{name}.pgo"
-        run(work, env, cargo, f"train-{name}", [installed / "pgo.py", "generate", profile], args)
-        check_training(profile)
-        exe, stderr = run(work, env, cargo, f"use-{name}", [installed / "pgo.py", "use", profile], args)
-        check_use(stderr)
-        disasm, _ = invoke(work, ["objdump", "--disassemble=choose", exe], env, "inspect Ohm layout")
-        check_layout(disasm.stdout, name, arm)
-    if arm:
-        # ARM64 emits native callbacks. The patchable sled ABI is x86-specific.
-        report = work / "events.json"
-        run(work, env, cargo, "native-trace", [installed / "xray.py", "-o", report])
-        events = [row["cat"] for row in json.loads(report.read_text())["traceEvents"]
-                  if row["name"] == "choose"]
-        require(events == ["entry", "return"] * 500, "wrong Ohm native event order")
-    else:
-        check_xray(work, env, cargo, installed)
-    require(not any((guard / flag).exists() for flag in ("called", "llvm-called")),
-            "unexpected tool fallback during instrumentation")
+        with stage(f"train-{name}"):
+            profile = work / f"{name}.pgo"
+            run(work, env, cargo, f"train-{name}", [installed / "pgo.py", "generate", profile], args)
+            check_training(profile)
+        with stage(f"use-{name}"):
+            exe, stderr = run(work, env, cargo, f"use-{name}", [installed / "pgo.py", "use", profile], args)
+            check_use(stderr)
+        with stage(f"layout-{name}"):
+            disasm, _ = invoke(work, ["objdump", "--disassemble=choose", exe], env, "inspect Ohm layout")
+            check_layout(disasm.stdout, name, arm)
+    with stage("trace"):
+        if arm:
+            # ARM64 emits native callbacks. The patchable sled ABI is x86-specific.
+            report = work / "events.json"
+            run(work, env, cargo, "native-trace", [installed / "xray.py", "-o", report])
+            events = [row["cat"] for row in json.loads(report.read_text())["traceEvents"]
+                      if row["name"] == "choose"]
+            require(events == ["entry", "return"] * 500, "wrong Ohm native event order")
+        else:
+            check_xray(work, env, cargo, installed)
+    with stage("guard"):
+        require(not any((guard / flag).exists() for flag in ("called", "llvm-called")),
+                "unexpected tool fallback during instrumentation")
 
 
 def main():
