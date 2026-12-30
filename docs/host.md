@@ -326,7 +326,11 @@ The checkout, host, product and generated directory under
 `target/toolchains` must remain in place. Unregister with
 `rustup toolchain uninstall rustle` before moving the checkout.
 
-Place the Cargo subcommand first, then any flags. The shim sends build,
+Cargo's verbosity, color, lockfile, offline and supported inline config
+options can precede the subcommand. For example,
+`cargo +rustle --offline --config build.jobs=1 run` sets the job count.
+Rustle builds still reject `--config` files and unsupported overrides.
+Place other supported flags after the subcommand. The shim sends build,
 check, run, test, bench, doc, rustdoc, rustc, watch and nextest through
 the portable CLI. It also accepts Cargo's short aliases b, c, d, r and t.
 It forwards a small set of Cargo operations such as metadata and fetch

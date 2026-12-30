@@ -1,0 +1,44 @@
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+
+class RustupCargo(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        bundle = Path(tmp.name)
+        for directory in ("bin", "repo/tools", "host/bin", "product"):
+            (bundle / directory).mkdir(parents=True)
+        (bundle / "repo/tools/activate-portable.sh").touch()
+        self.shim = bundle / "bin/cargo"
+        shutil.copy(Path(__file__).resolve().parents[1] / "tools/rustup-cargo", self.shim)
+        for path in ("host/bin/cargo", "product/cargo-rustle"):
+            tool = bundle / path
+            tool.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "${0##*/}" "$@"\n')
+            tool.chmod(0o755)
+
+    def invoke(self, *args):
+        return subprocess.check_output([self.shim, *args], text=True).splitlines()
+
+    def test_globals_and_program_args(self):
+        self.assertEqual(
+            self.invoke("-vv", "--config", "profile.dev.opt-level = 1", "--color=never",
+                        "r", "--offline", "--", "--config", "x"),
+            ["cargo-rustle", "rustle", "r", "-vv", "--config=profile.dev.opt-level = 1",
+             "--color=never", "--offline", "--", "--config", "x"])
+
+    def test_nested_and_host_commands(self):
+        self.assertEqual(self.invoke("--locked", "rustle", "nextest", "run"),
+                         ["cargo-rustle", "rustle", "nextest", "run", "--locked"])
+        self.assertEqual(self.invoke("--offline", "metadata"),
+                         ["cargo", "--offline", "metadata"])
+        self.assertEqual(self.invoke("-vV"), ["cargo", "-vV"])
+
+    def test_no_fallback(self):
+        for args in (("--config",), ("--offline", "unknown"), ("--unknown", "build")):
+            result = subprocess.run([self.shim, *args], capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertFalse(result.stdout)

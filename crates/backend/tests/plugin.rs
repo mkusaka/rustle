@@ -7,12 +7,23 @@ fn extract(body: &str) -> Output {
     let plugin = env::var_os("RUSTLE_BACKEND")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("target/debug/librustc_codegen_rustle.so")
+            let exe = env::current_exe().expect("locate plugin integration test");
+            // Cargo uses either deps/ or build/<crate>/<hash>/out/ under the profile.
+            let dir = exe.parent().unwrap();
+            let depth = match dir.file_name().and_then(|s| s.to_str()) {
+                Some("deps") => 1,
+                Some("out") => 4,
+                _ => panic!("set RUSTLE_BACKEND for a custom Cargo build directory"),
+            };
+            dir.ancestors()
+                .nth(depth)
+                .expect("locate Cargo profile directory")
+                .join("librustc_codegen_rustle.so")
         });
     assert!(
         plugin.is_file(),
-        "build the debug plugin before running these tests"
+        "missing backend plugin at {}",
+        plugin.display()
     );
     let dir = env::temp_dir().join(format!(
         "rustle-test-{}-{:?}",

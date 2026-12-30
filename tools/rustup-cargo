@@ -14,15 +14,42 @@ if [[ -n $mode ]]; then export RUSTLE_MODE="$mode"; fi
 if [[ -n $resident ]]; then export RUSTLE_RESIDENT="$resident"; fi
 # Never re-enter this shim via Cargo's environment, an alias or PATH.
 export CARGO="$host/bin/cargo"
+# Rustle plans builds from the subcommand. Move only known Cargo globals
+# behind it, leaving all target/program arguments (including --) untouched.
+globals=()
+while (( $# )); do
+    case "$1" in
+        --locked|--offline|--frozen|--quiet|-q|--verbose|--color=*|--config=*)
+            globals+=("$1") ;;
+        --color|--config)
+            if (( $# < 2 )); then
+                echo "Missing value for $1" >&2
+                exit 2
+            fi
+            globals+=("$1=$2")
+            shift ;;
+        -v*)
+            [[ $1 =~ ^-v+$ ]] || break
+            globals+=("$1") ;;
+        *) break ;;
+    esac
+    shift
+done
 case "${1:-}" in
     rustle) shift ;;
     --version|-V|-vV|version|--help|-h|help|metadata|locate-project|tree|fetch|generate-lockfile|clean)
-        exec "$CARGO" "$@" ;;
+        exec "$CARGO" "${globals[@]}" "$@" ;;
 esac
 case "${1:-}" in
     b|build|c|check|clippy|d|doc|r|run|t|test|watch|bench|rustc|rustdoc|nextest)
-        exec "$product/cargo-rustle" rustle "$@" ;;
+        action=("$1")
+        shift
+        if [[ ${action[0]} == nextest && ${1:-} == run ]]; then
+            action+=(run)
+            shift
+        fi
+        exec "$product/cargo-rustle" rustle "${action[@]}" "${globals[@]}" "$@" ;;
     *)
-        echo 'Rustle expects a supported subcommand first. Place Cargo options after it.' >&2
+        echo 'Unsupported Rustle subcommand or global option.' >&2
         exit 2 ;;
 esac

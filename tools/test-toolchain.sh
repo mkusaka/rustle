@@ -108,7 +108,7 @@ PATH="$repo/bin:$PATH" LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/automatic/loader" \
 grep -Fxq 'default route' stdout
 grep -Fq '"backend":"cranelift"' default-log
 echo '// check the explicit selector' >>build.rs
-proxy run --offline -- 'two words' >stdout 2>run-log
+proxy --offline --color never --config build.jobs=1 run -- 'two words' >stdout 2>run-log
 grep -Fxq 'two words' stdout
 rm build.rs probe.c
 # Resolve both build-std graphs with an empty registry cache, without
