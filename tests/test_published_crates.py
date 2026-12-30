@@ -37,12 +37,15 @@ class PublishedCrates(unittest.TestCase):
                     validate("ppv-lite86-0.2.21", rows + [("simd", "ignored")] * 8, arch)
                 self.assertEqual(RUNNER["counts"]("libc-0.2.192", arch), (17, 5))
 
-    def test_numeric_suite(self):
-        rows = [(f"case_{n}", "ok") for n in range(67)]
-        for arch in ("x86_64", "aarch64"):
-            RUNNER["validate"]("num-traits-0.2.19", rows, arch)
-            with self.assertRaises(RuntimeError):
-                RUNNER["validate"]("num-traits-0.2.19", rows[:-1], arch)
+    def test_optional_arm_and_host_suites(self):
+        for name, count in (("num-traits-0.2.19", 67), ("strsim-0.11.1", 107)):
+            rows = [(f"case_{n}", "ok") for n in range(count)]
+            for arch in ("x86_64", "aarch64"):
+                RUNNER["validate"](name, rows, arch)
+                with self.assertRaises(RuntimeError):
+                    RUNNER["validate"](name, rows[:-1], arch)
+            with self.assertRaises(ValueError):
+                RUNNER["counts"](name, "riscv64")
 
     def test_bad_suite_selection_before_build(self):
         for args in (["aarch64", "--host-suite"],

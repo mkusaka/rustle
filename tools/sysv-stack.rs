@@ -107,8 +107,10 @@ fn rustle_stack_fixes<'tcx>(
         fixes.sort_by_key(|&(index, _)| index);
         return (fixes, alignment, plan);
     }
+    // On RV64 rust-preserve-none uses the default calling convention
+    // in both backends, including LP64D floating-point overflow.
     if tcx.sess.target.arch == Arch::RiscV64
-        && matches!(abi.conv, CanonAbi::C | CanonAbi::Rust | CanonAbi::RustCold)
+        && matches!(abi.conv, CanonAbi::C | CanonAbi::Rust | CanonAbi::RustCold | CanonAbi::RustPreserveNone)
     {
         riscv64_stack_fixes(tcx, abi, &mut fixes);
     }
@@ -492,7 +494,7 @@ fn aarch64_half_hfa<'tcx>(
     }
     // A half register can also carry bfloat16. The GNU va_arg layout
     // is verified only for plain binary16 fields or a binary16 array.
-    if !aarch64_gnu_varargs(tcx) {
+    if !aarch64_linux_varargs(tcx) {
         return false;
     }
     let cx = FullyMonomorphizedLayoutCx(tcx);
@@ -531,10 +533,11 @@ fn aarch64_hva<'tcx>(
         && crate::rustle_aarch64_fp_abi(tcx.sess)
 }
 
-// GNU/Linux va_arg uses the ordinary AAPCS64 bank for direct short
-// vectors, HVAs and homogeneous quad records in the unnamed suffix.
-fn aarch64_gnu_varargs(tcx: TyCtxt<'_>) -> bool {
-    tcx.sess.opts.target_triple.to_string() == "aarch64-unknown-linux-gnu"
+// Linux GNU and musl use the ordinary AAPCS64 bank for direct short
+// vectors, HVAs and homogeneous half and quad records in the unnamed suffix.
+fn aarch64_linux_varargs(tcx: TyCtxt<'_>) -> bool {
+    matches!(tcx.sess.opts.target_triple.to_string().as_str(),
+        "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl")
 }
 
 fn aarch64_hfa_fixes<'tcx>(
@@ -560,7 +563,7 @@ fn aarch64_hfa_fixes<'tcx>(
         let fixed = !abi.c_variadic || ordinal < abi.fixed_count as usize;
         let half = aarch64_half_hfa(tcx, arg, &params, fixed);
         let wide = (aarch64_hva(tcx, arg, &params) || aarch64_quad_hfa(tcx, arg, &params))
-            && (fixed || aarch64_gnu_varargs(tcx));
+            && (fixed || aarch64_linux_varargs(tcx));
         let hfa = matches!(arg.mode, PassMode::Cast { .. })
             && (half || wide || aarch64_hfa_params(&params));
         // Apple passes all unnamed fields on the stack via integer

@@ -173,3 +173,49 @@ for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py
         find "$CARGO_TARGET_DIR"/rustle/*/"$profile" -name 'libgenerator-*.so' -print -quit | grep -q .
     done
 done
+
+# A build script executes a host tool and embeds a target binary. The
+# integration test must receive the package binary for that same target.
+mkdir -p tests
+cat >> Cargo.toml <<'TOML'
+[build-dependencies]
+helper = { path = "helper", artifact = "bin" }
+payload = { path = "payload", artifact = "bin", target = "target" }
+TOML
+for name in helper payload; do
+    mkdir -p "$name/src"
+    cat > "$name/Cargo.toml" <<TOML
+[package]
+name = "$name"
+version = "0.1.0"
+edition = "2024"
+TOML
+    echo 'fn main() { print!("{}", std::env::consts::ARCH); }' > "$name/src/main.rs"
+done
+cat > build.rs <<'RUST'
+use std::{env, process::Command};
+fn main() {
+    let tool = Command::new(env::var_os("CARGO_BIN_FILE_HELPER").unwrap()).output().unwrap();
+    assert!(tool.status.success());
+    assert_eq!(tool.stdout, env::consts::ARCH.as_bytes());
+    println!("cargo::rustc-env=PAYLOAD={}", env::var("CARGO_BIN_FILE_PAYLOAD").unwrap());
+}
+RUST
+cat > tests/artifacts.rs <<'RUST'
+#[test]
+fn cross_artifacts() {
+    let app = std::fs::read(env!("CARGO_BIN_EXE_multi_target")).unwrap();
+    let payload = include_bytes!(env!("PAYLOAD"));
+    assert_eq!(&app[..4], b"\x7fELF");
+    assert_eq!(&payload[..20], &app[..20]);
+    assert_eq!(u16::from_ne_bytes([app[18], app[19]]), match std::env::consts::ARCH {
+        "x86_64" => 62, "aarch64" => 183, "riscv64" => 243, "s390x" => 22,
+        other => panic!("unexpected target {other}"),
+    });
+}
+RUST
+for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py"; do
+    export CARGO_TARGET_DIR="$work/$(basename "$cli")"
+    "$cli" rustle test --offline --target "$target" --config unstable.bindeps=true --test artifacts >stdout
+    grep -Fq 'cross_artifacts ... ok' stdout
+done

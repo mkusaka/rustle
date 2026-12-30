@@ -35,6 +35,8 @@ NON_X86_COUNTS = {
 }
 # Longer builds require an explicit --package.
 OPTIONAL = {
+    "strsim-0.11.1": (
+        "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f", 107, 0),
     "num-traits-0.2.19": (
         "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841", 67, 0),
     "wasmtime-internal-core-50.0.0": (
@@ -44,7 +46,7 @@ CASES = {**{name: (*data, 0) for name, data in PACKAGES.items()}, **HOST_PACKAGE
 
 
 def counts(name, arch):
-    if arch == "aarch64" and name == "num-traits-0.2.19":
+    if arch == "aarch64" and name in ("num-traits-0.2.19", "strsim-0.11.1"):
         return CASES[name][1:]
     if arch == "x86_64" or name in PACKAGES:
         return CASES[name][1:]

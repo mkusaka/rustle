@@ -514,6 +514,19 @@ done
 Expect 19 passing and five ignored cases per compiler. The eight x86 SIMD
 tests ignored in the x86-64 ppv-lite86 run are absent on these three targets.
 
+### String similarity on AArch64 and x86-64
+
+Compare all 107 tests and doctests in `strsim` 0.11.1, including Unicode
+strings, edit distances and floating-point similarity scores. This package
+has no external dependencies.
+
+```bash
+cargo +nightly-2026-11-13 info strsim@0.11.1
+for arch in aarch64 x86_64; do
+  python3 tools/test-cross-crates.py "$RUSTLE_CLIF_BACKEND" "$arch" --package strsim-0.11.1
+done
+```
+
 ### Numeric conversions on AArch64 and x86-64
 
 Cache `num-traits@0.2.19` with `cargo info` and fetch dependencies from

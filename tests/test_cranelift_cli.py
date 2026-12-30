@@ -864,6 +864,8 @@ fn main() {
                "--target-dir", "helper/cache", "--target", &target])
         .output().unwrap();
     assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stderr));
+    let out = std::path::PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("helper.trace"), &child.stderr).unwrap();
     println!("cargo:rustc-env=HELPER_ARCH={}", String::from_utf8(child.stdout).unwrap().trim());
 }
 """)
@@ -875,6 +877,11 @@ fn main() {
                                      "--config=build.build-dir='intermediate " + item + "'", RUSTLE_PYTHON=item)
                 self.assertEqual(result.stdout.strip(), "ok")
                 self.assertTrue(any((helper / "cache").rglob("debug/helper")))
+                trace, = (self.root / ("intermediate " + item)).rglob("helper.trace")
+                rows = [json.loads(line[8:]) for line in trace.read_text().splitlines()
+                        if line.startswith("rustle: {")]
+                self.assertTrue(rows and all(row["backend"] == "cranelift" and not row["llvm"]
+                                             and not row["llvm_items"] for row in rows))
                 shutil.rmtree(helper / "cache")
 
     def test_build_script_linked_c_main(self):

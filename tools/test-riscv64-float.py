@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 
-LIB = """#![feature(f16, f128)]
+LIB = """#![feature(f16, f128, rust_preserve_none_cc)]
 #[inline(never)]
 pub extern "C" fn half(a: f16, tail: u64) -> f16 {
     f16::from_bits(a.to_bits() ^ tail as u16)
@@ -76,6 +76,9 @@ spill_case!(spill, f16, "C");
 spill_case!(half_rust, f16, "Rust");
 spill_case!(single_rust, f32, "Rust");
 spill_case!(double_rust, f64, "Rust");
+spill_case!(half_none, f16, "rust-preserve-none");
+spill_case!(single_none, f32, "rust-preserve-none");
+spill_case!(double_none, f64, "rust-preserve-none");
 """
 
 MAIN = """#![feature(f16, f128)]
@@ -138,6 +141,9 @@ fn main() {
         check!(half_rust, f16, u16);
         check!(single_rust, f32, u32);
         check!(double_rust, f64, u64);
+        check!(half_none, f16, u16);
+        check!(single_none, f32, u32);
+        check!(double_none, f64, u64);
     }
 }
 """

@@ -1,9 +1,9 @@
 """Read Rust variadic vectors and homogeneous records with GNU C."""
+import argparse
 from itertools import product
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 
 C = """
@@ -14,6 +14,7 @@ _Static_assert(sizeof(long double) == 16, "AAPCS64 binary128 required");
 """
 RUST = """
 #![feature(f16, f128, portable_simd)]
+use std::ffi::VaList;
 use std::hint::black_box;
 use std::simd::Simd;
 #[derive(Copy, Clone)]
@@ -61,14 +62,12 @@ typedef struct {{ {key}_lane fields[{n}]; }} {key}_t;
 def fixture():
     c, records = [C], [C]
     rust = [RUST, "fn main() {"]
-    count = 0
+    count = forwarded = 0
     for key, typedef, value, prefix in (*shapes(), *vector_records()):
         receiver = records if key.startswith("vec") else c
         receiver.append(f"""
 {typedef}
-int check_{key}(unsigned gp, unsigned fp, const void *expected, ...) {{
-    va_list ap;
-    va_start(ap, expected);
+int read_{key}(unsigned gp, unsigned fp, const void *expected, va_list ap) {{
     int status = 0;
     for (unsigned i=0; i<gp; i++) if (va_arg(ap, uint64_t) != 71) status |= 1;
     for (unsigned i=0; i<fp; i++) if (va_arg(ap, double) != 1.5) status |= 2;
@@ -76,12 +75,36 @@ int check_{key}(unsigned gp, unsigned fp, const void *expected, ...) {{
     if (memcmp(&v, expected, sizeof(v)) != 0) status |= 4;
     if (va_arg(ap, double) != -3.25) status |= 8;
     if (va_arg(ap, uint64_t) != 12345) status |= 16;
+    return status;
+}}
+int check_{key}(unsigned gp, unsigned fp, const void *expected, ...) {{
+    va_list ap;
+    va_start(ap, expected);
+    int status = read_{key}(gp, fp, expected, ap);
     va_end(ap);
     return status;
 }}
 """)
         rust.append(f"""
     unsafe extern "C" {{ fn check_{key}(gp:u32, fp:u32, expected:*const (), ...) -> i32; }}
+""")
+        # The shared GNU aggregate fixture exercises half records.
+        forward = not key.startswith("half")
+        if forward:
+            rust.append(f"""
+    unsafe extern "C" {{
+        fn read_{key}(gp:u32, fp:u32, expected:*const (), ap: VaList<'_>) -> i32;
+    }}
+    // VaArgSafe excludes vectors and records. Let C consume each list.
+    #[inline(never)]
+    unsafe extern "C" fn forward_{key}(gp:u32, fp:u32, expected:*const (), ap: ...) -> i32 {{
+        unsafe {{
+            let first = read_{key}(gp, fp, expected, ap.clone());
+            first | read_{key}(gp, fp, expected, ap)
+        }}
+    }}
+""")
+        rust.append(f"""
     let value = black_box({value});
     let expected = (&raw const value).cast::<()>();
 """)
@@ -92,16 +115,24 @@ int check_{key}(unsigned gp, unsigned fp, const void *expected, ...) {{
             rust.append(f'    assert_eq!(unsafe {{ check_{key}({gp}, {fp}, expected, {args}) }}, '
                         f'0, "{key} gp{gp} fp{fp}");')
             count += 1
-    return "\n".join(c), "\n".join(records), "\n".join(rust + ["}"]), count
+            # Check both a register-resident record and a forced spill.
+            if forward and (gp, fp) in ((4, prefix[0]), (6, 8)):
+                rust.append(f'    assert_eq!(unsafe {{ forward_{key}({gp}, {fp}, expected, {args}) }}, '
+                            f'0, "forward {key} gp{gp} fp{fp}");')
+                forwarded += 1
+    return "\n".join(c), "\n".join(records), "\n".join(rust + ["}"]), count, forwarded
 
 
-def main(compiler, plugin):
-    target = "aarch64-unknown-linux-gnu"
-    native = f"host: {target}" in subprocess.check_output([compiler, "-vV"], text=True)
+def main(compiler, plugin, target):
+    musl = target.endswith("-musl")
+    native = "host: aarch64-unknown-linux-gnu" in subprocess.check_output([compiler, "-vV"], text=True)
     gcc = "gcc" if native else "aarch64-linux-gnu-gcc"
     prefix = os.getenv("QEMU_AARCH64_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu"))
     runner = [] if native else ["qemu-aarch64", "-L", prefix]
-    c, records, rust, count = fixture()
+    if musl:
+        runner = [] if native else ["qemu-aarch64"]
+    flags = ["-Clink-self-contained=yes"] if musl else []
+    c, records, rust, count, forwarded = fixture()
     with tempfile.TemporaryDirectory() as tmp:
         opts = dict(cwd=tmp, timeout=180, env=dict(os.environ, RUSTC_BOOTSTRAP="1"))
         Path(tmp, "receiver.c").write_text(c)
@@ -114,13 +145,21 @@ def main(compiler, plugin):
         for label, backend in (("LLVM", "llvm"), ("Rustle", plugin)):
             for opt in (0, 3):
                 subprocess.run([compiler, f"-Zcodegen-backend={backend}", "--target", target,
-                                "--edition=2024", "-Ccodegen-units=1", f"-Copt-level={opt}", f"-Clinker={gcc}",
+                                *flags, "--edition=2024", "-Ccodegen-units=1", f"-Copt-level={opt}", f"-Clinker={gcc}",
                                 "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=receiver.o", "-Clink-arg=records.o",
                                 "caller.rs", "-o", "check"],
                                check=True, **opts)
+                if musl and b"INTERP" in subprocess.check_output(["readelf", "-lW", "check"], **opts):
+                    raise SystemExit("expected a statically linked musl executable")
                 subprocess.run([*runner, "./check"], check=True, **opts)
-                print(f"{target} {label} O{opt}: {count} GNU C va_arg checks passed")
+                print(f"{target} {label} O{opt}: {count} direct and {forwarded} forwarded GNU C va_arg checks passed")
 
 
 if __name__ == "__main__":
-    main(*(str(Path(arg).resolve(strict=True)) for arg in sys.argv[1:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("compiler", type=Path)
+    parser.add_argument("plugin", type=Path)
+    parser.add_argument("--target", choices=("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"),
+                        default="aarch64-unknown-linux-gnu")
+    args = parser.parse_args()
+    main(args.compiler.resolve(strict=True), args.plugin.resolve(strict=True), args.target)

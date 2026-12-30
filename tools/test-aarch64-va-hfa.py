@@ -68,9 +68,9 @@ impl Copy for V128 {}
 
 
 def check_unnamed(compiler, plugin, target):
-    # GNU receivers support binary16 records. Identical register widths
+    # Linux receivers support binary16 records. Identical register widths
     # must not make unnamed bfloat16 records look like binary16.
-    if target == "aarch64-unknown-linux-gnu":
+    if target in ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"):
         kinds = ("BFloatPair", "BFloatArray")
     else:
         kinds = ("Vector", "Record", "Quad")
@@ -105,7 +105,7 @@ def main(compiler, plugin):
     wide = ("aarch64-unknown-linux-gnu", "aarch64-unknown-freebsd")
     apple = ("aarch64-apple-darwin", "aarch64-apple-ios-sim")
     for target in (*apple, *wide, "aarch64-unknown-linux-musl"):
-        if target in (apple[0], *wide):
+        if target in (apple[0], *wide, "aarch64-unknown-linux-musl"):
             check_unnamed(compiler, plugin, target)
         kinds = ("f16", "BFloat", "f128", "V64", "V128")
         if target in wide:

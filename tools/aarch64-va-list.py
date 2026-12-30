@@ -113,7 +113,7 @@ fn rustle_va_supported<'tcx>(
     arg: &rustc_target::callconv::ArgAbi<'tcx, Ty<'tcx>>,
     fixed: bool,
 ) -> bool {
-    let allow_wide = (fixed || aarch64_gnu_varargs(tcx)) && !tcx.sess.target.is_like_windows;
+    let allow_wide = (fixed || aarch64_linux_varargs(tcx)) && !tcx.sess.target.is_like_windows;
     match arg.mode {
         PassMode::Direct(_) => arg.get_abi_param(tcx).iter().all(|p| {
             let ty = p.value_type;

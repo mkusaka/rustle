@@ -480,13 +480,21 @@ and `f16`, `f32` and `f64` lanes. It also checks one, seven and ten
 named vectors of `u8`, `u32` and `f32`. Each target runs 372 LLVM
 controls and 744 mixed calls at each of O0 and O3.
 
-On AArch64 GNU/Linux, the GNU C receiver uses `va_arg` to read unnamed
-vectors of the same widths and lane types, plus records containing
+On AArch64 GNU/Linux and musl Linux, the GNU C receiver uses `va_arg` to
+read unnamed vectors of the same widths and lane types, plus records containing
 one to four `f16` or `f128` fields or one to four vectors of `u32`. It
 checks the raw bytes and the following double and integer. LLVM and Rustle
-each compile 372 caller layouts at O0 and O3. Unnamed bfloat16 records
-remain unsupported. Reading these records through Rust's `va_arg` remains
-untested.
+each compile 372 direct calls per target at O0 and O3. Another 68 calls
+forward vectors, vector records and binary128 records through Rust.
+The C receiver reads both a clone of the Rust `VaList` and the original
+because Rust's `VaArgSafe` excludes these types. Unnamed bfloat16 records
+remain unsupported.
+
+Run `tools/test-aarch64-va-gnu.py` with
+`--target aarch64-unknown-linux-musl` to link the C receiver against
+the Rust sysroot's musl library using GNU ld.bfd. The test confirms
+that the resulting executable has no ELF interpreter and runs it
+without a guest library path.
 
 Only the C receiver for vector records uses GCC defaults. At
 O2, GCC 14.2 returned incorrect fields in eight C-to-C control cases.
@@ -742,7 +750,9 @@ python3 tools/test-riscv64-float.py "$root/bin/rustc" "$plugin"
 The probe checks all four LLVM and Rustle caller/library combinations
 at optimization levels 0 and 3, with 256 bit patterns per run. It checks
 that the ninth and tenth `f16`, `f32` and `f64` arguments use integer
-slots after the eight Rust ABI floating-point registers fill. C ABI
+slots after the eight floating-point argument registers fill. This
+covers the Rust ABI and `rust-preserve-none`, which uses the default
+calling convention on RV64 in both backends. C ABI
 cases include `f16` overflow with an indirect result, a 16-byte-aligned
 `f128` after nine integer arguments, and a variadic callee with named
 `f16` and `f128` parameters followed by two unnamed integer arguments.

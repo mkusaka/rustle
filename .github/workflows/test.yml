@@ -133,6 +133,7 @@ jobs:
           done
           python3 tools/test-cross-simd-lanes.py "$root/bin/rustc" "$plugin" --target aarch64-unknown-linux-musl || status=1
           python3 tools/test-aarch64-bfloat.py "$root/bin/rustc" "$plugin" --target aarch64-unknown-linux-musl || status=1
+          python3 tools/test-aarch64-va-gnu.py "$root/bin/rustc" "$plugin" --target aarch64-unknown-linux-musl || status=1
           python3 tools/test-aarch64-quad.py "$root/bin/rustc" "$plugin" --target aarch64-unknown-linux-musl || status=1
           libm="$RUNNER_TEMP/libm-0.2.16.crate"
           curl -fsSL --retry 3 --max-time 300 https://static.crates.io/crates/libm/libm-0.2.16.crate -o "$libm" || status=1
