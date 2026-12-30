@@ -249,19 +249,22 @@ fn bare_project(
             return Ok(true);
         }
     }
-    // Automatic selection needs the same embedded-manifest opt-in as the
-    // eventual build. Do not expose unrelated, unvalidated overrides here.
-    let script: Vec<_> = configs
+    // Cargo parses all workspace profiles even during target selection.
+    // Validate parser opt-ins before exposing them to the first probe.
+    let permissions: Vec<_> = configs
         .iter()
         .copied()
         .filter(|value| {
-            value
-                .split_once('=')
-                .is_some_and(|(key, _)| key.trim() == "unstable.script")
+            value.split_once('=').is_some_and(|(key, _)| {
+                key.split_once('.').is_some_and(|(table, name)| {
+                    table.trim() == "unstable"
+                        && inline_config::MANIFEST_OPTIONS.contains(&name.trim())
+                })
+            })
         })
         .collect();
-    inline_config::validate(&script)?;
-    let data = metadata(&manifest, &script, flags)?;
+    inline_config::validate(&permissions)?;
+    let data = metadata(&manifest, &permissions, flags)?;
     let bare = classify_bare(flags, &data, mixed)?;
     *probe = Some((std::path::absolute(manifest)?, data));
     Ok(bare)
@@ -306,13 +309,7 @@ fn metadata(manifest: &Path, configs: &[&str], flags: &[String]) -> Result<serde
     let mut cmd = query_cargo()?;
     cmd.arg("metadata");
     // Cargo parses every profile, including profiles unused by this command.
-    for name in [
-        "bindeps",
-        "script",
-        "profile-rustflags",
-        "codegen-backend",
-        "panic-immediate-abort",
-    ] {
+    for &name in inline_config::MANIFEST_OPTIONS {
         if manifest_opt_in(flags, name) {
             cmd.arg(format!("-Z{name}"));
         }

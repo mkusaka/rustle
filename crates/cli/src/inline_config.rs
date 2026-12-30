@@ -138,10 +138,18 @@ fn config_args(value: &toml::Value) -> Option<Vec<&str>> {
     .then_some(args)
 }
 
+fn lint_name(name: &str) -> bool {
+    // -W help lists lints and exits instead of compiling the crate.
+    name != "help"
+        && name.split("::").all(|part| {
+            bare_name(part) && part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        })
+}
+
 // Keep Cargo in charge of merging rustflags and choosing their precedence.
-// Only accept complete cfg options, never response files, backend selectors
-// or encoded argument separators.
-fn cfg_flags(value: &toml::Value) -> bool {
+// Accept only complete options. Keep response files, backend selectors and
+// encoded argument separators out of both compiler and rustdoc flags.
+fn allowed_flags(value: &toml::Value) -> bool {
     if value.as_str().is_some_and(|s| s.contains(char::is_control)) {
         return false;
     }
@@ -150,14 +158,14 @@ fn cfg_flags(value: &toml::Value) -> bool {
     };
     let mut args = words.into_iter();
     while let Some(word) = args.next() {
-        let (option, arg) = match word.split_once('=') {
-            Some(pair) => pair,
-            None => {
-                let Some(arg) = args.next() else {
-                    return false;
-                };
-                (word, arg)
-            }
+        let (option, arg) = if matches!(word.as_bytes(), [b'-', b'A' | b'W' | b'D' | b'F', _, ..]) {
+            word.split_at(2)
+        } else if let Some(pair) = word.split_once('=') {
+            pair
+        } else if let Some(arg) = args.next() {
+            (word, arg)
+        } else {
+            return false;
         };
         if arg.contains(char::is_control) {
             return false;
@@ -180,6 +188,24 @@ fn cfg_flags(value: &toml::Value) -> bool {
                 }
             }
             "--check-cfg" if arg.starts_with("cfg(") && arg.ends_with(')') => {}
+            "--remap-path-prefix" if arg.contains('=') && !arg.starts_with(['-', '@']) => {}
+            "--remap-path-scope"
+                if arg.split(',').all(|scope| {
+                    matches!(
+                        scope,
+                        "macro"
+                            | "diagnostics"
+                            | "documentation"
+                            | "debuginfo"
+                            | "coverage"
+                            | "object"
+                            | "all"
+                    )
+                }) => {}
+            "--cap-lints" if matches!(arg, "allow" | "warn" | "deny" | "forbid") => {}
+            "-A" | "-W" | "-D" | "-F" | "--allow" | "--warn" | "--deny" | "--forbid"
+            | "--force-warn"
+                if lint_name(arg) => {}
             _ => return false,
         }
     }
@@ -189,6 +215,14 @@ fn cfg_flags(value: &toml::Value) -> bool {
 fn conditional_target(text: &str) -> bool {
     text.starts_with("target.\"cfg(") || text.starts_with("target.'cfg(")
 }
+
+pub(crate) const MANIFEST_OPTIONS: &[&str] = &[
+    "bindeps",
+    "script",
+    "profile-rustflags",
+    "codegen-backend",
+    "panic-immediate-abort",
+];
 
 fn allowed(text: &str) -> bool {
     // An equals sign inside the quoted predicate belongs to the key. Let
@@ -215,7 +249,7 @@ fn allowed(text: &str) -> bool {
                     && value.as_table().is_some_and(|fields| {
                         fields.len() == 1
                             && fields.iter().all(|(field, args)| match field.as_str() {
-                                "rustflags" | "rustdocflags" => cfg_flags(args),
+                                "rustflags" | "rustdocflags" => allowed_flags(args),
                                 "runner" => config_args(args).is_some(),
                                 // Cargo evaluates the predicate. The compiler wrapper then
                                 // checks the selected linker against the actual target.
@@ -253,7 +287,7 @@ fn allowed(text: &str) -> bool {
                         } else if runner {
                             config_args(args).is_some()
                         } else {
-                            cfg_flags(args)
+                            allowed_flags(args)
                         }
                     })
             });
@@ -279,17 +313,7 @@ fn allowed(text: &str) -> bool {
         ["build", "jobs"] => {
             value.parse::<i32>().is_ok_and(|n| n != 0) || quoted == Some("default")
         }
-        ["unstable", name] => {
-            boolean
-                && matches!(
-                    *name,
-                    "script"
-                        | "bindeps"
-                        | "profile-rustflags"
-                        | "codegen-backend"
-                        | "panic-immediate-abort"
-                )
-        }
+        ["unstable", name] => boolean && MANIFEST_OPTIONS.contains(name),
         ["net", "offline"] | ["build", "incremental"] | ["build", "analysis", "enabled"] => boolean,
         ["net", "retry"] => number.is_some(),
         ["term", "quiet" | "verbose"] => boolean,
@@ -616,6 +640,52 @@ mod tests {
             assert!(super::collect_settings(&table, "", base, &mut Vec::new()).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn remap_paths() {
+        for assignment in [
+            r#"build.rustflags="--remap-path-prefix=src=crate --remap-path-scope=diagnostics,macro""#,
+            r#"build.rustdocflags=["--remap-path-prefix", "source dir=docs"]"#,
+            r#"target.'cfg(unix)'.rustflags=["--remap-path-prefix=src="]"#,
+        ] {
+            assert!(super::allowed(assignment));
+        }
+        for bad in [
+            r#"["--remap-path-prefix=src"]"#,
+            r#"["--remap-path-prefix", "@args=src"]"#,
+            r#"["--remap-path-prefix", "-Zcodegen-backend=other"]"#,
+            r#"["--remap-path-scope=macro,"]"#,
+            r#"["--remap-path-scope", "unknown"]"#,
+        ] {
+            assert!(!super::allowed(&format!("build.rustflags={bad}")));
+        }
+    }
+
+    #[test]
+    fn lint_flags() {
+        for assignment in [
+            r#"build.rustflags="-Dwarnings --cap-lints warn""#,
+            r#"build.rustdocflags=["--cap-lints=allow"]"#,
+            r#"build.rustflags="-Dwarnings -W rust-2018-idioms --cfg ci""#,
+            r#"target.'cfg(unix)'.rustdocflags=["--deny=rustdoc::broken_intra_doc_links"]"#,
+            r#"profile.dev.rustflags=["--force-warn", "clippy::pedantic", "-Funsafe_code"]"#,
+        ] {
+            assert!(super::allowed(assignment));
+        }
+        for bad in [
+            r#"["--cap-lints"]"#,
+            r#"["--cap-lints=force-warn"]"#,
+            r#"["--cap-lints", "-Zcodegen-backend=other"]"#,
+            r#"["-Whelp"]"#,
+            r#"["-D"]"#,
+            r#"["-A", "@file"]"#,
+            r#"["--forbid", "-Zcodegen-backend=other"]"#,
+            r#"["-W", "clippy::"]"#,
+            r#"["--allow=warnings\u001f-Zbad"]"#,
+        ] {
+            assert!(!super::allowed(&format!("build.rustflags={bad}")));
+        }
     }
 
     #[test]

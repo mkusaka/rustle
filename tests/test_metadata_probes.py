@@ -56,6 +56,20 @@ exec cargo "$PIN" "$@"
         self.assertNotIn("-Zbindeps", probe)
         self.assertNotIn("-Zscript", probe)
 
+    def test_inline_manifest_permissions_reach_both_probes(self):
+        (self.root / "Cargo.toml").write_text(
+            '[workspace]\nresolver="2"\nmembers=["app"]\n'
+            '[profile.dev]\nrustflags=["--cfg=probe"]\n'
+            '[profile.release]\npanic="immediate-abort"\ncodegen-backend="llvm"\n')
+        permissions = ["--config=unstable." + name + "=true" for name in
+                       ("profile-rustflags", "panic-immediate-abort", "codegen-backend", "bindeps")]
+        first, second = self.probes("run", "-p", "app", *permissions, "--config=build.jobs=1")
+        for permission in permissions:
+            self.assertIn(permission, first)
+            self.assertIn(permission, second)
+        self.assertNotIn("build.jobs", first)
+        self.assertIn("build.jobs", second)
+
     def test_unsupported_target_stops_before_metadata(self):
         result = subprocess.run([CLI, "rustle", "build", "--target=unsupported"],
                                 cwd=self.member, env=self.env, capture_output=True, timeout=30)
