@@ -793,11 +793,15 @@ It also supports `hypot`, `atan2`, `atan`, `asin`, `acos`, `asinh`, `acosh`,
 `f64` when they lower to the standard library's C math declarations. User-defined
 foreign declarations with the same names remain unsupported. The derivatives of
 `tanh` and `exp_m1` use the input to preserve gradients when the result rounds
-to 1 or −1. For extreme `exp`, `exp2`, `exp_m1`, `sinh` and `cosh` inputs,
+to 1 or −1. For divisions with a literal +1 or −1 numerator, the
+derivative divides the seed twice so an overflowing reciprocal can still
+have a finite seeded derivative. For `log2` and `log10`, a subnormal or overflowing
+seed-to-input ratio triggers rescaling before division. For extreme `exp`, `exp2`, `exp_m1`, `sinh` and `cosh` inputs,
 the backend
 applies four quarter powers to the seed so an overflowing or underflowing
 exponential does not discard a representable derivative. For finite inputs, `hypot` and `atan2` scale both coordinates before
-squaring them to avoid intermediate overflow or underflow. At the origin their
+squaring them to avoid intermediate overflow or underflow. If normalization
+loses a small coordinate, the backend can scale the seed instead. At the origin their
 partials are undefined and yield NaN.
 `min` and `max` route the derivative to the chosen input. Equal values
 select the second argument. A single NaN selects the other argument.
@@ -832,7 +836,10 @@ use the same scalar float type (`f32` or `f64`), except for inactive controls.
 Signed and unsigned integer inputs up to 64 bits marked `Const` can be
 compared, passed to helpers or cast to another supported integer or the
 float type. Casting a boolean control or comparison result to an integer
-produces zero or one with no tangent. Bitwise operations and shifts preserve the integer width,
+produces zero or one with no tangent. A float cast to one of these integer
+types uses Rust's saturating conversion (including NaN to zero). Its
+tangent is set to zero by convention, even at discontinuities.
+Bitwise operations and shifts preserve the integer width,
 signed right shift and the primal's shift overflow checks. A cast contributes
 its primal value without a tangent, including for loop counters. Integer
 negation, addition, subtraction and multiplication preserve the primal's overflow
@@ -928,7 +935,11 @@ omits that field. A single gradient is returned as a scalar, and multiple
 gradients are returned as a tuple.
 
 A straight-line scalar function can mix `f32` and `f64` inputs
-and use explicit casts in either direction. The tangent follows the
+and use explicit casts in either direction. This includes shared scalar
+references (`Dual`, `Duplicated` or `Const`) and float fields
+of tuples and non-packed structs, borrowed or passed by value with the
+supported activities. Unused fields retain their shadow values.
+The tangent follows the
 primal cast. In reverse mode the seed has the output type and each
 gradient has the corresponding input type, including unused inputs.
 

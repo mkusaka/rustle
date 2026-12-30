@@ -291,6 +291,64 @@ fn const_config(x: f32, p: TaggedGain) -> f32 {
 #[autodiff_reverse(rconst_tuple, Active, Const, Active)]
 fn const_tuple(x: f64, p: (u32, bool)) -> f64 { if p.1 { x * p.0 as f64 } else { x } }
 
+#[autodiff_reverse(rlean_pair, Duplicated, Active)]
+fn lean_pair(p: &(f64, f32)) -> f64 { p.0 }
+
+#[autodiff_forward(jmix_pair, Dual, Dual)]
+#[autodiff_reverse(rmix_pair, Duplicated, Active)]
+fn mix_pair(p: &(f64, f32)) -> f64 { p.0 * p.1 as f64 }
+
+#[derive(Clone, Copy)]
+struct PairWidths { base: f32, multiplier: f64 }
+
+#[autodiff_forward(jnarrow_pair, Dual, Dual)]
+fn narrow_pair(p: PairWidths) -> f32 { p.base * p.multiplier as f32 }
+
+#[autodiff_reverse(rnarrow_pair, Duplicated, Active)]
+fn narrow_pair_ref(p: &PairWidths) -> f32 { p.base * p.multiplier as f32 }
+
+#[autodiff_forward(jpromote_shared, Dual, Dual, Dual)]
+#[autodiff_reverse(rpromote_shared, Duplicated, Active, Active)]
+fn promote_shared(x: &f32, y: f64) -> f64 { *x as f64 * y }
+
+#[autodiff_forward(jdemote_shared, Dual, Dual, Dual)]
+#[autodiff_reverse(rdemote_shared, Duplicated, Active, Active)]
+fn demote_shared(x: &f64, y: f32) -> f32 { *x as f32 * y }
+
+#[autodiff_reverse(rpromote_coeff, Const, Active, Active)]
+fn promote_coeff(x: &f32, y: f64) -> f64 { *x as f64 * y }
+
+#[autodiff_forward(jquant, Dual, Dual, Dual)]
+#[autodiff_reverse(rquant, Active, Active, Active)]
+fn quant(x: f64, factor: f64) -> f64 { x * ((factor as u8) as f64) }
+
+#[autodiff_forward(jquant_loop, Dual, Dual, Const, Dual)]
+#[autodiff_reverse(rquant_loop, Active, Active, Const, Active)]
+fn quant_loop(x: f32, factor: f32, mut n: usize) -> f32 {
+    let mut acc = 0.;
+    while n > 0 {
+        acc += x * ((factor as i16) as f32);
+        n -= 1;
+    }
+    acc
+}
+
+#[autodiff_forward(jdecimal, Dual, Dual)]
+#[autodiff_reverse(rdecimal, Active, Active)]
+fn decimal(x: f64) -> f64 { x.log10() }
+
+#[autodiff_forward(jbinary_log, Dual, Dual)]
+#[autodiff_reverse(rbinary_log, Active, Active)]
+fn binary_log(x: f32) -> f32 { x.log2() }
+
+#[autodiff_forward(jinv64, Dual, Dual)]
+#[autodiff_reverse(rinv64, Active, Active)]
+fn inv64(x: f64) -> f64 { x.recip() }
+
+#[autodiff_forward(jinv32, Dual, Dual)]
+#[autodiff_reverse(rinv32, Active, Active)]
+fn inv32(x: f32) -> f32 { -1. / x }
+
 // A reverse void-return wrapper seeds the last stored value from d_out.
 #[autodiff_reverse(dstore, Duplicated, Duplicated)]
 fn store(x: &f64, out: &mut f64) { *out = *x * *x; }
@@ -496,6 +554,14 @@ macro_rules! polar_tests {
                 assert!(rangle(black_box(0.), 0., 1.).1.is_nan());
                 assert!(rradius(black_box($ty::NAN), 1., 1.).2.is_nan());
                 let sub = black_box($ty::from_bits(1));
+                // Dividing the smaller coordinate by 4 would lose it.
+                assert_eq!(jradius(sub, 16., 4., 0.).1, $ty::from_bits(4));
+                assert_eq!(rradius(4., -sub, 16.).2, -$ty::from_bits(4));
+                assert_eq!(jangle(sub, 0., 4., 16.).1, -sub);
+                assert_eq!(rangle(4., -sub, 16.).1, -sub);
+                assert_eq!(rradius(-0., 4., 16.).1.to_bits(), (-0. as $ty).to_bits());
+                assert_eq!(rangle(0., 4., 16.).2.to_bits(), (-0. as $ty).to_bits());
+                assert_eq!(rradius(sub, $ty::MAX, $ty::MAX).1, sub);
                 assert_eq!(jangle(sub, sub, sub, 0.).1, 0.5);
                 assert_eq!(rangle(sub, sub, sub).2, -0.5);
                 // The other partial overflows but this one is exactly zero.
@@ -2198,6 +2264,82 @@ fn main() {
         assert_eq!(rconst_tuple(2., black_box((5, true)), 3.), (10., 15.));
         assert_eq!(rconst_tuple(2., black_box((5, false)), 3.), (2., 3.));
     }
+    {
+        let pair = black_box((2f64, 3f32));
+        let mut d = (1., f32::from_bits(0x7fc0_1234));
+        assert_eq!(rlean_pair(&pair, &mut d, 2.), 2.);
+        assert_eq!((d.0, d.1.to_bits()), (3., 0x7fc0_1234));
+        d = (1., 4.);
+        assert_eq!(jmix_pair(&pair, &d), (6., 11.));
+        assert_eq!(rmix_pair(&pair, &mut d, 2.), 6.);
+        assert_eq!(d, (7., 8.));
+        let p = black_box(PairWidths { base: 2., multiplier: 3. });
+        let mut seed = PairWidths { base: 1., multiplier: 4. };
+        assert_eq!(jnarrow_pair(p, seed), (6., 11.));
+        assert_eq!(rnarrow_pair(&p, &mut seed, 2.), 6.);
+        assert_eq!((seed.base, seed.multiplier), (7., 8.));
+    }
+    {
+        let x = black_box(2f32);
+        let mut dx = 4f32;
+        assert_eq!(jpromote_shared(&x, &dx, 3., 1.), (6., 14.));
+        assert_eq!(rpromote_shared(&x, &mut dx, 3., 2.), (6., 4.));
+        assert_eq!(dx, 10.);
+        assert_eq!(rpromote_coeff(&x, 3., 2.), (6., 4.));
+        let (_, dy) = rpromote_shared(&x, &mut dx, 1e50, 1.);
+        assert_eq!((dx, dy), (f32::INFINITY, 2.));
+        let x = black_box(2f64);
+        let mut dx = -1f64;
+        assert_eq!(jdemote_shared(&x, &dx, 3., 1.), (6., -1.));
+        assert_eq!(rdemote_shared(&x, &mut dx, 3., 2.), (6., 4.));
+        assert_eq!(dx, 5.);
+    }
+    {
+        for (factor, k) in [(f64::NAN, 0.), (f64::NEG_INFINITY, 0.), (-2.5, 0.),
+                            (4.75, 4.), (6., 6.), (f64::INFINITY, 255.)] {
+            let factor = black_box(factor);
+            assert_eq!(jquant(2., 3., factor, 7.), (2. * k, 3. * k));
+            assert_eq!(rquant(2., factor, 4.), (2. * k, 4. * k, 0.));
+        }
+        for (factor, k) in [(f32::NAN, 0.), (f32::NEG_INFINITY, -32768.),
+                            (-2.75, -2.), (f32::INFINITY, 32767.)] {
+            let factor = black_box(factor);
+            assert_eq!(jquant_loop(2., 3., factor, 7., 2), (4. * k, 6. * k));
+            assert_eq!(rquant_loop(2., factor, 2, 4.), (4. * k, 8. * k, 0.));
+        }
+    }
+    {
+        let x = black_box(0.5f64);
+        let expected = (f64::MAX * std::f64::consts::LOG10_E) * 2.;
+        assert_eq!(jdecimal(x, f64::MAX).1, expected);
+        assert_eq!(rdecimal(x, -f64::MAX).1, -expected);
+        let tiny = f64::from_bits(1);
+        assert_eq!(jdecimal(0.8, tiny).1, tiny);
+        assert_eq!(jdecimal(-0., tiny).1, f64::NEG_INFINITY);
+        assert_eq!(rdecimal(0., tiny).1, f64::INFINITY);
+        assert_eq!(rdecimal(0.8, -tiny).1, -tiny);
+        assert_eq!(jdecimal(x, -0.).1.to_bits(), (-0f64).to_bits());
+        let tiny = f32::from_bits(1);
+        assert_eq!(jbinary_log(2., tiny).1, tiny);
+        assert_eq!(rbinary_log(2., -tiny).1, -tiny);
+        assert_eq!(rbinary_log(f32::INFINITY, -f32::MAX).1.to_bits(), (-0f32).to_bits());
+        assert_eq!(jbinary_log(f32::MAX, f32::MAX).1, std::f32::consts::LOG2_E);
+    }
+    {
+        let x = black_box(f64::from_bits(1 << 49)); // 2^-1025
+        let seed = f64::from_bits(1);
+        let exact = f64::from_bits((1023 + 976) << 52);
+        assert_eq!(jinv64(x, seed), (f64::INFINITY, -exact));
+        assert_eq!(rinv64(-x, -seed), (f64::NEG_INFINITY, exact));
+        assert_eq!(jinv64(x, 0.).1.to_bits(), (-0f64).to_bits());
+        assert_eq!(rinv64(-x, -0.).1.to_bits(), 0);
+        let x = black_box(f32::from_bits(1 << 20)); // 2^-129
+        let seed = f32::from_bits(1);
+        let exact = f32::from_bits((127 + 109) << 23);
+        assert_eq!(jinv32(x, seed), (f32::NEG_INFINITY, exact));
+        assert_eq!(rinv32(-x, -seed), (f32::INFINITY, -exact));
+        assert_eq!(rinv32(-x, -0.).1.to_bits(), (-0f32).to_bits());
+    }
     assert_eq!(dmut_input(&mut primal, &mut direction), -12.);
     assert_eq!((primal, direction), (3., -2.));
     let vector = black_box([1., 2., 3.]);
@@ -2970,8 +3112,8 @@ fn main() { black_box(df(&Mixed { x: 3., tag: 0 }, &mut Mixed { x: 0., tag: 1 },
 
 MIXED_TUPLE = HEADER + """
 #[autodiff_reverse(df, Duplicated, Active)]
-fn f(x: &(f64, f32)) -> f64 { x.0 }
-fn main() { black_box(df(&black_box((1., 2.)), &mut (0., 0.), 1.)); }
+fn f(x: &(f64, char)) -> f64 { x.0 + (x.1 as u32) as f64 }
+fn main() { black_box(df(&black_box((1., 'a')), &mut (0., 'b'), 1.)); }
 """
 
 MUTABLE_LOOP = HEADER + """

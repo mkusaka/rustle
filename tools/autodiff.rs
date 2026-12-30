@@ -99,12 +99,12 @@ enum Weight {
     FloatCast,
     Neg,
     Product(Value),
-    ScaledProduct { factor: Value, scale: Value, infinity: Value },
-    SquaredQuotient(Value),
+    Polar { factor: Value, coordinate: Value, scale: Value, angular: bool },
+    SquaredQuotient { divisor: Value, negate: bool },
     Exponential { first: Value, repeat: Value },
     SquaredProduct(Value),
     NegativeProduct(Value),
-    Logarithm { x: Value, factor: Value },
+    Logarithm { x: Value, factor: Value, ln_base: Value },
     Power { factor: Value, nonzero: Value, zero: Value, base: Option<(Value, Value)> },
     CopySign { negate: Value },
     Selected { enabled: Value, zero: Value },
@@ -153,21 +153,47 @@ impl Weight {
             Self::FloatCast => convert_float(fx, d),
             Self::Neg => negate_float(fx, d),
             Self::Product(v) => arithmetic(fx, BinOp::Mul, d, v),
-            Self::ScaledProduct { factor, scale, infinity } => {
-                // Dividing first preserves a subnormal seed of the same
-                // magnitude as both coordinates. If this ratio overflows,
-                // multiply first so a small (or zero) factor still works.
+            Self::Polar { factor, coordinate, scale, angular } => {
+                let single = fx.bcx.func.dfg.value_type(scale) == types::F32;
+                let smallest = if single { fx.bcx.ins().f32const(f32::MIN_POSITIVE) }
+                    else { fx.bcx.ins().f64const(f64::MIN_POSITIVE) };
+                let infinity = if single { fx.bcx.ins().f32const(f32::INFINITY) }
+                    else { fx.bcx.ins().f64const(f64::INFINITY) };
+                let one = if single { fx.bcx.ins().f32const(1.) }
+                    else { fx.bcx.ins().f64const(1.) };
                 let ratio = fx.bcx.ins().fdiv(d, scale);
-                let magnitude = fx.bcx.ins().fabs(ratio);
-                let finite = fx.bcx.ins().fcmp(FloatCC::LessThan, magnitude, infinity);
-                let scaled = fx.bcx.ins().fmul(ratio, factor);
-                let product = fx.bcx.ins().fmul(d, factor);
-                let fallback = fx.bcx.ins().fdiv(product, scale);
-                fx.bcx.ins().select(finite, scaled, fallback)
+                let direct = if angular {
+                    // Divide first for a subnormal seed near the origin.
+                    // If the ratio overflows, multiply first instead.
+                    let magnitude = fx.bcx.ins().fabs(ratio);
+                    let finite = fx.bcx.ins().fcmp(FloatCC::LessThan, magnitude, infinity);
+                    let scaled = fx.bcx.ins().fmul(ratio, factor);
+                    let product = fx.bcx.ins().fmul(d, factor);
+                    let fallback = fx.bcx.ins().fdiv(product, scale);
+                    fx.bcx.ins().select(finite, scaled, fallback)
+                } else {
+                    fx.bcx.ins().fmul(d, factor)
+                };
+                // For widely separated magnitudes the smaller normalized
+                // coordinate may already have rounded to zero. Here the
+                // normalized sum of squares rounds to exactly one. Divide
+                // the larger operand by the scale before multiplying.
+                let magnitude = fx.bcx.ins().fabs(factor);
+                let tiny = fx.bcx.ins().fcmp(FloatCC::LessThan, magnitude, smallest);
+                let large = fx.bcx.ins().fcmp(FloatCC::GreaterThanOrEqual, scale, one);
+                let retry = fx.bcx.ins().band(tiny, large);
+                let abs_coord = fx.bcx.ins().fabs(coordinate);
+                let abs_seed = fx.bcx.ins().fabs(d);
+                let seed_larger = fx.bcx.ins().fcmp(FloatCC::GreaterThanOrEqual, abs_seed, abs_coord);
+                let retry = fx.bcx.ins().band(retry, seed_larger);
+                let alternate = fx.bcx.ins().fmul(ratio, coordinate);
+                let alternate = if angular { fx.bcx.ins().fdiv(alternate, scale) } else { alternate };
+                fx.bcx.ins().select(retry, alternate, direct)
             }
-            Self::SquaredQuotient(v) => {
-                let partial = fx.bcx.ins().fdiv(d, v);
-                fx.bcx.ins().fdiv(partial, v)
+            Self::SquaredQuotient { divisor, negate } => {
+                let partial = fx.bcx.ins().fdiv(d, divisor);
+                let value = fx.bcx.ins().fdiv(partial, divisor);
+                if negate { fx.bcx.ins().fneg(value) } else { value }
             }
             Self::Exponential { first, repeat } => {
                 let mut value = fx.bcx.ins().fmul(d, first);
@@ -189,11 +215,39 @@ impl Weight {
                 let negative = negate_float(fx, d);
                 fx.bcx.ins().select(negate, negative, d)
             }
-            Self::Logarithm { x, factor } => {
-                // Divide before scaling so a seed equal to a very large
-                // argument gives log_base(e) without intermediate overflow.
+            Self::Logarithm { x, factor, ln_base } => {
+                // d/x can overflow before log10's factor reduces it, or
+                // round a subnormal to zero before log2's factor grows it.
+                // Scale the numerator when d/x overflows. For a subnormal
+                // ratio, scale the denominator unless that would overflow.
+                let single = fx.bcx.func.dfg.value_type(x) == types::F32;
+                let smallest = if single { fx.bcx.ins().f32const(f32::MIN_POSITIVE) }
+                    else { fx.bcx.ins().f64const(f64::MIN_POSITIVE) };
+                let infinity = if single { fx.bcx.ins().f32const(f32::INFINITY) }
+                    else { fx.bcx.ins().f64const(f64::INFINITY) };
                 let ratio = fx.bcx.ins().fdiv(d, x);
-                fx.bcx.ins().fmul(ratio, factor)
+                let magnitude = fx.bcx.ins().fabs(ratio);
+                let tiny = fx.bcx.ins().fcmp(FloatCC::LessThan, magnitude, smallest);
+                let huge = fx.bcx.ins().fcmp(FloatCC::Equal, magnitude, infinity);
+                let direct = fx.bcx.ins().fmul(ratio, factor);
+                let numerator = fx.bcx.ins().fmul(d, factor);
+                let denominator = fx.bcx.ins().fmul(x, ln_base);
+                let abs = fx.bcx.ins().fabs(denominator);
+                let finite = fx.bcx.ins().fcmp(FloatCC::LessThan, abs, infinity);
+                let rescale = fx.bcx.ins().band(tiny, finite);
+                let top = fx.bcx.ins().select(rescale, d, numerator);
+                let bottom = fx.bcx.ins().select(rescale, denominator, x);
+                let scaled = fx.bcx.ins().fdiv(top, bottom);
+                let abs_x = fx.bcx.ins().fabs(x);
+                let finite_x = fx.bcx.ins().fcmp(FloatCC::LessThan, abs_x, infinity);
+                // At +/-0 keep the direct quotient's infinity even for
+                // a seed so small that scaling would round it to zero.
+                let abs_d = fx.bcx.ins().fabs(d);
+                let normal_seed = fx.bcx.ins().fcmp(FloatCC::GreaterThanOrEqual, abs_d, smallest);
+                let overflow = fx.bcx.ins().band(huge, normal_seed);
+                let underflow = fx.bcx.ins().band(tiny, finite_x);
+                let adjust = fx.bcx.ins().bor(underflow, overflow);
+                fx.bcx.ins().select(adjust, scaled, direct)
             }
             Self::NegativeProduct(v) => {
                 let product = arithmetic(fx, BinOp::Mul, d, v);
@@ -358,6 +412,25 @@ impl Graph {
             }
         }
     }
+}
+
+// A literal +/-1 numerator has no tangent. The signed reciprocal
+// derivative can divide the seed twice even when the primal overflows.
+fn reciprocal_weight<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, op: &Operand<'tcx>, ty: Ty<'tcx>, divisor: Value,
+) -> Option<Weight> {
+    let (positive, negative) = if ty == fx.tcx.types.f32 {
+        (1f32.to_bits() as u128, (-1f32).to_bits() as u128)
+    } else if ty == fx.tcx.types.f64 {
+        (1f64.to_bits() as u128, (-1f64).to_bits() as u128)
+    } else {
+        return None;
+    };
+    let scalar = crate::constant::eval_mir_constant(fx, op.constant()?).0.try_to_scalar_int()?;
+    let bits = scalar.to_uint(scalar.size());
+    (bits == positive || bits == negative).then_some(Weight::SquaredQuotient {
+        divisor, negate: bits == positive,
+    })
 }
 
 fn binary(
@@ -627,7 +700,7 @@ fn reference_input<'tcx>(tcx: TyCtxt<'tcx>, arg: Ty<'tcx>, ty: Ty<'tcx>) -> bool
     match *target.kind() {
         ty::Slice(elem) => elem == ty || elem.is_unit(),
         ty::Tuple(fields) => (1..=32).contains(&fields.len())
-            && (0..fields.len()).all(|i| fields[i] == ty || record_type(fields[i])
+            && (0..fields.len()).all(|i| native_float(fields[i]) || fields[i] == ty || record_type(fields[i])
                 || fields[i] == tcx.types.bool || counters::integer(fields[i])),
         ty::Array(elem, n) if elem == ty => matches!(n.try_to_target_usize(tcx), Some(1..=128)),
         ty::Array(elem, n) => record_type(elem)
@@ -643,7 +716,7 @@ fn reference_input<'tcx>(tcx: TyCtxt<'tcx>, arg: Ty<'tcx>, ty: Ty<'tcx>) -> bool
             }
             (0..count).any(|i| {
                 let field = layout.field(&cx, i).ty;
-                field == ty || record_type(field)
+                field == ty || native_float(field) || record_type(field)
             })
         }
         _ => target == ty,
@@ -1709,14 +1782,14 @@ fn math(
         let divisor = if radius { fx.bcx.ins().sqrt(sum) } else { sum };
         let du = fx.bcx.ins().fdiv(u, divisor);
         let dv = fx.bcx.ins().fdiv(v, divisor);
+        let weight = |factor, coordinate| Polar { factor, coordinate, scale, angular: !radius };
         return Some(if radius {
-            graph.record(y, a.edge(Product(du)), b.edge(Product(dv)), None)
+            graph.record(y, a.edge(weight(du, a.0)), b.edge(weight(dv, b.0)), None)
         } else {
             // atan2(y, x) takes y first.
-            let infinity = constant(fx, f64::INFINITY);
-            let weight = |factor| ScaledProduct { factor, scale, infinity };
             let negative = fx.bcx.ins().fneg(du);
-            graph.record(y, a.edge(weight(dv)), b.edge(weight(negative)), None)
+            let coordinate = fx.bcx.ins().fneg(a.0);
+            graph.record(y, a.edge(weight(dv, b.0)), b.edge(weight(negative, coordinate)), None)
         });
     }
     let comparison = match name {
@@ -1840,7 +1913,7 @@ fn math(
             let one = constant(fx, 1.);
             let length = fx.lib_call(if single { "hypotf" } else { "hypot" },
                                      vec![abi, abi], vec![abi], &[x.0, one])[0];
-            if name == "atan" { (SquaredQuotient(length), None) } else { (Unit, Some(length)) }
+            if name == "atan" { (SquaredQuotient { divisor: length, negate: false }, None) } else { (Unit, Some(length)) }
         }
         "asin" | "acos" | "acosh" => {
             let one = constant(fx, 1.);
@@ -1984,7 +2057,8 @@ fn math(
         }
         "log2" | "log10" => {
             let base = if name == "log2" { std::f64::consts::LOG2_E } else { std::f64::consts::LOG10_E };
-            (Logarithm { x: x.0, factor: constant(fx, base) }, None)
+            let ln = if name == "log2" { std::f64::consts::LN_2 } else { std::f64::consts::LN_10 };
+            (Logarithm { x: x.0, factor: constant(fx, base), ln_base: constant(fx, ln) }, None)
         }
         "log" => (Unit, Some(x.0)),
         "sin" => (Product(call(fx, "cosf", "cos")), None),
@@ -2047,13 +2121,25 @@ fn convert_float(fx: &mut FunctionCx<'_, '_, '_>, x: Value) -> Value {
     }
 }
 
+fn native_float(t: Ty<'_>) -> bool {
+    matches!(*t.kind(), ty::Float(FloatTy::F32 | FloatTy::F64))
+}
+
 // Control flow and helper signatures outside this straight-line path
 // still require one floating-point type throughout the primal.
 fn mixed_float_body(body: &Body<'_>) -> bool {
-    body.basic_blocks.len() == 1
-        && matches!(body.basic_blocks[mir::START_BLOCK].terminator().kind, TerminatorKind::Return)
-        && body.local_decls.iter().all(|l| matches!(*l.ty.kind(), ty::Float(FloatTy::F32 | FloatTy::F64)))
-        && body.local_decls.iter().any(|l| l.ty != body.local_decls[mir::RETURN_PLACE].ty)
+    let result = body.local_decls[mir::RETURN_PLACE].ty;
+    let start = &body.basic_blocks[mir::START_BLOCK];
+    native_float(result) && body.basic_blocks.len() == 1
+        && matches!(start.terminator().kind, TerminatorKind::Return)
+        && body.local_decls.iter_enumerated().all(|(local, decl)| {
+            native_float(decl.ty) || (local.index() <= body.arg_count
+                && (value_record(decl.ty) || matches!(*decl.ty.kind(), ty::Ref(_, t, m)
+                    if !m.is_mut() && (value_record(t) || native_float(t)))))
+        })
+        && (body.local_decls.iter().any(|l| native_float(l.ty) && l.ty != result)
+            || start.statements.iter().any(|s| matches!(&s.kind, StatementKind::Assign(a)
+                if matches!(a.1, Rvalue::Cast(CastKind::FloatToFloat, ..)))))
 }
 
 fn bit_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> {
@@ -2119,13 +2205,24 @@ fn block_effects<'tcx>(
         if !dst.projection.is_empty() && !output_store(dst) {
             fail("expected an unprojected local");
         }
-        // Cast the comparison result without attaching a tangent to
-        // the predicate. Rust bools are canonical 0/1 even on widening.
-        if let Rvalue::Cast(CastKind::IntToInt, x, to) = rhs
-            && x.ty(body, tcx) == tcx.types.bool && counters::integer(*to)
+        // Both predicates and quantized floats produce discrete values.
+        // Keep the cast's primal semantics but detach the derivative edge.
+        if let Rvalue::Cast(kind, x, to) = rhs
+            && counters::integer(*to)
+            && let Some(value) = (match kind {
+                CastKind::IntToInt if x.ty(body, tcx) == tcx.types.bool => {
+                    let flag = predicate(fx, predicates, x);
+                    Some(counters::cast(fx, flag, tcx.types.bool, *to))
+                }
+                CastKind::FloatToInt if x.ty(body, tcx) == ty => {
+                    let src = read(fx, body, locals, fields, &mut expansion.graph, x, ty)
+                        .unwrap_or_else(|| fail("expected a float operand")).0;
+                    let dst = fx.clif_type(*to).unwrap();
+                    Some(crate::cast::clif_int_or_float_cast(fx, src, false, dst, matches!(to.kind(), ty::Int(_))))
+                }
+                _ => None,
+            })
         {
-            let flag = predicate(fx, predicates, x);
-            let value = counters::cast(fx, flag, tcx.types.bool, *to);
             if integers.is_empty() {
                 locals[dst.local.index()] = Some(ScalarValue(value, None));
             } else {
@@ -2399,7 +2496,12 @@ fn block_effects<'tcx>(
             Rvalue::BinaryOp(op, operands) => {
                 let a = load(&operands.0);
                 let b = load(&operands.1);
-                binary(fx, &mut expansion.graph, *op, a, b).unwrap_or_else(|| fail("unsupported arithmetic operation"))
+                if *op == BinOp::Div && let Some(weight) = reciprocal_weight(fx, &operands.0, ty, b.0) {
+                    let primal = arithmetic(fx, *op, a.0, b.0);
+                    expansion.graph.record(primal, b.edge(weight), None, None)
+                } else {
+                    binary(fx, &mut expansion.graph, *op, a, b).unwrap_or_else(|| fail("unsupported arithmetic operation"))
+                }
             }
             _ => fail("unsupported primal expression"),
         };
@@ -3368,6 +3470,11 @@ pub(super) fn differentiate<'tcx>(
             if stored && matches!(arg_ty.kind(), ty::RawPtr(..)) {
                 return true;
             }
+            if mixed && matches!(*activity, Const | Dual | Duplicated)
+                && matches!(*arg_ty.kind(), ty::Ref(_, t, m) if !m.is_mut() && native_float(t))
+            {
+                return false;
+            }
             if *activity == Const && let ty::Ref(_, target, m) = *arg_ty.kind() {
                 // A shared scalar, tuple or fixed array uses the same
                 // projections as a borrowed record, with zero shadow lanes.
@@ -3391,7 +3498,8 @@ pub(super) fn differentiate<'tcx>(
             if *activity == Duplicated || (*activity == Dual && matches!(arg_ty.kind(), ty::Ref(..))) {
                 return !reference_input(tcx, arg_ty, ty);
             }
-            !mixed && arg_ty != ty && !(*activity == Const && (arg_ty == tcx.types.bool || counters::integer(arg_ty)))
+            !(mixed && native_float(arg_ty)) && arg_ty != ty
+                && !(*activity == Const && (arg_ty == tcx.types.bool || counters::integer(arg_ty)))
         })
     {
         fail("expected matching scalar f32 or f64 inputs and result");
@@ -3601,6 +3709,9 @@ pub(super) fn differentiate<'tcx>(
                 forward_memory.push(primal);
                 forward_memory.extend(slots.iter().copied());
             }
+            // A borrowed scalar can have the other precision on the
+            // straight-line cast path. Its primal and shadow retain that type.
+            let scalar_target = target == ty || (mixed && native_float(target));
             let mut keys = None;
             let count = if !dims.is_empty() {
                 let count = dims.iter().product::<u64>() as usize;
@@ -3617,7 +3728,7 @@ pub(super) fn differentiate<'tcx>(
                 }
                 keys = Some(paths);
                 count
-            } else if target == ty {
+            } else if scalar_target {
                 1
             } else if !matches!(*target.kind(), ty::Array(elem, _) if elem == ty) {
                 use mir::visit::{PlaceContext, VisitPlacesWith, Visitor};
@@ -3626,7 +3737,8 @@ pub(super) fn differentiate<'tcx>(
                     if p.local != arg { return; }
                     let projected = p.ty(body, tcx).ty;
                     let field_ty = if record_type(target)
-                        && (counters::integer(projected) || projected == tcx.types.bool)
+                        && (counters::integer(projected) || projected == tcx.types.bool
+                            || (mixed && native_float(projected)))
                     {
                         projected
                     } else {
@@ -3647,7 +3759,7 @@ pub(super) fn differentiate<'tcx>(
             };
             for i in 0..count {
                 let field = |fx: &mut FunctionCx<'_, '_, 'tcx>, place: CPlace<'tcx>| {
-                    if target == ty {
+                    if scalar_target {
                         place
                     } else if let Some(keys) = &keys {
                         let mut selected = place;
@@ -3696,13 +3808,13 @@ pub(super) fn differentiate<'tcx>(
                         lane.push(field(fx, slot).to_cvalue(fx).load_scalar(fx));
                     }
                 }
-                if target == ty {
+                if scalar_target {
                     inputs.push(input);
                 } else {
                     expansion.ref_fields[arg.index()].values.push(input);
                 }
             }
-            if target != ty {
+            if !scalar_target {
                 expansion.ref_fields[arg.index()].keys = keys;
                 // Only the projected scalar fields can be read by the body.
                 inputs.push(ScalarValue(x, None));
