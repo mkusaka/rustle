@@ -716,6 +716,12 @@ for shape, size, reg in (("f16", "h", "h0"), ("v4f16", "d", "v0.4h"), ("v8f16", 
         binary.extend(["fminnm", "fmaxnm", "fmin", "fmax"])
     if vector:
         binary.extend(["fminnmp", "fmaxnmp", "fminp", "fmaxp", "faddp"])
+        # FEAT_FAMINMAX has only vector forms. Preserve the architecture's
+        # NaN propagation, signed-zero handling, and floating-point flags.
+        binary.extend(["famin", "famax"])
+        # FP8 FSCALE reads signed integer powers from the second vector.
+        asm = f"fscale {reg}, {reg}, {reg.replace('0', '1')}"
+        instructions[2][f"fp8.fscale.{shape}"] = (size, asm, size)
     for op in unary:
         if (op, shape) != ("frecpe", "v4f32"):
             instructions[1][f"{op}.{shape}"] = (size, f"{op} {reg}, {reg}", size)

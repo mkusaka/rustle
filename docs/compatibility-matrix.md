@@ -1159,6 +1159,16 @@ and four ignored cases across 28 modules. The Ohm host build uses
 `--expect` with the digest of the sorted control results so that it can
 verify the same cases without invoking LLVM on the candidate host.
 
+### AArch64 absolute min/max and power-of-two scaling
+
+The [NEON probe](../tools/test-aarch64-neon-ext.sh) compares `FAMIN`,
+`FAMAX` and `FSCALE` against stock Rust at O0 and O3. Each run checks
+7,260 lane results across five vector shapes, including signed zeros,
+subnormal inputs, infinities and both NaN classes. `FSCALE` reads a
+separate signed exponent per lane. These tests require GNU as and a
+QEMU CPU supporting FEAT_FAMINMAX and FEAT_FP8. They ran with GNU
+binutils 2.44 and QEMU 11.1.4 using `-cpu max`.
+
 ### AArch64 rounding arithmetic
 
 `python3 tools/test-aarch64-rdm.py "$root/bin/rustc" "$plugin"` requires
