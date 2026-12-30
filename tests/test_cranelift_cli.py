@@ -89,6 +89,13 @@ class WorkspaceSelection(unittest.TestCase):
             pkgid = "path+file:///example/guest#0.1.0"
             data["packages"][0]["id"] = pkgid
             self.assertEqual(platforms("--package=" + pkgid), [target])
+            for spec in ("file:///example/guest", "path+file:///example/guest#0.1",
+                         "file:///example/guest#guest:0"):
+                self.assertEqual(platforms("-p", spec), [target])
+            data["packages"][0]["id"] = "path+file:///example/tool#guest@0.1.0"
+            self.assertEqual(platforms("-p", "file:///example/tool#guest@0.1"), [target])
+            for spec in ("file:///example/tool", "file:///example/tool#0.1", "file:///example/tool#guest@0.10"):
+                self.assertEqual(platforms("-p", spec), [])
             self.assertEqual(platforms("--workspace", "--exclude", "guest:0.1.0"), [host])
             data["packages"][0]["version"] = "1.23.4+build.1"
             for spec in ("1", "1.23", "1.23.4", "1.23.4+build.1"):
@@ -1306,6 +1313,17 @@ pub fn entry() -> u8 { clif_app::answer!() }
                                          RUSTLE_CLIF_ONLY="1", ok=False)
                     self.assertIn("cannot produce a Rustle entry binary", result.stderr)
 
+        config = self.root / ".cargo"
+        config.mkdir(exist_ok=True)
+        (config / "config.toml").write_text("include=['artifacts.toml']")
+        (config / "artifacts.toml").write_text("[unstable]\nbindeps=true")
+        for item in ("0", "1"):
+            for action in ("build", "test"):
+                with self.subTest(python=item, config=True, action=action):
+                    result = self.invoke(action, "--target=host-tuple", RUSTLE_ENGINE="auto", RUSTLE_PYTHON=item,
+                                         RUSTLE_CLIF_ONLY="1", ok=False)
+                    self.assertIn("cannot produce a Rustle entry binary", result.stderr)
+
     def test_hosted_build_runs_bare_artifact(self):
         self.require_clif()
         rattle = os.getenv("RUSTLE_RATTLE") or shutil.which("rattle") or ROOT / "target/tools/rattle"
@@ -1717,6 +1735,14 @@ pub fn entry() -> u8 { 42 }
                 env = dict(RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item)
                 self.invoke("build", "-pclif_app@0.1", "--bin=clif_*", "--config", "unstable.allow-features=[]", **env)
                 self.invoke("build", "-pclif_*", "--config", "unstable.allow-features=[]", **env)
+                source = self.root.resolve().as_uri()
+                self.invoke("build", "-p", source + "#clif_app@0.1", "--config", "unstable.allow-features=[]", **env)
+                self.invoke("build", "--workspace", "--exclude=path+" + source + "/bare#0.1",
+                            "--config", "unstable.allow-features=[]", **env)
+                mismatch = self.invoke("build", "-p", source + "#clif_app@0.10", "--config",
+                                       "unstable.allow-features=[]", ok=False, **env)
+                self.assertEqual(mismatch.returncode, 101)
+                self.assertIn("did not match any packages", mismatch.stderr)
                 self.invoke("build", "-pc*i*_app", "--bin=cl?f_?pp", "--config", "unstable.allow-features=[]", **env)
                 self.invoke("build", "--workspace", "--exclude=b??e", "--config", "unstable.allow-features=[]", **env)
                 self.invoke("build", "-pcl[i-z]f_app", "--bin=cl[!o]f_a[p]p",
@@ -1731,6 +1757,18 @@ pub fn entry() -> u8 { 42 }
                                      ok=False, **env)
                 self.assertEqual(absent.returncode, 101)
                 self.assertIn("package ID specification `bare@0.10` did not match", absent.stderr)
+
+        # An ordinary dependency outside --no-deps metadata cannot pull
+        # in a binary artifact when bindeps is disabled.
+        manifest = self.root / "Cargo.toml"
+        original = manifest.read_text()
+        manifest.write_text(original.replace("[workspace]", '[workspace]\nexclude=["helper"]'))
+        for item in ("0", "1"):
+            with self.subTest(python=item, external=True):
+                tested = self.invoke("test", "-pclif_app@0.1", *policy, RUSTLE_ENGINE="auto",
+                                     RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item)
+                self.assertIn("smoke ... ok", tested.stdout)
+        manifest.write_text(original)
 
         # An artifact dependency of the helper can still select the bare
         # binary even when the harness explicitly names a hosted package.

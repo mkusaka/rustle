@@ -346,6 +346,7 @@ type WorkspaceProbe = (PathBuf, serde_json::Value);
 // the final rustc wrapper sees the binary. Preserve the single-Cargo fast
 // path for a conventional package with one default binary.
 fn bare_project(
+    config_bindeps: bool,
     flags: &[String],
     configs: &[&str],
     probe: &mut Option<WorkspaceProbe>,
@@ -361,8 +362,14 @@ fn bare_project(
     let bindeps = manifest_opt_in(flags, "bindeps")
         || configs
             .iter()
-            .any(|s| s.split_whitespace().collect::<String>() == "unstable.bindeps=true")
-        || var("CARGO_UNSTABLE_BINDEPS") == "true";
+            .rev()
+            .find_map(|s| {
+                let (name, value) = s.split_once('=')?;
+                (name.split_whitespace().collect::<String>() == "unstable.bindeps")
+                    .then(|| value.trim() == "true")
+            })
+            .or_else(|| env::var("CARGO_UNSTABLE_BINDEPS").ok().map(|v| v == "true"))
+            .unwrap_or(config_bindeps);
     // A single-file package may sit beside an unrelated src/main.rs.
     // Let Cargo identify its entry point before choosing the engine.
     if manifest.ends_with("Cargo.toml")
@@ -703,7 +710,42 @@ fn member_version(actual: &str, spec: &str) -> bool {
                 .is_some_and(|suffix| suffix.starts_with('.')))
 }
 
+// Cargo uses the final URL segment as the implicit package name.
+// Match only a source already present in metadata, without decoding paths.
+fn path_member<'a>(spec: &str, members: &'a [serde_json::Value]) -> Option<(&'a str, bool)> {
+    let spec = spec.strip_prefix("path+").unwrap_or(spec);
+    if !spec.starts_with("file://") {
+        return None;
+    }
+    let (source, fragment) = spec.split_once('#').unwrap_or((spec, ""));
+    let package = members.iter().find(|p| {
+        p["id"]
+            .as_str()
+            .and_then(|id| id.strip_prefix("path+"))
+            .and_then(|id| id.split_once('#'))
+            .is_some_and(|(url, _)| url == source)
+    })?;
+    let name = package["name"].as_str()?;
+    let implicit = source.rsplit('/').next()? == name;
+    let matched = if fragment == name {
+        true
+    } else if fragment.is_empty() {
+        implicit
+    } else {
+        let (named, version) = fragment
+            .split_once(['@', ':'])
+            .map_or((implicit, fragment), |(key, version)| {
+                (key == name, version)
+            });
+        named && member_version(package["version"].as_str()?, version)
+    };
+    Some((name, matched))
+}
+
 fn selector_needs_graph(spec: &str, members: &[serde_json::Value]) -> bool {
+    if path_member(spec, members).is_some() {
+        return false;
+    }
     spec.contains(['#', '/', '*', '?', '['])
         || spec.split_once(['@', ':']).is_some_and(|(name, _)| {
             !members
@@ -726,6 +768,8 @@ fn member_options<'a>(
                 *spec = package["name"]
                     .as_str()
                     .ok_or("missing Cargo package name")?;
+            } else if let Some((name, true)) = path_member(spec, members) {
+                *spec = name;
             } else if let Some((name, version)) = spec.split_once(['@', ':'])
                 && members.iter().any(|p| {
                     p["name"] == name
@@ -1187,8 +1231,7 @@ fn classify_bare(
                 .as_array()
                 .is_some_and(|deps| deps.iter().any(|dep| !dep["artifact"].is_null()))
         });
-    let scan_all =
-        (harnesses || declared) && may_build_artifact(members, selected, harnesses || bindeps);
+    let scan_all = declared && may_build_artifact(members, selected, bindeps);
     // Explicit unit tests and doctests have no CARGO_BIN_EXE_* dependencies.
     // Integration tests, benches and binary artifact edges still need Cargo.
     let direct = !bins.is_empty()
@@ -1198,7 +1241,7 @@ fn classify_bare(
         || flags
             .iter()
             .any(|f| matches!(f.as_str(), "--lib" | "--doc"));
-    if harnesses && direct && !(scan_all && declared) && !flags.iter().any(|f| harness_flag(f)) {
+    if harnesses && direct && !scan_all && !flags.iter().any(|f| harness_flag(f)) {
         return Ok(false);
     }
     // test and bench compile binary unit tests in test mode. Only
@@ -1251,7 +1294,7 @@ fn classify_bare(
         }
         // An artifact package outside the workspace is absent from
         // metadata --no-deps, including its entry source.
-        if !(scan_all && declared || possible()) {
+        if !(scan_all || possible()) {
             return Ok(false);
         }
         Some(build_roots(flags, &mut dependency_roles)?)
@@ -2558,7 +2601,7 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
     let explicit = cargo_targets(flags)?;
     let use_defaults = !explicit.0 && explicit.1.is_empty();
     // Even with --target, a changed Cargo config can move the build cache.
-    let defaults = if use_defaults || watching {
+    let defaults = if use_defaults || watching || automatic {
         target_config::defaults(
             &env::current_dir()?,
             &cargo_home,
@@ -2566,10 +2609,10 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
             watching.then_some(&mut config_files),
         )?
     } else {
-        Vec::new()
+        target_config::Defaults::default()
     };
     let (host_target, cross_targets) = if use_defaults {
-        configured_targets(&configs, defaults.iter().map(String::as_str))?
+        configured_targets(&configs, defaults.targets.iter().map(String::as_str))?
     } else {
         explicit
     };
@@ -2651,7 +2694,7 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
     let bare = automatic
         && !cross
         && matches!(action, "build" | "run" | "watch" | "test" | "bench")
-        && bare_project(flags, &configs, &mut probe, &mut mixed)?;
+        && bare_project(defaults.bindeps, flags, &configs, &mut probe, &mut mixed)?;
     let clif = requested == "cranelift" || (automatic && (!bare || mixed));
     let only = clif_only(clif)?
         || cross
@@ -3612,6 +3655,37 @@ mod tests {
         ));
         assert!(!super::member_version("1.23.4-beta.5+build", "1.23.4-beta"));
         assert!(super::member_version("1.23.4-beta", "1.23.4-beta"));
+    }
+
+    #[test]
+    fn local_package_urls() {
+        let members = [
+            serde_json::json!({
+                "id": "path+file:///example/guest#0.1.0", "name": "guest", "version": "0.1.0"
+            }),
+            serde_json::json!({
+                "id": "path+file:///example/tool#host@0.1.0", "name": "host", "version": "0.1.0"
+            }),
+        ];
+        for spec in [
+            "file:///example/guest",
+            "path+file:///example/guest#0.1",
+            "file:///example/guest#guest:0",
+        ] {
+            assert_eq!(super::path_member(spec, &members), Some(("guest", true)));
+        }
+        assert_eq!(
+            super::path_member("file:///example/tool#host@0.1", &members),
+            Some(("host", true))
+        );
+        for spec in [
+            "file:///example/tool",
+            "file:///example/tool#0.1",
+            "file:///example/tool#host@0.10",
+        ] {
+            assert_eq!(super::path_member(spec, &members), Some(("host", false)));
+        }
+        assert!(super::selector_needs_graph("file:///other/tool", &members));
     }
 
     #[test]

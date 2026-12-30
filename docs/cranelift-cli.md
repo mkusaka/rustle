@@ -675,13 +675,16 @@ exact package ID or package pattern matching a single member can resolve
 that member's target without a unit graph.
 In automatic mode, a separate bare binary in another member does not
 force a graph for an exact selection of a hosted package with ordinary
-workspace dependencies. For entry point detection Rustle also recognizes
+workspace or external dependencies. A local package URL such as `file:///work/app#client@0.1`
+can use this shortcut when its source matches Cargo metadata. For entry
+point detection Rustle also recognizes
 name patterns such as `-p 'hos?'`, `--exclude 'board-[0-9]'` and
 `--bin 'cli*tool*'`. Quote patterns to prevent expansion by the shell.
 Explicit unit tests and doctests can ignore unrelated
 binaries. Default test runs can do the same when the package has no
-integration tests or benchmarks. A harness or a build with `-Zbindeps` can still require
-Cargo's graph to identify binary artifacts in external dependencies.
+integration tests or benchmarks. Enabling `-Zbindeps` on the command line or
+`unstable.bindeps = true` in Cargo configuration can still require Cargo's
+graph to identify binary artifacts in external dependencies.
 
 If an offline vendor directory omits dev-dependencies, use
 `cargo rustle build --offline -Zavoid-dev-deps` or

@@ -159,7 +159,7 @@ def inline_targets(value):
     return result
 
 
-def project_targets(cwd, env, track=None):
+def project_targets(cwd, env, track=None, unstable=None):
     # Like Cargo, start in the invocation directory, even with --manifest-path.
     home = Path(env["CARGO_HOME"]) if env.get("CARGO_HOME") else Path.home() / ".cargo"
     paths = []
@@ -196,11 +196,14 @@ def project_targets(cwd, env, track=None):
                 table = tomllib.load(stream)
         except tomllib.TOMLDecodeError as exc:
             raise Error(f"invalid Cargo configuration in {path}") from exc
+        settings = table.get("unstable", {})
+        if unstable is not None and isinstance(settings, dict) and "bindeps" in settings:
+            unstable.setdefault("bindeps", settings["bindeps"])
         build = table.get("build", {})
         value = build.get("target") if isinstance(build, dict) else None
         if not selected and isinstance(value, str):
             targets = targets or [value]
-            if not track:
+            if not track and unstable is None:
                 return targets
             selected = True
         if not selected and isinstance(value, list):
@@ -272,7 +275,7 @@ def member_target(data, configured):
     return target if isinstance(target, str) and target else None
 
 
-def cargo_targets(flags, env, cwd=None, track=None, *, report=False):
+def cargo_targets(flags, env, cwd=None, track=None, *, report=False, unstable=None):
     targets = []
     omitted = False
     for index, arg in enumerate(flags):
@@ -288,9 +291,9 @@ def cargo_targets(flags, env, cwd=None, track=None, *, report=False):
         raise CargoUsageError("target was empty")
     if omitted and (not targets or report):
         raise CargoUsageError("missing argument to --target")
-    if targets and not track:
+    if targets and not track and unstable is None:
         return targets
-    defaults = project_targets(cwd or Path.cwd(), env, track)
+    defaults = project_targets(cwd or Path.cwd(), env, track, unstable)
     if targets:
         return targets
     targets = defaults
@@ -2023,7 +2026,27 @@ def build_roots(flags, env, *, harness=None):
 HARNESS_FLAGS = ("--all-targets", "--test", "--tests", "--bench", "--benches")
 
 
+def path_member(spec, members):
+    # Match only a URL already present in metadata, without decoding paths.
+    source, _, fragment = spec.removeprefix("path+").partition("#")
+    if not source.startswith("file://"):
+        return None
+    for p in members:
+        if p.get("id", "").partition("#")[0] != "path+" + source:
+            continue
+        name = p["name"]
+        if fragment == name or fragment.startswith((name + "@", name + ":")):
+            return fragment
+        # Cargo uses the final URL segment as the implicit package name.
+        if source.rsplit("/", 1)[-1] == name:
+            return name + "@" + fragment if fragment else name
+        return spec
+    return None
+
+
 def selector_needs_graph(spec, members):
+    if path_member(spec, members) is not None:
+        return False
     if any(c in spec for c in "#/*?["):
         return True
     if match := re.match(r"([^@:]+)[@:]", spec):
@@ -2078,7 +2101,8 @@ def member_options(flags, metadata, harness=None, *, platforms=False):
                     matches = [p["name"] for p in metadata["packages"] if name_match(spec, p["name"])]
                     if len(matches) == 1:
                         names[spec] = matches[0]
-            groups[key] = {names.get(value, value) for value in groups[key]}
+            values = (path_member(value, metadata["packages"]) or value for value in groups[key])
+            groups[key] = {names.get(value, value) for value in values}
         # Leave unmatched versions for Cargo's own package diagnostics.
         complex_selection = any(selector_needs_graph(value, metadata["packages"])
                                 for values in groups.values() for value in values)
@@ -2121,7 +2145,7 @@ def bare_executable(target, build_script):
     return "bin" in target.get("crate_types", ["bin"]) and bare_root([target["src_path"]], build_script=build_script)
 
 
-def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
+def classify_bare(metadata, flags, *, running=False, env=None, harness=None, config_bindeps=False):
     groups, complex_selection, glob, harness = member_options(flags, metadata, harness)
     workspace = bool({"--workspace", "--all"} & set(flags))
     resolved = host_units = None
@@ -2145,15 +2169,18 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
     defaults = not bins and not examples and "--bins" not in flags and "--examples" not in flags and not hosted
 
     # A package outside --no-deps metadata can itself require a binary.
-    bindeps = (manifest_opt_in(flags, "bindeps") or
-               (env if env is not None else os.environ).get("CARGO_UNSTABLE_BINDEPS") == "true" or
-               any("".join(c.split()) == "unstable.bindeps=true" for c in option_values(flags, "--config")))
+    setting = (env if env is not None else os.environ).get("CARGO_UNSTABLE_BINDEPS")
+    for config in option_values(flags, "--config"):
+        name, _, value = config.partition("=")
+        if "".join(name.split()) == "unstable.bindeps":
+            setting = value.strip()
+    bindeps = manifest_opt_in(flags, "bindeps") or (config_bindeps if setting is None else setting == "true")
     declared = bindeps or any(d.get("artifact") for p in metadata["packages"] for d in p.get("dependencies", ()))
-    scan_all = (harness or declared) and may_build_artifact(metadata["packages"], selected, external=bool(harness or bindeps))
+    scan_all = declared and may_build_artifact(metadata["packages"], selected, external=bindeps)
     # Explicit unit tests and doctests have no CARGO_BIN_EXE_* dependencies.
     # Integration tests, benches and binary artifact edges still need Cargo.
     direct = bins or examples or any(f in ("--lib", "--doc", "--bins", "--examples") for f in flags)
-    if (harness and direct and not (scan_all and declared)
+    if (harness and direct and not scan_all
             and not any(flag.partition("=")[0] in HARNESS_FLAGS for flag in flags)):
         return False, False
     # test and bench compile binary unit tests in test mode. Only
@@ -2189,7 +2216,7 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
         if (running and glob) or not metadata.get("workspace_root"):
             return False, False
         # Cargo omits external artifact packages from --no-deps metadata.
-        if not (scan_all and declared or possible()):
+        if not (scan_all or possible()):
             return False, False
         resolved, host_units, bare_artifact = build_roots(flags, env if env is not None else os.environ, harness=harness)
     members = [p for p in metadata.get("packages", []) if selected(p)]
@@ -2875,7 +2902,9 @@ def plan(command, args, env, watch_inputs=None, config_files=None, workspace=Non
                                  *(["--manifest-path", manifest] if manifest else []), *overrides,
                                  env=probe, cwd=install_dir))
 
-    targets = cargo_targets(flags, env, install_dir, record, report=command == "report")
+    unstable_settings = {}
+    targets = cargo_targets(flags, env, install_dir, record, report=command == "report",
+                            unstable=unstable_settings if not bridge and requested in ("", "auto") else None)
     explicit_target = bool(targets)
     requested_targets = {TARGET if t == "host-tuple" else t for t in targets}
     # Report targets select an existing cache. The package option only
@@ -2940,7 +2969,7 @@ def plan(command, args, env, watch_inputs=None, config_files=None, workspace=Non
         running = command == "run" or (command == "watch" and "--run" in flags)
         harness = "test" if retest else command if command in ("test", "bench") else None
         bare, mixed = classify_bare(project, flags, running=running, env=env,
-                                    harness=harness) if project else (False, False)
+                                    harness=harness, config_bindeps=unstable_settings.get("bindeps", False)) if project else (False, False)
         if not bare or mixed:
             requested = env["RUSTLE_ENGINE"] = "cranelift"
         else:

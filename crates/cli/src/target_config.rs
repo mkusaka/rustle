@@ -1,15 +1,21 @@
-//! Read just the target selection before choosing the engine and cache.
+//! Read target and artifact settings before choosing the engine and cache.
 //! Start at Cargo's invocation directory, even for --manifest-path. Cargo
 //! itself diagnoses malformed includes, incompatible types and cycles.
 use std::{collections::HashSet, fs, path::Path};
+
+#[derive(Default)]
+pub(super) struct Defaults {
+    pub targets: Vec<String>,
+    pub bindeps: bool,
+}
 
 pub(super) fn defaults(
     cwd: &Path,
     home: &Path,
     env_target: Option<String>,
     mut files: Option<&mut super::watch::ConfigFiles>,
-) -> super::Result<Vec<String>> {
-    let tracking = files.is_some();
+) -> super::Result<Defaults> {
+    let mut bindeps = None;
     let mut record = |path: &Path| {
         if let Some(files) = files.as_deref_mut() {
             files.record(path);
@@ -56,16 +62,19 @@ pub(super) fn defaults(
         let text = fs::read_to_string(&path)?;
         let table: toml::Table = toml::from_str(&text)
             .map_err(|_| format!("invalid Cargo configuration in {}", path.display()))?;
+        if bindeps.is_none() {
+            bindeps = table
+                .get("unstable")
+                .and_then(|u| u.get("bindeps"))
+                .and_then(toml::Value::as_bool);
+        }
         if !selected && let Some(value) = table.get("build").and_then(|b| b.get("target")) {
             if let Some(name) = value.as_str() {
                 if targets.is_empty() {
                     targets.push(name.to_owned());
                 }
-                if !tracking {
-                    break;
-                }
                 // A scalar settles target selection, but lower precedence
-                // files can still change build directories or runners.
+                // files can still change bindeps, build directories or runners.
                 selected = true;
             }
             if let Some(list) = value.as_array() {
@@ -84,7 +93,10 @@ pub(super) fn defaults(
             }
         }
     }
-    Ok(targets)
+    Ok(Defaults {
+        targets,
+        bindeps: bindeps.unwrap_or(false),
+    })
 }
 
 #[cfg(test)]
@@ -106,14 +118,14 @@ mod tests {
             local.join("cross.toml"),
             "build.target='aarch64-unknown-linux-gnu'",
         )?;
-        assert_eq!(defaults(&cwd, &home, None, None)?, [crate::ARM64]);
+        assert_eq!(defaults(&cwd, &home, None, None)?.targets, [crate::ARM64]);
         let mut files = crate::watch::ConfigFiles::default();
         assert_eq!(
-            defaults(&cwd, &home, None, Some(&mut files))?,
+            defaults(&cwd, &home, None, Some(&mut files))?.targets,
             [crate::ARM64]
         );
         assert_eq!(
-            defaults(&cwd, &home, Some(crate::TARGET.into()), None)?,
+            defaults(&cwd, &home, Some(crate::TARGET.into()), None)?.targets,
             [crate::TARGET]
         );
         fs::write(home.join("config.toml"), "build.target=['host-tuple']")?;
@@ -122,9 +134,20 @@ mod tests {
             "build.target=['aarch64-unknown-linux-gnu']",
         )?;
         assert_eq!(
-            defaults(&cwd, &home, Some(crate::RV64.into()), None)?,
+            defaults(&cwd, &home, Some(crate::RV64.into()), None)?.targets,
             [crate::RV64, crate::ARM64, "host-tuple"]
         );
+        fs::write(
+            local.join("config"),
+            "build.target='host-tuple'\ninclude=['deps.toml']",
+        )?;
+        fs::write(local.join("deps.toml"), "unstable.bindeps=true")?;
+        assert!(defaults(&cwd, &home, None, None)?.bindeps);
+        fs::write(
+            local.join("config"),
+            "unstable.bindeps=false\ninclude=['deps.toml']",
+        )?;
+        assert!(!defaults(&cwd, &home, None, None)?.bindeps);
         Ok(())
     }
 }
