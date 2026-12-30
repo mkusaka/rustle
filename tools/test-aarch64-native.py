@@ -77,7 +77,7 @@ def main(compiler, plugin):
                 compile("test-unreachable-input.rs", level, "--crate-type=lib", "--emit=obj",
                         "-Cpanic=" + panic, "-o", "divergent.o")
                 inspect(Path(directory) / "divergent.o", arm)
-            for source in ("test-host-asm.rs", "test-asm-unwind.rs", "test-va-list.rs", "test-const-pool.rs",
+            for source in ("test-aarch64-dit.rs", "test-host-asm.rs", "test-asm-unwind.rs", "test-va-list.rs", "test-const-pool.rs",
                            "test-const-index.rs", "test-pair-transmute.rs", "waker-clones.rs",
                            "test-atomic-contention.rs", "test-forward-fill.rs"):
                 if source == "test-forward-fill.rs" and level != "3":
@@ -85,7 +85,7 @@ def main(compiler, plugin):
                 compile(source, level, "-Cpanic=unwind", "-o", binary)
                 inspect(binary, arm)
                 subprocess.run([*runner, binary], check=True, timeout=60, cwd=directory)
-        print(f"Linux ARM64 verified 8 objects, {21 if runner else 19} Rust runs and 4 TLS interop runs " +
+        print(f"Linux ARM64 verified 8 objects, {23 if runner else 21} Rust runs and 4 TLS interop runs " +
               ("under QEMU" if runner else "on the native host"))
 
 
