@@ -57,16 +57,49 @@ fn reassigned(i: usize) -> u8 {
     a[i]
 }
 
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn lookup_byte(i: u8) -> u8 {
+    TABLE[usize::from(i)]
+}
+
+#[inline(never)]
+fn short(i: u8) -> u8 {
+    [3; 255][usize::from(i)]
+}
+
+#[inline(never)]
+fn dynamic(i: u8, slice: &[u8]) -> u8 {
+    slice[usize::from(i)]
+}
+
+#[inline(never)]
+fn wide(i: u16) -> u8 {
+    TABLE[usize::from(i)]
+}
+
+#[inline(never)]
+fn signed(i: i8) -> u8 {
+    TABLE[i as usize]
+}
+
 fn main() {
     for i in 0..256 {
         let v = (i as u8).wrapping_mul(13);
         assert_eq!(lookup(i), v);
+        assert_eq!(lookup_byte(i as u8), v);
         assert_eq!(independent(i), (v ^ 31, v ^ 127, v));
         assert_eq!(projected(i), v ^ 1);
         assert!(borrowed(i));
         assert_eq!(reassigned(i), if i % 2 == 1 { 15 } else { v });
     }
-    if std::env::args().len() > 1 {
-        std::hint::black_box(lookup(256));
-    }
+    let result = match std::env::args().nth(1).as_deref() {
+        Some("bounds") => lookup(256),
+        Some("short") => short(255),
+        Some("dynamic") => dynamic(255, std::hint::black_box(&TABLE[..255])),
+        Some("wide") => wide(256),
+        Some("signed") => signed(-1),
+        _ => return,
+    };
+    std::hint::black_box(result);
 }

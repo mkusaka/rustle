@@ -4,12 +4,28 @@ import sys
 
 path = Path(sys.argv[1]) / "src/base.rs"
 text = path.read_text()
-anchor = """                Rvalue::Use(ref operand, _) => {
+assignment = """                Rvalue::Use(ref operand, _) => {
                     let val = codegen_operand(fx, operand);
                     lval.write_cvalue(fx, val);"""
-if text.count(anchor) != 1:
+if text.count(assignment) != 1:
     raise SystemExit("Unexpected Cranelift operand assignment")
-path.write_text(text.replace(anchor, """                Rvalue::Use(ref operand, _) => {
+anchor = """                let cond = codegen_operand(fx, cond).load_scalar(fx);
+
+                let target = fx.get_block(*target);
+                let failure = fx.bcx.create_block();"""
+if text.count(anchor) != 1:
+    raise SystemExit("Unexpected Cranelift assertion lowering")
+text = text.replace(anchor, """                let cond = codegen_operand(fx, cond).load_scalar(fx);
+
+                let target = fx.get_block(*target);
+                if *expected && matches!(&**msg, AssertKind::BoundsCheck { .. })
+                    && rustle_proven_index(fx, cond)
+                {
+                    fx.bcx.ins().jump(target, &[]);
+                    continue;
+                }
+                let failure = fx.bcx.create_block();""")
+path.write_text(text.replace(assignment, """                Rvalue::Use(ref operand, _) => {
                     if let Operand::Constant(c) = operand
                         && matches!(dest_layout.ty.kind(), ty::Array(elem, _) if *elem == fx.tcx.types.u8)
                         && dest_layout.size.bytes() >= 32

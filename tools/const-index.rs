@@ -64,6 +64,48 @@ fn rustle_const_index<'tcx>(
     }
     let data = crate::constant::codegen_const_value(fx, val, ty);
     let Some((ptr, None)) = data.try_to_ptr() else { return false };
+    // The old local is an unreferenced, dedicated stack slot. Keep its
+    // index valid without reserving space for the unused table.
+    if fx.tcx.sess.opts.debuginfo == rustc_session::config::DebugInfo::None
+        && let Some(old) = lval.try_to_ptr()
+        && let (crate::pointer::PointerBase::Stack(slot), offset) = old.debug_base_and_offset()
+        && i64::from(offset) == 0
+        && u64::from(fx.bcx.func.sized_stack_slots[slot].size) == alloc.size().bytes()
+    {
+        fx.bcx.func.sized_stack_slots[slot].size = 0;
+    }
     fx.local_map[dest.local] = CPlace::for_ptr(ptr, lval.layout());
     true
+}
+
+// Only the SSA value feeding this exact unsigned comparison is relevant.
+// A zero extension of N bits cannot reach an unsigned length of 2^N.
+#[allow(rustc::bad_opt_access)]
+fn rustle_proven_index(fx: &FunctionCx<'_, '_, '_>, cond: Value) -> bool {
+    use cranelift_codegen::ir::{InstructionData as Data, Opcode, ValueDef};
+    if !matches!(fx.tcx.sess.opts.optimize,
+        rustc_session::config::OptLevel::More | rustc_session::config::OptLevel::Aggressive)
+        || fx.tcx.sess.opts.cg.no_prepopulate_passes
+    {
+        return false;
+    }
+    let dfg = &fx.bcx.func.dfg;
+    let producer = |v| match dfg.value_def(dfg.resolve_aliases(v)) {
+        ValueDef::Result(inst, 0) => Some(&dfg.insts[inst]),
+        _ => None,
+    };
+    let Some(Data::IntCompare {
+        opcode: Opcode::Icmp,
+        cond: IntCC::UnsignedLessThan,
+        args: [index, length],
+    }) = producer(cond) else { return false };
+    let Some(Data::Unary { opcode: Opcode::Uextend, arg }) = producer(*index) else {
+        return false;
+    };
+    let Some(Data::UnaryImm { opcode: Opcode::Iconst, imm }) = producer(*length) else {
+        return false;
+    };
+    dfg.value_type(*length) == types::I64
+        && dfg.value_type(*arg) == types::I8
+        && imm.bits() >= 256
 }

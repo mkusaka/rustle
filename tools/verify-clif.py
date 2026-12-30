@@ -69,13 +69,17 @@ with tempfile.TemporaryDirectory() as directory:
                   tools / source, "-o", binary)
             subprocess.run([binary], env=env, check=True, timeout=30)
             if source == "test-const-index.rs":
-                panic = subprocess.run([binary, "bounds"], env=env, capture_output=True, timeout=30)
-                if panic.returncode == 0 or b"index out of bounds" not in panic.stderr:
-                    raise SystemExit("Byte-table lookup lost its bounds check")
-                code = subprocess.check_output(["objdump", "-d", "--disassemble=lookup", binary],
-                                               text=True, env=env)
-                if "<lookup>:" not in code or (level == "3" and "memcpy" in code):
-                    raise SystemExit("Missing lookup or redundant optimized byte-table copy")
+                for case in ("bounds", "short", "dynamic", "wide", "signed"):
+                    panic = subprocess.run([binary, case], env=env, capture_output=True, timeout=30)
+                    if panic.returncode == 0 or b"index out of bounds" not in panic.stderr:
+                        raise SystemExit(f"Byte-table lookup lost its bounds check for {case}")
+                for name in ("lookup", "lookup_byte"):
+                    code = subprocess.check_output(["objdump", "-d", "--disassemble=" + name, binary],
+                                                   text=True, env=env)
+                    if f"<{name}>:" not in code or (level == "3" and "memcpy" in code):
+                        raise SystemExit("Missing lookup or redundant optimized byte-table copy")
+                    if level == "3" and name == "lookup_byte" and "call" in code:
+                        raise SystemExit("Unnecessary failure path for a byte indexing 256 entries")
             if source == "test-const-pool.rs":
                 symbols = subprocess.check_output(["gcc-nm", "--defined-only", binary],
                                                   text=True, env=env)
