@@ -518,6 +518,22 @@ class WorkspaceSelection(unittest.TestCase):
             self.assertTrue(bare(data, flags))
             self.assertFalse(bare(data, [*flags, "--exclude=bare"]))
 
+    def test_bare_member_does_not_force_unrelated_hosted_graph(self):
+        classify = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["classify_bare"]
+        with tempfile.TemporaryDirectory() as tmp:
+            packages = []
+            for name in ("bare", "host"):
+                src = Path(tmp) / f"{name}.rs"
+                src.write_text("#![no_main]" if name == "bare" else "fn main() {}")
+                packages.append({"name": name, "version": "0.1.0", "id": name,
+                                 "targets": [{"kind": ["bin"], "name": name, "src_path": str(src)}]})
+            data = {"packages": packages, "workspace_root": tmp, "workspace_default_members": ["host"]}
+            for flags in (["-p", "host@0.1.0"], ["--package=host:0.1"], ["--workspace", "--exclude=bare@0"],
+                          ["-phost@0.1", "--bin=h*"]):
+                for harness in (None, "test"):
+                    self.assertEqual(classify(data, flags, harness=harness), (False, False))
+            self.assertEqual(classify(data, ["-pbare:0.1"], running=True), (True, False))
+
     def test_aggregate_package_and_target_selection(self):
         bare = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["bare_project"]
         with tempfile.TemporaryDirectory() as tmp:
@@ -1505,6 +1521,28 @@ pub fn entry() -> u8 { 42 }
                     message = ("cannot produce a Rustle entry binary" if mixed else
                                "requires the Cranelift engine")
                     self.assertIn(message, result.stderr)
+
+    def test_auto_hosted_member_with_restricted_unstable_features(self):
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[workspace]\nmembers=["bare"]\n')
+        member = self.root / "bare"
+        (member / "src").mkdir(parents=True)
+        (member / "Cargo.toml").write_text(
+            '[package]\nname="bare"\nversion="0.1.0"\nedition="2021"\n')
+        (member / "src/main.rs").write_text("#![no_main]")
+        (self.root / "src/main.rs").write_text('fn main() { println!("ok"); }\n#[test] fn smoke() {}')
+        # The stock Cranelift component needs panic-abort-tests, but
+        # Cargo's unstable-options must remain disabled.
+        for item, selection in (("0", ["-pclif_app@0.1"]), ("1", ["--workspace", "--exclude=bare:0.1"])):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item)
+                self.invoke("build", "-pclif_app@0.1", "--bin=clif_*", "--config", "unstable.allow-features=[]", **env)
+                policy = ["--config", 'unstable.allow-features=["panic-abort-tests"]']
+                ran = self.invoke("run", "-p", "clif_app@0.1.0", *policy, **env)
+                self.assertEqual(ran.stdout.strip(), "ok")
+                tested = self.invoke("test", *selection, *policy, **env)
+                self.assertIn("smoke ... ok", tested.stdout)
 
     def test_versioned_run_keeps_default_binary(self):
         self.require_clif()

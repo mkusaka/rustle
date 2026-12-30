@@ -1874,23 +1874,7 @@ def workspace_platforms(action, flags, env, metadata, targets):
     if not overrides:
         return []
 
-    groups, complex_selection, glob, _ = selection_options(flags)
-    # Cargo permits omitting build metadata but requires an exact pre-release tag.
-    if complex_selection and not glob:
-        names = {}
-        for package in metadata["packages"]:
-            name = package["name"]
-            names[package["id"]] = name
-            if version := package.get("version"):
-                release = version.partition("+")[0]
-                versions = {version, release}
-                if "-" not in release:
-                    versions.update((release.split(".")[0], release.rsplit(".", 1)[0]))
-                for spec in versions:
-                    names[f"{name}@{spec}"] = names[f"{name}:{spec}"] = name
-        for key in ("--package", "--exclude"):
-            groups[key] = {names.get(value, value) for value in groups[key]}
-        complex_selection = any(c in value for values in groups.values() for value in values for c in "@:#/")
+    groups, complex_selection, _, _ = member_options(flags, metadata)
     if complex_selection:
         # Use Cargo's package spec and glob resolution. The pinned Cargo
         # cannot run the run subcommand with --unit-graph.
@@ -1943,6 +1927,13 @@ def build_roots(flags, env, *, harness=None):
     return roots, host_units
 
 
+HARNESS_FLAGS = ("--all-targets", "--test", "--tests", "--bench", "--benches")
+
+
+def complex_selector(spec):
+    return any(c in spec for c in "@:#/*?[")
+
+
 def selection_options(flags, harness=None):
     complex_selection = glob = False
     groups = {key: set() for key in ("--package", "--exclude", "--bin", "--example")}
@@ -1952,7 +1943,7 @@ def selection_options(flags, harness=None):
             key, inline, value = "--package", short[1], short[1].removeprefix("=")
         else:
             key, inline, value = arg.partition("=")
-        if key in ("--all-targets", "--test", "--tests", "--bench", "--benches"):
+        if key in HARNESS_FLAGS:
             harness = harness or "build"
         if key not in groups:
             continue
@@ -1961,30 +1952,37 @@ def selection_options(flags, harness=None):
             if value is None:
                 raise Error("missing argument to " + key)
         glob |= any(c in value for c in "*?[")
-        complex_selection |= glob or any(c in value for c in "@:#/")
+        complex_selection |= complex_selector(value)
         groups[key].add(value)
     return groups, complex_selection, glob, harness
 
 
-def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
+def member_options(flags, metadata, harness=None):
     groups, complex_selection, glob, harness = selection_options(flags, harness)
+    # Cargo permits omitting build metadata but requires an exact pre-release tag.
+    if complex_selection:
+        names = {}
+        for package in metadata["packages"]:
+            name = package["name"]
+            if "id" in package:
+                names[package["id"]] = name
+            if version := package.get("version"):
+                release = version.partition("+")[0]
+                versions = {version, release}
+                if "-" not in release:
+                    versions.update((release.split(".")[0], release.rsplit(".", 1)[0]))
+                for spec in versions:
+                    names[f"{name}@{spec}"] = names[f"{name}:{spec}"] = name
+        for key in ("--package", "--exclude"):
+            groups[key] = {names.get(value, value) for value in groups[key]}
+        complex_selection = any(complex_selector(value) for values in groups.values() for value in values)
+    return groups, complex_selection, glob, harness
 
-    def possible():
-        return any(t["kind"][0] in ("bin", "example") and bare_root([t["src_path"]], build_script=False)
-                   for p in metadata["packages"] for t in p["targets"])
 
-    resolved = host_units = None
-    if complex_selection or harness:
-        if (running and glob) or not metadata.get("workspace_root"):
-            return False, False
-        if not possible():
-            return False, False
-        resolved, host_units = build_roots(flags, env if env is not None else os.environ, harness=harness)
+def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
+    groups, complex_selection, glob, harness = member_options(flags, metadata, harness)
     workspace = bool({"--workspace", "--all"} & set(flags))
-    bins, examples = groups["--bin"], groups["--example"]
-    include_dev = bool(examples) or "--examples" in flags
-    hosted = bool(harness) or "--lib" in flags
-    defaults = not bins and not examples and "--bins" not in flags and "--examples" not in flags and not hosted
+    resolved = host_units = None
 
     def selected(package):
         if resolved is not None:
@@ -1995,9 +1993,28 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
             return package["name"] in groups["--package"]
         return package["id"] in metadata["workspace_default_members"]
 
+    # A test can build unselected binary artifacts through dependencies.
+    def possible():
+        patterns = any(map(complex_selector, groups["--package"] | groups["--exclude"]))
+        scan_all = patterns or (harness and any(
+            selected(p) and p.get("dependencies") for p in metadata["packages"]))
+        return any(t["kind"][0] in ("bin", "example") and bare_root([t["src_path"]], build_script=False)
+                   for p in metadata["packages"] if scan_all or selected(p) for t in p["targets"])
+
+    if complex_selection or harness:
+        if (running and glob) or not metadata.get("workspace_root"):
+            return False, False
+        if not possible():
+            return False, False
+        resolved, host_units = build_roots(flags, env if env is not None else os.environ, harness=harness)
+    bins, examples = groups["--bin"], groups["--example"]
+    include_dev = bool(examples) or "--examples" in flags
+    hosted = bool(harness) or "--lib" in flags
+    defaults = not bins and not examples and "--bins" not in flags and "--examples" not in flags and not hosted
+
     members = [p for p in metadata.get("packages", []) if selected(p)]
-    # A versioned run resolves package IDs via Cargo, then uses run's
-    # default-run and ambiguity rules instead of build's target roots.
+    # A run uses its own default-run and ambiguity rules even when
+    # Cargo resolved the package IDs in a build graph.
     if running:
         resolved = None
     choices = [p["default_run"] for p in members if p.get("default_run")] if running and defaults else []
@@ -2821,7 +2838,7 @@ def plan(command, args, env, watch_inputs=None, config_files=None, workspace=Non
             profile = "bench"
         if profile and env.get(f"CARGO_PROFILE_{profile.upper().replace('-', '_')}_PANIC") == "unwind":
             raise Error("Cranelift abort mode conflicts with panic=unwind")
-        if testing or clif_build:
+        if testing or (clif_build and any(arg.partition("=")[0] in HARNESS_FLAGS for arg in flags)):
             flags.append("-Zpanic-abort-tests")
     cargo = env.get("CARGO") or "cargo"
     if env.get("RUSTLE_OHM_HYBRID") == "1" or env.get("RUSTLE_OHM_MIR") == "1":

@@ -661,10 +661,15 @@ the `[unstable]` table of a `--config` file.
 To restrict unstable Cargo and Rust features in CI, pass
 `--config 'unstable.allow-features=["bindeps","trait_alias"]'` or set
 `allow-features` in the `[unstable]` table of a configuration file.
-An empty array denies all unstable features. Include `unstable-options`
+An empty array denies all unstable features. With stock Cranelift,
+include `panic-abort-tests` for test and benchmark harnesses.
+Ordinary builds do not require it. Include `unstable-options`
 when requesting Cargo's experimental options or a unit graph. In a
 workspace using `per-package-target`, use the member name, matching version
 or exact package ID to avoid a unit graph for target selection.
+In automatic mode, a separate bare binary in another member does not
+force a graph for an exact selection of a dependency-free hosted package.
+A harness with dependencies may still need Cargo to identify binary artifacts.
 
 If an offline vendor directory omits dev-dependencies, use
 `cargo rustle build --offline -Zavoid-dev-deps` or

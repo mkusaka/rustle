@@ -603,6 +603,45 @@ fn member_version(actual: &str, spec: &str) -> bool {
                 .is_some_and(|suffix| suffix.starts_with('.')))
 }
 
+fn complex_selector(spec: &str) -> bool {
+    spec.contains(['@', ':', '#', '/', '*', '?', '['])
+}
+
+fn member_options<'a>(
+    flags: &'a [String],
+    members: &'a [serde_json::Value],
+) -> Result<SelectionOptions<'a>> {
+    let mut options = selection_options(flags)?;
+    // Cargo metadata gives exact package IDs, names and versions. A unit
+    // graph would also require permission for unstable-options.
+    if options.complex {
+        for spec in options.packages.iter_mut().chain(&mut options.exclusions) {
+            if let Some(package) = members.iter().find(|p| p["id"] == *spec) {
+                *spec = package["name"]
+                    .as_str()
+                    .ok_or("missing Cargo package name")?;
+            } else if let Some((name, version)) = spec.split_once(['@', ':'])
+                && members.iter().any(|p| {
+                    p["name"] == name
+                        && p["version"]
+                            .as_str()
+                            .is_some_and(|actual| member_version(actual, version))
+                })
+            {
+                *spec = name;
+            }
+        }
+        options.complex = options
+            .packages
+            .iter()
+            .chain(&options.exclusions)
+            .chain(&options.bins)
+            .chain(&options.examples)
+            .any(|s| complex_selector(s));
+    }
+    Ok(options)
+}
+
 // Resolve exact Cargo roots, including package specs, exclusions, workspace
 // default members and forced targets. An ordinary workspace needs no graph.
 fn workspace_platforms(
@@ -664,34 +703,7 @@ fn workspace_platforms(
         return Ok(platforms);
     }
     // A report's -p filters diagnostics without selecting build roots.
-    let mut options = selection_options(if action == "report" { &[] } else { flags })?;
-    // Cargo metadata gives exact package IDs, names and versions. A unit
-    // graph would also require permission for unstable-options.
-    if options.complex && !options.glob {
-        for spec in options.packages.iter_mut().chain(&mut options.exclusions) {
-            if let Some(package) = members.iter().find(|p| p["id"] == *spec) {
-                *spec = package["name"]
-                    .as_str()
-                    .ok_or("missing Cargo package name")?;
-            } else if let Some((name, version)) = spec.split_once(['@', ':'])
-                && members.iter().any(|p| {
-                    p["name"] == name
-                        && p["version"]
-                            .as_str()
-                            .is_some_and(|actual| member_version(actual, version))
-                })
-            {
-                *spec = name;
-            }
-        }
-        options.complex = options
-            .packages
-            .iter()
-            .chain(&options.exclusions)
-            .chain(&options.bins)
-            .chain(&options.examples)
-            .any(|s| s.contains(['@', ':', '#', '/']));
-    }
+    let options = member_options(if action == "report" { &[] } else { flags }, members)?;
     if !options.complex {
         // Exact names and default members need only metadata --no-deps.
         for package in members {
@@ -856,7 +868,7 @@ fn selection_options(flags: &[String]) -> Result<SelectionOptions<'_>> {
                 .as_str(),
         };
         glob |= value.contains(['*', '?', '[']);
-        complex |= glob || value.contains(['@', ':', '#', '/']);
+        complex |= complex_selector(value);
         names.push(value);
     }
     Ok(SelectionOptions {
@@ -872,6 +884,9 @@ fn selection_options(flags: &[String]) -> Result<SelectionOptions<'_>> {
 }
 
 fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -> Result<bool> {
+    let members = data["packages"]
+        .as_array()
+        .ok_or("missing Cargo packages")?;
     let SelectionOptions {
         packages,
         exclusions,
@@ -881,19 +896,45 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
         all_bins,
         complex,
         glob,
-    } = selection_options(flags)?;
+    } = member_options(flags, members)?;
     let running = matches!(flags.first().map(String::as_str), Some("run" | "r"))
         || flags.iter().any(|arg| arg == "--run");
     // A build can select multiple package and target patterns. Compare the
     // exact roots, including their package IDs, to avoid a Cartesian product.
-    // For versioned runs, only use the graph for package membership.
+    // When a run needs the graph, use it only for package membership.
     // Cargo run rejects globs and applies its own default-run rules.
-    // Hosted workspaces do not need the nightly unit graph query.
+    let selected = |p: &serde_json::Value| {
+        let name = p["name"].as_str().unwrap_or_default();
+        if all {
+            !exclusions.contains(&name)
+        } else if !packages.is_empty() {
+            packages.contains(&name)
+        } else {
+            data["workspace_default_members"]
+                .as_array()
+                .is_some_and(|ids| ids.contains(&p["id"]))
+        }
+    };
+    let mut host_units = None;
+    let harnesses = harness_action(flags).is_some();
+    // Test harnesses may pull in unselected binary artifacts through
+    // dependencies. Otherwise an unrelated bare member cannot affect them.
+    // A target pattern cannot expand the set of selected packages.
+    let scan_all = packages
+        .iter()
+        .chain(&exclusions)
+        .any(|s| complex_selector(s))
+        || (harnesses
+            && members.iter().any(|p| {
+                selected(p)
+                    && p["dependencies"]
+                        .as_array()
+                        .is_some_and(|deps| !deps.is_empty())
+            }));
     let possible = || {
-        data["packages"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        members
+            .iter()
+            .filter(|p| scan_all || selected(p))
             .flat_map(|p| p["targets"].as_array().into_iter().flatten())
             .any(|target| {
                 matches!(target["kind"][0].as_str(), Some("bin" | "example"))
@@ -902,8 +943,6 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
                         .is_some_and(|s| bare_file(Path::new(s), false))
             })
     };
-    let mut host_units = None;
-    let harnesses = harness_action(flags).is_some();
     let resolved = if complex || harnesses {
         if (running && glob)
             || !matches!(
@@ -924,25 +963,12 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
     let include_dev = all_examples || !examples.is_empty();
     let mut hosted = harnesses || flags.iter().any(|flag| flag == "--lib");
     let defaults = bins.is_empty() && examples.is_empty() && !all_bins && !all_examples && !hosted;
-    let members = data["packages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|p| {
-            if let Some(units) = &resolved {
-                return units.iter().any(|unit| unit["pkg_id"] == p["id"]);
-            }
-            let name = p["name"].as_str().unwrap_or_default();
-            if all {
-                !exclusions.contains(&name)
-            } else if !packages.is_empty() {
-                packages.contains(&name)
-            } else {
-                data["workspace_default_members"]
-                    .as_array()
-                    .is_some_and(|ids| ids.contains(&p["id"]))
-            }
-        });
+    let members = members.iter().filter(|p| {
+        if let Some(units) = &resolved {
+            return units.iter().any(|unit| unit["pkg_id"] == p["id"]);
+        }
+        selected(p)
+    });
     // Cargo chooses a single default-run across all selected packages.
     // Leave ambiguous runs to Cargo for the normal selection diagnostic.
     let default_run = if running && defaults {
@@ -2903,7 +2929,9 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
                 return Err("Cranelift abort mode conflicts with panic=unwind".into());
             }
         }
-        if testing || clif_build {
+        // Cargo's unstable switch is only needed for harnesses. A normal
+        // build may intentionally deny all unstable Cargo features.
+        if testing || (clif_build && harness_action(flags).is_some()) {
             cmd.arg("-Zpanic-abort-tests");
         }
     }
@@ -3289,7 +3317,10 @@ mod tests {
             assert!(super::member_version("1.23.4+build", spec));
         }
         assert!(!super::member_version("1.23.4+build", "1.23.4+other"));
-        assert!(super::member_version("1.23.4-beta.5+build", "1.23.4-beta.5"));
+        assert!(super::member_version(
+            "1.23.4-beta.5+build",
+            "1.23.4-beta.5"
+        ));
         assert!(!super::member_version("1.23.4-beta.5+build", "1.23.4-beta"));
         assert!(super::member_version("1.23.4-beta", "1.23.4-beta"));
     }
@@ -3863,6 +3894,11 @@ mod tests {
             "host",
             "--exclude=other"
         ])?);
+        assert!(!selection(&["build", "-p", "host@0.1.0"])?);
+        assert!(!selection(&["build", "-phost@0.1", "--bin=h*"])?);
+        assert!(!selection(&["test", "-p", "host"])?);
+        assert!(!selection(&["test", "--workspace", "--exclude=bare:0.1"])?);
+        assert!(selection(&["run", "-p", "bare:0.1"])?);
         assert!(selection(&["-vpbare"])?);
         let bare = data["packages"]
             .as_array_mut()
