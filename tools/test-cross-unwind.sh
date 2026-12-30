@@ -2,10 +2,11 @@
 # Check cleanup and panic payloads across Rust frames and a thread boundary.
 set -euo pipefail
 plugin=$(realpath -e "${1:?expected a Cranelift plugin path}")
-case "${2:?expected aarch64 or riscv64}" in
+case "${2:?expected aarch64, riscv64 or s390x}" in
     aarch64) target=aarch64-unknown-linux-gnu ;;
     riscv64) target=riscv64gc-unknown-linux-gnu ;;
-    *) echo 'expected aarch64 or riscv64' >&2; exit 2 ;;
+    s390x) target=s390x-unknown-linux-gnu ;;
+    *) echo 'expected aarch64, riscv64 or s390x' >&2; exit 2 ;;
 esac
 arch=$2
 root=$(rustc +nightly-2026-11-13 --print sysroot)
@@ -31,6 +32,14 @@ for backend in llvm "$plugin"; do
             -Clink-arg=-fuse-ld=bfd "-Zcodegen-backend=$backend" "-Copt-level=$level" \
             "$(dirname "$0")/test-cross-labels.rs" -o "$work/labels"
         timeout 60 "qemu-$arch" -L "${QEMU_LD_PREFIX:-/usr/$arch-linux-gnu}" "$work/labels"
+        if [[ $arch == s390x ]]; then
+            "$root/bin/rustc" --edition=2024 --target "$target" "-Clinker=$arch-linux-gnu-gcc" \
+                -Clink-arg=-fuse-ld=bfd "-Zcodegen-backend=$backend" "-Copt-level=$level" \
+                "$(dirname "$0")/test-s390x-asm.rs" -o "$work/facilities"
+            timeout 60 "qemu-$arch" -L "${QEMU_LD_PREFIX:-/usr/$arch-linux-gnu}" \
+                "$work/facilities" >"$work/facilities.$level.${backend##*/}"
+            cmp "$work/facilities.$level.llvm" "$work/facilities.$level.${backend##*/}"
+        fi
         echo "$arch ${backend##*/} opt-level=$level unwind and asm labels passed"
     done
 done

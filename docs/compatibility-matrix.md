@@ -634,6 +634,14 @@ retries failed read-modify-write operations with the observed pair.
 This probe links
 prebuilt target libraries and does not establish LLVM independence.
 
+Run `bash tools/test-cross-unwind.sh "$plugin" s390x` with the same
+toolchain. This checks the unsigned unwind reason code against a local
+personality definition, panic payloads and cleanup across threads. The
+assembly probes compare the STFLE facility list with LLVM and exercise
+branch labels, narrow integers and floating-point registers at O0 and O3.
+The s390x inline assembly wrapper supports scalar GPRs and FPRs on GNU
+Linux. Vector registers and unwinding through the template are unsupported.
+
 Run `python3 tools/test-x64-aggregate.py "$root/bin/rustc" "$plugin"`
 with Unicorn to exercise C aggregate calls and returns on Linux,
 Darwin and Windows. On Darwin, x86-64 C calls use a local

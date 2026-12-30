@@ -26,7 +26,7 @@ for script in (
     "integer-intrinsics", "black-box", "tail-calls", "sysv-stack", "const-pool", "const-index",
     "codegen-options", "mcount", "emit-obj", "stack-protector", "stack-sizes", "patchable-entry",
     "function-sections", "pair-transmute", "vectorcall", "simd-views", "slice-debug", "cf-return", "jump-tables", "retag", "gnu-as", "return-thunk", "retpoline", "lto", "split-dwarf", "debug-locals", "asm-frame", "native-coverage", "native-pgo",
-    "xray-stage", "unwind-tables", "visibility", "odr", "available", "emutls", "debug-profile", "interrupt", "large-model", "forward-fill", "asan", "big-stack", "nostd-memory", "eii", "elf-osabi", "riscv", "cross-abi", "apple-x86", "cross-features", "aarch64-varargs", "aarch64-va-list", "win64-lanes", "aarch64-lanes", "pauth", "import-stubs",
+    "xray-stage", "unwind-tables", "visibility", "odr", "available", "emutls", "debug-profile", "interrupt", "large-model", "forward-fill", "asan", "big-stack", "nostd-memory", "eii", "elf-osabi", "riscv", "cross-abi", "apple-x86", "cross-features", "aarch64-varargs", "aarch64-va-list", "win64-lanes", "aarch64-lanes", "pauth", "import-stubs", "s390x-asm",
 ):
     extra = [ohm] if ohm in sys.argv[1:] and script in ("cf-return", "retag", "pauth") else []
     subprocess.run([sys.executable, Path(__file__).with_name(script + ".py"), *args, *extra],

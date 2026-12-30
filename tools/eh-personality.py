@@ -99,4 +99,13 @@ replace(anchor, """                let mut personality_i32 = AbiParam::new(types
                     personality_i32 = personality_i32.sext();
                 }
 """ + anchor)
+# The nonnegative C enum _Unwind_Reason_Code is zero-extended on
+# s390x, unlike the signed version and action arguments.
+replace("returns: vec![personality_i32]", """returns: vec![
+                                if module.isa().triple().architecture == target_lexicon::Architecture::S390x {
+                                    AbiParam::new(types::I32).uext()
+                                } else {
+                                    personality_i32
+                                },
+                            ]""")
 source.write_text(text)

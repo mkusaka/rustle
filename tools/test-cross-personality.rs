@@ -8,8 +8,8 @@ pub unsafe extern "C" fn rust_eh_personality(
     class: u64,
     exception: *mut (),
     context: *mut (),
-) -> i32 {
-    version + actions + class as i32 + i32::from(exception == context)
+) -> u32 {
+    (version + actions + class as i32 + i32::from(exception == context)) as u32
 }
 
 struct Guard;
