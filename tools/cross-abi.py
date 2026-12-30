@@ -113,6 +113,67 @@ if "use crate::compiler_builtins::CMP_RESULT_TY;" in text:
             };
 """ + anchor + tail.replace("CMP_RESULT_TY", "cmp_result_ty"))
 
+# The freestanding AArch64 targets have no libm. Scalar Rust round,
+# simd_round and direct round intrinsics all reach this libcall site.
+after("abi/mod.rs", "        // FIXME any way to reuse the abi adjustment code in rustc_target?", """
+        if matches!(name, "roundevenf" | "roundeven") && crate::rustle_aarch64_fp_abi(self.tcx.sess) {
+            return Cow::Owned(vec![self.bcx.ins().nearest(args[0])]);
+        }
+        if matches!(name, "roundf" | "round") && crate::rustle_aarch64_fp_abi(self.tcx.sess) {
+            let x = args[0];
+            let (zero, half, one) = if name == "roundf" {
+                (self.bcx.ins().f32const(0.0), self.bcx.ins().f32const(0.5), self.bcx.ins().f32const(1.0))
+            } else {
+                (self.bcx.ins().f64const(0.0), self.bcx.ins().f64const(0.5), self.bcx.ins().f64const(1.0))
+            };
+            // Both subtraction and the final signed increment are exact.
+            // Adding 0.5 first would round the predecessor of 0.5 to 1.
+            // Mask integral and unordered operands before subtraction so
+            // infinities never produce inf - inf.
+            let whole = self.bcx.ins().trunc(x);
+            let fractional = self.bcx.ins().fcmp(FloatCC::OrderedNotEqual, x, whole);
+            let a = self.bcx.ins().select(fractional, x, zero);
+            let b = self.bcx.ins().select(fractional, whole, zero);
+            let tail = self.bcx.ins().fsub(a, b);
+            let tail = self.bcx.ins().fabs(tail);
+            let away = self.bcx.ins().fcmp(FloatCC::GreaterThanOrEqual, tail, half);
+            let step = self.bcx.ins().select(away, one, zero);
+            let step = self.bcx.ins().fcopysign(step, x);
+            return Cow::Owned(vec![self.bcx.ins().fadd(whole, step)]);
+        }""")
+
+# Core's fallback bodies are unavailable in freestanding no_core crates.
+# Keep fabs bitwise, and use the direct half FMA helper to avoid rounding
+# the multiply or narrowing an intermediate result through binary32.
+after("intrinsics/mod.rs", "                (sym::fabs, F32 | F64) => Codegen(fx.bcx.ins().fabs(x)),", """
+                (sym::fabs, F16) if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => {
+                    let bits = codegen_bitcast(fx, types::I16, x);
+                    let mask = fx.bcx.ins().iconst(types::I16, 0x7fff);
+                    let bits = fx.bcx.ins().band(bits, mask);
+                    Codegen(codegen_bitcast(fx, types::F16, bits))
+                }
+                (sym::sqrt | sym::floor | sym::ceil | sym::trunc | sym::round | sym::round_ties_even, F16)
+                    if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => {
+                    Codegen(codegen_f16_f128::maybe_with_f16_to_f32(fx, x, |fx, value| {
+                        match intrinsic {
+                            sym::sqrt => fx.bcx.ins().sqrt(value),
+                            sym::floor => fx.bcx.ins().floor(value),
+                            sym::ceil => fx.bcx.ins().ceil(value),
+                            sym::trunc => fx.bcx.ins().trunc(value),
+                            sym::round_ties_even => fx.bcx.ins().nearest(value),
+                            sym::round => {
+                                let param = AbiParam::new(types::F32);
+                                fx.lib_call("roundf", vec![param], vec![param], &[value])[0]
+                            }
+                            _ => unreachable!(),
+                        }
+                    }))
+                }""")
+after("intrinsics/mod.rs", "                (sym::fma, F128) => Fallback(\"fmaf128\"),", """
+                (sym::fma | sym::fmuladd, F16) if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => {
+                    Codegen(codegen_f16_f128::fma_f16(fx, x, y, z))
+                }""")
+
 # AArch64 and RV64 Linux musl provide binary128 math through long double.
 # Leave operations supplied by compiler-builtins (e.g. sqrtf128 and
 # roundevenf128) untouched. This only changes compiler-generated libcalls.

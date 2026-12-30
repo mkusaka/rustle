@@ -1269,6 +1269,25 @@ and plugin paths to check all 65,536 half encodings on bare metal at O3
 and test both signs at and immediately around each finite rounding
 boundary for both source precisions.
 
+### AArch64 floating-point rounding
+
+On the supported hard-float targets, Rustle lowers `round` to truncation,
+an exact fractional comparison and a signed increment. This avoids a
+libm dependency and handles the predecessor of 0.5, which would round
+incorrectly if 0.5 were added first. SIMD ties-to-even rounding uses
+the nearest-integer instruction. Operations that consult the current
+rounding mode, such as `rint` and `nearbyint`, remain separate libcalls.
+
+The [rounding probe](../tools/test-aarch64-round.py) runs without a
+target sysroot. It checks scalar and SIMD rounding for binary16, binary32
+and binary64, and exercises binary16 Rust intrinsics for square root,
+absolute value, floor, ceiling, truncation, ties-to-even rounding and
+multiply-add. It requires a fused result for `fma` and accepts either
+permitted contraction for `fmuladd`. Run it with the compiler and plugin
+paths to check 1,408 results per target and optimization level. Adding
+`--exhaustive` sweeps all binary16 inputs for the bare-metal O3 build,
+with fixed multiplier 1.5 and addend 0.5 for the multiply-add checks.
+
 ### AArch64 absolute min/max and power-of-two scaling
 
 The [NEON probe](../tools/test-aarch64-neon-ext.sh) compares `FAMIN`,
