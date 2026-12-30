@@ -9,9 +9,11 @@ import tempfile
 
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
-from unicorn import Uc, UC_ARCH_RISCV, UC_MODE_RISCV64
+from unicorn import UC_ARCH_RISCV, UC_MODE_RISCV64
 from unicorn.riscv_const import (UC_RISCV_REG_RA, UC_RISCV_REG_PC, UC_RISCV_REG_SP, UC_RISCV_REG_S0,
                                  UC_RISCV_REG_A0, UC_RISCV_REG_FA0, UC_RISCV_REG_MSTATUS)
+
+fresh_cpu = runpy.run_path(str(Path(__file__).with_name("probe_cpu.py")))["fresh_cpu"]
 
 gnu_linker = runpy.run_path(str(Path(__file__).with_name("gnu_linker.py")))["gnu_linker"]
 
@@ -166,8 +168,7 @@ def extract_code(elf, linked):
 
 
 def execute(caller, callee, result, narrow):
-    cpu = Uc(UC_ARCH_RISCV, UC_MODE_RISCV64)
-    cpu.mem_map(CALLER, STACK - CALLER + 4096)
+    cpu = fresh_cpu(UC_ARCH_RISCV, UC_MODE_RISCV64, CALLER, STACK - CALLER + 4096)
     cpu.mem_write(CALLER, bytes(caller))
     entry = CALLEE
     if isinstance(callee, tuple):

@@ -5,9 +5,11 @@ import runpy
 import struct
 import sys
 
-from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM
+from unicorn import UC_ARCH_ARM64, UC_MODE_ARM
 from unicorn.arm64_const import (UC_ARM64_REG_LR, UC_ARM64_REG_PC, UC_ARM64_REG_SP,
                                 UC_ARM64_REG_X0, UC_ARM64_REG_X8)
+
+fresh_cpu = runpy.run_path(str(Path(__file__).with_name("probe_cpu.py")))["fresh_cpu"]
 
 mixed = runpy.run_path(str(Path(__file__).with_name("test-aarch64-mixed.py")))
 CALLER, CALLEE, END, STACK = (mixed[k] for k in ("CALLER", "CALLEE", "END", "STACK"))
@@ -49,8 +51,7 @@ def fixture(aligned):
 
 
 def execute(caller, callee):
-    cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
-    cpu.mem_map(CALLER, STACK - CALLER)
+    cpu = fresh_cpu(UC_ARCH_ARM64, UC_MODE_ARM, CALLER, STACK - CALLER)
     cpu.mem_write(CALLER, bytes(caller))
     cpu.mem_write(CALLEE, bytes(callee))
     cpu.mem_write(INPUT, struct.pack("<4Q", *WORDS))

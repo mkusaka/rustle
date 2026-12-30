@@ -4,9 +4,11 @@ from pathlib import Path
 import runpy
 import sys
 
-from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM
+from unicorn import UC_ARCH_ARM64, UC_MODE_ARM
 from unicorn.arm64_const import (UC_ARM64_REG_LR, UC_ARM64_REG_PC, UC_ARM64_REG_SP,
                                 UC_ARM64_REG_X0)
+
+fresh_cpu = runpy.run_path(str(Path(__file__).with_name("probe_cpu.py")))["fresh_cpu"]
 
 h = runpy.run_path(str(Path(__file__).with_name("test-aarch64-valist.py")))
 mixed = h["mixed"]
@@ -53,8 +55,7 @@ def fixture():
 
 
 def execute(code, apple, receiver=None):
-    cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
-    cpu.mem_map(CALLER, STACK - CALLER)
+    cpu = fresh_cpu(UC_ARCH_ARM64, UC_MODE_ARM, CALLER, STACK - CALLER)
     cpu.mem_write(CALLER, bytes(code))
     if receiver:
         cpu.mem_write(CALLEE, bytes(receiver))
