@@ -709,6 +709,12 @@ fn block_effects<'tcx>(
                 Rvalue::BinaryOp(BinOp::BitAnd, pair) => fx.bcx.ins().band(predicate(&pair.0), predicate(&pair.1)),
                 Rvalue::BinaryOp(BinOp::BitOr, pair) => fx.bcx.ins().bor(predicate(&pair.0), predicate(&pair.1)),
                 Rvalue::BinaryOp(BinOp::BitXor, pair) => fx.bcx.ins().bxor(predicate(&pair.0), predicate(&pair.1)),
+                Rvalue::BinaryOp(op @ (BinOp::Eq | BinOp::Ne), pair)
+                    if pair.0.ty(body, tcx) == tcx.types.bool =>
+                {
+                    let cc = if *op == BinOp::Eq { IntCC::Equal } else { IntCC::NotEqual };
+                    fx.bcx.ins().icmp(cc, predicate(&pair.0), predicate(&pair.1))
+                }
                 Rvalue::BinaryOp(op, operands) => {
                     let cc = match op {
                         BinOp::Eq => FloatCC::Equal,

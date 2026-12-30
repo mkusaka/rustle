@@ -345,7 +345,29 @@ fn parity(x: f64, y: f64) -> f64 {
     if (x > 0.) ^ (y > 0.) { y * y } else { y }
 }
 
+#[autodiff_forward(dsame, Dual, Dual, Dual)]
+fn same(x: f32, y: f32) -> f32 {
+    if (x > 0.) == (y > 0.) { y * y } else { 17. }
+}
+
+#[autodiff_reverse(rdiverge, Active, Active, Active)]
+fn diverge(x: f64, y: f64) -> f64 {
+    if (x > 0.) != (y > 0.) { y * y } else { 17. }
+}
+
 fn main() {
+    for (x, y, expected) in [
+        (2., 3., (9., 24.)), (-2., 3., (17., 0.)), (2., -3., (17., 0.)),
+        (-2., -3., (9., -24.)), (f32::NAN, 3., (17., 0.)),
+    ] {
+        assert_eq!(dsame(black_box(x), 1., black_box(y), 4.), expected);
+    }
+    for (x, y, expected) in [
+        (2., 3., (17., 0., 0.)), (-2., 3., (9., 0., 12.)), (2., -3., (9., 0., -12.)),
+        (-2., -3., (17., 0., 0.)), (f64::NAN, 3., (9., 0., 12.)),
+    ] {
+        assert_eq!(rdiverge(black_box(x), black_box(y), 2.), expected);
+    }
     for (x, y, expected) in [
         (2., 3., (6., 11.)), (-2., 3., (-3., -4.)), (2., -3., (3., -4.)),
         (-2., -3., (3., -4.)), (0., 3., (3., 4.)), (f32::NAN, 3., (3., 4.)),
