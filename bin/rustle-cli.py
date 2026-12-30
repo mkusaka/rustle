@@ -277,6 +277,63 @@ def check_inline_configs(flags, *, targets_only=False):
         raise Error("unsupported inline --config override for Cranelift")
 
 
+def config_settings(table, base, prefix=""):
+    import json
+
+    for key, item in table.items():
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
+            if prefix.startswith("profile.") and prefix.endswith(".package"):
+                key = json.dumps(key)
+            else:
+                raise Error("unsupported inline --config file setting")
+        name = f"{prefix}.{key}" if prefix else key
+        if isinstance(item, dict):
+            yield from config_settings(item, base, name)
+            continue
+        if name in ("build.target-dir", "build.build-dir"):
+            if not isinstance(item, str) or not item or "{" in item or "}" in item:
+                raise Error("unsupported inline --config file setting")
+            item = str(base / item)
+        elif not (isinstance(item, (str, bool, int)) or
+                  (name == "build.target" and isinstance(item, list) and all(isinstance(t, str) for t in item))):
+            raise Error("unsupported inline --config file setting")
+        setting = "--config=" + name + "=" + json.dumps(item, ensure_ascii=False)
+        check_inline_configs([setting])
+        yield setting
+
+
+def expand_config_files(flags, watching):
+    # Match Cargo's file-relative base and validate a single snapshot for
+    # both the discovery probes and the final build.
+    result = []
+    args = iter(flags)
+    for flag in args:
+        if flag == "--config":
+            value = next(args, None)
+            if value is None:
+                raise Error("missing argument to --config")
+        elif flag.startswith("--config="):
+            value = flag.partition("=")[2]
+        else:
+            result.append(flag)
+            continue
+        if "=" in value:
+            result.append("--config=" + value)
+            continue
+        import tomllib
+
+        path = Path.cwd() / value
+        if watching or value.startswith("-") or path.is_symlink() or not path.is_file():
+            raise Error("unsupported inline --config file")
+        try:
+            with path.open("rb") as stream:
+                table = tomllib.load(stream)
+        except (tomllib.TOMLDecodeError, UnicodeError) as exc:
+            raise Error("invalid Cargo --config file") from exc
+        result.extend(config_settings(table, path.parent.parent))
+    return result
+
+
 def bare_root(flags, *, build_script=None):
     source = next((s for s in flags if s.endswith(".rs") and not s.startswith("-")), None)
     if source is not None:
@@ -1549,6 +1606,7 @@ def plan(command, args, env, watch_inputs=None):
     import shutil
 
     flags, tail = split_arguments(command, args)
+    flags = expand_config_files(flags, command == "watch")
     target_dir = target_directory(flags)
     if any(env.get(k) for k in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
                                 "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")):

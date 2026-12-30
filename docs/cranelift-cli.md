@@ -131,7 +131,7 @@ for `catch_unwind` and cleanup during panic.
 | Other compiler backends, custom linker selection or direct `--sysroot` flags | Rejected. Use `RUSTLE_SYSROOT` for a matching Rustle sysroot. |
 | Watch, nextest run and list, optional Rattle daemon | Supported with the native CLI |
 | Cargo configuration files | The native CLI reads the target directory through Cargo metadata. Cargo applies `rustflags` and the compiler wrapper validates the resulting arguments. |
-| Inline Cargo `--config` | [Scalar build, network and profile settings](#cargo-profiles-and-targets) |
+| Cargo `--config` assignments and TOML files | [Scalar build, network and profile settings](#cargo-profiles-and-targets) |
 | Ohm MIR bridge | Unsupported |
 
 This mode provides no proof of Rust compilation correctness. Test each
@@ -305,10 +305,17 @@ cargo rustle run --profile local --config 'profile.local.inherits="dev"' --confi
 
 Use plain decimal integers, booleans or quoted
 Cargo keywords, with one assignment per argument. The selected backend
-must support the resulting codegen options. Inline config file paths,
-additional keys, tables, comments and multiline values are rejected. Cargo
-treats an existing file named like an assignment as a path, so Rustle also
-rejects that case. Use `--target-dir` for a different output directory.
+must support the resulting codegen options. Inline assignments reject
+additional keys, tables, comments and multiline values.
+
+Use `cargo rustle build --config ci/build.toml` to supply these settings
+in a TOML file. Rustle reads a snapshot before selecting the target and
+applies overrides in command-line order. Cargo resolves relative build and
+target directories from the parent of the directory containing the file.
+For example, `target-dir = "output"` in `ci/build.toml` selects `./output`.
+Use a regular file with a path that contains no `=`. Includes, directory
+templates, compiler wrappers and fields outside the list above are rejected.
+For `watch`, use inline assignments or a workspace `.cargo/config.toml`.
 
 For a nightly Cargo workspace using artifact dependencies, pass
 `cargo rustle test -Zbindeps --workspace`. Rustle forwards the explicit

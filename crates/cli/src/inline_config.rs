@@ -159,6 +159,102 @@ fn allowed(text: &str) -> bool {
     }
 }
 
+// Cargo resolves paths in a --config file from the directory containing
+// its parent. Snapshot supported values before target selection so
+// discovery and the final build see exactly the same configuration.
+fn collect_settings(
+    table: &toml::Table,
+    prefix: &str,
+    base: &std::path::Path,
+    flags: &mut Vec<String>,
+) -> crate::Result<()> {
+    const INVALID: &str = "unsupported inline --config file setting";
+    for (key, item) in table {
+        let part = if bare_name(key) {
+            key.clone()
+        } else if prefix.starts_with("profile.") && prefix.ends_with(".package") {
+            serde_json::to_string(key)?
+        } else {
+            return Err(INVALID.into());
+        };
+        let name = if prefix.is_empty() {
+            part
+        } else {
+            format!("{prefix}.{part}")
+        };
+        let value = match item {
+            toml::Value::Table(children) => {
+                collect_settings(children, &name, base, flags)?;
+                continue;
+            }
+            toml::Value::String(path)
+                if matches!(name.as_str(), "build.target-dir" | "build.build-dir") =>
+            {
+                if path.is_empty() || path.contains(['{', '}']) {
+                    return Err(INVALID.into());
+                }
+                serde_json::to_string(&base.join(path))?
+            }
+            toml::Value::String(value) => serde_json::to_string(value)?,
+            toml::Value::Integer(n) => n.to_string(),
+            toml::Value::Boolean(b) => b.to_string(),
+            toml::Value::Array(items) if name == "build.target" => {
+                let targets = items
+                    .iter()
+                    .map(toml::Value::as_str)
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(INVALID)?;
+                serde_json::to_string(&targets)?
+            }
+            _ => return Err(INVALID.into()),
+        };
+        let setting = format!("{name}={value}");
+        validate(&[&setting])?;
+        flags.push(format!("--config={setting}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn expand_files(flags: Vec<String>, watching: bool) -> crate::Result<Vec<String>> {
+    if !flags
+        .iter()
+        .any(|s| s == "--config" || s.starts_with("--config="))
+    {
+        return Ok(flags);
+    }
+    let mut result = Vec::with_capacity(flags.len());
+    let mut args = flags.into_iter();
+    while let Some(flag) = args.next() {
+        let value = if flag == "--config" {
+            args.next().ok_or("missing argument to --config")?
+        } else if let Some(value) = flag.strip_prefix("--config=") {
+            value.to_owned()
+        } else {
+            result.push(flag);
+            continue;
+        };
+        if value.contains('=') {
+            result.push(format!("--config={value}"));
+            continue;
+        }
+        let path = std::env::current_dir()?.join(&value);
+        if watching
+            || value.starts_with('-')
+            || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+        {
+            return Err("unsupported inline --config file".into());
+        }
+        let base = path
+            .parent()
+            .and_then(std::path::Path::parent)
+            .unwrap_or(std::path::Path::new("/"));
+        let table: toml::Table = toml::from_str(&fs::read_to_string(&path)?)
+            .map_err(|_| "invalid Cargo --config file")?;
+        collect_settings(&table, "", base, &mut result)?;
+    }
+    Ok(result)
+}
+
 pub(crate) fn overrides(flags: &[String]) -> crate::Result<Vec<&str>> {
     let mut args = flags.iter();
     let mut values = Vec::new();

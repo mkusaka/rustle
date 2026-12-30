@@ -1255,7 +1255,7 @@ fn run(root: &Path, args: &[OsString]) -> Result<()> {
         }
     }
     let (flags, tail) = command.split_at(split);
-    let flags = utf8_args(flags)?;
+    let flags = inline_config::expand_files(utf8_args(flags)?, watching)?;
     let flags = flags.as_slice();
     // Consult only Cargo options. The executable may have its own --help.
     if (action == "nextest" && matches!(flags.get(1).map(String::as_str), Some("-V" | "--version")))

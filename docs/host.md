@@ -547,7 +547,10 @@ and inspect it with
 Cargo stores these sessions under `$CARGO_HOME/log` across targets and
 build directories. Use `report timings --id ID` or `report rebuilds --id ID`
 to inspect a particular session with `-Zbuild-analysis`.
-Rustle builds still reject `--config` files and unsupported overrides.
+For a shared CI configuration, use
+`cargo +rustle --config ci/build.toml build`. The file accepts the same
+[build, terminal, network and profile settings](cranelift-cli.md#cargo-profiles-and-targets)
+as inline overrides. Use workspace `.cargo/config.toml` for watch mode.
 Place other supported flags after the subcommand. The shim sends build,
 check, fix, run, test, bench, doc, rustdoc, rustc, install, package, watch and nextest
 through the portable CLI. The short aliases b, c, d, r and t also work.

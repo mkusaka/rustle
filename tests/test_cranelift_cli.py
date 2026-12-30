@@ -1228,6 +1228,51 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
         self.assertTrue((self.root / "separate build/rustle").is_dir())
         self.assertFalse((self.root / "target").exists())
 
+    def test_config_file_target_and_profile(self):
+        self.require_clif()
+        config = self.root / "ci/options.toml"
+        config.parent.mkdir()
+        config.write_text("""
+# Paths are relative to the parent of ci/, like Cargo's own --config.
+[build]
+target = "host-tuple"
+jobs = 1
+"target-dir" = "ci target"
+build-dir = "ci build"
+[term]
+color = "never"
+[net]
+offline = true
+[profile.dev.package."clif_app@0.1.0"]
+debug-assertions = false
+""")
+        (self.root / "src/main.rs").write_text(
+            'fn main(){println!("{} {}",cfg!(debug_assertions),std::env::args().nth(1).unwrap());}')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_PYTHON=item, CARGO_BUILD_TARGET="unavailable-unknown-linux-gnu")
+                result = self.invoke("run", "--config", "ci/options.toml", "--", "--config=app", **env)
+                self.assertEqual(result.stdout.strip(), "false --config=app")
+                self.assertTrue((self.root / "ci target/rustle").is_dir())
+                self.assertTrue((self.root / "ci build/rustle").is_dir())
+                result = self.invoke("run", "--config=ci/options.toml",
+                                     '--config=profile.dev.package."clif_app@0.1.0".debug-assertions=true',
+                                     "--", "--config=app", **env)
+                self.assertEqual(result.stdout.strip(), "true --config=app")
+        self.assertFalse((self.root / "ci/ci target").exists())
+
+    def test_config_file_rejects_unchecked_settings(self):
+        config = self.root / "ci/options.toml"
+        config.parent.mkdir()
+        for setting in ('build.rustc="other"', 'build.rustc-wrapper="other"', 'include=["other.toml"]',
+                        '"build.jobs"=1', 'target.other.linker="gcc"', 'build.target=["invalid"]'):
+            config.write_text('build.target-dir="wrong"\n' + setting)
+            for item in ("0", "1"):
+                with self.subTest(python=item, setting=setting):
+                    bad = self.invoke("check", "--config=ci/options.toml", RUSTLE_PYTHON=item, ok=False)
+                    self.assertIn("inline --config", bad.stderr)
+        self.assertFalse((self.root / "wrong").exists())
+
     def test_inline_config_scalars(self):
         self.require_clif()
         (self.root / "build.rs").write_text(
