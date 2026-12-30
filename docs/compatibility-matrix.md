@@ -31,7 +31,14 @@ LD_LIBRARY_PATH="$root/lib" python3 tools/target-matrix.py \
 The JSON object contains a result for each target. To assert a selected
 subset, repeat `--target TRIPLE` and pass `--require-match`. The wider
 survey is diagnostic. It records failures, timeouts and compiler crashes
-separately. A failed control takes precedence over the candidate result.
+separately. A failed control takes precedence in the summary. The `observations`
+map preserves each compiler's outcome even when both fail.
+
+For a standalone compiler without the LLVM backend, add `--candidate-only`.
+The target query and all compilations then explicitly select the supplied
+plugin. A `backend-classified` result means the object passed the header
+parser. It carries no claim of agreement with a control. This mode cannot
+be used with `--require-match`.
 
 The survey on nightly-2026-11-13 after the object fixes produced
 112 matching headers, 222 candidate failures and two control failures

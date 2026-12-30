@@ -88,6 +88,14 @@ def compare(control, candidate):
     return "header-match" if a == b else "header-difference"
 
 
+def observation(result):
+    if isinstance(result, str):
+        return result
+    if result is None:
+        return "failed"
+    return "classified" if signature(result) is not None else "unclassified"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path, help="stock compiler with both backends available")
@@ -95,11 +103,16 @@ def main():
     parser.add_argument("--target", action="append")
     parser.add_argument("--jobs", type=int, choices=range(1, 9), default=3)
     parser.add_argument("--require-match", action="store_true")
+    parser.add_argument("--candidate-only", action="store_true",
+                        help="inspect candidate headers without invoking the LLVM control")
     args = parser.parse_args()
+    if args.require_match and args.candidate_only:
+        parser.error("--require-match needs a control")
     compiler = args.compiler.resolve(strict=True)
     backend = args.backend.resolve(strict=True)
     env = dict(os.environ, RUSTC_BOOTSTRAP="1")
-    available = subprocess.check_output([compiler, "--print", "target-list"], env=env,
+    query = [compiler, f"-Zcodegen-backend={backend}"] if args.candidate_only else [compiler]
+    available = subprocess.check_output([*query, "--print", "target-list"], env=env,
                                         text=True, timeout=30).splitlines()
     targets = sorted(set(args.target or available))
     if not targets or any(t not in available or not re.fullmatch(r"[a-zA-Z0-9_.-]+", t)
@@ -121,13 +134,23 @@ def main():
                     return "crash"
                 path = Path(cwd) / "probe.o"
                 return path.read_bytes() if not result.returncode and path.is_file() else None
-        return compare(build("llvm"), build(backend))
+        if args.candidate_only:
+            status = observation(build(backend))
+            return "backend-" + status, {"backend": status}
+        control = build("llvm")
+        candidate = build(backend)
+        return compare(control, candidate), {
+            "control": observation(control), "backend": observation(candidate),
+        }
 
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        rows = dict(zip(targets, pool.map(check, targets)))
+        results = dict(zip(targets, pool.map(check, targets)))
+    rows = {t: state for t, (state, _) in results.items()}
+    observations = {t: detail for t, (_, detail) in results.items()}
     counts = Counter(rows.values())
-    print(json.dumps(dict(counts=counts, targets=rows), sort_keys=True))
-    if not counts["header-match"] or args.require_match and counts["header-match"] != len(rows):
+    print(json.dumps(dict(counts=counts, targets=rows, observations=observations), sort_keys=True))
+    success = "backend-classified" if args.candidate_only else "header-match"
+    if not counts[success] or args.require_match and counts[success] != len(rows):
         raise SystemExit(1)
 
 

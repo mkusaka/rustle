@@ -126,4 +126,25 @@ class CompilerFailures(unittest.TestCase):
                 patch("subprocess.run", side_effect=compile_probe), self.assertRaises(SystemExit) as exc:
             matrix["main"]()
         self.assertEqual(exc.exception.code, 1)
-        self.assertEqual(json.loads(output.getvalue())["targets"], expected)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["targets"], expected)
+        self.assertEqual(report["observations"]["control-ice"],
+                         {"control": "crash", "backend": "classified"})
+
+    def test_candidate_only_selects_plugin_for_all_commands(self):
+        def compile_probe(command, *, cwd, **kwargs):
+            Path(cwd, "probe.o").write_bytes(elf())
+            return subprocess.CompletedProcess(command, 0, stderr=b"")
+
+        output = io.StringIO()
+        argv = [str(SCRIPT), str(SCRIPT), __file__, "--candidate-only"]
+        with patch("sys.argv", argv), redirect_stdout(output), \
+                patch("subprocess.check_output", return_value="test") as query, \
+                patch("subprocess.run", side_effect=compile_probe) as build:
+            matrix["main"]()
+        for mock in (query, build):
+            mock.assert_called_once()
+            self.assertEqual(mock.call_args.args[0][1], "-Zcodegen-backend=" + str(Path(__file__).resolve()))
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["targets"], {"test": "backend-classified"})
+        self.assertEqual(report["observations"], {"test": {"backend": "classified"}})
