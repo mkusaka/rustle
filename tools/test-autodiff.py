@@ -168,6 +168,17 @@ fn add_until(y: f64, x: &mut f64) -> f64 {
     y
 }
 
+#[autodiff_forward(jaccumulate, 2, Dual, Const, Dual)]
+#[autodiff_reverse(raccumulate, Active, Const, Duplicated)]
+fn accumulate(scale: f64, mut n: usize, out: &mut f64) {
+    while n > 0 { *out *= scale; n -= 1; }
+}
+
+#[autodiff_reverse(rzero_loop, Duplicated)]
+fn zero_loop(out: &mut f32) {
+    while *out > 0. { *out = 0.; }
+}
+
 // A reverse void-return wrapper seeds the last stored value from d_out.
 #[autodiff_reverse(dstore, Duplicated, Duplicated)]
 fn store(x: &f64, out: &mut f64) { *out = *x * *x; }
@@ -1994,6 +2005,21 @@ fn main() {
         let (mut x, mut dx) = (black_box(1f64), 5.);
         assert_eq!(radd_until(1.5, &mut x, &mut dx, 7.), (1.5, 17.));
         assert_eq!((x, dx), (4., 5.));
+    }
+    {
+        let (mut x, mut ds, mut dx) = (black_box(3f64), 0., 1.);
+        jaccumulate(2., 1., 0., black_box(0), &mut x, &mut ds, &mut dx);
+        assert_eq!((x, ds, dx), (3., 0., 1.));
+        jaccumulate(2., 1., 0., black_box(3), &mut x, &mut ds, &mut dx);
+        assert_eq!((x, ds, dx), (24., 36., 8.));
+        let (mut x, mut dx) = (black_box(3f64), 5.);
+        assert_eq!(raccumulate(2., black_box(0), &mut x, &mut dx), 0.);
+        assert_eq!((x, dx), (3., 5.));
+        assert_eq!(raccumulate(2., black_box(3), &mut x, &mut dx), 180.);
+        assert_eq!((x, dx), (24., 40.));
+        let (mut x, mut dx) = (black_box(3f32), f32::NAN);
+        rzero_loop(&mut x, &mut dx);
+        assert_eq!((x, dx), (0., 0.));
     }
     assert_eq!(dmut_input(&mut primal, &mut direction), -12.);
     assert_eq!((primal, direction), (3., -2.));

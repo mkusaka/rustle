@@ -31,3 +31,45 @@ path.write_text(text.replace(anchor, anchor + """
             cell.write_data_addr(0, target, 0);
             module.define_data(id, &cell).unwrap_or_else(|err| tcx.dcx().fatal(err.to_string()));
         }"""))
+
+# The address of an imported variable must be loaded from its cell
+# before adding the MIR constant's byte offset. A direct reference to
+# the variable cannot be satisfied by a DLL data import library.
+text = path.read_text()
+anchor = """                    GlobalAlloc::Static(def_id) => {
+                        assert!(fx.tcx.is_static(def_id));"""
+if text.count(anchor) != 1:
+    raise SystemExit("Unexpected Windows dllimport access anchor")
+path.write_text(text.replace(anchor, """                    GlobalAlloc::Static(def_id) if rustle_dllimport(fx.tcx, def_id) => {
+                        let instance = Instance::mono(fx.tcx, def_id);
+                        let name = format!("__imp_{}", fx.tcx.symbol_name(instance).name);
+                        let cell = fx.module.declare_data(&name, Linkage::Import, false, false)
+                            .unwrap_or_else(|err| fx.tcx.dcx().fatal(err.to_string()));
+                        let id = fx.module.declare_data_in_func(cell, fx.bcx.func);
+                        let address = fx.bcx.ins().symbol_value(fx.pointer_type, id);
+                        fx.bcx.ins().load(fx.pointer_type, MemFlagsData::trusted(), address, 0)
+                    }
+""" + anchor) + """
+#[allow(rustc::bad_opt_access)]
+fn rustle_dllimport(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+    if !tcx.sess.target.is_like_windows {
+        return false;
+    }
+    let attrs = tcx.codegen_fn_attrs(def_id);
+    if attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL) || attrs.import_linkage.is_some() {
+        return false;
+    }
+    if tcx.native_library(def_id).is_some_and(|lib| lib.kind.is_dllimport()) {
+        return true;
+    }
+    // Upstream Rust definitions use the same cell in an rlib or a DLL.
+    // Honor direct access and local codegen decisions made by rustc.
+    !def_id.is_local()
+        && (!tcx.is_foreign_item(def_id)
+            || attrs.flags.contains(CodegenFnAttrFlags::EXTERNALLY_IMPLEMENTABLE_ITEM))
+        && !tcx.sess.direct_access_external_data().unwrap_or(
+            tcx.sess.relocation_model() == rustc_target::spec::RelocModel::Static)
+        && !tcx.sess.opts.cg.linker_plugin_lto.enabled()
+        && !tcx.is_codegened_item(def_id)
+}
+""")

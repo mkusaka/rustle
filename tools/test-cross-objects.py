@@ -157,6 +157,13 @@ for target, machine, addr64 in (("x86_64-pc-windows-msvc", "6486", 1),
     relocs, _, count = struct.unpack_from("<IIH", obj, at + 24)
     assert any(struct.unpack_from("<IIH", obj, relocs + i * 10)
                == (value, symbols[b"SAVED"][0], addr64) for i in range(count)), target
+    for kind, imported in (("raw-dylib", True), ("static", False)):
+        decl = f'#[link(name="supplier", kind="{kind}")]'.encode()
+        obj = check(target, ("coff", machine), source=zero_base + decl + b"""
+unsafe extern "C" { static mut SAVED: u64; }
+#[unsafe(no_mangle)] pub extern "C" fn address() -> *mut u64 { &raw mut SAVED }
+""")
+        assert (b"__imp_SAVED\0" in obj) == imported, (target, kind)
 
 for target, machine in (("x86_64-pc-windows-msvc", "6486"), ("aarch64-pc-windows-msvc", "64aa"),
                         ("x86_64-unknown-uefi", "6486")):

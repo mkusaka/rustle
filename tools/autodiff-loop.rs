@@ -203,27 +203,33 @@ pub(super) fn lower<'tcx>(
         }
         match &data.terminator().kind {
             TerminatorKind::Return => {
-                let x = locals[mir::RETURN_PLACE.index()].unwrap();
+                // A unit-returning loop has just one result: the final
+                // stored value. Its incoming shadow is already output.seed.
+                let stored = body.local_decls[mir::RETURN_PLACE].ty.is_unit();
+                let result = if stored { expansion.destination.unwrap() } else { mir::RETURN_PLACE };
+                let x = locals[result.index()].unwrap();
                 let mut values = Vec::with_capacity(groups * width + usize::from(output.keep_primal));
                 if output.keep_primal {
                     values.push(x.0);
                 }
-                let update = expansion.destination.map(|dst| locals[dst.index()].unwrap());
-                if let (Some(final_value), Some((place, _, _))) = (update, output.memory) {
-                    place.write_cvalue(fx, CValue::by_val(final_value.0, place.layout()));
+                let update = expansion.destination.filter(|_| !stored).map(|dst| locals[dst.index()].unwrap());
+                if let Some((place, _, _)) = output.memory {
+                    place.write_cvalue(fx, CValue::by_val(update.unwrap_or(x).0, place.layout()));
                 }
                 for (column, partial) in slopes.iter().enumerate() {
                     let dx = x.1.map_or(&inactive, |node| &partial[node]);
                     if let Some(seed) = output.seed {
                         let scaled = fx.bcx.ins().fmul(dx.values[0], seed);
-                        if let (Some(final_value), Some((_, original, shadow_seed))) = (update, output.memory) {
-                            let dy = final_value.1.map_or(&inactive, |node| &partial[node]);
+                        if let Some((_, original, shadow_seed)) = output.memory {
                             // Gate each partial independently. A disconnected
                             // output must not introduce a NaN from its seed.
                             let mut sum = Some(Differential { value: scaled, gate: Some((dx.active, zero)) });
-                            let extra = fx.bcx.ins().fmul(dy.values[0], shadow_seed);
-                            Differential { value: extra, gate: Some((dy.active, zero)) }
-                                .accumulate(fx, &mut sum);
+                            if let Some(final_value) = update {
+                                let dy = final_value.1.map_or(&inactive, |node| &partial[node]);
+                                let extra = fx.bcx.ins().fmul(dy.values[0], shadow_seed);
+                                Differential { value: extra, gate: Some((dy.active, zero)) }
+                                    .accumulate(fx, &mut sum);
+                            }
                             let value = sum.unwrap().value(fx);
                             if original.1 == Some(column) {
                                 let shadow = output.shadows[0].1;

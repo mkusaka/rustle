@@ -3145,6 +3145,16 @@ pub(super) fn differentiate<'tcx>(
     }
     let mut ty = body.local_decls[mir::RETURN_PLACE].ty;
     let mut destination = None;
+    let scalar_update_body = |arg: mir::Local, scalar: Ty<'tcx>| {
+        body.args_iter().all(|other| {
+            let t = body.local_decls[other].ty;
+            other == arg || t == scalar || t == tcx.types.bool || counters::integer(t)
+        }) && body.basic_blocks.iter().all(|bb| match &bb.terminator().kind {
+            TerminatorKind::Return | TerminatorKind::Goto { .. } | TerminatorKind::SwitchInt { .. } => true,
+            TerminatorKind::Assert { msg, .. } => counters::integer_assertion(msg),
+            _ => false,
+        })
+    };
     if stored {
         if !ty.is_unit() {
             fail("expected a unit primal result");
@@ -3167,21 +3177,14 @@ pub(super) fn differentiate<'tcx>(
         if destination.is_none() {
             fail("expected one mutable output reference");
         }
-    } else if body.basic_blocks.iter().all(|bb| match &bb.terminator().kind {
-        TerminatorKind::Return | TerminatorKind::Goto { .. } | TerminatorKind::SwitchInt { .. } => true,
-        TerminatorKind::Assert { msg, .. } => counters::integer_assertion(msg),
-        _ => false,
-    }) {
+    } else {
         // Keep one exclusive scalar in SSA until normal return or a
         // checked integer operation fails. Calls may observe earlier stores.
         destination = body.args_iter().find(|&arg| {
             matches!(*body.local_decls[arg].ty.kind(), ty::Ref(_, target, m)
                 if target == ty && m.is_mut())
                 && attrs.input_activity.get(arg.index() - 1) == Some(if reverse { &Duplicated } else { &Dual })
-                && body.args_iter().all(|other| {
-                    let t = body.local_decls[other].ty;
-                    other == arg || t == ty || t == tcx.types.bool || counters::integer(t)
-                })
+                && scalar_update_body(arg, ty)
                 && body.basic_blocks.iter().any(|bb| bb.statements.iter().any(|s| {
                     matches!(&s.kind, StatementKind::Assign(a) if a.0.local == arg
                         && matches!(a.0.projection.as_ref(), [PlaceElem::Deref]))
@@ -3271,7 +3274,7 @@ pub(super) fn differentiate<'tcx>(
     let mut dims = Vec::new();
     // The sole mutable scalar is represented by a loop-carried local.
     // The destination check excludes calls and other references.
-    let scalar_update = !stored && destination.is_some();
+    let scalar_update = destination.is_some_and(|arg| !stored || scalar_update_body(arg, ty));
     if has_refs && !scalar_update && rustc_data_structures::graph::is_cyclic(&body.basic_blocks) {
         let input = body.args_iter().next().unwrap();
         let ty::Ref(_, mut element, _) = *body.local_decls[input].ty.kind() else {

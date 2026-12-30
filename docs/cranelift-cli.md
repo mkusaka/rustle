@@ -834,7 +834,9 @@ the return and stored values. Reverse mode uses `Duplicated`: the
 incoming shadow seeds the final stored value and the explicit seed
 weights the return. The shadow receives the combined gradient with respect
 to the original stored value. Both modes accept arithmetic, branches and
-loops without calls in the primal MIR. Integer arithmetic checks are
+loops without calls in the primal MIR. A loop may instead return `()`
+and update just the mutable scalar. In reverse mode its incoming shadow
+is then the only output seed. Integer arithmetic checks are
 supported. On a failed check, prior primal writes are committed before
 the panic. Shadow updates require a normal return. In reverse loops the
 mutable input counts toward the limit of 16 independent inputs.
