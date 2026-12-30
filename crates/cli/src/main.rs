@@ -305,6 +305,19 @@ fn manifest_opt_in(flags: &[String], name: &str) -> bool {
     })
 }
 
+// The metadata query can report a manifest error before the final Cargo
+// invocation. Keep its exit status and diagnostic together until main.
+#[derive(Debug)]
+struct MetadataFailure(std::process::Output);
+
+impl std::fmt::Display for MetadataFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&String::from_utf8_lossy(&self.0.stderr))
+    }
+}
+
+impl std::error::Error for MetadataFailure {}
+
 fn metadata(manifest: &Path, configs: &[&str], flags: &[String]) -> Result<serde_json::Value> {
     let mut cmd = query_cargo()?;
     cmd.arg("metadata");
@@ -325,7 +338,7 @@ fn metadata(manifest: &Path, configs: &[&str], flags: &[String]) -> Result<serde
         .args(configs.iter().map(|value| format!("--config={value}")))
         .output()?;
     if !result.status.success() {
-        return Err(String::from_utf8_lossy(&result.stderr).into_owned().into());
+        return Err(MetadataFailure(result).into());
     }
     Ok(serde_json::from_slice(&result.stdout)?)
 }
@@ -1144,6 +1157,12 @@ fn build_alias(name: &str, directory: Option<&OsStr>) -> Result<Vec<OsString>> {
         if let Some(dir) = directory {
             cmd.current_dir(dir);
         }
+        // Ensure Cargo returns an alias table even in an empty project.
+        // The empty name cannot match a command and is only used by this
+        // read-only query. Any actual config error must stop dispatch.
+        if name.ends_with(".rs") {
+            cmd.arg(r#"--config=alias.""="""#);
+        }
         let result = cmd
             .args([
                 "config",
@@ -1164,10 +1183,11 @@ fn build_alias(name: &str, directory: Option<&OsStr>) -> Result<Vec<OsString>> {
             return Err("unsupported Rustle command or alias".into());
         }
         let data: serde_json::Value = serde_json::from_slice(&result.stdout)?;
-        data.get("alias")
-            .and_then(|aliases| aliases.get(name))
-            .cloned()
-            .ok_or_else(|| "invalid Cargo alias".into())
+        let aliases = data
+            .get("alias")
+            .and_then(serde_json::Value::as_object)
+            .ok_or("invalid Cargo alias table")?;
+        Ok(aliases.get(name).cloned())
     })
 }
 
@@ -1200,9 +1220,19 @@ fn alias_command(words: &[&str]) -> Result<usize> {
     Err("missing Cargo alias command".into())
 }
 
+fn alias_name(name: &str) -> bool {
+    name.split('.').all(|part| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && part
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    })
+}
+
 fn resolve_alias(
     name: &str,
-    mut lookup: impl FnMut(&str) -> Result<serde_json::Value>,
+    mut lookup: impl FnMut(&str) -> Result<Option<serde_json::Value>>,
 ) -> Result<Vec<OsString>> {
     let mut next = name.to_owned();
     let mut seen = std::collections::BTreeSet::new();
@@ -1211,42 +1241,49 @@ fn resolve_alias(
         if seen.len() >= 8 || !seen.insert(next.clone()) {
             return Err("recursive or excessive Cargo alias expansion".into());
         }
-        if next.split('.').any(|part| {
-            part.is_empty()
-                || part.starts_with('-')
-                || !part
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-        }) || matches!(
-            next.as_str(),
-            "add"
-                | "remove"
-                | "rm"
-                | "new"
-                | "init"
-                | "update"
-                | "clean"
-                | "install"
-                | "uninstall"
-                | "fix"
-                | "publish"
-                | "package"
-                | "rustc"
-                | "rustdoc"
-                | "clippy"
-                | "nextest"
-                | "rustle"
-                | "config"
-                | "metadata"
-                | "tree"
-                | "vendor"
-                | "fetch"
-                | "report"
-                | "watch"
-        ) {
+        if !alias_name(&next)
+            || matches!(
+                next.as_str(),
+                "add"
+                    | "remove"
+                    | "rm"
+                    | "new"
+                    | "init"
+                    | "update"
+                    | "clean"
+                    | "install"
+                    | "uninstall"
+                    | "fix"
+                    | "publish"
+                    | "package"
+                    | "rustc"
+                    | "rustdoc"
+                    | "clippy"
+                    | "nextest"
+                    | "rustle"
+                    | "config"
+                    | "metadata"
+                    | "tree"
+                    | "vendor"
+                    | "fetch"
+                    | "report"
+                    | "watch"
+            )
+        {
             return Err("unsupported Rustle command or alias".into());
         }
-        let value = lookup(&next)?;
+        let Some(value) = lookup(&next)? else {
+            // A literal alias wins over a same-named file. Only the user's
+            // original argument can fall back to Cargo's script handling.
+            if seen.len() == 1 && next.ends_with(".rs") {
+                return Ok(vec![
+                    "run".into(),
+                    format!("--manifest-path={next}").into(),
+                    "--".into(),
+                ]);
+            }
+            return Err("unsupported Rustle command or alias".into());
+        };
         let words: Vec<&str> = match &value {
             serde_json::Value::String(s) => s.split_whitespace().collect(),
             serde_json::Value::Array(items) => items
@@ -1392,7 +1429,7 @@ fn cargo_globals(args: &mut Vec<OsString>) -> Result<Option<OsString>> {
                 }
                 // Use Cargo's embedded manifest gate, including opt-ins from
                 // configuration. Everything after the file is a program argument.
-                if arg.ends_with(".rs")
+                if (arg.ends_with(".rs") && !alias_name(arg))
                     || arg
                         .rsplit_once('/')
                         .is_some_and(|(_, name)| !name.is_empty() && !name.contains('.'))
@@ -2383,6 +2420,10 @@ fn main() -> ExitCode {
     match launch() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
+            if let Some(failure) = err.downcast_ref::<MetadataFailure>() {
+                eprint!("{failure}");
+                return ExitCode::from(failure.0.status.code().unwrap_or(1) as u8);
+            }
             eprintln!("rustle: {err}");
             if err.is::<DirectoryError>() {
                 ExitCode::from(101)
@@ -2647,6 +2688,9 @@ mod tests {
         let aliases = serde_json::json!({
             "ci": "unit --locked",
             "ci.fast": "ci",
+            "demo.rs": "ci",
+            "nested.rs": "missing.rs",
+            "bad.rs": "metadata",
             "ci..fast": "run",
             "ci.-fast": "run",
             "unit": ["t", "--manifest-path", "some app/Cargo.toml"],
@@ -2661,7 +2705,14 @@ mod tests {
             "danger": "fix --allow-no-vcs",
             "plus": "+nightly test"
         });
-        let parse = |name| super::resolve_alias(name, |key| Ok(aliases[key].clone()));
+        let parse = |name| super::resolve_alias(name, |key| Ok(aliases.get(key).cloned()));
+        assert_eq!(parse("demo.rs").unwrap(), parse("ci").unwrap());
+        assert_eq!(
+            parse("plain.rs").unwrap(),
+            ["run", "--manifest-path=plain.rs", "--"].map(std::ffi::OsString::from)
+        );
+        assert!(parse("nested.rs").is_err());
+        assert!(parse("bad.rs").is_err());
         assert_eq!(
             parse("ci").unwrap(),
             ["t", "--manifest-path", "some app/Cargo.toml", "--locked"]

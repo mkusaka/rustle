@@ -2136,7 +2136,9 @@ rustflags = ["--cfg=arm_ci"]
                 tests = self.invoke("test", "-Z", "script", "--manifest-path", "src/nested.rs", **env)
                 self.assertTrue("script_passes ... ok" in tests.stdout)
                 missing = self.invoke("test", "-m", "src/nested.rs", "--", "-Zscript", ok=False, **env)
-                self.assertTrue("requires `-Zscript`" in missing.stderr)
+                self.assertEqual(missing.returncode, 101)
+                self.assertEqual(missing.stderr.count("requires `-Zscript`"), 1)
+                self.assertNotIn("returned non-zero exit status", missing.stderr)
 
     def test_script_ignores_neighboring_bare_package(self):
         self.require_clif()

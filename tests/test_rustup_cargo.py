@@ -103,6 +103,16 @@ class RustupCargo(unittest.TestCase):
         self.assertEqual(self.invoke("-Zscript", "test", "-m", "src.rs"),
                          ["cargo-rustle", "rustle", "test", "-Zscript", "-m", "src.rs"])
 
+    def test_existing_script_requires_opt_in(self):
+        for name in ("app.rs", "tool"):
+            script = self.shim.parents[1] / name
+            script.write_text("fn main() {}")
+            result = subprocess.run([self.shim, str(script), "-Zscript"], capture_output=True,
+                                    env=dict(os.environ, CARGO_UNSTABLE_SCRIPT="false"))
+            self.assertEqual(result.returncode, 101)
+            self.assertEqual(result.stderr.count(b"requires -Zscript"), 1)
+            self.assertFalse(result.stdout)
+
     def test_script_config_after_chdir(self):
         project = self.shim.parents[1] / "local app"
         project.mkdir()

@@ -183,6 +183,7 @@ if [[ $nested == false || $direct_script == true ]]; then
             enabled=$("$CARGO" "${globals[@]}" -Zunstable-options config get unstable.script --format=json-value 2>/dev/null) || enabled=false
             if [[ $enabled != true ]]; then
                 echo "Running the file '$1' requires -Zscript." >&2
+                if [[ -f $1 ]]; then exit 101; fi
                 exit 2
             fi
         fi

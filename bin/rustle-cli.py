@@ -1776,6 +1776,10 @@ def alias_command(words):
     raise Error("missing Cargo alias command")
 
 
+def alias_name(name):
+    return re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_][A-Za-z0-9_-]*)*", name)
+
+
 def build_alias(name, directory):
     # Alias discovery precedes explicit
     # --config overrides, which are validated by the normal build path.
@@ -1789,18 +1793,27 @@ def build_alias(name, directory):
         if len(seen) >= 8 or name in seen:
             raise Error("recursive or excessive Cargo alias expansion")
         seen.add(name)
-        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_][A-Za-z0-9_-]*)*", name) or name in (
+        if not alias_name(name) or name in (
                 "add", "remove", "rm", "new", "init", "update", "clean", "install", "uninstall",
                 "fix", "publish", "package", "rustc", "rustdoc", "clippy", "nextest", "rustle",
                 "config", "metadata", "tree", "vendor", "fetch", "report", "watch"):
             raise Error("unsupported Rustle command or alias")
         # Dots in a key would be interpreted as nested tables by config get.
         key = "alias" if "." in name else "alias." + name
-        result = subprocess.run([cargo, "config", "get", "-Zunstable-options", "--offline",
+        # Make an absent alias table distinguishable from a config error.
+        # The empty name cannot match a command and never reaches the build.
+        marker = ['--config=alias.""=""'] if name.endswith(".rs") else []
+        result = subprocess.run([cargo, *marker, "config", "get", "-Zunstable-options", "--offline",
                                  "--format=json", key], capture_output=True, cwd=directory)
         if result.returncode:
             raise Error("unsupported Rustle command or alias")
-        value = json.loads(result.stdout).get("alias", {}).get(name)
+        aliases = json.loads(result.stdout).get("alias")
+        if not isinstance(aliases, dict):
+            raise Error("invalid Cargo alias table")
+        # Only an absent top-level alias can be an implicit script.
+        if len(seen) == 1 and name.endswith(".rs") and name not in aliases:
+            return ["run", "--manifest-path=" + name, "--"]
+        value = aliases.get(name)
         if isinstance(value, str):
             value = value.split()
         if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
@@ -1881,7 +1894,7 @@ def cargo_globals(args, *, changed=None):
             # Cargo checks the script opt-in for embedded manifests. Never
             # interpret the script's arguments as Cargo options.
             name = arg.rpartition("/")[2]
-            if arg.endswith(".rs") or ("/" in arg and name and "." not in name):
+            if (arg.endswith(".rs") and not alias_name(arg)) or ("/" in arg and name and "." not in name):
                 args[:index + 1] = ["run", *args[:index], "--manifest-path=" + arg, "--"]
                 return
             args[index:index + 1] = build_alias(arg, changed)
@@ -2389,4 +2402,8 @@ if __name__ == "__main__":
         print(f"rustle: {exc}", file=sys.stderr)
         sys.exit(101)
     except (Error, OSError, subprocess.SubprocessError, ValueError) as exc:
+        # output() captures stdout only. Cargo already printed its manifest
+        # diagnostic, so propagate its status without echoing the command.
+        if isinstance(exc, subprocess.CalledProcessError) and tuple(exc.cmd[1:2]) == ("metadata",):
+            sys.exit(exc.returncode if exc.returncode > 0 else 1)
         sys.exit(f"rustle: {exc}")

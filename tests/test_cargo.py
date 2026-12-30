@@ -350,6 +350,27 @@ class WrapperTests(unittest.TestCase):
             with self.assertRaises(API["Error"]):
                 API["cargo_globals"](["-Zscript", path])
 
+    def test_alias_before_script(self):
+        aliases = {"demo.rs": "test --help", "bad.rs": "metadata", "nested.rs": "missing.rs"}
+        result = subprocess.CompletedProcess([], 0, json.dumps({"alias": aliases}))
+        with patch("subprocess.run", return_value=result) as query:
+            args = ["--offline", "demo.rs", "--locked"]
+            API["cargo_globals"](args)
+            self.assertIn('--config=alias.""=""', query.call_args.args[0])
+            self.assertEqual(args, ["test", "--offline", "--help", "--locked"])
+            for name in ("bad.rs", "nested.rs"):
+                with self.assertRaises(API["Error"]):
+                    API["cargo_globals"](["-Zscript", name])
+        absent = subprocess.CompletedProcess([], 0, json.dumps({"alias": {"": ""}}))
+        for reply in (result, absent):
+            with patch("subprocess.run", return_value=reply):
+                args = ["-Zscript", "plain.rs", "--help"]
+                API["cargo_globals"](args)
+                self.assertEqual(args, ["run", "-Zscript", "--manifest-path=plain.rs", "--", "--help"])
+        with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 101, b"", b"error")):
+            with self.assertRaises(API["Error"]):
+                API["cargo_globals"](["-Zscript", "demo.rs"])
+
     def test_build_aliases_stay_in_rustle(self):
         aliases = {"unit": ["t", "--manifest-path", "some app/Cargo.toml"],
                    "ci.test": "unit --locked", "ci..test": "run", "ci.-test": "run",
