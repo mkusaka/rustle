@@ -127,3 +127,21 @@ features compared here. The check does not establish equivalent CPU
 tuning or instruction selection. Run `python3 tools/generate-cpu-presets.py
 --check` with the stock pinned toolchain to verify the table. The staged
 backend uses the packaged data and never queries the control.
+
+### Local Cargo comparisons
+
+Use a trusted workspace with a lockfile and cached dependencies. The
+runner executes its build scripts and tests. Use a shell without custom
+compiler, wrapper or backend overrides. The stock and Rustle invocations
+use separate temporary output directories.
+
+```bash
+python3 tools/compare-local-tests.py . --lib
+python3 tools/compare-local-tests.py . --doc --filter example
+```
+
+The comparison keeps suite boundaries, duplicate test names and filtered
+counts. The summary omits names and paths. Matching failures, empty runs
+and incomplete output all return nonzero. Rustle traces must report
+Cranelift with LLVM disabled. This check does not audit runtime libraries
+or prove that every dependency was compiled without LLVM.
