@@ -198,7 +198,8 @@ replace(f, anchor, """        let mut frame_layout = frame_layout;
 # AAPCS64 and RV64 sibling transfers keep the argument registers, the caller's stack footprint and
 # the SystemV return path. Never enable arbitrary SystemV tail calls.
 replace("verifier/mod.rs", "        if !cc.supports_tail_calls() {", """
-        let sibling = self.func.rustle_sibling_tail && cc == CallConv::SystemV
+        let sibling = self.func.rustle_sibling_tail
+            && matches!(cc, CallConv::SystemV | CallConv::RustlePreserveNone)
             && signature == &self.func.signature
             && self.isa.is_none_or(|isa| matches!(isa.triple().architecture,
                 target_lexicon::Architecture::Aarch64(_) | target_lexicon::Architecture::Riscv64(_)));
@@ -208,13 +209,17 @@ replace("machinst/abi.rs", """            debug_assert_eq!(
                 isa::CallConv::Tail,
                 "Can only do `return_call`s from within a `tail` calling convention function"
             );""", """            debug_assert!(self.call_conv == isa::CallConv::Tail
-                || (self.rustle_sibling_tail && self.call_conv == isa::CallConv::SystemV
+                || (self.rustle_sibling_tail
+                    && matches!(self.call_conv, isa::CallConv::SystemV | isa::CallConv::RustlePreserveNone)
                     && call_conv == self.call_conv
                     && stack_arg_space == sigs[self.sig].sized_stack_arg_space));""")
 # x1 is an ordinary argument in AAPCS64. x9 is caller-saved, outside the
 # argument set (including x8 for sret) and untouched by the epilogue.
 replace("isa/aarch64/inst/mod.rs", "            collector.reg_fixed_use(&mut info.dest, xreg(1));",
-        """            let target = if info.uses.iter().any(|arg| arg.preg == xreg(1)) {
+        """            // PreserveNone assigns x9 to argument 23 and never assigns x8.
+            let target = if info.uses.iter().any(|arg| arg.preg == xreg(9)) {
+                xreg(8)
+            } else if info.uses.iter().any(|arg| arg.preg == xreg(1)) {
                 xreg(9)
             } else {
                 xreg(1)
@@ -539,6 +544,80 @@ replace(f, anchor, "isa::CallConv::WindowsFastcall | " + anchor)
 anchor = "            (isa::CallConv::WindowsFastcall, false) => WINDOWS_CLOBBERS,"
 replace(f, anchor, anchor + "\n            (isa::CallConv::WindowsFastcall, true) => SYSV_CLOBBERS,")
 
+# PreserveNone has its own argument register order. Keep Fast and ordinary
+# AAPCS64 unchanged, including for targets using rustc's fallback convention.
+f = "isa/call_conv.rs"
+for anchor, extra in (
+    ("    PreserveAll,\n", "    /// AArch64 Linux Rust preserve-none.\n    RustlePreserveNone,\n"),
+    ("            | CallConv::PreserveAll\n", "            | CallConv::RustlePreserveNone\n"),
+    ('            Self::PreserveAll => "preserve_all",\n',
+     '            Self::RustlePreserveNone => "rustle_preserve_none",\n'),
+    ('            "preserve_all" => Ok(Self::PreserveAll),\n',
+     '            "rustle_preserve_none" => Ok(Self::RustlePreserveNone),\n'),
+):
+    replace(f, anchor, anchor + extra)
+anchor = "CallConv::PreserveAll | CallConv::AppleAarch64 => {"
+replace(f, anchor, "CallConv::RustlePreserveNone | " + anchor)
+# Other backends' exhaustive matches must reject this AArch64-only variant.
+path = root / "src/isa/x64/abi.rs"
+anchor = "CallConv::AppleAarch64 => unreachable!()"
+if path.read_text().count(anchor) != 3:
+    raise SystemExit("unexpected x64 calling convention matches")
+path.write_text(path.read_text().replace(anchor, "CallConv::RustlePreserveNone | " + anchor))
+anchor = "            | isa::CallConv::AppleAarch64\n"
+replace("isa/pulley_shared/abi.rs", anchor, anchor + "            | isa::CallConv::RustlePreserveNone\n")
+anchor = "                || call_conv == isa::CallConv::AppleAarch64\n"
+replace("machinst/abi.rs", anchor, anchor + "                || call_conv == isa::CallConv::RustlePreserveNone\n")
+
+f = "isa/aarch64/abi.rs"
+anchor = "            let (rcs, reg_types) = Inst::rc_for_type(&param.value_type)?;"
+if package["version"] == "0.135.0":
+    anchor = anchor.replace("&param.value_type", "param.value_type")
+replace(f, anchor, anchor + """
+            // The hidden result pointer consumes the first integer position.
+            // Returns and vector arguments keep the normal AAPCS64 layout.
+            if call_conv == isa::CallConv::RustlePreserveNone
+                && args_or_rets == ArgsOrRets::Args && rcs[0] == RegClass::Int
+            {
+                const GPRS: [u8; 24] = [
+                    20, 21, 22, 23, 24, 25, 26, 27, 28, 0, 1, 2,
+                    3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 9, 15,
+                ];
+                // An i128 may start in any position, even the last register.
+                // Only a wholly stack-passed pair needs 16-byte alignment.
+                if usize::from(next_xreg) == GPRS.len() {
+                    next_stack = align_to(next_stack, param.value_type.bytes().max(8));
+                }
+                let mut slots = smallvec![];
+                for &ty in reg_types.iter() {
+                    if let Some(&num) = GPRS.get(usize::from(next_xreg)) {
+                        slots.push(ABIArgSlot::Reg {
+                            reg: xreg(num).to_real_reg().unwrap(), ty, extension: param.extension,
+                        });
+                        next_xreg += 1;
+                    } else {
+                        slots.push(ABIArgSlot::Stack {
+                            offset: i64::from(next_stack), ty, extension: param.extension,
+                        });
+                        next_stack += 8;
+                    }
+                }
+                args.push(ABIArg::Slots { slots, purpose: param.purpose });
+                continue;
+            }
+""")
+anchor = "            (isa::CallConv::Tail, true) => ALL_CLOBBERS,"
+replace(f, anchor, anchor + "\n            (isa::CallConv::RustlePreserveNone, _) => ALL_CLOBBERS,")
+anchor = "            | isa::CallConv::AppleAarch64 => PAYLOAD_REGS,"
+replace(f, anchor, "            | isa::CallConv::RustlePreserveNone\n" + anchor)
+anchor = "    // FIXME: We need to inspect whether a function is returning Z or P regs too."
+replace(f, anchor, """    if call_conv == isa::CallConv::RustlePreserveNone {
+        return r.class() == RegClass::Int && r.hw_enc() == 19;
+    }
+
+""" + anchor)
+
+f = "isa/x64/abi.rs"
 # Win64 epilogues must end with a contiguous ADD/POP/RET. An intervening
 # MOV could cause a fallback unwind from already released save slots.
 # gen_clobber_restore has already deallocated the entire fixed frame.

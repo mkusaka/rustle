@@ -534,6 +534,34 @@ class WorkspaceSelection(unittest.TestCase):
 
 
 class WatchProfiles(unittest.TestCase):
+    def test_same_package_tracks_each_target_independently(self):
+        cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            records = root / "profiles"
+            env = {"RUSTLE_WATCH_PROFILES": str(records), "CARGO_MANIFEST_DIR": str(root)}
+            host, guest = root / "host", root / "guest"
+            host.write_text("host")
+            guest.write_text("guest")
+            cold = cli["ProfileRegistry"](records)
+            record = cli["remember_profiles"]
+            record(["-Cprofile-use=legacy"], env)
+            record(["--target=guest", f"-Cprofile-use={guest}"], env)
+            record(["--target", "host", f"-Cprofile-use={host}"], env)
+            self.assertEqual(cold.poll(), 0)
+            self.assertEqual(set(cold.inputs), {str(host), str(guest)})
+            warm = cli["ProfileRegistry"](records)
+            guest.unlink()
+            self.assertEqual(cold.poll(), 1)
+            self.assertEqual(warm.poll(), 1)
+            before = records.stat()
+            record(["--target", "guest"], env)
+            os.utime(records, ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.assertEqual(warm.poll(), 1)
+            self.assertEqual(set(warm.inputs), {str(host)})
+            host.unlink()
+            self.assertEqual(warm.poll(), 2)
+
     def test_watch_final_cargo_config_inputs(self):
         cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
         with tempfile.TemporaryDirectory() as tmp:

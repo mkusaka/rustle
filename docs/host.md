@@ -1162,12 +1162,20 @@ Build all participants in the experimental tail ABI with the same backend.
 
 ## Rust preserve-none ABI
 
-The pinned compiler's unstable `extern "rust-preserve-none"` permits a
-conservative register-saving convention. Rustle uses the ordinary target
-convention for both definitions and calls, including function pointers.
-Build both sides with the same backend. A separately compiled LLVM function
-can use a different register assignment. The preserve-none optimization
-itself is unavailable.
+On AArch64 GNU/Linux, the pinned compiler's `extern "rust-preserve-none"`
+passes integer arguments in x20–x28, x0–x7, x10–x14, x9 and x15, in that
+order. An indirect result pointer takes x20. A 128-bit argument may
+straddle x15 and the stack. The
+[mixed-backend probe](../tools/test-aarch64-preserve-none.py) checks
+calls in both directions, function pointers, slices, register and stack
+arguments with `f16`, `f32`, `f64` and `f128`, an indirect sibling tail
+call and a caught panic at optimization levels 0 and 3.
+
+On RV64GC GNU/Linux both backends use the ordinary Rust register
+assignment. See the [RV64 call tests](compatibility-matrix.md#rv64-calling-convention).
+Elsewhere Rustle uses the conservative convention allowed by this
+unstable ABI. Build both sides with the same backend on those targets
+because LLVM may use a different register assignment.
 
 ## x86 interrupt entry points
 

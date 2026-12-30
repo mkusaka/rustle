@@ -1,4 +1,4 @@
-"""Verify AArch64 GNU/Linux stack guards with C callers and glibc."""
+"""Verify AArch64 and RV64 GNU/Linux stack guards with C callers and glibc."""
 import os
 from pathlib import Path
 import subprocess
@@ -42,16 +42,18 @@ int main(void) {
 """
 
 
-def main(compiler, plugin):
-    target = "aarch64-unknown-linux-gnu"
+def main(compiler, plugin, rv64=False):
+    arch = "riscv64" if rv64 else "aarch64"
+    target = "riscv64gc-unknown-linux-gnu" if rv64 else "aarch64-unknown-linux-gnu"
+    marker = "(rustle-rv64-ssp-v1)" if rv64 else "(rustle-aarch64-ssp-v1)"
     rustc = [compiler, f"-Zcodegen-backend={plugin}"]
     report = subprocess.check_output([*rustc, "-vV"], text=True, timeout=120)
-    if "(rustle-aarch64-ssp-v1)" not in report:
-        raise SystemExit("Expected the staged ARM64 stack protection backend")
+    if marker not in report.split():
+        raise SystemExit(f"Expected the staged {arch} stack protection backend")
     prefix, runner = "", []
     if f"host: {target}" not in report:
-        prefix = "aarch64-linux-gnu-"
-        runner = ["qemu-aarch64", "-L", os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")]
+        prefix = f"{arch}-linux-gnu-"
+        runner = [f"qemu-{arch}", "-L", os.environ.get("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
     gcc = prefix + "gcc"
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
@@ -64,13 +66,16 @@ def main(compiler, plugin):
         flags = [*rustc, "--edition=2024", "-Ccodegen-units=1", "--emit=obj", "--crate-type=lib",
                  "-Cpanic=abort", "-Apartial_stack_protector", "-Zallow-partial-mitigations=stack-protector"]
         (work / "empty.rs").write_text("#![feature(no_core)] #![no_core]")
-        unsupported = subprocess.run([*flags, "--target=aarch64-unknown-linux-musl",
+        unsupported = subprocess.run([*flags, "--target=" + target.removesuffix("gnu") + "musl",
                                       "-Zstack-protector=all", "empty.rs"], cwd=work, timeout=120,
                                      capture_output=True, text=True)
         if not unsupported.returncode or "stack protection requires" not in unsupported.stderr:
             raise SystemExit(f"Missing diagnostic outside the supported ABI: {unsupported.stderr}")
         source = work / "guards.rs"
-        source.write_text(SOURCE)
+        # The pinned RV64 emitter supports C sibling calls. The dedicated
+        # Tail convention here is specific to the AArch64 fixture.
+        source.write_text(SOURCE.replace('extern "tail"', 'extern "C"')
+                          .replace(", rust_tail_cc", "") if rv64 else SOURCE)
         for level in ("0", "3"):
             for mode in ("none", "strong", "all"):
                 run(*flags, "--target=" + target, "-Clinker=" + gcc, "-Copt-level=" + level,
@@ -80,7 +85,9 @@ def main(compiler, plugin):
                     if (marker in asm) != (mode != "none"):
                         raise SystemExit(f"Unexpected {marker} at {mode}, O{level}")
                 for name in ("guarded", "plain", "direct", "indirect"):
-                    body = asm.split(f"<{name}>:\n", 1)[1].split("\n\n", 1)[0]
+                    # RV64 GOT references have local labels. Objdump inserts
+                    # blank lines at those labels inside a single function.
+                    body = asm.split(f"<{name}>:\n", 1)[1].split("Disassembly of section ", 1)[0]
                     if mode == "all" or (mode == "strong" and name == "guarded"):
                         if not 0 <= body.find("_save") < body.find("_check"):
                             raise SystemExit(f"Missing guards for {name} at {mode}, O{level}")
@@ -92,7 +99,13 @@ def main(compiler, plugin):
                 if mode == "all":
                     run(*link, "-static")
                     run(*runner, "./probe")
-    print("AArch64 stack protection passed none, strong, all, glibc PIE and static links")
+                    # Check guard relocations also survive GNU assembly.
+                    run(*flags, "--target=" + target, "-Clinker=" + gcc, "-Copt-level=" + level,
+                        "-Zstack-protector=all", "--emit=asm=guards.s", source)
+                    run(prefix + "as", "guards.s", "-o", "probe.o")
+                    run(*link, "-fPIE", "-pie", "-Wl,-z,text")
+                    run(*runner, "./probe")
+    print(f"{arch} stack protection passed none, strong, all, glibc PIE and static links")
 
 
 if __name__ == "__main__":

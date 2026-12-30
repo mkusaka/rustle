@@ -41,20 +41,30 @@ pub(crate) fn record(flags: &[String]) -> Result<()> {
     register(Path::new(&dir), &package, flags)
 }
 
+fn discard(file: &Path) -> std::io::Result<()> {
+    match fs::remove_file(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 fn register(dir: &Path, package: &std::ffi::OsStr, flags: &[String]) -> Result<()> {
     let mut args = flags.iter().map(String::as_str);
     let paths = super::parse_profiles(&mut args);
     if paths.is_empty() && !dir.exists() {
         return Ok(());
     }
-    let key = Sha256::digest(package.as_encoded_bytes());
-    let file = dir.join(format!("{key:x}.json"));
+    // Cargo can build the same package for several targets concurrently.
+    // Retire the old package-wide record only when this package rebuilds.
+    let mut key = Sha256::new().chain_update(package.as_encoded_bytes());
+    if let Some(target) = super::super::option(flags, "--target")? {
+        discard(&dir.join(format!("{:x}.json", key.clone().finalize())))?;
+        key.update([0]);
+        key.update(target.as_bytes());
+    }
+    let file = dir.join(format!("{:x}.json", key.finalize()));
     if paths.is_empty() {
-        if let Err(e) = fs::remove_file(file)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(e.into());
-        }
+        discard(&file)?;
         return Ok(());
     }
     let mut inputs = BTreeMap::new();
@@ -76,7 +86,7 @@ fn register(dir: &Path, package: &std::ffi::OsStr, flags: &[String]) -> Result<(
 
 pub(super) struct Registry {
     dir: PathBuf,
-    seen: Stamp,
+    seen: BTreeMap<PathBuf, Stamp>,
     inputs: BTreeMap<PathBuf, Stamp>,
 }
 
@@ -85,7 +95,7 @@ impl Registry {
         let (_, value) = cmd.get_envs().find(|(key, _)| *key == REGISTRY)?;
         let mut registry = Self {
             dir: PathBuf::from(value?),
-            seen: None,
+            seen: BTreeMap::new(),
             inputs: BTreeMap::new(),
         };
         registry.reset();
@@ -104,21 +114,28 @@ impl Registry {
     }
 
     fn reload(&mut self) {
-        let current = stamp(&self.dir);
+        // Multiple compiler processes can publish and remove records within
+        // one directory timestamp tick. Track each atomically replaced file.
+        let mut current = BTreeMap::new();
+        if let Ok(entries) = fs::read_dir(&self.dir) {
+            for file in entries.flatten() {
+                let path = file.path();
+                if path.extension().is_some_and(|s| s == "json") {
+                    let state = stamp(&path);
+                    current.insert(path, state);
+                }
+            }
+        }
         if self.seen == current {
             return;
         }
         self.seen = current;
         let mut next = BTreeMap::new();
-        if let Ok(entries) = fs::read_dir(&self.dir) {
-            for file in entries.flatten() {
-                let path = file.path();
-                if path.extension().is_some_and(|s| s == "json")
-                    && let Ok(data) = fs::read(path)
-                    && let Ok(inputs) = serde_json::from_slice::<BTreeMap<PathBuf, Stamp>>(&data)
-                {
-                    next.extend(inputs);
-                }
+        for path in self.seen.keys() {
+            if let Ok(data) = fs::read(path)
+                && let Ok(inputs) = serde_json::from_slice::<BTreeMap<PathBuf, Stamp>>(&data)
+            {
+                next.extend(inputs);
             }
         }
         // New paths use the stamp taken before rustc started. Registration
@@ -140,6 +157,52 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_package_tracks_each_target_independently() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let package = tmp.path().as_os_str();
+        let dir = tmp.path().join("profiles");
+        let mut cmd = std::process::Command::new("cargo");
+        cmd.env(REGISTRY, &dir);
+        let mut cold = Registry::new(&cmd).unwrap();
+        let guest = tmp.path().join("guest");
+        let host = tmp.path().join("host");
+        fs::write(&guest, "guest")?;
+        fs::write(&host, "host")?;
+        register(&dir, package, &["-Cprofile-use=legacy".into()])?;
+        register(
+            &dir,
+            package,
+            &[
+                "--target=guest".into(),
+                format!("-Cprofile-use={}", guest.display()),
+            ],
+        )?;
+        register(
+            &dir,
+            package,
+            &[
+                "--target".into(),
+                "host".into(),
+                format!("-Cprofile-use={}", host.display()),
+            ],
+        )?;
+        assert!(!cold.changed());
+        assert_eq!(cold.inputs.len(), 2);
+        let mut warm = Registry::new(&cmd).unwrap();
+        fs::remove_file(&guest)?;
+        assert!(cold.changed());
+        assert!(warm.changed());
+        let directory = fs::File::open(&dir)?;
+        let before = directory.metadata()?.modified()?;
+        register(&dir, package, &["--target".into(), "guest".into()])?;
+        directory.set_modified(before)?;
+        assert!(!warm.changed());
+        fs::remove_file(host)?;
+        assert!(warm.changed());
+        Ok(())
+    }
 
     #[test]
     fn track_cold_and_warm_config_inputs() -> Result<()> {

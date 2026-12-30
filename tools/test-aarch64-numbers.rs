@@ -1,5 +1,5 @@
 // Build with the pinned nightly. All values pass through safe Rust interfaces.
-#![feature(f16, f128, portable_simd)]
+#![feature(f16, f128, float_conversions, portable_simd)]
 
 use std::hint::black_box;
 use std::simd::{Simd, prelude::*};
@@ -237,31 +237,41 @@ fn magnitude(bits: u128, exponent_bits: u32, fraction: u32) -> u128 {
 }
 
 fn saturation() {
-    macro_rules! pair {
-        ($x:expr, $i:expr, $u:expr, $s:ty, $t:ty) => {
+    macro_rules! convert {
+        ($x:expr, $ty:ty, $expected:expr, $fits:expr) => {{
+            let expected = $expected as $ty;
+            assert_eq!(black_box($x as $ty), expected);
+            assert_eq!(black_box($x.to_int_saturating::<$ty>()), expected);
+            let checked = $fits.then_some(expected);
             assert_eq!(
-                black_box($x as $s) as i128,
-                $i.clamp(<$s>::MIN as i128, <$s>::MAX as i128)
+                $x.to_int_checked::<$ty>(),
+                checked,
+                "bits {:x}",
+                $x.to_bits()
             );
-            assert_eq!(black_box($x as $t) as u128, $u.min(<$t>::MAX as u128));
-        };
+            if checked.is_some() {
+                assert_eq!($x.to_int_strict::<$ty>(), expected);
+            }
+        }};
     }
     macro_rules! check {
         ($ty:ty, $exp:expr, $fraction:expr) => {{
             let sign = 1u128 << ($exp + $fraction);
             let inf = sign - (1u128 << $fraction);
             let bias = (1u128 << ($exp - 1)) - 1;
-            let mut samples = vec![0, 1, inf - 1, inf, inf + 1, sign - 1];
-            // Probe all integer powers of two and three neighboring floats
-            // on each side, including both signed and unsigned cast limits.
-            for n in 0..=128u128 {
-                let b = (n + bias) << $fraction;
-                if b >= inf {
-                    break;
-                }
-                samples.push(b);
-                for d in 1..=3 {
-                    samples.extend([b - d, b + d]);
+            let mut samples = Vec::new();
+            if $exp == 5 {
+                // Cover every binary16 encoding, including NaN payloads.
+                samples.extend(0..sign);
+            } else {
+                samples.extend([0, 1, inf - 1, inf, inf + 1, sign - 1]);
+                // Probe powers of two and three neighboring floats on each side.
+                for n in 0..=128u128 {
+                    let b = (n + bias) << $fraction;
+                    if b >= inf {
+                        break;
+                    }
+                    samples.extend(b - 3..=b + 3);
                 }
             }
             for bits in samples {
@@ -276,11 +286,27 @@ fn saturation() {
                     } else {
                         -(abs as i128)
                     };
-                    pair!(x, signed, unsigned, i8, u8);
-                    pair!(x, signed, unsigned, i16, u16);
-                    pair!(x, signed, unsigned, i32, u32);
-                    pair!(x, signed, unsigned, i64, u64);
-                    pair!(x, signed, unsigned, i128, u128);
+                    let negative = raw & sign != 0;
+                    // No input has 128 significant bits. This sentinel
+                    // always indicates overflow, even for u128.
+                    let valid = bits < inf && abs != u128::MAX;
+                    macro_rules! pair {
+                        ($s:ty, $u:ty) => {{
+                            let lower = <$s>::MIN as i128;
+                            let upper = <$s>::MAX as i128;
+                            let limit = upper as u128 + u128::from(negative);
+                            convert!(x, $s, signed.clamp(lower, upper), valid && abs <= limit);
+                            let limit = <$u>::MAX as u128;
+                            let fits = valid && (!negative || abs == 0) && abs <= limit;
+                            convert!(x, $u, unsigned.min(limit), fits);
+                        }};
+                    }
+                    pair!(i8, u8);
+                    pair!(i16, u16);
+                    pair!(i32, u32);
+                    pair!(i64, u64);
+                    pair!(i128, u128);
+                    pair!(isize, usize);
                 }
             }
         }};

@@ -377,7 +377,9 @@ fn check_driver_flags<'a>(
     let dwo = has("(rustle-dwo-v1)")
         && (!arm || has("(rustle-aarch64-dwo-v1)"))
         && (!rv64 || has("(rustle-rv64-dwo-v1)"));
-    let ssp = has("(rustle-ssp-v1)") && (!arm || has("(rustle-aarch64-ssp-v1)"));
+    let ssp = has("(rustle-ssp-v1)")
+        && (!arm || has("(rustle-aarch64-ssp-v1)"))
+        && (!rv64 || has("(rustle-rv64-ssp-v1)"));
     let sizes = has("(rustle-sizes-v1)")
         && (!arm || has("(rustle-aarch64-sizes-v1)"))
         && (!rv64 || has("(rustle-rv64-sizes-v1)"));
@@ -575,12 +577,13 @@ fn check_driver_flags<'a>(
             }
             return Err("Cranelift does not support this fentry mode. Use -Zinstrument-mcount=yes for ordinary mcount.".into());
         }
-        if arm
-            && !disabled
-            && matches!(key, "lto" | "dylib-lto" | "thinlto" | "linker-plugin-lto")
-            && !has("(rustle-aarch64-lto-v1)")
-        {
-            return Err("Cranelift requires AArch64 LTO support".into());
+        if !disabled && matches!(key, "lto" | "dylib-lto" | "thinlto" | "linker-plugin-lto") {
+            if arm && !has("(rustle-aarch64-lto-v1)") {
+                return Err("Cranelift requires AArch64 LTO support".into());
+            }
+            if rv64 && !has("(rustle-rv64-lto-v1)") {
+                return Err("Cranelift requires RV64 LTO support".into());
+            }
         }
         let unsupported = match key {
             "lto" => {
@@ -1197,6 +1200,12 @@ mod tests {
             ("sizes", "sizes", "-Zemit-stack-sizes"),
             ("pfe", "pfe", "-Zpatchable-function-entry=7,3"),
             ("gnu-as", "asm", "--emit=asm=entry.s,obj"),
+            ("lto", "lto", "-Clto=thin"),
+            ("lto", "lto", "-Clto=fat"),
+            ("thin-local", "lto", "-Zthinlto"),
+            ("dylib-lto", "lto", "-Zdylib-lto"),
+            ("ssp", "ssp", "-Zstack-protector=strong"),
+            ("ssp", "ssp", "-Zstack-protector=all"),
             ("mcount", "mcount", "-Zinstrument-mcount=yes"),
             ("cov", "cov", "-Cinstrument-coverage"),
             ("pgo", "pgo", "-Cprofile-generate"),

@@ -1,4 +1,4 @@
-"""GNU/Linux x86-64 and AArch64 CLIF link-time optimization on the pinned rustc driver."""
+"""GNU/Linux x86-64, AArch64 and RV64GC CLIF link-time optimization on the pinned rustc driver."""
 from pathlib import Path
 import sys
 
@@ -21,7 +21,7 @@ def splice(name, first, last, text):
     p.write_text(s[:start] + text + s[end:])
 
 
-replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-z-output-v1) (rustle-split-output-v1) (rustle-asm-lto-v1) (rustle-obj-lto-v1) (rustle-mixed-rlib-v1) (rustle-rlib-lto-v1) (rustle-worker-errors-v1) (rustle-thin-local-v1) (rustle-proc-lto-v1) (rustle-dylib-lto-v1) (rustle-lto-ffi-v1) (rustle-lto-inc-v1) (rustle-lto-v1) (rustle-aarch64-lto-v1)")
+replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-z-output-v1) (rustle-split-output-v1) (rustle-asm-lto-v1) (rustle-obj-lto-v1) (rustle-mixed-rlib-v1) (rustle-rlib-lto-v1) (rustle-worker-errors-v1) (rustle-thin-local-v1) (rustle-proc-lto-v1) (rustle-dylib-lto-v1) (rustle-lto-ffi-v1) (rustle-lto-inc-v1) (rustle-lto-v1) (rustle-aarch64-lto-v1) (rustle-rv64-lto-v1)")
 replace("lib.rs", '#[cfg(feature = "jit")]\nextern crate rustc_structures;', 'extern crate rustc_structures;')
 splice("lib.rs", "        match (sess.target.requires_lto,", "        if sess.opts.cg.instrument_coverage()", """
         let lto = !matches!(sess.early_lto(), LtoCli::Unspecified | LtoCli::No);
@@ -41,8 +41,8 @@ splice("lib.rs", "        match (sess.target.requires_lto,", "        if sess.op
         }
         if sess.target.requires_lto || (lto || producer || rustle_local_thin)
             && !matches!(sess.opts.target_triple.to_string().as_str(),
-                "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu") {
-            sess.dcx().fatal("CLIF LTO requires x86-64 or AArch64 GNU/Linux");
+                "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu") {
+            sess.dcx().fatal("CLIF LTO requires x86-64, AArch64 or RV64GC GNU/Linux");
         }
 
 """)
@@ -95,7 +95,7 @@ replace(aot, anchor, """    // Cargo omits both graph LTO and linker-plugin flag
             && tcx.sess.opts.output_types.contains_key(&OutputType::Exe)
             && tcx.sess.opts.optimize != rustc_session::config::OptLevel::No
             && matches!(tcx.sess.opts.target_triple.to_string().as_str(),
-                "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu"));
+                "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu"));
 """ + anchor)
 anchor = "                module.codegened_functions.push(codegened_function);"
 replace(aot, anchor, """                if summarize

@@ -2241,15 +2241,21 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
     let explicit_target = host_target || !cross_targets.is_empty();
     let mut probe = None;
     let manifest = project_manifest(flags)?;
+    // Cargo's rustc --print queries requested targets without selecting
+    // packages. A compiler argument after -- still uses the package target.
+    let print_query = action == "rustc"
+        && flags
+            .iter()
+            .any(|arg| arg == "--print" || arg.starts_with("--print="));
     // An explicit report target names an existing cache, including one
     // produced by building a different set of workspace members.
-    let data = if action == "report" && !use_defaults {
+    let data = if print_query || (action == "report" && !use_defaults) {
         toml::Table::new()
     } else {
         target_manifest(&manifest, true).unwrap_or_default()
     };
     let mut platforms = std::collections::BTreeSet::new();
-    if (action != "report" && selecting_members(flags))
+    if (!print_query && action != "report" && selecting_members(flags))
         || data
             .get("workspace")
             .is_some_and(|w| !data.contains_key("package") || w.get("default-members").is_some())

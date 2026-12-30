@@ -479,6 +479,7 @@ fn dependencies(
     use object::{ObjectSection as _, read::archive::ArchiveFile};
     let arch = match c.target_arch.as_str() {
         "aarch64" => object::Architecture::Aarch64,
+        "riscv64" => object::Architecture::Riscv64,
         "x86_64" => object::Architecture::X86_64,
         _ => return Err("unsupported Cranelift LTO architecture".into()),
     };
@@ -503,6 +504,9 @@ fn dependencies(
                 || !obj.is_64()
                 || !obj.is_little_endian()
                 || obj.kind() != object::ObjectKind::Relocatable
+                // ELF64 little-endian e_flags at byte 48. LP64D requires
+                // EF_RISCV_FLOAT_ABI_DOUBLE and no EF_RISCV_RVE.
+                || (arch == object::Architecture::Riscv64 && bytes[48] & 0x0e != 0x04)
             {
                 return Err(
                     "Cranelift LTO needs native ELF64 objects for the selected target".into(),
@@ -767,6 +771,7 @@ fn merge(
     // tools even though the input is relocatable and no libraries are linked.
     let linker = match c.target_arch.as_str() {
         "aarch64" if !cfg!(target_arch = "aarch64") => "aarch64-linux-gnu-ld.bfd",
+        "riscv64" if !cfg!(target_arch = "riscv64") => "riscv64-linux-gnu-ld.bfd",
         "x86_64" if !cfg!(target_arch = "x86_64") => "x86_64-linux-gnu-ld.bfd",
         _ => "ld.bfd",
     };

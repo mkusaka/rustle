@@ -48,10 +48,14 @@ reductions and saturating casts to signed and unsigned 8-, 16-, 32- and
 64-bit integers.
 
 The scalar cast checks decode `f16`, `f32`, `f64` and `f128` bits with
-integer arithmetic. They compare 56,760 saturating conversions to signed
-and unsigned integers from 8 to 128 bits. Inputs include both signs of zero,
-infinity and NaN, as well as each finite power from 2⁰ through 2¹²⁸ and
-three neighboring values on each side.
+integer arithmetic. The 851,712 input and destination pairs retain the
+original 56,760 saturating cast checks. They cover all integer widths,
+including signed and unsigned integers from 8 to 128 bits, `isize` and
+`usize`. Each pair checks the `as` cast, `to_int_saturating` and
+`to_int_checked`. Values in range after truncation also check
+`to_int_strict`. Inputs cover all 65,536 binary16 encodings. The wider
+formats include both signs of zero, infinity and NaN, as well as each
+finite power from 2⁰ through 2¹²⁸ and three neighboring values on each side.
 
 In the reverse direction the probe checks 20,911 integer casts to `f16`,
 `f32`, `f64` and `f128` using integer arithmetic for the expected bits.
@@ -87,8 +91,8 @@ the same target math library for both compilers. It does not test the
 accuracy of that library. The pinned musl target lacks
 `target_has_reliable_f128_math` and skips this part.
 
-Both targets compare 29 binary16 math results for each of 65,536
-input pairs, or 1,900,544 results at each optimization level. Each
+Both targets compare 30 binary16 math results for each of 65,536
+input pairs, or 1,966,080 results at each optimization level. Each
 operand covers every binary16 encoding once. The pairs do not cover
 all combinations. The same NaN normalization applies to both widths.
 
@@ -121,7 +125,10 @@ runs the same register checks on ten AArch64 Apple targets, including
 iOS, Mac Catalyst and the simulators, and on Windows MSVC, GNU-LLVM
 and UWP MSVC. It reads the eleventh argument to check consecutive
 stack slots. The bfloat16 stride is two bytes on Apple platforms and
-eight bytes on Windows. The narrow SIMD stride is eight bytes on both.
+eight bytes on Windows. A one-lane binary16 vector has the same stride.
+Two binary16 lanes or a single binary32 lane take eight bytes on both
+platforms, just like the narrow integer vectors. The floating-point
+vector tests cover both Rust and C calling conventions.
 
 ### Compare libm on four GNU/Linux architectures
 
@@ -487,8 +494,10 @@ vectors on those three targets. It includes integer lanes of every
 width from 8 to 64 bits, plus binary16, binary32 and binary64 lanes.
 It also covers twelve narrower integer vector shapes. One, two or
 four lanes share a single 64-bit register, with each lane extended
-separately. Vectors and named scalar quads share the eight SIMD registers.
-Each target runs 522 LLVM controls and 1,044 mixed calls at O0 and again
+separately. Two binary16 lanes or a single binary32 lane occupy the
+low 32 bits of a SIMD register. Vectors and named scalar quads share
+the eight SIMD registers.
+Each target runs 558 LLVM controls and 1,116 mixed calls at O0 and again
 at O3. It checks that Rustle rejects unnamed vectors and any argument
 that would require a ninth SIMD register.
 
@@ -524,8 +533,10 @@ GNU/Linux, musl Linux, FreeBSD, macOS and the iOS simulator. It reads
 the final vector and two unnamed scalars. With eight and nine named
 vectors, it checks signed and unsigned 8-, 16-, 32- and 64-bit lanes
 and `f16`, `f32` and `f64` lanes. It also checks one, seven and ten
-named vectors of `u8`, `u32` and `f32`. Each target runs 372 LLVM
-controls and 744 mixed calls at each of O0 and O3.
+named vectors of `u8`, `u32` and `f32`. A further 84 controls check
+the 32-bit layouts of one `f32` lane and two `f16` lanes, with seven
+through thirteen named vectors. Each target runs 456 LLVM controls
+and 912 mixed calls at each of O0 and O3.
 
 The same five targets also check 16-byte-aligned records without
 padding. The fields are four `f32` values,
@@ -778,6 +789,19 @@ emitted 471. For the independently built Ohm candidate set
 This selects the candidate without starting the LLVM control. Each run
 checks the target and option inventories against the compiler. Enabling
 a gate on a minimal program does not exercise its semantics.
+
+### RV64 link-time optimization and stack protection
+
+`tools/test-riscv64-lto.py` runs the same archive, symbol selection and
+merged-object checks as the AArch64 probe. Both fat LTO and ThinLTO
+reject a Rust archive containing a soft-float object before importing
+its CLIF summary. Cross builds need `riscv64-linux-gnu-ld.bfd` to merge
+codegen units and global assembly.
+
+`tools/test-riscv64-stack-protector.py` verifies calls to the guard
+helpers on normal exits and direct and indirect C tail transfers.
+It executes the guarded functions with glibc under PIE and static
+linking at optimization levels 0 and 3.
 
 ### RV64 calling convention
 

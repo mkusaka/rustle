@@ -120,9 +120,10 @@ with (root / "abi/mod.rs").open("a") as out:
     out.write("""
 
 fn rustle_windows_simd_slot(ty: Type) -> bool {
-    // Called after FloatBits has moved all scalar doubles to I64.
-    // Any remaining F64 is a one-lane vector carrier.
-    matches!(ty, types::F64 | types::F128) || (ty.is_vector() && matches!(ty.bytes(), 8 | 16))
+    // Called after FloatBits has moved singles and doubles to GPRs.
+    // Remaining F32 or F64 values are SIMD carriers.
+    matches!(ty, types::F32 | types::F64 | types::F128 | types::F16X2)
+        || (ty.is_vector() && matches!(ty.bytes(), 8 | 16))
 }
 
 fn rustle_va_supported<'tcx>(
@@ -149,7 +150,8 @@ fn rustle_va_supported<'tcx>(
             let vector = ty.is_vector() || (tcx.sess.target.is_like_windows
                 && matches!(arg.layout.backend_repr, BackendRepr::SimdVector { .. }));
             !vector || (allow_vector
-                && matches!(ty.bytes(), 8 | 16)
+                && (matches!(ty.bytes(), 8 | 16)
+                    || (fixed && matches!(ty, types::F32 | types::F16X2)))
                 && arg.layout.size.bytes() == u64::from(ty.bytes())
                 && arg.layout.align.bytes() == u64::from(ty.bytes())
                 && crate::rustle_aarch64_fp_abi(tcx.sess))

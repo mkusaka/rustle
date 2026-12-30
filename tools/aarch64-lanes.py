@@ -57,8 +57,16 @@ fn aarch64_lane<'tcx>(
     let BackendRepr::SimdVector { count, element } = arg.layout.backend_repr else {
         return None;
     };
+    use rustc_abi::{Float, Primitive};
+    // Darwin normally packs narrow stack arguments. These two short
+    // vectors instead occupy D-register slots even after v7. Their
+    // payload is contiguous in the low word, with no lane widening.
+    let darwin_float = tcx.sess.target.is_like_darwin && matches!(
+        (element.primitive(), count.as_u32()),
+        (Primitive::Float(Float::F16), 2) | (Primitive::Float(Float::F32), 1)
+    );
     if !matches!(arg.mode, PassMode::Direct(_))
-        || !matches!(element.primitive(), rustc_abi::Primitive::Int(..) | rustc_abi::Primitive::Pointer(_))
+        || !(darwin_float || matches!(element.primitive(), Primitive::Int(..) | Primitive::Pointer(_)))
         || !matches!((count.as_u32(), arg.layout.size.bytes()), (1, 1 | 2 | 4 | 8) | (2, 2 | 4) | (4, 4))
         || !crate::rustle_aarch64_fp_abi(tcx.sess)
     {
@@ -75,7 +83,7 @@ fn aarch64_repack(
     word: Value,
     incoming: bool,
 ) -> Value {
-    if !ty.is_vector() {
+    if !ty.is_vector() || ty == types::F16X2 {
         return word;
     }
     let packed = ty.lane_bits();
@@ -100,7 +108,7 @@ fn aarch64_lane_send<'tcx>(
     arg: CValue<'tcx>,
 ) -> Value {
     let val = arg.load_scalar(fx);
-    let bits = if ty.is_vector() {
+    let bits = if ty.is_vector() || ty.is_float() {
         codegen_bitcast(fx, Type::int(ty.bits() as u16).unwrap(), val)
     } else {
         val
@@ -117,6 +125,6 @@ fn aarch64_lane_recv(fx: &mut FunctionCx<'_, '_, '_>, ty: Type, value: Value) ->
     }
     let word = aarch64_repack(fx, ty, carrier, true);
     let bits = fx.bcx.ins().ireduce(Type::int(ty.bits() as u16).unwrap(), word);
-    if ty.is_vector() { codegen_bitcast(fx, ty, bits) } else { bits }
+    if ty.is_vector() || ty.is_float() { codegen_bitcast(fx, ty, bits) } else { bits }
 }
 """)

@@ -145,7 +145,7 @@ fn rustle_tail_transfer<'tcx>(
     if sibling {
         // SystemV preserves the caller's incoming argument area. CLIF Tail
         // instead pops it on a normal return and reserves x0/x1 on AArch64.
-        if sig.call_conv != CallConv::SystemV
+        if !matches!(sig.call_conv, CallConv::SystemV | CallConv::RustlePreserveNone)
             || sig != fx.bcx.func.signature
             || fn_abi.conv != fx.fn_abi.conv
             || !matches!(

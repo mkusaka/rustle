@@ -33,7 +33,7 @@ def main(compiler, plugin, triple):
             actual = run(plugin)
             arithmetic = 2048 * 23
             math = 0 if musl else 512 * 30
-            half = 65536 * 29
+            half = 65536 * 30
             quad_bytes = (arithmetic + math) * 16
             if len(expected) != quad_bytes + half * 2 or len(actual) != len(expected):
                 raise SystemExit(f"{triple} O{level}: unexpected floating-point output size")
@@ -47,7 +47,7 @@ def main(compiler, plugin, triple):
                     pair, op = divmod(offset // width - arithmetic, 30)
                 else:
                     group, width = "binary16 math", 2
-                    pair, op = divmod((offset - quad_bytes) // width, 29)
+                    pair, op = divmod((offset - quad_bytes) // width, 30)
                 first = offset - offset % width
                 want = expected[first:first + width].hex()
                 got = actual[first:first + width].hex()

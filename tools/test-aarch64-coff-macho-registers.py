@@ -10,8 +10,11 @@ mixed = runpy.run_path(str(Path(__file__).with_name("test-aarch64-mixed.py")))
 registers = runpy.run_path(str(Path(__file__).with_name("test-aarch64-elf-registers.py")))
 
 
+FLOATS = (("f16", 1), ("f16", 2), ("f32", 1))
+
+
 def fixture():
-    source = registers["SIMD"]
+    source = b"#![feature(f16, simd_ffi)]\n" + registers["SIMD"]
     # Use the mixed-bank helper's read_* symbol convention on both formats.
     source = source.replace(b"fn bf_", b"fn read_bf_").replace(b"fn lane_", b"fn read_lane_")
     types = ["BFloat"] + [f"Vec{i}" for i in range(len(registers["TYPES"]))]
@@ -21,6 +24,15 @@ def fixture():
         source += f"""
 #[unsafe(no_mangle)]
 pub {abi} fn read_spill_{name}({args}, last: {name}) -> {name} {{ last }}
+""".encode()
+    for ty, n in FLOATS:
+        name = f"V{ty}x{n}"
+        source += f"#[repr(simd)] pub struct {name}([{ty}; {n}]);\n".encode()
+        args = ", ".join([f"_: {name}"] * 10)
+        for label, abi in (("rust", ""), ("c", 'extern "C"')):
+            source += f"""
+#[unsafe(no_mangle)]
+pub {abi} fn read_spill_{label}_{name}({args}, last: {name}) -> {name} {{ last }}
 """.encode()
     return source
 
@@ -33,6 +45,12 @@ def check_spills(code, target, model):
     for i, (_, lanes, bits) in enumerate(registers["TYPES"]):
         mask = sum(((1 << bits) - 1) << (j * (64 // lanes)) for j in range(lanes))
         masks[f"Vec{i}"] = (8, mask)
+    # A one-lane f16 spills like a scalar half. With two half lanes
+    # or one f32 lane Darwin reserves a full eight-byte stack slot.
+    for ty, n in FLOATS:
+        width = int(ty[1:]) * n
+        for label in ("rust", "c"):
+            masks[f"{label}_V{ty}x{n}"] = (slot if width == 16 else 8, (1 << width) - 1)
     for name, (stride, mask) in masks.items():
         cpu = registers["machine"](code[f"spill_{name}"], model)
         data = bytes(range(1, 33))

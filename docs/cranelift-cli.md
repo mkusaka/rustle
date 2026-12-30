@@ -369,6 +369,12 @@ without dependencies. Globs, partial versions and other complex
 specifications use Cargo's unstable unit graph when per-package target
 selection is active.
 
+Cargo's `rustc --print` queries the explicit or configured target, falling
+back to the host. For example, `cargo rustle rustc -Zunstable-options
+-p guest --print cfg` skips package target selection. To see the settings
+for the guest package itself, put the compiler option after the delimiter
+with `cargo rustle rustc -p guest -- --print=cfg`.
+
 For tests that mix host and cross targets in one workspace, use the
 [rebuilt Cargo](host.md) to pick up the runner and linker for every
 package target. The stock pinned Cargo can skip tools for a target that
@@ -1914,8 +1920,9 @@ and five at the entry. The `custom` section points to the first prefix NOP.
 The patch table and the XRay map use separate addresses. Use a matching
 `xray-entry.c` runtime and leave the entry NOPs intact until activation.
 
-On AArch64 GNU/Linux, `-Zstack-protector=strong` and
-`-Zstack-protector=all` require `(rustle-aarch64-ssp-v1)`. The generated
+On GNU/Linux, `-Zstack-protector=strong` and `-Zstack-protector=all` require
+`(rustle-aarch64-ssp-v1)` for AArch64 and `(rustle-rv64-ssp-v1)` for
+RV64GC, in addition to `(rustle-ssp-v1)`. The generated
 helpers read glibc's `__stack_chk_guard` through the GOT and call
 `__stack_chk_fail` on a mismatch. Strong mode covers explicit stack
 slots. All mode also covers register-only functions with normal or
@@ -2029,10 +2036,11 @@ when this happens.
 
 
 Use `lto = "thin"` or `lto = true` in a non-incremental release profile.
-On x86-64 and AArch64 GNU/Linux the staged backend advertises
+On x86-64, AArch64 and RV64GC GNU/Linux the staged backend advertises
 `(rustle-lto-v1)`. The Rust objects in each input archive must match
 the selected target architecture. AArch64 also requires
-`(rustle-aarch64-lto-v1)`.
+`(rustle-aarch64-lto-v1)`. RV64GC requires `(rustle-rv64-lto-v1)` and
+objects using the LP64D calling convention.
 Cargo's `-Clinker-plugin-lto` for rlibs writes native objects with optional
 CLIF summaries in an excluded ELF section. No external LTO plugin or
 LLVM bitcode is used. Final links import eligible integer leaves
@@ -2075,7 +2083,7 @@ cargo rustle rustc --release -- -Clto=thin -Ccodegen-units=1 --emit=obj=app.o
 
 For a named object, ThinLTO processes the units in one worker and merges
 their output with `ld.bfd -r`. Cross builds use the target GNU linker,
-for example `aarch64-linux-gnu-ld.bfd` for AArch64 on x86-64.
+such as `aarch64-linux-gnu-ld.bfd` or `riscv64-linux-gnu-ld.bfd` on x86-64.
 A simultaneous link includes the Rust
 dependencies selected by rustc for LTO. With `--emit=obj` alone, rustc can
 leave external symbols for a later linker. Rlib-only invocations still
@@ -2291,7 +2299,8 @@ Watch also checks `-Cprofile-use` and `-Cprofile-sample-use` inputs outside
 the workspace or under `target/`. For flags from Cargo configuration,
 the compiler wrapper records the selected paths and file timestamps in
 `.rustle-profiles` inside the local Rustle target directory so warm builds
-can pick them up too. Records are scoped to the workspace and target paths.
+can pick them up too. The watcher tracks each package and target triple
+separately, so a combined host and ARM64 build can use different profiles.
 Like Cargo dep-info they can contain absolute paths, so exclude build output
 when archiving project sources. Cargo resolves relative profile paths
 from each package directory. Give replacements a newer modification time

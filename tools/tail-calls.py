@@ -71,6 +71,9 @@ def replace(old, new):
 replace("""CanonAbi::RustPreserveNone | CanonAbi::RustTail => {
             sess.dcx().fatal(format!("call conv {c:?} is LLVM-specific"))
         }""", """CanonAbi::RustTail => CallConv::Tail,
+        CanonAbi::RustPreserveNone
+            if sess.opts.target_triple.to_string() == "aarch64-unknown-linux-gnu" =>
+            CallConv::RustlePreserveNone,
         // rustc_abi::ExternAbi::RustPreserveNone explicitly permits the
         // conservative convention when preserve-none is unavailable.
         CanonAbi::RustPreserveNone => default_call_conv,""")

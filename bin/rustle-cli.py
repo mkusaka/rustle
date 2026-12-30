@@ -910,7 +910,7 @@ def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
 
     dwarf = output_supported("dwarf")
     dwo = output_supported("dwo")
-    ssp = "(rustle-ssp-v1)" in markers and (not arm or "(rustle-aarch64-ssp-v1)" in markers)
+    ssp = output_supported("ssp")
     sizes = output_supported("sizes")
     patchable = output_supported("pfe")
     mcount = output_supported("mcount")
@@ -1019,9 +1019,11 @@ def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
             dylib_lto = not disabled
         if key == "linker-plugin-lto":
             producer = not disabled
-        if (arm and not disabled and key in ("lto", "dylib-lto", "thinlto", "linker-plugin-lto")
-                and "(rustle-aarch64-lto-v1)" not in markers):
-            raise Error("Cranelift requires AArch64 LTO support")
+        if not disabled and key in ("lto", "dylib-lto", "thinlto", "linker-plugin-lto"):
+            if arm and "(rustle-aarch64-lto-v1)" not in markers:
+                raise Error("Cranelift requires AArch64 LTO support")
+            if rv64 and "(rustle-rv64-lto-v1)" not in markers:
+                raise Error("Cranelift requires RV64 LTO support")
         if ((key == "lto" and not disabled and not (
                     "(rustle-lto-v1)" in markers and setting in ("", "fat", "thin", "yes", "on", "true", "y")))
                 or (key == "dylib-lto" and not disabled and not (
@@ -2111,7 +2113,13 @@ def remember_profiles(flags, env):
     import json
     import tempfile
 
-    file = directory / (hashlib.sha256(os.fsencode(package)).hexdigest() + ".json")
+    # Targets of the same package can finish in either order. Retire the
+    # package-wide record when replacing it with per-target entries.
+    key = hashlib.sha256(os.fsencode(package))
+    if target := option(flags, "--target"):
+        (directory / (key.hexdigest() + ".json")).unlink(missing_ok=True)
+        key.update(b"\0" + os.fsencode(target))
+    file = directory / (key.hexdigest() + ".json")
     if not inputs:
         file.unlink(missing_ok=True)
         return
@@ -2137,13 +2145,15 @@ class ProfileRegistry:
     def poll(self):
         if self.directory is None:
             return 0
-        stamp = profile_stamp(self.directory)
+        # Concurrent publishers can share one directory timestamp tick.
+        # Compare the identities of the atomically replaced records.
+        stamp = {file: profile_stamp(file) for file in self.directory.glob("*.json")}
         if self.stamp != stamp:
             self.stamp = stamp
             inputs = {}
             import json
 
-            for file in self.directory.glob("*.json"):
+            for file in stamp:
                 try:
                     data = json.loads(file.read_bytes())
                 except (OSError, ValueError):
@@ -2604,9 +2614,14 @@ def plan(command, args, env, watch_inputs=None, config_files=None, workspace=Non
     requested_targets = {TARGET if t == "host-tuple" else t for t in targets}
     # Report targets select an existing cache. The package option only
     # filters diagnostics within it, so infer the normal default members.
-    member_flags = [] if command == "report" else flags
     report_target = command == "report" and option(flags, "--target") is not None
-    data = {} if report_target else target_manifest(selection_manifest(flags, install_dir), workspace=True) or {}
+    # Cargo's rustc --print queries requested targets without selecting
+    # packages. A compiler argument after -- still uses the package target.
+    print_query = command == "rustc" and any(arg.partition("=")[0] == "--print" for arg in flags)
+    member_flags = [] if command == "report" or print_query else flags
+    data = {}
+    if not (print_query or report_target):
+        data = target_manifest(selection_manifest(flags, install_dir), workspace=True) or {}
     package_triple = package_target(member_flags, install_dir, explicit_target, manifest=data)
     supported = (*CARGO_HOST_TARGETS, *CROSS_LINKERS)
     if any(t not in supported for t in targets) or (package_triple and package_triple not in supported):

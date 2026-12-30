@@ -132,9 +132,8 @@ fn main() {
     out.flush().unwrap();
 }
 
-// Binary16 has no cbrt method. Include it only for binary128.
 macro_rules! results {
-    ($x:ident, $y:ident $(, $extra:expr)*) => {{
+    ($x:ident, $y:ident) => {{
         let (sin, cos) = $x.sin_cos();
         [
             $x.powf($y),
@@ -144,7 +143,7 @@ macro_rules! results {
             $x.log($y),
             $x.log2(),
             $x.log10(),
-            $($extra,)*
+            $x.cbrt(),
             $x.hypot($y),
             $x.sin(),
             $x.cos(),
@@ -222,7 +221,7 @@ fn math(out: &mut impl Write) {
         } else {
             ((i - 256) as i32 - 56) as f128 / 13.0
         });
-        for v in results!(x, y, x.cbrt()) {
+        for v in results!(x, y) {
             emit(out, v);
         }
     }

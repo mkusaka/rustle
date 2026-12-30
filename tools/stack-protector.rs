@@ -57,6 +57,7 @@ pub(crate) fn rustle_protect_stack(fx: &mut FunctionCx<'_, '_, '_>) {
         ("", "")
     };
     let arm = fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64;
+    let rv64 = fx.tcx.sess.target.arch == rustc_target::spec::Arch::RiscV64;
     let mut helper = |suffix: &str, body: &str| {
         let name = format!("{prefix}_{suffix}");
         let new = fx.module.get_name(&name).is_none();
@@ -70,6 +71,19 @@ pub(crate) fn rustle_protect_stack(fx: &mut FunctionCx<'_, '_, '_>) {
                  adrp x1, :got:__stack_chk_guard\n\
                  ldr x1, [x1, :got_lo12:__stack_chk_guard]\n\
                  ldr x1, [x1]\n{body}\n{end}\n\
+                 .size {name}, .-{name}\n.popsection\n"
+            );
+            fx.inline_asm.push_str(&code);
+        } else if new && rv64 {
+            // LP64D glibc supplies a global guard. Force a GOT load even
+            // when the assembler defaults to non-PIC.
+            let code = format!(
+                "\n.pushsection .text.{name},\"ax\",@progbits\n\
+                 .globl {name}\n.hidden {name}\n.type {name},@function\n\
+                 .p2align 2\n{name}:\n{start}\n\
+                 .option push\n.option pic\n\
+                 la t0, __stack_chk_guard\n.option pop\n\
+                 ld t0, 0(t0)\n{body}\n{end}\n\
                  .size {name}, .-{name}\n.popsection\n"
             );
             fx.inline_asm.push_str(&code);
@@ -97,6 +111,16 @@ pub(crate) fn rustle_protect_stack(fx: &mut FunctionCx<'_, '_, '_>) {
              mov x1, xzr\n\
              mov x2, xzr\n\
              b.ne 1f\nret\n1: b __stack_chk_fail",
+        );
+        (save, check)
+    } else if rv64 {
+        let save = helper("save", "sd t0, 0(a0)\nli t0, 0\nret");
+        let check = helper(
+            "check",
+            "ld t1, 0(a0)\n\
+             xor t1, t1, t0\n\
+             li t0, 0\n\
+             bnez t1, 1f\nret\n1: tail __stack_chk_fail@plt",
         );
         (save, check)
     } else {

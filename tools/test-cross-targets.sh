@@ -162,6 +162,14 @@ for line in Path("artifacts").read_text().splitlines():
         actual[item["target"]["name"]] = int.from_bytes(header[18:20], "little" if header[5] == 1 else "big")
 assert actual == {"guest": machines[sys.argv[1]], "host": machines[sys.argv[2]]}, actual
 PYTHON
+        # Cargo-side --print queries the requested target without resolving
+        # a package graph. Compiler-side --print follows the package.
+        RUSTLE_CLIF_ONLY=1 "$cli" rustle rustc --offline -Zunstable-options -p guest@0.1 --print cfg >stdout
+        grep -Fx "target_arch=\"$host\"" stdout
+        RUSTLE_CLIF_ONLY=1 "$cli" rustle rustc --offline -Zunstable-options -p guest --print=cfg >stdout
+        grep -Fx "target_arch=\"$host\"" stdout
+        "$cli" rustle rustc --offline -p guest -- --print=cfg >stdout
+        grep -Fx "target_arch=\"$arch\"" stdout
         guest_id=$("$cli" rustle pkgid --offline --locked -p guest)
         "$cli" rustle check --offline --locked -p "$guest_id" \
             --config 'unstable.allow-features=["per-package-target"]'

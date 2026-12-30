@@ -1,4 +1,4 @@
-"""Run ARM64 CLIF LTO across Rust rlibs, global assembly and native objects."""
+"""Run AArch64 or RV64 CLIF LTO across Rust rlibs, global assembly and native objects."""
 import os
 from pathlib import Path
 import subprocess
@@ -21,7 +21,7 @@ fn main() {
 """
 
 API = """
-core::arch::global_asm!(".text", ".globl obj_asm", "obj_asm:", "mov w0, #17", "ret");
+core::arch::global_asm!(".text", ".globl obj_asm", "obj_asm:", "INSTRUCTION", "ret");
 #[unsafe(no_mangle)]
 pub extern "C" fn obj_rust(x: u32) -> u32 { x * 3 + 3 }
 """
@@ -33,15 +33,19 @@ int main(void) { return obj_rust(13) != 42 || obj_asm() != 17; }
 """
 
 
-def main(compiler, plugin):
-    target = "aarch64-unknown-linux-gnu"
+def main(compiler, plugin, rv64=False):
+    arch = "riscv64" if rv64 else "aarch64"
+    target = "riscv64gc-unknown-linux-gnu" if rv64 else "aarch64-unknown-linux-gnu"
+    marker = "(rustle-rv64-lto-v1)" if rv64 else "(rustle-aarch64-lto-v1)"
+    machine = b"\xf3\x00" if rv64 else b"\xb7\x00"
+    api = API.replace("INSTRUCTION", "li a0, 17" if rv64 else "mov w0, #17")
     report = subprocess.check_output([compiler, f"-Zcodegen-backend={plugin}", "-vV"], text=True, timeout=120)
-    if "(rustle-aarch64-lto-v1)" not in report.split():
-        raise SystemExit("Missing AArch64 CLIF LTO marker")
+    if marker not in report.split():
+        raise SystemExit(f"Missing {arch} CLIF LTO marker")
     prefix, runner = "", []
     if f"host: {target}" not in report:
-        prefix = "aarch64-linux-gnu-"
-        runner = ["qemu-aarch64", "-L", os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")]
+        prefix = f"{arch}-linux-gnu-"
+        runner = [f"qemu-{arch}", "-L", os.environ.get("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
     gcc = prefix + "gcc"
     env = dict(os.environ, RUSTC_BOOTSTRAP="1", LC_ALL="C")
     cmd = [compiler, f"-Zcodegen-backend={plugin}", "--edition=2024", "--target=" + target,
@@ -53,42 +57,50 @@ def main(compiler, plugin):
         def run(*args):
             return subprocess.check_output(args, **opts)
 
-        for name, source in (("dep.rs", DEP), ("main.rs", APP), ("api.rs", API), ("caller.c", CALLER)):
+        for name, source in (("dep.rs", DEP), ("main.rs", APP), ("api.rs", api), ("caller.c", CALLER)):
             (root / name).write_text(source)
         run(*cmd, "--crate-type=rlib", "-Clinker-plugin-lto", "-Ccodegen-units=1", "dep.rs")
         archive = (root / "libdep.rlib").read_bytes()
         if b".rustle.clif.v3" not in archive:
-            raise SystemExit("Missing native AArch64 CLIF summary")
+            raise SystemExit(f"Missing native {arch} CLIF summary")
         # Preserve metadata and the archive index but mark the object as
         # EM_X86_64. The compiler must reject it before importing any leaf.
         members = run(prefix + "ar", "t", "libdep.rlib").decode().splitlines()
         member, = (name for name in members if name.endswith(".o"))
         obj = run(prefix + "ar", "p", "libdep.rlib", member)
-        if obj[:4] != b"\x7fELF" or obj[18:20] != b"\xb7\x00" or archive.count(obj) != 1:
-            raise SystemExit("Expected a single ARM64 object in the Rust archive")
+        if obj[:4] != b"\x7fELF" or obj[18:20] != machine or archive.count(obj) != 1:
+            raise SystemExit(f"Expected a single {arch} object in the Rust archive")
         (root / "libwrong.rlib").write_bytes(archive.replace(obj, obj[:18] + b"\x3e\x00" + obj[20:]))
+        invalid = ["libwrong.rlib"]
+        if rv64:
+            if obj[48] & 0x0e != 4:
+                raise SystemExit("Expected LP64D calling convention")
+            soft = obj[:48] + bytes([obj[48] & ~6]) + obj[49:]
+            (root / "libsoft.rlib").write_bytes(archive.replace(obj, soft))
+            invalid.append("libsoft.rlib")
         for mode in ("off", "thin", "fat"):
             flags = [*cmd, "-Clto=" + mode, "-Ccodegen-units=4", "main.rs"]
             run(*flags, "--extern=dep=libdep.rlib", "-o", "app")
             run(*runner, "./app")
             names = run(prefix + "nm", "--defined-only", "app").decode().split()
             if ("leaf" in names) != (mode == "off") or "keep" not in names:
-                raise SystemExit(f"Incorrect ARM64 LTO leaf selection for {mode}")
+                raise SystemExit(f"Incorrect {arch} LTO leaf selection for {mode}")
             if mode == "off":
                 continue
-            failed = subprocess.run([*flags, "--extern=dep=libwrong.rlib", "-o", "wrong"],
-                                    capture_output=True, **opts)
-            if (failed.returncode != 1 or (root / "wrong").exists()
-                    or b"ELF64 objects for the selected target" not in failed.stderr
-                    or b"internal compiler error" in failed.stderr):
-                raise SystemExit(f"Expected {mode} LTO to reject a wrong-architecture archive")
+            for filename in invalid:
+                failed = subprocess.run([*flags, f"--extern=dep={filename}", "-o", "wrong"],
+                                        capture_output=True, **opts)
+                if (failed.returncode != 1 or (root / "wrong").exists()
+                        or b"ELF64 objects for the selected target" not in failed.stderr
+                        or b"internal compiler error" in failed.stderr):
+                    raise SystemExit(f"Expected {mode} LTO to reject {filename}")
             # Force the single-object merge even in the ThinLTO driver.
             run(*cmd, "-Clto=" + mode, "-Ccodegen-units=1", "--crate-type=cdylib",
                 "--emit=obj=api.o", "api.rs")
             run(gcc, "-fuse-ld=bfd", "-Wl,--gc-sections", "caller.c", "api.o",
                 "-lpthread", "-ldl", "-lm", "-o", "caller")
             run(*runner, "./caller")
-            print(f"AArch64 {mode} CLIF import, architecture mismatch and object merge passed")
+            print(f"{arch} {mode} CLIF import, architecture mismatch and object merge passed")
 
 
 if __name__ == "__main__":

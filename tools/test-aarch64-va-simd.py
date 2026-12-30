@@ -15,6 +15,7 @@ def vectors(windows=False):
     cases = []
     elements = ("u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f16", "f32", "f64")
     shapes = list(product(elements, (64, 128)))
+    shapes.extend((("f32", 32), ("f16", 32)))
     if windows:
         narrow = ((1, 8), (1, 16), (1, 32), (2, 8), (2, 16), (4, 8))
         shapes.extend((f"{sign}{bits}", n * bits) for sign, (n, bits) in product("ui", narrow))
@@ -27,11 +28,15 @@ def vectors(windows=False):
         # LLVM widens narrow integer lanes individually. Poison unused
         # bits on entry and compare only the ABI-defined bits on return.
         carrier = max(width, 64)
-        mask = sum(((1 << bits) - 1) << (j * (carrier // count)) for j in range(count))
+        stride = bits if elt.startswith("f") else carrier // count
+        mask = sum(((1 << bits) - 1) << (j * stride) for j in range(count))
         word = 0x102030405060708090a0b0c0d0e0f101 & ((1 << carrier) - 1)
         values = [word, word ^ 0xff, TAIL]
         # Test the last register and the first spill for each lane type.
         prefix = (1, 7, 8, 9, 10) if elt in ("u8", "u32", "f32") else (8, 9)
+        if width == 32 and not windows:
+            # Consecutive narrow floating vectors test the stack stride.
+            prefix = range(7, 14)
         if windows:
             # The Windows save area can only be walked as a contiguous
             # list when all named vectors remain in SIMD registers.
@@ -77,8 +82,8 @@ def vectors(windows=False):
 def check_windows(compiler, plugin, target):
     reject = runpy.run_path(str(Path(__file__).with_name("test-aarch64-va-half.py")))["reject"]
     # Include one-lane vectors, which CLIF carries as scalar F64.
-    for elt, count in (("u8", 2), ("u32", 2), ("u32", 4), ("u64", 1), ("f64", 1)):
-        prelude = "#![feature(repr_simd, simd_ffi, f128)]\n" + h["PRELUDE"] + f"""
+    for elt, count in (("f16", 2), ("f32", 1), ("u8", 2), ("u32", 2), ("u32", 4), ("u64", 1), ("f64", 1)):
+        prelude = "#![feature(repr_simd, simd_ffi, f128, f16)]\n" + h["PRELUDE"] + f"""
 #[repr(simd)] pub struct V([{elt}; {count}]);
 impl Copy for V {{}}
 #[repr(C)] pub struct Pair(V, V);
