@@ -365,6 +365,46 @@ fn integer_rounding() {
     check!(f128, 15, 112);
 }
 
+// Exercise 3-lane casts around adjacent representable integers.
+// The odd lane count also tests the final partial SIMD register.
+fn vector_rounding() {
+    macro_rules! check {
+        ($ty:ty, $exp:expr, $frac:expr) => {{
+            let sign = 1u128 << ($exp + $frac);
+            for top in 0..64 {
+                let base = 1u64 << top;
+                let gap = (base >> $frac).max(1);
+                for lo in [base, base + gap, base + (base - gap)] {
+                    let mid = lo + gap / 2;
+                    let raw = black_box([mid - 1, mid, mid.saturating_add(1)]);
+                    macro_rules! pair {
+                        ($u:ty, $i:ty) => {{
+                            let u = raw.map(|n| n as $u);
+                            let floats = Simd::from_array(u).cast::<$ty>().to_array();
+                            for (n, f) in u.into_iter().zip(floats) {
+                                let bits = rounded(n as u128, $exp, $frac);
+                                assert_eq!(f.to_bits() as u128, bits, "unsigned {n}");
+                            }
+                            let signed = raw.map(|n| (n as $i).wrapping_neg());
+                            let floats = Simd::from_array(signed).cast::<$ty>().to_array();
+                            for (n, f) in signed.into_iter().zip(floats) {
+                                let bits = rounded(n.unsigned_abs() as u128, $exp, $frac);
+                                let expected = if n < 0 { bits | sign } else { bits };
+                                assert_eq!(f.to_bits() as u128, expected, "signed {n}");
+                            }
+                        }};
+                    }
+                    pair!(u32, i32);
+                    pair!(u64, i64);
+                }
+            }
+        }};
+    }
+    check!(f16, 5, 10);
+    check!(f32, 8, 23);
+    check!(f64, 11, 52);
+}
+
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("bits") => return sign_bits(),
@@ -374,6 +414,7 @@ fn main() {
     }
     saturation();
     integer_rounding();
+    vector_rounding();
     binary16();
     narrowing();
     let mut word = 1u128;

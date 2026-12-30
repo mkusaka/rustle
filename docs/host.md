@@ -602,6 +602,14 @@ Combine `--build-std --stress` to run both upstream test binaries without
 additional filters. The 3,045 core and 1,502 allocation entries include
 upstream ignores and benchmark smoke tests. QEMU runs can take hours.
 
+On the pinned nightly, AArch64 and RV64 each matched LLVM for 3,043
+passing core cases, two upstream ignores and 1,502 passing allocation
+cases. These totals combine separate QEMU runs across backend revisions.
+Both targets ran the cubic selection test and sorting cases separately.
+RV64 used a staged core for the five groups. AArch64 used prebuilt
+libraries for those groups and a staged core for the six maximal cases.
+The separate AArch64 selection test used baseline CPU features.
+
 The extended AArch64 core tests use `-Ctarget-feature=+fp16` and QEMU's
 `max` CPU for **both** compilers. To compare baseline and native-half
 fused multiply-add at optimization levels 0 and 3, run
@@ -641,6 +649,11 @@ backend. Add `--stress` to include `rwlock::test_rwlock_max_readers`.
 It acquires 1,073,741,822 read guards on Linux and can take hours under
 QEMU. The runner checks the pinned case count and filters no other test
 in the selected suites.
+
+Running that case separately against the distributed target libraries
+also matched LLVM on both targets. Including it brings the totals
+across runs to 482 passes on AArch64 and 481 on RV64, with one upstream
+ignore each. These counts exclude the separate process fixtures.
 
 The default probe excludes Windows-only crates, the compile-only
 `ambiguous-hash_map` fixture and two process tests. Stage the latter

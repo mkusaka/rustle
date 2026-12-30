@@ -115,13 +115,13 @@ fn rustle_va_supported<'tcx>(
 ) -> bool {
     match arg.mode {
         // Only a named homogeneous record may introduce vector
-        // carriers into the flattened ELF variadic signature.
+        // carriers into the flattened ELF or Darwin variadic signature.
         PassMode::Direct(_) => !arg.get_abi_param(tcx).iter().any(|p| p.value_type.is_vector()),
         PassMode::Ignore => true,
         PassMode::Cast { .. } | PassMode::Indirect { .. } => {
             let params = arg.get_abi_param(tcx);
             (params.len() <= 2 && params.iter().all(|p| p.value_type.is_int()))
-                || (fixed && crate::rustle_elf_aapcs64(&tcx.sess.target)
+                || (fixed && !tcx.sess.target.is_like_windows
                     && matches!(arg.mode, PassMode::Cast { .. })
                     && (aarch64_quad_hfa(tcx, arg, &params) || aarch64_hva(tcx, arg, &params)))
                 || (matches!(arg.mode, PassMode::Cast { .. })
@@ -183,7 +183,7 @@ fn rustle_aarch64_va_layout(fx: &FunctionCx<'_, '_, '_>) -> (usize, usize, i64) 
             }
             let bank = match ty {
                 types::F32 | types::F64 => &mut fp,
-                types::F16 if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => &mut fp,
+                types::F16 | types::F128 if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => &mut fp,
                 types::F16 | types::F128 if !fx.tcx.sess.target.is_like_darwin => &mut fp,
                 types::I8 | types::I16 | types::I32 | types::I64 => &mut gp,
                 _ => fx.tcx.dcx().span_fatal(fx.mir.span, "unsupported AArch64 variadic fixed type"),

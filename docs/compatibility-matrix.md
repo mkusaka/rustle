@@ -56,7 +56,9 @@ three neighboring values on each side.
 In the reverse direction the probe checks 20,911 integer casts to `f16`,
 `f32`, `f64` and `f128` using integer arithmetic for the expected bits.
 It tests both signs, ties with even and odd lower endpoints, carries
-into the exponent and rounding to infinity.
+into the exponent and rounding to infinity. A further 6,912 lane
+checks compare three-lane casts from 32- and 64-bit integers to `f16`,
+`f32` and `f64` against the same bit-level reference.
 
 For narrowing to `f16`, the numeric probe checks 63,488 signed rounding
 boundaries, including the transition to infinity. It tests each midpoint
@@ -447,15 +449,16 @@ run 612 mixed-compiler calls and 306 LLVM controls. Nine further
 targets each run 136 mixed calls and 68 controls. The homogeneous
 floating-point aggregate probe tests named records of one to four
 `f16` or bfloat16 fields before unnamed double and integer arguments
-on Linux GNU, Linux musl, FreeBSD and Darwin. Each target runs 576
-mixed calls and 288 controls. GNU and FreeBSD repeat those counts
-for `f32` and `f64` records. GNU, musl and FreeBSD each add 288 mixed
+on Linux GNU, Linux musl, FreeBSD, macOS and the iOS simulator. Each
+target runs 576 mixed calls and 288 controls. GNU and FreeBSD repeat those counts
+for `f32` and `f64` records. All five targets add 288 mixed
 calls and 144 controls for named `f128` records. These cases check
 16-byte record alignment after an integer spill as well as the
-position of subsequent arguments. The same three targets each run
+position of subsequent arguments. The same five targets each run
 576 mixed calls and 288 controls for named records of 64- or 128-bit
 vectors. The scalar prefix tests spilling the vector record as a unit.
 The variadic receivers read a double and an integer with `va_arg`.
+Darwin keeps unnamed `f128` values and vector records unsupported.
 These probes execute under emulation.
 
 The cross-platform HFA probe checks named and unnamed records of

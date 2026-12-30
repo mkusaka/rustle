@@ -604,6 +604,7 @@ fn allowed(text: &str) -> bool {
             | "panic-abort-tests"
             | "hint-msrv"
             | "checksum-freshness"
+            | "fine-grain-locking"
             | "embed-metadata"
             | "build-dir-new-layout"
             | "build-analysis"
@@ -1369,6 +1370,8 @@ mod tests {
             "unstable.avoid-dev-deps=true",
             "build.fingerprint='content'",
             "build.fingerprint='mtime'",
+            "unstable.fine-grain-locking=true",
+            "unstable.fine-grain-locking=false",
             "unstable.checksum-freshness=true",
             "unstable.checksum-freshness=false",
             "unstable.hint-msrv=true",
@@ -1515,6 +1518,7 @@ mod tests {
             "unstable.avoid-dev-deps='yes'",
             "build.fingerprint=true",
             "build.fingerprint='hash'",
+            "unstable.fine-grain-locking=1",
             "unstable.checksum-freshness='true'",
             "unstable.hint-msrv=1",
             "unstable.panic-abort-tests='true'",

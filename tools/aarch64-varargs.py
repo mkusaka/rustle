@@ -36,9 +36,12 @@ path.write_text(head + """
                 })
                     || abi_params.iter().enumerate().any(|(i, p)| !(matches!(p.value_type,
                         types::I8 | types::I16 | types::I32 | types::I64 | types::I128 | types::F32 | types::F64)
-                        // Only fixed half arguments use the Darwin FP bank. Unnamed
-                        // half arguments need a separate stack representation.
-                        || (apple && i < fixed_arg_count && p.value_type == types::F16
+                        // Darwin uses the ordinary FP bank for the named
+                        // prefix. Keep wide and half carriers out of the
+                        // unnamed suffix, which uses integer stack slots.
+                        || (apple && i < fixed_arg_count
+                            && (matches!(p.value_type, types::F16 | types::F128)
+                                || p.value_type.is_vector())
                             && crate::rustle_aarch64_fp_abi(fx.tcx.sess))
                         // rustle_va_supported already checked that vector
                         // carriers belong to a named homogeneous record.

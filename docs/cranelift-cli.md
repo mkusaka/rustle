@@ -749,6 +749,12 @@ Inline paths require a nonempty quoted string
 without embedded quotes or backslashes. Rustle keeps a separate `rustle`
 subdirectory under each root. Changing either root selects a new cache.
 
+For concurrent builds sharing a cache, use
+`cargo +rustle -Zfine-grain-locking build` or
+`cargo rustle build --config unstable.fine-grain-locking=true`.
+The pinned Cargo creates per-unit locks in the intermediate build directory.
+Cargo still coordinates writes to the final artifact directory.
+
 ## Checking code
 
 With `RUSTLE_ENGINE=cranelift`, run `cargo rustle check --all-targets` to

@@ -538,8 +538,7 @@ fn aarch64_hfa_fixes<'tcx>(
         }
         let fixed = !abi.c_variadic || ordinal < abi.fixed_count as usize;
         let half = fixed && aarch64_half_hfa(tcx, arg, &params);
-        let wide = fixed && (!abi.c_variadic || crate::rustle_elf_aapcs64(&tcx.sess.target))
-            && (aarch64_quad_hfa(tcx, arg, &params) || aarch64_hva(tcx, arg, &params));
+        let wide = fixed && (aarch64_quad_hfa(tcx, arg, &params) || aarch64_hva(tcx, arg, &params));
         let hfa = matches!(arg.mode, PassMode::Cast { .. })
             && (half || wide || aarch64_hfa_params(&params));
         // Apple passes all unnamed fields on the stack via integer

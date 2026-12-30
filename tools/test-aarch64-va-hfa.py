@@ -67,11 +67,13 @@ impl Copy for V128 {}
     return "\n".join(src).encode(), cases
 
 
-def check_unnamed(compiler, plugin):
+def check_unnamed(compiler, plugin, target):
     # A named record may contribute vector parameter carriers.
     # A direct vector or an unnamed record still needs a separate ABI.
-    target = "aarch64-unknown-linux-gnu"
-    for ty in ("Vector", "Record", "Quad"):
+    kinds = ("Vector", "Record", "Quad")
+    if target.startswith("aarch64-apple-"):
+        kinds += ("f128",)
+    for ty in kinds:
         src = b"#![feature(repr_simd, simd_ffi, f128)]\n" + mixed["SOURCE"] + f"""
 #[repr(simd)] pub struct Vector([u32; 4]);
 #[repr(C)] pub struct Record(Vector, Vector);
@@ -92,16 +94,16 @@ pub unsafe extern "C" fn send_unnamed(
 
 
 def main(compiler, plugin):
-    check_unnamed(compiler, plugin)
     root = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
     objdump, = (root / "lib/rustlib").glob("*/bin/llvm-objdump")
     wide = ("aarch64-unknown-linux-gnu", "aarch64-unknown-freebsd")
-    for target in (*wide, "aarch64-apple-darwin", "aarch64-unknown-linux-musl"):
-        kinds = ("f16", "BFloat")
+    apple = ("aarch64-apple-darwin", "aarch64-apple-ios-sim")
+    for target in (*apple, *wide, "aarch64-unknown-linux-musl"):
+        if target in (apple[0], wide[0]):
+            check_unnamed(compiler, plugin, target)
+        kinds = ("f16", "BFloat", "f128", "V64", "V128")
         if target in wide:
             kinds += ("f32", "f64")
-        if target != "aarch64-apple-darwin":
-            kinds += ("f128", "V64", "V128")
         source, cases = fixture(kinds)
         stock = mixed["compile_code"](compiler, objdump, target, "llvm", source)
         rustle = mixed["compile_code"](compiler, objdump, target, plugin, source)

@@ -68,7 +68,7 @@ while (( $# )); do
                 host-config|target-applies-to-host|any-build-script-metadata|dual-proc-macros|\
                 avoid-dev-deps|bindeps|feature-unification|build-analysis|mem-stats|section-timings|sbom|\
                 binary-dep-depinfo|rustdoc-depinfo|rustdoc-scrape-examples|rustdoc-mergeable-info|rustdoc-map|\
-                checksum-freshness|embed-metadata|embed-metadata=*|build-dir-new-layout|build-dir-new-layout=*|\
+                checksum-freshness|fine-grain-locking|embed-metadata|embed-metadata=*|build-dir-new-layout|build-dir-new-layout=*|\
                 build-std|build-std=*|build-std-features=*|\
                 profile-rustflags|codegen-backend|panic-abort-tests|panic-immediate-abort|public-dependency|\
                 profile-hint-mostly-unused|hint-min-opt-level|hint-msrv|minimal-versions|direct-minimal-versions)

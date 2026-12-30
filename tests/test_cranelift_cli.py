@@ -44,6 +44,12 @@ class WorkspaceSelection(unittest.TestCase):
             changed.replace(source)
             self.assertNotEqual(before, cli["fingerprint"](root, []))
 
+    def test_fine_grain_locking_setting(self):
+        allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
+        self.assertTrue(allowed("unstable.fine-grain-locking=true"))
+        self.assertTrue(allowed("unstable.fine-grain-locking=false"))
+        self.assertFalse(allowed("unstable.fine-grain-locking=1"))
+
     def test_build_analysis_boolean(self):
         allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
         self.assertTrue(allowed("build.analysis.enabled=true"))
@@ -1683,8 +1689,11 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                               and row["executable"]]
                     return Path(event["executable"]), event["fresh"]
 
-                binary, _ = artifact("final", "build")
+                binary, _ = artifact("final", "build", "--config=unstable.fine-grain-locking=true")
                 self.assertTrue(binary.is_relative_to(self.root / "final/rustle"))
+                intermediate = self.root / "intermediate dir/rustle"
+                self.assertTrue(any(intermediate.rglob("build/clif_app/*/.lock")))
+                self.assertFalse(any((self.root / "final/rustle").rglob("build/clif_app/*/.lock")))
                 first, fresh = artifact("final", "test", "--no-run")
                 self.assertFalse(fresh)
                 self.assertTrue(first.is_relative_to(self.root / "intermediate dir/rustle"))
