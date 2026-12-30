@@ -1299,6 +1299,18 @@ and four ignored cases across 28 modules. The Ohm host build uses
 `--expect` with the digest of the sorted control results so that it can
 verify the same cases without invoking LLVM on the candidate host.
 
+### AArch64 binary128 multiply-add
+
+The Rust `fmuladd::<f128>` intrinsic permits a separately rounded
+multiply and add. The hard-float path uses `__multf3` and `__addtf3`
+when no Rust fallback body exists. The distinct `fma` intrinsic still
+requires one fused rounding. The [binary128 probe](../tools/test-aarch64-quad-muladd.sh)
+compares 4,096 triples per build against a C calculation with contraction
+disabled, including a cancellation case that distinguishes the two
+roundings. Pass compiler and plugin paths to test bare metal, GNU/Linux
+and musl Linux at O0 and O3 using AArch64 GCC, libgcc and QEMU.
+The freestanding harness uses a Linux exit syscall and links no libc.
+
 ### AArch64 binary16 math intrinsics
 
 For Rust `f16` intrinsics without a fallback body, Rustle widens the

@@ -207,6 +207,16 @@ if legacy_half:
             ret.write_cvalue(fx, CValue::by_val(value, ret.layout()));
             return true;
         }
+        sym::fmuladdf128 if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => {
+            intrinsic_args!(fx, args => (x, y, z); intrinsic);
+            let x = x.load_scalar(fx);
+            let y = y.load_scalar(fx);
+            let z = z.load_scalar(fx);
+            let product = codegen_f16_f128::codegen_f128_binop(fx, BinOp::Mul, x, y);
+            let value = codegen_f16_f128::codegen_f128_binop(fx, BinOp::Add, product, z);
+            ret.write_cvalue(fx, CValue::by_val(value, ret.layout()));
+            return true;
+        }
         sym::fmaf16 | sym::fmuladdf16 if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => {
             intrinsic_args!(fx, args => (x, y, z); intrinsic);
             let x = x.load_scalar(fx);
@@ -242,6 +252,11 @@ else:
                     }))
                 }""")
     after("intrinsics/mod.rs", "                (sym::fma, F128) => Fallback(\"fmaf128\"),", """
+                // fmuladd permits two roundings. Do not use this path for fma.
+                (sym::fmuladd, F128) if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => {
+                    let product = codegen_f16_f128::codegen_f128_binop(fx, BinOp::Mul, x, y);
+                    Codegen(codegen_f16_f128::codegen_f128_binop(fx, BinOp::Add, product, z))
+                }
                 (sym::fma | sym::fmuladd, F16) if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => {
                     Codegen(codegen_f16_f128::fma_f16(fx, x, y, z))
                 }""")

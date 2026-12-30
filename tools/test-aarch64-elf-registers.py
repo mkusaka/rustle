@@ -75,7 +75,7 @@ def functions(path):
     return code
 
 
-def machine(body, cpu_model, shadow):
+def machine(body, cpu_model, shadow=False):
     cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
     if cpu_model is not None:
         cpu.ctl_set_cpu_model(cpu_model)
