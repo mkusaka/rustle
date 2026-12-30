@@ -25,20 +25,22 @@ class PublishedCrates(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 validate("ppv-lite86-0.2.21", [*rows[:-1], ("skipped", status)])
 
-    def test_arm64_counts(self):
+    def test_non_x86_counts(self):
         validate = RUNNER["validate"]
         rows = [("pass", "ok")] * 2
-        validate("ppv-lite86-0.2.21", rows, "aarch64")
         with self.assertRaises(RuntimeError):
             validate("ppv-lite86-0.2.21", rows)
-        with self.assertRaises(RuntimeError):
-            validate("ppv-lite86-0.2.21", rows + [("simd", "ignored")] * 8, "aarch64")
-        self.assertEqual(RUNNER["counts"]("libc-0.2.192", "aarch64"), (17, 5))
+        for arch in ("aarch64", "s390x", "riscv64"):
+            with self.subTest(arch=arch):
+                validate("ppv-lite86-0.2.21", rows, arch)
+                with self.assertRaises(RuntimeError):
+                    validate("ppv-lite86-0.2.21", rows + [("simd", "ignored")] * 8, arch)
+                self.assertEqual(RUNNER["counts"]("libc-0.2.192", arch), (17, 5))
 
     def test_bad_suite_selection_before_build(self):
         for args in (["aarch64", "--host-suite"],
                      ["aarch64", "--package", "libc-0.2.192", "--package", "walkdir-2.5.0"],
-                     ["s390x", "--package", "libc-0.2.192"],
+                     ["s390x", "--package", "walkdir-2.5.0"],
                      ["x86_64", "--host-suite", "--package", "cfg-if-1.0.5"]):
             result = subprocess.run([sys.executable, TOOL, "missing", *args],
                                     capture_output=True, text=True)

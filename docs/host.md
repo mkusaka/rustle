@@ -495,21 +495,24 @@ crate, Cargo generates one in the temporary copy.
 Use `--package cfg-if-1.0.5` for a shorter run. The Rustle invocation
 requires Cranelift-only traces and uses prebuilt standard libraries.
 
-### Additional AArch64 Linux coverage
+### Additional AArch64, RISC-V and s390x Linux coverage
 
 Cache `ppv-lite86@0.2.21` and `libc@0.2.192` with `cargo info`. In an
 unpacked copy of each archive, run
 `cargo +nightly-2026-11-13 fetch --target aarch64-unknown-linux-gnu` to
-cache dependencies. With the GNU cross linker and QEMU runner available,
+cache dependencies. Repeat with `riscv64gc-unknown-linux-gnu` and
+`s390x-unknown-linux-gnu`. With the GNU cross linkers and QEMU runners available,
 compare both crates offline.
 
 ```bash
-python3 tools/test-cross-crates.py "$RUSTLE_CLIF_BACKEND" aarch64 \
-  --package ppv-lite86-0.2.21 --package libc-0.2.192
+for arch in aarch64 riscv64 s390x; do
+  python3 tools/test-cross-crates.py "$RUSTLE_CLIF_BACKEND" "$arch" \
+    --package ppv-lite86-0.2.21 --package libc-0.2.192
+done
 ```
 
 Expect 19 passing and five ignored cases per compiler. The eight x86 SIMD
-tests ignored in the x86-64 ppv-lite86 run are absent on AArch64.
+tests ignored in the x86-64 ppv-lite86 run are absent on these three targets.
 
 ### Additional x86-64 Linux coverage
 

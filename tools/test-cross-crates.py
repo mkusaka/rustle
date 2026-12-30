@@ -29,7 +29,7 @@ HOST_PACKAGES = {
 HOST_SUITE = ("version_check-0.9.5", *HOST_PACKAGES)
 # Only expose extra cases on targets with a measured control run.
 # ppv-lite86 registers eight ignored x86 SIMD tests only on x86.
-AARCH64_COUNTS = {
+NON_X86_COUNTS = {
     "ppv-lite86-0.2.21": (2, 0),
     "libc-0.2.192": (17, 5),
 }
@@ -44,8 +44,8 @@ CASES = {**{name: (*data, 0) for name, data in PACKAGES.items()}, **HOST_PACKAGE
 def counts(name, arch):
     if arch == "x86_64" or name in PACKAGES:
         return CASES[name][1:]
-    if arch == "aarch64" and name in AARCH64_COUNTS:
-        return AARCH64_COUNTS[name]
+    if arch in ("aarch64", "s390x", "riscv64") and name in NON_X86_COUNTS:
+        return NON_X86_COUNTS[name]
     raise ValueError(f"No reference counts for {name} on {arch}")
 
 
