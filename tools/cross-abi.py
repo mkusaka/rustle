@@ -104,6 +104,41 @@ if "use crate::compiler_builtins::CMP_RESULT_TY;" in text:
             };
 """ + anchor + tail.replace("CMP_RESULT_TY", "cmp_result_ty"))
 
+# AArch64 and RV64 Linux musl provide binary128 math through long double.
+# Leave operations supplied by compiler-builtins (e.g. sqrtf128 and
+# roundevenf128) untouched. This only changes compiler-generated libcalls.
+after("abi/mod.rs", "        // FIXME any way to reuse the abi adjustment code in rustc_target?", """
+        let target = &self.tcx.sess.target;
+        let name = if matches!(target.arch, Arch::AArch64 | Arch::RiscV64)
+            && target.os == rustc_target::spec::Os::Linux
+            && target.env == rustc_target::spec::Env::Musl
+        {
+            match name {
+                "acosf128" => "acosl",
+                "asinf128" => "asinl",
+                "atanf128" => "atanl",
+                "atan2f128" => "atan2l",
+                "cosf128" => "cosl",
+                "coshf128" => "coshl",
+                "expf128" => "expl",
+                "exp2f128" => "exp2l",
+                "exp10f128" => "exp10l",
+                "ldexpf128" => "ldexpl",
+                "logf128" => "logl",
+                "log2f128" => "log2l",
+                "log10f128" => "log10l",
+                "nearbyintf128" => "nearbyintl",
+                "powf128" => "powl",
+                "sinf128" => "sinl",
+                "sinhf128" => "sinhl",
+                "tanf128" => "tanl",
+                "tanhf128" => "tanhl",
+                _ => name,
+            }
+        } else {
+            name
+        };""")
+
 # BE8 uses little-endian instructions but big-endian native data accesses.
 # Strict alignment also needs byte-only memory access checks after lowering.
 after("lib.rs", "use rustc_target::spec::{Arch, CfgAbi, Env, Os};", """

@@ -1,8 +1,8 @@
 """Exercise ordinary C and Rust AAPCS64 and RV64 tail transfers and stack reuse."""
+import argparse
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 
 SOURCE = """
@@ -94,11 +94,18 @@ int main(void) {
     if (!swap_stack(1,2,3,4,5,6,7,8,9,10)) return 4;
     if (even(400000, 42) != 1000042 || odd(3, 34) != 42) return 5;
     if (rust_call(400000) != 800007) return 6;
+    return 0;
 }
 """
 
 
-def main(compiler, plugin, arch="aarch64"):
+MUSL_MAIN = """
+unsafe extern "C" { fn check_calls() -> i32; }
+fn main() { assert_eq!(unsafe { check_calls() }, 0); }
+"""
+
+
+def main(compiler, plugin, arch="aarch64", musl=False):
     target = {"aarch64": "aarch64-unknown-linux-gnu", "riscv64": "riscv64gc-unknown-linux-gnu"}[arch]
     rustc = [compiler, f"-Zcodegen-backend={plugin}"]
     report = subprocess.check_output([*rustc, "-vV"], text=True, timeout=120)
@@ -107,6 +114,10 @@ def main(compiler, plugin, arch="aarch64"):
         prefix = f"{arch}-linux-gnu-"
         guest_lib = os.getenv(f"QEMU_{arch.upper()}_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu"))
         runner = [f"qemu-{arch}", "-L", guest_lib]
+    if musl:
+        target = target.removesuffix("-gnu") + "-musl"
+        rustc.extend(["-Clink-self-contained=yes", "-Ctarget-feature=+crt-static"])
+        runner = [f"qemu-{arch}"] if prefix else []
     gcc = prefix + "gcc"
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
@@ -116,18 +127,38 @@ def main(compiler, plugin, arch="aarch64"):
                                            text=True, timeout=180)
 
         (work / "calls.rs").write_text(SOURCE)
-        (work / "caller.c").write_text(CALLER)
+        if musl:
+            # Use rustc's target libraries for the final link. The C file
+            # contains no header or library dependencies.
+            (work / "caller.c").write_text(CALLER.replace("int main(void)", "int check_calls(void)"))
+            (work / "main.rs").write_text(MUSL_MAIN)
+            run(gcc, "-ffreestanding", "-fPIC", "-c", "caller.c")
+        else:
+            (work / "caller.c").write_text(CALLER)
         for level in ("0", "3"):
             extra = []
-            if arch == "aarch64" and level == "3":
+            if (musl or arch == "aarch64") and level == "3":
                 extra = ["-Zstack-protector=all", "-Apartial_stack_protector",
                          "-Zallow-partial-mitigations=stack-protector"]
             run(*rustc, "--target=" + target, "--edition=2024", "--crate-type=lib", "-Clinker=" + gcc,
                 "-Ccodegen-units=1", "-Copt-level=" + level, "-Cpanic=abort", "--emit=obj", "calls.rs", *extra)
-            run(gcc, "-fuse-ld=bfd", "-fPIE", "-pie", "caller.c", "calls.o", "-o", "probe")
+            if musl:
+                run(prefix + "ar", "crs", "libcalls.a", "caller.o", "calls.o")
+                run(*rustc, "--target=" + target, "--edition=2024", "-Clinker=" + gcc,
+                    "-Clink-arg=-fuse-ld=bfd", "-Lnative=.", "-lstatic=calls", "main.rs", "-o", "probe")
+                if "INTERP" in run(prefix + "readelf", "-lW", "probe"):
+                    raise SystemExit("expected a statically linked musl executable")
+            else:
+                run(gcc, "-fuse-ld=bfd", "-fPIE", "-pie", "caller.c", "calls.o", "-o", "probe")
             run(*runner, "./probe")
             print(f"{target} O{level} C and Rust sibling calls, mixed returns and stack reuse passed")
 
 
 if __name__ == "__main__":
-    main(*(Path(arg).resolve(strict=True) for arg in sys.argv[1:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("compiler", type=Path)
+    parser.add_argument("plugin", type=Path)
+    parser.add_argument("--musl", action="store_true", help="test static musl on both AArch64 and RV64")
+    args = parser.parse_args()
+    for arch in (("aarch64", "riscv64") if args.musl else ("aarch64",)):
+        main(args.compiler.resolve(strict=True), args.plugin.resolve(strict=True), arch=arch, musl=args.musl)

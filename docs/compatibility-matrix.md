@@ -143,6 +143,23 @@ after the register boundary. Each target runs 336 LLVM controls and
 672 mixed calls at O0 and again at O3. Windows callers still reject
 unnamed padded byte triples.
 
+### Binary128 math on AArch64 and RV64 musl
+
+On AArch64 and RV64 Linux musl, C `long double` has the binary128 ABI.
+For compiler-generated calls, Rustle uses the musl `l` suffix for
+`acos`, `asin`, `atan`, `atan2`, `cos`, `cosh`, `exp`, `exp2`, `exp10`,
+`ldexp`, `log`, `log2`, `log10`, `nearbyint`, `pow`, `sin`, `sinh`, `tan`
+and `tanh`. Functions supplied by compiler-builtins keep their existing
+names.
+
+Run `tools/test-musl-f128.sh "$plugin" aarch64` or substitute `riscv64`.
+At O0 and O3, the [probe](../tools/test-musl-f128.rs) compares all 19
+scalar intrinsics and both lanes of each Rustle vector intrinsic with
+the C functions. It also compares 11 Rust methods with stock Rust,
+preserving signed zero and normalizing NaNs. The pinned LLVM backend
+can crash compiling two-lane binary128 math at O3, so the stock control
+uses scalar intrinsics only.
+
 ### Compare libm on four GNU/Linux architectures
 
 The [libm probe](../tools/test-cross-libm.py) checks the checksum of the
@@ -902,13 +919,14 @@ that needs additional stack space for its arguments. The test also
 checks an unused function after linker garbage collection and repeats
 the measurements with patchable entries.
 
-On RV64GC GNU/Linux, ordinary C and Rust functions can transfer control
+On RV64GC Linux with glibc or musl, ordinary C and Rust functions can transfer control
 with `become` when the caller and callee have identical lowered signatures
 and the same non-variadic convention. The [RV64 tail-call probe](../tools/test-riscv64-tail.py)
 runs 400,000 mutually recursive transfers under each convention at
 optimization levels 0 and 3. It also checks function pointers, reordered
 stack arguments, floating-point pairs and indirect aggregate returns
-against a C caller.
+against a C caller. Use `tools/test-aarch64-tail.py "$root/bin/rustc" "$plugin" --musl`
+for both static musl targets. The optimized musl runs enable stack guards.
 
 The optional emulation probes use the same dependencies as the AArch64
 probes above.
@@ -966,7 +984,8 @@ both LLVM and Rustle libraries at optimization levels 0 and 3. The
 callback checks the reverse direction. Both backends leave
 `target_has_reliable_f16b` unset. On the pinned LLVM backend, constructing
 `f16b` arguments can require `__truncsfbf2`, which is unavailable in the
-tested GNU/Linux runtime.
+tested GNU/Linux runtime. Use `--target riscv64gc-unknown-linux-musl`
+to exercise the same calls with a static musl executable.
 
 The [aggregate probe](../tools/test-riscv64-aggregate.py) exercises 260
 signatures by direct call and through a function pointer. It covers Rust

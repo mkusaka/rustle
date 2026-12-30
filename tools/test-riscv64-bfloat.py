@@ -1,8 +1,8 @@
 """Compare all bfloat16 payloads through RV64 Rust calls, C calls and callbacks."""
+import argparse
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 
 LIB = """#![feature(f16b)]
@@ -42,14 +42,18 @@ fn main() {
 """
 
 
-def main(compiler, plugin):
-    triple = "riscv64gc-unknown-linux-gnu"
-    native = f"host: {triple}" in subprocess.check_output([compiler, "-vV"], text=True, timeout=60)
+def main(compiler, plugin, triple):
+    musl = triple.endswith("-musl")
+    report = subprocess.check_output([compiler, "-vV"], text=True, timeout=60)
+    native = f"host: {triple}" in report or (musl and "host: riscv64gc-unknown-linux-gnu" in report)
     prefix = os.getenv("QEMU_RISCV64_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", "/usr/riscv64-linux-gnu"))
     runner = [] if native else ["qemu-riscv64", "-L", prefix]
     gcc = "gcc" if native else "riscv64-linux-gnu-gcc"
     flags = [compiler, "--target", triple, "--edition=2024", f"-Clinker={gcc}",
              "-Clink-arg=-fuse-ld=bfd", "-Ccodegen-units=1"]
+    if musl:
+        flags.extend(["-Clink-self-contained=yes", "-Ctarget-feature=+crt-static"])
+        runner = [] if native else ["qemu-riscv64"]
     backends = {"stock": "llvm", "rustle": plugin}
     with tempfile.TemporaryDirectory() as tmp:
         opts = dict(cwd=tmp, timeout=240, env=dict(os.environ, RUSTC_BOOTSTRAP="1"))
@@ -71,9 +75,17 @@ def main(compiler, plugin):
                 # the opposite direction. Keep the unreliable cfg off.
                 subprocess.run([*flags, f"-Zcodegen-backend={plugin}", f"-Copt-level={level}",
                                 "--extern", f"bf={rlib}", "main.rs", "-o", "probe"], check=True, **opts)
+                if musl and b"INTERP" in subprocess.check_output(["readelf", "-lW", "probe"], **opts):
+                    raise SystemExit("expected a statically linked musl executable")
                 subprocess.run([*runner, "./probe"], check=True, **opts)
-                print(f"RV64 bfloat16 O{level}: Rustle caller, {label} library passed", flush=True)
+                print(f"{triple} bfloat16 O{level}: Rustle caller, {label} library passed", flush=True)
 
 
 if __name__ == "__main__":
-    main(*(Path(a).resolve(strict=True) for a in sys.argv[1:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("compiler", type=Path)
+    parser.add_argument("plugin", type=Path)
+    parser.add_argument("--target", choices=("riscv64gc-unknown-linux-gnu", "riscv64gc-unknown-linux-musl"),
+                        default="riscv64gc-unknown-linux-gnu")
+    args = parser.parse_args()
+    main(args.compiler.resolve(strict=True), args.plugin.resolve(strict=True), args.target)
