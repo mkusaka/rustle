@@ -1,0 +1,84 @@
+"""Exercise ARM64 GNU instrumentation natively or under user-mode QEMU."""
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+
+TOOLS = Path(__file__).resolve().parent
+PROBE = runpy.run_path(str(TOOLS / "test-ohm-instrumentation.py"))
+
+
+def check(compiler, plugin, directory):
+    arm = "aarch64-unknown-linux-gnu"
+    native = os.uname().machine == "aarch64"
+    runner = [] if native else ["qemu-aarch64", "-L", os.getenv("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")]
+    prefix = "" if native else "aarch64-linux-gnu-"
+    gcc = prefix + "gcc"
+    (directory / "src").mkdir()
+    (directory / "src/main.rs").write_text(PROBE["SOURCE"])
+
+    def run(*args, env=None):
+        result = subprocess.run(args, cwd=directory, capture_output=True, env=env, timeout=180)
+        if result.returncode:
+            sys.stderr.buffer.write(result.stderr)
+            result.check_returncode()
+        return result
+
+    def build(*flags):
+        return run(compiler, "--target", arm, "--edition=2024", "-Zcodegen-backend=" + str(plugin),
+                   "-Clinker=" + gcc, "-Clink-arg=-fuse-ld=bfd", "-Copt-level=2", "--crate-name=ohm_probe",
+                   "src/main.rs", "-o", "program", *flags, env=dict(os.environ, RUSTLE_PGO_REPORT="1"))
+
+    def execute(*args, **env):
+        if run(*runner, "./program", *args, env=dict(os.environ, **env)).stdout != b"verified\n":
+            raise RuntimeError("unexpected instrumented program output")
+
+    def collector(source, *args):
+        run(gcc, "-fPIC", "-O2", "-c", TOOLS / source, *args, "-o", "collector.o")
+        return ["-Clink-arg=collector.o", "-Clink-arg=-lc"]
+
+    build("-Cinstrument-coverage", "-Zno-profiler-runtime", "-Zcoverage-options=branch",
+          *collector("native-coverage.c"))
+    execute(RUSTLE_COVERAGE_DIR=str(directory))
+    report = directory / "coverage.info"
+    lcov = runpy.run_path(str(TOOLS / "coverage.py"))["lcov"]
+    report.write_text("\n".join(lcov(directory, directory)))
+    PROBE["check_coverage"](report)
+    print("ARM64 source, function and branch coverage passed", flush=True)
+
+    trace = directory / "events"
+    trace.touch(mode=0o600)
+    build("--cfg=rustle_native_trace", *collector("xray.c"))
+    execute(RUSTLE_TRACE_FILE=str(trace))
+    with trace.open("rb") as stream:
+        events = runpy.run_path(str(TOOLS / "xray.py"))["events"](stream)
+        calls = [row["cat"] for row in events if row["name"] == "choose"]
+    if calls != ["entry", "return"] * 500:
+        raise RuntimeError("incorrect native function events")
+    print("ARM64 native tracing passed 500 call pairs", flush=True)
+
+    build("-Cprofile-generate", "-Zno-profiler-runtime", *collector("native-coverage.c", "-DRUSTLE_PGO"))
+    (directory / "program").rename(directory / "train")
+    for name, args in (("positive", []), ("negative", ["negative"])):
+        folder = directory / name
+        folder.mkdir()
+        profile = folder / "profile"
+        out = run(*runner, "./train", *args, env=dict(os.environ, RUSTLE_PGO_DIR=str(folder)))
+        if out.stdout != b"verified\n":
+            raise RuntimeError("unexpected PGO training result")
+        runpy.run_path(str(TOOLS / "pgo.py"))["merge"](folder, profile)
+        PROBE["check_training"](profile)
+        result = build("-Cprofile-use=" + str(profile), "-Zno-profiler-runtime")
+        PROBE["check_use"](result.stderr)
+        execute()
+        execute("negative")
+        asm = run(prefix + "objdump", "--disassemble=choose", "program").stdout
+        PROBE["check_layout"](asm, name, True)
+    print("ARM64 PGO passed both training directions and branch layouts")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        check(*(Path(p).resolve(strict=True) for p in sys.argv[1:]), Path(tmp).resolve())

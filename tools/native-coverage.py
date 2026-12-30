@@ -19,8 +19,8 @@ change("lib.rs", """if sess.opts.cg.instrument_coverage() != InstrumentCoverage:
                 .fatal("`-Cinstrument-coverage` is LLVM specific and not supported by Cranelift");""",
        """if sess.opts.cg.instrument_coverage() != InstrumentCoverage::No
             && (!sess.opts.unstable_opts.no_profiler_runtime
-                || sess.opts.target_triple.to_string() != "x86_64-unknown-linux-gnu") {
-            sess.dcx().fatal("Rustle native coverage needs -Zno-profiler-runtime on x86-64 GNU/Linux");""")
+                || !matches!(sess.opts.target_triple.to_string().as_str(), "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu")) {
+            sess.dcx().fatal("Rustle native coverage needs -Zno-profiler-runtime on x86-64 or AArch64 GNU/Linux");""")
 change("base.rs", "StatementKind::Coverage { .. } => unreachable!(),",
        "StatementKind::Coverage(kind) => native_counter(fx, stmt.source_info.scope, kind),")
 with (src / "base.rs").open("a") as out:

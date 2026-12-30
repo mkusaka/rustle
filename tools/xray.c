@@ -1,4 +1,4 @@
-// x86-64 GNU/Linux callback. The runner owns the temporary regular file.
+// x86-64 or AArch64 GNU/Linux callback. The runner owns the temporary regular file.
 // Append one whole event per syscall so concurrent writers cannot interleave
 // the fixed header and symbol. Avoid allocating or using Rust code here.
 #define _GNU_SOURCE

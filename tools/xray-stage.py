@@ -1,4 +1,4 @@
-"""Insert explicit native trace callbacks on x86-64 GNU/Linux MIR paths."""
+"""Insert explicit native trace callbacks on x86-64 or AArch64 GNU/Linux MIR paths."""
 from pathlib import Path
 import sys
 

@@ -1,4 +1,4 @@
-"""Train or apply a native Rustle basic block profile on x86-64 GNU/Linux."""
+"""Train or apply a native Rustle basic block profile on x86-64 or AArch64 GNU/Linux."""
 import argparse
 from collections import Counter
 import hashlib

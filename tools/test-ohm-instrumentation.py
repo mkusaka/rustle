@@ -88,6 +88,18 @@ def run(work, env, cargo, phase, options, args=()):
     return exe, result.stderr
 
 
+def check_layout(disassembly, name, arm):
+    if arm:
+        branch = b"b.le" if name == "positive" else b"b.gt"
+        counter = rb"\b(?:ldadd\w*|ldax?r|ldxr|stlx?r|stxr)\b"
+    else:
+        branch = b"jle" if name == "positive" else b"jg"
+        counter = rb"lock add"
+    require(not re.search(counter, disassembly)
+            and re.search(rb"\b" + re.escape(branch) + rb"\b", disassembly),
+            f"unexpected {name} native profile layout")
+
+
 def check_xray(work, env, cargo, installed):
     logs = work / "xray"
     logs.mkdir()
@@ -136,16 +148,24 @@ def verify(root, work):
 
     # Reverse the workload without changing source. Verify the backend consumed
     # each profile and put the opposite arm on the fall-through path.
-    for name, args, jump in (("positive", [], b"jle"), ("negative", ["negative"], b"jg")):
+    arm = HOST["TARGET"] == "aarch64-unknown-linux-gnu"
+    for name, args in (("positive", []), ("negative", ["negative"])):
         profile = work / f"{name}.pgo"
         run(work, env, cargo, f"train-{name}", [installed / "pgo.py", "generate", profile], args)
         check_training(profile)
         exe, stderr = run(work, env, cargo, f"use-{name}", [installed / "pgo.py", "use", profile], args)
         check_use(stderr)
         disasm, _ = invoke(work, ["objdump", "--disassemble=choose", exe], env, "inspect Ohm layout")
-        require(b"lock add" not in disasm.stdout and re.search(rb"\b" + jump + rb"\b", disasm.stdout),
-                f"unexpected {name} native profile layout")
-    check_xray(work, env, cargo, installed)
+        check_layout(disasm.stdout, name, arm)
+    if arm:
+        # ARM64 emits native callbacks. The patchable sled ABI is x86-specific.
+        report = work / "events.json"
+        run(work, env, cargo, "native-trace", [installed / "xray.py", "-o", report])
+        events = [row["cat"] for row in json.loads(report.read_text())["traceEvents"]
+                  if row["name"] == "choose"]
+        require(events == ["entry", "return"] * 500, "wrong Ohm native event order")
+    else:
+        check_xray(work, env, cargo, installed)
     require(not any((guard / flag).exists() for flag in ("called", "llvm-called")),
             "unexpected tool fallback during instrumentation")
 
@@ -156,7 +176,8 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         verify(args.driver.resolve(strict=True), Path(tmp).resolve())
-    print("Ohm native coverage, both PGO branch layouts and XRay passed with no observed LLVM loads")
+    trace = "native callbacks" if HOST["TARGET"].startswith("aarch64-") else "XRay sleds"
+    print(f"Ohm native coverage, both PGO branch layouts and {trace} passed with no observed LLVM loads")
 
 
 if __name__ == "__main__":
