@@ -315,6 +315,16 @@ def allowed_codegen_option(arg, allow_panic=False):
         digits = value.removeprefix("+").lstrip("0")
         return (0 < len(digits) <= 20 and digits.isascii() and digits.isdigit()
                 and int(digits) < (1 << 64))
+    if key in ("lto", "embed-bitcode"):
+        return value in ("no", "off", "false", "n")
+    if key == "linker-flavor":
+        return value == "gcc"
+    if key == "linker-features":
+        return value == "-lld"
+    if key == "link-self-contained":
+        return value in ("no", "off", "n")
+    if key in ("link-arg", "link-args"):
+        return value == "-fuse-ld=bfd"
     if key == "panic":
         return allow_panic and value in ("abort", "unwind")
     if key == "debuginfo":
@@ -533,7 +543,7 @@ def inline_config_allowed(text, *, targets_only=False):
         return (not dot or field == "value") and valid
     if key in ("build.incremental", "build.analysis.enabled", "build.sbom", "net.offline",
                "target-applies-to-host", "unstable.any-build-script-metadata", "unstable.dual-proc-macros",
-               "unstable.embed-metadata", "unstable.build-dir-new-layout",
+               "unstable.embed-metadata", "unstable.build-dir-new-layout", "unstable.panic-abort-tests",
                "unstable.build-analysis", "unstable.mem-stats", "unstable.section-timings",
                "unstable.binary-dep-depinfo", "unstable.rustdoc-depinfo", "unstable.rustdoc-scrape-examples",
                "unstable.rustdoc-mergeable-info", "unstable.rustdoc-map") or manifest_setting(key):

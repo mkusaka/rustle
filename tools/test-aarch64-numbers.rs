@@ -214,6 +214,83 @@ fn half_ops() {
     out.flush().unwrap();
 }
 
+// Decode the truncated magnitude without floating-point casts. An infinite
+// value or a finite value above u128::MAX saturates. NaNs convert to zero.
+fn magnitude(bits: u128, exponent_bits: u32, fraction: u32) -> u128 {
+    let mask = (1u128 << exponent_bits) - 1;
+    let exponent = (bits >> fraction) & mask;
+    let significand = bits & ((1 << fraction) - 1);
+    let bias = mask / 2;
+    if exponent < bias || (exponent == mask && significand != 0) {
+        return 0;
+    }
+    let n = (exponent - bias) as u32;
+    if exponent == mask || n >= 128 {
+        return u128::MAX;
+    }
+    let raw = significand | (1 << fraction);
+    if n < fraction {
+        raw >> (fraction - n)
+    } else {
+        raw << (n - fraction)
+    }
+}
+
+fn saturation() {
+    macro_rules! pair {
+        ($x:expr, $i:expr, $u:expr, $s:ty, $t:ty) => {
+            assert_eq!(
+                black_box($x as $s) as i128,
+                $i.clamp(<$s>::MIN as i128, <$s>::MAX as i128)
+            );
+            assert_eq!(black_box($x as $t) as u128, $u.min(<$t>::MAX as u128));
+        };
+    }
+    macro_rules! check {
+        ($ty:ty, $exp:expr, $fraction:expr) => {{
+            let sign = 1u128 << ($exp + $fraction);
+            let inf = sign - (1u128 << $fraction);
+            let bias = (1u128 << ($exp - 1)) - 1;
+            let mut samples = vec![0, 1, inf - 1, inf, inf + 1, sign - 1];
+            // Probe all integer powers of two and three neighboring floats
+            // on each side, including both signed and unsigned cast limits.
+            for n in 0..=128u128 {
+                let b = (n + bias) << $fraction;
+                if b >= inf {
+                    break;
+                }
+                samples.push(b);
+                for d in 1..=3 {
+                    samples.extend([b - d, b + d]);
+                }
+            }
+            for bits in samples {
+                for raw in [bits, bits | sign] {
+                    let x = black_box(<$ty>::from_bits(raw as _));
+                    let abs = magnitude(raw, $exp, $fraction);
+                    let unsigned = if raw & sign != 0 { 0 } else { abs };
+                    let signed = if raw & sign == 0 {
+                        abs.min(i128::MAX as u128) as i128
+                    } else if abs > i128::MAX as u128 {
+                        i128::MIN
+                    } else {
+                        -(abs as i128)
+                    };
+                    pair!(x, signed, unsigned, i8, u8);
+                    pair!(x, signed, unsigned, i16, u16);
+                    pair!(x, signed, unsigned, i32, u32);
+                    pair!(x, signed, unsigned, i64, u64);
+                    pair!(x, signed, unsigned, i128, u128);
+                }
+            }
+        }};
+    }
+    check!(f16, 5, 10);
+    check!(f32, 8, 23);
+    check!(f64, 11, 52);
+    check!(f128, 15, 112);
+}
+
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("bits") => return sign_bits(),
@@ -221,6 +298,7 @@ fn main() {
         Some("math") => return simd_math(),
         _ => {}
     }
+    saturation();
     binary16();
     narrowing();
     let mut word = 1u128;

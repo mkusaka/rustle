@@ -47,6 +47,12 @@ with a permuted input vector. It checks sum, product, minimum and maximum
 reductions and saturating casts to signed and unsigned 8-, 16-, 32- and
 64-bit integers.
 
+The scalar cast checks decode `f16`, `f32`, `f64` and `f128` bits with
+integer arithmetic. They compare 56,760 saturating conversions to signed
+and unsigned integers from 8 to 128 bits. Inputs include both signs of zero,
+infinity and NaN, as well as each finite power from 2⁰ through 2¹²⁸ and
+three neighboring values on each side.
+
 For narrowing to `f16`, the numeric probe checks 63,488 signed rounding
 boundaries, including the transition to infinity. It tests each midpoint
 and both adjacent values in scalar `f32`, `f64` and `f128`, plus three-lane
@@ -370,6 +376,7 @@ python3 -m pip install unicorn==2.1.4 pyelftools==0.33
 python3 tools/test-aarch64-interop.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-mixed.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-sret.py "$root/bin/rustc" "$plugin"
+python3 tools/test-aarch64-hfa-half.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-varargs.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-valist.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-wide.py "$root/bin/rustc" "$plugin"
@@ -402,6 +409,13 @@ relocation-free code fragments, so they do not test the platform linker.
 The fourth probe checks 1,536 calls with a hidden return pointer in x8.
 Each platform contributes 512 calls. They combine ordinary and over-aligned
 indirect records with 16-byte arguments and different integer prefixes.
+
+The half-precision record probe checks ordinary fixed C calls on AArch64
+GNU/Linux, Darwin and Windows MSVC. After four to nine scalar arguments
+it passes two homogeneous records of two, three or four `f16` or bfloat16
+fields and a final scalar. When a record no longer fits in the remaining
+FP registers, the entire record goes on the stack. Each platform runs
+252 LLVM controls and 504 mixed-compiler calls at each of O0 and O3.
 
 The varargs and valist probes compare 54 scalar variadic call sites and
 1,494 mixed-compiler calls into variadic definitions on Linux, Darwin

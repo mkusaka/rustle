@@ -172,6 +172,12 @@ echo 'alias."ci.check.rs" = ["check", "--locked"]'
         self.assertEqual(self.invoke("-Z", "build-analysis", "rustle", "report", "sessions"),
                          ["cargo-rustle", "rustle", "report", "-Zbuild-analysis", "sessions"])
 
+    def test_panic_abort_tests(self):
+        args = ["test", "--lib", "--", "filter"]
+        expected = ["cargo-rustle", "rustle", "test", "-Zpanic-abort-tests", *args[1:]]
+        self.assertEqual(self.invoke("-Zpanic-abort-tests", *args), expected)
+        self.assertEqual(self.invoke("-Z", "panic-abort-tests", "rustle", *args), expected)
+
     def test_build_std_globals(self):
         self.assertEqual(
             self.invoke("-Z", "build-std=core,alloc", "--offline", "-Zunstable-options",

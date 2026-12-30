@@ -360,6 +360,13 @@ For terminal output, use `term.color`, `term.quiet`, `term.verbose`,
 and `term.progress.term-integration`. For example, use `--config term.hyperlinks=false`
 to turn off hyperlinks in CI logs.
 
+For a project with `[profile.dev]` set to `panic = "abort"`, use
+`cargo +rustle -Zpanic-abort-tests test --lib` or
+`cargo rustle test --lib --config unstable.panic-abort-tests=true`.
+When a QEMU runner cannot start a second guest process, use
+`-- -Zunstable-options --force-run-in-process` for tests that should pass.
+A panic in this mode aborts the entire test process.
+
 To run tests serially, use
 `cargo rustle test --config 'env.RUST_TEST_THREADS="1"'`.
 For programs using Rayon's default pool, use
@@ -817,6 +824,12 @@ Other paths are rejected even when the filename matches.
 Each occurrence is checked, including options
 forwarded through `--doctest-build-arg`. Combining `+lld` with `-lld` is
 rejected even if the final option disables LLD.
+
+Inline `rustflags` and `rustdocflags` can select GNU BFD and disable
+LTO and embedded bitcode. For example, a cross project can use
+`--config 'build.rustflags=["-Clink-arg=-fuse-ld=bfd","-Clink-self-contained=no","-Clto=off","-Cembed-bitcode=no"]'`.
+Use `-Clinker-features=-lld` on x86-64. The pinned AArch64 compiler
+requires unstable options for that flag and already uses the GNU linker.
 
 The selected CPU affects which machines can run the generated code.
 The x86-64 GNU/Linux ABI requires `sse2` (which implies `sse`) and `x87`,

@@ -8,6 +8,7 @@ enum RustleStackFix {
     FloatBits(Type),
     SkipV,
     PackF32,
+    PackF16(usize),
     StackWord(Type),
     ZShort,
     ZMoveFp(usize),
@@ -271,6 +272,10 @@ fn rustle_stack_signature<'tcx>(
             RustleStackFix::StackWord(types::F32) => params[index] = AbiParam::new(types::F64),
             RustleStackFix::StackWord(_) => params[index] = AbiParam::new(types::I64),
             RustleStackFix::SkipV => params.insert(index, AbiParam::new(types::F64)),
+            RustleStackFix::PackF16(count) => {
+                params[index] = AbiParam::new(types::F64);
+                params.drain(index + 1..index + count);
+            }
             RustleStackFix::PackF32 => {
                 params[index] = AbiParam::new(types::F64);
                 params.remove(index + 1);
@@ -317,6 +322,16 @@ fn rustle_stack_args<'tcx>(
             RustleStackFix::SkipV => {
                 let zero = cranelift_codegen::ir::immediates::Ieee64::with_bits(0);
                 args.insert(index, fx.bcx.ins().f64const(zero));
+            }
+            RustleStackFix::PackF16(count) => {
+                let slot = fx.create_stack_slot(8, 8);
+                let zero = fx.bcx.ins().iconst(types::I64, 0);
+                slot.store(fx, zero, MemFlagsData::trusted());
+                for (i, value) in args.drain(index..index + count).enumerate() {
+                    let field = slot.offset_i64(fx, (2 * i) as i64);
+                    field.store(fx, value, MemFlagsData::trusted());
+                }
+                args.insert(index, slot.load(fx, types::F64, MemFlagsData::trusted()));
             }
             RustleStackFix::PackF32 => {
                 let lo = codegen_bitcast(fx, types::I32, args[index]);
@@ -482,8 +497,12 @@ fn aarch64_hfa_fixes<'tcx>(
         {
             fixes.push((index + n - 1, RustleStackFix::StackWord(last.value_type)));
         }
+        let half = !abi.c_variadic && (2..=4).contains(&n)
+            && params.iter().all(|p| p.value_type == types::F16)
+            && arg.layout.align.bytes() == 2 && arg.layout.size.bytes() == (2 * n) as u64
+            && crate::rustle_aarch64_fp_abi(tcx.sess);
         let hfa = matches!(arg.mode, PassMode::Cast { .. })
-            && aarch64_hfa_params(&params);
+            && (half || aarch64_hfa_params(&params));
         // Apple passes all unnamed fields on the stack via integer
         // carriers. Keep adjacent singles in one word even when v0..v7
         // are still free. No FP register fillers are needed here.
@@ -500,6 +519,11 @@ fn aarch64_hfa_fixes<'tcx>(
         } else {
             fp += params.iter().filter(|p| p.value_type.is_float() || p.value_type.is_vector()).count();
             fp = fp.min(8);
+        }
+        // On ELF and Windows, the entire half-precision HFA fits in one
+        // eight-byte slot. On Darwin, CLIF already packs adjacent halves.
+        if spill && half && !tcx.sess.target.is_like_darwin {
+            fixes.push((index, RustleStackFix::PackF16(n)));
         }
         // Non-Apple CLIF rounds each scalar spill up to 8 bytes.
         if hfa && params[0].value_type == types::F32

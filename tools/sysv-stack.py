@@ -171,6 +171,14 @@ replace("RustleStackFix::Pad(_) => { incoming.remove(index); }",
             RustleStackFix::StackWord(ty) => {
                 incoming[index] = fx.bcx.ins().ireduce(ty, incoming[index]);
             }
+            RustleStackFix::PackF16(count) => {
+                let slot = fx.create_stack_slot(8, 8);
+                slot.store(fx, incoming.remove(index), MemFlagsData::trusted());
+                for i in 0..count {
+                    let field = slot.offset_i64(fx, (2 * i) as i64);
+                    incoming.insert(index + i, field.load(fx, types::F16, MemFlagsData::trusted()));
+                }
+            }
             RustleStackFix::PackF32 => {
                 let bits = codegen_bitcast(fx, types::I64, incoming[index]);
                 let shift = fx.bcx.ins().iconst(types::I32, 32);

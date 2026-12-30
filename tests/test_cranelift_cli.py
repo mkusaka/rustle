@@ -70,6 +70,12 @@ class WorkspaceSelection(unittest.TestCase):
                 with self.assertRaises(cli["Error"]):
                     cli["expand_config_files"](flags, False)
 
+    def test_abort_test_setting(self):
+        allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
+        self.assertTrue(allowed("unstable.panic-abort-tests=true"))
+        self.assertTrue(allowed("unstable.panic-abort-tests=false"))
+        self.assertFalse(allowed("unstable.panic-abort-tests='true'"))
+
     def test_panic_and_codegen_unit_settings(self):
         allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
         for key in ("build.rustflags", "target.aarch64-unknown-linux-gnu.rustflags", "target.'cfg(unix)'.rustflags"):
@@ -88,6 +94,15 @@ class WorkspaceSelection(unittest.TestCase):
                 self.assertTrue(allowed(f"{scope}.trim-paths={value}"))
             for value in ("true", "['all']", "'diagnostics'"):
                 self.assertFalse(allowed(f"{scope}.trim-paths={value}"))
+
+    def test_gnu_linker_options(self):
+        allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
+        for key in ("build.rustflags", "build.rustdocflags"):
+            self.assertTrue(allowed(f"{key}='-Clinker-flavor=gcc -Clinker-features=-lld -Clto=off -Cembed-bitcode=no'"))
+            self.assertTrue(allowed(f"{key}=['-C','link-self-contained=no','--codegen=link-arg=-fuse-ld=bfd']"))
+            for arg in ("lto", "embed-bitcode=yes", "linker-flavor=lld", "linker-features=+lld,-lld",
+                        "link-self-contained=yes", "link-arg=-fuse-ld=lld", "link-args=-fuse-ld=bfd -Wl,other"):
+                self.assertFalse(allowed(f"{key}=['-C{arg}']"))
 
     def test_dynamic_linking_options(self):
         allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
@@ -2365,6 +2380,18 @@ rustflags = ["--cfg=arm_ci"]
                                      RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1", ok=False)
                 self.assertIn("project/main.rs", result.stderr)
 
+    def test_configured_abort_tests(self):
+        self.require_clif()
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[profile.dev]\npanic="abort"\n')
+        (self.root / "src/lib.rs").write_text('#[test] fn abort_probe() { assert!(cfg!(panic="abort")); }')
+        (self.root / "tests.toml").write_text("[unstable]\npanic-abort-tests=true\n")
+        for item, setting in (("0", "tests.toml"), ("1", "unstable.panic-abort-tests=true")):
+            with self.subTest(python=item):
+                result = self.invoke("test", "--lib", "--config", setting, "--target-dir", "abort-" + item,
+                                     "--", "-Zunstable-options", "--force-run-in-process", RUSTLE_PYTHON=item)
+                self.assertIn("1 passed; 0 failed", result.stdout)
+
     def test_configured_panic_strategy(self):
         if not self.env.get("RUSTLE_CLIF_BACKEND"):
             self.require_clif()
@@ -4365,12 +4392,21 @@ fn unwind() { panic!("expected"); }
         self.assertTrue(selected and os.path.isabs(selected))
         other = self.root / driver
         other.symlink_to(selected)
+        flags = "-Clinker-flavor=gcc -Clink-self-contained=no -Clink-arg=-fuse-ld=bfd -Clto=off -Cembed-bitcode=no"
+        if triple == "x86_64-unknown-linux-gnu":
+            flags += " -Clinker-features=-lld"
+        (self.root / "src/lib.rs").write_text("/// ```\n/// assert_eq!(2 + 2, 4);\n/// ```\npub fn example() {}")
         for item in ("0", "1"):
             with self.subTest(python=item):
                 env = dict(RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1")
                 key = f"target.{triple}.linker"
-                result = self.invoke("run", "--config", key + "=" + json.dumps(selected), **env)
+                args = ["--config", key + "=" + json.dumps(selected),
+                        "--config", "build.rustflags=" + json.dumps(flags),
+                        "--config", "build.rustdocflags=" + json.dumps(flags)]
+                result = self.invoke("run", *args, **env)
                 self.assertEqual(result.stdout.strip(), "ok")
+                doc = self.invoke("test", "--doc", *args, **env)
+                self.assertIn("1 passed; 0 failed", doc.stdout)
                 bad = self.invoke("check", "--config", key + "=" + json.dumps(str(other)), ok=False, **env)
                 self.assertIn("unsupported inline --config", bad.stderr)
                 bad = self.invoke("check", RUSTFLAGS=f"-Clinker={other} -Clinker={driver}", ok=False, **env)

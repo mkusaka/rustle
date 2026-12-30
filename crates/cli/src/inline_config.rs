@@ -229,6 +229,11 @@ fn allowed_codegen_option(arg: &str, allow_panic: bool) -> bool {
         ("opt-level", Some("0" | "1" | "2" | "3" | "s" | "z")) => true,
         ("codegen-units", Some(n)) => n.parse::<usize>().is_ok_and(|n| n > 0),
         ("panic", Some("abort" | "unwind")) => allow_panic,
+        ("lto" | "embed-bitcode", Some("no" | "off" | "false" | "n"))
+        | ("linker-flavor", Some("gcc"))
+        | ("linker-features", Some("-lld"))
+        | ("link-self-contained", Some("no" | "off" | "n"))
+        | ("link-arg" | "link-args", Some("-fuse-ld=bfd")) => true,
         (
             "debuginfo",
             Some(
@@ -593,6 +598,7 @@ fn allowed(text: &str) -> bool {
             "unstable",
             "any-build-script-metadata"
             | "dual-proc-macros"
+            | "panic-abort-tests"
             | "embed-metadata"
             | "build-dir-new-layout"
             | "build-analysis"
@@ -1082,6 +1088,8 @@ mod tests {
                 r#""-Cforce-frame-pointers --codegen=force-unwind-tables=on""#,
                 r#""-Cdebug-assertions -Coverflow-checks=no -Copt-level=s""#,
                 r#""-Cprefer-dynamic -Crpath=yes""#,
+                r#""-Cembed-bitcode=no -Clto=off -Clinker-flavor=gcc -Clinker-features=-lld""#,
+                r#"["-C","link-self-contained=no","--codegen=link-arg=-fuse-ld=bfd"]"#,
                 r#""-Cdebuginfo=line-tables-only -Csplit-debuginfo=unpacked""#,
                 r#"["--codegen","debuginfo=2","-C","split-debuginfo=packed"]"#,
                 r#""-Crelocation-model=pie -Ccode-model=small -Cstrip=symbols""#,
@@ -1097,6 +1105,13 @@ mod tests {
                 "force-frame-pointers=bogus",
                 "opt-level=4",
                 "prefer-dynamic=@args",
+                "lto",
+                "embed-bitcode=yes",
+                "linker-flavor=lld",
+                "linker-features=+lld,-lld",
+                "link-self-contained=yes",
+                "link-arg=-fuse-ld=lld",
+                "link-args=-fuse-ld=bfd -Wl,other",
                 "rpath=-Wl,other",
                 "debuginfo=3",
                 "split-debuginfo=unpacked -Cstrip=none",
@@ -1342,6 +1357,8 @@ mod tests {
             "unstable.minimal-versions=true",
             "unstable.direct-minimal-versions=true",
             "unstable.avoid-dev-deps=true",
+            "unstable.panic-abort-tests=true",
+            "unstable.panic-abort-tests=false",
             "unstable.host-config=true",
             "unstable.target-applies-to-host=true",
             "target-applies-to-host=false",
@@ -1480,6 +1497,7 @@ mod tests {
             "unstable.minimal-versions='all'",
             "unstable.direct-minimal-versions=1",
             "unstable.avoid-dev-deps='yes'",
+            "unstable.panic-abort-tests='true'",
             "unstable.host-config='yes'",
             "target-applies-to-host=0",
             "unstable.any-build-script-metadata='true'",
