@@ -625,6 +625,46 @@ fn slice_address(
     fx.bcx.ins().iadd(ptr, offset)
 }
 
+// Only the standard library Vec may use this path. A user-defined
+// collection can attach arbitrary semantics to Deref, iter or sum.
+fn vector_element<'tcx>(tcx: TyCtxt<'tcx>, target: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    let ty::Adt(def, args) = *target.kind() else { return None };
+    if def.did().is_local() || tcx.crate_name(def.did().krate).as_str() != "alloc"
+        || !tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+    {
+        return None;
+    }
+    Some(args.type_at(0))
+}
+
+// Follow the pinned alloc field names, projecting through the real rustc
+// layouts independently for every Vec. Capacity is never a slice length.
+fn vector_slice<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, target: Ty<'tcx>, addr: Value,
+) -> Option<(Value, Value)> {
+    let value = CPlace::for_ptr(Pointer::new(addr), fx.layout_of(target));
+    let field = |fx: &mut FunctionCx<'_, '_, 'tcx>, v: CPlace<'tcx>, name: &str| {
+        let ty::Adt(def, _) = *v.layout().ty.kind() else { return None };
+        if !def.is_struct() { return None; }
+        let fields = &def.non_enum_variant().fields;
+        let i = fields.iter().position(|f| f.name.as_str() == name)?;
+        Some(v.place_field(fx, FieldIdx::from_usize(i)))
+    };
+    let len = field(fx, value, "len")?;
+    let mut ptr = value;
+    for name in ["buf", "inner", "ptr"] {
+        ptr = field(fx, ptr, name)?;
+    }
+    if len.layout().ty != fx.tcx.types.usize
+        || !matches!(*ptr.layout().ty.kind(), ty::Adt(def, args)
+            if fx.tcx.lang_items().non_null_trait() == Some(def.did())
+                && args.type_at(0) == fx.tcx.types.u8)
+    {
+        return None;
+    }
+    Some((ptr.to_cvalue(fx).load_scalar(fx), len.to_cvalue(fx).load_scalar(fx)))
+}
+
 // Accept only a complete std slice iterator sum. An arbitrary fold, adapter,
 // subslice, side effect or change to the returned value must go through the
 // general MIR path instead. In optimized MIR the two core methods can both
@@ -655,11 +695,78 @@ fn is_slice_sum<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, with_header: bool) -
     };
     let inert = |s: &mir::Statement<'tcx>| matches!(s.kind,
         StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop);
-    let first = &body.basic_blocks[mir::START_BLOCK];
+    let mut first = &body.basic_blocks[mir::START_BLOCK];
+    let mut slice_input = Place::from(input);
+    let vector = matches!(*body.local_decls[input].ty.kind(), ty::Ref(_, target, _)
+        if vector_element(tcx, target).is_some());
+    let mut inlined_vector = false;
+    if vector {
+        // At low optimization the Deref call precedes slice::iter.
+        // At higher levels Deref, iter and sum are usually all inlined.
+        if first.statements.iter().all(inert) {
+            let TerminatorKind::Call { func, args, destination, target: Some(next), .. } =
+                &first.terminator().kind else { return false };
+            let Some((method, _)) = func.const_fn_def() else { return false };
+            if tcx.trait_of_assoc(method).is_none()
+                || tcx.trait_of_assoc(method) != tcx.lang_items().deref_trait()
+                || args.len() != 1 || args[0].node.place() != Some(slice_input)
+                || !destination.projection.is_empty()
+            {
+                return false;
+            }
+            slice_input = *destination;
+            first = &body.basic_blocks[*next];
+        } else {
+            inlined_vector = true;
+        }
+    }
     let TerminatorKind::Call { func, args, destination, target: Some(next), .. } = &first.terminator().kind
         else { return false };
     let Some((callee, _)) = func.const_fn_def() else { return false };
-    let mut statements = first.statements.iter().filter(|s| !inert(s));
+    let mut statements = first.statements.iter().filter(|s| !inert(s)).peekable();
+    if inlined_vector {
+        // Consume only the operations introduced by Vec::deref. Any
+        // intervening user code invalidates the whole-slice shortcut.
+        let mut scope = None;
+        let mut pointer_read = false;
+        let mut length_read = false;
+        let mut raw = None;
+        while let Some(stmt) = statements.peek() {
+            let Some((id, method)) = outer(stmt.source_info.scope) else { return false };
+            if core_method(method, "iter") { break; }
+            if method.is_local() || tcx.crate_name(method.krate).as_str() != "alloc"
+                || tcx.opt_item_name(method).is_none_or(|name| name.as_str() != "deref")
+                || scope.replace(id).is_some_and(|previous| previous != id)
+            {
+                return false;
+            }
+            let StatementKind::Assign(a) = &stmt.kind else { return false };
+            if !a.0.projection.is_empty() { return false; }
+            match &a.1 {
+                Rvalue::Use(op, _) => {
+                    let Some(p) = op.place() else { return false };
+                    if p.local != input { return false; }
+                    match &p.projection[..] {
+                        [PlaceElem::Deref, PlaceElem::Field(i, _)] if i.index() == 1 && !length_read =>
+                            length_read = true,
+                        [PlaceElem::Deref, PlaceElem::Field(i, _), PlaceElem::Field(j, _),
+                         PlaceElem::Field(k, _)] if i.index() == 0 && j.index() == 0
+                            && k.index() == 0 && !pointer_read => pointer_read = true,
+                        _ => return false,
+                    }
+                }
+                Rvalue::Cast(..) => {}
+                Rvalue::Aggregate(kind, _) if matches!(**kind, mir::AggregateKind::RawPtr(..)) => {
+                    if raw.replace(a.0).is_some() { return false; }
+                }
+                _ => return false,
+            }
+            statements.next();
+        }
+        let Some(p) = raw else { return false };
+        if !pointer_read || !length_read { return false; }
+        slice_input = p;
+    }
     // For a dynamically sized record, require the exact data flow
     // head + tail.iter().sum(). Match field indices, never field names.
     let is_field = |p: Place<'tcx>, i| p.local == input &&
@@ -673,7 +780,7 @@ fn is_slice_sum<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, with_header: bool) -
         if !is_field(*tail, 1) || !b.0.projection.is_empty() { return false; }
         (Some(a.0), b.0)
     } else {
-        (None, Place::from(input))
+        (None, slice_input)
     };
     let (iter, reduce) = if core_method(callee, "iter") {
         if statements.next().is_some() || args.len() != 1
@@ -686,7 +793,8 @@ fn is_slice_sum<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, with_header: bool) -
         (*destination, reduce)
     } else {
         let mut scope = None;
-        let mut length = false;
+        // The inlined Vec dereference already supplied the length.
+        let mut length = inlined_vector;
         let mut pointer = false;
         let mut value = None;
         for stmt in statements {
@@ -2255,6 +2363,13 @@ pub(super) fn differentiate<'tcx>(
             fail("expected straight-line f16 or f128 arithmetic on Duplicated inputs");
         }
     }
+    let vector = body.arg_count == 1 && !stored
+        && matches!(attrs.input_activity.first(), Some(Duplicated | Dual))
+        && matches!(*body.local_decls[mir::Local::from_usize(1)].ty.kind(), ty::Ref(_, target, m)
+            if !m.is_mut() && vector_element(tcx, target) == Some(ty));
+    if vector && !is_slice_sum(tcx, body, false) {
+        fail("expected a whole Vec iterator sum");
+    }
     let mixed = mixed_float_body(body);
     if (!extended && ty != tcx.types.f32 && ty != tcx.types.f64)
         || body.arg_count != attrs.input_activity.len()
@@ -2389,6 +2504,18 @@ pub(super) fn differentiate<'tcx>(
     let mut heads = Vec::new();
     let mut directions = vec![Vec::new(); if reverse { 0 } else { width }];
     for (arg, activity) in body.args_iter().zip(attrs.input_activity.iter()) {
+        if let ty::Ref(_, target, _) = *body.local_decls[arg].ty.kind()
+            && vector
+        {
+            let slots = &mut expansion.ref_fields[arg.index()].slices;
+            for _ in 0..=width {
+                let address = next(fx).load_scalar(fx);
+                slots.push(vector_slice(fx, target, address)
+                    .unwrap_or_else(|| fail("unsupported Vec representation")));
+            }
+            inputs.push(ScalarValue(slots[0].0, None));
+            continue;
+        }
         if let ty::Ref(_, target, _) = *body.local_decls[arg].ty.kind()
             && slice_header(tcx, target, ty)
         {
@@ -2596,7 +2723,7 @@ pub(super) fn differentiate<'tcx>(
         return;
     }
     if body.arg_count == 1 && has_refs && !expansion.ref_fields[1].slices.is_empty()
-        && (!heads.is_empty() || is_slice_sum(tcx, body, false))
+        && (vector || !heads.is_empty() || is_slice_sum(tcx, body, false))
     {
         slice_sum(fx, ty, &expansion.ref_fields[1].slices, &heads, &output);
         return;

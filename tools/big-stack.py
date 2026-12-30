@@ -224,7 +224,7 @@ fn rustle_big_byval<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Opt
         || adapted_register(&abi.ret) || !abi.ret.layout.is_sized()
         || tcx.sess.opts.target_triple.to_string() != "x86_64-unknown-linux-gnu"
     { return None; }
-    let mut gp = usize::from(matches!(abi.ret.mode, PassMode::Indirect { .. }));
+    let mut gp = usize::from(abi.ret.get_abi_return(tcx).0.is_some());
     let mut fp = 0;
     let mut byval = None;
     for arg in abi.args.iter() {
@@ -234,6 +234,7 @@ fn rustle_big_byval<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Opt
                 if arg.layout.align.bytes() >= 4096 && byval.is_none() => {
                     byval = Some((gp + fp, gp));
                 }
+            PassMode::Direct(_) if x64_lanes(tcx, arg).is_some() => gp += arg.get_abi_param(tcx).len(),
             PassMode::Direct(_) if matches!(arg.layout.ty.kind(), ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64)) => fp += 1,
             PassMode::Direct(_) if arg.layout.size.bytes() <= 8 && matches!(
                 arg.layout.ty.kind(), ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_)

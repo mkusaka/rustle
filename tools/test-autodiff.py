@@ -637,6 +637,13 @@ fn slice_reverse(a: &[f32], i: usize, scale: f32) -> f32 {
     if i < a.len() { a[i] * a[i] * scale } else { scale }
 }
 
+
+#[autodiff_reverse(dvec_sum, Duplicated, Active)]
+fn vec_sum(a: &Vec<f32>) -> f32 { a.iter().sum() }
+
+#[autodiff_forward(jvec_sum, 2, Dual, Dual)]
+fn vec_forward(a: &Vec<f64>) -> f64 { a.iter().sum() }
+
 #[autodiff_reverse(dsum_reverse, Duplicated, Active)]
 fn sum_reverse(a: &[f64]) -> f64 { a.iter().sum() }
 
@@ -1042,6 +1049,20 @@ fn main() {
     expected[127] = 5.;
     assert_eq!(direction, expected);
     let mut gradient = [1., 2., 3., 4.];
+    let mut xs = Vec::with_capacity(16);
+    xs.extend([1., 2.]);
+    let mut dxs = vec![4., -2., 8.];
+    assert_eq!(dvec_sum(&xs, &mut dxs, -3.), 3.);
+    assert_eq!(dxs, [1., -5., 8.]);
+    assert_eq!(dvec_sum(&Vec::new(), &mut dxs, 1.).to_bits(), (-0f32).to_bits());
+    assert_eq!(dxs, [1., -5., 8.]);
+    assert!(dvec_sum(&vec![f32::NAN], &mut dxs, 2.).is_nan());
+    assert_eq!(dxs, [3., -5., 8.]);
+    assert_eq!(jvec_sum(&vec![3., 5.], &vec![1., 2.], &vec![-2., 8., 9.]), [8., 3., 6.]);
+    if std::env::args().nth(1).as_deref() == Some("vector-shadow") {
+        dxs.truncate(1);
+        black_box(dvec_sum(&xs, &mut dxs, 1.));
+    }
     assert_eq!(dsum_reverse(&[3., -2., 5.], &mut gradient, -2.), 6.);
     assert_eq!(gradient, [-1., 0., 1., 4.]);
     assert_eq!(dsum_reverse(&[], &mut [], 3.).to_bits(), (-0f64).to_bits());
@@ -1493,6 +1514,12 @@ fn main() { black_box(df(&[1.; 4], &mut [0.; 4], 1.)); }
 """
 MUTATING_COPY = PARTIAL_COPY.replace("(), 3);", "(), 4);").replace("dst, n);", "dst, n); *dst = 7.;")
 
+VECTOR_SUBSLICE = HEADER + """
+#[autodiff_reverse(df, Duplicated, Active)]
+fn f(a: &Vec<f64>) -> f64 { a[1..].iter().sum() }
+fn main() { black_box(df(&vec![1., 2.], &mut vec![0., 0.], 1.)); }
+"""
+
 CUSTOM_FOLD = HEADER + """
 #[autodiff_reverse(df, Duplicated, Active)]
 fn product(a: &[f64]) -> f64 { a.iter().fold(1., |x, y| x * y) }
@@ -1741,7 +1768,7 @@ with tempfile.TemporaryDirectory() as directory:
             raise SystemExit(f"Unexpected autodiff output at level {opt}")
         if b"autodiff: page residency unavailable" in executed.stderr:
             print(f"Skipped page residency check at level {opt}, arithmetic assertions passed")
-        for case in ("slice-sum", "slice-primal", "slice-shadow", "slice-direction", "store-input", "store-output"):
+        for case in ("vector-shadow", "slice-sum", "slice-primal", "slice-shadow", "slice-direction", "store-input", "store-output"):
             run = subprocess.run([exe, case], cwd=directory, env=env, timeout=15, capture_output=True)
             if not run.returncode or b"index out of bounds: the len is 1 but the index is 1" not in run.stderr:
                 raise SystemExit(f"Missing {case} bounds panic at level {opt}")
@@ -1880,6 +1907,46 @@ with tempfile.TemporaryDirectory() as directory:
         if full:
             print(f"Completed {completed} type-tree checks", flush=True)
 
+        # Keep the unchanged matrix above intact. The upstream Vec main
+        # never calls its derivative and memcpy checks only the primal.
+        # Append independent tests to those exact sources to exercise both
+        # pullbacks including nonzero initial shadows and unused elements.
+        for case, oracle in (
+            ("type-analysis/vec/vec.rs", """
+#[test]
+fn vector_pullback() {
+    let mut v = vec![1., -2., 4.];
+    v.reserve(64);
+    let mut dv = vec![1., 3., -4., 8.];
+    assert_eq!(d_square(&v, &mut dv, 2.), 3.);
+    assert_eq!(dv, [3., 5., -2., 8.]);
+}
+"""),
+            ("memcpy-typetree/memcpy.rs", """
+#[test]
+fn memcpy_pullback() {
+    let mut input = [7.; 128];
+    input[..4].copy_from_slice(&[1., -2., 3., -4.]);
+    let mut gradient = [1.; 128];
+    assert_eq!(d_test_memcpy(&input, &mut gradient, -2.), 30.);
+    let mut expected = [1.; 128];
+    expected[..4].copy_from_slice(&[-3., 9., -11., 17.]);
+    assert_eq!(gradient, expected);
+}
+"""),
+        ):
+            for opt in ("0", "3"):
+                exe = Path(directory) / "pullback"
+                exe.unlink(missing_ok=True)
+                source = (upstream / case).read_bytes() + oracle.encode()
+                result = subprocess.run([compiler, f"-Zcodegen-backend={backend}", "--edition=2021",
+                                         "--crate-name=type_tree", "--test", enable, "-Copt-level=" + opt,
+                                         *ordinary, "-o", exe.name, "-"], input=source, cwd=directory,
+                                        env=env, capture_output=True, timeout=60)
+                if result.returncode or subprocess.run([exe], cwd=directory, env=env,
+                                                       capture_output=True, timeout=15).returncode:
+                    raise SystemExit(f"Unexpected pullback in {case} at level {opt}")
+
         # Compile the upstream rlib sources without linker-plugin LTO.
         # At O3 rustc inlines the derivative wrapper into the downstream
         # binary, exposing a non-local primal and a non-inlined helper.
@@ -1907,7 +1974,7 @@ with tempfile.TemporaryDirectory() as directory:
                 raise SystemExit(f"Incorrect cross-crate autodiff result at level {opt}")
 
     for opt in ("0", "3"):
-        for name, source in (("extra pullback write", MODIFIED_PULLBACK), ("pointer signature", MISMATCHED_POINTER), ("pointer parameter", POINTER_ARG), ("pointer reassignment", REASSIGNED), ("output read", READ_OUTPUT), ("packed value", PACKED_VALUE), ("float bits", FLOAT_BITS), ("opaque map", OPAQUE_MAP), ("quad remainder", QUAD_REMAINDER), ("header product", HEADER_PRODUCT), ("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array control", ARRAY_CONTROL), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
+        for name, source in (("extra pullback write", MODIFIED_PULLBACK), ("pointer signature", MISMATCHED_POINTER), ("pointer parameter", POINTER_ARG), ("pointer reassignment", REASSIGNED), ("output read", READ_OUTPUT), ("packed value", PACKED_VALUE), ("float bits", FLOAT_BITS), ("opaque map", OPAQUE_MAP), ("quad remainder", QUAD_REMAINDER), ("header product", HEADER_PRODUCT), ("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array control", ARRAY_CONTROL), ("vector subslice", VECTOR_SUBSLICE), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
                              ("mutating copy", MUTATING_COPY)):
             result = subprocess.run([*cmd, enable, "-Copt-level=" + opt, "--emit=obj", "-"],
                                     env=env, cwd=directory, text=True, input=source, capture_output=True)

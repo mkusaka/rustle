@@ -1,5 +1,5 @@
-#![feature(explicit_tail_calls, rust_tail_cc)]
-#![allow(incomplete_features)]
+#![feature(explicit_tail_calls, rust_tail_cc, repr_simd)]
+#![allow(incomplete_features, internal_features)]
 
 #[inline(never)]
 fn swap<T>(a: T, b: T, n: usize) -> (T, T) {
@@ -14,6 +14,8 @@ fn main() {
     std::thread::Builder::new()
         .stack_size(128 * 1024)
         .spawn(move || {
+            three_lanes(n);
+            five_lanes(n);
             let mut out = [0; 2];
             let a = unsafe { std::mem::transmute::<[u64; 4], __m256i>([1, 2, 3, 4]) };
             let b = unsafe { std::mem::transmute::<[u64; 4], __m256i>([5, 6, 7, 8]) };
@@ -236,3 +238,41 @@ extern "tail" fn vector_b(out: &mut [u64; 2], x: __m256d, n: usize, y: __m256d) 
     let b = unsafe { std::mem::transmute::<__m256d, __m256i>(y) };
     become vector_a(n, a, b, out)
 }
+
+// Three small integer lanes return in RAX/RDX/RCX. Five lanes use a
+// hidden result pointer. Both paths need stack slots for the second vector.
+macro_rules! lane_tail {
+    ($case:ident, $ty:ty, $len:literal) => {
+        fn $case(n: usize) {
+            #[repr(simd)]
+            struct V([$ty; $len]);
+
+            #[inline(never)]
+            #[allow(improper_ctypes_definitions)]
+            extern "C" fn left(n: usize, x: V, y: V) -> V {
+                if n == 0 {
+                    return x;
+                }
+                become right(n - 1, y, x)
+            }
+
+            #[inline(never)]
+            #[allow(improper_ctypes_definitions)]
+            extern "C" fn right(n: usize, x: V, y: V) -> V {
+                if n == 0 {
+                    return x;
+                }
+                become left(n - 1, y, x)
+            }
+
+            let expected = std::array::from_fn(|i| (17 + i * 37) as $ty);
+            let got = left(n, V([1; $len]), V(expected));
+            // Read just the logical lanes, without referencing tail padding.
+            let bits = unsafe { std::ptr::from_ref(&got).cast::<[$ty; $len]>().read() };
+            assert_eq!(bits, expected);
+        }
+    };
+}
+
+lane_tail!(three_lanes, u16, 3);
+lane_tail!(five_lanes, u8, 5);

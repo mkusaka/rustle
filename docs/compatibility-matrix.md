@@ -346,6 +346,13 @@ archives and standalone objects. It checks the ELF identity and machine
 fields of each standalone object against the stock compiler. The object
 merge requires GNU ld.bfd with x86-64 ELF support.
 
+On x86-64 GNU/Linux, `tools/test-big-simd.rs` checks the hidden result
+pointer when a 4096-byte aligned argument appears before or after three
+integer lanes. `tools/test-tail-calls.rs` alternates two functions for
+100,001 calls on a small stack, covering both three-register and hidden
+pointer returns. The pinned LLVM backend rejects the five-lane tail call
+during compilation. That case has a Rustle execution check only.
+
 ### Standard library guide examples
 
 With rust-src installed, run the pinned compiler and its matching backend.
@@ -429,11 +436,11 @@ Run `python3 tools/test-aarch64-memory.py "$root/bin/rustc" "$plugin"`
 with the pinned AArch64 GNU sysroot, aarch64-linux-gnu-gcc, qemu-aarch64
 and `QEMU_LD_PREFIX` set to the target runtime root. The test calls
 `core::arch::aarch64` from an executable built separately with Rustle and
-LLVM at optimization levels 0 and 3. It compares 312 results per build
+LLVM at optimization levels 0 and 3. It compares 366 results per build
 with a byte model, including sentinel bytes around every store.
 
 The cases use two to four vectors, both 64-bit and 128-bit, with signed
-8-, 16-, 32- and 64-bit integers and 32- and 64-bit floats. They cover
+8-, 16-, 32- and 64-bit integers and 16-, 32- and 64-bit floats. They cover
 sequential and interleaved access, replicated loads and the first and
 last lanes. They do not check instruction selection or fault behavior.
 

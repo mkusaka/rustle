@@ -37,7 +37,8 @@ fn rustle_tail_stack(sig: &Signature) -> Option<u32> {
 }
 
 // CLIF Tail normally pops incoming stack arguments and returns a second
-// integer in RCX. SysV requires caller cleanup and RDX. Route ordinary
+// integer in RCX. SysV requires caller cleanup, then RDX and RCX for
+// the second and third integer results. Route ordinary
 // returns through a leaf that receives the result as arguments, with the
 // original stack footprint. No new return address is pushed. Run this
 // after codegen so a return block can precede the first become in MIR.
@@ -75,7 +76,7 @@ pub(crate) fn rustle_tail_exits(fx: &mut FunctionCx<'_, '_, '_>) {
     if exits.is_empty() {
         return;
     }
-    if fx.cgu_name == rustc_span::sym::dummy_cgu_name || gp > 2 {
+    if fx.cgu_name == rustc_span::sym::dummy_cgu_name || gp > 3 {
         fx.tcx
             .dcx()
             .span_fatal(fx.mir.span, "unsupported SysV tail return layout");
@@ -106,7 +107,7 @@ pub(crate) fn rustle_tail_exits(fx: &mut FunctionCx<'_, '_, '_>) {
         "\n.pushsection .text.{name},\"ax\",@progbits\n\
          .globl {name}\n.hidden {name}\n.type {name},@function\n\
          {name}:\n.att_syntax prefix\n{start}\n\
-         movq %rdi, %rax\nmovq %rsi, %rdx\nret\n{end}\n\
+         movq %rdx, %rcx\nmovq %rdi, %rax\nmovq %rsi, %rdx\nret\n{end}\n\
          .size {name}, .-{name}\n.popsection\n"
     ));
     for inst in exits {

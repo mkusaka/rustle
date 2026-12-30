@@ -8,11 +8,11 @@ import tempfile
 
 
 def fixture():
-    lines = ["use core::arch::aarch64::*; use std::io::Write; fn main(){unsafe{",
+    lines = ["#![feature(stdarch_neon_f16)]", "use core::arch::aarch64::*; use std::io::Write; fn main(){unsafe{",
              "let mut out = std::io::stdout().lock();",
              "#[repr(align(16))] struct Aligned<const N:usize>([u8;N]); let input = Aligned(std::hint::black_box(core::array::from_fn::<u8, 96, _>(|i| i as u8))); let src = &input.0;"]
     cases = []
-    for n, q, ty in product((2, 3, 4), ("", "q"), ("s8", "s16", "s32", "s64", "f32", "f64")):
+    for n, q, ty in product((2, 3, 4), ("", "q"), ("s8", "s16", "s32", "s64", "f16", "f32", "f64")):
         width = int(ty[1:])//8
         size = 16 if q else 8
         count = size*n
