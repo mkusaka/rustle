@@ -141,15 +141,36 @@ inject(src / "base.rs", anchor, anchor + """
     }""")
 
 # These target-specific LLVM names are how the pinned core::arch exposes
-# RV64 bit operations. Emit their native leaf instructions on Linux with glibc or musl.
+# RV64 scalar operations. Emit their native leaf instructions on Linux with glibc or musl.
 llvm = src / "intrinsics/llvm.rs"
 anchor = "    match intrinsic {"
 inject(llvm, anchor, anchor + """
         "llvm.riscv.orc.b.i64" | "llvm.riscv.clmul.i64" | "llvm.riscv.clmulh.i64"
         | "llvm.riscv.clmulr.i64" | "llvm.riscv.xperm4.i64" | "llvm.riscv.xperm8.i64"
+        | "llvm.riscv.aes64es" | "llvm.riscv.aes64esm" | "llvm.riscv.aes64ds"
+        | "llvm.riscv.aes64dsm" | "llvm.riscv.aes64im" | "llvm.riscv.sha256sig0"
+        | "llvm.riscv.sha256sig1" | "llvm.riscv.sha256sum0" | "llvm.riscv.sha256sum1"
+        | "llvm.riscv.sha512sig0" | "llvm.riscv.sha512sig1" | "llvm.riscv.sha512sum0"
+        | "llvm.riscv.sha512sum1" | "llvm.riscv.sm3p0" | "llvm.riscv.sm3p1"
+        | "llvm.riscv.sm4ed" | "llvm.riscv.sm4ks"
             if crate::rustle_linux_rv64(&fx.tcx.sess.opts.target_triple.to_string()) =>
         {
-            rustle_rv64_zb(fx, intrinsic, args, ret, span);
+            rustle_rv64_scalar(fx, intrinsic, args, ret, span);
         }""")
 with llvm.open("a") as out:
     out.write("\n" + Path(__file__).with_name("riscv64-zb.rs").read_text())
+
+# The stdarch SM4 selector is a u8 const generic cast to an i32. At O0
+# MIR still carries this widening cast in a temporary. Preserve the
+# source signedness when recovering integer immediates.
+anchor = "                                            Ordering::Greater => return None,"
+inject(src / "constant.rs", anchor, """                                            Ordering::Greater => {
+                                                let source = fx.monomorphize(operand.ty(fx.mir, fx.tcx));
+                                                let value = match source.kind() {
+                                                    ty::Uint(_) => scalar_int.to_uint(scalar_int.size()),
+                                                    ty::Int(_) => scalar_int.to_int(scalar_int.size()) as u128,
+                                                    _ => return None,
+                                                };
+                                                let size = fx.layout_of(*ty).size;
+                                                ScalarInt::try_from_uint(size.truncate(value), size)?
+                                            },""")

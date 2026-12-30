@@ -833,6 +833,16 @@ Callers must ensure the CPU implements the operations they use.
 The probe runs with both function-local and global feature selection,
 then rejects a mismatched argument and result width.
 
+The [RV64 scalar stdarch probe](../tools/test-riscv64-scalar.py)
+compares 32-bit and 64-bit instruction results from the pinned compiler
+and Rustle for 19 wrappers in `core::arch::riscv64`. The probe covers
+all four SM4 byte selectors, including calls with different selectors
+in a single codegen unit. The backend keeps the selector in the
+instruction and rejects missing, nonconstant or out-of-range values.
+The test runs under QEMU at optimization levels 0 and 3 with local and
+global ISA selection. Pass `--target riscv64gc-unknown-linux-musl` to run
+the same comparisons in static musl executables.
+
 For integer-only LP64, `tools/test-riscv64-lp64.py` runs RV64IM and
 RV64IMAC bare-metal objects and RV64IMAC NuttX objects on a QEMU
 SiFive E51 CPU model. A ten-argument call returns the final stack argument
