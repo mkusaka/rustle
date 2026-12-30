@@ -153,3 +153,47 @@ cases = "        " + "\n        | ".join(names) + """ => {
 """
 arm.write_text(text[:start] + cases + text[end:] +
                Path(__file__).with_name("neon-shift.rs").read_text())
+
+text = arm.read_text()
+names = [f'"llvm.aarch64.neon.{sign}{op}.{shape}"'
+         for sign in ("s", "u") for op in ("abd", "hadd", "hsub", "rhadd")
+         for shape in ("v8i8", "v16i8", "v4i16", "v8i16", "v2i32", "v4i32")]
+cases = "        " + "\n        | ".join(names) + """ => {
+            intrinsic_args!(fx, args => (a, b); intrinsic);
+            let op = intrinsic.split('.').nth(3).unwrap();
+            simd_pair_for_each_lane(fx, a, b, ret, &|fx, _, _, x, y| {
+                let narrow = fx.bcx.func.dfg.value_type(x);
+                let wide = match narrow {
+                    types::I8 => types::I16,
+                    types::I16 => types::I32,
+                    types::I32 => types::I64,
+                    _ => unreachable!(),
+                };
+                let (x, y) = if op.starts_with('s') {
+                    (fx.bcx.ins().sextend(wide, x), fx.bcx.ins().sextend(wide, y))
+                } else {
+                    (fx.bcx.ins().uextend(wide, x), fx.bcx.ins().uextend(wide, y))
+                };
+                let v = if op.ends_with("abd") {
+                    let diff = fx.bcx.ins().isub(x, y);
+                    fx.bcx.ins().iabs(diff)
+                } else {
+                    // A widened subtraction can be negative for unsigned
+                    // inputs. Shift before narrowing to keep the borrow.
+                    let mut v = if op.ends_with("sub") {
+                        fx.bcx.ins().isub(x, y)
+                    } else {
+                        fx.bcx.ins().iadd(x, y)
+                    };
+                    if op.ends_with("rhadd") {
+                        let one = fx.bcx.ins().iconst(wide, 1);
+                        v = fx.bcx.ins().iadd(v, one);
+                    }
+                    fx.bcx.ins().sshr_imm_u(v, 1)
+                };
+                fx.bcx.ins().ireduce(narrow, v)
+            });
+        }
+
+"""
+arm.write_text(text.replace(anchor, cases + anchor))

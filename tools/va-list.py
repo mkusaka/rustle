@@ -1,4 +1,4 @@
-"""Lower Win64 and Linux AMD64 SysV variadic definitions and VaList::next_arg."""
+"""Lower Win64 and AMD64 SysV variadic definitions and VaList::next_arg."""
 
 import sys
 from pathlib import Path
@@ -38,7 +38,7 @@ fn prepare_va_list(fx: &mut FunctionCx<'_, '_, '_>) -> (usize, usize, bool) {
         return (used, 0, false);
     }
     if fx.tcx.sess.target.arch != Arch::X86_64
-        || fx.tcx.sess.target.os != rustc_target::spec::Os::Linux
+        || !(fx.tcx.sess.target.os == rustc_target::spec::Os::Linux || rustle_local_sysv(fx.tcx))
         || fx.pointer_type != types::I64
         || sig.call_conv != CallConv::SystemV
         || fx.fn_abi.conv != CanonAbi::C
@@ -164,7 +164,8 @@ intr = replace(
             intrinsic_args!(fx, args => (ap); intrinsic);
             let ty = fx.clif_type(ret.layout().ty);
             if fx.tcx.sess.target.arch != Arch::X86_64
-                || !(fx.tcx.sess.target.os == Os::Linux || fx.tcx.sess.target.is_like_windows)
+                || !(fx.tcx.sess.target.os == Os::Linux || fx.tcx.sess.target.is_like_windows
+                    || crate::abi::rustle_local_sysv(fx.tcx))
                 || fx.pointer_type != types::I64
                 || !matches!(ty, Some(types::I32 | types::I64 | types::I128 | types::F64 | types::F128))
             {

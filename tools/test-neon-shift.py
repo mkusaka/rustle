@@ -1,4 +1,4 @@
-"""Compare NEON variable shifts over all signed byte counts and edge data."""
+"""Compare NEON shifts and integer arithmetic over all signed byte counts and edge data."""
 from itertools import product
 from pathlib import Path
 import runpy
@@ -11,6 +11,10 @@ from unicorn.arm64_const import (UC_CPU_ARM64_MAX, UC_ARM64_REG_LR, UC_ARM64_REG
 rdm = runpy.run_path(str(Path(__file__).with_name("test-aarch64-rdm.py")))
 ops = ("sshl", "ushl", "srshl", "urshl", "sqshl", "uqshl", "sqrshl", "uqrshl", "sqshlu")
 cases = list(product(ops, (8, 16, 32, 64), (64, 128)))
+
+
+arithmetic = [sign + op for sign in "su" for op in ("abd", "hadd", "hsub", "rhadd")]
+cases.extend(product(arithmetic, (8, 16, 32), (64, 128)))
 
 
 def fixture():
@@ -40,6 +44,11 @@ def expected(op, x, shift, bits):
         shift = bits - 1
     if op.startswith("u"):
         x %= 1 << bits
+    if op in arithmetic:
+        y = shift % (1 << bits) if op.startswith("u") else shift
+        value = {"abd": abs(x-y), "hadd": (x+y)//2, "hsub": (x-y)//2,
+                 "rhadd": (x+y+1)//2}[op[1:]]
+        return value % (1 << bits)
     if shift < 0:
         if "r" in op:
             x += 1 << (-shift - 1)
@@ -66,11 +75,14 @@ def execute(code):
         width = bits // 8
         def encode(vals):
             return b"".join((x % (1 << bits)).to_bytes(width, "little") for x in vals)
-        rows = list(product(inputs, range(-128, 128) if op != "sqshlu" else [bits-1, bits-1]))
+        rhs = inputs if op in arithmetic else range(-128, 128)
+        if op == "sqshlu":
+            rhs = [bits-1, bits-1]
+        rows = list(product(inputs, rhs))
         for i in range(0, len(rows), lanes):
             chunk = rows[i:i+lanes]
             cpu.mem_write(0x20010, encode(x for x, _ in chunk))
-            cpu.mem_write(0x20020, encode(s if op == "sqshlu" else s + 256 for _, s in chunk))
+            cpu.mem_write(0x20020, encode(s if op == "sqshlu" or op in arithmetic else s + 256 for _, s in chunk))
             for j in range(3):
                 cpu.reg_write(UC_ARM64_REG_X0+j, 0x20000+16*j)
             cpu.reg_write(UC_ARM64_REG_SP, 0x48000)

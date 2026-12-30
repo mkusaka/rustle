@@ -1,6 +1,6 @@
 // For these x86-64 SysV targets, the host assembler need not support the
 // target file format. Emit a local adapter through the target object writer.
-fn rustle_local_sysv(tcx: TyCtxt<'_>) -> bool {
+pub(crate) fn rustle_local_sysv(tcx: TyCtxt<'_>) -> bool {
     use rustc_target::spec::Os;
     tcx.sess.target.is_like_darwin || matches!(tcx.sess.target.os,
         Os::Android | Os::Dragonfly | Os::FreeBsd | Os::Fuchsia | Os::Haiku |

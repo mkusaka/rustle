@@ -1,4 +1,4 @@
-"""Compare x86-64 Windows C varargs and va_list against the stock compiler."""
+"""Compare x86-64 C varargs and va_list against the stock compiler."""
 from itertools import product
 from pathlib import Path
 import runpy
@@ -11,7 +11,10 @@ PRELUDE = '#![feature(intrinsics,rustc_attrs,auto_traits)]\n' + h["SOURCE"].deco
 #[lang="freeze"] pub unsafe auto trait Freeze {}
 #[lang = "va_list"]
 #[repr(C)] pub struct VaList<'a> {
+    #[cfg(not(windows))] pub gp_offset:i32,
+    #[cfg(not(windows))] pub fp_offset:i32,
     pub stack:*mut u8,
+    #[cfg(not(windows))] pub save:*mut u8,
     pub phantom:[&'a u8;0],
 }
 #[rustc_intrinsic] pub const unsafe fn va_arg<T>(ap:&mut VaList<'_>)->T;
@@ -94,12 +97,17 @@ def main(compiler, plugin):
     sysroot = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
     objdump, = (sysroot / "lib/rustlib").glob("*/bin/llvm-objdump")
     source, cases = fixture()
-    for target in ("x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu", "x86_64-pc-windows-gnullvm"):
+    targets = ("x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu", "x86_64-pc-windows-gnullvm",
+               "x86_64-apple-darwin", "x86_64-unknown-freebsd", "x86_64-unknown-netbsd",
+               "x86_64-unknown-openbsd", "x86_64-unknown-dragonfly", "x86_64-linux-android",
+               "x86_64-unknown-illumos", "x86_64-pc-solaris", "x86_64-unknown-fuchsia",
+               "x86_64-unknown-redox", "x86_64-unknown-haiku", "x86_64-unknown-hurd-gnu")
+    for target in targets:
         stock = h["compile_code"](compiler, objdump, target, "llvm", source)
         rustle = h["compile_code"](compiler, objdump, target, plugin, source)
         for label, sender, receiver in (("control", stock, stock), ("send", rustle, stock), ("receive", stock, rustle)):
             for send, recv, result, expected in cases:
-                actual = h["execute"](sender[send], receiver[recv], result, True, 16)
+                actual = h["execute"](sender[send], receiver[recv], result, "windows" in target, 16)
                 if actual != expected:
                     raise AssertionError(f"{target} {label} {recv} {actual:#x} != {expected:#x}")
         print(f"{target} passed {len(cases)*2} variadic cross-calls and {len(cases)} controls")
