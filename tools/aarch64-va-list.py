@@ -65,14 +65,43 @@ inject("abi/mod.rs", anchor, """
 with (root / "abi/mod.rs").open("a") as out:
     out.write("""
 
+fn rustle_va_integer_or_scalar<'tcx>(tcx: TyCtxt<'tcx>, arg: &rustc_target::callconv::ArgAbi<'tcx, Ty<'tcx>>) -> bool {
+    match arg.mode {
+        PassMode::Direct(_) | PassMode::Ignore => true,
+        PassMode::Cast { .. } | PassMode::Indirect { .. } => {
+            let params = arg.get_abi_param(tcx);
+            params.len() <= 2 && params.iter().all(|p| p.value_type.is_int())
+        }
+        _ => false,
+    }
+}
+
 fn rustle_aarch64_va_layout(fx: &FunctionCx<'_, '_, '_>) -> (usize, usize, i64) {
     let (mut gp, mut fp, mut stack) = (0, 0, 0u64);
     for arg in fx.fn_abi.args.iter() {
-        if !matches!(arg.mode, PassMode::Direct(_) | PassMode::Ignore) {
+        if !rustle_va_integer_or_scalar(fx.tcx, arg) {
             fx.tcx.dcx().span_fatal(fx.mir.span, "unsupported AArch64 variadic fixed argument");
         }
-        for arg in arg.get_abi_param(fx.tcx) {
+        let params = arg.get_abi_param(fx.tcx);
+        let word = matches!(&arg.mode, PassMode::Cast { cast, .. }
+            if cast.prefix.is_empty() && cast.rest.unit.size.bytes() == 8);
+        if params.len() == 2 && gp == 7 {
+            gp = 8;
+        }
+        for arg in params {
             let ty = arg.value_type;
+            if ty == types::I128 {
+                if !fx.tcx.sess.target.is_like_darwin {
+                    gp += gp % 2;
+                }
+                if gp <= 6 {
+                    gp += 2;
+                } else {
+                    gp = 8;
+                    stack = stack.next_multiple_of(16) + 16;
+                }
+                continue;
+            }
             let bank = match ty {
                 types::F32 | types::F64 => &mut fp,
                 types::I8 | types::I16 | types::I32 | types::I64 => &mut gp,
@@ -81,7 +110,7 @@ fn rustle_aarch64_va_layout(fx: &FunctionCx<'_, '_, '_>) -> (usize, usize, i64) 
             if *bank < 8 {
                 *bank += 1;
             } else {
-                let bytes = if fx.tcx.sess.target.is_like_darwin { u64::from(ty.bytes()) } else { 8 };
+                let bytes = if fx.tcx.sess.target.is_like_darwin && !word { u64::from(ty.bytes()) } else { 8 };
                 stack = stack.next_multiple_of(bytes) + bytes;
             }
         }
@@ -98,16 +127,26 @@ inject("intrinsics/mod.rs", old, start + """
             if spec.arch == Arch::AArch64 && fx.pointer_type == types::I64
                 && spec.endian == rustc_abi::Endian::Little && !crate::rustle_softfloat(fx.tcx.sess)
                 && (spec.os == Os::Linux || spec.is_like_darwin || spec.is_like_windows) {
-                let Some(ty @ (types::I32 | types::I64 | types::F64)) = ty else {
+                let Some(ty @ (types::I32 | types::I64 | types::I128 | types::F64)) = ty else {
                     fx.tcx.dcx().span_fatal(source_info.span, "unsupported AArch64 va_arg type");
                 };
                 let base = ap.load_scalar(fx);
                 let flags = MemFlagsData::trusted();
                 let stack = fx.bcx.ins().load(types::I64, flags, base, 0);
-                let next = fx.bcx.ins().iadd_imm_u(stack, 8);
+                let wide = ty == types::I128;
+                let aligned = if wide {
+                    let rounded = fx.bcx.ins().iadd_imm_u(stack, 15);
+                    fx.bcx.ins().band_imm_u(rounded, -16i64)
+                } else { stack };
+                let next = fx.bcx.ins().iadd_imm_u(aligned, if wide { 16 } else { 8 });
                 let (address, next) = if spec.os == Os::Linux {
                     let (top, field, stride) = if ty == types::F64 { (16, 28, 16) } else { (8, 24, 8) };
                     let cursor = fx.bcx.ins().load(types::I32, flags, base, field);
+                    let cursor = if wide {
+                        let rounded = fx.bcx.ins().iadd_imm_u(cursor, 15);
+                        fx.bcx.ins().band_imm_u(rounded, -16i64)
+                    } else { cursor };
+                    let stride = if wide { 16 } else { stride };
                     let limit = fx.bcx.ins().load(types::I64, flags, base, top);
                     let in_reg = fx.bcx.ins().icmp_imm_s(IntCC::SignedLessThan, cursor, 0);
                     let offset = fx.bcx.ins().sextend(types::I64, cursor);
@@ -115,9 +154,9 @@ inject("intrinsics/mod.rs", old, start + """
                     let advanced = fx.bcx.ins().iadd_imm_u(cursor, stride);
                     let advanced = fx.bcx.ins().select(in_reg, advanced, cursor);
                     fx.bcx.ins().store(flags, advanced, base, field);
-                    (fx.bcx.ins().select(in_reg, reg, stack), fx.bcx.ins().select(in_reg, stack, next))
+                    (fx.bcx.ins().select(in_reg, reg, aligned), fx.bcx.ins().select(in_reg, stack, next))
                 } else {
-                    (stack, next)
+                    (aligned, next)
                 };
                 let value = fx.bcx.ins().load(ty, MemFlagsData::new().with_notrap(), address, 0);
                 fx.bcx.ins().store(flags, next, base, 0);

@@ -99,6 +99,7 @@ python3 tools/test-aarch64-mixed.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-sret.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-varargs.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-valist.py "$root/bin/rustc" "$plugin"
+python3 tools/test-aarch64-va-wide.py "$root/bin/rustc" "$plugin"
 ```
 
 The first probe traces the trailing argument in 27 Linux, Darwin and
@@ -119,11 +120,14 @@ The fourth probe checks 1,536 calls with a hidden return pointer in x8.
 Each platform contributes 512 calls. They combine ordinary and over-aligned
 indirect records with 16-byte arguments and different integer prefixes.
 
-The last two probes compare 54 scalar variadic call sites on all three
+The varargs and valist probes compare 54 scalar variadic call sites on all three
 platforms and 996 mixed-compiler calls into variadic definitions on Linux
 and Darwin. There are also 498 LLVM-only controls. The fixtures read
-i32, u64 and f64 values across register and stack boundaries. Definitions
-on Windows and general aggregate arguments remain outside this coverage.
+i32, u64 and f64 values across register and stack boundaries. The wide probe adds
+396 argument layouts for integer records, indirect records and 128-bit
+integers. Its Linux and Darwin executions include 616 mixed-compiler
+round trips and 308 controls. Windows variadic definitions and general
+aggregate reads through va_arg remain outside this coverage.
 
 ### AArch64 CPU selection
 

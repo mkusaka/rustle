@@ -22,7 +22,10 @@ fn aarch64_x7_pad<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Optio
     // The indirect result uses x8, outside the ordinary argument bank.
     let mut index = usize::from(abi.ret.get_abi_return(tcx).0.is_some());
     let mut gp = 0;
-    for arg in abi.args.iter() {
+    for (ordinal, arg) in abi.args.iter().enumerate() {
+        if abi.c_variadic && tcx.sess.target.is_like_darwin && ordinal >= abi.fixed_count as usize {
+            break;
+        }
         let params = arg.get_abi_param(tcx);
         let composite = matches!(arg.mode, PassMode::Cast { .. })
             && params.len() == 2 && params.iter().all(|p| p.value_type.is_int());
@@ -38,7 +41,9 @@ fn aarch64_x7_pad<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Optio
                     gp += gp % 2;
                 }
                 gp += 2;
-            } else if p.value_type.is_int() {
+            } else if p.value_type.is_int()
+                || (abi.c_variadic && tcx.sess.target.is_like_windows && p.value_type.is_float())
+            {
                 gp += 1;
             }
             if gp >= 8 {
@@ -57,6 +62,18 @@ fn rustle_stack_fixes<'tcx>(
     let mut plan = WideAbi::default();
     let mut alignment = 16;
     let mut fixes = Vec::new();
+    if tcx.sess.target.arch == Arch::AArch64 && abi.conv == CanonAbi::C && abi.c_variadic
+        && (tcx.sess.target.is_like_windows || tcx.sess.target.is_like_darwin
+            || tcx.sess.target.os == rustc_target::spec::Os::Linux)
+    {
+        if let Some(index) = aarch64_x7_pad(tcx, abi) {
+            fixes.push((index, RustleStackFix::SkipX7));
+        }
+        if tcx.sess.target.is_like_darwin {
+            aarch64_hfa_fixes(tcx, abi, &mut fixes);
+            fixes.sort_by_key(|&(index, _)| index);
+        }
+    }
     if tcx.sess.target.arch == Arch::AArch64 && abi.conv == CanonAbi::C && !abi.c_variadic
     {
         if let Some(index) = aarch64_x7_pad(tcx, abi) {
