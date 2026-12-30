@@ -544,6 +544,33 @@ for arch in aarch64 riscv64; do
 done
 ```
 
+### ISLE and regular expression parsing
+
+The optional suite compares 76 tests and doctests from `cranelift-isle`
+and 195 from `regex-syntax`. Both packages ship lockfiles. Populate
+the Cargo cache before starting the offline comparison. Use a temporary
+copy so that fetching dependencies cannot modify the registry sources.
+
+```bash
+(
+  set -eu
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  for package in cranelift-isle@0.137.0 regex-syntax@0.8.8; do
+    cargo +nightly-2026-11-13 info "$package"
+    name=${package/@/-}
+    cp -R "${CARGO_HOME:-$HOME/.cargo}"/registry/src/index.crates.io-*/"$name" "$work/$name"
+    cargo +nightly-2026-11-13 fetch --locked --manifest-path "$work/$name/Cargo.toml" \
+      --target aarch64-unknown-linux-gnu --target riscv64gc-unknown-linux-gnu \
+      --target x86_64-unknown-linux-gnu
+  done
+)
+for arch in aarch64 riscv64 x86_64; do
+  python3 tools/test-cross-crates.py "$RUSTLE_CLIF_BACKEND" "$arch" \
+    --package cranelift-isle-0.137.0 --package regex-syntax-0.8.8
+done
+```
+
 ### Encoding, text differences and scoped thread-local storage
 
 The optional suite compares 34 cases from `leb128fmt`, 12 from

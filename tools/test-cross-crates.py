@@ -35,6 +35,10 @@ NON_X86_COUNTS = {
 }
 # Longer builds require an explicit --package.
 OPTIONAL = {
+    "cranelift-isle-0.137.0": (
+        "b1c5809e8636a37e5a25ecc35242d33d6e7391c49b67488b83446e2898af2a2f", 76, 0),
+    "regex-syntax-0.8.8": (
+        "7a2d987857b319362043e95f5353c0535c1f58eec5336fdfcf626430af7def58", 195, 0),
     "leb128fmt-0.1.0": (
         "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2", 34, 0),
     "dissimilar-1.0.10": (
