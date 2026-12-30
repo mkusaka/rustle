@@ -2,9 +2,10 @@
 # Isolated, offline target library build from the pinned rust-src component.
 set -euo pipefail
 toolchain=nightly-2026-11-13
-target=x86_64-unknown-linux-gnu
 repo=$(cd "$(dirname "$0")/.." && pwd)
 mode=target
+source "$repo/tools/host-seed.sh"
+target=$(rustle_host_triple)
 metadata=rustle-clif
 if [[ ${1:-} == --shared-std ]]; then
     # The compiler also loads libstd. Keep its SONAME distinct from the
@@ -134,7 +135,6 @@ cd "$tmp/library"
 # Keep runtime libraries optimized and lower the compiler-only bridge at O0.
 # The compiler wrapper selects BFD for Rust links. Give native build scripts
 # the same GNU tools as a portable rebuild, including standalone invocations.
-source "$repo/tools/host-seed.sh"
 if [[ -n ${RUSTLE_OHM_STD_SEED:-} ]]; then
     # Limit the mixed-version bootstrap to Cargo. All validation and
     # smoke tests below must run with the new compiler and new std.

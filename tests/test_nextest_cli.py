@@ -62,6 +62,9 @@ fn main() {
             for args, reason in (
                 (("archive",), "nextest run"),
                 (("run", "--archive-file=other.tar.zst"), "reuse options"),
+                (("run", "--target=aarch64-unknown-linux-gnu", "--archive-file=other.tar.zst"), "reuse options"),
+                (("run", "--target", "riscv64gc-unknown-linux-gnu", "--binaries-metadata=other.json"),
+                 "reuse options"),
                 (("run", "--binaries-metadata", "other.json"), "reuse options"),
                 (("run", "--cargo-metadata=other.json"), "reuse options"),
                 (("run", "--target-dir-remap", "other"), "reuse options"),

@@ -316,29 +316,31 @@ the following from the repository root.
 ```bash
 rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src,rustc-codegen-cranelift-preview
 tools/build-cranelift.sh
+tools/test-native-arm64-cli.sh target/tools/librustc_codegen_cranelift.so
 ```
 
 The build selects the running host and checks the compiler triple.
 The AArch64 verifier exercises object generation, stack use, TLS,
 unwinding and GNU assembly. It also runs as a cross test under QEMU.
-The nightly driver still loads LLVM. This step builds the plugin only.
+The nightly driver still loads LLVM. The CLI test builds the Rustle backend and both launchers run check, run and test in Cranelift-only mode.
 The full portable compiler bootstrap and Rattle adapter require x86-64.
 
 ## Cross-compile to AArch64 Linux
 
 On a Linux x86-64 GNU host, use an explicit `--target aarch64-unknown-linux-gnu`
-with `check`, `build`, `rustc`, `run`, `test`, `doc` or `rustdoc`. The launcher uses Cranelift
+with `check`, `build`, `rustc`, `run`, `test`, `bench`, `fix`, `clippy`, `package`, `nextest run`, `doc` or `rustdoc`. The launcher uses Cranelift
 in oneshot mode for this target. Host build scripts and procedural macros
 stay on x86-64. Target executables link with `aarch64-linux-gnu-gcc` and
 GNU ld.bfd. Configure a Cargo runner to execute binaries, tests and doctests.
 
+The smoke tests for both architectures also need `cargo-nextest` on PATH. CI uses 0.9.154.
 To exercise both launchers with rustup's pinned nightly, install the Debian
 packages `gcc-aarch64-linux-gnu`, `libc6-dev-arm64-cross`, `binutils-aarch64-linux-gnu`
 and `qemu-user`. From the checkout, before activating another Rustle toolchain,
 run the following commands.
 
 ```bash
-rustup component add --toolchain nightly-2026-11-13 rust-src
+rustup component add --toolchain nightly-2026-11-13 rust-src clippy
 rustup target add --toolchain nightly-2026-11-13 aarch64-unknown-linux-gnu
 tools/build-cranelift.sh
 tools/test-arm64-cli.sh target/tools/librustc_codegen_cranelift.so
@@ -374,7 +376,7 @@ After building the plugin with `tools/build-cranelift.sh`, run the following
 from the checkout with the pinned nightly and its prebuilt target library.
 
 ```bash
-rustup component add --toolchain nightly-2026-11-13 rust-src
+rustup component add --toolchain nightly-2026-11-13 rust-src clippy
 rustup target add --toolchain nightly-2026-11-13 riscv64gc-unknown-linux-gnu
 export RUSTLE_CLIF_BACKEND="$PWD/target/tools/librustc_codegen_cranelift.so"
 export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER="qemu-riscv64 -L /usr/riscv64-linux-gnu"
@@ -382,6 +384,23 @@ tools/test-cross-cli.sh "$RUSTLE_CLIF_BACKEND" riscv64
 tools/test-cross-std.sh "$RUSTLE_CLIF_BACKEND" riscv64
 printf 'Hello' | PATH="$PWD/bin:$PATH" cargo +nightly-2026-11-13 rustle run --target riscv64gc-unknown-linux-gnu --manifest-path examples/hosted/Cargo.toml -- 32
 ```
+
+## Compare selected rust-src tests under QEMU
+
+After building the Rustle CLI and backend with `tools/test-cross-cli.sh`,
+run either command using the same cross tools and pinned nightly.
+
+```bash
+python3 tools/test-cross-library.py "$RUSTLE_CLIF_BACKEND" aarch64
+python3 tools/test-cross-library.py "$RUSTLE_CLIF_BACKEND" riscv64
+```
+
+The probe limits module declarations in temporary copies of the upstream
+test harnesses. It preserves each selected module and compares individual
+test names and outcomes to the LLVM control. The pinned subset covers
+290 core tests and 364 allocation tests per target, including atomics,
+pointer operations, unwinding, reference counting and vectors. It uses
+prebuilt target libraries and checks the Rustle code generation traces.
 
 ## Check the GNU C variadic ABI
 

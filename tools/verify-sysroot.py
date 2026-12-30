@@ -47,7 +47,9 @@ def verify(root, rustc, backend, mode=None):
     root = root.resolve(strict=True)
     manifest = json.loads((root / "rustle-sysroot.json").read_text())
     target, panic = manifest["target"], manifest["panic"]
-    if target != "x86_64-unknown-linux-gnu" or panic not in ("unwind", "abort"):
+    host = os.uname()
+    if (host.sysname != "Linux" or host.machine not in ("x86_64", "aarch64")
+            or target != f"{host.machine}-unknown-linux-gnu" or panic not in ("unwind", "abort")):
         raise SystemExit("Unexpected staged platform or panic strategy")
     crates = manifest["crates"]
     lib = root / "lib/rustlib" / target / "lib"

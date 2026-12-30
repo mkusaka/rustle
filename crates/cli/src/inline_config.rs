@@ -231,7 +231,14 @@ mod tests {
             "profile.test.lto='thin'",
             "profile.test.lto=false",
         ] {
-            assert!(super::allowed(value), "{value}");
+            let native = if crate::ARM_HOST {
+                value
+                    .replace("x86_64-unknown-linux-gnu", crate::ARM64)
+                    .replace("aarch64-linux-gnu-gcc", "gcc")
+            } else {
+                value.to_owned()
+            };
+            assert!(super::allowed(&native), "{native}");
         }
         for value in [
             "config.toml",
@@ -263,7 +270,11 @@ mod tests {
             "profile.dev.package.libc@0.2.189.debug=1",
             "target.x86_64-unknown-linux-gnu.linker='other'",
             "target.unknown.linker='gcc'",
-            "target.aarch64-unknown-linux-gnu.linker='gcc'",
+            if crate::ARM_HOST {
+                "target.aarch64-unknown-linux-gnu.linker='aarch64-linux-gnu-gcc'"
+            } else {
+                "target.aarch64-unknown-linux-gnu.linker='gcc'"
+            },
             "target.aarch64-unknown-linux-gnu.linker='riscv64-linux-gnu-gcc'",
             "target.riscv64gc-unknown-linux-gnu.linker='aarch64-linux-gnu-gcc'",
             "profile.dev.package.lib.panic='abort'",

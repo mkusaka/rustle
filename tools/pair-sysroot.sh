@@ -10,7 +10,8 @@ source_root=$(realpath -e "$1")
 producer=$(realpath -e "$2")
 host=$(realpath -e "$3")
 out=$(realpath -m "$4")
-target=x86_64-unknown-linux-gnu
+source "$repo/tools/host-seed.sh"
+target=$(rustle_host_triple)
 backends=("$host/lib/rustlib/$target/codegen-backends"/librustc_codegen_cranelift*.so)
 if [[ -e "$out" || -L "$4" || ${#backends[@]} != 1 || ! -f ${backends[0]} ]]; then
     echo 'Expected a new destination and one Cranelift backend in the consumer host' >&2

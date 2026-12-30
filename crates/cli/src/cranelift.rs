@@ -825,8 +825,8 @@ fn target_linker(target: Option<&str>) -> &'static str {
 
 fn configure_linker(cmd: &mut Command, target: Option<&str>) {
     cmd.arg(format!("-Clinker={}", target_linker(target)));
-    // Only the host defaults to rust-lld.
-    if target.and_then(cross_linker).is_none() {
+    // Only x86-64 GNU defaults to rust-lld.
+    if !super::ARM_HOST && target.and_then(cross_linker).is_none() {
         cmd.arg("-Clinker-features=-lld");
     }
 }
@@ -993,8 +993,8 @@ mod tests {
     fn linker_must_match_target() {
         use crate::{ARM64, ARM64_LINKER, RV64, RV64_LINKER};
         for (target, linker, valid) in [
-            (ARM64, ARM64_LINKER, true),
-            (ARM64, "gcc", false),
+            (ARM64, ARM64_LINKER, !crate::ARM_HOST),
+            (ARM64, "gcc", crate::ARM_HOST),
             (super::TARGET, ARM64_LINKER, false),
             (RV64, RV64_LINKER, true),
             (RV64, "gcc", false),

@@ -18,7 +18,16 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const TARGET: &str = "x86_64-unknown-linux-gnu";
+const ARM_HOST: bool = cfg!(all(
+    target_arch = "aarch64",
+    target_os = "linux",
+    target_env = "gnu"
+));
+const TARGET: &str = if ARM_HOST {
+    ARM64
+} else {
+    "x86_64-unknown-linux-gnu"
+};
 const CARGO_HOST_TARGETS: [&str; 2] = [TARGET, "host-tuple"];
 const ARM64: &str = "aarch64-unknown-linux-gnu";
 const ARM64_LINKER: &str = "aarch64-linux-gnu-gcc";
@@ -29,7 +38,7 @@ const INSTALLED_BACKEND: &str = "lib/rustle/librustc_codegen_rustle.so";
 
 fn cross_linker(target: &str) -> Option<&'static str> {
     match target {
-        ARM64 => Some(ARM64_LINKER),
+        ARM64 if !ARM_HOST => Some(ARM64_LINKER),
         RV64 => Some(RV64_LINKER),
         _ => None,
     }
@@ -414,7 +423,11 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
 }
 
 fn clif_only(clif: bool) -> Result<bool> {
-    let Some(value) = env::var_os("RUSTLE_CLIF_ONLY") else {
+    if ARM_HOST && (!clif || var("RUSTLE_MODE") == "daemon" || var("RUSTLE_CLIF_ONLY") == "0") {
+        return Err("Linux ARM64 hosts require oneshot Cranelift-only mode".into());
+    }
+    let Some(value) = env::var_os("RUSTLE_CLIF_ONLY").or_else(|| ARM_HOST.then(|| "1".into()))
+    else {
         return Ok(false);
     };
     if value == "0" {
@@ -943,7 +956,10 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     let testing = matches!(action, "test" | "bench") || nextest || retest;
     let bridge = var("RUSTLE_OHM_MIR") == "1";
     let staged = installed(root);
-    let requested = if staged && !bridge && env::var_os("RUSTLE_ENGINE").is_none() {
+    let requested = if !bridge
+        && ((staged && env::var_os("RUSTLE_ENGINE").is_none())
+            || (ARM_HOST && matches!(var("RUSTLE_ENGINE").as_str(), "" | "auto")))
+    {
         "cranelift".to_owned()
     } else {
         var("RUSTLE_ENGINE")
@@ -969,13 +985,24 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         && (!(automatic || requested == "cranelift")
             || !matches!(
                 action,
-                "build" | "check" | "rustc" | "run" | "test" | "doc" | "rustdoc" | "report"
+                "build"
+                    | "check"
+                    | "rustc"
+                    | "run"
+                    | "test"
+                    | "doc"
+                    | "rustdoc"
+                    | "report"
+                    | "bench"
+                    | "fix"
+                    | "package"
+                    | "nextest"
             )
             || var("RUSTLE_MODE") == "daemon"
             || var("RUSTLE_CLIF_ONLY") == "0")
     {
         return Err(
-                "Cross-compilation requires a oneshot Cranelift-only build, check, run, test, doc, rustdoc, report or rustc".into(),
+                "Cross-compilation requires a oneshot Cranelift-only build, check, run, test, bench, fix, package, clippy, nextest run, doc, rustdoc, report or rustc".into(),
             );
     }
     let mut probe = None;
@@ -1705,6 +1732,14 @@ mod tests {
     #[test]
     fn cargo_target_selection() {
         use super::{ARM64, RV64, cargo_targets};
+        if super::ARM_HOST {
+            assert_eq!(
+                cargo_targets(&["--target".into(), ARM64.into()]).unwrap(),
+                (true, std::collections::BTreeSet::new())
+            );
+            assert_eq!(super::cross_linker(ARM64), None);
+            return;
+        }
         let parse =
             |args: &[&str]| cargo_targets(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         let arm = std::collections::BTreeSet::from([ARM64.to_owned()]);
@@ -1739,6 +1774,13 @@ mod tests {
     #[test]
     fn configured_cargo_targets() {
         use super::{ARM64, configured_targets};
+        if super::ARM_HOST {
+            assert_eq!(
+                configured_targets(&[], Some(ARM64)).unwrap(),
+                (true, std::collections::BTreeSet::new())
+            );
+            return;
+        }
         let host = "build.target='host-tuple'";
         let arm = "build.target='aarch64-unknown-linux-gnu'";
         let list = "build.target=['host-tuple']";

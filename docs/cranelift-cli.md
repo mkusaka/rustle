@@ -1210,6 +1210,16 @@ for a Cargo build profile and `--profile` for a nextest runner profile.
 Only `nextest run` is supported. Rustle rejects imported binary metadata
 and archived builds because it cannot verify their code generator.
 
+On an x86-64 GNU/Linux host, nextest uses Cargo's target runner to list and
+run AArch64 or RV64 tests. Install the corresponding cross tools and target
+standard library described in [host.md](host.md). For example, on Debian
+with QEMU and the AArch64 cross libraries installed, run
+
+```bash
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -L /usr/aarch64-linux-gnu"
+cargo rustle nextest run --target aarch64-unknown-linux-gnu --lib
+```
+
 ## Incremental Rattle compilation and ELF updates
 
 With the portable host activated, run the following in a trusted workspace.

@@ -4,7 +4,6 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 host=$(realpath -e "${1:-$repo/target/host}")
 out=$(realpath -m "${2:-$repo/target/portable}")
-target=x86_64-unknown-linux-gnu
 if (( $# > 2 )) || [[ -e "$out" || -L "$out" ]]; then
     echo 'Usage: tools/build-portable.sh [host directory] [new output directory]' >&2
     exit 2
@@ -17,6 +16,7 @@ fi
 # same pinned driver, loader search path and GNU tools as a host rebuild.
 tools=$repo/tools
 source "$tools/host-seed.sh"
+target=$(rustle_host_triple)
 rustle_use_host_seed "$host" 8eb778d04094d3af4b26580cab327e0413eb1e02
 audit(){
     local deps
@@ -53,7 +53,7 @@ else
         rustle_with_gnu_tools "$target" "$repo/tools/build-sysroot.sh" --shared-std "$tmp/product/sysroot"
 fi
 python3 "$tools/stage-build-std.py" "$host" "$tmp/product/sysroot"
-python3 "$tools/audit-native.py" --portable "$tmp/product"
+python3 "$tools/audit-native.py" --host-target "$target" --portable "$tmp/product"
 if [[ -f $host/lib/rustlib/rustle-clippy.json ]]; then
     python3 "$tools/test-host-clippy.py" "$host" "$tmp/product"
 fi

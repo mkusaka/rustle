@@ -6,7 +6,12 @@ fi
 
 rustle_activate_portable() {
     local repo host product triple backend cargo_home cargo_bin cwd
-    triple=x86_64-unknown-linux-gnu
+    local -a adapters=()
+    case $(uname -sm) in
+        "Linux x86_64") triple=x86_64-unknown-linux-gnu ;;
+        "Linux aarch64") triple=aarch64-unknown-linux-gnu ;;
+        *) echo "Expected a Linux x86-64 or AArch64 host" >&2; return 1 ;;
+    esac
     repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd) || return 1
     host=$(realpath -e "${1:-$repo/target/host}") || return 1
     product=$(realpath -e "${2:-$repo/target/portable}") || return 1
@@ -18,8 +23,11 @@ rustle_activate_portable() {
     done
     # PATH would otherwise skip non-executable files and find a rustup
     # proxy or the checkout's ordinary Cargo plugin later in the search.
+    if [[ $triple == x86_64-unknown-linux-gnu ]]; then
+        adapters=("$repo/target/tools/rustle-mir-adapter")
+    fi
     for backend in "$host"/bin/{rustc,rustdoc,cargo} "$product/cargo-rustle" \
-                   "$repo/target/tools/rustle-mir-adapter" "$repo/bin/rustle-rustdoc"; do
+                   "${adapters[@]}" "$repo/bin/rustle-rustdoc"; do
         if [[ ! -f "$backend" || ! -x "$backend" ]]; then
             echo "Expected executable ${backend##*/} in the portable setup." >&2
             return 1
@@ -68,7 +76,12 @@ rustle_activate_portable() {
     # Keep the exact host selected above, including out-of-tree builds.
     export CARGO="$host/bin/cargo"
     export RUSTLE_ROOT="$repo" RUSTLE_ENGINE=cranelift
-    export RUSTLE_MIR_ADAPTER="$repo/target/tools/rustle-mir-adapter"
+    if (( ${#adapters[@]} )); then
+        export RUSTLE_MIR_ADAPTER="${adapters[0]}"
+    else
+        unset RUSTLE_MIR_ADAPTER
+        export RUSTLE_CLIF_ONLY=1
+    fi
     export RUSTLE_BACKEND="$product/librustc_codegen_rustle.so" RUSTLE_SYSROOT="$product/sysroot"
     # Match the audited search path. A previous toolchain's shared
     # libraries must not fill gaps in a partial installation.

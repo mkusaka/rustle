@@ -9,12 +9,14 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 BRIDGE = str(ROOT / "bin/rustle-ohm-mir")
-TARGET = "x86_64-unknown-linux-gnu"
+ARM_HOST = sys.platform == "linux" and os.uname().machine == "aarch64"
+TARGET = "aarch64-unknown-linux-gnu" if ARM_HOST else "x86_64-unknown-linux-gnu"
 CARGO_HOST_TARGETS = (TARGET, "host-tuple")
 CROSS_LINKERS = {
     "aarch64-unknown-linux-gnu": "aarch64-linux-gnu-gcc",
     "riscv64gc-unknown-linux-gnu": "riscv64-linux-gnu-gcc",
 }
+CROSS_LINKERS.pop(TARGET, None)
 NIGHTLY = "nightly-2026-11-13"
 MARKER = b"RUSTLE_RUSTC_V1\0"
 USAGE = """cargo [+toolchain] rustle build|run [Cargo arguments]
@@ -47,6 +49,11 @@ Use --release for oneshot O3 builds with the MIR adapter.
 Set RUSTLE_EXTENDED=1 for experimental optimized MIR with the native plugin.
 Host x86_64-unknown-linux-gnu. Cross-compile with --target aarch64-unknown-linux-gnu or --target riscv64gc-unknown-linux-gnu.
 """
+if ARM_HOST:
+    USAGE = USAGE.split("Set RUSTLE_OHM_MIR", 1)[0] + (
+        "Host aarch64-unknown-linux-gnu uses oneshot Cranelift-only builds.\n"
+        "Cross-compile with --target riscv64gc-unknown-linux-gnu.\n"
+    )
 
 
 class Error(Exception):
@@ -627,7 +634,7 @@ def clif_flags(flags, env, *, rustdoc=False):
         env["RUSTLE_MIXED_LINK"] = "1"
         flags.append("-Clinker-flavor=gcc")
     flags.append("-Clinker=" + linker)
-    if target not in CROSS_LINKERS:
+    if not ARM_HOST and target not in CROSS_LINKERS:
         flags.append("-Clinker-features=-lld")
     flags.append("-Clink-arg=-fuse-ld=bfd")
 
@@ -772,8 +779,17 @@ def configure_clif(env, key, compiler, version, rustle):
     print(f"rustle: Cranelift target, host and doctest codegen with {name} sysroot", file=sys.stderr)
 
 
+def native_defaults(env):
+    if ARM_HOST:
+        if env.get("RUSTLE_ENGINE", "") in ("", "auto"):
+            env["RUSTLE_ENGINE"] = "cranelift"
+        env.setdefault("RUSTLE_CLIF_ONLY", "1")
+
+
 def clif_only(env):
-    value = env.get("RUSTLE_CLIF_ONLY", "0")
+    value = env.get("RUSTLE_CLIF_ONLY", "1" if ARM_HOST else "0")
+    if ARM_HOST and (value == "0" or env.get("RUSTLE_MODE") == "daemon"):
+        raise Error("Linux ARM64 hosts require oneshot Cranelift-only mode")
     if value == "0":
         return False
     if value != "1":
@@ -900,6 +916,7 @@ def configure(env, doctor=False):
     import mmap
     import shutil
 
+    native_defaults(env)
     mode = env.get("RUSTLE_HOSTED")
     mixed = mode in ("mixed-rattle", "mixed-o3")
     if not mixed and installed() and env.get("RUSTLE_ENGINE") == "cranelift" and "RUSTLE_MIR_ADAPTER" not in env:
@@ -1080,7 +1097,10 @@ pub fn entry() -> u8 { 42 }
 """
         if env.get("RUSTLE_ENGINE") == "cranelift":
             source = b"fn main() { std::process::exit(42); }"
-            cmd += ["-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd"]
+            cmd.append("-Clinker=gcc")
+            if not ARM_HOST:
+                cmd.append("-Clinker-features=-lld")
+            cmd.append("-Clink-arg=-fuse-ld=bfd")
             if env.get("RUSTLE_SYSROOT"):
                 cmd += ["--sysroot", env["RUSTLE_SYSROOT"]]
         path = Path(tmp) / "probe.rs"
@@ -1352,6 +1372,7 @@ def plan(command, args, env, watch_inputs=None):
     if any(env.get(k) for k in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
                                 "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")):
         raise Error("remove conflicting rustc wrapper before launching Rustle")
+    native_defaults(env)
     requested = env.get("RUSTLE_ENGINE", "")
     bridge = env.get("RUSTLE_OHM_MIR") == "1"
     retest = command == "watch" and "--run-tests" in flags
@@ -1376,9 +1397,11 @@ def plan(command, args, env, watch_inputs=None):
         raise Error("unsupported target; expected " + ", ".join((TARGET, *CROSS_LINKERS)))
     if any(t in CROSS_LINKERS for t in targets):
         if (bridge or requested not in ("", "auto", "cranelift")
-                or command not in ("build", "check", "rustc", "run", "test", "doc", "rustdoc", "report")
+                or command not in ("build", "check", "rustc", "run", "test", "doc", "rustdoc",
+                                   "report", "bench", "fix", "package", "clippy", "nextest")
                 or env.get("RUSTLE_MODE") == "daemon" or env.get("RUSTLE_CLIF_ONLY") == "0"):
-            raise Error("Cross-compilation requires a oneshot Cranelift-only build, check, run, test, doc, rustdoc, report or rustc")
+            raise Error("Cross-compilation requires a oneshot Cranelift-only build, check, run, test, "
+                        "bench, fix, package, clippy, nextest run, doc, rustdoc, report or rustc")
         requested = env["RUSTLE_ENGINE"] = "cranelift"
         env.setdefault("RUSTLE_CLIF_ONLY", "1")
         env.pop("RUSTLE_MIR_ADAPTER", None)

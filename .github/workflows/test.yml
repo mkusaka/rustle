@@ -23,6 +23,7 @@ jobs:
           test "$(uname -sm)" = "Linux aarch64"
           rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src,rustc-codegen-cranelift-preview
           tools/build-cranelift.sh
+          tools/test-native-arm64-cli.sh target/tools/librustc_codegen_cranelift.so
   cross-abi:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -32,7 +33,7 @@ jobs:
           persist-credentials: false
       - name: Build the patched Cranelift backend
         run: |
-          rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src,rustc-codegen-cranelift-preview,llvm-tools-preview
+          rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src,rustc-codegen-cranelift-preview,llvm-tools-preview,clippy
           rustup target add --toolchain nightly-2026-11-13 aarch64-unknown-linux-gnu riscv64gc-unknown-linux-gnu
           sudo apt-get update -qq
           sudo apt-get install -y binutils-aarch64-linux-gnu binutils-riscv64-linux-gnu gcc-aarch64-linux-gnu libc6-dev-arm64-cross gcc-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user
@@ -45,9 +46,12 @@ jobs:
           done
       - name: Run Cargo projects and rebuild std on AArch64 and RV64 Linux
         run: |
+          tools/ci-install.sh nextest
+          export PATH="$RUNNER_TEMP:$PATH"
           for arch in aarch64 riscv64; do
             tools/test-cross-cli.sh target/tools/librustc_codegen_cranelift.so "$arch"
             tools/test-cross-std.sh target/tools/librustc_codegen_cranelift.so "$arch"
+            python3 tools/test-cross-library.py target/tools/librustc_codegen_cranelift.so "$arch"
           done
       - name: Compare AArch64 and RV64 calls with LLVM under emulation
         run: |

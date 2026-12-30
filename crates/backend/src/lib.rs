@@ -56,7 +56,18 @@ struct Backend;
 
 // The plugin may be loaded directly without either Cargo wrapper.
 fn check_clif_only(hosted: bool, adapter: bool) -> Result<(), &'static str> {
-    let Some(mode) = env::var_os("RUSTLE_CLIF_ONLY") else {
+    // The native AArch64 host has no Quick or standalone entry adapter.
+    // Apply the same restriction to direct plugin loads as to the CLI.
+    let arm_host = cfg!(all(
+        target_arch = "aarch64",
+        target_os = "linux",
+        target_env = "gnu"
+    ));
+    if arm_host && env::var_os("RUSTLE_CLIF_ONLY").is_some_and(|mode| mode == "0") {
+        return Err("Linux ARM64 hosts require Cranelift-only mode");
+    }
+    let Some(mode) = env::var_os("RUSTLE_CLIF_ONLY").or_else(|| arm_host.then(|| "1".into()))
+    else {
         return Ok(());
     };
     if mode == "0" {
