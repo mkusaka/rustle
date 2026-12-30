@@ -546,11 +546,12 @@ and runs the included packages without test filters.
 ## Compare selected rust-src tests under QEMU
 
 After building the Rustle CLI and backend with `tools/test-cross-cli.sh`,
-run either command using the same cross tools and pinned nightly.
+run the relevant command using the same cross tools and pinned nightly.
 
 ```bash
 python3 tools/test-cross-library.py "$RUSTLE_CLIF_BACKEND" aarch64
 python3 tools/test-cross-library.py "$RUSTLE_CLIF_BACKEND" riscv64
+python3 tools/test-cross-library.py "$RUSTLE_CLIF_BACKEND" s390x
 ```
 
 The probe limits module declarations in temporary copies of the upstream

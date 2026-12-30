@@ -17,7 +17,7 @@ MODULES = {
     "coretests": "array atomic ffi hint intrinsics option result mem future task panic pin ptr".split(),
     "alloctests": "arc boxed c_str rc string sync vec task testing".split(),
 }
-TARGETS = {"riscv64": "riscv64gc-unknown-linux-gnu", "aarch64": "aarch64-unknown-linux-gnu"}
+TARGETS = {"s390x": "s390x-unknown-linux-gnu", "riscv64": "riscv64gc-unknown-linux-gnu", "aarch64": "aarch64-unknown-linux-gnu"}
 
 
 # rust-src explicitly warns that these compare usize::MAX unit elements
