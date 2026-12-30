@@ -173,7 +173,11 @@ pub(super) fn lower<'tcx>(
         ) {
             let result = evaluate(fx, call.callee, ty, call.arguments, expansion, span, None)
                 .unwrap_or_else(|| fail("missing scalar callee result"));
-            locals[call.destination.index()] = Some(result);
+            if body.local_decls[call.destination].ty == fx.tcx.types.bool {
+                predicates[call.destination.index()] = Some(result.0);
+            } else {
+                locals[call.destination.index()] = Some(result);
+            }
         }
         for partial in &mut slopes {
             propagate(fx, &expansion.graph, partial, zero);

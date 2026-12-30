@@ -436,7 +436,11 @@ functions. It supports copies, constants, negation, addition, subtraction,
 multiplication, division, remainder and direct scalar calls with available non-generic
 MIR. Branch conditions can combine comparison results and boolean literals
 with eager boolean operators (`&`, `|`, `^`), negation and all six comparisons
-(`false < true`). It differentiates `sqrt`, `exp`, `exp2`, `ln`, `log2`, `log10`, `sin`,
+(`false < true`). Non-generic helpers returning a boolean can supply those
+predicates, including `is_nan`, `is_finite` and `is_infinite`. Outside loops,
+`is_sign_positive` and `is_sign_negative` inspect the sign bit directly, including
+for signed zeros and NaNs. Only the selected
+branch contributes to the derivative. The backend differentiates `sqrt`, `exp`, `exp2`, `ln`, `log2`, `log10`, `sin`,
 `cos`, `min`, `max`, `mul_add`, `powi`, `powf` and `copysign` through standard library intrinsics.
 `min` and `max` route the derivative to the chosen input. Equal values
 select the second argument. A single NaN selects the other argument.

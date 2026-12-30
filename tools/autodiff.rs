@@ -620,6 +620,12 @@ struct Call {
     resume: BasicBlock,
 }
 
+// to_bits() feeds discrete predicates. A raw bit pattern does not carry
+// the floating-point input's tangent, even when a mask keeps all bits.
+fn bit_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> {
+    if ty == tcx.types.f32 { tcx.types.u32 } else { tcx.types.u64 }
+}
+
 fn block_effects<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     body: &Body<'tcx>,
@@ -693,6 +699,29 @@ fn block_effects<'tcx>(
                 .unwrap_or_else(|| fail("unsupported integer exponent")));
             continue;
         }
+        let bits = bit_ty(tcx, ty);
+        if integers.is_empty() && dst_ty == bits {
+            let mut load_bits = |x: &Operand<'tcx>| {
+                read(fx, body, locals, fields, &mut expansion.graph, x, bits)
+                    .unwrap_or_else(|| fail("expected a bit pattern")).0
+            };
+            let value = match rhs {
+                Rvalue::Cast(mir::CastKind::Transmute, x, _) if x.ty(body, tcx) == ty => {
+                    let float = read(fx, body, locals, fields, &mut expansion.graph, x, ty)
+                        .unwrap_or_else(|| fail("expected a scalar bitcast")).0;
+                    codegen_bitcast(fx, if ty == tcx.types.f32 { types::I32 } else { types::I64 }, float)
+                }
+                Rvalue::Use(x, _) => load_bits(x),
+                Rvalue::BinaryOp(BinOp::BitAnd, pair) => {
+                    let a = load_bits(&pair.0);
+                    let b = load_bits(&pair.1);
+                    fx.bcx.ins().band(a, b)
+                }
+                _ => fail("unsupported bit pattern operation"),
+            };
+            locals[dst.local.index()] = Some(ScalarValue(value, None));
+            continue;
+        }
         if dst_ty == tcx.types.bool {
             let predicate = |fx: &mut FunctionCx<'_, '_, 'tcx>, x: &Operand<'tcx>| {
                 if x.ty(body, tcx) != tcx.types.bool {
@@ -730,6 +759,18 @@ fn block_effects<'tcx>(
                         BinOp::Ge => fx.bcx.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, a, b),
                         _ => fail("unsupported boolean operation"),
                     }
+                }
+                Rvalue::BinaryOp(op @ (BinOp::Eq | BinOp::Ne), pair)
+                    if integers.is_empty() && pair.0.ty(body, tcx) == bits =>
+                {
+                    let mut load_bits = |x: &Operand<'tcx>| {
+                        read(fx, body, locals, fields, &mut expansion.graph, x, bits)
+                            .unwrap_or_else(|| fail("expected a bit pattern")).0
+                    };
+                    let a = load_bits(&pair.0);
+                    let b = load_bits(&pair.1);
+                    let cc = if *op == BinOp::Eq { IntCC::Equal } else { IntCC::NotEqual };
+                    fx.bcx.ins().icmp(cc, a, b)
                 }
                 Rvalue::BinaryOp(op, operands) => {
                     let cc = match op {
@@ -776,7 +817,10 @@ fn block_effects<'tcx>(
         &body.basic_blocks[block].terminator().kind
     {
         if !output_store(destination)
-            && (!destination.projection.is_empty() || body.local_decls[destination.local].ty != ty)
+            && (!destination.projection.is_empty()
+                || (body.local_decls[destination.local].ty != ty
+                    && body.local_decls[destination.local].ty != tcx.types.bool
+                    && !(integers.is_empty() && body.local_decls[destination.local].ty == bit_ty(tcx, ty))))
         {
             fail("expected a scalar call result");
         }
@@ -852,7 +896,8 @@ fn enter<'tcx>(
     expansion.remaining -= 1;
     let body = tcx.optimized_mir(def);
     let stored = root && expansion.destination.is_some();
-    if (!stored && body.local_decls[mir::RETURN_PLACE].ty != ty)
+    let result_ty = body.local_decls[mir::RETURN_PLACE].ty;
+    if (!stored && result_ty != ty && (root || (result_ty != tcx.types.bool && result_ty != bit_ty(tcx, ty))))
         || body.arg_count != arity
         || body.args_iter().any(|arg| {
             let arg_ty = body.local_decls[arg].ty;
@@ -931,14 +976,24 @@ fn evaluate<'tcx>(
                 } else {
                     mir::RETURN_PLACE
                 };
-                let result = locals[result_place.index()].unwrap_or_else(|| fail("missing return value"));
+                // Predicate helpers control the caller's branch but have no
+                // tangent. Evaluate their actual MIR, including user helpers.
+                let result = if body.local_decls[result_place].ty == tcx.types.bool {
+                    ScalarValue(predicates[result_place.index()].unwrap_or_else(|| fail("missing predicate result")), None)
+                } else {
+                    locals[result_place.index()].unwrap_or_else(|| fail("missing return value"))
+                };
                 if let Some(caller) = callers.pop() {
                     expansion.active.pop();
                     body = caller.body;
                     block = caller.resume;
                     locals = caller.locals;
                     predicates = caller.predicates;
-                    locals[caller.destination.index()] = Some(result);
+                    if body.local_decls[caller.destination].ty == tcx.types.bool {
+                        predicates[caller.destination.index()] = Some(result.0);
+                    } else {
+                        locals[caller.destination.index()] = Some(result);
+                    }
                     continue;
                 }
                 let Some(output) = output else {

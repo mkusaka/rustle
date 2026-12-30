@@ -377,7 +377,60 @@ fn order(x: f32, y: f32) -> f32 {
     low + high + le + ge
 }
 
+#[autodiff_forward(dclass, Dual, Dual, Dual)]
+fn classify(x: f32, y: f32) -> f32 {
+    if x.is_nan() { y } else if x.is_infinite() { y * 2. } else { y * 3. }
+}
+
+#[inline(never)]
+fn ordinary(x: f64) -> bool { x.is_finite() && x != 0. }
+
+#[autodiff_reverse(rclass, Active, Active, Active)]
+fn filtered(x: f64, y: f64) -> f64 {
+    if ordinary(x) { x * y } else { y }
+}
+
+#[autodiff_forward(dchecked, Dual, Const, Dual)]
+fn checked(mut x: f32, mut n: u32) -> f32 {
+    while n > 0 {
+        if x.is_nan() { x = 1.; }
+        x *= 2.;
+        n -= 1;
+    }
+    x
+}
+
+#[autodiff_forward(dpositive, Dual, Dual, Dual)]
+fn positive(x: f32, y: f32) -> f32 {
+    if x.is_sign_positive() { y } else { -y }
+}
+
+#[autodiff_reverse(rnegative, Active, Active, Active)]
+fn negative(x: f64, y: f64) -> f64 {
+    if x.is_sign_negative() { -y } else { y }
+}
+
 fn main() {
+    // Construct signed quiet NaNs directly to avoid arithmetic changing their sign.
+    for x in [0., 2., f32::INFINITY, f32::from_bits(0x7fc0_0001)] {
+        let neg = f32::from_bits(x.to_bits() | (1 << 31));
+        assert_eq!(dpositive(black_box(x), f32::NAN, 3., 2.), (3., 2.));
+        assert_eq!(dpositive(black_box(neg), f32::NAN, 3., 2.), (-3., -2.));
+    }
+    for x in [0., 2., f64::INFINITY, f64::from_bits(0x7ff8_0000_0000_0001)] {
+        let neg = f64::from_bits(x.to_bits() | (1 << 63));
+        assert_eq!(rnegative(black_box(x), 3., 2.), (3., 0., 2.));
+        assert_eq!(rnegative(black_box(neg), 3., 2.), (-3., 0., -2.));
+    }
+    assert_eq!(dchecked(black_box(2.), 3., 2), (8., 12.));
+    assert_eq!(dchecked(black_box(f32::NAN), 3., 2), (4., 0.));
+    for (x, slope) in [(f32::NAN, 1.), (f32::INFINITY, 2.), (f32::NEG_INFINITY, 2.), (0., 3.)] {
+        assert_eq!(dclass(black_box(x), f32::NAN, 3., 2.), (3. * slope, 2. * slope));
+    }
+    for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.] {
+        assert_eq!(rclass(black_box(x), 3., 2.), (3., 0., 2.));
+    }
+    assert_eq!(rclass(black_box(-2.), 3., 2.), (-6., 6., -4.));
     assert_eq!(dlit(black_box(-2.), 2.), (2., -2.));
     assert_eq!(dlit(black_box(0.5), 2.), (0.25, 2.));
     assert_eq!(dlit(black_box(1.), 2.), (-1., -2.));
