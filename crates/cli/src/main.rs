@@ -78,15 +78,20 @@ fn bare_file(source: &Path) -> bool {
             .split_whitespace()
             .collect::<String>();
         if attr.starts_with("#![no_main]") {
-            // A native C main is a hosted Rust binary, not a Rustle entry().
-            return !text.lines().any(|line| {
-                line.split("//")
-                    .next()
-                    .unwrap()
-                    .split_whitespace()
-                    .collect::<String>()
-                    .contains("extern\"C\"fnmain(")
-            });
+            // A C startup symbol can use a Rust name other than main.
+            // Declarations and attributes can both span lines.
+            let tokens = text
+                .lines()
+                .flat_map(|line| line.split("//").next().unwrap().split_whitespace())
+                .collect::<String>();
+            return ![
+                r#"extern"C"fnmain("#,
+                r#"extern"C-unwind"fnmain("#,
+                r#"#[export_name="main"]"#,
+                r#"#[unsafe(export_name="main")]"#,
+            ]
+            .iter()
+            .any(|pattern| tokens.contains(pattern));
         }
     }
     false

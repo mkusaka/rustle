@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import signal
@@ -386,7 +387,7 @@ class CraneliftCLI(unittest.TestCase):
     def test_no_main_with_c_entry_point(self):
         self.require_clif()
         (self.root / "src/main.rs").write_text(
-            '#![no_main]\n#[no_mangle] pub extern "C" fn main() -> i32 { 7 }\n')
+            '#![no_main]\n#[no_mangle] pub extern "C"\nfn main() -> i32 { 7 }\n')
         for item in ("0", "1"):
             with self.subTest(python=item):
                 result = self.invoke("build", "--message-format=json", RUSTLE_ENGINE="auto", RUSTLE_PYTHON=item,
@@ -394,6 +395,57 @@ class CraneliftCLI(unittest.TestCase):
                 artifacts = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
                 exe = next(row["executable"] for row in artifacts if row.get("executable"))
                 self.assertEqual(subprocess.run([exe], timeout=10).returncode, 7)
+
+    def test_no_std_exported_main_with_custom_harnesses(self):
+        self.require_clif()
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write("""
+[profile.dev]
+panic = "abort"
+[profile.release]
+panic = "abort"
+[[bin]]
+name = "boot"
+path = "src/main.rs"
+test = false
+bench = false
+[[test]]
+name = "runner"
+path = "tests/runner.rs"
+harness = false
+[[bench]]
+name = "measure"
+path = "benches/measure.rs"
+harness = false
+""")
+        (self.root / "src/lib.rs").write_text("#![no_std]\npub fn value() -> i32 { 7 }")
+        (self.root / "src/main.rs").write_text("""
+#![no_std]
+#![no_main]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop {} }
+#[link(name="c")]
+extern "C" {}
+#[unsafe(export_name =
+    "main")]
+pub extern "C" fn boot() -> i32 { clif_app::value() }
+""")
+        for name in ("tests/runner.rs", "benches/measure.rs"):
+            source = self.root / name
+            source.parent.mkdir()
+            source.write_text('fn main(){ assert_eq!(clif_app::value(), 7); println!("ran"); }')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_ENGINE="auto", RUSTLE_PYTHON=item,
+                           CARGO_TARGET_DIR=str(self.root / ("target" + item)))
+                result = self.invoke("build", "--message-format=json", **env)
+                artifacts = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+                exe = next(row["executable"] for row in artifacts if row.get("executable"))
+                self.assertEqual(subprocess.run([exe], timeout=10).returncode, 7)
+                self.invoke("build", "--all-targets", **env)
+                for command, flag, name in (("test", "--test", "runner"), ("bench", "--bench", "measure")):
+                    run = self.invoke(command, flag, name, **env)
+                    self.assertEqual(run.stdout.strip(), "ran")
 
     def test_feature_gated_entry_and_linkable_library(self):
         self.require_clif()
@@ -434,16 +486,34 @@ pub fn entry() -> u8 { clif_app::compute(40) }
                 exe = next(row["executable"] for row in artifacts if row.get("executable"))
                 self.assertEqual(subprocess.run([exe], timeout=10).returncode, 42)
                 lib = next(Path(f) for row in artifacts for f in row.get("filenames", []) if f.endswith(".rlib"))
-                for panic in ("unwind", "abort"):
-                    args = ["rustc", NIGHTLY, "--edition=2021", f"-Cpanic={panic}",
-                            "--extern", f"clif_app={lib}", "--extern", f"clif_app={lib.with_suffix('.rmeta')}"]
-                    if "RUSTLE_SYSROOT" in self.env:
-                        args.extend(["--sysroot", self.env["RUSTLE_SYSROOT"]])
-                    binary = self.root / "consumer"
-                    compiled = subprocess.run([*args, str(consumer), "-o", str(binary)], env=self.env,
-                                              capture_output=True, timeout=30)
-                    self.assertEqual(compiled.returncode, 0, "consumer failed to link")
-                    self.assertEqual(subprocess.run([str(binary)], timeout=10).returncode, 0)
+                # The upstream preview is abort-only. Rustc must reject an
+                # unwind consumer there, while patched Cranelift permits both.
+                abort_only = "Cranelift panic=abort, no catch_unwind recovery" in result.stderr
+                self.assertTrue(lib.is_file() and lib.with_suffix(".rmeta").is_file(),
+                                "missing rlib or metadata")
+                for panic in ("abort", "unwind"):
+                    with self.subTest(panic=panic):
+                        args = ["rustc", NIGHTLY, "--edition=2021", f"-Cpanic={panic}",
+                                "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
+                                "--extern", f"clif_app={lib}", "--extern", f"clif_app={lib.with_suffix('.rmeta')}"]
+                        if "RUSTLE_SYSROOT" in self.env:
+                            args.extend(["--sysroot", self.env["RUSTLE_SYSROOT"]])
+                        binary = self.root / ("consumer-" + panic)
+                        compiled = subprocess.run([*args, str(consumer), "-o", str(binary)], env=self.env,
+                                                  capture_output=True, timeout=30)
+                        errors = compiled.stderr
+                        mismatch = (b"requires panic strategy `abort`" in errors and
+                                    b"strategy of `unwind`" in errors)
+                        codes = re.findall(rb"error\[(E[0-9]{4})\]", errors)
+                        reason = ("panic strategy" if mismatch else
+                                  codes[0].decode() if codes else
+                                  "linker" if b"linking with" in errors else "rustc")
+                        if abort_only and panic == "unwind":
+                            self.assertTrue(compiled.returncode != 0 and mismatch,
+                                            f"expected incompatible panic strategies ({reason})")
+                        else:
+                            self.assertEqual(compiled.returncode, 0, f"consumer failed ({reason})")
+                            self.assertEqual(subprocess.run([str(binary)], timeout=10).returncode, 0)
                 result = self.invoke("build", "--features=full", RUSTFLAGS="-Cpanic=unwind", ok=False, **env)
                 self.assertIn("panic=unwind", result.stderr)
 

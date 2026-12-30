@@ -481,6 +481,10 @@ The implementation follows optimized MIR in non-generic functions.
 For cross-crate differentiation, compile the primal and its dependencies
 with `-Zalways-encode-mir` so their rlibs also contain the MIR of non-inlined
 functions. A compiled symbol alone does not provide a derivative.
+The backend resolves concrete trait implementations and inherent methods.
+A shared struct receiver marked `Const` supplies primal fields without a
+shadow. A `Duplicated` receiver adds each active field's contribution to
+the corresponding field of its mutable shadow.
 The backend supports copies, constants, negation, addition, subtraction,
 multiplication, division, remainder and direct scalar calls with available non-generic
 MIR. Boolean inputs marked `Const` can control branches, including in

@@ -709,7 +709,33 @@ fn integral(x: &i32) -> i32 { x * x }
 #[autodiff_reverse(runsigned, Duplicated, Duplicated, Active)]
 fn unsigned(x: &u16, y: &u16) -> u16 { *x * *y + *x }
 
+struct Model { a: f64, b: f64 }
+impl Model {
+    #[autodiff_reverse(dcost, Duplicated, Duplicated, Duplicated)]
+    fn cost(&self, xs: &[f64], out: &mut f64) { *out = self.a + self.b * xs[0].sqrt(); }
+
+    #[autodiff_forward(dscale, Const, Dual, Dual)]
+    fn scale(&self, x: f64) -> f64 { self.a + self.b * x }
+}
+
+trait Score {
+    fn score(&self, x: f64) -> f64;
+    fn dscore(&self, x: f64, seed: f64) -> (f64, f64);
+}
+impl Score for Model {
+    #[autodiff_reverse(dscore, Const, Active, Active)]
+    fn score(&self, x: f64) -> f64 { self.a * x * x + self.b }
+}
+
 fn main() {
+    let model = Model { a: 3., b: 4. };
+    let mut derivative = Model { a: 1., b: 2. };
+    let (mut value, mut seed, mut gx) = (0., 3., [1.]);
+    model.dcost(&mut derivative, &[4.], &mut gx, &mut value, &mut seed);
+    assert_eq!((value, seed, gx), (11., 0., [4.]));
+    assert_eq!((derivative.a, derivative.b), (4., 8.));
+    assert_eq!(model.dscale(2., 5.), (11., 20.));
+    assert_eq!(model.dscore(2., 3.), (16., 36.));
     let mut d = 19;
     assert_eq!(rint(&black_box(5), &mut d, 3), 25);
     assert_eq!(d, 19);

@@ -135,8 +135,11 @@ def bare_root(flags):
                     if not line.startswith("#!"):
                         break
                     if "".join(line.split("//", 1)[0].split()).startswith("#![no_main]"):
-                        return not any('extern"C"fnmain(' in "".join(rest.partition("//")[0].split())
-                                       for rest in stream)
+                        tokens = "".join(part for rest in [line, *stream]
+                                         for part in rest.partition("//")[0].split())
+                        return not any(pattern in tokens for pattern in (
+                            'extern"C"fnmain(', 'extern"C-unwind"fnmain(',
+                            '#[export_name="main"]', '#[unsafe(export_name="main")]'))
         except (OSError, UnicodeError):
             pass
     return False

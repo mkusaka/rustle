@@ -10,6 +10,19 @@ use rustc_attr_ir::find_attr;
 use rustc_middle::mir::interpret::{GlobalAlloc, Scalar as InterpScalar};
 use rustc_middle::ty::adjustment::PointerCoercion;
 
+// A trait method can appear in the wrapper as a trait declaration while
+// the generated derivative attributes and body belong to its concrete impl.
+fn method<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, item: Ty<'tcx>) -> Option<DefId> {
+    use rustc_middle::ty::layout::HasTypingEnv as _;
+    let ty::FnDef(id, args) = *item.kind() else { return None };
+    if fx.tcx.trait_of_assoc(id).is_none() { return Some(id); }
+    let instance = Instance::try_resolve(fx.tcx, fx.typing_env(), id, args.no_bound_vars()?).ok()??;
+    match instance.def {
+        InstanceKind::Item(id) => Some(id),
+        _ => None,
+    }
+}
+
 // The macro casts the primal function item to a function pointer. MIR may
 // fold that cast to a pointer constant. Never guess a dynamic target.
 fn primal<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, source: &Operand<'tcx>) -> Option<DefId> {
@@ -54,8 +67,7 @@ fn primal<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, source: &Operand<'tcx>) -> Option
                 Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::ReifyFnPointer(_), _),
                              operand, _) => {
                     let ty = fx.monomorphize(operand.ty(fx.mir, fx.tcx));
-                    let ty::FnDef(id, _) = *ty.kind() else { return None };
-                    id
+                    method(fx, ty)?
                 }
                 Rvalue::Use(x, _) if x.constant().is_some() => primal(fx, x)?,
                 _ => return None,
@@ -1970,7 +1982,8 @@ pub(super) fn differentiate<'tcx>(
     };
     let diff_ty = fx.monomorphize(derivative.ty(fx.mir, tcx));
     let ty::FnDef(diff, _) = *diff_ty.kind() else { fail("expected a derivative function") };
-    let Some(Some(attrs)) = find_attr!(tcx, diff, RustcAutodiff(attr) => attr.clone()) else {
+    let attributes = |id: DefId| find_attr!(tcx, id, RustcAutodiff(attr) => attr.clone()).flatten();
+    let Some(attrs) = attributes(diff).or_else(|| attributes(method(fx, diff_ty)?)) else {
         fail("expected a generated autodiff wrapper")
     };
     use DiffActivity::{Active, ActiveOnly, Const, Dual, DualOnly, Duplicated};
@@ -2008,7 +2021,7 @@ pub(super) fn differentiate<'tcx>(
     let Some(def) = primal(fx, source) else { fail("expected a known primal function") };
     // A derivative wrapper can inline across crate boundaries. Require
     // the actual MIR for the primal, even when its symbol is linkable.
-    if !matches!(tcx.def_kind(def), rustc_hir::def::DefKind::Fn)
+    if !matches!(tcx.def_kind(def), rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn)
         || tcx.generics_of(def).count() != 0 || !tcx.is_mir_available(def)
     {
         fail("expected a non-generic function with available MIR");
@@ -2073,6 +2086,12 @@ pub(super) fn differentiate<'tcx>(
             }
             if stored && matches!(arg_ty.kind(), ty::RawPtr(..)) {
                 return true;
+            }
+            if *activity == Const && let ty::Ref(_, target, m) = *arg_ty.kind()
+                && !m.is_mut() && matches!(target.kind(), ty::Adt(..))
+            {
+                return scalar_box(target, ty) || slice_header(tcx, target, ty)
+                    || !reference_input(tcx, arg_ty, ty);
             }
             if *activity == Duplicated || (*activity == Dual && matches!(arg_ty.kind(), ty::Ref(..))) {
                 return !reference_input(tcx, arg_ty, ty);
@@ -2221,7 +2240,9 @@ pub(super) fn differentiate<'tcx>(
             // its primal. Graph inputs are field-major, so transpose here.
             let layout = fx.layout_of(target);
             let primal = CPlace::for_ptr(Pointer::new(x), layout);
-            let slots: Vec<_> = (0..width)
+            // A Const receiver has no shadow in the wrapper tuple.
+            let lanes = if *activity == Const { 0 } else { width };
+            let slots: Vec<_> = (0..lanes)
                 .map(|_| CPlace::for_ptr(Pointer::new(next(fx).load_scalar(fx)), layout)).collect();
             let mut keys = None;
             let count = if !dims.is_empty() {
@@ -2282,8 +2303,12 @@ pub(super) fn differentiate<'tcx>(
                     }
                 };
                 let scalar = field(fx, primal).to_cvalue(fx).load_scalar(fx);
-                let input = expansion.graph.input(scalar);
-                if reverse {
+                let input = if *activity == Const {
+                    ScalarValue(scalar, None)
+                } else {
+                    expansion.graph.input(scalar)
+                };
+                if reverse && *activity != Const {
                     let shadow = field(fx, slots[0]);
                     if destination == Some(arg) {
                         memory = Some((primal, input, shadow.to_cvalue(fx).load_scalar(fx)));
