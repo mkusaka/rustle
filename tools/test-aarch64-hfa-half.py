@@ -1,4 +1,4 @@
-"""Cross-check fixed C calls with homogeneous f16 and bfloat16 records on AArch64."""
+"""Cross-check fixed C calls with homogeneous float and vector records on AArch64."""
 from itertools import product
 from pathlib import Path
 import runpy
@@ -7,24 +7,37 @@ import sys
 
 mixed = runpy.run_path(str(Path(__file__).with_name("test-aarch64-mixed.py")))
 VALUES = [0x4321, 0x0045, 0x8001, 0x7e11, 0x1111, 0x7cac]
+QUADS = [((0x7fff800000000000 + i) << 64) | (0x1020304050607080 + i) for i in range(6)]
 
 
-def fixture():
-    src = ["#![feature(f16)]\n" + mixed["SOURCE"].decode() + """
+def fixture(selected):
+    src = ["#![feature(f16, f128, repr_simd, simd_ffi)]\n" + mixed["SOURCE"].decode() + """
 #[lang = "f16b"]
 #[repr(transparent)]
 pub struct BFloat(u16);
 impl Copy for BFloat {}
 impl Copy for f16 {}
+impl Copy for f128 {}
+#[repr(simd)] pub struct V64([u32; 2]);
+#[repr(simd)] pub struct V128([u32; 4]);
+impl Copy for V64 {}
+impl Copy for V128 {}
 """]
     cases = []
-    for ty, count in product(("f16", "BFloat"), (2, 3, 4)):
+    # The result selector tells the emulator how many bits to read
+    # from v0. No floating-point conversion is performed on vectors.
+    kinds = {
+        "f16": (VALUES, "f16"), "BFloat": (VALUES, "f16"), "f128": (QUADS, "f128"),
+        "V64": ([x & ((1 << 64) - 1) for x in QUADS], "f64"), "V128": (QUADS, "f128"),
+    }
+    for ty, count in product(selected, (2, 3, 4)):
+        values, result = kinds[ty]
         record = f"H{count}{ty}"
         fields = ", ".join([ty] * count)
         src.append(f"#[repr(C)] pub struct {record}({fields});")
         # One or both records may spill. The second record and scalar tail
         # expose incorrect stack strides even when the first field survives.
-        for prefix in range(4, 10):
+        for prefix in (0, 4, 5, 6, 7, 8, 9):
             key = f"{record}_{prefix}"
             params = [f"p{i}: {ty}" for i in range(prefix)]
             sig = ", ".join(params + [f"a: {record}", f"b: {record}", f"tail: {ty}"])
@@ -39,34 +52,40 @@ pub extern "C" fn send_{key}(sink: extern "C" fn({sig}) -> {ty}, {inputs}) -> {t
     sink({args})
 }}
 """)
-            reads = [(f"a.{i}", VALUES[i + 1]) for i in range(count)]
-            reads += [(f"b.{i}", VALUES[count - i]) for i in range(count)]
-            reads.append(("tail", VALUES[5]))
+            reads = [(f"a.{i}", values[i + 1]) for i in range(count)]
+            reads += [(f"b.{i}", values[count - i]) for i in range(count)]
+            reads.append(("tail", values[5]))
             for index, (field, expected) in enumerate(reads):
                 recv = f"read_{key}_{index}"
                 src.append(f"""
 #[unsafe(no_mangle)]
 pub extern "C" fn {recv}({sig}) -> {ty} {{ {field} }}
 """)
-                cases.append((f"send_{key}", recv, expected))
+                cases.append((f"send_{key}", recv, expected, values, result))
     return "\n".join(src).encode(), cases
 
 
 def main(compiler, plugin):
     root = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
     objdump, = (root / "lib/rustlib").glob("*/bin/llvm-objdump")
-    source, cases = fixture()
+    small, narrow_cases = fixture(("f16", "BFloat", "V64"))
+    large, wide_cases = fixture(("f128", "V128"))
+    cases = narrow_cases + wide_cases
     for target, level in product(mixed["TARGETS"], (0, 3)):
         flag = f"-Copt-level={level}"
-        stock = mixed["compile_code"](compiler, objdump, target, "llvm", source, flag)
-        rustle = mixed["compile_code"](compiler, objdump, target, plugin, source, flag)
+        stock = mixed["compile_code"](compiler, objdump, target, "llvm", small, flag)
+        # At O0 LLVM calls memcpy for 48- and 64-byte records. The
+        # emulator only accepts self-contained function bodies.
+        stock.update(mixed["compile_code"](compiler, objdump, target, "llvm", large, "-Copt-level=3"))
+        rustle = mixed["compile_code"](compiler, objdump, target, plugin, small, flag)
+        rustle.update(mixed["compile_code"](compiler, objdump, target, plugin, large, flag))
         for label, caller, callee in (("control", stock, stock), ("send", rustle, stock),
                                       ("receive", stock, rustle)):
-            for sender, recv, expected in cases:
-                actual = mixed["execute"](caller[sender], callee[recv], VALUES, "f16")
+            for sender, recv, expected, values, result in cases:
+                actual = mixed["execute"](caller[sender], callee[recv], values, result)
                 if actual != expected:
                     raise AssertionError((target, level, label, recv, hex(actual), hex(expected)))
-        print(f"{target} O{level}: {len(cases)} controls and {2 * len(cases)} mixed half HFA calls passed")
+        print(f"{target} O{level}: {len(cases)} controls and {2 * len(cases)} mixed HFA/HVA calls passed")
 
 
 if __name__ == "__main__":

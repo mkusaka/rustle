@@ -53,6 +53,11 @@ and unsigned integers from 8 to 128 bits. Inputs include both signs of zero,
 infinity and NaN, as well as each finite power from 2⁰ through 2¹²⁸ and
 three neighboring values on each side.
 
+In the reverse direction the probe checks 20,911 integer casts to `f16`,
+`f32`, `f64` and `f128` using integer arithmetic for the expected bits.
+It tests both signs, ties with even and odd lower endpoints, carries
+into the exponent and rounding to infinity.
+
 For narrowing to `f16`, the numeric probe checks 63,488 signed rounding
 boundaries, including the transition to infinity. It tests each midpoint
 and both adjacent values in scalar `f32`, `f64` and `f128`, plus three-lane
@@ -410,12 +415,16 @@ The fourth probe checks 1,536 calls with a hidden return pointer in x8.
 Each platform contributes 512 calls. They combine ordinary and over-aligned
 indirect records with 16-byte arguments and different integer prefixes.
 
-The half-precision record probe checks ordinary fixed C calls on AArch64
-GNU/Linux, Darwin and Windows MSVC. After four to nine scalar arguments
-it passes two homogeneous records of two, three or four `f16` or bfloat16
-fields and a final scalar. When a record no longer fits in the remaining
-FP registers, the entire record goes on the stack. Each platform runs
-252 LLVM controls and 504 mixed-compiler calls at each of O0 and O3.
+The fixed record probe checks ordinary C calls on AArch64 GNU/Linux,
+Darwin and Windows MSVC. It passes two consecutive homogeneous records
+of two, three or four fields between a prefix of zero or four to nine
+arguments and a final argument. Field types are `f16`, bfloat16, `f128`
+and two- or four-lane vectors of `u32`. If a record no longer fits in
+the FP registers, the entire record goes on the stack. Each platform
+runs 735 LLVM controls and 1,470 mixed-compiler calls at each Rustle level,
+O0 and O3. For 128-bit fields, the probe uses LLVM O3 at both levels
+because LLVM O0 emits external `memcpy` calls for large records.
+The emulator runs only relocation-free function bodies.
 
 The varargs and valist probes compare 54 scalar variadic call sites and
 1,494 mixed-compiler calls into variadic definitions on Linux, Darwin
@@ -440,7 +449,14 @@ floating-point aggregate probe tests named records of one to four
 `f16` or bfloat16 fields before unnamed double and integer arguments
 on Linux GNU, Linux musl, FreeBSD and Darwin. Each target runs 576
 mixed calls and 288 controls. GNU and FreeBSD repeat those counts
-for `f32` and `f64` records. These probes execute under emulation.
+for `f32` and `f64` records. GNU, musl and FreeBSD each add 288 mixed
+calls and 144 controls for named `f128` records. These cases check
+16-byte record alignment after an integer spill as well as the
+position of subsequent arguments. The same three targets each run
+576 mixed calls and 288 controls for named records of 64- or 128-bit
+vectors. The scalar prefix tests spilling the vector record as a unit.
+The variadic receivers read a double and an integer with `va_arg`.
+These probes execute under emulation.
 
 The cross-platform HFA probe checks named and unnamed records of
 one to four f32 or f64 fields. It compares every field's NaN payload

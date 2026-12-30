@@ -291,6 +291,80 @@ fn saturation() {
     check!(f128, 15, 112);
 }
 
+// Convert an integer magnitude directly to the target float encoding.
+// Round once to nearest, with ties to an even low bit. A carry from
+// the significand increments the exponent, possibly reaching infinity.
+fn rounded(value: u128, exp: u32, frac: u32) -> u128 {
+    if value == 0 {
+        return 0;
+    }
+    let top = value.ilog2();
+    let bias = (1u128 << (exp - 1)) - 1;
+    let infinity = ((1u128 << exp) - 1) << frac;
+    if u128::from(top) > bias {
+        return infinity;
+    }
+    let significand = if top <= frac {
+        value << (frac - top)
+    } else {
+        let drop = top - frac;
+        let high = value >> drop;
+        let low = value - (high << drop);
+        let half = 1u128 << (drop - 1);
+        high + u128::from(low > half || (low == half && high & 1 != 0))
+    };
+    ((bias + u128::from(top) - 1) << frac) + significand
+}
+
+fn integer_rounding() {
+    macro_rules! check {
+        ($ty:ty, $exp:expr, $frac:expr) => {{
+            let mut values = vec![0, 1, u128::MAX];
+            for top in 0..128 {
+                let base = 1u128 << top;
+                values.extend([base - 1, base, base + 1]);
+                if top > $frac {
+                    let gap = base >> $frac;
+                    // Even and odd lower endpoints, then an exponent carry.
+                    for lo in [base, base + gap, base + (base - gap)] {
+                        let mid = lo + gap / 2;
+                        values.extend([mid - 1, mid, mid.saturating_add(1)]);
+                    }
+                }
+            }
+            for n in values {
+                let expect = rounded(n, $exp, $frac);
+                macro_rules! pair {
+                    ($u:ty, $i:ty) => {
+                        if n <= <$u>::MAX as u128 {
+                            let x = black_box(n as $u);
+                            assert_eq!((x as $ty).to_bits() as u128, expect, "unsigned {n}");
+                        }
+                        if n <= <$i>::MAX as u128 {
+                            let x = black_box(n as $i);
+                            assert_eq!((x as $ty).to_bits() as u128, expect, "signed {n}");
+                        }
+                        if n > 0 && n <= <$i>::MAX as u128 + 1 {
+                            let x = black_box((n as $i).wrapping_neg());
+                            let negative = expect | (1u128 << ($exp + $frac));
+                            assert_eq!((x as $ty).to_bits() as u128, negative, "signed -{n}");
+                        }
+                    };
+                }
+                pair!(u8, i8);
+                pair!(u16, i16);
+                pair!(u32, i32);
+                pair!(u64, i64);
+                pair!(u128, i128);
+            }
+        }};
+    }
+    check!(f16, 5, 10);
+    check!(f32, 8, 23);
+    check!(f64, 11, 52);
+    check!(f128, 15, 112);
+}
+
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("bits") => return sign_bits(),
@@ -299,6 +373,7 @@ fn main() {
         _ => {}
     }
     saturation();
+    integer_rounding();
     binary16();
     narrowing();
     let mut word = 1u128;

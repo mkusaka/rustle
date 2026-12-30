@@ -440,6 +440,11 @@ AArch64 executable with one codegen unit and abort on panic, set
 The `abort` and `unwind` strategies are accepted in build and target
 `rustflags` only. A backend configured for abort still rejects unwinding.
 
+To inspect Rust v0 symbol names, including otherwise unused public
+functions, use
+`build.rustflags=["-Csymbol-mangling-version=v0","-Clink-dead-code=yes","-Cstrip=none"]`.
+Keeping unused code can increase binary size.
+
 To emit debug information in separate files on a backend with split DWARF
 support, use `build.rustflags=["-g","-Csplit-debuginfo=unpacked","-Cstrip=none"]`.
 The short options `-g` and `-O` work only in rustc flags. Both rustc and
@@ -698,6 +703,23 @@ or use an inline setting such as `--config unstable.bindeps=true`.
 This lets the workspace
 declare other profiles, even if Rustle cannot build them. Selecting an
 incompatible backend still fails.
+
+When a checkout or a restored build cache preserves source timestamps,
+enable Cargo's content checks with both settings in a config file.
+
+```toml
+[unstable]
+checksum-freshness = true
+
+[build]
+fingerprint = "content"
+```
+
+Pass the file to `cargo rustle watch --run --config ci.toml`. Both launchers
+detect a replaced source file even if its size and modification time match.
+For a single build use
+`cargo +rustle -Zchecksum-freshness build --config 'build.fingerprint="content"'`.
+The pinned Cargo keeps the default `"mtime"` mode with the flag alone.
 
 To pass each package's minimum Rust version to the compiler for linting,
 use `cargo +rustle -Zhint-msrv check` or

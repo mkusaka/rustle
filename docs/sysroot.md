@@ -217,7 +217,9 @@ build offline. The fixtures include transitive dependencies and C helpers.
 Use `--additional` for a separate scan of standalone run-pass sources.
 The scanner reports how many files it excludes for unsupported directives,
 external source dependencies, known helper modules and existing coverage.
-It selects 2,579 additional programs on this pin. Test sources stay intact.
+On this pin the scan selects 2,628 x86-64, 2,632 AArch64 and 2,626 RV64
+programs. It preserves combined optimization, MIR validation, debug and
+overflow-check options in their original order. Test sources stay intact.
 For fixtures using the internal libc crate, the runner selects the target
 rlib and any matching metadata file to avoid compiler-only metadata.
 
@@ -236,7 +238,7 @@ prefix from the location of the same core I/O source file.
 
 The following suites run individually on the pinned source archive.
 
-- `--panics` selects 104 standalone run-fail tests. Both executions must exit
+- `--panics` selects 105 standalone run-fail tests. Both executions must exit
   with code 101 and report the required literal patterns in order. For the
   bounds overflow fixture the reported index must agree with the runtime
   address and element width.

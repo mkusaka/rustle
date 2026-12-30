@@ -217,6 +217,7 @@ fn allowed_codegen_option(arg: &str, allow_panic: bool) -> bool {
             | "force-unwind-tables"
             | "debug-assertions"
             | "overflow-checks"
+            | "link-dead-code"
             | "prefer-dynamic"
             | "rpath",
             value,
@@ -226,6 +227,7 @@ fn allowed_codegen_option(arg: &str, allow_panic: bool) -> bool {
                 None | Some("yes" | "on" | "true" | "y" | "no" | "off" | "false" | "n")
             )
         }
+        ("symbol-mangling-version", Some("v0")) => true,
         ("opt-level", Some("0" | "1" | "2" | "3" | "s" | "z")) => true,
         ("codegen-units", Some(n)) => n.parse::<usize>().is_ok_and(|n| n > 0),
         ("panic", Some("abort" | "unwind")) => allow_panic,
@@ -547,6 +549,7 @@ fn allowed(text: &str) -> bool {
                     .is_some_and(|linker| crate::matches_linker(value, linker))
             }
         }),
+        ["build", "fingerprint"] => matches!(quoted, Some("mtime" | "content")),
         ["build", "warnings"] => matches!(quoted, Some("warn" | "allow" | "deny")),
         ["build", "jobs"] => {
             value.parse::<i32>().is_ok_and(|n| n != 0) || quoted == Some("default")
@@ -600,6 +603,7 @@ fn allowed(text: &str) -> bool {
             | "dual-proc-macros"
             | "panic-abort-tests"
             | "hint-msrv"
+            | "checksum-freshness"
             | "embed-metadata"
             | "build-dir-new-layout"
             | "build-analysis"
@@ -1089,6 +1093,8 @@ mod tests {
                 r#""-Cforce-frame-pointers --codegen=force-unwind-tables=on""#,
                 r#""-Cdebug-assertions -Coverflow-checks=no -Copt-level=s""#,
                 r#""-Cprefer-dynamic -Crpath=yes""#,
+                r#""-Csymbol-mangling-version=v0 -Clink-dead-code=yes""#,
+                r#"["--codegen","symbol-mangling-version=v0","-C","link-dead-code=no"]"#,
                 r#""-Cembed-bitcode=no -Clto=off -Clinker-flavor=gcc -Clinker-features=-lld""#,
                 r#"["-C","link-self-contained=no","--codegen=link-arg=-fuse-ld=bfd"]"#,
                 r#""-Cdebuginfo=line-tables-only -Csplit-debuginfo=unpacked""#,
@@ -1106,6 +1112,9 @@ mod tests {
                 "force-frame-pointers=bogus",
                 "opt-level=4",
                 "prefer-dynamic=@args",
+                "symbol-mangling-version=v0 -Clinker=other",
+                "symbol-mangling-version=unknown",
+                "link-dead-code=@file",
                 "lto",
                 "embed-bitcode=yes",
                 "linker-flavor=lld",
@@ -1358,6 +1367,10 @@ mod tests {
             "unstable.minimal-versions=true",
             "unstable.direct-minimal-versions=true",
             "unstable.avoid-dev-deps=true",
+            "build.fingerprint='content'",
+            "build.fingerprint='mtime'",
+            "unstable.checksum-freshness=true",
+            "unstable.checksum-freshness=false",
             "unstable.hint-msrv=true",
             "unstable.hint-msrv=false",
             "unstable.panic-abort-tests=true",
@@ -1500,6 +1513,9 @@ mod tests {
             "unstable.minimal-versions='all'",
             "unstable.direct-minimal-versions=1",
             "unstable.avoid-dev-deps='yes'",
+            "build.fingerprint=true",
+            "build.fingerprint='hash'",
+            "unstable.checksum-freshness='true'",
             "unstable.hint-msrv=1",
             "unstable.panic-abort-tests='true'",
             "unstable.host-config='yes'",

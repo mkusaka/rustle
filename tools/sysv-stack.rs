@@ -488,6 +488,34 @@ fn aarch64_half_hfa<'tcx>(
         && crate::rustle_aarch64_fp_abi(tcx.sess)
 }
 
+// Quad members occupy full 16-byte slots. They need the same
+// all-or-nothing register allocation as other HFAs, without repacking.
+fn aarch64_quad_hfa<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    arg: &rustc_target::callconv::ArgAbi<'tcx, Ty<'tcx>>,
+    params: &[AbiParam],
+) -> bool {
+    (1..=4).contains(&params.len())
+        && params.iter().all(|p| p.value_type == types::F128)
+        && arg.layout.align.bytes() == 16 && arg.layout.size.bytes() == (16 * params.len()) as u64
+        && crate::rustle_aarch64_fp_abi(tcx.sess)
+}
+
+// Cast mode carries each homogeneous vector member as 8 or 16 bytes.
+// One member needs no filler, but still affects a following va_list.
+fn aarch64_hva<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    arg: &rustc_target::callconv::ArgAbi<'tcx, Ty<'tcx>>,
+    params: &[AbiParam],
+) -> bool {
+    (1..=4).contains(&params.len())
+        && params[0].value_type.is_vector() && matches!(params[0].value_type.bytes(), 8 | 16)
+        && params.iter().all(|p| p.value_type == params[0].value_type)
+        && arg.layout.align.bytes() == u64::from(params[0].value_type.bytes())
+        && arg.layout.size.bytes() == arg.layout.align.bytes() * params.len() as u64
+        && crate::rustle_aarch64_fp_abi(tcx.sess)
+}
+
 fn aarch64_hfa_fixes<'tcx>(
     tcx: TyCtxt<'tcx>,
     abi: &FnAbi<'tcx, Ty<'tcx>>,
@@ -508,10 +536,12 @@ fn aarch64_hfa_fixes<'tcx>(
         {
             fixes.push((index + n - 1, RustleStackFix::StackWord(last.value_type)));
         }
-        let half = (!abi.c_variadic || ordinal < abi.fixed_count as usize)
-            && aarch64_half_hfa(tcx, arg, &params);
+        let fixed = !abi.c_variadic || ordinal < abi.fixed_count as usize;
+        let half = fixed && aarch64_half_hfa(tcx, arg, &params);
+        let wide = fixed && (!abi.c_variadic || crate::rustle_elf_aapcs64(&tcx.sess.target))
+            && (aarch64_quad_hfa(tcx, arg, &params) || aarch64_hva(tcx, arg, &params));
         let hfa = matches!(arg.mode, PassMode::Cast { .. })
-            && (half || aarch64_hfa_params(&params));
+            && (half || wide || aarch64_hfa_params(&params));
         // Apple passes all unnamed fields on the stack via integer
         // carriers. Keep adjacent singles in one word even when v0..v7
         // are still free. No FP register fillers are needed here.

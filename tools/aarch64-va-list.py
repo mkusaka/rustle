@@ -114,10 +114,16 @@ fn rustle_va_supported<'tcx>(
     fixed: bool,
 ) -> bool {
     match arg.mode {
-        PassMode::Direct(_) | PassMode::Ignore => true,
+        // Only a named homogeneous record may introduce vector
+        // carriers into the flattened ELF variadic signature.
+        PassMode::Direct(_) => !arg.get_abi_param(tcx).iter().any(|p| p.value_type.is_vector()),
+        PassMode::Ignore => true,
         PassMode::Cast { .. } | PassMode::Indirect { .. } => {
             let params = arg.get_abi_param(tcx);
             (params.len() <= 2 && params.iter().all(|p| p.value_type.is_int()))
+                || (fixed && crate::rustle_elf_aapcs64(&tcx.sess.target)
+                    && matches!(arg.mode, PassMode::Cast { .. })
+                    && (aarch64_quad_hfa(tcx, arg, &params) || aarch64_hva(tcx, arg, &params)))
                 || (matches!(arg.mode, PassMode::Cast { .. })
                     && (aarch64_hfa_params(&params)
                         || (fixed && !tcx.sess.target.is_like_windows
@@ -138,17 +144,19 @@ fn rustle_aarch64_va_layout(fx: &FunctionCx<'_, '_, '_>) -> (usize, usize, i64) 
         let word = matches!(&arg.mode, PassMode::Cast { cast, .. }
             if cast.prefix.is_empty() && cast.rest.unit.size.bytes() == 8);
         if matches!(arg.mode, PassMode::Cast { .. })
-            && params.first().is_some_and(|p| p.value_type.is_float())
+            && params.first().is_some_and(|p| p.value_type.is_float() || p.value_type.is_vector())
         {
-            // An HFA occupies consecutive vector registers or one contiguous
+            // An HFA or HVA occupies consecutive vector registers or one contiguous
             // stack record. A failed register allocation exhausts the bank.
             if fp + params.len() <= 8 {
                 fp += params.len();
             } else {
                 fp = 8;
                 let size = arg.layout.size.bytes();
-                if fx.tcx.sess.target.is_like_darwin {
-                    let width = u64::from(params[0].value_type.bytes());
+                // ELF quad and 128-bit vector records start on a 16-byte
+                // boundary even after an odd number of spilled integers.
+                let width = u64::from(params[0].value_type.bytes());
+                if fx.tcx.sess.target.is_like_darwin || width == 16 {
                     stack = stack.next_multiple_of(width) + size;
                 } else {
                     stack += size.next_multiple_of(8);

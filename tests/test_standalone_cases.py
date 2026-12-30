@@ -13,6 +13,16 @@ runner = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/test-ru
 
 
 class Discovery(unittest.TestCase):
+    def test_compile_flag_combinations(self):
+        options = runner["options"]
+        prefix = b"//@ run-pass\n//@ compile-flags:"
+        flags = b"-g -g -O -O -C opt-level=3 -Zvalidate-mir -Cdebug-assertions=no"
+        self.assertEqual(options(prefix + flags, ""), ("2015", flags.decode().split()))
+        for unknown in (b"", b"-O -Cno-such-option", b"-Zmir-opt-level=20", b"-O-g",
+                        b"-Copt-level=2 -Zunknown", b"-C codegen-units=0"):
+            with self.subTest(unknown=unknown), self.assertRaises(RuntimeError):
+                options(prefix + unknown, "")
+
     def test_curated_suites_do_not_repeat_drivers(self):
         # Expand dynamic case lists and compare paths across suites.
         # Revisions of one driver belong to the same suite.

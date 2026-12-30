@@ -1,5 +1,7 @@
-"""Cross-call AAPCS64 C variadic functions with named floating aggregates."""
+"""Cross-call AAPCS64 C variadic functions with named floating and vector aggregates."""
 from itertools import product
+import os
+import tempfile
 from pathlib import Path
 import runpy
 import subprocess
@@ -11,15 +13,22 @@ TAIL = 0x7ff8000034567890
 
 
 def fixture(kinds):
-    src = ["#![feature(f16)]\n" + h["PRELUDE"] + """
+    src = ["#![feature(f16,f128,repr_simd,simd_ffi)]\n" + h["PRELUDE"] + """
 #[lang = "f16b"]
 #[repr(transparent)]
 pub struct BFloat(u16);
 impl Copy for BFloat {}
 impl Copy for f16 {}
+impl Copy for f128 {}
+#[repr(simd)] pub struct V64([u32; 2]);
+#[repr(simd)] pub struct V128([u32; 4]);
+impl Copy for V64 {}
+impl Copy for V128 {}
 """]
     payloads = {"f16": 0x7e11, "BFloat": 0x7fc1,
-                "f32": 0xffc12340, "f64": 0xfff8000012345000}
+                "f32": 0xffc12340, "f64": 0xfff8000012345000,
+                "f128": 0x7fff800012345678fedcba9876543210,
+                "V64": 0xdeadbeef01234567, "V128": 0x102030405060708090a0b0c0d0e0f101}
     cases = []
     for n, ty in product((1, 2, 3, 4), kinds):
         record = f"Record{n}{ty}"
@@ -29,10 +38,13 @@ impl Copy for f16 {}
         values = [base+i for i in range(n)] + [TAIL]
         for gp, fp in product((7, 9), (5, 7, 8, 9)):
             key = f"{ty}_{n}_{gp}_{fp}"
-            fields = [f"g{i}:u64" for i in range(gp)] + [f"f{i}:{ty}" for i in range(fp)]
+            # Scalar prefix arguments leave a controlled number of SIMD
+            # registers for the named vector record.
+            prefix = "f64" if ty.startswith("V") else ty
+            fields = [f"g{i}:u64" for i in range(gp)] + [f"f{i}:{prefix}" for i in range(fp)]
             sig = ",".join(fields + [f"record:{record}"])
             init = ",".join(f"x{i}:x{i}" for i in range(n))
-            args = ",".join(["word"]*gp + ["x0"]*fp + [f"{record}{{{init}}}", "tail", "last"])
+            args = ",".join(["word"]*gp + (["0.0"] if ty.startswith("V") else ["x0"])*fp + [f"{record}{{{init}}}", "tail", "last"])
             for result in sorted({ty,"u64","f64"}):
                 src.append(f"""
 #[unsafe(no_mangle)] pub unsafe extern "C" fn send_{key}_{result}(
@@ -50,12 +62,37 @@ impl Copy for f16 {}
     {expr}
 }}
 """)
-                register = "f16" if result == "BFloat" else result
+                register = {"BFloat": "f16", "V64": "f64", "V128": "f128"}.get(result, result)
                 cases.append((f"send_{key}_{result}", recv, values, register, expected))
     return "\n".join(src).encode(), cases
 
 
+def check_unnamed(compiler, plugin):
+    # A named record may contribute vector parameter carriers.
+    # A direct vector or an unnamed record still needs a separate ABI.
+    target = "aarch64-unknown-linux-gnu"
+    for ty in ("Vector", "Record", "Quad"):
+        src = b"#![feature(repr_simd, simd_ffi, f128)]\n" + mixed["SOURCE"] + f"""
+#[repr(simd)] pub struct Vector([u32; 4]);
+#[repr(C)] pub struct Record(Vector, Vector);
+#[repr(C)] pub struct Quad(f128, f128);
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn send_unnamed(
+    sink: unsafe extern "C" fn(u64, ...) -> u64, word: u64, x: {ty},
+) -> u64 {{ unsafe {{ sink(word, x) }} }}
+""".encode()
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run([compiler, f"-Zcodegen-backend={plugin}", "--target", target,
+                                   "--crate-type=lib", "--emit=obj=probe.o", "-Cpanic=abort", "-"],
+                                  input=src, capture_output=True, cwd=tmp, timeout=90,
+                                  env=dict(os.environ, RUSTC_BOOTSTRAP="1"))
+            if (proc.returncode != 1 or Path(tmp, "probe.o").exists()
+                    or b"unsupported AArch64 variadic argument class" not in proc.stderr):
+                raise AssertionError((target, ty, proc.stderr))
+
+
 def main(compiler, plugin):
+    check_unnamed(compiler, plugin)
     root = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
     objdump, = (root / "lib/rustlib").glob("*/bin/llvm-objdump")
     wide = ("aarch64-unknown-linux-gnu", "aarch64-unknown-freebsd")
@@ -63,6 +100,8 @@ def main(compiler, plugin):
         kinds = ("f16", "BFloat")
         if target in wide:
             kinds += ("f32", "f64")
+        if target != "aarch64-apple-darwin":
+            kinds += ("f128", "V64", "V128")
         source, cases = fixture(kinds)
         stock = mixed["compile_code"](compiler, objdump, target, "llvm", source)
         rustle = mixed["compile_code"](compiler, objdump, target, plugin, source)
@@ -71,7 +110,7 @@ def main(compiler, plugin):
                 value = mixed["execute"](sender[send], receiver[recv], values, result)
                 if value != expected:
                     raise AssertionError((target,label,recv,hex(value),hex(expected)))
-        print(f"{target} passed {2*len(cases)} HFA cross-calls and {len(cases)} controls")
+        print(f"{target} passed {2*len(cases)} HFA/HVA cross-calls and {len(cases)} controls")
 
 
 if __name__ == "__main__":

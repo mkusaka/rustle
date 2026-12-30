@@ -309,6 +309,8 @@ def allowed_codegen_option(arg, allow_panic=False):
         return name != "help" and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name) is not None
 
     key, equals, value = arg.partition("=")
+    if key == "symbol-mangling-version":
+        return value == "v0"
     if key == "opt-level":
         return value in ("0", "1", "2", "3", "s", "z")
     if key == "codegen-units":
@@ -338,7 +340,7 @@ def allowed_codegen_option(arg, allow_panic=False):
     if key == "strip":
         return value in ("none", "debuginfo", "symbols")
     if key in ("force-frame-pointers", "force-unwind-tables", "debug-assertions", "overflow-checks",
-               "prefer-dynamic", "rpath"):
+               "link-dead-code", "prefer-dynamic", "rpath"):
         return not equals or value in ("yes", "on", "true", "y", "no", "off", "false", "n")
     if key == "target-cpu":
         return valid(value)
@@ -506,6 +508,8 @@ def inline_config_allowed(text, *, targets_only=False):
     for target, linker in CROSS_LINKERS.items():
         if key == f"target.{target}.linker":
             return matches_linker(quoted, linker)
+    if key == "build.fingerprint":
+        return quoted in ("mtime", "content")
     if key == "build.warnings":
         return quoted in ("warn", "allow", "deny")
     if key == "build.jobs":
@@ -544,7 +548,8 @@ def inline_config_allowed(text, *, targets_only=False):
     if key in ("build.incremental", "build.analysis.enabled", "build.sbom", "net.offline",
                "target-applies-to-host", "unstable.any-build-script-metadata", "unstable.dual-proc-macros",
                "unstable.embed-metadata", "unstable.build-dir-new-layout", "unstable.panic-abort-tests",
-               "unstable.build-analysis", "unstable.mem-stats", "unstable.section-timings", "unstable.hint-msrv",
+               "unstable.checksum-freshness", "unstable.hint-msrv",
+               "unstable.build-analysis", "unstable.mem-stats", "unstable.section-timings",
                "unstable.binary-dep-depinfo", "unstable.rustdoc-depinfo", "unstable.rustdoc-scrape-examples",
                "unstable.rustdoc-mergeable-info", "unstable.rustdoc-map") or manifest_setting(key):
         return boolean
@@ -2609,7 +2614,9 @@ def fingerprint(root, excludes, inputs=()):
             try:
                 if not p.is_symlink() and p.is_file():
                     st = p.stat()
-                    values.append((p, st.st_mtime_ns, st.st_size))
+                    # File restores and editor replacements can preserve both size
+                    # and mtime. Wake Cargo so it can check the content checksum.
+                    values.append((p, st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size))
             except FileNotFoundError:
                 pass
     for path in sorted(inputs):

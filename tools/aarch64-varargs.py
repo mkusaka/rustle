@@ -40,7 +40,10 @@ path.write_text(head + """
                         // half arguments need a separate stack representation.
                         || (apple && i < fixed_arg_count && p.value_type == types::F16
                             && crate::rustle_aarch64_fp_abi(fx.tcx.sess))
-                        || (!apple && !windows && matches!(p.value_type, types::F16 | types::F128))))
+                        // rustle_va_supported already checked that vector
+                        // carriers belong to a named homogeneous record.
+                        || (!apple && !windows && (matches!(p.value_type, types::F16 | types::F128)
+                            || p.value_type.is_vector()))))
                 {
                     fx.tcx.dcx().span_fatal(source_info.span,
                         "unsupported AArch64 variadic argument class");

@@ -23,6 +23,27 @@ class WorkspaceSelection(unittest.TestCase):
         for args in (["-Z", "other", "bindeps"], ["-pZbindeps"], ["-Zbindeps=no"]):
             self.assertFalse(enabled(args, "bindeps"))
 
+    def test_checksum_freshness_inputs(self):
+        cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
+        allowed = cli["inline_config_allowed"]
+        self.assertTrue(allowed("build.fingerprint='mtime'"))
+        self.assertTrue(allowed("build.fingerprint='content'"))
+        self.assertFalse(allowed("build.fingerprint='hash'"))
+        self.assertTrue(allowed("unstable.checksum-freshness=true"))
+        self.assertTrue(allowed("unstable.checksum-freshness=false"))
+        self.assertFalse(allowed("unstable.checksum-freshness='true'"))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "value.rs"
+            source.write_text("41")
+            before = cli["fingerprint"](root, [])
+            changed = source.with_suffix(".new")
+            changed.write_text("42")
+            stamp = source.stat().st_mtime_ns
+            os.utime(changed, ns=(stamp, stamp))
+            changed.replace(source)
+            self.assertNotEqual(before, cli["fingerprint"](root, []))
+
     def test_build_analysis_boolean(self):
         allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
         self.assertTrue(allowed("build.analysis.enabled=true"))
@@ -102,6 +123,14 @@ class WorkspaceSelection(unittest.TestCase):
             self.assertTrue(allowed(f"{key}=['-C','link-self-contained=no','--codegen=link-arg=-fuse-ld=bfd']"))
             for arg in ("lto", "embed-bitcode=yes", "linker-flavor=lld", "linker-features=+lld,-lld",
                         "link-self-contained=yes", "link-arg=-fuse-ld=lld", "link-args=-fuse-ld=bfd -Wl,other"):
+                self.assertFalse(allowed(f"{key}=['-C{arg}']"))
+
+    def test_symbol_options(self):
+        allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
+        for key in ("build.rustflags", "target.aarch64-unknown-linux-gnu.rustdocflags"):
+            self.assertTrue(allowed(f"{key}='-Csymbol-mangling-version=v0 -Clink-dead-code=yes'"))
+            for arg in ("symbol-mangling-version=unknown", "symbol-mangling-version=v0 -Clinker=other",
+                        "link-dead-code=@file"):
                 self.assertFalse(allowed(f"{key}=['-C{arg}']"))
 
     def test_dynamic_linking_options(self):
@@ -1796,13 +1825,16 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                     nested.write_text("pub const VALUE: u32 = 45;")
                     env = dict(self.env, RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1")
                     proc = subprocess.Popen(
-                        ["cargo", NIGHTLY, "rustle", "watch", "--run", "--locked", "--offline"],
+                        ["cargo", NIGHTLY, "rustle", "watch", "--run", "--locked", "--offline",
+                         "--config=unstable.checksum-freshness=true", "--config=build.fingerprint='content'"],
                         cwd=self.root, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                     try:
                         for value in (41, 42, 43, 44, 45, 46):
                             if value == 42:
                                 changed = source.with_suffix(".new")
                                 changed.write_text("pub const VALUE: u32 = 42;")
+                                stamp = source.stat().st_mtime_ns
+                                os.utime(changed, ns=(stamp, stamp))
                                 changed.replace(source)
                             elif value in (43, 44):
                                 (dep / "generate.rs").write_text(
@@ -2424,6 +2456,26 @@ rustflags = ["--cfg=arm_ci"]
                 self.assertEqual(Path(raw.stdout.strip()).resolve(), included.resolve())
                 trimmed = self.invoke("run", "--config", setting, **env)
                 self.assertEqual(trimmed.stdout.strip(), "./included.rs")
+
+    @unittest.skipUnless(shutil.which("readelf"), "requires GNU readelf")
+    def test_configured_symbol_retention(self):
+        self.require_clif()
+        (self.root / "src/main.rs").write_text("""
+#[inline(never)] pub fn rustle_live_marker(x: u32) -> u32 { x + 1 }
+#[inline(never)] pub fn rustle_dead_marker(x: u32) -> u32 { x + 2 }
+fn main() { println!("{}", rustle_live_marker(41)); }
+""")
+        flags = ["-Csymbol-mangling-version=v0", "-Clink-dead-code=yes", "-Cstrip=none"]
+        (self.root / "symbols.toml").write_text("[build]\nrustflags=" + json.dumps(flags))
+        for item, setting in (("0", "symbols.toml"), ("1", "build.rustflags=" + json.dumps(flags))):
+            with self.subTest(python=item):
+                out = self.root / ("symbols-" + item)
+                result = self.invoke("run", "--config", setting, "--target-dir", str(out), RUSTLE_PYTHON=item)
+                self.assertEqual(result.stdout.strip(), "42")
+                binary, = (out / "rustle").glob("*/**/debug/clif_app")
+                symbols = subprocess.check_output(["readelf", "-Ws", binary], text=True)
+                for name in ("rustle_live_marker", "rustle_dead_marker"):
+                    self.assertRegex(symbols, rf"\b_R\w+{name}\b")
 
     def test_configured_dynamic_linking(self):
         if not self.env.get("RUSTLE_CLIF_BACKEND"):

@@ -487,6 +487,28 @@ def check_panic(status, stderr, patterns):
             raise RuntimeError("Missing or out-of-order panic diagnostic")
 
 
+# A compile-flags line may combine several options. Match complete options
+# and keep the original spelling, order and repetitions passed to rustc.
+CODEGEN_OPTION = re.compile(
+    r"-O|-g|-C[ \t]?(?:opt-level=[0-3sz]|debuginfo=[0-2]|codegen-units=[1-8]"
+    r"|(?:debug[-_]assertions|overflow[-_]checks)(?:=yes|=no|=true|=false|=on|=off)?)"
+    r"|-Z[ \t]?(?:mir-opt-level=[0-5]|validate-mir|lint-mir|inline[-_]mir=yes"
+    r"|ub-checks=(?:yes|no)|fmt-debug=(?:shallow|full|none))"
+)
+
+
+def codegen_flags(setting):
+    pos = 0
+    while pos < len(setting):
+        match = CODEGEN_OPTION.match(setting, pos)
+        if not match or (match.end() < len(setting) and setting[match.end()] not in " \t"):
+            return False
+        pos = match.end()
+        while pos < len(setting) and setting[pos] in " \t":
+            pos += 1
+    return bool(setting)
+
+
 def options(source, revision, *, target_arch="x86_64"):
     directives = re.findall(r"^//@[ \t]*(.+)$", source.decode(), re.M)
     year = "2015"
@@ -506,19 +528,17 @@ def options(source, revision, *, target_arch="x86_64"):
         elif revision and line in {"[opt] compile-flags: -O", "[noopt] compile-flags: -Copt-level=0"}:
             if line.startswith(f"[{revision}]"):
                 flags.append(line.split()[-1])
-        elif line.startswith("compile-flags:") and (setting := line.partition(":")[2].strip()) in {
-            "-C debug-assertions", "-C debug_assertions=yes", "-C debug_assertions=no",
-            "-Copt-level=2", "-O", "-C opt-level=3", "-g", "-C codegen-units=3",
-            "-Zcontract-checks=yes", "-Zmir-opt-level=3", "-Z mir-opt-level=3",
-            "-C panic=abort", "-Cstrip=none", "-Znext-solver", "-Z validate-mir",
-            "--cfg foo --check-cfg=cfg(foo)",
-            "--check-cfg=cfg(target_has_reliable_f16b) -Copt-level=3",
-        }:
+        elif line.startswith("compile-flags:"):
+            setting = line.partition(":")[2].strip()
+            if not codegen_flags(setting) and setting not in {
+                "-Zcontract-checks=yes", "-C panic=abort", "-Cstrip=none", "-Znext-solver",
+                "--cfg foo --check-cfg=cfg(foo)", "--cfg minisimd_const", "--cfg minisimd_const -O",
+                "--check-cfg=cfg(target_has_reliable_f16b) -Copt-level=3",
+                "--check-cfg=cfg(target_has_reliable_f16,target_has_reliable_f128)",
+                "-C relocation-model=pic",
+            }:
+                raise RuntimeError("Unhandled compiletest directive")
             flags.extend(setting.split())
-        elif line in {"compile-flags: --cfg minisimd_const", "compile-flags: --cfg minisimd_const -O",
-                      "compile-flags: -Zmir-opt-level=4", "compile-flags: -Copt-level=0",
-                      "compile-flags: -C relocation-model=pic"}:
-            flags.extend(line.split()[1:])
         elif line == "ignore-aarch64" and target_arch != "aarch64":
             continue
         elif line not in {
