@@ -339,6 +339,33 @@ The installer audits the copied compiler and product and runs programs
 and tests from the relocated tree. Only transfer it to a compatible ARM64
 GNU/Linux system.
 
+Run the local Cargo examples from the checkout after building the host and
+portable product. The feature suite uses ARM64 assembly and NEON, exercises
+a build script and a procedural macro, and checks cleanup on unwind.
+
+```bash
+python3 tools/verify-cranelift.py --portable target/portable --package hosted --package features
+python3 tools/check-portable-edits.py
+python3 tools/test-portable-watch.py
+```
+
+On ARM64 the watch checks exercise repeated builds, failed edits and
+libtest recovery in Cranelift-only mode. The resident Quick linker and
+sample profiles require x86-64.
+
+Run the optional SIMD suites with network access for dependency downloads.
+The audited build and the LLVM control use separate Cargo output directories.
+The control needs the pinned rustup compiler.
+
+```bash
+python3 tools/verify-cranelift.py --portable target/portable --compare --fetch \
+    --package simdutf8 --package pulp --package memchr
+```
+
+The ARM64 checks select the NEON implementation in simdutf8 and the
+AArch64 tests in pulp and memchr. The safe_arch integration suite requires
+x86-64 with AVX2 and SSE4.2.
+
 ## Cross-compile to AArch64 Linux
 
 On a Linux x86-64 GNU host, use an explicit `--target aarch64-unknown-linux-gnu`
@@ -475,6 +502,9 @@ options can precede the subcommand. For example,
 The shim also accepts `-Zbuild-std`, `-Zbuild-std-features=...` and
 `-Zunstable-options` before the subcommand, including split forms like
 `cargo +rustle -Z build-std=core build --offline` for a no_std library.
+Use `cargo +rustle -Zunstable-options -C app run` to select the working
+directory before project discovery. `cargo +rustle -Z help` and
+`cargo +rustle --explain E0382` query the host Cargo.
 Rustle builds still reject `--config` files and unsupported overrides.
 Place other supported flags after the subcommand. The shim sends build,
 check, fix, run, test, bench, doc, rustdoc, rustc, install, package, watch and nextest
@@ -486,6 +516,8 @@ Use `cargo +rustle install --path . --root ./local` to build a local
 executable with Rustle and install it under `./local/bin`. Cargo reads
 target configuration from the package directory. The launcher accepts
 a single local path and rejects Git and registry installs.
+Inspect that installation with `cargo +rustle install --list --root ./local`
+and remove a package with `cargo +rustle uninstall --root ./local NAME`.
 
 Both `cargo +rustle` and `cargo rustle` accept metadata, locate-project, tree,
 pkgid, info, config, read-manifest, verify-project, fetch, generate-lockfile

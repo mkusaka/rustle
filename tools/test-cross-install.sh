@@ -35,5 +35,9 @@ for cli in "$RUSTLE_ROOT/crates/cli/target/debug/cargo-rustle" "$RUSTLE_ROOT/bin
     grep -Fq '"llvm":false' log
     test "$("${run[@]}" "$prefix/bin/install_probe")" = "$PROBE_ARCH"
     test -d "output ${cli##*/}/rustle"
-    echo "$PROBE_ARCH ${cli##*/} installed local executable"
+    "$cli" rustle install --offline --list --root "$prefix" >installed
+    grep -Fq 'install_probe v0.1.0' installed
+    "$cli" rustle uninstall --offline --root "$prefix" install_probe
+    test ! -e "$prefix/bin/install_probe"
+    echo "$PROBE_ARCH ${cli##*/} installed, ran and removed local executable"
 done

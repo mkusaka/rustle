@@ -967,6 +967,15 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         ) => name,
         _ => return Err(fallback().into()),
     };
+    // Python handles Cargo's help output before workspace and backend discovery.
+    // Do not intercept arguments for a program, test harness, rustc or rustdoc.
+    if command
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+    {
+        return Err(fallback().into());
+    }
     if !var("RUSTC").is_empty()
         || env::var_os("RUSTLE_DRIVER")
             .is_some_and(|path| Path::new(&path) != root.join("bin/rustle-driver"))

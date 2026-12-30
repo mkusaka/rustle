@@ -48,7 +48,7 @@ def invoke(cwd, command, env, label, data=b""):
     return process, elapsed
 
 
-def package(name, root, env, fetch, *, cargo=("cargo", TOOLCHAIN)):
+def package(name, root, env, fetch, *, cargo=("cargo", TOOLCHAIN), target=TARGET):
     version, checksum, _ = PACKAGES[name]
     crate = f"{name}-{version}"
     cache = Path(env.get("CARGO_HOME", Path.home() / ".cargo")) / "registry/cache"
@@ -66,7 +66,7 @@ def package(name, root, env, fetch, *, cargo=("cargo", TOOLCHAIN)):
     if fetch:
         with tarfile.open(archive) as data:
             data.extractall(root, filter="data")
-        invoke(root / crate, [*cargo, "fetch", "--locked", "--target", TARGET],
+        invoke(root / crate, [*cargo, "fetch", "--locked", "--target", target],
                env, f"fetch {crate} dependencies")
     return archive
 

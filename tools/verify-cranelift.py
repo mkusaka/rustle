@@ -18,10 +18,14 @@ BENCH = runpy.run_path(str(ROOT / "tools/bench-crate.py"))
 NATIVE = runpy.run_path(str(ROOT / "tools/audit-native.py"))
 llvm_program = NATIVE["llvm_program"]
 NIGHTLY = BENCH["TOOLCHAIN"]
+HOST_TARGET = NATIVE["ARM64"] if os.uname().machine == "aarch64" else BENCH["TARGET"]
 BENCH["PACKAGES"]["rustc-demangle"] = (
     "0.1.28", "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb", [["test"]])
 EXPECTED = {"hosted": 4, "features": 8, "shlex": 8, "cfg-if": 4, "autocfg": 21, "rustc-demangle": 62, "rustfilt": 7}
 DEFAULT_PACKAGES = tuple(EXPECTED)
+# The ARM64 builds select one NEON implementation instead of the two
+# x86-64 vector paths. Pulp additionally selects an architecture test module.
+ARM_EXPECTED = {"pulp": 6, "simdutf8": 12, "memchr": 112}
 # More expensive or hardware-specific suites require an explicit selection.
 OPTIONAL = {
     "quote": ("1.0.45", "41f2619966050689382d2b44f664f4bc593e129785a36d6ee376ddf37259b924",
@@ -289,7 +293,7 @@ def llvm_control(src, args, *, rustflags=None, stock=None, data=""):
             env.update(PATH=f"{stock}/bin:/usr/bin:/bin", RUSTC=str(stock / "bin/rustc"),
                        RUSTDOC=str(stock / "bin/rustdoc"), CARGO_INCREMENTAL="0",
                        CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0",
-                       LD_LIBRARY_PATH=f"{stock}/lib:{stock}/lib/rustlib/{BENCH['TARGET']}/lib")
+                       LD_LIBRARY_PATH=f"{stock}/lib:{stock}/lib/rustlib/{HOST_TARGET}/lib")
         control = subprocess.run([*command, *args, "--offline", "--locked"],
                                  cwd=src, input=data, text=True, capture_output=True, timeout=400,
                                  env=dict(env, CARGO_TARGET_DIR=target))
@@ -310,7 +314,9 @@ def compare_tests(src, stdout, skip_unwind, args, *, rustflags=None, stock=None)
 
 
 def validate(opts):
+    arm = HOST_TARGET == NATIVE["ARM64"]
     ohm = getattr(opts, "ohm", None)
+    require(not (arm and ohm), "Ohm requires x86-64 Linux")
     stock = getattr(opts, "control_host", None)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("RUSTC", "CARGO_BUILD_", "RUSTLE_"))
            and k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "RUSTDOCFLAGS")}
@@ -320,6 +326,9 @@ def validate(opts):
         if key in os.environ:
             env[key] = os.environ[key] if name == "TOOLCHAIN" else str(Path(os.environ[key]).resolve())
     env.update(RUSTLE_ENGINE="cranelift", RUSTLE_TRACE="1")
+    if arm:
+        env.pop("RUSTLE_MIR_ADAPTER", None)
+        env["RUSTLE_CLIF_ONLY"] = "1"
     if ohm:
         host = ohm.resolve(strict=True)
         target = BENCH["TARGET"]
@@ -353,10 +362,11 @@ def validate(opts):
                    RUSTLE_BACKEND=str(product / "librustc_codegen_rustle.so"),
                    PATH=os.pathsep.join(map(str, [product, host / "bin", env["PATH"]])),
                    LD_LIBRARY_PATH=os.pathsep.join(map(str, [host / "lib",
-                       host / "lib/rustlib" / BENCH["TARGET"] / "lib"])))
+                       host / "lib/rustlib" / HOST_TARGET / "lib"])))
         if env.get("CARGO_HOME"):
             env["CARGO_HOME"] = str(Path(env["CARGO_HOME"]).absolute())
-        env["RUSTLE_MIR_ADAPTER"] = str(ROOT / "target/tools/rustle-mir-adapter")
+        if not arm:
+            env["RUSTLE_MIR_ADAPTER"] = str(ROOT / "target/tools/rustle-mir-adapter")
         env.pop("CARGO_ALIAS_RUSTLE", None)
         require(shutil.which("cargo-rustle", path=env["PATH"]) == str(product / "cargo-rustle"),
                 "missing staged cargo-rustle")
@@ -368,13 +378,15 @@ def validate(opts):
                 "expected a Cranelift sysroot with panic unwinding")
     if opts.strict_host and not ohm:
         require(env.get("RUSTLE_SYSROOT"), "strict audit requires a rebuilt sysroot")
-    if opts.portable and opts.compare and not opts.package:
+    if opts.portable and opts.compare and not opts.package and not arm:
         # The control object is built outside the audited Cargo invocation.
         subprocess.run([sys.executable, ROOT / "tools/test-vectorcall-interop.py",
                         "--host", host, "--portable", product], check=True)
     for name in opts.package or DEFAULT_PACKAGES:
+        if arm and name == "safe_arch":
+            raise RuntimeError("safe_arch integration tests require x86-64 AVX2 and SSE4.2")
         package_env = env
-        if name in ("safe_arch", "simdutf8"):
+        if not arm and name in ("safe_arch", "simdutf8"):
             # Detect support outside the binary compiled with these features.
             flags = [line.split() for line in Path("/proc/cpuinfo").read_text().splitlines()
                      if line.startswith("flags")]
@@ -395,9 +407,11 @@ def validate(opts):
                     require(cargo.is_file() and os.access(cargo, os.X_OK), "missing staged Cargo")
                     fetch_env = dict(env, RUSTC=str(host / "bin/rustc"), RUSTDOC=str(host / "bin/rustdoc"),
                                      RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="")
-                    archive = BENCH["package"](name, root, fetch_env, True, cargo=(str(cargo),))
+                    archive = BENCH["package"](name, root, fetch_env, True, cargo=(str(cargo),),
+                                               target=HOST_TARGET)
                 else:
-                    archive = BENCH["package"](name, root, env if opts.portable or ohm else dict(os.environ), opts.fetch)
+                    archive = BENCH["package"](name, root, env if opts.portable or ohm else dict(os.environ), opts.fetch,
+                                               target=HOST_TARGET)
                 with tarfile.open(archive) as tar:
                     tar.extractall(root, filter="data")
                 src = root / archive.stem
@@ -407,6 +421,8 @@ def validate(opts):
             args = ["test"]
             if name == "autocfg":
                 args += ["--lib", "--test", "no_std", "--test", "tests"]
+            elif arm and name == "simdutf8":
+                args = ["test", "--test", "tests", "--features", "public_imp,aarch64_neon"]
             elif name in OPTIONAL:
                 args = OPTIONAL[name][3]
             # memchr runs generated packed-pair tests after an optimized build.
@@ -451,8 +467,15 @@ def validate(opts):
                 row["targets"] = ["lib"]
                 if name == "pulp":
                     row["build_script"] = script
-                    for test in ("test_interleave", "test_mul_add", "test_partial", "test_widening_mul_i32"):
-                        require(f"test x86::tests::{test} ... ok" in stdout, f"missing pulp test {test}")
+                    module = "aarch64" if arm else "x86"
+                    tests = (("test_cplx64_mul", "test_cplx32_mul", "test_rotate", "test_interleave",
+                              "test_mul_add", "test_negate_mul_add") if arm else
+                             ("test_interleave", "test_mul_add", "test_partial", "test_widening_mul_i32"))
+                    for test in tests:
+                        require(f"test {module}::tests::{test} ... ok" in stdout, f"missing pulp test {test}")
+                if arm and name == "memchr":
+                    for test in ("memchr::tests::forward_one", "packedpair::tests::forward_packedpair"):
+                        require(f"test arch::aarch64::neon::{test} ... ok" in stdout, f"missing NEON test {test}")
             if opts.portable:
                 row["paired_sysroot"] = (product / "sysroot" / "rustle-consumer.json").is_file()
             summary = re.findall(r"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored;", stdout)
@@ -462,10 +485,12 @@ def validate(opts):
                 if opts.portable or ohm:
                     require(unwind, "missing catch_unwind and Drop test")
                 row.update(unwind=unwind)
-            require(row["passed"] == EXPECTED[name] + int(name == "features" and unwind),
+            expected = ARM_EXPECTED.get(name, EXPECTED[name]) if arm else EXPECTED[name]
+            require(row["passed"] == expected + int(name == "features" and unwind),
                     "unexpected libtest results")
             if ohm:
                 row["compiler"] = "ohm"
+            if ohm or arm:
                 require(not row["quick"] and row["cranelift_items"], "expected only Cranelift code")
             elif name in ("simdutf8", "memchr", "wide", "safe_arch", "pulp"):
                 # These SIMD builds can have no functions eligible for Rattle.
@@ -475,10 +500,10 @@ def validate(opts):
             if name == "safe_arch":
                 row.update(target_features=["avx2", "sse4.2"])
             if name == "simdutf8":
-                for feature in ("avx2", "sse42"):
+                for feature in (("neon",) if arm else ("avx2", "sse42")):
                     require(f"test test_{feature}_chunked_panic - should panic ... ok" in stdout,
                             f"missing {feature} streaming test")
-                row.update(features=["public_imp"], target_features=["avx2", "sse4.2"])
+                row["target_features"] = ["neon"] if arm else ["avx2", "sse4.2"]
             if opts.compare:
                 row["matched_llvm"] = compare_tests(src, stdout, name == "features" and not unwind, args,
                                                     rustflags=package_env.get("RUSTFLAGS"), stock=stock)
@@ -492,7 +517,7 @@ def validate(opts):
                 data = "_ZN3foo3barE\nplain text\n_ZN3bar3bazE\n"
                 command = ["run", "--release"]
                 stdout, release = run(src, env, command, data, strict=opts.strict_host)
-                if ohm:
+                if ohm or arm:
                     require(not release["quick"] and release["cranelift_items"], "expected Cranelift release code")
                 require(stdout == "foo::bar\nplain text\nbar::baz\n", "incorrect demangling")
                 if opts.compare:

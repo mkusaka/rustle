@@ -63,11 +63,18 @@ else:
         with tarfile.open(self.archive, "w:gz") as data:
             data.addfile(tarfile.TarInfo("shlex-2.0.1/Cargo.lock"), io.BytesIO())
 
-    def validate(self):
+    def validate(self, target=VERIFY["HOST_TARGET"]):
         validate = VERIFY["validate"]
-        result = ("test result: ok. 8 passed; 0 failed; 0 ignored;", dict(quick=1, cranelift_items=1))
+
+        def run(src, env, args, **kwargs):
+            arm = target == "aarch64-unknown-linux-gnu"
+            self.assertEqual("RUSTLE_MIR_ADAPTER" in env, not arm)
+            self.assertEqual(env.get("RUSTLE_CLIF_ONLY") == "1", arm)
+            self.assertIn(f"rustlib/{target}/lib", env["LD_LIBRARY_PATH"])
+            return "test result: ok. 8 passed; 0 failed; 0 ignored;", dict(quick=int(not arm), cranelift_items=1)
+
         with patch.dict(os.environ, self.env, clear=True), \
-                patch.dict(validate.__globals__, run=lambda *a, **kw: result), \
+                patch.dict(validate.__globals__, run=run, HOST_TARGET=target), \
                 contextlib.redirect_stdout(io.StringIO()):
             validate(self.opts)
 
@@ -78,10 +85,50 @@ else:
         calls = [json.loads(line) for line in (self.home / "calls").read_text().splitlines()]
         self.assertEqual([args for args, _, _ in calls], [
             [str(self.cargo), "info", "shlex@2.0.1"],
-            [str(self.cargo), "fetch", "--locked", "--target", BENCH["TARGET"]]])
+            [str(self.cargo), "fetch", "--locked", "--target", VERIFY["HOST_TARGET"]]])
         for _, rustc, libs in calls:
             self.assertEqual(rustc, str(self.opts.host / "bin/rustc"))
             self.assertEqual(libs.split(os.pathsep)[0], str(self.opts.host / "lib"))
+
+    def test_arm64_fetch_uses_native_target_and_no_adapter(self):
+        target = "aarch64-unknown-linux-gnu"
+        self.env["RUSTLE_MIR_ADAPTER"] = "stale"
+        digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        with patch.dict(BENCH["PACKAGES"], shlex=("2.0.1", digest, [])):
+            self.validate(target)
+        calls = [json.loads(line) for line in (self.home / "calls").read_text().splitlines()]
+        self.assertEqual(calls[-1][0][-2:], ["--target", target])
+
+    def test_arm64_simdutf8_selects_neon_and_requires_streaming(self):
+        target = "aarch64-unknown-linux-gnu"
+        validate = VERIFY["validate"]
+        self.opts.package = ["simdutf8"]
+        self.opts.fetch = False
+        self.opts.compare = True
+        output = "test result: ok. 12 passed; 0 failed; 0 ignored;"
+
+        def run(src, env, args, **kwargs):
+            self.assertNotIn("RUSTFLAGS", env)
+            self.assertEqual(args, ["test", "--test", "tests", "--features", "public_imp,aarch64_neon"])
+            return output, dict(quick=0, cranelift_items=7)
+
+        def compare(src, stdout, skip_unwind, args, **kwargs):
+            self.assertIsNone(kwargs["rustflags"])
+            return 12
+
+        log = io.StringIO()
+        with patch.dict(os.environ, self.env, clear=True), \
+                patch.dict(BENCH, package=lambda *args, **kwargs: self.archive), \
+                patch.dict(validate.__globals__, run=run, HOST_TARGET=target, compare_tests=compare), \
+                contextlib.redirect_stdout(log):
+            with self.assertRaisesRegex(RuntimeError, "missing neon streaming test"):
+                validate(self.opts)
+            output += "\ntest test_neon_chunked_panic - should panic ... ok"
+            validate(self.opts)
+            self.opts.package = ["safe_arch"]
+            with self.assertRaisesRegex(RuntimeError, "require x86-64"):
+                validate(self.opts)
+        self.assertEqual(json.loads(log.getvalue())["target_features"], ["neon"])
 
     def test_reject_unpinned_archive_before_dependency_fetch(self):
         with self.assertRaisesRegex(RuntimeError, "no matching archive"):

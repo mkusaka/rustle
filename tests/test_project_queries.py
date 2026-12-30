@@ -85,3 +85,34 @@ class ProjectQueries(unittest.TestCase):
                 invoke("rm", "--manifest-path", str(manifest), "lib")
                 self.assertNotIn("lib =", manifest.read_text())
                 self.assertFalse((root / "app/target").exists())
+
+    def test_help_outside_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, PATH=str(ROOT / "bin") + os.pathsep + os.environ["PATH"],
+                       RUSTLE_BACKEND=str(Path(tmp) / "absent.so"), CARGO_TERM_COLOR="never")
+
+            def invoke(*args):
+                return subprocess.run(["cargo", TOOLCHAIN, *args], env=env, cwd=tmp,
+                                      capture_output=True, timeout=30)
+
+            prefix = str(Path(tmp) / "private prefix")
+            for python in ("0", "1"):
+                env["RUSTLE_PYTHON"] = python
+                result = invoke("rustle", "install", "--root", prefix, "--list", "--offline")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, b"")
+            # Rustle resolves r to run even if a user's alias maps it elsewhere.
+            env["CARGO_ALIAS_R"] = "build"
+            for args in (("build", "--help"), ("r", "-h"), ("run", "-h"), ("install", "--help"),
+                         ("report", "future-incompatibilities", "--help")):
+                expected = invoke("run", "-h") if args[0] == "r" else invoke(*args)
+                self.assertEqual(expected.returncode, 0)
+                for python in ("0", "1"):
+                    with self.subTest(args=args, python=python):
+                        env["RUSTLE_PYTHON"] = python
+                        actual = invoke("rustle", *args)
+                        self.assertEqual(actual.returncode, 0, actual.stderr)
+                        self.assertEqual(actual.stdout, expected.stdout)
+            for python in ("0", "1"):
+                env["RUSTLE_PYTHON"] = python
+                self.assertNotEqual(invoke("rustle", "run", "--", "--help").returncode, 0)

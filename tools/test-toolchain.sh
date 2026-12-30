@@ -62,10 +62,20 @@ proxy() {
     grep -Eq '^[[:space:]]+vendor[[:space:]]' commands
     proxy --offline new --vcs none hello
     test -s hello/src/main.rs
+    proxy -Z help >unstable-flags
+    grep -Fq 'build-std' unstable-flags
+    proxy --explain E0382 >explanation
+    test -s explanation
+    proxy -C hello -Zunstable-options --offline check >check-out 2>check-log
+    test -d hello/target/rustle
     proxy --offline install --path hello --root "$tmp/local prefix" >install-out 2>install-log
     grep -Fq '"backend":"cranelift"' install-log
     grep -Fq '"llvm":false' install-log
     "$tmp/local prefix/bin/hello" | grep -Fxq 'Hello, world!'
+    proxy --offline install --list --root "$tmp/local prefix" >installed
+    grep -Fq 'hello v0.1.0' installed
+    proxy --offline uninstall --root "$tmp/local prefix" hello
+    test ! -e "$tmp/local prefix/bin/hello"
     mkdir library
     proxy --offline init --lib --vcs none library
     test -s library/src/lib.rs

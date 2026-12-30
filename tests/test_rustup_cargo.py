@@ -31,6 +31,23 @@ class RustupCargo(unittest.TestCase):
             ["cargo-rustle", "rustle", "r", "-vv", "--config=profile.dev.opt-level = 1",
              "--color=never", "--offline", "--", "--config", "x"])
 
+    def test_change_directory_before_planning(self):
+        project = self.shim.parents[1] / "local app"
+        project.mkdir()
+        tool = self.shim.parents[1] / "product/cargo-rustle"
+        tool.write_text('#!/usr/bin/env bash\npwd -P\nprintf "%s\\n" "$@"\n')
+        for option in (["-C", str(project)], ["-C" + str(project)], ["-C=" + str(project)]):
+            self.assertEqual(self.invoke(*option, "-Z", "unstable-options", "rustle", "run", "--", "-C"),
+                             [str(project.resolve()), "rustle", "run", "-Zunstable-options", "--", "-C"])
+        self.assertEqual(self.invoke("-C", str(project), "build", "-Zunstable-options"),
+                         [str(project.resolve()), "rustle", "build", "-Zunstable-options"])
+
+    def test_cargo_diagnostics(self):
+        self.assertEqual(self.invoke("-Z", "help"), ["cargo", "-Zhelp"])
+        self.assertEqual(self.invoke("-Zhelp"), ["cargo", "-Zhelp"])
+        self.assertEqual(self.invoke("--explain", "E0382"), ["cargo", "--explain", "E0382"])
+        self.assertEqual(self.invoke("--explain=E0382"), ["cargo", "--explain=E0382"])
+
     def test_build_std_globals(self):
         self.assertEqual(
             self.invoke("-Z", "build-std=core,alloc", "--offline", "-Zunstable-options",
@@ -56,11 +73,19 @@ class RustupCargo(unittest.TestCase):
                          ["cargo", "--locked", "vendor", "offline sources"])
         self.assertEqual(self.invoke("--list"), ["cargo", "--list"])
 
+    def test_nested_help(self):
+        for args in ([], ["help"], ["-h"], ["--help"]):
+            self.assertEqual(self.invoke("rustle", *args), ["cargo-rustle", "rustle", "--help"])
+        self.assertEqual(self.invoke("--help"), ["cargo", "--help"])
+
     def test_install_routes(self):
         for prefix in ([], ["rustle"]):
             args = ["--path", "local project", "--root", "install prefix"]
             self.assertEqual(self.invoke("--offline", *prefix, "install", *args),
                              ["cargo-rustle", "rustle", "install", "--offline", *args])
+
+            self.assertEqual(self.invoke(*prefix, "uninstall", "--root", "install prefix", "probe"),
+                             ["cargo", "uninstall", "--root", "install prefix", "probe"])
 
     def test_mutations_diagnose_wrapper_before_activation(self):
         for command in ("fix", "install"):
@@ -102,6 +127,8 @@ class RustupCargo(unittest.TestCase):
 
     def test_no_fallback(self):
         for args in (("--config",), ("--offline", "unknown"), ("--unknown", "build"),
+                     ("-C",), ("-C", ".", "run", "--", "-Zunstable-options"),
+                     ("-Zunstable-options", "-C.", "-C=.", "run"),
                      ("-Z",), ("-Z", "unknown", "run"), ("-Zbuild-std-other", "check")):
             result = subprocess.run([self.shim, *args], capture_output=True)
             self.assertEqual(result.returncode, 2)

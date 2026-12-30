@@ -24,6 +24,8 @@ cargo [+toolchain] rustle check [Cargo arguments] (Cranelift only)
 cargo [+toolchain] rustle fix [Cargo arguments] (Cranelift only)
 cargo [+toolchain] rustle clippy [Cargo arguments] [-- lint flags] (matching Clippy only)
 cargo [+toolchain] rustle doc [Cargo arguments] (Cranelift only)
+cargo [+toolchain] rustle install --list [Cargo arguments]
+cargo [+toolchain] rustle uninstall [Cargo arguments]
 cargo [+toolchain] rustle install --path DIR [Cargo arguments] (Cranelift only)
 cargo [+toolchain] rustle package [Cargo arguments] (Cranelift only)
 cargo [+toolchain] rustle report future-incompatibilities [Cargo arguments]
@@ -1731,11 +1733,33 @@ def main(args):
                "rm": "remove"}.get(command, command)
     env = os.environ.copy()
     installed_defaults(env)
+    if command == "install":
+        # Force list mode before forwarding options. A command after -- or
+        # a value ending in --list must never turn a build into a query.
+        for index, arg in enumerate(rest):
+            if arg == "--":
+                break
+            if arg == "--list":
+                cargo = env.get("CARGO") or "cargo"
+                del rest[index]
+                os.execvpe(cargo, [cargo, "install", "--list", *rest], env)
     if command in ("metadata", "locate-project", "tree", "pkgid", "vendor", "fetch", "generate-lockfile",
                    "info", "config", "read-manifest", "verify-project",
-                   "new", "init", "add", "remove", "update"):
+                   "new", "init", "add", "remove", "update", "uninstall"):
         cargo = env.get("CARGO") or "cargo"
         os.execvpe(cargo, [cargo, command, *rest], env)
+    # Cargo's built-in help works outside a workspace and before the backend exists.
+    # Forward only the help request. Everything after -- belongs to the child.
+    if command in ("build", "check", "fix", "doc", "install", "package", "rustc", "rustdoc",
+                   "run", "test", "bench", "report"):
+        for arg in rest:
+            if arg == "--":
+                break
+            if arg in ("-h", "--help"):
+                cargo = env.get("CARGO") or "cargo"
+                sub = ["future-incompatibilities"] if (
+                    command == "report" and rest[:1] == ["future-incompatibilities"]) else []
+                os.execvpe(cargo, [cargo, command, *sub, arg], env)
     if command == "doctor":
         configure(env, doctor=True)
         probe(env)
