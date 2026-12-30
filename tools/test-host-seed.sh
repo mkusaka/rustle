@@ -304,9 +304,21 @@ fn invoke() -> usize {
     unsafe {
         let function: extern "C" fn(usize) -> usize;
         let address: *const usize;
+        #[cfg(target_arch = "x86_64")]
         core::arch::asm!(
             "lea {f}, [rip + {callee}]",
             "lea {a}, [rip + {data}]",
+            f = out(reg) function,
+            a = out(reg) address,
+            callee = sym first,
+            data = sym VALUE,
+        );
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!(
+            "adrp {f}, {callee}",
+            "add {f}, {f}, :lo12:{callee}",
+            "adrp {a}, {data}",
+            "add {a}, {a}, :lo12:{data}",
             f = out(reg) function,
             a = out(reg) address,
             callee = sym first,

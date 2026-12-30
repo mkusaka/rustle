@@ -457,6 +457,10 @@ checks the total and filtered counts against the pinned source.
   `()` and rebuilds both runtimes. This includes those six maximal cases.
   The runner verifies the pinned Cargo unit graph selects the staged core
   library before running them.
+* `--split-core` runs the extended core suite in five sequential groups to
+  limit compiler memory use. It partitions only the scratch module list.
+  Each backend runs the same groups and the runner checks for duplicate
+  names and missing cases across groups.
 
 Combine `--build-std --stress` to run both upstream test binaries without
 additional filters. The 3,045 core and 1,502 allocation entries include

@@ -69,7 +69,30 @@ def filters(name, extended, stress, build_std):
     return args, len(excluded)
 
 
-def compare(plugin, arch, root, extended, stress, build_std, suites):
+def batches(root, split):
+    if not split:
+        yield
+        return
+    # Only the scratch harness changes. Limit peak memory while preserving
+    # all top-level modules once, including the original nested test names.
+    path = root / "coretests/tests/lib.rs"
+    src = path.read_text()
+    pattern = re.compile(r"^mod (\w+);$", re.M)
+    modules = set(pattern.findall(src))
+    groups = [{"num"}, {"iter"}, {"slice"}]
+    rest = sorted(modules - set.union(*groups))
+    groups.extend((set(rest[::2]), set(rest[1::2])))
+    if not all(groups) or set.union(*groups) != modules:
+        raise RuntimeError("unexpected coretests module layout")
+    try:
+        for group in groups:
+            path.write_text(pattern.sub(lambda m: m[0] if m[1] in group else "", src))
+            yield
+    finally:
+        path.write_text(src)
+
+
+def compare(plugin, arch, root, extended, stress, build_std, suites, split_core=False):
     target = TARGETS[arch]
     nightly = library_tests["audit"]["NIGHTLY"]
     sysroot = Path(subprocess.check_output(["rustc", nightly, "--print", "sysroot"], text=True).strip())
@@ -114,35 +137,42 @@ def compare(plugin, arch, root, extended, stress, build_std, suites):
         selection, skipped = filters(name, extended, stress, build_std)
         if selection:
             args.extend(["--", *selection])
-        expected = None
-        for cmd, child in (([cargo], reference), ([cli, "rustle"], candidate)):
-            result = subprocess.run([*cmd, *args], cwd=root, env=child, capture_output=True,
-                                    text=True, timeout=None if stress else (7200 if extended else 900))
-            if result.returncode:
-                print(result.stdout[-3000:], result.stderr[-3000:])
-                result.check_returncode()
-            rows = library_tests["outcomes"](result.stdout)
-            filtered = re.findall(r"^test result: ok\..*? (\d+) filtered out", result.stdout, re.M)
-            if filtered != [str(skipped)]:
-                raise RuntimeError(f"unexpected filtered count for {name}: {filtered}")
-            if extended:
-                count = {"coretests": 3045, "alloctests": 1502}[name]
-                if len(rows) + skipped != count:
-                    raise RuntimeError(f"unexpected total for {name}: {len(rows)} + {skipped}")
-            if extended and name == "coretests" and build_std:
-                if not all((case, "ok") in rows for case in MAX_UNIT_CASES):
-                    raise RuntimeError("missing maximal unit-slice cases")
-            if expected is None:
-                expected = rows
-                continue
-            if rows != expected:
-                raise RuntimeError(f"{target} {name} results differ from LLVM")
-            traces = [json.loads(row) for row in re.findall(r'^rustle: (\{.*\})$', result.stderr, re.M)]
-            if not traces or any(t["backend"] != "cranelift" or t["llvm_items"] for t in traces):
-                raise RuntimeError(f"{target} {name} missing Cranelift-only target traces")
-            passed = library_tests["expected_count"](rows, "ok")
-            print(f"{target} {name} matches LLVM: {passed} passed, {len(rows) - passed} ignored, {skipped} filtered",
-                  flush=True)
+        combined = []
+        filtered = 0
+        for index, _ in enumerate(batches(root, split_core and name == "coretests"), 1):
+            expected = None
+            for cmd, child in (([cargo], reference), ([cli, "rustle"], candidate)):
+                result = subprocess.run([*cmd, *args], cwd=root, env=child, capture_output=True,
+                                        text=True, timeout=None if stress else (7200 if extended else 900))
+                if result.returncode:
+                    print(result.stdout[-3000:], result.stderr[-3000:])
+                    result.check_returncode()
+                rows = library_tests["outcomes"](result.stdout)
+                total, = re.findall(r"^test result: ok\..*? (\d+) filtered out", result.stdout, re.M)
+                if expected is None:
+                    expected = (rows, total)
+                    continue
+                if (rows, total) != expected:
+                    raise RuntimeError(f"{target} {name} results differ from LLVM")
+                traces = [json.loads(row) for row in re.findall(r'^rustle: (\{.*\})$', result.stderr, re.M)]
+                if not traces or any(t["backend"] != "cranelift" or t["llvm_items"] for t in traces):
+                    raise RuntimeError(f"{target} {name} missing Cranelift-only target traces")
+                combined.extend(rows)
+                filtered += int(total)
+                if split_core and name == "coretests":
+                    print(f"{target} {name} group {index}: {len(rows)} outcomes match LLVM", flush=True)
+        if filtered != skipped:
+            raise RuntimeError(f"unexpected filtered count for {name}: {filtered}")
+        if extended:
+            count = {"coretests": 3045, "alloctests": 1502}[name]
+            if len(combined) + skipped != count or len(set(test for test, _ in combined)) != len(combined):
+                raise RuntimeError(f"unexpected or duplicate entries for {name}: {len(combined)} + {skipped}")
+        if extended and name == "coretests" and build_std:
+            if not all((case, "ok") in combined for case in MAX_UNIT_CASES):
+                raise RuntimeError("missing maximal unit-slice cases")
+        passed = library_tests["expected_count"](combined, "ok")
+        print(f"{target} {name} matches LLVM: {passed} passed, {len(combined) - passed} ignored, {skipped} filtered",
+              flush=True)
 
 
 if __name__ == "__main__":
@@ -155,8 +185,11 @@ if __name__ == "__main__":
                         help="include sort and select_nth_unstable stress cases (implies --extended)")
     parser.add_argument("--build-std", action="store_true",
                         help="rebuild the staged standard library and include maximal unit slices (implies --extended)")
+    parser.add_argument("--split-core", action="store_true",
+                        help="compile core modules in five serial groups to reduce memory use (implies --extended)")
     parser.add_argument("--suite", action="append", choices=MODULES)
     opts = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         compare(opts.plugin.resolve(strict=True), opts.arch, Path(tmp),
-                opts.extended or opts.stress or opts.build_std, opts.stress, opts.build_std, opts.suite or MODULES)
+                opts.extended or opts.stress or opts.build_std or opts.split_core,
+                opts.stress, opts.build_std, opts.suite or MODULES, opts.split_core)

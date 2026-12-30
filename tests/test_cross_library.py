@@ -1,6 +1,8 @@
 """Verify which upstream cases each cross-target mode selects."""
 from pathlib import Path
+import re
 import runpy
+import tempfile
 import unittest
 
 
@@ -27,3 +29,21 @@ class CrossLibrary(unittest.TestCase):
     def test_alloc_stress_includes_both_sorts(self):
         self.assertEqual(filters("alloctests", True, False, False), (["--skip", "sort::"], 438))
         self.assertEqual(filters("alloctests", True, True, False), ([], 0))
+
+    def test_core_groups_keep_each_module_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / "coretests/tests/lib.rs"
+            lib.parent.mkdir(parents=True)
+            modules = ["slice", "aa", "bb", "iter", "cc", "num", "dd"]
+            src = "#![feature(test)]\n" + "".join(f"mod {name};\n" for name in modules)
+            lib.write_text(src)
+            self.assertEqual(list(RUNNER["batches"](root, False)), [None])
+            self.assertEqual(lib.read_text(), src)
+            seen = []
+            for _ in RUNNER["batches"](root, True):
+                self.assertTrue(lib.read_text().startswith("#![feature(test)]"))
+                seen.append(re.findall(r"^mod (\w+);$", lib.read_text(), re.M))
+            self.assertEqual(seen, [["num"], ["iter"], ["slice"], ["aa", "cc"], ["bb", "dd"]])
+            self.assertCountEqual(sum(seen, []), modules)
+            self.assertEqual(lib.read_text(), src)
