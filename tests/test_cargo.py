@@ -101,6 +101,67 @@ class WrapperTests(unittest.TestCase):
                 with self.subTest(bad=bad), self.assertRaises(API["Error"]):
                     API["expand_config_files"](["--config", str(file)], False)
 
+    def test_target_predicate_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "targets.toml"
+            for expr in ("cfg(unix)", 'cfg(all(target_os = "linux", target_arch = "x86_64"))'):
+                for field in ("rustflags", "rustdocflags"):
+                    key = f"target.'{expr}'.{field}"
+                    for flags in ("--cfg probe", ["--cfg", "probe"]):
+                        setting = key + "=" + json.dumps(flags)
+                        self.assertTrue(API["inline_config_allowed"](setting))
+                        config.write_text(setting)
+                        expanded = API["expand_config_files"](["--config", str(config)], False)
+                        self.assertEqual(expanded, ["--config=target." + json.dumps(expr) +
+                                                    "." + field + "=" + json.dumps(flags)])
+                    for flags in (["@file"], ["--cfg=ok", "-Zcodegen-backend=other"]):
+                        setting = key + "=" + json.dumps(flags)
+                        self.assertFalse(API["inline_config_allowed"](setting))
+                        config.write_text(setting)
+                        with self.assertRaises(API["Error"]):
+                            API["expand_config_files"](["--config", str(config)], False)
+                self.assertTrue(API["inline_config_allowed"](f"target.'{expr}'.runner='program'"))
+
+    def test_target_cfg_rustflags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "targets.toml"
+            for triple in (TRIPLE, *API["CROSS_LINKERS"]):
+                for quoted in (f"'{triple}'", json.dumps(triple)):
+                    key = f"target.{quoted}.rustflags"
+                    self.assertTrue(API["inline_config_allowed"](key + '=["--cfg=probe"]'))
+                    self.assertFalse(API["inline_config_allowed"](key + '=["-Zcodegen-backend=other"]'))
+                key = f"target.{triple}.rustflags"
+                for value in ("--cfg probe", ["--cfg", "probe", "--check-cfg=cfg(probe)"]):
+                    assignment = key + "=" + json.dumps(value)
+                    config.write_text(assignment)
+                    self.assertEqual(API["expand_config_files"](["--config", str(config)], False),
+                                     ["--config=" + assignment])
+                for bad in (["--cfg", "@file"], ["--cfg=ok", "-Clto"], ["-Zcodegen-backend=other"],
+                            ["--cfg", "ok\x1f-Zbad"], ["--check-cfg"]):
+                    assignment = key + "=" + json.dumps(bad)
+                    config.write_text(assignment)
+                    self.assertFalse(API["inline_config_allowed"](assignment))
+                    with self.assertRaises(API["Error"]):
+                        API["expand_config_files"](["--config", str(config)], False)
+            self.assertFalse(API["inline_config_allowed"]('target.unknown.rustflags=["--cfg=probe"]'))
+
+    def test_docsrs_flag_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "docs.toml"
+            for key in ("build.rustdocflags", f"target.{TRIPLE}.rustdocflags"):
+                for flags in ("--cfg=docsrs", ["--cfg", "docsrs", "--check-cfg", "cfg(docsrs)"]):
+                    assignment = key + "=" + json.dumps(flags)
+                    config.write_text(assignment)
+                    self.assertEqual(API["expand_config_files"](["--config", str(config)], False),
+                                     ["--config=" + assignment])
+                for bad in ("-Zcodegen-backend=other", "--test-builder=other", "@file"):
+                    setting = key + "=" + json.dumps(["--cfg=docsrs", bad])
+                    self.assertFalse(API["inline_config_allowed"](setting))
+                    config.write_text(setting)
+                    with self.assertRaises(API["Error"]):
+                        API["expand_config_files"](["--config", str(config)], False)
+            self.assertFalse(API["inline_config_allowed"]('target.other.rustdocflags=["--cfg=docsrs"]'))
+
     def test_explicit_hosted_config_still_reaches_cargo(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "extra.toml"

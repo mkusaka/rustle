@@ -328,6 +328,8 @@ For terminal output, use `term.color`, `term.quiet`, `term.verbose`,
 For conditional compilation, pass `--cfg` and `--check-cfg` in `build.rustflags`,
 `build.rustdocflags` or the corresponding `target.<triple>` keys. For example,
 `cargo rustle run --config 'build.rustflags=["--cfg","project_ci","--check-cfg=cfg(project_ci)"]'`.
+A supported target triple can also be quoted, as in
+`target."x86_64-unknown-linux-gnu".rustflags=["--cfg=project_ci"]`.
 These overrides accept strings and argument arrays. Use a TOML array when
 a single argument contains spaces. Cargo merges the settings and applies
 its usual environment and target-specific precedence. With `-Zprofile-rustflags`,

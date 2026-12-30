@@ -193,7 +193,9 @@ fn conditional_target(text: &str) -> bool {
 fn allowed(text: &str) -> bool {
     // An equals sign inside the quoted predicate belongs to the key. Let
     // TOML identify the one setting and Cargo evaluate the predicate.
-    if conditional_target(text.trim_start()) {
+    if text.split_once('.').is_some_and(|(first, rest)| {
+        first.trim() == "target" && rest.trim_start().starts_with(['\'', '"'])
+    }) {
         if text.contains(['\n', '\r', '#', '{', '}']) {
             return false;
         }
@@ -206,8 +208,9 @@ fn allowed(text: &str) -> bool {
         return table.len() == 1
             && targets.len() == 1
             && targets.iter().all(|(key, value)| {
-                key.starts_with("cfg(")
-                    && key.ends_with(')')
+                ((key.starts_with("cfg(") && key.ends_with(')'))
+                    || key == crate::TARGET
+                    || crate::cross_linker(key).is_some())
                     && !key.contains(char::is_control)
                     && value.as_table().is_some_and(|fields| {
                         fields.len() == 1
@@ -582,6 +585,72 @@ mod tests {
             r#"build.rustflags=[1]"#,
         ] {
             assert!(!super::allowed(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn quoted_target_flags() -> crate::Result<()> {
+        assert!(super::allowed(&format!(
+            r#"target."{}".rustflags=["--cfg=probe"]"#,
+            crate::TARGET
+        )));
+        assert!(!super::allowed(
+            r#"target."unknown".rustflags=["--cfg=probe"]"#
+        ));
+        let assignment = r#"target.'cfg(target_os = "linux")'.rustflags=["--cfg=linux_ci"]"#;
+        assert!(super::allowed(assignment));
+        let mut args = Vec::new();
+        super::collect_settings(
+            &toml::from_str(assignment)?,
+            "",
+            std::path::Path::new("."),
+            &mut args,
+        )?;
+        let overrides = super::overrides(&args)?;
+        assert_eq!(overrides.len(), 1);
+        super::validate(&overrides)?;
+        assert!(super::allowed(
+            r#"target."cfg(unix)".rustdocflags="--cfg docsrs""#
+        ));
+        for invalid in [
+            r#"target.'cfg(unix)'.rustflags=["--cfg=ok", "-Zcodegen-backend=other"]"#,
+            r#"target.'cfg(unix)'.rustdocflags=["@args"]"#,
+            r#"target.'cfg(unix)'.runner=[]"#,
+            r#"target.'cfg(unix)'.rustflags.extra=["--cfg=ok"]"#,
+            r#"target.'cfg(unix)'={rustflags=["--cfg=ok"],runner="program"}"#,
+        ] {
+            assert!(!super::allowed(invalid));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn target_rustflags_only() {
+        for target in [crate::TARGET, crate::ARM64, crate::RV64] {
+            let key = format!("target.{target}.rustflags");
+            assert!(super::allowed(&format!(r#"{key}=["--cfg=probe"]"#)));
+            assert!(!super::allowed(&format!(
+                r#"{key}=["--cfg=probe", "-Zcodegen-backend=other"]"#
+            )));
+        }
+        assert!(!super::allowed(
+            r#"target.unknown.rustflags=["--cfg=probe"]"#
+        ));
+    }
+
+    #[test]
+    fn docsrs_cfg_only() {
+        for key in [
+            "build.rustdocflags".to_owned(),
+            format!("target.{}.rustdocflags", crate::TARGET),
+        ] {
+            assert!(super::allowed(&format!(r#"{key}=["--cfg", "docsrs"]"#)));
+            assert!(super::allowed(&format!(r#"{key}="--cfg=docsrs""#)));
+            for bad in ["-Zcodegen-backend=other", "--test-builder=other", "@file"] {
+                assert!(!super::allowed(&format!(
+                    r#"{key}=["--cfg=docsrs","{bad}"]"#
+                )));
+            }
         }
     }
 

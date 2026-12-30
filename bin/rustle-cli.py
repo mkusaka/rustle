@@ -268,7 +268,7 @@ def conditional_target(text):
 
 def inline_config_allowed(text, *, targets_only=False):
     # The first '=' can be inside Cargo's quoted target predicate.
-    if conditional_target(text.lstrip()):
+    if re.match(r"^[ \t]*target[ \t]*\.[ \t]*['\"]", text):
         import tomllib
         if any(c in text for c in "\n\r#{}"):
             return False
@@ -280,7 +280,7 @@ def inline_config_allowed(text, *, targets_only=False):
         if len(table) != 1 or not isinstance(targets, dict) or len(targets) != 1:
             return False
         key, settings = next(iter(targets.items()))
-        if (not key.startswith("cfg(") or not key.endswith(")") or
+        if (not ((key.startswith("cfg(") and key.endswith(")")) or key in (TARGET, *CROSS_LINKERS)) or
                 any(ord(c) < 32 or 127 <= ord(c) < 160 for c in key) or
                 not isinstance(settings, dict) or len(settings) != 1):
             return False
