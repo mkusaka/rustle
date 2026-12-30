@@ -81,6 +81,17 @@ class WrapperTests(unittest.TestCase):
                 with self.assertRaisesRegex(API["Error"], "mismatch"):
                     API["configure"]({"RUSTLE_BACKEND": str(plugin)})
 
+    def test_inner_config_replaces_outer_group(self):
+        prefix = ["--config", "missing.toml", "--offline", "--config=build.jobs=1"]
+        for command in ("run", "metadata", "build", "rustdoc"):
+            args = [*prefix, command, "--config", "inner.toml", "--", "--config=child"]
+            API["cargo_globals"](args)
+            self.assertEqual(args, [command, "--offline", "--config", "inner.toml", "--", "--config=child"])
+        for command in ("run", "rustc", "rustdoc"):
+            args = [*prefix, command, "input", "--config=child"]
+            API["cargo_globals"](args)
+            self.assertEqual(args, [command, *prefix, "input", "--config=child"])
+
     def test_global_config_snapshot_and_child_arguments(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

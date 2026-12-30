@@ -733,6 +733,13 @@ To pass Cargo options after the command, use `cargo rustle run -Zscript -m tool.
 or `cargo rustle test -Zscript -m tool.rs`. Cargo supplies the script's
 cache directories, even when the file sits inside another workspace.
 
+Keep repeated `--config` options on the same side of a Cargo built-in.
+For example, `cargo +rustle --config ci.toml run --config build.jobs=2`
+uses only `build.jobs=2`. Use
+`cargo +rustle run --config ci.toml --config build.jobs=2` to apply both.
+Cargo expands aliases such as `r` differently and retains both groups.
+Program arguments named `--config` do not affect the build.
+
 For final artifacts Cargo uses `--target-dir`, then `CARGO_TARGET_DIR`,
 then `--config build.target-dir=...`, `CARGO_BUILD_TARGET_DIR`, and config
 files in that order.

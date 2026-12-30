@@ -1,4 +1,4 @@
-"""Check named Darwin half-precision variadic arguments against the pinned LLVM backend."""
+"""Check named Darwin half- and quad-precision variadic arguments against the pinned LLVM backend."""
 from itertools import product
 import os
 from pathlib import Path
@@ -11,22 +11,25 @@ helpers = runpy.run_path(str(Path(__file__).with_name("test-aarch64-valist.py"))
 mixed = helpers["mixed"]
 FIRST = 0x8134
 HALF = 0x7e52
+QUADS = [0xffff80000000123456789abc12348134, 0x7fff9876abcd12345678901234567e52]
 DOUBLE = 0x7ff8000011223344
 LAST = 0xfff8000055667788
 
 
 def fixture():
-    src = ["#![feature(f16)]\n" + helpers["PRELUDE"] + """
+    src = ["#![feature(f16, f128)]\n" + helpers["PRELUDE"] + """
 #[lang = "f16b"]
 #[repr(transparent)]
 pub struct BFloat(u16);
 impl Copy for BFloat {}
 impl Copy for f16 {}
+impl Copy for f128 {}
 """]
     cases = []
     # Nine through thirteen named values cross both the register boundary
     # and an eight-byte alignment boundary before the unnamed arguments.
-    for n, ty in product((1, 7, 8, 9, 10, 11, 12, 13), ("f16", "BFloat")):
+    for n, ty in product((1, 7, 8, 9, 10, 11, 12, 13), ("f16", "BFloat", "f128")):
+        inputs = QUADS if ty == "f128" else [FIRST, HALF]
         key = f"{ty}_{n}"
         sig = ", ".join(f"p{i}: {ty}" for i in range(n))
         actuals = ", ".join(["first"] * (n - 1) + ["h", "d", "word", "last"])
@@ -39,7 +42,7 @@ pub unsafe extern "C" fn send_{key}_{result}(
 """)
         reads = ""
         for index, (result, expected) in enumerate([
-            (ty, HALF), ("f64", DOUBLE), ("u64", mixed["LAST"]), ("f64", LAST),
+            (ty, inputs[1]), ("f64", DOUBLE), ("u64", mixed["LAST"]), ("f64", LAST),
         ]):
             value = f"p{n - 1}"
             if index:
@@ -52,7 +55,8 @@ pub unsafe extern "C" fn {recv}({sig}, mut ap: ...) -> {result} {{
     {reads} {value}
 }}
 """)
-            cases.append((f"send_{key}_{result}", recv, "f16" if result == ty else result, expected))
+            register = "f16" if result == "BFloat" else result
+            cases.append((f"send_{key}_{result}", recv, inputs + [DOUBLE, LAST], register, expected))
     return "\n".join(src).encode(), cases
 
 
@@ -85,12 +89,12 @@ def main(compiler, plugin):
         rustle = mixed["compile_code"](compiler, objdump, target, plugin, source)
         for label, sender, receiver in (("control", stock, stock), ("send", rustle, stock),
                                         ("receive", stock, rustle)):
-            for send, recv, result, expected in cases:
-                actual = mixed["execute"](sender[send], receiver[recv], [FIRST, HALF, DOUBLE, LAST], result)
+            for send, recv, inputs, result, expected in cases:
+                actual = mixed["execute"](sender[send], receiver[recv], inputs, result)
                 if actual != expected:
                     raise AssertionError((target, label, recv, hex(expected), hex(actual)))
         check_unnamed(compiler, plugin, target)
-        print(f"{target}: {len(cases)} controls and {2 * len(cases)} mixed variadic half calls passed")
+        print(f"{target}: {len(cases)} controls and {2 * len(cases)} mixed variadic half/quad calls passed")
 
 
 if __name__ == "__main__":

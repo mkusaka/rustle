@@ -44,7 +44,7 @@ path.write_text(head + """
                                 || p.value_type.is_vector())
                             && crate::rustle_aarch64_fp_abi(fx.tcx.sess))
                         // rustle_va_supported already checked that vector
-                        // carriers belong to a named homogeneous record.
+                        // carriers come from a named short vector or HVA.
                         || (!apple && !windows && (matches!(p.value_type, types::F16 | types::F128)
                             || p.value_type.is_vector()))))
                 {

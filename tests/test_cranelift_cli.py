@@ -3377,6 +3377,20 @@ panic="immediate-abort"
                     self.assertIn("invalid UTF-8", invalid.stderr)
                     self.assertNotIn("panicked", invalid.stderr)
 
+    def test_separate_cargo_config_groups(self):
+        self.require_clif()
+        (self.root / "src/main.rs").write_text(
+            '#![allow(unexpected_cfgs)] fn main() { println!("{}", cfg!(outer)); }')
+        outer = "--config=build.rustflags=['--cfg=outer']"
+        inner = "--config=build.jobs=1"
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                for args, expected in (([outer, "run", inner], "false"),
+                                       ([outer, "r", inner], "true"),
+                                       ([outer, "run", "--", inner], "true")):
+                    result = self.invoke(*args, RUSTLE_PYTHON=item)
+                    self.assertEqual(result.stdout.strip(), expected)
+
     def test_globals_before_build_command(self):
         self.require_clif()
         (self.root / "src/main.rs").write_text(

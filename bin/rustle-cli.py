@@ -2136,7 +2136,7 @@ def build_alias(name, directory):
 
 
 def cargo_globals(args, *, changed=None):
-    # Move only the subcommand. Leave program arguments after it intact.
+    # Leave application and compiler arguments after the subcommand intact.
     flags = enumerate(args)
     for index, arg in flags:
         # Expand only outer short options. Keep -C paths and -Z values intact.
@@ -2173,7 +2173,19 @@ def cargo_globals(args, *, changed=None):
                              "fetch", "generate-lockfile", "info", "config", "read-manifest",
                              "verify-project", "new", "init", "add", "remove", "update", "uninstall"):
             if index:
+                # Cargo's built-ins use the inner --config group instead of the
+                # outer one. Aliases and external subcommands keep both.
                 args.insert(0, args.pop(index))
+                if arg not in ("watch", "clippy") and any(
+                        flag.partition("=")[0] == "--config" for flag in split_arguments(arg, args[index + 1:])[0]):
+                    prefix = iter(args[1:index + 1])
+                    kept = []
+                    for flag in prefix:
+                        if flag == "--config":
+                            next(prefix)
+                        elif not flag.startswith("--config="):
+                            kept.append(flag)
+                    args[1:index + 1] = kept
         elif index and arg == "nextest":
             pos = nextest_position(args[index + 1:])
             if pos is None:

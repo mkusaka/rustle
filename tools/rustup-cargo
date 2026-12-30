@@ -221,6 +221,20 @@ case "${1:-}" in
     build|check|fix|clippy|doc|run|test|watch|bench|install|package|report|rustc|rustdoc|nextest)
         action=("$1")
         shift
+        # The planner knows where implicit run and compiler arguments start.
+        # Keep both groups in place until it can resolve --config precedence.
+        if [[ ${action[0]} != nextest ]]; then
+            for flag in "${globals[@]}"; do
+                [[ $flag == --config=* ]] || continue
+                for option in "$@"; do
+                    [[ $option == -- ]] && break
+                    if [[ $option == --config || $option == --config=* ]]; then
+                        exec "$product/cargo-rustle" rustle "${globals[@]}" "${action[@]}" "$@"
+                    fi
+                done
+                break
+            done
+        fi
         if [[ ${action[0]} == nextest && ${#globals[@]} -gt 0 ]]; then
             # nextest accepts Cargo build flags only after its own subcommand.
             # Keep any leading nextest option values with their options.

@@ -390,6 +390,7 @@ python3 tools/test-aarch64-va-wide.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-quad.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-half.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-hfa.py "$root/bin/rustc" "$plugin"
+python3 tools/test-aarch64-va-simd.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-hfa-cross.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-forward.py "$root/bin/rustc" "$plugin"
 # GNU AArch64 binutils must be on PATH for the linked atomic probe.
@@ -436,10 +437,11 @@ probe adds 396 argument layouts for integer records, indirect records
 and 128-bit integers, with 924 mixed-compiler round trips and 462
 controls. Reading aggregates directly through va_arg remains untested.
 
-On macOS and the iOS simulator the half-precision probe checks named
-`f16` and bfloat16 arguments on either side of the eight-register limit.
+On macOS and the iOS simulator the half- and quad-precision probe checks
+named `f16`, bfloat16 and `f128` arguments on either side of the
+eight-register limit.
 It follows them with two doubles and an intervening integer through
-`va_arg`. Each target runs 128 mixed-compiler calls and 64 LLVM controls.
+`va_arg`. Each target runs 192 mixed-compiler calls and 96 LLVM controls.
 Unnamed half-precision arguments remain unsupported on Darwin.
 
 The quad-precision probe uses eleven AArch64 targets. It checks
@@ -460,6 +462,12 @@ vectors. The scalar prefix tests spilling the vector record as a unit.
 The variadic receivers read a double and an integer with `va_arg`.
 Darwin keeps unnamed `f128` values and vector records unsupported.
 These probes execute under emulation.
+
+The variadic SIMD probe checks named 64- and 128-bit vectors of `u8`,
+`u32` and `f32` on GNU/Linux, musl Linux, FreeBSD, macOS and the iOS
+simulator. It reads the final vector and two unnamed scalars after
+one, seven, eight, nine or ten named vectors. Each target runs 180 LLVM
+controls and 360 mixed calls at each of O0 and O3.
 
 The cross-platform HFA probe checks named and unnamed records of
 one to four f32 or f64 fields. It compares every field's NaN payload
@@ -715,6 +723,15 @@ slots after the eight Rust ABI floating-point registers fill. C ABI
 cases include `f16` overflow with an indirect result, a 16-byte-aligned
 `f128` after nine integer arguments, and a variadic callee with named
 `f16` and `f128` parameters followed by two unnamed integer arguments.
+
+The [aggregate probe](../tools/test-riscv64-aggregate.py) exercises 260
+signatures by direct call and through a function pointer. It covers Rust
+and C calling conventions with naturally aligned and packed scalar pairs,
+ten SIMD shapes, and a trailing 128-bit value. Each callee checks the
+argument and the values after it. The caller checks the returned value.
+All four backend combinations at levels 0 and 3 give 4,160 calls. These
+tests compare the pinned compiler's ABI for SIMD types across Rust crates
+without assuming a stable C representation.
 
 The Cargo probe builds core and alloc for GNU Linux, links a static
 library with GNU ld and runs 28 sorting cases and four `VaList` cases

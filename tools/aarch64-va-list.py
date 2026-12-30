@@ -114,9 +114,16 @@ fn rustle_va_supported<'tcx>(
     fixed: bool,
 ) -> bool {
     match arg.mode {
-        // Only a named homogeneous record may introduce vector
-        // carriers into the flattened ELF or Darwin variadic signature.
-        PassMode::Direct(_) => !arg.get_abi_param(tcx).iter().any(|p| p.value_type.is_vector()),
+        // Only named short vectors use the ordinary FP bank. Unnamed
+        // vectors and Windows variadic calls still require other layouts.
+        PassMode::Direct(_) => arg.get_abi_param(tcx).iter().all(|p| {
+            let ty = p.value_type;
+            !ty.is_vector() || (fixed && !tcx.sess.target.is_like_windows
+                && matches!(ty.bytes(), 8 | 16)
+                && arg.layout.size.bytes() == u64::from(ty.bytes())
+                && arg.layout.align.bytes() == u64::from(ty.bytes())
+                && crate::rustle_aarch64_fp_abi(tcx.sess))
+        }),
         PassMode::Ignore => true,
         PassMode::Cast { .. } | PassMode::Indirect { .. } => {
             let params = arg.get_abi_param(tcx);
@@ -183,6 +190,7 @@ fn rustle_aarch64_va_layout(fx: &FunctionCx<'_, '_, '_>) -> (usize, usize, i64) 
             }
             let bank = match ty {
                 types::F32 | types::F64 => &mut fp,
+                ty if ty.is_vector() => &mut fp,
                 types::F16 | types::F128 if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => &mut fp,
                 types::F16 | types::F128 if !fx.tcx.sess.target.is_like_darwin => &mut fp,
                 types::I8 | types::I16 | types::I32 | types::I64 => &mut gp,

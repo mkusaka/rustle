@@ -1481,8 +1481,29 @@ fn resolve_alias(
     }
 }
 
-// Cargo accepts global flags before the subcommand. Move only that action
-// so option values and the full argument tail keep their original order.
+// On a built-in command Cargo uses only the inner --config group if
+// both groups are present. An alias is expanded before that distinction,
+// and application and compiler arguments do not participate.
+fn has_inner_config(command: &str, args: &[OsString]) -> bool {
+    if matches!(command, "clippy" | "watch") {
+        return false;
+    }
+    let end = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let flags = &args[..end];
+    let end = match command {
+        "run" => run_argument_start(flags, false),
+        "rustc" | "rustdoc" => run_argument_start(flags, true),
+        _ => flags.len(),
+    };
+    flags[..end]
+        .iter()
+        .any(|arg| arg == "--config" || arg.as_encoded_bytes().starts_with(b"--config="))
+}
+
+// Move the action first without changing the order of the remaining options.
 fn cargo_globals(args: &mut Vec<OsString>) -> Result<Option<OsString>> {
     let mut directory = None;
     let offset = usize::from(args.first().is_some_and(|a| a == "rustle"));
@@ -1547,6 +1568,19 @@ fn cargo_globals(args: &mut Vec<OsString>) -> Result<Option<OsString>> {
             | "locate-project" | "tree" | "pkgid" | "vendor" | "fetch" | "generate-lockfile"
             | "info" | "config" | "read-manifest" | "verify-project" | "new" | "init" | "add"
             | "remove" | "update" | "uninstall" => {
+                if index > offset && has_inner_config(arg, &args[index + 1..]) {
+                    // Only complete --config pairs can reach this point.
+                    let outer_end = index;
+                    for i in (offset..outer_end).rev() {
+                        if args[i] == "--config" {
+                            args.drain(i..i + 2);
+                            index -= 2;
+                        } else if args[i].as_encoded_bytes().starts_with(b"--config=") {
+                            args.remove(i);
+                            index -= 1;
+                        }
+                    }
+                }
                 args[offset..=index].rotate_right(1);
                 return Ok(directory);
             }
@@ -2826,6 +2860,33 @@ mod tests {
                 ]
                 .map(OsString::from)
             );
+        }
+    }
+
+    #[test]
+    fn config_groups_respect_action_and_argument_boundaries() {
+        use std::ffi::OsString;
+        for (command, inner, drop_outer) in [
+            ("run", &["--config=build.jobs=1"][..], true),
+            ("metadata", &["--config", "build.jobs=1"][..], true),
+            ("run", &["input", "--config=child"][..], false),
+            (
+                "rustc",
+                &["--bin", "demo", "input", "--config=child"][..],
+                false,
+            ),
+            ("test", &["--", "--config=child"][..], false),
+            ("watch", &["--config=build.jobs=1"][..], false),
+        ] {
+            let prefix = ["--config", "first.toml", "-v", "--config=second.toml"];
+            let mut args = [prefix.as_slice(), &[command], inner]
+                .concat()
+                .into_iter()
+                .map(OsString::from)
+                .collect::<Vec<_>>();
+            super::cargo_globals(&mut args).unwrap();
+            let expected = if drop_outer { &["-v"][..] } else { &prefix[..] };
+            assert_eq!(args, [&[command][..], expected, inner].concat());
         }
     }
 

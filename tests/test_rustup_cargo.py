@@ -224,6 +224,11 @@ echo 'alias."ci.check.rs" = ["check", "--locked"]'
                 self.assertIn("Missing value", result.stderr)
                 self.assertFalse(result.stdout)
 
+    def test_separate_cargo_config_groups(self):
+        for args in (["run", "--config", "inner.toml"], ["run", "input", "--config=child"]):
+            self.assertEqual(self.invoke("--config", "outer.toml", *args),
+                             ["cargo-rustle", "rustle", "--config=outer.toml", *args])
+
     def test_child_directory_and_config_flags(self):
         tail = ["--", "--target-dir", "child", "--artifact-dir=child", "--config", "build.jobs=2"]
         for command in ("test", "bench", "rustc", "nextest run", "nextest list"):
