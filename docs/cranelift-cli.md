@@ -363,9 +363,11 @@ For workspace builds, checks, runs, tests, benches, documentation,
 package verification, `fix` and `clippy`, Rustle follows Cargo's default
 members, `-p`, `--workspace` and `--exclude`.
 A workspace can build a host tool and an ARM64 binary in one invocation.
-For target selection, Rustle matches member names, full versions such as
-`-p guest@0.1.0` and exact IDs from `cargo pkgid` against Cargo metadata
-without dependencies. Globs, partial versions and other complex
+For target selection, Rustle matches member names, versions and exact
+IDs from `cargo pkgid` against Cargo metadata without dependencies.
+For a member at version `0.1.0`, `-p guest@0`, `-p guest@0.1` and
+`-p guest@0.1.0` all match. Use the full version when it includes a
+pre-release tag or build metadata. Globs and other complex
 specifications use Cargo's unstable unit graph when per-package target
 selection is active.
 
@@ -490,6 +492,10 @@ To inspect Rust v0 symbol names, including otherwise unused public
 functions, use
 `build.rustflags=["-Csymbol-mangling-version=v0","-Clink-dead-code=yes","-Cstrip=none"]`.
 Keeping unused code can increase binary size.
+
+Codegen option names accept hyphens or underscores. For example,
+`-Cdebug_assertions=no` and `-Cdebug-assertions=no` have the same effect.
+Rustle leaves option values unchanged.
 
 To emit debug information in separate files on a backend with split DWARF
 support, use `build.rustflags=["-g","-Csplit-debuginfo=unpacked","-Cstrip=none"]`.
@@ -645,9 +651,8 @@ To restrict unstable Cargo and Rust features in CI, pass
 `allow-features` in the `[unstable]` table of a configuration file.
 An empty array denies all unstable features. Include `unstable-options`
 when requesting Cargo's experimental options or a unit graph. In a
-workspace using `per-package-target`, select an exact member name or
-full version to avoid a unit graph for target selection. For example,
-`-p guest@0.1.0` can use metadata alone when the package version matches.
+workspace using `per-package-target`, use the member name, matching version
+or exact package ID to avoid a unit graph for target selection.
 
 If an offline vendor directory omits dev-dependencies, use
 `cargo rustle build --offline -Zavoid-dev-deps` or
@@ -2211,9 +2216,10 @@ dependency inherits paths from an external workspace, watch asks Cargo to
 resolve them through `metadata --no-deps` and tracks the workspace manifest.
 Each watch plan reuses the query for other members of the same workspace.
 
-Watch also tracks package-relative files named by `lib.path` and
-`package.build`, skipping paths containing `..` without scanning the entire
-parent directory. Editing a tracked manifest refreshes the watch list.
+Watch also tracks package-relative files named by `lib.path`, `package.build`
+and the `path` field of each `[[bin]]` entry. This covers binary artifact
+dependencies used with `-Zbindeps`. Rustle skips paths containing `..`
+and does not scan the entire parent directory. Editing a tracked manifest refreshes the watch list.
 If Cargo cannot parse the edited manifest, watch
 reports the error and waits for another edit.
 

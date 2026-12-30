@@ -40,12 +40,19 @@ def vectors(windows=False):
             # Consecutive narrow floating vectors test the stack stride.
             prefix = range(7, 14)
         if windows:
-            # The Windows save area can only be walked as a contiguous
-            # list when all named vectors remain in SIMD registers.
+            # Until all GPRs are used, keep the named vectors in registers.
             prefix = (1, 7, 8) if elt in ("u8", "u32", "f32", "f128") else (8,)
             if width < 64:
                 prefix = (1, 8)
-        for gp, fp in product((0, 7, 9) if windows else (7, 9), prefix):
+        prefixes = list(product((0, 7, 9) if windows else (7, 9), prefix))
+        if windows and (elt, width) in (
+            ("f128", 128), ("u8", 128), ("u8", 64), ("f16", 32),
+            ("f32", 32), ("u64", 64), ("u8", 8), ("f64", 64),
+        ):
+            # Include odd spills before a 128-bit vector and adjacent spills
+            # of narrow vectors. Check both the value and the next va_arg.
+            prefixes.extend(product((8, 9, 10), (9, 10, 11)))
+        for gp, fp in prefixes:
             key = f"{ty}_{gp}_{fp}"
             fields = [f"g{i}:u64" for i in range(gp)] + [f"f{i}:{ty}" for i in range(fp)]
             inputs = ["word"] * gp + ["first"] * (fp - 1) + ["value", "tail", "last"]
@@ -122,6 +129,12 @@ impl Copy for V {{}}
             (["V"] * 9, ["v"] * 9 + ["word"]),
             (["f128"] + ["V"] * 8, ["0.0"] + ["v"] * 8 + ["word"]),
         ]
+        if elt == "f128":
+            # A later integer cannot repair an earlier spill into va_list.
+            invalid += [
+                (["u64"] * 7 + ["V"] * 9 + ["u64"], ["word"] * 7 + ["v"] * 9 + ["word", "word"]),
+                (["u64"] * 8 + ["V"] * 7 + ["Pair"], ["word"] * 8 + ["v"] * 7 + ["Pair(v, v)", "word"]),
+            ]
         if count * int(elt[1:]) >= 64:
             invalid += [
                 (["u64"], ["word", "Pair(v, v)"]),

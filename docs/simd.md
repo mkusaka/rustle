@@ -354,8 +354,9 @@ vectors occupy eight-byte stack slots.
 The [variadic probe](../tools/test-aarch64-va-simd.py) covers one-lane
 128-bit SIMD arguments. A named `i128` or `u128` vector uses a pair of
 general-purpose registers or an aligned stack slot. A named `f128`
-vector uses a SIMD register. Windows ARM64 rejects named vectors that
-would exceed the eight SIMD registers.
+vector occupies one SIMD register. Windows ARM64 allows additional
+named vectors on the stack after both register banks fill, provided
+all named parameters pass directly without split integer pairs.
 
 The [cross-crate check](../tools/test-cross-simd-lanes.py) runs on
 AArch64 GNU/Linux by default. To check static musl binaries, install

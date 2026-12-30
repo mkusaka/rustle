@@ -28,7 +28,9 @@ impl Copy for f128 {}
     cases = []
     if windows:
         # Binary128 uses q0..q7 independently of f64 and integer parameters.
-        shapes = ((gp, n, "f128") for gp, n in product((0, 1, 5, 6, 7, 8, 9, 10), (1, 7, 8)))
+        shapes = [(gp, n, "f128") for gp, n in product((0, 1, 5, 6, 7, 8, 9, 10), (1, 7, 8))]
+        # Once x0..x7 are occupied, spilled quads precede the entire suffix.
+        shapes.extend((gp, n, "f128") for gp, n in product((8, 9, 10), (9, 10, 11)))
     else:
         # Nine through thirteen named values cross both the register boundary
         # and an eight-byte alignment boundary before the unnamed arguments.

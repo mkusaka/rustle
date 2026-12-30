@@ -365,6 +365,7 @@ def allowed_codegen_option(arg, target_rustflags=False):
         return name != "help" and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name) is not None
 
     key, equals, value = arg.partition("=")
+    key = key.replace("_", "-")
     if key == "symbol-mangling-version":
         return value == "v0"
     if key == "opt-level":
@@ -383,7 +384,7 @@ def allowed_codegen_option(arg, target_rustflags=False):
         return value in ("no", "off", "n")
     if key in ("link-arg", "link-args"):
         return value == "-fuse-ld=bfd"
-    if key.replace("_", "-") in ("profile-use", "profile-sample-use"):
+    if key in ("profile-use", "profile-sample-use"):
         return target_rustflags and bool(value) and not value.startswith(("@", "-"))
     if key == "panic":
         return target_rustflags and value in ("abort", "unwind")
@@ -1869,14 +1870,19 @@ def workspace_platforms(action, flags, env, metadata, targets):
         return []
 
     groups, complex_selection, glob, _ = selection_options(flags)
-    # Exact package IDs and versions need no permission for unstable-options.
+    # Cargo uniquely names each workspace member. Match version components,
+    # leaving partial pre-release and build versions to Cargo.
     if complex_selection and not glob:
         names = {}
         for package in metadata["packages"]:
             name = package["name"]
             names[package["id"]] = name
             if version := package.get("version"):
-                names[f"{name}@{version}"] = names[f"{name}:{version}"] = name
+                versions = [version]
+                if "-" not in version and "+" not in version:
+                    versions.extend((version.split(".")[0], version.rsplit(".", 1)[0]))
+                for spec in versions:
+                    names[f"{name}@{spec}"] = names[f"{name}:{spec}"] = name
         for key in ("--package", "--exclude"):
             groups[key] = {names.get(value, value) for value in groups[key]}
         complex_selection = any(c in value for values in groups.values() for value in values for c in "@:#/")
@@ -2593,8 +2599,10 @@ def dependency_sources(metadata, inputs, track=None, resolve=None, overrides=())
                             if dep.get("path") and dep.get("kind") != "dev"]
             pending.extend(inherited_paths.get(manifest, ()))
         # Watch only the named files, not their entire parent directories.
-        for section, key in (("lib", "path"), ("package", "build")):
-            settings = table.get(section)
+        entries = [(table.get("lib"), "path"), (table.get("package"), "build")]
+        if isinstance(table.get("bin"), list):
+            entries.extend((binary, "path") for binary in table["bin"])
+        for settings, key in entries:
             value = settings.get(key) if isinstance(settings, dict) else None
             if isinstance(value, str) and value and not Path(value).is_absolute() and ".." not in Path(value).parts:
                 inputs.add(directory / value)

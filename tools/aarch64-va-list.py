@@ -39,14 +39,18 @@ inject("abi/mod.rs", anchor, anchor + """
             // Count flattened GPR slots after float bitcasts and any
             // whole-record fillers. The indirect return lives in x8.
             // Scalar binary128 and short vector parameters share v0..v7,
-            // independently of the integer save area. A spilled vector
-            // would interrupt the contiguous sequence consumed by va_arg.
+            // independently of the integer save area. A spill before x7
+            // is used would interrupt the sequence consumed by va_arg.
             let params = &fx.bcx.func.signature.params;
             let simd = params.iter().filter(|p| rustle_windows_simd_slot(p.value_type)).count();
-            if simd > 8 || (simd != 0
-                && fx.fn_abi.args.iter().any(|arg| !rustle_va_supported(fx.tcx, arg, true)))
-            {
+            if simd != 0 && fx.fn_abi.args.iter().any(|arg| !rustle_va_supported(fx.tcx, arg, true)) {
                 fx.tcx.dcx().span_fatal(fx.mir.span, "unsupported Windows ARM64 fixed parameter");
+            }
+            if simd > 8 {
+                let stack = rustle_windows_va_spill(fx.tcx, fx.fn_abi).unwrap_or_else(|| {
+                    fx.tcx.dcx().span_fatal(fx.mir.span, "unsupported Windows ARM64 fixed parameter")
+                });
+                return (8, stack, false);
             }
             let mut words = 0usize;
             for p in &fx.bcx.func.signature.params {
@@ -124,6 +128,43 @@ fn rustle_windows_simd_slot(ty: Type) -> bool {
     // Remaining F32 or F64 values are SIMD carriers.
     matches!(ty, types::F32 | types::F64 | types::F128 | types::F16X2)
         || (ty.is_vector() && matches!(ty.bytes(), 8 | 16))
+}
+
+// A spilled SIMD argument is safe once all integer slots are occupied:
+// the unnamed suffix then starts on the stack, after the last named slot.
+// Limit this to direct parameters without aggregate fillers or split pairs.
+fn rustle_windows_va_spill<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    abi: &FnAbi<'tcx, Ty<'tcx>>,
+) -> Option<usize> {
+    let mut words = 0usize;
+    let mut simd = 0;
+    for arg in &abi.args[..abi.fixed_count as usize] {
+        if !matches!(arg.mode, PassMode::Direct(_)) {
+            return None;
+        }
+        let params = arg.get_abi_param(tcx);
+        let [param] = params.as_slice() else { return None };
+        let ty = param.value_type;
+        if matches!(ty, types::I8 | types::I16 | types::I32 | types::I64)
+            || (matches!(ty, types::F32 | types::F64)
+                && !matches!(arg.layout.backend_repr, BackendRepr::SimdVector { .. }))
+        {
+            words += 1;
+        } else if rustle_windows_simd_slot(ty) {
+            simd += 1;
+            if simd > 8 {
+                if words < 8 {
+                    return None;
+                }
+                let n = if ty.bytes() == 16 { 2 } else { 1 };
+                words = words.next_multiple_of(n) + n;
+            }
+        } else {
+            return None;
+        }
+    }
+    (simd > 8).then(|| words - 8)
 }
 
 fn rustle_va_supported<'tcx>(

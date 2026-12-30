@@ -38,7 +38,9 @@ def generate(arm=False):
 
 def generate_rv64():
     # The reference lists RV32 CPUs too, even for RV64. Keep only CPUs
-    # previously checked by emitting RV64 objects, and compare mapped flags.
+    # previously checked by emitting RV64 objects. Include the aggregate B
+    # feature and the two tested assembler hints. Do not inherit unsupported
+    # vector or scalar intrinsic sets from CPU defaults.
     names = """
         an-erbium andes-ax25 andes-ax45 andes-ax45mpv andes-nx45 et-soc1 generic generic-rv64
         mips-p8700 rocket-rv64 sifive-p450 sifive-p470 sifive-p550 sifive-p670 sifive-p870-d
@@ -47,7 +49,7 @@ def generate_rv64():
         syntacore-scr3-rv64 syntacore-scr4-rv64 syntacore-scr5-rv64 syntacore-scr7
         tt-ascalon-x veyron-v1 xiangshan-kunminghu xiangshan-nanhu xt-c910v2 xt-c920v2
     """.split()
-    mapped = set("zba zbb zbc zbkb zbs zcb zfa zfh zfhmin zicond".split())
+    mapped = set("b zba zbb zbc zbkb zbs zcb zfa zfh zfhmin zicond zihintntl zihintpause".split())
     rustc = ["rustc", "+nightly-2026-11-13", "--target", "riscv64gc-unknown-linux-gnu"]
     available = subprocess.check_output([*rustc, "--print", "target-cpus"], text=True)
     if set(names) - {line.split()[0] for line in available.splitlines()[1:] if line.strip()}:

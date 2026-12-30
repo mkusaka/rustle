@@ -77,6 +77,8 @@ class WorkspaceSelection(unittest.TestCase):
             data["packages"][0]["version"] = "0.1.0"
             self.assertEqual(platforms("-p", "guest@0.1.0", "--bin", "guest"), [target])
             self.assertEqual(platforms("--workspace", "--exclude=guest@0.1.0"), [host])
+            self.assertEqual(platforms("-p", "guest@0.1"), [target])
+            self.assertEqual(platforms("--workspace", "--exclude=guest:0"), [host])
             pkgid = "path+file:///example/guest#0.1.0"
             data["packages"][0]["id"] = pkgid
             self.assertEqual(platforms("--package=" + pkgid), [target])
@@ -262,6 +264,14 @@ class WorkspaceSelection(unittest.TestCase):
             self.assertTrue(allowed(f'{key}=["-Cdebuginfo=line-tables-only","-C","split-debuginfo=packed"]'))
             for bad in ("-Cdebuginfo=3", "-Csplit-debuginfo=unpacked -Cstrip=none"):
                 self.assertFalse(allowed(f'{key}=["{bad}"]'))
+
+    def test_codegen_underscore_spellings(self):
+        allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
+        for key in ("build.rustflags", "target.aarch64-unknown-linux-gnu.rustflags", "build.rustdocflags"):
+            self.assertTrue(allowed(f'{key}=["-Cdebug_assertions=no","--codegen","codegen_units=1",'
+                                    '"-C","relocation_model=pic","--codegen=force_frame_pointers=yes"]'))
+            for arg in ("target_cpu=help", "linker_features=+lld", "link_arg=-fuse-ld=lld", "codegen_units=0"):
+                self.assertFalse(allowed(f'{key}=["-C{arg}"]'))
 
     def test_profile_input_flags(self):
         allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
@@ -563,6 +573,22 @@ class WatchProfiles(unittest.TestCase):
             paths = cli["local_overrides"](app, [setting], [config])
             sources = cli["dependency_sources"]({"workspace_root": str(app)}, set(), overrides=paths)
             self.assertEqual(sources, {base / name / "src" for name in ("foo", "bar", "baz")})
+
+    def test_binary_artifact_entry_files(self):
+        cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            dep = base / "tool"
+            dep.mkdir()
+            (dep / "Cargo.toml").write_text(
+                "[[bin]]\npath='main.rs'\n[[bin]]\npath='tools/foo.rs'\n[[bin]]\npath='../other.rs'")
+            metadata = {"workspace_root": str(base / "app"),
+                        "packages": [{"dependencies": [{"path": str(dep)}]}]}
+            inputs = set()
+            cli["dependency_sources"](metadata, inputs)
+            self.assertIn(dep / "main.rs", inputs)
+            self.assertIn(dep / "tools/foo.rs", inputs)
+            self.assertNotIn(dep / "../other.rs", inputs)
 
     def test_same_package_tracks_each_target_independently(self):
         cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))

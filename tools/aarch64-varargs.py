@@ -34,11 +34,11 @@ path.write_text(head + """
                 if fn_abi.args.iter().enumerate().any(|(i, a)| {
                     !rustle_va_supported(fx.tcx, a, i < fn_abi.fixed_count as usize)
                 })
-                    || (windows && abi_params.iter().filter(|p| rustle_windows_simd_slot(p.value_type)).count() > 8)
+                    || (windows && abi_params.iter().filter(|p| rustle_windows_simd_slot(p.value_type)).count() > 8
+                        && rustle_windows_va_spill(fx.tcx, fn_abi).is_none())
                     || abi_params.iter().enumerate().any(|(i, p)| !(matches!(p.value_type,
                         types::I8 | types::I16 | types::I32 | types::I64 | types::I128 | types::F32 | types::F64)
-                        // Windows accepts named quads and vectors, including
-                        // homogeneous records, only while the SIMD bank fits.
+                        // The Windows check above also validates spill order.
                         || (windows && rustle_windows_simd_slot(p.value_type))
                         // Darwin uses the ordinary FP bank for the named
                         // prefix. Keep wide and half carriers out of the

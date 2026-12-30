@@ -589,6 +589,16 @@ fn package_list(arg: &str) -> bool {
         })
 }
 
+// Cargo uniquely names each workspace member. Match complete version
+// components, leaving partial pre-release and build versions to Cargo.
+fn member_version(actual: &str, spec: &str) -> bool {
+    actual == spec
+        || (!actual.contains(['-', '+'])
+            && actual
+                .strip_prefix(spec)
+                .is_some_and(|suffix| suffix.starts_with('.')))
+}
+
 // Resolve exact Cargo roots, including package specs, exclusions, workspace
 // default members and forced targets. An ordinary workspace needs no graph.
 fn workspace_platforms(
@@ -660,9 +670,12 @@ fn workspace_platforms(
                     .as_str()
                     .ok_or("missing Cargo package name")?;
             } else if let Some((name, version)) = spec.split_once(['@', ':'])
-                && members
-                    .iter()
-                    .any(|p| p["name"] == name && p["version"] == version)
+                && members.iter().any(|p| {
+                    p["name"] == name
+                        && p["version"]
+                            .as_str()
+                            .is_some_and(|actual| member_version(actual, version))
+                })
             {
                 *spec = name;
             }
@@ -3257,6 +3270,19 @@ mod tests {
             configured_targets(&[foreign, quoted_host], None).unwrap(),
             (true, Default::default())
         );
+    }
+
+    #[test]
+    fn member_version_components() {
+        for spec in ["1", "1.23", "1.23.4"] {
+            assert!(super::member_version("1.23.4", spec));
+        }
+        for spec in ["1.2", "1.23.", "1.23.5", "1.23.4.*"] {
+            assert!(!super::member_version("1.23.4", spec));
+        }
+        assert!(!super::member_version("1.23.4-beta", "1.23"));
+        assert!(!super::member_version("1.23.4+build", "1"));
+        assert!(super::member_version("1.23.4-beta", "1.23.4-beta"));
     }
 
     #[test]

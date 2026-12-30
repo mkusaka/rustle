@@ -139,3 +139,17 @@ inject(src / "base.rs", anchor, anchor + """
             }
         }
     }""")
+
+# These target-specific LLVM names are how the pinned core::arch exposes
+# RV64 bit operations. Emit their native leaf instructions on GNU/Linux.
+llvm = src / "intrinsics/llvm.rs"
+anchor = "    match intrinsic {"
+inject(llvm, anchor, anchor + """
+        "llvm.riscv.orc.b.i64" | "llvm.riscv.clmul.i64" | "llvm.riscv.clmulh.i64"
+        | "llvm.riscv.clmulr.i64"
+            if fx.tcx.sess.opts.target_triple.to_string() == "riscv64gc-unknown-linux-gnu" =>
+        {
+            rustle_rv64_zb(fx, intrinsic, args, ret, span);
+        }""")
+with llvm.open("a") as out:
+    out.write("\n" + Path(__file__).with_name("riscv64-zb.rs").read_text())

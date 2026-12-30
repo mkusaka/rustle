@@ -71,6 +71,7 @@ with (src / "global_asm.rs").open("a") as out:
     out.write("""
 pub(crate) const RUSTLE_RV64_ASM_EXTENSIONS: &[&str] = &[
     "zba", "zbb", "zbc", "zbkb", "zbs", "zcb", "zfa", "zfh", "zfhmin", "zicond",
+    "zihintntl", "zihintpause",
 ];
 """)
 

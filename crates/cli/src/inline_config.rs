@@ -227,7 +227,7 @@ fn allowed_codegen_option(arg: &str, target_rustflags: bool) -> bool {
     let (key, value) = arg
         .split_once('=')
         .map_or((arg, None), |(k, v)| (k, Some(v)));
-    match (key, value) {
+    match (key.replace('_', "-").as_str(), value) {
         (
             "force-frame-pointers"
             | "force-unwind-tables"
@@ -246,12 +246,7 @@ fn allowed_codegen_option(arg: &str, target_rustflags: bool) -> bool {
         ("symbol-mangling-version", Some("v0")) => true,
         ("opt-level", Some("0" | "1" | "2" | "3" | "s" | "z")) => true,
         ("codegen-units", Some(n)) => n.parse::<usize>().is_ok_and(|n| n > 0),
-        (key, Some(path))
-            if matches!(
-                key.replace('_', "-").as_str(),
-                "profile-use" | "profile-sample-use"
-            ) =>
-        {
+        ("profile-use" | "profile-sample-use", Some(path)) => {
             target_rustflags && !path.is_empty() && !path.starts_with(['@', '-'])
         }
         ("panic", Some("abort" | "unwind")) => target_rustflags,
@@ -1216,6 +1211,7 @@ mod tests {
                 r#""-Ctarget-cpu=native -C target-feature=+sse4.2,-avx""#,
                 r#""-Cforce-frame-pointers --codegen=force-unwind-tables=on""#,
                 r#""-Cdebug-assertions -Coverflow-checks=no -Copt-level=s""#,
+                r#"["-Cdebug_assertions=no","--codegen","codegen_units=1","-C","relocation_model=pic","--codegen=force_frame_pointers=yes"]"#,
                 r#""-Cprefer-dynamic -Crpath=yes""#,
                 r#""-Csymbol-mangling-version=v0 -Clink-dead-code=yes""#,
                 r#"["--codegen","symbol-mangling-version=v0","-C","link-dead-code=no"]"#,
@@ -1233,6 +1229,10 @@ mod tests {
             }
             for arg in [
                 "target-cpu=help",
+                "target_cpu=help",
+                "linker_features=+lld",
+                "link_arg=-fuse-ld=lld",
+                "codegen_units=0",
                 "force-frame-pointers=bogus",
                 "opt-level=4",
                 "prefer-dynamic=@args",

@@ -250,11 +250,8 @@ pub fn dependency_sources(
         }
         // Poll explicit entry files without scanning their parent, which
         // can contain unrelated packages or the build directory.
-        for (section, key) in [("lib", "path"), ("package", "build")] {
-            if let Some(name) = table
-                .get(section)
-                .and_then(|s| s.get(key))
-                .and_then(toml::Value::as_str)
+        let mut entry = |section: &toml::Value, key: &str| {
+            if let Some(name) = section.get(key).and_then(toml::Value::as_str)
                 && !name.is_empty()
                 && Path::new(name).components().all(|c| {
                     matches!(
@@ -264,6 +261,18 @@ pub fn dependency_sources(
                 })
             {
                 inputs.push(dir.join(name));
+            }
+        };
+        if let Some(lib) = table.get("lib") {
+            entry(lib, "path");
+        }
+        if let Some(package) = table.get("package") {
+            entry(package, "build");
+        }
+        // -Zbindeps can consume executables from outside the workspace.
+        if let Some(bins) = table.get("bin").and_then(toml::Value::as_array) {
+            for bin in bins {
+                entry(bin, "path");
             }
         }
     }
@@ -920,7 +929,7 @@ dev = { path = "../dev" }
         assert!(profiles.changed());
         fs::write(
             lib.join("Cargo.toml"),
-            "[package]\nbuild='generate.rs'\n[lib]\npath='entry.rs'",
+            "[package]\nbuild='generate.rs'\n[lib]\npath='entry.rs'\n[[bin]]\npath='tool.rs'\n[[bin]]\npath='../other.rs'",
         )?;
         assert!(files.changed());
         inputs.clear();
@@ -933,7 +942,8 @@ dev = { path = "../dev" }
             |_| None,
         );
         let mut profiles = Profiles::new(&inputs);
-        for file in ["generate.rs", "entry.rs"] {
+        assert!(!inputs.contains(&lib.join("../other.rs")));
+        for file in ["generate.rs", "entry.rs", "tool.rs"] {
             let path = lib.join(file);
             fs::write(&path, "changed")?;
             assert!(profiles.changed());

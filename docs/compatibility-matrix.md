@@ -494,14 +494,15 @@ It follows them with two doubles and an intervening integer through
 `va_arg`. Each target runs 192 mixed-compiler calls and 96 LLVM controls.
 Unnamed half-precision arguments remain unsupported on Darwin.
 
-On Windows ARM64 the same probe checks up to eight named scalar
-`f128` arguments in q0 through q7. Integers and doubles use the
-separate integer register bank. MSVC, GNU-LLVM and UWP MSVC each run
-96 LLVM controls and 192 mixed calls. A ninth named quad can interrupt
-the contiguous argument list when a call crosses from registers to
-the stack. Rustle rejects that case, unnamed quads, and variadic calls
-with half or bfloat16 parameters. The probe also checks that unsupported
-signatures produce a diagnostic and no object file.
+On Windows ARM64 the same probe checks up to eleven named scalar
+`f128` arguments. The first eight use q0 through q7. Integers and
+doubles use a separate register bank. Once x0 through x7 are occupied,
+further named quads can spill to aligned stack slots before the unnamed
+arguments. A spill while general-purpose registers remain free can
+interrupt the contiguous list read by `va_arg`. Rustle rejects that
+case, unnamed quads and variadic calls with half or bfloat16 parameters.
+MSVC, GNU-LLVM and UWP MSVC each run 132 LLVM controls and 264 mixed
+calls. Unsupported signatures produce a diagnostic and no object file.
 
 The Windows ARM64 variadic SIMD probe checks 64- and 128-bit named
 vectors on those three targets. It includes integer lanes of every
@@ -512,9 +513,13 @@ separately. Two binary16 lanes or a single binary32 lane occupy the
 low 32 bits of a SIMD register. A one-lane `f128` vector shares the
 same eight SIMD registers as scalar quads and short vectors. One-lane
 `i128` and `u128` vectors use a pair of general-purpose registers or a
-16-byte stack slot. Each target runs 651 LLVM controls and 1,302 mixed
-calls at O0 and again at O3. It checks that Rustle rejects unnamed
-vectors and any argument that would require a ninth SIMD register.
+16-byte stack slot. The probe also places nine through eleven named
+vectors after eight through ten integers, including an odd number of
+stack words before a 16-byte vector. Each target runs 867 LLVM controls
+and 1,734 mixed calls at O0 and again at O3. Rustle rejects unnamed
+vectors and SIMD spills with general-purpose registers still free.
+Spilled vectors require direct named parameters with no aggregates
+or split integer pairs.
 
 Those Windows targets also accept named homogeneous records of one
 to four quads or short vectors when all members fit in SIMD registers.
@@ -767,12 +772,23 @@ or prove that every dependency was compiled without LLVM.
 
 ### RV64 CPU selection
 
-On riscv64gc-unknown-linux-gnu, 37 CPU names emitted an identity object
-and matched the pinned compiler for the mapped subset of extensions
-(zba, zbb, zbc, zbkb, zbs, zcb, zfa, zfh, zfhmin and zicond). The
-standalone test inspects the generated instruction stream for Zbb
-`clz` with generic-rv64 and sifive-p550, including explicit feature
-overrides. Floating-point calls still require RV64G and LP64D.
+On `riscv64gc-unknown-linux-gnu`, the [CPU probe](../tools/test-riscv64-cpu.py)
+compares 37 CPU presets with the pinned compiler across thirteen cfg flags.
+Ten map to ISA settings (`zba`, `zbb`, `zbc`, `zbkb`, `zbs`, `zcb`, `zfa`,
+`zfh`, `zfhmin`, `zicond`). The aggregate `b` flag and GNU assembly hints
+`zihintntl` and `zihintpause` have no independent Cranelift switch.
+The probe executes cfg-selected code for `sifive-p450`, `sifive-s76` and
+explicit feature disables. The presets omit vector features and other
+extensions with unimplemented intrinsics. The standalone object test checks
+`clz` with `generic-rv64`, `sifive-p550` and explicit overrides.
+
+The [RV64 bit operation probe](../tools/test-riscv64-zb.py) checks
+`core::arch::riscv64::{orc_b, clmul, clmulh, clmulr}` over 512 input pairs at
+optimization levels 0 and 3. The GNU backend emits a leaf routine for
+each requested instruction and limits the ISA directive to the routine.
+Callers must ensure the CPU implements the operations they use.
+The probe runs with both function-local and global feature selection,
+then rejects a mismatched argument and result width.
 
 For integer-only LP64, `tools/test-riscv64-lp64.py` runs RV64IM and
 RV64IMAC bare-metal objects and RV64IMAC NuttX objects on a QEMU

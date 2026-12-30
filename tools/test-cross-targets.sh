@@ -130,7 +130,11 @@ TOML
         grep -Fx "$arch" stdout
         : >graphs
         REAL_CARGO="${CARGO:-cargo}" GRAPH_LOG="$PWD/graphs" CARGO="$PWD/unpaired/cargo" \
-            RUSTUP_TOOLCHAIN_SOURCE=environment "$cli" rustle check --offline -p guest@0.1
+            RUSTUP_TOOLCHAIN_SOURCE=environment "$cli" rustle check --offline -p guest@0.1 \
+                --config 'unstable.allow-features=["per-package-target"]'
+        test ! -s graphs
+        REAL_CARGO="${CARGO:-cargo}" GRAPH_LOG="$PWD/graphs" CARGO="$PWD/unpaired/cargo" \
+            RUSTUP_TOOLCHAIN_SOURCE=environment "$cli" rustle check --offline -p 'gue*'
         test "$(wc -l <graphs)" -eq 1
         : >graphs
         for mode in --list --no-verify; do
