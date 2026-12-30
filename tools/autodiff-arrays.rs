@@ -22,6 +22,31 @@ impl Cell {
     }
 }
 
+// Some optimization levels fold the range constructor to a constant
+// before inlining Iterator::next. Read fields using target layout and
+// endianness, including non-zero offsets within promoted allocations.
+fn constant_range<'tcx>(
+    fx: &FunctionCx<'_, '_, 'tcx>, operand: &Operand<'tcx>,
+) -> Option<Cell> {
+    use rustc_middle::mir::interpret::alloc_range;
+    let tcx = fx.tcx;
+    let (value, ty) = crate::constant::eval_mir_constant(fx, operand.constant()?);
+    let ty::Adt(def, args) = *ty.kind() else { return None };
+    if Some(def.did()) != tcx.lang_items().range_struct() || args.type_at(0) != tcx.types.usize {
+        return None;
+    }
+    let ConstValue::Indirect { alloc_id, offset } = value else { return None };
+    let GlobalAlloc::Memory(alloc) = tcx.global_alloc(alloc_id) else { return None };
+    let layout = fx.layout_of(ty);
+    let size = fx.layout_of(tcx.types.usize).size;
+    let field = |i| {
+        let range = alloc_range(offset + layout.fields.offset(i), size);
+        let scalar = alloc.inner().read_scalar(&tcx, range, false).ok()?;
+        ConstValue::Scalar(scalar).try_to_target_usize(tcx)
+    };
+    Some(Cell::Range(field(0)?, field(1)?))
+}
+
 pub(super) fn evaluate_array<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     body: &Body<'tcx>,
@@ -126,7 +151,12 @@ pub(super) fn evaluate_array<'tcx>(
             TerminatorKind::Goto { target, .. } => *target,
             TerminatorKind::Call { func, args, destination, target: Some(next), .. } if args.len() == 1 => {
                 let (id, _) = func.const_fn_def()?;
-                let src = cells[args[0].node.place()?.as_local()?.index()]?;
+                let arg = &args[0].node;
+                let src = if let Some(p) = arg.place() {
+                    cells[p.as_local()?.index()]?
+                } else {
+                    constant_range(fx, arg)?
+                };
                 let result = if Some(id) == lang.into_iter_fn() && matches!(src, Range(..)) {
                     src
                 } else if Some(id) == lang.next_fn() && let Iterator(iter) = src {

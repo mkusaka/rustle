@@ -1392,7 +1392,9 @@ with tempfile.TemporaryDirectory() as directory:
                      "type-analysis/struct/struct.rs", "type-analysis/array/array.rs",
                      "type-analysis/ref/ref.rs", "type-analysis/mut_ref/mut_ref.rs"):
             source = (upstream / case).read_bytes()
-            for opt in ("0", "3"):
+            # The range constructor may fold before iterator inlining.
+            levels = ("0", "1", "2", "3", "s", "z") if case.endswith("/array3d.rs") else ("0", "3")
+            for opt in levels:
                 exe = Path(directory) / "type_tree"
                 exe.unlink(missing_ok=True)
                 built = subprocess.run([compiler, f"-Zcodegen-backend={backend}", "--edition=2021",
