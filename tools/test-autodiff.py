@@ -410,7 +410,66 @@ fn negative(x: f64, y: f64) -> f64 {
     if x.is_sign_negative() { -y } else { y }
 }
 
+#[inline(never)]
+fn finite_value(x: f64) -> bool { x.is_finite() }
+
+#[inline(never)]
+fn needs_limit(x: f64) -> bool { !finite_value(x * x) }
+
+#[autodiff_reverse(rlimit, Active, Active, Active)]
+fn limit(x: f64, y: f64) -> f64 {
+    if needs_limit(x) { (x * x).min(y) } else { 3. * y }
+}
+
+#[autodiff_forward(dlimit, Dual, Dual)]
+fn limit_forward(x: f32) -> f32 { x.min(1.) * f32::INFINITY }
+
+#[autodiff_reverse(rloop_limit, Active, Const, Active)]
+fn loop_limit(mut x: f32, mut n: u32) -> f32 {
+    while n > 0 {
+        x = x.min(1.);
+        n -= 1;
+    }
+    x
+}
+
+#[inline(never)]
+fn branch(flag: bool, x: f32) -> f32 { if flag { x*x } else { -x } }
+
+#[autodiff_forward(dbranch, 2, Const, Dual, Dual)]
+fn branch_input(flag: bool, x: f32) -> f32 { branch(flag, x) }
+
+#[autodiff_reverse(rbranch, Active, Const, Active, Active)]
+fn reverse_input(x: f64, flag: bool, y: f64) -> f64 {
+    if flag { x * y } else { y }
+}
+
+#[autodiff_reverse(rtoggle, Const, Active, Const, Active)]
+fn toggle(mut flag: bool, mut x: f32, mut n: u32) -> f32 {
+    while n > 0 {
+        if flag { x *= 2.; } else { x += 1.; }
+        flag = !flag;
+        n -= 1;
+    }
+    x
+}
+
 fn main() {
+    assert_eq!(dbranch(black_box(true), 3., 2., -1.), [9., 12., -6.]);
+    assert_eq!(dbranch(black_box(false), 3., 2., -1.), [-3., -2., 1.]);
+    assert_eq!(rbranch(black_box(f64::NAN), black_box(false), 2., 3.), (2., 0., 3.));
+    assert_eq!(rbranch(black_box(5.), black_box(true), 2., 3.), (10., 6., 15.));
+    assert_eq!(rtoggle(black_box(true), 2., 3, 2.), (10., 8.));
+    assert_eq!(rtoggle(black_box(false), 2., 3, 2.), (7., 4.));
+    for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(rlimit(black_box(x), 2., 1.), (2., 0., 1.));
+    }
+    assert_eq!(rlimit(black_box(2.), 2., 1.), (6., 0., 3.));
+    assert_eq!(dlimit(black_box(2.), 1.), (f32::INFINITY, 0.));
+    // An active user-supplied zero seed must still multiply the infinity.
+    assert!(dlimit(black_box(0.5), 0.).1.is_nan());
+    assert_eq!(rloop_limit(black_box(2.), 1, f32::INFINITY), (1., 0.));
+    assert_eq!(rloop_limit(black_box(0.5), 1, 2.), (0.5, 2.));
     // Construct signed quiet NaNs directly to avoid arithmetic changing their sign.
     for x in [0., 2., f32::INFINITY, f32::from_bits(0x7fc0_0001)] {
         let neg = f32::from_bits(x.to_bits() | (1 << 31));

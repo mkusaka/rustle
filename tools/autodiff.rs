@@ -84,16 +84,21 @@ enum Weight {
 }
 
 impl Weight {
+    fn gate(self) -> Option<(Value, Value)> {
+        match self {
+            Self::Selected { enabled, zero } | Self::Power { nonzero: enabled, zero, .. } =>
+                Some((enabled, zero)),
+            _ => None,
+        }
+    }
+
     fn apply(self, fx: &mut FunctionCx<'_, '_, '_>, d: Value) -> Value {
         match self {
             Self::Unit => d,
             Self::Neg => fx.bcx.ins().fneg(d),
             Self::Product(v) => fx.bcx.ins().fmul(d, v),
-            Self::Power { factor, nonzero, zero } => {
-                let tangent = fx.bcx.ins().fmul(d, factor);
-                fx.bcx.ins().select(nonzero, tangent, zero)
-            }
-            Self::Selected { enabled, zero } => fx.bcx.ins().select(enabled, d, zero),
+            Self::Power { factor, .. } => fx.bcx.ins().fmul(d, factor),
+            Self::Selected { .. } => d,
             Self::CopySign { negate } => {
                 let negative = fx.bcx.ins().fneg(d);
                 fx.bcx.ins().select(negate, negative, d)
@@ -118,23 +123,67 @@ type Edge = Option<(usize, Weight)>;
 struct Node {
     parents: [Edge; 2],
     divisor: Option<Value>,
-    derivative: Option<Value>,
+    derivative: Option<Differential>,
 }
 
 #[derive(Clone, Default)]
 struct Graph(Vec<Node>);
 
-fn accumulate(fx: &mut FunctionCx<'_, '_, '_>, dst: &mut Option<Value>, value: Value) {
-    *dst = Some(match *dst {
-        Some(old) => fx.bcx.ins().fadd(old, value),
-        None => value,
-    });
+// A disabled edge remains inactive through *every* upstream operation.
+// Replacing its seed with zero would let a later 0 * infinity or 0 / 0
+// contaminate the gradient. A user-supplied zero seed is still active.
+#[derive(Clone, Copy)]
+struct Differential {
+    value: Value,
+    // A dynamic activity predicate and a zero of the derivative's type.
+    // An unconditional path needs no additional instructions.
+    gate: Option<(Value, Value)>,
 }
 
-fn divide(fx: &mut FunctionCx<'_, '_, '_>, d: Value, divisor: Option<Value>) -> Value {
-    match divisor {
-        Some(v) => fx.bcx.ins().fdiv(d, v),
-        None => d,
+impl Differential {
+    fn seed(value: Value) -> Self {
+        Self { value, gate: None }
+    }
+
+    fn value(self, fx: &mut FunctionCx<'_, '_, '_>) -> Value {
+        match self.gate {
+            Some((enabled, zero)) => fx.bcx.ins().select(enabled, self.value, zero),
+            None => self.value,
+        }
+    }
+
+    fn divide(self, fx: &mut FunctionCx<'_, '_, '_>, divisor: Option<Value>) -> Self {
+        match divisor {
+            Some(v) => Self { value: fx.bcx.ins().fdiv(self.value, v), ..self },
+            None => self,
+        }
+    }
+
+    fn apply(self, fx: &mut FunctionCx<'_, '_, '_>, weight: Weight) -> Self {
+        let gate = match (self.gate, weight.gate()) {
+            (Some((a, zero)), Some((b, _))) => Some((fx.bcx.ins().band(a, b), zero)),
+            (gate, None) | (None, gate) => gate,
+        };
+        Self { value: weight.apply(fx, self.value), gate }
+    }
+
+    fn accumulate(self, fx: &mut FunctionCx<'_, '_, '_>, dst: &mut Option<Self>) {
+        let Some(old) = *dst else {
+            *dst = Some(self);
+            return;
+        };
+        let mut value = fx.bcx.ins().fadd(old.value, self.value);
+        if let Some((enabled, _)) = self.gate {
+            value = fx.bcx.ins().select(enabled, value, old.value);
+        }
+        if let Some((enabled, _)) = old.gate {
+            value = fx.bcx.ins().select(enabled, value, self.value);
+        }
+        let gate = match (old.gate, self.gate) {
+            (Some((a, zero)), Some((b, _))) => Some((fx.bcx.ins().bor(a, b), zero)),
+            _ => None,
+        };
+        *dst = Some(Self { value, gate });
     }
 }
 
@@ -168,19 +217,18 @@ impl Graph {
     // values and local weights, but reset every tangent for each direction.
     fn forward(&mut self, fx: &mut FunctionCx<'_, '_, '_>, seeds: &[Value]) {
         for (i, node) in self.0.iter_mut().enumerate() {
-            node.derivative = seeds.get(i).copied();
+            node.derivative = seeds.get(i).copied().map(Differential::seed);
         }
         for i in seeds.len()..self.0.len() {
             let node = self.0[i];
             let mut sum = None;
             for (parent, weight) in node.parents.into_iter().flatten() {
                 if let Some(d) = self.0[parent].derivative {
-                    let term = weight.apply(fx, d);
-                    accumulate(fx, &mut sum, term);
+                    d.apply(fx, weight).accumulate(fx, &mut sum);
                 }
             }
             if let Some(d) = sum {
-                self.0[i].derivative = Some(divide(fx, d, node.divisor));
+                self.0[i].derivative = Some(d.divide(fx, node.divisor));
             }
         }
     }
@@ -189,14 +237,13 @@ impl Graph {
     // of a/b is (da - (a/b)*db)/b, so divide the incoming seed first.
     fn reverse(&mut self, fx: &mut FunctionCx<'_, '_, '_>, result: ScalarValue, seed: Value) {
         let Some(index) = result.1 else { return };
-        self.0[index].derivative = Some(seed);
+        self.0[index].derivative = Some(Differential::seed(seed));
         for i in (0..=index).rev() {
             let node = self.0[i];
             let Some(d) = node.derivative else { continue };
-            let d = divide(fx, d, node.divisor);
+            let d = d.divide(fx, node.divisor);
             for (parent, weight) in node.parents.into_iter().flatten() {
-                let term = weight.apply(fx, d);
-                accumulate(fx, &mut self.0[parent].derivative, term);
+                d.apply(fx, weight).accumulate(fx, &mut self.0[parent].derivative);
             }
         }
     }
@@ -646,6 +693,19 @@ fn block_effects<'tcx>(
         expansion.active.len() == 1 && expansion.destination == Some(place.local)
             && place.projection.len() == 1 && matches!(place.projection[0], PlaceElem::Deref)
     };
+    let predicate = |fx: &mut FunctionCx<'_, '_, 'tcx>, predicates: &[Option<Value>], x: &Operand<'tcx>| {
+        if x.ty(body, tcx) != tcx.types.bool {
+            fail("expected a boolean operand");
+        }
+        if x.constant().is_some() {
+            return codegen_operand(fx, x).load_scalar(fx);
+        }
+        let Some(p) = x.place() else { fail("expected a comparison result") };
+        if !p.projection.is_empty() {
+            fail("expected a boolean local");
+        }
+        predicates[p.local.index()].unwrap_or_else(|| fail("expected a comparison result"))
+    };
     for stmt in &body.basic_blocks[block].statements {
         let assign = match &stmt.kind {
             StatementKind::StorageLive(_)
@@ -723,30 +783,17 @@ fn block_effects<'tcx>(
             continue;
         }
         if dst_ty == tcx.types.bool {
-            let predicate = |fx: &mut FunctionCx<'_, '_, 'tcx>, x: &Operand<'tcx>| {
-                if x.ty(body, tcx) != tcx.types.bool {
-                    fail("expected a boolean operand");
-                }
-                if x.constant().is_some() {
-                    return codegen_operand(fx, x).load_scalar(fx);
-                }
-                let Some(p) = x.place() else { fail("expected a comparison result") };
-                if !p.projection.is_empty() {
-                    fail("expected a boolean local");
-                }
-                predicates[p.local.index()].unwrap_or_else(|| fail("expected a comparison result"))
-            };
             let value = match rhs {
-                Rvalue::Use(x, _) => predicate(fx, x),
+                Rvalue::Use(x, _) => predicate(fx, predicates, x),
                 Rvalue::UnaryOp(UnOp::Not, x) => {
-                    let value = predicate(fx, x);
+                    let value = predicate(fx, predicates, x);
                     fx.bcx.ins().icmp_imm_u(IntCC::Equal, value, 0)
                 }
                 // Rust booleans have canonical 0/1 values and false < true.
                 // They control the active path without adding tangent edges.
                 Rvalue::BinaryOp(op, pair) if pair.0.ty(body, tcx) == tcx.types.bool => {
-                    let a = predicate(fx, &pair.0);
-                    let b = predicate(fx, &pair.1);
+                    let a = predicate(fx, predicates, &pair.0);
+                    let b = predicate(fx, predicates, &pair.1);
                     match op {
                         BinOp::BitAnd => fx.bcx.ins().band(a, b),
                         BinOp::BitOr => fx.bcx.ins().bor(a, b),
@@ -830,6 +877,9 @@ fn block_effects<'tcx>(
         let mut exponent = false;
         let values: Vec<_> = args.iter().enumerate().map(|(i, arg)| {
             let arg_ty = arg.node.ty(body, tcx);
+            if arg_ty == tcx.types.bool && tcx.intrinsic(callee).is_none() {
+                return ScalarValue(predicate(fx, predicates, &arg.node), None);
+            }
             if arg_ty == tcx.types.i32 && i == 1 && args.len() == 2 {
                 exponent = true;
                 if !integers.is_empty() {
@@ -901,7 +951,8 @@ fn enter<'tcx>(
         || body.arg_count != arity
         || body.args_iter().any(|arg| {
             let arg_ty = body.local_decls[arg].ty;
-            arg_ty != ty && arg_ty != tcx.types.i32 && !(root && counters::integer(arg_ty))
+            arg_ty != ty && arg_ty != tcx.types.i32 && arg_ty != tcx.types.bool
+                && !(root && counters::integer(arg_ty))
                 && !(root && reference_input(tcx, arg_ty, ty))
         })
     {
@@ -938,12 +989,22 @@ fn evaluate<'tcx>(
         expansion.active.pop();
         return None;
     }
-    let mut locals = vec![None; body.local_decls.len()];
-    for (arg, input) in body.args_iter().zip(inputs) {
-        locals[arg.index()] = Some(input);
-    }
+    // Boolean controls have no derivative nodes. Preserve them separately
+    // across call boundaries and restore them with the caller's predicates.
+    let frame = |body: &Body<'tcx>, inputs: Vec<ScalarValue>| {
+        let mut locals = vec![None; body.local_decls.len()];
+        let mut predicates = vec![None; body.local_decls.len()];
+        for (arg, input) in body.args_iter().zip(inputs) {
+            if body.local_decls[arg].ty == tcx.types.bool {
+                predicates[arg.index()] = Some(input.0);
+            } else {
+                locals[arg.index()] = Some(input);
+            }
+        }
+        (locals, predicates)
+    };
+    let (mut locals, mut predicates) = frame(body, inputs);
     let mut block = mir::START_BLOCK;
-    let mut predicates = vec![None; body.local_decls.len()];
     let mut pending: Vec<Pending<'tcx>> = Vec::new();
     let mut callers: Vec<Caller<'tcx>> = Vec::new();
     let mut exit: Option<Block> = None;
@@ -961,11 +1022,7 @@ fn evaluate<'tcx>(
                 predicates,
             });
             body = enter(tcx, call.callee, ty, call.arguments.len(), expansion, span, false);
-            locals = vec![None; body.local_decls.len()];
-            predicates = vec![None; body.local_decls.len()];
-            for (arg, input) in body.args_iter().zip(call.arguments) {
-                locals[arg.index()] = Some(input);
-            }
+            (locals, predicates) = frame(body, call.arguments);
             block = mir::START_BLOCK;
             continue;
         }
@@ -1160,7 +1217,7 @@ pub(super) fn differentiate<'tcx>(
             if *activity == Duplicated || (*activity == Dual && matches!(arg_ty.kind(), ty::Ref(..))) {
                 return !reference_input(tcx, arg_ty, ty);
             }
-            arg_ty != ty && !(*activity == Const && (arg_ty == tcx.types.i32
+            arg_ty != ty && !(*activity == Const && (arg_ty == tcx.types.bool || arg_ty == tcx.types.i32
                 || (arg_ty == tcx.types.usize && body.args_iter().any(|a| matches!(body.local_decls[a].ty.kind(), ty::Ref(..))))
                 || (counters::integer(arg_ty) && rustc_data_structures::graph::is_cyclic(&body.basic_blocks))))
         })
@@ -1337,7 +1394,7 @@ fn emit_result<'tcx>(
             if output.memory.is_some_and(|(_, original, _)| input.1 == original.1) {
                 // The old output shadow was consumed as a seed. Replace it
                 // with the adjoint of the destination's original contents.
-                let value = delta.unwrap_or_else(|| {
+                let value = delta.map(|d| d.value(fx)).unwrap_or_else(|| {
                     let bits = if ty == tcx.types.f32 { types::I32 } else { types::I64 };
                     let zero = fx.bcx.ins().iconst(bits, 0);
                     codegen_bitcast(fx, if ty == tcx.types.f32 { types::F32 } else { types::F64 }, zero)
@@ -1345,7 +1402,11 @@ fn emit_result<'tcx>(
                 shadow.write_cvalue(fx, CValue::by_val(value, shadow.layout()));
             } else if let Some(delta) = delta {
                 let old = shadow.to_cvalue(fx).load_scalar(fx);
-                let value = fx.bcx.ins().fadd(old, delta);
+                let value = fx.bcx.ins().fadd(old, delta.value);
+                let value = match delta.gate {
+                    Some((enabled, _)) => fx.bcx.ins().select(enabled, value, old),
+                    None => value,
+                };
                 shadow.write_cvalue(fx, CValue::by_val(value, shadow.layout()));
             }
         }
@@ -1364,7 +1425,7 @@ fn emit_result<'tcx>(
         values.push(result.0);
     }
     for derivative in derivatives {
-        values.push(derivative.unwrap_or_else(|| {
+        values.push(derivative.map(|d| d.value(fx)).unwrap_or_else(|| {
             let bits = if ty == tcx.types.f32 { types::I32 } else { types::I64 };
             let zero = fx.bcx.ins().iconst(bits, 0);
             codegen_bitcast(fx, if ty == tcx.types.f32 { types::F32 } else { types::F64 }, zero)

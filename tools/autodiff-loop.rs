@@ -37,7 +37,11 @@ fn propagate(
         for (index, weight) in node.parents.into_iter().flatten() {
             let parent = &slopes[index];
             let values = parent.values.iter().map(|&d| weight.apply(fx, d)).collect();
-            let term = Tangent { values, active: parent.active };
+            let active = match weight.gate() {
+                Some((enabled, _)) => fx.bcx.ins().band(parent.active, enabled),
+                None => parent.active,
+            };
+            let term = Tangent { values, active };
             sum = Some(match sum {
                 Some(lhs) => lhs.add(fx, term),
                 None => term,
@@ -45,7 +49,7 @@ fn propagate(
         }
         let mut d = sum.expect("a non-input graph node has a parent");
         for value in &mut d.values {
-            let quotient = divide(fx, *value, node.divisor);
+            let quotient = Differential::seed(*value).divide(fx, node.divisor).value;
             *value = fx.bcx.ins().select(d.active, quotient, zero);
         }
         slopes.push(d);
@@ -139,7 +143,8 @@ pub(super) fn lower<'tcx>(
             floats.push((local.index(), slot));
         } else if decl.ty == tcx.types.bool {
             let var = fx.bcx.declare_var(types::I8);
-            fx.bcx.def_var(var, inactive.active);
+            let input = local.index().checked_sub(1).and_then(|i| inputs.get(i));
+            fx.bcx.def_var(var, input.map_or(inactive.active, |v| v.0));
             bools.push((local.index(), var));
         }
     }

@@ -434,7 +434,8 @@ fn main() {
 The implementation follows optimized MIR in local, non-generic
 functions. It supports copies, constants, negation, addition, subtraction,
 multiplication, division, remainder and direct scalar calls with available non-generic
-MIR. Branch conditions can combine comparison results and boolean literals
+MIR. Boolean inputs marked `Const` can control branches, including in
+non-generic helpers and loops. Branch conditions can combine comparison results and boolean literals
 with eager boolean operators (`&`, `|`, `^`), negation and all six comparisons
 (`false < true`). Non-generic helpers returning a boolean can supply those
 predicates, including `is_nan`, `is_finite` and `is_infinite`. Outside loops,
