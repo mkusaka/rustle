@@ -31,8 +31,7 @@ for cli in "$RUSTLE_ROOT/crates/cli/target/debug/cargo-rustle" "$RUSTLE_ROOT/bin
     "$cli" rustle install --offline --path "../local app" --root "$prefix" \
         --target-dir "output ${cli##*/}" >stdout 2>log || { cat log >&2; exit 1; }
     test -s "$prefix/.crates2.json"
-    grep -Fq '"backend":"cranelift"' log
-    grep -Fq '"llvm":false' log
+    python3 "$RUSTLE_ROOT/tools/audit-cross-trace.py" log
     test "$("${run[@]}" "$prefix/bin/install_probe")" = "$PROBE_ARCH"
     test -d "output ${cli##*/}/rustle"
     "$cli" rustle install --offline --list --root "$prefix" >installed

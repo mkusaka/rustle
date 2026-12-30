@@ -198,6 +198,23 @@ rustle_with_gnu_tools "$3" bash -eu -c '
             (root / name).chmod(0o755)
         check([root], target)
         data[18:20] = (183 if machine == 62 else 62).to_bytes(2, "little")
+        extra = root / "build" / "probe" / "out"
+        extra.mkdir(parents=True)
+        for name, contents, error in (
+            ("unrelated.o", bytes(data), "foreign-target"),
+            ("module.data", b"BC\xc0\xdepayload", "raw-bitcode"),
+            ("helper.a", b"!<arch>\n", "unexpected-static-archive"),
+        ):
+            with self.subTest(name=name):
+                path = extra / name
+                path.write_bytes(contents)
+                with self.assertRaisesRegex(SystemExit, error):
+                    check([root], target)
+                path.unlink()
+        (root / "cross_src-hash").rename(root / "cross_src-hash.o")
+        with self.assertRaisesRegex(SystemExit, "test harness"):
+            check([root], target)
+        (root / "cross_src-hash.o").rename(root / "cross_src-hash")
         (root / "cross_src-hash").write_bytes(data)
         with self.assertRaisesRegex(SystemExit, "foreign-target"):
             check([root], target)

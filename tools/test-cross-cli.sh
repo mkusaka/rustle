@@ -79,8 +79,7 @@ for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py
     "$cli" rustle build "${args[@]}"
     "$cli" rustle run "${args[@]}" >stdout 2>run-log || { cat run-log >&2; exit 1; }
     grep -Fxq "$host $arch 1023" stdout
-    grep -Fq '"backend":"cranelift"' run-log
-    grep -Fq '"llvm_items":0' run-log
+    python3 "$repo/tools/audit-cross-trace.py" run-log
     # A CLI runner must also work without the environment default.
     (
         setting=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1].split()))' "${!runner}")

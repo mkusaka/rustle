@@ -1,4 +1,5 @@
 """Verify which upstream cases each cross-target mode selects."""
+import json
 from pathlib import Path
 import re
 import runpy
@@ -47,3 +48,28 @@ class CrossLibrary(unittest.TestCase):
             self.assertEqual(seen, [["num"], ["iter"], ["slice"], ["aa", "cc"], ["bb", "dd"]])
             self.assertCountEqual(sum(seen, []), modules)
             self.assertEqual(lib.read_text(), src)
+
+    def test_every_codegen_record_must_be_clif_only(self):
+        audit = RUNNER["audit_trace"]
+
+        def trace(**changes):
+            row = dict(backend="cranelift", llvm=False, llvm_items=0, cranelift_items=12, rattle_functions=0)
+            return "rustle: " + json.dumps({**row, **changes})
+
+        self.assertEqual(audit(["rustle: build", trace(cranelift_items=0), trace()]), 12)
+        for bad in (trace(backend="llvm"), trace(llvm=True), trace(llvm_items=1),
+                    trace(llvm_items=False), trace(rattle_functions=0.0),
+                    "  " + trace(llvm=True).replace("rustle: ", "rustle:  "),
+                    trace(rattle_functions=1), trace(cranelift_items=-1), trace(cranelift_items=True)):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                audit([trace(), bad, trace()])
+        for missing in ([], ["rustle: host"], [trace(cranelift_items=0)]):
+            with self.assertRaises(RuntimeError):
+                audit(missing)
+
+    def test_core_group_totals_include_only_selected_filters(self):
+        counts = RUNNER["group_counts"]
+        for skipped in (0, 1, 6, 7):
+            self.assertEqual(counts({1, 2, 3, 4, 5}, skipped), (3045, skipped))
+            self.assertEqual(counts({3}, skipped), (226, skipped))
+            self.assertEqual(counts({4, 5}, skipped), (779, 0))

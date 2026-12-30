@@ -37,8 +37,7 @@ export CARGO_TERM_COLOR=never CARGO_ALIAS_NEXTEST=check
 for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py"; do
     "$cli" rustle nextest run --offline --target "$target" --lib -- --skip excluded >log 2>&1 || { cat log >&2; exit 1; }
     grep -F '1 passed, 1 skipped' log
-    grep -Fq '"backend":"cranelift"' log
-    grep -Fq '"llvm_items":0' log
+    python3 "$repo/tools/audit-cross-trace.py" log
     CARGO_BUILD_TARGET="$target" "$cli" rustle nextest run --offline --lib -- --skip excluded >log 2>&1 || { cat log >&2; exit 1; }
     grep -F '1 passed, 1 skipped' log
 done

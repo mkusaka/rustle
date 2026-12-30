@@ -12,6 +12,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 library_tests = runpy.run_path(str(ROOT / "tools/test-rust-library.py"))
+audit_trace = runpy.run_path(str(ROOT / "tools/audit-cross-trace.py"))["audit"]
 MODULES = {
     "coretests": "array atomic ffi hint intrinsics option result mem future task panic pin ptr".split(),
     "alloctests": "arc boxed c_str rc string sync vec task testing".split(),
@@ -92,7 +93,15 @@ def batches(root, split):
         path.write_text(src)
 
 
-def compare(plugin, arch, root, extended, stress, build_std, suites, split_core=False):
+# The pinned split places all optional exclusions in the slice group.
+CORE_COUNTS = (1745, 295, 226, 360, 419)
+
+
+def group_counts(groups, skipped):
+    return (sum(CORE_COUNTS[i - 1] for i in groups), skipped if 3 in groups else 0)
+
+
+def compare(plugin, arch, root, extended, stress, build_std, suites, split_core=False, core_groups=None):
     target = TARGETS[arch]
     nightly = library_tests["audit"]["NIGHTLY"]
     sysroot = Path(subprocess.check_output(["rustc", nightly, "--print", "sysroot"], text=True).strip())
@@ -135,11 +144,18 @@ def compare(plugin, arch, root, extended, stress, build_std, suites, split_core=
             if not any(Path(unit["target"]["src_path"]) == core for unit in json.loads(graph)["units"]):
                 raise RuntimeError("Cargo did not select the staged core library")
         selection, skipped = filters(name, extended, stress, build_std)
+        groups = core_groups if name == "coretests" else None
+        if groups:
+            count, skipped = group_counts(groups, skipped)
+        else:
+            count = {"coretests": 3045, "alloctests": 1502}[name]
         if selection:
             args.extend(["--", *selection])
         combined = []
         filtered = 0
         for index, _ in enumerate(batches(root, split_core and name == "coretests"), 1):
+            if groups and index not in groups:
+                continue
             expected = None
             for cmd, child in (([cargo], reference), ([cli, "rustle"], candidate)):
                 result = subprocess.run([*cmd, *args], cwd=root, env=child, capture_output=True,
@@ -154,9 +170,7 @@ def compare(plugin, arch, root, extended, stress, build_std, suites, split_core=
                     continue
                 if (rows, total) != expected:
                     raise RuntimeError(f"{target} {name} results differ from LLVM")
-                traces = [json.loads(row) for row in re.findall(r'^rustle: (\{.*\})$', result.stderr, re.M)]
-                if not traces or any(t["backend"] != "cranelift" or t["llvm_items"] for t in traces):
-                    raise RuntimeError(f"{target} {name} missing Cranelift-only target traces")
+                audit_trace(result.stderr.splitlines())
                 combined.extend(rows)
                 filtered += int(total)
                 if split_core and name == "coretests":
@@ -164,14 +178,14 @@ def compare(plugin, arch, root, extended, stress, build_std, suites, split_core=
         if filtered != skipped:
             raise RuntimeError(f"unexpected filtered count for {name}: {filtered}")
         if extended:
-            count = {"coretests": 3045, "alloctests": 1502}[name]
             if len(combined) + skipped != count or len(set(test for test, _ in combined)) != len(combined):
                 raise RuntimeError(f"unexpected or duplicate entries for {name}: {len(combined)} + {skipped}")
-        if extended and name == "coretests" and build_std:
+        if extended and name == "coretests" and build_std and (not groups or 3 in groups):
             if not all((case, "ok") in combined for case in MAX_UNIT_CASES):
                 raise RuntimeError("missing maximal unit-slice cases")
         passed = library_tests["expected_count"](combined, "ok")
-        print(f"{target} {name} matches LLVM: {passed} passed, {len(combined) - passed} ignored, {skipped} filtered",
+        label = name if not groups else f"{name} groups {sorted(groups)}"
+        print(f"{target} {label} matches LLVM: {passed} passed, {len(combined) - passed} ignored, {skipped} filtered",
               flush=True)
 
 
@@ -188,8 +202,15 @@ if __name__ == "__main__":
     parser.add_argument("--split-core", action="store_true",
                         help="compile core modules in five serial groups to reduce memory use (implies --extended)")
     parser.add_argument("--suite", action="append", choices=MODULES)
+    parser.add_argument("--core-group", type=int, choices=range(1, 6), action="append",
+                        help="run only these numbered core groups (repeatable, implies --split-core)")
     opts = parser.parse_args()
+    if opts.core_group:
+        if opts.suite and "coretests" not in opts.suite:
+            parser.error("--core-group requires coretests")
+        opts.split_core = True
+        opts.suite = opts.suite or ["coretests"]
     with tempfile.TemporaryDirectory() as tmp:
         compare(opts.plugin.resolve(strict=True), opts.arch, Path(tmp),
                 opts.extended or opts.stress or opts.build_std or opts.split_core,
-                opts.stress, opts.build_std, opts.suite or MODULES, opts.split_core)
+                opts.stress, opts.build_std, opts.suite or MODULES, opts.split_core, set(opts.core_group or []))

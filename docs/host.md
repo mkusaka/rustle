@@ -446,6 +446,44 @@ tools/test-cross-std.sh "$RUSTLE_CLIF_BACKEND" riscv64
 printf 'Hello' | PATH="$PWD/bin:$PATH" cargo +nightly-2026-11-13 rustle run --target riscv64gc-unknown-linux-gnu --manifest-path examples/hosted/Cargo.toml -- 32
 ```
 
+The last step of `test-cross-cli.sh` runs unit tests, a doctest, a binary
+and documentation generation with `-Zbuild-std`. It checks for the expected
+target libraries and programs, then inspects files throughout the target
+debug directory, including intermediate objects and build script outputs.
+This covers ELF headers, archive members, bitcode signatures and known LLVM
+symbols and dependencies. This artifact check does not cover the host tools
+that produced the files.
+
+The CLI, installation, nextest, build-std and library probes inspect
+the target code generation records. Every record must identify Cranelift,
+report zero LLVM items and zero Rattle functions, and set the LLVM flag
+to false. An empty crate may report zero items, but a probe with no
+positive code generation fails. Replay a captured trace with
+`python3 tools/audit-cross-trace.py trace`.
+
+## Compare published crate tests
+
+With the same cross tools, put the published archives in Cargo's cache
+using `cargo info` for each pinned version. Run
+
+```bash
+for crate in cfg-if@1.0.5 heck@0.5.0 utf8parse@0.2.2 version_check@0.9.5; do
+  cargo info "$crate"
+done
+for arch in x86_64 aarch64 riscv64; do
+  python3 tools/test-cross-crates.py "$RUSTLE_CLIF_BACKEND" "$arch"
+done
+```
+
+The offline probe verifies each archive checksum, unpacks separate
+copies for LLVM and Rustle and compares individual test names and
+outcomes, including doctests. It expects four passing cases for cfg-if
+and 127 for heck, one for utf8parse and 36 for version_check. Each
+project retains its published files. Where no lockfile ships with the
+crate, Cargo generates one in the temporary copy.
+Use `--package cfg-if-1.0.5` for a shorter run. The Rustle invocation
+requires Cranelift-only traces and uses prebuilt standard libraries.
+
 ## Compare selected rust-src tests under QEMU
 
 After building the Rustle CLI and backend with `tools/test-cross-cli.sh`,
@@ -481,6 +519,9 @@ checks the total and filtered counts against the pinned source.
   limit compiler memory use. It partitions only the scratch module list.
   Each backend runs the same groups and the runner checks for duplicate
   names and missing cases across groups.
+* Repeat `--core-group` to run a subset, for example `--core-group 4 --core-group 5`.
+  The runner checks the selected case count and reports only those groups.
+  Add `--suite coretests --suite alloctests` to also run allocation tests.
 
 Combine `--build-std --stress` to run both upstream test binaries without
 additional filters. The 3,045 core and 1,502 allocation entries include

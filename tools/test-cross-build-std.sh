@@ -43,7 +43,8 @@ RUST
 # commands. The unit test needs libtest and the doctest needs rustdoc.
 export CARGO_TARGET_DIR="$work/target" CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
 args=(--offline --target "$target" -Zbuild-std)
-"$cli" rustle test "${args[@]}" >stdout
+RUSTLE_TRACE=1 "$cli" rustle test "${args[@]}" >stdout 2>trace || { cat trace >&2; exit 1; }
+python3 "$RUSTLE_ROOT/tools/audit-cross-trace.py" trace
 test "$(grep -Fc '1 passed; 0 failed' stdout)" -eq 2
 "$cli" rustle run "${args[@]}" >stdout
 grep -Fx "$arch 1023" stdout

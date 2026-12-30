@@ -9,8 +9,13 @@ import sys
 def check(roots, target):
     inspect = runpy.run_path(str(Path(__file__).with_name("audit-native.py")))["_inspect"]
     problems = Counter()
-    archives = [p for root in roots for p in root.rglob("*.rlib")]
-    programs = [p for root in roots for p in root.rglob("cross_src*") if p.is_file() and os.access(p, os.X_OK)]
+    # Target debug directories also contain incremental objects, link inputs
+    # and arbitrary build-script outputs. Inspect by magic even when a file
+    # does not have a conventional object or bitcode suffix.
+    artifacts = [p for root in roots for p in root.rglob("*") if p.is_file()]
+    archives = [p for p in artifacts if p.suffix == ".rlib"]
+    programs = [p for p in artifacts if p.name.startswith("cross_src")
+                and not p.suffix and os.access(p, os.X_OK)]
     names = {p.stem.split("-", 1)[0] for p in archives}
     missing = {"libcore", "liballoc", "libstd", "libtest", "libcompiler_builtins"} - names
     if missing:
@@ -18,7 +23,7 @@ def check(roots, target):
     if not any(p.name == "cross_src" for p in programs) or not any(
             p.name.startswith("cross_src-") for p in programs):
         raise SystemExit("Expected a target executable and a test harness")
-    for path in archives + programs:
+    for path in artifacts:
         inspect(path, problems, target=target)
     if problems:
         raise SystemExit("Cross artifact audit failed: " + ", ".join(sorted(problems)))
