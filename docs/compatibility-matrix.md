@@ -425,6 +425,17 @@ and the order in which both frames run their destructors. The RV64
 cases exercise the 80-byte register save adapter and the direct path
 that takes all variable arguments from the stack.
 
+### Rustle-only ABI checks on ARM64 and RV64
+
+Run `python3 tools/test-cross-self-abi.py "$root/bin/rustc" "$plugin"`
+with Unicorn, pyelftools and GNU RISC-V binutils. The probe compiles
+both sides of fixed and variadic C calls with the supplied backend for
+AArch64 and RV64GC Linux, using both GNU and musl target triples. It
+compares results with fixture values and checks stack discipline. This
+probe does not invoke the LLVM backend or LLVM command-line tools.
+Mixed-compiler checks below additionally compare ABI choices against
+an independent compiler.
+
 ### AArch64 C calls
 
 With seven integer argument registers occupied, a two-register C
