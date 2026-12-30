@@ -941,6 +941,29 @@ pub fn entry() -> u8 { 42 }
         print("ELF execution: ok (42)")
 
 
+def enabled_bin(flags, package, target):
+    required = target.get("required-features", [])
+    if not required:
+        return True
+    features = package.get("features", {})
+    enabled = set(features if "--all-features" in flags else ())
+    if "--no-default-features" not in flags:
+        enabled.update(features.get("default", []))
+    args = iter(flags)
+    for arg in args:
+        if arg in ("--features", "-F"):
+            value = next(args, "")
+        elif arg.startswith("--features="):
+            value = arg.partition("=")[2]
+        elif arg.startswith("-F"):
+            value = arg[2:].removeprefix("=")
+        else:
+            continue
+        for item in re.split("[, ]", value):
+            enabled.update((item, item.removeprefix(package["name"] + "/")))
+    return enabled.issuperset(required)
+
+
 def bare_project(metadata, flags, *, running=False):
     groups = {key: set() for key in ("--package", "--exclude", "--bin", "--example")}
     args = iter(flags)
@@ -982,7 +1005,7 @@ def bare_project(metadata, flags, *, running=False):
                 continue
             if not bare_root([target["src_path"]]):
                 return False
-            member_selected = True
+            member_selected |= not defaults or running or enabled_bin(flags, p, target)
         if defaults and not running and not member_selected:
             return False
         found |= member_selected

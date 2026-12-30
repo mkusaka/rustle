@@ -26,6 +26,22 @@ class WorkspaceSelection(unittest.TestCase):
         self.assertEqual(parse(["--target-dir", "-"]), "-")
         self.assertEqual(parse(["--target-dir=--no-run"]), "--no-run")
 
+    def test_required_features_on_bare_binary(self):
+        bare = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["bare_project"]
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "main.rs"
+            src.write_text("#![no_main]")
+            data = {"workspace_default_members": ["app"], "packages": [{
+                "name": "app", "id": "app", "features": {"boot": [], "extra": [], "default": ["boot"]},
+                "targets": [{"kind": ["lib"], "name": "app"}, {"kind": ["bin"], "name": "boot",
+                             "required-features": ["boot", "extra"], "src_path": str(src)}],
+            }]}
+            for args in ([], ["--features", "boot"], ["--no-default-features", "-Fextra"]):
+                self.assertFalse(bare(data, args), args)
+            for args in (["--features", "extra"], ["--no-default-features", "--features=boot,extra"],
+                         ["-F", "app/extra"], ["--all-features"]):
+                self.assertTrue(bare(data, args), args)
+
     def test_bare_workspace_exclusions(self):
         bare = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["bare_project"]
         with tempfile.TemporaryDirectory() as tmp:

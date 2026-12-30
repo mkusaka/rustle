@@ -215,6 +215,49 @@ fn short_package(arg: &str) -> Option<&str> {
         .strip_prefix('p')
 }
 
+// Metadata without dependency resolution still lists disabled binaries.
+// Only count a gated binary as evidence of a bare default build if its
+// requirements are known to be active. Cargo still resolves the graph.
+fn enabled_bin(flags: &[String], package: &serde_json::Value, target: &serde_json::Value) -> bool {
+    let Some(required) = target["required-features"]
+        .as_array()
+        .filter(|r| !r.is_empty())
+    else {
+        return true;
+    };
+    let mut enabled = Vec::new();
+    let mut args = flags.iter();
+    while let Some(arg) = args.next() {
+        let value = match arg.as_str() {
+            "--features" | "-F" => args.next().map(String::as_str),
+            _ => arg.strip_prefix("--features=").or_else(|| {
+                arg.strip_prefix("-F")
+                    .map(|v| v.strip_prefix('=').unwrap_or(v))
+            }),
+        };
+        if let Some(list) = value {
+            enabled.extend(list.split([',', ' ']));
+        }
+    }
+    let defaults = !flags.iter().any(|a| a == "--no-default-features");
+    let all = flags.iter().any(|a| a == "--all-features");
+    required.iter().all(|req| {
+        let Some(name) = req.as_str() else {
+            return false;
+        };
+        (all && package["features"].get(name).is_some())
+            || (defaults
+                && package["features"]["default"]
+                    .as_array()
+                    .is_some_and(|features| features.contains(req)))
+            || enabled.contains(&name)
+            || enabled.iter().any(|item| {
+                item.split_once('/')
+                    .is_some_and(|(pkg, feat)| package["name"] == pkg && feat == name)
+            })
+    })
+}
+
 fn bare_target(flags: &[String], data: &serde_json::Value) -> Result<bool> {
     let mut packages = Vec::new();
     let mut exclusions = Vec::new();
@@ -299,7 +342,7 @@ fn bare_target(flags: &[String], data: &serde_json::Value) -> Result<bool> {
             {
                 return Ok(false);
             }
-            member_selected = true;
+            member_selected |= !defaults || running || enabled_bin(flags, p, target);
         }
         // A default build includes library-only members. A run or explicit
         // target selection can legitimately skip every target in a member.
@@ -1501,6 +1544,40 @@ mod tests {
             parse(&["--target-dir=--no-run"]).unwrap().as_deref(),
             Some("--no-run")
         );
+    }
+
+    #[test]
+    fn only_enabled_binaries_select_bare_builds() -> super::Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("main.rs");
+        std::fs::write(&source, "#![no_main]")?;
+        let data = serde_json::json!({
+            "workspace_default_members": ["app"],
+            "packages": [{
+                "name": "app", "id": "app",
+                "features": {"boot": [], "extra": [], "default": ["boot"]},
+                "targets": [
+                    {"kind": ["lib"], "name": "app"},
+                    {"kind": ["bin"], "name": "boot", "required-features": ["boot", "extra"], "src_path": source}
+                ]
+            }]
+        });
+        for (flags, expected) in [
+            (&["build"][..], false),
+            (&["build", "--features", "boot"], false),
+            (&["build", "--features", "extra"], true),
+            (&["build", "--no-default-features", "-Fextra"], false),
+            (
+                &["build", "--no-default-features", "--features=boot,extra"],
+                true,
+            ),
+            (&["build", "-F", "app/extra"], true),
+            (&["build", "--all-features"], true),
+        ] {
+            let flags = flags.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            assert_eq!(super::bare_target(&flags, &data)?, expected, "{flags:?}");
+        }
+        Ok(())
     }
 
     #[test]
