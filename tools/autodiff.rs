@@ -1,4 +1,5 @@
 //! Batched forward and scalar reverse differentiation for scalar float MIR.
+mod arrays;
 mod counters;
 mod loops;
 
@@ -1751,8 +1752,25 @@ pub(super) fn differentiate<'tcx>(
         fail("expected matching scalar f32 or f64 inputs and result");
     }
     let has_refs = body.args_iter().any(|arg| matches!(body.local_decls[arg].ty.kind(), ty::Ref(..)));
+    let mut dims = Vec::new();
     if has_refs && rustc_data_structures::graph::is_cyclic(&body.basic_blocks) {
-        fail("reference inputs in loops");
+        let input = body.args_iter().next().unwrap();
+        let ty::Ref(_, mut element, _) = *body.local_decls[input].ty.kind() else {
+            fail("expected a fixed array reference");
+        };
+        let mut size = 1;
+        while let ty::Array(inner, n) = *element.kind() {
+            let n = n.try_to_target_usize(tcx).unwrap_or(0);
+            if n == 0 || n > 128 / size || dims.len() >= 8 {
+                fail("array loop size limit exceeded");
+            }
+            dims.push(n);
+            size *= n;
+            element = inner;
+        }
+        if stored || body.arg_count != 1 || dims.is_empty() || element != ty {
+            fail("expected a single fixed array for a reference loop");
+        }
     }
     let keep_primal = attrs.ret_activity == active;
     let outputs = (if reverse { active_count } else { width }) + usize::from(keep_primal);
@@ -1838,7 +1856,22 @@ pub(super) fn differentiate<'tcx>(
             let slots: Vec<_> = (0..width)
                 .map(|_| CPlace::for_ptr(Pointer::new(next(fx).load_scalar(fx)), layout)).collect();
             let mut keys = None;
-            let count = if target == ty {
+            let count = if !dims.is_empty() {
+                let count = dims.iter().product::<u64>() as usize;
+                let mut paths = Vec::with_capacity(count);
+                for i in 0..count {
+                    let mut path = Vec::with_capacity(dims.len());
+                    let mut index = i as u64;
+                    for &n in dims.iter().rev() {
+                        path.push(RecordStep::Index(index % n));
+                        index /= n;
+                    }
+                    path.reverse();
+                    paths.push(path);
+                }
+                keys = Some(paths);
+                count
+            } else if target == ty {
                 1
             } else if !matches!(*target.kind(), ty::Array(elem, _) if elem == ty) {
                 use mir::visit::{PlaceContext, VisitPlacesWith, Visitor};
@@ -1927,6 +1960,12 @@ pub(super) fn differentiate<'tcx>(
         None
     };
     let output = Output { ret, seed, gradients, shadows, memory, directions, keep_primal };
+    if !dims.is_empty() {
+        let value = arrays::evaluate_array(fx, body, ty, &dims, &expansion.ref_fields[1].values, &mut expansion.graph)
+            .unwrap_or_else(|| fail("unsupported fixed array loop"));
+        emit_result(fx, ty, value, &mut expansion.graph, &output);
+        return;
+    }
     if body.arg_count == 1 && has_refs && !expansion.ref_fields[1].slices.is_empty()
         && is_slice_sum(tcx, body)
     {

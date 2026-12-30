@@ -570,8 +570,15 @@ cover the primal length. Reverse mode adds the seed to each corresponding
 element and leaves any trailing shadow elements unchanged. Other iterator
 adapters and user-defined folds remain unsupported.
 Only the selected branch contributes to each gradient. Writes through
-the primal reference and loops with duplicated
-arguments are currently rejected for these scalar-returning functions.
+the primal reference are rejected for these scalar-returning functions.
+
+A single fixed-array input also supports loops over constant `usize`
+ranges, such as `for i in 0..2 { for j in 0..3 { sum += a[i][j]; } }`.
+Both modes unroll the index calculations and differentiate the actual
+float operations. This path accepts up to eight nonempty dimensions and
+128 total elements. It rejects data-dependent branches and limits unrolling
+to 16,384 MIR statements and terminators. Other loops over duplicated
+references remain unsupported.
 
 For a unit-returning reverse-mode function, one `Duplicated` argument
 may be a writable `&mut f32` or `&mut f64` destination. Its gradient

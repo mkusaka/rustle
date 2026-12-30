@@ -656,7 +656,24 @@ fn copied(a: &[f32; 128]) -> f32 {
     scratch[2] * scratch[2] + scratch[127]
 }
 
+#[autodiff_forward(dfixed, Dual, Dual)]
+#[autodiff_reverse(rfixed, Duplicated, Active)]
+fn fixed(a: &[[f64; 3]; 2]) -> f64 {
+    let mut sum = 1.;
+    for j in 1..3 {
+        for i in 0..2 {
+            sum += a[i][j] * a[i][j];
+        }
+    }
+    sum
+}
+
 fn main() {
+    let a = [[f64::NAN, 1., 2.], [f64::NAN, -3., 4.]];
+    let mut da = [[7., 2., 1.], [8., 4., 3.]];
+    assert_eq!(dfixed(&a, &da), (31., 8.));
+    assert_eq!(rfixed(&a, &mut da, 2.), 31.);
+    assert_eq!(da, [[7., 6., 9.], [8., -8., 19.]]);
     let mut source = [f32::NAN; 128];
     source[2] = 4.;
     source[127] = -3.;
@@ -996,6 +1013,18 @@ fn main() {
     assert_eq!(dbias(black_box(4.), 1., 3.), (3., 0.));
 }
 """
+ARRAY_CONTROL = HEADER + """
+#[autodiff_reverse(df, Duplicated, Active)]
+fn f(a: &[f64; 3]) -> f64 {
+    let mut sum = 0.;
+    for i in 0..3 {
+        if a[i] > 0. { sum += a[i]; }
+    }
+    sum
+}
+fn main() { black_box(df(&[1.; 3], &mut [0.; 3], 1.)); }
+"""
+
 PARTIAL_COPY = HEADER + """
 #[inline(never)]
 fn copy(src: *const f32, dst: *mut f32, n: usize) {
@@ -1316,6 +1345,7 @@ with tempfile.TemporaryDirectory() as directory:
                      "struct-typetree/test.rs", "mixed-struct-typetree/test.rs",
                      "recursion-typetree/test.rs", "nott-flag/test.rs",
                      "scalar-types/f32-typetree/test.rs", "scalar-types/f64-typetree/test.rs",
+                     "type-analysis/array3d/array3d.rs",
                      "type-analysis/f32/f32.rs", "type-analysis/f64/f64.rs",
                      "type-analysis/struct/struct.rs", "type-analysis/array/array.rs",
                      "type-analysis/ref/ref.rs", "type-analysis/mut_ref/mut_ref.rs"):
@@ -1359,7 +1389,7 @@ with tempfile.TemporaryDirectory() as directory:
                 raise SystemExit(f"Incorrect cross-crate autodiff result at level {opt}")
 
     for opt in ("0", "3"):
-        for name, source in (("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
+        for name, source in (("array control", ARRAY_CONTROL), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
                              ("mutating copy", MUTATING_COPY)):
             result = subprocess.run([*cmd, enable, "-Copt-level=" + opt, "--emit=obj", "-"],
                                     env=env, cwd=directory, text=True, input=source, capture_output=True)

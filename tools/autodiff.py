@@ -14,6 +14,7 @@ if "extern crate rustc_attr_ir;" not in (path.parent.parent / "lib.rs").read_tex
 (path.parent / "autodiff.rs").write_text(helper)
 modules = path.parent / "autodiff"
 modules.mkdir(exist_ok=True)
+(modules / "arrays.rs").write_text(Path(__file__).with_name("autodiff-arrays.rs").read_text())
 (modules / "loops.rs").write_text(Path(__file__).with_name("autodiff-loop.rs").read_text())
 (modules / "counters.rs").write_text(Path(__file__).with_name("autodiff-counters.rs").read_text())
 
