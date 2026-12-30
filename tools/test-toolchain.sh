@@ -2,6 +2,11 @@
 # Run from a rustup shell before activating the portable compiler.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
+resident_only=false
+if [[ ${1:-} == --resident-only ]]; then
+    resident_only=true
+    shift
+fi
 host=$(realpath -e "${1:-$repo/target/host}")
 product=$(realpath -e "${2:-$repo/target/portable}")
 tmp=$(mktemp -d)
@@ -41,6 +46,8 @@ if "$repo/tools/link-toolchain.sh" "$host" "$product" >/dev/null 2>&1; then
     exit 1
 fi
 test "$bundle" = "$(realpath -e "$RUSTUP_HOME/toolchains/rustle")"
+python3 "$repo/tools/test-ohm-resident.py" "$host" --registered "$product"
+if [[ $resident_only == true ]]; then exit 0; fi
 cat > Cargo.toml <<'TOML'
 [package]
 name = "toolchain_test"

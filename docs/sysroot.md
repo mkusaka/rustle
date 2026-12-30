@@ -293,6 +293,25 @@ cases cover constants, symbol references, unwinding, register widths and
 half-precision assembly. Override `QEMU_AARCH64_LD_PREFIX` or
 `QEMU_RISCV64_LD_PREFIX` to use a different guest library directory.
 
+For broader checks, select one architecture and use the same archive.
+The discovery rules recognize that architecture's compiletest directives
+and exclude the existing curated native fixtures and supporting modules.
+The runner reports the number selected and the exclusions. For example,
+run all eligible ARM64 programs or the first of eight RV64 shards with
+
+```bash
+python3 tools/test-cross-ui.py "$plugin" "$RUSTLE_HOST_ARCHIVE" --arch aarch64 --discover
+python3 tools/test-cross-ui.py "$plugin" "$RUSTLE_HOST_ARCHIVE" --arch riscv64 --discover --shard 1 8
+```
+
+Shards interleave sorted relative paths. Run indices 1 through 8 with
+the same pinned archive to cover that selection. Each failed control,
+candidate or output comparison fails the shard. A matching native
+host runs the binaries directly with the system GCC. On QEMU without
+binfmt registration, use `--subprocess exclude` and run the complementary
+`--subprocess only` selection on the target host. The default includes
+both sets. A child that cannot execute a foreign binary fails the test.
+
 The separate RV64 frame test exercises wrapping arithmetic, including
 copies with larger stack frames. It checks that branch veneers cannot
 overwrite a pending stack adjustment during function entry or return.

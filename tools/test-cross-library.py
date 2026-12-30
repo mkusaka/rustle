@@ -93,6 +93,16 @@ def compare(plugin, arch, root, extended, stress, build_std, suites):
     rustle = dict(env, RUSTLE_ROOT=str(ROOT), RUSTLE_CLIF_BACKEND=str(plugin), RUSTLE_TRACE="1",
                   RUSTLE_BACKEND=str(ROOT / "crates/backend/target/debug/librustc_codegen_rustle.so"))
     for name in suites:
+        # The baseline AArch64 LLVM control widens f16::mul_add to f32
+        # at O0 and double-rounds a pinned coretests input. Use hardware
+        # half arithmetic for both runs and audit the baseline separately.
+        candidate = rustle
+        reference = control
+        if extended and arch == "aarch64" and name == "coretests":
+            feature = "-Ctarget-feature=+fp16"
+            candidate = dict(rustle, QEMU_CPU="max", RUSTFLAGS=feature)
+            reference = dict(control, QEMU_CPU="max", RUSTFLAGS=control["RUSTFLAGS"] + " " + feature)
+            print(f"{target} {name} uses +fp16 and QEMU max for both backends", flush=True)
         args = ["test", "--offline", "--locked", "--target", target, "-p", name, "--test", name]
         if build_std:
             args.append("-Zbuild-std")
@@ -105,7 +115,7 @@ def compare(plugin, arch, root, extended, stress, build_std, suites):
         if selection:
             args.extend(["--", *selection])
         expected = None
-        for cmd, child in (([cargo], control), ([cli, "rustle"], rustle)):
+        for cmd, child in (([cargo], reference), ([cli, "rustle"], candidate)):
             result = subprocess.run([*cmd, *args], cwd=root, env=child, capture_output=True,
                                     text=True, timeout=None if stress else (7200 if extended else 900))
             if result.returncode:

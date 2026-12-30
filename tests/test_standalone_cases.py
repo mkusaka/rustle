@@ -48,6 +48,8 @@ class Discovery(unittest.TestCase):
             with tarfile.open(archive, "w:xz") as data:
                 for name, source in (
                     ("pass.rs", body),
+                    ("arm.rs", b"//@ only-aarch64\n" + body),
+                    ("rv.rs", b"//@ only-riscv64\n" + body),
                     ("module.rs", b"//@ run-pass\nmod extra;"),
                     ("auxiliary/x.rs", body),
                     ("dependency.rs", b"//@ run-pass\n//@ aux-build: helper.rs"),
@@ -63,6 +65,27 @@ class Discovery(unittest.TestCase):
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             with patch.dict(discover.__globals__, SHA256=digest):
                 self.assertEqual(discover(archive), {"ui/pass.rs": body})
+                for arch, test in [("aarch64", "arm.rs"), ("riscv64", "rv.rs")]:
+                    self.assertEqual(set(discover(archive, target_arch=arch)), {"ui/pass.rs", "ui/" + test})
+
+    def test_subprocess_partition(self):
+        select = runpy.run_path(str(Path(runner["__file__"]).with_name("test-cross-ui.py")))["select_process_cases"]
+        files = {"ui/a.rs": b"//@ run-pass\n//@ needs-subprocess\n",
+                 "ui/b.rs": b"// needs-subprocess\n//@ run-pass\n"}
+        self.assertEqual(select(files, "all"), files)
+        self.assertEqual(list(select(files, "only")), ["ui/a.rs"])
+        self.assertEqual(list(select(files, "exclude")), ["ui/b.rs"])
+
+    def test_cross_shards_are_complete_and_disjoint(self):
+        shard = runpy.run_path(str(Path(runner["__file__"]).with_name("test-cross-ui.py")))["shard"]
+        files = {f"ui/{name}.rs": b"" for name in "cbafedg"}
+        groups = [shard(files, index, 3) for index in range(1, 4)]
+        self.assertEqual(groups[0], ["a.rs", "d.rs", "g.rs"])
+        self.assertCountEqual(sum(groups, []), [name[3:] for name in files])
+        for index, count in ((0, 1), (1, 0), (2, 1), (1, 8)):
+            with self.assertRaises(ValueError):
+                shard(files, index, count)
+
 
     def test_only_worker_interleaving_is_ignored(self):
         match = runner["same_output"]

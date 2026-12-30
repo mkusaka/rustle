@@ -462,6 +462,15 @@ Combine `--build-std --stress` to run both upstream test binaries without
 additional filters. The 3,045 core and 1,502 allocation entries include
 upstream ignores and benchmark smoke tests. QEMU runs can take hours.
 
+The extended AArch64 core tests use `-Ctarget-feature=+fp16` and QEMU's
+`max` CPU for **both** compilers. To inspect the scalar baseline separately,
+run `tools/test-arm64-f16-fma.sh "$RUSTLE_CLIF_BACKEND"`. At optimization
+level 0 the pinned baseline LLVM backend computes the half-precision FMA
+through binary32 and rounds twice. It returns `0x3000` for an upstream
+input whose correctly rounded result is `0x3001`. The scalar probe reports
+this difference and requires `0x3001` from the native-half LLVM control
+and both Rustle paths.
+
 ## Check the GNU C variadic ABI
 
 Use the corresponding cross GCC, QEMU and prebuilt target libraries above.

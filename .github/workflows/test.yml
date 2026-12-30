@@ -24,15 +24,22 @@ jobs:
           rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src,rustc-codegen-cranelift-preview
           tools/build-cranelift.sh
           tools/test-native-arm64-cli.sh target/tools/librustc_codegen_cranelift.so
+      - name: Compare upstream subprocess programs on native ARM64
+        run: |
+          archive="$RUNNER_TEMP/rustc-nightly-src.tar.xz"
+          curl -fsSL --retry 3 --max-time 1200 https://static.rust-lang.org/dist/2026-11-13/rustc-nightly-src.tar.xz -o "$archive"
+          python3 tools/test-cross-ui.py target/tools/librustc_codegen_cranelift.so "$archive" --arch aarch64 --discover --subprocess only
       - name: Bootstrap and relocate the native ARM64 compiler
         if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
         run: |
+          export RUSTLE_HOST_ARCHIVE="$RUNNER_TEMP/rustc-nightly-src.tar.xz"
           RUSTLE_STAGE0_CLIF="$PWD/target/tools/librustc_codegen_cranelift.so" RUSTLE_BUILD_CLIPPY=1 tools/bootstrap-host.sh
           tools/test-host-seed.sh target/host
           tools/build-portable.sh
           python3 tools/verify-cranelift.py --portable target/portable --package hosted --package features
           python3 tools/check-portable-edits.py
           python3 tools/test-portable-watch.py
+          tools/test-toolchain.sh --resident-only
           python3 tools/audit-native.py --host-target aarch64-unknown-linux-gnu --host target/host --portable target/portable
           tools/install-portable.sh "$RUNNER_TEMP/relocated"
   cross-abi:
@@ -56,6 +63,14 @@ jobs:
             tools/test-cross-ffi.sh target/tools/librustc_codegen_cranelift.so "$arch"
           done
           tools/test-riscv64-frame.sh target/tools/librustc_codegen_cranelift.so
+          tools/test-arm64-f16-fma.sh target/tools/librustc_codegen_cranelift.so
+      - name: Check the ARM64 bootstrap dependency with and without DIT support
+        run: |
+          archive="$RUNNER_TEMP/constant_time_eq-0.4.2.crate"
+          curl -fsSL --retry 3 --max-time 300 https://static.crates.io/crates/constant_time_eq/constant_time_eq-0.4.2.crate -o "$archive"
+          root=$(rustc +nightly-2026-11-13 --print sysroot)
+          LD_LIBRARY_PATH="$root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            python3 tools/test-arm-dit-crate.py "$root/bin/rustc" target/tools/librustc_codegen_cranelift.so "$archive"
       - name: Check ARM64 coverage, profile-guided layout and native traces
         run: |
           root=$(rustc +nightly-2026-11-13 --print sysroot)

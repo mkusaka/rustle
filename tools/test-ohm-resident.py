@@ -17,7 +17,7 @@ REVISION = "0b38077174b1df40ae83c6f02897361f5af1d321"
 MARKER = "rustle: cargo run exit status: 0, waiting for edits\n"
 
 
-def outcome(watch, events, offset, expected):
+def outcome(watch, events, offset, expected, *, allow_quick=False):
     deadline = time.monotonic() + 120
     while watch.poll() is None and time.monotonic() < deadline:
         text = events.read_text(errors="replace")[offset:]
@@ -34,9 +34,10 @@ def outcome(watch, events, offset, expected):
         raise SystemExit("Expected one fresh Ohm resident compilation and run")
     rows = [json.loads(line[8:]) for line in lines if line.startswith("rustle: {")]
     if (not rows or not all(r["backend"] == "cranelift" and r["llvm"] is False
-                            and r["llvm_items"] == r["rattle_functions"] == 0 for r in rows)
+                            and r["llvm_items"] == 0 and (allow_quick or r["rattle_functions"] == 0)
+                            for r in rows)
             or not any(r["cranelift_items"] > 0 for r in rows)):
-        raise SystemExit("Expected Cranelift-only Rustle code generation")
+        raise SystemExit("Unexpected resident code generation")
     return offset + len(text)
 
 
@@ -79,6 +80,48 @@ def audit_worker(logs, worker, driver, plugins):
         raise SystemExit("Expected one persistent Ohm compiler worker")
 
 
+def exercise(cargo, tmp, env, *, allow_quick=False):
+    project = tmp / "project"
+    (project / "Cargo.toml").write_text('[package]\nname="resident_probe"\nversion="0.1.0"\nedition="2024"\n')
+    (project / "Cargo.lock").write_text('version = 4\n[[package]]\nname = "resident_probe"\nversion = "0.1.0"\n')
+    source = project / "src/main.rs"
+    program = 'fn main() { println!("value={}", std::hint::black_box(40) + 2); }\n'
+    source.write_text(program)
+    env.update(LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(tmp / "logs/loader"))
+    events = tmp / "events"
+    with events.open("w") as output:
+        watch = subprocess.Popen([*cargo, "watch", "--run", "--offline", "--locked"],
+                                 cwd=project, env=env, stdout=output, stderr=subprocess.STDOUT,
+                                 stdin=subprocess.DEVNULL, start_new_session=True)
+        try:
+            offset = outcome(watch, events, 0, 42, allow_quick=allow_quick)
+            edit = tmp / "edit.rs"
+            edit.write_text(program.replace("+ 2", "+ 3"))
+            edit.replace(source)
+            outcome(watch, events, offset, 43, allow_quick=allow_quick)
+        finally:
+            if watch.poll() is None:
+                os.killpg(watch.pid, signal.SIGTERM)
+            watch.wait(timeout=15)
+
+
+def check_registered(host, product, tmp):
+    # The rustup shim clears inherited toolchain settings on activation.
+    # It must preserve the resident request and select the paired listener.
+    lib = host / "lib/rustlib" / TARGET
+    clif, = (lib / "codegen-backends").glob("librustc_codegen_cranelift*.so")
+    driver, = (host / "lib").glob("librustc_driver*.so")
+    for name in ("cargo", "logs", "project/src"):
+        (tmp / name).mkdir(parents=True)
+    env = dict(os.environ, CARGO_HOME=str(tmp / "cargo"), CARGO_TARGET_DIR=str(tmp / "target"),
+               CARGO_BUILD_BUILD_DIR=str(tmp / "target"), CARGO_PROFILE_DEV_DEBUG="0",
+               CARGO_INCREMENTAL="0", RUSTLE_RESIDENT="1", RUSTLE_MODE="oneshot", RUSTLE_TRACE="1")
+    exercise(["cargo", "+rustle"], tmp, env, allow_quick=TARGET.startswith("x86_64-"))
+    audit_worker(tmp / "logs", product / "rustle-rustc", driver,
+                 {product / "librustc_codegen_rustle.so", clif})
+    print("Registered resident watch passed both builds with one staged worker")
+
+
 def check(host, tmp):
     lib = host / "lib/rustlib" / TARGET
     clif, = (lib / "codegen-backends").glob("librustc_codegen_cranelift*.so")
@@ -92,12 +135,6 @@ def check(host, tmp):
     runpy.run_path(str(ROOT / "tools/audit-native.py"))["guard_path"](guard)
     for name in ("home", "cargo", "logs", "project/src"):
         (tmp / name).mkdir(parents=True)
-    project = tmp / "project"
-    (project / "Cargo.toml").write_text('[package]\nname="resident_probe"\nversion="0.1.0"\nedition="2024"\n')
-    (project / "Cargo.lock").write_text('version = 4\n[[package]]\nname = "resident_probe"\nversion = "0.1.0"\n')
-    source = project / "src/main.rs"
-    program = 'fn main() { println!("value={}", std::hint::black_box(40) + 2); }\n'
-    source.write_text(program)
     env = dict(HOME=str(tmp / "home"), PATH=f"{host}/bin:{guard}:/usr/bin:/bin", LC_ALL="C",
                LD_LIBRARY_PATH=f"{host}/lib:{lib}/lib", RUSTC_BOOTSTRAP="1",
                CARGO_HOME=str(tmp / "cargo"), CARGO_TARGET_DIR=str(tmp / "target"),
@@ -109,22 +146,7 @@ def check(host, tmp):
     if (version != Path(str(clif) + ".rustc-version").read_bytes()
             or f"commit-hash: {REVISION}" not in version.decode().splitlines()):
         raise SystemExit("Unexpected staged Ohm compiler identity")
-    env.update(LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(tmp / "logs/loader"))
-    events = tmp / "events"
-    with events.open("w") as output:
-        watch = subprocess.Popen([host / "bin/cargo", "rustle", "watch", "--run", "--offline", "--locked"],
-                                 cwd=project, env=env, stdout=output, stderr=subprocess.STDOUT,
-                                 stdin=subprocess.DEVNULL, start_new_session=True)
-        try:
-            offset = outcome(watch, events, 0, 42)
-            edit = tmp / "edit.rs"
-            edit.write_text(program.replace("+ 2", "+ 3"))
-            edit.replace(source)
-            outcome(watch, events, offset, 43)
-        finally:
-            if watch.poll() is None:
-                os.killpg(watch.pid, signal.SIGTERM)
-            watch.wait(timeout=15)
+    exercise([host / "bin/cargo", "rustle"], tmp, env)
     if (guard / "called").exists() or (guard / "llvm-called").exists():
         raise SystemExit("Unexpected Ohm toolchain fallback")
     audit_worker(tmp / "logs", host / "bin/rustle-rustc", driver, {plugin, clif})
@@ -134,9 +156,14 @@ def check(host, tmp):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("driver", type=Path)
+    parser.add_argument("--registered", type=Path, metavar="PRODUCT")
     args = parser.parse_args()
     try:
         with tempfile.TemporaryDirectory() as tmp:
-            check(args.driver.resolve(strict=True), Path(tmp).resolve())
+            host = args.driver.resolve(strict=True)
+            if args.registered:
+                check_registered(host, args.registered.resolve(strict=True), Path(tmp).resolve())
+            else:
+                check(host, Path(tmp).resolve())
     except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError):
-        raise SystemExit("Ohm resident watch or loader audit failed") from None
+        raise SystemExit("Resident watch or loader audit failed") from None

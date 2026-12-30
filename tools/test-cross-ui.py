@@ -1,4 +1,5 @@
-"""Compare standalone upstream run-pass programs under a GNU Linux user emulator."""
+"""Compare standalone upstream run-pass programs on native GNU/Linux or under QEMU."""
+import argparse
 import os
 from pathlib import Path
 import runpy
@@ -45,45 +46,92 @@ ARM = ["asm/aarch64/" + name + ".rs" for name in ("const", "sym", "may_unwind", 
 TARGETS = {"aarch64": "aarch64-unknown-linux-gnu", "riscv64": "riscv64gc-unknown-linux-gnu"}
 
 
-def compare(plugin, arch, files):
+def compare(plugin, arch, files, names):
     target = TARGETS[arch]
     sysroot = Path(subprocess.check_output(["rustc", ui["AUDIT"]["NIGHTLY"], "--print", "sysroot"],
                                            text=True).strip())
     libs = os.pathsep.join(filter(None, (str(sysroot / "lib"), os.getenv("LD_LIBRARY_PATH"))))
     env = dict(os.environ, LD_LIBRARY_PATH=libs, RUST_BACKTRACE="0")
     prefix = env.get(f"QEMU_{arch.upper()}_LD_PREFIX", "/usr/" + arch + "-linux-gnu")
-    runner = ["qemu-" + arch, "-L", prefix]
+    native = os.uname().machine == arch
+    runner = [] if native else ["qemu-" + arch, "-L", prefix]
+    linker = "gcc" if native else arch + "-linux-gnu-gcc"
     failed = []
-    for name in COMMON + (ARM if arch == "aarch64" else []):
+    for name in names:
         source = files["ui/" + name]
         revision = arch if name == "asm/label-operand.rs" else ""
         year, flags = ui["options"](source, revision, target_arch=arch)
-        try:
-            with tempfile.TemporaryDirectory() as cwd:
-                (Path(cwd) / "case.rs").write_bytes(source)
-                outputs = []
-                for backend in ("llvm", str(plugin)):
+        if b"extern crate libc" in source:
+            flags.extend(ui["libc_args"](sysroot, target))
+        with tempfile.TemporaryDirectory() as cwd:
+            (Path(cwd) / "case.rs").write_bytes(source)
+            outputs = []
+            for label, backend in (("LLVM", "llvm"), ("Rustle", str(plugin))):
+                binary = "./program"
+                try:
                     subprocess.run([sysroot / "bin/rustc", "case.rs", "--edition", year, "--target", target,
-                                    "-Zcodegen-backend=" + backend, "-Clinker=" + arch + "-linux-gnu-gcc",
-                                    "-Clink-arg=-fuse-ld=bfd", "-Awarnings", *flags, "-o", "program"],
+                                    "-Zcodegen-backend=" + backend, "-Clinker=" + linker,
+                                    "-Clink-arg=-fuse-ld=bfd", "-Awarnings", *flags, "-o", binary],
                                    cwd=cwd, env=env, timeout=180, check=True)
-                    result = subprocess.run([*runner, "./program"], cwd=cwd, env=env, capture_output=True,
+                    result = subprocess.run([*runner, binary], cwd=cwd, env=env, capture_output=True,
                                             timeout=60, check=True)
                     outputs.append((result.stdout, ui["normalize_thread_ids"](result.stderr)))
-                if outputs[0] != outputs[1]:
-                    raise AssertionError("execution output differed")
-            print(arch, name, "passed", flush=True)
-        except (AssertionError, subprocess.SubprocessError) as error:
-            print(arch, name, "LLVM" if backend == "llvm" else "Rustle", error, file=sys.stderr)
-            if isinstance(error, subprocess.CalledProcessError) and error.stderr:
-                sys.stderr.buffer.write(error.stderr)
-            failed.append(name)
-    if failed:
-        raise SystemExit("Failed upstream cases: " + ", ".join(failed))
+                except subprocess.SubprocessError as error:
+                    print(arch, name, label, error, file=sys.stderr)
+                    if getattr(error, "stderr", None):
+                        sys.stderr.buffer.write(error.stderr)
+            if len(outputs) != 2:
+                failed.append(name)
+            elif not ui["same_output"](name, [outputs[1]], [outputs[0]]):
+                print(arch, name, "execution output differed", file=sys.stderr)
+                failed.append(name)
+            else:
+                print(arch, name, "passed", flush=True)
+    print(f"{arch}: {len(names) - len(failed)} passed, {len(failed)} failed", flush=True)
+    return [arch + "/" + name for name in failed]
+
+
+def select_process_cases(files, mode):
+    if mode == "all":
+        return files
+    return {name: source for name, source in files.items()
+            if any(line.startswith(b"//@") and line[3:].strip() == b"needs-subprocess"
+                   for line in source.splitlines()) == (mode == "only")}
+
+
+def shard(files, index, count):
+    names = sorted(key.removeprefix("ui/") for key in files)
+    if not 1 <= index <= count <= len(names):
+        raise ValueError("Expected 1 <= shard index <= shard count <= number of cases")
+    return names[index - 1::count]
 
 
 if __name__ == "__main__":
-    plugin, archive = (Path(p).resolve(strict=True) for p in sys.argv[1:])
-    sources = ui["extract_sources"](archive, ["ui/" + name for name in COMMON + ARM])
-    for arch in TARGETS:
-        compare(plugin, arch, sources)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("plugin", type=Path)
+    parser.add_argument("archive", type=Path)
+    parser.add_argument("--arch", choices=TARGETS)
+    parser.add_argument("--discover", action="store_true", help="run additional standalone UI tests")
+    parser.add_argument("--subprocess", choices=("all", "only", "exclude"), default="all",
+                        help="partition discovered tests by the needs-subprocess directive")
+    parser.add_argument("--shard", nargs=2, type=int, metavar=("INDEX", "COUNT"),
+                        help="run one interleaved shard of the discovered cases (one-based)")
+    args = parser.parse_args()
+    if args.discover and not args.arch:
+        parser.error("--discover needs --arch for compiletest directive selection")
+    if (args.shard or args.subprocess != "all") and not args.discover:
+        parser.error("--shard and --subprocess require --discover")
+    plugin = args.plugin.resolve(strict=True)
+    if args.discover:
+        sources = ui["discover"](args.archive, target_arch=args.arch)
+        sources = select_process_cases(sources, args.subprocess)
+        print(f"needs-subprocess={args.subprocess}: {len(sources)} cases before sharding", flush=True)
+        names = shard(sources, *(args.shard or (1, 1)))
+        failed = compare(plugin, args.arch, sources, names)
+    else:
+        sources = ui["extract_sources"](args.archive, ["ui/" + name for name in COMMON + ARM])
+        failed = []
+        for arch in ([args.arch] if args.arch else TARGETS):
+            failed.extend(compare(plugin, arch, sources, COMMON + (ARM if arch == "aarch64" else [])))
+    if failed:
+        raise SystemExit("Failed upstream cases: " + ", ".join(failed))

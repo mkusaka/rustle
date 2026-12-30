@@ -927,6 +927,16 @@ def check_trace(diagnostics):
     return traces
 
 
+def libc_args(sysroot, target):
+    # rustc-dev also installs compiler-only libc metadata on native hosts.
+    libs = sysroot / "lib/rustlib" / target / "lib"
+    candidates = list(libs.glob("liblibc-*.rlib"))
+    if len(candidates) != 1:
+        raise RuntimeError("Expected one target libc rlib")
+    metadata = candidates[0].with_suffix(".rmeta")
+    return ["--extern=libc=" + str(path) for path in [*candidates, metadata] if path.is_file()]
+
+
 def compare(case, sources, host, product, stock=None, rust_aux=None):
     name, _, revision = case.partition(":")
     source = sources["ui/" + name]
@@ -1045,12 +1055,7 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
                     sysroot = Path(subprocess.check_output(
                         ["rustc", AUDIT["NIGHTLY"], "--print", "sysroot"], text=True,
                         env=current, timeout=30).strip())
-                libs = sysroot / "lib/rustlib/x86_64-unknown-linux-gnu/lib"
-                candidates = list(libs.glob("liblibc-*.rlib"))
-                if len(candidates) != 1:
-                    raise RuntimeError("Expected one target libc rlib")
-                metadata = candidates[0].with_suffix(".rmeta")
-                extra = ["--extern=libc=" + str(path) for path in [*candidates, metadata] if path.is_file()]
+                extra = libc_args(sysroot, "x86_64-unknown-linux-gnu")
                 current["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(
                     [*current.pop("RUSTFLAGS", "").split(), *extra])
         levels = simd_levels() if name == "simd/target-feature-mixup.rs" else None
@@ -1090,7 +1095,7 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
 
 
 
-def discover(archive, panics=False):
+def discover(archive, panics=False, *, target_arch="x86_64"):
     """Select standalone binaries with supported compiletest directives."""
     mode = b"run-fail" if panics else b"run-pass"
     selector = re.compile(rb"^//@[ \t]*" + mode + rb"[ \t]*\r?$", re.M)
@@ -1129,7 +1134,7 @@ def discover(archive, panics=False):
                     counts["curated"] += 1
                     continue
                 try:
-                    options(panic_requirements(body)[0] if panics else body, "")
+                    options(panic_requirements(body)[0] if panics else body, "", target_arch=target_arch)
                 except (RuntimeError, UnicodeError):
                     counts["directive_or_encoding"] += 1
                     continue

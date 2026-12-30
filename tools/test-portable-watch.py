@@ -98,6 +98,18 @@ def check_test_watch(host, product, *, late=False):
         runpy.run_path(str(ROOT / "tools/verify-cranelift.py"))["audit_loader"](root, strict=True)
 
 
+def watch_environment(host, product, root):
+    env = environment(host, product, False)
+    # The resident compiler and the incremental x86 linker are independent.
+    # Native ARM64 can preload rustc_driver while retaining oneshot linking.
+    env.update(CARGO_INCREMENTAL="0", LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(root / "loader"),
+               RUSTLE_RESIDENT="1", RUSTLE_MODE="oneshot")
+    if env.get("RUSTLE_CLIF_ONLY") != "1":
+        env.update(RUSTLE_MODE="daemon", RUSTLE_SOCKET=str(root / "ipc/d"),
+                   RUSTLE_LINK_TRACE=str(root / "links"))
+    return env
+
+
 def check(host, product):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -114,13 +126,8 @@ def check(host, product):
                    'fn main(){unsafe { core::arch::asm!("nop"); } println!("watch result {} {}", edit(41), keep(0));}')
         source.write_text(program)
         log = root / "events"
-        env = environment(host, product, False)
-        links = root / "links"
-        resident = env.get("RUSTLE_CLIF_ONLY") != "1"
-        env.update(CARGO_INCREMENTAL="0", LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(root / "loader"))
-        if resident:
-            env.update(RUSTLE_RESIDENT="1", RUSTLE_MODE="daemon", RUSTLE_SOCKET=str(root / "ipc/d"),
-                       RUSTLE_LINK_TRACE=str(links))
+        env = watch_environment(host, product, root)
+        daemon = env["RUSTLE_MODE"] == "daemon"
         subprocess.run([host / "bin/cargo", "generate-lockfile", "--offline"],
                        cwd=project, env=env, check=True, capture_output=True, timeout=60)
         with log.open("w") as out:
@@ -144,7 +151,8 @@ def check(host, product):
                 source.write_text(program.replace("^ 3", "^ 1"))
                 wait_for("watch result 40 9")
                 source.write_text('compile_error!("bad watch edit");')
-                wait_for("resident compiler status 1" if resident else "bad watch edit")
+                wait_for("bad watch edit")
+                wait_for("resident compiler status 1")
                 wait_for("cargo run exit status: 101")
                 # Stage outside the workspace so only the rename wakes the watcher.
                 staged = root / "main.rs"
@@ -169,30 +177,32 @@ def check(host, product):
                 if watch.poll() is None:
                     os.killpg(watch.pid, signal.SIGTERM)
                 watch.wait(timeout=15)
-                if resident:
+                if daemon:
                     subprocess.run([ROOT / "bin/rustle-driver", "daemon", "stop"], env=env,
                                    capture_output=True, timeout=15)
 
         if events.count("watch result ") != 5:
             raise SystemExit("Stale watch execution")
-        if resident:
-            if events.count("resident compiler status 0") < 5:
-                raise SystemExit("Stale execution or missing resident build")
+        if (events.count("resident compiler status 0") < 5
+                or events.count("resident compiler status 1") < 2
+                or "resident compiler unavailable" in events):
+            raise SystemExit("Stale execution or missing resident build")
+        if daemon:
             leaves = [json.loads(line.split(": ", 1)[1]) for line in events.splitlines()
                       if line.startswith("rustle-leaves: ")]
             if {"sent": 1, "reused": 1} not in leaves:
                 raise SystemExit("Missing changed-body transfer")
-            links_seen = [json.loads(line) for line in links.read_text().splitlines()]
+            links_seen = [json.loads(line) for line in Path(env["RUSTLE_LINK_TRACE"]).read_text().splitlines()]
             if not any(e["hit"] and e["changed"] == 1 for e in links_seen):
                 raise SystemExit("Missing incremental ELF update: " + str(links_seen))
         rows = [json.loads(line[8:]) for line in events.splitlines() if line.startswith("rustle: {")]
         if len(rows) < 2 or any(r["backend"] != "cranelift" or r["llvm"] or r["llvm_items"] for r in rows):
             raise SystemExit("Unexpected codegen trace")
         runpy.run_path(str(ROOT / "tools/verify-cranelift.py"))["audit_loader"](root, strict=True)
-        if not resident and (any(r["rattle_functions"] for r in rows)
-                             or not any(r["cranelift_items"] for r in rows)):
+        if not daemon and (any(r["rattle_functions"] for r in rows)
+                           or not any(r["cranelift_items"] for r in rows)):
             raise SystemExit("Expected Cranelift-only watch codegen")
-        mode = "Resident" if resident else "Cranelift-only"
+        mode = "Resident" if daemon else "Cranelift-only resident"
         print(f"{mode} watch recovered from a bad edit without loading LLVM")
 
 
