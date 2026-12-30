@@ -343,6 +343,20 @@ class WrapperTests(unittest.TestCase):
                         order = [*file_flags, inline] if first else [inline, *file_flags]
                         self.assertEqual(expanded, before + order)
 
+    def test_explicit_config_file_with_equals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "os=linux.toml"
+            config.write_text("build.jobs=1")
+            inline = "--config=build.target-dir='ci/out'"
+            expand = API["expand_config_files"]
+            predicate = """--config=target.'cfg(a/b)'.rustflags=["--cfg","demo"]"""
+            self.assertEqual(expand([predicate]), [predicate])
+            for flags in (["--config", str(config)], [f"--config={config}"]):
+                self.assertEqual(expand([*flags, inline]), ["--config=build.jobs=1", inline])
+            config.write_text('build.rustc-wrapper="other"')
+            with self.assertRaisesRegex(API["Error"], "inline --config"):
+                expand(["--config", str(config)])
+
     def test_dep_info_paths_are_forwarded(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "ci/options.toml"

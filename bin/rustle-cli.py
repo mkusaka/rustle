@@ -416,7 +416,8 @@ def inline_config_allowed(text, *, targets_only=False):
         return boolean
     if value.startswith("-") or (number is not None and number >= 2**32):
         return False
-    if key in ("term.quiet", "term.verbose"):
+    if key in ("term.quiet", "term.verbose", "term.hyperlinks", "term.unicode",
+               "term.progress.term-integration"):
         return boolean
     if key in ("term.color", "term.progress.when"):
         return quoted in ("auto", "always", "never")
@@ -590,7 +591,8 @@ def expand_config_files(flags, track=None):
         else:
             result.append(flag)
             continue
-        if "=" in value:
+        # Only a slash before the first '=' marks an explicit path.
+        if "=" in value and ("/" not in value.partition("=")[0] or inline_config_allowed(value)):
             result.append("--config=" + value)
             continue
         if value.startswith("-"):

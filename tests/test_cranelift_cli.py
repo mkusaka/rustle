@@ -33,9 +33,11 @@ class WorkspaceSelection(unittest.TestCase):
     def test_directory_and_terminal_overrides(self):
         allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
         for text in ("'build' . 'target-dir' = 'here'", "term.color='never'", "term.quiet=true",
+                     "term.hyperlinks=false", "term.unicode=true", "term.progress.term-integration=false",
                      "term.verbose=false", "term.progress.when='always'", "term.progress.width=80"):
             self.assertTrue(allowed(text))
         for text in ("'build.target-dir'='out'", "build.'target-dir'='out' # comment", "term.color='true'",
+                     "term.hyperlinks='false'", "term.unicode=0", "term.progress.term-integration='auto'",
                      "term.quiet='false'", "term.progress.width=0", "term.progress.when='never'\nbuild.rustc='other'"):
             self.assertFalse(allowed(text))
 
@@ -1368,6 +1370,8 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                 check("inline", "--config", "build.build-dir='inline'", CARGO_BUILD_BUILD_DIR="from env")
                 check("other", '--config=build.build-dir="{workspace-root}/other"')
                 check("quoted", "--config", "build . 'build-dir'='quoted'", "--config=term.color='never'",
+                      "--config=term.hyperlinks=false", "--config=term.unicode=true",
+                      "--config=term.progress.term-integration=false",
                       "--config=term.progress.when='never'", "--config=term.quiet=true")
         self.assertTrue((self.root / "results/rustle").is_dir())
 
@@ -1553,7 +1557,7 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
 
     def test_config_file_target_and_profile(self):
         self.require_clif()
-        config = self.root / "ci/options.toml"
+        config = self.root / "ci/os=linux.toml"
         config.parent.mkdir()
         config.write_text("""
 # Paths are relative to the parent of ci/, like Cargo's own --config.
@@ -1574,11 +1578,11 @@ debug-assertions = false
         for item in ("0", "1"):
             with self.subTest(python=item):
                 env = dict(RUSTLE_PYTHON=item, CARGO_BUILD_TARGET="unavailable-unknown-linux-gnu")
-                result = self.invoke("run", "--config", "ci/options.toml", "--", "--config=app", **env)
+                result = self.invoke("run", "--config", "ci/os=linux.toml", "--", "--config=app", **env)
                 self.assertEqual(result.stdout.strip(), "false --config=app")
                 self.assertTrue((self.root / "ci target/rustle").is_dir())
                 self.assertTrue((self.root / "ci build/rustle").is_dir())
-                result = self.invoke("run", "--config=ci/options.toml",
+                result = self.invoke("run", "--config=ci/os=linux.toml",
                                      '--config=profile.dev.package."clif_app@0.1.0".debug-assertions=true',
                                      "--", "--config=app", **env)
                 self.assertEqual(result.stdout.strip(), "true --config=app")

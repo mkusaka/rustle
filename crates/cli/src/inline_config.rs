@@ -374,7 +374,8 @@ fn allowed(text: &str) -> bool {
         }
         ["resolver", "incompatible-rust-versions"] => matches!(quoted, Some("allow" | "fallback")),
         ["net", "retry"] => number.is_some(),
-        ["term", "quiet" | "verbose"] => boolean,
+        ["term", "quiet" | "verbose" | "hyperlinks" | "unicode"]
+        | ["term", "progress", "term-integration"] => boolean,
         ["term", "color"] | ["term", "progress", "when"] => {
             matches!(quoted, Some("auto" | "always" | "never"))
         }
@@ -627,7 +628,12 @@ pub(crate) fn expand_files(
             result.push(flag);
             continue;
         };
-        if value.contains('=') {
+        // A slash before the first '=' marks an explicit path. A slash in
+        // the value of an inline assignment does not.
+        if value
+            .split_once('=')
+            .is_some_and(|(key, _)| !key.contains('/') || allowed(&value))
+        {
             result.push(format!("--config={value}"));
             continue;
         }
@@ -945,6 +951,9 @@ mod tests {
             r#"target.'cfg(target_arch = "aarch64")'.rustflags=["--cfg=arm_ci"]"#,
             "term.quiet=true",
             "term.verbose=false",
+            "term.hyperlinks=false",
+            "term.unicode=true",
+            "term.progress.term-integration=false",
             "term.progress.when='always'",
             "term.progress.width=80",
             "build.build-dir='cache dir'",
@@ -1063,6 +1072,9 @@ mod tests {
             "build.'target-dir'='out' # comment",
             "term.color='true'",
             "term.quiet='false'",
+            "term.hyperlinks='false'",
+            "term.unicode=0",
+            "term.progress.term-integration='auto'",
             "term.progress.width=0",
             "term.progress.when='never'\nbuild.rustc='other'",
             "build.target-dir='out' # comment",
