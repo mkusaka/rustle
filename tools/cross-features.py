@@ -593,3 +593,87 @@ cases = "        " + "\n        | ".join(names) + """ => {
 
 """
 arm.write_text(text.replace(anchor, cases + anchor))
+
+text = arm.read_text()
+start = text.index('        "llvm.aarch64.neon.ld1x4.v16i8.p0" => {')
+end = text.index('        _ if intrinsic.starts_with("llvm.aarch64.neon.abs.v")', start)
+ops = [pattern.format(n) for n in (2, 3, 4) for pattern in
+       ("ld1x{}", "st1x{}", "ld{}", "st{}", "ld{}r", "ld{}lane", "st{}lane")]
+patterns = " | ".join(f'"{op}"' for op in ops)
+cases = """        _ if intrinsic.starts_with("llvm.aarch64.neon.")
+            && matches!(intrinsic.split('.').nth(3), Some(PATTERNS)) => {
+            let op = intrinsic.split('.').nth(3).unwrap();
+            let load = op.starts_with("ld");
+            let replicate = op.ends_with('r');
+            let single = op.ends_with("lane");
+            let sequential = op.contains('x');
+            let n = usize::from(op.as_bytes()[if sequential { 4 } else { 2 }] - b'0');
+            let inputs = if !load || single { n } else { 0 };
+            if args.len() != inputs + usize::from(single) + 1 {
+                bug_on_incorrect_arg_count(intrinsic);
+            }
+            let vectors: Vec<_> = args[..inputs].iter().map(|a| codegen_operand(fx, &a.node)).collect();
+            let ptr = codegen_operand(fx, &args.last().unwrap().node).load_scalar(fx);
+            let vector = if load { ret.layout().field(&*fx, 0) } else { vectors[0].layout() };
+            let (lanes, ty) = vector.ty.simd_size_and_type(fx.tcx);
+            let width = fx.layout_of(ty).size.bytes();
+            // Move raw bits, including signaling NaNs and half precision values.
+            let raw = match width {
+                1 => fx.tcx.types.u8,
+                2 => fx.tcx.types.u16,
+                4 => fx.tcx.types.u32,
+                8 => fx.tcx.types.u64,
+                _ => fx.tcx.dcx().fatal("unsupported NEON memory element width"),
+            };
+            let layout = fx.layout_of(raw);
+            let clif = fx.clif_type(raw).unwrap();
+            // At O0 the const generic is still a MIR local widened from i32
+            // to i64. Use that operand directly for the lane selection.
+            let index = single.then(|| codegen_operand(fx, &args[n].node).load_scalar(fx));
+            // Read all operands before writing any result. In particular an
+            // in-place deinterleave can overlap later source addresses.
+            let mut pending = Vec::new();
+            for j in 0..n {
+                let scalar = if replicate || (single && load) {
+                    Some(fx.bcx.ins().load(clif, MemFlagsData::new(), ptr, (j as u64 * width) as i32))
+                } else { None };
+                if let Some(idx) = index {
+                    let mut chosen = None;
+                    for i in 0..lanes {
+                        let old = vectors[j].value_typed_lane(fx, raw, i).load_scalar(fx);
+                        let at_lane = fx.bcx.ins().icmp_imm_u(IntCC::Equal, idx, i as i64);
+                        if let Some(value) = scalar {
+                            let result = fx.bcx.ins().select(at_lane, value, old);
+                            pending.push((j, i, 0, result));
+                        } else {
+                            chosen = Some(fx.bcx.ins().select(at_lane, old, chosen.unwrap_or(old)));
+                        }
+                    }
+                    if let Some(value) = chosen {
+                        pending.push((j, 0, (j as u64 * width) as i32, value));
+                    }
+                    continue;
+                }
+                for i in 0..lanes {
+                    let slot = if sequential { j as u64 * lanes + i } else { i * n as u64 + j as u64 };
+                    let offset = (slot * width) as i32;
+                    let val = if load {
+                        scalar.unwrap_or_else(|| fx.bcx.ins().load(clif, MemFlagsData::new(), ptr, offset))
+                    } else {
+                        vectors[j].value_typed_lane(fx, raw, i).load_scalar(fx)
+                    };
+                    pending.push((j, i, offset, val));
+                }
+            }
+            for (j, i, offset, val) in pending {
+                if load {
+                    let field = ret.place_field(fx, FieldIdx::from_usize(j));
+                    field.place_typed_lane(fx, raw, i).write_cvalue(fx, CValue::by_val(val, layout));
+                } else {
+                    fx.bcx.ins().store(MemFlagsData::new(), val, ptr, offset);
+                }
+            }
+        }
+
+""".replace("PATTERNS", patterns)
+arm.write_text(text[:start] + cases + text[end:])

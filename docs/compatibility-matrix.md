@@ -418,6 +418,20 @@ to check TBL and TBX with one through four tables. Each backend executes
 all 256 byte indices on both vector lengths, including 4,096 result bytes
 and guard checks for short stores.
 
+### AArch64 NEON structured loads and stores
+
+Run `python3 tools/test-aarch64-memory.py "$root/bin/rustc" "$plugin"`
+with the pinned AArch64 GNU sysroot, aarch64-linux-gnu-gcc, qemu-aarch64
+and `QEMU_LD_PREFIX` set to the target runtime root. The test calls
+`core::arch::aarch64` from an executable built separately with Rustle and
+LLVM at optimization levels 0 and 3. It compares 312 results per build
+with a byte model, including sentinel bytes around every store.
+
+The cases use two to four vectors, both 64-bit and 128-bit, with signed
+8-, 16-, 32- and 64-bit integers and 32- and 64-bit floats. They cover
+sequential and interleaved access, replicated loads and the first and
+last lanes. They do not check instruction selection or fault behavior.
+
 ### AArch64 NEON insertion, multiplication and conversion
 
 Run `tools/test-aarch64-insert.py` and `tools/test-aarch64-fcvt.py` with
