@@ -32,6 +32,45 @@ def replace(path, anchor, new):
     p.write_text(text.replace(anchor, new))
 
 
+# The 0.137 AArch64 backend already pins the input/output pairs for
+# CASPAL. Use the same constraints for a baseline ARMv8 exclusive loop.
+# The alternate sequence is 44 bytes, within Inst::worst_case_size.
+if package["version"] != "0.135.0":
+    replace("isa/aarch64/lower.isle", "(rule lse_atomic_cas_i128 2 (lower (and (use_lse)",
+            "(rule lse_atomic_cas_i128 2 (lower (and")
+    anchor = "            collector.reg_fixed_use(rn, xreg(28));"
+    replace("isa/aarch64/inst/mod.rs", anchor, anchor + """
+            // x16/x17 are reserved scratch registers. Reserve the STXP status too.
+            collector.reg_clobbers(regalloc2::PRegSet::empty().with(regs::xreg_preg(15)));""")
+    replace("isa/aarch64/inst/emit.rs", "                sink.put4(enc_casp(rd_lo, rt_lo, rn));", """
+                if emit_info.isa_flags.has_lse() {
+                    sink.put4(enc_casp(rd_lo, rt_lo, rn));
+                } else {
+                    // Keep the expected pair in x24:x25 until the exclusive
+                    // store succeeds. Even a mismatch must validate the load.
+                    debug_assert_eq!(rs_lo, xreg(24));
+                    debug_assert_eq!(rt_lo, xreg(26));
+                    debug_assert_eq!(rn, xreg(28));
+                    sink.put4(0xc87fc790); // retry: ldaxp x16, x17, [x28]
+                    sink.put4(0xeb18021f); // cmp x16, x24
+                    sink.put4(0xfa590220); // ccmp x17, x25, #0, eq
+                    sink.put4(0x54000081); // b.ne mismatch
+                    if let Some(code) = flags.trap_code() {
+                        sink.add_trap(code);
+                    }
+                    sink.put4(0xc82fef9a); // stlxp w15, x26, x27, [x28]
+                    sink.put4(0x35ffff6f); // cbnz w15, retry
+                    sink.put4(0x14000005); // b done
+                    if let Some(code) = flags.trap_code() {
+                        sink.add_trap(code);
+                    }
+                    sink.put4(0xc82fc790); // mismatch: stlxp w15, x16, x17, [x28]
+                    sink.put4(0x35ffff0f); // cbnz w15, retry
+                    sink.put4(0xaa1003f8); // mov x24, x16
+                    sink.put4(0xaa1103f9); // mov x25, x17
+                }""")
+
+
 # Part of the stencil so reusing a compiler context cannot leak the previous
 # function's choice. Preserve the VersionMarker as the first field.
 f = "ir/function.rs"

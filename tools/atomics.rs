@@ -1,7 +1,7 @@
 fn rustle_arm64_atomic(fx: &FunctionCx<'_, '_, '_>) -> bool {
     let target = &fx.tcx.sess.target;
     target.arch == rustc_target::spec::Arch::AArch64
-        && target.os == rustc_target::spec::Os::Linux
+        && (RUSTLE_PAIR_CAS || target.os == rustc_target::spec::Os::Linux)
         && target.endian == rustc_abi::Endian::Little
         && fx.pointer_type == types::I64
 }
@@ -96,6 +96,9 @@ fn rustle_compare_exchange128(
     replacement: Value,
 ) -> Value {
     if rustle_arm64_atomic(fx) {
+        if RUSTLE_PAIR_CAS {
+            return fx.bcx.ins().atomic_cas(MemFlagsData::trusted(), ptr, expected, replacement);
+        }
         return rustle_arm64_cas(fx, ptr, expected, replacement);
     }
     if !rustle_local_cx16(fx) && rustle_libatomic(fx) {

@@ -29,7 +29,7 @@ fn cas(value: &AtomicU128, old: u128) -> Result<u128, u128> {
 
 use std::sync::{
     Barrier,
-    atomic::{AtomicU128, Ordering::*},
+    atomic::{AtomicI128, AtomicU128, Ordering::*},
 };
 use std::thread;
 
@@ -42,7 +42,31 @@ fn check(n: u128) -> usize {
     assert!(n as usize <= WORKERS * COUNT);
     n as usize
 }
+
+fn boundaries() {
+    let high = 1u128 << 127;
+    let u = AtomicU128::new(high);
+    assert_eq!(u.fetch_min(high - 1, Relaxed), high);
+    assert_eq!(u.fetch_max(u128::MAX, AcqRel), high - 1);
+    assert_eq!(u.fetch_add(1, Acquire), u128::MAX);
+    assert_eq!(u.fetch_sub(1, Release), 0);
+    assert_eq!(u.fetch_and(high | 7, SeqCst), u128::MAX);
+    assert_eq!(u.fetch_or(8, Relaxed), high | 7);
+    assert_eq!(u.fetch_xor(5, SeqCst), high | 15);
+    assert_eq!(u.fetch_nand(15, Relaxed), high | 10);
+    assert_eq!(u.swap(42, SeqCst), !10);
+    u.store(high, Release);
+    assert_eq!(u.load(Acquire), high);
+
+    let i = AtomicI128::new(i128::MIN);
+    assert_eq!(i.fetch_max(i128::MAX, AcqRel), i128::MIN);
+    assert_eq!(i.fetch_min(-1, SeqCst), i128::MAX);
+    assert_eq!(i.fetch_max(i128::MIN, SeqCst), -1);
+    assert_eq!(i.load(Relaxed), -1);
+}
+
 fn main() {
+    boundaries();
     let value = AtomicU128::new(0);
     let barrier = Barrier::new(WORKERS);
     let mut tickets = thread::scope(|scope| {

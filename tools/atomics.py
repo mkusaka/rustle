@@ -1,4 +1,4 @@
-"""Lower Linux 128-bit atomics on x86-64 and little-endian AArch64."""
+"""Lower 128-bit atomics on Linux x86-64 and little-endian AArch64."""
 from pathlib import Path
 import sys
 
@@ -48,4 +48,6 @@ text = text.replace(rmw, """        sym::atomic_xchg | sym::atomic_xadd | sym::a
             );
         }
 """ + rmw)
-source.write_text(text + "\n" + Path(__file__).with_suffix(".rs").read_text())
+# The Ohm compiler pins Cranelift 0.135 and keeps the Linux helper.
+pair = "false" if "--ohm-1.100.0-18" in sys.argv[2:] else "true"
+source.write_text(text + f"\nconst RUSTLE_PAIR_CAS: bool = {pair};\n" + Path(__file__).with_suffix(".rs").read_text())

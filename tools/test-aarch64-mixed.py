@@ -55,9 +55,9 @@ def fixture():
     return "\n".join(src).encode(), cases
 
 
-def compile_code(compiler, objdump, target, engine, source):
+def compile_code(compiler, objdump, target, engine, source, *flags):
     cmd = [compiler, "-Zcodegen-backend=" + engine, "--target", target, "-Cpanic=abort",
-           "--crate-type=lib", "-O", "-Awarnings", "--emit=obj", "-o", "mixed.o", "-"]
+           "--crate-type=lib", "-O", "-Awarnings", "--emit=obj", *flags, "-o", "mixed.o", "-"]
     if engine == "llvm":
         cmd.insert(1, "-Zmerge-functions=disabled")
     with tempfile.TemporaryDirectory() as cwd:

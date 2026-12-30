@@ -28,7 +28,7 @@ for script in (
     "function-sections", "pair-transmute", "vectorcall", "simd-views", "slice-debug", "cf-return", "jump-tables", "retag", "gnu-as", "return-thunk", "retpoline", "lto", "split-dwarf", "debug-locals", "asm-frame", "native-coverage", "native-pgo",
     "xray-stage", "unwind-tables", "visibility", "odr", "available", "emutls", "debug-profile", "interrupt", "large-model", "forward-fill", "asan", "big-stack", "nostd-memory", "eii", "elf-osabi", "riscv", "cross-abi", "apple-x86", "cross-features", "aarch64-varargs", "aarch64-va-list", "win64-lanes",
 ):
-    extra = [ohm] if ohm in sys.argv[1:] and script in ("cf-return", "retag") else []
+    extra = [ohm] if ohm in sys.argv[1:] and script in ("cf-return", "retag", "atomics") else []
     subprocess.run([sys.executable, Path(__file__).with_name(script + ".py"), *args, *extra],
                    check=True)
 

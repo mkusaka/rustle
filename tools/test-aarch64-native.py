@@ -52,6 +52,10 @@ def main(compiler, plugin):
             compile(stress, level, "--cfg", "outline_probe", "-o", binary)
             inspect(binary, arm)
             subprocess.run([*runner, binary], check=True, timeout=60, cwd=directory)
+            if runner:
+                compile(stress, level, "-Ctarget-feature=+lse", "-o", binary)
+                inspect(binary, arm)
+                subprocess.run([*runner, "-cpu", "max", binary], check=True, timeout=60, cwd=directory)
             for panic in ("abort", "unwind"):
                 compile("test-cross-personality.rs", level, "--crate-type=lib", "--emit=obj",
                         "-Cpanic=" + panic, "-o", "check.o")
@@ -67,7 +71,7 @@ def main(compiler, plugin):
                 compile(source, level, "-Cpanic=unwind", "-o", binary)
                 inspect(binary, arm)
                 subprocess.run([*runner, binary], check=True, timeout=60, cwd=directory)
-        print("Linux ARM64 verified 8 objects and 19 executions " +
+        print(f"Linux ARM64 verified 8 objects and {21 if runner else 19} executions " +
               ("under QEMU" if runner else "on the native host"))
 
 

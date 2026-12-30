@@ -1,6 +1,7 @@
 # Rustle compatibility matrix
 
-The portable Cargo product targets x86-64 GNU/Linux. A standalone object
+The portable Cargo product targets x86-64 GNU/Linux and has an
+experimental [ARM64 host build](host.md#build-the-cranelift-plugin-on-an-aarch64-host). A standalone object
 for a different target does not establish working linkage, unwinding,
 runtime libraries, a Cargo sysroot or safe execution there.
 
@@ -117,6 +118,7 @@ python3 tools/test-aarch64-va-forward.py "$root/bin/rustc" "$plugin"
 # GNU AArch64 binutils must be on PATH for the linked atomic probe.
 rustup target add --toolchain nightly-2026-11-13 aarch64-unknown-linux-gnu
 python3 tools/test-aarch64-atomic.py "$root/bin/rustc" "$plugin"
+python3 tools/test-aarch64-cas.py "$root/bin/rustc" "$plugin"
 python3 tools/test-cross-cargo.py "$root/bin/rustc" "$plugin" aarch64
 ```
 
@@ -180,10 +182,15 @@ then checks that decoded unwind operations recover the incoming registers
 and stack pointer at each instruction boundary. Bodies of 1 MiB or larger
 still require multiple records and are omitted.
 
-On little-endian Linux AArch64, 128-bit atomics use a load-exclusive and
-store-exclusive pair. The linked test runs both compilers' code with
-Unicorn, including a carry into the upper word and successful and failed
-compare-exchange operations. The Linux execution suite also checks all 16,384
+On 64-bit little-endian AArch64, the Cranelift 0.137 emitter lowers
+128-bit compare-exchange directly in the function. Baseline ARMv8 uses
+LDAXP/STLXP and validates the loaded pair on mismatch. With LSE it uses
+CASPAL. The standalone test runs both forms in Unicorn on Linux ELF,
+Darwin Mach-O and Windows COFF code. For each compiler and target it
+checks the old pair, the final value and the preserved registers on a
+match and three mismatches. It does not exercise a Darwin or Windows OS.
+The Linux linked test also checks a carry into the upper word.
+The Linux execution suite also checks all 16,384
 updates from four threads mixing fetch-add and compare-exchange at both
 optimization levels. It runs both Rustle's inline operations and the
 staged compiler-builtins CAS16 fallback. On a mismatch the fallback uses
@@ -191,9 +198,8 @@ STXP to validate the observed pair and retries if another writer intervened.
 The patch is confined to the private source copies for the rebuilt sysroot
 and portable Cargo build-std. The nightly runtime is unchanged. The test
 checks for torn reads and lost updates without proving every ordering
-guarantee. Use an AArch64 GNU linker name so the
-backend selects the matching assembler. The test uses rlibs to include
-the separate assembly object.
+guarantee. The older Ohm Cranelift 0.135 build retains the separate Linux
+assembly helper.
 
 ### AArch64 CPU selection
 

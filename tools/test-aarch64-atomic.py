@@ -62,7 +62,7 @@ def main(compiler, plugin):
     linker = "aarch64-linux-gnu-ld"
     with tempfile.TemporaryDirectory() as tmp:
         for engine in ("llvm", plugin):
-            # The rlib contains both Rust code and the assembler-defined helpers.
+            # Disable external runtime dispatch for the freestanding LLVM control.
             extra = ["-Ctarget-feature=-outline-atomics"] if engine == "llvm" else []
             subprocess.run([compiler, "--crate-type=lib", "--edition=2024", "-O",
                             "--target=aarch64-unknown-linux-gnu", "-Cpanic=abort",
