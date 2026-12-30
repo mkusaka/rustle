@@ -288,19 +288,31 @@ def check_mapper_forms(cmd, run, linker="gcc", runner=()):
             raise SystemExit(f"OpenMP {name} mapper ABI mismatch")
 
 
-def check_host_image(cmd, run, linker, runner, folder):
+def check_host_image(cmd, run, linker, runner, folder, *, musl=False):
     # Exercise rustc's built-in -lomptarget / -lomp link path with private
     # providers. The mock device payload is a real ELF, never executed.
     root = Path(folder)
     image = root / "device image.elf"
-    for name, source in (("libomptarget.so", HOST_RUNTIME), ("libomp.so", "int stub;")):
-        if run([linker, "-x", "c", "-fPIC", "-shared", "-", "-o", name], source).returncode:
+    for name, source in (("libomptarget", HOST_RUNTIME), ("libomp", "int stub;")):
+        if musl:
+            ar = linker.removesuffix("gcc") + "ar"
+            if (run([linker, "-x", "c", "-ffreestanding", "-c", "-", "-o", name + ".o"], source).returncode
+                    or run([ar, "rcs", name + ".a", name + ".o"]).returncode):
+                raise SystemExit("Static OpenMP Host fixture failed to build")
+        elif run([linker, "-x", "c", "-fPIC", "-shared", "-", "-o", name + ".so"], source).returncode:
             raise SystemExit("OpenMP Host fixture failed to build")
     flags = [*cmd, "-Zunstable-options", "-Csymbol-mangling-version=v0",
              "--crate-name=host_image", "-Clinker=" + linker, "-Clinker-features=-lld",
              "-Clink-arg=-fuse-ld=bfd", "-Zpre-link-arg=runtime.o", f"-Lnative={root}",
-             f"-Clink-arg=-Wl,-rpath,{root}", "-Ccodegen-units=2", "-o", "host"]
-    payload = (root / "libomp.so").read_bytes()
+             "-Ccodegen-units=2", "-o", "host"]
+    if musl:
+        # Keep both provider archives static and use a separate ELF payload.
+        if run([linker, "-shared", "-nostdlib", "libomp.o", "-o", "fixture.so"]).returncode:
+            raise SystemExit("OpenMP device image fixture failed to build")
+        payload = (root / "fixture.so").read_bytes()
+    else:
+        flags.append(f"-Clink-arg=-Wl,-rpath,{root}")
+        payload = (root / "libomp.so").read_bytes()
     unsupported = "-Zoffload is not supported"
     invalid_header = "expected a little-endian ELF64 OpenMP device image"
     (root / "device.ptx").write_bytes(payload)
@@ -385,16 +397,23 @@ def check(compiler, backend, target=None):
     env = dict(os.environ, RUSTC_BOOTSTRAP="1")
     cmd = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024"]
     runner, linker = [], "gcc"
+    musl = target is not None and target.endswith("-musl")
     if target is not None:
-        if target not in ("aarch64-unknown-linux-gnu", "riscv64gc-unknown-linux-gnu"):
-            raise SystemExit("Expected a GNU AArch64 or RV64 target")
+        if target not in ("aarch64-unknown-linux-gnu", "riscv64gc-unknown-linux-gnu",
+                          "aarch64-unknown-linux-musl", "riscv64gc-unknown-linux-musl"):
+            raise SystemExit("Expected an AArch64 or RV64 GNU or musl target")
         arch = "riscv64" if target.startswith("riscv64") else "aarch64"
         report = subprocess.check_output([compiler, "-vV"], env=env, text=True, timeout=120)
-        if f"host: {target}" not in report:
+        gnu_target = target.removesuffix("musl") + "gnu" if musl else target
+        if f"host: {target}" not in report and f"host: {gnu_target}" not in report:
             guest_lib = os.getenv(f"QEMU_{arch.upper()}_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu"))
-            runner = [f"qemu-{arch}", "-L", guest_lib]
+            runner = [f"qemu-{arch}"]
+            if not musl:
+                runner += ["-L", guest_lib]
             linker = f"{arch}-linux-gnu-gcc"
         cmd.extend(["--target=" + target, "-Zunstable-options", "-Clinker=" + linker])
+        if musl:
+            cmd.extend(["-Clink-self-contained=yes", "-Ctarget-feature=+crt-static"])
     with tempfile.TemporaryDirectory() as folder:
         def run(args, source=""):
             return subprocess.run(args, cwd=folder, env=env, text=True, input=source,
@@ -414,7 +433,13 @@ def check(compiler, backend, target=None):
                 raise SystemExit(f"OpenMP query ABI check failed at opt-level {level}")
         check_launch(cmd, run, linker, runner)
         check_mapper_forms(cmd, run, linker, runner)
-        check_host_image(cmd, run, linker, runner, folder)
+        check_host_image(cmd, run, linker, runner, folder, musl=musl)
+        if musl:
+            for binary in ("query", "launch", "mapper", "host"):
+                headers = run(["readelf", "-lW", binary])
+                dynamic = run(["readelf", "-dW", binary])
+                if headers.returncode or dynamic.returncode or "INTERP" in headers.stdout or "NEEDED" in dynamic.stdout:
+                    raise SystemExit(f"Expected a static musl executable for {binary}")
         # The host pass runs before backend codegen and writes a list of
         # kernel instances. Use a real kernel attribute and no runtime.
         metadata = [*cmd, "-Zunstable-options", "-Csymbol-mangling-version=v0",

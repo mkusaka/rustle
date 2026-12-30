@@ -93,7 +93,9 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
                        && std::path::Path::new(path).is_file()
                        && path.ends_with(".elf"))
                     && matches!(sess.opts.target_triple.to_string().as_str(),
-                        "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu")
+                        "x86_64-unknown-linux-gnu"
+                        | "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl"
+                        | "riscv64gc-unknown-linux-gnu" | "riscv64gc-unknown-linux-musl")
                     && sess.opts.output_types.contains_key(&OutputType::Exe)
                     && sess.opts.output_types.keys().all(|kind| {
                         matches!(kind, OutputType::Exe | OutputType::DepInfo)
@@ -102,7 +104,9 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
                     && !z.no_link && !z.link_only)
                 && !(matches!(z.offload.as_slice(), [rustc_session::config::Offload::Test])
                     && matches!(sess.opts.target_triple.to_string().as_str(),
-                        "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu"))
+                        "x86_64-unknown-linux-gnu"
+                        | "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl"
+                        | "riscv64gc-unknown-linux-gnu" | "riscv64gc-unknown-linux-musl"))
                 && !(matches!(z.offload.as_slice(),
                 [rustc_session::config::Offload::HostMetadata(path)] if !path.is_empty())
                 && sess.opts.output_types.contains_key(&OutputType::Metadata)
@@ -188,9 +192,11 @@ path.write_text(text.replace(anchor, anchor + """
         if matches!(tcx.sess.opts.unstable_opts.offload.as_slice(),
             [rustc_session::config::Offload::Host(_)])
             && (tcx.crate_types() != [rustc_structures::CrateType::Executable]
-                || tcx.sess.crt_static(None))
+                || (tcx.sess.crt_static(None)
+                    && !matches!(tcx.sess.opts.target_triple.to_string().as_str(),
+                        "aarch64-unknown-linux-musl" | "riscv64gc-unknown-linux-musl")))
         {
-            tcx.dcx().fatal("OpenMP Host requires a dynamically linked executable");
+            tcx.dcx().fatal("OpenMP Host requires a dynamic GNU executable or a static musl executable");
         }
         if tcx.sess.sanitizers() == rustc_target::spec::SanitizerSet::SHADOWCALLSTACK
             && self.config.as_ref().unwrap().jit_mode

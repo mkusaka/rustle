@@ -1673,8 +1673,9 @@ unchanged-source checks.
 
 ## OpenMP Test mode
 
-A staged x86-64, AArch64 or RV64 GNU/Linux Cranelift backend advertising
-`(rustle-offload-test-v1)` accepts a single `-Zoffload=Test`. For a nightly
+A staged Cranelift backend advertising `(rustle-offload-test-v1)` accepts a
+single `-Zoffload=Test` on x86-64, AArch64 and RV64GC GNU/Linux. Static
+musl executables on AArch64 and RV64GC also support this option. For a nightly
 crate using the experimental offload intrinsics, pass the flags to the
 kernel's host crate with
 `cargo rustle rustc --bin myapp -- -Zunstable-options -Csymbol-mangling-version=v0 -Zoffload=Test`.
@@ -1688,7 +1689,11 @@ Test mode emits OpenMP registration records and host calls. Link a provider
 for `__tgt_target_data_begin_mapper`, `__tgt_target_kernel` and
 `__tgt_target_data_end_mapper`. The [ABI test](../tools/test-offload-query.py)
 uses a C stub to check scalar and borrowed arguments without a GPU. This
-mode does not compile a device image.
+mode does not compile a device image. To run the ABI test on a static
+musl host executable, pass `aarch64-unknown-linux-musl` or
+`riscv64gc-unknown-linux-musl` after the compiler and backend paths. The
+test supplies static OpenMP providers for image registration and launch
+callbacks.
 
 ### Registering a prebuilt device image
 
@@ -1705,8 +1710,11 @@ CARGO_INCREMENTAL=0 cargo rustle rustc --bin myapp -- \
 The host embeds the image, registers its descriptor at startup and unregisters
 it at exit. Cargo tracks the image in rustc's dependency file. Tests use mock
 runtime libraries and check byte-for-byte registration after replacing the
-image. They do not exercise GPU execution. Host mode requires dynamic linking
-and supports link output with optional dep-info. The Cargo wrappers reject
+image. They do not exercise GPU execution. Host mode supports link output
+with optional dep-info. GNU/Linux targets require dynamic linking. For
+AArch64 and RV64GC Linux with static musl, supply matching static archives
+`libomptarget.a` and `libomp.a` via `-Lnative=/path/to/libraries`.
+The Cargo wrappers reject
 PTX assembly, `HostMetadata`, `Device` and combinations of modes.
 
 ## Optional thread checks
