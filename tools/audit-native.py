@@ -25,7 +25,7 @@ BITCODE = (b"BC\xc0\xde", b"\xde\xc0\x17\x0b")
 
 # Use fixed diagnostic labels even for target-prefixed or versioned tools.
 LLVM_PROGRAM = re.compile(
-    r"(?:(?:x86_64|i[3-6]86|aarch64|arm|riscv64|wasm32|wasm64)-[a-z0-9_-]*-)?"
+    r"(?:(?:x86_64|i[3-6]86|aarch64|arm|riscv64|s390x|wasm32|wasm64)-[a-z0-9_-]*-)?"
     r"(rust-lld|rust-objcopy|ld\.lld|ld64\.lld|lld|lld-link|wasm-ld|llc|lli|opt|"
     r"clang(?:\+\+|-cl|-cpp)?|llvm-[a-zA-Z0-9_-]+)(?:-[0-9.]+)?"
 )
@@ -161,8 +161,11 @@ def _inspect(path, problems, *, target=TARGET):
     fields = HOST_FIELDS
     if target != TARGET:
         machine = {ARM64: b"AArch64",
-                   "riscv64gc-unknown-linux-gnu": b"RISC-V"}[target]
+                   "riscv64gc-unknown-linux-gnu": b"RISC-V",
+                   "s390x-unknown-linux-gnu": b"IBM S/390"}[target]
         fields = {**HOST_FIELDS, b"Machine": machine}
+        if target == "s390x-unknown-linux-gnu":
+            fields[b"Data"] = b"2's complement, big endian"
     headers = ELF_HEADER.findall(result.stdout)
     if {key for key, _ in headers} != fields.keys() or any(value != fields[key] for key, value in headers):
         problems["foreign-target"] += 1

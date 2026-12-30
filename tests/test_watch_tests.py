@@ -44,7 +44,7 @@ class RunnerDetection(unittest.TestCase):
             self.assertTrue(running(proc, target))
             cmdline.write_bytes(os.fsencode(f"qemu\0-L\0/usr\0{guest}\0"))
             self.assertTrue(running(proc, target))
-            for name in ("qemu-x86_64", "qemu-x86_64-static"):
+            for name in ("qemu-x86_64", "qemu-x86_64-static", "qemu-s390x", "qemu-s390x-static"):
                 (proc / "exe").unlink()
                 (proc / "exe").symlink_to(root / name)
                 self.assertTrue(running(proc, target))

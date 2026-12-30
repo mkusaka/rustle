@@ -384,6 +384,8 @@ fn running_application(proc: &Path, target: &Path) -> bool {
         Some(
             "qemu-x86_64"
                 | "qemu-x86_64-static"
+                | "qemu-s390x"
+                | "qemu-s390x-static"
                 | "qemu-aarch64"
                 | "qemu-aarch64-static"
                 | "qemu-riscv64"
@@ -620,7 +622,12 @@ mod tests {
         assert!(running_application(&proc, &target));
         fs::write(&cmdline, format!("qemu\0-L\0/usr\0{}\0", guest.display()))?;
         assert!(running_application(&proc, &target));
-        for name in ["qemu-x86_64", "qemu-x86_64-static"] {
+        for name in [
+            "qemu-x86_64",
+            "qemu-x86_64-static",
+            "qemu-s390x",
+            "qemu-s390x-static",
+        ] {
             fs::remove_file(&exe)?;
             symlink(root.path().join(name), &exe)?;
             assert!(running_application(&proc, &target));

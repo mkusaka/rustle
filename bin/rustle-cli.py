@@ -13,6 +13,7 @@ ARM_HOST = sys.platform == "linux" and os.uname().machine == "aarch64"
 TARGET = "aarch64-unknown-linux-gnu" if ARM_HOST else "x86_64-unknown-linux-gnu"
 CARGO_HOST_TARGETS = (TARGET, "host-tuple")
 CROSS_LINKERS = {
+    "s390x-unknown-linux-gnu": "s390x-linux-gnu-gcc",
     "x86_64-unknown-linux-gnu": "x86_64-linux-gnu-gcc",
     "aarch64-unknown-linux-gnu": "aarch64-linux-gnu-gcc",
     "riscv64gc-unknown-linux-gnu": "riscv64-linux-gnu-gcc",
@@ -54,12 +55,12 @@ Use hosted for the optional LLVM build or direct to require Rattle.
 Set RUSTLE_ENGINE=baseline or verified with RUSTLE_VERIFIED for reference builds.
 Use --release for oneshot O3 builds with the MIR adapter.
 Set RUSTLE_EXTENDED=1 for experimental optimized MIR with the native plugin.
-Host x86_64-unknown-linux-gnu. Cross-compile with --target aarch64-unknown-linux-gnu or --target riscv64gc-unknown-linux-gnu.
+Host x86_64-unknown-linux-gnu. Cross-compile with --target aarch64-unknown-linux-gnu, --target riscv64gc-unknown-linux-gnu or --target s390x-unknown-linux-gnu.
 """
 if ARM_HOST:
     USAGE = USAGE.split("Set RUSTLE_OHM_MIR", 1)[0] + (
         "Host aarch64-unknown-linux-gnu uses oneshot Cranelift-only builds.\n"
-        "Cross-compile with --target x86_64-unknown-linux-gnu or --target riscv64gc-unknown-linux-gnu.\n"
+        "Cross-compile with --target x86_64-unknown-linux-gnu, --target riscv64gc-unknown-linux-gnu or --target s390x-unknown-linux-gnu.\n"
     )
 
 
@@ -2499,7 +2500,7 @@ def running_application(proc, target):
         exe = (proc / "exe").readlink()
         if exe.is_relative_to(target):
             return True
-        if exe.name not in ("qemu-x86_64", "qemu-x86_64-static",
+        if exe.name not in ("qemu-x86_64", "qemu-x86_64-static", "qemu-s390x", "qemu-s390x-static",
                             "qemu-aarch64", "qemu-aarch64-static", "qemu-riscv64", "qemu-riscv64-static"):
             return False
         guest = qemu_guest((proc / "cmdline").read_bytes())

@@ -469,6 +469,11 @@ positive code generation fails. Replay a captured trace with
 
 ## Compare published crate tests
 
+For s390x install the matching `s390x-unknown-linux-gnu` standard library,
+`s390x-linux-gnu-gcc`, GNU binutils and `qemu-s390x`. Set
+`CARGO_TARGET_S390X_UNKNOWN_LINUX_GNU_RUNNER` to override the default
+`qemu-s390x -L /usr/s390x-linux-gnu`.
+
 With the same cross tools, put the published archives in Cargo's cache
 using `cargo info` for each pinned version. Run
 
@@ -476,7 +481,7 @@ using `cargo info` for each pinned version. Run
 for crate in cfg-if@1.0.5 heck@0.5.0 utf8parse@0.2.2 version_check@0.9.5; do
   cargo info "$crate"
 done
-for arch in x86_64 aarch64 riscv64; do
+for arch in x86_64 aarch64 riscv64 s390x; do
   python3 tools/test-cross-crates.py "$RUSTLE_CLIF_BACKEND" "$arch"
 done
 ```

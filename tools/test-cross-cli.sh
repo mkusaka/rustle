@@ -5,11 +5,12 @@ repo=$(cd "$(dirname "$0")/.." && pwd -P)
 plugin=$(realpath -e "${1:?expected a Cranelift plugin path}")
 nightly=nightly-2026-11-13
 root=$(rustc +"$nightly" --print sysroot)
-case "${2:?expected x86_64, aarch64 or riscv64}" in
+case "${2:?expected x86_64, aarch64, riscv64 or s390x}" in
     x86_64) target=x86_64-unknown-linux-gnu ;;
     aarch64) target=aarch64-unknown-linux-gnu ;;
     riscv64) target=riscv64gc-unknown-linux-gnu ;;
-    *) echo 'expected x86_64, aarch64 or riscv64' >&2; exit 2 ;;
+    s390x) target=s390x-unknown-linux-gnu ;;
+    *) echo 'expected x86_64, aarch64, riscv64 or s390x' >&2; exit 2 ;;
 esac
 arch=$2
 host=$(uname -m)

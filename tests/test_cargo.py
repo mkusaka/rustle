@@ -171,6 +171,8 @@ class WrapperTests(unittest.TestCase):
 
     def test_quoted_target_linkers(self):
         allowed = API["inline_config_allowed"]
+        self.assertTrue(allowed("target.s390x-unknown-linux-gnu.linker='s390x-linux-gnu-gcc'"))
+        self.assertFalse(allowed("target.s390x-unknown-linux-gnu.linker='riscv64-linux-gnu-gcc'"))
         for key in ("riscv64gc-unknown-linux-gnu", "'riscv64gc-unknown-linux-gnu'"):
             self.assertTrue(allowed(f"target.{key}.linker='riscv64-linux-gnu-gcc'"))
             self.assertFalse(allowed(f"target.{key}.linker='gcc'"))

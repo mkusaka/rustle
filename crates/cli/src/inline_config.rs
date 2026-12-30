@@ -338,7 +338,7 @@ fn allowed(text: &str) -> bool {
                                         return linker == crate::cross_linker(key).unwrap_or("gcc");
                                     }
                                     linker == "gcc"
-                                        || [crate::X64, crate::ARM64, crate::RV64]
+                                        || [crate::X64, crate::ARM64, crate::RV64, crate::S390X]
                                             .into_iter()
                                             .filter_map(crate::cross_linker)
                                             .any(|allowed| allowed == linker)
@@ -955,7 +955,7 @@ mod tests {
 
     #[test]
     fn target_rustflags_only() {
-        for target in [crate::TARGET, crate::ARM64, crate::RV64] {
+        for target in [crate::TARGET, crate::ARM64, crate::RV64, crate::S390X] {
             let key = format!("target.{target}.rustflags");
             assert!(super::allowed(&format!(r#"{key}=["--cfg=probe"]"#)));
             assert!(!super::allowed(&format!(
@@ -1180,6 +1180,8 @@ mod tests {
             "target.x86_64-unknown-linux-gnu.linker='gcc'",
             "target.aarch64-unknown-linux-gnu.linker='aarch64-linux-gnu-gcc'",
             "target.riscv64gc-unknown-linux-gnu.linker='riscv64-linux-gnu-gcc'",
+            "target.s390x-unknown-linux-gnu.linker='s390x-linux-gnu-gcc'",
+            "target.'cfg(target_arch=\"s390x\")'.linker='s390x-linux-gnu-gcc'",
             "profile.fast.inherits='release'",
             "profile.fast.panic='abort'",
             "profile.fast.strip=true",

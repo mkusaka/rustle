@@ -84,7 +84,7 @@ def compare(name, arch, plugin, cli, backend):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plugin", type=Path)
-    parser.add_argument("arch", choices=["x86_64", "aarch64", "riscv64"])
+    parser.add_argument("arch", choices=["x86_64", "aarch64", "riscv64", "s390x"])
     parser.add_argument("--package", choices=PACKAGES, action="append")
     parser.add_argument("--cli", type=Path, default=TOOLS.parent / "crates/cli/target/debug/cargo-rustle")
     parser.add_argument("--backend", type=Path,

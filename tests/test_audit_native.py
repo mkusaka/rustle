@@ -66,6 +66,22 @@ class NativeAudit(unittest.TestCase):
             module["_inspect"](archive, issues, target=target)
             self.assertEqual(issues["foreign-target"], 1)
 
+    def test_s390x_requires_big_endian_even_when_machine_matches(self):
+        target = "s390x-unknown-linux-gnu"
+        obj = self.root / "wrong-endian.o"
+        data = bytearray(self.obj.read_bytes())
+        data[18:20] = (22).to_bytes(2, "little")
+        obj.write_bytes(data)
+        issues = Counter()
+        module["_inspect"](obj, issues, target=target)
+        self.assertEqual(issues["foreign-target"], 1)
+        if shutil.which("s390x-linux-gnu-gcc"):
+            build("s390x-linux-gnu-gcc", "-x", "c", "-c", "-", "-o", obj,
+                  source="int probe;")
+            issues.clear()
+            module["_inspect"](obj, issues, target=target)
+            self.assertFalse(issues)
+
     def test_arm64_host_requires_explicit_target_and_uniform_tree(self):
         arm = module["ARM64"]
         target = self.target.with_name(arm)
