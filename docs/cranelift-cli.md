@@ -17,7 +17,13 @@ Cargo invocation. The library keeps native objects and encoded MIR.
 The strict binary recompiles reachable functions from that MIR and uses
 aborting panics. Only propagation-only unwind edges on imported calls
 can be elided in this abort build. Cleanup edges remain unsupported.
-An ordinary C `main` uses the hosted backend. A mixed build needs the
+A C `main` uses the hosted backend, including a Rust function with
+`#[unsafe(export_name = r#"main"#)]`. A build script may also link a
+C startup object that calls an exported Rust callback. In automatic
+mode this needs both a build script and an exported C ABI function.
+A visible Rustle `fn entry()` keeps the bare startup for such callbacks.
+
+A mixed build needs the
 MIR adapter and cannot use `RUSTLE_CLIF_ONLY=1`. Backend selection
 uses Cargo metadata, local feature aliases and source markers. Macros
 that generate an entry point can evade detection.
@@ -665,8 +671,9 @@ For example, `fn square(x: &i32) -> i32 { x * x }` with a `Duplicated`
 input and an `Active` result returns the ordinary integer square and leaves
 the existing shadow unchanged for any seed. The primal retains Rust's
 overflow behavior. This path accepts shared references to the same
-integer type (up to 64 bits), copies, constants, addition, subtraction
-and multiplication. It rejects floating-point intermediates and bitcasts.
+integer type, copies, constants, addition, subtraction and multiplication.
+It includes `i128` and `u128` when the target ABI returns one direct scalar.
+Floating-point intermediates and bitcasts remain unsupported.
 
 On targets supporting half and quad arithmetic, reverse mode also accepts
 straight-line `f16` or `f128` functions whose inputs are all `Duplicated`
@@ -688,6 +695,13 @@ of the same type via a non-inlined helper wrapping `ptr::copy_nonoverlapping`.
 The helper must only perform that copy. Subsequent reads of the local array
 must use constant indices. Partial copies and writes after copying are
 unsupported.
+A straight-line function may read a float field directly from a shared
+union reference. Use a non-packed union whose fields are all the result
+float type or integers of the same width. Initialize every byte of the
+primal and shadows. Multiple names for the same float share a single
+gradient. Nested unions, pointers and partially overlapping fields are
+unsupported.
+
 Shared scalar inputs support arithmetic with or without explicit dereferencing
 (for example, `x * x` for `x: &f64`) and can be passed to scalar helpers.
 In acyclic functions, floating-point slices support `.len()` and indexing
@@ -695,8 +709,9 @@ by a literal or an inactive `usize`. The selected element must be in bounds
 for both the primal slice and each shadow slice. Empty slices work on paths
 without an element access. A function taking a single floating-point slice
 or shared `&Vec<f32>` or `&Vec<f64>` can return `a.iter().sum()` in forward
-or reverse mode. The vector reduction uses the initialized length of each
-vector, regardless of allocation capacity. Every shadow must
+or reverse mode. For vectors, an explicit `a.as_slice().iter().sum()`
+also works. Both forms use the initialized length of each vector,
+regardless of allocation capacity. Every shadow must
 cover the primal length. Reverse mode adds the seed to each corresponding
 element and leaves any trailing shadow elements unchanged. Other iterator
 adapters and user-defined folds on dynamic slices remain unsupported.
@@ -797,6 +812,14 @@ object, for a total of 222 checks. This exercises unchanged Rust sources
 through Rustle. The upstream LLVM IR FileCheck assertions are excluded.
 Without the flag, the harness skips primal-only fixtures and runs the other
 cases at levels 0 and 3, plus the three-dimensional array at all levels.
+
+Separately, the harness appends Rust tests to in-memory copies of the
+upstream examples to check derivatives that the original programs leave
+untested. At levels 0 and 3 it checks union, vector and array gradients and
+verifies that integer shadows are unchanged. The default run covers
+`i128` and `u128`. The full run covers all ten integer fixtures for 26
+supplementary tests in total. These tests do not count toward the 222
+unchanged-source checks.
 
 ## OpenMP Test mode
 

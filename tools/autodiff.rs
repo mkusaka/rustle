@@ -509,12 +509,50 @@ fn slice_header<'tcx>(tcx: TyCtxt<'tcx>, target: Ty<'tcx>, ty: Ty<'tcx>) -> bool
         && matches!(*layout.field(&cx, 1).ty.kind(), ty::Slice(t) if t == ty)
 }
 
+// The upstream type-analysis union overlays a float and its integer bits.
+// Only admit an initialized scalar-sized payload. Every variant must cover
+// the full storage, without padding, pointers, or weaker alignment. All
+// matching float fields alias, so choose one field as their common key.
+fn union_scalar<'tcx>(tcx: TyCtxt<'tcx>, arg: Ty<'tcx>, ty: Ty<'tcx>) -> Option<FieldIdx> {
+    let ty::Ref(_, target, m) = *arg.kind() else { return None };
+    let ty::Adt(def, _) = *target.kind() else { return None };
+    if !def.is_union() || m.is_mut() || def.repr().pack.is_some()
+        || !matches!(*ty.kind(), ty::Float(FloatTy::F32 | FloatTy::F64))
+    {
+        return None;
+    }
+    let cx = crate::FullyMonomorphizedLayoutCx(tcx);
+    let layout = cx.layout_of(target);
+    let scalar = cx.layout_of(ty);
+    let count = def.non_enum_variant().fields.len();
+    if !(1..=32).contains(&count) || layout.fields.count() != count
+        || layout.size != scalar.size || layout.align.bytes() < scalar.align.bytes()
+    {
+        return None;
+    }
+    let mut field = None;
+    for i in 0..count {
+        let variant = layout.field(&cx, i);
+        if variant.size != scalar.size || layout.fields.offset(i).bytes() != 0 { return None; }
+        if variant.ty == ty {
+            field.get_or_insert(FieldIdx::from_usize(i));
+        } else if !variant.ty.is_integral() {
+            return None;
+        }
+    }
+    field
+}
+
 fn reference_input<'tcx>(tcx: TyCtxt<'tcx>, arg: Ty<'tcx>, ty: Ty<'tcx>) -> bool {
     if let ty::RawPtr(target, _) = *arg.kind() {
         return target == ty;
     }
     let ty::Ref(_, target, _) = *arg.kind() else { return false };
-    if scalar_box(target, ty) || slice_header(tcx, target, ty) { return true; }
+    if scalar_box(target, ty) || slice_header(tcx, target, ty)
+        || union_scalar(tcx, arg, ty).is_some()
+    {
+        return true;
+    }
     match *target.kind() {
         ty::Slice(elem) => elem == ty || elem.is_unit(),
         ty::Tuple(fields) => (1..=32).contains(&fields.len())
@@ -567,6 +605,11 @@ fn record_field<'tcx>(
         (_, path) if value_record(arg) => (arg, path),
         _ => return None,
     };
+    if let [PlaceElem::Field(_, field_ty)] = path
+        && *field_ty == ty && let Some(field) = union_scalar(fx.tcx, arg, ty)
+    {
+        return Some(vec![RecordStep::Field(field)]);
+    }
     if !(1..=8).contains(&path.len()) { return None; }
     let mut key = Vec::with_capacity(path.len());
     for step in path {
@@ -637,6 +680,25 @@ fn vector_element<'tcx>(tcx: TyCtxt<'tcx>, target: Ty<'tcx>) -> Option<Ty<'tcx>>
     Some(args.type_at(0))
 }
 
+// Recognize the trait declaration at O0 and the concrete Vec impl in
+// inlined scopes. A same-named extension trait can return any subslice.
+fn vector_view(tcx: TyCtxt<'_>, method: DefId) -> bool {
+    let Some(vector) = tcx.get_diagnostic_item(rustc_span::sym::Vec) else { return false };
+    let item = tcx.trait_item_of(method).unwrap_or(method);
+    if let Some(parent) = tcx.trait_of_assoc(item) {
+        if Some(parent) != tcx.lang_items().deref_trait() { return false; }
+        if item == method { return true; }
+    } else if tcx.inherent_impl_of_assoc(method).is_none()
+        || tcx.opt_item_name(method).is_none_or(|name| name.as_str() != "as_slice")
+    {
+        return false;
+    }
+    let Some(owner) = tcx.impl_of_assoc(method) else { return false };
+    method.krate == vector.krate
+        && matches!(*tcx.type_of(owner).instantiate_identity().skip_norm_wip().kind(),
+            ty::Adt(def, _) if def.did() == vector)
+}
+
 // Follow the pinned alloc field names, projecting through the real rustc
 // layouts independently for every Vec. Capacity is never a slice length.
 fn vector_slice<'tcx>(
@@ -675,7 +737,7 @@ fn is_slice_sum<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, with_header: bool) -
     }
     let input = body.args_iter().next().unwrap();
     let core_method = |id: DefId, name: &str| {
-        !id.is_local() && tcx.crate_name(id.krate).as_str() == "core"
+        tcx.lang_items().iterator_trait().is_some_and(|iterator| iterator.krate == id.krate)
             && tcx.opt_item_name(id).is_some_and(|symbol| symbol.as_str() == name)
     };
     let iterator = |id: DefId, name: &str| {
@@ -701,14 +763,13 @@ fn is_slice_sum<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, with_header: bool) -
         if vector_element(tcx, target).is_some());
     let mut inlined_vector = false;
     if vector {
-        // At low optimization the Deref call precedes slice::iter.
-        // At higher levels Deref, iter and sum are usually all inlined.
+        // At low optimization Deref or Vec::as_slice precedes slice::iter.
+        // At higher levels the entire chain is usually inlined.
         if first.statements.iter().all(inert) {
             let TerminatorKind::Call { func, args, destination, target: Some(next), .. } =
                 &first.terminator().kind else { return false };
             let Some((method, _)) = func.const_fn_def() else { return false };
-            if tcx.trait_of_assoc(method).is_none()
-                || tcx.trait_of_assoc(method) != tcx.lang_items().deref_trait()
+            if !vector_view(tcx, method)
                 || args.len() != 1 || args[0].node.place() != Some(slice_input)
                 || !destination.projection.is_empty()
             {
@@ -725,7 +786,7 @@ fn is_slice_sum<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, with_header: bool) -
     let Some((callee, _)) = func.const_fn_def() else { return false };
     let mut statements = first.statements.iter().filter(|s| !inert(s)).peekable();
     if inlined_vector {
-        // Consume only the operations introduced by Vec::deref. Any
+        // Consume only operations introduced by the standard view. Any
         // intervening user code invalidates the whole-slice shortcut.
         let mut scope = None;
         let mut pointer_read = false;
@@ -734,9 +795,7 @@ fn is_slice_sum<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, with_header: bool) -
         while let Some(stmt) = statements.peek() {
             let Some((id, method)) = outer(stmt.source_info.scope) else { return false };
             if core_method(method, "iter") { break; }
-            if method.is_local() || tcx.crate_name(method.krate).as_str() != "alloc"
-                || tcx.opt_item_name(method).is_none_or(|name| name.as_str() != "deref")
-                || scope.replace(id).is_some_and(|previous| previous != id)
+            if !vector_view(tcx, method) || scope.replace(id).is_some_and(|previous| previous != id)
             {
                 return false;
             }
@@ -2337,7 +2396,10 @@ pub(super) fn differentiate<'tcx>(
             fail("expected one mutable output reference");
         }
     }
-    if reverse && !stored && counters::integer(ty) && duplicated == body.arg_count
+    // Integer-only derivatives call the original primal. Unlike inactive
+    // loop counters, they need no conversion of a 128-bit value to a float.
+    // integer_primal checks for an exact direct return ABI before the call.
+    if reverse && !stored && ty.is_integral() && duplicated == body.arg_count
         && attrs.input_activity.len() == body.arg_count
     {
         integer_primal(fx, instance, body, ty, tuple, ret, attrs.ret_activity == Active, span)
@@ -2375,6 +2437,14 @@ pub(super) fn differentiate<'tcx>(
         || body.arg_count != attrs.input_activity.len()
         || body.args_iter().zip(attrs.input_activity.iter()).any(|(arg, activity)| {
             let arg_ty = body.local_decls[arg].ty;
+            // Do not speculate a union read across a branch, or accept
+            // writes, nested projections, or a union passed by value.
+            if union_scalar(tcx, arg_ty, ty).is_some() {
+                return stored || !matches!(*activity, Duplicated | Dual)
+                    || body.basic_blocks.len() != 1
+                    || !matches!(body.basic_blocks[mir::START_BLOCK].terminator().kind,
+                                 TerminatorKind::Return);
+            }
             if matches!(*arg_ty.kind(), ty::Ref(_, t, _) if scalar_box(t, ty))
                 && (stored || *activity != Duplicated)
             {
