@@ -217,15 +217,18 @@ def main(compiler, plugin, target):
         Path(tmp, "receiver.c").write_text(c)
         Path(tmp, "caller.rs").write_text(rust)
         Path(tmp, "records.c").write_text(records)
-        subprocess.run([gcc, "-O2", "-c", "receiver.c", "-o", "receiver.o"], check=True, **opts)
+        # Exercise GCC's stack protector even on hosts that default it off.
+        # Both objects must precede rustc's libc selection so their guard
+        # references resolve on GNU and self-contained musl links.
+        subprocess.run([gcc, "-fstack-protector-strong", "-O2", "-c", "receiver.c", "-o", "receiver.o"], check=True, **opts)
         # GCC 14.2 can drop live HVA fields at -O2 even with a C
         # caller. Use its default optimization level only for these.
-        subprocess.run([gcc, "-c", "records.c", "-o", "records.o"], check=True, **opts)
+        subprocess.run([gcc, "-fstack-protector-strong", "-c", "records.c", "-o", "records.o"], check=True, **opts)
         for label, backend in (("LLVM", "llvm"), ("Rustle", plugin)):
             for opt in (0, 3):
                 subprocess.run([compiler, f"-Zcodegen-backend={backend}", "--target", target,
                                 *flags, "--edition=2024", "-Ccodegen-units=1", f"-Copt-level={opt}", f"-Clinker={gcc}",
-                                "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=receiver.o", "-Clink-arg=records.o",
+                                "-Clink-arg=-fuse-ld=bfd", "-Zpre-link-arg=receiver.o", "-Zpre-link-arg=records.o",
                                 "caller.rs", "-o", "check"],
                                check=True, **opts)
                 if musl and b"INTERP" in subprocess.check_output(["readelf", "-lW", "check"], **opts):
