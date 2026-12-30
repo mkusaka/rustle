@@ -24,6 +24,22 @@ consts/const-eval/simd/insert_extract.rs
 coroutine/panic-drops.rs
 coroutine/pin-box-coroutine.rs
 asm/label-operand.rs
+drop/array-partial-move-drop-order.rs
+drop/drop-once-on-panic.rs
+drop/dynamic-drop-async.rs
+drop/panic-during-slice-init.rs
+drop/enum-destructor-on-unwind.rs
+generic-associated-types/streaming_iterator.rs
+intrinsics/intrinsic-atomics.rs
+intrinsics/intrinsic-fmuladd.rs
+intrinsics/volatile-composite-types.rs
+layout/null-pointer-optimization-sizes.rs
+mir/mir_assign_eval_order.rs
+mir/mir_let_chains_drop_order.rs
+packed/packed-struct-drop-aligned.rs
+traits/clone-unwind-rc-cleanup.rs
+traits/trait-object-mut-to-shared-coercion.rs
+simd/array-type.rs
 """.split()
 ARM = ["asm/aarch64/" + name + ".rs" for name in ("const", "sym", "may_unwind", "llvm-58384", "type-f16")]
 TARGETS = {"aarch64": "aarch64-unknown-linux-gnu", "riscv64": "riscv64gc-unknown-linux-gnu"}
