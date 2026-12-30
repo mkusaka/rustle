@@ -824,34 +824,34 @@ fn workspace_platforms(
     }
     // A report's -p filters diagnostics without selecting build roots.
     let options = member_options(if action == "report" { &[] } else { flags }, members, true)?;
-    // A binary or example pattern cannot change the platform of a
-    // single selected package, including one with a forced target.
-    let single_member = !options.all
-        && match options.packages.as_slice() {
-            [] => selection["workspace_default_members"]
+    // Count the actual members after exclusions and duplicate selectors.
+    // Target patterns cannot change the platform of one remaining member.
+    let mut chosen = Vec::new();
+    for package in members {
+        let name = package["name"]
+            .as_str()
+            .ok_or("missing Cargo package name")?;
+        let selected = if options.all {
+            !options.exclusions.contains(&name)
+        } else if !options.packages.is_empty() {
+            options.packages.contains(&name)
+        } else {
+            selection["workspace_default_members"]
                 .as_array()
-                .is_some_and(|ids| ids.len() == 1),
-            [name] => members.iter().any(|p| p["name"] == *name),
-            _ => false,
+                .is_some_and(|ids| ids.contains(&package["id"]))
         };
+        if selected {
+            chosen.push(package);
+        }
+    }
+    let single_member = chosen.len() == 1
+        && !options
+            .packages
+            .iter()
+            .chain(&options.exclusions)
+            .any(|spec| selector_needs_graph(spec, members));
     if !options.complex || single_member {
-        // Exact names and default members need only metadata --no-deps.
-        for package in members {
-            let name = package["name"]
-                .as_str()
-                .ok_or("missing Cargo package name")?;
-            let selected = if options.all {
-                !options.exclusions.contains(&name)
-            } else if !options.packages.is_empty() {
-                options.packages.contains(&name)
-            } else {
-                selection["workspace_default_members"]
-                    .as_array()
-                    .is_some_and(|ids| ids.contains(&package["id"]))
-            };
-            if !selected {
-                continue;
-            }
+        for package in chosen {
             let id = package["id"].as_str().ok_or("missing Cargo package id")?;
             if let Some(target) = overrides.get(id) {
                 platforms.insert(target.clone());

@@ -80,6 +80,8 @@ class WorkspaceSelection(unittest.TestCase):
             self.assertEqual(platforms("-p", "guest@0.1.0", "--bin", "guest"), [target])
             self.assertEqual(platforms("-pguest@0.1", "--bin=g*", targets=[host]), [target])
             self.assertEqual(platforms("-pg?est", "--bin=g*", targets=[host]), [target])
+            self.assertEqual(platforms("-pgue*", "-pguest@0.1", "--bin=g*", targets=[host]), [target])
+            self.assertEqual(platforms("--workspace", "--exclude=host", "--bin=g*", targets=[host]), [target])
             self.assertEqual(platforms("--example", "demo-*"), [target])
             self.assertEqual(platforms("--workspace", "--exclude=guest@0.1.0"), [host])
             self.assertEqual(platforms("-p", "guest@0.1"), [target])

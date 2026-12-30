@@ -1964,11 +1964,16 @@ def workspace_platforms(action, flags, env, metadata, targets):
 
     groups, complex_selection, _, _ = member_options(flags, metadata, platforms=True)
     workspace = bool({"--workspace", "--all"} & set(flags))
-    # Within a single package, target globs cannot change its platform.
-    packages = groups["--package"]
-    single_member = not workspace and (
-        any(packages == {p["name"]} for p in metadata["packages"]) if packages
-        else len(metadata["workspace_default_members"]) == 1)
+    # Count the actual members after exclusions and duplicate selectors.
+    # Target patterns cannot change the platform of one remaining member.
+    if workspace:
+        selected = [p for p in metadata["packages"] if p["name"] not in groups["--exclude"]]
+    elif groups["--package"]:
+        selected = [p for p in metadata["packages"] if p["name"] in groups["--package"]]
+    else:
+        selected = [p for p in metadata["packages"] if p["id"] in metadata["workspace_default_members"]]
+    single_member = len(selected) == 1 and not any(
+        selector_needs_graph(spec, metadata["packages"]) for spec in groups["--package"] | groups["--exclude"])
     if complex_selection and not single_member:
         # Use Cargo's package spec and glob resolution. The pinned Cargo
         # cannot run the run subcommand with --unit-graph.
@@ -1981,20 +1986,12 @@ def workspace_platforms(action, flags, env, metadata, targets):
         graph = unit_graph("build" if action == "run" else action, flags, env)
         return sorted({graph["units"][i]["platform"] or TARGET for i in graph["roots"]})
 
-    # Exact names and default members need only metadata --no-deps.
     platforms = set()
-    for package in metadata["packages"]:
-        if workspace:
-            selected = package["name"] not in groups["--exclude"]
-        elif groups["--package"]:
-            selected = package["name"] in groups["--package"]
+    for package in selected:
+        if package["id"] in overrides:
+            platforms.add(overrides[package["id"]])
         else:
-            selected = package["id"] in metadata["workspace_default_members"]
-        if selected:
-            if package["id"] in overrides:
-                platforms.add(overrides[package["id"]])
-            else:
-                platforms.update(targets or [TARGET])
+            platforms.update(targets or [TARGET])
     return sorted(platforms)
 
 
