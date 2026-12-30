@@ -602,6 +602,12 @@ predicates, including `is_nan`, `is_finite` and `is_infinite`. Outside loops,
 for signed zeros and NaNs. Only the selected
 branch contributes to the derivative. The backend differentiates `sqrt`, `exp`, `exp2`, `ln`, `log2`, `log10`, `sin`,
 `cos`, `min`, `max`, `mul_add`, `powi`, `powf` and `copysign` through standard library intrinsics.
+It also supports `atan`, `asin`, `acos`, `asinh`, `acosh`,
+`tan`, `tanh`, `sinh`, `cosh`, `ln_1p` and `exp_m1` for `f32` and
+`f64` when they lower to the standard library's C math declarations. User-defined
+foreign declarations with the same names remain unsupported. The derivatives of
+`tanh` and `exp_m1` use the input to preserve gradients when the result rounds
+to 1 or −1.
 `min` and `max` route the derivative to the chosen input. Equal values
 select the second argument. A single NaN selects the other argument.
 For `x.powf(n)` the base derivative uses `n * x.powf(n - 1)`.

@@ -138,6 +138,142 @@ fn helper(x: f64, y: f64) -> f64 { sin(x) * y }
 #[autodiff_forward(dchain, Dual, Dual, Dual)]
 fn chain(x: f64, y: f64) -> f64 { helper(x, y) + sin(y) }
 
+macro_rules! inverse_tests {
+    ($module:ident, $ty:ident, $large:expr, $tol:expr) => {
+        mod $module {
+            use super::{autodiff_forward, autodiff_reverse, black_box};
+
+            #[autodiff_forward(jatan, Dual, Dual)]
+            #[autodiff_reverse(ratan, Active, Active)]
+            fn atan(x: $ty) -> $ty { x.atan() }
+
+            #[autodiff_forward(jasin, Dual, Dual)]
+            #[autodiff_reverse(rasin, Active, Active)]
+            fn asin(x: $ty) -> $ty { x.asin() }
+
+            #[autodiff_forward(jacos, Dual, Dual)]
+            #[autodiff_reverse(racos, Active, Active)]
+            fn acos(x: $ty) -> $ty { x.acos() }
+
+            #[autodiff_forward(jasinh, Dual, Dual)]
+            #[autodiff_reverse(rasinh, Active, Active)]
+            fn asinh(x: $ty) -> $ty { x.asinh() }
+
+            #[autodiff_forward(jacosh, Dual, Dual)]
+            #[autodiff_reverse(racosh, Active, Active)]
+            fn acosh(x: $ty) -> $ty { x.acosh() }
+
+            pub fn run() {
+                let x: $ty = black_box(-0.5);
+                let y: $ty = black_box(2.);
+                let k: $ty = black_box(3.);
+                for (pair, value, expected) in [
+                    (jatan(x, k), x.atan(), k / (1. + x * x)),
+                    (ratan(x, k), x.atan(), k / (1. + x * x)),
+                    (jasin(x, k), x.asin(), k / (1. - x * x).sqrt()),
+                    (rasin(x, k), x.asin(), k / (1. - x * x).sqrt()),
+                    (jacos(x, k), x.acos(), -k / (1. - x * x).sqrt()),
+                    (racos(x, k), x.acos(), -k / (1. - x * x).sqrt()),
+                    (jasinh(x, k), x.asinh(), k / (1. + x * x).sqrt()),
+                    (rasinh(x, k), x.asinh(), k / (1. + x * x).sqrt()),
+                    (jacosh(y, k), y.acosh(), k / (y * y - 1.).sqrt()),
+                    (racosh(y, k), y.acosh(), k / (y * y - 1.).sqrt()),
+                ] {
+                    assert_eq!(pair.0, value);
+                    assert!((pair.1 - expected).abs() <= $tol * expected.abs());
+                }
+                let big: $ty = black_box($large);
+                assert_eq!(ratan(big, big).1, 1. / big);
+                assert_eq!(jasinh(big, big).1, 1.);
+                assert!((racosh(big, big).1 - 1.).abs() < $tol);
+                assert!(jacosh(black_box(-2.), 1.).1.is_nan());
+                assert_eq!(rasin(black_box(-1.), 1.).1, $ty::INFINITY);
+                assert_eq!(jacos(black_box(1.), 1.).1, $ty::NEG_INFINITY);
+                assert_eq!(racosh(black_box(1.), 1.).1, $ty::INFINITY);
+            }
+        }
+    };
+}
+inverse_tests!(inverse32, f32, 1e30, 1e-5);
+inverse_tests!(inverse64, f64, 1e200, 1e-13);
+
+macro_rules! standard_math_tests {
+    ($module:ident, $ty:ident, $large:expr, $seed:expr, $tol:expr) => {
+        mod $module {
+            use super::{autodiff_forward, autodiff_reverse, black_box};
+
+            #[autodiff_forward(jtan, Dual, Dual)]
+            #[autodiff_reverse(rtan, Active, Active)]
+            fn tan(x: $ty) -> $ty { x.tan() }
+
+            #[autodiff_forward(jtanh, Dual, Dual)]
+            #[autodiff_reverse(rtanh, Active, Active)]
+            fn tanh(x: $ty) -> $ty { x.tanh() }
+
+            #[autodiff_forward(jsinh, Dual, Dual)]
+            #[autodiff_reverse(rsinh, Active, Active)]
+            fn sinh(x: $ty) -> $ty { x.sinh() }
+
+            #[autodiff_forward(jcosh, Dual, Dual)]
+            #[autodiff_reverse(rcosh, Active, Active)]
+            fn cosh(x: $ty) -> $ty { x.cosh() }
+
+            #[autodiff_forward(jexp_m1, Dual, Dual)]
+            #[autodiff_reverse(rexp_m1, Active, Active)]
+            fn exp_m1(x: $ty) -> $ty { x.exp_m1() }
+
+            #[autodiff_forward(jln_1p, Dual, Dual)]
+            #[autodiff_reverse(rln_1p, Active, Active)]
+            fn ln_1p(x: $ty) -> $ty { x.ln_1p() }
+
+            pub fn run() {
+                let x: $ty = black_box(-0.5);
+                let seed: $ty = black_box(2.);
+                for (pair, value, expected) in [
+                    (jtan(x, seed), x.tan(), seed / x.cos() / x.cos()),
+                    (rtan(x, seed), x.tan(), seed / x.cos() / x.cos()),
+                    (jsinh(x, seed), x.sinh(), seed * x.cosh()),
+                    (rsinh(x, seed), x.sinh(), seed * x.cosh()),
+                    (jcosh(x, seed), x.cosh(), seed * x.sinh()),
+                    (rcosh(x, seed), x.cosh(), seed * x.sinh()),
+                ] {
+                    assert_eq!(pair.0, value);
+                    assert!((pair.1 - expected).abs() <= $tol * expected.abs());
+                }
+                assert!(jtan(black_box(-0.), 1.).0.is_sign_negative());
+                let tiny: $ty = black_box(1e-20);
+                for pair in [jln_1p(tiny, seed), rln_1p(tiny, seed)] {
+                    assert_eq!(pair, (tiny, seed));
+                }
+                assert_eq!(rln_1p(black_box(-1.), seed).1, $ty::INFINITY);
+                let neg: $ty = black_box(-80.);
+                for pair in [jexp_m1(neg, seed), rexp_m1(neg, seed)] {
+                    assert_eq!(pair, (-1., seed * neg.exp()));
+                }
+                // Squaring sech before applying a large seed would underflow.
+                for (v, k) in [(x, seed), (-20., seed), ($large, $seed)] {
+                    let expected = k / v.cosh() / v.cosh();
+                    assert!(expected > 0.);
+                    for pair in [jtanh(v, k), rtanh(v, k)] {
+                        assert_eq!(pair.0, v.tanh());
+                        assert!((pair.1 - expected).abs() <= $tol * expected);
+                    }
+                }
+                assert_eq!(jtanh(black_box($ty::INFINITY), seed), (1., 0.));
+                assert!(rtanh(black_box($ty::NAN), seed).1.is_nan());
+            }
+        }
+    };
+}
+standard_math_tests!(standard32, f32, 60., 1e30, 1e-5);
+standard_math_tests!(standard64, f64, 400., 1e300, 1e-13);
+
+#[inline(never)]
+fn tanh(x: f64) -> f64 { x * x }
+
+#[autodiff_forward(jcustom_tanh, Dual, Dual)]
+fn custom_tanh(x: f64) -> f64 { tanh(x) }
+
 #[autodiff_forward(dmath, Dual, Dual)]
 fn math(x: f64) -> f64 { x.exp().ln() + x.sin() + x.cos() + (x + 4.).sqrt() }
 
@@ -1527,6 +1663,11 @@ fn main() {
     assert_eq!(slope, 0.5);
     assert_eq!(runused(black_box(1.), 2., 3.), (1., 3., 0.));
     assert_eq!(dchain(black_box(2.), 3., 4., 1.), (37., 61.));
+    inverse32::run();
+    inverse64::run();
+    standard32::run();
+    standard64::run();
+    assert_eq!(jcustom_tanh(black_box(3.), 2.), (9., 12.));
     assert_eq!(dmath(black_box(0.), 4.), (3., 9.));
     assert!((dwave(black_box(1.), 2.) + 1.6829419).abs() < 1e-6);
     assert_eq!(dpoly(black_box(4.), 2., 5.), (-9., -10.));
@@ -1658,6 +1799,16 @@ fn f(a: &[f32; 4]) -> f32 {
 fn main() { black_box(df(&[1.; 4], &mut [0.; 4], 1.)); }
 """
 MUTATING_COPY = PARTIAL_COPY.replace("(), 3);", "(), 4);").replace("dst, n);", "dst, n); *dst = 7.;")
+
+FOREIGN_TANH = HEADER + """
+unsafe extern "C" {
+    #[link_name = "fabs"]
+    fn tanh(x: f64) -> f64;
+}
+#[autodiff_reverse(df, Active, Active)]
+fn f(x: f64) -> f64 { unsafe { tanh(x) } }
+fn main() { black_box(df(2., 1.)); }
+"""
 
 CONST_ARRAY_WRITE = HEADER + """
 #[autodiff_reverse(df, Const, Active, Active)]
@@ -2190,6 +2341,7 @@ fn memcpy_pullback() {
 
     for opt in ("0", "3"):
         for name, source in (("extra pullback write", MODIFIED_PULLBACK), ("pointer signature", MISMATCHED_POINTER), ("pointer parameter", POINTER_ARG), ("pointer reassignment", REASSIGNED), ("output read", READ_OUTPUT), ("packed value", PACKED_VALUE), ("float bits", FLOAT_BITS), ("opaque map", OPAQUE_MAP), ("quad remainder", QUAD_REMAINDER), ("header product", HEADER_PRODUCT), ("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array control", ARRAY_CONTROL), ("vector subslice", VECTOR_SUBSLICE), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
+                             ("foreign tanh", FOREIGN_TANH),
                              ("mutable Const array", CONST_ARRAY_WRITE), ("mutable Const slice", CONST_SLICE_WRITE),
                              ("marker destructor", DROPPED_MARKER), ("short union field", PARTIAL_UNION), ("pointer union", POINTER_UNION),
                              ("packed union", PACKED_UNION), ("custom vector view", CUSTOM_VEC_VIEW), ("mutating copy", MUTATING_COPY)):

@@ -92,6 +92,8 @@ enum Weight {
     FloatCast,
     Neg,
     Product(Value),
+    SquaredQuotient(Value),
+    SquaredProduct(Value),
     NegativeProduct(Value),
     Logarithm { x: Value, factor: Value },
     Power { factor: Value, nonzero: Value, zero: Value },
@@ -142,6 +144,16 @@ impl Weight {
             Self::FloatCast => convert_float(fx, d),
             Self::Neg => negate_float(fx, d),
             Self::Product(v) => arithmetic(fx, BinOp::Mul, d, v),
+            Self::SquaredQuotient(v) => {
+                let partial = fx.bcx.ins().fdiv(d, v);
+                fx.bcx.ins().fdiv(partial, v)
+            }
+            Self::SquaredProduct(v) => {
+                // Apply the seed before squaring a small factor. Squaring
+                // first can underflow even when the final result is normal.
+                let partial = fx.bcx.ins().fmul(d, v);
+                fx.bcx.ins().fmul(partial, v)
+            }
             Self::Power { factor, .. } => fx.bcx.ins().fmul(d, factor),
             Self::Selected { .. } => d,
             Self::CopySign { negate } => {
@@ -1309,8 +1321,32 @@ fn power(
     graph.record(y, x.edge(Weight::Power { factor, nonzero, zero }), None, None)
 }
 
-// Match only compiler intrinsics. Inherent float methods and local helpers
-// are followed through their MIR, never identified by a spelling alone.
+// Some std float methods expand to foreign functions instead of
+// intrinsics. Only trust declarations from the crate defining lang_start,
+// never a local extern declaration, a user helper or a same-named crate.
+fn standard_math(tcx: TyCtxt<'_>, id: DefId, single: bool) -> Option<&'static str> {
+    if id.is_local() || !tcx.is_foreign_item(id)
+        || tcx.lang_items().start_fn()?.krate != id.krate
+        || tcx.crate_name(id.krate).as_str() != "std"
+    {
+        return None;
+    }
+    match (single, tcx.item_name(id).as_str()) {
+        (true, "atanf") | (false, "atan") => Some("atan"),
+        (true, "asinf") | (false, "asin") => Some("asin"),
+        (true, "acosf") | (false, "acos") => Some("acos"),
+        (true, "asinhf") | (false, "asinh") => Some("asinh"),
+        (true, "acoshf") | (false, "acosh") => Some("acosh"),
+        (true, "tanf") | (false, "tan") => Some("tan"),
+        (true, "tanhf") | (false, "tanh") => Some("tanh"),
+        (true, "sinhf") | (false, "sinh") => Some("sinh"),
+        (true, "coshf") | (false, "cosh") => Some("cosh"),
+        (true, "log1pf") | (false, "log1p") => Some("log1p"),
+        (true, "expm1f") | (false, "expm1") => Some("expm1"),
+        _ => None,
+    }
+}
+
 fn math(
     fx: &mut FunctionCx<'_, '_, '_>, graph: &mut Graph, name: &str, single: bool, args: &[ScalarValue],
 ) -> Option<ScalarValue> {
@@ -1453,6 +1489,17 @@ fn math(
         "log" => call(fx, "logf", "log"),
         "sin" => call(fx, "sinf", "sin"),
         "cos" => call(fx, "cosf", "cos"),
+        "atan" => call(fx, "atanf", "atan"),
+        "asin" => call(fx, "asinf", "asin"),
+        "acos" => call(fx, "acosf", "acos"),
+        "asinh" => call(fx, "asinhf", "asinh"),
+        "acosh" => call(fx, "acoshf", "acosh"),
+        "tan" => call(fx, "tanf", "tan"),
+        "tanh" => call(fx, "tanhf", "tanh"),
+        "sinh" => call(fx, "sinhf", "sinh"),
+        "cosh" => call(fx, "coshf", "cosh"),
+        "log1p" => call(fx, "log1pf", "log1p"),
+        "expm1" => call(fx, "expm1f", "expm1"),
         _ => return None,
     };
     if x.1.is_none() {
@@ -1461,6 +1508,55 @@ fn math(
     let (weight, divisor) = match name {
         "sqrt" | "sqrtf32" | "sqrtf64" => (Unit, Some(fx.bcx.ins().fadd(y, y))),
         "exp" => (Product(y), None),
+        "atan" | "asinh" => {
+            // hypot avoids overflow in 1 + x*x. For atan, dividing
+            // the seed in two steps also keeps large finite seeds useful.
+            let one = constant(fx, 1.);
+            let length = fx.lib_call(if single { "hypotf" } else { "hypot" },
+                                     vec![abi, abi], vec![abi], &[x.0, one])[0];
+            if name == "atan" { (SquaredQuotient(length), None) } else { (Unit, Some(length)) }
+        }
+        "asin" | "acos" | "acosh" => {
+            let one = constant(fx, 1.);
+            let left = if name == "acosh" {
+                fx.bcx.ins().fsub(x.0, one)
+            } else {
+                fx.bcx.ins().fsub(one, x.0)
+            };
+            let right = fx.bcx.ins().fadd(one, x.0);
+            // Factoring avoids cancellation near +/-1. Separate roots
+            // keep acosh finite for large x and reject x < -1.
+            let a = fx.bcx.ins().sqrt(left);
+            let b = fx.bcx.ins().sqrt(right);
+            let weight = if name == "acos" { Neg } else { Unit };
+            (weight, Some(fx.bcx.ins().fmul(a, b)))
+        }
+        "tan" => {
+            let one = constant(fx, 1.);
+            let square = fx.bcx.ins().fmul(y, y);
+            (Product(fx.bcx.ins().fadd(one, square)), None)
+        }
+        "tanh" => {
+            // 1 - tanh(x)^2 loses the whole gradient when tanh rounds
+            // to +/-1. Use sech(x) = 2 exp(-|x|) / (1 + exp(-2|x|)).
+            let magnitude = fx.bcx.ins().fabs(x.0);
+            let negative = fx.bcx.ins().fneg(magnitude);
+            let e = fx.lib_call(if single { "expf" } else { "exp" },
+                                vec![abi], vec![abi], &[negative])[0];
+            let twice = fx.bcx.ins().fadd(e, e);
+            let square = fx.bcx.ins().fmul(e, e);
+            let one = constant(fx, 1.);
+            let denominator = fx.bcx.ins().fadd(one, square);
+            (SquaredProduct(fx.bcx.ins().fdiv(twice, denominator)), None)
+        }
+        "sinh" => (Product(call(fx, "coshf", "cosh")), None),
+        "cosh" => (Product(call(fx, "sinhf", "sinh")), None),
+        "log1p" => {
+            let one = constant(fx, 1.);
+            (Unit, Some(fx.bcx.ins().fadd(one, x.0)))
+        }
+        // Adding 1 to expm1(x) would discard small positive derivatives.
+        "expm1" => (Product(call(fx, "expf", "exp")), None),
         "exp2" => {
             let factor = constant(fx, std::f64::consts::LN_2);
             (Product(fx.bcx.ins().fmul(y, factor)), None)
@@ -1869,6 +1965,12 @@ fn block_effects<'tcx>(
                 math(fx, &mut expansion.graph, name.as_str(), ty == tcx.types.f32, &values)
                     .unwrap_or_else(|| fail("unsupported math intrinsic"))
             }
+        } else if args.len() == 1 && args[0].node.ty(body, tcx) == ty
+            && destination.ty(body, tcx).ty == ty
+            && let Some(name) = standard_math(tcx, callee, ty == tcx.types.f32)
+        {
+            math(fx, &mut expansion.graph, name, ty == tcx.types.f32, &values)
+                .unwrap_or_else(|| fail("unsupported standard math function"))
         } else if let Some(trait_id) = tcx.trait_of_assoc(callee)
             && args.iter().all(|arg| {
                 let t = arg.node.ty(body, tcx);
