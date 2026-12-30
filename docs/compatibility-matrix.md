@@ -96,7 +96,7 @@ identity function can compile, but floating-point and SIMD signatures or
 intermediate values can require the wrong registers. Rustle rejects
 those cases. These checks do not inspect instructions inside assembly.
 
-### x86-64 ThreadSanitizer objects
+### x86-64 ThreadSanitizer
 
 The `x86_64-unknown-linux-gnutsan` probe uses `--emit=obj -Cpanic=abort`.
 The object imports runtime initialization, function entry and exit, and
@@ -119,7 +119,16 @@ Min/max use a compare-exchange loop, including when the value stays
 unchanged. The probe also executes both fence kinds. It does not
 validate ordering under contention, volatile accesses or pointer atomics.
 
-Direct executable links, unwinding, 128-bit atomics, inline assembly,
+The same target also accepts an AOT executable with panic=abort,
+`-Zexternal-clangrt` and
+`-Zpre-link-arg=-Wl,--push-state,--no-as-needed,-l:libtsan.so,--pop-state`.
+The executable test uses GCC with GNU ld.bfd and a no_core entry point.
+It checks that libtsan is the first dynamic dependency and that neither
+LLVM nor clang_rt appears among the direct dependencies. Set
+`RUSTLE_TEST_SYSTEM_TSAN=1` when running test-asan.py to execute both
+optimization levels on a host with a compatible shadow address range.
+
+Implicit runtime links, unwinding, 128-bit atomics, inline assembly,
 ignorelists and recovery overrides are outside this subset. Precompiled
 code and calls to memory routines depend on the instrumented runtime.
 The probe does not establish race detection across an entire program.
