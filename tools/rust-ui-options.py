@@ -144,8 +144,6 @@ SIBLINGS = {
 
 AUX = runpy.run_path(str(Path(__file__).with_name("rust-ui-aux.py")))
 HELPERS = {
-    **{f"async-await/async-closures/{name}.rs": ["block-on.rs"]
-       for name in ("captures", "clone-closure", "drop", "overlapping-projs")},
     "attributes/used_with_archive.rs": ["used_pre_main_constructor.rs"],
     "closures/2229_closure_analysis/match/partial-move-drop-order.rs": ["partial_move_drop_order_lib.rs"],
     "eii/linking/codegen_cross_crate.rs": ["codegen_cross_crate_other_crate.rs"],

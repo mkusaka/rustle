@@ -13,6 +13,17 @@ runner = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/test-ru
 
 
 class Discovery(unittest.TestCase):
+    def test_curated_suites_do_not_repeat_drivers(self):
+        # Expand dynamic case lists and compare paths across suites.
+        # Revisions of one driver belong to the same suite.
+        owners = {case.partition(":")[0]: "main"
+                  for case in [*runner["CASES"], *runner["MODULES"], *runner["AUXILIARY"]]}
+        for group in ("aux", "build", "elf", "libtest", "options", "results", "revisions"):
+            suite = runpy.run_path(str(runner["ROOT"] / f"tools/rust-ui-{group}.py"))
+            for case in suite["CASES"]:
+                name = case.partition(":")[0]
+                self.assertEqual(owners.setdefault(name, group), group, name)
+
     def test_cross_target_directives(self):
         options = runner["options"]
         asm = (b"//@ run-pass\n//@ revisions: aarch64 riscv64 x86_64\n"
