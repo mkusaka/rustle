@@ -126,14 +126,31 @@ fn rustle_stack_fixes<'tcx>(
             // slots. Use the same bitcasts on entry and exit. At a shared
             // index the GPR fillers must be removed before decoding.
             let mut index = usize::from(abi.ret.get_abi_return(tcx).0.is_some());
+            let mut fp = 0;
             for arg in abi.args.iter() {
-                for param in arg.get_abi_param(tcx) {
+                let params = arg.get_abi_param(tcx);
+                // A named homogeneous quad or vector record is indivisible.
+                // If it straddles v7, exhaust the SIMD bank first. Ordinary
+                // f32 and f64 arguments count against the GPR bank instead.
+                if fp < 8 && fp + params.len() > 8
+                    && matches!(arg.mode, PassMode::Cast { .. })
+                    && (aarch64_quad_hfa(tcx, arg, &params, true)
+                        || aarch64_hva(tcx, arg, &params, true))
+                {
+                    for _ in fp..8 {
+                        fixes.push((index, RustleStackFix::SkipV));
+                    }
+                    fp = 8;
+                }
+                for param in params {
                     // A one-lane D vector uses F64, even inside a
                     // transparent wrapper. It still consumes a SIMD slot.
                     if !matches!(arg.layout.backend_repr, BackendRepr::SimdVector { .. })
                         && matches!(param.value_type, types::F32 | types::F64)
                     {
                         fixes.push((index, RustleStackFix::FloatBits(param.value_type)));
+                    } else if rustle_windows_simd_slot(param.value_type) {
+                        fp += 1;
                     }
                     index += 1;
                 }

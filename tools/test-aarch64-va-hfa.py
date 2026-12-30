@@ -70,9 +70,13 @@ impl Copy for V128 {}
         # and a spill behind an odd-sized floating-point prefix.
         prefixes = product((7, 9), (5, 7, 8, 9)) if alignment in (0, 16) else ((9, 7), (7, 9))
         if windows:
-            # Keep the record in v0..v7. A spill could interrupt the
-            # consecutive GPR save area read by va_arg.
+            # A spill must follow all eight GPR slots. Test a partial
+            # SIMD bank as well as an odd stack prefix before a Q slot.
             prefixes = ((0, 0), (7, 8 - n), (9, 8 - n)) if not alignment else ((7, 8 - n),)
+            if not alignment and mode != "transparent":
+                prefixes += ((8, 8), (9, 8))
+                if n > 1:
+                    prefixes += ((8, 7), (9, 7))
         for gp, fp in prefixes:
             key = f"{tag}{ty}_{n}_{gp}_{fp}"
             # Windows passes a scalar double in the integer bank, so

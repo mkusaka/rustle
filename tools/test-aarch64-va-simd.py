@@ -133,7 +133,7 @@ impl Copy for V {{}}
             # A later integer cannot repair an earlier spill into va_list.
             invalid += [
                 (["u64"] * 7 + ["V"] * 9 + ["u64"], ["word"] * 7 + ["v"] * 9 + ["word", "word"]),
-                (["u64"] * 8 + ["V"] * 7 + ["Pair"], ["word"] * 8 + ["v"] * 7 + ["Pair(v, v)", "word"]),
+                (["u64"] * 7 + ["V"] * 7 + ["Pair"], ["word"] * 7 + ["v"] * 7 + ["Pair(v, v)", "word"]),
             ]
         if count * int(elt[1:]) >= 64:
             invalid += [

@@ -535,13 +535,15 @@ vectors after eight through ten integers, including an odd number of
 stack words before a 16-byte vector. Each target runs 867 LLVM controls
 and 1,734 mixed calls at O0 and again at O3. Rustle rejects unnamed
 vectors and SIMD spills with general-purpose registers still free.
-Spilled vectors require direct named parameters with no aggregates
-or split integer pairs.
+Split integer pairs in signatures with SIMD spills remain unsupported.
 
 Those Windows targets also accept named homogeneous records of one
-to four quads or short vectors when all members fit in SIMD registers.
-The record probe runs 300 LLVM controls and 600 mixed calls per target,
-including packed and explicitly aligned records. It also checks
+to four quads or short vectors. When all integer argument registers
+are occupied, a naturally aligned record that would cross v7 spills
+as a unit. This keeps the following unnamed values contiguous for
+`va_arg`. Packed and explicitly aligned records still require room in
+the SIMD registers. The [record probe](../tools/test-aarch64-va-hfa.py)
+runs 498 LLVM controls and 996 mixed calls per target. It also checks
 transparent wrappers around quads and vectors, including single-lane
 integer and floating-point vectors. Unnamed quad and vector records
 remain unsupported.

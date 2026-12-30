@@ -132,7 +132,7 @@ fn rustle_windows_simd_slot(ty: Type) -> bool {
 
 // A spilled SIMD argument is safe once all integer slots are occupied:
 // the unnamed suffix then starts on the stack, after the last named slot.
-// Limit this to direct parameters without aggregate fillers or split pairs.
+// SIMD fillers do not consume stack space. A record spills as a unit.
 fn rustle_windows_va_spill<'tcx>(
     tcx: TyCtxt<'tcx>,
     abi: &FnAbi<'tcx, Ty<'tcx>>,
@@ -140,25 +140,28 @@ fn rustle_windows_va_spill<'tcx>(
     let mut words = 0usize;
     let mut simd = 0;
     for arg in &abi.args[..abi.fixed_count as usize] {
-        if !matches!(arg.mode, PassMode::Direct(_)) {
-            return None;
-        }
         let params = arg.get_abi_param(tcx);
-        let [param] = params.as_slice() else { return None };
-        let ty = param.value_type;
+        let ty = params.first()?.value_type;
+        match arg.mode {
+            PassMode::Direct(_) if params.len() == 1 => {}
+            PassMode::Cast { .. } if arg.layout.align.bytes() == u64::from(ty.bytes())
+                && (aarch64_quad_hfa(tcx, arg, &params, true)
+                    || aarch64_hva(tcx, arg, &params, true)) => {}
+            _ => return None,
+        }
         if matches!(ty, types::I8 | types::I16 | types::I32 | types::I64)
             || (matches!(ty, types::F32 | types::F64)
                 && !matches!(arg.layout.backend_repr, BackendRepr::SimdVector { .. }))
         {
             words += 1;
         } else if rustle_windows_simd_slot(ty) {
-            simd += 1;
+            simd += params.len();
             if simd > 8 {
                 if words < 8 {
                     return None;
                 }
                 let n = if ty.bytes() == 16 { 2 } else { 1 };
-                words = words.next_multiple_of(n) + n;
+                words = words.next_multiple_of(n) + n * params.len();
             }
         } else {
             return None;
