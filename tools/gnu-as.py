@@ -20,9 +20,9 @@ text = text[:start] + """            arm64: sess.target.arch == rustc_target::sp
                 if sess.target.arch == rustc_target::spec::Arch::AArch64 {
                     // GAS defaults to the baseline ISA. Mirror only the extensions
                     // enabled by this compiler, including per-CPU defaults.
-                    for name in ["aes", "sha2", "sha3", "crc", "rdm", "lse", "fp16", "dotprod", "i8mm", "fcma", "frintts", "fhm"] {
+                    for name in ["aes", "sha2", "sha3", "crc", "rdm", "lse", "fp16", "dotprod", "i8mm", "fcma", "frintts", "fhm", "jsconv"] {
                         if sess.internal_target_features.contains(&rustc_span::Symbol::intern(name)) {
-                            let name = if name == "fhm" { "fp16fml" } else { name };
+                            let name = match name { "fhm" => "fp16fml", "jsconv" => "jscvt", other => other };
                             writeln!(directives, ".arch_extension {name}").unwrap();
                         }
                     }
@@ -111,7 +111,7 @@ for directive in (".arch_extension {}", ".arch_extension no{}"):
     old = f'"{directive}", feature.name'
     if text.count(old) != 1:
         raise SystemExit("Unexpected AArch64 assembly extension")
-    text = text.replace(old, f'"{directive}", ' + 'if feature.name.as_str() == "fhm" { "fp16fml" } else { feature.name.as_str() }')
+    text = text.replace(old, f'"{directive}", ' + 'match feature.name.as_str() { "fhm" => "fp16fml", "jsconv" => "jscvt", other => other }')
 anchor = "if feature.name == sym::neon {"
 if text.count(anchor) != 2:
     raise SystemExit("Unexpected AArch64 asm feature guards")

@@ -756,7 +756,8 @@ for shape, size, reg in (("f16", "h", "h0"), ("v4f16", "d", "v0.4h"), ("v8f16", 
                 instructions[3][f"{op}.v{lanes}f32.{shape}"] = (size, asm, size)
 instructions[1]["fcvtxn.v2f32.v2f64"] = ("q", "fcvtxn v0.2s, v0.2d", "d")
 
-# The scalar FRINT intrinsics live directly under llvm.aarch64.
+# Scalar FJCVTZS and FRINT live directly under llvm.aarch64.
+instructions[1]["fjcvtzs"] = ("d", "fjcvtzs w2, d0\nfmov s0, w2", "s")
 for op in ("frint32x", "frint32z", "frint64x", "frint64z"):
     instructions[1][f"{op}.f64"] = ("d", f"{op} d0, d0", "d")
 # Fixed-point conversions take an immediate fraction width. Use the
@@ -787,7 +788,7 @@ for count, mapping in [*instructions.items(), (1, fixed)]:
     patterns = []
     bodies = []
     for name, (size, instruction, dest, *limit) in mapping.items():
-        namespace = "aarch64" if name.startswith("frint") and name.endswith(".f64") else "aarch64.neon"
+        namespace = "aarch64" if name == "fjcvtzs" or (name.startswith("frint") and name.endswith(".f64")) else "aarch64.neon"
         pattern = f'"llvm.{namespace}.{name}"'
         patterns.append(pattern)
         if mapping is fixed:

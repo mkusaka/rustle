@@ -620,8 +620,12 @@ fn check_driver_flags<'a>(
             "function-return" => {
                 setting != "keep" && (setting != "thunk-extern" || !has("(rustle-return-thunk-v1)"))
             }
-            "profile-use" | "profile-generate" => !has("(rustle-pgo-v1)"),
-            "profile-sample-use" => !has("(rustle-samples-v1)"),
+            "profile-use" | "profile-generate" => {
+                !has("(rustle-pgo-v1)") || (rv64 && !has("(rustle-rv64-pgo-v1)"))
+            }
+            "profile-sample-use" => {
+                !has("(rustle-samples-v1)") || (rv64 && !has("(rustle-rv64-samples-v1)"))
+            }
             "remark" => !setting.trim().is_empty() && !has("(rustle-remark-v1)"),
             "sanitizer" => match setting {
                 "leak" => !has("(rustle-lsan-v1)"),
@@ -661,7 +665,11 @@ fn check_driver_flags<'a>(
                             has("(rustle-xray-select-v1)"),
                         ))
             }
-            "instrument-coverage" => !disabled && setting != "0" && !has("(rustle-cov-v1)"),
+            "instrument-coverage" => {
+                !disabled
+                    && setting != "0"
+                    && (!has("(rustle-cov-v1)") || (rv64 && !has("(rustle-rv64-cov-v1)")))
+            }
             "debuginfo-compression" => {
                 setting != "none" && (!dwarf || !matches!(setting, "zlib" | "zstd"))
             }
@@ -1190,6 +1198,10 @@ mod tests {
             ("pfe", "pfe", "-Zpatchable-function-entry=7,3"),
             ("gnu-as", "asm", "--emit=asm=entry.s,obj"),
             ("mcount", "mcount", "-Zinstrument-mcount=yes"),
+            ("cov", "cov", "-Cinstrument-coverage"),
+            ("pgo", "pgo", "-Cprofile-generate"),
+            ("pgo", "pgo", "-Cprofile-use=input.prof"),
+            ("samples", "samples", "-Cprofile-sample-use=flat.prof"),
             ("retag", "retag", "-Zcodegen-emit-retag"),
             ("autodiff-forward", "autodiff", "-Zautodiff=Enable"),
             ("offload-test", "offload", "-Zoffload=Test"),

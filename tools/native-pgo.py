@@ -12,15 +12,15 @@ def change(name, old, new):
         raise SystemExit(f"Unexpected native PGO anchor in {name}")
     file.write_text(s.replace(old, new))
 
-change("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-pgo-v1) (rustle-samples-v1)")
+change("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-pgo-v1) (rustle-samples-v1) (rustle-rv64-pgo-v1) (rustle-rv64-samples-v1)")
 change("lib.rs", '(cg.profile_sample_use.is_some(), "-Cprofile-sample-use"),',
        '''(cg.profile_sample_use.is_some() && (cg.profile_generate.enabled()
                 || cg.profile_use.is_some() || sess.opts.incremental.is_some()
-                || !matches!(sess.opts.target_triple.to_string().as_str(), "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu")), "-Cprofile-sample-use"),''')
+                || !matches!(sess.opts.target_triple.to_string().as_str(), "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu")), "-Cprofile-sample-use"),''')
 for flag, check in [("generate", "cg.profile_generate.enabled()"), ("use", "cg.profile_use.is_some()")]:
     change("lib.rs", f'({check}, "-Cprofile-{flag}"),',
            f'({check} && (!z.no_profiler_runtime || sess.opts.incremental.is_some() || '
-           f'!matches!(sess.opts.target_triple.to_string().as_str(), "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu")), "-Cprofile-{flag}"),')
+           f'!matches!(sess.opts.target_triple.to_string().as_str(), "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu")), "-Cprofile-{flag}"),')
 # Only the AOT driver owns a module with a loaded profile and training
 # directory. Check the resolved configuration even if JIT was compiled out.
 anchor = "        if config.jit_mode && !sess.opts.output_types.should_codegen() {"

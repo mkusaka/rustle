@@ -4203,7 +4203,11 @@ parser.add_argument("backend", type=Path)
 parser.add_argument("type_trees", type=Path, nargs="?", help="pinned tests/run-make/autodiff/type-trees directory")
 parser.add_argument("--full-type-tree-matrix", action="store_true",
                     help="exercise all 37 type-tree fixtures at opt levels 0, 1, 2, 3, s and z")
+parser.add_argument("--cross-positive", choices=("aarch64", "riscv64"),
+                    help="run only the GNU target derivative, runtime and ELF checks at O0 and O3")
 options = parser.parse_args()
+if options.cross_positive and options.type_trees is not None:
+    parser.error("--cross-positive runs the primary fixture without type-tree sources")
 if options.full_type_tree_matrix and options.type_trees is None:
     parser.error("--full-type-tree-matrix requires the type_trees directory")
 compiler = options.compiler.resolve(strict=True)
@@ -4217,12 +4221,19 @@ env = dict(os.environ, RUSTC_BOOTSTRAP="1")
 version = subprocess.check_output([compiler, "-vV"], env=env, text=True)
 if "commit-hash: 0b38077174b1df40ae83c6f02897361f5af1d321" in version.splitlines():
     POSITIVE = POSITIVE.replace("core::intrinsics::fmuladd(", "core::intrinsics::fmuladdf64(")
+runner, linker = [], "gcc"
+if arch := options.cross_positive:
+    target = "aarch64-unknown-linux-gnu" if arch == "aarch64" else "riscv64gc-unknown-linux-gnu"
+    cmd += ["--target=" + target, "-Zunstable-options"]
+    if f"host: {target}" not in version:
+        linker = f"{arch}-linux-gnu-gcc"
+        runner = [f"qemu-{arch}", "-L", os.environ.get("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
 with tempfile.TemporaryDirectory() as directory:
     for opt in ("0", "3"):
         # Neither output may be inherited from an earlier optimization level.
         exe = Path(directory) / f"probe-{opt}"
         obj = Path(directory) / f"primal-{opt}.o"
-        built = subprocess.run([*cmd, enable, "-Copt-level=" + opt, "-Clinker=gcc",
+        built = subprocess.run([*cmd, enable, "-Copt-level=" + opt, "-Clinker=" + linker,
                        "-Coverflow-checks=" + ("yes" if opt == "0" else "no"),
                         "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "-Ccodegen-units=1",
                         f"--emit=obj={obj.name},link={exe.name}", "-"],
@@ -4237,13 +4248,13 @@ with tempfile.TemporaryDirectory() as directory:
                 if line.startswith("error: unsupported Rustle autodiff:"):
                     print(line)
             raise SystemExit(f"Autodiff compilation failed at level {opt}")
-        executed = subprocess.run([exe], cwd=directory, env=env, capture_output=True)
+        executed = subprocess.run([*runner, exe], cwd=directory, env=env, capture_output=True)
         if executed.returncode:
             raise SystemExit(f"Unexpected autodiff output at level {opt}")
         if b"autodiff: page residency unavailable" in executed.stderr:
             print(f"Skipped page residency check at level {opt}, arithmetic assertions passed")
         for case in ("mask-bounds", "weight-bounds", "record-shadow", "record-direction", "record-primal", "const-slice", "vector-shadow", "slice-sum", "slice-primal", "slice-shadow", "slice-direction", "store-input", "store-output"):
-            run = subprocess.run([exe, case], cwd=directory, env=env, timeout=15, capture_output=True)
+            run = subprocess.run([*runner, exe, case], cwd=directory, env=env, timeout=15, capture_output=True)
             if not run.returncode or b"index out of bounds: the len is 1 but the index is 1" not in run.stderr:
                 raise SystemExit(f"Missing {case} bounds panic at level {opt}")
         for case, expected in (
@@ -4255,26 +4266,26 @@ with tempfile.TemporaryDirectory() as directory:
             ("rem-overflow", b"attempt to calculate the remainder with overflow"),
             ("loop-rem-zero", b"attempt to calculate the remainder with a divisor of zero"),
         ):
-            run = subprocess.run([exe, case], cwd=directory, env=env, timeout=15, capture_output=True)
+            run = subprocess.run([*runner, exe, case], cwd=directory, env=env, timeout=15, capture_output=True)
             if not run.returncode or expected not in run.stderr:
                 raise SystemExit(f"Missing {case} panic at level {opt}")
         for case in ("clamp-order", "clamp-nan"):
-            run = subprocess.run([exe, case], cwd=directory, env=env, timeout=15, capture_output=True)
+            run = subprocess.run([*runner, exe, case], cwd=directory, env=env, timeout=15, capture_output=True)
             if not run.returncode or b"min > max, or either was NaN" not in run.stderr:
                 raise SystemExit(f"Missing {case} panic at level {opt}")
         for case in ("bounds", "const-array"):
-            bounds = subprocess.run([exe, case], cwd=directory, env=env, timeout=15, capture_output=True)
+            bounds = subprocess.run([*runner, exe, case], cwd=directory, env=env, timeout=15, capture_output=True)
             if not bounds.returncode or b"index out of bounds: the len is 3 but the index is 3" not in bounds.stderr:
                 raise SystemExit(f"Missing {case} dynamic array bounds panic at level {opt}")
         for case in ("integer-overflow", "wide-overflow"):
-            integer = subprocess.run([exe, case], cwd=directory, env=env,
+            integer = subprocess.run([*runner, exe, case], cwd=directory, env=env,
                                      timeout=15, capture_output=True)
             if opt == "0":
                 if not integer.returncode or b"attempt to multiply with overflow" not in integer.stderr:
                     raise SystemExit(f"Missing checked multiplication for {case}")
             elif integer.returncode:
                 raise SystemExit(f"Unexpected wrapping result for {case}")
-        update = subprocess.run([exe, "overflow"], cwd=directory, env=env, timeout=15,
+        update = subprocess.run([*runner, exe, "overflow"], cwd=directory, env=env, timeout=15,
                                 capture_output=True)
         if opt == "0":
             if not update.returncode or b"attempt to add with overflow" not in update.stderr:
@@ -4289,6 +4300,10 @@ with tempfile.TemporaryDirectory() as directory:
                                          env=dict(env, LC_ALL="C"))
         if not re.search(r"^\s*Type:\s+REL\b", header, re.MULTILINE):
             raise SystemExit(f"Expected a relocatable derivative object at level {opt}")
+        if options.cross_positive:
+            machine = "AArch64" if arch == "aarch64" else "RISC-V"
+            if not re.search(rf"^\s*Machine:\s+{machine}\b", header, re.MULTILINE):
+                raise SystemExit(f"Expected a {machine} derivative object at level {opt}")
         names = subprocess.check_output(["readelf", "-Ws", obj], text=True).lower()
         if not any(len(row) >= 8 and row[3] == "func" and row[6].isdigit()
                    for row in map(str.split, names.splitlines())):
@@ -4302,6 +4317,10 @@ with tempfile.TemporaryDirectory() as directory:
         dynamic = subprocess.check_output(["readelf", "-Wd", exe], text=True)
         if external_autodiff(symbols, dynamic):
             raise SystemExit("Unexpected external autodiff implementation")
+
+    if options.cross_positive:
+        print(f"{target} derivative fixture, runtime and ELF checks passed at levels 0 and 3")
+        raise SystemExit(0)
 
     # Explicit overflow settings must override debug-assertions. Check both
     # optimized and unoptimized MIR with overflow detection on and off.

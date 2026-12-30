@@ -1,6 +1,7 @@
-"""Exercise ARM64 GNU instrumentation natively or under user-mode QEMU."""
+"""Exercise AArch64 and RV64 GNU instrumentation natively or under user-mode QEMU."""
 import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -10,11 +11,17 @@ TOOLS = Path(__file__).resolve().parent
 PROBE = runpy.run_path(str(TOOLS / "test-ohm-instrumentation.py"))
 
 
-def check(compiler, plugin, directory):
-    arm = "aarch64-unknown-linux-gnu"
-    native = os.uname().machine == "aarch64"
-    runner = [] if native else ["qemu-aarch64", "-L", os.getenv("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")]
-    prefix = "" if native else "aarch64-linux-gnu-"
+def check(compiler, plugin, directory, arch="aarch64"):
+    rv = arch == "riscv64"
+    target = "riscv64gc-unknown-linux-gnu" if rv else "aarch64-unknown-linux-gnu"
+    report = subprocess.check_output([compiler, f"-Zcodegen-backend={plugin}", "-vV"],
+                                     text=True, timeout=120)
+    if rv and not {"(rustle-rv64-cov-v1)", "(rustle-rv64-pgo-v1)",
+                   "(rustle-rv64-samples-v1)"} <= set(report.split()):
+        raise SystemExit("Expected RV64 coverage and PGO backend support")
+    native = f"host: {target}" in report
+    runner = [] if native else [f"qemu-{arch}", "-L", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
+    prefix = "" if native else f"{arch}-linux-gnu-"
     gcc = prefix + "gcc"
     (directory / "src").mkdir()
     (directory / "src/main.rs").write_text(PROBE["SOURCE"])
@@ -27,7 +34,7 @@ def check(compiler, plugin, directory):
         return result
 
     def build(*flags):
-        return run(compiler, "--target", arm, "--edition=2024", "-Zcodegen-backend=" + str(plugin),
+        return run(compiler, "--target", target, "--edition=2024", "-Zcodegen-backend=" + str(plugin),
                    "-Clinker=" + gcc, "-Clink-arg=-fuse-ld=bfd", "-Copt-level=2", "--crate-name=ohm_probe",
                    "src/main.rs", "-o", "program", *flags, env=dict(os.environ, RUSTLE_PGO_REPORT="1"))
 
@@ -46,7 +53,7 @@ def check(compiler, plugin, directory):
     lcov = runpy.run_path(str(TOOLS / "coverage.py"))["lcov"]
     report.write_text("\n".join(lcov(directory, directory)))
     PROBE["check_coverage"](report)
-    print("ARM64 source, function and branch coverage passed", flush=True)
+    print(f"{arch} source, function and branch coverage passed", flush=True)
 
     trace = directory / "events"
     trace.touch(mode=0o600)
@@ -57,14 +64,20 @@ def check(compiler, plugin, directory):
         calls = [row["cat"] for row in events if row["name"] == "choose"]
     if calls != ["entry", "return"] * 500:
         raise RuntimeError("incorrect native function events")
-    print("ARM64 native tracing passed 500 call pairs", flush=True)
+    print(f"{arch} native tracing passed 500 call pairs", flush=True)
 
     def verify_layout(result, name):
         PROBE["check_use"](result.stderr)
         execute()
         execute("negative")
         asm = run(prefix + "objdump", "--disassemble=choose", "program").stdout
-        PROBE["check_layout"](asm, name, True)
+        if rv:
+            # GCC binutils aliases blez/bgtz describe the cold edge.
+            branch = rb"\bblez\b" if name == "positive" else rb"\bbgtz\b"
+            if re.search(rb"\b(?:amoadd|lr|sc)\.[wd]\b", asm) or not re.search(branch, asm):
+                raise RuntimeError(f"unexpected RV64 {name} native profile layout")
+        else:
+            PROBE["check_layout"](asm, name, True)
 
     build("-Cprofile-generate", "-Zno-profiler-runtime", *collector("native-coverage.c", "-DRUSTLE_PGO"))
     (directory / "program").rename(directory / "train")
@@ -83,7 +96,7 @@ def check(compiler, plugin, directory):
         yes, no = (2000, 1) if name == "positive" else (1, 2000)
         samples.write_text(f"choose:2001:10\n 2: {yes}\n 4.0: {no}\n")
         verify_layout(build("-Cprofile-sample-use=" + str(samples)), name)
-    print("ARM64 instrumented and sampled PGO passed both training directions and branch layouts")
+    print(f"{arch} instrumented and sampled PGO passed both training directions and branch layouts")
 
 
 if __name__ == "__main__":

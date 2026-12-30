@@ -468,6 +468,15 @@ It follows them with two doubles and an intervening integer through
 `va_arg`. Each target runs 192 mixed-compiler calls and 96 LLVM controls.
 Unnamed half-precision arguments remain unsupported on Darwin.
 
+On Windows ARM64 the same probe checks up to eight named scalar
+`f128` arguments in q0 through q7. Integers and doubles use the
+separate integer register bank. MSVC, GNU-LLVM and UWP MSVC each run
+96 LLVM controls and 192 mixed calls. A ninth named quad can interrupt
+the contiguous argument list when a call crosses from registers to
+the stack. Rustle rejects that case, unnamed quads, and variadic calls
+with half or bfloat16 parameters. The probe also checks that unsupported
+signatures produce a diagnostic and no object file.
+
 The quad-precision probe uses eleven AArch64 targets. It checks
 named f16, f64 and f128 arguments followed by variadic values, including
 f128 across the register and stack boundary. Linux GNU and musl each
@@ -583,7 +592,7 @@ different register representation. Its isolated emitter and the Ohm
 compiler-builtins fallback are tested separately from the complete
 Ohm driver build.
 
-### ARM64 instrumentation
+### ARM64 and RV64 instrumentation
 
 On AArch64 GNU/Linux, `tools/test-arm-instrumentation.py` checks coverage
 counts for a function called 500 times, native trace callbacks for each
@@ -591,6 +600,16 @@ entry and return, and two opposing training workloads. It also checks
 flat text samples that favor opposite branches. For both profile formats it inspects
 the branch instruction and reruns both paths in each profile-guided
 executable. It runs natively or with the GNU cross toolchain and QEMU.
+
+The [RV64 profiling probe](../tools/test-riscv64-profile.py) applies
+the same coverage, native trace and layout checks to RV64GC GNU/Linux.
+It verifies that the cold edge uses `blez` after positive training and
+`bgtz` after negative training. Native trace callbacks use
+`--cfg=rustle_native_trace`. This test does not require XRay sleds.
+The Rustle CLI checks for `(rustle-rv64-cov-v1)`, `(rustle-rv64-pgo-v1)`
+or `(rustle-rv64-samples-v1)` for RV64 coverage, training or profile use,
+and sample input, respectively.
+
 The separate `tools/test-aarch64-xray.py` probe checks ELF v2 XRay
 entry, return and tail sleds in four modes, including a combined run
 with GNU mcount. It checks compact and timed traces, GNU build IDs,
@@ -1060,9 +1079,9 @@ and guard checks for short stores.
 ### AArch64 NEON floating-point operations
 
 Run `python3 tools/test-aarch64-neon-fp.py "$root/bin/rustc" "$plugin"`
-with the GNU cross linker and QEMU. The test compares 370 calls to public
+with the GNU cross linker and QEMU. The test compares 371 calls to public
 `core::arch::aarch64` intrinsics on 512 sets of operands at optimization
-levels 0 and 3. The processor must support FP16, FCMA, FHM and FRINTTS.
+levels 0 and 3. The processor must support FP16, FCMA, FHM, FRINTTS and JSCVT.
 The cases include complex rotations, widening fused multiply-add and
 multiply-subtract, half-precision absolute differences and comparisons,
 rounding to integer ranges and narrowing to odd.

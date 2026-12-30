@@ -38,6 +38,16 @@ inject("abi/mod.rs", anchor, anchor + """
         if fx.tcx.sess.target.is_like_windows {
             // Count flattened GPR slots after float bitcasts and any
             // whole-record fillers. The indirect return lives in x8.
+            // Scalar binary128 parameters occupy q0..q7 independently
+            // of the integer save area. A spilled quad would interrupt
+            // the contiguous sequence consumed by va_arg.
+            let params = &fx.bcx.func.signature.params;
+            let quads = params.iter().filter(|p| p.value_type == types::F128).count();
+            if quads > 8 || (quads != 0
+                && fx.fn_abi.args.iter().any(|arg| !rustle_va_supported(fx.tcx, arg, true)))
+            {
+                fx.tcx.dcx().span_fatal(fx.mir.span, "unsupported Windows ARM64 fixed parameter");
+            }
             let mut words = 0usize;
             for p in &fx.bcx.func.signature.params {
                 if p.purpose == ArgumentPurpose::StructReturn {
@@ -46,6 +56,7 @@ inject("abi/mod.rs", anchor, anchor + """
                 match p.value_type {
                     types::I8 | types::I16 | types::I32 | types::I64 => words += 1,
                     types::I128 => words = words.next_multiple_of(2) + 2,
+                    types::F128 => continue,
                     _ => fx.tcx.dcx().span_fatal(fx.mir.span, "unsupported Windows ARM64 fixed parameter"),
                 }
             }
@@ -117,6 +128,9 @@ fn rustle_va_supported<'tcx>(
     match arg.mode {
         PassMode::Direct(_) => arg.get_abi_param(tcx).iter().all(|p| {
             let ty = p.value_type;
+            if tcx.sess.target.is_like_windows && ty == types::F128 {
+                return fixed && arg.layout.ty == tcx.types.f128 && crate::rustle_aarch64_fp_abi(tcx.sess);
+            }
             !ty.is_vector() || (allow_wide
                 && matches!(ty.bytes(), 8 | 16)
                 && arg.layout.size.bytes() == u64::from(ty.bytes())

@@ -59,7 +59,8 @@ fn aarch64_gp_fixes<'tcx>(
                 }
                 gp += 2;
             } else if p.value_type.is_int()
-                || (abi.c_variadic && tcx.sess.target.is_like_windows && p.value_type.is_float())
+                || (abi.c_variadic && tcx.sess.target.is_like_windows
+                    && matches!(p.value_type, types::F32 | types::F64))
             {
                 gp += 1;
             }
@@ -120,7 +121,7 @@ fn rustle_stack_fixes<'tcx>(
     {
         aarch64_gp_fixes(tcx, abi, &mut fixes);
         if tcx.sess.target.is_like_windows {
-            // Windows variadic calls pass even named floats in integer
+            // Windows variadic calls pass singles and doubles in integer
             // slots. Use the same bitcasts on entry and exit. At a shared
             // index the GPR fillers must be removed before decoding.
             let mut index = usize::from(abi.ret.get_abi_return(tcx).0.is_some());

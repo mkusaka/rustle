@@ -352,8 +352,8 @@ Rustle reads the nightly `per-package-target` manifest feature.
 An explicit `--target` or a configured `build.target` overrides the package's
 `default-target`. A `forced-target` takes precedence over both.
 For workspace builds, checks, runs, tests, benches, documentation,
-`fix` and `clippy`, Rustle follows Cargo's default members, `-p`,
-`--workspace` and `--exclude`.
+package verification, `fix` and `clippy`, Rustle follows Cargo's default
+members, `-p`, `--workspace` and `--exclude`.
 A workspace can build a host tool and an ARM64 binary in one invocation.
 Exact member names use Cargo metadata without dependencies. Globs and
 versioned package specifications use Cargo's unstable unit graph when
@@ -1525,6 +1525,22 @@ subtraction and multiplication. The inactive arm contributes no tangent.
 Other loops in non-inlined callees, more complex branching helpers in loops, recursion,
 unresolved indirect calls and other Enzyme options produce compile errors. No external differentiation pass
 or LTO is required.
+
+### Check autodiff on AArch64 or RV64 GNU/Linux
+
+The cross check runs the primary forward and reverse derivative fixture
+at optimization levels 0 and 3. It also exercises bounds and overflow
+behavior and inspects the target object for unexpected LLVM payloads
+or external differentiation dependencies. Install the matching Rust
+target, GNU cross toolchain and QEMU user emulator. Set
+`QEMU_LD_PREFIX` if the target libraries are outside their usual path.
+
+```sh
+python3 tools/test-autodiff.py "$RUSTC" "$BACKEND" --cross-positive aarch64
+python3 tools/test-autodiff.py "$RUSTC" "$BACKEND" --cross-positive riscv64
+```
+
+The type-tree matrix and compile-failure cases run separately.
 
 ### Reproduce the autodiff type-tree matrix
 

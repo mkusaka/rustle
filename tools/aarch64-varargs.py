@@ -20,7 +20,7 @@ path.write_text(head + """
                     fx.tcx.dcx().span_fatal(source_info.span, "unsupported AArch64 variadic data layout");
                 }
                 // AAPCS64 uses the usual separate GPR and FP banks. Windows
-                // passes even named floating-point parameters in GPRs. Darwin
+                // passes named singles and doubles in GPRs. Darwin
                 // passes only the unnamed parameters on the stack.
                 // Each synthetic Darwin register filler inserted before
                 // the original boundary is part of the fixed prefix.
@@ -34,8 +34,11 @@ path.write_text(head + """
                 if fn_abi.args.iter().enumerate().any(|(i, a)| {
                     !rustle_va_supported(fx.tcx, a, i < fn_abi.fixed_count as usize)
                 })
+                    || (windows && abi_params.iter().filter(|p| p.value_type == types::F128).count() > 8)
                     || abi_params.iter().enumerate().any(|(i, p)| !(matches!(p.value_type,
                         types::I8 | types::I16 | types::I32 | types::I64 | types::I128 | types::F32 | types::F64)
+                        // rustle_va_supported limits Windows quads to named scalars.
+                        || (windows && p.value_type == types::F128)
                         // Darwin uses the ordinary FP bank for the named
                         // prefix. Keep wide and half carriers out of the
                         // unnamed suffix, which uses integer stack slots.

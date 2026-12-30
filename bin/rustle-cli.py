@@ -897,6 +897,10 @@ def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
     arm = musl or (target or TARGET) == "aarch64-unknown-linux-gnu"
     rv64 = (target or TARGET) == "riscv64gc-unknown-linux-gnu"
 
+    def profile_supported(name):
+        return (f"(rustle-{name}-v1)" in markers
+                and (not rv64 or f"(rustle-rv64-{name}-v1)" in markers))
+
     def output_supported(name):
         return (f"(rustle-{name}-v1)" in markers
                 and (not arm or f"(rustle-aarch64-{name}-v1)" in markers)
@@ -1033,13 +1037,13 @@ def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
                     and not disabled and "(rustle-retpoline-v1)" not in markers)
                 or (key == "function-return" and setting != "keep"
                     and (setting != "thunk-extern" or "(rustle-return-thunk-v1)" not in markers))
-                or (key == "profile-sample-use" and "(rustle-samples-v1)" not in markers)
+                or (key == "profile-sample-use" and not profile_supported("samples"))
                 or (key == "sanitizer" and not (
                     setting == "leak" and "(rustle-lsan-v1)" in markers
                     or setting == "address" and "(rustle-asan-access-v1)" in markers
                     or setting == "thread" and "(rustle-tsan-access-v1)" in markers
                     and (target or TARGET) == "x86_64-unknown-linux-gnu"))
-                or (key in ("profile-use", "profile-generate") and "(rustle-pgo-v1)" not in markers)
+                or (key in ("profile-use", "profile-generate") and not profile_supported("pgo"))
                 or (key in ("llvm-plugins", "llvm-module-flag", "llvm-target-feature", "passes",
                             "offload") and setting.strip())
                 or key in ("autodiff", "autodiff-post-passes")
@@ -1055,7 +1059,7 @@ def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
                                                "(rustle-xray-exit-v1)" in markers,
                                                "(rustle-xray-skip-entry-v1)" in markers,
                                                "(rustle-xray-select-v1)" in markers)))
-                or (key == "instrument-coverage" and not disabled and setting != "0" and "(rustle-cov-v1)" not in markers)
+                or (key == "instrument-coverage" and not disabled and setting != "0" and not profile_supported("cov"))
                 or (key == "debuginfo-compression" and setting != "none"
                     and (not dwarf or setting not in ("zlib", "zstd")))
                 or (key == "stack-protector" and setting != "none"
@@ -1827,6 +1831,17 @@ def selection_graph_flags(flags):
             yield arg
 
 
+def verifies_package(flags):
+    # File lists and unverified archives need no dependency graph.
+    for index, arg in enumerate(flags):
+        if arg in ("--no-verify", "--list") or re.match(r"-[qvr]*l", arg):
+            return False
+        if ((arg == "--package" or re.fullmatch(r"-[qvr]*p", arg))
+                and (index + 1 == len(flags) or flags[index + 1].startswith("-"))):
+            return False
+    return True
+
+
 def workspace_platforms(action, flags, env, metadata, targets):
     configured = bool(targets)
     overrides = {}
@@ -1846,9 +1861,9 @@ def workspace_platforms(action, flags, env, metadata, targets):
         check_inline_configs(flags)
         if action == "watch":
             action = "test" if "--run-tests" in flags else "build"
-        if action in ("nextest", "fix", "clippy"):
+        if action in ("nextest", "fix", "clippy", "package"):
             flags = selection_graph_flags(flags)
-            action = "test" if action == "nextest" else "check"
+            action = {"nextest": "test", "package": "build"}.get(action, "check")
         graph = unit_graph("build" if action == "run" else action, flags, env)
         return sorted({graph["units"][i]["platform"] or TARGET for i in graph["roots"]})
 
@@ -2591,8 +2606,9 @@ def plan(command, args, env, watch_inputs=None, config_files=None, workspace=Non
 
     if package_triple:
         targets = [package_triple]
-    elif (command in ("build", "run", "check", "rustc", "rustdoc", "doc", "test", "bench",
-                      "nextest", "fix", "clippy", "watch")
+    elif ((command in ("build", "run", "check", "rustc", "rustdoc", "doc", "test", "bench",
+                       "nextest", "fix", "clippy", "watch")
+           or command == "package" and verifies_package(flags))
           and not (command == "clippy" and clippy_query(flags))
           and (selecting_members(flags) or isinstance(data.get("workspace"), dict) and (
               "package" not in data or "default-members" in data["workspace"]))):

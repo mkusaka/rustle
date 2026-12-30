@@ -593,20 +593,31 @@ fn workspace_platforms(
     cross_targets: &std::collections::BTreeSet<String>,
 ) -> Result<std::collections::BTreeSet<String>> {
     let mut platforms = std::collections::BTreeSet::new();
-    if !matches!(
-        action,
-        "build"
-            | "run"
-            | "check"
-            | "rustc"
-            | "rustdoc"
-            | "doc"
-            | "test"
-            | "bench"
-            | "nextest"
-            | "fix"
-            | "watch"
-    ) {
+    // Only package verification compiles artifacts. File lists and
+    // unverified archives must never trigger a dependency graph probe.
+    let verifying = action == "package"
+        && !flags.iter().enumerate().any(|(i, arg)| {
+            matches!(arg.as_str(), "--no-verify" | "--list")
+                || short_value(arg, 'l').is_some()
+                || ((arg == "--package" || short_value(arg, 'p') == Some(""))
+                    && flags.get(i + 1).is_none_or(|value| value.starts_with('-')))
+        });
+    if !verifying
+        && !matches!(
+            action,
+            "build"
+                | "run"
+                | "check"
+                | "rustc"
+                | "rustdoc"
+                | "doc"
+                | "test"
+                | "bench"
+                | "nextest"
+                | "fix"
+                | "watch"
+        )
+    {
         return Ok(platforms);
     }
     let manifest = project_manifest(flags)?;
@@ -672,6 +683,7 @@ fn workspace_platforms(
     let graph = match action {
         "nextest" => unit_graph("test", &selection_graph_flags("test", flags)?)?,
         "fix" => unit_graph("check", &selection_graph_flags("check", flags)?)?,
+        "package" => unit_graph("build", &selection_graph_flags("build", flags)?)?,
         _ => unit_graph(action, flags)?,
     };
     for root in graph["roots"]
@@ -2081,6 +2093,21 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
             var("RUSTLE_ENGINE").as_str(),
             "" | "auto" | "hosted" | "cranelift" | "rattle" | "direct" | "o3"
         )
+    {
+        return Err(fallback().into());
+    }
+    // A Cargo wrapper without a sibling compiler already uses the Python
+    // launcher. Decide before querying workspace metadata or a unit graph.
+    // Explicit toolchain selections can still supply the compiler below.
+    if external
+        && selecting_members(&flags)
+        && selection_options(&flags).is_ok_and(|options| options.complex)
+        && var("RUSTLE_TOOLCHAIN").is_empty()
+        && var("RUSTUP_TOOLCHAIN_SOURCE") != "default"
+        && let Some(path) = env::var_os("CARGO").filter(|p| !p.is_empty())
+        && Path::new(&path)
+            .canonicalize()
+            .is_ok_and(|cargo| !cargo.with_file_name("rustc").is_file())
     {
         return Err(fallback().into());
     }

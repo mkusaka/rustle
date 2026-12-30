@@ -73,6 +73,8 @@ class OhmStaging(unittest.TestCase):
             base = (crate / "src/base.rs").read_text()
             self.assertIn("use rustc_middle::ty::consts::ConstExt;",
                           (crate / "src/intrinsics/autodiff.rs").read_text())
+            self.assertIn("use rustc_middle::ty::consts::{AtomicOrdering::*, ConstExt};",
+                          (crate / "src/intrinsics/mod.rs").read_text())
             self.assertIn("to_real_filename(map.working_dir(), source.as_path())", base)
             hooks = (crate / "src/retag.rs").read_text()
             self.assertIn("for (&ix, field) in field_plans", hooks)

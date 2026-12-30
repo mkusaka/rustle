@@ -51,6 +51,7 @@ def cases():
                 for scale in (1, width // 2, width):
                     for pair in (f"f{width}_{sign}{bits}", f"{sign}{bits}_f{width}"):
                         yield f"vcvt{suffix}_n_{pair}::<{scale}>", 1
+    yield "__jcvt", 1
     yield "vcvtx_f32_f64", 1
     for op in ("max", "min", "maxnm", "minnm"):
         yield f"v{op}h_f16", 2
@@ -81,9 +82,10 @@ fn main() {
     assert!(std::arch::is_aarch64_feature_detected!("fcma"));
     assert!(std::arch::is_aarch64_feature_detected!("frintts"));
     assert!(std::arch::is_aarch64_feature_detected!("fhm"));
+    assert!(std::arch::is_aarch64_feature_detected!("jsconv"));
     unsafe { exercise() };
 }
-#[target_feature(enable = "fp16,fcma,frintts,fhm")]
+#[target_feature(enable = "fp16,fcma,frintts,fhm,jsconv")]
 unsafe fn exercise() {
     let edge = [0u64, 1, 0x8000000080000000, 0x7f800000ff800000, 0x7fc123457fa12345,
                 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000123,

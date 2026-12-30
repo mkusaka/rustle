@@ -112,7 +112,12 @@ def patch(root):
     autodiff = src / "intrinsics/autodiff.rs"
     ad = replace(autodiff.read_text(), "use crate::prelude::*;",
                  "use crate::prelude::*;\nuse rustc_middle::ty::consts::ConstExt;")
-    for dest, source in ((abi, arguments(regs)), (aot, output), (debug, dwarf),
+    # The TSan hook also reads an ordering from a const generic.
+    intrinsics = src / "intrinsics/mod.rs"
+    atomics = replace(intrinsics.read_text(),
+                      "use rustc_middle::ty::consts::AtomicOrdering::*;",
+                      "use rustc_middle::ty::consts::{AtomicOrdering::*, ConstExt};")
+    for dest, source in ((intrinsics, atomics), (abi, arguments(regs)), (aot, output), (debug, dwarf),
                          (unwind, data), (base, spans), (lto, links), (autodiff, ad)):
         dest.write_text(source)
 

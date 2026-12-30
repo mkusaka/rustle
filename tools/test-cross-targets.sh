@@ -91,6 +91,16 @@ TOML
     cp src/main.rs mixed-targets/host/src/
     echo "#[cfg(not(target_arch = \"$arch\"))] compile_error!(\"wrong target for guest\");" >>mixed-targets/guest/src/main.rs
     cd mixed-targets
+    mkdir unpaired
+    cat >unpaired/cargo <<'SCRIPT'
+#!/usr/bin/env bash
+set -eu
+for arg in "$@"; do
+    if [[ $arg == --unit-graph ]]; then echo graph >>"$GRAPH_LOG"; fi
+done
+exec "$REAL_CARGO" "$@"
+SCRIPT
+    chmod +x unpaired/cargo
     cat >Cargo.toml <<'TOML'
 [workspace]
 members = ["host", "guest"]
@@ -117,6 +127,19 @@ TOML
         grep -Fx "$arch" stdout
         "$cli" rustle run --offline -p guest@0.1.0 >stdout
         grep -Fx "$arch" stdout
+        : >graphs
+        REAL_CARGO="${CARGO:-cargo}" GRAPH_LOG="$PWD/graphs" CARGO="$PWD/unpaired/cargo" \
+            RUSTUP_TOOLCHAIN_SOURCE=environment "$cli" rustle check --offline -p guest@0.1.0
+        test "$(wc -l <graphs)" -eq 1
+        : >graphs
+        for mode in --list --no-verify; do
+            REAL_CARGO="${CARGO:-cargo}" GRAPH_LOG="$PWD/graphs" CARGO="$PWD/unpaired/cargo" \
+                RUSTLE_CLIF_ONLY=1 RUSTUP_TOOLCHAIN_SOURCE=environment "$cli" rustle package --offline --no-metadata \
+                --allow-dirty -p guest@0.1.0 "$mode" >stdout
+        done
+        test ! -s graphs
+        "$cli" rustle package --offline --no-metadata --allow-dirty -p guest@0.1.0
+        "$cli" rustle package --offline --no-metadata --allow-dirty --workspace
         "$cli" rustle fix --offline --allow-no-vcs -p guest@0.1.0
         if [[ -n ${CARGO:-} && -x "${CARGO%/*}/clippy-driver" ]]; then
             "$cli" rustle clippy --offline -p guest -- -Dwarnings
