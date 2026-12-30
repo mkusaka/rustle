@@ -905,6 +905,8 @@ loses a small coordinate, the backend can scale the seed instead. At the origin 
 partials are undefined and yield NaN.
 `min` and `max` route the derivative to the chosen input. Equal values
 select the second argument. A single NaN selects the other argument.
+For `midpoint`, forward mode averages the two tangents using their own
+magnitudes to avoid overflowing their sum or underflowing both halves.
 The IEEE `minimum` and `maximum` methods instead propagate a NaN and
 route the derivative to that input. They order −0 below +0. Identical
 values and pairs of NaNs use the second input.
@@ -1051,7 +1053,10 @@ controls or float comparisons. Integer casts and checked arithmetic
 follow the operand types, including conversions through a narrower float.
 Scalar helpers and math intrinsics can use either width. An acyclic
 scalar helper with available MIR can accept different input and result
-widths and cast inside the function. Intrinsics still use a single width. Predicates and `to_bits` use the type of
+widths and cast inside the function. Intrinsics still use a single width.
+Primitive `From` and `Into` calls support widening `f32` to `f64`, float
+identity conversions and lossless integer or boolean conversions to
+floats. Discrete inputs contribute only their primal value. Predicates and `to_bits` use the type of
 their float argument regardless of the enclosing function's result.
 Mixed widths do not extend to mutable float references or loop helpers.
 User-defined foreign declarations remain unsupported even when they

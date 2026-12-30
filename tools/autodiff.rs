@@ -100,6 +100,7 @@ enum Weight {
     Neg,
     Product(Value),
     FusedProduct(Value),
+    Midpoint(Value),
     Polar { factor: Value, coordinate: Value, scale: Value, angular: bool },
     SquaredQuotient { divisor: Value, negate: bool },
     FixedNumerator { numerator: Value, divisor: Value, quotient: Value },
@@ -157,7 +158,7 @@ impl Weight {
             // crosses the same edge in the opposite direction.
             Self::FloatCast => convert_float(fx, d),
             Self::Neg => negate_float(fx, d),
-            Self::Product(v) | Self::FusedProduct(v) => arithmetic(fx, BinOp::Mul, d, v),
+            Self::Product(v) | Self::FusedProduct(v) | Self::Midpoint(v) => arithmetic(fx, BinOp::Mul, d, v),
             Self::Polar { factor, coordinate, scale, angular } => {
                 let single = fx.bcx.func.dfg.value_type(scale) == types::F32;
                 let smallest = if single { fx.bcx.ins().f32const(f32::MIN_POSITIVE) }
@@ -312,6 +313,25 @@ impl Node {
         self, fx: &mut FunctionCx<'_, '_, '_>, ordinary: Value,
         input: impl Fn(usize) -> Option<Differential>,
     ) -> Value {
+        // Select the safe averaging order for the tangents independently
+        // of the magnitudes of the primal arguments. The default sum
+        // of half contributions avoids overflow of the unscaled sum.
+        if let [Some((left, Weight::Midpoint(half))), Some((right, Weight::Midpoint(_)))]
+            = self.parents
+            && let (Some(a), Some(b)) = (input(left), input(right))
+        {
+            let sum = fx.bcx.ins().fadd(a.value, b.value);
+            let magnitude = fx.bcx.ins().fabs(sum);
+            let infinity = if fx.bcx.func.dfg.value_type(sum) == types::F32 {
+                fx.bcx.ins().f32const(f32::INFINITY)
+            } else { fx.bcx.ins().f64const(f64::INFINITY) };
+            let mut safe = fx.bcx.ins().fcmp(FloatCC::LessThan, magnitude, infinity);
+            for (enabled, _) in [a.gate, b.gate].into_iter().flatten() {
+                safe = fx.bcx.ins().band(safe, enabled);
+            }
+            let combined = fx.bcx.ins().fmul(sum, half);
+            return fx.bcx.ins().select(safe, combined, ordinary);
+        }
         // With one inactive multiplier, a fused multiply-add has an
         // equally simple fused tangent. Preserve the masked result when
         // either input was inactive on the actual path.
@@ -558,13 +578,24 @@ fn reciprocal_weight<'tcx>(
     })
 }
 
+fn statement_owner(
+    body: &Body<'_>, mut scope: mir::SourceScope, active: Option<DefId>,
+) -> Option<DefId> {
+    loop {
+        let data = &body.source_scopes[scope];
+        if let Some((instance, _)) = data.inlined { return Some(instance.def_id()); }
+        let Some(parent) = data.parent_scope else { return active };
+        scope = parent;
+    }
+}
+
 // The pinned standard library uses 0.5 * ln_1p(2*x/(1-x)). Near
 // -1, rounding the inner ratio loses half of the derivative. Preserve
 // its primal instructions, but connect the final multiplication to x
 // with the equivalent derivative 1/((1-x)*(1+x)). Only recognize the
 // actual std method, including its inlined MIR, and this graph shape.
 fn atanh_scale<'tcx>(
-    fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>, mut scope: mir::SourceScope,
+    fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>, scope: mir::SourceScope,
     graph: &mut Graph, active: Option<DefId>, ty: Ty<'tcx>, op: &Operand<'tcx>, half: Value, log: ScalarValue,
 ) -> Option<ScalarValue> {
     use Weight::*;
@@ -577,12 +608,7 @@ fn atanh_scale<'tcx>(
     let [None, Some((input, Product(_)))] = graph.0[top].parents else { return None };
     let [None, Some((other, Neg))] = graph.0[bottom].parents else { return None };
     if input != other { return None; }
-    let method = loop {
-        let data = &body.source_scopes[scope];
-        if let Some((instance, _)) = data.inlined { break instance.def_id(); }
-        let Some(parent) = data.parent_scope else { break active? };
-        scope = parent;
-    };
+    let method = statement_owner(body, scope, active)?;
     if method.is_local() || tcx.lang_items().start_fn()?.krate != method.krate
         || tcx.crate_name(method.krate).as_str() != "std" || tcx.opt_item_name(method)?.as_str() != "atanh"
     {
@@ -604,6 +630,58 @@ fn atanh_scale<'tcx>(
     let denominator = fx.bcx.ins().select(outside, nan, denominator);
     let y = fx.bcx.ins().fmul(half, log.0);
     Some(graph.record(y, Some((input, Unit)), None, Some(denominator)))
+}
+
+// Only fold the two forms emitted by core::midpoint itself. Require
+// the intermediate sum or half-products to be in the same MIR block
+// and source scope, not part of an arbitrary argument expression.
+fn midpoint_sum<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>, scope: mir::SourceScope,
+    preceding: &[mir::Statement<'tcx>], graph: &mut Graph, active: Option<DefId>, ty: Ty<'tcx>,
+    op: BinOp, operands: &(Operand<'tcx>, Operand<'tcx>), a: ScalarValue, b: ScalarValue,
+) -> Option<ScalarValue> {
+    use Weight::*;
+    let source = a.1?;
+    if !native_float(ty) { return None; }
+    if op == BinOp::Mul && b.1.is_some() { return None; }
+    let method = statement_owner(body, scope, active)?;
+    // Some targets implement f32::midpoint in f64 arithmetic.
+    let widened = ty == fx.tcx.types.f64
+        && core_float_method(fx.tcx, method, fx.tcx.types.f32)
+            .is_some_and(|name| name.as_str() == "midpoint");
+    if !widened && core_float_method(fx.tcx, method, ty)?.as_str() != "midpoint" {
+        return None;
+    }
+    let previous = |operand: &Operand<'tcx>, expected| {
+        let local = operand.place()?.as_local()?;
+        preceding.iter().rev().find_map(|stmt| {
+            let StatementKind::Assign(pair) = &stmt.kind else { return None };
+            if pair.0.local != local { return None; }
+            Some(stmt.source_info.scope == scope
+                && matches!(&pair.1, Rvalue::BinaryOp(kind, _) if *kind == expected))
+        })
+    };
+    let (left, right, half) = if op == BinOp::Mul {
+        if previous(&operands.0, BinOp::Add) != Some(true) { return None; }
+        let [Some((left, Unit)), Some((right, Unit))] = graph.0[source].parents else { return None };
+        (left, right, b.0)
+    } else {
+        if previous(&operands.0, BinOp::Mul) != Some(true)
+            || previous(&operands.1, BinOp::Mul) != Some(true) { return None; }
+        let [Some((left, Product(half))), None] = graph.0[source].parents else { return None };
+        let [Some((right, Product(_))), None] = graph.0[b.1?].parents else { return None };
+        (left, right, half)
+    };
+    // When x.midpoint(x) promotes x twice, combine the two edges
+    // before casting back. Halving each reverse seed separately would
+    // round both halves of the smallest f32 subnormal to zero.
+    let same_cast = widened && matches!((graph.0[left].parents, graph.0[right].parents),
+        ([Some((x, FloatCast)), None], [Some((y, FloatCast)), None]) if x == y);
+    let value = arithmetic(fx, op, a.0, b.0);
+    if left == right || same_cast {
+        return Some(graph.record(value, Some((left, Unit)), None, None));
+    }
+    Some(graph.record(value, Some((left, Midpoint(half))), Some((right, Midpoint(half))), None))
 }
 
 fn binary(
@@ -2522,7 +2600,8 @@ fn block_effects<'tcx>(
         }
         predicates[p.local.index()].unwrap_or_else(|| fail("expected a comparison result"))
     };
-    for stmt in &body.basic_blocks[block].statements {
+    let statements = &body.basic_blocks[block].statements;
+    for (position, stmt) in statements.iter().enumerate() {
         let assign = match &stmt.kind {
             StatementKind::StorageLive(_)
             | StatementKind::StorageDead(_)
@@ -2838,7 +2917,12 @@ fn block_effects<'tcx>(
             Rvalue::BinaryOp(op, operands) => {
                 let a = load(&operands.0);
                 let b = load(&operands.1);
-                if *op == BinOp::Mul && let Some(result) = atanh_scale(
+                if matches!(op, BinOp::Mul | BinOp::Add) && let Some(result) = midpoint_sum(
+                    fx, body, stmt.source_info.scope, &statements[..position], &mut expansion.graph,
+                    expansion.active.last().copied(), ty, *op, operands, a, b,
+                ) {
+                    result
+                } else if *op == BinOp::Mul && let Some(result) = atanh_scale(
                     fx, body, stmt.source_info.scope, &mut expansion.graph, expansion.active.last().copied(),
                     ty, &operands.0, a.0, b,
                 ) {
@@ -2953,6 +3037,42 @@ fn block_effects<'tcx>(
             let x = read(fx, body, locals, fields, &mut expansion.graph, &arg.node, ty)
                 .unwrap_or_else(|| fail("unsupported classification input"));
             predicates[destination.local.index()] = Some(normality(fx, x.0, name.as_str() == "is_normal"));
+            return None;
+        }
+        // Before inlining, From and Into carry the primitive conversion
+        // through a trait call. Restrict this path to the compiler's own
+        // trait identities and primitive scalar inputs and outputs.
+        if let [arg] = &args[..]
+            && let Some(trait_id) = tcx.trait_of_assoc(callee)
+            && (tcx.is_diagnostic_item(rustc_span::sym::From, trait_id)
+                || tcx.is_diagnostic_item(rustc_span::sym::Into, trait_id))
+            && native_float(ty) && destination.ty(body, tcx).ty == ty
+        {
+            let from = arg.node.ty(body, tcx);
+            let value = if from == ty || (mixed && from == tcx.types.f32 && ty == tcx.types.f64) {
+                let x = read(fx, body, locals, fields, &mut expansion.graph, &arg.node, from)
+                    .unwrap_or_else(|| fail("expected a primitive float conversion"));
+                if from == ty { x } else {
+                    expansion.graph.record(convert_float(fx, x.0), x.edge(Weight::FloatCast), None, None)
+                }
+            } else if counters::integer(from) || from == tcx.types.bool {
+                let input = if from == tcx.types.bool {
+                    predicate(fx, predicates, &arg.node)
+                } else if integers.is_empty() {
+                    read(fx, body, locals, fields, &mut expansion.graph, &arg.node, from)
+                        .unwrap_or_else(|| fail("expected an integer conversion")).0
+                } else {
+                    counters::operand(fx, integers, &arg.node)
+                        .unwrap_or_else(|| fail("expected a counter conversion")).load_scalar(fx)
+                };
+                let to = fx.clif_type(ty).unwrap();
+                let signed = matches!(from.kind(), ty::Int(_));
+                let converted = crate::cast::clif_int_or_float_cast(fx, input, signed, to, false);
+                ScalarValue(converted, None)
+            } else {
+                fail("unsupported primitive conversion")
+            };
+            locals[destination.local.index()] = Some(value);
             return None;
         }
         let mut exponent = false;

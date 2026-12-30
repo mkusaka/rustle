@@ -584,6 +584,35 @@ macro_rules! extrema_grid {
 extrema_grid!(extrema32, f32);
 extrema_grid!(extrema64, f64);
 
+#[autodiff_forward(jmiddle, Dual, Dual, Dual)]
+#[autodiff_reverse(rmiddle, Active, Active, Active)]
+fn middle(x: f64, y: f64) -> f64 { x.midpoint(y) }
+
+#[autodiff_reverse(rmid_distinct, Active, Active, Active)]
+fn mid_distinct(x: f32, y: f32) -> f32 { x.midpoint(y) }
+
+#[autodiff_reverse(rmid_self, Active, Active)]
+fn mid_self(x: f32) -> f32 { x.midpoint(x) }
+
+#[autodiff_forward(jfrom_value, Dual, Const, Const, Dual)]
+#[autodiff_reverse(rfrom_value, Active, Const, Const, Active)]
+fn from_value(x: f32, offset: i32, scale: u16) -> f64 {
+    let y: f64 = x.into();
+    f64::from(x) + y * f64::from(scale) + f64::from(offset)
+}
+
+#[autodiff_forward(jfrom_flag, Dual, Const, Dual)]
+fn from_flag(x: f32, flag: bool) -> f32 {
+    f32::from(x) * f32::from(flag)
+}
+
+#[autodiff_reverse(rfrom_loop, Active, Const, Active)]
+fn from_loop(x: f64, mut n: u16) -> f64 {
+    let mut s = 0.;
+    while n != 0 { s += x * f64::from(n); n -= 1; }
+    s
+}
+
 // A reverse void-return wrapper seeds the last stored value from d_out.
 #[autodiff_reverse(dstore, Duplicated, Duplicated)]
 fn store(x: &f64, out: &mut f64) { *out = *x * *x; }
@@ -2796,6 +2825,28 @@ fn main() {
     }
     extrema32::run();
     extrema64::run();
+    {
+        let huge = black_box(f64::MAX);
+        let tiny = f64::from_bits(1);
+        assert_eq!(jmiddle(1., huge, 1., huge), (1., huge));
+        assert_eq!(jmiddle(huge, tiny, huge, tiny), (huge, tiny));
+        assert_eq!(jmiddle(huge, -0., huge, -0.).1.to_bits(), (-0f64).to_bits());
+        assert_eq!(rmiddle(huge, huge, 4.), (huge, 2., 2.));
+        let tiny = f32::from_bits(1);
+        assert_eq!(rmid_self(1., tiny), (1., tiny));
+        assert_eq!(rmid_distinct(1., 1., tiny), (1., 0., 0.));
+        assert_eq!(rmid_distinct(1., 1., 2.), (1., 1., 1.));
+        assert_eq!(rmid_self(f32::MAX, tiny), (f32::MAX, tiny));
+    }
+    {
+        let x = black_box(2f32);
+        assert_eq!(jfrom_value(x, 3., -4, 5), (8., 18.));
+        assert_eq!(rfrom_value(x, -4, 5, 3.), (8., 18.));
+        assert_eq!(rfrom_value(x, -4, 5, -0.).1.to_bits(), (-0f32).to_bits());
+        assert_eq!(jfrom_flag(x, -3., true), (2., -3.));
+        assert_eq!(jfrom_flag(x, 4., false), (0., 0.));
+        assert_eq!(rfrom_loop(2., 3, -3.), (12., -18.));
+    }
     assert_eq!(dmut_input(&mut primal, &mut direction), -12.);
     assert_eq!((primal, direction), (3., -2.));
     let vector = black_box([1., 2., 3.]);
@@ -3283,6 +3334,24 @@ fn narrow(x: f64) -> f32 { if x < 0. { x as f32 } else { transform(x as f32) as 
 fn transform(x: f32) -> f64 { narrow(x as f64 - 1.) as f64 }
 #[autodiff_forward(df, Dual, Dual)]
 fn f(x: f32) -> f64 { transform(x) }
+fn main() { black_box(df(black_box(2.), 1.)); }
+"""
+
+CUSTOM_FROM = HEADER + """
+mod local {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    pub trait From { fn from(x: f32) -> Self; }
+    impl From for f64 {
+        #[inline(never)]
+        fn from(x: f32) -> f64 {
+            COUNT.fetch_add(1, Ordering::Relaxed);
+            2. * x as f64
+        }
+    }
+}
+#[autodiff_forward(df, Dual, Dual)]
+fn f(x: f32) -> f64 { <f64 as local::From>::from(x) }
 fn main() { black_box(df(black_box(2.), 1.)); }
 """
 
@@ -4024,6 +4093,7 @@ fn memcpy_pullback() {
                              ("custom sin_cos", CUSTOM_SIN_COS),
                              ("foreign cbrt", FOREIGN_CBRT),
                              ("foreign tanh", FOREIGN_TANH),
+                             ("custom From", CUSTOM_FROM),
                              ("nested foreign call", MIXED_NESTED_FOREIGN),
                              ("nested atomic write", MIXED_NESTED_WRITE),
                              ("nested dynamic dispatch", MIXED_NESTED_MISMATCH),
