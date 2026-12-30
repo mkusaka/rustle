@@ -37,6 +37,12 @@ class RustupCargo(unittest.TestCase):
                          ["cargo", "--offline", "metadata"])
         self.assertEqual(self.invoke("-vV"), ["cargo", "-vV"])
 
+    def test_project_commands(self):
+        for command in ("new", "init", "pkgid"):
+            with self.subTest(command=command):
+                self.assertEqual(self.invoke("--offline", command, "example"),
+                                 ["cargo", "--offline", command, "example"])
+
     def test_no_fallback(self):
         for args in (("--config",), ("--offline", "unknown"), ("--unknown", "build")):
             result = subprocess.run([self.shim, *args], capture_output=True)

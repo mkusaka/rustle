@@ -334,8 +334,10 @@ Place other supported flags after the subcommand. The shim sends build,
 check, run, test, bench, doc, rustdoc, rustc, watch and nextest through
 the portable CLI. It also accepts Cargo's short aliases b, c, d, r and t.
 It forwards a small set of Cargo operations such as metadata and fetch
-to the host Cargo. Other commands fail explicitly. Use ordinary Cargo
-for project creation and other tools. Direct `rustc +rustle` and
+to the host Cargo, including project creation with `new` and `init` and
+package identification with `pkgid`. For example, run
+`cargo +rustle new hello` followed by `cd hello` and `cargo +rustle run`.
+Other commands fail explicitly. Direct `rustc +rustle` and
 `rustdoc +rustle` select the host binaries and their host sysroot.
 Use `cargo +rustle rustc` for Rustle's project backend and target sysroot.
 

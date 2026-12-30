@@ -56,6 +56,19 @@ RS
 proxy() {
     LD_DEBUG=libs LD_DEBUG_OUTPUT="$tmp/logs/loader" cargo +rustle "$@"
 }
+(
+    cd "$tmp"
+    proxy --offline new --vcs none hello
+    test -s hello/src/main.rs
+    mkdir library
+    proxy --offline init --lib --vcs none library
+    test -s library/src/lib.rs
+    cd hello
+    proxy --offline generate-lockfile
+    proxy --offline pkgid | grep -Fq 'hello'
+    proxy --offline run >stdout 2>run-log
+    grep -Fxq 'Hello, world!' stdout
+)
 if RUSTLE_MODE=invalid proxy build --offline >stdout 2>mode-log; then
     echo 'Toolchain ignored the requested Rustle mode' >&2
     exit 1

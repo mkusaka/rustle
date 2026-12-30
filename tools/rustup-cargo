@@ -37,7 +37,7 @@ while (( $# )); do
 done
 case "${1:-}" in
     rustle) shift ;;
-    --version|-V|-vV|version|--help|-h|help|metadata|locate-project|tree|fetch|generate-lockfile|clean)
+    --version|-V|-vV|version|--help|-h|help|metadata|locate-project|tree|fetch|generate-lockfile|clean|new|init|pkgid)
         exec "$CARGO" "${globals[@]}" "$@" ;;
 esac
 case "${1:-}" in
