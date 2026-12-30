@@ -796,9 +796,9 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     let command = &args[usize::from(external)..];
     // Resolve Cargo's built-in aliases before applying command-specific checks.
     let action = match command.first().map(String::as_str) {
-        // Workspace queries use Cargo's unmodified view of the project.
+        // Workspace queries and vendoring use Cargo's unmodified view of the project.
         // Keep this list limited to built-ins that do not compile targets.
-        Some("metadata" | "locate-project" | "tree" | "pkgid") => {
+        Some("metadata" | "locate-project" | "tree" | "pkgid" | "vendor") => {
             return Err(query_cargo()?.args(command).exec().into());
         }
         Some("b") => "build",
@@ -808,7 +808,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         Some("t") => "test",
         Some(
             name @ ("build" | "check" | "doc" | "rustc" | "rustdoc" | "run" | "watch" | "test"
-            | "bench" | "nextest"),
+            | "bench" | "nextest" | "package"),
         ) => name,
         _ => return Err(fallback().into()),
     };
@@ -884,7 +884,11 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     let Some(base) = base else {
         return Err(fallback().into());
     };
-    if matches!(action, "bench" | "check" | "doc" | "rustc" | "rustdoc") && !clif {
+    if matches!(
+        action,
+        "bench" | "check" | "doc" | "package" | "rustc" | "rustdoc"
+    ) && !clif
+    {
         return Err(format!("use RUSTLE_ENGINE=cranelift with cargo rustle {action}").into());
     }
     if nextest {

@@ -331,14 +331,20 @@ options can precede the subcommand. For example,
 `cargo +rustle --offline --config build.jobs=1 run` sets the job count.
 Rustle builds still reject `--config` files and unsupported overrides.
 Place other supported flags after the subcommand. The shim sends build,
-check, run, test, bench, doc, rustdoc, rustc, watch and nextest through
-the portable CLI. It also accepts Cargo's short aliases b, c, d, r and t.
-It forwards a small set of Cargo operations such as metadata and fetch
-to the host Cargo, including project creation with `new` and `init` and
-package identification with `pkgid`. Host Cargo also handles dependency
-edits with `add`, `remove` (or `rm`) and `update`. For example, run
-`cargo +rustle new hello` followed by `cd hello` and `cargo +rustle run`.
-Other commands fail explicitly. Direct `rustc +rustle` and
+check, run, test, bench, doc, rustdoc, rustc, package, watch and nextest
+through the portable CLI. The short aliases b, c, d, r and t also work.
+`cargo +rustle package` verifies the extracted crate with Rustle and writes
+the archive under `target/rustle/<cache-key>/package/` by default.
+
+The shim forwards metadata, fetch, new, init, pkgid, add, remove (or rm),
+update and vendor to the host Cargo. For example, run `cargo +rustle new hello`
+followed by `cd hello` and `cargo +rustle run`. Use `cargo +rustle vendor`
+to copy registry and Git dependencies for offline builds. Merge the printed
+source configuration into `.cargo/config.toml` before running
+`cargo +rustle build --frozen`.
+
+`cargo +rustle --list` shows the host Cargo command inventory, including
+commands the shim rejects. Direct `rustc +rustle` and
 `rustdoc +rustle` select the host binaries and their host sysroot.
 Use `cargo +rustle rustc` for Rustle's project backend and target sysroot.
 

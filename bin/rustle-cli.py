@@ -16,13 +16,14 @@ USAGE = """cargo [+toolchain] rustle build|run [Cargo arguments]
 cargo [+toolchain] rustle check [Cargo arguments] (Cranelift only)
 cargo [+toolchain] rustle clippy [Cargo arguments] [-- lint flags] (matching Clippy only)
 cargo [+toolchain] rustle doc [Cargo arguments] (Cranelift only)
+cargo [+toolchain] rustle package [Cargo arguments] (Cranelift only)
 cargo [+toolchain] rustle rustc [Cargo arguments] [-- rustc arguments] (Cranelift only)
 cargo [+toolchain] rustle rustdoc [Cargo arguments] [-- rustdoc arguments] (Cranelift only)
 cargo [+toolchain] rustle test [Cargo arguments] [-- libtest arguments]
 cargo [+toolchain] rustle bench [Cargo arguments] [-- benchmark arguments] (Cranelift only)
 cargo [+toolchain] rustle nextest run [nextest arguments] (Cranelift only)
 cargo [+toolchain] rustle watch [--run | --run-tests] [Cargo arguments]
-cargo [+toolchain] rustle (metadata|locate-project|tree|pkgid) [Cargo arguments]
+cargo [+toolchain] rustle (metadata|locate-project|tree|pkgid|vendor) [Cargo arguments]
 cargo [+toolchain] rustle doctor
 cargo [+toolchain] rustle daemon start|status|stop
 
@@ -1253,7 +1254,7 @@ def plan(command, args, env, watch_inputs=None):
             requested = env["RUSTLE_ENGINE"] = "cranelift"
         else:
             requested = env["RUSTLE_ENGINE"] = "rattle"
-    if command in ("bench", "check", "clippy", "doc", "rustc", "rustdoc") and requested != "cranelift":
+    if command in ("bench", "check", "clippy", "doc", "package", "rustc", "rustdoc") and requested != "cranelift":
         raise Error(f"use RUSTLE_ENGINE=cranelift with cargo rustle {command}")
     if nextest:
         if requested != "cranelift" or flags[:1] != ["run"]:
@@ -1468,7 +1469,7 @@ def main(args):
     command = {"b": "build", "c": "check", "d": "doc", "r": "run", "t": "test"}.get(command, command)
     env = os.environ.copy()
     installed_defaults(env)
-    if command in ("metadata", "locate-project", "tree", "pkgid"):
+    if command in ("metadata", "locate-project", "tree", "pkgid", "vendor"):
         cargo = env.get("CARGO") or "cargo"
         os.execvpe(cargo, [cargo, command, *rest], env)
     if command == "doctor":
@@ -1478,7 +1479,7 @@ def main(args):
     if command == "daemon" and rest in (["start"], ["status"], ["stop"]):
         driver = env.get("RUSTLE_DRIVER", str(ROOT / "bin/rustle-driver"))
         os.execvp(driver, [driver, command, *rest])
-    if command not in ("build", "check", "clippy", "doc", "rustc", "rustdoc", "run", "watch", "test", "bench", "nextest"):
+    if command not in ("build", "check", "clippy", "doc", "package", "rustc", "rustdoc", "run", "watch", "test", "bench", "nextest"):
         raise Error(f"unsupported command {command}; see cargo rustle help")
     inputs = set() if command == "watch" else None
     cmd, root, target = plan(command, rest, env, inputs)

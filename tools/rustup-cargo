@@ -41,11 +41,11 @@ case "${1:-}" in
         # Do not resolve a user-defined alias outside the Rustle build path.
         shift
         exec "$CARGO" "${globals[@]}" remove "$@" ;;
-    --version|-V|-vV|version|--help|-h|help|metadata|locate-project|tree|fetch|generate-lockfile|clean|new|init|pkgid|add|remove|update)
+    --version|-V|-vV|version|--help|-h|help|--list|metadata|locate-project|tree|fetch|vendor|generate-lockfile|clean|new|init|pkgid|add|remove|update)
         exec "$CARGO" "${globals[@]}" "$@" ;;
 esac
 case "${1:-}" in
-    b|build|c|check|clippy|d|doc|r|run|t|test|watch|bench|rustc|rustdoc|nextest)
+    b|build|c|check|clippy|d|doc|r|run|t|test|watch|bench|package|rustc|rustdoc|nextest)
         action=("$1")
         shift
         if [[ ${action[0]} == nextest && ${1:-} == run ]]; then

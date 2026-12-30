@@ -58,11 +58,20 @@ proxy() {
 }
 (
     cd "$tmp"
+    proxy --list >commands
+    grep -Eq '^[[:space:]]+vendor[[:space:]]' commands
     proxy --offline new --vcs none hello
     test -s hello/src/main.rs
     mkdir library
     proxy --offline init --lib --vcs none library
     test -s library/src/lib.rs
+    # Cargo recompiles the extracted crate during verification.
+    proxy --offline package --manifest-path library/Cargo.toml --target-dir "$tmp/dist" \
+        >package-out 2>package-log
+    test -s "$tmp"/dist/rustle/*/package/library-0.1.0.crate
+    grep -Fq '"backend":"cranelift"' package-log
+    grep -Fq '"llvm":false' package-log
+    grep -Fq '"llvm_items":0' package-log
     cd hello
     proxy --offline generate-lockfile
     proxy --offline pkgid | grep -Fq 'hello'
@@ -74,6 +83,28 @@ proxy() {
     if grep -q '^library =' Cargo.toml; then exit 1; fi
     proxy --offline run >stdout 2>run-log
     grep -Fxq 'Hello, world!' stdout
+)
+# Resolve only a local Git dependency, then rebuild with a fresh Cargo home
+# and the original repository out of reach. The vendor config must suffice.
+(
+    cd "$tmp/library"
+    git init -q
+    git add Cargo.toml src
+    git -c user.name=fixture -c user.email=fixture@example.invalid \
+        commit --no-gpg-sign -qm fixture
+    url=$(python3 -c 'from pathlib import Path; print(Path.cwd().as_uri())')
+    cd "$tmp/hello"
+    printf '\n[dependencies.library]\ngit = "%s"\n' "$url" >>Cargo.toml
+    mkdir .cargo
+    export CARGO_HOME="$tmp/vendor-home"
+    proxy vendor "offline sources" >.cargo/sources.toml 2>vendor-log
+    test -s "offline sources/library/.cargo-checksum.json"
+    mv .cargo/sources.toml .cargo/config.toml
+    mv "$tmp/library" "$tmp/original"
+    export CARGO_HOME="$tmp/fresh-home"
+    proxy --frozen run >stdout 2>vendor-run-log
+    grep -Fxq 'Hello, world!' stdout
+    grep -Fq '"backend":"cranelift"' vendor-run-log
 )
 if RUSTLE_MODE=invalid proxy build --offline >stdout 2>mode-log; then
     echo 'Toolchain ignored the requested Rustle mode' >&2
