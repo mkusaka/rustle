@@ -729,6 +729,14 @@ counts on two thread-local variable descriptors. The Windows MSVC and
 x86-64 UEFI probes distinguish zero-filled `.bss` from `.bss.x`, which
 holds ordinary initialized data in COFF.
 
+Run `python3 tools/test-macho-tls.py "$root/bin/rustc" "$plugin" --mix`
+with Unicorn and rust-lld. For x86-64 and AArch64 Darwin this links a
+caller and a separate TLS provider into a dylib. It checks local and
+external descriptors, template bytes, zero fill and both directions of
+interoperation with LLVM. Use `--llvm-control` in place of `"$plugin" --mix`
+for the all-LLVM control. The fixture installs a test resolver and does
+not run dyld.
+
 Run `python3 tools/test-aarch64-tls.py "$root/bin/rustc" "$plugin"`
 with Unicorn and the pinned rust-lld. The test links Windows DLLs for
 ARM64 MSVC, GNU-LLVM and UWP MSVC, and x64 MSVC, GNU and Win7 GNU.
