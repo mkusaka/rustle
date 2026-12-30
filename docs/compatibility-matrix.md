@@ -522,8 +522,14 @@ On macOS and the iOS simulator the half- and quad-precision probe checks
 named `f16`, bfloat16 and `f128` arguments on either side of the
 eight-register limit.
 It follows them with two doubles and an intervening integer through
-`va_arg`. Each target runs 192 mixed-compiler calls and 96 LLVM controls.
-Unnamed half-precision arguments remain unsupported on Darwin.
+`va_arg`. Darwin widens standalone unnamed `f16` and bfloat16 arguments
+to `f64`. The probe checks both the resulting double and the following
+integer, including signed zeros, subnormals, infinities and NaNs.
+Each target runs 432 mixed calls and 216 LLVM controls. Set
+`RUSTLE_CHECK_ALL_HALF_BITS=1` when running the [half probe](../tools/test-aarch64-va-half.py)
+to check all 65,536 encodings of each half type on the macOS target.
+This optional sweep examines the outgoing argument slots before entry
+to the variadic function.
 
 On Windows ARM64 the same probe checks up to eleven named scalar
 `f128` arguments. The first eight use q0 through q7. Integers and
@@ -587,17 +593,29 @@ The variadic receivers read a double and an integer with `va_arg`.
 These probes execute under emulation.
 
 On Darwin, senders also support unnamed 64- and 128-bit short vectors
-and naturally aligned records of two to four short vectors or quads.
+and records of one to four short vectors or quads. The probe includes
+unpadded packed and explicitly aligned records as well as naturally
+aligned ones, plus aligned pairs of doubles and groups of four singles.
+It also covers one-lane single, double and quad vectors, a transparent
+wrapper around the quad vector and two-lane half vectors.
 A standalone 128-bit vector takes a 16-byte-aligned stack slot, while
 an unnamed homogeneous record starts at the next 8-byte word. An
 unnamed record with one to four binary16 members occupies one word,
 with only the low bits corresponding to actual fields checked. The
 [Darwin vector probe](../tools/test-aarch64-va-vector.py) reads
-760 incoming stack words per backend on both macOS and the iOS
+1,440 incoming stack words per backend on both macOS and the iOS
 simulator. It uses a machine-code receiver because the pinned
 `va_arg` intrinsic accepts scalar types only.
 
-For Android and FreeBSD, the [record probe](../tools/test-aarch64-va-hfa.py)
+Run `python3 tools/test-aarch64-darwin-stack.py "$root/bin/rustc" "$plugin"`
+to check the same argument slots without a reference backend. This
+[standalone probe](../tools/test-aarch64-darwin-stack.py) also checks
+both complete half-precision input sets on macOS and 216 stack words
+on each of the remaining eight supported Darwin targets. It requires
+Unicorn and pyelftools. It reads the generated objects directly.
+
+On Android, FreeBSD, NetBSD, OpenBSD, Linux OHOS and
+`aarch64-unknown-none`, the [record probe](../tools/test-aarch64-va-hfa.py)
 also passes unnamed short vectors and records with one to four half,
 quad or vector fields. A typed receiver checks the record fields,
 then reads the next double and integer using `va_arg`. Each target

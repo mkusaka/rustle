@@ -9,6 +9,7 @@ enum RustleStackFix {
     SkipV,
     PackF32,
     DarwinWideMember,
+    DarwinHalf { bfloat: bool },
     PackF16(usize),
     StackWord(Type),
     ZShort,
@@ -302,6 +303,7 @@ fn rustle_stack_signature<'tcx>(
                 params[index] = AbiParam::new(types::F64);
                 params.drain(index + 1..index + count);
             }
+            RustleStackFix::DarwinHalf { .. } => params[index] = AbiParam::new(types::I64),
             RustleStackFix::DarwinWideMember => {
                 params[index] = AbiParam::new(types::I64);
                 params.insert(index + 1, AbiParam::new(types::I64));
@@ -362,6 +364,9 @@ fn rustle_stack_args<'tcx>(
                     field.store(fx, value, MemFlagsData::trusted());
                 }
                 args.insert(index, slot.load(fx, types::F64, MemFlagsData::trusted()));
+            }
+            RustleStackFix::DarwinHalf { bfloat } => {
+                args[index] = aarch64_darwin_promote_half(fx, args[index], bfloat);
             }
             RustleStackFix::DarwinWideMember => {
                 let bits = codegen_bitcast(fx, types::I128, args[index]);
@@ -614,20 +619,61 @@ fn aarch64_aligned_record<'tcx>(
 // These ELF targets use the ordinary AAPCS64 bank for direct short
 // vectors, HVAs and homogeneous half and quad records in the unnamed suffix.
 fn aarch64_elf_varargs(tcx: TyCtxt<'_>) -> bool {
-    matches!(tcx.sess.opts.target_triple.to_string().as_str(),
-        "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl"
-        | "aarch64-linux-android" | "aarch64-unknown-freebsd")
+    crate::rustle_elf_aapcs64(&tcx.sess.target) && crate::rustle_aarch64_fp_abi(tcx.sess)
 }
 
-// Restrict unnamed Darwin records to natural homogeneous layouts.
+// Darwin promotes standalone binary16 and bfloat16 arguments to double.
+// Construct the exact binary32 representation without a runtime call,
+// then use FCVT for widening and the target's normal NaN quieting.
+fn aarch64_darwin_promote_half(fx: &mut FunctionCx<'_, '_, '_>, value: Value, bfloat: bool) -> Value {
+    let bits = codegen_bitcast(fx, types::I16, value);
+    let bits = fx.bcx.ins().uextend(types::I32, bits);
+    let shift = fx.bcx.ins().iconst(types::I32, 16);
+    let high = fx.bcx.ins().ishl(bits, shift);
+    let single = if bfloat {
+        high
+    } else {
+        let sign = fx.bcx.ins().band_imm_u(high, -2147483648);
+        let mag = fx.bcx.ins().band_imm_u(bits, 0x7fff);
+        let special = fx.bcx.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, mag, 0x7c00);
+        let normal_bias = fx.bcx.ins().iconst(types::I32, (127 - 15) << 23);
+        let special_bias = fx.bcx.ins().iconst(types::I32, (255 - 31) << 23);
+        let bias = fx.bcx.ins().select(special, special_bias, normal_bias);
+        let shift = fx.bcx.ins().iconst(types::I32, 13);
+        let aligned = fx.bcx.ins().ishl(mag, shift);
+        let normal = fx.bcx.ins().iadd(aligned, bias);
+
+        // Each nonzero subnormal is mag * 2^-24. Move its leading bit
+        // to bit 23 and include that bit in the biased exponent sum.
+        let leading = fx.bcx.ins().clz(mag);
+        let shift = fx.bcx.ins().iadd_imm_s(leading, -8);
+        let mantissa = fx.bcx.ins().ishl(mag, shift);
+        let base = fx.bcx.ins().iconst(types::I32, 125);
+        let exp = fx.bcx.ins().isub(base, shift);
+        let width = fx.bcx.ins().iconst(types::I32, 23);
+        let exp = fx.bcx.ins().ishl(exp, width);
+        let tiny = fx.bcx.ins().iadd(mantissa, exp);
+        let zero = fx.bcx.ins().icmp_imm_u(IntCC::Equal, mag, 0);
+        let tiny = fx.bcx.ins().select(zero, mag, tiny);
+        let small = fx.bcx.ins().icmp_imm_u(IntCC::UnsignedLessThan, mag, 0x400);
+        let result = fx.bcx.ins().select(small, tiny, normal);
+        fx.bcx.ins().bor(sign, result)
+    };
+    let single = codegen_bitcast(fx, types::F32, single);
+    let double = fx.bcx.ins().fpromote(types::F64, single);
+    codegen_bitcast(fx, types::I64, double)
+}
+
+// Unnamed Darwin records occupy consecutive words, regardless of
+// record alignment. As with named records, check the total size and
+// homogeneous type without applying ELF va_arg packing restrictions.
 fn aarch64_darwin_record<'tcx>(
     tcx: TyCtxt<'tcx>,
     arg: &rustc_target::callconv::ArgAbi<'tcx, Ty<'tcx>>,
     params: &[AbiParam],
 ) -> bool {
-    matches!(arg.mode, PassMode::Cast { .. }) && (2..=4).contains(&params.len())
-        && arg.layout.align.bytes() == u64::from(params[0].value_type.bytes())
-        && (aarch64_quad_hfa(tcx, arg, params, false) || aarch64_hva(tcx, arg, params, false))
+    matches!(arg.mode, PassMode::Cast { .. })
+        && (aarch64_quad_hfa(tcx, arg, params, true) || aarch64_hva(tcx, arg, params, true))
 }
 
 fn aarch64_hfa_fixes<'tcx>(
@@ -662,6 +708,13 @@ fn aarch64_hfa_fixes<'tcx>(
         // are still free. No FP register fillers are needed here.
         let apple_unnamed = tcx.sess.target.is_like_darwin && abi.c_variadic
             && ordinal >= abi.fixed_count as usize;
+        if apple_unnamed && matches!(arg.mode, PassMode::Direct(_))
+            && let BackendRepr::Scalar(scalar) = arg.layout.backend_repr
+            && let rustc_abi::Primitive::Float(kind) = scalar.primitive()
+            && matches!(kind, rustc_abi::Float::F16 | rustc_abi::Float::F16B)
+        {
+            fixes.push((index, RustleStackFix::DarwinHalf { bfloat: kind == rustc_abi::Float::F16B }));
+        }
         // Darwin aligns an unnamed quad or 128-bit vector to 16 bytes,
         // but a homogeneous record of these starts at the next 8-byte
         // stack word. Two integer slots per member preserve that offset.

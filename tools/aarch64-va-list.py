@@ -160,12 +160,13 @@ fn rustle_va_supported<'tcx>(
     }
     let apple_unnamed = !fixed && tcx.sess.target.is_like_darwin;
     let allow_vector = fixed || aarch64_elf_varargs(tcx);
-    let allow_wide = allow_vector && !tcx.sess.target.is_like_windows;
+    let allow_wide = (allow_vector || apple_unnamed) && !tcx.sess.target.is_like_windows;
     match arg.mode {
         PassMode::Direct(_) => arg.get_abi_param(tcx).iter().all(|p| {
             let ty = p.value_type;
             if !fixed && tcx.sess.target.is_like_darwin && ty == types::F128 {
-                return matches!(arg.layout.backend_repr, BackendRepr::Scalar(_));
+                return matches!(arg.layout.backend_repr, BackendRepr::Scalar(_))
+                    || binary128_lanes(arg.layout) == Some(1);
             }
             if tcx.sess.target.is_like_windows && ty == types::F128 {
                 // A one-lane binary128 SIMD argument occupies a Q register

@@ -10,6 +10,8 @@ import sys
 h = runpy.run_path(str(Path(__file__).with_name("test-aarch64-valist.py")))
 mixed = h["mixed"]
 TAIL = 0x7ff8000034567890
+EXTRA_ELF = ("aarch64-linux-android", "aarch64-unknown-freebsd", "aarch64-unknown-netbsd",
+             "aarch64-unknown-openbsd", "aarch64-unknown-linux-ohos", "aarch64-unknown-none")
 
 
 def fixture(kinds, windows=False, unnamed=False):
@@ -126,20 +128,17 @@ impl Copy for V128 {}
 def check_unnamed(compiler, plugin, target):
     # These AAPCS64 targets support binary16 records. Identical register widths
     # must not make unnamed bfloat16 records look like binary16.
-    if target in ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl",
-                  "aarch64-linux-android", "aarch64-unknown-freebsd"):
+    if target in ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl", *EXTRA_ELF):
         kinds = ("BFloatPair", "BFloatArray", "NestedBFloat", "NestedPairs", "PackedQuad", "PackedHV")
     else:
         kinds = ("Vector", "Record", "Quad", "AlignedPair", "AlignedVectors")
     if target.startswith("aarch64-apple-"):
-        kinds = ("QuadLane", "AlignedPair", "AlignedVectors", "PackedQuad", "PackedHV",
-                 "BFloatPair", "BFloatArray", "NestedBFloat", "NestedPairs")
+        kinds = ("BFloatPair", "BFloatArray", "NestedBFloat", "NestedPairs")
     for ty in kinds:
         src = b"#![feature(repr_simd, simd_ffi, f128)]\n" + mixed["SOURCE"] + f"""
 #[repr(simd)] pub struct Vector([u32; 4]);
 #[repr(C)] pub struct Record(Vector, Vector);
 #[repr(C)] pub struct Quad(f128, f128);
-#[repr(simd)] pub struct QuadLane([f128; 1]);
 #[repr(C, align(16))] pub struct AlignedPair(f64, f64);
 #[repr(simd)] pub struct Short([u32; 2]);
 #[repr(C, align(16))] pub struct AlignedVectors(Short, Short);
@@ -189,8 +188,9 @@ def main(compiler, plugin):
             kinds += ("f32", "f64")
         source, cases = fixture(kinds, target in windows)
         verify(target, source, cases)
-    check_unnamed(compiler, plugin, "aarch64-linux-android")
-    for target in ("aarch64-linux-android", "aarch64-unknown-freebsd"):
+    for target in EXTRA_ELF:
+        if target not in wide:
+            check_unnamed(compiler, plugin, target)
         verify(target, *fixture(("f16", "f128", "V64", "V128"), unnamed=True))
 
 

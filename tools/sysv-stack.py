@@ -179,7 +179,7 @@ replace("RustleStackFix::Pad(_) => { incoming.remove(index); }",
                     incoming.insert(index + i, field.load(fx, types::F16, MemFlagsData::trusted()));
                 }
             }
-            RustleStackFix::DarwinWideMember => unreachable!("only unnamed Darwin arguments"),
+            RustleStackFix::DarwinWideMember | RustleStackFix::DarwinHalf { .. } => unreachable!("only unnamed Darwin arguments"),
             RustleStackFix::PackF32 => {
                 let bits = codegen_bitcast(fx, types::I64, incoming[index]);
                 let shift = fx.bcx.ins().iconst(types::I32, 32);
