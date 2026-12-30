@@ -153,3 +153,13 @@ counts. The summary omits names and paths. Matching failures, empty runs
 and incomplete output all return nonzero. Rustle traces must report
 Cranelift with LLVM disabled. This check does not audit runtime libraries
 or prove that every dependency was compiled without LLVM.
+
+### RV64 CPU selection
+
+On riscv64gc-unknown-linux-gnu, 37 CPU names emitted an identity object
+and matched the pinned compiler for the mapped subset of extensions
+(zba, zbb, zbc, zbkb, zbs, zcb, zfa, zfh, zfhmin and zicond). The
+standalone test inspects the generated instruction stream for Zbb
+`clz` with generic-rv64 and sifive-p550, including explicit feature
+overrides. The backend still requires RV64G and LP64D. These probes
+do not exercise vector extensions, target libraries or hardware.

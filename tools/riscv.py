@@ -13,6 +13,7 @@ def inject(path, anchor, replacement):
 
 
 lib = src / "lib.rs"
+(src / "riscv64-presets.txt").write_bytes(Path(__file__).with_name("riscv64-presets.txt").read_bytes())
 anchor = "                rustle_target_features(sess, &target_features)"
 inject(lib, anchor, anchor + """
             } else if sess.target.arch == Arch::RiscV64 {
@@ -21,10 +22,23 @@ inject(lib, anchor, anchor + """
                 if sess.target.llvm_abiname != rustc_target::spec::LlvmAbi::Lp64d {
                     sess.dcx().fatal("Rustle RISC-V requires the LP64D calling convention");
                 }
+                let selected = sess.opts.cg.target_cpu.as_deref().unwrap_or("generic-rv64");
+                let cpu = if selected == "native" { "" } else {
+                    include_str!("riscv64-presets.txt").lines().find_map(|line| {
+                        let (names, flags) = line.split_once(": ")?;
+                        names.split_ascii_whitespace().any(|name| name == selected).then_some(flags)
+                    }).unwrap_or_else(|| sess.dcx().fatal(format!("unsupported RV64 target CPU {selected}")))
+                };
                 let features = rustc_codegen_ssa::target_features::internal_target_features::<0>(
                     sess,
                     |_| Default::default(),
-                    |name| sess.target.features.split(',').any(|f| f.strip_prefix('+') == Some(name)),
+                    |name| {
+                        for flag in sess.target.features.split(',').rev() {
+                            if flag.strip_prefix('+') == Some(name) { return true; }
+                            if flag.strip_prefix('-') == Some(name) { return false; }
+                        }
+                        cpu.split_ascii_whitespace().any(|f| f == name)
+                    },
                 );
                 for name in ["m", "a", "f", "d"] {
                     if !features.contains(&Symbol::intern(name)) {
@@ -37,7 +51,8 @@ inject(lib, anchor, """
     if sess.target.arch == Arch::RiscV64 {
         // C implies Zca and, with D, compressed floating-point loads/stores.
         // Disabling C alone can leave the Zca integer subset enabled.
-        for (rust, flag) in [("zca", "has_zca"), ("c", "has_zcd")] {
+        for rust in ["zca", "c", "zba", "zbb", "zbc", "zbkb", "zbs", "zcb", "zfa", "zfh", "zfhmin", "zicond"] {
+            let flag = &format!("has_{}", if rust == "c" { "zcd" } else { rust });
             let enabled = sess.internal_target_features.contains(&Symbol::intern(rust));
             isa_builder.set(flag, if enabled { "true" } else { "false" }).unwrap();
         }

@@ -28,7 +28,7 @@ def check(target, expected, *flags, source=matrix["SOURCE"]):
                 if actual[:-1] == expected and actual[-1] > 0:
                     return
             elif actual == expected:
-                return
+                return obj.read_bytes()
         raise SystemExit(f"Unexpected object or diagnostic for {target} {flags}")
 
 
@@ -157,3 +157,48 @@ unsafe extern "C" { fn sink(first: i32, ...) -> u64; }
     unsafe { sink(1, d, n, 3i32) }
 }
 """)
+
+rv64 = "riscv64gc-unknown-linux-gnu"
+profiles = Path(__file__).with_name("riscv64-presets.txt").read_text().splitlines()
+mapped = {f for row in profiles for f in row.split(": ")[1].split()} - {"-"}
+for row in profiles:
+    names, flags = row.split(": ")
+    enabled = set(flags.split()) - {"-"}
+    check_cfg(rv64, enabled, mapped - enabled, "-Ctarget-cpu=" + names.split()[0])
+check(rv64, b"unsupported RV64 target CPU", "-Ctarget-cpu=generic-rv32")
+check(rv64, b"unsupported RV64 target CPU", "-Ctarget-cpu=has_zbb")
+
+# Count-leading-zeros should lower to the Zbb instruction when enabled.
+# Ignore the selected source and destination registers in the encoding.
+rv_source = b"#![feature(intrinsics, rustc_attrs)]\n" + matrix["SOURCE"] + b"""
+#[rustc_intrinsic] pub const fn ctlz<T>(x: T) -> u32;
+#[unsafe(no_mangle)] pub extern "C" fn count(x: u64) -> u32 { ctlz(x) }
+"""
+
+
+def has_clz(data):
+    # Walk only executable ELF64 sections, skipping compressed instructions.
+    def read(start, width):
+        return int.from_bytes(data[start:start + width], "little")
+
+    for i in range(read(60, 2)):
+        header = read(40, 8) + i * read(58, 2)
+        if read(header + 8, 8) & 4:
+            pos = read(header + 24, 8)
+            end = pos + read(header + 32, 8)
+            while pos + 2 <= end:
+                word = read(pos, 4)
+                if pos + 4 <= end and word & 0xfff0707f == 0x60001013:
+                    return True
+                pos += 4 if word & 3 == 3 else 2
+    return False
+
+
+for cpu, override, expected in (("generic-rv64", "", False), ("sifive-p550", "", True),
+                                 ("generic-rv64", "+zbb", True), ("sifive-p550", "-zbb", False)):
+    flags = ["-Ctarget-cpu=" + cpu]
+    if override:
+        flags.append("-Ctarget-feature=" + override)
+    data = check(rv64, ("elf", 2, 1, 0, 0, 243, 5), *flags, source=rv_source)
+    if has_clz(data) != expected:
+        raise SystemExit(f"Unexpected RV64 clz selection for {cpu} {override}")

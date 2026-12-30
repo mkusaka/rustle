@@ -1,4 +1,4 @@
-"""Refresh x86-64 and AArch64 cfg data from the pinned reference, outside the staged build."""
+"""Refresh x86-64, AArch64 and RV64 cfg data from the pinned reference, outside the staged build."""
 import argparse
 import collections
 import re
@@ -36,13 +36,39 @@ def generate(arm=False):
     return "".join(f'{" ".join(group)}: {features}\n' for features, group in sorted(groups.items()))
 
 
+def generate_rv64():
+    # The reference lists RV32 CPUs too, even for RV64. Keep only CPUs
+    # previously checked by emitting RV64 objects, and compare mapped flags.
+    names = """
+        an-erbium andes-ax25 andes-ax45 andes-ax45mpv andes-nx45 et-soc1 generic generic-rv64
+        mips-p8700 rocket-rv64 sifive-p450 sifive-p470 sifive-p550 sifive-p670 sifive-p870-d
+        sifive-s21 sifive-s51 sifive-s54 sifive-s76 sifive-u54 sifive-u74 sifive-x180
+        sifive-x280 sifive-x390 spacemit-a100 spacemit-x100 spacemit-x60
+        syntacore-scr3-rv64 syntacore-scr4-rv64 syntacore-scr5-rv64 syntacore-scr7
+        tt-ascalon-x veyron-v1 xiangshan-kunminghu xiangshan-nanhu xt-c910v2 xt-c920v2
+    """.split()
+    mapped = set("zba zbb zbc zbkb zbs zcb zfa zfh zfhmin zicond".split())
+    rustc = ["rustc", "+nightly-2026-11-13", "--target", "riscv64gc-unknown-linux-gnu"]
+    available = subprocess.check_output([*rustc, "--print", "target-cpus"], text=True)
+    if set(names) - {line.split()[0] for line in available.splitlines()[1:] if line.strip()}:
+        raise SystemExit("Missing RV64 CPU information")
+    groups = collections.defaultdict(list)
+    for cpu in names:
+        cfg = subprocess.check_output([*rustc, "--print", "cfg", "-Ctarget-cpu=" + cpu],
+                                      text=True, stderr=subprocess.PIPE)
+        flags = set(re.findall(r'^target_feature="([^"]+)"$', cfg, re.M))
+        groups[" ".join(sorted(mapped & flags)) or "-"].append(cpu)
+    return "".join(f'{" ".join(group)}: {features}\n' for features, group in sorted(groups.items()))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
     check = parser.parse_args().check
-    for arm, filename in ((False, "cpu-presets.txt"), (True, "aarch64-presets.txt")):
+    for filename, text in (("cpu-presets.txt", generate()),
+                           ("aarch64-presets.txt", generate(True)),
+                           ("riscv64-presets.txt", generate_rv64())):
         path = Path(__file__).with_name(filename)
-        text = generate(arm)
         if check:
             if path.read_text() != text:
                 raise SystemExit(f"{filename} differs from the pinned reference")

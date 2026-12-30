@@ -1,0 +1,10 @@
+an-erbium andes-ax25 andes-ax45 andes-ax45mpv andes-nx45 et-soc1 generic generic-rv64 rocket-rv64 sifive-s21 sifive-s51 sifive-s54 sifive-s76 sifive-u54 sifive-u74 syntacore-scr3-rv64 syntacore-scr4-rv64 syntacore-scr5-rv64: -
+mips-p8700 sifive-p550: zba zbb
+syntacore-scr7 xiangshan-nanhu: zba zbb zbc zbkb zbs
+xiangshan-kunminghu: zba zbb zbc zbkb zbs zcb zfa zfh zfhmin zicond
+veyron-v1: zba zbb zbc zbs
+spacemit-a100 spacemit-x100 xt-c910v2 xt-c920v2: zba zbb zbc zbs zcb zfa zfh zfhmin zicond
+spacemit-x60: zba zbb zbc zbs zfh zfhmin zicond
+sifive-p870-d sifive-x180 sifive-x390 tt-ascalon-x: zba zbb zbs zcb zfa zfh zfhmin zicond
+sifive-p450 sifive-p470 sifive-p670: zba zbb zbs zfhmin
+sifive-x280: zba zbb zfh zfhmin
