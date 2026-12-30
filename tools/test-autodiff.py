@@ -703,7 +703,23 @@ fn windows(x: &[f32; 4], args: &[f32; 2], out: &mut [f32; 2]) {
     out[1] = x.windows(3).map(|w| args[0] * w[0] * w[2]).sum();
 }
 
+#[autodiff_reverse(rint, Duplicated, Active)]
+fn integral(x: &i32) -> i32 { x * x }
+
+#[autodiff_reverse(runsigned, Duplicated, Duplicated, Active)]
+fn unsigned(x: &u16, y: &u16) -> u16 { *x * *y + *x }
+
 fn main() {
+    let mut d = 19;
+    assert_eq!(rint(&black_box(5), &mut d, 3), 25);
+    assert_eq!(d, 19);
+    let (mut left, mut right) = (7, 8);
+    assert_eq!(runsigned(&2, &mut left, &3, &mut right, 4), 8);
+    assert_eq!((left, right), (7, 8));
+    if std::env::args().nth(1).as_deref() == Some("integer-overflow") {
+        assert_eq!(rint(&black_box(i32::MAX), &mut d, 3), 1);
+        return;
+    }
     let mut out = [99.; 2];
     let (mut dx, mut dx2) = ([1.; 4], [2.; 4]);
     let (mut seed, mut seed2) = ([2., -1.], [0., 3.]);
@@ -1095,6 +1111,12 @@ fn f(a: &[f64; 3], b: &[f64; 1], y: &mut [f64; 1]) {
 fn main() { df(&[1.; 3], &mut [0.; 3], &mut [0.; 3], &[5.], &mut [0.], &mut [1.], &mut [1.]); }
 """
 
+FLOAT_BITS = HEADER + """
+#[autodiff_reverse(df, Duplicated, Active)]
+fn f(x: &u32) -> u32 { (f32::from_bits(*x) * 2.).to_bits() }
+fn main() { black_box(df(&1, &mut 0, 1)); }
+"""
+
 QUAD_REMAINDER = "#![feature(f128)]\n" + HEADER + """
 #[autodiff_reverse(df, Duplicated, Active)]
 fn f(a: &f128) -> f128 { *a % 2.0 }
@@ -1400,6 +1422,13 @@ with tempfile.TemporaryDirectory() as directory:
                                 capture_output=True)
         if not bounds.returncode or b"index out of bounds: the len is 3 but the index is 3" not in bounds.stderr:
             raise SystemExit("Missing dynamic array bounds panic")
+        integer = subprocess.run([exe, "integer-overflow"], cwd=directory, env=env,
+                                 timeout=15, capture_output=True)
+        if opt == "0":
+            if not integer.returncode or b"attempt to multiply with overflow" not in integer.stderr:
+                raise SystemExit("Missing integer primal overflow")
+        elif integer.returncode:
+            raise SystemExit("Unexpected wrapping integer primal")
         update = subprocess.run([exe, "overflow"], cwd=directory, env=env, timeout=15,
                                 capture_output=True)
         if opt == "0":
@@ -1456,6 +1485,7 @@ with tempfile.TemporaryDirectory() as directory:
         for case in ("iter/window.rs", "memcpy-typetree/memcpy.rs", "slice-typetree/test.rs", "array-typetree/test.rs", "tuple-typetree/test.rs",
                      "struct-typetree/test.rs", "mixed-struct-typetree/test.rs",
                      "recursion-typetree/test.rs", "nott-flag/test.rs",
+                     "scalar-types/i32-typetree/test.rs",
                      "scalar-types/f16-typetree/test.rs", "scalar-types/f128-typetree/test.rs",
                      "scalar-types/f32-typetree/test.rs", "scalar-types/f64-typetree/test.rs",
                      "type-analysis/const_pointer/const_pointer.rs",
@@ -1518,7 +1548,7 @@ with tempfile.TemporaryDirectory() as directory:
                 raise SystemExit(f"Incorrect cross-crate autodiff result at level {opt}")
 
     for opt in ("0", "3"):
-        for name, source in (("opaque map", OPAQUE_MAP), ("quad remainder", QUAD_REMAINDER), ("header product", HEADER_PRODUCT), ("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array control", ARRAY_CONTROL), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
+        for name, source in (("float bits", FLOAT_BITS), ("opaque map", OPAQUE_MAP), ("quad remainder", QUAD_REMAINDER), ("header product", HEADER_PRODUCT), ("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array control", ARRAY_CONTROL), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
                              ("mutating copy", MUTATING_COPY)):
             result = subprocess.run([*cmd, enable, "-Copt-level=" + opt, "--emit=obj", "-"],
                                     env=env, cwd=directory, text=True, input=source, capture_output=True)

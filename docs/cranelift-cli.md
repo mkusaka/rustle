@@ -12,7 +12,8 @@ and uses a separate Cargo output directory. The normal mode still
 requires the adapter. Both modes check the plugin and sysroot identity.
 
 With `RUSTLE_ENGINE=auto`, a package can contain a library and a bare
-Rustle `entry()` binary. The library keeps native objects and encoded MIR.
+Rustle `entry()` binary. A hosted sibling binary can be built in the same
+Cargo invocation. The library keeps native objects and encoded MIR.
 The strict binary recompiles reachable functions from that MIR and uses
 aborting panics. Only propagation-only unwind edges on imported calls
 can be elided in this abort build. Cleanup edges remain unsupported.
@@ -555,6 +556,15 @@ seed last. For `#[autodiff_reverse(grad, Active, Active, Active)]` on
 `(6., 12., 8.)`. The first field holds the primal result. `ActiveOnly`
 omits that field. A single gradient is returned as a scalar, and multiple
 gradients are returned as a tuple.
+
+For an integer-only reverse function, Rustle follows the inactive integer
+rule in [Enzyme's activity analysis](https://github.com/EnzymeAD/Enzyme/blob/main/enzyme/Enzyme/ActivityAnalysis.cpp).
+For example, `fn square(x: &i32) -> i32 { x * x }` with a `Duplicated`
+input and an `Active` result returns the ordinary integer square and leaves
+the existing shadow unchanged for any seed. The primal retains Rust's
+overflow behavior. This path accepts shared references to the same
+integer type (up to 64 bits), copies, constants, addition, subtraction
+and multiplication. It rejects floating-point intermediates and bitcasts.
 
 On targets supporting half and quad arithmetic, reverse mode also accepts
 straight-line `f16` or `f128` functions whose inputs are all `Duplicated`

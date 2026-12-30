@@ -447,6 +447,19 @@ pub fn entry() -> u8 { clif_app::compute(40) }
                 result = self.invoke("build", "--features=full", RUSTFLAGS="-Cpanic=unwind", ok=False, **env)
                 self.assertIn("panic=unwind", result.stderr)
 
+        # Include both kinds of executable in a single Cargo invocation.
+        (self.root / "src/bin").mkdir()
+        (self.root / "src/bin/host.rs").write_text(consumer.read_text())
+        for item in ("0", "1"):
+            with self.subTest(python=item, target="mixed"):
+                result = self.invoke("build", "--features=full", "--message-format=json",
+                                     RUSTLE_ENGINE="auto", RUSTLE_PYTHON=item, RUSTLE_RATTLE=str(Path(rattle).resolve()),
+                                     CARGO_TARGET_DIR=str(self.root / ("mixed" + item)))
+                artifacts = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+                outputs = {row["target"]["name"]: subprocess.run([row["executable"]], timeout=10).returncode
+                           for row in artifacts if row.get("executable")}
+                self.assertEqual(outputs, {"boot": 42, "host": 0})
+
     def test_native_build_script_defaults(self):
         self.require_clif()
         # Exercise the automatic checkout path without portable activation.

@@ -995,7 +995,11 @@ def enabled_bin(flags, package, target):
     return enabled.issuperset(required)
 
 
-def bare_project(metadata, flags, *, running=False, libraries=None):
+def bare_project(metadata, flags, *, running=False):
+    return classify_bare(metadata, flags, running=running)[0]
+
+
+def classify_bare(metadata, flags, *, running=False):
     groups = {key: set() for key in ("--package", "--exclude", "--bin", "--example")}
     args = iter(flags)
     for arg in args:
@@ -1004,7 +1008,7 @@ def bare_project(metadata, flags, *, running=False, libraries=None):
         else:
             key, inline, value = arg.partition("=")
         if key in ("--lib", "--examples", "--all-targets", "--test", "--tests", "--bench", "--benches"):
-            return False
+            return False, False
         if key not in groups:
             continue
         if not inline:
@@ -1012,12 +1016,12 @@ def bare_project(metadata, flags, *, running=False, libraries=None):
             if value is None:
                 raise Error("missing argument to " + key)
         if any(c in value for c in "*?[@:#/"):
-            return False
+            return False, False
         groups[key].add(value)
     workspace = bool({"--workspace", "--all"} & set(flags))
     bins, examples = groups["--bin"], groups["--example"]
     defaults = not bins and not examples and "--bins" not in flags
-    found = False
+    found = hosted = library = False
     for p in metadata.get("packages", []):
         if workspace:
             if p["name"] in groups["--exclude"]:
@@ -1034,16 +1038,16 @@ def bare_project(metadata, flags, *, running=False, libraries=None):
                     continue
             elif target["kind"][0] != "example" or target["name"] not in examples:
                 continue
+            if defaults and not running and not enabled_bin(flags, p, target):
+                continue
             if not bare_root([target["src_path"]]):
-                return False
-            member_selected |= not defaults or running or enabled_bin(flags, p, target)
-        if defaults and not running and not member_selected:
-            return False
-        if member_selected and libraries is not None and any(
-                t["kind"][0] in ("lib", "rlib") for t in p["targets"]):
-            libraries.add(p["name"])
+                hosted = True
+                continue
+            member_selected = True
+        hosted |= defaults and not running and not member_selected
+        library |= member_selected and any(t["kind"][0] in ("lib", "rlib") for t in p["targets"])
         found |= member_selected
-    return found
+    return found and not hosted, found and (hosted or library)
 
 
 def profile_inputs(env, metadata):
@@ -1237,15 +1241,13 @@ def plan(command, args, env, watch_inputs=None):
                                  *(["--manifest-path", manifest] if manifest else []), *configs, env=probe))
 
     metadata = None
-    libraries = set()
+    mixed = False
     if not bridge and not env.get("RUSTLE_DRIVER") and requested in ("", "auto"):
         if not testing and command in ("build", "run", "watch"):
             metadata = workspace_metadata()
         running = command == "run" or (command == "watch" and "--run" in flags)
-        if metadata is None or not bare_project(metadata, flags, running=running, libraries=libraries):
-            libraries.clear()
-            requested = env["RUSTLE_ENGINE"] = "cranelift"
-        elif libraries:
+        bare, mixed = classify_bare(metadata, flags, running=running) if metadata else (False, False)
+        if not bare or mixed:
             requested = env["RUSTLE_ENGINE"] = "cranelift"
         else:
             requested = env["RUSTLE_ENGINE"] = "rattle"
@@ -1271,9 +1273,9 @@ def plan(command, args, env, watch_inputs=None):
         raise Error("expected --profile dev or release")
     short_release = any(flag.startswith("-") and flag[1:].lstrip("qv").startswith("r") for flag in flags)
     release = "--release" in flags or short_release or profile == "release"
-    if libraries:
+    if mixed:
         env["RUSTLE_HOSTED"] = "mixed-o3" if release else "mixed-rattle"
-    if release and (libraries or requested != "cranelift") and (env.get("RUSTLE_MODE") == "daemon" or command == "watch"):
+    if release and (mixed or requested != "cranelift") and (env.get("RUSTLE_MODE") == "daemon" or command == "watch"):
         raise Error("release only supports oneshot builds")
     if not hosted and release:
         if env.get("RUSTLE_ENGINE", "rattle") not in ("rattle", "direct", "o3"):

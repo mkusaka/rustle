@@ -337,6 +337,7 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
         || flags.iter().any(|arg| arg == "--run");
     let defaults = bins.is_empty() && examples.is_empty() && !all_bins;
     let mut found = false;
+    let mut hosted = false;
     for p in data["packages"].as_array().into_iter().flatten() {
         let name = p["name"].as_str().unwrap_or_default();
         let selected = if all {
@@ -364,26 +365,26 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
                 Some("example") => examples.contains(&name),
                 _ => false,
             };
-            if !selected {
+            if !selected || (defaults && !running && !enabled_bin(flags, p, target)) {
                 continue;
             }
             if !target["src_path"]
                 .as_str()
                 .is_some_and(|s| bare_file(Path::new(s)))
             {
-                return Ok(false);
+                hosted = true;
+                continue;
             }
-            member_selected |= !defaults || running || enabled_bin(flags, p, target);
+            member_selected = true;
         }
         // A default build includes library-only members. A run or explicit
         // target selection can legitimately skip every target in a member.
-        if defaults && !running && !member_selected {
-            return Ok(false);
-        }
+        hosted |= defaults && !running && !member_selected;
         *mixed |= library && member_selected;
         found |= member_selected;
     }
-    Ok(found)
+    *mixed |= hosted && found;
+    Ok(found && !hosted)
 }
 
 fn clif_only(clif: bool) -> Result<bool> {
@@ -868,7 +869,6 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         && !testing
         && matches!(action, "build" | "run" | "watch")
         && bare_project(flags, &mut probe, &mut mixed)?;
-    let mixed = bare && mixed;
     let clif = requested == "cranelift" || (automatic && (!bare || mixed));
     let only = clif_only(clif)?
         || (staged

@@ -1879,6 +1879,83 @@ fn evaluate<'tcx>(
     }
 }
 
+// The integer type tree marks values known to be purely integral as
+// inactive (Enzyme ActivityAnalysis::isConstantValue). A Duplicated
+// integer reference still occupies a shadow argument, but adds nothing
+// to it. Run the original primal to preserve overflow and panic behavior.
+fn integer_primal<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, def: DefId, body: &Body<'tcx>, ty: Ty<'tcx>,
+    tuple: CValue<'tcx>, ret: CPlace<'tcx>, keep: bool, span: Span,
+) -> Option<()> {
+    let tcx = fx.tcx;
+    let ty::Tuple(fields) = tuple.layout().ty.kind() else { return None };
+    if fields.len() != 2 * body.arg_count + 1 || fields[2 * body.arg_count] != ty
+        || ret.layout().ty != if keep { ty } else { tcx.types.unit }
+        || rustc_data_structures::graph::is_cyclic(&body.basic_blocks)
+    {
+        return None;
+    }
+    for (i, arg) in body.args_iter().enumerate() {
+        if fields[2*i] != body.local_decls[arg].ty || !shared_scalar(fields[2*i], ty)
+            || !matches!(*fields[2*i+1].kind(), ty::Ref(_, t, m) if t == ty && m.is_mut())
+        {
+            return None;
+        }
+    }
+    // Do not classify bitcasts, calls through arbitrary helpers, writes or
+    // arithmetic involving floating-point intermediates as integer-only.
+    for block in body.basic_blocks.iter() {
+        for stmt in &block.statements {
+            match &stmt.kind {
+                StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
+                StatementKind::Assign(a) if a.0.projection.is_empty() => match &a.1 {
+                    Rvalue::Use(x, _) if x.ty(body, tcx) == ty => {}
+                    Rvalue::BinaryOp(BinOp::Add | BinOp::Sub | BinOp::Mul
+                        | BinOp::AddWithOverflow | BinOp::SubWithOverflow | BinOp::MulWithOverflow, pair)
+                        if pair.0.ty(body, tcx) == ty && pair.1.ty(body, tcx) == ty => {}
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        match &block.terminator().kind {
+            TerminatorKind::Return | TerminatorKind::Goto { .. } => {}
+            TerminatorKind::Assert { msg, .. } if matches!(&**msg,
+                AssertKind::Overflow(BinOp::Add | BinOp::Sub | BinOp::Mul, ..)) => {}
+            TerminatorKind::Call { func, args, destination, .. } if destination.projection.is_empty() => {
+                let (id, _) = func.const_fn_def()?;
+                let lang = tcx.lang_items();
+                let parent = tcx.trait_of_assoc(id)?;
+                if ![lang.add_trait(), lang.sub_trait(), lang.mul_trait()].contains(&Some(parent))
+                    || args.len() != 2 || !args.iter().all(|a| {
+                        let t = a.node.ty(body, tcx);
+                        t == ty || shared_scalar(t, ty)
+                    })
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let callee = fx.get_function_ref(Instance::mono(tcx, def));
+    let sig = &fx.bcx.func.dfg.signatures[fx.bcx.func.dfg.ext_funcs[callee].signature];
+    if sig.params.len() != body.arg_count || sig.params.iter().any(|a| a.value_type != fx.pointer_type)
+        || sig.returns.len() != 1 || sig.returns[0].value_type != fx.clif_type(ty)?
+    {
+        return None;
+    }
+    let (ptr, _) = tuple.force_stack(fx);
+    let tuple = CValue::by_ref(ptr, tuple.layout());
+    let args = (0..body.arg_count).map(|i| {
+        tuple.value_field(fx, FieldIdx::from_usize(2*i)).load_scalar(fx)
+    }).collect::<Vec<_>>();
+    let out = crate::abi::codegen_call_with_unwind_action(fx, span, crate::abi::CallTarget::Direct(callee),
+        mir::UnwindAction::Continue, &args, None);
+    if keep { ret.write_cvalue(fx, CValue::by_val(out[0], ret.layout())); }
+    Some(())
+}
+
 pub(super) fn differentiate<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     source: &Operand<'tcx>,
@@ -1958,6 +2035,13 @@ pub(super) fn differentiate<'tcx>(
         if destination.is_none() {
             fail("expected one mutable output reference");
         }
+    }
+    if reverse && !stored && counters::integer(ty) && duplicated == body.arg_count
+        && attrs.input_activity.len() == body.arg_count
+    {
+        integer_primal(fx, def, body, ty, tuple, ret, attrs.ret_activity == Active, span)
+            .unwrap_or_else(|| fail("expected purely integral arithmetic on shared references"));
+        return;
     }
     let extended = matches!(*ty.kind(), ty::Float(FloatTy::F16 | FloatTy::F128));
     if extended {
