@@ -256,7 +256,8 @@ Ohm driver build.
 
 On AArch64 GNU/Linux, `tools/test-arm-instrumentation.py` checks coverage
 counts for a function called 500 times, native trace callbacks for each
-entry and return, and two opposing training workloads. It inspects
+entry and return, and two opposing training workloads. It also checks
+flat text samples that favor opposite branches. For both profile formats it inspects
 the branch instruction and reruns both paths in each profile-guided
 executable. It runs natively or with the GNU cross toolchain and QEMU.
 The separate `tools/test-aarch64-xray.py` probe checks ELF v2 XRay
@@ -267,6 +268,13 @@ directory because procfs also lists emulator threads. It also checks
 rejection of a second task. Native runs use the real procfs.
 `tools/test-aarch64-mcount.py` checks call counts and exclusions with
 glibc and GNU gprof at optimization levels 0 and 3.
+
+The ARM64 patchable entry probe (`tools/test-aarch64-patchable-entry.py`)
+checks instruction counts, custom sections, per-function overrides,
+linker garbage collection and unwind records. A separate panic test
+confirms cleanup across the padded function. The function section probe
+checks `#[link_section]` with shared code sections, explicitly aligned
+functions and patch records.
 
 ### AArch64 CPU selection
 

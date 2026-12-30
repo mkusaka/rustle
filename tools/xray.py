@@ -72,7 +72,7 @@ def entry_names(binary):
         owner = pos + 8 + function
         alignment = 4 if arm else 2
         if (pc % alignment or pc in entries or kind > 2 or owner % alignment or not 0 < owner <= pc
-                or (not kind and pc - owner > (0 if arm else 260)) or flags[1:] != bytes([1, 2]) + bytes(13)):
+                or (not kind and pc - owner > (255 * 4 if arm else 260)) or flags[1:] != bytes([1, 2]) + bytes(13)):
             raise ValueError("Invalid or unsupported XRay v2 entry map")
         entries[pc] = (owner, ("entry", "return", "tail")[kind])
 

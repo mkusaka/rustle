@@ -32,21 +32,18 @@ def check_test_watch(host, product, *, late=False):
         source.write_text(
             '#[test]\nfn check(){assert_eq!(std::hint::black_box(7), 7);}\n')
         env = environment(host, product, False)
-        # Native sample profiles currently require x86-64. On ARM64,
-        # exercise a real libtest failure and recovery instead.
-        if not ARM_HOST:
-            profile = project / "target/samples input.prof"
-            profile.parent.mkdir()
-            valid = "choose:2001:10\n 2: 2000\n 4.0: 1\n"
-            profile.write_text(valid)
-            (project / ".cargo").mkdir()
-            config = project / ".cargo/config.toml"
-            contents = ("[target.'cfg(unix)']\nrustflags=" +
-                        json.dumps(["-C", f"profile-sample-use={profile}"]) + "\n")
-            if late:
-                env["CARGO_HOME"] = str(root / "cargo-home")
-            else:
-                config.write_text(contents)
+        profile = project / "target/samples input.prof"
+        profile.parent.mkdir()
+        valid = "choose:2001:10\n 2: 2000\n 4.0: 1\n"
+        profile.write_text(valid)
+        (project / ".cargo").mkdir()
+        config = project / ".cargo/config.toml"
+        contents = ("[target.'cfg(unix)']\nrustflags=" +
+                    json.dumps(["-C", f"profile-sample-use={profile}"]) + "\n")
+        if late:
+            env["CARGO_HOME"] = str(root / "cargo-home")
+        else:
+            config.write_text(contents)
         env.update(CARGO_INCREMENTAL="0", LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(root / "loader"))
         cargo = host / "bin/cargo"
         subprocess.run([cargo, "generate-lockfile", "--offline"], cwd=project, env=env,
@@ -80,17 +77,16 @@ def check_test_watch(host, product, *, late=False):
                         raise SystemExit("Missing failed ARM64 libtest")
                     source.write_text(original)
                     expect(0, count=2)
-                else:
-                    if late:
-                        config.write_text(contents)
-                        expect(0, count=2)
-                    staged = profile.with_suffix(".tmp")
-                    staged.write_text(valid.replace("4.0:", "4.1:"))
-                    stamp = time.time() + 2
-                    os.utime(staged, (stamp, stamp))
-                    staged.replace(profile)
-                    if "Invalid sample text profile" not in expect(101):
-                        raise SystemExit("Failed to revalidate workspace sample profile")
+                if late:
+                    config.write_text(contents)
+                    expect(0, count=3 if ARM_HOST else 2)
+                staged = profile.with_suffix(".tmp")
+                staged.write_text(valid.replace("4.0:", "4.1:"))
+                stamp = time.time() + 2
+                os.utime(staged, (stamp, stamp))
+                staged.replace(profile)
+                if "Invalid sample text profile" not in expect(101, count=2 if ARM_HOST else 1):
+                    raise SystemExit("Failed to revalidate workspace sample profile")
             finally:
                 if watch.poll() is None:
                     os.killpg(watch.pid, signal.SIGTERM)
@@ -213,5 +209,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     check(args.host.resolve(strict=True), args.portable.resolve(strict=True))
     check_test_watch(args.host.resolve(strict=True), args.portable.resolve(strict=True))
-    if not ARM_HOST:
-        check_test_watch(args.host.resolve(strict=True), args.portable.resolve(strict=True), late=True)
+    check_test_watch(args.host.resolve(strict=True), args.portable.resolve(strict=True), late=True)

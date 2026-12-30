@@ -72,6 +72,8 @@ RUSTLE_BUILD_CLIF="$plugin" "$RUSTC_WRAPPER" "$RUSTC" "$tmp/asm.rs" -o "$tmp/asm
 "$tmp/asm"
 if [[ $target == aarch64-unknown-linux-gnu ]]; then
     python3 "$repo/tools/test-aarch64-native.py" "$RUSTC" "$plugin"
+    python3 "$repo/tools/test-aarch64-patchable-entry.py" "$RUSTC" "$plugin"
+    python3 "$repo/tools/test-aarch64-function-sections.py" "$RUSTC" "$plugin"
     python3 "$repo/tools/test-aarch64-xray.py" "$RUSTC" "$plugin"
     python3 "$repo/tools/test-aarch64-mcount.py" "$RUSTC" "$plugin"
 else

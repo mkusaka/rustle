@@ -59,6 +59,13 @@ def check(compiler, plugin, directory):
         raise RuntimeError("incorrect native function events")
     print("ARM64 native tracing passed 500 call pairs", flush=True)
 
+    def verify_layout(result, name):
+        PROBE["check_use"](result.stderr)
+        execute()
+        execute("negative")
+        asm = run(prefix + "objdump", "--disassemble=choose", "program").stdout
+        PROBE["check_layout"](asm, name, True)
+
     build("-Cprofile-generate", "-Zno-profiler-runtime", *collector("native-coverage.c", "-DRUSTLE_PGO"))
     (directory / "program").rename(directory / "train")
     for name, args in (("positive", []), ("negative", ["negative"])):
@@ -70,13 +77,13 @@ def check(compiler, plugin, directory):
             raise RuntimeError("unexpected PGO training result")
         runpy.run_path(str(TOOLS / "pgo.py"))["merge"](folder, profile)
         PROBE["check_training"](profile)
-        result = build("-Cprofile-use=" + str(profile), "-Zno-profiler-runtime")
-        PROBE["check_use"](result.stderr)
-        execute()
-        execute("negative")
-        asm = run(prefix + "objdump", "--disassemble=choose", "program").stdout
-        PROBE["check_layout"](asm, name, True)
-    print("ARM64 PGO passed both training directions and branch layouts")
+        verify_layout(build("-Cprofile-use=" + str(profile), "-Zno-profiler-runtime"), name)
+        # Flat sample offsets are relative to the function identifier.
+        samples = folder / "samples input.prof"
+        yes, no = (2000, 1) if name == "positive" else (1, 2000)
+        samples.write_text(f"choose:2001:10\n 2: {yes}\n 4.0: {no}\n")
+        verify_layout(build("-Cprofile-sample-use=" + str(samples)), name)
+    print("ARM64 instrumented and sampled PGO passed both training directions and branch layouts")
 
 
 if __name__ == "__main__":

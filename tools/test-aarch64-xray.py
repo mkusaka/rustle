@@ -105,6 +105,11 @@ def main(compiler, plugin):
             modes.append(("instruction-threshold=0,ignore-loops", True))
         for mode, mcount in modes:
             hooks = ["-Zinstrument-mcount=yes"] if mcount else []
+            if "(rustle-aarch64-pfe-v1)" in report:
+                if mode == "always,skip-exit":
+                    hooks.append("-Zpatchable-function-entry=255")
+                if mcount:
+                    hooks.append("-Zpatchable-function-entry=8,3")
             defines = ["-DCHECK_MCOUNT"] if mcount else []
             subprocess.run([*build, "-Zinstrument-xray=" + mode, *hooks], cwd=cwd, check=True, timeout=120)
             subprocess.run([gcc, "-fuse-ld=bfd", "-O2", "-fPIE", "-pie", "-Wl,--build-id=sha1",

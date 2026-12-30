@@ -171,11 +171,19 @@ impl EntryPad {
         }
     }
 
+    // rustc counts instructions, while ELF, CFI and CLIF offsets are bytes.
+    fn prefix_bytes(&self) -> u32 {
+        u32::from(self.prefix) * if self.arm64 { 4 } else { 1 }
+    }
+
     fn public_offset(&self) -> u32 {
-        u32::from(self.prefix).next_multiple_of(self.alignment.max(2))
+        self.prefix_bytes().next_multiple_of(self.alignment.max(2))
     }
 
     fn sled_gap(&self) -> u32 {
+        if self.arm64 {
+            return u32::from(self.entry) * 4;
+        }
         u32::from(self.entry).next_multiple_of(2)
     }
 
@@ -189,7 +197,7 @@ impl EntryPad {
 
     fn entry_size(&self) -> u32 {
         if self.arm64 {
-            return if self.xray { 32 } else { 0 };
+            return self.sled_gap() + if self.xray { 32 } else { 0 };
         }
         // A pre-prologue hook needs five bytes in addition to the sled.
         // Round the NOP count independently so odd pads cannot overlap it.
@@ -230,7 +238,7 @@ impl EntryPad {
         } else if aligned {
             public + self.entry_size()
         } else {
-            u32::from(self.prefix) + self.entry_size()
+            self.prefix_bytes() + self.entry_size()
         };
         let rounded = total.next_multiple_of(code.min_alignment);
         self.body = if exit_only { 0 } else { rounded };
@@ -247,7 +255,8 @@ impl EntryPad {
                 word.copy_from_slice(&0xd503201fu32.to_le_bytes());
             }
             if self.xray {
-                bytes[..4].copy_from_slice(&0x14000008u32.to_le_bytes());
+                let sled = (public + self.sled_gap()) as usize;
+                bytes[sled..sled + 4].copy_from_slice(&0x14000008u32.to_le_bytes());
             }
         } else if self.xray {
             // Put alignment padding *after* the eleven-byte sled. If a
@@ -319,6 +328,7 @@ impl EntryPad {
         let symbol = product.function_symbol(id);
         let f = product.object.symbol_mut(symbol);
         let entry_size = u64::from(self.public_entry_size());
+        let prefix = self.prefix_bytes();
         f.value -= entry_size;
         f.size += entry_size;
         if self.fentry {
@@ -404,9 +414,9 @@ impl EntryPad {
                 write::Relocation {
                     offset: 0,
                     symbol: text,
-                    addend: i64::try_from(start).unwrap() - i64::from(self.prefix),
+                    addend: i64::try_from(start).unwrap() - i64::from(prefix),
                     flags: RelocationFlags::Elf {
-                        r_type: elf::R_X86_64_64,
+                        r_type: if self.arm64 { elf::R_AARCH64_ABS64 } else { elf::R_X86_64_64 },
                     },
                 },
             )

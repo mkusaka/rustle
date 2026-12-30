@@ -1072,8 +1072,8 @@ Each sled is a 32-byte sequence consisting of a branch over seven NOPs,
 at the entry or immediately before a return or tail branch. The same
 three map kinds, compiler modes and trace formats apply. Activation
 requires the event handler to be in range of a direct BL instruction
-(±128 MiB). The x86-specific combinations with patchable function entry,
-FENTRY, CET and return thunks do not apply to AArch64.
+(±128 MiB). The x86-specific combinations with FENTRY, CET and return
+thunks do not apply to AArch64.
 
 For exits alone, use `-Zinstrument-xray=always,skip-entry` with a
 backend advertising `(rustle-xray-skip-entry-v1)`. The reader resolves
@@ -1165,8 +1165,12 @@ The `fentry-record` and `fentry-nop-record` modes remain unsupported.
 With `(rustle-xray-pfe-v1)`, XRay and `-Zpatchable-function-entry` can be
 combined. Per-function patch attributes override the global pad. Prefix NOPs
 precede the public symbol. Entry NOPs follow the optional ENDBR64 and precede
-the XRay sled. Odd counts may require one extra NOP for alignment. The
-patch table and the XRay map use separate addresses. Use a matching
+the XRay sled. On x86-64, odd counts may require one extra NOP for alignment.
+AArch64 GNU/Linux requires `(rustle-aarch64-pfe-v1)`. Counts on AArch64
+refer to four-byte NOP instructions. For example,
+`-Zpatchable-function-entry=8,3,custom` places three NOPs before the symbol
+and five at the entry. The `custom` section points to the first prefix NOP.
+The patch table and the XRay map use separate addresses. Use a matching
 `xray-entry.c` runtime and leave the entry NOPs intact until activation.
 
 For `-Zcf-protection=branch` or `full`, each entry sled follows the

@@ -1,4 +1,4 @@
-"""Preserve #[link_section] on x86-64 GNU/Linux functions and SIMD ABI wrappers."""
+"""Preserve #[link_section] on x86-64 and AArch64 GNU/Linux functions."""
 from pathlib import Path
 import sys
 
@@ -13,13 +13,20 @@ def replace(file, anchor, new):
     path.write_text(text.replace(anchor, new))
 
 
+with (src / "lib.rs").open("a") as lib:
+    lib.write("""
+fn rustle_named_elf(sess: &rustc_session::Session) -> bool {
+    rustle_can_pad(sess) || rustle_arm64_pad(sess)
+}
+""")
+
 driver = "driver/aot.rs"
 module = "unwind_module.rs"
 replace(driver, "fn make_module(tcx: TyCtxt<'_>, cgu_name: &str)",
         "fn make_module(tcx: TyCtxt<'_>, cgu_name: &str, named: bool)")
 replace(driver, "make_module(tcx, module_name)", "make_module(tcx, module_name, false)")
 replace(driver, "    let mut module = make_module(tcx, cgu_name.as_str());", """
-    let named = crate::rustle_can_pad(tcx.sess)
+    let named = crate::rustle_named_elf(tcx.sess)
         && !tcx.sess.opts.unstable_opts.function_sections.unwrap_or(tcx.sess.target.function_sections)
         && mono_items.iter().any(|(item, _)| matches!(item, MonoItem::Fn(instance)
                 if tcx.codegen_instance_attrs(instance.def).link_section.is_some()));
@@ -33,7 +40,7 @@ replace(module, "gnu_retain: false,", "gnu_retain: false, function_sections: Def
 anchor = "                if let Some(body) = crate::abi::wide_body(tcx, instance) {"
 replace(driver, anchor, """                let wide = crate::abi::wide_body(tcx, instance);
                 if let Some(section) = attrs.link_section
-                    && crate::rustle_can_pad(tcx.sess)
+                    && crate::rustle_named_elf(tcx.sess)
                 {
                     let name = section.as_str();
                     if name.is_empty() || name.contains('\\0') {
@@ -67,7 +74,7 @@ replace("abi/mod.rs", ".pushsection .text.{body}.entry,", ".pushsection {section
 # Data shared by unrelated statics otherwise keeps dead function pointers
 # and their undefined references alive through the linker's section GC.
 anchor = "    builder.per_function_section("
-replace(driver, anchor, """    if crate::rustle_can_pad(tcx.sess) {
+replace(driver, anchor, """    if crate::rustle_named_elf(tcx.sess) {
         builder.per_data_object_section(
             tcx.sess.opts.unstable_opts.function_sections.unwrap_or(default_function_sections),
         );

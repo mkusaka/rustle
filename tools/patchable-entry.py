@@ -15,20 +15,25 @@ def replace(file, anchor, new):
 
 driver = "driver/aot.rs"
 module = "unwind_module.rs"
-replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-pfe-v1) (rustle-xray-pfe-v1) (rustle-xray-wide-tail-v1)")
+replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-pfe-v1) (rustle-aarch64-pfe-v1) (rustle-xray-pfe-v1) (rustle-xray-wide-tail-v1)")
 anchor = "    let target_tuple = crate::target_tuple(sess);"
 replace("lib.rs", anchor, anchor + """
     if jit && sess.opts.unstable_opts.instrument_xray.as_ref().is_some_and(|x| !x.never) {
         sess.dcx().fatal("XRay entries require ahead-of-time code generation");
     }
     if sess.opts.unstable_opts.patchable_function_entry != Default::default()
-        && (jit || !rustle_can_pad(sess))
+        && (jit || !(rustle_can_pad(sess) || rustle_arm64_pad(sess)))
     {
-        sess.dcx().fatal("patchable function entries require x86-64 GNU/Linux AOT code generation");
+        sess.dcx().fatal("patchable function entries require x86-64 or AArch64 GNU/Linux AOT code generation");
     }
 """)
 with (src / "lib.rs").open("a") as lib:
     lib.write("""
+fn rustle_arm64_pad(sess: &rustc_session::Session) -> bool {
+    sess.opts.target_triple.to_string() == "aarch64-unknown-linux-gnu"
+}
+
+// Keep FENTRY, CET and other x86-only options behind the existing guard.
 fn rustle_can_pad(sess: &rustc_session::Session) -> bool {
     sess.target.arch == rustc_target::spec::Arch::X86_64
         && sess.target.os == rustc_target::spec::Os::Linux
@@ -74,20 +79,17 @@ replace(driver, anchor, """                let xray = tcx.sess.opts.unstable_opt
                              rustc_session::config::InstrumentMcount::Fentry(_))
                         && !matches!(attrs.instrument_fn, Some(rustc_attr_ir::InstrumentFnAttr::Off)),
                 );
-                // Keep the x86-only patchable-function-entry, FENTRY and
-                // control-flow protection options behind rustle_can_pad.
-                let arm_xray = xray && attrs.patchable_function_entry.is_none()
-                    && tcx.sess.opts.target_triple.to_string() == "aarch64-unknown-linux-gnu";
-                if arm_xray && let Some(pad) = &mut entry_pad {
-                    pad.arm64 = true;
-                }
+                let arm64 = crate::rustle_arm64_pad(tcx.sess);
                 if let Some(align) = attrs.alignment
-                    && align.bytes() > 1 && (arm_xray || crate::rustle_can_pad(tcx.sess))
+                    && align.bytes() > 1 && (arm64 || crate::rustle_can_pad(tcx.sess))
                 {
                     entry_pad.get_or_insert_with(Default::default).alignment = align.bytes() as u32;
                 }
-                if entry_pad.is_some() && !arm_xray && !crate::rustle_can_pad(tcx.sess) {
-                    tcx.dcx().fatal("patchable entries require x86-64 GNU/Linux code generation");
+                if arm64 && let Some(pad) = &mut entry_pad {
+                    pad.arm64 = true;
+                }
+                if entry_pad.is_some() && !arm64 && !crate::rustle_can_pad(tcx.sess) {
+                    tcx.dcx().fatal("patchable entries require x86-64 or AArch64 GNU/Linux code generation");
                 }
 """ + anchor)
 anchor = "                    module.global_asm.push_str(&crate::abi::wide_entry(tcx, instance, &body, linkage));"

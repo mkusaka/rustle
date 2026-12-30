@@ -13,10 +13,11 @@ class ArmInstrumentation(unittest.TestCase):
     def test_host_and_target_require_exact_arm_markers(self):
         check = CLI["check_clif_flags"]
         legacy = ("Cranelift version: test (rustle-xray-entry-v1) (rustle-xray-exit-v1)"
-                  " (rustle-mcount-v1) (rustle-fentry-v1)")
-        for feature in ("xray", "mcount"):
+                  " (rustle-mcount-v1) (rustle-fentry-v1) (rustle-pfe-v1)")
+        for feature, flag in (("xray", "-Zinstrument-xray=always"),
+                              ("mcount", "-Zinstrument-mcount=yes"),
+                              ("pfe", "-Zpatchable-function-entry=8,3,custom")):
             marker = f" (rustle-aarch64-{feature}-v1)"
-            flag = "-Zinstrument-" + ("xray=always" if feature == "xray" else "mcount=yes")
             for host, prefix in ((ARM, []), (X86, ["--target", ARM])):
                 with patch.dict(check.__globals__, TARGET=host), self.subTest(feature=feature, host=host):
                     for version in (legacy, legacy + marker + "-suffix"):

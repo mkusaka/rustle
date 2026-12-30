@@ -165,7 +165,19 @@ static int executable(const struct dl_phdr_info *image, uintptr_t pc) {
     return 0;
 }
 
-#if defined(__x86_64__)
+#if defined(__aarch64__)
+/* The sled may follow up to 255 patchable instructions. */
+static int valid_entry_gap(const struct dl_phdr_info *image, uintptr_t owner, uintptr_t pc) {
+    if (pc - owner > 255 * 4) return 0;
+    for (; owner < pc; owner += 4) {
+        uint32_t word;
+        if (!executable(image, owner)) return 0;
+        memcpy(&word, (const void *)owner, sizeof(word));
+        if (word != 0xd503201f) return 0;
+    }
+    return 1;
+}
+#else
 /* An optional ENDBR64 and at most 255 patch NOPs, rounded up to
  * keep the sled aligned. Never step over arbitrary instructions. */
 static int valid_entry_gap(const struct dl_phdr_info *image, uintptr_t owner, uintptr_t pc) {
@@ -251,7 +263,8 @@ static int activate(struct dl_phdr_info *image, size_t size, void *arg) {
         unsigned int kind = e.flags[0];
         intptr_t disp = (uintptr_t)rustle_entry_event - (pc + 4);
         uint32_t branch = 0x94000000u | (((uint32_t)disp >> 2) & 0x03ffffffu);
-        if (((pc | owner) & 3) || kind > 2 || owner > pc || (!kind && owner != pc)
+        if (((pc | owner) & 3) || kind > 2 || owner > pc
+            || (!kind && !valid_entry_gap(image, owner, pc))
             || !executable(image, pc) || !executable(image, owner)
             || memcmp(e.flags + 1, flags, sizeof(flags)) || memcmp((const void *)pc, sled, sizeof(sled))
             || disp < -(1L << 27) || disp >= (1L << 27) || (disp & 3)

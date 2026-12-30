@@ -359,6 +359,7 @@ fn check_driver_flags<'a>(
     };
     let target = option(flags, "--target")?;
     let arm = target.unwrap_or(TARGET) == crate::ARM64;
+    let patchable = has("(rustle-pfe-v1)") && (!arm || has("(rustle-aarch64-pfe-v1)"));
     let mcount = has("(rustle-mcount-v1)") && (!arm || has("(rustle-aarch64-mcount-v1)"));
     let linker = target_linker(target);
     // Host build scripts and older Cranelift plugins can bypass the hosted
@@ -616,7 +617,7 @@ fn check_driver_flags<'a>(
                 !has("(rustle-ibt-v1)") || !has("(rustle-shstk-v1)")
             }
             "cf-protection" => !disabled && !matches!(setting, "" | "none"),
-            "patchable-function-entry" if !has("(rustle-pfe-v1)") => setting
+            "patchable-function-entry" if !patchable => setting
                 .split(',')
                 .next()
                 .and_then(|v| v.parse::<u8>().ok())
@@ -1058,6 +1059,20 @@ mod tests {
         ];
         assert!(super::check_flags(&flags, false, older).is_err());
         assert!(super::check_flags(&flags, false, &current).is_ok());
+    }
+
+    #[test]
+    fn arm_patchable_entries_require_backend_support() {
+        let old = "Cranelift version: test (rustle-pfe-v1)";
+        let new = format!("{old} (rustle-aarch64-pfe-v1)");
+        let mut flags = [
+            format!("--target={}", crate::ARM64),
+            "-Zpatchable-function-entry=8,3,custom".to_string(),
+        ];
+        assert!(super::check_flags(&flags, false, old).is_err());
+        assert!(super::check_flags(&flags, false, &new).is_ok());
+        flags[1] = "-Zpatchable-function-entry=0".to_string();
+        assert!(super::check_flags(&flags, false, old).is_ok());
     }
 
     #[test]

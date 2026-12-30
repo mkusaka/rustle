@@ -432,6 +432,7 @@ def check_clif_flags(flags, env, *, rustdoc=False):
     line = clif_version_line(env.get("RUSTLE_CLIF_VERSION", ""))
     markers = line.split()
     arm = (option(flags, "--target") or TARGET) == "aarch64-unknown-linux-gnu"
+    patchable = "(rustle-pfe-v1)" in markers and (not arm or "(rustle-aarch64-pfe-v1)" in markers)
     mcount = "(rustle-mcount-v1)" in markers and (not arm or "(rustle-aarch64-mcount-v1)" in markers)
     # Cargo passes the profile LTO setting to rustdoc --test without
     # --emit. Its doctest programs still require an executable link.
@@ -579,7 +580,7 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                     and not (setting == "branch" and "(rustle-ibt-v1)" in markers)
                     and not (setting == "full" and "(rustle-ibt-v1)" in markers
                              and "(rustle-shstk-v1)" in markers))
-                or (key == "patchable-function-entry" and "(rustle-pfe-v1)" not in markers
+                or (key == "patchable-function-entry" and not patchable
                     and re.match(r"^\+?0*[1-9]", setting))):
             raise Error(f"Cranelift does not support `{key}`. Remove this flag or select a compatible backend")
         if value == "panic=unwind" and env.get("RUSTLE_CLIF_PANIC") == "abort":
