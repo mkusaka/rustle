@@ -1,0 +1,40 @@
+armv7-unknown-linux-musleabi armv7-unknown-trusty: aclass crt-static d32 dsp fp64 fpregs soft-float thumb2 v5te v6 v6k v6m v6t2 v7 v8m vfp2 vfp2sp vfp3
+armv7-unknown-linux-musleabihf armv7-wrs-vxworks-eabihf: aclass crt-static dsp fp64 fpregs thumb2 v5te v6 v6k v6m v6t2 v7 v8m vfp2 vfp2sp
+armv7-sony-vita-newlibeabihf thumbv7a-vex-v5: aclass d32 dsp fp64 fpregs neon thumb-mode thumb2 trustzone v5te v6 v6k v6m v6t2 v7 v8m vfp2 vfp2sp vfp3
+thumbv7a-nuttx-eabihf thumbv7a-pc-windows-msvc thumbv7a-uwp-windows-msvc thumbv7neon-linux-androideabi thumbv7neon-unknown-linux-gnueabihf thumbv7neon-unknown-linux-musleabihf: aclass d32 dsp fp64 fpregs neon thumb-mode thumb2 v5te v6 v6k v6m v6t2 v7 v8m vfp2 vfp2sp vfp3
+armv7k-apple-watchos: aclass d32 dsp fp64 fpregs neon thumb2 trustzone v5te v6 v6k v6m v6t2 v7 v8m vfp2 vfp2sp vfp3 vfp4
+armv7-oe-linux-gnueabihf armv7-rtems-eabihf armv7-unknown-linux-uclibceabihf armv7a-nuttx-eabihf: aclass d32 dsp fp64 fpregs neon thumb2 v5te v6 v6k v6m v6t2 v7 v8m vfp2 vfp2sp vfp3
+armv7s-apple-ios: aclass d32 dsp fp64 fpregs neon thumb2 v5te v6 v6k v6m v6t2 v7 v8m vfp2 vfp2sp vfp3 vfp4
+thumbv7a-none-eabi thumbv7a-nuttx-eabi: aclass d32 dsp fp64 fpregs soft-float thumb-mode thumb2 v5te v6 v6k v6m v6t2 v7 v8m vfp2 vfp2sp vfp3
+armv7-unknown-linux-gnueabi armv7-unknown-linux-ohos armv7-unknown-linux-uclibceabi armv7a-kmc-solid_asp3-eabi armv7a-none-eabi armv7a-nuttx-eabi: aclass d32 dsp fp64 fpregs soft-float thumb2 v5te v6 v6k v6m v6t2 v7 v8m vfp2 vfp2sp vfp3
+armv7-linux-androideabi thumbv7a-none-eabihf: aclass dsp fp64 fpregs thumb-mode thumb2 v5te v6 v6k v6m v6t2 v7 v8m vfp2 vfp2sp
+armv7-unknown-freebsd armv7-unknown-linux-gnueabihf armv7-unknown-netbsd-eabihf armv7a-kmc-solid_asp3-eabihf armv7a-none-eabihf: aclass dsp fp64 fpregs thumb2 v5te v6 v6k v6m v6t2 v7 v8m vfp2 vfp2sp
+thumbv8r-none-eabihf: acquire-release crc dsp fpregs rclass thumb-mode thumb2 v5te v6 v6k v6m v6t2 v7 v8 v8m vfp2sp virtualization
+armv8r-none-eabihf: acquire-release crc dsp fpregs rclass thumb2 v5te v6 v6k v6m v6t2 v7 v8 v8m vfp2sp virtualization
+armeb-unknown-linux-gnueabi: acquire-release crc thumb2 v5te v6 v6k v6m v6t2 v7 v8 v8m
+thumbv8m.main-none-eabihf thumbv8m.main-nuttx-eabihf: acquire-release fpregs mclass thumb-mode thumb2 v5te v6 v6k v6m v6t2 v7 v8m v8m.main vfp2sp
+thumbv8m.main-none-eabi thumbv8m.main-nuttx-eabi: acquire-release mclass thumb-mode thumb2 v5te v6 v6k v6m v6t2 v7 v8m v8m.main
+thumbv8m.base-none-eabi thumbv8m.base-nuttx-eabi: acquire-release mclass thumb-mode v5te v6 v6m v8m
+arm-unknown-linux-musleabihf: crt-static fp64 fpregs v5te v6 vfp2 vfp2sp
+armv5te-unknown-linux-musleabi: crt-static soft-float v5te
+arm-unknown-linux-musleabi: crt-static v5te v6
+thumbv7r-none-eabihf: dsp fp64 fpregs rclass thumb-mode thumb2 v5te v6 v6k v6m v6t2 v7 v8m vfp2 vfp2sp
+armebv7r-none-eabihf armv7r-none-eabihf: dsp fp64 fpregs rclass thumb2 v5te v6 v6k v6m v6t2 v7 v8m vfp2 vfp2sp
+armv6-none-eabihf: dsp fp64 fpregs v5te v6 v6k vfp2 vfp2sp
+armv6-unknown-freebsd armv6-unknown-netbsd-eabihf: dsp fp64 fpregs v5te v6 vfp2 vfp2sp
+thumbv7em-none-eabihf thumbv7em-nuttx-eabihf: dsp fpregs mclass thumb-mode thumb2 v5te v6 v6k v6m v6t2 v7 v8m vfp2sp
+thumbv7em-none-eabi thumbv7em-nuttx-eabi: dsp mclass thumb-mode thumb2 v5te v6 v6k v6m v6t2 v7 v8m
+thumbv7r-none-eabi: dsp rclass thumb-mode thumb2 v5te v6 v6k v6m v6t2 v7 v8m
+armebv7r-none-eabi armv7r-none-eabi: dsp rclass thumb2 v5te v6 v6k v6m v6t2 v7 v8m
+thumbv6-none-eabi: dsp soft-float thumb-mode v5te v6 v6k
+armv6-none-eabi: dsp soft-float v5te v6 v6k
+armv6k-nintendo-3ds: fp64 fpregs v5te v6 v6k vfp2 vfp2sp
+arm-unknown-linux-gnueabihf: fp64 fpregs v5te v6 vfp2 vfp2sp
+thumbv7m-none-eabi thumbv7m-nuttx-eabi: mclass thumb-mode thumb2 v5te v6 v6k v6m v6t2 v7 v8m
+thumbv6m-none-eabi thumbv6m-nuttx-eabi: mclass thumb-mode v5te v6 v6m
+armv4t-none-eabi armv4t-unknown-linux-gnueabi: soft-float
+thumbv4t-none-eabi: soft-float thumb-mode
+thumbv5te-none-eabi: soft-float thumb-mode v5te
+armv5te-none-eabi armv5te-unknown-linux-gnueabi armv5te-unknown-linux-uclibceabi: soft-float v5te
+arm-linux-androideabi: v5te
+arm-unknown-linux-gnueabi: v5te v6

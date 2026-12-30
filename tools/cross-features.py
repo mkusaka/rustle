@@ -16,7 +16,23 @@ def insert(anchor, addition):
     text = text.replace(anchor, addition + anchor)
 
 
-insert("            } else if sess.target.arch == Arch::RiscV64 {", """            } else if sess.target.arch == Arch::AArch64 {
+lib.with_name("arm-cfg.txt").write_bytes(Path(__file__).with_name("arm-cfg.txt").read_bytes())
+
+insert("            } else if sess.target.arch == Arch::RiscV64 {", """            } else if sess.target.arch == Arch::Arm {
+                // Cargo asks about every workspace platform, even when no
+                // selected package emits code there. Describe the built-in
+                // default CPU without relaxing the Cranelift ISA check.
+                let triple = sess.opts.target_triple.to_string();
+                let defaults = include_str!("arm-cfg.txt").lines().find_map(|line| {
+                    let (names, flags) = line.split_once(": ")?;
+                    names.split_ascii_whitespace().any(|t| t == triple).then_some(flags)
+                }).unwrap_or("");
+                rustc_codegen_ssa::target_features::internal_target_features::<0>(
+                    sess,
+                    |_| Default::default(),
+                    |name| defaults.split_ascii_whitespace().any(|flag| flag == name),
+                )
+            } else if sess.target.arch == Arch::AArch64 {
                 rustle_aarch64_features(sess, &target_features)
 """)
 insert("    match isa_builder.finish(flags) {", """
