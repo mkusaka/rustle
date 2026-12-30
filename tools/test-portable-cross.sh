@@ -32,7 +32,8 @@ export HOME="$work/home" CARGO_HOME="$work/home/cargo" RUSTLE_TRACE=1
 export PROBE_TARGET="$target" PROBE_ARCH="$arch"
 runner="CARGO_TARGET_${target^^}_RUNNER"
 runner=${runner//-/_}
-export "$runner=qemu-$arch -L /usr/$arch-linux-gnu"
+source "$tools/cross-runner.sh"
+rustle_test_cross_runner "$runner" "$arch" "$work"
 LD_DEBUG=libs LD_DEBUG_OUTPUT="$work/logs/loader" \
     "$tools/test-cross-build-std.sh" "$RUSTLE_SYSROOT"
 if [[ -f $work/guard/called || -f $work/guard/llvm-called ]]; then

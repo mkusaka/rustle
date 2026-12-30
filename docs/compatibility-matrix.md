@@ -159,6 +159,15 @@ LLVM nor clang_rt appears among the direct dependencies. Set
 `RUSTLE_TEST_SYSTEM_TSAN=1` when running test-asan.py to execute both
 optimization levels on a host with a compatible shadow address range.
 
+Run `bash tools/test-tsan-std.sh "$root" "$plugin"` on x86-64 GNU/Linux
+with the pinned vendored rust-src tree. The probe rebuilds the target
+standard library twice in separate directories, selecting LLVM for the
+control and the supplied backend for the candidate. It verifies dynamic
+runtime ordering and the atomic increment callback, then compares the
+result of 4,000 increments across four scoped threads. A clean run tests
+a synchronized program and does not prove detection of every data race.
+For the Cargo launcher settings see [thread checks](cranelift-cli.md#optional-thread-checks).
+
 The recorder checks Rust loads and stores around inline assembly.
 Memory accesses within assembly instructions are invisible to these checks.
 Implicit runtime links, unwinding, 128-bit atomics,
