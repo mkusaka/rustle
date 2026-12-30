@@ -117,6 +117,10 @@ jobs:
             tools/test-cross-std.sh target/tools/librustc_codegen_cranelift.so "$arch"
             python3 tools/test-cross-library.py target/tools/librustc_codegen_cranelift.so "$arch"
           done
+      - name: Run static ARM64 musl Cargo binaries, tests and doctests
+        env:
+          RUSTUP_TOOLCHAIN: nightly-2026-11-13
+        run: tools/test-aarch64-musl-cli.sh target/tools/librustc_codegen_cranelift.so
       - name: Compare AArch64 and RV64 calls with LLVM under emulation
         run: |
           python3 -m venv "$RUNNER_TEMP/abi"

@@ -487,7 +487,7 @@ fn aarch64_half_hfa<'tcx>(
 ) -> bool {
     let half = (1..=4).contains(&params.len())
         && params.iter().all(|p| p.value_type == types::F16)
-        && arg.layout.align.bytes() == 2 && arg.layout.size.bytes() == (2 * params.len()) as u64
+        && arg.layout.align.bytes() >= 2 && arg.layout.size.bytes() == (2 * params.len()) as u64
         && crate::rustle_aarch64_fp_abi(tcx.sess);
     if !half || fixed {
         return half;
@@ -514,14 +514,14 @@ fn aarch64_quad_hfa<'tcx>(
 ) -> bool {
     (1..=4).contains(&params.len())
         && params.iter().all(|p| p.value_type == types::F128)
-        && arg.layout.align.bytes() == 16 && arg.layout.size.bytes() == (16 * params.len()) as u64
+        && arg.layout.align.bytes() >= 16 && arg.layout.size.bytes() == (16 * params.len()) as u64
         && crate::rustle_aarch64_fp_abi(tcx.sess)
 }
 
 // Cast mode carries each homogeneous vector member as 8 or 16 bytes.
 // One member needs no filler, but still affects a following va_list.
-// A 16-byte record alignment does not widen an 8-byte vector member.
-// Require an exact size match to exclude padding.
+// Explicit alignment may exceed field alignment. As with half and quad
+// records, an exact size check excludes all padding.
 fn aarch64_hva<'tcx>(
     tcx: TyCtxt<'tcx>,
     arg: &rustc_target::callconv::ArgAbi<'tcx, Ty<'tcx>>,
@@ -530,8 +530,7 @@ fn aarch64_hva<'tcx>(
     (1..=4).contains(&params.len())
         && params[0].value_type.is_vector() && matches!(params[0].value_type.bytes(), 8 | 16)
         && params.iter().all(|p| p.value_type == params[0].value_type)
-        && (arg.layout.align.bytes() == u64::from(params[0].value_type.bytes())
-            || arg.layout.align.bytes() == 16)
+        && arg.layout.align.bytes() >= u64::from(params[0].value_type.bytes())
         && arg.layout.size.bytes() == u64::from(params[0].value_type.bytes()) * params.len() as u64
         && crate::rustle_aarch64_fp_abi(tcx.sess)
 }
@@ -544,7 +543,7 @@ fn aarch64_aligned_record<'tcx>(
     arg: &rustc_target::callconv::ArgAbi<'tcx, Ty<'tcx>>,
     params: &[AbiParam],
 ) -> bool {
-    arg.layout.align.bytes() == 16 && matches!(params.len(), 2 | 4)
+    arg.layout.align.bytes() >= 16 && matches!(params.len(), 2 | 4)
         && matches!(params[0].value_type.bytes(), 4 | 8)
         && arg.layout.size.bytes() == u64::from(params[0].value_type.bytes()) * params.len() as u64
         && crate::rustle_aarch64_fp_abi(tcx.sess)

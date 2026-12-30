@@ -649,6 +649,26 @@ class RustdocFlags(unittest.TestCase):
                     self.assertTrue("-Zcodegen-backend=" + str(plugin.resolve()) in result.stdout.splitlines())
                     self.assertTrue("-Clinker-features=-lld" in result.stdout.splitlines())
 
+    def test_static_arm_musl_only(self):
+        cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
+        target = "aarch64-unknown-linux-musl"
+        base = ["--target", target]
+        env = dict(RUSTLE_CLIF_ONLY="1", RUSTLE_CLIF_BACKEND="clif", RUSTLE_BACKEND="adapter",
+                   RUSTLE_CLIF_VERSION="Cranelift version: X (rustle-tls-exec-v1)")
+        flags = [*base, "-Ctarget-feature=+crt-static", "-Clink-self-contained=yes"]
+        cli["clif_flags"](flags, env)
+        self.assertIn("-Clinker=aarch64-linux-gnu-gcc", flags)
+        allowed = cli["inline_config_allowed"]
+        self.assertTrue(allowed(f"target.{target}.linker='aarch64-linux-gnu-gcc'"))
+        self.assertFalse(allowed(f"env.CC_{target}='aarch64-linux-gnu-gcc'"))
+        for bad in ("-Clinker=gcc", "-Clink-self-contained=no", "-Clink-self-contained=-linker",
+                    "-Ctarget-feature=-crt-static", "--codegen=target_feature=+neon,-crt-static",
+                    "-Ztls-model=initial-exec"):
+            with self.subTest(bad=bad), self.assertRaises(cli["Error"]):
+                cli["clif_flags"]([*base, bad], env)
+            with self.subTest(child=bad), self.assertRaises(cli["Error"]):
+                cli["clif_flags"]([*base, "--doctest-build-arg", bad], env, rustdoc=True)
+
     def test_doctest_inherits_target_for_linker_and_tls(self):
         cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
         env = dict(RUSTLE_CLIF_BACKEND="clif", RUSTLE_CLIF_ONLY="1",

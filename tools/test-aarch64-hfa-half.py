@@ -30,20 +30,27 @@ impl Copy for V128 {}
         "f16": (VALUES, "f16"), "BFloat": (VALUES, "f16"), "f128": (QUADS, "f128"),
         "V64": ([x & ((1 << 64) - 1) for x in QUADS], "f64"), "V128": (QUADS, "f128"),
     }
-    layouts = [(ty, n, False) for ty, n in product(selected, (2, 3, 4))]
+    layouts = [(ty, n, 0) for ty, n in product(selected, (2, 3, 4))]
+    # Explicit alignment does not widen the fields. Include only records
+    # whose size is still the exact sum of the members.
+    for ty in ("f16", "BFloat"):
+        if ty in selected:
+            layouts.extend([(ty, 2, 4), (ty, 4, 4), (ty, 4, 8)])
     if "V64" in selected:
-        # Two or four 64-bit vectors allow 16-byte alignment without
-        # padding. Explicit alignment must not split the record at v7.
-        layouts.extend([("V64", 2, True), ("V64", 4, True)])
-    for ty, count, aligned in layouts:
+        layouts.extend([("V64", 2, 16), ("V64", 4, 16), ("V64", 4, 32)])
+    for ty in ("V128", "f128"):
+        if ty in selected:
+            layouts.extend([(ty, 2, 32), (ty, 4, 32), (ty, 4, 64)])
+    for ty, count, alignment in layouts:
         values, result = kinds[ty]
-        record = f"H{count}{ty}" + ("Aligned" if aligned else "")
+        record = f"H{count}{ty}" + (f"Aligned{alignment}" if alignment else "")
         fields = ", ".join([ty] * count)
-        align = ", align(16)" if aligned else ""
+        align = f", align({alignment})" if alignment else ""
         src.append(f"#[repr(C{align})] pub struct {record}({fields});")
         # One or both records may spill. The second record and scalar tail
         # expose incorrect stack strides even when the first field survives.
-        for prefix in (0, 4, 5, 6, 7, 8, 9):
+        prefixes = (5, 7, 8, 9) if alignment not in (0, 16) else (0, 4, 5, 6, 7, 8, 9)
+        for prefix in prefixes:
             key = f"{record}_{prefix}"
             params = [f"p{i}: {ty}" for i in range(prefix)]
             sig = ", ".join(params + [f"a: {record}", f"b: {record}", f"tail: {ty}"])

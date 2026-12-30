@@ -12,7 +12,9 @@ BRIDGE = str(ROOT / "bin/rustle-ohm-mir")
 ARM_HOST = sys.platform == "linux" and os.uname().machine == "aarch64"
 TARGET = "aarch64-unknown-linux-gnu" if ARM_HOST else "x86_64-unknown-linux-gnu"
 CARGO_HOST_TARGETS = (TARGET, "host-tuple")
+ARM64_MUSL = "aarch64-unknown-linux-musl"
 CROSS_LINKERS = {
+    ARM64_MUSL: "aarch64-linux-gnu-gcc",
     "s390x-unknown-linux-gnu": "s390x-linux-gnu-gcc",
     "x86_64-unknown-linux-gnu": "x86_64-linux-gnu-gcc",
     "aarch64-unknown-linux-gnu": "aarch64-linux-gnu-gcc",
@@ -55,12 +57,12 @@ Use hosted for the optional LLVM build or direct to require Rattle.
 Set RUSTLE_ENGINE=baseline or verified with RUSTLE_VERIFIED for reference builds.
 Use --release for oneshot O3 builds with the MIR adapter.
 Set RUSTLE_EXTENDED=1 for experimental optimized MIR with the native plugin.
-Host x86_64-unknown-linux-gnu. Cross-compile with --target aarch64-unknown-linux-gnu, --target riscv64gc-unknown-linux-gnu or --target s390x-unknown-linux-gnu.
+Host x86_64-unknown-linux-gnu. Cross-compile with --target aarch64-unknown-linux-gnu, --target aarch64-unknown-linux-musl (static), --target riscv64gc-unknown-linux-gnu or --target s390x-unknown-linux-gnu.
 """
 if ARM_HOST:
     USAGE = USAGE.split("Set RUSTLE_OHM_MIR", 1)[0] + (
         "Host aarch64-unknown-linux-gnu uses oneshot Cranelift-only builds.\n"
-        "Cross-compile with --target x86_64-unknown-linux-gnu, --target riscv64gc-unknown-linux-gnu or --target s390x-unknown-linux-gnu.\n"
+        "Cross-compile with --target x86_64-unknown-linux-gnu, --target aarch64-unknown-linux-musl (static), --target riscv64gc-unknown-linux-gnu or --target s390x-unknown-linux-gnu.\n"
     )
 
 
@@ -529,7 +531,8 @@ def inline_config_allowed(text, *, targets_only=False):
             if dot and field != "value":
                 return False
             for target, gcc in {TARGET: "gcc", **CROSS_LINKERS}.items():
-                if name[3:] in (target, target.replace("-", "_")):
+                # GNU GCC only drives the musl link. Do not select glibc headers for cc-rs.
+                if target != ARM64_MUSL and name[3:] in (target, target.replace("-", "_")):
                     tool = gcc if name.startswith("CC_") else gcc.removesuffix("gcc") + "ar"
                     return matches_linker(quoted, tool)
             return False
@@ -837,7 +840,8 @@ def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
     target = option(flags, "--target")
     if target is None:
         target = inherited_target
-    arm = (target or TARGET) == "aarch64-unknown-linux-gnu"
+    musl = target == ARM64_MUSL
+    arm = musl or (target or TARGET) == "aarch64-unknown-linux-gnu"
     dwarf = "(rustle-dwarf-v1)" in markers and (not arm or "(rustle-aarch64-dwarf-v1)" in markers)
     dwo = "(rustle-dwo-v1)" in markers and (not arm or "(rustle-aarch64-dwo-v1)" in markers)
     ssp = "(rustle-ssp-v1)" in markers and (not arm or "(rustle-aarch64-ssp-v1)" in markers)
@@ -903,12 +907,15 @@ def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
         if (key in ("link-arg", "link-args", "pre-link-arg", "pre-link-args")
                 and any(arg.startswith("@") for arg in setting.replace(",", " ").split())):
             raise Error("linker response files are unsupported in Cranelift flags")
+        if musl and key == "target-feature" and any(f.strip() == "-crt-static" for f in setting.split(",")):
+            raise Error("aarch64-unknown-linux-musl requires static CRT")
         # Cargo can supply an explicit target linker. Validate each option
         # separately, including the arguments forwarded to doctest compilers.
         if ((key == "linker" and matches_linker(setting, CROSS_LINKERS.get(target, "gcc")))
                 or (key == "linker-flavor" and setting in ("gcc", "gnu-cc"))
                 or (key == "linker-features" and setting == "-lld")
-                or (key == "link-self-contained" and setting in ("n", "no", "off", "-linker"))
+                or (key == "link-self-contained" and setting in (
+                    ("y", "yes", "on") if musl else ("n", "no", "off", "-linker")))
                 or (key in ("link-arg", "link-args") and setting == "-fuse-ld=bfd")):
             continue
         if (key in ("codegen-backend", "linker", "linker-flavor", "linker-features",

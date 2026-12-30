@@ -7,18 +7,21 @@ import tempfile
 
 
 def cases():
-    for ty, scalar in (("f32", "s"), ("f64", "d")):
+    for ty, scalar in (("f16", "h"), ("f32", "s"), ("f64", "d")):
         for q in ("", "q"):
             for op in ("max", "min", "maxnm", "minnm", "mulx", "recps", "rsqrts"):
                 yield f"v{op}{q}_{ty}", 2
             for op in ("recpe", "rsqrte"):
                 yield f"v{op}{q}_{ty}", 1
-            if q or ty == "f32":
+            if q or ty != "f64":
                 for op in ("add", "min", "max", "minnm", "maxnm"):
                     yield f"vp{op}{q}_{ty}", 2
-                    yield f"v{op}v{q}_{ty}", 1
+                    if (op, ty) != ("add", "f16"):
+                        yield f"v{op}v{q}_{ty}", 1
         for op in ("mulx", "recps", "rsqrts", "recpe", "rsqrte", "recpx"):
             yield f"v{op}{scalar}_{ty}", 2 if op in ("mulx", "recps", "rsqrts") else 1
+    for op in ("max", "min", "maxnm", "minnm"):
+        yield f"v{op}h_f16", 2
     for op in ("recpe", "rsqrte"):
         for q in ("", "q"):
             yield f"v{op}{q}_u32", 1
@@ -28,6 +31,7 @@ def fixture(names):
     # Copy only the low bytes required by each operand, even for scalar
     # variants. Every result occupies a zero-padded 16-byte record.
     source = r"""
+#![feature(stdarch_neon_f16)]
 use std::arch::aarch64::*;
 use std::io::Write;
 unsafe fn read<T:Copy>(x: &u128) -> T {
@@ -41,9 +45,15 @@ fn emit<T:Copy>(out: &mut Vec<u8>, x: T) {
     out.extend_from_slice(&record);
 }
 fn main() {
+    assert!(std::arch::is_aarch64_feature_detected!("fp16"));
+    unsafe { exercise() };
+}
+#[target_feature(enable = "fp16")]
+unsafe fn exercise() {
     let edge = [0u64, 1, 0x8000000080000000, 0x7f800000ff800000, 0x7fc123457fa12345,
                 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000123,
-                0x7ff0000000000123, 0x8000000000000000, 0x3f800000bf800000, 0x3ff0000000000000];
+                0x7ff0000000000123, 0x8000000000000000, 0x3f800000bf800000, 0x3ff0000000000000,
+                0x7c00fc007e007d00, 0x3c00bc0000018000];
     let mut out = vec![];
     let mut seed = 4129u128;
     for i in 0..512 {
@@ -64,7 +74,7 @@ def main(compiler, plugin):
     names = list(cases())
     native = os.uname().machine == "aarch64"
     prefix = os.environ.get("QEMU_AARCH64_LD_PREFIX", os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu"))
-    runner = [] if native else ["qemu-aarch64", "-L", prefix]
+    runner = [] if native else ["qemu-aarch64", "-cpu", "max", "-L", prefix]
     linker = "gcc" if native else "aarch64-linux-gnu-gcc"
     with tempfile.TemporaryDirectory() as folder:
         source = Path(folder) / "neon.rs"

@@ -341,12 +341,24 @@ when using `--manifest-path` or its short form `-m`. For example,
 `cargo rustle test -m project/Cargo.toml --lib` runs the library tests
 from a parent directory. Target arrays combine across files and includes.
 Use either host spelling, `aarch64-unknown-linux-gnu`,
-`riscv64gc-unknown-linux-gnu` or `s390x-unknown-linux-gnu` as a
+`aarch64-unknown-linux-musl` (static), `riscv64gc-unknown-linux-gnu` or `s390x-unknown-linux-gnu` as a
 string or an array. For example, to build for both the host and AArch64,
 pass `--config 'build.target=["host-tuple","aarch64-unknown-linux-gnu"]'`.
 A later scalar assignment can replace an earlier scalar. Rustle checks
 backend support for every effective target after applying these overrides.
 Cross-compilation uses Cranelift alone and requires a target toolchain.
+
+For a static ARM64 musl executable, install the pinned prebuilt
+`aarch64-unknown-linux-musl` Rust standard library and put
+`aarch64-linux-gnu-gcc` and GNU BFD on PATH. Rust uses its bundled
+musl startup objects and libc. Set
+`CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER=qemu-aarch64` on x86-64
+to run `cargo rustle test --target aarch64-unknown-linux-musl`.
+Keep the default static CRT and self-contained runtime. Rustle rejects
+`-Ctarget-feature=-crt-static` and `-Clink-self-contained=no` for this
+target. The GNU compiler drives the link only. Native C dependencies
+still require musl-compatible headers and libraries.
+
 With matching Rust library sources installed, Cargo can rebuild a subset of
 the standard library. For example, pass `--config 'unstable.build-std=["core","alloc"]'`.
 Both `build-std` and `build-std-features` accept arrays of names in the

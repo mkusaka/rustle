@@ -19,8 +19,17 @@ use std::hint::black_box;
 use std::simd::Simd;
 #[derive(Copy, Clone)]
 #[repr(C)] struct Record<T, const N: usize>([T; N]);
-#[derive(Copy, Clone)]
-#[repr(C, align(16))] struct Aligned<T, const N: usize>([T; N]);
+macro_rules! aligned {
+    ($name:ident, $align:literal) => {
+        #[derive(Copy, Clone)]
+        #[repr(C, align($align))] struct $name<T, const N: usize>([T; N]);
+    }
+}
+aligned!(Aligned4, 4);
+aligned!(Aligned8, 8);
+aligned!(Aligned16, 16);
+aligned!(Aligned32, 32);
+aligned!(Aligned64, 64);
 """
 
 
@@ -64,20 +73,28 @@ typedef struct {{ {key}_lane fields[{n}]; }} {key}_t;
 def aligned_records():
     # Explicit alignment, no padding. The first integer spill leaves
     # an odd stack slot when gp == 6.
-    for element, ctype, n in (("f32", "float", 4), ("f64", "double", 2), ("f64", "double", 4)):
-        key = f"align_{element}x{n}"
-        typedef = f"typedef struct __attribute__((aligned(16))) {{ {ctype} fields[{n}]; }} {key}_t;"
-        value = f"Aligned::<{element}, {n}>(std::array::from_fn(|i| (i+1) as {element}))"
-        yield key, typedef, value, range(3, 10)
-    for n in (2, 4):
-        key = f"vec_align64x{n}"
+    fields = {
+        ("f16", "__fp16"): ((2, 4), (4, 4), (4, 8)),
+        ("f32", "float"): ((4, 16),),
+        ("f64", "double"): ((2, 16), (4, 16), (4, 32)),
+        ("f128", "long double"): ((2, 32), (4, 32), (4, 64)),
+    }
+    for (element, ctype), layouts in fields.items():
+        for n, align in layouts:
+            key = f"align{align}_{element}x{n}"
+            typedef = f"typedef struct __attribute__((aligned({align}))) {{ {ctype} fields[{n}]; }} {key}_t;"
+            value = f"Aligned{align}::<{element}, {n}>(std::array::from_fn(|i| (i+1) as {element}))"
+            yield key, typedef, value, range(3, 10) if align == 16 else (3, 7, 8)
+    for width, n, align in ((64, 2, 16), (64, 4, 16), (64, 4, 32),
+                            (128, 2, 32), (128, 4, 32), (128, 4, 64)):
+        key = f"vec_align{align}_{width}x{n}"
         typedef = f"""
-typedef uint32_t {key}_lane __attribute__((vector_size(8)));
-typedef struct __attribute__((aligned(16))) {{ {key}_lane fields[{n}]; }} {key}_t;
+typedef uint32_t {key}_lane __attribute__((vector_size({width // 8})));
+typedef struct __attribute__((aligned({align}))) {{ {key}_lane fields[{n}]; }} {key}_t;
 """
-        value = (f"Aligned::<Simd<u32, 2>, {n}>(std::array::from_fn(|i| "
-                 "Simd::from_array([i as u32 + 1, i as u32 + 11])))")
-        yield key, typedef, value, range(3, 10)
+        value = (f"Aligned{align}::<Simd<u32, {width // 32}>, {n}>(std::array::from_fn(|i| "
+                 "Simd::from_array(std::array::from_fn(|j| (i * 10 + j + 1) as u32))))")
+        yield key, typedef, value, range(3, 10) if align == 16 else (3, 7, 8)
 
 
 def fixture():

@@ -437,8 +437,11 @@ of two, three or four fields between a prefix of zero or four to nine
 arguments and a final argument. Field types are `f16`, bfloat16, `f128`
 and two- or four-lane vectors of `u32`. If a record no longer fits in
 the FP registers, the entire record goes on the stack. Each platform
-also checks 16-byte-aligned records of two or four 64-bit vectors without
-padding. It runs 833 LLVM controls and 1,666 mixed calls at each Rustle level,
+also checks explicitly aligned records with no padding. These include
+binary16 and bfloat16 records aligned to 4 or 8 bytes, 64-bit vector
+records aligned to 16 or 32 bytes, and binary128 or 128-bit vector
+records aligned to 32 or 64 bytes. Each platform runs 1,237 LLVM
+controls and 2,474 mixed calls at each Rustle level,
 O0 and O3. For 128-bit fields, the probe uses LLVM O3 at both levels
 because LLVM O0 emits external `memcpy` calls for large records.
 The emulator runs only relocation-free function bodies.
@@ -496,8 +499,9 @@ The GNU C receiver on GNU/Linux and musl Linux uses `va_arg` to read the
 same aligned records, unnamed vectors of the widths and lane types above,
 and records of one to four `f16`, `f128` or vector fields. It compares
 the raw bytes and the following double and integer. LLVM and Rustle
-each compile 442 direct calls per target at O0 and O3. Another 78 calls
-forward vectors and records through Rust.
+each compile 508 direct calls per target at O0 and O3, including
+explicitly aligned binary16, binary64, binary128 and vector records.
+Another 100 calls forward vectors and records through Rust.
 The C receiver reads both a clone of the Rust `VaList` and the original
 because Rust's `VaArgSafe` excludes these types. Unnamed bfloat16 records
 remain unsupported.
@@ -782,6 +786,15 @@ cases include `f16` overflow with an indirect result, a 16-byte-aligned
 `f128` after nine integer arguments, and a variadic callee with named
 `f16` and `f128` parameters followed by two unnamed integer arguments.
 
+The [RV64 bfloat16 probe](../tools/test-riscv64-bfloat.py) sends all
+65,536 bit patterns through Rust and C calls, a ninth argument, a pair
+return, a callback and widening to `f32`. A Rustle caller links against
+both LLVM and Rustle libraries at optimization levels 0 and 3. The
+callback checks the reverse direction. Both backends leave
+`target_has_reliable_f16b` unset. On the pinned LLVM backend, constructing
+`f16b` arguments can require `__truncsfbf2`, which is unavailable in the
+tested GNU/Linux runtime.
+
 The [aggregate probe](../tools/test-riscv64-aggregate.py) exercises 260
 signatures by direct call and through a function pointer. It covers Rust
 and C calling conventions with naturally aligned and packed scalar pairs,
@@ -1002,8 +1015,8 @@ and guard checks for short stores.
 ### AArch64 NEON floating-point operations
 
 Run `python3 tools/test-aarch64-neon-fp.py "$root/bin/rustc" "$plugin"`
-with the GNU cross linker and QEMU. The test compares 82 public
-`core::arch::aarch64` intrinsics on 512 input pairs at optimization
+with the GNU cross linker and QEMU. The test compares 128 public
+`core::arch::aarch64` intrinsics (including 46 half-precision forms) on 512 input pairs at optimization
 levels 0 and 3. It compares the output bits directly, including NaN
 payloads and signed zero. Both compilers run on the same CPU model
 because reciprocal and square-root estimates can vary across CPUs.

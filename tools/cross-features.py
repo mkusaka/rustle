@@ -685,7 +685,8 @@ anchor = '        "llvm.aarch64.isb" => {'
 if text.count(anchor) != 1:
     raise SystemExit("Unexpected AArch64 floating-point dispatcher")
 instructions = {1: {}, 2: {}}
-for shape, size, reg in (("f32", "s", "s0"), ("f64", "d", "d0"), ("v1f64", "d", "d0"),
+for shape, size, reg in (("f16", "h", "h0"), ("v4f16", "d", "v0.4h"), ("v8f16", "q", "v0.8h"),
+                         ("f32", "s", "s0"), ("f64", "d", "d0"), ("v1f64", "d", "d0"),
                          ("v2f32", "d", "v0.2s"), ("v4f32", "q", "v0.4s"), ("v2f64", "q", "v0.2d")):
     scalar = not shape.startswith("v")
     vector = reg.startswith("v")
@@ -693,7 +694,7 @@ for shape, size, reg in (("f32", "s", "s0"), ("f64", "d", "d0"), ("v1f64", "d", 
     binary = ["fmulx", "frecps", "frsqrts"]
     if scalar:
         unary.append("frecpx")
-    else:
+    if not scalar or shape == "f16":
         binary.extend(["fminnm", "fmaxnm", "fmin", "fmax"])
     if vector:
         binary.extend(["fminnmp", "fmaxnmp", "fminp", "fmaxp", "faddp"])
@@ -706,7 +707,12 @@ for shape, size, reg in (("f32", "s", "s0"), ("f64", "d", "d0"), ("v1f64", "d", 
     if vector:
         for op in ("fadd", "fmax", "fmin", "fmaxnm", "fminnm"):
             dest = "d" if shape == "v2f64" else "s"
-            if shape == "v4f32" and op == "fadd":
+            if shape.endswith("f16"):
+                if op == "fadd":
+                    continue
+                dest = "h"
+                asm = f"{op}v h0, {reg}"
+            elif shape == "v4f32" and op == "fadd":
                 asm = "faddp v0.4s, v0.4s, v0.4s\nfaddp s0, v0.2s"
             elif shape == "v4f32":
                 asm = f"{op}v s0, v0.4s"

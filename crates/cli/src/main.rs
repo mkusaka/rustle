@@ -30,6 +30,7 @@ const X64_LINKER: &str = "x86_64-linux-gnu-gcc";
 const TARGET: &str = if ARM_HOST { ARM64 } else { X64 };
 const CARGO_HOST_TARGETS: [&str; 2] = [TARGET, "host-tuple"];
 const ARM64: &str = "aarch64-unknown-linux-gnu";
+const ARM64_MUSL: &str = "aarch64-unknown-linux-musl";
 const ARM64_LINKER: &str = "aarch64-linux-gnu-gcc";
 const S390X: &str = "s390x-unknown-linux-gnu";
 const S390X_LINKER: &str = "s390x-linux-gnu-gcc";
@@ -42,6 +43,7 @@ fn cross_linker(target: &str) -> Option<&'static str> {
     match target {
         X64 if ARM_HOST => Some(X64_LINKER),
         ARM64 if !ARM_HOST => Some(ARM64_LINKER),
+        ARM64_MUSL => Some(ARM64_LINKER),
         RV64 => Some(RV64_LINKER),
         S390X => Some(S390X_LINKER),
         _ => None,

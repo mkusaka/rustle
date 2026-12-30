@@ -368,7 +368,8 @@ fn check_driver_flags<'a>(
         None
     };
     let target = option(flags, "--target")?.or(inherited_target);
-    let arm = target.unwrap_or(TARGET) == crate::ARM64;
+    let musl = target == Some(crate::ARM64_MUSL);
+    let arm = musl || target.unwrap_or(TARGET) == crate::ARM64;
     let dwarf = has("(rustle-dwarf-v1)") && (!arm || has("(rustle-aarch64-dwarf-v1)"));
     let dwo = has("(rustle-dwo-v1)") && (!arm || has("(rustle-aarch64-dwo-v1)"));
     let ssp = has("(rustle-ssp-v1)") && (!arm || has("(rustle-aarch64-ssp-v1)"));
@@ -476,14 +477,22 @@ fn check_driver_flags<'a>(
         {
             return Err("linker response files are unsupported in Cranelift flags".into());
         }
+        if musl && key == "target-feature" && setting.split(',').any(|f| f.trim() == "-crt-static")
+        {
+            return Err("aarch64-unknown-linux-musl requires static CRT".into());
+        }
         // Cargo passes a configured target linker as its own -C option.
         // Accept only exact GNU settings and validate every occurrence.
         if (key == "linker" && super::matches_linker(setting, linker))
+            || (key == "link-self-contained"
+                && matches!(
+                    (musl, setting),
+                    (true, "y" | "yes" | "on") | (false, "n" | "no" | "off" | "-linker")
+                ))
             || matches!(
                 (key, setting),
                 ("linker-flavor", "gcc" | "gnu-cc")
                     | ("linker-features", "-lld")
-                    | ("link-self-contained", "n" | "no" | "off" | "-linker")
                     | ("link-arg" | "link-args", "-fuse-ld=bfd")
             )
         {
@@ -1316,6 +1325,36 @@ mod tests {
             let flags = [format!("--target={target}"), format!("-Clinker={linker}")];
             assert_eq!(super::check_flags(&flags, false, "").is_ok(), valid);
         }
+    }
+
+    #[test]
+    fn arm_musl_requires_self_contained_static_crt() {
+        let check = |arg: &str| super::check_extra_flags(&[arg.into()], "", crate::ARM64_MUSL);
+        for ok in [
+            "-Clinker=aarch64-linux-gnu-gcc",
+            "-Clink-self-contained=yes",
+            "-Ctarget-feature=+crt-static",
+        ] {
+            assert!(check(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "-Clinker=gcc",
+            "-Clink-self-contained=no",
+            "-Clink-self-contained=-linker",
+            "-Ctarget-feature=-crt-static",
+            "--codegen=target_feature=+neon,-crt-static",
+        ] {
+            assert!(check(bad).is_err(), "{bad}");
+        }
+        let tls = ["-Ztls-model=initial-exec".into()];
+        assert!(
+            super::check_extra_flags(
+                &tls,
+                "Cranelift version: X (rustle-tls-exec-v1)",
+                crate::ARM64_MUSL
+            )
+            .is_err()
+        );
     }
 
     #[test]
