@@ -276,6 +276,7 @@ ohm_direct() {
 }
 for level in 0 3; do
     ohm_probe "direct-fixed-$level" ohm_direct direct-fixed "$level" --cfg rustle_wide
+    ohm_probe "direct-frexp-$level" ohm_direct direct-frexp "$level" --cfg rustle_wide
     ohm_probe "generic-floats-$level" ohm_direct generic-floats "$level"
     ohm_probe "funnel-shifts-$level" ohm_direct funnel-shifts "$level"
     ohm_probe "core-apis-$level" ohm_direct core-apis "$level"

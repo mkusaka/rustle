@@ -1643,7 +1643,7 @@ def patch(root):
                  "minimumnum", "maximumnum", "floor", "ceil", "trunc", "round", "roundeven",
                  "rint", "nearbyint", "sqrt", "sin", "cos", "exp", "exp2", "log", "log2", "log10",
                  "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "exp10", "fmuladd",
-                 "pow", "powi", "ldexp", "is.fpclass", "convert.to.fp16", "convert.from.fp16")
+                 "pow", "powi", "ldexp", "frexp", "is.fpclass", "convert.to.fp16", "convert.from.fp16")
     if any(f"llvm.{op}." in source for op in float_ops if op != "roundeven"):
         raise SystemExit("Unexpected floating point dispatch, check compiler revision")
     updates[path] = source[:source.index(start)] + r'''
@@ -1658,6 +1658,10 @@ def patch(root):
 
         "llvm.is.fpclass.f16" | "llvm.is.fpclass.f32" | "llvm.is.fpclass.f64" | "llvm.is.fpclass.f128" => {
             rustle_fpclass(fx, intrinsic, args, ret, span);
+        }
+
+        _ if intrinsic.starts_with("llvm.frexp.") => {
+            rustle_frexp(fx, intrinsic, args, ret, span);
         }
 
         _ if intrinsic.starts_with("llvm.powi.") || intrinsic.starts_with("llvm.ldexp.") => {
@@ -1812,6 +1816,9 @@ fn main() {{ unsafe {{ std::hint::black_box(count({arguments})); }} }}
             ("llvm.pow.f32", "(x: f32, y: f64) -> f32", "1., 2."),
             ("llvm.powi.f32.i32", "(x: f32, y: f32) -> f32", "1., 2."),
             ("llvm.ldexp.f64.i32", "(x: f64, y: i64) -> f64", "1., 2"),
+            ("llvm.frexp.f32.i32", "(x: f32) -> f32", "1."),
+            ("llvm.frexp.f32.i32", "(x: f32) -> (f32, i64)", "1."),
+            ("llvm.frexp.f64.i32", "(x: f32) -> (f32, i32)", "1."),
             ("llvm.sin.v4f32", "(x: f32) -> f32", "1."),
             ("llvm.log2.f64", "(x: f32) -> f64", "1."),
             ("llvm.exp2.f32", "(x: f32, y: f32) -> f32", "1., 2."),
@@ -2248,7 +2255,7 @@ pub fn nearest(x: [{lane}; 4]) -> [{lane}; 4] {{
 }}
 """)
 
-        direct = ("direct-reductions", "x86-direct", "x86-arithmetic", "x86-shift", "x86-packed", "direct-floats", "direct-casts", "direct-overflow", "direct-shifts", "direct-cmp", "direct-fixed",
+        direct = ("direct-reductions", "x86-direct", "x86-arithmetic", "x86-shift", "x86-packed", "direct-floats", "direct-frexp", "direct-casts", "direct-overflow", "direct-shifts", "direct-cmp", "direct-fixed",
                   "generic-floats", "funnel-shifts", "core-apis", "collections-apis")
         for test in (*direct, "simd", "vnni", "x86-bits", "neconvert",
                      "x86-hardware", "simd-generic", "simd-extended"):
@@ -2257,7 +2264,7 @@ pub fn nearest(x: [{lane}; 4]) -> [{lane}; 4] {{
                 subprocess.run(
                     [*cmd, "--edition=2024", f"-Copt-level={level}", "-Clinker=gcc",
                      "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
-                     *(["--cfg", "rustle_wide"] if test == "direct-fixed" else []),
+                     *(["--cfg", "rustle_wide"] if test in ("direct-fixed", "direct-frexp") else []),
                      Path(__file__).resolve().with_name(f"test-{test}.rs"), "-o", binary],
                     env=env, cwd=folder, check=True)
                 subprocess.run([binary], cwd=folder, check=True)

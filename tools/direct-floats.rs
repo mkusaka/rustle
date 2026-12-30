@@ -490,3 +490,95 @@ fn rustle_convert_fp16<'tcx>(
     };
     ret.write_cvalue(fx, CValue::by_val(result, ret.layout()));
 }
+
+fn rustle_frexp<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    intrinsic: &str,
+    args: &[Spanned<mir::Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+    span: Span,
+) {
+    let tcx = fx.tcx;
+    let invalid = || -> ! {
+        tcx.dcx().span_fatal(span, format!("invalid signature for {intrinsic}"))
+    };
+    let [arg] = args else { invalid() };
+    let ty::Tuple(fields) = ret.layout().ty.kind() else { invalid() };
+    let input_ty = fx.monomorphize(arg.node.ty(fx.mir, tcx));
+    let split = |ty: Ty<'tcx>| {
+        if ty.is_simd() {
+            let (n, elem) = ty.simd_size_and_type(tcx);
+            (Some(n), elem)
+        } else {
+            (None, ty)
+        }
+    };
+    let (lanes, elem) = split(input_ty);
+    if fields.len() != 2 || split(fields[0]) != (lanes, elem)
+        || split(fields[1]) != (lanes, tcx.types.i32) || !elem.is_floating_point()
+    {
+        invalid();
+    }
+    let prefix = lanes.map_or_else(String::new, |n| format!("v{n}"));
+    let width = fx.layout_of(elem).size.bits();
+    if intrinsic != format!("llvm.frexp.{prefix}f{width}.{prefix}i32") {
+        invalid();
+    }
+    let (frac_bits, bias) = match width {
+        16 => (10, 15),
+        32 => (23, 127),
+        64 => (52, 1023),
+        128 => (112, 16383),
+        _ => invalid(),
+    };
+    let input = codegen_operand(fx, &arg.node);
+    let fraction = ret.place_field(fx, rustc_abi::FieldIdx::from_usize(0));
+    let exponent = ret.place_field(fx, rustc_abi::FieldIdx::from_usize(1));
+    for i in 0..lanes.unwrap_or(1) {
+        let (arg, dst, exp) = if lanes.is_some() {
+            (input.value_lane(fx, i), fraction.place_lane(fx, i), exponent.place_lane(fx, i))
+        } else {
+            (input, fraction, exponent)
+        };
+        let x = arg.load_scalar(fx);
+        let float = fx.bcx.func.dfg.value_type(x);
+        let RustleFloatParts { raw, mag, min_normal, infinity, .. } = rustle_float_parts(fx, x);
+        let to_i32 = |fx: &mut FunctionCx<'_, '_, '_>, value| match width {
+            16 => fx.bcx.ins().uextend(types::I32, value),
+            32 => value,
+            _ => fx.bcx.ins().ireduce(types::I32, value),
+        };
+
+        // Normalize subnormals entirely in integer registers, even with FTZ enabled.
+        let sub = fx.bcx.ins().icmp(IntCC::UnsignedLessThan, mag, min_normal);
+        let leading = fx.bcx.ins().clz(mag);
+        let leading = to_i32(fx, leading);
+        let shift = fx.bcx.ins().iadd_imm_s(leading, frac_bits + 1 - width as i64);
+        let normalized = fx.bcx.ins().ishl(mag, shift);
+        let bits = fx.bcx.ins().select(sub, normalized, mag);
+        let mask = fx.bcx.ins().iadd_imm_s(min_normal, -1);
+        let tail = fx.bcx.ins().band(bits, mask);
+        let sign = fx.bcx.ins().bxor(raw, mag);
+        let half = fx.bcx.ins().ushr_imm_u(infinity, 1);
+        let half = fx.bcx.ins().band(half, infinity);
+        let half = fx.bcx.ins().isub(half, min_normal);
+        let signed_half = fx.bcx.ins().bor(sign, half);
+        let mantissa = fx.bcx.ins().bor(signed_half, tail);
+        let biased = fx.bcx.ins().ushr_imm_u(mag, frac_bits);
+        let biased = to_i32(fx, biased);
+        let normal_exp = fx.bcx.ins().iadd_imm_s(biased, 1 - bias);
+        let sub_exp = fx.bcx.ins().iconst(types::I32, 2 - bias);
+        let sub_exp = fx.bcx.ins().isub(sub_exp, shift);
+        let power = fx.bcx.ins().select(sub, sub_exp, normal_exp);
+
+        let zero = fx.bcx.ins().icmp_imm_s(IntCC::Equal, mag, 0);
+        let special = fx.bcx.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, mag, infinity);
+        let keep = fx.bcx.ins().bor(zero, special);
+        let result = fx.bcx.ins().select(keep, raw, mantissa);
+        let result = codegen_bitcast(fx, float, result);
+        let zero_exp = fx.bcx.ins().iconst(types::I32, 0);
+        let power = fx.bcx.ins().select(keep, zero_exp, power);
+        dst.write_cvalue(fx, CValue::by_val(result, dst.layout()));
+        exp.write_cvalue(fx, CValue::by_val(power, exp.layout()));
+    }
+}

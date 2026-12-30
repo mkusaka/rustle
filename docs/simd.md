@@ -200,6 +200,15 @@ range. These casts truncate toward zero, clamp overflows and map NaN to
 zero. Rustle also clamps ordinary Rust casts to 128-bit integers before
 calling GNU conversion helpers that can wrap out-of-range inputs.
 
+Direct `llvm.frexp` splits a float into a signed fraction and an i32
+exponent. Finite nonzero fractions have absolute value in [0.5, 1).
+Rustle normalizes subnormals using integer operations and preserves
+signed zeros. The [frexp tests](../tools/test-direct-frexp.rs) reconstruct
+all 63,488 finite binary16 values and check scalar and two-lane results
+for binary16, binary32, binary64 and binary128. The LLVM control covers
+all scalar widths and the binary32 vector. Other vector widths introduce
+padding fields in the stock compiler's return type.
+
 Scalar `llvm.is.fpclass` accepts a constant 10-bit class mask for f16, f32,
 f64 and f128. The backend classifies raw bits so signaling NaNs, signed
 zeros and subnormals keep their original encodings.

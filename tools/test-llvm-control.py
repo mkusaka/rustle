@@ -51,7 +51,10 @@ with tempfile.TemporaryDirectory() as folder:
         if run([*cmd, f"-Copt-level={level}", tools / "test-direct-fixed.rs",
                 "-o", binary]).returncode or run([binary]).returncode:
             raise SystemExit("LLVM fixed-point arithmetic control failed")
-    print("LLVM integer comparison and fixed-point controls passed", flush=True)
+        if run([*cmd, f"-Copt-level={level}", tools / "test-direct-frexp.rs",
+                "-o", binary]).returncode or run([binary]).returncode:
+            raise SystemExit("LLVM frexp control failed")
+    print("LLVM integer comparison, fixed-point and frexp controls passed", flush=True)
 
     failed = False
     try:
