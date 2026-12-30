@@ -39,6 +39,15 @@ class WorkspaceSelection(unittest.TestCase):
                      "term.quiet='false'", "term.progress.width=0", "term.progress.when='never'\nbuild.rustc='other'"):
             self.assertFalse(allowed(text))
 
+    def test_runner_assignments(self):
+        allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
+        key = "target.aarch64-unknown-linux-gnu.runner="
+        for value in ('"qemu-aarch64 -L /guest"', '["./run","arg with spaces"]'):
+            self.assertTrue(allowed(key + value))
+        for value in ('""', '[]', '["ok", 1]', '"ok"\nbuild.rustc="other"', '"ok" # comment'):
+            self.assertFalse(allowed(key + value))
+        self.assertFalse(allowed('target.bad.runner="wrapper"'))
+
     def test_run_arguments_after_cargo_options(self):
         parse = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["run_argument_start"]
         for prefix in ([], ["-vqF", "feat", "-j", "-1", "--profile=dev", "-mCargo.toml"],
@@ -675,6 +684,24 @@ pub extern "C" fn boot() -> i32 { clif_app::value() }
                                "requires the Cranelift engine")
                     self.assertIn(message, result.stderr)
 
+    def test_versioned_run_keeps_default_binary(self):
+        self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        (self.root / "Cargo.toml").write_text('[workspace]\nmembers=["board"]\nresolver="2"\n')
+        member = self.root / "board"
+        (member / "src/bin").mkdir(parents=True)
+        (member / "Cargo.toml").write_text(
+            '[package]\nname="board"\nversion="0.5.1"\nedition="2024"\ndefault-run="firmware"\n')
+        (member / "src/bin/firmware.rs").write_text("#![no_main]")
+        (member / "src/bin/hosted.rs").write_text("fn main() {}")
+        for item in ("0", "1"):
+            for args in (["run", "-pboard@0.5"], ["r", "--package=board:0.5.1"],
+                         ["watch", "--run", "--package", "board@0.5.1"]):
+                with self.subTest(python=item, args=args):
+                    result = self.invoke(*args, "--", "--bin", "hosted", RUSTLE_ENGINE="auto",
+                                         RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item, ok=False)
+                    self.assertIn("requires the Cranelift engine", result.stderr)
+
     def test_dependency_gated_entry_uses_cargo_cfg(self):
         self.require_clif()
         self.env.pop("RUSTLE_MIR_ADAPTER", None)
@@ -1284,10 +1311,58 @@ debug-assertions = false
                 self.assertEqual(result.stdout.strip(), "true --config=app")
         self.assertFalse((self.root / "ci/ci target").exists())
 
+    def test_local_dependency_config(self):
+        self.require_clif()
+        vendor = self.root / "vendor root/probe"
+        (vendor / "src").mkdir(parents=True)
+        (vendor / "Cargo.toml").write_text(
+            '[package]\nname="vendor_probe"\nversion="1.0.0"\nedition="2021"\n')
+        (vendor / "src/lib.rs").write_text("pub fn value() -> usize {42}")
+        (vendor / ".cargo-checksum.json").write_text('{"files":{},"package":null}')
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[dependencies]\nvendor_probe="1"\n')
+        (self.root / "src/main.rs").write_text('fn main(){println!("{}",vendor_probe::value());}')
+        config = self.root / "ci/vendor.toml"
+        config.parent.mkdir()
+        config.write_text('[source.crates-io]\nreplace-with="vendored-sources"\n'
+                          '[source.vendored-sources]\ndirectory="vendor root"\n')
+        (config.parent / "dev.toml").write_text(
+            '[patch.crates-io]\nvendor_probe={path="vendor root/probe"}\n')
+        for item in ("0", "1"):
+            for flags in (["--config", "ci/vendor.toml"],
+                          ["--config=ci/dev.toml"],
+                          ['--config=patch.crates-io.vendor_probe.path="vendor root/probe"'],
+                          ['--config=source.crates-io.replace-with="vendored-sources"',
+                           '--config=source.vendored-sources.directory="vendor root"']):
+                with self.subTest(python=item, flags=flags):
+                    result = self.invoke("run", *flags, RUSTLE_PYTHON=item,
+                                         CARGO_HOME=str(self.root / "empty-home"))
+                    self.assertEqual(result.stdout.strip(), "42")
+
+    def test_explicit_runner_config(self):
+        self.require_clif()
+        key = f"target.{os.uname().machine}-unknown-linux-gnu.runner"
+        runner = self.root / "helpers/runner"
+        runner.parent.mkdir()
+        runner.write_text('#!/bin/sh\necho "marker $1"\nshift\nexec "$@"\n')
+        runner.chmod(0o755)
+        config = runner.parent / "ci/run.toml"
+        config.parent.mkdir()
+        config.write_text(f'{key}=["./runner","argument with spaces"]\n')
+        for item in ("0", "1"):
+            for override, marker in ((f'{key}="./helpers/runner inline"', "inline"),
+                                     ("helpers/ci/run.toml", "argument with spaces")):
+                with self.subTest(python=item, override=override):
+                    result = self.invoke("run", "--config", override, RUSTLE_PYTHON=item)
+                    self.assertEqual(result.stdout.splitlines(), ["marker " + marker, "ok"])
+
     def test_config_file_rejects_unchecked_settings(self):
         config = self.root / "ci/options.toml"
         config.parent.mkdir()
         for setting in ('build.rustc="other"', 'build.rustc-wrapper="other"', 'include=["other.toml"]',
+                        'patch.crates-io.vendor_probe.git="other"', 'patch.crates-io.vendor_probe.path=""',
+                        'source.local.directory=""', 'source.local.replace-with="local.other"',
+                        'source.local.registry="other"', 'source.local.directory=["path"]',
                         '"build.jobs"=1', 'target.other.linker="gcc"', 'build.target=["invalid"]'):
             config.write_text('build.target-dir="wrong"\n' + setting)
             for item in ("0", "1"):

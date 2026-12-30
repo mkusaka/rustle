@@ -31,7 +31,8 @@ that generate an entry point can evade detection.
 When you omit `--bin` and `--example`, `cargo rustle run` and
 `cargo rustle watch --run` look for a single `default-run` across the
 selected workspace members. Cargo reports an ambiguity if several members
-declare defaults. Build commands still consider all selected binaries.
+declare defaults. Versioned selectors such as `cargo rustle run -p runner@0.5`
+also honor the selected package's default. Build commands still consider all selected binaries.
 
 Global options such as `--offline`, `--locked`, `--color`, `--config`, `-q` and
 `-v` can precede Cargo commands. For example,
@@ -300,6 +301,12 @@ inherit a base profile without changing the manifest. Inline linker configuratio
 accepts `gcc` on the host, `aarch64-linux-gnu-gcc` on AArch64 and
 `riscv64-linux-gnu-gcc` on RV64 using `target.<triple>.linker`.
 
+To launch the executable via a runner, use `target.<triple>.runner` in
+`--config` with a string or an argument array, for example
+`--config 'target.aarch64-unknown-linux-gnu.runner=["qemu-aarch64","-L","/usr/aarch64-linux-gnu"]'`.
+In a TOML file the runner program follows Cargo's file-relative path rules
+when it contains a slash. Use an array for paths or arguments containing spaces.
+
 ```bash
 cargo rustle test --config profile.dev.build-override.opt-level=1 --config profile.dev.package.serde_derive.debug=0
 cargo rustle run --profile local --config 'profile.local.inherits="dev"' --config 'profile.local.strip="debuginfo"'
@@ -315,8 +322,17 @@ in a TOML file. Rustle reads a snapshot before selecting the target and
 applies overrides in command-line order. Cargo resolves relative build and
 target directories from the parent of the directory containing the file.
 For example, `target-dir = "output"` in `ci/build.toml` selects `./output`.
-Use a regular file with a path that contains no `=`. Includes, directory
-templates, compiler wrappers and fields outside the list above are rejected.
+For offline builds with vendored crates.io dependencies, save the configuration
+printed by `cargo vendor` in `ci/vendor.toml` and run
+`cargo rustle build --offline --config ci/vendor.toml`. Rustle accepts
+`source.<name>.replace-with` and `source.<name>.directory` with bare source names
+such as `vendored-sources`. The same file-relative base applies to the vendor
+directory and to local crates.io patches such as
+`[patch.crates-io]` with `my_crate = { path = "local/my_crate" }`.
+Inline paths such as `--config 'patch.crates-io.my_crate.path="local/my_crate"'`
+are relative to the invocation directory.
+Use a regular file with a path that contains no `=`. Includes, compiler
+wrappers and fields outside the list above are rejected.
 For `watch`, use inline assignments or a workspace `.cargo/config.toml`.
 
 For a nightly Cargo workspace using artifact dependencies, pass

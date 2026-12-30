@@ -202,13 +202,40 @@ def cargo_targets(flags, env, cwd=None):
     return targets
 
 
+def dependency_path(key):
+    return re.fullmatch(r"source\.[A-Za-z0-9_-]+\.directory|patch\.crates-io\.[A-Za-z0-9_-]+\.path", key)
+
+
+def runner_key(key):
+    return any(key == f"target.{target}.runner" for target in (TARGET, *CROSS_LINKERS))
+
+
+def runner_args(value):
+    args = value.split() if isinstance(value, str) else value
+    if (isinstance(args, list) and args and args[0] and
+            all(isinstance(arg, str) and not any(c in arg for c in "\0\r\n") for arg in args)):
+        return args
+    return None
+
+
 def inline_config_allowed(text, *, targets_only=False):
     key, _, value = text.partition("=")
     key, value = key.strip(" \t"), value.strip(" \t")
     quoted = value[1:-1] if len(value) >= 2 and value[0] in ("'", '"') and value[0] == value[-1] else None
     boolean = value in ("true", "false")
     number = int(value) if re.fullmatch(r"[+-]?(?:0|[1-9][0-9]{0,9})", value) else None
-    if directory_assignment(text):
+    if runner_key(key):
+        import tomllib
+        if any(c in value for c in "\n\r#"):
+            return False
+        try:
+            table = tomllib.loads("runner=" + value)
+        except tomllib.TOMLDecodeError:
+            return False
+        return len(table) == 1 and runner_args(table.get("runner")) is not None
+    if re.fullmatch(r"source\.[A-Za-z0-9_-]+\.replace-with", key):
+        return bool(quoted and re.fullmatch(r"[A-Za-z0-9_-]+", quoted))
+    if directory_assignment(text) or dependency_path(key):
         return bool(quoted) and not any(char in quoted for char in "\n\r\\'\"")
     if target_assignment(text):
         items = inline_targets(value)
@@ -291,10 +318,20 @@ def config_settings(table, base, prefix=""):
             else:
                 raise Error("unsupported inline --config file setting")
         name = f"{prefix}.{key}" if prefix else key
-        if isinstance(item, dict):
+        if runner_key(name):
+            args = runner_args(item)
+            if not args:
+                raise Error("unsupported inline --config file setting")
+            if "/" in args[0] and not os.path.isabs(args[0]) and base != Path.cwd():
+                args[0] = str(base / args[0])
+            if isinstance(item, str):
+                if any(c.isspace() for c in args[0]):
+                    raise Error("use a Cargo runner array for paths containing spaces")
+                item = " ".join(args)
+        elif isinstance(item, dict):
             yield from config_settings(item, base, name)
             continue
-        if name in ("build.target-dir", "build.build-dir"):
+        elif name in ("build.target-dir", "build.build-dir") or dependency_path(name):
             if not isinstance(item, str) or not item:
                 raise Error("unsupported inline --config file setting")
             # Cargo resolves these roots from the selected workspace or Cargo home.
@@ -1291,14 +1328,14 @@ def build_roots(flags, env):
     # feature unification. Its unit graph does not execute build scripts.
     cargo = env.get("CARGO") or "cargo"
     graph = json.loads(output(cargo, "build", "-Zunstable-options", "--unit-graph",
-                              *(f for f in flags if f != "--unit-graph"), env=env))
+                              *(f for f in flags if f not in ("--unit-graph", "--run")), env=env))
     if graph.get("version") != 1:
         raise Error("unsupported Cargo unit graph version")
     return [graph["units"][i] for i in graph["roots"]]
 
 
 def classify_bare(metadata, flags, *, running=False, env=None):
-    complex_selection = False
+    complex_selection = glob = False
     groups = {key: set() for key in ("--package", "--exclude", "--bin", "--example")}
     args = iter(flags)
     for arg in args:
@@ -1314,11 +1351,12 @@ def classify_bare(metadata, flags, *, running=False, env=None):
             value = next(args, None)
             if value is None:
                 raise Error("missing argument to " + key)
-        complex_selection |= any(c in value for c in "*?[@:#/")
+        glob |= any(c in value for c in "*?[")
+        complex_selection |= glob or any(c in value for c in "@:#/")
         groups[key].add(value)
     resolved = None
     if complex_selection:
-        if running or not metadata.get("workspace_root"):
+        if (running and glob) or not metadata.get("workspace_root"):
             return False, False
         if not any(t["kind"][0] in ("bin", "example") and bare_root([t["src_path"]], build_script=False)
                    for p in metadata["packages"] for t in p["targets"]):
@@ -1339,6 +1377,10 @@ def classify_bare(metadata, flags, *, running=False, env=None):
         return package["id"] in metadata["workspace_default_members"]
 
     members = [p for p in metadata.get("packages", []) if selected(p)]
+    # A versioned run resolves package IDs via Cargo, then uses run's
+    # default-run and ambiguity rules instead of build's target roots.
+    if running:
+        resolved = None
     choices = [p["default_run"] for p in members if p.get("default_run")] if running and defaults else []
     if len(choices) > 1:
         return False, False

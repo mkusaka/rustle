@@ -67,6 +67,13 @@ for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py
     grep -Fxq "x86_64 $arch 1023" stdout
     grep -Fq '"backend":"cranelift"' run-log
     grep -Fq '"llvm_items":0' run-log
+    # A CLI runner must also work without the environment default.
+    (
+        setting=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1].split()))' "${!runner}")
+        unset "$runner"
+        "$cli" rustle run "${args[@]}" --config "target.$target.runner=$setting" >stdout
+        grep -Fxq "x86_64 $arch 1023" stdout
+    )
     "$cli" rustle test "${args[@]}" >stdout
     test "$(grep -Fc '1 passed; 0 failed' stdout)" -eq 2
 done

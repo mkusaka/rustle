@@ -415,7 +415,12 @@ fn bare_target(flags: &[String], data: &serde_json::Value) -> Result<bool> {
 fn build_roots(flags: &[String]) -> Result<Vec<serde_json::Value>> {
     let output = query_cargo()?
         .args(["build", "-Zunstable-options", "--unit-graph"])
-        .args(flags.iter().skip(1).filter(|f| *f != "--unit-graph"))
+        .args(
+            flags
+                .iter()
+                .skip(1)
+                .filter(|f| !matches!(f.as_str(), "--unit-graph" | "--run")),
+        )
         .output()?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
@@ -446,6 +451,7 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
     let mut all = false;
     let mut all_bins = false;
     let mut complex = false;
+    let mut glob = false;
     let mut args = flags.iter();
     while let Some(arg) = args.next() {
         let (key, value) = if let Some(package) = short_value(arg, 'p') {
@@ -480,19 +486,21 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
                 .ok_or_else(|| format!("missing argument to {key}"))?
                 .as_str(),
         };
-        complex |= value.contains(['*', '?', '[', '@', ':', '#', '/']);
+        glob |= value.contains(['*', '?', '[']);
+        complex |= glob || value.contains(['@', ':', '#', '/']);
         names.push(value);
     }
     let running = matches!(flags.first().map(String::as_str), Some("run" | "r"))
         || flags.iter().any(|arg| arg == "--run");
     // A build can select multiple package and target patterns. Compare the
     // exact roots, including their package IDs, to avoid a Cartesian product.
-    // Run has distinct default-run and ambiguity rules.
+    // For versioned runs, only use the graph for package membership.
+    // Cargo run rejects globs and applies its own default-run rules.
     let resolved = if complex {
-        if running
+        if (running && glob)
             || !matches!(
                 flags.first().map(String::as_str),
-                Some("build" | "b" | "watch")
+                Some("build" | "b" | "run" | "r" | "watch")
             )
         {
             return Ok(false);
@@ -573,10 +581,10 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
                 Some("example") => (examples.contains(&name), all_examples),
                 _ => continue,
             };
-            if resolved.is_none() && !named && !aggregate {
+            if (running || resolved.is_none()) && !named && !aggregate {
                 continue;
             }
-            if resolved.is_some() || (!named && !running) {
+            if !running && (resolved.is_some() || !named) {
                 let qualified = target["required-features"]
                     .as_array()
                     .is_some_and(|features| {

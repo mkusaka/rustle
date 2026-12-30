@@ -90,11 +90,42 @@ pub(crate) fn targets(value: &str) -> Option<Vec<&str>> {
         .collect()
 }
 
+// Dependency roots follow Cargo's config-file base. They must reach the
+// final build unchanged, unlike target-dir and build-dir overrides.
+fn dependency_path(key: &[&str]) -> bool {
+    matches!(key, ["source", name, "directory"] | ["patch", "crates-io", name, "path"] if bare_name(name))
+}
+
+fn runner(key: &str) -> bool {
+    key.strip_prefix("target.")
+        .and_then(|s| s.strip_suffix(".runner"))
+        .is_some_and(|target| target == crate::TARGET || crate::cross_linker(target).is_some())
+}
+
+fn runner_args(value: &toml::Value) -> Option<Vec<&str>> {
+    let args = match value {
+        toml::Value::String(s) => s.split_whitespace().collect::<Vec<_>>(),
+        toml::Value::Array(a) => a
+            .iter()
+            .map(toml::Value::as_str)
+            .collect::<Option<Vec<_>>>()?,
+        _ => return None,
+    };
+    (!args.first()?.is_empty() && !args.iter().any(|arg| arg.contains(['\0', '\r', '\n'])))
+        .then_some(args)
+}
+
 fn allowed(text: &str) -> bool {
     let Some((key, value)) = text.split_once('=') else {
         return false;
     };
-    let key: Vec<_> = key.trim_matches([' ', '\t']).split('.').collect();
+    let key = key.trim_matches([' ', '\t']);
+    if runner(key) {
+        return !value.contains(['\n', '\r', '#'])
+            && toml::from_str::<toml::Table>(&format!("runner={value}"))
+                .is_ok_and(|t| t.len() == 1 && t.get("runner").and_then(runner_args).is_some());
+    }
+    let key: Vec<_> = key.split('.').collect();
     let value = value.trim_matches([' ', '\t']);
     let quoted = unquote(value);
     let boolean = matches!(value, "true" | "false");
@@ -104,7 +135,8 @@ fn allowed(text: &str) -> bool {
     }
     let number = value.parse::<u32>().ok();
     match key.as_slice() {
-        _ if directory(text) => quoted
+        ["source", name, "replace-with"] if bare_name(name) => quoted.is_some_and(bare_name),
+        _ if directory(text) || dependency_path(&key) => quoted
             .is_some_and(|path| !path.is_empty() && !path.contains(['\n', '\r', '\\', '\'', '"'])),
         _ if target_assignment(text) => targets(value).is_some(),
         ["target", target, "linker"] if *target == crate::TARGET => quoted == Some("gcc"),
@@ -183,12 +215,34 @@ fn collect_settings(
             format!("{prefix}.{part}")
         };
         let value = match item {
+            _ if runner(&name) => {
+                let mut args = runner_args(item).ok_or(INVALID)?;
+                // Only the runner program has a file-relative base. Arguments
+                // and bare program names are interpreted at execution time.
+                let program;
+                if args[0].contains('/')
+                    && !args[0].starts_with('/')
+                    && base != std::env::current_dir()?
+                {
+                    program = base.join(args[0]);
+                    args[0] = program.to_str().ok_or(INVALID)?;
+                }
+                if item.is_str() {
+                    if args[0].contains(char::is_whitespace) {
+                        return Err("use a Cargo runner array for paths containing spaces".into());
+                    }
+                    serde_json::to_string(&args.join(" "))?
+                } else {
+                    serde_json::to_string(&args)?
+                }
+            }
             toml::Value::Table(children) => {
                 collect_settings(children, &name, base, flags)?;
                 continue;
             }
             toml::Value::String(path)
-                if matches!(name.as_str(), "build.target-dir" | "build.build-dir") =>
+                if matches!(name.as_str(), "build.target-dir" | "build.build-dir")
+                    || dependency_path(&name.split('.').collect::<Vec<_>>()) =>
             {
                 // Cargo expands absolute roots after selecting the workspace.
                 // A hash by itself is relative to the config file's normal base.
@@ -344,6 +398,11 @@ mod tests {
             r#"'build' . "target-dir" = 'output dir'"#,
             r#""build".'build-dir' = "cache dir""#,
             "term.color='never'",
+            "source.crates-io.replace-with='vendored-sources'",
+            "source.vendored-sources.directory='vendor root'",
+            "patch.crates-io.vendor_probe.path='local checkout'",
+            "target.x86_64-unknown-linux-gnu.runner='./runner --verbose'",
+            "target.aarch64-unknown-linux-gnu.runner=['qemu-aarch64','-L','guest root']",
             "term.quiet=true",
             "term.verbose=false",
             "term.progress.when='always'",
@@ -401,6 +460,16 @@ mod tests {
         }
         for value in [
             "config.toml",
+            "target.bad.runner='wrapper'",
+            "target.aarch64-unknown-linux-gnu.runner=[]",
+            "target.aarch64-unknown-linux-gnu.runner=['ok',1]",
+            "target.aarch64-unknown-linux-gnu.runner='ok'\nbuild.rustc='other'",
+            "source.crates-io.replace-with='other.key'",
+            "source.local.directory='vendor'\nbuild.rustc='other'",
+            "source.local.registry='other'",
+            "patch.crates-io.vendor_probe.git='other'",
+            "patch.crates-io.vendor_probe.path='dir'\nbuild.rustc='other'",
+            "source.local.directory=''",
             "build.target='other'",
             "build.target=[]",
             "build.target='foo-bar.json'",
