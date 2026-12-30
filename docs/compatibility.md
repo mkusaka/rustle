@@ -1,5 +1,7 @@
 # Ordinary Cargo projects
 
+See the [compatibility matrix](compatibility-matrix.md) for tested configurations and open gaps.
+
 Build the CLI, native plugin and adapter as described in the [setup guide](../README.md). Keep the plugin path and both tool directories on your environment's search paths as shown there. No project manifest, entry point or source changes are required for ordinary Rust binaries and tests on x86-64 Linux.
 
 ```sh

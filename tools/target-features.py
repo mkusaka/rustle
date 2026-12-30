@@ -14,6 +14,44 @@ def replace(old, new):
     text = text.replace(old, new)
 
 
+# target-lexicon defaults UEFI and Cygwin to ELF. The pinned rustc targets
+# use COFF and Windows calling conventions even without "windows" in the name.
+replace("match back::versioned_llvm_target(sess).parse() {\n        Ok(tuple) => tuple,", """
+    match back::versioned_llvm_target(sess).parse::<target_lexicon::Triple>() {
+        Ok(mut tuple) => {
+            if sess.target.arch == rustc_target::spec::Arch::AArch64
+                && sess.target.pointer_width == 32
+            {
+                sess.dcx().fatal("Cranelift cannot emit AArch64 ILP32 objects");
+            }
+            if sess.target.is_like_windows
+                && sess.target.binary_format == rustc_target::spec::BinaryFormat::Coff
+            {
+                tuple.binary_format = target_lexicon::BinaryFormat::Coff;
+                tuple.operating_system = target_lexicon::OperatingSystem::Windows;
+            }
+            tuple
+        },""")
+
+replace("        Some(NATIVE_CPU) => cranelift_native::builder_with_options(true).unwrap(),", """
+        Some(NATIVE_CPU) if sess.opts.target_triple.to_string() != rustc_session::config::host_tuple() => {
+            sess.dcx().fatal("Cranelift requires an explicit CPU for cross-target native requests");
+        }
+        Some(NATIVE_CPU) => cranelift_native::builder_with_options(true).unwrap(),""")
+replace("                builder.enable(sess.target.cpu.as_ref()).unwrap();", """
+                if sess.target.cpu.as_ref() != "generic" && builder.enable(sess.target.cpu.as_ref()).is_err() {
+                    sess.dcx().fatal("Cranelift does not support the target's default CPU");
+                }""")
+replace("            if sess.target.is_like_windows", """            if matches!(tuple.architecture,
+                target_lexicon::Architecture::Aarch64(target_lexicon::Aarch64Architecture::Aarch64be))
+            {
+                sess.dcx().fatal("Cranelift cannot emit big-endian AArch64 objects");
+            }
+            if sess.target.binary_format == rustc_target::spec::BinaryFormat::Elf {
+                tuple.binary_format = target_lexicon::BinaryFormat::Elf;
+            }
+            if sess.target.is_like_windows""")
+
 replace("        // FIXME return the actually used target features. this is necessary for #[cfg(target_feature)]\n", "")
 replace("            internal_target_features: UnordSet::from_iter(target_features),", """
             internal_target_features: if sess.target.arch == Arch::X86_64 && sess.target.os == Os::Linux {

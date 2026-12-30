@@ -1,0 +1,47 @@
+# Rustle compatibility matrix
+
+The portable Cargo product targets x86-64 GNU/Linux. A standalone object
+for a different target does not establish working linkage, unwinding,
+runtime libraries, a Cargo sysroot or safe execution there.
+
+| Area | Evidence | Remaining boundary |
+| --- | --- | --- |
+| Language and MIR | [Upstream UI suites](sysroot.md#comparing-rustc-run-pass-tests) compare selected programs and compiler revisions with stock rustc. | Fixture selection excludes many directives, architectures and dependencies. |
+| Standard library | [Library comparisons](sysroot.md#comparing-the-rust-library-suites) cover core, alloc and std, including separate network and internal unit suites. | Ignored and platform-specific tests remain outside each result. |
+| Cargo | [Registered toolchain](host.md#select-rustle-with-rustup) smoke tests exercise project creation, offline dependency edits, builds, runs, tests and docs. | Some commands, configuration overrides and third-party subcommands are rejected. |
+| Ohm | [Compiler build](ohm-source.md) and [MIR bridge](ohm-compiler.md) are separate tests. | Running Ohm Cargo with Rustle's compiler does not test the Ohm compiler. |
+| Code generation | [Backend features](cranelift-cli.md) and [SIMD](simd.md) document native probes and feature guards. | Autodiff supports a subset of MIR. Native LTO does not consume LLVM bitcode. |
+| Cross targets | The object survey below uses each built-in triple with one integer identity function. | Header agreement does not check the generated instructions or general calling convention. |
+| LLVM independence | The portable audit checks compiler traces, loaded libraries and invoked tools. The control runs separately. | The bootstrap and stock compiler still use LLVM. Loader traces alone cannot rule out statically linked code. |
+
+## Reproduce the object survey
+
+Use the stock pinned compiler and a matching standalone backend in a rustup
+shell. The script explicitly selects LLVM for the control and the supplied
+Cranelift library for the candidate. It does not load the Cargo plugin or
+exercise Quick. Each subprocess uses a separate temporary directory.
+
+```bash
+root=$(rustc +nightly-2026-11-13 --print sysroot)
+LD_LIBRARY_PATH="$root/lib" python3 tools/target-matrix.py \
+    "$root/bin/rustc" target/tools/librustc_codegen_cranelift.so
+```
+
+The JSON object contains a result for each target. To assert a selected
+subset, repeat `--target TRIPLE` and pass `--require-match`. The wider
+survey is diagnostic. It records failures, timeouts and compiler crashes
+separately. A failed control takes precedence over the candidate result.
+
+The initial survey on nightly-2026-11-13 after the object fixes produced
+91 matching headers, 243 candidate failures and two control failures
+(`amdgcn-amd-amdhsa` and `avr-none`) across 336 built-in targets.
+No compiler crashed on this fixture. Both the input and the counts are
+specific to this probe. It uses `no_core` and aborting panics. No target
+standard library or linker is required.
+
+The check looks for the exported name in the bytes and compares selected
+ELF class, endianness, OS ABI, ABI version, machine and flags, Mach-O CPU
+and subtype, or COFF machine. The staged compiler also runs
+`tools/test-cross-objects.py` without an LLVM control. It checks explicit
+expected headers and rejection of incompatible requests, including
+RISC-V without LP64D, big-endian AArch64 and AArch64 ILP32.
