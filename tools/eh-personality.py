@@ -77,16 +77,17 @@ replace(
 )
 replace("self.frame_table.add_fde(self.cie_id.unwrap(), fde);",
         "self.frame_table.add_fde(cie, fde);")
-# RV64 PIC personality pointers use a signed 32-bit PC-relative offset to
+# RV64 and s390x PIC personality pointers use a signed 32-bit PC-relative offset to
 # DW.ref.<personality>. The reference itself contains a full-width address.
 replace(
     "if module.isa().triple().architecture == target_lexicon::Architecture::X86_64 {",
     """if matches!(module.isa().triple().architecture,
                         target_lexicon::Architecture::X86_64
+                        | target_lexicon::Architecture::S390x
                         | target_lexicon::Architecture::Riscv64(_))
                     {""",
 )
-# The RV64 psABI sign-extends both signed and unsigned 32-bit C values.
+# The RV64 and s390x ABIs extend the signed C int parameters.
 # The personality definition may be in the very CGU that needs its CIE.
 i32 = "AbiParam::new(types::I32)"
 if text.count(i32) != 3:
@@ -94,7 +95,7 @@ if text.count(i32) != 3:
 text = text.replace(i32, "personality_i32")
 anchor = "                let personality = module"
 replace(anchor, """                let mut personality_i32 = AbiParam::new(types::I32);
-                if matches!(module.isa().triple().architecture, target_lexicon::Architecture::Riscv64(_)) {
+                if matches!(module.isa().triple().architecture, target_lexicon::Architecture::Riscv64(_) | target_lexicon::Architecture::S390x) {
                     personality_i32 = personality_i32.sext();
                 }
 """ + anchor)

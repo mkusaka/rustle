@@ -543,6 +543,14 @@ An assembler entry point checks 28 scalar results per combination.
 Both mixed compiler directions and both same-compiler controls pass
 at optimization levels 0 and 3. This fixture needs no target sysroot.
 
+Run `bash tools/test-s390x-std.sh "$root/bin/rustc" "$plugin"` with the
+pinned `s390x-unknown-linux-gnu` standard library, s390x GNU cross GCC,
+GNU ld and qemu-s390x. Set `QEMU_LD_PREFIX` for a non-default guest root.
+At O0 and O3 the test compares sorting, thread-local state and thread
+results with LLVM under panic abort. Both libtest harnesses also check
+unwinding and a destructor count under panic unwind. This probe links
+prebuilt target libraries and does not establish LLVM independence.
+
 Run `python3 tools/test-x64-aggregate.py "$root/bin/rustc" "$plugin"`
 with Unicorn to exercise C aggregate calls and returns on Linux,
 Darwin and Windows. On Darwin, x86-64 C calls use a local
