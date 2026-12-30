@@ -1872,7 +1872,8 @@ rustflags = ["--cfg=arm_ci"]
                 for args in (["--target=host-tuple", "--target", "thumbv7em-none-eabihf"],
                              ["--config", "build.target=['host-tuple','thumbv7em-none-eabihf']"]):
                     failed = self.invoke("check", *args, ok=False, **env)
-                    self.assertTrue("unsupported target" in failed.stderr)
+                    self.assertEqual(failed.returncode, 101)
+                    self.assertIn("unsupported target for Rustle", failed.stderr)
                 config.write_text('[build]\ntarget=["aarch64-unknown-linux-gnu"]\n')
                 selected = self.checked_targets(
                     "--config", """'build' . "target" = ['riscv64gc-unknown-linux-gnu']""",
@@ -1896,7 +1897,8 @@ rustflags = ["--cfg=arm_ci"]
                 missing = self.invoke("test", "--target", "--lib", ok=False, **env)
                 self.assertEqual(missing.returncode, 101)
                 invalid = self.invoke("test", "--target", "--target=other", ok=False, **env)
-                self.assertIn("unsupported target", invalid.stderr)
+                self.assertEqual(invalid.returncode, 101)
+                self.assertIn("unsupported target for Rustle", invalid.stderr)
 
     def test_configured_target_precedence(self):
         self.require_clif()
@@ -1908,14 +1910,16 @@ rustflags = ["--cfg=arm_ci"]
                 env = dict(RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1")
                 config.write_text('[build]\ntarget=["host-tuple","unsupported"]\n')
                 failed = self.invoke("check", ok=False, **env)
-                self.assertTrue("unsupported target" in failed.stderr)
+                self.assertEqual(failed.returncode, 101)
+                self.assertIn("unsupported target for Rustle", failed.stderr)
                 self.invoke("check", "--target=host-tuple", **env)
                 config.write_text('[build]\ntarget="aarch64-unknown-linux-gnu"\n')
                 selected = self.checked_targets("--config", 'build.target="host-tuple"', **env)
                 self.assertEqual(selected, {"x86_64-unknown-linux-gnu"})
                 config.unlink()
                 failed = self.invoke("check", CARGO_BUILD_TARGET="unsupported", ok=False, **env)
-                self.assertTrue("unsupported target" in failed.stderr)
+                self.assertEqual(failed.returncode, 101)
+                self.assertIn("unsupported target for Rustle", failed.stderr)
 
     def test_cargo_host_tuple(self):
         self.require_clif()
@@ -2482,7 +2486,7 @@ panic="immediate-abort"
         self.env.pop("RUSTLE_MIR_ADAPTER", None)
         config = self.root / ".cargo/config.toml"
         config.parent.mkdir()
-        config.write_text('[alias]\nt="test --lib"\nci="t"\n')
+        config.write_text('[alias]\nt="-qZunstable-options test --lib"\nci="--config build.jobs=1 t"\n')
         (self.root / "src/lib.rs").write_text("#[test] fn library_only() {}")
         (self.root / "src/main.rs").write_text("compile_error!(\"wrong target\");")
         for python in ("0", "1"):

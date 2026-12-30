@@ -463,6 +463,9 @@ class WrapperTests(unittest.TestCase):
                    "ci.test": "unit --locked", "ci..test": "run", "ci.-test": "run",
                    "ci": "unit --locked", "start": ["run", "--", "--frozen", "some text"],
                    "outer": "--offline start trailing", "short": "--locked r -- fixed",
+                   "compact": "-qZunstable-options test --lib",
+                   "split": ["-vvZ", "unstable-options", "test", "--lib"],
+                   "chained": "--config build.jobs=1 split", "malformed": "-qZ -- test",
                    "configured": ["--config", "profile.dev.debug=true", "--color", "never", "-Zscript", "run"],
                    "lint": "clippy", "repair": "lint --fix", "info-doc": "rustdoc --lib",
                    "bad": ["--config", "--", "run"], "bad-color": "--color=other test",
@@ -494,6 +497,10 @@ class WrapperTests(unittest.TestCase):
             self.assertEqual(API["build_alias"]("outer", "project"),
                              ["run", "--", "--frozen", "some text", "trailing"])
             self.assertEqual(API["build_alias"]("short", "project"), ["r", "--", "fixed"])
+            self.assertEqual(API["build_alias"]("compact", "project"), ["test", "-qZunstable-options", "--lib"])
+            self.assertEqual(API["build_alias"]("chained", "project"), ["test", "-vvZ", "unstable-options", "--lib"])
+            with self.assertRaises(API["Error"]):
+                API["build_alias"]("malformed", "project")
             self.assertEqual(API["build_alias"]("configured", "project"),
                              ["run", "--config", "profile.dev.debug=true", "--color", "never", "-Zscript"])
             for args in (["repair"], ["lint", "--fix"]):

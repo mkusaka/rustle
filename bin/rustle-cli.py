@@ -1831,7 +1831,9 @@ def alias_command(words):
     for index, word in args:
         if word in ("--locked", "--offline", "--frozen", "--quiet", "-q", "--verbose") or re.fullmatch("-v+", word):
             continue
-        if word in ("--color", "--config", "-Z"):
+        # A clustered -Z consumes the next word only without an attached value.
+        unstable = re.match(r"-(?:q|v*)Z", word)
+        if word in ("--color", "--config") or (unstable and unstable.end() == len(word)):
             _, value = next(args, (None, "-"))
             if value.startswith("-"):
                 raise Error("missing Cargo alias option value")
@@ -1839,7 +1841,7 @@ def alias_command(words):
                 continue
         elif word.startswith("--color="):
             value = word.partition("=")[2]
-        elif word.startswith(("--config=", "-Z")):
+        elif word.startswith("--config=") or unstable:
             continue
         else:
             return index
@@ -2127,7 +2129,8 @@ def plan(command, args, env, watch_inputs=None, config_files=None, watch_dirs=No
 
     targets = cargo_targets(flags, env, install_dir, record, report=command == "report")
     if any(t not in (*CARGO_HOST_TARGETS, *CROSS_LINKERS) for t in targets):
-        raise Error("unsupported target; expected " + ", ".join((TARGET, *CROSS_LINKERS)))
+        raise CargoUsageError("unsupported target for Rustle code generation; expected " +
+                              ", ".join((TARGET, *CROSS_LINKERS)))
     if any(t in CROSS_LINKERS for t in targets):
         if (bridge or requested not in ("", "auto", "cranelift")
                 or command not in ("build", "check", "rustc", "run", "test", "doc", "rustdoc",

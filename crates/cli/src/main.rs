@@ -1028,7 +1028,7 @@ fn target_set<'a>(
         } else if CARGO_HOST_TARGETS.contains(&target) {
             host = true;
         } else {
-            return Err("unsupported target".into());
+            return Err(CargoUsageError("unsupported target for Rustle code generation").into());
         }
     }
     Ok((host, cross))
@@ -1244,10 +1244,17 @@ fn build_alias(name: &str, directory: Option<&OsStr>) -> Result<Vec<OsString>> {
 fn alias_command(words: &[&str]) -> Result<usize> {
     let mut args = words.iter().copied().enumerate();
     while let Some((index, word)) = args.next() {
+        // Only inspect the option prefix. Preserve the original cluster
+        // and any separate -Z value when routing to the final command.
+        let unstable = word.strip_prefix('-').and_then(|s| {
+            s.strip_prefix('q')
+                .unwrap_or_else(|| s.trim_start_matches('v'))
+                .strip_prefix('Z')
+        });
         let color = match word {
             "--locked" | "--offline" | "--frozen" | "--quiet" | "-q" | "--verbose" => continue,
             _ if word.starts_with("-v") && word[1..].bytes().all(|b| b == b'v') => continue,
-            "--color" | "--config" | "-Z" => {
+            _ if matches!(word, "--color" | "--config") || unstable == Some("") => {
                 let (_, value) = args
                     .next()
                     .filter(|(_, s)| !s.starts_with('-'))
@@ -1257,7 +1264,7 @@ fn alias_command(words: &[&str]) -> Result<usize> {
                 }
                 value
             }
-            _ if word.starts_with("--config=") || word.starts_with("-Z") => continue,
+            _ if word.starts_with("--config=") || unstable.is_some() => continue,
             _ => match word.strip_prefix("--color=") {
                 Some(color) => color,
                 None => return Ok(index),
@@ -2764,6 +2771,10 @@ mod tests {
             "api": ["rustdoc", "--lib"],
             "configured": ["--config", "profile.dev.debug=true", "--color=never", "-Z", "script", "run"],
             "short": "--offline r -- fixed",
+            "compact": "-qZunstable-options test --lib",
+            "split": ["-vvZ", "unstable-options", "test", "--lib"],
+            "chained": "--config build.jobs=1 split",
+            "malformed": "-qZ -- test",
             "nested": "nested --more",
             "danger": "fix --allow-no-vcs",
             "indirect": "rm dependency",
@@ -2783,6 +2794,15 @@ mod tests {
             ["run", "--manifest-path=standalone.rs", "--"].map(std::ffi::OsString::from)
         );
         assert!(parse("missing-script").is_err());
+        assert_eq!(
+            parse("compact").unwrap(),
+            ["test", "-qZunstable-options", "--lib"].map(std::ffi::OsString::from)
+        );
+        assert_eq!(
+            parse("chained").unwrap(),
+            ["test", "-vvZ", "unstable-options", "--lib"].map(std::ffi::OsString::from)
+        );
+        assert!(parse("malformed").is_err());
         assert_eq!(parse("demo.rs").unwrap(), parse("ci").unwrap());
         assert_eq!(
             parse("plain.rs").unwrap(),
