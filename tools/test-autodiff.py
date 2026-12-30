@@ -12,7 +12,7 @@ HEADER = """
 use core::autodiff::*;
 use std::hint::black_box;
 """
-POSITIVE = HEADER + """
+POSITIVE = "#![feature(core_intrinsics)]\n#![allow(internal_features)]\n" + HEADER + """
 // Same read-only reference patterns as upstream autodiff/type-trees/
 // type-analysis/{ref,mut_ref}, with additional nonzero shadow cases.
 #[autodiff_reverse(dshared, Duplicated, Active)]
@@ -313,7 +313,30 @@ fn array_pick(x: &[f32; 3], n: usize) -> f32 { x[n] }
 #[autodiff_forward(findex, 2, Dual, Const, Dual)]
 fn lookup(x: &[f64; 3], n: usize) -> f64 { x[n] * x[n] }
 
+#[autodiff_forward(drelaxed, Dual, Dual, Dual)]
+fn relaxed(x: f32, y: f32) -> f32 {
+    use core::intrinsics::*;
+    let product = fmul_algebraic(fadd_algebraic(x, y), fsub_algebraic(x, y));
+    fadd_algebraic(fdiv_algebraic(product, y), frem_algebraic(x, y))
+}
+
+#[autodiff_reverse(rfast, Active, Active, Active)]
+fn fast(x: f64, y: f64) -> f64 {
+    use core::intrinsics::*;
+    // The probe uses finite operands and intermediates and a nonzero divisor.
+    unsafe {
+        let product = fmul_fast(fadd_fast(x, y), fsub_fast(x, y));
+        fadd_fast(fdiv_fast(product, y), frem_fast(x, y))
+    }
+}
+
+#[autodiff_forward(dcontract, Dual, Dual)]
+fn contract(x: f64) -> f64 { core::intrinsics::fmuladd(x, x, x) }
+
 fn main() {
+    assert_eq!(drelaxed(black_box(5.), 1., black_box(2.), 2.), (11.5, -12.5));
+    assert_eq!(rfast(black_box(5.), black_box(2.), 2.), (11.5, 12., -18.5));
+    assert_eq!(dcontract(black_box(3.), 2.), (12., 14.));
     let a = black_box([2., 3., 4.]);
     if std::env::args().nth(1).as_deref() == Some("bounds") {
         black_box(rindex(&a, &mut [0.; 3], black_box(3), 1.));
@@ -621,6 +644,11 @@ compiler, backend = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
 cmd = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "--crate-name=ad_probe"]
 enable = "-Zautodiff=Enable"
 env = dict(os.environ, RUSTC_BOOTSTRAP="1")
+# Ohm implements generic fmuladd through a trait shim. Exercise the actual
+# intrinsic at both optimization levels, even when the shim isn't inlined.
+version = subprocess.check_output([compiler, "-vV"], env=env, text=True)
+if "commit-hash: 0b38077174b1df40ae83c6f02897361f5af1d321" in version.splitlines():
+    POSITIVE = POSITIVE.replace("core::intrinsics::fmuladd(", "core::intrinsics::fmuladdf64(")
 with tempfile.TemporaryDirectory() as directory:
     for opt in ("0", "3"):
         # Neither output may be inherited from an earlier optimization level.

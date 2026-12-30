@@ -427,7 +427,24 @@ fn math(
         let negate = fx.bcx.ins().icmp_imm_s(IntCC::SignedLessThan, diff, 0);
         return Some(graph.record(y, x.edge(CopySign { negate }), None, None));
     }
-    if let [a, b, c] = args && matches!(name, "fma" | "fmaf32" | "fmaf64") {
+    // Match the pinned backend's ordinary scalar lowering for relaxed
+    // arithmetic. Neither intrinsic family requires reassociation.
+    if let [a, b] = args {
+        let op = match name {
+            "fadd_fast" | "fadd_algebraic" => Some(BinOp::Add),
+            "fsub_fast" | "fsub_algebraic" => Some(BinOp::Sub),
+            "fmul_fast" | "fmul_algebraic" => Some(BinOp::Mul),
+            "fdiv_fast" | "fdiv_algebraic" => Some(BinOp::Div),
+            "frem_fast" | "frem_algebraic" => Some(BinOp::Rem),
+            _ => None,
+        };
+        if let Some(op) = op {
+            return binary(fx, graph, op, *a, *b);
+        }
+    }
+    if let [a, b, c] = args && matches!(name,
+        "fma" | "fmaf32" | "fmaf64" | "fmuladd" | "fmuladdf32" | "fmuladdf64")
+    {
         // Keep the primal fused, even when a*b would overflow or round.
         let y = fx.bcx.ins().fma(a.0, b.0, c.0);
         let product = graph.node(a.edge(Product(b.0)), b.edge(Product(a.0)), None);
