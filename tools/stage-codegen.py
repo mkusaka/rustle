@@ -92,7 +92,9 @@ field = """
     /// Whether the x64 function met its XRay selection criteria.
     pub rustle_xray_selected: bool,
     /// Byte offset and XRay v2 kind for each emitted exit sled.
-    pub rustle_xray: Vec<(u32, u8)>,"""
+    pub rustle_xray: Vec<(u32, u8)>,
+    /// ARM64 COFF prologue, body length and return spans.
+    pub rustle_winarm64_ranges: Vec<(u32, u32)>,"""
 if package["version"] == "0.135.0":
     # Before MachBufferInner the finalized form and apply_params each
     # move metadata into a new buffer.
@@ -100,12 +102,12 @@ if package["version"] == "0.135.0":
                    "    pub(crate) relocs: SmallVec<[FinalizedMachReloc; 16]>,"):
         replace(f, anchor, anchor + field)
     for anchor in ("            relocs: self.relocs,", "            relocs: finalized_relocs,"):
-        replace(f, anchor, anchor + "\n            rustle_xray_selected: self.rustle_xray_selected,\n            rustle_xray: self.rustle_xray,")
+        replace(f, anchor, anchor + "\n            rustle_xray_selected: self.rustle_xray_selected,\n            rustle_xray: self.rustle_xray,\n            rustle_winarm64_ranges: self.rustle_winarm64_ranges,")
 else:
     anchor = "    pub(crate) relocs: SmallVec<[MachReloc; 16]>,"
     replace(f, anchor, anchor + field)
 anchor = "            relocs: SmallVec::new(),"
-replace(f, anchor, anchor + "\n            rustle_xray_selected: true,\n            rustle_xray: Vec::new(),")
+replace(f, anchor, anchor + "\n            rustle_xray_selected: true,\n            rustle_xray: Vec::new(),\n            rustle_winarm64_ranges: Vec::new(),")
 
 # The backend decides after instruction selection but before emission.
 f = "machinst/vcode.rs"
@@ -117,6 +119,47 @@ replace(f, anchor, anchor + """
     pub(crate) fn rustle_xray_insts(&self) -> &[I] {
         &self.insts
     }""")
+
+# Capture exact ranges before CLIF appends literal pools. Offsets come
+# from emission, so embedded constants cannot be mistaken for returns.
+anchor = """                for inst in &self.abi.gen_prologue() {
+                    do_emit(&inst, &mut disasm, &mut buffer, &mut state);
+                }"""
+replace(f, anchor, anchor + """
+                if self.abi.call_conv() == crate::isa::CallConv::WindowsFastcall {
+                    let end = buffer.cur_offset();
+                    buffer.rustle_winarm64_ranges.push((end, 0));
+                }""")
+anchor = """                            for inst in self.abi.gen_epilogue() {
+                                do_emit(&inst, &mut disasm, &mut buffer, &mut state);
+                            }"""
+replace(f, anchor, "                            let start = buffer.cur_offset();\n" + anchor + """
+                            if !buffer.rustle_winarm64_ranges.is_empty() {
+                                let end = buffer.cur_offset();
+                                buffer.rustle_winarm64_ranges.push((start, end));
+                            }""")
+anchor = "        let func_body_len = buffer.cur_offset();"
+replace(f, anchor, anchor + """
+        if let Some(first) = buffer.rustle_winarm64_ranges.first_mut() {
+            first.1 = func_body_len;
+        }""")
+f = "isa/aarch64/abi.rs"
+anchor = "            // Sort registers for deterministic code output. We can do an unstable"
+replace(f, anchor, """            // save_regp_x/save_fregp_x encode consecutive register pairs.
+            if call_conv == isa::CallConv::WindowsFastcall && flags.unwind_info() {
+                add_macho_compact_unwind_paired_regs(&mut regs);
+            }
+""" + anchor)
+f = "isa/unwind/winarm64.rs"
+anchor = "    pub fn code_words(&self) -> u8 {"
+replace(f, anchor, anchor + """
+        self.rustle_code_bytes().div_ceil(4).try_into().unwrap()
+    }
+
+    fn rustle_code_bytes(&self) -> u16 {""")
+replace(f, "        bytes.div_ceil(4).try_into().unwrap()", "        bytes")
+with (root / "src" / f).open("a") as output:
+    output.write("\n" + Path(__file__).with_name("winarm64-xdata.rs").read_text())
 
 f = "isa/x64/inst/mod.rs"
 replace(f, "pub struct EmitInfo {", """pub struct EmitInfo {

@@ -59,3 +59,24 @@ impl UnwindContext {
     }
 }
 """)
+
+# Windows ARM64 uses PE runtime function records instead of DWARF FDEs.
+file = "debuginfo/unwind.rs"
+change(file, "pub(crate) struct UnwindContext {", """pub(crate) struct UnwindContext {
+    winarm64: Vec<(FuncId, Vec<u8>)>,""")
+change(file, "            frame_table,\n            cie_id,", """            frame_table,
+            winarm64: Vec::new(),
+            cie_id,""")
+change(file, "            UnwindInfo::WindowsX64(_) | UnwindInfo::WindowsArm64(_) => {", """
+            UnwindInfo::WindowsArm64(info) => {
+                let code = context.compiled_code().unwrap();
+                if let Some(record) = info.rustle_xdata(&code.buffer.rustle_winarm64_ranges) {
+                    self.winarm64.push((func_id, record));
+                }
+            }
+            UnwindInfo::WindowsX64(_) => {""")
+anchor = "    pub(crate) fn emit(self, product: &mut ObjectProduct) {"
+change(file, anchor, anchor + """
+        rustle_emit_winarm64(product, self.winarm64);""")
+with (src / file).open("a") as out:
+    out.write("\n" + Path(__file__).with_name("winarm64-object.rs").read_text())

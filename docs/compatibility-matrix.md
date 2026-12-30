@@ -161,6 +161,12 @@ and restoration of the stack and frame pointers in 400 calls. These
 include 100 LLVM controls and 100 Rustle-only calls. No probe exercises
 the Windows OS unwinder or links a Windows runtime.
 
+For Windows ARM64, `tools/test-aarch64-unwind.py` decodes COFF runtime
+function entries at optimization levels 0 and 3 with llvm-readobj and
+checks epilogue locations against the disassembly. The emitter handles
+ordinary frames with one instruction per unwind operation. It omits
+expanded stack adjustments and bodies of 1 MiB or larger.
+
 On little-endian Linux AArch64, 128-bit atomics use a load-exclusive and
 store-exclusive pair. The linked test runs both compilers' code with
 Unicorn, including a carry into the upper word and successful and failed
@@ -252,11 +258,12 @@ probes above.
 ```bash
 python3 tools/test-riscv64-abi.py "$root/bin/rustc" "$plugin"
 python3 tools/test-riscv64-variadic.py "$root/bin/rustc" "$plugin"
+python3 tools/test-riscv64-sret.py "$root/bin/rustc" "$plugin"
 # Install binutils-riscv64-linux-gnu to link the static library.
 python3 tools/test-cross-cargo.py "$root/bin/rustc" "$plugin" riscv64
 ```
 
-Both probes check 16-byte alignment at callee entry and restoration of
+All three ABI probes check 16-byte alignment at callee entry and restoration of
 the stack and frame pointer registers. They run both directions against
 LLVM on GNU, musl and bare-metal RV64GC with the LP64D calling convention.
 
@@ -269,6 +276,15 @@ It checks reads of `u32`, `u64`, `f64` and 16-byte-aligned `u128`. When
 integer argument registers remain, an AOT entry stub saves them immediately
 before the unnamed stack arguments. The probe links the Rustle receivers
 to test those stubs together with their function bodies.
+
+The indirect-return probe adds 786 mixed-compiler calls and 393 controls.
+It reserves a0 for a 32-byte record's destination and verifies all four
+words plus the adjacent bytes. Both fixed and variadic functions return
+the record with a named or unnamed 128-bit input.
+
+The Cargo probe builds core and alloc for GNU Linux, links a static
+library with GNU ld and runs 28 sorting cases and four `VaList` cases
+under Unicorn.
 
 ### s390x and x86-64 ABI checks
 

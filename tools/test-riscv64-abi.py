@@ -167,7 +167,13 @@ def execute(caller, callee, result, narrow):
     cpu.reg_write(UC_RISCV_REG_SP, STACK)
     cpu.reg_write(UC_RISCV_REG_RA, END)
     cpu.reg_write(UC_RISCV_REG_S0, 0x1BADB002)
-    for i, bits in enumerate([entry, LAST, FIRST, SECOND]):
+    args = [entry, LAST, FIRST, SECOND]
+    if result == "record":
+        # LP64D indirect returns use a0. The sink pointer moves to a1.
+        output = STACK + 128
+        args.insert(0, output)
+        cpu.mem_write(output - 8, b"!" * 48)
+    for i, bits in enumerate(args):
         cpu.reg_write(UC_RISCV_REG_A0 + i, bits)
     for i, bits in enumerate(FP):
         cpu.reg_write(UC_RISCV_REG_FA0 + i, bits | (0xffffffff00000000 if narrow else 0))
@@ -179,6 +185,11 @@ def execute(caller, callee, result, narrow):
         raise AssertionError("C call did not restore the stack and return")
     if cpu.reg_read(UC_RISCV_REG_S0) != 0x1BADB002:
         raise AssertionError("C call did not restore the frame pointer register")
+    if result == "record":
+        data = cpu.mem_read(output - 8, 48)
+        if data[:8] != b"!" * 8 or data[-8:] != b"!" * 8:
+            raise AssertionError("indirect result wrote outside its 32-byte destination")
+        return bytes(data[8:-8])
     if result == "u128":
         return cpu.reg_read(UC_RISCV_REG_A0) | (cpu.reg_read(UC_RISCV_REG_A0+1) << 64)
     if result == "u64":
