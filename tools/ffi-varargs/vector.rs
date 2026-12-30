@@ -30,7 +30,13 @@ unsafe extern "C" fn rust_one_args(first: One, mut args: ...) -> u64 {
     first.to_array()[0] ^ n ^ x.to_bits()
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn rust_single(a: Single, b: Single) -> Single {
+    Single { v: a.v - b.v }
+}
+
 unsafe extern "C" {
+    fn c_single(a: Single, b: Single) -> Single;
     fn c_one(a: One, b: Single, n: u64) -> One;
     fn check_one_args() -> u64;
     fn c_vector(v: __m128i, x: CacheLine, ...) -> Triple;
@@ -78,6 +84,7 @@ pub fn check() {
         assert_eq!(c_one(first, second, 4).to_array(), [expected]);
         let one_indirect: unsafe extern "C" fn(One, Single, u64) -> One = c_one;
         assert_eq!(std::hint::black_box(one_indirect)(first, second, 4).to_array(), [expected]);
+        assert_eq!(c_single(Single { v: first }, second).v.to_array(), [61u64.wrapping_sub(bits)]);
         assert_eq!(check_one_args(), bits ^ 45 ^ 7f64.to_bits());
         assert_eq!(check_named(), 1);
         assert_eq!(call_vector(), Triple { a: 6, b: 17, c: 15 });

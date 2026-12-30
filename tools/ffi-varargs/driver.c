@@ -283,17 +283,22 @@ int32_t check_named(void) {
                         10., WIDE(11), UINT64_C(12));
 }
 
-// A vector of one integer word is still in XMM. The high bits of each
-// value also check that no floating-point conversion takes place.
+// rustc passes a bare Simd<u64, 1> in a GPR, unlike GCC's vector_size(8).
+// Its repr(C) wrapper is SSE-class on both sides. Check both in one call.
 typedef uint64_t One __attribute__((vector_size(8)));
 typedef struct { One v; } Single;
-extern One rust_one(One, Single, uint64_t);
-extern uint64_t rust_one_args(One, ...);
+extern uint64_t rust_one(uint64_t, Single, uint64_t);
+extern uint64_t rust_one_args(uint64_t, ...);
 
-One c_one(One a, Single b, uint64_t n) {
-    return rust_one(a + (One){n}, b, n + 1) ^ (One){UINT64_C(0x8000000000000000)};
+uint64_t c_one(uint64_t a, Single b, uint64_t n) {
+    return rust_one(a + n, b, n + 1) ^ UINT64_C(0x8000000000000000);
 }
 
 uint64_t check_one_args(void) {
-    return rust_one_args((One){UINT64_C(0xfff8000000000021)}, UINT64_C(45), 7.);
+    return rust_one_args(UINT64_C(0xfff8000000000021), UINT64_C(45), 7.);
+}
+
+extern Single rust_single(Single, Single);
+Single c_single(Single a, Single b) {
+    return rust_single(b, a);
 }

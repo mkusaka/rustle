@@ -151,10 +151,10 @@ fn main() {
     });
     nested::check();
     stack::check();
+    std::panic::set_hook(previous);
     vector::check();
     extended::check();
     assert_eq!(unsafe { call_forward_vectors() }, 5 * 385);
-    std::panic::set_hook(previous);
     let payload = panic.expect_err("expected the C bridge to propagate the panic");
     assert_eq!(payload.downcast_ref::<&str>(), Some(&"variadic unwind"));
     assert_eq!(DROPS.load(SeqCst), 2);
