@@ -1897,7 +1897,8 @@ nine NOPs before the final branch. The version 2 map uses kind 1 for
 returns and kind 2 for tail transfers. Self-recursion lowered to a loop
 stays inside the function. Unwinding can bypass the return sled.
 
-On AArch64 GNU/Linux, use a backend advertising `(rustle-aarch64-xray-v1)`.
+On AArch64 Linux with GNU or static musl, use a backend advertising
+`(rustle-aarch64-xray-v1)`.
 Each sled is a 32-byte sequence consisting of a branch over seven NOPs,
 at the entry or immediately before a return or tail branch. The same
 three map kinds, compiler modes and trace formats apply. Activation
@@ -1956,11 +1957,18 @@ order. Timed mode adds two system calls per event. The reader gets
 each sled's function and event category from the executable. To include
 unwind events, use the native trace runner above.
 
-Tracing starts in glibc preinit for the main executable only. It needs
-a single thread at startup, readable `/proc/self/task`, supported page sizes
+Tracing covers the main executable. With glibc it starts in preinit.
+On AArch64 with static musl, compile `tools/xray-entry.c` with
+`-DRUSTLE_XRAY_MUSL` and link it using `-Zpre-link-arg=xray-entry.o`.
+Activation runs in a priority-101 constructor after musl initializes the
+environment. Earlier constructors run with inactive sleds. To exercise
+this path, run `python3 tools/test-aarch64-xray.py "$root/bin/rustc" "$plugin" --musl`.
+
+Activation needs a single thread at startup, readable `/proc/self/task`,
+supported page sizes
 (4 KiB on x86-64 and 4, 16 or 64 KiB on AArch64) and
-permission to change sled pages from RX to RW and back before constructors
-run. It never requests RWX. Missing or invalid maps, denied activation,
+permission to change sled pages from RX to RW and back at startup.
+It never requests RWX. Missing or invalid maps, denied activation,
 existing output or a failed event write cause exit status 125. Leave
 `RUSTLE_XRAY_FILE` unset to keep all sleds inactive.
 
@@ -1992,6 +2000,14 @@ to glibc's `_mcount` in a0. The [RV64 profiling test](../tools/test-riscv64-mcou
 checks GNU gprof call counts at optimization levels 0 and 3, including
 exclusions for naked functions and `#[instrument_fn = "off"]`. The
 `fentry` option remains unavailable on RV64.
+
+On static Linux musl executables for AArch64 and RV64GC, provide a
+profiling hook when using `-Zinstrument-mcount=yes`. The hook receives
+the caller return address in x0 for AArch64 (`_mcount`) or a0 for RV64GC
+(`mcount`). Compile it separately without profiling and pass the object
+with `-Zpre-link-arg=collector.o`. The [musl probe](../tools/test-musl-mcount.py)
+checks caller addresses and counts at optimization levels 0 and 3 using
+a private collector. It does not require glibc or generate `gmon.out`.
 
 With `(rustle-xray-mcount-v1)`, XRay can run alongside ordinary GNU
 `-Zinstrument-mcount=yes` or `-Zinstrument-mcount=fentry`. The XRay entry

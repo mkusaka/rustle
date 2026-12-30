@@ -1,4 +1,4 @@
-"""Instrument x86-64, AArch64 and RV64 GNU/Linux MIR function entries for gprof."""
+"""Instrument x86-64, AArch64 and RV64 Linux MIR function entries for mcount."""
 from pathlib import Path
 import sys
 
@@ -21,14 +21,15 @@ insert_after("lib.rs", "    let target_tuple = crate::target_tuple(sess);", """
         InstrumentMcount::Disabled => {}
         InstrumentMcount::Mcount(opts)
             if !jit && !opts.no_call && !opts.record
-                && (sess.target.arch == rustc_target::spec::Arch::X86_64
+                && ((sess.target.arch == rustc_target::spec::Arch::X86_64
+                        && sess.target.env == rustc_target::spec::Env::Gnu)
                     || matches!(sess.opts.target_triple.to_string().as_str(),
-                        "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu"))
+                        "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu"
+                        | "aarch64-unknown-linux-musl" | "riscv64gc-unknown-linux-musl"))
                 && sess.target.os == rustc_target::spec::Os::Linux
-                && sess.target.env == rustc_target::spec::Env::Gnu
                 && sess.target.pointer_width == 64 => {}
         InstrumentMcount::Mcount(_) => sess.dcx().fatal(
-            "mcount requires ahead-of-time x86-64, AArch64 or RV64 GNU/Linux code generation"),
+            "mcount requires AOT on x86-64 GNU/Linux or on AArch64 or RV64GC Linux with GNU or musl"),
         InstrumentMcount::Fentry(opts)
             if !jit && !opts.no_call && !opts.record && crate::rustle_can_pad(sess) => {}
         InstrumentMcount::Fentry(_) => sess.dcx().fatal(
@@ -47,9 +48,9 @@ insert_after("abi/mod.rs", "    fx.bcx.switch_to_block(start_block);", """
     {
         let hook = fx.tcx.sess.target.mcount.as_ref();
         if matches!(fx.tcx.sess.target.arch, Arch::AArch64 | Arch::RiscV64) {
-            // glibc _mcount receives the caller PC in x0 (AArch64) or
-            // a0 (RV64). Both targets force frame records and use an
-            // LLVM symbol prefix which is not part of the ELF name.
+            // The profiling hook receives the caller PC in x0 (AArch64) or
+            // a0 (RV64). Some target specs use a symbol prefix
+            // which is not part of the ELF name.
             let caller = fx.bcx.ins().get_return_address(types::I64);
             let name = hook.strip_prefix(char::from(1)).unwrap_or(hook);
             let _ = fx.lib_call(name, vec![AbiParam::new(types::I64)], vec![], &[caller]);

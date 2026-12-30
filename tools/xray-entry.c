@@ -1,5 +1,5 @@
-/* Link only into the main GNU/Linux executable. Activate once, before
- * constructors run. Timed mode adds a header, PID and monotonic clock. */
+/* Link only into the main Linux executable. Activate once at startup.
+ * Timed mode adds a header, PID and monotonic clock. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -248,7 +248,15 @@ static int activate(struct dl_phdr_info *image, size_t size, void *arg) {
 #endif
     uintptr_t start = (uintptr_t)__start_xray_instr_map;
     uintptr_t end = (uintptr_t)__stop_xray_instr_map;
-    if (*image->dlpi_name || !start || end <= start || (end - start) % sizeof(struct entry))
+#ifdef RUSTLE_XRAY_MUSL
+    /* musl can supply the executable path instead of an empty name. */
+    if (!image->dlpi_phdr || (uintptr_t)image->dlpi_phdr != getauxval(AT_PHDR))
+        unavailable();
+#else
+    if (*image->dlpi_name)
+        unavailable();
+#endif
+    if (!start || end <= start || (end - start) % sizeof(struct entry))
         unavailable();
     bias = image->dlpi_addr;
     if (identify) find_build_id(image);
@@ -361,5 +369,16 @@ static void startup(int argc, char **argv, char **envp) {
         unavailable();
 }
 
+#ifdef RUSTLE_XRAY_MUSL
+#if !defined(__aarch64__)
+#error "Rustle XRay musl startup requires AArch64"
+#endif
+/* Static musl runs .init_array after initializing environ. Earlier
+ * constructors are outside the trace. Keep the single-task check. */
+__attribute__((constructor(101))) static void initialize(void) {
+    startup(0, NULL, environ);
+}
+#else
 __attribute__((section(".preinit_array"), used))
 static void (*const preinit)(int, char **, char **) = startup;
+#endif

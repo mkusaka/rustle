@@ -72,7 +72,7 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
             (z.instrument_xray.as_ref().is_some_and(|x| !x.never && !(
                 !(x.skip_entry && x.skip_exit)
                 && matches!(sess.opts.target_triple.to_string().as_str(),
-                    "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu")
+                    "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl")
             )), "-Zinstrument-xray"),
             (z.thinlto == Some(true), "-Zthinlto"),
             (z.dylib_lto, "-Zdylib-lto"),

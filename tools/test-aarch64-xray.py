@@ -68,20 +68,20 @@ DIR *__wrap_opendir(const char *path) {
 """
 
 
-def main(compiler, plugin):
+def main(compiler, plugin, musl=False):
     tools = Path(__file__).resolve().parent
     decoder = runpy.run_path(str(tools / "xray.py"))
-    arm = "aarch64-unknown-linux-gnu"
+    arm = "aarch64-unknown-linux-musl" if musl else "aarch64-unknown-linux-gnu"
     cmd = [compiler, "-Zcodegen-backend=" + str(plugin)]
     report = subprocess.check_output([*cmd, "-vV"], text=True, timeout=60)
     if "(rustle-aarch64-xray-v1)" not in report:
         raise SystemExit("Expected a staged backend with AArch64 XRay")
-    cross = f"host: {arm}" not in report
+    cross = f"host: {arm}" not in report and not (musl and "host: aarch64-unknown-linux-gnu" in report)
     gcc, runner, flags = "gcc", [], []
     if cross:
         gcc = "aarch64-linux-gnu-gcc"
         guest_lib = os.getenv("QEMU_AARCH64_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu"))
-        runner = ["qemu-aarch64", "-L", guest_lib]
+        runner = ["qemu-aarch64"] if musl else ["qemu-aarch64", "-L", guest_lib]
         flags = ["-Wl,--wrap=opendir"]
 
     with tempfile.TemporaryDirectory() as directory:
@@ -90,7 +90,13 @@ def main(compiler, plugin):
             (cwd / "tasks/1").mkdir(parents=True)
         (cwd / "caller.c").write_text(CALLER + (TASKS if cross else ""))
         (cwd / "probe.rs").write_text(SOURCE)
-        subprocess.run([gcc, "-fPIC", "-Wall", "-Wextra", "-Werror", "-O2", "-c",
+        runtime = ["-DRUSTLE_XRAY_MUSL"] if musl else []
+        if musl:
+            (cwd / "driver.rs").write_text("""
+                unsafe extern "C" { fn run_probe() -> i32; }
+                fn main() { assert_eq!(unsafe { run_probe() }, 0); }
+            """)
+        subprocess.run([gcc, *runtime, "-fPIC", "-Wall", "-Wextra", "-Werror", "-O2", "-c",
                         tools / "xray-entry.c", "-o", "runtime.o"], cwd=cwd, check=True, timeout=90)
         binary = cwd / "probe"
         env = {k: v for k, v in os.environ.items() if not k.startswith("RUSTLE_XRAY_")}
@@ -113,9 +119,23 @@ def main(compiler, plugin):
                     hooks.append("-Zpatchable-function-entry=8,3")
             defines = ["-DCHECK_MCOUNT"] if mcount else []
             subprocess.run([*build, "-Zinstrument-xray=" + mode, *hooks], cwd=cwd, check=True, timeout=120)
-            subprocess.run([gcc, "-fuse-ld=bfd", "-O2", "-fPIE", "-pie", "-Wl,--build-id=sha1",
-                            "-Wl,--gc-sections", *flags, *defines, "caller.c", "runtime.o", "probe.o",
-                            "-ldl", "-o", binary], cwd=cwd, check=True, timeout=90)
+            if musl:
+                subprocess.run([gcc, "-O2", "-fPIE", "-Dmain=run_probe", *defines, "-c", "caller.c"],
+                               cwd=cwd, check=True, timeout=90)
+                subprocess.run([*cmd, "--edition=2024", "--target=" + arm, "-Clinker=" + gcc,
+                                "-Clink-self-contained=yes", "-Ctarget-feature=+crt-static",
+                                "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=-Wl,--build-id=sha1",
+                                *["-Clink-arg=" + arg for arg in flags],
+                                "-Zpre-link-arg=caller.o", "-Zpre-link-arg=runtime.o",
+                                "-Zpre-link-arg=probe.o", "driver.rs", "-o", binary],
+                               cwd=cwd, check=True, timeout=180)
+                headers = subprocess.check_output(["readelf", "-lWd", binary], cwd=cwd, timeout=30)
+                if b"INTERP" in headers or b"NEEDED" in headers:
+                    raise SystemExit("Unexpected dynamic musl binary")
+            else:
+                subprocess.run([gcc, "-fuse-ld=bfd", "-O2", "-fPIE", "-pie", "-Wl,--build-id=sha1",
+                                "-Wl,--gc-sections", *flags, *defines, "caller.c", "runtime.o", "probe.o",
+                                "-ldl", "-o", binary], cwd=cwd, check=True, timeout=90)
             subprocess.run([*runner, binary], env=env, cwd=cwd, check=True, timeout=60)
             names = decoder["entry_names"](binary)
             expected = [(name, kind) for name, result in (("transfer", "tail"), ("active", "return"),
@@ -153,4 +173,6 @@ def main(compiler, plugin):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], Path(sys.argv[2]).resolve())
+    if sys.argv[3:] not in ([], ["--musl"]):
+        raise SystemExit("expected compiler plugin [--musl]")
+    main(sys.argv[1], Path(sys.argv[2]).resolve(), musl="--musl" in sys.argv[3:])
