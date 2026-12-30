@@ -1,16 +1,45 @@
-"""Check bfloat16 payloads, widening, and AAPCS64 argument/return locations."""
+"""Check bfloat16 payloads, widening, and AAPCS64 homogeneous record returns."""
 import argparse
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 
-LIB = """#![feature(f16b)]
+LIB = """#![feature(f16b, f16, f128, portable_simd)]
+use core::simd::Simd;
 use core::num::f16b;
 use std::hint::black_box;
 
 #[repr(C)]
 pub struct Triple(pub f16b, pub f16b, pub f16b);
+
+// Keep each definition in the library so that the independently
+// compiled caller must consume all the returned FP registers.
+#[repr(C)]
+pub struct Record<T, const N: usize>(pub [T; N]);
+macro_rules! returns {
+    ($ty:ty, $two:ident, $three:ident, $four:ident) => {
+        #[inline(never)]
+        pub extern "C" fn $two(_: $ty, _: $ty, c: $ty, d: $ty) -> Record<$ty, 2> {
+            Record([d, c])
+        }
+        #[inline(never)]
+        pub extern "C" fn $three(_: $ty, b: $ty, c: $ty, d: $ty) -> Record<$ty, 3> {
+            Record([d, c, b])
+        }
+        #[inline(never)]
+        pub extern "C" fn $four(a: $ty, b: $ty, c: $ty, d: $ty) -> Record<$ty, 4> {
+            Record([d, c, b, a])
+        }
+    };
+}
+returns!(f16, h2, h3, h4);
+returns!(f16b, b2, b3, b4);
+returns!(f32, s2, s3, s4);
+returns!(f64, d2, d3, d4);
+returns!(f128, q2, q3, q4);
+returns!(Simd<u32, 2>, v2, v3, v4);
+returns!(Simd<u32, 4>, w2, w3, w4);
 
 #[inline(never)]
 pub fn identity(value: f16b) -> f16b { black_box(value) }
@@ -32,12 +61,38 @@ pub extern "C" fn pick(
 }
 """
 
-MAIN = """#![feature(f16b)]
+MAIN = """#![feature(f16b, f16, f128, portable_simd)]
+use core::simd::Simd;
 use bf::{identity, pick, rotate, Triple};
 use core::num::f16b;
 use std::hint::black_box;
 
 fn main() {
+    macro_rules! check {
+        ($values:expr, $bits:expr, $two:ident, $three:ident, $four:ident) => {{
+            let [a, b, c, d] = black_box($values);
+            assert_eq!(bf::$two(a, b, c, d).0.map($bits), [d, c].map($bits));
+            assert_eq!(bf::$three(a, b, c, d).0.map($bits), [d, c, b].map($bits));
+            assert_eq!(bf::$four(a, b, c, d).0.map($bits), [d, c, b, a].map($bits));
+        }};
+    }
+    fn lanes<const N: usize>(bits: u128) -> Simd<u32, N> {
+        Simd::from_array(std::array::from_fn(|i| (bits >> (32 * i)) as u32))
+    }
+    for seed in 0..128u128 {
+        let bits: [u128; 4] = std::array::from_fn(|i| {
+            let n = seed * 4 + i as u128;
+            0x7fff8000000000007ff800007fc07e11 ^ n.wrapping_mul(0xda942042e4dd58b55851f42d4c957f2d)
+        });
+        check!(bits.map(|v| f16::from_bits(v as u16)), f16::to_bits, h2, h3, h4);
+        check!(bits.map(|v| f16b::from_bits(v as u16)), f16b::to_bits, b2, b3, b4);
+        check!(bits.map(|v| f32::from_bits(v as u32)), f32::to_bits, s2, s3, s4);
+        check!(bits.map(|v| f64::from_bits(v as u64)), f64::to_bits, d2, d3, d4);
+        check!(bits.map(f128::from_bits), f128::to_bits, q2, q3, q4);
+        check!(bits.map(lanes::<2>), Simd::<u32, 2>::to_array, v2, v3, v4);
+        check!(bits.map(lanes::<4>), Simd::<u32, 4>::to_array, w2, w3, w4);
+    }
+
     assert_eq!(core::mem::size_of::<Triple>(), 6);
     for bits in 0..=u16::MAX {
         let x = identity(f16b::from_bits(black_box(bits)));
@@ -89,7 +144,7 @@ def main(compiler, plugin, triple):
                     if musl and b"INTERP" in subprocess.check_output(["readelf", "-lW", "probe"], **opts):
                         raise SystemExit("expected a statically linked musl executable")
                     subprocess.run([*runner, "./probe"], check=True, **opts)
-                    print(f"{triple} bfloat16 O{level}: {caller} caller, {label} library passed")
+                    print(f"{triple} bfloat16 and record returns O{level}: {caller} caller, {label} library passed")
 
 
 if __name__ == "__main__":

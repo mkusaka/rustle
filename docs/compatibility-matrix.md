@@ -85,7 +85,10 @@ The probe checks the widened `f32` bit pattern and compares each value with
 zero. At optimization levels 0 and 3, the stock and Rustle backends
 each build callers and libraries in all four combinations. The calls
 cover Rust scalar arguments, the ninth C argument on the stack, and
-homogeneous triples in floating-point registers.
+homogeneous triples in floating-point registers. The linked test also
+returns records of two to four `f16`, bfloat16, `f32`, `f64`, `f128` or
+64- and 128-bit vector fields. Each build checks 2,688 returns across
+21 layouts, including 48- and 64-byte results passed in registers.
 
 The [ELF register probe](../tools/test-aarch64-elf-registers.py) runs
 object code in Unicorn at O0 and O3 for AArch64 Linux with glibc,
@@ -396,6 +399,7 @@ python3 tools/test-aarch64-va-quad.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-half.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-hfa.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-simd.py "$root/bin/rustc" "$plugin"
+python3 tools/test-aarch64-va-gnu.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-hfa-cross.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-forward.py "$root/bin/rustc" "$plugin"
 # GNU AArch64 binutils must be on PATH for the linked atomic probe.
@@ -473,6 +477,12 @@ The variadic SIMD probe checks named 64- and 128-bit vectors of `u8`,
 simulator. It reads the final vector and two unnamed scalars after
 one, seven, eight, nine or ten named vectors. Each target runs 180 LLVM
 controls and 360 mixed calls at each of O0 and O3.
+
+On AArch64 GNU/Linux, the GNU C receiver uses `va_arg` to read unnamed
+64- and 128-bit vectors of `u8`, `u32` and `f32`, plus records containing
+one to four `f128` fields. It checks the raw bytes and the following
+double and integer. LLVM and Rustle each compile 140 caller layouts at
+O0 and O3. Reading these records through Rust's `va_arg` remains untested.
 
 The cross-platform HFA probe checks named and unnamed records of
 one to four f32 or f64 fields. It compares every field's NaN payload
@@ -738,15 +748,16 @@ All four backend combinations at levels 0 and 3 give 4,160 calls. These
 tests compare the pinned compiler's ABI for SIMD types across Rust crates
 without assuming a stable C representation.
 
-The [GNU C variadic probe](../tools/test-riscv64-varargs-ffi.py) uses
-36 fixed prefixes to cross both register limits. It checks integer and
-floating-point pairs in either order, two doubles and a 16-byte-aligned
-pair. Rust reads a scalar tail beginning with a 128-bit integer and passes
-a cloned list to C. Separate calls pass anonymous records from Rust to C
-and forward a C list through a Rust variadic definition back to C.
-The latter uses C `va_arg` because Rust's `VaArgSafe` excludes records.
-The three paths run with LLVM and Rustle at levels 0 and 3, for 432
-checks under QEMU.
+The [GNU C variadic probe](../tools/test-riscv64-varargs-ffi.py) and
+its [AArch64 entry point](../tools/test-aarch64-varargs-ffi.py) use 81
+fixed prefixes to cross both register limits. They check mixed integer
+and floating-point pairs in either order, a 16-byte-aligned pair and
+homogeneous records of two to four `f32` or `f64` elements. Rust reads
+a scalar tail beginning with a 128-bit integer and passes a cloned list
+to C. Separate calls pass unnamed records from Rust to C and forward a
+C list through a Rust variadic definition back to C. The latter uses C
+`va_arg` because Rust's `VaArgSafe` excludes records. The three paths
+run with LLVM and Rustle at levels 0 and 3 for 972 checks per target.
 
 Run `tools/test-cross-ffi.sh "$plugin" riscv64` or substitute `aarch64`
 to compare Rust `f128` with GNU C `long double` in variadic calls. The

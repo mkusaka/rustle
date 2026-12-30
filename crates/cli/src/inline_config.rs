@@ -607,6 +607,7 @@ fn allowed(text: &str) -> bool {
             | "hint-msrv"
             | "checksum-freshness"
             | "fine-grain-locking"
+            | "mtime-on-use"
             | "rustc-unicode"
             | "embed-metadata"
             | "build-dir-new-layout"
@@ -1375,6 +1376,8 @@ mod tests {
             "build.fingerprint='mtime'",
             "unstable.rustc-unicode=true",
             "unstable.root-dir='../repo root'",
+            "unstable.mtime-on-use=true",
+            "unstable.mtime-on-use=false",
             "unstable.fine-grain-locking=true",
             "unstable.fine-grain-locking=false",
             "unstable.checksum-freshness=true",
@@ -1526,6 +1529,7 @@ mod tests {
             "unstable.rustc-unicode='true'",
             "unstable.root-dir=''",
             "unstable.root-dir=false",
+            "unstable.mtime-on-use=1",
             "unstable.fine-grain-locking=1",
             "unstable.checksum-freshness='true'",
             "unstable.hint-msrv=1",

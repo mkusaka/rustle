@@ -764,11 +764,20 @@ Inline paths require a nonempty quoted string
 without embedded quotes or backslashes. Rustle keeps a separate `rustle`
 subdirectory under each root. Changing either root selects a new cache.
 
+When a build script launches Cargo for a helper package, give the helper
+its own `--target-dir`. For Cranelift builds, runs and tests, Rustle passes
+both isolated cache paths to the outer Cargo command. The helper inherits
+the compiler wrappers, without waiting for the outer cache lock.
+
 For concurrent builds sharing a cache, use
 `cargo +rustle -Zfine-grain-locking build` or
 `cargo rustle build --config unstable.fine-grain-locking=true`.
 The pinned Cargo creates per-unit locks in the intermediate build directory.
 Cargo still coordinates writes to the final artifact directory.
+
+If cache cleanup relies on last use, run `cargo +rustle -Zmtime-on-use build`
+or set `mtime-on-use = true` in `[unstable]`. Cargo updates the fingerprint's
+modification time when it reuses a fresh unit without recompiling it.
 
 ## Checking code
 

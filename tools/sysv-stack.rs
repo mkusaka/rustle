@@ -516,6 +516,12 @@ fn aarch64_hva<'tcx>(
         && crate::rustle_aarch64_fp_abi(tcx.sess)
 }
 
+// GNU/Linux va_arg uses the ordinary AAPCS64 bank for direct short
+// vectors and homogeneous quad records even in the unnamed suffix.
+fn aarch64_gnu_varargs(tcx: TyCtxt<'_>) -> bool {
+    tcx.sess.opts.target_triple.to_string() == "aarch64-unknown-linux-gnu"
+}
+
 fn aarch64_hfa_fixes<'tcx>(
     tcx: TyCtxt<'tcx>,
     abi: &FnAbi<'tcx, Ty<'tcx>>,
@@ -538,7 +544,8 @@ fn aarch64_hfa_fixes<'tcx>(
         }
         let fixed = !abi.c_variadic || ordinal < abi.fixed_count as usize;
         let half = fixed && aarch64_half_hfa(tcx, arg, &params);
-        let wide = fixed && (aarch64_quad_hfa(tcx, arg, &params) || aarch64_hva(tcx, arg, &params));
+        let wide = (fixed && aarch64_hva(tcx, arg, &params))
+            || (aarch64_quad_hfa(tcx, arg, &params) && (fixed || aarch64_gnu_varargs(tcx)));
         let hfa = matches!(arg.mode, PassMode::Cast { .. })
             && (half || wide || aarch64_hfa_params(&params));
         // Apple passes all unnamed fields on the stack via integer

@@ -68,9 +68,9 @@ impl Copy for V128 {}
 
 
 def check_unnamed(compiler, plugin, target):
-    # A named record may contribute vector parameter carriers.
-    # A direct vector or an unnamed record still needs a separate ABI.
-    kinds = ("Vector", "Record", "Quad")
+    # GNU C receivers cover direct vectors and quad records separately.
+    # Keep rejecting unnamed homogeneous vector aggregates everywhere.
+    kinds = ("Record",) if target == "aarch64-unknown-linux-gnu" else ("Vector", "Record", "Quad")
     if target.startswith("aarch64-apple-"):
         kinds += ("f128",)
     for ty in kinds:
@@ -99,7 +99,7 @@ def main(compiler, plugin):
     wide = ("aarch64-unknown-linux-gnu", "aarch64-unknown-freebsd")
     apple = ("aarch64-apple-darwin", "aarch64-apple-ios-sim")
     for target in (*apple, *wide, "aarch64-unknown-linux-musl"):
-        if target in (apple[0], wide[0]):
+        if target in (apple[0], *wide):
             check_unnamed(compiler, plugin, target)
         kinds = ("f16", "BFloat", "f128", "V64", "V128")
         if target in wide:

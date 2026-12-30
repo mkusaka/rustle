@@ -2410,8 +2410,6 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
         .env("RUSTLE_MODE", mode)
         .env("RUSTLE_BUILTIN_DRIVER", "1")
         .env("RUSTLE_BACKEND", &backend)
-        .env("CARGO_TARGET_DIR", &out)
-        .env("CARGO_BUILD_BUILD_DIR", &build_out)
         .env("RUSTLE_HOSTED", mode_hosted);
     if !hosted {
         cmd.env("CARGO_PROFILE_RELEASE_PANIC", "abort")
@@ -2465,6 +2463,18 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
         {
             cmd.arg(arg);
         }
+    }
+    // Build scripts can invoke Cargo for another manifest. Inheriting
+    // our build directory deadlocks even a child with its own --target-dir.
+    if clif && !matches!(action, "nextest" | "report" | "package") {
+        cmd.arg("--target-dir").arg(&out);
+        cmd.arg(format!(
+            "--config=build.build-dir={}",
+            serde_json::to_string(&build_out)?
+        ));
+    } else {
+        cmd.env("CARGO_TARGET_DIR", &out)
+            .env("CARGO_BUILD_BUILD_DIR", &build_out);
     }
     // Reports read the same isolated Cargo directories as the build.
     // Cargo report does not accept a compiler target argument.

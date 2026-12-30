@@ -549,7 +549,7 @@ def inline_config_allowed(text, *, targets_only=False):
                "target-applies-to-host", "unstable.any-build-script-metadata", "unstable.dual-proc-macros",
                "unstable.embed-metadata", "unstable.build-dir-new-layout", "unstable.panic-abort-tests",
                "unstable.checksum-freshness", "unstable.fine-grain-locking", "unstable.hint-msrv",
-               "unstable.rustc-unicode",
+               "unstable.rustc-unicode", "unstable.mtime-on-use",
                "unstable.build-analysis", "unstable.mem-stats", "unstable.section-timings",
                "unstable.binary-dep-depinfo", "unstable.rustdoc-depinfo", "unstable.rustdoc-scrape-examples",
                "unstable.rustdoc-mergeable-info", "unstable.rustdoc-map") or manifest_setting(key):
@@ -2604,8 +2604,15 @@ def plan(command, args, env, watch_inputs=None, config_files=None, workspace=Non
     if requested == "cranelift" and "RUSTLE_RUSTC_PROXY" in env:
         # Build scripts may invoke $RUSTC without Cargo's outer wrapper.
         env["RUSTC"] = env["RUSTLE_RUSTC_PROXY"]
-    env.update(CARGO_TARGET_DIR=out, CARGO_BUILD_BUILD_DIR=build_out,
-               RUSTC_WRAPPER=str(wrapper_path), RUSTLE_WRAPPING="1")
+    # Scope isolated caches to this Cargo invocation. A nested Cargo in a
+    # build script must never inherit the outer build directory lock.
+    if requested == "cranelift" and command not in ("clippy", "nextest", "report", "package", "install"):
+        flags.extend(["--target-dir", out, "--config=build.build-dir=" + json.dumps(build_out, ensure_ascii=False)])
+    else:
+        env.update(CARGO_TARGET_DIR=out, CARGO_BUILD_BUILD_DIR=build_out)
+    if workspace is not None:
+        workspace.update(output=Path(out), build=Path(build_out))
+    env.update(RUSTC_WRAPPER=str(wrapper_path), RUSTLE_WRAPPING="1")
     if command == "clippy":
         env["CARGO"] = cargo
         if clippy_fix:
@@ -2723,7 +2730,7 @@ def watch(cmd, root, excludes, env, inputs, config_files, workspace):
                     try:
                         while child.poll() is None:
                             time.sleep(0.1)
-                            if snapshot() != previous and running_application(Path(f"/proc/{child.pid}"), env["CARGO_TARGET_DIR"]):
+                            if snapshot() != previous and running_application(Path(f"/proc/{child.pid}"), workspace["output"]):
                                 child.kill()
                                 break
                     finally:
@@ -2835,8 +2842,8 @@ def main(args):
         current = env.copy()
         inputs, config_files, workspace = set(), {}, {}
         cmd, root, target = plan(command, rest, current, inputs, config_files, workspace)
-        build = Path(current["CARGO_BUILD_BUILD_DIR"])
-        excludes = {target, Path(current["CARGO_TARGET_DIR"]), build.parent, build}
+        build = workspace["build"]
+        excludes = {target, workspace["output"], build.parent, build}
         watch(cmd, root, excludes, current, inputs, config_files, workspace)
 
 

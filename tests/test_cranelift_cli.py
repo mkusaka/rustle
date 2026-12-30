@@ -52,6 +52,12 @@ class WorkspaceSelection(unittest.TestCase):
         self.assertFalse(allowed("unstable.root-dir=''"))
         self.assertFalse(allowed("unstable.root-dir=false"))
 
+    def test_cache_settings(self):
+        allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
+        self.assertTrue(allowed("unstable.mtime-on-use=true"))
+        self.assertTrue(allowed("unstable.mtime-on-use=false"))
+        self.assertFalse(allowed("unstable.mtime-on-use=1"))
+
     def test_fine_grain_locking_setting(self):
         allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
         self.assertTrue(allowed("unstable.fine-grain-locking=true"))
@@ -839,6 +845,37 @@ fn main() {
             with self.subTest(python=item):
                 result = self.invoke("run", "--target-dir", "build-" + item, *args, RUSTLE_PYTHON=item)
                 self.assertEqual(result.stdout.strip(), "42")
+
+    def test_build_script_nested_cargo(self):
+        self.require_clif()
+        helper = self.root / "helper"
+        (helper / "src").mkdir(parents=True)
+        (helper / "Cargo.toml").write_text('[package]\nname="helper"\nversion="0.1.0"\nedition="2021"\n')
+        (helper / "src/main.rs").write_text('fn main(){ println!("{}", std::env::consts::ARCH); }')
+        (self.root / "build.rs").write_text("""
+use std::{env, process::Command};
+fn main() {
+    // Reject a leaked lock before the child can block on it.
+    assert!(env::var_os("CARGO_BUILD_BUILD_DIR").is_none());
+    assert!(env::var_os("CARGO_TARGET_DIR").is_none());
+    let target = env::var("TARGET").unwrap();
+    let child = Command::new(env::var_os("CARGO").unwrap())
+        .args(["run", "--offline", "--manifest-path", "helper/Cargo.toml",
+               "--target-dir", "helper/cache", "--target", &target])
+        .output().unwrap();
+    assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stderr));
+    println!("cargo:rustc-env=HELPER_ARCH={}", String::from_utf8(child.stdout).unwrap().trim());
+}
+""")
+        (self.root / "src/main.rs").write_text(
+            'fn main() { assert_eq!(env!("HELPER_ARCH"), std::env::consts::ARCH); println!("ok"); }')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                result = self.invoke("run", "--target-dir", "outer " + item,
+                                     "--config=build.build-dir='intermediate " + item + "'", RUSTLE_PYTHON=item)
+                self.assertEqual(result.stdout.strip(), "ok")
+                self.assertTrue(any((helper / "cache").rglob("debug/helper")))
+                shutil.rmtree(helper / "cache")
 
     def test_build_script_linked_c_main(self):
         self.require_clif()
@@ -1681,6 +1718,29 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
         rejected = self.invoke("test", "--doc", ok=False,
                                RUSTDOCFLAGS="-Zunstable-options --doctest-build-arg=-Zcodegen-backend=other")
         self.assertTrue("conflicting backend or linker" in rejected.stderr)
+
+    def test_mtime_on_use(self):
+        self.require_clif()
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                output = self.root / ("cache-" + item)
+
+                def check(enabled):
+                    result = self.invoke("check", "--target-dir", str(output), "--message-format=json",
+                                         "--config=unstable.mtime-on-use=" + enabled, RUSTLE_PYTHON=item)
+                    event, = [row for line in result.stdout.splitlines()
+                              if (row := json.loads(line))["reason"] == "compiler-artifact"]
+                    return event["fresh"]
+
+                self.assertFalse(check("false"))
+                stamp, = output.rglob("fingerprint/bin-clif_app")
+                # Simulate an old cache entry without waiting for the filesystem clock.
+                os.utime(stamp, (1_000_000_000, 1_000_000_000))
+                before = stamp.stat().st_mtime_ns
+                self.assertTrue(check("false"))
+                self.assertEqual(stamp.stat().st_mtime_ns, before)
+                self.assertTrue(check("true"))
+                self.assertGreater(stamp.stat().st_mtime_ns, before)
 
     def test_split_build_directory(self):
         self.env.pop("RUSTLE_MIR_ADAPTER", None)

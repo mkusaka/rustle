@@ -1,4 +1,4 @@
-"""Cross GNU C and Rust LP64D varargs with fixed and anonymous aggregate pairs."""
+"""Check fixed and unnamed records in GNU C and Rust LP64D and AAPCS64 variadic calls."""
 import os
 from pathlib import Path
 import subprocess
@@ -7,10 +7,22 @@ import tempfile
 
 RECORDS = {
     "IF": ("u64", "f64"), "FI": ("f64", "u64"), "FF": ("f64", "f64"),
-    "Aligned": ("u64", "f64"),
+    "Aligned": ("u64", "f64"), "Singles": ("f32", "f32"),
+    "Singles3": ("f32",) * 3, "Doubles3": ("f64",) * 3,
+    "Singles4": ("f32",) * 4, "Doubles4": ("f64",) * 4,
 }
-C_TYPES = {"u64": "uint64_t", "f64": "double"}
+C_TYPES = {"u64": "uint64_t", "f64": "double", "f32": "float"}
 PREFIXES = [(0, 0), (5, 6), (6, 7), (7, 6), (7, 7), (7, 8), (8, 7), (8, 8), (9, 9)]
+
+
+def make_value(ty, seed, c=False):
+    values = [str(seed + 26 * i) + ("" if c else f" as {t}") for i, t in enumerate(RECORDS[ty])]
+    fields = ", ".join(values)
+    return f"({ty}){{{fields}}}" if c else f"{ty}({fields})"
+
+
+def check_value(ty, name, seed):
+    return " && ".join(f"{name}.m{i} == {seed + 26*i}" for i in range(len(RECORDS[ty])))
 
 
 def fixture():
@@ -20,20 +32,21 @@ def fixture():
 typedef unsigned __int128 Wide;
 #define WIDE (((Wide)0xfedcba9876543210ULL << 64) | 0x123456789abcdefULL)''']
     main = ['fn main() { unsafe {']
-    for ty, (a, b) in RECORDS.items():
+    for ty, fields in RECORDS.items():
         attr = ", align(16)" if ty == "Aligned" else ""
         cattr = " __attribute__((aligned(16)))" if ty == "Aligned" else ""
         rust.append(f'''#[repr(C{attr})]
 #[derive(Copy, Clone, PartialEq)]
-struct {ty}({a}, {b});''')
-        c.append(f'typedef struct{cattr} {{ {C_TYPES[a]} a; {C_TYPES[b]} b; }} {ty};')
+struct {ty}({", ".join(fields)});''')
+        members = ' '.join(f'{C_TYPES[t]} m{i};' for i, t in enumerate(fields))
+        c.append(f'typedef struct{cattr} {{ {members} }} {ty};')
     rust.append('unsafe extern "C" { fn check_copy(ap: VaList<\'_>) -> u64; }')
     c.append('''uint64_t check_copy(va_list ap) {
     return va_arg(ap, Wide) == WIDE && va_arg(ap, double) == 0.75
         && va_arg(ap, uint64_t) == 0x1122334455667788ULL && va_arg(ap, int) == -37;
 }''')
     cases = 0
-    for ty, (a, b) in RECORDS.items():
+    for ty in RECORDS:
         for gp, fp in PREFIXES:
             name = f"{ty.lower()}_{gp}_{fp}"
             names = [f"i{i}" for i in range(gp)] + [f"f{i}" for i in range(fp)]
@@ -41,18 +54,17 @@ struct {ty}({a}, {b});''')
             vals = [str(i+1) for i in range(gp)] + [f"{i}.25" for i in range(fp)]
             rsig = ", ".join([f"{n}: {t}" for n, t in zip(names, types)] + [f"fixed: {ty}"])
             csig = ", ".join([f"{C_TYPES[t]} {n}" for n, t in zip(names, types)] + [f"{ty} fixed"])
-            rargs = ", ".join(vals + [f"{ty}(27 as {a}, 18 as {b})"])
-            cargs = ", ".join(vals + [f"({ty}){{27, 18}}"])
+            rargs = ", ".join(vals + [make_value(ty, 27)])
+            cargs = ", ".join(vals + [make_value(ty, 27, c=True)])
             checks = [f"{n} == {v}" for n, v in zip(names, vals)]
-            rc = ' && '.join(checks + [f'fixed == {ty}(27 as {a}, 18 as {b})'])
-            cc = ' && '.join(checks + ['fixed.a == 27', 'fixed.b == 18'])
+            rc = ' && '.join(checks + [f'fixed == {make_value(ty, 27)}'])
+            cc = ' && '.join(checks + [check_value(ty, 'fixed', 27)])
             # Change the first anonymous aggregate so each shape sees the register boundary.
             order = [ty] + [other for other in RECORDS if other != ty]
-            extra = ', '.join(f'{t}({i+31} as {RECORDS[t][0]}, {i+57} as {RECORDS[t][1]})'
-                              for i, t in enumerate(order))
-            cextra = ', '.join(f'({t}){{{i+31}, {i+57}}}' for i, t in enumerate(order))
+            extra = ', '.join(make_value(t, i+31) for i, t in enumerate(order))
+            cextra = ', '.join(make_value(t, i+31, c=True) for i, t in enumerate(order))
             reads = '\n'.join(f'    {t} v{i} = va_arg(ap, {t});' for i, t in enumerate(order))
-            valid = ' && '.join(f'v{i}.a == {i+31} && v{i}.b == {i+57}' for i in range(len(order)))
+            valid = ' && '.join(check_value(t, f'v{i}', i+31) for i, t in enumerate(order))
             c.append(f'''extern uint64_t rust_{name}({csig}, ...);
 extern uint64_t bridge_{name}({csig}, ...);
 uint64_t send_{name}(void) {{
@@ -102,11 +114,11 @@ unsafe extern "C" fn rust_{name}({rsig}, mut ap: ...) -> u64 {{
     return '\n'.join(rust + main), '\n'.join(c), cases
 
 
-def main(compiler, plugin):
-    target = "riscv64gc-unknown-linux-gnu"
+def main(compiler, plugin, arch):
+    target = {"riscv64": "riscv64gc-unknown-linux-gnu", "aarch64": "aarch64-unknown-linux-gnu"}[arch]
     native = f"host: {target}" in subprocess.check_output([compiler, "-vV"], text=True, timeout=60)
-    gcc = "gcc" if native else "riscv64-linux-gnu-gcc"
-    runner = [] if native else ["qemu-riscv64", "-L", os.getenv("QEMU_LD_PREFIX", "/usr/riscv64-linux-gnu")]
+    gcc = "gcc" if native else f"{arch}-linux-gnu-gcc"
+    runner = [] if native else [f"qemu-{arch}", "-L", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
     rust, c, count = fixture()
     with tempfile.TemporaryDirectory() as tmp:
         def run(*cmd):
@@ -121,8 +133,8 @@ def main(compiler, plugin):
                     f"-Zcodegen-backend={backend}", f"-Copt-level={level}", "-Ccodegen-units=1",
                     "-Clink-arg=ffi.o", "-Clink-arg=-lc", "main.rs", "-o", "probe")
                 run(*runner, "./probe")
-                print(f"RV64 O{level} {label} and GCC passed {count} cases each for C to Rust, forwarded records and Rust to C", flush=True)
+                print(f"{arch} O{level} {label} and GCC passed {count} cases each for C to Rust, forwarded records and Rust to C", flush=True)
 
 
 if __name__ == "__main__":
-    main(*(Path(p).resolve(strict=True) for p in sys.argv[1:]))
+    main(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve(strict=True), "riscv64")

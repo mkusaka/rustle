@@ -462,11 +462,18 @@ class WrapperTests(unittest.TestCase):
                 cmd, _, _ = API["plan"](action, [*sub, *prefix, *child], env)
                 split = cmd.index("--")
                 self.assertEqual(cmd[split:], child)
-                self.assertNotIn("--target-dir", cmd[:split])
                 self.assertNotIn("--config=build.build-dir='intermediate'", cmd[:split])
-                self.assertTrue(Path(env["CARGO_TARGET_DIR"]).is_relative_to(Path("caller/rustle").resolve()))
-                self.assertTrue(Path(env["CARGO_BUILD_BUILD_DIR"]).is_relative_to(
-                    Path("intermediate/rustle").resolve()))
+                if action == "nextest":
+                    self.assertNotIn("--target-dir", cmd[:split])
+                    target, build = env["CARGO_TARGET_DIR"], env["CARGO_BUILD_BUILD_DIR"]
+                else:
+                    self.assertNotIn("CARGO_TARGET_DIR", env)
+                    self.assertNotIn("CARGO_BUILD_BUILD_DIR", env)
+                    target = cmd[cmd[:split].index("--target-dir") + 1]
+                    build, = [json.loads(arg.split("=", 2)[2]) for arg in cmd[:split]
+                              if arg.startswith("--config=build.build-dir=")]
+                self.assertTrue(Path(target).is_relative_to(Path("caller/rustle").resolve()))
+                self.assertTrue(Path(build).is_relative_to(Path("intermediate/rustle").resolve()))
 
     def test_directory_precedes_project_selection(self):
         class Forwarded(Exception):
