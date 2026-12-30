@@ -1603,7 +1603,44 @@ def target_directory(flags):
     return (directories[0] or ".") if directories else None
 
 
-def cargo_globals(args, *, changed=False):
+def build_alias(name, directory):
+    # Ask Cargo only for one setting. Alias discovery precedes explicit
+    # --config overrides, which are validated by the normal build path.
+    import json
+    import subprocess
+
+    cargo = os.environ.get("CARGO") or "cargo"
+    seen = set()
+    flags = []
+    while True:
+        if len(seen) >= 8 or name in seen:
+            raise Error("recursive or excessive Cargo alias expansion")
+        seen.add(name)
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", name) or name in (
+                "add", "remove", "rm", "new", "init", "update", "clean", "install", "uninstall",
+                "fix", "publish", "package", "rustc", "rustdoc", "clippy", "nextest", "rustle",
+                "config", "metadata", "tree", "vendor", "fetch", "report", "watch"):
+            raise Error("unsupported Rustle command or alias")
+        result = subprocess.run([cargo, "config", "get", "-Zunstable-options", "--offline",
+                                 "--format=json", "alias." + name], capture_output=True, cwd=directory)
+        if result.returncode:
+            raise Error("unsupported Rustle command or alias")
+        value = json.loads(result.stdout).get("alias", {}).get(name)
+        if isinstance(value, str):
+            value = value.split()
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise Error("invalid Cargo alias")
+        index = next((i for i, item in enumerate(value) if item not in (
+            "--locked", "--offline", "--frozen", "--quiet", "-q", "--verbose", "-v", "-vv")), None)
+        if index is None:
+            raise Error("missing Cargo alias command")
+        name = value.pop(index)
+        flags = value + flags
+        if name in ("build", "b", "check", "c", "doc", "d", "test", "t", "run", "r", "bench"):
+            return [name, *flags]
+
+
+def cargo_globals(args, *, changed=None):
     # Move only the subcommand. Leave program arguments after it intact.
     flags = enumerate(args)
     for index, arg in flags:
@@ -1632,7 +1669,7 @@ def cargo_globals(args, *, changed=False):
             del args[index:index + (2 if arg == "-C" else 1)]
             if not args:
                 raise DirectoryError("Cargo -C requires -Zunstable-options")
-            cargo_globals(args, changed=True)
+            cargo_globals(args, changed=directory)
             return directory
         if arg.startswith(("--config=", "--color=", "-Z")) or re.fullmatch(r"-v+", arg):
             continue
@@ -1640,12 +1677,13 @@ def cargo_globals(args, *, changed=False):
         if changed and arg in ("b", "c", "d", "r", "t", "rm") and not manifest_opt_in(
                 args[:index], "unstable-options"):
             raise DirectoryError("Cargo -C requires -Zunstable-options before an alias")
-        if index and arg in ("b", "build", "c", "check", "clippy", "d", "doc", "r", "run",
+        if arg in ("b", "build", "c", "check", "clippy", "d", "doc", "r", "run",
                              "t", "test", "bench", "rustc", "rustdoc", "fix", "install", "package",
                              "report", "watch", "metadata", "locate-project", "tree", "pkgid", "vendor",
                              "fetch", "generate-lockfile", "info", "config", "read-manifest",
                              "verify-project", "new", "init", "add", "remove", "rm", "update", "uninstall"):
-            args.insert(0, args.pop(index))
+            if index:
+                args.insert(0, args.pop(index))
         elif index and arg == "nextest":
             pos = nextest_position(args[index + 1:])
             if pos is None:
@@ -1661,6 +1699,11 @@ def cargo_globals(args, *, changed=False):
                 else:
                     routed.append(flag)
             args[:end] = routed
+        elif not arg.startswith("-") and arg not in ("doctor", "daemon", "nextest", "help"):
+            if changed and not manifest_opt_in(args[:index], "unstable-options"):
+                raise DirectoryError("Cargo -C requires -Zunstable-options before an alias")
+            args[index:index + 1] = build_alias(arg, changed)
+            args.insert(0, args.pop(index))
         return
 
 

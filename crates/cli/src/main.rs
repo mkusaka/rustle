@@ -1119,6 +1119,123 @@ impl std::fmt::Display for DirectoryError {
 
 impl std::error::Error for DirectoryError {}
 
+// Query only Cargo's built-in config command. Never invoke an alias or an
+// external subcommand through Cargo. Explicit --config overrides are applied
+// after alias discovery and still pass through the normal build checks.
+fn build_alias(name: &str, directory: Option<&OsStr>) -> Result<Vec<OsString>> {
+    resolve_alias(name, |name| {
+        let mut cmd = query_cargo()?;
+        if let Some(dir) = directory {
+            cmd.current_dir(dir);
+        }
+        let result = cmd
+            .args([
+                "config",
+                "get",
+                "-Zunstable-options",
+                "--offline",
+                "--format=json",
+            ])
+            .arg(format!("alias.{name}"))
+            .output()?;
+        if !result.status.success() {
+            return Err("unsupported Rustle command or alias".into());
+        }
+        let data: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+        data.get("alias")
+            .and_then(|aliases| aliases.get(name))
+            .cloned()
+            .ok_or_else(|| "invalid Cargo alias".into())
+    })
+}
+
+fn resolve_alias(
+    name: &str,
+    mut lookup: impl FnMut(&str) -> Result<serde_json::Value>,
+) -> Result<Vec<OsString>> {
+    let mut next = name.to_owned();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut flags: Vec<OsString> = Vec::new();
+    loop {
+        if seen.len() >= 8 || !seen.insert(next.clone()) {
+            return Err("recursive or excessive Cargo alias expansion".into());
+        }
+        if next.is_empty()
+            || next.starts_with('-')
+            || !next
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            || matches!(
+                next.as_str(),
+                "add"
+                    | "remove"
+                    | "rm"
+                    | "new"
+                    | "init"
+                    | "update"
+                    | "clean"
+                    | "install"
+                    | "uninstall"
+                    | "fix"
+                    | "publish"
+                    | "package"
+                    | "rustc"
+                    | "rustdoc"
+                    | "clippy"
+                    | "nextest"
+                    | "rustle"
+                    | "config"
+                    | "metadata"
+                    | "tree"
+                    | "vendor"
+                    | "fetch"
+                    | "report"
+                    | "watch"
+            )
+        {
+            return Err("unsupported Rustle command or alias".into());
+        }
+        let value = lookup(&next)?;
+        let words: Vec<&str> = match &value {
+            serde_json::Value::String(s) => s.split_whitespace().collect(),
+            serde_json::Value::Array(items) => items
+                .iter()
+                .map(serde_json::Value::as_str)
+                .collect::<Option<_>>()
+                .ok_or("invalid Cargo alias")?,
+            _ => return Err("invalid Cargo alias".into()),
+        };
+        let index = words
+            .iter()
+            .position(|s| {
+                !matches!(
+                    *s,
+                    "--locked"
+                        | "--offline"
+                        | "--frozen"
+                        | "--quiet"
+                        | "-q"
+                        | "--verbose"
+                        | "-v"
+                        | "-vv"
+                )
+            })
+            .ok_or("missing Cargo alias command")?;
+        let mut expanded = words.iter().map(OsString::from).collect::<Vec<_>>();
+        expanded.remove(index);
+        expanded.extend(flags);
+        flags = expanded;
+        match words[index] {
+            action @ ("build" | "b" | "check" | "c" | "doc" | "d" | "test" | "t" | "run" | "r"
+            | "bench") => {
+                flags.insert(0, action.into());
+                return Ok(flags);
+            }
+            nested => next = nested.to_owned(),
+        }
+    }
+}
+
 // Cargo accepts global flags before the subcommand. Move only that action
 // so option values and the full argument tail keep their original order.
 fn cargo_globals(args: &mut Vec<OsString>) -> Result<Option<OsString>> {
@@ -1217,6 +1334,21 @@ fn cargo_globals(args: &mut Vec<OsString>) -> Result<Option<OsString>> {
                     }
                 }
                 args.splice(offset..=end, routed);
+                return Ok(directory);
+            }
+            "doctor" | "daemon" | "nextest" | "help" => return Ok(directory),
+            _ if !arg.starts_with('-') => {
+                if directory.is_some()
+                    && !manifest_opt_in(&utf8_args(&args[offset..index])?, "unstable-options")
+                {
+                    return Err(DirectoryError(
+                        "Cargo -C requires -Zunstable-options before an alias",
+                    )
+                    .into());
+                }
+                let expanded = build_alias(arg, directory.as_deref())?;
+                args.splice(index..=index, expanded);
+                args[offset..=index].rotate_right(1);
                 return Ok(directory);
             }
             _ => return Ok(directory),
@@ -2395,6 +2527,31 @@ mod tests {
             ]
             .map(std::ffi::OsString::from)
         );
+    }
+
+    #[test]
+    fn build_alias_arguments() {
+        let aliases = serde_json::json!({
+            "ci": "unit --locked",
+            "unit": ["t", "--manifest-path", "some app/Cargo.toml"],
+            "child": ["run", "--", "--frozen", "two words"],
+            "nested": "nested --more",
+            "danger": "fix --allow-no-vcs",
+            "plus": "+nightly test"
+        });
+        let parse = |name| super::resolve_alias(name, |key| Ok(aliases[key].clone()));
+        assert_eq!(
+            parse("ci").unwrap(),
+            ["t", "--manifest-path", "some app/Cargo.toml", "--locked"]
+                .map(std::ffi::OsString::from)
+        );
+        assert_eq!(
+            parse("child").unwrap(),
+            ["run", "--", "--frozen", "two words"].map(std::ffi::OsString::from)
+        );
+        for name in ["missing", "nested", "danger", "plus"] {
+            assert!(parse(name).is_err());
+        }
     }
 
     #[test]

@@ -92,8 +92,11 @@ fi
 if [[ -n $directory ]]; then
     # Cargo validates -C before expanding an alias. Only canonical
     # subcommands accept a later opt-in before the argument delimiter.
-    late=true
-    case "${1:-}" in b|c|d|r|t|rm) late=false ;; esac
+    late=false
+    case "${1:-}" in
+        build|check|fix|clippy|doc|run|test|watch|bench|install|package|report|rustc|rustdoc|nextest|new|init|add|remove|update|uninstall|metadata|locate-project|tree|fetch|vendor|generate-lockfile|pkgid|info|config|read-manifest|verify-project|clean)
+            late=true ;;
+    esac
     running=false
     case "${1:-}" in run|rustc|rustdoc) running=true ;; esac
     value=
@@ -220,6 +223,11 @@ case "${1:-}" in
         fi
         exec "$product/cargo-rustle" rustle "${action[@]}" "${globals[@]}" "$@" ;;
     *)
+        # Only Rustle can resolve a custom build alias. Never try an
+        # unrecognized command through host Cargo or its external plugins.
+        if [[ $script != true && ${1:-} =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]]; then
+            exec "$product/cargo-rustle" rustle "${globals[@]}" "$@"
+        fi
         echo 'Unsupported Rustle subcommand or global option.' >&2
         exit 2 ;;
 esac

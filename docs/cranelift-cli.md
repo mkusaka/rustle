@@ -85,6 +85,36 @@ cargo rustle r -p runner
 cargo rustle t --workspace --exclude server
 ```
 
+### Workspace build aliases
+
+On nightly Cargo and Ohm, Rustle reads custom aliases from the configuration
+that applies in the invocation directory. Use `-C` with `-Zunstable-options`
+to select a different directory. A member's configuration applies when
+running there. Merely passing `--manifest-path` does not change the lookup
+directory.
+
+For example, a workspace can put these aliases in `.cargo/config.toml`.
+
+```toml
+[alias]
+ci-unit = ["test", "--workspace", "--locked"]
+ci-all = "ci-unit --all-features"
+```
+
+Run `cargo +rustle ci-all --frozen` or
+`cargo +ohm rustle ci-all --frozen` with the matching installation.
+Specify the toolchain immediately after `cargo`. Cargo passes alias arguments
+before arguments written on the command line. Arrays keep spaces inside a
+single argument. A string is split on whitespace.
+
+Rustle resolves up to eight aliases via Cargo's read-only `config get` command.
+The final command must be `build`, `check`, `doc`, `run`, `test`, `bench` or a
+corresponding built-in abbreviation. Rustle handles compilation, including
+its usual backend and configuration checks. Cycles, external commands and
+aliases for project edits are rejected. Define aliases in Cargo configuration
+files or `CARGO_ALIAS_*` variables. Command-line `--config` overrides are
+processed after alias lookup.
+
 ## What Cargo runs
 
 * The Rustle plugin handles target code, including dependencies and test

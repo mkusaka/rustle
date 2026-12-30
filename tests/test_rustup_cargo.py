@@ -245,8 +245,14 @@ class RustupCargo(unittest.TestCase):
                 self.assertNotIn(missing, result.stderr)
                 self.assertFalse(result.stdout)
 
+    def test_unrecognized_names_go_only_to_rustle(self):
+        self.assertEqual(self.invoke("--offline", "unknown"),
+                         ["cargo-rustle", "rustle", "--offline", "unknown"])
+        self.assertEqual(self.invoke("ci-run", "--locked", "--", "--frozen"),
+                         ["cargo-rustle", "rustle", "ci-run", "--locked", "--", "--frozen"])
+
     def test_no_fallback(self):
-        for args in (("--config",), ("--offline", "unknown"), ("--unknown", "build"),
+        for args in (("--config",), ("--unknown", "build"),
                      ("-Zscript", "tool"), ("-Zscript", "./Cargo.toml"),
                      ("tool.rs",),
                      ("-Z",), ("-Z", "unknown", "run"), ("-Zbuild-std-other", "check")):

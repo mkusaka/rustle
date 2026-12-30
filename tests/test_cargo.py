@@ -219,6 +219,33 @@ class WrapperTests(unittest.TestCase):
                         change.assert_called_once_with(".")
                         change.reset_mock()
 
+    def test_build_aliases_stay_in_rustle(self):
+        aliases = {"unit": ["t", "--manifest-path", "some app/Cargo.toml"],
+                   "ci": "unit --locked", "start": ["run", "--", "--frozen", "some text"],
+                   "loop": "again", "again": "loop", "tool": "+nightly test",
+                   "edit": "fix --allow-no-vcs", "foreign": "!other", "empty": []}
+
+        def query(argv, *, capture_output, cwd):
+            self.assertEqual(argv[:-1], ["cargo", "config", "get", "-Zunstable-options",
+                                         "--offline", "--format=json"])
+            key = argv[-1].removeprefix("alias.")
+            self.assertTrue(capture_output)
+            self.assertEqual(cwd, "project")
+            return subprocess.CompletedProcess(argv, int(key not in aliases),
+                                               json.dumps({"alias": {key: aliases.get(key)}}))
+
+        with patch.dict(os.environ, {"CARGO": "cargo"}, clear=True), patch("subprocess.run", query):
+            args = ["-Cproject", "-Zunstable-options", "--offline", "ci", "--frozen", "--", "-q"]
+            self.assertEqual(API["cargo_globals"](args), "project")
+            self.assertEqual(args, ["t", "-Zunstable-options", "--offline", "--manifest-path",
+                                    "some app/Cargo.toml", "--locked", "--frozen", "--", "-q"])
+            args = ["-Cproject", "-Zunstable-options", "start", "--locked"]
+            API["cargo_globals"](args)
+            self.assertEqual(args, ["run", "-Zunstable-options", "--", "--frozen", "some text", "--locked"])
+            for name in ("missing", "loop", "tool", "edit", "foreign", "empty"):
+                with self.subTest(name=name), self.assertRaises(API["Error"]):
+                    API["cargo_globals"](["-Cproject", "-Zunstable-options", name])
+
     def test_clustered_help_before_planning(self):
         class Forwarded(Exception):
             pass

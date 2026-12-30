@@ -79,6 +79,29 @@ class ProjectQueries(unittest.TestCase):
                         self.assertEqual(result.returncode, code, result.stderr)
                         self.assertFalse(result.stdout)
 
+    def test_workspace_build_aliases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / ".cargo"
+            config.mkdir()
+            (config / "config.toml").write_text(
+                '[alias]\nci="unit --locked"\nunit=["test", "--workspace"]\n'
+                'start="run --frozen"\nloop-one="loop-two"\nloop-two="loop-one"\n'
+                'external="other-plugin"\nedit="fix"\ntool="+nightly test"\n')
+            for python in ("0", "1"):
+                env = dict(os.environ, PATH=str(ROOT / "bin") + os.pathsep + os.environ["PATH"],
+                           RUSTLE_PYTHON=python, RUSTLE_BACKEND=str(Path(tmp) / "absent.so"))
+
+                def invoke(*args):
+                    return subprocess.run(["cargo", TOOLCHAIN, *args], cwd=tmp, env=env,
+                                          capture_output=True, timeout=30)
+
+                for alias, command in (("ci", "test"), ("start", "run")):
+                    actual = invoke("rustle", "--offline", alias, "--help")
+                    self.assertEqual(actual.returncode, 0, actual.stderr)
+                    self.assertEqual(actual.stdout, invoke(command, "--help").stdout)
+                for alias in ("loop-one", "external", "edit", "tool", "absent"):
+                    self.assertNotEqual(invoke("rustle", alias, "--help").returncode, 0)
+
     def test_project_edits_without_backend(self):
         for python in ("0", "1"):
             with self.subTest(python=python), tempfile.TemporaryDirectory() as tmp:
