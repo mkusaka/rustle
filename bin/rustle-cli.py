@@ -67,8 +67,8 @@ class Error(Exception):
     pass
 
 
-class DirectoryError(Error):
-    """Cargo exits with 101 when a syntactically valid -C cannot be applied."""
+class CargoUsageError(Error):
+    """Cargo exits with 101 for failures applying parsed options."""
 
 
 def option_values(args, name):
@@ -209,8 +209,22 @@ def project_targets(cwd, env, track=None):
     return targets
 
 
-def cargo_targets(flags, env, cwd=None, track=None):
-    targets = list(option_values(flags, "--target"))
+def cargo_targets(flags, env, cwd=None, track=None, *, report=False):
+    targets = []
+    omitted = False
+    for index, arg in enumerate(flags):
+        if arg == "--target":
+            if index + 1 == len(flags) or flags[index + 1].startswith("-"):
+                # Cargo itself warns about missing values alongside valid targets.
+                omitted = True
+                continue
+            targets.append(flags[index + 1])
+        elif arg.startswith("--target="):
+            targets.append(arg.partition("=")[2])
+    if "" in targets:
+        raise CargoUsageError("target was empty")
+    if omitted and (not targets or report):
+        raise CargoUsageError("missing argument to --target")
     if targets and not track:
         return targets
     defaults = project_targets(cwd or Path.cwd(), env, track)
@@ -1859,7 +1873,7 @@ def build_alias(name, directory):
     flags = []
     while True:
         if len(seen) >= 8 or name in seen:
-            raise Error("recursive or excessive Cargo alias expansion")
+            raise CargoUsageError("recursive or excessive Cargo alias expansion")
         seen.add(name)
         if not alias_name(name) or name in (
                 "add", "remove", "new", "init", "update", "clean", "install", "uninstall",
@@ -1882,7 +1896,7 @@ def build_alias(name, directory):
                                      "--format=json", key], capture_output=True, cwd=directory)
         except OSError as exc:
             if directory and not Path(directory).is_dir():
-                raise DirectoryError("could not change to requested directory") from exc
+                raise CargoUsageError("could not change to requested directory") from exc
             raise
         if result.returncode:
             if short:
@@ -1942,7 +1956,7 @@ def cargo_globals(args, *, changed=None):
                 raise Error("missing value for -C")
             del args[index:index + (2 if arg == "-C" else 1)]
             if not args:
-                raise DirectoryError("Cargo -C requires -Zunstable-options")
+                raise CargoUsageError("Cargo -C requires -Zunstable-options")
             cargo_globals(args, changed=directory)
             return directory
         if arg.startswith(("--config=", "--color=", "-Z")) or re.fullmatch(r"-v+", arg):
@@ -1970,7 +1984,7 @@ def cargo_globals(args, *, changed=None):
             args[:end] = routed
         elif not arg.startswith("-") and arg not in ("doctor", "daemon", "nextest", "help"):
             if changed and not manifest_opt_in(args[:index], "unstable-options"):
-                raise DirectoryError("Cargo -C requires -Zunstable-options before an alias")
+                raise CargoUsageError("Cargo -C requires -Zunstable-options before an alias")
             # Cargo checks the script opt-in for embedded manifests. Never
             # interpret the script's arguments as Cargo options.
             name = arg.rpartition("/")[2]
@@ -2017,6 +2031,8 @@ def run_argument_start(args, *, compiler=False):
     for index, arg in flags:
         if arg == "-" or not arg.startswith("-"):
             return index
+        if arg == "--target" and index + 1 < len(args) and args[index + 1].startswith("-"):
+            continue
         if arg in values or re.fullmatch(r"-[qvr]*[mpFjZ]", arg):
             next(flags, None)
     return len(args)
@@ -2109,7 +2125,7 @@ def plan(command, args, env, watch_inputs=None, config_files=None, watch_dirs=No
                                  *(["--manifest-path", manifest] if manifest else []), *overrides,
                                  env=probe, cwd=install_dir))
 
-    targets = cargo_targets(flags, env, install_dir, record)
+    targets = cargo_targets(flags, env, install_dir, record, report=command == "report")
     if any(t not in (*CARGO_HOST_TARGETS, *CROSS_LINKERS) for t in targets):
         raise Error("unsupported target; expected " + ", ".join((TARGET, *CROSS_LINKERS)))
     if any(t in CROSS_LINKERS for t in targets):
@@ -2437,11 +2453,11 @@ def main(args):
     if directory is not None:
         flags, _ = split_arguments(command, rest)
         if not manifest_opt_in(flags, "unstable-options"):
-            raise DirectoryError("Cargo -C requires -Zunstable-options")
+            raise CargoUsageError("Cargo -C requires -Zunstable-options")
         try:
             os.chdir(directory)
         except OSError as exc:
-            raise DirectoryError("could not change to requested directory") from exc
+            raise CargoUsageError("could not change to requested directory") from exc
     env = os.environ.copy()
     installed_defaults(env)
     if command == "install":
@@ -2510,7 +2526,7 @@ if __name__ == "__main__":
         main(sys.argv[1:])
     except KeyboardInterrupt:
         sys.exit(130)
-    except DirectoryError as exc:
+    except CargoUsageError as exc:
         print(f"rustle: {exc}", file=sys.stderr)
         sys.exit(101)
     except (Error, OSError, subprocess.SubprocessError, ValueError) as exc:

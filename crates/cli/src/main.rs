@@ -990,17 +990,29 @@ fn config(dir: &Path) -> bool {
 // Cargo expands host-tuple before invoking rustc. Keep compiler-level
 // checks restricted to the concrete target, including repeated flags.
 fn cargo_targets(flags: &[String]) -> Result<(bool, std::collections::BTreeSet<String>)> {
-    let mut args = flags.iter();
     let mut targets = Vec::new();
-    while let Some(arg) = args.next() {
+    let mut omitted = false;
+    for (index, arg) in flags.iter().enumerate() {
         let target = if arg == "--target" {
-            args.next().ok_or("missing argument to --target")?.as_str()
+            // Cargo warns about a valueless occurrence if another target
+            // is present. Leave the original flags intact for that warning.
+            let Some(value) = flags.get(index + 1).filter(|v| !v.starts_with('-')) else {
+                omitted = true;
+                continue;
+            };
+            value.as_str()
         } else if let Some(value) = arg.strip_prefix("--target=") {
             value
         } else {
             continue;
         };
+        if target.is_empty() {
+            return Err(CargoUsageError("target was empty").into());
+        }
         targets.push(target);
+    }
+    if omitted && (targets.is_empty() || flags.first().is_some_and(|s| s == "report")) {
+        return Err(CargoUsageError("missing argument to --target").into());
     }
     target_set(targets)
 }
@@ -1138,17 +1150,17 @@ fn base_dir(
     Ok(Some(base))
 }
 
-// Cargo separates option syntax errors (1) from failures applying -C (101).
+// Cargo reports option syntax errors with 1 and failures applying parsed options with 101.
 #[derive(Debug)]
-struct DirectoryError(&'static str);
+struct CargoUsageError(&'static str);
 
-impl std::fmt::Display for DirectoryError {
+impl std::fmt::Display for CargoUsageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.0)
     }
 }
 
-impl std::error::Error for DirectoryError {}
+impl std::error::Error for CargoUsageError {}
 
 fn short_alias(name: &str) -> bool {
     matches!(name, "b" | "c" | "d" | "r" | "t" | "rm")
@@ -1183,7 +1195,7 @@ fn build_alias(name: &str, directory: Option<&OsStr>) -> Result<Vec<OsString>> {
         let mut cmd = query_cargo()?;
         if let Some(dir) = directory {
             if !Path::new(dir).is_dir() {
-                return Err(DirectoryError("could not change to requested directory").into());
+                return Err(CargoUsageError("could not change to requested directory").into());
             }
             cmd.current_dir(dir);
         }
@@ -1277,7 +1289,7 @@ fn resolve_alias(
     let mut flags: Vec<OsString> = Vec::new();
     loop {
         if seen.len() >= 8 || !seen.insert(next.clone()) {
-            return Err("recursive or excessive Cargo alias expansion".into());
+            return Err(CargoUsageError("recursive or excessive Cargo alias expansion").into());
         }
         if !alias_name(&next)
             || matches!(
@@ -1451,7 +1463,7 @@ fn cargo_globals(args: &mut Vec<OsString>) -> Result<Option<OsString>> {
                 if directory.is_some()
                     && !manifest_opt_in(&utf8_args(&args[offset..index])?, "unstable-options")
                 {
-                    return Err(DirectoryError(
+                    return Err(CargoUsageError(
                         "Cargo -C requires -Zunstable-options before an alias",
                     )
                     .into());
@@ -1533,6 +1545,13 @@ fn run_argument_start(args: &[OsString], compiler: bool) -> usize {
             return index;
         }
         let Some(arg) = arg.to_str() else { continue };
+        if arg == "--target"
+            && args
+                .get(index + 1)
+                .is_some_and(|v| v.as_encoded_bytes().starts_with(b"-"))
+        {
+            continue;
+        }
         if compiler
             && matches!(
                 arg,
@@ -2402,7 +2421,7 @@ fn launch() -> Result<()> {
         let offset = usize::from(args.first().is_some_and(|a| a == "rustle"));
         let action = args
             .get(offset)
-            .ok_or(DirectoryError("Cargo -C requires -Zunstable-options"))?;
+            .ok_or(CargoUsageError("Cargo -C requires -Zunstable-options"))?;
         let rest = &args[offset + 1..];
         let mut end = rest.iter().position(|a| a == "--").unwrap_or(rest.len());
         let compiler = action == "rustc" || action == "rustdoc";
@@ -2413,10 +2432,10 @@ fn launch() -> Result<()> {
             }
         }
         if !manifest_opt_in(&utf8_args(&rest[..end])?, "unstable-options") {
-            return Err(DirectoryError("Cargo -C requires -Zunstable-options").into());
+            return Err(CargoUsageError("Cargo -C requires -Zunstable-options").into());
         }
         env::set_current_dir(directory)
-            .map_err(|_| DirectoryError("could not change to requested directory"))?;
+            .map_err(|_| CargoUsageError("could not change to requested directory"))?;
     }
     // Release any resident worker and recompute target selection, cache roots
     // and exclusions from the original arguments. Apply -C only once.
@@ -2457,7 +2476,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(failure.0.status.code().unwrap_or(1) as u8);
             }
             eprintln!("rustle: {err}");
-            if err.is::<DirectoryError>() {
+            if err.is::<CargoUsageError>() {
                 ExitCode::from(101)
             } else {
                 ExitCode::FAILURE
@@ -2553,6 +2572,13 @@ mod tests {
         assert!(parse(&["--target", RV64, "--target=other"]).is_err());
         assert!(parse(&["--target", ARM64, "--target=other"]).is_err());
         assert!(parse(&["--target"]).is_err());
+        assert!(parse(&["--target="]).is_err());
+        assert!(parse(&["--target", "--target=other"]).is_err());
+        assert!(parse(&["report", "--target", "--target=host-tuple"]).is_err());
+        assert_eq!(
+            parse(&["--target", "--target=host-tuple", "--target"]).unwrap(),
+            (true, Default::default())
+        );
     }
 
     #[test]

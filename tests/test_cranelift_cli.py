@@ -128,6 +128,18 @@ class WorkspaceSelection(unittest.TestCase):
             self.assertCountEqual(cli["project_targets"](cwd, env),
                                   ["host-tuple", target, "riscv64gc-unknown-linux-gnu"])
 
+    def test_missing_target_arguments(self):
+        cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
+        parse = cli["cargo_targets"]
+        for args in (["--target"], ["--target="], ["--target", "--lib"]):
+            with self.assertRaises(cli["CargoUsageError"]):
+                parse(args, {})
+        args = ["--target", "--target", "host-tuple", "--target"]
+        self.assertEqual(parse(args, {}), ["host-tuple"])
+        self.assertEqual(cli["run_argument_start"](args), len(args))
+        with self.assertRaises(cli["CargoUsageError"]):
+            parse(args, {}, report=True)
+
     def test_configured_cargo_targets(self):
         cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
         parse = cli["cargo_targets"]
@@ -1868,6 +1880,23 @@ rustflags = ["--cfg=arm_ci"]
                 self.assertEqual(selected, {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
                                             "riscv64gc-unknown-linux-gnu"})
                 config.unlink()
+
+    def test_missing_target_with_another_explicit_target(self):
+        if not self.env.get("RUSTLE_CLIF_BACKEND"):
+            self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        (self.root / "src/lib.rs").write_text("#[test] fn selected() {}")
+        for python in ("0", "1"):
+            with self.subTest(python=python):
+                env = dict(RUSTLE_PYTHON=python, RUSTLE_CLIF_ONLY="1")
+                result = self.invoke("test", "--target", "--target=host-tuple", "--lib",
+                                     "--", "--list", **env)
+                self.assertIn("selected: test", result.stdout)
+                self.assertIn("without a value", result.stderr)
+                missing = self.invoke("test", "--target", "--lib", ok=False, **env)
+                self.assertEqual(missing.returncode, 101)
+                invalid = self.invoke("test", "--target", "--target=other", ok=False, **env)
+                self.assertIn("unsupported target", invalid.stderr)
 
     def test_configured_target_precedence(self):
         self.require_clif()
