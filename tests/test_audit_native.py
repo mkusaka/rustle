@@ -1,4 +1,5 @@
 """Exercise the installed-tool audit with GNU ELF and archive fixtures."""
+from collections import Counter
 import os
 from pathlib import Path
 import runpy
@@ -44,6 +45,153 @@ class NativeAudit(unittest.TestCase):
             exe.chmod(0o755)
         for folder in (self.std, self.target / "lib"):
             build("gcc-ar", "crs", folder / "libstd-test.rlib", self.obj)
+
+    def test_cross_target_checks_every_member_and_preserves_host_default(self):
+        for target, machine in (("aarch64-unknown-linux-gnu", 183),
+                                ("riscv64gc-unknown-linux-gnu", 243)):
+            # Change only ELF e_machine. The audit reads headers and never
+            # executes the object or relies on a cross compiler.
+            obj = self.root / "cross.o"
+            data = bytearray(self.obj.read_bytes())
+            data[18:20] = machine.to_bytes(2, "little")
+            obj.write_bytes(data)
+            issues = Counter()
+            module["_inspect"](obj, issues, target=target)
+            self.assertFalse(issues)
+            module["_inspect"](obj, issues)
+            self.assertEqual(issues["foreign-target"], 1)
+            archive = self.root / f"{target}.rlib"
+            build("ar", "crs", archive, obj, self.obj)
+            issues.clear()
+            module["_inspect"](archive, issues, target=target)
+            self.assertEqual(issues["foreign-target"], 1)
+
+    def test_arm64_host_requires_explicit_target_and_uniform_tree(self):
+        arm = module["ARM64"]
+        target = self.target.with_name(arm)
+        self.target.rename(target)
+        self.std.parent.rename(self.std.parent.with_name(arm))
+        # Use a real ARM64 GNU object where available. Keep the test usable
+        # on x86-only runners, without requiring cross tools there.
+        obj = self.root / "arm.o"
+        if shutil.which("aarch64-linux-gnu-gcc"):
+            build("aarch64-linux-gnu-gcc", "-x", "c", "-c", "-", "-o", obj,
+                  source="int arm_example;")
+        else:
+            data = bytearray(self.obj.read_bytes())
+            data[18:20] = (183).to_bytes(2, "little")
+            obj.write_bytes(data)
+        for root in (self.host, self.product):
+            for path in root.rglob("*"):
+                if not path.is_file():
+                    continue
+                if path.suffix == ".rlib":
+                    path.unlink()
+                    build("ar", "crs", path, obj)
+                else:
+                    shutil.copyfile(obj, path)
+        audit(host=self.host, portable=self.product, host_target=arm)
+        subprocess.run([sys.executable, SCRIPT, "--host-target", arm, "--host", self.host,
+                        "--portable", self.product], check=True, capture_output=True)
+        with self.assertRaisesRegex(AuditError, "foreign-target"):
+            audit(host=self.host, portable=self.product)
+        for args in ({"ohm": self.host, "host_target": arm},
+                     {"host": self.host, "host_target": "riscv64gc-unknown-linux-gnu"}):
+            with self.assertRaisesRegex(AuditError, "Unsupported host"):
+                audit(**args)
+        build("ar", "r", target / "lib/libstd-test.rlib", self.obj)
+        with self.assertRaisesRegex(AuditError, "foreign-target=1"):
+            audit(host=self.host, host_target=arm)
+
+    def test_native_seed_loader_paths_and_compiler_mismatch(self):
+        # Run the exact host selection and version checks with both layouts.
+        # Only the native loader and compiler version outputs are simulated.
+        script = r'''
+set -eu
+tools=$1
+seed=$2
+arch=$3
+target=$arch-unknown-linux-gnu
+source "$tools/host-seed.sh"
+uname() { echo "Linux $arch"; }
+ldd() { echo "libc.so.6 => /lib/libc.so.6"; }
+export REPORTED_HOST=$target
+rustle_use_host_seed "$seed" pinned
+[[ $LD_LIBRARY_PATH == "$seed/lib:$seed/lib/rustlib/$target/lib" ]]
+[[ $RUSTLE_BUILD_CLIF == "$seed/lib/rustlib/$target/codegen-backends/librustc_codegen_cranelift.so" ]]
+if REPORTED_HOST=wrong rustle_use_host_seed "$seed" pinned; then exit 1; fi
+if rustle_use_host_seed "$seed" wrong; then exit 1; fi
+'''
+        for exe in ("rustc", "rustdoc"):
+            path = self.host / "bin" / exe
+            path.write_text('#!/bin/sh\necho "binary: ${0##*/}"\necho "host: $REPORTED_HOST"\n'
+                            'echo "Cranelift version: fixture"\necho "commit-hash: pinned"\n')
+        plugin = self.target.with_name(module["ARM64"]) / "codegen-backends" / self.plugin.name
+        plugin.parent.mkdir(parents=True)
+        shutil.copy(self.plugin, plugin)
+        for arch in ("x86_64", "aarch64"):
+            subprocess.run(["bash", "-c", script, "bash", SCRIPT.parent, self.host, arch],
+                           check=True, capture_output=True)
+
+    def test_native_host_selection_and_flags(self):
+        tools = SCRIPT.parent
+        for arch in ("x86_64", "aarch64"):
+            target = f"{arch}-unknown-linux-gnu"
+            script = r'''
+set -eu
+tools=$1
+source "$tools/host-seed.sh"
+arch=$2
+uname() { echo "Linux $arch"; }
+[[ $(rustle_host_triple) == "$3" ]]
+rustle_with_gnu_tools "$3" bash -eu -c '
+    [[ $HOST_CC == gcc && $TARGET_CC == gcc && $LD == ld.bfd && $AS == as ]]
+    [[ -z $CFLAGS && -z $LDFLAGS ]]
+    name=CC_${1//-/_}
+    [[ ${!name} == gcc ]]
+' bash "$3"
+'''
+            subprocess.run(["bash", "-c", script, "bash", tools,
+                            arch, target], check=True)
+            wrapper = tools / "clif-rustc"
+            uname = self.root / "uname"
+            uname.write_text(f"#!/bin/sh\necho {arch}\n")
+            uname.chmod(0o755)
+            env = dict(os.environ, PATH=str(self.root) + ":" + os.environ["PATH"],
+                       RUSTLE_BUILD_CLIF="cranelift")
+            command = [wrapper, "printf", "%s\\n"]
+            flags = subprocess.check_output(command, env=env, text=True).splitlines()
+            expected = ["-Zcodegen-backend=cranelift", "-Clinker=gcc"]
+            if arch == "x86_64":
+                expected.append("-Clinker-features=-lld")
+            self.assertEqual(flags, [*expected, "-Clink-arg=-fuse-ld=bfd"])
+            for conflict in ("-Clinker=clang", "-Clinker-features=+lld",
+                             "-Zcodegen-backend=llvm", "-Clink-arg=-fuse-ld=lld"):
+                result = subprocess.run([*command, conflict], env=env, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+
+    def test_cross_build_requires_target_libraries_and_executables(self):
+        check = runpy.run_path(str(SCRIPT.with_name("audit-cross-build.py")))["check"]
+        root = self.root / "cross"
+        root.mkdir()
+        target = "aarch64-unknown-linux-gnu"
+        with self.assertRaisesRegex(SystemExit, "Missing cross libraries"):
+            check([root], target)
+        obj = root / "probe.o"
+        data = bytearray(self.obj.read_bytes())
+        data[18:20] = (183).to_bytes(2, "little")
+        obj.write_bytes(data)
+        for name in ("core", "alloc", "std", "test", "compiler_builtins"):
+            build("ar", "crs", root / f"lib{name}-probe.rlib", obj)
+        with self.assertRaisesRegex(SystemExit, "test harness"):
+            check([root], target)
+        for name in ("cross_src", "cross_src-hash"):
+            shutil.copy(obj, root / name)
+            (root / name).chmod(0o755)
+        check([root], target)
+        shutil.copyfile(self.obj, root / "cross_src-hash")
+        with self.assertRaisesRegex(SystemExit, "foreign-target"):
+            check([root], target)
 
     def test_only_installed_ohm_accepts_exact_runtime_sources(self):
         plugin = self.host / "lib/rustle/librustc_codegen_rustle.so"
@@ -112,7 +260,8 @@ class NativeAudit(unittest.TestCase):
         tool = second / "llvm-objdump-19"
         tool.write_text("#!/bin/sh\nexit 0\n")
         tool.chmod(0o755)
-        aliases = ("objdump", "x86_64-linux-gnu-objcopy", TARGET + "-strip")
+        aliases = ("objdump", "x86_64-linux-gnu-objcopy", TARGET + "-strip",
+                   "aarch64-linux-gnu-objcopy", module["ARM64"] + "-as")
         for name in (*aliases, "readelf"):
             (second / name).symlink_to(tool.name)
         # The earlier GNU readelf wins, regardless of the LLVM shadow.

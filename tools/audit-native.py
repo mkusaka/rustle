@@ -11,6 +11,8 @@ import subprocess
 import sys
 
 TARGET = "x86_64-unknown-linux-gnu"
+ARM64 = "aarch64-unknown-linux-gnu"
+HOST_TARGETS = (TARGET, ARM64)
 SECTION = re.compile(rb"^\s*\[\s*[0-9]+\]\s+(\S+)", re.M)
 LLVM_LIBS = ("libLLVM", "libclang", "liblld", "libLTO", "librustc_codegen_llvm", "LLVMgold",
              "libcompiler_rt", "libcompiler-rt")
@@ -66,7 +68,7 @@ def guard_path(directory):
     tools = ("cc", "c++", "as", "ld", "ar", "nm", "ranlib", "ld.bfd",
              "gcc", "g++", "gcc-ar", "gcc-nm", "gcc-ranlib", "readelf",
              "objcopy", "objdump", "strip", "size", "strings", "addr2line", "c++filt")
-    for prefix in ("", "x86_64-linux-gnu-", TARGET + "-"):
+    for prefix in ("", "x86_64-linux-gnu-", TARGET + "-", "aarch64-linux-gnu-", ARM64 + "-"):
         for name in tools:
             alias = prefix + name
             if llvm_alias(alias):
@@ -85,7 +87,7 @@ def guard_path(directory):
 LLVM_SYMBOL = re.compile(
     rb"(?:LLVM(?:ContextCreate|ContextDispose|ModuleCreateWithName(?:InContext)?|"
     rb"CreateTargetMachine|TargetMachineEmitTo(?:File|MemoryBuffer)|RunPasses|"
-    rb"InitializeX86(?:Target(?:Info|MC)?|AsmPrinter|AsmParser)|CreateBuilderInContext|"
+    rb"Initialize(?:X86|AArch64)(?:Target(?:Info|MC)?|AsmPrinter|AsmParser)|CreateBuilderInContext|"
     rb"Build(?:Call2|Ret|Br)|ParseIRInContext|DisposeModule)|"
     rb"_ZN[K]?4llvm(?:11LLVMContext|13TargetMachine|6Module|11PassBuilder)[0-9CD].*)"
 )
@@ -112,7 +114,7 @@ def has_llvm_symbols(path):
     return found
 
 
-def _inspect(path, problems):
+def _inspect(path, problems, *, target=TARGET):
     with path.open("rb") as stream:
         header = stream.read(8)
     if path.suffix == ".a":
@@ -152,7 +154,13 @@ def _inspect(path, problems):
         problems["llvm-symbol"] += 1
     # Include every member of an rlib, not only standalone objects. The
     # x32 ABI has the same machine number as the supported LP64 target.
-    if any(value != HOST_FIELDS[key] for key, value in ELF_HEADER.findall(result.stdout)):
+    fields = HOST_FIELDS
+    if target != TARGET:
+        machine = {ARM64: b"AArch64",
+                   "riscv64gc-unknown-linux-gnu": b"RISC-V"}[target]
+        fields = {**HOST_FIELDS, b"Machine": machine}
+    headers = ELF_HEADER.findall(result.stdout)
+    if {key for key, _ in headers} != fields.keys() or any(value != fields[key] for key, value in headers):
         problems["foreign-target"] += 1
     # DT_NEEDED may store the path given to ld when the provider has no SONAME.
     if any(os.path.basename(os.fsdecode(name)).startswith(LLVM_LIBS)
@@ -177,14 +185,14 @@ OHM_RUNTIME = (
 )
 
 
-def _tree(root, host, problems, *, ohm=False):
+def _tree(root, host, problems, *, target=TARGET, ohm=False):
     sysroot = root if host else root / "sysroot"
     rustlib = sysroot / "lib/rustlib"
-    target = rustlib / TARGET
+    target_lib = rustlib / target
     if host:
         programs = ["bin/cargo", "bin/rustc", "bin/rustdoc"]
         libraries = ["lib/librustc_driver*.so",
-                     f"lib/rustlib/{TARGET}/codegen-backends/librustc_codegen_cranelift*.so"]
+                     f"lib/rustlib/{target}/codegen-backends/librustc_codegen_cranelift*.so"]
     else:
         programs = ["cargo-rustle", "rustle-rustc"]
         libraries = ["librustc_codegen_rustle.so"]
@@ -208,7 +216,7 @@ def _tree(root, host, problems, *, ohm=False):
     for pattern in libraries:
         if not any(file.is_file() for file in root.glob(pattern)):
             problems["missing-artifact"] += 1
-    if not any(file.is_file() for file in (target / "lib").glob("libstd-*.rlib")):
+    if not any(file.is_file() for file in (target_lib / "lib").glob("libstd-*.rlib")):
         problems["missing-std"] += 1
 
     pending = [root]
@@ -229,12 +237,14 @@ def _tree(root, host, problems, *, ohm=False):
                 pending.append(path)
             elif stat.S_ISREG(mode):
                 if path not in sources:
-                    _inspect(path, problems)
+                    _inspect(path, problems, target=target)
             else:
                 problems["unrecognized-artifact"] += 1
 
 
-def audit(*, host=None, portable=None, ohm=None):
+def audit(*, host=None, portable=None, ohm=None, host_target=TARGET):
+    if host_target not in HOST_TARGETS or (ohm is not None and host_target != TARGET):
+        raise AuditError("Unsupported host audit target")
     if ohm is not None and (host is not None or portable is not None):
         raise AuditError("Audit an installed Ohm driver separately")
     if host is None and portable is None and ohm is None:
@@ -249,7 +259,7 @@ def audit(*, host=None, portable=None, ohm=None):
             _tree(Path(ohm), True, problems, ohm=True)
         for root, is_host in ((host, True), (portable, False)):
             if root is not None:
-                _tree(Path(root), is_host, problems)
+                _tree(Path(root), is_host, problems, target=host_target)
     except (OSError, ValueError, RuntimeError):
         raise AuditError("Native artifact inspection failed") from None
     if problems:
@@ -265,12 +275,14 @@ class Parser(argparse.ArgumentParser):
 def main():
     parser = Parser(description=__doc__)
     parser.add_argument("--host", type=Path)
+    parser.add_argument("--host-target", choices=HOST_TARGETS,
+                        help="require every host and portable artifact to match this triple (default x86-64)")
     parser.add_argument("--portable", type=Path)
     parser.add_argument("--ohm", type=Path, help="final Ohm driver with matching launcher sources")
     parser.add_argument("--guard-path", type=Path, help="create command guards for a clean build")
     args = parser.parse_args()
     if args.guard_path is not None:
-        if args.host is not None or args.portable is not None or args.ohm is not None:
+        if any(v is not None for v in (args.host, args.portable, args.ohm, args.host_target)):
             parser.error("conflicting arguments")
         try:
             guard_path(args.guard_path)
@@ -278,7 +290,7 @@ def main():
             sys.exit("Cannot create clean build command guards")
         return
     try:
-        audit(host=args.host, portable=args.portable, ohm=args.ohm)
+        audit(host=args.host, portable=args.portable, ohm=args.ohm, host_target=args.host_target or TARGET)
     except AuditError as error:
         sys.exit(str(error))
     print("Native artifact audit passed")

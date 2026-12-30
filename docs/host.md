@@ -322,6 +322,7 @@ and `qemu-user`. From the checkout, before activating another Rustle toolchain,
 run the following commands.
 
 ```bash
+rustup component add --toolchain nightly-2026-11-13 rust-src
 rustup target add --toolchain nightly-2026-11-13 aarch64-unknown-linux-gnu
 tools/build-cranelift.sh
 tools/test-arm64-cli.sh target/tools/librustc_codegen_cranelift.so
@@ -330,10 +331,13 @@ export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -L /usr/aarch
 printf 'Hello' | PATH="$PWD/bin:$PATH" cargo +nightly-2026-11-13 rustle run --target aarch64-unknown-linux-gnu --manifest-path examples/hosted/Cargo.toml -- 32
 ```
 
-The CLI smoke test uses the nightly compiler and its prebuilt target standard
-library. Its Rustle trace reports target code generation only. A portable
-host needs a matching AArch64 standard library in its selected sysroot or
-a source build of the target libraries.
+The CLI smoke test exercises both launchers with the nightly compiler and
+its prebuilt target standard library. It also runs the native launcher with
+`-Zbuild-std` and the vendored sources in `rust-src`. This second pass builds
+`core`, `alloc`, `std` and `test` for the target, runs unit tests, a doctest
+and an executable under QEMU, and generates the library documentation.
+The same checks run for RV64 below. These checks cover target code generation.
+The host compiler's dependencies require a separate audit.
 
 To test the target runtime separately, run
 `tools/test-arm64-std.sh target/tools/librustc_codegen_cranelift.so`.
@@ -354,6 +358,7 @@ After building the plugin with `tools/build-cranelift.sh`, run the following
 from the checkout with the pinned nightly and its prebuilt target library.
 
 ```bash
+rustup component add --toolchain nightly-2026-11-13 rust-src
 rustup target add --toolchain nightly-2026-11-13 riscv64gc-unknown-linux-gnu
 export RUSTLE_CLIF_BACKEND="$PWD/target/tools/librustc_codegen_cranelift.so"
 export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER="qemu-riscv64 -L /usr/riscv64-linux-gnu"
@@ -361,6 +366,23 @@ tools/test-cross-cli.sh "$RUSTLE_CLIF_BACKEND" riscv64
 tools/test-cross-std.sh "$RUSTLE_CLIF_BACKEND" riscv64
 printf 'Hello' | PATH="$PWD/bin:$PATH" cargo +nightly-2026-11-13 rustle run --target riscv64gc-unknown-linux-gnu --manifest-path examples/hosted/Cargo.toml -- 32
 ```
+
+## Audit a portable cross build
+
+After building the staged host and portable product, install the GNU
+cross tools and QEMU described above. Run either command from the checkout.
+
+```bash
+tools/test-portable-cross.sh aarch64
+tools/test-portable-cross.sh riscv64
+```
+
+Each command starts with an empty Cargo home and builds the target libraries
+offline. The test checks the architecture of the executable, test harness
+and archive members and rejects embedded LLVM bitcode. It also checks
+dynamic loader traces for LLVM libraries and unexpected compiler tools.
+This audit covers the staged build and its tests. It excludes the initial
+nightly bootstrap and does not establish native ARM64 or RV64 host support.
 
 ## Select Rustle with rustup
 
