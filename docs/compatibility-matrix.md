@@ -130,6 +130,15 @@ Two binary16 lanes or a single binary32 lane take eight bytes on both
 platforms, just like the narrow integer vectors. The floating-point
 vector tests cover both Rust and C calling conventions.
 
+The [three-byte SIMD probe](../tools/test-aarch64-byte-triples.py)
+checks signed and unsigned three-lane byte vectors under both Rust and
+C calling conventions on AArch64 GNU/Linux, macOS and Windows MSVC.
+For `#[repr(simd)]`, the pinned LLVM backend passes and returns three
+separate 32-bit integer values. The fourth byte of the in-memory layout
+is padding. The probe rotates the lanes, reads a trailing integer and
+checks the packed representation separately. Each target runs 192 LLVM
+controls and 384 mixed calls at O0 and again at O3.
+
 ### Compare libm on four GNU/Linux architectures
 
 The [libm probe](../tools/test-cross-libm.py) checks the checksum of the
@@ -412,6 +421,7 @@ python3 tools/test-aarch64-args.py "$root/bin/rustc" "$plugin"
 python3 -m pip install unicorn==2.1.4 pyelftools==0.33
 python3 tools/test-aarch64-interop.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-mixed.py "$root/bin/rustc" "$plugin"
+python3 tools/test-aarch64-byte-triples.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-sret.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-hfa-half.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-varargs.py "$root/bin/rustc" "$plugin"

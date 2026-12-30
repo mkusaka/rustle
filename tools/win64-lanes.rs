@@ -38,6 +38,19 @@ fn x64_lanes<'tcx>(
     tcx: TyCtxt<'tcx>,
     arg: &rustc_target::callconv::ArgAbi<'tcx, Ty<'tcx>>,
 ) -> Option<usize> {
+    // AArch64 shares this scalar ABI only for a three-byte vector
+    // padded to four bytes. LLVM passes and returns three independent
+    // i32 slots. Packed vectors use a different layout.
+    if tcx.sess.target.arch == Arch::AArch64
+        && matches!(arg.mode, PassMode::Direct(_))
+        && arg.layout.size.bytes() == 4
+        && let BackendRepr::SimdVector { count, element } = arg.layout.backend_repr
+        && count.as_u32() == 3
+        && matches!(element.primitive(), rustc_abi::Primitive::Int(rustc_abi::Integer::I8, _))
+        && crate::rustle_aarch64_fp_abi(tcx.sess)
+    {
+        return Some(3);
+    }
     if tcx.sess.target.arch != Arch::X86_64
         || tcx.sess.target.pointer_width != 64
         || !matches!(arg.mode, PassMode::Direct(_))
