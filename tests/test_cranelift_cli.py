@@ -107,6 +107,21 @@ class WorkspaceSelection(unittest.TestCase):
                 with self.assertRaises(cli["Error"]):
                     check(["--config", value], targets_only=strict)
 
+    def test_foreign_main_requires_build_script_and_no_entry(self):
+        bare = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["bare_project"]
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "main.rs"
+            targets = [{"name": "app", "kind": ["bin"], "src_path": str(src)}]
+            data = {"workspace_default_members": ["app"],
+                    "packages": [{"name": "app", "id": "app", "targets": targets}]}
+            callback = '#![no_main]\n#[no_mangle] pub extern "C" fn helper() {}'
+            src.write_text(callback)
+            self.assertTrue(bare(data, []))
+            targets.append({"name": "build-script-build", "kind": ["custom-build"]})
+            self.assertFalse(bare(data, []))
+            src.write_text(callback + "\npub fn entry() -> u8 { 42 }")
+            self.assertTrue(bare(data, []))
+
     def test_required_features_on_bare_binary(self):
         bare = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["bare_project"]
         with tempfile.TemporaryDirectory() as tmp:
@@ -485,6 +500,63 @@ class CraneliftCLI(unittest.TestCase):
                 artifacts = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
                 exe = next(row["executable"] for row in artifacts if row.get("executable"))
                 self.assertEqual(subprocess.run([exe], timeout=10).returncode, 7)
+
+    def test_legacy_and_system_startup_symbols(self):
+        self.require_clif()
+        for signature in ('extern fn main', 'extern "system" fn r#main'):
+            (self.root / "src/main.rs").write_text(
+                '#![no_main]\n#[allow(missing_abi)]\n#[no_mangle]\npub ' + signature
+                + '() -> i32 { println!("started"); 0 }')
+            for item in ("0", "1"):
+                with self.subTest(python=item, signature=signature):
+                    result = self.invoke("run", RUSTLE_ENGINE="auto", RUSTLE_PYTHON=item)
+                    self.assertEqual(result.stdout.strip(), "started")
+
+    def test_raw_exported_main(self):
+        self.require_clif()
+        (self.root / "src/main.rs").write_text(
+            '#![no_main]\n#[unsafe(export_name = r#"main"#)]\n'
+            'pub extern "C" fn boot() -> i32 { println!("started"); 0 }')
+        for item in ("0", "1"):
+            result = self.invoke("run", RUSTLE_ENGINE="auto", RUSTLE_PYTHON=item)
+            self.assertEqual(result.stdout.strip(), "started")
+
+    @unittest.skipUnless(shutil.which("cc"), "requires a C compiler")
+    def test_build_script_linked_c_main(self):
+        self.require_clif()
+        (self.root / "src/main.rs").write_text(
+            '#![no_main]\n#[unsafe(no_mangle)]\n'
+            'pub extern "C" fn rust_start() -> i32 { println!("callback"); 0 }')
+        (self.root / "start.c").write_text("extern int rust_start(void);\nint main(void) { return rust_start(); }\n")
+        (self.root / "build.rs").write_text("""
+fn main() {
+    let obj = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("start.o");
+    assert!(std::process::Command::new("cc").args(["-c", "start.c", "-o"])
+        .arg(&obj).status().unwrap().success());
+    println!("cargo:rustc-link-arg={}", obj.display());
+}
+""")
+        for item in ("0", "1"):
+            result = self.invoke("run", RUSTLE_ENGINE="auto", RUSTLE_PYTHON=item)
+            self.assertEqual(result.stdout.strip(), "callback")
+
+    def test_build_script_callback_keeps_rustle_entry(self):
+        self.require_clif()
+        rattle = os.getenv("RUSTLE_RATTLE") or shutil.which("rattle") or ROOT / "target/tools/rattle"
+        if not Path(rattle).is_file():
+            self.skipTest("install Rattle")
+        (self.root / "build.rs").write_text("fn main() {}")
+        (self.root / "src/main.rs").write_text("""
+#![no_std]
+#![no_main]
+#[no_mangle] pub extern "C" fn helper() -> u8 { 41 }
+pub fn entry() -> u8 { 42 }
+#[panic_handler] fn panic(_: &core::panic::PanicInfo) -> ! { loop {} }
+""")
+        for item in ("0", "1"):
+            result = self.invoke("run", ok=False, RUSTLE_ENGINE="auto", RUSTLE_PYTHON=item,
+                                 RUSTLE_RATTLE=str(Path(rattle).resolve()))
+            self.assertEqual(result.returncode, 42)
 
     def test_no_std_exported_main_with_custom_harnesses(self):
         self.require_clif()
