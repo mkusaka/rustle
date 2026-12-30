@@ -537,6 +537,10 @@ apply to `f32`, the non-packed structs described above, homogeneous tuples
 and arrays with 1 to 32 elements of the result type. Arrays accept literal or inactive `usize` indices.
 Shared scalar inputs support arithmetic with or without explicit dereferencing
 (for example, `x * x` for `x: &f64`) and can be passed to scalar helpers.
+In acyclic functions, floating-point slices support `.len()` and indexing
+by a literal or an inactive `usize`. The selected element must be in bounds
+for both the primal slice and each shadow slice. Empty slices work on paths
+without an element access. Iterator reductions remain unsupported.
 Only the selected branch contributes to each gradient. Writes through
 the primal reference and loops with duplicated
 arguments are currently rejected for these scalar-returning functions.

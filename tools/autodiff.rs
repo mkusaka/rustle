@@ -127,7 +127,15 @@ struct Node {
 }
 
 #[derive(Clone, Default)]
-struct Graph(Vec<Node>);
+struct Graph(Vec<Node>, Vec<SliceInput>);
+
+// A slice access creates an input only along the path that performed the
+// load. Snapshot the shadow addresses together with the graph on a split.
+#[derive(Clone)]
+struct SliceInput {
+    node: usize,
+    shadows: Vec<Value>,
+}
 
 // A disabled edge remains inactive through *every* upstream operation.
 // Replacing its seed with zero would let a later 0 * infinity or 0 / 0
@@ -213,11 +221,15 @@ impl Graph {
         ScalarValue(x, self.node(a, b, divisor))
     }
 
-    // Inputs occupy the graph prefix in argument order. Reuse primal
-    // values and local weights, but reset every tangent for each direction.
-    fn forward(&mut self, fx: &mut FunctionCx<'_, '_, '_>, seeds: &[Value]) {
+    // Fixed inputs occupy the graph prefix. Slice loads contribute seeds
+    // later in the graph, only on paths where they were evaluated.
+    fn forward<'tcx>(&mut self, fx: &mut FunctionCx<'_, '_, 'tcx>, seeds: &[Value], lane: usize, ty: Ty<'tcx>) {
         for (i, node) in self.0.iter_mut().enumerate() {
             node.derivative = seeds.get(i).copied().map(Differential::seed);
+        }
+        for input in &self.1 {
+            let slot = CPlace::for_ptr(Pointer::new(input.shadows[lane]), fx.layout_of(ty));
+            self.0[input.node].derivative = Some(Differential::seed(slot.to_cvalue(fx).load_scalar(fx)));
         }
         for i in seeds.len()..self.0.len() {
             let node = self.0[i];
@@ -366,6 +378,7 @@ fn shared_scalar<'tcx>(arg: Ty<'tcx>, ty: Ty<'tcx>) -> bool {
 fn reference_input<'tcx>(tcx: TyCtxt<'tcx>, arg: Ty<'tcx>, ty: Ty<'tcx>) -> bool {
     let ty::Ref(_, target, _) = *arg.kind() else { return false };
     match *target.kind() {
+        ty::Slice(elem) => elem == ty,
         ty::Tuple(fields) => (1..=32).contains(&fields.len())
             && (0..fields.len()).all(|i| fields[i] == ty || record_type(fields[i])),
         ty::Array(elem, n) => (elem == ty || record_type(elem))
@@ -396,6 +409,8 @@ enum RecordStep {
 
 #[derive(Clone, Default)]
 struct RefFields {
+    // The primal fat pointer followed by its lane or gradient slices.
+    slices: Vec<(Value, Value)>,
     values: Vec<ScalarValue>,
     // Each distinct field path has one derivative node, even when the
     // primal reads the same location repeatedly through different locals.
@@ -433,6 +448,26 @@ fn record_field<'tcx>(
     (current == ty).then_some(key)
 }
 
+fn slice_address(
+    fx: &mut FunctionCx<'_, '_, '_>, (ptr, len): (Value, Value), index: Value, size: i64,
+) -> Value {
+    // Each shadow is a separate safe Rust slice and can be shorter than
+    // the primal. Never assume equal lengths or preload unselected paths.
+    let ok = fx.bcx.ins().icmp(IntCC::UnsignedLessThan, index, len);
+    let success = fx.bcx.create_block();
+    let failure = fx.bcx.create_block();
+    fx.bcx.ins().brif(ok, success, &[], failure, &[]);
+    fx.bcx.switch_to_block(failure);
+    let span = fx.mir.span;
+    let args = [index, len, fx.get_caller_location(SourceInfo::outermost(span)).load_scalar(fx)];
+    crate::base::codegen_panic_inner(fx, crate::base::RUSTLE_BOUNDS_PANIC,
+        &args, mir::UnwindAction::Continue, span);
+    fx.bcx.switch_to_block(success);
+    let stride = fx.bcx.ins().iconst(fx.pointer_type, size);
+    let offset = fx.bcx.ins().imul(index, stride);
+    fx.bcx.ins().iadd(ptr, offset)
+}
+
 fn read<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>,
     locals: &[Option<ScalarValue>], fields: &[RefFields], graph: &mut Graph,
@@ -451,7 +486,24 @@ fn read<'tcx>(
         }
         // The reference and every shadow field use Rust's actual layout.
         if p.projection.len() == 2 && matches!(p.projection[0], PlaceElem::Deref) {
-            let values = &fields.get(p.local.index())?.values;
+            let record = fields.get(p.local.index())?;
+            if let Some((&primal, slots)) = record.slices.split_first() {
+                let index = match p.projection[1] {
+                    PlaceElem::Index(local) => locals[local.index()]?.0,
+                    PlaceElem::ConstantIndex { offset, from_end: false, .. } =>
+                        fx.bcx.ins().iconst(fx.pointer_type, offset as i64),
+                    _ => return None,
+                };
+                let layout = fx.layout_of(ty);
+                let size = layout.size.bytes() as i64;
+                let addr = slice_address(fx, primal, index, size);
+                let shadows = slots.iter().map(|&slot| slice_address(fx, slot, index, size)).collect();
+                let place = CPlace::for_ptr(Pointer::new(addr), layout);
+                let input = graph.input(place.to_cvalue(fx).load_scalar(fx));
+                graph.1.push(SliceInput { node: input.1.unwrap(), shadows });
+                return Some(input);
+            }
+            let values = &record.values;
             let index = match p.projection[1] {
                 PlaceElem::Field(index, _) => index.index(),
                 PlaceElem::Index(local) => {
@@ -859,6 +911,12 @@ fn block_effects<'tcx>(
                     .unwrap_or_else(|| fail("expected an integer operand")).0
             };
             let value = match rhs {
+                Rvalue::UnaryOp(mir::UnOp::PtrMetadata, x) if dst_ty == tcx.types.usize => {
+                    let ptr = x.place().filter(|p| p.projection.is_empty())
+                        .and_then(|p| fields.get(p.local.index())).and_then(|f| f.slices.first())
+                        .unwrap_or_else(|| fail("expected a slice input"));
+                    ptr.1
+                }
                 Rvalue::Cast(mir::CastKind::Transmute, x, _) if dst_ty == bit_ty(tcx, ty) && x.ty(body, tcx) == ty => {
                     let float = read(fx, body, locals, fields, &mut expansion.graph, x, ty)
                         .unwrap_or_else(|| fail("expected a scalar bitcast")).0;
@@ -1451,7 +1509,7 @@ pub(super) fn differentiate<'tcx>(
     let mut next = |fx: &mut FunctionCx<'_, '_, 'tcx>| {
         let field = tuple.value_field(fx, FieldIdx::from_usize(index));
         index += 1;
-        field.load_scalar(fx)
+        field
     };
     let mut expansion = Expansion {
         destination, active: Vec::new(), remaining: 256, graph: Graph::default(),
@@ -1463,14 +1521,22 @@ pub(super) fn differentiate<'tcx>(
     let mut memory = None;
     let mut directions = vec![Vec::new(); if reverse { 0 } else { width }];
     for (arg, activity) in body.args_iter().zip(attrs.input_activity.iter()) {
-        let x = next(fx);
+        if matches!(*body.local_decls[arg].ty.kind(), ty::Ref(_, target, _) if matches!(target.kind(), ty::Slice(_))) {
+            let slots = &mut expansion.ref_fields[arg.index()].slices;
+            for _ in 0..=width {
+                slots.push(next(fx).load_scalar_pair(fx));
+            }
+            inputs.push(ScalarValue(slots[0].0, None));
+            continue;
+        }
+        let x = next(fx).load_scalar(fx);
         if let ty::Ref(_, target, _) = *body.local_decls[arg].ty.kind() {
             // Both macro versions place each direction's reference after
             // its primal. Graph inputs are field-major, so transpose here.
             let layout = fx.layout_of(target);
             let primal = CPlace::for_ptr(Pointer::new(x), layout);
             let slots: Vec<_> = (0..width)
-                .map(|_| CPlace::for_ptr(Pointer::new(next(fx)), layout)).collect();
+                .map(|_| CPlace::for_ptr(Pointer::new(next(fx).load_scalar(fx)), layout)).collect();
             let mut keys = None;
             let count = if target == ty {
                 1
@@ -1545,7 +1611,7 @@ pub(super) fn differentiate<'tcx>(
             } else {
                 // Each input is followed by all of its direction seeds.
                 for lane in &mut directions {
-                    lane.push(next(fx));
+                    lane.push(next(fx).load_scalar(fx));
                 }
             }
             inputs.push(input);
@@ -1556,7 +1622,7 @@ pub(super) fn differentiate<'tcx>(
     let seed = if let Some((_, _, seed)) = memory {
         Some(seed)
     } else if reverse {
-        Some(next(fx))
+        Some(next(fx).load_scalar(fx))
     } else {
         None
     };
@@ -1589,9 +1655,14 @@ fn emit_result<'tcx>(
         if let Some((place, _, _)) = output.memory {
             place.write_cvalue(fx, CValue::by_val(result.0, place.layout()));
         }
-        for &(input, shadow) in &output.shadows {
-            let delta = input.1.and_then(|i| graph.0[i].derivative);
-            if output.memory.is_some_and(|(_, original, _)| input.1 == original.1) {
+        let layout = fx.layout_of(ty);
+        let slice_shadows = graph.1.iter().map(|input| {
+            let shadow = CPlace::for_ptr(Pointer::new(input.shadows[0]), layout);
+            (Some(input.node), shadow)
+        });
+        for (node, shadow) in output.shadows.iter().map(|(input, slot)| (input.1, *slot)).chain(slice_shadows) {
+            let delta = node.and_then(|i| graph.0[i].derivative);
+            if output.memory.is_some_and(|(_, original, _)| node == original.1) {
                 // The old output shadow was consumed as a seed. Replace it
                 // with the adjoint of the destination's original contents.
                 let value = delta.map(|d| d.value(fx)).unwrap_or_else(|| {
@@ -1614,8 +1685,8 @@ fn emit_result<'tcx>(
             derivatives.push(input.1.and_then(|i| graph.0[i].derivative));
         }
     } else {
-        for lane in &output.directions {
-            graph.forward(fx, lane);
+        for (i, lane) in output.directions.iter().enumerate() {
+            graph.forward(fx, lane, i, ty);
             derivatives.push(result.1.and_then(|i| graph.0[i].derivative));
         }
     }

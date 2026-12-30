@@ -629,7 +629,28 @@ fn borrow(x: &f32, y: &f32) -> f32 { borrow_arithmetic(x, y) }
 #[autodiff_reverse(dborrow_square, Duplicated, Active)]
 fn borrow_square(x: &f64) -> f64 { x * x }
 
+#[autodiff_forward(dslice_forward, 2, Dual, Const, Dual)]
+fn slice_forward(a: &[f64], i: usize) -> f64 { a[i] * a[1] }
+
+#[autodiff_reverse(dslice_reverse, Duplicated, Const, Active, Active)]
+fn slice_reverse(a: &[f32], i: usize, scale: f32) -> f32 {
+    if i < a.len() { a[i] * a[i] * scale } else { scale }
+}
+
 fn main() {
+    let mut dx = [1., 2., 3.];
+    let arr = [2., 3., 5.];
+    assert_eq!(dslice_reverse(&arr, &mut dx, black_box(1), 4., 2.), (36., 18.));
+    assert_eq!(dx, [1., 50., 3.]);
+    assert_eq!(dslice_reverse(&[], &mut [], black_box(0), 4., 2.), (4., 2.));
+    assert_eq!(dslice_forward(&[2., 3., 5.], &[1., 2., 3.], &[-1., 4., f64::NAN], black_box(0)),
+               [6., 7., 5.]);
+    match std::env::args().nth(1).as_deref() {
+        Some("slice-shadow") => { black_box(dslice_reverse(&arr, &mut dx[..1], 1, 4., 2.)); }
+        Some("slice-primal") => { black_box(dslice_forward(&[2.], &[1., 2.], &[1., 2.], 0)); }
+        Some("slice-direction") => { black_box(dslice_forward(&[2., 3.], &[1., 2.], &[1.], 0)); }
+        _ => {}
+    }
     assert_eq!(dborrow(&5., &2., &2., &4.), (28.5, 20.));
     let mut derivative = 1.;
     assert_eq!(dborrow_square(&3., &mut derivative, 2.), 9.);
@@ -1168,6 +1189,10 @@ with tempfile.TemporaryDirectory() as directory:
             raise SystemExit(f"Unexpected autodiff output at level {opt}")
         if b"autodiff: page residency unavailable" in executed.stderr:
             print(f"Skipped page residency check at level {opt}, arithmetic assertions passed")
+        for case in ("slice-primal", "slice-shadow", "slice-direction"):
+            run = subprocess.run([exe, case], cwd=directory, env=env, timeout=15, capture_output=True)
+            if not run.returncode or b"index out of bounds: the len is 1 but the index is 1" not in run.stderr:
+                raise SystemExit(f"Missing {case} bounds panic at level {opt}")
         bounds = subprocess.run([exe, "bounds"], cwd=directory, env=env, timeout=15,
                                 capture_output=True)
         if not bounds.returncode or b"index out of bounds: the len is 3 but the index is 3" not in bounds.stderr:
