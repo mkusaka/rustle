@@ -82,21 +82,25 @@ pub(super) fn lower<'tcx>(
     inputs: Vec<ScalarValue>,
     expansion: &mut Expansion,
     output: &Output<'tcx>,
+    caller: Option<Caller<'_, 'tcx>>,
     span: Span,
 ) {
     let tcx = fx.tcx;
     let fail = |why: &str| -> ! {
         tcx.dcx().span_fatal(span, format!("unsupported Rustle autodiff: {why}"))
     };
+    if output.gradients.len() + output.shadows.len() > 16 {
+        fail("reverse loops support at most 16 Active inputs");
+    }
     let (float_ty, bits) = if ty == tcx.types.f32 { (types::F32, types::I32) } else { (types::F64, types::I64) };
     let bits_zero = fx.bcx.ins().iconst(bits, 0);
     // For a scalar-output loop compute J^T seed from one independent
     // partial per Active argument. This keeps runtime storage independent
     // of iteration count, with no replay of the primal or its branches.
     let reverse = output.seed.is_some();
-    // The mutable input also owns a Jacobian column, in graph order.
-    // Its adjoint replaces its shadow instead of appearing in the return.
-    let groups = if reverse { output.gradients.len() + usize::from(output.memory.is_some()) } else { 1 };
+    // Both Active and Duplicated inputs own Jacobian columns, in
+    // argument order. Duplicated input adjoints go to the shadow slots.
+    let groups = if reverse { output.gradients.len() + output.shadows.len() } else { 1 };
     let width = if reverse { 1 } else { output.directions.len() };
     let one = if reverse {
         let raw = if ty == tcx.types.f32 { 1.0f32.to_bits() as i64 } else { 1.0f64.to_bits() as i64 };
@@ -111,11 +115,37 @@ pub(super) fn lower<'tcx>(
         active: fx.bcx.ins().iconst(types::I8, 0),
     };
     let active = fx.bcx.ins().iconst(types::I8, 1);
+    // Root loops receive the original seeds. A tail-called loop can
+    // instead receive expressions, so propagate the caller's straight-line
+    // graph once before binding helper arguments to loop variables.
+    let count = if reverse { groups } else { output.directions[0].len() };
+    if expansion.graph.0.len() < count || !expansion.graph.1.is_empty()
+        || expansion.graph.0[count..].iter().any(|n| n.parents.iter().all(Option::is_none))
+    {
+        fail("unsupported indirect loop input");
+    }
+    let mut initial = Vec::with_capacity(groups);
+    for k in 0..groups {
+        let mut partial = Vec::with_capacity(expansion.graph.0.len());
+        for i in 0..count {
+            let dx = if let Some(unit) = one {
+                if k == i { Tangent { values: vec![unit], active } } else { inactive.clone() }
+            } else {
+                let values = output.directions.iter().map(|lane| lane[i]).collect();
+                Tangent { values, active }
+            };
+            partial.push(dx);
+        }
+        propagate(fx, &expansion.graph, &mut partial, zero);
+        initial.push(partial);
+    }
     let integers = counters::places(fx, body, &inputs);
     let mut floats = Vec::new();
     let mut bools = Vec::new();
     for (local, decl) in body.local_decls.iter_enumerated() {
-        if decl.ty == ty || expansion.destination == Some(local) {
+        if decl.ty == ty || expansion.destination == Some(local)
+            || (local.index() <= body.arg_count && shared_scalar(decl.ty, ty))
+        {
             let slot = Slot {
                 primal: fx.bcx.declare_var(float_ty),
                 channels: (0..groups).map(|_| Channel {
@@ -126,21 +156,9 @@ pub(super) fn lower<'tcx>(
             let input = local.index().checked_sub(1).and_then(|i| inputs.get(i));
             let x = input.map_or(zero, |v| v.0);
             fx.bcx.def_var(slot.primal, x);
-            for (k, channel) in slot.channels.iter().enumerate() {
-                let Some(i) = input.and_then(|v| v.1) else {
-                    channel.store(fx, &inactive);
-                    continue;
-                };
-                if let Some(unit) = one {
-                    if k == i {
-                        channel.store(fx, &Tangent { values: vec![unit], active });
-                    } else {
-                        channel.store(fx, &inactive);
-                    }
-                } else {
-                    let values = output.directions.iter().map(|lane| lane[i]).collect();
-                    channel.store(fx, &Tangent { values, active });
-                }
+            for (channel, partial) in slot.channels.iter().zip(&initial) {
+                let dx = input.and_then(|v| v.1).map_or(&inactive, |node| &partial[node]);
+                channel.store(fx, dx);
             }
             floats.push((local.index(), slot));
         } else if decl.ty == tcx.types.bool {
@@ -207,7 +225,31 @@ pub(super) fn lower<'tcx>(
                 // stored value. Its incoming shadow is already output.seed.
                 let stored = body.local_decls[mir::RETURN_PLACE].ty.is_unit();
                 let result = if stored { expansion.destination.unwrap() } else { mir::RETURN_PLACE };
-                let x = locals[result.index()].unwrap();
+                let mut x = locals[result.index()].unwrap();
+                if let Some(caller) = &caller {
+                    // The caller's locals refer to nodes from before the
+                    // loop. Rebind their primals and incoming slopes in the
+                    // current block graph, then append the return expression.
+                    let mut frame = caller.locals.clone();
+                    for value in frame.iter_mut().flatten() {
+                        if let Some(node) = value.1 {
+                            *value = expansion.graph.input(value.0);
+                            for (partial, before) in slopes.iter_mut().zip(&initial) {
+                                partial.push(before[node].clone());
+                            }
+                        }
+                    }
+                    frame[caller.destination.index()] = Some(x);
+                    let mut flags = caller.predicates.clone();
+                    if block_effects(fx, caller.body, caller.resume, ty, expansion, &mut frame,
+                                     &mut flags, &[], None, span).is_some() {
+                        fail("expected a scalar return after a loop helper");
+                    }
+                    for partial in &mut slopes {
+                        propagate(fx, &expansion.graph, partial, zero);
+                    }
+                    x = frame[mir::RETURN_PLACE.index()].unwrap_or_else(|| fail("missing wrapper result"));
+                }
                 let mut values = Vec::with_capacity(groups * width + usize::from(output.keep_primal));
                 if output.keep_primal {
                     values.push(x.0);
@@ -220,25 +262,25 @@ pub(super) fn lower<'tcx>(
                     let dx = x.1.map_or(&inactive, |node| &partial[node]);
                     if let Some(seed) = output.seed {
                         let scaled = fx.bcx.ins().fmul(dx.values[0], seed);
-                        if let Some((_, original, shadow_seed)) = output.memory {
+                        let mut sum = Some(Differential { value: scaled, gate: Some((dx.active, zero)) });
+                        if let (Some(final_value), Some((_, _, shadow_seed))) = (update, output.memory) {
                             // Gate each partial independently. A disconnected
                             // output must not introduce a NaN from its seed.
-                            let mut sum = Some(Differential { value: scaled, gate: Some((dx.active, zero)) });
-                            if let Some(final_value) = update {
-                                let dy = final_value.1.map_or(&inactive, |node| &partial[node]);
-                                let extra = fx.bcx.ins().fmul(dy.values[0], shadow_seed);
-                                Differential { value: extra, gate: Some((dy.active, zero)) }
-                                    .accumulate(fx, &mut sum);
-                            }
-                            let value = sum.unwrap().value(fx);
-                            if original.1 == Some(column) {
-                                let shadow = output.shadows[0].1;
+                            let dy = final_value.1.map_or(&inactive, |node| &partial[node]);
+                            let extra = fx.bcx.ins().fmul(dy.values[0], shadow_seed);
+                            Differential { value: extra, gate: Some((dy.active, zero)) }
+                                .accumulate(fx, &mut sum);
+                        }
+                        let delta = sum.unwrap();
+                        if let Some(&(_, shadow)) = output.shadows.iter().find(|(v, _)| v.1 == Some(column)) {
+                            if output.memory.is_some_and(|(_, v, _)| v.1 == Some(column)) {
+                                let value = delta.value(fx);
                                 shadow.write_cvalue(fx, CValue::by_val(value, shadow.layout()));
                             } else {
-                                values.push(value);
+                                delta.add_to_shadow(fx, shadow);
                             }
                         } else {
-                            values.push(fx.bcx.ins().select(dx.active, scaled, zero));
+                            values.push(delta.value(fx));
                         }
                     } else {
                         values.extend_from_slice(&dx.values);

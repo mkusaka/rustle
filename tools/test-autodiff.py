@@ -179,6 +179,118 @@ fn zero_loop(out: &mut f32) {
     while *out > 0. { *out = 0.; }
 }
 
+#[autodiff_forward(jborrow_mul, 2, Dual, Const, Dual, Dual)]
+#[autodiff_reverse(rborrow_mul, Duplicated, Const, Duplicated, Active)]
+fn borrow_mul(gain: &f32, mut n: u8, x: &mut f32) -> f32 {
+    while n > 0 { *x *= *gain; n -= 1; }
+    *x + 1.
+}
+
+#[autodiff_reverse(rborrow_alias, Duplicated, Duplicated, Const, Active)]
+fn borrow_alias(x: &f64, gain: &f64, mut n: u8) -> f64 {
+    let mut v = *x;
+    while n > 0 { v *= *gain; n -= 1; }
+    v
+}
+
+#[autodiff_forward(jborrow_add, Dual, Const, Const, Dual)]
+fn borrow_add(x: &mut f32, y: &f32, mut n: usize) -> f32 {
+    while n > 0 { *x += *y; n -= 1; }
+    *x
+}
+
+#[inline(never)]
+fn halve_helper(mut x: f64) -> f64 { while x > 1. { x *= 0.5; } x }
+
+#[autodiff_forward(jvia_halve, Dual, Dual)]
+#[autodiff_reverse(rvia_halve, Active, Active)]
+fn via_halve(x: f64) -> f64 { halve_helper(x) }
+
+#[inline(never)]
+fn loop_gain(mut x: f64, y: f64, mut n: u8) -> f64 {
+    while n > 0 { x *= y; n -= 1; }
+    x
+}
+
+#[autodiff_forward(jswap_gain, 2, Dual, Dual, Const, Dual)]
+#[autodiff_reverse(rswap_gain, Active, Active, Const, Active)]
+fn swap_gain(x: f64, y: f64, n: u8) -> f64 { loop_gain(y, x, n) }
+
+#[autodiff_reverse(rcube_gain, Active, Active)]
+fn cube_gain(x: f64) -> f64 { loop_gain(x, x, 2) }
+
+#[autodiff_forward(jcompound, 2, Dual, Dual, Const, Dual)]
+#[autodiff_reverse(rcompound, Active, Active, Const, Active)]
+fn compound(x: f64, y: f64, n: u8) -> f64 { loop_gain(x * y, x + 1., n) }
+
+#[autodiff_reverse(rlimit_square, Active, Active)]
+fn limit_square(x: f64) -> f64 { halve_helper(x * x) }
+
+#[autodiff_reverse(runrelated, Active, Active, Const, Active)]
+fn unrelated(x: f64, y: f64, n: u8) -> f64 { loop_gain(x * x, y, n) }
+
+#[inline(never)]
+fn choose_sign_in_loop(x: f64) -> f64 { if x > 0. { x } else { -x } }
+
+#[autodiff_forward(jchoose_sign, Dual, Dual)]
+fn choose_sign_down(mut x: f64) -> f64 {
+    while x > 1. { x = choose_sign_in_loop(x) * 0.5; }
+    x
+}
+
+#[inline(never)]
+fn choose_gain_in_loop(x: f32, y: f32) -> f32 { if x >= y { x * x } else { 2. * y } }
+
+#[autodiff_forward(jchoose_gain, Dual, Dual, Const, Dual)]
+#[autodiff_reverse(rchoose_gain, Active, Active, Const, Active)]
+fn choose_gain_loop(mut x: f32, y: f32, mut n: u8) -> f32 {
+    while n > 0 { x = choose_gain_in_loop(x, y); n -= 1; }
+    x
+}
+
+#[autodiff_reverse(rshift_halve, Active, Active)]
+fn shift_halve(x: f64) -> f64 { halve_helper(x) + 1. }
+
+#[autodiff_forward(jpost_gain, 2, Dual, Dual, Const, Dual)]
+#[autodiff_reverse(rpost_gain, Active, Active, Const, Active)]
+fn post_gain(x: f64, y: f64, n: u8) -> f64 {
+    let t = x + y;
+    let v = loop_gain(x * x, y, n);
+    v * y + t * x
+}
+
+#[derive(Clone, Copy)]
+struct TaggedGain { x: f32, tag: u32, enabled: bool }
+
+#[autodiff_reverse(radd_tag, Duplicated, Active)]
+fn add_tag(p: &TaggedGain) -> f32 { p.x + p.tag as f32 }
+
+#[autodiff_forward(jtag_scale, Dual, Dual)]
+#[autodiff_reverse(rtag_scale, Duplicated, Active)]
+fn tag_scale(p: &TaggedGain) -> f32 {
+    if p.enabled { p.x * p.tag as f32 } else { -p.x }
+}
+
+#[autodiff_forward(jpair_scale, Dual, Dual)]
+#[autodiff_reverse(rpair_scale, Duplicated, Active)]
+fn pair_scale(p: &(f64, (i16, bool))) -> f64 {
+    if p.1.1 { p.0 * p.1.0 as f64 } else { p.0 }
+}
+
+#[autodiff_forward(jtag_value, Dual, Dual)]
+fn tag_value(p: TaggedGain) -> f32 {
+    if p.enabled { p.x * p.tag as f32 } else { -p.x }
+}
+
+#[autodiff_forward(jconst_config, Dual, Const, Dual)]
+#[autodiff_reverse(rconst_config, Active, Const, Active)]
+fn const_config(x: f32, p: TaggedGain) -> f32 {
+    if p.enabled { x * p.x * p.tag as f32 } else { x }
+}
+
+#[autodiff_reverse(rconst_tuple, Active, Const, Active)]
+fn const_tuple(x: f64, p: (u32, bool)) -> f64 { if p.1 { x * p.0 as f64 } else { x } }
+
 // A reverse void-return wrapper seeds the last stored value from d_out.
 #[autodiff_reverse(dstore, Duplicated, Duplicated)]
 fn store(x: &f64, out: &mut f64) { *out = *x * *x; }
@@ -2021,6 +2133,71 @@ fn main() {
         rzero_loop(&mut x, &mut dx);
         assert_eq!((x, dx), (0., 0.));
     }
+    {
+        let (mut x, mut dg, mut dx) = (black_box(3f32), 0., 1.);
+        let result = jborrow_mul(&2., &1., &0., black_box(3), &mut x, &mut dg, &mut dx);
+        assert_eq!(result, [25., 36., 8.]);
+        assert_eq!((x, dg, dx), (24., 36., 8.));
+        let (mut x, mut dg, mut dx) = (black_box(3f32), -0f32, 5.);
+        assert_eq!(rborrow_mul(&2., &mut dg, black_box(0), &mut x, &mut dx, 7.), 4.);
+        assert_eq!(dg.to_bits(), (-0f32).to_bits());
+        assert_eq!((x, dx), (3., 12.));
+        (dg, dx) = (3., 5.);
+        assert_eq!(rborrow_mul(&2., &mut dg, black_box(3), &mut x, &mut dx, 7.), 25.);
+        assert_eq!((x, dg, dx), (24., 435., 96.));
+        assert_eq!(jborrow_add(&mut x, &mut dx, &1., black_box(3)), (27., 96.));
+        let (v, mut a, mut b) = (black_box(2f64), 1., -3.);
+        assert_eq!(rborrow_alias(&v, &mut a, &v, &mut b, black_box(2), 2.), 8.);
+        assert_eq!((a, b), (9., 13.));
+    }
+    assert_eq!(jvia_halve(black_box(8.), 3.), (1., 0.375));
+    assert_eq!(rvia_halve(black_box(2.), 1.), (1., 0.5));
+    assert_eq!(rvia_halve(black_box(1.), 3.), (1., 3.));
+    assert_eq!(jswap_gain(2., 1., 0., 3., 0., 1., black_box(3)), [24., 36., 8.]);
+    assert_eq!(rswap_gain(2., 3., black_box(3), 2.), (24., 72., 16.));
+    assert_eq!(rcube_gain(black_box(3.), 2.), (27., 54.));
+    assert_eq!(jcompound(2., 1., 0., 3., 0., 1., black_box(2)), [54., 63., 18.]);
+    assert_eq!(rcompound(2., 3., black_box(2), 2.), (54., 126., 36.));
+    assert_eq!(rlimit_square(black_box(3.), 2.), (0.5625, 0.75));
+    assert_eq!(runrelated(black_box(f64::INFINITY), 1., black_box(0), 1.),
+               (f64::INFINITY, f64::INFINITY, 0.));
+    assert_eq!(jchoose_sign(black_box(2.), 1.), (1., 0.5));
+    assert_eq!(rchoose_gain(3., 3., black_box(1), 2.), (9., 12., 0.));
+    assert_eq!(jchoose_gain(1., 5., 3., 2., black_box(2)), (36., 48.));
+    for x in [f32::NAN, f32::NEG_INFINITY] {
+        assert_eq!(jchoose_gain(x, f32::NAN, 3., 2., black_box(1)), (6., 4.));
+        assert_eq!(rchoose_gain(x, 3., black_box(1), 2.), (6., 0., 4.));
+    }
+    assert_eq!(rshift_halve(black_box(2.), 1.), (2., 0.5));
+    assert_eq!(jpost_gain(2., 1., 0., 3., 0., 1., black_box(2)), [118., 115., 110.]);
+    assert_eq!(rpost_gain(2., 3., black_box(2), 2.), (118., 230., 220.));
+    assert_eq!(rpost_gain(2., 3., black_box(0), 1.), (22., 19., 6.));
+    {
+        let mut p = black_box(TaggedGain { x: 3., tag: 4, enabled: true });
+        let mut d = TaggedGain { x: 2., tag: 91, enabled: false };
+        assert_eq!(jtag_scale(&p, &d), (12., 8.));
+        assert_eq!(radd_tag(&p, &mut d, 3.), 7.);
+        assert_eq!((d.x, d.tag, d.enabled), (5., 91, false));
+        assert_eq!(rtag_scale(&p, &mut d, 3.), 12.);
+        assert_eq!((d.x, d.tag, d.enabled), (17., 91, false));
+        p.enabled = false;
+        assert_eq!(rtag_scale(&p, &mut d, 3.), -3.);
+        assert_eq!((d.x, d.tag, d.enabled), (14., 91, false));
+        let pair = black_box((3., (-5, true)));
+        let mut shadow = (2., (97, false));
+        assert_eq!(jpair_scale(&pair, &shadow), (-15., -10.));
+        assert_eq!(rpair_scale(&pair, &mut shadow, 2.), -15.);
+        assert_eq!(shadow, (-8., (97, false)));
+    }
+    {
+        let p = black_box(TaggedGain { x: 3., tag: 4, enabled: true });
+        let d = TaggedGain { x: 2., tag: 91, enabled: false };
+        assert_eq!(jtag_value(p, d), (12., 8.));
+        assert_eq!(jconst_config(2., 3., p), (24., 36.));
+        assert_eq!(rconst_config(2., p, 3.), (24., 36.));
+        assert_eq!(rconst_tuple(2., black_box((5, true)), 3.), (10., 15.));
+        assert_eq!(rconst_tuple(2., black_box((5, false)), 3.), (2., 3.));
+    }
     assert_eq!(dmut_input(&mut primal, &mut direction), -12.);
     assert_eq!((primal, direction), (3., -2.));
     let vector = black_box([1., 2., 3.]);
@@ -2470,12 +2647,14 @@ LOOP = HEADER + """
 #[inline(never)]
 fn helper(mut x: f64) -> f64 { while x > 1. { x = x*0.5; } x }
 #[autodiff_reverse(df, Active, Active)]
-fn f(x: f64) -> f64 { helper(x) }
+fn f(x: f64) -> f64 { helper(helper(x)) }
 fn main() { black_box(df(black_box(2.), 1.)); }
 """
 CALLEE_BRANCH = HEADER + """
 #[inline(never)]
-fn helper(x: f64) -> f64 { if x > 0. { x } else { -x } }
+fn id(x: f64) -> f64 { x }
+#[inline(never)]
+fn helper(x: f64) -> f64 { if x > 0. { id(x) } else { -x } }
 #[autodiff_forward(df, Dual, Dual)]
 fn f(mut x: f64) -> f64 {
     while x > 1. { x = helper(x) * 0.5; }
@@ -2783,7 +2962,7 @@ fn main() { black_box(df(&Packed { x: 3. }, &mut Packed { x: 0. }, 1.)); }
 """
 
 MIXED_FIELDS = HEADER + """
-struct Mixed { x: f32, tag: u32 }
+struct Mixed { x: f32, tag: u128 }
 #[autodiff_reverse(df, Duplicated, Active)]
 fn f(p: &Mixed) -> f32 { p.x + p.tag as f32 }
 fn main() { black_box(df(&Mixed { x: 3., tag: 0 }, &mut Mixed { x: 0., tag: 1 }, 1.)); }
@@ -2797,13 +2976,13 @@ fn main() { black_box(df(&black_box((1., 2.)), &mut (0., 0.), 1.)); }
 
 MUTABLE_LOOP = HEADER + """
 #[autodiff_forward(df, Dual, Const, Const, Dual)]
-fn f(x: &mut f32, y: &f32, mut n: usize) -> f32 {
-    while n > 0 { *x += *y; n -= 1; }
+fn f(x: &mut f32, y: &[f32; 1], mut n: usize) -> f32 {
+    while n > 0 { *x += y[0]; n -= 1; }
     *x
 }
 fn main() {
     let (mut x, mut dx) = (black_box(2.), 1.);
-    black_box(df(&mut x, &mut dx, &1., black_box(3)));
+    black_box(df(&mut x, &mut dx, &[1.], black_box(3)));
 }
 """
 
@@ -3206,7 +3385,7 @@ fn main() {
         (DYNAMIC_FIELD, [enable], "unsupported primal operand"),
         (NESTED_PACKED, [enable], "unsupported primal operand"),
         (PACKED_FIELD, [enable], "expected matching scalar f32 or f64 inputs and result"),
-        (MIXED_FIELDS, [enable], "expected an integer operand"),
+        (MIXED_FIELDS, [enable], "expected a scalar float local"),
         (MIXED_TUPLE, [enable], "expected matching scalar f32 or f64 inputs and result"),
         (MUTABLE_LOOP, [enable], "expected a single fixed array for a reference loop"),
         (MULTIPLE_REVERSE_MUTATIONS, [enable], "expected an unprojected local"),

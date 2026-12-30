@@ -246,6 +246,16 @@ impl Differential {
         }
     }
 
+    fn add_to_shadow<'tcx>(self, fx: &mut FunctionCx<'_, '_, 'tcx>, shadow: CPlace<'tcx>) {
+        let old = shadow.to_cvalue(fx).load_scalar(fx);
+        let value = arithmetic(fx, BinOp::Add, old, self.value);
+        let value = match self.gate {
+            Some((enabled, _)) => fx.bcx.ins().select(enabled, value, old),
+            None => value,
+        };
+        shadow.write_cvalue(fx, CValue::by_val(value, shadow.layout()));
+    }
+
     fn divide(self, fx: &mut FunctionCx<'_, '_, '_>, divisor: Option<Value>) -> Self {
         match divisor {
             Some(v) => Self { value: arithmetic(fx, BinOp::Div, self.value, v), ..self },
@@ -617,7 +627,8 @@ fn reference_input<'tcx>(tcx: TyCtxt<'tcx>, arg: Ty<'tcx>, ty: Ty<'tcx>) -> bool
     match *target.kind() {
         ty::Slice(elem) => elem == ty || elem.is_unit(),
         ty::Tuple(fields) => (1..=32).contains(&fields.len())
-            && (0..fields.len()).all(|i| fields[i] == ty || record_type(fields[i])),
+            && (0..fields.len()).all(|i| fields[i] == ty || record_type(fields[i])
+                || fields[i] == tcx.types.bool || counters::integer(fields[i])),
         ty::Array(elem, n) if elem == ty => matches!(n.try_to_target_usize(tcx), Some(1..=128)),
         ty::Array(elem, n) => record_type(elem)
             && matches!(n.try_to_target_usize(tcx), Some(1..=32)),
@@ -1222,7 +1233,11 @@ fn read<'tcx>(
             let single = ty == fx.tcx.types.f32;
             return math(fx, graph, name, single, &[input]);
         }
-        if counters::integer(ty) && counters::checked_field(fx.tcx, body, p, 0) {
+        // An argument of type (integer, bool) is a user tuple, not
+        // the temporary produced by checked arithmetic.
+        if p.local.index() > body.arg_count && counters::integer(ty)
+            && counters::checked_field(fx.tcx, body, p, 0)
+        {
             return locals[p.local.index()];
         }
         if let Some(record) = fields.get(p.local.index()) && let Some(keys) = &record.keys {
@@ -2076,6 +2091,13 @@ fn block_effects<'tcx>(
         }
         let Some(p) = x.place() else { fail("expected a comparison result") };
         if !p.projection.is_empty() {
+            if let Some(record) = fields.get(p.local.index())
+                && let Some(keys) = &record.keys
+                && let Some(key) = record_field(fx, body, p, tcx.types.bool)
+                && let Some(index) = keys.iter().position(|k| k == &key)
+            {
+                return record.values[index].0;
+            }
             fail("expected a boolean local");
         }
         predicates[p.local.index()].unwrap_or_else(|| fail("expected a comparison result"))
@@ -2576,6 +2598,63 @@ fn block_effects<'tcx>(
     None
 }
 
+// A loop block has one local derivative graph. Merge a helper's two
+// scalar return arms there only when both are safe to evaluate eagerly.
+// No loads through references, calls, integer traps or side effects.
+fn loop_selection<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>, ty: Ty<'tcx>,
+    expansion: &mut Expansion, locals: &[Option<ScalarValue>], predicates: &[Option<Value>],
+    discr: &Operand<'tcx>, yes: BasicBlock, no: BasicBlock, span: Span,
+) -> Option<(BasicBlock, ScalarValue)> {
+    let tcx = fx.tcx;
+    if discr.ty(body, tcx) != tcx.types.bool || body.local_decls[mir::RETURN_PLACE].ty != ty {
+        return None;
+    }
+    let flag = predicates[discr.place()?.as_local()?.index()]?;
+    let pure = |op: &Operand<'tcx>| op.ty(body, tcx) == ty
+        && op.place().is_none_or(|p| p.projection.is_empty());
+    let mut arm = |bb: BasicBlock| {
+        let data = &body.basic_blocks[bb];
+        let TerminatorKind::Goto { target, .. } = &data.terminator().kind else { return None };
+        let end = &body.basic_blocks[*target];
+        let inert = |s: &mir::Statement<'tcx>| matches!(&s.kind,
+            StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop);
+        if !matches!(end.terminator().kind, TerminatorKind::Return)
+            || !end.statements.iter().all(inert)
+        {
+            return None;
+        }
+        let mut result = None;
+        for stmt in &data.statements {
+            if inert(stmt) { continue; }
+            let StatementKind::Assign(a) = &stmt.kind else { return None };
+            let dest = a.0.as_local()?;
+            if body.local_decls[dest].ty != ty { return None; }
+            match &a.1 {
+                Rvalue::Use(op, _) | Rvalue::UnaryOp(UnOp::Neg, op) if pure(op) => {}
+                Rvalue::BinaryOp(BinOp::Add | BinOp::Sub | BinOp::Mul, pair)
+                    if pure(&pair.0) && pure(&pair.1) => {}
+                _ => return None,
+            }
+            if dest == mir::RETURN_PLACE { result = Some(dest); }
+        }
+        let result = result?;
+        let mut values = locals.to_vec();
+        if block_effects(fx, body, bb, ty, expansion, &mut values, &mut predicates.to_vec(),
+                         &[], None, span).is_some() { return None; }
+        Some((*target, values[result.index()]?))
+    };
+    let (target, left) = arm(yes)?;
+    let (other, right) = arm(no)?;
+    if target != other { return None; }
+    let value = fx.bcx.ins().select(flag, left.0, right.0);
+    let inverse = fx.bcx.ins().icmp_imm_u(IntCC::Equal, flag, 0);
+    let zero = if ty == tcx.types.f32 { fx.bcx.ins().f32const(0.) } else { fx.bcx.ins().f64const(0.) };
+    let result = expansion.graph.record(value, left.edge(Weight::Selected { enabled: flag, zero }),
+        right.edge(Weight::Selected { enabled: inverse, zero }), None);
+    Some((target, result))
+}
+
 fn enter<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: DefId,
@@ -2634,10 +2713,7 @@ fn evaluate<'tcx>(
         let Some(out) = output else {
             fail("cyclic control flow in a non-inlined callee");
         };
-        if out.gradients.len() + usize::from(out.memory.is_some()) > 16 {
-            fail("reverse loops support at most 16 Active inputs");
-        }
-        loops::lower(fx, body, ty, inputs, expansion, out, span);
+        loops::lower(fx, body, ty, inputs, expansion, out, None, span);
         expansion.active.pop();
         return None;
     }
@@ -2674,6 +2750,33 @@ fn evaluate<'tcx>(
         if let Some(call) = block_effects(
             fx, body, block, ty, expansion, &mut locals, &mut predicates, &[], output, span,
         ) {
+            // A straight-line scalar wrapper can pass the graph for its
+            // arguments into the loop and resume in the loop's return block.
+            let resume = &body.basic_blocks[call.resume];
+            if let Some(out) = output
+                && expansion.active.len() == 1 && expansion.ref_fields.is_empty()
+                && callers.is_empty() && pending.is_empty() && exit.is_none()
+                && body.local_decls[call.destination].ty == ty
+                && matches!(resume.terminator().kind, TerminatorKind::Return)
+                && call.body.local_decls[mir::RETURN_PLACE].ty == ty
+                && call.body.args_iter().all(|arg| {
+                    let t = call.body.local_decls[arg].ty;
+                    t == ty || t == tcx.types.bool || counters::integer(t)
+                })
+                && rustc_data_structures::graph::is_cyclic(&call.body.basic_blocks)
+            {
+                let direct = call.destination == mir::RETURN_PLACE
+                    && resume.statements.iter().all(|s| matches!(&s.kind,
+                        StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop));
+                let caller = (!direct).then_some(Caller {
+                    body, resume: call.resume, destination: call.destination, locals, predicates,
+                });
+                enter(tcx, call.callee, ty, call.arguments.len(), expansion, span, true, call.body);
+                loops::lower(fx, call.body, ty, call.arguments, expansion, out, caller, span);
+                expansion.active.pop();
+                expansion.active.pop();
+                return None;
+            }
             callers.push(Caller {
                 body,
                 resume: call.resume,
@@ -2813,7 +2916,12 @@ fn evaluate<'tcx>(
                     continue;
                 }
                 if output.is_none() {
-                    fail("branches in non-inlined callees of a loop");
+                    let (next, value) = loop_selection(fx, body, ty, expansion, &locals, &predicates,
+                        discr, targets.target_for_value(1), targets.target_for_value(0), span)
+                        .unwrap_or_else(|| fail("branches in non-inlined callees of a loop"));
+                    locals[mir::RETURN_PLACE.index()] = Some(value);
+                    block = next;
+                    continue;
                 }
                 let Some(p) = discr.place() else { fail("expected a branch condition") };
                 if !p.projection.is_empty() {
@@ -3151,10 +3259,11 @@ pub(super) fn differentiate<'tcx>(
     }
     let mut ty = body.local_decls[mir::RETURN_PLACE].ty;
     let mut destination = None;
-    let scalar_update_body = |arg: mir::Local, scalar: Ty<'tcx>| {
+    let scalar_update_body = |arg: Option<mir::Local>, scalar: Ty<'tcx>| {
         body.args_iter().all(|other| {
             let t = body.local_decls[other].ty;
-            other == arg || t == scalar || t == tcx.types.bool || counters::integer(t)
+            Some(other) == arg || t == scalar || shared_scalar(t, scalar)
+                || t == tcx.types.bool || counters::integer(t)
         }) && body.basic_blocks.iter().all(|bb| match &bb.terminator().kind {
             TerminatorKind::Return | TerminatorKind::Goto { .. } | TerminatorKind::SwitchInt { .. } => true,
             TerminatorKind::Assert { msg, .. } => counters::integer_assertion(msg),
@@ -3192,7 +3301,7 @@ pub(super) fn differentiate<'tcx>(
             matches!(*body.local_decls[arg].ty.kind(), ty::Ref(_, target, m)
                 if target == ty && m.is_mut())
                 && attrs.input_activity.get(arg.index() - 1) == Some(if reverse { &Duplicated } else { &Dual })
-                && scalar_update_body(arg, ty)
+                && scalar_update_body(Some(arg), ty)
                 && body.basic_blocks.iter().any(|bb| {
                     let writes = |p: Place<'tcx>| p.local == arg
                         && matches!(p.projection.as_ref(), [PlaceElem::Deref]);
@@ -3273,6 +3382,12 @@ pub(super) fn differentiate<'tcx>(
             }
             if *activity == Const && unused_marker(tcx, body, arg) { return false; }
             if *activity == Dual && value_record(arg_ty) { return false; }
+            if *activity == Const && value_record(arg_ty)
+                && !crate::FullyMonomorphizedLayoutCx(tcx).layout_of(arg_ty).is_zst()
+                && !arg_ty.needs_drop(tcx, ty::TypingEnv::fully_monomorphized())
+            {
+                return false;
+            }
             if *activity == Duplicated || (*activity == Dual && matches!(arg_ty.kind(), ty::Ref(..))) {
                 return !reference_input(tcx, arg_ty, ty);
             }
@@ -3283,10 +3398,11 @@ pub(super) fn differentiate<'tcx>(
     }
     let has_refs = body.args_iter().any(|arg| value_record(body.local_decls[arg].ty) || matches!(body.local_decls[arg].ty.kind(), ty::Ref(..) | ty::RawPtr(..)));
     let mut dims = Vec::new();
-    // The sole mutable scalar is represented by a loop-carried local.
-    // The destination check excludes other references and cleanup edges.
-    let scalar_update = destination.is_some_and(|arg| !stored || scalar_update_body(arg, ty));
-    if has_refs && !scalar_update && rustc_data_structures::graph::is_cyclic(&body.basic_blocks) {
+    // A shared scalar is a read-only loop input. Only the single
+    // exclusive scalar may be the destination of an assignment.
+    if has_refs && rustc_data_structures::graph::is_cyclic(&body.basic_blocks)
+        && !scalar_update_body(destination, ty)
+    {
         let input = body.args_iter().next().unwrap();
         let ty::Ref(_, mut element, _) = *body.local_decls[input].ty.kind() else {
             fail("expected a fixed array reference");
@@ -3427,7 +3543,7 @@ pub(super) fn differentiate<'tcx>(
             continue;
         }
         let arg_ty = body.local_decls[arg].ty;
-        let by_value = *activity == Dual && value_record(arg_ty);
+        let by_value = matches!(*activity, Dual | Const) && value_record(arg_ty);
         // The wrapper owns a tuple with both the primal and its tangents.
         // Spill register pairs to let projections use the Rust field layout.
         let primal_arg = next(fx);
@@ -3507,7 +3623,16 @@ pub(super) fn differentiate<'tcx>(
                 use mir::visit::{PlaceContext, VisitPlacesWith, Visitor};
                 let mut used = Vec::new();
                 VisitPlacesWith(|p: Place<'tcx>, _: PlaceContext| {
-                    if p.local == arg && let Some(key) = record_field(fx, body, p, ty)
+                    if p.local != arg { return; }
+                    let projected = p.ty(body, tcx).ty;
+                    let field_ty = if record_type(target)
+                        && (counters::integer(projected) || projected == tcx.types.bool)
+                    {
+                        projected
+                    } else {
+                        ty
+                    };
+                    if let Some(key) = record_field(fx, body, p, field_ty)
                         && !used.contains(&key)
                     {
                         if used.len() >= 32 { fail("too many active record fields"); }
@@ -3547,7 +3672,14 @@ pub(super) fn differentiate<'tcx>(
                         place.place_field(fx, FieldIdx::from_usize(i))
                     }
                 };
-                let scalar = field(fx, primal).to_cvalue(fx).load_scalar(fx);
+                let member = field(fx, primal);
+                let scalar = member.to_cvalue(fx).load_scalar(fx);
+                if counters::integer(member.layout().ty) || member.layout().ty == tcx.types.bool {
+                    // Inactive controls live in the same path table, but
+                    // consume no graph node, direction or shadow access.
+                    expansion.ref_fields[arg.index()].values.push(ScalarValue(scalar, None));
+                    continue;
+                }
                 let input = if *activity == Const {
                     ScalarValue(scalar, None)
                 } else {
@@ -3693,13 +3825,7 @@ fn emit_leaf<'tcx>(
                 });
                 shadow.write_cvalue(fx, CValue::by_val(value, shadow.layout()));
             } else if let Some(delta) = delta {
-                let old = shadow.to_cvalue(fx).load_scalar(fx);
-                let value = arithmetic(fx, BinOp::Add, old, delta.value);
-                let value = match delta.gate {
-                    Some((enabled, _)) => fx.bcx.ins().select(enabled, value, old),
-                    None => value,
-                };
-                shadow.write_cvalue(fx, CValue::by_val(value, shadow.layout()));
+                delta.add_to_shadow(fx, shadow);
             }
         }
         for input in &output.gradients {

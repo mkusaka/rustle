@@ -843,18 +843,23 @@ Forward inputs can be `Dual` or `Const`, with a `Dual` or `DualOnly` result.
 For one direction a `Const` scalar result returns just the tangent, as in
 the pinned standard library's nested-function example.
 
-Read-only references to scalar floats, homogeneous tuples of 1 to 32
-floats, ordinary structs and fixed arrays of 1 to 128 floats can be
+Read-only references to scalar floats, tuples of 1 to 32 fields,
+ordinary structs and fixed arrays of 1 to 128 floats can be
 `Dual` inputs. Non-packed
 structs with up to 32 fields may mix the primal float type with nested
 tuples, non-packed structs and fixed arrays. Each path supports up to eight
 field or constant-index steps, with at most 32 distinct scalar locations
-per input. Other fields, including recursive pointers, may be present but
+per input. Borrowed and by-value structs and tuples may contain booleans and
+integers up to 64 bits used as controls or coefficients. They supply no
+tangent and their shadow fields are never read or written.
+Other fields, including recursive pointers, may be present but
 cannot be accessed by the primal. Their shadows remain untouched.
 Field accesses use rustc's layout for both the input and its shadow.
 Forward mode also accepts non-packed structs and tuples passed by value
 as `Dual` inputs, including fields holding shared references to scalar
 floats. Supply each tangent by value with the same field types.
+Both modes accept non-packed structs and tuples without destructors as
+by-value `Const` coefficients alongside active arguments.
 Give each direction a separate seed
 reference of the same type as its primal. Array indexing supports literal indices
 and inactive `usize` inputs with bounds checks. These inputs are read-only.
@@ -878,7 +883,10 @@ and update just the mutable scalar. In reverse mode its incoming shadow
 is then the only output seed. Integer arithmetic checks are
 supported. Prior primal writes are committed before scalar calls and
 on failed checks. Shadow updates require a normal return. In reverse loops the
-mutable input counts toward the limit of 16 independent inputs.
+mutable input and each `Duplicated` shared scalar count toward the limit
+of 16 independent inputs. Shared scalar inputs may also be `Const`, or
+`Dual` in forward mode. A shared input's adjoint accumulates into its
+shadow even when other arguments reference the same primal value.
 
 Forward-over-reverse supports one Hessian-vector product for a primal
 that reads a fixed array of 1–32 floats and assigns one scalar output.
@@ -946,7 +954,7 @@ pass a mutable gradient reference immediately after the primal argument.
 For example, differentiating `fn square(x: &f64) -> f64 { *x * *x }` with
 `#[autodiff_reverse(grad, Duplicated, Active)]` makes
 `grad(&3.0, &mut dx, 2.0)` return 9 and add 12 to `dx`. The same rules
-apply to `f32`, the non-packed structs described above, homogeneous tuples
+apply to `f32`, the non-packed structs described above, tuples
 of up to 32 elements and arrays of up to 128 elements of the result type.
 Shared references to scalars, tuples and fixed arrays can also be marked
 `Const` in forward and reverse mode. For example, a coefficient array
@@ -1075,7 +1083,17 @@ independent of iteration count. The order of floating-point operations
 can produce different rounding or intermediate overflow from the
 backward sweep used for acyclic functions.
 
-Loops in non-inlined callees, branching callees of a loop, recursion,
+A scalar wrapper may call a non-inlined helper that contains a loop.
+The wrapper can reorder, repeat or compute scalar arguments before the
+call and use the result in a straight-line return expression. The call
+must have a single return continuation and no pending branches.
+
+A non-inlined scalar helper called in a loop can return one of two float
+expressions selected by a boolean. Both arms must go straight to a common
+return and use only scalar copies, constants, negation, addition,
+subtraction and multiplication. The inactive arm contributes no tangent.
+
+Other loops in non-inlined callees, more complex branching helpers in loops, recursion,
 unresolved indirect calls and other Enzyme options produce compile errors. No external differentiation pass
 or LTO is required.
 
