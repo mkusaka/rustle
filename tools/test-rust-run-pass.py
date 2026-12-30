@@ -568,7 +568,7 @@ def simd_levels():
 
 
 def build_and_run(root, command, env, levels=None, *, fixture="", panic=(), test_args=None,
-                  verify=None, messages=None):
+                  verify=None, messages=None, target_libdir=None):
     label = "nightly" if "rustle" not in command else "rustle"
     mode = ["test", "--no-run", "--bin", "ui_probe"] if test_args is not None else ["build"]
     # Only set the exact per-fixture variables used by compiletest. Keep
@@ -655,6 +655,10 @@ def build_and_run(root, command, env, levels=None, *, fixture="", panic=(), test
     run_env = dict(env, RUST_BACKTRACE="0")
     if libdirs:
         paths = list(map(str, libdirs))
+        # Direct execution bypasses Cargo's runner. Rust dylibs can pull in
+        # the target libstd even when the compiler loads its own host libstd.
+        if target_libdir is not None:
+            paths.append(str(target_libdir))
         if run_env.get("LD_LIBRARY_PATH"):
             paths.append(run_env["LD_LIBRARY_PATH"])
         run_env["LD_LIBRARY_PATH"] = os.pathsep.join(paths)
@@ -1017,7 +1021,9 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
                 or (rust_aux and "stage" in rust_aux and (name.startswith("abi/") or name == "proc-macro/macros-in-extern.rs"))):
             build_helpers(root, sources["auxiliary/rust_test_helpers.c"], env)
             flags.append("-Lnative=.")
+        target_libdir = None
         if not stock and rust_aux and name in rust_aux.get("DYLIBS", ()):
+            target_libdir = product / "sysroot/lib/rustlib/x86_64-unknown-linux-gnu/lib"
             control["LD_LIBRARY_PATH"] = subprocess.check_output(
                 ["rustc", AUDIT["NIGHTLY"], "--print", "target-libdir"],
                 env=control, text=True, timeout=30).strip()
@@ -1063,7 +1069,7 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
             bin_builder(root, name, sources, candidate, env, build_and_run, check_trace)
         actual, diagnostics = build_and_run(root, candidate, env, levels,
                                             fixture=name, panic=panic, test_args=test_args,
-                                            verify=verify, messages=messages)
+                                            verify=verify, messages=messages, target_libdir=target_libdir)
         if libtest:
             for run in (actual, expected):
                 stdout, stderr = run[0]

@@ -3,6 +3,7 @@ import hashlib
 import io
 from pathlib import Path
 import runpy
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -12,6 +13,21 @@ runner = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/test-ru
 
 
 class Discovery(unittest.TestCase):
+    def test_target_runtime_only_for_dylibs(self):
+        for libdirs, expected in ((["deps"], "deps:target-lib:host-lib"), ([], "host-lib")):
+            with self.subTest(libdirs=libdirs), patch("subprocess.run") as run:
+                run.side_effect = [
+                    subprocess.CompletedProcess([], 0, b'{"executable":"probe"}', b""),
+                    subprocess.CompletedProcess([], 0, b"", b""),
+                ]
+                env = {"LD_LIBRARY_PATH": "host-lib"}
+                runner["build_and_run"](Path("."), ["cargo", "rustle"], env,
+                                        messages=lambda *_: libdirs, target_libdir=Path("target-lib"))
+                build, execute = run.call_args_list
+                self.assertEqual(build.kwargs["env"]["LD_LIBRARY_PATH"], "host-lib")
+                self.assertEqual(execute.kwargs["env"]["LD_LIBRARY_PATH"], expected)
+                self.assertEqual(env["LD_LIBRARY_PATH"], "host-lib")
+
     def test_pinned_selection(self):
         with tempfile.TemporaryDirectory() as folder:
             archive = Path(folder) / "tests.tar.xz"
