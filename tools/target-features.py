@@ -44,6 +44,7 @@ replace("                builder.enable(sess.target.cpu.as_ref()).unwrap();", ""
                 }""")
 replace("            if sess.target.is_like_windows", """            if matches!(tuple.architecture,
                 target_lexicon::Architecture::Aarch64(target_lexicon::Aarch64Architecture::Aarch64be))
+                && !rustle_be8(sess)
             {
                 sess.dcx().fatal("Cranelift cannot emit big-endian AArch64 objects");
             }

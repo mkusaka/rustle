@@ -50,7 +50,20 @@ check("riscv64im-unknown-none-elf", ("elf", 2, 1, 0, 0, 243, 0))
 for os_name in ("none", "nuttx"):
     check(f"riscv64imac-unknown-{os_name}-elf", ("elf", 2, 1, 0, 0, 243, 1))
 check("aarch64-unknown-linux-gnu_ilp32", b"cannot emit AArch64 ILP32")
-check("aarch64_be-unknown-linux-gnu", b"cannot emit big-endian AArch64")
+check("aarch64_be-unknown-linux-gnu_ilp32", b"cannot emit AArch64 ILP32")
+for os_name in ("linux-gnu", "linux-musl", "netbsd"):
+    check(f"aarch64_be-unknown-{os_name}", ("elf", 2, 2, 0, 0, 183, 0))
+for os_name in ("hermit", "none-softfloat"):
+    check(f"aarch64_be-unknown-{os_name}", ("elf", 2, 2, 255 if os_name == "hermit" else 0, 0, 183, 0))
+    check(f"aarch64_be-unknown-{os_name}", b"requires byte accesses", source=matrix["SOURCE"] + b"""
+impl Copy for u32 {}
+#[unsafe(no_mangle)] pub unsafe extern "C" fn read(p: *const u32) -> u32 { *p }
+""")
+for signature in (b"x: u128", b"x: f32", b"_: u64," * 9):
+    check("aarch64_be-unknown-linux-gnu", b"integer or pointer register",
+          source=matrix["SOURCE"] + b'#[unsafe(no_mangle)] pub extern "C" fn unsupported('
+          + signature + b') {}')
+check("aarch64_be-unknown-linux-gnu", b"big-endian AArch64 requires AOT", "-Cpanic=unwind")
 check("aarch64-unknown-none-softfloat", ("elf", 2, 1, 0, 0, 183, 0))
 check("s390x-unknown-none-softfloat", ("elf", 2, 2, 0, 0, 22, 0))
 check("x86_64-unknown-trusty", ("elf", 2, 1, 0, 0, 62, 0))

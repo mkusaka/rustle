@@ -101,3 +101,131 @@ if "use crate::compiler_builtins::CMP_RESULT_TY;" in text:
                 CMP_RESULT_TY
             };
 """ + anchor + tail.replace("CMP_RESULT_TY", "cmp_result_ty"))
+
+# BE8 uses little-endian instructions but big-endian native data accesses.
+# Strict alignment also needs byte-only memory access checks after lowering.
+after("lib.rs", "use rustc_target::spec::{Arch, CfgAbi, Env, Os};", """
+fn rustle_be8(sess: &rustc_session::Session) -> bool {
+    sess.target.arch == Arch::AArch64 && matches!(sess.opts.target_triple.to_string().as_str(),
+        "aarch64_be-unknown-linux-gnu" | "aarch64_be-unknown-linux-musl"
+        | "aarch64_be-unknown-netbsd" | "aarch64_be-unknown-none-softfloat"
+        | "aarch64_be-unknown-hermit")
+}
+""")
+after("lib.rs", "    let target_tuple = crate::target_tuple(sess);", """
+    if rustle_be8(sess) && (jit || sess.panic_strategy().unwinds()
+        || !sess.opts.cg.target_feature.is_empty() || sess.opts.cg.target_cpu.is_some())
+    {
+        sess.dcx().fatal("big-endian AArch64 requires AOT, default CPU and features, and panic=abort");
+    }""")
+# Check both direct and indirect calls before the general ABI shims.
+after("abi/mod.rs", """fn rustle_stack_signature<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    abi: &FnAbi<'tcx, Ty<'tcx>>,
+    params: &mut Vec<AbiParam>,
+) {""", """
+    if crate::rustle_be8(tcx.sess)
+        && (abi.c_variadic || params.len() > 8 || !matches!(abi.conv, CanonAbi::C | CanonAbi::Rust)
+            || abi.args.iter().chain(std::iter::once(&abi.ret)).any(|arg| match arg.mode {
+                PassMode::Ignore => false,
+                PassMode::Direct(_) => arg.layout.size.bytes() > 8 || !matches!(arg.layout.ty.kind(),
+                    ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_)
+                    | ty::Ref(..) | ty::RawPtr(..) | ty::FnPtr(..)),
+                _ => true,
+            }))
+    {
+        tcx.dcx().fatal("big-endian AArch64 requires integer or pointer register arguments and results");
+    }""")
+# Native CLIF loads and stores become architectural LDR/STR instructions.
+# Do not accept explicit overrides, multi-register values or inline tables
+# whose embedded data is still serialized in little-endian byte order.
+after("base.rs", "    fx.bcx.seal_all_blocks();", """
+    if crate::rustle_be8(tcx.sess) {
+        use cranelift_codegen::ir::Opcode;
+        let strict = matches!(tcx.sess.opts.target_triple.to_string().as_str(),
+            "aarch64_be-unknown-none-softfloat" | "aarch64_be-unknown-hermit");
+        let func = &fx.bcx.func;
+        let dfg = &func.dfg;
+        if dfg.values().any(|v| {
+            let ty = dfg.value_type(v);
+            !ty.is_int() || ty.bytes() > 8
+        }) || dfg.signatures.values().any(|s| s.params.len() > 8 || s.returns.len() > 1
+            || s.params.iter().chain(&s.returns).any(|p| !p.value_type.is_int() || p.value_type.bytes() > 8))
+        {
+            tcx.dcx().fatal("big-endian AArch64 requires scalar integers up to 64 bits");
+        }
+        for block in func.layout.blocks() {
+            for inst in func.layout.block_insts(block) {
+                let data = &dfg.insts[inst];
+                // CLIF does not track the proven alignment of every Rust
+                // place. Spills and GOT entries are naturally aligned, but
+                // ordinary loads/stores might refer to packed fields.
+                let op = data.opcode();
+                if strict && (op.can_load() || op.can_store())
+                    && !(matches!(op, Opcode::Load | Opcode::Store)
+                         && dfg.ctrl_typevar(inst) == types::I8)
+                {
+                    tcx.dcx().fatal("strict-alignment big-endian AArch64 requires byte accesses");
+                }
+                if matches!(op, Opcode::BrTable | Opcode::TlsValue)
+                    || data.memflags_data(dfg).is_some_and(|flags| flags.explicit_endianness().is_some())
+                {
+                    tcx.dcx().fatal("big-endian AArch64 requires native-endian memory without jump tables or TLS");
+                }
+            }
+        }
+    }""")
+after("inline_asm.rs", "    let destination = targets.first().copied();", """
+    if crate::rustle_be8(fx.tcx.sess) {
+        fx.tcx.dcx().fatal("big-endian AArch64 assembly is unsupported");
+    }""")
+after("global_asm.rs", "    let is_x86 = matches!(tcx.sess.asm_arch.unwrap(), InlineAsmArch::X86 | InlineAsmArch::X86_64);", """
+    if crate::rustle_be8(tcx.sess) {
+        tcx.dcx().fatal("big-endian AArch64 assembly is unsupported");
+    }""")
+
+# CLIF's AArch64 scalar popcnt uses AdvSIMD CNT even for integer-only
+# signatures. Count bits with GPRs on targets without a floating-point ABI.
+for name, arg in [("mod", "val"), ("llvm", "value"), ("simd", "lane")]:
+    path = src / f"intrinsics/{name}.rs"
+    code = path.read_text()
+    call = f"fx.bcx.ins().popcnt({arg})"
+    if code.count(call) != 1:
+        raise SystemExit(f"Unexpected population count lowering in {name}")
+    path.write_text(code.replace(call, f"crate::intrinsics::rustle_popcnt(fx, {arg})"))
+
+after("intrinsics/mod.rs", "use crate::prelude::*;", """
+
+fn rustle_popcnt(fx: &mut FunctionCx<'_, '_, '_>, value: Value) -> Value {
+    if fx.tcx.sess.target.arch != rustc_target::spec::Arch::AArch64
+        || !crate::rustle_softfloat(fx.tcx.sess)
+    {
+        return fx.bcx.ins().popcnt(value);
+    }
+    let ty = fx.bcx.func.dfg.value_type(value);
+    if ty == types::I128 {
+        let (lo, hi) = fx.bcx.ins().isplit(value);
+        let lo = rustle_popcnt(fx, lo);
+        let hi = rustle_popcnt(fx, hi);
+        let count = fx.bcx.ins().iadd(lo, hi);
+        return clif_intcast(fx, count, ty, false);
+    }
+    let mut word = clif_intcast(fx, value, types::I64, false);
+    // Accumulate two-bit, four-bit and finally byte-sized counts. A
+    // multiply sums all eight counts into the most significant byte.
+    let half = fx.bcx.ins().ushr_imm_u(word, 1);
+    let half = fx.bcx.ins().band_imm_u(half, 0x5555_5555_5555_5555i64);
+    word = fx.bcx.ins().isub(word, half);
+    let lower = fx.bcx.ins().band_imm_u(word, 0x3333_3333_3333_3333i64);
+    let upper = fx.bcx.ins().ushr_imm_u(word, 2);
+    let upper = fx.bcx.ins().band_imm_u(upper, 0x3333_3333_3333_3333i64);
+    word = fx.bcx.ins().iadd(lower, upper);
+    let upper = fx.bcx.ins().ushr_imm_u(word, 4);
+    word = fx.bcx.ins().iadd(word, upper);
+    word = fx.bcx.ins().band_imm_u(word, 0x0f0f_0f0f_0f0f_0f0fi64);
+    let ones = fx.bcx.ins().iconst(types::I64, 0x0101_0101_0101_0101i64);
+    let sum = fx.bcx.ins().imul(word, ones);
+    let count = fx.bcx.ins().ushr_imm_u(sum, 56);
+    clif_intcast(fx, count, ty, false)
+}
+""")

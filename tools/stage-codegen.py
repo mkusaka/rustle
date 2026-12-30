@@ -384,6 +384,14 @@ for call in ("ReturnCall", "ReturnCallInd"):
     anchor = ("            &Inst::" + call + " { ref info } => {\n"
               "                emit_return_call_common_sequence(sink, emit_info, state, info);")
     replace(f, anchor, anchor + "\n                emit_info.rustle_exit(sink, 2);")
+# BE8 instructions have the same byte order as A64 little-endian code.
+# Retain the BE triple for object data, ELF relocations and DWARF. The
+# frontend restricts this to native-endian scalar accesses and AAPCS64.
+replace("isa/aarch64/mod.rs",
+        "assert!(triple.architecture == Architecture::Aarch64(Aarch64Architecture::Aarch64));",
+        """assert!(matches!(triple.architecture, Architecture::Aarch64(
+        Aarch64Architecture::Aarch64 | Aarch64Architecture::Aarch64be)));""")
+
 f = "isa/aarch64/mod.rs"
 anchor = "        let emit_info = EmitInfo::new(self.flags.clone(), self.isa_flags.clone());"
 replace(f, anchor, anchor.replace("let emit_info", "let mut emit_info") +

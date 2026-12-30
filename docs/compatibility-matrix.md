@@ -88,7 +88,7 @@ source for the baseline. Neither the revision nor the fixture digest
 authenticates the file or identifies local compiler patches.
 
 The survey on nightly-2026-11-13 after the object fixes produced
-114 matching headers, 220 candidate failures and two control failures
+119 matching headers, 215 candidate failures and two control failures
 (`amdgcn-amd-amdhsa` and `avr-none`) across 336 built-in targets.
 No compiler crashed on this fixture. Both the input and the counts are
 specific to this probe. It uses `no_core` and aborting panics. No target
@@ -101,10 +101,11 @@ Mach-O deployment targets the probe normalizes legacy minimum-version
 commands and LC_BUILD_VERSION to the same platform and version. The staged compiler also runs
 `tools/test-cross-objects.py` without an LLVM control. It checks explicit
 expected headers and rejection of incompatible requests, including
-RISC-V soft-float signatures, big-endian AArch64 and AArch64 ILP32.
+RISC-V soft-float signatures, unsupported big-endian AArch64 signatures
+and AArch64 ILP32.
 
 
-The 220 candidate failures break down by first diagnostic as follows.
+The 215 candidate failures break down by first diagnostic as follows.
 A target can have further problems behind that diagnostic.
 
 | Diagnostic group | Targets |
@@ -113,7 +114,6 @@ A target can have further problems behind that diagnostic.
 | Required ABI feature missing | 62 |
 | Target triple unrecognized | 19 |
 | Required sanitizer unsupported | 1 |
-| Big-endian AArch64 | 5 |
 | AArch64 ILP32 | 2 |
 | SGX hardening unavailable | 1 |
 | x86-64 x32 ABI | 1 |
@@ -177,6 +177,35 @@ Memory accesses within assembly instructions are invisible to these checks.
 Implicit runtime links, unwinding, ignorelists and recovery overrides are outside this subset. Precompiled
 code and calls to memory routines depend on the instrumented runtime.
 The probe does not establish race detection across an entire program.
+
+### Big-endian AArch64
+
+For LP64 Linux GNU, Linux musl and NetBSD, the staged backend supports
+aborting AOT code with the default CPU and features. It retains the
+big-endian target for data, relocations and ELF metadata. The processor
+fetches A64 instructions in little-endian order (BE8). The scalar ABI
+accepts up to eight integer or pointer arguments and one result of up
+to 64 bits. The backend rejects variadic or aggregate signatures,
+floating-point, SIMD, wider values, assembly and accesses to TLS.
+It lowers dense switches to comparisons to avoid inline jump tables.
+
+Run `python3 tools/test-aarch64-be.py "$root/bin/rustc" "$plugin"`
+with Unicorn and rust-lld. The probe runs mixed LLVM and Rustle caller
+and callee pairs in both directions and a Rustle-only pair. It reads
+the first two bytes of a static 64-bit integer, stores the prefix in
+a 32-bit output slot and updates the original through an external
+eight-argument function. A second call verifies the write.
+
+For Hermit and bare-metal soft-float the target also requires strict
+alignment. The backend limits ordinary loads and stores to byte accesses
+because the lowered IR may have lost the alignment of packed fields.
+The linked probe uses the same register boundary with byte reads and
+writes to the high byte of the 64-bit initializer on those two targets.
+
+Run `python3 tools/test-aarch64-soft-count.py "$root/bin/rustc" "$plugin"`
+with Unicorn to check population counts at O0 and O3. The test scans
+each function for FP and AdvSIMD instructions and checks results with
+nonzero upper register bits on narrow inputs.
 
 ### AArch64 PAuth test target
 
