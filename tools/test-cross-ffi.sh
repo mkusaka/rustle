@@ -9,6 +9,8 @@ case "${2:?expected aarch64, riscv64 or s390x}" in
     *) echo 'expected aarch64, riscv64 or s390x' >&2; exit 2 ;;
 esac
 arch=$2
+loader_var="QEMU_${arch^^}_LD_PREFIX"
+loader="${!loader_var:-${QEMU_LD_PREFIX:-/usr/$arch-linux-gnu}}"
 tools=$(dirname "$0")
 root=$(rustc +nightly-2026-11-13 --print sysroot)
 export LD_LIBRARY_PATH="$root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -24,7 +26,7 @@ for level in 0 3; do
             -Zunstable-options -Clinker-features=-lld -Clink-arg=-fuse-ld=bfd \
             "-Zcodegen-backend=$backend" "-Copt-level=$level" "-Clink-arg=$work/ffi.o" -Clink-arg=-lc \
             "$tools/test-cross-ffi.rs" -o "$work/probe"
-        timeout 60 "qemu-$arch" -L "${QEMU_LD_PREFIX:-/usr/$arch-linux-gnu}" "$work/probe" >"$work/out"
+        timeout 60 "qemu-$arch" -L "$loader" "$work/probe" >"$work/out"
         grep -Fxq ok "$work/out"
         echo "$arch ${backend##*/} opt-level=$level GCC FFI passed"
     done

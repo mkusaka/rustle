@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Reproduce the large-frame epilogue from the pinned coretests suite.
 set -euo pipefail
+loader="${QEMU_RISCV64_LD_PREFIX:-${QEMU_LD_PREFIX:-/usr/riscv64-linux-gnu}}"
 plugin=$(realpath -e "${1:?expected a Cranelift plugin path}")
 root=$(rustc +nightly-2026-11-13 --print sysroot)
 export LD_LIBRARY_PATH="$root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -35,13 +36,13 @@ compile() {
 }
 for backend in llvm "$plugin"; do
     compile "$backend" 0 "$work/frame.rs"
-    timeout 60 qemu-riscv64 -L "${QEMU_LD_PREFIX:-/usr/riscv64-linux-gnu}" "$work/probe"
+    timeout 60 qemu-riscv64 -L "$loader" "$work/probe"
     compile "$backend" 0 --test "$work/harness.rs"
-    timeout 60 qemu-riscv64 -L "${QEMU_LD_PREFIX:-/usr/riscv64-linux-gnu}" "$work/probe" --test-threads=1
+    timeout 60 qemu-riscv64 -L "$loader" "$work/probe" --test-threads=1
     echo "RV64 ${backend##*/} wrapping_int_api passed"
     for level in 2 3; do
         compile "$backend" "$level" "$(dirname "$0")/test-forward-fill.rs"
-        timeout 60 qemu-riscv64 -L "${QEMU_LD_PREFIX:-/usr/riscv64-linux-gnu}" "$work/probe"
+        timeout 60 qemu-riscv64 -L "$loader" "$work/probe"
         echo "RV64 ${backend##*/} O$level forward fill passed"
     done
 done

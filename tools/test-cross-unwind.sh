@@ -9,6 +9,8 @@ case "${2:?expected aarch64, riscv64 or s390x}" in
     *) echo 'expected aarch64, riscv64 or s390x' >&2; exit 2 ;;
 esac
 arch=$2
+loader_var="QEMU_${arch^^}_LD_PREFIX"
+loader="${!loader_var:-${QEMU_LD_PREFIX:-/usr/$arch-linux-gnu}}"
 root=$(rustc +nightly-2026-11-13 --print sysroot)
 export LD_LIBRARY_PATH="$root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 work=$(mktemp -d)
@@ -26,17 +28,17 @@ for backend in llvm "$plugin"; do
             -Zunstable-options -Clinker-features=-lld -Clink-arg=-fuse-ld=bfd \
             "-Zcodegen-backend=$backend" "-Copt-level=$level" -Cpanic=unwind \
             "$(dirname "$0")/test-cross-unwind.rs" -o "$work/probe"
-        timeout 60 "qemu-$arch" -L "${QEMU_LD_PREFIX:-/usr/$arch-linux-gnu}" "$work/probe" >"$work/out"
+        timeout 60 "qemu-$arch" -L "$loader" "$work/probe" >"$work/out"
         grep -Fxq ok "$work/out"
         "$root/bin/rustc" --edition=2024 --target "$target" "-Clinker=$arch-linux-gnu-gcc" \
             -Clink-arg=-fuse-ld=bfd "-Zcodegen-backend=$backend" "-Copt-level=$level" \
             "$(dirname "$0")/test-cross-labels.rs" -o "$work/labels"
-        timeout 60 "qemu-$arch" -L "${QEMU_LD_PREFIX:-/usr/$arch-linux-gnu}" "$work/labels"
+        timeout 60 "qemu-$arch" -L "$loader" "$work/labels"
         if [[ $arch == s390x ]]; then
             "$root/bin/rustc" --edition=2024 --target "$target" "-Clinker=$arch-linux-gnu-gcc" \
                 -Clink-arg=-fuse-ld=bfd "-Zcodegen-backend=$backend" "-Copt-level=$level" \
                 "$(dirname "$0")/test-s390x-asm.rs" -o "$work/facilities"
-            timeout 60 "qemu-$arch" -L "${QEMU_LD_PREFIX:-/usr/$arch-linux-gnu}" \
+            timeout 60 "qemu-$arch" -L "$loader" \
                 "$work/facilities" >"$work/facilities.$level.${backend##*/}"
             cmp "$work/facilities.$level.llvm" "$work/facilities.$level.${backend##*/}"
         fi

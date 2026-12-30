@@ -8,6 +8,8 @@ case "${2:?expected aarch64 or riscv64}" in
     *) echo 'expected aarch64 or riscv64' >&2; exit 2 ;;
 esac
 arch=$2
+loader_var="QEMU_${arch^^}_LD_PREFIX"
+loader="${!loader_var:-${QEMU_LD_PREFIX:-/usr/$arch-linux-gnu}}"
 root=$(rustc +nightly-2026-11-13 --print sysroot)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -47,5 +49,5 @@ export CARGO_ENCODED_RUSTFLAGS
     -Zbuild-std=std,panic_abort --offline --target "$target"
 binary="target/$target/debug/rustle_cross_std"
 readelf -h "$binary" | grep -q "Machine:.*$machine"
-timeout 60 "qemu-$arch" -L "${QEMU_LD_PREFIX:-/usr/$arch-linux-gnu}" "$binary" >output
+timeout 60 "qemu-$arch" -L "$loader" "$binary" >output
 grep -Fx "$arch std 42" output

@@ -36,6 +36,10 @@ jobs:
           rustup target add --toolchain nightly-2026-11-13 x86_64-unknown-linux-gnu riscv64gc-unknown-linux-gnu
           sudo apt-get update -qq
           sudo apt-get install -y gcc-x86-64-linux-gnu libc6-dev-amd64-cross gcc-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user
+          root=$(rustc +nightly-2026-11-13 --print sysroot)
+          for probe in cpu zb; do
+            LD_LIBRARY_PATH="$root/lib" python3 "tools/test-riscv64-$probe.py" "$root/bin/rustc" target/tools/librustc_codegen_cranelift.so
+          done
           for arch in x86_64 riscv64; do
             tools/test-cross-cli.sh target/tools/librustc_codegen_cranelift.so "$arch"
           done
@@ -71,7 +75,7 @@ jobs:
       - name: Build the patched Cranelift backend
         run: |
           rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src,rustc-codegen-cranelift-preview,llvm-tools-preview,clippy
-          rustup target add --toolchain nightly-2026-11-13 aarch64-unknown-linux-gnu aarch64-unknown-linux-musl riscv64gc-unknown-linux-gnu
+          rustup target add --toolchain nightly-2026-11-13 aarch64-unknown-linux-gnu aarch64-unknown-linux-musl riscv64gc-unknown-linux-gnu riscv64gc-unknown-linux-musl
           sudo apt-get update -qq
           sudo apt-get install -y binutils-aarch64-linux-gnu binutils-riscv64-linux-gnu gcc-aarch64-linux-gnu libc6-dev-arm64-cross gcc-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user
           tools/build-cranelift.sh
@@ -117,10 +121,13 @@ jobs:
             tools/test-cross-std.sh target/tools/librustc_codegen_cranelift.so "$arch"
             python3 tools/test-cross-library.py target/tools/librustc_codegen_cranelift.so "$arch"
           done
-      - name: Run static ARM64 musl Cargo binaries, tests and doctests
+      - name: Run static ARM64 and RV64 musl Cargo binaries, tests and doctests
         env:
           RUSTUP_TOOLCHAIN: nightly-2026-11-13
-        run: tools/test-aarch64-musl-cli.sh target/tools/librustc_codegen_cranelift.so
+        run: |
+          for arch in aarch64 riscv64; do
+            tools/test-aarch64-musl-cli.sh target/tools/librustc_codegen_cranelift.so "$arch"
+          done
       - name: Compare AArch64 and RV64 calls with LLVM under emulation
         run: |
           python3 -m venv "$RUNNER_TEMP/abi"
@@ -142,6 +149,7 @@ jobs:
           libm="$RUNNER_TEMP/libm-0.2.16.crate"
           curl -fsSL --retry 3 --max-time 300 https://static.crates.io/crates/libm/libm-0.2.16.crate -o "$libm" || status=1
           for target in aarch64-unknown-linux-gnu riscv64gc-unknown-linux-gnu; do
+            python3 tools/test-big-simd-interop.py "$root/bin/rustc" "$plugin" --target "$target" || status=1
             python3 tools/test-portable-simd.py "$root/bin/rustc" "$plugin" --target "$target" || status=1
             python3 tools/test-cross-simd-lanes.py "$root/bin/rustc" "$plugin" --target "$target" || status=1
           done

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Compare the target's prebuilt standard library on both code generators.
 set -euo pipefail
+loader="${QEMU_S390X_LD_PREFIX:-${QEMU_LD_PREFIX:-/usr/s390x-linux-gnu}}"
 rustc=$(realpath -e "${1:?expected pinned rustc}")
 plugin=$(realpath -e "${2:?expected matching backend}")
 source=$(realpath -e "${BASH_SOURCE[0]%.sh}.rs")
@@ -23,7 +24,7 @@ for level in 0 3; do
             fi
             "$rustc" "${flags[@]}" "-Zcodegen-backend=$backend" "-Copt-level=$level" \
                 "${kind[@]}" "$source" -o app
-            timeout 60 qemu-s390x -L "${QEMU_LD_PREFIX:-/usr/s390x-linux-gnu}" \
+            timeout 60 qemu-s390x -L "$loader" \
                 ./app "${args[@]}" >"$engine.$mode"
             if [[ $mode == run ]]; then
                 grep -Fxq 's390x 1023 (7, 23)' "$engine.$mode"
@@ -38,7 +39,7 @@ for level in 0 3; do
             grep -Eq '[[:space:]]cdsg[[:space:]]' disassembly
             grep -q '<__rustle_cdsg_' disassembly
         fi
-        timeout 120 qemu-s390x -L "${QEMU_LD_PREFIX:-/usr/s390x-linux-gnu}" ./contention
+        timeout 120 qemu-s390x -L "$loader" ./contention
     done
     cmp llvm.run rustle.run
     echo "s390x std, TLS, unwind and atomic contention passed at O$level"
