@@ -16,7 +16,9 @@ HOST_TARGETS = (TARGET, ARM64)
 SECTION = re.compile(rb"^\s*\[\s*[0-9]+\]\s+(\S+)", re.M)
 LLVM_LIBS = ("libLLVM", "libclang", "liblld", "libLTO", "librustc_codegen_llvm", "LLVMgold",
              "libcompiler_rt", "libcompiler-rt")
-NEEDED = re.compile(rb"\(NEEDED\).*?\[(.*)\]$", re.M)
+DYNAMIC_LIBRARY = re.compile(
+    rb"^[ \t]*0x[0-9a-fA-F]+[ \t]+\((NEEDED|SONAME|FILTER|AUXILIARY|AUDIT|DEPAUDIT)\).*?\[(.*)\]$", re.M
+)
 ELF_HEADER = re.compile(rb"^ *(Class|Machine|Data): +(.+)$", re.M)
 HOST_FIELDS = {b"Class": b"ELF64", b"Machine": b"Advanced Micro Devices X86-64",
                b"Data": b"2's complement, little endian"}
@@ -144,8 +146,6 @@ def _inspect(path, problems, *, target=TARGET):
         problems["unrecognized-artifact"] += 1
     if not (elf or archive):
         return
-    if path.name.startswith(LLVM_LIBS):
-        problems["llvm-library"] += 1
     if llvm_program(path.name):
         problems["llvm-tool"] += 1
     # GNU readelf walks every rlib member without loading binutils plugins.
@@ -169,9 +169,21 @@ def _inspect(path, problems, *, target=TARGET):
     headers = ELF_HEADER.findall(result.stdout)
     if {key for key, _ in headers} != fields.keys() or any(value != fields[key] for key, value in headers):
         problems["foreign-target"] += 1
-    # DT_NEEDED may store the path given to ld when the provider has no SONAME.
-    if any(os.path.basename(os.fsdecode(name)).startswith(LLVM_LIBS)
-           for name in NEEDED.findall(result.stdout)):
+    # A copied library can have a different filename from its DT_SONAME.
+    # Filters, auxiliary libraries and loader auditors are separate from
+    # DT_NEEDED. Only audit tags carry colon-separated lists of objects.
+    library = path.name.startswith(LLVM_LIBS)
+    dependency = False
+    for tag, value in DYNAMIC_LIBRARY.findall(result.stdout):
+        names = value.split(b":") if tag in (b"AUDIT", b"DEPAUDIT") else (value,)
+        if any(os.path.basename(os.fsdecode(name)).startswith(LLVM_LIBS) for name in names):
+            if tag == b"SONAME":
+                library = True
+            else:
+                dependency = True
+    if library:
+        problems["llvm-library"] += 1
+    if dependency:
         problems["llvm-dependency"] += 1
     for name in SECTION.findall(result.stdout):
         if name in (b".llvmbc", b".llvmcmd", b".llvm.lto"):

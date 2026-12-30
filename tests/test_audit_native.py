@@ -428,6 +428,31 @@ rustle_with_gnu_tools "$3" bash -eu -c '
         with self.assertRaisesRegex(AuditError, "llvm-dependency=1, llvm-tool=1"):
             audit(host=self.host, portable=self.product)
 
+    def test_packaged_soname_and_loader_dependencies(self):
+        # Inspect the records without loading the test libraries.
+        providers = [
+            ("soname", "libLLVM-23.so"),
+            ("filter", "libclang.so"),
+            ("auxiliary", "private/liblldELF.so"),
+            ("audit", "libother.so:private/LLVMgold.so"),
+            ("depaudit", "libcompiler_rt.so:private/libother.so"),
+        ]
+        for option, value in providers:
+            build("gcc", "-shared", "-fuse-ld=bfd", f"-Wl,--{option},{value}",
+                  self.obj, "-o", self.std / f"provider-{option}.so")
+        with self.assertRaises(AuditError) as caught:
+            audit(portable=self.product)
+        self.assertIn("llvm-library=1", str(caught.exception))
+        self.assertIn("llvm-dependency=4", str(caught.exception))
+        self.assertNotIn("private", str(caught.exception))
+
+    def test_packaged_library_identity_ignores_search_paths_and_text(self):
+        build("gcc", "-shared", "-fuse-ld=bfd", "-Wl,-rpath,libLLVM-cache",
+              "-Wl,--soname,libordinary.so", "-Wl,--audit,libLLVM-cache/libordinary.so",
+              "-x", "c", "-", "-o", self.std / "ordinary.so",
+              source='const char *description = "(SONAME) Library soname: [libLLVM.so]";')
+        audit(portable=self.product)
+
     def test_foreign_members_and_embedded_payloads(self):
         # Neither source fixtures nor opaque data within ELF are additional
         # target executables. A standalone WebAssembly file is a foreign target.

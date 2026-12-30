@@ -796,7 +796,10 @@ python3 tools/audit-native.py --host target/host --portable target/portable
 The audit inspects compiler tools, libraries, plugins and object members
 of Rust archives. It rejects LLVM bitcode, LLVM sections and unexpected
 standalone archives such as bundled sanitizer runtimes. It excludes
-vendored source fixtures. GNU readelf also checks definitions and unresolved
+vendored source fixtures. For shared libraries, it checks filenames,
+ELF sonames, dependencies, filters, auxiliary libraries and loader audit
+modules. A search path alone does not identify a library.
+GNU readelf also checks definitions and unresolved
 references for selected LLVM C and C++ entry points in symbol tables. This
 cannot detect every static library, especially after stripping. Machine code alone cannot establish which compiler
 produced it. Use the loader audit during reseeding to check the running tools.
