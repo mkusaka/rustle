@@ -721,8 +721,7 @@ fn config(dir: &Path) -> bool {
 // checks restricted to the concrete target, including repeated flags.
 fn cargo_targets(flags: &[String]) -> Result<(bool, std::collections::BTreeSet<String>)> {
     let mut args = flags.iter();
-    let mut host = false;
-    let mut cross = std::collections::BTreeSet::new();
+    let mut targets = Vec::new();
     while let Some(arg) = args.next() {
         let target = if arg == "--target" {
             args.next().ok_or("missing argument to --target")?.as_str()
@@ -731,6 +730,17 @@ fn cargo_targets(flags: &[String]) -> Result<(bool, std::collections::BTreeSet<S
         } else {
             continue;
         };
+        targets.push(target);
+    }
+    target_set(targets)
+}
+
+fn target_set<'a>(
+    targets: impl IntoIterator<Item = &'a str>,
+) -> Result<(bool, std::collections::BTreeSet<String>)> {
+    let mut host = false;
+    let mut cross = std::collections::BTreeSet::new();
+    for target in targets {
         if cross_linker(target).is_some() {
             cross.insert(target.to_owned());
         } else if CARGO_HOST_TARGETS.contains(&target) {
@@ -740,6 +750,29 @@ fn cargo_targets(flags: &[String]) -> Result<(bool, std::collections::BTreeSet<S
         }
     }
     Ok((host, cross))
+}
+
+// An explicit --target wins over build.target. Scalar overrides replace
+// the environment, while Cargo combines lists. Leave configured targets
+// to Cargo so its host/target split and output paths remain unchanged.
+fn configured_targets(
+    configs: &[&str],
+    default: Option<&str>,
+) -> Result<(bool, std::collections::BTreeSet<String>)> {
+    let mut targets: Vec<&str> = default.into_iter().collect();
+    for config in configs {
+        if let Some((key, value)) = config.split_once('=')
+            && key.trim_matches([' ', '\t']) == "build.target"
+        {
+            let values = inline_config::targets(value)
+                .ok_or("unsupported inline --config override for Cranelift")?;
+            if !value.trim_start().starts_with('[') {
+                targets.clear();
+            }
+            targets.extend(values);
+        }
+    }
+    target_set(targets)
 }
 
 // Rustle consumes this option to isolate artifacts, so Cargo cannot catch
@@ -901,7 +934,13 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     };
     // Only bare entry points bypass the hosted backend in automatic mode.
     let automatic = !bridge && matches!(requested.as_str(), "" | "auto");
-    let (host_target, cross_targets) = cargo_targets(flags)?;
+    let configs = inline_config::overrides(flags)?;
+    let (host_target, cross_targets) = match cargo_targets(flags)? {
+        (false, cross) if cross.is_empty() => {
+            configured_targets(&configs, env::var("CARGO_BUILD_TARGET").ok().as_deref())?
+        }
+        explicit => explicit,
+    };
     let cross = !cross_targets.is_empty();
     let explicit_target = host_target || cross;
     if cross
@@ -935,13 +974,11 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     if mixed && only {
         return Err("Cranelift-only mode cannot produce a Rustle entry binary".into());
     }
-    let configs = if clif {
-        inline_config::overrides(flags)?
-    } else if option(flags, "--config")?.is_some() {
+    if clif {
+        inline_config::validate(&configs)?;
+    } else if !configs.is_empty() {
         return Err(fallback().into());
-    } else {
-        Vec::new()
-    };
+    }
     let cargo_home = home("CARGO_HOME", ".cargo")?;
     let mut workspace = None;
     let base = base_dir(flags, &cargo_home, clif, &configs, probe, &mut workspace)?;
@@ -1676,6 +1713,36 @@ mod tests {
         assert!(parse(&["--target", RV64, "--target=other"]).is_err());
         assert!(parse(&["--target", ARM64, "--target=other"]).is_err());
         assert!(parse(&["--target"]).is_err());
+    }
+
+    #[test]
+    fn configured_cargo_targets() {
+        use super::{ARM64, configured_targets};
+        let host = "build.target='host-tuple'";
+        let arm = "build.target='aarch64-unknown-linux-gnu'";
+        let list = "build.target=['host-tuple']";
+        let cross = std::collections::BTreeSet::from([ARM64.to_owned()]);
+        assert_eq!(
+            configured_targets(&[], None).unwrap(),
+            (false, Default::default())
+        );
+        assert_eq!(
+            configured_targets(&[], Some(ARM64)).unwrap(),
+            (false, cross.clone())
+        );
+        assert_eq!(
+            configured_targets(&[host], Some(ARM64)).unwrap(),
+            (true, Default::default())
+        );
+        assert_eq!(
+            configured_targets(&[arm, host], None).unwrap(),
+            (true, Default::default())
+        );
+        assert_eq!(
+            configured_targets(&[list], Some(ARM64)).unwrap(),
+            (true, cross)
+        );
+        assert!(configured_targets(&[], Some("other")).is_err());
     }
 
     #[test]

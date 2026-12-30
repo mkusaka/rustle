@@ -70,4 +70,5 @@ for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py
     "$cli" rustle test "${args[@]}" >stdout
     test "$(grep -Fc '1 passed; 0 failed' stdout)" -eq 2
 done
+"$repo/tools/test-cross-targets.sh"
 "$repo/tools/test-cross-build-std.sh" "$root"

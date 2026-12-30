@@ -52,6 +52,30 @@ fn unquote(value: &str) -> Option<&str> {
         .or_else(|| value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
 }
 
+// Target triples contain neither commas nor escapes. Reject empty entries
+// and extra assignments before handing an inline override to Cargo.
+pub(crate) fn targets(value: &str) -> Option<Vec<&str>> {
+    let value = value.trim_matches([' ', '\t']);
+    let items = if let Some(array) = value.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let array = array.trim_end_matches([' ', '\t']);
+        array.strip_suffix(',').unwrap_or(array)
+    } else {
+        unquote(value)?;
+        if value.contains(',') {
+            return None;
+        }
+        value
+    };
+    items
+        .split(',')
+        .map(|item| {
+            let target = unquote(item.trim_matches([' ', '\t']))?;
+            (crate::CARGO_HOST_TARGETS.contains(&target) || crate::cross_linker(target).is_some())
+                .then_some(target)
+        })
+        .collect()
+}
+
 fn allowed(text: &str) -> bool {
     let Some((key, value)) = text.split_once('=') else {
         return false;
@@ -68,24 +92,7 @@ fn allowed(text: &str) -> bool {
     match key.as_slice() {
         ["build", "build-dir" | "target-dir"] => quoted
             .is_some_and(|path| !path.is_empty() && !path.contains(['\n', '\r', '\\', '\'', '"'])),
-        // The wrapper always passes an explicit host target. Never
-        // silently drop a different or additional configured target.
-        ["build", "target"] => {
-            let host = |item: &str| {
-                unquote(item.trim_matches([' ', '\t']))
-                    .is_some_and(|target| crate::CARGO_HOST_TARGETS.contains(&target))
-            };
-            if let Some(items) = value.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                let items = items.trim_end_matches([' ', '\t']);
-                items
-                    .strip_suffix(',')
-                    .unwrap_or(items)
-                    .split(',')
-                    .all(host)
-            } else {
-                host(value)
-            }
-        }
+        ["build", "target"] => targets(value).is_some(),
         ["target", target, "linker"] if *target == crate::TARGET => quoted == Some("gcc"),
         ["target", target, "linker"] => {
             crate::cross_linker(target).is_some_and(|linker| quoted == Some(linker))
@@ -146,7 +153,6 @@ pub(crate) fn overrides(flags: &[String]) -> crate::Result<Vec<&str>> {
         };
         values.push(value);
     }
-    validate(&values)?;
     Ok(values)
 }
 
@@ -174,6 +180,9 @@ mod tests {
             "build.target='x86_64-unknown-linux-gnu'",
             "build.target=['host-tuple']",
             "build.target=['host-tuple','x86_64-unknown-linux-gnu', ]",
+            "build.target=['host-tuple','aarch64-unknown-linux-gnu']",
+            "build.target='aarch64-unknown-linux-gnu'",
+            "build.target=['host-tuple', 'riscv64gc-unknown-linux-gnu', ]",
             r#"build.target = [ "x86_64-unknown-linux-gnu", ]"#,
             "build.jobs=-1",
             "build.jobs='default'",
@@ -213,7 +222,8 @@ mod tests {
             "build.target='other'",
             "build.target=[]",
             "build.target=['host-tuple',,'host-tuple']",
-            "build.target=['host-tuple','aarch64-unknown-linux-gnu']",
+            "build.target=['host-tuple',,]",
+            "build.target='host-tuple','aarch64-unknown-linux-gnu'",
             "build.target=['x86_64-unknown-linux-gnu','other']",
             "build.target=['x86_64-unknown-linux-gnu']\nbuild.rustc='other'",
             "build.build-dir=''",

@@ -69,7 +69,39 @@ def option(args, name):
     return next(option_values(args, name), None)
 
 
-def inline_config_allowed(text):
+def inline_targets(value):
+    value = value.strip(" \t")
+    if value.startswith("[") and value.endswith("]"):
+        items = value[1:-1].rstrip(" \t").removesuffix(",").split(",")
+    else:
+        items = [value]
+    result = []
+    for item in items:
+        item = item.strip(" \t")
+        if item not in (f"{q}{target}{q}" for q in ("'", '"') for target in (*CARGO_HOST_TARGETS, *CROSS_LINKERS)):
+            return None
+        result.append(item[1:-1])
+    return result
+
+
+def cargo_targets(flags, env):
+    targets = list(option_values(flags, "--target"))
+    if targets:
+        return targets
+    targets = [env["CARGO_BUILD_TARGET"]] if "CARGO_BUILD_TARGET" in env else []
+    for config in option_values(flags, "--config"):
+        key, _, value = config.partition("=")
+        if key.strip(" \t") == "build.target":
+            values = inline_targets(value)
+            if not values:
+                raise Error("unsupported inline --config override for Cranelift")
+            if not value.lstrip().startswith("["):
+                targets.clear()
+            targets.extend(values)
+    return targets
+
+
+def inline_config_allowed(text, *, targets_only=False):
     key, _, value = text.partition("=")
     key, value = key.strip(" \t"), value.strip(" \t")
     quoted = value[1:-1] if len(value) >= 2 and value[0] in ("'", '"') and value[0] == value[-1] else None
@@ -78,11 +110,8 @@ def inline_config_allowed(text):
     if key in ("build.build-dir", "build.target-dir"):
         return bool(quoted) and not any(char in quoted for char in "\n\r\\'\"")
     if key == "build.target":
-        values = [value]
-        if value.startswith("[") and value.endswith("]"):
-            values = value[1:-1].rstrip(" \t").removesuffix(",").split(",")
-        hosts = {quote + target + quote for target in CARGO_HOST_TARGETS for quote in ("'", '"')}
-        return all(item.strip(" \t") in hosts for item in values)
+        items = inline_targets(value)
+        return bool(items) and (not targets_only or all(item in CARGO_HOST_TARGETS for item in items))
     if key == f"target.{TARGET}.linker":
         return quoted == "gcc"
     for target, linker in CROSS_LINKERS.items():
@@ -133,7 +162,7 @@ def check_inline_configs(flags, *, targets_only=False):
         if targets_only and re.sub(r"""[ "'\t]""", "", value.partition("=")[0]) != "build.target":
             continue
         # Cargo prefers an existing file even if its name looks like a setting.
-        if inline_config_allowed(value):
+        if inline_config_allowed(value, targets_only=targets_only):
             try:
                 os.lstat(value)
             except FileNotFoundError:
@@ -1273,7 +1302,7 @@ def plan(command, args, env, watch_inputs=None):
         return json.loads(output(cargo, "metadata", "--format-version=1", "--no-deps",
                                  *(["--manifest-path", manifest] if manifest else []), *configs, env=probe))
 
-    targets = list(option_values(flags, "--target"))
+    targets = cargo_targets(flags, env)
     if any(t not in (*CARGO_HOST_TARGETS, *CROSS_LINKERS) for t in targets):
         raise Error("unsupported target; expected " + ", ".join((TARGET, *CROSS_LINKERS)))
     if any(t in CROSS_LINKERS for t in targets):

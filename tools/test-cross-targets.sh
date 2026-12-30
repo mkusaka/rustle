@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Compare configured and explicit targets in the same workspace and cache.
+set -euo pipefail
+target=${PROBE_TARGET:?}
+arch=${PROBE_ARCH:?}
+repo=${RUSTLE_ROOT:?}
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+cd "$work"
+mkdir src
+cat > Cargo.toml <<'TOML'
+[package]
+name = "multi_target"
+edition = "2024"
+version = "0.1.0"
+[workspace]
+TOML
+cat > src/main.rs <<'RUST'
+fn main() { println!("{}", std::env::consts::ARCH); }
+RUST
+for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py"; do
+    export CARGO_TARGET_DIR="$work/$(basename "$cli")"
+    "$cli" rustle build --offline --target host-tuple --target="$target"
+    for triple in x86_64-unknown-linux-gnu "$target"; do
+        test -x "$CARGO_TARGET_DIR"/rustle/*/"$triple"/debug/multi_target
+    done
+    CARGO_BUILD_TARGET=host-tuple "$cli" rustle run --offline --target "$target" >stdout
+    grep -Fx "$arch" stdout
+    CARGO_BUILD_TARGET="$target" "$cli" rustle run --offline >stdout
+    grep -Fx "$arch" stdout
+    "$cli" rustle run --offline --config "build.target='$target'" >stdout
+    grep -Fx "$arch" stdout
+    # The same target set must reuse one isolated report/cache directory,
+    # regardless of argument order or the source of the target settings.
+    test "$(find "$CARGO_TARGET_DIR/rustle" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 2
+    "$cli" rustle build --offline --config "build.target=['$target', 'host-tuple', ]"
+    test "$(find "$CARGO_TARGET_DIR/rustle" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 2
+done

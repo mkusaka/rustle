@@ -16,6 +16,20 @@ from test_hosted import ROOT, PLUGIN, CLI, NIGHTLY
 
 
 class WorkspaceSelection(unittest.TestCase):
+    def test_configured_cargo_targets(self):
+        cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
+        parse = cli["cargo_targets"]
+        arm = "aarch64-unknown-linux-gnu"
+        env = {"CARGO_BUILD_TARGET": arm}
+        self.assertEqual(parse([], env), [arm])
+        self.assertEqual(parse(["--target=host-tuple"], env), ["host-tuple"])
+        self.assertEqual(parse(["--config", "build.target='host-tuple'"], env), ["host-tuple"])
+        self.assertEqual(parse(["--config=build.target=['host-tuple']"], env), [arm, "host-tuple"])
+        self.assertEqual(parse(["--config", f"build.target=['host-tuple', '{arm}', ]"], {}), ["host-tuple", arm])
+        for value in ("[]", "['host-tuple',,]", "'host-tuple','host-tuple'", "['host-tuple','other']"):
+            with self.assertRaises(cli["Error"]):
+                parse(["--config", f"build.target={value}"], {})
+
     def test_target_directory_arguments(self):
         cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
         parse = cli["target_directory"]
@@ -34,9 +48,14 @@ class WorkspaceSelection(unittest.TestCase):
             check(["--config", "build.target=['host-tuple']", "--config=build.target=['host-tuple']"],
                   targets_only=strict)
             check(["--config=build.target=['host-tuple','x86_64-unknown-linux-gnu', ]"], targets_only=strict)
+            for value in ('build.target=["host-tuple","aarch64-unknown-linux-gnu"]',
+                          "build.target='aarch64-unknown-linux-gnu'"):
+                if strict:
+                    with self.assertRaises(cli["Error"]):
+                        check(["--config", value], targets_only=True)
+                else:
+                    check(["--config", value])
             for value in ('build.target=[]', "build.target=['host-tuple',,'host-tuple']",
-                          'build.target=["host-tuple","aarch64-unknown-linux-gnu"]',
-                          "build.target='aarch64-unknown-linux-gnu'",
                           'build . "target" = ["host-tuple","other"]'):
                 with self.assertRaises(cli["Error"]):
                     check(["--config", value], targets_only=strict)

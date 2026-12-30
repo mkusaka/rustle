@@ -242,9 +242,14 @@ cargo rustle build --config build.jobs=2 --config net.offline=true --config 'pro
 ```
 
 Cargo accepts `--target host-tuple` as an alias for
-`--target x86_64-unknown-linux-gnu` on this host. The `build.target` key
-accepts either spelling as a string or a list containing only these host
-spellings. Other supported keys are `build.jobs`, `build.incremental`, `build.target-dir`, `build.build-dir`, `net.offline`, `net.retry`
+`--target x86_64-unknown-linux-gnu` on this host. Explicit `--target` arguments override
+`CARGO_BUILD_TARGET` and inline `--config build.target=...`. Use either host
+spelling, `aarch64-unknown-linux-gnu` or `riscv64gc-unknown-linux-gnu` as a
+string or an array. For example, to build for both the host and AArch64,
+pass `--config 'build.target=["host-tuple","aarch64-unknown-linux-gnu"]'`.
+Cross-compilation uses Cranelift alone and requires a target toolchain.
+
+Other supported keys are `build.jobs`, `build.incremental`, `build.target-dir`, `build.build-dir`, `net.offline`, `net.retry`
 and `profile.<name>.<field>`, where the field is `opt-level`, `codegen-units`,
 `debug`, `debug-assertions`, `overflow-checks`, `strip`, `split-debuginfo`, `inherits`,
 `panic`, `lto` or `incremental`.
@@ -256,7 +261,8 @@ Both `@` and `:` can separate the package and version. Use `"*"` for all
 non-workspace dependencies.
 Use `inherits`, `panic` and `lto` only at the profile level. A custom profile can
 inherit a base profile without changing the manifest. Inline linker configuration
-is limited to `target.x86_64-unknown-linux-gnu.linker="gcc"`.
+accepts `gcc` on the host, `aarch64-linux-gnu-gcc` on AArch64 and
+`riscv64-linux-gnu-gcc` on RV64 using `target.<triple>.linker`.
 
 ```bash
 cargo rustle test --config profile.dev.build-override.opt-level=1 --config profile.dev.package.serde_derive.debug=0
