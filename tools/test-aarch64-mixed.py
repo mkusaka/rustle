@@ -106,7 +106,10 @@ def execute(caller, callee, values, result):
         cpu.reg_write(UC_ARM64_REG_X0 + i, bits)
     for i, bits in enumerate(values):
         cpu.reg_write(UC_ARM64_REG_Q0 + i, bits)
-    cpu.emu_start(CALLER, END, count=512)
+    cpu.emu_start(CALLER, CALLEE, count=512)
+    if cpu.reg_read(UC_ARM64_REG_PC) != CALLEE or cpu.reg_read(UC_ARM64_REG_SP) % 16:
+        raise AssertionError("C call did not enter the receiver with a 16-byte aligned stack")
+    cpu.emu_start(CALLEE, END, count=512)
     if cpu.reg_read(UC_ARM64_REG_PC) != END or cpu.reg_read(UC_ARM64_REG_SP) != STACK:
         raise AssertionError("C call did not restore the stack and return")
     if result == "u64":

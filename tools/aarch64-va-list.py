@@ -79,11 +79,8 @@ fn rustle_va_supported<'tcx>(tcx: TyCtxt<'tcx>, arg: &rustc_target::callconv::Ar
         PassMode::Cast { .. } | PassMode::Indirect { .. } => {
             let params = arg.get_abi_param(tcx);
             (params.len() <= 2 && params.iter().all(|p| p.value_type.is_int()))
-                || (crate::rustle_elf_aapcs64(&tcx.sess.target)
-                    && matches!(arg.mode, PassMode::Cast { .. })
-                    && (1..=4).contains(&params.len())
-                    && matches!(params[0].value_type, types::F32 | types::F64)
-                    && params.iter().all(|p| p.value_type == params[0].value_type)
+                || (matches!(arg.mode, PassMode::Cast { .. })
+                    && aarch64_hfa_params(&params)
                     && arg.layout.align.bytes() <= 8)
         }
         _ => false,
@@ -108,7 +105,13 @@ fn rustle_aarch64_va_layout(fx: &FunctionCx<'_, '_, '_>) -> (usize, usize, i64) 
                 fp += params.len();
             } else {
                 fp = 8;
-                stack += arg.layout.size.bytes().next_multiple_of(8);
+                let size = arg.layout.size.bytes();
+                if fx.tcx.sess.target.is_like_darwin {
+                    let width = u64::from(params[0].value_type.bytes());
+                    stack = stack.next_multiple_of(width) + size;
+                } else {
+                    stack += size.next_multiple_of(8);
+                }
             }
             continue;
         }

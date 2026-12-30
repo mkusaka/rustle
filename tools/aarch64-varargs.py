@@ -1,4 +1,4 @@
-"""Lower scalar and integer-class aggregate AArch64 C variadic calls using the selected platform PCS."""
+"""Lower scalar and aggregate AArch64 C variadic calls using the selected platform PCS."""
 from pathlib import Path
 import sys
 
@@ -22,11 +22,14 @@ path.write_text(head + """
                 // AAPCS64 uses the usual separate GPR and FP banks. Windows
                 // passes even named floating-point parameters in GPRs. Darwin
                 // passes only the unnamed parameters on the stack.
-                let mut fixed_arg_count = fixed_arg_count;
-                if let Some(index) = aarch64_x7_pad(fx.tcx, fn_abi) {
-                    // Signature and value adjustments share the x7 filler.
-                    fixed_arg_count += usize::from(index < fixed_arg_count);
-                }
+                // Each synthetic Darwin register filler inserted before
+                // the original boundary is part of the fixed prefix.
+                let fixed_arg_count = if apple {
+                    fixed_arg_count + rustle_stack_fixes(fx.tcx, fn_abi).0.into_iter()
+                        .filter(|&(index, fix)| index < fixed_arg_count
+                            && matches!(fix, RustleStackFix::SkipWord | RustleStackFix::SkipV))
+                        .count()
+                } else { fixed_arg_count };
                 rustle_stack_signature(fx.tcx, fn_abi, &mut abi_params);
                 if fn_abi.args.iter().any(|a| !rustle_va_supported(fx.tcx, a))
                     || abi_params.iter().any(|p| !(matches!(p.value_type,

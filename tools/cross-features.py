@@ -79,6 +79,8 @@ fn rustle_aarch64_features(sess: &EarlySession, defaults: &[Symbol]) -> UnordSet
         .chain(RUSTLE_AARCH64_FLAGS.iter().map(|&(rust, _)| rust))
         .map(Symbol::intern)
         .filter(|sym| features.contains(sym))
+        // rustc requires these ABI features to be enabled together.
+        .chain(features.contains(&sym::neon).then(|| Symbol::intern("fp-armv8")))
         .collect()
 }
 """

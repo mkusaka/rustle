@@ -9,11 +9,11 @@ import sys
 import tempfile
 
 from unicorn import Uc, UC_ARCH_RISCV, UC_MODE_RISCV64
-from unicorn.riscv_const import (UC_RISCV_REG_RA, UC_RISCV_REG_PC, UC_RISCV_REG_SP,
+from unicorn.riscv_const import (UC_RISCV_REG_RA, UC_RISCV_REG_PC, UC_RISCV_REG_SP, UC_RISCV_REG_S0,
                                  UC_RISCV_REG_A0, UC_RISCV_REG_FA0, UC_RISCV_REG_MSTATUS)
 
 SOURCE = runpy.run_path(str(Path(__file__).with_name("target-matrix.py")))["SOURCE"]
-CALLER, CALLEE, END, STACK = 0x10000, 0x20000, 0x30000, 0x60000
+CALLER, CALLEE, END, STACK = 0x10000, 0x20000, 0xA0000, 0xD0000
 LAST, FIRST, SECOND = 0xAABBCCDD11223344, 0x556677889900AABB, 0x1122334455667788
 FP = (0xfff8000012345678, 0xfff8000087654321)
 
@@ -71,6 +71,32 @@ def fixture():
 #[unsafe(no_mangle)] pub extern "C" fn read_{key}_{result}({sig})->{result}{{{field}}}
 """)
             cases.append((f"send_{key}_{result}", f"read_{key}_{result}", result, expected))
+    # LP64D can split a float/integer aggregate between register banks
+    # only when both banks have space. Check the next scalar in each bank
+    # as well, including the case where a7 holds half the fallback pair.
+    for ty, members in (("FloatInt", "f:f64,i:u64"), ("IntFloat", "i:u64,f:f64")):
+        src.append(f"#[repr(C)] pub struct {ty} {{ {members} }}")
+        for gp, fp in product((6, 7, 8, 9), repeat=2):
+            key = f"{ty}_{gp}_{fp}"
+            args = [f"p{i}:u64" for i in range(gp)] + [f"d{i}:f64" for i in range(fp)]
+            sig = ",".join(args + [f"pair:{ty}", "last:u64", "after:f64"])
+            call = ",".join(["first"] * gp + ["lo"] * fp +
+                            [f"{ty}{{f:hi,i:second}}", "last", "lo"])
+            for result in ("u64", "f64"):
+                src.append(f"""
+#[unsafe(no_mangle)] pub extern "C" fn send_{key}_{result}(
+    sink:extern "C" fn({sig})->{result},last:u64,first:u64,second:u64,lo:f64,hi:f64
+)->{result} {{
+    sink({call})
+}}
+""")
+            for i, (field, result, expected) in enumerate((
+                ("pair.i", "u64", SECOND), ("pair.f", "f64", FP[1]),
+                ("last", "u64", LAST), ("after", "f64", FP[0]),
+            )):
+                recv = f"read_{key}_{i}"
+                src.append(f'#[unsafe(no_mangle)] pub extern "C" fn {recv}({sig})->{result}{{{field}}}')
+                cases.append((f"send_{key}_{result}", recv, result, expected))
     return "\n".join(src).encode(), cases
 
 
@@ -140,13 +166,19 @@ def execute(caller, callee, result, narrow):
     cpu.reg_write(UC_RISCV_REG_MSTATUS, 3 << 13)
     cpu.reg_write(UC_RISCV_REG_SP, STACK)
     cpu.reg_write(UC_RISCV_REG_RA, END)
+    cpu.reg_write(UC_RISCV_REG_S0, 0x1BADB002)
     for i, bits in enumerate([entry, LAST, FIRST, SECOND]):
         cpu.reg_write(UC_RISCV_REG_A0 + i, bits)
     for i, bits in enumerate(FP):
         cpu.reg_write(UC_RISCV_REG_FA0 + i, bits | (0xffffffff00000000 if narrow else 0))
-    cpu.emu_start(CALLER, END, count=512)
+    cpu.emu_start(CALLER, entry, count=512)
+    if cpu.reg_read(UC_RISCV_REG_PC) != entry or cpu.reg_read(UC_RISCV_REG_SP) % 16:
+        raise AssertionError("C call did not enter the receiver with a 16-byte aligned stack")
+    cpu.emu_start(entry, END, count=512)
     if cpu.reg_read(UC_RISCV_REG_PC) != END or cpu.reg_read(UC_RISCV_REG_SP) != STACK:
         raise AssertionError("C call did not restore the stack and return")
+    if cpu.reg_read(UC_RISCV_REG_S0) != 0x1BADB002:
+        raise AssertionError("C call did not restore the frame pointer register")
     if result == "u128":
         return cpu.reg_read(UC_RISCV_REG_A0) | (cpu.reg_read(UC_RISCV_REG_A0+1) << 64)
     if result == "u64":

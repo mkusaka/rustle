@@ -22,7 +22,9 @@ def fixture():
     senders = [PRELUDE]
     receivers = [PRELUDE]
     cases = []
-    for gp, fp, named in product((1, 4, 5, 6, 7, 8, 9, 10), (0, 1, 8, 9), (False, True)):
+    for gp, fp, named in product(range(11), (0, 1, 8, 9), (False, True)):
+        if gp == fp == 0:
+            continue
         key = f"{gp}_{fp}_{int(named)}"
         args = [f"p{i}:u64" for i in range(gp)] + [f"d{i}:f64" for i in range(fp)]
         vals = ["last"] * gp + ["lo"] * fp
@@ -30,16 +32,19 @@ def fixture():
             args.append("wide:u128")
             vals.append("wide")
         sig = ",".join(args)
-        tail = ["hi"] + ([] if named else ["wide"]) + ["lo", "last"]
+        tail = ["hi"] + ([] if named else ["wide"]) + ["lo", "last", "last as u32", "hi"]
         call = ",".join(vals + tail)
         reads = "let extra:f64=unsafe{va_arg(&mut ap)};"
         if not named:
             reads += "let wide:u128=unsafe{va_arg(&mut ap)};"
         reads += "let after:f64=unsafe{va_arg(&mut ap)};"
         reads += "let tail:u64=unsafe{va_arg(&mut ap)};"
+        reads += "let narrow=unsafe{va_arg::<u32>(&mut ap)} as u64;"
+        reads += "let end:f64=unsafe{va_arg(&mut ap)};"
         fields = [("extra", "f64", rv["FP"][1]), ("after", "f64", rv["FP"][0]),
                   ("wide", "u128", rv["FIRST"] | rv["SECOND"] << 64),
-                  ("tail", "u64", rv["LAST"])]
+                  ("tail", "u64", rv["LAST"]), ("narrow", "u64", rv["LAST"] & 0xffffffff),
+                  ("end", "f64", rv["FP"][1])]
         if fp:
             fields.append((f"d{fp-1}", "f64", rv["FP"][0]))
         for result in ("u64", "u128", "f64"):
@@ -62,7 +67,7 @@ def main(compiler, plugin):
     sysroot = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
     objdump, = (sysroot / "lib/rustlib").glob("*/bin/llvm-objdump")
     senders, receivers, cases = fixture()
-    for target in ("riscv64gc-unknown-linux-gnu", "riscv64gc-unknown-none-elf"):
+    for target in ("riscv64gc-unknown-linux-gnu", "riscv64gc-unknown-linux-musl", "riscv64gc-unknown-none-elf"):
         stock = rv["compile_code"](compiler, objdump, target, "llvm", receivers)
         rustle = rv["compile_code"](compiler, objdump, target, plugin, receivers, linked=True)
         llvm_send = rv["compile_code"](compiler, objdump, target, "llvm", senders)

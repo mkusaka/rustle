@@ -1,4 +1,4 @@
-"""Support x86-64 Linux 128-bit atomics on Cranelift's cmpxchg16b path."""
+"""Lower Linux 128-bit atomics on x86-64 and little-endian AArch64."""
 from pathlib import Path
 import sys
 
@@ -11,9 +11,9 @@ if text.count(start) != 2 or text.count(cas) != 1:
 text = text.replace(start, """                ty::Uint(UintTy::U128) | ty::Int(IntTy::I128)
                     if !rustle_has_cx16(fx) => {""")
 text = text.replace(cas, """            let old = if fx.bcx.func.dfg.value_type(test_old) == types::I128
-                && !rustle_has_cx16(fx) && rustle_x64(fx)
+                && (rustle_arm64_atomic(fx) || (!rustle_has_cx16(fx) && rustle_x64(fx)))
             {
-                rustle_cmpxchg16b(fx, ptr, test_old, new)
+                rustle_compare_exchange128(fx, ptr, test_old, new)
             } else {
                 fx.bcx.ins().atomic_cas(MemFlagsData::trusted(), ptr, test_old, new)
             };""")
@@ -25,8 +25,8 @@ text = text.replace(load, """        sym::atomic_load | sym::atomic_store
         | sym::atomic_and | sym::atomic_or | sym::atomic_xor | sym::atomic_nand
         | sym::atomic_min | sym::atomic_max | sym::atomic_umin | sym::atomic_umax
             if matches!(generic_args.type_at(0).kind(), ty::Uint(UintTy::U128) | ty::Int(IntTy::I128))
-                && rustle_x64(fx) && !rustle_has_cx16(fx)
-                && (rustle_local_cx16(fx) || rustle_libatomic(fx)) =>
+                && (rustle_arm64_atomic(fx) || (rustle_x64(fx) && !rustle_has_cx16(fx)
+                    && (rustle_local_cx16(fx) || rustle_libatomic(fx)))) =>
         {
             rustle_local_atomic128(fx, intrinsic, args, ret);
         }

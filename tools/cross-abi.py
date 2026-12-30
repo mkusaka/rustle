@@ -82,3 +82,19 @@ after("base.rs", "    fx.bcx.seal_all_blocks();", """
             }
         }
     }""")
+
+# The plugin is compiled for the host, while compiler-builtins uses the
+# target's comparison result width. AArch64 returns a C int even on LP64.
+quad = src / "codegen_f16_f128.rs"
+text = quad.read_text()
+anchor = "            let (name, int_cc) = match cc {"
+if "use crate::compiler_builtins::CMP_RESULT_TY;" in text:
+    if text.count(anchor) != 1 or text.count("CMP_RESULT_TY") != 3:
+        raise SystemExit("Unexpected f128 comparison lowering")
+    head, tail = text.split(anchor)
+    quad.write_text(head + """            let cmp_result_ty = if fx.tcx.sess.target.arch == Arch::AArch64 {
+                types::I32
+            } else {
+                CMP_RESULT_TY
+            };
+""" + anchor + tail.replace("CMP_RESULT_TY", "cmp_result_ty"))

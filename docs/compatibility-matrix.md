@@ -102,6 +102,11 @@ python3 tools/test-aarch64-valist.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-wide.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-quad.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-hfa.py "$root/bin/rustc" "$plugin"
+python3 tools/test-aarch64-va-hfa-cross.py "$root/bin/rustc" "$plugin"
+# GNU AArch64 binutils must be on PATH for the linked atomic probe.
+rustup target add --toolchain nightly-2026-11-13 aarch64-unknown-linux-gnu
+python3 tools/test-aarch64-atomic.py "$root/bin/rustc" "$plugin"
+tools/test-arm64-cargo.sh "$plugin"
 ```
 
 The first probe traces the trailing argument in 27 Linux, Darwin and
@@ -139,6 +144,19 @@ targets each run 136 mixed calls and 68 controls. The homogeneous
 floating-point aggregate probe tests fixed parameters on Linux GNU
 and FreeBSD, with 576 mixed calls and 288 controls each. These probes
 execute under emulation.
+
+The additional aggregate probe exercises register exhaustion, NaN payloads
+and variadic tails. Linux GNU and musl each run 1,152 mixed calls, Darwin
+runs 720 and Windows runs 504 with LLVM receivers only. The probe checks
+16-byte stack alignment on entry and stack restoration on return.
+
+On little-endian Linux AArch64, 128-bit atomics use a load-exclusive and
+store-exclusive pair. The linked test runs both compilers' code with
+Unicorn, including a carry into the upper word and successful and failed
+compare-exchange operations. This single-threaded check does not establish
+memory ordering under contention. Use an AArch64 GNU linker name so the
+backend selects the matching assembler. The test uses rlibs to include
+the separate assembly object.
 
 ### AArch64 CPU selection
 
@@ -225,13 +243,19 @@ python3 tools/test-riscv64-abi.py "$root/bin/rustc" "$plugin"
 python3 tools/test-riscv64-variadic.py "$root/bin/rustc" "$plugin"
 ```
 
-Fixed calls exercise the transition from floating-point to integer
-registers and the alignment of stack arguments. GNU, musl and bare-metal
-RV64GC objects contributed 1,560 mixed-compiler calls plus 780 controls.
-The variadic probe adds 1,216 mixed calls and 608 controls on GNU and
-bare metal. It tests both callers and definitions. An AOT entry stub
-saves unused argument registers immediately before the unnamed stack
-arguments. The probe covers LP64D only.
+Both probes check 16-byte alignment at callee entry and restoration of
+the stack and frame pointer registers. They run both directions against
+LLVM on GNU, musl and bare-metal RV64GC with the LP64D calling convention.
+
+Fixed calls cover floating-point register exhaustion, mixed integer and
+floating-point aggregates in both field orders, and stack alignment.
+The suite runs 2,328 mixed-compiler calls and 1,164 LLVM controls.
+
+The variadic probe runs 3,492 mixed-compiler calls and 1,746 LLVM controls.
+It checks reads of `u32`, `u64`, `f64` and 16-byte-aligned `u128`. When
+integer argument registers remain, an AOT entry stub saves them immediately
+before the unnamed stack arguments. The probe links the Rustle receivers
+to test those stubs together with their function bodies.
 
 ### s390x and x86-64 ABI checks
 
