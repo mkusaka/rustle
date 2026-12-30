@@ -138,6 +138,29 @@ fn helper(x: f64, y: f64) -> f64 { sin(x) * y }
 #[autodiff_forward(dchain, Dual, Dual, Dual)]
 fn chain(x: f64, y: f64) -> f64 { helper(x, y) + sin(y) }
 
+#[autodiff_forward(ddiv, Dual, Const, Const, Dual)]
+fn divide(x: f32, n: u8, m: u8) -> f32 { x * (n / m) as f32 }
+
+#[autodiff_forward(jquot, Dual, Const, Const, Dual)]
+#[autodiff_reverse(rquot, Active, Const, Const, Active)]
+fn quotient(x: f64, n: i32, m: i32) -> f64 { x * (n / m) as f64 }
+
+#[autodiff_forward(jint_rem, Dual, Const, Const, Dual)]
+#[autodiff_reverse(rint_rem, Active, Const, Const, Active)]
+fn int_rem(x: f64, n: i32, m: i32) -> f64 { x * (n % m) as f64 }
+
+#[autodiff_forward(jdigits, Dual, Const, Const, Dual)]
+#[autodiff_reverse(rdigits, Active, Const, Const, Active)]
+fn digits(x: f64, input: u32, base: u32) -> f64 {
+    let mut n = input;
+    let mut sum = 0.;
+    while n != 0 {
+        sum += x * (n % base) as f64;
+        n /= base;
+    }
+    sum
+}
+
 macro_rules! normality_tests {
     ($module:ident, $ty:ident) => {
         mod $module {
@@ -1384,6 +1407,28 @@ fn pullback(x: &[f32; 2], g: &mut [f32; 2], y: &mut f32, seed: &mut f32) {
 }
 
 fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("udiv-zero") => { black_box(ddiv(2., 1., 3, black_box(0))); }
+        Some("div-zero") => { black_box(jquot(2., 1., -5, black_box(0))); }
+        Some("rem-zero") => { black_box(rint_rem(2., -5, black_box(0), 1.)); }
+        Some("div-overflow") => { black_box(rquot(2., i32::MIN, black_box(-1), 1.)); }
+        Some("rem-overflow") => { black_box(jint_rem(2., 1., i32::MIN, black_box(-1))); }
+        Some("loop-rem-zero") => { black_box(jdigits(2., 1., 123, black_box(0))); }
+        _ => {}
+    }
+    assert_eq!(ddiv(2., 1., 3, black_box(4)), (0., 0.));
+    assert_eq!(ddiv(2., 3., 255, black_box(7)), (72., 108.));
+    for (n, m) in [(-17, 5), (17, -5), (-17, -5), (i32::MIN, 1), (17, 5)] {
+        let q = (n / m) as f64;
+        let r = (n % m) as f64;
+        assert_eq!(jquot(2., 3., black_box(n), m), (2. * q, 3. * q));
+        assert_eq!(rquot(2., black_box(n), m, 3.), (2. * q, 3. * q));
+        assert_eq!(jint_rem(2., 3., black_box(n), m), (2. * r, 3. * r));
+        assert_eq!(rint_rem(2., black_box(n), m, 3.), (2. * r, 3. * r));
+    }
+    assert_eq!(jdigits(2., 3., black_box(1234), 10), (20., 30.));
+    assert_eq!(rdigits(2., black_box(1234), 10, 3.), (20., 30.));
+    assert_eq!(rdigits(2., black_box(0), 0, 3.), (0., 0.));
     normal32::run();
     normal64::run();
     match std::env::args().nth(1).as_deref() {
@@ -2266,6 +2311,54 @@ fn f(x: f64) -> f64 { recurse(x) }
 fn main() { black_box(df(black_box(2.), 1.)); }
 """
 INTEGER_OPS = HEADER + """
+#[autodiff_forward(jgate, Dual, Const, Dual)]
+#[autodiff_reverse(rgate, Active, Const, Active)]
+fn gate(x: f64, flag: bool) -> f64 {
+    x * ((flag as i16) + (x > 0.) as i16) as f64
+}
+
+#[autodiff_forward(jthreshold, Dual, Const, Dual)]
+#[autodiff_reverse(rthreshold, Active, Const, Active)]
+fn threshold(x: f32, mut n: u8) -> f32 {
+    let mut count = 0u16;
+    while n != 0 {
+        count += (x > n as f32) as u8 as u16;
+        n -= 1;
+    }
+    x * (count as f32)
+}
+
+#[autodiff_forward(dneg, Dual, Const, Dual)]
+fn neg_gain(x: f64, gain: i16) -> f64 { x * (-gain) as f64 }
+
+#[autodiff_reverse(rflip, Active, Const, Const, Active)]
+fn flip(x: f64, mut gain: i8, mut n: u8) -> f64 {
+    while n != 0 {
+        gain = -gain;
+        n -= 1;
+    }
+    x * gain as f64
+}
+
+#[autodiff_forward(dshift, Dual, Const, Const, Dual)]
+fn shift(x: f32, n: u8, bits: u32) -> f32 { x * (n << bits) as f32 }
+
+#[autodiff_reverse(dright, Active, Const, Const, Active)]
+fn right(x: f64, n: i16, bits: i8) -> f64 { x * (n >> bits) as f64 }
+
+#[autodiff_forward(dmask, Dual, Const, Const, Dual)]
+#[autodiff_reverse(rmask, Active, Const, Const, Active)]
+fn mask(x: f64, mut n: u32, bits: u16) -> f64 {
+    let mut y = 0.;
+    while n != 0 {
+        let byte = (n & 255) as u8;
+        let gain = ((!(byte ^ 3) | 4) as i8) as i32;
+        y += x * (gain as f64);
+        n >>= bits;
+    }
+    y
+}
+
 #[autodiff_forward(dadd, Dual, Const, Dual)]
 fn add(x: f32, n: u8) -> f32 { x * (n + 1) as f32 }
 
@@ -2286,24 +2379,35 @@ fn loop_mul(x: f32, mut factor: i8, mut n: u32) -> f32 {
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
+        Some("neg") => assert_eq!(dneg(2., 3., black_box(i16::MIN)), (-65536., -98304.)),
+        Some("loop-neg") => assert_eq!(rflip(2., black_box(i8::MIN), 1, 3.), (-256., -384.)),
+        Some("shl") => assert_eq!(dshift(2., 3., 7, black_box(8)), (14., 21.)),
+        Some("shr") => assert_eq!(dright(2., -9, black_box(-1), 3.), (-2., -3.)),
+        Some("loop-shr") => assert_eq!(rmask(2., 3, black_box(33), 3.), (-8., -12.)),
         Some("add") => assert_eq!(dadd(2., 3., black_box(u8::MAX)), (0., 0.)),
         Some("sub") => assert_eq!(dsub(2., black_box(i16::MIN), 3.), (65534., 98301.)),
         Some("mul") => assert_eq!(dmul(2., black_box(i64::MAX), 3.), (-4., -6.)),
         Some("loop") => assert_eq!(dloop_mul(2., 3., black_box(64), 1), (-256., -384.)),
         _ => {
             assert_eq!(dloop_mul(2., 3., black_box(-3), 2), (-24., -36.));
+            assert_eq!(jgate(2., 3., black_box(true)), (4., 6.));
+            assert_eq!(rgate(-2., black_box(false), 3.), (0., 0.));
+            assert_eq!(jthreshold(2., 3., black_box(5)), (2., 3.));
+            assert_eq!(rthreshold(3., black_box(5), 4.), (6., 8.));
+            assert_eq!(dneg(2., 3., black_box(-7)), (14., 21.));
+            assert_eq!(rflip(2., black_box(7), 3, 3.), (-14., -21.));
+            assert_eq!(rflip(2., black_box(i8::MIN), 0, 3.), (-256., -384.));
+            assert_eq!(dshift(2., 3., black_box(129), 2), (8., 12.));
+            assert_eq!(dright(2., black_box(-9), 2, 3.), (-6., -9.));
+            assert_eq!(dmask(2., 3., black_box(0x03ff), 8), (12., 18.));
+            assert_eq!(rmask(2., black_box(0x03ff), 8, 3.), (12., 18.));
+            assert_eq!(rmask(2., black_box(0), 33, 3.), (0., 0.));
             assert_eq!(dadd(2., 3., black_box(4)), (10., 15.));
             assert_eq!(dsub(2., black_box(-3), 3.), (-8., -12.));
             assert_eq!(dmul(2., black_box(-3), 3.), (-12., -18.));
         }
     }
 }
-"""
-
-INTEGER_DIVISION = HEADER + """
-#[autodiff_forward(ddiv, Dual, Const, Const, Dual)]
-fn divide(x: f32, n: u8, m: u8) -> f32 { x * (n / m) as f32 }
-fn main() { black_box(ddiv(2., 1., 3, 4)); }
 """
 
 MIXED = HEADER + """
@@ -2522,6 +2626,17 @@ with tempfile.TemporaryDirectory() as directory:
             run = subprocess.run([exe, case], cwd=directory, env=env, timeout=15, capture_output=True)
             if not run.returncode or b"index out of bounds: the len is 1 but the index is 1" not in run.stderr:
                 raise SystemExit(f"Missing {case} bounds panic at level {opt}")
+        for case, expected in (
+            ("udiv-zero", b"attempt to divide by zero"),
+            ("div-zero", b"attempt to divide by zero"),
+            ("rem-zero", b"attempt to calculate the remainder with a divisor of zero"),
+            ("div-overflow", b"attempt to divide with overflow"),
+            ("rem-overflow", b"attempt to calculate the remainder with overflow"),
+            ("loop-rem-zero", b"attempt to calculate the remainder with a divisor of zero"),
+        ):
+            run = subprocess.run([exe, case], cwd=directory, env=env, timeout=15, capture_output=True)
+            if not run.returncode or expected not in run.stderr:
+                raise SystemExit(f"Missing {case} panic at level {opt}")
         for case in ("clamp-order", "clamp-nan"):
             run = subprocess.run([exe, case], cwd=directory, env=env, timeout=15, capture_output=True)
             if not run.returncode or b"min > max, or either was NaN" not in run.stderr:
@@ -2580,7 +2695,9 @@ with tempfile.TemporaryDirectory() as directory:
                 if built.returncode:
                     raise SystemExit(f"Autodiff integer compilation failed for {flags}")
                 for case, verb in (("normal", None), ("add", "add"), ("sub", "subtract"),
-                                   ("mul", "multiply"), ("loop", "multiply")):
+                                   ("mul", "multiply"), ("loop", "multiply"),
+                                   ("neg", "negate"), ("loop-neg", "negate"),
+                                   ("shl", "shift left"), ("shr", "shift right"), ("loop-shr", "shift right")):
                     run = subprocess.run([exe, case], cwd=directory, env=env, timeout=15, capture_output=True)
                     if overflow == "yes" and verb:
                         if not run.returncode or f"attempt to {verb} with overflow".encode() not in run.stderr:
@@ -2795,7 +2912,6 @@ fn main() {
         (CALLEE_BRANCH, [enable], "branches in non-inlined callees of a loop"),
         (RECURSIVE, [enable], "recursive calls"),
         (WIDE, [enable], "expected forward width 1 through 16 or reverse width 1"),
-        (INTEGER_DIVISION, [enable], "unsupported control flow"),
         (MIXED, [enable], "expected matching scalar f32 or f64 inputs and result"),
         (AMBIGUOUS, [enable], "expected a known primal function"),
         (DYNAMIC, [enable], "expected a known primal function"),

@@ -2093,6 +2093,21 @@ fn block_effects<'tcx>(
         if !dst.projection.is_empty() && !output_store(dst) {
             fail("expected an unprojected local");
         }
+        // Cast the comparison result without attaching a tangent to
+        // the predicate. Rust bools are canonical 0/1 even on widening.
+        if let Rvalue::Cast(CastKind::IntToInt, x, to) = rhs
+            && x.ty(body, tcx) == tcx.types.bool && counters::integer(*to)
+        {
+            let flag = predicate(fx, predicates, x);
+            let value = counters::cast(fx, flag, tcx.types.bool, *to);
+            if integers.is_empty() {
+                locals[dst.local.index()] = Some(ScalarValue(value, None));
+            } else {
+                let slot = integers[dst.local.index()].unwrap_or_else(|| fail("expected integer destination"));
+                slot.write_cvalue(fx, CValue::by_val(value, slot.layout()));
+            }
+            continue;
+        }
         if !integers.is_empty() && counters::assign(
             fx, body, integers, predicates, dst.local, rhs, span,
         ) {
@@ -2219,7 +2234,9 @@ fn block_effects<'tcx>(
         }
         if integers.is_empty() && counters::integer(dst_ty) {
             let mut load = |x: &Operand<'tcx>| {
-                read(fx, body, locals, fields, &mut expansion.graph, x, dst_ty)
+                let src = x.ty(body, tcx);
+                if !counters::integer(src) { fail("expected an integer operand"); }
+                read(fx, body, locals, fields, &mut expansion.graph, x, src)
                     .unwrap_or_else(|| fail("expected an integer operand")).0
             };
             let value = match rhs {
@@ -2240,12 +2257,29 @@ fn block_effects<'tcx>(
                     codegen_bitcast(fx, if ty == tcx.types.f32 { types::I32 } else { types::I64 }, float)
                 }
                 Rvalue::Use(x, _) => load(x),
-                Rvalue::BinaryOp(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::BitAnd
+                Rvalue::Cast(CastKind::IntToInt, x, _) => {
+                    let value = load(x);
+                    counters::cast(fx, value, x.ty(body, tcx), dst_ty)
+                }
+                Rvalue::UnaryOp(UnOp::Neg, x) => {
+                    let value = load(x);
+                    fx.bcx.ins().ineg(value)
+                }
+                Rvalue::UnaryOp(UnOp::Not, x) => {
+                    let value = load(x);
+                    fx.bcx.ins().bnot(value)
+                }
+                Rvalue::BinaryOp(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul
+                    | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor
+                    | BinOp::Shl | BinOp::Shr | BinOp::ShlUnchecked | BinOp::ShrUnchecked
+                    | BinOp::Div | BinOp::Rem
                     | BinOp::AddUnchecked | BinOp::SubUnchecked | BinOp::MulUnchecked), pair) => {
                     let a = load(&pair.0);
                     let b = load(&pair.1);
-                    let layout = fx.layout_of(dst_ty);
-                    crate::num::codegen_binop(fx, *op, CValue::by_val(a, layout), CValue::by_val(b, layout))
+                    // A shift count can have a different width and signedness.
+                    let lhs = CValue::by_val(a, fx.layout_of(dst_ty));
+                    let rhs = CValue::by_val(b, fx.layout_of(pair.1.ty(body, tcx)));
+                    crate::num::codegen_binop(fx, *op, lhs, rhs)
                         .load_scalar(fx)
                 }
                 _ => fail("unsupported integer operation"),
@@ -2695,7 +2729,7 @@ fn evaluate<'tcx>(
                 return None;
             }
             TerminatorKind::Assert { msg, target, .. }
-                if matches!(&**msg, AssertKind::Overflow(BinOp::Add | BinOp::Sub | BinOp::Mul, ..)) =>
+                if counters::integer_assertion(msg) =>
             {
                 let success = fx.bcx.create_block();
                 counters::assert_update(fx, body, &[], &predicates, body.basic_blocks[block].terminator(), success);

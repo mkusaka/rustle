@@ -65,6 +65,13 @@ pub(super) fn operand<'tcx>(
     Some(slot.to_cvalue(fx))
 }
 
+pub(super) fn cast<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, x: Value, src: Ty<'tcx>, dst: Ty<'tcx>,
+) -> Value {
+    let to = fx.clif_type(dst).unwrap();
+    crate::cast::clif_intcast(fx, x, to, matches!(src.kind(), ty::Int(_)))
+}
+
 pub(super) fn assign<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     body: &Body<'tcx>,
@@ -87,6 +94,20 @@ pub(super) fn assign<'tcx>(
             let Some(value) = operand(fx, slots, op) else { return false };
             value
         }
+        Rvalue::Cast(CastKind::IntToInt, op, dst_ty)
+            if integer(op.ty(body, tcx)) && integer(*dst_ty) => {
+            let value = operand(fx, slots, op).unwrap_or_else(|| bad()).load_scalar(fx);
+            let result = cast(fx, value, op.ty(body, tcx), *dst_ty);
+            CValue::by_val(result, fx.layout_of(*dst_ty))
+        }
+        Rvalue::UnaryOp(UnOp::Neg, op) if integer(op.ty(body, tcx)) => {
+            let value = operand(fx, slots, op).unwrap_or_else(|| bad()).load_scalar(fx);
+            CValue::by_val(fx.bcx.ins().ineg(value), fx.layout_of(op.ty(body, tcx)))
+        }
+        Rvalue::UnaryOp(UnOp::Not, op) if integer(op.ty(body, tcx)) => {
+            let value = operand(fx, slots, op).unwrap_or_else(|| bad()).load_scalar(fx);
+            CValue::by_val(fx.bcx.ins().bnot(value), fx.layout_of(op.ty(body, tcx)))
+        }
         Rvalue::BinaryOp(op, pair) if integer(pair.0.ty(body, tcx)) => {
             let lhs = operand(fx, slots, &pair.0).unwrap_or_else(|| bad());
             let rhs = operand(fx, slots, &pair.1).unwrap_or_else(|| bad());
@@ -97,7 +118,10 @@ pub(super) fn assign<'tcx>(
                 crate::num::codegen_checked_int_binop(fx, wrapping, lhs, rhs)
             } else {
                 match op {
-                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::AddUnchecked | BinOp::SubUnchecked | BinOp::MulUnchecked
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+                    | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor
+                    | BinOp::Shl | BinOp::Shr | BinOp::ShlUnchecked | BinOp::ShrUnchecked
+                    | BinOp::AddUnchecked | BinOp::SubUnchecked | BinOp::MulUnchecked
                     | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge =>
                         crate::num::codegen_binop(fx, *op, lhs, rhs),
                     _ => bad(),
@@ -115,6 +139,12 @@ pub(super) fn assign<'tcx>(
     true
 }
 
+pub(super) fn integer_assertion(msg: &mir::AssertMessage<'_>) -> bool {
+    matches!(msg, AssertKind::Overflow(
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Shl | BinOp::Shr, ..
+    ) | AssertKind::OverflowNeg(_) | AssertKind::DivisionByZero(_) | AssertKind::RemainderByZero(_))
+}
+
 pub(super) fn assert_update<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     body: &Body<'tcx>,
@@ -128,16 +158,19 @@ pub(super) fn assert_update<'tcx>(
     };
     let span = term.source_info.span;
     let tcx = fx.tcx;
-    if !matches!(&**msg, AssertKind::Overflow(BinOp::Add | BinOp::Sub | BinOp::Mul, ..))
-        || matches!(unwind, UnwindAction::Cleanup(_))
+    if !integer_assertion(msg) || matches!(unwind, UnwindAction::Cleanup(_))
     {
         tcx.dcx().span_fatal(span, "unsupported Rustle autodiff: unsupported integer assertion");
     }
+    // Division by zero and signed MIN / -1 (including remainder)
+    // are mandatory panics, even with -Coverflow-checks=no.
     if !tcx.sess.overflow_checks() && msg.is_optional_overflow_check() {
         fx.bcx.ins().jump(success, &[]);
         return;
     }
-    let flag = if let Some(value) = operand(fx, slots, cond) {
+    let flag = if cond.constant().is_some() && cond.ty(body, tcx) == tcx.types.bool {
+        codegen_operand(fx, cond).load_scalar(fx)
+    } else if let Some(value) = operand(fx, slots, cond) {
         value.load_scalar(fx)
     } else if let Some(p) = cond.place()
         && (p.projection.is_empty() || (slots.is_empty() && checked_field(tcx, body, p, 1)))
