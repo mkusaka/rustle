@@ -132,25 +132,29 @@ with tempfile.TemporaryDirectory() as tmp:
 # checks the ELF dependencies without requiring a free shadow address range.
 with tempfile.TemporaryDirectory() as tmp:
     Path(tmp, "probe.rs").write_bytes(fixture)
-    args = [*cmd[:-1], "--target=x86_64-unknown-linux-gnutsan", "-Cpanic=abort",
+    args = [*cmd[:-1], "-Cpanic=abort",
             "-Zunstable-options", "-Clink-arg=-lc", "-Crelocation-model=static",
             "-Clink-arg=-no-pie", "probe.rs"]
     runtime = ["-Zexternal-clangrt",
                "-Zpre-link-arg=-Wl,--push-state,--no-as-needed,-l:libtsan.so,--pop-state"]
-    for opts in ([], runtime[:1], runtime[1:], [*runtime, "--crate-type=cdylib"],
-                 [*runtime, "-Ctarget-feature=+crt-static"], [*runtime, "-Cpanic=unwind"]):
-        result = run(*args, *opts, "-o", "bad")
-        if (not result.returncode or b"internal compiler error" in result.stderr
-                or b"linking with" in result.stderr or Path(tmp, "bad").exists()):
-            raise SystemExit("Expected rejection before linking unsupported TSan settings")
-    for level in (0, 3):
-        linked = run(*args, *runtime, f"-Copt-level={level}", "-o", "probe")
-        if linked.returncode:
-            raise SystemExit("Failed to link the explicit TSan runtime")
-        dynamic = run("readelf", "-d", "probe").stdout
-        needed = [line for line in dynamic.splitlines() if b"NEEDED" in line]
-        if not needed or b"libtsan.so" not in needed[0] or b"LLVM" in dynamic or b"clang_rt" in dynamic:
-            raise SystemExit("Expected system TSan before libc")
-        if env.get("RUSTLE_TEST_SYSTEM_TSAN") == "1" and run("./probe").returncode:
-            raise SystemExit("Failed to execute gnutsan probe")
-        print(f"Verified explicit system libtsan linkage at level {level}")
+    for target in ("x86_64-unknown-linux-gnutsan", "x86_64-unknown-linux-gnu"):
+        link = [*args, f"--target={target}"]
+        if target == "x86_64-unknown-linux-gnu":
+            link.append("-Zsanitizer=thread")
+        for opts in ([], runtime[:1], runtime[1:], [*runtime, "--crate-type=cdylib"],
+                     [*runtime, "-Ctarget-feature=+crt-static"], [*runtime, "-Cpanic=unwind"]):
+            result = run(*link, *opts, "-o", "bad")
+            if (not result.returncode or b"internal compiler error" in result.stderr
+                    or b"linking with" in result.stderr or Path(tmp, "bad").exists()):
+                raise SystemExit("Expected rejection before linking unsupported TSan settings")
+        for level in (0, 3):
+            linked = run(*link, *runtime, f"-Copt-level={level}", "-o", "probe")
+            if linked.returncode:
+                raise SystemExit("Failed to link the explicit TSan runtime")
+            dynamic = run("readelf", "-d", "probe").stdout
+            needed = [line for line in dynamic.splitlines() if b"NEEDED" in line]
+            if not needed or b"libtsan.so" not in needed[0] or b"LLVM" in dynamic or b"clang_rt" in dynamic:
+                raise SystemExit("Expected system TSan before libc")
+            if env.get("RUSTLE_TEST_SYSTEM_TSAN") == "1" and run("./probe").returncode:
+                raise SystemExit("Failed to execute gnutsan probe")
+            print(f"Verified explicit system libtsan linkage for {target} at level {level}")

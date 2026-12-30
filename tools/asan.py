@@ -20,7 +20,8 @@ address = """
         // objects only declare the runtime callbacks.
         let thread_object = sess.opts.output_types.contains_key(&OutputType::Object)
             && !sess.opts.output_types.contains_key(&OutputType::Exe);
-        let system_tsan = sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnutsan"
+        let system_tsan = matches!(sess.opts.target_triple.to_string().as_str(),
+            "x86_64-unknown-linux-gnutsan" | "x86_64-unknown-linux-gnu")
             && sess.sanitizers() == rustc_target::spec::SanitizerSet::THREAD
             && (thread_object || (z.external_clangrt
                 && z.pre_link_args == ["-Wl,--push-state,--no-as-needed,-l:libtsan.so,--pop-state"]

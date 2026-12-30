@@ -121,7 +121,8 @@ fence kinds and four pthreads performing 4,096 contended increments
 and min/max updates. It checks the final totals and extrema. Ordering
 under weak memory models and volatile accesses remain unverified.
 
-The same target also accepts an AOT executable with panic=abort,
+The same target and `x86_64-unknown-linux-gnu -Zsanitizer=thread`
+also accept an AOT executable with panic=abort,
 `-Zexternal-clangrt` and
 `-Zpre-link-arg=-Wl,--push-state,--no-as-needed,-l:libtsan.so,--pop-state`.
 The executable test uses GCC with GNU ld.bfd and a no_core entry point.
