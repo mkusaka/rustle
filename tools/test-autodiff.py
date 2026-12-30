@@ -489,7 +489,30 @@ fn match_input(x: f32, key: i8) -> f32 {
     }
 }
 
+#[repr(C, align(32))]
+struct Point { x: f64, y: f64, z: f64 }
+
+#[autodiff_reverse(dpoint, Duplicated, Active)]
+fn point_score(p: &Point) -> f64 { p.x + p.y * 2. + p.z * 3. }
+
+struct Pair<T>(T, T);
+
+#[autodiff_forward(dpair, 2, Dual, Dual)]
+fn pair_product(p: &Pair<f32>) -> f32 { p.0 * p.1 }
+
+struct Scalar { value: f32 }
+
+#[autodiff_reverse(dscalar, Duplicated, Active)]
+fn scalar_square(s: &Scalar) -> f32 { s.value * s.value }
+
 fn main() {
+    let mut dp = Point { x: 4., y: 5., z: 6. };
+    assert_eq!(dpoint(&Point { x: 1., y: 2., z: 3. }, &mut dp, 2.), 14.);
+    assert_eq!((dp.x, dp.y, dp.z), (6., 9., 12.));
+    assert_eq!(dpair(&Pair(2., 3.), &Pair(1., 0.), &Pair(0., 1.)), [6., 3., 2.]);
+    let mut ds = Scalar { value: 0. };
+    assert_eq!(dscalar(&Scalar { value: 7. }, &mut ds, 1.), 49.);
+    assert_eq!(ds.value, 14.);
     assert_eq!(du64(black_box(2.), 1., 3), (6., 3.));
     for (key, expected) in [(-1, (-3., -2.)), (0, (5., 0.)), (1, (9., 12.)), (127, (3., 2.))] {
         assert_eq!(rmatch(3., black_box(key), 2.), expected);
@@ -774,6 +797,47 @@ fn recurse(x: f64) -> f64 { recurse(x + 1.) }
 fn f(x: f64) -> f64 { recurse(x) }
 fn main() { black_box(df(black_box(2.), 1.)); }
 """
+INTEGER_OPS = HEADER + """
+#[autodiff_forward(dadd, Dual, Const, Dual)]
+fn add(x: f32, n: u8) -> f32 { x * (n + 1) as f32 }
+
+#[autodiff_reverse(dsub, Active, Const, Active)]
+fn sub(x: f64, n: i16) -> f64 { x * (n - 1) as f64 }
+
+#[autodiff_reverse(dmul, Active, Const, Active)]
+fn mul(x: f64, n: i64) -> f64 { x * (n * 2) as f64 }
+
+#[autodiff_forward(dloop_mul, Dual, Const, Const, Dual)]
+fn loop_mul(x: f32, mut factor: i8, mut n: u32) -> f32 {
+    while n != 0 {
+        factor *= 2;
+        n -= 1;
+    }
+    x * (factor as f32)
+}
+
+fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("add") => assert_eq!(dadd(2., 3., black_box(u8::MAX)), (0., 0.)),
+        Some("sub") => assert_eq!(dsub(2., black_box(i16::MIN), 3.), (65534., 98301.)),
+        Some("mul") => assert_eq!(dmul(2., black_box(i64::MAX), 3.), (-4., -6.)),
+        Some("loop") => assert_eq!(dloop_mul(2., 3., black_box(64), 1), (-256., -384.)),
+        _ => {
+            assert_eq!(dloop_mul(2., 3., black_box(-3), 2), (-24., -36.));
+            assert_eq!(dadd(2., 3., black_box(4)), (10., 15.));
+            assert_eq!(dsub(2., black_box(-3), 3.), (-8., -12.));
+            assert_eq!(dmul(2., black_box(-3), 3.), (-12., -18.));
+        }
+    }
+}
+"""
+
+INTEGER_DIVISION = HEADER + """
+#[autodiff_forward(ddiv, Dual, Const, Const, Dual)]
+fn divide(x: f32, n: u8, m: u8) -> f32 { x * (n / m) as f32 }
+fn main() { black_box(ddiv(2., 1., 3, 4)); }
+"""
+
 MIXED = HEADER + """
 #[autodiff_forward(df, Dual, Const, Dual)]
 fn f(x: f64, n: u128) -> f64 { x * n as f64 }
@@ -816,6 +880,21 @@ fn main() {
     let (mut x, mut dx) = (black_box(2.), 1.);
     black_box(df(&mut x, &mut dx));
 }
+"""
+
+PACKED_FIELD = HEADER + """
+#[repr(packed)]
+struct Packed { x: f64 }
+#[autodiff_reverse(df, Duplicated, Active)]
+fn f(p: &Packed) -> f64 { p.x }
+fn main() { black_box(df(&Packed { x: 3. }, &mut Packed { x: 0. }, 1.)); }
+"""
+
+MIXED_FIELDS = HEADER + """
+struct Mixed { x: f32, tag: u32 }
+#[autodiff_reverse(df, Duplicated, Active)]
+fn f(p: &Mixed) -> f32 { p.x }
+fn main() { black_box(df(&Mixed { x: 3., tag: 0 }, &mut Mixed { x: 0., tag: 1 }, 1.)); }
 """
 
 MIXED_TUPLE = HEADER + """
@@ -937,16 +1016,40 @@ with tempfile.TemporaryDirectory() as directory:
         if external_autodiff(symbols, dynamic):
             raise SystemExit("Unexpected external autodiff implementation")
 
+    # Explicit overflow settings must override debug-assertions. Check both
+    # optimized and unoptimized MIR with overflow detection on and off.
+    for opt in ("0", "3"):
+        for debug in ("yes", "no"):
+            for overflow in ("yes", "no"):
+                exe = Path(directory) / f"arithmetic-{opt}-{debug}-{overflow}"
+                flags = [f"-Copt-level={opt}", f"-Cdebug-assertions={debug}", f"-Coverflow-checks={overflow}"]
+                built = subprocess.run([*cmd, enable, *flags, "-Clinker=gcc", "-Clinker-features=-lld",
+                                        "-Clink-arg=-fuse-ld=bfd", "-o", exe.name, "-"],
+                                       cwd=directory, env=env, text=True, input=INTEGER_OPS, capture_output=True)
+                if built.returncode:
+                    raise SystemExit(f"Autodiff integer compilation failed for {flags}")
+                for case, verb in (("normal", None), ("add", "add"), ("sub", "subtract"),
+                                   ("mul", "multiply"), ("loop", "multiply")):
+                    run = subprocess.run([exe, case], cwd=directory, env=env, timeout=15, capture_output=True)
+                    if overflow == "yes" and verb:
+                        if not run.returncode or f"attempt to {verb} with overflow".encode() not in run.stderr:
+                            raise SystemExit(f"Expected {case} overflow for {flags}")
+                    elif run.returncode:
+                        raise SystemExit(f"Unexpected {case} arithmetic result for {flags}")
+
     failures = 0
     for source, flags, diagnostic in (
         (LOOP, [enable], "cyclic control flow in a non-inlined callee"),
         (CALLEE_BRANCH, [enable], "branches in non-inlined callees of a loop"),
         (RECURSIVE, [enable], "recursive calls"),
         (WIDE, [enable], "expected forward width 1 through 16 or reverse width 1"),
+        (INTEGER_DIVISION, [enable], "unsupported control flow"),
         (MIXED, [enable], "expected matching scalar f32 or f64 inputs and result"),
         (DYNAMIC, [enable], "expected a known primal function"),
         (MULTIPLE_OUTPUTS, [enable], "expected one mutable output reference"),
         (FORWARD_MUTATION, [enable], "expected an unprojected local"),
+        (PACKED_FIELD, [enable], "expected matching scalar f32 or f64 inputs and result"),
+        (MIXED_FIELDS, [enable], "expected matching scalar f32 or f64 inputs and result"),
         (MIXED_TUPLE, [enable], "expected matching scalar f32 or f64 inputs and result"),
         (MUTATION, [enable], "expected an unprojected local"),
         (NO_ACTIVE, [enable], "reverse mode requires an Active input"),

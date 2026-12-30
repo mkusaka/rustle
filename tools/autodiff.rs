@@ -356,6 +356,15 @@ fn reference_input<'tcx>(tcx: TyCtxt<'tcx>, arg: Ty<'tcx>, ty: Ty<'tcx>) -> bool
     match *target.kind() {
         ty::Tuple(fields) => (1..=32).contains(&fields.len()) && (0..fields.len()).all(|i| fields[i] == ty),
         ty::Array(elem, n) => elem == ty && matches!(n.try_to_target_usize(tcx), Some(1..=32)),
+        // place_field follows rustc's field offsets for both the primal and
+        // shadow. Packed fields may not satisfy the scalar's load alignment.
+        ty::Adt(def, _) if def.is_struct() && def.repr().pack.is_none() && !def.repr().simd() => {
+            let cx = crate::FullyMonomorphizedLayoutCx(tcx);
+            let layout = cx.layout_of(target);
+            let count = def.non_enum_variant().fields.len();
+            layout.is_sized() && (1..=32).contains(&count) && layout.fields.count() == count
+                && (0..count).all(|i| layout.field(&cx, i).ty == ty)
+        }
         _ => target == ty,
     }
 }
@@ -369,6 +378,9 @@ fn read<'tcx>(
         return None;
     }
     if let Some(p) = op.place() {
+        if counters::integer(ty) && counters::checked_field(fx.tcx, body, p, 0) {
+            return locals[p.local.index()];
+        }
         // The reference and every shadow field use Rust's actual layout.
         if p.projection.len() == 2 && matches!(p.projection[0], PlaceElem::Deref) {
             let values = fields.get(p.local.index())?;
@@ -753,6 +765,26 @@ fn block_effects<'tcx>(
             locals[dst.local.index()] = Some(ScalarValue(float, None));
             continue;
         }
+        if integers.is_empty()
+            && let Rvalue::BinaryOp(op, pair) = rhs
+            && let Some(wrapping @ (BinOp::Add | BinOp::Sub | BinOp::Mul)) = op.overflowing_to_wrapping()
+            && counters::integer(pair.0.ty(body, tcx))
+        {
+            let int_ty = pair.0.ty(body, tcx);
+            let layout = fx.layout_of(int_ty);
+            let mut load = |x: &Operand<'tcx>| {
+                let value = read(fx, body, locals, fields, &mut expansion.graph, x, int_ty)
+                    .unwrap_or_else(|| fail("expected checked integer operands"));
+                CValue::by_val(value.0, layout)
+            };
+            let a = load(&pair.0);
+            let b = load(&pair.1);
+            let checked = crate::num::codegen_checked_int_binop(fx, wrapping, a, b);
+            let (value, overflow) = checked.load_scalar_pair(fx);
+            locals[dst.local.index()] = Some(ScalarValue(value, None));
+            predicates[dst.local.index()] = Some(overflow);
+            continue;
+        }
         if integers.is_empty() && counters::integer(dst_ty) {
             let mut load = |x: &Operand<'tcx>| {
                 read(fx, body, locals, fields, &mut expansion.graph, x, dst_ty)
@@ -765,10 +797,13 @@ fn block_effects<'tcx>(
                     codegen_bitcast(fx, if ty == tcx.types.f32 { types::I32 } else { types::I64 }, float)
                 }
                 Rvalue::Use(x, _) => load(x),
-                Rvalue::BinaryOp(BinOp::BitAnd, pair) => {
+                Rvalue::BinaryOp(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::BitAnd
+                    | BinOp::AddUnchecked | BinOp::SubUnchecked | BinOp::MulUnchecked), pair) => {
                     let a = load(&pair.0);
                     let b = load(&pair.1);
-                    fx.bcx.ins().band(a, b)
+                    let layout = fx.layout_of(dst_ty);
+                    crate::num::codegen_binop(fx, *op, CValue::by_val(a, layout), CValue::by_val(b, layout))
+                        .load_scalar(fx)
                 }
                 _ => fail("unsupported integer operation"),
             };
@@ -1072,6 +1107,14 @@ fn evaluate<'tcx>(
                 }
                 expansion.active.pop();
                 return None;
+            }
+            TerminatorKind::Assert { msg, target, .. }
+                if matches!(&**msg, AssertKind::Overflow(BinOp::Add | BinOp::Sub | BinOp::Mul, ..)) =>
+            {
+                let success = fx.bcx.create_block();
+                counters::assert_update(fx, body, &[], &predicates, body.basic_blocks[block].terminator(), success);
+                fx.bcx.switch_to_block(success);
+                block = *target;
             }
             TerminatorKind::Assert { cond, expected, msg, target, .. }
                 if matches!(&**msg, AssertKind::BoundsCheck { .. })

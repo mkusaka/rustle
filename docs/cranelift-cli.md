@@ -489,11 +489,16 @@ Expansion is bounded to
 use the same scalar float type (`f32` or `f64`), except for inactive controls.
 Signed and unsigned integer inputs up to 64 bits marked `Const` can be
 compared, passed to helpers, or cast to that float type. A cast contributes
-its primal value without a tangent, including for loop counters.
+its primal value without a tangent, including for loop counters. Integer
+addition, subtraction and multiplication preserve the primal's overflow
+checks. General integer arithmetic such as division remains unsupported.
 Forward inputs can be `Dual` or `Const`, with a `Dual` or `DualOnly` result.
 
-Read-only references to scalar floats, homogeneous tuples or fixed arrays
-of 1 to 32 floats can be `Dual` inputs. Give each direction a separate seed
+Read-only references to scalar floats, homogeneous tuples, ordinary
+structs and fixed arrays of 1 to 32 floats can be `Dual` inputs. Structs
+must have only fields of the primal float type and cannot be packed.
+Field accesses use rustc's layout for both the input and its shadow.
+Give each direction a separate seed
 reference of the same type as its primal. Array indexing supports literal indices
 and inactive `usize` inputs with bounds checks. Mutation is unsupported.
 
@@ -521,7 +526,7 @@ pass a mutable gradient reference immediately after the primal argument.
 For example, differentiating `fn square(x: &f64) -> f64 { *x * *x }` with
 `#[autodiff_reverse(grad, Duplicated, Active)]` makes
 `grad(&3.0, &mut dx, 2.0)` return 9 and add 12 to `dx`. The same rules
-apply to `f32` and to references to homogeneous tuples or arrays with
+apply to `f32` and to references to homogeneous tuples, non-packed structs or arrays with
 1 to 32 elements of the result type. Arrays accept literal or inactive `usize` indices.
 Only the selected branch contributes to each gradient. Writes through
 the primal reference and loops with duplicated
@@ -546,7 +551,7 @@ conditional splits across the derivative's call tree.
 Both modes support loops in the differentiated function with
 scalar float arithmetic and comparisons. Loop counters may be integer
 locals or `Const` integer parameters up to 64 bits, including `usize`.
-They support copies, comparisons, addition and subtraction with the
+They support copies, comparisons, addition, subtraction and multiplication with the
 primal's overflow checks. For example, `while i < n { acc *= x; i += 1; }`
 can use a `usize` counter and a `Const` iteration count. Each iteration
 evaluates the primal once. All directions follow the same branches and

@@ -223,7 +223,7 @@ pub(super) fn lower<'tcx>(
                 fx.bcx.ins().jump(blocks[target.index()], &[]);
             }
             TerminatorKind::Assert { target, .. } => {
-                counters::assert_update(fx, &integers, &predicates, data.terminator(), blocks[target.index()]);
+                counters::assert_update(fx, body, &integers, &predicates, data.terminator(), blocks[target.index()]);
             }
             TerminatorKind::SwitchInt { discr, targets } => {
                 let Some(p) = discr.place() else { fail("expected a boolean loop condition") };

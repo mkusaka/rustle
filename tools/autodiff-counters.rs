@@ -1,4 +1,4 @@
-//! Inactive integer loop counters, with Rust's own checked arithmetic ABI.
+//! Inactive integer controls and loop counters, with Rust's own checked arithmetic ABI.
 use super::*;
 
 pub(super) fn integer(ty: Ty<'_>) -> bool {
@@ -7,6 +7,16 @@ pub(super) fn integer(ty: Ty<'_>) -> bool {
         ty::Uint(i) => *i != UintTy::U128,
         _ => false,
     }
+}
+
+// In acyclic bodies the two fields of a checked arithmetic result share
+// a local index in the scalar and predicate frames respectively.
+pub(super) fn checked_field<'tcx>(
+    tcx: TyCtxt<'tcx>, body: &Body<'tcx>, p: Place<'tcx>, field: usize,
+) -> bool {
+    matches!(p.projection.as_ref(), [PlaceElem::Field(index, _)] if index.index() == field)
+        && matches!(body.local_decls[p.local].ty.kind(), ty::Tuple(fields)
+            if fields.len() == 2 && integer(fields[0]) && fields[1] == tcx.types.bool)
 }
 
 pub(super) fn places<'tcx>(
@@ -44,7 +54,7 @@ pub(super) fn operand<'tcx>(
         return integer(c.const_.ty()).then(|| codegen_operand(fx, op));
     }
     let p = op.place()?;
-    let mut slot = slots[p.local.index()]?;
+    let mut slot = (*slots.get(p.local.index())?)?;
     if !p.projection.is_empty() {
         if p.projection.len() != 1 || !matches!(slot.layout().ty.kind(), ty::Tuple(_)) {
             return None;
@@ -81,13 +91,13 @@ pub(super) fn assign<'tcx>(
             let lhs = operand(fx, slots, &pair.0).unwrap_or_else(|| bad());
             let rhs = operand(fx, slots, &pair.1).unwrap_or_else(|| bad());
             if let Some(wrapping) = op.overflowing_to_wrapping() {
-                if !matches!(wrapping, BinOp::Add | BinOp::Sub) {
+                if !matches!(wrapping, BinOp::Add | BinOp::Sub | BinOp::Mul) {
                     bad();
                 }
                 crate::num::codegen_checked_int_binop(fx, wrapping, lhs, rhs)
             } else {
                 match op {
-                    BinOp::Add | BinOp::Sub | BinOp::AddUnchecked | BinOp::SubUnchecked
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::AddUnchecked | BinOp::SubUnchecked | BinOp::MulUnchecked
                     | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge =>
                         crate::num::codegen_binop(fx, *op, lhs, rhs),
                     _ => bad(),
@@ -107,6 +117,7 @@ pub(super) fn assign<'tcx>(
 
 pub(super) fn assert_update<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
+    body: &Body<'tcx>,
     slots: &[Option<CPlace<'tcx>>],
     predicates: &[Option<Value>],
     term: &Terminator<'tcx>,
@@ -117,10 +128,10 @@ pub(super) fn assert_update<'tcx>(
     };
     let span = term.source_info.span;
     let tcx = fx.tcx;
-    if !matches!(&**msg, AssertKind::Overflow(BinOp::Add | BinOp::Sub, ..))
+    if !matches!(&**msg, AssertKind::Overflow(BinOp::Add | BinOp::Sub | BinOp::Mul, ..))
         || matches!(unwind, UnwindAction::Cleanup(_))
     {
-        tcx.dcx().span_fatal(span, "unsupported Rustle autodiff: unsupported loop assertion");
+        tcx.dcx().span_fatal(span, "unsupported Rustle autodiff: unsupported integer assertion");
     }
     if !tcx.sess.overflow_checks() && msg.is_optional_overflow_check() {
         fx.bcx.ins().jump(success, &[]);
@@ -129,7 +140,7 @@ pub(super) fn assert_update<'tcx>(
     let flag = if let Some(value) = operand(fx, slots, cond) {
         value.load_scalar(fx)
     } else if let Some(p) = cond.place()
-        && p.projection.is_empty()
+        && (p.projection.is_empty() || (slots.is_empty() && checked_field(tcx, body, p, 1)))
         && let Some(value) = predicates[p.local.index()]
     {
         value
