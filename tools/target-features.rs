@@ -283,6 +283,14 @@ fn rustle_elf_tls_models(triple: &str) -> bool {
         | "x86_64-unknown-netbsd" | "aarch64-unknown-netbsd" | "riscv64gc-unknown-netbsd"
         | "x86_64-unknown-openbsd" | "aarch64-unknown-openbsd" | "riscv64gc-unknown-openbsd"
         | "x86_64-unknown-linux-ohos" | "aarch64-unknown-linux-ohos"
-        | "x86_64-linux-android" | "aarch64-linux-android"
+        | "x86_64-linux-android" | "aarch64-linux-android" | "riscv64-linux-android"
+        | "x86_64-unknown-fuchsia" | "aarch64-unknown-fuchsia" | "riscv64gc-unknown-fuchsia"
     )
+}
+
+// AArch64 already emits TLSDESC directly in Cranelift.
+fn rustle_tlsdesc(triple: &str, model: rustc_target::spec::TlsModel) -> bool {
+    use rustc_target::spec::TlsModel;
+    matches!(model, TlsModel::GeneralDynamic | TlsModel::LocalDynamic)
+        && matches!(triple, "x86_64-unknown-fuchsia" | "riscv64gc-unknown-fuchsia" | "riscv64-linux-android")
 }

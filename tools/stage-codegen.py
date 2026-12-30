@@ -669,6 +669,26 @@ replace(f, anchor, anchor + """
             sink.put4(0xff818193);
         }""")
 
+# RV64 TLSDESC needs one extra instruction after the four-word GD sequence.
+# Reserve it before branch layout and only for targets using descriptors.
+f = "isa/riscv64/inst/emit.rs"
+replace(f, "pub struct EmitInfo {", "pub struct EmitInfo {\n    pub(crate) rustle_tlsdesc: bool,")
+replace(f, "            shared_flag,\n            isa_flags,",
+        "            shared_flag,\n            isa_flags,\n            rustle_tlsdesc: false,")
+anchor = """                        ExternalName::LibCall(LibCall::ElfTlsGetAddr),
+                        CallConv::SystemV,
+                    )),
+                }
+                .emit_uncompressed(sink, emit_info, state, start_off);"""
+replace(f, anchor, anchor + """
+                if emit_info.rustle_tlsdesc {
+                    sink.put4(0x00000013); // nop
+                }""")
+f = "isa/riscv64/mod.rs"
+anchor = "        let emit_info = EmitInfo::new(self.flags.clone(), self.isa_flags.clone());"
+replace(f, anchor, anchor.replace("let emit_info", "let mut emit_info") + """
+        emit_info.rustle_tlsdesc = func.rustle_local_dynamic;""")
+
 # Apply TLS relaxation before cranelift-object interns relocation targets.
 # This avoids emitting an unused undefined __tls_get_addr symbol in every
 # object. Work in a private copy just like the code emitter above.

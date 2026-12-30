@@ -191,9 +191,10 @@ replace("    fn print_version(&self) {", """
 anchor = "        if config.jit_mode && !sess.opts.output_types.should_codegen() {"
 replace(anchor, """        if config.jit_mode
             && crate::constant::rustle_emutls_target(&sess.opts.target_triple.to_string())
-            && matches!(sess.tls_model(),
+            && (rustle_tlsdesc(&sess.opts.target_triple.to_string(), sess.tls_model())
+                || matches!(sess.tls_model(),
             rustc_target::spec::TlsModel::LocalDynamic | rustc_target::spec::TlsModel::InitialExec
-                | rustc_target::spec::TlsModel::LocalExec | rustc_target::spec::TlsModel::Emulated)
+                | rustc_target::spec::TlsModel::LocalExec | rustc_target::spec::TlsModel::Emulated))
         {
             sess.dcx().fatal("Rustle non-default TLS models require object emission");
         }
@@ -213,9 +214,12 @@ anchor = "    func.signature = sig;"
 if body.count(anchor) != 1:
     raise SystemExit("Unexpected Cranelift function initialization")
 base.write_text(body.replace(anchor, anchor + """
-    func.rustle_local_dynamic = tcx.sess.tls_model() == rustc_target::spec::TlsModel::LocalDynamic
-        && tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
-        && crate::rustle_elf_tls_models(&tcx.sess.opts.target_triple.to_string());"""))
+    func.rustle_local_dynamic = (matches!(tcx.sess.target.os,
+            rustc_target::spec::Os::Fuchsia | rustc_target::spec::Os::Android)
+        && crate::rustle_tlsdesc(&tcx.sess.opts.target_triple.to_string(), tcx.sess.tls_model()))
+        || (tcx.sess.tls_model() == rustc_target::spec::TlsModel::LocalDynamic
+            && tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+            && crate::rustle_elf_tls_models(&tcx.sess.opts.target_triple.to_string()));"""))
 aot = source.with_name("driver") / "aot.rs"
 module = aot.read_text()
 anchor = "ObjectModule::new(builder)"
@@ -224,7 +228,10 @@ if module.count(anchor) != 1:
 aot.write_text(module.replace(anchor, """{
             use rustc_target::spec::TlsModel;
             let module = ObjectModule::new(builder);
-            if crate::rustle_elf_tls_models(&tcx.sess.opts.target_triple.to_string()) {
+            let triple = tcx.sess.opts.target_triple.to_string();
+            if crate::rustle_tlsdesc(&triple, tcx.sess.tls_model()) {
+                module.rustle_tlsdesc()
+            } else if crate::rustle_elf_tls_models(&triple) {
                 match tcx.sess.tls_model() {
                     TlsModel::LocalDynamic if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 => module.rustle_local_dynamic(),
                     TlsModel::InitialExec => module.rustle_initial_exec(),

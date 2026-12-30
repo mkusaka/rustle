@@ -199,6 +199,19 @@ for target, machine, abi, expected, options in (
 """)
     assert expected <= elf64_relocations(obj) and b"__emutls_get_address" not in obj, target
 
+# On RV64 Android the default is emulated, but explicit dynamic
+# addressing, like Fuchsia's default, uses TLSDESC rather than a GD call.
+for target, machine, expected, options in (
+    ("x86_64-unknown-fuchsia", 62, {34, 35}, ()),
+    ("aarch64-unknown-fuchsia", 183, {562, 563, 564, 569}, ()),
+    ("riscv64gc-unknown-fuchsia", 243, {62, 63, 64, 65}, ()),
+    ("riscv64-linux-android", 243, {62, 63, 64, 65}, ("-Ztls-model=global-dynamic",)),
+):
+    obj = check(target, ("elf", 2, 1, 0, 0, machine, 5 if machine == 243 else 0),
+                *options, source=emutls_source)
+    assert expected <= elf64_relocations(obj) and b"__tls_get_addr" not in obj, target
+    assert b"__emutls_get_address" not in obj, target
+
 # The synthetic import cell and a user definition can collide in either order.
 check("x86_64-pc-windows-msvc", b"Duplicate definition of identifier: __imp_SAVED",
       "-Ccodegen-units=1", source=zero_base + b"""

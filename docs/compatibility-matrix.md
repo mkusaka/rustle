@@ -730,6 +730,14 @@ disabled and a TLS offset above 4 KiB. Each image resolves a variable
 in two synthetic thread blocks. These tests depend on the LLVM linker
 and do not exercise native thread setup or a dynamic loader.
 
+For global-dynamic TLS descriptors on x86-64, AArch64 and RV64 Fuchsia
+and RV64 Android, run
+`python3 tools/test-elf-tlsdesc.py "$root/bin/rustc" "$plugin"`.
+Repeat with `--llvm-control`. The probe links a shared object with
+rust-lld and `-z defs`, then uses Unicorn to call a synthetic resolver
+returning positive and negative offsets. The Android case explicitly
+selects native global-dynamic TLS and preserves the emulated default.
+
 ### Windows static data imports
 
 Run `python3 tools/test-aarch64-windows-imports.py "$root/bin/rustc" "$plugin"`

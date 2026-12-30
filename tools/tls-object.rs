@@ -2,12 +2,19 @@
 // Rustle functions with extra entry bytes reach define_function_inner.
 #[derive(Clone, Copy)]
 enum RustleTls {
+    Descriptor,
     LocalDynamic,
     InitialExec,
     LocalExec,
 }
 
 impl ObjectModule {
+    /// Select ELF TLSDESC for x86-64 and RV64 dynamic TLS references.
+    pub fn rustle_tlsdesc(mut self) -> Self {
+        self.rustle_tls = Some(RustleTls::Descriptor);
+        self
+    }
+
     /// Select the x86-64 ELF local-dynamic model for nonpreemptible TLS.
     pub fn rustle_local_dynamic(mut self) -> Self {
         self.rustle_tls = Some(RustleTls::LocalDynamic);
@@ -73,12 +80,31 @@ fn rustle_relax_tls(
         {
             return Err(invalid());
         }
-        let len = if matches!(model, RustleTls::LocalDynamic) { 19 } else { 16 };
+        let len = if matches!(model, RustleTls::LocalDynamic | RustleTls::Descriptor) { 19 } else { 16 };
         let code = bytes.get_mut(start..start + len).ok_or_else(invalid)?;
         if code[..16] != GD {
             return Err(invalid());
         }
         match model {
+            RustleTls::Descriptor => {
+                if code[16..] != [0x90; 3] {
+                    return Err(invalid());
+                }
+                // lea symbol@tlsdesc(%rip), %rax; call *symbol@tlscall(%rax)
+                // add %fs:0, %rax; nop
+                code.copy_from_slice(&[
+                    0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xff, 0x10,
+                    0x64, 0x48, 0x03, 0x04, 0x25, 0, 0, 0, 0, 0x90,
+                ]);
+                tls.offset -= 1;
+                tls.flags = RelocationFlags::Elf { r_type: elf::R_X86_64_GOTPC32_TLSDESC };
+                call.offset -= 5;
+                call.name = tls.name.clone();
+                call.addend = 0;
+                call.flags = RelocationFlags::Elf { r_type: elf::R_X86_64_TLSDESC_CALL };
+                out.extend([tls, call]);
+                continue;
+            }
             RustleTls::LocalDynamic => {
                 let decl = declarations.get_data_decl(DataId::from_name(&tls.name));
                 if !decl.tls {
@@ -187,7 +213,7 @@ fn rustle_relax_arm_tls(
             &[elf::R_AARCH64_TLSLE_MOVW_TPREL_G2, elf::R_AARCH64_TLSLE_MOVW_TPREL_G1_NC,
               elf::R_AARCH64_TLSLE_MOVW_TPREL_G0_NC],
         ),
-        RustleTls::LocalDynamic => return Err(invalid()),
+        RustleTls::LocalDynamic | RustleTls::Descriptor => return Err(invalid()),
     };
     for (word, op) in code.chunks_exact_mut(4).zip(ops) {
         word.copy_from_slice(&op.to_le_bytes());
@@ -247,6 +273,26 @@ fn rustle_relax_riscv_tls(
             return Err(invalid());
         }
         let words: [u32; 4] = match model {
+            RustleTls::Descriptor => {
+                // The three trailing relocations all point at the AUIPC
+                // label, unlike TPREL which references the TLS object.
+                high.flags = RelocationFlags::Elf { r_type: elf::R_RISCV_TLSDESC_HI20 };
+                out.push(high);
+                for (delta, r_type) in [
+                    (0, elf::R_RISCV_TLSDESC_LOAD_LO12),
+                    (4, elf::R_RISCV_TLSDESC_ADD_LO12),
+                    (8, elf::R_RISCV_TLSDESC_CALL),
+                ] {
+                    out.push(ObjectRelocRecord {
+                        offset: low.offset + delta,
+                        name: low.name.clone(),
+                        flags: RelocationFlags::Elf { r_type },
+                        addend: 0,
+                    });
+                }
+                // auipc a0; ld a1, 0(a0); addi a0, a0, 0; jalr t0, a1
+                [0x00000517, 0x00053583, 0x00050513, 0x000582e7]
+            }
             RustleTls::InitialExec => {
                 // auipc a0, %tls_ie_pcrel_hi(symbol); ld a0, %pcrel_lo(label)(a0)
                 // add a0, a0, tp; nop
@@ -275,6 +321,13 @@ fn rustle_relax_riscv_tls(
         };
         for (slot, word) in code.chunks_exact_mut(4).zip(words) {
             slot.copy_from_slice(&word.to_le_bytes());
+        }
+        if matches!(model, RustleTls::Descriptor) {
+            let tail = bytes.get_mut(start + 16..start + 20).ok_or_else(invalid)?;
+            if tail != 0x00000013_u32.to_le_bytes() {
+                return Err(invalid());
+            }
+            tail.copy_from_slice(&0x00450533_u32.to_le_bytes()); // add a0, a0, tp
         }
     }
     Ok(out)

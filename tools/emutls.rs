@@ -1,8 +1,7 @@
 // libgcc and compiler-rt use four 64-bit words on these little-endian
 // targets. The third belongs to the runtime and must stay writable.
 pub(crate) fn rustle_emutls_target(triple: &str) -> bool {
-    crate::rustle_elf_tls_models(triple)
-        || matches!(triple, "riscv64-linux-android" | "x86_64-pc-cygwin")
+    crate::rustle_elf_tls_models(triple) || triple == "x86_64-pc-cygwin"
 }
 
 pub(crate) fn rustle_emutls(tcx: TyCtxt<'_>) -> bool {
