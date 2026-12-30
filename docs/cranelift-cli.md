@@ -508,8 +508,14 @@ A shared struct receiver marked `Const` supplies primal fields without a
 shadow. A `Duplicated` receiver adds each active field's contribution to
 the corresponding field of its mutable shadow.
 The backend supports copies, constants, negation, addition, subtraction,
-multiplication, division, remainder and direct scalar calls with available non-generic
-MIR. Boolean inputs marked `Const` can control branches, including in
+multiplication, division, remainder and direct scalar calls with available MIR.
+Direct calls to generic free functions and inherent methods specialize
+each helper using its own type and const arguments. A local function
+pointer is supported when it is a direct coercion of one function item
+or an unaliased copy of such a local (at most 16 steps). A constant
+function pointer must resolve to a function at offset zero whose signature
+matches its pointer type exactly. Calls through
+runtime parameters or reassigned pointers remain unsupported. Boolean inputs marked `Const` can control branches, including in
 non-generic helpers and loops. Branch conditions can combine comparison results and boolean literals
 with eager boolean operators (`&`, `|`, `^`), negation and all six comparisons
 (`false < true`). Non-generic helpers returning a boolean can supply those

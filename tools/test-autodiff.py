@@ -784,7 +784,91 @@ fn write(x: &[f64], y: &mut [f64]) {
     y[1] = x[0] - x[1];
 }
 
+#[inline(never)]
+fn maybe_square<T: Copy + std::ops::Mul<Output=T>, const SQUARE: bool>(x: T) -> T {
+    if SQUARE { x * x } else { x }
+}
+
+#[autodiff_forward(dcomposed, Dual, Dual)]
+#[autodiff_reverse(rcomposed, Active, Active)]
+fn composed<T: Copy + std::ops::Mul<Output=T> + std::ops::Add<Output=T>>(x: T) -> T {
+    maybe_square::<T, true>(x) + maybe_square::<T, false>(x)
+}
+
+#[autodiff_forward(dselect_pair, 2, Dual, Const, Dual)]
+fn select_pair(x: (&f64, &f64), left: bool) -> f64 {
+    if left { x.0 * x.0 } else { x.1 * x.1 }
+}
+
+#[inline(never)]
+fn choose_power<T: Copy + std::ops::Mul<Output=T>>(x: T, square: bool) -> T {
+    if square { x * x } else { x }
+}
+
+#[autodiff_reverse(rbranches, Active, Const, Active)]
+fn branches<T: Copy + std::ops::Mul<Output=T> + std::ops::Add<Output=T>>(x: T, b: bool) -> T {
+    choose_power(x, b) + choose_power(x, !b)
+}
+
+struct Powers<T>(std::marker::PhantomData<T>);
+impl<T: Copy + std::ops::Mul<Output = T>> Powers<T> {
+    #[inline(never)]
+    fn square(x: T) -> T { x * x }
+}
+
+#[inline(never)]
+fn ptr_square(x: f64) -> f64 { x * x }
+
+#[autodiff_forward(dvia_ptr, Dual, Dual)]
+#[autodiff_reverse(rvia_ptr, Active, Active)]
+fn via_ptr(x: f64) -> f64 {
+    let original: fn(f64) -> f64 = ptr_square;
+    let copy = original;
+    copy(x) + x
+}
+
+#[autodiff_forward(dvia_method, Dual, Dual)]
+#[autodiff_reverse(rvia_method, Active, Active)]
+fn via_method<T: Copy + std::ops::Mul<Output = T>>(x: T) -> T {
+    let f: fn(T) -> T = Powers::<T>::square;
+    f(x) * Powers::<T>::square(x)
+}
+
+#[autodiff_forward(dcall_constant, 2, Dual, Dual)]
+#[autodiff_reverse(rcall_constant, Active, Active)]
+fn call_constant(x: f64) -> f64 {
+    const OP: fn(f64) -> f64 = Powers::<f64>::square;
+    let other: fn(f64) -> f64 = Powers::<f64>::square;
+    OP(x) + other(x)
+}
+
 fn main() {
+    // For f(x) = 2*x*x the exact slope is 4*x. All these dyadic
+    // finite points and their analytical derivatives are exact in f64.
+    for i in -256..=256 {
+        let x = black_box(f64::from(i) / 8.);
+        assert_eq!(dcall_constant(x, 3., -7.), [2.*x*x, 12.*x, -28.*x]);
+        assert_eq!(rcall_constant(x, -0.5), (2.*x*x, -2.*x));
+    }
+    for x in [f64::NEG_INFINITY, f64::INFINITY] {
+        assert_eq!(dcall_constant(x, 3., -7.), [f64::INFINITY, x, -x]);
+        assert_eq!(rcall_constant(x, -0.5), (f64::INFINITY, -x));
+    }
+    assert!(dcall_constant(f64::NAN, 3., -7.).into_iter().all(|n| n.is_nan()));
+    assert!(rcall_constant(f64::NAN, 1.).1.is_nan());
+    assert_eq!(rcall_constant(-0., 3.), (0., 0.));
+    assert_eq!(dvia_ptr(-3., 2.), (6., -10.));
+    assert_eq!(rvia_ptr(-0.5, 3.), (-0.25, 0.));
+    assert_eq!(dvia_method::<f32>(-2., 3.), (16., -96.));
+    assert_eq!(rvia_method::<f64>(2., 0.5), (16., 16.));
+    assert_eq!(rvia_method::<f32>(-0., 4.), (0., 0.));
+    let nan = f64::NAN;
+    assert_eq!(dselect_pair((&3., &nan), (&1., &nan), (&2., &nan), true), [9., 6., 12.]);
+    assert_eq!(dselect_pair((&nan, &3.), (&nan, &4.), (&nan, &5.), false), [9., 24., 30.]);
+    assert_eq!(rbranches::<f32>(3., true, 2.), (12., 14.));
+    assert_eq!(rbranches::<f64>(-2., false, 3.), (2., -9.));
+    assert_eq!(dcomposed::<f32>(3., 2.), (12., 14.));
+    assert_eq!(rcomposed::<f64>(-2., 3.), (2., -9.));
     let a = Direction { scale: 2., terms: (&3., [4., 5.]), _pad: 255 };
     let b = Direction { scale: 1., terms: (&0., [0., 1.]), _pad: 0 };
     let c = Direction { scale: 0., terms: (&2., [1., 0.]), _pad: 0 };
@@ -1224,6 +1308,35 @@ fn main() {
     assert_eq!(dlinear(black_box(3.), 4., 0.5), (12., 1.5));
     assert_eq!(dbias(black_box(4.), 1., 3.), (3., 0.));
 }
+"""
+# Object-only failure case. Never execute this incompatible function ABI.
+MISMATCHED_POINTER = HEADER + """
+fn bits(x: f64) -> u64 { x.to_bits() }
+#[autodiff_forward(df, Dual, Dual)]
+fn f(x: f64) -> f64 {
+    const OP: fn(f64) -> f64 = unsafe {
+        std::mem::transmute::<fn(f64) -> u64, fn(f64) -> f64>(bits)
+    };
+    OP(x)
+}
+fn main() { std::hint::black_box(df(2., 3.)); }
+"""
+POINTER_ARG = HEADER + """
+fn square(x: f32) -> f32 { x * x }
+#[autodiff_reverse(df, Const, Active, Active)]
+fn f(op: fn(f32) -> f32, x: f32) -> f32 { op(x) }
+fn main() { black_box(df(black_box(square), 2., 3.)); }
+"""
+REASSIGNED = HEADER + """
+fn square(x: f32) -> f32 { x * x }
+fn negate(x: f32) -> f32 { -x }
+#[autodiff_forward(df, Dual, Const, Dual)]
+fn f(x: f32, switch: bool) -> f32 {
+    let mut op: fn(f32) -> f32 = square;
+    if switch { op = negate; }
+    op(x)
+}
+fn main() { black_box(df(2., 3., black_box(true))); }
 """
 READ_OUTPUT = HEADER + """
 #[autodiff_forward(df, Dual, Dual)]
@@ -1717,7 +1830,7 @@ with tempfile.TemporaryDirectory() as directory:
                 raise SystemExit(f"Incorrect cross-crate autodiff result at level {opt}")
 
     for opt in ("0", "3"):
-        for name, source in (("output read", READ_OUTPUT), ("packed value", PACKED_VALUE), ("float bits", FLOAT_BITS), ("opaque map", OPAQUE_MAP), ("quad remainder", QUAD_REMAINDER), ("header product", HEADER_PRODUCT), ("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array control", ARRAY_CONTROL), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
+        for name, source in (("pointer signature", MISMATCHED_POINTER), ("pointer parameter", POINTER_ARG), ("pointer reassignment", REASSIGNED), ("output read", READ_OUTPUT), ("packed value", PACKED_VALUE), ("float bits", FLOAT_BITS), ("opaque map", OPAQUE_MAP), ("quad remainder", QUAD_REMAINDER), ("header product", HEADER_PRODUCT), ("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array control", ARRAY_CONTROL), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
                              ("mutating copy", MUTATING_COPY)):
             result = subprocess.run([*cmd, enable, "-Copt-level=" + opt, "--emit=obj", "-"],
                                     env=env, cwd=directory, text=True, input=source, capture_output=True)

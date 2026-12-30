@@ -176,7 +176,7 @@ pub(super) fn lower<'tcx>(
         if let Some(call) = block_effects(
             fx, body, bb, ty, expansion, &mut locals, &mut predicates, &integers, span,
         ) {
-            let result = evaluate(fx, call.callee, ty, call.arguments, expansion, span, None)
+            let result = evaluate(fx, call.callee, ty, call.arguments, expansion, span, None, call.body)
                 .unwrap_or_else(|| fail("missing scalar callee result"));
             if body.local_decls[call.destination].ty == fx.tcx.types.bool {
                 predicates[call.destination.index()] = Some(result.0);

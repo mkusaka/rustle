@@ -367,6 +367,43 @@ fn definition<'a, 'tcx>(body: &'a Body<'tcx>, local: mir::Local) -> Option<&'a R
     None
 }
 
+// A const pointer may have been built with transmute. The allocation
+// must name a real function at offset zero, with the exact signature.
+fn constant_item<'tcx>(
+    fx: &FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>, op: &Operand<'tcx>,
+) -> Option<Ty<'tcx>> {
+    use rustc_middle::ty::layout::HasTypingEnv as _;
+    op.constant()?;
+    let tcx = fx.tcx;
+    let pointer = op.ty(body, tcx);
+    if !matches!(pointer.kind(), ty::FnPtr(..)) { return None; }
+    let item = primal(fx, op)?.ty(tcx, fx.typing_env());
+    if !matches!(item.kind(), ty::FnDef(..)) { return None; }
+    (pointer.fn_sig(tcx) == item.fn_sig(tcx)).then_some(item)
+}
+
+// Follow only local, unaliased copies of an actual item coercion.
+// Reassignment, function parameters and pointer bitcasts are opaque.
+fn static_item<'tcx>(
+    fx: &FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>, mut local: mir::Local,
+) -> Option<Ty<'tcx>> {
+    let tcx = fx.tcx;
+    for _ in 0..16 {
+        if !matches!(body.local_decls[local].ty.kind(), ty::FnPtr(..)) { return None; }
+        match definition(body, local)? {
+            Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::ReifyFnPointer(_), _), op, _)
+                if op.constant().is_some() => {
+                    let item = op.ty(body, tcx);
+                    return matches!(item.kind(), ty::FnDef(..)).then_some(item);
+                }
+            Rvalue::Use(op, _) if op.constant().is_some() => return constant_item(fx, body, op),
+            Rvalue::Use(op, _) => local = op.place()?.as_local()?,
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn index_local<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>, local: mir::Local,
 ) -> Option<u64> {
@@ -1277,7 +1314,8 @@ struct Caller<'a, 'tcx> {
     predicates: Vec<Option<Value>>,
 }
 
-struct Call {
+struct Call<'tcx> {
+    body: &'tcx Body<'tcx>,
     callee: DefId,
     arguments: Vec<ScalarValue>,
     destination: Local,
@@ -1317,7 +1355,7 @@ fn block_effects<'tcx>(
     predicates: &mut [Option<Value>],
     integers: &[Option<CPlace<'tcx>>],
     span: Span,
-) -> Option<Call> {
+) -> Option<Call<'tcx>> {
     let tcx = fx.tcx;
     let fail = |why: &str| -> ! {
         tcx.dcx().span_fatal(span, format!("unsupported Rustle autodiff: {why}"))
@@ -1366,6 +1404,10 @@ fn block_effects<'tcx>(
         // The sole writable reference is represented by its current scalar
         // value in locals. A write replaces the previous graph edge.
         let dst_ty = if output_store(dst) { ty } else { body.local_decls[dst.local].ty };
+        if matches!(dst_ty.kind(), ty::FnPtr(..)) && static_item(fx, body, dst.local).is_some() {
+            // The call consumes the item directly, without loading a runtime address.
+            continue;
+        }
         if shared_scalar(dst_ty, ty) && let Rvalue::Use(op, _) = rhs
             && let Some(p) = op.place() && let Some(record) = fields.get(p.local.index())
             && let Some(keys) = &record.keys && let Some(key) = record_field(fx, body, p, ty)
@@ -1580,9 +1622,15 @@ fn block_effects<'tcx>(
         {
             fail("expected a scalar call result");
         }
-        let Some((callee, generics)) = func.const_fn_def() else {
-            fail("expected a direct function call")
+        let item = if func.const_fn_def().is_some() {
+            func.ty(body, tcx)
+        } else if let Some(known) = constant_item(fx, body, func) {
+            known
+        } else {
+            func.place().and_then(|p| p.as_local()).and_then(|l| static_item(fx, body, l))
+                .unwrap_or_else(|| fail("expected a direct function call"))
         };
+        let ty::FnDef(callee, _) = *item.kind() else { fail("expected a function item") };
         let mut exponent = false;
         let values: Vec<_> = args.iter().enumerate().map(|(i, arg)| {
             let arg_ty = arg.node.ty(body, tcx);
@@ -1647,15 +1695,29 @@ fn block_effects<'tcx>(
             }
         } else {
             use rustc_hir::def::DefKind;
-            if !generics.is_empty()
-                || !matches!(tcx.def_kind(callee), DefKind::Fn | DefKind::AssocFn)
-                || tcx.generics_of(callee).count() != 0
+            if !matches!(tcx.def_kind(callee), DefKind::Fn | DefKind::AssocFn)
                 || !tcx.is_mir_available(callee)
             {
-                fail("expected a non-generic callee with available MIR");
+                fail("expected a direct callee with available MIR");
             }
+            let mir = tcx.optimized_mir(callee);
+            let body = if tcx.generics_of(callee).count() == 0 {
+                mir
+            } else {
+                // A helper can use different type and const substitutions
+                // from its caller. Accept free functions and inherent methods.
+                use rustc_middle::ty::layout::HasTypingEnv as _;
+                if tcx.trait_of_assoc(callee).is_some() { fail("unsupported generic trait method"); }
+                let instance = resolve_item(fx, item)
+                    .filter(|i| i.def_id() == callee)
+                    .unwrap_or_else(|| fail("expected a concrete scalar helper"));
+                let resolved = instance.try_instantiate_mir_and_normalize_erasing_regions(
+                    tcx, fx.typing_env(), ty::EarlyBinder::bind(tcx, mir.clone()),
+                ).unwrap_or_else(|_| fail("could not specialize scalar helper"));
+                tcx.arena.alloc(resolved)
+            };
             return Some(Call {
-                callee,
+                callee, body,
                 arguments: values,
                 destination: destination.local,
                 resume: *next,
@@ -1712,15 +1774,12 @@ fn evaluate<'tcx>(
     inputs: Vec<ScalarValue>,
     expansion: &mut Expansion,
     span: Span,
-    root: Option<(&Output<'tcx>, &Body<'tcx>)>,
+    output: Option<&Output<'tcx>>,
+    mut body: &Body<'tcx>,
 ) -> Option<ScalarValue> {
     let tcx = fx.tcx;
     let fail = |why: &str| -> ! {
         tcx.dcx().span_fatal(span, format!("unsupported Rustle autodiff: {why}"))
-    };
-    let (output, mut body) = match root {
-        Some((output, body)) => (Some(output), body),
-        None => (None, tcx.optimized_mir(def)),
     };
     enter(tcx, def, ty, inputs.len(), expansion, span, output.is_some(), body);
     if rustc_data_structures::graph::is_cyclic(&body.basic_blocks) {
@@ -1774,7 +1833,7 @@ fn evaluate<'tcx>(
                 locals,
                 predicates,
             });
-            body = tcx.optimized_mir(call.callee);
+            body = call.body;
             enter(tcx, call.callee, ty, call.arguments.len(), expansion, span, false, body);
             (locals, predicates) = frame(body, call.arguments);
             block = mir::START_BLOCK;
@@ -1895,6 +1954,12 @@ fn evaluate<'tcx>(
             }
             TerminatorKind::Goto { target, .. } => block = *target,
             TerminatorKind::SwitchInt { discr, targets } => {
+                if discr.constant().is_some() && discr.ty(body, tcx) == tcx.types.bool
+                    && let Some(value) = proven(fx, body, discr)
+                {
+                    block = targets.target_for_value(u128::from(value));
+                    continue;
+                }
                 if output.is_none() {
                     fail("branches in non-inlined callees of a loop");
                 }
@@ -2506,7 +2571,7 @@ pub(super) fn differentiate<'tcx>(
         slice_sum(fx, ty, &expansion.ref_fields[1].slices, &heads, &output);
         return;
     }
-    let _ = evaluate(fx, def, ty, inputs, &mut expansion, span, Some((&output, body)));
+    let _ = evaluate(fx, def, ty, inputs, &mut expansion, span, Some(&output), body);
 }
 
 struct Output<'tcx> {
