@@ -406,6 +406,9 @@ struct Graph(Vec<Node>, Vec<IndirectInput>);
 #[derive(Clone)]
 struct IndirectInput {
     node: usize,
+    // A selected float field may have a different precision from
+    // the output. Use its own layout for every shadow load and store.
+    format: FloatTy,
     shadows: Vec<Value>,
 }
 
@@ -511,12 +514,13 @@ impl Graph {
 
     // Fixed inputs occupy the graph prefix. Slice loads contribute seeds
     // later in the graph, only on paths where they were evaluated.
-    fn forward<'tcx>(&mut self, fx: &mut FunctionCx<'_, '_, 'tcx>, seeds: &[Value], lane: usize, ty: Ty<'tcx>) {
+    fn forward<'tcx>(&mut self, fx: &mut FunctionCx<'_, '_, 'tcx>, seeds: &[Value], lane: usize) {
         for (i, node) in self.0.iter_mut().enumerate() {
             node.derivative = seeds.get(i).copied().map(Differential::seed);
         }
         for input in &self.1 {
-            let slot = CPlace::for_ptr(Pointer::new(input.shadows[lane]), fx.layout_of(ty));
+            let layout = fx.layout_of(Ty::new_float(fx.tcx, input.format));
+            let slot = CPlace::for_ptr(Pointer::new(input.shadows[lane]), layout);
             self.0[input.node].derivative = Some(Differential::seed(slot.to_cvalue(fx).load_scalar(fx)));
         }
         for i in seeds.len()..self.0.len() {
@@ -1052,8 +1056,7 @@ fn record_field<'tcx>(
                 if let Some(index) = index_local(fx, body, local) {
                     index
                 } else if len != 0
-                    && ((native_float(ty) && ty == body.local_decls[mir::RETURN_PLACE].ty)
-                        || ty == fx.tcx.types.bool || counters::integer(ty))
+                    && (native_float(ty) || ty == fx.tcx.types.bool || counters::integer(ty))
                     && matches!(*arg.kind(), ty::Ref(_, _, m) if !m.is_mut())
                     && body.local_decls[local].ty == fx.tcx.types.usize
                 {
@@ -1199,6 +1202,10 @@ fn is_slice_sum<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, with_header: bool) -
     let mut slice_input = Place::from(input);
     let vector = matches!(*body.local_decls[input].ty.kind(), ty::Ref(_, target, _)
         if vector_element(tcx, target).is_some());
+    // The only elements reaching this shortcut are primitive floats.
+    // core's copied/cloned adapters preserve both values and order.
+    let adapter = |id: DefId| !with_header && !vector
+        && (iterator(id, "copied") || iterator(id, "cloned"));
     let mut inlined_vector = false;
     if vector {
         // At low optimization Deref or Vec::as_slice precedes slice::iter.
@@ -1279,7 +1286,7 @@ fn is_slice_sum<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, with_header: bool) -
     } else {
         (None, slice_input)
     };
-    let (iter, reduce) = if core_method(callee, "iter") {
+    let (mut iter, mut reduce) = if core_method(callee, "iter") {
         if statements.next().is_some() || args.len() != 1
             || args[0].node.place() != Some(slice) || !destination.projection.is_empty()
         {
@@ -1294,9 +1301,25 @@ fn is_slice_sum<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, with_header: bool) -
         let mut length = inlined_vector;
         let mut pointer = false;
         let mut value = None;
+        let mut adapted = false;
         for stmt in statements {
             let Some((id, method)) = outer(stmt.source_info.scope) else { return false };
-            if !core_method(method, "iter") || scope.replace(id).is_some_and(|old| old != id) {
+            if !adapted && adapter(method) {
+                // Inlined Cloned can retain its one-field wrapper,
+                // while Copied often disappears into Iterator::fold.
+                let StatementKind::Assign(assign) = &stmt.kind else { return false };
+                let Rvalue::Aggregate(_, items) = &assign.1 else { return false };
+                if items.len() != 1 || value.is_none()
+                    || items[FieldIdx::from_usize(0)].place() != value
+                    || !assign.0.projection.is_empty()
+                {
+                    return false;
+                }
+                value = Some(assign.0);
+                adapted = true;
+                continue;
+            }
+            if adapted || !core_method(method, "iter") || scope.replace(id).is_some_and(|old| old != id) {
                 return false;
             }
             let StatementKind::Assign(assign) = &stmt.kind else { return false };
@@ -1321,6 +1344,19 @@ fn is_slice_sum<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, with_header: bool) -
         if !pointer || !length { return false; }
         (iter, first)
     };
+    if let TerminatorKind::Call { func, args, destination, target: Some(next), .. }
+        = &reduce.terminator().kind
+        && let Some((method, _)) = func.const_fn_def() && adapter(method)
+    {
+        if args.len() != 1 || args[0].node.place() != Some(iter)
+            || !destination.projection.is_empty()
+        {
+            return false;
+        }
+        iter = *destination;
+        reduce = &body.basic_blocks[*next];
+        if !reduce.statements.iter().all(inert) { return false; }
+    }
     let term = reduce.terminator();
     let TerminatorKind::Call { func, args, destination, target: Some(next), .. } = &term.kind
         else { return false };
@@ -1605,7 +1641,8 @@ fn indirect_scalar<'tcx>(
         return Some(ScalarValue(scalar, None));
     }
     let input = graph.input(scalar);
-    graph.1.push(IndirectInput { node: input.1.unwrap(), shadows });
+    let ty::Float(format) = *ty.kind() else { return None };
+    graph.1.push(IndirectInput { node: input.1.unwrap(), format, shadows });
     Some(input)
 }
 
@@ -1649,7 +1686,7 @@ fn slice_record_places<'tcx>(
     // entirely, including all reads and bounds checks on its shadows.
     let lanes = if counters::integer(ty) || ty == fx.tcx.types.bool {
         &[][..]
-    } else if native_float(ty) && body.local_decls[mir::RETURN_PLACE].ty == ty {
+    } else if native_float(ty) {
         lanes
     } else { return None };
     let [PlaceElem::Deref, subscript, path @ ..] = p.projection.as_ref() else { return None };
@@ -1751,7 +1788,8 @@ fn read<'tcx>(
             check_shadow(fx, shadow, layout.align.bytes() as i64);
             let slot = CPlace::for_ptr(Pointer::new(addr), layout);
             let input = graph.input(slot.to_cvalue(fx).load_scalar(fx));
-            graph.1.push(IndirectInput { node: input.1.unwrap(), shadows: vec![shadow] });
+            let ty::Float(format) = *ty.kind() else { return None };
+            graph.1.push(IndirectInput { node: input.1.unwrap(), format, shadows: vec![shadow] });
             return Some(input);
         }
         if p.local.index() > body.arg_count && matches!(&p.projection[..], [PlaceElem::Deref])
@@ -2671,7 +2709,8 @@ fn mixed_float_body(body: &Body<'_>) -> bool {
                     && counters::integer(fields[0]) && matches!(fields[1].kind(), ty::Bool))
                 || (local.index() <= body.arg_count
                 && (value_record(decl.ty) || matches!(*decl.ty.kind(), ty::Ref(_, t, m)
-                    if !m.is_mut() && (value_record(t) || native_float(t)))))
+                    if !m.is_mut() && (record_type(t) || native_float(t)
+                        || matches!(*t.kind(), ty::Slice(e) if native_float(e) || record_type(e))))))
         })
         && (body.local_decls.iter().any(|l| native_float(l.ty) && l.ty != result)
             || body.basic_blocks.iter().any(|block| block.statements.iter().any(|s|
@@ -2679,7 +2718,8 @@ fn mixed_float_body(body: &Body<'_>) -> bool {
                     if matches!(a.1, Rvalue::Cast(CastKind::FloatToFloat, ..))))))
         && body.basic_blocks.iter().all(|block| match &block.terminator().kind {
             TerminatorKind::Return | TerminatorKind::Goto { .. } | TerminatorKind::SwitchInt { .. } => true,
-            TerminatorKind::Assert { msg, .. } => counters::integer_assertion(msg),
+            TerminatorKind::Assert { msg, .. } =>
+                matches!(&**msg, AssertKind::BoundsCheck { .. }) || counters::integer_assertion(msg),
             // block_effects checks the argument widths and actual callee
             // signature before admitting an intrinsic or scalar helper.
             TerminatorKind::Call { destination, target: Some(_), .. } => {
@@ -4135,7 +4175,8 @@ pub(super) fn differentiate<'tcx>(
                 return true;
             }
             if mixed && matches!(*activity, Const | Dual | Duplicated)
-                && matches!(*arg_ty.kind(), ty::Ref(_, t, m) if !m.is_mut() && native_float(t))
+                && matches!(*arg_ty.kind(), ty::Ref(_, t, m) if !m.is_mut()
+                    && (native_float(t) || matches!(*t.kind(), ty::Slice(e) if native_float(e))))
             {
                 return false;
             }
@@ -4614,11 +4655,11 @@ fn emit_leaf<'tcx>(
             place.write_cvalue(fx, CValue::by_val(update.unwrap_or(result).0, place.layout()));
         }
         graph.reverse(fx, result, seed);
-        let layout = fx.layout_of(ty);
         let indirect_shadows = graph.1.iter().map(|input| {
+            let layout = fx.layout_of(Ty::new_float(tcx, input.format));
             let shadow = CPlace::for_ptr(Pointer::new(input.shadows[0]), layout);
             (Some(input.node), shadow)
-        });
+        }).collect::<Vec<_>>();
         for (node, shadow) in output.shadows.iter().map(|(input, slot)| (input.1, *slot)).chain(indirect_shadows) {
             let delta = node.and_then(|i| graph.0[i].derivative);
             if output.memory.is_some_and(|(_, original, _)| node == original.1) {
@@ -4643,7 +4684,7 @@ fn emit_leaf<'tcx>(
             primal.write_cvalue(fx, CValue::by_val(value.0, primal.layout()));
         }
         for (i, lane) in output.directions.iter().enumerate() {
-            graph.forward(fx, lane, i, ty);
+            graph.forward(fx, lane, i);
             // Both outputs use the same propagation for this direction.
             if let Some(value) = update {
                 let slot = output.forward_memory[i + 1];

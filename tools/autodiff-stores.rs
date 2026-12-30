@@ -102,7 +102,8 @@ pub(super) fn forward<'tcx>(
                 let addr = slice_address(fx, src[0], i, size);
                 let input = graph.input(CValue::by_ref(Pointer::new(addr), layout).load_scalar(fx));
                 let shadows = seeds.iter().map(|&s| slice_address(fx, s, i, size)).collect();
-                graph.1.push(IndirectInput { node: input.1?, shadows });
+                let ty::Float(format) = *ty.kind() else { return None };
+                graph.1.push(IndirectInput { node: input.1?, format, shadows });
                 Some(input)
             };
             let value = match rhs {
@@ -124,7 +125,7 @@ pub(super) fn forward<'tcx>(
         block = match &data.terminator().kind {
             TerminatorKind::Return if !stores.is_empty() => {
                 for (lane, &out) in outputs.iter().enumerate() {
-                    graph.forward(fx, &[], lane, ty);
+                    graph.forward(fx, &[], lane);
                     for &(i, result) in &stores {
                         let value = match result.1.and_then(|k| graph.0[k].derivative) {
                             Some(d) => d.value(fx),

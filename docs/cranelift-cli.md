@@ -1170,9 +1170,12 @@ fields or array indices. Each lane checks its own slice length, and each
 inner index is checked against the corresponding array length. Boolean
 flags and integer coefficients inside a row use only the primal. This also
 works with fixed arrays of rows or inactive controls up to 32 elements.
+In acyclic arithmetic, an indexed float can be cast between `f32` and
+`f64`. Every shadow uses the input field's precision and alignment.
 A function taking a single floating-point slice
 or shared `&Vec<f32>` or `&Vec<f64>` can return `a.iter().sum()` in forward
-or reverse mode. For vectors, an explicit `a.as_slice().iter().sum()`
+or reverse mode. A primitive float slice also accepts `.iter().copied().sum()`
+or `.iter().cloned().sum()`. For vectors, an explicit `a.as_slice().iter().sum()`
 also works. Both forms use the initialized length of each vector,
 regardless of allocation capacity. Every shadow must
 cover the primal length. Reverse mode adds the seed to each corresponding
@@ -1212,11 +1215,16 @@ gradient without replacing the allocation or mutating the primal.
 
 A single fixed-array input also supports loops over constant `usize`
 ranges, such as `for i in 0..2 { for j in 0..3 { sum += a[i][j]; } }`.
+A `while` loop can compare static `usize` counters and update them with
+addition or subtraction when the result fits the target's `usize`.
 Both modes unroll the index calculations and differentiate the actual
 float operations, including negation and supported same-precision math
 intrinsics such as `sqrt`, `abs` and `mul_add`. This path accepts up to
 eight nonempty dimensions and
-128 total elements. It rejects data-dependent branches and limits unrolling
+128 total elements. A float comparison may select arithmetic updates
+with `if` or `if/else`. The paths must rejoin within eight basic blocks
+without calls or nested branches. Data-dependent exits
+are unsupported. The backend limits unrolling
 to 16,384 MIR statements and terminators. Other loops over duplicated
 references remain unsupported.
 
@@ -1310,8 +1318,9 @@ Separately, the harness appends Rust tests to in-memory copies of the
 upstream examples to check derivatives that the original programs leave
 untested. At levels 0 and 3 it checks union, vector and array gradients and
 verifies that integer shadows are unchanged. The default run covers
-`i128` and `u128`. The full run covers all ten integer fixtures for 26
-supplementary tests in total. These tests do not count toward the 222
+`i128` and `u128`. The full run covers all ten integer fixtures and adds
+checks for discarded derivative results and dynamically sized inputs,
+for 52 supplementary test runs in total. These tests do not count toward the 222
 unchanged-source checks.
 
 ## OpenMP Test mode

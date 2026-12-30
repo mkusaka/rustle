@@ -723,6 +723,81 @@ fn squared_norm(x: &[[f32; 2]; 2]) -> f32 {
     norm
 }
 
+
+#[autodiff_reverse(rpositive_sum, Duplicated, Active)]
+#[autodiff_forward(jpositive_sum, Dual, Dual)]
+fn positive_sum(a: &[f64; 3]) -> f64 {
+    let mut sum = 0.;
+    for i in 0..3 {
+        if a[i] > 0. { sum += a[i]; }
+    }
+    sum
+}
+
+
+#[autodiff_reverse(rpiecewise, Duplicated, Active)]
+#[autodiff_forward(jpiecewise, Dual, Dual)]
+fn piecewise(a: &[f32; 3]) -> f32 {
+    let mut sum = 0.;
+    for i in 0..3 {
+        if a[i] >= 0. { sum += a[i] * a[i]; } else { sum -= a[i]; }
+    }
+    sum
+}
+
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MixedReading { lo: f32, tag: u32, hi: f64 }
+
+#[autodiff_forward(jpromoted_row, Dual, Const, Dual)]
+#[autodiff_reverse(rpromoted_row, Duplicated, Const, Active)]
+fn promoted_row(a: &[MixedReading], i: usize) -> f64 {
+    a[i].lo as f64 * a[i].hi
+}
+
+#[autodiff_forward(jdemoted_row, Dual, Const, Dual)]
+#[autodiff_reverse(rdemoted_row, Duplicated, Const, Active)]
+fn demoted_row(a: &[MixedReading; 2], i: usize) -> f32 {
+    a[i].hi as f32 + a[i].lo
+}
+
+#[autodiff_reverse(rpromoted_slice, Duplicated, Const, Active)]
+fn promoted_slice(a: &[f32], i: usize) -> f64 { a[i] as f64 }
+
+
+#[autodiff_forward(jwhile_norm, Dual, Dual)]
+#[autodiff_reverse(rwhile_norm, Duplicated, Active)]
+fn while_norm(a: &[f64; 4]) -> f64 {
+    let mut i = 0;
+    let mut sum = 0.;
+    while i < 4 {
+        sum += a[i] * a[i];
+        i += 1;
+    }
+    sum
+}
+
+#[autodiff_reverse(rbackward_sum, Duplicated, Active)]
+fn backward_sum(a: &[f32; 3]) -> f32 {
+    let mut i = 3;
+    let mut sum = 0.;
+    while i != 0 {
+        i -= 1;
+        sum += a[i];
+    }
+    sum
+}
+
+
+#[autodiff_forward(jcopied_sum, Dual, Dual)]
+#[autodiff_reverse(rcopied_sum, Duplicated, Active)]
+fn copied_sum(x: &[f64]) -> f64 { x.iter().copied().sum() }
+
+#[autodiff_forward(jcloned_sum, Dual, Dual)]
+#[autodiff_reverse(rcloned_sum, Duplicated, Active)]
+fn cloned_sum(x: &[f32]) -> f32 { x.iter().cloned().sum() }
+
 // A reverse void-return wrapper seeds the last stored value from d_out.
 #[autodiff_reverse(dstore, Duplicated, Duplicated)]
 fn store(x: &f64, out: &mut f64) { *out = *x * *x; }
@@ -3086,6 +3161,63 @@ fn main() {
         assert_eq!(rsquared_norm(&b, &mut d, -1.), 14.);
         assert_eq!(d, [[0., 7.], [-2., -5.]]);
     }
+    {
+        let a = black_box([f64::NAN, 3., -1.]);
+        let mut v = [-0., 2., -1.];
+        assert_eq!(jpositive_sum(&a, &[f64::NAN, 2., f64::INFINITY]), (3., 2.));
+        assert_eq!(rpositive_sum(&a, &mut v, 4.), 3.);
+        assert_eq!(v[0].to_bits(), (-0f64).to_bits());
+        assert_eq!(v, [-0., 6., -1.]);
+        assert_eq!(jpositive_sum(&[1., -0., 2.], &[2., f64::NAN, 5.]), (3., 7.));
+    }
+    {
+        let a = black_box([3., -4., -0.]);
+        let mut v = [1., 2., 3.];
+        assert_eq!(jpiecewise(&a, &v), (13., 4.));
+        assert_eq!(rpiecewise(&a, &mut v, 2.), 13.);
+        assert_eq!(v, [13., 0., 3.]);
+        let mut g = [2., 3., 4.];
+        assert!(rpiecewise(&[f32::NAN, 1., -2.], &mut g, 1.).is_nan());
+        assert_eq!(g, [1., 5., 3.]);
+    }
+    {
+        let a = MixedReading { lo: 3., tag: u32::MAX, hi: 4. };
+        let v = MixedReading { lo: 2., tag: 0x3456abcd, hi: -1. };
+        let i = black_box(1usize);
+        let mut d = [v; 2];
+        assert_eq!(jpromoted_row(&[a; 2], &d, i), (12., 5.));
+        assert_eq!(rpromoted_row(&[a; 2], &mut d, i, 2.), 12.);
+        assert_eq!((d[1].lo, d[1].hi, d[1].tag), (10., 5., v.tag));
+        assert_eq!(jdemoted_row(&[a; 2], &d, i), (7., 15.));
+        assert_eq!(rdemoted_row(&[a; 2], &mut d, i, -3.), 7.);
+        assert_eq!((d[1].lo, d[1].hi, d[1].tag), (7., 2., v.tag));
+        assert_eq!((d[0].lo, d[0].hi, d[0].tag), (2., -1., v.tag));
+        let mut ds = [-0., 2., 19.];
+        assert_eq!(rpromoted_slice(&[1., 3., 5.], &mut ds, i, 7.), 3.);
+        assert_eq!(ds, [-0., 9., 19.]);
+    }
+    {
+        let a = black_box([1., 2., -3., 4.]);
+        let mut d = [2., 1., -1., 2.];
+        assert_eq!(jwhile_norm(&a, &d), (30., 30.));
+        assert_eq!(rwhile_norm(&a, &mut d, -2.), 30.);
+        assert_eq!(d, [-2., -7., 11., -14.]);
+        let mut v = [1., -1., 2.];
+        assert_eq!(rbackward_sum(&[1., -2., 3.], &mut v, 3.), 2.);
+        assert_eq!(v, [4., 2., 5.]);
+    }
+    {
+        let a = black_box([3., -1., 2.]);
+        let mut v = [2., 3., -1., 7.];
+        assert_eq!(jcopied_sum(&a, &v), (4., 4.));
+        assert_eq!(rcopied_sum(&a, &mut v, 2.), 4.);
+        assert_eq!(v, [4., 5., 1., 7.]);
+        let mut q = [2., -1.];
+        assert_eq!(jcloned_sum(&[4., 2.], &q), (6., 1.));
+        assert_eq!(rcloned_sum(&[4., 2.], &mut q, -3.), 6.);
+        assert_eq!(q, [-1., -4.]);
+        assert_eq!(rcloned_sum(&[], &mut [], 1.).to_bits(), (-0f32).to_bits());
+    }
     assert_eq!(dmut_input(&mut primal, &mut direction), -12.);
     assert_eq!((primal, direction), (3., -2.));
     let vector = black_box([1., 2., 3.]);
@@ -3458,7 +3590,8 @@ ARRAY_CONTROL = HEADER + """
 fn f(a: &[f64; 3]) -> f64 {
     let mut sum = 0.;
     for i in 0..3 {
-        if a[i] > 0. { sum += a[i]; }
+        if a[i] < 0. { break; }
+        sum += a[i];
     }
     sum
 }
@@ -3649,6 +3782,14 @@ VECTOR_SUBSLICE = HEADER + """
 #[autodiff_reverse(df, Duplicated, Active)]
 fn f(a: &Vec<f64>) -> f64 { a[1..].iter().sum() }
 fn main() { black_box(df(&vec![1., 2.], &mut vec![0., 0.], 1.)); }
+"""
+
+ADAPTED_PRODUCT = HEADER + """
+#[autodiff_reverse(df, Duplicated, Active)]
+fn adapted(x: &[f64]) -> f64 {
+    x.iter().copied().fold(1., |acc, value| acc * value)
+}
+fn main() { black_box(df(&[2., 3.], &mut [0.; 2], 1.)); }
 """
 
 CUSTOM_FOLD = HEADER + """
@@ -4278,8 +4419,101 @@ fn integer_pullback() {
     assert_eq!(dx, 11);
 }
 """
+
+        # Some upstream mains call the derivative but discard the
+        # result. Check their pullbacks with nonzero initial shadows
+        # and non-unit seeds, keeping the original matrix untouched.
+        scalar_square = """
+#[test]
+fn scalar_pullback() {
+    let mut dx = 3.;
+    assert!(d_test(&-2., &mut dx, -2.) == 4.);
+    assert!(dx == 11.);
+}
+"""
+        extras = (
+            *((f"scalar-types/{t}-typetree/test.rs", scalar_square)
+              for t in ("f16", "f32", "f64", "f128")),
+            ("scalar-types/i32-typetree/test.rs", integer_test.replace("d_square", "d_test")),
+            ("nott-flag/test.rs", scalar_square.replace("d_test", "d_square")),
+            ("array-typetree/test.rs", """
+#[test]
+fn array_pullback() {
+    let mut dx = [1.; 5];
+    assert_eq!(d_test(&[1., 2., 3., 4., 5.], &mut dx, -2.), 15.);
+    assert_eq!(dx, [-1.; 5]);
+}
+"""),
+            ("slice-typetree/test.rs", """
+#[test]
+fn slice_pullback() {
+    let mut dx = [1., 2., 3., 4.];
+    assert_eq!(d_test(&[1., -2., 3.], &mut dx, 3.), 2.);
+    assert_eq!(dx, [4., 5., 6., 4.]);
+    assert_eq!(d_test(&[], &mut [], -1.), 0.);
+}
+"""),
+            ("mixed-struct-typetree/test.rs", """
+#[test]
+fn sparse_pullback() {
+    let mut x = Container { header: 17, data: [f32::NAN; 1000] };
+    x.data[0] = -1.;
+    x.data[999] = 4.;
+    let mut dx = Container { header: 42, data: [1.; 1000] };
+    assert_eq!(d_test(&x, &mut dx, -3.), 3.);
+    assert_eq!(dx.header, 42);
+    assert_eq!((dx.data[0], dx.data[999]), (-2., -2.));
+    assert!(dx.data[1..999].iter().all(|&v| v == 1.));
+}
+"""),
+            ("tuple-typetree/test.rs", """
+#[test]
+fn tuple_pullback() {
+    let mut dx = (1., 2., 3.);
+    assert_eq!(d_test(&(1., 2., 3.), &mut dx, -2.), 14.);
+    assert_eq!(dx, (-1., -2., -3.));
+}
+"""),
+            ("struct-typetree/test.rs", """
+#[test]
+fn point_pullback() {
+    let x = Point { x: 1., y: 2., z: 3. };
+    let mut dx = Point { x: 1., y: 2., z: 3. };
+    assert_eq!(d_test(&x, &mut dx, -2.), 14.);
+    assert_eq!((dx.x, dx.y, dx.z), (-1., -2., -3.));
+}
+"""),
+            ("recursion-typetree/test.rs", """
+#[test]
+fn recursive_pullback() {
+    let node = Node { value: 2., next: None };
+    let mut dn = Node { value: 5., next: Some(Box::new(Node { value: 9., next: None })) };
+    assert_eq!(d_test_node(&node, &mut dn, -2.), 4.);
+    assert_eq!((dn.value, dn.next.unwrap().value), (1., 9.));
+    let a = GraphNodeA { value: 3., connections: vec![] };
+    let mut da = GraphNodeA { value: 5., connections: vec![] };
+    assert_eq!(d_test_graph(&a, &mut da, -2.), 9.);
+    assert_eq!(da.value, -1.);
+    let deep = Level1 { val: 4., next: None };
+    let mut dd = Level1 { val: 5., next: None };
+    assert_eq!(d_test_deep(&deep, &mut dd, -2.), 16.);
+    assert_eq!(dd.val, -3.);
+}
+"""),
+            (library, """
+#[test]
+fn dst_pullback() {
+    let x = Header { tag: 3., data: [1., -4.] };
+    let mut dx = Header { tag: 1., data: [3., -2., 5.] };
+    assert_eq!(d_header_sum(&x, &mut dx, -2.), 0.);
+    assert_eq!((dx.tag, dx.data), (-1., [1., -4., 5.]));
+    assert_eq!(d_zst_slice_len(&[(); 7], &mut [(); 7], 2.), 7.);
+}
+"""),
+        ) if full else ()
         integers = integer_types if full else ("i128", "u128")
         for case, oracle in (
+            *extras,
             *((f"type-analysis/{t}/{t}.rs", integer_test) for t in integers),
             ("type-analysis/union/union.rs", """
 #[test]
@@ -4317,8 +4551,9 @@ fn memcpy_pullback() {
                 exe = Path(directory) / "pullback"
                 exe.unlink(missing_ok=True)
                 source = (upstream / case).read_bytes() + oracle.encode()
+                mode = {"nott-flag/test.rs": enable + ",NoTT", library: enable + ",NoPostopt"}.get(case, enable)
                 result = subprocess.run([compiler, f"-Zcodegen-backend={backend}", "--edition=2021",
-                                         "--crate-name=type_tree", "--test", enable, "-Copt-level=" + opt,
+                                         "--crate-name=type_tree", "--test", mode, "-Copt-level=" + opt,
                                          *ordinary, "-o", exe.name, "-"], input=source, cwd=directory,
                                         env=env, capture_output=True, timeout=60)
                 if result.returncode or subprocess.run([exe], cwd=directory, env=env,
@@ -4352,7 +4587,7 @@ fn memcpy_pullback() {
                 raise SystemExit(f"Incorrect cross-crate autodiff result at level {opt}")
 
     for opt in ("0", "3"):
-        for name, source in (("extra pullback write", MODIFIED_PULLBACK), ("pointer signature", MISMATCHED_POINTER), ("pointer parameter", POINTER_ARG), ("pointer reassignment", REASSIGNED), ("output read", READ_OUTPUT), ("packed value", PACKED_VALUE), ("float bits", FLOAT_BITS), ("opaque map", OPAQUE_MAP), ("quad remainder", QUAD_REMAINDER), ("header product", HEADER_PRODUCT), ("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array namesake", ARRAY_NAMESAKE), ("array control", ARRAY_CONTROL), ("vector subslice", VECTOR_SUBSLICE), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
+        for name, source in (("extra pullback write", MODIFIED_PULLBACK), ("pointer signature", MISMATCHED_POINTER), ("pointer parameter", POINTER_ARG), ("pointer reassignment", REASSIGNED), ("output read", READ_OUTPUT), ("packed value", PACKED_VALUE), ("float bits", FLOAT_BITS), ("opaque map", OPAQUE_MAP), ("quad remainder", QUAD_REMAINDER), ("header product", HEADER_PRODUCT), ("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array namesake", ARRAY_NAMESAKE), ("array control", ARRAY_CONTROL), ("vector subslice", VECTOR_SUBSLICE), ("adapted product", ADAPTED_PRODUCT), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
                              ("custom sin_cos", CUSTOM_SIN_COS),
                              ("foreign cbrt", FOREIGN_CBRT),
                              ("foreign tanh", FOREIGN_TANH),
