@@ -87,7 +87,11 @@ def guard_path(directory):
 LLVM_SYMBOL = re.compile(
     rb"(?:LLVM(?:ContextCreate|ContextDispose|ModuleCreateWithName(?:InContext)?|"
     rb"CreateTargetMachine|TargetMachineEmitTo(?:File|MemoryBuffer)|RunPasses|"
-    rb"Initialize(?:X86|AArch64)(?:Target(?:Info|MC)?|AsmPrinter|AsmParser)|CreateBuilderInContext|"
+    rb"Rust(?:CreateTargetMachine|WriteOutputFile|Optimize|ModuleSerialize|ParseBitcodeForLTO|"
+    rb"CreateThinLTOData|FreeThinLTOData|RunRestrictionPass|SetDataLayoutFromTargetMachine)|"
+    rb"Initialize(?:X86|AArch64|ARM|RISCV|WebAssembly|SystemZ|PowerPC|LoongArch|Mips|Sparc|"
+    rb"AMDGPU|NVPTX|BPF|AVR|MSP430|Hexagon|CSKY|Xtensa|M68k)"
+    rb"(?:Target(?:Info|MC)?|AsmPrinter|AsmParser|Disassembler)|CreateBuilderInContext|"
     rb"Build(?:Call2|Ret|Br)|ParseIRInContext|DisposeModule)|"
     rb"_ZN[K]?4llvm(?:11LLVMContext|13TargetMachine|6Module|11PassBuilder)[0-9CD].*)"
 )

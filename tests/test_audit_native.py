@@ -325,6 +325,18 @@ rustle_with_gnu_tools "$3" bash -eu -c '
             audit(host=self.host, portable=self.product)
         self.assertEqual(str(caught.exception), "Native artifact audit failed (llvm-symbol=3)")
 
+    def test_rustc_llvm_bridge_and_target_initializers(self):
+        build("gcc", "-x", "c", "-c", "-", "-o", self.std / "labels.o",
+              source='const char *LLVMRustOptimizeExample = "LLVMRustOptimize";')
+        audit(host=self.host, portable=self.product)
+        for i, name in enumerate(("LLVMRustOptimize", "LLVMRustCreateTargetMachine",
+                                  "LLVMRustWriteOutputFile", "LLVMRustParseBitcodeForLTO",
+                                  "LLVMInitializeRISCVTargetMC", "LLVMInitializeWebAssemblyAsmPrinter")):
+            build("gcc", "-x", "c", "-c", "-", "-o", self.std / f"bridge{i}.o",
+                  source=f"extern void {name}(void); void call{i}(void) {{ {name}(); }}")
+        with self.assertRaisesRegex(AuditError, "llvm-symbol=6"):
+            audit(host=self.host, portable=self.product)
+
     def test_nested_sections_and_dynamic_objects(self):
         embedded = self.root / "embedded.o"
         build("gcc", "-x", "assembler", "-c", "-", "-o", embedded, source="""
