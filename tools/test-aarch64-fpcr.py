@@ -11,13 +11,13 @@ import tempfile
 from elftools.elf.elffile import ELFFile
 from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM
 from unicorn.arm64_const import (UC_ARM64_REG_FPCR, UC_ARM64_REG_FPSR, UC_ARM64_REG_LR,
-                                UC_ARM64_REG_PC, UC_ARM64_REG_Q0, UC_ARM64_REG_SP)
+                                UC_ARM64_REG_PC, UC_ARM64_REG_Q0, UC_ARM64_REG_SP, UC_ARM64_REG_X18)
 
 BASE = runpy.run_path(str(Path(__file__).with_name("target-matrix.py")))["SOURCE"]
 FORMATS = {16: ("<e", 10), 32: ("<f", 23), 64: ("<d", 52)}
 MODES = (round, math.ceil, math.floor, math.trunc)
 IXC, IOC = 1 << 4, 1
-END, SP = 0x800000, 0x810000
+SHADOW, END, SP = 0x7F0000, 0x800000, 0x810000
 
 
 def fixture():
@@ -59,6 +59,8 @@ def link(compiler, plugin, linker, target, level, source):
             cpu.mem_write(segment["p_vaddr"], segment.data())
     cpu.reg_write(UC_ARM64_REG_SP, SP)
     cpu.reg_write(UC_ARM64_REG_LR, END)
+    if target == "aarch64-unknown-fuchsia":
+        cpu.reg_write(UC_ARM64_REG_X18, SHADOW)
     return cpu, {s.name: s["st_value"] for s in elf.get_section_by_name(".symtab").iter_symbols()}
 
 
@@ -88,7 +90,7 @@ def reference(raw, w, op, mode):
     return encode(fmt, rounded), IXC if op == "rint" and rounded != x else 0
 
 
-def check(cpu, initial, address, name, op, w, lanes):
+def check(cpu, initial, address, name, op, w, lanes, shadow):
     count = 0
     raw = inputs(w)
     mask = (1 << (w * lanes)) - 1
@@ -109,6 +111,8 @@ def check(cpu, initial, address, name, op, w, lanes):
             cpu.emu_start(address, END, count=1024)
             if cpu.reg_read(UC_ARM64_REG_PC) != END or cpu.reg_read(UC_ARM64_REG_SP) != SP:
                 raise AssertionError(f"invalid return from {name}")
+            if shadow and cpu.reg_read(UC_ARM64_REG_X18) != SHADOW:
+                raise AssertionError(f"shadow stack leaked from {name}")
             if cpu.reg_read(UC_ARM64_REG_FPCR) != mode << 22:
                 raise AssertionError(f"FPCR modified by {name}")
             actual = cpu.reg_read(UC_ARM64_REG_Q0) & mask
@@ -121,11 +125,12 @@ def check(cpu, initial, address, name, op, w, lanes):
 
 def main(compiler, plugin, linker):
     source, tests = fixture()
-    for target in ("aarch64-unknown-none", "aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"):
+    for target in ("aarch64-unknown-none", "aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl",
+                   "aarch64-unknown-fuchsia"):
         for level in (0, 3):
             cpu, addresses = link(compiler, plugin, linker, target, level, source)
             initial = cpu.context_save()
-            count = sum(check(cpu, initial, addresses[name], name, *params)
+            count = sum(check(cpu, initial, addresses[name], name, *params, target == "aarch64-unknown-fuchsia")
                         for name, params in tests.items())
             print(f"{target} O{level}: {count} dynamic rounding results and status checks passed", flush=True)
 

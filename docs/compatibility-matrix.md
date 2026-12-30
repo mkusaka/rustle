@@ -1373,8 +1373,9 @@ paths to check 1,408 results per target and optimization level. Adding
 with fixed multiplier 1.5 and addend 0.5 for the multiply-add checks.
 
 The [dynamic rounding probe](../tools/test-aarch64-fpcr.py) links
-freestanding ELF files for bare metal, GNU/Linux and musl Linux at O0
-and O3 with GNU `aarch64-linux-gnu-ld`. There are no startup objects,
+freestanding ELF files for bare metal, GNU/Linux, musl Linux and Fuchsia
+at O0 and O3 with GNU `aarch64-linux-gnu-ld`. On Fuchsia the probe checks
+restoration of the shadow stack register x18. There are no startup objects,
 compiler runtimes or math libraries on the link line. It exercises
 scalar and 128-bit SIMD forms for binary16, binary32 and binary64 under
 all four FPCR rounding modes. It also checks the invalid and inexact
