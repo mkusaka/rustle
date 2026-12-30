@@ -12,8 +12,19 @@ from unicorn import x86_const as x86
 from unicorn.arm64_const import UC_ARM64_REG_X0, UC_ARM64_REG_X18, UC_ARM64_REG_SP, UC_ARM64_REG_LR, UC_ARM64_REG_PC
 
 BASE, END, STACK, TEB, SLOTS = 0x10000, 0x70000, 0x80000, 0x90000, 0xa0000
-SOURCE = b"#![feature(thread_local)]\n" + runpy.run_path(str(Path(__file__).with_name("target-matrix.py")))["SOURCE"] + b"""
+BASE_SOURCE = b"#![feature(thread_local)]\n" + runpy.run_path(str(Path(__file__).with_name("target-matrix.py")))["SOURCE"] + b"""
 #[lang="drop_glue"] unsafe fn drop_glue<T: PointeeSized>(_: &mut T) {}
+"""
+# The provider models the loader's assigned module index and a COFF
+# section contribution from another object. Its raw symbol avoids
+# rustc's Windows-specific shim for exported thread-local definitions.
+PROVIDER = BASE_SOURCE.replace(b"rustle_identity", b"provider_identity") + b"""
+#[unsafe(no_mangle)] pub static mut _tls_index: u32 = 3;
+#[unsafe(no_mangle)] #[unsafe(link_section=".tls$D")] pub static mut FOREIGN: u64 = 11;
+"""
+SOURCE = BASE_SOURCE + b"""
+unsafe extern "C" { #[thread_local] static mut FOREIGN: u64; }
+#[unsafe(no_mangle)] pub extern "C" fn addr_d() -> *mut u64 { &raw mut FOREIGN }
 #[thread_local] static mut A:u64 = 7;
 #[thread_local] #[unsafe(link_section=".tls$B")] static mut B:u64 = 9;
 #[thread_local] static mut C:u64 = 0;
@@ -46,15 +57,15 @@ def run(dll, symbols):
             flags, = struct.unpack_from("<I", dll, at + 36)
             assert not template and not flags & 0x20000020, "duplicate or executable TLS section"
             template = data
-    assert len(template) >= 24
+    assert len(template) >= 32
     cpu.mem_write(TEB + 0x58, SLOTS.to_bytes(8, "little"))
     cpu.reg_write(teb, TEB)
-    functions = dict(re.findall(r"^ \w+:\w+\s+(addr_[abc])\s+([0-9a-fA-F]+)\s", symbols, re.M))
+    functions = dict(re.findall(r"^ \w+:\w+\s+(addr_[abcd])\s+([0-9a-fA-F]+)\s", symbols, re.M))
     for base in (0xb0000, 0xc0000):
         cpu.mem_write(SLOTS + 3 * 8, base.to_bytes(8, "little"))
         cpu.mem_write(base, template)
         offsets = set()
-        for name, initial in (("addr_a", 7), ("addr_b", 9), ("addr_c", 0)):
+        for name, initial in (("addr_a", 7), ("addr_b", 9), ("addr_c", 0), ("addr_d", 11)):
             cpu.reg_write(sp, STACK if arm else STACK - 8)
             if arm:
                 cpu.reg_write(UC_ARM64_REG_LR, END)
@@ -68,7 +79,7 @@ def run(dll, symbols):
             assert cpu.reg_read(sp) == STACK
             assert cpu.reg_read(teb) == TEB
             offsets.add(addr - base)
-        assert len(offsets) == 3
+        assert len(offsets) == 4
 
 
 def main(compiler, plugin):
@@ -76,22 +87,22 @@ def main(compiler, plugin):
     lld, = (root / "lib/rustlib").glob("*/bin/rust-lld")
     with tempfile.TemporaryDirectory() as tmp:
         for target in ("aarch64-pc-windows-msvc", "aarch64-pc-windows-gnullvm",
-                       "x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu"):
+                       "x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu",
+                       "aarch64-uwp-windows-msvc", "x86_64-win7-windows-gnu"):
             machine = "arm64" if target.startswith("aarch64") else "x64"
-            ir = f'target triple = "{target}"\n@_tls_index = global i32 3, align 4\n'
-            subprocess.run([lld.with_name("llc"), "-filetype=obj", "-o", "index.obj", "-"],
-                           input=ir.encode(), cwd=tmp, check=True, timeout=30)
             for engine in dict.fromkeys(("llvm", plugin)):
-                subprocess.run([compiler, "--target", target, "-Zcodegen-backend=" + engine,
-                                "-Cpanic=abort", "--crate-type=lib", "-O", "-Awarnings",
-                                "--emit=obj", "-o", "probe.obj", "-"],
-                               input=SOURCE, cwd=tmp, check=True, timeout=90)
+                for name, source in (("index", PROVIDER), ("probe", SOURCE)):
+                    subprocess.run([compiler, "--target", target, "-Zcodegen-backend=" + engine,
+                                    "-Zthreads=1", "-Ccodegen-units=1", "-Cpanic=abort",
+                                    "--crate-type=lib", "-O", "-Awarnings",
+                                    "--emit=obj", "-o", name + ".obj", "-"],
+                                   input=source, cwd=tmp, check=True, timeout=90)
                 subprocess.run([lld, "-flavor", "link", f"-machine:{machine}", "-dll", "-noentry",
                                 "-nodefaultlib", "-base:0x10000", "-opt:noref,noicf",
                                 "-out:probe.dll", "-map:probe.map", "probe.obj", "index.obj"],
                                cwd=tmp, check=True, timeout=30)
                 run(Path(tmp, "probe.dll").read_bytes(), Path(tmp, "probe.map").read_text())
-            print(f"{target} resolved three variables in two thread blocks")
+            print(f"{target} resolved four variables in two thread blocks")
 
 
 if __name__ == "__main__":

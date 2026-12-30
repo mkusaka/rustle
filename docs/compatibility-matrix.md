@@ -730,14 +730,20 @@ x86-64 UEFI probes distinguish zero-filled `.bss` from `.bss.x`, which
 holds ordinary initialized data in COFF.
 
 Run `python3 tools/test-aarch64-tls.py "$root/bin/rustc" "$plugin"`
-with Unicorn and the pinned llvm-tools installed. The test links Windows
-DLLs for ARM64 MSVC and GNU-LLVM and x64 MSVC and GNU. It emulates the
-thread environment block and switches the module's TLS block between
-calls. Each run resolves an initialized variable, a variable in a named
-`.tls$` subsection and a zero-initialized variable. The Windows ARM64
-implementation uses the thread environment block in X18 and the loader's
-`_tls_index`. Native Windows loader behavior and JIT execution remain
-unverified.
+with Unicorn and the pinned rust-lld. The test links Windows DLLs for
+ARM64 MSVC, GNU-LLVM and UWP MSVC, and x64 MSVC, GNU and Win7 GNU.
+It compares LLVM and Rustle under emulation, switching between two thread
+blocks. Each block contains initialized data, a named `.tls$` subsection,
+a zero-initialized variable and an external variable from a second Rust
+object. That object also supplies the loader's `_tls_index`. Windows ARM64
+accesses the thread environment block through X18.
+
+Run `python3 tools/test-coff-emutls.py "$root/bin/rustc" "$plugin"`
+and repeat with `--llvm-control` in place of the plugin for explicit
+emulated TLS. A test resolver returns the descriptor for inspection of
+writability, size, alignment and initializer bytes. These tests use the
+LLVM linker. Native loader behavior and the platform's per-thread
+allocation remain unverified.
 
 On x86-64 and AArch64 OpenHarmony, and on x86-64, AArch64 and RV64
 Android and OpenBSD, the object probe checks the default emulated TLS
