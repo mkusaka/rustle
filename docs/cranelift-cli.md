@@ -572,6 +572,16 @@ adapters and user-defined folds remain unsupported.
 Only the selected branch contributes to each gradient. Writes through
 the primal reference are rejected for these scalar-returning functions.
 
+Reverse mode accepts direct read-only loads from `*const f32`, `*mut f32`
+and their `f64` equivalents as `Duplicated` inputs. The shadow is a mutable
+raw pointer to the same float type. Access occurs only on a selected path.
+Callers must ensure the primal is readable and the initialized shadow is
+writable, correctly aligned, live and separate from the primal on that path.
+Pointer arithmetic and stores through raw pointers are unsupported.
+A borrowed `&Box<f32>` or `&Box<f64>` also accepts a `Duplicated` shadow
+of type `&mut Box<_>`. Direct dereferences contribute to the boxed
+gradient without replacing the allocation or mutating the primal.
+
 A single fixed-array input also supports loops over constant `usize`
 ranges, such as `for i in 0..2 { for j in 0..3 { sum += a[i][j]; } }`.
 Both modes unroll the index calculations and differentiate the actual

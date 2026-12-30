@@ -128,12 +128,12 @@ struct Node {
 }
 
 #[derive(Clone, Default)]
-struct Graph(Vec<Node>, Vec<SliceInput>);
+struct Graph(Vec<Node>, Vec<IndirectInput>);
 
-// A slice access creates an input only along the path that performed the
+// An indirect load creates an input only along the path that performed the
 // load. Snapshot the shadow addresses together with the graph on a split.
 #[derive(Clone)]
-struct SliceInput {
+struct IndirectInput {
     node: usize,
     shadows: Vec<Value>,
 }
@@ -376,8 +376,47 @@ fn shared_scalar<'tcx>(arg: Ty<'tcx>, ty: Ty<'tcx>) -> bool {
     matches!(*arg.kind(), ty::Ref(_, target, m) if !m.is_mut() && target == ty)
 }
 
+fn scalar_box<'tcx>(target: Ty<'tcx>, ty: Ty<'tcx>) -> bool {
+    matches!(*target.kind(), ty::Adt(def, args) if def.is_box() && args.type_at(0) == ty)
+}
+
+// Before optimization rustc may copy the Box first, then read its first
+// field. Other versions read the first field directly from the reference.
+// Accept only those compiler projections, never a user-defined Deref impl.
+fn box_load<'tcx>(body: &Body<'tcx>, op: &Operand<'tcx>, ty: Ty<'tcx>) -> Option<mir::Local> {
+    let p = op.place()?;
+    let ty::Ref(_, target, _) = *body.local_decls[p.local].ty.kind() else { return None };
+    if p.local.index() > body.arg_count || !scalar_box(target, ty) {
+        return None;
+    }
+    match &p.projection[..] {
+        [PlaceElem::Deref] => Some(p.local),
+        [PlaceElem::Deref, PlaceElem::Field(i, _)] if i.index() == 0 => Some(p.local),
+        _ => None,
+    }
+}
+
+fn box_pointer<'tcx>(body: &Body<'tcx>, local: mir::Local, ty: Ty<'tcx>) -> Option<mir::Local> {
+    let Rvalue::Cast(CastKind::BoxDerefTransmute, op, _) = definition(body, local)? else {
+        return None;
+    };
+    let p = op.place()?;
+    let Rvalue::Use(load, _) = definition(body, p.local)? else { return None };
+    let projected = load.place()?.projection.len() == 2;
+    if !(projected && p.projection.is_empty()
+        || !projected && matches!(&p.projection[..], [PlaceElem::Field(i, _)] if i.index() == 0))
+    {
+        return None;
+    }
+    box_load(body, load, ty)
+}
+
 fn reference_input<'tcx>(tcx: TyCtxt<'tcx>, arg: Ty<'tcx>, ty: Ty<'tcx>) -> bool {
+    if let ty::RawPtr(target, _) = *arg.kind() {
+        return target == ty;
+    }
     let ty::Ref(_, target, _) = *arg.kind() else { return false };
+    if scalar_box(target, ty) { return true; }
     match *target.kind() {
         ty::Slice(elem) => elem == ty,
         ty::Tuple(fields) => (1..=32).contains(&fields.len())
@@ -411,6 +450,7 @@ enum RecordStep {
 
 #[derive(Clone, Default)]
 struct RefFields {
+    raw_shadow: Option<Value>,
     // The primal fat pointer followed by its lane or gradient slices.
     slices: Vec<(Value, Value)>,
     values: Vec<ScalarValue>,
@@ -752,6 +792,31 @@ fn array_copy<'tcx>(
     None
 }
 
+// The shadow dereference is introduced here, so the primal MIR has no
+// assertion for it. Reject null or misaligned shadows before accessing them.
+fn check_shadow(fx: &mut FunctionCx<'_, '_, '_>, ptr: Value, align: i64) {
+    let span = fx.mir.span;
+    let present = fx.bcx.create_block();
+    let missing = fx.bcx.create_block();
+    let aligned = fx.bcx.create_block();
+    let bad = fx.bcx.create_block();
+    fx.bcx.ins().brif(ptr, present, &[], missing, &[]);
+    fx.bcx.switch_to_block(missing);
+    let location = fx.get_caller_location(SourceInfo::outermost(span)).load_scalar(fx);
+    crate::base::codegen_panic_inner(fx, crate::base::RUSTLE_NULL_PANIC,
+        &[location], mir::UnwindAction::Unreachable, span);
+    fx.bcx.switch_to_block(present);
+    let mask = fx.bcx.ins().iconst(fx.pointer_type, align - 1);
+    let low = fx.bcx.ins().band(ptr, mask);
+    fx.bcx.ins().brif(low, bad, &[], aligned, &[]);
+    fx.bcx.switch_to_block(bad);
+    let required = fx.bcx.ins().iconst(fx.pointer_type, align);
+    let location = fx.get_caller_location(SourceInfo::outermost(span)).load_scalar(fx);
+    crate::base::codegen_panic_inner(fx, crate::base::RUSTLE_ALIGNMENT_PANIC,
+        &[required, ptr, location], mir::UnwindAction::Unreachable, span);
+    fx.bcx.switch_to_block(aligned);
+}
+
 fn read<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>,
     locals: &[Option<ScalarValue>], fields: &[RefFields], graph: &mut Graph,
@@ -767,6 +832,21 @@ fn read<'tcx>(
         if let Some(record) = fields.get(p.local.index()) && let Some(keys) = &record.keys {
             let key = record_field(fx, body, p, ty)?;
             return record.values.get(keys.iter().position(|k| k == &key)?).copied();
+        }
+        // Raw pointers may be null on unselected paths. Create a node
+        // only at the dereference and defer shadow access to reverse mode.
+        if matches!(&p.projection[..], [PlaceElem::Deref])
+            && matches!(*body.local_decls[p.local].ty.kind(), ty::RawPtr(t, _) if t == ty)
+            && let Some(shadow) = fields.get(p.local.index()).and_then(|f| f.raw_shadow)
+                .or_else(|| fields.get(box_pointer(body, p.local, ty)?.index())?.raw_shadow)
+        {
+            let addr = locals[p.local.index()]?.0;
+            let layout = fx.layout_of(ty);
+            check_shadow(fx, shadow, layout.align.bytes() as i64);
+            let slot = CPlace::for_ptr(Pointer::new(addr), layout);
+            let input = graph.input(slot.to_cvalue(fx).load_scalar(fx));
+            graph.1.push(IndirectInput { node: input.1.unwrap(), shadows: vec![shadow] });
+            return Some(input);
         }
         // A copied local array shares the original derivative nodes.
         if p.local.index() > body.arg_count && let [projection] = &p.projection[..] {
@@ -793,7 +873,7 @@ fn read<'tcx>(
                 let shadows = slots.iter().map(|&slot| slice_address(fx, slot, index, size)).collect();
                 let place = CPlace::for_ptr(Pointer::new(addr), layout);
                 let input = graph.input(place.to_cvalue(fx).load_scalar(fx));
-                graph.1.push(SliceInput { node: input.1.unwrap(), shadows });
+                graph.1.push(IndirectInput { node: input.1.unwrap(), shadows });
                 return Some(input);
             }
             let values = &record.values;
@@ -1156,6 +1236,29 @@ fn block_effects<'tcx>(
         // The sole writable reference is represented by its current scalar
         // value in locals. A write replaces the previous graph edge.
         let dst_ty = if output_store(dst) { ty } else { body.local_decls[dst.local].ty };
+        if !fields.is_empty() {
+            let source = match rhs {
+                Rvalue::Use(op, _) => box_load(body, op, ty),
+                Rvalue::Cast(CastKind::BoxDerefTransmute, ..) => box_pointer(body, dst.local, ty),
+                _ => None,
+            };
+            if let Some(source) = source && fields[source.index()].raw_shadow.is_some() {
+                locals[dst.local.index()] = locals[source.index()];
+                continue;
+            }
+        }
+        // rustc emits pointer-to-unit casts and address bitcasts before
+        // checked dereferences. Keep the address separate from the float.
+        if let ty::RawPtr(t, _) = *dst_ty.kind()
+            && t.is_unit()
+            && let Rvalue::Cast(CastKind::PtrToPtr, op, _) = rhs
+            && let Some(src) = op.place().and_then(|p| p.as_local())
+            && (fields.get(src.index()).is_some_and(|f| f.raw_shadow.is_some())
+                || (!fields.is_empty() && box_pointer(body, src, ty).is_some()))
+        {
+            locals[dst.local.index()] = locals[src.index()];
+            continue;
+        }
         // Loop expressions can leave explicit, effect-free unit values.
         if dst_ty.is_unit() && matches!(rhs, Rvalue::Use(_, _) | Rvalue::Aggregate(_, _)) {
             continue;
@@ -1204,6 +1307,11 @@ fn block_effects<'tcx>(
                     .unwrap_or_else(|| fail("expected an integer operand")).0
             };
             let value = match rhs {
+                Rvalue::Cast(CastKind::Transmute, x, _) if dst_ty == tcx.types.usize
+                    && matches!(*x.ty(body, tcx).kind(), ty::RawPtr(t, _) if t.is_unit()) => {
+                    x.place().and_then(|p| p.as_local()).and_then(|l| locals[l.index()])
+                        .unwrap_or_else(|| fail("expected a pointer address")).0
+                }
                 Rvalue::UnaryOp(mir::UnOp::PtrMetadata, x) if dst_ty == tcx.types.usize => {
                     let ptr = x.place().filter(|p| p.projection.is_empty())
                         .and_then(|p| fields.get(p.local.index())).and_then(|f| f.slices.first())
@@ -1571,6 +1679,32 @@ fn evaluate<'tcx>(
                 fx.bcx.switch_to_block(success);
                 block = *target;
             }
+            TerminatorKind::Assert { cond, expected, msg, target, unwind }
+                if matches!(&**msg, AssertKind::MisalignedPointerDereference { .. } | AssertKind::NullPointerDereference) =>
+            {
+                let flag = cond.place().and_then(|p| p.as_local()).and_then(|l| predicates[l.index()])
+                    .unwrap_or_else(|| fail("missing pointer condition"));
+                let success = fx.bcx.create_block();
+                let failure = fx.bcx.create_block();
+                let (yes, no) = if *expected { (success, failure) } else { (failure, success) };
+                fx.bcx.ins().brif(flag, yes, &[], no, &[]);
+                fx.bcx.switch_to_block(failure);
+                let location = fx.get_caller_location(SourceInfo::outermost(span)).load_scalar(fx);
+                if let AssertKind::MisalignedPointerDereference { required, found } = &**msg {
+                    let mut load = |x: &Operand<'tcx>| {
+                        read(fx, body, &locals, &[], &mut expansion.graph, x, tcx.types.usize)
+                            .unwrap_or_else(|| fail("unsupported pointer panic argument")).0
+                    };
+                    let args = [load(required), load(found), location];
+                    crate::base::codegen_panic_inner(fx, crate::base::RUSTLE_ALIGNMENT_PANIC,
+                        &args, *unwind, span);
+                } else {
+                    crate::base::codegen_panic_inner(fx, crate::base::RUSTLE_NULL_PANIC,
+                        &[location], *unwind, span);
+                }
+                fx.bcx.switch_to_block(success);
+                block = *target;
+            }
             TerminatorKind::Assert { cond, expected, msg, target, .. }
                 if matches!(&**msg, AssertKind::BoundsCheck { .. })
                     && proven(fx, body, cond) == Some(*expected) =>
@@ -1743,6 +1877,14 @@ pub(super) fn differentiate<'tcx>(
         || body.arg_count != attrs.input_activity.len()
         || body.args_iter().zip(attrs.input_activity.iter()).any(|(arg, activity)| {
             let arg_ty = body.local_decls[arg].ty;
+            if matches!(*arg_ty.kind(), ty::Ref(_, t, _) if scalar_box(t, ty))
+                && (stored || *activity != Duplicated)
+            {
+                return true;
+            }
+            if stored && matches!(arg_ty.kind(), ty::RawPtr(..)) {
+                return true;
+            }
             if *activity == Duplicated || (*activity == Dual && matches!(arg_ty.kind(), ty::Ref(..))) {
                 return !reference_input(tcx, arg_ty, ty);
             }
@@ -1751,7 +1893,7 @@ pub(super) fn differentiate<'tcx>(
     {
         fail("expected matching scalar f32 or f64 inputs and result");
     }
-    let has_refs = body.args_iter().any(|arg| matches!(body.local_decls[arg].ty.kind(), ty::Ref(..)));
+    let has_refs = body.args_iter().any(|arg| matches!(body.local_decls[arg].ty.kind(), ty::Ref(..) | ty::RawPtr(..)));
     let mut dims = Vec::new();
     if has_refs && rustc_data_structures::graph::is_cyclic(&body.basic_blocks) {
         let input = body.args_iter().next().unwrap();
@@ -1804,7 +1946,8 @@ pub(super) fn differentiate<'tcx>(
         if *activity == Duplicated {
             if position >= fields.len()
                 || !matches!((*body.local_decls[arg].ty.kind(), *fields[position].kind()),
-                    (ty::Ref(_, inner, _), ty::Ref(_, t, m)) if t == inner && m.is_mut())
+                    (ty::Ref(_, inner, _), ty::Ref(_, t, m))
+                    | (ty::RawPtr(inner, _), ty::RawPtr(t, m)) if t == inner && m.is_mut())
             {
                 fail("expected matching mutable shadow");
             }
@@ -1848,6 +1991,26 @@ pub(super) fn differentiate<'tcx>(
             continue;
         }
         let x = next(fx).load_scalar(fx);
+        if let ty::Ref(_, target, _) = *body.local_decls[arg].ty.kind() && scalar_box(target, ty) {
+            let layout = fx.layout_of(target);
+            let pointer = |fx: &mut FunctionCx<'_, '_, 'tcx>, addr: Value| {
+                let slot = CPlace::for_ptr(Pointer::new(addr), layout)
+                    .place_field(fx, FieldIdx::from_usize(0));
+                if slot.layout().size.bytes() != u64::from(fx.pointer_type.bytes()) {
+                    fail("expected a thin Box pointer");
+                }
+                slot.to_cvalue(fx).load_scalar(fx)
+            };
+            let shadow = next(fx).load_scalar(fx);
+            expansion.ref_fields[arg.index()].raw_shadow = Some(pointer(fx, shadow));
+            inputs.push(ScalarValue(pointer(fx, x), None));
+            continue;
+        }
+        if matches!(body.local_decls[arg].ty.kind(), ty::RawPtr(..)) {
+            expansion.ref_fields[arg.index()].raw_shadow = Some(next(fx).load_scalar(fx));
+            inputs.push(ScalarValue(x, None));
+            continue;
+        }
         if let ty::Ref(_, target, _) = *body.local_decls[arg].ty.kind() {
             // Both macro versions place each direction's reference after
             // its primal. Graph inputs are field-major, so transpose here.
@@ -2001,11 +2164,11 @@ fn emit_result<'tcx>(
             place.write_cvalue(fx, CValue::by_val(result.0, place.layout()));
         }
         let layout = fx.layout_of(ty);
-        let slice_shadows = graph.1.iter().map(|input| {
+        let indirect_shadows = graph.1.iter().map(|input| {
             let shadow = CPlace::for_ptr(Pointer::new(input.shadows[0]), layout);
             (Some(input.node), shadow)
         });
-        for (node, shadow) in output.shadows.iter().map(|(input, slot)| (input.1, *slot)).chain(slice_shadows) {
+        for (node, shadow) in output.shadows.iter().map(|(input, slot)| (input.1, *slot)).chain(indirect_shadows) {
             let delta = node.and_then(|i| graph.0[i].derivative);
             if output.memory.is_some_and(|(_, original, _)| node == original.1) {
                 // The old output shadow was consumed as a seed. Replace it

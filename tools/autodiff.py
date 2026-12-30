@@ -28,6 +28,8 @@ if lowering.count(panic) != 1:
 # Reuse the import used by the backend's own bounds checks.
 base.write_text(lowering.replace(panic, """
 pub(crate) const RUSTLE_BOUNDS_PANIC: LangItem = LangItem::PanicBoundsCheck;
+pub(crate) const RUSTLE_ALIGNMENT_PANIC: LangItem = LangItem::PanicMisalignedPointerDereference;
+pub(crate) const RUSTLE_NULL_PANIC: LangItem = LangItem::PanicNullPointerDereference;
 pub(crate) fn codegen_panic_inner<'tcx>("""))
 path.write_text(source.replace(anchor, """        sym::autodiff if matches!(fx.tcx.sess.opts.unstable_opts.autodiff.as_slice(),
             [rustc_session::config::AutoDiff::Enable]) =>

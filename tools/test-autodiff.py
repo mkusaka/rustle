@@ -668,7 +668,34 @@ fn fixed(a: &[[f64; 3]; 2]) -> f64 {
     sum
 }
 
+#[autodiff_reverse(dpointer, Duplicated, Const, Active)]
+fn pointer(p: *const f64, active: bool) -> f64 {
+    if active { unsafe { *p * *p } } else { 5. }
+}
+
+#[autodiff_reverse(dmut_pointer, Duplicated, Active)]
+fn mut_pointer(p: *mut f32) -> f32 { unsafe { *p + *p } }
+
+#[autodiff_reverse(dboxed, Duplicated, Const, Active)]
+fn boxed(x: &Box<f64>, active: bool) -> f64 {
+    if active { **x * **x } else { 7. }
+}
+
 fn main() {
+    let primal = Box::new(-3.);
+    let mut grad = Box::new(1.);
+    assert_eq!(dboxed(&primal, &mut grad, black_box(true), 2.), 9.);
+    assert_eq!((*primal, *grad), (-3., -11.));
+    assert_eq!(dboxed(&primal, &mut grad, black_box(false), f64::NAN), 7.);
+    assert_eq!(*grad, -11.);
+    let mut gradient = 4.;
+    assert_eq!(dpointer(&3., &mut gradient, black_box(true), 2.), 9.);
+    assert_eq!(gradient, 16.);
+    assert_eq!(dpointer(std::ptr::null(), std::ptr::null_mut(), black_box(false), 1.), 5.);
+    let mut p = -3.;
+    let mut dp = 1.;
+    assert_eq!(dmut_pointer(&mut p, &mut dp, -2.), -6.);
+    assert_eq!((p, dp), (-3., -3.));
     let a = [[f64::NAN, 1., 2.], [f64::NAN, -3., 4.]];
     let mut da = [[7., 2., 1.], [8., 4., 3.]];
     assert_eq!(dfixed(&a, &da), (31., 8.));
@@ -1013,6 +1040,18 @@ fn main() {
     assert_eq!(dbias(black_box(4.), 1., 3.), (3., 0.));
 }
 """
+BOX_WRITE = HEADER + """
+#[autodiff_reverse(df, Duplicated, Active)]
+fn f(p: &mut Box<f32>) -> f32 { **p = 2.; **p }
+fn main() { black_box(df(&mut Box::new(3.), &mut Box::new(0.), 1.)); }
+"""
+
+RAW_WRITE = HEADER + """
+#[autodiff_reverse(df, Duplicated, Active)]
+fn f(p: *mut f32) -> f32 { unsafe { *p = 2.; *p } }
+fn main() { black_box(df(&mut 3., &mut 0., 1.)); }
+"""
+
 ARRAY_CONTROL = HEADER + """
 #[autodiff_reverse(df, Duplicated, Active)]
 fn f(a: &[f64; 3]) -> f64 {
@@ -1345,6 +1384,9 @@ with tempfile.TemporaryDirectory() as directory:
                      "struct-typetree/test.rs", "mixed-struct-typetree/test.rs",
                      "recursion-typetree/test.rs", "nott-flag/test.rs",
                      "scalar-types/f32-typetree/test.rs", "scalar-types/f64-typetree/test.rs",
+                     "type-analysis/const_pointer/const_pointer.rs",
+                     "type-analysis/mut_pointer/mut_pointer.rs",
+                     "type-analysis/box/box.rs",
                      "type-analysis/array3d/array3d.rs",
                      "type-analysis/f32/f32.rs", "type-analysis/f64/f64.rs",
                      "type-analysis/struct/struct.rs", "type-analysis/array/array.rs",
@@ -1389,7 +1431,7 @@ with tempfile.TemporaryDirectory() as directory:
                 raise SystemExit(f"Incorrect cross-crate autodiff result at level {opt}")
 
     for opt in ("0", "3"):
-        for name, source in (("array control", ARRAY_CONTROL), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
+        for name, source in (("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array control", ARRAY_CONTROL), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
                              ("mutating copy", MUTATING_COPY)):
             result = subprocess.run([*cmd, enable, "-Copt-level=" + opt, "--emit=obj", "-"],
                                     env=env, cwd=directory, text=True, input=source, capture_output=True)
