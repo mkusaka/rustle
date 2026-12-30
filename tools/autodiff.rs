@@ -94,6 +94,7 @@ enum Weight {
     Product(Value),
     ScaledProduct { factor: Value, scale: Value, infinity: Value },
     SquaredQuotient(Value),
+    Exponential { first: Value, repeat: Value },
     SquaredProduct(Value),
     NegativeProduct(Value),
     Logarithm { x: Value, factor: Value },
@@ -160,6 +161,13 @@ impl Weight {
             Self::SquaredQuotient(v) => {
                 let partial = fx.bcx.ins().fdiv(d, v);
                 fx.bcx.ins().fdiv(partial, v)
+            }
+            Self::Exponential { first, repeat } => {
+                let mut value = fx.bcx.ins().fmul(d, first);
+                for _ in 0..3 {
+                    value = fx.bcx.ins().fmul(value, repeat);
+                }
+                value
             }
             Self::SquaredProduct(v) => {
                 // Apply the seed before squaring a small factor. Squaring
@@ -1178,6 +1186,11 @@ fn check_shadow(fx: &mut FunctionCx<'_, '_, '_>, ptr: Value, align: i64) {
     fx.bcx.switch_to_block(aligned);
 }
 
+fn trig_pair_type<'tcx>(ty: Ty<'tcx>, scalar: Ty<'tcx>) -> bool {
+    matches!(*scalar.kind(), ty::Float(FloatTy::F32 | FloatTy::F64))
+        && matches!(*ty.kind(), ty::Tuple(t) if t.len() == 2 && t[0] == scalar && t[1] == scalar)
+}
+
 fn read<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>,
     locals: &[Option<ScalarValue>], fields: &[RefFields], graph: &mut Graph,
@@ -1187,6 +1200,17 @@ fn read<'tcx>(
         return None;
     }
     if let Some(p) = op.place() {
+        // A float pair local holds the input of a checked sin_cos call.
+        // Ordinary tuple arguments use record fields, never this path.
+        if p.local.index() > body.arg_count
+            && let [PlaceElem::Field(index, _)] = p.projection.as_ref()
+            && trig_pair_type(body.local_decls[p.local].ty, ty)
+        {
+            let name = match index.index() { 0 => "sin", 1 => "cos", _ => return None };
+            let input = locals[p.local.index()]?;
+            let single = ty == fx.tcx.types.f32;
+            return math(fx, graph, name, single, &[input]);
+        }
         if counters::integer(ty) && counters::checked_field(fx.tcx, body, p, 0) {
             return locals[p.local.index()];
         }
@@ -1556,7 +1580,6 @@ fn math(
     }
     let (weight, divisor) = match name {
         "sqrt" | "sqrtf32" | "sqrtf64" => (Unit, Some(fx.bcx.ins().fadd(y, y))),
-        "exp" => (Product(y), None),
         "atan" | "asinh" => {
             // hypot avoids overflow in 1 + x*x. For atan, dividing
             // the seed in two steps also keeps large finite seeds useful.
@@ -1604,11 +1627,60 @@ fn math(
             let one = constant(fx, 1.);
             (Unit, Some(fx.bcx.ins().fadd(one, x.0)))
         }
-        // Adding 1 to expm1(x) would discard small positive derivatives.
-        "expm1" => (Product(call(fx, "expf", "exp")), None),
-        "exp2" => {
-            let factor = constant(fx, std::f64::consts::LN_2);
-            (Product(fx.bcx.ins().fmul(y, factor)), None)
+        "exp" | "exp2" | "expm1" => {
+            // A standalone exponential can underflow or overflow even when
+            // the seeded derivative is finite. Apply four quarter powers
+            // on those paths, retaining the original rounding elsewhere.
+            let binary = name == "exp2";
+            let symbol = match (binary, single) {
+                (true, true) => "exp2f", (true, false) => "exp2",
+                (false, true) => "expf", (false, false) => "exp",
+            };
+            let limit = constant(fx, match (binary, single) {
+                (true, true) => 120., (true, false) => 1000.,
+                (false, true) => 80., (false, false) => 700.,
+            });
+            let magnitude = fx.bcx.ins().fabs(x.0);
+            let split = fx.bcx.ins().fcmp(FloatCC::GreaterThan, magnitude, limit);
+            let quarter = |fx: &mut FunctionCx<'_, '_, '_>| {
+                let k = constant(fx, 0.25);
+                let q = fx.bcx.ins().fmul(x.0, k);
+                // Beyond four limits, even the smallest nonzero seed
+                // overflows (or the largest one underflows). Bound finite
+                // factors to keep signed zero seeds intact at +/-MAX.
+                let abs = fx.bcx.ins().fabs(q);
+                let huge = fx.bcx.ins().fcmp(FloatCC::GreaterThan, abs, limit);
+                let infinity = constant(fx, f64::INFINITY);
+                let finite = fx.bcx.ins().fcmp(FloatCC::LessThan, magnitude, infinity);
+                let clamp = fx.bcx.ins().band(huge, finite);
+                let bound = fx.bcx.ins().fcopysign(limit, x.0);
+                fx.bcx.ins().select(clamp, bound, q)
+            };
+            let first = if name == "expm1" {
+                // Adding 1 to expm1(x) loses small positive derivatives.
+                let scaled = quarter(fx);
+                let argument = fx.bcx.ins().select(split, scaled, x.0);
+                fx.lib_call(symbol, vec![abi], vec![abi], &[argument])[0]
+            } else {
+                // Reuse the primal; only the extreme path needs another call.
+                let slow = fx.bcx.create_block();
+                let join = fx.bcx.create_block();
+                let value = fx.bcx.append_block_param(join, abi.value_type);
+                fx.bcx.ins().brif(split, slow, &[], join, &[y.into()]);
+                fx.bcx.switch_to_block(slow);
+                let argument = quarter(fx);
+                let scaled = fx.lib_call(symbol, vec![abi], vec![abi], &[argument])[0];
+                fx.bcx.ins().jump(join, &[scaled.into()]);
+                fx.bcx.switch_to_block(join);
+                value
+            };
+            let one = constant(fx, 1.);
+            let repeat = fx.bcx.ins().select(split, first, one);
+            let first = if binary {
+                let factor = constant(fx, std::f64::consts::LN_2);
+                fx.bcx.ins().fmul(first, factor)
+            } else { first };
+            (Exponential { first, repeat }, None)
         }
         "log2" | "log10" => {
             let base = if name == "log2" { std::f64::consts::LOG2_E } else { std::f64::consts::LOG10_E };
@@ -1957,6 +2029,28 @@ fn block_effects<'tcx>(
     if let TerminatorKind::Call { func, args, destination, target: Some(next), .. } =
         &body.basic_blocks[block].terminator().kind
     {
+        // Before inlining, std's sin_cos returns a pair projected by the
+        // following block. Save the original scalar and derivative node in
+        // this local's frame. Reading a field then emits the same operation
+        // as the inlined MIR. No arbitrary tuple constructor is accepted.
+        if integers.is_empty() && destination.projection.is_empty()
+            && destination.local.index() > body.arg_count
+            && trig_pair_type(body.local_decls[destination.local].ty, ty)
+            && let [arg] = &args[..]
+            && let Some((method, _)) = func.const_fn_def()
+            && !method.is_local()
+            && tcx.lang_items().start_fn().is_some_and(|start| start.krate == method.krate)
+            && tcx.crate_name(method.krate).as_str() == "std"
+            && tcx.opt_item_name(method).is_some_and(|n| n.as_str() == "sin_cos")
+            && tcx.inherent_impl_of_assoc(method).is_some()
+            && let Some(owner) = tcx.impl_of_assoc(method)
+            && tcx.type_of(owner).instantiate_identity().skip_norm_wip() == ty
+        {
+            let x = read(fx, body, locals, fields, &mut expansion.graph, &arg.node, ty)
+                .unwrap_or_else(|| fail("unsupported sin_cos input"));
+            locals[destination.local.index()] = Some(x);
+            return None;
+        }
         if !output_store(destination)
             && (!destination.projection.is_empty()
                 || (body.local_decls[destination.local].ty != ty

@@ -138,6 +138,25 @@ fn helper(x: f64, y: f64) -> f64 { sin(x) * y }
 #[autodiff_forward(dchain, Dual, Dual, Dual)]
 fn chain(x: f64, y: f64) -> f64 { helper(x, y) + sin(y) }
 
+#[autodiff_forward(jcircle, Dual, Dual, Dual)]
+#[autodiff_reverse(rcircle, Active, Active, Active)]
+fn circle(x: f64, k: f64) -> f64 {
+    let (s, c) = x.sin_cos();
+    s + k * c
+}
+
+#[inline(never)]
+fn nested_pair(x: f32) -> f32 {
+    let p = x.sin_cos();
+    p.0 - p.1
+}
+
+#[autodiff_forward(jturn, Dual, Dual)]
+#[autodiff_reverse(rturn, Active, Active)]
+fn turn(x: f32) -> f32 {
+    if x > 0. { nested_pair(x) } else { x.sin_cos().0 }
+}
+
 macro_rules! polar_tests {
     ($module:ident, $ty:ident, $large:expr, $small:expr, $tol:expr) => {
         mod $module {
@@ -271,6 +290,14 @@ macro_rules! standard_math_tests {
             #[autodiff_reverse(rcosh, Active, Active)]
             fn cosh(x: $ty) -> $ty { x.cosh() }
 
+            #[autodiff_forward(jexp, Dual, Dual)]
+            #[autodiff_reverse(rexp, Active, Active)]
+            fn exp(x: $ty) -> $ty { x.exp() }
+
+            #[autodiff_forward(jexp2, Dual, Dual)]
+            #[autodiff_reverse(rexp2, Active, Active)]
+            fn exp2(x: $ty) -> $ty { x.exp2() }
+
             #[autodiff_forward(jexp_m1, Dual, Dual)]
             #[autodiff_reverse(rexp_m1, Active, Active)]
             fn exp_m1(x: $ty) -> $ty { x.exp_m1() }
@@ -303,6 +330,46 @@ macro_rules! standard_math_tests {
                 for pair in [jexp_m1(neg, seed), rexp_m1(neg, seed)] {
                     assert_eq!(pair, (-1., seed * neg.exp()));
                 }
+                // exp(v) itself overflows or underflows, but its product
+                // with a finite tangent can still be a normal number.
+                let tiny = $ty::from_bits(1);
+                let extreme: $ty = if $ty::MAX_EXP == 128 { 180. } else { 1440. };
+                let negative: $ty = if $ty::MAX_EXP == 128 { -120. } else { -810. };
+                for (v, k) in [(extreme, tiny), (negative, $seed)] {
+                    let third = (v / 3.).exp();
+                    let expected = ((k * third) * third) * third;
+                    assert!(expected.is_normal());
+                    for (p, d) in [jexp(v, k), rexp(v, k)] {
+                        assert_eq!(p, v.exp());
+                        assert!((d - expected).abs() <= $tol * expected);
+                    }
+                    for (p, d) in [jexp_m1(v, k), rexp_m1(v, k)] {
+                        assert_eq!(p, v.exp_m1());
+                        assert!((d - expected).abs() <= $tol * expected);
+                    }
+                }
+                let hi: $ty = if $ty::MAX_EXP == 128 { 252. } else { 2088. };
+                let lo: $ty = if $ty::MAX_EXP == 128 { -174. } else { -1170. };
+                for (v, k) in [(hi, tiny), (lo, $seed)] {
+                    let third = (v / 3.).exp2();
+                    let expected = ((k * third) * third) * third * (2. as $ty).ln();
+                    assert!(expected.is_normal());
+                    for (p, d) in [jexp2(v, k), rexp2(v, k)] {
+                        assert_eq!(p, v.exp2());
+                        assert!((d - expected).abs() <= $tol * expected);
+                    }
+                }
+                for v in [$ty::MAX, -$ty::MAX, 0., -0.] {
+                    for k in [0. as $ty, -0.] {
+                        for pair in [jexp(v, k), rexp(v, k), jexp2(v, k), rexp2(v, k),
+                                     jexp_m1(v, k), rexp_m1(v, k)] {
+                            assert_eq!(pair.1.to_bits(), k.to_bits());
+                        }
+                    }
+                }
+                assert!(rexp($ty::INFINITY, 0.).1.is_nan());
+                assert!(jexp2($ty::NEG_INFINITY, $ty::INFINITY).1.is_nan());
+                assert!(jexp_m1($ty::NAN, 0.).1.is_nan());
                 // Squaring sech before applying a large seed would underflow.
                 for (v, k) in [(x, seed), (-20., seed), ($large, $seed)] {
                     let expected = k / v.cosh() / v.cosh();
@@ -1716,6 +1783,23 @@ fn main() {
     assert_eq!(slope, 0.5);
     assert_eq!(runused(black_box(1.), 2., 3.), (1., 3., 0.));
     assert_eq!(dchain(black_box(2.), 3., 4., 1.), (37., 61.));
+    let x = black_box(0.5f64);
+    let (s, c) = x.sin_cos();
+    let (p, dx, dk) = rcircle(x, 2., 3.);
+    assert_eq!(p, s + 2. * c);
+    assert!((dx - 3. * (c - 2. * s)).abs() < 1e-14);
+    assert_eq!(dk, 3. * c);
+    let (p, d) = jcircle(x, 3., 2., 4.);
+    assert_eq!(p, s + 2. * c);
+    assert!((d - (7. * c - 6. * s)).abs() < 1e-14);
+    for x in [black_box(0.25f32), black_box(-0.25), black_box(-0.)] {
+        let (s, c) = x.sin_cos();
+        let pair = if x > 0. { (s - c, c + s) } else { (s, c) };
+        assert_eq!(jturn(x, 1.), pair);
+        assert_eq!(rturn(x, 1.), pair);
+    }
+    assert!(jturn(black_box(-0.), 1.).0.is_sign_negative());
+    assert!(rturn(black_box(f32::NAN), 1.).1.is_nan());
     polar32::run();
     polar64::run();
     inverse32::run();
@@ -1854,6 +1938,16 @@ fn f(a: &[f32; 4]) -> f32 {
 fn main() { black_box(df(&[1.; 4], &mut [0.; 4], 1.)); }
 """
 MUTATING_COPY = PARTIAL_COPY.replace("(), 3);", "(), 4);").replace("dst, n);", "dst, n); *dst = 7.;")
+
+CUSTOM_SIN_COS = HEADER + """
+#[inline(never)]
+fn sin_cos(x: f64) -> (f64, f64) { (x * x, x) }
+
+#[autodiff_forward(df, Dual, Dual)]
+fn f(x: f64) -> f64 { sin_cos(x).0 }
+
+fn main() { black_box(df(black_box(2.), 1.)); }
+"""
 
 FOREIGN_TANH = HEADER + """
 unsafe extern "C" {
@@ -2396,6 +2490,7 @@ fn memcpy_pullback() {
 
     for opt in ("0", "3"):
         for name, source in (("extra pullback write", MODIFIED_PULLBACK), ("pointer signature", MISMATCHED_POINTER), ("pointer parameter", POINTER_ARG), ("pointer reassignment", REASSIGNED), ("output read", READ_OUTPUT), ("packed value", PACKED_VALUE), ("float bits", FLOAT_BITS), ("opaque map", OPAQUE_MAP), ("quad remainder", QUAD_REMAINDER), ("header product", HEADER_PRODUCT), ("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array control", ARRAY_CONTROL), ("vector subslice", VECTOR_SUBSLICE), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
+                             ("custom sin_cos", CUSTOM_SIN_COS),
                              ("foreign tanh", FOREIGN_TANH),
                              ("mutable Const array", CONST_ARRAY_WRITE), ("mutable Const slice", CONST_SLICE_WRITE),
                              ("marker destructor", DROPPED_MARKER), ("short union field", PARTIAL_UNION), ("pointer union", POINTER_UNION),

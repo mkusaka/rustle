@@ -605,12 +605,16 @@ predicates, including `is_nan`, `is_finite` and `is_infinite`. Outside loops,
 for signed zeros and NaNs. Only the selected
 branch contributes to the derivative. The backend differentiates `sqrt`, `exp`, `exp2`, `ln`, `log2`, `log10`, `sin`,
 `cos`, `min`, `max`, `mul_add`, `powi`, `powf` and `copysign` through standard library intrinsics.
+For `f32` and `f64`, the backend also differentiates individual fields of
+a standard `sin_cos()` result before MIR inlining, including destructuring.
 It also supports `hypot`, `atan2`, `atan`, `asin`, `acos`, `asinh`, `acosh`,
 `tan`, `tanh`, `sinh`, `cosh`, `ln_1p` and `exp_m1` for `f32` and
 `f64` when they lower to the standard library's C math declarations. User-defined
 foreign declarations with the same names remain unsupported. The derivatives of
 `tanh` and `exp_m1` use the input to preserve gradients when the result rounds
-to 1 or −1. For finite inputs, `hypot` and `atan2` scale both coordinates before
+to 1 or −1. For extreme `exp`, `exp2` and `exp_m1` inputs, the backend
+applies four quarter powers to the seed so an overflowing or underflowing
+exponential does not discard a representable derivative. For finite inputs, `hypot` and `atan2` scale both coordinates before
 squaring them to avoid intermediate overflow or underflow. At the origin their
 partials are undefined and yield NaN.
 `min` and `max` route the derivative to the chosen input. Equal values
