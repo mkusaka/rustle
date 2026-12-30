@@ -163,15 +163,20 @@ class RustupCargo(unittest.TestCase):
                              ["cargo", "uninstall", "--root", "install prefix", "probe"])
 
     def test_mutations_diagnose_wrapper_before_activation(self):
-        for command in ("fix", "install"):
+        for command in (["rustle", "fix"], ["rustle", "install"], ["clippy", "--fix"],
+                        ["rustle", "clippy", "--lib", "--fix"]):
             for key in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
                         "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"):
                 with self.subTest(command=command, key=key):
-                    result = subprocess.run([self.shim, "--offline", "rustle", command],
+                    result = subprocess.run([self.shim, "--offline", *command],
                                             env={**os.environ, key: "wrapper"}, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 2)
                     self.assertIn(key, result.stderr)
                     self.assertFalse(result.stdout)
+
+        result = subprocess.check_output([self.shim, "clippy", "--", "--fix"],
+                                         env={**os.environ, "RUSTC_WRAPPER": "wrapper"}, text=True)
+        self.assertEqual(result.splitlines(), ["cargo-rustle", "rustle", "clippy", "--", "--fix"])
 
     def test_nested_workspace_commands(self):
         for cmd, args in (("new", ["app"]), ("init", ["."]), ("add", ["--path", "../lib"]),

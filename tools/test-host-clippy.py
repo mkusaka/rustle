@@ -50,10 +50,23 @@ def smoke(host, product, root):
     source.write_text(valid)
     require(run().returncode == 0, "staged Clippy failed after correction")
     compiler = ("librustc_driver", "librustc_codegen_cranelift")
-    VERIFY["audit_loader"](root, strict=True, stages={"loader": {
+    expected = {"loader": {
         "cargo-rustle": (), "cargo-clippy": ("librustc_driver",), "rustc": compiler,
         "clippy-driver": (*compiler, "librustc_codegen_rustle", "libmaker-"),
-    }}, build_script="probe")
+    }}
+    VERIFY["audit_loader"](root, strict=True, stages=expected, build_script="probe")
+
+    # Cargo fix replaces RUSTC_WRAPPER. Verify this cold build independently.
+    logs = root / "fix-logs"
+    logs.mkdir()
+    source.write_text(valid + "pub fn lint(b: bool) -> bool { b == true }\n")
+    fixed = subprocess.run([host / "bin/cargo", "rustle", "clippy", "--fix", "--offline",
+                            "--allow-no-vcs", "--lib", "--", "-W", "clippy::bool_comparison"],
+                           env=dict(env, CARGO_TARGET_DIR=str(root / "fix-target"),
+                                    LD_DEBUG_OUTPUT=str(logs / "loader")),
+                           cwd=root, capture_output=True, timeout=240)
+    require(fixed.returncode == 0 and "== true" not in source.read_text(), "Clippy fix failed")
+    VERIFY["audit_loader"](logs, strict=True, stages=expected, build_script="probe")
 
 
 if __name__ == "__main__":

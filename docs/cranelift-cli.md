@@ -394,7 +394,10 @@ tools/build-portable.sh target/lint-host target/lint-product
 ```
 
 After activation, use `cargo rustle clippy --all-targets`. A registered
-toolchain also supports `cargo +rustle clippy`. To query the validated
+toolchain also supports `cargo +rustle clippy`. Use `cargo +rustle clippy --fix`
+to apply suggestions with Cargo's usual version-control safeguards. Rustle
+keeps the verified Clippy driver and Cranelift selection active while Cargo
+manages the edits. To query the validated
 driver outside a workspace, use `cargo +rustle clippy --version`,
 `cargo +rustle clippy --help` or `cargo +rustle clippy --explain bool_comparison`.
 With the Ohm frontend

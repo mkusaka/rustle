@@ -1657,6 +1657,8 @@ def plan(command, args, env, watch_inputs=None):
     if retest and "--run" in flags:
         raise Error("choose either --run or --run-tests")
     env.pop("RUSTLE_CLIPPY_DRIVER", None)
+    env.pop("RUSTLE_CLIPPY_FIX_CARGO", None)
+    env.pop("RUSTLE_CLIPPY_FIX", None)
     nextest = command == "nextest"
     testing = command in ("test", "bench") or nextest or retest
 
@@ -1849,7 +1851,8 @@ def plan(command, args, env, watch_inputs=None):
         env.pop("RUSTLE_WATCH_PROFILES", None)
         if "RUSTFLAGS" not in env and "CARGO_ENCODED_RUSTFLAGS" not in env:
             env["RUSTLE_WATCH_PROFILES"] = str(profile_directory(out, metadata["workspace_root"]))
-    if command == "fix" and "RUSTLE_RUSTC_PROXY" not in env:
+    clippy_fix = command == "clippy" and "--fix" in flags
+    if (command == "fix" or clippy_fix) and "RUSTLE_RUSTC_PROXY" not in env:
         # Cargo fix takes over RUSTC_WRAPPER, including on portable hosts.
         env.update(RUSTLE_RUSTC_PROXY=str(ROOT / "bin/selected/rustc"), RUSTLE_CARGO_RUSTC=env["RUSTC"])
     if requested == "cranelift" and "RUSTLE_RUSTC_PROXY" in env:
@@ -1859,6 +1862,11 @@ def plan(command, args, env, watch_inputs=None):
                RUSTC_WRAPPER=str(wrapper_path), RUSTLE_WRAPPING="1")
     if command == "clippy":
         env["CARGO"] = cargo
+        if clippy_fix:
+            # cargo-clippy supplies the workspace driver and lint arguments.
+            # Interpose only on its call to Cargo fix, which takes over the
+            # outer rustc wrapper and would otherwise skip backend selection.
+            env.update(CARGO=str(wrapper_path), RUSTLE_CLIPPY_FIX_CARGO=cargo)
         cargo = clippy
     if nextest:
         env["CARGO"] = cargo
@@ -1968,6 +1976,18 @@ def watch(cmd, root, excludes, env, inputs=()):
 
 def main(args):
     if os.environ.get("RUSTLE_WRAPPING") == "1" and args and args[0] != "rustle":
+        driver = os.environ.get("RUSTLE_CLIPPY_DRIVER")
+        if cargo := os.environ.pop("RUSTLE_CLIPPY_FIX_CARGO", None):
+            if args[0] != "fix" or not driver or os.environ.get("RUSTC_WORKSPACE_WRAPPER") != driver:
+                raise Error("expected verified Clippy driver for cargo fix")
+            # The selected rustc proxy handles ordinary dependencies. Only
+            # Cargo workspace jobs enter this script with the proxy as argv[1].
+            os.environ.pop("RUSTC_WRAPPER", None)
+            os.environ.update(CARGO=cargo, RUSTC_WORKSPACE_WRAPPER=str(Path(__file__).resolve()),
+                              RUSTLE_CLIPPY_FIX="1")
+            os.execvp(cargo, [cargo, *args])
+        if driver and os.environ.get("RUSTLE_CLIPPY_FIX") == "1" and args[0] == os.environ.get("RUSTC"):
+            args = [driver, *args]
         wrapper(args)
     if args and args[0] == "rustle":
         args = args[1:]

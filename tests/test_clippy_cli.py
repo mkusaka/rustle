@@ -125,6 +125,22 @@ class ClippyCLI(unittest.TestCase):
                     source.write_text(valid)
                     checked = run("-D", "clippy::bool_comparison")
                     self.assertEqual(checked.returncode, 0)
+                    source.write_text(valid + "pub fn lint(b: bool) -> bool { b == true }\n")
+                    logs = root / entry.name
+                    logs.mkdir()
+                    fixed = subprocess.run(
+                        [entry, "rustle", "clippy", "--offline", "--fix", "--allow-no-vcs",
+                         "--lib", "--", "-W", "clippy::bool_comparison"],
+                        cwd=root, env=dict(env, LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(logs / "loader"),
+                                           CARGO_TARGET_DIR=str(logs / "target")),
+                        capture_output=True, text=True, timeout=240)
+                    self.assertEqual(fixed.returncode, 0, fixed.stderr)
+                    self.assertNotIn("== true", source.read_text())
+                    # A successful edit alone can hide a stock driver invocation.
+                    verify = runpy.run_path(str(ROOT / "tools/verify-cranelift.py"))
+                    verify["audit_loader"](logs, strict=False, stages={"loader": {
+                        "clippy-driver": ("librustc_codegen_rustle", "librustc_codegen_cranelift", "libmaker-"),
+                    }}, build_script="probe")
 
 
 if __name__ == "__main__":

@@ -120,7 +120,16 @@ if [[ -n $directory ]]; then
 fi
 # Activation clears parent wrappers. Diagnose conflicts before Cargo fix or install
 # can change source files or installed binaries under a different compiler configuration.
-if [[ ${1:-} == fix || ${1:-} == install ]]; then
+mutating=false
+case ${1:-} in
+    fix|install) mutating=true ;;
+    clippy)
+        for arg in "${@:2}"; do
+            [[ $arg != -- ]] || break
+            if [[ $arg == --fix ]]; then mutating=true; break; fi
+        done ;;
+esac
+if [[ $mutating == true ]]; then
     for name in RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER \
                 CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER; do
         if [[ -n ${!name:-} ]]; then
