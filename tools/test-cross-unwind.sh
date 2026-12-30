@@ -27,6 +27,10 @@ for backend in llvm "$plugin"; do
             "$(dirname "$0")/test-cross-unwind.rs" -o "$work/probe"
         timeout 60 "qemu-$arch" -L "${QEMU_LD_PREFIX:-/usr/$arch-linux-gnu}" "$work/probe" >"$work/out"
         grep -Fxq ok "$work/out"
-        echo "$arch ${backend##*/} opt-level=$level unwind passed"
+        "$root/bin/rustc" --edition=2024 --target "$target" "-Clinker=$arch-linux-gnu-gcc" \
+            -Clink-arg=-fuse-ld=bfd "-Zcodegen-backend=$backend" "-Copt-level=$level" \
+            "$(dirname "$0")/test-cross-labels.rs" -o "$work/labels"
+        timeout 60 "qemu-$arch" -L "${QEMU_LD_PREFIX:-/usr/$arch-linux-gnu}" "$work/labels"
+        echo "$arch ${backend##*/} opt-level=$level unwind and asm labels passed"
     done
 done

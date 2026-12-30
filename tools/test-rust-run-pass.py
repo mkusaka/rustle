@@ -482,7 +482,7 @@ def check_panic(status, stderr, patterns):
             raise RuntimeError("Missing or out-of-order panic diagnostic")
 
 
-def options(source, revision):
+def options(source, revision, *, target_arch="x86_64"):
     directives = re.findall(r"^//@[ \t]*(.+)$", source.decode(), re.M)
     year = "2015"
     flags = []
@@ -496,7 +496,7 @@ def options(source, revision):
         elif revision and (target := re.fullmatch(r"\[(\w+)\] only-(\w+)", line)):
             # rust-tail-cc uses x32/x64 labels, unlike the asm tests.
             arch = {"x32": "x86", "x64": "x86_64"}.get(target[1], target[1])
-            if target[2] != arch or (revision == target[1] and arch != "x86_64"):
+            if target[2] != arch or (revision == target[1] and arch != target_arch):
                 raise RuntimeError("Wrong assembly test target")
         elif revision and line in {"[opt] compile-flags: -O", "[noopt] compile-flags: -Copt-level=0"}:
             if line.startswith(f"[{revision}]"):
@@ -513,11 +513,13 @@ def options(source, revision):
                       "compile-flags: -Zmir-opt-level=4", "compile-flags: -Copt-level=0",
                       "compile-flags: -C relocation-model=pic"}:
             flags.extend(line.split()[1:])
+        elif line == "ignore-aarch64" and target_arch != "aarch64":
+            continue
         elif line not in {
-            "run-pass", "only-x86_64", "only-linux", "only-x86_64-unknown-linux-gnu",
+            "run-pass", f"only-{target_arch}", "only-linux", f"only-{target_arch}-unknown-linux-gnu",
             "needs-relocation-model-pic", "ignore-sgx no libc",
             "needs-asm-support", "needs-threads", "needs-subprocess", "needs-unwind",
-            "ignore-backends: gcc", "ignore-android", "ignore-arm", "ignore-aarch64",
+            "ignore-backends: gcc", "ignore-android", "ignore-arm", "ignore-ohos does not use #[thread_local]",
             "ignore-32bit", "ignore-windows", "ignore-msvc", "ignore-emscripten",
         } and not line.startswith(("needs-unwind ", "ignore-i586 ", "ignore-emscripten ",
                                    "ignore-endian-big ", "ignore-fuchsia ", "reference: ")):

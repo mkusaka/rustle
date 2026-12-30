@@ -55,6 +55,12 @@ jobs:
             tools/test-cross-unwind.sh target/tools/librustc_codegen_cranelift.so "$arch"
             tools/test-cross-ffi.sh target/tools/librustc_codegen_cranelift.so "$arch"
           done
+          tools/test-riscv64-frame.sh target/tools/librustc_codegen_cranelift.so
+      - name: Compare upstream run-pass programs on AArch64 and RV64
+        run: |
+          archive="$RUNNER_TEMP/rustc-nightly-src.tar.xz"
+          curl -fsSL --retry 3 --max-time 1200 https://static.rust-lang.org/dist/2026-11-13/rustc-nightly-src.tar.xz -o "$archive"
+          python3 tools/test-cross-ui.py target/tools/librustc_codegen_cranelift.so "$archive"
       - name: Run Cargo projects and rebuild std on AArch64 and RV64 Linux
         run: |
           tools/ci-install.sh nextest

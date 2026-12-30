@@ -1,4 +1,4 @@
-"""Lower Linux x86-64 asm label branches into MIR successor dispatch."""
+"""Lower Linux x86-64, AArch64 and RV64 asm label branches into MIR successor dispatch."""
 from pathlib import Path
 import sys
 
@@ -16,7 +16,9 @@ def replace(text, old, new, count=1):
 driver = replace(
     base.read_text(),
     """                if have_labels {""",
-    """                if have_labels && (fx.tcx.sess.target.arch != rustc_target::spec::Arch::X86_64
+    """                if have_labels && (!matches!(fx.tcx.sess.target.arch,
+                        rustc_target::spec::Arch::X86_64 | rustc_target::spec::Arch::AArch64
+                        | rustc_target::spec::Arch::RiscV64)
                     || fx.tcx.sess.target.os != rustc_target::spec::Os::Linux
                     || fx.cgu_name == rustc_span::sym::dummy_cgu_name)
                 {""",
@@ -81,8 +83,15 @@ text = replace(
     text,
     "        let mut slot_size = Size::from_bytes(0);",
     """        // Reserve one private u32 before all register save and I/O slots.
-        // The x86-64 wrapper holds this block's address in reserved RBX.
-        let mut slot_size = if self.has_labels() { Size::from_bytes(4) } else { Size::ZERO };""",
+        // AArch64 and RV64 also need eight bytes to preserve a scratch
+        // register until all asm outputs have been captured.
+        let mut slot_size = if !self.has_labels() {
+            Size::ZERO
+        } else if matches!(self.arch, InlineAsmArch::AArch64 | InlineAsmArch::RiscV64) {
+            Size::from_bytes(16)
+        } else {
+            Size::from_bytes(4)
+        };""",
 )
 text = replace(
     text,
@@ -110,7 +119,39 @@ text = replace(
 text = replace(
     text,
     "            // Read output registers",
-    r'''            if self.has_labels() {
+    r'''            if self.has_labels() && matches!(self.arch, InlineAsmArch::AArch64 | InlineAsmArch::RiscV64) {
+                // x19 and s1 hold the wrapper's private slot throughout
+                // the template. Preserve x16/t0 even for explicit outputs.
+                let arm = self.arch == InlineAsmArch::AArch64;
+                let exit = |asm: &mut String, target: usize| {
+                    if arm {
+                        asm.push_str("    str x16, [x19, #8]\n");
+                        writeln!(asm, "    movz w16, #{}", target & 0xffff).unwrap();
+                        if target > 0xffff {
+                            writeln!(asm, "    movk w16, #{}, lsl #16", target >> 16).unwrap();
+                        }
+                        asm.push_str("    str w16, [x19]\n    ldr x16, [x19, #8]\n");
+                        writeln!(asm, "    b .L{asm_name}_resume").unwrap();
+                    } else {
+                        asm.push_str("    sd t0, 8(s1)\n");
+                        writeln!(asm, "    li t0, {target}").unwrap();
+                        asm.push_str("    sw t0, 0(s1)\n    ld t0, 8(s1)\n");
+                        writeln!(asm, "    j .L{asm_name}_resume").unwrap();
+                    }
+                };
+                if self.options.contains(InlineAsmOptions::NORETURN) {
+                    generated_asm.push_str(if arm { "    brk #0\n" } else { "    ebreak\n" });
+                } else {
+                    exit(&mut generated_asm, 0);
+                }
+                for (index, op) in self.operands.iter().enumerate() {
+                    if let CInlineAsmOperand::Label { target } = op {
+                        writeln!(generated_asm, ".L{asm_name}_exit_{index}:").unwrap();
+                        exit(&mut generated_asm, *target);
+                    }
+                }
+                writeln!(generated_asm, ".L{asm_name}_resume:").unwrap();
+            } else if self.has_labels() {
                 // The template has switched back from AT&T syntax at this
                 // point. MOV and JMP preserve flags and all output registers.
                 if self.options.contains(InlineAsmOptions::NORETURN) {

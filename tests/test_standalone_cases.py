@@ -13,6 +13,19 @@ runner = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/test-ru
 
 
 class Discovery(unittest.TestCase):
+    def test_cross_target_directives(self):
+        options = runner["options"]
+        asm = (b"//@ run-pass\n//@ revisions: aarch64 riscv64 x86_64\n"
+               b"//@[aarch64] only-aarch64\n//@[riscv64] only-riscv64\n"
+               b"//@[x86_64] only-x86_64\n")
+        for arch in ("aarch64", "riscv64", "x86_64"):
+            self.assertEqual(options(asm, arch, target_arch=arch), ("2015", ["--cfg=" + arch]))
+        with self.assertRaises(RuntimeError):
+            options(asm, "aarch64")
+        for directive in (b"only-x86_64", b"ignore-aarch64"):
+            with self.assertRaises(RuntimeError):
+                options(b"//@ run-pass\n//@ " + directive + b"\n", "", target_arch="aarch64")
+
     def test_target_runtime_only_for_dylibs(self):
         for libdirs, expected in ((["deps"], "deps:target-lib:host-lib"), ([], "host-lib")):
             with self.subTest(libdirs=libdirs), patch("subprocess.run") as run:
