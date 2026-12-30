@@ -9,6 +9,8 @@ enum RustleStackFix {
     SkipV,
     PackF32,
     StackWord(Type),
+    ZShort,
+    ZMoveFp(usize),
     MemoryI128,
     Wide,
     WideStack(u32),
@@ -75,6 +77,12 @@ fn rustle_stack_fixes<'tcx>(
     let mut plan = WideAbi::default();
     let mut alignment = 16;
     let mut fixes = Vec::new();
+    if tcx.sess.target.arch == Arch::S390x && tcx.sess.target.os == rustc_target::spec::Os::Linux
+        && abi.conv == CanonAbi::C && !abi.c_variadic
+    {
+        rustle_z_spills(tcx, abi, &mut fixes);
+        return (fixes, alignment, plan);
+    }
     if crate::rustle_be8(tcx.sess) {
         // Narrow stack arguments are right-justified in eight-byte
         // AAPCS64 slots on BE8. Pass a whole word and discard the
@@ -254,6 +262,11 @@ fn rustle_stack_signature<'tcx>(
             RustleStackFix::FloatBits(ty) => {
                 params[index] = AbiParam::new(ty.as_int());
             }
+            RustleStackFix::ZShort => params[index] = AbiParam::new(types::F64),
+            RustleStackFix::ZMoveFp(from) => {
+                let value = params.remove(from);
+                params.insert(index, value);
+            }
             RustleStackFix::SkipWord => params.insert(index, AbiParam::new(types::I64)),
             RustleStackFix::StackWord(types::F32) => params[index] = AbiParam::new(types::F64),
             RustleStackFix::StackWord(_) => params[index] = AbiParam::new(types::I64),
@@ -291,6 +304,15 @@ fn rustle_stack_args<'tcx>(
             }
             RustleStackFix::StackWord(_) => {
                 args[index] = fx.bcx.ins().uextend(types::I64, args[index]);
+            }
+            RustleStackFix::ZShort => {
+                let slot = fx.create_stack_slot(16, 16);
+                slot.store(fx, args[index], MemFlagsData::trusted());
+                args[index] = slot.load(fx, types::F64, MemFlagsData::trusted());
+            }
+            RustleStackFix::ZMoveFp(from) => {
+                let value = args.remove(from);
+                args.insert(index, value);
             }
             RustleStackFix::SkipV => {
                 let zero = cranelift_codegen::ir::immediates::Ieee64::with_bits(0);

@@ -641,6 +641,17 @@ An assembler entry point checks 28 scalar results per combination.
 Both mixed compiler directions and both same-compiler controls pass
 at optimization levels 0 and 3. This fixture needs no target sysroot.
 
+Run `python3 tools/test-s390x-vectors.py "$root/bin/rustc" "$plugin"`
+with the same binutils and QEMU. The probe uses
+`#[target_feature(enable = "vector")]` on Linux. The ELF ABI assigns
+vector arguments to v24, v26, v28, v30, v25, v27, v29 and v31, in that
+order. The test checks direct and wrapped byte vectors of 1, 2, 4, 8
+and 16 bytes across those registers. In fixed C calls the ninth and
+later vector arguments occupy stack slots of 8 bytes for short vectors
+or 16 bytes for full vectors. The probe checks both sizes, interleaved
+integer and floating-point arguments, and an indirect struct result.
+Variadic vector arguments are rejected.
+
 Run `bash tools/test-s390x-std.sh "$root/bin/rustc" "$plugin"` with the
 pinned `s390x-unknown-linux-gnu` standard library, s390x GNU cross GCC,
 GNU ld and qemu-s390x. Set `QEMU_LD_PREFIX` for a non-default guest root.

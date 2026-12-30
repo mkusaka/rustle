@@ -384,6 +384,14 @@ for call in ("ReturnCall", "ReturnCallInd"):
     anchor = ("            &Inst::" + call + " { ref info } => {\n"
               "                emit_return_call_common_sequence(sink, emit_info, state, info);")
     replace(f, anchor, anchor + "\n                emit_info.rustle_exit(sink, 2);")
+# The s390x ELF ABI assigns even vector registers first, then odd.
+# Preserve the existing return path, other conventions and stack fallback.
+anchor = "                    ArgsOrRets::Args => get_vecreg_for_arg(next_vr),"
+replace("isa/s390x/abi.rs", anchor, """                    ArgsOrRets::Args if call_conv == isa::CallConv::SystemV && next_vr < 8 => {
+                        get_vecreg_for_arg([0, 2, 4, 6, 1, 3, 5, 7][next_vr])
+                    }
+""" + anchor)
+
 # BE8 instructions have the same byte order as A64 little-endian code.
 # Retain the BE triple for object data, ELF relocations and DWARF. The
 # frontend restricts this to native-endian scalar accesses and AAPCS64.
