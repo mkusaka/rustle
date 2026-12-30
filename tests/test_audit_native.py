@@ -174,14 +174,20 @@ rustle_with_gnu_tools "$3" bash -eu -c '
 
     def test_cross_build_requires_target_libraries_and_executables(self):
         check = runpy.run_path(str(SCRIPT.with_name("audit-cross-build.py")))["check"]
-        root = self.root / "cross"
+        for target, machine in (("x86_64-unknown-linux-gnu", 62),
+                                ("aarch64-unknown-linux-gnu", 183),
+                                ("riscv64gc-unknown-linux-gnu", 243)):
+            with self.subTest(target=target):
+                self.check_cross_tree(check, target, machine)
+
+    def check_cross_tree(self, check, target, machine):
+        root = self.root / target
         root.mkdir()
-        target = "aarch64-unknown-linux-gnu"
         with self.assertRaisesRegex(SystemExit, "Missing cross libraries"):
             check([root], target)
         obj = root / "probe.o"
         data = bytearray(self.obj.read_bytes())
-        data[18:20] = (183).to_bytes(2, "little")
+        data[18:20] = machine.to_bytes(2, "little")
         obj.write_bytes(data)
         for name in ("core", "alloc", "std", "test", "compiler_builtins"):
             build("ar", "crs", root / f"lib{name}-probe.rlib", obj)
@@ -191,7 +197,8 @@ rustle_with_gnu_tools "$3" bash -eu -c '
             shutil.copy(obj, root / name)
             (root / name).chmod(0o755)
         check([root], target)
-        shutil.copyfile(self.obj, root / "cross_src-hash")
+        data[18:20] = (183 if machine == 62 else 62).to_bytes(2, "little")
+        (root / "cross_src-hash").write_bytes(data)
         with self.assertRaisesRegex(SystemExit, "foreign-target"):
             check([root], target)
 

@@ -240,6 +240,10 @@ class WrapperTests(unittest.TestCase):
     def test_build_aliases_stay_in_rustle(self):
         aliases = {"unit": ["t", "--manifest-path", "some app/Cargo.toml"],
                    "ci": "unit --locked", "start": ["run", "--", "--frozen", "some text"],
+                   "outer": "--offline start trailing", "short": "--locked r -- fixed",
+                   "configured": ["--config", "profile.dev.debug=true", "--color", "never", "-Zscript", "run"],
+                   "lint": "clippy", "repair": "lint --fix", "info-doc": "rustdoc --lib",
+                   "bad": ["--config", "--", "run"], "bad-color": "--color=other test",
                    "loop": "again", "again": "loop", "tool": "+nightly test",
                    "edit": "fix --allow-no-vcs", "foreign": "!other", "empty": []}
 
@@ -260,7 +264,16 @@ class WrapperTests(unittest.TestCase):
             args = ["-Cproject", "-Zunstable-options", "start", "--locked"]
             API["cargo_globals"](args)
             self.assertEqual(args, ["run", "-Zunstable-options", "--", "--frozen", "some text", "--locked"])
-            for name in ("missing", "loop", "tool", "edit", "foreign", "empty"):
+            self.assertEqual(API["build_alias"]("outer", "project"),
+                             ["run", "--", "--frozen", "some text", "trailing"])
+            self.assertEqual(API["build_alias"]("short", "project"), ["r", "--", "fixed"])
+            self.assertEqual(API["build_alias"]("configured", "project"),
+                             ["run", "--config", "profile.dev.debug=true", "--color", "never", "-Zscript"])
+            for args in (["repair"], ["lint", "--fix"]):
+                with self.assertRaisesRegex(API["Error"], "clippy --fix directly"):
+                    API["cargo_globals"](["-Cproject", "-Zunstable-options", *args])
+            self.assertEqual(API["build_alias"]("info-doc", "project"), ["rustdoc", "--lib"])
+            for name in ("missing", "loop", "tool", "edit", "foreign", "empty", "bad", "bad-color"):
                 with self.subTest(name=name), self.assertRaises(API["Error"]):
                     API["cargo_globals"](["-Cproject", "-Zunstable-options", name])
 

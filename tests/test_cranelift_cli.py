@@ -1475,7 +1475,7 @@ debug-assertions = false
                     env = {"RUSTLE_PYTHON": python}
                     if source:
                         env[source] = "--cfg=from_environment"
-                    result = self.invoke("rustc", "--print", "cfg", "--config", "cfg.toml",
+                    result = self.invoke("rustc", "-Zunstable-options", "--print", "cfg", "--config", "cfg.toml",
                                          '--config=build.rustflags=["--cfg=from_inline"]', **env)
                     flags = set(result.stdout.splitlines())
                     self.assertEqual(flags & {"from_file", "from_inline", "from_environment"},
@@ -2171,6 +2171,36 @@ panic="immediate-abort"
                 self.assertIn("inline --config", denied.stderr)
                 bad = self.invoke("--config", "--", "build", ok=False, **env)
                 self.assertIn("unsupported command", bad.stderr)
+
+    def test_nested_alias_options_and_application_arguments(self):
+        self.require_clif()
+        config = self.root / ".cargo/config.toml"
+        config.parent.mkdir()
+        config.write_text(
+            '[alias]\nouter=["--offline","start","last arg"]\n'
+            'start=["--config","profile.dev.debug-assertions=false","--color=never","run","--","fixed"]\n')
+        (self.root / "src/main.rs").write_text(
+            'fn main(){println!("{}",cfg!(debug_assertions));for a in std::env::args().skip(1){println!("{a}");}}')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                result = subprocess.run(
+                    ["cargo", NIGHTLY, "rustle", "--offline", "outer", "extra"], cwd=self.root,
+                    env=dict(self.env, RUSTLE_PYTHON=item), text=True, capture_output=True, timeout=100)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), ["false", "fixed", "last arg", "extra"])
+
+    def test_compiler_aliases_keep_backend_guards(self):
+        self.require_clif()
+        config = self.root / ".cargo/config.toml"
+        config.parent.mkdir()
+        config.write_text('[alias]\ncompile="rustc"\napi="rustdoc"\n')
+        for item in ("0", "1"):
+            for action in ("compile", "api"):
+                with self.subTest(python=item, action=action):
+                    self.invoke(action, RUSTLE_PYTHON=item)
+                    blocked = self.invoke(action, "--", "-Zcodegen-backend=llvm",
+                                          RUSTLE_PYTHON=item, ok=False)
+                    self.assertIn("conflicting backend", blocked.stderr)
 
     def test_workspace_selection_and_command_aliases(self):
         self.require_clif()

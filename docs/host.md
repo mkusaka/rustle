@@ -516,11 +516,13 @@ pinned nightly and does not audit the host's LLVM dependencies.
 ## Audit a portable cross build
 
 After building the staged host and portable product, install the GNU
-cross tools and QEMU described above. Run either command from the checkout.
+cross tools and QEMU described above. From the checkout, choose a target
+that differs from the host architecture.
 
 ```bash
-tools/test-portable-cross.sh aarch64
-tools/test-portable-cross.sh riscv64
+tools/test-portable-cross.sh aarch64  # on x86-64
+tools/test-portable-cross.sh x86_64  # on ARM64
+tools/test-portable-cross.sh riscv64 # on either host
 ```
 
 Each command starts with an empty Cargo home and builds the target libraries
@@ -528,7 +530,7 @@ offline. The test checks the architecture of the executable, test harness
 and archive members and rejects embedded LLVM bitcode. It also checks
 dynamic loader traces for LLVM libraries and unexpected compiler tools.
 This audit covers the staged build and its tests. It excludes the initial
-nightly bootstrap and does not establish native ARM64 or RV64 host support.
+nightly bootstrap. Running RV64 programs under QEMU does not test an RV64 host.
 
 ## Select Rustle with rustup
 

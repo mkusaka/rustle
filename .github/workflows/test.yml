@@ -44,6 +44,8 @@ jobs:
           RUSTLE_STAGE0_CLIF="$PWD/target/tools/librustc_codegen_cranelift.so" RUSTLE_BUILD_CLIPPY=1 tools/bootstrap-host.sh
           tools/test-host-seed.sh target/host
           tools/build-portable.sh
+          tools/test-portable-cross.sh x86_64
+          tools/test-portable-cross.sh riscv64
           python3 tools/verify-cranelift.py --portable target/portable --package hosted --package features
           python3 tools/check-portable-edits.py
           python3 tools/test-portable-watch.py

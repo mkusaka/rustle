@@ -359,6 +359,8 @@ fn check_driver_flags<'a>(
     };
     let target = option(flags, "--target")?;
     let arm = target.unwrap_or(TARGET) == crate::ARM64;
+    let dwarf = has("(rustle-dwarf-v1)") && (!arm || has("(rustle-aarch64-dwarf-v1)"));
+    let dwo = has("(rustle-dwo-v1)") && (!arm || has("(rustle-aarch64-dwo-v1)"));
     let ssp = has("(rustle-ssp-v1)") && (!arm || has("(rustle-aarch64-ssp-v1)"));
     let sizes = has("(rustle-sizes-v1)") && (!arm || has("(rustle-aarch64-sizes-v1)"));
     let patchable = has("(rustle-pfe-v1)") && (!arm || has("(rustle-aarch64-pfe-v1)"));
@@ -604,8 +606,7 @@ fn check_driver_flags<'a>(
             }
             "instrument-coverage" => !disabled && setting != "0" && !has("(rustle-cov-v1)"),
             "debuginfo-compression" => {
-                setting != "none"
-                    && (!has("(rustle-dwarf-v1)") || !matches!(setting, "zlib" | "zstd"))
+                setting != "none" && (!dwarf || !matches!(setting, "zlib" | "zstd"))
             }
             "stack-protector" => {
                 setting != "none" && (!ssp || !matches!(setting, "all" | "strong"))
@@ -688,6 +689,9 @@ fn check_driver_flags<'a>(
         "initial-exec" | "local-exec" if has(exec_marker) => {}
         _ => return Err("Unsupported TLS model for this Cranelift backend".into()),
     }
+    if assembly && arm && !has("(rustle-aarch64-asm-v1)") {
+        return Err("Cranelift does not support AArch64 assembly output".into());
+    }
     if (object || assembly) && (local_lto || dylib_lto) && !has("(rustle-z-output-v1)") {
         return Err("Cranelift does not support local or dylib LTO for this output".into());
     }
@@ -727,7 +731,7 @@ fn check_driver_flags<'a>(
             return Err("Cranelift does not support `lto` for this output".into());
         }
     }
-    if debug && split && emits_code.unwrap_or(true) && !has("(rustle-dwo-v1)") {
+    if debug && split && emits_code.unwrap_or(true) && !dwo {
         return Err("Cranelift does not support split DWARF. Use -Csplit-debuginfo=off".into());
     }
     let selected = if driver == Driver::Rustc {
@@ -1060,6 +1064,35 @@ mod tests {
         ];
         assert!(super::check_flags(&flags, false, older).is_err());
         assert!(super::check_flags(&flags, false, &current).is_ok());
+    }
+
+    #[test]
+    fn arm_debug_outputs_require_backend_support() {
+        let old = "Cranelift version: test (rustle-dwo-v1) (rustle-dwarf-v1)";
+        let new = format!("{old} (rustle-aarch64-dwarf-v1) (rustle-aarch64-dwo-v1)");
+        for flag in ["-Zdebuginfo-compression=zstd", "-Csplit-debuginfo=packed"] {
+            let flags = [
+                format!("--target={}", crate::ARM64),
+                "-g".to_string(),
+                flag.to_string(),
+            ];
+            assert!(super::check_flags(&flags, false, old).is_err());
+            assert!(super::check_flags(&flags, false, &new).is_ok());
+        }
+    }
+
+    #[test]
+    fn arm_assembly_requires_backend_support() {
+        let old = "Cranelift version: test (rustle-gnu-as-v1)";
+        let new = format!("{old} (rustle-aarch64-asm-v1)");
+        let mut flags = [
+            format!("--target={}", crate::ARM64),
+            "--emit=asm=entry.s,obj".to_string(),
+        ];
+        assert!(super::check_flags(&flags, false, old).is_err());
+        assert!(super::check_flags(&flags, false, &new).is_ok());
+        flags[1] = "--emit=obj=asm".to_string();
+        assert!(super::check_flags(&flags, false, old).is_ok());
     }
 
     #[test]

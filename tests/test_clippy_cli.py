@@ -102,6 +102,9 @@ class ClippyCLI(unittest.TestCase):
             env.update(RUSTLE_BACKEND=str(PLUGIN.resolve()), RUSTLE_CLIF_ONLY="1", RUSTLE_TRACE="1",
                        CARGO_ALIAS_CLIPPY="check", CARGO_TERM_COLOR="never",
                        CARGO=str(toolchain / "bin/cargo"), PATH=f"{toolchain}/bin:{env['PATH']}")
+            (root / ".cargo").mkdir()
+            (root / ".cargo/config.toml").write_text(
+                '[alias]\nlint="clippy --offline --all-targets"\nrepair="lint --fix"\n')
             for entry in (CLI, SCRIPT):
                 cmd = [entry, "rustle", "clippy", "--offline", "--all-targets", "--"]
 
@@ -119,7 +122,14 @@ class ClippyCLI(unittest.TestCase):
                     self.assertNotEqual(rejected.returncode, 0)
                     self.assertTrue("conflicting backend" in rejected.stderr)
                     source.write_text(valid + "pub fn lint(b: bool) -> bool { b == true }\n")
-                    denied = run("-D", "clippy::bool_comparison")
+                    for args in (["repair"], ["lint", "--fix"]):
+                        blocked = subprocess.run([entry, "rustle", *args, "--allow-no-vcs"], cwd=root,
+                                                 env=env, capture_output=True, text=True, timeout=90)
+                        self.assertNotEqual(blocked.returncode, 0)
+                        self.assertIn("clippy --fix directly", blocked.stderr)
+                        self.assertIn("== true", source.read_text())
+                    denied = subprocess.run([entry, "rustle", "lint", "--", "-D", "clippy::bool_comparison"],
+                                            cwd=root, env=env, capture_output=True, text=True, timeout=90)
                     self.assertNotEqual(denied.returncode, 0)
                     self.assertTrue("clippy::bool" in denied.stderr)
                     source.write_text(valid)

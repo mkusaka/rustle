@@ -108,12 +108,21 @@ before arguments written on the command line. Arrays keep spaces inside a
 single argument. A string is split on whitespace.
 
 Rustle resolves up to eight aliases via Cargo's read-only `config get` command.
-The final command must be `build`, `check`, `doc`, `run`, `test`, `bench` or a
-corresponding built-in abbreviation. Rustle handles compilation, including
+The final command must be `build`, `check`, `doc`, `run`, `test`, `bench`,
+`rustc`, `rustdoc`, `clippy` or a corresponding built-in abbreviation.
+Clippy aliases such as `lint = "clippy --all-targets -- -D warnings"` use the
+verified driver. Invoke `clippy --fix` directly so the registered toolchain
+can check conflicting compiler wrappers before activation. Rustle handles compilation, including
 its usual backend and configuration checks. Cycles, external commands and
 aliases for project edits are rejected. Define aliases in Cargo configuration
 files or `CARGO_ALIAS_*` variables. Command-line `--config` overrides are
 processed after alias lookup.
+
+A final alias such as `start = ["--color=never", "run", "--", "fixed"]`
+accepts leading Cargo options. When the command itself is another alias,
+including a built-in abbreviation, Cargo discards that alias definition's
+leading options during expansion. For reliable locking and offline operation,
+put `--locked` and `--offline` on the command line before the alias.
 
 ## What Cargo runs
 
@@ -1275,6 +1284,25 @@ event from the assembly helper, attributed to the public wrapper. Selection
 follows the wrapper even when the body is filtered by size or loop count.
 The shadow-stack restriction on these transfers still applies.
 Use `-Zinstrument-xray=never` to disable instrumentation.
+
+## AArch64 GNU debug information
+
+With `(rustle-aarch64-dwarf-v1)`, `-Zdebuginfo-compression=zlib` and
+`-Zdebuginfo-compression=zstd` use GNU objcopy from the target toolchain.
+With `(rustle-aarch64-dwo-v1)`, use `-g -Csplit-debuginfo=unpacked` for
+individual debug units or `-g -Csplit-debuginfo=packed` for a combined
+`.dwp`. Split DWARF versions 2 through 5 are supported.
+
+## AArch64 GNU assembly
+
+With `(rustle-aarch64-asm-v1)`, use `--emit=asm=entry.s` to generate a
+GNU assembler listing for `aarch64-unknown-linux-gnu`. Set
+`-Clinker=aarch64-linux-gnu-gcc` when cross-compiling. The backend uses
+the matching GNU objdump to append a disassembly as comments. The listing
+preserves AArch64 instructions with `.inst` and ELF fixups with `.reloc`.
+Reassemble with `aarch64-linux-gnu-as entry.s -o entry.o` or with
+`as entry.s -o entry.o` on a native AArch64 machine. Unsupported
+relocation types produce a diagnostic.
 
 ## Native CLIF LTO
 

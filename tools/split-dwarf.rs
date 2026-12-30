@@ -171,7 +171,7 @@ impl DebugContext {
         }
         let mut separate = object::write::Object::new(
             object::BinaryFormat::Elf,
-            object::Architecture::X86_64,
+            product.object.architecture(),
             object::Endianness::Little,
         );
         let dwo = if self.single_dwo {

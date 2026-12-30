@@ -4,6 +4,14 @@ fn rustle_emit_asm(
     input: &std::path::Path,
     output: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    rustle_emit_asm_with_dump(input, output, std::path::Path::new("objdump"))
+}
+
+fn rustle_emit_asm_with_dump(
+    input: &std::path::Path,
+    output: &std::path::Path,
+    objdump: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
     use object::read::elf::{ElfFile64, SectionHeader as _, Sym as _};
     use object::{
         Object as _, ObjectComdat as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags,
@@ -21,6 +29,11 @@ fn rustle_emit_asm(
     let bytes = std::fs::read(input)?;
     let file = ElfFile64::<object::LittleEndian>::parse(&*bytes)?;
     let endian = file.endian();
+    let arm = file.architecture() == object::Architecture::Aarch64;
+    // AArch64 GAS inserts $x and $d automatically. Preserve transitions
+    // inside hand-written assembly, including inline literal pools.
+    let mut mapping =
+        std::collections::BTreeMap::<usize, std::collections::BTreeMap<usize, bool>>::new();
     let mut out = String::new();
     let mut labels = std::collections::BTreeMap::new();
     let mut prefix = String::from(".Lrustle_section");
@@ -52,6 +65,12 @@ fn rustle_emit_asm(
     for symbol in file.symbols() {
         *counts.entry(symbol.name()?).or_insert(0usize) += 1;
     }
+    let mut section_counts = std::collections::BTreeMap::new();
+    if arm {
+        for section in file.sections() {
+            *section_counts.entry(section.name()?).or_insert(0usize) += 1;
+        }
+    }
     for symbol in file.symbols() {
         let sym = symbol.elf_symbol();
         let signature = signatures.contains(&symbol.index().0);
@@ -63,7 +82,32 @@ fn rustle_emit_asm(
         }
         if sym.st_type() == elf::STT_SECTION {
             let index = symbol.section_index().ok_or("missing section")?;
-            labels.insert(symbol.index().0, format!("{prefix}{}", index.0));
+            let section = file.section_by_index(index)?;
+            let name = section.name()?;
+            // GAS assigns STT_TLS even to temporary labels in TLS sections.
+            // A debug relocation against the SECTION must retain that type.
+            let target = if arm
+                && section.elf_section_header().sh_flags(endian).0 & elf::SHF_TLS.0 != 0
+                && section_counts.get(name) == Some(&1)
+                && !counts.contains_key(name)
+            {
+                quote(name)?
+            } else {
+                format!("{prefix}{}", index.0)
+            };
+            labels.insert(symbol.index().0, target);
+            continue;
+        }
+        if arm
+            && sym.st_bind() == elf::STB_LOCAL
+            && sym.st_type() == elf::STT_NOTYPE
+            && let Some(section) = symbol.section_index()
+            && let Some(kind @ ("$x" | "$d")) = symbol.name()?.split('.').next()
+        {
+            mapping
+                .entry(section.0)
+                .or_default()
+                .insert(usize::try_from(symbol.address())?, kind == "$x");
             continue;
         }
         let name = if !signature
@@ -100,7 +144,10 @@ fn rustle_emit_asm(
         }
         if let Some(section) = symbol.section_index() {
             if signature
-                && file.section_by_index(section)?.elf_section_header().sh_type(endian)
+                && file
+                    .section_by_index(section)?
+                    .elf_section_header()
+                    .sh_type(endian)
                     == elf::SHT_GROUP
             {
                 // GAS creates this symbol on the group it synthesizes.
@@ -230,6 +277,28 @@ fn rustle_emit_asm(
             if section.size() != 0 {
                 writeln!(out, ".zero {}", section.size())?;
             }
+        } else if arm && flags.contains('x') {
+            let data = section.data()?;
+            let mut start = 0;
+            let mut code = true;
+            let mut transitions = mapping.remove(&id).unwrap_or_default();
+            transitions.insert(data.len(), false);
+            for (end, next_code) in transitions {
+                let bytes = data
+                    .get(start..end)
+                    .ok_or("invalid AArch64 mapping symbol")?;
+                if code && start % 4 == 0 && bytes.len() % 4 == 0 {
+                    for word in bytes.chunks_exact(4) {
+                        writeln!(out, ".inst 0x{:08x}", u32::from_le_bytes(word.try_into()?))?;
+                    }
+                } else {
+                    for byte in bytes {
+                        writeln!(out, ".byte 0x{byte:02x}")?;
+                    }
+                }
+                start = end;
+                code = next_code;
+            }
         } else {
             for chunk in section.data()?.chunks(16) {
                 write!(out, ".byte 0x{:02x}", chunk[0])?;
@@ -252,38 +321,87 @@ fn rustle_emit_asm(
             macro_rules! names {
                 ($($kind:ident),*) => { match r_type {
                     $(elf::$kind => stringify!($kind),)*
-                    _ => return Err(format!("unsupported x86 relocation {r_type:?}").into()),
+                    _ => return Err(format!("unsupported ELF relocation {r_type:?}").into()),
                 }}
             }
-            let ty = names!(
-                R_X86_64_64,
-                R_X86_64_PC32,
-                R_X86_64_GOT32,
-                R_X86_64_PLT32,
-                R_X86_64_GOTPCREL,
-                R_X86_64_32,
-                R_X86_64_32S,
-                R_X86_64_16,
-                R_X86_64_PC16,
-                R_X86_64_8,
-                R_X86_64_PC8,
-                R_X86_64_DTPOFF64,
-                R_X86_64_TPOFF64,
-                R_X86_64_TLSGD,
-                R_X86_64_TLSLD,
-                R_X86_64_DTPOFF32,
-                R_X86_64_GOTTPOFF,
-                R_X86_64_TPOFF32,
-                R_X86_64_PC64,
-                R_X86_64_GOTOFF64,
-                R_X86_64_GOTPC32,
-                R_X86_64_SIZE32,
-                R_X86_64_SIZE64,
-                R_X86_64_GOTPC32_TLSDESC,
-                R_X86_64_TLSDESC_CALL,
-                R_X86_64_GOTPCRELX,
-                R_X86_64_REX_GOTPCRELX
-            );
+            let ty = if arm {
+                names!(
+                    R_AARCH64_ABS64,
+                    R_AARCH64_ABS32,
+                    R_AARCH64_ABS16,
+                    R_AARCH64_PREL64,
+                    R_AARCH64_PREL32,
+                    R_AARCH64_PREL16,
+                    R_AARCH64_MOVW_UABS_G0,
+                    R_AARCH64_MOVW_UABS_G0_NC,
+                    R_AARCH64_MOVW_UABS_G1,
+                    R_AARCH64_MOVW_UABS_G1_NC,
+                    R_AARCH64_MOVW_UABS_G2,
+                    R_AARCH64_MOVW_UABS_G2_NC,
+                    R_AARCH64_MOVW_UABS_G3,
+                    R_AARCH64_LD_PREL_LO19,
+                    R_AARCH64_ADR_PREL_LO21,
+                    R_AARCH64_ADR_PREL_PG_HI21,
+                    R_AARCH64_ADR_PREL_PG_HI21_NC,
+                    R_AARCH64_ADD_ABS_LO12_NC,
+                    R_AARCH64_LDST8_ABS_LO12_NC,
+                    R_AARCH64_LDST16_ABS_LO12_NC,
+                    R_AARCH64_LDST32_ABS_LO12_NC,
+                    R_AARCH64_LDST64_ABS_LO12_NC,
+                    R_AARCH64_LDST128_ABS_LO12_NC,
+                    R_AARCH64_TSTBR14,
+                    R_AARCH64_CONDBR19,
+                    R_AARCH64_JUMP26,
+                    R_AARCH64_CALL26,
+                    R_AARCH64_ADR_GOT_PAGE,
+                    R_AARCH64_LD64_GOT_LO12_NC,
+                    R_AARCH64_GOT_LD_PREL19,
+                    R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21,
+                    R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC,
+                    R_AARCH64_TLSLE_MOVW_TPREL_G2,
+                    R_AARCH64_TLSLE_MOVW_TPREL_G1,
+                    R_AARCH64_TLSLE_MOVW_TPREL_G1_NC,
+                    R_AARCH64_TLSLE_MOVW_TPREL_G0,
+                    R_AARCH64_TLSLE_MOVW_TPREL_G0_NC,
+                    R_AARCH64_TLSLE_ADD_TPREL_LO12,
+                    R_AARCH64_TLSLE_ADD_TPREL_HI12,
+                    R_AARCH64_TLSLE_ADD_TPREL_LO12_NC,
+                    R_AARCH64_TLSDESC_ADR_PAGE21,
+                    R_AARCH64_TLSDESC_LD64_LO12,
+                    R_AARCH64_TLSDESC_ADD_LO12,
+                    R_AARCH64_TLSDESC_CALL
+                )
+            } else {
+                names!(
+                    R_X86_64_64,
+                    R_X86_64_PC32,
+                    R_X86_64_GOT32,
+                    R_X86_64_PLT32,
+                    R_X86_64_GOTPCREL,
+                    R_X86_64_32,
+                    R_X86_64_32S,
+                    R_X86_64_16,
+                    R_X86_64_PC16,
+                    R_X86_64_8,
+                    R_X86_64_PC8,
+                    R_X86_64_DTPOFF64,
+                    R_X86_64_TPOFF64,
+                    R_X86_64_TLSGD,
+                    R_X86_64_TLSLD,
+                    R_X86_64_DTPOFF32,
+                    R_X86_64_GOTTPOFF,
+                    R_X86_64_TPOFF32,
+                    R_X86_64_PC64,
+                    R_X86_64_GOTOFF64,
+                    R_X86_64_GOTPC32,
+                    R_X86_64_SIZE32,
+                    R_X86_64_SIZE64,
+                    R_X86_64_GOTPC32_TLSDESC,
+                    R_X86_64_TLSDESC_CALL,
+                    R_X86_64_GOTPCRELX,
+                    R_X86_64_REX_GOTPCRELX
+                )
+            };
             writeln!(
                 out,
                 ".reloc {prefix}{id}+{offset}, {ty}, {target}{:+}",
@@ -291,10 +409,12 @@ fn rustle_emit_asm(
             )?;
         }
     }
-    let dump = std::process::Command::new("objdump")
-        .args(["-dr", "-Mintel"])
-        .arg(std::path::absolute(input)?)
-        .output()?;
+    let mut command = std::process::Command::new(objdump);
+    command.arg("-dr");
+    if !arm {
+        command.arg("-Mintel");
+    }
+    let dump = command.arg(std::path::absolute(input)?).output()?;
     if !dump.status.success() {
         return Err("objdump failed".into());
     }

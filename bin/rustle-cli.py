@@ -553,6 +553,8 @@ def check_clif_flags(flags, env, *, rustdoc=False):
     line = clif_version_line(env.get("RUSTLE_CLIF_VERSION", ""))
     markers = line.split()
     arm = (option(flags, "--target") or TARGET) == "aarch64-unknown-linux-gnu"
+    dwarf = "(rustle-dwarf-v1)" in markers and (not arm or "(rustle-aarch64-dwarf-v1)" in markers)
+    dwo = "(rustle-dwo-v1)" in markers and (not arm or "(rustle-aarch64-dwo-v1)" in markers)
     ssp = "(rustle-ssp-v1)" in markers and (not arm or "(rustle-aarch64-ssp-v1)" in markers)
     sizes = "(rustle-sizes-v1)" in markers and (not arm or "(rustle-aarch64-sizes-v1)" in markers)
     patchable = "(rustle-pfe-v1)" in markers and (not arm or "(rustle-aarch64-pfe-v1)" in markers)
@@ -694,7 +696,7 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                                                "(rustle-xray-select-v1)" in markers)))
                 or (key == "instrument-coverage" and not disabled and setting != "0" and "(rustle-cov-v1)" not in markers)
                 or (key == "debuginfo-compression" and setting != "none"
-                    and ("(rustle-dwarf-v1)" not in markers or setting not in ("zlib", "zstd")))
+                    and (not dwarf or setting not in ("zlib", "zstd")))
                 or (key == "stack-protector" and setting != "none"
                     and (not ssp or setting not in ("all", "strong")))
                 or (key == "emit-stack-sizes" and not disabled and not sizes)
@@ -736,6 +738,8 @@ def check_clif_flags(flags, env, *, rustdoc=False):
         or (tls_model in ("initial-exec", "local-exec") and exec_marker in markers)
     ):
         raise Error("Unsupported TLS model for this Cranelift backend")
+    if assembly and arm and "(rustle-aarch64-asm-v1)" not in markers:
+        raise Error("Cranelift does not support AArch64 assembly output")
     if (obj or assembly) and (local_lto or dylib_lto) and "(rustle-z-output-v1)" not in markers:
         raise Error("Cranelift does not support local or dylib LTO for this output")
     if producer and obj and "(rustle-obj-lto-v1)" not in markers:
@@ -756,7 +760,7 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                                       and crate_types == {"proc-macro"}))
         if not (supported or query):
             raise Error("Cranelift does not support `lto` for this output")
-    if debug and split and emits_code is not False and "(rustle-dwo-v1)" not in markers:
+    if debug and split and emits_code is not False and not dwo:
         raise Error("Cranelift does not support split DWARF. Use -Csplit-debuginfo=off")
     target = option(flags, "--target")
     if target and target not in (TARGET, *CROSS_LINKERS):
@@ -1689,6 +1693,28 @@ def target_directory(flags):
     return (directories[0] or ".") if directories else None
 
 
+def alias_command(words):
+    args = iter(enumerate(words))
+    for index, word in args:
+        if word in ("--locked", "--offline", "--frozen", "--quiet", "-q", "--verbose") or re.fullmatch("-v+", word):
+            continue
+        if word in ("--color", "--config", "-Z"):
+            _, value = next(args, (None, "-"))
+            if value.startswith("-"):
+                raise Error("missing Cargo alias option value")
+            if word != "--color":
+                continue
+        elif word.startswith("--color="):
+            value = word.partition("=")[2]
+        elif word.startswith(("--config=", "-Z")):
+            continue
+        else:
+            return index
+        if value not in ("always", "never", "auto"):
+            raise Error("invalid --color in Cargo alias")
+    raise Error("missing Cargo alias command")
+
+
 def build_alias(name, directory):
     # Ask Cargo only for one setting. Alias discovery precedes explicit
     # --config overrides, which are validated by the normal build path.
@@ -1716,14 +1742,15 @@ def build_alias(name, directory):
             value = value.split()
         if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
             raise Error("invalid Cargo alias")
-        index = next((i for i, item in enumerate(value) if item not in (
-            "--locked", "--offline", "--frozen", "--quiet", "-q", "--verbose", "-v", "-vv")), None)
-        if index is None:
-            raise Error("missing Cargo alias command")
-        name = value.pop(index)
-        flags = value + flags
-        if name in ("build", "b", "check", "c", "doc", "d", "test", "t", "run", "r", "bench"):
-            return [name, *flags]
+        index = alias_command(value)
+        name = value[index]
+        # Keep outer alias arguments, but never leak its Cargo prefix into
+        # a nested command's application or test arguments.
+        flags = value[index + 1:] + flags
+        if name in ("build", "b", "check", "c", "doc", "d", "test", "t", "run", "r", "bench",
+                    "rustc", "rustdoc", "clippy"):
+            prefix = value[:index] if len(name) > 1 else []
+            return [name, *prefix, *flags]
 
 
 def cargo_globals(args, *, changed=None):
@@ -1790,6 +1817,8 @@ def cargo_globals(args, *, changed=None):
                 raise DirectoryError("Cargo -C requires -Zunstable-options before an alias")
             args[index:index + 1] = build_alias(arg, changed)
             args.insert(0, args.pop(index))
+            if args[0] == "clippy" and "--fix" in args[:args.index("--") if "--" in args else len(args)]:
+                raise Error("use clippy --fix directly, outside a Cargo alias")
         return
 
 

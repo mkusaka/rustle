@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 # Rebuild target std and libtest with a staged host and an empty Cargo home.
 set -euo pipefail
-arch=${1:?expected aarch64 or riscv64}
+arch=${1:?expected x86_64, aarch64 or riscv64}
 case "$arch" in
+    x86_64) target=x86_64-unknown-linux-gnu ;;
     aarch64) target=aarch64-unknown-linux-gnu ;;
     riscv64) target=riscv64gc-unknown-linux-gnu ;;
-    *) echo 'expected aarch64 or riscv64' >&2; exit 2 ;;
+    *) echo 'expected x86_64, aarch64 or riscv64' >&2; exit 2 ;;
 esac
+if [[ $arch == "$(uname -m)" ]]; then
+    echo "expected a target different from the portable host" >&2
+    exit 2
+fi
 shift
 tools=$(cd "$(dirname "$0")" && pwd -P)
 source "$tools/activate-portable.sh" "$@"

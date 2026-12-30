@@ -292,6 +292,15 @@ Rust and C calling conventions. It checks stack argument reordering,
 indirect branches, a large return via x8 and a floating-point pair.
 The optimized run also enables stack guards.
 
+`tools/test-aarch64-emit-asm.py` reassembles GNU listings and links them
+to C callers. It checks code and data mapping around an inline literal
+pool, TLS accesses, DWARF and stack-size records.
+
+`tools/test-aarch64-dwarf.py` checks GNU zlib and zstd compression, the
+machine type of unpacked debug units, and packed unit indexes. The
+fixture executes linked binaries for DWARF 2 through 5, using both
+`split` and `single` output.
+
 ### AArch64 CPU selection
 
 The pinned compiler supplies 87 accepted names including three Apple

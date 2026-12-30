@@ -1155,6 +1155,35 @@ fn build_alias(name: &str, directory: Option<&OsStr>) -> Result<Vec<OsString>> {
     })
 }
 
+fn alias_command(words: &[&str]) -> Result<usize> {
+    let mut args = words.iter().copied().enumerate();
+    while let Some((index, word)) = args.next() {
+        let color = match word {
+            "--locked" | "--offline" | "--frozen" | "--quiet" | "-q" | "--verbose" => continue,
+            _ if word.starts_with("-v") && word[1..].bytes().all(|b| b == b'v') => continue,
+            "--color" | "--config" | "-Z" => {
+                let (_, value) = args
+                    .next()
+                    .filter(|(_, s)| !s.starts_with('-'))
+                    .ok_or("missing Cargo alias option value")?;
+                if word != "--color" {
+                    continue;
+                }
+                value
+            }
+            _ if word.starts_with("--config=") || word.starts_with("-Z") => continue,
+            _ => match word.strip_prefix("--color=") {
+                Some(color) => color,
+                None => return Ok(index),
+            },
+        };
+        if !matches!(color, "always" | "never" | "auto") {
+            return Err("invalid --color in Cargo alias".into());
+        }
+    }
+    Err("missing Cargo alias command".into())
+}
+
 fn resolve_alias(
     name: &str,
     mut lookup: impl FnMut(&str) -> Result<serde_json::Value>,
@@ -1211,29 +1240,22 @@ fn resolve_alias(
                 .ok_or("invalid Cargo alias")?,
             _ => return Err("invalid Cargo alias".into()),
         };
-        let index = words
+        let index = alias_command(&words)?;
+        // Cargo replaces the current alias command at each expansion. Only
+        // the final built-in's prefix survives. Never append a previous
+        // prefix behind a nested alias's application argument delimiter.
+        let mut expanded = words[index + 1..]
             .iter()
-            .position(|s| {
-                !matches!(
-                    *s,
-                    "--locked"
-                        | "--offline"
-                        | "--frozen"
-                        | "--quiet"
-                        | "-q"
-                        | "--verbose"
-                        | "-v"
-                        | "-vv"
-                )
-            })
-            .ok_or("missing Cargo alias command")?;
-        let mut expanded = words.iter().map(OsString::from).collect::<Vec<_>>();
-        expanded.remove(index);
+            .map(OsString::from)
+            .collect::<Vec<_>>();
         expanded.extend(flags);
         flags = expanded;
         match words[index] {
             action @ ("build" | "b" | "check" | "c" | "doc" | "d" | "test" | "t" | "run" | "r"
-            | "bench") => {
+            | "bench" | "rustc" | "rustdoc" | "clippy") => {
+                if action.len() > 1 {
+                    flags.splice(..0, words[..index].iter().map(OsString::from));
+                }
                 flags.insert(0, action.into());
                 return Ok(flags);
             }
@@ -1355,6 +1377,16 @@ fn cargo_globals(args: &mut Vec<OsString>) -> Result<Option<OsString>> {
                 let expanded = build_alias(arg, directory.as_deref())?;
                 args.splice(index..=index, expanded);
                 args[offset..=index].rotate_right(1);
+                // Mutating commands need the direct shim's pre-activation
+                // wrapper guard. Check alias and caller arguments together.
+                if args[offset] == "clippy"
+                    && args[offset + 1..]
+                        .iter()
+                        .take_while(|arg| *arg != "--")
+                        .any(|arg| arg == "--fix")
+                {
+                    return Err("use clippy --fix directly, outside a Cargo alias".into());
+                }
                 return Ok(directory);
             }
             _ => return Ok(directory),
@@ -2548,6 +2580,12 @@ mod tests {
             "ci": "unit --locked",
             "unit": ["t", "--manifest-path", "some app/Cargo.toml"],
             "child": ["run", "--", "--frozen", "two words"],
+            "outer": ["--offline", "child", "last"],
+            "lint": "clippy --all-targets -- -D warnings",
+            "show": "rustc --print cfg",
+            "api": ["rustdoc", "--lib"],
+            "configured": ["--config", "profile.dev.debug=true", "--color=never", "-Z", "script", "run"],
+            "short": "--offline r -- fixed",
             "nested": "nested --more",
             "danger": "fix --allow-no-vcs",
             "plus": "+nightly test"
@@ -2562,6 +2600,29 @@ mod tests {
             parse("child").unwrap(),
             ["run", "--", "--frozen", "two words"].map(std::ffi::OsString::from)
         );
+        assert_eq!(
+            parse("outer").unwrap(),
+            ["run", "--", "--frozen", "two words", "last"].map(std::ffi::OsString::from)
+        );
+        assert_eq!(
+            parse("configured").unwrap(),
+            [
+                "run",
+                "--config",
+                "profile.dev.debug=true",
+                "--color=never",
+                "-Z",
+                "script"
+            ]
+            .map(std::ffi::OsString::from)
+        );
+        assert_eq!(
+            parse("short").unwrap(),
+            ["r", "--", "fixed"].map(std::ffi::OsString::from)
+        );
+        for (name, command) in [("lint", "clippy"), ("show", "rustc"), ("api", "rustdoc")] {
+            assert_eq!(parse(name).unwrap()[0], command);
+        }
         for name in ["missing", "nested", "danger", "plus"] {
             assert!(parse(name).is_err());
         }
