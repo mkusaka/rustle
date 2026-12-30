@@ -694,7 +694,13 @@ fn block_effects<'tcx>(
             continue;
         }
         if dst_ty == tcx.types.bool {
-            let predicate = |x: &Operand<'tcx>| {
+            let predicate = |fx: &mut FunctionCx<'_, '_, 'tcx>, x: &Operand<'tcx>| {
+                if x.ty(body, tcx) != tcx.types.bool {
+                    fail("expected a boolean operand");
+                }
+                if x.constant().is_some() {
+                    return codegen_operand(fx, x).load_scalar(fx);
+                }
                 let Some(p) = x.place() else { fail("expected a comparison result") };
                 if !p.projection.is_empty() {
                     fail("expected a boolean local");
@@ -702,18 +708,28 @@ fn block_effects<'tcx>(
                 predicates[p.local.index()].unwrap_or_else(|| fail("expected a comparison result"))
             };
             let value = match rhs {
-                Rvalue::Use(x, _) => predicate(x),
-                Rvalue::UnaryOp(UnOp::Not, x) => fx.bcx.ins().icmp_imm_u(IntCC::Equal, predicate(x), 0),
-                // Comparison locals are canonical 0/1 predicates. Evaluate both
-                // sides of eager boolean operators without adding tangent edges.
-                Rvalue::BinaryOp(BinOp::BitAnd, pair) => fx.bcx.ins().band(predicate(&pair.0), predicate(&pair.1)),
-                Rvalue::BinaryOp(BinOp::BitOr, pair) => fx.bcx.ins().bor(predicate(&pair.0), predicate(&pair.1)),
-                Rvalue::BinaryOp(BinOp::BitXor, pair) => fx.bcx.ins().bxor(predicate(&pair.0), predicate(&pair.1)),
-                Rvalue::BinaryOp(op @ (BinOp::Eq | BinOp::Ne), pair)
-                    if pair.0.ty(body, tcx) == tcx.types.bool =>
-                {
-                    let cc = if *op == BinOp::Eq { IntCC::Equal } else { IntCC::NotEqual };
-                    fx.bcx.ins().icmp(cc, predicate(&pair.0), predicate(&pair.1))
+                Rvalue::Use(x, _) => predicate(fx, x),
+                Rvalue::UnaryOp(UnOp::Not, x) => {
+                    let value = predicate(fx, x);
+                    fx.bcx.ins().icmp_imm_u(IntCC::Equal, value, 0)
+                }
+                // Rust booleans have canonical 0/1 values and false < true.
+                // They control the active path without adding tangent edges.
+                Rvalue::BinaryOp(op, pair) if pair.0.ty(body, tcx) == tcx.types.bool => {
+                    let a = predicate(fx, &pair.0);
+                    let b = predicate(fx, &pair.1);
+                    match op {
+                        BinOp::BitAnd => fx.bcx.ins().band(a, b),
+                        BinOp::BitOr => fx.bcx.ins().bor(a, b),
+                        BinOp::BitXor => fx.bcx.ins().bxor(a, b),
+                        BinOp::Eq => fx.bcx.ins().icmp(IntCC::Equal, a, b),
+                        BinOp::Ne => fx.bcx.ins().icmp(IntCC::NotEqual, a, b),
+                        BinOp::Lt => fx.bcx.ins().icmp(IntCC::UnsignedLessThan, a, b),
+                        BinOp::Le => fx.bcx.ins().icmp(IntCC::UnsignedLessThanOrEqual, a, b),
+                        BinOp::Gt => fx.bcx.ins().icmp(IntCC::UnsignedGreaterThan, a, b),
+                        BinOp::Ge => fx.bcx.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, a, b),
+                        _ => fail("unsupported boolean operation"),
+                    }
                 }
                 Rvalue::BinaryOp(op, operands) => {
                     let cc = match op {

@@ -355,7 +355,37 @@ fn diverge(x: f64, y: f64) -> f64 {
     if (x > 0.) != (y > 0.) { y * y } else { 17. }
 }
 
+#[autodiff_forward(dlit, Dual, Dual)]
+fn literal(x: f64) -> f64 {
+    let outside = if x < 0. { true } else { x >= 1. };
+    if outside ^ true { x * x } else { -x }
+}
+
+#[autodiff_reverse(rlit, Active, Active)]
+fn literal_left(x: f32) -> f32 {
+    if false | (x > 0.) { x * x } else { 4. }
+}
+
+#[autodiff_forward(dorder, Dual, Dual, Dual)]
+fn order(x: f32, y: f32) -> f32 {
+    let a = x > 0.;
+    let b = y > 0.;
+    let low = if a < b { 2. * y } else { 0. };
+    let high = if a > b { 4. * y } else { 0. };
+    let le = if a <= b { 8. * y } else { 0. };
+    let ge = if a >= b { 16. * y } else { 0. };
+    low + high + le + ge
+}
+
 fn main() {
+    assert_eq!(dlit(black_box(-2.), 2.), (2., -2.));
+    assert_eq!(dlit(black_box(0.5), 2.), (0.25, 2.));
+    assert_eq!(dlit(black_box(1.), 2.), (-1., -2.));
+    assert_eq!(rlit(black_box(2.), 3.), (4., 12.));
+    assert_eq!(rlit(black_box(f32::NAN), 3.), (4., 0.));
+    for (x, y, slope) in [(2., 3., 24.), (-2., 3., 10.), (2., -3., 20.), (-2., -3., 24.)] {
+        assert_eq!(dorder(black_box(x), 1., black_box(y), 2.), (slope * y, slope * 2.));
+    }
     for (x, y, expected) in [
         (2., 3., (9., 24.)), (-2., 3., (17., 0.)), (2., -3., (17., 0.)),
         (-2., -3., (9., -24.)), (f32::NAN, 3., (17., 0.)),
