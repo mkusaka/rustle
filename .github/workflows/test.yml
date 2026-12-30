@@ -144,6 +144,10 @@ jobs:
             echo "::endgroup::"
           done
           python3 tools/test-cross-musl-models.py "$root/bin/rustc" "$plugin" || status=1
+          python3 tools/test-cross-binutils.py "$root/bin/rustc" "$plugin" || status=1
+          for probe in test-aarch64-lto test-riscv64-lto; do
+            python3 "tools/$probe.py" "$root/bin/rustc" "$plugin" --musl || status=1
+          done
           python3 tools/test-aarch64-tail.py "$root/bin/rustc" "$plugin" --musl || status=1
           python3 tools/test-aarch64-dwarf.py "$root/bin/rustc" "$plugin" --musl || status=1
           for probe in test-riscv64-cpu test-riscv64-zb test-riscv64-bfloat test-cross-simd-lanes; do
