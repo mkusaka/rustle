@@ -1,4 +1,4 @@
-"""Use rustc's RISC-V feature closure and require Cranelift's RV64G ABI."""
+"""Use rustc's RISC-V feature closure and guard LP64 integer-only codegen."""
 from pathlib import Path
 import sys
 
@@ -17,10 +17,11 @@ lib = src / "lib.rs"
 anchor = "                rustle_target_features(sess, &target_features)"
 inject(lib, anchor, anchor + """
             } else if sess.target.arch == Arch::RiscV64 {
-                // The backend passes floating-point arguments in fa0..fa7.
-                // Changing ELF flags cannot implement a soft-float call ABI.
-                if sess.target.llvm_abiname != rustc_target::spec::LlvmAbi::Lp64d {
-                    sess.dcx().fatal("Rustle RISC-V requires the LP64D calling convention");
+                // LP64 uses only the integer register bank. The shared soft-float
+                // checks reject FP/vector signatures, calls and intermediate IR.
+                let soft = rustle_softfloat(sess);
+                if !soft && sess.target.llvm_abiname != rustc_target::spec::LlvmAbi::Lp64d {
+                    sess.dcx().fatal("Rustle RISC-V supports LP64 integers or LP64D");
                 }
                 let selected = sess.opts.cg.target_cpu.as_deref().unwrap_or("generic-rv64");
                 let cpu = if selected == "native" { "" } else {
@@ -40,7 +41,8 @@ inject(lib, anchor, anchor + """
                         cpu.split_ascii_whitespace().any(|f| f == name)
                     },
                 );
-                for name in ["m", "a", "f", "d"] {
+                let required: &[&str] = if soft { &["m"] } else { &["m", "a", "f", "d"] };
+                for &name in required {
                     if !features.contains(&Symbol::intern(name)) {
                         sess.dcx().fatal(format!("Rustle RV64G requires target feature {name}"));
                     }
@@ -53,12 +55,21 @@ inject(lib, anchor, """
         // Disabling C alone can leave the Zca integer subset enabled.
         for rust in ["zca", "c", "zba", "zbb", "zbc", "zbkb", "zbs", "zcb", "zfa", "zfh", "zfhmin", "zicond"] {
             let flag = &format!("has_{}", if rust == "c" { "zcd" } else { rust });
-            let enabled = sess.internal_target_features.contains(&Symbol::intern(rust));
+            let enabled = sess.internal_target_features.contains(&Symbol::intern(rust))
+                && !(rust == "c" && rustle_softfloat(sess));
             isa_builder.set(flag, if enabled { "true" } else { "false" }).unwrap();
         }
     }
 """ + anchor)
 
+# Keep the ABI separate from ISA extensions. A CPU with D may still use LP64.
+inject(src / "driver/aot.rs", "    module.rustle_large = large;", """
+    module.rustle_large = large;
+    module.rv64_lp64 = tcx.sess.target.arch == rustc_target::spec::Arch::RiscV64
+        && crate::rustle_softfloat(tcx.sess);""")
+inject(src / "unwind_module.rs", "    gnu_retain: bool,", """    gnu_retain: bool,
+    pub(crate) rv64_lp64: bool,""")
+inject(src / "unwind_module.rs", "gnu_retain: false,", "gnu_retain: false, rv64_lp64: false,")
 anchor = "        let mut product = self.module.finish();"
 inject(src / "unwind_module.rs", anchor, """
         // cranelift-object requires both Zca and Zcd to mark RVC, but Zca
@@ -68,6 +79,9 @@ inject(src / "unwind_module.rs", anchor, """
             && self.module.isa().isa_flags().iter()
                 .any(|f| f.name == "has_zca" && f.as_bool() == Some(true));
 """ + anchor + """
+        if self.rv64_lp64 && let cranelift_object::object::FileFlags::Elf { e_flags, .. } = &mut product.object.flags {
+            e_flags.0 &= !cranelift_object::object::elf::EF_RISCV_FLOAT_ABI;
+        }
         if rvc && let cranelift_object::object::FileFlags::Elf { e_flags, .. } = &mut product.object.flags {
             *e_flags |= cranelift_object::object::elf::EF_RISCV_RVC;
         }""")
@@ -107,3 +121,21 @@ inject(src / "abi/mod.rs", anchor, """
         return;
     }
 """ + anchor)
+
+# RV64IM lacks the A extension. Reject atomic IR even when a caller
+# bypasses core's target_has_atomic cfg via compiler intrinsics.
+anchor = "    fx.bcx.seal_all_blocks();"
+inject(src / "base.rs", anchor, anchor + """
+    if tcx.sess.target.arch == rustc_target::spec::Arch::RiscV64
+        && !tcx.sess.internal_target_features.contains(&rustc_span::Symbol::intern("a")) {
+        use cranelift_codegen::ir::Opcode;
+        let func = &fx.bcx.func;
+        for block in func.layout.blocks() {
+            for inst in func.layout.block_insts(block) {
+                if matches!(func.dfg.insts[inst].opcode(), Opcode::AtomicRmw | Opcode::AtomicCas
+                    | Opcode::AtomicLoad | Opcode::AtomicStore) {
+                    tcx.dcx().fatal("Rustle RV64 atomic instructions require target feature a");
+                }
+            }
+        }
+    }""")

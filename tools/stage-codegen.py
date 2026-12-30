@@ -445,6 +445,75 @@ replace(f, anchor, """            if param.rustle_vectorcall {
 
 """ + anchor)
 
+# Fuchsia reserves x18 on AArch64 and gp on RV64. Keep the shadow stack
+# policy on the frame so ordinary and tail epilogues agree, including
+# compiler-generated helpers. Neither register is allocatable by CLIF.
+f = "machinst/abi.rs"
+replace(f, "    rustle_winarm64_va: bool,", """    rustle_winarm64_va: bool,
+    rustle_shadow: bool,""")
+replace(f, "            rustle_winarm64_va: f.rustle_winarm64_va,", """            rustle_winarm64_va: f.rustle_winarm64_va,
+            rustle_shadow: isa.triple().operating_system == target_lexicon::OperatingSystem::Fuchsia,""")
+replace(f, "pub struct FrameLayout {", """pub struct FrameLayout {
+    /// Save and restore the link register using the Fuchsia shadow stack.
+    pub rustle_shadow: bool,""")
+replace(f, "        let mut frame_layout = frame_layout;", """        let mut frame_layout = frame_layout;
+        frame_layout.rustle_shadow = self.rustle_shadow;""")
+for arch in ("aarch64", "riscv64", "s390x", "x64", "pulley_shared"):
+    path = root / "src/isa" / arch / "abi.rs"
+    src = path.read_text()
+    anchor = "\n        FrameLayout {\n"
+    if not src.count(anchor):
+        raise SystemExit("Unexpected frame constructor for " + arch)
+    path.write_text(src.replace(anchor, anchor + "            rustle_shadow: false,\n"))
+
+f = "isa/aarch64/abi.rs"
+anchor = "            // stp fp (x29), lr (x30), [sp, #-16]!"
+replace(f, anchor, """            if frame_layout.rustle_shadow {
+                // str x30, [x18], #8
+                insts.push(Inst::Word4 { data: 0xf800865e });
+            }
+""" + anchor)
+anchor = ("        if call_conv == isa::CallConv::Tail && frame_layout.tail_args_size > 0 {"
+          if package["version"] == "0.135.0" else "        let callee_pop_size = match call_conv {")
+replace(f, anchor, """        if setup_frame && frame_layout.rustle_shadow {
+            // ldr x30, [x18, #-8]!
+            insts.push(Inst::Word4 { data: 0xf85f8e5e });
+        }
+
+""" + anchor)
+f = "isa/aarch64/inst/emit.rs"
+anchor = "    // Adjust SP to account for the possible over-allocation in the prologue."
+replace(f, anchor, """    if setup_area_size > 0 && state.frame_layout().rustle_shadow {
+        sink.put4(0xf85f8e5e);
+    }
+
+""" + anchor)
+
+f = "isa/riscv64/abi.rs"
+anchor = "            // add  sp,sp,-16    ;; alloc stack space for fp."
+replace(f, anchor, """            if frame_layout.rustle_shadow {
+                // addi gp,gp,8; sd ra,-8(gp)
+                for word in [0x00818193_u32, 0xfe11bc23] {
+                    insts.push(Inst::RawData { data: word.to_le_bytes().to_vec().into() });
+                }
+            }
+""" + anchor)
+anchor = "            insts.extend(Self::gen_sp_reg_adjust(16));"
+replace(f, anchor, anchor + """
+            if frame_layout.rustle_shadow {
+                // ld ra,-8(gp); addi gp,gp,-8
+                for word in [0xff81b083_u32, 0xff818193] {
+                    insts.push(Inst::RawData { data: word.to_le_bytes().to_vec().into() });
+                }
+            }""")
+f = "isa/riscv64/inst/emit.rs"
+anchor = "            AMode::SPOffset(sp_to_fp_offset),\n            I64,\n            MemFlagsData::trusted(),\n        )\n        .emit(sink, emit_info, state);"
+replace(f, anchor, anchor + """
+        if state.frame_layout().rustle_shadow {
+            sink.put4(0xff81b083);
+            sink.put4(0xff818193);
+        }""")
+
 # Apply TLS relaxation before cranelift-object interns relocation targets.
 # This avoids emitting an unused undefined __tls_get_addr symbol in every
 # object. Work in a private copy just like the code emitter above.

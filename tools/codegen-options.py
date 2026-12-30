@@ -36,6 +36,14 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
         // Standalone LSan interposes the allocator without per-access IR
         // instrumentation. rustc uses -nodefaultlibs, so -fsanitize=leak
         // alone can silently omit the runtime. Require it before libc.
+        let fuchsia_scs = matches!(sess.opts.target_triple.to_string().as_str(),
+            "aarch64-unknown-fuchsia" | "riscv64gc-unknown-fuchsia")
+            && sess.sanitizers() == rustc_target::spec::SanitizerSet::SHADOWCALLSTACK;
+        if fuchsia_scs && (sess.panic_strategy().unwinds()
+            || !z.sanitizer_ignorelist.is_empty() || !z.sanitizer_recover.is_empty())
+        {
+            sess.dcx().fatal("Fuchsia shadow call stack requires panic=abort without sanitizer overrides");
+        }
         let system_lsan = sess.sanitizers() == rustc_target::spec::SanitizerSet::LEAK
             && sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
             && z.external_clangrt
@@ -55,7 +63,7 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
             (cg.profile_sample_use.is_some(), "-Cprofile-sample-use"),
             (cg.linker_plugin_lto.enabled(), "-Clinker-plugin-lto"),
             (!cg.passes.is_empty(), "-Cpasses"),
-            (!sess.sanitizers().is_empty() && !system_lsan, "-Zsanitizer"),
+            (!sess.sanitizers().is_empty() && !fuchsia_scs && !system_lsan, "-Zsanitizer"),
             // Standalone liblsan does not consume compiler-side ignorelists
             // or instrument recoverable accesses.
             (system_lsan && !z.sanitizer_ignorelist.is_empty(), "-Zsanitizer-ignorelist"),
@@ -177,7 +185,12 @@ path.write_text(text.replace(anchor, anchor + """
         {
             tcx.dcx().fatal("OpenMP Host requires a dynamically linked executable");
         }
-        if !tcx.sess.sanitizers().is_empty()
+        if tcx.sess.sanitizers() == rustc_target::spec::SanitizerSet::SHADOWCALLSTACK
+            && self.config.as_ref().unwrap().jit_mode
+        {
+            tcx.dcx().fatal("Fuchsia shadow call stack requires ahead-of-time code generation");
+        }
+        if tcx.sess.sanitizers() == rustc_target::spec::SanitizerSet::LEAK
             && (self.config.as_ref().unwrap().jit_mode
                 || !tcx.crate_types().iter().all(|t| matches!(
                     t, rustc_structures::CrateType::Executable | rustc_structures::CrateType::Rlib

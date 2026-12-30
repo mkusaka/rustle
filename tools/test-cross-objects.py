@@ -44,7 +44,9 @@ check("x86_64-pc-cygwin", ("coff", "6486"))
 for features, flags in (("+c", 5), ("-c", 5), ("-c,-zca", 4)):
     check("riscv64gc-unknown-linux-gnu", ("elf", 2, 1, 0, 0, 243, flags),
           "-Ctarget-feature=" + features)
-check("riscv64imac-unknown-none-elf", b"LP64D calling convention")
+check("riscv64im-unknown-none-elf", ("elf", 2, 1, 0, 0, 243, 0))
+for os_name in ("none", "nuttx"):
+    check(f"riscv64imac-unknown-{os_name}-elf", ("elf", 2, 1, 0, 0, 243, 1))
 check("aarch64-unknown-linux-gnu_ilp32", b"cannot emit AArch64 ILP32")
 check("aarch64_be-unknown-linux-gnu", b"cannot emit big-endian AArch64")
 check("aarch64-unknown-none-softfloat", ("elf", 2, 1, 0, 0, 183, 0))
@@ -59,7 +61,8 @@ check("riscv64gc-unknown-managarm-mlibc", ("elf", 2, 1, 0, 0, 243, 5))
 check("x86_64-fortanix-unknown-sgx", b"SGX LVI hardening")
 for target in ("x86_64-unknown-uefi", "x86_64-unknown-none",
                "aarch64-unknown-none-softfloat", "aarch64v8r-unknown-none-softfloat",
-               "s390x-unknown-none-softfloat"):
+               "riscv64im-unknown-none-elf", "riscv64imac-unknown-none-elf",
+               "riscv64imac-unknown-nuttx-elf", "s390x-unknown-none-softfloat"):
     check(target, b"soft-float signatures", source=matrix["SOURCE"] + b"""
 #[unsafe(no_mangle)] pub extern "C" fn second(_a: f64, b: f64) -> f64 { b }
 """)
@@ -206,3 +209,20 @@ for cpu, override, expected in (("generic-rv64", "", False), ("sifive-p550", "",
     data = check(rv64, ("elf", 2, 1, 0, 0, 243, 5), *flags, source=rv_source)
     if has_clz(data) != expected:
         raise SystemExit(f"Unexpected RV64 clz selection for {cpu} {override}")
+
+# A non-leaf call must save and reload the protected return address.
+nested = matrix["SOURCE"] + b"""
+unsafe extern "C" { fn checkpoint(); }
+#[unsafe(no_mangle)] pub unsafe extern "C" fn outer() { unsafe { checkpoint() } }
+"""
+for arch, machine, flags, push, pop in (
+    ("aarch64", 183, 0, "5e8600f8", "5e8e5ff8"),
+    ("riscv64gc", 243, 5, "9381810023bc11fe", "83b081ff938181ff"),
+):
+    signature = ("elf", 2, 1, 0, 0, machine, flags)
+    target = f"{arch}-unknown-fuchsia"
+    protected = check(target, signature, source=nested)
+    plain = check(f"{arch}-unknown-linux-gnu", signature, source=nested)
+    for opcode in (bytes.fromhex(push), bytes.fromhex(pop)):
+        assert opcode in protected and opcode not in plain, (arch, opcode.hex())
+    check(target, b"Fuchsia shadow call stack requires panic=abort", "-Cpanic=unwind")

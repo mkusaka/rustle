@@ -26,6 +26,9 @@ after("lib.rs", "        let target_features = match sess.target.arch {", """
 after("lib.rs", "use rustc_target::spec::{Arch, CfgAbi, Env, Os};", """
 
 fn rustle_softfloat(sess: &EarlySession) -> bool {
+    if sess.target.arch == Arch::RiscV64 {
+        return sess.target.llvm_abiname == rustc_target::spec::LlvmAbi::Lp64;
+    }
     matches!(sess.target.arch, Arch::X86_64 | Arch::AArch64 | Arch::S390x)
         && sess.target.rustc_abi == Some(rustc_target::spec::RustcAbi::Softfloat)
 }

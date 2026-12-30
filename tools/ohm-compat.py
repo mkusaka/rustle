@@ -43,6 +43,7 @@ def sections(source):
                         product.object.add_symbol_bss(symbol, section, *size as u64, align);
                     }""")
     source = replace(source, "e_flags: elf::FileFlags(0)", "e_flags: 0")
+    source = replace(source, "e_flags.0 &=", "*e_flags &=")
     for flag in ("SHF_GROUP", "SHF_LINK_ORDER"):
         source = replace(source, f"*sh_flags |= elf::{flag};", f"*sh_flags |= u64::from(elf::{flag});")
     return source

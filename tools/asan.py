@@ -27,6 +27,8 @@ address = """
             && !cg.target_feature.split(',').any(|f| f == "+crt-static");
 """
 text = text.replace(gate, gate + address)
+if text.count("!system_lsan,") != 1:
+    raise SystemExit("Unexpected sanitizer selection gate")
 text = text.replace("!system_lsan,", "!system_lsan && !system_asan,")
 text = text.replace("(system_lsan && !z.sanitizer_", "((system_asan || system_lsan) && !z.sanitizer_")
 recover = "(system_asan || system_lsan) && !z.sanitizer_recover.is_empty()"

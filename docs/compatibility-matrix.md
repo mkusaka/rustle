@@ -34,7 +34,7 @@ survey is diagnostic. It records failures, timeouts and compiler crashes
 separately. A failed control takes precedence over the candidate result.
 
 The survey on nightly-2026-11-13 after the object fixes produced
-107 matching headers, 227 candidate failures and two control failures
+112 matching headers, 222 candidate failures and two control failures
 (`amdgcn-amd-amdhsa` and `avr-none`) across 336 built-in targets.
 No compiler crashed on this fixture. Both the input and the counts are
 specific to this probe. It uses `no_core` and aborting panics. No target
@@ -47,10 +47,10 @@ Mach-O deployment targets the probe normalizes legacy minimum-version
 commands and LC_BUILD_VERSION to the same platform and version. The staged compiler also runs
 `tools/test-cross-objects.py` without an LLVM control. It checks explicit
 expected headers and rejection of incompatible requests, including
-RISC-V without LP64D, big-endian AArch64 and AArch64 ILP32.
+RISC-V soft-float signatures, big-endian AArch64 and AArch64 ILP32.
 
 
-The 227 candidate failures break down by first diagnostic as follows.
+The 222 candidate failures break down by first diagnostic as follows.
 A target can have further problems behind that diagnostic.
 
 | Diagnostic group | Targets |
@@ -58,9 +58,8 @@ A target can have further problems behind that diagnostic.
 | Cranelift ISA unavailable | 129 |
 | Required ABI feature missing | 62 |
 | Target triple unrecognized | 20 |
-| Required sanitizer unsupported | 4 |
+| Required sanitizer unsupported | 2 |
 | Big-endian AArch64 | 5 |
-| RISC-V ABI other than LP64D | 3 |
 | AArch64 ILP32 | 2 |
 | SGX hardening unavailable | 1 |
 | x86-64 x32 ABI | 1 |
@@ -70,6 +69,16 @@ LVI mitigations. On x86-64, s390x and AArch64 soft-float targets an integer
 identity function can compile, but floating-point and SIMD signatures or
 intermediate values can require the wrong registers. Rustle rejects
 those cases. These checks do not inspect instructions inside assembly.
+
+### Fuchsia return addresses
+
+`tools/test-aarch64-fuchsia-shadow.py` runs nested calls on AArch64 and
+RV64 with Rustle and LLVM objects in each caller and callee position at
+O0 and O3. It checks the protected return addresses, nesting depth, result
+and restoration of x18 or gp. These tests use freestanding objects and
+a Linux exit syscall under QEMU. They do not exercise a Fuchsia runtime.
+The supported configuration uses aborting panics and the default shadow
+call stack without sanitizer recovery or ignore lists.
 
 ### Conditional compilation
 
@@ -237,8 +246,16 @@ and matched the pinned compiler for the mapped subset of extensions
 (zba, zbb, zbc, zbkb, zbs, zcb, zfa, zfh, zfhmin and zicond). The
 standalone test inspects the generated instruction stream for Zbb
 `clz` with generic-rv64 and sifive-p550, including explicit feature
-overrides. The backend still requires RV64G and LP64D. These probes
-do not exercise vector extensions, target libraries or hardware.
+overrides. Floating-point calls still require RV64G and LP64D.
+
+For integer-only LP64, `tools/test-riscv64-lp64.py` runs RV64IM and
+RV64IMAC bare-metal objects and RV64IMAC NuttX objects on a QEMU
+SiFive E51 CPU model. A ten-argument call returns the final stack argument
+in 24 caller/callee, target and optimization combinations. The RV64IM
+runs disable A and C. Rustle rejects floating-point and vector IR and
+rejects atomic memory instructions when A is absent. These tests use
+a freestanding entry point and the Linux exit syscall. They do not
+exercise target libraries or the NuttX runtime.
 
 ### Compiler declarations and gate probes
 
@@ -473,18 +490,19 @@ flags remain unverified.
 ### x86-64 SIMD arguments
 
 `python3 tools/test-win64-simd.py "$root/bin/rustc" "$plugin"` compares
-MSVC, GNU and GNU-LLVM objects under Unicorn. The harness passes 12 vector
-shapes and two scalar float types in seven argument positions through C,
-win64 and vectorcall functions. It checks register and stack placement,
-symbol decoration, alignment, payload bits and nonvolatile registers
-across 2,286 calls between compilers and 1,143 LLVM controls. The additional
-six integer vector shapes have three, five, six or seven lanes. Checks
-include returns in three registers, hidden result pointers and a trailing
-double argument. Vectors larger than 16 bytes need separate coverage.
+MSVC, GNU and GNU-LLVM Windows objects and SysV objects from Linux,
+Darwin and FreeBSD under Unicorn. Across 17 target and ABI combinations,
+the harness checks 4,984 mixed calls and 2,492 LLVM controls. It exercises
+register and stack placement, symbol decoration, payload bits, hidden
+return pointers, alignment and nonvolatile registers. Single-lane cases
+include signed and unsigned 64- and 128-bit integers, f16 and f128. Half vectors with one through eight lanes
+exercise Windows spill slots and register placement. Direct
+integer vectors and records containing a vector can use different register
+banks even when they have identical sizes.
 
-The same harness exercises the six additional shapes on Linux, Darwin
-and FreeBSD. C and sysv64 calls run on all three, plus win64 and
-vectorcall on Linux. These add 464 mixed calls and 232 LLVM controls.
+On x86-64 Linux, `tools/test-big-simd-interop.py` links separate caller
+and callee objects in both directions at O0 and O3. These tests cover
+specific vector shapes and calling conventions.
 
 ### Windows x64 frame recovery
 
