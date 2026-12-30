@@ -342,7 +342,6 @@ fn check_driver_flags<'a>(
         kinds.dedup();
         Some(kinds)
     };
-    let mcount = has("(rustle-mcount-v1)");
     let validate_target = || -> Result<Option<&'a str>> {
         let value = option(flags, "--target")?;
         if value.is_some_and(|t| {
@@ -359,6 +358,8 @@ fn check_driver_flags<'a>(
         None
     };
     let target = option(flags, "--target")?;
+    let arm = target.unwrap_or(TARGET) == crate::ARM64;
+    let mcount = has("(rustle-mcount-v1)") && (!arm || has("(rustle-aarch64-mcount-v1)"));
     let linker = target_linker(target);
     // Host build scripts and older Cranelift plugins can bypass the hosted
     // backend. Apply the last debug setting and keep metadata checks usable.
@@ -522,7 +523,7 @@ fn check_driver_flags<'a>(
             && key == "instrument-mcount"
             && matches!(setting, "fentry" | "fentry-record" | "fentry-nop-record")
         {
-            if setting == "fentry" && has("(rustle-fentry-v1)") {
+            if !arm && setting == "fentry" && has("(rustle-fentry-v1)") {
                 continue;
             }
             return Err("Cranelift does not support this fentry mode. Use -Zinstrument-mcount=yes for ordinary mcount.".into());
@@ -589,6 +590,7 @@ fn check_driver_flags<'a>(
                 !disabled
                     && setting != "never"
                     && (!has("(rustle-xray-entry-v1)")
+                        || (arm && !has("(rustle-aarch64-xray-v1)"))
                         || !xray_mode(
                             setting,
                             has("(rustle-xray-filter-v1)"),
@@ -672,8 +674,7 @@ fn check_driver_flags<'a>(
     }
     // Older backends advertise the x86 TLS models even for cross targets.
     // Both dynamic models use TLSDESC on AArch64.
-    let arm_tls = target.unwrap_or(TARGET) == crate::ARM64;
-    let exec_marker = if arm_tls {
+    let exec_marker = if arm {
         "(rustle-aarch64-tls-exec-v1)"
     } else {
         "(rustle-tls-exec-v1)"
@@ -681,7 +682,7 @@ fn check_driver_flags<'a>(
     match tls_model {
         "global-dynamic" => {}
         "local-dynamic" if has("(rustle-tls-ld-v1)") => {}
-        "emulated" if !arm_tls && has("(rustle-emutls-v1)") => {}
+        "emulated" if !arm && has("(rustle-emutls-v1)") => {}
         "initial-exec" | "local-exec" if has(exec_marker) => {}
         _ => return Err("Unsupported TLS model for this Cranelift backend".into()),
     }
@@ -1045,6 +1046,32 @@ mod tests {
             assert_eq!(super::check_flags(&flags, false, &current).is_ok(), ok);
             assert!(super::check_flags(&flags, false, older).is_err());
         }
+    }
+
+    #[test]
+    fn arm_xray_requires_arm_backend_support() {
+        let older = "Cranelift version: test (rustle-xray-entry-v1) (rustle-xray-exit-v1)";
+        let current = format!("{older} (rustle-aarch64-xray-v1)");
+        let flags = [
+            format!("--target={}", crate::ARM64),
+            "-Zinstrument-xray=always".to_string(),
+        ];
+        assert!(super::check_flags(&flags, false, older).is_err());
+        assert!(super::check_flags(&flags, false, &current).is_ok());
+    }
+
+    #[test]
+    fn arm_mcount_checks_backend_and_rejects_fentry() {
+        let old = "Cranelift version: test (rustle-mcount-v1) (rustle-fentry-v1)";
+        let new = format!("{old} (rustle-aarch64-mcount-v1)");
+        let mut flags = [
+            format!("--target={}", crate::ARM64),
+            "-Zinstrument-mcount=yes".to_string(),
+        ];
+        assert!(super::check_flags(&flags, false, old).is_err());
+        assert!(super::check_flags(&flags, false, &new).is_ok());
+        flags[1] = "-Zinstrument-mcount=fentry".to_string();
+        assert!(super::check_flags(&flags, false, &new).is_err());
     }
 
     #[test]

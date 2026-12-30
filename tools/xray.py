@@ -37,10 +37,18 @@ def entry_names(binary):
             raise ValueError(f"{tool} could not read the XRay ELF or its entry map")
         return result.stdout.splitlines()
 
+    # Cross objdump can report only "elf64-little". Read e_machine
+    # directly and require an executable or PIE in a supported ABI.
+    with binary.open("rb") as source:
+        header = source.read(20)
+    if len(header) != 20 or header[:7] != b"\x7fELF\x02\x01\x01":
+        raise ValueError("Expected a little-endian ELF64 executable")
+    kind, machine = struct.unpack_from("<HH", header, 16)
+    if kind not in (2, 3) or machine not in (62, 183):
+        raise ValueError("Expected an x86-64 or AArch64 ELF executable")
+    arm = machine == 183
     # GNU objdump -s emits 16 bytes per row in four groups of four.
     dump = lines("objdump", "-s", "-j", "xray_instr_map")
-    if not any(row.endswith("file format elf64-x86-64") for row in dump):
-        raise ValueError("Expected a GNU x86-64 ELF executable")
     data = bytearray()
     base = None
     for row in dump[dump.index("Contents of section xray_instr_map:") + 1:]:
@@ -62,8 +70,9 @@ def entry_names(binary):
         pc = pos + offset
         kind = flags[0]
         owner = pos + 8 + function
-        if (pc % 2 or pc in entries or kind > 2 or owner % 2 or not 0 < owner <= pc
-                or (not kind and pc - owner > 260) or flags[1:] != bytes([1, 2]) + bytes(13)):
+        alignment = 4 if arm else 2
+        if (pc % alignment or pc in entries or kind > 2 or owner % alignment or not 0 < owner <= pc
+                or (not kind and pc - owner > (0 if arm else 260)) or flags[1:] != bytes([1, 2]) + bytes(13)):
             raise ValueError("Invalid or unsupported XRay v2 entry map")
         entries[pc] = (owner, ("entry", "return", "tail")[kind])
 
@@ -73,6 +82,8 @@ def entry_names(binary):
         fields = row.split(None, 2)
         if len(fields) == 3 and fields[1] in ("t", "T", "w", "W"):
             pc = int(fields[0], 16)
+            if arm and fields[2].split(".", 1)[0] in ("$x", "$d"):
+                continue  # AArch64 mapping symbols can alias a function start.
             if pc in owners:
                 names.setdefault(pc, fields[2])
     if not names:

@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 
 path = Path(sys.argv[1]) / "src/lib.rs"
-text = path.read_text().replace("Cranelift version: {}", "Cranelift version: {} (rustle-lsan-v1) (rustle-offload-test-v1) (rustle-offload-elf-v1) (rustle-autodiff-forward-v1) (rustle-autodiff-nott-v1) (rustle-autodiff-nopostopt-v1) (rustle-autodiff-reverse-v1) (rustle-remark-v1) (rustle-xray-entry-v1) (rustle-xray-filter-v1) (rustle-xray-exit-v1) (rustle-xray-skip-entry-v1) (rustle-xray-select-v1) (rustle-xray-mcount-v1) (rustle-xray-thunk-v1)")
+text = path.read_text().replace("Cranelift version: {}", "Cranelift version: {} (rustle-lsan-v1) (rustle-offload-test-v1) (rustle-offload-elf-v1) (rustle-autodiff-forward-v1) (rustle-autodiff-nott-v1) (rustle-autodiff-nopostopt-v1) (rustle-autodiff-reverse-v1) (rustle-remark-v1) (rustle-xray-entry-v1) (rustle-xray-filter-v1) (rustle-xray-exit-v1) (rustle-xray-skip-entry-v1) (rustle-xray-select-v1) (rustle-xray-mcount-v1) (rustle-xray-thunk-v1) (rustle-aarch64-xray-v1)")
 anchor = "        // Set `config` if not already set."
 if text.count(anchor) != 1:
     raise SystemExit("Cranelift backend init changed")
@@ -70,7 +70,8 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
             (system_lsan && !z.sanitizer_recover.is_empty(), "-Zsanitizer-recover"),
             (z.instrument_xray.as_ref().is_some_and(|x| !x.never && !(
                 !(x.skip_entry && x.skip_exit)
-                && sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
+                && matches!(sess.opts.target_triple.to_string().as_str(),
+                    "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu")
             )), "-Zinstrument-xray"),
             (z.thinlto == Some(true), "-Zthinlto"),
             (z.dylib_lto, "-Zdylib-lto"),

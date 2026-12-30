@@ -1,0 +1,31 @@
+"""Exercise native and cross-target ARM64 instrumentation checks in the Python CLI."""
+from pathlib import Path
+import runpy
+import unittest
+from unittest.mock import patch
+
+CLI = runpy.run_path(str(Path(__file__).resolve().parents[1] / "bin/rustle-cli.py"))
+ARM = "aarch64-unknown-linux-gnu"
+X86 = "x86_64-unknown-linux-gnu"
+
+
+class ArmInstrumentation(unittest.TestCase):
+    def test_host_and_target_require_exact_arm_markers(self):
+        check = CLI["check_clif_flags"]
+        legacy = ("Cranelift version: test (rustle-xray-entry-v1) (rustle-xray-exit-v1)"
+                  " (rustle-mcount-v1) (rustle-fentry-v1)")
+        for feature in ("xray", "mcount"):
+            marker = f" (rustle-aarch64-{feature}-v1)"
+            flag = "-Zinstrument-" + ("xray=always" if feature == "xray" else "mcount=yes")
+            for host, prefix in ((ARM, []), (X86, ["--target", ARM])):
+                with patch.dict(check.__globals__, TARGET=host), self.subTest(feature=feature, host=host):
+                    for version in (legacy, legacy + marker + "-suffix"):
+                        with self.assertRaises(CLI["Error"]):
+                            check([*prefix, flag], {"RUSTLE_CLIF_VERSION": version})
+                    env = {"RUSTLE_CLIF_VERSION": legacy + marker}
+                    check([*prefix, flag], env)
+                    if feature == "mcount":
+                        with self.assertRaisesRegex(CLI["Error"], "fentry"):
+                            check([*prefix, "-Zinstrument-mcount=fentry"], env)
+            with patch.dict(check.__globals__, TARGET=X86):
+                check([flag], {"RUSTLE_CLIF_VERSION": legacy})

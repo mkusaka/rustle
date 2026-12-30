@@ -1,4 +1,4 @@
-"""Emit ELF entry pads on GNU/Linux x86-64, after stack-sizes.py."""
+"""Emit ELF entry pads and XRay sleds on GNU/Linux, after stack-sizes.py."""
 from pathlib import Path
 import sys
 
@@ -74,12 +74,19 @@ replace(driver, anchor, """                let xray = tcx.sess.opts.unstable_opt
                              rustc_session::config::InstrumentMcount::Fentry(_))
                         && !matches!(attrs.instrument_fn, Some(rustc_attr_ir::InstrumentFnAttr::Off)),
                 );
+                // Keep the x86-only patchable-function-entry, FENTRY and
+                // control-flow protection options behind rustle_can_pad.
+                let arm_xray = xray && attrs.patchable_function_entry.is_none()
+                    && tcx.sess.opts.target_triple.to_string() == "aarch64-unknown-linux-gnu";
+                if arm_xray && let Some(pad) = &mut entry_pad {
+                    pad.arm64 = true;
+                }
                 if let Some(align) = attrs.alignment
-                    && align.bytes() > 1 && crate::rustle_can_pad(tcx.sess)
+                    && align.bytes() > 1 && (arm_xray || crate::rustle_can_pad(tcx.sess))
                 {
                     entry_pad.get_or_insert_with(Default::default).alignment = align.bytes() as u32;
                 }
-                if entry_pad.is_some() && !crate::rustle_can_pad(tcx.sess) {
+                if entry_pad.is_some() && !arm_xray && !crate::rustle_can_pad(tcx.sess) {
                     tcx.dcx().fatal("patchable entries require x86-64 GNU/Linux code generation");
                 }
 """ + anchor)

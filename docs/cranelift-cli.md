@@ -128,7 +128,7 @@ for `catch_unwind` and cleanup during panic.
 | Native function tracing | [Entry, return and tail events](#native-function-tracing) on matching staged compilers |
 | Native function, line, branch and condition coverage | [LCOV and source-span JSON](#native-source-coverage) with a matching portable host |
 | `-Cremark=clif-branch` or `-Cremark=all` | Report folded zero comparisons and known branches with source locations on the staged compiler. Other pass names are rejected. Quick is disabled for these requests. |
-| XRay sleds | [Forced entry, return and tail events](#xray-entry-sleds) with a matching x86-64 GNU/Linux host |
+| XRay sleds | [Forced entry, return and tail events](#xray-entry-sleds) on x86-64 and AArch64 GNU/Linux |
 | LLVM coverage, LLVM profiles, other XRay modes and other sanitizers | Rejected to avoid silently omitting instrumentation |
 | Other compiler backends, custom linker selection or direct `--sysroot` flags | Rejected. Use `RUSTLE_SYSROOT` for a matching Rustle sysroot. |
 | Watch, nextest run and list, optional Rattle daemon | Supported with the native CLI |
@@ -1062,6 +1062,14 @@ nine NOPs before the final branch. The version 2 map uses kind 1 for
 returns and kind 2 for tail transfers. Self-recursion lowered to a loop
 stays inside the function. Unwinding can bypass the return sled.
 
+On AArch64 GNU/Linux, use a backend advertising `(rustle-aarch64-xray-v1)`.
+Each sled is a 32-byte sequence consisting of a branch over seven NOPs,
+at the entry or immediately before a return or tail branch. The same
+three map kinds, compiler modes and trace formats apply. Activation
+requires the event handler to be in range of a direct BL instruction
+(±128 MiB). The x86-specific combinations with patchable function entry,
+FENTRY, CET and return thunks do not apply to AArch64.
+
 For exits alone, use `-Zinstrument-xray=always,skip-entry` with a
 backend advertising `(rustle-xray-skip-entry-v1)`. The reader resolves
 each return or tail event using the function address in its own map
@@ -1114,7 +1122,8 @@ each sled's function and event category from the executable. To include
 unwind events, use the native trace runner above.
 
 Tracing starts in glibc preinit for the main executable only. It needs
-a single thread at startup, readable `/proc/self/task`, 4 KiB pages and
+a single thread at startup, readable `/proc/self/task`, supported page sizes
+(4 KiB on x86-64 and 4, 16 or 64 KiB on AArch64) and
 permission to change sled pages from RX to RW and back before constructors
 run. It never requests RWX. Missing or invalid maps, denied activation,
 existing output or a failed event write cause exit status 125. Leave
@@ -1135,6 +1144,12 @@ VCode before binary emission, so functions near the threshold can differ
 from LLVM builds. A wide ABI wrapper follows its private body's selection.
 `#[instrument_fn = "on"]` forces selection. Skipping both event types and
 using JIT remain unsupported.
+
+On AArch64 GNU/Linux, `-Zinstrument-mcount=yes` requires a backend
+advertising `(rustle-aarch64-mcount-v1)`. It passes the caller return
+address in x0 to glibc's `_mcount`. GNU gprof records calls to MIR
+functions unless excluded with `#[instrument_fn = "off"]`. Naked
+functions keep their own entry sequence. FENTRY remains x86-64 only.
 
 With `(rustle-xray-mcount-v1)`, XRay can run alongside ordinary GNU
 `-Zinstrument-mcount=yes` or `-Zinstrument-mcount=fentry`. The XRay entry

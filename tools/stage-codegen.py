@@ -206,7 +206,7 @@ replace(f, """            &UnwindInst::PushFrameRegs { .. } => {
 # instruction scanning, placeholder relocations or post-layout insertion.
 f = "machinst/buffer.rs"
 field = """
-    /// Whether the x64 function met its XRay selection criteria.
+    /// Whether the function met its XRay selection criteria.
     pub rustle_xray_selected: bool,
     /// Byte offset and XRay v2 kind for each emitted exit sled.
     pub rustle_xray: Vec<(u32, u8)>,
@@ -312,13 +312,46 @@ replace(f, anchor, anchor.replace("let emit_info", "let mut emit_info") + """
         emit_info.rustle_xray_exit = func.rustle_xray_exit;
         emit_info.rustle_return = func.rustle_return;
         emit_info.rustle_indirect = func.rustle_indirect;""")
-anchor = "        let vcode = self.compile_vcode(func, domtree, regalloc_ctx, ctrl_plane)?;"
-replace(f, anchor, anchor.replace("let vcode", "let mut vcode") + """
+# AArch64 XRay v2 uses a branch over seven NOPs for all three kinds.
+# Emit exit sleds before the actual branch so branch ranges, stack maps,
+# debug locations and unwind data include the 32 bytes. RET plus its sled
+# is 36 bytes, within Inst::worst_case_size (44).
+f = "isa/aarch64/inst/emit.rs"
+replace(f, "pub struct EmitInfo {", "pub struct EmitInfo {\n    pub(crate) rustle_xray_exit: bool,")
+replace(f, "Self { flags, isa_flags }", "Self { flags, isa_flags, rustle_xray_exit: false }")
+anchor = "impl EmitInfo {"
+replace(f, anchor, anchor + """
+    fn rustle_exit(&self, sink: &mut MachBuffer<Inst>, kind: u8) {
+        if self.rustle_xray_exit {
+            let offset = sink.cur_offset();
+            sink.rustle_xray.push((offset, kind));
+            sink.put4(0x14000008);
+            for _ in 0..7 {
+                sink.put4(0xd503201f);
+            }
+        }
+    }
+""")
+anchor = "            &Inst::Ret {} => {"
+replace(f, anchor, anchor + "\n                emit_info.rustle_exit(sink, 1);")
+# The hint form recursively emits Ret. The combined RETAA/RETAB form does not.
+anchor = "                    sink.put4(0xd65f0bff | (op2 << 9));"
+replace(f, anchor, "                    emit_info.rustle_exit(sink, 1);\n" + anchor)
+for call in ("ReturnCall", "ReturnCallInd"):
+    anchor = ("            &Inst::" + call + " { ref info } => {\n"
+              "                emit_return_call_common_sequence(sink, emit_info, state, info);")
+    replace(f, anchor, anchor + "\n                emit_info.rustle_exit(sink, 2);")
+f = "isa/aarch64/mod.rs"
+anchor = "        let emit_info = EmitInfo::new(self.flags.clone(), self.isa_flags.clone());"
+replace(f, anchor, anchor.replace("let emit_info", "let mut emit_info") +
+        "\n        emit_info.rustle_xray_exit = func.rustle_xray_exit;")
+
+selection = """
         // Count target instructions, never bytes or MIR statements. The
         // dominator tree belongs to the optimized graph lowered above.
         let selected = func.rustle_xray_filter.is_none_or(|(threshold, ignore_loops)| {
             if threshold == usize::MAX {
-                return false; // XRay's disabled threshold sentinel on x86-64.
+                return false; // XRay's disabled threshold sentinel.
             }
             // Args, DummyUse and Unwind describe allocation or metadata.
             // Rets represents the real epilogue return. Each RetCall
@@ -339,9 +372,13 @@ replace(f, anchor, anchor.replace("let vcode", "let mut vcode") + """
             loops.compute(func, &cfg, domtree);
             loops.loops().next().is_some()
         });
-        vcode.emit_info.rustle_xray_exit &= selected;""")
-replace(f, "        let buffer = emit_result.buffer;", """        let mut buffer = emit_result.buffer;
+        vcode.emit_info.rustle_xray_exit &= selected;"""
+for f in ("isa/x64/mod.rs", "isa/aarch64/mod.rs"):
+    anchor = "        let vcode = self.compile_vcode(func, domtree, regalloc_ctx, ctrl_plane)?;"
+    replace(f, anchor, anchor.replace("let vcode", "let mut vcode") + selection)
+    replace(f, "        let buffer = emit_result.buffer;", """        let mut buffer = emit_result.buffer;
         buffer.rustle_xray_selected = selected;""")
+
 # Use an actual direct jump with a relocation while the machine-code buffer
 # is open. Branch layout, unwind records and debug offsets see its real size.
 f = "isa/x64/inst/emit.rs"

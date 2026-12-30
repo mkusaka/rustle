@@ -259,7 +259,14 @@ counts for a function called 500 times, native trace callbacks for each
 entry and return, and two opposing training workloads. It inspects
 the branch instruction and reruns both paths in each profile-guided
 executable. It runs natively or with the GNU cross toolchain and QEMU.
-Patchable XRay sleds and the sled decoder remain x86-64 specific.
+The separate `tools/test-aarch64-xray.py` probe checks ELF v2 XRay
+entry, return and tail sleds in four modes, including a combined run
+with GNU mcount. It checks compact and timed traces, GNU build IDs,
+register and stack arguments and a large indirect result. Under QEMU the probe supplies a guest task
+directory because procfs also lists emulator threads. It also checks
+rejection of a second task. Native runs use the real procfs.
+`tools/test-aarch64-mcount.py` checks call counts and exclusions with
+glibc and GNU gprof at optimization levels 0 and 3.
 
 ### AArch64 CPU selection
 

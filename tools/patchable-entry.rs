@@ -1,6 +1,7 @@
 #[derive(Default)]
 pub(crate) struct EntryPad {
     pub(crate) alignment: u32,
+    pub(crate) arm64: bool,
     ibt: bool,
     prefix: u8,
     entry: u8,
@@ -44,6 +45,7 @@ impl EntryPad {
         }
         (prefix != 0 || entry != 0 || xray || xray_exit || fentry || ibt).then_some(Self {
             alignment: 0,
+            arm64: false,
             ibt,
             prefix,
             entry,
@@ -186,6 +188,9 @@ impl EntryPad {
     }
 
     fn entry_size(&self) -> u32 {
+        if self.arm64 {
+            return if self.xray { 32 } else { 0 };
+        }
         // A pre-prologue hook needs five bytes in addition to the sled.
         // Round the NOP count independently so odd pads cannot overlap it.
         let nops = if self.xray || self.xray_exit { self.sled_gap() } else { u32::from(self.entry) };
@@ -235,7 +240,16 @@ impl EntryPad {
             let entry = if traced || aligned { public as usize } else { (self.body - self.entry_size()) as usize };
             bytes[entry..entry + 4].copy_from_slice(&ENDBR64);
         }
-        if self.xray {
+        if self.arm64 {
+            // AArch64 XRay sleds are eight instructions. The unpatched
+            // entry jumps over seven NOPs to the original prologue.
+            for word in bytes.chunks_exact_mut(4) {
+                word.copy_from_slice(&0xd503201fu32.to_le_bytes());
+            }
+            if self.xray {
+                bytes[..4].copy_from_slice(&0x14000008u32.to_le_bytes());
+            }
+        } else if self.xray {
             // Put alignment padding *after* the eleven-byte sled. If a
             // constant pool needs 16-byte alignment, beginning the sled
             // twelve bytes before the body would misalign the public symbol.
@@ -365,7 +379,9 @@ impl EntryPad {
                     offset: (index / 2 * 32 + index % 2 * 8) as u64,
                     symbol: text,
                     addend: i64::try_from(target).unwrap(),
-                    flags: RelocationFlags::Elf { r_type: elf::R_X86_64_PC64 },
+                    flags: RelocationFlags::Elf {
+                        r_type: if self.arm64 { elf::R_AARCH64_PREL64 } else { elf::R_X86_64_PC64 },
+                    },
                 }).unwrap();
             }
         }

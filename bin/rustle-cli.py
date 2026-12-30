@@ -427,7 +427,8 @@ def supported_xray(setting, filters, exits, skip_entry, select):
 def check_clif_flags(flags, env, *, rustdoc=False):
     line = clif_version_line(env.get("RUSTLE_CLIF_VERSION", ""))
     markers = line.split()
-    mcount = "(rustle-mcount-v1)" in markers
+    arm = (option(flags, "--target") or TARGET) == "aarch64-unknown-linux-gnu"
+    mcount = "(rustle-mcount-v1)" in markers and (not arm or "(rustle-aarch64-mcount-v1)" in markers)
     # Cargo passes the profile LTO setting to rustdoc --test without
     # --emit. Its doctest programs still require an executable link.
     emit = option(flags, "--emit")
@@ -514,7 +515,7 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                 continue
         if (mcount and key == "instrument-mcount"
                 and setting in ("fentry", "fentry-record", "fentry-nop-record")):
-            if setting == "fentry" and "(rustle-fentry-v1)" in markers:
+            if not arm and setting == "fentry" and "(rustle-fentry-v1)" in markers:
                 continue
             raise Error("Cranelift does not support this fentry mode. Use -Zinstrument-mcount=yes for ordinary mcount.")
         disabled = setting in ("n", "no", "off", "false")
@@ -558,6 +559,7 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                 or (key == "jump-tables" and disabled and "(rustle-switch-v1)" not in markers)
                 or (key == "instrument-xray" and not disabled and setting != "never"
                     and ("(rustle-xray-entry-v1)" not in markers
+                         or (arm and "(rustle-aarch64-xray-v1)" not in markers)
                          or not supported_xray(setting, "(rustle-xray-filter-v1)" in markers,
                                                "(rustle-xray-exit-v1)" in markers,
                                                "(rustle-xray-skip-entry-v1)" in markers,
@@ -599,11 +601,10 @@ def check_clif_flags(flags, env, *, rustdoc=False):
         raise Error("Cranelift supports -Crelocation-model=default, pic, pie or static")
     if relocation == "static" and "(rustle-static-reloc-v1)" not in markers:
         raise Error("Static relocation needs a matching backend")
-    arm_tls = (option(flags, "--target") or TARGET) == "aarch64-unknown-linux-gnu"
-    exec_marker = "(rustle-aarch64-tls-exec-v1)" if arm_tls else "(rustle-tls-exec-v1)"
+    exec_marker = "(rustle-aarch64-tls-exec-v1)" if arm else "(rustle-tls-exec-v1)"
     if tls_model != "global-dynamic" and not (
         (tls_model == "local-dynamic" and "(rustle-tls-ld-v1)" in markers)
-        or (tls_model == "emulated" and not arm_tls and "(rustle-emutls-v1)" in markers)
+        or (tls_model == "emulated" and not arm and "(rustle-emutls-v1)" in markers)
         or (tls_model in ("initial-exec", "local-exec") and exec_marker in markers)
     ):
         raise Error("Unsupported TLS model for this Cranelift backend")

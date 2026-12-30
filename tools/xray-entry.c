@@ -11,8 +11,8 @@
 #include <sys/auxv.h>
 #include <unistd.h>
 
-#if !defined(__linux__) || !defined(__x86_64__) || defined(__ILP32__)
-#error "Rustle XRay entries require x86-64 GNU/Linux"
+#if !defined(__linux__) || (!defined(__x86_64__) && !defined(__aarch64__)) || defined(__ILP32__) || defined(__AARCH64EB__)
+#error "Rustle XRay entries require x86-64 or AArch64 GNU/Linux"
 #endif
 
 struct entry {
@@ -35,6 +35,64 @@ static void __attribute__((noreturn)) unavailable(void) {
     _exit(125);
 }
 
+#if defined(__aarch64__)
+#define SLED_SIZE 32
+static size_t page_size;
+
+/* All ARM64 kinds precede the original instruction. The patched sled
+ * saves x16 and LR, calls this leaf, and restores both registers. The
+ * syscall path touches neither FP/SIMD nor x18. Preserve NZCV as well. */
+extern void rustle_entry_event(void) __attribute__((visibility("hidden")));
+__asm__(
+    ".pushsection .text.rustle_event,\"ax\",%progbits\n"
+    ".p2align 2\n"
+    ".type rustle_entry_event,%function\n"
+    "rustle_entry_event:\n"
+    "sub sp,sp,#80; stp x0,x1,[sp,#32]; stp x2,x3,[sp,#48]\n"
+    "mrs x16,nzcv; stp x8,x16,[sp,#64]\n"
+    "adrp x16,bias; ldr x16,[x16,:lo12:bias]\n"
+    "sub x0,x30,#8; sub x0,x0,x16; str x0,[sp,#8]\n"
+    "mov x8,#178; svc #0; cmp x0,#0; b.le 2f; str x0,[sp]\n" /* gettid */
+    "mov x2,#16; adrp x16,timed; ldr w16,[x16,:lo12:timed]; cbz w16,3f\n"
+    "mov x8,#113; mov x0,#1; add x1,sp,#16; svc #0; cbnz x0,2f\n" /* clock_gettime */
+    "ldp x0,x1,[sp,#16]; movz x3,#0xca00; movk x3,#0x3b9a,lsl #16\n"
+    "madd x1,x0,x3,x1; str x1,[sp,#24]\n"
+    "mov x8,#172; svc #0; cmp x0,#0; b.le 2f; str x0,[sp,#16]; mov x2,#32\n" /* getpid */
+    "3: mov x1,sp; adrp x16,trace_fd\n"
+    "1: ldr w0,[x16,:lo12:trace_fd]; mov x8,#64; svc #0\n" /* write */
+    "cmn x0,#4; b.eq 1b; cmp x0,x2; b.ne 2f\n"
+    "ldp x8,x16,[sp,#64]; msr nzcv,x16\n"
+    "ldp x2,x3,[sp,#48]; ldp x0,x1,[sp,#32]; add sp,sp,#80; ret\n"
+    "2: mov x8,#94; mov x0,#125; svc #0; brk #0\n" /* exit_group */
+    ".size rustle_entry_event,.-rustle_entry_event\n"
+    ".popsection\n");
+
+/* Keep execution on a separate page for the entire RW interval. AArch64
+ * kernels use 4, 16 or 64 KiB pages. Clean and invalidate every modified
+ * instruction, including when the sled straddles a cache or page boundary. */
+extern long rustle_arm_entry(uintptr_t page, size_t len, uintptr_t pc, uint32_t branch)
+    __attribute__((visibility("hidden")));
+__asm__(
+    ".pushsection .text.rustle_arm,\"ax\",%progbits\n"
+    ".balign 65536\n"
+    ".type rustle_arm_entry,%function\n"
+    "rustle_arm_entry:\n"
+    "mov x9,x0; mov x10,x1; mov x11,x2\n"
+    "mov x8,#226; mov x2,#3; svc #0; cbnz x0,1f\n" /* mprotect RW */
+    "movz w4,#0x7bf0; movk w4,#0xa9bf,lsl #16\n" /* stp x16,x30,[sp,#-16]! */
+    "movz w5,#0x7bf0; movk w5,#0xa8c1,lsl #16\n" /* ldp x16,x30,[sp],#16 */
+    "str w4,[x11]; str w3,[x11,#4]; str w5,[x11,#8]\n"
+    "add x12,x11,#4; add x13,x11,#8\n"
+    "dc cvau,x11; dc cvau,x12; dc cvau,x13; dsb ish\n"
+    "mov x0,x9; mov x1,x10; mov x2,#5; mov x8,#226; svc #0; cbnz x0,2f\n" /* mprotect RX */
+    "ic ivau,x11; ic ivau,x12; ic ivau,x13; dsb ish; isb\n"
+    "1: ret\n"
+    "2: mov x8,#94; mov x0,#125; svc #0; brk #0\n"
+    ".size rustle_arm_entry,.-rustle_arm_entry\n"
+    ".balign 65536\n"
+    ".popsection\n");
+#else
+#define SLED_SIZE 11
 /* Entry, tail and external thunk sleds end with CALL. A conventional
  * return sled ends with CALL, RET.
  * Round the return address back to its even sled address. Preserve all
@@ -95,16 +153,19 @@ __asm__(
     ".balign 4096\n"
     ".popsection\n");
 
+#endif
+
 static int executable(const struct dl_phdr_info *image, uintptr_t pc) {
     for (int i = 0; i < image->dlpi_phnum; ++i) {
         const ElfW(Phdr) *p = &image->dlpi_phdr[i];
         if (p->p_type == PT_LOAD && p->p_flags == (PF_R | PF_X) &&
-            p->p_filesz >= 11 && pc - (bias + p->p_vaddr) <= p->p_filesz - 11)
+            p->p_filesz >= SLED_SIZE && pc - (bias + p->p_vaddr) <= p->p_filesz - SLED_SIZE)
             return 1;
     }
     return 0;
 }
 
+#if defined(__x86_64__)
 /* An optional ENDBR64 and at most 255 patch NOPs, rounded up to
  * keep the sled aligned. Never step over arbitrary instructions. */
 static int valid_entry_gap(const struct dl_phdr_info *image, uintptr_t owner, uintptr_t pc) {
@@ -118,6 +179,8 @@ static int valid_entry_gap(const struct dl_phdr_info *image, uintptr_t owner, ui
     }
     return 1;
 }
+
+#endif
 
 /* Read only mapped, file-backed GNU notes of the main executable.
  * A build ID records which binary to symbolize. It is not a signature. */
@@ -162,10 +225,15 @@ static int activate(struct dl_phdr_info *image, size_t size, void *arg) {
     (void)size;
     (void)arg;
     static const unsigned char flags[15] = {1, 2};
+#if defined(__aarch64__)
+    static const uint32_t sled[8] = {0x14000008, 0xd503201f, 0xd503201f, 0xd503201f,
+                                     0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f};
+#else
     static const unsigned char exit_sled[11] = {0xc3, 0x90, 0x90, 0x90, 0x90, 0x90,
                                                0x90, 0x90, 0x90, 0x90, 0x90};
     static const unsigned char sled[11] = {0xeb, 9, 0x90, 0x90, 0x90, 0x90,
                                           0x90, 0x90, 0x90, 0x90, 0x90};
+#endif
     uintptr_t start = (uintptr_t)__start_xray_instr_map;
     uintptr_t end = (uintptr_t)__stop_xray_instr_map;
     if (*image->dlpi_name || !start || end <= start || (end - start) % sizeof(struct entry))
@@ -176,6 +244,21 @@ static int activate(struct dl_phdr_info *image, size_t size, void *arg) {
         struct entry e;
         memcpy(&e, (const void *)pos, sizeof(e));
         uintptr_t pc = pos + e.sled;
+#if defined(__aarch64__)
+        uintptr_t page = pc & ~(page_size - 1);
+        size_t len = pc - page + sizeof(sled) > page_size ? 2 * page_size : page_size;
+        uintptr_t owner = pos + 8 + e.function;
+        unsigned int kind = e.flags[0];
+        intptr_t disp = (uintptr_t)rustle_entry_event - (pc + 4);
+        uint32_t branch = 0x94000000u | (((uint32_t)disp >> 2) & 0x03ffffffu);
+        if (((pc | owner) & 3) || kind > 2 || owner > pc || (!kind && owner != pc)
+            || !executable(image, pc) || !executable(image, owner)
+            || memcmp(e.flags + 1, flags, sizeof(flags)) || memcmp((const void *)pc, sled, sizeof(sled))
+            || disp < -(1L << 27) || disp >= (1L << 27) || (disp & 3)
+            || (uintptr_t)rustle_arm_entry - page < len
+            || rustle_arm_entry(page, len, pc, branch))
+            unavailable();
+#else
         uintptr_t page = pc & ~(uintptr_t)4095;
         size_t len = pc - page + sizeof(sled) > 4096 ? 8192 : 4096;
         unsigned int kind = e.flags[0];
@@ -204,6 +287,7 @@ static int activate(struct dl_phdr_info *image, size_t size, void *arg) {
             || (uintptr_t)rustle_arm_entry - page < len
             || rustle_arm_entry(page, len, pc, (int32_t)disp, returning))
             unavailable();
+#endif
     }
     return 1; /* Only the main executable. */
 }
@@ -235,7 +319,14 @@ static void startup(int argc, char **argv, char **envp) {
     timed = *mode == '1';
     sigset_t all, saved;
     sigfillset(&all);
-    if (getauxval(AT_SECURE) || getpagesize() != 4096 || sigprocmask(SIG_BLOCK, &all, &saved))
+#if defined(__aarch64__)
+    page_size = getpagesize();
+    if (page_size != 4096 && page_size != 16384 && page_size != 65536)
+        unavailable();
+#else
+    if (getpagesize() != 4096) unavailable();
+#endif
+    if (getauxval(AT_SECURE) || sigprocmask(SIG_BLOCK, &all, &saved))
         unavailable();
     DIR *tasks = opendir("/proc/self/task");
     if (!tasks)

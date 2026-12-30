@@ -1,4 +1,4 @@
-//! Ensure profiling preserves the arguments in both SysV register banks.
+//! Ensure profiling preserves the arguments in integer and floating-point registers.
 #![feature(instrument_fn)]
 
 use std::hint::black_box;
@@ -26,7 +26,10 @@ pub extern "C" fn opted_out(x: u64) -> u64 {
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub extern "C" fn untouched(x: u64) -> u64 {
-    core::arch::naked_asm!("lea rax, [rdi + 3]", "ret")
+    #[cfg(target_arch = "x86_64")]
+    core::arch::naked_asm!("lea rax, [rdi + 3]", "ret");
+    #[cfg(target_arch = "aarch64")]
+    core::arch::naked_asm!("add x0, x0, #3", "ret");
 }
 
 fn main() {
