@@ -291,9 +291,21 @@ def config_settings(table, base, prefix=""):
             yield from config_settings(item, base, name)
             continue
         if name in ("build.target-dir", "build.build-dir"):
-            if not isinstance(item, str) or not item or "{" in item or "}" in item:
+            if not isinstance(item, str) or not item:
                 raise Error("unsupported inline --config file setting")
-            item = str(base / item)
+            # Cargo resolves these roots from the selected workspace or Cargo home.
+            # A hash by itself is relative to the config file's normal base.
+            anchored = False
+            rest = item
+            if name == "build.build-dir":
+                anchored = item.startswith(("{workspace-root}", "{cargo-cache-home}"))
+                rest = item.replace("{workspace-path-hash}", "")
+                if anchored:
+                    rest = rest.partition("}")[2]
+            if "{" in rest or "}" in rest:
+                raise Error("unsupported inline --config file setting")
+            if not anchored:
+                item = str(base / item)
         elif not (isinstance(item, (str, bool, int)) or
                   (name == "build.target" and isinstance(item, list) and all(isinstance(t, str) for t in item))):
             raise Error("unsupported inline --config file setting")
@@ -1544,7 +1556,7 @@ def target_directory(flags):
 
 
 def cargo_globals(args):
-    # Move only the build command. Leave program arguments after it intact.
+    # Move only the subcommand. Leave program arguments after it intact.
     flags = enumerate(args)
     for index, arg in flags:
         if arg in ("--quiet", "-q", "--verbose", "--offline", "--frozen", "--locked"):
@@ -1556,7 +1568,10 @@ def cargo_globals(args):
         if arg.startswith(("--config=", "--color=", "-Z")) or re.fullmatch(r"-v+", arg):
             continue
         if index and arg in ("b", "build", "c", "check", "clippy", "d", "doc", "r", "run",
-                             "t", "test", "bench", "rustc", "rustdoc"):
+                             "t", "test", "bench", "rustc", "rustdoc", "fix", "install", "package",
+                             "report", "watch", "metadata", "locate-project", "tree", "pkgid", "vendor",
+                             "fetch", "generate-lockfile", "info", "config", "read-manifest",
+                             "verify-project", "new", "init", "add", "remove", "rm", "update", "uninstall"):
             args.insert(0, args.pop(index))
         elif index and arg == "nextest":
             pos = nextest_position(args[index + 1:])

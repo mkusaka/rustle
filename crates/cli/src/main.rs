@@ -1099,7 +1099,7 @@ fn base_dir(
     Ok(Some(base))
 }
 
-// Cargo accepts global flags before the build action. Move only that action
+// Cargo accepts global flags before the subcommand. Move only that action
 // so option values and the full argument tail keep their original order.
 fn cargo_globals(args: &mut Vec<OsString>) {
     let offset = usize::from(args.first().is_some_and(|a| a == "rustle"));
@@ -1123,7 +1123,10 @@ fn cargo_globals(args: &mut Vec<OsString>) {
                     .strip_prefix("-v")
                     .is_some_and(|v| v.bytes().all(|c| c == b'v')) => {}
             "b" | "build" | "c" | "check" | "clippy" | "d" | "doc" | "r" | "run" | "t" | "test"
-            | "bench" | "rustc" | "rustdoc" => {
+            | "bench" | "rustc" | "rustdoc" | "fix" | "install" | "package" | "report"
+            | "watch" | "metadata" | "locate-project" | "tree" | "pkgid" | "vendor" | "fetch"
+            | "generate-lockfile" | "info" | "config" | "read-manifest" | "verify-project"
+            | "new" | "init" | "add" | "remove" | "rm" | "update" | "uninstall" => {
                 args[offset..=index].rotate_right(1);
                 return;
             }
@@ -2223,6 +2226,39 @@ mod tests {
             &["-Zscript"],
         ] {
             assert!(!enabled(args));
+        }
+    }
+
+    #[test]
+    fn globals_before_supported_commands() {
+        for command in [
+            "d", "fetch", "package", "metadata", "fix", "install", "rm", "watch", "report",
+        ] {
+            let mut args = [
+                "rustle",
+                "--config",
+                "build.jobs=2",
+                "--offline",
+                command,
+                "--",
+                "-q",
+            ]
+            .map(std::ffi::OsString::from)
+            .to_vec();
+            super::cargo_globals(&mut args);
+            assert_eq!(
+                args,
+                [
+                    "rustle",
+                    command,
+                    "--config",
+                    "build.jobs=2",
+                    "--offline",
+                    "--",
+                    "-q"
+                ]
+                .map(std::ffi::OsString::from)
+            );
         }
     }
 

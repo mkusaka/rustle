@@ -34,8 +34,10 @@ selected workspace members. Cargo reports an ambiguity if several members
 declare defaults. Build commands still consider all selected binaries.
 
 Global options such as `--offline`, `--locked`, `--color`, `--config`, `-q` and
-`-v` can precede build commands. For example,
+`-v` can precede Cargo commands. For example,
 `cargo rustle --offline --config build.jobs=1 test --lib` runs library tests.
+The same ordering works for `cargo rustle --offline fetch` and
+`cargo rustle --locked package --list`.
 
 As with Cargo, `cargo rustle run input.txt --target output` passes all
 three arguments to the binary. Put build options before the first positional
@@ -332,7 +334,12 @@ files in that order.
 To put intermediate files on a separate volume, use Cargo's `build.build-dir`
 setting or `CARGO_BUILD_BUILD_DIR`. For example, `cargo rustle test --config
 'build.build-dir="{workspace-root}/intermediate"'` uses Cargo to resolve
-the workspace placeholder. Inline paths require a nonempty quoted string
+the workspace placeholder. In `--config` TOML files, `{workspace-root}` and
+`{cargo-cache-home}` at the start of a build directory refer to the selected
+workspace and Cargo home. A relative build directory such as
+`cache/{workspace-path-hash}` uses the parent of the configuration file's
+directory, even with `--manifest-path`. Later directory assignments win.
+Inline paths require a nonempty quoted string
 without embedded quotes or backslashes. Rustle keeps a separate `rustle`
 subdirectory under each root. Changing either root selects a new cache.
 
@@ -1303,7 +1310,10 @@ use regular compiler processes. By default each rebuild links through Cargo.
 Install `cargo-nextest` on PATH for the last two commands. Use `--cargo-profile`
 for a Cargo build profile and `--profile` for a nextest runner profile.
 Both `nextest list` and `nextest run` build the test binaries under Rustle.
-Global options can precede the subcommand, as in
+Put Cargo flags before `nextest`, as in
+`cargo rustle --offline -q nextest -P default list --lib`. Rustle translates
+outer verbosity to `--cargo-quiet` and `--cargo-verbose`, leaving nextest's
+own `-v` unchanged. Nextest global options can precede its subcommand, as in
 `cargo rustle nextest --manifest-path member/Cargo.toml -P default r`.
 The nextest alias `r` runs the selected tests. Use `cargo rustle nextest --version`
 or `cargo rustle nextest list --help` even outside a workspace.

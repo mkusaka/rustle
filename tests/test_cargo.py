@@ -103,6 +103,28 @@ class WrapperTests(unittest.TestCase):
                     with self.assertRaisesRegex(API["Error"], "unsupported inline --config"):
                         API["plan"]("run", args, {"RUSTLE_ENGINE": engine})
 
+    def test_config_file_directories_and_manifest_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "profiles" / "ci.toml"
+            config.parent.mkdir()
+            manifest = root / "project" / "member" / "Cargo.toml"
+            inline = "--config=build.build-dir='caller dir'"
+            for directory in ("{workspace-root}/cache", "{cargo-cache-home}/cache/{workspace-path-hash}",
+                              "cache/{workspace-path-hash}"):
+                config.write_text(f'[build]\ntarget-dir="output"\nbuild-dir="{directory}"\n')
+                expected = directory if directory.startswith("{") else str(root / directory)
+                file_flags = ["--config=build.target-dir=" + json.dumps(str(root / "output")),
+                              "--config=build.build-dir=" + json.dumps(expected)]
+                for first in (True, False):
+                    with self.subTest(directory=directory, file_first=first):
+                        flags = ["--config", str(config)]
+                        flags.insert(len(flags) if first else 0, inline)
+                        before = ["--manifest-path", str(manifest)]
+                        expanded = API["expand_config_files"](before + flags, False)
+                        order = [*file_flags, inline] if first else [inline, *file_flags]
+                        self.assertEqual(expanded, before + order)
+
     def test_cargo_options_stop_before_child_arguments(self):
         # Only verify routing. Cargo, rustc or the test runner validates its own arguments.
         child = ["--", "--target-dir", "child", "--artifact-dir=child", "--config",
@@ -132,6 +154,26 @@ class WrapperTests(unittest.TestCase):
                 self.assertTrue(Path(env["CARGO_TARGET_DIR"]).is_relative_to(Path("caller/rustle").resolve()))
                 self.assertTrue(Path(env["CARGO_BUILD_BUILD_DIR"]).is_relative_to(
                     Path("intermediate/rustle").resolve()))
+
+    def test_global_options_precede_project_commands(self):
+        class Forwarded(Exception):
+            pass
+
+        with patch.dict(os.environ, {"CARGO": "cargo", "CARGO_ALIAS_RM": "build"}, clear=True), \
+                patch("os.execvpe", side_effect=Forwarded) as launch:
+            for action in ("fetch", "metadata", "tree", "vendor", "install", "rm", "uninstall"):
+                with self.subTest(action=action):
+                    flags = ["--offline", "--color", "never"]
+                    tail = ["--list"] if action == "install" else []
+                    with self.assertRaises(Forwarded):
+                        API["main"](["rustle", *flags, action, *tail])
+                    canonical = "remove" if action == "rm" else action
+                    self.assertEqual(launch.call_args.args[1], ["cargo", canonical, *tail, *flags])
+
+        for action in ("d", "build", "package", "report", "watch", "fix"):
+            args = ["--config", "build.jobs=2", "--offline", action, "--", "-q"]
+            API["cargo_globals"](args)
+            self.assertEqual(args, [action, "--config", "build.jobs=2", "--offline", "--", "-q"])
 
     def test_run_arguments_and_target_directory(self):
         env = {"CARGO": "cargo", "RUSTLE_ENGINE": "direct"}

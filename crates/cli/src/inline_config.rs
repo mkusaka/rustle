@@ -190,10 +190,31 @@ fn collect_settings(
             toml::Value::String(path)
                 if matches!(name.as_str(), "build.target-dir" | "build.build-dir") =>
             {
-                if path.is_empty() || path.contains(['{', '}']) {
+                // Cargo expands absolute roots after selecting the workspace.
+                // A hash by itself is relative to the config file's normal base.
+                let build_dir = name == "build.build-dir";
+                let root = if build_dir {
+                    path.strip_prefix("{workspace-root}")
+                        .or_else(|| path.strip_prefix("{cargo-cache-home}"))
+                } else {
+                    None
+                };
+                let rest = root.unwrap_or(path);
+                let valid = if build_dir {
+                    !rest
+                        .replace("{workspace-path-hash}", "")
+                        .contains(['{', '}'])
+                } else {
+                    !rest.contains(['{', '}'])
+                };
+                if path.is_empty() || !valid {
                     return Err(INVALID.into());
                 }
-                serde_json::to_string(&base.join(path))?
+                if root.is_some() {
+                    serde_json::to_string(path)?
+                } else {
+                    serde_json::to_string(&base.join(path))?
+                }
             }
             toml::Value::String(value) => serde_json::to_string(value)?,
             toml::Value::Integer(n) => n.to_string(),
@@ -286,6 +307,36 @@ pub(crate) fn validate(values: &[&str]) -> crate::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn file_build_directory_templates() -> crate::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path();
+        for (path, anchored) in [
+            ("{workspace-root}/cache", true),
+            ("{cargo-cache-home}/cache/{workspace-path-hash}", true),
+            ("cache/{workspace-path-hash}", false),
+        ] {
+            let table = toml::from_str(&format!("build.build-dir='{path}'"))?;
+            let mut flags = Vec::new();
+            super::collect_settings(&table, "", base, &mut flags)?;
+            let expected = if anchored {
+                std::path::PathBuf::from(path)
+            } else {
+                base.join(path)
+            };
+            let value = serde_json::to_string(&expected)?;
+            assert_eq!(flags, [format!("--config=build.build-dir={value}")]);
+        }
+        for invalid in [
+            "build.target-dir='{workspace-root}/cache'",
+            "build.build-dir='{workspace-root}/{unknown}'",
+        ] {
+            let table = toml::from_str(invalid)?;
+            assert!(super::collect_settings(&table, "", base, &mut Vec::new()).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn scalar_values_only() {
         for value in [
