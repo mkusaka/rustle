@@ -652,6 +652,39 @@ pub extern "C" fn boot() -> i32 { clif_app::value() }
                     run = self.invoke(command, flag, name, **env)
                     self.assertEqual(run.stdout.strip(), "ran")
 
+    def test_dependency_gated_entry_uses_cargo_cfg(self):
+        self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        (self.root / "src/main.rs").write_text("#![no_main]")
+        (self.root / "src/lib.rs").touch()
+        wire = self.root / "wire"
+        (wire / "src").mkdir(parents=True)
+        (wire / "src/lib.rs").touch()
+        (wire / "Cargo.toml").write_text(
+            '[package]\nname="wire"\nversion="0.1.0"\nedition="2021"\n[features]\njson=[]\n')
+        manifest = self.root / "Cargo.toml"
+        package = manifest.read_text()
+        for cfg, active in (('all(unix,not(any(windows,target_os="none")))', True),
+                            ('any(windows,all(unix,not(target_os="linux")))', False)):
+            manifest.write_text(package + f"""
+[[bin]]
+name = "boot"
+path = "src/main.rs"
+required-features = ["codec/json"]
+[target.'cfg({cfg})'.dependencies]
+codec = {{ package = "wire", path = "wire", features = ["json"] }}
+""")
+            for item in ("0", "1"):
+                with self.subTest(cfg=cfg, python=item):
+                    result = self.invoke("build", "-Zunstable-options", "--unit-graph", "--target=host-tuple",
+                                         RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item,
+                                         ok=not active)
+                    if active:
+                        self.assertIn("cannot produce a Rustle entry binary", result.stderr)
+                    else:
+                        graph = json.loads(result.stdout)
+                        self.assertFalse(any(u["target"]["name"] == "boot" for u in graph["units"]))
+
     def test_feature_gated_entry_and_linkable_library(self):
         self.require_clif()
         rattle = os.getenv("RUSTLE_RATTLE") or shutil.which("rattle") or ROOT / "target/tools/rattle"

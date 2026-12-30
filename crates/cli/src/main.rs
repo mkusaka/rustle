@@ -409,6 +409,35 @@ fn bare_target(flags: &[String], data: &serde_json::Value) -> Result<bool> {
     classify_bare(flags, data, &mut false)
 }
 
+// Metadata --no-deps cannot tell which dependency features are active:
+// target cfg, dependency kinds, renames and workspace unification all matter.
+// Ask the same Cargo for build roots without running a compiler or build script.
+fn dependency_feature_roots(flags: &[String]) -> Result<Vec<serde_json::Value>> {
+    let output = query_cargo()?
+        .args(["build", "-Zunstable-options", "--unit-graph"])
+        .args(flags.iter().skip(1).filter(|f| *f != "--unit-graph"))
+        .output()?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+    }
+    let graph: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    if graph["version"] != 1 {
+        return Err("unsupported Cargo unit graph version".into());
+    }
+    let roots = graph["roots"]
+        .as_array()
+        .ok_or("missing Cargo unit graph roots")?;
+    roots
+        .iter()
+        .map(|root| {
+            root.as_u64()
+                .and_then(|n| graph["units"].get(n as usize))
+                .cloned()
+                .ok_or_else(|| "invalid Cargo unit graph root".into())
+        })
+        .collect()
+}
+
 fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -> Result<bool> {
     let mut packages = Vec::new();
     let mut exclusions = Vec::new();
@@ -490,6 +519,7 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
     } else {
         None
     };
+    let mut roots = None;
     let mut found = false;
     let mut run_seen = false;
     for p in members {
@@ -512,8 +542,32 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
                 Some("example") => (examples.contains(&name), all_examples),
                 _ => continue,
             };
-            if !named && (!aggregate || (!running && !enabled_bin(flags, p, target))) {
+            if !named && !aggregate {
                 continue;
+            }
+            if !named && !running {
+                let qualified = target["required-features"]
+                    .as_array()
+                    .is_some_and(|features| {
+                        features
+                            .iter()
+                            .any(|f| f.as_str().is_some_and(|s| s.contains('/')))
+                    });
+                if qualified && roots.is_none() {
+                    roots = Some(dependency_feature_roots(flags)?);
+                }
+                let selected = match (qualified, &roots) {
+                    (true, Some(units)) => units.iter().any(|unit| {
+                        unit["pkg_id"] == p["id"]
+                            && unit["target"]["kind"] == target["kind"]
+                            && unit["target"]["name"] == target["name"]
+                            && unit["target"]["src_path"] == target["src_path"]
+                    }),
+                    _ => enabled_bin(flags, p, target),
+                };
+                if !selected {
+                    continue;
+                }
             }
             // A run must name a unique target across the selected packages,
             // even if one matching binary has inactive required features.

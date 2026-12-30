@@ -1209,7 +1209,20 @@ def bare_project(metadata, flags, *, running=False):
     return classify_bare(metadata, flags, running=running)[0]
 
 
-def classify_bare(metadata, flags, *, running=False):
+def dependency_feature_roots(flags, env):
+    import json
+
+    # Cargo applies target cfg, dependency kinds, renames and workspace
+    # feature unification. Its unit graph does not execute build scripts.
+    cargo = env.get("CARGO") or "cargo"
+    graph = json.loads(output(cargo, "build", "-Zunstable-options", "--unit-graph",
+                              *(f for f in flags if f != "--unit-graph"), env=env))
+    if graph.get("version") != 1:
+        raise Error("unsupported Cargo unit graph version")
+    return [graph["units"][i] for i in graph["roots"]]
+
+
+def classify_bare(metadata, flags, *, running=False, env=None):
     groups = {key: set() for key in ("--package", "--exclude", "--bin", "--example")}
     args = iter(flags)
     for arg in args:
@@ -1244,6 +1257,7 @@ def classify_bare(metadata, flags, *, running=False):
     choices = [p["default_run"] for p in members if p.get("default_run")] if running and defaults else []
     if len(choices) > 1:
         return False, False
+    roots = None
     found = library = run_seen = False
     for p in members:
         build_script = any(t["kind"][0] == "custom-build" for t in p["targets"])
@@ -1257,8 +1271,19 @@ def classify_bare(metadata, flags, *, running=False):
                 named, aggregate = target.get("name") in examples, "--examples" in flags
             else:
                 continue
-            if not named and (not aggregate or (not running and not enabled_bin(flags, p, target))):
+            if not named and not aggregate:
                 continue
+            if not named and not running:
+                if not any("/" in f for f in target.get("required-features", [])):
+                    active = enabled_bin(flags, p, target)
+                else:
+                    if roots is None:
+                        roots = dependency_feature_roots(flags, env if env is not None else os.environ)
+                    active = any(unit["pkg_id"] == p["id"] and all(
+                        unit["target"][k] == target[k] for k in ("kind", "name", "src_path"))
+                        for unit in roots)
+                if not active:
+                    continue
             if running:
                 if run_seen:
                     return False, False
@@ -1560,7 +1585,7 @@ def plan(command, args, env, watch_inputs=None):
         if not testing and command in ("build", "run", "watch"):
             metadata = workspace_metadata()
         running = command == "run" or (command == "watch" and "--run" in flags)
-        bare, mixed = classify_bare(metadata, flags, running=running) if metadata else (False, False)
+        bare, mixed = classify_bare(metadata, flags, running=running, env=env) if metadata else (False, False)
         if not bare or mixed:
             requested = env["RUSTLE_ENGINE"] = "cranelift"
         else:
