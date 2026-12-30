@@ -1,4 +1,5 @@
-"""Exercise AArch64 and RV64 GNU instrumentation natively or under user-mode QEMU."""
+"""Exercise AArch64 and RV64 Linux instrumentation natively or under user-mode QEMU."""
+import argparse
 import os
 from pathlib import Path
 import re
@@ -11,7 +12,7 @@ TOOLS = Path(__file__).resolve().parent
 PROBE = runpy.run_path(str(TOOLS / "test-ohm-instrumentation.py"))
 
 
-def check(compiler, plugin, directory, arch="aarch64"):
+def check(compiler, plugin, directory, arch="aarch64", musl=False):
     rv = arch == "riscv64"
     target = "riscv64gc-unknown-linux-gnu" if rv else "aarch64-unknown-linux-gnu"
     report = subprocess.check_output([compiler, f"-Zcodegen-backend={plugin}", "-vV"],
@@ -20,8 +21,15 @@ def check(compiler, plugin, directory, arch="aarch64"):
                    "(rustle-rv64-samples-v1)"} <= set(report.split()):
         raise SystemExit("Expected RV64 coverage and PGO backend support")
     native = f"host: {target}" in report
+    link_flags = []
+    if musl:
+        target = target.removesuffix("gnu") + "musl"
+        native |= f"host: {target}" in report
+        link_flags = ["-Clink-self-contained=yes", "-Ctarget-feature=+crt-static"]
     guest_lib = os.getenv(f"QEMU_{arch.upper()}_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu"))
-    runner = [] if native else [f"qemu-{arch}", "-L", guest_lib]
+    runner = [] if native else [f"qemu-{arch}"]
+    if not musl and not native:
+        runner += ["-L", guest_lib]
     prefix = "" if native else f"{arch}-linux-gnu-"
     gcc = prefix + "gcc"
     (directory / "src").mkdir()
@@ -35,9 +43,13 @@ def check(compiler, plugin, directory, arch="aarch64"):
         return result
 
     def build(*flags):
-        return run(compiler, "--target", target, "--edition=2024", "-Zcodegen-backend=" + str(plugin),
-                   "-Clinker=" + gcc, "-Clink-arg=-fuse-ld=bfd", "-Copt-level=2", "--crate-name=ohm_probe",
-                   "src/main.rs", "-o", "program", *flags, env=dict(os.environ, RUSTLE_PGO_REPORT="1"))
+        result = run(compiler, *link_flags, "--target", target, "--edition=2024",
+                     "-Zcodegen-backend=" + str(plugin),
+                     "-Clinker=" + gcc, "-Clink-arg=-fuse-ld=bfd", "-Copt-level=2", "--crate-name=ohm_probe",
+                     "src/main.rs", "-o", "program", *flags, env=dict(os.environ, RUSTLE_PGO_REPORT="1"))
+        if musl and b"INTERP" in run("readelf", "-lW", "program").stdout:
+            raise RuntimeError(f"Expected a static executable for {target}")
+        return result
 
     def execute(*args, **env):
         if run(*runner, "./program", *args, env=dict(os.environ, **env)).stdout != b"verified\n":
@@ -54,7 +66,7 @@ def check(compiler, plugin, directory, arch="aarch64"):
     lcov = runpy.run_path(str(TOOLS / "coverage.py"))["lcov"]
     report.write_text("\n".join(lcov(directory, directory)))
     PROBE["check_coverage"](report)
-    print(f"{arch} source, function and branch coverage passed", flush=True)
+    print(f"{target} source, function and branch coverage passed", flush=True)
 
     trace = directory / "events"
     trace.touch(mode=0o600)
@@ -65,7 +77,7 @@ def check(compiler, plugin, directory, arch="aarch64"):
         calls = [row["cat"] for row in events if row["name"] == "choose"]
     if calls != ["entry", "return"] * 500:
         raise RuntimeError("incorrect native function events")
-    print(f"{arch} native tracing passed 500 call pairs", flush=True)
+    print(f"{target} native tracing passed 500 call pairs", flush=True)
 
     def verify_layout(result, name):
         PROBE["check_use"](result.stderr)
@@ -97,9 +109,19 @@ def check(compiler, plugin, directory, arch="aarch64"):
         yes, no = (2000, 1) if name == "positive" else (1, 2000)
         samples.write_text(f"choose:2001:10\n 2: {yes}\n 4.0: {no}\n")
         verify_layout(build("-Cprofile-sample-use=" + str(samples)), name)
-    print(f"{arch} instrumented and sampled PGO passed both training directions and branch layouts")
+    print(f"{target} instrumented and sampled PGO passed both training directions and branch layouts")
+
+
+def cli(arch):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("compiler", type=Path)
+    parser.add_argument("plugin", type=Path)
+    parser.add_argument("--musl", action="store_true")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        check(args.compiler.resolve(strict=True), args.plugin.resolve(strict=True),
+              Path(tmp).resolve(), arch=arch, musl=args.musl)
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as tmp:
-        check(*(Path(p).resolve(strict=True) for p in sys.argv[1:]), Path(tmp).resolve())
+    cli("aarch64")

@@ -22,7 +22,9 @@ class CollectorCompiler(unittest.TestCase):
             with patch.dict(os.environ, CARGO_BUILD_TARGET=RV):
                 self.assertEqual(choose(["cargo", "run"]), "riscv64-linux-gnu-gcc")
                 self.assertEqual(choose(["cargo", "run", "--target=host-tuple"]), "gcc")
-                for triple, arch in ((X86, "x86_64"), (ARM, "aarch64"), (RV, "riscv64")):
+                for triple, arch in ((X86, "x86_64"), (ARM, "aarch64"), (RV, "riscv64"),
+                                     ("aarch64-unknown-linux-musl", "aarch64"),
+                                     ("riscv64gc-unknown-linux-musl", "riscv64")):
                     gcc = "gcc" if arch == host else f"{arch}-linux-gnu-gcc"
                     self.assertEqual(choose(["cargo", "test", "--target", triple]), gcc)
                     self.assertEqual(choose(["cargo", "run", "--target=" + triple, "--", "--target", RV]), gcc)

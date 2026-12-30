@@ -1789,8 +1789,9 @@ python3 tools/coverage.py --source-root . --level branch -o coverage.info -- car
 python3 tools/coverage.py --source-root . --level condition --format json -o spans.json -- cargo +rustle test --offline
 ```
 
-For GNU/Linux cross runs, the coverage, native trace and PGO runners
-compile their collector with the target GCC. They read Cargo's
+For GNU/Linux cross runs and static AArch64 and RV64GC Linux musl builds,
+the coverage, native trace and PGO runners compile their collector with
+the target GCC. They read Cargo's
 `--target` option before the workload's `--`, then fall back to
 `CARGO_BUILD_TARGET`. If you select the target in a Cargo configuration
 file, repeat it explicitly here. Use one architecture per run and
@@ -2442,6 +2443,11 @@ about 21% and 20% slower than stock Cargo respectively. These numbers
 exclude the separate resident watch workflow described above.
 
 ## Native profile-guided block layout
+
+For static Linux musl executables, run `tools/test-arm-instrumentation.py`
+or `tools/test-riscv64-profile.py` with the compiler path, backend path
+and `--musl`. These probes verify branch coverage, native function traces
+and block placement using both instrumented and sampled profiles.
 
 Run a representative workload with the portable host and use the resulting
 profile with the same source, compiler and optimization settings.

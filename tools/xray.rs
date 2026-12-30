@@ -12,9 +12,14 @@ pub(crate) fn native_trace(fx: &mut FunctionCx<'_, '_, '_>, event: i64) {
     {
         return;
     }
-    if !matches!(sess.opts.target_triple.to_string().as_str(), "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu") {
-        sess.dcx()
-            .fatal("Rustle native traces require x86-64, AArch64 or RV64 GNU/Linux");
+    let target = sess.opts.target_triple.to_string();
+    if target != "x86_64-unknown-linux-gnu"
+        && !crate::rustle_linux_arm64(&target)
+        && !crate::rustle_linux_rv64(&target)
+    {
+        sess.dcx().fatal(
+            "Rustle native traces require x86-64 GNU/Linux or AArch64 or RV64 Linux with GNU or musl",
+        );
     }
     let mut data = cranelift_module::DataDescription::new();
     data.define(fx.symbol_name.as_bytes().into());

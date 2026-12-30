@@ -20,6 +20,8 @@ def collector_compiler(command):
         "x86_64-unknown-linux-gnu": "x86_64",
         "aarch64-unknown-linux-gnu": "aarch64",
         "riscv64gc-unknown-linux-gnu": "riscv64",
+        "aarch64-unknown-linux-musl": "aarch64",
+        "riscv64gc-unknown-linux-musl": "riscv64",
     }
     arches = {triples.get(target, host) for target in targets}
     if len(arches) != 1:
