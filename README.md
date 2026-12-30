@@ -2,10 +2,11 @@
 
 Rustle is an experimental [Rattle](https://github.com/anthropics/rattle) codegen backend for Rust on x86-64 Linux. It works with Cargo and [Ohm](https://github.com/astral-experiments/ohm-rust) without a Cargo fork. Ordinary Cargo projects keep their source, manifests, standard library and libtest harness. Rustle sends eligible functions to Rattle Quick and uses Cranelift for the remaining items. A separate strict mode builds a smaller Rust subset entirely through Rattle. Use trusted projects only. No proof covers the Rust translation, the compiled program or incremental publication.
 
-For an **ARM64 Linux target** on an x86-64 GNU/Linux host, follow the
-[AArch64 cross-compilation setup](docs/host.md#cross-compile-to-aarch64-linux).
-An explicit `--target aarch64-unknown-linux-gnu` selects Cranelift for
-the target. Cargo can run the resulting binaries and tests through QEMU.
+On an x86-64 GNU/Linux host, Rustle can cross-compile to
+[ARM64 Linux](docs/host.md#cross-compile-to-aarch64-linux) and
+[RV64 Linux](docs/host.md#cross-compile-to-rv64-linux). An explicit
+`--target aarch64-unknown-linux-gnu` or `--target riscv64gc-unknown-linux-gnu`
+selects Cranelift for the target. Cargo can run binaries and tests through QEMU.
 The [ABI probes](docs/compatibility-matrix.md#aarch64-c-calls) also cover
 selected Darwin and Windows calls under emulation.
 

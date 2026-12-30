@@ -173,9 +173,12 @@ the Windows OS unwinder or links a Windows runtime.
 
 For Windows ARM64, `tools/test-aarch64-unwind.py` decodes COFF runtime
 function entries at optimization levels 0 and 3 with llvm-readobj and
-checks epilogue locations against the disassembly. The emitter handles
-ordinary frames with one instruction per unwind operation. It omits
-expanded stack adjustments and bodies of 1 MiB or larger.
+checks prologue and epilogue boundaries against the disassembly. The
+21 fixtures include 10 buffers of 512 to 131104 bytes. For these frames
+the probe steps through page probes and stack adjustments in Unicorn,
+then checks that decoded unwind operations recover the incoming registers
+and stack pointer at each instruction boundary. Bodies of 1 MiB or larger
+still require multiple records and are omitted.
 
 On little-endian Linux AArch64, 128-bit atomics use a load-exclusive and
 store-exclusive pair. The linked test runs both compilers' code with

@@ -342,6 +342,26 @@ The script uses the pinned nightly host and rebuilds the target's
 Cranelift backend. It runs a threaded application with QEMU. This
 does not audit the host compiler's own dynamic dependencies.
 
+## Cross-compile to RV64 Linux
+
+On the same x86-64 GNU/Linux host, select `--target riscv64gc-unknown-linux-gnu`
+for LP64D. This uses the same Cranelift-only commands as AArch64. The launcher
+selects `riscv64-linux-gnu-gcc` for target code and keeps build scripts and
+procedural macros on the host. Install `gcc-riscv64-linux-gnu`,
+`libc6-dev-riscv64-cross`, `binutils-riscv64-linux-gnu` and `qemu-user` on Debian.
+
+After building the plugin with `tools/build-cranelift.sh`, run the following
+from the checkout with the pinned nightly and its prebuilt target library.
+
+```bash
+rustup target add --toolchain nightly-2026-11-13 riscv64gc-unknown-linux-gnu
+export RUSTLE_CLIF_BACKEND="$PWD/target/tools/librustc_codegen_cranelift.so"
+export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER="qemu-riscv64 -L /usr/riscv64-linux-gnu"
+tools/test-cross-cli.sh "$RUSTLE_CLIF_BACKEND" riscv64
+tools/test-cross-std.sh "$RUSTLE_CLIF_BACKEND" riscv64
+printf 'Hello' | PATH="$PWD/bin:$PATH" cargo +nightly-2026-11-13 rustle run --target riscv64gc-unknown-linux-gnu --manifest-path examples/hosted/Cargo.toml -- 32
+```
+
 ## Select Rustle with rustup
 
 After building the portable host and product, run this from a normal

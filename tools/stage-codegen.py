@@ -158,6 +158,24 @@ replace(f, anchor, anchor + """
 
     fn rustle_code_bytes(&self) -> u16 {""")
 replace(f, "        bytes.div_ceil(4).try_into().unwrap()", "        bytes")
+# The offset of each unwind event is the end of its machine instruction.
+# Keep offsets through pairing so stack probes and constant loads can be
+# represented by nop opcodes in partially executed prologues.
+anchor = "    pub(crate) unwind_codes: Vec<UnwindCode>,"
+replace(f, anchor, anchor + "\n    rustle_offsets: Vec<CodeOffset>,")
+replace(f, "    for &(_, ref inst) in insts {", """    let mut rustle_offsets = Vec::new();
+    for &(offset, ref inst) in insts {
+        let before = unwind_codes.len();""")
+anchor = """    }
+
+    Ok(UnwindInfo { unwind_codes })"""
+replace(f, anchor, """        // PushFrameRegs covers both the store and the following mov fp, sp.
+        for i in 0..unwind_codes.len() - before {
+            rustle_offsets.push(offset + 4 * i as u32);
+        }
+    }
+
+    Ok(UnwindInfo { unwind_codes, rustle_offsets })""")
 with (root / "src" / f).open("a") as output:
     output.write("\n" + Path(__file__).with_name("winarm64-xdata.rs").read_text())
 

@@ -21,8 +21,18 @@ const TARGET: &str = "x86_64-unknown-linux-gnu";
 const CARGO_HOST_TARGETS: [&str; 2] = [TARGET, "host-tuple"];
 const ARM64: &str = "aarch64-unknown-linux-gnu";
 const ARM64_LINKER: &str = "aarch64-linux-gnu-gcc";
+const RV64: &str = "riscv64gc-unknown-linux-gnu";
+const RV64_LINKER: &str = "riscv64-linux-gnu-gcc";
 const NIGHTLY: &str = "nightly-2026-11-13";
 const INSTALLED_BACKEND: &str = "lib/rustle/librustc_codegen_rustle.so";
+
+fn cross_linker(target: &str) -> Option<&'static str> {
+    match target {
+        ARM64 => Some(ARM64_LINKER),
+        RV64 => Some(RV64_LINKER),
+        _ => None,
+    }
+}
 
 fn installed(root: &Path) -> bool {
     // Either marker is enough. A broken installation must still fail the
@@ -721,7 +731,7 @@ fn cargo_targets(flags: &[String]) -> Result<(bool, bool)> {
         } else {
             continue;
         };
-        if target == ARM64 {
+        if cross_linker(target).is_some() {
             cross = true;
         } else if !CARGO_HOST_TARGETS.contains(&target) {
             return Err("unsupported target".into());
@@ -901,7 +911,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
             || var("RUSTLE_CLIF_ONLY") == "0")
     {
         return Err(
-                "AArch64 requires a oneshot Cranelift-only build, check, run, test, doc, rustdoc or rustc".into(),
+                "Cross-compilation requires a oneshot Cranelift-only build, check, run, test, doc, rustdoc or rustc".into(),
             );
     }
     let mut probe = None;
@@ -1623,7 +1633,7 @@ mod tests {
 
     #[test]
     fn cargo_target_selection() {
-        use super::{ARM64, cargo_targets};
+        use super::{ARM64, RV64, cargo_targets};
         let parse =
             |args: &[&str]| cargo_targets(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert_eq!(parse(&[]).unwrap(), (false, false));
@@ -1632,6 +1642,11 @@ mod tests {
             parse(&["--target", ARM64, "--target=host-tuple"]).unwrap(),
             (true, true)
         );
+        assert_eq!(
+            parse(&["--target", RV64, "--target", ARM64]).unwrap(),
+            (true, true)
+        );
+        assert!(parse(&["--target", RV64, "--target=other"]).is_err());
         assert!(parse(&["--target", ARM64, "--target=other"]).is_err());
         assert!(parse(&["--target"]).is_err());
     }

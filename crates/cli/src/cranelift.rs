@@ -1,6 +1,6 @@
 //! The target uses Rustle. Host tools and rustdoc-generated test programs
 //! select the same Cranelift dylib directly.
-use super::{ARM64, ARM64_LINKER, Result, TARGET, identify, option, var};
+use super::{Result, TARGET, cross_linker, identify, option, var};
 use sha2::{Digest, Sha256};
 use std::{
     collections::hash_map::DefaultHasher,
@@ -346,7 +346,7 @@ fn check_driver_flags<'a>(
     let validate_target = || -> Result<Option<&'a str>> {
         let value = option(flags, "--target")?;
         if value.is_some_and(|t| {
-            !matches!(t, TARGET | ARM64) && (driver == Driver::Rustc || !t.is_empty())
+            t != TARGET && cross_linker(t).is_none() && (driver == Driver::Rustc || !t.is_empty())
         }) {
             return Err("unsupported target".into());
         }
@@ -820,18 +820,13 @@ fn rustdoc_args(flags: &[String], abort: bool, version: &str) -> Result<Vec<Stri
 }
 
 fn target_linker(target: Option<&str>) -> &'static str {
-    if target == Some(ARM64) {
-        ARM64_LINKER
-    } else {
-        "gcc"
-    }
+    target.and_then(cross_linker).unwrap_or("gcc")
 }
 
 fn configure_linker(cmd: &mut Command, target: Option<&str>) {
     cmd.arg(format!("-Clinker={}", target_linker(target)));
-    // Only the host defaults to rust-lld. The linker-features switch itself
-    // is unstable on aarch64-unknown-linux-gnu.
-    if target != Some(ARM64) {
+    // Only the host defaults to rust-lld.
+    if target.and_then(cross_linker).is_none() {
         cmd.arg("-Clinker-features=-lld");
     }
 }
@@ -849,8 +844,8 @@ fn rustdoc(flags: &[String]) -> Result<()> {
         cmd.arg("--sysroot").arg(root);
     }
     let target = option(&args, "--target")?;
-    if target == Some(ARM64) && var("RUSTLE_CLIF_ONLY") != "1" {
-        return Err("AArch64 requires Cranelift-only mode".into());
+    if target.and_then(cross_linker).is_some() && var("RUSTLE_CLIF_ONLY") != "1" {
+        return Err("Cross-compilation requires Cranelift-only mode".into());
     }
     cmd.args(&args);
     if abort {
@@ -892,8 +887,8 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
         check_flags(flags, abort || strict_bin, &var("RUSTLE_CLIF_VERSION"))?;
     let mut cmd = Command::new(compiler);
     let mut backend = env::var("RUSTLE_CLIF_BACKEND")?;
-    if target == Some(ARM64) && var("RUSTLE_CLIF_ONLY") != "1" {
-        return Err("AArch64 requires Cranelift-only mode".into());
+    if target.and_then(cross_linker).is_some() && var("RUSTLE_CLIF_ONLY") != "1" {
+        return Err("Cross-compilation requires Cranelift-only mode".into());
     }
     if target.is_some() && !probe {
         super::watch::profiles::record(flags)?;
@@ -995,11 +990,17 @@ fn autocfg_probe(flags: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn cross_linker_only_applies_to_arm64() {
+    fn linker_must_match_target() {
+        use crate::{ARM64, ARM64_LINKER, RV64, RV64_LINKER};
         for (target, linker, valid) in [
-            (super::ARM64, super::ARM64_LINKER, true),
-            (super::ARM64, "gcc", false),
-            (super::TARGET, super::ARM64_LINKER, false),
+            (ARM64, ARM64_LINKER, true),
+            (ARM64, "gcc", false),
+            (super::TARGET, ARM64_LINKER, false),
+            (RV64, RV64_LINKER, true),
+            (RV64, "gcc", false),
+            (ARM64, RV64_LINKER, false),
+            (RV64, ARM64_LINKER, false),
+            (super::TARGET, RV64_LINKER, false),
             (super::TARGET, "gcc", true),
         ] {
             let flags = [format!("--target={target}"), format!("-Clinker={linker}")];

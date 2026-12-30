@@ -30,10 +30,12 @@ jobs:
           for arch in aarch64 riscv64; do
             tools/test-cross-unwind.sh target/tools/librustc_codegen_cranelift.so "$arch"
           done
-      - name: Run Cargo projects on AArch64 Linux with QEMU
-        run: tools/test-arm64-cli.sh target/tools/librustc_codegen_cranelift.so
-      - name: Rebuild AArch64 std and run a threaded executable
-        run: tools/test-arm64-std.sh target/tools/librustc_codegen_cranelift.so
+      - name: Run Cargo projects and rebuild std on AArch64 and RV64 Linux
+        run: |
+          for arch in aarch64 riscv64; do
+            tools/test-cross-cli.sh target/tools/librustc_codegen_cranelift.so "$arch"
+            tools/test-cross-std.sh target/tools/librustc_codegen_cranelift.so "$arch"
+          done
       - name: Compare AArch64 and RV64 calls with LLVM under emulation
         run: |
           python3 -m venv "$RUNNER_TEMP/abi"
