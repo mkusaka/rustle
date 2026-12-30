@@ -77,4 +77,13 @@ replace(
 )
 replace("self.frame_table.add_fde(self.cie_id.unwrap(), fde);",
         "self.frame_table.add_fde(cie, fde);")
+# RV64 PIC personality pointers use a signed 32-bit PC-relative offset to
+# DW.ref.<personality>. The reference itself contains a full-width address.
+replace(
+    "if module.isa().triple().architecture == target_lexicon::Architecture::X86_64 {",
+    """if matches!(module.isa().triple().architecture,
+                        target_lexicon::Architecture::X86_64
+                        | target_lexicon::Architecture::Riscv64(_))
+                    {""",
+)
 source.write_text(text)

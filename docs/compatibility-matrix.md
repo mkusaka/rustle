@@ -79,6 +79,16 @@ not imply matching `cfg(target_feature)`. In particular, AArch64 only
 exposes a subset of the features supported by the stock compiler. The
 Windows GNU backend still withholds reliable f128 support.
 
+### Linux panic unwinding on AArch64 and RV64
+
+Run `tools/test-cross-unwind.sh "$plugin" aarch64` or substitute `riscv64`.
+Install the corresponding GNU Linux rustup target, cross GCC, glibc and
+QEMU user emulator. Both LLVM and the patched Cranelift backend compile
+the same fixture at optimization levels 0 and 3 against the distributed
+target standard library. The test checks a panic payload and 13 drops
+through recursive calls, then a second payload and four more drops when
+joining a panicking thread. This exercises Rust cleanup on Linux only.
+
 ### AArch64 C calls
 
 With seven integer argument registers occupied, a two-register C

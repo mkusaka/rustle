@@ -21,10 +21,15 @@ jobs:
       - name: Build the patched Cranelift backend
         run: |
           rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src,rustc-codegen-cranelift-preview,llvm-tools-preview
-          rustup target add --toolchain nightly-2026-11-13 aarch64-unknown-linux-gnu
+          rustup target add --toolchain nightly-2026-11-13 aarch64-unknown-linux-gnu riscv64gc-unknown-linux-gnu
           sudo apt-get update -qq
-          sudo apt-get install -y binutils-aarch64-linux-gnu binutils-riscv64-linux-gnu gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+          sudo apt-get install -y binutils-aarch64-linux-gnu binutils-riscv64-linux-gnu gcc-aarch64-linux-gnu libc6-dev-arm64-cross gcc-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user
           tools/build-cranelift.sh
+      - name: Check panic unwinding on AArch64 and RV64 Linux
+        run: |
+          for arch in aarch64 riscv64; do
+            tools/test-cross-unwind.sh target/tools/librustc_codegen_cranelift.so "$arch"
+          done
       - name: Run Cargo projects on AArch64 Linux with QEMU
         run: tools/test-arm64-cli.sh target/tools/librustc_codegen_cranelift.so
       - name: Rebuild AArch64 std and run a threaded executable
