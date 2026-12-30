@@ -704,6 +704,11 @@ fn block_effects<'tcx>(
             let value = match rhs {
                 Rvalue::Use(x, _) => predicate(x),
                 Rvalue::UnaryOp(UnOp::Not, x) => fx.bcx.ins().icmp_imm_u(IntCC::Equal, predicate(x), 0),
+                // Comparison locals are canonical 0/1 predicates. Evaluate both
+                // sides of eager boolean operators without adding tangent edges.
+                Rvalue::BinaryOp(BinOp::BitAnd, pair) => fx.bcx.ins().band(predicate(&pair.0), predicate(&pair.1)),
+                Rvalue::BinaryOp(BinOp::BitOr, pair) => fx.bcx.ins().bor(predicate(&pair.0), predicate(&pair.1)),
+                Rvalue::BinaryOp(BinOp::BitXor, pair) => fx.bcx.ins().bxor(predicate(&pair.0), predicate(&pair.1)),
                 Rvalue::BinaryOp(op, operands) => {
                     let cc = match op {
                         BinOp::Eq => FloatCC::Equal,

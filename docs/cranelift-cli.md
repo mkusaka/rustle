@@ -434,7 +434,8 @@ fn main() {
 The implementation follows optimized MIR in local, non-generic
 functions. It supports copies, constants, negation, addition, subtraction,
 multiplication, division, remainder and direct scalar calls with available non-generic
-MIR. It differentiates `sqrt`, `exp`, `exp2`, `ln`, `log2`, `log10`, `sin`,
+MIR. Branch conditions can combine comparison results with eager boolean
+operators (`&`, `|`, `^`) and negation. It differentiates `sqrt`, `exp`, `exp2`, `ln`, `log2`, `log10`, `sin`,
 `cos`, `min`, `max`, `mul_add`, `powi`, `powf` and `copysign` through standard library intrinsics.
 `min` and `max` route the derivative to the chosen input. Equal values
 select the second argument. A single NaN selects the other argument.

@@ -333,7 +333,31 @@ fn fast(x: f64, y: f64) -> f64 {
 #[autodiff_forward(dcontract, Dual, Dual)]
 fn contract(x: f64) -> f64 { core::intrinsics::fmuladd(x, x, x) }
 
+#[autodiff_forward(dregion, Dual, Dual, Dual)]
+fn region(x: f32, y: f32) -> f32 {
+    if (x > 0.) & (y > 0.) { x * y }
+    else if (x < 0.) | (y < 0.) { -y }
+    else { y }
+}
+
+#[autodiff_reverse(rparity, Active, Active, Active)]
+fn parity(x: f64, y: f64) -> f64 {
+    if (x > 0.) ^ (y > 0.) { y * y } else { y }
+}
+
 fn main() {
+    for (x, y, expected) in [
+        (2., 3., (6., 11.)), (-2., 3., (-3., -4.)), (2., -3., (3., -4.)),
+        (-2., -3., (3., -4.)), (0., 3., (3., 4.)), (f32::NAN, 3., (3., 4.)),
+    ] {
+        assert_eq!(dregion(black_box(x), 1., black_box(y), 4.), expected);
+    }
+    for (x, y, expected) in [
+        (2., 3., (3., 0., 2.)), (-2., 3., (9., 0., 12.)), (2., -3., (9., 0., -12.)),
+        (-2., -3., (-3., 0., 2.)), (f64::NAN, 3., (9., 0., 12.)),
+    ] {
+        assert_eq!(rparity(black_box(x), black_box(y), 2.), expected);
+    }
     assert_eq!(drelaxed(black_box(5.), 1., black_box(2.), 2.), (11.5, -12.5));
     assert_eq!(rfast(black_box(5.), black_box(2.), 2.), (11.5, 12., -18.5));
     assert_eq!(dcontract(black_box(3.), 2.), (12., 14.));
