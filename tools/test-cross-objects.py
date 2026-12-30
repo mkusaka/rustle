@@ -63,9 +63,9 @@ check("aarch64_be-unknown-hermit", b"unsupported big-endian AArch64",
       source=matrix["SOURCE"] + b'#[unsafe(no_mangle)] pub extern "C" fn fp(x: f64) -> f64 { x }')
 check("aarch64_be-unknown-none-softfloat", b"soft-float signatures",
       source=matrix["SOURCE"] + b'#[unsafe(no_mangle)] pub extern "C" fn fp(x: f64) -> f64 { x }')
-for signature in (b"x: u128", b"_: f32," * 9 + b"x: u128", b"x: Pair", b"x: Padded", b"x: Large"):
+for signature in (b"x: u128", b"_: f32," * 9 + b"x: u128", b"x: Packed", b"x: Padded", b"x: Large"):
     check("aarch64_be-unknown-linux-gnu", b"unsupported big-endian AArch64",
-          source=matrix["SOURCE"] + b'#[repr(C)] pub struct Pair(u16, u16);'
+          source=matrix["SOURCE"] + b'#[repr(C, packed)] pub struct Packed(u16, u16);'
           + b'#[repr(C)] pub struct Padded(u8, u32); #[repr(C)] pub struct Large(u64, u64, u64);'
           + b'#[unsafe(no_mangle)] pub extern "C" fn unsupported('
           + signature + b') {}')

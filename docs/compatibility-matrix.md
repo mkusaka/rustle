@@ -217,9 +217,10 @@ that class occupy the low bits of eight-byte stack slots. The remaining
 registers in the other bank stay available.
 
 The C ABI also accepts unpacked `#[repr(C)]` structs with contiguous
-integer fields, size 8 or 16 bytes and alignment up to 8 bytes, when
-rustc classifies them as one or two 64-bit words. A two-word argument
-goes entirely on the stack if only x7 remains. The backend rejects
+integer fields, size 1 to 16 bytes and alignment up to 8 bytes, when
+rustc classifies them in 64-bit units. The final partial word occupies
+the high bits of a register or stack slot. A two-word argument goes
+entirely on the stack if only x7 remains. The backend rejects
 other aggregate signatures, variadics, assembly, TLS accesses, SIMD
 values and wider integers in the lowered IR. Memory-only vector
 construction can compile when the backend stores each lane as a scalar.
@@ -235,7 +236,8 @@ callee checks sign extension of narrow signed values passed on the stack.
 A second call verifies the write. Additional calls check both scalar FP
 return widths and exhaust the FP bank before the integer registers.
 The probe checks interleaved `f32`, `f64`, `u16` and `f32` stack arguments,
-plus struct argument and return order across the x7 boundary.
+plus struct argument and return order across the x7 boundary. It
+includes 3-, 4- and 12-byte structs with partial words.
 It runs at O0 and O3, disabling linker relaxation in the optimized run.
 
 Hermit and bare-metal soft-float reject FP and aggregate signatures.

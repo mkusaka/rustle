@@ -21,6 +21,9 @@ impl Copy for f32 {}
 records = base + b"""
 #[repr(C)] pub struct Word(u32, u16, u16);
 #[repr(C)] pub struct Pair(u32, u16, u16, u64);
+#[repr(C)] pub struct Three(u8, u8, u8);
+#[repr(C)] pub struct Half(u16, u16);
+#[repr(C)] pub struct Tail(u32, u32, u32);
 """
 provider = records.replace(b"rustle_identity", b"provider_identity") + b"""
 #[unsafe(no_mangle)] pub static mut DATA: u64 = 0x1020304050607080;
@@ -71,6 +74,15 @@ provider = records.replace(b"rustle_identity", b"provider_identity") + b"""
     *out = j;
     i
 }
+#[unsafe(no_mangle)] pub extern "C" fn compact(x: Three, y: Half) -> Tail {
+    Tail(x.0 as u32, x.2 as u32, y.1 as u32)
+}
+#[unsafe(no_mangle)] pub extern "C" fn fragment(
+    _a: u8, _b: u8, _c: u8, _d: u8, _e: u8, _f: u8, _g: u8, x: Tail, last: Half,
+) -> Three {
+    match x.2 { 0xa9b8 => {}, _ => return Three(0, 0, 0) }
+    Three(x.0 as u8, x.1 as u8, last.1 as u8)
+}
 #[unsafe(no_mangle)] pub extern "C" fn flip(x: Word) -> Word {
     Word(x.0, x.2, x.1)
 }
@@ -92,6 +104,8 @@ provider = records.replace(b"rustle_identity", b"provider_identity") + b"""
 caller = records + b"""
 unsafe extern "C" {
     static mut DATA: u64;
+    fn compact(x: Three, y: Half) -> Tail;
+    fn fragment(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, x: Tail, last: Half) -> Three;
     fn flip(x: Word) -> Word;
     fn combine(x: Pair, y: Word) -> Pair;
     fn boundary(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, x: Pair, last: u16) -> Pair;
@@ -109,6 +123,11 @@ unsafe extern "C" {
     out: *mut u32, small: *mut f32, large: *mut f64, copy: *mut f32,
     wide: *mut f64, narrow: *mut f32, pair: *mut Pair,
 ) -> u64 {
+    let tail = compact(Three(0x91, 0x72, 0xf3), Half(0xc7d6, 0xa9b8));
+    let sample = fragment(1, 2, 3, 4, 5, 6, 7, tail, Half(0x9371, 0x46bc));
+    match sample.0 { 0x91 => {}, _ => return 41 }
+    match sample.1 { 0xf3 => {}, _ => return 42 }
+    match sample.2 { 0xbc => {}, _ => return 43 }
     let word = flip(Word(0x12345678, 0xabcd, 0x9876));
     let value = combine(Pair(1, 0x2468, 3, 0x9988776655443322), word);
     *pair = boundary(1, 2, 3, 4, 5, 6, 7, value, 0x9845);

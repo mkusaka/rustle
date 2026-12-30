@@ -138,13 +138,13 @@ after("abi/mod.rs", """fn rustle_stack_signature<'tcx>(
                 PassMode::Direct(_) => arg.layout.size.bytes() > 8 || !matches!(arg.layout.ty.kind(),
                     ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_)
                     | ty::Ref(..) | ty::RawPtr(..) | ty::FnPtr(..)),
-                // One or two complete native words transfer in memory
-                // order. Partial words and padding need separate handling.
+                // One or two native words transfer in memory order.
+                // Do not transfer uninitialized padding between fields.
                 PassMode::Cast { ref cast, pad_i32_count: 0 }
                     if abi.conv == CanonAbi::C && !crate::rustle_be8_strict(tcx.sess)
                         && matches!(arg.layout.ty.kind(), ty::Adt(def, _)
                             if def.is_struct() && def.repr().c() && def.repr().pack.is_none())
-                        && matches!(arg.layout.size.bytes(), 8 | 16) && arg.layout.align.bytes() <= 8
+                        && matches!(arg.layout.size.bytes(), 1..=16) && arg.layout.align.bytes() <= 8
                         && cast.prefix.is_empty() && cast.rest_offset.is_none()
                         && cast.rest.unit.kind == rustc_abi::RegKind::Integer
                         && cast.rest.unit.size.bytes() == 8 && cast.rest.total == arg.layout.size =>
@@ -268,3 +268,24 @@ fn rustle_popcnt(fx: &mut FunctionCx<'_, '_, '_>, value: Value) -> Value {
     clif_intcast(fx, count, ty, false)
 }
 """)
+
+# BE8 aggregates are left-justified in their last x register or stack slot,
+# unlike narrow scalar arguments. A full i64 load from the existing padded
+# scratch copy places live bytes at the high end. Decode with a matching
+# full-word store into the incoming slot, then use only the type's layout.
+mode = src / "abi/pass_mode.rs"
+code = mode.read_text()
+for anchor, replacement, expected in (
+    ("fn cast_target_to_abi_params(cast: &CastTarget)",
+     "fn cast_target_to_abi_params(cast: &CastTarget, be8: bool)", 1),
+    ("cast_target_to_abi_params(cast).into_iter()",
+     "cast_target_to_abi_params(cast, crate::rustle_be8(tcx.sess)).into_iter()", 2),
+    ("cast_target_to_abi_params(cast);",
+     "cast_target_to_abi_params(cast, crate::rustle_be8(fx.tcx.sess));", 2),
+    ("    if rem_bytes != 0 {", """    if rem_bytes != 0 {
+        let rem_bytes = if be8 && cast.rest.unit.size.bytes() == 8 { 8 } else { rem_bytes };""", 1),
+):
+    if code.count(anchor) != expected:
+        raise SystemExit("Unexpected aggregate word lowering")
+    code = code.replace(anchor, replacement)
+mode.write_text(code)
