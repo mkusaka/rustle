@@ -31,7 +31,9 @@ path.write_text(head + """
                         .count()
                 } else { fixed_arg_count };
                 rustle_stack_signature(fx.tcx, fn_abi, &mut abi_params);
-                if fn_abi.args.iter().any(|a| !rustle_va_supported(fx.tcx, a))
+                if fn_abi.args.iter().enumerate().any(|(i, a)| {
+                    !rustle_va_supported(fx.tcx, a, i < fn_abi.fixed_count as usize)
+                })
                     || abi_params.iter().enumerate().any(|(i, p)| !(matches!(p.value_type,
                         types::I8 | types::I16 | types::I32 | types::I64 | types::I128 | types::F32 | types::F64)
                         // Only fixed half arguments use the Darwin FP bank. Unnamed

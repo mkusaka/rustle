@@ -544,7 +544,7 @@ def inline_config_allowed(text, *, targets_only=False):
     if key in ("build.incremental", "build.analysis.enabled", "build.sbom", "net.offline",
                "target-applies-to-host", "unstable.any-build-script-metadata", "unstable.dual-proc-macros",
                "unstable.embed-metadata", "unstable.build-dir-new-layout", "unstable.panic-abort-tests",
-               "unstable.build-analysis", "unstable.mem-stats", "unstable.section-timings",
+               "unstable.build-analysis", "unstable.mem-stats", "unstable.section-timings", "unstable.hint-msrv",
                "unstable.binary-dep-depinfo", "unstable.rustdoc-depinfo", "unstable.rustdoc-scrape-examples",
                "unstable.rustdoc-mergeable-info", "unstable.rustdoc-map") or manifest_setting(key):
         return boolean

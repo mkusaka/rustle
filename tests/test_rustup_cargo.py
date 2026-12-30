@@ -154,7 +154,7 @@ echo 'alias."ci.check.rs" = ["check", "--locked"]'
 
     def test_profile_globals(self):
         for name in ("profile-rustflags", "codegen-backend", "panic-immediate-abort", "feature-unification",
-                     "public-dependency", "profile-hint-mostly-unused", "hint-min-opt-level",
+                     "public-dependency", "profile-hint-mostly-unused", "hint-min-opt-level", "hint-msrv",
                      "minimal-versions", "direct-minimal-versions", "avoid-dev-deps", "sbom",
                      "host-config", "target-applies-to-host", "any-build-script-metadata", "dual-proc-macros",
                      "embed-metadata", "embed-metadata=no", "build-dir-new-layout", "build-dir-new-layout=no",

@@ -436,9 +436,11 @@ named f16, f64 and f128 arguments followed by variadic values, including
 f128 across the register and stack boundary. Linux GNU and musl each
 run 612 mixed-compiler calls and 306 LLVM controls. Nine further
 targets each run 136 mixed calls and 68 controls. The homogeneous
-floating-point aggregate probe tests fixed parameters on Linux GNU
-and FreeBSD, with 576 mixed calls and 288 controls each. These probes
-execute under emulation.
+floating-point aggregate probe tests named records of one to four
+`f16` or bfloat16 fields before unnamed double and integer arguments
+on Linux GNU, Linux musl, FreeBSD and Darwin. Each target runs 576
+mixed calls and 288 controls. GNU and FreeBSD repeat those counts
+for `f32` and `f64` records. These probes execute under emulation.
 
 The cross-platform HFA probe checks named and unnamed records of
 one to four f32 or f64 fields. It compares every field's NaN payload

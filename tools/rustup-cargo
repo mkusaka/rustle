@@ -71,7 +71,7 @@ while (( $# )); do
                 embed-metadata|embed-metadata=*|build-dir-new-layout|build-dir-new-layout=*|\
                 build-std|build-std=*|build-std-features=*|\
                 profile-rustflags|codegen-backend|panic-abort-tests|panic-immediate-abort|public-dependency|\
-                profile-hint-mostly-unused|hint-min-opt-level|minimal-versions|direct-minimal-versions)
+                profile-hint-mostly-unused|hint-min-opt-level|hint-msrv|minimal-versions|direct-minimal-versions)
                     globals+=("-Z$unstable") ;;
                 *)
                     echo 'Unsupported Rustle global -Z option.' >&2

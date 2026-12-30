@@ -642,10 +642,22 @@ It acquires 1,073,741,822 read guards on Linux and can take hours under
 QEMU. The runner checks the pinned case count and filters no other test
 in the selected suites.
 
-The probe excludes Windows-only crates, the compile-only
-`ambiguous-hash_map` fixture and the process-spawning fixtures
-`process_spawning` and `pipe_subprocess`. Those two fixtures re-execute
-a target binary without the QEMU command prefix.
+The default probe excludes Windows-only crates, the compile-only
+`ambiguous-hash_map` fixture and two process tests. Stage the latter
+in a new directory for a matching GNU/Linux host or full-system guest.
+
+```bash
+python3 tools/test-cross-std-integration.py "$root/bin/rustc" "$RUSTLE_CLIF_BACKEND" aarch64 --stage-process arm-process
+```
+
+Copy the entire directory to writable, executable storage on the target
+and run `sh arm-process/run.sh`. Use `riscv64` for RV64. Staging compiles
+both versions and does not count as an execution pass. The runner checks
+`process_spawning` by name, including the child copied to a temporary
+directory and found through PATH. It runs `pipe_subprocess` with the
+upstream harness disabled and compares the confirmation printed after
+the parent reads its child's pipe. Both tests re-execute target binaries.
+QEMU user mode alone cannot generally execute these children.
 
 ## Check the GNU C variadic ABI
 

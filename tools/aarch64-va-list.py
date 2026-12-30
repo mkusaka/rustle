@@ -108,14 +108,20 @@ inject("abi/mod.rs", anchor, """
 with (root / "abi/mod.rs").open("a") as out:
     out.write("""
 
-fn rustle_va_supported<'tcx>(tcx: TyCtxt<'tcx>, arg: &rustc_target::callconv::ArgAbi<'tcx, Ty<'tcx>>) -> bool {
+fn rustle_va_supported<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    arg: &rustc_target::callconv::ArgAbi<'tcx, Ty<'tcx>>,
+    fixed: bool,
+) -> bool {
     match arg.mode {
         PassMode::Direct(_) | PassMode::Ignore => true,
         PassMode::Cast { .. } | PassMode::Indirect { .. } => {
             let params = arg.get_abi_param(tcx);
             (params.len() <= 2 && params.iter().all(|p| p.value_type.is_int()))
                 || (matches!(arg.mode, PassMode::Cast { .. })
-                    && aarch64_hfa_params(&params)
+                    && (aarch64_hfa_params(&params)
+                        || (fixed && !tcx.sess.target.is_like_windows
+                            && aarch64_half_hfa(tcx, arg, &params)))
                     && arg.layout.align.bytes() <= 8)
         }
         _ => false,
@@ -125,7 +131,7 @@ fn rustle_va_supported<'tcx>(tcx: TyCtxt<'tcx>, arg: &rustc_target::callconv::Ar
 fn rustle_aarch64_va_layout(fx: &FunctionCx<'_, '_, '_>) -> (usize, usize, i64) {
     let (mut gp, mut fp, mut stack) = (0, 0, 0u64);
     for arg in fx.fn_abi.args.iter() {
-        if !rustle_va_supported(fx.tcx, arg) {
+        if !rustle_va_supported(fx.tcx, arg, true) {
             fx.tcx.dcx().span_fatal(fx.mir.span, "unsupported AArch64 variadic fixed argument");
         }
         let params = arg.get_abi_param(fx.tcx);

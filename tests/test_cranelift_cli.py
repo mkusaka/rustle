@@ -3111,6 +3111,26 @@ rustflags = ["--cfg=arm_ci"]
                     self.assertEqual(configured.stdout.strip(), "standalone")
                     self.assertFalse((self.root / "target").exists())
 
+    def test_package_msrv_hints(self):
+        self.require_clif()
+        dep = self.root / "dep"
+        (dep / "src").mkdir(parents=True)
+        (dep / "Cargo.toml").write_text(
+            '[package]\nname="dep"\nversion="0.1.0"\nedition="2021"\nrust-version="1.65.0"\n')
+        (dep / "src/lib.rs").write_text("pub fn answer() -> u32 { 42 }")
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('rust-version="1.70.0"\n[dependencies]\ndep={path="dep"}\n')
+        (self.root / "ci.toml").write_text("[unstable]\nhint-msrv=true\n")
+        for item, setting in (("0", "ci.toml"), ("1", "unstable.hint-msrv=true")):
+            with self.subTest(python=item):
+                result = self.invoke("check", "-vv", "--config", setting, "--target-dir", "msrv-" + item,
+                                     RUSTLE_PYTHON=item)
+                for crate, version in (("dep", "1.65.0"), ("clif_app", "1.70.0")):
+                    self.assertTrue(any(f"--crate-name {crate} " in line and f"hint-msrv={version}" in line
+                                        for line in result.stderr.splitlines()))
+                bad = self.invoke("check", "--config=unstable.hint-msrv=1", ok=False, RUSTLE_PYTHON=item)
+                self.assertIn("unsupported inline --config", bad.stderr)
+
     def test_dependency_visibility_and_hints(self):
         self.require_clif()
         dep = self.root / "dep"

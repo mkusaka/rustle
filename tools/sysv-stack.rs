@@ -477,6 +477,17 @@ fn aarch64_hfa_params(params: &[AbiParam]) -> bool {
         && params.iter().all(|p| p.value_type == params[0].value_type)
 }
 
+fn aarch64_half_hfa<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    arg: &rustc_target::callconv::ArgAbi<'tcx, Ty<'tcx>>,
+    params: &[AbiParam],
+) -> bool {
+    (1..=4).contains(&params.len())
+        && params.iter().all(|p| p.value_type == types::F16)
+        && arg.layout.align.bytes() == 2 && arg.layout.size.bytes() == (2 * params.len()) as u64
+        && crate::rustle_aarch64_fp_abi(tcx.sess)
+}
+
 fn aarch64_hfa_fixes<'tcx>(
     tcx: TyCtxt<'tcx>,
     abi: &FnAbi<'tcx, Ty<'tcx>>,
@@ -497,10 +508,8 @@ fn aarch64_hfa_fixes<'tcx>(
         {
             fixes.push((index + n - 1, RustleStackFix::StackWord(last.value_type)));
         }
-        let half = !abi.c_variadic && (2..=4).contains(&n)
-            && params.iter().all(|p| p.value_type == types::F16)
-            && arg.layout.align.bytes() == 2 && arg.layout.size.bytes() == (2 * n) as u64
-            && crate::rustle_aarch64_fp_abi(tcx.sess);
+        let half = (!abi.c_variadic || ordinal < abi.fixed_count as usize)
+            && aarch64_half_hfa(tcx, arg, &params);
         let hfa = matches!(arg.mode, PassMode::Cast { .. })
             && (half || aarch64_hfa_params(&params));
         // Apple passes all unnamed fields on the stack via integer
@@ -522,7 +531,7 @@ fn aarch64_hfa_fixes<'tcx>(
         }
         // On ELF and Windows, the entire half-precision HFA fits in one
         // eight-byte slot. On Darwin, CLIF already packs adjacent halves.
-        if spill && half && !tcx.sess.target.is_like_darwin {
+        if spill && half && n > 1 && !tcx.sess.target.is_like_darwin {
             fixes.push((index, RustleStackFix::PackF16(n)));
         }
         // Non-Apple CLIF rounds each scalar spill up to 8 bytes.

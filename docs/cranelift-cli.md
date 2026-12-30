@@ -699,6 +699,12 @@ This lets the workspace
 declare other profiles, even if Rustle cannot build them. Selecting an
 incompatible backend still fails.
 
+To pass each package's minimum Rust version to the compiler for linting,
+use `cargo +rustle -Zhint-msrv check` or
+`cargo rustle check --config unstable.hint-msrv=true`.
+With this option enabled, the pinned compiler requires all three version
+components, for example `rust-version = "1.65.0"`.
+
 For a single-file package, `cargo rustle -Zscript tool.rs --help` passes
 `--help` to the program. Use a path such as `./tool` for extensionless scripts.
 To pass Cargo options after the command, use `cargo rustle run -Zscript -m tool.rs`

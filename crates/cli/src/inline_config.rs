@@ -599,6 +599,7 @@ fn allowed(text: &str) -> bool {
             "any-build-script-metadata"
             | "dual-proc-macros"
             | "panic-abort-tests"
+            | "hint-msrv"
             | "embed-metadata"
             | "build-dir-new-layout"
             | "build-analysis"
@@ -1357,6 +1358,8 @@ mod tests {
             "unstable.minimal-versions=true",
             "unstable.direct-minimal-versions=true",
             "unstable.avoid-dev-deps=true",
+            "unstable.hint-msrv=true",
+            "unstable.hint-msrv=false",
             "unstable.panic-abort-tests=true",
             "unstable.panic-abort-tests=false",
             "unstable.host-config=true",
@@ -1497,6 +1500,7 @@ mod tests {
             "unstable.minimal-versions='all'",
             "unstable.direct-minimal-versions=1",
             "unstable.avoid-dev-deps='yes'",
+            "unstable.hint-msrv=1",
             "unstable.panic-abort-tests='true'",
             "unstable.host-config='yes'",
             "target-applies-to-host=0",

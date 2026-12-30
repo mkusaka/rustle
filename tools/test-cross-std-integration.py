@@ -9,8 +9,8 @@ import subprocess
 import tempfile
 
 TARGETS = {"riscv64": "riscv64gc-unknown-linux-gnu", "aarch64": "aarch64-unknown-linux-gnu"}
-# Process-spawning tests require host binfmt_misc to re-execute the target
-# binary without a QEMU prefix. The Windows tests are cfg-disabled on Linux.
+# Re-execution and PATH search require a target kernel or binfmt support.
+PROCESS = ("process_spawning", "pipe-subprocess")
 SUITES = {
     "builtin-clone": 1, "create_dir_all_bare": 1, "env": 8, "env_modify": 8,
     "eq-multidispatch": 1, "error": 14, "istr": 5, "log-knows-the-names-of-variants-in-std": 1,
@@ -22,11 +22,36 @@ SUITES = {
 
 
 def test_manifest(name):
+    if name == "pipe-subprocess":
+        return '[[test]]\nname = "pipe-subprocess"\npath = "tests/pipe_subprocess.rs"\nharness = false\n'
     suffix = "/lib" if name in ("sync", "thread_local") else ""
     return f'[[test]]\nname = "{name}"\npath = "tests/{name}{suffix}.rs"\n'
 
 
-def run(compiler, plugin, arch, root, suites, build_std, stress):
+def stage_process_runner(directory):
+    script = directory / "run.sh"
+    script.write_text("""#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+export LC_ALL=C RUST_BACKTRACE=0
+unset I_AM_THE_CHILD
+for engine in LLVM Rustle; do
+    (
+        cd "$engine"
+        ./process_spawning --test-threads=1 >result
+        grep -Fx 'test issue_15149 ... ok' result
+        grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;' result
+        ./pipe-subprocess >pipe
+        grep -Fx 'Test pipe_subprocess.rs success' pipe
+    )
+done
+cmp LLVM/pipe Rustle/pipe
+echo "Both std process tests passed with LLVM and Rustle"
+""")
+    script.chmod(0o755)
+
+
+def run(compiler, plugin, arch, root, suites, build_std, stress, stage=None):
     target = TARGETS[arch]
     sysroot = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
     cargo = sysroot / "bin/cargo"
@@ -79,6 +104,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(skip_unsupported_miri_test
                        if obj.get("executable") and obj.get("target", {}).get("name") == name]
             if not binary.resolve(strict=True).is_relative_to((root / label).resolve()):
                 raise RuntimeError(f"unexpected test binary outside scratch target: {binary}")
+            if stage:
+                (stage / label).mkdir(exist_ok=True)
+                shutil.copy2(binary, stage / label / name)
+                continue
             result = subprocess.run([*runner, binary, "--test-threads=1", *filters], cwd=root, env=env,
                                     text=True, stdout=subprocess.PIPE, timeout=None if stress else 1800)
             if result.returncode:
@@ -97,12 +126,18 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(skip_unsupported_miri_test
                 raise RuntimeError(f"incomplete {name} results: {result.stdout[-1000:]}")
             results.append(rows)
             binary.unlink()
+        if stage:
+            continue
         if results[0] != results[1]:
             raise RuntimeError(f"{name} differs from LLVM: {set(results[0]) ^ set(results[1])}")
         passed = sum(s == "ok" for _, s in results[0])
         total += passed
         ignored += len(results[0]) - passed
         print(f"{target} {name} matches LLVM: {passed} passed, {len(results[0])-passed} ignored", flush=True)
+    if stage:
+        stage_process_runner(stage)
+        print(f"Staged {target} process tests. Run {stage}/run.sh on the target.")
+        return
     print(f"{target} std integration matches LLVM: {total} passed, {ignored} ignored, {skipped} filtered", flush=True)
 
 
@@ -114,7 +149,11 @@ if __name__ == "__main__":
     parser.add_argument("--suite", action="append", choices=[*SUITES, "run-time-detect"])
     parser.add_argument("--build-std", action="store_true", help="rebuild std with each backend")
     parser.add_argument("--stress", action="store_true", help="include all 1,073,741,822 read-lock acquisitions")
+    parser.add_argument("--stage-process", type=Path, metavar="DIR",
+                        help="prepare the two process tests for a native host or full-system guest")
     args = parser.parse_args()
+    if args.stage_process and (args.suite or args.stress):
+        parser.error("--stage-process selects only the process tests")
     suites = dict(SUITES)
     if args.arch == "aarch64":
         suites["run-time-detect"] = 1
@@ -122,6 +161,9 @@ if __name__ == "__main__":
         if set(args.suite) - suites.keys():
             parser.error("run-time-detect has no RV64 tests on this nightly")
         suites = {name: suites[name] for name in args.suite}
+    if args.stage_process:
+        args.stage_process.mkdir()
+        suites = PROCESS
     with tempfile.TemporaryDirectory() as tmp:
         run(args.compiler.resolve(strict=True), args.plugin.resolve(strict=True), args.arch, Path(tmp),
-            suites, args.build_std, args.stress)
+            suites, args.build_std, args.stress, args.stage_process)
