@@ -41,6 +41,39 @@ class WorkspaceSelection(unittest.TestCase):
             self.assertTrue(bare(data, flags))
             self.assertFalse(bare(data, [*flags, "--exclude=bare"]))
 
+    def test_aggregate_package_and_target_selection(self):
+        bare = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["bare_project"]
+        with tempfile.TemporaryDirectory() as tmp:
+            def target(name, kind, is_bare):
+                src = Path(tmp) / (name + ".rs")
+                src.write_text("#![no_main]" if is_bare else "fn main() {}")
+                return {"kind": [kind], "name": name, "src_path": str(src)}
+
+            targets = [target("bare", "bin", True)]
+            data = {"packages": [{"name": "bare", "targets": targets},
+                                 {"name": "host", "targets": [target("host", "bin", False)]}]}
+            for args in (["-p", "bare", "-p", "host"], ["--package=bare", "-phost"],
+                         ["-vpbare", "--package", "host"], ["-pbare", "-ph*"],
+                         ["-pbare", "--package=host@0.1.0"]):
+                self.assertFalse(bare(data, args), args)
+            self.assertTrue(bare(data, ["-vpbare"]))
+            for package in data["packages"]:
+                package["id"] = package["name"]
+            data["packages"].append({"name": "lib", "id": "lib",
+                                     "targets": [{"kind": ["lib"], "name": "lib"}]})
+            data["workspace_default_members"] = ["bare", "lib"]
+            self.assertFalse(bare(data, []))
+            self.assertTrue(bare(data, [], running=True))
+            self.assertFalse(bare(data, ["-pbare", "-plib"]))
+            self.assertTrue(bare(data, ["-pbare", "-plib", "--bins"]))
+            self.assertFalse(bare(data, ["--workspace", "--exclude=host"]))
+            targets.extend([target("hosted", "bin", False), target("normal", "example", False),
+                            target("minimal", "example", True)])
+            for args in (["--bin=bare", "--bin", "hosted"], ["--bin=bare", "--example", "normal"],
+                         ["--example=minimal", "--example=normal"], ["--bins", "--example=minimal"]):
+                self.assertFalse(bare(data, ["-pbare", *args]), args)
+            self.assertTrue(bare(data, ["-pbare", "--bin", "bare", "--example=minimal"]))
+
 
 class WatchProfiles(unittest.TestCase):
     def test_watch_final_cargo_config_inputs(self):

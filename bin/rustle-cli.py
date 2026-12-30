@@ -941,32 +941,51 @@ pub fn entry() -> u8 { 42 }
         print("ELF execution: ok (42)")
 
 
-def bare_project(metadata, flags):
-    if {"--lib", "--examples", "--all-targets"} & set(flags):
-        return False
-    package = (option(flags, "-p") or option(flags, "--package") or
-               next((a[2:] for a in flags if a.startswith("-p") and len(a) > 2), None))
-    example = option(flags, "--example")
-    kind = "example" if example else "bin"
-    selected = example or option(flags, "--bin")
+def bare_project(metadata, flags, *, running=False):
+    groups = {key: set() for key in ("--package", "--exclude", "--bin", "--example")}
+    args = iter(flags)
+    for arg in args:
+        if short := re.fullmatch(r"-[qvr]*p(.*)", arg):
+            key, inline, value = "--package", short[1], short[1].removeprefix("=")
+        else:
+            key, inline, value = arg.partition("=")
+        if key in ("--lib", "--examples", "--all-targets", "--test", "--tests", "--bench", "--benches"):
+            return False
+        if key not in groups:
+            continue
+        if not inline:
+            value = next(args, None)
+            if value is None:
+                raise Error("missing argument to " + key)
+        if any(c in value for c in "*?[@:#/"):
+            return False
+        groups[key].add(value)
     workspace = bool({"--workspace", "--all"} & set(flags))
-    exclusions = set(option_values(flags, "--exclude"))
+    bins, examples = groups["--bin"], groups["--example"]
+    defaults = not bins and not examples and "--bins" not in flags
     found = False
     for p in metadata.get("packages", []):
         if workspace:
-            if p["name"] in exclusions:
+            if p["name"] in groups["--exclude"]:
                 continue
-        elif package:
-            if p["name"] != package:
+        elif groups["--package"]:
+            if p["name"] not in groups["--package"]:
                 continue
         elif p["id"] not in metadata["workspace_default_members"]:
             continue
+        member_selected = False
         for target in p["targets"]:
-            if target["kind"][0] != kind or (selected and selected != target["name"]):
+            if target["kind"][0] == "bin":
+                if "--bins" not in flags and (bins or examples) and target["name"] not in bins:
+                    continue
+            elif target["kind"][0] != "example" or target["name"] not in examples:
                 continue
             if not bare_root([target["src_path"]]):
                 return False
-            found = True
+            member_selected = True
+        if defaults and not running and not member_selected:
+            return False
+        found |= member_selected
     return found
 
 
@@ -1164,7 +1183,8 @@ def plan(command, args, env, watch_inputs=None):
     if not bridge and not env.get("RUSTLE_DRIVER") and requested in ("", "auto"):
         if not testing and command in ("build", "run", "watch"):
             metadata = workspace_metadata()
-        if metadata is None or not bare_project(metadata, flags):
+        running = command == "run" or (command == "watch" and "--run" in flags)
+        if metadata is None or not bare_project(metadata, flags, running=running):
             requested = env["RUSTLE_ENGINE"] = "cranelift"
         else:
             requested = env["RUSTLE_ENGINE"] = "rattle"

@@ -115,10 +115,20 @@ type WorkspaceProbe = (PathBuf, serde_json::Value);
 // the final rustc wrapper sees the binary. Preserve the single-Cargo fast
 // path for a conventional package with one default binary.
 fn bare_project(flags: &[String], probe: &mut Option<WorkspaceProbe>) -> Result<bool> {
-    if flags
-        .iter()
-        .any(|f| matches!(f.as_str(), "--lib" | "--examples" | "--all-targets"))
-    {
+    if flags.iter().any(|f| {
+        matches!(
+            f.split('=').next(),
+            Some(
+                "--lib"
+                    | "--examples"
+                    | "--all-targets"
+                    | "--test"
+                    | "--tests"
+                    | "--bench"
+                    | "--benches"
+            )
+        )
+    }) {
         return Ok(false);
     }
     let manifest = project_manifest(flags)?;
@@ -135,7 +145,7 @@ fn bare_project(flags: &[String], probe: &mut Option<WorkspaceProbe>) -> Result<
             matches!(f.as_str(), "--workspace" | "--all")
                 || f.starts_with("--example")
                 || f.starts_with("--package")
-                || f.starts_with("-p")
+                || short_package(f).is_some()
         })
     {
         return Ok(bare_file(&dir.join("src/main.rs")));
@@ -198,51 +208,89 @@ fn metadata_for_target(
     Ok(serde_json::from_slice(&result.stdout)?)
 }
 
+// Cargo accepts -p NAME, -pNAME and clusters such as -vpNAME.
+fn short_package(arg: &str) -> Option<&str> {
+    arg.strip_prefix('-')?
+        .trim_start_matches(['q', 'v', 'r'])
+        .strip_prefix('p')
+}
+
 fn bare_target(flags: &[String], data: &serde_json::Value) -> Result<bool> {
-    let package = option(flags, "-p")?
-        .or(option(flags, "--package")?)
-        .or_else(|| {
-            flags
-                .iter()
-                .find_map(|a| a.strip_prefix("-p").filter(|s| !s.is_empty()))
-        });
-    let example = option(flags, "--example")?;
-    let kind = if example.is_some() { "example" } else { "bin" };
-    let selected = example.or(option(flags, "--bin")?);
-    let all = flags.iter().any(|a| a == "--workspace" || a == "--all");
-    // Exact exclusions can remove the last hosted binary. Leave patterns
-    // to Cargo and keep the conservative hosted choice for ambiguous sets.
+    let mut packages = Vec::new();
     let mut exclusions = Vec::new();
+    let mut bins = Vec::new();
+    let mut examples = Vec::new();
+    let mut all = false;
+    let mut all_bins = false;
     let mut args = flags.iter();
     while let Some(arg) = args.next() {
-        if arg == "--exclude" {
-            exclusions.push(args.next().ok_or("missing argument to --exclude")?.as_str());
-        } else if let Some(name) = arg.strip_prefix("--exclude=") {
-            exclusions.push(name);
-        }
-    }
-    let mut found = false;
-    for p in data["packages"].as_array().into_iter().flatten() {
-        if all
-            && p["name"]
-                .as_str()
-                .is_some_and(|name| exclusions.contains(&name))
-        {
-            continue;
-        }
-        if let Some(pkg) = package.filter(|_| !all) {
-            if p["name"] != pkg {
+        let (key, value) = if let Some(package) = short_package(arg) {
+            (
+                "--package",
+                (!package.is_empty()).then(|| package.strip_prefix('=').unwrap_or(package)),
+            )
+        } else {
+            arg.split_once('=')
+                .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)))
+        };
+        let names = match key {
+            "--workspace" | "--all" => {
+                all = true;
                 continue;
             }
-        } else if !all
-            && !data["workspace_default_members"]
+            "--bins" => {
+                all_bins = true;
+                continue;
+            }
+            "--lib" | "--examples" | "--all-targets" | "--test" | "--tests" | "--bench"
+            | "--benches" => return Ok(false),
+            "--package" => &mut packages,
+            "--exclude" => &mut exclusions,
+            "--bin" => &mut bins,
+            "--example" => &mut examples,
+            _ => continue,
+        };
+        let value = match value {
+            Some(value) => value,
+            None => args
+                .next()
+                .ok_or_else(|| format!("missing argument to {key}"))?
+                .as_str(),
+        };
+        // A glob or qualified package ID may select additional hosted targets.
+        // Leave their resolution to Cargo using the general backend.
+        if value.contains(['*', '?', '[', '@', ':', '#', '/']) {
+            return Ok(false);
+        }
+        names.push(value);
+    }
+    let running = matches!(flags.first().map(String::as_str), Some("run" | "r"))
+        || flags.iter().any(|arg| arg == "--run");
+    let defaults = bins.is_empty() && examples.is_empty() && !all_bins;
+    let mut found = false;
+    for p in data["packages"].as_array().into_iter().flatten() {
+        let name = p["name"].as_str().unwrap_or_default();
+        let selected = if all {
+            !exclusions.contains(&name)
+        } else if !packages.is_empty() {
+            packages.contains(&name)
+        } else {
+            data["workspace_default_members"]
                 .as_array()
                 .is_some_and(|ids| ids.contains(&p["id"]))
-        {
+        };
+        if !selected {
             continue;
         }
+        let mut member_selected = false;
         for target in p["targets"].as_array().into_iter().flatten() {
-            if target["kind"][0] != kind || selected.is_some_and(|s| target["name"] != s) {
+            let name = target["name"].as_str().unwrap_or_default();
+            let selected = match target["kind"][0].as_str() {
+                Some("bin") => defaults || all_bins || bins.contains(&name),
+                Some("example") => examples.contains(&name),
+                _ => false,
+            };
+            if !selected {
                 continue;
             }
             if !target["src_path"]
@@ -251,8 +299,14 @@ fn bare_target(flags: &[String], data: &serde_json::Value) -> Result<bool> {
             {
                 return Ok(false);
             }
-            found = true;
+            member_selected = true;
         }
+        // A default build includes library-only members. A run or explicit
+        // target selection can legitimately skip every target in a member.
+        if defaults && !running && !member_selected {
+            return Ok(false);
+        }
+        found |= member_selected;
     }
     Ok(found)
 }
@@ -1485,6 +1539,68 @@ mod tests {
         assert!(super::bare_target(&flags, &data)?);
         flags.push("--exclude=bare".into());
         assert!(!super::bare_target(&flags, &data)?);
+        let mut data = data;
+        data["packages"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "lib", "name": "lib", "targets": [{"kind": ["lib"], "name": "lib"}]
+            }));
+        data["workspace_default_members"]
+            .as_array_mut()
+            .unwrap()
+            .push("lib".into());
+        let selection = |args: &[&str]| {
+            let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            super::bare_target(&args, &data)
+        };
+        for args in [
+            &["-p", "bare", "-p", "host"][..],
+            &["--package=bare", "-phost"],
+            &["-vpbare", "--package", "host"],
+            &["-pbare", "-ph*"],
+            &["-pbare", "--package=host@0.1.0"],
+        ] {
+            assert!(!selection(args)?, "{args:?}");
+        }
+        assert!(!selection(&["build"])?);
+        assert!(selection(&["run"])?);
+        assert!(selection(&["watch", "--run"])?);
+        assert!(!selection(&["build", "-pbare", "-plib"])?);
+        assert!(selection(&["build", "--bins", "-pbare", "-plib"])?);
+        assert!(!selection(&[
+            "build",
+            "--workspace",
+            "--exclude",
+            "host",
+            "--exclude=other"
+        ])?);
+        assert!(selection(&["-vpbare"])?);
+        let bare = data["packages"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|p| p["name"] == "bare")
+            .unwrap();
+        for (kind, name, member) in [
+            ("bin", "hosted", "host"),
+            ("example", "normal", "host"),
+            ("example", "minimal", "bare"),
+        ] {
+            bare["targets"].as_array_mut().unwrap().push(serde_json::json!({
+                "kind": [kind], "name": name, "src_path": root.path().join(member).join("src/main.rs")
+            }));
+        }
+        for (args, expected) in [
+            (&["-pbare", "--bin=bare", "--bin", "hosted"][..], false),
+            (&["-pbare", "--bin=bare", "--example", "normal"], false),
+            (&["-pbare", "--example=minimal", "--example=normal"], false),
+            (&["-pbare", "--bin", "bare", "--example=minimal"], true),
+            (&["-pbare", "--bins", "--example=minimal"], false),
+        ] {
+            let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            assert_eq!(super::bare_target(&args, &data)?, expected, "{args:?}");
+        }
         Ok(())
     }
 
