@@ -241,3 +241,22 @@ replace('assembler: crate::toolchain::get_toolchain_binary(sess, "as"),',
                 crate::toolchain::get_toolchain_binary(sess, "as")
             },''')
 source.write_text(text)
+
+# Standalone output may need GNU binutils even without a final link.
+# In a cross build the default Linux linker name "cc" would select host
+# tools. Preserve explicit linker settings and the native toolchain.
+toolchain = source.parent / "toolchain.rs"
+text = toolchain.read_text()
+anchor = "    let (mut linker, _linker_flavor) = linker_and_flavor(sess);"
+if text.count(anchor) != 1:
+    raise SystemExit("Unexpected linker selection in Cranelift toolchain")
+toolchain.write_text(text.replace(anchor, anchor + """
+    if sess.opts.cg.linker.is_none() && linker == std::path::Path::new("cc") {
+        let target = sess.opts.target_triple.to_string();
+        if !cfg!(target_arch = "aarch64") && crate::rustle_linux_arm64(&target) {
+            return PathBuf::from(format!("aarch64-linux-gnu-{tool}"));
+        }
+        if !cfg!(target_arch = "riscv64") && crate::rustle_linux_rv64(&target) {
+            return PathBuf::from(format!("riscv64-linux-gnu-{tool}"));
+        }
+    }"""))

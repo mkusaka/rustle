@@ -2039,6 +2039,18 @@ The backend rejects GCS, B-key and PC-modified signing and XRay
 instrumentation when combined with branch protection.
 The separate `aarch64-unknown-linux-pauthtest` target keeps its own ABI.
 
+## Cross binutils for standalone Linux output
+
+When cross-compiling for AArch64 or RV64GC Linux with glibc or musl,
+install GNU binutils with the prefix `aarch64-linux-gnu-` or
+`riscv64-linux-gnu-`. If the target defaults to `cc` and no linker is
+specified, Rustle selects the prefixed assembler, linker and object tools
+for `--emit=obj` and `--emit=asm`. An explicit `-Clinker` still controls
+tool discovery. For a final executable, specify a suitable cross linker.
+
+Run `python3 tools/test-cross-binutils.py "$root/bin/rustc" "$plugin"`
+to check all four targets, including assembly replay and symbol retention.
+
 ## RV64 Linux output options
 
 For `riscv64gc-unknown-linux-gnu` and `riscv64gc-unknown-linux-musl`, check
