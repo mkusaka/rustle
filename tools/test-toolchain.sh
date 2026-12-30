@@ -302,14 +302,26 @@ unset GMON_OUT_PREFIX
 "$binary"
 LC_ALL=C gprof -b -p "$binary" gmon.out >profile
 awk '$NF == "profiled" && $4 == 37 { ok=1 } END { exit !ok }' profile
-# A separate mode inserts the hook before the prologue. Verify both the
-# Cargo flag gate and the linked executable, including register preservation.
-proxy rustc --offline --message-format=json -- -Zinstrument-mcount=fentry \
-    >artifacts.jsonl 2>fentry-log
-binary=$(artifact)
-gcc-nm -u "$binary" >imports
-grep -Fq __fentry__ imports
-"$binary"
+# ARM64 supports the standard mcount hook but has no fentry ABI.
+instrument_logs=(instrument-log)
+if [[ $(uname -m) == aarch64 ]]; then
+    if proxy rustc --offline --message-format=json -- -Zinstrument-mcount=fentry \
+        >artifacts.jsonl 2>fentry-log; then
+        echo 'ARM64 unexpectedly accepted fentry' >&2
+        exit 1
+    fi
+    grep -Fq 'Cranelift does not support this fentry mode' fentry-log
+else
+    # A separate mode inserts the hook before the prologue. Verify both the
+    # Cargo flag gate and the linked executable, including register preservation.
+    proxy rustc --offline --message-format=json -- -Zinstrument-mcount=fentry \
+        >artifacts.jsonl 2>fentry-log
+    binary=$(artifact)
+    gcc-nm -u "$binary" >imports
+    grep -Fq __fentry__ imports
+    "$binary"
+    instrument_logs+=(fentry-log)
+fi
 # Only the registered compiler has the staged Host image path. Verify
 # Cargo caches an unchanged image but relinks on a same-path replacement.
 (
@@ -512,7 +524,7 @@ grep -Fxq 'BRDA:4,0,1,0' "$tmp/standalone.info"
 grep -Fxq 'DA:13,1' "$tmp/standalone.info"
 grep -Fxq 'FNDA:1,toolchain_test::library_marker' "$tmp/standalone.info"
 for log in standalone-log doc-trace-log doc-pgo-generate-log doc-pgo-use-log \
-        doc-log default-log run-log test-log coverage-log pgo-generate-log pgo-use-log instrument-log fentry-log; do
+        doc-log default-log run-log test-log coverage-log pgo-generate-log pgo-use-log "${instrument_logs[@]}"; do
     grep -Fq '"backend":"cranelift"' "$log"
     grep -Fq '"llvm":false' "$log"
     grep -Fq '"llvm_items":0' "$log"

@@ -54,6 +54,28 @@ for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py
     test "$(find "$CARGO_TARGET_DIR/rustle" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 3
 done
 
+if [[ $arch == aarch64 ]]; then
+    # Exercise the exact absolute GNU driver path with a threaded static binary.
+    cat > src/main.rs <<'RUST'
+fn main() {
+    let sum = std::thread::spawn(|| (1..=10).sum::<i32>()).join().unwrap();
+    println!("{} {} {}", std::env::consts::ARCH, cfg!(target_feature = "crt-static"), sum);
+}
+RUST
+    linker=$(command -v aarch64-linux-gnu-gcc)
+    for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py"; do
+        export CARGO_TARGET_DIR="$work/static-$(basename "$cli")"
+        "$cli" rustle run --offline --target "$target" --config "target.$target.linker='$linker'" \
+            --config "target.$target.rustflags=['-Ctarget-feature=+crt-static']" >stdout
+        grep -Fx 'aarch64 true 55' stdout
+        readelf -l "$CARGO_TARGET_DIR"/rustle/*/"$target"/debug/multi_target >segments
+        if grep -q 'INTERP' segments; then
+            echo 'unexpected interpreter in static AArch64 binary' >&2
+            exit 1
+        fi
+    done
+fi
+
 # A target proc macro must coexist with the host library used for expansion.
 mkdir -p generator/src
 cat >> Cargo.toml <<'TOML'

@@ -710,7 +710,10 @@ linker = "gcc"
 Rustle accepts explicit `-Clinker=gcc`, `-Clinker-flavor=gcc`,
 `-Clinker-features=-lld`, `-Clink-self-contained=no` and
 `-Clink-arg=-fuse-ld=bfd` in compiler and doctest flags. These settings
-retain the GNU linker path. Each occurrence is checked, including options
+retain the GNU linker path. You can also specify the absolute path selected
+by `PATH`, for example `--config "target.aarch64-unknown-linux-gnu.linker='$(command -v aarch64-linux-gnu-gcc)'"`.
+Other paths are rejected even when the filename matches.
+Each occurrence is checked, including options
 forwarded through `--doctest-build-arg`. Combining `+lld` with `-lld` is
 rejected even if the final option disables LLD.
 

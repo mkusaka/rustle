@@ -18,7 +18,7 @@ PACKAGES = {
     "heck-0.5.0": ("2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea", 127),
 }
 
-# These test and ignore counts were checked on x86-64 Linux only.
+# Counts for the x86-64 Linux host suite.
 HOST_PACKAGES = {
     "same-file-1.0.6": ("93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502", 16, 0),
     "walkdir-2.5.0": ("29790946404f91d9c5d06f9874efddea1dc06c5efe94541a7d6863108e3a5e4b", 68, 0),
@@ -27,6 +27,12 @@ HOST_PACKAGES = {
     "libc-0.2.192": ("8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308", 17, 5),
 }
 HOST_SUITE = ("version_check-0.9.5", *HOST_PACKAGES)
+# Only expose extra cases on targets with a measured control run.
+# ppv-lite86 registers eight ignored x86 SIMD tests only on x86.
+AARCH64_COUNTS = {
+    "ppv-lite86-0.2.21": (2, 0),
+    "libc-0.2.192": (17, 5),
+}
 # Longer builds require an explicit --package.
 OPTIONAL = {
     "wasmtime-internal-core-50.0.0": (
@@ -35,8 +41,16 @@ OPTIONAL = {
 CASES = {**{name: (*data, 0) for name, data in PACKAGES.items()}, **HOST_PACKAGES, **OPTIONAL}
 
 
-def validate(name, rows):
-    _, passed, ignored = CASES[name]
+def counts(name, arch):
+    if arch == "x86_64" or name in PACKAGES:
+        return CASES[name][1:]
+    if arch == "aarch64" and name in AARCH64_COUNTS:
+        return AARCH64_COUNTS[name]
+    raise ValueError(f"No reference counts for {name} on {arch}")
+
+
+def validate(name, rows, arch="x86_64"):
+    passed, ignored = counts(name, arch)
     if (len(rows) != passed + ignored or library["expected_count"](rows, "ok") != passed
             or library["expected_count"](rows, "ignored") != ignored):
         raise RuntimeError(f"Unexpected test results for {name}")
@@ -48,7 +62,8 @@ def snapshot(root):
 
 
 def compare(name, arch, plugin, cli, backend):
-    checksum, count, ignored = CASES[name]
+    checksum = CASES[name][0]
+    count, ignored = counts(name, arch)
     cache = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "registry/cache"
     archive = next((p for p in cache.glob(f"*/{name}.crate")
                     if hashlib.sha256(p.read_bytes()).hexdigest() == checksum), None)
@@ -98,7 +113,7 @@ def compare(name, arch, plugin, cli, backend):
             if before != after:
                 raise RuntimeError(f"{engine} modified the published package")
             rows = library["outcomes"](result.stdout)
-            validate(name, rows)
+            validate(name, rows, arch)
             if engine == "llvm":
                 reference = rows
             else:
@@ -121,8 +136,13 @@ if __name__ == "__main__":
                         default=TOOLS.parent / "crates/backend/target/debug/librustc_codegen_rustle.so")
     opts = parser.parse_args()
     selected = HOST_SUITE if opts.host_suite else opts.package or PACKAGES
-    if opts.arch != "x86_64" and any(name not in PACKAGES for name in selected):
-        parser.error("host suite packages require x86_64")
+    if opts.host_suite and opts.arch != "x86_64":
+        parser.error("--host-suite requires x86_64")
+    try:
+        for name in selected:
+            counts(name, opts.arch)
+    except ValueError as error:
+        parser.error(str(error))
     for name in selected:
         try:
             compare(name, opts.arch, opts.plugin.resolve(strict=True),

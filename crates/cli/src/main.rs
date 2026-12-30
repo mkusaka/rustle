@@ -907,6 +907,15 @@ fn identify(path: &Path, key: &mut DefaultHasher) -> Result<()> {
     Ok(())
 }
 
+// Keep the exact GNU driver that the wrapper would select by name. Do
+// not accept other paths based on a basename or a symlink destination.
+fn matches_linker(setting: &str, driver: &str) -> bool {
+    setting == driver
+        || (Path::new(setting).is_absolute()
+            && !setting.contains(['\n', '\r', '\\', '\'', '"'])
+            && executable(driver).is_ok_and(|path| path.as_os_str() == setting))
+}
+
 fn executable(name: &str) -> Result<PathBuf> {
     let path = Path::new(name);
     if path.components().count() > 1 {

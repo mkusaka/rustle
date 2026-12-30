@@ -339,7 +339,7 @@ QEMU user mode for both binaries. Set `QEMU_AARCH64_LD_PREFIX` or
 `QEMU_RISCV64_LD_PREFIX` to override `/usr/aarch64-linux-gnu` or
 `/usr/riscv64-linux-gnu`. Native binaries run directly.
 
-### AArch64 narrow integer SIMD calls
+### AArch64 SIMD calls
 
 For the GNU/Linux AArch64 target, the stock compiler passes a one-lane
 integer or pointer vector in the low bits of a SIMD register. It widens each lane
@@ -353,9 +353,12 @@ AArch64 by default. Pass `--target riscv64gc-unknown-linux-gnu` for
 the same Rust calls under the RV64 calling convention. The runner builds
 each caller and library with both backends at optimization levels 0
 and 3. It tests direct calls and function pointers for 28 signed and
-unsigned vector types, including odd lane counts, and checks pointer
-identity with one and two lanes. On AArch64 a separate mixed
-signature exercises seven stack arguments.
+unsigned vector types and 15 floating-point vector types. For `f16`,
+`f32` and `f64` vectors with one through five lanes, it compares the
+bits after lane reversal and negation, including signed zero and NaN
+payloads. It also checks pointer identity with one and two lanes.
+Separate signatures exercise stack arguments on AArch64 after the
+eight floating-point registers are occupied.
 
 ### Cargo workspace and property tests
 

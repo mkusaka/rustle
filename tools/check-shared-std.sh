@@ -40,7 +40,9 @@ fn main() { println!("{}", answer()); }
 #[test]
 fn shared() { assert_eq!(answer(), 42); }
 RS
-    std=("$product"/sysroot/lib/rustlib/x86_64-unknown-linux-gnu/lib/libstd-*.so)
+    local triple
+    triple="$(uname -m)-unknown-linux-gnu"
+    std=("$product/sysroot/lib/rustlib/$triple/lib"/libstd-*.so)
     [[ ${#std[@]} == 1 && -f ${std[0]} ]]
     export EXPECTED_STD="${std[0]}"
     "$runner" run --offline >stdout 2>run-log

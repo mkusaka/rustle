@@ -468,7 +468,7 @@ fn check_driver_flags<'a>(
         }
         // Cargo passes a configured target linker as its own -C option.
         // Accept only exact GNU settings and validate every occurrence.
-        if (key == "linker" && setting == linker)
+        if (key == "linker" && super::matches_linker(setting, linker))
             || matches!(
                 (key, setting),
                 ("linker-flavor", "gcc" | "gnu-cc")

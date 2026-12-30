@@ -339,13 +339,16 @@ fn allowed(text: &str) -> bool {
                                 // checks the selected linker against the actual target.
                                 "linker" => args.as_str().is_some_and(|linker| {
                                     if !key.starts_with("cfg(") {
-                                        return linker == crate::cross_linker(key).unwrap_or("gcc");
+                                        return crate::matches_linker(
+                                            linker,
+                                            crate::cross_linker(key).unwrap_or("gcc"),
+                                        );
                                     }
-                                    linker == "gcc"
+                                    crate::matches_linker(linker, "gcc")
                                         || [crate::X64, crate::ARM64, crate::RV64, crate::S390X]
                                             .into_iter()
                                             .filter_map(crate::cross_linker)
-                                            .any(|allowed| allowed == linker)
+                                            .any(|allowed| crate::matches_linker(linker, allowed))
                                 }),
                                 _ => false,
                             })
@@ -417,10 +420,14 @@ fn allowed(text: &str) -> bool {
             })
         }
         _ if target_assignment(text) => targets(value).is_some(),
-        ["target", target, "linker"] if *target == crate::TARGET => quoted == Some("gcc"),
-        ["target", target, "linker"] => {
-            crate::cross_linker(target).is_some_and(|linker| quoted == Some(linker))
-        }
+        ["target", target, "linker"] => quoted.is_some_and(|value| {
+            if *target == crate::TARGET {
+                crate::matches_linker(value, "gcc")
+            } else {
+                crate::cross_linker(target)
+                    .is_some_and(|linker| crate::matches_linker(value, linker))
+            }
+        }),
         ["build", "jobs"] => {
             value.parse::<i32>().is_ok_and(|n| n != 0) || quoted == Some("default")
         }

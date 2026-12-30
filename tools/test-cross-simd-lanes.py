@@ -1,11 +1,17 @@
-"""Check narrow integer and pointer SIMD argument and result locations across Rust crate boundaries."""
+"""Check integer, floating-point and pointer SIMD argument and result locations across Rust crate boundaries."""
 import argparse
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 
-LIB = """#![feature(portable_simd)]
+FLOAT_CASES = [
+    (f"flip{width}x{lanes}", f"f{width}", f"u{width}", lanes)
+    for width in (16, 32, 64)
+    for lanes in range(1, 6)
+]
+
+LIB = """#![feature(portable_simd, f16)]
 use std::hint::black_box;
 use std::simd::Simd;
 
@@ -51,6 +57,22 @@ narrow!(i8x8, i8, 8);
 narrow!(i16x4, i16, 4);
 narrow!(i32x2, i32, 2);
 
+macro_rules! flip {
+    ($f:ident, $t:ty, $n:literal) => {
+        #[inline(never)]
+        pub fn $f(a: Simd<$t, $n>) -> Simd<$t, $n> { -a.reverse() }
+    };
+}
+""" + "".join(f"flip!({f}, {t}, {n});\n" for f, t, _, n in FLOAT_CASES) + """
+#[inline(never)]
+pub fn float_spill(
+    _: f64, _: f64, _: f64, _: f64, _: f64, _: f64, _: f64, _: f64,
+    a: Simd<f16, 1>, b: Simd<f16, 2>, c: Simd<f32, 1>, d: Simd<f64, 1>,
+) -> [u64; 5] {
+    [a[0].to_bits() as u64, b[0].to_bits() as u64, b[1].to_bits() as u64,
+     c[0].to_bits() as u64, d[0].to_bits()]
+}
+
 #[inline(never)]
 pub fn second(_: Simd<*const u32, 1>, b: Simd<*const u32, 1>) -> Simd<*const u32, 1> { b }
 
@@ -77,7 +99,7 @@ pub fn spill(
 }
 """
 
-MAIN = """#![feature(portable_simd)]
+MAIN = """#![feature(portable_simd, f16)]
 use std::hint::black_box;
 use std::simd::Simd;
 use lanes::*;
@@ -141,6 +163,33 @@ fn main() {
         multi!(i8x8, i8, 8);
         multi!(i16x4, i16, 4);
         multi!(i32x2, i32, 2);
+        macro_rules! float {
+            ($f:ident, $t:ty, $u:ty, $n:literal) => {{
+                type V = Simd<$t, $n>;
+                // Include signaling NaNs and both zero signs. Compare payload bits directly.
+                let bits: [$u; $n] = std::array::from_fn(|k| match i {
+                    1 => <$t>::INFINITY.to_bits() | (k as $u + 1),
+                    2 => (-0.0 as $t).to_bits(),
+                    _ => x.rotate_left(19 * k as u32) as $u,
+                });
+                let a = V::from_array(bits.map(<$t>::from_bits));
+                let mut expected = bits.map(|v| v ^ (1 << (<$u>::BITS - 1)));
+                expected.reverse();
+                let actual = $f(a).to_array().map(<$t>::to_bits);
+                assert_eq!(actual, expected, stringify!($f));
+                let indirect = black_box($f as fn(V) -> V)(a);
+                assert_eq!(indirect.to_array().map(<$t>::to_bits), expected, stringify!($f));
+            }};
+        }
+""" + "".join(f"        float!({f}, {t}, {u}, {n});\n" for f, t, u, n in FLOAT_CASES) + """
+        let [a, b, c] = [x as u16, (x >> 16) as u16, (x >> 32) as u16];
+        let d = x as u32;
+        let got = float_spill(
+            1., 2., 3., 4., 5., 6., 7., 8.,
+            Simd::splat(f16::from_bits(a)), Simd::from_array([b, c].map(f16::from_bits)),
+            Simd::splat(f32::from_bits(d)), Simd::splat(f64::from_bits(x)),
+        );
+        assert_eq!(got, [a as u64, b as u64, c as u64, d as u64, x]);
         let mut expected: [u64; 22] = std::array::from_fn(|j| x.rotate_left(j as u32) ^ j as u64);
         macro_rules! lane {
             ($i:literal, $t:ty) => {{

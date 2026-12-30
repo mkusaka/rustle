@@ -495,6 +495,22 @@ crate, Cargo generates one in the temporary copy.
 Use `--package cfg-if-1.0.5` for a shorter run. The Rustle invocation
 requires Cranelift-only traces and uses prebuilt standard libraries.
 
+### Additional AArch64 Linux coverage
+
+Cache `ppv-lite86@0.2.21` and `libc@0.2.192` with `cargo info`. In an
+unpacked copy of each archive, run
+`cargo +nightly-2026-11-13 fetch --target aarch64-unknown-linux-gnu` to
+cache dependencies. With the GNU cross linker and QEMU runner available,
+compare both crates offline.
+
+```bash
+python3 tools/test-cross-crates.py "$RUSTLE_CLIF_BACKEND" aarch64 \
+  --package ppv-lite86-0.2.21 --package libc-0.2.192
+```
+
+Expect 19 passing and five ignored cases per compiler. The eight x86 SIMD
+tests ignored in the x86-64 ppv-lite86 run are absent on AArch64.
+
 ### Additional x86-64 Linux coverage
 
 With the pinned nightly, debug CLI, Rustle backend and Cranelift plugin,
@@ -571,13 +587,15 @@ additional filters. The 3,045 core and 1,502 allocation entries include
 upstream ignores and benchmark smoke tests. QEMU runs can take hours.
 
 The extended AArch64 core tests use `-Ctarget-feature=+fp16` and QEMU's
-`max` CPU for **both** compilers. To inspect the scalar baseline separately,
-run `tools/test-arm64-f16-fma.sh "$RUSTLE_CLIF_BACKEND"`. At optimization
-level 0 the pinned baseline LLVM backend computes the half-precision FMA
-through binary32 and rounds twice. It returns `0x3000` for an upstream
-input whose correctly rounded result is `0x3001`. The scalar probe reports
-this difference and requires `0x3001` from the native-half LLVM control
-and both Rustle paths.
+`max` CPU for **both** compilers. To compare baseline and native-half
+fused multiply-add at optimization levels 0 and 3, run
+`tools/test-arm64-f16-fma.sh "$RUSTLE_CLIF_BACKEND"`. The script checks
+the scalar result and SIMD vectors with three and four lanes, including
+both signs and signed zero. The exact magnitude lies just above a
+binary16 midpoint. At level 0 the pinned baseline LLVM compiler rounds
+through binary32 and returns `0x3000` instead of `0x3001`. The script
+reports that known difference and requires the correctly rounded
+magnitude for every other configuration.
 
 ## Check the GNU C variadic ABI
 

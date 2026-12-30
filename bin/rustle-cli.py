@@ -363,6 +363,17 @@ def conditional_target(text):
     return text.startswith(('target."cfg(', "target.'cfg("))
 
 
+def matches_linker(setting, driver):
+    if setting == driver:
+        return True
+    # Only accept the absolute spelling selected by PATH, never another
+    # executable with the same basename or an alias pointing at the driver.
+    if not isinstance(setting, str) or not setting.startswith("/") or any(c in setting for c in "\n\r\\'\""):
+        return False
+    import shutil
+    return setting == shutil.which(driver)
+
+
 def inline_config_allowed(text, *, targets_only=False):
     # The first '=' can be inside Cargo's quoted target predicate.
     if re.match(r"^[ \t]*target[ \t]*\.[ \t]*['\"]", text):
@@ -386,9 +397,9 @@ def inline_config_allowed(text, *, targets_only=False):
             return config_args(args) is not None
         if field == "linker":
             if not key.startswith("cfg("):
-                return args == CROSS_LINKERS.get(key, "gcc")
+                return matches_linker(args, CROSS_LINKERS.get(key, "gcc"))
             # check_clif_flags also verifies Cargo's choice per compilation.
-            return args == "gcc" or args in CROSS_LINKERS.values()
+            return any(matches_linker(args, driver) for driver in ("gcc", *CROSS_LINKERS.values()))
         return field in ("rustflags", "rustdocflags") and allowed_flags(args, rustdoc=field == "rustdocflags")
     key, _, value = text.partition("=")
     key, value = key.strip(" \t"), value.strip(" \t")
@@ -425,10 +436,10 @@ def inline_config_allowed(text, *, targets_only=False):
         items = inline_targets(value)
         return bool(items) and (not targets_only or all(item in CARGO_HOST_TARGETS for item in items))
     if key == f"target.{TARGET}.linker":
-        return quoted == "gcc"
+        return matches_linker(quoted, "gcc")
     for target, linker in CROSS_LINKERS.items():
         if key == f"target.{target}.linker":
-            return quoted == linker
+            return matches_linker(quoted, linker)
     if key == "build.jobs":
         return quoted == "default" or (number is not None and -(2**31) <= number < 2**31 and number != 0)
     if key.startswith("env."):
@@ -796,7 +807,7 @@ def check_clif_flags(flags, env, *, rustdoc=False):
             raise Error("linker response files are unsupported in Cranelift flags")
         # Cargo can supply an explicit target linker. Validate each option
         # separately, including the arguments forwarded to doctest compilers.
-        if ((key == "linker" and setting == CROSS_LINKERS.get(option(flags, "--target"), "gcc"))
+        if ((key == "linker" and matches_linker(setting, CROSS_LINKERS.get(option(flags, "--target"), "gcc")))
                 or (key == "linker-flavor" and setting in ("gcc", "gnu-cc"))
                 or (key == "linker-features" and setting == "-lld")
                 or (key == "link-self-contained" and setting in ("n", "no", "off", "-linker"))

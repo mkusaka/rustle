@@ -4078,6 +4078,28 @@ fn unwind() { panic!("expected"); }
                     self.assertNotEqual(result.returncode, 0)
                     self.assertTrue("Cranelift does not support" in result.stderr)
 
+    def test_selected_gnu_linker_path(self):
+        self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        host = f"{os.uname().machine}-unknown-linux-gnu"
+        triple = self.env.get("CARGO_BUILD_TARGET", host)
+        drivers = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["CROSS_LINKERS"]
+        driver = drivers.get(triple, "gcc")
+        selected = shutil.which(driver, path=self.env["PATH"])
+        self.assertTrue(selected and os.path.isabs(selected))
+        other = self.root / driver
+        other.symlink_to(selected)
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1")
+                key = f"target.{triple}.linker"
+                result = self.invoke("run", "--config", key + "=" + json.dumps(selected), **env)
+                self.assertEqual(result.stdout.strip(), "ok")
+                bad = self.invoke("check", "--config", key + "=" + json.dumps(str(other)), ok=False, **env)
+                self.assertIn("unsupported inline --config", bad.stderr)
+                bad = self.invoke("check", RUSTFLAGS=f"-Clinker={other} -Clinker={driver}", ok=False, **env)
+                self.assertIn("conflicting backend or linker", bad.stderr)
+
     def test_explicit_gnu_linker_and_doctest(self):
         self.require_clif()
         triple = "x86_64-unknown-linux-gnu"

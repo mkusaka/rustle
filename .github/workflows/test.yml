@@ -56,7 +56,7 @@ jobs:
           python3 tools/verify-cranelift.py --portable target/portable --package hosted --package features
           python3 tools/check-portable-edits.py
           python3 tools/test-portable-watch.py
-          tools/test-toolchain.sh --resident-only
+          tools/test-toolchain.sh
           python3 tools/audit-native.py --host-target aarch64-unknown-linux-gnu --host target/host --portable target/portable
           tools/install-portable.sh "$RUNNER_TEMP/relocated"
   cross-abi:
