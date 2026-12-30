@@ -132,6 +132,10 @@ done
 grep -Fq 'rustle-clif: host' features.log
 grep -Fq 'tests::host_tools_and_assembly ... ok' features.stdout
 logs=(plain.log run.log hosted.log features.log)
+if [[ -f $host/lib/rustlib/rustle-clippy.json ]]; then
+    run_ohm clippy --offline --locked --lib --manifest-path "$fixtures/examples/hosted/Cargo.toml" \
+        >clippy.stdout 2>clippy.log
+fi
 if command -v cargo-nextest >/dev/null; then
     # Nextest invokes a separate Cargo metadata command before compilation.
     # Exercise this path without passing any Ohm overrides from the shell.

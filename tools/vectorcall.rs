@@ -201,6 +201,11 @@ pub(crate) fn vectorcall_symbol<'tcx>(
     instance: Instance<'tcx>,
 ) -> ty::SymbolName<'tcx> {
     let symbol = tcx.symbol_name(instance);
+    // A leading SOH requests a verbatim assembler name, including for
+    // vectorcall. Consume exactly one marker before applying decoration.
+    if let Some(name) = symbol.name.strip_prefix('\x01') {
+        return ty::SymbolName::new(tcx, name);
+    }
     let id = instance.def_id();
     if !matches!(
         tcx.def_kind(id),

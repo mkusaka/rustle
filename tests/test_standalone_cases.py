@@ -166,6 +166,20 @@ class Discovery(unittest.TestCase):
         self.assertFalse(match(case, [(b"", b"")], [(diagnostic * 2, b"")]))
         self.assertFalse(match(case, [(b"", b"")], [(diagnostic, b"warning")]))
 
+    def test_mixed_revisions_require_the_pinned_positive_and_negative_tags(self):
+        suite = runpy.run_path(str(runner["ROOT"] / "tools/rust-ui-revisions.py"))
+        name = "traits/vtable/empty-supertrait-with-nonempty-supersupertrait.rs"
+        source = b"//@ revisions: run dump\n//@[run] run-pass\n//@[dump] check-fail\n"
+        self.assertEqual(suite["matrix"](source, name), {"run": ("2015", ["--cfg=run"])})
+        for bad in (source.replace(b"dump", b"other"), source.replace(b"run-pass", b"check-fail"),
+                    source.replace(b"check-fail", b"run-pass"), source + b"//@[dump] compile-flags: -o tmp\n"):
+            with self.assertRaises(RuntimeError):
+                suite["matrix"](bad, name)
+        with self.assertRaises(RuntimeError):
+            suite["matrix"](source)
+        with self.assertRaises(RuntimeError):
+            suite["options"](source, "dump", name)
+
     def test_revision_matrix(self):
         matrix = runpy.run_path(str(runner["ROOT"] / "tools/rust-ui-revisions.py"))["matrix"]
         self.assertEqual(matrix(b"//@ run-pass\n//@ edition: 2015..2021\n"), {

@@ -19,3 +19,9 @@ pub extern "C" fn large_return(a: usize, b: usize, c: usize, d: usize) -> Out {
     core::hint::black_box(slot.as_mut_ptr());
     Out([a, b, c, d])
 }
+#[unsafe(no_mangle)]
+pub extern "sysv64" fn large_tuple(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64 {
+    let mut slot = (a, [b as u8; 1usize << 42]);
+    core::hint::black_box(&mut slot);
+    a ^ b ^ c ^ d ^ e ^ f ^ g
+}

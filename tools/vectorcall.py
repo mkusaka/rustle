@@ -74,3 +74,18 @@ for name in ("driver/mod.rs", "driver/aot.rs", "base.rs", "inline_asm.rs", "glob
     for prefix in ("fx.", "self.", ""):
         src = src.replace(prefix + key, f"crate::abi::vectorcall_symbol({prefix}tcx, instance)")
     path.write_text(src)
+
+# Foreign statics can use verbatim names too, including pointer operands
+# of inline and global assembly. Keep ordinary Rust mangling unchanged.
+for name, prefix, arg in (
+    ("constant.rs", "", "instance"),
+    ("debuginfo/mod.rs", "", "Instance::mono(tcx, def_id)"),
+    ("inline_asm.rs", "fx.", "Instance::mono(fx.tcx, def_id)"),
+    ("global_asm.rs", "", "Instance::mono(tcx, def_id)"),
+):
+    path = root / name
+    src = path.read_text()
+    key = f"{prefix}tcx.symbol_name({arg}).name"
+    if src.count(key) != 1:
+        raise SystemExit(f"Unexpected static symbol lookup in {name}")
+    path.write_text(src.replace(key, f"crate::abi::vectorcall_symbol({prefix}tcx, {arg}).name"))

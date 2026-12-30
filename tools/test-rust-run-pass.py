@@ -571,8 +571,24 @@ def build_and_run(root, command, env, levels=None, *, fixture="", panic=(), test
                   verify=None, messages=None):
     label = "nightly" if "rustle" not in command else "rustle"
     mode = ["test", "--no-run", "--bin", "ui_probe"] if test_args is not None else ["build"]
+    # Only set the exact per-fixture variables used by compiletest. Keep
+    # runtime-only variables out of the compiler and vice versa.
+    build_env = env.copy()
+    if fixture == "proc-macro/env.rs":
+        build_env["THE_CONST"] = "1"
+        build_env.pop("ANOTHER", None)
+    elif fixture == "compiletest-self-test/rustc-env.rs":
+        # Cargo build scripts set the two variables independently per crate.
+        for key in ("PWD", "COMPILETEST_FOO", "COMPILETEST_BAR"):
+            build_env.pop(key, None)
+    elif fixture == "env-macro/simple.rs":
+        build_env["FOO"] = "123abc"
+    elif fixture == "env-macro/env-not-env.rs":
+        build_env["MY_ENV"] = "/"
+    elif fixture == "consts/const_in_pattern/issue-73431.rs":
+        build_env.pop("RUSTC_LOG_COLOR", None)
     build = subprocess.run([*command, *mode, "--offline", "--locked", "--message-format=json"],
-                           cwd=root, env=env, capture_output=True, timeout=180)
+                           cwd=root, env=build_env, capture_output=True, timeout=180)
     if build.returncode:
         # Only print stable codes. Cargo diagnostics can contain local paths.
         codes = set()
@@ -625,8 +641,7 @@ def build_and_run(root, command, env, levels=None, *, fixture="", panic=(), test
                 codes.add(tag)
         raise RuntimeError(f"{label} build failed ({build.returncode}, {sorted(codes)})")
     artifacts = [json.loads(line) for line in build.stdout.splitlines() if line.startswith(b"{")]
-    if messages is not None:
-        messages(fixture, artifacts, label)
+    libdirs = messages(fixture, artifacts, label) if messages else ()
     if verify is not None:
         # build-pass fixtures may diverge or invoke unresolved external
         # services if run. Only inspect the artifact, never launch it.
@@ -638,6 +653,23 @@ def build_and_run(root, command, env, levels=None, *, fixture="", panic=(), test
     if test_args is not None:
         arguments = [test_args]
     run_env = dict(env, RUST_BACKTRACE="0")
+    if libdirs:
+        paths = list(map(str, libdirs))
+        if run_env.get("LD_LIBRARY_PATH"):
+            paths.append(run_env["LD_LIBRARY_PATH"])
+        run_env["LD_LIBRARY_PATH"] = os.pathsep.join(paths)
+    if fixture in ("process/process-envs.rs", "process/process-remove-from-env.rs"):
+        # These execute env. Keep unrelated CI variables out of the child.
+        run_env = {k: v for k, v in run_env.items()
+                   if k in ("PATH", "LD_LIBRARY_PATH", "LD_DEBUG", "LD_DEBUG_OUTPUT")}
+    if fixture == "process/exec-env.rs":
+        run_env["TEST_EXEC_ENV"] = "22"
+    elif fixture == "threads-sendsync/spawning-with-debug.rs":
+        run_env["RUST_LOG"] = "debug"
+    elif fixture == "std/stdio-from.rs":
+        work = root / f"{label}-stdio"
+        work.mkdir()
+        run_env["RUST_TEST_TMPDIR"] = str(work)
     no_runtime = fixture == "runtime/running-with-no-runtime.rs"
     if no_runtime:
         # Child 5 asserts that spawning a program named "test" fails.
@@ -660,7 +692,20 @@ def build_and_run(root, command, env, levels=None, *, fixture="", panic=(), test
             raise RuntimeError(f"{label} argv[0] was not preserved")
         if no_runtime and result.stdout:
             raise RuntimeError(f"{label} no-runtime subprocess failed")
-        runs.append((result.stdout, normalize_thread_ids(result.stderr)))
+        stderr = result.stderr
+        if fixture == "command/command-current-dir.rs":
+            # The parent prints the executable directory before relocating.
+            folder = os.fsencode(Path(exe).resolve().parent)
+            if stderr != b'cwd="' + folder + b'"\n':
+                raise RuntimeError(f"{label} unexpected command working directory")
+            stderr = b'cwd="$EXE_DIR"\n'
+        elif fixture == "process/process-panic-after-fork.rs":
+            # Keep the individual panic messages and exact child signal statuses.
+            header, _, detail = stderr.partition(b"\n")
+            if not re.fullmatch(rb"engaging allocator trap, parent pid=[1-9][0-9]*", header) or not detail:
+                raise RuntimeError(f"{label} missing fork allocator trap")
+            stderr = detail
+        runs.append((result.stdout, normalize_thread_ids(stderr)))
     return runs, build.stderr
 
 
@@ -880,12 +925,18 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
     name, _, revision = case.partition(":")
     source = sources["ui/" + name]
     if rust_aux and "options" in rust_aux:
-        year, flags = rust_aux["options"](source, revision)
+        if name in rust_aux.get("MIXED", ()):
+            year, flags = rust_aux["options"](source, revision, name)
+        else:
+            year, flags = rust_aux["options"](source, revision)
         panic = ()
     else:
         directives = rust_aux["driver"](name, source) if rust_aux else source
         directives, panic = panic_requirements(directives)
-        year, flags = options(directives, revision)
+        if revision and rust_aux and name in rust_aux.get("REVISED", ()):
+            year, flags = rust_aux["MATRIX"](directives)[revision]
+        else:
+            year, flags = options(directives, revision)
     libtest = rust_aux and "arguments" in rust_aux
     test_args = None
     if libtest:
@@ -911,6 +962,10 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
         # The async closure test asserts the full type name, including the
         # crate name assigned by compiletest from the original file stem.
         binary = "ui_probe"
+        if name == "proc-macro/env.rs":
+            binary = "foo"
+        if name == "attributes/crate-name-attr-validation.rs":
+            binary = "crate_name_attr_used"
         if name == "type/issue-94187-verbose-type-name.rs":
             binary = Path(name).stem.replace("-", "_")
         if name == "attributes/z-crate-attr/respect-existing-attrs.rs":
@@ -957,10 +1012,15 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
             env = environment(host, product, False)
         env.update(CARGO_INCREMENTAL="0", LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(logs / "loader"))
         if (name == "abi/stack-probes.rs"
+                or (rust_aux and name in rust_aux.get("NATIVE", ()))
                 or (case in AUXILIARY and name.startswith(("abi/", "macros/")))
                 or (rust_aux and "stage" in rust_aux and (name.startswith("abi/") or name == "proc-macro/macros-in-extern.rs"))):
             build_helpers(root, sources["auxiliary/rust_test_helpers.c"], env)
             flags.append("-Lnative=.")
+        if not stock and rust_aux and name in rust_aux.get("DYLIBS", ()):
+            control["LD_LIBRARY_PATH"] = subprocess.check_output(
+                ["rustc", AUDIT["NIGHTLY"], "--print", "target-libdir"],
+                env=control, text=True, timeout=30).strip()
         if flags:
             control["RUSTFLAGS"] = env["RUSTFLAGS"] = " ".join(flags)
         control["RUSTFLAGS"] = " ".join([*flags, "-Zcodegen-backend=llvm"])
@@ -1145,7 +1205,7 @@ def main():
             cases = sorted(name.removeprefix("ui/") for name in sources)
         else:
             sources = read_cases(opts.archive, cases, rust_aux)
-            if opts.revisions:
+            if opts.revisions or opts.libtest:
                 cases = rust_aux["expand"](sources)
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from None

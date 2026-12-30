@@ -49,8 +49,12 @@ OPTIONAL = {
     "thiserror": ("2.0.17", "f63587ca0f12b72a0600bcba1d40081f830876000bb46dd2337a3051618f4fc8",
                   39, ["test", "--test", "test_display", "--test", "test_from",
                        "--test", "test_source", "--test", "test_transparent"]),
+    "pulp": ("0.22.3", "046aa45b989642ec2e4717c8e72d677b13edd831a4d3b6cf37d9a3e54912496a",
+             17, ["test", "--lib"]),
     "wide": ("1.7.1", "d920ac99c3c8edce110cb8d07dbb324d6d026011dce85b1e9355b70f0adacc4f",
              182, ["test", "--test", "tests"]),
+    "safe_arch": ("1.2.0", "42c6efa15875e6ecb39ca61fb0b0c1a40b84fac5a5ffe71eef7d1000c8eb3f5f",
+                  227, ["test", "--test", "integration"]),
     "simdutf8": ("0.1.5", "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e",
                  13, ["test", "--test", "tests", "--features", "public_imp"]),
     "aho-corasick": ("1.1.4", "ddd31a130427c27518df266943a5308ed92d4b226cc639f5a8f1002816174301",
@@ -370,12 +374,12 @@ def validate(opts):
                         "--host", host, "--portable", product], check=True)
     for name in opts.package or DEFAULT_PACKAGES:
         package_env = env
-        if name == "simdutf8":
+        if name in ("safe_arch", "simdutf8"):
             # Detect support outside the binary compiled with these features.
             flags = [line.split() for line in Path("/proc/cpuinfo").read_text().splitlines()
                      if line.startswith("flags")]
             require(flags and all("avx2" in cpu and "sse4_2" in cpu for cpu in flags),
-                    "simdutf8 public_imp requires AVX2 and SSE4.2 on every CPU")
+                    f"{name} requires AVX2 and SSE4.2 on every CPU")
             package_env = dict(env, RUSTFLAGS="-Ctarget-feature=+avx2,+sse4.2")
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -406,7 +410,9 @@ def validate(opts):
             elif name in OPTIONAL:
                 args = OPTIONAL[name][3]
             # memchr runs generated packed-pair tests after an optimized build.
-            script = name if ohm and name in ("anyhow", "serde_json", "quote", "proc-macro2", "rustversion") else None
+            script = None
+            if name == "pulp" or (ohm and name in ("anyhow", "serde_json", "quote", "proc-macro2", "rustversion")):
+                script = name
             stdout, row = run(src, package_env, args, strict=opts.strict_host,
                               timeout=1800 if name == "memchr" else 900,
                               proc_macro=DERIVES.get(name) if ohm else None,
@@ -429,6 +435,11 @@ def validate(opts):
                     "async-trait": ("issue45::tracing", "issue57::test", "drop_order::test_drop_order", "issue199::test"),
                     "serde_json": ("test_roundtrip_f64", "test_borrowed_raw_value", "test_json_stream_newlines"),
                     "anyhow": ("test_large_alignment", "test_boxed_thiserror", "test_null_pointer_optimization"),
+                    "safe_arch": ("avx_tests::test_convert_to_i32_m256i_from_m256",
+                                  "avx_tests::test_add_horizontal_m256",
+                                  "avx_tests::test_round_m256d",
+                                  "ssse3_tests::test_mul_u8i8_add_horizontal_saturating_m128i",
+                                  "sse4_2_tests::test_cmp_gt_mask_i64_m128i"),
                     "wide": ("simd::test_shuffle", "simd_integer::test_saturating_add",
                              "simd_integer::test_widening_mul", "simd_float::test_round_ties_even",
                              "simd_float::test_mul_add"),
@@ -438,6 +449,10 @@ def validate(opts):
                     require(f"test {test} ... ok" in stdout, f"missing {name} integration test")
             elif "--lib" in args:
                 row["targets"] = ["lib"]
+                if name == "pulp":
+                    row["build_script"] = script
+                    for test in ("test_interleave", "test_mul_add", "test_partial", "test_widening_mul_i32"):
+                        require(f"test x86::tests::{test} ... ok" in stdout, f"missing pulp test {test}")
             if opts.portable:
                 row["paired_sysroot"] = (product / "sysroot" / "rustle-consumer.json").is_file()
             summary = re.findall(r"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored;", stdout)
@@ -452,11 +467,13 @@ def validate(opts):
             if ohm:
                 row["compiler"] = "ohm"
                 require(not row["quick"] and row["cranelift_items"], "expected only Cranelift code")
-            elif name in ("simdutf8", "memchr", "wide"):
+            elif name in ("simdutf8", "memchr", "wide", "safe_arch", "pulp"):
                 # These SIMD builds can have no functions eligible for Rattle.
                 require(row["cranelift_items"], "expected Cranelift SIMD code")
             else:
                 require(row["quick"] and row["cranelift_items"], "expected both code generators")
+            if name == "safe_arch":
+                row.update(target_features=["avx2", "sse4.2"])
             if name == "simdutf8":
                 for feature in ("avx2", "sse42"):
                     require(f"test test_{feature}_chunked_panic - should panic ... ok" in stdout,

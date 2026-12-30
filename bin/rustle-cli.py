@@ -14,7 +14,7 @@ NIGHTLY = "nightly-2026-11-13"
 MARKER = b"RUSTLE_RUSTC_V1\0"
 USAGE = """cargo [+toolchain] rustle build|run [Cargo arguments]
 cargo [+toolchain] rustle check [Cargo arguments] (Cranelift only)
-cargo [+toolchain] rustle clippy [Cargo arguments] [-- lint flags] (matching nightly Clippy only)
+cargo [+toolchain] rustle clippy [Cargo arguments] [-- lint flags] (matching Clippy only)
 cargo [+toolchain] rustle doc [Cargo arguments] (Cranelift only)
 cargo [+toolchain] rustle rustc [Cargo arguments] [-- rustc arguments] (Cranelift only)
 cargo [+toolchain] rustle rustdoc [Cargo arguments] [-- rustdoc arguments] (Cranelift only)
@@ -1051,14 +1051,23 @@ def clippy_tools(env, key):
     import hashlib
     import subprocess
 
-    # Bundled hosts don't ship Clippy. Never fall back to a PATH proxy or
-    # another installation whose driver might load LLVM into a clean host.
-    if installed() or "RUSTLE_RUSTC_PROXY" not in env:
-        raise Error("this Rustle host does not ship a matching Clippy driver")
-    compiler = Path(env["RUSTLE_REAL_RUSTC"])
+    # rustup which can return the registered bundle's bin/rustc symlink.
+    # Find both tools beside the actual compiler, never in the proxy dir.
+    compiler = Path(env["RUSTLE_REAL_RUSTC"]).resolve()
     frontend = compiler.with_name("cargo-clippy")
     driver = compiler.with_name("clippy-driver")
     stamp = hashlib.sha256(key.encode())
+    # Check a clean host's manifest before executing either binary. Do
+    # not fall back to a rustup proxy or an LLVM-linked distribution tool.
+    if installed() or "RUSTLE_RUSTC_PROXY" not in env:
+        import json
+        manifest = compiler.parents[1] / "lib/rustlib/rustle-clippy.json"
+        if not manifest.is_file() or manifest.is_symlink():
+            raise Error("this Rustle host does not ship a matching Clippy driver")
+        expected = json.loads(manifest.read_text())
+        if any(not tool.is_file() or tool.is_symlink() for tool in (compiler, frontend, driver)) or (
+                expected != {tool.name: sha256(tool) for tool in (compiler, frontend, driver)}):
+            raise Error("staged Clippy tool digest mismatch")
     for tool in (frontend, driver):
         if not tool.is_file() or not os.access(tool, os.X_OK) or tool.is_symlink():
             raise Error("install the clippy component for the selected nightly compiler")

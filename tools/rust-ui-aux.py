@@ -322,7 +322,7 @@ def dependencies(folder, names, prefix, aliases=None):
             stream.write(f'{key} = {{ {package}path = "{prefix}{name}" }}\n')
 
 
-def stage(root, case, sources, cases=CASES):
+def stage(root, case, sources, cases=CASES, dylibs=()):
     driver(case, sources["ui/" + case], cases)
     if not cases[case]:
         return
@@ -332,6 +332,8 @@ def stage(root, case, sources, cases=CASES):
     directives = [(b"aux-build", name.encode()) for name in private]
     directives.extend(HELPER.findall(sources["ui/" + case]))
     aliases = {}
+    build_scripts = {}
+    host_only = set()
     for (kind, value), member in zip(directives, files(case, cases), strict=True):
         body = sources[member]
         text = body.decode()
@@ -353,6 +355,24 @@ def stage(root, case, sources, cases=CASES):
             elif line in {"no-prefer-dynamic",
                           "no-prefer-dynamic explicitly test with crates that are built as an archive"}:
                 continue
+            elif (case, name, line) == ("proc-macro/meta-macro.rs", "make_macro", "force-host"):
+                host_only.add(name)
+            elif (case, name, line) == ("compiletest-self-test/aux-has-props.rs", "aux_with_props",
+                                        "compile-flags: --cfg=this_is_aux"):
+                build_scripts[name] = "rustc-cfg=this_is_aux"
+            elif (case, name, line) == ("compiletest-self-test/rustc-env.rs", "env",
+                                        "rustc-env:COMPILETEST_BAR=bar"):
+                build_scripts[name] = "rustc-env=COMPILETEST_BAR=bar"
+            elif line == "compile-flags: -Cprefer-dynamic" and name in dylibs:
+                continue  # Cargo builds dylib targets with prefer-dynamic
+            elif case == "sepcomp/sepcomp-lib.rs" and line == "compile-flags: -C codegen-units=3 --crate-type=rlib,dylib -g":
+                profile.update({"codegen-units": 3, "debug": 2})
+            elif case == "cross-crate/issue-64872/issue-64872.rs" and line in {
+                "compile-flags: -C debuginfo=2", "compile-flags: -C debuginfo=2 -C prefer-dynamic",
+            }:
+                profile["debug"] = 2
+                if name == "d_chain_of_rlibs_and_dylibs":
+                    profile["rustflags"] = '["-Cprefer-dynamic"]'
             elif line == "compile-flags: -C opt-level=3":
                 profile["opt-level"] = 3
             elif line in {"compile-flags: --crate-type=lib",
@@ -373,18 +393,32 @@ def stage(root, case, sources, cases=CASES):
                 stream.write(f"[profile.dev.package.{name}]\n")
                 for key, value in profile.items():
                     stream.write(f"{key} = {value}\n")
+        if case == "sepcomp/sepcomp-lib.rs" and name == "sepcomp_lib":
+            crate_type = 'crate-type=["rlib","dylib"]\n'
+        elif name in dylibs:
+            if kind == b"proc-macro" or b'crate_type = "rlib"' in body:
+                raise RuntimeError("Unexpected dylib helper")
+            crate_type = 'crate-type=["dylib"]\n'
+        else:
+            crate_type = 'proc-macro=true\n' if kind == b"proc-macro" else ''
         folder = root / "helpers" / name
         folder.mkdir(parents=True)
         (folder / "lib.rs").write_bytes(body)
+        if name in build_scripts:
+            (folder / "build.rs").write_text('fn main() { println!("cargo:' + build_scripts[name] + '"); }')
         (folder / "Cargo.toml").write_text(
             f'[package]\nname="{name}"\nversion="0.1.0"\nedition="{edition}"\n[lib]\npath="lib.rs"\n'
-            + ('proc-macro=true\n' if kind == b"proc-macro" else ""))
+            + crate_type)
         # Helpers are ordered. Keep transitive dependencies explicit instead
         # of exposing the driver's full set to each library.
         dependencies(folder, deps, "../")
         by_file[Path(member).name] = name
         packages[name] = deps
-    direct = set(packages) - {by_file[name] for name in private}
+    # force-host must be reachable through the proc macro only. A direct
+    # dependency would cause Cargo to build the helper for the target too.
+    if host_only and (packages.get("meta_macro") != host_only or host_only != {"make_macro"}):
+        raise RuntimeError("Missing host-only proc-macro dependency")
+    direct = set(packages) - {by_file[name] for name in private} - host_only
     if len({aliases.get(name, name) for name in direct}) != len(direct):
         raise RuntimeError("Duplicate auxiliary crate alias")
     dependencies(root, direct, "helpers/", aliases)

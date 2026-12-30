@@ -2,9 +2,36 @@
 from pathlib import Path
 import re
 import runpy
+import subprocess
 
 
 CASES = """
+cfg/cfg-version/cfg-version-expand.rs
+extern/extern-prelude-no-speculative.rs
+attributes/crate-name-attr-validation.rs
+command/command-current-dir.rs
+process/process-envs.rs
+process/process-remove-from-env.rs
+process/process-panic-after-fork.rs
+command/command-argv0.rs
+command/command-exec.rs
+command/command-pre-exec.rs
+consts/const_in_pattern/issue-73431.rs
+env-macro/env-not-env.rs
+env-macro/simple.rs
+link-native-libs/issue-70093/link-directives.rs
+macros/syntax-extension-cfg.rs
+process/env-funky-keys.rs
+process/exec-env.rs
+process/fds-are-cloexec.rs
+process/process-sigpipe.rs
+process/process-spawn-with-unicode-params.rs
+process/signal-exit-status.rs
+std/fs-nul-byte-paths.rs
+std/stdio-from.rs
+test-attrs/test-vs-cfg-test.rs
+threads-sendsync/spawning-with-debug.rs
+threads-sendsync/sync-send-in-std.rs
 compiletest-self-test/test-aux-bin.rs
 runtime/on-broken-pipe/inherit.rs
 array-slice-vec/vec-macro-no-std.rs
@@ -95,6 +122,20 @@ threads-sendsync/tls-dtors-are-run-in-a-static-binary.rs
 uninhabited/uninhabited-type-layout-computation-88150.rs
 """.split()
 
+NATIVE = (
+    "link-native-libs/lib-defaults.rs",
+    "rfcs/rfc-1717-dllimport/1717-dllimport/library-override.rs",
+)
+CASES.extend(NATIVE)
+INCLUDES = {
+    "include-macros/normalization.rs": ["data.bin"],
+    "macros/macro-include-items.rs": [
+        "auxiliary/macro-include-items-expr.rs", "auxiliary/macro-include-items-item.rs",
+    ],
+    "macros/syntax-extension-source-utils.rs": ["syntax-extension-source-utils-files/includeme.fragment"],
+    "modules/special_module_name_ignore.rs": ["auxiliary/dummy_lib.rs"],
+}
+CASES.extend(INCLUDES)
 SIBLINGS = {
     "numbers-arithmetic/saturating-float-casts.rs": "saturating-float-casts-impl.rs",
     "parser/issues/issue-48508.rs": "issue-48508-aux.rs",
@@ -133,7 +174,38 @@ CASES.extend(case for case in CHECKED if case != LIFETIME)
 CASES.extend(f"{LIFETIME}:{edition}" for edition in EDITIONS)
 
 
+DYLIBS = {
+    "sepcomp/sepcomp-lib.rs": ("sepcomp_lib",),
+    "cross-crate/issue-64872/issue-64872.rs": ("b_reexport_obj",),
+    "attributes/no_link/multiple-crates-and-no_link.rs": ("empty_crate_1",),
+    "cross-crate/exporting-impl-from-root-causes-ice-2472.rs": ("exporting_impl_from_root_causes_ice_2472_b",),
+    "imports/simple-dylib-import.rs": ("simple_dylib",),
+    "link-native-libs/link-cfg-works.rs": ("link_cfg_works_transitive_dylib",),
+    "linkage-attr/issue-12133-1.rs": ("issue_12133_dylib",),
+    "linkage-attr/issue-12133-2.rs": ("issue_12133_dylib",),
+    "linkage-attr/issue-12133-3.rs": ("issue_12133_dylib", "issue_12133_dylib2"),
+    "linking/rlib-to-dylib-native-deps-inclusion-25185.rs": ("aux_25185_2",),
+    "thread-local/tls-dylib-access.rs": ("tls_export",),
+}
+NATIVE += ("linking/rlib-to-dylib-native-deps-inclusion-25185.rs",)
 PATH_DEPENDENCIES = {
+    "sepcomp/sepcomp-lib.rs": ["sepcomp_lib.rs"],
+    "cross-crate/issue-64872/issue-64872.rs": [
+        "a_def_obj.rs", "b_reexport_obj.rs", "c_another_vtable_for_obj.rs", "d_chain_of_rlibs_and_dylibs.rs",
+    ],
+    "attributes/no_link/multiple-crates-and-no_link.rs": ["empty-crate-1.rs", "empty-crate-2.rs", "no_link-crate.rs"],
+    "cross-crate/exporting-impl-from-root-causes-ice-2472.rs": ["exporting-impl-from-root-causes-ice-2472-b.rs"],
+    "imports/simple-dylib-import.rs": ["bar=simple-dylib.rs"],
+    "link-native-libs/link-cfg-works.rs": ["link-cfg-works-transitive-rlib.rs", "link-cfg-works-transitive-dylib.rs"],
+    "linkage-attr/issue-12133-1.rs": ["issue-12133-rlib.rs", "issue-12133-dylib.rs"],
+    "linkage-attr/issue-12133-2.rs": ["issue-12133-rlib.rs", "issue-12133-dylib.rs"],
+    "linkage-attr/issue-12133-3.rs": ["issue-12133-rlib.rs", "issue-12133-dylib.rs", "issue-12133-dylib2.rs"],
+    "linking/rlib-to-dylib-native-deps-inclusion-25185.rs": ["aux-25185-1.rs", "aux-25185-2.rs"],
+    "thread-local/tls-dylib-access.rs": ["tls-rlib.rs", "tls-export.rs"],
+    "compiletest-self-test/rustc-env.rs": ["env.rs"],
+    "compiletest-self-test/aux-has-props.rs": ["aux_with_props.rs"],
+    "proc-macro/env.rs": ["proc:env.rs"],
+    "proc-macro/meta-macro.rs": ["make-macro.rs", "proc:meta-macro.rs"],
     "async-await/async-drop/async-drop-run-without-feature/async-drop-run-without-feature.rs":
         ["async_drop_crate_dep=async-drop-crate-dep.rs"],
     "delegation/generics/generics-aux-pass.rs": ["generics=generics.rs"],
@@ -207,6 +279,8 @@ def files(case):
     name = case.partition(":")[0]
     if name in MINISIMD:
         return ["auxiliary/minisimd.rs"]
+    if name in INCLUDES:
+        return [f"ui/{Path(name).parent}/{child}" for child in INCLUDES[name]]
     if name in SIBLINGS:
         return [f"ui/{Path(name).parent}/{SIBLINGS[name]}"]
     members = [output_file(name, stream) for stream in CHECKED.get(name, ())]
@@ -223,19 +297,54 @@ def stage(root, name, sources):
     checked = len(re.findall(rb"^//@[ \t]*check-run-results$", source, re.M))
     if checked != int(name in CHECKED):
         raise RuntimeError("Unexpected upstream output requirement")
+    if name == "cross-crate/issue-64872/issue-64872.rs":
+        manifest = root / "Cargo.toml"
+        manifest.write_text('cargo-features = ["profile-rustflags"]\n' + manifest.read_text())
     if name in HELPERS:
-        AUX["stage"](root, name, sources, HELPERS)
+        AUX["stage"](root, name, sources, HELPERS, DYLIBS.get(name, ()))
     elif AUX["HELPER"].search(source):
         raise RuntimeError("Unexpected auxiliary crate")
+    if name == "compiletest-self-test/rustc-env.rs":
+        (root / "build.rs").write_text('fn main() { println!("cargo:rustc-env=COMPILETEST_FOO=foo"); }')
+    if name == "cfg/cfg-version/cfg-version-expand.rs":
+        # Apply the version override only to rustc when compiling the driver.
+        # Cargo and Rustle must probe their real compiler before the build.
+        (root / "build.rs").write_text('fn main() { println!("cargo:rustc-env=RUSTC_OVERRIDE_VERSION_STRING=1.50.3"); }')
     if name in HELPER_MODULES:
         helper, = HELPERS[name]
         module = HELPER_MODULES[name]
         folder = root / "helpers" / Path(helper).stem.replace("-", "_")
         (folder / module).write_bytes(sources[f"ui/{Path(name).parent}/auxiliary/{module}"])
-    if name in SIBLINGS or name in MINISIMD:
+    if name in SIBLINGS or name in MINISIMD or name in INCLUDES:
         for path in files(name):
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             (root / path).write_bytes(sources[path])
+
+
+def messages(name, artifacts, label):
+    if name not in DYLIBS:
+        return ()
+    paths = {}
+    for item in artifacts:
+        if item.get("reason") == "compiler-artifact" and "dylib" in item["target"]["crate_types"]:
+            if name == "sepcomp/sepcomp-lib.rs" and not any(
+                    path.endswith(".rlib") and Path(path).is_file() for path in item["filenames"]):
+                raise RuntimeError(f"{label} missing multiformat rlib")
+            library, = [Path(path) for path in item["filenames"] if path.endswith(".so")]
+            if not library.is_file() or item["fresh"]:
+                raise RuntimeError(f"{label} missing fresh Rust dylib")
+            paths[item["target"]["name"]] = library
+    if set(paths) != set(DYLIBS[name]):
+        raise RuntimeError(f"{label} unexpected Rust dylib targets")
+    if name == "thread-local/tls-dylib-access.rs":
+        # A static fallback would also pass the address-equality assertions.
+        exe, = [item["executable"] for item in artifacts if item.get("executable")]
+        dynamic = subprocess.run(["readelf", "-dW", exe], capture_output=True, timeout=15)
+        needle = b"[" + paths["tls_export"].name.encode() + b"]"
+        if dynamic.returncode or not any(b"(NEEDED)" in line and needle in line
+                                         for line in dynamic.stdout.splitlines()):
+            raise RuntimeError(f"{label} missing dynamic TLS access")
+    return sorted({library.parent for library in paths.values()})
 
 
 def check(name, sources, runs, compiler):
@@ -261,6 +370,14 @@ def check(name, sources, runs, compiler):
 # Keep argument order, duplicates, and quoted cfg values. Reject unrelated
 # flag combinations instead of forwarding arbitrary compiletest directives.
 FLAGS = {
+    "--extern LooksLikeExternCrate=/path/to/nowhere",
+    "--check-cfg=cfg(this_is_aux)",
+    "-lrust_test_helpers",
+    "-lstatic=wronglibrary:rust_test_helpers",
+    "--cfg foo --cfg qux=\"foo\"",
+    "--cfg test",
+    "--check-cfg=cfg(foo) --check-cfg=cfg(qux,values(\"foo\"))",
+    "-Zlink-directives=no",
     "--cfg minisimd_const",
     "-C codegen-units=3",
     "-C opt-level=3",
@@ -362,6 +479,10 @@ def options(source, revision):
                 if len(helpers) != 1 or Path(helpers[0][1].decode()).stem.replace("-", "_") != match[1]:
                     raise RuntimeError("Unmatched explicit auxiliary extern")
                 continue
+            if flags == "--crate-name crate_name_attr_used -F unused-attributes":
+                # The Cargo bin target supplies --crate-name exactly once.
+                args.extend(["-F", "unused-attributes"])
+                continue
             if flags not in FLAGS:
                 raise RuntimeError("Unsupported upstream compiler options")
             args.extend(flags.split())
@@ -370,6 +491,54 @@ def options(source, revision):
         elif line.startswith("reference: "):
             continue
         elif line not in {
+            "needs-crate-type: dylib", "needs-dynamic-linking",
+            *(f"ignore-{os} FIXME(madsmtm): For some reason the necessary dylib isn't copied to the remote?"
+              for os in ("ios", "tvos", "watchos", "visionos")),
+            "rustc-env:COMPILETEST_FOO=foo", "unset-rustc-env:PWD",
+            "rustc-env: THE_CONST=1", "rustc-env:RUSTC_OVERRIDE_VERSION_STRING=1.50.3",
+            "ignore-fuchsia Needs directory creation privilege",
+            "ignore-fuchsia no fork", "ignore-tvos fork is prohibited", "ignore-watchos fork is prohibited",
+            "ignore-tvos `Command::current_dir` requires fork, which is prohibited",
+            "ignore-watchos `Command::current_dir` requires fork, which is prohibited",
+            "no-prefer-dynamic We move the binary around, so do not depend dynamically on libstd",
+            "ignore-vxworks no 'env'", "ignore-fuchsia no 'env'", "ignore-ios no 'env'",
+            "ignore-tvos no 'env'", "ignore-watchos no 'env'", "ignore-visionos no 'env'",
+            "exec-env:RUST_LOG=debug",
+            "exec-env:TEST_EXEC_ENV=22",
+            "ignore-android segfaults",
+            "ignore-android since the dynamic linker sets a SIGPIPE handler (to do",
+            "ignore-cross-compile - default-linker-libraries=yes doesn't play well with cross compiling",
+            "ignore-fuchsia - missing __libc_start_main for some reason (#84733)",
+            "ignore-fuchsia Filesystem manipulation privileged",
+            "ignore-fuchsia Req. test-harness networking privileges",
+            "ignore-fuchsia code returned as ZX_TASK_RETCODE_EXCEPTION_KILL, FIXME (#58590)",
+            "ignore-fuchsia no 'execve'",
+            "ignore-fuchsia no 'sh'",
+            "ignore-fuchsia no execvp syscall",
+            "ignore-fuchsia no execvp syscall provided",
+            "ignore-haiku",
+            "ignore-ios no 'sh'",
+            "ignore-sgx ToSocketAddrs cannot be used for DNS Resolution",
+            "ignore-sgx no execve",
+            "ignore-sgx no files",
+            "ignore-sgx unsupported",
+            "ignore-tvos execvp is prohibited",
+            "ignore-tvos no 'sh'",
+            "ignore-visionos no 'sh'",
+            "ignore-vxworks no 'sh'",
+            "ignore-vxworks no execve",
+            "ignore-wasm32 networking not available",
+            "ignore-wasm32 no cwd",
+            "ignore-wasm32 no execve",
+            "ignore-wasm32 wasm runtimes aren't configured to inherit env vars yet",
+            "ignore-watchos execvp is prohibited",
+            "ignore-watchos no 'sh'",
+            "only-unix (`code()` returns `None` if terminated by a signal on Unix)",
+            "only-unix (this is a unix-specific test)",
+            "only-unix SIGPIPE is a unix feature",
+            "rustc-env: FOO=123abc",
+            "rustc-env:MY_ENV=/",
+            "unset-rustc-env:RUSTC_LOG_COLOR",
             "aux-bin: assert-inherit-sig_dfl.rs",
             "aux-bin: assert-inherit-sig_ign.rs",
             "aux-bin: print-it-works.rs",
