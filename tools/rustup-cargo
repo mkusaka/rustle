@@ -85,13 +85,29 @@ fi
 if [[ -n $directory ]]; then
     # Cargo also accepts -Zunstable-options after the subcommand. A trailing
     # program or rustc argument cannot enable a Cargo option.
-    previous=
-    for arg in "$@"; do
+    running=false
+    if [[ ${1:-} == run || ${1:-} == r ]]; then running=true; fi
+    value=
+    for arg in "${@:2}"; do
         [[ $arg != -- && $direct_script == false ]] || break
-        if [[ $arg == -Zunstable-options || ( $previous == -Z && $arg == unstable-options ) ]]; then
+        if [[ -n $value ]]; then
+            if [[ $value == -Z && $arg == unstable-options ]]; then unstable_options=true; fi
+            value=
+        elif [[ $arg =~ ^-[qvr]*Z=?unstable-options$ ]]; then
             unstable_options=true
+        elif [[ $arg =~ ^-[qvr]*Z$ ]]; then
+            value=-Z
+        elif [[ $1 == watch && $arg == --run ]]; then
+            running=true
+        elif [[ $running == true ]]; then
+            # The first positional switches cargo run to application arguments.
+            if [[ $arg == - || $arg != -* ]]; then break; fi
+            case "$arg" in
+                --bin|--example|--package|--jobs|--features|--profile|--manifest-path|--target|--target-dir|--config|--color|--message-format)
+                    value=option ;;
+                *) if [[ $arg =~ ^-[qvr]*[mpFj]$ ]]; then value=option; fi ;;
+            esac
         fi
-        previous=$arg
     done
     if [[ $unstable_options == false ]]; then
         echo 'Cargo -C requires -Zunstable-options.' >&2
@@ -149,9 +165,32 @@ case "${1:-}" in
     b|build|c|check|fix|clippy|d|doc|r|run|t|test|watch|bench|install|package|report|rustc|rustdoc|nextest)
         action=("$1")
         shift
-        if [[ ${action[0]} == nextest && ${1:-} == run ]]; then
-            action+=(run)
-            shift
+        if [[ ${action[0]} == nextest && ${#globals[@]} -gt 0 ]]; then
+            # nextest accepts Cargo build flags only after its own subcommand.
+            # Keep any leading nextest option values with their options.
+            while (( $# )); do
+                [[ $1 != -- ]] || break
+                action+=("$1")
+                option=$1
+                shift
+                [[ $option == -* ]] || break
+                if [[ $option =~ ^-v*P$ || $option =~ ^--(color|manifest-path|config-file|user-config-file|tool-config-file|profile)$ ]]; then
+                    (( $# )) || break
+                    action+=("$1")
+                    shift
+                fi
+            done
+            forwarded=()
+            for flag in "${globals[@]}"; do
+                case "$flag" in
+                    -q|--quiet) forwarded+=(--cargo-quiet) ;;
+                    --verbose) forwarded+=(--cargo-verbose) ;;
+                    -v*)
+                        for (( i=1; i<${#flag}; ++i )); do forwarded+=(--cargo-verbose); done ;;
+                    *) forwarded+=("$flag") ;;
+                esac
+            done
+            globals=("${forwarded[@]}")
         fi
         exec "$product/cargo-rustle" rustle "${action[@]}" "${globals[@]}" "$@" ;;
     *)

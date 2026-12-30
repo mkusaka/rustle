@@ -522,7 +522,9 @@ The shim also accepts `-Zbuild-std`, `-Zbuild-std-features=...` and
 `-Zunstable-options` before the subcommand, including split forms like
 `cargo +rustle -Z build-std=core build --offline` for a no_std library.
 Use `cargo +rustle -Zunstable-options -C app run` to select the working
-directory before project discovery. `cargo +rustle -Z help` and
+directory before project discovery. For `run`, the first positional argument
+starts the program arguments, so put `-Zunstable-options` before it.
+`cargo +rustle -Z help` and
 `cargo +rustle --explain E0382` query the host Cargo.
 Run a single-file package with `cargo +rustle -Zscript tool.rs arg`.
 Use an explicit path for extensionless scripts, such as
@@ -540,6 +542,10 @@ Rustle builds still reject `--config` files and unsupported overrides.
 Place other supported flags after the subcommand. The shim sends build,
 check, fix, run, test, bench, doc, rustdoc, rustc, install, package, watch and nextest
 through the portable CLI. The short aliases b, c, d, r and t also work.
+With nextest, place Cargo flags before `nextest`, as in
+`cargo +rustle --offline -q nextest -P default list --lib`. The shim passes
+Cargo verbosity settings as `--cargo-quiet` or `--cargo-verbose` and keeps
+nextest options and test filters separate.
 `cargo +rustle package` verifies the extracted crate with Rustle and writes
 the archive under `target/rustle/<cache-key>/package/` by default.
 

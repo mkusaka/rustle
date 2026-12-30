@@ -46,6 +46,20 @@ class RustupCargo(unittest.TestCase):
         self.assertEqual(self.invoke("-C", str(project), "build", "-Zunstable-options"),
                          [str(project.resolve()), "rustle", "build", "-Zunstable-options"])
 
+    def test_change_directory_stops_at_implicit_app_arguments(self):
+        for args in (("run", "hello", "-Zunstable-options"),
+                     ("r", "-qp", "app", "-", "-Z", "unstable-options"),
+                     ("run", "--bin", "tool", "input", "-Z=unstable-options"),
+                     ("watch", "--run", "input", "-Zunstable-options")):
+            with self.subTest(args=args):
+                result = subprocess.run([self.shim, "-C", ".", *args], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("requires -Zunstable-options", result.stderr)
+        for args in (("run", "--bin", "tool", "-Z=unstable-options", "input"),
+                     ("r", "-qp", "app", "-Z", "unstable-options", "input"),
+                     ("test", "filter", "-Zunstable-options")):
+            self.assertEqual(self.invoke("-C", ".", *args), ["cargo-rustle", "rustle", *args])
+
     def test_cargo_diagnostics(self):
         self.assertEqual(self.invoke("-Z", "help"), ["cargo", "-Zhelp"])
         self.assertEqual(self.invoke("-Zhelp"), ["cargo", "-Zhelp"])
@@ -86,6 +100,20 @@ class RustupCargo(unittest.TestCase):
         self.assertEqual(self.invoke("--offline", "metadata"),
                          ["cargo", "--offline", "metadata"])
         self.assertEqual(self.invoke("-vV"), ["cargo", "-vV"])
+
+    def test_nextest_build_flags_follow_its_action(self):
+        for cmd in ("list", "run", "r"):
+            self.assertEqual(self.invoke("--offline", "-q", "nextest", cmd, "--lib", "--", "--quiet"),
+                             ["cargo-rustle", "rustle", "nextest", cmd, "--offline", "--cargo-quiet",
+                              "--lib", "--", "--quiet"])
+        self.assertEqual(self.invoke("--locked", "-vv", "rustle", "nextest", "--manifest-path", "list",
+                                     "-P", "run", "list", "--message-format=json"),
+                         ["cargo-rustle", "rustle", "nextest", "--manifest-path", "list", "-P", "run",
+                          "list", "--locked", "--cargo-verbose", "--cargo-verbose", "--message-format=json"])
+        self.assertEqual(self.invoke("--config", "build.jobs=2", "nextest", "--profile=default",
+                                     "r", "--config=build.jobs=1"),
+                         ["cargo-rustle", "rustle", "nextest", "--profile=default", "r",
+                          "--config=build.jobs=2", "--config=build.jobs=1"])
 
     def test_package_fix_and_vendor_routes(self):
         for cmd, flag in (("package", "--list"), ("fix", "--all-targets"), ("report", "future-incompatibilities")):
