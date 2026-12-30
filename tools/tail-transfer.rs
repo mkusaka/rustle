@@ -179,7 +179,7 @@ fn rustle_tail_transfer<'tcx>(
     let mut incoming = fx.bcx.func.dfg.block_params(entry).to_vec();
     let incoming_fixes = rustle_stack_fixes(fx.tcx, fx.fn_abi).0;
     for (index, fix) in incoming_fixes {
-        if matches!(fix, RustleStackFix::Pad(_) | RustleStackFix::SkipX7) {
+        if matches!(fix, RustleStackFix::Pad(_) | RustleStackFix::SkipWord) {
             incoming.remove(index);
         }
     }

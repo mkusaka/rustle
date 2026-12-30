@@ -60,19 +60,7 @@ path.write_text(head + """
                         call_args.insert(fixed_arg_count, fx.bcx.ins().iconst(types::I64, 0));
                     }
                 }
-                // Never mutate the declaration of a symbol called with more
-                // than one set of trailing types in the same function.
-                let mut sig = fx.bcx.func.dfg.signatures[sig_ref].clone();
-                sig.params = abi_params;
-                let signature = fx.bcx.import_signature(sig);
-                return match target {
-                    CallTarget::Direct(id) => {
-                        let mut function = fx.bcx.func.dfg.ext_funcs[id].clone();
-                        function.signature = signature;
-                        CallTarget::Direct(fx.bcx.import_function(function))
-                    }
-                    CallTarget::Indirect(_, address) => CallTarget::Indirect(signature, address),
-                };
+                return rustle_variadic_target(fx, target, sig_ref, abi_params);
             }
         }
 

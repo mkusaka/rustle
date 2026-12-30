@@ -4,7 +4,8 @@
 #[derive(Clone, Copy)]
 enum RustleStackFix {
     Pad(u32),
-    SkipX7,
+    SkipWord,
+    FloatBits(Type),
     SkipV,
     PackF32,
     DarwinWord(Type),
@@ -62,12 +63,15 @@ fn rustle_stack_fixes<'tcx>(
     let mut plan = WideAbi::default();
     let mut alignment = 16;
     let mut fixes = Vec::new();
+    if tcx.sess.target.arch == Arch::RiscV64 && abi.conv == CanonAbi::C {
+        riscv64_stack_fixes(tcx, abi, &mut fixes);
+    }
     if tcx.sess.target.arch == Arch::AArch64 && abi.conv == CanonAbi::C && abi.c_variadic
         && (tcx.sess.target.is_like_windows || tcx.sess.target.is_like_darwin
             || tcx.sess.target.os == rustc_target::spec::Os::Linux)
     {
         if let Some(index) = aarch64_x7_pad(tcx, abi) {
-            fixes.push((index, RustleStackFix::SkipX7));
+            fixes.push((index, RustleStackFix::SkipWord));
         }
         if tcx.sess.target.is_like_darwin {
             aarch64_hfa_fixes(tcx, abi, &mut fixes);
@@ -77,7 +81,7 @@ fn rustle_stack_fixes<'tcx>(
     if tcx.sess.target.arch == Arch::AArch64 && abi.conv == CanonAbi::C && !abi.c_variadic
     {
         if let Some(index) = aarch64_x7_pad(tcx, abi) {
-            fixes.push((index, RustleStackFix::SkipX7));
+            fixes.push((index, RustleStackFix::SkipWord));
         }
         aarch64_hfa_fixes(tcx, abi, &mut fixes);
         // Every index refers to the original, flattened arguments. SkipV
@@ -194,7 +198,10 @@ fn rustle_stack_signature<'tcx>(
     for (index, fix) in rustle_stack_fixes(tcx, abi).0.into_iter().rev() {
         let stack = |n| AbiParam::special(types::I64, ArgumentPurpose::StructArgument(n));
         match fix {
-            RustleStackFix::SkipX7 => params.insert(index, AbiParam::new(types::I64)),
+            RustleStackFix::FloatBits(ty) => {
+                params[index] = AbiParam::new(if ty == types::F32 { types::I32 } else { types::I64 });
+            }
+            RustleStackFix::SkipWord => params.insert(index, AbiParam::new(types::I64)),
             RustleStackFix::DarwinWord(_) => params[index] = AbiParam::new(types::I64),
             RustleStackFix::SkipV => params.insert(index, AbiParam::new(types::F64)),
             RustleStackFix::PackF32 => {
@@ -240,7 +247,11 @@ fn rustle_stack_args<'tcx>(
                 let bits = fx.bcx.ins().bor(lo, high);
                 args[index] = codegen_bitcast(fx, types::F64, bits);
             }
-            RustleStackFix::SkipX7 => {
+            RustleStackFix::FloatBits(ty) => {
+                let bits = if ty == types::F32 { types::I32 } else { types::I64 };
+                args[index] = codegen_bitcast(fx, bits, args[index]);
+            }
+            RustleStackFix::SkipWord => {
                 let zero = fx.bcx.ins().iconst(types::I64, 0);
                 args.insert(index, zero);
             }
@@ -407,5 +418,43 @@ fn aarch64_hfa_fixes<'tcx>(
             fp = fp.min(8);
         }
         index += n;
+    }
+}
+
+// LP64D passes a fixed scalar float via the integer convention after
+// fa0..fa7. The back end also splits I128 into two I64s before allocating
+// stack slots, so explicitly preserve the original 16-byte alignment.
+fn riscv64_stack_fixes<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    abi: &FnAbi<'tcx, Ty<'tcx>>,
+    fixes: &mut Vec<(usize, RustleStackFix)>,
+) {
+    let mut index = usize::from(abi.ret.get_abi_return(tcx).0.is_some());
+    let mut words = index;
+    let mut fp = 0;
+    for (ordinal, arg) in abi.args.iter().enumerate() {
+        let unnamed = abi.c_variadic && ordinal >= abi.fixed_count as usize;
+        for param in arg.get_abi_param(tcx) {
+            let ty = param.value_type;
+            if matches!(ty, types::F32 | types::F64) && !unnamed && fp < 8 {
+                fp += 1;
+            } else {
+                if matches!(ty, types::F32 | types::F64) {
+                    fixes.push((index, RustleStackFix::FloatBits(ty)));
+                }
+                if ty == types::I128 {
+                    // Fixed parameters may straddle a7 and the first stack
+                    // word. Unnamed aligned pairs always start at an even word.
+                    if (unnamed || words >= 8) && words % 2 != 0 {
+                        fixes.push((index, RustleStackFix::SkipWord));
+                        words += 1;
+                    }
+                    words += 2;
+                } else {
+                    words += 1;
+                }
+            }
+            index += 1;
+        }
     }
 }

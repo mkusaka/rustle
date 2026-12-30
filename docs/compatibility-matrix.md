@@ -167,3 +167,55 @@ standalone test inspects the generated instruction stream for Zbb
 `clz` with generic-rv64 and sifive-p550, including explicit feature
 overrides. The backend still requires RV64G and LP64D. These probes
 do not exercise vector extensions, target libraries or hardware.
+
+### Compiler declarations and gate probes
+
+`tools/compiler-inventory.py` reads the two pinned compiler source trees.
+An absent declaration is null. The language inventory counts named
+feature gates, including accepted and internal gates. Language constructs
+without a gate, removed features, library APIs and Cargo commands are
+outside these counts.
+
+| Source inventory | rustc | Ohm | Different or absent |
+| --- | ---: | ---: | ---: |
+| Language gates | 478 | 471 | 15 |
+| Built-in targets | 336 | 332 | 4 |
+| Codegen options | 56 | 55 | 1 |
+| Unstable options | 241 | 255 | 22 |
+
+Use a shell with the pinned nightly and rustc-dev. Set `OHM_SOURCE` to
+the extracted Ohm checkout. For a declaration-only report, omit the
+second command's probe, compiler and backend arguments.
+
+```bash
+root=$(rustc +nightly-2026-11-13 --print sysroot)
+LD_LIBRARY_PATH="$root/lib" python3 tools/compiler-inventory.py \
+    --rustc-source "$root/lib/rustlib/rustc-src/rust" --ohm-source "$OHM_SOURCE" \
+    --probe rustc --compiler "$root/bin/rustc" --backend target/tools/librustc_codegen_cranelift.so
+python3 tools/compiler-inventory.py --ohm-source "$OHM_SOURCE" --probe ohm \
+    --mode control --compiler "$(rustup which --toolchain ohm rustc)"
+```
+
+With explicit prerequisites for dependent gates, all 478 rustc gates
+emitted the identity object with both backends. The stock Ohm control
+emitted 471. For the independently built Ohm candidate set
+`RUSTLE_OHM_GATES=1` when running `tools/check-ohm-build.sh --driver`.
+This selects the candidate without starting the LLVM control. Each run
+checks the target and option inventories against the compiler. Enabling
+a gate on a minimal program does not exercise its semantics.
+
+### RV64 calling convention
+
+The optional emulation probes use the same dependencies as the AArch64
+probes above.
+
+```bash
+python3 tools/test-riscv64-abi.py "$root/bin/rustc" "$plugin"
+python3 tools/test-riscv64-variadic.py "$root/bin/rustc" "$plugin"
+```
+
+Fixed calls exercise the transition from floating-point to integer
+registers and the alignment of stack arguments. GNU, musl and bare-metal
+RV64GC objects contributed 1,560 mixed-compiler calls plus 780 controls.
+The variadic probe adds 608 cross-compiler calls and 608 controls on GNU and bare metal.
+Defining RV64 variadic functions remains unsupported.

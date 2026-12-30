@@ -141,8 +141,11 @@ replace("for (index, fix) in rustle_stack_fixes(fx.tcx, fx.fn_abi).0 {",
     for (index, fix) in rustle_stack_fixes(fx.tcx, fx.fn_abi).0 {
         let index = index + first;""")
 replace("RustleStackFix::Pad(_) => { incoming.remove(index); }",
-        """RustleStackFix::Pad(_) | RustleStackFix::SkipX7 | RustleStackFix::SkipV => {
+        """RustleStackFix::Pad(_) | RustleStackFix::SkipWord | RustleStackFix::SkipV => {
                 incoming.remove(index);
+            }
+            RustleStackFix::FloatBits(ty) => {
+                incoming[index] = codegen_bitcast(fx, ty, incoming[index]);
             }
             RustleStackFix::DarwinWord(ty) => {
                 incoming[index] = fx.bcx.ins().ireduce(ty, incoming[index]);

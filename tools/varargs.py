@@ -35,7 +35,27 @@ replace(
 replace(
     """        // `mem::take()` the `params` so that `fx.bcx` can be used below.
         let mut abi_params = mem::take(&mut fx.bcx.func.dfg.signatures[sig_ref].params);""",
-    """        let mut abi_params = fx.bcx.func.dfg.signatures[sig_ref].params.clone();""",
+    """        fn rustle_variadic_target(
+            fx: &mut FunctionCx<'_, '_, '_>,
+            target: CallTarget,
+            sig_ref: SigRef,
+            abi_params: Vec<AbiParam>,
+        ) -> CallTarget {
+            // Never mutate the declaration of a symbol called with more
+            // than one set of trailing types in the same function.
+            let mut sig = fx.bcx.func.dfg.signatures[sig_ref].clone();
+            sig.params = abi_params;
+            let signature = fx.bcx.import_signature(sig);
+            match target {
+                CallTarget::Direct(id) => {
+                    let mut function = fx.bcx.func.dfg.ext_funcs[id].clone();
+                    function.signature = signature;
+                    CallTarget::Direct(fx.bcx.import_function(function))
+                }
+                CallTarget::Indirect(_, address) => CallTarget::Indirect(signature, address),
+            }
+        }
+        let mut abi_params = fx.bcx.func.dfg.signatures[sig_ref].params.clone();""",
 )
 replace(
     """        // Check all parameters are integers.""",
@@ -120,6 +140,13 @@ replace(
             ));
             let id = fx.module.declare_function(&name, Linkage::Import, &thunk_sig).unwrap();
             return CallTarget::Direct(fx.module.declare_func_in_func(id, fx.bcx.func));
+        }
+
+        // LP64D fixed arguments still use fa0..fa7. The shared stack
+        // plan has already converted unnamed floats to integer bit patterns.
+        if fx.tcx.sess.target.arch == Arch::RiscV64 && fn_abi.c_variadic {
+            assert_eq!(abi_params.len(), call_args.len());
+            return rustle_variadic_target(fx, target, sig_ref, abi_params);
         }
 
         // Check all parameters are integers.''',
