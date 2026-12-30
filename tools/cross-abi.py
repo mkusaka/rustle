@@ -86,6 +86,15 @@ after("base.rs", "    fx.bcx.seal_all_blocks();", """
         }
     }""")
 
+# Use scalar FCVT instead of compiler-runtime calls on hard-float ARM64.
+for source, destination in ((16, 32), (16, 64), (32, 16), (64, 16)):
+    operation = "fpromote" if source == 16 else "fdemote"
+    signature = f"fn f{source}_to_f{destination}(fx: &mut FunctionCx<'_, '_, '_>, value: Value) -> Value {{"
+    after("codegen_f16_f128.rs", signature, f"""
+    if crate::rustle_aarch64_fp_abi(fx.tcx.sess) {{
+        return fx.bcx.ins().{operation}(types::F{destination}, value);
+    }}""")
+
 # The plugin is compiled for the host, while compiler-builtins uses the
 # target's comparison result width. AArch64 returns a C int even on LP64.
 quad = src / "codegen_f16_f128.rs"

@@ -622,45 +622,19 @@ fn aarch64_elf_varargs(tcx: TyCtxt<'_>) -> bool {
     crate::rustle_elf_aapcs64(&tcx.sess.target) && crate::rustle_aarch64_fp_abi(tcx.sess)
 }
 
-// Darwin promotes standalone binary16 and bfloat16 arguments to double.
-// Construct the exact binary32 representation without a runtime call,
-// then use FCVT for widening and the target's normal NaN quieting.
+// A scalar Darwin half is promoted to double. For bfloat16 the
+// binary32 representation is its payload in the high half-word.
 fn aarch64_darwin_promote_half(fx: &mut FunctionCx<'_, '_, '_>, value: Value, bfloat: bool) -> Value {
-    let bits = codegen_bitcast(fx, types::I16, value);
-    let bits = fx.bcx.ins().uextend(types::I32, bits);
-    let shift = fx.bcx.ins().iconst(types::I32, 16);
-    let high = fx.bcx.ins().ishl(bits, shift);
-    let single = if bfloat {
-        high
+    let input = if bfloat {
+        let bits = codegen_bitcast(fx, types::I16, value);
+        let bits = fx.bcx.ins().uextend(types::I32, bits);
+        let shift = fx.bcx.ins().iconst(types::I32, 16);
+        let bits = fx.bcx.ins().ishl(bits, shift);
+        codegen_bitcast(fx, types::F32, bits)
     } else {
-        let sign = fx.bcx.ins().band_imm_u(high, -2147483648);
-        let mag = fx.bcx.ins().band_imm_u(bits, 0x7fff);
-        let special = fx.bcx.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, mag, 0x7c00);
-        let normal_bias = fx.bcx.ins().iconst(types::I32, (127 - 15) << 23);
-        let special_bias = fx.bcx.ins().iconst(types::I32, (255 - 31) << 23);
-        let bias = fx.bcx.ins().select(special, special_bias, normal_bias);
-        let shift = fx.bcx.ins().iconst(types::I32, 13);
-        let aligned = fx.bcx.ins().ishl(mag, shift);
-        let normal = fx.bcx.ins().iadd(aligned, bias);
-
-        // Each nonzero subnormal is mag * 2^-24. Move its leading bit
-        // to bit 23 and include that bit in the biased exponent sum.
-        let leading = fx.bcx.ins().clz(mag);
-        let shift = fx.bcx.ins().iadd_imm_s(leading, -8);
-        let mantissa = fx.bcx.ins().ishl(mag, shift);
-        let base = fx.bcx.ins().iconst(types::I32, 125);
-        let exp = fx.bcx.ins().isub(base, shift);
-        let width = fx.bcx.ins().iconst(types::I32, 23);
-        let exp = fx.bcx.ins().ishl(exp, width);
-        let tiny = fx.bcx.ins().iadd(mantissa, exp);
-        let zero = fx.bcx.ins().icmp_imm_u(IntCC::Equal, mag, 0);
-        let tiny = fx.bcx.ins().select(zero, mag, tiny);
-        let small = fx.bcx.ins().icmp_imm_u(IntCC::UnsignedLessThan, mag, 0x400);
-        let result = fx.bcx.ins().select(small, tiny, normal);
-        fx.bcx.ins().bor(sign, result)
+        value
     };
-    let single = codegen_bitcast(fx, types::F32, single);
-    let double = fx.bcx.ins().fpromote(types::F64, single);
+    let double = fx.bcx.ins().fpromote(types::F64, input);
     codegen_bitcast(fx, types::I64, double)
 }
 

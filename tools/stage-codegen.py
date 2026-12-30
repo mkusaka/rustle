@@ -32,6 +32,39 @@ def replace(path, anchor, new):
     p.write_text(text.replace(anchor, new))
 
 
+# AArch64 scalar FCVT supports binary16 operands with the base FP ISA.
+# FP16 arithmetic is a separate feature. Convert doubles directly to
+# half to avoid rounding twice at binary16 midpoints.
+replace("isa/aarch64/inst.isle", "    (Cvt32To64)", """    (Cvt16To32)
+    (Cvt16To64)
+    (CvtTo16)
+    (Cvt32To64)""")
+anchor = "(rule (lower (fpromote $F64 x))"
+replace("isa/aarch64/lower.isle", anchor, """(rule (lower (fpromote $F32 x @ (value_type $F16)))
+      (fpu_rr (FPUOp1.Cvt16To32) x (ScalarSize.Size16)))
+(rule (lower (fpromote $F64 x @ (value_type $F16)))
+      (fpu_rr (FPUOp1.Cvt16To64) x (ScalarSize.Size16)))
+(rule (lower (fdemote $F16 x @ (value_type $F32)))
+      (fpu_rr (FPUOp1.CvtTo16) x (ScalarSize.Size32)))
+(rule (lower (fdemote $F16 x @ (value_type $F64)))
+      (fpu_rr (FPUOp1.CvtTo16) x (ScalarSize.Size64)))
+(rule (lower (fpromote $F64 x @ (value_type $F32)))""")
+f = "isa/aarch64/inst/mod.rs"
+anchor = 'FPUOp1::Cvt32To64 | FPUOp1::Cvt64To32 => "fcvt",'
+replace(f, anchor, """FPUOp1::Cvt16To32 | FPUOp1::Cvt16To64 | FPUOp1::CvtTo16
+                    | """ + anchor)
+anchor = "FPUOp1::Cvt32To64 => ScalarSize::Size64,"
+replace(f, anchor, """FPUOp1::CvtTo16 => ScalarSize::Size16,
+                    FPUOp1::Cvt16To32 => ScalarSize::Size32,
+                    FPUOp1::Cvt16To64 | """ + anchor)
+# The common FpuRR encoder supplies the source ftype in bits 23:22.
+anchor = "                    FPUOp1::Cvt32To64 => {"
+replace("isa/aarch64/inst/emit.rs", anchor, """                    FPUOp1::Cvt16To32 => 0b000_11110_00_1_000100_10000,
+                    FPUOp1::Cvt16To64 => 0b000_11110_00_1_000101_10000,
+                    FPUOp1::CvtTo16 => 0b000_11110_00_1_000111_10000,
+""" + anchor)
+
+
 if package["version"] != "0.135.0":
     # AArch64 and x64 can clamp an out-of-range br_table index to a final
     # entry holding the default destination. Classify that successor before

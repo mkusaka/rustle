@@ -1254,6 +1254,21 @@ and four ignored cases across 28 modules. The Ohm host build uses
 `--expect` with the digest of the sorted control results so that it can
 verify the same cases without invoking LLVM on the candidate host.
 
+### AArch64 binary16 conversions
+
+On supported AArch64 hard-float targets, scalar casts between `f16` and
+`f32` or `f64` use base ARMv8-A `FCVT` instructions. They need neither
+the optional FP16 arithmetic extension nor a runtime conversion helper.
+In particular, converting `f64` directly to `f16` rounds only once.
+
+The [native conversion probe](../tools/test-aarch64-fcvt-half.py) checks all
+four instructions, rejects unresolved relocations and runs the code in
+Unicorn with `-Ctarget-feature=-fp16` at O0 and O3 on bare metal, GNU/Linux,
+musl Linux, macOS and Windows MSVC. Pass `--exhaustive` after the compiler
+and plugin paths to check all 65,536 half encodings on bare metal at O3
+and test both signs at and immediately around each finite rounding
+boundary for both source precisions.
+
 ### AArch64 absolute min/max and power-of-two scaling
 
 The [NEON probe](../tools/test-aarch64-neon-ext.sh) compares `FAMIN`,
