@@ -33,7 +33,7 @@ survey is diagnostic. It records failures, timeouts and compiler crashes
 separately. A failed control takes precedence over the candidate result.
 
 The survey on nightly-2026-11-13 after the object fixes produced
-105 matching headers, 229 candidate failures and two control failures
+106 matching headers, 228 candidate failures and two control failures
 (`amdgcn-amd-amdhsa` and `avr-none`) across 336 built-in targets.
 No compiler crashed on this fixture. Both the input and the counts are
 specific to this probe. It uses `no_core` and aborting panics. No target
@@ -49,12 +49,12 @@ expected headers and rejection of incompatible requests, including
 RISC-V without LP64D, big-endian AArch64 and AArch64 ILP32.
 
 
-The 229 candidate failures break down by first diagnostic as follows.
+The 228 candidate failures break down by first diagnostic as follows.
 A target can have further problems behind that diagnostic.
 
 | Diagnostic group | Targets |
 | --- | ---: |
-| Cranelift ISA unavailable | 130 |
+| Cranelift ISA unavailable | 129 |
 | Required ABI feature missing | 62 |
 | Target triple unrecognized | 20 |
 | Required sanitizer unsupported | 5 |
@@ -69,3 +69,12 @@ LVI mitigations. On x86-64 and AArch64 soft-float targets an integer
 identity function can compile, but floating-point and SIMD signatures or
 intermediate values can require the wrong registers. Rustle rejects
 those cases. These checks do not inspect instructions inside assembly.
+
+### Conditional compilation
+
+The staged probes check the Haswell Mach-O subtype separately from the
+generic Darwin x86-64 subtype. They also exercise CPU defaults, explicit
+feature overrides and mandatory ABI checks. A matching header alone does
+not imply matching `cfg(target_feature)`. In particular, AArch64 only
+exposes a subset of the features supported by the stock compiler. The
+Windows GNU backend still withholds reliable f128 support.

@@ -75,3 +75,27 @@ for target, cpu, platform in (
     ("x86_64-apple-watchos-sim", "0700000103000000", 9),
 ):
     check(target, ("mach64", cpu, platform))
+
+check("x86_64h-apple-darwin", ("mach64", "0700000108000000", 1))
+check("x86_64-apple-darwin", ("mach64", "0700000103000000", 1))
+
+
+def check_cfg(target, required, forbidden, *flags):
+    result = subprocess.run([compiler, f"-Zcodegen-backend={backend}", "--target", target,
+                             "--print", "cfg", *flags], capture_output=True, text=True,
+                            env=dict(os.environ, RUSTC_BOOTSTRAP="1"), timeout=60)
+    features = {line.split('"')[1] for line in result.stdout.splitlines()
+                if line.startswith('target_feature="')}
+    if result.returncode or required - features or forbidden & features:
+        raise SystemExit(f"Incorrect cfg features for {target} {flags}")
+
+
+check_cfg("x86_64h-apple-darwin", {"avx2", "fma", "bmi2"}, {"rdrand", "pclmulqdq"})
+check_cfg("x86_64h-apple-darwin", {"avx"}, {"avx2"}, "-Ctarget-feature=-avx2")
+check_cfg("x86_64-apple-darwin", {"sse4.1", "cmpxchg16b"}, {"avx", "sse4.2"})
+check_cfg("x86_64-pc-windows-msvc", {"sse3", "cmpxchg16b", "lahfsahf"}, {"avx"})
+check_cfg("x86_64-linux-android", {"popcnt", "sse4.2"}, {"avx"})
+check_cfg("aarch64-apple-darwin", {"dotprod", "lse", "fp16", "neon"}, {"sve"})
+check_cfg("aarch64-unknown-linux-gnu", {"neon"}, {"dotprod", "lse"})
+check_cfg("aarch64-unknown-linux-gnu", {"dotprod", "lse"}, {"sve"}, "-Ctarget-feature=+dotprod,+lse")
+check("aarch64-unknown-linux-gnu", b"requires feature neon", "-Ctarget-feature=-neon")

@@ -43,12 +43,28 @@ const RUSTLE_CLIF_PRESETS: &[&str] = &["baseline", "icelake", "sse3", "ssse3", "
 // set so later toggles and implied features can restore the ABI.
 fn rustle_target_features(sess: &EarlySession, defaults: &[Symbol]) -> UnordSet<Symbol> {
     let base = rustle_base_features(sess);
+    // Target specs can add features to a generic CPU (Android, Windows)
+    // or remove features from a preset (Apple Haswell). Apply user
+    // overrides through rustc's implication closure after those defaults.
     let features = rustc_codegen_ssa::target_features::internal_target_features::<0>(
         sess,
         |_| Default::default(),
-        |name| defaults.contains(&Symbol::intern(name)) || base.contains(&name),
+        |name| {
+            for toggle in sess.target.features.split(',').rev() {
+                if toggle.strip_prefix('+') == Some(name) {
+                    return true;
+                }
+                if toggle.strip_prefix('-') == Some(name) {
+                    return false;
+                }
+            }
+            if name == "fxsr" && sess.target.cpu.as_ref() == "generic" && sess.opts.cg.target_cpu.is_none() {
+                return false;
+            }
+            defaults.contains(&Symbol::intern(name)) || base.contains(&name)
+        },
     );
-    if sess.target.env == Env::Gnu && sess.target.pointer_width == 64 {
+    if sess.target.os == Os::Linux && sess.target.env == Env::Gnu && sess.target.pointer_width == 64 {
         let abi = sess.target.abi_required_features();
         for &name in abi.required {
             if !features.contains(&Symbol::intern(name)) {
@@ -92,7 +108,8 @@ fn rustle_base_features(sess: &EarlySession) -> Vec<&'static str> {
             ));
         }
     }
-    let Some(cpu) = sess.opts.cg.target_cpu.as_deref() else {
+    let Some(cpu) = sess.opts.cg.target_cpu.as_deref()
+        .or_else(|| sess.target.is_like_darwin.then_some(sess.target.cpu.as_ref())) else {
         return Vec::new();
     };
     if let Some(preset) = rustle_cpu_preset(cpu) {

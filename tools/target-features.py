@@ -74,11 +74,11 @@ replace("    match back::versioned_llvm_target(sess).parse::<target_lexicon::Tri
 replace("                Os::None => vec![],", "")
 replace("let has_reliable_f128_math = has_reliable_f16_f128 && sess.target.env == Env::Gnu;",
         """let has_reliable_f128_math = has_reliable_f16_f128 && sess.target.env == Env::Gnu
-            && (sess.target.arch != Arch::RiscV64 || sess.target.os == Os::Linux);""")
+            && sess.target.os == Os::Linux;""")
 
 replace("        // FIXME return the actually used target features. this is necessary for #[cfg(target_feature)]\n", "")
 replace("            internal_target_features: UnordSet::from_iter(target_features),", """
-            internal_target_features: if sess.target.arch == Arch::X86_64 && sess.target.os == Os::Linux {
+            internal_target_features: if sess.target.arch == Arch::X86_64 && !rustle_softfloat(sess) {
                 rustle_target_features(sess, &target_features)
             } else {
                 UnordSet::from_iter(target_features)
@@ -126,7 +126,7 @@ replace('    flags_builder.set("is_pic", if jit { "false" } else { "true" }).unw
 replace("    let isa_builder = match sess.opts.cg.target_cpu.as_deref() {",
         "    let mut isa_builder = match sess.opts.cg.target_cpu.as_deref() {")
 replace("    match isa_builder.finish(flags) {", """
-    if sess.target.arch == Arch::X86_64 && sess.target.os == Os::Linux {
+    if sess.target.arch == Arch::X86_64 && !rustle_softfloat(sess) {
         for &(rust, flag) in RUSTLE_X86_FLAGS {
             let enabled = sess.internal_target_features.contains(&Symbol::intern(rust));
             isa_builder.set(flag, if enabled { "true" } else { "false" }).unwrap();
@@ -137,7 +137,7 @@ replace("    match isa_builder.finish(flags) {", """
 # supported cfg and mapped ISA flags. Keep rejecting unknown names.
 replace("            if builder.enable(value).is_err() {", """
             if builder.enable(value).is_err()
-                && !(sess.target.arch == Arch::X86_64 && sess.target.os == Os::Linux
+                && !(sess.target.arch == Arch::X86_64 && !rustle_softfloat(sess)
                      && rustle_cpu_preset(value).is_some()) {""")
 replace("    fn print_version(&self) {", """
     fn print(&self, req: &rustc_session::config::PrintRequest, out: &mut String, sess: &Session) {
