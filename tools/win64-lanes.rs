@@ -126,7 +126,7 @@ fn x64_pack<'tcx>(
 }
 
 // Binary128 SIMD values follow the floating-point result
-// convention on Win64. Vectorcall still returns its value in XMM0.
+// convention on Win64. Vectorcall returns individual lanes in XMM registers.
 fn win64_f128_sret<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> bool {
     tcx.sess.target.arch == Arch::X86_64
         && tcx.sess.target.pointer_width == 64
@@ -136,14 +136,24 @@ fn win64_f128_sret<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> bool
         && binary128_lanes(abi.ret.layout).is_some()
 }
 
+fn x64_indirect_lanes<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> bool {
+    win64_f128_sret(tcx, abi)
+        || (x64_lanes(tcx, &abi.ret).is_some() && x64_abi_return(tcx, abi).0.is_some())
+}
+
 fn x64_abi_return<'tcx>(
     tcx: TyCtxt<'tcx>,
     abi: &FnAbi<'tcx, Ty<'tcx>>,
 ) -> (Option<AbiParam>, Vec<AbiParam>) {
     if abi.conv == CanonAbi::X86(X86Call::Vectorcall)
-        && binary128_lanes(abi.ret.layout).is_some_and(|n| n > 2)
+        && let Some(n) = binary128_lanes(abi.ret.layout)
+        && n > 2
+        && x64_lanes(tcx, &abi.ret).is_some()
     {
-        tcx.dcx().fatal("vectorcall binary128 results require more than two XMM registers");
+        // Vectorcall extends the binary128 sequence through XMM3.
+        let mut lane = AbiParam::new(types::F128);
+        lane.rustle_vectorcall = true;
+        return (None, vec![lane; n]);
     }
     if win64_f128_sret(tcx, abi) {
         (Some(AbiParam::special(types::I64, ArgumentPurpose::StructReturn)), vec![])

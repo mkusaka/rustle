@@ -30,12 +30,8 @@ before("pass_mode", "    let value = match arg_abi.mode {", """    if super::x64
         let value = super::x64_pack(fx, arg_abi.layout, &block_params);
         return Some(ArgValue { value, is_underaligned_pointee: false });
     }""")
-before("returning", "    let (ret_place, ret_param):", """    if super::x64_lanes(fx.tcx, &fx.fn_abi.ret).is_some_and(|n| super::x64_lane_sret(fx.fn_abi.ret.layout, n)) {
-        let ptr = Pointer::new(block_params_iter.next().unwrap());
-        return CPlace::for_ptr(ptr, fx.fn_abi.ret.layout);
-    }""")
-before("returning", "    if super::adapted_register(ret_arg_abi) {", """    if let Some(count) = super::x64_lanes(fx.tcx, ret_arg_abi) {
-        let value = if !win64_sret && !super::x64_lane_sret(ret_arg_abi.layout, count) {
+before("returning", "    if super::adapted_register(ret_arg_abi) {", """    if super::x64_lanes(fx.tcx, ret_arg_abi).is_some() {
+        let value = if !indirect_lanes {
             let lanes = f(fx, None);
             super::x64_pack(fx, ret_arg_abi.layout, &lanes)
         } else {
@@ -48,7 +44,7 @@ before("returning", "    if super::adapted_register(ret_arg_abi) {", """    if l
         return;
     }""")
 before("returning", "    if super::adapted_register(&fx.fn_abi.ret) {\n        fx.bcx.ins().return_(&[]);", """    if let Some(count) = super::x64_lanes(fx.tcx, &fx.fn_abi.ret) {
-        if !super::win64_f128_sret(fx.tcx, fx.fn_abi) && !super::x64_lane_sret(fx.fn_abi.ret.layout, count) {
+        if !super::x64_indirect_lanes(fx.tcx, fx.fn_abi) {
             let ret = fx.get_local_place(RETURN_PLACE).to_cvalue(fx);
             let lanes = super::x64_split(fx, ret, count);
             fx.bcx.ins().return_(&lanes);
@@ -65,13 +61,13 @@ for file, old, new, count in (
     ("mod.rs", "let has_return_arg = matches!(fn_abi.ret.mode, PassMode::Indirect { .. });",
      "let has_return_arg = x64_abi_return(fx.tcx, fn_abi).0.is_some();", 1),
     ("mod.rs", "codegen_with_call_return_arg(fx, &fn_abi.ret, ret_place,",
-     "codegen_with_call_return_arg(fx, &fn_abi.ret, win64_f128_sret(fx.tcx, fn_abi), ret_place,", 1),
+     "codegen_with_call_return_arg(fx, &fn_abi.ret, x64_indirect_lanes(fx.tcx, fn_abi), ret_place,", 1),
     ("returning.rs", "    ret_arg_abi: &ArgAbi<'tcx, Ty<'tcx>>,",
-     "    ret_arg_abi: &ArgAbi<'tcx, Ty<'tcx>>,\n    win64_sret: bool,", 1),
+     "    ret_arg_abi: &ArgAbi<'tcx, Ty<'tcx>>,\n    indirect_lanes: bool,", 1),
     ("returning.rs", "if super::adapted_register(ret_arg_abi) {",
-     "if win64_sret || super::adapted_register(ret_arg_abi) {", 1),
+     "if indirect_lanes || super::adapted_register(ret_arg_abi) {", 1),
     ("returning.rs", "if super::adapted_register(&fx.fn_abi.ret) {",
-     "if super::win64_f128_sret(fx.tcx, fx.fn_abi) || super::adapted_register(&fx.fn_abi.ret) {", 2),
+     "if super::x64_indirect_lanes(fx.tcx, fx.fn_abi) || super::adapted_register(&fx.fn_abi.ret) {", 2),
 ):
     path = root / file
     text = path.read_text()

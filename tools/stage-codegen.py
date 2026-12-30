@@ -525,7 +525,7 @@ replace("machinst/abi.rs", anchor, """                    ProbestackStrategy::Ou
 f = "ir/extfunc.rs"
 anchor = "    pub extension: ArgumentExtension,"
 replace(f, anchor, anchor + """
-    /// Direct positional XMM argument on Windows x64 vectorcall.
+    /// Positional XMM argument or scalarized binary128 x64 vectorcall result.
     pub rustle_vectorcall: bool,""")
 for purpose in ("purpose: ArgumentPurpose::Normal,", "purpose,"):
     anchor = "            extension: ArgumentExtension::None,\n            " + purpose
@@ -536,7 +536,13 @@ anchor = "            1 => Some(regs::rdx()), // The Rust ABI for i128s needs th
 replace(f, anchor, anchor + "\n            2 if flags.enable_llvm_abi_extensions() => Some(regs::rcx()),")
 anchor = "            // Windows fastcall dictates that `__m128i` and `f128` parameters to"
 replace(f, anchor, """            if param.rustle_vectorcall {
-                assert!(is_fastcall && args_or_rets == ArgsOrRets::Args && next_param_idx < 6);
+                match args_or_rets {
+                    ArgsOrRets::Args => assert!(is_fastcall && next_param_idx < 6),
+                    ArgsOrRets::Rets => assert!(
+                        matches!(call_conv, CallConv::SystemV | CallConv::WindowsFastcall)
+                            && param.value_type == types::F128 && next_param_idx < 4
+                    ),
+                }
                 // Use the ordinary XMM register sequence, indexed by position.
                 let reg = get_fltreg_for_arg(CallConv::SystemV, next_param_idx, next_param_idx)
                     .unwrap().to_real_reg().unwrap();

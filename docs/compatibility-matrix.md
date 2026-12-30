@@ -562,6 +562,19 @@ On x86-64 Linux, `tools/test-big-simd-interop.py` links separate caller
 and callee objects in both directions at O0 and O3. These tests cover
 specific vector shapes and calling conventions.
 
+On x86-64 Linux with AVX, GCC, Unicorn and the pinned llvm-tools, run
+`python3 tools/test-win64-wide.py "$root/bin/rustc" --llvm-control`
+to check the LLVM calling convention independently. Replace
+`--llvm-control` with `"$plugin"` to cross-call both compilers.
+The harness runs ELF code and extracted Windows COFF functions on the
+Linux host. AVX-512F is required for the 64-byte cases.
+
+For Windows `vectorcall`, the probes cover aligned pointers to 32- and
+64-byte vectors after the first six parameter slots, including the slot
+used by a hidden result pointer. Other probes check binary128 lanes
+returned in separate XMM registers. Rustle still rejects native Windows calls
+that require passing or returning vectors in YMM or ZMM registers.
+
 ### Windows x64 frame recovery
 
 `python3 tools/test-win64-frame.py "$root/bin/rustc" "$plugin"` links

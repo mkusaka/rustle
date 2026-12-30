@@ -33,13 +33,12 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
     }
     if native && (win64 || native_vector) {
         // Win64 takes wide vector arguments by aligned pointer, with no
-        // vector register adapter. Wide results and vectorcall still
-        // require YMM/ZMM transfers unavailable in the native COFF path.
+        // vector register adapter. Vectorcall also uses a pointer after
+        // position five. Direct YMM/ZMM transfers still need an adapter.
         if adapted_register(&abi.ret)
             || abi.args.iter().any(|arg| {
                 adapted_register(arg)
-                    && (native_vector
-                        || !matches!(arg.mode, PassMode::Direct(_))
+                    && (!matches!(arg.mode, PassMode::Direct(_))
                         || !matches!(arg.layout.size.bytes(), 32 | 64)
                         // LLVM scalarizes 128-bit elements into separate
                         // words or pointers, not one address for the vector.
@@ -82,7 +81,13 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
             tcx.dcx().fatal("unsupported vectorcall parameter width");
         }
         if native_vector {
-            let kind = if i < 6 && (ty.is_float() || ty.is_vector()) {
+            let kind = if ty.bytes() > 16 {
+                if i < 6 {
+                    tcx.dcx().fatal("wide SIMD by-value ABI requires SysV AMD64");
+                }
+                signature.push(AbiParam::new(types::I64));
+                VectorArg::WideSpill(ty.bytes())
+            } else if i < 6 && (ty.is_float() || ty.is_vector()) {
                 let mut direct = param;
                 direct.rustle_vectorcall = true;
                 signature.push(direct);

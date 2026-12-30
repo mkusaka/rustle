@@ -138,6 +138,59 @@ fn helper(x: f64, y: f64) -> f64 { sin(x) * y }
 #[autodiff_forward(dchain, Dual, Dual, Dual)]
 fn chain(x: f64, y: f64) -> f64 { helper(x, y) + sin(y) }
 
+macro_rules! polar_tests {
+    ($module:ident, $ty:ident, $large:expr, $small:expr, $tol:expr) => {
+        mod $module {
+            use super::{autodiff_forward, autodiff_reverse, black_box};
+
+            #[autodiff_forward(jradius, Dual, Dual, Dual)]
+            #[autodiff_reverse(rradius, Active, Active, Active)]
+            fn radius(y: $ty, x: $ty) -> $ty { y.hypot(x) }
+
+            #[autodiff_forward(jangle, Dual, Dual, Dual)]
+            #[autodiff_reverse(rangle, Active, Active, Active)]
+            fn angle(y: $ty, x: $ty) -> $ty { y.atan2(x) }
+
+            pub fn run() {
+                for scale in [1., $large, $small] {
+                    let y: $ty = black_box(3. * scale);
+                    let x: $ty = black_box(-4. * scale);
+                    let (r, dy, dx) = rradius(y, x, 5.);
+                    assert_eq!(r, y.hypot(x));
+                    assert!((dy - 3.).abs() < $tol && (dx + 4.).abs() < $tol);
+                    let (p, dr) = jradius(y, 2., x, -1.);
+                    assert_eq!(r, p);
+                    assert!((dr - 2.).abs() < $tol);
+                    let (a, dy, dx) = rangle(y, x, 25. * scale);
+                    assert_eq!(a, y.atan2(x));
+                    assert!((dy + 4.).abs() < $tol && (dx + 3.).abs() < $tol);
+                    let (p, da) = jangle(y, scale, x, 2. * scale);
+                    assert_eq!(a, p);
+                    assert!((da + 0.4).abs() < $tol);
+                }
+                let (a, dy, dx) = rangle(black_box(-0.), -1., 1.);
+                assert_eq!(a, (-0. as $ty).atan2(-1.));
+                assert_eq!((dy, dx), (-1., 0.));
+                assert!(jradius(black_box(0.), 1., 0., 1.).1.is_nan());
+                assert!(rangle(black_box(0.), 0., 1.).1.is_nan());
+                assert!(rradius(black_box($ty::NAN), 1., 1.).2.is_nan());
+                let sub = black_box($ty::from_bits(1));
+                assert_eq!(jangle(sub, sub, sub, 0.).1, 0.5);
+                assert_eq!(rangle(sub, sub, sub).2, -0.5);
+                // The other partial overflows but this one is exactly zero.
+                assert_eq!(rangle(0., sub, 1.).2, 0.);
+                // The radius overflows, but its normalized partials are finite.
+                let (r, dy, dx) = rradius(black_box($ty::MAX), $ty::MAX, 1.);
+                assert!(r.is_infinite());
+                assert_eq!(dy, dx);
+                assert!((dy - (0.5 as $ty).sqrt()).abs() < $tol);
+            }
+        }
+    };
+}
+polar_tests!(polar32, f32, 1e30, 1e-30, 1e-5);
+polar_tests!(polar64, f64, 1e200, 1e-200, 1e-13);
+
 macro_rules! inverse_tests {
     ($module:ident, $ty:ident, $large:expr, $tol:expr) => {
         mod $module {
@@ -1663,6 +1716,8 @@ fn main() {
     assert_eq!(slope, 0.5);
     assert_eq!(runused(black_box(1.), 2., 3.), (1., 3., 0.));
     assert_eq!(dchain(black_box(2.), 3., 4., 1.), (37., 61.));
+    polar32::run();
+    polar64::run();
     inverse32::run();
     inverse64::run();
     standard32::run();

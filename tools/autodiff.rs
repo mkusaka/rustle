@@ -92,6 +92,7 @@ enum Weight {
     FloatCast,
     Neg,
     Product(Value),
+    ScaledProduct { factor: Value, scale: Value, infinity: Value },
     SquaredQuotient(Value),
     SquaredProduct(Value),
     NegativeProduct(Value),
@@ -144,6 +145,18 @@ impl Weight {
             Self::FloatCast => convert_float(fx, d),
             Self::Neg => negate_float(fx, d),
             Self::Product(v) => arithmetic(fx, BinOp::Mul, d, v),
+            Self::ScaledProduct { factor, scale, infinity } => {
+                // Dividing first preserves a subnormal seed of the same
+                // magnitude as both coordinates. If this ratio overflows,
+                // multiply first so a small (or zero) factor still works.
+                let ratio = fx.bcx.ins().fdiv(d, scale);
+                let magnitude = fx.bcx.ins().fabs(ratio);
+                let finite = fx.bcx.ins().fcmp(FloatCC::LessThan, magnitude, infinity);
+                let scaled = fx.bcx.ins().fmul(ratio, factor);
+                let product = fx.bcx.ins().fmul(d, factor);
+                let fallback = fx.bcx.ins().fdiv(product, scale);
+                fx.bcx.ins().select(finite, scaled, fallback)
+            }
             Self::SquaredQuotient(v) => {
                 let partial = fx.bcx.ins().fdiv(d, v);
                 fx.bcx.ins().fdiv(partial, v)
@@ -1332,6 +1345,8 @@ fn standard_math(tcx: TyCtxt<'_>, id: DefId, single: bool) -> Option<&'static st
         return None;
     }
     match (single, tcx.item_name(id).as_str()) {
+        (true, "atan2f") | (false, "atan2") => Some("atan2"),
+        (true, "hypotf") | (false, "hypot") => Some("hypot"),
         (true, "atanf") | (false, "atan") => Some("atan"),
         (true, "asinf") | (false, "asin") => Some("asin"),
         (true, "acosf") | (false, "acos") => Some("acos"),
@@ -1395,6 +1410,40 @@ fn math(
         }
     };
     let abi = AbiParam::new(if single { types::F32 } else { types::F64 });
+    if let [a, b] = args && matches!(name, "hypot" | "atan2") {
+        let radius = name == "hypot";
+        let symbol = match (radius, single) {
+            (true, true) => "hypotf", (true, false) => "hypot",
+            (false, true) => "atan2f", (false, false) => "atan2",
+        };
+        let y = fx.lib_call(symbol, vec![abi, abi], vec![abi], &[a.0, b.0])[0];
+        if a.1.is_none() && b.1.is_none() {
+            return Some(ScalarValue(y, None));
+        }
+        // Normalize before squaring: the partials can be finite even
+        // when hypot overflows or both unscaled squares underflow.
+        let aa = fx.bcx.ins().fabs(a.0);
+        let ab = fx.bcx.ins().fabs(b.0);
+        let larger = fx.bcx.ins().fcmp(FloatCC::GreaterThan, aa, ab);
+        let scale = fx.bcx.ins().select(larger, aa, ab);
+        let u = fx.bcx.ins().fdiv(a.0, scale);
+        let v = fx.bcx.ins().fdiv(b.0, scale);
+        let uu = fx.bcx.ins().fmul(u, u);
+        let vv = fx.bcx.ins().fmul(v, v);
+        let sum = fx.bcx.ins().fadd(uu, vv);
+        let divisor = if radius { fx.bcx.ins().sqrt(sum) } else { sum };
+        let du = fx.bcx.ins().fdiv(u, divisor);
+        let dv = fx.bcx.ins().fdiv(v, divisor);
+        return Some(if radius {
+            graph.record(y, a.edge(Product(du)), b.edge(Product(dv)), None)
+        } else {
+            // atan2(y, x) takes y first.
+            let infinity = constant(fx, f64::INFINITY);
+            let weight = |factor| ScaledProduct { factor, scale, infinity };
+            let negative = fx.bcx.ins().fneg(du);
+            graph.record(y, a.edge(weight(dv)), b.edge(weight(negative)), None)
+        });
+    }
     let comparison = match name {
         "minimum_number_nsz_f32" | "minimum_number_nsz_f64" => Some(FloatCC::GreaterThanOrEqual),
         "maximum_number_nsz_f32" | "maximum_number_nsz_f64" => Some(FloatCC::LessThanOrEqual),
@@ -1965,7 +2014,8 @@ fn block_effects<'tcx>(
                 math(fx, &mut expansion.graph, name.as_str(), ty == tcx.types.f32, &values)
                     .unwrap_or_else(|| fail("unsupported math intrinsic"))
             }
-        } else if args.len() == 1 && args[0].node.ty(body, tcx) == ty
+        } else if matches!(args.len(), 1 | 2)
+            && args.iter().all(|arg| arg.node.ty(body, tcx) == ty)
             && destination.ty(body, tcx).ty == ty
             && let Some(name) = standard_math(tcx, callee, ty == tcx.types.f32)
         {

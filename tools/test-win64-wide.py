@@ -20,7 +20,7 @@ def fixtures(*, windows=True):
 #else
 #define WIN __attribute__((ms_abi))
 #endif
-static _Alignas(64) uint64_t data[8] = {11,22,33,44,55,66,77,88};
+static _Alignas(64) __attribute__((used)) uint64_t data[8] = {11,22,33,44,55,66,77,88};
 """]
     tests = []
     pointer_vectors = ((32, "avx"), (64, "avx512f")) if windows else ()
@@ -30,9 +30,10 @@ static _Alignas(64) uint64_t data[8] = {11,22,33,44,55,66,77,88};
 impl Copy for V{width} {{}}
 #[repr(C)] struct Last{width} {{ pad:[u8;{width-8}], tail:u64 }}
 """)
-        for abi in ("C", "win64"):
-            for index in (0, 3, 4, 6):
-                key = f"{abi}_{width}_{index}"
+        for abi in ("C", "win64", "vectorcall"):
+            positions = (6, 7, 9) if abi == "vectorcall" else (0, 3, 4, 6)
+            for index in positions:
+                key = f"V{width}_{abi}_{index}" if abi == "vectorcall" else f"{abi}_{width}_{index}"
                 names = "".join(f"a{i}:u64," for i in range(index))
                 attrs = f'#[unsafe(no_mangle)] #[target_feature(enable="{feature}")]'
                 src.append(f"""
@@ -62,6 +63,166 @@ extern WIN uint64_t {engine}_send_{key}(Sink_{key},const uint64_t*);
                     for receiver in ("llvm_read", "rustle_read", "check"):
                         tests.append(f"assert({sender}_send_{key}({receiver}_{key}, data) == data[{width//8-1}]);")
                 tests.append("count += 6; }")
+    if windows:
+        # Register positions four and five occupy XMM4/5 and still reserve
+        # stack slots. Read two consecutive vector pointers and a sentinel.
+        src.append("""
+#[repr(C)] pub struct Capture { e:f64, f:f64, x:u64, y:u64, z:u64 }
+#[unsafe(no_mangle)] #[target_feature(enable="avx512f")]
+pub unsafe extern "vectorcall" fn read_mixed_vectorcall_6(
+    a:u64,b:u64,c:u64,d:u64,e:f64,f:f64,x:V32,y:V64,z:u64,out:*mut Capture
+) {
+    unsafe {
+        (*out).e = e;
+        (*out).f = f;
+        (*out).x = (*(&raw const x as *const Last32)).tail;
+        (*out).y = (*(&raw const y as *const Last64)).tail;
+        (*out).z = z;
+    }
+}
+#[unsafe(no_mangle)] #[target_feature(enable="avx512f")]
+pub unsafe extern "C" fn send_mixed(
+    sink:unsafe extern "vectorcall" fn(u64,u64,u64,u64,f64,f64,V32,V64,u64,*mut Capture),
+    x:*const V32, y:*const V64, out:*mut Capture
+) { unsafe { sink(0,0,0,0,*(&raw const *x as *const f64),*(&raw const *y as *const f64),*x,*y,123,out) } }
+""")
+        c.append(r"""
+static _Alignas(32) uint64_t other[4] = {101,102,103,104};
+extern void check_mixed(void);
+__asm__(".pushsection .text\ncheck_mixed:\n"
+        "movq 56(%rsp), %r10\nmovq 64(%rsp), %r11\nmovq 80(%rsp), %rax\n"
+        "testq $31, %r10\njnz 1f\ntestq $63, %r11\njnz 1f\n"
+        "cmpq %r10, %r11\nje 1f\n"
+        "movq %xmm4, (%rax)\nmovq %xmm5, 8(%rax)\n"
+        "movq 24(%r10), %r10\nmovq %r10, 16(%rax)\n"
+        "movq 56(%r11), %r11\nmovq %r11, 24(%rax)\n"
+        "movq 72(%rsp), %r10\nmovq %r10, 32(%rax)\n"
+        "1: ret\n.popsection");
+""")
+        for engine in ("llvm", "rustle"):
+            c.append(f"""
+extern void {engine}_read_mixed_vectorcall_6(void);
+extern WIN void {engine}_send_mixed(void (*)(void),const void*,const void*,void*);
+""")
+        tests.append('if (__builtin_cpu_supports("avx512f")) { uint64_t out[5];')
+        for sender in ("llvm", "rustle"):
+            for reader in ("llvm_read_mixed_vectorcall_6", "rustle_read_mixed_vectorcall_6", "check_mixed"):
+                tests.extend([
+                    f"memset(out,0,sizeof(out)); {sender}_send_mixed({reader}, other, data, out);",
+                    "assert(out[0]==101 && out[1]==11 && out[2]==104 && out[3]==88 && out[4]==123);",
+                ])
+        tests.append("count += 6; }")
+        # Five fixed integer arguments plus a hidden aggregate result
+        # leave the same stack offsets as six ordinary integer arguments.
+        # Odd vector lanes share the full-width ABI size but have padding.
+        src.append("""
+#[repr(C)] pub struct Triple { x:u64, y:u64, z:u64 }
+#[repr(simd)] pub struct Odd3([u64;3]); impl Copy for Odd3 {}
+#[repr(simd)] pub struct Odd7([u64;7]); impl Copy for Odd7 {}
+#[repr(C)] struct Last3 { pad:[u64;2], tail:u64 }
+#[repr(C)] struct Last7 { pad:[u64;6], tail:u64 }
+""")
+        for kind, indirect, odd in (("sret", True, False), ("odd", False, True), ("both", True, True)):
+            n = 5 if indirect else 6
+            key = f"{kind}_vectorcall_{n}"
+            named = "".join(f"a{i}:u64," for i in range(n))
+            x, y, lx, ly = ("Odd3", "Odd7", 3, 7) if odd else ("V32", "V64", 32, 64)
+            result = " -> Triple" if indirect else ""
+            dst = "" if indirect else ",out:*mut Triple"
+            ptr = "" if indirect else ",*mut Triple"
+            write = "" if indirect else "*out = "
+            assign, last = ("*out = ", "") if indirect else ("", ",out")
+            src.append(f"""
+#[unsafe(no_mangle)] #[target_feature(enable="avx512f")]
+pub unsafe extern "vectorcall" fn read_{key}({named}x:{x},y:{y},z:u64{dst}){result} {{
+    unsafe {{ {write}Triple {{
+        x: (*(&raw const x as *const Last{lx})).tail,
+        y: (*(&raw const y as *const Last{ly})).tail,
+        z,
+    }} }}
+}}
+#[unsafe(no_mangle)] #[target_feature(enable="avx512f")]
+pub unsafe extern "C" fn send_{kind}(
+    sink:unsafe extern "vectorcall" fn({"u64,"*n}{x},{y},u64{ptr}){result},
+    x:*const {x}, y:*const {y}, out:*mut Triple
+) {{ unsafe {{ {assign}sink({"0,"*n}*x,*y,123{last}) }} }}
+""")
+            # The independent reader sees the hidden pointer in RCX and
+            # returns it in RAX. Read only the final initialized lane.
+            xo, yo = (16, 48) if odd else (24, 56)
+            body = [".pushsection .text", f"check_{kind}:",
+                    "movq %rcx, %rax" if indirect else "movq 80(%rsp), %rax",
+                    "movq 56(%rsp), %r10", "movq 64(%rsp), %r11",
+                    "testq $31, %r10", "jnz 1f", "testq $63, %r11", "jnz 1f",
+                    f"movq {xo}(%r10), %r10", "movq %r10, (%rax)",
+                    f"movq {yo}(%r11), %r11", "movq %r11, 8(%rax)",
+                    "movq 72(%rsp), %r10", "movq %r10, 16(%rax)",
+                    "1: ret", ".popsection"]
+            c.append(f"extern void check_{kind}(void);")
+            c.append('__asm__("' + "\\n".join(body) + '");')
+            tests.append('if (__builtin_cpu_supports("avx512f")) { uint64_t out[3];')
+            for engine in ("llvm", "rustle"):
+                c.append(f"""
+extern void {engine}_read_{key}(void);
+extern WIN void {engine}_send_{kind}(void (*)(void),const void*,const void*,void*);
+""")
+                for reader in (f"llvm_read_{key}", f"rustle_read_{key}", f"check_{kind}"):
+                    tests.extend([
+                        f"memset(out,0,sizeof(out)); {engine}_send_{kind}({reader},other,data,out);",
+                        f"assert(out[0]==other[{xo//8}] && out[1]==data[{yo//8}] && out[2]==123);",
+                    ])
+            tests.append("count += 6; }")
+        # RCX holds a hidden Capture pointer. Windows C/win64 use stack
+        # slots 4/5 for doubles. Vectorcall keeps XMM4/5 but reserves the
+        # same stack space, so the first wide pointer is always at RSP+56.
+        for abi in ("C", "win64", "vectorcall"):
+            key = f"shift_{abi}_5"
+            src.append(f"""
+#[unsafe(no_mangle)] #[target_feature(enable="avx512f")]
+pub unsafe extern "{abi}" fn read_{key}(
+    a:u64,b:u64,c:u64,e:f64,f:f64,x:V32,y:V64,z:u64
+) -> Capture {{
+    unsafe {{ Capture {{
+        e, f,
+        x: (*(&raw const x as *const Last32)).tail,
+        y: (*(&raw const y as *const Last64)).tail,
+        z,
+    }} }}
+}}
+#[unsafe(no_mangle)] #[target_feature(enable="avx512f")]
+pub unsafe extern "C" fn send_{key}(
+    sink:unsafe extern "{abi}" fn(u64,u64,u64,f64,f64,V32,V64,u64)->Capture,
+    x:*const V32, y:*const V64, out:*mut Capture
+) {{ unsafe {{
+    *out = sink(0,0,0,*(&raw const *x as *const f64),*(&raw const *y as *const f64),*x,*y,123)
+}} }}
+""")
+            body = [".pushsection .text", f"check_{key}:", "movq %rcx, %rax"]
+            if abi == "vectorcall":
+                body.extend(["movq %xmm4, (%rax)", "movq %xmm5, 8(%rax)"])
+            else:
+                body.extend(["movq 40(%rsp), %r10", "movq %r10, (%rax)",
+                             "movq 48(%rsp), %r11", "movq %r11, 8(%rax)"])
+            body.extend(["movq 56(%rsp), %r10", "movq 64(%rsp), %r11",
+                         "testq $31, %r10", "jnz 1f", "testq $63, %r11", "jnz 1f",
+                         "movq 24(%r10), %r10", "movq %r10, 16(%rax)",
+                         "movq 56(%r11), %r11", "movq %r11, 24(%rax)",
+                         "movq 72(%rsp), %r10", "movq %r10, 32(%rax)",
+                         "1: ret", ".popsection"])
+            c.append(f"extern void check_{key}(void);")
+            c.append('__asm__("' + "\\n".join(body) + '");')
+            tests.append('if (__builtin_cpu_supports("avx512f")) { uint64_t out[5];')
+            for engine in ("llvm", "rustle"):
+                c.append(f"""
+extern void {engine}_read_{key}(void);
+extern WIN void {engine}_send_{key}(void (*)(void),const void*,const void*,void*);
+""")
+                for reader in (f"llvm_read_{key}", f"rustle_read_{key}", f"check_{key}"):
+                    tests.extend([
+                        f"memset(out,0,sizeof(out)); {engine}_send_{key}({reader},other,data,out);",
+                        "assert(out[0]==101 && out[1]==11 && out[2]==104 && out[3]==88 && out[4]==123);",
+                    ])
+            tests.append("count += 6; }")
     # Vectors of 128-bit integers become independent words and a hidden
     # result pointer. Check both register and stack arguments, and compare
     # only logical lanes, since three-lane vectors have trailing padding.
@@ -71,9 +232,30 @@ extern WIN uint64_t {engine}_send_{key}(Sink_{key},const uint64_t*);
         feature = "avx" if count == 2 else "avx512f"
         element = "f128" if kind == "F" else ("i128" if count == 3 else "u128")
         src.append(f"#[repr(simd)] pub struct {kind}{count}([{element};{count}]); impl Copy for {kind}{count} {{}}")
-        abis = ("C", "win64") if kind == "F" and count > 2 else ("C", "win64", "vectorcall")
-        for abi in abis:
-            for position in (0, 5):
+        if kind == "F":
+            # A direct identity call can leave argument registers intact.
+            # Produce the result independently, with no vector arguments.
+            src.append(f"""
+#[unsafe(no_mangle)] #[target_feature(enable="{feature}")]
+pub unsafe extern "C" fn send_result{count}(
+    sink:unsafe extern "vectorcall" fn()->F{count}, dst:*mut F{count}
+) {{ unsafe {{ *dst = sink() }} }}
+""")
+            c.append(f'extern void provide{count}(void);')
+            body = [".pushsection .text", f"provide{count}:"]
+            body.extend(f"vmovdqu data+{i*16}(%rip), %xmm{i}" for i in range(count))
+            body.extend(["ret", ".popsection"])
+            c.append('__asm__("' + "\\n".join(body) + '");')
+            for engine in ("llvm", "rustle"):
+                c.append(f"extern WIN void {engine}_send_result{count}(void (*)(void), void*);")
+                tests.extend([
+                    f'if (__builtin_cpu_supports("{feature}")) {{ _Alignas(64) uint64_t out[8] = {{0}};',
+                    f"{engine}_send_result{count}(provide{count}, out);",
+                    f"assert(!memcmp(out, data, {16*count})); count++; }}",
+                ])
+        for abi in ("C", "win64", "vectorcall"):
+            positions = (0, 2, 3, 5, 6, 7) if kind == "F" and abi == "vectorcall" else (0, 5)
+            for position in positions:
                 key = f"{kind}{count}_{abi}_{position}"
                 named = "".join(f"a{i}:u64," for i in range(position))
                 attrs = f'#[unsafe(no_mangle)] #[target_feature(enable="{feature}")]'
@@ -105,7 +287,12 @@ def assembly(engine, code, copies):
         if "_vectorcall_" in name and name.startswith("read_"):
             symbol, suffix = name.split("@@")
             _, ty, _, position = symbol.split("_")
-            if int(suffix) != (32 if ty in ("I2", "F2") else 64) + 8 * int(position):
+            width = 32 if ty in ("I2", "F2", "V32") else 64
+            if ty in ("mixed", "odd"):
+                width = 32 + 64 + 8 + 8
+            elif ty in ("sret", "both", "shift"):
+                width = 32 + 64 + 8
+            if int(suffix) != width + 8 * int(position):
                 raise AssertionError("wrong vectorcall symbol decoration")
         yield f".balign 16\n.globl {engine}_{symbol}\n{engine}_{symbol}:"
         start = 0
@@ -122,9 +309,9 @@ def check_guards(compiler, plugin, target):
     for abi, element, count, signature in (
         ("C", "u8", 32, "(x:*const V) -> V { unsafe { *x } }"),
         ("vectorcall", "u8", 32, "(x:V) {}"),
-        ("vectorcall", "f128", 3, "(x:*const V) -> V { unsafe { *x } }"),
+        ("vectorcall", "u8", 32, "(a:u64,b:u64,c:u64,d:u64,e:u64,x:V) {}"),
     ):
-        feature = "avx512f" if element == "f128" else "avx"
+        feature = "avx"
         source = f"""#![feature(repr_simd,abi_vectorcall,f128)]
 {h["SOURCE"].decode()}
 #[repr(simd)] pub struct V([{element}; {count}]);
@@ -139,8 +326,7 @@ pub unsafe extern "{abi}" fn read_guard{signature}
                            cwd=directory, timeout=60, check=True)
             result = subprocess.run([*cmd, "-Zcodegen-backend=" + plugin], input=source,
                                     text=True, cwd=directory, capture_output=True, timeout=60)
-            error = ("vectorcall binary128 results require" if element == "f128"
-                     else "wide SIMD by-value ABI requires")
+            error = "wide SIMD by-value ABI requires"
             if not result.returncode or error not in result.stderr:
                 raise AssertionError((abi, element, signature))
 
@@ -174,7 +360,8 @@ def check_linux(compiler, plugin):
 
 
 def main(compiler, plugin):
-    check_guards(compiler, plugin, "x86_64-pc-windows-msvc")
+    if plugin != "llvm":
+        check_guards(compiler, plugin, "x86_64-pc-windows-msvc")
     check_linux(compiler, plugin)
     src, c = fixtures()
     root = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
@@ -216,4 +403,6 @@ def main(compiler, plugin):
 
 
 if __name__ == "__main__":
-    main(*(str(Path(p).resolve(strict=True)) for p in sys.argv[1:]))
+    compiler, backend = sys.argv[1:]
+    main(str(Path(compiler).resolve(strict=True)),
+         "llvm" if backend == "--llvm-control" else str(Path(backend).resolve(strict=True)))
