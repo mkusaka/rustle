@@ -30,6 +30,20 @@ export RUSTLE_BACKEND="$repo/crates/backend/target/debug/librustc_codegen_rustle
 export CARGO="$root/bin/cargo" RUSTUP_TOOLCHAIN="$nightly"
 runner="CARGO_TARGET_${target^^}_RUNNER"
 runner=${runner//-/_}
+# Ubuntu 24.04 ARM runners ship QEMU 8.2.2. Its x86 emulator can
+# segfault on /proc/self/maps (qemu-project/qemu#2168). Only replace
+# the CI default. Use the same runner for Cargo, rustdoc and nextest.
+if [[ $host == aarch64 && $arch == x86_64 && ${GITHUB_ACTIONS:-} == true && -z ${!runner:-} ]] &&
+    [[ $(qemu-x86_64 --version) == "qemu-x86_64 version 8."* ]]; then
+    deb="$work/qemu.deb"
+    sha=c73711af02b97cd5e2667e735d9c06890c57165517110ca4e646c95a7083158d
+    curl -fsSL --retry 3 --max-time 300 -o "$deb" \
+        https://deb.debian.org/debian/pool/main/q/qemu/qemu-user_10.0.13+ds-0+deb13u1_arm64.deb
+    echo "$sha  $deb" | sha256sum --status -c -
+    dpkg-deb --fsys-tarfile "$deb" | tar -C "$work" -xf - ./usr/bin/qemu-x86_64
+    "$work/usr/bin/qemu-x86_64" --version
+    export "$runner=$work/usr/bin/qemu-x86_64 -L /usr/x86_64-linux-gnu"
+fi
 export "$runner=${!runner:-qemu-$arch -L /usr/$arch-linux-gnu}"
 cd "$work"
 mkdir src

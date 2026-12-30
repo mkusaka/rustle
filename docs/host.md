@@ -381,6 +381,12 @@ export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="qemu-x86_64 -L /usr/x86_64-
 tools/test-cross-cli.sh "$RUSTLE_CLIF_BACKEND" x86_64
 ```
 
+Use a recent static QEMU for x86-64. QEMU 8 on ARM64 can crash when
+reading `/proc/self/maps` ([upstream issue](https://gitlab.com/qemu-project/qemu/-/issues/2168)).
+On GitHub Actions the probe substitutes a checksum-pinned Debian ARM64
+QEMU 10 binary for the QEMU 8 default. An explicit Cargo runner takes
+precedence and suppresses the download.
+
 For RV64 use the [RV64 toolchain](#cross-compile-to-rv64-linux) and pass
 `riscv64` to the same probe. The probe exercises both launchers, target
 selection, host overrides, executable output, libtest and doctests.
