@@ -1,4 +1,4 @@
-"""Include separate GNU as output in standalone Linux x86-64 object files."""
+"""Include separate GNU as output in standalone ELF x86-64 object files."""
 from pathlib import Path
 import sys
 
@@ -20,7 +20,7 @@ replace(
     """        global_asm_config,
         xray_sections: tcx.sess.opts.unstable_opts.instrument_xray.as_ref().is_some_and(|x| !x.never),
         debug_compression: tcx.sess.opts.unstable_opts.debuginfo_compression,
-        merge_asm: tcx.sess.target.os == rustc_target::spec::Os::Linux
+        merge_asm: tcx.sess.target.binary_format == rustc_target::spec::BinaryFormat::Elf
             && tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
             && tcx.sess.opts.output_types.contains_key(&OutputType::Object),""",
 )
@@ -118,6 +118,17 @@ fn rustle_merge_asm(
     if !status.success() {
         let _ = fs::remove_file(&merged);
         return Err(io::Error::other(format!("ld.bfd -r exited with {status}")));
+    }
+    // A host relocatable link can reset EI_OSABI to ELFOSABI_NONE.
+    // Preserve the target-specific header from the original CLIF object.
+    // Leave a GNU extension selected by the linker on System V inputs.
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut ident = [0u8; 16];
+    fs::File::open(&object)?.read_exact(&mut ident)?;
+    if ident[7] != 0 {
+        let mut file = fs::OpenOptions::new().write(true).open(&merged)?;
+        file.seek(SeekFrom::Start(7))?;
+        file.write_all(&ident[7..9])?;
     }
     fs::rename(merged, object)?;
     if !save_temps {

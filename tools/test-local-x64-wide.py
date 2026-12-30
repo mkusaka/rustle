@@ -134,14 +134,21 @@ def main(compiler, plugin):
                             "-c", "driver.c", "-o", "driver.o"], cwd=cwd, check=True, timeout=60)
             for target in TARGETS:
                 for engine in ("llvm", plugin):
-                    # Link the complete archive, including the GNU as object.
-                    subprocess.run([compiler, "--target", target, "-Zcodegen-backend=" + engine,
-                                    "-Cpanic=abort", "--crate-type=rlib", "-Ctarget-feature=+" + feature,
-                                    "-Clinker=cc", *flags, "-O", "-Awarnings", "call.rs",
-                                    "-o", "libcall.rlib"], cwd=cwd, check=True, timeout=60)
-                    subprocess.run(["cc", "driver.o", "libcall.rlib", "-o", "driver"],
-                                   cwd=cwd, check=True, timeout=60)
-                    subprocess.run(["./driver"], cwd=cwd, check=True, timeout=10)
+                    for artifact, emit in (("libcall.rlib", "--emit=link"), ("call.o", "--emit=obj")):
+                        Path(cwd, artifact).unlink(missing_ok=True)
+                        subprocess.run([compiler, "--target", target, "-Zcodegen-backend=" + engine,
+                                        "-Cpanic=abort", "--crate-type=rlib", "-Ctarget-feature=+" + feature,
+                                        "-Clinker=cc", *flags, "-O", "-Awarnings", "call.rs",
+                                        emit, "-o", artifact], cwd=cwd, check=True, timeout=60)
+                        if artifact == "call.o":
+                            header = Path(cwd, artifact).read_bytes()[:20]
+                            if engine == "llvm":
+                                control = header
+                            elif header != control:
+                                raise AssertionError(f"wrong ELF header for {target}: {header.hex()} != {control.hex()}")
+                        subprocess.run(["cc", "driver.o", artifact, "-o", "driver"],
+                                       cwd=cwd, check=True, timeout=60)
+                        subprocess.run(["./driver"], cwd=cwd, check=True, timeout=10)
             print(f"{len(TARGETS)} x86-64 ELF targets passed {width}-bit and x87 callbacks")
 
 
