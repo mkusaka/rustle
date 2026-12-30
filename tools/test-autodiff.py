@@ -613,6 +613,116 @@ fn from_loop(x: f64, mut n: u16) -> f64 {
     s
 }
 
+struct IndexedSamples { data: [f32; 3], bias: f32 }
+
+#[autodiff_forward(jsamples, Dual, Const, Dual)]
+#[autodiff_reverse(rsamples, Duplicated, Const, Active)]
+fn samples(p: &IndexedSamples, i: usize) -> f32 {
+    p.data[i] + p.bias * p.data[i]
+}
+
+#[autodiff_reverse(rselect_sample, Duplicated, Const, Const, Active)]
+fn select_sample(p: &IndexedSamples, i: usize, take: bool) -> f32 {
+    if take { p.data[i] } else { p.bias }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PaddedRow { tag: u64, columns: [f32; 3], flag: u8 }
+
+#[autodiff_forward(jcell, Dual, Const, Const, Dual)]
+#[autodiff_reverse(rcell, Duplicated, Const, Const, Active)]
+fn cell(rows: &[PaddedRow; 2], i: usize, j: usize) -> f32 { rows[i].columns[j] }
+
+#[autodiff_reverse(rmatrix_entry, Duplicated, Const, Const, Active)]
+fn matrix_entry(x: &[[f64; 2]; 2], i: usize, j: usize) -> f64 { x[i][j] + x[j][i] }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Reading { tag: u64, point: (f32, f32), flag: u8 }
+
+#[autodiff_forward(jreading, 2, Dual, Const, Dual)]
+#[autodiff_reverse(rreading, Duplicated, Const, Active)]
+fn reading(rows: &[Reading], i: usize) -> f32 {
+    if i == usize::MAX { 2. } else { rows[i].point.0 * rows[i].point.1 }
+}
+
+#[autodiff_reverse(rgain, Const, Const, Active, Active)]
+fn apply_gain(rows: &[(f64, f64)], i: usize, x: f64) -> f64 { x * rows[i].1 }
+
+
+#[autodiff_forward(jgrid, Dual, Const, Const, Dual)]
+#[autodiff_reverse(rgrid, Duplicated, Const, Const, Active)]
+fn grid(rows: &[[f64; 2]], i: usize, j: usize) -> f64 {
+    if i == usize::MAX { 0. } else { rows[i][j] * rows[i][0] }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Window { id: u8, samples: [(f32, f32); 3] }
+
+#[autodiff_reverse(rwindow, Duplicated, Const, Const, Active)]
+fn window(rows: &[Window], i: usize, j: usize) -> f32 {
+    rows[i].samples[j].1
+}
+
+
+#[autodiff_forward(jmasked, Const, Const, Const, Dual, Dual)]
+#[autodiff_reverse(rmasked, Const, Const, Const, Active, Active)]
+fn masked(mask: &[bool], weights: &[i16], i: usize, x: f64) -> f64 {
+    if mask[i] { x * weights[i] as f64 } else { x * x }
+}
+
+#[autodiff_reverse(rindex_pick, Const, Const, Duplicated, Active)]
+fn index_pick(indices: &[usize], i: usize, values: &[f32]) -> f32 {
+    values[indices[i]]
+}
+
+
+#[derive(Clone, Copy)]
+struct WeightedRow { valid: bool, scale: i16, column: usize, data: [f32; 2] }
+
+#[autodiff_forward(jweighted_row, Dual, Const, Dual, Dual)]
+#[autodiff_reverse(rweighted_row, Duplicated, Const, Active, Active)]
+fn weighted_row(rows: &[WeightedRow], i: usize, x: f32) -> f32 {
+    if rows[i].valid {
+        rows[i].data[rows[i].column] * rows[i].scale as f32 * x
+    } else {
+        x * rows[i].scale as f32
+    }
+}
+
+
+#[autodiff_forward(jfixed_row, Dual, Const, Dual)]
+#[autodiff_reverse(rfixed_row, Duplicated, Const, Active)]
+fn fixed_row(rows: &[WeightedRow; 2], i: usize) -> f32 {
+    if rows[i].valid {
+        rows[i].data[rows[i].column] * rows[i].scale as f32
+    } else { 0. }
+}
+
+#[autodiff_reverse(rfixed_mask, Const, Const, Const, Active, Active)]
+fn fixed_mask(mask: &[bool; 2], coeff: &[i16; 2], i: usize, x: f64) -> f64 {
+    if mask[i] { x * coeff[i] as f64 } else { -x }
+}
+
+
+#[autodiff_forward(jroot_sum, Dual, Dual)]
+#[autodiff_reverse(rroot_sum, Duplicated, Active)]
+fn root_sum(x: &[f64; 3]) -> f64 {
+    let mut sum = 0.;
+    for i in 0..3 { sum += -x[i].abs().sqrt(); }
+    sum
+}
+
+#[autodiff_forward(jsquared_norm, Dual, Dual)]
+#[autodiff_reverse(rsquared_norm, Duplicated, Active)]
+fn squared_norm(x: &[[f32; 2]; 2]) -> f32 {
+    let mut norm = 0.;
+    for i in 0..2 { for j in 0..2 { norm = x[i][j].mul_add(x[i][j], norm); } }
+    norm
+}
+
 // A reverse void-return wrapper seeds the last stored value from d_out.
 #[autodiff_reverse(dstore, Duplicated, Duplicated)]
 fn store(x: &f64, out: &mut f64) { *out = *x * *x; }
@@ -2374,7 +2484,7 @@ fn main() {
     }
     assert_eq!(findex(&[2., 3., 4.], &[f64::NAN, 4., 5.], &[1., -2., 3.],
                        black_box(1)), [9., 24., -12.]);
-    if std::env::args_os().nth(1).is_some() {
+    if std::env::args().nth(1).as_deref() == Some("overflow") {
         assert_eq!(dwrap(black_box(3.), 4., black_box(255)), (6., 8.));
         return;
     }
@@ -2847,6 +2957,135 @@ fn main() {
         assert_eq!(jfrom_flag(x, 4., false), (0., 0.));
         assert_eq!(rfrom_loop(2., 3, -3.), (12., -18.));
     }
+    {
+        let p = IndexedSamples { data: [f32::NAN, 4., f32::INFINITY], bias: 2. };
+        let mut dp = IndexedSamples { data: [f32::from_bits(0x7f80_0001), 3., -0.], bias: 5. };
+        assert_eq!(jsamples(&p, &dp, black_box(1)), (12., 29.));
+        assert_eq!(rsamples(&p, &mut dp, black_box(1), -2.), 12.);
+        assert_eq!((dp.data[1], dp.bias), (-3., -3.));
+        assert_eq!(rselect_sample(&p, &mut dp, usize::MAX, false, 4.), 2.);
+        assert_eq!(dp.bias, 1.);
+        assert_eq!(dp.data[0].to_bits(), 0x7f80_0001);
+        assert_eq!(dp.data[2].to_bits(), (-0f32).to_bits());
+    }
+    {
+        let a = PaddedRow { tag: 42, columns: [f32::NAN, -0., 8.], flag: 9 };
+        let mut rows = [a; 2];
+        rows[1].columns = [3., 4., 5.];
+        let mut shadow = [a; 2];
+        let i = black_box(1usize);
+        assert_eq!(jcell(&rows, &shadow, i, 2), (5., 8.));
+        assert_eq!(rcell(&rows, &mut shadow, i, 2, -3.), 5.);
+        assert_eq!(shadow[0].columns[2], 8.);
+        assert_eq!((shadow[1].tag, shadow[1].columns[2], shadow[1].flag), (42, 5., 9));
+        assert_eq!(shadow[1].columns[1].to_bits(), (-0f32).to_bits());
+        let matrix = [[1., 2.], [3., 4.]];
+        let mut dm = [[0.; 2]; 2];
+        assert_eq!(rmatrix_entry(&matrix, &mut dm, i, 0, 3.), 5.);
+        assert_eq!(rmatrix_entry(&matrix, &mut dm, i, i, 2.), 8.);
+        assert_eq!(dm, [[0., 3.], [3., 4.]]);
+    }
+    {
+        let a = Reading { tag: 7, point: (f32::NAN, -0.), flag: 5 };
+        let mut rows = [a; 2];
+        rows[1].point = (3., 4.);
+        let mut shadow = [a; 2];
+        shadow[1].point = (2., -1.);
+        let mut other = [a; 2];
+        other[1].point = (0., -3.);
+        let i = black_box(1usize);
+        assert_eq!(jreading(&rows, &shadow, &other, i), [12., 5., -9.]);
+        assert_eq!(rreading(&rows, &mut shadow, i, 2.), 12.);
+        assert_eq!(shadow[1].point, (10., 5.));
+        assert_eq!((shadow[1].tag, shadow[1].flag), (7, 5));
+        assert_eq!(shadow[0].point.1.to_bits(), (-0f32).to_bits());
+        assert!(shadow[0].point.0.is_nan());
+        assert_eq!(rreading(&[], &mut [], usize::MAX, 1.), 2.);
+        assert_eq!(rgain(&[(f64::NAN, 4.)], 0, 3., 2.), (12., 8.));
+        match std::env::args().nth(1).as_deref() {
+            Some("record-shadow") => { black_box(rreading(&rows, &mut shadow[..1], i, 1.)); }
+            Some("record-direction") => { black_box(jreading(&rows, &shadow, &other[..1], i)); }
+            Some("record-primal") => { black_box(rreading(&rows[..1], &mut shadow, i, 1.)); }
+            _ => {}
+        }
+    }
+    {
+        let rows = [[f64::NAN, -0.], [3., 4.]];
+        let mut seed = [[f64::NAN, -0.], [2., -1.]];
+        let i = black_box(1usize);
+        assert_eq!(jgrid(&rows, &seed, i, i), (12., 5.));
+        assert_eq!(rgrid(&rows, &mut seed, i, i, 2.), 12.);
+        assert_eq!(seed[1], [10., 5.]);
+        assert_eq!(rgrid(&rows, &mut seed, i, 0, 1.), 9.);
+        assert_eq!(seed[1], [16., 5.]);
+        assert_eq!(seed[0][1].to_bits(), (-0f64).to_bits());
+        assert_eq!(rgrid(&[], &mut [], usize::MAX, usize::MAX, 1.), 0.);
+        let a = Window { id: 7, samples: [(0., -1.), (-0., 1.), (2., 3.)] };
+        let mut shadow = [a; 2];
+        assert_eq!(rwindow(&[a; 2], &mut shadow, i, 2, 4.), 3.);
+        assert_eq!(shadow[0].samples, a.samples);
+        assert_eq!(shadow[1].samples[2], (2., 7.));
+        assert_eq!(shadow[1].id, 7);
+        if std::env::args().nth(1).as_deref() == Some("array-column") {
+            black_box(jgrid(&rows, &seed, i, black_box(2)));
+        }
+    }
+    {
+        let mask = [false, true];
+        let weights = [17i16, -5];
+        let i = black_box(1usize);
+        assert_eq!(jmasked(&mask, &weights, i, 3., 2.), (-15., -10.));
+        assert_eq!(rmasked(&mask, &weights, i, 3., -1.), (-15., 5.));
+        assert_eq!(rmasked(&mask, &[], 0, 3., 2.), (9., 12.));
+        let mut seed = [-0., 3., -4.];
+        assert_eq!(rindex_pick(&[usize::MAX, 2], i, &[f32::NAN, 1., 5.], &mut seed, 7.), 5.);
+        assert_eq!(seed, [-0., 3., 3.]);
+        assert_eq!(seed[0].to_bits(), (-0f32).to_bits());
+        match std::env::args().nth(1).as_deref() {
+            Some("mask-bounds") => { black_box(jmasked(&mask[..1], &weights, i, 1., 1.)); }
+            Some("weight-bounds") => { black_box(rmasked(&mask, &weights[..1], i, 1., 1.)); }
+            _ => {}
+        }
+    }
+    {
+        let skipped = WeightedRow { valid: false, scale: 2, column: usize::MAX, data: [f32::NAN, -0.] };
+        let rows = [skipped, WeightedRow { valid: true, scale: -3, column: 1, data: [0., 4.] }];
+        let mut d = [skipped, WeightedRow { data: [-0., 2.], ..skipped }];
+        let i = black_box(1usize);
+        assert_eq!(jweighted_row(&rows, &d, i, 5., -1.), (-60., -18.));
+        assert_eq!(rweighted_row(&rows, &mut d, i, 5., 2.), (-60., -24.));
+        assert_eq!(d[1].data[1], -28.);
+        assert_eq!(d[1].data[0].to_bits(), (-0f32).to_bits());
+        assert_eq!((d[1].valid, d[1].scale, d[1].column), (false, 2, usize::MAX));
+        assert_eq!(jweighted_row(&rows, &[], 0, 5., -1.), (10., -2.));
+        assert_eq!(rweighted_row(&rows, &mut [], 0, 5., 2.), (10., 4.));
+    }
+    {
+        let a = WeightedRow { valid: false, scale: 2, column: usize::MAX, data: [f32::NAN, -0.] };
+        let rows = [a, WeightedRow { valid: true, scale: -3, column: 1, data: [0., 4.] }];
+        let mut d = [a, WeightedRow { data: [-0., 2.], ..a }];
+        let i = black_box(1usize);
+        assert_eq!(jfixed_row(&rows, &d, i), (-12., -6.));
+        assert_eq!(rfixed_row(&rows, &mut d, i, 2.), -12.);
+        assert_eq!(d[1].data[1], -4.);
+        assert_eq!((d[1].valid, d[1].scale, d[1].column), (false, 2, usize::MAX));
+        assert_eq!(rfixed_row(&rows, &mut d, 0, 1.), 0.);
+        assert_eq!(d[0].data[1].to_bits(), (-0f32).to_bits());
+        assert_eq!(rfixed_mask(&[false, true], &[7, -2], i, 5., 3.), (-10., -6.));
+        assert_eq!(rfixed_mask(&[false, true], &[7, -2], 0, 5., 3.), (-5., -3.));
+    }
+    {
+        let a = black_box([-4., 1., 16.]);
+        let mut v = [2., 3., -4.];
+        assert_eq!(jroot_sum(&a, &v), (-7., -0.5));
+        assert_eq!(rroot_sum(&a, &mut v, 4.), -7.);
+        assert_eq!(v, [3., 1., -4.5]);
+        let b = black_box([[1., -2.], [3., 0.]]);
+        let mut d = [[2., 3.], [4., -5.]];
+        assert_eq!(jsquared_norm(&b, &d), (14., 16.));
+        assert_eq!(rsquared_norm(&b, &mut d, -1.), 14.);
+        assert_eq!(d, [[0., 7.], [-2., -5.]]);
+    }
     assert_eq!(dmut_input(&mut primal, &mut direction), -12.);
     assert_eq!((primal, direction), (3., -2.));
     let vector = black_box([1., 2., 3.]);
@@ -3196,6 +3435,22 @@ RAW_WRITE = HEADER + """
 #[autodiff_reverse(df, Duplicated, Active)]
 fn f(p: *mut f32) -> f32 { unsafe { *p = 2.; *p } }
 fn main() { black_box(df(&mut 3., &mut 0., 1.)); }
+"""
+
+ARRAY_NAMESAKE = HEADER + """
+#[inline(never)]
+fn sqrt(x: f64) -> f64 {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    x
+}
+#[autodiff_reverse(df, Duplicated, Active)]
+fn f(a: &[f64; 3]) -> f64 {
+    let mut sum = 0.;
+    for i in 0..3 { sum += sqrt(a[i]); }
+    sum
+}
+fn main() { black_box(df(&[1.; 3], &mut [0.; 3], 1.)); }
 """
 
 ARRAY_CONTROL = HEADER + """
@@ -3677,10 +3932,17 @@ fn main() {
 """
 
 DYNAMIC_FIELD = HEADER + """
-struct Samples { data: [f32; 3] }
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct PackedSample(u8, f32);
+struct Samples { data: [PackedSample; 3] }
 #[autodiff_reverse(df, Duplicated, Const, Active)]
-fn f(p: &Samples, i: usize) -> f32 { p.data[i] }
-fn main() { black_box(df(&Samples { data: [3.; 3] }, &mut Samples { data: [0.; 3] }, 1, 1.)); }
+fn f(p: &Samples, i: usize) -> f32 { p.data[i].1 }
+fn main() {
+    let p = Samples { data: [PackedSample(0, 3.); 3] };
+    let mut dp = Samples { data: [PackedSample(0, 0.); 3] };
+    black_box(df(&p, &mut dp, 1, 1.));
+}
 """
 
 NESTED_PACKED = HEADER + """
@@ -3839,11 +4101,12 @@ with tempfile.TemporaryDirectory() as directory:
             raise SystemExit(f"Unexpected autodiff output at level {opt}")
         if b"autodiff: page residency unavailable" in executed.stderr:
             print(f"Skipped page residency check at level {opt}, arithmetic assertions passed")
-        for case in ("const-slice", "vector-shadow", "slice-sum", "slice-primal", "slice-shadow", "slice-direction", "store-input", "store-output"):
+        for case in ("mask-bounds", "weight-bounds", "record-shadow", "record-direction", "record-primal", "const-slice", "vector-shadow", "slice-sum", "slice-primal", "slice-shadow", "slice-direction", "store-input", "store-output"):
             run = subprocess.run([exe, case], cwd=directory, env=env, timeout=15, capture_output=True)
             if not run.returncode or b"index out of bounds: the len is 1 but the index is 1" not in run.stderr:
                 raise SystemExit(f"Missing {case} bounds panic at level {opt}")
         for case, expected in (
+            ("array-column", b"index out of bounds: the len is 2 but the index is 2"),
             ("udiv-zero", b"attempt to divide by zero"),
             ("div-zero", b"attempt to divide by zero"),
             ("rem-zero", b"attempt to calculate the remainder with a divisor of zero"),
@@ -4089,7 +4352,7 @@ fn memcpy_pullback() {
                 raise SystemExit(f"Incorrect cross-crate autodiff result at level {opt}")
 
     for opt in ("0", "3"):
-        for name, source in (("extra pullback write", MODIFIED_PULLBACK), ("pointer signature", MISMATCHED_POINTER), ("pointer parameter", POINTER_ARG), ("pointer reassignment", REASSIGNED), ("output read", READ_OUTPUT), ("packed value", PACKED_VALUE), ("float bits", FLOAT_BITS), ("opaque map", OPAQUE_MAP), ("quad remainder", QUAD_REMAINDER), ("header product", HEADER_PRODUCT), ("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array control", ARRAY_CONTROL), ("vector subslice", VECTOR_SUBSLICE), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
+        for name, source in (("extra pullback write", MODIFIED_PULLBACK), ("pointer signature", MISMATCHED_POINTER), ("pointer parameter", POINTER_ARG), ("pointer reassignment", REASSIGNED), ("output read", READ_OUTPUT), ("packed value", PACKED_VALUE), ("float bits", FLOAT_BITS), ("opaque map", OPAQUE_MAP), ("quad remainder", QUAD_REMAINDER), ("header product", HEADER_PRODUCT), ("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array namesake", ARRAY_NAMESAKE), ("array control", ARRAY_CONTROL), ("vector subslice", VECTOR_SUBSLICE), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
                              ("custom sin_cos", CUSTOM_SIN_COS),
                              ("foreign cbrt", FOREIGN_CBRT),
                              ("foreign tanh", FOREIGN_TANH),

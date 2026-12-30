@@ -336,7 +336,8 @@ looks for configuration starting from the invocation directory, including
 when using `--manifest-path` or its short form `-m`. For example,
 `cargo rustle test -m project/Cargo.toml --lib` runs the library tests
 from a parent directory. Target arrays combine across files and includes.
-Use either host spelling, `aarch64-unknown-linux-gnu` or `riscv64gc-unknown-linux-gnu` as a
+Use either host spelling, `aarch64-unknown-linux-gnu`,
+`riscv64gc-unknown-linux-gnu` or `s390x-unknown-linux-gnu` as a
 string or an array. For example, to build for both the host and AArch64,
 pass `--config 'build.target=["host-tuple","aarch64-unknown-linux-gnu"]'`.
 A later scalar assignment can replace an earlier scalar. Rustle checks
@@ -523,8 +524,8 @@ Both `@` and `:` can separate the package and version. Use `"*"` for all
 non-workspace dependencies.
 Use `inherits`, `panic` and `lto` only at the profile level. A custom profile can
 inherit a base profile without changing the manifest. Inline linker configuration
-accepts `gcc` on the host, `aarch64-linux-gnu-gcc` on AArch64 and
-`riscv64-linux-gnu-gcc` on RV64 using `target.<triple>.linker`.
+accepts `gcc` on the host, `aarch64-linux-gnu-gcc` on AArch64,
+`riscv64-linux-gnu-gcc` on RV64 and `s390x-linux-gnu-gcc` on s390x using `target.<triple>.linker`.
 
 To launch the executable via a runner, use `target.<triple>.runner` in
 `--config` with a string or an argument array, for example
@@ -998,8 +999,11 @@ ordinary structs and fixed arrays of 1 to 128 floats can be
 `Dual` inputs. Non-packed
 structs with up to 32 fields may mix the primal float type with nested
 tuples, non-packed structs and fixed arrays. Each path supports up to eight
-field or constant-index steps, with at most 32 distinct scalar locations
-per input. Borrowed and by-value structs and tuples may contain booleans and
+field or index steps, with at most 32 distinct paths per input.
+A shared record or array may use runtime indices at multiple levels
+on a path to a scalar of the result float type. Each dimension uses
+rustc's stride and a bounds check. Only the selected scalar and its
+shadow are accessed. Borrowed and by-value structs and tuples may contain booleans and
 integers up to 64 bits used as controls or coefficients. They supply no
 tangent and their shadow fields are never read or written.
 Other fields, including recursive pointers, may be present but
@@ -1145,9 +1149,17 @@ In acyclic functions, floating-point slices support `.len()` and indexing
 by a literal or an inactive `usize`. The selected element must be in bounds
 for both the primal slice and each shadow slice. Shared `&[f32]` and
 `&[f64]` coefficient slices may be marked `Const`. They take no shadow
-argument and keep their normal Rust bounds checks. A whole-slice sum
+argument and keep their normal Rust bounds checks. A shared Boolean mask
+or integer slice (up to 64 bits) may also be indexed as a `Const` input.
+A whole-slice sum
 of a `Const` input has zero tangent in every lane. Empty slices work on paths
-without an element access. A function taking a single floating-point slice
+without an element access. A shared slice of non-packed structs, tuples or fixed
+arrays can also select a float by index, following up to eight nested
+fields or array indices. Each lane checks its own slice length, and each
+inner index is checked against the corresponding array length. Boolean
+flags and integer coefficients inside a row use only the primal. This also
+works with fixed arrays of rows or inactive controls up to 32 elements.
+A function taking a single floating-point slice
 or shared `&Vec<f32>` or `&Vec<f64>` can return `a.iter().sum()` in forward
 or reverse mode. For vectors, an explicit `a.as_slice().iter().sum()`
 also works. Both forms use the initialized length of each vector,
@@ -1190,7 +1202,9 @@ gradient without replacing the allocation or mutating the primal.
 A single fixed-array input also supports loops over constant `usize`
 ranges, such as `for i in 0..2 { for j in 0..3 { sum += a[i][j]; } }`.
 Both modes unroll the index calculations and differentiate the actual
-float operations. This path accepts up to eight nonempty dimensions and
+float operations, including negation and supported same-precision math
+intrinsics such as `sqrt`, `abs` and `mul_add`. This path accepts up to
+eight nonempty dimensions and
 128 total elements. It rejects data-dependent branches and limits unrolling
 to 16,384 MIR statements and terminators. Other loops over duplicated
 references remain unsupported.

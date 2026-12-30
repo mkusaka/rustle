@@ -969,7 +969,9 @@ fn reference_input<'tcx>(tcx: TyCtxt<'tcx>, arg: Ty<'tcx>, ty: Ty<'tcx>) -> bool
         return true;
     }
     match *target.kind() {
-        ty::Slice(elem) => elem == ty || elem.is_unit(),
+        ty::Slice(elem) => elem == ty || elem.is_unit()
+            || (native_float(ty) && record_type(elem)
+                && matches!(*arg.kind(), ty::Ref(_, _, m) if !m.is_mut())),
         ty::Tuple(fields) => (1..=32).contains(&fields.len())
             && (0..fields.len()).all(|i| native_float(fields[i]) || fields[i] == ty || record_type(fields[i])
                 || fields[i] == tcx.types.bool || counters::integer(fields[i])),
@@ -999,6 +1001,11 @@ enum RecordStep {
     SharedScalar,
     Field(FieldIdx),
     Index(u64),
+    DynamicIndex { len: u64, stride: u64 },
+}
+
+fn dynamic_path(key: &[RecordStep]) -> bool {
+    key.iter().any(|s| matches!(s, RecordStep::DynamicIndex { .. }))
 }
 
 #[derive(Clone, Default)]
@@ -1006,6 +1013,7 @@ struct RefFields {
     raw_shadow: Option<Value>,
     // The primal fat pointer followed by its lane or gradient slices.
     slices: Vec<(Value, Value)>,
+    arrays: Vec<(Vec<RecordStep>, Vec<Value>)>,
     values: Vec<ScalarValue>,
     // Each distinct field path has one derivative node, even when the
     // primal reads the same location repeatedly through different locals.
@@ -1040,7 +1048,21 @@ fn record_field<'tcx>(
         let ty::Array(elem, n) = *current.kind() else { return None };
         let len = n.try_to_target_usize(fx.tcx)?;
         let i = match *step {
-            PlaceElem::Index(local) => index_local(fx, body, local)?,
+            PlaceElem::Index(local) => {
+                if let Some(index) = index_local(fx, body, local) {
+                    index
+                } else if len != 0
+                    && ((native_float(ty) && ty == body.local_decls[mir::RETURN_PLACE].ty)
+                        || ty == fx.tcx.types.bool || counters::integer(ty))
+                    && matches!(*arg.kind(), ty::Ref(_, _, m) if !m.is_mut())
+                    && body.local_decls[local].ty == fx.tcx.types.usize
+                {
+                    let stride = fx.layout_of(elem).size.bytes();
+                    key.push(RecordStep::DynamicIndex { len, stride });
+                    current = elem;
+                    continue;
+                } else { return None; }
+            }
             PlaceElem::ConstantIndex { offset, from_end: false, .. } => offset,
             PlaceElem::ConstantIndex { offset, from_end: true, .. } => len.checked_sub(offset)?,
             _ => return None,
@@ -1557,6 +1579,120 @@ fn trig_pair_type<'tcx>(ty: Ty<'tcx>, scalar: Ty<'tcx>) -> bool {
         && matches!(*ty.kind(), ty::Tuple(t) if t.len() == 2 && t[0] == scalar && t[1] == scalar)
 }
 
+// A dynamic field follows the same path-sensitive load and shadow
+// addressing rules as a slice. Never touch an unselected element.
+fn indexed_input<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, graph: &mut Graph, ty: Ty<'tcx>,
+    primal: (Value, Value), slots: &[(Value, Value)], index: Value,
+) -> Option<ScalarValue> {
+    let layout = fx.layout_of(ty);
+    let size = layout.size.bytes() as i64;
+    let addr = slice_address(fx, primal, index, size);
+    let shadows = slots.iter().map(|&slot| slice_address(fx, slot, index, size)).collect();
+    indirect_scalar(fx, graph, ty, addr, shadows)
+}
+
+fn indirect_scalar<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, graph: &mut Graph, ty: Ty<'tcx>,
+    addr: Value, shadows: Vec<Value>,
+) -> Option<ScalarValue> {
+    let layout = fx.layout_of(ty);
+    let place = CPlace::for_ptr(Pointer::new(addr), layout);
+    let scalar = place.to_cvalue(fx).load_scalar(fx);
+    if shadows.is_empty() {
+        // The checked primal load participates as a coefficient,
+        // never as a node with a missing tangent or adjoint.
+        return Some(ScalarValue(scalar, None));
+    }
+    let input = graph.input(scalar);
+    graph.1.push(IndirectInput { node: input.1.unwrap(), shadows });
+    Some(input)
+}
+
+fn array_field_addresses<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, record: &RefFields, key: &[RecordStep],
+    p: Place<'tcx>, locals: &[Option<ScalarValue>],
+) -> Option<(Value, Vec<Value>)> {
+    let (_, lanes) = record.arrays.iter().find(|(path, _)| path.as_slice() == key)?;
+    let (&primal, slots) = lanes.split_first()?;
+    // Each base already points to the requested field with
+    // all runtime indices set to zero. Check each dimension
+    // before adding its stride, including struct padding.
+    let mut offset = fx.bcx.ins().iconst(fx.pointer_type, 0);
+    for (position, &step) in key.iter().enumerate() {
+        let RecordStep::DynamicIndex { len, stride } = step else { continue };
+        // Shared records have one leading dereference.
+        let PlaceElem::Index(local) = p.projection[position + 1] else { return None };
+        let index = locals[local.index()]?.0;
+        let bound = fx.bcx.ins().iconst(fx.pointer_type, len as i64);
+        let ok = fx.bcx.ins().icmp(IntCC::UnsignedLessThan, index, bound);
+        require_slice_bounds(fx, ok, index, bound);
+        let scale = fx.bcx.ins().iconst(fx.pointer_type, stride as i64);
+        let delta = fx.bcx.ins().imul(index, scale);
+        offset = fx.bcx.ins().iadd(offset, delta);
+    }
+    let addr = fx.bcx.ins().iadd(primal, offset);
+    let shadows = slots.iter().map(|&ptr| fx.bcx.ins().iadd(ptr, offset)).collect();
+    Some((addr, shadows))
+}
+
+fn slice_record_places<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>, p: Place<'tcx>,
+    locals: &[Option<ScalarValue>], ty: Ty<'tcx>, slices: &[(Value, Value)],
+) -> Option<Vec<CPlace<'tcx>>> {
+    let ty::Ref(_, target, m) = *body.local_decls[p.local].ty.kind() else { return None };
+    let ty::Slice(row) = *target.kind() else { return None };
+    let (&primal, lanes) = slices.split_first()?;
+    if m.is_mut() { return None; }
+    // A Boolean flag or integer coefficient belongs only to the
+    // primal. A branch controlled by a flag can skip the float field
+    // entirely, including all reads and bounds checks on its shadows.
+    let lanes = if counters::integer(ty) || ty == fx.tcx.types.bool {
+        &[][..]
+    } else if native_float(ty) && body.local_decls[mir::RETURN_PLACE].ty == ty {
+        lanes
+    } else { return None };
+    let [PlaceElem::Deref, subscript, path @ ..] = p.projection.as_ref() else { return None };
+    if path.len() > 8 { return None; }
+    let index = match *subscript {
+        PlaceElem::Index(local) => locals[local.index()]?.0,
+        PlaceElem::ConstantIndex { offset, from_end: false, .. } =>
+            fx.bcx.ins().iconst(fx.pointer_type, offset as i64),
+        _ => return None,
+    };
+    let layout = fx.layout_of(row);
+    let mut selected = std::iter::once(&primal).chain(lanes).map(|&slice| {
+        let addr = slice_address(fx, slice, index, layout.size.bytes() as i64);
+        CPlace::for_ptr(Pointer::new(addr), layout)
+    }).collect::<Vec<_>>();
+    let mut current = row;
+    for step in path {
+        if !record_type(current) { return None; }
+        if let PlaceElem::Field(field, member) = *step {
+            for place in &mut selected { *place = place.place_field(fx, field); }
+            current = member;
+            continue;
+        }
+        let ty::Array(elem, n) = *current.kind() else { return None };
+        let len = n.try_to_target_usize(fx.tcx)?;
+        let col = match *step {
+            PlaceElem::Index(local) => locals[local.index()]?.0,
+            PlaceElem::ConstantIndex { offset, from_end, .. } => {
+                let pos = if from_end { len.checked_sub(offset)? } else { offset };
+                fx.bcx.ins().iconst(fx.pointer_type, pos as i64)
+            }
+            _ => return None,
+        };
+        // Arrays have the same length in every lane.
+        let bound = fx.bcx.ins().iconst(fx.pointer_type, len as i64);
+        let ok = fx.bcx.ins().icmp(IntCC::UnsignedLessThan, col, bound);
+        require_slice_bounds(fx, ok, col, bound);
+        for place in &mut selected { *place = place.place_index(fx, col); }
+        current = elem;
+    }
+    (current == ty).then_some(selected)
+}
+
 fn read<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>,
     locals: &[Option<ScalarValue>], fields: &[RefFields], graph: &mut Graph,
@@ -1586,7 +1722,22 @@ fn read<'tcx>(
         }
         if let Some(record) = fields.get(p.local.index()) && let Some(keys) = &record.keys {
             let key = record_field(fx, body, p, ty)?;
+            if dynamic_path(&key) {
+                let (addr, shadows) = array_field_addresses(fx, record, &key, p, locals)?;
+                return indirect_scalar(fx, graph, ty, addr, shadows);
+            }
             return record.values.get(keys.iter().position(|k| k == &key)?).copied();
+        }
+        if let Some(record) = fields.get(p.local.index())
+            && let ty::Ref(_, target, _) = *body.local_decls[p.local].ty.kind()
+            && let ty::Slice(row) = *target.kind()
+            && record_type(row)
+        {
+            let selected = slice_record_places(fx, body, p, locals, ty, &record.slices)?;
+            let (primal, lanes) = selected.split_first()?;
+            let addr = primal.to_ptr().get_addr(fx);
+            let shadows = lanes.iter().map(|s| s.to_ptr().get_addr(fx)).collect();
+            return indirect_scalar(fx, graph, ty, addr, shadows);
         }
         // Raw pointers may be null on unselected paths. Create a node
         // only at the dereference and defer shadow access to reverse mode.
@@ -1627,20 +1778,7 @@ fn read<'tcx>(
                         fx.bcx.ins().iconst(fx.pointer_type, offset as i64),
                     _ => return None,
                 };
-                let layout = fx.layout_of(ty);
-                let size = layout.size.bytes() as i64;
-                let addr = slice_address(fx, primal, index, size);
-                let place = CPlace::for_ptr(Pointer::new(addr), layout);
-                let scalar = place.to_cvalue(fx).load_scalar(fx);
-                if slots.is_empty() {
-                    // The checked primal load participates as a coefficient,
-                    // never as a node with a missing tangent or adjoint.
-                    return Some(ScalarValue(scalar, None));
-                }
-                let shadows = slots.iter().map(|&slot| slice_address(fx, slot, index, size)).collect();
-                let input = graph.input(scalar);
-                graph.1.push(IndirectInput { node: input.1.unwrap(), shadows });
-                return Some(input);
+                return indexed_input(fx, graph, ty, primal, slots, index);
             }
             let values = &record.values;
             let index = match p.projection[1] {
@@ -2580,7 +2718,8 @@ fn block_effects<'tcx>(
         expansion.active.len() == 1 && expansion.destination == Some(place.local)
             && place.projection.len() == 1 && matches!(place.projection[0], PlaceElem::Deref)
     };
-    let predicate = |fx: &mut FunctionCx<'_, '_, 'tcx>, predicates: &[Option<Value>], x: &Operand<'tcx>| {
+    let predicate = |fx: &mut FunctionCx<'_, '_, 'tcx>,
+                     predicates: &[Option<Value>], locals: &[Option<ScalarValue>], x: &Operand<'tcx>| {
         if x.ty(body, tcx) != tcx.types.bool {
             fail("expected a boolean operand");
         }
@@ -2592,9 +2731,21 @@ fn block_effects<'tcx>(
             if let Some(record) = fields.get(p.local.index())
                 && let Some(keys) = &record.keys
                 && let Some(key) = record_field(fx, body, p, tcx.types.bool)
-                && let Some(index) = keys.iter().position(|k| k == &key)
             {
-                return record.values[index].0;
+                if dynamic_path(&key) {
+                    let (addr, _) = array_field_addresses(fx, record, &key, p, locals)
+                        .unwrap_or_else(|| fail("expected an indexed boolean field"));
+                    return CPlace::for_ptr(Pointer::new(addr), fx.layout_of(tcx.types.bool))
+                        .to_cvalue(fx).load_scalar(fx);
+                }
+                if let Some(index) = keys.iter().position(|k| k == &key) {
+                    return record.values[index].0;
+                }
+            }
+            if let Some(record) = fields.get(p.local.index())
+                && let Some(selected) = slice_record_places(fx, body, p, locals, tcx.types.bool, &record.slices)
+            {
+                return selected[0].to_cvalue(fx).load_scalar(fx);
             }
             fail("expected a boolean local");
         }
@@ -2624,7 +2775,7 @@ fn block_effects<'tcx>(
             && counters::integer(*to)
             && let Some(value) = (match kind {
                 CastKind::IntToInt if x.ty(body, tcx) == tcx.types.bool => {
-                    let flag = predicate(fx, predicates, x);
+                    let flag = predicate(fx, predicates, locals, x);
                     Some(counters::cast(fx, flag, tcx.types.bool, *to))
                 }
                 CastKind::FloatToInt if x.ty(body, tcx) == ty || (mixed && native_float(x.ty(body, tcx))) => {
@@ -2832,16 +2983,16 @@ fn block_effects<'tcx>(
         }
         if dst_ty == tcx.types.bool {
             let value = match rhs {
-                Rvalue::Use(x, _) => predicate(fx, predicates, x),
+                Rvalue::Use(x, _) => predicate(fx, predicates, locals, x),
                 Rvalue::UnaryOp(UnOp::Not, x) => {
-                    let value = predicate(fx, predicates, x);
+                    let value = predicate(fx, predicates, locals, x);
                     fx.bcx.ins().icmp_imm_u(IntCC::Equal, value, 0)
                 }
                 // Rust booleans have canonical 0/1 values and false < true.
                 // They control the active path without adding tangent edges.
                 Rvalue::BinaryOp(op, pair) if pair.0.ty(body, tcx) == tcx.types.bool => {
-                    let a = predicate(fx, predicates, &pair.0);
-                    let b = predicate(fx, predicates, &pair.1);
+                    let a = predicate(fx, predicates, locals, &pair.0);
+                    let b = predicate(fx, predicates, locals, &pair.1);
                     match op {
                         BinOp::BitAnd => fx.bcx.ins().band(a, b),
                         BinOp::BitOr => fx.bcx.ins().bor(a, b),
@@ -3057,7 +3208,7 @@ fn block_effects<'tcx>(
                 }
             } else if counters::integer(from) || from == tcx.types.bool {
                 let input = if from == tcx.types.bool {
-                    predicate(fx, predicates, &arg.node)
+                    predicate(fx, predicates, locals, &arg.node)
                 } else if integers.is_empty() {
                     read(fx, body, locals, fields, &mut expansion.graph, &arg.node, from)
                         .unwrap_or_else(|| fail("expected an integer conversion")).0
@@ -3079,7 +3230,7 @@ fn block_effects<'tcx>(
         let values: Vec<_> = args.iter().enumerate().map(|(i, arg)| {
             let arg_ty = arg.node.ty(body, tcx);
             if arg_ty == tcx.types.bool && tcx.intrinsic(callee).is_none() {
-                return ScalarValue(predicate(fx, predicates, &arg.node), None);
+                return ScalarValue(predicate(fx, predicates, locals, &arg.node), None);
             }
             if counters::integer(arg_ty) {
                 if tcx.intrinsic(callee).is_some() {
@@ -3290,7 +3441,13 @@ fn enter<'tcx>(
         || body.args_iter().any(|arg| {
             let arg_ty = body.local_decls[arg].ty;
             !mixed && arg_ty != ty && arg_ty != tcx.types.bool && !counters::integer(arg_ty)
-                && !shared_scalar(arg_ty, ty) && !(root && (value_record(arg_ty) || reference_input(tcx, arg_ty, ty)))
+                && !shared_scalar(arg_ty, ty) && !(root && (value_record(arg_ty)
+                    || reference_input(tcx, arg_ty, ty)
+                    // Root activities and array lengths were checked
+                    // before entry. These shared inputs are Const only.
+                    || matches!(*arg_ty.kind(), ty::Ref(_, target, m) if !m.is_mut()
+                        && matches!(*target.kind(), ty::Slice(e) | ty::Array(e, _)
+                            if counters::integer(e) || e == tcx.types.bool))))
         })
     {
         fail("expected a matching scalar callee signature");
@@ -3990,7 +4147,14 @@ pub(super) fn differentiate<'tcx>(
                     return true;
                 }
                 if let ty::Slice(element) = *target.kind() {
-                    return element != ty;
+                    return element != ty && !(native_float(ty)
+                        && (record_type(element) || counters::integer(element) || element == tcx.types.bool));
+                }
+                if let ty::Array(element, n) = *target.kind()
+                    && (element == tcx.types.bool || counters::integer(element))
+                    && matches!(n.try_to_target_usize(tcx), Some(1..=32))
+                {
+                    return false;
                 }
                 return !reference_input(tcx, arg_ty, ty);
             }
@@ -4277,6 +4441,10 @@ pub(super) fn differentiate<'tcx>(
                                     CPlace::for_ptr(Pointer::new(addr), fx.layout_of(ty))
                                 }
                                 RecordStep::Field(field) => selected.place_field(fx, field),
+                                RecordStep::DynamicIndex { .. } => {
+                                    let zero = fx.bcx.ins().iconst(fx.pointer_type, 0);
+                                    selected.place_index(fx, zero)
+                                }
                                 RecordStep::Index(offset) => {
                                     let index = fx.bcx.ins().iconst(fx.pointer_type, offset as i64);
                                     selected.place_index(fx, index)
@@ -4292,6 +4460,19 @@ pub(super) fn differentiate<'tcx>(
                     }
                 };
                 let member = field(fx, primal);
+                if let Some(paths) = &keys && dynamic_path(&paths[i]) {
+                    // The wrapper supplies references to the whole record.
+                    // Compute field addresses now, leaving indexing and
+                    // bounds checks on the path that actually reads it.
+                    let mut lanes = vec![member.to_ptr().get_addr(fx)];
+                    if native_float(member.layout().ty) {
+                        for &slot in &slots {
+                            lanes.push(field(fx, slot).to_ptr().get_addr(fx));
+                        }
+                    }
+                    expansion.ref_fields[arg.index()].arrays.push((paths[i].clone(), lanes));
+                    continue;
+                }
                 let scalar = member.to_cvalue(fx).load_scalar(fx);
                 if counters::integer(member.layout().ty) || member.layout().ty == tcx.types.bool {
                     // Inactive controls live in the same path table, but
@@ -4322,6 +4503,9 @@ pub(super) fn differentiate<'tcx>(
                 }
             }
             if !scalar_target {
+                if let Some(paths) = &mut keys {
+                    paths.retain(|p| !dynamic_path(p));
+                }
                 expansion.ref_fields[arg.index()].keys = keys;
                 // Only the projected scalar fields can be read by the body.
                 inputs.push(ScalarValue(x, None));
@@ -4367,7 +4551,10 @@ pub(super) fn differentiate<'tcx>(
         return;
     }
     if body.arg_count == 1 && has_refs && !expansion.ref_fields[1].slices.is_empty()
-        && (vector || !heads.is_empty() || is_slice_sum(tcx, body, false))
+        && (vector || !heads.is_empty()
+            || (matches!(*body.local_decls[mir::Local::from_usize(1)].ty.kind(),
+                ty::Ref(_, t, _) if matches!(*t.kind(), ty::Slice(e) if e == ty))
+                && is_slice_sum(tcx, body, false)))
     {
         slice_sum(fx, ty, &expansion.ref_fields[1].slices, &heads, &output);
         return;
