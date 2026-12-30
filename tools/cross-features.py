@@ -457,3 +457,105 @@ cases = "        " + "\n        | ".join(names) + """ => {
 
 """
 arm.write_text(text[:start] + cases + text[end:])
+
+text = arm.read_text()
+names = [f'"llvm.aarch64.neon.vsli.v{size//bits}i{bits}"'
+         for bits in (8, 16, 32, 64) for size in (64, 128)]
+cases = "        " + "\n        | ".join(names) + """ => {
+            intrinsic_args!(fx, args => (a, b, amount); intrinsic);
+            let shift = amount.load_scalar(fx);
+            simd_pair_for_each_lane(fx, a, b, ret, &|fx, _, _, x, y| {
+                let ty = fx.bcx.func.dfg.value_type(x);
+                let ones = fx.bcx.ins().iconst(ty, -1);
+                let high = fx.bcx.ins().ishl(ones, shift);
+                let low = fx.bcx.ins().band_not(x, high);
+                let insert = fx.bcx.ins().ishl(y, shift);
+                fx.bcx.ins().bor(low, insert)
+            });
+        }
+
+        "llvm.aarch64.neon.sqdmulls.scalar"
+        | "llvm.aarch64.neon.sqdmull.v4i32"
+        | "llvm.aarch64.neon.sqdmull.v2i64" => {
+            intrinsic_args!(fx, args => (a, b); intrinsic);
+            let double = |fx: &mut FunctionCx<'_, '_, '_>, x: Value, y: Value| {
+                let wide = if fx.bcx.func.dfg.value_type(x) == types::I16 {
+                    types::I32
+                } else {
+                    types::I64
+                };
+                let lhs = fx.bcx.ins().sextend(wide, x);
+                let rhs = fx.bcx.ins().sextend(wide, y);
+                let product = fx.bcx.ins().imul(lhs, rhs);
+                let value = fx.bcx.ins().iadd(product, product);
+                // Only MIN * MIN overflows when doubled. No negative
+                // product can give the signed minimum of the wide type.
+                let min = fx.bcx.ins().iconst(wide, if wide == types::I32 { i64::from(i32::MIN) } else { i64::MIN });
+                let max = fx.bcx.ins().bnot(min);
+                let overflow = fx.bcx.ins().icmp(IntCC::Equal, value, min);
+                fx.bcx.ins().select(overflow, max, value)
+            };
+            if intrinsic.ends_with(".scalar") {
+                let x = a.load_scalar(fx);
+                let y = b.load_scalar(fx);
+                let v = double(fx, x, y);
+                ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
+            } else {
+                simd_pair_for_each_lane(fx, a, b, ret, &|fx, _, _, x, y| double(fx, x, y));
+            }
+        }
+
+"""
+arm.write_text(text.replace(anchor, cases + anchor))
+
+text = arm.read_text()
+start = text.index('        "llvm.aarch64.neon.fcvtns.v4i32.v4f32" => {')
+end = text.index('        "llvm.aarch64.neon.frecpe.v4f32" => {', start)
+shapes = ("i32.f32", "i64.f64", "v2i32.v2f32", "v4i32.v4f32", "v1i64.v1f64", "v2i64.v2f64")
+names = [f'"llvm.aarch64.neon.fcvt{mode}{sign}.{shape}"'
+         for mode in "amnp" for sign in "su" for shape in shapes]
+cases = "        " + "\n        | ".join(names) + """ => {
+            intrinsic_args!(fx, args => (a); intrinsic);
+            let op = intrinsic.split('.').nth(3).unwrap();
+            let convert = |fx: &mut FunctionCx<'_, '_, '_>, x: Value| {
+                let single = fx.bcx.func.dfg.value_type(x) == types::F32;
+                let int = if single { types::I32 } else { types::I64 };
+                let rounded = match op.as_bytes()[4] {
+                    b'm' => fx.bcx.ins().floor(x),
+                    b'p' => fx.bcx.ins().ceil(x),
+                    b'n' => fx.bcx.ins().nearest(x),
+                    b'a' => {
+                        // Do not add 0.5 before rounding. That would turn
+                        // the predecessor of 0.5 into a false tie.
+                        let abs = fx.bcx.ins().fabs(x);
+                        let floor = fx.bcx.ins().floor(abs);
+                        let ceil = fx.bcx.ins().ceil(abs);
+                        let frac = fx.bcx.ins().fsub(abs, floor);
+                        let half = if single {
+                            fx.bcx.ins().f32const(0.5)
+                        } else {
+                            fx.bcx.ins().f64const(0.5)
+                        };
+                        let up = fx.bcx.ins().fcmp(FloatCC::GreaterThanOrEqual, frac, half);
+                        let mag = fx.bcx.ins().select(up, ceil, floor);
+                        fx.bcx.ins().fcopysign(mag, x)
+                    }
+                    _ => unreachable!(),
+                };
+                if op.ends_with('s') {
+                    fx.bcx.ins().fcvt_to_sint_sat(int, rounded)
+                } else {
+                    fx.bcx.ins().fcvt_to_uint_sat(int, rounded)
+                }
+            };
+            if ret.layout().ty.is_simd() {
+                simd_for_each_lane(fx, a, ret, &|fx, _, _, x| convert(fx, x));
+            } else {
+                let x = a.load_scalar(fx);
+                let v = convert(fx, x);
+                ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
+            }
+        }
+
+"""
+arm.write_text(text[:start] + cases + text[end:])

@@ -566,6 +566,8 @@ its primal value without a tangent, including for loop counters. Integer
 addition, subtraction and multiplication preserve the primal's overflow
 checks. General integer arithmetic such as division remains unsupported.
 Forward inputs can be `Dual` or `Const`, with a `Dual` or `DualOnly` result.
+For one direction a `Const` scalar result returns just the tangent, as in
+the pinned standard library's nested-function example.
 
 Read-only references to scalar floats, homogeneous tuples of 1 to 32
 floats, ordinary structs and fixed arrays of 1 to 128 floats can be
@@ -582,6 +584,13 @@ floats. Supply each tangent by value with the same field types.
 Give each direction a separate seed
 reference of the same type as its primal. Array indexing supports literal indices
 and inactive `usize` inputs with bounds checks. These inputs are read-only.
+
+A unit-returning forward function may use one `Dual` output of type
+`&mut f32` or `&mut f64`. Pass a mutable scalar reference for each
+direction after that output. On normal return, assignments replace the
+primal value and its tangents. Reading the output first includes its old
+value and tangents in the computation. A branch with no assignment
+preserves them.
 
 A forward function of the form `fn f(x: &[f32], y: &mut [f32])` (also
 `f64`) can write fixed indices of `y` using scalar arithmetic on fixed

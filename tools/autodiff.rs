@@ -2132,6 +2132,8 @@ pub(super) fn differentiate<'tcx>(
         && ret.layout().ty.is_unit() && attrs.input_activity.len() == 2
         && attrs.input_activity[0] == attrs.input_activity[1]
         && matches!(attrs.input_activity[0], Dual | DiffActivity::Dualv)
+        && matches!(tuple.layout().ty.kind(), ty::Tuple(fields) if !fields.is_empty()
+            && matches!(*fields[fields.len() - 1].kind(), ty::Ref(_, t, _) if matches!(t.kind(), ty::Slice(_))))
     {
         let instance = primal(fx, source).unwrap_or_else(|| fail("expected a known primal function"));
         stores::forward(fx, instance, tuple, width, attrs.input_activity[0] == DiffActivity::Dualv, span)
@@ -2156,13 +2158,18 @@ pub(super) fn differentiate<'tcx>(
     {
         fail("expected scalar activities");
     }
-    let stored = reverse && attrs.ret_activity == DiffActivity::None;
+    let stored = attrs.ret_activity == DiffActivity::None;
+    let forward_store = stored && !reverse;
     if reverse {
         if active_count + duplicated == 0 || !(stored || matches!(attrs.ret_activity, Active | ActiveOnly)) {
             fail("reverse mode requires an Active input and an Active or ActiveOnly result");
         }
-    } else if !matches!(attrs.ret_activity, Dual | DualOnly) {
-        fail("forward mode requires a Dual or DualOnly result");
+    } else if !stored && !matches!(attrs.ret_activity, Dual | DualOnly)
+        && !(width == 1 && attrs.ret_activity == Const)
+    {
+        // The pinned macro's nested-function example uses Const to return
+        // only the tangent. Its scalar result cannot carry multiple lanes.
+        fail("expected a Dual, DualOnly or single-direction Const result");
     }
     let Some(instance) = primal(fx, source) else { fail("expected a known primal function") };
     let def = instance.def_id();
@@ -2198,6 +2205,9 @@ pub(super) fn differentiate<'tcx>(
             if let ty::Ref(_, target, mutability) = *body.local_decls[arg].ty.kind()
                 && mutability.is_mut()
             {
+                if forward_store && attrs.input_activity.get(arg.index() - 1) != Some(&Dual) {
+                    fail("expected a Dual scalar output");
+                }
                 if destination.replace(arg).is_some() {
                     fail("expected one mutable output reference");
                 }
@@ -2283,10 +2293,12 @@ pub(super) fn differentiate<'tcx>(
             fail("expected a single fixed array for a reference loop");
         }
     }
-    let keep_primal = attrs.ret_activity == active;
+    let keep_primal = attrs.ret_activity == active || forward_store;
     let outputs = (if reverse { active_count } else { width }) + usize::from(keep_primal);
     let result_ty = ret.layout().ty;
-    if reverse && mixed {
+    if forward_store {
+        if !result_ty.is_unit() { fail("expected a unit forward store"); }
+    } else if reverse && mixed {
         let mut expected = Vec::new();
         if keep_primal { expected.push(ty); }
         for (arg, activity) in body.args_iter().zip(attrs.input_activity.iter()) {
@@ -2362,6 +2374,7 @@ pub(super) fn differentiate<'tcx>(
     let mut gradients = Vec::with_capacity(active_count);
     let mut shadows = Vec::with_capacity(duplicated);
     let mut memory = None;
+    let mut forward_memory = Vec::new();
     let mut heads = Vec::new();
     let mut directions = vec![Vec::new(); if reverse { 0 } else { width }];
     for (arg, activity) in body.args_iter().zip(attrs.input_activity.iter()) {
@@ -2435,6 +2448,12 @@ pub(super) fn differentiate<'tcx>(
                     let ptr = if by_value { seed.force_stack(fx).0 } else { Pointer::new(seed.load_scalar(fx)) };
                     CPlace::for_ptr(ptr, layout)
                 }).collect();
+            if forward_store && destination == Some(arg) {
+                // Include the previous output and its tangents as graph
+                // inputs. A path with no write must preserve every lane.
+                forward_memory.push(primal);
+                forward_memory.extend(slots.iter().copied());
+            }
             let mut keys = None;
             let count = if !dims.is_empty() {
                 let count = dims.iter().product::<u64>() as usize;
@@ -2547,7 +2566,7 @@ pub(super) fn differentiate<'tcx>(
     } else {
         None
     };
-    let output = Output { ret, seed, gradients, shadows, memory, directions, keep_primal };
+    let output = Output { ret, seed, gradients, shadows, memory, forward_memory, directions, keep_primal };
     if !dims.is_empty() {
         let value = arrays::evaluate_array(fx, body, ty, &dims, &expansion.ref_fields[1].values, &mut expansion.graph)
             .unwrap_or_else(|| fail("unsupported fixed array loop"));
@@ -2581,6 +2600,7 @@ struct Output<'tcx> {
     shadows: Vec<(ScalarValue, CPlace<'tcx>)>,
     memory: Option<(CPlace<'tcx>, ScalarValue, Value)>,
     directions: Vec<Vec<Value>>,
+    forward_memory: Vec<CPlace<'tcx>>,
     keep_primal: bool,
 }
 
@@ -2655,6 +2675,13 @@ fn emit_result<'tcx>(
 fn write_result<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>, output: &Output<'tcx>, values: Vec<Value>,
 ) {
+    if !output.forward_memory.is_empty() {
+        assert_eq!(output.forward_memory.len(), values.len());
+        for (&slot, value) in output.forward_memory.iter().zip(values) {
+            slot.write_cvalue(fx, CValue::by_val(value, slot.layout()));
+        }
+        return;
+    }
     let ret = output.ret;
     if values.len() == 1 {
         ret.write_cvalue(fx, CValue::by_val(values[0], ret.layout()));

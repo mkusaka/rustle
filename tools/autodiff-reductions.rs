@@ -337,7 +337,7 @@ pub(super) fn lower<'tcx>(
             let output = Output {
                 ret, seed: Some(shadow.to_cvalue(fx).load_scalar(fx)), gradients: Vec::new(),
                 shadows: inputs.iter().copied().zip(gradients[lane].iter().copied()).collect(),
-                memory: None, directions: Vec::new(), keep_primal: false,
+                memory: None, forward_memory: Vec::new(), directions: Vec::new(), keep_primal: false,
             };
             emit_result(fx, ty, result, &mut graph, &output);
             shadow.write_cvalue(fx, CValue::by_val(zero, shadow.layout()));

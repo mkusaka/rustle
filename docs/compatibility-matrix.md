@@ -407,6 +407,22 @@ to check TBL and TBX with one through four tables. Each backend executes
 all 256 byte indices on both vector lengths, including 4,096 result bytes
 and guard checks for short stores.
 
+### AArch64 NEON insertion, multiplication and conversion
+
+Run `tools/test-aarch64-insert.py` and `tools/test-aarch64-fcvt.py` with
+the pinned rustc and plugin paths. Both run Rustle and LLVM objects in
+Unicorn and compare each result with a separate numerical model.
+
+* Shift insertion across 240 immediate and vector combinations and three
+  signed saturating doubling multiply-long forms cover 15,552 lanes per
+  compiler.
+* Conversion to signed and unsigned integers covers 48 scalar and vector
+  forms and 2,688 lanes per compiler. Cases include ties, adjacent values,
+  saturation boundaries, subnormal inputs, infinities and NaNs.
+
+These checks cover result bits only. Floating-point and saturation status
+flags remain unverified.
+
 ### Windows x64 SIMD arguments
 
 `python3 tools/test-win64-simd.py "$root/bin/rustc" "$plugin"` compares

@@ -842,7 +842,43 @@ fn call_constant(x: f64) -> f64 {
     OP(x) + other(x)
 }
 
+#[autodiff_forward(dvalley, 2, Dual, Dual, Dual)]
+fn valley(x: f64, y: f64, out: &mut f64) {
+    *out = (1.0 - x).powi(2) + 100.0 * (y - x.powi(2)).powi(2);
+}
+
+#[autodiff_forward(dupdate_if, 2, Dual, Const, Dual)]
+fn update_if(x: f32, yes: bool, out: &mut f32) {
+    if yes { *out *= x; }
+}
+
+#[autodiff_forward(dstore_single, Dual, Dual)]
+fn store_single(x: f32, out: &mut f32) { *out = x * x; }
+
+fn outer_tangent(x: f64, seed: f64) -> f64 {
+    #[autodiff_forward(dnested, Dual, Const)]
+    fn nested(y: f64) -> f64 { y * y }
+    dnested(x, seed)
+}
+
 fn main() {
+    assert_eq!(outer_tangent(3.14, 1.), 6.28);
+    assert_eq!(outer_tangent(-2., 3.), -12.);
+    assert_eq!(outer_tangent(5., 0.), 0.);
+    // Check each partial of the Rosenbrock function independently.
+    for (x, y) in [(1., 3.), (1., 1.), (-2., 1.), (0., -1.), (0.5, 2.)] {
+        let (mut z, mut dx, mut dy) = (f64::NAN, f64::NAN, f64::NAN);
+        dvalley(x, 1., 0., y, 0., 1., &mut z, &mut dx, &mut dy);
+        let r = y - x*x;
+        assert_eq!((z, dx, dy), ((x-1.)*(x-1.) + 100.*r*r, 2.*(x-1.) - 400.*x*r, 200.*r));
+    }
+    let (mut z, mut da, mut db) = (3., 4., -2.);
+    dupdate_if(f32::NAN, 5., -1., false, &mut z, &mut da, &mut db);
+    assert_eq!((z, da, db), (3., 4., -2.));
+    dupdate_if(2., 5., -1., true, &mut z, &mut da, &mut db);
+    assert_eq!((z, da, db), (6., 23., -7.));
+    dstore_single(-3., 4., &mut z, &mut da);
+    assert_eq!((z, da), (9., -24.));
     // For f(x) = 2*x*x the exact slope is 4*x. All these dyadic
     // finite points and their analytical derivatives are exact in f64.
     for i in -256..=256 {
