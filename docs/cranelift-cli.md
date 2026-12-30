@@ -476,6 +476,11 @@ Use `-ldylib=probe` for `libprobe.so`. Make the shared library available to
 the target's runtime loader as well. The `-Lnative` directory controls
 link-time lookup.
 
+For doctests, put `#[link(name = "probe", kind = "static")]` on the
+`extern` block and pass the search directory to rustdoc with
+`build.rustdocflags = ["-Lnative=/opt/aarch64/lib"]`. Rustdoc also accepts
+`--library-path=native=/opt/aarch64/lib`. The `-l` option belongs to rustc.
+
 For a package declaring `links = "nativeprobe"`, Cargo can skip its build
 script and link a prebuilt native library. For example, pass this file with
 `--config prebuilt.toml` when building for AArch64 Linux.

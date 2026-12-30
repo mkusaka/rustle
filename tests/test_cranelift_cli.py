@@ -25,6 +25,10 @@ class WorkspaceSelection(unittest.TestCase):
 
     def test_native_archive_flags(self):
         allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
+        for flag in ("-Lnative=/tmp/native libs", "--library-path=native=/tmp/native libs"):
+            self.assertTrue(allowed(f"build.rustdocflags=['{flag}']"))
+        self.assertFalse(allowed("build.rustflags=['--library-path=native=/lib']"))
+        self.assertFalse(allowed("build.rustdocflags=['--library-path=dependency=/lib']"))
         for flags in ("['-Lnative=/tmp/native libs','-ldylib=probe']",
                       "['-Lnative=/tmp/native libs','-lstatic=probe']",
                       "['-L','native=/tmp/native libs','-l','static=probe']"):
@@ -852,6 +856,20 @@ class CraneliftCLI(unittest.TestCase):
                 shared = key + json.dumps([f"-Lnative={native}", "-ldylib=probe"])
                 result = self.invoke("run", "--config", shared, "--target-dir", "out-" + item, RUSTLE_PYTHON=item)
                 self.assertEqual(result.stdout.strip(), "43")
+
+        (self.root / "src/lib.rs").write_text("""
+/// ```
+/// #[link(name = "probe", kind = "static")]
+/// unsafe extern "C" { fn value() -> u32; }
+/// assert_eq!(unsafe { value() }, 42);
+/// ```
+pub fn native_library() {}
+""")
+        for item, option in (("0", "-L"), ("1", "--library-path")):
+            with self.subTest(python=item, action="doctest"):
+                setting = "build.rustdocflags=" + json.dumps([option, f"native={native}"])
+                result = self.invoke("test", "--doc", "--config", setting, RUSTLE_PYTHON=item)
+                self.assertIn("1 passed; 0 failed", result.stdout)
 
     def test_gnu_build_script_tools(self):
         self.require_clif()

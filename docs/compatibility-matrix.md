@@ -712,6 +712,15 @@ a gate on a minimal program does not exercise its semantics.
 
 ### RV64 calling convention
 
+On RV64GC GNU/Linux, `asm!` operands in `freg` carry `f16` and `f32`
+values in the low bits of a 64-bit register with all upper bits set.
+The [floating-point assembly probe](../tools/test-riscv64-asm.py)
+checks these bits, NaN payloads, `f64` transfers and single- and
+double-precision additions. It runs both backends at optimization levels
+0 and 3 with generic and explicit register operands. The same runner
+executes [assembly unwind checks](../tools/test-asm-unwind.rs) for
+returning and non-returning calls, panic payloads and cleanup.
+
 On RV64GC GNU/Linux, ordinary C and Rust functions can transfer control
 with `become` when the caller and callee have identical lowered signatures
 and the same non-variadic convention. The [RV64 tail-call probe](../tools/test-riscv64-tail.py)

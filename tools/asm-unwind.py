@@ -243,5 +243,31 @@ for op in ("sd", "ld"):
                 }
                 reg.emit(generated_asm, InlineAsmArch::RiscV64, None).unwrap();''')
 
+# RV64GC uses double-width slots even for narrow freg operands. The wrapper
+# loads them with FLD, so fill the upper bits before crossing into assembly.
+# F16 is allowed with F even without Zfh, where FLH would be unavailable.
+anchor = "    let mut inputs = Vec::new();"
+text = replace(text, anchor, """    let asm_input = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize, value: Value| {
+        if asm_gen.arch != InlineAsmArch::RiscV64
+            || !asm_gen.registers[i].is_some_and(|r|
+                r.reg_class() == InlineAsmRegClass::RiscV(RiscVInlineAsmRegClass::freg))
+        {
+            return value;
+        }
+        let ty = fx.bcx.func.dfg.value_type(value);
+        if !matches!(ty, types::F16 | types::F32) {
+            return value;
+        }
+        // NaN-box without converting the value or quieting signaling NaNs.
+        let raw = fx.bcx.ins().bitcast(ty.as_int(), MemFlagsData::new(), value);
+        let bits = fx.bcx.ins().uextend(types::I64, raw);
+        let high = fx.bcx.ins().iconst(types::I64, -1_i64 << ty.bits());
+        fx.bcx.ins().bor(bits, high)
+    };
+""" + anchor)
+for value in ("value", "in_value"):
+    anchor = f"inputs.push((asm_gen.stack_slots_input[i].unwrap(), *{value}));"
+    text = replace(text, anchor, anchor.replace(f"*{value}", f"asm_input(fx, i, *{value})"))
+
 base.write_text(driver)
 inline.write_text(text)

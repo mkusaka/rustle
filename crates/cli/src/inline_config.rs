@@ -312,7 +312,8 @@ fn allowed_flags(value: &toml::Value, rustdoc: bool, allow_panic: bool) -> bool 
         match option {
             "-C" | "--codegen" if allowed_codegen_option(arg, allow_panic) => {}
             // Only native libraries. Do not add Rust crate search paths or linker arguments.
-            "-L" if !rustdoc && arg.starts_with("native=/") => {}
+            "-L" if arg.starts_with("native=/") => {}
+            "--library-path" if rustdoc && arg.starts_with("native=/") => {}
             "-l" if !rustdoc
                 && arg
                     .strip_prefix("static=")
@@ -1061,6 +1062,18 @@ mod tests {
 
     #[test]
     fn native_archive_flags() {
+        for flag in [
+            "-Lnative=/tmp/native libs",
+            "--library-path=native=/tmp/native libs",
+        ] {
+            assert!(super::allowed(&format!("build.rustdocflags=['{flag}']")));
+        }
+        assert!(!super::allowed(
+            "build.rustflags=['--library-path=native=/lib']"
+        ));
+        assert!(!super::allowed(
+            "build.rustdocflags=['--library-path=dependency=/lib']"
+        ));
         for flags in [
             "['-Lnative=/tmp/native libs','-ldylib=probe']",
             "['-Lnative=/tmp/native libs','-lstatic=probe']",

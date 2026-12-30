@@ -380,8 +380,8 @@ def allowed_flags(value, *, rustdoc=False, allow_panic=False):
         if option in ("-C", "--codegen"):
             if not allowed_codegen_option(arg, allow_panic):
                 return False
-        elif option == "-L":
-            if rustdoc or not arg.startswith("native=/"):
+        elif option == "-L" or (rustdoc and option == "--library-path"):
+            if not arg.startswith("native=/"):
                 return False
         elif option == "-l":
             if rustdoc or not re.fullmatch(r"(?:static|dylib)=[A-Za-z0-9_][A-Za-z0-9_-]*", arg):

@@ -13,6 +13,61 @@ runner = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/test-ru
 
 
 class Discovery(unittest.TestCase):
+    def test_elf_runner_checks_status_streams_and_stack_probe_counts(self):
+        tools = Path(runner["__file__"]).parent
+        stage = runpy.run_path(str(tools / "test-cross-aux.py"))["stage_elf"]
+
+        def fake_build(*args):
+            program = args[-1]
+            program.write_text("#!/bin/sh\n"
+                               "echo \"thread 'worker' ($$) has overflowed its stack\"\n" * 2)
+            program.chmod(0o755)
+
+        suite = {"cross_cases": lambda arch, sources: ["abi/stack-probes.rs:aarch64"]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "elf"
+            with patch("subprocess.check_output", return_value="/sysroot"), \
+                    patch.dict(stage.__globals__, execute=fake_build):
+                stage(root, "aarch64", Path("plugin"), {}, suite)
+            script = root / "run.sh"
+            subprocess.run([script], capture_output=True, check=True)
+            program = root / "0/Rustle/program"
+            original = program.read_text()
+            for change in ("echo extra", "echo diagnostic >&2", "exit 1"):
+                program.write_text(original + change + "\n")
+                self.assertNotEqual(subprocess.run([script], capture_output=True).returncode, 0)
+            for engine in ("Rustle", "LLVM"):
+                (root / "0" / engine / "program").write_text("#!/bin/sh\nexit 0\n")
+            self.assertNotEqual(subprocess.run([script], capture_output=True).returncode, 0)
+
+    def test_cross_checked_results_verify_both_output_streams(self):
+        tools = Path(runner["__file__"]).parent
+        module = runpy.run_path(str(tools / "test-cross-aux.py"))
+        suite = runpy.run_path(str(tools / "rust-ui-results.py"))
+        name = "numbers-arithmetic/apfloat-modulo-wrong.rs"
+        sources = {"ui/" + name: b"//@ run-pass\n//@ check-run-results\n"}
+        for stdout, stderr in ((b"", b""), (b"unexpected", b""), (b"", b"unexpected")):
+            def run(command, **kwargs):
+                if command[1] == "build":
+                    trace = b"Running rustc --crate-name ui_probe -Zcodegen-backend=llvm"
+                    return subprocess.CompletedProcess(command, 0, b"", trace)
+                return subprocess.CompletedProcess(command, 0, stdout, stderr)
+
+            with tempfile.TemporaryDirectory() as folder, patch("subprocess.run", side_effect=run):
+                args = (Path(folder), "aarch64", name, sources, "llvm", Path("compiler"), suite)
+                if stdout or stderr:
+                    with self.assertRaisesRegex(RuntimeError, "differs from the upstream fixture"):
+                        module["execute"](*args)
+                else:
+                    self.assertEqual(module["execute"](*args), (b"", b""))
+
+    def test_cross_revisions_exclude_only_explicit_cross_ignores(self):
+        module = runpy.run_path(str(Path(runner["__file__"]).with_name("test-cross-aux.py")))
+        sources = {"ui/a.rs": b"//@ ignore-cross-compile requires aux-bin\n",
+                   "ui/b.rs": b"//@ needs-subprocess\n"}
+        suite = {"CASES": ["a.rs", "b.rs"], "expand": lambda _: ["a.rs:x", "b.rs:y", "b.rs:z"]}
+        self.assertEqual(module["cases"](suite, sources), ["b.rs:y", "b.rs:z"])
+
     def test_cross_aux_compiles_host_and_target_with_selected_backend(self):
         module = runpy.run_path(str(Path(runner["__file__"]).with_name("test-cross-aux.py")))
         name = "proc-macro/custom-attr-only-one-derive.rs"
@@ -508,6 +563,31 @@ class Discovery(unittest.TestCase):
                         b"//@ edition: 2024..2015", b"//@ revisions: new"):
             with self.assertRaises(RuntimeError):
                 matrix(base + invalid)
+
+    def test_cross_build_pass_checks_target_and_entry_segment(self):
+        import struct
+        build = runpy.run_path(str(runner["ROOT"] / "tools/rust-ui-build.py"))
+        sources = {"ui/a.rs": b"//@ only-x86_64\n", "ui/b.rs": b"//@ only-x86_64-unknown-linux-gnu\n",
+                   "ui/c.rs": b"//@ needs-asm-support\n"}
+        naked = "asm/naked-functions/target-feature.rs"
+        sources["ui/" + naked] = b"//@ needs-asm-support"
+        cases = ["a.rs", "b.rs", "c.rs", naked]
+        self.assertEqual(build["eligible"](cases, sources, "aarch64"), ["c.rs", naked])
+        self.assertEqual(build["eligible"](cases, sources, "riscv64"), ["c.rs"])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "probe"
+            buf = bytearray(124)
+            buf[:7] = b"\x7fELF\x02\x01\x01"
+            struct.pack_into("<HH", buf, 54, 56, 1)
+            for machine, arch, other in ((183, "aarch64", "riscv64"), (243, "riscv64", "aarch64")):
+                struct.pack_into("<HHIQQ", buf, 16, 3, machine, 1, 4096, 64)
+                for flags, size, valid in ((5, 4, True), (4, 4, False), (5, 8, False)):
+                    struct.pack_into("<II6Q", buf, 64, 1, flags, 120, 4096, 4096, size, size, 4)
+                    path.write_bytes(buf)
+                    path.chmod(0o700)
+                    self.assertEqual(build["linked"](path, arch), valid)
+                    self.assertFalse(build["linked"](path, other))
+                    self.assertFalse(build["linked"](path))
 
     def test_build_pass_preserves_pinned_mir_and_solver_settings(self):
         options = runpy.run_path(str(runner["ROOT"] / "tools/rust-ui-build.py"))["options"]

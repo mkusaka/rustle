@@ -1,5 +1,8 @@
 """Verify linked upstream build-pass fixtures without executing their code."""
+import argparse
 import os
+import runpy
+import tempfile
 from pathlib import Path
 import re
 import struct
@@ -235,8 +238,12 @@ def options(source, revision):
     return year or "2015", flags
 
 
-def linked(path):
-    """Require ELF64 x86-64 machine code at the program's entry point."""
+MACHINES = {"x86_64": (62, b"Advanced Micro Devices X86-64"), "aarch64": (183, b"AArch64"),
+            "riscv64": (243, b"RISC-V")}
+
+
+def linked(path, arch="x86_64"):
+    """Require ELF64 target machine code at the program's entry point."""
     if not path.is_file() or not os.access(path, os.X_OK):
         return False
     with path.open("rb") as stream:
@@ -246,7 +253,7 @@ def linked(path):
             return False
         kind, machine, version, entry, offset = struct.unpack_from("<HHIQQ", header, 16)
         width, count = struct.unpack_from("<HH", header, 54)
-        if (kind not in (2, 3) or machine != 62 or version != 1 or not entry or width != 56
+        if (kind not in (2, 3) or machine != MACHINES[arch][0] or version != 1 or not entry or width != 56
                 or offset < 64 or offset + count * width > size):
             return False
         stream.seek(offset)
@@ -279,6 +286,10 @@ def verify_library(events, label):
     if len(archives) != 1:
         raise RuntimeError(f"{label} did not build a fresh rlib")
     archive, = archives
+    verify_archive(archive, label)
+
+
+def verify_archive(archive, label, arch="x86_64"):
     with archive.open("rb") as stream:
         if stream.read(8) != b"!<arch>\n":
             raise RuntimeError(f"{label} did not produce an archive")
@@ -289,9 +300,71 @@ def verify_library(events, label):
             # A metadata member can itself be ELF. Require native code in
             # an actual relocatable object within the archive.
             if (member.partition(b"\n")[0].endswith(b".o)")
-                    and re.search(rb"Machine:\s+Advanced Micro Devices X86-64", member)
+                    and re.search(rb"Machine:\s+" + re.escape(MACHINES[arch][1]) + rb"\s*$", member, re.M)
                     and re.search(rb"Type:\s+REL\b", member)):
                 lengths = re.findall(rb"\]\s+\.text\S*\s+PROGBITS\s+\w+\s+\w+\s+(\w+)\s+\w+\s+AX", member)
                 if any(int(size, 16) for size in lengths):
                     return
-    raise RuntimeError(f"{label} rlib lacks executable x86-64 object code")
+    raise RuntimeError(f"{label} rlib lacks executable {arch} object code")
+
+
+def eligible(cases, sources, arch):
+    # Both naked functions are cfg-gated, one to x86-64 and one to AArch64.
+    # On RV64 the resulting archive has no code to validate.
+    if arch == "riscv64":
+        cases = [name for name in cases if name != "asm/naked-functions/target-feature.rs"]
+    return [case for case in cases if not re.search(
+        rb"^//@[ \t]*only-x86_64(?:-unknown-linux-gnu)?$", sources["ui/" + case], re.M)]
+
+
+def cross_build(cross, plugin, arch, sources, names):
+    ui = cross["ui"]
+    target = cross["TARGETS"][arch]
+    sysroot = Path(subprocess.check_output(["rustc", ui["AUDIT"]["NIGHTLY"], "--print", "sysroot"],
+                                           text=True).strip())
+    libs = os.pathsep.join(filter(None, (str(sysroot / "lib"), os.getenv("LD_LIBRARY_PATH"))))
+    env = dict(os.environ, LD_LIBRARY_PATH=libs)
+    linker = "gcc" if os.uname().machine == arch else arch + "-linux-gnu-gcc"
+    failures = []
+    for name in names:
+        source = sources["ui/" + name]
+        edition, flags = options(source, "")
+        if b"extern crate libc" in source:
+            flags.extend(ui["libc_args"](sysroot, target))
+        library = name in LIBRARIES
+        for label, backend in (("LLVM", "llvm"), ("Rustle", str(plugin))):
+            with tempfile.TemporaryDirectory() as folder:
+                output = Path(folder, "libui_probe.rlib" if library else "ui_probe")
+                command = [sysroot / "bin/rustc", "--crate-name=ui_probe", "--edition", edition,
+                           "--target", target, "-Zcodegen-backend=" + backend, "-Clinker=" + linker,
+                           "-Clink-arg=-fuse-ld=bfd", "--crate-type", "lib" if library else "bin",
+                           "-Awarnings", *flags, "-o", output, "-"]
+                try:
+                    subprocess.run(command, input=source, cwd=folder, env=env, timeout=240, check=True)
+                    if library:
+                        verify_archive(output, label, arch)
+                    elif not linked(output, arch):
+                        raise RuntimeError("missing executable entry point")
+                except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                    print(arch, name, label, str(error) if isinstance(error, RuntimeError) else type(error).__name__, flush=True)
+                    failures.append(name)
+                    break
+        else:
+            print(arch, name, "passed", flush=True)
+    print(f"{arch}: {len(names)-len(failures)} passed, {len(failures)} failed", flush=True)
+    return failures
+
+
+if __name__ == "__main__":
+    cross = runpy.run_path(str(Path(__file__).with_name("test-cross-ui.py")))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("plugin", type=Path)
+    parser.add_argument("archive", type=Path)
+    parser.add_argument("--arch", choices=cross["TARGETS"], required=True)
+    parser.add_argument("--shard", nargs=2, type=int, metavar=("INDEX", "COUNT"))
+    args = parser.parse_args()
+    sources = cross["ui"]["read_cases"](args.archive, CASES)
+    names = eligible(CASES, sources, args.arch)
+    names = cross["shard"]({"ui/" + n: sources["ui/" + n] for n in names}, *(args.shard or (1, 1)))
+    if cross_build(cross, args.plugin.resolve(strict=True), args.arch, sources, names):
+        raise SystemExit(1)

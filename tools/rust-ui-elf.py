@@ -1,4 +1,4 @@
-"""Pinned native x86_64 GNU/Linux run-pass cases with backend-specific requirements."""
+"""Pinned GNU/Linux run-pass cases with backend-specific requirements."""
 import re
 
 
@@ -51,7 +51,7 @@ STACK_PROBES = [
 
 
 def files(case):
-    return ["auxiliary/rust_test_helpers.c"] if case == "abi/stack-probes.rs:x64" else []
+    return ["auxiliary/rust_test_helpers.c"] if case.partition(":")[0] == "abi/stack-probes.rs" else []
 
 
 def options(source, revision):
@@ -63,6 +63,7 @@ def options(source, revision):
     targets = [line for line in lines if line.startswith(("revisions:", "["))]
     if targets or revision:
         if (targets, revision) not in (
+            (TAIL_CC, "aarch64"), (STACK_PROBES, "aarch64"),
             (TAIL_CC, "x86_64"), (VECTORCALL, "x64"), (STACK_PROBES, "x64")
         ):
             raise RuntimeError("Unexpected ABI revision")
@@ -80,7 +81,7 @@ def options(source, revision):
                 raise RuntimeError("Unsupported ELF test compiler flags")
             flags.extend(setting.split())
         elif line in targets or line in {
-            # All builds use native x86_64 Linux, static Rust dependencies,
+            # These cases use GNU/Linux, static Rust dependencies,
             # a pinned LLVM 23 control and a real executable on both sides.
             "run-pass", "only-x86_64-unknown-linux-gnu", "needs-dynamic-linking",
             "needs-subprocess", "needs-unwind", "ignore-backends: gcc", "no-prefer-dynamic",
@@ -111,3 +112,20 @@ def messages(fixture, artifacts, label):
                and (event["message"].get("code") or {}).get("code") == "tail_call_track_caller"
                for event in artifacts):
         raise RuntimeError(f"{label} omitted tail_call_track_caller warning")
+
+
+def cross_cases(arch, sources):
+    names = []
+    for case in CASES:
+        name, _, revision = case.partition(":")
+        source = sources["ui/" + name]
+        if b"//@ ignore-cross-compile" in source or b"//@ only-x86_64" in source:
+            continue
+        if arch == "riscv64" and b"//@ ignore-riscv64" in source:
+            continue
+        if revision:
+            if arch != "aarch64" or b"[aarch64] only-aarch64" not in source:
+                continue
+            case = name + ":aarch64"
+        names.append(case)
+    return names

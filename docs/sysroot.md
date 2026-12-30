@@ -231,6 +231,37 @@ python3 tools/test-cross-aux.py "$plugin" "$RUSTLE_HOST_ARCHIVE" --arch riscv64 
 Run all eight indices for the full sharded selection. For a single test
 use `--case proc-macro/custom-attr-only-one-derive.rs` instead of a shard.
 
+Two other suites use the same cross-target Cargo runner. Select
+`--suite results` for 32 programs with upstream output expectations, or
+`--suite revisions` for 220 configurations with per-revision editions,
+compiler flags and checks. Four SIGPIPE configurations explicitly ignore
+cross-compilation. Use `--case path/to/test.rs:revision` for one revision.
+
+For drivers that require native process creation, signal handling or
+backtraces, stage the ELF suite and run it on the target Linux kernel.
+A full-system emulator also works. The script compares exit status, stdout
+and stderr. It normalizes OS thread numbers in panic messages and checks
+both child stack-overflow diagnostics. The suite selects 17 AArch64 and
+14 RV64 tests, respecting the upstream target and cross-compilation guards.
+
+```bash
+python3 tools/test-cross-aux.py "$plugin" "$RUSTLE_HOST_ARCHIVE" --arch aarch64 --stage-elf elf-arm64
+# Copy the directory to the target, then run
+./elf-arm64/run.sh
+```
+
+For upstream build-pass tests, compile with the plugin and the stock
+compiler, then inspect the ELF entry point or the relocatable code in the
+rlib. These tests never execute the programs. Seven x86-only tests are
+excluded. AArch64 has 189 tests, including 12 libraries. RV64 has 188,
+including 11 libraries. The omitted naked-function library contains only
+x86-64 and AArch64 functions, so it emits no RV64 code.
+
+```bash
+python3 tools/rust-ui-build.py "$plugin" "$RUSTLE_HOST_ARCHIVE" --arch aarch64
+python3 tools/rust-ui-build.py "$plugin" "$RUSTLE_HOST_ARCHIVE" --arch riscv64 --shard 1 8
+```
+
 Use `--additional` for a separate scan of standalone run-pass sources.
 The scanner reports how many files it excludes for unsupported directives,
 external source dependencies, known helper modules and existing coverage.
