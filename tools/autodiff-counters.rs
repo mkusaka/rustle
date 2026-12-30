@@ -152,6 +152,7 @@ pub(super) fn assert_update<'tcx>(
     predicates: &[Option<Value>],
     term: &Terminator<'tcx>,
     success: Block,
+    pending: Option<(CPlace<'tcx>, Value)>,
 ) {
     let TerminatorKind::Assert { cond, expected, msg, unwind, .. } = &term.kind else {
         unreachable!()
@@ -184,6 +185,9 @@ pub(super) fn assert_update<'tcx>(
     let (yes, no) = if *expected { (success, failure) } else { (failure, success) };
     fx.bcx.ins().brif(flag, yes, &[], no, &[]);
     fx.bcx.switch_to_block(failure);
+    if let Some((place, value)) = pending {
+        place.write_cvalue(fx, CValue::by_val(value, place.layout()));
+    }
     // The primal's source scope indices are not valid in the wrapper.
     let location = fx.get_caller_location(SourceInfo::outermost(span)).load_scalar(fx);
     crate::base::codegen_panic_inner(fx, msg.panic_function(), &[location], *unwind, span);

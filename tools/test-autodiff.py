@@ -2466,6 +2466,25 @@ fn f(x: f64) -> f64 { recurse(x) }
 fn main() { black_box(df(black_box(2.), 1.)); }
 """
 INTEGER_OPS = HEADER + """
+#[autodiff_forward(jadvance, Dual, Const, Dual)]
+#[autodiff_reverse(radvance, Duplicated, Const, Active)]
+fn advance(x: &mut f32, mut n: u8) -> f32 {
+    while n > 0 { *x *= 2.; n -= 1; }
+    *x + 1.
+}
+
+#[autodiff_forward(jafter, Dual, Const, Dual)]
+fn after(x: &mut f32, n: u8) -> f32 {
+    *x *= 2.;
+    *x + (n + 1) as f32
+}
+
+#[autodiff_reverse(rrollover, Duplicated, Const, Active)]
+fn rollover(x: &mut f32, mut n: u8) -> f32 {
+    while n != 0 { *x *= 2.; n += 1; }
+    *x
+}
+
 #[autodiff_forward(jgate, Dual, Const, Dual)]
 #[autodiff_reverse(rgate, Active, Const, Active)]
 fn gate(x: f64, flag: bool) -> f64 {
@@ -2534,6 +2553,16 @@ fn loop_mul(x: f32, mut factor: i8, mut n: u32) -> f32 {
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
+        Some("after") => {
+            let (mut x, mut dx) = (2., 3.);
+            assert_eq!(jafter(&mut x, &mut dx, black_box(255)), (4., 6.));
+            assert_eq!((x, dx), (4., 6.));
+        }
+        Some("rollover") => {
+            let (mut x, mut dx) = (2., 3.);
+            assert_eq!(rrollover(&mut x, &mut dx, black_box(255), 4.), 4.);
+            assert_eq!((x, dx), (4., 14.));
+        }
         Some("neg") => assert_eq!(dneg(2., 3., black_box(i16::MIN)), (-65536., -98304.)),
         Some("loop-neg") => assert_eq!(rflip(2., black_box(i8::MIN), 1, 3.), (-256., -384.)),
         Some("shl") => assert_eq!(dshift(2., 3., 7, black_box(8)), (14., 21.)),
@@ -2544,6 +2573,12 @@ fn main() {
         Some("mul") => assert_eq!(dmul(2., black_box(i64::MAX), 3.), (-4., -6.)),
         Some("loop") => assert_eq!(dloop_mul(2., 3., black_box(64), 1), (-256., -384.)),
         _ => {
+            let (mut x, mut dx) = (2., 3.);
+            assert_eq!(jadvance(&mut x, &mut dx, black_box(3)), (17., 24.));
+            assert_eq!((x, dx), (16., 24.));
+            let (mut x, mut dx) = (2., 3.);
+            assert_eq!(radvance(&mut x, &mut dx, black_box(3), 4.), 17.);
+            assert_eq!((x, dx), (16., 56.));
             assert_eq!(dloop_mul(2., 3., black_box(-3), 2), (-24., -36.));
             assert_eq!(jgate(2., 3., black_box(true)), (4., 6.));
             assert_eq!(rgate(-2., black_box(false), 3.), (0., 0.));
@@ -2859,6 +2894,7 @@ with tempfile.TemporaryDirectory() as directory:
                     raise SystemExit(f"Autodiff integer compilation failed for {flags}")
                 for case, verb in (("normal", None), ("add", "add"), ("sub", "subtract"),
                                    ("mul", "multiply"), ("loop", "multiply"),
+                                   ("after", "add"), ("rollover", "add"),
                                    ("neg", "negate"), ("loop-neg", "negate"),
                                    ("shl", "shift left"), ("shr", "shift right"), ("loop-shr", "shift right")):
                     run = subprocess.run([exe, case], cwd=directory, env=env, timeout=15, capture_output=True)

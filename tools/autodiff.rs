@@ -2737,7 +2737,9 @@ fn evaluate<'tcx>(
                 if counters::integer_assertion(msg) =>
             {
                 let success = fx.bcx.create_block();
-                counters::assert_update(fx, body, &[], &predicates, body.basic_blocks[block].terminator(), success);
+                let pending = pending_store(expansion, &locals, output);
+                counters::assert_update(fx, body, &[], &predicates, body.basic_blocks[block].terminator(),
+                                        success, pending);
                 fx.bcx.switch_to_block(success);
                 block = *target;
             }
@@ -3165,11 +3167,13 @@ pub(super) fn differentiate<'tcx>(
         if destination.is_none() {
             fail("expected one mutable output reference");
         }
-    } else if body.basic_blocks.iter().all(|bb| matches!(bb.terminator().kind,
-        TerminatorKind::Return | TerminatorKind::Goto { .. } | TerminatorKind::SwitchInt { .. }))
-    {
-        // Keep one exclusive scalar in SSA until normal return. Calls and
-        // assertions could expose an intermediate store on an unwind.
+    } else if body.basic_blocks.iter().all(|bb| match &bb.terminator().kind {
+        TerminatorKind::Return | TerminatorKind::Goto { .. } | TerminatorKind::SwitchInt { .. } => true,
+        TerminatorKind::Assert { msg, .. } => counters::integer_assertion(msg),
+        _ => false,
+    }) {
+        // Keep one exclusive scalar in SSA until normal return or a
+        // checked integer operation fails. Calls may observe earlier stores.
         destination = body.args_iter().find(|&arg| {
             matches!(*body.local_decls[arg].ty.kind(), ty::Ref(_, target, m)
                 if target == ty && m.is_mut())
@@ -3266,7 +3270,7 @@ pub(super) fn differentiate<'tcx>(
     let has_refs = body.args_iter().any(|arg| value_record(body.local_decls[arg].ty) || matches!(body.local_decls[arg].ty.kind(), ty::Ref(..) | ty::RawPtr(..)));
     let mut dims = Vec::new();
     // The sole mutable scalar is represented by a loop-carried local.
-    // The destination check excludes calls, assertions and other references.
+    // The destination check excludes calls and other references.
     let scalar_update = !stored && destination.is_some();
     if has_refs && !scalar_update && rustc_data_structures::graph::is_cyclic(&body.basic_blocks) {
         let input = body.args_iter().next().unwrap();
@@ -3615,6 +3619,18 @@ struct Output<'tcx> {
     directions: Vec<Vec<Value>>,
     forward_memory: Vec<CPlace<'tcx>>,
     keep_primal: bool,
+}
+
+// Preserve completed writes if a later integer operation panics. The
+// derivative/shadow is only defined and committed on normal return.
+fn pending_store<'tcx>(
+    expansion: &Expansion, locals: &[Option<ScalarValue>], output: Option<&Output<'tcx>>,
+) -> Option<(CPlace<'tcx>, Value)> {
+    if expansion.active.len() != 1 { return None; }
+    let dst = expansion.destination?;
+    let output = output?;
+    let place = output.memory.map(|m| m.0).or_else(|| output.forward_memory.first().copied())?;
+    Some((place, locals[dst.index()]?.0))
 }
 
 fn emit_result<'tcx>(
