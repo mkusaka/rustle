@@ -12,7 +12,7 @@ HEADER = """
 use core::autodiff::*;
 use std::hint::black_box;
 """
-POSITIVE = "#![feature(core_intrinsics)]\n#![allow(internal_features)]\n" + HEADER + """
+POSITIVE = "#![feature(core_intrinsics, f16, f128)]\n#![allow(internal_features)]\n" + HEADER + """
 // Same read-only reference patterns as upstream autodiff/type-trees/
 // type-analysis/{ref,mut_ref}, with additional nonzero shadow cases.
 #[autodiff_reverse(dshared, Duplicated, Active)]
@@ -681,7 +681,40 @@ fn boxed(x: &Box<f64>, active: bool) -> f64 {
     if active { **x * **x } else { 7. }
 }
 
+#[repr(C)]
+struct Packet<T: ?Sized> { bias: f32, data: T }
+
+#[autodiff_forward(dpacket, Dual, Dual)]
+#[autodiff_reverse(rpacket, Duplicated, Active)]
+fn packet(p: &Packet<[f32]>) -> f32 { p.bias + p.data.iter().sum::<f32>() }
+
+#[autodiff_reverse(runits, Duplicated, Active)]
+fn units(xs: &[()]) -> f64 { xs.len() as f64 }
+
+#[autodiff_reverse(rhalf, Duplicated, Duplicated, Active)]
+fn half(a: &f16, b: &f16) -> f16 { *a * *a - *a / *b + -*b }
+
+#[autodiff_reverse(dquad, Duplicated, Active)]
+fn quad(a: &f128) -> f128 { *a * *a }
+
 fn main() {
+    let (mut da, mut db) = (1.0_f16, 3.0_f16);
+    assert!(rhalf(&3., &mut da, &2., &mut db, 4.) == 5.5);
+    assert!(da == 23. && db == 2.);
+    let x = black_box(1.0_f128 + f128::EPSILON);
+    let mut dx = 0.0_f128;
+    assert!(dquad(&x, &mut dx, 1.) == x * x);
+    assert!(dx == 2. * x && dx > 2.);
+    let packet = Packet { bias: 2., data: [1., -2., 4.] };
+    let mut shadow = Packet { bias: 4., data: [1., 2., 3.] };
+    assert_eq!(dpacket(&packet, &shadow), (5., 10.));
+    assert_eq!(rpacket(&packet, &mut shadow, -3.), 5.);
+    assert_eq!((shadow.bias, shadow.data), (1., [-2., -1., 0.]));
+    let empty = Packet { bias: 9., data: [] };
+    let mut de = Packet { bias: 1., data: [] };
+    assert_eq!(rpacket(&empty, &mut de, 2.), 9.);
+    assert_eq!(de.bias, 3.);
+    assert_eq!(runits(&[(); 17], &mut [(); 17], f64::NAN), 17.);
     let primal = Box::new(-3.);
     let mut grad = Box::new(1.);
     assert_eq!(dboxed(&primal, &mut grad, black_box(true), 2.), 9.);
@@ -1040,6 +1073,24 @@ fn main() {
     assert_eq!(dbias(black_box(4.), 1., 3.), (3., 0.));
 }
 """
+QUAD_REMAINDER = "#![feature(f128)]\n" + HEADER + """
+#[autodiff_reverse(df, Duplicated, Active)]
+fn f(a: &f128) -> f128 { *a % 2.0 }
+fn main() { black_box(df(&3., &mut 0., 1.)); }
+"""
+
+HEADER_PRODUCT = HEADER + """
+#[repr(C)]
+struct Packet<T: ?Sized> { bias: f32, data: T }
+#[autodiff_reverse(df, Duplicated, Active)]
+fn f(p: &Packet<[f32]>) -> f32 { p.bias * p.data.iter().sum::<f32>() }
+fn main() {
+    let p = Packet { bias: 2., data: [1., 3.] };
+    let mut shadow = Packet { bias: 0., data: [0.; 2] };
+    black_box(df(&p, &mut shadow, 1.));
+}
+"""
+
 BOX_WRITE = HEADER + """
 #[autodiff_reverse(df, Duplicated, Active)]
 fn f(p: &mut Box<f32>) -> f32 { **p = 2.; **p }
@@ -1383,6 +1434,7 @@ with tempfile.TemporaryDirectory() as directory:
         for case in ("memcpy-typetree/memcpy.rs", "slice-typetree/test.rs", "array-typetree/test.rs", "tuple-typetree/test.rs",
                      "struct-typetree/test.rs", "mixed-struct-typetree/test.rs",
                      "recursion-typetree/test.rs", "nott-flag/test.rs",
+                     "scalar-types/f16-typetree/test.rs", "scalar-types/f128-typetree/test.rs",
                      "scalar-types/f32-typetree/test.rs", "scalar-types/f64-typetree/test.rs",
                      "type-analysis/const_pointer/const_pointer.rs",
                      "type-analysis/mut_pointer/mut_pointer.rs",
@@ -1405,6 +1457,17 @@ with tempfile.TemporaryDirectory() as directory:
                 if built.returncode or subprocess.run([exe], cwd=directory, env=env,
                                                       capture_output=True, timeout=15).returncode:
                     raise SystemExit(f"Autodiff type-tree failure in {case} at level {opt}")
+
+        # This upstream fixture is a library without a main function.
+        source = (upstream / "slice-dst-typetree/test.rs").read_bytes()
+        for opt in ("0", "3"):
+            obj = Path(directory) / f"dst-{opt}.o"
+            built = subprocess.run([compiler, f"-Zcodegen-backend={backend}", "--edition=2021",
+                                    "--crate-name=dst", enable, "-Copt-level=" + opt,
+                                    "--emit=obj", "-o", obj.name, "-"], cwd=directory, input=source,
+                                   env=env, capture_output=True, timeout=60)
+            if built.returncode or not obj.is_file():
+                raise SystemExit(f"Autodiff DST compilation failure at level {opt}")
 
         # Compile the upstream rlib sources without linker-plugin LTO.
         # At O3 rustc inlines the derivative wrapper into the downstream
@@ -1433,7 +1496,7 @@ with tempfile.TemporaryDirectory() as directory:
                 raise SystemExit(f"Incorrect cross-crate autodiff result at level {opt}")
 
     for opt in ("0", "3"):
-        for name, source in (("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array control", ARRAY_CONTROL), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
+        for name, source in (("quad remainder", QUAD_REMAINDER), ("header product", HEADER_PRODUCT), ("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array control", ARRAY_CONTROL), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
                              ("mutating copy", MUTATING_COPY)):
             result = subprocess.run([*cmd, enable, "-Copt-level=" + opt, "--emit=obj", "-"],
                                     env=env, cwd=directory, text=True, input=source, capture_output=True)

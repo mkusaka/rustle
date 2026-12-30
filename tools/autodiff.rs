@@ -84,6 +84,32 @@ enum Weight {
     Selected { enabled: Value, zero: Value },
 }
 
+// Use the same half/quad conversions and runtime operations as ordinary
+// Rust arithmetic, including the rounding of intermediate derivatives.
+fn arithmetic(fx: &mut FunctionCx<'_, '_, '_>, op: BinOp, a: Value, b: Value) -> Value {
+    let format = match fx.bcx.func.dfg.value_type(a) {
+        types::F16 => FloatTy::F16,
+        types::F128 => FloatTy::F128,
+        _ => return match op {
+            BinOp::Add => fx.bcx.ins().fadd(a, b),
+            BinOp::Sub => fx.bcx.ins().fsub(a, b),
+            BinOp::Mul => fx.bcx.ins().fmul(a, b),
+            BinOp::Div => fx.bcx.ins().fdiv(a, b),
+            _ => unreachable!(),
+        },
+    };
+    let layout = fx.layout_of(Ty::new_float(fx.tcx, format));
+    crate::num::codegen_binop(fx, op, CValue::by_val(a, layout), CValue::by_val(b, layout)).load_scalar(fx)
+}
+
+fn negate_float(fx: &mut FunctionCx<'_, '_, '_>, value: Value) -> Value {
+    match fx.bcx.func.dfg.value_type(value) {
+        types::F16 => crate::codegen_f16_f128::neg_f16(fx, value),
+        types::F128 => crate::codegen_f16_f128::neg_f128(fx, value),
+        _ => fx.bcx.ins().fneg(value),
+    }
+}
+
 impl Weight {
     fn gate(self) -> Option<(Value, Value)> {
         match self {
@@ -96,12 +122,12 @@ impl Weight {
     fn apply(self, fx: &mut FunctionCx<'_, '_, '_>, d: Value) -> Value {
         match self {
             Self::Unit => d,
-            Self::Neg => fx.bcx.ins().fneg(d),
-            Self::Product(v) => fx.bcx.ins().fmul(d, v),
+            Self::Neg => negate_float(fx, d),
+            Self::Product(v) => arithmetic(fx, BinOp::Mul, d, v),
             Self::Power { factor, .. } => fx.bcx.ins().fmul(d, factor),
             Self::Selected { .. } => d,
             Self::CopySign { negate } => {
-                let negative = fx.bcx.ins().fneg(d);
+                let negative = negate_float(fx, d);
                 fx.bcx.ins().select(negate, negative, d)
             }
             Self::Logarithm { x, factor } => {
@@ -111,8 +137,8 @@ impl Weight {
                 fx.bcx.ins().fmul(ratio, factor)
             }
             Self::NegativeProduct(v) => {
-                let product = fx.bcx.ins().fmul(d, v);
-                fx.bcx.ins().fneg(product)
+                let product = arithmetic(fx, BinOp::Mul, d, v);
+                negate_float(fx, product)
             }
         }
     }
@@ -163,7 +189,7 @@ impl Differential {
 
     fn divide(self, fx: &mut FunctionCx<'_, '_, '_>, divisor: Option<Value>) -> Self {
         match divisor {
-            Some(v) => Self { value: fx.bcx.ins().fdiv(self.value, v), ..self },
+            Some(v) => Self { value: arithmetic(fx, BinOp::Div, self.value, v), ..self },
             None => self,
         }
     }
@@ -181,7 +207,7 @@ impl Differential {
             *dst = Some(self);
             return;
         };
-        let mut value = fx.bcx.ins().fadd(old.value, self.value);
+        let mut value = arithmetic(fx, BinOp::Add, old.value, self.value);
         if let Some((enabled, _)) = self.gate {
             value = fx.bcx.ins().select(enabled, value, old.value);
         }
@@ -267,9 +293,9 @@ fn binary(
 ) -> Option<ScalarValue> {
     use Weight::*;
     Some(match op {
-        BinOp::Add => graph.record(fx.bcx.ins().fadd(a.0, b.0), a.edge(Unit), b.edge(Unit), None),
-        BinOp::Sub => graph.record(fx.bcx.ins().fsub(a.0, b.0), a.edge(Unit), b.edge(Neg), None),
-        BinOp::Mul => graph.record(fx.bcx.ins().fmul(a.0, b.0), a.edge(Product(b.0)), b.edge(Product(a.0)), None),
+        BinOp::Add => graph.record(arithmetic(fx, BinOp::Add, a.0, b.0), a.edge(Unit), b.edge(Unit), None),
+        BinOp::Sub => graph.record(arithmetic(fx, BinOp::Sub, a.0, b.0), a.edge(Unit), b.edge(Neg), None),
+        BinOp::Mul => graph.record(arithmetic(fx, BinOp::Mul, a.0, b.0), a.edge(Product(b.0)), b.edge(Product(a.0)), None),
         BinOp::Rem => {
             let ty = fx.bcx.func.dfg.value_type(a.0);
             let name = if ty == types::F32 { "fmodf" } else { "fmod" };
@@ -286,7 +312,7 @@ fn binary(
             graph.record(r, a.edge(Unit), divisor, None)
         }
         BinOp::Div => {
-            let q = fx.bcx.ins().fdiv(a.0, b.0);
+            let q = arithmetic(fx, BinOp::Div, a.0, b.0);
             graph.record(q, a.edge(Unit), b.edge(NegativeProduct(q)), Some(b.0))
         }
         _ => return None,
@@ -411,14 +437,27 @@ fn box_pointer<'tcx>(body: &Body<'tcx>, local: mir::Local, ty: Ty<'tcx>) -> Opti
     box_load(body, load, ty)
 }
 
+fn slice_header<'tcx>(tcx: TyCtxt<'tcx>, target: Ty<'tcx>, ty: Ty<'tcx>) -> bool {
+    let ty::Adt(def, _) = *target.kind() else { return false };
+    if !def.is_struct() || def.repr().pack.is_some() || def.repr().simd()
+        || def.non_enum_variant().fields.len() != 2
+    {
+        return false;
+    }
+    let cx = crate::FullyMonomorphizedLayoutCx(tcx);
+    let layout = cx.layout_of(target);
+    !layout.is_sized() && layout.field(&cx, 0).ty == ty
+        && matches!(*layout.field(&cx, 1).ty.kind(), ty::Slice(t) if t == ty)
+}
+
 fn reference_input<'tcx>(tcx: TyCtxt<'tcx>, arg: Ty<'tcx>, ty: Ty<'tcx>) -> bool {
     if let ty::RawPtr(target, _) = *arg.kind() {
         return target == ty;
     }
     let ty::Ref(_, target, _) = *arg.kind() else { return false };
-    if scalar_box(target, ty) { return true; }
+    if scalar_box(target, ty) || slice_header(tcx, target, ty) { return true; }
     match *target.kind() {
-        ty::Slice(elem) => elem == ty,
+        ty::Slice(elem) => elem == ty || elem.is_unit(),
         ty::Tuple(fields) => (1..=32).contains(&fields.len())
             && (0..fields.len()).all(|i| fields[i] == ty || record_type(fields[i])),
         ty::Array(elem, n) if elem == ty => matches!(n.try_to_target_usize(tcx), Some(1..=128)),
@@ -520,7 +559,7 @@ fn slice_address(
 // subslice, side effect or change to the returned value must go through the
 // general MIR path instead. In optimized MIR the two core methods can both
 // be inlined, leaving an iterator constructor and a call to Iterator::fold.
-fn is_slice_sum<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> bool {
+fn is_slice_sum<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, with_header: bool) -> bool {
     if body.arg_count != 1 {
         return false;
     }
@@ -550,9 +589,25 @@ fn is_slice_sum<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> bool {
     let TerminatorKind::Call { func, args, destination, target: Some(next), .. } = &first.terminator().kind
         else { return false };
     let Some((callee, _)) = func.const_fn_def() else { return false };
+    let mut statements = first.statements.iter().filter(|s| !inert(s));
+    // For a dynamically sized record, require the exact data flow
+    // head + tail.iter().sum(). Match field indices, never field names.
+    let is_field = |p: Place<'tcx>, i| p.local == input &&
+        matches!(&p.projection[..], [PlaceElem::Deref, PlaceElem::Field(field, _)] if field.index() == i);
+    let (head, slice) = if with_header {
+        let Some(StatementKind::Assign(a)) = statements.next().map(|s| &s.kind) else { return false };
+        let Rvalue::Use(x, _) = &a.1 else { return false };
+        if !x.place().is_some_and(|p| is_field(p, 0)) || !a.0.projection.is_empty() { return false; }
+        let Some(StatementKind::Assign(b)) = statements.next().map(|s| &s.kind) else { return false };
+        let Rvalue::Ref(_, _, tail) = &b.1 else { return false };
+        if !is_field(*tail, 1) || !b.0.projection.is_empty() { return false; }
+        (Some(a.0), b.0)
+    } else {
+        (None, Place::from(input))
+    };
     let (iter, reduce) = if core_method(callee, "iter") {
-        if !first.statements.iter().all(inert) || args.len() != 1
-            || args[0].node.place() != Some(Place::from(input)) || !destination.projection.is_empty()
+        if statements.next().is_some() || args.len() != 1
+            || args[0].node.place() != Some(slice) || !destination.projection.is_empty()
         {
             return false;
         }
@@ -564,7 +619,7 @@ fn is_slice_sum<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> bool {
         let mut length = false;
         let mut pointer = false;
         let mut value = None;
-        for stmt in first.statements.iter().filter(|s| !inert(s)) {
+        for stmt in statements {
             let Some((id, method)) = outer(stmt.source_info.scope) else { return false };
             if !core_method(method, "iter") || scope.replace(id).is_some_and(|old| old != id) {
                 return false;
@@ -572,11 +627,12 @@ fn is_slice_sum<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> bool {
             let StatementKind::Assign(assign) = &stmt.kind else { return false };
             match &assign.1 {
                 Rvalue::UnaryOp(mir::UnOp::PtrMetadata, op) => {
-                    if op.place() != Some(Place::from(input)) { return false; }
+                    if op.place() != Some(slice) { return false; }
                     length = true;
                 }
                 Rvalue::RawPtr(_, p) => {
-                    if p.local != input || !matches!(&p.projection[..], [PlaceElem::Deref]) { return false; }
+                    if !(p.local == slice.local && matches!(&p.projection[..], [PlaceElem::Deref])
+                        || with_header && is_field(*p, 1)) { return false; }
                     pointer = true;
                 }
                 Rvalue::Aggregate(..) => {
@@ -594,20 +650,30 @@ fn is_slice_sum<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> bool {
     let TerminatorKind::Call { func, args, destination, target: Some(next), .. } = &term.kind
         else { return false };
     let Some((method, _)) = func.const_fn_def() else { return false };
-    if *destination != Place::from(mir::RETURN_PLACE)
+    if !destination.projection.is_empty()
         || args.first().and_then(|a| a.node.place()) != Some(iter)
     {
         return false;
     }
     let ret = &body.basic_blocks[*next];
-    ret.statements.iter().all(inert) && matches!(ret.terminator().kind, TerminatorKind::Return)
+    let mut final_ops = ret.statements.iter().filter(|s| !inert(s));
+    if let Some(head) = head {
+        let Some(StatementKind::Assign(add)) = final_ops.next().map(|s| &s.kind) else { return false };
+        let Rvalue::BinaryOp(BinOp::Add, pair) = &add.1 else { return false };
+        if add.0 != Place::from(mir::RETURN_PLACE) || pair.0.place() != Some(head)
+            || pair.1.place() != Some(*destination) { return false; }
+    } else if *destination != Place::from(mir::RETURN_PLACE) {
+        return false;
+    }
+    final_ops.next().is_none() && matches!(ret.terminator().kind, TerminatorKind::Return)
         && ((args.len() == 1 && iterator(method, "sum"))
             || (args.len() == 3 && iterator(method, "fold")
                 && outer(term.source_info.scope).is_some_and(|(_, id)| iterator(id, "sum"))))
 }
 
 fn slice_sum<'tcx>(
-    fx: &mut FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>, slices: &[(Value, Value)], output: &Output<'tcx>,
+    fx: &mut FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>, slices: &[(Value, Value)],
+    heads: &[CPlace<'tcx>], output: &Output<'tcx>,
 ) {
     let layout = fx.layout_of(ty);
     // Check the entire shadow range before writing any gradient. Report
@@ -657,6 +723,15 @@ fn slice_sum<'tcx>(
     }
     fx.bcx.ins().jump(header, &updated);
     fx.bcx.switch_to_block(done);
+    for (i, &head) in heads.iter().enumerate() {
+        let value = head.to_cvalue(fx).load_scalar(fx);
+        if i != 0 && let Some(seed) = output.seed {
+            let sum = fx.bcx.ins().fadd(value, seed);
+            head.write_cvalue(fx, CValue::by_val(sum, layout));
+        } else {
+            sums[i] = fx.bcx.ins().fadd(value, sums[i]);
+        }
+    }
     if !output.keep_primal { sums.remove(0); }
     write_result(fx, output, sums);
 }
@@ -1404,7 +1479,7 @@ fn block_effects<'tcx>(
             Rvalue::Use(x, _) => load(x),
             Rvalue::UnaryOp(UnOp::Neg, x) => {
                 let x = load(x);
-                expansion.graph.record(fx.bcx.ins().fneg(x.0), x.edge(Weight::Neg), None, None)
+                expansion.graph.record(negate_float(fx, x.0), x.edge(Weight::Neg), None, None)
             }
             Rvalue::BinaryOp(op, operands) => {
                 let a = load(&operands.0);
@@ -1479,7 +1554,7 @@ fn block_effects<'tcx>(
             // forwarding impls. Match the language traits, never method names.
             let lang = tcx.lang_items();
             if let [x] = values.as_slice() && Some(trait_id) == lang.neg_trait() {
-                expansion.graph.record(fx.bcx.ins().fneg(x.0), x.edge(Weight::Neg), None, None)
+                expansion.graph.record(negate_float(fx, x.0), x.edge(Weight::Neg), None, None)
             } else {
                 let [a, b] = values.as_slice() else { fail("unsupported scalar trait call") };
                 let op = [
@@ -1873,7 +1948,26 @@ pub(super) fn differentiate<'tcx>(
             fail("expected one mutable output reference");
         }
     }
-    if (ty != tcx.types.f32 && ty != tcx.types.f64)
+    let extended = matches!(*ty.kind(), ty::Float(FloatTy::F16 | FloatTy::F128));
+    if extended {
+        // Other paths (math intrinsics, loops and dynamic indexing) still
+        // require native f32/f64 operations. Reject them before emitting IR.
+        let first = &body.basic_blocks[mir::START_BLOCK];
+        if !reverse || stored || duplicated != body.arg_count
+            || !body.args_iter().all(|arg| matches!(*body.local_decls[arg].ty.kind(), ty::Ref(_, t, _) if t == ty))
+            || !matches!(first.terminator().kind, TerminatorKind::Return)
+            || first.statements.iter().any(|s| match &s.kind {
+                StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => false,
+                StatementKind::Assign(a) => body.local_decls[a.0.local].ty != ty || !matches!(&a.1,
+                    Rvalue::Use(..) | Rvalue::UnaryOp(UnOp::Neg, _)
+                    | Rvalue::BinaryOp(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, _)),
+                _ => true,
+            })
+        {
+            fail("expected straight-line f16 or f128 arithmetic on Duplicated inputs");
+        }
+    }
+    if (!extended && ty != tcx.types.f32 && ty != tcx.types.f64)
         || body.arg_count != attrs.input_activity.len()
         || body.args_iter().zip(attrs.input_activity.iter()).any(|(arg, activity)| {
             let arg_ty = body.local_decls[arg].ty;
@@ -1980,8 +2074,24 @@ pub(super) fn differentiate<'tcx>(
     let mut gradients = Vec::with_capacity(active_count);
     let mut shadows = Vec::with_capacity(duplicated);
     let mut memory = None;
+    let mut heads = Vec::new();
     let mut directions = vec![Vec::new(); if reverse { 0 } else { width }];
     for (arg, activity) in body.args_iter().zip(attrs.input_activity.iter()) {
+        if let ty::Ref(_, target, _) = *body.local_decls[arg].ty.kind()
+            && slice_header(tcx, target, ty)
+        {
+            if !is_slice_sum(tcx, body, true) { fail("unsupported slice header operation"); }
+            let slots = &mut expansion.ref_fields[arg.index()].slices;
+            for _ in 0..=width {
+                let (ptr, len) = next(fx).load_scalar_pair(fx);
+                let place = CPlace::for_ptr_with_extra(Pointer::new(ptr), len, fx.layout_of(target));
+                heads.push(place.place_field(fx, FieldIdx::from_usize(0)));
+                let (tail, n) = place.place_field(fx, FieldIdx::from_usize(1)).to_ptr_unsized();
+                slots.push((tail.get_addr(fx), n));
+            }
+            inputs.push(ScalarValue(slots[0].0, None));
+            continue;
+        }
         if matches!(*body.local_decls[arg].ty.kind(), ty::Ref(_, target, _) if matches!(target.kind(), ty::Slice(_))) {
             let slots = &mut expansion.ref_fields[arg.index()].slices;
             for _ in 0..=width {
@@ -2130,9 +2240,9 @@ pub(super) fn differentiate<'tcx>(
         return;
     }
     if body.arg_count == 1 && has_refs && !expansion.ref_fields[1].slices.is_empty()
-        && is_slice_sum(tcx, body)
+        && (!heads.is_empty() || is_slice_sum(tcx, body, false))
     {
-        slice_sum(fx, ty, &expansion.ref_fields[1].slices, &output);
+        slice_sum(fx, ty, &expansion.ref_fields[1].slices, &heads, &output);
         return;
     }
     let _ = evaluate(fx, def, ty, inputs, &mut expansion, span, Some(&output));
@@ -2181,7 +2291,7 @@ fn emit_result<'tcx>(
                 shadow.write_cvalue(fx, CValue::by_val(value, shadow.layout()));
             } else if let Some(delta) = delta {
                 let old = shadow.to_cvalue(fx).load_scalar(fx);
-                let value = fx.bcx.ins().fadd(old, delta.value);
+                let value = arithmetic(fx, BinOp::Add, old, delta.value);
                 let value = match delta.gate {
                     Some((enabled, _)) => fx.bcx.ins().select(enabled, value, old),
                     None => value,

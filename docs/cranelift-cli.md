@@ -546,6 +546,13 @@ seed last. For `#[autodiff_reverse(grad, Active, Active, Active)]` on
 omits that field. A single gradient is returned as a scalar, and multiple
 gradients are returned as a tuple.
 
+On targets supporting half and quad arithmetic, reverse mode also accepts
+straight-line `f16` or `f128` functions whose inputs are all `Duplicated`
+references of the same float type. Use explicit dereferencing, copies,
+constants, negation, addition, subtraction, multiplication and division.
+The same arithmetic lowering handles both the primal and its gradient.
+Branches, loops and math intrinsics require `f32` or `f64`.
+
 For a read-only `&f64` or `&mut f64` argument, use `Duplicated` and
 pass a mutable gradient reference immediately after the primal argument.
 For example, differentiating `fn square(x: &f64) -> f64 { *x * *x }` with
@@ -569,6 +576,13 @@ can return `a.iter().sum()` in forward or reverse mode. Every shadow must
 cover the primal length. Reverse mode adds the seed to each corresponding
 element and leaves any trailing shadow elements unchanged. Other iterator
 adapters and user-defined folds remain unsupported.
+
+A non-packed dynamically sized struct containing a float followed by a
+slice of the same float type supports `p.bias + p.data.iter().sum::<f32>()`
+(or the corresponding `f64` expression). The scalar field is added after
+the slice reduction. Its shadow receives the same reverse seed as each
+element. Unit slices also support a length cast such as `xs.len() as f64`
+without loading or writing any elements.
 Only the selected branch contributes to each gradient. Writes through
 the primal reference are rejected for these scalar-returning functions.
 
