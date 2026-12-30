@@ -32,13 +32,43 @@ change("unwind_module.rs", "        let mut product = self.module.finish();", ""
             product.object.set_macho_cpu_subtype(macho::CPU_SUBTYPE_X86_64_H.into());
         }""")
 
-# Darwin x64 alignment adapters are local relocation-free machine code.
+# Local x64 alignment adapters contain only position-independent machine code.
 change("unwind_module.rs", """        _relocs: &[ModuleReloc],
     ) -> ModuleResult<()> {
         unimplemented!()
     }""", """        _relocs: &[ModuleReloc],
     ) -> ModuleResult<()> {
-        self.module.define_function_bytes(_func_id, _alignment, _bytes, _relocs)
+        self.module.define_function_bytes(_func_id, _alignment, _bytes, _relocs)?;
+        if self.module.isa().triple().binary_format == target_lexicon::BinaryFormat::Elf {
+            self.unwind_context.add_local_x64_call(_func_id, _bytes);
+        }
+        Ok(())
     }""")
 with (src / "abi/mod.rs").open("a") as out:
     out.write("\n" + Path(__file__).with_name("darwin-call.rs").read_text())
+
+with (src / "debuginfo/unwind.rs").open("a") as out:
+    out.write("""
+impl UnwindContext {
+    // The local adapter has one of two forms. A tail jump never changes
+    // the CFA. The returning form saves RBP immediately after loading
+    // the target and restores it in LEAVE, just before RET.
+    pub(crate) fn add_local_x64_call(&mut self, id: FuncId, code: &[u8]) {
+        use gimli::{Register, write::{CallFrameInstruction as Cfi, FrameDescriptionEntry}};
+        let Some(cie) = self.cie_id else { return };
+        let size = u32::try_from(code.len()).unwrap();
+        let mut fde = FrameDescriptionEntry::new(address_for_func(id), size);
+        if code.ends_with(&[0xc9, 0xc3]) {
+            let start = if code.starts_with(&[0x4c, 0x8b, 0x9c, 0x24]) { 8 } else { 3 };
+            assert!(code[start..].starts_with(&[0x55, 0x48, 0x89, 0xe5]));
+            let push_end = start as u32 + 1;
+            fde.add_instruction(push_end, Cfi::CfaOffset(16));
+            fde.add_instruction(push_end, Cfi::Offset(Register(6), -16));
+            fde.add_instruction(push_end + 3, Cfi::CfaRegister(Register(6)));
+            fde.add_instruction(size - 1, Cfi::Cfa(Register(7), 8));
+            fde.add_instruction(size - 1, Cfi::Restore(Register(6)));
+        }
+        self.frame_table.add_fde(cie, fde);
+    }
+}
+""")

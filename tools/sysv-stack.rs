@@ -89,9 +89,9 @@ fn rustle_stack_fixes<'tcx>(
         fixes.sort_by_key(|&(index, _)| index);
     }
     let linux = tcx.sess.target.os == rustc_target::spec::Os::Linux;
-    let darwin_c = tcx.sess.target.is_like_darwin && abi.conv == CanonAbi::C;
+    let local_c = rustle_local_sysv(tcx) && abi.conv == CanonAbi::C;
     if tcx.sess.target.arch != Arch::X86_64
-        || (!linux && !darwin_c)
+        || (!linux && !local_c)
         || tcx.sess.target.pointer_width != 64
         || !matches!(
             abi.conv,
@@ -104,7 +104,7 @@ fn rustle_stack_fixes<'tcx>(
         }
         return (fixes, alignment, plan);
     }
-    if darwin_c && (adapted_register(&abi.ret) || abi.args.iter().any(adapted_register)) {
+    if local_c && (adapted_register(&abi.ret) || abi.args.iter().any(adapted_register)) {
         tcx.dcx().fatal("wide SIMD by-value ABI requires SysV AMD64");
     }
     if x87_register(&abi.ret) {

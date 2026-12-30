@@ -1,7 +1,16 @@
-// A local Mach-O adapter uses the same register contract as rustle_stack_transfer.
-// The host assembler may only understand ELF. This function needs no relocations:
+// For these x86-64 SysV targets, the host assembler need not support the
+// target file format. Emit a local adapter through the target object writer.
+fn rustle_local_sysv(tcx: TyCtxt<'_>) -> bool {
+    use rustc_target::spec::Os;
+    tcx.sess.target.is_like_darwin || matches!(tcx.sess.target.os,
+        Os::Android | Os::Dragonfly | Os::FreeBsd | Os::Fuchsia | Os::Haiku |
+        Os::Hurd | Os::Illumos | Os::NetBsd | Os::OpenBsd | Os::Redox | Os::Solaris)
+}
+
+// A local adapter uses the same register contract as rustle_stack_transfer.
+// This function needs no relocations:
 // the last private argument carries the original callee, and all jumps are local.
-fn darwin_x64_call(gp: usize, fp: usize, alignment: u64, stack: u64) -> Vec<u8> {
+fn rustle_local_x64_call(gp: usize, fp: usize, alignment: u64, stack: u64) -> Vec<u8> {
     assert!(alignment.is_power_of_two() && alignment >= 16 && stack % 8 == 0 && fp <= 8);
     let stack = i32::try_from(stack).unwrap();
     let align = i32::try_from(alignment).unwrap();

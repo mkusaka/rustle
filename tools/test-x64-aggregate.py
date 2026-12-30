@@ -18,7 +18,7 @@ VALUE = 0x76543210deadbeef
 LOW, HIGH = 0xfff8000023456789, 0x7ff8000012345678
 
 
-def fixture(align):
+def fixture(align, reduced=False):
     src = [SOURCE.decode()]
     cases = []
     for ty, members in (("Dual", "ff"), ("Mixed", "gf"), ("Reverse", "fg"),
@@ -30,6 +30,8 @@ def fixture(align):
         repr_c = f"C,align({align})" if align else "C"
         src.append(f"#[repr({repr_c})] pub struct {ty} {{ {decl} }}")
         for gp, fp in ((0,0), (3,2), (5,7), (6,7), (7,8), (7,9), (8,9)):
+            if reduced and (ty not in ("Dual", "Mixed", "Quad") or gp not in (0, 5, 7)):
+                continue
             key = f"{ty}_{gp}_{fp}"
             args = [f"g{i}:u64" for i in range(gp)] + [f"f{i}:f64" for i in range(fp)]
             sig = ",".join(args + [f"item:{ty}", "last:u64", "tail:f64"])
@@ -83,20 +85,22 @@ def compile_code(compiler, objdump, target, engine, source):
         if active is None or not line.strip() or re.fullmatch(r"[0-9a-f]+ <[^>]+>:", line):
             continue
         branch = re.fullmatch(r"\s*([0-9a-f]+):\s+X86_64_RELOC_BRANCH\s+_(\.Lfn[0-9a-f]+)", line)
+        if not branch:
+            branch = re.fullmatch(r"\s*([0-9a-f]+):\s+R_X86_64_PLT32\s+(\.Lfn[0-9a-f]+)-0x4", line)
         if branch:
             offset = int(branch[1],16) - start
             if not 0 < offset <= len(active)-4 or active[offset:offset+4] != bytes(4):
-                raise AssertionError("unexpected Mach-O branch displacement")
+                raise AssertionError("unexpected local branch displacement")
             branches.append((name, offset, branch[2]))
             continue
         relocation = re.fullmatch(
-            r"\s*([0-9a-f]+):\s+(?:R_X86_64_GOTPCREL\s+memcpy-0x4|X86_64_RELOC_GOT\s+_(memcpy|memset)@GOTPCREL)", line)
+            r"\s*([0-9a-f]+):\s+(?:R_X86_64_GOTPCREL\s+(memcpy|memset)-0x4|X86_64_RELOC_GOT\s+_(memcpy|memset)@GOTPCREL)", line)
         if relocation:
             offset = int(relocation[1],16) - start
             if not 0 <= offset <= len(active)-4 or active[offset:offset+4] != bytes(4):
                 raise AssertionError("unexpected GOT addend")
             pc = (SEND if name.startswith("send_") else READ) + offset + 4
-            got = GOT + (8 if relocation[2] == "memset" else 0)
+            got = GOT + (8 if "memset" in relocation.groups() else 0)
             active[offset:offset+4] = (got - pc).to_bytes(4, "little", signed=True)
             continue
         word = re.match(r"\s*([0-9a-f]+):\s+((?:[0-9a-f]{2}\s+)+)", line)
@@ -146,15 +150,19 @@ def execute(caller, callee, result, windows, align):
 def main(compiler, plugin):
     sysroot = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
     objdump, = (sysroot / "lib/rustlib").glob("*/bin/llvm-objdump")
-    for target in ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "x86_64-apple-darwin"):
+    extras = ("x86_64-unknown-freebsd", "x86_64-unknown-netbsd", "x86_64-unknown-openbsd",
+              "x86_64-unknown-illumos", "x86_64-unknown-dragonfly", "x86_64-pc-solaris",
+              "x86_64-linux-android", "x86_64-unknown-fuchsia", "x86_64-unknown-redox",
+              "x86_64-unknown-haiku", "x86_64-unknown-hurd-gnu")
+    for target in (*extras, "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "x86_64-apple-darwin"):
         count = 0
-        alignments = (0, 16)
+        alignments = (16, 32) if target in extras else (0, 16)
         if "windows" in target:
             alignments += (32,)
         if "apple" in target:
             alignments += (32, 64)
         for align in alignments:
-            source, cases = fixture(align)
+            source, cases = fixture(align, target in extras)
             stock = compile_code(compiler, objdump, target, "llvm", source)
             rustle = compile_code(compiler, objdump, target, plugin, source)
             for label, sender, receiver in (("control",stock,stock),("send",rustle,stock),("receive",stock,rustle)):

@@ -120,11 +120,11 @@ replace(
             let mut thunk_sig = fx.bcx.func.dfg.signatures[sig_ref].clone();
             thunk_sig.params = abi_params;
 
-            if fx.tcx.sess.target.is_like_darwin {
-                if stack_align > 16 && fn_abi.can_unwind {
+            if rustle_local_sysv(fx.tcx) {
+                if stack_align > 16 && fn_abi.can_unwind && fx.tcx.sess.target.is_like_darwin {
                     fx.tcx.dcx().span_fatal(source_info.span, "unwinding through a realigned Darwin x64 call is unsupported");
                 }
-                let bytes = darwin_x64_call(gpr, xmm, stack_align, stack);
+                let bytes = rustle_local_x64_call(gpr, xmm, stack_align, stack);
                 let id = fx.module.declare_anonymous_function(&thunk_sig).unwrap();
                 fx.module.define_function_bytes(id, 16, &bytes, &[]).unwrap();
                 return CallTarget::Direct(fx.module.declare_func_in_func(id, fx.bcx.func));

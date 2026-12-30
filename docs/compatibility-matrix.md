@@ -236,6 +236,13 @@ adapter for stack alignment above 16 bytes. The emulator checks 32-byte
 and 64-byte alignment on entry and the XMM count for variadic calls.
 Realigned calls that can unwind are rejected.
 
+The x86-64 aggregate probe also checks eleven additional LP64 SysV
+targets under emulation. On x86-64 Linux with a C++ compiler, run
+`python3 tools/test-local-x64-unwind.py "$root/bin/rustc" "$plugin"`
+to throw and catch exceptions through FreeBSD objects with realigned
+arguments. Both the register and stack placements of the callee pointer
+are checked. This uses the Linux unwinder and does not run FreeBSD.
+
 ### Standard library guide examples
 
 With rust-src installed, run the pinned compiler and its matching backend.
