@@ -13,6 +13,19 @@ MODULE = runpy.run_path(str(SCRIPT))
 
 
 class ClippyCLI(unittest.TestCase):
+    def test_clippy_query_boundaries(self):
+        query = MODULE["clippy_query"]
+        split = MODULE["split_arguments"]
+        for args, expected in (
+                (["--fix", "--help"], ["--help"]),
+                (["--offline", "-V"], ["-V"]),
+                (["-h"], ["-h"]),
+                (["--explain", "bool_comparison"], ["--explain", "bool_comparison"]),
+                (["--explain=bool_comparison"], []),
+                (["--", "--version"], []),
+                (["--", "--explain", "lint"], [])):
+            self.assertEqual(query(split("clippy", args)[0]), expected)
+
     def test_require_matching_sibling_tools(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -97,6 +110,11 @@ class ClippyCLI(unittest.TestCase):
                                           capture_output=True, text=True, timeout=90)
 
                 with self.subTest(entry=entry.name):
+                    # The parent directory deliberately has no Cargo.toml.
+                    version = subprocess.run([entry, "rustle", "clippy", "--version"], cwd=tmp,
+                                             env=env, capture_output=True, text=True, timeout=90)
+                    self.assertEqual(version.returncode, 0)
+                    self.assertTrue(version.stdout.startswith("clippy "))
                     rejected = run("-Zcodegen-backend=llvm")
                     self.assertNotEqual(rejected.returncode, 0)
                     self.assertTrue("conflicting backend" in rejected.stderr)

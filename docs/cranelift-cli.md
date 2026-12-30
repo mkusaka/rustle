@@ -387,7 +387,10 @@ tools/build-portable.sh target/lint-host target/lint-product
 ```
 
 After activation, use `cargo rustle clippy --all-targets`. A registered
-toolchain also supports `cargo +rustle clippy`. With the Ohm frontend
+toolchain also supports `cargo +rustle clippy`. To query the validated
+driver outside a workspace, use `cargo +rustle clippy --version`,
+`cargo +rustle clippy --help` or `cargo +rustle clippy --explain bool_comparison`.
+With the Ohm frontend
 and a registered Rustle compiler, use `cargo +ohm rustle clippy`.
 
 This option requires a rebuilt Cargo and host std. Before publishing the

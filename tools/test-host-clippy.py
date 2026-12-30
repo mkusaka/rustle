@@ -22,6 +22,10 @@ def smoke(host, product, root):
                CARGO_PROFILE_DEV_DEBUG="0", CARGO_INCREMENTAL="0",
                LD_LIBRARY_PATH=f"{host}/lib:{host}/lib/rustlib/{TARGET}/lib",
                LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(root / "loader"))
+    version = subprocess.run([host / "bin/cargo", "rustle", "clippy", "--version"],
+                             env=env, cwd=root, capture_output=True, timeout=90)
+    require(version.returncode == 0 and version.stdout.startswith(b"clippy "),
+            "missing staged Clippy version outside a workspace")
     (root / "src").mkdir()
     (root / "maker/src").mkdir(parents=True)
     (root / "Cargo.toml").write_text(

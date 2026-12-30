@@ -1266,7 +1266,7 @@ def bare_project(metadata, flags, *, running=False):
     return classify_bare(metadata, flags, running=running)[0]
 
 
-def dependency_feature_roots(flags, env):
+def build_roots(flags, env):
     import json
 
     # Cargo applies target cfg, dependency kinds, renames and workspace
@@ -1280,6 +1280,7 @@ def dependency_feature_roots(flags, env):
 
 
 def classify_bare(metadata, flags, *, running=False, env=None):
+    complex_selection = False
     groups = {key: set() for key in ("--package", "--exclude", "--bin", "--example")}
     args = iter(flags)
     for arg in args:
@@ -1295,15 +1296,24 @@ def classify_bare(metadata, flags, *, running=False, env=None):
             value = next(args, None)
             if value is None:
                 raise Error("missing argument to " + key)
-        if any(c in value for c in "*?[@:#/"):
-            return False, False
+        complex_selection |= any(c in value for c in "*?[@:#/")
         groups[key].add(value)
+    resolved = None
+    if complex_selection:
+        if running or not metadata.get("workspace_root"):
+            return False, False
+        if not any(t["kind"][0] in ("bin", "example") and bare_root([t["src_path"]], build_script=False)
+                   for p in metadata["packages"] for t in p["targets"]):
+            return False, False
+        resolved = build_roots(flags, env if env is not None else os.environ)
     workspace = bool({"--workspace", "--all"} & set(flags))
     bins, examples = groups["--bin"], groups["--example"]
     hosted = "--lib" in flags
     defaults = not bins and not examples and "--bins" not in flags and "--examples" not in flags and not hosted
 
     def selected(package):
+        if resolved is not None:
+            return any(unit["pkg_id"] == package["id"] for unit in resolved)
         if workspace:
             return package["name"] not in groups["--exclude"]
         if groups["--package"]:
@@ -1314,7 +1324,7 @@ def classify_bare(metadata, flags, *, running=False, env=None):
     choices = [p["default_run"] for p in members if p.get("default_run")] if running and defaults else []
     if len(choices) > 1:
         return False, False
-    roots = None
+    roots = resolved
     found = library = run_seen = False
     for p in members:
         build_script = any(t["kind"][0] == "custom-build" for t in p["targets"])
@@ -1328,14 +1338,14 @@ def classify_bare(metadata, flags, *, running=False, env=None):
                 named, aggregate = target.get("name") in examples, "--examples" in flags
             else:
                 continue
-            if not named and not aggregate:
+            if resolved is None and not named and not aggregate:
                 continue
-            if not named and not running:
-                if not any("/" in f for f in target.get("required-features", [])):
+            if resolved is not None or (not named and not running):
+                if resolved is None and not any("/" in f for f in target.get("required-features", [])):
                     active = enabled_bin(flags, p, target)
                 else:
                     if roots is None:
-                        roots = dependency_feature_roots(flags, env if env is not None else os.environ)
+                        roots = build_roots(flags, env if env is not None else os.environ)
                     active = any(unit["pkg_id"] == p["id"] and all(
                         unit["target"][k] == target[k] for k in ("kind", "name", "src_path"))
                         for unit in roots)
@@ -1466,6 +1476,17 @@ class ProfileRegistry:
             self.inputs = current
             self.generation += 1
         return self.generation
+
+
+def clippy_query(flags):
+    # Never forward build options such as --fix to an informational command.
+    # The caller already split off rustc/lint arguments following --.
+    for index, flag in enumerate(flags):
+        if flag in ("-h", "--help", "-V", "--version"):
+            return [flag]
+        if flag == "--explain" and index + 1 < len(flags) and not flags[index + 1].startswith("-"):
+            return [flag, flags[index + 1]]
+    return []
 
 
 def clippy_tools(env, key):
@@ -1741,6 +1762,10 @@ def plan(command, args, env, watch_inputs=None):
         key = hashlib.sha256((key + selection).encode()).hexdigest()[:20]
     if command == "clippy":
         clippy, key = clippy_tools(env, key)
+        # Keep the same verified sibling tools outside a Cargo workspace.
+        if query := clippy_query(flags):
+            env["CARGO"] = env.get("CARGO") or "cargo"
+            return [clippy, "clippy", *query], None, None
     if command in ("rustc", "clippy"):
         check_clif_flags(tail[1:], env)
     if requested == "cranelift" and env["RUSTLE_CLIF_PANIC"] == "abort":

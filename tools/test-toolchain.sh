@@ -177,6 +177,15 @@ if RUSTLE_MODE=invalid proxy build --offline >stdout 2>mode-log; then
 fi
 grep -Fq 'unknown RUSTLE_MODE' mode-log
 if [[ -f $host/lib/rustlib/rustle-clippy.json ]]; then
+    (
+        cd "$tmp"
+        proxy clippy --version >version 2>version-log
+        grep -Eq '^clippy [0-9]' version
+        proxy clippy --help >help 2>help-log
+        grep -Fq -- '--fix' help
+        proxy clippy --explain bool_comparison >explanation 2>explanation-log
+        grep -Fq 'What it does' explanation
+    )
     proxy clippy --offline --all-targets -- -D clippy::bool_comparison >stdout 2>clippy-log
 fi
 source "$repo/tools/check-shared-std.sh"

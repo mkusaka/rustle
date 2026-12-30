@@ -412,7 +412,7 @@ fn bare_target(flags: &[String], data: &serde_json::Value) -> Result<bool> {
 // Metadata --no-deps cannot tell which dependency features are active:
 // target cfg, dependency kinds, renames and workspace unification all matter.
 // Ask the same Cargo for build roots without running a compiler or build script.
-fn dependency_feature_roots(flags: &[String]) -> Result<Vec<serde_json::Value>> {
+fn build_roots(flags: &[String]) -> Result<Vec<serde_json::Value>> {
     let output = query_cargo()?
         .args(["build", "-Zunstable-options", "--unit-graph"])
         .args(flags.iter().skip(1).filter(|f| *f != "--unit-graph"))
@@ -445,6 +445,7 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
     let mut examples = Vec::new();
     let mut all = false;
     let mut all_bins = false;
+    let mut complex = false;
     let mut args = flags.iter();
     while let Some(arg) = args.next() {
         let (key, value) = if let Some(package) = short_value(arg, 'p') {
@@ -479,15 +480,42 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
                 .ok_or_else(|| format!("missing argument to {key}"))?
                 .as_str(),
         };
-        // A glob or qualified package ID may select additional hosted targets.
-        // Leave their resolution to Cargo using the general backend.
-        if value.contains(['*', '?', '[', '@', ':', '#', '/']) {
-            return Ok(false);
-        }
+        complex |= value.contains(['*', '?', '[', '@', ':', '#', '/']);
         names.push(value);
     }
     let running = matches!(flags.first().map(String::as_str), Some("run" | "r"))
         || flags.iter().any(|arg| arg == "--run");
+    // A build can select multiple package and target patterns. Compare the
+    // exact roots, including their package IDs, to avoid a Cartesian product.
+    // Run has distinct default-run and ambiguity rules.
+    let resolved = if complex {
+        if running
+            || !matches!(
+                flags.first().map(String::as_str),
+                Some("build" | "b" | "watch")
+            )
+        {
+            return Ok(false);
+        }
+        // Hosted workspaces do not need the nightly unit graph query.
+        let possible = data["packages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|p| p["targets"].as_array().into_iter().flatten())
+            .any(|target| {
+                matches!(target["kind"][0].as_str(), Some("bin" | "example"))
+                    && target["src_path"]
+                        .as_str()
+                        .is_some_and(|s| bare_file(Path::new(s), false))
+            });
+        if !possible {
+            return Ok(false);
+        }
+        Some(build_roots(flags)?)
+    } else {
+        None
+    };
     let all_examples = flags.iter().any(|flag| flag == "--examples");
     let mut hosted = flags.iter().any(|flag| flag == "--lib");
     let defaults = bins.is_empty() && examples.is_empty() && !all_bins && !all_examples && !hosted;
@@ -496,6 +524,9 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
         .into_iter()
         .flatten()
         .filter(|p| {
+            if let Some(units) = &resolved {
+                return units.iter().any(|unit| unit["pkg_id"] == p["id"]);
+            }
             let name = p["name"].as_str().unwrap_or_default();
             if all {
                 !exclusions.contains(&name)
@@ -542,10 +573,10 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
                 Some("example") => (examples.contains(&name), all_examples),
                 _ => continue,
             };
-            if !named && !aggregate {
+            if resolved.is_none() && !named && !aggregate {
                 continue;
             }
-            if !named && !running {
+            if resolved.is_some() || (!named && !running) {
                 let qualified = target["required-features"]
                     .as_array()
                     .is_some_and(|features| {
@@ -553,17 +584,17 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
                             .iter()
                             .any(|f| f.as_str().is_some_and(|s| s.contains('/')))
                     });
-                if qualified && roots.is_none() {
-                    roots = Some(dependency_feature_roots(flags)?);
+                if resolved.is_none() && qualified && roots.is_none() {
+                    roots = Some(build_roots(flags)?);
                 }
-                let selected = match (qualified, &roots) {
-                    (true, Some(units)) => units.iter().any(|unit| {
+                let selected = match resolved.as_ref().or(roots.as_ref().filter(|_| qualified)) {
+                    Some(units) => units.iter().any(|unit| {
                         unit["pkg_id"] == p["id"]
                             && unit["target"]["kind"] == target["kind"]
                             && unit["target"]["name"] == target["name"]
                             && unit["target"]["src_path"] == target["src_path"]
                     }),
-                    _ => enabled_bin(flags, p, target),
+                    None => enabled_bin(flags, p, target),
                 };
                 if !selected {
                     continue;

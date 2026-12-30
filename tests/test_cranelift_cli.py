@@ -652,6 +652,29 @@ pub extern "C" fn boot() -> i32 { clif_app::value() }
                     run = self.invoke(command, flag, name, **env)
                     self.assertEqual(run.stdout.strip(), "ran")
 
+    def test_workspace_glob_entry_selection(self):
+        self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        (self.root / "Cargo.toml").write_text('[workspace]\nmembers=["fw","lib"]\nresolver="2"\n')
+        for name in ("fw", "lib"):
+            member = self.root / name
+            (member / "src").mkdir(parents=True)
+            (member / "Cargo.toml").write_text(
+                f'[package]\nname="board-{name}"\nversion="0.5.0"\nedition="2024"\n')
+        (self.root / "fw/src/main.rs").write_text("#![no_main]")
+        (self.root / "lib/src/lib.rs").touch()
+        for item in ("0", "1"):
+            for args, mixed in ((["-pboard-fw@0.5"], False), (["--package=*-fw"], False),
+                                (["--workspace", "--exclude", "*-lib"], False),
+                                (["--bin", "board-f*"], False), (["--package", "board-*"], True)):
+                with self.subTest(python=item, args=args):
+                    result = self.invoke("build", "-Zunstable-options", "--unit-graph", *args,
+                                         RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1",
+                                         RUSTLE_PYTHON=item, ok=False)
+                    message = ("cannot produce a Rustle entry binary" if mixed else
+                               "requires the Cranelift engine")
+                    self.assertIn(message, result.stderr)
+
     def test_dependency_gated_entry_uses_cargo_cfg(self):
         self.require_clif()
         self.env.pop("RUSTLE_MIR_ADAPTER", None)

@@ -92,6 +92,23 @@ class Discovery(unittest.TestCase):
         self.assertEqual(executed, [b"control"])
         self.assertIn("compiler produced no executable", str(report.call_args_list))
 
+    def test_no_runtime_child_failure_is_not_a_matching_result(self):
+        compare = runpy.run_path(str(Path(runner["__file__"]).with_name("test-cross-ui.py")))["compare"]
+        name = "runtime/running-with-no-runtime.rs"
+
+        def run(command, *, cwd, env, **kwargs):
+            if "case.rs" in command:
+                Path(cwd, "program").touch()
+            else:
+                self.assertEqual(env["PATH"], str(Path(cwd, "empty-path")))
+            return subprocess.CompletedProcess(command, 0, b"child failed", b"")
+
+        with patch("subprocess.check_output", return_value="sysroot"), \
+                patch("subprocess.run", side_effect=run), patch("builtins.print") as report:
+            failures = compare("candidate", "aarch64", {"ui/" + name: b"//@ run-pass\nfn main(){}"}, [name])
+        self.assertEqual(failures, ["aarch64/" + name])
+        self.assertIn("no-runtime subprocess failed", str(report.call_args_list))
+
     def test_subprocess_partition(self):
         select = runpy.run_path(str(Path(runner["__file__"]).with_name("test-cross-ui.py")))["select_process_cases"]
         files = {"ui/a.rs": b"//@ run-pass\n//@ needs-subprocess\n",

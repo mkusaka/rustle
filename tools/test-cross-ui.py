@@ -3,6 +3,7 @@ import argparse
 import os
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -54,7 +55,7 @@ def compare(plugin, arch, files, names):
     env = dict(os.environ, LD_LIBRARY_PATH=libs, RUST_BACKTRACE="0")
     prefix = env.get(f"QEMU_{arch.upper()}_LD_PREFIX", "/usr/" + arch + "-linux-gnu")
     native = os.uname().machine == arch
-    runner = [] if native else ["qemu-" + arch, "-L", prefix]
+    runner = [] if native else [shutil.which("qemu-" + arch) or "qemu-" + arch, "-L", prefix]
     linker = "gcc" if native else arch + "-linux-gnu-gcc"
     failed = []
     for name in names:
@@ -80,8 +81,15 @@ def compare(plugin, arch, files, names):
                     if not (cwd / binary).is_file():
                         print(arch, name, label, "compiler produced no executable", file=sys.stderr)
                         continue
-                    result = subprocess.run([*runner, binary], cwd=cwd, env=env, capture_output=True,
+                    # This fixture's fifth child must fail to spawn "test".
+                    # Its parent signals a failed assertion only through stdout.
+                    no_runtime = name == "runtime/running-with-no-runtime.rs"
+                    run_env = dict(env, PATH=str(cwd / "empty-path")) if no_runtime else env
+                    result = subprocess.run([*runner, binary], cwd=cwd, env=run_env, capture_output=True,
                                             timeout=60, check=True)
+                    if no_runtime and result.stdout:
+                        print(arch, name, label, "no-runtime subprocess failed", file=sys.stderr)
+                        continue
                     outputs.append((result.stdout, ui["normalize_thread_ids"](result.stderr)))
                 except subprocess.SubprocessError as error:
                     print(arch, name, label, error, file=sys.stderr)
