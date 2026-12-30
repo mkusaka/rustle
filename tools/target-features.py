@@ -203,7 +203,8 @@ replace("    fn print_version(&self) {", """
     fn print(&self, req: &rustc_session::config::PrintRequest, out: &mut String, sess: &Session) {
         if (sess.target.arch == Arch::X86_64 && sess.target.os == Os::Linux)
             || (matches!(sess.target.arch, Arch::AArch64 | Arch::RiscV64) && !rustle_softfloat(sess)
-                && matches!(req.kind, rustc_session::config::PrintKind::TargetCPUs))
+                && matches!(req.kind, rustc_session::config::PrintKind::TargetCPUs
+                    | rustc_session::config::PrintKind::TargetFeatures))
             || (rustle_elf_tls_models(&sess.opts.target_triple.to_string())
                 && matches!(req.kind, rustc_session::config::PrintKind::TlsModels))
             || (matches!(sess.opts.target_triple.to_string().as_str(),

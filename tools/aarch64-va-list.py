@@ -142,7 +142,10 @@ fn rustle_va_supported<'tcx>(
         PassMode::Direct(_) => arg.get_abi_param(tcx).iter().all(|p| {
             let ty = p.value_type;
             if tcx.sess.target.is_like_windows && ty == types::F128 {
-                return fixed && matches!(arg.layout.backend_repr, BackendRepr::Scalar(_))
+                // A one-lane binary128 SIMD argument occupies a Q register
+                // just like scalar binary128. Both must be named and fit.
+                return fixed && (matches!(arg.layout.backend_repr, BackendRepr::Scalar(_))
+                    || binary128_lanes(arg.layout) == Some(1))
                     && crate::rustle_aarch64_fp_abi(tcx.sess);
             }
             // Integer lanes narrower than a D register already use

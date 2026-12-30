@@ -53,7 +53,7 @@ inject(lib, anchor, """
     if sess.target.arch == Arch::RiscV64 {
         // C implies Zca and, with D, compressed floating-point loads/stores.
         // Disabling C alone can leave the Zca integer subset enabled.
-        for rust in ["zca", "c", "zba", "zbb", "zbc", "zbkb", "zbs", "zcb", "zfa", "zfh", "zfhmin", "zicond"] {
+        for &rust in RUSTLE_RV64_FLAGS {
             let flag = &format!("has_{}", if rust == "c" { "zcd" } else { rust });
             let enabled = sess.internal_target_features.contains(&Symbol::intern(rust))
                 && !(rust == "c" && rustle_softfloat(sess));

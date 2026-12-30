@@ -36,6 +36,8 @@ const RUSTLE_AARCH64_FLAGS: &[(&str, &str)] = &[
     ("dotprod", "has_dotprod"), ("i8mm", "has_i8mm"),
 ];
 
+const RUSTLE_AARCH64_INTRINSICS: &[&str] = &["neon", "aes", "sha2", "sha3", "crc", "rdm"];
+
 fn rustle_aarch64_features(sess: &EarlySession, defaults: &[Symbol]) -> UnordSet<Symbol> {
     // Restrict the pinned compiler's CPU defaults to supported operations.
     // rustc expands architectural revisions and applies ordered user toggles.
@@ -75,7 +77,7 @@ fn rustle_aarch64_features(sess: &EarlySession, defaults: &[Symbol]) -> UnordSet
     }
     // The backend provides dedicated lowering for these intrinsics in
     // llvm_aarch64.rs. Do not advertise whole CPU revisions or SVE.
-    ["neon", "aes", "sha2", "sha3", "crc", "rdm"].into_iter()
+    RUSTLE_AARCH64_INTRINSICS.iter().copied()
         .chain(RUSTLE_AARCH64_FLAGS.iter().map(|&(rust, _)| rust))
         .map(Symbol::intern)
         .filter(|sym| features.contains(sym))

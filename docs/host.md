@@ -519,7 +519,7 @@ done
 Expect 19 passing and five ignored cases per compiler. The eight x86 SIMD
 tests ignored in the x86-64 ppv-lite86 run are absent on these three targets.
 
-### String similarity on AArch64 and x86-64
+### String similarity on AArch64, RV64 and x86-64
 
 Compare all 107 tests and doctests in `strsim` 0.11.1, including Unicode
 strings, edit distances and floating-point similarity scores. This package
@@ -527,12 +527,12 @@ has no external dependencies.
 
 ```bash
 cargo +nightly-2026-11-13 info strsim@0.11.1
-for arch in aarch64 x86_64; do
+for arch in aarch64 riscv64 x86_64; do
   python3 tools/test-cross-crates.py "$RUSTLE_CLIF_BACKEND" "$arch" --package strsim-0.11.1
 done
 ```
 
-### Numeric conversions on AArch64 and x86-64
+### Numeric conversions on AArch64, RV64 and x86-64
 
 Cache `num-traits@0.2.19` with `cargo info` and fetch dependencies from
 the unpacked crate for the selected target. Compare the 67 unit and
@@ -541,6 +541,7 @@ This optional comparison uses `--lib --tests` and excludes doctests.
 
 ```bash
 python3 tools/test-cross-crates.py "$RUSTLE_CLIF_BACKEND" aarch64 --package num-traits-0.2.19
+python3 tools/test-cross-crates.py "$RUSTLE_CLIF_BACKEND" riscv64 --package num-traits-0.2.19
 python3 tools/test-cross-crates.py "$RUSTLE_CLIF_BACKEND" x86_64 --package num-traits-0.2.19
 ```
 
@@ -568,7 +569,14 @@ Expect 142 passing and 13 ignored cases per compiler. The runner compares
 ignored names as well as passing names. For a longer error-handling suite,
 cache `wasmtime-internal-core@50.0.0` and its dependencies, then use
 `--package wasmtime-internal-core-50.0.0` instead of `--host-suite` for
-104 passing and two ignored cases.
+104 passing and two ignored cases. This package also runs separately on
+AArch64 and RV64. The comparison includes the names of both ignored tests.
+
+```bash
+for arch in aarch64 riscv64; do
+  python3 tools/test-cross-crates.py "$RUSTLE_CLIF_BACKEND" "$arch" --package wasmtime-internal-core-50.0.0
+done
+```
 
 Two releases fail on the stock pinned nightly. The reentrant initialization
 test in once_cell 1.21.4 looks for a sibling examples directory under

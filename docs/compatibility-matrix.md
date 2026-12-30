@@ -509,11 +509,12 @@ width from 8 to 64 bits, plus binary16, binary32 and binary64 lanes.
 It also covers twelve narrower integer vector shapes. One, two or
 four lanes share a single 64-bit register, with each lane extended
 separately. Two binary16 lanes or a single binary32 lane occupy the
-low 32 bits of a SIMD register. Vectors and named scalar quads share
-the eight SIMD registers.
-Each target runs 558 LLVM controls and 1,116 mixed calls at O0 and again
-at O3. It checks that Rustle rejects unnamed vectors and any argument
-that would require a ninth SIMD register.
+low 32 bits of a SIMD register. A one-lane `f128` vector shares the
+same eight SIMD registers as scalar quads and short vectors. One-lane
+`i128` and `u128` vectors use a pair of general-purpose registers or a
+16-byte stack slot. Each target runs 651 LLVM controls and 1,302 mixed
+calls at O0 and again at O3. It checks that Rustle rejects unnamed
+vectors and any argument that would require a ninth SIMD register.
 
 Those Windows targets also accept named homogeneous records of one
 to four quads or short vectors when all members fit in SIMD registers.
@@ -546,11 +547,13 @@ The variadic SIMD probe checks named 64- and 128-bit vectors on
 GNU/Linux, musl Linux, FreeBSD, macOS and the iOS simulator. It reads
 the final vector and two unnamed scalars. With eight and nine named
 vectors, it checks signed and unsigned 8-, 16-, 32- and 64-bit lanes
-and `f16`, `f32` and `f64` lanes. It also checks one, seven and ten
-named vectors of `u8`, `u32` and `f32`. A further 84 controls check
-the 32-bit layouts of one `f32` lane and two `f16` lanes, with seven
-through thirteen named vectors. Each target runs 456 LLVM controls
-and 912 mixed calls at each of O0 and O3.
+and `f16`, `f32`, `f64` and `f128` lanes. It also checks one, seven and ten
+named vectors of `u8`, `u32` and `f32`. A further 126 controls check
+one `f32` lane and one or two `f16` lanes, with seven through thirteen
+named vectors. For one-lane `i128` and `u128` vectors, the probe checks
+both 64-bit halves and the next unnamed word after zero through ten
+integer parameters. Each target runs 576 LLVM controls and 1,152 mixed
+calls at each of O0 and O3.
 
 The same five targets also check 16-byte-aligned records without
 padding. The fields are four `f32` values,
@@ -720,6 +723,18 @@ It checks registration and mapping without using a GPU.
 then with ThinLTO and fat LTO. It checks which symbols remain in the
 executable, rejects an archive for the wrong architecture, and runs
 a C caller against a merged object containing global assembly.
+
+### ARM64 and RV64 feature queries
+
+On hard-float AArch64 and RV64, `--print=target-features` distinguishes
+Rust cfg features from options that also set a Cranelift ISA flag.
+Use `--print=cfg` to see which features are enabled. The
+[AArch64 probe](../tools/test-aarch64-feature-list.py) checks the ten
+features below plus `crt-static`. The
+[RV64 probe](../tools/test-riscv64-feature-list.py) compares names against
+the pinned compiler's Rust feature list and checks all twelve mapped
+settings with explicit toggles. A cfg entry alone does not establish
+instruction selection or intrinsic support.
 
 ### AArch64 CPU selection
 

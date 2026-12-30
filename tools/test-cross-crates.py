@@ -46,7 +46,8 @@ CASES = {**{name: (*data, 0) for name, data in PACKAGES.items()}, **HOST_PACKAGE
 
 
 def counts(name, arch):
-    if arch == "aarch64" and name in ("num-traits-0.2.19", "strsim-0.11.1"):
+    if arch in ("aarch64", "riscv64") and name in (
+            "num-traits-0.2.19", "strsim-0.11.1", "wasmtime-internal-core-50.0.0"):
         return CASES[name][1:]
     if arch == "x86_64" or name in PACKAGES:
         return CASES[name][1:]

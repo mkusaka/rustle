@@ -15,7 +15,9 @@ def vectors(windows=False):
     cases = []
     elements = ("u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f16", "f32", "f64")
     shapes = list(product(elements, (64, 128)))
-    shapes.extend((("f32", 32), ("f16", 32)))
+    shapes.extend((("f32", 32), ("f16", 32), ("f128", 128)))
+    if not windows:
+        shapes.append(("f16", 16))
     if windows:
         narrow = ((1, 8), (1, 16), (1, 32), (2, 8), (2, 16), (4, 8))
         shapes.extend((f"{sign}{bits}", n * bits) for sign, (n, bits) in product("ui", narrow))
@@ -34,13 +36,13 @@ def vectors(windows=False):
         values = [word, word ^ 0xff, TAIL]
         # Test the last register and the first spill for each lane type.
         prefix = (1, 7, 8, 9, 10) if elt in ("u8", "u32", "f32") else (8, 9)
-        if width == 32 and not windows:
+        if width <= 32 and not windows:
             # Consecutive narrow floating vectors test the stack stride.
             prefix = range(7, 14)
         if windows:
             # The Windows save area can only be walked as a contiguous
             # list when all named vectors remain in SIMD registers.
-            prefix = (1, 7, 8) if elt in ("u8", "u32", "f32") else (8,)
+            prefix = (1, 7, 8) if elt in ("u8", "u32", "f32", "f128") else (8,)
             if width < 64:
                 prefix = (1, 8)
         for gp, fp in product((0, 7, 9) if windows else (7, 9), prefix):
@@ -76,13 +78,40 @@ def vectors(windows=False):
 """)
                 keep = mask if result == ty else (1 << 64) - 1
                 cases.append((sender, recv, payload, register, expected, keep))
+    # A SIMD vector of one i128 or u128 uses a pair of GPRs. Check
+    # both halves and the next unnamed word, including odd prefixes
+    # and prefixes that force the pair onto the stack.
+    src.append("""
+#[rustc_intrinsic] pub const unsafe fn transmute<T,U>(a:T)->U;
+#[repr(C)] pub struct Pair(u64,u64);
+""")
+    for elem in ("i128", "u128"):
+        ty = f"V{elem}"
+        src.append(f"#[repr(simd)] pub struct {ty}([{elem}; 1]);")
+        for n in range(11):
+            sig = ", ".join([f"g{i}:u64" for i in range(n)] + [f"v:{ty}"])
+            args = ", ".join(["a"] * n + ["v", "c"])
+            for part, expected in enumerate((mixed["FIRST"], mixed["LAST"], mixed["SECOND"])):
+                recv = f"read_{ty}_{n}_{part}"
+                send = f"send_{ty}_{n}_{part}"
+                value = f"unsafe {{ transmute::<{ty}, Pair>(v) }}.{part}" if part < 2 else "unsafe { va_arg(&mut ap) }"
+                src.append(f"""
+#[unsafe(no_mangle)] pub unsafe extern "C" fn {send}(
+    sink:unsafe extern "C" fn({sig}, ...) -> u64, a:u64, b:u64, c:u64
+) -> u64 {{
+    let v: {ty} = unsafe {{ transmute(Pair(b, a)) }};
+    unsafe {{ sink({args}) }}
+}}
+#[unsafe(no_mangle)] pub unsafe extern "C" fn {recv}({sig}, mut ap:...) -> u64 {{ {value} }}
+""")
+                cases.append((send, recv, [], "u64", expected, (1 << 64) - 1))
     return "\n".join(src).encode(), cases
 
 
 def check_windows(compiler, plugin, target):
     reject = runpy.run_path(str(Path(__file__).with_name("test-aarch64-va-half.py")))["reject"]
-    # Include one-lane vectors, which CLIF carries as scalar F64.
-    for elt, count in (("f16", 2), ("f32", 1), ("u8", 2), ("u32", 2), ("u32", 4), ("u64", 1), ("f64", 1)):
+    # Include one-lane vectors, which CLIF carries in scalar types.
+    for elt, count in (("f16", 2), ("f32", 1), ("u8", 2), ("u32", 2), ("u32", 4), ("u64", 1), ("f64", 1), ("f128", 1)):
         prelude = "#![feature(repr_simd, simd_ffi, f128, f16)]\n" + h["PRELUDE"] + f"""
 #[repr(simd)] pub struct V([{elt}; {count}]);
 impl Copy for V {{}}

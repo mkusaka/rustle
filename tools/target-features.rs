@@ -148,6 +148,12 @@ fn rustle_base_features(sess: &EarlySession) -> Vec<&'static str> {
         .collect()
 }
 
+// Shared with the ISA setup in riscv.py. Other RV64 features can
+// affect Rust cfg without setting an independent Cranelift ISA flag.
+const RUSTLE_RV64_FLAGS: &[&str] = &[
+    "zca", "c", "zba", "zbb", "zbc", "zbkb", "zbs", "zcb", "zfa", "zfh", "zfhmin", "zicond",
+];
+
 // Use the same presets as cfg and distinguish ISA settings from features
 // that enable conditional compilation without a separate Cranelift switch.
 fn rustle_print_target(
@@ -199,12 +205,25 @@ fn rustle_print_target(
         }
         PrintKind::TargetFeatures => {
             out.push_str("Features supported by rustc for this target:\n");
+            let arch = sess.target.arch.clone();
+            let mapped = |feature: &str| match arch {
+                Arch::AArch64 => RUSTLE_AARCH64_FLAGS.iter().any(|&(name, _)| name == feature),
+                Arch::RiscV64 => RUSTLE_RV64_FLAGS.contains(&feature),
+                _ => RUSTLE_X86_FLAGS.iter().any(|&(name, _)| name == feature),
+            };
             let features: BTreeSet<_> = sess
                 .target
                 .rust_target_features()
                 .iter()
                 .filter(|(_, stability, _)| stability.toggle_allowed().is_ok())
                 .map(|&(name, _, _)| name)
+                // The pinned compiler omits this derived RISC-V cfg from
+                // its list of selectable target extensions.
+                .filter(|&name| arch != Arch::RiscV64 || name != "zkne_or_zknd")
+                // Match rustle_aarch64_features. Whole CPU revisions and
+                // unsupported extensions must stay out of the advertised set.
+                .filter(|name| arch != Arch::AArch64 || mapped(name)
+                    || RUSTLE_AARCH64_INTRINSICS.contains(name))
                 .chain(
                     rustc_target::target_features::RUSTC_SPECIFIC_FEATURES
                         .iter()
@@ -214,7 +233,7 @@ fn rustle_print_target(
             for feature in features {
                 let description = if feature == "crt-static" {
                     "Link the C runtime statically."
-                } else if RUSTLE_X86_FLAGS.iter().any(|&(name, _)| name == feature) {
+                } else if mapped(feature) {
                     "Rust cfg and Cranelift ISA setting."
                 } else {
                     "Rust cfg without a separate Cranelift ISA setting."

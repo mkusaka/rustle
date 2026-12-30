@@ -344,11 +344,18 @@ QEMU user mode for both binaries. Set `QEMU_AARCH64_LD_PREFIX` or
 On the AArch64 targets tested by the [ELF](../tools/test-aarch64-elf-registers.py)
 and [Mach-O and COFF](../tools/test-aarch64-coff-macho-registers.py) probes,
 the stock compiler passes a one-lane
-integer or pointer vector in the low bits of a SIMD register. It widens each lane
+integer vector of up to 64 bits or a one-lane pointer vector in the low
+bits of a SIMD register. It widens each lane
 of a two-lane byte or halfword vector to 32 bits, and each lane of a
 four-lane byte vector to 16 bits. Rustle uses the same locations for
 arguments and results. When the SIMD registers run out, these widened
 vectors occupy eight-byte stack slots.
+
+The [variadic probe](../tools/test-aarch64-va-simd.py) covers one-lane
+128-bit SIMD arguments. A named `i128` or `u128` vector uses a pair of
+general-purpose registers or an aligned stack slot. A named `f128`
+vector uses a SIMD register. Windows ARM64 rejects named vectors that
+would exceed the eight SIMD registers.
 
 The [cross-crate check](../tools/test-cross-simd-lanes.py) runs on
 AArch64 GNU/Linux by default. To check static musl binaries, install

@@ -28,10 +28,14 @@ pub extern "C" fn ptr() -> unsafe extern "C" fn(u64) -> u64 { c_side }
 pub extern "C" fn slot() -> *mut u64 { unsafe { &raw mut DATA[1] } }
 """
 
-CALLER = """
+PROVIDER = """
 unsigned long DATA[] = {13, 19, 21};
 unsigned long c_side(unsigned long x) { return x * 3; }
-extern unsigned long LOCAL;
+"""
+
+CALLER = """
+extern unsigned long DATA[], LOCAL;
+extern unsigned long c_side(unsigned long);
 extern unsigned long probe_read(unsigned long);
 extern unsigned long *local(void);
 extern unsigned long *slot(void);
@@ -73,6 +77,8 @@ def main(compiler, plugin):
         gcc = prefix + "gcc"
         (root / "funcs.rs").write_text(LIB)
         (root / "caller.c").write_text(CALLER)
+        (root / "provider.c").write_text(PROVIDER)
+        run(gcc, "-shared", "-fPIC", "provider.c", "-o", "libprovider.so")
         (root / "main.rs").write_text(STD)
         flags = [compiler, "--edition=2024", "--target=" + TARGET, "-Cpanic=abort",
                  "-O", "-Ccodegen-units=1", "-Clinker=" + gcc, "-Clink-arg=-fuse-ld=bfd"]
@@ -98,10 +104,15 @@ def main(compiler, plugin):
                     if backend != "llvm":
                         run(prefix + "as", "funcs.s", "-o", "replay.o")
                         objects.append("replay.o")
+                    link = [gcc, "-fuse-ld=bfd", "-no-pie" if static else "-pie", "-Wl,-z,text", "caller.c"]
                     for obj in objects:
-                        run(gcc, "-fuse-ld=bfd", "-no-pie" if static else "-pie", "-Wl,-z,text",
-                            "caller.c", obj, "-o", "app")
+                        run(*link, obj, "provider.c", "-o", "app")
                         run(*runner, "./app")
+                        if static:
+                            # Static relocation also applies to non-PIE programs
+                            # with a dynamic loader and external data symbols.
+                            run(*link, obj, "-L.", "-lprovider", "-Wl,-rpath,$ORIGIN", "-o", "app")
+                            run(*runner, "./app")
             print(f"{TARGET} {'LLVM' if backend == 'llvm' else 'Rustle'} ELF address pairs passed", flush=True)
 
         for name, expected in (
