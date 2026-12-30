@@ -324,8 +324,14 @@ fn xray_mode(setting: &str, filters: bool, exits: bool, skip_entry: bool, select
 // members. Permit only its fixed, read-only query for other built-in targets.
 // Compilation and any extra arguments still require a supported platform.
 fn cargo_target_info(flags: &[String], target: &str) -> bool {
-    !target.is_empty()
-        && target
+    // ARMv8-M encodes its profile in the architecture component.
+    // Keep path separators and custom target extensions out of probes.
+    let suffix = target
+        .strip_prefix("thumbv8m.main-")
+        .or_else(|| target.strip_prefix("thumbv8m.base-"))
+        .unwrap_or(target);
+    !suffix.is_empty()
+        && suffix
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
         && flags.iter().map(String::as_str).eq([
@@ -1482,8 +1488,26 @@ mod tests {
             assert!(super::check_flags(&flags, false, "").is_err());
             flags.pop();
         }
-        flags[5] = "custom.json".to_owned();
-        assert!(super::check_flags(&flags, false, "").is_err());
+        for profile in ["base", "main"] {
+            for system in ["none", "nuttx"] {
+                for abi in ["eabi", "eabihf"] {
+                    if profile == "base" && abi == "eabihf" {
+                        continue;
+                    }
+                    flags[5] = format!("thumbv8m.{profile}-{system}-{abi}");
+                    assert!(super::check_flags(&flags, false, "").is_ok());
+                }
+            }
+        }
+        for target in [
+            "custom.json",
+            "thumbv8m.main-custom.json",
+            "thumbv8m.base-../x",
+            "arm.fake-none",
+        ] {
+            flags[5] = target.to_owned();
+            assert!(super::check_flags(&flags, false, "").is_err());
+        }
     }
 
     #[test]

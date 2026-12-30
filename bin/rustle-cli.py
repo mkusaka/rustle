@@ -979,7 +979,8 @@ def supported_xray(setting, filters, exits, skip_entry, select):
 def cargo_target_info(flags, target):
     # Cargo probes even unselected per-package platforms. No custom
     # targets or extra compiler arguments belong in this read-only query.
-    return re.fullmatch(r"[A-Za-z0-9_-]+", target) and list(flags) == [
+    # ARMv8-M encodes its profile in the architecture component.
+    return re.fullmatch(r"(?:thumbv8m\.(?:main|base)-)?[A-Za-z0-9_-]+", target) and list(flags) == [
         "-", "--crate-name", "___", "--print=file-names", "--target", target,
         "--crate-type", "bin", "--crate-type", "rlib", "--crate-type", "dylib",
         "--crate-type", "cdylib", "--crate-type", "staticlib", "--crate-type", "proc-macro",
@@ -1989,20 +1990,22 @@ def workspace_platforms(action, flags, env, metadata, targets):
         selected = [p for p in members if any(name_match(s, p["name"]) for s in groups["--package"])]
     else:
         selected = [p for p in members if p["id"] in metadata["workspace_default_members"]]
-    # Explicit selectors form a union. Aggregate harnesses can include
-    # other target kinds and require Cargo's own selection.
+    # Cargo reports the test and doctest settings but not the bench setting.
+    tests, doctests = "--tests" in flags, "--doc" in flags
     names = {kind: groups["--" + kind] for kind in ("bin", "example", "test", "bench")}
     for kind in ("bin", "example"):
         if "--" + kind + "s" in flags:
             names[kind] = {"*"}
 
     def matches(target):
+        if (tests and target.get("test", True)) or (doctests and target.get("doctest", True)):
+            return True
         kind = target["kind"][0]
         if kind in names:
             return any(name_match(spec, target["name"]) is not False for spec in names[kind])
         return kind != "custom-build" and "--lib" in flags
 
-    if (any(names.values()) or "--lib" in flags) and not {"--tests", "--benches", "--all-targets", "--doc"} & set(flags):
+    if (tests or doctests or any(names.values()) or "--lib" in flags) and not {"--benches", "--all-targets"} & set(flags):
         selected = [p for p in selected if "targets" not in p or any(map(matches, p["targets"]))]
     platforms = set()
     for package in selected:
@@ -2207,21 +2210,25 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None, con
     # Explicit selectors may request even test=false targets.
     test_defaults = ((harness == "test" or "--tests" in flags)
                      and not any(f.partition("=")[0] in HARNESS_FLAGS and f != "--tests" for f in flags))
-    unit_only = (harness and not scan_all
-                 and not any(t["kind"][0] in ("test", "bench") and (not test_defaults or t.get("test", True))
-                             for p in metadata["packages"] if selected(p) for t in p["targets"]))
-    # With unit tests alone, build --tests and --benches only add
-    # ordinary binaries that are explicitly requested alongside them.
     all_targets = "--all-targets" in flags
-    build_bins = scan_all or defaults or "--bins" in flags or all_targets or (harness and not unit_only)
+    named_harnesses = ((groups["--test"] or groups["--bench"])
+                       and not {"--tests", "--benches", "--all-targets"} & set(flags))
     bare_artifact = False
 
-    def candidate(target):
+    def integration(target):
+        kind = target["kind"][0]
+        if kind not in ("test", "bench") or (test_defaults and not target.get("test", True)):
+            return False
+        return not named_harnesses or any(name_match(spec, target["name"]) is not False for spec in groups["--" + kind])
+
+    def candidate(target, needs_bins):
         kind = target["kind"][0]
         if kind == "bin":
-            if unit_only and harness != "build":
+            if needs_bins:
+                return True
+            if harness and harness != "build":
                 return False
-            aggregate, names = build_bins, bins
+            aggregate, names = defaults or "--bins" in flags or all_targets, bins
         elif kind == "example":
             # Only unfiltered cargo test implicitly builds ordinary
             # examples. Explicit test/bench examples are harnesses.
@@ -2232,10 +2239,16 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None, con
             return False
         return aggregate or any(name_match(spec, target.get("name", "")) is not False for spec in names)
 
-    # A test can build unselected binary artifacts through dependencies.
     def possible():
-        return any(candidate(t) and bare_executable(t, False)
-                   for p in metadata["packages"] if scan_all or selected(p) for t in p["targets"])
+        for p in metadata["packages"]:
+            if not (scan_all or selected(p)):
+                continue
+            # CARGO_BIN_EXE_* is local to the integration test's package.
+            # Binary artifacts can still cross that boundary via bindeps.
+            needs_bins = scan_all or (harness and any(map(integration, p["targets"])))
+            if any(candidate(t, needs_bins) and bare_executable(t, False) for t in p["targets"]):
+                return True
+        return False
 
     if complex_selection or harness or scan_all:
         if (running and glob) or not metadata.get("workspace_root"):

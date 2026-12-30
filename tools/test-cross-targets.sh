@@ -216,6 +216,24 @@ RS
         grep -Fq 'no reports' log
         mv original.rs guest/src/main.rs
     done
+
+    # Cargo asks for cfg and file names for every per-package target,
+    # including unselected members. Only the guest needs code generation.
+    mkdir guest/tests
+    echo "#[test] fn selected_arch() { assert_eq!(std::env::consts::ARCH, \"$arch\"); }" >guest/tests/verify.rs
+    sed -i '1i cargo-features = ["per-package-target"]' host/Cargo.toml
+    echo 'forced-target = "wasm32-unknown-unknown"' >>host/Cargo.toml
+    for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py"; do
+        export CARGO_TARGET_DIR="$work/mixed-$(basename "$cli")"
+        "$cli" rustle test --offline --workspace --test 'ver*' \
+            --config 'unstable.allow-features=["per-package-target","panic-abort-tests"]' >stdout
+        grep -Fq 'selected_arch ... ok' stdout
+        if "$cli" rustle check --offline --workspace --tests >stdout 2>log; then
+            echo 'unexpected unsupported board compilation' >&2
+            exit 1
+        fi
+        grep -Fq 'unsupported target' log
+    done
 )
 
 if [[ $arch == aarch64 ]]; then

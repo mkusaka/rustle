@@ -868,23 +868,24 @@ fn workspace_platforms(
                     .filter_map(|p| p["name"].as_str())
                     .any(|name| name_match(spec, name) == Some(true))
         });
-    // Explicit target selectors form a union. Aggregate harnesses
-    // can include other target kinds and require Cargo's own selection.
+    // Target selectors form a union. Cargo metadata identifies targets
+    // enabled for --tests and --doc but does not expose the bench setting.
+    let tests = flags.iter().any(|f| f == "--tests");
+    let doctests = flags.iter().any(|f| f == "--doc");
     let lib = flags.iter().any(|f| f == "--lib");
     let all_examples = flags.iter().any(|f| f == "--examples");
     let restrict = (lib
+        || tests
+        || doctests
         || all_examples
         || options.all_bins
         || !options.bins.is_empty()
         || !options.examples.is_empty()
         || !options.tests.is_empty()
         || !options.benches.is_empty())
-        && !flags.iter().any(|f| {
-            matches!(
-                f.as_str(),
-                "--doc" | "--tests" | "--benches" | "--all-targets"
-            )
-        });
+        && !flags
+            .iter()
+            .any(|f| matches!(f.as_str(), "--benches" | "--all-targets"));
     let mut count = 0;
     for package in members {
         let name = package["name"]
@@ -910,6 +911,9 @@ fn workspace_platforms(
         if restrict
             && let Some(targets) = package["targets"].as_array()
             && !targets.iter().any(|t| {
+                if (tests && t["test"] != false) || (doctests && t["doctest"] != false) {
+                    return true;
+                }
                 let names = match t["kind"][0].as_str() {
                     Some("bin") if options.all_bins => return true,
                     Some("example") if all_examples => return true,
@@ -1235,7 +1239,8 @@ fn classify_bare(
         all_bins,
         complex,
         glob,
-        ..
+        tests,
+        benches,
     } = member_options(flags, members)?;
     let running = matches!(flags.first().map(String::as_str), Some("run" | "r"))
         || flags.iter().any(|arg| arg == "--run");
@@ -1294,43 +1299,56 @@ fn classify_bare(
     // benchmarks. Explicit selectors may request even test=false targets.
     let test_defaults = (harness == Some("test") || flags.iter().any(|f| f == "--tests"))
         && !flags.iter().any(|f| harness_flag(f) && f != "--tests");
-    let unit_only = harnesses
-        && !scan_all
-        && !members
-            .iter()
-            .filter(|p| selected(p))
-            .flat_map(|p| p["targets"].as_array().into_iter().flatten())
-            .any(|t| {
-                matches!(t["kind"][0].as_str(), Some("test" | "bench"))
-                    && (!test_defaults || t["test"] != false)
-            });
-    // With unit tests alone, build --tests and --benches only add
-    // ordinary binaries that are explicitly requested alongside them.
     let all_targets = flags.iter().any(|f| f == "--all-targets");
-    let build_bins = scan_all || defaults || all_bins || all_targets || (harnesses && !unit_only);
-    let possible = || {
-        members
+    let named_harnesses = (!tests.is_empty() || !benches.is_empty())
+        && !flags
             .iter()
-            .filter(|p| scan_all || selected(p))
-            .flat_map(|p| p["targets"].as_array().into_iter().flatten())
-            .any(|target| {
-                let name = target["name"].as_str().unwrap_or_default();
-                let named =
-                    |specs: &[&str]| specs.iter().any(|s| name_match(s, name) != Some(false));
+            .any(|f| matches!(f.as_str(), "--all-targets" | "--tests" | "--benches"));
+    let ordinary = !harnesses || harness == Some("build");
+    let matches = |target: &serde_json::Value, specs: &[&str]| {
+        let name = target["name"].as_str().unwrap_or_default();
+        specs
+            .iter()
+            .any(|spec| name_match(spec, name) != Some(false))
+    };
+    let possible = || {
+        members.iter().filter(|p| scan_all || selected(p)).any(|p| {
+            let targets = p["targets"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            // CARGO_BIN_EXE_* is local to the integration test's package.
+            // Binary artifacts can still cross that boundary via bindeps.
+            let needs_bins = scan_all
+                || harnesses
+                    && targets.iter().any(|t| {
+                        let specs = match t["kind"][0].as_str() {
+                            Some("test") => &tests,
+                            Some("bench") => &benches,
+                            _ => return false,
+                        };
+                        (!test_defaults || t["test"] != false)
+                            && (!named_harnesses || matches(t, specs))
+                    });
+            targets.iter().any(|target| {
                 let candidate = match target["kind"][0].as_str() {
-                    Some("bin") if unit_only && harness != Some("build") => false,
-                    Some("bin") => build_bins || named(&bins),
+                    Some("bin") => {
+                        needs_bins
+                            || ordinary
+                                && (defaults || all_bins || all_targets || matches(target, &bins))
+                    }
                     // Only unfiltered cargo test implicitly builds ordinary
                     // examples. Explicit test/bench examples are harnesses.
                     Some("example") => match harness {
                         Some("test") => !direct && !filtered,
                         Some("bench") => false,
-                        _ => all_targets || all_examples || named(&examples),
+                        _ => all_targets || all_examples || matches(target, &examples),
                     },
                     _ => false,
                 };
                 candidate && bare_executable(target, false)
             })
+        })
     };
     let resolved = if complex || harnesses || scan_all {
         if (running && glob)

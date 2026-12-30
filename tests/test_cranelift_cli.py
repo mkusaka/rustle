@@ -105,6 +105,12 @@ class WorkspaceSelection(unittest.TestCase):
                 self.assertEqual(platforms("--workspace", flag), [target])
             self.assertEqual(platforms("--workspace", "--lib", "--bin=host-tool"), sorted([target, host]))
             self.assertEqual(platforms("--workspace", "--test=verify", "--tests"), sorted([target, host]))
+            for item in data["packages"][1]["targets"]:
+                item.update(test=False, doctest=False)
+            self.assertEqual(platforms("--workspace", "--tests"), [target])
+            self.assertEqual(platforms("--workspace", "--doc"), [target])
+            self.assertEqual(platforms("--workspace", "--tests", "--bins"), sorted([target, host]))
+            self.assertEqual(platforms("--workspace", "--all-targets"), sorted([target, host]))
             pkgid = "path+file:///example/guest#0.1.0"
             data["packages"][0]["id"] = pkgid
             self.assertEqual(platforms("--package=" + pkgid), [target])
@@ -132,9 +138,14 @@ class WorkspaceSelection(unittest.TestCase):
         for extra in ("--emit=obj", "--print=link-args", "@args"):
             with self.assertRaises(cli["Error"]):
                 cli["check_clif_flags"]([*flags, extra], {})
-        flags[5] = "custom.json"
-        with self.assertRaises(cli["Error"]):
-            cli["check_clif_flags"](flags, {})
+        for system in ("none", "nuttx"):
+            for profile, abi in (("base", "eabi"), ("main", "eabi"), ("main", "eabihf")):
+                flags[5] = f"thumbv8m.{profile}-{system}-{abi}"
+                self.assertEqual(cli["check_clif_flags"](flags, {}), (flags[5], False))
+        for name in ("custom.json", "thumbv8m.main-custom.json", "thumbv8m.base-../x", "arm.fake-none"):
+            flags[5] = name
+            with self.assertRaises(cli["Error"]):
+                cli["check_clif_flags"](flags, {})
 
     def test_artifact_manifest_opt_in(self):
         enabled = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["manifest_opt_in"]
@@ -1771,6 +1782,35 @@ pub fn entry() -> u8 { 42 }
                 failed = self.invoke("test", ok=False, RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1",
                                      RUSTLE_PYTHON=item)
                 self.assertIn("cannot produce a Rustle entry binary", failed.stderr)
+
+    def test_harness_binaries_are_package_local(self):
+        self.require_clif()
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[workspace]\nmembers=["board"]\n')
+        (self.root / "src/main.rs").write_text("fn main() {}")
+        for src in ("tests/verify.rs", "benches/measure.rs"):
+            path = self.root / src
+            path.parent.mkdir()
+            path.write_text("#[test] fn smoke() {}")
+        board = self.root / "board"
+        (board / "src").mkdir(parents=True)
+        (board / "tests").mkdir()
+        (board / "tests/extra.rs").touch()
+        (board / "Cargo.toml").write_text(
+            '[package]\nname="board"\nversion="0.1.0"\nedition="2021"\n'
+            '[[bin]]\nname="fw"\npath="src/main.rs"\ntest=false\nbench=false\n'
+            '[[test]]\nname="extra"\ntest=false\n')
+        (board / "src/main.rs").write_text("#![no_main]")
+        policy = ["--workspace", "--config", 'unstable.allow-features=["panic-abort-tests"]']
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item)
+                for target in ("--test=ver*", "--bench=measure", "--tests"):
+                    result = self.invoke("test", target, *policy, **env)
+                    self.assertIn("smoke ... ok", result.stdout)
+                self.invoke("build", "--tests", *policy, **env)
+                rejected = self.invoke("test", "--workspace", "--test=extra", ok=False, **env)
+                self.assertIn("cannot produce a Rustle entry binary", rejected.stderr)
 
     def test_unselected_bare_example(self):
         self.env.pop("RUSTLE_MIR_ADAPTER", None)
