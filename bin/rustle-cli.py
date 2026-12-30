@@ -218,6 +218,56 @@ def project_targets(cwd, env, track=None):
     return targets
 
 
+def selecting_members(flags):
+    return any(arg in ("--workspace", "--all", "--package") or arg.startswith("--package=")
+               or re.match(r"-[qvr]*p", arg) for arg in flags)
+
+
+def selection_manifest(flags, install_dir):
+    if install_dir:
+        path = install_dir / "Cargo.toml"
+    elif selected := manifest_path(flags):
+        path = Path(selected)
+    else:
+        cwd = Path.cwd()
+        path = next((p / "Cargo.toml" for p in (cwd, *cwd.parents) if (p / "Cargo.toml").is_file()), None)
+    return path
+
+
+def target_manifest(path, *, workspace=False):
+    if not path or path.name != "Cargo.toml" or not path.is_file():
+        return None
+    import tomllib
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+        if "per-package-target" not in text and not (workspace and "workspace" in text):
+            return None
+        data = tomllib.loads(text)
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+        return None  # Preserve Cargo's manifest diagnostic.
+    return data
+
+
+def package_target(flags, install_dir, configured, *, manifest=None):
+    if selecting_members(flags):
+        return None
+    data = manifest if manifest is not None else target_manifest(selection_manifest(flags, install_dir)) or {}
+    if isinstance(data.get("workspace"), dict) and "default-members" in data["workspace"]:
+        return None
+    return member_target(data, configured)
+
+
+def member_target(data, configured):
+    package = data.get("package")
+    if (not isinstance(package, dict) or not isinstance(data.get("cargo-features"), list)
+            or "per-package-target" not in data["cargo-features"]):
+        return None
+    target = package.get("forced-target")
+    if target is None and not configured:
+        target = package.get("default-target")
+    return target if isinstance(target, str) and target else None
+
+
 def cargo_targets(flags, env, cwd=None, track=None, *, report=False):
     targets = []
     omitted = False
@@ -1734,18 +1784,63 @@ def bare_project(metadata, flags, *, running=False):
     return classify_bare(metadata, flags, running=running)[0]
 
 
-def build_roots(flags, env, *, harness=None):
+def unit_graph(action, flags, env):
     import json
 
     # Cargo applies target cfg, dependency kinds, renames and workspace
     # feature unification. Its unit graph does not execute build scripts.
     cargo = env.get("CARGO") or "cargo"
-    if harness:
-        check_inline_configs(flags)
-    graph = json.loads(output(cargo, harness or "build", "-Zunstable-options", "--unit-graph",
+    graph = json.loads(output(cargo, action, "-Zunstable-options", "--unit-graph",
                               *(f for f in flags if f not in ("--unit-graph", "--run", "--run-tests")), env=env))
     if graph.get("version") != 1:
         raise Error("unsupported Cargo unit graph version")
+    return graph
+
+
+def workspace_platforms(action, flags, env, metadata, targets):
+    configured = bool(targets)
+    overrides = {}
+    for package in metadata.get("packages", ()):
+        path = package.get("manifest_path")
+        if path:
+            selected = member_target(target_manifest(Path(path)) or {}, configured)
+            if selected:
+                overrides[package["id"]] = selected
+    if not overrides:
+        return []
+
+    groups, complex_selection, _, _ = selection_options(flags)
+    if complex_selection:
+        # Use Cargo's package spec and glob resolution. The pinned Cargo
+        # cannot run the run subcommand with --unit-graph.
+        check_inline_configs(flags)
+        if action == "watch":
+            action = "test" if "--run-tests" in flags else "build"
+        graph = unit_graph("build" if action == "run" else action, flags, env)
+        return sorted({graph["units"][i]["platform"] or TARGET for i in graph["roots"]})
+
+    # Exact names and default members need only metadata --no-deps.
+    workspace = bool({"--workspace", "--all"} & set(flags))
+    platforms = set()
+    for package in metadata["packages"]:
+        if workspace:
+            selected = package["name"] not in groups["--exclude"]
+        elif groups["--package"]:
+            selected = package["name"] in groups["--package"]
+        else:
+            selected = package["id"] in metadata["workspace_default_members"]
+        if selected:
+            if package["id"] in overrides:
+                platforms.add(overrides[package["id"]])
+            else:
+                platforms.update(targets or [TARGET])
+    return sorted(platforms)
+
+
+def build_roots(flags, env, *, harness=None):
+    if harness:
+        check_inline_configs(flags)
+    graph = unit_graph(harness or "build", flags, env)
     # A non-root binary or FFI library can be a -Zbindeps artifact.
     selected = set(graph["roots"])
     host_units = any(
@@ -1764,7 +1859,7 @@ def build_roots(flags, env, *, harness=None):
     return roots, host_units
 
 
-def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
+def selection_options(flags, harness=None):
     complex_selection = glob = False
     groups = {key: set() for key in ("--package", "--exclude", "--bin", "--example")}
     args = iter(flags)
@@ -1784,6 +1879,12 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
         glob |= any(c in value for c in "*?[")
         complex_selection |= glob or any(c in value for c in "@:#/")
         groups[key].add(value)
+    return groups, complex_selection, glob, harness
+
+
+def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
+    groups, complex_selection, glob, harness = selection_options(flags, harness)
+
     def possible():
         return any(t["kind"][0] in ("bin", "example") and bare_root([t["src_path"]], build_script=False)
                    for p in metadata["packages"] for t in p["targets"])
@@ -2427,9 +2528,41 @@ def plan(command, args, env, watch_inputs=None, config_files=None, workspace=Non
                                  env=probe, cwd=install_dir))
 
     targets = cargo_targets(flags, env, install_dir, record, report=command == "report")
-    if any(t not in (*CARGO_HOST_TARGETS, *CROSS_LINKERS) for t in targets):
+    explicit_target = bool(targets)
+    data = target_manifest(selection_manifest(flags, install_dir), workspace=True) or {}
+    package_triple = package_target(flags, install_dir, explicit_target, manifest=data)
+    supported = (*CARGO_HOST_TARGETS, *CROSS_LINKERS)
+    if any(t not in supported for t in targets) or (package_triple and package_triple not in supported):
         raise CargoUsageError("unsupported target for Rustle code generation; expected " +
                               ", ".join((TARGET, *CROSS_LINKERS)))
+    metadata = selection = None
+
+    def selection_metadata():
+        nonlocal metadata, selection
+        if selection is None:
+            # Only validated manifest opt-ins belong in the first probe.
+            permissions = [arg for arg in configs if manifest_setting(arg[len("--config="):].partition("=")[0])]
+            check_inline_configs(permissions)
+            selection = workspace_metadata(permissions)
+            if permissions == configs:
+                metadata = selection
+        return selection
+
+    if package_triple:
+        targets = [package_triple]
+    elif (command in ("build", "run", "check", "rustc", "rustdoc", "doc", "test", "bench", "watch")
+          and (selecting_members(flags) or isinstance(data.get("workspace"), dict) and (
+              "package" not in data or "default-members" in data["workspace"]))):
+        platforms = workspace_platforms(command, flags, env, selection_metadata(), targets)
+        if platforms:
+            if any(t not in supported for t in platforms):
+                raise CargoUsageError("unsupported target for Rustle code generation")
+            targets = platforms
+            # Mixed workspaces must keep Cargo's per-member choices.
+            if len(platforms) == 1:
+                package_triple = platforms[0]
+            else:
+                explicit_target = True
     if any(t in CROSS_LINKERS for t in targets):
         if (bridge or requested not in ("", "auto", "cranelift")
                 or command not in ("build", "check", "rustc", "run", "test", "doc", "rustdoc",
@@ -2440,22 +2573,13 @@ def plan(command, args, env, watch_inputs=None, config_files=None, workspace=Non
         requested = env["RUSTLE_ENGINE"] = "cranelift"
         env.setdefault("RUSTLE_CLIF_ONLY", "1")
         env.pop("RUSTLE_MIR_ADAPTER", None)
-    metadata = None
     mixed = False
     if not bridge and not env.get("RUSTLE_DRIVER") and requested in ("", "auto"):
-        selection = None
-        if command in ("build", "run", "watch", "test", "bench"):
-            # Match native discovery. Only validated manifest opt-ins belong
-            # in the first probe, before the engine's config policy is known.
-            permissions = [arg for arg in configs if manifest_setting(arg[len("--config="):].partition("=")[0])]
-            check_inline_configs(permissions)
-            selection = workspace_metadata(permissions)
-            if permissions == configs:
-                metadata = selection
+        project = selection_metadata() if command in ("build", "run", "watch", "test", "bench") else None
         running = command == "run" or (command == "watch" and "--run" in flags)
         harness = "test" if retest else command if command in ("test", "bench") else None
-        bare, mixed = classify_bare(selection, flags, running=running, env=env,
-                                    harness=harness) if selection else (False, False)
+        bare, mixed = classify_bare(project, flags, running=running, env=env,
+                                    harness=harness) if project else (False, False)
         if not bare or mixed:
             requested = env["RUSTLE_ENGINE"] = "cranelift"
         else:
@@ -2580,8 +2704,8 @@ def plan(command, args, env, watch_inputs=None, config_files=None, workspace=Non
         index = flags.index("--target-dir")
         del flags[index:index + 2]
     flags = [f for f in flags if not f.startswith("--target-dir=")]
-    if not targets and command != "report":
-        flags.extend(["--target", TARGET])
+    if not explicit_target and command != "report":
+        flags.extend(["--target", package_triple or TARGET])
     base = Path(base).resolve()
     # Consume directory overrides resolved by metadata to preserve isolation.
     overrides = {value for value in option_values(flags, "--config")

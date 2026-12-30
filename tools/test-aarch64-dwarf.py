@@ -1,4 +1,4 @@
-"""Check native/cross GNU AArch64 compressed DWARF and split debug units."""
+"""Check native/cross GNU AArch64 and RV64 compressed DWARF and split debug units."""
 from itertools import product
 import os
 from pathlib import Path
@@ -19,20 +19,27 @@ fn main() { assert_eq!(split_answer(*std::hint::black_box(&VALUE)), 42); }
 IDS = re.compile(r"(?:DW_AT_GNU_dwo_id|DWO ID)\s*:\s*(0x[0-9a-f]+)")
 
 
-def main(compiler, plugin):
-    target = "aarch64-unknown-linux-gnu"
+def main(compiler, plugin, arch="aarch64"):
+    rv = arch == "riscv64"
+    machine = "RISC-V" if rv else "AArch64"
+    marker = "rv64" if rv else arch
+    target = "riscv64gc-unknown-linux-gnu" if rv else "aarch64-unknown-linux-gnu"
     rustc = [compiler, f"-Zcodegen-backend={plugin}"]
     report = subprocess.check_output([*rustc, "-vV"], text=True, timeout=120)
-    if not {"(rustle-aarch64-dwo-v1)", "(rustle-aarch64-dwarf-v1)"} <= set(report.split()):
-        raise SystemExit("Expected AArch64 GNU DWARF compression and split units")
+    if not {f"(rustle-{marker}-dwo-v1)", f"(rustle-{marker}-dwarf-v1)"} <= set(report.split()):
+        raise SystemExit(f"Expected {arch} GNU DWARF compression and split units")
     prefix, runner = "", []
     if f"host: {target}" not in report:
-        prefix = "aarch64-linux-gnu-"
-        runner = ["qemu-aarch64", "-L", os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")]
+        prefix = f"{arch}-linux-gnu-"
+        runner = [f"qemu-{arch}", "-L", os.environ.get("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
     gcc, readelf = prefix + "gcc", prefix + "readelf"
     env = dict(os.environ, LC_ALL="C", DEBUGINFOD_URLS="")
     flags = [*rustc, "--target=" + target, "--edition=2024", "-Clinker=" + gcc,
              "-Clink-arg=-fuse-ld=bfd", "-Ccodegen-units=1", "-Cpanic=abort", "-g"]
+
+    if rv:
+        # rustc only allows split debug info on this target with nightly options.
+        flags.append("-Zunstable-options")
 
     def run(*args):
         result = subprocess.run(args, cwd=work, env=env, text=True,
@@ -63,7 +70,7 @@ int main(void) { return compressed_21(21) != 42; }
                 raise SystemExit(f"Unable to read DWARF for {mode}")
             run(gcc, "-fuse-ld=bfd", "caller.c", "funcs.o", "-o", "probe")
             run(*runner, "./probe")
-        print("AArch64 DWARF compression passed uncompressed, zlib and zstd")
+        print(f"{arch} DWARF compression passed uncompressed, zlib and zstd")
 
     for version, mode, kind in product((2, 3, 4, 5), ("unpacked", "packed"), ("split", "single")):
         with tempfile.TemporaryDirectory() as directory:
@@ -76,7 +83,7 @@ int main(void) { return compressed_21(21) != 42; }
             expected = IDS.findall(info)
             addr = "DW_AT_GNU_addr_base" if version < 5 else "DW_AT_addr_base"
             if not expected or len(expected) != len(set(expected)) or addr not in info:
-                raise SystemExit(f"Missing AArch64 skeleton {version}/{mode}/{kind}")
+                raise SystemExit(f"Missing {arch} skeleton {version}/{mode}/{kind}")
             if mode == "packed":
                 path = work / "probe.dwp"
                 run(prefix + "objcopy", "--dump-section=.debug_cu_index=index.bin", path, "copy.dwp")
@@ -85,19 +92,22 @@ int main(void) { return compressed_21(21) != 42; }
                 signatures = struct.unpack_from(f"<{slots}Q", index, 16)
                 if (fmt != (2 if version < 5 else 5) or count != len(expected)
                         or sorted(filter(None, signatures)) != sorted(int(x, 16) for x in expected)):
-                    raise SystemExit(f"Packed AArch64 index mismatch {version}/{kind}")
+                    raise SystemExit(f"Packed {arch} index mismatch {version}/{kind}")
             else:
                 units = []
                 for path in work.glob("*.dwo" if kind == "split" else "*.o"):
-                    if "AArch64" not in run(readelf, "-h", path):
+                    header = run(readelf, "-h", path)
+                    if machine not in header:
                         raise SystemExit(f"Wrong split object architecture {path.name}")
+                    if rv and not re.search(r"Flags:\s*0x5,", header):
+                        raise SystemExit(f"Expected RVC and LP64D flags in {path.name}")
                     full = run(readelf, "-wN", "-wi", path)
                     if ".debug_info.dwo" in full:
                         units.append(full.split(".debug_info.dwo", 1)[1].split("Contents of the ", 1)[0])
                 if sorted(expected) != sorted(IDS.findall("\n".join(units))) or not any(
                         "split_answer" in unit for unit in units):
-                    raise SystemExit(f"Split AArch64 unit mismatch {version}/{kind}")
-            print(f"AArch64 DWARF {version} {mode} {kind} passed")
+                    raise SystemExit(f"Split {arch} unit mismatch {version}/{kind}")
+            print(f"{arch} DWARF {version} {mode} {kind} passed")
 
 
 if __name__ == "__main__":

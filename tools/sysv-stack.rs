@@ -487,22 +487,46 @@ fn aarch64_half_hfa<'tcx>(
 ) -> bool {
     let half = (1..=4).contains(&params.len())
         && params.iter().all(|p| p.value_type == types::F16)
-        && arg.layout.align.bytes() >= 2 && arg.layout.size.bytes() == (2 * params.len()) as u64
+        && arg.layout.size.bytes() == (2 * params.len()) as u64
         && crate::rustle_aarch64_fp_abi(tcx.sess);
     if !half || fixed {
         return half;
     }
-    // A half register can also carry bfloat16. The GNU va_arg layout
-    // is verified only for plain binary16 fields or a binary16 array.
+    // A half register can also carry bfloat16. Check every leaf of
+    // nested records instead of inferring binary16 from the ABI class.
     if !aarch64_linux_varargs(tcx) {
         return false;
     }
     let cx = FullyMonomorphizedLayoutCx(tcx);
     let fields = arg.layout.fields.count();
-    (fields == params.len()
+    if (fields == params.len()
         && (0..fields).all(|i| arg.layout.field(&cx, i).ty == tcx.types.f16))
         || (fields == 1 && matches!(arg.layout.field(&cx, 0).ty.kind(),
             ty::Array(elem, _) if *elem == tcx.types.f16))
+    {
+        return true;
+    }
+    // At most four members. Reject padding, zero-sized fields and
+    // unions, and avoid recursion through chains of transparent types.
+    let mut pending = vec![arg.layout];
+    let mut leaves = 0;
+    while let Some(layout) = pending.pop() {
+        if layout.ty == tcx.types.f16 {
+            leaves += 1;
+            continue;
+        }
+        match layout.ty.kind() {
+            ty::Array(..) => {}
+            ty::Adt(def, _) if def.is_struct() && (def.repr().c() || def.repr().transparent()) => {}
+            _ => return false,
+        }
+        let fields = layout.fields.count();
+        if !(1..=4).contains(&fields) || leaves + pending.len() + fields > params.len() {
+            return false;
+        }
+        pending.extend((0..fields).map(|i| layout.field(&cx, i)));
+    }
+    leaves == params.len()
 }
 
 // Quad members occupy full 16-byte slots. They need the same
@@ -511,26 +535,30 @@ fn aarch64_quad_hfa<'tcx>(
     tcx: TyCtxt<'tcx>,
     arg: &rustc_target::callconv::ArgAbi<'tcx, Ty<'tcx>>,
     params: &[AbiParam],
+    fixed: bool,
 ) -> bool {
     (1..=4).contains(&params.len())
         && params.iter().all(|p| p.value_type == types::F128)
-        && arg.layout.align.bytes() >= 16 && arg.layout.size.bytes() == (16 * params.len()) as u64
+        && (fixed || arg.layout.align.bytes() >= 16)
+        && arg.layout.size.bytes() == (16 * params.len()) as u64
         && crate::rustle_aarch64_fp_abi(tcx.sess)
 }
 
 // Cast mode carries each homogeneous vector member as 8 or 16 bytes.
 // One member needs no filler, but still affects a following va_list.
-// Explicit alignment may exceed field alignment. As with half and quad
-// records, an exact size check excludes all padding.
+// Packing does not change the member class. For unnamed 128-bit
+// records, GNU va_arg uses a different stack boundary if packed.
+// Keep them unsupported as for packed quad records.
 fn aarch64_hva<'tcx>(
     tcx: TyCtxt<'tcx>,
     arg: &rustc_target::callconv::ArgAbi<'tcx, Ty<'tcx>>,
     params: &[AbiParam],
+    fixed: bool,
 ) -> bool {
     (1..=4).contains(&params.len())
         && params[0].value_type.is_vector() && matches!(params[0].value_type.bytes(), 8 | 16)
         && params.iter().all(|p| p.value_type == params[0].value_type)
-        && arg.layout.align.bytes() >= u64::from(params[0].value_type.bytes())
+        && (fixed || params[0].value_type.bytes() == 8 || arg.layout.align.bytes() >= 16)
         && arg.layout.size.bytes() == u64::from(params[0].value_type.bytes()) * params.len() as u64
         && crate::rustle_aarch64_fp_abi(tcx.sess)
 }
@@ -578,8 +606,8 @@ fn aarch64_hfa_fixes<'tcx>(
         }
         let fixed = !abi.c_variadic || ordinal < abi.fixed_count as usize;
         let half = aarch64_half_hfa(tcx, arg, &params, fixed);
-        let wide = (aarch64_hva(tcx, arg, &params)
-            || aarch64_quad_hfa(tcx, arg, &params))
+        let wide = (aarch64_hva(tcx, arg, &params, fixed)
+            || aarch64_quad_hfa(tcx, arg, &params, fixed))
             && (fixed || aarch64_linux_varargs(tcx));
         let hfa = matches!(arg.mode, PassMode::Cast { .. })
             && (half || wide || aarch64_hfa_params(&params));

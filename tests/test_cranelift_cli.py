@@ -23,6 +23,44 @@ class WorkspaceSelection(unittest.TestCase):
         for value in ("true", "'trait_alias'", "['trait_alias',1]", "['-Zbindeps']"):
             self.assertFalse(allowed("unstable.allow-features=" + value))
 
+    def test_per_package_target_precedence(self):
+        package = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["package_target"]
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "Cargo.toml"
+            target = "aarch64-unknown-linux-gnu"
+            args = ["-m", str(manifest)]
+            for key, forced in (("default-target", False), ("forced-target", True)):
+                text = f"cargo-features=['per-package-target']\n[package]\nname='app'\n{key}='{target}'\n"
+                manifest.write_text(text)
+                self.assertEqual(package(args, None, False), target)
+                self.assertEqual(package(args, None, True), target if forced else None)
+                for arg in ("--workspace", "--all", "-vpother", "--package=other"):
+                    self.assertIsNone(package([*args, arg], None, False))
+                manifest.write_text(text + "[workspace]\ndefault-members=['other']\n")
+                self.assertIsNone(package(args, None, False))
+
+    def test_workspace_target_defaults(self):
+        cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
+        with tempfile.TemporaryDirectory() as tmp:
+            target = "riscv64gc-unknown-linux-gnu"
+            host = cli["TARGET"]
+            manifest = Path(tmp) / "Cargo.toml"
+            header = "cargo-features=['per-package-target']\n[package]\nname='guest'\n"
+            manifest.write_text(header + f"default-target='{target}'\n")
+            data = {"packages": [{"name": "guest", "id": "g", "manifest_path": str(manifest)},
+                                 {"name": "host", "id": "h"}], "workspace_default_members": ["g"]}
+
+            def platforms(*args, targets=()):
+                return cli["workspace_platforms"]("build", args, {"CARGO": "/nonexistent"}, data, targets)
+
+            self.assertEqual(platforms(), [target])
+            self.assertEqual(platforms("--workspace"), sorted([host, target]))
+            self.assertEqual(platforms("--workspace", "--exclude=host"), [target])
+            self.assertEqual(platforms("-phost"), [host])
+            self.assertEqual(platforms("-p", "guest", targets=[host]), [])
+            manifest.write_text(header + f"forced-target='{target}'\n")
+            self.assertEqual(platforms("--package=guest", targets=[host]), [target])
+
     def test_artifact_manifest_opt_in(self):
         enabled = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["manifest_opt_in"]
         for args in (["-Z", "bindeps"], ["-Z=bindeps"], ["-vZbindeps"]):

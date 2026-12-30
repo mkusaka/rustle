@@ -440,8 +440,9 @@ the FP registers, the entire record goes on the stack. Each platform
 also checks explicitly aligned records with no padding. These include
 binary16 and bfloat16 records aligned to 4 or 8 bytes, 64-bit vector
 records aligned to 16 or 32 bytes, and binary128 or 128-bit vector
-records aligned to 32 or 64 bytes. Each platform runs 1,237 LLVM
-controls and 2,474 mixed calls at each Rustle level,
+records aligned to 32 or 64 bytes. Packed records use the same member
+slots when their alignment drops to one byte. Each platform runs
+1,447 LLVM controls and 2,894 mixed calls at each Rustle level,
 O0 and O3. For 128-bit fields, the probe uses LLVM O3 at both levels
 because LLVM O0 emits external `memcpy` calls for large records.
 The emulator runs only relocation-free function bodies.
@@ -497,14 +498,25 @@ LLVM controls and 832 mixed calls across ordinary and variadic functions.
 For named records aligned to 4, 8, 32 or 64 bytes, each target adds 152
 controls and 304 mixed calls. The named record follows either seven
 or nine floating-point arguments, so it cannot fit in registers.
+Packed named records of two to four binary16, bfloat16, binary128 or
+vector members add 150 controls and 300 mixed calls per target.
+For packed binary128 and 128-bit vector records, Rustle follows the
+pinned Rust compiler. GCC 14.2 expects a different stack offset for
+these records after an odd number of eight-byte spills.
 
 The GNU C receiver on GNU/Linux and musl Linux uses `va_arg` to read the
 same aligned records, unnamed vectors of the widths and lane types above,
 and records of one to four `f16`, `f128` or vector fields. It compares
 the raw bytes and the following double and integer. LLVM and Rustle
-each compile 508 direct calls per target at O0 and O3, including
+each compile 628 direct calls per target at O0 and O3, including
 explicitly aligned binary16, binary64, binary128 and vector records.
-Another 100 calls forward vectors and records through Rust.
+Packed binary16 and 64-bit vector records are also covered. Packed
+binary128 and 128-bit vector records remain unsupported as unnamed
+arguments because GCC and LLVM disagree on stack alignment.
+Seven nested binary16 layouts cover C structs, arrays and transparent
+wrappers. The compiler checks that every member is binary16 before
+allowing an unnamed argument. Nested bfloat16 records are rejected.
+Another 130 calls forward vectors and records through Rust.
 The C receiver reads both a clone of the Rust `VaList` and the original
 because Rust's `VaArgSafe` excludes these types. Unnamed bfloat16 records
 remain unsupported.
@@ -731,6 +743,14 @@ It also executes `clz` in a function with `#[target_feature(enable = "zbb")]`
 and in `global_asm!` with either `-Ctarget-feature=+zbb` or
 `-Ctarget-cpu=sifive-p550`. GNU as receives the enabled extensions.
 A function-specific extension is scoped to its assembly template.
+
+The [RV64 object probe](../tools/test-riscv64-emit-obj.py) links a C
+caller to Rust containing `asm!` and `global_asm!`. For `--emit=obj`,
+the cross linker combines the extra GNU assembly object with the
+compiled code. The test checks this object and `--emit=obj,link` and
+reads uncompressed, zlib and zstd DWARF. It also reassembles Rustle
+listings from `--emit=asm` and `--emit=asm,obj` with GNU as, then links
+and runs the result.
 
 The [RV64 entry probe](../tools/test-riscv64-patchable-entry.py) checks
 `-Zpatchable-function-entry`, attribute overrides, linker garbage
@@ -1034,9 +1054,11 @@ and guard checks for short stores.
 ### AArch64 NEON floating-point operations
 
 Run `python3 tools/test-aarch64-neon-fp.py "$root/bin/rustc" "$plugin"`
-with the GNU cross linker and QEMU. The test compares 128 public
-`core::arch::aarch64` intrinsics (including 46 half-precision forms) on 512 input pairs at optimization
-levels 0 and 3. It compares the output bits directly, including NaN
+with the GNU cross linker and QEMU. The test compares 183 public
+`core::arch::aarch64` intrinsics on 512 input pairs at optimization
+levels 0 and 3. The processor must support FP16, FCMA, FHM and FRINTTS.
+The cases include complex rotations, widening fused multiply-add and
+multiply-subtract, rounding to integer ranges and narrowing to odd. It compares the output bits directly, including NaN
 payloads and signed zero. Both compilers run on the same CPU model
 because reciprocal and square-root estimates can vary across CPUs.
 

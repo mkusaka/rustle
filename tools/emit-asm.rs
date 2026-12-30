@@ -30,11 +30,17 @@ fn rustle_emit_asm_with_dump(
     let file = ElfFile64::<object::LittleEndian>::parse(&*bytes)?;
     let endian = file.endian();
     let arm = file.architecture() == object::Architecture::Aarch64;
+    let rv64 = file.architecture() == object::Architecture::Riscv64;
     // AArch64 GAS inserts $x and $d automatically. Preserve transitions
     // inside hand-written assembly, including inline literal pools.
     let mut mapping =
         std::collections::BTreeMap::<usize, std::collections::BTreeMap<usize, bool>>::new();
     let mut out = String::new();
+    if rv64 {
+        // Relocations are emitted explicitly. Do not let GAS insert its
+        // own R_RISCV_ALIGN records and extra NOPs before section starts.
+        writeln!(out, ".option norelax")?;
+    }
     let mut labels = std::collections::BTreeMap::new();
     let mut prefix = String::from(".Lrustle_section");
     while file
@@ -66,7 +72,7 @@ fn rustle_emit_asm_with_dump(
         *counts.entry(symbol.name()?).or_insert(0usize) += 1;
     }
     let mut section_counts = std::collections::BTreeMap::new();
-    if arm {
+    if arm || rv64 {
         for section in file.sections() {
             *section_counts.entry(section.name()?).or_insert(0usize) += 1;
         }
@@ -86,7 +92,7 @@ fn rustle_emit_asm_with_dump(
             let name = section.name()?;
             // GAS assigns STT_TLS even to temporary labels in TLS sections.
             // A debug relocation against the SECTION must retain that type.
-            let target = if arm
+            let target = if (arm || rv64)
                 && section.elf_section_header().sh_flags(endian).0 & elf::SHF_TLS.0 != 0
                 && section_counts.get(name) == Some(&1)
                 && !counts.contains_key(name)
@@ -217,6 +223,33 @@ fn rustle_emit_asm_with_dump(
                 _ => "progbits",
             },
             elf::SHT_NOBITS => "nobits",
+            elf::SHT_RISCV_ATTRIBUTES if rv64 => {
+                // GAS creates this section from .attribute directives.
+                type Header = elf::FileHeader64<object::LittleEndian>;
+                let attrs = object::read::elf::AttributesSection::<Header>::new(endian, section.data()?)?;
+                let mut vendors = attrs.subsections()?;
+                while let Some(vendor) = vendors.next()? {
+                    if vendor.vendor() != b"riscv" {
+                        return Err("unsupported RISC-V attribute vendor".into());
+                    }
+                    let mut records = vendor.subsubsections();
+                    while let Some(record) = records.next()? {
+                        if record.tag() != elf::Tag_File {
+                            return Err("unsupported non-file RISC-V attributes".into());
+                        }
+                        let mut values = record.attributes();
+                        while let Some(tag) = values.read_tag()? {
+                            if tag % 2 == 0 {
+                                writeln!(out, ".attribute {tag}, {}", values.read_integer()?)?;
+                            } else {
+                                let value = std::str::from_utf8(values.read_string()?)?;
+                                writeln!(out, ".attribute {tag}, {}", quote(value)?)?;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             elf::SHT_X86_64_UNWIND => "unwind",
             elf::SHT_NOTE => "note",
             elf::SHT_INIT_ARRAY => "init_array",
@@ -309,12 +342,13 @@ fn rustle_emit_asm_with_dump(
             }
         }
         for (offset, reloc) in section.relocations() {
-            let RelocationTarget::Symbol(symbol) = reloc.target() else {
-                return Err("unsupported relocation target".into());
+            let target = match reloc.target() {
+                RelocationTarget::Symbol(symbol) => labels.get(&symbol.0)
+                    .ok_or("unresolved assembler reference")?.as_str(),
+                // GNU as emits RELAX and ALIGN records without a symbol.
+                RelocationTarget::Absolute if rv64 => "0",
+                _ => return Err("unsupported relocation target".into()),
             };
-            let target = labels
-                .get(&symbol.0)
-                .ok_or("unresolved assembler reference")?;
             let RelocationFlags::Elf { r_type } = reloc.flags() else {
                 return Err("expected ELF relocation".into());
             };
@@ -371,6 +405,20 @@ fn rustle_emit_asm_with_dump(
                     R_AARCH64_TLSDESC_ADD_LO12,
                     R_AARCH64_TLSDESC_CALL
                 )
+            } else if rv64 {
+                names!(
+                    R_RISCV_NONE, R_RISCV_32, R_RISCV_64, R_RISCV_32_PCREL,
+                    R_RISCV_BRANCH, R_RISCV_JAL, R_RISCV_CALL, R_RISCV_CALL_PLT,
+                    R_RISCV_GOT_HI20, R_RISCV_TLS_GOT_HI20, R_RISCV_TLS_GD_HI20,
+                    R_RISCV_PCREL_HI20, R_RISCV_PCREL_LO12_I, R_RISCV_PCREL_LO12_S,
+                    R_RISCV_HI20, R_RISCV_LO12_I, R_RISCV_LO12_S, R_RISCV_TPREL_HI20,
+                    R_RISCV_TPREL_LO12_I, R_RISCV_TPREL_LO12_S, R_RISCV_TPREL_ADD,
+                    R_RISCV_ADD8, R_RISCV_ADD16, R_RISCV_ADD32, R_RISCV_ADD64,
+                    R_RISCV_SUB8, R_RISCV_SUB16, R_RISCV_SUB32, R_RISCV_SUB64,
+                    R_RISCV_ALIGN, R_RISCV_RVC_BRANCH, R_RISCV_RVC_JUMP, R_RISCV_RELAX,
+                    R_RISCV_SUB6, R_RISCV_SET6, R_RISCV_SET8, R_RISCV_SET16, R_RISCV_SET32,
+                    R_RISCV_SET_ULEB128, R_RISCV_SUB_ULEB128
+                )
             } else {
                 names!(
                     R_X86_64_64,
@@ -411,7 +459,7 @@ fn rustle_emit_asm_with_dump(
     }
     let mut command = std::process::Command::new(objdump);
     command.arg("-dr");
-    if !arm {
+    if !arm && !rv64 {
         command.arg("-Mintel");
     }
     let dump = command.arg(std::path::absolute(input)?).output()?;

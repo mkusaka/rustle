@@ -1,4 +1,4 @@
-"""Emit split DWARF 2 through 5 for x86-64 and AArch64 GNU/Linux ahead-of-time objects."""
+"""Emit split DWARF 2 through 5 for x86-64, AArch64 and RV64 GNU/Linux ahead-of-time objects."""
 from pathlib import Path
 import sys
 
@@ -13,7 +13,7 @@ def replace(name, before, after):
     path.write_text(text.replace(before, after))
 
 
-replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-dwo-v1) (rustle-aarch64-dwo-v1)")
+replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-dwo-v1) (rustle-aarch64-dwo-v1) (rustle-rv64-dwo-v1)")
 module = "debuginfo/mod.rs"
 replace(module, "    embed_source: bool,", """    embed_source: bool,
     split: Option<(std::path::PathBuf, Vec<u8>)>,

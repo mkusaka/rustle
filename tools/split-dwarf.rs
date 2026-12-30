@@ -174,6 +174,11 @@ impl DebugContext {
             product.object.architecture(),
             object::Endianness::Little,
         );
+        // GNU RISC-V linkers and readers use the ABI bits in e_flags even
+        // for debug-only ELF files. Match the code object's RVC and ABI.
+        if product.object.architecture() == object::Architecture::Riscv64 {
+            separate.flags = product.object.flags;
+        }
         let dwo = if self.single_dwo {
             &mut product.object
         } else {

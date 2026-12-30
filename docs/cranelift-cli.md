@@ -348,6 +348,16 @@ A later scalar assignment can replace an earlier scalar. Rustle checks
 backend support for every effective target after applying these overrides.
 Cross-compilation uses Cranelift alone and requires a target toolchain.
 
+Rustle reads the nightly `per-package-target` manifest feature.
+An explicit `--target` or a configured `build.target` overrides the package's
+`default-target`. A `forced-target` takes precedence over both.
+For workspace builds, checks, runs, tests, benches and documentation,
+Rustle follows Cargo's default members, `-p`, `--workspace` and `--exclude`.
+A workspace can build a host tool and an ARM64 binary in one invocation.
+Exact member names use Cargo metadata without dependencies. Globs and
+versioned package specifications use Cargo's unstable unit graph when
+per-package target selection is active.
+
 For a static ARM64 musl executable, install the pinned prebuilt
 `aarch64-unknown-linux-musl` Rust standard library and put
 `aarch64-linux-gnu-gcc` and GNU BFD on PATH. Rust uses its bundled
@@ -1897,6 +1907,29 @@ prefix NOP if present, otherwise to the first entry NOP.
 The backend rejects GCS, B-key and PC-modified signing and XRay
 instrumentation when combined with branch protection.
 The separate `aarch64-unknown-linux-pauthtest` target keeps its own ABI.
+
+## RV64 GNU output options
+
+For `--target=riscv64gc-unknown-linux-gnu`, check the Cranelift version
+line for the RV64 marker for each output. Use the GNU cross linker and
+install the corresponding binutils.
+
+| Option | Required RV64 marker |
+|---|---|
+| `--emit=asm` | `(rustle-rv64-asm-v1)` |
+| `-Zemit-stack-sizes` | `(rustle-rv64-sizes-v1)` |
+| `-Zpatchable-function-entry` | `(rustle-rv64-pfe-v1)` |
+| `-Zdebuginfo-compression=zlib` or `zstd` | `(rustle-rv64-dwarf-v1)` |
+| `-Csplit-debuginfo=unpacked` or `packed` | `(rustle-rv64-dwo-v1)` |
+
+For split DWARF on RV64, the pinned nightly requires
+`-Zunstable-options`. For example, use
+`-g -Zunstable-options -Csplit-debuginfo=unpacked -Cstrip=none`.
+The [RV64 debug information test](../tools/test-riscv64-dwarf.py)
+checks the skeleton and split unit IDs for versions 2 through 5
+with both `-Zsplit-dwarf-kind=single` and `split`. It compares the
+packed index with the executable and checks RVC and LP64D flags on
+unpacked objects.
 
 ## AArch64 GNU debug information
 

@@ -54,6 +54,87 @@ for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py
     test "$(find "$CARGO_TARGET_DIR/rustle" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 3
 done
 
+# Rustle must not override Cargo's package default with its usual host target.
+(
+    mkdir -p package-target/src
+    cp src/main.rs package-target/src/
+    cd package-target
+    for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py"; do
+        export CARGO_TARGET_DIR="$work/pkg-$(basename "$cli")"
+        cat >Cargo.toml <<TOML
+cargo-features = ["per-package-target"]
+[package]
+name = "package_target"
+edition = "2024"
+version = "0.1.0"
+default-target = "$target"
+[workspace]
+TOML
+        "$cli" rustle run --offline >stdout
+        grep -Fx "$arch" stdout
+        RUSTLE_CLIF_ONLY=1 "$cli" rustle run --offline --config "build.target='host-tuple'" >stdout
+        grep -Fx "$host" stdout
+        sed -i 's/^default-target/forced-target/' Cargo.toml
+        "$cli" rustle rustc --offline --target host-tuple -- --print=cfg >stdout
+        grep -Fx "target_arch=\"$arch\"" stdout
+    done
+)
+
+# A virtual workspace can select different architectures for different members.
+(
+    mkdir -p mixed-targets/{guest,host}/src
+    cp src/main.rs mixed-targets/guest/src/
+    cp src/main.rs mixed-targets/host/src/
+    cd mixed-targets
+    cat >Cargo.toml <<'TOML'
+[workspace]
+members = ["host", "guest"]
+default-members = ["guest"]
+resolver = "3"
+TOML
+    cat >guest/Cargo.toml <<TOML
+cargo-features = ["per-package-target"]
+[package]
+name = "guest"
+edition = "2024"
+version = "0.1.0"
+default-target = "$target"
+TOML
+    cat >host/Cargo.toml <<'TOML'
+[package]
+name = "host"
+edition = "2024"
+version = "0.1.0"
+TOML
+    for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py"; do
+        export CARGO_TARGET_DIR="$work/mixed-$(basename "$cli")"
+        "$cli" rustle run --offline >stdout
+        grep -Fx "$arch" stdout
+        "$cli" rustle run --offline -p guest@0.1.0 >stdout
+        grep -Fx "$arch" stdout
+        "$cli" rustle build --offline --workspace --message-format=json >artifacts
+        python3 - "$arch" "$host" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+machines = {"x86_64": 62, "aarch64": 183, "riscv64": 243, "s390x": 22}
+actual = {}
+for line in Path("artifacts").read_text().splitlines():
+    item = json.loads(line)
+    if binary := item.get("executable"):
+        with Path(binary).open("rb") as f:
+            header = f.read(20)
+        assert header.startswith(b"\x7fELF")
+        actual[item["target"]["name"]] = int.from_bytes(header[18:20], "little" if header[5] == 1 else "big")
+assert actual == {"guest": machines[sys.argv[1]], "host": machines[sys.argv[2]]}, actual
+PYTHON
+        "$cli" rustle build --offline --workspace --exclude host
+        RUSTLE_CLIF_ONLY=1 "$cli" rustle run --offline -p host >stdout
+        grep -Fx "$host" stdout
+    done
+)
+
 if [[ $arch == aarch64 ]]; then
     # Exercise the exact absolute GNU driver path with a threaded static binary.
     cat > src/main.rs <<'RUST'

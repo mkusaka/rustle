@@ -128,7 +128,7 @@ fn rustle_va_supported<'tcx>(
             let params = arg.get_abi_param(tcx);
             (params.len() <= 2 && params.iter().all(|p| p.value_type.is_int()))
                 || (allow_wide && matches!(arg.mode, PassMode::Cast { .. })
-                    && (aarch64_quad_hfa(tcx, arg, &params) || aarch64_hva(tcx, arg, &params)))
+                    && (aarch64_quad_hfa(tcx, arg, &params, fixed) || aarch64_hva(tcx, arg, &params, fixed)))
                 || (matches!(arg.mode, PassMode::Cast { .. })
                     && (aarch64_hfa_params(&params)
                         || (!tcx.sess.target.is_like_windows

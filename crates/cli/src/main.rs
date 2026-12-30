@@ -202,6 +202,47 @@ fn project_manifest(flags: &[String]) -> Result<PathBuf> {
     Ok(nearest_manifest(&env::current_dir()?).unwrap_or_else(|| "Cargo.toml".into()))
 }
 
+// Cargo metadata omits per-package-target. Never apply one member's
+// setting to a workspace-wide build or an explicitly selected package.
+fn selecting_members(flags: &[String]) -> bool {
+    flags.iter().any(|arg| {
+        matches!(arg.as_str(), "--workspace" | "--all" | "--package")
+            || arg.starts_with("--package=")
+            || short_value(arg, 'p').is_some()
+    })
+}
+
+fn target_manifest(manifest: &Path, workspace: bool) -> Option<toml::Table> {
+    if !manifest.ends_with("Cargo.toml") || !manifest.is_file() {
+        return None;
+    }
+    let text = fs::read_to_string(manifest).ok()?;
+    if !(text.contains("per-package-target") || workspace && text.contains("workspace")) {
+        return None;
+    }
+    toml::from_str(&text).ok()
+}
+
+fn package_target(data: &toml::Table, configured: bool) -> Option<String> {
+    if !data
+        .get("cargo-features")?
+        .as_array()?
+        .iter()
+        .any(|v| v.as_str() == Some("per-package-target"))
+    {
+        return None;
+    }
+    let package = data.get("package")?;
+    let target = package.get("forced-target").or_else(|| {
+        if configured {
+            None
+        } else {
+            package.get("default-target")
+        }
+    })?;
+    target.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
 // Only the same manifest and unmodified Cargo configuration may reuse
 // the target-selection probe. Keep it scoped to one launcher invocation.
 type WorkspaceProbe = (PathBuf, serde_json::Value);
@@ -250,6 +291,22 @@ fn bare_project(
             return Ok(true);
         }
     }
+    classify_bare(
+        flags,
+        selection_metadata(&manifest, flags, configs, probe)?,
+        mixed,
+    )
+}
+
+fn selection_metadata<'a>(
+    manifest: &Path,
+    flags: &[String],
+    configs: &[&str],
+    probe: &'a mut Option<WorkspaceProbe>,
+) -> Result<&'a serde_json::Value> {
+    if let Some((_, data)) = probe {
+        return Ok(data);
+    }
     // Cargo parses all workspace profiles even during target selection.
     // Validate parser opt-ins before exposing them to the first probe.
     let permissions: Vec<_> = configs
@@ -258,10 +315,8 @@ fn bare_project(
         .filter(|value| inline_config::manifest_setting(value))
         .collect();
     inline_config::validate(&permissions)?;
-    let data = metadata(&manifest, &permissions, flags)?;
-    let bare = classify_bare(flags, &data, mixed)?;
-    *probe = Some((std::path::absolute(manifest)?, data));
-    Ok(bare)
+    let data = metadata(manifest, &permissions, flags)?;
+    Ok(&probe.insert((std::path::absolute(manifest)?, data)).1)
 }
 
 fn query_cargo() -> Result<Command> {
@@ -452,17 +507,9 @@ fn harness_action(flags: &[String]) -> Option<&'static str> {
 // Metadata --no-deps cannot tell which dependency features are active:
 // target cfg, dependency kinds, renames and workspace unification all matter.
 // Ask the same Cargo for build roots without running a compiler or build script.
-fn build_roots(flags: &[String], host_units: &mut Option<bool>) -> Result<Vec<serde_json::Value>> {
-    let harness = harness_action(flags);
-    if harness.is_some() {
-        inline_config::validate(&inline_config::overrides(flags)?)?;
-    }
+fn unit_graph(action: &str, flags: &[String]) -> Result<serde_json::Value> {
     let output = query_cargo()?
-        .args([
-            harness.unwrap_or("build"),
-            "-Zunstable-options",
-            "--unit-graph",
-        ])
+        .args([action, "-Zunstable-options", "--unit-graph"])
         .args(
             flags
                 .iter()
@@ -477,6 +524,110 @@ fn build_roots(flags: &[String], host_units: &mut Option<bool>) -> Result<Vec<se
     if graph["version"] != 1 {
         return Err("unsupported Cargo unit graph version".into());
     }
+    Ok(graph)
+}
+
+// Resolve exact Cargo roots, including package specs, exclusions, workspace
+// default members and forced targets. An ordinary workspace needs no graph.
+fn workspace_platforms(
+    action: &str,
+    flags: &[String],
+    configs: &[&str],
+    probe: &mut Option<WorkspaceProbe>,
+    host_target: bool,
+    cross_targets: &std::collections::BTreeSet<String>,
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut platforms = std::collections::BTreeSet::new();
+    if !matches!(
+        action,
+        "build" | "run" | "check" | "rustc" | "rustdoc" | "doc" | "test" | "bench" | "watch"
+    ) {
+        return Ok(platforms);
+    }
+    let manifest = project_manifest(flags)?;
+    let selection = selection_metadata(&manifest, flags, configs, probe)?;
+    let configured = host_target || !cross_targets.is_empty();
+    let members = selection["packages"]
+        .as_array()
+        .ok_or("missing Cargo packages")?;
+    let mut overrides = std::collections::BTreeMap::new();
+    for package in members {
+        if let Some(path) = package["manifest_path"].as_str()
+            && let Some(data) = target_manifest(Path::new(path), false)
+            && let Some(target) = package_target(&data, configured)
+        {
+            overrides.insert(
+                package["id"].as_str().ok_or("missing Cargo package id")?,
+                target,
+            );
+        }
+    }
+    if overrides.is_empty() {
+        return Ok(platforms);
+    }
+    let options = selection_options(flags)?;
+    if !options.complex {
+        // Exact names and default members need only metadata --no-deps.
+        for package in members {
+            let name = package["name"]
+                .as_str()
+                .ok_or("missing Cargo package name")?;
+            let selected = if options.all {
+                !options.exclusions.contains(&name)
+            } else if !options.packages.is_empty() {
+                options.packages.contains(&name)
+            } else {
+                selection["workspace_default_members"]
+                    .as_array()
+                    .is_some_and(|ids| ids.contains(&package["id"]))
+            };
+            if !selected {
+                continue;
+            }
+            let id = package["id"].as_str().ok_or("missing Cargo package id")?;
+            if let Some(target) = overrides.get(id) {
+                platforms.insert(target.clone());
+            } else {
+                if host_target || !configured {
+                    platforms.insert(TARGET.to_owned());
+                }
+                platforms.extend(cross_targets.iter().cloned());
+            }
+        }
+        return Ok(platforms);
+    }
+    // Use Cargo's package spec and glob resolution. Cargo run on the
+    // pinned nightly panics with --unit-graph, so use build for selection.
+    inline_config::validate(configs)?;
+    let action = match action {
+        "watch" if flags.iter().any(|s| s == "--run-tests") => "test",
+        "watch" | "run" => "build",
+        other => other,
+    };
+    let graph = unit_graph(action, flags)?;
+    for root in graph["roots"]
+        .as_array()
+        .ok_or("missing Cargo unit graph roots")?
+    {
+        let unit = root
+            .as_u64()
+            .and_then(|n| graph["units"].get(n as usize))
+            .ok_or("invalid Cargo unit graph root")?;
+        let target = match &unit["platform"] {
+            serde_json::Value::Null => TARGET,
+            value => value.as_str().ok_or("invalid Cargo unit graph platform")?,
+        };
+        platforms.insert(target.to_owned());
+    }
+    Ok(platforms)
+}
+
+fn build_roots(flags: &[String], host_units: &mut Option<bool>) -> Result<Vec<serde_json::Value>> {
+    let harness = harness_action(flags);
+    if harness.is_some() {
+        inline_config::validate(&inline_config::overrides(flags)?)?;
+    }
+    let graph = unit_graph(harness.unwrap_or("build"), flags)?;
     let units = graph["units"].as_array().ok_or("missing Cargo units")?;
     let roots = graph["roots"]
         .as_array()
@@ -520,7 +671,18 @@ fn build_roots(flags: &[String], host_units: &mut Option<bool>) -> Result<Vec<se
         .collect()
 }
 
-fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -> Result<bool> {
+struct SelectionOptions<'a> {
+    packages: Vec<&'a str>,
+    exclusions: Vec<&'a str>,
+    bins: Vec<&'a str>,
+    examples: Vec<&'a str>,
+    all: bool,
+    all_bins: bool,
+    complex: bool,
+    glob: bool,
+}
+
+fn selection_options(flags: &[String]) -> Result<SelectionOptions<'_>> {
     let mut packages = Vec::new();
     let mut exclusions = Vec::new();
     let mut bins = Vec::new();
@@ -566,6 +728,29 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
         complex |= glob || value.contains(['@', ':', '#', '/']);
         names.push(value);
     }
+    Ok(SelectionOptions {
+        packages,
+        exclusions,
+        bins,
+        examples,
+        all,
+        all_bins,
+        complex,
+        glob,
+    })
+}
+
+fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -> Result<bool> {
+    let SelectionOptions {
+        packages,
+        exclusions,
+        bins,
+        examples,
+        all,
+        all_bins,
+        complex,
+        glob,
+    } = selection_options(flags)?;
     let running = matches!(flags.first().map(String::as_str), Some("run" | "r"))
         || flags.iter().any(|arg| arg == "--run");
     // A build can select multiple package and target patterns. Compare the
@@ -1889,8 +2074,33 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
     } else {
         explicit
     };
+    let explicit_target = host_target || !cross_targets.is_empty();
+    let mut probe = None;
+    let manifest = project_manifest(flags)?;
+    let data = target_manifest(&manifest, true).unwrap_or_default();
+    let mut platforms = std::collections::BTreeSet::new();
+    if selecting_members(flags)
+        || data
+            .get("workspace")
+            .is_some_and(|w| !data.contains_key("package") || w.get("default-members").is_some())
+    {
+        platforms = workspace_platforms(
+            action,
+            flags,
+            &configs,
+            &mut probe,
+            host_target,
+            &cross_targets,
+        )?;
+    } else if let Some(target) = package_target(&data, explicit_target) {
+        platforms.insert(target);
+    }
+    let (host_target, cross_targets) = if platforms.is_empty() {
+        (host_target, cross_targets)
+    } else {
+        target_set(platforms.iter().map(String::as_str))?
+    };
     let cross = !cross_targets.is_empty();
-    let explicit_target = host_target || cross;
     if cross
         && (!(automatic || requested == "cranelift")
             || !matches!(
@@ -1917,7 +2127,6 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
                 "Cross-compilation requires a oneshot Cranelift-only build, check, run, test, bench, fix, package, clippy, nextest run/list, non-resident watch, doc, rustdoc, report or rustc".into(),
             );
     }
-    let mut probe = None;
     let mut mixed = false;
     let bare = automatic
         && !cross
@@ -2486,8 +2695,9 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
     }
     // Reports read the same isolated Cargo directories as the build.
     // Cargo report does not accept a compiler target argument.
-    if !explicit_target && action != "report" {
-        cmd.args(["--target", TARGET]);
+    // A single synthetic target would override a mixed workspace's defaults.
+    if !explicit_target && platforms.len() <= 1 && action != "report" {
+        cmd.args(["--target", platforms.first().map_or(TARGET, String::as_str)]);
     }
     if clif_abort {
         if let Some(name) = profile.or((action == "bench").then_some("bench")) {
@@ -2733,6 +2943,39 @@ mod tests {
             std::fs::write(path, []).unwrap();
         }
         assert_eq!(super::sorted_paths(dir.path()).unwrap(), paths);
+    }
+
+    #[test]
+    fn per_package_target_precedence() -> super::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let manifest = dir.path().join("Cargo.toml");
+        let path = format!("-m{}", manifest.display());
+        let probe = |flags: &[String], configured| {
+            if super::selecting_members(flags) {
+                return None;
+            }
+            let manifest = super::project_manifest(flags).ok()?;
+            let data = super::target_manifest(&manifest, true)?;
+            super::package_target(&data, configured)
+        };
+        for (key, forced) in [("default-target", false), ("forced-target", true)] {
+            std::fs::write(
+                &manifest,
+                format!(
+                    "cargo-features=['per-package-target']\n[package]\nname='app'\n{key}='{}'\n",
+                    super::ARM64
+                ),
+            )?;
+            assert_eq!(
+                probe(std::slice::from_ref(&path), false).as_deref(),
+                Some(super::ARM64)
+            );
+            assert_eq!(probe(std::slice::from_ref(&path), true).is_some(), forced);
+            for arg in ["--workspace", "--all", "-vpother", "--package=other"] {
+                assert!(probe(&[path.clone(), arg.into()], false).is_none());
+            }
+        }
+        Ok(())
     }
 
     #[test]

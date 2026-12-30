@@ -29,7 +29,7 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
             let dwarf = cg.dwarf_version.or(z.dwarf_version).unwrap_or(sess.target.default_dwarf_version);
             if !(2..=5).contains(&dwarf)
                 || !matches!(sess.opts.target_triple.to_string().as_str(),
-                    "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu")
+                    "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu")
             {
                 sess.dcx().fatal("Cranelift needs DWARF 2 through 5. Use -Csplit-debuginfo=off");
             }

@@ -41,15 +41,22 @@ impl Copy for V128 {}
     for ty in ("V128", "f128"):
         if ty in selected:
             layouts.extend([(ty, 2, 32), (ty, 4, 32), (ty, 4, 64)])
+    # Packing changes the record alignment but not its member slots.
+    layouts.extend((ty, n, 1) for ty, n in product(selected, (2, 3, 4)))
     for ty, count, alignment in layouts:
         values, result = kinds[ty]
-        record = f"H{count}{ty}" + (f"Aligned{alignment}" if alignment else "")
-        fields = ", ".join([ty] * count)
-        align = f", align({alignment})" if alignment else ""
-        src.append(f"#[repr(C{align})] pub struct {record}({fields});")
         # One or both records may spill. The second record and scalar tail
         # expose incorrect stack strides even when the first field survives.
-        prefixes = (5, 7, 8, 9) if alignment not in (0, 16) else (0, 4, 5, 6, 7, 8, 9)
+        if alignment == 1:
+            suffix, align = "Packed", ", packed"
+            prefixes = (7, 9)
+        else:
+            suffix = f"Aligned{alignment}" if alignment else ""
+            align = f", align({alignment})" if alignment else ""
+            prefixes = (5, 7, 8, 9) if alignment not in (0, 16) else (0, 4, 5, 6, 7, 8, 9)
+        record = f"H{count}{ty}{suffix}"
+        fields = ", ".join([ty] * count)
+        src.append(f"#[repr(C{align})] pub struct {record}({fields});")
         for prefix in prefixes:
             key = f"{record}_{prefix}"
             params = [f"p{i}: {ty}" for i in range(prefix)]

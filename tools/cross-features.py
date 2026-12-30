@@ -684,7 +684,7 @@ text = arm.read_text()
 anchor = '        "llvm.aarch64.isb" => {'
 if text.count(anchor) != 1:
     raise SystemExit("Unexpected AArch64 floating-point dispatcher")
-instructions = {1: {}, 2: {}}
+instructions = {1: {}, 2: {}, 3: {}}
 for shape, size, reg in (("f16", "h", "h0"), ("v4f16", "d", "v0.4h"), ("v8f16", "q", "v0.8h"),
                          ("f32", "s", "s0"), ("f64", "d", "d0"), ("v1f64", "d", "d0"),
                          ("v2f32", "d", "v0.2s"), ("v4f32", "q", "v0.4s"), ("v2f64", "q", "v0.2d")):
@@ -723,17 +723,38 @@ for shape, size, reg in (("f16", "h", "h0"), ("v4f16", "d", "v0.4h"), ("v8f16", 
             for op in ("urecpe", "ursqrte"):
                 instructions[1][f"{op}.{shape.replace('f', 'i')}"] = (size, f"{op} {reg}, {reg}", size)
 
+    if vector:
+        for angle in (90, 270):
+            asm = f"fcadd {reg}, {reg}, {reg.replace('0', '1')}, #{angle}"
+            instructions[2][f"vcadd.rot{angle}.{shape}"] = (size, asm, size)
+        for angle in (0, 90, 180, 270):
+            asm = f"fcmla {reg}, {reg.replace('0', '1')}, {reg.replace('0', '2')}, #{angle}"
+            instructions[3][f"vcmla.rot{angle}.{shape}"] = (size, asm, size)
+        if not shape.endswith("f16"):
+            for op in ("frint32x", "frint32z", "frint64x", "frint64z"):
+                instructions[1][f"{op}.{shape}"] = (size, f"{op} {reg}, {reg}", size)
+        else:
+            lanes = 2 if size == "d" else 4
+            for op in ("fmlal", "fmlal2", "fmlsl", "fmlsl2"):
+                asm = f"{op} v0.{lanes}s, v1.{lanes}h, v2.{lanes}h"
+                instructions[3][f"{op}.v{lanes}f32.{shape}"] = (size, asm, size)
+instructions[1]["fcvtxn.v2f32.v2f64"] = ("q", "fcvtxn v0.2s, v0.2d", "d")
+
+# The scalar FRINT intrinsics live directly under llvm.aarch64.
+for op in ("frint32x", "frint32z", "frint64x", "frint64z"):
+    instructions[1][f"{op}.f64"] = ("d", f"{op} d0, d0", "d")
 arms = []
 for count, mapping in instructions.items():
     patterns = []
     bodies = []
     for name, (size, instruction, dest) in mapping.items():
-        pattern = f'"llvm.aarch64.neon.{name}"'
+        namespace = "aarch64" if name.startswith("frint") and name.endswith(".f64") else "aarch64.neon"
+        pattern = f'"llvm.{namespace}.{name}"'
         patterns.append(pattern)
         loads = "".join(f"ldr {size}{i}, [x{i}]\n" for i in range(count))
         template = (loads + instruction + f"\nstr {dest}0, [x{count}]").replace("\n", "\\n")
         bodies.append(f'                {pattern} => "{template}",')
-    inputs = ["a", "b"][:count]
+    inputs = ["a", "b", "c"][:count]
     arms.append("        " + "\n        | ".join(patterns) + " => {")
     arms.append(f"            intrinsic_args!(fx, args => ({', '.join(inputs)}); intrinsic);")
     arms.append("            let asm = match intrinsic {")

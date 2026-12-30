@@ -20,8 +20,9 @@ text = text[:start] + """            arm64: sess.target.arch == rustc_target::sp
                 if sess.target.arch == rustc_target::spec::Arch::AArch64 {
                     // GAS defaults to the baseline ISA. Mirror only the extensions
                     // enabled by this compiler, including per-CPU defaults.
-                    for name in ["aes", "sha2", "sha3", "crc", "rdm", "lse", "fp16", "dotprod", "i8mm"] {
+                    for name in ["aes", "sha2", "sha3", "crc", "rdm", "lse", "fp16", "dotprod", "i8mm", "fcma", "frintts", "fhm"] {
                         if sess.internal_target_features.contains(&rustc_span::Symbol::intern(name)) {
+                            let name = if name == "fhm" { "fp16fml" } else { name };
                             writeln!(directives, ".arch_extension {name}").unwrap();
                         }
                     }
@@ -105,6 +106,12 @@ text = text.replace(after, after + r"""
 
 # A function-local extension must not disable a module-wide feature when
 # the wrapper restores the ISA for subsequent asm blocks.
+# The Rust target feature and the GNU assembler extension differ in name.
+for directive in (".arch_extension {}", ".arch_extension no{}"):
+    old = f'"{directive}", feature.name'
+    if text.count(old) != 1:
+        raise SystemExit("Unexpected AArch64 assembly extension")
+    text = text.replace(old, f'"{directive}", ' + 'if feature.name.as_str() == "fhm" { "fp16fml" } else { feature.name.as_str() }')
 anchor = "if feature.name == sym::neon {"
 if text.count(anchor) != 2:
     raise SystemExit("Unexpected AArch64 asm feature guards")

@@ -10,6 +10,7 @@ C = """
 #include <stdarg.h>
 #include <stdint.h>
 #include <string.h>
+typedef struct { __fp16 x, y; } HalfPair;
 _Static_assert(sizeof(long double) == 16, "AAPCS64 binary128 required");
 """
 RUST = """
@@ -19,6 +20,12 @@ use std::hint::black_box;
 use std::simd::Simd;
 #[derive(Copy, Clone)]
 #[repr(C)] struct Record<T, const N: usize>([T; N]);
+#[derive(Copy, Clone)]
+#[repr(C, packed)] struct Packed<T, const N: usize>([T; N]);
+#[derive(Copy, Clone)]
+#[repr(C)] struct Pair<A, B>(A, B);
+#[derive(Copy, Clone)]
+#[repr(transparent)] struct Half(f16);
 macro_rules! aligned {
     ($name:ident, $align:literal) => {
         #[derive(Copy, Clone)]
@@ -70,6 +77,39 @@ typedef struct {{ {key}_lane fields[{n}]; }} {key}_t;
         yield key, typedef, value, range(3, 10)
 
 
+def nested_records():
+    # Keep a binary16 leaf count of two to four across different
+    # combinations of C structs, transparent wrappers and arrays.
+    for key, fields, value in (
+        ("outer", "HalfPair a;", "Record([Pair(1.0f16, 2.0f16)])"),
+        ("triple", "HalfPair a; __fp16 b;", "Pair(Pair(1.0f16, 2.0f16), 3.0f16)"),
+        ("both", "HalfPair a, b;", "Pair(Pair(1.0f16, 2.0f16), Pair(3.0f16, 4.0f16))"),
+        ("pairs", "HalfPair a[2];", "Record([Pair(1.0f16, 2.0f16), Pair(3.0f16, 4.0f16)])"),
+        ("rows", "__fp16 a[2][2];", "Record([[1.0f16, 2.0f16], [3.0f16, 4.0f16]])"),
+        ("combo", "__fp16 a[2], b[1];", "Pair([1.0f16, 2.0f16], [3.0f16])"),
+        ("wrapped", "__fp16 a[3];", "Record([Half(1.0), Half(2.0), Half(3.0)])"),
+    ):
+        yield key, f"typedef struct {{ {fields} }} {key}_t;", value, (3, 7, 8, 9)
+
+
+def packed_records():
+    # An odd number of spilled arguments distinguishes eight-byte
+    # stack slots from the alignment needed for wider members.
+    for n in (1, 2, 3, 4):
+        key = f"packed_half{n}"
+        typedef = f"typedef struct __attribute__((packed)) {{ __fp16 fields[{n}]; }} {key}_t;"
+        value = f"Packed::<f16, {n}>(std::array::from_fn(|i| (i + 1) as f16))"
+        yield key, typedef, value, (3, 7, 8, 9)
+        key = f"vec_packed64x{n}"
+        typedef = f"""
+typedef uint32_t {key}_lane __attribute__((vector_size(8)));
+typedef struct __attribute__((packed)) {{ {key}_lane fields[{n}]; }} {key}_t;
+"""
+        value = (f"Packed::<Simd<u32, 2>, {n}>(std::array::from_fn(|i| "
+                 "Simd::from_array(std::array::from_fn(|j| (i * 10 + j + 1) as u32))))")
+        yield key, typedef, value, (3, 7, 8, 9)
+
+
 def aligned_records():
     # Explicit alignment, no padding. The first integer spill leaves
     # an odd stack slot when gp == 6.
@@ -101,7 +141,8 @@ def fixture():
     c, records = [C], [C]
     rust = [RUST, "fn main() {"]
     count = forwarded = 0
-    for key, typedef, value, prefix in (*shapes(), *vector_records(), *aligned_records()):
+    for key, typedef, value, prefix in (*shapes(), *vector_records(), *aligned_records(), *packed_records(),
+                                       *nested_records()):
         receiver = records if key.startswith("vec") else c
         receiver.append(f"""
 {typedef}

@@ -40,10 +40,14 @@ impl Copy for V128 {}
     for ty in ("f128", "V128"):
         layouts.extend([(2, ty, "named", 32), (4, ty, "named", 32), (4, ty, "named", 64)])
     layouts.extend([(4, "f64", "named", 32), (4, "V64", "named", 32)])
+    packed = ("f16", "BFloat", "f128", "V64", "V128")
+    layouts.extend((n, ty, "named", 1) for n, ty in product((2, 3, 4), packed))
     for n, ty, mode, alignment in layouts:
         tag = mode if alignment in (0, 16) else f"{mode}A{alignment}_"
         record = f"Record{tag}{n}{ty}"
         align = f", align({alignment})" if alignment else ""
+        if alignment == 1:
+            align = ", packed"
         suffix = "f64,u64" if mode == "fixed" else "..."
         names = "tail:f64,last:u64" if mode == "fixed" else "mut ap:..."
         load = "" if mode == "fixed" else """
@@ -89,7 +93,7 @@ def check_unnamed(compiler, plugin, target):
     # Linux receivers support binary16 records. Identical register widths
     # must not make unnamed bfloat16 records look like binary16.
     if target in ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"):
-        kinds = ("BFloatPair", "BFloatArray")
+        kinds = ("BFloatPair", "BFloatArray", "NestedBFloat", "NestedPairs", "PackedQuad", "PackedHV")
     else:
         kinds = ("Vector", "Record", "Quad", "AlignedPair", "AlignedVectors")
     if target.startswith("aarch64-apple-"):
@@ -105,6 +109,10 @@ def check_unnamed(compiler, plugin, target):
 #[lang = "f16b"] #[repr(transparent)] pub struct BFloat(u16);
 #[repr(C)] pub struct BFloatPair(BFloat, BFloat);
 #[repr(C)] pub struct BFloatArray([BFloat; 2]);
+#[repr(C)] pub struct NestedBFloat(BFloatPair, BFloat);
+#[repr(C)] pub struct NestedPairs([BFloatPair; 2]);
+#[repr(C, packed)] pub struct PackedQuad(f128, f128);
+#[repr(C, packed)] pub struct PackedHV(Vector, Vector);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn send_unnamed(
     sink: unsafe extern "C" fn(u64, ...) -> u64, word: u64, x: {ty},

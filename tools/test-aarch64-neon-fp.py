@@ -20,6 +20,22 @@ def cases():
                         yield f"v{op}v{q}_{ty}", 1
         for op in ("mulx", "recps", "rsqrts", "recpe", "rsqrte", "recpx"):
             yield f"v{op}{scalar}_{ty}", 2 if op in ("mulx", "recps", "rsqrts") else 1
+    for ty in ("f16", "f32", "f64"):
+        for q in ("", "q"):
+            if ty != "f64" or q:
+                for rotation in ("90", "270"):
+                    yield f"vcadd{q}_rot{rotation}_{ty}", 2
+                for rotation in ("", "_rot90", "_rot180", "_rot270"):
+                    yield f"vcmla{q}{rotation}_{ty}", 3
+            if ty != "f16":
+                for width in (32, 64):
+                    for mode in ("x", "z"):
+                        yield f"vrnd{width}{mode}{q}_{ty}", 1
+            else:
+                for op in ("vfmlal", "vfmlsl"):
+                    for half in ("low", "high"):
+                        yield f"{op}{q}_{half}_f16", 3
+    yield "vcvtx_f32_f64", 1
     for op in ("max", "min", "maxnm", "minnm"):
         yield f"v{op}h_f16", 2
     for op in ("recpe", "rsqrte"):
@@ -31,7 +47,7 @@ def fixture(names):
     # Copy only the low bytes required by each operand, even for scalar
     # variants. Every result occupies a zero-padded 16-byte record.
     source = r"""
-#![feature(stdarch_neon_f16)]
+#![feature(stdarch_neon_f16, stdarch_neon_fcma, stdarch_neon_ftts)]
 use std::arch::aarch64::*;
 use std::io::Write;
 unsafe fn read<T:Copy>(x: &u128) -> T {
@@ -46,9 +62,12 @@ fn emit<T:Copy>(out: &mut Vec<u8>, x: T) {
 }
 fn main() {
     assert!(std::arch::is_aarch64_feature_detected!("fp16"));
+    assert!(std::arch::is_aarch64_feature_detected!("fcma"));
+    assert!(std::arch::is_aarch64_feature_detected!("frintts"));
+    assert!(std::arch::is_aarch64_feature_detected!("fhm"));
     unsafe { exercise() };
 }
-#[target_feature(enable = "fp16")]
+#[target_feature(enable = "fp16,fcma,frintts,fhm")]
 unsafe fn exercise() {
     let edge = [0u64, 1, 0x8000000080000000, 0x7f800000ff800000, 0x7fc123457fa12345,
                 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000123,
@@ -63,10 +82,12 @@ unsafe fn exercise() {
         };
         let x = std::hint::black_box(next(i));
         let y = std::hint::black_box(next(i/edge.len()));
+        let z = std::hint::black_box(next(i+7));
         unsafe {
 """
     for name, arity in names:
-        source += f"emit(&mut out, {name}(read(&x){',read(&y)' if arity == 2 else ''}));\n"
+        operands = ", ".join(f"read(&{reg})" for reg in "xyz"[:arity])
+        source += f"emit(&mut out, {name}({operands}));\n"
     return source + "}} std::io::stdout().write_all(&out).unwrap(); }"
 
 
