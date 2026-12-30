@@ -410,7 +410,9 @@ The same applies to `-Zprofile-rustflags`, `-Zcodegen-backend` and
 declare other profiles, even if Rustle cannot build them. Selecting an
 incompatible backend still fails.
 
-For a single-file package, use `cargo rustle run -Zscript -m tool.rs`
+For a single-file package, `cargo rustle -Zscript tool.rs --help` passes
+`--help` to the program. Use a path such as `./tool` for extensionless scripts.
+To pass Cargo options after the command, use `cargo rustle run -Zscript -m tool.rs`
 or `cargo rustle test -Zscript -m tool.rs`. Cargo supplies the script's
 cache directories, even when the file sits inside another workspace.
 
@@ -696,6 +698,11 @@ For `f32` and `f64`, the backend also differentiates individual fields of
 a standard `sin_cos()` result before MIR inlining, including destructuring.
 The `is_normal` and `is_subnormal` predicates use the IEEE magnitude
 bits for `f32` and `f64`, including when the call is not inlined.
+Repeated pointer casts in an inlined autodiff wrapper are accepted only
+when every write resolves to the same unaliased function instance.
+Direct `match`, `matches!` and comparisons with `FpCategory` constants
+using `==` or `!=` on `x.classify()` route the derivative to the
+selected arm using the compiler's actual `FpCategory` discriminants.
 For `clamp`, the input carries the derivative at either bound and for a
 NaN input. Outside the interval the selected bound carries it. The backend
 calls the original method, including its panic for reversed or NaN bounds.

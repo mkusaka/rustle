@@ -54,9 +54,13 @@ fn primal<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, source: &Operand<'tcx>) -> Option
             writes += usize::from(context.is_mutating_use());
         }
     }).visit_body(fx.mir);
-    if writes != 1 || borrowed {
+    if writes == 0 || borrowed {
         return None;
     }
+    // MIR inlining can duplicate the same reification across match
+    // arms. Require every write to be a direct assignment resolving to
+    // the exact same instance, including its generic arguments.
+    let mut assignments = 0;
     let mut result = None;
     for block in fx.mir.basic_blocks.iter() {
         for stmt in &block.statements {
@@ -64,6 +68,8 @@ fn primal<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, source: &Operand<'tcx>) -> Option
             if assign.0.local != place.local {
                 continue;
             }
+            if !assign.0.projection.is_empty() { return None; }
+            assignments += 1;
             let id = match &assign.1 {
                 Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::ReifyFnPointer(_), _),
                              operand, _) => {
@@ -73,11 +79,12 @@ fn primal<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, source: &Operand<'tcx>) -> Option
                 Rvalue::Use(x, _) if x.constant().is_some() => primal(fx, x)?,
                 _ => return None,
             };
-            if result.replace(id).is_some() {
+            if result.replace(id).is_some_and(|previous| previous != id) {
                 return None;
             }
         }
     }
+    if assignments != writes { return None; }
     result
 }
 
@@ -1432,6 +1439,7 @@ fn standard_math(tcx: TyCtxt<'_>, id: DefId, single: bool) -> Option<&'static st
     {
         return match (single, tcx.item_name(id).as_str()) {
             (true, "cbrtf") | (false, "cbrt") => Some("cbrt"),
+            (true, "fdimf") | (false, "fdim") => Some("fdim"),
             _ => None,
         };
     }
@@ -1476,7 +1484,7 @@ fn core_float_method<'tcx>(
 
 // Non-inlined is_normal and is_subnormal go through FpCategory. Compare
 // unsigned magnitudes so signaling NaNs and subnormals need no float ops.
-fn normality(fx: &mut FunctionCx<'_, '_, '_>, x: Value, normal: bool) -> Value {
+fn float_magnitude(fx: &mut FunctionCx<'_, '_, '_>, x: Value) -> (Value, i64, i64) {
     let (bits, mask, min, inf) = if fx.bcx.func.dfg.value_type(x) == types::F32 {
         (types::I32, i32::MAX as i64, f32::MIN_POSITIVE.to_bits() as i64, f32::INFINITY.to_bits() as i64)
     } else {
@@ -1485,10 +1493,81 @@ fn normality(fx: &mut FunctionCx<'_, '_, '_>, x: Value, normal: bool) -> Value {
     let raw = codegen_bitcast(fx, bits, x);
     let mask = fx.bcx.ins().iconst(bits, mask);
     let magnitude = fx.bcx.ins().band(raw, mask);
+    (magnitude, min, inf)
+}
+
+fn normality(fx: &mut FunctionCx<'_, '_, '_>, x: Value, normal: bool) -> Value {
+    let (magnitude, min, inf) = float_magnitude(fx, x);
     let (lo, hi) = if normal { (min, inf) } else { (1, min) };
     let above = fx.bcx.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, magnitude, lo);
     let below = fx.bcx.ins().icmp_imm_u(IntCC::UnsignedLessThan, magnitude, hi);
     fx.bcx.ins().band(above, below)
+}
+
+// Get discriminants from rustc; FpCategory has no stable integer encoding.
+fn category_tags<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<[u128; 5]> {
+    let ty::Adt(def, _) = *ty.kind() else { return None };
+    if !def.is_enum() || def.did().is_local() || def.variants().len() != 5
+        || tcx.lang_items().sized_trait()?.krate != def.did().krate
+        || tcx.item_name(def.did()).as_str() != "FpCategory"
+    {
+        return None;
+    }
+    let mut tags = [None; 5];
+    for (idx, v) in def.variants().iter_enumerated() {
+        let i = match v.name.as_str() {
+            "Nan" => 0, "Infinite" => 1, "Zero" => 2, "Subnormal" => 3, "Normal" => 4,
+            _ => return None,
+        };
+        tags[i] = Some(ty.discriminant_for_variant(tcx, idx)?.val);
+    }
+    Some([tags[0]?, tags[1]?, tags[2]?, tags[3]?, tags[4]?])
+}
+
+fn category_ref<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    let ty::Ref(_, target, mutability) = *ty.kind() else { return None };
+    if mutability.is_mut() { return None; }
+    category_tags(tcx, target)?;
+    Some(target)
+}
+
+// PartialEq takes shared borrows. Local borrows carry the existing
+// discriminant; promoted constants still have their actual enum layout.
+fn category_operand<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>,
+    locals: &[Option<ScalarValue>], op: &Operand<'tcx>,
+) -> Option<Value> {
+    let category = category_ref(fx.tcx, op.ty(body, fx.tcx))?;
+    if let Some(local) = op.place().and_then(|p| p.as_local()) {
+        if local.index() <= body.arg_count { return None; }
+        return Some(locals[local.index()]?.0);
+    }
+    op.constant()?;
+    let addr = codegen_operand(fx, op).load_scalar(fx);
+    let place = CPlace::for_ptr(Pointer::new(addr), fx.layout_of(category));
+    let value = place.to_cvalue(fx).load_scalar(fx);
+    let repr = fx.bcx.func.dfg.value_type(value);
+    if repr == fx.pointer_type {
+        Some(value)
+    } else if repr.bits() < fx.pointer_type.bits() {
+        Some(fx.bcx.ins().uextend(fx.pointer_type, value))
+    } else {
+        None
+    }
+}
+
+fn classify_float(fx: &mut FunctionCx<'_, '_, '_>, x: Value, tags: [u128; 5]) -> Value {
+    let (magnitude, min, inf) = float_magnitude(fx, x);
+    let [nan, infinite, zero, sub, normal] =
+        tags.map(|tag| fx.bcx.ins().iconst(fx.pointer_type, tag as i64));
+    let empty = fx.bcx.ins().icmp_imm_u(IntCC::Equal, magnitude, 0);
+    let small = fx.bcx.ins().select(empty, zero, sub);
+    let tiny = fx.bcx.ins().icmp_imm_u(IntCC::UnsignedLessThan, magnitude, min);
+    let finite = fx.bcx.ins().select(tiny, small, normal);
+    let exceptional = fx.bcx.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, magnitude, inf);
+    let exact = fx.bcx.ins().icmp_imm_u(IntCC::Equal, magnitude, inf);
+    let special = fx.bcx.ins().select(exact, infinite, nan);
+    fx.bcx.ins().select(exceptional, special, finite)
 }
 
 // Keep core's own bound checks and panic behavior. The derivative follows
@@ -1574,6 +1653,20 @@ fn math(
         }
     };
     let abi = AbiParam::new(if single { types::F32 } else { types::F64 });
+    if let [a, b] = args && name == "fdim" {
+        let y = fx.lib_call(if single { "fdimf" } else { "fdim" },
+                            vec![abi, abi], vec![abi], &[a.0, b.0])[0];
+        // abs_sub has a flat branch for a <= b, including equal infinities.
+        // Disable the whole difference there, even with nonfinite seeds.
+        let positive = fx.bcx.ins().fcmp(FloatCC::GreaterThan, a.0, b.0);
+        let nan = fx.bcx.ins().fcmp(FloatCC::NotEqual, y, y);
+        let enabled = fx.bcx.ins().bor(positive, nan);
+        let zero = constant(fx, 0.);
+        let one = constant(fx, 1.);
+        let slope = fx.bcx.ins().select(nan, y, one);
+        let difference = graph.node(a.edge(Product(slope)), b.edge(NegativeProduct(slope)), None);
+        return Some(graph.record(y, difference.map(|i| (i, Selected { enabled, zero })), None, None));
+    }
     if let [a, b] = args && matches!(name, "hypot" | "atan2") {
         let radius = name == "hypot";
         let symbol = match (radius, single) {
@@ -2008,6 +2101,20 @@ fn block_effects<'tcx>(
         // The sole writable reference is represented by its current scalar
         // value in locals. A write replaces the previous graph edge.
         let dst_ty = if output_store(dst) { ty } else { body.local_decls[dst.local].ty };
+        if integers.is_empty() && dst.local.index() > body.arg_count
+            && let Some(category) = category_ref(tcx, dst_ty)
+        {
+            let tag = match rhs {
+                Rvalue::Ref(_, _, place) if place.projection.is_empty()
+                    && place.local.index() > body.arg_count
+                    && body.local_decls[place.local].ty == category =>
+                    locals[place.local.index()].map(|v| v.0),
+                Rvalue::Use(op, _) => category_operand(fx, body, locals, op),
+                _ => None,
+            }.unwrap_or_else(|| fail("unsupported FpCategory borrow"));
+            locals[dst.local.index()] = Some(ScalarValue(tag, None));
+            continue;
+        }
         if matches!(dst_ty.kind(), ty::FnPtr(..)) && static_item(fx, body, dst.local).is_some() {
             // The call consumes the item directly, without loading a runtime address.
             continue;
@@ -2085,6 +2192,29 @@ fn block_effects<'tcx>(
             let (value, overflow) = checked.load_scalar_pair(fx);
             locals[dst.local.index()] = Some(ScalarValue(value, None));
             predicates[dst.local.index()] = Some(overflow);
+            continue;
+        }
+        // Partially inlined classify can retain enum constants in
+        // individual arms before the shared discriminant read.
+        if integers.is_empty() && dst.local.index() > body.arg_count
+            && let Rvalue::Use(op, _) = rhs
+            && let Some(c) = op.constant()
+            && let Some(tags) = category_tags(tcx, dst_ty)
+        {
+            let tag = crate::constant::eval_mir_constant(fx, c).0.try_to_scalar_int()
+                .map(|value| value.to_uint(value.size()))
+                .filter(|value| tags.contains(value))
+                .unwrap_or_else(|| fail("unsupported FpCategory constant"));
+            let raw = fx.bcx.ins().iconst(fx.pointer_type, tag as i64);
+            locals[dst.local.index()] = Some(ScalarValue(raw, None));
+            continue;
+        }
+        if integers.is_empty() && dst_ty == tcx.types.isize
+            && let Rvalue::Discriminant(p) = rhs
+            && p.projection.is_empty() && p.local.index() > body.arg_count
+            && category_tags(tcx, body.local_decls[p.local].ty).is_some()
+        {
+            locals[dst.local.index()] = locals[p.local.index()];
             continue;
         }
         if integers.is_empty() && counters::integer(dst_ty) {
@@ -2240,6 +2370,19 @@ fn block_effects<'tcx>(
             locals[destination.local.index()] = Some(x);
             return None;
         }
+        if integers.is_empty() && destination.projection.is_empty()
+            && destination.local.index() > body.arg_count
+            && let Some(tags) = category_tags(tcx, body.local_decls[destination.local].ty)
+            && let [arg] = &args[..]
+            && let Some((method, _)) = func.const_fn_def()
+            && core_float_method(tcx, method, ty).is_some_and(|name| name.as_str() == "classify")
+        {
+            let x = read(fx, body, locals, fields, &mut expansion.graph, &arg.node, ty)
+                .unwrap_or_else(|| fail("unsupported classify input"));
+            let tag = classify_float(fx, x.0, tags);
+            locals[destination.local.index()] = Some(ScalarValue(tag, None));
+            return None;
+        }
         if !output_store(destination)
             && (!destination.projection.is_empty()
                 || (body.local_decls[destination.local].ty != ty
@@ -2257,6 +2400,19 @@ fn block_effects<'tcx>(
                 .unwrap_or_else(|| fail("expected a direct function call"))
         };
         let ty::FnDef(callee, _) = *item.kind() else { fail("expected a function item") };
+        if integers.is_empty() && body.local_decls[destination.local].ty == tcx.types.bool
+            && let [a, b] = &args[..]
+            && let Some(trait_id) = tcx.trait_of_assoc(callee)
+            && Some(trait_id) == tcx.lang_items().eq_trait()
+            && let Some(name) = tcx.opt_item_name(callee)
+            && matches!(name.as_str(), "eq" | "ne")
+            && let Some(left) = category_operand(fx, body, locals, &a.node)
+            && let Some(right) = category_operand(fx, body, locals, &b.node)
+        {
+            let cc = if name.as_str() == "eq" { IntCC::Equal } else { IntCC::NotEqual };
+            predicates[destination.local.index()] = Some(fx.bcx.ins().icmp(cc, left, right));
+            return None;
+        }
         if body.local_decls[destination.local].ty == tcx.types.bool
             && let [arg] = &args[..]
             && let Some(name) = core_float_method(tcx, callee, ty)
@@ -2626,7 +2782,24 @@ fn evaluate<'tcx>(
                     }
                     let value = locals[p.local.index()].unwrap_or_else(|| fail("missing integer condition")).0;
                     let mut switch = cranelift_frontend::Switch::new();
+                    // For an exhaustive FpCategory match, MIR has an
+                    // unreachable default. Reuse the Nan arm as default
+                    // only after checking that all actual tags are covered.
+                    let mut default_target = targets.otherwise();
+                    let fallback = if matches!(
+                        body.basic_blocks[default_target].terminator().kind, TerminatorKind::Unreachable
+                    ) && let Some(Rvalue::Discriminant(src)) = definition(body, p.local)
+                        && src.projection.is_empty()
+                        && let Some(tags) = category_tags(tcx, body.local_decls[src.local].ty)
+                        && tags.iter().all(|v| targets.iter().any(|(case, _)| case == *v))
+                    {
+                        Some(tags[0])
+                    } else { None };
                     for (case, target) in targets.iter() {
+                        if Some(case) == fallback {
+                            default_target = target;
+                            continue;
+                        }
                         let entry = fx.bcx.create_block();
                         switch.set_entry(case, entry);
                         pending.push(Pending {
@@ -2642,7 +2815,7 @@ fn evaluate<'tcx>(
                     exit.get_or_insert_with(|| fx.bcx.create_block());
                     switch.emit(&mut fx.bcx, value, default);
                     fx.bcx.switch_to_block(default);
-                    block = targets.otherwise();
+                    block = default_target;
                     continue;
                 }
                 if cond_ty != tcx.types.bool {

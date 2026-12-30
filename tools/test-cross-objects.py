@@ -87,25 +87,69 @@ check("x86_64h-apple-darwin", ("mach64", "0700000108000000", 1))
 check("x86_64-apple-darwin", ("mach64", "0700000103000000", 1))
 
 
+# Named zero-fill sections use different rules on COFF and ELF.
+zero_base = matrix["SOURCE"] + b"""
+#[lang="drop_glue"] unsafe fn drop_glue<T: PointeeSized>(_: &mut T) {}
+"""
+for target, machine in (("x86_64-pc-windows-msvc", "6486"), ("aarch64-pc-windows-msvc", "64aa"),
+                        ("x86_64-unknown-uefi", "6486")):
+    obj = check(target, ("coff", machine), source=zero_base + b"""
+#[unsafe(no_mangle)] #[unsafe(link_section=".bss")] pub static mut EMPTY: u64 = 0;
+#[unsafe(no_mangle)] #[unsafe(link_section=".bss.x")] pub static mut VALUE: u64 = 7;
+""")
+    count, = struct.unpack_from("<H", obj, 2)
+    found = {}
+    for pos in range(20, 20 + 40 * count, 40):
+        name = obj[pos:pos+8].rstrip(b"\0")
+        size, data = struct.unpack_from("<II", obj, pos + 16)
+        attrs, = struct.unpack_from("<I", obj, pos + 36)
+        if name == b".bss" and size:
+            found[name] = size == 8 and data == 0 and bool(attrs & 0x80)
+        if name == b".bss.x":
+            found[name] = size == 8 and attrs & 0x40 and int.from_bytes(obj[data:data+8], "little") == 7
+    assert found == {b".bss": True, b".bss.x": True}, (target, found)
+
 # Verify that executable function data was placed in its named section,
 # independently of the linker and the host's supported object formats.
-for name, machine, abi, flags in (
-    ("x86_64-unknown-freebsd", 62, 9, 0),
-    ("riscv64gc-unknown-linux-gnu", 243, 0, 5),
+for name, machine, abi, flags, order in (
+    ("x86_64-unknown-freebsd", 62, 9, 0, "<"),
+    ("riscv64gc-unknown-linux-gnu", 243, 0, 5, "<"),
+    ("s390x-unknown-linux-gnu", 22, 0, 0, ">"),
 ):
-    obj = check(name, ("elf", 2, 1, abi, 0, machine, flags), source=matrix["SOURCE"] + b"""
+    obj = check(name, ("elf", 2, 1 if order == "<" else 2, abi, 0, machine, flags),
+                source=b"#![feature(thread_local)]\n" + zero_base + b"""
+#[unsafe(no_mangle)] #[unsafe(link_section=".bss.custom")] pub static mut EMPTY: u64 = 0;
 #[unsafe(link_section=".rustle.custom")] #[unsafe(no_mangle)]
 pub extern "C" fn section_word(x: u64) -> u64 { x }
+#[thread_local] #[unsafe(no_mangle)] #[unsafe(link_section=".tbss.custom")]
+pub static mut TLS_ZERO: u64 = 0;
+#[thread_local] #[unsafe(no_mangle)] #[unsafe(link_section=".tdata.custom")]
+pub static mut TLS_VALUE: u64 = 7;
+#[unsafe(no_mangle)] pub extern "C" fn start() {}
+#[unsafe(no_mangle)] #[unsafe(link_section=".init_array.200")]
+pub static mut ENTRY: extern "C" fn() = start;
 """)
-    table, = struct.unpack_from("<Q", obj, 40)
-    size, count, strings = struct.unpack_from("<HHH", obj, 58)
-    names, = struct.unpack_from("<Q", obj, table + strings * size + 24)
-    found = []
+    table, = struct.unpack_from(order + "Q", obj, 40)
+    size, count, strings = struct.unpack_from(order + "HHH", obj, 58)
+    names, = struct.unpack_from(order + "Q", obj, table + strings * size + 24)
+    found = {}
     for pos in range(table, table + count * size, size):
-        offset, kind, attrs, _, _, length = struct.unpack_from("<IIQQQQ", obj, pos)
-        if obj.startswith(b".rustle.custom\0", names + offset):
-            found.append(kind == 1 and attrs & 6 == 6 and length > 0)
-    assert found == [True], (name, found)
+        index, kind, attrs, _, data, length = struct.unpack_from(order + "IIQQQQ", obj, pos)
+        section = obj[names+index:obj.index(b"\0", names+index)]
+        if section == b".rustle.custom":
+            found[section] = kind == 1 and attrs & 6 == 6 and length > 0
+        elif section == b".bss.custom":
+            found[section] = kind == 8 and attrs & 3 == 3 and length == 8
+        elif section == b".tbss.custom":
+            found[section] = kind == 8 and attrs & 0x403 == 0x403 and length == 8
+        elif section == b".tdata.custom":
+            found[section] = (kind == 1 and attrs & 0x403 == 0x403 and length == 8
+                              and obj[data:data+8] == struct.pack(order + "Q", 7))
+        elif section == b".init_array.200":
+            found[section] = kind == 14 and attrs & 3 == 3 and length == 8
+        elif section == b".rela.init_array.200":
+            found[section] = kind == 4 and length == 24
+    assert len(found) == 6 and all(found.values()), (name, found)
 
 for name, cpu in (("x86_64-apple-darwin", "0700000103000000"), ("aarch64-apple-darwin", "0c00000100000000")):
     obj = check(name, ("mach64", cpu, 1), source=matrix["SOURCE"] + b"""

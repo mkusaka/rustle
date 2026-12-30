@@ -143,6 +143,35 @@ macro_rules! normality_tests {
         mod $module {
             use super::{autodiff_forward, autodiff_reverse, black_box};
 
+            #[autodiff_forward(jeq_normal, Dual, Dual)]
+            fn eq_normal(x: $ty) -> $ty {
+                if x.classify() == std::num::FpCategory::Normal { x } else { 0. }
+            }
+
+            #[autodiff_reverse(rnot_zero, Active, Active)]
+            fn not_zero(x: $ty) -> $ty {
+                if std::num::FpCategory::Zero != x.classify() { 1. } else { x }
+            }
+
+            #[autodiff_forward(jcategory, Dual, Dual)]
+            #[autodiff_reverse(rcategory, Active, Active)]
+            fn category(x: $ty) -> $ty {
+                use std::num::FpCategory::*;
+                match x.classify() {
+                    Nan => 4.,
+                    Infinite => 3.,
+                    Zero => -x,
+                    Subnormal => x + x,
+                    Normal => x,
+                }
+            }
+
+            #[autodiff_reverse(rfinite_tiny, Active, Active)]
+            fn finite_tiny(x: $ty) -> $ty {
+                use std::num::FpCategory::*;
+                if matches!(x.classify(), Subnormal | Zero) { x } else { 0. }
+            }
+
             #[autodiff_forward(jnormal, Dual, Dual)]
             #[autodiff_reverse(rnormal, Active, Active)]
             fn normal(x: $ty) -> $ty { if x.is_normal() { x } else { 0. } }
@@ -159,6 +188,17 @@ macro_rules! normality_tests {
                     for x in [black_box(value), black_box(-value)] {
                         let ordinary = if x.is_normal() { (x, 3.) } else { (0., 0.) };
                         let small = if x.is_subnormal() { (x, 3.) } else { (0., 0.) };
+                        let category = if x.is_nan() { (4., 0.) }
+                            else if x.is_infinite() { (3., 0.) }
+                            else if x == 0. { (-x, -3.) }
+                            else if x.is_subnormal() { (x + x, 6.) }
+                            else { (x, 3.) };
+                        assert_eq!(jcategory(x, 3.), category);
+                        assert_eq!(rcategory(x, 3.), category);
+                        let active = x == 0. || x.is_subnormal();
+                        assert_eq!(rfinite_tiny(x, 3.), if active { (x, 3.) } else { (0., 0.) });
+                        assert_eq!(jeq_normal(x, 3.), ordinary);
+                        assert_eq!(rnot_zero(x, 3.), if x == 0. { (x, 3.) } else { (1., 0.) });
                         assert_eq!(jnormal(x, 3.), ordinary);
                         assert_eq!(rnormal(x, 3.), ordinary);
                         assert_eq!(jtiny(x, 3.), small);
@@ -326,6 +366,11 @@ macro_rules! standard_math_tests {
             #[autodiff_reverse(rerfc, Active, Active)]
             fn erfc(x: $ty) -> $ty { x.erfc() }
 
+            #[allow(deprecated)]
+            #[autodiff_forward(jdiff, Dual, Dual, Dual)]
+            #[autodiff_reverse(rdiff, Active, Active, Active)]
+            fn difference(a: $ty, b: $ty) -> $ty { a.abs_sub(b) }
+
             #[autodiff_forward(jcbrt, Dual, Dual)]
             #[autodiff_reverse(rcbrt, Active, Active)]
             fn root(x: $ty) -> $ty { x.cbrt() }
@@ -394,6 +439,15 @@ macro_rules! standard_math_tests {
                 assert!(jerf(-0., 1.).0.is_sign_negative());
                 assert!(rerfc($ty::INFINITY, 1.).1.is_sign_negative());
                 assert!(rerf($ty::NAN, 1.).1.is_nan());
+                assert_eq!(jdiff(black_box(5.), 7., 3., 2.), (2., 5.));
+                assert_eq!(rdiff(black_box(5.), 3., 2.), (2., 2., -2.));
+                for (x, y) in [(-1., 1.), (0., -0.), ($ty::INFINITY, $ty::INFINITY)] {
+                    assert_eq!(jdiff(black_box(x), $ty::NAN, y, 1.), (0., 0.));
+                    assert_eq!(rdiff(black_box(x), y, $ty::INFINITY), (0., 0., 0.));
+                }
+                let (p, dx, dy) = rdiff(black_box($ty::NAN), 2., 1.);
+                assert!(p.is_nan() && dx.is_nan() && dy.is_nan());
+                assert!(jdiff(2., 1., black_box($ty::NAN), 3.).1.is_nan());
                 for v in [-8., 27., $ty::from_bits(1), -$ty::MAX] {
                     let x = black_box(v);
                     // For nonzero x, cbrt(x)/(3*x) avoids repeating
@@ -2265,6 +2319,17 @@ fn main() {
                  10., 11., 12., 13., 14., 15., 16., 17.));
 }
 """
+AMBIGUOUS = "#![feature(core_intrinsics)]\n#![allow(internal_features)]\n" + HEADER + """
+#[autodiff_forward(df, Dual, Dual)]
+fn f(x: f64) -> f64 { x*x }
+fn other(x: f64) -> f64 { -x }
+fn main() {
+    let mut p: fn(f64) -> f64 = f;
+    if black_box(true) { p = other; }
+    let result: (f64, f64) = core::intrinsics::autodiff(p, df, (2.0f64, 1.0f64));
+    black_box(result);
+}
+"""
 DYNAMIC = "#![feature(core_intrinsics)]\n#![allow(internal_features)]\n" + HEADER + """
 #[autodiff_forward(df, Dual, Dual)]
 fn f(x: f64) -> f64 { x*x }
@@ -2732,6 +2797,7 @@ fn main() {
         (WIDE, [enable], "expected forward width 1 through 16 or reverse width 1"),
         (INTEGER_DIVISION, [enable], "unsupported control flow"),
         (MIXED, [enable], "expected matching scalar f32 or f64 inputs and result"),
+        (AMBIGUOUS, [enable], "expected a known primal function"),
         (DYNAMIC, [enable], "expected a known primal function"),
         (MULTIPLE_OUTPUTS, [enable], "expected one mutable output reference"),
         (FORWARD_MUTATION, [enable], "expected an unprojected local"),

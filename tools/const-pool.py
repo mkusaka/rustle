@@ -84,7 +84,13 @@ for name, call in (("constant.rs", "let data_id = data_id_for_alloc_id("),
 change("constant.rs", "        data.define(bytes.into_boxed_slice());", """
         let bss = section_name.is_some_and(|section| {
             let name = section.as_str();
-            matches!(name, ".bss" | ".tbss") || name.starts_with(".bss.") || name.starts_with(".tbss.")
+            match module.isa().triple().binary_format {
+                // COFF uses ordinary initialized data for .bss.* names.
+                target_lexicon::BinaryFormat::Coff => name == ".bss",
+                target_lexicon::BinaryFormat::Elf =>
+                    matches!(name, ".bss" | ".tbss") || name.starts_with(".bss.") || name.starts_with(".tbss."),
+                _ => false,
+            }
         });
         let zero = (bss || (section_name.is_none() && alloc.mutability.is_mut()))
             && alloc.provenance().ptrs().iter().next().is_none() && bytes.iter().all(|b| *b == 0);
@@ -114,16 +120,25 @@ change("unwind_module.rs", "        self.module.define_data(data_id, data)", """
         self.gnu_retain |= data.used
             && target.operating_system == target_lexicon::OperatingSystem::Linux
             && target.environment == target_lexicon::Environment::Gnu;
+        let zero = matches!(data.init, cranelift_module::Init::Zeros { .. });
+        if zero && !tls && target.binary_format == target_lexicon::BinaryFormat::Coff
+            && data.custom_section.as_deref() == Some(".bss")
+        {
+            // The default COFF zero-fill section already has this name.
+            // A custom section would be created as initialized data.
+            let mut bss = data.clone();
+            bss.custom_section = None;
+            return self.module.define_data(data_id, &bss);
+        }
         // JITModule has no object finalization step.
         if let Some(name) = data.custom_section.as_deref()
             && std::any::TypeId::of::<T>() == std::any::TypeId::of::<ObjectModule>()
             && self.module.target_config().pointer_bytes() == 8
-            && matches!(target.architecture, target_lexicon::Architecture::X86_64
-                | target_lexicon::Architecture::Aarch64(target_lexicon::Aarch64Architecture::Aarch64))
-            && target.operating_system == target_lexicon::OperatingSystem::Linux
-            && (tls || matches!(data.init, cranelift_module::Init::Zeros { .. })
-                || matches!(name.strip_prefix('.').and_then(|x| x.split('.').next()),
-                    Some("init_array" | "fini_array" | "preinit_array")))
+            && target.binary_format == target_lexicon::BinaryFormat::Elf
+            && (zero || tls || matches!(
+                name.strip_prefix('.').and_then(|x| x.split('.').next()),
+                Some("init_array" | "fini_array" | "preinit_array")
+            ))
         {
             // Reserve the symbol without consuming any space in the default section.
             let mut placeholder = DataDescription::new();
