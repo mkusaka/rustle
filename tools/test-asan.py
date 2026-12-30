@@ -1,6 +1,7 @@
 """Validate optional GNU libasan access callbacks without printing addresses."""
 from pathlib import Path
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -47,3 +48,38 @@ with tempfile.TemporaryDirectory() as tmp:
                     or f"{mode.upper()} of size 8".encode() not in report.stderr):
                 raise SystemExit(f"Expected one recoverable {mode} report at level {level}")
         print(f"Verified libasan clean, exempt, fatal and recoverable accesses at level {level}")
+
+# On the gnuasan target, rustc enables address checks by default. Use
+# no_core so the test needs no target std or bundled runtime archive.
+
+fixture = b"#![no_main]\n" + runpy.run_path(str(source.with_name("target-matrix.py")))["SOURCE"] + b"""
+impl Copy for u64 {}
+#[unsafe(no_mangle)] pub unsafe extern "C" fn copy_word(p:*const u64, q:*mut u64) {
+    unsafe { *q = *p; }
+}
+#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
+    let x = 0u64; let mut y = 9u64;
+    unsafe { copy_word(&raw const x, &raw mut y); }
+    y as i32
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    Path(tmp, "probe.rs").write_bytes(fixture)
+    args = [*cmd[:-1], "--target=x86_64-unknown-linux-gnuasan", "-Cpanic=abort",
+            "-Zunstable-options", "-Clink-arg=-lc", "probe.rs"]
+    for level in (0, 3):
+        build = [*args, f"-Copt-level={level}"]
+        obj = run(*build, "--emit=obj", "-o", "probe.o")
+        if obj.returncode:
+            raise SystemExit("Failed to emit gnuasan object")
+        imports = run("nm", "-u", "probe.o").stdout.split()
+        if not {b"__asan_init", b"__asan_version_mismatch_check_v8", b"__asan_loadN", b"__asan_storeN"}.issubset(imports):
+            raise SystemExit("Missing default address checks on gnuasan")
+        rejected = run(*build, "--emit=obj,link", "-o", "implicit")
+        if not rejected.returncode or b"-Zsanitizer is not supported" not in rejected.stderr:
+            raise SystemExit("Expected rejection of implicit sanitizer runtime linkage")
+        linked = run(*build, *flags[1:], "-o", "explicit")
+        if linked.returncode or b"libasan.so" not in run("readelf", "-d", "explicit").stdout:
+            raise SystemExit("Expected an explicit system runtime for gnuasan")
+        if run("./explicit").returncode:
+            raise SystemExit("Failed to execute gnuasan probe")

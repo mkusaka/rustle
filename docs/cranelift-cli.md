@@ -613,6 +613,13 @@ flags='-Zsanitizer=address -Zexternal-clangrt -Zpre-link-arg=-Wl,--push-state,--
 RUSTFLAGS="$flags" cargo rustle run
 ```
 
+The standalone `x86_64-unknown-linux-gnuasan` target enables the same
+checks by default. Each object retains startup entries for `__asan_init`
+and the v8 runtime ABI check. Linking requires the explicit external
+runtime and pre-link arguments above. The test builds and runs a
+`no_core` executable with system libasan. Target std and Cargo support
+for this triple remain unverified.
+
 Rustle calls `__asan_loadN` and `__asan_storeN` for explicit CLIF memory
 operations in instrumented functions before machine lowering. Automatic
 allocation tracking depends on the runtime's allocator interposition.

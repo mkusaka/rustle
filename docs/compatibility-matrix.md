@@ -33,7 +33,7 @@ survey is diagnostic. It records failures, timeouts and compiler crashes
 separately. A failed control takes precedence over the candidate result.
 
 The survey on nightly-2026-11-13 after the object fixes produced
-106 matching headers, 228 candidate failures and two control failures
+107 matching headers, 227 candidate failures and two control failures
 (`amdgcn-amd-amdhsa` and `avr-none`) across 336 built-in targets.
 No compiler crashed on this fixture. Both the input and the counts are
 specific to this probe. It uses `no_core` and aborting panics. No target
@@ -49,7 +49,7 @@ expected headers and rejection of incompatible requests, including
 RISC-V without LP64D, big-endian AArch64 and AArch64 ILP32.
 
 
-The 228 candidate failures break down by first diagnostic as follows.
+The 227 candidate failures break down by first diagnostic as follows.
 A target can have further problems behind that diagnostic.
 
 | Diagnostic group | Targets |
@@ -57,7 +57,7 @@ A target can have further problems behind that diagnostic.
 | Cranelift ISA unavailable | 129 |
 | Required ABI feature missing | 62 |
 | Target triple unrecognized | 20 |
-| Required sanitizer unsupported | 5 |
+| Required sanitizer unsupported | 4 |
 | Big-endian AArch64 | 5 |
 | RISC-V ABI other than LP64D | 3 |
 | AArch64 ILP32 | 2 |

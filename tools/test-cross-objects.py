@@ -35,6 +35,7 @@ def check(target, expected, *flags, source=matrix["SOURCE"]):
 for arch, machine in (("x86_64", 62), ("aarch64", 183), ("riscv64gc", 243)):
     for os_name, abi in (("freebsd", 9), ("hermit", 255), ("openbsd", 12)):
         check(f"{arch}-unknown-{os_name}", ("elf", 2, 1, abi, 0, machine, 5 if machine == 243 else 0))
+check("x86_64-unknown-linux-gnuasan", ("elf", 2, 1, 3, 0, 62, 0))
 check("x86_64-unknown-illumos", ("elf", 2, 1, 6, 0, 62, 0))
 check("x86_64-pc-solaris", ("elf", 2, 1, 6, 0, 62, 0))
 check("x86_64-unknown-uefi", ("coff", "6486"))

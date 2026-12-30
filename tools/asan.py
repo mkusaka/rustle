@@ -13,7 +13,19 @@ anchor = "    *pool = fx.constants_cx.finalize(fx.tcx, &mut *fx.module);"
 if text.count(start) != 1 or source.count(anchor) != 1:
     raise SystemExit("Unexpected CLIF sanitizer staging")
 gate = text[text.index(start):text.index(end, text.index(start))]
-address = gate.replace("system_lsan", "system_asan").replace("::LEAK", "::ADDRESS").replace("liblsan.so", "libasan.so")
+# The built-in gnuasan target enables ADDRESS implicitly. Standalone
+# objects import callbacks. Link steps require the explicit shared runtime.
+address = """
+        let address_target = sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnuasan";
+        let address_object = address_target
+            && sess.opts.output_types.contains_key(&OutputType::Object)
+            && !sess.opts.output_types.contains_key(&OutputType::Exe);
+        let system_asan = sess.sanitizers() == rustc_target::spec::SanitizerSet::ADDRESS
+            && (address_target || sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu")
+            && (address_object || (z.external_clangrt
+                && z.pre_link_args == ["-Wl,--push-state,--no-as-needed,-l:libasan.so,--pop-state"]))
+            && !cg.target_feature.split(',').any(|f| f == "+crt-static");
+"""
 text = text.replace(gate, gate + address)
 text = text.replace("!system_lsan,", "!system_lsan && !system_asan,")
 text = text.replace("(system_lsan && !z.sanitizer_", "((system_asan || system_lsan) && !z.sanitizer_")
@@ -33,3 +45,34 @@ source = source.replace(anchor, anchor + """
     }
 """)
 base.write_text(source + "\n" + Path(__file__).with_suffix(".rs").read_text())
+
+# Retain initialization and an ABI check in each instrumented object, even
+# when this codegen unit has no explicit loads or stores. Both runtime
+# entrypoints are idempotent and use the platform C convention.
+driver = src / "driver/aot.rs"
+text = driver.read_text()
+anchor = "    super::predefine_mono_items(tcx, &mut module.module, &mono_items);"
+if text.count(anchor) != 1:
+    raise SystemExit("Unexpected AOT sanitizer staging")
+driver.write_text(text.replace(anchor, anchor + """
+    if tcx.sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnuasan"
+        && tcx.sess.sanitizers().contains(rustc_target::spec::SanitizerSet::ADDRESS)
+    {
+        use cranelift_module::{DataDescription, Linkage, Module};
+        let m = &mut module.module;
+        let mut init = DataDescription::new();
+        init.set_custom_section(".init_array.00001");
+        init.set_align(8);
+        init.set_used(true);
+        init.define(vec![0; 16].into_boxed_slice());
+        let sig = m.make_signature();
+        for (offset, name) in [(0, "__asan_init"), (8, "__asan_version_mismatch_check_v8")] {
+            let id = m.declare_function(name, Linkage::Import, &sig)
+                .unwrap_or_else(|_| tcx.dcx().fatal("incompatible AddressSanitizer runtime symbol"));
+            let func = m.declare_func_in_data(id, &mut init);
+            init.write_function_addr(offset, func);
+        }
+        let id = m.declare_anonymous_data(true, false).unwrap();
+        m.define_data(id, &init).unwrap();
+    }
+"""))
