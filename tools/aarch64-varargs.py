@@ -40,12 +40,10 @@ path.write_text(head + """
                         types::I8 | types::I16 | types::I32 | types::I64 | types::I128 | types::F32 | types::F64)
                         // The Windows check above also validates spill order.
                         || (windows && rustle_windows_simd_slot(p.value_type))
-                        // Darwin uses the ordinary FP bank for the named
-                        // prefix. Keep wide and half carriers out of the
-                        // unnamed suffix, which uses integer stack slots.
-                        || (apple && i < fixed_arg_count
-                            && (matches!(p.value_type, types::F16 | types::F128)
-                                || p.value_type.is_vector())
+                        // Darwin passes an unnamed quad in an aligned
+                        // integer stack slot, like an unnamed u128.
+                        || (apple && (p.value_type == types::F128 || (i < fixed_arg_count
+                            && (p.value_type == types::F16 || p.value_type.is_vector())))
                             && crate::rustle_aarch64_fp_abi(fx.tcx.sess))
                         // rustle_va_supported already checked that vector
                         // carriers come from a supported short vector or HVA.
@@ -60,7 +58,7 @@ path.write_text(head + """
                     let unnamed = i >= fixed_arg_count;
                     let ty = param.value_type;
                     if apple && unnamed && ty.is_float() {
-                        let bits = if ty == types::F32 { types::I32 } else { types::I64 };
+                        let bits = ty.as_int();
                         call_args[i] = codegen_bitcast(fx, bits, call_args[i]);
                         *param = AbiParam::new(bits);
                     }

@@ -116,12 +116,13 @@ def check_unnamed(compiler, plugin, target):
     else:
         kinds = ("Vector", "Record", "Quad", "AlignedPair", "AlignedVectors")
     if target.startswith("aarch64-apple-"):
-        kinds += ("f128",)
+        kinds += ("QuadLane",)
     for ty in kinds:
         src = b"#![feature(repr_simd, simd_ffi, f128)]\n" + mixed["SOURCE"] + f"""
 #[repr(simd)] pub struct Vector([u32; 4]);
 #[repr(C)] pub struct Record(Vector, Vector);
 #[repr(C)] pub struct Quad(f128, f128);
+#[repr(simd)] pub struct QuadLane([f128; 1]);
 #[repr(C, align(16))] pub struct AlignedPair(f64, f64);
 #[repr(simd)] pub struct Short([u32; 2]);
 #[repr(C, align(16))] pub struct AlignedVectors(Short, Short);

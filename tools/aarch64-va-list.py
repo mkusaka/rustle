@@ -163,6 +163,9 @@ fn rustle_va_supported<'tcx>(
     match arg.mode {
         PassMode::Direct(_) => arg.get_abi_param(tcx).iter().all(|p| {
             let ty = p.value_type;
+            if !fixed && tcx.sess.target.is_like_darwin && ty == types::F128 {
+                return matches!(arg.layout.backend_repr, BackendRepr::Scalar(_));
+            }
             if tcx.sess.target.is_like_windows && ty == types::F128 {
                 // A one-lane binary128 SIMD argument occupies a Q register
                 // just like scalar binary128. Both must be named and fit.
@@ -281,9 +284,9 @@ inject("intrinsics/mod.rs", old, start + """
                 && (crate::rustle_elf_aapcs64(spec) || spec.is_like_darwin || spec.is_like_windows || spec.arch == Arch::RiscV64) {
                 let ty = match ty {
                     Some(t @ (types::I32 | types::I64 | types::I128 | types::F64)) => t,
-                    // LP64D reads unnamed quads from the same 16-byte-aligned
-                    // argument area as u128. AAPCS64 also uses the FP save area.
-                    Some(types::F128) if spec.arch == Arch::RiscV64
+                    // LP64D and Darwin read unnamed quads from the same
+                    // aligned slots as u128. ELF also uses the FP save area.
+                    Some(types::F128) if spec.arch == Arch::RiscV64 || spec.is_like_darwin
                         || crate::rustle_elf_aapcs64(spec) => types::F128,
                     _ => fx.tcx.dcx().span_fatal(source_info.span, "unsupported AArch64 or RV64 va_arg type"),
                 };

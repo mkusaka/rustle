@@ -34,6 +34,17 @@ unsafe fn shuffle(table: usize, indices: usize) -> usize {
     result
 }
 
+#[target_feature(enable = "zbkc")]
+#[inline(never)]
+unsafe fn halves(a: usize, b: usize) -> (usize, usize) {
+    let (lo, hi);
+    unsafe {
+        core::arch::asm!("clmul {lo}, {a}, {b}", "clmulh {hi}, {a}, {b}",
+                         lo = out(reg) lo, hi = out(reg) hi, a = in(reg) a, b = in(reg) b);
+    }
+    (lo, hi)
+}
+
 fn main() {
     for i in 0..512usize {
         let (a, b) = black_box(match i {
@@ -55,6 +66,7 @@ fn main() {
             assert_eq!(xperm4(a, b), lookup(a, b, 4));
             assert_eq!(xperm8(a, b), lookup(a, b, 8));
             assert_eq!(shuffle(a, b), lookup(a, b, 8));
+            assert_eq!(halves(a, b), (product as usize, (product >> 64) as usize));
             assert_eq!(clmul(a, b), product as usize);
             assert_eq!(clmulh(a, b), (product >> 64) as usize);
             assert_eq!(clmulr(a, b), (product >> 63) as usize);
@@ -91,11 +103,11 @@ def main(compiler, plugin, target):
             common.extend(["-Clink-self-contained=yes", "-Ctarget-feature=+crt-static"])
         for label, backend in (("LLVM", "llvm"), ("Rustle", plugin)):
             for opt in (0, 3):
-                for extra in ([], ["-Ctarget-feature=+zbb,+zbc,+zbkx"]):
+                for extra in ([], ["-Ctarget-feature=+zbb,+zbc,+zbkx"], ["-Ctarget-feature=+zbkc"]):
                     subprocess.run([*common, f"-Zcodegen-backend={backend}", f"-Copt-level={opt}",
                                     *extra, "check.rs"], check=True, **opts)
                     subprocess.run([*runner, "./check"], check=True, **opts)
-                print(f"{target} {label} O{opt} local and global Zbb/Zbc/Zbkx passed", flush=True)
+                print(f"{target} {label} O{opt} local and global Zbb/Zbc/Zbkc/Zbkx passed", flush=True)
         result = subprocess.run([*common, f"-Zcodegen-backend={plugin}", "--crate-type=lib",
                                  "--emit=obj", "bad.rs"], capture_output=True, text=True, **opts)
         if (result.returncode != 1 or "invalid signature for llvm.riscv.orc.b.i64" not in result.stderr

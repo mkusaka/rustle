@@ -552,10 +552,12 @@ transparent wrappers around quads and vectors, including single-lane
 integer and floating-point vectors. Unnamed quad and vector records
 remain unsupported.
 
-The quad-precision probe uses eleven AArch64 targets. It checks
+The quad-precision probe uses thirteen AArch64 targets. It checks
 named f16, f64 and f128 arguments followed by variadic values, including
-f128 across the register and stack boundary. Linux GNU and musl each
-run 612 mixed-compiler calls and 306 LLVM controls. Nine further
+f128 across the register and stack boundary. Linux GNU, Linux musl,
+macOS and the iOS simulator each run 612 mixed calls and 306 LLVM
+controls. Darwin aligns each unnamed scalar quad to a 16-byte slot
+on the stack, like an unnamed `u128`. Nine further
 targets each run 136 mixed calls and 68 controls. The homogeneous
 floating-point aggregate probe tests named records of one to four
 `f16` or bfloat16 fields before unnamed double and integer arguments
@@ -568,7 +570,7 @@ position of subsequent arguments. The same five targets each run
 576 mixed calls and 288 controls for named records of 64- or 128-bit
 vectors. The scalar prefix tests spilling the vector record as a unit.
 The variadic receivers read a double and an integer with `va_arg`.
-Darwin keeps unnamed `f128` values and vector records unsupported.
+Darwin still rejects unnamed vector and quad records.
 These probes execute under emulation.
 
 The variadic SIMD probe checks named 64- and 128-bit vectors on
@@ -838,7 +840,9 @@ optimization levels 0 and 3. The backend emits a leaf routine for
 each requested instruction and limits the ISA directive to the routine.
 Callers must ensure the CPU implements the operations they use.
 The probe runs with both function-local and global feature selection,
-then rejects a mismatched argument and result width.
+then rejects a mismatched argument and result width. The assembly checks
+also cover `clmul` and `clmulh` with only the `zbkc` extension enabled
+for these instructions.
 
 The [RV64 scalar stdarch probe](../tools/test-riscv64-scalar.py)
 compares 32-bit and 64-bit instruction results from the pinned compiler

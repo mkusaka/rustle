@@ -49,11 +49,12 @@ def main(compiler, plugin):
     root = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
     objdump, = (root / "lib/rustlib").glob("*/bin/llvm-objdump")
     targets = ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl",
+               "aarch64-apple-darwin", "aarch64-apple-ios-sim",
                "aarch64-linux-android", "aarch64-unknown-freebsd", "aarch64-unknown-netbsd",
                "aarch64-unknown-openbsd", "aarch64-unknown-managarm-mlibc", "aarch64-unknown-illumos",
                "aarch64-unknown-redox", "aarch64-unknown-hermit", "aarch64-unknown-none")
     for target in targets:
-        source, cases = fixture(target not in targets[:2])
+        source, cases = fixture(target not in targets[:4])
         stock = mixed["compile_code"](compiler, objdump, target, "llvm", source)
         rustle = mixed["compile_code"](compiler, objdump, target, plugin, source)
         for label, sender, receiver in (("control",stock,stock),("send",rustle,stock),("receive",stock,rustle)):
