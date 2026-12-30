@@ -129,6 +129,9 @@ class RustdocFlags(unittest.TestCase):
                 ["--test", "-Cembed-bitcode=no", child, "-C", child + "=lto=thin"],
                 ["--test", "-Clto=fat", child + "=-Cembed-bitcode=off", child, "--cfg=x"],
                 ["--test", child], ["--test-builder=other"], ["-Clto=thin"],
+                ["--test", "--test-args", "--skip", "--test-args", "--"],
+                ["--test", "--test-args", "--doctest-build-arg=-Copt-level=2"],
+                ["--test", "--test-args"], ["--test", "--test-args", "@args"],
                 [child + "=-Zcodegen-backend=other"], [child, "--sysroot=other"],
                 [child, "-C", child, "panic=unwind"], [child, "--emit=llvm-ir"],
                 ["--test", child, "-Z", child + "=llvm_writable=yes"],
@@ -1176,6 +1179,20 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                 cfg = self.invoke("rustc", "--lib", "--", "-Ctarget-cpu=native",
                                   "--cfg", "rustle_probe", "--print", "cfg", **env)
                 self.assertIn("rustle_probe", cfg.stdout.splitlines())
+
+    def test_doctest_filters_preserve_argument_boundaries(self):
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        (self.root / "src/lib.rs").write_text(
+            "/// ```\n/// assert_eq!(clif_app::answer(), 42);\n/// ```\n"
+            "pub fn answer() -> u32 { 42 }\n"
+            "/// ```\n/// panic!(\"filtered out\");\n/// ```\npub fn other() {}\n")
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                result = self.invoke("test", "--doc", "answer", "--", "--skip", "--",
+                                     RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item)
+                self.assertIn("1 passed", result.stdout)
+                self.assertIn("1 filtered out", result.stdout)
+                self.assertIn("rustle-clif: rustdoc", result.stderr)
 
     def test_doc_and_rustdoc(self):
         self.require_clif()

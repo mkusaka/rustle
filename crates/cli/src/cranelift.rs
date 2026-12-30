@@ -776,7 +776,17 @@ fn rustdoc_args(flags: &[String], abort: bool, version: &str) -> Result<Vec<Stri
     let mut child = Vec::new();
     let mut args = flags.iter();
     while let Some(arg) = args.next() {
-        if arg == "--doctest-build-arg" {
+        if arg == "--test-args" {
+            // Cargo passes each libtest filter as a separate value, including
+            // strings that look like compiler options or the "--" terminator.
+            let value = args.next().ok_or("missing argument to --test-args")?;
+            if value.starts_with('@') {
+                return Err(
+                    "conflicting sysroot, test builder or response file in Cranelift flags".into(),
+                );
+            }
+            outer.push(format!("--test-args={value}"));
+        } else if arg == "--doctest-build-arg" {
             let value = args
                 .next()
                 .ok_or("missing argument to --doctest-build-arg")?;
@@ -934,6 +944,39 @@ fn autocfg_probe(flags: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rustdoc_test_filters_are_not_compiler_options() {
+        let mut args = vec!["--test".to_string()];
+        for value in [
+            "--skip",
+            "--",
+            "--skip",
+            "--doctest-build-arg=-Copt-level=2",
+        ] {
+            args.extend(["--test-args".to_string(), value.to_string()]);
+        }
+        let normalized = super::rustdoc_args(&args, false, "").unwrap();
+        assert_eq!(
+            normalized,
+            [
+                "--test",
+                "--test-args=--skip",
+                "--test-args=--",
+                "--test-args=--skip",
+                "--test-args=--doctest-build-arg=-Copt-level=2"
+            ]
+        );
+        for flag in [
+            "--test-args",
+            "--sysroot=other",
+            "--doctest-build-arg=-Clinker=other",
+        ] {
+            args.push(flag.to_string());
+            assert!(super::rustdoc_args(&args, false, "").is_err());
+            args.pop();
+        }
+    }
+
     #[test]
     fn reject_llvm_outputs_even_when_mixed_with_supported_kinds() {
         for flag in [

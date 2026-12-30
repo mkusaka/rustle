@@ -422,7 +422,15 @@ def clif_flags(flags, env, *, rustdoc=False):
         outer = []
         args = iter(flags)
         for arg in args:
-            if arg == "--doctest-build-arg":
+            if arg == "--test-args":
+                # Preserve libtest filters as values even when they look like flags.
+                value = next(args, None)
+                if value is None:
+                    raise Error("missing argument to --test-args")
+                if value.startswith("@"):
+                    raise Error("conflicting sysroot, test builder or response file in Cranelift flags")
+                outer.append("--test-args=" + value)
+            elif arg == "--doctest-build-arg":
                 value = next(args, None)
                 if value is None:
                     raise Error("missing argument to --doctest-build-arg")
