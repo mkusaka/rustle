@@ -80,9 +80,15 @@ fn option<'a>(args: &'a [String], key: &str) -> Result<Option<&'a str>> {
 // explicit crate attributes at the beginning of the file. Projects using
 // cfg_attr, generated crate roots, or custom startup can force the engine.
 fn bare_root(flags: &[String]) -> bool {
+    let manifest = env::var("CARGO_MANIFEST_PATH").ok();
     let Some(source) = flags
         .iter()
         .find(|s| s.ends_with(".rs") && !s.starts_with('-'))
+        .or_else(|| {
+            manifest
+                .as_ref()
+                .filter(|path| !Path::new(path).ends_with("Cargo.toml"))
+        })
     else {
         return false;
     };
@@ -177,7 +183,16 @@ fn source_token<'a>(text: &mut &'a str) -> Option<&'a str> {
 // share a line with other attributes, or contain comments between tokens.
 fn entry_body(text: &str) -> Option<&str> {
     let mut rest = text.trim_start_matches('\u{feff}');
-    while source_token(&mut rest)? == "#" && source_token(&mut rest)? == "!" {
+    loop {
+        // Cargo scripts can embed a TOML manifest after the shebang.
+        let source = rest.trim_start();
+        if source.starts_with("---") {
+            let fence = &source[..source.len() - source.trim_start_matches('-').len()];
+            rest = source.split_once(&format!("\n{fence}"))?.1;
+        }
+        if source_token(&mut rest)? != "#" || source_token(&mut rest)? != "!" {
+            return None;
+        }
         if source_token(&mut rest)? != "[" {
             // Script shebang.
             rest = rest.split_once('\n')?.1;
@@ -203,7 +218,6 @@ fn entry_body(text: &str) -> Option<&str> {
             return Some(rest);
         }
     }
-    None
 }
 
 fn bare_file(source: &Path, build_script: bool) -> bool {
@@ -1133,13 +1147,25 @@ fn classify_bare(
     }
     // test and bench compile binary unit tests in test mode. Only
     // integration tests, benchmarks and artifacts pull in regular binaries.
-    let unit_only = matches!(harness, Some("test" | "bench"))
+    let unit_only = harnesses
         && !scan_all
         && !members
             .iter()
             .filter(|p| selected(p))
             .flat_map(|p| p["targets"].as_array().into_iter().flatten())
             .any(|t| matches!(t["kind"][0].as_str(), Some("test" | "bench")));
+    // build --tests and --benches request only harnesses unless normal
+    // binary or example targets are also selected.
+    if unit_only
+        && harness == Some("build")
+        && bins.is_empty()
+        && examples.is_empty()
+        && !all_bins
+        && !all_examples
+        && !flags.iter().any(|f| f == "--all-targets")
+    {
+        return Ok(false);
+    }
     let possible = || {
         members
             .iter()
@@ -1150,7 +1176,7 @@ fn classify_bare(
                 let named =
                     |specs: &[&str]| specs.iter().any(|s| name_match(s, name) != Some(false));
                 let candidate = match target["kind"][0].as_str() {
-                    Some("bin") if unit_only => false,
+                    Some("bin") if unit_only && harness != Some("build") => false,
                     Some("bin") => scan_all || harnesses || defaults || all_bins || named(&bins),
                     Some("example") => harnesses || all_examples || named(&examples),
                     _ => false,

@@ -1668,9 +1668,15 @@ pub fn entry() -> u8 { 42 }
         (self.root / "src/lib.rs").write_text("#[test] fn smoke() {}")
         for item in ("0", "1"):
             with self.subTest(python=item):
-                test = self.invoke("test", "--config", 'unstable.allow-features=["panic-abort-tests"]',
-                                   RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item)
+                env = dict(RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item)
+                policy = ["--config", 'unstable.allow-features=["panic-abort-tests"]']
+                test = self.invoke("test", *policy, **env)
                 self.assertIn("smoke ... ok", test.stdout)
+                for target in ("--tests", "--benches"):
+                    self.invoke("build", target, *policy, **env)
+                for target in ("--all-targets", "--bin=firmware"):
+                    rejected = self.invoke("build", "--tests", target, ok=False, **env)
+                    self.assertIn("cannot produce a Rustle entry binary", rejected.stderr)
 
     def test_unselected_bare_example(self):
         self.env.pop("RUSTLE_MIR_ADAPTER", None)
@@ -3781,6 +3787,22 @@ fn main() { println!("{}", rustle_live_marker(41)); }
                 self.assertEqual(missing.returncode, 101)
                 self.assertEqual(missing.stderr.count("requires `-Zscript`"), 1)
                 self.assertNotIn("returned non-zero exit status", missing.stderr)
+
+    def test_bare_script_manifest(self):
+        rattle = os.getenv("RUSTLE_RATTLE") or shutil.which("rattle") or ROOT / "target/tools/rattle"
+        if not Path(rattle).is_file():
+            self.skipTest("install Rattle")
+        script = ('#!/usr/bin/env -S cargo -Zscript\n----\n[package]\nedition="2021"\n----\n'
+                  '#![no_std]\n#![no_main]\npub fn entry() -> u8 { 42 }\n'
+                  '#[panic_handler] fn panic(_: &core::panic::PanicInfo) -> ! { loop {} }\n')
+        for name in ("bare", "bare.rs"):
+            (self.root / name).write_text(script)
+            for item in ("0", "1"):
+                with self.subTest(name=name, python=item):
+                    result = self.invoke("run", "-Zscript", "-m", name, ok=False,
+                                         CARGO_HOME=str(self.root / "cache"), RUSTLE_PYTHON=item,
+                                         RUSTLE_ENGINE="auto", RUSTLE_RATTLE=str(Path(rattle).resolve()))
+                    self.assertEqual(result.returncode, 42, result.stderr)
 
     def test_script_ignores_neighboring_bare_package(self):
         self.require_clif()

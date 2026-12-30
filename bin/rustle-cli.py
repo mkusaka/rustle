@@ -853,6 +853,14 @@ def entry_body(text):
                 item = '""'
             body.append(item)
             continue
+        if not depth and prefix == "#![" and item == "-" and text.startswith("---", i - 1):
+            # Cargo scripts can embed a TOML manifest after the shebang.
+            fence = re.match("-+", text[i - 1:])[0]
+            close = text.find("\n" + fence, i)
+            if close < 0:
+                return None
+            i = close + 1 + len(fence)
+            continue
         if not depth:
             if prefix == "[":
                 prefix = "#!["
@@ -882,7 +890,12 @@ def entry_body(text):
 
 
 def bare_root(flags, *, build_script=None):
-    source = next((s for s in flags if s.endswith(".rs") and not s.startswith("-")), None)
+    # Cargo metadata gives the source directly, including extensionless scripts.
+    source = flags[0] if len(flags) == 1 else next(
+        (s for s in flags if s.endswith(".rs") and not s.startswith("-")), None)
+    if source is None and (manifest := os.environ.get("CARGO_MANIFEST_PATH")):
+        if Path(manifest).name != "Cargo.toml":
+            source = manifest
     if source is not None:
         try:
             body = entry_body(Path(source).read_text(encoding="utf-8-sig"))
@@ -2141,15 +2154,20 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
         return False, False
     # test and bench compile binary unit tests in test mode. Only
     # integration tests, benchmarks and artifacts pull in regular binaries.
-    unit_only = (harness in ("test", "bench") and not scan_all
+    unit_only = (harness and not scan_all
                  and not any(t["kind"][0] in ("test", "bench")
                              for p in metadata["packages"] if selected(p) for t in p["targets"]))
+    # build --tests and --benches request only harnesses unless normal
+    # binary or example targets are also selected.
+    if (unit_only and harness == "build" and not bins and not examples
+            and not any(flag in ("--bins", "--examples", "--all-targets") for flag in flags)):
+        return False, False
     bare_artifact = False
 
     def candidate(target):
         kind = target["kind"][0]
         if kind == "bin":
-            if unit_only:
+            if unit_only and harness != "build":
                 return False
             aggregate, names = scan_all or defaults or "--bins" in flags, bins
         elif kind == "example":

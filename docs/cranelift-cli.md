@@ -857,6 +857,8 @@ For a single-file package, `cargo rustle -Zscript tool.rs --help` passes
 To pass Cargo options after the command, use `cargo rustle run -Zscript -m tool.rs`
 or `cargo rustle test -Zscript -m tool.rs`. Cargo supplies the script's
 cache directories, even when the file sits inside another workspace.
+In automatic mode, Rustle looks for `#![no_main]` after the script's
+shebang and embedded TOML manifest, including in extensionless scripts.
 
 Keep repeated `--config` options on the same side of a Cargo built-in.
 For example, `cargo +rustle --config ci.toml run --config build.jobs=2`
