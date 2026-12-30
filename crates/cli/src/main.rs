@@ -559,6 +559,30 @@ fn config(dir: &Path) -> bool {
     dir.join("config.toml").is_file() || dir.join("config").is_file()
 }
 
+// Rustle consumes this option to isolate artifacts, so Cargo cannot catch
+// duplicates or a missing directory before another option such as --no-run.
+fn target_directory(flags: &[String]) -> Result<Option<&str>> {
+    let mut directory = None;
+    let mut args = flags.iter();
+    while let Some(arg) = args.next() {
+        let value = if arg == "--target-dir" {
+            args.next()
+                .map(String::as_str)
+                .filter(|s| !s.starts_with('-') || *s == "-")
+                .ok_or("missing argument to --target-dir")?
+        } else if let Some(value) = arg.strip_prefix("--target-dir=") {
+            value
+        } else {
+            continue;
+        };
+        if directory.is_some() {
+            return Err("--target-dir cannot be used multiple times".into());
+        }
+        directory = Some(if value.is_empty() { "." } else { value });
+    }
+    Ok(directory)
+}
+
 // Resolve a nested member once per invocation. Reuse Cargo's package and
 // target selection for bare detection without caching it across edits.
 fn base_dir(
@@ -578,7 +602,7 @@ fn base_dir(
     if configured && !clif {
         return Ok(None);
     }
-    let target_dir = option(flags, "--target-dir")?;
+    let target_dir = target_directory(flags)?;
     let metadata_required = clif && (configured || env::var_os("CARGO_BUILD_TARGET_DIR").is_some());
     if !metadata_required {
         if let Some(dir) = target_dir {
@@ -1352,6 +1376,28 @@ mod tests {
             std::fs::write(path, []).unwrap();
         }
         assert_eq!(super::sorted_paths(dir.path()).unwrap(), paths);
+    }
+
+    #[test]
+    fn target_directory_argument_boundaries() {
+        let parse = |args: &[&str]| {
+            let flags = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            super::target_directory(&flags).map(|path| path.map(str::to_owned))
+        };
+        for args in [
+            &["--target-dir"][..],
+            &["--target-dir", "--no-run"],
+            &["--target-dir", "--exclude", "bad"],
+            &["--target-dir=a", "--target-dir", "b"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+        assert_eq!(parse(&["--target-dir="]).unwrap().as_deref(), Some("."));
+        assert_eq!(parse(&["--target-dir", "-"]).unwrap().as_deref(), Some("-"));
+        assert_eq!(
+            parse(&["--target-dir=--no-run"]).unwrap().as_deref(),
+            Some("--no-run")
+        );
     }
 
     #[test]

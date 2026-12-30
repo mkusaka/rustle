@@ -1093,12 +1093,26 @@ def clippy_tools(env, key):
     return str(frontend), stamp.hexdigest()[:20]
 
 
+def target_directory(flags):
+    # This option is removed before Cargo can validate its argument.
+    for index, flag in enumerate(flags):
+        if flag == "--target-dir" and index + 1 < len(flags):
+            value = flags[index + 1]
+            if value.startswith("-") and value != "-":
+                raise Error("missing argument to --target-dir")
+    directories = list(option_values(flags, "--target-dir"))
+    if len(directories) > 1:
+        raise Error("--target-dir cannot be used multiple times")
+    return (directories[0] or ".") if directories else None
+
+
 def plan(command, args, env, watch_inputs=None):
     import json
     import shutil
 
     split = args.index("--") if "--" in args else len(args)
     flags, tail = args[:split], args[split:]
+    target_dir = target_directory(flags)
     if any(env.get(k) for k in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
                                 "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")):
         raise Error("remove conflicting rustc wrapper before launching Rustle")
@@ -1206,7 +1220,7 @@ def plan(command, args, env, watch_inputs=None):
         check_clif_flags(tail[1:], env)
     if watch_inputs is not None and requested == "cranelift":
         watch_inputs.update(profile_inputs(env, metadata))
-    base = option(flags, "--target-dir") or metadata["target_directory"]
+    base = target_dir or metadata["target_directory"]
     if "--target-dir" in flags:
         index = flags.index("--target-dir")
         del flags[index:index + 2]

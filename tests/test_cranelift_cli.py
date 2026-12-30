@@ -15,6 +15,17 @@ from test_hosted import ROOT, PLUGIN, CLI, NIGHTLY
 
 
 class WorkspaceSelection(unittest.TestCase):
+    def test_target_directory_arguments(self):
+        cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
+        parse = cli["target_directory"]
+        for flags in (["--target-dir"], ["--target-dir", "--no-run"],
+                      ["--target-dir", "--exclude", "bad"], ["--target-dir=a", "--target-dir", "b"]):
+            with self.assertRaises(cli["Error"]):
+                parse(flags)
+        self.assertEqual(parse(["--target-dir="]), ".")
+        self.assertEqual(parse(["--target-dir", "-"]), "-")
+        self.assertEqual(parse(["--target-dir=--no-run"]), "--no-run")
+
     def test_bare_workspace_exclusions(self):
         bare = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["bare_project"]
         with tempfile.TemporaryDirectory() as tmp:
@@ -1021,6 +1032,12 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                 self.assertTrue("selected_member ... ok" in test.stdout)
                 test = self.invoke("test", "--workspace", "--exclude=broken", **env)
                 self.assertTrue("selected_member ... ok" in test.stdout)
+                filtered = self.invoke("test", "--workspace", "--exclude=broken", "selected_member",
+                                       "--", "--exact", "--skip", "--target-dir", **env)
+                self.assertIn("selected_member ... ok", filtered.stdout)
+                for flags in (("--target-dir", "--no-run"), ("--target-dir=a", "--target-dir", "b")):
+                    bad = self.invoke("test", "-p", "runner", *flags, ok=False, **env)
+                    self.assertIn("--target-dir", bad.stderr)
                 bad = self.invoke("build", "-pbroken", ok=False, **env)
                 self.assertTrue("excluded workspace member" in bad.stderr)
                 bad = self.invoke("b", "-prunner", ok=False,
