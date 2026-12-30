@@ -1,4 +1,4 @@
-// libgcc and compiler-rt use four 64-bit words on these little-endian
+// libgcc and compiler-rt use four target-endian 64-bit words on these
 // targets. The third belongs to the runtime and must stay writable.
 pub(crate) fn rustle_emutls_target(triple: &str) -> bool {
     crate::rustle_elf_tls_models(triple) || triple == "x86_64-pc-cygwin"
@@ -72,8 +72,12 @@ fn rustle_define_emutls(
     descriptor.set_align(8);
     descriptor.set_used(initial.used);
     let mut bytes = vec![0_u8; 32];
-    bytes[..8].copy_from_slice(&size.to_le_bytes());
-    bytes[8..16].copy_from_slice(&align.to_le_bytes());
+    let encode = |value: u64| match module.isa().triple().architecture {
+        target_lexicon::Architecture::S390x => value.to_be_bytes(),
+        _ => value.to_le_bytes(),
+    };
+    bytes[..8].copy_from_slice(&encode(size));
+    bytes[8..16].copy_from_slice(&encode(align));
     descriptor.define(bytes.into_boxed_slice());
     if initial.custom_section.is_some()
         || (size != 0 && !matches!(&initial.init, cranelift_module::Init::Zeros { .. }))

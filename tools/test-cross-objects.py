@@ -92,7 +92,7 @@ check("x86_64-apple-darwin", ("mach64", "0700000103000000", 1))
 zero_base = matrix["SOURCE"] + b"""
 #[lang="drop_glue"] unsafe fn drop_glue<T: PointeeSized>(_: &mut T) {}
 """
-# These targets default to emutls. Check the public descriptor ABI
+# Check the public emutls descriptor ABI (explicit on big-endian s390x)
 # and its template relocation without requiring a target sysroot or NDK.
 emutls_source = b"#![feature(thread_local)]\n" + zero_base + b"""
 #[thread_local] #[unsafe(no_mangle)] pub static mut SAVED: u64 = 7;
@@ -110,36 +110,54 @@ for target, machine, abi in (
     ("x86_64-unknown-linux-ohos", 62, 0), ("aarch64-unknown-linux-ohos", 183, 0),
     ("x86_64-unknown-openbsd", 62, 12), ("aarch64-unknown-openbsd", 183, 12),
     ("riscv64gc-unknown-openbsd", 243, 12),
+    ("s390x-unknown-linux-gnu", 22, 0), ("s390x-unknown-linux-musl", 22, 0),
 ):
-    obj = check(target, ("elf", 2, 1, abi, 0, machine, 5 if machine == 243 else 0),
-                source=emutls_source)
-    shoff, = struct.unpack_from("<Q", obj, 40)
-    stride, count = struct.unpack_from("<HH", obj, 58)
-    headers = [struct.unpack_from("<IIQQQQIIQQ", obj, shoff + i * stride) for i in range(count)]
+    order = ">" if machine == 22 else "<"
+    options = ("-Ztls-model=emulated",) if machine == 22 else ()
+    obj = check(target, ("elf", 2, 2 if machine == 22 else 1, abi, 0, machine, 5 if machine == 243 else 0),
+                *options, source=emutls_source)
+    shoff, = struct.unpack_from(order + "Q", obj, 40)
+    stride, count = struct.unpack_from(order + "HH", obj, 58)
+    headers = [struct.unpack_from(order + "IIQQQQIIQQ", obj, shoff + i * stride) for i in range(count)]
     assert not any(s[2] & 0x400 for s in headers), target
     table, = (s for s in headers if s[1] == 2)
     strings = headers[table[6]][4]
     symbols = {}
     for at in range(table[4], table[4] + table[5], table[9]):
-        name, info, _, section, offset, size = struct.unpack_from("<IBBHQQ", obj, at)
+        name, info, _, section, offset, size = struct.unpack_from(order + "IBBHQQ", obj, at)
         assert info & 15 != 6, target
         symbols[obj[strings + name:].split(b"\0", 1)[0]] = section, offset, size
     assert symbols[b"__emutls_get_address"][0] == symbols[b"__emutls_v.FOREIGN"][0] == 0, target
     section, offset, size = symbols[b"__emutls_v.SAVED"]
     assert size == 32 and headers[section][2] & 1, target
-    assert struct.unpack_from("<QQQ", obj, headers[section][4] + offset) == (8, 8, 0), target
-    assert any(struct.unpack_from("<Q", obj, at)[0] == offset + 24
+    assert struct.unpack_from(order + "QQQ", obj, headers[section][4] + offset) == (8, 8, 0), target
+    assert any(struct.unpack_from(order + "Q", obj, at)[0] == offset + 24
                for s in headers if s[1] == 4 and s[7] == section
                for at in range(s[4], s[4] + s[5], s[9])), target
 
 
 def elf64_relocations(obj):
-    shoff, = struct.unpack_from("<Q", obj, 40)
-    stride, count = struct.unpack_from("<HH", obj, 58)
-    headers = [struct.unpack_from("<IIQQQQIIQQ", obj, shoff + i * stride) for i in range(count)]
-    return {struct.unpack_from("<I", obj, at + 8)[0]
+    order = ">" if obj[5] == 2 else "<"
+    shoff, = struct.unpack_from(order + "Q", obj, 40)
+    stride, count = struct.unpack_from(order + "HH", obj, 58)
+    headers = [struct.unpack_from(order + "IIQQQQIIQQ", obj, shoff + i * stride) for i in range(count)]
+    return {struct.unpack_from(order + "Q", obj, at + 8)[0] & 0xffff_ffff
             for s in headers if s[1] == 4
             for at in range(s[4], s[4] + s[5], s[9])}
+
+
+# s390x carries the GD literal separately from its resolver call. Check
+# both the descriptor access and the call relocation disappear together.
+for target in ("s390x-unknown-linux-gnu", "s390x-unknown-linux-musl"):
+    for options, expected in (
+        (("-Ztls-model=initial-exec",), {49}),
+        (("-Ztls-model=local-exec",), {51}),
+        (("-Crelocation-model=static",), {49, 51}),
+    ):
+        obj = check(target, ("elf", 2, 2, 0, 0, 22, 0), *options, source=emutls_source)
+        relocations = elf64_relocations(obj)
+        assert expected <= relocations and not relocations & {38, 41}, (target, options, relocations)
+        assert b"__tls_get_offset" not in obj, target
 
 
 # LP64 musl uses the same ELF thread-pointer conventions as GNU/Linux.
@@ -192,6 +210,12 @@ for target, machine, abi, expected, options in (
     ("aarch64-unknown-linux-ohos", 183, 0, {541, 542}, ("-Ztls-model=initial-exec",)),
     ("riscv64-oe-linux-gnu", 243, 0, {21, 24}, ("-Ztls-model=initial-exec",)),
     ("x86_64-unknown-illumos", 62, 6, {20, 21}, ("-Ztls-model=local-dynamic",)),
+    ("x86_64-unknown-redox", 62, 0, {22}, ("-Ztls-model=initial-exec",)),
+    ("riscv64gc-unknown-managarm-mlibc", 243, 0, {21, 24}, ("-Ztls-model=initial-exec",)),
+    ("aarch64-unknown-l4re-uclibc", 183, 0, {541, 542}, ("-Ztls-model=initial-exec",)),
+    ("x86_64-unknown-hurd-gnu", 62, 0, {22}, ("-Ztls-model=initial-exec",)),
+    ("aarch64-kmc-solid_asp3", 183, 0, {549, 551}, ()),
+    ("riscv64-wrs-vxworks", 243, 0, {21, 24}, ("-Ztls-model=initial-exec",)),
     ("aarch64-unknown-illumos", 183, 6, {541, 542}, ("-Ztls-model=initial-exec",)),
     ("x86_64-pc-solaris", 62, 6, {23}, ("-Ztls-model=local-exec",)),
     ("x86_64-unknown-dragonfly", 62, 0, {22}, ("-Ztls-model=initial-exec",)),
@@ -202,7 +226,9 @@ for target, machine, abi, expected, options in (
 #[thread_local] static mut SAVED: u64 = 7;
 #[unsafe(no_mangle)] pub extern "C" fn address() -> *mut u64 { &raw mut SAVED }
 """)
-    assert expected <= elf64_relocations(obj) and b"__emutls_get_address" not in obj, target
+    relocations = elf64_relocations(obj)
+    movw = machine == 183 and expected == {549, 551} and {544, 546, 548} <= relocations
+    assert (movw or expected <= relocations) and b"__emutls_get_address" not in obj, target
 
 # On RV64 Android the default is emulated, but explicit dynamic
 # addressing, like Fuchsia's default, uses TLSDESC rather than a GD call.

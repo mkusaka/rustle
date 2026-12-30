@@ -368,3 +368,95 @@ fn rustle_relax_riscv_tls(
     }
     Ok(out)
 }
+
+fn rustle_is_s390_tls(record: &ObjectRelocRecord) -> bool {
+    matches!(record.flags, RelocationFlags::Elf { r_type: elf::R_390_TLS_GD64 | elf::R_390_TLS_GDCALL })
+}
+
+fn rustle_relax_s390_tls(
+    model: RustleTls,
+    declarations: &ModuleDeclarations,
+    bytes: &mut [u8],
+    relocs: Vec<ObjectRelocRecord>,
+) -> Result<Vec<ObjectRelocRecord>, ModuleError> {
+    use std::collections::BTreeSet;
+    let invalid = || ModuleError::Backend(anyhow!("unexpected Cranelift s390x TLSGD sequence"));
+    let mut literals = BTreeSet::new();
+    let mut symbols = BTreeSet::new();
+    let mut calls = BTreeSet::new();
+    // The PLT relocation can precede its GDCALL marker in emission order.
+    // The literal load can be separated from the call by register allocation.
+    for r in relocs.iter().filter(|r| rustle_is_s390_tls(r)) {
+        let ModuleRelocTarget::User { namespace: 1, index } = &r.name else {
+            return Err(invalid());
+        };
+        if r.addend != 0 {
+            return Err(invalid());
+        }
+        let at = r.offset as usize;
+        if matches!(r.flags, RelocationFlags::Elf { r_type: elf::R_390_TLS_GD64 }) {
+            // bras %r1, .+12; .quad symbol@tlsgd
+            let start = at.checked_sub(4).ok_or_else(invalid)?;
+            if bytes.get(start..at + 8) != Some(&[0xa7, 0x15, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0][..]) {
+                return Err(invalid());
+            }
+            literals.insert(*index);
+        } else {
+            if bytes.get(at..at + 6) != Some(&[0xc0, 0xe5, 0, 0, 0, 0][..]) || !calls.insert(at + 2) {
+                return Err(invalid());
+            }
+            symbols.insert(*index);
+        }
+    }
+    if literals != symbols {
+        return Err(invalid());
+    }
+    let mut out = Vec::with_capacity(relocs.len());
+    for mut r in relocs {
+        let at = r.offset as usize;
+        if calls.remove(&at) {
+            if r.addend != 2
+                || !matches!(r.name, ModuleRelocTarget::LibCall(ir::LibCall::ElfTlsGetOffset))
+                || !matches!(r.flags, RelocationFlags::Generic {
+                    kind: RelocationKind::PltRelative,
+                    encoding: RelocationEncoding::S390xDbl,
+                    size: 32,
+                })
+            {
+                return Err(invalid());
+            }
+            continue;
+        }
+        if !rustle_is_s390_tls(&r) {
+            out.push(r);
+            continue;
+        }
+        // The ABI passes the GD index in %r2 and expects a TP-relative
+        // offset back in %r2. Preserve the subsequent EAR/AGR sequence.
+        let literal = matches!(r.flags, RelocationFlags::Elf { r_type: elf::R_390_TLS_GD64 });
+        match (rustle_symbol_tls(model, declarations, &r.name)?, literal) {
+            (RustleTls::LocalExec, true) => {
+                r.flags = RelocationFlags::Elf { r_type: elf::R_390_TLS_LE64 };
+                out.push(r);
+            }
+            (RustleTls::LocalExec, false) => {
+                // brcl 0, . (six-byte nop). The literal already supplies %r2.
+                bytes[at..at + 6].copy_from_slice(&[0xc0, 0x04, 0, 0, 0, 0]);
+            }
+            (RustleTls::InitialExec, true) => {}
+            (RustleTls::InitialExec, false) => {
+                // lgrl %r2, symbol@indntpoff. The unused literal stays zero.
+                bytes[at..at + 6].copy_from_slice(&[0xc4, 0x28, 0, 0, 0, 0]);
+                r.offset += 2;
+                r.addend = 2;
+                r.flags = RelocationFlags::Elf { r_type: elf::R_390_TLS_IEENT };
+                out.push(r);
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    if !calls.is_empty() {
+        return Err(invalid());
+    }
+    Ok(out)
+}
