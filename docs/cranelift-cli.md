@@ -33,6 +33,10 @@ When you omit `--bin` and `--example`, `cargo rustle run` and
 selected workspace members. Cargo reports an ambiguity if several members
 declare defaults. Build commands still consider all selected binaries.
 
+Global options such as `--offline`, `--locked`, `--color`, `--config`, `-q` and
+`-v` can precede build commands. For example,
+`cargo rustle --offline --config build.jobs=1 test --lib` runs library tests.
+
 As with Cargo, `cargo rustle run input.txt --target output` passes all
 three arguments to the binary. Put build options before the first positional
 argument. Use `--` if the first application argument starts with a dash.
@@ -701,6 +705,10 @@ For example, differentiating `fn square(x: &f64) -> f64 { *x * *x }` with
 `grad(&3.0, &mut dx, 2.0)` return 9 and add 12 to `dx`. The same rules
 apply to `f32`, the non-packed structs described above, homogeneous tuples
 of up to 32 elements and arrays of up to 128 elements of the result type.
+Shared references to scalars, tuples and fixed arrays can also be marked
+`Const` in forward and reverse mode. For example, a coefficient array
+`&[f32; 3]` takes one argument even in a batched forward call. It receives
+no shadow or gradient.
 Arrays accept literal or inactive `usize` indices. In both modes, a function
 with one array input can copy the entire input to a fresh local array
 of the same type via a non-inlined helper wrapping `ptr::copy_nonoverlapping`.
@@ -718,7 +726,10 @@ Shared scalar inputs support arithmetic with or without explicit dereferencing
 (for example, `x * x` for `x: &f64`) and can be passed to scalar helpers.
 In acyclic functions, floating-point slices support `.len()` and indexing
 by a literal or an inactive `usize`. The selected element must be in bounds
-for both the primal slice and each shadow slice. Empty slices work on paths
+for both the primal slice and each shadow slice. Shared `&[f32]` and
+`&[f64]` coefficient slices may be marked `Const`. They take no shadow
+argument and keep their normal Rust bounds checks. A whole-slice sum
+of a `Const` input has zero tangent in every lane. Empty slices work on paths
 without an element access. A function taking a single floating-point slice
 or shared `&Vec<f32>` or `&Vec<f64>` can return `a.iter().sum()` in forward
 or reverse mode. For vectors, an explicit `a.as_slice().iter().sum()`
@@ -1276,6 +1287,10 @@ use regular compiler processes. By default each rebuild links through Cargo.
 Install `cargo-nextest` on PATH for the last two commands. Use `--cargo-profile`
 for a Cargo build profile and `--profile` for a nextest runner profile.
 Both `nextest list` and `nextest run` build the test binaries under Rustle.
+Global options can precede the subcommand, as in
+`cargo rustle nextest --manifest-path member/Cargo.toml -P default r`.
+The nextest alias `r` runs the selected tests. Use `cargo rustle nextest --version`
+or `cargo rustle nextest list --help` even outside a workspace.
 Rustle rejects imported binary metadata and archived builds because it
 cannot verify their code generator.
 

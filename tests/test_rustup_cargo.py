@@ -31,6 +31,10 @@ class RustupCargo(unittest.TestCase):
             ["cargo-rustle", "rustle", "r", "-vv", "--config=profile.dev.opt-level = 1",
              "--color=never", "--offline", "--", "--config", "x"])
 
+    def test_nested_globals(self):
+        self.assertEqual(self.invoke("--offline", "rustle", "--color", "never", "-q", "t", "--", "-q"),
+                         ["cargo-rustle", "rustle", "t", "--offline", "--color=never", "-q", "--", "-q"])
+
     def test_change_directory_before_planning(self):
         project = self.shim.parents[1] / "local app"
         project.mkdir()

@@ -34,7 +34,7 @@ cargo [+toolchain] rustle rustc [Cargo arguments] [-- rustc arguments] (Cranelif
 cargo [+toolchain] rustle rustdoc [Cargo arguments] [-- rustdoc arguments] (Cranelift only)
 cargo [+toolchain] rustle test [Cargo arguments] [-- libtest arguments]
 cargo [+toolchain] rustle bench [Cargo arguments] [-- benchmark arguments] (Cranelift only)
-cargo [+toolchain] rustle nextest (run|list) [nextest arguments] (Cranelift only)
+cargo [+toolchain] rustle nextest [global options] (run|r|list) [nextest arguments] (Cranelift only)
 cargo [+toolchain] rustle watch [--run | --run-tests] [Cargo arguments]
 cargo [+toolchain] rustle (metadata|locate-project|tree|pkgid|vendor|fetch|generate-lockfile) [Cargo arguments]
 cargo [+toolchain] rustle (info|config|read-manifest|verify-project) [Cargo arguments]
@@ -1426,6 +1426,36 @@ def target_directory(flags):
     return (directories[0] or ".") if directories else None
 
 
+def cargo_globals(args):
+    # Move only the build command. Leave program arguments after it intact.
+    flags = enumerate(args)
+    for index, arg in flags:
+        if arg in ("--quiet", "-q", "--verbose", "--offline", "--frozen", "--locked"):
+            continue
+        if arg in ("--color", "--config", "-Z"):
+            if next(flags, (None, "-"))[1].startswith("-"):
+                return
+            continue
+        if arg.startswith(("--config=", "--color=", "-Z")) or re.fullmatch(r"-v+", arg):
+            continue
+        if index and arg in ("b", "build", "c", "check", "clippy", "d", "doc", "r", "run",
+                             "t", "test", "bench", "rustc", "rustdoc"):
+            args.insert(0, args.pop(index))
+        return
+
+
+def nextest_command(flags):
+    # A global option's value can itself be a subcommand name.
+    args = iter(flags)
+    for arg in args:
+        if arg in ("--color", "--manifest-path", "--config-file", "--user-config-file",
+                   "--tool-config-file", "--profile") or re.fullmatch(r"-v*P", arg):
+            next(args, None)
+        elif not arg.startswith("-"):
+            return arg
+    return None
+
+
 def run_argument_start(args):
     # The first positional argument starts cargo run's trailing app arguments.
     values = {"--bin", "--example", "--package", "--features", "--jobs", "--profile",
@@ -1524,7 +1554,7 @@ def plan(command, args, env, watch_inputs=None):
     if command in ("bench", "check", "fix", "clippy", "doc", "install", "package", "rustc", "rustdoc") and requested != "cranelift":
         raise Error(f"use RUSTLE_ENGINE=cranelift with cargo rustle {command}")
     if nextest:
-        if requested != "cranelift" or flags[:1] not in (["run"], ["list"]):
+        if requested != "cranelift" or nextest_command(flags) not in ("run", "r", "list"):
             raise Error("use RUSTLE_ENGINE=cranelift with cargo rustle nextest run or list")
         if any(arg.partition("=")[0] in (
                 "--archive-file", "--binaries-metadata", "--cargo-metadata",
@@ -1778,6 +1808,7 @@ def main(args):
     if not args or args[0] in ("help", "-h", "--help"):
         print(USAGE)
         return
+    cargo_globals(args)
     command, *rest = args
     command = {"b": "build", "c": "check", "d": "doc", "r": "run", "t": "test",
                "rm": "remove"}.get(command, command)
@@ -1798,6 +1829,16 @@ def main(args):
                    "new", "init", "add", "remove", "update", "uninstall"):
         cargo = env.get("CARGO") or "cargo"
         os.execvpe(cargo, [cargo, command, *rest], env)
+    if command == "nextest":
+        flags, _ = split_arguments(command, rest)
+        query = next((arg for arg in flags if arg in ("-h", "--help")), None)
+        if flags and flags[0] in ("-V", "--version"):
+            query = flags[0]
+        if query:
+            # Keep workspace aliases and build arguments out of help calls.
+            sub = nextest_command(flags[:flags.index(query)])
+            prefix = [sub] if sub in ("run", "r", "list") else []
+            os.execvpe("cargo-nextest", ["cargo-nextest", "nextest", *prefix, query], env)
     # Cargo's built-in help works outside a workspace and before the backend exists.
     # Forward only the help request. The executable may have its own --help.
     if command in ("build", "check", "fix", "doc", "install", "package", "rustc", "rustdoc",

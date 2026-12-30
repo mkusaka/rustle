@@ -8,11 +8,15 @@ repo=$(realpath -e "$bundle/repo")
 # Rustle plans builds from the subcommand. Move only known Cargo globals
 # behind it, leaving all target/program arguments (including --) untouched.
 globals=()
+nested=false
 directory=
 unstable_options=false
 script=${CARGO_UNSTABLE_SCRIPT:-false}
 while (( $# )); do
     case "$1" in
+        rustle)
+            if [[ $nested == true ]]; then break; fi
+            nested=true ;;
         --locked|--offline|--frozen|--quiet|-q|--verbose|--color=*|--config=*)
             globals+=("$1") ;;
         --color|--config)
@@ -97,11 +101,6 @@ if [[ -n $directory ]]; then
     # Prefix relative paths to bypass CDPATH and Bash's special cd -.
     if [[ $directory != /* ]]; then directory="./$directory"; fi
     cd -P -- "$directory"
-fi
-nested=false
-if [[ ${1:-} == rustle ]]; then
-    nested=true
-    shift
 fi
 # Activation clears parent wrappers. Diagnose conflicts before Cargo fix or install
 # can change source files or installed binaries under a different compiler configuration.

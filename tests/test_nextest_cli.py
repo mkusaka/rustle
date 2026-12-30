@@ -61,6 +61,10 @@ fn main() {
         for item in ("0", "1"):
             for args, reason in (
                 (("archive",), "nextest run"),
+                (("--profile", "run", "archive"), "nextest run"),
+                (("--config-file", "list", "archive"), "nextest run"),
+                (("-vP", "r", "archive"), "nextest run"),
+                (("--color=never", "r", "--archive-file=other.tar.zst"), "reuse options"),
                 (("list", "--archive-file=other.tar.zst"), "reuse options"),
                 (("list", "--binaries-metadata", "other.json"), "reuse options"),
                 (("list", "--cargo-metadata=other.json"), "reuse options"),
@@ -116,6 +120,17 @@ fn main() {
                 self.assertIn("1 skipped", result.stderr)
 
     @unittest.skipUnless(shutil.which("cargo-nextest"), "install cargo-nextest")
+    def test_help_and_version_without_workspace(self):
+        self.cwd = self.root
+        for item in ("0", "1"):
+            for args in (("--version",), ("--help",), ("list", "--help"), ("run", "-h")):
+                with self.subTest(python=item, args=args):
+                    result = self.invoke(item, *args, RUSTLE_BACKEND="missing")
+                    self.assertEqual(result.returncode, 0)
+                    self.assertIn("cargo-nextest" if args[0] == "--version" else "cargo nextest", result.stdout)
+        self.assertFalse((self.cwd / "target").exists())
+
+    @unittest.skipUnless(shutil.which("cargo-nextest"), "install cargo-nextest")
     def test_list_isolated_test_binaries(self):
         self.require_clif()
         for item in ("0", "1"):
@@ -132,6 +147,15 @@ fn main() {
                 traces = [json.loads(line[8:]) for line in result.stderr.splitlines()
                           if line.startswith("rustle: {")]
                 self.assertTrue(traces and all(t["backend"] == "cranelift" and not t["llvm"] for t in traces))
+
+                options = ["--manifest-path", "Cargo.toml", "-P", "default", "--color=never"]
+                flags = ["--offline", "--lib", "--target-dir", out.name, "--cargo-profile=fast"]
+                listed = self.invoke(item, *options, "list", *flags, "--message-format=json")
+                self.assertEqual(listed.returncode, 0)
+                self.assertEqual(json.loads(listed.stdout)["test-count"], 3)
+                ran = self.invoke(item, *options, "r", *flags, "selected_profile")
+                self.assertEqual(ran.returncode, 0)
+                self.assertIn("1 passed", ran.stderr)
 
     @unittest.skipUnless(shutil.which("cargo-nextest"), "install cargo-nextest")
     def test_run_filters_profiles_and_failure(self):

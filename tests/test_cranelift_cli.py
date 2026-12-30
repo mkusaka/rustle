@@ -1826,6 +1826,23 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                     self.assertIn("invalid UTF-8", invalid.stderr)
                     self.assertNotIn("panicked", invalid.stderr)
 
+    def test_globals_before_build_command(self):
+        self.require_clif()
+        (self.root / "src/main.rs").write_text(
+            'fn main() { for arg in std::env::args().skip(1) { println!("{arg}"); } }'
+            '#[test] fn filtered() {}')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_PYTHON=item)
+                tested = self.invoke("--color", "never", "--config", "build.jobs=1", "-q", "t", "filtered", **env)
+                self.assertIn("1 passed", tested.stdout)
+                run = self.invoke("--locked", "--color=never", "r", "--", "--offline", "test", **env)
+                self.assertEqual(run.stdout.splitlines(), ["--offline", "test"])
+                denied = self.invoke("--config", 'build.rustc-wrapper="other"', "build", ok=False, **env)
+                self.assertIn("inline --config", denied.stderr)
+                bad = self.invoke("--config", "--", "build", ok=False, **env)
+                self.assertIn("unsupported command", bad.stderr)
+
     def test_workspace_selection_and_command_aliases(self):
         self.require_clif()
         (self.root / "src/main.rs").unlink()

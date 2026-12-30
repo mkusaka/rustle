@@ -1014,6 +1014,62 @@ fn base_dir(
     Ok(Some(base))
 }
 
+// Cargo accepts global flags before the build action. Move only that action
+// so option values and the full argument tail keep their original order.
+fn cargo_globals(args: &mut [OsString]) {
+    let mut index = 0;
+    while let Some(arg) = args.get(index).and_then(|arg| arg.to_str()) {
+        match arg {
+            "--quiet" | "-q" | "--verbose" | "--offline" | "--frozen" | "--locked" => {}
+            "--color" | "--config" | "-Z" => {
+                index += 1;
+                if args
+                    .get(index)
+                    .is_none_or(|value| value.as_encoded_bytes().starts_with(b"-"))
+                {
+                    return;
+                }
+            }
+            _ if arg.starts_with("--config=")
+                || arg.starts_with("--color=")
+                || arg.starts_with("-Z")
+                || arg
+                    .strip_prefix("-v")
+                    .is_some_and(|v| v.bytes().all(|c| c == b'v')) => {}
+            "b" | "build" | "c" | "check" | "clippy" | "d" | "doc" | "r" | "run" | "t" | "test"
+            | "bench" | "rustc" | "rustdoc" => {
+                args[..=index].rotate_right(1);
+                return;
+            }
+            _ => return,
+        }
+        index += 1;
+    }
+}
+
+// Global nextest options can precede the subcommand. A path or a
+// profile named "run" must not enable an unsupported subcommand.
+fn nextest_command(flags: &[String]) -> Option<&str> {
+    let mut args = flags.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--color" | "--manifest-path" | "--config-file" | "--user-config-file"
+            | "--tool-config-file" | "--profile" => {
+                args.next()?;
+            }
+            _ if arg
+                .strip_prefix('-')
+                .is_some_and(|s| s.trim_start_matches('v') == "P") =>
+            {
+                args.next()?;
+            }
+            _ if arg.starts_with('-') => {}
+            _ => return Some(arg),
+        }
+    }
+    None
+}
+
 // cargo run gives the binary everything from its first positional
 // argument onward. Skip values of Cargo options, including short clusters.
 fn run_argument_start(args: &[OsString]) -> usize {
@@ -1115,9 +1171,10 @@ fn run(root: &Path, args: &[OsString]) -> Result<()> {
     let flags = utf8_args(flags)?;
     let flags = flags.as_slice();
     // Consult only Cargo options. The executable may have its own --help.
-    if flags
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+    if (action == "nextest" && matches!(flags.get(1).map(String::as_str), Some("-V" | "--version")))
+        || flags
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
     {
         return Err(fallback().into());
     }
@@ -1238,7 +1295,7 @@ fn run(root: &Path, args: &[OsString]) -> Result<()> {
         return Err(format!("use RUSTLE_ENGINE=cranelift with cargo rustle {action}").into());
     }
     if nextest {
-        if !clif || !matches!(flags.get(1).map(String::as_str), Some("run" | "list")) {
+        if !clif || !matches!(nextest_command(&flags[1..]), Some("run" | "r" | "list")) {
             return Err("use RUSTLE_ENGINE=cranelift with cargo rustle nextest run or list".into());
         }
         // Reuse options can supply test executables built outside Rustle.
@@ -1854,11 +1911,13 @@ fn launch() -> Result<()> {
     if let Some(result) = rustle_transport::mixed::dispatch() {
         return result.map_err(Into::into);
     }
-    let args = env::args_os().skip(1).collect::<Vec<_>>();
+    let mut args = env::args_os().skip(1).collect::<Vec<_>>();
     if var("RUSTLE_WRAPPING") == "1" && args.first().is_some_and(|a| a != "rustle") {
         let args = utf8_args(&args)?;
         return wrapper(&args[0], &args[1..]);
     }
+    let offset = usize::from(args.first().is_some_and(|a| a == "rustle"));
+    cargo_globals(&mut args[offset..]);
     run(&launcher_root()?, &args)
 }
 
