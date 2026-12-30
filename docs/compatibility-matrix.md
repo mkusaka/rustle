@@ -564,6 +564,14 @@ The same variadic probe checks Darwin and the eleven additional LP64
 SysV targets used by the aggregate test. Including Windows, it runs
 5,070 mixed compiler calls and 2,535 control calls in total.
 
+On an x86-64 Linux host, run
+`python3 tools/test-sysv-va-aggregate.py "$root/bin/rustc" "$plugin"`
+with a C compiler installed. For each backend, a native C driver performs
+18 calls per target with Linux and FreeBSD objects. These checks exercise
+fixed aggregates before variadic arguments in both directions, including
+a hidden result pointer, exhausted register banks and 32-byte alignment.
+The FreeBSD object runs with the Linux host driver and C runtime.
+
 ### Library stability labels and Cargo command inventory
 
 ```bash
