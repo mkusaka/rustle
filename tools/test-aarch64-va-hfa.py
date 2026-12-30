@@ -73,7 +73,7 @@ impl Copy for V128 {}
             # A spill must follow all eight GPR slots. Test a partial
             # SIMD bank as well as an odd stack prefix before a Q slot.
             prefixes = ((0, 0), (7, 8 - n), (9, 8 - n)) if not alignment else ((7, 8 - n),)
-            if not alignment and mode != "transparent":
+            if mode != "transparent":
                 prefixes += ((8, 8), (9, 8))
                 if n > 1:
                     prefixes += ((8, 7), (9, 7))

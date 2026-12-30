@@ -46,24 +46,9 @@ inject("abi/mod.rs", anchor, anchor + """
             if simd != 0 && fx.fn_abi.args.iter().any(|arg| !rustle_va_supported(fx.tcx, arg, true)) {
                 fx.tcx.dcx().span_fatal(fx.mir.span, "unsupported Windows ARM64 fixed parameter");
             }
-            if simd > 8 {
-                let stack = rustle_windows_va_spill(fx.tcx, fx.fn_abi).unwrap_or_else(|| {
-                    fx.tcx.dcx().span_fatal(fx.mir.span, "unsupported Windows ARM64 fixed parameter")
-                });
-                return (8, stack, false);
-            }
-            let mut words = 0usize;
-            for p in &fx.bcx.func.signature.params {
-                if p.purpose == ArgumentPurpose::StructReturn {
-                    continue;
-                }
-                match p.value_type {
-                    types::I8 | types::I16 | types::I32 | types::I64 => words += 1,
-                    types::I128 => words = words.next_multiple_of(2) + 2,
-                    ty if rustle_windows_simd_slot(ty) => continue,
-                    _ => fx.tcx.dcx().span_fatal(fx.mir.span, "unsupported Windows ARM64 fixed parameter"),
-                }
-            }
+            let words = rustle_windows_va_slots(params).unwrap_or_else(|| {
+                fx.tcx.dcx().span_fatal(fx.mir.span, "unsupported Windows ARM64 fixed parameter")
+            });
             let gp = words.min(8);
             if gp < 8 {
                 fx.bcx.func.rustle_winarm64_va = true;
@@ -132,42 +117,35 @@ fn rustle_windows_simd_slot(ty: Type) -> bool {
 
 // A spilled SIMD argument is safe once all integer slots are occupied:
 // the unnamed suffix then starts on the stack, after the last named slot.
-// SIMD fillers do not consume stack space. A record spills as a unit.
-fn rustle_windows_va_spill<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    abi: &FnAbi<'tcx, Ty<'tcx>>,
-) -> Option<usize> {
+// Count the lowered signature so that bitcasts and whole-record
+// fillers match those used by the caller. SkipV consumes a SIMD
+// register, SkipWord consumes a GPR, and the indirect result uses x8.
+// Receivers pass the fixed prefix to locate the first unnamed argument.
+// Callers only check whether a spill precedes exhaustion of the GPRs.
+fn rustle_windows_va_slots(params: &[AbiParam]) -> Option<usize> {
     let mut words = 0usize;
     let mut simd = 0;
-    for arg in &abi.args[..abi.fixed_count as usize] {
-        let params = arg.get_abi_param(tcx);
-        let ty = params.first()?.value_type;
-        match arg.mode {
-            PassMode::Direct(_) if params.len() == 1 => {}
-            PassMode::Cast { .. } if arg.layout.align.bytes() == u64::from(ty.bytes())
-                && (aarch64_quad_hfa(tcx, arg, &params, true)
-                    || aarch64_hva(tcx, arg, &params, true)) => {}
+    for p in params {
+        if p.purpose == ArgumentPurpose::StructReturn {
+            continue;
+        }
+        match p.value_type {
+            types::I8 | types::I16 | types::I32 | types::I64 => words += 1,
+            types::I128 => words = words.next_multiple_of(2) + 2,
+            ty if rustle_windows_simd_slot(ty) => {
+                simd += 1;
+                if simd > 8 {
+                    if words < 8 {
+                        return None;
+                    }
+                    let n = if ty.bytes() == 16 { 2 } else { 1 };
+                    words = words.next_multiple_of(n) + n;
+                }
+            }
             _ => return None,
         }
-        if matches!(ty, types::I8 | types::I16 | types::I32 | types::I64)
-            || (matches!(ty, types::F32 | types::F64)
-                && !matches!(arg.layout.backend_repr, BackendRepr::SimdVector { .. }))
-        {
-            words += 1;
-        } else if rustle_windows_simd_slot(ty) {
-            simd += params.len();
-            if simd > 8 {
-                if words < 8 {
-                    return None;
-                }
-                let n = if ty.bytes() == 16 { 2 } else { 1 };
-                words = words.next_multiple_of(n) + n * params.len();
-            }
-        } else {
-            return None;
-        }
     }
-    (simd > 8).then(|| words - 8)
+    Some(words)
 }
 
 fn rustle_va_supported<'tcx>(
