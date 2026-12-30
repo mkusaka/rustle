@@ -55,7 +55,7 @@ def main(compiler, plugin):
                                 "--target=aarch64-unknown-linux-gnu", "-Cpanic=abort",
                                 "-Clinker=aarch64-linux-gnu-gcc", "-Copt-level="+level,
                                 "-o", "probe", "-"], cwd=cwd, input=source, check=True, timeout=300)
-                data = subprocess.check_output(["qemu-aarch64", "-L", os.environ["QEMU_LD_PREFIX"],
+                data = subprocess.check_output(["qemu-aarch64", "-L", os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu"),
                                                 "./probe"], cwd=cwd, timeout=30)
                 pos = 0
                 for name, expected in cases:
