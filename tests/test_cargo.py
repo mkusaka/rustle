@@ -85,6 +85,39 @@ class WrapperTests(unittest.TestCase):
                         self.assertEqual(API["option"](expanded, "--config-file"), str(runner))
                     self.assertEqual(tail, ["--", *(["input"] if "input" in command else []), *child])
 
+    def test_remap_path_options(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ci.toml"
+            for key in ("build.rustflags", "build.rustdocflags", f"target.{TRIPLE}.rustflags"):
+                for flags in ("--remap-path-prefix=src=crate --remap-path-scope=diagnostics,macro",
+                              ["--remap-path-prefix", "source dir=docs"], ["--remap-path-prefix=src="]):
+                    setting = key + "=" + json.dumps(flags)
+                    path.write_text(setting)
+                    self.assertEqual(API["expand_config_files"](["--config", str(path)], False),
+                                     ["--config=" + setting])
+                for bad in (["--remap-path-prefix=src"], ["--remap-path-prefix", "@file=src"],
+                            ["--remap-path-prefix", "-Zcodegen-backend=other"],
+                            ["--remap-path-scope=macro,"], ["--remap-path-scope", "unknown"]):
+                    self.assertFalse(API["inline_config_allowed"](key + "=" + json.dumps(bad)))
+
+    def test_lint_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ci.toml"
+            for key in ("build.rustflags", "build.rustdocflags", f"target.{TRIPLE}.rustflags"):
+                for flags in ("-Dwarnings -W rust-2018-idioms --cfg ci",
+                              "-Dwarnings --cap-lints warn", ["--cap-lints=allow"],
+                              ["-F", "unsafe_code", "--deny=rustdoc::broken_intra_doc_links"],
+                              ["--force-warn", "clippy::pedantic", "-Aunused"]):
+                    setting = key + "=" + json.dumps(flags)
+                    path.write_text(setting)
+                    self.assertTrue(API["inline_config_allowed"](setting))
+                    self.assertEqual(API["expand_config_files"](["--config", str(path)], False),
+                                     ["--config=" + setting])
+                for bad in (["--cap-lints"], ["--cap-lints=force-warn"], ["--cap-lints", "@file"],
+                            ["-Whelp"], ["-D"], ["-A", "@file"], ["--warn", "clippy::"],
+                            ["--deny", "-Zcodegen-backend=other"], ["--allow=warnings\x1f-Zbad"]):
+                    self.assertFalse(API["inline_config_allowed"](key + "=" + json.dumps(bad)))
+
     def test_cfg_rustflags(self):
         options = ["--cfg", 'flavor="some value"', "--check-cfg", 'cfg(flavor, values("some value"))']
         with tempfile.TemporaryDirectory() as tmp:

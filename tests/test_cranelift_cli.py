@@ -1577,6 +1577,36 @@ rustflags = ["--cfg=arm_ci"]
                     self.assertEqual(flags & {"from_file", "from_inline", "from_environment"},
                                      {"from_environment"} if source else {"from_file", "from_inline"})
 
+    def test_remap_diagnostic_source(self):
+        if not self.env.get("RUSTLE_CLIF_BACKEND"):
+            self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        (self.root / "src/main.rs").write_text('compile_error!("probe"); fn main() {}')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                result = self.invoke("check", "--config",
+                                     'build.rustflags=["--remap-path-prefix", "src=project", '
+                                     '"--remap-path-scope=diagnostics"]',
+                                     RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1", ok=False)
+                self.assertIn("project/main.rs", result.stderr)
+
+    def test_lint_override_controls_diagnostics(self):
+        if not self.env.get("RUSTLE_CLIF_BACKEND"):
+            self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        (self.root / "src/main.rs").write_text("fn main() { let unused = 1; }")
+        (self.root / "ci.toml").write_text('[build]\nrustflags=["-Dwarnings"]\n')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1")
+                result = self.invoke("check", "--config", "ci.toml", ok=False, **env)
+                self.assertIn("unused variable", result.stderr)
+                capped = self.invoke("check", "--config", "ci.toml",
+                                     '--config=build.rustflags=["--cap-lints=warn"]', **env)
+                self.assertIn("unused variable", capped.stderr)
+                self.invoke("check", "--config", "ci.toml",
+                            '--config=build.rustflags=["-A", "unused_variables"]', **env)
+
     def test_target_cfg_flags_override_build_settings(self):
         self.env.update(RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1")
         if not self.env.get("RUSTLE_CLIF_BACKEND"):

@@ -236,7 +236,7 @@ def config_args(value):
     return None
 
 
-def cfg_flags(value):
+def allowed_flags(value):
     # Cargo merges the original settings. Never turn an option value into
     # a response file or a second CARGO_ENCODED_RUSTFLAGS argument.
     def control(text):
@@ -249,13 +249,30 @@ def cfg_flags(value):
         return False
     args = iter(words)
     for word in args:
-        option, equals, arg = word.partition("=")
-        if not equals:
-            arg = next(args, "")
+        if len(word) > 2 and word[:2] in ("-A", "-W", "-D", "-F"):
+            option, arg = word[:2], word[2:]
+        else:
+            option, equals, arg = word.partition("=")
+            if not equals:
+                arg = next(args, "")
         if control(arg):
             return False
         if option == "--cfg":
             if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*(?:=".*")?', arg):
+                return False
+        elif option == "--remap-path-prefix":
+            if "=" not in arg or arg.startswith(("-", "@")):
+                return False
+        elif option == "--remap-path-scope":
+            scopes = ("macro", "diagnostics", "documentation", "debuginfo", "coverage", "object", "all")
+            if any(part not in scopes for part in arg.split(",")):
+                return False
+        elif option == "--cap-lints":
+            if arg not in ("allow", "warn", "deny", "forbid"):
+                return False
+        elif option in ("-A", "-W", "-D", "-F", "--allow", "--warn", "--deny", "--forbid", "--force-warn"):
+            if arg == "help" or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", part)
+                                    for part in arg.split("::")):
                 return False
         elif option != "--check-cfg" or not (arg.startswith("cfg(") and arg.endswith(")")):
             return False
@@ -292,7 +309,7 @@ def inline_config_allowed(text, *, targets_only=False):
                 return args == CROSS_LINKERS.get(key, "gcc")
             # check_clif_flags also verifies Cargo's choice per compilation.
             return args == "gcc" or args in CROSS_LINKERS.values()
-        return field in ("rustflags", "rustdocflags") and cfg_flags(args)
+        return field in ("rustflags", "rustdocflags") and allowed_flags(args)
     key, _, value = text.partition("=")
     key, value = key.strip(" \t"), value.strip(" \t")
     quoted = value[1:-1] if len(value) >= 2 and value[0] in ("'", '"') and value[0] == value[-1] else None
@@ -312,7 +329,7 @@ def inline_config_allowed(text, *, targets_only=False):
         args = table.get("args")
         if key == "paths":
             return len(table) == 1 and isinstance(args, list) and config_args(args) is not None and all(args)
-        return len(table) == 1 and (config_args(args) is not None if runner else cfg_flags(args))
+        return len(table) == 1 and (config_args(args) is not None if runner else allowed_flags(args))
     if re.fullmatch(r"source\.[A-Za-z0-9_-]+\.replace-with", key):
         return bool(quoted and re.fullmatch(r"[A-Za-z0-9_-]+", quoted))
     if directory_assignment(text) or dependency_path(key):

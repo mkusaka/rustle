@@ -339,7 +339,18 @@ a single argument contains spaces. Cargo merges the settings and applies
 its usual environment and target-specific precedence. With `-Zprofile-rustflags`,
 the same conditional flags work in profile, build-override and package
 `rustflags` arrays, for example `--config 'profile.dev.rustflags=["--cfg=project_ci"]'`.
-Compiler, linker and codegen options are outside this subset.
+These flag settings also accept lint levels such as `-Dwarnings`, `-A unused`,
+`--warn=rust-2018-idioms` and `--deny=rustdoc::broken_intra_doc_links`.
+For example, `cargo rustle check --config 'build.rustflags=["-Dwarnings"]'`
+makes warnings fail the check. To limit the maximum lint level, use
+`--cap-lints` with `allow`, `warn`, `deny` or `forbid`. Backend, linker and
+codegen options remain outside this subset.
+
+For reproducible source paths, use `--remap-path-prefix=FROM=TO`. For
+example, `build.rustflags=["--remap-path-prefix=src=project","--remap-path-scope=diagnostics"]`
+changes paths in rustc diagnostics. Rustdoc also accepts the prefix option.
+Some scopes and rustdoc scope selection require nightly opt-ins. These
+options do not rewrite messages from Cargo, build scripts or other tools.
 
 Use `build.rustdocflags` or `target.<triple>.rustdocflags` to pass these
 conditional compilation options only to rustdoc. For example, to enable
@@ -775,10 +786,15 @@ Expansion is bounded to
 32 nested functions and 256 bodies per derivative. Arguments and result
 use the same scalar float type (`f32` or `f64`), except for inactive controls.
 Signed and unsigned integer inputs up to 64 bits marked `Const` can be
-compared, passed to helpers, or cast to that float type. A cast contributes
+compared, passed to helpers or cast to another supported integer or the
+float type. Casting a boolean control or comparison result to an integer
+produces zero or one with no tangent. Bitwise operations and shifts preserve the integer width,
+signed right shift and the primal's shift overflow checks. A cast contributes
 its primal value without a tangent, including for loop counters. Integer
-addition, subtraction and multiplication preserve the primal's overflow
-checks. General integer arithmetic such as division remains unsupported.
+negation, addition, subtraction and multiplication preserve the primal's overflow
+checks. Integer division and remainder preserve Rust's truncation toward
+zero, including the sign of the remainder. Zero divisors and signed
+`MIN / -1` or `MIN % -1` still panic with overflow checks disabled.
 Forward inputs can be `Dual` or `Const`, with a `Dual` or `DualOnly` result.
 For one direction a `Const` scalar result returns just the tangent, as in
 the pinned standard library's nested-function example.
@@ -981,8 +997,9 @@ conditional splits across the derivative's call tree.
 Both modes support loops in the differentiated function with
 scalar float arithmetic and comparisons. Loop counters may be integer
 locals or `Const` integer parameters up to 64 bits, including `usize`.
-They support copies, comparisons, addition, subtraction and multiplication with the
-primal's overflow checks. For example, `while i < n { acc *= x; i += 1; }`
+They support copies, comparisons, negation, addition, subtraction, multiplication,
+division, remainder, bitwise operations, shifts and integer casts with
+the primal's overflow checks. For example, `while i < n { acc *= x; i += 1; }`
 can use a `usize` counter and a `Const` iteration count. Each iteration
 evaluates the primal once. All directions follow the same branches and
 iteration count.
