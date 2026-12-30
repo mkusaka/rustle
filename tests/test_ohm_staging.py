@@ -75,9 +75,11 @@ class OhmStaging(unittest.TestCase):
             hooks = (crate / "src/retag.rs").read_text()
             self.assertIn("for (&ix, field) in field_plans", hooks)
             self.assertNotIn("RetagFields", hooks)
-            for name in ("driver/aot.rs", "abi/mod.rs"):
-                text = (crate / "src" / name).read_text()
-                self.assertNotIn("rustc_attr_ir::", text)
+            # Generated helpers can also reference attributes outside the ABI and AOT modules.
+            src = crate / "src"
+            self.assertEqual(sorted(str(path.relative_to(src)) for path in src.rglob("*.rs")
+                                    if "rustc_attr_ir::" in path.read_text()), [])
+            for text in (aot, abi):
                 self.assertIn("rustc_hir::attrs::", text)
 
 

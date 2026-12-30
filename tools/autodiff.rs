@@ -944,7 +944,7 @@ fn evaluate<'tcx>(
                 };
                 let args = [load(index), load(len),
                     fx.get_caller_location(SourceInfo::outermost(span)).load_scalar(fx)];
-                crate::base::codegen_panic_inner(fx, rustc_attr_ir::lang_items::LangItem::PanicBoundsCheck,
+                crate::base::codegen_panic_inner(fx, crate::base::RUSTLE_BOUNDS_PANIC,
                     &args, *unwind, span);
                 fx.bcx.switch_to_block(success);
                 block = *target;
