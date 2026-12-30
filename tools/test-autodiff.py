@@ -618,7 +618,22 @@ fn frame(f: &Frame) -> f64 {
 #[autodiff_forward(dinner, Dual, Dual)]
 fn inner(x: &((f32, f32), [f32; 2])) -> f32 { x.0.1 * x.1[1] }
 
+#[inline(never)]
+fn borrow_arithmetic(x: &f32, y: &f32) -> f32 {
+    x * y + x / y + x % y + (x + *y) + (*x - y) - (-x)
+}
+
+#[autodiff_forward(dborrow, Dual, Dual, Dual)]
+fn borrow(x: &f32, y: &f32) -> f32 { borrow_arithmetic(x, y) }
+
+#[autodiff_reverse(dborrow_square, Duplicated, Active)]
+fn borrow_square(x: &f64) -> f64 { x * x }
+
 fn main() {
+    assert_eq!(dborrow(&5., &2., &2., &4.), (28.5, 20.));
+    let mut derivative = 1.;
+    assert_eq!(dborrow_square(&3., &mut derivative, 2.), 9.);
+    assert_eq!(derivative, 13.);
     let f = Frame { records: [Axis { id: 1, pair: (2., 3.) }, Axis { id: 2, pair: (5., 7.) }], tag: 8 };
     let mut df = Frame { records: [Axis { id: 3, pair: (1., 4.) }, Axis { id: 4, pair: (7., 9.) }], tag: 16 };
     assert_eq!(dframe(&f, &mut df, 2.), 18.);
@@ -1212,7 +1227,9 @@ with tempfile.TemporaryDirectory() as directory:
     if upstream is not None:
         for case in ("array-typetree/test.rs", "tuple-typetree/test.rs",
                      "struct-typetree/test.rs", "mixed-struct-typetree/test.rs",
-                     "recursion-typetree/test.rs",
+                     "recursion-typetree/test.rs", "nott-flag/test.rs",
+                     "scalar-types/f32-typetree/test.rs", "scalar-types/f64-typetree/test.rs",
+                     "type-analysis/f32/f32.rs", "type-analysis/f64/f64.rs",
                      "type-analysis/struct/struct.rs", "type-analysis/array/array.rs",
                      "type-analysis/ref/ref.rs", "type-analysis/mut_ref/mut_ref.rs"):
             source = (upstream / case).read_bytes()
@@ -1227,6 +1244,32 @@ with tempfile.TemporaryDirectory() as directory:
                 if built.returncode or subprocess.run([exe], cwd=directory, env=env,
                                                       capture_output=True, timeout=15).returncode:
                     raise SystemExit(f"Autodiff type-tree failure in {case} at level {opt}")
+
+        # Compile the upstream rlib sources without linker-plugin LTO.
+        # At O3 rustc inlines the derivative wrapper into the downstream
+        # binary, exposing a non-local primal and a non-inlined helper.
+        rlib = upstream.parent / "rlib"
+        for opt in ("0", "3"):
+            out = Path(directory) / f"rlib-{opt}"
+            out.mkdir()
+            for source, name, args in (
+                ("dep.rs", "simple_dep", ["--crate-type=lib", "-Zalways-encode-mir"]),
+                ("lib.rs", "foo", ["--crate-type=lib", "-Zalways-encode-mir",
+                                    "--extern=simple_dep=libsimple_dep.rlib"]),
+                ("main.rs", "app", ["--extern=foo=libfoo.rlib", "--extern=simple_dep=libsimple_dep.rlib",
+                                     "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd"]),
+            ):
+                built = subprocess.run([compiler, f"-Zcodegen-backend={backend}", "--edition=2024",
+                                        "--crate-name=" + name, enable, "-Copt-level=" + opt,
+                                        "-Ldependency=.", *args, "-"], cwd=out, input=(rlib / source).read_bytes(),
+                                       env=env, capture_output=True, timeout=60)
+                if built.returncode:
+                    raise SystemExit(f"Autodiff rlib failure in {source} at level {opt}")
+            run = subprocess.run([out / "app"], cwd=out, env=env, capture_output=True, timeout=15)
+            if run.returncode or run.stdout.splitlines() != [
+                b"output1: 4.488727439718245", b"output2: 3.3108023673168265"
+            ]:
+                raise SystemExit(f"Incorrect cross-crate autodiff result at level {opt}")
 
     failures = 0
     for source, flags, diagnostic in (

@@ -1,4 +1,4 @@
-//! Batched forward and scalar reverse differentiation for local scalar float MIR.
+//! Batched forward and scalar reverse differentiation for scalar float MIR.
 mod counters;
 mod loops;
 
@@ -357,6 +357,10 @@ fn record_type(ty: Ty<'_>) -> bool {
         ty::Adt(def, _) => def.is_struct() && def.repr().pack.is_none() && !def.repr().simd(),
         _ => false,
     }
+}
+
+fn shared_scalar<'tcx>(arg: Ty<'tcx>, ty: Ty<'tcx>) -> bool {
+    matches!(*arg.kind(), ty::Ref(_, target, m) if !m.is_mut() && target == ty)
 }
 
 fn reference_input<'tcx>(tcx: TyCtxt<'tcx>, arg: Ty<'tcx>, ty: Ty<'tcx>) -> bool {
@@ -984,6 +988,12 @@ fn block_effects<'tcx>(
                         .unwrap_or_else(|| fail("unsupported integer exponent"));
                     return ScalarValue(n.load_scalar(fx), None);
                 }
+            } else if shared_scalar(arg_ty, ty) {
+                // Shared inputs already hold the loaded float and its derivative node.
+                let Some(p) = arg.node.place() else { fail("expected a shared scalar input") };
+                if !p.projection.is_empty() || p.local.index() > body.arg_count {
+                    fail("expected a shared scalar input");
+                }
             } else if arg_ty != ty {
                 fail("unsupported call argument");
             }
@@ -999,6 +1009,28 @@ fn block_effects<'tcx>(
             } else {
                 math(fx, &mut expansion.graph, name.as_str(), ty == tcx.types.f32, &values)
                     .unwrap_or_else(|| fail("unsupported math intrinsic"))
+            }
+        } else if let Some(trait_id) = tcx.trait_of_assoc(callee)
+            && args.iter().all(|arg| {
+                let t = arg.node.ty(body, tcx);
+                t == ty || shared_scalar(t, ty)
+            })
+        {
+            // Before MIR inlining, operations on &f32 and &f64 call core's
+            // forwarding impls. Match the language traits, never method names.
+            let lang = tcx.lang_items();
+            if let [x] = values.as_slice() && Some(trait_id) == lang.neg_trait() {
+                expansion.graph.record(fx.bcx.ins().fneg(x.0), x.edge(Weight::Neg), None, None)
+            } else {
+                let [a, b] = values.as_slice() else { fail("unsupported scalar trait call") };
+                let op = [
+                    (lang.add_trait(), BinOp::Add), (lang.sub_trait(), BinOp::Sub),
+                    (lang.mul_trait(), BinOp::Mul), (lang.div_trait(), BinOp::Div),
+                    (lang.rem_trait(), BinOp::Rem),
+                ].into_iter().find_map(|(id, op)| (id == Some(trait_id)).then_some(op))
+                    .unwrap_or_else(|| fail("unsupported scalar trait call"));
+                binary(fx, &mut expansion.graph, op, *a, *b)
+                    .unwrap_or_else(|| fail("unsupported arithmetic operation"))
             }
         } else {
             use rustc_hir::def::DefKind;
@@ -1049,7 +1081,7 @@ fn enter<'tcx>(
         || body.args_iter().any(|arg| {
             let arg_ty = body.local_decls[arg].ty;
             arg_ty != ty && arg_ty != tcx.types.bool && !counters::integer(arg_ty)
-                && !(root && reference_input(tcx, arg_ty, ty))
+                && !shared_scalar(arg_ty, ty) && !(root && reference_input(tcx, arg_ty, ty))
         })
     {
         fail("expected a matching scalar callee signature");
@@ -1318,10 +1350,12 @@ pub(super) fn differentiate<'tcx>(
         fail("forward mode requires a Dual or DualOnly result");
     }
     let Some(def) = primal(fx, source) else { fail("expected a known primal function") };
-    if !def.is_local() || !matches!(tcx.def_kind(def), rustc_hir::def::DefKind::Fn)
+    // A derivative wrapper can inline across crate boundaries. Require
+    // the actual MIR for the primal, even when its symbol is linkable.
+    if !matches!(tcx.def_kind(def), rustc_hir::def::DefKind::Fn)
         || tcx.generics_of(def).count() != 0 || !tcx.is_mir_available(def)
     {
-        fail("expected a local non-generic function");
+        fail("expected a non-generic function with available MIR");
     }
     let body = tcx.optimized_mir(def);
     let mut ty = body.local_decls[mir::RETURN_PLACE].ty;

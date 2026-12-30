@@ -449,8 +449,11 @@ fn main() {
 }
 ```
 
-The implementation follows optimized MIR in local, non-generic
-functions. It supports copies, constants, negation, addition, subtraction,
+The implementation follows optimized MIR in non-generic functions.
+For cross-crate differentiation, compile the primal and its dependencies
+with `-Zalways-encode-mir` so their rlibs also contain the MIR of non-inlined
+functions. A compiled symbol alone does not provide a derivative.
+The backend supports copies, constants, negation, addition, subtraction,
 multiplication, division, remainder and direct scalar calls with available non-generic
 MIR. Boolean inputs marked `Const` can control branches, including in
 non-generic helpers and loops. Branch conditions can combine comparison results and boolean literals
@@ -532,6 +535,8 @@ For example, differentiating `fn square(x: &f64) -> f64 { *x * *x }` with
 `grad(&3.0, &mut dx, 2.0)` return 9 and add 12 to `dx`. The same rules
 apply to `f32`, the non-packed structs described above, homogeneous tuples
 and arrays with 1 to 32 elements of the result type. Arrays accept literal or inactive `usize` indices.
+Shared scalar inputs support arithmetic with or without explicit dereferencing
+(for example, `x * x` for `x: &f64`) and can be passed to scalar helpers.
 Only the selected branch contributes to each gradient. Writes through
 the primal reference and loops with duplicated
 arguments are currently rejected for these scalar-returning functions.
