@@ -103,15 +103,15 @@ driver.write_text(text.replace(anchor, anchor + """
 """))
 
 
-# Reject atomics before CLIF lowers them into ordinary memory instructions.
+# Keep atomic orderings available by handling these before CLIF lowering.
 intrinsics = src / "intrinsics/mod.rs"
 text = intrinsics.read_text()
-anchor = "    let intrinsic = fx.tcx.item_name(instance.def_id());"
+anchor = '        _ if intrinsic.as_str().starts_with("atomic_fence") => {'
 if text.count(anchor) != 1:
     raise SystemExit("Unexpected sanitizer intrinsic dispatch")
-intrinsics.write_text(text.replace(anchor, anchor + """
-    if intrinsic.as_str().starts_with("atomic_")
-        && fx.tcx.sess.sanitizers().contains(rustc_target::spec::SanitizerSet::THREAD)
-    {
-        fx.tcx.dcx().fatal("Rustle ThreadSanitizer does not support atomic intrinsics");
-    }"""))
+text = text.replace(anchor, """        _ if intrinsic.as_str().starts_with("atomic_")
+            && fx.tcx.sess.sanitizers().contains(rustc_target::spec::SanitizerSet::THREAD) => {
+            rustle_tsan_atomic(fx, intrinsic, instance, args, ret);
+        }
+""" + anchor)
+intrinsics.write_text(text + "\n" + Path(__file__).with_name("tsan-atomics.rs").read_text())

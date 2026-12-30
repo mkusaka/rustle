@@ -107,7 +107,19 @@ C callback recorder. A separate manual comparison linked both compilers'
 objects with a C driver and GCC's system libtsan. The system runtime is
 external to the standalone backend.
 
-Direct executable links, unwinding, atomic intrinsics, inline assembly,
+For atomics, build a scratch no_std library with the pinned Cargo,
+`-Zbuild-std=core --target x86_64-unknown-linux-gnutsan` and panic=abort.
+Run `python3 tools/test-tsan-atomics.py "$root/bin/rustc" "$plugin" "$build"`
+where `build` is the target's debug/build directory. The test supplies
+core and compiler_builtins metadata to both code generators and links
+each object to a C harness with GCC's libtsan. It checks 8/16/32/64-bit
+loads, stores, exchanges, successful and failed comparisons, bitwise
+and arithmetic updates, signed and unsigned min/max at O0 and O3.
+Min/max use a compare-exchange loop, including when the value stays
+unchanged. The probe also executes both fence kinds. It does not
+validate ordering under contention, volatile accesses or pointer atomics.
+
+Direct executable links, unwinding, 128-bit atomics, inline assembly,
 ignorelists and recovery overrides are outside this subset. Precompiled
 code and calls to memory routines depend on the instrumented runtime.
 The probe does not establish race detection across an entire program.
