@@ -727,7 +727,47 @@ impl Score for Model {
     fn score(&self, x: f64) -> f64 { self.a * x * x + self.b }
 }
 
+#[autodiff_forward(dgeneric, Dual, Dual)]
+#[autodiff_reverse(rgeneric, Duplicated, Active)]
+fn generic<T: Copy + std::ops::Mul<Output = T> + std::ops::Add<Output = T>>(x: &T) -> T {
+    *x * *x + *x
+}
+
+#[autodiff_reverse(rpromote, Active, Active, Active)]
+fn promote(x: f32, y: f32) -> f64 { (x * x * y) as f64 }
+
+#[autodiff_reverse(rroundtrip, Active, Active, Active)]
+fn roundtrip(x: f64, y: f32) -> f64 { ((x as f32) * y) as f64 }
+
+#[autodiff_forward(droundtrip, Dual, Dual, Dual)]
+fn expand(x: f64, y: f32) -> f64 { ((x as f32) * y) as f64 }
+
+#[autodiff_reverse(rignored, Active, Active, Active)]
+fn unused_float(x: f64, _y: f32) -> f64 { x * x }
+
+#[autodiff_reverse(dscratch, Duplicated, Duplicated)]
+fn scratch(x: &[f64; 3], out: &mut f64) {
+    let mut tmp = [1.; 4];
+    tmp[0] = x[0];
+    tmp[1] = x[1] * x[2];
+    tmp[2] = x[1].powi(2) * x[0];
+    *out = tmp.iter().sum();
+}
+
 fn main() {
+    let mut scratch_grad = [1., 2., 3.];
+    let (mut result, mut seed) = (0., 2.);
+    dscratch(&[2., 3., 4.], &mut scratch_grad, &mut result, &mut seed);
+    assert_eq!((result, seed, scratch_grad), (33., 0., [21., 34., 9.]));
+    assert_eq!(rpromote(3., 2.5, 2.), (22.5_f64, 30.0_f32, 18.0_f32));
+    assert_eq!(rroundtrip(3., 4., 0.5), (12.0_f64, 2.0_f64, 1.5_f32));
+    assert_eq!(droundtrip(3., 2., 4., 1.), (12.0_f64, 11.0_f64));
+    assert_eq!(rignored(2., f32::NAN, 1.), (4.0_f64, 4.0_f64, 0.0_f32));
+    assert_eq!(dgeneric::<f32>(&3., &2.), (12., 14.));
+    assert_eq!(dgeneric::<f64>(&(-2.), &3.), (2., -9.));
+    let mut direction = 5.;
+    assert_eq!(rgeneric::<f64>(&3., &mut direction, 2.), 12.);
+    assert_eq!(direction, 19.);
     let model = Model { a: 3., b: 4. };
     let mut derivative = Model { a: 1., b: 2. };
     let (mut value, mut seed, mut gx) = (0., 3., [1.]);

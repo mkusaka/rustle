@@ -144,18 +144,10 @@ fn mapper<'tcx>(
             TerminatorKind::Return => return slots[0]?.float(),
             TerminatorKind::Call { func, args, destination, target: Some(next), .. } if args.len() == 2 => {
                 let (id, _) = func.const_fn_def()?;
-                let name = tcx.opt_item_name(id)?;
-                if !((tcx.intrinsic(id).is_some() && matches!(name.as_str(), "powi" | "powif32" | "powif64"))
-                    || (!id.is_local() && tcx.crate_name(id.krate).as_str() == "std"
-                        && tcx.trait_of_assoc(id).is_none() && name.as_str() == "powi"))
-                    || args[0].node.ty(body, tcx) != ty
-                    || args[1].node.ty(body, tcx) != tcx.types.i32 || args[1].node.constant().is_none()
-                {
-                    return None;
-                }
+                if args[0].node.ty(body, tcx) != ty { return None; }
                 let x = get(fx, body, &slots, &args[0].node)?.float()?;
-                let exp = codegen_operand(fx, &args[1].node).load_scalar(fx);
-                slots[destination.as_local()?.index()] = Some(Float(power(fx, graph, x, exp, ty == tcx.types.f32)));
+                let y = power_call(fx, graph, ty, body, id, x, &args[1].node)?;
+                slots[destination.as_local()?.index()] = Some(Float(y));
                 *next
             }
             _ => checked_target(fx, body, &slots, term)?,
@@ -273,7 +265,7 @@ pub(super) fn lower<'tcx>(
     ret: CPlace<'tcx>, width: usize,
 ) -> Option<()> {
     let tcx = fx.tcx;
-    let def = primal(fx, source)?;
+    let def = primal(fx, source)?.def_id();
     if !matches!(tcx.def_kind(def), rustc_hir::def::DefKind::Fn) || tcx.generics_of(def).count() != 0
         || !tcx.is_mir_available(def) || !ret.layout().ty.is_unit() { return None; }
     let body = tcx.optimized_mir(def);
@@ -352,4 +344,138 @@ pub(super) fn lower<'tcx>(
         }
     }
     Some(())
+}
+
+fn power_call<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, graph: &mut Graph, ty: Ty<'tcx>,
+    body: &Body<'tcx>, id: DefId, x: ScalarValue, exponent: &Operand<'tcx>,
+) -> Option<ScalarValue> {
+    let tcx = fx.tcx;
+    let name = tcx.opt_item_name(id)?;
+    if !((tcx.intrinsic(id).is_some() && matches!(name.as_str(), "powi" | "powif32" | "powif64"))
+        || (!id.is_local() && tcx.crate_name(id.krate).as_str() == "std"
+            && tcx.trait_of_assoc(id).is_none() && name.as_str() == "powi"))
+        || exponent.ty(body, tcx) != tcx.types.i32 || exponent.constant().is_none()
+    {
+        return None;
+    }
+    let exp = codegen_operand(fx, exponent).load_scalar(fx);
+    Some(power(fx, graph, x, exp, ty == tcx.types.f32))
+}
+
+// Evaluate a local scratch array initialized by a repeat, then reduced
+// into a mutable scalar. All array indices and bounds must be static.
+pub(super) fn local_sum<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>, ty: Ty<'tcx>,
+    inputs: &[ScalarValue], graph: &mut Graph,
+) -> Option<ScalarValue> {
+    use Slot::*;
+    let tcx = fx.tcx;
+    let mut slots: Vec<Option<Slot>> = vec![None; body.local_decls.len()];
+    let mut buffer = None;
+    let mut values = Vec::new();
+    let mut result = None;
+    let mut frozen = false;
+    let mut block = mir::START_BLOCK;
+    for _ in 0..body.basic_blocks.len() {
+        let data = &body.basic_blocks[block];
+        for stmt in &data.statements {
+            let StatementKind::Assign(a) = &stmt.kind else {
+                if matches!(stmt.kind, StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop) {
+                    continue;
+                }
+                return None;
+            };
+            let (dst, rhs) = &**a;
+            if *dst == Place::from(mir::RETURN_PLACE) && matches!(rhs, Rvalue::Use(Operand::Constant(_), _)) {
+                continue;
+            }
+            if result.is_some() { return None; }
+            let scope = outer(body, stmt.source_info.scope);
+            let index = |p: Place<'tcx>| match &p.projection[..] {
+                [PlaceElem::Index(local)] => slots[local.index()]?.index(),
+                [PlaceElem::ConstantIndex { offset, from_end: false, .. }] => usize::try_from(*offset).ok(),
+                _ => None,
+            };
+            let mut load = |op: &Operand<'tcx>| -> Option<Slot> {
+                if let Some(p) = op.place() {
+                    if p.local.index() == 1 { return Some(Float(*inputs.get(element(p, &slots)?)?)); }
+                    if Some(p.local) == buffer { return Some(Float(*values.get(index(p)?)?)); }
+                } else if op.ty(body, tcx) == ty && op.constant().is_some() {
+                    return Some(Float(ScalarValue(codegen_operand(fx, op).load_scalar(fx), None)));
+                }
+                get(fx, body, &slots, op)
+            };
+            let value = match rhs {
+                Rvalue::Repeat(op, n) if op.ty(body, tcx) == ty && op.constant().is_some() && buffer.is_none() => {
+                    let n = n.try_to_target_usize(tcx)? as usize;
+                    if !(1..=128).contains(&n) { return None; }
+                    values = vec![load(op)?.float()?; n];
+                    buffer = Some(dst.as_local()?);
+                    continue;
+                }
+                Rvalue::Use(op, _) => load(op)?,
+                Rvalue::Ref(_, mir::BorrowKind::Shared, p) if p.as_local() == buffer && buffer.is_some() => {
+                    frozen = true;
+                    Slice
+                }
+                Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::Unsize, _), op, _)
+                    if matches!(load(op)?, Slice) => Slice,
+                Rvalue::RawPtr(_, p) if matches!(&p.projection[..], [PlaceElem::Deref])
+                    && matches!(slots[p.local.index()], Some(Slice)) && core(tcx, scope?, "iter") => Ptr,
+                Rvalue::Cast(CastKind::Transmute | CastKind::PtrToPtr, op, _) if core(tcx, scope?, "iter") =>
+                    load(op)?,
+                Rvalue::BinaryOp(BinOp::Offset, pair) if core(tcx, scope?, "iter")
+                    && matches!(load(&pair.0)?, Ptr) && load(&pair.1)?.index()? == values.len() => End,
+                Rvalue::Aggregate(kind, fields) if matches!(&**kind, mir::AggregateKind::Adt(..))
+                    && fields.len() == 3 && core(tcx, scope?, "iter")
+                    && matches!(load(&fields[FieldIdx::from_usize(0)])?, Ptr)
+                    && matches!(load(&fields[FieldIdx::from_usize(1)])?, End) => Iter(1),
+                Rvalue::BinaryOp(BinOp::Lt, pair) => Index(usize::from(
+                    load(&pair.0)?.index()? < load(&pair.1)?.index()?)),
+                Rvalue::BinaryOp(op, pair) => {
+                    let x = load(&pair.0)?.float()?;
+                    let y = load(&pair.1)?.float()?;
+                    Float(binary(fx, graph, *op, x, y)?)
+                }
+                _ => return None,
+            };
+            if Some(dst.local) == buffer && !frozen {
+                *values.get_mut(index(*dst)?)? = value.float()?;
+            } else if dst.local.index() == 2 && matches!(&dst.projection[..], [PlaceElem::Deref]) {
+                result = Some(value.float()?);
+            } else if dst.local.index() > 2 {
+                slots[dst.as_local()?.index()] = Some(value);
+            } else { return None; }
+        }
+        let term = data.terminator();
+        block = match &term.kind {
+            TerminatorKind::Return => return result,
+            TerminatorKind::Call { func, args, destination, target: Some(next), .. } if result.is_none() => {
+                let (id, _) = func.const_fn_def()?;
+                let arg = get(fx, body, &slots, &args.first()?.node)?;
+                let value = match arg {
+                    Slice if args.len() == 1 && core(tcx, id, "iter") => Iter(1),
+                    Iter(1) if (args.len() == 1 && iterator(tcx, id, "sum"))
+                        || (args.len() == 3 && iterator(tcx, id, "fold")
+                            && iterator(tcx, outer(body, term.source_info.scope)?, "sum")) => {
+                        let zero = if ty == tcx.types.f32 {
+                            fx.bcx.ins().f32const(-0.0)
+                        } else { fx.bcx.ins().f64const(-0.0) };
+                        let mut sum = ScalarValue(zero, None);
+                        for &x in &values { sum = binary(fx, graph, BinOp::Add, sum, x)?; }
+                        Float(sum)
+                    }
+                    Float(x) if args.len() == 2 && args[0].node.ty(body, tcx) == ty => Float(power_call(fx, graph, ty, body, id, x, &args[1].node)?),
+                    _ => return None,
+                };
+                let dst = destination.as_local()?;
+                if dst.index() <= 2 { return None; }
+                slots[dst.index()] = Some(value);
+                *next
+            }
+            term => checked_target(fx, body, &slots, term)?,
+        };
+    }
+    None
 }

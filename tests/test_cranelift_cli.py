@@ -1031,8 +1031,25 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                     result = self.invoke(
                         "run", "--config", f"profile.dev.build-override.debug-assertions={build}",
                         f"--config=profile.dev.package.{selector}.debug-assertions={package}",
+                        "--config=build.target='x86_64-unknown-linux-gnu'",
                         RUSTLE_PYTHON=item)
                     self.assertEqual(result.stdout.strip(), f"{build} {package}")
+
+    def test_cargo_host_tuple(self):
+        self.require_clif()
+        (self.root / "build.rs").write_text(
+            'fn main(){println!("cargo:rustc-env=REAL_TARGET={}", std::env::var("TARGET").unwrap());}')
+        (self.root / "src/main.rs").write_text(
+            'fn main(){println!("{} {}", env!("REAL_TARGET"), std::env::args().last().unwrap());}')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                for args in (["--target=host-tuple"], ["--target", "host-tuple"],
+                             ["--config", "build.target=['host-tuple']"]):
+                    result = self.invoke("run", *args, "--", "--target=app", RUSTLE_PYTHON=item)
+                    self.assertEqual(result.stdout.strip(), "x86_64-unknown-linux-gnu --target=app")
+                error = self.invoke("build", "--target=host-tuple", "--target", "other",
+                                    RUSTLE_PYTHON=item, ok=False)
+                self.assertTrue("unsupported target" in error.stderr)
 
     def test_inline_custom_profile_and_gnu_linker(self):
         self.require_clif()
@@ -1042,6 +1059,7 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
             with self.subTest(python=item):
                 result = self.invoke(
                     "run", "--profile", "local", "--config", 'profile.local.inherits="dev"',
+                    "--config", 'build.target=["x86_64-unknown-linux-gnu", ]',
                     "--config=profile.local.panic='abort'", "--config=profile.local.strip='debuginfo'",
                     "--config=profile.local.split-debuginfo='off'",
                     '--config=profile.local.package."*".strip=false',
@@ -1056,6 +1074,8 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
             for value in (
                 "build.jobs=2", "extra.toml", "../settings", 'build.target-dir="wrong"',
                 'build.target="other"', 'build.rustc-wrapper="other"',
+                'build.target=["x86_64-unknown-linux-gnu","other"]',
+                'build.target=["x86_64-unknown-linux-gnu"]\nbuild.rustc="other"',
                 'target.x86_64-unknown-linux-gnu.linker="other"', 'build.rustflags=["-Clto"]',
                 'target.other.linker="gcc"', 'target.x86_64-unknown-linux-gnu.linker="gcc -v"',
                 'profile.local.inherits="dev" # comment', 'profile.dev.package.dep.panic="abort"',

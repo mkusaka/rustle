@@ -241,7 +241,9 @@ override individual settings for one invocation.
 cargo rustle build --config build.jobs=2 --config net.offline=true --config 'profile.dev.opt-level="s"'
 ```
 
-Supported keys are `build.jobs`, `build.incremental`, `build.target-dir`, `build.build-dir`, `net.offline`, `net.retry`
+Cargo accepts `--target host-tuple` as an alias for
+`--target x86_64-unknown-linux-gnu` on this host. The `build.target` key
+accepts either spelling as a string or a one-element array. Other supported keys are `build.jobs`, `build.incremental`, `build.target-dir`, `build.build-dir`, `net.offline`, `net.retry`
 and `profile.<name>.<field>`, where the field is `opt-level`, `codegen-units`,
 `debug`, `debug-assertions`, `overflow-checks`, `strip`, `split-debuginfo`, `inherits`,
 `panic`, `lto` or `incremental`.
@@ -477,7 +479,11 @@ fn main() {
 }
 ```
 
-The implementation follows optimized MIR in non-generic functions.
+The implementation follows optimized MIR and specializes a generic primal
+using the concrete types supplied to its wrapper. For example, one
+`fn square<T: Copy + Mul<Output = T>>(x: &T) -> T { *x * *x }` can be
+differentiated for both `f32` and `f64`. The instantiated body must use
+supported operations.
 For cross-crate differentiation, compile the primal and its dependencies
 with `-Zalways-encode-mir` so their rlibs also contain the MIR of non-inlined
 functions. A compiled symbol alone does not provide a derivative.
@@ -560,6 +566,11 @@ seed last. For `#[autodiff_reverse(grad, Active, Active, Active)]` on
 `(6., 12., 8.)`. The first field holds the primal result. `ActiveOnly`
 omits that field. A single gradient is returned as a scalar, and multiple
 gradients are returned as a tuple.
+
+A straight-line scalar function can mix `f32` and `f64` inputs
+and use explicit casts in either direction. The tangent follows the
+primal cast. In reverse mode the seed has the output type and each
+gradient has the corresponding input type, including unused inputs.
 
 For an integer-only reverse function, Rustle follows the inactive integer
 rule in [Enzyme's activity analysis](https://github.com/EnzymeAD/Enzyme/blob/main/enzyme/Enzyme/ActivityAnalysis.cpp).
@@ -647,6 +658,10 @@ destination and replaces its gradient with the derivative contribution
 for the original value. For example, storing `x*x` into the destination
 overwrites the original, so the old value receives zero gradient. A path
 that leaves it unchanged preserves the seed.
+For a single borrowed float array and mutable scalar output, reverse mode
+also supports a local array initialized by a constant repeat (1–128 values),
+fixed-index arithmetic including constant-exponent `powi`, and an
+`iter().sum()` stored in the output.
 
 A float comparison in the differentiated function can select an `if` arm.
 Each arm runs its own derivative, following Rust's comparison semantics at

@@ -18,6 +18,7 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const TARGET: &str = "x86_64-unknown-linux-gnu";
+const CARGO_HOST_TARGETS: [&str; 2] = [TARGET, "host-tuple"];
 const NIGHTLY: &str = "nightly-2026-11-13";
 const INSTALLED_BACKEND: &str = "lib/rustle/librustc_codegen_rustle.so";
 
@@ -704,6 +705,27 @@ fn config(dir: &Path) -> bool {
     dir.join("config.toml").is_file() || dir.join("config").is_file()
 }
 
+// Cargo expands host-tuple before invoking rustc. Keep compiler-level
+// checks restricted to the concrete target, including repeated flags.
+fn has_cargo_target(flags: &[String]) -> Result<bool> {
+    let mut args = flags.iter();
+    let mut found = false;
+    while let Some(arg) = args.next() {
+        let target = if arg == "--target" {
+            args.next().ok_or("missing argument to --target")?.as_str()
+        } else if let Some(value) = arg.strip_prefix("--target=") {
+            value
+        } else {
+            continue;
+        };
+        if !CARGO_HOST_TARGETS.contains(&target) {
+            return Err("unsupported target".into());
+        }
+        found = true;
+    }
+    Ok(found)
+}
+
 // Rustle consumes this option to isolate artifacts, so Cargo cannot catch
 // duplicates or a missing directory before another option such as --no-run.
 fn target_directory(flags: &[String]) -> Result<Option<&str>> {
@@ -990,10 +1012,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         "1" => true,
         _ => return Err("expected RUSTLE_EXTENDED=0 or 1".into()),
     };
-    let target = option(flags, "--target")?;
-    if !matches!(target, None | Some(TARGET)) {
-        return Err("unsupported target".into());
-    }
+    let explicit_target = has_cargo_target(flags)?;
     if !matches!(var("RUSTLE_MODE").as_str(), "" | "oneshot" | "daemon") {
         return Err("unknown RUSTLE_MODE".into());
     }
@@ -1404,7 +1423,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
             cmd.arg(arg);
         }
     }
-    if target.is_none() {
+    if !explicit_target {
         cmd.args(["--target", TARGET]);
     }
     if clif_abort {

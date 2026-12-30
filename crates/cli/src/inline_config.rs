@@ -45,16 +45,20 @@ fn package_key(parts: &[&str]) -> bool {
     }
 }
 
+fn unquote(value: &str) -> Option<&str> {
+    value
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+}
+
 fn allowed(text: &str) -> bool {
     let Some((key, value)) = text.split_once('=') else {
         return false;
     };
     let key: Vec<_> = key.trim_matches([' ', '\t']).split('.').collect();
     let value = value.trim_matches([' ', '\t']);
-    let quoted = value
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')));
+    let quoted = unquote(value);
     let boolean = matches!(value, "true" | "false");
     let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
     if digits.starts_with('0') && digits.len() > 1 {
@@ -64,6 +68,21 @@ fn allowed(text: &str) -> bool {
     match key.as_slice() {
         ["build", "build-dir" | "target-dir"] => quoted
             .is_some_and(|path| !path.is_empty() && !path.contains(['\n', '\r', '\\', '\'', '"'])),
+        // The wrapper always passes an explicit host target. Never
+        // silently drop a different or additional configured target.
+        ["build", "target"] => {
+            let single = value
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .map(|s| {
+                    let item = s.trim_matches([' ', '\t']);
+                    item.strip_suffix(',')
+                        .unwrap_or(item)
+                        .trim_end_matches([' ', '\t'])
+                });
+            unquote(single.unwrap_or(value))
+                .is_some_and(|target| crate::CARGO_HOST_TARGETS.contains(&target))
+        }
         ["target", target, "linker"] if *target == crate::TARGET => quoted == Some("gcc"),
         ["build", "jobs"] => {
             value.parse::<i32>().is_ok_and(|n| n != 0) || quoted == Some("default")
@@ -146,6 +165,9 @@ mod tests {
             "build.target-dir='output dir'",
             "build.build-dir='cache dir'",
             "build.build-dir = \"{workspace-root}/tmp\"",
+            "build.target='x86_64-unknown-linux-gnu'",
+            "build.target=['host-tuple']",
+            r#"build.target = [ "x86_64-unknown-linux-gnu", ]"#,
             "build.jobs=-1",
             "build.jobs='default'",
             "net.retry=0",
@@ -179,6 +201,9 @@ mod tests {
         }
         for value in [
             "config.toml",
+            "build.target='other'",
+            "build.target=['x86_64-unknown-linux-gnu','other']",
+            "build.target=['x86_64-unknown-linux-gnu']\nbuild.rustc='other'",
             "build.build-dir=''",
             "build.build-dir='x'\nbuild.rustc='other'",
             "build.build-dir=123",

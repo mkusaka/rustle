@@ -10,6 +10,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 BRIDGE = str(ROOT / "bin/rustle-ohm-mir")
 TARGET = "x86_64-unknown-linux-gnu"
+CARGO_HOST_TARGETS = (TARGET, "host-tuple")
 NIGHTLY = "nightly-2026-11-13"
 MARKER = b"RUSTLE_RUSTC_V1\0"
 USAGE = """cargo [+toolchain] rustle build|run [Cargo arguments]
@@ -71,6 +72,10 @@ def inline_config_allowed(text):
     number = int(value) if re.fullmatch(r"[+-]?(?:0|[1-9][0-9]{0,9})", value) else None
     if key in ("build.build-dir", "build.target-dir"):
         return bool(quoted) and not any(char in quoted for char in "\n\r\\'\"")
+    if key == "build.target":
+        if value.startswith("[") and value.endswith("]"):
+            value = value[1:-1].strip(" \t").removesuffix(",").rstrip(" \t")
+        return any(value in (f'"{target}"', f"'{target}'") for target in CARGO_HOST_TARGETS)
     if key == f"target.{TARGET}.linker":
         return quoted == "gcc"
     if key == "build.jobs":
@@ -1298,7 +1303,8 @@ def plan(command, args, env, watch_inputs=None):
         if "--tests" not in flags and option(flags, "--test") is None:
             flags.append("--tests")
         flags.append("-Zpanic-abort-tests")
-    if option(flags, "--target") not in (None, TARGET):
+    targets = list(option_values(flags, "--target"))
+    if any(target not in CARGO_HOST_TARGETS for target in targets):
         raise Error("unsupported target; expected " + TARGET)
     if env.get("RUSTLE_MODE", "oneshot") not in ("oneshot", "daemon"):
         raise Error("expected RUSTLE_MODE=oneshot or daemon")
@@ -1345,7 +1351,7 @@ def plan(command, args, env, watch_inputs=None):
         index = flags.index("--target-dir")
         del flags[index:index + 2]
     flags = [f for f in flags if not f.startswith("--target-dir=")]
-    if option(flags, "--target") is None:
+    if not targets:
         flags.extend(["--target", TARGET])
     base = Path(base).resolve()
     # Consume directory overrides resolved by metadata to preserve isolation.

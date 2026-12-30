@@ -12,20 +12,19 @@ use rustc_middle::ty::adjustment::PointerCoercion;
 
 // A trait method can appear in the wrapper as a trait declaration while
 // the generated derivative attributes and body belong to its concrete impl.
-fn method<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, item: Ty<'tcx>) -> Option<DefId> {
+fn resolve_item<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, item: Ty<'tcx>) -> Option<Instance<'tcx>> {
     use rustc_middle::ty::layout::HasTypingEnv as _;
     let ty::FnDef(id, args) = *item.kind() else { return None };
-    if fx.tcx.trait_of_assoc(id).is_none() { return Some(id); }
     let instance = Instance::try_resolve(fx.tcx, fx.typing_env(), id, args.no_bound_vars()?).ok()??;
     match instance.def {
-        InstanceKind::Item(id) => Some(id),
+        InstanceKind::Item(_) => Some(instance),
         _ => None,
     }
 }
 
 // The macro casts the primal function item to a function pointer. MIR may
 // fold that cast to a pointer constant. Never guess a dynamic target.
-fn primal<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, source: &Operand<'tcx>) -> Option<DefId> {
+fn primal<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, source: &Operand<'tcx>) -> Option<Instance<'tcx>> {
     use mir::visit::{PlaceContext, VisitPlacesWith, Visitor};
     if !matches!(source.ty(fx.mir, fx.tcx).kind(), ty::FnPtr(..)) {
         return None;
@@ -37,7 +36,7 @@ fn primal<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, source: &Operand<'tcx>) -> Option
         let GlobalAlloc::Function { instance, .. } = fx.tcx.global_alloc(prov.alloc_id()) else {
             return None;
         };
-        return (offset.bytes() == 0).then(|| instance.def_id());
+        return (offset.bytes() == 0 && matches!(instance.def, InstanceKind::Item(_))).then_some(instance);
     }
     let place = source.place()?;
     if !place.projection.is_empty() || place.local.index() <= fx.mir.arg_count {
@@ -67,7 +66,7 @@ fn primal<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, source: &Operand<'tcx>) -> Option
                 Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::ReifyFnPointer(_), _),
                              operand, _) => {
                     let ty = fx.monomorphize(operand.ty(fx.mir, fx.tcx));
-                    method(fx, ty)?
+                    resolve_item(fx, ty)?
                 }
                 Rvalue::Use(x, _) if x.constant().is_some() => primal(fx, x)?,
                 _ => return None,
@@ -88,6 +87,7 @@ struct ScalarValue(Value, Option<usize>);
 #[derive(Clone, Copy)]
 enum Weight {
     Unit,
+    FloatCast,
     Neg,
     Product(Value),
     NegativeProduct(Value),
@@ -135,6 +135,9 @@ impl Weight {
     fn apply(self, fx: &mut FunctionCx<'_, '_, '_>, d: Value) -> Value {
         match self {
             Self::Unit => d,
+            // The forward tangent follows the cast. The reverse adjoint
+            // crosses the same edge in the opposite direction.
+            Self::FloatCast => convert_float(fx, d),
             Self::Neg => negate_float(fx, d),
             Self::Product(v) => arithmetic(fx, BinOp::Mul, d, v),
             Self::Power { factor, .. } => fx.bcx.ins().fmul(d, factor),
@@ -1231,11 +1234,11 @@ struct Expansion {
 // One deferred false edge per split. Values from the common prefix
 // dominate both successors. Each leaf writes its own derivative before
 // jumping to the shared exit, so inactive paths never run math calls.
-struct Pending<'tcx> {
+struct Pending<'a, 'tcx> {
     entry: Block,
-    body: &'tcx Body<'tcx>,
+    body: &'a Body<'tcx>,
     active: Vec<DefId>,
-    callers: Vec<Caller<'tcx>>,
+    callers: Vec<Caller<'a, 'tcx>>,
     block: BasicBlock,
     graph: Graph,
     locals: Vec<Option<ScalarValue>>,
@@ -1245,8 +1248,8 @@ struct Pending<'tcx> {
 // A branch in a helper splits the rest of the caller as well. Saving its
 // continuation keeps the complete graph connected to the original inputs.
 #[derive(Clone)]
-struct Caller<'tcx> {
-    body: &'tcx Body<'tcx>,
+struct Caller<'a, 'tcx> {
+    body: &'a Body<'tcx>,
     resume: BasicBlock,
     destination: Local,
     locals: Vec<Option<ScalarValue>>,
@@ -1262,6 +1265,23 @@ struct Call {
 
 // to_bits() feeds discrete predicates. A raw bit pattern does not carry
 // the floating-point input's tangent, even when a mask keeps all bits.
+fn convert_float(fx: &mut FunctionCx<'_, '_, '_>, x: Value) -> Value {
+    match fx.bcx.func.dfg.value_type(x) {
+        types::F32 => fx.bcx.ins().fpromote(types::F64, x),
+        types::F64 => fx.bcx.ins().fdemote(types::F32, x),
+        _ => unreachable!(),
+    }
+}
+
+// Control flow and helper signatures outside this straight-line path
+// still require one floating-point type throughout the primal.
+fn mixed_float_body(body: &Body<'_>) -> bool {
+    body.basic_blocks.len() == 1
+        && matches!(body.basic_blocks[mir::START_BLOCK].terminator().kind, TerminatorKind::Return)
+        && body.local_decls.iter().all(|l| matches!(*l.ty.kind(), ty::Float(FloatTy::F32 | FloatTy::F64)))
+        && body.local_decls.iter().any(|l| l.ty != body.local_decls[mir::RETURN_PLACE].ty)
+}
+
 fn bit_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> {
     if ty == tcx.types.f32 { tcx.types.u32 } else { tcx.types.u64 }
 }
@@ -1281,6 +1301,7 @@ fn block_effects<'tcx>(
     let fail = |why: &str| -> ! {
         tcx.dcx().span_fatal(span, format!("unsupported Rustle autodiff: {why}"))
     };
+    let mixed = expansion.active.len() == 1 && mixed_float_body(body);
     let fields = if expansion.active.len() == 1 && !expansion.ref_fields.is_empty() { expansion.ref_fields.as_slice() } else { &[] };
     let output_store = |place: &Place<'tcx>| {
         expansion.active.len() == 1 && expansion.destination == Some(place.local)
@@ -1483,6 +1504,7 @@ fn block_effects<'tcx>(
             predicates[dst.local.index()] = Some(value);
             continue;
         }
+        let ty = if mixed { dst_ty } else { ty };
         if dst_ty != ty {
             fail("expected a scalar float local");
         }
@@ -1490,6 +1512,19 @@ fn block_effects<'tcx>(
             .unwrap_or_else(|| fail("unsupported primal operand"));
         let value = match rhs {
             Rvalue::Use(x, _) => load(x),
+            Rvalue::Cast(CastKind::FloatToFloat, op, _) if mixed => {
+                let from = op.ty(body, tcx);
+                if !matches!(*from.kind(), ty::Float(FloatTy::F32 | FloatTy::F64)) {
+                    fail("expected f32 or f64 cast operand");
+                }
+                let x = read(fx, body, locals, fields, &mut expansion.graph, op, from)
+                    .unwrap_or_else(|| fail("unsupported cast operand"));
+                if from == ty {
+                    x
+                } else {
+                    expansion.graph.record(convert_float(fx, x.0), x.edge(Weight::FloatCast), None, None)
+                }
+            }
             Rvalue::UnaryOp(UnOp::Neg, x) => {
                 let x = load(x);
                 expansion.graph.record(negate_float(fx, x.0), x.edge(Weight::Neg), None, None)
@@ -1608,7 +1643,8 @@ fn enter<'tcx>(
     expansion: &mut Expansion,
     span: Span,
     root: bool,
-) -> &'tcx Body<'tcx> {
+    body: &Body<'tcx>,
+) {
     let fail = |why: &str| -> ! {
         tcx.dcx().span_fatal(span, format!("unsupported Rustle autodiff: {why}"))
     };
@@ -1620,14 +1656,14 @@ fn enter<'tcx>(
     }
     expansion.active.push(def);
     expansion.remaining -= 1;
-    let body = tcx.optimized_mir(def);
     let stored = root && expansion.destination.is_some();
+    let mixed = root && mixed_float_body(body);
     let result_ty = body.local_decls[mir::RETURN_PLACE].ty;
     if (!stored && result_ty != ty && (root || (result_ty != tcx.types.bool && result_ty != bit_ty(tcx, ty))))
         || body.arg_count != arity
         || body.args_iter().any(|arg| {
             let arg_ty = body.local_decls[arg].ty;
-            arg_ty != ty && arg_ty != tcx.types.bool && !counters::integer(arg_ty)
+            !mixed && arg_ty != ty && arg_ty != tcx.types.bool && !counters::integer(arg_ty)
                 && !shared_scalar(arg_ty, ty) && !(root && reference_input(tcx, arg_ty, ty))
         })
     {
@@ -1636,7 +1672,6 @@ fn enter<'tcx>(
     if !root && rustc_data_structures::graph::is_cyclic(&body.basic_blocks) {
         fail("cyclic control flow in a non-inlined callee");
     }
-    body
 }
 
 fn evaluate<'tcx>(
@@ -1646,13 +1681,17 @@ fn evaluate<'tcx>(
     inputs: Vec<ScalarValue>,
     expansion: &mut Expansion,
     span: Span,
-    output: Option<&Output<'tcx>>,
+    root: Option<(&Output<'tcx>, &Body<'tcx>)>,
 ) -> Option<ScalarValue> {
     let tcx = fx.tcx;
     let fail = |why: &str| -> ! {
         tcx.dcx().span_fatal(span, format!("unsupported Rustle autodiff: {why}"))
     };
-    let mut body = enter(tcx, def, ty, inputs.len(), expansion, span, output.is_some());
+    let (output, mut body) = match root {
+        Some((output, body)) => (Some(output), body),
+        None => (None, tcx.optimized_mir(def)),
+    };
+    enter(tcx, def, ty, inputs.len(), expansion, span, output.is_some(), body);
     if rustc_data_structures::graph::is_cyclic(&body.basic_blocks) {
         let Some(out) = output else {
             fail("cyclic control flow in a non-inlined callee");
@@ -1688,8 +1727,8 @@ fn evaluate<'tcx>(
         fields[buffer.index()].values = fields[1].values.clone();
         block = next;
     }
-    let mut pending: Vec<Pending<'tcx>> = Vec::new();
-    let mut callers: Vec<Caller<'tcx>> = Vec::new();
+    let mut pending: Vec<Pending<'_, 'tcx>> = Vec::new();
+    let mut callers: Vec<Caller<'_, 'tcx>> = Vec::new();
     let mut exit: Option<Block> = None;
     let mut splits = 0;
     loop {
@@ -1704,7 +1743,8 @@ fn evaluate<'tcx>(
                 locals,
                 predicates,
             });
-            body = enter(tcx, call.callee, ty, call.arguments.len(), expansion, span, false);
+            body = tcx.optimized_mir(call.callee);
+            enter(tcx, call.callee, ty, call.arguments.len(), expansion, span, false, body);
             (locals, predicates) = frame(body, call.arguments);
             block = mir::START_BLOCK;
             continue;
@@ -1896,7 +1936,7 @@ fn evaluate<'tcx>(
 // integer reference still occupies a shadow argument, but adds nothing
 // to it. Run the original primal to preserve overflow and panic behavior.
 fn integer_primal<'tcx>(
-    fx: &mut FunctionCx<'_, '_, 'tcx>, def: DefId, body: &Body<'tcx>, ty: Ty<'tcx>,
+    fx: &mut FunctionCx<'_, '_, 'tcx>, instance: Instance<'tcx>, body: &Body<'tcx>, ty: Ty<'tcx>,
     tuple: CValue<'tcx>, ret: CPlace<'tcx>, keep: bool, span: Span,
 ) -> Option<()> {
     let tcx = fx.tcx;
@@ -1950,7 +1990,7 @@ fn integer_primal<'tcx>(
             _ => return None,
         }
     }
-    let callee = fx.get_function_ref(Instance::mono(tcx, def));
+    let callee = fx.get_function_ref(instance);
     let sig = &fx.bcx.func.dfg.signatures[fx.bcx.func.dfg.ext_funcs[callee].signature];
     if sig.params.len() != body.arg_count || sig.params.iter().any(|a| a.value_type != fx.pointer_type)
         || sig.returns.len() != 1 || sig.returns[0].value_type != fx.clif_type(ty)?
@@ -1983,7 +2023,7 @@ pub(super) fn differentiate<'tcx>(
     let diff_ty = fx.monomorphize(derivative.ty(fx.mir, tcx));
     let ty::FnDef(diff, _) = *diff_ty.kind() else { fail("expected a derivative function") };
     let attributes = |id: DefId| find_attr!(tcx, id, RustcAutodiff(attr) => attr.clone()).flatten();
-    let Some(attrs) = attributes(diff).or_else(|| attributes(method(fx, diff_ty)?)) else {
+    let Some(attrs) = attributes(diff).or_else(|| attributes(resolve_item(fx, diff_ty)?.def_id())) else {
         fail("expected a generated autodiff wrapper")
     };
     use DiffActivity::{Active, ActiveOnly, Const, Dual, DualOnly, Duplicated};
@@ -2018,15 +2058,28 @@ pub(super) fn differentiate<'tcx>(
     } else if !matches!(attrs.ret_activity, Dual | DualOnly) {
         fail("forward mode requires a Dual or DualOnly result");
     }
-    let Some(def) = primal(fx, source) else { fail("expected a known primal function") };
+    let Some(instance) = primal(fx, source) else { fail("expected a known primal function") };
+    let def = instance.def_id();
     // A derivative wrapper can inline across crate boundaries. Require
     // the actual MIR for the primal, even when its symbol is linkable.
     if !matches!(tcx.def_kind(def), rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn)
-        || tcx.generics_of(def).count() != 0 || !tcx.is_mir_available(def)
+        || !tcx.is_mir_available(def)
     {
-        fail("expected a non-generic function with available MIR");
+        fail("expected a function with available MIR");
     }
-    let body = tcx.optimized_mir(def);
+    let original = tcx.optimized_mir(def);
+    // The wrapper may be inlined into a nongeneric caller. Use the actual
+    // primal instance, not the caller's substitutions, for every MIR type.
+    let specialized;
+    let body = if tcx.generics_of(def).count() != 0 {
+        use rustc_middle::ty::layout::HasTypingEnv as _;
+        specialized = instance.try_instantiate_mir_and_normalize_erasing_regions(
+            tcx, fx.typing_env(), ty::EarlyBinder::bind(tcx, original.clone()),
+        ).unwrap_or_else(|_| fail("could not specialize primal MIR"));
+        &specialized
+    } else {
+        original
+    };
     let mut ty = body.local_decls[mir::RETURN_PLACE].ty;
     let mut destination = None;
     if stored {
@@ -2052,7 +2105,7 @@ pub(super) fn differentiate<'tcx>(
     if reverse && !stored && counters::integer(ty) && duplicated == body.arg_count
         && attrs.input_activity.len() == body.arg_count
     {
-        integer_primal(fx, def, body, ty, tuple, ret, attrs.ret_activity == Active, span)
+        integer_primal(fx, instance, body, ty, tuple, ret, attrs.ret_activity == Active, span)
             .unwrap_or_else(|| fail("expected purely integral arithmetic on shared references"));
         return;
     }
@@ -2075,6 +2128,7 @@ pub(super) fn differentiate<'tcx>(
             fail("expected straight-line f16 or f128 arithmetic on Duplicated inputs");
         }
     }
+    let mixed = mixed_float_body(body);
     if (!extended && ty != tcx.types.f32 && ty != tcx.types.f64)
         || body.arg_count != attrs.input_activity.len()
         || body.args_iter().zip(attrs.input_activity.iter()).any(|(arg, activity)| {
@@ -2096,7 +2150,7 @@ pub(super) fn differentiate<'tcx>(
             if *activity == Duplicated || (*activity == Dual && matches!(arg_ty.kind(), ty::Ref(..))) {
                 return !reference_input(tcx, arg_ty, ty);
             }
-            arg_ty != ty && !(*activity == Const && (arg_ty == tcx.types.bool || counters::integer(arg_ty)))
+            !mixed && arg_ty != ty && !(*activity == Const && (arg_ty == tcx.types.bool || counters::integer(arg_ty)))
         })
     {
         fail("expected matching scalar f32 or f64 inputs and result");
@@ -2125,7 +2179,20 @@ pub(super) fn differentiate<'tcx>(
     let keep_primal = attrs.ret_activity == active;
     let outputs = (if reverse { active_count } else { width }) + usize::from(keep_primal);
     let result_ty = ret.layout().ty;
-    if width > 1 {
+    if reverse && mixed {
+        let mut expected = Vec::new();
+        if keep_primal { expected.push(ty); }
+        for (arg, activity) in body.args_iter().zip(attrs.input_activity.iter()) {
+            if *activity == Active { expected.push(body.local_decls[arg].ty); }
+        }
+        let matches = if expected.len() == 1 {
+            result_ty == expected[0]
+        } else {
+            matches!(result_ty.kind(), ty::Tuple(fields)
+                if fields.len() == expected.len() && (0..expected.len()).all(|i| fields[i] == expected[i]))
+        };
+        if !matches { fail("result does not match mixed-precision activities"); }
+    } else if width > 1 {
         let ty::Array(elem, _) = *result_ty.kind() else { fail("expected a tangent array") };
         if elem != ty || ret.layout().fields.count() != outputs {
             fail("array does not match derivative width");
@@ -2359,13 +2426,24 @@ pub(super) fn differentiate<'tcx>(
         emit_result(fx, ty, value, &mut expansion.graph, &output);
         return;
     }
+    if stored && body.arg_count == 2 && destination.is_some_and(|d| d.index() == 2)
+        && matches!(*body.local_decls[mir::Local::from_usize(1)].ty.kind(), ty::Ref(_, target, _)
+            if matches!(*target.kind(), ty::Array(elem, _) if elem == ty))
+        && body.basic_blocks[mir::START_BLOCK].statements.iter().any(|s| matches!(&s.kind,
+            StatementKind::Assign(a) if matches!(&a.1, Rvalue::Repeat(..))))
+    {
+        let result = reductions::local_sum(fx, body, ty, &expansion.ref_fields[1].values, &mut expansion.graph)
+            .unwrap_or_else(|| fail("unsupported local array reduction"));
+        emit_result(fx, ty, result, &mut expansion.graph, &output);
+        return;
+    }
     if body.arg_count == 1 && has_refs && !expansion.ref_fields[1].slices.is_empty()
         && (!heads.is_empty() || is_slice_sum(tcx, body, false))
     {
         slice_sum(fx, ty, &expansion.ref_fields[1].slices, &heads, &output);
         return;
     }
-    let _ = evaluate(fx, def, ty, inputs, &mut expansion, span, Some(&output));
+    let _ = evaluate(fx, def, ty, inputs, &mut expansion, span, Some((&output, body)));
 }
 
 struct Output<'tcx> {
@@ -2433,11 +2511,14 @@ fn emit_result<'tcx>(
     if keep_primal {
         values.push(result.0);
     }
-    for derivative in derivatives {
+    for (i, derivative) in derivatives.into_iter().enumerate() {
         values.push(derivative.map(|d| d.value(fx)).unwrap_or_else(|| {
-            let bits = if ty == tcx.types.f32 { types::I32 } else { types::I64 };
+            let single = if output.seed.is_some() {
+                fx.bcx.func.dfg.value_type(output.gradients[i].0) == types::F32
+            } else { ty == tcx.types.f32 };
+            let bits = if single { types::I32 } else { types::I64 };
             let zero = fx.bcx.ins().iconst(bits, 0);
-            codegen_bitcast(fx, if ty == tcx.types.f32 { types::F32 } else { types::F64 }, zero)
+            codegen_bitcast(fx, if single { types::F32 } else { types::F64 }, zero)
         }));
     }
     write_result(fx, output, values);
