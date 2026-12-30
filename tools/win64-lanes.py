@@ -14,11 +14,11 @@ def before(file, anchor, snippet):
 
 
 before("pass_mode", "        if super::x87_register(self) {\n            return smallvec!", """        if let Some(count) = super::x64_lanes(tcx, self) {
-            return (0..count).map(|_| super::x64_lane_param(count)).collect();
+            return (0..count).map(|_| super::x64_lane_param(self.layout)).collect();
         }""")
 before("pass_mode", "        if super::x87_register(self) {\n            return (None,", """        if let Some(count) = super::x64_lanes(tcx, self) {
             return if count <= 3 {
-                (None, vec![super::x64_lane_param(count); count])
+                (None, vec![super::x64_lane_param(self.layout); count])
             } else {
                 (Some(AbiParam::special(types::I64, ArgumentPurpose::StructReturn)), vec![])
             };

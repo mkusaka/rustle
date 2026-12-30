@@ -1,4 +1,4 @@
-"""Cross-call wide COFF vector argument probes on an AVX-capable Linux x64 host."""
+"""Cross-call wide COFF and ELF vector probes on an AVX-capable Linux x64 host."""
 from pathlib import Path
 import runpy
 import subprocess
@@ -8,18 +8,23 @@ import tempfile
 h = runpy.run_path(str(Path(__file__).with_name("test-x64-aggregate.py")))
 
 
-def fixtures():
-    src = ["#![feature(repr_simd,auto_traits)]", h["SOURCE"].decode(),
+def fixtures(*, windows=True):
+    src = ["#![feature(repr_simd,auto_traits,abi_vectorcall)]", h["SOURCE"].decode(),
            '#[lang="freeze"] pub unsafe auto trait Freeze {}']
     c = ["""#include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef SYSV_HOST
+#define WIN
+#else
 #define WIN __attribute__((ms_abi))
+#endif
 static _Alignas(64) uint64_t data[8] = {11,22,33,44,55,66,77,88};
 """]
     tests = []
-    for width, feature in ((32, "avx"), (64, "avx512f")):
+    pointer_vectors = ((32, "avx"), (64, "avx512f")) if windows else ()
+    for width, feature in pointer_vectors:
         src.append(f"""
 #[repr(simd)] pub struct V{width}([u8;{width}]);
 impl Copy for V{width} {{}}
@@ -57,6 +62,35 @@ extern WIN uint64_t {engine}_send_{key}(Sink_{key},const uint64_t*);
                     for receiver in ("llvm_read", "rustle_read", "check"):
                         tests.append(f"assert({sender}_send_{key}({receiver}_{key}, data) == data[{width//8-1}]);")
                 tests.append("count += 6; }")
+    # Vectors of 128-bit integers become independent words and a hidden
+    # result pointer. Check both register and stack arguments, and compare
+    # only logical lanes, since three-lane vectors have trailing padding.
+    for count in (2, 3, 4):
+        feature = "avx" if count == 2 else "avx512f"
+        element = "i128" if count == 3 else "u128"
+        src.append(f"#[repr(simd)] pub struct I{count}([{element};{count}]); impl Copy for I{count} {{}}")
+        for abi in ("C", "win64", "vectorcall"):
+            for position in (0, 5):
+                key = f"I{count}_{abi}_{position}"
+                named = "".join(f"a{i}:u64," for i in range(position))
+                attrs = f'#[unsafe(no_mangle)] #[target_feature(enable="{feature}")]'
+                src.append(f"""
+{attrs} pub unsafe extern "{abi}" fn read_{key}({named}x:I{count}) -> I{count} {{ x }}
+{attrs} pub unsafe extern "C" fn send_{key}(
+    sink:unsafe extern "{abi}" fn({"u64,"*position}I{count})->I{count}, src:*const I{count}, dst:*mut I{count}
+) {{ unsafe {{ *dst = sink({"0,"*position}*src) }} }}
+""")
+                for engine in ("llvm", "rustle"):
+                    c.append(f"""
+extern void {engine}_read_{key}(void);
+extern WIN void {engine}_send_{key}(void (*)(void), const void*, void*);
+""")
+                tests.append(f'if (__builtin_cpu_supports("{feature}")) {{ _Alignas(64) uint64_t out[8];')
+                for sender in ("llvm", "rustle"):
+                    for receiver in ("llvm", "rustle"):
+                        tests.append(f"memset(out, 0, sizeof(out)); {sender}_send_{key}({receiver}_read_{key}, data, out);")
+                        tests.append(f"assert(!memcmp(out, data, {16*count}));")
+                tests.append("count += 4; }")
     c.extend(["int main(void) { int count = 0;", *tests,
               'printf("%d wide vector calls passed\\n", count); return count ? 0 : 77; }'])
     return "\n".join(src).encode(), "\n".join(c)
@@ -64,7 +98,13 @@ extern WIN uint64_t {engine}_send_{key}(Sink_{key},const uint64_t*);
 
 def assembly(engine, code, copies):
     for name, data in code.items():
-        yield f".balign 16\n.globl {engine}_{name}\n{engine}_{name}:"
+        symbol = name
+        if "_vectorcall_" in name and name.startswith("read_"):
+            symbol, suffix = name.split("@@")
+            _, ty, _, position = symbol.split("_")
+            if int(suffix) != (32 if ty == "I2" else 64) + 8 * int(position):
+                raise AssertionError("wrong vectorcall symbol decoration")
+        yield f".balign 16\n.globl {engine}_{symbol}\n{engine}_{symbol}:"
         start = 0
         for end in [*copies.get(name, ()), len(data)]:
             if end <= start:
@@ -79,7 +119,6 @@ def check_guards(compiler, plugin, target):
     for abi, element, count, signature in (
         ("C", "u8", 32, "(x:*const V) -> V { unsafe { *x } }"),
         ("vectorcall", "u8", 32, "(x:V) {}"),
-        ("C", "u128", 2, "(x:V) {}"),
         ("win64", "f128", 2, "(x:V) {}"),
     ):
         source = f"""#![feature(repr_simd,abi_vectorcall,f128)]
@@ -100,8 +139,37 @@ pub unsafe extern "{abi}" fn read_guard{signature}
                 raise AssertionError((abi, element, signature))
 
 
+def check_linux(compiler, plugin):
+    # The same wide integer probes are real ELF objects on Linux. Give
+    # each compiler its own symbol namespace and remove vectorcall
+    # decoration only from the private aliases used by the test driver.
+    src, c = fixtures(windows=False)
+    with tempfile.TemporaryDirectory() as directory:
+        def run(*cmd, **kwargs):
+            return subprocess.run(cmd, cwd=directory, check=True, timeout=90, text=True, **kwargs)
+
+        Path(directory, "driver.c").write_text(c)
+        for name, engine in (("llvm", "llvm"), ("rustle", plugin)):
+            obj = name + ".o"
+            run(compiler, "-Zcodegen-backend=" + engine, "-Zmerge-functions=disabled",
+                "-Cpanic=abort", "-O", "-Awarnings", "--crate-type=lib", "--emit=obj",
+                "-o", obj, "-", input=src.decode())
+            renames = []
+            for line in run("nm", "--defined-only", obj, capture_output=True).stdout.splitlines():
+                symbol = line.split()[-1]
+                if symbol.startswith(("read_", "send_", "rustle_identity")):
+                    alias = name + "_" + symbol.partition("@@")[0]
+                    renames.append(f"--redefine-sym={symbol}={alias}")
+            run("objcopy", *renames, obj)
+        run("gcc", "-O2", "-no-pie", "-DSYSV_HOST", "driver.c", "llvm.o", "rustle.o",
+            "-o", "probe")
+        print("x86_64-unknown-linux-gnu", flush=True)
+        run("./probe")
+
+
 def main(compiler, plugin):
     check_guards(compiler, plugin, "x86_64-pc-windows-msvc")
+    check_linux(compiler, plugin)
     src, c = fixtures()
     root = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
     dump, = (root / "lib/rustlib").glob("*/bin/llvm-objdump")

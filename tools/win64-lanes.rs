@@ -1,6 +1,20 @@
-// Number of integer ABI components for scalarized x86-64 vectors.
-// Odd, narrow vectors use one slot per logical lane. A single i128 lane
-// uses two 64-bit slots. Other vectors follow the ordinary ABI path.
+// Unlike scalar i128, each vector lane uses two independent words,
+// which can straddle the last GPR and the first stack slot.
+fn integer_vector_words<'tcx>(
+    arg: &rustc_target::callconv::ArgAbi<'tcx, Ty<'tcx>>,
+) -> Option<usize> {
+    use rustc_abi::{Integer, Primitive};
+    let BackendRepr::SimdVector { count, element } = arg.layout.backend_repr else {
+        return None;
+    };
+    (matches!(arg.mode, PassMode::Direct(_))
+        && matches!(element.primitive(), Primitive::Int(Integer::I128, _))
+        && count.as_u32() <= 4)
+        .then(|| 2 * count.as_u32() as usize)
+}
+
+// Number of scalar ABI components. Narrow odd vectors use one slot per
+// logical lane. Ignore padding lanes for both widths.
 fn x64_lanes<'tcx>(
     tcx: TyCtxt<'tcx>,
     arg: &rustc_target::callconv::ArgAbi<'tcx, Ty<'tcx>>,
@@ -8,25 +22,25 @@ fn x64_lanes<'tcx>(
     if tcx.sess.target.arch != Arch::X86_64
         || tcx.sess.target.pointer_width != 64
         || !matches!(arg.mode, PassMode::Direct(_))
-        || arg.layout.size.bytes() > 16
     {
+        if integer_vector_words(arg).is_some_and(|words| words > 2) {
+            tcx.dcx().fatal("wide integer SIMD arguments require x86-64");
+        }
         return None;
+    }
+    if let Some(words) = integer_vector_words(arg) {
+        return Some(words);
     }
     let BackendRepr::SimdVector { count, element } = arg.layout.backend_repr else {
         return None;
     };
     let n = count.as_u32();
     let ty = scalar_to_clif_type(tcx, element);
-    // LLVM splits a one-lane i128 vector into two independent words.
-    // Unlike a scalar i128, these may straddle the final GPR and the stack.
-    if n == 1 && ty == types::I128 {
-        return Some(2);
-    }
     (arg.layout.size.bytes() <= 8 && !n.is_power_of_two() && ty.is_int()).then_some(n as usize)
 }
 
-fn x64_lane_param(count: usize) -> AbiParam {
-    AbiParam::new(if count == 2 { types::I64 } else { types::I32 })
+fn x64_lane_param(layout: TyAndLayout<'_>) -> AbiParam {
+    AbiParam::new(if layout.size.bytes() >= 16 { types::I64 } else { types::I32 })
 }
 
 // Keep the low lane bits. LLVM leaves the upper bits of argument registers
@@ -41,8 +55,13 @@ fn x64_split<'tcx>(
         let (lo, hi) = fx.bcx.ins().isplit(value);
         return smallvec![lo, hi];
     }
-    let ty = crate::intrinsics::clif_vector_type(fx.tcx, arg.layout()).lane_type();
     let src = arg.force_stack(fx).0;
+    if arg.layout().size.bytes() > 16 {
+        return (0..count)
+            .map(|i| src.offset_i64(fx, i as i64 * 8).load(fx, types::I64, MemFlagsData::new()))
+            .collect();
+    }
+    let ty = crate::intrinsics::clif_vector_type(fx.tcx, arg.layout()).lane_type();
     (0..count)
         .map(|i| {
             let offset = i as i64 * i64::from(ty.bytes());
@@ -59,6 +78,13 @@ fn x64_pack<'tcx>(
 ) -> CValue<'tcx> {
     if let [lo, hi] = *lanes {
         return CValue::by_val(fx.bcx.ins().iconcat(lo, hi), layout);
+    }
+    if layout.size.bytes() > 16 {
+        let slot = fx.create_stack_slot(layout.size.bytes() as u32, layout.align.bytes() as u32);
+        for (i, &word) in lanes.iter().enumerate() {
+            slot.offset_i64(fx, i as i64 * 8).store(fx, word, MemFlagsData::trusted());
+        }
+        return CValue::by_ref(slot, layout);
     }
     let ty = crate::intrinsics::clif_vector_type(fx.tcx, layout).lane_type();
     let slot = fx.create_stack_slot(8, 8);

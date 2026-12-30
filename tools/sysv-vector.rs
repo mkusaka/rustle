@@ -57,6 +57,9 @@ fn adapted_register<'tcx>(arg: &rustc_target::callconv::ArgAbi<'tcx, Ty<'tcx>>) 
     if arg.layout.size.bytes() <= 16 {
         return arg.layout.size.bytes() == 16 && x87_register(arg);
     }
+    if integer_vector_words(arg).is_some() {
+        return false;
+    }
     match &arg.mode {
         PassMode::Direct(_) => matches!(arg.layout.backend_repr, BackendRepr::SimdVector { .. }),
         // SysV classifies a repr(C) aggregate containing exactly one wide
