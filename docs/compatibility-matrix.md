@@ -48,7 +48,7 @@ each build callers and libraries in all four combinations. The calls
 cover Rust scalar arguments, the ninth C argument on the stack, and
 homogeneous triples in floating-point registers.
 
-### Compare libm on AArch64 and s390x GNU/Linux
+### Compare libm on four GNU/Linux architectures
 
 The [libm probe](../tools/test-cross-libm.py) checks the checksum of the
 published archive and compiles the library and caller directly with each
@@ -69,9 +69,13 @@ LD_LIBRARY_PATH="$root/lib" python3 tools/test-cross-libm.py \
   "${CARGO_HOME:-$HOME/.cargo}"/registry/cache/*/libm-0.2.16.crate
 ```
 
-Append `--arch s390x` with the matching standard library, GNU cross GCC
-and qemu-s390x. The s390x run matched 4,608,000 output bytes after NaN
-normalization. Set `QEMU_S390X_LD_PREFIX` for a non-default guest root.
+Select `--arch x86_64`, `--arch riscv64` or `--arch s390x` for the other
+architectures. Install the matching standard library and use the GNU
+cross GCC and QEMU user emulator when cross-compiling. The RV64 target
+uses `riscv64gc-unknown-linux-gnu`. All four comparisons matched 4,608,000
+output bytes each after NaN normalization. Set `QEMU_LD_PREFIX` or the
+architecture-specific override such as `QEMU_S390X_LD_PREFIX` for a
+non-default guest root.
 
 ## Reproduce the object survey
 

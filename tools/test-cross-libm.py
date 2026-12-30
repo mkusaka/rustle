@@ -100,8 +100,8 @@ def mismatch(layout, offset):
 
 
 def main(compiler, plugin, archive, arch="aarch64"):
-    target = f"{arch}-unknown-linux-gnu"
-    display = {"aarch64": "AArch64", "s390x": "s390x"}[arch]
+    target = ("riscv64gc" if arch == "riscv64" else arch) + "-unknown-linux-gnu"
+    display = {"aarch64": "AArch64", "riscv64": "RV64"}.get(arch, arch)
     if hashlib.sha256(archive.read_bytes()).hexdigest() != SHA256:
         raise SystemExit(f"Expected the published {PACKAGE}.crate")
     native = f"host: {target}" in subprocess.check_output([compiler, "-vV"], text=True, timeout=60)
@@ -140,5 +140,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("compiler", "plugin", "archive"):
         parser.add_argument(name, type=lambda arg: Path(arg).resolve(strict=True))
-    parser.add_argument("--arch", choices=("aarch64", "s390x"), default="aarch64")
+    parser.add_argument("--arch", choices=("aarch64", "s390x", "riscv64", "x86_64"), default="aarch64")
     main(**vars(parser.parse_args()))
