@@ -70,6 +70,8 @@ class RustupCargo(unittest.TestCase):
                      ("rustdoc", "--output-format", "html", "input", "-Zunstable-options"),
                      ("r", "-qp", "app", "-", "-Z", "unstable-options"),
                      ("run", "--bin", "tool", "input", "-Z=unstable-options"),
+                     ("run", "--target", "--target=host-tuple", "--", "-Zunstable-options"),
+                     ("run", "--target", "--target", "host-tuple", "arg", "-Zunstable-options"),
                      ("watch", "--run", "input", "-Zunstable-options")):
             with self.subTest(args=args):
                 result = subprocess.run([self.shim, "-C", ".", *args], capture_output=True, text=True)
@@ -77,6 +79,8 @@ class RustupCargo(unittest.TestCase):
                 self.assertIn("requires -Zunstable-options", result.stderr)
         for args in (("run", "--bin", "tool", "-Z=unstable-options", "input"),
                      ("run", "-qp", "app", "-Z", "unstable-options", "input"),
+                     ("run", "--target", "-Zunstable-options", "--target=host-tuple"),
+                     ("run", "--target", "--target", "host-tuple", "-Zunstable-options"),
                      ("run", "-m", "app/Cargo.toml", "--target-dir", "out", "-Zunstable-options"),
                      ("rustc", "--print", "cfg", "-Zunstable-options"),
                      ("rustdoc", "--output-format", "html", "-Zunstable-options"),

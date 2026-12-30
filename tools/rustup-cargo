@@ -102,6 +102,9 @@ if [[ -n $directory ]]; then
     value=
     for arg in "${@:2}"; do
         [[ $late == true && $arg != -- && $direct_script == false ]] || break
+        # Cargo accepts an omitted --target value beside a valid target.
+        # Keep the following flag visible while looking for the -C opt-in.
+        if [[ $value == target && $arg == -* ]]; then value=; fi
         if [[ -n $value ]]; then
             if [[ $value == -Z && $arg == unstable-options ]]; then unstable_options=true; fi
             value=
@@ -117,7 +120,8 @@ if [[ -n $directory ]]; then
             case "$arg" in
                 --test|--bench|--print|--crate-type|--output-format)
                     if [[ $1 == rustc || $1 == rustdoc ]]; then value=option; fi ;;
-                --bin|--example|--package|--jobs|--features|--profile|--manifest-path|--target|--target-dir|--config|--color|--message-format)
+                --target) value=target ;;
+                --bin|--example|--package|--jobs|--features|--profile|--manifest-path|--target-dir|--config|--color|--message-format)
                     value=option ;;
                 *) if [[ $arg =~ ^-[qvr]*[mpFj]$ ]]; then value=option; fi ;;
             esac
