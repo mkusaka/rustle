@@ -1050,19 +1050,33 @@ fn may_build_artifact(
     false
 }
 
-// A single * between literal strings can rule out a candidate. Leave
-// package URLs and more complex patterns to Cargo's graph.
-fn name_match(spec: &str, name: &str) -> Option<bool> {
-    if spec.contains(['?', '[', '/', '#', ':', '@', '\\']) {
+// Leave character classes, recursive wildcards and package URLs to Cargo.
+fn name_match(mut spec: &str, mut name: &str) -> Option<bool> {
+    if spec.contains(['[', '/', '#', ':', '@', '\\']) || spec.contains("**") {
         return None;
     }
-    let Some((prefix, suffix)) = spec.split_once('*') else {
+    if !spec.contains(['*', '?']) {
         return Some(spec == name);
-    };
-    (!suffix.contains('*')).then(|| {
-        name.strip_prefix(prefix)
-            .is_some_and(|tail| tail.ends_with(suffix))
-    })
+    }
+    // Match '?' by Unicode scalar and initially let '*' consume nothing.
+    // On a mismatch extend the most recent '*' by one character.
+    let mut retry = None;
+    while let Some(c) = name.chars().next() {
+        if let Some(rest) = spec.strip_prefix('*') {
+            spec = rest;
+            retry = Some((spec, name));
+        } else if let Some(rest) = spec.strip_prefix('?').or_else(|| spec.strip_prefix(c)) {
+            spec = rest;
+            name = &name[c.len_utf8()..];
+        } else if let Some((pattern, tail)) = retry {
+            spec = pattern;
+            name = &tail[tail.chars().next()?.len_utf8()..];
+            retry = Some((pattern, name));
+        } else {
+            return Some(false);
+        }
+    }
+    Some(spec.is_empty() || spec == "*")
 }
 
 // Library examples can have #![no_main] without an executable entry.
@@ -4135,7 +4149,13 @@ mod tests {
         assert!(!selection(&["build", "--workspace", "--exclude=b*"])?);
         assert!(!selection(&["build", "--bin=h*"])?);
         assert_eq!(super::name_match("ab*bc", "abc"), Some(false));
-        assert_eq!(super::name_match("h?st", "host"), None);
+        assert_eq!(super::name_match("h?st", "host"), Some(true));
+        assert_eq!(super::name_match("h?st", "h値st"), Some(true));
+        assert_eq!(super::name_match("h?st", "hst"), Some(false));
+        assert_eq!(super::name_match("a*b*bc", "abbc"), Some(true));
+        assert_eq!(super::name_match("a*b*bc", "abc"), Some(false));
+        assert_eq!(super::name_match("ho**st", "host"), None);
+        assert_eq!(super::name_match("h[ao]st", "host"), None);
         assert!(!selection(&["build", "--example", "demo-*"])?);
         assert!(!selection(&["test", "-p", "host"])?);
         assert!(!selection(&["test", "--workspace", "--exclude=bare:0.1"])?);

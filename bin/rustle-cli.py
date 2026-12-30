@@ -2103,13 +2103,13 @@ def may_build_artifact(members, selected, *, external=True):
 
 
 def name_match(spec, name):
-    # Only rule out names using literal text and a single wildcard.
-    if any(c in spec for c in "?[/#:@\\") or spec.count("*") > 1:
+    # Leave character classes, recursive wildcards and package URLs to Cargo.
+    if any(c in spec for c in "[/#:@\\") or "**" in spec:
         return None
-    prefix, star, suffix = spec.partition("*")
-    if not star:
+    if "*" not in spec and "?" not in spec:
         return spec == name
-    return name.startswith(prefix) and name[len(prefix):].endswith(suffix)
+    from fnmatch import fnmatchcase
+    return fnmatchcase(name, spec)
 
 
 def bare_executable(target, build_script):
