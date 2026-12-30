@@ -12,7 +12,7 @@ HEADER = """
 use core::autodiff::*;
 use std::hint::black_box;
 """
-POSITIVE = "#![feature(core_intrinsics, f16, f128)]\n#![allow(internal_features)]\n" + HEADER + """
+POSITIVE = "#![feature(core_intrinsics, f16, f128, float_erf)]\n#![allow(internal_features)]\n" + HEADER + """
 // Exercise the empty and Const-only signatures in tests/pretty/autodiff.
 // An observable counter detects both omitted and duplicated primal calls.
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -137,6 +137,50 @@ fn helper(x: f64, y: f64) -> f64 { sin(x) * y }
 
 #[autodiff_forward(dchain, Dual, Dual, Dual)]
 fn chain(x: f64, y: f64) -> f64 { helper(x, y) + sin(y) }
+
+macro_rules! normality_tests {
+    ($module:ident, $ty:ident) => {
+        mod $module {
+            use super::{autodiff_forward, autodiff_reverse, black_box};
+
+            #[autodiff_forward(jnormal, Dual, Dual)]
+            #[autodiff_reverse(rnormal, Active, Active)]
+            fn normal(x: $ty) -> $ty { if x.is_normal() { x } else { 0. } }
+
+            #[autodiff_forward(jtiny, Dual, Dual)]
+            #[autodiff_reverse(rtiny, Active, Active)]
+            fn tiny(x: $ty) -> $ty { if x.is_subnormal() { x } else { 0. } }
+
+            pub fn run() {
+                let largest_sub = $ty::from_bits($ty::MIN_POSITIVE.to_bits() - 1);
+                let snan = $ty::from_bits($ty::INFINITY.to_bits() + 1);
+                for value in [0., $ty::from_bits(1), largest_sub, $ty::MIN_POSITIVE,
+                              1., $ty::MAX, $ty::INFINITY, snan, $ty::NAN] {
+                    for x in [black_box(value), black_box(-value)] {
+                        let ordinary = if x.is_normal() { (x, 3.) } else { (0., 0.) };
+                        let small = if x.is_subnormal() { (x, 3.) } else { (0., 0.) };
+                        assert_eq!(jnormal(x, 3.), ordinary);
+                        assert_eq!(rnormal(x, 3.), ordinary);
+                        assert_eq!(jtiny(x, 3.), small);
+                        assert_eq!(rtiny(x, 3.), small);
+                    }
+                }
+                assert_eq!(jnormal($ty::NAN, $ty::INFINITY).1, 0.);
+                assert_eq!(rtiny($ty::MIN_POSITIVE, $ty::INFINITY).1, 0.);
+            }
+        }
+    };
+}
+normality_tests!(normal32, f32);
+normality_tests!(normal64, f64);
+
+#[autodiff_forward(jclip, Dual, Dual, Dual, Dual)]
+#[autodiff_reverse(rclip, Active, Active, Active, Active)]
+fn clip(x: f64, low: f64, high: f64) -> f64 { x.clamp(low, high) }
+
+#[autodiff_forward(junit_clip, Dual, Dual)]
+#[autodiff_reverse(runit_clip, Active, Active)]
+fn unit_clip(x: f32) -> f32 { x.clamp(-1., 1.) }
 
 #[autodiff_forward(jcircle, Dual, Dual, Dual)]
 #[autodiff_reverse(rcircle, Active, Active, Active)]
@@ -274,6 +318,18 @@ macro_rules! standard_math_tests {
         mod $module {
             use super::{autodiff_forward, autodiff_reverse, black_box};
 
+            #[autodiff_forward(jerf, Dual, Dual)]
+            #[autodiff_reverse(rerf, Active, Active)]
+            fn erf(x: $ty) -> $ty { x.erf() }
+
+            #[autodiff_forward(jerfc, Dual, Dual)]
+            #[autodiff_reverse(rerfc, Active, Active)]
+            fn erfc(x: $ty) -> $ty { x.erfc() }
+
+            #[autodiff_forward(jcbrt, Dual, Dual)]
+            #[autodiff_reverse(rcbrt, Active, Active)]
+            fn root(x: $ty) -> $ty { x.cbrt() }
+
             #[autodiff_forward(jtan, Dual, Dual)]
             #[autodiff_reverse(rtan, Active, Active)]
             fn tan(x: $ty) -> $ty { x.tan() }
@@ -320,6 +376,42 @@ macro_rules! standard_math_tests {
                     assert_eq!(pair.0, value);
                     assert!((pair.1 - expected).abs() <= $tol * expected.abs());
                 }
+                let tail: $ty = if $ty::MAX_EXP == 128 { 12. } else { 30. };
+                for (v, seed) in [(0. as $ty, 1.), (-0.5, 3.), (tail, $seed), (-tail, -$seed)] {
+                    let third = (-(v * v) / 3.).exp();
+                    let expected = ((seed * third) * third) * third
+                        * (2. / (std::f64::consts::PI as $ty).sqrt());
+                    assert!(expected.is_normal());
+                    for (p, d) in [jerf(v, seed), rerf(v, seed)] {
+                        assert_eq!(p, v.erf());
+                        assert!((d - expected).abs() <= $tol * expected.abs());
+                    }
+                    for (p, d) in [jerfc(v, seed), rerfc(v, seed)] {
+                        assert_eq!(p, v.erfc());
+                        assert!((d + expected).abs() <= $tol * expected.abs());
+                    }
+                }
+                assert!(jerf(-0., 1.).0.is_sign_negative());
+                assert!(rerfc($ty::INFINITY, 1.).1.is_sign_negative());
+                assert!(rerf($ty::NAN, 1.).1.is_nan());
+                for v in [-8., 27., $ty::from_bits(1), -$ty::MAX] {
+                    let x = black_box(v);
+                    // For nonzero x, cbrt(x)/(3*x) avoids repeating
+                    // the backend's formula in the reference calculation.
+                    let expected = (x.cbrt() / x) / 3.;
+                    for (p, d) in [jcbrt(x, 1.), rcbrt(x, 1.)] {
+                        assert_eq!(p, x.cbrt());
+                        assert!((d - expected).abs() <= $tol * expected);
+                    }
+                }
+                for x in [0. as $ty, -0.] {
+                    let (p, d) = jcbrt(black_box(x), 1.);
+                    assert_eq!(p.to_bits(), x.to_bits());
+                    assert_eq!(d, $ty::INFINITY);
+                    assert!(rcbrt(x, 0.).1.is_nan());
+                }
+                assert_eq!(rcbrt($ty::NEG_INFINITY, -1.).1.to_bits(), (-0. as $ty).to_bits());
+                assert!(jcbrt($ty::NAN, 1.).1.is_nan());
                 assert!(jtan(black_box(-0.), 1.).0.is_sign_negative());
                 let tiny: $ty = black_box(1e-20);
                 for pair in [jln_1p(tiny, seed), rln_1p(tiny, seed)] {
@@ -1238,6 +1330,34 @@ fn pullback(x: &[f32; 2], g: &mut [f32; 2], y: &mut f32, seed: &mut f32) {
 }
 
 fn main() {
+    normal32::run();
+    normal64::run();
+    match std::env::args().nth(1).as_deref() {
+        Some("clamp-order") => { black_box(rclip(black_box(0.), 2., 1., 1.)); }
+        Some("clamp-nan") => { black_box(jclip(0., 1., 0., 1., black_box(f64::NAN), 1.)); }
+        _ => {}
+    }
+    for (x, value, tangent, gradient) in [
+        (-2., -1., 3., (0., 7., 0.)),
+        (-1., -1., 2., (7., 0., 0.)),
+        (0.5, 0.5, 2., (7., 0., 0.)),
+        (1., 1., 2., (7., 0., 0.)),
+        (2., 1., 5., (0., 0., 7.)),
+    ] {
+        assert_eq!(jclip(black_box(x), 2., -1., 3., 1., 5.), (value, tangent));
+        let (p, dx, dl, dh) = rclip(black_box(x), -1., 1., 7.);
+        assert_eq!(p, value);
+        assert_eq!((dx, dl, dh), gradient);
+    }
+    let (p, d) = jclip(black_box(-0.), 2., 0., f64::INFINITY, 0., f64::NAN);
+    assert_eq!(p.to_bits(), (-0.0f64).to_bits());
+    assert_eq!(d, 2.);
+    let (p, dx, dl, dh) = rclip(black_box(f64::NAN), -1., 1., 3.);
+    assert!(p.is_nan());
+    assert_eq!((dx, dl, dh), (3., 0., 0.));
+    assert_eq!(rclip(black_box(2.), 1., 1., 3.), (1., 0., 0., 3.));
+    assert_eq!(junit_clip(black_box(1.), -2.), (1., -2.));
+    assert_eq!(runit_clip(black_box(f32::NEG_INFINITY), f32::INFINITY), (-1., 0.));
     // At (2,3), gradient = (15,4), Hessian = [[6,5],[5,0]].
     // For v = (3,-2), H v = (8,15). Include nonzero s, ds, g and dg.
     let (mut y, mut dy, mut seed, mut dseed) = (f32::NAN, f32::NAN, 2., -1.);
@@ -2009,6 +2129,16 @@ fn f(x: f64) -> f64 { sin_cos(x).0 }
 fn main() { black_box(df(black_box(2.), 1.)); }
 """
 
+FOREIGN_CBRT = HEADER + """
+unsafe extern "C" {
+    #[link_name = "fabs"]
+    fn cbrt(x: f64) -> f64;
+}
+#[autodiff_reverse(df, Active, Active)]
+fn f(x: f64) -> f64 { unsafe { cbrt(x) } }
+fn main() { black_box(df(2., 1.)); }
+"""
+
 FOREIGN_TANH = HEADER + """
 unsafe extern "C" {
     #[link_name = "fabs"]
@@ -2327,6 +2457,10 @@ with tempfile.TemporaryDirectory() as directory:
             run = subprocess.run([exe, case], cwd=directory, env=env, timeout=15, capture_output=True)
             if not run.returncode or b"index out of bounds: the len is 1 but the index is 1" not in run.stderr:
                 raise SystemExit(f"Missing {case} bounds panic at level {opt}")
+        for case in ("clamp-order", "clamp-nan"):
+            run = subprocess.run([exe, case], cwd=directory, env=env, timeout=15, capture_output=True)
+            if not run.returncode or b"min > max, or either was NaN" not in run.stderr:
+                raise SystemExit(f"Missing {case} panic at level {opt}")
         for case in ("bounds", "const-array"):
             bounds = subprocess.run([exe, case], cwd=directory, env=env, timeout=15, capture_output=True)
             if not bounds.returncode or b"index out of bounds: the len is 3 but the index is 3" not in bounds.stderr:
@@ -2551,6 +2685,7 @@ fn memcpy_pullback() {
     for opt in ("0", "3"):
         for name, source in (("extra pullback write", MODIFIED_PULLBACK), ("pointer signature", MISMATCHED_POINTER), ("pointer parameter", POINTER_ARG), ("pointer reassignment", REASSIGNED), ("output read", READ_OUTPUT), ("packed value", PACKED_VALUE), ("float bits", FLOAT_BITS), ("opaque map", OPAQUE_MAP), ("quad remainder", QUAD_REMAINDER), ("header product", HEADER_PRODUCT), ("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array control", ARRAY_CONTROL), ("vector subslice", VECTOR_SUBSLICE), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
                              ("custom sin_cos", CUSTOM_SIN_COS),
+                             ("foreign cbrt", FOREIGN_CBRT),
                              ("foreign tanh", FOREIGN_TANH),
                              ("mutable Const array", CONST_ARRAY_WRITE), ("mutable Const slice", CONST_SLICE_WRITE),
                              ("marker destructor", DROPPED_MARKER), ("short union field", PARTIAL_UNION), ("pointer union", POINTER_UNION),

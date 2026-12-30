@@ -1422,17 +1422,27 @@ fn power(
     graph.record(y, x.edge(Weight::Power { factor, nonzero, zero, base: Some((x.0, scale)) }), None, None)
 }
 
-// Some std float methods expand to foreign functions instead of
-// intrinsics. Only trust declarations from the crate defining lang_start,
-// never a local extern declaration, a user helper or a same-named crate.
+// Float methods may expand to foreign functions. Verify both the
+// defining crate and its compiler language item. Never substitute a
+// local extern declaration, a user helper or a same-named crate.
 fn standard_math(tcx: TyCtxt<'_>, id: DefId, single: bool) -> Option<&'static str> {
-    if id.is_local() || !tcx.is_foreign_item(id)
-        || tcx.lang_items().start_fn()?.krate != id.krate
+    if id.is_local() || !tcx.is_foreign_item(id) { return None; }
+    if tcx.lang_items().sized_trait()?.krate == id.krate
+        && tcx.crate_name(id.krate).as_str() == "core"
+    {
+        return match (single, tcx.item_name(id).as_str()) {
+            (true, "cbrtf") | (false, "cbrt") => Some("cbrt"),
+            _ => None,
+        };
+    }
+    if tcx.lang_items().start_fn()?.krate != id.krate
         || tcx.crate_name(id.krate).as_str() != "std"
     {
         return None;
     }
     match (single, tcx.item_name(id).as_str()) {
+        (true, "erff") | (false, "erf") => Some("erf"),
+        (true, "erfcf") | (false, "erfc") => Some("erfc"),
         (true, "atan2f") | (false, "atan2") => Some("atan2"),
         (true, "hypotf") | (false, "hypot") => Some("hypot"),
         (true, "atanf") | (false, "atan") => Some("atan"),
@@ -1448,6 +1458,72 @@ fn standard_math(tcx: TyCtxt<'_>, id: DefId, single: bool) -> Option<&'static st
         (true, "expm1f") | (false, "expm1") => Some("expm1"),
         _ => None,
     }
+}
+
+fn core_float_method<'tcx>(
+    tcx: TyCtxt<'tcx>, method: DefId, ty: Ty<'tcx>,
+) -> Option<rustc_span::Symbol> {
+    if method.is_local() || !matches!(*ty.kind(), ty::Float(FloatTy::F32 | FloatTy::F64))
+        || tcx.lang_items().sized_trait()?.krate != method.krate
+        || tcx.crate_name(method.krate).as_str() != "core"
+    {
+        return None;
+    }
+    let owner = tcx.inherent_impl_of_assoc(method)?;
+    if tcx.type_of(owner).instantiate_identity().skip_norm_wip() != ty { return None; }
+    tcx.opt_item_name(method)
+}
+
+// Non-inlined is_normal and is_subnormal go through FpCategory. Compare
+// unsigned magnitudes so signaling NaNs and subnormals need no float ops.
+fn normality(fx: &mut FunctionCx<'_, '_, '_>, x: Value, normal: bool) -> Value {
+    let (bits, mask, min, inf) = if fx.bcx.func.dfg.value_type(x) == types::F32 {
+        (types::I32, i32::MAX as i64, f32::MIN_POSITIVE.to_bits() as i64, f32::INFINITY.to_bits() as i64)
+    } else {
+        (types::I64, i64::MAX, f64::MIN_POSITIVE.to_bits() as i64, f64::INFINITY.to_bits() as i64)
+    };
+    let raw = codegen_bitcast(fx, bits, x);
+    let mask = fx.bcx.ins().iconst(bits, mask);
+    let magnitude = fx.bcx.ins().band(raw, mask);
+    let (lo, hi) = if normal { (min, inf) } else { (1, min) };
+    let above = fx.bcx.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, magnitude, lo);
+    let below = fx.bcx.ins().icmp_imm_u(IntCC::UnsignedLessThan, magnitude, hi);
+    fx.bcx.ins().band(above, below)
+}
+
+// Keep core's own bound checks and panic behavior. The derivative follows
+// strict comparisons, so ties and unordered inputs stay on the input edge.
+fn float_clamp<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, graph: &mut Graph, item: Ty<'tcx>, ty: Ty<'tcx>,
+    args: &[ScalarValue], span: Span,
+) -> Option<ScalarValue> {
+    let [x, low, high] = args else { return None };
+    let tcx = fx.tcx;
+    let ty::FnDef(method, _) = *item.kind() else { return None };
+    if core_float_method(tcx, method, ty)?.as_str() != "clamp" { return None; }
+    let instance = resolve_item(fx, item)?;
+    if instance.def_id() != method { return None; }
+    let callee = fx.get_function_ref(instance);
+    let sig = &fx.bcx.func.dfg.signatures[fx.bcx.func.dfg.ext_funcs[callee].signature];
+    let float = fx.clif_type(ty)?;
+    if sig.params.len() != 3 || sig.params.iter().any(|p| p.value_type != float)
+        || sig.returns.len() != 1 || sig.returns[0].value_type != float
+    {
+        return None;
+    }
+    let out = crate::abi::codegen_call_with_unwind_action(fx, span,
+        crate::abi::CallTarget::Direct(callee), mir::UnwindAction::Continue,
+        &[x.0, low.0, high.0], None);
+    let zero = if float == types::F32 { fx.bcx.ins().f32const(0.) }
+        else { fx.bcx.ins().f64const(0.) };
+    let below = fx.bcx.ins().fcmp(FloatCC::LessThan, x.0, low.0);
+    let above = fx.bcx.ins().fcmp(FloatCC::GreaterThan, x.0, high.0);
+    let keep_low = fx.bcx.ins().icmp_imm_u(IntCC::Equal, below, 0);
+    let keep_high = fx.bcx.ins().icmp_imm_u(IntCC::Equal, above, 0);
+    let selected = |enabled| Weight::Selected { enabled, zero };
+    let first = graph.node(x.edge(selected(keep_low)), low.edge(selected(below)), None);
+    Some(graph.record(out[0], first.map(|i| (i, selected(keep_high))),
+        high.edge(selected(above)), None))
 }
 
 fn math(
@@ -1631,6 +1707,9 @@ fn math(
         "acos" => call(fx, "acosf", "acos"),
         "asinh" => call(fx, "asinhf", "asinh"),
         "acosh" => call(fx, "acoshf", "acosh"),
+        "erf" => call(fx, "erff", "erf"),
+        "erfc" => call(fx, "erfcf", "erfc"),
+        "cbrt" => call(fx, "cbrtf", "cbrt"),
         "tan" => call(fx, "tanf", "tan"),
         "tanh" => call(fx, "tanhf", "tanh"),
         "sinh" => call(fx, "sinhf", "sinh"),
@@ -1666,6 +1745,33 @@ fn math(
             let b = fx.bcx.ins().sqrt(right);
             let weight = if name == "acos" { Neg } else { Unit };
             (weight, Some(fx.bcx.ins().fmul(a, b)))
+        }
+        "erf" | "erfc" => {
+            // The derivative stays nonzero well after the primal saturates.
+            // Split the exponential for large inputs so a large tangent
+            // can still produce a normal result in the distribution tails.
+            let square = fx.bcx.ins().fmul(x.0, x.0);
+            let limit = constant(fx, if single { 80. } else { 700. });
+            let split = fx.bcx.ins().fcmp(FloatCC::GreaterThan, square, limit);
+            let quarter = constant(fx, -0.25);
+            let negative_one = constant(fx, -1.);
+            let scale = fx.bcx.ins().select(split, quarter, negative_one);
+            let exponent = fx.bcx.ins().fmul(square, scale);
+            let e = fx.lib_call(if single { "expf" } else { "exp" },
+                                vec![abi], vec![abi], &[exponent])[0];
+            let coefficient = std::f64::consts::FRAC_2_SQRT_PI;
+            let signed = constant(fx, if name == "erf" { coefficient } else { -coefficient });
+            let first = fx.bcx.ins().fmul(e, signed);
+            let one = constant(fx, 1.);
+            let repeat = fx.bcx.ins().select(split, e, one);
+            (Exponential { first, repeat }, None)
+        }
+        "cbrt" => {
+            // The squared root is representable for every finite nonzero
+            // input. At either signed zero the divisor is positive zero.
+            let square = fx.bcx.ins().fmul(y, y);
+            let three = constant(fx, 3.);
+            (Unit, Some(fx.bcx.ins().fmul(three, square)))
         }
         "tan" => {
             let one = constant(fx, 1.);
@@ -2151,6 +2257,16 @@ fn block_effects<'tcx>(
                 .unwrap_or_else(|| fail("expected a direct function call"))
         };
         let ty::FnDef(callee, _) = *item.kind() else { fail("expected a function item") };
+        if body.local_decls[destination.local].ty == tcx.types.bool
+            && let [arg] = &args[..]
+            && let Some(name) = core_float_method(tcx, callee, ty)
+            && matches!(name.as_str(), "is_normal" | "is_subnormal")
+        {
+            let x = read(fx, body, locals, fields, &mut expansion.graph, &arg.node, ty)
+                .unwrap_or_else(|| fail("unsupported classification input"));
+            predicates[destination.local.index()] = Some(normality(fx, x.0, name.as_str() == "is_normal"));
+            return None;
+        }
         let mut exponent = false;
         let values: Vec<_> = args.iter().enumerate().map(|(i, arg)| {
             let arg_ty = arg.node.ty(body, tcx);
@@ -2191,6 +2307,12 @@ fn block_effects<'tcx>(
                 math(fx, &mut expansion.graph, name.as_str(), ty == tcx.types.f32, &values)
                     .unwrap_or_else(|| fail("unsupported math intrinsic"))
             }
+        } else if args.len() == 3
+            && args.iter().all(|arg| arg.node.ty(body, tcx) == ty)
+            && destination.ty(body, tcx).ty == ty
+            && let Some(clamped) = float_clamp(fx, &mut expansion.graph, item, ty, &values, span)
+        {
+            clamped
         } else if matches!(args.len(), 1 | 2)
             && args.iter().all(|arg| arg.node.ty(body, tcx) == ty)
             && destination.ty(body, tcx).ty == ty
