@@ -1691,6 +1691,10 @@ pub fn entry() -> u8 { 42 }
             manifest.write('[[bin]]\nname="firmware"\npath="src/main.rs"\ntest=false\nbench=false\n')
         (self.root / "src/main.rs").write_text("#![no_main]")
         (self.root / "src/lib.rs").write_text("#[test] fn smoke() {}")
+        for src in ("src/bin/host.rs", "examples/demo.rs"):
+            path = self.root / src
+            path.parent.mkdir()
+            path.write_text("fn main() {}")
         for item in ("0", "1"):
             with self.subTest(python=item):
                 env = dict(RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item)
@@ -1699,9 +1703,41 @@ pub fn entry() -> u8 { 42 }
                 self.assertIn("smoke ... ok", test.stdout)
                 for target in ("--tests", "--benches"):
                     self.invoke("build", target, *policy, **env)
+                for target in ("--bin=host", "--example=demo", "--examples"):
+                    self.invoke("build", "--tests", target, *policy, **env)
                 for target in ("--all-targets", "--bin=firmware"):
                     rejected = self.invoke("build", "--tests", target, ok=False, **env)
                     self.assertIn("cannot produce a Rustle entry binary", rejected.stderr)
+
+    def test_disabled_integration_does_not_select_bare_binary(self):
+        self.require_clif()
+        manifest = self.root / "Cargo.toml"
+        with manifest.open("a") as stream:
+            stream.write('[[bin]]\nname="fw"\npath="src/main.rs"\ntest=false\nbench=false\n'
+                         '[[test]]\nname="extra"\ntest=false\n')
+        (self.root / "src/main.rs").write_text("#![no_main]")
+        (self.root / "src/lib.rs").write_text("#[test] fn smoke() {}")
+        for src in ("tests/extra.rs", "benches/perf.rs"):
+            path = self.root / src
+            path.parent.mkdir()
+            path.touch()
+        policy = ["--config", 'unstable.allow-features=["panic-abort-tests"]']
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item)
+                for flags in ([], ["--tests"]):
+                    result = self.invoke("test", *flags, *policy, **env)
+                    self.assertIn("smoke ... ok", result.stdout)
+                self.invoke("build", "--tests", *policy, **env)
+                failed = self.invoke("test", "--test=extra", ok=False, **env)
+                self.assertIn("cannot produce a Rustle entry binary", failed.stderr)
+        with manifest.open("a") as stream:
+            stream.write('[[bench]]\nname="perf"\ntest=true\n')
+        for item in ("0", "1"):
+            with self.subTest(python=item, benchmark=True):
+                failed = self.invoke("test", ok=False, RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1",
+                                     RUSTLE_PYTHON=item)
+                self.assertIn("cannot produce a Rustle entry binary", failed.stderr)
 
     def test_unselected_bare_example(self):
         self.env.pop("RUSTLE_MIR_ADAPTER", None)
@@ -1713,6 +1749,26 @@ pub fn entry() -> u8 { 42 }
                 with self.subTest(python=item, flags=flags):
                     self.invoke("build", *flags, "--config", "unstable.allow-features=[]",
                                 RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item)
+
+    def test_filtered_harness_ignores_bare_example(self):
+        self.require_clif()
+        (self.root / "src/main.rs").write_text("fn main() {}")
+        (self.root / "examples").mkdir()
+        (self.root / "examples/firmware.rs").write_text("#![no_main]")
+        (self.root / "tests").mkdir()
+        (self.root / "tests/check.rs").write_text("#[test] fn selected() {}")
+        policy = ["--config", 'unstable.allow-features=["panic-abort-tests"]']
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item)
+                for target in ("--tests", "--test=check"):
+                    result = self.invoke("test", target, *policy, **env)
+                    self.assertIn("selected ... ok", result.stdout)
+                self.invoke("build", "--tests", *policy, **env)
+                self.invoke("bench", "--no-run", *policy, **env)
+                for command in (["test"], ["build", "--all-targets"], ["build", "--tests", "--examples"]):
+                    failed = self.invoke(*command, ok=False, **env)
+                    self.assertIn("cannot produce a Rustle entry binary", failed.stderr)
 
     def test_auto_hosted_member_with_restricted_unstable_features(self):
         self.env.pop("RUSTLE_MIR_ADAPTER", None)

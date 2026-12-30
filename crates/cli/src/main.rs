@@ -1241,30 +1241,30 @@ fn classify_bare(
         || flags
             .iter()
             .any(|f| matches!(f.as_str(), "--lib" | "--doc"));
-    if harnesses && direct && !scan_all && !flags.iter().any(|f| harness_flag(f)) {
+    let filtered = flags.iter().any(|f| harness_flag(f));
+    if harnesses && direct && !scan_all && !filtered {
         return Ok(false);
     }
     // test and bench compile binary unit tests in test mode. Only
     // integration tests, benchmarks and artifacts pull in regular binaries.
+    // Cargo exposes the test setting for both integration tests and
+    // benchmarks. Explicit selectors may request even test=false targets.
+    let test_defaults = (harness == Some("test") || flags.iter().any(|f| f == "--tests"))
+        && !flags.iter().any(|f| harness_flag(f) && f != "--tests");
     let unit_only = harnesses
         && !scan_all
         && !members
             .iter()
             .filter(|p| selected(p))
             .flat_map(|p| p["targets"].as_array().into_iter().flatten())
-            .any(|t| matches!(t["kind"][0].as_str(), Some("test" | "bench")));
-    // build --tests and --benches request only harnesses unless normal
-    // binary or example targets are also selected.
-    if unit_only
-        && harness == Some("build")
-        && bins.is_empty()
-        && examples.is_empty()
-        && !all_bins
-        && !all_examples
-        && !flags.iter().any(|f| f == "--all-targets")
-    {
-        return Ok(false);
-    }
+            .any(|t| {
+                matches!(t["kind"][0].as_str(), Some("test" | "bench"))
+                    && (!test_defaults || t["test"] != false)
+            });
+    // With unit tests alone, build --tests and --benches only add
+    // ordinary binaries that are explicitly requested alongside them.
+    let all_targets = flags.iter().any(|f| f == "--all-targets");
+    let build_bins = scan_all || defaults || all_bins || all_targets || (harnesses && !unit_only);
     let possible = || {
         members
             .iter()
@@ -1276,8 +1276,14 @@ fn classify_bare(
                     |specs: &[&str]| specs.iter().any(|s| name_match(s, name) != Some(false));
                 let candidate = match target["kind"][0].as_str() {
                     Some("bin") if unit_only && harness != Some("build") => false,
-                    Some("bin") => scan_all || harnesses || defaults || all_bins || named(&bins),
-                    Some("example") => harnesses || all_examples || named(&examples),
+                    Some("bin") => build_bins || named(&bins),
+                    // Only unfiltered cargo test implicitly builds ordinary
+                    // examples. Explicit test/bench examples are harnesses.
+                    Some("example") => match harness {
+                        Some("test") => !direct && !filtered,
+                        Some("bench") => false,
+                        _ => all_targets || all_examples || named(&examples),
+                    },
                     _ => false,
                 };
                 candidate && bare_executable(target, false)

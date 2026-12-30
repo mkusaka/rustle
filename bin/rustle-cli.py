@@ -2180,19 +2180,21 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None, con
     # Explicit unit tests and doctests have no CARGO_BIN_EXE_* dependencies.
     # Integration tests, benches and binary artifact edges still need Cargo.
     direct = bins or examples or any(f in ("--lib", "--doc", "--bins", "--examples") for f in flags)
-    if (harness and direct and not scan_all
-            and not any(flag.partition("=")[0] in HARNESS_FLAGS for flag in flags)):
+    filtered = any(flag.partition("=")[0] in HARNESS_FLAGS for flag in flags)
+    if harness and direct and not scan_all and not filtered:
         return False, False
     # test and bench compile binary unit tests in test mode. Only
     # integration tests, benchmarks and artifacts pull in regular binaries.
+    # Explicit selectors may request even test=false targets.
+    test_defaults = ((harness == "test" or "--tests" in flags)
+                     and not any(f.partition("=")[0] in HARNESS_FLAGS and f != "--tests" for f in flags))
     unit_only = (harness and not scan_all
-                 and not any(t["kind"][0] in ("test", "bench")
+                 and not any(t["kind"][0] in ("test", "bench") and (not test_defaults or t.get("test", True))
                              for p in metadata["packages"] if selected(p) for t in p["targets"]))
-    # build --tests and --benches request only harnesses unless normal
-    # binary or example targets are also selected.
-    if (unit_only and harness == "build" and not bins and not examples
-            and not any(flag in ("--bins", "--examples", "--all-targets") for flag in flags)):
-        return False, False
+    # With unit tests alone, build --tests and --benches only add
+    # ordinary binaries that are explicitly requested alongside them.
+    all_targets = "--all-targets" in flags
+    build_bins = scan_all or defaults or "--bins" in flags or all_targets or (harness and not unit_only)
     bare_artifact = False
 
     def candidate(target):
@@ -2200,12 +2202,16 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None, con
         if kind == "bin":
             if unit_only and harness != "build":
                 return False
-            aggregate, names = scan_all or defaults or "--bins" in flags, bins
+            aggregate, names = build_bins, bins
         elif kind == "example":
-            aggregate, names = "--examples" in flags, examples
+            # Only unfiltered cargo test implicitly builds ordinary
+            # examples. Explicit test/bench examples are harnesses.
+            if harness in ("test", "bench"):
+                return harness == "test" and not direct and not filtered
+            aggregate, names = all_targets or "--examples" in flags, examples
         else:
             return False
-        return harness or aggregate or any(name_match(spec, target.get("name", "")) is not False for spec in names)
+        return aggregate or any(name_match(spec, target.get("name", "")) is not False for spec in names)
 
     # A test can build unselected binary artifacts through dependencies.
     def possible():

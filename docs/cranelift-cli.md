@@ -682,7 +682,10 @@ name patterns such as `-p 'hos?'`, `--exclude 'board-[0-9]'` and
 `--bin 'cli*tool*'`. Quote patterns to prevent expansion by the shell.
 Explicit unit tests and doctests can ignore unrelated
 binaries. Default test runs can do the same when the package has no
-integration tests or benchmarks. Enabling `-Zbindeps` on the command line or
+integration tests or benchmarks enabled for testing. Explicitly naming a
+disabled integration test can still select its binary. Filtered test runs and benchmarks skip
+unselected bare examples. An unfiltered `cargo test` still builds ordinary
+examples. Enabling `-Zbindeps` on the command line or
 `unstable.bindeps = true` in Cargo configuration can still require Cargo's
 graph to identify binary artifacts in external dependencies.
 
