@@ -98,7 +98,7 @@ enum Weight {
     SquaredProduct(Value),
     NegativeProduct(Value),
     Logarithm { x: Value, factor: Value },
-    Power { factor: Value, nonzero: Value, zero: Value },
+    Power { factor: Value, nonzero: Value, zero: Value, base: Option<(Value, Value)> },
     CopySign { negate: Value },
     Selected { enabled: Value, zero: Value },
 }
@@ -175,7 +175,8 @@ impl Weight {
                 let partial = fx.bcx.ins().fmul(d, v);
                 fx.bcx.ins().fmul(partial, v)
             }
-            Self::Power { factor, .. } => fx.bcx.ins().fmul(d, factor),
+            Self::Power { factor, base: Some((x, n)), .. } => power_seed(fx, d, factor, x, n),
+            Self::Power { factor, base: None, .. } => fx.bcx.ins().fmul(d, factor),
             Self::Selected { .. } => d,
             Self::CopySign { negate } => {
                 let negative = negate_float(fx, d);
@@ -1318,6 +1319,69 @@ fn read<'tcx>(
     Some(ScalarValue(codegen_operand(fx, op).load_scalar(fx), None))
 }
 
+// The usual coefficient n*x^(n-1) can overflow or underflow before
+// meeting the seed. For small integral powers only, retry exceptional
+// coefficients by applying each multiplication or division directly to
+// the seed. Preserve powf semantics for fractional or non-finite powers.
+fn power_seed(
+    fx: &mut FunctionCx<'_, '_, '_>, d: Value, factor: Value, x: Value, n: Value,
+) -> Value {
+    let ty = fx.bcx.func.dfg.value_type(x);
+    let single = ty == types::F32;
+    let smallest = if single { fx.bcx.ins().f32const(f32::MIN_POSITIVE) }
+        else { fx.bcx.ins().f64const(f64::MIN_POSITIVE) };
+    let infinity = if single { fx.bcx.ins().f32const(f32::INFINITY) }
+        else { fx.bcx.ins().f64const(f64::INFINITY) };
+    let magnitude = fx.bcx.ins().fabs(factor);
+    let tiny = fx.bcx.ins().fcmp(FloatCC::LessThan, magnitude, smallest);
+    let huge = fx.bcx.ins().fcmp(FloatCC::Equal, magnitude, infinity);
+    let exceptional = fx.bcx.ins().bor(tiny, huge);
+    let direct = fx.bcx.ins().fmul(d, factor);
+    let check = fx.bcx.create_block();
+    let header = fx.bcx.create_block();
+    let finish = fx.bcx.create_block();
+    let join = fx.bcx.create_block();
+    let result = fx.bcx.append_block_param(join, ty);
+    fx.bcx.ins().brif(exceptional, check, &[], join, &[direct.into()]);
+
+    fx.bcx.switch_to_block(check);
+    let integer = fx.bcx.ins().fcvt_to_sint_sat(types::I32, n);
+    let rounded = fx.bcx.ins().fcvt_from_sint(ty, integer);
+    let exact = fx.bcx.ins().fcmp(FloatCC::Equal, rounded, n);
+    let offset = fx.bcx.ins().iadd_imm_s(integer, 16);
+    let small = fx.bcx.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, offset, 32);
+    let integral = fx.bcx.ins().band(small, exact);
+    // n=0 has a disabled edge, n=1 has a constant unit derivative.
+    let needs_power = fx.bcx.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, integer, 1);
+    let retry = fx.bcx.ins().band(integral, needs_power);
+    let remaining = fx.bcx.ins().iadd_imm_s(integer, -1);
+    let reciprocal = fx.bcx.ins().icmp_imm_s(IntCC::SignedLessThan, remaining, 0);
+    let count = fx.bcx.ins().iabs(remaining);
+    let left = fx.bcx.append_block_param(header, types::I32);
+    let seed = fx.bcx.append_block_param(header, ty);
+    // Scale the seed first to keep the final operation from magnifying
+    // subnormal rounding, unless this product would itself overflow.
+    let scaled = fx.bcx.ins().fmul(d, n);
+    let absolute = fx.bcx.ins().fabs(scaled);
+    let early = fx.bcx.ins().fcmp(FloatCC::LessThan, absolute, infinity);
+    let start = fx.bcx.ins().select(early, scaled, d);
+    fx.bcx.ins().brif(retry, header, &[count.into(), start.into()], join, &[direct.into()]);
+
+    fx.bcx.switch_to_block(header);
+    let product = fx.bcx.ins().fmul(seed, x);
+    let quotient = fx.bcx.ins().fdiv(seed, x);
+    let next = fx.bcx.ins().select(reciprocal, quotient, product);
+    let rest = fx.bcx.ins().iadd_imm_s(left, -1);
+    let more = fx.bcx.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, left, 1);
+    fx.bcx.ins().brif(more, header, &[rest.into(), next.into()], finish, &[]);
+    fx.bcx.switch_to_block(finish);
+    let late = fx.bcx.ins().fmul(next, n);
+    let answer = fx.bcx.ins().select(early, next, late);
+    fx.bcx.ins().jump(join, &[answer.into()]);
+    fx.bcx.switch_to_block(join);
+    result
+}
+
 // Keep the exponent integral throughout the power evaluation. Converting
 // to f32 first would lose the parity of odd exponents above 2^24.
 fn power(
@@ -1355,7 +1419,7 @@ fn power(
     let factor = fx.bcx.ins().fmul(scale, previous);
     let bits = fx.bcx.ins().iconst(int, 0);
     let zero = codegen_bitcast(fx, ty, bits);
-    graph.record(y, x.edge(Weight::Power { factor, nonzero, zero }), None, None)
+    graph.record(y, x.edge(Weight::Power { factor, nonzero, zero, base: Some((x.0, scale)) }), None, None)
 }
 
 // Some std float methods expand to foreign functions instead of
@@ -1507,7 +1571,7 @@ fn math(
             let ratio = fx.bcx.ins().fdiv(y, divisor);
             let scale = fx.bcx.ins().select(use_ratio, ratio, previous);
             let factor = fx.bcx.ins().fmul(n.0, scale);
-            (index, Power { factor, nonzero, zero })
+            (index, Power { factor, nonzero, zero, base: Some((x.0, n.0)) })
         });
         let exponent = n.1.map(|index| {
             // The function is constant in the exponent for 1^n and for
@@ -1521,7 +1585,7 @@ fn math(
             let safe = fx.bcx.ins().select(nonzero, x.0, one);
             let log = fx.lib_call(if single { "logf" } else { "log" }, vec![abi], vec![abi], &[safe])[0];
             let factor = fx.bcx.ins().fmul(y, log);
-            (index, Power { factor, nonzero, zero })
+            (index, Power { factor, nonzero, zero, base: None })
         });
         return Some(graph.record(y, base, exponent, None));
     }
@@ -1621,17 +1685,16 @@ fn math(
             let denominator = fx.bcx.ins().fadd(one, square);
             (SquaredProduct(fx.bcx.ins().fdiv(twice, denominator)), None)
         }
-        "sinh" => (Product(call(fx, "coshf", "cosh")), None),
-        "cosh" => (Product(call(fx, "sinhf", "sinh")), None),
         "log1p" => {
             let one = constant(fx, 1.);
             (Unit, Some(fx.bcx.ins().fadd(one, x.0)))
         }
-        "exp" | "exp2" | "expm1" => {
+        "exp" | "exp2" | "expm1" | "sinh" | "cosh" => {
             // A standalone exponential can underflow or overflow even when
             // the seeded derivative is finite. Apply four quarter powers
             // on those paths, retaining the original rounding elsewhere.
             let binary = name == "exp2";
+            let hyperbolic = matches!(name, "sinh" | "cosh");
             let symbol = match (binary, single) {
                 (true, true) => "exp2f", (true, false) => "exp2",
                 (false, true) => "expf", (false, false) => "exp",
@@ -1662,13 +1725,24 @@ fn math(
                 let argument = fx.bcx.ins().select(split, scaled, x.0);
                 fx.lib_call(symbol, vec![abi], vec![abi], &[argument])[0]
             } else {
-                // Reuse the primal; only the extreme path needs another call.
+                // Reuse the primal for exp and exp2. For sinh and cosh,
+                // emit exactly one derivative libcall on either path.
                 let slow = fx.bcx.create_block();
                 let join = fx.bcx.create_block();
                 let value = fx.bcx.append_block_param(join, abi.value_type);
-                fx.bcx.ins().brif(split, slow, &[], join, &[y.into()]);
+                if hyperbolic {
+                    let ordinary = fx.bcx.create_block();
+                    fx.bcx.ins().brif(split, slow, &[], ordinary, &[]);
+                    fx.bcx.switch_to_block(ordinary);
+                    let derivative = if name == "sinh" { call(fx, "coshf", "cosh") }
+                        else { call(fx, "sinhf", "sinh") };
+                    fx.bcx.ins().jump(join, &[derivative.into()]);
+                } else {
+                    fx.bcx.ins().brif(split, slow, &[], join, &[y.into()]);
+                }
                 fx.bcx.switch_to_block(slow);
                 let argument = quarter(fx);
+                let argument = if hyperbolic { fx.bcx.ins().fabs(argument) } else { argument };
                 let scaled = fx.lib_call(symbol, vec![abi], vec![abi], &[argument])[0];
                 fx.bcx.ins().jump(join, &[scaled.into()]);
                 fx.bcx.switch_to_block(join);
@@ -1679,6 +1753,15 @@ fn math(
             let first = if binary {
                 let factor = constant(fx, std::f64::consts::LN_2);
                 fx.bcx.ins().fmul(first, factor)
+            } else if hyperbolic {
+                // At these thresholds exp(-2*abs(x)) is below half an
+                // ulp of 1. Only the first quarter power carries the 1/2
+                // and, for the derivative of cosh, the sign of x.
+                let half = constant(fx, 0.5);
+                let factor = fx.bcx.ins().fmul(first, half);
+                let signed = if name == "cosh" { fx.bcx.ins().fcopysign(factor, x.0) }
+                    else { factor };
+                fx.bcx.ins().select(split, signed, first)
             } else { first };
             (Exponential { first, repeat }, None)
         }
