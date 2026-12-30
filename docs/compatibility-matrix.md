@@ -642,10 +642,27 @@ The COFF section probes compare short and long function section names
 on x86-64 and AArch64 Windows MSVC. They include two functions in one
 section and a decorated x86-64 vectorcall entry. The PE frame test
 also links two vectorcall entries in a custom executable section.
-`tools/test-cross-objects.py` checks the section headers and executable
-flags for functions on x86-64 FreeBSD, RV64GC Linux and both x86-64 and
-AArch64 Darwin. These checks cover functions with `#[link_section]`.
-They do not establish support for custom TLS or static data sections.
+
+### Named sections and thread-local storage
+
+`tools/test-cross-objects.py` checks ELF section types, flags, initializer
+bytes and constructor relocations on x86-64 FreeBSD, RV64GC Linux and
+s390x Linux. The fixtures use `#[link_section]` for functions, zero-filled
+data, and initialized and zero-filled thread-local variables. The x86-64
+and AArch64 Darwin probes inspect the Mach-O sections and the relocation
+counts on two thread-local variable descriptors. The Windows MSVC and
+x86-64 UEFI probes distinguish zero-filled `.bss` from `.bss.x`, which
+holds ordinary initialized data in COFF.
+
+Run `python3 tools/test-aarch64-tls.py "$root/bin/rustc" "$plugin"`
+with Unicorn and the pinned llvm-tools installed. The test links Windows
+DLLs for ARM64 MSVC and GNU-LLVM and x64 MSVC and GNU. It emulates the
+thread environment block and switches the module's TLS block between
+calls. Each run resolves an initialized variable, a variable in a named
+`.tls$` subsection and a zero-initialized variable. The Windows ARM64
+implementation uses the thread environment block in X18 and the loader's
+`_tls_index`. Native Windows loader behavior and JIT execution remain
+unverified.
 
 ### Windows x64 frame recovery
 

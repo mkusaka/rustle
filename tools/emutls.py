@@ -78,7 +78,7 @@ replace("constant.rs", """    match module.declare_data(
     };
     match module.declare_data(symbol_name, linkage, definition_writable || emulated, tls && !emulated) {""")
 replace("constant.rs", "fx.bcx.ins().tls_value(fx.pointer_type, local_data_id)",
-        "rustle_tls_address(fx, local_data_id)", 2)
+        "rustle_tls_address(fx, data_id, local_data_id)", 2)
 anchor = "        module.define_data(data_id, &data).unwrap();"
 replace("constant.rs", anchor, """        if let TodoItem::Static(def_id) = todo_item
             && rustle_emutls(tcx) && tcx.is_thread_local_static(def_id)
@@ -182,4 +182,16 @@ replace("lib.rs", anchor, """    fn link(
         );
     }
 
+""" + anchor)
+
+# JITModule has no platform TLS section or loader-assigned module index.
+# Reject local TLS before declaring either the static or its accessor.
+anchor = "        super::predefine_mono_items(tcx, &mut jit_module, &mono_items);"
+replace("driver/jit.rs", anchor, """        if tcx.sess.target.is_like_windows
+            && tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+            && mono_items.iter().any(|(item, _)| matches!(item, MonoItem::Static(id)
+                if tcx.is_thread_local_static(*id)))
+        {
+            tcx.dcx().fatal("Windows ARM64 thread-local storage requires AOT code generation");
+        }
 """ + anchor)

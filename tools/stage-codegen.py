@@ -687,6 +687,24 @@ with (workspace / "Cargo.toml").open("a") as manifest:
     manifest.write('\n[patch.crates-io.cranelift-object]\npath = "../rustle-object-emitter"\n')
 
 f = "backend.rs"
+# Mach-O add_symbol_data/add_symbol_bss already create a TLV descriptor
+# when the symbol is TLS. Keep the requested section for its template.
+anchor = """            if decl.tls {
+                return Err(cranelift_module::ModuleError::Backend(anyhow::anyhow!("""
+replace(f, anchor, anchor.replace("if decl.tls {",
+    "if decl.tls && self.object.format() != BinaryFormat::MachO {"))
+anchor = """                section.to_string().into_bytes(),
+                if decl.writable {"""
+replace(f, anchor, """                section.to_string().into_bytes(),
+                if matches!(init, Init::Zeros { .. }) && self.object.format() == BinaryFormat::MachO {
+                    SectionKind::UninitializedData
+                } else if decl.writable {""")
+# Zero-fill sections start with S_ZEROFILL and must retain the more
+# specific requested S_THREAD_LOCAL_ZEROFILL flag on TLS templates.
+flags = "*flags" if obj["version"] == "0.135.0" else "flags.0"
+anchor = f"                    assert_eq!({flags}, 0);"
+replace(f, anchor, f"                    assert!(matches!(init, Init::Zeros {{ .. }}) || {flags} == 0);")
+
 replace(f, "pub struct ObjectModule {", "pub struct ObjectModule {\n    rustle_tls: Option<RustleTls>,")
 replace(f, "            isa: builder.isa,", "            rustle_tls: None,\n            isa: builder.isa,")
 # Named section selection must happen before appending bytes. The

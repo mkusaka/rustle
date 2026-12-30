@@ -152,7 +152,13 @@ pub static mut ENTRY: extern "C" fn() = start;
     assert len(found) == 6 and all(found.values()), (name, found)
 
 for name, cpu in (("x86_64-apple-darwin", "0700000103000000"), ("aarch64-apple-darwin", "0c00000100000000")):
-    obj = check(name, ("mach64", cpu, 1), source=matrix["SOURCE"] + b"""
+    obj = check(name, ("mach64", cpu, 1), source=b"#![feature(thread_local)]\n" + zero_base + b"""
+#[thread_local] #[unsafe(no_mangle)] #[unsafe(link_section="__DATA,__my_tls,thread_local_regular")]
+pub static mut TLS_VALUE: u64 = 7;
+#[thread_local] #[unsafe(no_mangle)] #[unsafe(link_section="__DATA,__my_tbss,thread_local_zerofill")]
+pub static mut TLS_ZERO: u64 = 0;
+#[unsafe(no_mangle)] #[unsafe(link_section="__DATA,__my_zero,zerofill")]
+pub static mut EMPTY: u64 = 0;
 #[unsafe(link_section="__TEXT,__rustle,regular,pure_instructions")] #[unsafe(no_mangle)]
 pub extern "C" fn section_word(x: u64) -> u64 { x }
 """)
@@ -165,13 +171,24 @@ pub extern "C" fn section_word(x: u64) -> u64 { x }
             sections, = struct.unpack_from("<I", obj, pos + 64)
             for index in range(sections):
                 addr = pos + 72 + index * 80
-                if obj.startswith(b"__rustle\0", addr):
-                    length, = struct.unpack_from("<Q", obj, addr + 40)
-                    flags, = struct.unpack_from("<I", obj, addr + 64)
+                section = obj[addr:addr+16].rstrip(b"\0")
+                length, data = struct.unpack_from("<QI", obj, addr + 40)
+                relocs, flags = struct.unpack_from("<II", obj, addr + 60)
+                if section == b"__rustle":
                     found.append(obj.startswith(b"__TEXT\0", addr + 16)
                                  and flags & 0x80000400 == 0x80000400 and length > 0)
+                elif section == b"__my_tls":
+                    found.append(flags & 255 == 17 and length == 8 and
+                                 obj[data:data+8] == struct.pack("<Q", 7))
+                elif section == b"__my_tbss":
+                    found.append(flags & 255 == 18 and length == 8 and data == 0)
+                elif section == b"__my_zero":
+                    found.append(flags & 255 == 1 and length == 8 and data == 0)
+                elif section == b"__thread_vars":
+                    # One bootstrap pointer and one template relocation per descriptor.
+                    found.append(flags & 255 == 19 and length == 48 and relocs == 4)
         pos += size
-    assert found == [True], (name, found)
+    assert len(found) == 5 and all(found), (name, found)
 
 
 def check_cfg(target, required, forbidden, *flags):

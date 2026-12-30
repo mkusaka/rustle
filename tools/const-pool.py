@@ -89,10 +89,23 @@ change("constant.rs", "        data.define(bytes.into_boxed_slice());", """
                 target_lexicon::BinaryFormat::Coff => name == ".bss",
                 target_lexicon::BinaryFormat::Elf =>
                     matches!(name, ".bss" | ".tbss") || name.starts_with(".bss.") || name.starts_with(".tbss."),
+                target_lexicon::BinaryFormat::Macho => matches!(
+                    name.split(',').nth(2), Some("zerofill" | "thread_local_zerofill")
+                ),
                 _ => false,
             }
         });
-        let zero = (bss || (section_name.is_none() && alloc.mutability.is_mut()))
+        // COFF has no uninitialized TLS section. The Windows loader
+        // copies template bytes, including all-zero initializers.
+        let coff_tls = module.isa().triple().binary_format == target_lexicon::BinaryFormat::Coff
+            && matches!(todo_item, TodoItem::Static(id) if tcx.is_thread_local_static(id));
+        if coff_tls && section_name.is_some_and(|name| {
+            let name = name.as_str();
+            name != ".tls" && !name.starts_with(".tls$")
+        }) {
+            tcx.dcx().fatal("Windows thread-local section must be .tls or a .tls$ subsection");
+        }
+        let zero = !coff_tls && (bss || (section_name.is_none() && alloc.mutability.is_mut()))
             && alloc.provenance().ptrs().iter().next().is_none() && bytes.iter().all(|b| *b == 0);
         if bss && !zero {
             tcx.dcx().fatal("nonzero initializer or relocation in a zero-fill section");
@@ -134,17 +147,24 @@ change("unwind_module.rs", "        self.module.define_data(data_id, data)", """
         if let Some(name) = data.custom_section.as_deref()
             && std::any::TypeId::of::<T>() == std::any::TypeId::of::<ObjectModule>()
             && self.module.target_config().pointer_bytes() == 8
-            && target.binary_format == target_lexicon::BinaryFormat::Elf
-            && (zero || tls || matches!(
-                name.strip_prefix('.').and_then(|x| x.split('.').next()),
-                Some("init_array" | "fini_array" | "preinit_array")
-            ))
+            && ((target.binary_format == target_lexicon::BinaryFormat::Coff && tls)
+                || (target.binary_format == target_lexicon::BinaryFormat::Elf
+                    && (zero || tls || matches!(
+                        name.strip_prefix('.').and_then(|x| x.split('.').next()),
+                        Some("init_array" | "fini_array" | "preinit_array")
+                    ))))
         {
             // Reserve the symbol without consuming any space in the default section.
             let mut placeholder = DataDescription::new();
-            placeholder.define_zeroinit(0);
+            let coff = target.binary_format == target_lexicon::BinaryFormat::Coff;
+            if coff {
+                placeholder.define(Vec::new().into_boxed_slice());
+            } else {
+                placeholder.define_zeroinit(0);
+            }
             self.module.define_data(data_id, &placeholder)?;
-            self.named_data.push((data_id, data.clone(), tls));
+            // A COFF .tls$ subsection carries ordinary DATA flags.
+            self.named_data.push((data_id, data.clone(), tls && !coff));
             return Ok(());
         }
         self.module.define_data(data_id, data)""")

@@ -29,7 +29,9 @@ replace(driver, "    let mut module = make_module(tcx, cgu_name.as_str());", """
     let named = crate::rustle_named_elf(tcx.sess)
         && !tcx.sess.opts.unstable_opts.function_sections.unwrap_or(tcx.sess.target.function_sections)
         && mono_items.iter().any(|(item, _)| matches!(item, MonoItem::Fn(instance)
-                if tcx.codegen_instance_attrs(instance.def).link_section.is_some()));
+                if !matches!(instance.def, rustc_middle::ty::InstanceKind::Shim(
+                    rustc_middle::ty::ShimKind::ThreadLocal(_)))
+                && tcx.codegen_instance_attrs(instance.def).link_section.is_some()));
     let mut module = make_module(tcx, cgu_name.as_str(), named);""")
 replace(driver, "        tcx.sess.opts.unstable_opts.function_sections.unwrap_or(default_function_sections),",
         "        named || tcx.sess.opts.unstable_opts.function_sections.unwrap_or(default_function_sections),")
@@ -39,7 +41,11 @@ replace(module, anchor, anchor + """
 replace(module, "gnu_retain: false,", "gnu_retain: false, function_sections: Default::default(),")
 anchor = "                if let Some(body) = crate::abi::wide_body(tcx, instance) {"
 replace(driver, anchor, """                let wide = crate::abi::wide_body(tcx, instance);
-                if let Some(section) = attrs.link_section {
+                // TLS accessors inherit the static's attributes, but its section holds data.
+                if let Some(section) = attrs.link_section
+                    && !matches!(instance.def, rustc_middle::ty::InstanceKind::Shim(
+                        rustc_middle::ty::ShimKind::ThreadLocal(_)))
+                {
                     let name = section.as_str();
                     if name.is_empty() || name.contains('\\0') {
                         tcx.dcx().fatal("invalid function section name");
