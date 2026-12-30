@@ -12,7 +12,7 @@ HEADER = """
 use core::autodiff::*;
 use std::hint::black_box;
 """
-POSITIVE = "#![feature(core_intrinsics, f16, f128, float_erf)]\n#![allow(internal_features)]\n" + HEADER + """
+POSITIVE = "#![feature(core_intrinsics, f16, f128, float_erf, float_minimum_maximum)]\n#![allow(internal_features)]\n" + HEADER + """
 // Exercise the empty and Const-only signatures in tests/pretty/autodiff.
 // An observable counter detects both omitted and duplicated primal calls.
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -457,6 +457,132 @@ fn end_power(x: f64, n: f64) -> f64 { x.powf(n) }
 
 #[autodiff_reverse(rend_power, Active, Const, Active)]
 fn reverse_end_power(x: f32, n: f32) -> f32 { x.powf(n) }
+
+#[autodiff_forward(jroot_then_narrow, Dual, Dual)]
+#[autodiff_reverse(rroot_then_narrow, Active, Active)]
+fn root_then_narrow(x: f64) -> f32 { x.sqrt() as f32 }
+
+#[inline(never)]
+fn negative32(x: f32) -> bool { x < 0. }
+
+#[inline(never)]
+fn abs_square32(x: f32) -> f32 {
+    if negative32(x) { -x } else { x * x }
+}
+
+#[autodiff_forward(jnested_widths, Dual, Dual, Dual)]
+#[autodiff_reverse(rnested_widths, Active, Active, Active)]
+fn nested_widths(x: f32, y: f64) -> f64 {
+    (abs_square32(x) as f64) * y.sqrt()
+}
+
+#[autodiff_forward(jwide_sign, Dual, Dual, Dual)]
+#[autodiff_reverse(rwide_sign, Active, Active, Active)]
+fn wide_sign(x: f32, y: f64) -> f64 {
+    if x.is_sign_negative() { y } else { x as f64 }
+}
+
+#[autodiff_forward(jnarrow_bits, Dual, Dual, Dual)]
+#[autodiff_reverse(rnarrow_bits, Active, Active, Active)]
+fn narrow_bits(x: f64, y: f32) -> f32 {
+    if x.to_bits() >> 63 == 1 { y } else { x as f32 }
+}
+
+#[inline(never)]
+fn narrow_value(x: f64) -> f32 { x as f32 }
+
+#[inline(never)]
+fn nested_shift(x: f32, y: f64) -> f64 {
+    if x < 0. { -y } else { (x + narrow_value(y)) as f64 }
+}
+
+#[autodiff_forward(jhelper_narrow, Dual, Dual)]
+#[autodiff_reverse(rhelper_narrow, Active, Active)]
+fn helper_narrow(x: f64) -> f32 { narrow_value(x) }
+
+#[autodiff_forward(jhelper_shift, Dual, Dual, Dual)]
+#[autodiff_reverse(rhelper_shift, Active, Active, Active)]
+fn helper_shift(x: f32, y: f64) -> f64 { nested_shift(x, y) * 2. }
+
+#[inline(never)]
+fn convert_branch<const FLIP: bool>(x: f64, y: f32) -> f32 {
+    let v = if x < 0. { -x as f32 } else { y * y };
+    if FLIP { -v } else { v }
+}
+#[inline(never)]
+fn fold_widths(x: f32, y: f64) -> f64 {
+    let a = convert_branch::<true>(y, x);
+    let b = convert_branch::<false>(y, x);
+    (b - a) as f64
+}
+#[autodiff_forward(jfold_widths, Dual, Dual, Dual)]
+#[autodiff_reverse(rfold_widths, Active, Active, Active)]
+fn nested_width_calls(x: f32, y: f64) -> f64 { fold_widths(x, y) + 1. }
+
+#[autodiff_forward(jieee_min, Dual, Dual, Dual)]
+#[autodiff_reverse(rieee_min, Active, Active, Active)]
+fn ieee_min(x: f32, y: f32) -> f32 { x.minimum(y) }
+
+#[autodiff_forward(jieee_max, Dual, Dual, Dual)]
+#[autodiff_reverse(rieee_max, Active, Active, Active)]
+fn ieee_max(x: f64, y: f64) -> f64 { x.maximum(y) }
+
+#[autodiff_forward(jatanh64, Dual, Dual)]
+#[autodiff_reverse(ratanh64, Active, Active)]
+fn hyperbolic_inverse(x: f64) -> f64 { x.atanh() }
+
+#[autodiff_forward(jatanh32, Dual, Dual)]
+#[autodiff_reverse(ratanh32, Active, Active)]
+fn small_hyperbolic_inverse(x: f32) -> f32 { x.atanh() }
+
+// A same-named user expression still differentiates its own operations.
+#[inline(never)]
+fn atanh(x: f64) -> f64 { 0.5 * (2. * x / (1. - x)).ln_1p() }
+
+#[autodiff_forward(jexplicit_ratio, Dual, Dual)]
+fn explicit_ratio(x: f64) -> f64 { atanh(x) }
+
+macro_rules! extrema_grid {
+    ($name:ident, $ty:ident) => {
+        mod $name {
+            use super::{autodiff_forward, autodiff_reverse, black_box};
+            #[autodiff_forward(jlow, Dual, Dual, Dual)]
+            #[autodiff_reverse(rlow, Active, Active, Active)]
+            fn low(x: $ty, y: $ty) -> $ty { x.minimum(y) }
+
+            #[autodiff_forward(jhigh, Dual, Dual, Dual)]
+            #[autodiff_reverse(rhigh, Active, Active, Active)]
+            fn high(x: $ty, y: $ty) -> $ty { x.maximum(y) }
+
+            pub fn run() {
+                let values = [$ty::NEG_INFINITY, -1., -0., 0., 1., $ty::INFINITY, $ty::NAN, -$ty::NAN];
+                for x in values.map(black_box) {
+                    for y in values {
+                        for high in [false, true] {
+                            let (v, d) = if high { jhigh(x, 2., y, -3.) } else { jlow(x, 2., y, -3.) };
+                            let (p, dx, dy) = if high { rhigh(x, y, 5.) } else { rlow(x, y, 5.) };
+                            let right = y.is_nan() || (!x.is_nan() && if high {
+                                x.total_cmp(&y).is_le()
+                            } else {
+                                x.total_cmp(&y).is_ge()
+                            });
+                            let expected = if right { y } else { x };
+                            if expected.is_nan() {
+                                assert!(v.is_nan() && p.is_nan());
+                            } else {
+                                assert_eq!(v.to_bits(), expected.to_bits());
+                                assert_eq!(p.to_bits(), expected.to_bits());
+                            }
+                            assert_eq!((d, dx, dy), if right { (-3., 0., 5.) } else { (2., 5., 0.) });
+                        }
+                    }
+                }
+            }
+        }
+    };
+}
+extrema_grid!(extrema32, f32);
+extrema_grid!(extrema64, f64);
 
 // A reverse void-return wrapper seeds the last stored value from d_out.
 #[autodiff_reverse(dstore, Duplicated, Duplicated)]
@@ -2603,6 +2729,73 @@ fn main() {
         assert_eq!(rend_power(f32::INFINITY, -n, 1.).1.to_bits(), (-0f32).to_bits());
         assert!(rend_power(f32::NAN, n, 1.).1.is_nan());
     }
+    {
+        assert_eq!(jroot_then_narrow(black_box(4.), 8.), (2., 2.));
+        assert_eq!(rroot_then_narrow(4., 8.), (2., 2.));
+        assert_eq!(rroot_then_narrow(4., -0.).1.to_bits(), (-0f64).to_bits());
+        assert_eq!(jnested_widths(3., 1., 4., 4.), (18., 21.));
+        assert_eq!(rnested_widths(3., 4., 4.), (18., 48., 9.));
+        assert_eq!(jnested_widths(-3., 1., 4., 4.), (6., 1.));
+        assert_eq!(rnested_widths(-3., 4., 4.), (6., -8., 3.));
+    }
+    {
+        let negative_nan = black_box(f32::from_bits(0xffc0_0001));
+        assert_eq!(jwide_sign(negative_nan, f32::NAN, 3., 5.), (3., 5.));
+        assert_eq!(rwide_sign(-0., 3., 4.), (3., 0., 4.));
+        assert_eq!(rwide_sign(0., 3., 4.), (0., 4., 0.));
+        assert_eq!(jnarrow_bits(-0., f64::NAN, 3., 5.), (3., 5.));
+        assert_eq!(rnarrow_bits(f64::NEG_INFINITY, 3., 4.), (3., 0., 4.));
+        assert_eq!(rnarrow_bits(4., 3., 4.), (4., 4., 0.));
+    }
+    {
+        let x = black_box(3.);
+        assert_eq!(jhelper_narrow(x, 4.), (3., 4.));
+        assert_eq!(rhelper_narrow(x, -0.).1.to_bits(), (-0f64).to_bits());
+        assert_eq!(jhelper_shift(2., 1., x, 4.), (10., 10.));
+        assert_eq!(rhelper_shift(2., x, 3.), (10., 6., 6.));
+        assert_eq!(jhelper_shift(-2., f32::NAN, x, 4.), (-6., -8.));
+        assert_eq!(rhelper_shift(-2., x, 3.), (-6., 0., -6.));
+    }
+    {
+        let x = black_box(3f32);
+        assert_eq!(jfold_widths(x, 2., f64::NAN, f64::NAN), (19., 24.));
+        assert_eq!(rfold_widths(x, f64::NAN, -2.), (19., -24., 0.));
+        assert_eq!(jfold_widths(f32::NAN, f32::NAN, -4., 2.), (9., -4.));
+        assert_eq!(rfold_widths(f32::NAN, -4., 3.), (9., 0., -6.));
+    }
+    {
+        let (v, dx, dy) = rieee_min(black_box(-0.), 0., 3.);
+        assert_eq!((v.to_bits(), dx, dy), ((-0f32).to_bits(), 3., 0.));
+        assert_eq!(jieee_min(0., f32::INFINITY, -0., -5.).1, -5.);
+        let (v, dx, dy) = rieee_max(black_box(0.), -0., 3.);
+        assert_eq!((v.to_bits(), dx, dy), (0, 3., 0.));
+        assert_eq!(jieee_max(-0., f64::NAN, 0., -5.).1, -5.);
+        assert_eq!(rieee_max(3., 3., 2.), (3., 0., 2.));
+        assert_eq!(rieee_min(-1., 4., -3.), (-1., -3., 0.));
+        let (v, d) = jieee_min(f32::NAN, 5., 1., f32::INFINITY);
+        assert!(v.is_nan() && d == 5.);
+        let (v, dx, dy) = rieee_max(1., f64::NAN, 7.);
+        assert!(v.is_nan() && (dx, dy) == (0., 7.));
+        assert_eq!(jieee_max(f64::NAN, 2., f64::NAN, 5.).1, 5.);
+    }
+    {
+        let x = black_box((-1f64).next_up());
+        let expected = 1. / ((1. - x) * (1. + x));
+        assert_eq!(jatanh64(x, 1.), (x.atanh(), expected));
+        assert_eq!(ratanh64(x, -1.), (x.atanh(), -expected));
+        assert_eq!(jexplicit_ratio(x, 1.).1, expected / 2.);
+        assert_eq!(jatanh64(1., 1.).1, f64::INFINITY);
+        assert_eq!(ratanh64(-1., -1.).1, f64::NEG_INFINITY);
+        assert!(jatanh64(1.5, 1.).1.is_nan());
+        assert!(ratanh64(-1.5, 1.).1.is_nan());
+        let x = black_box((-1f32).next_up());
+        let expected = 1. / ((1. - x) * (1. + x));
+        assert_eq!(jatanh32(x, 1.), (x.atanh(), expected));
+        assert_eq!(ratanh32(x, 1.), (x.atanh(), expected));
+        assert_eq!(ratanh32(-0., -0.).1.to_bits(), (-0f32).to_bits());
+    }
+    extrema32::run();
+    extrema64::run();
     assert_eq!(dmut_input(&mut primal, &mut direction), -12.);
     assert_eq!((primal, direction), (3., -2.));
     let vector = black_box([1., 2., 3.]);
@@ -3037,6 +3230,60 @@ fn repeat(x: f64, mut n: usize) -> f64 {
 #[autodiff_forward(df, Dual, Const, Dual)]
 fn f(x: f32, n: usize) -> f64 { repeat(x as f64, n) }
 fn main() { black_box(df(black_box(2.), 1., black_box(2))); }
+"""
+
+MIXED_NESTED_FOREIGN = HEADER + """
+unsafe extern "C" {
+    #[link_name = "fabs"]
+    fn sqrt(x: f64) -> f64;
+}
+#[inline(never)]
+fn narrow(x: f64) -> f32 { unsafe { sqrt(x) as f32 } }
+#[inline(never)]
+fn transform(x: f32) -> f64 { narrow(x as f64) as f64 }
+#[autodiff_forward(df, Dual, Dual)]
+fn f(x: f32) -> f64 { transform(x) }
+fn main() { black_box(df(black_box(2.), 1.)); }
+"""
+
+MIXED_NESTED_WRITE = HEADER + """
+use std::sync::atomic::{AtomicUsize, Ordering};
+static COUNT: AtomicUsize = AtomicUsize::new(0);
+#[inline(never)]
+fn narrow(x: f64) -> f32 {
+    COUNT.fetch_add(1, Ordering::Relaxed);
+    x as f32
+}
+#[inline(never)]
+fn transform(x: f32) -> f64 { narrow(x as f64) as f64 }
+#[autodiff_reverse(df, Active, Active)]
+fn f(x: f32) -> f64 { transform(x) }
+fn main() { black_box(df(black_box(2.), 1.)); }
+"""
+
+MIXED_NESTED_MISMATCH = HEADER + """
+#[inline(never)]
+fn first(x: f64) -> f32 { x as f32 }
+#[inline(never)]
+fn second(x: f64) -> f32 { (x * x) as f32 }
+#[inline(never)]
+fn transform(x: f32, choose: bool) -> f64 {
+    let p: fn(f64) -> f32 = if choose { first } else { second };
+    p(x as f64) as f64
+}
+#[autodiff_forward(df, Dual, Const, Dual)]
+fn f(x: f32, choose: bool) -> f64 { transform(x, choose) }
+fn main() { black_box(df(black_box(2.), 1., black_box(true))); }
+"""
+
+MIXED_NESTED_RECURSION = HEADER + """
+#[inline(never)]
+fn narrow(x: f64) -> f32 { if x < 0. { x as f32 } else { transform(x as f32) as f32 + 1. } }
+#[inline(never)]
+fn transform(x: f32) -> f64 { narrow(x as f64 - 1.) as f64 }
+#[autodiff_forward(df, Dual, Dual)]
+fn f(x: f32) -> f64 { transform(x) }
+fn main() { black_box(df(black_box(2.), 1.)); }
 """
 
 FOREIGN_TANH = HEADER + """
@@ -3777,6 +4024,10 @@ fn memcpy_pullback() {
                              ("custom sin_cos", CUSTOM_SIN_COS),
                              ("foreign cbrt", FOREIGN_CBRT),
                              ("foreign tanh", FOREIGN_TANH),
+                             ("nested foreign call", MIXED_NESTED_FOREIGN),
+                             ("nested atomic write", MIXED_NESTED_WRITE),
+                             ("nested dynamic dispatch", MIXED_NESTED_MISMATCH),
+                             ("nested recursion", MIXED_NESTED_RECURSION),
                              ("mixed foreign sqrt", MIXED_FOREIGN_SQRT),
                              ("mixed mutable reference", MIXED_MUTABLE),
                              ("mixed loop", MIXED_CYCLIC),

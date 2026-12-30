@@ -184,6 +184,7 @@ for `catch_unwind` and cleanup during panic.
 | GNU mcount, stack protection, stack sizes, patchable entries | Supported on [matching staged compilers](../README.md#validation-and-profiling). The CLI checks each capability before codegen. |
 | Cargo thin or fat LTO | [Native CLIF leaf inlining](#native-clif-lto) on matching staged backends |
 | OpenMP host launches | [Test mode](#openmp-test-mode) with a matching staged compiler and a caller-provided runtime |
+| ThreadSanitizer | [Explicit system libtsan and rebuilt std](#optional-thread-checks) on x86-64 GNU/Linux |
 | AddressSanitizer | [Experimental outlined access checks](#optional-address-checks) with GNU libasan |
 | LeakSanitizer | [Optional GCC runtime](#optional-system-leaksanitizer) on x86-64 GNU/Linux |
 | Native function tracing | [Entry, return and tail events](#native-function-tracing) on matching staged compilers |
@@ -354,6 +355,10 @@ to turn off hyperlinks in CI logs.
 
 To run tests serially, use
 `cargo rustle test --config 'env.RUST_TEST_THREADS="1"'`.
+For programs using Rayon's default pool, use
+`cargo rustle run --config 'env.RAYON_NUM_THREADS="2"'` to select two
+worker threads. Set it to `"0"` for automatic selection. This is independent
+of Cargo's parallel build jobs and the libtest thread count.
 The `env` overrides also support `RUST_TEST_NOCAPTURE` (`"0"` or `"1"`),
 `RUST_BACKTRACE` and `RUST_LIB_BACKTRACE` (`"0"`, `"1"` or `"full"`).
 Use `NO_COLOR`, `CLICOLOR` and `CLICOLOR_FORCE` (`""`, `"0"` or `"1"`) to
@@ -375,8 +380,20 @@ These flag settings also accept lint levels such as `-Dwarnings`, `-A unused`,
 `--warn=rust-2018-idioms` and `--deny=rustdoc::broken_intra_doc_links`.
 For example, `cargo rustle check --config 'build.rustflags=["-Dwarnings"]'`
 makes warnings fail the check. To limit the maximum lint level, use
-`--cap-lints` with `allow`, `warn`, `deny` or `forbid`. Backend, linker and
-codegen options remain outside this subset.
+`--cap-lints` with `allow`, `warn`, `deny` or `forbid`.
+
+For a build tuned to the current machine, use
+`cargo rustle test --config 'build.rustflags=["-Ctarget-cpu=native"]'`.
+Use the same setting in `build.rustdocflags` for doctests. To select
+individual features on a compatible machine, use a target-specific setting
+such as `target.x86_64-unknown-linux-gnu.rustflags=["-Ctarget-feature=+sse4.2"]`.
+The backend checks the selected CPU and features. The resulting binary may
+require a newer CPU than the default target.
+
+For profiling, use
+`build.rustflags=["-Cforce-frame-pointers=yes","-Cforce-unwind-tables=yes"]`.
+These options also work in `build.rustdocflags` and in target-specific flags.
+Other codegen options, backend selectors and linker flags remain outside this subset.
 
 For reproducible source paths, use `--remap-path-prefix=FROM=TO`. For
 example, `build.rustflags=["--remap-path-prefix=src=project","--remap-path-scope=diagnostics"]`
@@ -857,8 +874,10 @@ computed from the input, even when the primal has rounded to 0 or 1.
 It also supports `hypot`, `atan2`, `atan`, `asin`, `acos`, `asinh`, `acosh`,
 `tan`, `tanh`, `sinh`, `cosh`, `ln_1p` and `exp_m1` for `f32` and
 `f64` when they lower to the standard library's C math declarations. User-defined
-foreign declarations with the same names remain unsupported. The derivatives of
-`tanh` and `exp_m1` use the input to preserve gradients when the result rounds
+foreign declarations with the same names remain unsupported. For the standard library's `atanh` implementation
+using `ln_1p`, the derivative divides by `(1 - x) * (1 + x)` to avoid
+cancellation near −1. It yields NaN outside the real domain.
+The derivatives of `tanh` and `exp_m1` use the input to preserve gradients when the result rounds
 to 1 or −1. For divisions with a literal +1 or −1 numerator, the
 derivative divides the seed twice so an overflowing reciprocal can still
 have a finite seeded derivative. With other inactive numerators and
@@ -878,6 +897,9 @@ loses a small coordinate, the backend can scale the seed instead. At the origin 
 partials are undefined and yield NaN.
 `min` and `max` route the derivative to the chosen input. Equal values
 select the second argument. A single NaN selects the other argument.
+The IEEE `minimum` and `maximum` methods instead propagate a NaN and
+route the derivative to that input. They order −0 below +0. Identical
+values and pairs of NaNs use the second input.
 For `x.powf(n)` the base derivative uses `n * x.powf(n - 1)`.
 For integral exponents from −16 through 16, `powi` and `powf` apply the
 base factors directly to the seed if the ordinary coefficient is zero,
@@ -1019,8 +1041,10 @@ A scalar function without loops can mix `f32` and `f64` inputs,
 use explicit casts in either direction and branch on booleans, integer
 controls or float comparisons. Integer casts and checked arithmetic
 follow the operand types, including conversions through a narrower float.
-Scalar helpers and math intrinsics may be called at the result width
-when their float arguments and return type all have that width.
+Scalar helpers and math intrinsics can use either width. An acyclic
+scalar helper with available MIR can accept different input and result
+widths and cast inside the function. Intrinsics still use a single width. Predicates and `to_bits` use the type of
+their float argument regardless of the enclosing function's result.
 Mixed widths do not extend to mutable float references or loop helpers.
 User-defined foreign declarations remain unsupported even when they
 have the name of a standard math function. Only the selected branch contributes a derivative. This includes shared scalar
@@ -1255,6 +1279,26 @@ runtime libraries and check byte-for-byte registration after replacing the
 image. They do not exercise GPU execution. Host mode requires dynamic linking
 and supports link output with optional dep-info. The Cargo wrappers reject
 PTX assembly, `HostMetadata`, `Device` and combinations of modes.
+
+## Optional thread checks
+
+With the pinned nightly, rust-src and a backend advertising
+`(rustle-tsan-access-v1)`, rebuild the target standard library using the
+same sanitizer and panic settings as the binary. The example requires
+GCC's shared libtsan and an x86-64 GNU/Linux host with compatible shadow
+memory mappings. This optional runtime is outside the LLVM-free bootstrap.
+
+```sh
+flags='-Cpanic=abort -Zsanitizer=thread -Zunstable-options -Crelocation-model=static -Clink-arg=-no-pie'
+flags="$flags -Zexternal-clangrt -Zpre-link-arg=-Wl,--push-state,--no-as-needed,-l:libtsan.so,--pop-state"
+RUSTLE_ENGINE=cranelift RUSTLE_CLIF_ONLY=1 CARGO_PROFILE_DEV_PANIC=abort RUSTFLAGS="$flags" \
+    cargo rustle run -Zbuild-std --target x86_64-unknown-linux-gnu
+```
+
+The launchers require explicit linkage and the exact backend marker.
+Instrumentation covers explicit memory operations and selected atomic
+intrinsics. It cannot see memory references inside assembly. See the
+[compatibility matrix](compatibility-matrix.md) for other limits.
 
 ## Optional address checks
 

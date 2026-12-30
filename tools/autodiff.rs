@@ -558,6 +558,54 @@ fn reciprocal_weight<'tcx>(
     })
 }
 
+// The pinned standard library uses 0.5 * ln_1p(2*x/(1-x)). Near
+// -1, rounding the inner ratio loses half of the derivative. Preserve
+// its primal instructions, but connect the final multiplication to x
+// with the equivalent derivative 1/((1-x)*(1+x)). Only recognize the
+// actual std method, including its inlined MIR, and this graph shape.
+fn atanh_scale<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>, mut scope: mir::SourceScope,
+    graph: &mut Graph, active: Option<DefId>, ty: Ty<'tcx>, op: &Operand<'tcx>, half: Value, log: ScalarValue,
+) -> Option<ScalarValue> {
+    use Weight::*;
+    let tcx = fx.tcx;
+    if !native_float(ty) { return None; }
+    let literal = op.constant()?;
+    let [Some((ratio, Unit)), None] = graph.0[log.1?].parents else { return None };
+    let [Some((top, Unit)), Some((bottom, JointDivisor { numerator, divisor, .. }))]
+        = graph.0[ratio].parents else { return None };
+    let [None, Some((input, Product(_)))] = graph.0[top].parents else { return None };
+    let [None, Some((other, Neg))] = graph.0[bottom].parents else { return None };
+    if input != other { return None; }
+    let method = loop {
+        let data = &body.source_scopes[scope];
+        if let Some((instance, _)) = data.inlined { break instance.def_id(); }
+        let Some(parent) = data.parent_scope else { break active? };
+        scope = parent;
+    };
+    if method.is_local() || tcx.lang_items().start_fn()?.krate != method.krate
+        || tcx.crate_name(method.krate).as_str() != "std" || tcx.opt_item_name(method)?.as_str() != "atanh"
+    {
+        return None;
+    }
+    let owner = tcx.inherent_impl_of_assoc(method)?;
+    if tcx.type_of(owner).instantiate_identity().skip_norm_wip() != ty { return None; }
+    let single = ty == tcx.types.f32;
+    let scalar = crate::constant::eval_mir_constant(fx, literal).0.try_to_scalar_int()?;
+    let expected = if single { 0.5f32.to_bits() as u128 } else { 0.5f64.to_bits() as u128 };
+    if scalar.to_uint(scalar.size()) != expected { return None; }
+    let one = fx.bcx.ins().fadd(half, half);
+    let x = fx.bcx.ins().fmul(half, numerator);
+    let plus = fx.bcx.ins().fadd(one, x);
+    let denominator = fx.bcx.ins().fmul(divisor, plus);
+    let zero = fx.bcx.ins().fsub(one, one);
+    let outside = fx.bcx.ins().fcmp(FloatCC::LessThan, denominator, zero);
+    let nan = if single { fx.bcx.ins().f32const(f32::NAN) } else { fx.bcx.ins().f64const(f64::NAN) };
+    let denominator = fx.bcx.ins().select(outside, nan, denominator);
+    let y = fx.bcx.ins().fmul(half, log.0);
+    Some(graph.record(y, Some((input, Unit)), None, Some(denominator)))
+}
+
 fn binary(
     fx: &mut FunctionCx<'_, '_, '_>, graph: &mut Graph, op: BinOp, a: ScalarValue, b: ScalarValue,
 ) -> Option<ScalarValue> {
@@ -1991,6 +2039,26 @@ fn math(
             graph.record(y, a.edge(weight(dv, b.0)), b.edge(weight(negative, coordinate)), None)
         });
     }
+    if let [a, b] = args && matches!(name, "minimumf32" | "minimumf64" | "maximumf32" | "maximumf64") {
+        // IEEE minimum and maximum propagate NaNs and order -0 below
+        // +0. Compare the returned bits so opposite zeros are distinct.
+        // NaN payloads may change, so handle an incoming NaN explicitly.
+        let value = if matches!(name, "minimumf32" | "minimumf64") {
+            fx.bcx.ins().fmin(a.0, b.0)
+        } else {
+            fx.bcx.ins().fmax(a.0, b.0)
+        };
+        let bits = if single { types::I32 } else { types::I64 };
+        let result = codegen_bitcast(fx, bits, value);
+        let rhs = codegen_bitcast(fx, bits, b.0);
+        let same = fx.bcx.ins().icmp(IntCC::Equal, result, rhs);
+        let nan = fx.bcx.ins().fcmp(FloatCC::NotEqual, b.0, b.0);
+        let right = fx.bcx.ins().bor(same, nan);
+        let left = fx.bcx.ins().icmp_imm_u(IntCC::Equal, right, 0);
+        let zero = constant(fx, 0.);
+        return Some(graph.record(value, a.edge(Selected { enabled: left, zero }),
+                                 b.edge(Selected { enabled: right, zero }), None));
+    }
     let comparison = match name {
         "minimum_number_nsz_f32" | "minimum_number_nsz_f64" => Some(FloatCC::GreaterThanOrEqual),
         "maximum_number_nsz_f32" | "maximum_number_nsz_f64" => Some(FloatCC::LessThanOrEqual),
@@ -2344,6 +2412,8 @@ struct Pending<'a, 'tcx> {
 // continuation keeps the complete graph connected to the original inputs.
 #[derive(Clone)]
 struct Caller<'a, 'tcx> {
+    // Keep the callee's arithmetic width through branch suspension.
+    callee_ty: Ty<'tcx>,
     body: &'a Body<'tcx>,
     resume: BasicBlock,
     destination: Local,
@@ -2352,6 +2422,7 @@ struct Caller<'a, 'tcx> {
 }
 
 struct Call<'tcx> {
+    callee_ty: Ty<'tcx>,
     body: &'tcx Body<'tcx>,
     callee: DefId,
     arguments: Vec<ScalarValue>,
@@ -2373,8 +2444,8 @@ fn native_float(t: Ty<'_>) -> bool {
     matches!(*t.kind(), ty::Float(FloatTy::F32 | FloatTy::F64))
 }
 
-// Mixed widths are confined to an acyclic root body with discrete
-// control flow. Calls still have one width, that of the root result.
+// Mixed widths are confined to acyclic bodies with discrete control
+// flow. Nested mixed-width helpers only accept scalar parameters.
 fn mixed_float_body(body: &Body<'_>) -> bool {
     let result = body.local_decls[mir::RETURN_PLACE].ty;
     native_float(result)
@@ -2395,8 +2466,11 @@ fn mixed_float_body(body: &Body<'_>) -> bool {
             TerminatorKind::Assert { msg, .. } => counters::integer_assertion(msg),
             // block_effects checks the argument widths and actual callee
             // signature before admitting an intrinsic or scalar helper.
-            TerminatorKind::Call { destination, target: Some(_), .. } =>
-                destination.projection.is_empty() && body.local_decls[destination.local].ty == result,
+            TerminatorKind::Call { destination, target: Some(_), .. } => {
+                let ty = body.local_decls[destination.local].ty;
+                destination.projection.is_empty() && (native_float(ty)
+                    || matches!(*ty.kind(), ty::Bool | ty::Uint(UintTy::U32 | UintTy::U64)))
+            }
             _ => false,
         })
         && !rustc_data_structures::graph::is_cyclic(&body.basic_blocks)
@@ -2422,7 +2496,7 @@ fn block_effects<'tcx>(
     let fail = |why: &str| -> ! {
         tcx.dcx().span_fatal(span, format!("unsupported Rustle autodiff: {why}"))
     };
-    let mixed = expansion.active.len() == 1 && mixed_float_body(body);
+    let mixed = output.is_some() && integers.is_empty() && mixed_float_body(body);
     let fields = if expansion.active.len() == 1 && !expansion.ref_fields.is_empty() { expansion.ref_fields.as_slice() } else { &[] };
     let output_store = |place: &Place<'tcx>| {
         expansion.active.len() == 1 && expansion.destination == Some(place.local)
@@ -2637,7 +2711,11 @@ fn block_effects<'tcx>(
                         .unwrap_or_else(|| fail("expected a slice input"));
                     ptr.1
                 }
-                Rvalue::Cast(mir::CastKind::Transmute, x, _) if dst_ty == bit_ty(tcx, ty) && x.ty(body, tcx) == ty => {
+                Rvalue::Cast(mir::CastKind::Transmute, x, _)
+                    if (x.ty(body, tcx) == ty || (mixed && native_float(x.ty(body, tcx))))
+                        && dst_ty == bit_ty(tcx, x.ty(body, tcx)) =>
+                {
+                    let ty = x.ty(body, tcx);
                     let float = read(fx, body, locals, fields, &mut expansion.graph, x, ty)
                         .unwrap_or_else(|| fail("expected a scalar bitcast")).0;
                     codegen_bitcast(fx, if ty == tcx.types.f32 { types::I32 } else { types::I64 }, float)
@@ -2760,7 +2838,12 @@ fn block_effects<'tcx>(
             Rvalue::BinaryOp(op, operands) => {
                 let a = load(&operands.0);
                 let b = load(&operands.1);
-                if *op == BinOp::Div && let Some(weight) = reciprocal_weight(fx, &operands.0, ty, b.0) {
+                if *op == BinOp::Mul && let Some(result) = atanh_scale(
+                    fx, body, stmt.source_info.scope, &mut expansion.graph, expansion.active.last().copied(),
+                    ty, &operands.0, a.0, b,
+                ) {
+                    result
+                } else if *op == BinOp::Div && let Some(weight) = reciprocal_weight(fx, &operands.0, ty, b.0) {
                     let primal = arithmetic(fx, *op, a.0, b.0);
                     expansion.graph.record(primal, b.edge(weight), None, None)
                 } else {
@@ -2774,6 +2857,24 @@ fn block_effects<'tcx>(
     if let TerminatorKind::Call { func, args, destination, target: Some(next), .. } =
         &body.basic_blocks[block].terminator().kind
     {
+        // A mixed-width caller can cast before or after a scalar call.
+        // Use the call's destination width to check all its arguments.
+        let ty = if mixed {
+            let result = body.local_decls[destination.local].ty;
+            if native_float(result) {
+                result
+            } else {
+                // Predicates and to_bits have no float result. Recover
+                // the width from their receiver, then verify the ABI.
+                let input = args.first().map(|a| a.node.ty(body, tcx))
+                    .filter(|t| native_float(*t))
+                    .unwrap_or_else(|| fail("expected a float predicate argument"));
+                if result != tcx.types.bool && result != bit_ty(tcx, input) {
+                    fail("expected a matching predicate or bit pattern");
+                }
+                input
+            }
+        } else { ty };
         // A scalar helper can panic before producing its result. Make
         // earlier writes visible first, even if it is called in a loop.
         if let Some((place, value)) = pending_store(expansion, locals, output) {
@@ -2878,7 +2979,9 @@ fn block_effects<'tcx>(
                 if !p.projection.is_empty() {
                     fail("expected a shared scalar input");
                 }
-            } else if arg_ty != ty {
+            } else if arg_ty != ty && !(mixed && native_float(arg_ty)
+                && tcx.intrinsic(callee).is_none() && tcx.trait_of_assoc(callee).is_none())
+            {
                 fail("unsupported call argument");
             }
             read(fx, body, locals, fields, &mut expansion.graph, &arg.node, arg_ty).unwrap_or_else(|| fail("unsupported call argument"))
@@ -2937,6 +3040,7 @@ fn block_effects<'tcx>(
                 fail("expected a direct callee with available MIR");
             }
             let mir = tcx.optimized_mir(callee);
+            let caller = body;
             let body = if tcx.generics_of(callee).count() == 0 {
                 mir
             } else {
@@ -2952,8 +3056,21 @@ fn block_effects<'tcx>(
                 ).unwrap_or_else(|_| fail("could not specialize scalar helper"));
                 tcx.arena.alloc(resolved)
             };
+            // Check the specialized MIR rather than assuming a helper
+            // converts its arguments to the result type on entry.
+            if mixed && args.iter().any(|arg| {
+                let input = arg.node.ty(caller, tcx);
+                native_float(input) && input != ty
+            }) && (!mixed_float_body(body)
+                || body.local_decls[mir::RETURN_PLACE].ty != ty
+                || body.args_iter().zip(args.iter()).any(|(local, arg)| {
+                    body.local_decls[local].ty != arg.node.ty(caller, tcx)
+                }))
+            {
+                fail("expected a matching mixed scalar helper");
+            }
             return Some(Call {
-                callee, body,
+                callee_ty: ty, callee, body,
                 arguments: values,
                 destination: destination.local,
                 resume: *next,
@@ -3043,7 +3160,10 @@ fn enter<'tcx>(
     expansion.active.push(def);
     expansion.remaining -= 1;
     let stored = root && expansion.destination.is_some();
-    let mixed = root && mixed_float_body(body);
+    let mixed = mixed_float_body(body) && (root || body.args_iter().all(|arg| {
+        let input = body.local_decls[arg].ty;
+        native_float(input) || input == tcx.types.bool || counters::integer(input)
+    }));
     let result_ty = body.local_decls[mir::RETURN_PLACE].ty;
     if (!stored && result_ty != ty && (root || (result_ty != tcx.types.bool && result_ty != bit_ty(tcx, ty))))
         || body.arg_count != arity
@@ -3113,8 +3233,9 @@ fn evaluate<'tcx>(
     let mut splits = 0;
     loop {
         let term = &body.basic_blocks[block].terminator().kind;
+        let frame_ty = callers.last().map_or(ty, |caller| caller.callee_ty);
         if let Some(call) = block_effects(
-            fx, body, block, ty, expansion, &mut locals, &mut predicates, &[], output, span,
+            fx, body, block, frame_ty, expansion, &mut locals, &mut predicates, &[], output, span,
         ) {
             // A straight-line scalar wrapper can pass the graph for its
             // arguments into the loop and resume in the loop's return block.
@@ -3136,7 +3257,7 @@ fn evaluate<'tcx>(
                     && resume.statements.iter().all(|s| matches!(&s.kind,
                         StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop));
                 let caller = (!direct).then_some(Caller {
-                    body, resume: call.resume, destination: call.destination, locals, predicates,
+                    callee_ty: call.callee_ty, body, resume: call.resume, destination: call.destination, locals, predicates,
                 });
                 enter(tcx, call.callee, ty, call.arguments.len(), expansion, span, true, call.body);
                 loops::lower(fx, call.body, ty, call.arguments, expansion, out, caller, span);
@@ -3145,6 +3266,7 @@ fn evaluate<'tcx>(
                 return None;
             }
             callers.push(Caller {
+                callee_ty: call.callee_ty,
                 body,
                 resume: call.resume,
                 destination: call.destination,
@@ -3152,7 +3274,7 @@ fn evaluate<'tcx>(
                 predicates,
             });
             body = call.body;
-            enter(tcx, call.callee, ty, call.arguments.len(), expansion, span, false, body);
+            enter(tcx, call.callee, call.callee_ty, call.arguments.len(), expansion, span, false, body);
             (locals, predicates) = frame(body, call.arguments);
             block = mir::START_BLOCK;
             continue;
