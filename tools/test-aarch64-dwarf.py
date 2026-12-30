@@ -1,4 +1,5 @@
-"""Check native/cross GNU AArch64 and RV64 compressed DWARF and split debug units."""
+"""Check native/cross Linux AArch64 and RV64 compressed DWARF and split debug units."""
+import argparse
 from itertools import product
 import os
 from pathlib import Path
@@ -19,7 +20,7 @@ fn main() { assert_eq!(split_answer(*std::hint::black_box(&VALUE)), 42); }
 IDS = re.compile(r"(?:DW_AT_GNU_dwo_id|DWO ID)\s*:\s*(0x[0-9a-f]+)")
 
 
-def main(compiler, plugin, arch="aarch64"):
+def main(compiler, plugin, arch="aarch64", musl=False):
     rv = arch == "riscv64"
     machine = "RISC-V" if rv else "AArch64"
     marker = "rv64" if rv else arch
@@ -33,12 +34,16 @@ def main(compiler, plugin, arch="aarch64"):
         prefix = f"{arch}-linux-gnu-"
         guest_lib = os.getenv(f"QEMU_{arch.upper()}_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu"))
         runner = [f"qemu-{arch}", "-L", guest_lib]
+    if musl:
+        target = target.removesuffix("-gnu") + "-musl"
+        rustc.extend(["-Clink-self-contained=yes", "-Ctarget-feature=+crt-static"])
+        runner = [f"qemu-{arch}"] if prefix else []
     gcc, readelf = prefix + "gcc", prefix + "readelf"
     env = dict(os.environ, LC_ALL="C", DEBUGINFOD_URLS="")
     flags = [*rustc, "--target=" + target, "--edition=2024", "-Clinker=" + gcc,
              "-Clink-arg=-fuse-ld=bfd", "-Ccodegen-units=1", "-Cpanic=abort", "-g"]
 
-    if rv:
+    if rv or musl:
         # rustc only allows split debug info on this target with nightly options.
         flags.append("-Zunstable-options")
 
@@ -50,6 +55,18 @@ def main(compiler, plugin, arch="aarch64"):
             result.check_returncode()
         return result.stdout
 
+    def link_object(obj, gc=False):
+        if musl:
+            # Link through rustc to use the target's self-contained CRT.
+            run(prefix + "ar", "crs", "libfuncs.a", obj)
+            run(*flags, "-Lnative=.", "-lstatic=funcs", "caller.rs", "-o", "probe")
+            if "INTERP" in run(readelf, "-lW", "probe"):
+                raise SystemExit("expected a statically linked musl executable")
+            (work / "libfuncs.a").unlink()
+        else:
+            run(gcc, "-fuse-ld=bfd", *(["-Wl,--gc-sections"] if gc else []), "caller.c", obj, "-o", "probe")
+        run(*runner, "./probe")
+
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
         (work / "funcs.rs").write_text("#![no_std]\n" + "".join(
@@ -58,6 +75,11 @@ def main(compiler, plugin, arch="aarch64"):
         (work / "caller.c").write_text("""
 extern unsigned compressed_21(unsigned);
 int main(void) { return compressed_21(21) != 42; }
+""")
+        if musl:
+            (work / "caller.rs").write_text("""
+unsafe extern "C" { fn compressed_21(x: u32) -> u32; }
+fn main() { assert_eq!(unsafe { compressed_21(21) }, 42); }
 """)
         for mode in ("none", "zlib", "zstd"):
             run(*flags, "--crate-type=lib", "--emit=obj", "-Zdebuginfo-compression=" + mode, "funcs.rs")
@@ -69,9 +91,8 @@ int main(void) { return compressed_21(21) != 42; }
                 raise SystemExit(f"Unexpected ELF compression algorithm for {mode}")
             if "compressed_21" not in run(readelf, "--debug-dump=info", "funcs.o"):
                 raise SystemExit(f"Unable to read DWARF for {mode}")
-            run(gcc, "-fuse-ld=bfd", "caller.c", "funcs.o", "-o", "probe")
-            run(*runner, "./probe")
-        print(f"{arch} DWARF compression passed uncompressed, zlib and zstd")
+            link_object("funcs.o")
+        print(f"{target} DWARF compression passed uncompressed, zlib and zstd")
 
         # Merge the emitted GNU listing back into an object while preserving
         # split units, stack records and link-order patchable-entry sections.
@@ -87,9 +108,8 @@ int main(void) { return compressed_21(21) != 42; }
                 raise SystemExit(f"Incorrect {arch} combined object metadata in {obj}")
             if "compressed_21" not in run(readelf, "-wN", "-wi", obj):
                 raise SystemExit(f"Missing {arch} split function in {obj}")
-            run(gcc, "-fuse-ld=bfd", "-Wl,--gc-sections", "caller.c", obj, "-o", "probe")
-            run(*runner, "./probe")
-        print(f"{arch} compressed split units passed directly and after reassembly")
+            link_object(obj, gc=True)
+        print(f"{target} compressed split units passed directly and after reassembly")
 
     for version, mode, kind in product((2, 3, 4, 5), ("unpacked", "packed"), ("split", "single")):
         with tempfile.TemporaryDirectory() as directory:
@@ -126,8 +146,14 @@ int main(void) { return compressed_21(21) != 42; }
                 if sorted(expected) != sorted(IDS.findall("\n".join(units))) or not any(
                         "split_answer" in unit for unit in units):
                     raise SystemExit(f"Split {arch} unit mismatch {version}/{kind}")
-            print(f"{arch} DWARF {version} {mode} {kind} passed")
+            print(f"{target} DWARF {version} {mode} {kind} passed")
 
 
 if __name__ == "__main__":
-    main(*(Path(arg).resolve(strict=True) for arg in sys.argv[1:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("compiler", type=Path)
+    parser.add_argument("plugin", type=Path)
+    parser.add_argument("--musl", action="store_true", help="test static musl on both AArch64 and RV64")
+    args = parser.parse_args()
+    for arch in (("aarch64", "riscv64") if args.musl else ("aarch64",)):
+        main(args.compiler.resolve(strict=True), args.plugin.resolve(strict=True), arch=arch, musl=args.musl)

@@ -136,7 +136,7 @@ if len(sys.argv) == 2:
     change("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-aarch64-branch-v1)")
     anchor = "    match isa_builder.finish(flags) {"
     change("lib.rs", anchor, """    if let Some(bp) = sess.branch_protection() {
-        if jit || !rustle_arm64_pad(sess) {
+        if jit || sess.opts.target_triple.to_string() != "aarch64-unknown-linux-gnu" {
             sess.dcx().fatal("branch protection requires AArch64 GNU/Linux AOT code generation");
         }
         if bp.gcs || bp.pac_ret.is_some_and(|pac| pac.pc

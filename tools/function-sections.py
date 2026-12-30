@@ -90,7 +90,7 @@ replace("abi/mod.rs", ".pushsection .text.{body}.entry,", ".pushsection {section
 # and their undefined references alive through the linker's section GC.
 anchor = "    builder.per_function_section("
 replace(driver, anchor, """    if crate::rustle_named_elf(tcx.sess)
-        || tcx.sess.opts.target_triple.to_string() == "riscv64gc-unknown-linux-gnu"
+        || crate::rustle_rv64_pad(tcx.sess)
     {
         builder.per_data_object_section(
             tcx.sess.opts.unstable_opts.function_sections.unwrap_or(default_function_sections),

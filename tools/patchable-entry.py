@@ -1,4 +1,4 @@
-"""Emit ELF entry pads and XRay sleds on GNU/Linux, after stack-sizes.py."""
+"""Emit ELF entry pads and XRay sleds on Linux, after stack-sizes.py."""
 from pathlib import Path
 import sys
 
@@ -24,17 +24,17 @@ replace("lib.rs", anchor, anchor + """
     if sess.opts.unstable_opts.patchable_function_entry != Default::default()
         && (jit || !(rustle_can_pad(sess) || rustle_arm64_pad(sess) || rustle_rv64_pad(sess)))
     {
-        sess.dcx().fatal("patchable function entries require x86-64, AArch64 or RV64GC GNU/Linux AOT code generation");
+        sess.dcx().fatal("patchable function entries require x86-64, AArch64 or RV64GC Linux AOT code generation");
     }
 """)
 with (src / "lib.rs").open("a") as lib:
     lib.write("""
 fn rustle_rv64_pad(sess: &rustc_session::Session) -> bool {
-    sess.opts.target_triple.to_string() == "riscv64gc-unknown-linux-gnu"
+    rustle_linux_rv64(&sess.opts.target_triple.to_string())
 }
 
 fn rustle_arm64_pad(sess: &rustc_session::Session) -> bool {
-    sess.opts.target_triple.to_string() == "aarch64-unknown-linux-gnu"
+    rustle_linux_arm64(&sess.opts.target_triple.to_string())
 }
 
 // Keep FENTRY, CET and other x86-only options behind the existing guard.
@@ -86,7 +86,7 @@ replace(driver, anchor, """                let xray = tcx.sess.opts.unstable_opt
                 let arm64 = crate::rustle_arm64_pad(tcx.sess);
                 let rv64 = crate::rustle_rv64_pad(tcx.sess);
                 if entry_pad.is_some() && !arm64 && !rv64 && !crate::rustle_can_pad(tcx.sess) {
-                    tcx.dcx().fatal("patchable entries require x86-64, AArch64 or RV64GC GNU/Linux code generation");
+                    tcx.dcx().fatal("patchable entries require x86-64, AArch64 or RV64GC Linux code generation");
                 }
                 if let Some(align) = attrs.alignment
                     && align.bytes() > 1 && (arm64 || rv64 || crate::rustle_can_pad(tcx.sess))

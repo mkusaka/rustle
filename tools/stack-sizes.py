@@ -18,11 +18,10 @@ anchor = "    let target_tuple = crate::target_tuple(sess);"
 replace("lib.rs", anchor, anchor + """
     if sess.opts.unstable_opts.emit_stack_sizes && (jit ||
         (sess.target.arch != rustc_target::spec::Arch::X86_64
-            && !matches!(sess.opts.target_triple.to_string().as_str(),
-                         "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu")) ||
+            && !rustle_arm64_pad(sess) && !rustle_rv64_pad(sess)) ||
         sess.target.os != rustc_target::spec::Os::Linux || sess.target.pointer_width != 64)
     {
-        sess.dcx().fatal("stack size metadata requires x86-64 Linux, AArch64 or RV64GC GNU/Linux AOT code generation");
+        sess.dcx().fatal("stack size metadata requires x86-64, AArch64 or RV64GC Linux AOT code generation");
     }
 """)
 

@@ -732,7 +732,9 @@ pool, TLS accesses, DWARF and stack-size records.
 `tools/test-aarch64-dwarf.py` checks GNU zlib and zstd compression, the
 machine type of unpacked debug units, and packed unit indexes. The
 fixture executes linked binaries for DWARF 2 through 5, using both
-`split` and `single` output.
+`split` and `single` output. Pass `--musl` to run both AArch64 and RV64GC
+with static musl. The combined object test also checks stack-size
+records and patchable function entries after assembly round-tripping.
 
 `tools/test-emutls.py` takes the optional target
 `aarch64-unknown-linux-gnu` or `riscv64gc-unknown-linux-gnu` to run

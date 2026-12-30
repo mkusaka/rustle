@@ -220,9 +220,9 @@ anchor = "    let target_tuple = crate::target_tuple(sess);"
 replace(anchor, anchor + """
     if sess.opts.unstable_opts.debuginfo_compression != rustc_session::config::DebugInfoCompression::None
         && (jit || !(crate::rustle_named_elf(sess)
-            || sess.opts.target_triple.to_string() == "riscv64gc-unknown-linux-gnu"))
+            || crate::rustle_rv64_pad(sess)))
     {
-        sess.dcx().fatal("debug compression requires x86-64, AArch64 or RV64GC GNU/Linux AOT code generation");
+        sess.dcx().fatal("debug compression requires x86-64, AArch64 or RV64GC Linux AOT code generation");
     }
 """)
 source.write_text(text)

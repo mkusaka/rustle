@@ -1981,7 +1981,7 @@ tail exits. Use the pinned compiler's
 `-Zallow-partial-mitigations=stack-protector` for a partially protected
 dependency graph.
 
-On AArch64 GNU/Linux, `-Zemit-stack-sizes` requires
+On AArch64 Linux with glibc or musl, `-Zemit-stack-sizes` requires
 `(rustle-aarch64-sizes-v1)`. Each ELF `.stack_sizes` record contains the
 function address and the static frame size in bytes, including the saved
 frame pointer, link register and any extra space for tail arguments.
@@ -2032,10 +2032,10 @@ The backend rejects GCS, B-key and PC-modified signing and XRay
 instrumentation when combined with branch protection.
 The separate `aarch64-unknown-linux-pauthtest` target keeps its own ABI.
 
-## RV64 GNU output options
+## RV64 Linux output options
 
-For `--target=riscv64gc-unknown-linux-gnu`, check the Cranelift version
-line for the RV64 marker for each output. Use the GNU cross linker and
+For `riscv64gc-unknown-linux-gnu` and `riscv64gc-unknown-linux-musl`, check
+the Cranelift version line for the RV64 marker for each output. Use the GNU cross linker and
 install the corresponding binutils.
 
 | Option | Required RV64 marker |
@@ -2055,13 +2055,15 @@ with both `-Zsplit-dwarf-kind=single` and `split`. It compares the
 packed index with the executable and checks RVC and LP64D flags on
 unpacked objects.
 
-## AArch64 GNU debug information
+## AArch64 Linux debug information
 
 With `(rustle-aarch64-dwarf-v1)`, `-Zdebuginfo-compression=zlib` and
 `-Zdebuginfo-compression=zstd` use GNU objcopy from the target toolchain.
 With `(rustle-aarch64-dwo-v1)`, use `-g -Csplit-debuginfo=unpacked` for
 individual debug units or `-g -Csplit-debuginfo=packed` for a combined
-`.dwp`. Split DWARF versions 2 through 5 are supported.
+`.dwp`. Split DWARF versions 2 through 5 are supported. For AArch64
+and RV64 static musl, use `-Zunstable-options` and run
+`tools/test-aarch64-dwarf.py "$root/bin/rustc" "$plugin" --musl` with Python 3.
 
 ## AArch64 GNU assembly
 
