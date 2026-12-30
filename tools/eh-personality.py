@@ -86,4 +86,16 @@ replace(
                         | target_lexicon::Architecture::Riscv64(_))
                     {""",
 )
+# The RV64 psABI sign-extends both signed and unsigned 32-bit C values.
+# The personality definition may be in the very CGU that needs its CIE.
+i32 = "AbiParam::new(types::I32)"
+if text.count(i32) != 3:
+    raise SystemExit("Unexpected exception personality signature")
+text = text.replace(i32, "personality_i32")
+anchor = "                let personality = module"
+replace(anchor, """                let mut personality_i32 = AbiParam::new(types::I32);
+                if matches!(module.isa().triple().architecture, target_lexicon::Architecture::Riscv64(_)) {
+                    personality_i32 = personality_i32.sext();
+                }
+""" + anchor)
 source.write_text(text)

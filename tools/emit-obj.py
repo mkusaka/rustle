@@ -1,4 +1,4 @@
-"""Include separate GNU as output in standalone ELF x86-64 object files."""
+"""Include separate GNU as output in standalone ELF x86-64 and Linux AArch64 object files."""
 from pathlib import Path
 import sys
 
@@ -14,10 +14,19 @@ def replace(old, new):
 
 
 replace("    global_asm_config: GlobalAsmConfig,",
-        "    global_asm_config: GlobalAsmConfig,\n    merge_asm: bool,\n    xray_sections: bool,\n    debug_compression: rustc_session::config::DebugInfoCompression,")
+        "    global_asm_config: GlobalAsmConfig,\n    merge_asm: bool,\n    objcopy: PathBuf,\n    arm64_linker: Option<PathBuf>,\n    xray_sections: bool,\n    debug_compression: rustc_session::config::DebugInfoCompression,")
+anchor = "    let global_asm_config = GlobalAsmConfig::new(tcx.sess);"
+replace(anchor, anchor + """
+    let arm64 = tcx.sess.opts.target_triple.to_string() == "aarch64-unknown-linux-gnu";""")
 replace(
     "        global_asm_config,",
     """        global_asm_config,
+        objcopy: if arm64 {
+            crate::toolchain::get_toolchain_binary(tcx.sess, "objcopy")
+        } else {
+            PathBuf::from("objcopy")
+        },
+        arm64_linker: arm64.then(|| crate::toolchain::get_toolchain_binary(tcx.sess, "ld.bfd")),
         xray_sections: tcx.sess.opts.unstable_opts.instrument_xray.as_ref().is_some_and(|x| !x.never),
         debug_compression: tcx.sess.opts.unstable_opts.debuginfo_compression,
         merge_asm: tcx.sess.target.binary_format == rustc_target::spec::BinaryFormat::Elf
@@ -30,6 +39,7 @@ replace(
             dcx.handle(),""",
     """        let debug_compression = module.module_llvm.debug_compression;
         let xray_sections = module.module_llvm.xray_sections;
+        let arm64_linker = module.module_llvm.arm64_linker.clone();
         let merge_asm = module.module_llvm.merge_asm;
         let mut compiled = match compile_cgu(
             prof,
@@ -52,9 +62,12 @@ replace(
         // rustc copies only the main object for --emit=obj. Fold assembly
         // into it before caching and don't link the second object again
         // when the caller also asks for --emit=link.
-        if merge_asm && let Some(asm) = compiled.global_asm_object.take() {
+        let merge_object = arm64_linker.is_some()
+            && cgcx.output_filenames.outputs.contains_key(&OutputType::Object);
+        if (merge_asm || merge_object) && let Some(asm) = compiled.global_asm_object.take() {
             let object = compiled.object.as_ref().unwrap();
-            if let Err(err) = rustle_merge_asm(object, &asm, cgcx.save_temps, xray_sections) {
+            let linker = arm64_linker.as_deref().unwrap_or_else(|| std::path::Path::new("ld.bfd"));
+            if let Err(err) = rustle_merge_asm(linker, object, &asm, cgcx.save_temps, xray_sections) {
                 return rustle_failed_module(shared_emitter, compiled.name, compiled.kind,
                     format!("merging assembly: {err}"));
             }
@@ -92,6 +105,7 @@ fn rustle_failed_module(
 }
 
 fn rustle_merge_asm(
+    linker: &std::path::Path,
     object: &std::path::Path,
     asm: &std::path::Path,
     save_temps: bool,
@@ -101,7 +115,7 @@ fn rustle_merge_asm(
     let object = path::absolute(object)?;
     let asm = path::absolute(asm)?;
     let merged = object.with_extension("merged.o");
-    let mut linker = Command::new("ld.bfd");
+    let mut linker = Command::new(linker);
     linker.arg("-r");
     if xray_sections {
         // CLIF gives distinct per-function sections the same name. Keep

@@ -68,8 +68,8 @@ replace(driver, anchor, r'''            if aot_module.cet != 0 {
                      .long 4,16,5,0x00554e47,0xc0000002,4,{},0\n.popsection\n", aot_module.cet));
             }
 ''' + anchor)
-replace(driver, "rustle_asm_aliases(&mut product.object, path, &name)?;",
-        "rustle_asm_aliases(&mut product.object, path, &name, cet)?;")
+replace(driver, "rustle_asm_aliases(&mut product.object, path, objcopy, &name)?;",
+        "rustle_asm_aliases(&mut product.object, path, objcopy, &name, cet)?;")
 replace(driver, "    cgu: &str,\n) -> Result<(), String> {",
         "    cgu: &str,\n    cet: u32,\n) -> Result<(), String> {")
 anchor = "    let asm_names: std::collections::BTreeSet<_> = file"

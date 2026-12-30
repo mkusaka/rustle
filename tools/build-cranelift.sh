@@ -50,10 +50,16 @@ PATH="$tmp/bin:$PATH" CARGO_ENCODED_RUSTFLAGS="-Lnative=$root/lib" \
     -Zembed-metadata=no -j "${JOBS:-2}"
 plugin=$tmp/build/$target/debug/librustc_codegen_cranelift.so
 cat > "$tmp/asm.rs" <<'RUST'
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(".text", ".global rustle_value", "rustle_value:", "mov w0, #42", "ret");
+#[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(".text", ".global rustle_value", "rustle_value:", "mov eax, 42", "ret");
 unsafe extern "C" { fn rustle_value() -> u32; }
 fn main() {
     let mut value = unsafe { rustle_value() };
+    #[cfg(target_arch = "aarch64")]
+    unsafe { core::arch::asm!("add {0:w}, {0:w}, #1", inout(reg) value, options(nostack)); }
+    #[cfg(target_arch = "x86_64")]
     unsafe { core::arch::asm!("inc {0:e}", inout(reg) value, options(nostack)); }
     assert_eq!(value, 43);
 }

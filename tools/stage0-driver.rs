@@ -1,6 +1,6 @@
 //! Bootstrap the GNU-as backend with the pinned nightly's Cranelift preview.
 //! The preview re-executes the current compiler with a synthetic global_asm!
-//! crate. Decode only its exact x86-64 request, before rustc selects LLVM.
+//! crate. Decode only its exact GNU/Linux requests, before rustc selects LLVM.
 //! The nightly driver itself still links libLLVM.
 #![feature(rustc_private)]
 extern crate rustc_driver;
@@ -22,7 +22,7 @@ const PREFIX: &str = concat!(
 );
 const SUFFIX: &str = "\n                \"###);\n                ";
 
-fn assemble(out: &str) -> io::Result<ExitCode> {
+fn assemble(target: &str, out: &str) -> io::Result<ExitCode> {
     let mut input = String::new();
     io::stdin().read_to_string(&mut input)?;
     let body = input
@@ -33,8 +33,14 @@ fn assemble(out: &str) -> io::Result<ExitCode> {
     if code.replace('{', "{{").replace('}', "}}") != body {
         return Err(io::Error::other("Unexpected Cranelift assembly escaping"));
     }
-    let mut child = Command::new("as")
-        .args(["--64", "-o", out])
+    let (assembler, abi) = match target {
+        "x86_64-unknown-linux-gnu" if cfg!(target_arch = "x86_64") => ("as", "--64"),
+        "aarch64-unknown-linux-gnu" if cfg!(target_arch = "aarch64") => ("as", "-mabi=lp64"),
+        "aarch64-unknown-linux-gnu" => ("aarch64-linux-gnu-as", "-mabi=lp64"),
+        _ => return Err(io::Error::other("Unexpected stage0 assembler target")),
+    };
+    let mut child = Command::new(assembler)
+        .args([abi, "-o", out])
         .stdin(Stdio::piped())
         .spawn()?;
     let write = child.stdin.take().unwrap().write_all(code.as_bytes());
@@ -53,7 +59,7 @@ fn main() -> io::Result<ExitCode> {
     match args.as_slice() {
         [
             "--target",
-            "x86_64-unknown-linux-gnu",
+            target @ ("x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu"),
             "--crate-type",
             "staticlib",
             "--emit",
@@ -64,7 +70,7 @@ fn main() -> io::Result<ExitCode> {
             "-Abad_asm_style",
             "-Zcodegen-backend=llvm",
             "-Zunstable-options",
-        ] => assemble(out),
+        ] => assemble(target, out),
         // Cargo uses clif-rustc. Some build scripts invoke RUSTC directly,
         // even when probing features or compiling a small test program.
         _ if args.iter().any(|s| {

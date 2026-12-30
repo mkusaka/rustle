@@ -319,22 +319,7 @@ done
 "$root/bin/rustdoc" -vV
 python3 "$tools/verify-clif.py" "$root/bin/rustc" \
     "$lib/codegen-backends/librustc_codegen_cranelift-$CFG_RELEASE.so"
-cat > probe.rs <<'RS'
-extern "C" fn answer() -> usize { 42 }
-extern "C" fn next(n: usize) -> usize { n + 1 }
-std::arch::global_asm!(".global rustle_probe", "rustle_probe:", "jmp {}", sym answer);
-unsafe extern "C" { fn rustle_probe() -> usize; }
-fn main() {
-    unsafe {
-        let f: extern "C" fn(usize) -> usize;
-        std::arch::asm!("lea {}, [rip + {}]", out(reg) f, sym next);
-        assert_eq!(f(41), 42);
-        assert_eq!(rustle_probe(), 42);
-    }
-    std::panic::set_hook(Box::new(|_| {}));
-    assert!(std::panic::catch_unwind(|| panic!()).is_err());
-}
-RS
+cp "$tools/test-host-asm.rs" probe.rs
 probe_compiler=("$root/bin/rustc" --edition=2024 -Clinker=gcc -Clinker-features=-lld -Clink-arg=-fuse-ld=bfd)
 "${probe_compiler[@]}" -O --crate-type=lib --emit=obj "$tools/test-big-uninit.rs" -o big-uninit.o
 # Verify the standalone host as well as the explicit Cargo linker path.

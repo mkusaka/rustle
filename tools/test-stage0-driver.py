@@ -46,6 +46,9 @@ fn main() {
     let mut x = 41u32;
     unsafe {
         assert_eq!(stage0_bytes, *b"{{x}}");
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("add {0:w}, {0:w}, #1", inout(reg) x, options(nostack));
+        #[cfg(target_arch = "x86_64")]
         core::arch::asm!("inc {0:e}", inout(reg) x, options(nostack));
     }
     assert_eq!(x, 42);
@@ -57,10 +60,12 @@ fn main() {
            {"rustc": 0, "stage0-driver": 2, "as": 1})
     subprocess.run([probe], cwd=work, check=True, timeout=30)
 
+    host = next(line.split()[1] for line in subprocess.check_output([compiler, "-vV"], text=True).splitlines()
+                if line.startswith("host: "))
     obj = work / "invalid.o"
     for args, error in (
         (["-Zcodegen-backend=llvm", "--emit=obj", "-o", obj, "-"], "Expected the stage0"),
-        (["--target", "x86_64-unknown-linux-gnu", "--crate-type", "staticlib", "--emit",
+        (["--target", host, "--crate-type", "staticlib", "--emit",
           "obj", "-o", obj, "-", "-Abad_asm_style", "-Zcodegen-backend=llvm",
           "-Zunstable-options"], "Unexpected Cranelift assembly wrapper"),
     ):

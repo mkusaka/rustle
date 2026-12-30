@@ -4,6 +4,7 @@
 fn rustle_asm_aliases(
     output: &mut object::write::Object<'_>,
     assembly: &std::path::Path,
+    objcopy: &std::path::Path,
     cgu: &str,
 ) -> Result<(), String> {
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _, SymbolKind, SymbolScope};
@@ -116,7 +117,7 @@ fn rustle_asm_aliases(
     }
     // Bound argv even for crates with many assembly operands.
     for batch in renames.chunks(64) {
-        let status = std::process::Command::new("objcopy")
+        let status = std::process::Command::new(objcopy)
             .args(batch)
             .arg(assembly)
             .status()

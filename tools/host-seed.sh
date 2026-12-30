@@ -27,8 +27,19 @@ rustle_pending_rustdoc() {
     export PATH="$guard:$PATH" RUSTDOC="$guard/rustdoc"
 }
 
+# Select the running Linux host before reading any seed executable.
+# Cross-target libraries must never change the compiler loader search path.
+rustle_host_triple() {
+    case $(uname -sm) in
+        "Linux x86_64") echo x86_64-unknown-linux-gnu ;;
+        "Linux aarch64") echo aarch64-unknown-linux-gnu ;;
+        *) echo "Expected a Linux x86-64 or AArch64 host" >&2; return 1 ;;
+    esac
+}
+
 rustle_use_host_seed() {
-    local seed=$1 expected=$2 triple=x86_64-unknown-linux-gnu
+    local seed=$1 expected=$2 triple
+    triple=$(rustle_host_triple) || return 1
     local lib=$seed/lib/rustlib/$triple file deps version
     local plugins=("$lib"/codegen-backends/librustc_codegen_cranelift*.so)
     if [[ ${#plugins[@]} != 1 || ! -f ${plugins[0]} ]]; then
@@ -105,14 +116,16 @@ rustle_copy_host_std() {
 # Cranelift backend and GNU assembler for code generation until the new
 # compiler can take over. This path must never pass the host seed audit.
 rustle_use_stage0_clif() {
-    local root=$1 plugin=$2 version
+    local root=$1 plugin=$2 version triple
+    triple=$(rustle_host_triple) || return 1
     if [[ ! -f $plugin || ! -f $plugin.rustc-version ]] ||
        ! cmp -s "$plugin.rustc-version" <("$root/bin/rustc" -vV); then
         echo "Expected a matching stamped stage0 Cranelift plugin" >&2
         return 1
     fi
     version=$("$root/bin/rustc" "-Zcodegen-backend=$plugin" -vV) || return 1
-    if ! grep -Eq '^Cranelift version: .*[(]rustle-gnu-as-v1[)] ' <<<"$version"; then
+    if ! grep -Fxq "host: $triple" <<<"$version" ||
+       ! grep -Eq '^Cranelift version: .*[(]rustle-gnu-as-v1[)] ' <<<"$version"; then
         echo "Expected a patched Rustle stage0 Cranelift plugin" >&2
         return 1
     fi
@@ -137,7 +150,7 @@ fi
 exec "$RUSTLE_STAGE0_WRAPPER" "$RUSTLE_STAGE0_RUSTC" "$@"
 SH
     chmod +x "$work/stage0-bin/rustc"
-    export LD_LIBRARY_PATH="$root/lib:$root/lib/rustlib/x86_64-unknown-linux-gnu/lib"
+    export LD_LIBRARY_PATH="$root/lib:$root/lib/rustlib/$triple/lib"
     export RUSTLE_STAGE0_RUSTC="$root/bin/rustc" RUSTLE_STAGE0_WRAPPER="$tools/clif-rustc"
     export PATH="$work/stage0-bin:$root/bin:$PATH" RUSTC="$work/stage0-bin/rustc"
     rustle_pending_rustdoc || return 1

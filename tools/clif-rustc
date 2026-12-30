@@ -10,5 +10,9 @@ for arg; do
             exit 1 ;;
     esac
 done
+# The x86-64 GNU host defaults to bundled LLD. Rustc rejects the
+# linker-features override on AArch64 without unstable options.
+linker=(-Clinker=gcc)
+if [[ $(uname -m) != aarch64 ]]; then linker+=(-Clinker-features=-lld); fi
 exec "$compiler" "$@" "-Zcodegen-backend=${RUSTLE_BUILD_CLIF:?}" \
-    -Clinker=gcc -Clinker-features=-lld -Clink-arg=-fuse-ld=bfd
+    "${linker[@]}" -Clink-arg=-fuse-ld=bfd

@@ -12,6 +12,13 @@ root=$(rustc +nightly-2026-11-13 --print sysroot)
 export LD_LIBRARY_PATH="$root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
+# std defines its own personality. Force a cleanup into the same CGU to
+# catch mismatched ABI extensions between that definition and the CIE.
+"$root/bin/rustc" --edition=2024 --target "$target" --emit=obj -Ccodegen-units=1 \
+    -Cpanic=unwind -Crelocation-model=pic "-Zcodegen-backend=$plugin" \
+    "$(dirname "$0")/test-cross-personality.rs" -o "$work/personality.o"
+readelf -wf "$work/personality.o" >"$work/frames"
+grep -Fq 'zLPR' "$work/frames"
 for backend in llvm "$plugin"; do
     for level in 0 3; do
         "$root/bin/rustc" --edition=2024 --target "$target" "-Clinker=$arch-linux-gnu-gcc" \
