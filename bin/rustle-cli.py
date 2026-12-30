@@ -279,6 +279,20 @@ def config_args(value):
     return None
 
 
+def allowed_codegen_option(arg):
+    # The backend validates the merged set for the selected architecture.
+    def valid(name):
+        return name != "help" and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name) is not None
+
+    key, equals, value = arg.partition("=")
+    if key in ("force-frame-pointers", "force-unwind-tables"):
+        return not equals or value in ("yes", "on", "true", "y", "no", "off", "false", "n")
+    if key == "target-cpu":
+        return valid(value)
+    return key == "target-feature" and all(
+        item.startswith(("+", "-")) and valid(item[1:]) for item in value.split(","))
+
+
 def allowed_flags(value, *, rustdoc=False):
     # Cargo merges the original settings. Never turn an option value into
     # a response file or a second CARGO_ENCODED_RUSTFLAGS argument.
@@ -296,7 +310,7 @@ def allowed_flags(value, *, rustdoc=False):
                                "--sort-modules-by-appearance", "--display-doctest-warnings",
                                "--no-run", "--no-capture", "-Zunstable-options"):
             continue
-        if len(word) > 2 and word[:2] in ("-A", "-W", "-D", "-F"):
+        if len(word) > 2 and word[:2] in ("-A", "-W", "-D", "-F", "-C"):
             option, arg = word[:2], word[2:]
         else:
             option, equals, arg = word.partition("=")
@@ -304,7 +318,10 @@ def allowed_flags(value, *, rustdoc=False):
                 arg = next(args, "")
         if control(arg):
             return False
-        if option == "-Z":
+        if option in ("-C", "--codegen"):
+            if not allowed_codegen_option(arg):
+                return False
+        elif option == "-Z":
             if not rustdoc or arg != "unstable-options":
                 return False
         elif option == "--default-theme":
@@ -409,10 +426,11 @@ def inline_config_allowed(text, *, targets_only=False):
     if key == "build.jobs":
         return quoted == "default" or (number is not None and -(2**31) <= number < 2**31 and number != 0)
     if key.startswith("env."):
-        # Only libtest, backtrace and color controls. Cargo handles inherited values.
+        # Cargo handles inheritance for thread counts, test output, backtraces and color.
         name, dot, field = key[4:].partition(".")
         color = name in ("NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE")
-        if not color and name not in ("RUST_TEST_THREADS", "RUST_TEST_NOCAPTURE", "RUST_BACKTRACE", "RUST_LIB_BACKTRACE"):
+        pool = name in ("RUST_TEST_THREADS", "RAYON_NUM_THREADS")
+        if not color and not pool and name not in ("RUST_TEST_NOCAPTURE", "RUST_BACKTRACE", "RUST_LIB_BACKTRACE"):
             return False
         if field == "force":
             return boolean
@@ -420,9 +438,11 @@ def inline_config_allowed(text, *, targets_only=False):
             return False
         if color:
             return quoted in ("", "0", "1")
-        if name == "RUST_TEST_THREADS":
-            threads = (quoted or "").lstrip("0")
-            return bool(re.fullmatch(r"[0-9]{1,20}", threads) and int(threads) < 2**64)
+        if pool:
+            if not quoted or not quoted.isascii() or not quoted.isdecimal():
+                return False
+            threads = quoted.lstrip("0") or "0"
+            return len(threads) <= 20 and int(threads) < 2**64 and (name == "RAYON_NUM_THREADS" or threads != "0")
         return quoted in ("0", "1") or (name != "RUST_TEST_NOCAPTURE" and quoted == "full")
     if key in ("build.incremental", "build.analysis.enabled", "build.sbom", "net.offline",
                "unstable.binary-dep-depinfo", "unstable.rustdoc-depinfo") or manifest_setting(key):
@@ -715,7 +735,7 @@ def check_clif_flags(flags, env, *, rustdoc=False):
     emits_code = None
     native_lto = dylib_lto = local_lto = False
     relocation = "default"
-    address = external_runtime = False
+    address = thread = external_runtime = False
     pre_link = []
     code_model = "small"
     tls_model = "global-dynamic"
@@ -744,6 +764,7 @@ def check_clif_flags(flags, env, *, rustdoc=False):
         key = key.replace("_", "-")
         if key == "sanitizer":
             address |= setting == "address"
+            thread |= setting == "thread"
         elif key == "external-clangrt":
             external_runtime = setting in ("", "yes", "on", "true", "y")
         elif key == "pre-link-arg":
@@ -825,7 +846,9 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                 or (key == "profile-sample-use" and "(rustle-samples-v1)" not in markers)
                 or (key == "sanitizer" and not (
                     setting == "leak" and "(rustle-lsan-v1)" in markers
-                    or setting == "address" and "(rustle-asan-access-v1)" in markers))
+                    or setting == "address" and "(rustle-asan-access-v1)" in markers
+                    or setting == "thread" and "(rustle-tsan-access-v1)" in markers
+                    and (option(flags, "--target") or TARGET) == "x86_64-unknown-linux-gnu"))
                 or (key in ("profile-use", "profile-generate") and "(rustle-pgo-v1)" not in markers)
                 or (key in ("llvm-plugins", "llvm-module-flag", "llvm-target-feature", "passes",
                             "offload") and setting.strip())
@@ -871,6 +894,8 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                 or len(set(autodiff)) != len(autodiff)):
             raise Error("Cranelift does not support this `autodiff` configuration")
     # Each model can be overridden independently by a later argument.
+    if thread and (not external_runtime or pre_link != ["-Wl,--push-state,--no-as-needed,-l:libtsan.so,--pop-state"]):
+        raise Error("Cranelift does not support thread checks without explicit system libtsan linkage")
     if address and (not external_runtime or pre_link != ["-Wl,--push-state,--no-as-needed,-l:libasan.so,--pop-state"]):
         raise Error("Cranelift does not support address checks without explicit system libasan linkage")
     large_marker = "(rustle-aarch64-large-static-v1)" if arm else "(rustle-large-static-v1)"

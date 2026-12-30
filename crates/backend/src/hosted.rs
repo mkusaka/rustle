@@ -147,6 +147,8 @@ impl CodegenBackend for Hosted {
                         && marker == "(rustle-lsan-v1)")
                         || (requested == rustc_target::spec::SanitizerSet::ADDRESS
                             && marker == "(rustle-asan-access-v1)")
+                        || (requested == rustc_target::spec::SanitizerSet::THREAD
+                            && marker == "(rustle-tsan-access-v1)")
                 })
             });
             if (cg.linker_plugin_lto.enabled() && !clif_lto)

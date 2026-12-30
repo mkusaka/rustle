@@ -62,7 +62,7 @@ text = text.replace(leak, """
             tcx.dcx().fatal("ThreadSanitizer requires AOT objects, rlibs or a dynamically linked executable");
         }
 """ + leak)
-lib.write_text(text.replace("(rustle-lsan-v1)", "(rustle-lsan-v1) (rustle-asan-access-v1)"))
+lib.write_text(text.replace("(rustle-lsan-v1)", "(rustle-lsan-v1) (rustle-asan-access-v1) (rustle-tsan-access-v1)"))
 source = source.replace(anchor, anchor + """
     if tcx.sess.sanitizers().contains(rustc_target::spec::SanitizerSet::ADDRESS)
         && !tcx.codegen_instance_attrs(instance.def).sanitizers.disabled

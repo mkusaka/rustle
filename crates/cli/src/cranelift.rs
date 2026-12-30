@@ -379,6 +379,7 @@ fn check_driver_flags<'a>(
     let mut local_lto = false;
     let mut relocation = "default";
     let mut address = false;
+    let mut thread = false;
     let mut external_runtime = false;
     let mut pre_link = Vec::new();
     let mut code_model = "small";
@@ -441,7 +442,10 @@ fn check_driver_flags<'a>(
         let normalized = key.replace('_', "-");
         let key = normalized.as_str();
         match key {
-            "sanitizer" => address |= setting == "address",
+            "sanitizer" => {
+                address |= setting == "address";
+                thread |= setting == "thread";
+            }
             "external-clangrt" => {
                 external_runtime = matches!(setting, "" | "yes" | "on" | "true" | "y")
             }
@@ -587,6 +591,10 @@ fn check_driver_flags<'a>(
             "sanitizer" => match setting {
                 "leak" => !has("(rustle-lsan-v1)"),
                 "address" => !has("(rustle-asan-access-v1)"),
+                "thread" => {
+                    !has("(rustle-tsan-access-v1)")
+                        || target.unwrap_or(TARGET) != "x86_64-unknown-linux-gnu"
+                }
                 _ => true,
             },
             "llvm-plugins"
@@ -668,6 +676,15 @@ fn check_driver_flags<'a>(
         if !supported {
             return Err("Cranelift does not support this `autodiff` configuration".into());
         }
+    }
+    if thread
+        && (!external_runtime
+            || pre_link != ["-Wl,--push-state,--no-as-needed,-l:libtsan.so,--pop-state"])
+    {
+        return Err(
+            "Cranelift does not support thread checks without explicit system libtsan linkage"
+                .into(),
+        );
     }
     if address
         && (!external_runtime

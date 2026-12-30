@@ -146,6 +146,34 @@ fn lint_name(name: &str) -> bool {
         })
 }
 
+// Validate option boundaries here. The selected backend checks CPU names,
+// feature availability and ABI requirements after Cargo merges all flags.
+fn allowed_codegen_option(arg: &str) -> bool {
+    let valid = |name: &str| {
+        name != "help"
+            && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    };
+    if matches!(arg, "force-frame-pointers" | "force-unwind-tables") {
+        return true;
+    }
+    match arg.split_once('=') {
+        Some(("force-frame-pointers" | "force-unwind-tables", value)) => {
+            matches!(
+                value,
+                "yes" | "on" | "true" | "y" | "no" | "off" | "false" | "n"
+            )
+        }
+        Some(("target-cpu", cpu)) => valid(cpu),
+        Some(("target-feature", features)) => features
+            .split(',')
+            .all(|item| item.strip_prefix(['+', '-']).is_some_and(valid)),
+        _ => false,
+    }
+}
+
 // Keep Cargo in charge of merging rustflags and choosing their precedence.
 // Accept only complete options. Keep response files, backend selectors and
 // encoded argument separators out of both compiler and rustdoc flags.
@@ -172,7 +200,10 @@ fn allowed_flags(value: &toml::Value, rustdoc: bool) -> bool {
         {
             continue;
         }
-        let (option, arg) = if matches!(word.as_bytes(), [b'-', b'A' | b'W' | b'D' | b'F', _, ..]) {
+        let (option, arg) = if matches!(
+            word.as_bytes(),
+            [b'-', b'A' | b'W' | b'D' | b'F' | b'C', _, ..]
+        ) {
             word.split_at(2)
         } else if let Some(pair) = word.split_once('=') {
             pair
@@ -185,6 +216,7 @@ fn allowed_flags(value: &toml::Value, rustdoc: bool) -> bool {
             return false;
         }
         match option {
+            "-C" | "--codegen" if allowed_codegen_option(arg) => {}
             "-Z" if rustdoc && arg == "unstable-options" => {}
             "--default-theme" if rustdoc && matches!(arg, "light" | "dark" | "ayu") => {}
             "--merge-doctests" if rustdoc && matches!(arg, "yes" | "no" | "auto") => {}
@@ -370,6 +402,7 @@ fn allowed(text: &str) -> bool {
         ["env", name, field @ ..] => match (*name, field) {
             (
                 "RUST_TEST_THREADS"
+                | "RAYON_NUM_THREADS"
                 | "RUST_TEST_NOCAPTURE"
                 | "RUST_BACKTRACE"
                 | "RUST_LIB_BACKTRACE"
@@ -378,10 +411,14 @@ fn allowed(text: &str) -> bool {
                 | "CLICOLOR_FORCE",
                 ["force"],
             ) => boolean,
-            ("RUST_TEST_THREADS", [] | ["value"]) => quoted.is_some_and(|threads| {
-                threads.bytes().all(|b| b.is_ascii_digit())
-                    && threads.parse::<usize>().is_ok_and(|n| n > 0)
-            }),
+            ("RUST_TEST_THREADS" | "RAYON_NUM_THREADS", [] | ["value"]) => {
+                quoted.is_some_and(|threads| {
+                    threads.bytes().all(|b| b.is_ascii_digit())
+                        && threads
+                            .parse::<usize>()
+                            .is_ok_and(|n| n > 0 || *name == "RAYON_NUM_THREADS")
+                })
+            }
             ("NO_COLOR" | "CLICOLOR" | "CLICOLOR_FORCE", [] | ["value"]) => {
                 matches!(quoted, Some("" | "0" | "1"))
             }
@@ -789,6 +826,34 @@ mod tests {
     }
 
     #[test]
+    fn cpu_and_stack_settings() {
+        for key in ["build.rustflags", "build.rustdocflags"] {
+            for args in [
+                r#""-Ctarget-cpu=native -C target-feature=+sse4.2,-avx""#,
+                r#""-Cforce-frame-pointers --codegen=force-unwind-tables=on""#,
+                r#"["--codegen","force-frame-pointers=no","-C","force-unwind-tables"]"#,
+                r#"["--codegen=target-cpu=x86-64-v3","--codegen","target-feature=+aes"]"#,
+            ] {
+                assert!(super::allowed(&format!("{key}={args}")));
+            }
+            for arg in [
+                "target-cpu=help",
+                "force-frame-pointers=bogus",
+                "force-unwind-tables=",
+                "force-frame-pointers=yes -Clinker=other",
+                "target-cpu=@file",
+                "target-feature=avx",
+                "target-feature=+sse2,",
+                "target-feature=+sse2 -Clinker=other",
+                "codegen-backend=llvm",
+                "linker=other",
+            ] {
+                assert!(!super::allowed(&format!(r#"{key}=["-C","{arg}"]"#)));
+            }
+        }
+    }
+
+    #[test]
     fn cfg_rustflags_only() {
         for value in [
             r#"build.rustflags="--cfg probe --check-cfg=cfg(probe)""#,
@@ -932,6 +997,9 @@ mod tests {
         for setting in [
             r#"env.RUST_TEST_THREADS="2""#,
             "env.RUST_TEST_THREADS.force=true",
+            "env.RAYON_NUM_THREADS='0'",
+            "env.RAYON_NUM_THREADS.value='2'",
+            "env.RAYON_NUM_THREADS.force=true",
             "env.NO_COLOR='1'",
             "env.CLICOLOR.force=false",
             "env.CLICOLOR_FORCE.value=''",
@@ -945,6 +1013,11 @@ mod tests {
             "env.RUST_TEST_THREADS='0'",
             "env.NO_COLOR='full'",
             "env.RUST_TEST_THREADS=2",
+            "env.RAYON_NUM_THREADS=2",
+            "env.RAYON_NUM_THREADS=''",
+            "env.RAYON_NUM_THREADS='-1'",
+            "env.RAYON_NUM_THREADS='18446744073709551616'",
+            "env.RAYON_NUM_THREADS.relative=true",
             "env.RUST_BACKTRACE.relative=true",
             "env.RUST_TEST_NOCAPTURE='full'",
             "env.RUSTC.force=true",

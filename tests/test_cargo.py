@@ -221,6 +221,21 @@ class WrapperTests(unittest.TestCase):
                         API["expand_config_files"](["--config", str(config)], False)
             self.assertFalse(API["inline_config_allowed"]('target.unknown.rustflags=["--cfg=probe"]'))
 
+    def test_cpu_and_stack_settings(self):
+        allowed = API["inline_config_allowed"]
+        for key in ("build.rustflags", "build.rustdocflags"):
+            for flags in ("-Ctarget-cpu=native -C target-feature=+sse4.2,-avx",
+                          "-Cforce-frame-pointers --codegen=force-unwind-tables=on",
+                          ["--codegen", "force-frame-pointers=no", "-C", "force-unwind-tables"],
+                          ["--codegen=target-cpu=x86-64-v3", "--codegen", "target-feature=+aes"]):
+                self.assertTrue(allowed(key + "=" + json.dumps(flags)))
+            for arg in ("target-cpu=help", "target-cpu=@file", "target-feature=avx",
+                        "force-frame-pointers=bogus", "force-unwind-tables=",
+                        "force-frame-pointers=yes -Clinker=other",
+                        "target-feature=+sse2,", "target-feature=+sse2 -Clinker=other",
+                        "codegen-backend=llvm", "linker=other"):
+                self.assertFalse(allowed(key + "=" + json.dumps(["-C", arg])))
+
     def test_documentation_flags_are_rustdoc_only(self):
         allowed = API["inline_config_allowed"]
         for flags in (["--document-private-items", "--default-theme", "ayu"],
@@ -253,11 +268,14 @@ class WrapperTests(unittest.TestCase):
     def test_runtime_environment(self):
         allowed = API["inline_config_allowed"]
         for setting in ('env.RUST_TEST_THREADS="2"', "env.RUST_TEST_THREADS.force=true",
+                        "env.RAYON_NUM_THREADS='0'", "env.RAYON_NUM_THREADS.value='2'", "env.RAYON_NUM_THREADS.force=true",
                         "env.NO_COLOR='1'", "env.CLICOLOR.force=false", "env.CLICOLOR_FORCE.value=''",
                         "env.RUST_TEST_NOCAPTURE.value='1'", "env.RUST_BACKTRACE='full'",
                         "env.RUST_LIB_BACKTRACE='0'"):
             self.assertTrue(allowed(setting))
         for setting in ("env.NO_COLOR='full'", "env.RUST_TEST_THREADS='0'", "env.RUST_TEST_THREADS=2",
+                        "env.RAYON_NUM_THREADS=2", "env.RAYON_NUM_THREADS=''", "env.RAYON_NUM_THREADS='-1'",
+                        "env.RAYON_NUM_THREADS='18446744073709551616'", "env.RAYON_NUM_THREADS.relative=true",
                         "env.RUST_BACKTRACE.relative=true", "env.RUST_TEST_NOCAPTURE='full'",
                         "env.RUSTC.force=true", "env.RUSTFLAGS='1'", "env.RUSTLE_BACKEND.value='1'",
                         "env.RUST_BACKTRACE='1'\nenv.RUSTC='1'"):

@@ -1950,7 +1950,8 @@ rustflags = ["--cfg=arm_ci"]
             self.require_clif()
         self.env.pop("RUSTLE_MIR_ADAPTER", None)
         (self.root / "src/main.rs").write_text("fn main() { let unused = 1; }")
-        (self.root / "ci.toml").write_text('[build]\nrustflags=["-Dwarnings"]\n')
+        (self.root / "ci.toml").write_text(
+            '[build]\nrustflags=["-Dwarnings", "-Cforce-frame-pointers=yes", "-C", "force-unwind-tables=yes"]\n')
         for item in ("0", "1"):
             with self.subTest(python=item):
                 env = dict(RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1")
@@ -1971,7 +1972,7 @@ rustflags = ["--cfg=arm_ci"]
         key = f"target.{triple}.rustflags"
         variable = key.replace(".", "_").replace("-", "_").upper()
         (self.root / "target-flags.toml").write_text(
-            'build.rustflags=["--cfg=from_build"]\n' + key + '=["--cfg=from_file"]\n')
+            'build.rustflags=["--cfg=from_build"]\n' + key + '=["--cfg=from_file", "-Ctarget-cpu=native"]\n')
         for python in ("0", "1"):
             for rustflags in ("", "--cfg=from_environment"):
                 with self.subTest(python=python, rustflags=rustflags):
@@ -3005,17 +3006,18 @@ panic="immediate-abort"
         (self.root / "src/lib.rs").write_text(
             '#[test] fn runtime_env() {\n'
             '    assert_eq!(std::env::var("RUST_TEST_THREADS").unwrap(), "1");\n'
+            '    assert_eq!(std::env::var("RAYON_NUM_THREADS").unwrap(), "2");\n'
             '    assert_eq!(std::env::var("RUST_BACKTRACE").unwrap(), "full");\n'
             '    assert_eq!(std::env::var("NO_COLOR").unwrap(), "1");\n'
             '}\n')
         (self.root / "runtime.toml").write_text(
             '[env]\nRUST_TEST_THREADS={value="1",force=true}\nRUST_BACKTRACE="0"\n'
-            'NO_COLOR={value="1",force=true}\n')
+            'RAYON_NUM_THREADS={value="2",force=true}\nNO_COLOR={value="1",force=true}\n')
         for python in ("0", "1"):
             with self.subTest(python=python):
                 result = self.invoke("test", "--lib", "--config", "runtime.toml",
                                      RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=python,
-                                     RUST_TEST_THREADS="2", RUST_BACKTRACE="full", NO_COLOR="")
+                                     RUST_TEST_THREADS="2", RAYON_NUM_THREADS="1", RUST_BACKTRACE="full", NO_COLOR="")
                 self.assertIn("1 passed", result.stdout)
 
     def test_docsrs_cfg_and_environment(self):
@@ -3030,7 +3032,7 @@ panic="immediate-abort"
             '#[cfg(from_env)] pub fn environment_docs() {}\n')
         (self.root / "docs.toml").write_text(
             '[build]\nrustdocflags=["--cfg", "docsrs", "--document-private-items", "--default-theme=ayu", '
-            '"-Zunstable-options", "--document-hidden-items"]\n')
+            '"-Zunstable-options", "--document-hidden-items", "-C", "target-cpu=native"]\n')
         for python in ("0", "1"):
             for source in ("", "RUSTDOCFLAGS"):
                 with self.subTest(python=python, source=source):
@@ -3436,6 +3438,8 @@ fn unwind() { panic!("expected"); }
         # Exercise both rustc wrappers before compiler validation. Cargo and
         # rustdoc can forward split flags or underscore spellings.
         env = dict(self.env, RUSTLE_WRAPPING="1", RUSTLE_CLIF_BACKEND="clif")
+        tsan = ["-Zsanitizer=thread", "-Zexternal-clangrt", "-Cpanic=abort",
+                "-Zpre-link-arg=-Wl,--push-state,--no-as-needed,-l:libtsan.so,--pop-state"]
         good = ("-Clto=off", "--codegen=lto=false", "-C", "lto=n", "-Zthinlto=no",
                 "-Zsplit_lto_unit=false", "-Zdylib-lto=n", "-Cinstrument_coverage=n",
                 "-Cinstrument-coverage=0", "-Zinstrument-xray=off", "-Zinstrument-xray=never", "-Zinstrument_mcount=no",
@@ -3467,6 +3471,12 @@ fn unwind() { panic!("expected"); }
                 ("(rustle-asan-access-v1)", ["-Zsanitizer=address", "-Zexternal-clangrt",
                                                "-Zpre-link-arg=-Wl,--push-state,--no-as-needed,-l:libasan.so,--pop-state"], True),
                 ("(rustle-asan-access-v1)", ["-Zsanitizer=address"], False),
+                ("(rustle-tsan-access-v1)", [*tsan, "--target=x86_64-unknown-linux-gnu"], True),
+                ("(rustle-tsan-access-v1)", [*tsan, "--target=aarch64-unknown-linux-gnu"], False),
+                ("(rustle-asan-access-v1)", tsan, False),
+                ("(rustle-tsan-access-v1)", tsan[:-1], False),
+                ("(rustle-tsan-access-v1)", [*tsan, "-Zexternal-clangrt=no"], False),
+                ("(rustle-tsan-access-v1)", [*tsan, tsan[-1]], False),
                 ("(rustle-asan-access-v1)", ["-Zsanitizer=address", "-Zexternal-clangrt",
                                                "-Zpre-link-arg=-lasan"], False),
                 ("(rustle-lsan-v1)", ["-Zsanitizer=leak", "-Zexternal-clangrt",
