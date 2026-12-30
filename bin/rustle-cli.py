@@ -1841,6 +1841,12 @@ def cargo_globals(args, *, changed=None):
         elif not arg.startswith("-") and arg not in ("doctor", "daemon", "nextest", "help"):
             if changed and not manifest_opt_in(args[:index], "unstable-options"):
                 raise DirectoryError("Cargo -C requires -Zunstable-options before an alias")
+            # Cargo checks the script opt-in for embedded manifests. Never
+            # interpret the script's arguments as Cargo options.
+            name = arg.rpartition("/")[2]
+            if arg.endswith(".rs") or ("/" in arg and name and "." not in name):
+                args[:index + 1] = ["run", *args[:index], "--manifest-path=" + arg, "--"]
+                return
             args[index:index + 1] = build_alias(arg, changed)
             args.insert(0, args.pop(index))
             if args[0] == "clippy" and "--fix" in args[:args.index("--") if "--" in args else len(args)]:

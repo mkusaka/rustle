@@ -207,6 +207,7 @@ type WorkspaceProbe = (PathBuf, serde_json::Value);
 // path for a conventional package with one default binary.
 fn bare_project(
     flags: &[String],
+    configs: &[&str],
     probe: &mut Option<WorkspaceProbe>,
     mixed: &mut bool,
 ) -> Result<bool> {
@@ -248,7 +249,19 @@ fn bare_project(
             return Ok(true);
         }
     }
-    let data = metadata(&manifest, &[], flags)?;
+    // Automatic selection needs the same embedded-manifest opt-in as the
+    // eventual build. Do not expose unrelated, unvalidated overrides here.
+    let script: Vec<_> = configs
+        .iter()
+        .copied()
+        .filter(|value| {
+            value
+                .split_once('=')
+                .is_some_and(|(key, _)| key.trim() == "unstable.script")
+        })
+        .collect();
+    inline_config::validate(&script)?;
+    let data = metadata(&manifest, &script, flags)?;
     let bare = classify_bare(flags, &data, mixed)?;
     *probe = Some((std::path::absolute(manifest)?, data));
     Ok(bare)
@@ -1374,6 +1387,18 @@ fn cargo_globals(args: &mut Vec<OsString>) -> Result<Option<OsString>> {
                     )
                     .into());
                 }
+                // Use Cargo's embedded manifest gate, including opt-ins from
+                // configuration. Everything after the file is a program argument.
+                if arg.ends_with(".rs")
+                    || arg
+                        .rsplit_once('/')
+                        .is_some_and(|(_, name)| !name.is_empty() && !name.contains('.'))
+                {
+                    args[index] = format!("--manifest-path={arg}").into();
+                    args.insert(index + 1, "--".into());
+                    args.insert(offset, "run".into());
+                    return Ok(directory);
+                }
                 let expanded = build_alias(arg, directory.as_deref())?;
                 args.splice(index..=index, expanded);
                 args[offset..=index].rotate_right(1);
@@ -1645,7 +1670,7 @@ fn run(root: &Path, args: &[OsString]) -> Result<()> {
         && !cross
         && !testing
         && matches!(action, "build" | "run" | "watch")
-        && bare_project(flags, &mut probe, &mut mixed)?;
+        && bare_project(flags, &configs, &mut probe, &mut mixed)?;
     let clif = requested == "cranelift" || (automatic && (!bare || mixed));
     let only = clif_only(clif)?
         || cross
@@ -2509,6 +2534,39 @@ mod tests {
             &["-Zscript"],
         ] {
             assert!(!enabled(args));
+        }
+    }
+
+    #[test]
+    fn script_program_arguments() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        for file in ["my script.rs", "./tool", "dir.with.dot/file"] {
+            let mut args = [
+                "rustle", "-Z", "script", file, "--help", "--", "--config", "child",
+            ]
+            .map(OsString::from)
+            .to_vec();
+            let bytes = OsString::from_vec(vec![0xff]);
+            args.push(bytes.clone());
+            super::cargo_globals(&mut args).unwrap();
+            assert_eq!(args.pop(), Some(bytes));
+            assert_eq!(
+                args,
+                [
+                    "rustle",
+                    "run",
+                    "-Z",
+                    "script",
+                    &format!("--manifest-path={file}"),
+                    "--",
+                    "--help",
+                    "--",
+                    "--config",
+                    "child"
+                ]
+                .map(OsString::from)
+            );
         }
     }
 

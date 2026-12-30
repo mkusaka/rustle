@@ -298,6 +298,17 @@ class WrapperTests(unittest.TestCase):
                         change.assert_called_once_with(".")
                         change.reset_mock()
 
+    def test_direct_script_arguments(self):
+        for path in ("my script.rs", "./tool", "dir.with.dots/file"):
+            for prefix in (["-Zscript"], ["-Z", "script"], ["--config", "unstable.script=true"], []):
+                tail = ["--help", "--", "--config", "child", "-Zscript"]
+                args = [*prefix, path, *tail]
+                API["cargo_globals"](args)
+                self.assertEqual(args, ["run", *prefix, "--manifest-path=" + path, "--", *tail])
+        for path in ("./Cargo.toml", "dir/", "./tool.txt"):
+            with self.assertRaises(API["Error"]):
+                API["cargo_globals"](["-Zscript", path])
+
     def test_build_aliases_stay_in_rustle(self):
         aliases = {"unit": ["t", "--manifest-path", "some app/Cargo.toml"],
                    "ci": "unit --locked", "start": ["run", "--", "--frozen", "some text"],

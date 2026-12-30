@@ -97,6 +97,9 @@ class RustupCargo(unittest.TestCase):
             self.assertEqual(self.invoke("-Zscript", path, "--help"),
                              ["cargo-rustle", "rustle", "run", "-Zscript", "--manifest-path=" + path,
                               "--", "--help"])
+        self.assertEqual(self.invoke("rustle", "-Zscript", "app.rs", "--help", "--"),
+                         ["cargo-rustle", "rustle", "run", "-Zscript", "--manifest-path=app.rs",
+                          "--", "--help", "--"])
         self.assertEqual(self.invoke("-Zscript", "test", "-m", "src.rs"),
                          ["cargo-rustle", "rustle", "test", "-Zscript", "-m", "src.rs"])
 

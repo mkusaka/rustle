@@ -2054,6 +2054,10 @@ rustflags = ["--cfg=arm_ci"]
                                          CARGO_HOME=str(self.root / "cache"),
                                          RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1")
                     self.assertEqual(result.stdout.strip(), "standalone")
+                    configured = self.invoke("--config", "unstable.script=true", "./" + name, "--help",
+                                             RUSTLE_PYTHON=item, CARGO_HOME=str(self.root / "cache"),
+                                             RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1")
+                    self.assertEqual(configured.stdout.strip(), "standalone")
                     self.assertFalse((self.root / "target").exists())
 
     def test_workspace_profile_opt_ins(self):
