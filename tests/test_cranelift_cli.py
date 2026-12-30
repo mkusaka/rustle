@@ -1481,6 +1481,28 @@ debug-assertions = false
                     self.assertEqual(flags & {"from_file", "from_inline", "from_environment"},
                                      {"from_environment"} if source else {"from_file", "from_inline"})
 
+    def test_target_cfg_flags_override_build_settings(self):
+        self.env.update(RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1")
+        if not self.env.get("RUSTLE_CLIF_BACKEND"):
+            self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        triple = f"{os.uname().machine}-unknown-linux-gnu"
+        key = f"target.{triple}.rustflags"
+        variable = key.replace(".", "_").replace("-", "_").upper()
+        (self.root / "target-flags.toml").write_text(
+            'build.rustflags=["--cfg=from_build"]\n' + key + '=["--cfg=from_file"]\n')
+        for python in ("0", "1"):
+            for rustflags in ("", "--cfg=from_environment"):
+                with self.subTest(python=python, rustflags=rustflags):
+                    env = {"RUSTLE_PYTHON": python, "CARGO_" + variable: "--cfg=from_target_env"}
+                    if rustflags:
+                        env["RUSTFLAGS"] = rustflags
+                    result = self.invoke("rustc", "-Zunstable-options", "--print", "cfg",
+                                         "--config", "target-flags.toml",
+                                         "--config", key + '=["--cfg=from_cli"]', **env)
+                    expected = {"from_environment"} if rustflags else {"from_file", "from_cli", "from_target_env"}
+                    self.assertEqual({s for s in result.stdout.splitlines() if s.startswith("from_")}, expected)
+
     def test_inline_config_scalars(self):
         self.require_clif()
         (self.root / "build.rs").write_text(
@@ -2312,6 +2334,28 @@ panic="immediate-abort"
                 self.assertIn("1 passed", result.stdout)
                 self.assertIn("1 filtered out", result.stdout)
                 self.assertIn("rustle-clif: rustdoc", result.stderr)
+
+    def test_docsrs_cfg_and_environment(self):
+        self.env.update(RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1")
+        if not self.env.get("RUSTLE_CLIF_BACKEND"):
+            self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        (self.root / "src/lib.rs").write_text(
+            '#[cfg(docsrs)] pub fn hosted_docs() {}\n'
+            '#[cfg(from_env)] pub fn environment_docs() {}\n')
+        (self.root / "docs.toml").write_text('[build]\nrustdocflags=["--cfg", "docsrs"]\n')
+        for python in ("0", "1"):
+            for source in ("", "RUSTDOCFLAGS"):
+                with self.subTest(python=python, source=source):
+                    env = {"RUSTLE_PYTHON": python}
+                    out = self.root / ("docs-" + python + source)
+                    if source:
+                        env[source] = "--cfg=from_env"
+                    result = self.invoke("doc", "--no-deps", "--lib", "--target-dir", str(out),
+                                         "--config", "docs.toml", **env)
+                    self.assertIn("rustle-clif: rustdoc", result.stderr)
+                    self.assertEqual(any(out.rglob("clif_app/fn.hosted_docs.html")), not source)
+                    self.assertEqual(any(out.rglob("clif_app/fn.environment_docs.html")), bool(source))
 
     def test_doc_and_rustdoc(self):
         self.require_clif()

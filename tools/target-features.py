@@ -110,8 +110,12 @@ replace(anchor, anchor + """
                 && sess.opts.prints.iter().all(|p| matches!(p.kind,
                     PrintKind::FileNames | PrintKind::Sysroot | PrintKind::SplitDebuginfo
                     | PrintKind::CrateName | PrintKind::Cfg));
+            // EarlySession has no TyCtxt. Check explicit output kinds before
+            // metadata emission and check resolved crate types in codegen_crate.
+            #[allow(rustc::bad_opt_access)]
+            let requested_types = &sess.opts.crate_types;
             if sess.tls_model() == TlsModel::LocalExec
-                && rustle_shared_output(&sess.opts.crate_types) && !file_probe
+                && rustle_shared_output(requested_types) && !file_probe
             {
                 sess.dcx().fatal("local-exec TLS cannot be linked into a shared library");
             }
