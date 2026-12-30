@@ -11,10 +11,12 @@ VALUES = [0xffff8000112233445566778899aabbcc, 0x7fff9876aabbccddeeff001123456789
           0x7ff800008899aabb, 0x7e22]
 
 
-def fixture():
+def fixture(reduced=False):
     src = ["#![feature(f128,f16)]\n" + h["PRELUDE"]]
     cases = []
     for n, named in product((1, 5, 7, 8, 9, 11), ("f64", "f128", "f16")):
+        if reduced and (n not in (7,9) or named == "f16"):
+            continue
         key = f"{n}_{named}"
         sig = ",".join(f"p{i}:{named}" for i in range(n))
         arg = {"f128": "q0", "f64": "d", "f16": "half"}[named]
@@ -46,8 +48,12 @@ def fixture():
 def main(compiler, plugin):
     root = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
     objdump, = (root / "lib/rustlib").glob("*/bin/llvm-objdump")
-    source, cases = fixture()
-    for target in ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"):
+    targets = ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl",
+               "aarch64-linux-android", "aarch64-unknown-freebsd", "aarch64-unknown-netbsd",
+               "aarch64-unknown-openbsd", "aarch64-unknown-managarm-mlibc", "aarch64-unknown-illumos",
+               "aarch64-unknown-redox", "aarch64-unknown-hermit", "aarch64-unknown-none")
+    for target in targets:
+        source, cases = fixture(target not in targets[:2])
         stock = mixed["compile_code"](compiler, objdump, target, "llvm", source)
         rustle = mixed["compile_code"](compiler, objdump, target, plugin, source)
         for label, sender, receiver in (("control",stock,stock),("send",rustle,stock),("receive",stock,rustle)):

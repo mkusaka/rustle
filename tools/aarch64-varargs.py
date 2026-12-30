@@ -15,7 +15,7 @@ path.write_text(head + """
             let target_spec = &fx.tcx.sess.target;
             let apple = target_spec.is_like_darwin;
             let windows = target_spec.is_like_windows;
-            if apple || windows || target_spec.os == rustc_target::spec::Os::Linux {
+            if apple || windows || crate::rustle_elf_aapcs64(target_spec) {
                 if target_spec.pointer_width != 64 || target_spec.endian != rustc_abi::Endian::Little {
                     fx.tcx.dcx().span_fatal(source_info.span, "unsupported AArch64 variadic data layout");
                 }
@@ -28,13 +28,13 @@ path.write_text(head + """
                     fixed_arg_count += usize::from(index < fixed_arg_count);
                 }
                 rustle_stack_signature(fx.tcx, fn_abi, &mut abi_params);
-                if fn_abi.args.iter().any(|a| !rustle_va_integer_or_scalar(fx.tcx, a))
+                if fn_abi.args.iter().any(|a| !rustle_va_supported(fx.tcx, a))
                     || abi_params.iter().any(|p| !(matches!(p.value_type,
                         types::I8 | types::I16 | types::I32 | types::I64 | types::I128 | types::F32 | types::F64)
                         || (!apple && !windows && matches!(p.value_type, types::F16 | types::F128))))
                 {
                     fx.tcx.dcx().span_fatal(source_info.span,
-                        "Rustle AArch64 variadic calls require scalars or integer-class aggregates");
+                        "unsupported AArch64 variadic argument class");
                 }
                 assert_eq!(abi_params.len(), call_args.len());
                 for (i, param) in abi_params.iter_mut().enumerate() {

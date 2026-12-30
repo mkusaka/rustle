@@ -12,10 +12,10 @@ PRELUDE = '#![feature(intrinsics,rustc_attrs,auto_traits)]\n' + mixed["SOURCE"].
 #[lang = "va_list"]
 #[repr(C)] pub struct VaList<'a> {
   pub stack:*mut u8,
-  #[cfg(target_os="linux")] pub gr_top:*mut u8,
-  #[cfg(target_os="linux")] pub vr_top:*mut u8,
-  #[cfg(target_os="linux")] pub gr_offs:i32,
-  #[cfg(target_os="linux")] pub vr_offs:i32,
+  #[cfg(not(any(target_vendor="apple",windows,target_os="uefi")))] pub gr_top:*mut u8,
+  #[cfg(not(any(target_vendor="apple",windows,target_os="uefi")))] pub vr_top:*mut u8,
+  #[cfg(not(any(target_vendor="apple",windows,target_os="uefi")))] pub gr_offs:i32,
+  #[cfg(not(any(target_vendor="apple",windows,target_os="uefi")))] pub vr_offs:i32,
   pub phantom:[&'a u8;0],
 }
 #[rustc_intrinsic] pub const unsafe fn va_arg<T>(ap:&mut VaList<'_>)->T;

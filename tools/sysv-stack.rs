@@ -68,12 +68,12 @@ fn rustle_stack_fixes<'tcx>(
     }
     if tcx.sess.target.arch == Arch::AArch64 && abi.conv == CanonAbi::C && abi.c_variadic
         && (tcx.sess.target.is_like_windows || tcx.sess.target.is_like_darwin
-            || tcx.sess.target.os == rustc_target::spec::Os::Linux)
+            || crate::rustle_elf_aapcs64(&tcx.sess.target))
     {
         if let Some(index) = aarch64_x7_pad(tcx, abi) {
             fixes.push((index, RustleStackFix::SkipWord));
         }
-        if tcx.sess.target.is_like_darwin {
+        if tcx.sess.target.is_like_darwin || crate::rustle_elf_aapcs64(&tcx.sess.target) {
             aarch64_hfa_fixes(tcx, abi, &mut fixes);
             fixes.sort_by_key(|&(index, _)| index);
         }
