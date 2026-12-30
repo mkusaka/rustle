@@ -1,3 +1,4 @@
+import os
 import shutil
 import subprocess
 import tempfile
@@ -36,6 +37,25 @@ class RustupCargo(unittest.TestCase):
         self.assertEqual(self.invoke("--offline", "metadata"),
                          ["cargo", "--offline", "metadata"])
         self.assertEqual(self.invoke("-vV"), ["cargo", "-vV"])
+
+    def test_package_fix_and_vendor_routes(self):
+        for cmd, flag in (("package", "--list"), ("fix", "--all-targets")):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.invoke("--offline", cmd, flag),
+                                 ["cargo-rustle", "rustle", cmd, "--offline", flag])
+        self.assertEqual(self.invoke("--locked", "vendor", "offline sources"),
+                         ["cargo", "--locked", "vendor", "offline sources"])
+        self.assertEqual(self.invoke("--list"), ["cargo", "--list"])
+
+    def test_fix_diagnoses_wrapper_before_activation(self):
+        for key in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
+                    "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"):
+            with self.subTest(key=key):
+                result = subprocess.run([self.shim, "--offline", "rustle", "fix"],
+                                        env={**os.environ, key: "wrapper"}, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(key, result.stderr)
+                self.assertFalse(result.stdout)
 
     def test_project_commands(self):
         for command in ("new", "init", "pkgid"):

@@ -14,6 +14,7 @@ NIGHTLY = "nightly-2026-11-13"
 MARKER = b"RUSTLE_RUSTC_V1\0"
 USAGE = """cargo [+toolchain] rustle build|run [Cargo arguments]
 cargo [+toolchain] rustle check [Cargo arguments] (Cranelift only)
+cargo [+toolchain] rustle fix [Cargo arguments] (Cranelift only)
 cargo [+toolchain] rustle clippy [Cargo arguments] [-- lint flags] (matching Clippy only)
 cargo [+toolchain] rustle doc [Cargo arguments] (Cranelift only)
 cargo [+toolchain] rustle package [Cargo arguments] (Cranelift only)
@@ -1257,7 +1258,7 @@ def plan(command, args, env, watch_inputs=None):
             requested = env["RUSTLE_ENGINE"] = "cranelift"
         else:
             requested = env["RUSTLE_ENGINE"] = "rattle"
-    if command in ("bench", "check", "clippy", "doc", "package", "rustc", "rustdoc") and requested != "cranelift":
+    if command in ("bench", "check", "fix", "clippy", "doc", "package", "rustc", "rustdoc") and requested != "cranelift":
         raise Error(f"use RUSTLE_ENGINE=cranelift with cargo rustle {command}")
     if nextest:
         if requested != "cranelift" or flags[:1] != ["run"]:
@@ -1287,7 +1288,7 @@ def plan(command, args, env, watch_inputs=None):
         if env.get("RUSTLE_ENGINE", "rattle") not in ("rattle", "direct", "o3"):
             raise Error("--release requires the O3 adapter")
         env["RUSTLE_ENGINE"] = "o3"
-    clif_build = requested == "cranelift" and (command in ("build", "check", "clippy", "rustc", "rustdoc") or (
+    clif_build = requested == "cranelift" and (command in ("build", "check", "fix", "clippy", "rustc", "rustdoc") or (
         command == "watch" and "--run" not in flags))
     if not (hosted and testing or clif_build) and (
             {"--bench", "--benches", "--all-targets", "--doc"} & set(flags) or
@@ -1381,6 +1382,9 @@ def plan(command, args, env, watch_inputs=None):
         env.pop("RUSTLE_WATCH_PROFILES", None)
         if "RUSTFLAGS" not in env and "CARGO_ENCODED_RUSTFLAGS" not in env:
             env["RUSTLE_WATCH_PROFILES"] = str(profile_directory(out, metadata["workspace_root"]))
+    if command == "fix" and "RUSTLE_RUSTC_PROXY" not in env:
+        # Cargo fix takes over RUSTC_WRAPPER, including on portable hosts.
+        env.update(RUSTLE_RUSTC_PROXY=str(ROOT / "bin/selected/rustc"), RUSTLE_CARGO_RUSTC=env["RUSTC"])
     if requested == "cranelift" and "RUSTLE_RUSTC_PROXY" in env:
         # Build scripts may invoke $RUSTC without Cargo's outer wrapper.
         env["RUSTC"] = env["RUSTLE_RUSTC_PROXY"]
@@ -1482,7 +1486,7 @@ def main(args):
     if command == "daemon" and rest in (["start"], ["status"], ["stop"]):
         driver = env.get("RUSTLE_DRIVER", str(ROOT / "bin/rustle-driver"))
         os.execvp(driver, [driver, command, *rest])
-    if command not in ("build", "check", "clippy", "doc", "package", "rustc", "rustdoc", "run", "watch", "test", "bench", "nextest"):
+    if command not in ("build", "check", "fix", "clippy", "doc", "package", "rustc", "rustdoc", "run", "watch", "test", "bench", "nextest"):
         raise Error(f"unsupported command {command}; see cargo rustle help")
     inputs = set() if command == "watch" else None
     cmd, root, target = plan(command, rest, env, inputs)

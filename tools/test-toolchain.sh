@@ -65,6 +65,10 @@ proxy() {
     mkdir library
     proxy --offline init --lib --vcs none library
     test -s library/src/lib.rs
+    printf '%s\n' 'pub fn value() -> u32 { let mut n = 12; n }' >library/src/lib.rs
+    proxy --offline fix --allow-no-vcs --all-targets --manifest-path library/Cargo.toml \
+        >fix-out 2>fix-log
+    grep -Fq 'let n = 12;' library/src/lib.rs
     # Cargo recompiles the extracted crate during verification.
     proxy --offline package --manifest-path library/Cargo.toml --target-dir "$tmp/dist" \
         >package-out 2>package-log

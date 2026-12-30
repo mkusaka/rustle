@@ -812,8 +812,8 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         Some("r") => "run",
         Some("t") => "test",
         Some(
-            name @ ("build" | "check" | "doc" | "rustc" | "rustdoc" | "run" | "watch" | "test"
-            | "bench" | "nextest" | "package"),
+            name @ ("build" | "check" | "fix" | "doc" | "rustc" | "rustdoc" | "run" | "watch"
+            | "test" | "bench" | "nextest" | "package"),
         ) => name,
         _ => return Err(fallback().into()),
     };
@@ -891,7 +891,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     };
     if matches!(
         action,
-        "bench" | "check" | "doc" | "package" | "rustc" | "rustdoc"
+        "bench" | "check" | "fix" | "doc" | "package" | "rustc" | "rustdoc"
     ) && !clif
     {
         return Err(format!("use RUSTLE_ENGINE=cranelift with cargo rustle {action}").into());
@@ -926,10 +926,11 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         _ => "0",
     };
     let hosted = mode_hosted != "0";
-    // Cargo build, check, rustc and rustdoc select libtest harnesses via
+    // Cargo build, check, fix, rustc and rustdoc select libtest harnesses via
     // --all-targets, --tests and --benches.
-    let clif_build =
-        clif && (matches!(action, "build" | "check" | "rustc" | "rustdoc") || (watching && !rerun));
+    let clif_build = clif
+        && (matches!(action, "build" | "check" | "fix" | "rustc" | "rustdoc")
+            || (watching && !rerun));
     if !(testing && hosted || clif_build)
         && flags.iter().any(|a| {
             matches!(
@@ -1331,7 +1332,9 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         cmd.env_remove("RUSTLE_CARGO_RUSTC");
         cmd.env_remove("RUSTLE_FORWARDED_BACKEND");
         cmd.env_remove("RUSTLE_RUSTC_PROXY");
-        if cranelift::version_line(&version).is_empty() {
+        // Cargo fix installs its own rustc wrapper. Keep Rustle's checks
+        // and target sysroot selection on the inner compiler invocation.
+        if action == "fix" || cranelift::version_line(&version).is_empty() {
             let proxy = root.join("bin/selected/rustc");
             cmd.env("RUSTC", &proxy);
             cmd.env("RUSTLE_RUSTC_PROXY", proxy);

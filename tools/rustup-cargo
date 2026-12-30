@@ -5,15 +5,6 @@ bundle=$(dirname "$(dirname "$(realpath -e "$0")")")
 host=$(realpath -e "$bundle/host")
 product=$(realpath -e "$bundle/product")
 repo=$(realpath -e "$bundle/repo")
-# This is a single invocation. Keep explicit run-mode options while
-# replacing any unrelated toolchain/backend settings from the parent shell.
-mode=${RUSTLE_MODE-}
-resident=${RUSTLE_RESIDENT-}
-source "$repo/tools/activate-portable.sh" "$host" "$product"
-if [[ -n $mode ]]; then export RUSTLE_MODE="$mode"; fi
-if [[ -n $resident ]]; then export RUSTLE_RESIDENT="$resident"; fi
-# Never re-enter this shim via Cargo's environment, an alias or PATH.
-export CARGO="$host/bin/cargo"
 # Rustle plans builds from the subcommand. Move only known Cargo globals
 # behind it, leaving all target/program arguments (including --) untouched.
 globals=()
@@ -35,6 +26,26 @@ while (( $# )); do
     esac
     shift
 done
+# Activation clears parent wrappers. Diagnose conflicts before Cargo fix
+# can change any source files under a different compiler configuration.
+if [[ ${1:-} == fix || ( ${1:-} == rustle && ${2:-} == fix ) ]]; then
+    for name in RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER \
+                CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER; do
+        if [[ -n ${!name:-} ]]; then
+            echo "Rustle fix conflicts with $name" >&2
+            exit 2
+        fi
+    done
+fi
+# This is a single invocation. Keep explicit run-mode options while
+# replacing any unrelated toolchain/backend settings from the parent shell.
+mode=${RUSTLE_MODE-}
+resident=${RUSTLE_RESIDENT-}
+source "$repo/tools/activate-portable.sh" "$host" "$product"
+if [[ -n $mode ]]; then export RUSTLE_MODE="$mode"; fi
+if [[ -n $resident ]]; then export RUSTLE_RESIDENT="$resident"; fi
+# Never re-enter this shim via Cargo's environment, an alias or PATH.
+export CARGO="$host/bin/cargo"
 case "${1:-}" in
     rustle) shift ;;
     rm)
@@ -45,7 +56,7 @@ case "${1:-}" in
         exec "$CARGO" "${globals[@]}" "$@" ;;
 esac
 case "${1:-}" in
-    b|build|c|check|clippy|d|doc|r|run|t|test|watch|bench|package|rustc|rustdoc|nextest)
+    b|build|c|check|fix|clippy|d|doc|r|run|t|test|watch|bench|package|rustc|rustdoc|nextest)
         action=("$1")
         shift
         if [[ ${action[0]} == nextest && ${1:-} == run ]]; then
