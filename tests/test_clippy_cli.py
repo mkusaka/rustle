@@ -31,6 +31,35 @@ class ClippyCLI(unittest.TestCase):
                 tools(env, "key")
             self.assertNotIn("RUSTLE_CLIPPY_DRIVER", env)
 
+    def test_staged_driver_must_match_before_execution(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "lib/rustlib").mkdir(parents=True)
+            env = dict(RUSTLE_REAL_RUSTC=str(root / "bin/rustc"), RUSTLE_CLIF_BACKEND="cranelift")
+            digest = {}
+            for name in ("rustc", "cargo-clippy", "clippy-driver"):
+                tool = root / "bin" / name
+                tool.write_text("#!/bin/sh\necho 'Cranelift version: fixture'\n")
+                tool.chmod(0o755)
+                digest[name] = MODULE["sha256"](tool)
+            manifest = root / "lib/rustlib/rustle-clippy.json"
+            manifest.write_text(json.dumps(digest))
+            link = root / "bundle/bin/rustc"
+            link.parent.mkdir(parents=True)
+            link.symlink_to(root / "bin/rustc")
+            env["RUSTLE_REAL_RUSTC"] = str(link)
+            cmd, _ = MODULE["clippy_tools"](env, "key")
+            self.assertEqual(cmd, str(root / "bin/cargo-clippy"))
+            marker = root / "ran"
+            env["MARKER"] = str(marker)
+            (root / "bin/clippy-driver").write_text('#!/bin/sh\n: > "$MARKER"\n')
+            with self.assertRaisesRegex(MODULE["Error"], "digest mismatch"):
+                MODULE["clippy_tools"](env, "key")
+            self.assertFalse(marker.exists())
+
     @unittest.skipUnless(CLI.is_file() and PLUGIN.is_file(), "build CLI and backend first")
     def test_clippy_checks_workspace_with_host_dependencies(self):
         toolchain = Path(subprocess.check_output(["rustc", NIGHTLY, "--print", "sysroot"], text=True).strip())

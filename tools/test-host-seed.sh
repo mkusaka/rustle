@@ -114,6 +114,19 @@ mkdir -p "$lib"
 echo "int probe(void){return 42;}" | gcc -x c -c - -o probe.o
 gcc-ar crs "$lib/libstd-probe.rlib" probe.o
 SH
+    # The fixture builds empty binaries. Check Clippy dispatch and staging here.
+    # The real portable build runs the lint and loader checks.
+    cat >tools/test-host-clippy.py <<'PY'
+from pathlib import Path
+import sys
+
+host, product = map(Path, sys.argv[1:])
+assert (host / "lib/rustlib/rustle-clippy.json").is_file()
+assert (product / "cargo-rustle").is_file()
+assert (product / "librustc_codegen_rustle.so").is_file()
+assert (product / "sysroot/lib/rustlib/src/rust/library/Cargo.lock").is_file()
+(product / "clippy-tested").touch()
+PY
     chmod +x tools/build-sysroot.sh
     export CARGO_NET_OFFLINE=true
     cat >crates/backend/Cargo.lock <<'LOCK'
@@ -127,6 +140,11 @@ LOCK
     HOST_CC=clang TARGET_CC=clang AR=llvm-ar CFLAGS=-flto CARGO_BUILD_RUSTFLAGS=-Cembed-bitcode=yes \
         RUSTDOC=reject CARGO_BUILD_RUSTDOC=reject RUSTC_WORKSPACE_WRAPPER=reject \
         tools/build-portable.sh "$seed" product
+    if [[ -f $seed/lib/rustlib/rustle-clippy.json ]]; then
+        test -f product/clippy-tested
+    else
+        test ! -e product/clippy-tested
+    fi
     test -f product/sysroot/lib/rustlib/src/rust/library/Cargo.lock
     grep -Fq 'path = "vendor/' product/sysroot/lib/rustlib/src/rust/library/Cargo.toml
 )
