@@ -1099,21 +1099,71 @@ fn base_dir(
     Ok(Some(base))
 }
 
+// Cargo separates option syntax errors (1) from failures applying -C (101).
+#[derive(Debug)]
+struct DirectoryError(&'static str);
+
+impl std::fmt::Display for DirectoryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for DirectoryError {}
+
 // Cargo accepts global flags before the subcommand. Move only that action
 // so option values and the full argument tail keep their original order.
-fn cargo_globals(args: &mut Vec<OsString>) {
+fn cargo_globals(args: &mut Vec<OsString>) -> Result<Option<OsString>> {
+    let mut directory = None;
     let offset = usize::from(args.first().is_some_and(|a| a == "rustle"));
     let mut index = offset;
     while let Some(arg) = args.get(index).and_then(|arg| arg.to_str()) {
+        // Split only the outer verbosity flag. The rest is a -C path
+        // or -Z value, and may contain arbitrary additional letters.
+        if let Some(suffix) = arg
+            .strip_prefix("-q")
+            .or_else(|| arg.strip_prefix("-v").map(|s| s.trim_start_matches('v')))
+            && suffix.starts_with(['C', 'Z'])
+        {
+            let prefix = &arg[..arg.len() - suffix.len()];
+            let expanded = [OsString::from(prefix), OsString::from(format!("-{suffix}"))];
+            args.splice(index..=index, expanded);
+            index += 1;
+            continue;
+        }
         match arg {
             "--quiet" | "-q" | "--verbose" | "--offline" | "--frozen" | "--locked" => {}
+            _ if arg.starts_with("-C") => {
+                if directory.is_some() {
+                    return Err("duplicate -C option".into());
+                }
+                let (value, count) = if arg == "-C" {
+                    let value = args
+                        .get(index + 1)
+                        .filter(|v| !v.as_encoded_bytes().starts_with(b"-") || *v == "-")
+                        .ok_or("missing value for -C")?;
+                    (value.clone(), 2)
+                } else {
+                    let raw = &arg[2..];
+                    (OsString::from(raw.strip_prefix('=').unwrap_or(raw)), 1)
+                };
+                if value.is_empty() {
+                    return Err("missing value for -C".into());
+                }
+                directory = Some(value);
+                args.drain(index..index + count);
+                continue;
+            }
             "--color" | "--config" | "-Z" => {
                 index += 1;
                 if args
                     .get(index)
                     .is_none_or(|value| value.as_encoded_bytes().starts_with(b"-"))
                 {
-                    return;
+                    if directory.is_some() && arg == "-Z" {
+                        return Err("missing value for -Z".into());
+                    }
+                    return Ok(directory);
                 }
             }
             _ if arg.starts_with("--config=")
@@ -1127,14 +1177,24 @@ fn cargo_globals(args: &mut Vec<OsString>) {
             | "watch" | "metadata" | "locate-project" | "tree" | "pkgid" | "vendor" | "fetch"
             | "generate-lockfile" | "info" | "config" | "read-manifest" | "verify-project"
             | "new" | "init" | "add" | "remove" | "rm" | "update" | "uninstall" => {
+                // Cargo validates -C before expanding a built-in alias.
+                if directory.is_some()
+                    && matches!(arg, "b" | "c" | "d" | "r" | "t" | "rm")
+                    && !manifest_opt_in(&utf8_args(&args[offset..index])?, "unstable-options")
+                {
+                    return Err(DirectoryError(
+                        "Cargo -C requires -Zunstable-options before an alias",
+                    )
+                    .into());
+                }
                 args[offset..=index].rotate_right(1);
-                return;
+                return Ok(directory);
             }
             "nextest" if index > offset => {
                 // Cargo options belong after nextest's action. Only translate
                 // verbosity from the outer Cargo invocation, never the runner.
                 let Some(pos) = nextest_position(&args[index + 1..]) else {
-                    return;
+                    return Ok(directory);
                 };
                 let end = index + 1 + pos;
                 let mut routed = args[index..=end].to_vec();
@@ -1149,12 +1209,13 @@ fn cargo_globals(args: &mut Vec<OsString>) {
                     }
                 }
                 args.splice(offset..=end, routed);
-                return;
+                return Ok(directory);
             }
-            _ => return,
+            _ => return Ok(directory),
         }
         index += 1;
     }
+    Ok(directory)
 }
 
 // Global nextest options can precede the subcommand. A path or a
@@ -1191,15 +1252,24 @@ fn nextest_position(flags: &[impl AsRef<OsStr>]) -> Option<usize> {
     None
 }
 
-// cargo run gives the binary everything from its first positional
-// argument onward. Skip values of Cargo options, including short clusters.
-fn run_argument_start(args: &[OsString]) -> usize {
+// Cargo run, rustc and rustdoc forward everything from the first positional
+// onward. Skip values of Cargo options, including short clusters.
+fn run_argument_start(args: &[OsString], compiler: bool) -> usize {
     let mut iter = args.iter().enumerate();
     while let Some((index, arg)) = iter.next() {
         if arg == "-" || !arg.as_encoded_bytes().starts_with(b"-") {
             return index;
         }
         let Some(arg) = arg.to_str() else { continue };
+        if compiler
+            && matches!(
+                arg,
+                "--test" | "--bench" | "--print" | "--crate-type" | "--output-format"
+            )
+        {
+            iter.next();
+            continue;
+        }
         if matches!(
             arg,
             "--bin"
@@ -1282,9 +1352,10 @@ fn run(root: &Path, args: &[OsString]) -> Result<()> {
         .unwrap_or(command.len());
     let watching = action == "watch";
     let mut split = delimiter;
-    if action == "run" || watching {
-        let start = 1 + run_argument_start(&command[1..delimiter]);
-        if action == "run" || command[1..start].iter().any(|s| s == "--run") {
+    let compiler = matches!(action, "rustc" | "rustdoc");
+    if compiler || action == "run" || watching {
+        let start = 1 + run_argument_start(&command[1..delimiter], compiler);
+        if !watching || command[1..start].iter().any(|s| s == "--run") {
             split = start;
         }
     }
@@ -1292,9 +1363,12 @@ fn run(root: &Path, args: &[OsString]) -> Result<()> {
     let flags = utf8_args(flags)?;
     // Consult only Cargo options. The executable may have its own --help.
     if (action == "nextest" && matches!(flags.get(1).map(String::as_str), Some("-V" | "--version")))
-        || flags
-            .iter()
-            .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+        || flags.iter().any(|arg| {
+            arg == "--help"
+                || arg
+                    .strip_prefix('-')
+                    .is_some_and(|s| s.trim_start_matches(['q', 'v']) == "h")
+        })
     {
         return Err(fallback().into());
     }
@@ -1715,9 +1789,8 @@ fn run(root: &Path, args: &[OsString]) -> Result<()> {
         cmd.env("RUSTDOC", sysroot.join("bin/rustdoc"));
         false
     };
-    if action == "rustc"
-        && let Some(extra) = tail.get(1..)
-    {
+    if action == "rustc" && !tail.is_empty() {
+        let extra = if split < delimiter { tail } else { &tail[1..] };
         // Reject conflicts before Cargo starts host builds. The wrapper
         // validates the final arguments again, including merged rustflags.
         let selected = cmd
@@ -2045,8 +2118,29 @@ fn launch() -> Result<()> {
         let args = utf8_args(&args)?;
         return wrapper(&args[0], &args[1..]);
     }
-    cargo_globals(&mut args);
-    run(&launcher_root()?, &args)
+    let root = launcher_root()?;
+    if let Some(directory) = cargo_globals(&mut args)? {
+        // A compiler flag or application argument cannot enable Cargo -C.
+        let offset = usize::from(args.first().is_some_and(|a| a == "rustle"));
+        let action = args
+            .get(offset)
+            .ok_or(DirectoryError("Cargo -C requires -Zunstable-options"))?;
+        let rest = &args[offset + 1..];
+        let mut end = rest.iter().position(|a| a == "--").unwrap_or(rest.len());
+        let compiler = action == "rustc" || action == "rustdoc";
+        if compiler || action == "r" || action == "run" || action == "watch" {
+            let start = run_argument_start(&rest[..end], compiler);
+            if action != "watch" || rest[..start].iter().any(|a| a == "--run") {
+                end = start;
+            }
+        }
+        if !manifest_opt_in(&utf8_args(&rest[..end])?, "unstable-options") {
+            return Err(DirectoryError("Cargo -C requires -Zunstable-options").into());
+        }
+        env::set_current_dir(directory)
+            .map_err(|_| DirectoryError("could not change to requested directory"))?;
+    }
+    run(&root, &args)
 }
 
 fn launcher_root() -> Result<PathBuf> {
@@ -2077,7 +2171,11 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("rustle: {err}");
-            ExitCode::FAILURE
+            if err.is::<DirectoryError>() {
+                ExitCode::from(101)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
@@ -2245,7 +2343,7 @@ mod tests {
             ]
             .map(std::ffi::OsString::from)
             .to_vec();
-            super::cargo_globals(&mut args);
+            super::cargo_globals(&mut args).unwrap();
             assert_eq!(
                 args,
                 [
@@ -2260,6 +2358,35 @@ mod tests {
                 .map(std::ffi::OsString::from)
             );
         }
+    }
+
+    #[test]
+    fn clustered_directory_and_unstable_options() {
+        let mut args = [
+            "rustle",
+            "-vvC=app",
+            "-vZunstable-options",
+            "r",
+            "--",
+            "-qCx",
+        ]
+        .map(std::ffi::OsString::from)
+        .to_vec();
+        let directory = super::cargo_globals(&mut args).unwrap().unwrap();
+        assert_eq!(directory, "app");
+        assert_eq!(
+            args,
+            [
+                "rustle",
+                "r",
+                "-vv",
+                "-v",
+                "-Zunstable-options",
+                "--",
+                "-qCx"
+            ]
+            .map(std::ffi::OsString::from)
+        );
     }
 
     #[test]
@@ -2309,7 +2436,7 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             let mut args = parse(input);
-            super::cargo_globals(&mut args);
+            super::cargo_globals(&mut args).unwrap();
             assert_eq!(args, parse(expected));
         }
     }
@@ -2334,9 +2461,23 @@ mod tests {
                 .iter()
                 .map(std::ffi::OsString::from)
                 .collect::<Vec<_>>();
-            assert_eq!(super::run_argument_start(&args), prefix.len());
+            assert_eq!(super::run_argument_start(&args, false), prefix.len());
             args.extend(["-", "--target", "app"].map(std::ffi::OsString::from));
-            assert_eq!(super::run_argument_start(&args), prefix.len());
+            assert_eq!(super::run_argument_start(&args, false), prefix.len());
+        }
+    }
+
+    #[test]
+    fn compiler_argument_boundary() {
+        for (option, value) in [
+            ("--test", "unit"),
+            ("--bench", "timing"),
+            ("--print", "cfg"),
+            ("--crate-type", "lib"),
+            ("--output-format", "html"),
+        ] {
+            let args = [option, value, "input", "--help"].map(std::ffi::OsString::from);
+            assert_eq!(super::run_argument_start(&args, true), 2);
         }
     }
 

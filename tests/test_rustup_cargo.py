@@ -46,17 +46,40 @@ class RustupCargo(unittest.TestCase):
         self.assertEqual(self.invoke("-C", str(project), "build", "-Zunstable-options"),
                          [str(project.resolve()), "rustle", "build", "-Zunstable-options"])
 
+    def test_clustered_directory_and_unstable_options(self):
+        self.assertEqual(self.invoke("-C.", "-qZunstable-options", "locate-project"),
+                         ["cargo", "-q", "-Zunstable-options", "locate-project"])
+        self.assertEqual(self.invoke("-vvC=.", "-Zunstable-options", "r", "--", "-qCchild"),
+                         ["cargo-rustle", "rustle", "r", "-vv", "-Zunstable-options", "--", "-qCchild"])
+        self.assertEqual(self.invoke("-vZ", "bindeps", "nextest", "run"),
+                         ["cargo-rustle", "rustle", "nextest", "run", "--cargo-verbose", "-Zbindeps"])
+
+    def test_change_directory_alias_order(self):
+        for action in ("b", "c", "d", "r", "t", "rm"):
+            with self.subTest(action=action):
+                args = ["-C.", "--offline", action, "-Zunstable-options", "--help"]
+                rejected = subprocess.run([self.shim, *args], capture_output=True, text=True)
+                self.assertEqual(rejected.returncode, 101)
+                self.assertIn("requires -Zunstable-options", rejected.stderr)
+                self.assertIn("-Zunstable-options",
+                              self.invoke("-C.", "-Z", "unstable-options", action, "--help"))
+
     def test_change_directory_stops_at_implicit_app_arguments(self):
         for args in (("run", "hello", "-Zunstable-options"),
+                     ("rustc", "--test", "unit", "input", "-Zunstable-options"),
+                     ("rustdoc", "--output-format", "html", "input", "-Zunstable-options"),
                      ("r", "-qp", "app", "-", "-Z", "unstable-options"),
                      ("run", "--bin", "tool", "input", "-Z=unstable-options"),
                      ("watch", "--run", "input", "-Zunstable-options")):
             with self.subTest(args=args):
                 result = subprocess.run([self.shim, "-C", ".", *args], capture_output=True, text=True)
-                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.returncode, 101)
                 self.assertIn("requires -Zunstable-options", result.stderr)
         for args in (("run", "--bin", "tool", "-Z=unstable-options", "input"),
-                     ("r", "-qp", "app", "-Z", "unstable-options", "input"),
+                     ("run", "-qp", "app", "-Z", "unstable-options", "input"),
+                     ("run", "-m", "app/Cargo.toml", "--target-dir", "out", "-Zunstable-options"),
+                     ("rustc", "--print", "cfg", "-Zunstable-options"),
+                     ("rustdoc", "--output-format", "html", "-Zunstable-options"),
                      ("test", "filter", "-Zunstable-options")):
             self.assertEqual(self.invoke("-C", ".", *args), ["cargo-rustle", "rustle", *args])
 
@@ -205,13 +228,27 @@ class RustupCargo(unittest.TestCase):
                 self.assertEqual(self.invoke("--offline", cmd, *args),
                                  ["cargo", "--offline", "remove" if cmd == "rm" else cmd, *args])
 
+    def test_directory_error_status(self):
+        missing = str(self.shim.parent / "absent")
+        for code, args in (
+            (1, ["-C"]), (1, ["-C", "--offline"]), (1, ["-C.", "-Z"]),
+            (1, ["-Zunstable-options", "-C.", "-C=.", "run"]),
+            (101, ["-C.", "-Zscript", "./tool", "-Zunstable-options"]),
+            (101, ["-C.", "-Zscript", "tool.rs", "-Zunstable-options"]),
+            (101, ["-C", ".", "run", "--", "-Zunstable-options"]),
+            (101, ["-C", missing, "-Zunstable-options", "metadata"]),
+            (101, ["-C", str(self.shim), "-Zunstable-options", "locate-project"]),
+        ):
+            with self.subTest(args=args):
+                result = subprocess.run([self.shim, *args], capture_output=True, text=True)
+                self.assertEqual(result.returncode, code)
+                self.assertNotIn(missing, result.stderr)
+                self.assertFalse(result.stdout)
+
     def test_no_fallback(self):
         for args in (("--config",), ("--offline", "unknown"), ("--unknown", "build"),
                      ("-Zscript", "tool"), ("-Zscript", "./Cargo.toml"),
-                     ("-C.", "-Zscript", "./tool", "-Zunstable-options"),
-                     ("tool.rs",), ("-C.", "-Zscript", "tool.rs", "-Zunstable-options"),
-                     ("-C",), ("-C", ".", "run", "--", "-Zunstable-options"),
-                     ("-Zunstable-options", "-C.", "-C=.", "run"),
+                     ("tool.rs",),
                      ("-Z",), ("-Z", "unknown", "run"), ("-Zbuild-std-other", "check")):
             result = subprocess.run([self.shim, *args], capture_output=True)
             self.assertEqual(result.returncode, 2)

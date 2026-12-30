@@ -155,6 +155,82 @@ class WrapperTests(unittest.TestCase):
                 self.assertTrue(Path(env["CARGO_BUILD_BUILD_DIR"]).is_relative_to(
                     Path("intermediate/rustle").resolve()))
 
+    def test_directory_precedes_project_selection(self):
+        class Forwarded(Exception):
+            pass
+
+        with patch("os.chdir") as change, patch("os.execvpe", side_effect=Forwarded) as launch, \
+                patch.dict(os.environ, {"CARGO": "cargo"}, clear=True):
+            for directory in (["-C", "my project"], ["-C=my project"], ["-Cmy project"]):
+                with self.assertRaises(Forwarded):
+                    API["main"](["rustle", "--offline", *directory, "metadata",
+                                 "--manifest-path", "member/Cargo.toml", "-Zunstable-options"])
+                change.assert_called_once_with("my project")
+                change.reset_mock()
+                self.assertEqual(launch.call_args.args[1], [
+                    "cargo", "metadata", "--offline", "--manifest-path",
+                    "member/Cargo.toml", "-Zunstable-options"])
+            for flags in (["-C", "project", "r", "input", "-Zunstable-options"],
+                          ["-C", "project", "rustc", "--", "-Zunstable-options"],
+                          ["-C", "project", "-Cother", "build", "-Zunstable-options"],
+                          ["-C"], ["-C="]):
+                with self.subTest(flags=flags), self.assertRaises(API["Error"]):
+                    API["main"](["rustle", *flags])
+                change.assert_not_called()
+
+    def test_implicit_compiler_argument_boundary(self):
+        for action, options in (("rustc", ["--print", "cfg", "--crate-type", "lib"]),
+                                ("rustdoc", ["--output-format", "html"])):
+            flags = ["-m", "member/Cargo.toml", "--test", "unit", "--target-dir", "out", *options]
+            child = ["input", "--help", "--config", "missing.toml", "--target-dir", "child", "--"]
+            for sep in ([], ["--"]):
+                args = [*flags, *sep, *child]
+                self.assertEqual(API["split_arguments"](action, args), (flags, ["--", *child]))
+                with self.assertRaisesRegex(API["Error"], "requires -Zunstable-options"):
+                    API["main"](["rustle", "-C.", action, *flags, *sep, "input", "-Zunstable-options"])
+
+    def test_clustered_directory_and_unstable_options(self):
+        args = ["-C.", "-qZunstable-options", "locate-project"]
+        self.assertEqual(API["cargo_globals"](args), ".")
+        self.assertEqual(args, ["locate-project", "-q", "-Zunstable-options"])
+        args = ["-vvC=project", "-Zunstable-options", "r", "--", "-qCchild"]
+        self.assertEqual(API["cargo_globals"](args), "project")
+        self.assertEqual(args, ["r", "-vv", "-Zunstable-options", "--", "-qCchild"])
+        args = ["-vZ", "bindeps", "nextest", "run"]
+        API["cargo_globals"](args)
+        self.assertEqual(args, ["nextest", "run", "--cargo-verbose", "-Z", "bindeps"])
+
+    def test_change_directory_alias_order(self):
+        class Forwarded(Exception):
+            pass
+
+        with patch("os.chdir") as change, patch("os.execvpe", side_effect=Forwarded):
+            for alias, action in zip(("b", "c", "d", "r", "t", "rm"),
+                                     ("build", "check", "doc", "run", "test", "remove")):
+                with self.subTest(alias=alias):
+                    args = ["rustle", "-C.", "--offline"]
+                    tail = ["--manifest-path", "member/Cargo.toml", "-Zunstable-options", "--help"]
+                    with self.assertRaisesRegex(API["Error"], "requires -Zunstable-options"):
+                        API["main"]([*args, alias, *tail])
+                    change.assert_not_called()
+                    for flags in ([action, *tail], ["-Z", "unstable-options", alias, "--help"]):
+                        with self.assertRaises(Forwarded):
+                            API["main"]([*args, *flags])
+                        change.assert_called_once_with(".")
+                        change.reset_mock()
+
+    def test_clustered_help_before_planning(self):
+        class Forwarded(Exception):
+            pass
+
+        with patch("os.execvpe", side_effect=Forwarded) as launch, \
+                patch.dict(os.environ, {"CARGO": "cargo"}, clear=True):
+            for option in ("-vh", "-vvh", "-qh"):
+                with self.assertRaises(Forwarded):
+                    API["main"](["rustle", "--offline", "b", "--manifest-path", "app/Cargo.toml", option])
+                self.assertEqual(launch.call_args.args[1], ["cargo", "build", option])
+                self.assertEqual(API["split_arguments"]("run", ["arg", option]), ([], ["--", "arg", option]))
+
     def test_global_options_precede_project_commands(self):
         class Forwarded(Exception):
             pass

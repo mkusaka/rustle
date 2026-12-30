@@ -29,18 +29,19 @@ while (( $# )); do
         -C*)
             if [[ -n $directory ]]; then
                 echo 'Duplicate -C option.' >&2
-                exit 2
+                exit 1
             fi
             if [[ $1 == -C ]]; then
                 shift
                 directory=${1:-}
+                if [[ $directory == -* && $directory != - ]]; then directory=; fi
             else
                 directory=${1#-C}
                 directory=${directory#=}
             fi
             if [[ -z $directory ]]; then
                 echo 'Missing value for -C' >&2
-                exit 2
+                exit 1
             fi ;;
         -Z*)
             unstable=${1#-Z}
@@ -48,6 +49,7 @@ while (( $# )); do
             if [[ $1 == -Z ]]; then
                 if (( $# < 2 )); then
                     echo 'Missing value for -Z' >&2
+                    if [[ -n $directory ]]; then exit 1; fi
                     exit 2
                 fi
                 unstable=$2
@@ -69,7 +71,12 @@ while (( $# )); do
                     echo 'Unsupported Rustle global -Z option.' >&2
                     exit 2 ;;
             esac ;;
-        -v*)
+        -q*|-v*)
+            if [[ $1 =~ ^-(q|v+)([CZ].*)$ ]]; then
+                globals+=("-${BASH_REMATCH[1]}")
+                set -- "-${BASH_REMATCH[2]}" "${@:2}"
+                continue
+            fi
             [[ $1 =~ ^-v+$ ]] || break
             globals+=("$1") ;;
         *) break ;;
@@ -83,13 +90,15 @@ if [[ $script == true && $# -gt 0 && ( $1 == *.rs || ( $1 == */* && ${1##*/} != 
     direct_script=true
 fi
 if [[ -n $directory ]]; then
-    # Cargo also accepts -Zunstable-options after the subcommand. A trailing
-    # program or rustc argument cannot enable a Cargo option.
+    # Cargo validates -C before expanding an alias. Only canonical
+    # subcommands accept a later opt-in before the argument delimiter.
+    late=true
+    case "${1:-}" in b|c|d|r|t|rm) late=false ;; esac
     running=false
-    if [[ ${1:-} == run || ${1:-} == r ]]; then running=true; fi
+    case "${1:-}" in run|rustc|rustdoc) running=true ;; esac
     value=
     for arg in "${@:2}"; do
-        [[ $arg != -- && $direct_script == false ]] || break
+        [[ $late == true && $arg != -- && $direct_script == false ]] || break
         if [[ -n $value ]]; then
             if [[ $value == -Z && $arg == unstable-options ]]; then unstable_options=true; fi
             value=
@@ -100,9 +109,11 @@ if [[ -n $directory ]]; then
         elif [[ $1 == watch && $arg == --run ]]; then
             running=true
         elif [[ $running == true ]]; then
-            # The first positional switches cargo run to application arguments.
+            # The first positional begins an application or compiler argument list.
             if [[ $arg == - || $arg != -* ]]; then break; fi
             case "$arg" in
+                --test|--bench|--print|--crate-type|--output-format)
+                    if [[ $1 == rustc || $1 == rustdoc ]]; then value=option; fi ;;
                 --bin|--example|--package|--jobs|--features|--profile|--manifest-path|--target|--target-dir|--config|--color|--message-format)
                     value=option ;;
                 *) if [[ $arg =~ ^-[qvr]*[mpFj]$ ]]; then value=option; fi ;;
@@ -111,12 +122,15 @@ if [[ -n $directory ]]; then
     done
     if [[ $unstable_options == false ]]; then
         echo 'Cargo -C requires -Zunstable-options.' >&2
-        exit 2
+        exit 101
     fi
     # Resolve the path before planning target selection and metadata.
     # Prefix relative paths to bypass CDPATH and Bash's special cd -.
     if [[ $directory != /* ]]; then directory="./$directory"; fi
-    cd -P -- "$directory"
+    if ! cd -P -- "$directory" 2>/dev/null; then
+        echo 'Cargo could not change to requested directory.' >&2
+        exit 101
+    fi
 fi
 # Activation clears parent wrappers. Diagnose conflicts before Cargo fix or install
 # can change source files or installed binaries under a different compiler configuration.

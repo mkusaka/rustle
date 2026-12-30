@@ -38,6 +38,8 @@ class ProjectQueries(unittest.TestCase):
             for args in (
                 ("metadata", "--locked", "--format-version=1", "--no-deps",
                  "--config", 'build.target-dir="custom directory"'),
+                ("-C", "../..", "--color=never", "locate-project", "--manifest-path",
+                 "app/Cargo.toml", "-Zunstable-options", "--message-format=plain"),
                 ("info", "app"),
                 ("config", "get", "-Zunstable-options", "--config", "build.jobs=2",
                  "--format=json", "build.jobs"),
@@ -59,6 +61,23 @@ class ProjectQueries(unittest.TestCase):
                         if reference.returncode:
                             self.assertIn(b"missing", actual.stderr)
             self.assertFalse((root / "target/rustle").exists())
+
+    def test_directory_error_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for python in ("0", "1"):
+                env = dict(os.environ, PATH=str(ROOT / "bin") + os.pathsep + os.environ["PATH"],
+                           RUSTLE_PYTHON=python, RUSTLE_BACKEND=str(Path(tmp) / "absent.so"))
+                for code, args in (
+                    (1, ["-C"]), (1, ["-C.", "-C.", "-Zunstable-options", "metadata"]),
+                    (101, ["-C.", "b", "-Zunstable-options", "--help"]),
+                    (101, ["-C.", "test", "--", "-Zunstable-options"]),
+                    (101, ["-C", "missing", "-Zunstable-options", "locate-project"]),
+                ):
+                    with self.subTest(python=python, args=args):
+                        result = subprocess.run(["cargo", TOOLCHAIN, "rustle", *args],
+                                                cwd=tmp, env=env, capture_output=True, timeout=30)
+                        self.assertEqual(result.returncode, code, result.stderr)
+                        self.assertFalse(result.stdout)
 
     def test_project_edits_without_backend(self):
         for python in ("0", "1"):
@@ -103,7 +122,7 @@ class ProjectQueries(unittest.TestCase):
                 self.assertEqual(result.stdout, b"")
             # Rustle resolves r to run even if a user's alias maps it elsewhere.
             env["CARGO_ALIAS_R"] = "build"
-            for args in (("build", "--help"), ("r", "-h"), ("run", "-h"), ("install", "--help"),
+            for args in (("build", "--help"), ("build", "-vh"), ("r", "-h"), ("run", "-h"), ("install", "--help"),
                          ("report", "future-incompatibilities", "--help"),
                          ("report", "-Zbuild-analysis", "sessions", "--help"),
                          ("report", "timings", "-h"), ("report", "rebuilds", "--help")):

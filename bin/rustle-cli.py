@@ -66,6 +66,10 @@ class Error(Exception):
     pass
 
 
+class DirectoryError(Error):
+    """Cargo exits with 101 when a syntactically valid -C cannot be applied."""
+
+
 def option_values(args, name):
     values = iter(args)
     for arg in values:
@@ -1556,18 +1560,43 @@ def target_directory(flags):
     return (directories[0] or ".") if directories else None
 
 
-def cargo_globals(args):
+def cargo_globals(args, *, changed=False):
     # Move only the subcommand. Leave program arguments after it intact.
     flags = enumerate(args)
     for index, arg in flags:
+        # Expand only outer short options. Keep -C paths and -Z values intact.
+        if match := re.fullmatch(r"-(q|v+)([CZ].*)", arg, re.DOTALL):
+            args[index:index + 1] = ["-" + match[1], "-" + match[2]]
+            continue
         if arg in ("--quiet", "-q", "--verbose", "--offline", "--frozen", "--locked"):
             continue
         if arg in ("--color", "--config", "-Z"):
             if next(flags, (None, "-"))[1].startswith("-"):
+                if changed and arg == "-Z":
+                    raise Error("missing value for -Z")
                 return
             continue
+        if arg.startswith("-C"):
+            if changed:
+                raise Error("duplicate -C option")
+            directory = arg[2:].removeprefix("=")
+            if arg == "-C":
+                directory = next(flags, (None, ""))[1]
+                if directory.startswith("-") and directory != "-":
+                    directory = ""
+            if not directory:
+                raise Error("missing value for -C")
+            del args[index:index + (2 if arg == "-C" else 1)]
+            if not args:
+                raise DirectoryError("Cargo -C requires -Zunstable-options")
+            cargo_globals(args, changed=True)
+            return directory
         if arg.startswith(("--config=", "--color=", "-Z")) or re.fullmatch(r"-v+", arg):
             continue
+        # Cargo validates -C before expanding a built-in alias.
+        if changed and arg in ("b", "c", "d", "r", "t", "rm") and not manifest_opt_in(
+                args[:index], "unstable-options"):
+            raise DirectoryError("Cargo -C requires -Zunstable-options before an alias")
         if index and arg in ("b", "build", "c", "check", "clippy", "d", "doc", "r", "run",
                              "t", "test", "bench", "rustc", "rustdoc", "fix", "install", "package",
                              "report", "watch", "metadata", "locate-project", "tree", "pkgid", "vendor",
@@ -1615,10 +1644,12 @@ def nextest_command(flags):
     return flags[pos] if pos is not None else None
 
 
-def run_argument_start(args):
-    # The first positional argument starts cargo run's trailing app arguments.
+def run_argument_start(args, *, compiler=False):
+    # The first positional starts trailing application or compiler arguments.
     values = {"--bin", "--example", "--package", "--features", "--jobs", "--profile",
               "--manifest-path", "--target", "--target-dir", "--config", "--color", "--message-format"}
+    if compiler:
+        values.update(("--test", "--bench", "--print", "--crate-type", "--output-format"))
     flags = enumerate(args)
     for index, arg in flags:
         if arg == "-" or not arg.startswith("-"):
@@ -1631,9 +1662,10 @@ def run_argument_start(args):
 def split_arguments(command, args):
     split = args.index("--") if "--" in args else len(args)
     flags, tail = args[:split], args[split:]
-    if command in ("run", "watch"):
-        start = run_argument_start(flags)
-        if start < split and (command == "run" or "--run" in flags[:start]):
+    compiler = command in ("rustc", "rustdoc")
+    if compiler or command in ("run", "watch"):
+        start = run_argument_start(flags, compiler=compiler)
+        if start < split and (command != "watch" or "--run" in flags[:start]):
             flags, tail = flags[:start], ["--", *args[start:]]
     return flags, tail
 
@@ -1994,10 +2026,18 @@ def main(args):
     if not args or args[0] in ("help", "-h", "--help"):
         print(USAGE)
         return
-    cargo_globals(args)
+    directory = cargo_globals(args)
     command, *rest = args
     command = {"b": "build", "c": "check", "d": "doc", "r": "run", "t": "test",
                "rm": "remove"}.get(command, command)
+    if directory is not None:
+        flags, _ = split_arguments(command, rest)
+        if not manifest_opt_in(flags, "unstable-options"):
+            raise DirectoryError("Cargo -C requires -Zunstable-options")
+        try:
+            os.chdir(directory)
+        except OSError as exc:
+            raise DirectoryError("could not change to requested directory") from exc
     env = os.environ.copy()
     installed_defaults(env)
     if command == "install":
@@ -2034,7 +2074,7 @@ def main(args):
         for arg in flags:
             if command == "report" and arg in ("future-incompatibilities", "sessions", "timings", "rebuilds"):
                 sub = [arg]
-            if arg in ("-h", "--help"):
+            if arg == "--help" or re.fullmatch(r"-[qv]*h", arg):
                 cargo = env.get("CARGO") or "cargo"
                 os.execvpe(cargo, [cargo, command, *sub, arg], env)
     if command == "doctor":
@@ -2062,5 +2102,8 @@ if __name__ == "__main__":
         main(sys.argv[1:])
     except KeyboardInterrupt:
         sys.exit(130)
+    except DirectoryError as exc:
+        print(f"rustle: {exc}", file=sys.stderr)
+        sys.exit(101)
     except (Error, OSError, subprocess.SubprocessError, ValueError) as exc:
         sys.exit(f"rustle: {exc}")

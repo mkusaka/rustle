@@ -534,9 +534,13 @@ options can precede the subcommand. For example,
 The shim also accepts `-Zbuild-std`, `-Zbuild-std-features=...` and
 `-Zunstable-options` before the subcommand, including split forms like
 `cargo +rustle -Z build-std=core build --offline` for a no_std library.
-Use `cargo +rustle -Zunstable-options -C app run` to select the working
-directory before project discovery. For `run`, the first positional argument
-starts the program arguments, so put `-Zunstable-options` before it.
+Use `cargo +rustle -Zunstable-options -C app run` or
+`cargo rustle -Zunstable-options -C app run` to select the working
+directory before project discovery. Relative manifest paths resolve
+from that directory. Put `-Zunstable-options` before an alias such as
+`r` or `b`. The first positional argument to `run`, `rustc` or `rustdoc`
+starts the arguments for the program or compiler. Put Cargo options
+before that argument or the explicit `--` delimiter.
 `cargo +rustle -Z help` and
 `cargo +rustle --explain E0382` query the host Cargo.
 Run a single-file package with `cargo +rustle -Zscript tool.rs arg`.
