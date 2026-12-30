@@ -94,10 +94,25 @@ for target in ("x86_64-unknown-uefi", "x86_64-unknown-none",
                "aarch64-unknown-none-softfloat", "aarch64v8r-unknown-none-softfloat",
                "riscv64im-unknown-none-elf", "riscv64imac-unknown-none-elf",
                "riscv64imac-unknown-nuttx-elf", "s390x-unknown-none-softfloat"):
-    check(target, b"soft-float signatures", source=matrix["SOURCE"] + b"""
+    expected = b"soft-float signatures"
+    if target.startswith("riscv64"):
+        flags = 0 if target.startswith("riscv64im-") else 1
+        expected = ("elf", 2, 1, 0, 0, 243, flags)
+    elif target.startswith(("aarch64-", "aarch64v8r-")):
+        expected = ("elf", 2, 1, 0, 0, 183, 0)
+    check(target, expected, source=matrix["SOURCE"] + b"""
 #[unsafe(no_mangle)] pub extern "C" fn second(_a: f64, b: f64) -> f64 { b }
 """)
-    check(target, b"values on a soft-float target", source=matrix["SOURCE"] + b"""
+    check(target, expected, source=b"#![feature(f16, f128)]\n" + matrix["SOURCE"] + b"""
+#[unsafe(no_mangle)] pub extern "C" fn half(a: f16) -> f16 { a }
+#[unsafe(no_mangle)] pub extern "C" fn quad(a: f128) -> f128 { a }
+""")
+    check(target, b"soft-float signatures", source=b"#![feature(repr_simd)]\n" + matrix["SOURCE"] + b"""
+#[repr(simd)] pub struct Pair([u32; 2]);
+#[unsafe(no_mangle)] pub fn vector(a: Pair) -> Pair { a }
+""")
+    cast = expected if isinstance(expected, tuple) else b"values on a soft-float target"
+    check(target, cast, source=matrix["SOURCE"] + b"""
 #[unsafe(no_mangle)] pub extern "C" fn rounded(a: u64) -> u64 { (a as f64) as u64 }
 """)
 

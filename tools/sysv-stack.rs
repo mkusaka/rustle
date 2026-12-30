@@ -741,7 +741,8 @@ fn riscv64_stack_fixes<'tcx>(
 ) {
     let mut index = usize::from(abi.ret.get_abi_return(tcx).0.is_some());
     let mut words = index;
-    let mut fp = 0;
+    // LP64 has no floating-point argument bank, even on CPUs with F/D.
+    let mut fp = if crate::rustle_softfloat(tcx.sess) { 8 } else { 0 };
     for (ordinal, arg) in abi.args.iter().enumerate() {
         let unnamed = abi.c_variadic && ordinal >= abi.fixed_count as usize;
         for param in arg.get_abi_param(tcx) {

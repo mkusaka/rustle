@@ -247,7 +247,7 @@ Mach-O deployment targets the probe normalizes legacy minimum-version
 commands and LC_BUILD_VERSION to the same platform and version. The staged compiler also runs
 `tools/test-cross-objects.py` without an LLVM control. It checks explicit
 expected headers and rejection of incompatible requests, including
-RISC-V soft-float signatures, unsupported big-endian AArch64 signatures
+soft-float SIMD signatures, unsupported big-endian AArch64 signatures
 and AArch64 ILP32.
 
 
@@ -265,10 +265,12 @@ A target can have further problems behind that diagnostic.
 | x86-64 x32 ABI | 1 |
 
 The compiler rejects Fortanix SGX because it cannot provide the required
-LVI mitigations. On x86-64, s390x and AArch64 soft-float targets an integer
+LVI mitigations. On x86-64 and s390x soft-float targets an integer
 identity function can compile, but floating-point and SIMD signatures or
 intermediate values can require the wrong registers. Rustle rejects
-those cases. These checks do not inspect instructions inside assembly.
+those cases. For AArch64 and RV64 see the
+[scalar soft-float probes](#soft-float-scalar-operations-on-aarch64-and-rv64).
+These checks do not inspect instructions inside assembly.
 
 ### x86-64 ThreadSanitizer
 
@@ -360,7 +362,7 @@ plus struct argument and return order across the x7 boundary. It
 includes 3-, 4- and 12-byte structs with partial words.
 It runs at O0 and O3, disabling linker relaxation in the optimized run.
 
-Hermit and bare-metal soft-float reject FP and aggregate signatures.
+Big-endian Hermit and bare-metal soft-float reject FP and aggregate signatures.
 The targets require strict alignment. Ordinary loads and stores use bytes
 because the lowered IR may have lost the alignment of packed fields.
 The linked probe uses the same register boundary with byte reads and
@@ -915,14 +917,44 @@ explicit assembly only. CPU presets still omit vector features and
 the test makes no assumption about automatic vectorization or the
 vector calling convention.
 
-For integer-only LP64, `tools/test-riscv64-lp64.py` runs RV64IM and
+For integer-register LP64, `tools/test-riscv64-lp64.py` runs RV64IM and
 RV64IMAC bare-metal objects and RV64IMAC NuttX objects on a QEMU
 SiFive E51 CPU model. A ten-argument call returns the final stack argument
-in 24 caller/callee, target and optimization combinations. The RV64IM
-runs disable A and C. Rustle rejects floating-point and vector IR and
-rejects atomic memory instructions when A is absent. These tests use
-a freestanding entry point and the Linux exit syscall. They do not
-exercise target libraries or the NuttX runtime.
+in 24 caller/callee, target and optimization combinations. These runs also
+pass `f32` and `f64` NaNs and signed zeros through direct and indirect calls,
+including arguments on the stack. RV64IM runs disable A and C. Rustle
+rejects atomic memory instructions when A is absent. These checks use a
+freestanding entry point and the Linux exit syscall. They do not exercise
+the NuttX runtime.
+
+### Soft-float scalar operations on AArch64 and RV64
+
+On `aarch64-unknown-none-softfloat`, `aarch64v8r-unknown-none-softfloat`
+and the three RV64 LP64 targets above, Rustle carries scalar `f16`, `f32`,
+`f64` and `f128` in integer registers. It lowers addition, subtraction,
+multiplication, division and comparisons to soft-float runtime calls.
+Negation flips the sign bit. The cast probe checks conversions between
+`f16`, `f32` and `f64`, conversions to and from 8-, 16-, 32- and 64-bit
+integers, and an exact `f128` round trip through `f64`. SIMD signatures
+remain unsupported on these targets.
+
+Run the [scalar probe](../tools/test-cross-softfloat.py) with GNU target
+binutils, QEMU and a matching soft-float archive. For example, after
+installing the pinned target libraries for AArch64 and RV64IMAC, run
+
+```sh
+for target in aarch64-unknown-none-softfloat riscv64imac-unknown-none-elf; do
+    python3 tools/test-cross-softfloat.py "$root/bin/rustc" "$plugin" "$target" \
+        "$root/lib/rustlib/$target/lib"/libcompiler_builtins-*.rlib
+done
+```
+
+The probe also accepts `aarch64v8r-unknown-none-softfloat` with the AArch64
+soft-float archive and `riscv64im-unknown-none-elf` with RV64IM LP64
+`libgcc.a`. It checks arithmetic, six comparisons including unordered
+inputs, and 6,955 casts at each of optimization levels 0 and 3. These
+are user-mode checks with prebuilt runtime helpers. They do not boot
+a board or rebuild the standard library.
 
 ### Compiler declarations and gate probes
 

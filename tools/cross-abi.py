@@ -25,6 +25,13 @@ after("lib.rs", "        let target_features = match sess.target.arch {", """
             Arch::AArch64 if rustle_softfloat(sess) => vec![],""")
 after("lib.rs", "use rustc_target::spec::{Arch, CfgAbi, Env, Os};", """
 
+fn rustle_scalar_softfloat(sess: &EarlySession) -> bool {
+    rustle_softfloat(sess) && (sess.target.arch == Arch::RiscV64 || matches!(
+        sess.opts.target_triple.to_string().as_str(),
+        "aarch64-unknown-none-softfloat" | "aarch64v8r-unknown-none-softfloat"
+    ))
+}
+
 fn rustle_softfloat(sess: &EarlySession) -> bool {
     if sess.target.arch == Arch::RiscV64 {
         return sess.target.llvm_abiname == rustc_target::spec::LlvmAbi::Lp64;
@@ -40,14 +47,20 @@ after("abi/mod.rs", "    let call_conv = conv_to_call_conv(tcx.sess, fn_abi.conv
     if crate::rustle_softfloat(tcx.sess)
         && fn_abi.args.iter().chain(std::iter::once(&fn_abi.ret)).any(|arg| {
             let ty = arg.layout.ty;
-            matches!(ty.kind(), ty::Float(_)) || ty.is_simd()
+            let scalar_bits = crate::rustle_scalar_softfloat(tcx.sess)
+                && matches!(ty.kind(), ty::Float(ty::FloatTy::F16 | ty::FloatTy::F32 | ty::FloatTy::F64 | ty::FloatTy::F128));
+            !scalar_bits && (matches!(ty.kind(), ty::Float(_)) || ty.is_simd())
         })
     {
         tcx.dcx().fatal("Rustle cannot lower floating-point or SIMD soft-float signatures");
     }""")
 after("abi/mod.rs", "    let returns = if adapted_register(&fn_abi.ret) { vec![] } else { returns };", """
     if crate::rustle_softfloat(tcx.sess)
-        && params.iter().chain(&returns).any(|p| p.value_type.is_float() || p.value_type.is_vector())
+        && params.iter().chain(&returns).any(|p| {
+            let scalar_bits = crate::rustle_scalar_softfloat(tcx.sess)
+                && matches!(p.value_type, types::F16 | types::F32 | types::F64 | types::F128);
+            !scalar_bits && (p.value_type.is_float() || p.value_type.is_vector())
+        })
     {
         tcx.dcx().fatal("Rustle cannot pass soft-float aggregates in floating-point or SIMD registers");
     }""")
@@ -58,11 +71,20 @@ after("base.rs", "    fx.bcx.seal_all_blocks();", """
         let dfg = &fx.bcx.func.dfg;
         if dfg.values().any(|v| {
             let ty = dfg.value_type(v);
-            ty.is_float() || ty.is_vector()
+            let scalar_bits = crate::rustle_scalar_softfloat(tcx.sess)
+                && matches!(ty, types::F16 | types::F32 | types::F64 | types::F128);
+            !scalar_bits && (ty.is_float() || ty.is_vector())
         }) {
             tcx.dcx().fatal("Rustle cannot emit floating-point or SIMD values on a soft-float target");
         }
     }""")
+
+after("base.rs", "    *pool = fx.constants_cx.finalize(fx.tcx, &mut *fx.module);", """
+    if crate::rustle_scalar_softfloat(tcx.sess) {
+        rustle_lower_softfloat(tcx, &mut func);
+    }""")
+with (src / "base.rs").open("a") as out:
+    out.write("\n" + Path(__file__).with_name("scalar-softfloat.rs").read_text())
 
 # On s390x a direct near call emits BRASL with a PLT relocation. A far
 # call embeds the absolute address inline, which cannot be linked as PIC.
@@ -396,3 +418,112 @@ for anchor, replacement, expected in (
         raise SystemExit("Unexpected aggregate word lowering")
     code = code.replace(anchor, replacement)
 mode.write_text(code)
+
+# Rust's scalar LP64 helpers use the same integer register ABI as the
+# post-pass above. Preserve nominal float types until that pass runs.
+def softfloat_before(file, anchor, code):
+    path = src / file
+    text = path.read_text()
+    if text.count(anchor) != 1:
+        raise SystemExit(f"Unexpected soft-float arithmetic anchor in {file}")
+    path.write_text(text.replace(anchor, code + anchor))
+
+
+softfloat_before("num.rs", "        BinOp::Add => fx.bcx.ins().fadd(lhs, rhs),", """
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div
+            if crate::rustle_scalar_softfloat(fx.tcx.sess) =>
+        {
+            let ty = fx.bcx.func.dfg.value_type(lhs);
+            let name = match bin_op {
+                BinOp::Add => ("__addsf3", "__adddf3"),
+                BinOp::Sub => ("__subsf3", "__subdf3"),
+                BinOp::Mul => ("__mulsf3", "__muldf3"),
+                BinOp::Div => ("__divsf3", "__divdf3"),
+                _ => unreachable!(),
+            };
+            fx.lib_call(if ty == types::F32 { name.0 } else { name.1 },
+                vec![AbiParam::new(ty); 2], vec![AbiParam::new(ty)], &[lhs, rhs])[0]
+        }
+""")
+softfloat_before("codegen_f16_f128.rs", "        types::F32 | types::F64 => fx.bcx.ins().fcmp(cc, lhs, rhs),", """
+        types::F32 | types::F64
+            if crate::rustle_scalar_softfloat(fx.tcx.sess) =>
+        {
+            // The comparison result is a C int on ARM64 and isize on RV64. Ordered
+            // greater predicates use a negative result for unordered inputs.
+            let (single, double, predicate) = match cc {
+                FloatCC::Equal => ("__eqsf2", "__eqdf2", IntCC::Equal),
+                FloatCC::NotEqual => ("__nesf2", "__nedf2", IntCC::NotEqual),
+                FloatCC::LessThan => ("__ltsf2", "__ltdf2", IntCC::SignedLessThan),
+                FloatCC::LessThanOrEqual => ("__lesf2", "__ledf2", IntCC::SignedLessThanOrEqual),
+                FloatCC::GreaterThan => ("__gtsf2", "__gtdf2", IntCC::SignedGreaterThan),
+                FloatCC::GreaterThanOrEqual => ("__gesf2", "__gedf2", IntCC::SignedGreaterThanOrEqual),
+                _ => fx.tcx.dcx().fatal("unsupported scalar soft-float comparison"),
+            };
+            let name = if ty == types::F32 { single } else { double };
+            let ret = if fx.tcx.sess.target.arch == Arch::AArch64 { types::I32 } else { types::I64 };
+            let result = fx.lib_call(name, vec![AbiParam::new(ty); 2],
+                vec![AbiParam::new(ret)], &[lhs, rhs])[0];
+            let zero = fx.bcx.ins().iconst(ret, 0);
+            fx.bcx.ins().icmp(predicate, result, zero)
+        }
+""")
+softfloat_before("base.rs", "                                ty::Float(_) => CValue::by_val(fx.bcx.ins().fneg(val), layout),", """
+                                ty::Float(_) if crate::rustle_scalar_softfloat(fx.tcx.sess) =>
+                                {
+                                    let ty = fx.bcx.func.dfg.value_type(val);
+                                    let bits = codegen_bitcast(fx, ty.as_int(), val);
+                                    let mask = if ty == types::F32 { i64::from(i32::MIN) } else { i64::MIN };
+                                    let sign = fx.bcx.ins().iconst(ty.as_int(), mask);
+                                    let neg = fx.bcx.ins().bxor(bits, sign);
+                                    CValue::by_val(codegen_bitcast(fx, ty, neg), layout)
+                                }
+""")
+
+softfloat_before("cast.rs", "    if from_ty.is_int() && to_ty.is_int() {", """
+    if crate::rustle_scalar_softfloat(fx.tcx.sess) && from_ty != to_ty {
+        if matches!(from_ty, types::F32 | types::F64) && to_ty.is_int() && to_ty.bits() <= 64 {
+            return rustle_soft_to_int(fx, from, to_ty, to_signed);
+        }
+        let conversion = match (from_ty, to_ty) {
+            (types::F32, types::F64) => Some(("__extendsfdf2", from_ty, from)),
+            (types::F64, types::F32) => Some(("__truncdfsf2", from_ty, from)),
+            (t, types::F32 | types::F64) if t.is_int() && t.bits() <= 64 => {
+                let name = match (from_signed, to_ty) {
+                    (true, types::F32) => "__floatdisf",
+                    (true, _) => "__floatdidf",
+                    (false, types::F32) => "__floatundisf",
+                    (false, _) => "__floatundidf",
+                };
+                Some((name, types::I64, clif_intcast(fx, from, types::I64, from_signed)))
+            }
+            _ => None,
+        };
+        if let Some((name, ty, value)) = conversion {
+            return fx.lib_call(name, vec![AbiParam::new(ty)], vec![AbiParam::new(to_ty)], &[value])[0];
+        }
+    }
+""")
+with (src / "cast.rs").open("a") as out:
+    out.write("\n" + Path(__file__).with_name("softfloat-cast.rs").read_text())
+
+after("codegen_f16_f128.rs", "fn f16_to_f64(fx: &mut FunctionCx<'_, '_, '_>, value: Value) -> Value {", """
+    if crate::rustle_scalar_softfloat(fx.tcx.sess) {
+        return fx.lib_call("__extendhfdf2", vec![AbiParam::new(types::F16)],
+            vec![AbiParam::new(types::F64)], &[value])[0];
+    }""")
+after("codegen_f16_f128.rs", "            let rhs = f16_to_f32(fx, rhs);", """
+            if crate::rustle_scalar_softfloat(fx.tcx.sess) {
+                return fcmp(fx, cc, lhs, rhs);
+            }""")
+
+# CLIF integer constants hold at most 64 immediate bits. Build both halves
+# of a soft binary128 constant before nominal FP types are removed.
+after("value_and_place.rs", "            ty::Float(FloatTy::F128) => {", """
+                if crate::rustle_scalar_softfloat(fx.tcx.sess) {
+                    let bits = const_val.to_bits(layout.size);
+                    let lo = fx.bcx.ins().iconst(types::I64, bits as i64);
+                    let hi = fx.bcx.ins().iconst(types::I64, (bits >> 64) as i64);
+                    let pair = fx.bcx.ins().iconcat(lo, hi);
+                    return CValue::by_val(codegen_bitcast(fx, types::F128, pair), layout);
+                }""")

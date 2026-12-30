@@ -18,6 +18,29 @@ unsafe extern "C" {{ fn receive({ARGS}) -> u64; }}
 #[unsafe(no_mangle)] pub extern "C" fn receive({ARGS}) -> u64 {{ x9 }}
 """,
 }
+# Exercise the first and last argument registers, stack overflow, a branch
+# between two IEEE payloads and an indirect call through the integer ABI.
+for ty in ("f32", "f64"):
+    words = ", ".join(f"x{i}: {ty}" for i in range(10))
+    values = ", ".join(["x", *[f"{i}.25" for i in range(1, 9)], "y"])
+    SOURCES["caller"] += f"""
+unsafe extern "C" {{ fn recv_{ty}({words}, take_first: bool) -> {ty}; }}
+#[unsafe(no_mangle)]
+pub extern "C" fn send_{ty}(x: {ty}, y: {ty}, first: bool) -> {ty} {{
+    unsafe {{ recv_{ty}({values}, first) }}
+}}
+#[unsafe(no_mangle)]
+pub extern "C" fn via_{ty}(f: extern "C" fn({ty}, {ty}, bool) -> {ty}, x: {ty}, y: {ty}) -> {ty} {{
+    f(x, y, false)
+}}
+"""
+    SOURCES["callee"] += f"""
+#[unsafe(no_mangle)]
+pub extern "C" fn recv_{ty}({words}, take_first: bool) -> {ty} {{
+    if take_first {{ x0 }} else {{ x9 }}
+}}
+"""
+
 ENTRY = b"""
 .text
 .globl _start
@@ -25,7 +48,33 @@ _start:
     li a0, 42
     call send
     xori a0, a0, 42
-    snez a0, a0
+    bnez a0, .Lfail
+"""
+for ty, width, nan in (("f32", 32, 0xffc01234), ("f64", 64, 0xfff8000000001234)):
+    zero = 1 << (width - 1)
+    upper = "slli a0, a0, 32" if width == 32 else ""
+    ENTRY += f"""
+    li a0, {nan}
+    li a1, {zero}
+    li a2, 1
+    call send_{ty}
+    {upper}
+    li t0, {nan << (64 - width)}
+    bne a0, t0, .Lfail
+    lla a0, send_{ty}
+    li a1, {nan}
+    li a2, {zero}
+    call via_{ty}
+    {upper}
+    li t0, {zero << (64 - width)}
+    bne a0, t0, .Lfail
+""".encode()
+ENTRY += b"""
+    li a0, 0
+    j .Ldone
+.Lfail:
+    li a0, 1
+.Ldone:
     li a7, 93
     ecall
 """
