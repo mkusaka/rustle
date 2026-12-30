@@ -534,6 +534,20 @@ class WorkspaceSelection(unittest.TestCase):
                     self.assertEqual(classify(data, flags, harness=harness), (False, False))
             self.assertEqual(classify(data, ["-pbare:0.1"], running=True), (True, False))
 
+    def test_transitive_artifact_requires_cargo(self):
+        requires = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["may_build_artifact"]
+
+        def selected(p):
+            return p["name"] == "app"
+
+        members = [{"name": "app", "manifest_path": "/app/Cargo.toml", "dependencies": [{"path": "/dep"}]},
+                   {"name": "dep", "manifest_path": "/dep/Cargo.toml", "dependencies": [{"path": "/app"}]}]
+        self.assertFalse(requires(members, selected))
+        members[1]["dependencies"][0]["artifact"] = {"kinds": ["bin"]}
+        self.assertTrue(requires(members, selected))
+        members[1]["dependencies"] = [{"path": "/external"}]
+        self.assertTrue(requires(members, selected))
+
     def test_aggregate_package_and_target_selection(self):
         bare = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["bare_project"]
         with tempfile.TemporaryDirectory() as tmp:
@@ -1525,13 +1539,17 @@ pub fn entry() -> u8 { 42 }
     def test_auto_hosted_member_with_restricted_unstable_features(self):
         self.env.pop("RUSTLE_MIR_ADAPTER", None)
         with (self.root / "Cargo.toml").open("a") as manifest:
-            manifest.write('[workspace]\nmembers=["bare"]\n')
+            manifest.write('[workspace]\nmembers=["bare"]\n[dependencies]\nhelper={path="helper"}\n')
+        helper = self.root / "helper"
+        (helper / "src").mkdir(parents=True)
+        (helper / "Cargo.toml").write_text('[package]\nname="helper"\nversion="0.1.0"\nedition="2021"\n')
+        (helper / "src/lib.rs").write_text("pub fn smoke() {}")
         member = self.root / "bare"
         (member / "src").mkdir(parents=True)
         (member / "Cargo.toml").write_text(
             '[package]\nname="bare"\nversion="0.1.0"\nedition="2021"\n')
         (member / "src/main.rs").write_text("#![no_main]")
-        (self.root / "src/main.rs").write_text('fn main() { println!("ok"); }\n#[test] fn smoke() {}')
+        (self.root / "src/main.rs").write_text('fn main() { println!("ok"); }\n#[test] fn smoke() { helper::smoke(); }')
         # The stock Cranelift component needs panic-abort-tests, but
         # Cargo's unstable-options must remain disabled.
         for item, selection in (("0", ["-pclif_app@0.1"]), ("1", ["--workspace", "--exclude=bare:0.1"])):
@@ -1543,6 +1561,21 @@ pub fn entry() -> u8 { 42 }
                 self.assertEqual(ran.stdout.strip(), "ok")
                 tested = self.invoke("test", *selection, *policy, **env)
                 self.assertIn("smoke ... ok", tested.stdout)
+                absent = self.invoke("build", "-pbare@0.10", "--config", "unstable.allow-features=[]",
+                                     ok=False, **env)
+                self.assertEqual(absent.returncode, 101)
+                self.assertIn("package ID specification `bare@0.10` did not match", absent.stderr)
+
+        # An artifact dependency of the helper can still select the bare
+        # binary even when the harness explicitly names a hosted package.
+        (helper / "build.rs").write_text("fn main() {}")
+        with (helper / "Cargo.toml").open("a") as manifest:
+            manifest.write('[build-dependencies]\nbare={path="../bare", artifact="bin"}\n')
+        for item in ("0", "1"):
+            with self.subTest(python=item, artifact=True):
+                rejected = self.invoke("test", "-Zbindeps", "-pclif_app@0.1", ok=False,
+                                       RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item)
+                self.assertIn("cannot produce a Rustle entry binary", rejected.stderr)
 
     def test_versioned_run_keeps_default_binary(self):
         self.require_clif()

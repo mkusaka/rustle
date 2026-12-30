@@ -603,8 +603,13 @@ fn member_version(actual: &str, spec: &str) -> bool {
                 .is_some_and(|suffix| suffix.starts_with('.')))
 }
 
-fn complex_selector(spec: &str) -> bool {
-    spec.contains(['@', ':', '#', '/', '*', '?', '['])
+fn selector_needs_graph(spec: &str, members: &[serde_json::Value]) -> bool {
+    spec.contains(['#', '/', '*', '?', '['])
+        || spec.split_once(['@', ':']).is_some_and(|(name, _)| {
+            !members
+                .iter()
+                .any(|p| p["name"] == name && p["version"].is_string())
+        })
 }
 
 fn member_options<'a>(
@@ -631,13 +636,15 @@ fn member_options<'a>(
                 *spec = name;
             }
         }
+        // An unmatched name@version or name:version selects no member.
+        // Keep the original arguments for Cargo's package diagnostics.
         options.complex = options
             .packages
             .iter()
             .chain(&options.exclusions)
             .chain(&options.bins)
             .chain(&options.examples)
-            .any(|s| complex_selector(s));
+            .any(|s| selector_needs_graph(s, members));
     }
     Ok(options)
 }
@@ -868,7 +875,7 @@ fn selection_options(flags: &[String]) -> Result<SelectionOptions<'_>> {
                 .as_str(),
         };
         glob |= value.contains(['*', '?', '[']);
-        complex |= complex_selector(value);
+        complex |= glob || value.contains(['@', ':', '#', '/']);
         names.push(value);
     }
     Ok(SelectionOptions {
@@ -881,6 +888,39 @@ fn selection_options(flags: &[String]) -> Result<SelectionOptions<'_>> {
         complex,
         glob,
     })
+}
+
+// A harness can pull in a non-root binary through -Zbindeps. Follow
+// workspace paths, retaining Cargo resolution for external dependencies
+// whose transitive edges are absent from metadata --no-deps.
+fn may_build_artifact(
+    members: &[serde_json::Value],
+    selected: impl Fn(&serde_json::Value) -> bool,
+) -> bool {
+    let packages = members
+        .iter()
+        .filter_map(|p| Some((Path::new(p["manifest_path"].as_str()?).parent()?, p)))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut pending = members.iter().filter(|p| selected(p)).collect::<Vec<_>>();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(package) = pending.pop() {
+        if !seen.insert(package["name"].as_str().unwrap_or_default()) {
+            continue;
+        }
+        for dep in package["dependencies"].as_array().into_iter().flatten() {
+            if !dep["artifact"].is_null() {
+                return true;
+            }
+            let Some(package) = dep["path"]
+                .as_str()
+                .and_then(|path| packages.get(Path::new(path)))
+            else {
+                return true;
+            };
+            pending.push(package);
+        }
+    }
+    false
 }
 
 fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -> Result<bool> {
@@ -923,14 +963,8 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
     let scan_all = packages
         .iter()
         .chain(&exclusions)
-        .any(|s| complex_selector(s))
-        || (harnesses
-            && members.iter().any(|p| {
-                selected(p)
-                    && p["dependencies"]
-                        .as_array()
-                        .is_some_and(|deps| !deps.is_empty())
-            }));
+        .any(|s| selector_needs_graph(s, members))
+        || (harnesses && may_build_artifact(members, selected));
     let possible = || {
         members
             .iter()
@@ -3896,6 +3930,7 @@ mod tests {
         ])?);
         assert!(!selection(&["build", "-p", "host@0.1.0"])?);
         assert!(!selection(&["build", "-phost@0.1", "--bin=h*"])?);
+        assert!(!selection(&["build", "-pbare@0.10"])?);
         assert!(!selection(&["test", "-p", "host"])?);
         assert!(!selection(&["test", "--workspace", "--exclude=bare:0.1"])?);
         assert!(selection(&["run", "-p", "bare:0.1"])?);

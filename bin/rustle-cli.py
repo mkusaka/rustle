@@ -1930,8 +1930,12 @@ def build_roots(flags, env, *, harness=None):
 HARNESS_FLAGS = ("--all-targets", "--test", "--tests", "--bench", "--benches")
 
 
-def complex_selector(spec):
-    return any(c in spec for c in "@:#/*?[")
+def selector_needs_graph(spec, members):
+    if any(c in spec for c in "#/*?["):
+        return True
+    if match := re.match(r"([^@:]+)[@:]", spec):
+        return not any(p["name"] == match[1] and p.get("version") for p in members)
+    return False
 
 
 def selection_options(flags, harness=None):
@@ -1952,7 +1956,7 @@ def selection_options(flags, harness=None):
             if value is None:
                 raise Error("missing argument to " + key)
         glob |= any(c in value for c in "*?[")
-        complex_selection |= complex_selector(value)
+        complex_selection |= glob or any(c in value for c in "@:#/")
         groups[key].add(value)
     return groups, complex_selection, glob, harness
 
@@ -1975,8 +1979,28 @@ def member_options(flags, metadata, harness=None):
                     names[f"{name}@{spec}"] = names[f"{name}:{spec}"] = name
         for key in ("--package", "--exclude"):
             groups[key] = {names.get(value, value) for value in groups[key]}
-        complex_selection = any(complex_selector(value) for values in groups.values() for value in values)
+        # Leave unmatched versions for Cargo's own package diagnostics.
+        complex_selection = any(selector_needs_graph(value, metadata["packages"])
+                                for values in groups.values() for value in values)
     return groups, complex_selection, glob, harness
+
+
+def may_build_artifact(members, selected):
+    # metadata --no-deps gives us local workspace edges, but not the
+    # transitive dependencies of packages outside this workspace.
+    packages = {str(Path(p["manifest_path"]).parent): p for p in members if p.get("manifest_path")}
+    pending = [p for p in members if selected(p)]
+    seen = set()
+    while pending:
+        package = pending.pop()
+        if package["name"] in seen:
+            continue
+        seen.add(package["name"])
+        for dep in package.get("dependencies", ()):
+            if dep.get("artifact") is not None or dep.get("path") not in packages:
+                return True
+            pending.append(packages[dep["path"]])
+    return False
 
 
 def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
@@ -1995,9 +2019,9 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
 
     # A test can build unselected binary artifacts through dependencies.
     def possible():
-        patterns = any(map(complex_selector, groups["--package"] | groups["--exclude"]))
-        scan_all = patterns or (harness and any(
-            selected(p) and p.get("dependencies") for p in metadata["packages"]))
+        patterns = any(selector_needs_graph(spec, metadata["packages"])
+                       for spec in groups["--package"] | groups["--exclude"])
+        scan_all = patterns or (harness and may_build_artifact(metadata["packages"], selected))
         return any(t["kind"][0] in ("bin", "example") and bare_root([t["src_path"]], build_script=False)
                    for p in metadata["packages"] if scan_all or selected(p) for t in p["targets"])
 
