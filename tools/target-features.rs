@@ -154,6 +154,14 @@ const RUSTLE_RV64_FLAGS: &[&str] = &[
     "zca", "c", "zba", "zbb", "zbc", "zbkb", "zbs", "zcb", "zfa", "zfh", "zfhmin", "zicond",
 ];
 
+fn rustle_linux_arm64(triple: &str) -> bool {
+    matches!(triple, "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl")
+}
+
+fn rustle_linux_rv64(triple: &str) -> bool {
+    matches!(triple, "riscv64gc-unknown-linux-gnu" | "riscv64gc-unknown-linux-musl")
+}
+
 // Use the same presets as cfg and distinguish ISA settings from features
 // that enable conditional compilation without a separate Cranelift switch.
 fn rustle_print_target(
@@ -166,8 +174,10 @@ fn rustle_print_target(
     use std::collections::BTreeSet;
     use std::fmt::Write as _;
 
-    let elf_tls = !jit && rustle_elf_tls_models(&sess.opts.target_triple.to_string());
-    let portable = !jit && sess.target.env == Env::Gnu && sess.target.pointer_width == 64;
+    let triple = sess.opts.target_triple.to_string();
+    let elf_tls = !jit && rustle_elf_tls_models(&triple);
+    let cross_linux = rustle_linux_arm64(&triple) || rustle_linux_rv64(&triple);
+    let portable = !jit && (sess.target.env == Env::Gnu || cross_linux) && sess.target.pointer_width == 64;
     let x86 = sess.target.arch == Arch::X86_64;
     let presets = if sess.target.arch == Arch::RiscV64 {
         include_str!("riscv64-presets.txt")
@@ -256,10 +266,7 @@ fn rustle_print_target(
         }
         PrintKind::RelocationModels if portable => {
             out.push_str("Available relocation models:\n    pic\n    default\n");
-            if matches!(
-                sess.opts.target_triple.to_string().as_str(),
-                "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu"
-            ) {
+            if triple == "x86_64-unknown-linux-gnu" || cross_linux {
                 out.push_str("    pie\n    static\n");
             }
             out.push('\n');
@@ -274,7 +281,7 @@ fn rustle_print_target(
         PrintKind::CodeModels if portable && sess.target.arch == Arch::AArch64 => {
             out.push_str("Available code models:\n    small\n    large\n\n");
         }
-        PrintKind::CodeModels if !jit && sess.opts.target_triple.to_string() == "riscv64gc-unknown-linux-gnu" => {
+        PrintKind::CodeModels if !jit && rustle_linux_rv64(&triple) => {
             out.push_str("Available code models:\n    small\n    medium\n\n");
         }
         PrintKind::CodeModels if portable => {

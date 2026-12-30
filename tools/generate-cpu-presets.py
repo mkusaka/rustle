@@ -49,7 +49,7 @@ def generate_rv64():
         syntacore-scr3-rv64 syntacore-scr4-rv64 syntacore-scr5-rv64 syntacore-scr7
         tt-ascalon-x veyron-v1 xiangshan-kunminghu xiangshan-nanhu xt-c910v2 xt-c920v2
     """.split()
-    mapped = set("b zba zbb zbc zbkb zbs zcb zfa zfh zfhmin zicond zihintntl zihintpause".split())
+    mapped = set("b zba zbb zbc zbkb zbkx zbs zcb zfa zfh zfhmin zicond zihintntl zihintpause".split())
     rustc = ["rustc", "+nightly-2026-11-13", "--target", "riscv64gc-unknown-linux-gnu"]
     available = subprocess.check_output([*rustc, "--print", "target-cpus"], text=True)
     if set(names) - {line.split()[0] for line in available.splitlines()[1:] if line.strip()}:

@@ -67,7 +67,7 @@ def main(compiler, plugin, rv64=False):
         flags = [*rustc, "--edition=2024", "-Ccodegen-units=1", "--emit=obj", "--crate-type=lib",
                  "-Cpanic=abort", "-Apartial_stack_protector", "-Zallow-partial-mitigations=stack-protector"]
         (work / "empty.rs").write_text("#![feature(no_core)] #![no_core]")
-        unsupported = subprocess.run([*flags, "--target=" + target.removesuffix("gnu") + "musl",
+        unsupported = subprocess.run([*flags, "--target=" + target.removesuffix("linux-gnu") + "freebsd",
                                       "-Zstack-protector=all", "empty.rs"], cwd=work, timeout=120,
                                      capture_output=True, text=True)
         if not unsupported.returncode or "stack protection requires" not in unsupported.stderr:

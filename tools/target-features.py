@@ -121,21 +121,22 @@ replace(anchor, anchor + """
             if !matches!(sess.opts.cg.relocation_model, None | Some(RelocModel::Pic | RelocModel::Pie | RelocModel::Static)) {
                 sess.dcx().fatal("Rustle supports -Crelocation-model=pic, pie, default or static");
             }
-        } else if triple == "aarch64-unknown-linux-gnu" {
+        } else if rustle_linux_arm64(&triple) {
             use rustc_target::spec::{CodeModel, RelocModel};
             if !matches!(sess.opts.cg.code_model, None | Some(CodeModel::Small))
                 && !(sess.opts.cg.code_model == Some(CodeModel::Large)
                     && sess.relocation_model() == RelocModel::Static)
             {
-                sess.dcx().fatal("AArch64 GNU/Linux requires -Ccode-model=small or large with static relocation");
+                sess.dcx().fatal("AArch64 Linux requires -Ccode-model=small or large with static relocation");
             }
             if !matches!(sess.opts.cg.relocation_model, None | Some(RelocModel::Pic | RelocModel::Pie | RelocModel::Static)) {
                 sess.dcx().fatal("Rustle supports -Crelocation-model=pic, pie, default or static");
             }
-        } else if triple == "riscv64gc-unknown-linux-gnu" {
+        } else if rustle_linux_rv64(&triple) {
             use rustc_target::spec::{CodeModel, RelocModel};
             if !matches!(sess.opts.cg.code_model, None | Some(CodeModel::Small | CodeModel::Medium)) {
-                sess.dcx().fatal("RV64GC GNU/Linux requires -Ccode-model=small or medium");
+                let abi = if triple.ends_with("-musl") { "musl" } else { "GNU" };
+                sess.dcx().fatal(format!("RV64GC {abi}/Linux requires -Ccode-model=small or medium"));
             }
             if !matches!(sess.opts.cg.relocation_model, None | Some(RelocModel::Pic | RelocModel::Pie | RelocModel::Static)) {
                 sess.dcx().fatal("Rustle supports -Crelocation-model=pic, pie, default or static");
@@ -174,8 +175,8 @@ replace('    flags_builder.set("is_pic", if jit { "false" } else { "true" }).unw
     // models. Both place the image within a signed 32-bit displacement.
     // AArch64 uses ADRP+ADD for nearby symbols and a literal address
     // for far symbols when static relocation is requested.
-    let static_elf = matches!(sess.opts.target_triple.to_string().as_str(),
-        "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu")
+    let triple = sess.opts.target_triple.to_string();
+    let static_elf = (triple == "x86_64-unknown-linux-gnu" || rustle_linux_arm64(&triple))
         && sess.relocation_model() == rustc_target::spec::RelocModel::Static;
     // COFF has no ELF GOT page relocations. Use native address relocations.
     let arm_coff = sess.target.arch == Arch::AArch64
@@ -201,14 +202,14 @@ replace("            if builder.enable(value).is_err() {", """
                      && rustle_cpu_preset(value).is_some()) {""")
 replace("    fn print_version(&self) {", """
     fn print(&self, req: &rustc_session::config::PrintRequest, out: &mut String, sess: &Session) {
+        let triple = sess.opts.target_triple.to_string();
         if (sess.target.arch == Arch::X86_64 && sess.target.os == Os::Linux)
             || (matches!(sess.target.arch, Arch::AArch64 | Arch::RiscV64) && !rustle_softfloat(sess)
                 && matches!(req.kind, rustc_session::config::PrintKind::TargetCPUs
                     | rustc_session::config::PrintKind::TargetFeatures))
-            || (rustle_elf_tls_models(&sess.opts.target_triple.to_string())
+            || (rustle_elf_tls_models(&triple)
                 && matches!(req.kind, rustc_session::config::PrintKind::TlsModels))
-            || (matches!(sess.opts.target_triple.to_string().as_str(),
-                   "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu")
+            || ((rustle_linux_arm64(&triple) || rustle_linux_rv64(&triple))
                 && matches!(req.kind, rustc_session::config::PrintKind::StackProtectorStrategies
                     | rustc_session::config::PrintKind::CodeModels
                     | rustc_session::config::PrintKind::RelocationModels))
@@ -263,7 +264,7 @@ aot.write_text(module.replace(anchor, """{
             // Keep the emitter's fixed-width GOT pairs until object lowering,
             // where medlow and medany can select their exact relocation kinds.
             #[allow(rustc::bad_opt_access)]
-            let module = if triple == "riscv64gc-unknown-linux-gnu"
+            let module = if crate::rustle_linux_rv64(&triple)
                 && tcx.sess.relocation_model() == rustc_target::spec::RelocModel::Static
             {
                 module.rustle_rv64_static(

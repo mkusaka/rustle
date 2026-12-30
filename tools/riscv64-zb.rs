@@ -13,6 +13,8 @@ fn rustle_rv64_zb<'tcx>(
         "llvm.riscv.clmul.i64" => ("clmul", "zbc", 2),
         "llvm.riscv.clmulh.i64" => ("clmulh", "zbc", 2),
         "llvm.riscv.clmulr.i64" => ("clmulr", "zbc", 2),
+        "llvm.riscv.xperm4.i64" => ("xperm4", "zbkx", 2),
+        "llvm.riscv.xperm8.i64" => ("xperm8", "zbkx", 2),
         _ => unreachable!(),
     };
     let valid = |ty: Ty<'tcx>| ty.is_integral() && fx.layout_of(ty).size.bits() == 64;

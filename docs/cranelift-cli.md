@@ -1039,14 +1039,14 @@ The GNU frame index and ordinary PC-relative relocations in assembly,
 instrumentation and third-party objects can still impose a 2 GiB limit.
 PIC and PIE large-model output are rejected.
 
-On AArch64 GNU/Linux, `(rustle-aarch64-static-reloc-v1)` enables
+On AArch64 Linux with glibc or musl, `(rustle-aarch64-static-reloc-v1)` enables
 `-Crelocation-model=static`. Use a non-PIE link for static relocation.
 The small model can address nearby symbols with ADRP and ADD.
 For data beyond the ADRP range, `(rustle-aarch64-large-static-v1)`
 enables `-Ccode-model=large` with static relocation. Use the small model
 for PIC or PIE code. The kernel model remains x86-64 only.
 
-On RV64GC GNU/Linux, `(rustle-rv64-static-reloc-v1)` supports
+On RV64GC Linux with glibc or musl, `(rustle-rv64-static-reloc-v1)` supports
 `-Crelocation-model=static` for non-PIE links. The default medium
 code model uses PC-relative AUIPC and ADDI. The small code model
 uses absolute LUI and ADDI. PIC and PIE retain GOT addressing.
@@ -1054,7 +1054,9 @@ RV64GC rejects the kernel and large models. The
 [relocation probe](../tools/test-riscv64-relocation.py) checks data
 and function addresses against pinned rustc, including symbols supplied
 by a C shared library. It reassembles GNU listings and executes Rust
-programs with both dynamic and static glibc.
+programs with both dynamic and static glibc. For static musl on both
+architectures, the [model probe](../tools/test-cross-musl-models.py)
+checks ELF address relocations, stack guards and static linkage.
 
 The default TLS model is global-dynamic. On x86-64 and AArch64 GNU/Linux,
 use `-Ztls-model=initial-exec` for TLS available at
@@ -1969,10 +1971,10 @@ and five at the entry. The `custom` section points to the first prefix NOP.
 The patch table and the XRay map use separate addresses. Use a matching
 `xray-entry.c` runtime and leave the entry NOPs intact until activation.
 
-On GNU/Linux, `-Zstack-protector=strong` and `-Zstack-protector=all` require
+On Linux, `-Zstack-protector=strong` and `-Zstack-protector=all` require
 `(rustle-aarch64-ssp-v1)` for AArch64 and `(rustle-rv64-ssp-v1)` for
 RV64GC, in addition to `(rustle-ssp-v1)`. The generated
-helpers read glibc's `__stack_chk_guard` through the GOT and call
+helpers read the glibc or musl `__stack_chk_guard` through the GOT and call
 `__stack_chk_fail` on a mismatch. Strong mode covers explicit stack
 slots. All mode also covers register-only functions with normal or
 tail exits. Use the pinned compiler's

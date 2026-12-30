@@ -18,7 +18,7 @@ anchor = "    let mut module = UnwindModule::new("
 replace(driver, anchor, """    #[allow(rustc::bad_opt_access)]
     let large = tcx.sess.opts.cg.code_model == Some(rustc_target::spec::CodeModel::Large)
         && matches!(tcx.sess.opts.target_triple.to_string().as_str(),
-            "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu");
+            "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl");
 """ + anchor)
 # The normal signed 32-bit FDE address cannot reach a distant function.
 end = "        }, true);" if "        }, true);" in driver.read_text() else "        true,\n    );"

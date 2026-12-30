@@ -1,4 +1,4 @@
-"""Lower Rust stack protection on x86-64, ARM64 and RV64GC GNU/Linux AOT backends."""
+"""Lower Rust stack protection on x86-64, ARM64 and RV64GC Linux AOT backends."""
 from pathlib import Path
 import sys
 
@@ -17,15 +17,16 @@ def replace(name, old, new):
 replace("lib.rs", " (rustle-mcount-v1)", " (rustle-ssp-v1) (rustle-aarch64-ssp-v1) (rustle-rv64-ssp-v1) (rustle-mcount-v1)")
 anchor = "    let target_tuple = crate::target_tuple(sess);"
 replace("lib.rs", anchor, anchor + """
-    if sess.stack_protector() != rustc_target::spec::StackProtector::None
-        && (jit || (sess.target.arch != rustc_target::spec::Arch::X86_64
-                && !matches!(sess.opts.target_triple.to_string().as_str(),
-                    "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu"))
-            || sess.target.os != rustc_target::spec::Os::Linux
-            || sess.target.env != rustc_target::spec::Env::Gnu
-            || sess.target.pointer_width != 64)
-    {
-        sess.dcx().fatal("stack protection requires ahead-of-time x86-64, AArch64 or RV64GC GNU/Linux code generation");
+    if sess.stack_protector() != rustc_target::spec::StackProtector::None {
+        let triple = sess.opts.target_triple.to_string();
+        let x86_gnu = sess.target.arch == rustc_target::spec::Arch::X86_64
+            && sess.target.os == rustc_target::spec::Os::Linux
+            && sess.target.env == rustc_target::spec::Env::Gnu;
+        if jit || sess.target.pointer_width != 64
+            || !(x86_gnu || rustle_linux_arm64(&triple) || rustle_linux_rv64(&triple))
+        {
+            sess.dcx().fatal("stack protection requires ahead-of-time x86-64 GNU/Linux or AArch64 or RV64GC Linux (glibc or musl) code generation");
+        }
     }""")
 
 # Run after tail lowering, which can turn a normal return into a tail call.

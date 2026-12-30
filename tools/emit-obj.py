@@ -18,8 +18,8 @@ replace("    global_asm_config: GlobalAsmConfig,",
 anchor = "    let global_asm_config = GlobalAsmConfig::new(tcx.sess);"
 replace(anchor, anchor + """
     let target = tcx.sess.opts.target_triple.to_string();
-    let rv64 = target == "riscv64gc-unknown-linux-gnu";
-    let arm64 = target == "aarch64-unknown-linux-gnu";
+    let rv64 = crate::rustle_linux_rv64(&target);
+    let arm64 = crate::rustle_linux_arm64(&target);
     let cross_binutils = arm64 || rv64;
     let asm_output = tcx.sess.opts.output_types.contains_key(&OutputType::Assembly);""")
 replace(

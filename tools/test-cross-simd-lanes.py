@@ -223,6 +223,7 @@ TARGETS = {
     "aarch64-unknown-linux-gnu": "aarch64",
     "aarch64-unknown-linux-musl": "aarch64",
     "riscv64gc-unknown-linux-gnu": "riscv64",
+    "riscv64gc-unknown-linux-musl": "riscv64",
 }
 
 
@@ -230,14 +231,14 @@ def main(compiler, plugin, target):
     arch = TARGETS[target]
     musl = target.endswith("-musl")
     report = subprocess.check_output([compiler, "-vV"], text=True, timeout=60).splitlines()
-    native = f"host: {target}" in report or (musl and "host: aarch64-unknown-linux-gnu" in report)
+    native = f"host: {target}" in report or (musl and f"host: {target.removesuffix('-musl')}-gnu" in report)
     prefix = os.getenv(f"QEMU_{arch.upper()}_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu"))
     runner = [] if native else [f"qemu-{arch}", "-L", prefix]
     gcc = "gcc" if native else f"{arch}-linux-gnu-gcc"
     flags = [compiler, "--target", target, "--edition=2024", f"-Clinker={gcc}",
              "-Clink-arg=-fuse-ld=bfd", "-Ccodegen-units=1"]
     if musl:
-        flags.append("-Clink-self-contained=yes")
+        flags.extend(["-Clink-self-contained=yes", "-Ctarget-feature=+crt-static"])
         runner = [] if native else [f"qemu-{arch}"]
     backends = {"stock": "llvm", "rustle": plugin}
     with tempfile.TemporaryDirectory() as tmp:

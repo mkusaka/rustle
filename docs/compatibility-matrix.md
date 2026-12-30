@@ -692,7 +692,16 @@ collection with and without entry padding.
 `tools/test-aarch64-stack-protector.py` checks stack guards at normal,
 direct tail and indirect tail exits. It links C callers against the Rust
 object with glibc in PIE and static builds, and checks the diagnostic on
-an unsupported musl target.
+an unsupported FreeBSD target.
+
+For both AArch64 and RV64GC Linux, `tools/test-cross-musl-models.py`
+uses the pinned self-contained musl libraries and explicit
+`-Ctarget-feature=+crt-static`. It checks the stack guard and failure
+symbols, the relocations for an external data reference in PIC, PIE
+and static code, and the advertised code and relocation models. The
+static cases cover small and large models on ARM64 and small and
+medium on RV64. Each executable runs under QEMU when cross-compiled.
+The probe rejects dynamic loaders and shared library dependencies.
 
 `tools/test-aarch64-tail.py` runs 400,000 recursive transfers each for
 Rust and C calling conventions. It checks stack argument reordering,
@@ -776,19 +785,21 @@ or prove that every dependency was compiled without LLVM.
 
 ### RV64 CPU selection
 
-On `riscv64gc-unknown-linux-gnu`, the [CPU probe](../tools/test-riscv64-cpu.py)
-compares 37 CPU presets with the pinned compiler across thirteen cfg flags.
+On RV64GC Linux with glibc or musl, the [CPU probe](../tools/test-riscv64-cpu.py)
+compares 37 CPU presets with the pinned compiler across fourteen cfg flags.
 Ten map to ISA settings (`zba`, `zbb`, `zbc`, `zbkb`, `zbs`, `zcb`, `zfa`,
-`zfh`, `zfhmin`, `zicond`). The aggregate `b` flag and GNU assembly hints
-`zihintntl` and `zihintpause` have no independent Cranelift switch.
-The probe executes cfg-selected code for `sifive-p450`, `sifive-s76` and
-explicit feature disables. The presets omit vector features and other
+`zfh`, `zfhmin`, `zicond`). The aggregate `b` flag, register lookup
+extension `zbkx` and hints `zihintntl` and `zihintpause` have no
+independent Cranelift switch.
+The probe executes cfg-selected code for `sifive-p450`, `sifive-s76`,
+`syntacore-scr7` and explicit feature disables. The presets omit vector features and other
 extensions with unimplemented intrinsics. The standalone object test checks
 `clz` with `generic-rv64`, `sifive-p550` and explicit overrides.
 
 The [RV64 bit operation probe](../tools/test-riscv64-zb.py) checks
-`core::arch::riscv64::{orc_b, clmul, clmulh, clmulr}` over 512 input pairs at
-optimization levels 0 and 3. The GNU backend emits a leaf routine for
+`orc_b`, `clmul`, `clmulh`, `clmulr`, `xperm4` and `xperm8` from
+`core::arch::riscv64` over 512 input pairs at
+optimization levels 0 and 3. The backend emits a leaf routine for
 each requested instruction and limits the ISA directive to the routine.
 Callers must ensure the CPU implements the operations they use.
 The probe runs with both function-local and global feature selection,

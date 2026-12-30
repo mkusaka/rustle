@@ -62,7 +62,7 @@ pub(crate) fn rustle_protect_stack(fx: &mut FunctionCx<'_, '_, '_>) {
         let name = format!("{prefix}_{suffix}");
         let new = fx.module.get_name(&name).is_none();
         if new && arm {
-            // GNU/Linux AAPCS64 exposes the guard through a global, including
+            // Linux AAPCS64 exposes the guard through a global, including
             // in static executables. Use the GOT for position independence.
             let code = format!(
                 "\n.pushsection .text.{name},\"ax\",@progbits\n\
@@ -75,7 +75,7 @@ pub(crate) fn rustle_protect_stack(fx: &mut FunctionCx<'_, '_, '_>) {
             );
             fx.inline_asm.push_str(&code);
         } else if new && rv64 {
-            // LP64D glibc supplies a global guard. Force a GOT load even
+            // LP64D glibc and musl supply a global guard. Force a GOT load even
             // when the assembler defaults to non-PIC.
             let code = format!(
                 "\n.pushsection .text.{name},\"ax\",@progbits\n\
