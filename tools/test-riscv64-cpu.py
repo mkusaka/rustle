@@ -7,7 +7,8 @@ import subprocess
 import tempfile
 
 TARGETS = ("riscv64gc-unknown-linux-gnu", "riscv64gc-unknown-linux-musl")
-MAPPED = set("b zba zbb zbc zbkb zbkx zbs zcb zfa zfh zfhmin zicond zihintntl zihintpause".split())
+MAPPED = set(("b zba zbb zbc zbkb zbkx zbs zcb zfa zfh zfhmin zicbom zicbop zicboz zicond "
+              "zihintntl zihintpause za64rs za128rs zic64b ziccamoa ziccif zicclsm ziccrse zicntr zihpm").split())
 SOURCE = """
 #![feature(riscv_ext_intrinsics)]
 #[cfg(target_feature="zihintpause")]
@@ -33,6 +34,35 @@ fn main() {
         assert_eq!(out, x >> 8);
     }
 }
+"""
+
+
+# Only inspect encodings: OS and hardware determine which cache-block
+# instructions are available in user mode and the cache block size.
+CACHE_LOCAL = """
+#![no_std]
+#[unsafe(no_mangle)]
+#[target_feature(enable = "zicbop")]
+pub unsafe fn fetch(ptr: *const u8) {
+    unsafe { core::arch::asm!("prefetch.r 0({ptr})", ptr=in(reg)ptr); }
+}
+#[unsafe(no_mangle)]
+#[target_feature(enable = "zicbom")]
+pub unsafe fn clean(ptr: *const u8) {
+    unsafe { core::arch::asm!("cbo.clean 0({ptr})", ptr=in(reg)ptr); }
+}
+#[unsafe(no_mangle)]
+#[target_feature(enable = "zicboz")]
+pub unsafe fn clear(ptr: *mut u8) {
+    unsafe { core::arch::asm!("cbo.zero 0({ptr})", ptr=in(reg)ptr); }
+}
+"""
+CACHE_GLOBAL = """
+#![no_std]
+core::arch::global_asm!(
+    ".text", ".global cache_ops", "cache_ops:",
+    "cbo.clean 0(a0)", "cbo.zero 0(a0)", "prefetch.r 0(a0)", "ret"
+);
 """
 
 
@@ -64,7 +94,8 @@ def main(compiler, backend, target):
         raise AssertionError("Unexpected RV64 CPU list")
     for cpu in cpus:
         check(cpu)
-    modes = [check("sifive-p450"), check("sifive-s76"), check("syntacore-scr7"),
+    modes = [check("sifive-p450"), check("sifive-s76"),
+             check("sifive-p450", "-Ctarget-feature=-za128rs,-zic64b,-zihpm"), check("syntacore-scr7"),
              check("syntacore-scr7", "-Ctarget-feature=-zbkx"),
              check("sifive-p450", "-Ctarget-feature=-zbb,-zihintpause,-zihintntl")]
     native = "host: riscv64gc-unknown-linux-gnu" in query(backend, "-vV")
@@ -76,6 +107,22 @@ def main(compiler, backend, target):
     if target.endswith("-musl"):
         base.extend(["-Clink-self-contained=yes", "-Ctarget-feature=+crt-static"])
     with tempfile.TemporaryDirectory() as temp:
+        # The register number can differ for function-local templates.
+        # Compare the remaining opcode bits, including the operation selector.
+        prefix = "" if native else "riscv64-linux-gnu-"
+        for code, options in ((CACHE_LOCAL, []), (CACHE_GLOBAL, ["-Ctarget-cpu=sifive-p450"]),
+                              (CACHE_GLOBAL, ["-Ctarget-feature=+zicbom,+zicbop,+zicboz"])):
+            Path(temp, "cache.rs").write_text(code)
+            for plugin in ("llvm", backend):
+                subprocess.run([*base, f"-Zcodegen-backend={plugin}", *options, "-Clinker=" + gcc,
+                                "--edition=2024", "--emit=obj", "--crate-type=lib", "cache.rs"],
+                               cwd=temp, env=env, check=True, timeout=120)
+                dump = subprocess.check_output([prefix + "objdump", "-d", "cache.o"], cwd=temp,
+                                               env=env, text=True, timeout=60)
+                words = {int(word, 16) & ~(31 << 15)
+                         for word in re.findall(r"^\s*[0-9a-f]+:\s+([0-9a-f]{8})\s", dump, re.M)}
+                if not {0x0010200f, 0x0040200f, 0x00106013} <= words:
+                    raise AssertionError(f"{plugin} missing cache instruction for {options}: {dump}")
         Path(temp, "cpu.rs").write_text(SOURCE)
         for flags in modes:
             for plugin in ("llvm", backend):

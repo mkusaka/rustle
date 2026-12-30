@@ -805,11 +805,18 @@ or prove that every dependency was compiled without LLVM.
 ### RV64 CPU selection
 
 On RV64GC Linux with glibc or musl, the [CPU probe](../tools/test-riscv64-cpu.py)
-compares 37 CPU presets with the pinned compiler across fourteen cfg flags.
+compares 37 CPU presets with the pinned compiler across 26 cfg flags.
+Nine describe reservation sets, cache lines, atomicity, alignment and
+counters. These CPU properties affect Rust conditional compilation
+without a separate Cranelift ISA setting.
 Ten map to ISA settings (`zba`, `zbb`, `zbc`, `zbkb`, `zbs`, `zcb`, `zfa`,
 `zfh`, `zfhmin`, `zicond`). The aggregate `b` flag, register lookup
-extension `zbkx` and hints `zihintntl` and `zihintpause` have no
-independent Cranelift switch.
+extension `zbkx`, hints `zihintntl` and `zihintpause`, and cache block
+extensions `zicbom`, `zicbop` and `zicboz` have no independent Cranelift
+switch. The probe checks instruction encodings for `cbo.clean`,
+`prefetch.r` and `cbo.zero` with function-local, CPU and global feature
+selection. It does not execute these instructions, since cache block
+size and user-mode access depend on the system.
 The probe executes cfg-selected code for `sifive-p450`, `sifive-s76`,
 `syntacore-scr7` and explicit feature disables. The presets omit vector features and other
 extensions with unimplemented intrinsics. The standalone object test checks

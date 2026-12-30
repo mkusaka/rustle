@@ -1,11 +1,15 @@
 an-erbium andes-ax25 andes-ax45 andes-ax45mpv andes-nx45 et-soc1 generic generic-rv64 rocket-rv64 sifive-s21 sifive-s51 sifive-s54 sifive-u54 sifive-u74 syntacore-scr3-rv64 syntacore-scr4-rv64 syntacore-scr5-rv64: -
-xiangshan-kunminghu: b zba zbb zbc zbkb zbkx zbs zcb zfa zfh zfhmin zicond zihintntl zihintpause
-spacemit-a100 spacemit-x100 xt-c910v2 xt-c920v2: b zba zbb zbc zbs zcb zfa zfh zfhmin zicond zihintntl zihintpause
-spacemit-x60: b zba zbb zbc zbs zfh zfhmin zicond zihintpause
-sifive-p870-d sifive-x180 sifive-x390 tt-ascalon-x: b zba zbb zbs zcb zfa zfh zfhmin zicond zihintntl zihintpause
-sifive-p450 sifive-p470 sifive-p670: b zba zbb zbs zfhmin zihintntl zihintpause
+xiangshan-kunminghu: b za128rs za64rs zba zbb zbc zbkb zbkx zbs zcb zfa zfh zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif zicclsm ziccrse zicntr zicond zihintntl zihintpause zihpm
+spacemit-a100 spacemit-x100 xt-c910v2: b za128rs za64rs zba zbb zbc zbs zcb zfa zfh zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif zicclsm ziccrse zicntr zicond zihintntl zihintpause zihpm
+xt-c920v2: b za128rs za64rs zba zbb zbc zbs zcb zfa zfh zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif ziccrse zicntr zicond zihintntl zihintpause zihpm
+spacemit-x60: b za128rs za64rs zba zbb zbc zbs zfh zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif zicclsm ziccrse zicntr zicond zihintpause zihpm
+sifive-p870-d tt-ascalon-x: b za128rs za64rs zba zbb zbs zcb zfa zfh zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif zicclsm ziccrse zicntr zicond zihintntl zihintpause zihpm
+sifive-x390: b za128rs za64rs zba zbb zbs zcb zfa zfh zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif ziccrse zicntr zicond zihintntl zihintpause zihpm
+sifive-x180: b za128rs za64rs zba zbb zbs zcb zfa zfh zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif ziccrse zicond zihintntl zihintpause zihpm
+sifive-p450 sifive-p470 sifive-p670: b za128rs za64rs zba zbb zbs zfhmin zic64b zicbom zicbop zicboz ziccamoa ziccif zicclsm ziccrse zihintntl zihintpause zihpm
 mips-p8700 sifive-p550: zba zbb
-syntacore-scr7 xiangshan-nanhu: zba zbb zbc zbkb zbkx zbs
-veyron-v1: zba zbb zbc zbs zihintpause
+syntacore-scr7: zba zbb zbc zbkb zbkx zbs
+xiangshan-nanhu: zba zbb zbc zbkb zbkx zbs zicbom zicboz
+veyron-v1: zba zbb zbc zbs zicbom zicbop zicboz zicntr zihintpause zihpm
 sifive-x280: zba zbb zfh zfhmin
 sifive-s76: zihintpause
