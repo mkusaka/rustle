@@ -672,6 +672,24 @@ Loops in non-inlined callees, branching callees of a loop, recursion,
 indirect calls and Enzyme options produce compile errors. No external differentiation pass
 or LTO is required.
 
+### Reproduce the autodiff type-tree matrix
+
+Use the pinned Ohm source checkout with both the `type-trees` and `rlib`
+directories under `tests/run-make/autodiff`. The full matrix is opt-in.
+
+```sh
+python3 tools/test-autodiff.py "$RUSTC" "$BACKEND" \
+    "$OHM_SOURCE/tests/run-make/autodiff/type-trees" --full-type-tree-matrix
+```
+
+At each of the six optimization levels (`0`, `1`, `2`, `3`, `s`, `z`),
+the harness runs 24 programs invoking derivatives and 12 exercising only
+the primal. It also compiles the dynamically sized type library to an
+object, for a total of 222 checks. This exercises unchanged Rust sources
+through Rustle. The upstream LLVM IR FileCheck assertions are excluded.
+Without the flag, the harness skips primal-only fixtures and runs the other
+cases at levels 0 and 3, plus the three-dimensional array at all levels.
+
 ## OpenMP Test mode
 
 A staged x86-64 GNU/Linux Cranelift backend advertising

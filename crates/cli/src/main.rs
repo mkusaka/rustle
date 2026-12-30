@@ -130,15 +130,7 @@ fn bare_project(
     if flags.iter().any(|f| {
         matches!(
             f.split('=').next(),
-            Some(
-                "--lib"
-                    | "--examples"
-                    | "--all-targets"
-                    | "--test"
-                    | "--tests"
-                    | "--bench"
-                    | "--benches"
-            )
+            Some("--all-targets" | "--test" | "--tests" | "--bench" | "--benches")
         )
     }) {
         return Ok(false);
@@ -156,7 +148,7 @@ fn bare_project(
         && !dir.join("src/lib.rs").exists()
         && !dir.join("src/bin").exists()
         && !flags.iter().any(|f| {
-            matches!(f.as_str(), "--workspace" | "--all")
+            matches!(f.as_str(), "--workspace" | "--all" | "--lib")
                 || f.starts_with("--example")
                 || f.starts_with("--package")
                 || short_package(f).is_some()
@@ -311,8 +303,7 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
                 all_bins = true;
                 continue;
             }
-            "--lib" | "--examples" | "--all-targets" | "--test" | "--tests" | "--bench"
-            | "--benches" => return Ok(false),
+            "--all-targets" | "--test" | "--tests" | "--bench" | "--benches" => return Ok(false),
             "--package" => &mut packages,
             "--exclude" => &mut exclusions,
             "--bin" => &mut bins,
@@ -335,9 +326,10 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
     }
     let running = matches!(flags.first().map(String::as_str), Some("run" | "r"))
         || flags.iter().any(|arg| arg == "--run");
-    let defaults = bins.is_empty() && examples.is_empty() && !all_bins;
+    let all_examples = flags.iter().any(|flag| flag == "--examples");
+    let mut hosted = flags.iter().any(|flag| flag == "--lib");
+    let defaults = bins.is_empty() && examples.is_empty() && !all_bins && !all_examples && !hosted;
     let mut found = false;
-    let mut hosted = false;
     for p in data["packages"].as_array().into_iter().flatten() {
         let name = p["name"].as_str().unwrap_or_default();
         let selected = if all {
@@ -356,16 +348,16 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
         let mut library = false;
         for target in p["targets"].as_array().into_iter().flatten() {
             let name = target["name"].as_str().unwrap_or_default();
-            let selected = match target["kind"][0].as_str() {
+            let (named, aggregate) = match target["kind"][0].as_str() {
                 Some("lib" | "rlib") => {
                     library = true;
                     continue;
                 }
-                Some("bin") => defaults || all_bins || bins.contains(&name),
-                Some("example") => examples.contains(&name),
-                _ => false,
+                Some("bin") => (bins.contains(&name), defaults || all_bins),
+                Some("example") => (examples.contains(&name), all_examples),
+                _ => continue,
             };
-            if !selected || (defaults && !running && !enabled_bin(flags, p, target)) {
+            if !named && (!aggregate || (!running && !enabled_bin(flags, p, target))) {
                 continue;
             }
             if !target["src_path"]

@@ -450,15 +450,23 @@ pub fn entry() -> u8 { clif_app::compute(40) }
         # Include both kinds of executable in a single Cargo invocation.
         (self.root / "src/bin").mkdir()
         (self.root / "src/bin/host.rs").write_text(consumer.read_text())
+        (self.root / "examples").mkdir()
+        shutil.copyfile(self.root / "src/main.rs", self.root / "examples/bootdemo.rs")
         for item in ("0", "1"):
-            with self.subTest(python=item, target="mixed"):
-                result = self.invoke("build", "--features=full", "--message-format=json",
-                                     RUSTLE_ENGINE="auto", RUSTLE_PYTHON=item, RUSTLE_RATTLE=str(Path(rattle).resolve()),
-                                     CARGO_TARGET_DIR=str(self.root / ("mixed" + item)))
-                artifacts = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
-                outputs = {row["target"]["name"]: subprocess.run([row["executable"]], timeout=10).returncode
-                           for row in artifacts if row.get("executable")}
-                self.assertEqual(outputs, {"boot": 42, "host": 0})
+            for flags, expected in (
+                ([], {"boot": 42, "host": 0}),
+                (["--lib", "--bin=boot"], {"boot": 42}),
+                (["--lib", "--bins", "--examples"], {"boot": 42, "bootdemo": 42, "host": 0}),
+            ):
+                with self.subTest(python=item, flags=flags):
+                    result = self.invoke("build", *flags, "--features=full", "--message-format=json",
+                                         RUSTLE_ENGINE="auto", RUSTLE_PYTHON=item,
+                                         RUSTLE_RATTLE=str(Path(rattle).resolve()),
+                                         CARGO_TARGET_DIR=str(self.root / ("mixed" + item)))
+                    artifacts = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+                    outputs = {row["target"]["name"]: subprocess.run([row["executable"]], timeout=10).returncode
+                               for row in artifacts if row.get("executable")}
+                    self.assertEqual(outputs, expected)
 
     def test_native_build_script_defaults(self):
         self.require_clif()

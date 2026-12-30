@@ -1007,7 +1007,7 @@ def classify_bare(metadata, flags, *, running=False):
             key, inline, value = "--package", short[1], short[1].removeprefix("=")
         else:
             key, inline, value = arg.partition("=")
-        if key in ("--lib", "--examples", "--all-targets", "--test", "--tests", "--bench", "--benches"):
+        if key in ("--all-targets", "--test", "--tests", "--bench", "--benches"):
             return False, False
         if key not in groups:
             continue
@@ -1020,8 +1020,9 @@ def classify_bare(metadata, flags, *, running=False):
         groups[key].add(value)
     workspace = bool({"--workspace", "--all"} & set(flags))
     bins, examples = groups["--bin"], groups["--example"]
-    defaults = not bins and not examples and "--bins" not in flags
-    found = hosted = library = False
+    hosted = "--lib" in flags
+    defaults = not bins and not examples and "--bins" not in flags and "--examples" not in flags and not hosted
+    found = library = False
     for p in metadata.get("packages", []):
         if workspace:
             if p["name"] in groups["--exclude"]:
@@ -1034,11 +1035,12 @@ def classify_bare(metadata, flags, *, running=False):
         member_selected = False
         for target in p["targets"]:
             if target["kind"][0] == "bin":
-                if "--bins" not in flags and (bins or examples) and target["name"] not in bins:
-                    continue
-            elif target["kind"][0] != "example" or target["name"] not in examples:
+                named, aggregate = target.get("name") in bins, defaults or "--bins" in flags
+            elif target["kind"][0] == "example":
+                named, aggregate = target.get("name") in examples, "--examples" in flags
+            else:
                 continue
-            if defaults and not running and not enabled_bin(flags, p, target):
+            if not named and (not aggregate or (not running and not enabled_bin(flags, p, target))):
                 continue
             if not bare_root([target["src_path"]]):
                 hosted = True

@@ -1,9 +1,9 @@
 """Exercise the pinned autodiff macro, tuple ABI and rejection paths."""
 from pathlib import Path
+import argparse
 import os
 import re
 import subprocess
-import sys
 import tempfile
 
 HEADER = """
@@ -1377,10 +1377,18 @@ def check_symbol_filter():
 
 
 check_symbol_filter()
-if len(sys.argv) not in (3, 4):
-    raise SystemExit("Usage: test-autodiff.py COMPILER BACKEND [TYPE_TREES_DIR]")
-compiler, backend = (Path(arg).resolve(strict=True) for arg in sys.argv[1:3])
-upstream = Path(sys.argv[3]).resolve(strict=True) if len(sys.argv) == 4 else None
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("compiler", type=Path)
+parser.add_argument("backend", type=Path)
+parser.add_argument("type_trees", type=Path, nargs="?", help="pinned tests/run-make/autodiff/type-trees directory")
+parser.add_argument("--full-type-tree-matrix", action="store_true",
+                    help="exercise all 37 type-tree fixtures at opt levels 0, 1, 2, 3, s and z")
+options = parser.parse_args()
+if options.full_type_tree_matrix and options.type_trees is None:
+    parser.error("--full-type-tree-matrix requires the type_trees directory")
+compiler = options.compiler.resolve(strict=True)
+backend = options.backend.resolve(strict=True)
+upstream = options.type_trees.resolve(strict=True) if options.type_trees is not None else None
 cmd = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "--crate-name=ad_probe"]
 enable = "-Zautodiff=Enable"
 env = dict(os.environ, RUSTC_BOOTSTRAP="1")
@@ -1482,44 +1490,70 @@ with tempfile.TemporaryDirectory() as directory:
     # Run unchanged Rust sources. The upstream LLVM FileCheck patterns
     # exercise a different implementation of automatic differentiation.
     if upstream is not None:
-        for case in ("iter/window.rs", "memcpy-typetree/memcpy.rs", "slice-typetree/test.rs", "array-typetree/test.rs", "tuple-typetree/test.rs",
-                     "struct-typetree/test.rs", "mixed-struct-typetree/test.rs",
-                     "recursion-typetree/test.rs", "nott-flag/test.rs",
-                     "scalar-types/i32-typetree/test.rs",
-                     "scalar-types/f16-typetree/test.rs", "scalar-types/f128-typetree/test.rs",
-                     "scalar-types/f32-typetree/test.rs", "scalar-types/f64-typetree/test.rs",
-                     "type-analysis/const_pointer/const_pointer.rs",
-                     "type-analysis/mut_pointer/mut_pointer.rs",
-                     "type-analysis/box/box.rs",
-                     "type-analysis/array3d/array3d.rs",
-                     "type-analysis/f32/f32.rs", "type-analysis/f64/f64.rs",
-                     "type-analysis/struct/struct.rs", "type-analysis/array/array.rs",
-                     "type-analysis/ref/ref.rs", "type-analysis/mut_ref/mut_ref.rs"):
-            source = (upstream / case).read_bytes()
-            # The range constructor may fold before iterator inlining.
-            levels = ("0", "1", "2", "3", "s", "z") if case.endswith("/array3d.rs") else ("0", "3")
-            for opt in levels:
-                exe = Path(directory) / "type_tree"
-                exe.unlink(missing_ok=True)
+        differentiated = (
+            "iter/window.rs",
+            "memcpy-typetree/memcpy.rs",
+            "slice-typetree/test.rs",
+            "array-typetree/test.rs",
+            "tuple-typetree/test.rs",
+            "struct-typetree/test.rs",
+            "mixed-struct-typetree/test.rs",
+            "recursion-typetree/test.rs",
+            "nott-flag/test.rs",
+            "scalar-types/i32-typetree/test.rs",
+            "scalar-types/f16-typetree/test.rs",
+            "scalar-types/f128-typetree/test.rs",
+            "scalar-types/f32-typetree/test.rs",
+            "scalar-types/f64-typetree/test.rs",
+            "type-analysis/const_pointer/const_pointer.rs",
+            "type-analysis/mut_pointer/mut_pointer.rs",
+            "type-analysis/box/box.rs",
+            "type-analysis/array3d/array3d.rs",
+            "type-analysis/f32/f32.rs",
+            "type-analysis/f64/f64.rs",
+            "type-analysis/struct/struct.rs",
+            "type-analysis/array/array.rs",
+            "type-analysis/ref/ref.rs",
+            "type-analysis/mut_ref/mut_ref.rs",
+        )
+        # These programs declare derivatives, but main calls only the
+        # primal. Keep those results separate from actual derivative runs.
+        primal_only = tuple(
+            f"type-analysis/{name}/{name}.rs"
+            for name in ("i8", "i16", "i32", "i128", "isize", "u8", "u16", "u32", "u128", "usize", "union", "vec")
+        )
+        # The upstream DST source is a library without main.
+        library = "slice-dst-typetree/test.rs"
+        full = options.full_type_tree_matrix
+        cases = differentiated + (primal_only if full else ()) + (library,)
+        if full and (len(cases) != 37 or len(set(cases)) != 37):
+            raise SystemExit("Expected 37 distinct pinned type-tree fixtures")
+        ordinary = ["-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd"]
+        completed = 0
+        for opt in ("0", "1", "2", "3", "s", "z"):
+            for case in cases:
+                # Even the default suite checks the folded range constructor.
+                if not full and opt not in ("0", "3") and not case.endswith("/array3d.rs"):
+                    continue
+                artifact = Path(directory) / ("type_tree.o" if case == library else "type_tree")
+                artifact.unlink(missing_ok=True)
+                flags = ["--emit=obj"] if case == library else ordinary
                 built = subprocess.run([compiler, f"-Zcodegen-backend={backend}", "--edition=2021",
                                         "--crate-name=type_tree", enable, "-Copt-level=" + opt,
-                                        "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
-                                        "-o", exe.name, "-"], cwd=directory, input=source,
-                                       env=env, capture_output=True, timeout=60)
-                if built.returncode or subprocess.run([exe], cwd=directory, env=env,
-                                                      capture_output=True, timeout=15).returncode:
-                    raise SystemExit(f"Autodiff type-tree failure in {case} at level {opt}")
-
-        # This upstream fixture is a library without a main function.
-        source = (upstream / "slice-dst-typetree/test.rs").read_bytes()
-        for opt in ("0", "3"):
-            obj = Path(directory) / f"dst-{opt}.o"
-            built = subprocess.run([compiler, f"-Zcodegen-backend={backend}", "--edition=2021",
-                                    "--crate-name=dst", enable, "-Copt-level=" + opt,
-                                    "--emit=obj", "-o", obj.name, "-"], cwd=directory, input=source,
-                                   env=env, capture_output=True, timeout=60)
-            if built.returncode or not obj.is_file():
-                raise SystemExit(f"Autodiff DST compilation failure at level {opt}")
+                                        *flags, "-o", artifact.name, "-"], cwd=directory,
+                                       input=(upstream / case).read_bytes(), env=env, capture_output=True, timeout=60)
+                if built.returncode or not artifact.is_file() or not artifact.stat().st_size:
+                    raise SystemExit(f"Autodiff type-tree compilation failure in {case} at level {opt}")
+                if case != library:
+                    run = subprocess.run([artifact], cwd=directory, env=env, capture_output=True, timeout=15)
+                    if run.returncode:
+                        raise SystemExit(f"Autodiff type-tree execution failure in {case} at level {opt}")
+                completed += 1
+            if full:
+                print(f"Type trees at opt={opt}: {len(differentiated)} derivative runs, "
+                      f"{len(primal_only)} primal-only runs, 1 library object", flush=True)
+        if full:
+            print(f"Completed {completed} type-tree checks", flush=True)
 
         # Compile the upstream rlib sources without linker-plugin LTO.
         # At O3 rustc inlines the derivative wrapper into the downstream
