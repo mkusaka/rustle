@@ -706,8 +706,18 @@ top-level Rust files and direct child module roots under core, alloc and
 std. It extracts blocks containing fenced examples, builds them as modules
 in an edition 2024 crate and compares every test name and status across
 rustdoc suites. It requires an invocation of the selected doctest builder.
-It excludes item docs and deeper modules. Examples marked no_run only
-check compilation. This exercise uses the installed sysroot.
+The default mode excludes item docs and deeper modules. Examples marked
+`no_run` only check compilation. This exercise uses the installed sysroot.
+
+To test four runnable item examples from core, run
+
+```bash
+python3 tools/compare-library-guides.py "$root/bin/rustc" "$plugin" --coroutines
+```
+
+These examples check `CoroutineState::Yielded` and `Complete`, a pinned
+self-reference across suspensions, `iter::from_coroutine` and `iter!`.
+The comparison requires all four examples to run successfully.
 
 The pinned nightly comparison produced 135 passes and four ignored cases
 in 27 modules. For a separate Ohm control, use the pinned stock Ohm rustc

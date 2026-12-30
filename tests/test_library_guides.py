@@ -19,6 +19,22 @@ class Guides(unittest.TestCase):
             self.assertEqual(list(tool["guides"](root)), [
                 'pub mod std_file {\n//! ```\n//! example();\n//! ```\n}\n'])
 
+    def test_coroutine_examples_keep_runnable_fences(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sample = "/// ```rust\n/// #![feature(coroutines)]\n/// # let setup = ();\n/// ```\n"
+            for filename in tool["COROUTINES"]:
+                path = root / "core/src" / filename
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(sample.replace("```rust", "```no_run") + sample)
+            self.assertEqual(list(tool["coroutine_examples"](root)), [
+                sample + f"pub mod {name} {{}}\n" for name in tool["COROUTINES"].values()])
+            for bad in (sample * 2, sample.replace("```rust", "```ignore"),
+                        sample.replace("```rust", "```compile_fail"), sample[:-5]):
+                path.write_text(bad)
+                with self.assertRaises(ValueError):
+                    list(tool["coroutine_examples"](root))
+
     def test_multiple_suites(self):
         def report(name):
             return "\n".join(map(json.dumps, [

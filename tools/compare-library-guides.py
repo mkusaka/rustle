@@ -1,4 +1,4 @@
-"""Compare top-level core, alloc and std module guide doctests on a pinned host."""
+"""Compare standard library doctests on a pinned host."""
 import argparse
 from collections import Counter
 import hashlib
@@ -26,6 +26,40 @@ def guides(library):
             if "```" in content:
                 name = path.parent.name if path.name == "mod.rs" else path.stem
                 yield f"pub mod {crate}_{name} {{\n{content}\n}}\n"
+
+
+COROUTINES = {
+    "ops/coroutine.rs": "resume",
+    "pin.rs": "pinned_borrow",
+    "iter/sources/from_coroutine.rs": "iterator",
+    "iter/sources/generator.rs": "generator_macro",
+}
+
+
+def coroutine_examples(library):
+    # Select only complete, runnable Rust fences from the pinned item docs.
+    # Preserve every line, including hidden setup read by rustdoc.
+    for filename, name in COROUTINES.items():
+        lines = (library / "core/src" / filename).read_text().splitlines()
+        examples = []
+        block = []
+        for line in lines:
+            if not line.startswith("///"):
+                block = []
+            elif not block and line.startswith("/// ```"):
+                block = [line]
+            elif block:
+                block.append(line)
+                if line == "/// ```":
+                    if block[0] in ("/// ```", "/// ```rust") and any(
+                        item in ("/// #![feature(coroutines)]", "/// #![feature(iter_macro, coroutines)]")
+                        for item in block
+                    ):
+                        examples.append("\n".join(block))
+                    block = []
+        if len(examples) != 1:
+            raise ValueError(f"expected one runnable coroutine example in {filename}")
+        yield f"{examples[0]}\npub mod {name} {{}}\n"
 
 
 def results(output):
@@ -84,6 +118,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
     parser.add_argument("backend", type=Path, nargs="?")
+    parser.add_argument("--coroutines", action="store_true",
+                        help="compare four coroutine examples instead of the module guides")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--control-only", action="store_true")
     mode.add_argument("--expect", help="run only the candidate and compare the control digest")
@@ -92,7 +128,8 @@ def main():
     if args.control_only != (args.backend is None):
         parser.error("provide a backend except with --control-only")
     root = subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip()
-    modules = list(guides(Path(root) / "lib/rustlib/src/rust/library"))
+    selected = coroutine_examples if args.coroutines else guides
+    modules = list(selected(Path(root) / "lib/rustlib/src/rust/library"))
     source = "".join(modules)
     if args.expect is None:
         control = run(compiler, "llvm", source)
@@ -102,6 +139,8 @@ def main():
         tests = run(compiler, args.backend.resolve(strict=True), source)
         if args.expect is None and tests != control:
             raise SystemExit("library guide results differ")
+    if args.coroutines and Counter(tests.values()) != Counter(ok=len(COROUTINES)):
+        raise SystemExit("expected all four coroutine doctests to run successfully")
     digest = hashlib.sha256(json.dumps(tests, sort_keys=True).encode()).hexdigest()
     if args.expect is not None and digest != args.expect:
         raise SystemExit("library guide control digest mismatch")
