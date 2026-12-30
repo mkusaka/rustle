@@ -34,6 +34,23 @@ class ArmHost(unittest.TestCase):
                 self.assertIn("-Clink-arg=-fuse-ld=bfd", flags)
                 self.assertNotIn("-Clinker-features=-lld", flags)
 
+    def test_cross_linkers_on_arm(self):
+        with patch.object(os, "uname", return_value=os.uname_result(("Linux", "", "", "", "aarch64"))):
+            cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
+        for target, gcc, disable_lld in (
+                ("x86_64-unknown-linux-gnu", "x86_64-linux-gnu-gcc", True),
+                ("riscv64gc-unknown-linux-gnu", "riscv64-linux-gnu-gcc", False)):
+            for rustdoc in (True, False):
+                env = {"RUSTLE_CLIF_BACKEND": "plugin", "RUSTLE_BACKEND": "backend"}
+                cli["native_defaults"](env)
+                args = ["--target=" + target]
+                cli["clif_flags"](args, env, rustdoc=rustdoc)
+                self.assertIn("-Clinker=" + gcc, args)
+                self.assertEqual("-Clinker-features=-lld" in args, disable_lld)
+                self.assertIn("-Clink-arg=-fuse-ld=bfd", args)
+                self.assertTrue(cli["inline_config_allowed"](f"target.{target}.linker='{gcc}'"))
+                self.assertFalse(cli["inline_config_allowed"](f"target.{target}.linker='gcc'"))
+
     def test_native_activation_without_adapter(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

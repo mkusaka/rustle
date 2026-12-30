@@ -39,6 +39,35 @@ class WorkspaceSelection(unittest.TestCase):
                      "term.quiet='false'", "term.progress.width=0", "term.progress.when='never'\nbuild.rustc='other'"):
             self.assertFalse(allowed(text))
 
+    def test_include_snapshot(self):
+        cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "entry.toml"
+            flags = ["--config", str(config)]
+            (root / "base.toml").write_text("build.target=['host-tuple']")
+            config.write_text("include=['base.toml']\nbuild.target=['aarch64-unknown-linux-gnu']")
+            snapshot = cli["expand_config_files"](flags, False)
+            self.assertEqual(snapshot, ['--config=build.target=["host-tuple"]',
+                                        '--config=build.target=["aarch64-unknown-linux-gnu"]'])
+            (root / "link.toml").symlink_to(root / "base.toml")
+            for spec in ("['link.toml']", "['missing.toml']", "['base.toml','base.toml']",
+                         "[{path='missing',optional=true}]", "[{path='missing.toml',optional=1}]"):
+                config.write_text("include=" + spec)
+                with self.assertRaises(cli["Error"]):
+                    cli["expand_config_files"](flags, False)
+
+    def test_cfg_flag_assignments(self):
+        allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
+        for args in ('"--cfg project_ci --check-cfg=cfg(project_ci)"',
+                     '["--cfg=project_ci","--check-cfg","cfg(project_ci)"]'):
+            self.assertTrue(allowed("build.rustflags=" + args))
+            self.assertTrue(allowed("target.aarch64-unknown-linux-gnu.rustdocflags=" + args))
+        for args in ('"--cfg"', '["--cfg","@flags"]', '["--cfg","-Clinker=other"]',
+                     '["--cfg=ok","-Zcodegen-backend=llvm"]', '["--cfg=ok"]\nbuild.rustc="other"',
+                     '["--cfg=ok","--check-cfg"]', '["--cfg=ok\\u001f-Zcodegen-backend=llvm"]'):
+            self.assertFalse(allowed("build.rustflags=" + args))
+
     def test_runner_assignments(self):
         allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
         key = "target.aarch64-unknown-linux-gnu.runner="
@@ -1339,6 +1368,45 @@ debug-assertions = false
                                          CARGO_HOME=str(self.root / "empty-home"))
                     self.assertEqual(result.stdout.strip(), "42")
 
+    def test_profile_cfg_flag_overrides(self):
+        self.require_clif()
+        (self.root / "build.rs").write_text(
+            'fn main(){println!("cargo::rustc-env=BUILD_CFG={}",cfg!(build_cfg));}')
+        (self.root / "src/main.rs").write_text(
+            'fn main(){println!("{} {}",cfg!(project_ci),env!("BUILD_CFG"));}')
+        config = self.root / "ci/profiles.toml"
+        config.parent.mkdir()
+        config.write_text('[profile.dev]\nrustflags=["--cfg=project_ci"]\n'
+                          '[profile.dev.build-override]\nrustflags=["--cfg", "build_cfg"]\n')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                result = self.invoke("run", "-Zprofile-rustflags", "--config", "ci/profiles.toml",
+                                     RUSTLE_PYTHON=item)
+                self.assertEqual(result.stdout.strip(), "true true")
+                # A package override also selects that package's own build script.
+                result = self.invoke("run", "-Zprofile-rustflags", "--config", "ci/profiles.toml",
+                                     '--config=profile.dev.package."clif_app@0.1.0".rustflags=["--cfg=project_ci"]',
+                                     RUSTLE_PYTHON=item)
+                self.assertEqual(result.stdout.strip(), "true false")
+
+    def test_cfg_flag_overrides(self):
+        self.require_clif()
+        (self.root / "src/main.rs").write_text(
+            '#![deny(unexpected_cfgs)]\n#[cfg(all(doc,not(project_ci)))] compile_error!("missing cfg");\n'
+            'fn main(){println!("{}",cfg!(project_ci));}')
+        config = self.root / "ci/cfg.toml"
+        config.parent.mkdir()
+        config.write_text(f'[target.{os.uname().machine}-unknown-linux-gnu]\n'
+                          'rustflags=["--cfg", "project_ci","--check-cfg=cfg(project_ci)"]\n'
+                          'rustdocflags=["--cfg=project_ci","--check-cfg=cfg(project_ci)"]\n')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                for override in ('build.rustflags="--cfg project_ci --check-cfg=cfg(project_ci)"',
+                                 "ci/cfg.toml"):
+                    result = self.invoke("run", "--config", override, RUSTLE_PYTHON=item)
+                    self.assertEqual(result.stdout.strip(), "true")
+                self.invoke("doc", "--config", "ci/cfg.toml", RUSTLE_PYTHON=item)
+
     def test_explicit_runner_config(self):
         self.require_clif()
         key = f"target.{os.uname().machine}-unknown-linux-gnu.runner"
@@ -1355,6 +1423,31 @@ debug-assertions = false
                 with self.subTest(python=item, override=override):
                     result = self.invoke("run", "--config", override, RUSTLE_PYTHON=item)
                     self.assertEqual(result.stdout.splitlines(), ["marker " + marker, "ok"])
+
+    def test_config_file_includes(self):
+        self.require_clif()
+        ci = self.root / "ci"
+        ci.mkdir()
+        config = ci / "build.toml"
+        config.write_text('include=["base.toml",{path="local.toml",optional=true}]\n'
+                          'profile.dev.debug-assertions=false\n')
+        common = self.root / "shared/config"
+        common.mkdir(parents=True)
+        (ci / "base.toml").write_text('include=["../shared/config/root.toml"]\n'
+                                      'profile.dev.debug-assertions=true\n')
+        (common / "root.toml").write_text('build.target-dir="output"\n')
+        (self.root / "src/main.rs").write_text('fn main(){println!("{}",cfg!(debug_assertions));}')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                result = self.invoke("run", "--config", "ci/build.toml", RUSTLE_PYTHON=item)
+                self.assertEqual(result.stdout.strip(), "false")
+                self.assertTrue((self.root / "shared/output/rustle").is_dir())
+        local = ci / "local.toml"
+        for bad in ('include=["build.toml"]', 'include=["base.toml"]', 'build.rustc="other"'):
+            local.write_text(bad)
+            for item in ("0", "1"):
+                result = self.invoke("check", "--config=ci/build.toml", RUSTLE_PYTHON=item, ok=False)
+                self.assertIn("inline --config", result.stderr)
 
     def test_config_file_rejects_unchecked_settings(self):
         config = self.root / "ci/options.toml"
@@ -1908,6 +2001,36 @@ debug-assertions = false
                                          RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1")
                     self.assertEqual(result.stdout.strip(), "standalone")
                     self.assertFalse((self.root / "target").exists())
+
+    def test_workspace_profile_opt_ins(self):
+        self.require_clif()
+        manifest = self.root / "Cargo.toml"
+        manifest.write_text("""
+[workspace]
+members=["app"]
+resolver="2"
+[profile.dev]
+rustflags=["--cfg","profile_cfg","--check-cfg=cfg(profile_cfg)"]
+[profile.release]
+codegen-backend="llvm"
+panic="immediate-abort"
+""")
+        member = self.root / "app"
+        (member / "src").mkdir(parents=True)
+        (member / "Cargo.toml").write_text(
+            '[package]\nname="profile_app"\nversion="0.1.0"\nedition="2021"\n')
+        (member / "src/main.rs").write_text(
+            '#![deny(unexpected_cfgs)]\nfn main(){println!("{}",cfg!(profile_cfg));}')
+        flags = ["-Zprofile-rustflags", "-Z", "codegen-backend", "-Zpanic-immediate-abort"]
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                result = self.invoke("run", *flags, RUSTLE_PYTHON=item)
+                self.assertEqual(result.stdout.strip(), "true")
+                denied = self.invoke("run", "--", *flags, RUSTLE_PYTHON=item, ok=False)
+                self.assertIn("feature `", denied.stderr)
+                # Opting in to Cargo syntax cannot replace the chosen backend.
+                blocked = self.invoke("build", *flags, "--release", RUSTLE_PYTHON=item, ok=False)
+                self.assertIn("conflicting backend or linker", blocked.stderr)
 
     def test_workspace_artifact_dependency(self):
         self.require_clif()

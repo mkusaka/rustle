@@ -155,6 +155,8 @@ f = "ir/function.rs"
 replace(f, "    pub version_marker: VersionMarker,", """    pub version_marker: VersionMarker,
     /// Reserve space for ELF local-dynamic TLS addressing before layout.
     pub rustle_local_dynamic: bool,
+    /// Permit a SystemV return_call only between matching AAPCS64 signatures.
+    pub rustle_aapcs_tail: bool,
     /// Contiguous Windows ARM64 variadic register homes.
     pub rustle_winarm64_va: bool,
     /// Optional machine-instruction threshold and ignore-loops switch.
@@ -165,8 +167,9 @@ replace(f, "    pub version_marker: VersionMarker,", """    pub version_marker: 
     pub rustle_return: Option<UserExternalNameRef>,
     /// Optional x86-64 indirect thunk and CS prefix.
     pub rustle_indirect: Option<(UserExternalNameRef, bool)>,""")
-replace(f, "                signature: sig,", "                rustle_local_dynamic: false,\n                rustle_winarm64_va: false,\n                rustle_xray_filter: None,\n                rustle_xray_exit: false,\n                rustle_return: None,\n                rustle_indirect: None,\n                signature: sig,")
+replace(f, "                signature: sig,", "                rustle_local_dynamic: false,\n                rustle_aapcs_tail: false,\n                rustle_winarm64_va: false,\n                rustle_xray_filter: None,\n                rustle_xray_exit: false,\n                rustle_return: None,\n                rustle_indirect: None,\n                signature: sig,")
 replace(f, "        self.signature.clear(CallConv::Fast);", """        self.rustle_local_dynamic = false;
+        self.rustle_aapcs_tail = false;
         self.rustle_winarm64_va = false;
         self.rustle_xray_filter = None;
         self.rustle_xray_exit = false;
@@ -179,9 +182,11 @@ replace(f, "        self.signature.clear(CallConv::Fast);", """        self.rust
 # and both unwind formats. This flag only applies to variadic definitions.
 f = "machinst/abi.rs"
 replace(f, "    ir_sig: ir::Signature,", """    ir_sig: ir::Signature,
+    rustle_aapcs_tail: bool,
     rustle_winarm64_va: bool,""")
 replace(f, "            ir_sig: ensure_struct_return_ptr_is_returned(&f.signature),", """
             ir_sig: ensure_struct_return_ptr_is_returned(&f.signature),
+            rustle_aapcs_tail: f.rustle_aapcs_tail,
             rustle_winarm64_va: f.rustle_winarm64_va,""")
 anchor = "        if Self::frame_layout_exceeds_limit(&frame_layout, M::maximum_frame_size()) {"
 replace(f, anchor, """        let mut frame_layout = frame_layout;
@@ -190,6 +195,44 @@ replace(f, anchor, """        let mut frame_layout = frame_layout;
             frame_layout.setup_area_size += 64;
         }
 """ + anchor)
+# AAPCS64 sibling transfers keep x0/x1, the caller's stack footprint and
+# the SystemV return path. Never enable arbitrary SystemV tail calls.
+replace("verifier/mod.rs", "        if !cc.supports_tail_calls() {", """
+        let aapcs = self.func.rustle_aapcs_tail && cc == CallConv::SystemV
+            && signature == &self.func.signature
+            && self.isa.is_none_or(|isa| matches!(isa.triple().architecture,
+                target_lexicon::Architecture::Aarch64(_)));
+        if !cc.supports_tail_calls() && !aapcs {""")
+replace("machinst/abi.rs", """            debug_assert_eq!(
+                self.call_conv,
+                isa::CallConv::Tail,
+                "Can only do `return_call`s from within a `tail` calling convention function"
+            );""", """            debug_assert!(self.call_conv == isa::CallConv::Tail
+                || (self.rustle_aapcs_tail && self.call_conv == isa::CallConv::SystemV
+                    && call_conv == self.call_conv
+                    && stack_arg_space == sigs[self.sig].sized_stack_arg_space));""")
+# x1 is an ordinary argument in AAPCS64. x9 is caller-saved, outside the
+# argument set (including x8 for sret) and untouched by the epilogue.
+replace("isa/aarch64/inst/mod.rs", "            collector.reg_fixed_use(&mut info.dest, xreg(1));",
+        """            let target = if info.uses.iter().any(|arg| arg.preg == xreg(1)) {
+                xreg(9)
+            } else {
+                xreg(1)
+            };
+            collector.reg_fixed_use(&mut info.dest, target);""")
+
+# AAPCS64 stack-size records include the linkage frame and any extra
+# incoming argument space reserved by a tail call. Keep that layout
+# alongside the SP-to-FP distance while the ABI still has all three sizes.
+replace("machinst/buffer.rs", "    pub frame_to_fp_offset: u32,", """    pub frame_to_fp_offset: u32,
+    /// Bytes above the final frame pointer reserved by the prologue.
+    pub rustle_frame_header: u64,""")
+replace("machinst/abi.rs", "            frame_to_fp_offset,\n            stackslots,", """            frame_to_fp_offset,
+            rustle_frame_header: u64::from(self.frame_layout().setup_area_size)
+                + u64::from(self.frame_layout().tail_args_size
+                    .saturating_sub(self.frame_layout().incoming_args_size)),
+            stackslots,""")
+
 f = "isa/aarch64/abi.rs"
 for sign in ("-", ""):
     replace(f, f"SImm7Scaled::maybe_from_i64({sign}16, types::I64).unwrap(),",

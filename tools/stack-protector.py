@@ -1,4 +1,4 @@
-"""Lower Rust stack protection on the pinned x86-64 GNU/Linux AOT backend."""
+"""Lower Rust stack protection on x86-64 and ARM64 GNU/Linux AOT backends."""
 from pathlib import Path
 import sys
 
@@ -14,16 +14,17 @@ def replace(name, old, new):
 
 
 # Preserve the profiling suffix for existing Cargo wrappers.
-replace("lib.rs", " (rustle-mcount-v1)", " (rustle-ssp-v1) (rustle-mcount-v1)")
+replace("lib.rs", " (rustle-mcount-v1)", " (rustle-ssp-v1) (rustle-aarch64-ssp-v1) (rustle-mcount-v1)")
 anchor = "    let target_tuple = crate::target_tuple(sess);"
 replace("lib.rs", anchor, anchor + """
     if sess.stack_protector() != rustc_target::spec::StackProtector::None
-        && (jit || sess.target.arch != rustc_target::spec::Arch::X86_64
+        && (jit || (sess.target.arch != rustc_target::spec::Arch::X86_64
+                && sess.opts.target_triple.to_string() != "aarch64-unknown-linux-gnu")
             || sess.target.os != rustc_target::spec::Os::Linux
             || sess.target.env != rustc_target::spec::Env::Gnu
             || sess.target.pointer_width != 64)
     {
-        sess.dcx().fatal("stack protection requires ahead-of-time x86-64 GNU/Linux code generation");
+        sess.dcx().fatal("stack protection requires ahead-of-time x86-64 or AArch64 GNU/Linux code generation");
     }""")
 
 # Run after tail lowering, which can turn a normal return into a tail call.

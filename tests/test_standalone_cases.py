@@ -75,14 +75,14 @@ class Discovery(unittest.TestCase):
 
         def run(command, *, cwd, **kwargs):
             program = Path(cwd, "program")
-            if "case.rs" in command:
+            if "./x.rs" in command:
                 self.assertFalse(program.exists())
-                self.assertEqual(Path(cwd, "case.rs").read_bytes(), source)
+                self.assertEqual(Path(cwd, "./x.rs").read_bytes(), source)
                 if "-Zcodegen-backend=llvm" in command:
                     program.write_bytes(b"control")
             else:
                 executed.append(program.read_bytes())
-                Path(cwd, "case.rs").write_bytes(b"modified")
+                Path(cwd, "./x.rs").write_bytes(b"modified")
             return subprocess.CompletedProcess(command, 0, b"", b"")
 
         with patch("subprocess.check_output", return_value="sysroot"), \
@@ -97,7 +97,7 @@ class Discovery(unittest.TestCase):
         name = "runtime/running-with-no-runtime.rs"
 
         def run(command, *, cwd, env, **kwargs):
-            if "case.rs" in command:
+            if "./running-with-no-runtime.rs" in command:
                 Path(cwd, "program").touch()
             else:
                 self.assertEqual(env["PATH"], str(Path(cwd, "empty-path")))

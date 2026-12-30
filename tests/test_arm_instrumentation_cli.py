@@ -13,9 +13,12 @@ class ArmInstrumentation(unittest.TestCase):
     def test_host_and_target_require_exact_arm_markers(self):
         check = CLI["check_clif_flags"]
         legacy = ("Cranelift version: test (rustle-xray-entry-v1) (rustle-xray-exit-v1)"
-                  " (rustle-mcount-v1) (rustle-fentry-v1) (rustle-pfe-v1)")
+                  " (rustle-mcount-v1) (rustle-fentry-v1) (rustle-pfe-v1)"
+                  " (rustle-ssp-v1) (rustle-sizes-v1)")
         for feature, flag in (("xray", "-Zinstrument-xray=always"),
                               ("mcount", "-Zinstrument-mcount=yes"),
+                              ("sizes", "-Zemit-stack-sizes"),
+                              ("ssp", "-Zstack-protector=strong"),
                               ("pfe", "-Zpatchable-function-entry=8,3,custom")):
             marker = f" (rustle-aarch64-{feature}-v1)"
             for host, prefix in ((ARM, []), (X86, ["--target", ARM])):

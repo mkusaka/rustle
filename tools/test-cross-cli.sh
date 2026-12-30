@@ -5,18 +5,25 @@ repo=$(cd "$(dirname "$0")/.." && pwd -P)
 plugin=$(realpath -e "${1:?expected a Cranelift plugin path}")
 nightly=nightly-2026-11-13
 root=$(rustc +"$nightly" --print sysroot)
-case "${2:?expected aarch64 or riscv64}" in
+case "${2:?expected x86_64, aarch64 or riscv64}" in
+    x86_64) target=x86_64-unknown-linux-gnu ;;
     aarch64) target=aarch64-unknown-linux-gnu ;;
     riscv64) target=riscv64gc-unknown-linux-gnu ;;
-    *) echo 'expected aarch64 or riscv64' >&2; exit 2 ;;
+    *) echo 'expected x86_64, aarch64 or riscv64' >&2; exit 2 ;;
 esac
 arch=$2
+host=$(uname -m)
+[[ $arch != "$host" ]] || { echo 'expected a different target architecture' >&2; exit 2; }
+features=()
+if [[ $host == aarch64 ]]; then
+    features+=(--no-default-features)
+fi
 export PROBE_TARGET="$target" PROBE_ARCH="$arch"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 export LIBRARY_PATH="$root/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 for crate in cli backend; do
-    cargo +"$nightly" build --locked --manifest-path "$repo/crates/$crate/Cargo.toml"
+    cargo +"$nightly" build --locked "${features[@]}" --manifest-path "$repo/crates/$crate/Cargo.toml"
 done
 export RUSTLE_ROOT="$repo" RUSTLE_CLIF_BACKEND="$plugin" RUSTLE_TRACE=1
 export RUSTLE_BACKEND="$repo/crates/backend/target/debug/librustc_codegen_rustle.so"
@@ -35,17 +42,24 @@ version = "0.1.0"
 TOML
 cat > build.rs <<'RUST'
 fn main() {
-    assert_eq!(std::env::var("HOST").unwrap(), "x86_64-unknown-linux-gnu");
+    assert_eq!(std::env::var("HOST").unwrap(), format!("{}-unknown-linux-gnu", std::env::consts::ARCH));
     assert_eq!(std::env::var("TARGET").unwrap(), std::env::var("PROBE_TARGET").unwrap());
     println!("cargo:rustc-env=BUILD_HOST={}", std::env::consts::ARCH);
 }
 RUST
 cat > src/lib.rs <<'RUST'
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(".global from_asm", "from_asm:", "mov eax, 42", "ret");
 /// ```
 /// assert_eq!(std::env::consts::ARCH, env!("PROBE_ARCH"));
 /// assert_eq!(cross_cli::sum(), 1023);
 /// ```
 pub fn sum() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        unsafe extern "C" { fn from_asm() -> u32; }
+        assert_eq!(from_asm(), 42);
+    }
     let mut v: Vec<_> = (0..10).map(|n| 1_u64.rotate_left(n)).collect();
     v.sort_unstable();
     v.into_iter().sum()
@@ -64,7 +78,7 @@ for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py
     "$cli" rustle check "${args[@]}" --all-targets
     "$cli" rustle build "${args[@]}"
     "$cli" rustle run "${args[@]}" >stdout 2>run-log || { cat run-log >&2; exit 1; }
-    grep -Fxq "x86_64 $arch 1023" stdout
+    grep -Fxq "$host $arch 1023" stdout
     grep -Fq '"backend":"cranelift"' run-log
     grep -Fq '"llvm_items":0' run-log
     # A CLI runner must also work without the environment default.
@@ -72,7 +86,7 @@ for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py
         setting=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1].split()))' "${!runner}")
         unset "$runner"
         "$cli" rustle run "${args[@]}" --config "target.$target.runner=$setting" >stdout
-        grep -Fxq "x86_64 $arch 1023" stdout
+        grep -Fxq "$host $arch 1023" stdout
     )
     "$cli" rustle test "${args[@]}" >stdout
     test "$(grep -Fc '1 passed; 0 failed' stdout)" -eq 2

@@ -1,0 +1,99 @@
+"""Verify AArch64 GNU/Linux stack guards with C callers and glibc."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+SOURCE = """
+#![no_std]
+#![feature(explicit_tail_calls, rust_tail_cc)]
+#![allow(incomplete_features)]
+use core::hint::black_box;
+#[unsafe(no_mangle)]
+pub extern "C" fn guarded(x: u64, y: f64) -> u64 {
+    let frame = (x, [0u64; 32]);
+    black_box(&frame).0.wrapping_add(y as u64)
+}
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "tail" fn plain(x: u64) -> u64 { x.wrapping_add(1) }
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "tail" fn indirect(x: u64) -> u64 {
+    let f = black_box(plain as extern "tail" fn(u64) -> u64);
+    become f(x)
+}
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "tail" fn direct(x: u64) -> u64 { become plain(x) }
+#[unsafe(no_mangle)]
+pub extern "C" fn bridge(x: u64) -> u64 {
+    indirect(direct(plain(x)))
+}
+"""
+
+CALLER = """
+extern unsigned long guarded(unsigned long, double);
+extern unsigned long bridge(unsigned long);
+int main(void) {
+    return guarded(40, 2.5) != 42 || bridge(39) != 42;
+}
+"""
+
+
+def main(compiler, plugin):
+    target = "aarch64-unknown-linux-gnu"
+    rustc = [compiler, f"-Zcodegen-backend={plugin}"]
+    report = subprocess.check_output([*rustc, "-vV"], text=True, timeout=120)
+    if "(rustle-aarch64-ssp-v1)" not in report:
+        raise SystemExit("Expected the staged ARM64 stack protection backend")
+    prefix, runner = "", []
+    if f"host: {target}" not in report:
+        prefix = "aarch64-linux-gnu-"
+        runner = ["qemu-aarch64", "-L", os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")]
+    gcc = prefix + "gcc"
+    with tempfile.TemporaryDirectory() as directory:
+        work = Path(directory)
+
+        def run(*args):
+            return subprocess.check_output(args, cwd=work, env=dict(os.environ, LC_ALL="C"),
+                                           text=True, timeout=180)
+
+        (work / "caller.c").write_text(CALLER)
+        flags = [*rustc, "--edition=2024", "-Ccodegen-units=1", "--emit=obj", "--crate-type=lib",
+                 "-Cpanic=abort", "-Apartial_stack_protector", "-Zallow-partial-mitigations=stack-protector"]
+        (work / "empty.rs").write_text("#![feature(no_core)] #![no_core]")
+        unsupported = subprocess.run([*flags, "--target=aarch64-unknown-linux-musl",
+                                      "-Zstack-protector=all", "empty.rs"], cwd=work, timeout=120,
+                                     capture_output=True, text=True)
+        if not unsupported.returncode or "stack protection requires" not in unsupported.stderr:
+            raise SystemExit(f"Missing diagnostic outside the supported ABI: {unsupported.stderr}")
+        source = work / "guards.rs"
+        source.write_text(SOURCE)
+        for level in ("0", "3"):
+            for mode in ("none", "strong", "all"):
+                run(*flags, "--target=" + target, "-Clinker=" + gcc, "-Copt-level=" + level,
+                    "-Zstack-protector=" + mode, source, "-o", "probe.o")
+                asm = run(prefix + "objdump", "-dr", "probe.o")
+                for marker in ("__stack_chk_fail", "__stack_chk_guard", "__rustle_ssp_"):
+                    if (marker in asm) != (mode != "none"):
+                        raise SystemExit(f"Unexpected {marker} at {mode}, O{level}")
+                for name in ("guarded", "plain", "direct", "indirect"):
+                    body = asm.split(f"<{name}>:\n", 1)[1].split("\n\n", 1)[0]
+                    if mode == "all" or (mode == "strong" and name == "guarded"):
+                        if not 0 <= body.find("_save") < body.find("_check"):
+                            raise SystemExit(f"Missing guards for {name} at {mode}, O{level}")
+                    if mode == "strong" and level == "3" and name == "plain" and "__rustle_ssp_" in body:
+                        raise SystemExit("Strong mode unnecessarily guarded a register-only function")
+                link = [gcc, "-fuse-ld=bfd", "-fstack-protector-all", "caller.c", "probe.o", "-o", "probe"]
+                run(*link, "-fPIE", "-pie", "-Wl,-z,text")
+                run(*runner, "./probe")
+                if mode == "all":
+                    run(*link, "-static")
+                    run(*runner, "./probe")
+    print("AArch64 stack protection passed none, strong, all, glibc PIE and static links")
+
+
+if __name__ == "__main__":
+    main(*(Path(arg).resolve(strict=True) for arg in sys.argv[1:]))

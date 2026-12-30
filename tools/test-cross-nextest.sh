@@ -17,7 +17,7 @@ version = "0.1.0"
 TOML
 cat >build.rs <<'RUST'
 fn main() {
-    assert_eq!(std::env::consts::ARCH, "x86_64");
+    assert_eq!(std::env::consts::ARCH, std::env::var("HOST").unwrap().split('-').next().unwrap());
     assert_eq!(std::env::var("TARGET").unwrap(), std::env::var("PROBE_TARGET").unwrap());
 }
 RUST

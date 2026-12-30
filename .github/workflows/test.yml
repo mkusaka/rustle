@@ -21,9 +21,17 @@ jobs:
       - name: Build and test Cranelift on native ARM64 Linux
         run: |
           test "$(uname -sm)" = "Linux aarch64"
-          rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src,rustc-codegen-cranelift-preview
+          rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src,rustc-codegen-cranelift-preview,clippy
           tools/build-cranelift.sh
           tools/test-native-arm64-cli.sh target/tools/librustc_codegen_cranelift.so
+      - name: Cross-compile from ARM64 to x86-64 and RISC-V
+        run: |
+          rustup target add --toolchain nightly-2026-11-13 x86_64-unknown-linux-gnu riscv64gc-unknown-linux-gnu
+          sudo apt-get update -qq
+          sudo apt-get install -y gcc-x86-64-linux-gnu libc6-dev-amd64-cross gcc-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user
+          for arch in x86_64 riscv64; do
+            tools/test-cross-cli.sh target/tools/librustc_codegen_cranelift.so "$arch"
+          done
       - name: Compare upstream subprocess programs on native ARM64
         run: |
           archive="$RUNNER_TEMP/rustc-nightly-src.tar.xz"

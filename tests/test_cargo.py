@@ -115,9 +115,11 @@ class WrapperTests(unittest.TestCase):
                 cmd, _, _ = API["plan"]("run", args, {"RUSTLE_ENGINE": "hosted"})
                 self.assertIn(f"--config={config}", cmd)
                 self.assertEqual(cmd[-2:], ["--", "--config=app"])
-                for engine in ("auto", "cranelift"):
-                    with self.assertRaisesRegex(API["Error"], "unsupported inline --config"):
-                        API["plan"]("run", args, {"RUSTLE_ENGINE": engine})
+                for flags in (["-C", "debuginfo=1"], ["-Clto"]):
+                    config.write_text("[build]\nrustflags=" + json.dumps(flags) + "\n")
+                    for engine in ("auto", "cranelift"):
+                        with self.assertRaisesRegex(API["Error"], "unsupported inline --config"):
+                            API["plan"]("run", args, {"RUSTLE_ENGINE": engine})
 
     def test_config_file_directories_and_manifest_precedence(self):
         with tempfile.TemporaryDirectory() as tmp:

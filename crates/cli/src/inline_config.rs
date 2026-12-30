@@ -96,13 +96,32 @@ fn dependency_path(key: &[&str]) -> bool {
     matches!(key, ["source", name, "directory"] | ["patch", "crates-io", name, "path"] if bare_name(name))
 }
 
-fn runner(key: &str) -> bool {
-    key.strip_prefix("target.")
-        .and_then(|s| s.strip_suffix(".runner"))
-        .is_some_and(|target| target == crate::TARGET || crate::cross_linker(target).is_some())
+fn target_field(key: &str) -> Option<&str> {
+    let (target, field) = key.strip_prefix("target.")?.split_once('.')?;
+    (target == crate::TARGET || crate::cross_linker(target).is_some()).then_some(field)
 }
 
-fn runner_args(value: &toml::Value) -> Option<Vec<&str>> {
+fn flag_key(key: &str) -> bool {
+    if let Some(profile) = key
+        .strip_prefix("profile.")
+        .and_then(|s| s.strip_suffix(".rustflags"))
+    {
+        let mut parts = profile.split('.');
+        return parts.next().is_some_and(bare_name)
+            && match parts.next() {
+                None => true,
+                Some("build-override") => parts.next().is_none(),
+                Some("package") => package_key(&parts.collect::<Vec<_>>()),
+                _ => false,
+            };
+    }
+    matches!(
+        key.strip_prefix("build.").or_else(|| target_field(key)),
+        Some("rustflags" | "rustdocflags")
+    )
+}
+
+fn config_args(value: &toml::Value) -> Option<Vec<&str>> {
     let args = match value {
         toml::Value::String(s) => s.split_whitespace().collect::<Vec<_>>(),
         toml::Value::Array(a) => a
@@ -111,8 +130,11 @@ fn runner_args(value: &toml::Value) -> Option<Vec<&str>> {
             .collect::<Option<Vec<_>>>()?,
         _ => return None,
     };
-    (!args.first()?.is_empty() && !args.iter().any(|arg| arg.contains(['\0', '\r', '\n'])))
-        .then_some(args)
+    (!args.first()?.is_empty()
+        && !args
+            .iter()
+            .any(|arg| arg.contains(['\0', '\r', '\n', '\x1f'])))
+    .then_some(args)
 }
 
 // Keep Cargo in charge of merging rustflags and choosing their precedence.
@@ -122,7 +144,7 @@ fn cfg_flags(value: &toml::Value) -> bool {
     if value.as_str().is_some_and(|s| s.contains(char::is_control)) {
         return false;
     }
-    let Some(words) = runner_args(value) else {
+    let Some(words) = config_args(value) else {
         return false;
     };
     let mut args = words.into_iter();
@@ -168,15 +190,21 @@ fn allowed(text: &str) -> bool {
         return false;
     };
     let key = key.trim_matches([' ', '\t']);
-    if key == "build.rustflags" {
-        return !value.contains(['\n', '\r', '#'])
-            && toml::from_str::<toml::Table>(&format!("flags={value}"))
-                .is_ok_and(|t| t.len() == 1 && t.get("flags").is_some_and(cfg_flags));
-    }
-    if runner(key) {
-        return !value.contains(['\n', '\r', '#'])
-            && toml::from_str::<toml::Table>(&format!("runner={value}"))
-                .is_ok_and(|t| t.len() == 1 && t.get("runner").and_then(runner_args).is_some());
+    let runner = target_field(key) == Some("runner");
+    if runner || flag_key(key) {
+        // Unlike build.rustflags, Cargo profile flags require an array.
+        return (!key.starts_with("profile.") || value.trim_start().starts_with('['))
+            && !value.contains(['\n', '\r', '#'])
+            && toml::from_str::<toml::Table>(&format!("args={value}")).is_ok_and(|t| {
+                t.len() == 1
+                    && t.get("args").is_some_and(|args| {
+                        if runner {
+                            config_args(args).is_some()
+                        } else {
+                            cfg_flags(args)
+                        }
+                    })
+            });
     }
     let key: Vec<_> = key.split('.').collect();
     let value = value.trim_matches([' ', '\t']);
@@ -268,8 +296,8 @@ fn collect_settings(
             format!("{prefix}.{part}")
         };
         let value = match item {
-            _ if runner(&name) => {
-                let mut args = runner_args(item).ok_or(INVALID)?;
+            _ if target_field(&name) == Some("runner") => {
+                let mut args = config_args(item).ok_or(INVALID)?;
                 // Only the runner program has a file-relative base. Arguments
                 // and bare program names are interpreted at execution time.
                 let program;
@@ -326,9 +354,7 @@ fn collect_settings(
             toml::Value::String(value) => serde_json::to_string(value)?,
             toml::Value::Integer(n) => n.to_string(),
             toml::Value::Boolean(b) => b.to_string(),
-            toml::Value::Array(items)
-                if matches!(name.as_str(), "build.target" | "build.rustflags") =>
-            {
+            toml::Value::Array(items) if name == "build.target" || flag_key(&name) => {
                 let values = items
                     .iter()
                     .map(toml::Value::as_str)
@@ -341,6 +367,73 @@ fn collect_settings(
         let setting = format!("{name}={value}");
         validate(&[&setting])?;
         flags.push(format!("--config={setting}"));
+    }
+    Ok(())
+}
+
+fn file_settings(root: std::path::PathBuf, flags: &mut Vec<String>) -> crate::Result<()> {
+    use std::path::{Path, PathBuf};
+    const INVALID: &str = "unsupported inline --config file";
+    enum Input {
+        Read(PathBuf, bool),
+        Apply(PathBuf, toml::Table),
+    }
+
+    // Load includes left to right, then the containing table. Cargo rejects
+    // a repeated file within one include tree, even in a sibling branch.
+    let mut pending = vec![Input::Read(root, false)];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(input) = pending.pop() {
+        let (path, optional) = match input {
+            Input::Read(path, optional) => (path, optional),
+            Input::Apply(dir, table) => {
+                let base = dir.parent().unwrap_or(Path::new("/"));
+                collect_settings(&table, "", base, flags)?;
+                continue;
+            }
+        };
+        match fs::symlink_metadata(&path) {
+            Err(e) if optional && e.kind() == io::ErrorKind::NotFound => continue,
+            Ok(meta) if meta.is_file() => (),
+            _ => return Err(INVALID.into()),
+        }
+        if !seen.insert(path.canonicalize()?) {
+            return Err("cycle in inline --config include".into());
+        }
+        let mut table: toml::Table = toml::from_str(&fs::read_to_string(&path)?)
+            .map_err(|_| "invalid Cargo --config file")?;
+        let includes = table.remove("include");
+        let dir = path.parent().ok_or(INVALID)?;
+        pending.push(Input::Apply(dir.to_owned(), table));
+        if let Some(items) = includes {
+            for item in items.as_array().ok_or(INVALID)?.iter().rev() {
+                let (name, optional) = match item {
+                    toml::Value::String(name) => (name.as_str(), false),
+                    toml::Value::Table(entry) => {
+                        if entry
+                            .keys()
+                            .any(|k| !matches!(k.as_str(), "path" | "optional"))
+                        {
+                            return Err(INVALID.into());
+                        }
+                        let name = entry
+                            .get("path")
+                            .and_then(toml::Value::as_str)
+                            .ok_or(INVALID)?;
+                        let optional = match entry.get("optional") {
+                            Some(value) => value.as_bool().ok_or(INVALID)?,
+                            None => false,
+                        };
+                        (name, optional)
+                    }
+                    _ => return Err(INVALID.into()),
+                };
+                if !name.ends_with(".toml") {
+                    return Err(INVALID.into());
+                }
+                pending.push(Input::Read(dir.join(name), optional));
+            }
+        }
     }
     Ok(())
 }
@@ -367,20 +460,10 @@ pub(crate) fn expand_files(flags: Vec<String>, watching: bool) -> crate::Result<
             result.push(format!("--config={value}"));
             continue;
         }
-        let path = std::env::current_dir()?.join(&value);
-        if watching
-            || value.starts_with('-')
-            || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
-        {
+        if watching || value.starts_with('-') {
             return Err("unsupported inline --config file".into());
         }
-        let base = path
-            .parent()
-            .and_then(std::path::Path::parent)
-            .unwrap_or(std::path::Path::new("/"));
-        let table: toml::Table = toml::from_str(&fs::read_to_string(&path)?)
-            .map_err(|_| "invalid Cargo --config file")?;
-        collect_settings(&table, "", base, &mut result)?;
+        file_settings(std::env::current_dir()?.join(value), &mut result)?;
     }
     Ok(result)
 }
@@ -478,6 +561,11 @@ mod tests {
             "patch.crates-io.vendor_probe.path='local checkout'",
             "target.x86_64-unknown-linux-gnu.runner='./runner --verbose'",
             "target.aarch64-unknown-linux-gnu.runner=['qemu-aarch64','-L','guest root']",
+            "build.rustflags='--cfg project_ci --check-cfg=cfg(project_ci)'",
+            "target.aarch64-unknown-linux-gnu.rustdocflags=['--cfg=doc_ci']",
+            "profile.dev.rustflags=['--cfg=project_ci']",
+            "profile.dev.build-override.rustflags=['--cfg','build_cfg']",
+            "profile.dev.package.'dep@1.0'.rustflags=['--cfg','dep_cfg']",
             "term.quiet=true",
             "term.verbose=false",
             "term.progress.when='always'",
@@ -535,6 +623,15 @@ mod tests {
         }
         for value in [
             "config.toml",
+            "profile.dev.rustflags='--cfg=project_ci'",
+            "profile.dev.rustflags=['-Clto']",
+            "profile.dev.package.*.rustflags=['--cfg=dep_cfg']",
+            "build.rustflags=['--cfg','@flags']",
+            "build.rustflags=['--cfg','-Clinker=other']",
+            "build.rustflags=['--cfg=project_ci','-Zcodegen-backend=llvm']",
+            "build.rustdocflags='--cfg'",
+            "target.aarch64-unknown-linux-gnu.rustflags=['--cfg=ok','--check-cfg']",
+            "build.rustflags=['--cfg=ok']\nbuild.rustc='other'",
             "target.bad.runner='wrapper'",
             "target.aarch64-unknown-linux-gnu.runner=[]",
             "target.aarch64-unknown-linux-gnu.runner=['ok',1]",

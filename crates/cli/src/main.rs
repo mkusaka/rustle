@@ -25,11 +25,9 @@ const ARM_HOST: bool = cfg!(all(
     target_os = "linux",
     target_env = "gnu"
 ));
-const TARGET: &str = if ARM_HOST {
-    ARM64
-} else {
-    "x86_64-unknown-linux-gnu"
-};
+const X64: &str = "x86_64-unknown-linux-gnu";
+const X64_LINKER: &str = "x86_64-linux-gnu-gcc";
+const TARGET: &str = if ARM_HOST { ARM64 } else { X64 };
 const CARGO_HOST_TARGETS: [&str; 2] = [TARGET, "host-tuple"];
 const ARM64: &str = "aarch64-unknown-linux-gnu";
 const ARM64_LINKER: &str = "aarch64-linux-gnu-gcc";
@@ -40,6 +38,7 @@ const INSTALLED_BACKEND: &str = "lib/rustle/librustc_codegen_rustle.so";
 
 fn cross_linker(target: &str) -> Option<&'static str> {
     match target {
+        X64 if ARM_HOST => Some(X64_LINKER),
         ARM64 if !ARM_HOST => Some(ARM64_LINKER),
         RV64 => Some(RV64_LINKER),
         _ => None,
@@ -293,7 +292,14 @@ fn manifest_opt_in(flags: &[String], name: &str) -> bool {
 fn metadata(manifest: &Path, configs: &[&str], flags: &[String]) -> Result<serde_json::Value> {
     let mut cmd = query_cargo()?;
     cmd.arg("metadata");
-    for name in ["bindeps", "script"] {
+    // Cargo parses every profile, including profiles unused by this command.
+    for name in [
+        "bindeps",
+        "script",
+        "profile-rustflags",
+        "codegen-backend",
+        "panic-immediate-abort",
+    ] {
         if manifest_opt_in(flags, name) {
             cmd.arg(format!("-Z{name}"));
         }
@@ -2369,6 +2375,13 @@ mod tests {
                 (true, std::collections::BTreeSet::new())
             );
             assert_eq!(super::cross_linker(ARM64), None);
+            assert_eq!(
+                cargo_targets(&["--target".into(), super::X64.into()]).unwrap(),
+                (
+                    false,
+                    std::collections::BTreeSet::from([super::X64.to_owned()])
+                )
+            );
             return;
         }
         let parse =

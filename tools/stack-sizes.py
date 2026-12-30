@@ -1,4 +1,4 @@
-"""Export the final x64 machine frame layout in ELF .stack_sizes sections."""
+"""Export the final x64 and AArch64 machine frame layouts in ELF .stack_sizes sections."""
 from pathlib import Path
 import sys
 
@@ -13,14 +13,15 @@ def replace(file, anchor, new):
     path.write_text(text.replace(anchor, new))
 
 
-replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-sizes-v1)")
+replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-sizes-v1) (rustle-aarch64-sizes-v1)")
 anchor = "    let target_tuple = crate::target_tuple(sess);"
 replace("lib.rs", anchor, anchor + """
     if sess.opts.unstable_opts.emit_stack_sizes && (jit ||
-        sess.target.arch != rustc_target::spec::Arch::X86_64 ||
+        (sess.target.arch != rustc_target::spec::Arch::X86_64
+            && sess.opts.target_triple.to_string() != "aarch64-unknown-linux-gnu") ||
         sess.target.os != rustc_target::spec::Os::Linux || sess.target.pointer_width != 64)
     {
-        sess.dcx().fatal("stack size metadata requires x86-64 Linux AOT code generation");
+        sess.dcx().fatal("stack size metadata requires x86-64 Linux or AArch64 GNU/Linux AOT code generation");
     }
 """)
 
@@ -39,16 +40,20 @@ anchor = "        self.unwind_context.add_function(&mut self.module, func, ctx);
 replace(module, anchor, """        if let Some(sizes) = &mut self.stack_sizes {
             let code = &ctx.compiled_code().unwrap().buffer;
             let frame = code.frame_layout().unwrap();
-            // x64 pushes rbp. Tail calls may grow the incoming argument area
-            // before resetting rbp, outside the SP-to-FP measurement.
-            let extra = match code.data() {
-                [0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, n, 0x48, 0x89, 0xe5, ..] =>
-                    u32::from(*n),
-                [0x55, 0x48, 0x89, 0xe5, 0x48, 0x81, 0xec, a, b, c, d, 0x48, 0x89, 0xe5, ..] =>
-                    u32::from_le_bytes([*a, *b, *c, *d]),
-                _ => 0,
-            };
-            sizes.push((func, u64::from(frame.frame_to_fp_offset) + 8 + u64::from(extra)));
+            if matches!(self.module.isa().triple().architecture, target_lexicon::Architecture::Aarch64(_)) {
+                sizes.push((func, u64::from(frame.frame_to_fp_offset) + frame.rustle_frame_header));
+            } else {
+                // x64 pushes rbp. Tail calls may grow the incoming argument area
+                // before resetting rbp, outside the SP-to-FP measurement.
+                let extra = match code.data() {
+                    [0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, n, 0x48, 0x89, 0xe5, ..] =>
+                        u32::from(*n),
+                    [0x55, 0x48, 0x89, 0xe5, 0x48, 0x81, 0xec, a, b, c, d, 0x48, 0x89, 0xe5, ..] =>
+                        u32::from_le_bytes([*a, *b, *c, *d]),
+                    _ => 0,
+                };
+                sizes.push((func, u64::from(frame.frame_to_fp_offset) + 8 + u64::from(extra)));
+            }
         }
 """ + anchor)
 anchor = "        self.unwind_context.emit(&mut product);"
@@ -66,7 +71,13 @@ replace(module, anchor, """        for (id, mut size) in self.stack_sizes.into_i
             product.object.set_section_data(section, data, 1);
             product.object.add_relocation(section, write::Relocation {
                 offset: 0, symbol, addend: 0,
-                flags: RelocationFlags::Elf { r_type: elf::R_X86_64_64 },
+                flags: RelocationFlags::Elf {
+                    r_type: if product.object.architecture() == cranelift_object::object::Architecture::Aarch64 {
+                        elf::R_AARCH64_ABS64
+                    } else {
+                        elf::R_X86_64_64
+                    },
+                },
             }).unwrap();
         }
 """ + anchor)

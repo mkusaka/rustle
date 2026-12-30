@@ -3,6 +3,7 @@
 set -euo pipefail
 target=${PROBE_TARGET:?}
 arch=${PROBE_ARCH:?}
+host=$(uname -m)
 repo=${RUSTLE_ROOT:?}
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -21,7 +22,7 @@ RUST
 for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py"; do
     export CARGO_TARGET_DIR="$work/$(basename "$cli")"
     "$cli" rustle build --offline --target host-tuple --target="$target"
-    for triple in x86_64-unknown-linux-gnu "$target"; do
+    for triple in "$host-unknown-linux-gnu" "$target"; do
         test -x "$CARGO_TARGET_DIR"/rustle/*/"$triple"/debug/multi_target
     done
     CARGO_BUILD_TARGET=host-tuple "$cli" rustle run --offline --target "$target" >stdout
@@ -36,11 +37,11 @@ for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py
     grep -Fx "$arch" stdout
     # The host must win when requested, even with a project cross default.
     RUSTLE_CLIF_ONLY=1 "$cli" rustle run --offline --target=host-tuple >stdout
-    grep -Fx x86_64 stdout
+    grep -Fx "$host" stdout
     CARGO_BUILD_TARGET=host-tuple RUSTLE_CLIF_ONLY=1 "$cli" rustle run --offline >stdout
-    grep -Fx x86_64 stdout
+    grep -Fx "$host" stdout
     RUSTLE_CLIF_ONLY=1 "$cli" rustle run --offline --config "build.target='host-tuple'" >stdout
-    grep -Fx x86_64 stdout
+    grep -Fx "$host" stdout
     rm .cargo/config.toml
     # The same target set must reuse one isolated report/cache directory,
     # regardless of argument order or the source of the target settings.

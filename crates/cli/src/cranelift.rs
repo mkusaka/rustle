@@ -359,6 +359,8 @@ fn check_driver_flags<'a>(
     };
     let target = option(flags, "--target")?;
     let arm = target.unwrap_or(TARGET) == crate::ARM64;
+    let ssp = has("(rustle-ssp-v1)") && (!arm || has("(rustle-aarch64-ssp-v1)"));
+    let sizes = has("(rustle-sizes-v1)") && (!arm || has("(rustle-aarch64-sizes-v1)"));
     let patchable = has("(rustle-pfe-v1)") && (!arm || has("(rustle-aarch64-pfe-v1)"));
     let mcount = has("(rustle-mcount-v1)") && (!arm || has("(rustle-aarch64-mcount-v1)"));
     let linker = target_linker(target);
@@ -606,10 +608,9 @@ fn check_driver_flags<'a>(
                     && (!has("(rustle-dwarf-v1)") || !matches!(setting, "zlib" | "zstd"))
             }
             "stack-protector" => {
-                setting != "none"
-                    && (!has("(rustle-ssp-v1)") || !matches!(setting, "all" | "strong"))
+                setting != "none" && (!ssp || !matches!(setting, "all" | "strong"))
             }
-            "emit-stack-sizes" => !disabled && !has("(rustle-sizes-v1)"),
+            "emit-stack-sizes" => !disabled && !sizes,
             // A bare -Zcf-protection selects None in the pinned rustc.
             "cf-protection" if setting == "return" => !has("(rustle-shstk-v1)"),
             "cf-protection" if setting == "branch" => !has("(rustle-ibt-v1)"),
@@ -849,7 +850,7 @@ fn target_linker(target: Option<&str>) -> &'static str {
 fn configure_linker(cmd: &mut Command, target: Option<&str>) {
     cmd.arg(format!("-Clinker={}", target_linker(target)));
     // Only x86-64 GNU defaults to rust-lld.
-    if !super::ARM_HOST && target.and_then(cross_linker).is_none() {
+    if target.unwrap_or(TARGET) == super::X64 {
         cmd.arg("-Clinker-features=-lld");
     }
 }
@@ -1062,6 +1063,37 @@ mod tests {
     }
 
     #[test]
+    fn arm_stack_protection_requires_backend_support() {
+        let old = "Cranelift version: test (rustle-ssp-v1)";
+        let new = format!("{old} (rustle-aarch64-ssp-v1)");
+        for mode in ["strong", "all", "none"] {
+            let flags = [
+                format!("--target={}", crate::ARM64),
+                format!("-Zstack-protector={mode}"),
+            ];
+            assert_eq!(
+                super::check_flags(&flags, false, old).is_ok(),
+                mode == "none"
+            );
+            assert!(super::check_flags(&flags, false, &new).is_ok());
+        }
+    }
+
+    #[test]
+    fn arm_stack_sizes_require_backend_support() {
+        let old = "Cranelift version: test (rustle-sizes-v1)";
+        let new = format!("{old} (rustle-aarch64-sizes-v1)");
+        let mut flags = [
+            format!("--target={}", crate::ARM64),
+            "-Zemit-stack-sizes".to_string(),
+        ];
+        assert!(super::check_flags(&flags, false, old).is_err());
+        assert!(super::check_flags(&flags, false, &new).is_ok());
+        flags[1] = "-Zemit-stack-sizes=no".to_string();
+        assert!(super::check_flags(&flags, false, old).is_ok());
+    }
+
+    #[test]
     fn arm_patchable_entries_require_backend_support() {
         let old = "Cranelift version: test (rustle-pfe-v1)";
         let new = format!("{old} (rustle-aarch64-pfe-v1)");
@@ -1115,6 +1147,8 @@ mod tests {
     fn linker_must_match_target() {
         use crate::{ARM64, ARM64_LINKER, RV64, RV64_LINKER};
         for (target, linker, valid) in [
+            (crate::X64, crate::X64_LINKER, crate::ARM_HOST),
+            (crate::X64, "gcc", !crate::ARM_HOST),
             (ARM64, ARM64_LINKER, !crate::ARM_HOST),
             (ARM64, "gcc", crate::ARM_HOST),
             (super::TARGET, ARM64_LINKER, false),

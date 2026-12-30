@@ -20,6 +20,7 @@ closures/2229_closure_analysis/capture-enum-field.rs
 closures/closure_no_cap_coerce_many_run_pass.rs
 coercion/coerce-reborrow-mut-vec-arg.rs
 const-generics/coerce_unsized_array.rs
+const-generics/const-generic-type_name.rs
 consts/bswap-const.rs
 consts/const-eval/c-variadic.rs
 consts/const-eval/simd/insert_extract.rs
@@ -60,6 +61,8 @@ def compare(plugin, arch, files, names):
     failed = []
     for name in names:
         source = files["ui/" + name]
+        # rustc derives crate names used by type_name and module_path! from the input.
+        filename = Path(name).name
         revision = arch if name == "asm/label-operand.rs" else ""
         year, flags = ui["options"](source, revision, target_arch=arch)
         if b"extern crate libc" in source:
@@ -71,10 +74,10 @@ def compare(plugin, arch, files, names):
                 # Neither backend should see the other run's artifacts.
                 cwd = Path(root, label)
                 cwd.mkdir()
-                (cwd / "case.rs").write_bytes(source)
+                (cwd / filename).write_bytes(source)
                 binary = "./program"
                 try:
-                    subprocess.run([sysroot / "bin/rustc", "case.rs", "--edition", year, "--target", target,
+                    subprocess.run([sysroot / "bin/rustc", "./" + filename, "--edition", year, "--target", target,
                                     "-Zcodegen-backend=" + backend, "-Clinker=" + linker,
                                     "-Clink-arg=-fuse-ld=bfd", "-Awarnings", *flags, "-o", binary],
                                    cwd=cwd, env=env, timeout=180, check=True)

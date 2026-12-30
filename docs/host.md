@@ -349,9 +349,9 @@ python3 tools/check-portable-edits.py
 python3 tools/test-portable-watch.py
 ```
 
-On ARM64 the watch checks exercise repeated builds, failed edits and
-libtest recovery in Cranelift-only mode. The resident Quick linker and
-sample profiles require x86-64.
+On ARM64 the watch checks exercise repeated builds, failed edits,
+libtest recovery and changes to sample profiles in Cranelift-only mode.
+The resident Quick linker requires x86-64.
 
 Run the optional SIMD suites with network access for dependency downloads.
 The audited build and the LLVM control use separate Cargo output directories.
@@ -365,6 +365,26 @@ python3 tools/verify-cranelift.py --portable target/portable --compare --fetch \
 The ARM64 checks select the NEON implementation in simdutf8 and the
 AArch64 tests in pulp and memchr. The safe_arch integration suite requires
 x86-64 with AVX2 and SSE4.2.
+
+## Cross-compile from ARM64 Linux
+
+Use the native ARM64 plugin with the pinned nightly and the selected
+target standard library. For x86-64 install `gcc-x86-64-linux-gnu`,
+`libc6-dev-amd64-cross` and `qemu-user` on Ubuntu. The target linker is
+`x86_64-linux-gnu-gcc` with GNU ld.bfd. Build scripts and proc macros
+still run on ARM64 with native GCC.
+
+```bash
+rustup target add --toolchain nightly-2026-11-13 x86_64-unknown-linux-gnu
+export RUSTLE_CLIF_BACKEND="$PWD/target/tools/librustc_codegen_cranelift.so"
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="qemu-x86_64 -L /usr/x86_64-linux-gnu"
+tools/test-cross-cli.sh "$RUSTLE_CLIF_BACKEND" x86_64
+```
+
+For RV64 use the [RV64 toolchain](#cross-compile-to-rv64-linux) and pass
+`riscv64` to the same probe. The probe exercises both launchers, target
+selection, host overrides, executable output, libtest and doctests.
+It uses a nightly host and does not certify an LLVM-free bootstrap.
 
 ## Cross-compile to AArch64 Linux
 
@@ -825,6 +845,14 @@ matching vector features and run on a CPU that supports them. The
 [wide vector checks](../tools/ffi-varargs/wide-varargs.rs) exercise fixed
 arguments in YMM or ZMM registers and unnamed arguments on the stack.
 Other wide vector layouts may be rejected.
+
+In the GCC 14.2 control, the pinned LLVM backend failed the first
+`c_fixed` assertion at optimization levels 0 and 3 for both AVX2 and
+AVX-512F. The call combines a named vector, a record aligned to 64 bytes
+and ten integer/double pairs. Rustle returned the expected first four
+lanes `[7, 11, 58, 59]` in all four cases. This test checks agreement with
+the GCC caller. It does not establish interoperability with the pinned
+LLVM backend for this signature.
 
 There is a known GCC interoperability issue with very short vectors. In a
 variadic call with a fixed 2-byte or 4-byte `signed char` vector, GCC passed

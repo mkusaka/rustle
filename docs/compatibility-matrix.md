@@ -277,7 +277,20 @@ checks instruction counts, custom sections, per-function overrides,
 linker garbage collection and unwind records. A separate panic test
 confirms cleanup across the padded function. The function section probe
 checks `#[link_section]` with shared code sections, explicitly aligned
-functions and patch records.
+functions and patch records. `tools/test-aarch64-stack-sizes.py` compares
+linked stack metadata with stack pointer changes in large frames and
+tail calls that require extra stack arguments. It checks linker garbage
+collection with and without entry padding.
+
+`tools/test-aarch64-stack-protector.py` checks stack guards at normal,
+direct tail and indirect tail exits. It links C callers against the Rust
+object with glibc in PIE and static builds, and checks the diagnostic on
+an unsupported musl target.
+
+`tools/test-aarch64-tail.py` runs 400,000 recursive transfers each for
+Rust and C calling conventions. It checks stack argument reordering,
+indirect branches, a large return via x8 and a floating-point pair.
+The optimized run also enables stack guards.
 
 ### AArch64 CPU selection
 
@@ -568,6 +581,13 @@ include signed and unsigned 64- and 128-bit integers, f16 and f128. Half vectors
 exercise Windows spill slots and register placement. Direct
 integer vectors and records containing a vector can use different register
 banks even when they have identical sizes.
+
+On x86-64 Linux, the pinned rustc passes a bare `Simd<u64, 1>` in a
+general-purpose register. GCC passes its eight-byte vector in XMM. Use
+`uint64_t` on the C side for the bare Rust argument and return value.
+Wrapping the vector in a single-field `repr(C)` struct uses XMM on both
+sides. [The GCC probe](../tools/ffi-varargs/vector.rs) exercises both
+forms, including a named argument before the variadic arguments.
 
 On x86-64 Linux, `tools/test-big-simd-interop.py` links separate caller
 and callee objects in both directions at O0 and O3. These tests cover

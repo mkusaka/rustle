@@ -56,9 +56,24 @@ pub(crate) fn rustle_protect_stack(fx: &mut FunctionCx<'_, '_, '_>) {
     } else {
         ("", "")
     };
+    let arm = fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64;
     let mut helper = |suffix: &str, body: &str| {
         let name = format!("{prefix}_{suffix}");
-        if fx.module.get_name(&name).is_none() {
+        let new = fx.module.get_name(&name).is_none();
+        if new && arm {
+            // GNU/Linux AAPCS64 exposes the guard through a global, including
+            // in static executables. Use the GOT for position independence.
+            let code = format!(
+                "\n.pushsection .text.{name},\"ax\",@progbits\n\
+                 .globl {name}\n.hidden {name}\n.type {name},@function\n\
+                 .p2align 2\n{name}:\n{start}\n\
+                 adrp x1, :got:__stack_chk_guard\n\
+                 ldr x1, [x1, :got_lo12:__stack_chk_guard]\n\
+                 ldr x1, [x1]\n{body}\n{end}\n\
+                 .size {name}, .-{name}\n.popsection\n"
+            );
+            fx.inline_asm.push_str(&code);
+        } else if new {
             fx.inline_asm.push_str(&format!(
                 "\n.pushsection .text.{name},\"ax\",@progbits\n\
                  .globl {name}\n.hidden {name}\n.type {name},@function\n\
@@ -73,11 +88,25 @@ pub(crate) fn rustle_protect_stack(fx: &mut FunctionCx<'_, '_, '_>) {
             .unwrap();
         fx.module.declare_func_in_func(id, fx.bcx.func)
     };
-    let save = helper("save", "movq %rax, (%rdi)\nret");
-    let check = helper(
-        "check",
-        "cmpq (%rdi), %rax\njne 1f\nret\n1: jmp __stack_chk_fail@PLT",
-    );
+    let (save, check) = if arm {
+        let save = helper("save", "str x1, [x0]\nmov x1, xzr\nret");
+        let check = helper(
+            "check",
+            "ldr x2, [x0]\n\
+             cmp x1, x2\n\
+             mov x1, xzr\n\
+             mov x2, xzr\n\
+             b.ne 1f\nret\n1: b __stack_chk_fail",
+        );
+        (save, check)
+    } else {
+        let save = helper("save", "movq %rax, (%rdi)\nret");
+        let check = helper(
+            "check",
+            "cmpq (%rdi), %rax\njne 1f\nret\n1: jmp __stack_chk_fail@PLT",
+        );
+        (save, check)
+    };
 
     let mut cursor = FuncCursor::new(fx.bcx.func).at_first_insertion_point(entry);
     let address = cursor.ins().stack_addr(types::I64, slot, 0);

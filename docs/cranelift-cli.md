@@ -316,11 +316,15 @@ The launcher resolves these paths before applying Rustle cache isolation.
 For terminal output, use `term.color`, `term.quiet`, `term.verbose`,
 `term.progress.when` and `term.progress.width`.
 
-For conditional compilation, `--config` accepts `build.rustflags` containing
-only `--cfg` and `--check-cfg` options. For example, use
-`cargo rustle test --config 'build.rustflags=["--cfg","probe","--check-cfg=cfg(probe)"]'`.
-Use a TOML array when a single argument contains spaces. Cargo merges the
-settings and applies its usual environment and target-specific precedence.
+For conditional compilation, pass `--cfg` and `--check-cfg` in `build.rustflags`,
+`build.rustdocflags` or the corresponding `target.<triple>` keys. For example,
+`cargo rustle run --config 'build.rustflags=["--cfg","project_ci","--check-cfg=cfg(project_ci)"]'`.
+These overrides accept strings and argument arrays. Use a TOML array when
+a single argument contains spaces. Cargo merges the settings and applies
+its usual environment and target-specific precedence. With `-Zprofile-rustflags`,
+the same conditional flags work in profile, build-override and package
+`rustflags` arrays, for example `--config 'profile.dev.rustflags=["--cfg=project_ci"]'`.
+Compiler, linker and codegen options are outside this subset.
 
 Other supported keys are `build.jobs`, `build.incremental`, `build.target-dir`, `build.build-dir`, `net.offline`, `net.retry`
 and `profile.<name>.<field>`, where the field is `opt-level`, `codegen-units`,
@@ -367,13 +371,21 @@ directory and to local crates.io patches such as
 `[patch.crates-io]` with `my_crate = { path = "local/my_crate" }`.
 Inline paths such as `--config 'patch.crates-io.my_crate.path="local/my_crate"'`
 are relative to the invocation directory.
-Use a regular file with a path that contains no `=`. Includes, compiler
-wrappers and fields outside the list above are rejected.
+Use a regular file with a path that contains no `=`. An `include` list can
+load other TOML files relative to the including file, for example
+`include = ["base.toml", { path = "local.toml", optional = true }]`.
+Each included file keeps its own path base. Settings apply in list order,
+then the including file wins for scalar values. Rustle rejects repeated
+includes, compiler wrappers and fields outside the supported list.
 For `watch`, use inline assignments or a workspace `.cargo/config.toml`.
 
 For a nightly Cargo workspace using artifact dependencies, pass
 `cargo rustle test -Zbindeps --workspace`. Rustle forwards the explicit
 opt-in to Cargo's metadata queries as well as the test command.
+The same applies to `-Zprofile-rustflags`, `-Zcodegen-backend` and
+`-Zpanic-immediate-abort` when parsing profiles. This lets the workspace
+declare other profiles, even if Rustle cannot build them. Selecting an
+incompatible backend still fails.
 
 For a single-file package, use `cargo rustle run -Zscript -m tool.rs`
 or `cargo rustle test -Zscript -m tool.rs`. Cargo supplies the script's
@@ -1233,6 +1245,21 @@ refer to four-byte NOP instructions. For example,
 and five at the entry. The `custom` section points to the first prefix NOP.
 The patch table and the XRay map use separate addresses. Use a matching
 `xray-entry.c` runtime and leave the entry NOPs intact until activation.
+
+On AArch64 GNU/Linux, `-Zstack-protector=strong` and
+`-Zstack-protector=all` require `(rustle-aarch64-ssp-v1)`. The generated
+helpers read glibc's `__stack_chk_guard` through the GOT and call
+`__stack_chk_fail` on a mismatch. Strong mode covers explicit stack
+slots. All mode also covers register-only functions with normal or
+tail exits. Use the pinned compiler's
+`-Zallow-partial-mitigations=stack-protector` for a partially protected
+dependency graph.
+
+On AArch64 GNU/Linux, `-Zemit-stack-sizes` requires
+`(rustle-aarch64-sizes-v1)`. Each ELF `.stack_sizes` record contains the
+function address and the static frame size in bytes, including the saved
+frame pointer, link register and any extra space for tail arguments.
+Prefix NOPs do not shift the record away from the public function symbol.
 
 For `-Zcf-protection=branch` or `full`, each entry sled follows the
 four-byte ENDBR64 instruction. The map retains the function's original

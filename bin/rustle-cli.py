@@ -13,6 +13,7 @@ ARM_HOST = sys.platform == "linux" and os.uname().machine == "aarch64"
 TARGET = "aarch64-unknown-linux-gnu" if ARM_HOST else "x86_64-unknown-linux-gnu"
 CARGO_HOST_TARGETS = (TARGET, "host-tuple")
 CROSS_LINKERS = {
+    "x86_64-unknown-linux-gnu": "x86_64-linux-gnu-gcc",
     "aarch64-unknown-linux-gnu": "aarch64-linux-gnu-gcc",
     "riscv64gc-unknown-linux-gnu": "riscv64-linux-gnu-gcc",
 }
@@ -58,7 +59,7 @@ Host x86_64-unknown-linux-gnu. Cross-compile with --target aarch64-unknown-linux
 if ARM_HOST:
     USAGE = USAGE.split("Set RUSTLE_OHM_MIR", 1)[0] + (
         "Host aarch64-unknown-linux-gnu uses oneshot Cranelift-only builds.\n"
-        "Cross-compile with --target riscv64gc-unknown-linux-gnu.\n"
+        "Cross-compile with --target x86_64-unknown-linux-gnu or --target riscv64gc-unknown-linux-gnu.\n"
     )
 
 
@@ -206,14 +207,31 @@ def dependency_path(key):
     return re.fullmatch(r"source\.[A-Za-z0-9_-]+\.directory|patch\.crates-io\.[A-Za-z0-9_-]+\.path", key)
 
 
-def runner_key(key):
-    return any(key == f"target.{target}.runner" for target in (TARGET, *CROSS_LINKERS))
+def target_field(key):
+    prefix, _, field = key.rpartition(".")
+    if prefix.startswith("target.") and prefix[7:] in (TARGET, *CROSS_LINKERS):
+        return field
+    return None
 
 
-def runner_args(value):
+def profile_key(key):
+    name = r"[a-zA-Z0-9_-]+"
+    spec = rf"(?:\*|{name}(?:[@:][0-9][a-zA-Z0-9.+-]*)?)"
+    return re.fullmatch(
+        rf"profile\.{name}\."
+        rf"(build-override\.|package\.(?:{name}|'{spec}'|\"{spec}\")\.)?([a-z-]+)", key)
+
+
+def flag_key(key):
+    return ((key.endswith(".rustflags") and profile_key(key) is not None) or
+            key in ("build.rustflags", "build.rustdocflags") or
+            target_field(key) in ("rustflags", "rustdocflags"))
+
+
+def config_args(value):
     args = value.split() if isinstance(value, str) else value
     if (isinstance(args, list) and args and args[0] and
-            all(isinstance(arg, str) and not any(c in arg for c in "\0\r\n") for arg in args)):
+            all(isinstance(arg, str) and not any(c in arg for c in "\0\r\n\x1f") for arg in args)):
         return args
     return None
 
@@ -226,7 +244,7 @@ def cfg_flags(value):
 
     if isinstance(value, str) and control(value):
         return False
-    words = runner_args(value)
+    words = config_args(value)
     if not words:
         return False
     args = iter(words)
@@ -250,8 +268,11 @@ def inline_config_allowed(text, *, targets_only=False):
     quoted = value[1:-1] if len(value) >= 2 and value[0] in ("'", '"') and value[0] == value[-1] else None
     boolean = value in ("true", "false")
     number = int(value) if re.fullmatch(r"[+-]?(?:0|[1-9][0-9]{0,9})", value) else None
-    if runner_key(key) or key == "build.rustflags":
+    runner = target_field(key) == "runner"
+    if runner or flag_key(key):
         import tomllib
+        if key.startswith("profile.") and not value.startswith("["):
+            return False
         if any(c in value for c in "\n\r#"):
             return False
         try:
@@ -259,7 +280,7 @@ def inline_config_allowed(text, *, targets_only=False):
         except tomllib.TOMLDecodeError:
             return False
         args = table.get("args")
-        return len(table) == 1 and (cfg_flags(args) if key == "build.rustflags" else runner_args(args) is not None)
+        return len(table) == 1 and (config_args(args) is not None if runner else cfg_flags(args))
     if re.fullmatch(r"source\.[A-Za-z0-9_-]+\.replace-with", key):
         return bool(quoted and re.fullmatch(r"[A-Za-z0-9_-]+", quoted))
     if directory_assignment(text) or dependency_path(key):
@@ -286,11 +307,7 @@ def inline_config_allowed(text, *, targets_only=False):
         return number is not None and number > 0
     if key == "net.retry":
         return number is not None
-    name = r"[a-zA-Z0-9_-]+"
-    spec = rf"(?:\*|{name}(?:[@:][0-9][a-zA-Z0-9.+-]*)?)"
-    profile = re.fullmatch(
-        rf"profile\.{name}\."
-        rf"(build-override\.|package\.(?:{name}|'{spec}'|\"{spec}\")\.)?([a-z-]+)", key)
+    profile = profile_key(key)
     if not profile:
         return False
     scope, field = profile.groups()
@@ -345,8 +362,8 @@ def config_settings(table, base, prefix=""):
             else:
                 raise Error("unsupported inline --config file setting")
         name = f"{prefix}.{key}" if prefix else key
-        if runner_key(name):
-            args = runner_args(item)
+        if target_field(name) == "runner":
+            args = config_args(item)
             if not args:
                 raise Error("unsupported inline --config file setting")
             if "/" in args[0] and not os.path.isabs(args[0]) and base != Path.cwd():
@@ -375,11 +392,59 @@ def config_settings(table, base, prefix=""):
             if not anchored:
                 item = str(base / item)
         elif not (isinstance(item, (str, bool, int)) or
-                  (name in ("build.target", "build.rustflags") and isinstance(item, list) and all(isinstance(t, str) for t in item))):
+                  ((name == "build.target" or flag_key(name)) and isinstance(item, list)
+                   and all(isinstance(t, str) for t in item))):
             raise Error("unsupported inline --config file setting")
         setting = "--config=" + name + "=" + json.dumps(item, ensure_ascii=False)
         check_inline_configs([setting])
         yield setting
+
+
+def file_settings(root):
+    import stat
+    import tomllib
+
+    # Apply each included file before its containing table. Keep a separate
+    # base for each table, including when another file overrides one key.
+    pending = [(root, False, None)]
+    seen = set()
+    invalid = "unsupported inline --config file"
+    while pending:
+        path, optional, table = pending.pop()
+        if table is not None:
+            yield from config_settings(table, path.parent.parent)
+            continue
+        try:
+            info = path.lstat()
+        except FileNotFoundError as exc:
+            if optional:
+                continue
+            raise Error(invalid) from exc
+        if not stat.S_ISREG(info.st_mode):
+            raise Error(invalid)
+        resolved = path.resolve()
+        if resolved in seen:
+            raise Error("cycle in inline --config include")
+        seen.add(resolved)
+        try:
+            with path.open("rb") as stream:
+                table = tomllib.load(stream)
+        except (tomllib.TOMLDecodeError, UnicodeError) as exc:
+            raise Error("invalid Cargo --config file") from exc
+        items = table.pop("include", [])
+        if not isinstance(items, list):
+            raise Error(invalid)
+        pending.append((path, False, table))
+        for item in reversed(items):
+            optional = False
+            if isinstance(item, dict):
+                if item.keys() - {"path", "optional"}:
+                    raise Error(invalid)
+                optional = item.get("optional", False)
+                item = item.get("path")
+            if not isinstance(optional, bool) or not isinstance(item, str) or not item.endswith(".toml"):
+                raise Error(invalid)
+            pending.append((path.parent / item, optional, None))
 
 
 def expand_config_files(flags, watching):
@@ -400,17 +465,9 @@ def expand_config_files(flags, watching):
         if "=" in value:
             result.append("--config=" + value)
             continue
-        import tomllib
-
-        path = Path.cwd() / value
-        if watching or value.startswith("-") or path.is_symlink() or not path.is_file():
+        if watching or value.startswith("-"):
             raise Error("unsupported inline --config file")
-        try:
-            with path.open("rb") as stream:
-                table = tomllib.load(stream)
-        except (tomllib.TOMLDecodeError, UnicodeError) as exc:
-            raise Error("invalid Cargo --config file") from exc
-        result.extend(config_settings(table, path.parent.parent))
+        result.extend(file_settings(Path.cwd() / value))
     return result
 
 
@@ -496,6 +553,8 @@ def check_clif_flags(flags, env, *, rustdoc=False):
     line = clif_version_line(env.get("RUSTLE_CLIF_VERSION", ""))
     markers = line.split()
     arm = (option(flags, "--target") or TARGET) == "aarch64-unknown-linux-gnu"
+    ssp = "(rustle-ssp-v1)" in markers and (not arm or "(rustle-aarch64-ssp-v1)" in markers)
+    sizes = "(rustle-sizes-v1)" in markers and (not arm or "(rustle-aarch64-sizes-v1)" in markers)
     patchable = "(rustle-pfe-v1)" in markers and (not arm or "(rustle-aarch64-pfe-v1)" in markers)
     mcount = "(rustle-mcount-v1)" in markers and (not arm or "(rustle-aarch64-mcount-v1)" in markers)
     # Cargo passes the profile LTO setting to rustdoc --test without
@@ -637,8 +696,8 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                 or (key == "debuginfo-compression" and setting != "none"
                     and ("(rustle-dwarf-v1)" not in markers or setting not in ("zlib", "zstd")))
                 or (key == "stack-protector" and setting != "none"
-                    and ("(rustle-ssp-v1)" not in markers or setting not in ("all", "strong")))
-                or (key == "emit-stack-sizes" and not disabled and "(rustle-sizes-v1)" not in markers)
+                    and (not ssp or setting not in ("all", "strong")))
+                or (key == "emit-stack-sizes" and not disabled and not sizes)
                 or (key == "cf-protection" and not disabled and setting not in ("", "none")
                     and not (setting == "return" and "(rustle-shstk-v1)" in markers)
                     and not (setting == "branch" and "(rustle-ibt-v1)" in markers)
@@ -819,7 +878,7 @@ def clif_flags(flags, env, *, rustdoc=False):
         env["RUSTLE_MIXED_LINK"] = "1"
         flags.append("-Clinker-flavor=gcc")
     flags.append("-Clinker=" + linker)
-    if not ARM_HOST and target not in CROSS_LINKERS:
+    if (target or TARGET) == "x86_64-unknown-linux-gnu":
         flags.append("-Clinker-features=-lld")
     flags.append("-Clink-arg=-fuse-ld=bfd")
 
@@ -1826,7 +1885,9 @@ def plan(command, args, env, watch_inputs=None):
         # Metadata lacks --target-dir. Let Cargo resolve whether build-dir
         # follows that override or has its own value in the config file.
         probe = dict(env, CARGO_TARGET_DIR=target_dir) if target_dir else env
-        unstable = ["-Z" + name for name in ("bindeps", "script") if manifest_opt_in(flags, name)]
+        # Even a dormant profile needs its opt-in while parsing the manifest.
+        manifest_features = ("bindeps", "script", "profile-rustflags", "codegen-backend", "panic-immediate-abort")
+        unstable = ["-Z" + name for name in manifest_features if manifest_opt_in(flags, name)]
         if install_dir:
             probe = probe.copy()
             for key in ("CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
