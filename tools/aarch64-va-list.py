@@ -104,13 +104,15 @@ fn rustle_aarch64_va_layout(fx: &FunctionCx<'_, '_, '_>) -> (usize, usize, i64) 
             }
             let bank = match ty {
                 types::F32 | types::F64 => &mut fp,
+                types::F16 | types::F128 if !fx.tcx.sess.target.is_like_darwin => &mut fp,
                 types::I8 | types::I16 | types::I32 | types::I64 => &mut gp,
                 _ => fx.tcx.dcx().span_fatal(fx.mir.span, "unsupported AArch64 variadic fixed type"),
             };
             if *bank < 8 {
                 *bank += 1;
             } else {
-                let bytes = if fx.tcx.sess.target.is_like_darwin && !word { u64::from(ty.bytes()) } else { 8 };
+                let width = u64::from(ty.bytes());
+                let bytes = if fx.tcx.sess.target.is_like_darwin && !word { width } else { width.max(8) };
                 stack = stack.next_multiple_of(bytes) + bytes;
             }
         }
@@ -127,22 +129,24 @@ inject("intrinsics/mod.rs", old, start + """
             if spec.arch == Arch::AArch64 && fx.pointer_type == types::I64
                 && spec.endian == rustc_abi::Endian::Little && !crate::rustle_softfloat(fx.tcx.sess)
                 && (spec.os == Os::Linux || spec.is_like_darwin || spec.is_like_windows) {
-                let Some(ty @ (types::I32 | types::I64 | types::I128 | types::F64)) = ty else {
-                    fx.tcx.dcx().span_fatal(source_info.span, "unsupported AArch64 va_arg type");
+                let ty = match ty {
+                    Some(t @ (types::I32 | types::I64 | types::I128 | types::F64)) => t,
+                    Some(types::F128) if spec.os == Os::Linux => types::F128,
+                    _ => fx.tcx.dcx().span_fatal(source_info.span, "unsupported AArch64 va_arg type"),
                 };
                 let base = ap.load_scalar(fx);
                 let flags = MemFlagsData::trusted();
                 let stack = fx.bcx.ins().load(types::I64, flags, base, 0);
-                let wide = ty == types::I128;
+                let wide = ty.bytes() == 16;
                 let aligned = if wide {
                     let rounded = fx.bcx.ins().iadd_imm_u(stack, 15);
                     fx.bcx.ins().band_imm_u(rounded, -16i64)
                 } else { stack };
                 let next = fx.bcx.ins().iadd_imm_u(aligned, if wide { 16 } else { 8 });
                 let (address, next) = if spec.os == Os::Linux {
-                    let (top, field, stride) = if ty == types::F64 { (16, 28, 16) } else { (8, 24, 8) };
+                    let (top, field, stride) = if ty.is_float() { (16, 28, 16) } else { (8, 24, 8) };
                     let cursor = fx.bcx.ins().load(types::I32, flags, base, field);
-                    let cursor = if wide {
+                    let cursor = if ty == types::I128 {
                         let rounded = fx.bcx.ins().iadd_imm_u(cursor, 15);
                         fx.bcx.ins().band_imm_u(rounded, -16i64)
                     } else { cursor };

@@ -100,6 +100,7 @@ python3 tools/test-aarch64-sret.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-varargs.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-valist.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-wide.py "$root/bin/rustc" "$plugin"
+python3 tools/test-aarch64-va-quad.py "$root/bin/rustc" "$plugin"
 ```
 
 The first probe traces the trailing argument in 27 Linux, Darwin and
@@ -128,6 +129,11 @@ i32, u64 and f64 values across register and stack boundaries. The wide probe add
 integers. Its Linux and Darwin executions include 616 mixed-compiler
 round trips and 308 controls. Windows variadic definitions and general
 aggregate reads through va_arg remain outside this coverage.
+
+The quad-precision probe uses Linux GNU and musl objects. It checks
+named f16, f64 and f128 arguments followed by variadic values, including
+f128 across the register and stack boundary. Each target runs 612
+mixed-compiler calls and 306 LLVM controls under emulation.
 
 ### AArch64 CPU selection
 

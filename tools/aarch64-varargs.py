@@ -29,8 +29,9 @@ path.write_text(head + """
                 }
                 rustle_stack_signature(fx.tcx, fn_abi, &mut abi_params);
                 if fn_abi.args.iter().any(|a| !rustle_va_integer_or_scalar(fx.tcx, a))
-                    || abi_params.iter().any(|p| !matches!(p.value_type,
-                        types::I8 | types::I16 | types::I32 | types::I64 | types::I128 | types::F32 | types::F64))
+                    || abi_params.iter().any(|p| !(matches!(p.value_type,
+                        types::I8 | types::I16 | types::I32 | types::I64 | types::I128 | types::F32 | types::F64)
+                        || (!apple && !windows && matches!(p.value_type, types::F16 | types::F128))))
                 {
                     fx.tcx.dcx().span_fatal(source_info.span,
                         "Rustle AArch64 variadic calls require scalars or integer-class aggregates");
