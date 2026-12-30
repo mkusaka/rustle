@@ -35,6 +35,7 @@ const ARM64_LINKER: &str = "aarch64-linux-gnu-gcc";
 const S390X: &str = "s390x-unknown-linux-gnu";
 const S390X_LINKER: &str = "s390x-linux-gnu-gcc";
 const RV64: &str = "riscv64gc-unknown-linux-gnu";
+const RV64_MUSL: &str = "riscv64gc-unknown-linux-musl";
 const RV64_LINKER: &str = "riscv64-linux-gnu-gcc";
 const NIGHTLY: &str = "nightly-2026-11-13";
 const INSTALLED_BACKEND: &str = "lib/rustle/librustc_codegen_rustle.so";
@@ -44,7 +45,7 @@ fn cross_linker(target: &str) -> Option<&'static str> {
         X64 if ARM_HOST => Some(X64_LINKER),
         ARM64 if !ARM_HOST => Some(ARM64_LINKER),
         ARM64_MUSL => Some(ARM64_LINKER),
-        RV64 => Some(RV64_LINKER),
+        RV64 | RV64_MUSL => Some(RV64_LINKER),
         S390X => Some(S390X_LINKER),
         _ => None,
     }

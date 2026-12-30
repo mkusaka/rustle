@@ -13,7 +13,9 @@ ARM_HOST = sys.platform == "linux" and os.uname().machine == "aarch64"
 TARGET = "aarch64-unknown-linux-gnu" if ARM_HOST else "x86_64-unknown-linux-gnu"
 CARGO_HOST_TARGETS = (TARGET, "host-tuple")
 ARM64_MUSL = "aarch64-unknown-linux-musl"
+RV64_MUSL = "riscv64gc-unknown-linux-musl"
 CROSS_LINKERS = {
+    RV64_MUSL: "riscv64-linux-gnu-gcc",
     ARM64_MUSL: "aarch64-linux-gnu-gcc",
     "s390x-unknown-linux-gnu": "s390x-linux-gnu-gcc",
     "x86_64-unknown-linux-gnu": "x86_64-linux-gnu-gcc",
@@ -57,12 +59,12 @@ Use hosted for the optional LLVM build or direct to require Rattle.
 Set RUSTLE_ENGINE=baseline or verified with RUSTLE_VERIFIED for reference builds.
 Use --release for oneshot O3 builds with the MIR adapter.
 Set RUSTLE_EXTENDED=1 for experimental optimized MIR with the native plugin.
-Host x86_64-unknown-linux-gnu. Cross-compile with --target aarch64-unknown-linux-gnu, --target aarch64-unknown-linux-musl (static), --target riscv64gc-unknown-linux-gnu or --target s390x-unknown-linux-gnu.
+Host x86_64-unknown-linux-gnu. Cross-compile with --target aarch64-unknown-linux-gnu, --target aarch64-unknown-linux-musl (static), --target riscv64gc-unknown-linux-gnu, --target riscv64gc-unknown-linux-musl (static) or --target s390x-unknown-linux-gnu.
 """
 if ARM_HOST:
     USAGE = USAGE.split("Set RUSTLE_OHM_MIR", 1)[0] + (
         "Host aarch64-unknown-linux-gnu uses oneshot Cranelift-only builds.\n"
-        "Cross-compile with --target x86_64-unknown-linux-gnu, --target aarch64-unknown-linux-musl (static), --target riscv64gc-unknown-linux-gnu or --target s390x-unknown-linux-gnu.\n"
+        "Cross-compile with --target x86_64-unknown-linux-gnu, --target aarch64-unknown-linux-musl (static), --target riscv64gc-unknown-linux-gnu, --target riscv64gc-unknown-linux-musl (static) or --target s390x-unknown-linux-gnu.\n"
     )
 
 
@@ -589,7 +591,7 @@ def inline_config_allowed(text, *, targets_only=False):
                 return False
             for target, gcc in {TARGET: "gcc", **CROSS_LINKERS}.items():
                 # GNU GCC only drives the musl link. Do not select glibc headers for cc-rs.
-                if target != ARM64_MUSL and name[3:] in (target, target.replace("-", "_")):
+                if target not in (ARM64_MUSL, RV64_MUSL) and name[3:] in (target, target.replace("-", "_")):
                     tool = gcc if name.startswith("CC_") else gcc.removesuffix("gcc") + "ar"
                     return matches_linker(quoted, tool)
             return False
@@ -898,9 +900,9 @@ def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
     target = option(flags, "--target")
     if target is None:
         target = inherited_target
-    musl = target == ARM64_MUSL
-    arm = musl or (target or TARGET) == "aarch64-unknown-linux-gnu"
-    rv64 = (target or TARGET) == "riscv64gc-unknown-linux-gnu"
+    musl = target in (ARM64_MUSL, RV64_MUSL)
+    arm = (target or TARGET) in ("aarch64-unknown-linux-gnu", ARM64_MUSL)
+    rv64 = (target or TARGET) in ("riscv64gc-unknown-linux-gnu", RV64_MUSL)
 
     def profile_supported(name):
         return (f"(rustle-{name}-v1)" in markers
@@ -977,7 +979,7 @@ def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
                 and any(arg.startswith("@") for arg in setting.replace(",", " ").split())):
             raise Error("linker response files are unsupported in Cranelift flags")
         if musl and key == "target-feature" and any(f.strip() == "-crt-static" for f in setting.split(",")):
-            raise Error("aarch64-unknown-linux-musl requires static CRT")
+            raise Error(f"{target} requires static CRT")
         # Cargo can supply an explicit target linker. Validate each option
         # separately, including the arguments forwarded to doctest compilers.
         if ((key == "linker" and matches_linker(setting, CROSS_LINKERS.get(target, "gcc")))
@@ -1273,6 +1275,9 @@ def clif_flags(flags, env, *, rustdoc=False):
         env["RUSTLE_MIXED_LINK"] = "1"
         flags.append("-Clinker-flavor=gcc")
     flags.append("-Clinker=" + linker)
+    if target == RV64_MUSL:
+        # This nightly defaults to a dynamic CRT on RV64 musl.
+        flags.extend(["-Ctarget-feature=+crt-static", "-Clink-self-contained=yes"])
     if (target or TARGET) == "x86_64-unknown-linux-gnu":
         flags.append("-Clinker-features=-lld")
     flags.append("-Clink-arg=-fuse-ld=bfd")

@@ -8,6 +8,24 @@ RV64 = "riscv64gc-unknown-linux-gnu"
 
 
 class RV64CodegenCli(unittest.TestCase):
+    def test_static_musl_driver(self):
+        target = "riscv64gc-unknown-linux-musl"
+        env = dict(RUSTLE_CLIF_ONLY="1", RUSTLE_CLIF_BACKEND="clif", RUSTLE_BACKEND="adapter",
+                   RUSTLE_CLIF_VERSION="Cranelift version: X")
+        for rustdoc in (False, True):
+            flags = ["--target", target]
+            CLI["clif_flags"](flags, env.copy(), rustdoc=rustdoc)
+            self.assertIn("-Clinker=riscv64-linux-gnu-gcc", flags)
+            self.assertIn("-Ctarget-feature=+crt-static", flags)
+            self.assertIn("-Clink-self-contained=yes", flags)
+        allowed = CLI["inline_config_allowed"]
+        self.assertTrue(allowed(f"target.{target}.linker='riscv64-linux-gnu-gcc'"))
+        self.assertFalse(allowed(f"env.CC_{target}='riscv64-linux-gnu-gcc'"))
+        for flag in ("-Clinker=gcc", "-Clink-self-contained=no", "-Clink-self-contained=-linker",
+                     "-Ctarget-feature=-crt-static", "--codegen=target_feature=+zbb,-crt-static"):
+            with self.subTest(flag=flag), self.assertRaises(CLI["Error"]):
+                CLI["check_clif_flags"]([flag], env, inherited_target=target)
+
     def test_mcount_rejects_fentry(self):
         version = "Cranelift version: test (rustle-mcount-v1) (rustle-rv64-mcount-v1) (rustle-fentry-v1)"
         with self.assertRaises(CLI["Error"]):

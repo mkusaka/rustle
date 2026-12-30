@@ -349,7 +349,8 @@ when using `--manifest-path` or its short form `-m`. For example,
 `cargo rustle test -m project/Cargo.toml --lib` runs the library tests
 from a parent directory. Target arrays combine across files and includes.
 Use either host spelling, `aarch64-unknown-linux-gnu`,
-`aarch64-unknown-linux-musl` (static), `riscv64gc-unknown-linux-gnu` or `s390x-unknown-linux-gnu` as a
+`aarch64-unknown-linux-musl` (static), `riscv64gc-unknown-linux-gnu`,
+`riscv64gc-unknown-linux-musl` (static) or `s390x-unknown-linux-gnu` as a
 string or an array. For example, to build for both the host and AArch64,
 pass `--config 'build.target=["host-tuple","aarch64-unknown-linux-gnu"]'`.
 A later scalar assignment can replace an earlier scalar. Rustle checks
@@ -395,6 +396,16 @@ Keep the default static CRT and self-contained runtime. Rustle rejects
 `-Ctarget-feature=-crt-static` and `-Clink-self-contained=no` for this
 target. The GNU compiler drives the link only. Native C dependencies
 still require musl-compatible headers and libraries.
+
+For RV64GC musl, install the pinned `riscv64gc-unknown-linux-musl` Rust
+standard library and put `riscv64-linux-gnu-gcc` and GNU BFD on PATH.
+The pinned target defaults to a dynamic CRT. Rustle supports static
+executables and adds `-Ctarget-feature=+crt-static` and
+`-Clink-self-contained=yes` for this target, including Cargo configuration
+queries and rustdoc. Explicit requests to disable either setting are
+rejected. To run tests with QEMU, set
+`CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUNNER=qemu-riscv64` and use
+`cargo rustle test --target riscv64gc-unknown-linux-musl`.
 
 With matching Rust library sources installed, Cargo can rebuild a subset of
 the standard library. For example, pass `--config 'unstable.build-std=["core","alloc"]'`.

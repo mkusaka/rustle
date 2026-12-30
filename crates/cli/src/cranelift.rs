@@ -368,9 +368,9 @@ fn check_driver_flags<'a>(
         None
     };
     let target = option(flags, "--target")?.or(inherited_target);
-    let musl = target == Some(crate::ARM64_MUSL);
-    let arm = musl || target.unwrap_or(TARGET) == crate::ARM64;
-    let rv64 = target.unwrap_or(TARGET) == crate::RV64;
+    let musl = matches!(target, Some(crate::ARM64_MUSL | crate::RV64_MUSL));
+    let arm = matches!(target.unwrap_or(TARGET), crate::ARM64 | crate::ARM64_MUSL);
+    let rv64 = matches!(target.unwrap_or(TARGET), crate::RV64 | crate::RV64_MUSL);
     let dwarf = has("(rustle-dwarf-v1)")
         && (!arm || has("(rustle-aarch64-dwarf-v1)"))
         && (!rv64 || has("(rustle-rv64-dwarf-v1)"));
@@ -492,7 +492,7 @@ fn check_driver_flags<'a>(
         }
         if musl && key == "target-feature" && setting.split(',').any(|f| f.trim() == "-crt-static")
         {
-            return Err("aarch64-unknown-linux-musl requires static CRT".into());
+            return Err(format!("{} requires static CRT", target.unwrap_or(TARGET)).into());
         }
         // Cargo passes a configured target linker as its own -C option.
         // Accept only exact GNU settings and validate every occurrence.
@@ -965,6 +965,10 @@ fn target_linker(target: Option<&str>) -> &'static str {
 
 fn configure_linker(cmd: &mut Command, target: Option<&str>) {
     cmd.arg(format!("-Clinker={}", target_linker(target)));
+    if target == Some(crate::RV64_MUSL) {
+        // This nightly defaults to a dynamic CRT on RV64 musl.
+        cmd.args(["-Ctarget-feature=+crt-static", "-Clink-self-contained=yes"]);
+    }
     // Only x86-64 GNU defaults to rust-lld.
     if target.unwrap_or(TARGET) == super::X64 {
         cmd.arg("-Clinker-features=-lld");
@@ -1436,6 +1440,33 @@ mod tests {
         ] {
             let flags = [format!("--target={target}"), format!("-Clinker={linker}")];
             assert_eq!(super::check_flags(&flags, false, "").is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn rv64_musl_requires_self_contained_static_crt() {
+        let mut cmd = std::process::Command::new("rustc");
+        super::configure_linker(&mut cmd, Some(crate::RV64_MUSL));
+        let flags = cmd
+            .get_args()
+            .map(|f| f.to_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        for expected in [
+            "-Clinker=riscv64-linux-gnu-gcc",
+            "-Clink-self-contained=yes",
+            "-Ctarget-feature=+crt-static",
+        ] {
+            assert!(flags.iter().any(|flag| flag == expected));
+        }
+        assert!(super::check_extra_flags(&flags, "", crate::RV64_MUSL).is_ok());
+        for bad in [
+            "-Clinker=gcc",
+            "-Clink-self-contained=no",
+            "-Clink-self-contained=-linker",
+            "-Ctarget-feature=-crt-static",
+            "--codegen=target_feature=+zbb,-crt-static",
+        ] {
+            assert!(super::check_extra_flags(&[bad.into()], "", crate::RV64_MUSL).is_err());
         }
     }
 
