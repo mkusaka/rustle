@@ -243,8 +243,12 @@ cargo rustle build --config build.jobs=2 --config net.offline=true --config 'pro
 
 Cargo accepts `--target host-tuple` as an alias for
 `--target x86_64-unknown-linux-gnu` on this host. Explicit `--target` arguments override
-`CARGO_BUILD_TARGET` and inline `--config build.target=...`. Use either host
-spelling, `aarch64-unknown-linux-gnu` or `riscv64gc-unknown-linux-gnu` as a
+all configured defaults. For scalar values, inline `--config build.target=...`
+takes precedence over `CARGO_BUILD_TARGET`, then the nearest `.cargo/config.toml`
+or legacy `.cargo/config`, followed by the Cargo home configuration. Cargo
+looks for configuration starting from the invocation directory, including
+when using `--manifest-path`. Target arrays combine across files and includes.
+Use either host spelling, `aarch64-unknown-linux-gnu` or `riscv64gc-unknown-linux-gnu` as a
 string or an array. For example, to build for both the host and AArch64,
 pass `--config 'build.target=["host-tuple","aarch64-unknown-linux-gnu"]'`.
 Cross-compilation uses Cranelift alone and requires a target toolchain.

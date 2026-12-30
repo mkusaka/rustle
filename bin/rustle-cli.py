@@ -84,11 +84,57 @@ def inline_targets(value):
     return result
 
 
+def project_targets(cwd, env):
+    # Like Cargo, start in the invocation directory, even with --manifest-path.
+    home = Path(env["CARGO_HOME"]) if env.get("CARGO_HOME") else Path.home() / ".cargo"
+    paths = []
+    for directory in [home, *(parent / ".cargo" for parent in reversed((cwd, *cwd.parents)))]:
+        legacy = directory / "config"
+        if legacy.is_file():
+            paths.append(legacy)
+        elif (directory / "config.toml").is_file():
+            paths.append(directory / "config.toml")
+
+    targets = [env["CARGO_BUILD_TARGET"]] if "CARGO_BUILD_TARGET" in env else []
+    seen = set()
+    while paths:
+        import tomllib
+
+        path = paths.pop()
+        if not path.is_file():
+            continue
+        resolved = path.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        try:
+            with path.open("rb") as stream:
+                table = tomllib.load(stream)
+        except tomllib.TOMLDecodeError as exc:
+            raise Error(f"invalid Cargo configuration in {path}") from exc
+        build = table.get("build", {})
+        value = build.get("target") if isinstance(build, dict) else None
+        if isinstance(value, str):
+            return targets or [value]
+        if isinstance(value, list):
+            if not all(isinstance(item, str) for item in value):
+                raise Error("invalid build.target")
+            targets.extend(value)
+        includes = table.get("include")
+        if not isinstance(includes, list):
+            continue
+        for item in includes:
+            name = item.get("path") if isinstance(item, dict) else item
+            if isinstance(name, str):
+                paths.append(path.parent / name)
+    return targets
+
+
 def cargo_targets(flags, env):
     targets = list(option_values(flags, "--target"))
     if targets:
         return targets
-    targets = [env["CARGO_BUILD_TARGET"]] if "CARGO_BUILD_TARGET" in env else []
+    targets = project_targets(Path.cwd(), env)
     for config in option_values(flags, "--config"):
         key, _, value = config.partition("=")
         if key.strip(" \t") == "build.target":

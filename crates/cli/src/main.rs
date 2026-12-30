@@ -4,6 +4,7 @@ mod cranelift;
 mod inline_config;
 mod ohm;
 mod resident;
+mod target_config;
 mod watch;
 
 use std::{
@@ -755,9 +756,9 @@ fn target_set<'a>(
 // An explicit --target wins over build.target. Scalar overrides replace
 // the environment, while Cargo combines lists. Leave configured targets
 // to Cargo so its host/target split and output paths remain unchanged.
-fn configured_targets(
-    configs: &[&str],
-    default: Option<&str>,
+fn configured_targets<'a>(
+    configs: &[&'a str],
+    default: impl IntoIterator<Item = &'a str>,
 ) -> Result<(bool, std::collections::BTreeSet<String>)> {
     let mut targets: Vec<&str> = default.into_iter().collect();
     for config in configs {
@@ -934,10 +935,16 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     };
     // Only bare entry points bypass the hosted backend in automatic mode.
     let automatic = !bridge && matches!(requested.as_str(), "" | "auto");
+    let cargo_home = home("CARGO_HOME", ".cargo")?;
     let configs = inline_config::overrides(flags)?;
     let (host_target, cross_targets) = match cargo_targets(flags)? {
         (false, cross) if cross.is_empty() => {
-            configured_targets(&configs, env::var("CARGO_BUILD_TARGET").ok().as_deref())?
+            let defaults = target_config::defaults(
+                &env::current_dir()?,
+                &cargo_home,
+                env::var("CARGO_BUILD_TARGET").ok(),
+            )?;
+            configured_targets(&configs, defaults.iter().map(String::as_str))?
         }
         explicit => explicit,
     };
@@ -979,7 +986,6 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     } else if !configs.is_empty() {
         return Err(fallback().into());
     }
-    let cargo_home = home("CARGO_HOME", ".cargo")?;
     let mut workspace = None;
     let base = base_dir(flags, &cargo_home, clif, &configs, probe, &mut workspace)?;
     let Some(base) = base else {

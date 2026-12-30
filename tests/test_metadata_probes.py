@@ -37,11 +37,19 @@ exec cargo "$PIN" "$@"
     def probes(self, action, *args):
         self.log.write_text("")
         # Stop after target selection, before backend discovery and codegen.
-        result = subprocess.run([CLI, "rustle", action, *args, "--target=unsupported"],
+        result = subprocess.run([CLI, "rustle", action, *args],
+                                cwd=self.member, env={**self.env, "RUSTLE_MODE": "probe"},
+                                capture_output=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"unknown RUSTLE_MODE", result.stderr)
+        return self.log.read_text().splitlines()
+
+    def test_unsupported_target_stops_before_metadata(self):
+        result = subprocess.run([CLI, "rustle", "build", "--target=unsupported"],
                                 cwd=self.member, env=self.env, capture_output=True, timeout=30)
         self.assertNotEqual(result.returncode, 0)
-        self.assertTrue(b"unsupported target" in result.stderr, "failed before target validation")
-        return self.log.read_text().splitlines()
+        self.assertIn(b"unsupported target", result.stderr)
+        self.assertFalse(self.log.exists())
 
     def test_nested_selection_reuses_metadata(self):
         for action in ("run", "build", "test"):

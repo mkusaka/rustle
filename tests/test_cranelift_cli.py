@@ -16,6 +16,28 @@ from test_hosted import ROOT, PLUGIN, CLI, NIGHTLY
 
 
 class WorkspaceSelection(unittest.TestCase):
+    def test_project_target_precedence(self):
+        cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp) / "workspace/member"
+            local = cwd / ".cargo"
+            local.mkdir(parents=True)
+            home = Path(tmp) / "home"
+            home.mkdir()
+            env = {"CARGO_HOME": str(home)}
+            target = "aarch64-unknown-linux-gnu"
+            (home / "config.toml").write_text("build.target='host-tuple'")
+            (local / "config.toml").write_text("build.target='other'")
+            (local / "config").write_text("include=['cross.toml']")
+            (local / "cross.toml").write_text(f"build.target='{target}'")
+            self.assertEqual(cli["project_targets"](cwd, env), [target])
+            env["CARGO_BUILD_TARGET"] = "host-tuple"
+            self.assertEqual(cli["project_targets"](cwd, env), ["host-tuple"])
+            (local / "cross.toml").write_text(f"build.target=['{target}']")
+            (home / "config.toml").write_text("build.target=['riscv64gc-unknown-linux-gnu']")
+            self.assertCountEqual(cli["project_targets"](cwd, env),
+                                  ["host-tuple", target, "riscv64gc-unknown-linux-gnu"])
+
     def test_configured_cargo_targets(self):
         cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
         parse = cli["cargo_targets"]

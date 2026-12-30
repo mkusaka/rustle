@@ -30,9 +30,25 @@ for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py
     grep -Fx "$arch" stdout
     "$cli" rustle run --offline --config "build.target='$target'" >stdout
     grep -Fx "$arch" stdout
+    mkdir -p .cargo
+    printf "[build]\ntarget = '%s'\n" "$target" >.cargo/config.toml
+    "$cli" rustle run --offline >stdout
+    grep -Fx "$arch" stdout
+    # The host must win when requested, even with a project cross default.
+    RUSTLE_CLIF_ONLY=1 "$cli" rustle run --offline --target=host-tuple >stdout
+    grep -Fx x86_64 stdout
+    CARGO_BUILD_TARGET=host-tuple RUSTLE_CLIF_ONLY=1 "$cli" rustle run --offline >stdout
+    grep -Fx x86_64 stdout
+    RUSTLE_CLIF_ONLY=1 "$cli" rustle run --offline --config "build.target='host-tuple'" >stdout
+    grep -Fx x86_64 stdout
+    rm .cargo/config.toml
     # The same target set must reuse one isolated report/cache directory,
     # regardless of argument order or the source of the target settings.
-    test "$(find "$CARGO_TARGET_DIR/rustle" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 2
+    test "$(find "$CARGO_TARGET_DIR/rustle" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 3
+    printf "build.target = ['%s']\n" "$target" >.cargo/cross.toml
+    printf "include = ['cross.toml']\nbuild.target = ['host-tuple']\n" >.cargo/config.toml
+    "$cli" rustle build --offline
+    rm .cargo/config.toml
     "$cli" rustle build --offline --config "build.target=['$target', 'host-tuple', ]"
-    test "$(find "$CARGO_TARGET_DIR/rustle" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 2
+    test "$(find "$CARGO_TARGET_DIR/rustle" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 3
 done
