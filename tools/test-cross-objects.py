@@ -466,6 +466,57 @@ pub extern "C" fn section_word(x: u64) -> u64 { x }
         pos += size
     assert len(found) == 5 and all(found), (name, found)
 
+    # Canonical section names imply their native Mach-O types. In
+    # particular, __thread_bss must not become ordinary initialized data.
+    shorthand = b"#![feature(thread_local)]\n" + zero_base + b"""
+#[thread_local] #[unsafe(link_section="__DATA,__thread_data")] static mut A: u64 = 7;
+#[thread_local] #[unsafe(link_section="__DATA,__thread_bss")] static mut B: u64 = 0;
+#[unsafe(link_section="__DATA,__bss")] #[unsafe(no_mangle)] pub static mut C: u64 = 0;
+#[unsafe(link_section=" __DATA , __common ")] #[unsafe(no_mangle)] pub static mut D: u64 = 0;
+#[unsafe(link_section="__DATA, __other, zerofill")] #[unsafe(no_mangle)] pub static mut E: u64 = 0;
+#[unsafe(link_section="__TEXT, __space, regular, pure_instructions + none + no_dead_strip+")]
+#[unsafe(no_mangle)] pub extern "C" fn f(x: u64) -> u64 { x }
+#[unsafe(no_mangle)] pub extern "C" fn a() -> *mut u64 { &raw mut A }
+#[unsafe(no_mangle)] pub extern "C" fn b() -> *mut u64 { &raw mut B }
+"""
+    obj = check(name, ("mach64", cpu, 1), source=shorthand)
+    code = obj.index(b"__space".ljust(16, b"\0") + b"__TEXT\0")
+    attrs, = struct.unpack_from("<I", obj, code + 64)
+    assert attrs & 0x90000000 == 0x90000000, name
+    for label, kind in ((b"__thread_data", 17), (b"__thread_bss", 18), (b"__bss", 1),
+                        (b"__common", 1), (b"__other", 1)):
+        start = obj.index(label.ljust(16, b"\0") + b"__DATA\0")
+        length, data = struct.unpack_from("<QI", obj, start + 40)
+        assert obj[start + 64] == kind and length == 8, (name, label)
+        assert (data != 0) == (kind == 17), (name, label)
+    check(name, b"requires thread_local_regular", source=shorthand.replace(
+        b"__DATA,__thread_data", b"__DATA,__thread_data,regular"))
+    check(name, b"nonzero initializer", source=shorthand.replace(b"B: u64 = 0", b"B: u64 = 4"))
+
+
+    # A regular pointer in __mod_init_func would never run as a
+    # constructor. Keep the relocation and the loader's section kind.
+    entries = zero_base + b"""
+extern "C" fn hook() {}
+#[unsafe(no_mangle)] #[unsafe(link_section="__DATA,__mod_init_func")]
+pub static mut INIT: extern "C" fn() = hook;
+#[unsafe(no_mangle)] #[unsafe(link_section="__DATA,__mod_term_func")]
+pub static mut TERM: extern "C" fn() = hook;
+#[unsafe(no_mangle)] #[unsafe(link_section="__DATA,__thread_init")]
+pub static mut TLS_INIT: extern "C" fn() = hook;
+#[unsafe(no_mangle)] #[unsafe(link_section="__TEXT,__literal8")]
+pub static mut CONSTANT: u64 = 42;
+"""
+    obj = check(name, ("mach64", cpu, 1), source=entries)
+    for label, kind in ((b"__mod_init_func", 9), (b"__mod_term_func", 10), (b"__thread_init", 21)):
+        start = obj.index(label.ljust(16, b"\0") + b"__DATA\0")
+        relocations, flags = struct.unpack_from("<II", obj, start + 60)
+        assert flags & 255 == kind and relocations == 1, (name, label)
+    start = obj.index(b"__literal8".ljust(16, b"\0") + b"__TEXT\0")
+    assert obj[start + 64] == 4, name
+    check(name, b"requires mod_init_funcs", source=entries.replace(
+        b"__DATA,__mod_init_func", b"__DATA,__mod_init_func,regular"))
+
 
 def check_cfg(target, required, forbidden, *flags):
     result = subprocess.run([compiler, f"-Zcodegen-backend={backend}", "--target", target,

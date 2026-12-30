@@ -13,14 +13,23 @@ BASE = b"#![feature(thread_local)]\n" + runpy.run_path(str(Path(__file__).with_n
 #[lang="drop_glue"] unsafe fn drop_glue<T: PointeeSized>(_: &mut T) {}
 """
 CLIENT = BASE + b"""
-#[thread_local] static mut A: u64 = 7;
-#[thread_local] static mut B: u64 = 0;
+#[thread_local] #[unsafe(link_section="__DATA,__thread_data")] static mut A: u64 = 7;
+#[thread_local] #[unsafe(link_section="__DATA,__thread_bss")] static mut B: u64 = 0;
 unsafe extern "C" { #[thread_local] static mut FOREIGN: u64; }
 #[unsafe(no_mangle)] pub extern "C" fn addr_a() -> *mut u64 { &raw mut A }
 #[unsafe(no_mangle)] pub extern "C" fn addr_b() -> *mut u64 { &raw mut B }
 #[unsafe(no_mangle)] pub extern "C" fn imported() -> *mut u64 { &raw mut FOREIGN }
 """
 PROVIDER = BASE.replace(b"rustle_identity", b"provider_identity") + b"""
+extern "C" fn init() -> u64 { 11 }
+extern "C" fn term() -> u64 { 22 }
+extern "C" fn tls_init() -> u64 { 33 }
+#[unsafe(no_mangle)] #[unsafe(link_section="__DATA,__mod_init_func")]
+pub static mut INIT: extern "C" fn() -> u64 = init;
+#[unsafe(no_mangle)] #[unsafe(link_section="__DATA,__mod_term_func")]
+pub static mut TERM: extern "C" fn() -> u64 = term;
+#[unsafe(no_mangle)] #[unsafe(link_section="__DATA,__thread_init")]
+pub static mut TLS_INIT: extern "C" fn() -> u64 = tls_init;
 #[thread_local] #[unsafe(no_mangle)] pub static mut FOREIGN: u64 = 9;
 #[unsafe(no_mangle)] pub extern "C" fn _tlv_bootstrap(ptr: *mut u64) -> *mut u64 { ptr }
 """
@@ -30,7 +39,7 @@ def run(obj, arm):
     cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM) if arm else Uc(UC_ARCH_X86, UC_MODE_64)
     slide, stop, stack = 0x10000, 0x60000, 0x70000
     cpu.mem_map(slide, 0x100000)
-    symbols, tls = {}, {}
+    symbols, tls, hooks = {}, {}, {}
     count, = struct.unpack_from("<I", obj, 16)
     pos = 32
     for _ in range(count):
@@ -46,6 +55,9 @@ def run(obj, arm):
                 flags, = struct.unpack_from("<I", obj, at + 64)
                 if (flags & 255) in (17, 18, 19):
                     tls[flags & 255] = addr, length
+                elif (flags & 255) in (9, 10, 21):
+                    assert length == 8
+                    hooks[flags & 255], = struct.unpack("<Q", cpu.mem_read(slide + addr, 8))
         elif kind == 2:
             table, nsyms, strings = struct.unpack_from("<III", obj, pos + 8)
             for i in range(nsyms):
@@ -70,16 +82,25 @@ def run(obj, arm):
 
     sp, pc, result = ((a64.UC_ARM64_REG_SP, a64.UC_ARM64_REG_PC, a64.UC_ARM64_REG_X0)
                       if arm else (x64.UC_X86_REG_RSP, x64.UC_X86_REG_RIP, x64.UC_X86_REG_RAX))
-    # The identity resolver returns the descriptor passed by each caller.
-    for func, initial in ((b"_addr_a", 7), (b"_addr_b", 0), (b"_imported", 9)):
+
+    def invoke(address):
         cpu.reg_write(sp, stack if arm else stack - 8)
         if arm:
             cpu.reg_write(a64.UC_ARM64_REG_LR, stop)
         else:
             cpu.mem_write(stack - 8, struct.pack("<Q", stop))
-        cpu.emu_start(slide + symbols[func], stop, count=200)
+        cpu.emu_start(slide + address, stop, count=200)
         assert cpu.reg_read(pc) == stop and cpu.reg_read(sp) == stack
-        desc = cpu.reg_read(result)
+        return cpu.reg_read(result)
+
+    # Rebase each constructor, terminator and per-thread initializer
+    # pointer and check the function selected by the loader's section type.
+    for kind, expected in ((9, 11), (10, 22), (21, 33)):
+        assert invoke(hooks[kind]) == expected
+
+    # The identity resolver returns the descriptor passed by each caller.
+    for func, initial in ((b"_addr_a", 7), (b"_addr_b", 0), (b"_imported", 9)):
+        desc = invoke(symbols[func])
         assert cpu.mem_read(slide + start + offsets[desc], 8) == struct.pack("<Q", initial)
         if func == b"_imported":
             assert desc == slide + symbols[b"_FOREIGN"]

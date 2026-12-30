@@ -719,6 +719,15 @@ replace(f, anchor, """                section.to_string().into_bytes(),
                 if matches!(init, Init::Zeros { .. }) && self.object.format() == BinaryFormat::MachO {
                     SectionKind::UninitializedData
                 } else if decl.writable {""")
+# Match the Mach-O assembler's whitespace handling before looking up
+# segment names, section types and attributes. ELF/COFF names stay raw.
+replace(f, "let mut parts = section.split(',');", "let mut parts = section.split(',').map(str::trim);")
+replace(f, "for attr in section_attributes.split('+') {",
+        """for attr in section_attributes.split('+').map(str::trim) {
+                    // The assembler accepts "none" and empty attributes.
+                    if matches!(attr, "" | "none") {
+                        continue;
+                    }""")
 # Zero-fill sections start with S_ZEROFILL and must retain the more
 # specific requested S_THREAD_LOCAL_ZEROFILL flag on TLS templates.
 flags = "*flags" if obj["version"] == "0.135.0" else "flags.0"
@@ -750,7 +759,7 @@ impl ObjectModule {
         } else {
             let (segment, section, attrs) = parse_section(name, format)?;
             if section.is_empty() || (format == BinaryFormat::MachO
-                && (segment.is_empty() || !matches!(name.split(',').nth(2), None | Some("regular" | "coalesced"))))
+                && (segment.is_empty() || !matches!(name.split(',').nth(2).map(str::trim), None | Some("regular" | "coalesced"))))
             {
                 return Err(anyhow!("unsupported executable section: {name}"));
             }

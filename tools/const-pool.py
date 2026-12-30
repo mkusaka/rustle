@@ -89,9 +89,44 @@ change("constant.rs", "        data.define(bytes.into_boxed_slice());", """
                 target_lexicon::BinaryFormat::Coff => name == ".bss",
                 target_lexicon::BinaryFormat::Elf =>
                     matches!(name, ".bss" | ".tbss") || name.starts_with(".bss.") || name.starts_with(".tbss."),
-                target_lexicon::BinaryFormat::Macho => matches!(
-                    name.split(',').nth(2), Some("zerofill" | "thread_local_zerofill")
-                ),
+                target_lexicon::BinaryFormat::Macho => {
+                    // Mach-O infers the kind of canonical sections even
+                    // when link_section supplies only the two names.
+                    let mut parts = name.split(',').map(str::trim);
+                    let canonical = match (parts.next(), parts.next()) {
+                        (Some("__DATA"), Some("__mod_init_func")) => Some(("mod_init_funcs", false)),
+                        (Some("__DATA"), Some("__mod_term_func")) => Some(("mod_term_funcs", false)),
+                        (Some("__DATA"), Some("__thread_init")) => Some(("thread_local_init_function_pointers", false)),
+                        (Some("__DATA"), Some("__thread_vars")) => Some(("thread_local_variables", false)),
+                        (Some("__TEXT"), Some("__cstring")) => Some(("cstring_literals", false)),
+                        (Some("__TEXT"), Some("__literal4")) => Some(("4byte_literals", false)),
+                        (Some("__TEXT"), Some("__literal8")) => Some(("8byte_literals", false)),
+                        (Some("__TEXT"), Some("__literal16")) => Some(("16byte_literals", false)),
+                        (Some("__DATA"), Some("__thread_data")) => Some(("thread_local_regular", false)),
+                        (Some("__DATA"), Some("__thread_bss")) => Some(("thread_local_zerofill", true)),
+                        (Some("__DATA"), Some("__bss" | "__common")) => Some(("zerofill", true)),
+                        _ => None,
+                    };
+                    let kind = parts.next();
+                    if let Some((expected, zero_fill)) = canonical {
+                        if kind.is_some_and(|actual| actual != expected) {
+                            tcx.dcx().fatal(format!("Mach-O section {name} requires {expected}"));
+                        }
+                        if parts.next().is_none()
+                            && matches!(expected, "thread_local_regular" | "thread_local_zerofill")
+                            && matches!(todo_item, TodoItem::Static(id) if tcx.is_thread_local_static(id))
+                        {
+                            // Share the native section with unnamed TLS
+                            // instead of emitting another section of that name.
+                            data.custom_section = None;
+                        } else if kind.is_none() {
+                            data.set_custom_section(&format!("{name},{expected}"));
+                        }
+                        zero_fill
+                    } else {
+                        matches!(kind, Some("zerofill" | "thread_local_zerofill"))
+                    }
+                }
                 _ => false,
             }
         });
