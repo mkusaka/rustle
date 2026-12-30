@@ -116,8 +116,10 @@ each object to a C harness with GCC's libtsan. It checks 8/16/32/64-bit
 loads, stores, exchanges, successful and failed comparisons, bitwise
 and arithmetic updates, signed and unsigned min/max at O0 and O3.
 Min/max use a compare-exchange loop, including when the value stays
-unchanged. The probe also executes both fence kinds. It does not
-validate ordering under contention, volatile accesses or pointer atomics.
+unchanged. The probe also exercises pointer offsets, exchange, both
+fence kinds and four pthreads performing 4,096 contended increments
+and min/max updates. It checks the final totals and extrema. Ordering
+under weak memory models and volatile accesses remain unverified.
 
 The same target also accepts an AOT executable with panic=abort,
 `-Zexternal-clangrt` and

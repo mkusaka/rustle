@@ -56,6 +56,51 @@ pub unsafe extern "C" fn probeBITS(p: *mut uBITS, out: *mut uBITS) {
     }
 """.replace("BITS", str(width))
 
+source += """
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pointer(slot: *mut *mut u8, base: *mut u8, out: *mut *mut u8) {
+    unsafe {
+        atomic_store::<_, { Release }, false>(slot, base);
+        *out = atomic_xadd::<_, _, { Relaxed }>(slot, 3usize);
+        *out.wrapping_add(1) = atomic_xsub::<_, _, { Acquire }>(slot, 1usize);
+        *out.wrapping_add(2) = atomic_xchg::<_, { AcqRel }>(slot, base);
+        *out.wrapping_add(3) = atomic_load::<_, { SeqCst }, false>(slot);
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn update(cell: *mut u64, n: u64) {
+    unsafe {
+        atomic_xadd::<_, _, { Relaxed }>(cell, 1u64);
+        atomic_umax::<_, { AcqRel }>(cell.wrapping_add(1), n);
+        atomic_umin::<_, { Release }>(cell.wrapping_add(2), n);
+    }
+}
+"""
+driver += """
+#include <pthread.h>
+extern void pointer(uint8_t **, uint8_t *, uint8_t **);
+extern void update(uint64_t *, uint64_t);
+static uint64_t words[] = {0, 0, UINT64_MAX};
+static void *worker(void *arg) {
+    uint64_t start = *(uint64_t *)arg;
+    for (unsigned i = 0; i < 1024; ++i) update(words, start + i);
+    return 0;
+}
+"""
+calls += """
+    uint8_t buf[4], *slot = 0, *history[4] = {0};
+    pointer(&slot, buf, history);
+    if (slot != buf || history[0] != buf || history[1] != buf + 3 ||
+        history[2] != buf + 2 || history[3] != buf) return 19;
+    pthread_t threads[4];
+    uint64_t bases[] = {1024, 0, 3072, 2048};
+    for (int i = 0; i < 4; ++i)
+        if (pthread_create(&threads[i], 0, worker, &bases[i])) return 20;
+    for (int i = 0; i < 4; ++i)
+        if (pthread_join(threads[i], 0)) return 21;
+    if (words[0] != 4096 || words[1] != 4095 || words[2] != 0) return 22;
+"""
+
 with tempfile.TemporaryDirectory() as tmp:
     Path(tmp, "driver.c").write_text(driver + "int main(void) {" + calls + "return 0;}\n")
     for engine in ("llvm", backend):
@@ -70,7 +115,7 @@ with tempfile.TemporaryDirectory() as tmp:
             for width in (8, 16, 32, 64):
                 for op in ("store", "load", "exchange", "fetch_add", "compare_exchange_val"):
                     assert f"__tsan_atomic{width}_{op}".encode() in symbols, (width, op)
-            subprocess.run(["gcc", "-fno-pie", "-no-pie", "-fsanitize=thread",
+            subprocess.run(["gcc", "-fno-pie", "-no-pie", "-fsanitize=thread", "-pthread",
                             "probe.o", "driver.c", "-o", "probe"], cwd=tmp, check=True, timeout=60)
             subprocess.run(["./probe"], cwd=tmp, check=True, timeout=30)
             print("LLVM" if engine == "llvm" else "Rustle", opt, "passed")
