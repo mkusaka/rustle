@@ -34,7 +34,7 @@ cargo [+toolchain] rustle rustc [Cargo arguments] [-- rustc arguments] (Cranelif
 cargo [+toolchain] rustle rustdoc [Cargo arguments] [-- rustdoc arguments] (Cranelift only)
 cargo [+toolchain] rustle test [Cargo arguments] [-- libtest arguments]
 cargo [+toolchain] rustle bench [Cargo arguments] [-- benchmark arguments] (Cranelift only)
-cargo [+toolchain] rustle nextest run [nextest arguments] (Cranelift only)
+cargo [+toolchain] rustle nextest (run|list) [nextest arguments] (Cranelift only)
 cargo [+toolchain] rustle watch [--run | --run-tests] [Cargo arguments]
 cargo [+toolchain] rustle (metadata|locate-project|tree|pkgid|vendor|fetch|generate-lockfile) [Cargo arguments]
 cargo [+toolchain] rustle (info|config|read-manifest|verify-project) [Cargo arguments]
@@ -1506,7 +1506,7 @@ def plan(command, args, env, watch_inputs=None):
                                    "report", "bench", "fix", "install", "package", "clippy", "nextest", "watch")
                 or env.get("RUSTLE_MODE") == "daemon" or env.get("RUSTLE_CLIF_ONLY") == "0"):
             raise Error("Cross-compilation requires a oneshot Cranelift-only build, check, run, test, "
-                        "bench, fix, install, package, clippy, nextest run, non-resident watch, doc, rustdoc, report or rustc")
+                        "bench, fix, install, package, clippy, nextest run/list, non-resident watch, doc, rustdoc, report or rustc")
         requested = env["RUSTLE_ENGINE"] = "cranelift"
         env.setdefault("RUSTLE_CLIF_ONLY", "1")
         env.pop("RUSTLE_MIR_ADAPTER", None)
@@ -1524,8 +1524,8 @@ def plan(command, args, env, watch_inputs=None):
     if command in ("bench", "check", "fix", "clippy", "doc", "install", "package", "rustc", "rustdoc") and requested != "cranelift":
         raise Error(f"use RUSTLE_ENGINE=cranelift with cargo rustle {command}")
     if nextest:
-        if requested != "cranelift" or flags[:1] != ["run"]:
-            raise Error("use RUSTLE_ENGINE=cranelift with cargo rustle nextest run")
+        if requested != "cranelift" or flags[:1] not in (["run"], ["list"]):
+            raise Error("use RUSTLE_ENGINE=cranelift with cargo rustle nextest run or list")
         if any(arg.partition("=")[0] in (
                 "--archive-file", "--binaries-metadata", "--cargo-metadata",
                 "--workspace-remap", "--target-dir-remap", "--build-dir-remap") for arg in flags):

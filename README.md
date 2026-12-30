@@ -52,7 +52,7 @@ python3 tools/verify-cranelift.py --portable target/portable --fetch --compare
 The optional `--compare` flag also runs a separate LLVM control outside the audit and compares test names and outcomes. The audit checks test counts, input files, compiler trace records and glibc loader events across Cargo's process tree. It fails if it observes libLLVM or libclang in a portable run. It cannot detect arbitrary statically linked code. The [feature example](examples/features) covers a build script, a procedural macro, rustdoc, libtest, panic recovery, SIMD, assembly, threads, async and C calls.
 
 The portable CLI also supports `check --all-targets`, `bench`, `doc`,
-`rustdoc`, `rustc` and `nextest run`. See the [Cargo commands](docs/cranelift-cli.md)
+`rustdoc`, `rustc`, `nextest list` and `nextest run`. See the [Cargo commands](docs/cranelift-cli.md)
 for supported options. The [standard library comparison](docs/sysroot.md)
 checks the pinned upstream test targets against stock rustc. Each run
 uses the selected compiler for the entire Cargo project, including host tools.

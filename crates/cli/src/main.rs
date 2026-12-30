@@ -9,7 +9,9 @@ mod watch;
 
 use std::{
     collections::hash_map::DefaultHasher,
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     hash::{Hash, Hasher},
     io,
     os::unix::{fs::MetadataExt, process::CommandExt},
@@ -1014,14 +1016,15 @@ fn base_dir(
 
 // cargo run gives the binary everything from its first positional
 // argument onward. Skip values of Cargo options, including short clusters.
-fn run_argument_start(args: &[String]) -> usize {
+fn run_argument_start(args: &[OsString]) -> usize {
     let mut iter = args.iter().enumerate();
     while let Some((index, arg)) = iter.next() {
-        if arg == "-" || !arg.starts_with('-') {
+        if arg == "-" || !arg.as_encoded_bytes().starts_with(b"-") {
             return index;
         }
+        let Some(arg) = arg.to_str() else { continue };
         if matches!(
-            arg.as_str(),
+            arg,
             "--bin"
                 | "--example"
                 | "--package"
@@ -1046,7 +1049,19 @@ fn run_argument_start(args: &[String]) -> usize {
     args.len()
 }
 
-fn run(root: &Path, args: &[String]) -> Result<()> {
+// Validate only arguments Rustle interprets. Cargo run accepts arbitrary
+// Unix bytes in arguments passed through to the executable.
+fn utf8_args(args: &[OsString]) -> Result<Vec<String>> {
+    args.iter()
+        .map(|arg| {
+            arg.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "invalid UTF-8 in command arguments".into())
+        })
+        .collect()
+}
+
+fn run(root: &Path, args: &[OsString]) -> Result<()> {
     let fallback = || {
         Command::new(root.join("bin/rustle-cli.py"))
             .args(args)
@@ -1055,7 +1070,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     let external = args.first().is_some_and(|a| a == "rustle");
     let command = &args[usize::from(external)..];
     // Resolve Cargo's built-in aliases before applying command-specific checks.
-    let action = match command.first().map(String::as_str) {
+    let action = match command.first().and_then(|arg| arg.to_str()) {
         // Workspace queries and project edits use Cargo's unmodified view of the project.
         // Keep this list limited to built-ins that do not compile targets.
         Some(
@@ -1097,6 +1112,8 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         }
     }
     let (flags, tail) = command.split_at(split);
+    let flags = utf8_args(flags)?;
+    let flags = flags.as_slice();
     // Consult only Cargo options. The executable may have its own --help.
     if flags
         .iter()
@@ -1182,7 +1199,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
             || var("RUSTLE_CLIF_ONLY") == "0")
     {
         return Err(
-                "Cross-compilation requires a oneshot Cranelift-only build, check, run, test, bench, fix, package, clippy, nextest run, non-resident watch, doc, rustdoc, report or rustc".into(),
+                "Cross-compilation requires a oneshot Cranelift-only build, check, run, test, bench, fix, package, clippy, nextest run/list, non-resident watch, doc, rustdoc, report or rustc".into(),
             );
     }
     let mut probe = None;
@@ -1221,8 +1238,8 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         return Err(format!("use RUSTLE_ENGINE=cranelift with cargo rustle {action}").into());
     }
     if nextest {
-        if !clif || flags.get(1).map(String::as_str) != Some("run") {
-            return Err("use RUSTLE_ENGINE=cranelift with cargo rustle nextest run".into());
+        if !clif || !matches!(flags.get(1).map(String::as_str), Some("run" | "list")) {
+            return Err("use RUSTLE_ENGINE=cranelift with cargo rustle nextest run or list".into());
         }
         // Reuse options can supply test executables built outside Rustle.
         if flags.iter().any(|arg| {
@@ -1522,7 +1539,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
             .find(|(key, _)| *key == "RUSTLE_CLIF_VERSION")
             .and_then(|(_, value)| value?.to_str())
             .unwrap_or(&version);
-        cranelift::check_flags(extra, false, selected)?;
+        cranelift::check_flags(&utf8_args(extra)?, false, selected)?;
     }
     // Cargo keeps workspace-level reports outside the target triple
     // directories. Isolate each target combination from host reports.
@@ -1837,8 +1854,9 @@ fn launch() -> Result<()> {
     if let Some(result) = rustle_transport::mixed::dispatch() {
         return result.map_err(Into::into);
     }
-    let args = env::args().skip(1).collect::<Vec<_>>();
+    let args = env::args_os().skip(1).collect::<Vec<_>>();
     if var("RUSTLE_WRAPPING") == "1" && args.first().is_some_and(|a| a != "rustle") {
+        let args = utf8_args(&args)?;
         return wrapper(&args[0], &args[1..]);
     }
     run(&launcher_root()?, &args)
@@ -2040,9 +2058,12 @@ mod tests {
                 "host-tuple",
             ],
         ] {
-            let mut args = prefix.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let mut args = prefix
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>();
             assert_eq!(super::run_argument_start(&args), prefix.len());
-            args.extend(["-", "--target", "app"].map(str::to_owned));
+            args.extend(["-", "--target", "app"].map(std::ffi::OsString::from));
             assert_eq!(super::run_argument_start(&args), prefix.len());
         }
     }

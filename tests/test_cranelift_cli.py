@@ -1810,6 +1810,22 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                     self.assertEqual(result.stdout.splitlines(), expected)
         self.assertFalse((self.root / "app-dir").exists())
 
+    def test_unix_argument_bytes(self):
+        self.require_clif()
+        (self.root / "src/main.rs").write_text(
+            'fn main() { for arg in std::env::args_os().skip(1) { println!("{:?}", arg.as_encoded_bytes()); } }')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_PYTHON=item)
+                for args in ((b"\xff",), ("--", b"\xff")):
+                    result = self.invoke("run", *args, **env)
+                    self.assertEqual(result.stdout.strip(), "[255]")
+                for action in ("test", "bench"):
+                    invalid = self.invoke(action, "--", b"\xff", ok=False, **env)
+                    self.assertGreater(invalid.returncode, 0)
+                    self.assertIn("invalid UTF-8", invalid.stderr)
+                    self.assertNotIn("panicked", invalid.stderr)
+
     def test_workspace_selection_and_command_aliases(self):
         self.require_clif()
         (self.root / "src/main.rs").unlink()

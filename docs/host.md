@@ -369,7 +369,7 @@ x86-64 with AVX2 and SSE4.2.
 ## Cross-compile to AArch64 Linux
 
 On a Linux x86-64 GNU host, use an explicit `--target aarch64-unknown-linux-gnu`
-with `check`, `build`, `rustc`, `run`, `test`, `bench`, `fix`, `clippy`, `package`, `nextest run`, non-resident `watch`, `doc` or `rustdoc`. The launcher uses Cranelift
+with `check`, `build`, `rustc`, `run`, `test`, `bench`, `fix`, `clippy`, `package`, `nextest list`, `nextest run`, non-resident `watch`, `doc` or `rustdoc`. The launcher uses Cranelift
 in oneshot mode for this target. Host build scripts and procedural macros
 stay on x86-64. Target executables link with `aarch64-linux-gnu-gcc` and
 GNU ld.bfd. Configure a Cargo runner to execute binaries, tests and doctests.

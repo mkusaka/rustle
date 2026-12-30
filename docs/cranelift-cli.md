@@ -125,7 +125,7 @@ for `catch_unwind` and cleanup during panic.
 | XRay sleds | [Forced entry, return and tail events](#xray-entry-sleds) with a matching x86-64 GNU/Linux host |
 | LLVM coverage, LLVM profiles, other XRay modes and other sanitizers | Rejected to avoid silently omitting instrumentation |
 | Other compiler backends, custom linker selection or direct `--sysroot` flags | Rejected. Use `RUSTLE_SYSROOT` for a matching Rustle sysroot. |
-| Watch, nextest run, optional Rattle daemon | Supported with the native CLI |
+| Watch, nextest run and list, optional Rattle daemon | Supported with the native CLI |
 | Cargo configuration files | The native CLI reads the target directory through Cargo metadata. Cargo applies `rustflags` and the compiler wrapper validates the resulting arguments. |
 | Inline Cargo `--config` | [Scalar build, network and profile settings](#cargo-profiles-and-targets) |
 | Ohm MIR bridge | Unsupported |
@@ -779,6 +779,17 @@ also supports a local array initialized by a constant repeat (1–128 values),
 fixed-index arithmetic including constant-exponent `powi`, and an
 `iter().sum()` stored in the output.
 
+A width-one wrapper for a function returning `()` with no inputs or
+only `Const` arguments of type `f32` or `f64` calls the original function
+once. Forward and reverse modes both preserve the primal side effects,
+without additional seed or shadow arguments.
+
+For acyclic scalar functions, unused unit and zero-sized struct or tuple
+arguments without destructors may be marked `Const`. Pass each marker in
+its original position without a tangent or shadow. In particular,
+`fn f(_: (), x: &mut f64) {}` with forward activities `Const, Dual`
+leaves both the scalar and its tangent unchanged.
+
 A float comparison in the differentiated function can select an `if` arm.
 Each arm runs its own derivative, following Rust's comparison semantics at
 ties and for NaN. For example, `if x >= y { x } else { y }` routes the
@@ -1252,6 +1263,7 @@ With the portable host activated, use these commands in a trusted project.
 ```bash
 cargo rustle watch --run --offline
 RUSTLE_RESIDENT=1 cargo rustle watch --run --offline
+cargo rustle nextest list --locked --lib --message-format json
 cargo rustle nextest run --locked --lib
 ```
 
@@ -1261,10 +1273,11 @@ invocation. This needs the native CLI and the matching `rustle-rustc`
 executable included by the portable builder. Dependencies and build scripts
 use regular compiler processes. By default each rebuild links through Cargo.
 
-Install `cargo-nextest` on PATH for the third command. Use `--cargo-profile`
+Install `cargo-nextest` on PATH for the last two commands. Use `--cargo-profile`
 for a Cargo build profile and `--profile` for a nextest runner profile.
-Only `nextest run` is supported. Rustle rejects imported binary metadata
-and archived builds because it cannot verify their code generator.
+Both `nextest list` and `nextest run` build the test binaries under Rustle.
+Rustle rejects imported binary metadata and archived builds because it
+cannot verify their code generator.
 
 On an x86-64 GNU/Linux host, nextest uses Cargo's target runner to list and
 run AArch64 or RV64 tests. Install the corresponding cross tools and target

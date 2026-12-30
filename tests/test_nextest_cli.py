@@ -61,6 +61,9 @@ fn main() {
         for item in ("0", "1"):
             for args, reason in (
                 (("archive",), "nextest run"),
+                (("list", "--archive-file=other.tar.zst"), "reuse options"),
+                (("list", "--binaries-metadata", "other.json"), "reuse options"),
+                (("list", "--cargo-metadata=other.json"), "reuse options"),
                 (("run", "--archive-file=other.tar.zst"), "reuse options"),
                 (("run", "--target=aarch64-unknown-linux-gnu", "--archive-file=other.tar.zst"), "reuse options"),
                 (("run", "--target", "riscv64gc-unknown-linux-gnu", "--binaries-metadata=other.json"),
@@ -111,6 +114,24 @@ fn main() {
                 self.assertEqual(result.returncode, 0, "nextest failed" if os.getenv("CI") else result.stderr)
                 self.assertIn("3 passed", result.stderr)
                 self.assertIn("1 skipped", result.stderr)
+
+    @unittest.skipUnless(shutil.which("cargo-nextest"), "install cargo-nextest")
+    def test_list_isolated_test_binaries(self):
+        self.require_clif()
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                out = self.cwd / f"list-{item}"
+                result = self.invoke(item, "list", "--offline", "--workspace", "--lib",
+                                     "--target-dir", out.name, "--cargo-profile=fast", "--message-format=json")
+                self.assertEqual(result.returncode, 0, "nextest list failed" if os.getenv("CI") else result.stderr)
+                report = json.loads(result.stdout)
+                self.assertEqual(report["test-count"], 3)
+                self.assertEqual(set(report["rust-suites"]["runner"]["testcases"]),
+                                 {"selected_profile", "expected_panic", "excluded"})
+                self.assertTrue(Path(report["rust-build-meta"]["target-directory"]).is_relative_to(out / "rustle"))
+                traces = [json.loads(line[8:]) for line in result.stderr.splitlines()
+                          if line.startswith("rustle: {")]
+                self.assertTrue(traces and all(t["backend"] == "cranelift" and not t["llvm"] for t in traces))
 
     @unittest.skipUnless(shutil.which("cargo-nextest"), "install cargo-nextest")
     def test_run_filters_profiles_and_failure(self):
