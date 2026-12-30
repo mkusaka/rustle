@@ -104,3 +104,21 @@ the standalone object produced by `--emit=obj,link`. It uses the AArch64
 GNU assembler, objcopy and linker, then executes the result with QEMU.
 See [the host setup](host.md#build-the-cranelift-plugin-on-an-aarch64-host)
 for the native plugin check.
+
+## RV64 GNU/Linux checks
+
+The RV64 Linux wrapper for `options(may_unwind)` uses a 208-byte frame.
+It saves the return address, s0 through s11 and fs0 through fs11.
+The canonical frame address stays in s0 across the user template.
+This path requires the D extension on the RV64GC GNU or musl target.
+The GNU test exercises normal returns, Rust cleanup during unwinding
+and a non-returning call. It clobbers integer and floating-point registers.
+
+```sh
+for opt in 0 3; do
+    rustc --target riscv64gc-unknown-linux-gnu -Clinker=riscv64-linux-gnu-gcc \
+        -Clink-arg=-fuse-ld=bfd -Copt-level="$opt" -Zcodegen-backend="$plugin" \
+        tools/test-asm-unwind.rs -o probe
+    qemu-riscv64 -L /usr/riscv64-linux-gnu ./probe
+done
+```

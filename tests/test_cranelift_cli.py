@@ -23,6 +23,18 @@ class WorkspaceSelection(unittest.TestCase):
         for args in (["-Z", "other", "bindeps"], ["-pZbindeps"], ["-Zbindeps=no"]):
             self.assertFalse(enabled(args, "bindeps"))
 
+    def test_native_archive_flags(self):
+        allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
+        for flags in ("['-Lnative=/tmp/native libs','-ldylib=probe']",
+                      "['-Lnative=/tmp/native libs','-lstatic=probe']",
+                      "['-L','native=/tmp/native libs','-l','static=probe']"):
+            self.assertTrue(allowed("build.rustflags=" + flags))
+            self.assertFalse(allowed("build.rustdocflags=" + flags))
+        for flag in ("-L", "-Lnative=relative", "-Ldependency=/tmp", "-L@args", "-l", "-lstatic=",
+                     "-lstatic=-other", "-lstatic=../probe", "-ldylib=../probe", "-ldylib=@other",
+                     "-lstatic:+whole-archive=probe", "-l@args"):
+            self.assertFalse(allowed(f"build.rustflags=['{flag}']"))
+
     def test_checksum_freshness_inputs(self):
         cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
         allowed = cli["inline_config_allowed"]
@@ -812,6 +824,34 @@ class CraneliftCLI(unittest.TestCase):
                                     for line in result.stderr.splitlines()))
                 bad = self.invoke("check", "--config", "host.unknown.linker='gcc'", ok=False, RUSTLE_PYTHON=item)
                 self.assertIn("unsupported inline --config", bad.stderr)
+
+    def test_native_libraries_without_build_script(self):
+        self.require_clif()
+        cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
+        target = self.env.get("CARGO_BUILD_TARGET", cli["TARGET"])
+        gcc = cli["CROSS_LINKERS"].get(target, "gcc")
+        ar = gcc.removesuffix("gcc") + "ar"
+        native = self.root / "native libs"
+        native.mkdir()
+        (native / "value.c").write_text("unsigned value(void) { return RESULT; }")
+        subprocess.run([gcc, "-DRESULT=42", "-c", "value.c", "-o", "value.o"], cwd=native, env=self.env, check=True)
+        subprocess.run([gcc, "-DRESULT=43", "-shared", "-fPIC", "value.c", "-o", "libprobe.so"],
+                       cwd=native, env=self.env, check=True)
+        self.env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(native), self.env.get("LD_LIBRARY_PATH"))))
+        subprocess.run([ar, "rcs", "libprobe.a", "value.o"], cwd=native, env=self.env, check=True)
+        (self.root / "src/main.rs").write_text(
+            'extern "C" { fn value() -> u32; } fn main() { println!("{}", unsafe { value() }); }')
+        key = f"target.{target}.rustflags="
+        (self.root / "archive.toml").write_text(key + json.dumps([f"-Lnative={native}", "-lstatic=probe"]))
+        inline = key + json.dumps(["-L", f"native={native}", "-l", "static=probe"])
+        for item, setting in (("0", "archive.toml"), ("1", inline)):
+            with self.subTest(python=item):
+                result = self.invoke("run", "--config", setting, "--target-dir", "out-" + item, RUSTLE_PYTHON=item)
+                self.assertEqual(result.stdout.strip(), "42")
+                # Same name and cache, but changing the library kind must relink.
+                shared = key + json.dumps([f"-Lnative={native}", "-ldylib=probe"])
+                result = self.invoke("run", "--config", shared, "--target-dir", "out-" + item, RUSTLE_PYTHON=item)
+                self.assertEqual(result.stdout.strip(), "43")
 
     def test_gnu_build_script_tools(self):
         self.require_clif()

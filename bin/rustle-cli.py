@@ -369,7 +369,7 @@ def allowed_flags(value, *, rustdoc=False, allow_panic=False):
                                "--show-type-layout", "--generate-link-to-definition", "--enable-index-page",
                                "--no-run", "--no-capture", "-Zunstable-options"):
             continue
-        if len(word) > 2 and word[:2] in ("-A", "-W", "-D", "-F", "-C"):
+        if len(word) > 2 and word[:2] in ("-A", "-W", "-D", "-F", "-C", "-L", "-l"):
             option, arg = word[:2], word[2:]
         else:
             option, equals, arg = word.partition("=")
@@ -379,6 +379,12 @@ def allowed_flags(value, *, rustdoc=False, allow_panic=False):
             return False
         if option in ("-C", "--codegen"):
             if not allowed_codegen_option(arg, allow_panic):
+                return False
+        elif option == "-L":
+            if rustdoc or not arg.startswith("native=/"):
+                return False
+        elif option == "-l":
+            if rustdoc or not re.fullmatch(r"(?:static|dylib)=[A-Za-z0-9_][A-Za-z0-9_-]*", arg):
                 return False
         elif option == "-Z":
             if not rustdoc or arg != "unstable-options":

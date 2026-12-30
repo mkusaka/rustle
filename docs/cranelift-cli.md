@@ -463,6 +463,19 @@ relocation modes the selected architecture supports. For `-Cstrip`, use
 `none`, `debuginfo` or `symbols`.
 Other codegen options, backend selectors and linker flags remain outside this subset.
 
+To link a prebuilt native archive without a build script, use an absolute
+native search path and a static library name in `rustflags`. For example,
+to link `/opt/aarch64/lib/libprobe.a` use the following target settings.
+
+```toml
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-Lnative=/opt/aarch64/lib", "-lstatic=probe"]
+```
+
+Use `-ldylib=probe` for `libprobe.so`. Make the shared library available to
+the target's runtime loader as well. The `-Lnative` directory controls
+link-time lookup.
+
 For a package declaring `links = "nativeprobe"`, Cargo can skip its build
 script and link a prebuilt native library. For example, pass this file with
 `--config prebuilt.toml` when building for AArch64 Linux.

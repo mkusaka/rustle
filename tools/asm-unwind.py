@@ -1,4 +1,4 @@
-"""Route Linux x86-64 and AArch64 asm unwind edges through Cranelift's normal landing pads."""
+"""Route Linux x86-64, AArch64 and RV64 asm unwind edges through Cranelift's normal landing pads."""
 from pathlib import Path
 import sys
 
@@ -18,8 +18,13 @@ driver = replace(base.read_text(), '''                unwind: _,
                 if options.contains(InlineAsmOptions::MAY_UNWIND) {''', '''                unwind,
             } => {
                 if options.contains(InlineAsmOptions::MAY_UNWIND)
-                    && (!matches!(fx.tcx.sess.target.arch,
+                    && (!(matches!(fx.tcx.sess.target.arch,
                         rustc_target::spec::Arch::X86_64 | rustc_target::spec::Arch::AArch64)
+                        || (fx.tcx.sess.target.arch == rustc_target::spec::Arch::RiscV64
+                            && matches!(fx.tcx.sess.opts.target_triple.to_string().as_str(),
+                                "riscv64gc-unknown-linux-gnu" | "riscv64gc-unknown-linux-musl")
+                            && fx.tcx.asm_target_features(fx.instance.def_id())
+                                .contains(&rustc_span::Symbol::intern("d"))))
                         || fx.tcx.sess.target.os != rustc_target::spec::Os::Linux
                         || fx.cgu_name == rustc_span::sym::dummy_cgu_name
                         || !cfg!(feature = "unwinding"))
@@ -191,6 +196,52 @@ text = replace(text, anchor, r'''                if may_unwind {
                     return;
                 }
 ''' + anchor)
+
+# The lp64d ABI preserves s0..s11 and fs0..fs11. Anchor the CFA to s0
+# because templates may change sp before calling into Rust. The wrapper
+# reserves s1 for its I/O block. Both are unavailable as asm operands.
+anchor = r'                generated_asm.push_str("    addi sp, sp, -16\n");'
+text = replace(text, anchor, r'''                if may_unwind {
+                    generated_asm.push_str(
+                        "    addi sp, sp, -208\n    .cfi_def_cfa_offset 208\n\
+                         sd ra, 200(sp)\n    .cfi_offset 1, -8\n",
+                    );
+                    for (i, reg) in [8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27].into_iter().enumerate() {
+                        let slot = 192 - i * 16;
+                        writeln!(generated_asm, "    sd x{reg}, {slot}(sp)").unwrap();
+                        writeln!(generated_asm, "    .cfi_offset {reg}, -{}", 208 - slot).unwrap();
+                        writeln!(generated_asm, "    fsd f{reg}, {}(sp)", slot - 8).unwrap();
+                        writeln!(generated_asm, "    .cfi_offset {}, -{}", reg + 32, 216 - slot).unwrap();
+                    }
+                    generated_asm.push_str("    addi s0, sp, 208\n    .cfi_def_cfa 8, 0\n    mv s1, a0\n");
+                    return;
+                }
+''' + anchor)
+anchor = r'                generated_asm.push_str("    ld s1, 0(sp)\n");'
+text = replace(text, anchor, r'''                if may_unwind {
+                    generated_asm.push_str("    .cfi_def_cfa 2, 208\n");
+                    for (i, reg) in [8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27].into_iter().enumerate() {
+                        let slot = 192 - i * 16;
+                        writeln!(generated_asm, "    fld f{reg}, {}(sp)", slot - 8).unwrap();
+                        writeln!(generated_asm, "    .cfi_restore {}", reg + 32).unwrap();
+                        writeln!(generated_asm, "    ld x{reg}, {slot}(sp)").unwrap();
+                        writeln!(generated_asm, "    .cfi_restore {reg}").unwrap();
+                    }
+                    generated_asm.push_str(
+                        "    ld ra, 200(sp)\n    .cfi_restore 1\n\
+                         addi sp, sp, 208\n    .cfi_def_cfa_offset 0\n    ret\n",
+                    );
+                    return;
+                }
+''' + anchor)
+for op in ("sd", "ld"):
+    anchor = f'                generated_asm.push_str("    {op} ");\n                reg.emit(generated_asm, InlineAsmArch::RiscV64, None).unwrap();'
+    text = replace(text, anchor, '''                if reg.reg_class() == InlineAsmRegClass::RiscV(RiscVInlineAsmRegClass::freg) {
+                    generated_asm.push_str("    f''' + op + ''' ");
+                } else {
+                    generated_asm.push_str("    ''' + op + ''' ");
+                }
+                reg.emit(generated_asm, InlineAsmArch::RiscV64, None).unwrap();''')
 
 base.write_text(driver)
 inline.write_text(text)

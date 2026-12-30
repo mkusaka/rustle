@@ -133,7 +133,8 @@ fn rustle_va_supported<'tcx>(
                     && (aarch64_hfa_params(&params)
                         || (!tcx.sess.target.is_like_windows
                             && aarch64_half_hfa(tcx, arg, &params, fixed)))
-                    && arg.layout.align.bytes() <= 8)
+                    && (arg.layout.align.bytes() <= 8
+                        || (allow_wide && aarch64_aligned_record(tcx, arg, &params))))
         }
         _ => false,
     }

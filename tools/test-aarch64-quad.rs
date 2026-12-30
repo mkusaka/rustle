@@ -2,7 +2,46 @@
 use std::hint::black_box;
 use std::io::{BufWriter, Write};
 
+// Binary128 holds the exact midpoint of every adjacent pair of finite
+// binary32 or binary64 values. The nearest two binary128 neighbours
+// distinguish a direct narrowing from one through an intermediate format.
+fn boundaries() {
+    macro_rules! check {
+        ($float:ty, $bits:ty, $frac:expr) => {{
+            let one: $bits = 1 << $frac;
+            let exponent_end = <$float>::INFINITY.to_bits() >> $frac;
+            for exponent in 0..exponent_end {
+                for fraction in [0, 1, one / 2, one - 2, one - 1] {
+                    let lo = exponent * one + fraction;
+                    let lower = <$float>::from_bits(lo) as f128;
+                    let next = if lo + 1 == <$float>::INFINITY.to_bits() {
+                        // Carry the mantissa across the overflow threshold.
+                        lower + (lower - (<$float>::from_bits(lo - 1) as f128))
+                    } else {
+                        <$float>::from_bits(lo + 1) as f128
+                    };
+                    let midpoint = black_box((lower + next) * 0.5);
+                    let expected = [lo, lo + (lo & 1), lo + 1];
+                    for sign in [
+                        0,
+                        <$float>::NEG_INFINITY.to_bits() ^ <$float>::INFINITY.to_bits(),
+                    ] {
+                        let values = [midpoint.next_down(), midpoint, midpoint.next_up()];
+                        let actual = values
+                            .map(|v| if sign == 0 { v } else { -v })
+                            .map(|v| (black_box(v) as $float).to_bits());
+                        assert_eq!(actual, expected.map(|v| v | sign), "lo={lo:x}");
+                    }
+                }
+            }
+        }};
+    }
+    check!(f32, u32, 23);
+    check!(f64, u64, 52);
+}
+
 fn main() {
+    boundaries();
     let mut out = BufWriter::new(std::io::stdout().lock());
     let sign = 1u128 << 127;
     let tiny = f128::MIN_POSITIVE.to_bits();
@@ -32,6 +71,10 @@ fn main() {
     let mut check = |a, b| {
         let x = black_box(f128::from_bits(a));
         let y = black_box(f128::from_bits(b));
+        // Sign operations must preserve the payload, even for signaling NaNs.
+        assert_eq!(x.abs().to_bits(), a & !sign);
+        assert_eq!(x.copysign(y).to_bits(), (a & !sign) | (b & sign));
+        assert_eq!((-x).to_bits(), a ^ sign);
         // The fused result of (1+epsilon)*(1-epsilon)-1 is nonzero.
         for value in [
             x + y,

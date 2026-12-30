@@ -296,7 +296,7 @@ fn allowed_flags(value: &toml::Value, rustdoc: bool, allow_panic: bool) -> bool 
         }
         let (option, arg) = if matches!(
             word.as_bytes(),
-            [b'-', b'A' | b'W' | b'D' | b'F' | b'C', _, ..]
+            [b'-', b'A' | b'W' | b'D' | b'F' | b'C' | b'L' | b'l', _, ..]
         ) {
             word.split_at(2)
         } else if let Some(pair) = word.split_once('=') {
@@ -311,6 +311,13 @@ fn allowed_flags(value: &toml::Value, rustdoc: bool, allow_panic: bool) -> bool 
         }
         match option {
             "-C" | "--codegen" if allowed_codegen_option(arg, allow_panic) => {}
+            // Only native libraries. Do not add Rust crate search paths or linker arguments.
+            "-L" if !rustdoc && arg.starts_with("native=/") => {}
+            "-l" if !rustdoc
+                && arg
+                    .strip_prefix("static=")
+                    .or_else(|| arg.strip_prefix("dylib="))
+                    .is_some_and(|name| bare_name(name) && !name.starts_with('-')) => {}
             "-Z" if rustdoc && arg == "unstable-options" => {}
             "--output-format" | "-w" if rustdoc && matches!(arg, "html" | "json") => {}
             "--default-theme" if rustdoc && matches!(arg, "light" | "dark" | "ayu") => {}
@@ -1049,6 +1056,34 @@ mod tests {
             "rustc-env.RUSTC='other'",
         ] {
             assert!(!super::allowed(&format!("{key}.{item}")));
+        }
+    }
+
+    #[test]
+    fn native_archive_flags() {
+        for flags in [
+            "['-Lnative=/tmp/native libs','-ldylib=probe']",
+            "['-Lnative=/tmp/native libs','-lstatic=probe']",
+            "['-L','native=/tmp/native libs','-l','static=probe']",
+        ] {
+            assert!(super::allowed(&format!("build.rustflags={flags}")));
+            assert!(!super::allowed(&format!("build.rustdocflags={flags}")));
+        }
+        for flag in [
+            "-L",
+            "-Lnative=relative",
+            "-Ldependency=/tmp",
+            "-L@args",
+            "-l",
+            "-lstatic=",
+            "-lstatic=-other",
+            "-lstatic=../probe",
+            "-ldylib=../probe",
+            "-ldylib=@other",
+            "-lstatic:+whole-archive=probe",
+            "-l@args",
+        ] {
+            assert!(!super::allowed(&format!("build.rustflags=['{flag}']")));
         }
     }
 

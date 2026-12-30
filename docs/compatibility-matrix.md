@@ -75,7 +75,11 @@ on 2,048 input pairs with stock Rust at O0 and O3 on AArch64 GNU/Linux.
 Pass `--target aarch64-unknown-linux-musl` to test static musl linking.
 The pairs include signed zero, subnormals, a fused cancellation case,
 rounding ties, infinities and NaNs. The comparison normalizes NaNs and
-compares every other result bit for bit.
+compares every other result bit for bit. Separate assertions preserve
+the NaN payload for negation, `abs` and `copysign`. The probe checks
+69,060 conversions from `f128` to `f32` or `f64`. It tests exact midpoints
+and both adjacent `f128` values for five significands at every finite
+destination exponent, with both signs and ties rounded to even.
 
 [The bfloat16 probe](../tools/test-aarch64-bfloat.py) checks all 65,536
 bit patterns of `core::num::f16b` on AArch64 GNU/Linux. To repeat the
@@ -433,7 +437,8 @@ of two, three or four fields between a prefix of zero or four to nine
 arguments and a final argument. Field types are `f16`, bfloat16, `f128`
 and two- or four-lane vectors of `u32`. If a record no longer fits in
 the FP registers, the entire record goes on the stack. Each platform
-runs 735 LLVM controls and 1,470 mixed-compiler calls at each Rustle level,
+also checks 16-byte-aligned records of two or four 64-bit vectors without
+padding. It runs 833 LLVM controls and 1,666 mixed calls at each Rustle level,
 O0 and O3. For 128-bit fields, the probe uses LLVM O3 at both levels
 because LLVM O0 emits external `memcpy` calls for large records.
 The emulator runs only relocation-free function bodies.
@@ -480,12 +485,19 @@ and `f16`, `f32` and `f64` lanes. It also checks one, seven and ten
 named vectors of `u8`, `u32` and `f32`. Each target runs 372 LLVM
 controls and 744 mixed calls at each of O0 and O3.
 
-On AArch64 GNU/Linux and musl Linux, the GNU C receiver uses `va_arg` to
-read unnamed vectors of the same widths and lane types, plus records containing
-one to four `f16` or `f128` fields or one to four vectors of `u32`. It
-checks the raw bytes and the following double and integer. LLVM and Rustle
-each compile 372 direct calls per target at O0 and O3. Another 68 calls
-forward vectors, vector records and binary128 records through Rust.
+The same five targets also check 16-byte-aligned records without
+padding. The fields are four `f32` values,
+two or four `f64` values, or two or four 64-bit vectors of `u32`.
+Explicit alignment does not change the field width. If only v7 remains,
+the whole record goes on the stack. Each target runs 416 additional
+LLVM controls and 832 mixed calls across ordinary and variadic functions.
+
+The GNU C receiver on GNU/Linux and musl Linux uses `va_arg` to read the
+same aligned records, unnamed vectors of the widths and lane types above,
+and records of one to four `f16`, `f128` or vector fields. It compares
+the raw bytes and the following double and integer. LLVM and Rustle
+each compile 442 direct calls per target at O0 and O3. Another 78 calls
+forward vectors and records through Rust.
 The C receiver reads both a clone of the Rust `VaList` and the original
 because Rust's `VaArgSafe` excludes these types. Unnamed bfloat16 records
 remain unsupported.

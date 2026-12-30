@@ -30,14 +30,25 @@ impl Copy for V128 {}
                 "f128": 0x7fff800012345678fedcba9876543210,
                 "V64": 0xdeadbeef01234567, "V128": 0x102030405060708090a0b0c0d0e0f101}
     cases = []
-    for n, ty in product((1, 2, 3, 4), kinds):
-        record = f"Record{n}{ty}"
+    layouts = [(n, ty, "") for n, ty in product((1, 2, 3, 4), kinds)]
+    # Unpadded over-aligned records keep their natural field widths.
+    # Test ordinary calls too: a V64 record must not split at v7.
+    for n, ty in ((4, "f32"), (2, "f64"), (4, "f64"), (2, "V64"), (4, "V64")):
+        layouts.extend([(n, ty, "fixed"), (n, ty, "named")])
+    for n, ty, mode in layouts:
+        record = f"Record{mode}{n}{ty}"
+        align = ", align(16)" if mode else ""
+        suffix = "f64,u64" if mode == "fixed" else "..."
+        names = "tail:f64,last:u64" if mode == "fixed" else "mut ap:..."
+        load = "" if mode == "fixed" else """
+    let tail:f64=unsafe{va_arg(&mut ap)};
+    let last:u64=unsafe{va_arg(&mut ap)};"""
         decl = ",".join(f"x{i}:{ty}" for i in range(n))
-        src.append(f"#[repr(C)] pub struct {record} {{ {decl} }}")
+        src.append(f"#[repr(C{align})] pub struct {record} {{ {decl} }}")
         base = payloads[ty]
         values = [base+i for i in range(n)] + [TAIL]
         for gp, fp in product((7, 9), (5, 7, 8, 9)):
-            key = f"{ty}_{n}_{gp}_{fp}"
+            key = f"{mode}{ty}_{n}_{gp}_{fp}"
             # Scalar prefix arguments leave a controlled number of SIMD
             # registers for the named vector record.
             prefix = "f64" if ty.startswith("V") else ty
@@ -48,7 +59,7 @@ impl Copy for V128 {}
             for result in sorted({ty,"u64","f64"}):
                 src.append(f"""
 #[unsafe(no_mangle)] pub unsafe extern "C" fn send_{key}_{result}(
-    sink:unsafe extern "C" fn({sig},...)->{result},word:u64,last:u64,{decl},tail:f64
+    sink:unsafe extern "C" fn({sig},{suffix})->{result},word:u64,last:u64,{decl},tail:f64
 )->{result} {{unsafe{{sink({args})}}}}
 """)
             reads = [(f"record.x{i}",ty,values[i]) for i in range(n)]
@@ -56,9 +67,7 @@ impl Copy for V128 {}
             for i,(expr,result,expected) in enumerate(reads):
                 recv = f"read_{key}_{i}"
                 src.append(f"""
-#[unsafe(no_mangle)] pub unsafe extern "C" fn {recv}({sig},mut ap:...)->{result}{{
-    let tail:f64=unsafe{{va_arg(&mut ap)}};
-    let last:u64=unsafe{{va_arg(&mut ap)}};
+#[unsafe(no_mangle)] pub unsafe extern "C" fn {recv}({sig},{names})->{result}{{{load}
     {expr}
 }}
 """)
@@ -73,7 +82,7 @@ def check_unnamed(compiler, plugin, target):
     if target in ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"):
         kinds = ("BFloatPair", "BFloatArray")
     else:
-        kinds = ("Vector", "Record", "Quad")
+        kinds = ("Vector", "Record", "Quad", "AlignedPair", "AlignedVectors")
     if target.startswith("aarch64-apple-"):
         kinds += ("f128",)
     for ty in kinds:
@@ -81,6 +90,9 @@ def check_unnamed(compiler, plugin, target):
 #[repr(simd)] pub struct Vector([u32; 4]);
 #[repr(C)] pub struct Record(Vector, Vector);
 #[repr(C)] pub struct Quad(f128, f128);
+#[repr(C, align(16))] pub struct AlignedPair(f64, f64);
+#[repr(simd)] pub struct Short([u32; 2]);
+#[repr(C, align(16))] pub struct AlignedVectors(Short, Short);
 #[lang = "f16b"] #[repr(transparent)] pub struct BFloat(u16);
 #[repr(C)] pub struct BFloatPair(BFloat, BFloat);
 #[repr(C)] pub struct BFloatArray([BFloat; 2]);

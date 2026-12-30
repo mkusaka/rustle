@@ -19,6 +19,8 @@ use std::hint::black_box;
 use std::simd::Simd;
 #[derive(Copy, Clone)]
 #[repr(C)] struct Record<T, const N: usize>([T; N]);
+#[derive(Copy, Clone)]
+#[repr(C, align(16))] struct Aligned<T, const N: usize>([T; N]);
 """
 
 
@@ -59,11 +61,30 @@ typedef struct {{ {key}_lane fields[{n}]; }} {key}_t;
         yield key, typedef, value, range(3, 10)
 
 
+def aligned_records():
+    # Explicit alignment, no padding. The first integer spill leaves
+    # an odd stack slot when gp == 6.
+    for element, ctype, n in (("f32", "float", 4), ("f64", "double", 2), ("f64", "double", 4)):
+        key = f"align_{element}x{n}"
+        typedef = f"typedef struct __attribute__((aligned(16))) {{ {ctype} fields[{n}]; }} {key}_t;"
+        value = f"Aligned::<{element}, {n}>(std::array::from_fn(|i| (i+1) as {element}))"
+        yield key, typedef, value, range(3, 10)
+    for n in (2, 4):
+        key = f"vec_align64x{n}"
+        typedef = f"""
+typedef uint32_t {key}_lane __attribute__((vector_size(8)));
+typedef struct __attribute__((aligned(16))) {{ {key}_lane fields[{n}]; }} {key}_t;
+"""
+        value = (f"Aligned::<Simd<u32, 2>, {n}>(std::array::from_fn(|i| "
+                 "Simd::from_array([i as u32 + 1, i as u32 + 11])))")
+        yield key, typedef, value, range(3, 10)
+
+
 def fixture():
     c, records = [C], [C]
     rust = [RUST, "fn main() {"]
     count = forwarded = 0
-    for key, typedef, value, prefix in (*shapes(), *vector_records()):
+    for key, typedef, value, prefix in (*shapes(), *vector_records(), *aligned_records()):
         receiver = records if key.startswith("vec") else c
         receiver.append(f"""
 {typedef}

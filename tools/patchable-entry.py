@@ -80,16 +80,20 @@ replace(driver, anchor, """                let xray = tcx.sess.opts.unstable_opt
                         && !matches!(attrs.instrument_fn, Some(rustc_attr_ir::InstrumentFnAttr::Off)),
                 );
                 let arm64 = crate::rustle_arm64_pad(tcx.sess);
+                if entry_pad.is_some() && !arm64 && !crate::rustle_can_pad(tcx.sess) {
+                    tcx.dcx().fatal("patchable entries require x86-64 or AArch64 GNU/Linux code generation");
+                }
+                // A pure alignment request adds no entry instructions. The object
+                // writer supplies the requested ELF alignment, including for
+                // trait method shims. Keep actual patchable entries gated above.
                 if let Some(align) = attrs.alignment
-                    && align.bytes() > 1 && (arm64 || crate::rustle_can_pad(tcx.sess))
+                    && align.bytes() > 1 && (arm64 || crate::rustle_can_pad(tcx.sess)
+                        || tcx.sess.opts.target_triple.to_string() == "riscv64gc-unknown-linux-gnu")
                 {
                     entry_pad.get_or_insert_with(Default::default).alignment = align.bytes() as u32;
                 }
                 if arm64 && let Some(pad) = &mut entry_pad {
                     pad.arm64 = true;
-                }
-                if entry_pad.is_some() && !arm64 && !crate::rustle_can_pad(tcx.sess) {
-                    tcx.dcx().fatal("patchable entries require x86-64 or AArch64 GNU/Linux code generation");
                 }
 """ + anchor)
 anchor = "                    module.global_asm.push_str(&crate::abi::wide_entry(tcx, instance, &body, linkage));"

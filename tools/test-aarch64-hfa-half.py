@@ -30,11 +30,17 @@ impl Copy for V128 {}
         "f16": (VALUES, "f16"), "BFloat": (VALUES, "f16"), "f128": (QUADS, "f128"),
         "V64": ([x & ((1 << 64) - 1) for x in QUADS], "f64"), "V128": (QUADS, "f128"),
     }
-    for ty, count in product(selected, (2, 3, 4)):
+    layouts = [(ty, n, False) for ty, n in product(selected, (2, 3, 4))]
+    if "V64" in selected:
+        # Two or four 64-bit vectors allow 16-byte alignment without
+        # padding. Explicit alignment must not split the record at v7.
+        layouts.extend([("V64", 2, True), ("V64", 4, True)])
+    for ty, count, aligned in layouts:
         values, result = kinds[ty]
-        record = f"H{count}{ty}"
+        record = f"H{count}{ty}" + ("Aligned" if aligned else "")
         fields = ", ".join([ty] * count)
-        src.append(f"#[repr(C)] pub struct {record}({fields});")
+        align = ", align(16)" if aligned else ""
+        src.append(f"#[repr(C{align})] pub struct {record}({fields});")
         # One or both records may spill. The second record and scalar tail
         # expose incorrect stack strides even when the first field survives.
         for prefix in (0, 4, 5, 6, 7, 8, 9):

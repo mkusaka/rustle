@@ -520,6 +520,8 @@ fn aarch64_quad_hfa<'tcx>(
 
 // Cast mode carries each homogeneous vector member as 8 or 16 bytes.
 // One member needs no filler, but still affects a following va_list.
+// A 16-byte record alignment does not widen an 8-byte vector member.
+// Require an exact size match to exclude padding.
 fn aarch64_hva<'tcx>(
     tcx: TyCtxt<'tcx>,
     arg: &rustc_target::callconv::ArgAbi<'tcx, Ty<'tcx>>,
@@ -528,8 +530,23 @@ fn aarch64_hva<'tcx>(
     (1..=4).contains(&params.len())
         && params[0].value_type.is_vector() && matches!(params[0].value_type.bytes(), 8 | 16)
         && params.iter().all(|p| p.value_type == params[0].value_type)
-        && arg.layout.align.bytes() == u64::from(params[0].value_type.bytes())
-        && arg.layout.size.bytes() == arg.layout.align.bytes() * params.len() as u64
+        && (arg.layout.align.bytes() == u64::from(params[0].value_type.bytes())
+            || arg.layout.align.bytes() == 16)
+        && arg.layout.size.bytes() == u64::from(params[0].value_type.bytes()) * params.len() as u64
+        && crate::rustle_aarch64_fp_abi(tcx.sess)
+}
+
+// Explicit record alignment does not widen the members. Unpadded
+// floating-point records still use consecutive SIMD registers or
+// spill as a unit with the natural alignment of their fields.
+fn aarch64_aligned_record<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    arg: &rustc_target::callconv::ArgAbi<'tcx, Ty<'tcx>>,
+    params: &[AbiParam],
+) -> bool {
+    arg.layout.align.bytes() == 16 && matches!(params.len(), 2 | 4)
+        && matches!(params[0].value_type.bytes(), 4 | 8)
+        && arg.layout.size.bytes() == u64::from(params[0].value_type.bytes()) * params.len() as u64
         && crate::rustle_aarch64_fp_abi(tcx.sess)
 }
 
@@ -562,7 +579,8 @@ fn aarch64_hfa_fixes<'tcx>(
         }
         let fixed = !abi.c_variadic || ordinal < abi.fixed_count as usize;
         let half = aarch64_half_hfa(tcx, arg, &params, fixed);
-        let wide = (aarch64_hva(tcx, arg, &params) || aarch64_quad_hfa(tcx, arg, &params))
+        let wide = (aarch64_hva(tcx, arg, &params)
+            || aarch64_quad_hfa(tcx, arg, &params))
             && (fixed || aarch64_linux_varargs(tcx));
         let hfa = matches!(arg.mode, PassMode::Cast { .. })
             && (half || wide || aarch64_hfa_params(&params));
