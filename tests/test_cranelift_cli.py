@@ -30,6 +30,15 @@ class WorkspaceSelection(unittest.TestCase):
         self.assertFalse(allowed("build.analysis.enabled=1"))
         self.assertFalse(allowed("build.analysis.path=\"out\""))
 
+    def test_run_arguments_after_cargo_options(self):
+        parse = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["run_argument_start"]
+        for prefix in ([], ["-vqF", "feat", "-j", "-1", "--profile=dev", "-mCargo.toml"],
+                       ["--color", "never", "-rZ", "bindeps", "--example=demo"],
+                       ["-vp", "member", "--config", "build.jobs=1", "--bin", "app"],
+                       ["--manifest-path", "Cargo.toml", "--target-dir", "-", "--target", "host-tuple"]):
+            self.assertEqual(parse(prefix), len(prefix))
+            self.assertEqual(parse([*prefix, "-", "--target", "app"]), len(prefix))
+
     def test_short_manifest_selection(self):
         cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
         parse = cli["manifest_path"]
@@ -451,6 +460,8 @@ class CraneliftCLI(unittest.TestCase):
 
     def invoke(self, *args, ok=True, **extra):
         split = args.index("--") if "--" in args else len(args)
+        if args and args[0] in ("run", "r"):
+            split = 1  # --offline must precede the first app argument.
         result = subprocess.run(["cargo", NIGHTLY, "rustle", *args[:split], "--offline", *args[split:]],
                                 env={**self.env, **extra}, cwd=self.root, timeout=100,
                                 text=True, capture_output=True)
@@ -1745,6 +1756,22 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                     result = self.invoke("run", *args, RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1",
                                          RUSTLE_PYTHON=item, ok=False)
                     self.assertTrue("can run at most one executable" in result.stderr)
+
+    def test_run_implicit_argument_boundary(self):
+        self.require_clif()
+        (self.root / "src/main.rs").write_text(
+            'fn main() { for arg in std::env::args().skip(1) { println!("{arg}"); } }')
+        app = ["hello", "--help", "--target", "not-a-triple", "--config", "input", "--", "-m", "app"]
+        for item in ("0", "1"):
+            for action, flags, expected in (
+                ("run", ["-qp", "clif_app", "--bin", "clif_app"], app),
+                ("r", ["-q", "--manifest-path=Cargo.toml"], ["-", "--target-dir", "app-dir"]),
+                ("run", ["--"], ["--target", "not-a-triple"]),
+            ):
+                with self.subTest(python=item, action=action, flags=flags):
+                    result = self.invoke(action, *flags, *expected, RUSTLE_PYTHON=item)
+                    self.assertEqual(result.stdout.splitlines(), expected)
+        self.assertFalse((self.root / "app-dir").exists())
 
     def test_workspace_selection_and_command_aliases(self):
         self.require_clif()

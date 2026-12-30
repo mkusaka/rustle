@@ -1409,12 +1409,34 @@ def target_directory(flags):
     return (directories[0] or ".") if directories else None
 
 
+def run_argument_start(args):
+    # The first positional argument starts cargo run's trailing app arguments.
+    values = {"--bin", "--example", "--package", "--features", "--jobs", "--profile",
+              "--manifest-path", "--target", "--target-dir", "--config", "--color", "--message-format"}
+    flags = enumerate(args)
+    for index, arg in flags:
+        if arg == "-" or not arg.startswith("-"):
+            return index
+        if arg in values or re.fullmatch(r"-[qvr]*[mpFjZ]", arg):
+            next(flags, None)
+    return len(args)
+
+
+def split_arguments(command, args):
+    split = args.index("--") if "--" in args else len(args)
+    flags, tail = args[:split], args[split:]
+    if command in ("run", "watch"):
+        start = run_argument_start(flags)
+        if start < split and (command == "run" or "--run" in flags[:start]):
+            flags, tail = flags[:start], ["--", *args[start:]]
+    return flags, tail
+
+
 def plan(command, args, env, watch_inputs=None):
     import json
     import shutil
 
-    split = args.index("--") if "--" in args else len(args)
-    flags, tail = args[:split], args[split:]
+    flags, tail = split_arguments(command, args)
     target_dir = target_directory(flags)
     if any(env.get(k) for k in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
                                 "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")):
@@ -1760,13 +1782,12 @@ def main(args):
         cargo = env.get("CARGO") or "cargo"
         os.execvpe(cargo, [cargo, command, *rest], env)
     # Cargo's built-in help works outside a workspace and before the backend exists.
-    # Forward only the help request. Everything after -- belongs to the child.
+    # Forward only the help request. The executable may have its own --help.
     if command in ("build", "check", "fix", "doc", "install", "package", "rustc", "rustdoc",
                    "run", "test", "bench", "report"):
         sub = []
-        for arg in rest:
-            if arg == "--":
-                break
+        flags, _ = split_arguments(command, rest)
+        for arg in flags:
             if command == "report" and arg in ("future-incompatibilities", "sessions", "timings", "rebuilds"):
                 sub = [arg]
             if arg in ("-h", "--help"):

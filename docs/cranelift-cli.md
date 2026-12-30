@@ -33,6 +33,11 @@ When you omit `--bin` and `--example`, `cargo rustle run` and
 selected workspace members. Cargo reports an ambiguity if several members
 declare defaults. Build commands still consider all selected binaries.
 
+As with Cargo, `cargo rustle run input.txt --target output` passes all
+three arguments to the binary. Put build options before the first positional
+argument. Use `--` if the first application argument starts with a dash.
+The same rules apply to `r` and `watch --run`.
+
 ## Try it with the pinned rustup compiler
 
 Start in the Rustle repository after [setup](../README.md). This route

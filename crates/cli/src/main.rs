@@ -981,6 +981,40 @@ fn base_dir(
     Ok(Some(base))
 }
 
+// cargo run gives the binary everything from its first positional
+// argument onward. Skip values of Cargo options, including short clusters.
+fn run_argument_start(args: &[String]) -> usize {
+    let mut iter = args.iter().enumerate();
+    while let Some((index, arg)) = iter.next() {
+        if arg == "-" || !arg.starts_with('-') {
+            return index;
+        }
+        if matches!(
+            arg.as_str(),
+            "--bin"
+                | "--example"
+                | "--package"
+                | "--features"
+                | "--jobs"
+                | "--profile"
+                | "--manifest-path"
+                | "--target"
+                | "--target-dir"
+                | "--config"
+                | "--color"
+                | "--message-format"
+        ) || arg.strip_prefix('-').is_some_and(|short| {
+            matches!(
+                short.trim_start_matches(['q', 'v', 'r']),
+                "m" | "p" | "F" | "j" | "Z"
+            )
+        }) {
+            iter.next();
+        }
+    }
+    args.len()
+}
+
 fn run(root: &Path, args: &[String]) -> Result<()> {
     let fallback = || {
         Command::new(root.join("bin/rustle-cli.py"))
@@ -1019,11 +1053,22 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         ) => name,
         _ => return Err(fallback().into()),
     };
-    // Python handles Cargo's help output before workspace and backend discovery.
-    // Do not intercept arguments for a program, test harness, rustc or rustdoc.
-    if command
+    let delimiter = command
         .iter()
-        .take_while(|arg| *arg != "--")
+        .position(|a| a == "--")
+        .unwrap_or(command.len());
+    let watching = action == "watch";
+    let mut split = delimiter;
+    if action == "run" || watching {
+        let start = 1 + run_argument_start(&command[1..delimiter]);
+        if action == "run" || command[1..start].iter().any(|s| s == "--run") {
+            split = start;
+        }
+    }
+    let (flags, tail) = command.split_at(split);
+    // Consult only Cargo options. The executable may have its own --help.
+    if flags
+        .iter()
         .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
     {
         return Err(fallback().into());
@@ -1038,12 +1083,6 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     {
         return Err(fallback().into());
     }
-    let split = command
-        .iter()
-        .position(|a| a == "--")
-        .unwrap_or(command.len());
-    let (flags, tail) = command.split_at(split);
-    let watching = action == "watch";
     let rerun = watching && flags.iter().any(|s| s == "--run");
     let retest = watching && flags.iter().any(|s| s == "--run-tests");
     if rerun && retest {
@@ -1688,6 +1727,10 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         cmd.env("CARGO_UNSTABLE_OHM_DEFAULTS", "false");
         cmd.arg("-Zohm-defaults=no");
     }
+    if split < delimiter {
+        // Preserve a later literal -- and keep app arguments out of watch probes.
+        cmd.arg("--");
+    }
     cmd.args(tail);
     if watching {
         let manifest = project_manifest(flags)?.canonicalize()?;
@@ -1947,6 +1990,29 @@ mod tests {
             &["-Zscript"],
         ] {
             assert!(!enabled(args));
+        }
+    }
+
+    #[test]
+    fn run_arguments_after_cargo_options() {
+        for prefix in [
+            &[][..],
+            &["-vqF", "feat", "-j", "-1", "--profile=dev", "-mCargo.toml"],
+            &["--color", "never", "-rZ", "bindeps", "--example=demo"],
+            &["-vp", "member", "--config", "build.jobs=1", "--bin", "app"],
+            &[
+                "--manifest-path",
+                "Cargo.toml",
+                "--target-dir",
+                "-",
+                "--target",
+                "host-tuple",
+            ],
+        ] {
+            let mut args = prefix.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            assert_eq!(super::run_argument_start(&args), prefix.len());
+            args.extend(["-", "--target", "app"].map(str::to_owned));
+            assert_eq!(super::run_argument_start(&args), prefix.len());
         }
     }
 
