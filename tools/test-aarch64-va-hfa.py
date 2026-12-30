@@ -11,7 +11,8 @@ h = runpy.run_path(str(Path(__file__).with_name("test-aarch64-valist.py")))
 mixed = h["mixed"]
 TAIL = 0x7ff8000034567890
 EXTRA_ELF = ("aarch64-linux-android", "aarch64-unknown-freebsd", "aarch64-unknown-netbsd",
-             "aarch64-unknown-openbsd", "aarch64-unknown-linux-ohos", "aarch64-unknown-none")
+             "aarch64-unknown-openbsd", "aarch64-unknown-linux-ohos", "aarch64-unknown-none",
+             "aarch64-unknown-fuchsia")
 
 
 def fixture(kinds, windows=False, unnamed=False):
@@ -173,7 +174,8 @@ def main(compiler, plugin):
         rustle = mixed["compile_code"](compiler, target, plugin, source)
         for label, sender, receiver in (("control",stock,stock),("send",rustle,stock),("receive",stock,rustle)):
             for send,recv,values,result,expected in cases:
-                value = mixed["execute"](sender[send], receiver[recv], values, result)
+                value = mixed["execute"](sender[send], receiver[recv], values, result,
+                                         shadow=target == "aarch64-unknown-fuchsia")
                 if value != expected:
                     raise AssertionError((target,label,recv,hex(value),hex(expected)))
         print(f"{target} passed {2*len(cases)} HFA/HVA cross-calls and {len(cases)} controls")

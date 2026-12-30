@@ -75,20 +75,22 @@ def functions(path):
     return code
 
 
-def machine(body, cpu_model):
+def machine(body, cpu_model, shadow):
     cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
     if cpu_model is not None:
         cpu.ctl_set_cpu_model(cpu_model)
     cpu.mem_map(0x10000, 0x30000)
     cpu.mem_write(0x10000, body)
+    if shadow:
+        cpu.reg_write(arm.UC_ARM64_REG_X18, 0x25000)
     return cpu
 
 
-def check(code, cpu_model=None):
+def check(code, cpu_model=None, *, shadow=False):
     h = arm.UC_ARM64_REG_H0
     w = arm.UC_ARM64_REG_W0
     for name in ("bf_pack", "bf_unpack", "bf_rotate", "bf_ninth"):
-        cpu = machine(code[name], cpu_model)
+        cpu = machine(code[name], cpu_model, shadow)
         for x in (0, 1, 0x7f, 0x8000, 0x3f80, 0x7f80, 0xff80, 0x7f81, 0xffc1, 0xffff):
             y, z = x ^ 0x5555, x ^ 0xaaaa
             cpu.reg_write(arm.UC_ARM64_REG_SP, 0x30000)
@@ -99,6 +101,8 @@ def check(code, cpu_model=None):
             cpu.reg_write(h + 2, z)
             cpu.mem_write(0x30000, x.to_bytes(2, "little") + b"\xa5" * 6)
             cpu.emu_start(0x10000, 0x20000, count=256)
+            if shadow:
+                assert cpu.reg_read(arm.UC_ARM64_REG_X18) == 0x25000
             assert cpu.reg_read(arm.UC_ARM64_REG_PC) == 0x20000
             assert cpu.reg_read(arm.UC_ARM64_REG_SP) == 0x30000
             if name == "bf_rotate":
@@ -108,7 +112,7 @@ def check(code, cpu_model=None):
                 assert cpu.reg_read(result) & 0xffff == x, (name, hex(x))
 
 
-def check_simd(code, cpu_model=None):
+def check_simd(code, cpu_model=None, *, shadow=False):
     x = arm.UC_ARM64_REG_X0
     d = arm.UC_ARM64_REG_D0
     for i, (_, lanes, bits) in enumerate(TYPES):
@@ -120,7 +124,7 @@ def check_simd(code, cpu_model=None):
         used = sum(unit << (j * wide) for j in range(lanes))
         for op in ("pack", "read", "ninth"):
             name = f"lane_{op}_{i}"
-            cpu = machine(code[name], cpu_model)
+            cpu = machine(code[name], cpu_model, shadow)
             for payload in (0x0183456789abcdef, 0, 0xfedcba9876543210):
                 value = payload & mask
                 widened = sum(((value >> (j * bits)) & unit) << (j * wide) for j in range(lanes))
@@ -131,6 +135,8 @@ def check_simd(code, cpu_model=None):
                 cpu.reg_write(d, poisoned if op == "read" else widened ^ used)
                 cpu.mem_write(0x30000, poisoned.to_bytes(8, "little"))
                 cpu.emu_start(0x10000, 0x20000, count=256)
+                if shadow:
+                    assert cpu.reg_read(arm.UC_ARM64_REG_X18) == 0x25000
                 assert cpu.reg_read(arm.UC_ARM64_REG_PC) == 0x20000
                 assert cpu.reg_read(arm.UC_ARM64_REG_SP) == 0x30000
                 actual = cpu.reg_read(x) & mask if op == "read" else cpu.reg_read(d) & used
@@ -146,7 +152,7 @@ def main(compiler, plugin):
             "aarch64-unknown-none", "aarch64-linux-android",
             "aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl",
             "aarch64-unknown-linux-ohos", "aarch64-unknown-freebsd",
-            "aarch64-unknown-netbsd", "aarch64-unknown-openbsd",
+            "aarch64-unknown-netbsd", "aarch64-unknown-openbsd", "aarch64-unknown-fuchsia",
         )
         for hard in targets:
             for backend in ("llvm", plugin):
@@ -158,8 +164,9 @@ def main(compiler, plugin):
                     subprocess.run([*cmd, f"-Copt-level={level}", "--emit=obj=bf.o", "-"],
                                    input=SIMD, check=True, **opts)
                     code = functions(Path(tmp, "bf.o"))
-                    check(code)
-                    check_simd(code)
+                    shadow = hard == "aarch64-unknown-fuchsia"
+                    check(code, shadow=shadow)
+                    check_simd(code, shadow=shadow)
                     label = backend.name if isinstance(backend, Path) else backend
                     print(f"{hard} {label} O{level}: bfloat16 and {len(TYPES)} SIMD types passed")
         cmd = [compiler, f"-Zcodegen-backend={plugin}", "--target", soft, "--crate-type=lib",

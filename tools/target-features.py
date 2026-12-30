@@ -82,7 +82,7 @@ fn rustle_aarch64_fp_abi(sess: &EarlySession) -> bool {
         sess.opts.target_triple.to_string().as_str(),
         "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl"
         | "aarch64-unknown-none" | "aarch64-linux-android"
-        | "aarch64-unknown-linux-ohos"
+        | "aarch64-unknown-linux-ohos" | "aarch64-unknown-fuchsia"
         | "aarch64-unknown-freebsd" | "aarch64-unknown-netbsd" | "aarch64-unknown-openbsd"
         | "aarch64-apple-darwin" | "aarch64-apple-ios" | "aarch64-apple-ios-macabi"
         | "aarch64-apple-ios-sim" | "aarch64-apple-tvos" | "aarch64-apple-tvos-sim"
@@ -95,7 +95,7 @@ fn rustle_aarch64_fp_abi(sess: &EarlySession) -> bool {
 
 replace("let has_reliable_f128_math = has_reliable_f16_f128 && sess.target.env == Env::Gnu;",
         """let has_reliable_f128_math = has_reliable_f16_f128 && sess.target.env == Env::Gnu
-            && sess.target.os == Os::Linux;""")
+            && sess.target.os == Os::Linux && sess.target.pointer_width > 32;""")
 
 replace("        // FIXME return the actually used target features. this is necessary for #[cfg(target_feature)]\n", "")
 replace("            internal_target_features: UnordSet::from_iter(target_features),", """

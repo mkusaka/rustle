@@ -49,6 +49,16 @@ for features, flags in (("+c", 5), ("-c", 5), ("-c,-zca", 4)):
 check("riscv64im-unknown-none-elf", ("elf", 2, 1, 0, 0, 243, 0))
 for os_name in ("none", "nuttx"):
     check(f"riscv64imac-unknown-{os_name}-elf", ("elf", 2, 1, 0, 0, 243, 1))
+# Even an uncompiled workspace platform contributes cfg to Cargo. Linux
+# GNU alone does not imply the 64-bit ABI needed for f128 math symbols.
+for target in ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-gnu_ilp32",
+               "aarch64_be-unknown-linux-gnu_ilp32", "x86_64-unknown-linux-gnux32",
+               "arm-unknown-linux-gnueabi", "armv7-unknown-linux-gnueabihf"):
+    cfg = subprocess.check_output([compiler, f"-Zcodegen-backend={backend}", "--target", target,
+                                   "--print=cfg"], env=dict(os.environ, RUSTC_BOOTSTRAP="1"),
+                                  timeout=60).splitlines()
+    assert (b"target_has_reliable_f128_math" in cfg) == (target == "aarch64-unknown-linux-gnu"), target
+
 check("aarch64-unknown-linux-gnu_ilp32", b"cannot emit AArch64 ILP32")
 check("aarch64_be-unknown-linux-gnu_ilp32", b"cannot emit AArch64 ILP32")
 for os_name in ("linux-gnu", "linux-musl", "netbsd"):

@@ -9,7 +9,7 @@ import tempfile
 
 from unicorn import UC_ARCH_ARM64, UC_MODE_ARM
 from unicorn.arm64_const import (UC_ARM64_REG_LR, UC_ARM64_REG_PC, UC_ARM64_REG_Q0,
-                                UC_ARM64_REG_SP, UC_ARM64_REG_X0)
+                                UC_ARM64_REG_SP, UC_ARM64_REG_X0, UC_ARM64_REG_X18)
 
 fresh_cpu = runpy.run_path(str(Path(__file__).with_name("probe_cpu.py")))["fresh_cpu"]
 
@@ -71,12 +71,15 @@ def compile_code(compiler, target, engine, source, *flags):
         return probe_code(Path(cwd, "mixed.o").read_bytes(), CALLEE - CALLER)
 
 
-def execute(caller, callee, values, result):
+def execute(caller, callee, values, result, *, shadow=False):
     cpu = fresh_cpu(UC_ARCH_ARM64, UC_MODE_ARM, CALLER, STACK - CALLER)
     cpu.mem_write(CALLER, bytes(caller))
     cpu.mem_write(CALLEE, bytes(callee))
     cpu.reg_write(UC_ARM64_REG_SP, STACK)
     cpu.reg_write(UC_ARM64_REG_LR, END)
+    if shadow:
+        shadow_base = END + 0x1000
+        cpu.reg_write(UC_ARM64_REG_X18, shadow_base)
     for i, bits in enumerate([CALLEE, LAST, FIRST, SECOND]):
         cpu.reg_write(UC_ARM64_REG_X0 + i, bits)
     for i, bits in enumerate(values):
@@ -84,7 +87,16 @@ def execute(caller, callee, values, result):
     cpu.emu_start(CALLER, CALLEE, count=512)
     if cpu.reg_read(UC_ARM64_REG_PC) != CALLEE or cpu.reg_read(UC_ARM64_REG_SP) % 16:
         raise AssertionError("C call did not enter the receiver with a 16-byte aligned stack")
+    if shadow:
+        # Tail transfers retain the original LR. Ordinary calls must
+        # save that LR on the Fuchsia shadow stack before the transfer.
+        sp = cpu.reg_read(UC_ARM64_REG_X18)
+        tail = sp == shadow_base and cpu.reg_read(UC_ARM64_REG_LR) == END
+        if not tail and (sp != shadow_base + 8 or int.from_bytes(cpu.mem_read(shadow_base, 8), "little") != END):
+            raise AssertionError("missing shadow return address at callee entry")
     cpu.emu_start(CALLEE, END, count=512)
+    if shadow and cpu.reg_read(UC_ARM64_REG_X18) != shadow_base:
+        raise AssertionError("shadow stack was not restored")
     if cpu.reg_read(UC_ARM64_REG_PC) != END or cpu.reg_read(UC_ARM64_REG_SP) != STACK:
         raise AssertionError("C call did not restore the stack and return")
     if result == "u64":

@@ -400,6 +400,14 @@ a Linux exit syscall under QEMU. They do not exercise a Fuchsia runtime.
 The supported configuration uses aborting panics and the default shadow
 call stack without sanitizer recovery or ignore lists.
 
+For AArch64 Fuchsia, the [register probe](../tools/test-aarch64-elf-registers.py)
+also checks bfloat16 and 15 short SIMD types in registers and stack
+slots at O0 and O3. The [aggregate probe](../tools/test-aarch64-va-hfa.py)
+runs mixed variadic calls with floating-point and vector aggregates.
+At callee entry it checks the saved return address or an intact link
+register for tail transfers. It also checks restoration of x18 on
+return. These checks use Unicorn with an explicitly allocated shadow stack.
+
 ### Conditional compilation
 
 The staged probes check the Haswell Mach-O subtype separately from the
