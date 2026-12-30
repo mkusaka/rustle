@@ -657,6 +657,34 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                                RUSTDOCFLAGS="-Zunstable-options --doctest-build-arg=-Zcodegen-backend=other")
         self.assertTrue("conflicting backend or linker" in rejected.stderr)
 
+    def test_split_build_directory(self):
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        (self.root / "src/main.rs").write_text("fn main() {}\n#[test] fn probe() {}")
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1",
+                           CARGO_BUILD_BUILD_DIR="{workspace-root}/intermediate dir")
+
+                def artifact(target, *args):
+                    result = self.invoke(*args, "--target-dir", target, "--message-format=json", **env)
+                    event, = [row for line in result.stdout.splitlines()
+                              if (row := json.loads(line))["reason"] == "compiler-artifact"
+                              and row["executable"]]
+                    return Path(event["executable"]), event["fresh"]
+
+                binary, _ = artifact("final", "build")
+                self.assertTrue(binary.is_relative_to(self.root / "final/rustle"))
+                first, fresh = artifact("final", "test", "--no-run")
+                self.assertFalse(fresh)
+                self.assertTrue(first.is_relative_to(self.root / "intermediate dir/rustle"))
+                self.assertEqual(artifact("final", "test", "--no-run"), (first, True))
+                other, fresh = artifact("elsewhere", "test", "--no-run")
+                self.assertFalse(fresh)
+                self.assertNotEqual(first, other)
+                self.assertEqual(artifact("final", "test", "--no-run"), (first, True))
+                result = self.invoke("test", "--target-dir", "final", **env)
+                self.assertIn("probe ... ok", result.stdout)
+
     def test_workspace_config_watch(self):
         self.require_clif()
         if not CLI.with_name("rustle-rustc").is_file():
@@ -674,6 +702,7 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
         program = 'fn main(){println!("workspace flag {} 41", cfg!(workspace_cfg));}'
         source.write_text(program)
         env = dict(self.env, RUSTLE_RESIDENT="1", CARGO_PROFILE_DEV_DEBUG="0",
+                   CARGO_BUILD_BUILD_DIR="{workspace-root}/separate build",
                    PATH=str(CLI.parent) + os.pathsep + self.env["PATH"])
         subprocess.run(["cargo", NIGHTLY, "generate-lockfile", "--offline"], env=env,
                        cwd=member, check=True, capture_output=True, timeout=30)
@@ -701,6 +730,7 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                     os.killpg(proc.pid, signal.SIGTERM)
                 proc.wait(timeout=15)
         self.assertTrue((self.root / "output dir/rustle").is_dir())
+        self.assertTrue((self.root / "separate build/rustle").is_dir())
         self.assertFalse((self.root / "target").exists())
 
     def test_inline_config_scalars(self):

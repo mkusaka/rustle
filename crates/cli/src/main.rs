@@ -603,7 +603,8 @@ fn base_dir(
         return Ok(None);
     }
     let target_dir = target_directory(flags)?;
-    let metadata_required = clif && (configured || env::var_os("CARGO_BUILD_TARGET_DIR").is_some());
+    let metadata_required = env::var_os("CARGO_BUILD_BUILD_DIR").is_some()
+        || clif && (configured || env::var_os("CARGO_BUILD_TARGET_DIR").is_some());
     if !metadata_required {
         if let Some(dir) = target_dir {
             return Ok(Some(std::path::absolute(dir)?));
@@ -1123,7 +1124,24 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     if let Some(path) = dump {
         cmd.env("RUSTLE_MIR_OUT", path);
     }
-    let out = base.join("rustle").join(format!("{:016x}", key.finish()));
+    // Resolve Cargo's build-dir templates in the workspace that selected the
+    // targets. Isolate both halves of a split cache when either root changes.
+    let build_base = if env::var_os("CARGO_BUILD_BUILD_DIR").is_some() {
+        workspace
+            .as_ref()
+            .and_then(|data| data["build_directory"].as_str())
+            .map(Path::new)
+            .unwrap_or(&base)
+    } else {
+        &base
+    };
+    if build_base != base {
+        base.hash(&mut key);
+        build_base.hash(&mut key);
+    }
+    let cache = format!("{:016x}", key.finish());
+    let out = base.join("rustle").join(&cache);
+    let build_out = build_base.join("rustle").join(&cache);
     if clif && !watching {
         let root = workspace
             .as_ref()
@@ -1163,7 +1181,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         .env("RUSTLE_BUILTIN_DRIVER", "1")
         .env("RUSTLE_BACKEND", &backend)
         .env("CARGO_TARGET_DIR", &out)
-        .env("CARGO_BUILD_BUILD_DIR", &out)
+        .env("CARGO_BUILD_BUILD_DIR", &build_out)
         .env("RUSTLE_HOSTED", mode_hosted);
     if !hosted {
         cmd.env("CARGO_PROFILE_RELEASE_PANIC", "abort")
@@ -1268,6 +1286,11 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         // Cargo metadata can contain .. or symlinks. inotify walks from
         // the real workspace root, so compare the actual directories.
         let mut exclude = vec![base.join("rustle").canonicalize()?, out.canonicalize()?];
+        if build_out != out {
+            fs::create_dir_all(&build_out)?;
+            exclude.push(build_base.join("rustle").canonicalize()?);
+            exclude.push(build_out.canonicalize()?);
+        }
         if let Some(socket) = env::var_os("RUSTLE_SOCKET") {
             let path = std::path::absolute(socket)?;
             if let Some(socket_dir) = path.parent()

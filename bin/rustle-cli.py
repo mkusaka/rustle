@@ -1227,7 +1227,17 @@ def plan(command, args, env, watch_inputs=None):
     flags = [f for f in flags if not f.startswith("--target-dir=")]
     if option(flags, "--target") is None:
         flags.extend(["--target", TARGET])
-    out = str(Path(base).resolve() / "rustle" / key)
+    base = Path(base).resolve()
+    build_base = base
+    if "CARGO_BUILD_BUILD_DIR" in env:
+        build_base = Path(metadata.get("build_directory", base)).resolve()
+        if build_base != base:
+            # A fresh target must never reuse another target's intermediate artifacts.
+            import hashlib
+            key = hashlib.sha256(key.encode() + os.fsencode(base) + b"\0" +
+                                 os.fsencode(build_base)).hexdigest()[:20]
+    out = str(base / "rustle" / key)
+    build_out = str(build_base / "rustle" / key)
     if hosted and requested != "cranelift":
         print("rustle: hosted compatibility uses LLVM for the Rust runtime and unsupported code",
               file=sys.stderr)
@@ -1243,7 +1253,7 @@ def plan(command, args, env, watch_inputs=None):
     if requested == "cranelift" and "RUSTLE_RUSTC_PROXY" in env:
         # Build scripts may invoke $RUSTC without Cargo's outer wrapper.
         env["RUSTC"] = env["RUSTLE_RUSTC_PROXY"]
-    env.update(CARGO_TARGET_DIR=out, CARGO_BUILD_BUILD_DIR=out,
+    env.update(CARGO_TARGET_DIR=out, CARGO_BUILD_BUILD_DIR=build_out,
                RUSTC_WRAPPER=str(wrapper_path), RUSTLE_WRAPPING="1")
     if command == "clippy":
         env["CARGO"] = cargo
@@ -1343,7 +1353,8 @@ def main(args):
     inputs = set() if command == "watch" else None
     cmd, root, target = plan(command, rest, env, inputs)
     if command == "watch":
-        watch(cmd, root, {target, Path(env["CARGO_TARGET_DIR"])}, env, inputs)
+        build = Path(env["CARGO_BUILD_BUILD_DIR"])
+        watch(cmd, root, {target, Path(env["CARGO_TARGET_DIR"]), build.parent, build}, env, inputs)
     else:
         os.execvpe(cmd[0], cmd, env)
 
