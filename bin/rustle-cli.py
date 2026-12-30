@@ -2023,6 +2023,21 @@ def may_build_artifact(members, selected):
     return False
 
 
+def name_match(spec, name):
+    # Only rule out names using literal text and a single wildcard.
+    if any(c in spec for c in "?[/#:@\\") or spec.count("*") > 1:
+        return None
+    prefix, star, suffix = spec.partition("*")
+    if not star:
+        return spec == name
+    return name.startswith(prefix) and name[len(prefix):].endswith(suffix)
+
+
+def bare_executable(target, build_script):
+    # A library example may contain #![no_main] without an executable entry.
+    return "bin" in target.get("crate_types", ["bin"]) and bare_root([target["src_path"]], build_script=build_script)
+
+
 def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
     groups, complex_selection, glob, harness = member_options(flags, metadata, harness)
     workspace = bool({"--workspace", "--all"} & set(flags))
@@ -2032,17 +2047,34 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
         if resolved is not None:
             return any(unit["pkg_id"] == package["id"] for unit in resolved)
         if workspace:
-            return package["name"] not in groups["--exclude"]
+            return not any(name_match(spec, package["name"]) for spec in groups["--exclude"])
         if groups["--package"]:
-            return package["name"] in groups["--package"]
+            for spec in groups["--package"]:
+                matched = name_match(spec, package["name"])
+                if matched or (matched is None and selector_needs_graph(spec, metadata["packages"])):
+                    return True
+            return False
         return package["id"] in metadata["workspace_default_members"]
+
+    bins, examples = groups["--bin"], groups["--example"]
+    include_dev = bool(examples) or "--examples" in flags
+    hosted = bool(harness) or "--lib" in flags
+    defaults = not bins and not examples and "--bins" not in flags and "--examples" not in flags and not hosted
+
+    def candidate(target):
+        kind = target["kind"][0]
+        if kind == "bin":
+            aggregate, names = defaults or "--bins" in flags, bins
+        elif kind == "example":
+            aggregate, names = "--examples" in flags, examples
+        else:
+            return False
+        return harness or aggregate or any(name_match(spec, target.get("name", "")) is not False for spec in names)
 
     # A test can build unselected binary artifacts through dependencies.
     def possible():
-        patterns = any(selector_needs_graph(spec, metadata["packages"])
-                       for spec in groups["--package"] | groups["--exclude"])
-        scan_all = patterns or (harness and may_build_artifact(metadata["packages"], selected))
-        return any(t["kind"][0] in ("bin", "example") and bare_root([t["src_path"]], build_script=False)
+        scan_all = harness and may_build_artifact(metadata["packages"], selected)
+        return any(candidate(t) and bare_executable(t, False)
                    for p in metadata["packages"] if scan_all or selected(p) for t in p["targets"])
 
     if complex_selection or harness:
@@ -2051,11 +2083,6 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
         if not possible():
             return False, False
         resolved, host_units = build_roots(flags, env if env is not None else os.environ, harness=harness)
-    bins, examples = groups["--bin"], groups["--example"]
-    include_dev = bool(examples) or "--examples" in flags
-    hosted = bool(harness) or "--lib" in flags
-    defaults = not bins and not examples and "--bins" not in flags and "--examples" not in flags and not hosted
-
     members = [p for p in metadata.get("packages", []) if selected(p)]
     # A run uses its own default-run and ambiguity rules even when
     # Cargo resolved the package IDs in a build graph.
@@ -2100,9 +2127,7 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
                 if run_seen:
                     return False, False
                 run_seen = True
-            # Library examples can have #![no_main] without an executable entry.
-            if ("bin" not in target.get("crate_types", ["bin"])
-                    or not bare_root([target["src_path"]], build_script=build_script)):
+            if not bare_executable(target, build_script):
                 hosted = True
                 continue
             member_selected = True

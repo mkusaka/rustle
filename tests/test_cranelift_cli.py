@@ -545,6 +545,10 @@ class WorkspaceSelection(unittest.TestCase):
                 for harness in (None, "test"):
                     self.assertEqual(classify(data, flags, harness=harness), (False, False))
             self.assertEqual(classify(data, ["-pbare:0.1"], running=True), (True, False))
+            self.assertEqual(classify(data, ["-pb*", "--lib"]), (False, False))
+            for flags in (["-ph*t"], ["--workspace", "--exclude=b*"], ["--bin=h*"]):
+                self.assertEqual(classify(data, flags), (False, False))
+            self.assertEqual(classify(data, ["--example=demo-*"]), (False, False))
 
     def test_transitive_artifact_requires_cargo(self):
         requires = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["may_build_artifact"]
@@ -1549,6 +1553,17 @@ pub fn entry() -> u8 { 42 }
                                "requires the Cranelift engine")
                     self.assertIn(message, result.stderr)
 
+    def test_unselected_bare_example(self):
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        (self.root / "src/lib.rs").touch()
+        (self.root / "examples").mkdir()
+        (self.root / "examples/firmware.rs").write_text("#![no_main]")
+        for item in ("0", "1"):
+            for flags in (["-pclif_app@0.1", "--bin=clif_*"], ["-pclif_*", "--lib"]):
+                with self.subTest(python=item, flags=flags):
+                    self.invoke("build", *flags, "--config", "unstable.allow-features=[]",
+                                RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item)
+
     def test_auto_hosted_member_with_restricted_unstable_features(self):
         self.env.pop("RUSTLE_MIR_ADAPTER", None)
         with (self.root / "Cargo.toml").open("a") as manifest:
@@ -1569,6 +1584,7 @@ pub fn entry() -> u8 { 42 }
             with self.subTest(python=item):
                 env = dict(RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item)
                 self.invoke("build", "-pclif_app@0.1", "--bin=clif_*", "--config", "unstable.allow-features=[]", **env)
+                self.invoke("build", "-pclif_*", "--config", "unstable.allow-features=[]", **env)
                 policy = ["--config", 'unstable.allow-features=["panic-abort-tests"]']
                 ran = self.invoke("run", "-p", "clif_app@0.1.0", *policy, **env)
                 self.assertEqual(ran.stdout.strip(), "ok")

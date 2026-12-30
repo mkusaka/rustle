@@ -955,6 +955,31 @@ fn may_build_artifact(
     false
 }
 
+// A single * between literal strings can rule out a candidate. Leave
+// package URLs and more complex patterns to Cargo's graph.
+fn name_match(spec: &str, name: &str) -> Option<bool> {
+    if spec.contains(['?', '[', '/', '#', ':', '@', '\\']) {
+        return None;
+    }
+    let Some((prefix, suffix)) = spec.split_once('*') else {
+        return Some(spec == name);
+    };
+    (!suffix.contains('*')).then(|| {
+        name.strip_prefix(prefix)
+            .is_some_and(|tail| tail.ends_with(suffix))
+    })
+}
+
+// Library examples can have #![no_main] without an executable entry.
+fn bare_executable(target: &serde_json::Value, build_script: bool) -> bool {
+    target["crate_types"]
+        .as_array()
+        .is_none_or(|types| types.iter().any(|kind| kind == "bin"))
+        && target["src_path"]
+            .as_str()
+            .is_some_and(|s| bare_file(Path::new(s), build_script))
+}
+
 fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -> Result<bool> {
     let members = data["packages"]
         .as_array()
@@ -978,9 +1003,13 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
     let selected = |p: &serde_json::Value| {
         let name = p["name"].as_str().unwrap_or_default();
         if all {
-            !exclusions.contains(&name)
+            !exclusions
+                .iter()
+                .any(|spec| name_match(spec, name) == Some(true))
         } else if !packages.is_empty() {
-            packages.contains(&name)
+            packages.iter().any(|spec| {
+                name_match(spec, name).unwrap_or_else(|| selector_needs_graph(spec, members))
+            })
         } else {
             data["workspace_default_members"]
                 .as_array()
@@ -989,24 +1018,29 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
     };
     let mut host_units = None;
     let harnesses = harness_action(flags).is_some();
+    let all_examples = flags.iter().any(|flag| flag == "--examples");
+    let include_dev = all_examples || !examples.is_empty();
+    let mut hosted = harnesses || flags.iter().any(|flag| flag == "--lib");
+    let defaults = bins.is_empty() && examples.is_empty() && !all_bins && !all_examples && !hosted;
     // Test harnesses may pull in unselected binary artifacts through
     // dependencies. Otherwise an unrelated bare member cannot affect them.
     // A target pattern cannot expand the set of selected packages.
-    let scan_all = packages
-        .iter()
-        .chain(&exclusions)
-        .any(|s| selector_needs_graph(s, members))
-        || (harnesses && may_build_artifact(members, selected));
+    let scan_all = harnesses && may_build_artifact(members, selected);
     let possible = || {
         members
             .iter()
             .filter(|p| scan_all || selected(p))
             .flat_map(|p| p["targets"].as_array().into_iter().flatten())
             .any(|target| {
-                matches!(target["kind"][0].as_str(), Some("bin" | "example"))
-                    && target["src_path"]
-                        .as_str()
-                        .is_some_and(|s| bare_file(Path::new(s), false))
+                let name = target["name"].as_str().unwrap_or_default();
+                let named =
+                    |specs: &[&str]| specs.iter().any(|s| name_match(s, name) != Some(false));
+                let candidate = match target["kind"][0].as_str() {
+                    Some("bin") => harnesses || defaults || all_bins || named(&bins),
+                    Some("example") => harnesses || all_examples || named(&examples),
+                    _ => false,
+                };
+                candidate && bare_executable(target, false)
             })
     };
     let resolved = if complex || harnesses {
@@ -1025,10 +1059,6 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
     } else {
         None
     };
-    let all_examples = flags.iter().any(|flag| flag == "--examples");
-    let include_dev = all_examples || !examples.is_empty();
-    let mut hosted = harnesses || flags.iter().any(|flag| flag == "--lib");
-    let defaults = bins.is_empty() && examples.is_empty() && !all_bins && !all_examples && !hosted;
     let members = members.iter().filter(|p| {
         if let Some(units) = &resolved {
             return units.iter().any(|unit| unit["pkg_id"] == p["id"]);
@@ -1128,14 +1158,7 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
                 }
                 run_seen = true;
             }
-            // Library examples can have #![no_main] without an executable entry.
-            if target["crate_types"]
-                .as_array()
-                .is_some_and(|types| !types.iter().any(|kind| kind == "bin"))
-                || !target["src_path"]
-                    .as_str()
-                    .is_some_and(|s| bare_file(Path::new(s), build_script))
-            {
+            if !bare_executable(target, build_script) {
                 hosted = true;
                 continue;
             }
@@ -3963,6 +3986,13 @@ mod tests {
         assert!(!selection(&["build", "-p", "host@0.1.0"])?);
         assert!(!selection(&["build", "-phost@0.1", "--bin=h*"])?);
         assert!(!selection(&["build", "-pbare@0.10"])?);
+        assert!(!selection(&["build", "-pb*", "--lib"])?);
+        assert!(!selection(&["build", "-ph*t"])?);
+        assert!(!selection(&["build", "--workspace", "--exclude=b*"])?);
+        assert!(!selection(&["build", "--bin=h*"])?);
+        assert_eq!(super::name_match("ab*bc", "abc"), Some(false));
+        assert_eq!(super::name_match("h?st", "host"), None);
+        assert!(!selection(&["build", "--example", "demo-*"])?);
         assert!(!selection(&["test", "-p", "host"])?);
         assert!(!selection(&["test", "--workspace", "--exclude=bare:0.1"])?);
         assert!(selection(&["run", "-p", "bare:0.1"])?);
