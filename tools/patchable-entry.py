@@ -15,20 +15,24 @@ def replace(file, anchor, new):
 
 driver = "driver/aot.rs"
 module = "unwind_module.rs"
-replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-pfe-v1) (rustle-aarch64-pfe-v1) (rustle-xray-pfe-v1) (rustle-xray-wide-tail-v1)")
+replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-pfe-v1) (rustle-aarch64-pfe-v1) (rustle-rv64-pfe-v1) (rustle-xray-pfe-v1) (rustle-xray-wide-tail-v1)")
 anchor = "    let target_tuple = crate::target_tuple(sess);"
 replace("lib.rs", anchor, anchor + """
     if jit && sess.opts.unstable_opts.instrument_xray.as_ref().is_some_and(|x| !x.never) {
         sess.dcx().fatal("XRay entries require ahead-of-time code generation");
     }
     if sess.opts.unstable_opts.patchable_function_entry != Default::default()
-        && (jit || !(rustle_can_pad(sess) || rustle_arm64_pad(sess)))
+        && (jit || !(rustle_can_pad(sess) || rustle_arm64_pad(sess) || rustle_rv64_pad(sess)))
     {
-        sess.dcx().fatal("patchable function entries require x86-64 or AArch64 GNU/Linux AOT code generation");
+        sess.dcx().fatal("patchable function entries require x86-64, AArch64 or RV64GC GNU/Linux AOT code generation");
     }
 """)
 with (src / "lib.rs").open("a") as lib:
     lib.write("""
+fn rustle_rv64_pad(sess: &rustc_session::Session) -> bool {
+    sess.opts.target_triple.to_string() == "riscv64gc-unknown-linux-gnu"
+}
+
 fn rustle_arm64_pad(sess: &rustc_session::Session) -> bool {
     sess.opts.target_triple.to_string() == "aarch64-unknown-linux-gnu"
 }
@@ -80,20 +84,21 @@ replace(driver, anchor, """                let xray = tcx.sess.opts.unstable_opt
                         && !matches!(attrs.instrument_fn, Some(rustc_attr_ir::InstrumentFnAttr::Off)),
                 );
                 let arm64 = crate::rustle_arm64_pad(tcx.sess);
-                if entry_pad.is_some() && !arm64 && !crate::rustle_can_pad(tcx.sess) {
-                    tcx.dcx().fatal("patchable entries require x86-64 or AArch64 GNU/Linux code generation");
+                let rv64 = crate::rustle_rv64_pad(tcx.sess);
+                if entry_pad.is_some() && !arm64 && !rv64 && !crate::rustle_can_pad(tcx.sess) {
+                    tcx.dcx().fatal("patchable entries require x86-64, AArch64 or RV64GC GNU/Linux code generation");
                 }
-                // A pure alignment request adds no entry instructions. The object
-                // writer supplies the requested ELF alignment, including for
-                // trait method shims. Keep actual patchable entries gated above.
                 if let Some(align) = attrs.alignment
-                    && align.bytes() > 1 && (arm64 || crate::rustle_can_pad(tcx.sess)
-                        || tcx.sess.opts.target_triple.to_string() == "riscv64gc-unknown-linux-gnu")
+                    && align.bytes() > 1 && (arm64 || rv64 || crate::rustle_can_pad(tcx.sess))
                 {
                     entry_pad.get_or_insert_with(Default::default).alignment = align.bytes() as u32;
                 }
                 if arm64 && let Some(pad) = &mut entry_pad {
                     pad.arm64 = true;
+                }
+                if rv64 && let Some(pad) = &mut entry_pad {
+                    pad.rv64_width = if tcx.sess.internal_target_features
+                        .contains(&rustc_span::Symbol::intern("zca")) { 2 } else { 4 };
                 }
 """ + anchor)
 anchor = "                    module.global_asm.push_str(&crate::abi::wide_entry(tcx, instance, &body, linkage));"

@@ -98,6 +98,8 @@ MANIFEST_OPTIONS = ("bindeps", "script", "profile-rustflags", "codegen-backend",
 
 
 def manifest_setting(key):
+    if key.strip(" \t") == "unstable.allow-features":
+        return True
     table, _, name = key.partition(".")
     return table.strip(" \t") == "unstable" and name.strip(" \t") in MANIFEST_OPTIONS
 
@@ -474,9 +476,9 @@ def inline_config_allowed(text, *, targets_only=False):
     boolean = value in ("true", "false")
     number = int(value) if re.fullmatch(r"[+-]?(?:0|[1-9][0-9]{0,9})", value) else None
     runner = target_field(key) == "runner"
-    build_std = key in ("unstable.build-std", "unstable.build-std-features")
+    name_list = key in ("unstable.build-std", "unstable.build-std-features", "unstable.allow-features")
     links = links_field(key)
-    if runner or build_std or key == "paths" or flag_key(key) or links:
+    if runner or name_list or key == "paths" or flag_key(key) or links:
         import tomllib
         if key.startswith("profile.") and not value.startswith("["):
             return False
@@ -487,7 +489,7 @@ def inline_config_allowed(text, *, targets_only=False):
         except tomllib.TOMLDecodeError:
             return False
         args = table.get("args")
-        if build_std:
+        if name_list:
             return len(table) == 1 and isinstance(args, list) and all(
                 isinstance(s, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", s) for s in args)
         if links:
@@ -673,7 +675,8 @@ def config_settings(table, base, prefix=""):
             if not anchored:
                 item = str(base / item)
         elif not (isinstance(item, (str, bool, int)) or
-                  ((name in ("build.target", "unstable.build-std", "unstable.build-std-features")
+                  ((name in ("build.target", "unstable.build-std", "unstable.build-std-features",
+                              "unstable.allow-features")
                     or flag_key(name) or links_field(name)) and isinstance(item, list)
                    and all(isinstance(t, str) for t in item))):
             raise Error("unsupported inline --config file setting")

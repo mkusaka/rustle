@@ -494,6 +494,9 @@ two or four `f64` values, or two or four 64-bit vectors of `u32`.
 Explicit alignment does not change the field width. If only v7 remains,
 the whole record goes on the stack. Each target runs 416 additional
 LLVM controls and 832 mixed calls across ordinary and variadic functions.
+For named records aligned to 4, 8, 32 or 64 bytes, each target adds 152
+controls and 304 mixed calls. The named record follows either seven
+or nine floating-point arguments, so it cannot fit in registers.
 
 The GNU C receiver on GNU/Linux and musl Linux uses `va_arg` to read the
 same aligned records, unnamed vectors of the widths and lane types above,
@@ -728,6 +731,22 @@ It also executes `clz` in a function with `#[target_feature(enable = "zbb")]`
 and in `global_asm!` with either `-Ctarget-feature=+zbb` or
 `-Ctarget-cpu=sifive-p550`. GNU as receives the enabled extensions.
 A function-specific extension is scoped to its assembly template.
+
+The [RV64 entry probe](../tools/test-riscv64-patchable-entry.py) checks
+`-Zpatchable-function-entry`, attribute overrides, linker garbage
+collection, shared and custom sections, alignment and panic cleanup.
+Patch counts are instructions. With Zca, each NOP is two bytes.
+With `-Ctarget-feature=-c,-zca` each NOP is four bytes. When a prefix
+and `#[rustc_align]` are both present, Rustle aligns the public function
+and the pinned LLVM backend aligns the start of the prefix. Both tables
+point to the first patch instruction.
+
+With `-Zemit-stack-sizes`, the [RV64 frame probe](../tools/test-riscv64-stack-sizes.py)
+compares linked ELF records with stack pointer changes observed by an
+assembly helper. The cases include a large local array and a tail call
+that needs additional stack space for its arguments. The test also
+checks an unused function after linker garbage collection and repeats
+the measurements with patchable entries.
 
 On RV64GC GNU/Linux, ordinary C and Rust functions can transfer control
 with `become` when the caller and callee have identical lowered signatures

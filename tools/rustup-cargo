@@ -65,6 +65,7 @@ while (( $# )); do
                 unstable-options)
                     unstable_options=true
                     globals+=("-Z$unstable") ;;
+                allow-features|allow-features=*|no-index-update|msrv-policy|prerelease|\
                 host-config|target-applies-to-host|any-build-script-metadata|dual-proc-macros|\
                 avoid-dev-deps|bindeps|feature-unification|build-analysis|mem-stats|section-timings|sbom|\
                 binary-dep-depinfo|rustdoc-depinfo|rustdoc-scrape-examples|rustdoc-mergeable-info|rustdoc-map|\

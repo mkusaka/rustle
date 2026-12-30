@@ -390,10 +390,11 @@ pub(crate) const MANIFEST_OPTIONS: &[&str] = &[
 
 pub(crate) fn manifest_setting(text: &str) -> bool {
     text.split_once('=').is_some_and(|(key, _)| {
-        key.split_once('.').is_some_and(|(table, name)| {
-            table.trim_matches([' ', '\t']) == "unstable"
-                && MANIFEST_OPTIONS.contains(&name.trim_matches([' ', '\t']))
-        })
+        key.trim_matches([' ', '\t']) == "unstable.allow-features"
+            || key.split_once('.').is_some_and(|(table, name)| {
+                table.trim_matches([' ', '\t']) == "unstable"
+                    && MANIFEST_OPTIONS.contains(&name.trim_matches([' ', '\t']))
+            })
     })
 }
 
@@ -487,16 +488,19 @@ fn allowed(text: &str) -> bool {
     };
     let key = key.trim_matches([' ', '\t']);
     let runner = target_field(key) == Some("runner");
-    let build_std = matches!(key, "unstable.build-std" | "unstable.build-std-features");
+    let name_list = matches!(
+        key,
+        "unstable.build-std" | "unstable.build-std-features" | "unstable.allow-features"
+    );
     let links = links_field(key);
-    if runner || build_std || key == "paths" || flag_key(key) || links.is_some() {
+    if runner || name_list || key == "paths" || flag_key(key) || links.is_some() {
         // Unlike build.rustflags, Cargo profile flags require an array.
         return (!key.starts_with("profile.") || value.trim_start().starts_with('['))
             && !value.contains(['\n', '\r', '#'])
             && toml::from_str::<toml::Table>(&format!("args={value}")).is_ok_and(|t| {
                 t.len() == 1
                     && t.get("args").is_some_and(|args| {
-                        if build_std {
+                        if name_list {
                             // Cargo accepts empty lists for these settings.
                             args.as_array().is_some_and(|items| {
                                 items.iter().all(|item| {
@@ -788,7 +792,10 @@ fn collect_settings(
             toml::Value::Array(items)
                 if matches!(
                     name.as_str(),
-                    "build.target" | "unstable.build-std" | "unstable.build-std-features"
+                    "build.target"
+                        | "unstable.build-std"
+                        | "unstable.build-std-features"
+                        | "unstable.allow-features"
                 ) || flag_key(&name)
                     || links_field(&name).is_some() =>
             {
@@ -1468,6 +1475,8 @@ mod tests {
             "unstable.build-std=[]",
             "unstable.build-std=['core','alloc']",
             "unstable.build-std-features=['compiler-builtins-mem']",
+            "unstable.allow-features=['trait_alias','bindeps']",
+            "unstable.allow-features=[]",
             "unstable . profile-rustflags = true",
             "paths=['ci/path fork', 'local']",
             "profile.dev.rustflags=['--cfg=project_ci']",
@@ -1565,6 +1574,10 @@ mod tests {
             "unstable.build-std='core'",
             "unstable.build-std=[1]",
             "unstable.build-std-features=['--cfg=bad']",
+            "unstable.allow-features=true",
+            "unstable.allow-features='trait_alias'",
+            "unstable.allow-features=['trait_alias',1]",
+            "unstable.allow-features=['-Zbindeps']",
             "unstable.build-std-features=['']",
             "unstable.feature-unification='yes'",
             "unstable.public-dependency='false'",

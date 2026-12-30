@@ -16,6 +16,13 @@ from test_hosted import ROOT, PLUGIN, CLI, NIGHTLY
 
 
 class WorkspaceSelection(unittest.TestCase):
+    def test_allowed_unstable_features(self):
+        allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
+        for value in ("[]", "['trait_alias','bindeps']"):
+            self.assertTrue(allowed("unstable.allow-features=" + value))
+        for value in ("true", "'trait_alias'", "['trait_alias',1]", "['-Zbindeps']"):
+            self.assertFalse(allowed("unstable.allow-features=" + value))
+
     def test_artifact_manifest_opt_in(self):
         enabled = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["manifest_opt_in"]
         for args in (["-Z", "bindeps"], ["-Z=bindeps"], ["-vZbindeps"]):
@@ -3353,6 +3360,22 @@ fn main() { println!("{}", rustle_live_marker(41)); }
                                              RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1")
                     self.assertEqual(configured.stdout.strip(), "standalone")
                     self.assertFalse((self.root / "target").exists())
+
+    def test_unstable_feature_policy(self):
+        self.require_clif()
+        (self.root / "src/lib.rs").write_text("#![feature(trait_alias)]\npub trait Alias = Send + Sync;\n")
+        (self.root / "ci.toml").write_text("[unstable]\nallow-features=['trait_alias']\n")
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_PYTHON=item)
+                self.invoke("check", "--lib", "--config", "ci.toml", **env)
+                denied = self.invoke("check", "--lib", "--config", "unstable.allow-features=[]",
+                                     ok=False, **env)
+                self.assertIn("E0725", denied.stderr)
+                self.assertIn("trait_alias", denied.stderr)
+                rejected = self.invoke("check", "--lib", "-Zbindeps", "--config",
+                                       "unstable.allow-features=['trait_alias']", ok=False, **env)
+                self.assertIn("the feature `bindeps` is not in the list of allowed features", rejected.stderr)
 
     def test_package_msrv_hints(self):
         self.require_clif()

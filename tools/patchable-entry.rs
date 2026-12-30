@@ -2,6 +2,8 @@
 pub(crate) struct EntryPad {
     pub(crate) alignment: u32,
     pub(crate) arm64: bool,
+    // Byte width of a RISC-V NOP, or zero on other targets.
+    pub(crate) rv64_width: u32,
     arm_bti: bool,
     ibt: bool,
     prefix: u8,
@@ -47,6 +49,7 @@ impl EntryPad {
         (prefix != 0 || entry != 0 || xray || xray_exit || fentry || ibt).then_some(Self {
             alignment: 0,
             arm64: false,
+            rv64_width: 0,
             arm_bti: false,
             ibt,
             prefix,
@@ -175,7 +178,7 @@ impl EntryPad {
 
     // rustc counts instructions, while ELF, CFI and CLIF offsets are bytes.
     fn prefix_bytes(&self) -> u32 {
-        u32::from(self.prefix) * if self.arm64 { 4 } else { 1 }
+        u32::from(self.prefix) * if self.arm64 { 4 } else { self.rv64_width.max(1) }
     }
 
     fn public_offset(&self) -> u32 {
@@ -198,6 +201,9 @@ impl EntryPad {
     }
 
     fn entry_size(&self) -> u32 {
+        if self.rv64_width != 0 {
+            return u32::from(self.entry) * self.rv64_width;
+        }
         if self.arm64 {
             return self.sled_gap() + if self.xray { 32 } else if self.arm_bti { 4 } else { 0 };
         }
@@ -255,7 +261,14 @@ impl EntryPad {
             let entry = if traced || aligned { public as usize } else { (self.body - self.entry_size()) as usize };
             bytes[entry..entry + 4].copy_from_slice(&ENDBR64);
         }
-        if self.arm64 {
+        if self.rv64_width != 0 {
+            // c.nop or addi x0, x0, 0. Keep the original CLIF body
+            // alignment, including any padding before the first patch.
+            let nop: &[u8] = if self.rv64_width == 2 { &[1, 0] } else { &[0x13, 0, 0, 0] };
+            for word in bytes.chunks_exact_mut(nop.len()) {
+                word.copy_from_slice(nop);
+            }
+        } else if self.arm64 {
             // AArch64 XRay sleds are eight instructions. The unpatched
             // entry jumps over seven NOPs to the original prologue.
             for word in bytes.chunks_exact_mut(4) {
@@ -430,7 +443,13 @@ impl EntryPad {
                     addend: i64::try_from(start).unwrap() - i64::from(prefix)
                         + if self.arm_bti && prefix == 0 { 4 } else { 0 },
                     flags: RelocationFlags::Elf {
-                        r_type: if self.arm64 { elf::R_AARCH64_ABS64 } else { elf::R_X86_64_64 },
+                        r_type: if self.arm64 {
+                            elf::R_AARCH64_ABS64
+                        } else if self.rv64_width != 0 {
+                            elf::R_RISCV_64
+                        } else {
+                            elf::R_X86_64_64
+                        },
                     },
                 },
             )

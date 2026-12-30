@@ -30,14 +30,20 @@ impl Copy for V128 {}
                 "f128": 0x7fff800012345678fedcba9876543210,
                 "V64": 0xdeadbeef01234567, "V128": 0x102030405060708090a0b0c0d0e0f101}
     cases = []
-    layouts = [(n, ty, "") for n, ty in product((1, 2, 3, 4), kinds)]
+    layouts = [(n, ty, "", 0) for n, ty in product((1, 2, 3, 4), kinds)]
     # Unpadded over-aligned records keep their natural field widths.
     # Test ordinary calls too: a V64 record must not split at v7.
     for n, ty in ((4, "f32"), (2, "f64"), (4, "f64"), (2, "V64"), (4, "V64")):
-        layouts.extend([(n, ty, "fixed"), (n, ty, "named")])
-    for n, ty, mode in layouts:
-        record = f"Record{mode}{n}{ty}"
-        align = ", align(16)" if mode else ""
+        layouts.extend([(n, ty, "fixed", 16), (n, ty, "named", 16)])
+    for ty in ("f16", "BFloat"):
+        layouts.extend([(2, ty, "named", 4), (4, ty, "named", 4), (4, ty, "named", 8)])
+    for ty in ("f128", "V128"):
+        layouts.extend([(2, ty, "named", 32), (4, ty, "named", 32), (4, ty, "named", 64)])
+    layouts.extend([(4, "f64", "named", 32), (4, "V64", "named", 32)])
+    for n, ty, mode, alignment in layouts:
+        tag = mode if alignment in (0, 16) else f"{mode}A{alignment}_"
+        record = f"Record{tag}{n}{ty}"
+        align = f", align({alignment})" if alignment else ""
         suffix = "f64,u64" if mode == "fixed" else "..."
         names = "tail:f64,last:u64" if mode == "fixed" else "mut ap:..."
         load = "" if mode == "fixed" else """
@@ -47,8 +53,11 @@ impl Copy for V128 {}
         src.append(f"#[repr(C{align})] pub struct {record} {{ {decl} }}")
         base = payloads[ty]
         values = [base+i for i in range(n)] + [TAIL]
-        for gp, fp in product((7, 9), (5, 7, 8, 9)):
-            key = f"{mode}{ty}_{n}_{gp}_{fp}"
+        # For additional alignments, force partial register availability
+        # and a spill behind an odd-sized floating-point prefix.
+        prefixes = product((7, 9), (5, 7, 8, 9)) if alignment in (0, 16) else ((9, 7), (7, 9))
+        for gp, fp in prefixes:
+            key = f"{tag}{ty}_{n}_{gp}_{fp}"
             # Scalar prefix arguments leave a controlled number of SIMD
             # registers for the named vector record.
             prefix = "f64" if ty.startswith("V") else ty

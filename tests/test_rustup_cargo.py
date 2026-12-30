@@ -166,6 +166,16 @@ echo 'alias."ci.check.rs" = ["check", "--locked"]'
             self.assertEqual(self.invoke("-Z", name, "build"),
                              ["cargo-rustle", "rustle", "build", "-Z" + name])
 
+    def test_feature_policy_globals(self):
+        for name in ("allow-features", "allow-features=", "allow-features=trait_alias,bindeps",
+                     "no-index-update", "msrv-policy", "prerelease"):
+            with self.subTest(name=name):
+                self.assertEqual(self.invoke("-Z", name, "check"),
+                                 ["cargo-rustle", "rustle", "check", "-Z" + name])
+                self.assertEqual(self.invoke("-Z" + name, "metadata"),
+                                 ["cargo", "-Z" + name, "metadata"])
+
+
     def test_artifact_and_report_globals(self):
         self.assertEqual(self.invoke("-Z=bindeps", "build"),
                          ["cargo-rustle", "rustle", "build", "-Zbindeps"])

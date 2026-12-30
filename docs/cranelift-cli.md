@@ -601,6 +601,12 @@ dependency graph. Use `-Zdirect-minimal-versions` to apply that policy only
 to direct dependencies. These options also accept boolean settings in
 the `[unstable]` table of a `--config` file.
 
+To restrict unstable Cargo and Rust features in CI, pass
+`--config 'unstable.allow-features=["bindeps","trait_alias"]'` or set
+`allow-features` in the `[unstable]` table of a configuration file.
+An empty array denies all unstable features. Include `unstable-options`
+when requesting Cargo's experimental options or a unit graph.
+
 If an offline vendor directory omits dev-dependencies, use
 `cargo rustle build --offline -Zavoid-dev-deps` or
 `--config unstable.avoid-dev-deps=true`. Cargo can then skip those

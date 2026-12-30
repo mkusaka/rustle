@@ -40,6 +40,7 @@ pub fn answer(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
 RS
 cat >build.rs <<'RS'
 fn main() {
+    assert_eq!(std::env::var_os("RUSTLE_NATIVE_RUSTC").is_some(), std::env::var("EXPECT_NATIVE").unwrap() == "1");
     assert_eq!(std::env::var("TARGET").unwrap(), "aarch64-unknown-linux-musl");
     println!("cargo::rustc-env=RUSTLE_TARGET=aarch64-unknown-linux-musl");
 }
@@ -69,6 +70,7 @@ fn check_bin() {
 RS
 for cli in "${RUSTLE_TEST_CLI:-$repo/crates/cli/target/debug/cargo-rustle}" "$repo/bin/rustle-cli.py"; do
     export CARGO_TARGET_DIR="$work/$(basename "$cli")"
+    if [[ "$cli" == "$repo/bin/rustle-cli.py" ]]; then export EXPECT_NATIVE=0; else export EXPECT_NATIVE=1; fi
     args=(--offline --target "$target")
     "$cli" rustle run "${args[@]}" >stdout 2>trace || { cat trace >&2; exit 1; }
     grep -Fxq 42 stdout

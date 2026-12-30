@@ -1,4 +1,4 @@
-"""Compare AAPCS64 .stack_sizes to actual SP changes, including expanded tail calls."""
+"""Compare AArch64 and RV64 .stack_sizes to actual SP changes, including expanded tail calls."""
 import os
 from pathlib import Path
 import subprocess
@@ -40,7 +40,11 @@ pub extern "C" fn discarded() {}
 
 CALLER = r"""
 #include <stdio.h>
+#if defined(__riscv)
+__asm__(".text\n.global sample\n.type sample,@function\nsample: mv a0,sp; ret\n");
+#else
 __asm__(".text\n.global sample\n.type sample,%function\nsample: mov x0,sp; ret\n");
+#endif
 extern unsigned long sample(void *), bigger(unsigned long), bridge(void), leaf(unsigned long);
 int main(void) {
     unsigned long origin = sample(NULL);
@@ -73,16 +77,19 @@ def decode(data):
     return records
 
 
-def main(compiler, plugin):
-    target = "aarch64-unknown-linux-gnu"
+def main(compiler, plugin, arch="aarch64"):
+    rv = arch == "riscv64"
+    target = "riscv64gc-unknown-linux-gnu" if rv else "aarch64-unknown-linux-gnu"
     rustc = [compiler, f"-Zcodegen-backend={plugin}"]
     report = subprocess.check_output([*rustc, "-vV"], text=True, timeout=120)
-    if "(rustle-aarch64-sizes-v1)" not in report:
-        raise SystemExit("Expected the staged ARM64 stack size backend")
+    marker = "rv64" if rv else "aarch64"
+    if f"(rustle-{marker}-sizes-v1)" not in report:
+        raise SystemExit(f"Expected the staged {arch} stack size backend")
     prefix, runner = "", []
     if f"host: {target}" not in report:
-        prefix = "aarch64-linux-gnu-"
-        runner = ["qemu-aarch64", "-L", os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")]
+        prefix = f"{arch}-linux-gnu-"
+        root = os.getenv(f"QEMU_{arch.upper()}_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu"))
+        runner = [f"qemu-{arch}", "-L", root]
     gcc = prefix + "gcc"
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
@@ -103,18 +110,18 @@ def main(compiler, plugin):
             run(gcc, "-fuse-ld=bfd", "-no-pie", "-Wl,--gc-sections", "caller.c", "frame.o", "-o", "probe")
             actual, grown = map(int, run(*runner, "./probe").split())
             if actual < 1552 or grown < 64:
-                raise SystemExit(f"Expected large and expanded ARM64 frames, got {actual}, {grown}")
+                raise SystemExit(f"Expected large and expanded {arch} frames, got {actual}, {grown}")
             symbols = {fields[-1]: int(fields[0], 16) for line in run(prefix + "nm", "probe").splitlines()
                        if len(fields := line.split()) == 3 and fields[1] in ("T", "t")}
             run(prefix + "objcopy", "--dump-section", ".stack_sizes=sizes", "probe")
             records = decode((work / "sizes").read_bytes())
             if "discarded" in symbols or any(addr not in symbols.values() for addr in records):
-                raise SystemExit("Orphan ARM64 record after section GC")
+                raise SystemExit(f"Orphan {arch} record after section GC")
             for key, expected in (("leaf", 16), ("bigger", actual), ("transfer", grown)):
                 size = records.get(symbols[key])
                 if size != expected:
-                    raise SystemExit(f"Wrong ARM64 frame size for {key}: {size}, expected {expected}")
-            print(f"AArch64 O{level} leaf, large and expanded frames passed (16, {actual}, {grown})")
+                    raise SystemExit(f"Wrong {arch} frame size for {key}: {size}, expected {expected}")
+            print(f"{arch} O{level} leaf, large and expanded frames passed (16, {actual}, {grown})")
 
 
 if __name__ == "__main__":

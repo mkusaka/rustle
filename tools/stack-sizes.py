@@ -1,4 +1,4 @@
-"""Export the final x64 and AArch64 machine frame layouts in ELF .stack_sizes sections."""
+"""Export the final x64, AArch64 and RV64 machine frame layouts in ELF .stack_sizes sections."""
 from pathlib import Path
 import sys
 
@@ -13,15 +13,16 @@ def replace(file, anchor, new):
     path.write_text(text.replace(anchor, new))
 
 
-replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-sizes-v1) (rustle-aarch64-sizes-v1)")
+replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-sizes-v1) (rustle-aarch64-sizes-v1) (rustle-rv64-sizes-v1)")
 anchor = "    let target_tuple = crate::target_tuple(sess);"
 replace("lib.rs", anchor, anchor + """
     if sess.opts.unstable_opts.emit_stack_sizes && (jit ||
         (sess.target.arch != rustc_target::spec::Arch::X86_64
-            && sess.opts.target_triple.to_string() != "aarch64-unknown-linux-gnu") ||
+            && !matches!(sess.opts.target_triple.to_string().as_str(),
+                         "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu")) ||
         sess.target.os != rustc_target::spec::Os::Linux || sess.target.pointer_width != 64)
     {
-        sess.dcx().fatal("stack size metadata requires x86-64 Linux or AArch64 GNU/Linux AOT code generation");
+        sess.dcx().fatal("stack size metadata requires x86-64 Linux, AArch64 or RV64GC GNU/Linux AOT code generation");
     }
 """)
 
@@ -40,7 +41,11 @@ anchor = "        self.unwind_context.add_function(&mut self.module, func, ctx);
 replace(module, anchor, """        if let Some(sizes) = &mut self.stack_sizes {
             let code = &ctx.compiled_code().unwrap().buffer;
             let frame = code.frame_layout().unwrap();
-            if matches!(self.module.isa().triple().architecture, target_lexicon::Architecture::Aarch64(_)) {
+            // Both prologues reserve a linkage frame and may extend the
+            // incoming argument area before saving clobbered registers.
+            if matches!(self.module.isa().triple().architecture,
+                target_lexicon::Architecture::Aarch64(_) | target_lexicon::Architecture::Riscv64(_))
+            {
                 sizes.push((func, u64::from(frame.frame_to_fp_offset) + frame.rustle_frame_header));
             } else {
                 // x64 pushes rbp. Tail calls may grow the incoming argument area
@@ -72,10 +77,10 @@ replace(module, anchor, """        for (id, mut size) in self.stack_sizes.into_i
             product.object.add_relocation(section, write::Relocation {
                 offset: 0, symbol, addend: 0,
                 flags: RelocationFlags::Elf {
-                    r_type: if product.object.architecture() == cranelift_object::object::Architecture::Aarch64 {
-                        elf::R_AARCH64_ABS64
-                    } else {
-                        elf::R_X86_64_64
+                    r_type: match product.object.architecture() {
+                        cranelift_object::object::Architecture::Aarch64 => elf::R_AARCH64_ABS64,
+                        cranelift_object::object::Architecture::Riscv64 => elf::R_RISCV_64,
+                        _ => elf::R_X86_64_64,
                     },
                 },
             }).unwrap();
