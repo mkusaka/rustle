@@ -12,16 +12,24 @@ env = dict(os.environ, RUSTC_BOOTSTRAP="1")
 flags = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Cpanic=abort",
          "-Ccodegen-units=1"]
 runner, linker, nm = [], "gcc", "gcc-nm"
-if len(sys.argv) == 4 and sys.argv[3] in ("aarch64-unknown-linux-gnu", "riscv64gc-unknown-linux-gnu"):
+if len(sys.argv) == 4 and sys.argv[3] in (
+        "aarch64-unknown-linux-gnu", "riscv64gc-unknown-linux-gnu",
+        "aarch64-unknown-linux-musl", "riscv64gc-unknown-linux-musl"):
+    musl = sys.argv[3].endswith("-musl")
+    gnu_target = sys.argv[3].removesuffix("musl") + "gnu" if musl else sys.argv[3]
     arch = "riscv64" if sys.argv[3].startswith("riscv64") else "aarch64"
     report = subprocess.check_output([compiler, "-vV"], env=env, text=True, timeout=120)
-    if f"host: {sys.argv[3]}" not in report:
+    if f"host: {sys.argv[3]}" not in report and f"host: {gnu_target}" not in report:
         guest_lib = os.getenv(f"QEMU_{arch.upper()}_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu"))
-        runner = [f"qemu-{arch}", "-L", guest_lib]
+        runner = [f"qemu-{arch}"]
+        if not musl:
+            runner += ["-L", guest_lib]
         linker, nm = f"{arch}-linux-gnu-gcc", f"{arch}-linux-gnu-nm"
     flags.extend(["--target=" + sys.argv[3], "-Zunstable-options", "-Clinker=" + linker])
+    if musl:
+        flags.extend(["-Clink-self-contained=yes", "-Ctarget-feature=+crt-static"])
 elif len(sys.argv) != 3:
-    raise SystemExit("Expected compiler and backend, optionally followed by a GNU AArch64 or RV64 target")
+    raise SystemExit("Expected compiler and backend, optionally followed by an AArch64 or RV64 GNU or musl target")
 
 
 def expected(level, precise):

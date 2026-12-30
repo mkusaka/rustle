@@ -80,7 +80,9 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
             (!z.autodiff.is_empty()
                 && !(crate::intrinsics::rustle_autodiff_enabled(&z.autodiff)
                     && matches!(sess.opts.target_triple.to_string().as_str(),
-                        "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu")), "-Zautodiff"),
+                        "x86_64-unknown-linux-gnu"
+                        | "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl"
+                        | "riscv64gc-unknown-linux-gnu" | "riscv64gc-unknown-linux-musl")), "-Zautodiff"),
             (z.autodiff_post_passes.is_some(), "-Zautodiff-post-passes"),
             // HostMetadata is implemented entirely by rustc_interface
             // and rustc_monomorphize. It skips codegen and linking, and

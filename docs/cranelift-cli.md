@@ -1107,7 +1107,10 @@ Weak and linkonce definitions bind the descriptor itself weakly. A strong
 definition can override the descriptor and its initializer together.
 A foreign `#[thread_local]` pointer with `#[linkage = "extern_weak"]` instead
 uses a private per-thread pointer cell. Its initializer is the address of an
-ordinary weak symbol, or null if the symbol is absent.
+ordinary weak symbol, or null if the symbol is absent. An optional function
+pointer and a direct declaration may refer to the same function. The
+[static musl probe](../tools/test-musl-weak.py) tests both ordinary and
+thread-local pointers on AArch64 and RV64GC from two threads.
 
 For position-independent executables, use the default PIC model or specify
 `-Crelocation-model=pie`. Both use PIC addressing and let rustc select the
@@ -1151,18 +1154,21 @@ other options such as `--list` it supports.
 
 ## Retag instrumentation
 
-On x86-64, AArch64 and RV64 GNU/Linux, a backend advertising `(rustle-retag-v1)`
+On x86-64, AArch64 and RV64 GNU/Linux and AArch64 and RV64GC Linux with
+musl, a backend advertising `(rustle-retag-v1)`
 accepts `-Zcodegen-emit-retag` for ahead-of-time builds. AArch64 also
 requires `(rustle-aarch64-retag-v1)` and RV64GC requires
 `(rustle-rv64-retag-v1)`. Supply an
 uninstrumented observer when linking. [The retag test](../tools/test-retag.py)
 checks the hook payloads at optimization levels 0 and 3, with and without
-precise interior mutability and pinning information.
+precise interior mutability and pinning information. Pass
+`aarch64-unknown-linux-musl` or `riscv64gc-unknown-linux-musl` after the
+compiler and backend paths to test a static executable.
 
 ## Scalar automatic differentiation
 
-On x86-64, AArch64 and RV64 GNU/Linux, a staged backend advertising
-`(rustle-autodiff-forward-v1)` accepts one `-Zautodiff=Enable`. A backend
+On x86-64, AArch64 and RV64 GNU/Linux and AArch64 and RV64GC Linux with
+musl, a staged backend advertising `(rustle-autodiff-forward-v1)` accepts one `-Zautodiff=Enable`. A backend
 advertising `(rustle-autodiff-nott-v1)` also accepts `NoTT` to omit
 Enzyme type trees. With `(rustle-autodiff-nopostopt-v1)`, `NoPostopt`
 disables a separate post-AD LLVM optimization pipeline. Rustle emits
@@ -1171,7 +1177,12 @@ still follows `-Copt-level`. Each modifier may occur once, either in
 a comma list with `Enable` or as a separate `-Zautodiff` option. Use
 `cargo rustle rustc --bin myapp -- -Zautodiff=Enable` on the pinned nightly.
 AArch64 requires `(rustle-aarch64-autodiff-v1)` and RV64GC requires
-`(rustle-rv64-autodiff-v1)`.
+`(rustle-rv64-autodiff-v1)`. The
+[static musl test](../tools/test-musl-autodiff.py) exercises single- and
+double-precision forward and reverse derivatives at optimization levels
+0 and 3. It checks both sides of a branch and inspects the Rust object
+for external Enzyme references and LLVM bitcode.
+
 For example, this computes the primal value and the directional derivative
 with seed 2 using Cranelift operations directly.
 

@@ -58,9 +58,11 @@ replace("lib.rs", anchor, anchor + """
     if sess.opts.unstable_opts.codegen_emit_retag.is_some()
         && (jit || !(crate::rustle_named_elf(sess) || crate::rustle_rv64_pad(sess))
             || !matches!(sess.opts.target_triple.to_string().as_str(),
-                "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu"))
+                "x86_64-unknown-linux-gnu"
+                    | "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl"
+                    | "riscv64gc-unknown-linux-gnu" | "riscv64gc-unknown-linux-musl"))
     {
-        sess.dcx().fatal("retag hooks require x86-64, AArch64 or RV64 GNU/Linux AOT code generation");
+        sess.dcx().fatal("retag hooks require AOT code generation for x86-64 GNU/Linux or AArch64 or RV64 Linux with GNU or musl");
     }
 """)
 replace("constant.rs", "fn pointer_for_allocation<'tcx>", "pub(crate) fn pointer_for_allocation<'tcx>")
