@@ -924,12 +924,17 @@ def bare_project(metadata, flags):
     example = option(flags, "--example")
     kind = "example" if example else "bin"
     selected = example or option(flags, "--bin")
+    workspace = bool({"--workspace", "--all"} & set(flags))
+    exclusions = set(option_values(flags, "--exclude"))
     found = False
     for p in metadata.get("packages", []):
-        if package:
+        if workspace:
+            if p["name"] in exclusions:
+                continue
+        elif package:
             if p["name"] != package:
                 continue
-        elif not {"--workspace", "--all"} & set(flags) and p["id"] not in metadata["workspace_default_members"]:
+        elif p["id"] not in metadata["workspace_default_members"]:
             continue
         for target in p["targets"]:
             if target["kind"][0] != kind or (selected and selected != target["name"]):

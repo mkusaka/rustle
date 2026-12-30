@@ -14,6 +14,23 @@ import unittest
 from test_hosted import ROOT, PLUGIN, CLI, NIGHTLY
 
 
+class WorkspaceSelection(unittest.TestCase):
+    def test_bare_workspace_exclusions(self):
+        bare = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["bare_project"]
+        with tempfile.TemporaryDirectory() as tmp:
+            packages = []
+            for name in ("bare", "host", "other"):
+                source = Path(tmp) / f"{name}.rs"
+                source.write_text("#![no_main]" if name == "bare" else "fn main() {}")
+                packages.append({"name": name, "targets": [{"kind": ["bin"], "src_path": str(source)}]})
+            data = {"packages": packages}
+            flags = ["--workspace", "--exclude=host"]
+            self.assertFalse(bare(data, flags))
+            flags.extend(["--exclude", "other"])
+            self.assertTrue(bare(data, flags))
+            self.assertFalse(bare(data, [*flags, "--exclude=bare"]))
+
+
 class WatchProfiles(unittest.TestCase):
     def test_watch_final_cargo_config_inputs(self):
         cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))

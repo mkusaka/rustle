@@ -91,6 +91,21 @@ fn mentions_workspace(text: &str) -> bool {
         .any(|token| token == "workspace")
 }
 
+// Match Cargo when invoked from a source directory inside a member.
+// Keep the member manifest, since the workspace root can select other defaults.
+fn nearest_manifest(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .map(|parent| parent.join("Cargo.toml"))
+        .find(|path| path.is_file())
+}
+
+fn project_manifest(flags: &[String]) -> Result<PathBuf> {
+    if let Some(path) = option(flags, "--manifest-path")? {
+        return Ok(path.into());
+    }
+    Ok(nearest_manifest(&env::current_dir()?).unwrap_or_else(|| "Cargo.toml".into()))
+}
+
 // Only the same manifest and unmodified Cargo configuration may reuse
 // the target-selection probe. Keep it scoped to one launcher invocation.
 type WorkspaceProbe = (PathBuf, serde_json::Value);
@@ -106,23 +121,26 @@ fn bare_project(flags: &[String], probe: &mut Option<WorkspaceProbe>) -> Result<
     {
         return Ok(false);
     }
-    let manifest = Path::new(option(flags, "--manifest-path")?.unwrap_or("Cargo.toml"));
+    let manifest = project_manifest(flags)?;
     let Some(dir) = manifest.parent() else {
         return Ok(false);
     };
-    let Some(text) = fs::read_to_string(manifest).ok() else {
+    let Some(text) = fs::read_to_string(&manifest).ok() else {
         return Ok(false);
     };
     if !mentions_workspace(&text)
         && !text.contains("[[bin]]")
         && !dir.join("src/bin").exists()
         && !flags.iter().any(|f| {
-            f.starts_with("--example") || f.starts_with("--package") || f.starts_with("-p")
+            matches!(f.as_str(), "--workspace" | "--all")
+                || f.starts_with("--example")
+                || f.starts_with("--package")
+                || f.starts_with("-p")
         })
     {
         return Ok(bare_file(&dir.join("src/main.rs")));
     }
-    let data = metadata(manifest, &[])?;
+    let data = metadata(&manifest, &[])?;
     let bare = bare_target(flags, &data)?;
     *probe = Some((std::path::absolute(manifest)?, data));
     Ok(bare)
@@ -174,9 +192,27 @@ fn bare_target(flags: &[String], data: &serde_json::Value) -> Result<bool> {
     let kind = if example.is_some() { "example" } else { "bin" };
     let selected = example.or(option(flags, "--bin")?);
     let all = flags.iter().any(|a| a == "--workspace" || a == "--all");
+    // Exact exclusions can remove the last hosted binary. Leave patterns
+    // to Cargo and keep the conservative hosted choice for ambiguous sets.
+    let mut exclusions = Vec::new();
+    let mut args = flags.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--exclude" {
+            exclusions.push(args.next().ok_or("missing argument to --exclude")?.as_str());
+        } else if let Some(name) = arg.strip_prefix("--exclude=") {
+            exclusions.push(name);
+        }
+    }
     let mut found = false;
     for p in data["packages"].as_array().into_iter().flatten() {
-        if let Some(pkg) = package {
+        if all
+            && p["name"]
+                .as_str()
+                .is_some_and(|name| exclusions.contains(&name))
+        {
+            continue;
+        }
+        if let Some(pkg) = package.filter(|_| !all) {
             if p["name"] != pkg {
                 continue;
             }
@@ -555,7 +591,7 @@ fn base_dir(
             return Ok(None);
         }
     }
-    let manifest = Path::new(option(flags, "--manifest-path")?.unwrap_or("Cargo.toml"));
+    let manifest = project_manifest(flags)?;
     if !manifest.is_file() {
         return Ok(None);
     }
@@ -1174,8 +1210,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     }
     cmd.args(tail);
     if watching {
-        let manifest =
-            Path::new(option(flags, "--manifest-path")?.unwrap_or("Cargo.toml")).canonicalize()?;
+        let manifest = project_manifest(flags)?.canonicalize()?;
         let profiles = if clif {
             watch::profile_inputs(&manifest, &configs, workspace.as_ref())?
         } else {
@@ -1317,6 +1352,45 @@ mod tests {
             std::fs::write(path, []).unwrap();
         }
         assert_eq!(super::sorted_paths(dir.path()).unwrap(), paths);
+    }
+
+    #[test]
+    fn nested_member_workspace_exclusions() -> super::Result<()> {
+        let root = tempfile::tempdir()?;
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[workspace]\nmembers=['bare','host','other']\nresolver='2'\n",
+        )?;
+        for name in ["bare", "host", "other"] {
+            let member = root.path().join(name);
+            std::fs::create_dir_all(member.join("src/nested"))?;
+            std::fs::write(
+                member.join("Cargo.toml"),
+                format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n"),
+            )?;
+            std::fs::write(
+                member.join("src/main.rs"),
+                if name == "bare" {
+                    "#![no_main]"
+                } else {
+                    "fn main() {}"
+                },
+            )?;
+        }
+        let manifest = super::nearest_manifest(&root.path().join("bare/src/nested")).unwrap();
+        assert_eq!(manifest, root.path().join("bare/Cargo.toml"));
+        let data = super::metadata(&manifest, &[])?;
+        let mut flags = vec![
+            "build".to_owned(),
+            "--workspace".into(),
+            "--exclude=host".into(),
+        ];
+        assert!(!super::bare_target(&flags, &data)?);
+        flags.extend(["--exclude".into(), "other".into()]);
+        assert!(super::bare_target(&flags, &data)?);
+        flags.push("--exclude=bare".into());
+        assert!(!super::bare_target(&flags, &data)?);
+        Ok(())
     }
 
     #[test]
