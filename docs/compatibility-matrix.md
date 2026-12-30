@@ -35,6 +35,14 @@ signaling NaNs in scalar `copysign`. The level 0 control preserved
 those bits. Rustle passes the cast and sign checks at both levels.
 The differential rows also exercise 17-lane gathers and mask selection.
 
+[The bfloat16 probe](../tools/test-aarch64-bfloat.py) checks all 65,536
+bit patterns of `core::num::f16b` on AArch64 GNU/Linux. It compares the
+widening to `f32` against the expected bits and checks ordering against
+zero. At optimization levels 0 and 3, the stock and Rustle backends
+each build callers and libraries in all four combinations. The calls
+cover Rust scalar arguments, the ninth C argument on the stack, and
+homogeneous triples in floating-point registers.
+
 ## Reproduce the object survey
 
 Use the stock pinned compiler and a matching standalone backend in a rustup

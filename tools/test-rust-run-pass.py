@@ -507,6 +507,7 @@ def options(source, revision, *, target_arch="x86_64"):
             "-Zcontract-checks=yes", "-Zmir-opt-level=3", "-Z mir-opt-level=3",
             "-C panic=abort", "-Cstrip=none", "-Znext-solver", "-Z validate-mir",
             "--cfg foo --check-cfg=cfg(foo)",
+            "--check-cfg=cfg(target_has_reliable_f16b) -Copt-level=3",
         }:
             flags.extend(setting.split())
         elif line in {"compile-flags: --cfg minisimd_const", "compile-flags: --cfg minisimd_const -O",

@@ -90,7 +90,7 @@ def option(args, name):
 MANIFEST_OPTIONS = ("bindeps", "script", "profile-rustflags", "codegen-backend",
                     "panic-immediate-abort", "feature-unification", "public-dependency",
                     "profile-hint-mostly-unused", "hint-min-opt-level", "minimal-versions",
-                    "direct-minimal-versions")
+                    "direct-minimal-versions", "avoid-dev-deps", "sbom")
 
 
 def manifest_setting(key):
@@ -375,7 +375,8 @@ def inline_config_allowed(text, *, targets_only=False):
     boolean = value in ("true", "false")
     number = int(value) if re.fullmatch(r"[+-]?(?:0|[1-9][0-9]{0,9})", value) else None
     runner = target_field(key) == "runner"
-    if runner or key == "paths" or flag_key(key):
+    build_std = key in ("unstable.build-std", "unstable.build-std-features")
+    if runner or build_std or key == "paths" or flag_key(key):
         import tomllib
         if key.startswith("profile.") and not value.startswith("["):
             return False
@@ -386,6 +387,9 @@ def inline_config_allowed(text, *, targets_only=False):
         except tomllib.TOMLDecodeError:
             return False
         args = table.get("args")
+        if build_std:
+            return len(table) == 1 and isinstance(args, list) and all(
+                isinstance(s, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", s) for s in args)
         if key == "paths":
             return len(table) == 1 and isinstance(args, list) and config_args(args) is not None and all(args)
         return len(table) == 1 and (config_args(args) is not None if runner else
@@ -420,7 +424,8 @@ def inline_config_allowed(text, *, targets_only=False):
             threads = (quoted or "").lstrip("0")
             return bool(re.fullmatch(r"[0-9]{1,20}", threads) and int(threads) < 2**64)
         return quoted in ("0", "1") or (name != "RUST_TEST_NOCAPTURE" and quoted == "full")
-    if key in ("build.incremental", "build.analysis.enabled", "net.offline") or manifest_setting(key):
+    if key in ("build.incremental", "build.analysis.enabled", "build.sbom", "net.offline",
+               "unstable.binary-dep-depinfo", "unstable.rustdoc-depinfo") or manifest_setting(key):
         return boolean
     if value.startswith("-") or (number is not None and number >= 2**32):
         return False
@@ -527,7 +532,8 @@ def config_settings(table, base, prefix=""):
             if not anchored:
                 item = str(base / item)
         elif not (isinstance(item, (str, bool, int)) or
-                  ((name == "build.target" or flag_key(name)) and isinstance(item, list)
+                  ((name in ("build.target", "unstable.build-std", "unstable.build-std-features")
+                    or flag_key(name)) and isinstance(item, list)
                    and all(isinstance(t, str) for t in item))):
             raise Error("unsupported inline --config file setting")
         setting = "--config=" + name + "=" + json.dumps(item, ensure_ascii=False)
@@ -1639,7 +1645,7 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
     if len(choices) > 1:
         return False, False
     roots = resolved
-    found = library = run_seen = False
+    found = needs_hosted = run_seen = False
     for p in members:
         build_script = any(t["kind"][0] == "custom-build" for t in p["targets"])
         member_selected = False
@@ -1683,12 +1689,13 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
         hosted |= defaults and not running and not member_selected
         # Cargo builds FFI-only libraries by default, but skips them when
         # building an explicit binary. A multi-output library can list rlib last.
-        library |= member_selected and any(
-            kind in ("lib", "rlib", "dylib") or
+        # Build scripts and procedural macros also require hosted codegen.
+        needs_hosted |= member_selected and (build_script or any(
+            kind in ("lib", "rlib", "dylib", "proc-macro") or
             (defaults and not running and kind in ("cdylib", "staticlib"))
-            for t in p["targets"] for kind in t["kind"])
+            for t in p["targets"] for kind in t["kind"]))
         found |= member_selected
-    return found and not hosted, found and (hosted or library)
+    return found and not hosted, found and (hosted or needs_hosted)
 
 
 def profile_inputs(env, metadata, targets=()):
@@ -2094,7 +2101,7 @@ def split_arguments(command, args):
     return flags, tail
 
 
-def dependency_sources(metadata, inputs):
+def dependency_sources(metadata, inputs, track=None):
     # Bound the scan to direct local dependencies' source trees.
     root = Path(metadata["workspace_root"]).resolve()
     sources = set()
@@ -2105,9 +2112,29 @@ def dependency_sources(metadata, inputs):
             directory = Path(dep["path"]).resolve()
             if directory.is_relative_to(root) or root.is_relative_to(directory):
                 continue
-            if (directory / "Cargo.toml").is_file():
-                sources.add(directory / "src")
-                inputs.update(directory / name for name in ("Cargo.toml", "build.rs", "src"))
+            manifest = directory / "Cargo.toml"
+            if not manifest.is_file() or directory / "src" in sources:
+                continue
+            sources.add(directory / "src")
+            inputs.update((directory / "build.rs", directory / "src"))
+            if track:
+                track(manifest)
+                if manifest.is_symlink():
+                    track(manifest.resolve())
+            else:
+                inputs.add(manifest)
+            import tomllib
+            try:
+                with manifest.open("rb") as stream:
+                    table = tomllib.load(stream)
+            except (OSError, ValueError):
+                continue
+            # Watch only the named files, not their entire parent directories.
+            for section, key in (("lib", "path"), ("package", "build")):
+                settings = table.get(section)
+                value = settings.get(key) if isinstance(settings, dict) else None
+                if isinstance(value, str) and value and not Path(value).is_absolute() and ".." not in Path(value).parts:
+                    inputs.add(directory / value)
     return sources
 
 
@@ -2292,7 +2319,7 @@ def plan(command, args, env, watch_inputs=None, config_files=None, watch_dirs=No
     if watch_inputs is not None and requested == "cranelift":
         watch_inputs.update(profile_inputs(env, metadata, targets))
     if watch_dirs is not None and watch_inputs is not None:
-        watch_dirs.update(dependency_sources(metadata, watch_inputs))
+        watch_dirs.update(dependency_sources(metadata, watch_inputs, record))
     base = target_dir or metadata["target_directory"]
     if "--target-dir" in flags:
         index = flags.index("--target-dir")
@@ -2583,8 +2610,10 @@ if __name__ == "__main__":
         print(f"rustle: {exc}", file=sys.stderr)
         sys.exit(101)
     except (Error, OSError, subprocess.SubprocessError, ValueError) as exc:
-        # output() captures stdout only. Cargo already printed its manifest
-        # diagnostic, so propagate its status without echoing the command.
-        if isinstance(exc, subprocess.CalledProcessError) and tuple(exc.cmd[1:2]) == ("metadata",):
-            sys.exit(exc.returncode if exc.returncode > 0 else 1)
+        # Cargo already printed its diagnostic for a failed metadata or unit
+        # graph query. Preserve its exit status without echoing the command.
+        if isinstance(exc, subprocess.CalledProcessError):
+            if (tuple(exc.cmd[1:2]) == ("metadata",)
+                    or tuple(exc.cmd[2:4]) == ("-Zunstable-options", "--unit-graph")):
+                sys.exit(exc.returncode if exc.returncode > 0 else 1)
         sys.exit(f"rustle: {exc}")

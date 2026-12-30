@@ -291,18 +291,18 @@ fn manifest_opt_in(flags: &[String], name: &str) -> bool {
     })
 }
 
-// The metadata query can report a manifest error before the final Cargo
-// invocation. Keep its exit status and diagnostic together until main.
+// Metadata and unit graph queries can fail before the final Cargo invocation.
+// Keep Cargo's exit status and diagnostic together until main.
 #[derive(Debug)]
-struct MetadataFailure(std::process::Output);
+struct CargoProbeFailure(std::process::Output);
 
-impl std::fmt::Display for MetadataFailure {
+impl std::fmt::Display for CargoProbeFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&String::from_utf8_lossy(&self.0.stderr))
     }
 }
 
-impl std::error::Error for MetadataFailure {}
+impl std::error::Error for CargoProbeFailure {}
 
 fn metadata(manifest: &Path, configs: &[&str], flags: &[String]) -> Result<serde_json::Value> {
     let mut cmd = query_cargo()?;
@@ -324,7 +324,7 @@ fn metadata(manifest: &Path, configs: &[&str], flags: &[String]) -> Result<serde
         .args(configs.iter().map(|value| format!("--config={value}")))
         .output()?;
     if !result.status.success() {
-        return Err(MetadataFailure(result).into());
+        return Err(CargoProbeFailure(result).into());
     }
     Ok(serde_json::from_slice(&result.stdout)?)
 }
@@ -463,7 +463,7 @@ fn build_roots(flags: &[String]) -> Result<Vec<serde_json::Value>> {
         )
         .output()?;
     if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+        return Err(CargoProbeFailure(output).into());
     }
     let graph: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     if graph["version"] != 1 {
@@ -627,14 +627,20 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
                 .any(|target| target["kind"][0] == "custom-build")
         });
         let mut member_selected = false;
-        let mut library = false;
+        // Build scripts and procedural macros are host units. A bare
+        // executable still needs the hosted compiler for those units.
+        let mut needs_hosted = build_script;
         for target in p["targets"].as_array().into_iter().flatten() {
             let name = target["name"].as_str().unwrap_or_default();
             let (named, aggregate) = match target["kind"][0].as_str() {
+                Some("proc-macro") => {
+                    needs_hosted = true;
+                    continue;
+                }
                 Some("lib" | "rlib" | "dylib" | "cdylib" | "staticlib") => {
                     // Cargo builds FFI-only libraries by default, but skips them
                     // for an explicit binary. A linkable crate type may come last.
-                    library = (defaults && !running)
+                    needs_hosted |= (defaults && !running)
                         || target["kind"].as_array().is_some_and(|kinds| {
                             kinds
                                 .iter()
@@ -704,7 +710,7 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
         // A default build includes library-only members. A run or explicit
         // target selection can legitimately skip every target in a member.
         hosted |= defaults && !running && !member_selected;
-        *mixed |= library && member_selected;
+        *mixed |= needs_hosted && member_selected;
         found |= member_selected;
     }
     *mixed |= hosted && found;
@@ -2424,7 +2430,7 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
         } else {
             Vec::new()
         };
-        let sources = watch::dependency_sources(data, workspace, &mut inputs);
+        let sources = watch::dependency_sources(data, workspace, &mut inputs, &mut config_files);
         if clif {
             // A first .cargo/config.toml can appear while watch is running.
             watch::profiles::configure(&mut cmd, &out, Some(workspace));
@@ -2533,7 +2539,7 @@ fn main() -> ExitCode {
     match launch() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            if let Some(failure) = err.downcast_ref::<MetadataFailure>() {
+            if let Some(failure) = err.downcast_ref::<CargoProbeFailure>() {
                 eprint!("{failure}");
                 return ExitCode::from(failure.0.status.code().unwrap_or(1) as u8);
             }

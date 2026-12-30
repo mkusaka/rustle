@@ -95,6 +95,7 @@ pub fn dependency_sources(
     data: &serde_json::Value,
     root: &Path,
     inputs: &mut Vec<PathBuf>,
+    files: &mut ConfigFiles,
 ) -> Vec<PathBuf> {
     let mut sources = std::collections::BTreeSet::new();
     for package in data["packages"].as_array().into_iter().flatten() {
@@ -108,8 +109,39 @@ pub fn dependency_sources(
             }
             let src = dir.join("src");
             if sources.insert(src.clone()) {
-                // Also notice removal and recreation of the source directory.
-                inputs.extend([dir.join("Cargo.toml"), dir.join("build.rs"), src]);
+                // Refresh the plan when Cargo.toml changes the source locations.
+                let manifest = dir.join("Cargo.toml");
+                files.record(&manifest);
+                if manifest.is_symlink()
+                    && let Ok(target) = manifest.canonicalize()
+                {
+                    files.record(&target);
+                }
+                inputs.extend([dir.join("build.rs"), src]);
+                let Some(table) = fs::read_to_string(&manifest)
+                    .ok()
+                    .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+                else {
+                    continue;
+                };
+                // Poll explicit entry files without scanning their parent, which
+                // can contain unrelated packages or the build directory.
+                for (section, key) in [("lib", "path"), ("package", "build")] {
+                    if let Some(name) = table
+                        .get(section)
+                        .and_then(|s| s.get(key))
+                        .and_then(toml::Value::as_str)
+                        && !name.is_empty()
+                        && Path::new(name).components().all(|c| {
+                            matches!(
+                                c,
+                                std::path::Component::Normal(_) | std::path::Component::CurDir
+                            )
+                        })
+                    {
+                        inputs.push(dir.join(name));
+                    }
+                }
             }
         }
     }
@@ -565,12 +597,14 @@ mod tests {
         let lib = dir.path().join("lib");
         fs::create_dir(&root)?;
         fs::create_dir_all(lib.join("src/module"))?;
-        fs::write(lib.join("Cargo.toml"), "")?;
+        fs::write(lib.join("metadata.toml"), "")?;
+        std::os::unix::fs::symlink("metadata.toml", lib.join("Cargo.toml"))?;
         let data = serde_json::json!({"packages":[{"dependencies":[
             {"path": lib}, {"path": lib}, {"path": root}, {"name":"registry_dep"}
         ]}]});
         let mut inputs = Vec::new();
-        let sources = dependency_sources(&data, &root, &mut inputs);
+        let mut files = ConfigFiles::default();
+        let sources = dependency_sources(&data, &root, &mut inputs, &mut files);
         assert_eq!(sources, [lib.join("src")]);
         let mut profiles = Profiles::new(&inputs);
         let fd = subscribe(&root, &[], &sources)?;
@@ -580,6 +614,19 @@ mod tests {
         assert_ne!(drain(&fd)?, Changes::Empty);
         fs::write(lib.join("build.rs"), "fn main() {}")?;
         assert!(profiles.changed());
+        fs::write(
+            lib.join("Cargo.toml"),
+            "[package]\nbuild='generate.rs'\n[lib]\npath='entry.rs'",
+        )?;
+        assert!(files.changed());
+        inputs.clear();
+        dependency_sources(&data, &root, &mut inputs, &mut ConfigFiles::default());
+        let mut profiles = Profiles::new(&inputs);
+        for file in ["generate.rs", "entry.rs"] {
+            fs::write(lib.join(file), "changed")?;
+            assert!(profiles.changed());
+            profiles.reset();
+        }
         Ok(())
     }
 

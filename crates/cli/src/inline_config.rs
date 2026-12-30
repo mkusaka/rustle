@@ -244,6 +244,8 @@ pub(crate) const MANIFEST_OPTIONS: &[&str] = &[
     "hint-min-opt-level",
     "minimal-versions",
     "direct-minimal-versions",
+    "avoid-dev-deps",
+    "sbom",
     "codegen-backend",
     "panic-immediate-abort",
 ];
@@ -308,14 +310,23 @@ fn allowed(text: &str) -> bool {
     };
     let key = key.trim_matches([' ', '\t']);
     let runner = target_field(key) == Some("runner");
-    if runner || key == "paths" || flag_key(key) {
+    let build_std = matches!(key, "unstable.build-std" | "unstable.build-std-features");
+    if runner || build_std || key == "paths" || flag_key(key) {
         // Unlike build.rustflags, Cargo profile flags require an array.
         return (!key.starts_with("profile.") || value.trim_start().starts_with('['))
             && !value.contains(['\n', '\r', '#'])
             && toml::from_str::<toml::Table>(&format!("args={value}")).is_ok_and(|t| {
                 t.len() == 1
                     && t.get("args").is_some_and(|args| {
-                        if key == "paths" {
+                        if build_std {
+                            // Cargo accepts empty lists for these settings.
+                            args.as_array().is_some_and(|items| {
+                                items.iter().all(|item| {
+                                    item.as_str()
+                                        .is_some_and(|s| bare_name(s) && !s.starts_with('-'))
+                                })
+                            })
+                        } else if key == "paths" {
                             args.is_array()
                                 && config_args(args)
                                     .is_some_and(|paths| paths.iter().all(|path| !path.is_empty()))
@@ -381,7 +392,10 @@ fn allowed(text: &str) -> bool {
             _ => false,
         },
         _ if manifest_setting(text) => boolean,
-        ["net", "offline"] | ["build", "incremental"] | ["build", "analysis", "enabled"] => boolean,
+        ["net", "offline"]
+        | ["build", "incremental" | "sbom"]
+        | ["build", "analysis", "enabled"]
+        | ["unstable", "binary-dep-depinfo" | "rustdoc-depinfo"] => boolean,
         ["resolver", "feature-unification"] => {
             matches!(quoted, Some("package" | "selected" | "workspace"))
         }
@@ -528,7 +542,12 @@ fn collect_settings(
             toml::Value::String(value) => serde_json::to_string(value)?,
             toml::Value::Integer(n) => n.to_string(),
             toml::Value::Boolean(b) => b.to_string(),
-            toml::Value::Array(items) if name == "build.target" || flag_key(&name) => {
+            toml::Value::Array(items)
+                if matches!(
+                    name.as_str(),
+                    "build.target" | "unstable.build-std" | "unstable.build-std-features"
+                ) || flag_key(&name) =>
+            {
                 let values = items
                     .iter()
                     .map(toml::Value::as_str)
@@ -952,6 +971,7 @@ mod tests {
             "unstable.hint-min-opt-level=true",
             "unstable.minimal-versions=true",
             "unstable.direct-minimal-versions=true",
+            "unstable.avoid-dev-deps=true",
             "resolver.feature-unification='workspace'",
             "resolver.feature-unification='selected'",
             "resolver.feature-unification='package'",
@@ -971,6 +991,9 @@ mod tests {
             "unstable.codegen-backend=true",
             "unstable.panic-immediate-abort=true",
             "unstable.bindeps=true",
+            "unstable.build-std=[]",
+            "unstable.build-std=['core','alloc']",
+            "unstable.build-std-features=['compiler-builtins-mem']",
             "unstable . profile-rustflags = true",
             "paths=['ci/path fork', 'local']",
             "profile.dev.rustflags=['--cfg=project_ci']",
@@ -1000,6 +1023,11 @@ mod tests {
             "net.offline=true",
             "build.incremental=false",
             "build.analysis.enabled=true",
+            "unstable.sbom=true",
+            "unstable.binary-dep-depinfo=true",
+            "unstable.rustdoc-depinfo=false",
+            "build.sbom=true",
+            "build.sbom=false",
             "profile.release.opt-level='z'",
             "profile.quick-build.opt-level = 2",
             "profile.bench.codegen-units=16",
@@ -1046,11 +1074,17 @@ mod tests {
             "target.'cfg(unix)'.rustflags=['--cfg=ok']\nbuild.rustc='other'",
             "unstable.codegen-backend='llvm'",
             "unstable.other=true",
+            "unstable.build-std=true",
+            "unstable.build-std='core'",
+            "unstable.build-std=[1]",
+            "unstable.build-std-features=['--cfg=bad']",
+            "unstable.build-std-features=['']",
             "unstable.feature-unification='yes'",
             "unstable.public-dependency='false'",
             "unstable.hint-min-opt-level=1",
             "unstable.minimal-versions='all'",
             "unstable.direct-minimal-versions=1",
+            "unstable.avoid-dev-deps='yes'",
             "unstable.profile-hint-mostly-unused=[]",
             "profile.dev.hint-mostly-unused=2",
             "resolver.feature-unification='all'",
@@ -1108,6 +1142,10 @@ mod tests {
             "build.target-dir='out' # comment",
             "build.jobs=0",
             "build.analysis.enabled=1",
+            "unstable.sbom=1",
+            "unstable.binary-dep-depinfo='true'",
+            "unstable.rustdoc-depinfo=1",
+            "build.sbom='true'",
             "build.analysis.enabled=\"true\"",
             "build.analysis.path=\"out\"",
             "build.jobs=01",

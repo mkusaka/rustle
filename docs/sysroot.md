@@ -290,9 +290,9 @@ IDs. The 44 shared cases cover async cancellation and drop order, panic
 cleanup, const-generic type names, atomics, volatile accesses, packed fields, trait objects, SIMD,
 FFI and the target-specific revision of `asm/label-operand.rs`. These include
 11 multi-file programs. Each build receives a fresh module tree so relative paths
-and nested imports resolve independently. Five more ARM64
-cases cover constants, symbol references, unwinding, register widths and
-half-precision assembly. Override `QEMU_AARCH64_LD_PREFIX` or
+and nested imports resolve independently. Six more ARM64
+cases cover bfloat16 conversions and formatting, constants, symbol references,
+unwinding, register widths and half-precision assembly. Override `QEMU_AARCH64_LD_PREFIX` or
 `QEMU_RISCV64_LD_PREFIX` to use a different guest library directory.
 
 The default cross run also builds 29 programs with `rustc --test` on
@@ -304,6 +304,19 @@ source locations in JSON listings. Under QEMU the MPSC stress test gets
 20 minutes per backend because it creates 20,400 worker threads.
 The separate Cargo suite covers auxiliary runners, revision matrices
 and the process test that launches external programs.
+
+Run the upstream SIMD fixtures with the original `auxiliary/minisimd.rs`
+on both targets or select one using `--arch aarch64` or `--arch riscv64`.
+
+```bash
+python3 tools/test-cross-ui.py "$plugin" "$RUSTLE_HOST_ARCHIVE" --minisimd
+```
+
+These 23 cases cover floating-point and saturating arithmetic, casts,
+comparisons, masks, reductions, gather and scatter operations, and
+packed layouts. Each build uses a fresh copy of the relative source
+tree. The x86 target-feature fixture launches subprocesses for SSE,
+AVX and AVX-512 and stays in the native test suite.
 
 For broader checks, select one architecture and use the same archive.
 The discovery rules recognize that architecture's compiletest directives

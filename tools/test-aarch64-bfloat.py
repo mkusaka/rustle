@@ -1,0 +1,90 @@
+"""Check bfloat16 payloads, widening, and AAPCS64 argument/return locations."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+LIB = """#![feature(f16b)]
+use core::num::f16b;
+use std::hint::black_box;
+
+#[repr(C)]
+pub struct Triple(pub f16b, pub f16b, pub f16b);
+
+#[inline(never)]
+pub fn identity(value: f16b) -> f16b { black_box(value) }
+
+#[inline(never)]
+pub extern "C" fn rotate(input: Triple) -> Triple {
+    Triple(input.1, input.2, input.0)
+}
+
+// The first eight arguments use FP registers. The last one crosses
+// the register boundary, and the triple is returned in FP registers.
+#[inline(never)]
+pub extern "C" fn pick(
+    first: f16b, b: f16b, c: f16b, d: f16b, e: f16b,
+    f: f16b, g: f16b, eighth: f16b, ninth: f16b,
+) -> Triple {
+    black_box([b, c, d, e, f, g]);
+    Triple(ninth, first, eighth)
+}
+"""
+
+MAIN = """#![feature(f16b)]
+use bf::{identity, pick, rotate, Triple};
+use core::num::f16b;
+use std::hint::black_box;
+
+fn main() {
+    assert_eq!(core::mem::size_of::<Triple>(), 6);
+    for bits in 0..=u16::MAX {
+        let x = identity(f16b::from_bits(black_box(bits)));
+        assert_eq!(x.to_bits(), bits);
+        let wide = f32::from_bits(u32::from(bits) << 16);
+        assert_eq!(f32::from(x).to_bits(), wide.to_bits());
+        assert_eq!(x.partial_cmp(&f16b::default()), wide.partial_cmp(&0.0));
+
+        let y = f16b::from_bits(!bits);
+        let z = f16b::from_bits(bits.rotate_left(5));
+        let zero = f16b::default();
+        let Triple(a, b, c) = rotate(pick(x, zero, zero, zero, zero, zero, zero, y, z));
+        assert_eq!([a.to_bits(), b.to_bits(), c.to_bits()], [bits, !bits, bits.rotate_left(5)]);
+    }
+}
+"""
+
+
+def main(compiler, plugin):
+    triple = "aarch64-unknown-linux-gnu"
+    native = f"host: {triple}" in subprocess.check_output([compiler, "-vV"], text=True, timeout=60)
+    prefix = os.getenv("QEMU_AARCH64_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu"))
+    runner = [] if native else ["qemu-aarch64", "-L", prefix]
+    gcc = "gcc" if native else "aarch64-linux-gnu-gcc"
+    flags = [compiler, "--target", triple, "--edition=2024", f"-Clinker={gcc}",
+             "-Clink-arg=-fuse-ld=bfd", "-Ccodegen-units=1"]
+    backends = {"stock": "llvm", "rustle": plugin}
+    with tempfile.TemporaryDirectory() as tmp:
+        opts = dict(cwd=tmp, timeout=240, env=dict(os.environ, RUSTC_BOOTSTRAP="1"))
+        Path(tmp, "bf.rs").write_text(LIB)
+        Path(tmp, "main.rs").write_text(MAIN)
+        for backend in backends.values():
+            cfg = subprocess.check_output([*flags, f"-Zcodegen-backend={backend}", "--print=cfg"],
+                                          text=True, **opts)
+            if "target_has_reliable_f16b" not in cfg.splitlines():
+                raise SystemExit(f"Missing AArch64 bfloat16 support in {backend}")
+        for level in (0, 3):
+            for label, producer in backends.items():
+                rlib = f"libbf_{label}.rlib"
+                subprocess.run([*flags, f"-Zcodegen-backend={producer}", f"-Copt-level={level}",
+                                "--crate-type=rlib", "bf.rs", "-o", rlib], check=True, **opts)
+                for caller, backend in backends.items():
+                    subprocess.run([*flags, f"-Zcodegen-backend={backend}", f"-Copt-level={level}",
+                                    "--extern", f"bf={rlib}", "main.rs", "-o", "probe"], check=True, **opts)
+                    subprocess.run([*runner, "./probe"], check=True, **opts)
+                    print(f"AArch64 bfloat16 O{level}: {caller} caller, {label} library passed")
+
+
+if __name__ == "__main__":
+    main(*(Path(a).resolve(strict=True) for a in sys.argv[1:]))

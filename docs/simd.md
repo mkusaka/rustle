@@ -331,6 +331,14 @@ LD_LIBRARY_PATH="$host/lib:$lib/lib" \
 This optional comparison needs `rust-src` and the stock nightly. It omits
 the property suites that depend on `proptest` and `test_helpers`.
 
+Append `--target aarch64-unknown-linux-gnu` or
+`--target riscv64gc-unknown-linux-gnu` to compare the GNU/Linux target
+libraries from the same nightly. Install the target with rustup first.
+On a different host the runner uses the target GNU cross compiler and
+QEMU user mode for both binaries. Set `QEMU_AARCH64_LD_PREFIX` or
+`QEMU_RISCV64_LD_PREFIX` to override `/usr/aarch64-linux-gnu` or
+`/usr/riscv64-linux-gnu`. Native binaries run directly.
+
 ### Cargo workspace and property tests
 
 Run the upstream portable SIMD workspace, including its test helpers and

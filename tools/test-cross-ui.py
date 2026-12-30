@@ -44,8 +44,13 @@ traits/clone-unwind-rc-cleanup.rs
 traits/trait-object-mut-to-shared-coercion.rs
 simd/array-type.rs
 """.split() + list(ui["MODULES"])
-ARM = ["asm/aarch64/" + name + ".rs" for name in ("const", "sym", "may_unwind", "llvm-58384", "type-f16")]
+ARM = ["float/f16b.rs"] + ["asm/aarch64/" + name + ".rs" for name in ("const", "sym", "may_unwind", "llvm-58384", "type-f16")]
 TARGETS = {"aarch64": "aarch64-unknown-linux-gnu", "riscv64": "riscv64gc-unknown-linux-gnu"}
+
+
+# The remaining SIMD fixture launches x86-specific target-feature child programs.
+MINISIMD = [case for case in ui["AUXILIARY"]
+            if case.startswith("simd/") and case != "simd/target-feature-mixup.rs"]
 
 
 def harness_cases(harness):
@@ -69,7 +74,10 @@ def compare(plugin, arch, files, names, *, harness=None):
         source = files["ui/" + name]
         # rustc derives crate names used by type_name and module_path! from the input.
         filename = Path(name).name
-        if name in ui["MODULES"]:
+        if name in MINISIMD:
+            # The original #[path] references traverse one or two parent directories.
+            filename = "ui/" + name
+        elif name in ui["MODULES"]:
             # issue-26873 references its sibling tree by the directory's name.
             filename = "ui/" + ("imports/" + filename if name == ui["MULTIFILE"] else name)
         revision = arch if name == "asm/label-operand.rs" else ""
@@ -98,6 +106,9 @@ def compare(plugin, arch, files, names, *, harness=None):
                 cwd.mkdir()
                 (cwd / filename).parent.mkdir(parents=True, exist_ok=True)
                 (cwd / filename).write_bytes(source)
+                if name in MINISIMD:
+                    (cwd / "auxiliary").mkdir()
+                    (cwd / "auxiliary/minisimd.rs").write_bytes(files["auxiliary/minisimd.rs"])
                 for member in ui["module_files"](name):
                     (cwd / member).parent.mkdir(parents=True, exist_ok=True)
                     (cwd / member).write_bytes(files[member])
@@ -172,6 +183,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--panics", action="store_true", help="run standalone run-fail tests with literal diagnostics")
     mode.add_argument("--discover", action="store_true", help="run additional standalone UI tests")
+    mode.add_argument("--minisimd", action="store_true", help="run upstream SIMD tests using auxiliary/minisimd.rs")
     mode.add_argument("--libtest", action="store_true", help="run only the cross-target --test fixtures")
     parser.add_argument("--subprocess", choices=("all", "only", "exclude"), default="all",
                         help="partition discovered tests by the needs-subprocess directive")
@@ -190,6 +202,13 @@ if __name__ == "__main__":
         print(f"needs-subprocess={args.subprocess}: {len(sources)} cases before sharding", flush=True)
         names = shard(sources, *(args.shard or (1, 1)))
         failed = compare(plugin, args.arch, sources, names)
+    elif args.minisimd:
+        members = {"ui/" + name for name in MINISIMD}
+        members.add("auxiliary/minisimd.rs")
+        sources = ui["extract_sources"](args.archive, members)
+        failed = []
+        for arch in ([args.arch] if args.arch else TARGETS):
+            failed.extend(compare(plugin, arch, sources, MINISIMD))
     else:
         harness = runpy.run_path(str(Path(__file__).with_name("rust-ui-libtest.py")))
         tests = harness_cases(harness)

@@ -22,6 +22,8 @@ A C `main` uses the hosted backend, including a Rust function with
 C startup object that calls an exported Rust callback. In automatic
 mode this needs both a build script and an exported C ABI function.
 A visible Rustle `fn entry()` keeps the bare startup for such callbacks.
+If the package has a build script or a procedural macro library, automatic
+mode uses Cranelift for these host units and Rustle for the entry binary.
 
 The same package can also expose a `staticlib` or `cdylib`. A default
 build includes those outputs. Selecting a single binary skips an FFI-only
@@ -337,6 +339,10 @@ pass `--config 'build.target=["host-tuple","aarch64-unknown-linux-gnu"]'`.
 A later scalar assignment can replace an earlier scalar. Rustle checks
 backend support for every effective target after applying these overrides.
 Cross-compilation uses Cranelift alone and requires a target toolchain.
+With matching Rust library sources installed, Cargo can rebuild a subset of
+the standard library. For example, pass `--config 'unstable.build-std=["core","alloc"]'`.
+Both `build-std` and `build-std-features` accept arrays of names in the
+`[unstable]` table of a `--config` file.
 
 Cargo directory overrides allow quoted key segments and whitespace
 around the dot, for example `--config '"build" . target-dir="out dir"'`.
@@ -429,10 +435,26 @@ dependency graph. Use `-Zdirect-minimal-versions` to apply that policy only
 to direct dependencies. These options also accept boolean settings in
 the `[unstable]` table of a `--config` file.
 
+If an offline vendor directory omits dev-dependencies, use
+`cargo rustle build --offline -Zavoid-dev-deps` or
+`--config unstable.avoid-dev-deps=true`. Cargo can then skip those
+dependencies for ordinary builds. Tests that need them still require
+the corresponding packages.
+
+To produce Cargo's experimental SBOM precursor alongside a binary, use
+`cargo rustle build -Zsbom --config build.sbom=true`. A configuration file
+can instead set both `unstable.sbom=true` and `build.sbom=true`. Cargo exposes
+the precursor path to the crate through `env!("CARGO_SBOM_PATH")`.
+
 Set `--config 'build.dep-info-basedir="."'` to make paths under the current
 directory relative in Cargo's Makefile-style `.d` files. In a TOML file,
 relative values follow Cargo's normal config-file base. The setting reaches
 Cargo unchanged after path resolution and does not move the artifact cache.
+To include linked libraries in the dependency list, pass `-Zbinary-dep-depinfo`.
+For generated documentation inputs such as a Markdown file under `target/`
+read via `include_str!`, use `cargo rustle doc -Zrustdoc-depinfo` so Cargo
+can notice changes to that file. Both nightly options also accept booleans
+in the `[unstable]` table of a `--config` file.
 
 Other supported keys are `build.jobs`, `build.incremental`, `build.target-dir`, `build.build-dir`, `net.offline`, `net.retry`
 and `profile.<name>.<field>`, where the field is `opt-level`, `codegen-units`,
@@ -1714,9 +1736,11 @@ cargo rustle nextest run --locked --lib
 ```
 
 Watch reruns Cargo on workspace edits. For direct path dependencies outside
-the workspace, it also monitors `src/`, `build.rs` and `Cargo.toml`. Restart
-watch after adding a new external dependency. External transitive packages
-and custom source locations outside `src/` are not automatically scanned.
+the workspace, it monitors `src/`, `build.rs` and `Cargo.toml`. Changes to
+the dependency manifest refresh the paths for `lib.path` and `package.build`.
+Watch tracks those package-relative files individually. It skips paths with
+`..` and does not scan additional directories outside `src/` or transitive
+packages. Restart watch after adding a new external dependency.
 
 The second command also keeps a
 compiler process loaded and forks a child for each eligible primary-package

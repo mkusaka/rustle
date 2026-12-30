@@ -660,8 +660,35 @@ pub fn entry() -> u8 { 42 }
 """)
         for item in ("0", "1"):
             result = self.invoke("run", ok=False, RUSTLE_ENGINE="auto", RUSTLE_PYTHON=item,
+                                 CARGO_TARGET_DIR=str(self.root / ("callback" + item)),
                                  RUSTLE_RATTLE=str(Path(rattle).resolve()))
             self.assertEqual(result.returncode, 42)
+            self.assertIn("rustle-clif: host", result.stderr)
+
+    def test_bare_entry_proc_macro_uses_host_backend(self):
+        self.require_clif()
+        rattle = os.getenv("RUSTLE_RATTLE") or shutil.which("rattle") or ROOT / "target/tools/rattle"
+        if not Path(rattle).is_file():
+            self.skipTest("install Rattle")
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write("[lib]\nproc-macro=true\n")
+        (self.root / "src/lib.rs").write_text("""
+extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro] pub fn answer(_: TokenStream) -> TokenStream { "42".parse().unwrap() }
+""")
+        (self.root / "src/main.rs").write_text("""
+#![no_std]
+#![no_main]
+pub fn entry() -> u8 { clif_app::answer!() }
+#[panic_handler] fn panic(_: &core::panic::PanicInfo) -> ! { loop {} }
+""")
+        for item in ("0", "1"):
+            result = self.invoke("run", ok=False, RUSTLE_ENGINE="auto", RUSTLE_PYTHON=item,
+                                 CARGO_TARGET_DIR=str(self.root / ("macro" + item)),
+                                 RUSTLE_RATTLE=str(Path(rattle).resolve()))
+            self.assertEqual(result.returncode, 42)
+            self.assertIn("rustle-clif: host", result.stderr)
 
     def test_no_std_exported_main_with_custom_harnesses(self):
         self.require_clif()
@@ -828,6 +855,17 @@ pub fn entry() -> u8 { 42 }
                                      RUSTLE_ENGINE="auto", RUSTLE_PYTHON=item,
                                      RUSTLE_RATTLE=str(Path(rattle).resolve()))
                 self.assertIn("1 passed", tested.stdout)
+
+    def test_failed_unit_graph_keeps_cargo_status(self):
+        (self.root / "src/main.rs").write_text("#![no_main]")
+        (self.root / "src/lib.rs").touch()
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                failed = self.invoke("build", "--bin", "missing-*", RUSTLE_ENGINE="auto",
+                                     RUSTLE_PYTHON=item, ok=False)
+                self.assertEqual(failed.returncode, 101)
+                self.assertEqual(failed.stderr.count("missing-*"), 1)
+                self.assertNotIn("--unit-graph", failed.stderr)
 
     def test_workspace_glob_entry_selection(self):
         self.require_clif()
@@ -1406,7 +1444,8 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
         with tempfile.TemporaryDirectory() as outer:
             dep = Path(outer) / "dep"
             (dep / "src").mkdir(parents=True)
-            (dep / "Cargo.toml").write_text('[package]\nname="dep"\nversion="0.1.0"\nedition="2021"\n')
+            package = '[package]\nname="dep"\nversion="0.1.0"\nedition="2021"\n'
+            (dep / "Cargo.toml").write_text(package)
             (dep / "src/lib.rs").write_text("pub mod detail;")
             source = dep / "src/detail.rs"
             with (self.root / "Cargo.toml").open("a") as manifest:
@@ -1415,17 +1454,31 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
             self.invoke("generate-lockfile")
             for item in ("0", "1"):
                 with self.subTest(python=item), tempfile.NamedTemporaryFile() as log:
+                    if item == "1":
+                        (dep / "Cargo.toml").rename(dep / "metadata.toml")
+                        (dep / "Cargo.toml").symlink_to("metadata.toml")
+                    (dep / "Cargo.toml").write_text(package)
                     source.write_text("pub const VALUE: u32 = 41;")
                     env = dict(self.env, RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1")
                     proc = subprocess.Popen(
                         ["cargo", NIGHTLY, "rustle", "watch", "--run", "--locked", "--offline"],
                         cwd=self.root, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                     try:
-                        for value in (41, 42):
+                        for value in (41, 42, 43, 44, 45):
                             if value == 42:
                                 changed = source.with_suffix(".new")
                                 changed.write_text("pub const VALUE: u32 = 42;")
                                 changed.replace(source)
+                            elif value in (43, 44):
+                                (dep / "generate.rs").write_text(
+                                    'fn main() { println!("cargo:rustc-env=DEP_VALUE=' + str(value) + '"); }')
+                                if value == 43:
+                                    (dep / "entry.rs").write_text(
+                                        'pub mod detail { pub const VALUE: &str = env!("DEP_VALUE"); }')
+                                    (dep / "Cargo.toml").write_text(
+                                        package + 'build="generate.rs"\n[lib]\npath="entry.rs"\n')
+                            elif value == 45:
+                                (dep / "entry.rs").write_text('pub mod detail { pub const VALUE: u32 = 45; }')
                             deadline = time.monotonic() + 100
                             while time.monotonic() < deadline and proc.poll() is None:
                                 if f"external {value}" in Path(log.name).read_text(errors="replace"):
@@ -1540,6 +1593,29 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
         self.assertTrue((self.root / "separate build/rustle").is_dir())
         self.assertFalse((self.root / "target").exists())
 
+    def test_binary_and_rustdoc_dependency_tracking(self):
+        self.require_clif()
+        (self.root / "target").mkdir()
+        generated = self.root / "target/notes.md"
+        (self.root / "src/lib.rs").write_text(
+            '#[doc = include_str!("../target/notes.md")] pub fn widget() -> i32 { 42 }')
+        (self.root / "src/main.rs").write_text('fn main() { assert_eq!(clif_app::widget(), 42); }')
+        (self.root / "ci.toml").write_text("[unstable]\nbinary-dep-depinfo=true\nrustdoc-depinfo=true\n")
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                out = self.root / ("out-" + item)
+                args = ["--config=ci.toml", "--target-dir", str(out)]
+                generated.write_text("InitialRelease")
+                self.invoke("build", *args, RUSTLE_PYTHON=item)
+                dep, = out.glob("rustle/*/**/debug/clif_app.d")
+                self.assertRegex(dep.read_text(), r"libclif_app-[a-z0-9]+\.rlib")
+                for stamp in ("InitialRelease", "FinalRelease"):
+                    if stamp == "FinalRelease":
+                        generated.write_text(stamp)
+                    self.invoke("doc", "--no-deps", "--lib", *args, RUSTLE_PYTHON=item)
+                    page, = out.rglob("fn.widget.html")
+                    self.assertIn(stamp, page.read_text())
+
     def test_dep_info_relative_to_config_base(self):
         self.require_clif()
         config = self.root / "ci/nested/options.toml"
@@ -1616,6 +1692,24 @@ debug-assertions = false
                                          CARGO_HOME=str(self.root / "empty-home"))
                     self.assertEqual(result.stdout.strip(), "42")
 
+    def test_offline_build_without_dev_dependencies(self):
+        self.require_clif()
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[dev-dependencies]\nmissing_dev_dep="1"\n')
+        (self.root / "vendor").mkdir()
+        (self.root / ".cargo").mkdir()
+        (self.root / ".cargo/config.toml").write_text(
+            '[source.crates-io]\nreplace-with="local"\n[source.local]\ndirectory="vendor"\n')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                flags = ["--config=unstable.avoid-dev-deps=true", "-Zunstable-options", "--unit-graph"]
+                env = dict(RUSTLE_PYTHON=item, CARGO_HOME=str(self.root / "empty-home"))
+                built = self.invoke("build", *flags, **env)
+                self.assertEqual([u["target"]["name"] for u in json.loads(built.stdout)["units"]], ["clif_app"])
+                self.assertFalse((self.root / "Cargo.lock").exists())
+                missing = self.invoke("test", *flags, ok=False, **env)
+                self.assertIn("missing_dev_dep", missing.stderr)
+
     def test_minimum_rust_dependency_resolution(self):
         self.require_clif()
         with (self.root / "Cargo.toml").open("a") as manifest:
@@ -1649,6 +1743,28 @@ debug-assertions = false
                                 RUSTLE_PYTHON=item, CARGO_HOME=str(self.root / "empty-home"))
                     self.assertIn(f'name = "vendor_probe"\nversion = "{version}"', lock.read_text())
                     self.assertIn(f'name = "nested_probe"\nversion = "{nested}"', lock.read_text())
+
+    def test_sbom_precursor(self):
+        self.require_clif()
+        dep = self.root / "dep"
+        (dep / "src").mkdir(parents=True)
+        (dep / "Cargo.toml").write_text('[package]\nname="board_dep"\nversion="1.0.0"\nedition="2021"\n')
+        (dep / "src/lib.rs").write_text("pub const VALUE: i32 = 42;")
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[dependencies]\nboard_dep={path="dep"}\n')
+        (self.root / "src/main.rs").write_text(
+            'fn main() { assert_eq!(board_dep::VALUE, 42); println!("{}", env!("CARGO_SBOM_PATH")); }')
+        (self.root / "sbom.toml").write_text('[unstable]\nsbom=true\n[build]\nsbom=true\n')
+        for item, args in (("0", ["-Zsbom", "--config=build.sbom=true"]), ("1", ["--config", "sbom.toml"])):
+            with self.subTest(python=item):
+                result = self.invoke("run", *args, RUSTLE_PYTHON=item)
+                path = Path(result.stdout.strip())
+                self.assertTrue(path.name.endswith(".cargo-sbom.json"))
+                report = json.loads(path.read_text())
+                root = report["crates"][report["root"]]
+                self.assertEqual(root["kind"], ["bin"])
+                self.assertIn("clif_app", root["id"])
+                self.assertTrue(any("board_dep" in package["id"] for package in report["crates"]))
 
     def test_dependency_path_overrides(self):
         self.require_clif()
@@ -1969,6 +2085,26 @@ rustflags = ["--cfg=arm_ci"]
         return {part for row in artifacts if row["reason"] == "compiler-artifact"
                 and row["target"]["name"] == "clif_app" for name in row["filenames"]
                 for part in Path(name).parts if part.endswith("-unknown-linux-gnu")}
+
+    def test_cross_standard_library_selection(self):
+        self.require_clif()
+        sysroot = Path(subprocess.check_output(["rustc", NIGHTLY, "--print", "sysroot"], text=True).strip())
+        library = sysroot / "lib/rustlib/src/rust/library"
+        if not (library / ".cargo/config.toml").is_file() or not (library / "vendor").is_dir():
+            self.skipTest("install the pinned rust-src with vendored dependencies")
+        (self.root / ".cargo").mkdir()
+        shutil.copyfile(library / ".cargo/config.toml", self.root / ".cargo/config.toml")
+        (self.root / "vendor").symlink_to(library / "vendor", target_is_directory=True)
+        (self.root / "stdlib.toml").write_text('[unstable]\nbuild-std=["core","alloc"]\nbuild-std-features=[]\n')
+        target = "aarch64-unknown-linux-gnu"
+        for item in ("0", "1"):
+            for setting, expected in (("stdlib.toml", {"core", "alloc"}), ('unstable.build-std=["core"]', {"core"})):
+                with self.subTest(python=item, setting=setting):
+                    built = self.invoke("build", "--unit-graph", "-Zunstable-options", "--target", target,
+                                        "--config", setting, RUSTLE_PYTHON=item)
+                    crates = {u["target"]["name"] for u in json.loads(built.stdout)["units"]
+                              if u["platform"] == target}
+                    self.assertEqual(crates & {"core", "alloc", "std"}, expected)
 
     def test_inline_cross_targets(self):
         self.require_clif()

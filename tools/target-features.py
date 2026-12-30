@@ -72,6 +72,10 @@ replace("    match back::versioned_llvm_target(sess).parse::<target_lexicon::Tri
     };
     match normalized.parse::<target_lexicon::Triple>() {""")
 replace("                Os::None => vec![],", "")
+# The GNU AArch64 ABI carries bfloat16 arguments and results in h registers.
+replace("has_reliable_f16b: false,",
+        'has_reliable_f16b: sess.opts.target_triple.to_string() == "aarch64-unknown-linux-gnu",')
+
 replace("let has_reliable_f128_math = has_reliable_f16_f128 && sess.target.env == Env::Gnu;",
         """let has_reliable_f128_math = has_reliable_f16_f128 && sess.target.env == Env::Gnu
             && sess.target.os == Os::Linux;""")

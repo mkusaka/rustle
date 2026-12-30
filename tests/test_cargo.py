@@ -263,6 +263,18 @@ class WrapperTests(unittest.TestCase):
                         "env.RUST_BACKTRACE='1'\nenv.RUSTC='1'"):
             self.assertFalse(allowed(setting))
 
+    def test_standard_library_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "stdlib.toml"
+            for field in ("build-std", "build-std-features"):
+                for value in ([], ["core", "alloc"], ["compiler-builtins-mem"]):
+                    assignment = "unstable." + field + "=" + json.dumps(value)
+                    config.write_text(assignment)
+                    self.assertEqual(API["expand_config_files"](["--config", str(config)], False),
+                                     ["--config=" + assignment])
+                for bad in ("true", "'core'", "[1]", "['']", "['--cfg=bad']"):
+                    self.assertFalse(API["inline_config_allowed"]("unstable." + field + "=" + bad))
+
     def test_docsrs_flag_config(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "docs.toml"
