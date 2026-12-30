@@ -282,7 +282,8 @@ for level in 0 3; do
 done
 ohm_probe large-uninit "$root/bin/rustc" "-Zcodegen-backend=$plugin" --edition=2024 \
     -O --crate-type=lib --emit=obj "$tools/test-big-uninit.rs" -o big-uninit.o
-ohm_probe autodiff python3 "$tools/test-autodiff.py" "$root/bin/rustc" "$plugin"
+ohm_probe autodiff python3 "$tools/test-autodiff.py" "$root/bin/rustc" "$plugin" \
+    "$src/tests/run-make/autodiff/type-trees"
 ohm_probe xray python3 "$tools/xray-test.py" "$root/bin/rustc" "$plugin"
 ohm_probe cpu-models python3 - "$tools/test-cpu-cfg.py" "$root/bin/rustc" "$plugin" <<'PY'
 import os

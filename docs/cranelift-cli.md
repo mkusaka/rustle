@@ -495,8 +495,12 @@ checks. General integer arithmetic such as division remains unsupported.
 Forward inputs can be `Dual` or `Const`, with a `Dual` or `DualOnly` result.
 
 Read-only references to scalar floats, homogeneous tuples, ordinary
-structs and fixed arrays of 1 to 32 floats can be `Dual` inputs. Structs
-must have only fields of the primal float type and cannot be packed.
+structs and fixed arrays of 1 to 32 floats can be `Dual` inputs. Non-packed
+structs with up to 32 fields may mix the primal float type with fixed
+arrays of that type. Only constant array indices are supported within a
+struct, with at most 32 distinct scalar locations in total. Other fields,
+including recursive pointers, may be present but cannot be accessed by the
+primal. Their shadows remain untouched.
 Field accesses use rustc's layout for both the input and its shadow.
 Give each direction a separate seed
 reference of the same type as its primal. Array indexing supports literal indices
@@ -526,8 +530,8 @@ pass a mutable gradient reference immediately after the primal argument.
 For example, differentiating `fn square(x: &f64) -> f64 { *x * *x }` with
 `#[autodiff_reverse(grad, Duplicated, Active)]` makes
 `grad(&3.0, &mut dx, 2.0)` return 9 and add 12 to `dx`. The same rules
-apply to `f32` and to references to homogeneous tuples, non-packed structs or arrays with
-1 to 32 elements of the result type. Arrays accept literal or inactive `usize` indices.
+apply to `f32`, the non-packed structs described above, homogeneous tuples
+and arrays with 1 to 32 elements of the result type. Arrays accept literal or inactive `usize` indices.
 Only the selected branch contributes to each gradient. Writes through
 the primal reference and loops with duplicated
 arguments are currently rejected for these scalar-returning functions.

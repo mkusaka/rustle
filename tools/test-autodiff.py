@@ -505,7 +505,128 @@ struct Scalar { value: f32 }
 #[autodiff_reverse(dscalar, Duplicated, Active)]
 fn scalar_square(s: &Scalar) -> f32 { s.value * s.value }
 
+#[repr(C)]
+struct Samples {
+    tag: i64,
+    data: [f32; 1000],
+    bias: [f32; 3],
+}
+
+#[autodiff_reverse(dsample, Duplicated, Active)]
+fn sample(p: &Samples) -> f32 {
+    p.data[0] * p.data[0] + p.data[999] + p.bias[0]
+}
+
+#[autodiff_forward(fsample, Dual, Dual)]
+fn endpoints(p: &Samples) -> f32 { p.data[0] + p.data[999] }
+
+// Padding before x and after suffix, with a recursive field that is
+// neither copied nor traversed by the derivative.
+#[repr(C, align(64))]
+struct Record {
+    prefix: u8,
+    x: f64,
+    child: Option<Box<Record>>,
+    data: [f64; 7],
+    suffix: u8,
+}
+
+fn record(x: f64, last: f64) -> Record {
+    let mut data = [f64::from_bits(0x7ff8_0000_0000_002a); 7];
+    data[6] = last;
+    Record { prefix: 13, x, child: None, data, suffix: 31 }
+}
+
+#[autodiff_reverse(drecords, Duplicated, Duplicated, Active)]
+fn records(left: &Record, right: &Record) -> f64 {
+    left.x * right.data[6] + 2. * right.x
+}
+
+// Verify memory access as well as results. The interior pages belong to
+// an ignored field and must never be faulted in by primal or shadow reads.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod cold_pages {
+    use super::*;
+    use core::ffi::c_void;
+    unsafe extern "C" {
+        fn mmap(addr: *mut c_void, size: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
+        fn munmap(addr: *mut c_void, size: usize) -> i32;
+        fn mincore(addr: *mut c_void, size: usize, state: *mut u8) -> i32;
+        fn getpagesize() -> i32;
+    }
+
+    #[repr(C, align(4096))]
+    struct Sample { tag: u8, x: f64, ignored: [u8; 8 * 4096], data: [f64; 2] }
+
+    #[autodiff_reverse(dscore, Duplicated, Active)]
+    fn score(p: &Sample) -> f64 { p.x * p.data[1] }
+
+    pub fn check() {
+        // Linux x86-64 anonymous mappings are page-aligned and zero-filled.
+        // Every field accepts all-zero bytes. Each reference is confined
+        // to its own mapping and expires before the matching munmap.
+        unsafe {
+            assert_eq!(getpagesize(), 4096);
+            let size = size_of::<Sample>();
+            assert_eq!(size, 9 * 4096);
+            let new = || {
+                // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS
+                let p = mmap(std::ptr::null_mut(), size, 3, 0x22, -1, 0);
+                assert_ne!(p as isize, -1);
+                assert!(!p.is_null());
+                p.cast::<Sample>()
+            };
+            let cold = |p: *mut Sample| {
+                let mut state = [0u8; 9];
+                assert_eq!(mincore(p.cast(), size, state.as_mut_ptr()), 0);
+                state[1..8].iter().all(|page| page & 1 == 0)
+            };
+            let p = new();
+            let dp = new();
+            (*p).x = 3.;
+            (*p).data[1] = 5.;
+            assert!(cold(p) && cold(dp));
+            assert_eq!(dscore(&*p, &mut *dp, 2.), 15.);
+            assert_eq!(((*dp).x, (*dp).data[1]), (10., 6.));
+            assert!(cold(p) && cold(dp));
+            // A real access must change what the probe observes.
+            std::ptr::read_volatile(p.cast::<u8>().add(4096));
+            assert!(!cold(p));
+            assert_eq!(munmap(p.cast(), size), 0);
+            assert_eq!(munmap(dp.cast(), size), 0);
+        }
+    }
+}
+
 fn main() {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    cold_pages::check();
+    let shared = record(3., 5.);
+    let mut left = record(1., 2.);
+    let mut right = record(4., 6.);
+    right.child = Some(Box::new(record(7., 8.)));
+    // One borrowed primal may occur twice with independent mutable shadows.
+    for _ in 0..2 {
+        assert_eq!(drecords(&shared, &mut left, &shared, &mut right, 2.), 21.);
+    }
+    assert_eq!((left.x, left.data[6], right.x, right.data[6]), (21., 2., 12., 18.));
+    assert_eq!((shared.x, shared.data[6]), (3., 5.));
+    assert!(left.child.is_none());
+    let child = right.child.as_deref().unwrap();
+    assert_eq!((child.x, child.data[6]), (7., 8.));
+    for r in [&shared, &left, &right, child] {
+        assert_eq!((r.prefix, r.suffix), (13, 31));
+        assert!(r.data[..6].iter().all(|x| x.to_bits() == 0x7ff8_0000_0000_002a));
+    }
+    let p = Samples { tag: 42, data: [3.; 1000], bias: [1.; 3] };
+    let mut shadow = Samples { tag: 7, data: [5.; 1000], bias: [9.; 3] };
+    assert_eq!(fsample(&p, &shadow), (6., 10.));
+    assert_eq!(dsample(&p, &mut shadow, 2.), 13.);
+    assert_eq!(shadow.tag, 7);
+    assert_eq!(shadow.data[0], 17.);
+    assert_eq!(shadow.data[999], 7.);
+    assert!(shadow.data[1..999].iter().all(|&value| value == 5.));
+    assert_eq!(shadow.bias, [11., 9., 9.]);
     let mut dp = Point { x: 4., y: 5., z: 6. };
     assert_eq!(dpoint(&Point { x: 1., y: 2., z: 3. }, &mut dp, 2.), 14.);
     assert_eq!((dp.x, dp.y, dp.z), (6., 9., 12.));
@@ -882,6 +1003,13 @@ fn main() {
 }
 """
 
+DYNAMIC_FIELD = HEADER + """
+struct Samples { data: [f32; 3] }
+#[autodiff_reverse(df, Duplicated, Const, Active)]
+fn f(p: &Samples, i: usize) -> f32 { p.data[i] }
+fn main() { black_box(df(&Samples { data: [3.; 3] }, &mut Samples { data: [0.; 3] }, 1, 1.)); }
+"""
+
 PACKED_FIELD = HEADER + """
 #[repr(packed)]
 struct Packed { x: f64 }
@@ -893,7 +1021,7 @@ fn main() { black_box(df(&Packed { x: 3. }, &mut Packed { x: 0. }, 1.)); }
 MIXED_FIELDS = HEADER + """
 struct Mixed { x: f32, tag: u32 }
 #[autodiff_reverse(df, Duplicated, Active)]
-fn f(p: &Mixed) -> f32 { p.x }
+fn f(p: &Mixed) -> f32 { p.x + p.tag as f32 }
 fn main() { black_box(df(&Mixed { x: 3., tag: 0 }, &mut Mixed { x: 0., tag: 1 }, 1.)); }
 """
 
@@ -952,7 +1080,10 @@ def check_symbol_filter():
 
 
 check_symbol_filter()
-compiler, backend = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
+if len(sys.argv) not in (3, 4):
+    raise SystemExit("Usage: test-autodiff.py COMPILER BACKEND [TYPE_TREES_DIR]")
+compiler, backend = (Path(arg).resolve(strict=True) for arg in sys.argv[1:3])
+upstream = Path(sys.argv[3]).resolve(strict=True) if len(sys.argv) == 4 else None
 cmd = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "--crate-name=ad_probe"]
 enable = "-Zautodiff=Enable"
 env = dict(os.environ, RUSTC_BOOTSTRAP="1")
@@ -1037,6 +1168,27 @@ with tempfile.TemporaryDirectory() as directory:
                     elif run.returncode:
                         raise SystemExit(f"Unexpected {case} arithmetic result for {flags}")
 
+    # Run unchanged Rust sources. The upstream LLVM FileCheck patterns
+    # exercise a different implementation of automatic differentiation.
+    if upstream is not None:
+        for case in ("array-typetree/test.rs", "tuple-typetree/test.rs",
+                     "struct-typetree/test.rs", "mixed-struct-typetree/test.rs",
+                     "recursion-typetree/test.rs",
+                     "type-analysis/struct/struct.rs", "type-analysis/array/array.rs",
+                     "type-analysis/ref/ref.rs", "type-analysis/mut_ref/mut_ref.rs"):
+            source = (upstream / case).read_bytes()
+            for opt in ("0", "3"):
+                exe = Path(directory) / "type_tree"
+                exe.unlink(missing_ok=True)
+                built = subprocess.run([compiler, f"-Zcodegen-backend={backend}", "--edition=2021",
+                                        "--crate-name=type_tree", enable, "-Copt-level=" + opt,
+                                        "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
+                                        "-o", exe.name, "-"], cwd=directory, input=source,
+                                       env=env, capture_output=True, timeout=60)
+                if built.returncode or subprocess.run([exe], cwd=directory, env=env,
+                                                      capture_output=True, timeout=15).returncode:
+                    raise SystemExit(f"Autodiff type-tree failure in {case} at level {opt}")
+
     failures = 0
     for source, flags, diagnostic in (
         (LOOP, [enable], "cyclic control flow in a non-inlined callee"),
@@ -1048,8 +1200,9 @@ with tempfile.TemporaryDirectory() as directory:
         (DYNAMIC, [enable], "expected a known primal function"),
         (MULTIPLE_OUTPUTS, [enable], "expected one mutable output reference"),
         (FORWARD_MUTATION, [enable], "expected an unprojected local"),
+        (DYNAMIC_FIELD, [enable], "unsupported primal operand"),
         (PACKED_FIELD, [enable], "expected matching scalar f32 or f64 inputs and result"),
-        (MIXED_FIELDS, [enable], "expected matching scalar f32 or f64 inputs and result"),
+        (MIXED_FIELDS, [enable], "expected an integer operand"),
         (MIXED_TUPLE, [enable], "expected matching scalar f32 or f64 inputs and result"),
         (MUTATION, [enable], "expected an unprojected local"),
         (NO_ACTIVE, [enable], "reverse mode requires an Active input"),

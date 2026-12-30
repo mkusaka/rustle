@@ -362,16 +362,50 @@ fn reference_input<'tcx>(tcx: TyCtxt<'tcx>, arg: Ty<'tcx>, ty: Ty<'tcx>) -> bool
             let cx = crate::FullyMonomorphizedLayoutCx(tcx);
             let layout = cx.layout_of(target);
             let count = def.non_enum_variant().fields.len();
-            layout.is_sized() && (1..=32).contains(&count) && layout.fields.count() == count
-                && (0..count).all(|i| layout.field(&cx, i).ty == ty)
+            if !layout.is_sized() || !(1..=32).contains(&count) || layout.fields.count() != count {
+                return false;
+            }
+            (0..count).any(|i| {
+                let field = layout.field(&cx, i).ty;
+                field == ty || matches!(*field.kind(), ty::Array(elem, _) if elem == ty)
+            })
         }
         _ => target == ty,
     }
 }
 
+#[derive(Clone, Default)]
+struct RefFields {
+    values: Vec<ScalarValue>,
+    // Keep opaque siblings and padding out of both the primal and shadow
+    // loads. The optional element index distinguishes arrays from scalars.
+    keys: Option<Vec<(FieldIdx, Option<u64>)>>,
+}
+
+fn record_field<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>, p: Place<'tcx>, ty: Ty<'tcx>,
+) -> Option<(FieldIdx, Option<u64>)> {
+    if let [PlaceElem::Deref, PlaceElem::Field(field, scalar)] = p.projection.as_ref() {
+        return (*scalar == ty).then_some((*field, None));
+    }
+    let [PlaceElem::Deref, PlaceElem::Field(field, array), index] = p.projection.as_ref() else {
+        return None;
+    };
+    let ty::Array(elem, n) = *array.kind() else { return None };
+    if elem != ty { return None; }
+    let len = n.try_to_target_usize(fx.tcx)?;
+    let i = match *index {
+        PlaceElem::Index(local) => index_local(fx, body, local)?,
+        PlaceElem::ConstantIndex { offset, from_end: false, .. } => offset,
+        PlaceElem::ConstantIndex { offset, from_end: true, .. } => len.checked_sub(offset)?,
+        _ => return None,
+    };
+    (i < len).then_some((*field, Some(i)))
+}
+
 fn read<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>,
-    locals: &[Option<ScalarValue>], fields: &[Vec<ScalarValue>], graph: &mut Graph,
+    locals: &[Option<ScalarValue>], fields: &[RefFields], graph: &mut Graph,
     op: &Operand<'tcx>, ty: Ty<'tcx>,
 ) -> Option<ScalarValue> {
     if op.ty(body, fx.tcx) != ty {
@@ -381,9 +415,13 @@ fn read<'tcx>(
         if counters::integer(ty) && counters::checked_field(fx.tcx, body, p, 0) {
             return locals[p.local.index()];
         }
+        if let Some(record) = fields.get(p.local.index()) && let Some(keys) = &record.keys {
+            let key = record_field(fx, body, p, ty)?;
+            return record.values.get(keys.iter().position(|k| *k == key)?).copied();
+        }
         // The reference and every shadow field use Rust's actual layout.
         if p.projection.len() == 2 && matches!(p.projection[0], PlaceElem::Deref) {
-            let values = fields.get(p.local.index())?;
+            let values = &fields.get(p.local.index())?.values;
             let index = match p.projection[1] {
                 PlaceElem::Field(index, _) => index.index(),
                 PlaceElem::Index(local) => {
@@ -641,7 +679,7 @@ fn math(
 // repeated calls could otherwise expand exponentially during lowering.
 struct Expansion {
     destination: Option<mir::Local>,
-    ref_fields: Vec<Vec<ScalarValue>>,
+    ref_fields: Vec<RefFields>,
     active: Vec<DefId>,
     remaining: usize,
     graph: Graph,
@@ -1357,7 +1395,7 @@ pub(super) fn differentiate<'tcx>(
     };
     let mut expansion = Expansion {
         destination, active: Vec::new(), remaining: 256, graph: Graph::default(),
-        ref_fields: if !has_refs { Vec::new() } else { vec![Vec::new(); body.arg_count + 1] },
+        ref_fields: if !has_refs { Vec::new() } else { vec![RefFields::default(); body.arg_count + 1] },
     };
     let mut inputs = Vec::with_capacity(body.arg_count);
     let mut gradients = Vec::with_capacity(active_count);
@@ -1373,13 +1411,41 @@ pub(super) fn differentiate<'tcx>(
             let primal = CPlace::for_ptr(Pointer::new(x), layout);
             let slots: Vec<_> = (0..width)
                 .map(|_| CPlace::for_ptr(Pointer::new(next(fx)), layout)).collect();
-            let count = if target == ty { 1 } else { layout.fields.count() };
+            let mut keys = None;
+            let count = if target == ty {
+                1
+            } else if matches!(target.kind(), ty::Adt(..)) {
+                use mir::visit::{PlaceContext, VisitPlacesWith, Visitor};
+                let mut used = Vec::new();
+                VisitPlacesWith(|p: Place<'tcx>, _: PlaceContext| {
+                    if p.local == arg && let Some(key) = record_field(fx, body, p, ty)
+                        && !used.contains(&key)
+                    {
+                        if used.len() >= 32 { fail("too many active record fields"); }
+                        used.push(key);
+                    }
+                }).visit_body(body);
+                let n = used.len();
+                keys = Some(used);
+                n
+            } else {
+                layout.fields.count()
+            };
             for i in 0..count {
                 let field = |fx: &mut FunctionCx<'_, '_, 'tcx>, place: CPlace<'tcx>| {
                     if target == ty {
                         place
+                    } else if let Some(keys) = &keys {
+                        let (field, offset) = keys[i];
+                        let selected = place.place_field(fx, field);
+                        if let Some(offset) = offset {
+                            let index = fx.bcx.ins().iconst(fx.pointer_type, offset as i64);
+                            selected.place_index(fx, index)
+                        } else {
+                            selected
+                        }
                     } else if matches!(target.kind(), ty::Array(..)) {
-                        let index = fx.bcx.ins().iconst(types::I64, i as i64);
+                        let index = fx.bcx.ins().iconst(fx.pointer_type, i as i64);
                         place.place_index(fx, index)
                     } else {
                         place.place_field(fx, FieldIdx::from_usize(i))
@@ -1401,10 +1467,11 @@ pub(super) fn differentiate<'tcx>(
                 if target == ty {
                     inputs.push(input);
                 } else {
-                    expansion.ref_fields[arg.index()].push(input);
+                    expansion.ref_fields[arg.index()].values.push(input);
                 }
             }
             if target != ty {
+                expansion.ref_fields[arg.index()].keys = keys;
                 // Only the projected scalar fields can be read by the body.
                 inputs.push(ScalarValue(x, None));
             }
