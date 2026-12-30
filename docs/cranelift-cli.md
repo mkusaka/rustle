@@ -356,6 +356,9 @@ Use `build.rustdocflags` or `target.<triple>.rustdocflags` to pass these
 conditional compilation options only to rustdoc. For example, to enable
 documentation gated by `#[cfg(docsrs)]`, run
 `cargo rustle doc --no-deps --config 'build.rustdocflags=["--cfg","docsrs"]'`.
+For doctest filters, use one `--test-args` per argument. For example,
+`cargo rustle test --doc --config 'build.rustdocflags=["--test-args=--ignored"]'`
+selects ignored doctests. Additional harness arguments can follow `--`.
 Cargo gives `CARGO_ENCODED_RUSTDOCFLAGS` and then `RUSTDOCFLAGS` precedence
 over these settings.
 

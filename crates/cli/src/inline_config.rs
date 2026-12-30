@@ -149,7 +149,7 @@ fn lint_name(name: &str) -> bool {
 // Keep Cargo in charge of merging rustflags and choosing their precedence.
 // Accept only complete options. Keep response files, backend selectors and
 // encoded argument separators out of both compiler and rustdoc flags.
-fn allowed_flags(value: &toml::Value) -> bool {
+fn allowed_flags(value: &toml::Value, rustdoc: bool) -> bool {
     if value.as_str().is_some_and(|s| s.contains(char::is_control)) {
         return false;
     }
@@ -171,6 +171,7 @@ fn allowed_flags(value: &toml::Value) -> bool {
             return false;
         }
         match option {
+            "--test-args" if rustdoc && !arg.is_empty() && !arg.starts_with('@') => {}
             "--cfg" => {
                 let name = if let Some((name, literal)) = arg.split_once('=') {
                     if !literal.strip_prefix('"').is_some_and(|s| s.ends_with('"')) {
@@ -249,7 +250,9 @@ fn allowed(text: &str) -> bool {
                     && value.as_table().is_some_and(|fields| {
                         fields.len() == 1
                             && fields.iter().all(|(field, args)| match field.as_str() {
-                                "rustflags" | "rustdocflags" => allowed_flags(args),
+                                "rustflags" | "rustdocflags" => {
+                                    allowed_flags(args, field == "rustdocflags")
+                                }
                                 "runner" => config_args(args).is_some(),
                                 // Cargo evaluates the predicate. The compiler wrapper then
                                 // checks the selected linker against the actual target.
@@ -287,7 +290,7 @@ fn allowed(text: &str) -> bool {
                         } else if runner {
                             config_args(args).is_some()
                         } else {
-                            allowed_flags(args)
+                            allowed_flags(args, key.ends_with(".rustdocflags"))
                         }
                     })
             });
@@ -756,6 +759,24 @@ mod tests {
         assert!(!super::allowed(
             r#"target.unknown.rustflags=["--cfg=probe"]"#
         ));
+    }
+
+    #[test]
+    fn doctest_args_only_for_rustdoc() {
+        for flags in [r#"["--test-args","--ignored"]"#, r#""--test-args=--list""#] {
+            for key in ["build", "target.'cfg(unix)'"] {
+                assert!(super::allowed(&format!("{key}.rustdocflags={flags}")));
+                assert!(!super::allowed(&format!("{key}.rustflags={flags}")));
+            }
+        }
+        for flags in [
+            r#"["--test-args"]"#,
+            r#"["--test-args","@file"]"#,
+            r#"["--test-args=@file"]"#,
+            r#"["--test-args=--ignored","--test-builder=other"]"#,
+        ] {
+            assert!(!super::allowed(&format!("build.rustdocflags={flags}")));
+        }
     }
 
     #[test]

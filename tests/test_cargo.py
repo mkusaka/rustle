@@ -186,6 +186,16 @@ class WrapperTests(unittest.TestCase):
                         API["expand_config_files"](["--config", str(config)], False)
             self.assertFalse(API["inline_config_allowed"]('target.unknown.rustflags=["--cfg=probe"]'))
 
+    def test_doctest_args_only_for_rustdoc(self):
+        allowed = API["inline_config_allowed"]
+        for flags in (["--test-args", "--ignored"], "--test-args=--list"):
+            for key in ("build", "target.'cfg(unix)'"):
+                self.assertTrue(allowed(key + ".rustdocflags=" + json.dumps(flags)))
+                self.assertFalse(allowed(key + ".rustflags=" + json.dumps(flags)))
+        for flags in (["--test-args"], ["--test-args", "@file"], ["--test-args=@file"],
+                      ["--test-args=--ignored", "--test-builder=other"]):
+            self.assertFalse(allowed("build.rustdocflags=" + json.dumps(flags)))
+
     def test_docsrs_flag_config(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "docs.toml"

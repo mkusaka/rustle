@@ -2474,6 +2474,22 @@ panic="immediate-abort"
                 self.assertIn("1 filtered out", result.stdout)
                 self.assertIn("rustle-clif: rustdoc", result.stderr)
 
+    def test_doctest_config_and_harness_args(self):
+        if not self.env.get("RUSTLE_CLIF_BACKEND"):
+            self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        (self.root / "src/lib.rs").write_text(
+            "/// ```\n/// assert!(true);\n/// ```\npub fn present() {}\n"
+            "/// ```\n/// assert!(false);\n/// ```\npub fn omitted() {}\n")
+        (self.root / "docs.toml").write_text('[build]\nrustdocflags=["--test-args","--skip","--test-args=omitted"]\n')
+        for python in ("0", "1"):
+            with self.subTest(python=python):
+                result = self.invoke("test", "--doc", "--config", "docs.toml", "--", "--list",
+                                     RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=python)
+                self.assertIn("present", result.stdout)
+                self.assertNotIn("omitted", result.stdout)
+                self.assertIn("rustle-clif: rustdoc", result.stderr)
+
     def test_docsrs_cfg_and_environment(self):
         self.env.update(RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1")
         if not self.env.get("RUSTLE_CLIF_BACKEND"):
