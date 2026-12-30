@@ -158,6 +158,7 @@ echo 'alias."ci.check.rs" = ["check", "--locked"]'
                      "minimal-versions", "direct-minimal-versions", "avoid-dev-deps", "sbom",
                      "host-config", "target-applies-to-host", "any-build-script-metadata", "dual-proc-macros",
                      "embed-metadata", "embed-metadata=no", "build-dir-new-layout", "build-dir-new-layout=no",
+                     "mem-stats", "section-timings",
                      "binary-dep-depinfo", "rustdoc-depinfo",
                      "rustdoc-scrape-examples", "rustdoc-mergeable-info", "rustdoc-map"):
             self.assertEqual(self.invoke("-Z", name, "build"),

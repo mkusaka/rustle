@@ -287,7 +287,9 @@ def allowed_codegen_option(arg):
         return name != "help" and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name) is not None
 
     key, equals, value = arg.partition("=")
-    if key in ("force-frame-pointers", "force-unwind-tables"):
+    if key == "opt-level":
+        return value in ("0", "1", "2", "3", "s", "z")
+    if key in ("force-frame-pointers", "force-unwind-tables", "debug-assertions", "overflow-checks"):
         return not equals or value in ("yes", "on", "true", "y", "no", "off", "false", "n")
     if key == "target-cpu":
         return valid(value)
@@ -453,6 +455,7 @@ def inline_config_allowed(text, *, targets_only=False):
     if key in ("build.incremental", "build.analysis.enabled", "build.sbom", "net.offline",
                "target-applies-to-host", "unstable.any-build-script-metadata", "unstable.dual-proc-macros",
                "unstable.embed-metadata", "unstable.build-dir-new-layout",
+               "unstable.build-analysis", "unstable.mem-stats", "unstable.section-timings",
                "unstable.binary-dep-depinfo", "unstable.rustdoc-depinfo", "unstable.rustdoc-scrape-examples",
                "unstable.rustdoc-mergeable-info", "unstable.rustdoc-map") or manifest_setting(key):
         return boolean
@@ -1618,7 +1621,15 @@ def build_roots(flags, env, *, harness=None):
                               *(f for f in flags if f not in ("--unit-graph", "--run", "--run-tests")), env=env))
     if graph.get("version") != 1:
         raise Error("unsupported Cargo unit graph version")
-    host_units = any(u["target"]["kind"][0] in ("custom-build", "proc-macro") for u in graph["units"])
+    # A non-root binary or FFI library can be a -Zbindeps artifact.
+    selected = set(graph["roots"])
+    host_units = any(
+        unit["target"]["kind"][0] in ("custom-build", "proc-macro")
+        or (i not in selected and (unit["target"]["kind"][0] in ("staticlib", "cdylib")
+            or (unit["target"]["kind"][0] == "bin"
+                and not bare_root([unit["target"]["src_path"]], build_script=False))))
+        for i, unit in enumerate(graph["units"])
+    )
     if harness:
         # CARGO_BIN_EXE_* binaries can be dependencies of the test roots.
         roots = [unit for unit in graph["units"] if unit["mode"] == "build"
@@ -1661,6 +1672,7 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
         resolved, host_units = build_roots(flags, env if env is not None else os.environ, harness=harness)
     workspace = bool({"--workspace", "--all"} & set(flags))
     bins, examples = groups["--bin"], groups["--example"]
+    include_dev = bool(examples) or "--examples" in flags
     hosted = bool(harness) or "--lib" in flags
     defaults = not bins and not examples and "--bins" not in flags and "--examples" not in flags and not hosted
 
@@ -1732,7 +1744,7 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
             (defaults and not running and kind in ("cdylib", "staticlib"))
             for t in p["targets"] for kind in t["kind"]))
         has_dependencies |= member_selected and any(
-            dep.get("kind") != "dev" for dep in p.get("dependencies", []))
+            include_dev or dep.get("kind") != "dev" for dep in p.get("dependencies", []))
         found |= member_selected
     if has_dependencies and not (hosted or needs_hosted):
         if host_units is None:

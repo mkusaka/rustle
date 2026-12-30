@@ -666,6 +666,11 @@ and inspect it with
 Cargo stores these sessions under `$CARGO_HOME/log` across targets and
 build directories. Use `report timings --id ID` or `report rebuilds --id ID`
 to inspect a particular session with `-Zbuild-analysis`.
+For peak memory per compilation unit and the time spent in each compiler
+phase, use `cargo +rustle -Zmem-stats -Zsection-timings build --timings`.
+The HTML report is under the Rustle target directory in `cargo-timings/`.
+These three nightly options also accept booleans under `[unstable]` in a
+`--config` file.
 For a shared CI configuration, use
 `cargo +rustle --config ci/build.toml build`. The file accepts the same
 [build, terminal, network and profile settings](cranelift-cli.md#cargo-profiles-and-targets)

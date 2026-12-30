@@ -184,16 +184,18 @@ def build_failure(result):
     return "compiler"
 
 
-def check_launch(cmd, run, linker, runner):
+def check_launch(cmd, run, linker="gcc", runner=()):
     flags = [*cmd, "-Zunstable-options", "-Csymbol-mangling-version=v0",
              "-Zoffload=Test", "--crate-name", "host_launch"]
     if run([*flags, "--emit=metadata", "-"], LAUNCH).returncode:
         raise SystemExit("Offload Test metadata emission failed")
     if run([linker, "-x", "c", "-std=c11", "-c", "-", "-o", "runtime.o"], RUNTIME).returncode:
         raise SystemExit("Could not compile OpenMP launch test provider")
+    # The runtime can reference symbols from libc and the ELF loader.
+    # Put it ahead of rustc's system libraries so GNU ld resolves them.
     for level in ("0", "3"):
         build = run([*flags, "-Clinker=" + linker, "-Clinker-features=-lld",
-                     "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=runtime.o",
+                     "-Clink-arg=-fuse-ld=bfd", "-Zpre-link-arg=runtime.o",
                      "-Ccodegen-units=1", f"-Copt-level={level}", "-o", "launch", "-"], LAUNCH)
         if build.returncode:
             raise SystemExit(f"OpenMP Test host build failed at opt-level {level} "
@@ -261,10 +263,10 @@ fn rustle_launch(_: u32, _: &u32, _: &mut u32, _: Region<'_, u16, NoView>) {}
 """
 
 
-def check_mapper_forms(cmd, run, linker, runner):
+def check_mapper_forms(cmd, run, linker="gcc", runner=()):
     flags = [*cmd, "-Zunstable-options", "-Csymbol-mangling-version=v0",
              "-Zoffload=Test", "--crate-name", "mapper", "-Clinker=" + linker,
-             "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=runtime.o",
+             "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd", "-Zpre-link-arg=runtime.o",
              "-Ccodegen-units=1", "-o", "mapper", "-"]
     forms = [("raw", RAW_KERNEL, "&raw const input, &raw mut output, &raw mut data[1..=len]")]
     # Ohm 1.100 has no Region type or diagnostic item.
@@ -296,7 +298,7 @@ def check_host_image(cmd, run, linker, runner, folder):
             raise SystemExit("OpenMP Host fixture failed to build")
     flags = [*cmd, "-Zunstable-options", "-Csymbol-mangling-version=v0",
              "--crate-name=host_image", "-Clinker=" + linker, "-Clinker-features=-lld",
-             "-Clink-arg=-fuse-ld=bfd", "-Clink-arg=runtime.o", f"-Lnative={root}",
+             "-Clink-arg=-fuse-ld=bfd", "-Zpre-link-arg=runtime.o", f"-Lnative={root}",
              f"-Clink-arg=-Wl,-rpath,{root}", "-Ccodegen-units=2", "-o", "host"]
     payload = (root / "libomp.so").read_bytes()
     unsupported = "-Zoffload is not supported"
@@ -404,7 +406,7 @@ def check(compiler, backend, target=None):
             raise SystemExit("Could not compile OpenMP query test provider")
         for level in ("0", "3"):
             build = run([*cmd, "-Clinker=" + linker, "-Clinker-features=-lld",
-                         "-Clink-arg=-fuse-ld=bfd", f"-Clink-arg={provider_obj}",
+                         "-Clink-arg=-fuse-ld=bfd", f"-Zpre-link-arg={provider_obj}",
                          f"-Copt-level={level}", "-o", "query", "-"], QUERY)
             if build.returncode or run([*runner, "./query"]).returncode:
                 raise SystemExit(f"OpenMP query ABI check failed at opt-level {level}")

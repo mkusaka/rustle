@@ -164,18 +164,22 @@ fn allowed_codegen_option(arg: &str) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
     };
-    if matches!(arg, "force-frame-pointers" | "force-unwind-tables") {
-        return true;
-    }
-    match arg.split_once('=') {
-        Some(("force-frame-pointers" | "force-unwind-tables", value)) => {
+    let (key, value) = arg
+        .split_once('=')
+        .map_or((arg, None), |(k, v)| (k, Some(v)));
+    match (key, value) {
+        (
+            "force-frame-pointers" | "force-unwind-tables" | "debug-assertions" | "overflow-checks",
+            value,
+        ) => {
             matches!(
                 value,
-                "yes" | "on" | "true" | "y" | "no" | "off" | "false" | "n"
+                None | Some("yes" | "on" | "true" | "y" | "no" | "off" | "false" | "n")
             )
         }
-        Some(("target-cpu", cpu)) => valid(cpu),
-        Some(("target-feature", features)) => features
+        ("opt-level", Some("0" | "1" | "2" | "3" | "s" | "z")) => true,
+        ("target-cpu", Some(cpu)) => valid(cpu),
+        ("target-feature", Some(features)) => features
             .split(',')
             .all(|item| item.strip_prefix(['+', '-']).is_some_and(valid)),
         _ => false,
@@ -464,7 +468,10 @@ fn allowed(text: &str) -> bool {
             "any-build-script-metadata"
             | "dual-proc-macros"
             | "embed-metadata"
-            | "build-dir-new-layout",
+            | "build-dir-new-layout"
+            | "build-analysis"
+            | "mem-stats"
+            | "section-timings",
         ]
         | ["net", "offline"]
         | ["build", "incremental" | "sbom"]
@@ -875,6 +882,8 @@ mod tests {
             for args in [
                 r#""-Ctarget-cpu=native -C target-feature=+sse4.2,-avx""#,
                 r#""-Cforce-frame-pointers --codegen=force-unwind-tables=on""#,
+                r#""-Cdebug-assertions -Coverflow-checks=no -Copt-level=s""#,
+                r#"["--codegen","debug-assertions=on","-C","overflow-checks","-Copt-level=3"]"#,
                 r#"["--codegen","force-frame-pointers=no","-C","force-unwind-tables"]"#,
                 r#"["--codegen=target-cpu=x86-64-v3","--codegen","target-feature=+aes"]"#,
             ] {
@@ -883,6 +892,10 @@ mod tests {
             for arg in [
                 "target-cpu=help",
                 "force-frame-pointers=bogus",
+                "opt-level=4",
+                "opt-level=3 -Clinker=other",
+                "debug-assertions=",
+                "overflow-checks=1",
                 "force-unwind-tables=",
                 "force-frame-pointers=yes -Clinker=other",
                 "target-cpu=@file",
@@ -1107,6 +1120,9 @@ mod tests {
             "unstable.dual-proc-macros=true",
             "unstable.embed-metadata=true",
             "unstable.build-dir-new-layout=false",
+            "unstable.build-analysis=true",
+            "unstable.mem-stats=true",
+            "unstable.section-timings=false",
             "host.rustflags=['--cfg=build_probe']",
             "resolver.feature-unification='workspace'",
             "resolver.feature-unification='selected'",
@@ -1233,6 +1249,9 @@ mod tests {
             "unstable.dual-proc-macros=1",
             "unstable.embed-metadata='yes'",
             "unstable.build-dir-new-layout=0",
+            "unstable.build-analysis='true'",
+            "unstable.mem-stats=1",
+            "unstable.section-timings='no'",
             "host.rustflags=['-Cpanic=abort']",
             "host.unknown.rustflags=['--cfg=host']",
             "host.linker='other'",

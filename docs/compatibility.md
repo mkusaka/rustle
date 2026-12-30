@@ -131,6 +131,14 @@ callers and Rust callers can receive scalar and indirect results. Both forms pro
 large frame does not increase the thread stack limit. Other signatures
 remain subject to Cranelift's stack and argument size limits.
 
+On GNU/Linux x86-64, AArch64 and RV64GC, optimized builds at levels
+2 and 3 without debug information can forward a complete byte fill to
+its final destination. This removes temporary stack copies of at least
+4 KiB when no other access observes the slot. Partial fills and escaped
+pointers retain their original storage. The RV64 [frame test](../tools/test-riscv64-frame.sh)
+compares LLVM and Rustle on a 64 KiB thread stack with a 128 KiB array,
+then checks escaped pointers and partial writes.
+
 ### Externally implementable items
 
 On the pinned x86-64 Linux compiler, `extern_item_impls` supports default

@@ -475,26 +475,30 @@ fn build_roots(flags: &[String], host_units: &mut Option<bool>) -> Result<Vec<se
     if graph["version"] != 1 {
         return Err("unsupported Cargo unit graph version".into());
     }
-    // Only activated dependencies appear here. Even a no_std dependency
-    // can pull in a build script or a procedural macro several levels deep.
-    *host_units = Some(
-        graph["units"]
-            .as_array()
-            .ok_or("missing Cargo units")?
-            .iter()
-            .any(|unit| {
-                matches!(
-                    unit["target"]["kind"][0].as_str(),
-                    Some("custom-build" | "proc-macro")
-                )
-            }),
-    );
+    let units = graph["units"].as_array().ok_or("missing Cargo units")?;
+    let roots = graph["roots"]
+        .as_array()
+        .ok_or("missing Cargo unit graph roots")?;
+    // A bare application can pull in hosted build scripts, proc macros or
+    // -Zbindeps artifacts several levels deep. Leave root classification to
+    // the package selector, including the application's own binary.
+    *host_units = Some(units.iter().enumerate().any(|(index, unit)| {
+        match unit["target"]["kind"][0].as_str() {
+            Some("custom-build" | "proc-macro") => true,
+            Some("staticlib" | "cdylib") => !roots.contains(&serde_json::Value::from(index)),
+            Some("bin") => {
+                !roots.contains(&serde_json::Value::from(index))
+                    && !unit["target"]["src_path"]
+                        .as_str()
+                        .is_some_and(|path| bare_file(Path::new(path), false))
+            }
+            _ => false,
+        }
+    }));
     // Cargo builds package binaries for CARGO_BIN_EXE_* even when only
     // the integration test or benchmark appears in the graph roots.
     if harness.is_some() {
-        return Ok(graph["units"]
-            .as_array()
-            .ok_or("missing Cargo units")?
+        return Ok(units
             .iter()
             .filter(|unit| {
                 unit["mode"] == "build"
@@ -503,14 +507,11 @@ fn build_roots(flags: &[String], host_units: &mut Option<bool>) -> Result<Vec<se
             .cloned()
             .collect());
     }
-    let roots = graph["roots"]
-        .as_array()
-        .ok_or("missing Cargo unit graph roots")?;
     roots
         .iter()
         .map(|root| {
             root.as_u64()
-                .and_then(|n| graph["units"].get(n as usize))
+                .and_then(|n| units.get(n as usize))
                 .cloned()
                 .ok_or_else(|| "invalid Cargo unit graph root".into())
         })
@@ -602,6 +603,7 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
         None
     };
     let all_examples = flags.iter().any(|flag| flag == "--examples");
+    let include_dev = all_examples || !examples.is_empty();
     let mut hosted = harnesses || flags.iter().any(|flag| flag == "--lib");
     let defaults = bins.is_empty() && examples.is_empty() && !all_bins && !all_examples && !hosted;
     let members = data["packages"]
@@ -735,7 +737,7 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
         has_dependencies |= member_selected
             && p["dependencies"]
                 .as_array()
-                .is_some_and(|deps| deps.iter().any(|dep| dep["kind"] != "dev"));
+                .is_some_and(|deps| deps.iter().any(|dep| include_dev || dep["kind"] != "dev"));
         *mixed |= needs_hosted && member_selected;
         found |= member_selected;
     }

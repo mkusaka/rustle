@@ -26,6 +26,10 @@ If the package has a build script or a procedural macro library, automatic
 mode uses Cranelift for these host units and Rustle for the entry binary.
 For a bare binary with dependencies, Rustle checks Cargo's unit graph for
 host units pulled in by active features and transitive dependencies.
+For examples the check includes development dependencies as well.
+With `-Zbindeps`, it uses the mixed backend for active hosted binary,
+`staticlib` and `cdylib` artifact dependencies. A bare binary that depends
+only on another bare binary still uses the strict backend.
 
 The same package can also expose a `staticlib` or `cdylib`. A default
 build includes those outputs. Selecting a single binary skips an FFI-only
@@ -404,6 +408,10 @@ require a newer CPU than the default target.
 For profiling, use
 `build.rustflags=["-Cforce-frame-pointers=yes","-Cforce-unwind-tables=yes"]`.
 These options also work in `build.rustdocflags` and in target-specific flags.
+You can also set `-Copt-level` (`0`, `1`, `2`, `3`, `s` or `z`),
+`-Cdebug-assertions` and `-Coverflow-checks` independently. For example,
+`build.rustflags=["-Copt-level=s","-Cdebug-assertions=yes","-Coverflow-checks=yes"]`
+keeps both kinds of checks enabled in an optimized build.
 Other codegen options, backend selectors and linker flags remain outside this subset.
 
 For host build scripts and procedural macros, use `-Zhost-config` together

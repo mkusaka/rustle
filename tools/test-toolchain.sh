@@ -338,7 +338,7 @@ PYTHON
         fi
         proxy rustc --offline --target-dir "$PWD/target" --message-format=json -- \
             -Zunstable-options -Csymbol-mangling-version=v0 "-Zoffload=Host=$image" \
-            "-Lnative=$PWD" "-Clink-arg=$PWD/runtime.o" "-Clink-arg=-Wl,-rpath,$PWD" \
+            "-Lnative=$PWD" "-Zpre-link-arg=$PWD/runtime.o" "-Clink-arg=-Wl,-rpath,$PWD" \
             >artifacts.jsonl 2>cargo-log
         if ! python3 - "$stage" <<'PYTHON' 2>artifact-log
 import json

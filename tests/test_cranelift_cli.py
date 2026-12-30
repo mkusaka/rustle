@@ -718,6 +718,81 @@ pub fn entry() -> u8 { clif_app::answer!() }
             self.assertEqual(result.returncode, 42)
             self.assertIn("rustle-clif: host", result.stderr)
 
+    def test_bare_entry_artifact_dependencies(self):
+        self.require_clif()
+        rattle = os.getenv("RUSTLE_RATTLE") or shutil.which("rattle") or ROOT / "target/tools/rattle"
+        if not Path(rattle).is_file():
+            self.skipTest("install Rattle")
+        dep = self.root / "tool"
+        (dep / "src").mkdir(parents=True)
+        (dep / "Cargo.toml").write_text(
+            '[package]\nname="tool"\nversion="0.1.0"\nedition="2021"\n'
+            '[lib]\ncrate-type=["cdylib","staticlib"]\n')
+        (dep / "src/main.rs").write_text('fn main() { println!("artifact ready"); }')
+        (dep / "src/lib.rs").write_text('#[no_mangle] pub extern "C" fn answer() -> u32 { 42 }')
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[dependencies]\ntool={path="tool",artifact=["bin","cdylib","staticlib"],optional=true}\n'
+                           'bare={path="bare",artifact="bin"}\n')
+        bare = self.root / "bare"
+        (bare / "src").mkdir(parents=True)
+        (bare / "Cargo.toml").write_text('[package]\nname="bare"\nversion="0.1.0"\nedition="2021"\n')
+        (bare / "src/main.rs").write_text("""
+#![no_std]
+#![no_main]
+pub fn entry() -> u8 { 1 }
+#[panic_handler] fn panic(_: &core::panic::PanicInfo) -> ! { loop {} }
+""")
+        (self.root / "src/main.rs").write_text("""
+#![no_std]
+#![no_main]
+#[cfg(feature="tool")] const _: [&str; 3] = [
+    env!("CARGO_BIN_FILE_TOOL"), env!("CARGO_CDYLIB_FILE_TOOL"), env!("CARGO_STATICLIB_FILE_TOOL")
+];
+#[cfg(feature="tool")] pub fn entry() -> u8 { 42 }
+#[cfg(not(feature="tool"))] pub fn entry() -> u8 { 41 }
+#[panic_handler] fn panic(_: &core::panic::PanicInfo) -> ! { loop {} }
+""")
+        for item in ("0", "1"):
+            for flags, expected in (([], 41), (["-Ftool"], 42)):
+                with self.subTest(python=item, flags=flags):
+                    result = self.invoke("run", "-Zbindeps", *flags, ok=False, RUSTLE_ENGINE="auto",
+                                         RUSTLE_PYTHON=item, CARGO_TARGET_DIR=str(self.root / ("out" + item)),
+                                         RUSTLE_RATTLE=str(Path(rattle).resolve()))
+                    self.assertEqual(result.returncode, expected, result.stderr[-800:] if not os.getenv("CI") else "")
+                    self.assertEqual("Cranelift target" in result.stderr, bool(flags))
+                    self.assertEqual('"backend":"cranelift"' in result.stderr, bool(flags))
+
+    def test_bare_example_uses_dev_proc_macro(self):
+        self.require_clif()
+        rattle = os.getenv("RUSTLE_RATTLE") or shutil.which("rattle") or ROOT / "target/tools/rattle"
+        if not Path(rattle).is_file():
+            self.skipTest("install Rattle")
+        dep = self.root / "macros"
+        (dep / "src").mkdir(parents=True)
+        (dep / "Cargo.toml").write_text(
+            '[package]\nname="macros"\nversion="0.1.0"\nedition="2021"\n[lib]\nproc-macro=true\n')
+        (dep / "src/lib.rs").write_text(
+            'use proc_macro::TokenStream; #[proc_macro] pub fn answer(_: TokenStream) -> TokenStream {'
+            '"42".parse().unwrap() }')
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[dev-dependencies]\nmacros={path="macros"}\n')
+        bare = """#![no_std]
+#![no_main]
+pub fn entry() -> u8 { 41 }
+#[panic_handler] fn panic(_: &core::panic::PanicInfo) -> ! { loop {} }
+"""
+        (self.root / "src/main.rs").write_text(bare)
+        (self.root / "examples").mkdir()
+        (self.root / "examples/consumer.rs").write_text(bare.replace("41", "macros::answer!()"))
+        for item in ("0", "1"):
+            for flags, expected in (([], 41), (["--example", "consumer"], 42)):
+                with self.subTest(python=item, flags=flags):
+                    result = self.invoke("run", *flags, ok=False, RUSTLE_ENGINE="auto", RUSTLE_PYTHON=item,
+                                         CARGO_TARGET_DIR=str(self.root / ("out" + item)),
+                                         RUSTLE_RATTLE=str(Path(rattle).resolve()))
+                    self.assertEqual(result.returncode, expected)
+                    self.assertEqual("rustle-clif: host" in result.stderr, bool(flags))
+
     def test_feature_gated_host_dependency_of_bare_entry(self):
         self.require_clif()
         rattle = os.getenv("RUSTLE_RATTLE") or shutil.which("rattle") or ROOT / "target/tools/rattle"
@@ -2127,6 +2202,23 @@ rustflags = ["--cfg=arm_ci"]
                                      RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1", ok=False)
                 self.assertIn("project/main.rs", result.stderr)
 
+    def test_inline_arithmetic_flags(self):
+        self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        (self.root / "src/main.rs").write_text(
+            'fn main() { println!("debug {} sum {}", cfg!(debug_assertions), '
+            'std::hint::black_box(u8::MAX) + 1); }')
+        flags = '["-Copt-level=s","-Cdebug-assertions=yes","-C","overflow-checks=off"]'
+        (self.root / "arithmetic.toml").write_text("[build]\nrustflags=" + flags + "\n")
+        for item, setting in (("0", "arithmetic.toml"), ("1", "build.rustflags=" + flags)):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1")
+                result = self.invoke("run", "--config", setting, **env)
+                self.assertEqual(result.stdout.strip(), "debug true sum 0")
+                invalid = self.invoke("check", "--config", 'build.rustflags=["-Copt-level=4"]',
+                                      ok=False, **env)
+                self.assertIn("unsupported inline --config", invalid.stderr)
+
     def test_lint_override_controls_diagnostics(self):
         if not self.env.get("RUSTLE_CLIF_BACKEND"):
             self.require_clif()
@@ -3357,6 +3449,33 @@ exec "$ORIGINAL_RUSTC" "$@"
                              OBSERVED=str(marker), RUSTDOC=str(shadow / "rustdoc"))
         self.assertTrue(marker.is_file(), "the requested rustc missed the binary environment")
         self.assertIn("1 passed; 0 failed", result.stdout)
+
+    def test_build_analysis_timing_sections(self):
+        self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        (self.root / "timing.toml").write_text(
+            "[build.analysis]\nenabled=true\n[unstable]\nbuild-analysis=true\n"
+            "mem-stats=true\nsection-timings=true\n")
+        for item, args in (("0", ["--config", "timing.toml"]),
+                           ("1", ["--config=build.analysis.enabled=true",
+                                  "--config=unstable.build-analysis=true",
+                                  "--config=unstable.mem-stats=true",
+                                  "--config=unstable.section-timings=true"])):
+            with self.subTest(python=item):
+                target = self.root / ("timed-" + item)
+                env = dict(RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1", CARGO_TARGET_DIR=str(target),
+                           CARGO_HOME=str(self.root / ("cargo-home-" + item)))
+                self.invoke("build", "--timings", *args, **env)
+                page, = target.rglob("cargo-timing-*.html")
+                session = page.stem.removeprefix("cargo-timing-")
+                result = self.invoke("report", "sessions", *args, **env)
+                self.assertIn(session, result.stdout + result.stderr)
+                page.unlink()
+                self.invoke("report", "timings", "--id", session, *args, **env)
+                html = page.read_text()
+                self.assertRegex(html, r'"peak_memory":\s*[1-9][0-9]*')
+                self.assertRegex(html, r'"sections":\s*\[\s*\[\s*"frontend"')
+                self.assertIn('"codegen"', html)
 
     def test_report_reads_the_isolated_workspace(self):
         self.require_clif()

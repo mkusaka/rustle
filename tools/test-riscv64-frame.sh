@@ -26,17 +26,22 @@ grep -Fq 'wrapping_neg()' "$work/frame.rs"
     done
 } >"$work/harness.rs"
 compile() {
-    local backend=$1
-    shift
+    local backend=$1 opt=$2
+    shift 2
     "$root/bin/rustc" --edition=2024 --target riscv64gc-unknown-linux-gnu \
         -Clinker=riscv64-linux-gnu-gcc -Zunstable-options -Clinker-features=-lld \
-        -Clink-arg=-fuse-ld=bfd "-Zcodegen-backend=$backend" -Copt-level=0 \
+        -Clink-arg=-fuse-ld=bfd "-Zcodegen-backend=$backend" -Copt-level="$opt" \
         -Ccodegen-units=1 "$@" -o "$work/probe"
 }
 for backend in llvm "$plugin"; do
-    compile "$backend" "$work/frame.rs"
+    compile "$backend" 0 "$work/frame.rs"
     timeout 60 qemu-riscv64 -L "${QEMU_LD_PREFIX:-/usr/riscv64-linux-gnu}" "$work/probe"
-    compile "$backend" --test "$work/harness.rs"
+    compile "$backend" 0 --test "$work/harness.rs"
     timeout 60 qemu-riscv64 -L "${QEMU_LD_PREFIX:-/usr/riscv64-linux-gnu}" "$work/probe" --test-threads=1
     echo "RV64 ${backend##*/} wrapping_int_api passed"
+    for level in 2 3; do
+        compile "$backend" "$level" "$(dirname "$0")/test-forward-fill.rs"
+        timeout 60 qemu-riscv64 -L "${QEMU_LD_PREFIX:-/usr/riscv64-linux-gnu}" "$work/probe"
+        echo "RV64 ${backend##*/} O$level forward fill passed"
+    done
 done
