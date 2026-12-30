@@ -335,6 +335,32 @@ fn allowed(text: &str) -> bool {
         ["build", "jobs"] => {
             value.parse::<i32>().is_ok_and(|n| n != 0) || quoted == Some("default")
         }
+        // Cargo applies defaults and force to the child process. Keep
+        // compiler, tool selection and other environment overrides out.
+        ["env", name, field @ ..] => match (*name, field) {
+            (
+                "RUST_TEST_THREADS"
+                | "RUST_TEST_NOCAPTURE"
+                | "RUST_BACKTRACE"
+                | "RUST_LIB_BACKTRACE"
+                | "NO_COLOR"
+                | "CLICOLOR"
+                | "CLICOLOR_FORCE",
+                ["force"],
+            ) => boolean,
+            ("RUST_TEST_THREADS", [] | ["value"]) => quoted.is_some_and(|threads| {
+                threads.bytes().all(|b| b.is_ascii_digit())
+                    && threads.parse::<usize>().is_ok_and(|n| n > 0)
+            }),
+            ("NO_COLOR" | "CLICOLOR" | "CLICOLOR_FORCE", [] | ["value"]) => {
+                matches!(quoted, Some("" | "0" | "1"))
+            }
+            ("RUST_TEST_NOCAPTURE", [] | ["value"]) => matches!(quoted, Some("0" | "1")),
+            ("RUST_BACKTRACE" | "RUST_LIB_BACKTRACE", [] | ["value"]) => {
+                matches!(quoted, Some("0" | "1" | "full"))
+            }
+            _ => false,
+        },
         _ if manifest_setting(text) => boolean,
         ["net", "offline"] | ["build", "incremental"] | ["build", "analysis", "enabled"] => boolean,
         ["resolver", "incompatible-rust-versions"] => matches!(quoted, Some("allow" | "fallback")),
@@ -834,6 +860,35 @@ mod tests {
                     r#"{key}=["--cfg=docsrs","{bad}"]"#
                 )));
             }
+        }
+    }
+
+    #[test]
+    fn runtime_environment() {
+        for setting in [
+            r#"env.RUST_TEST_THREADS="2""#,
+            "env.RUST_TEST_THREADS.force=true",
+            "env.NO_COLOR='1'",
+            "env.CLICOLOR.force=false",
+            "env.CLICOLOR_FORCE.value=''",
+            "env.RUST_TEST_NOCAPTURE.value='1'",
+            "env.RUST_BACKTRACE='full'",
+            "env.RUST_LIB_BACKTRACE='0'",
+        ] {
+            assert!(super::allowed(setting));
+        }
+        for setting in [
+            "env.RUST_TEST_THREADS='0'",
+            "env.NO_COLOR='full'",
+            "env.RUST_TEST_THREADS=2",
+            "env.RUST_BACKTRACE.relative=true",
+            "env.RUST_TEST_NOCAPTURE='full'",
+            "env.RUSTC.force=true",
+            "env.RUSTFLAGS='1'",
+            "env.RUSTLE_BACKEND.value='1'",
+            "env.RUST_BACKTRACE='1'\nenv.RUSTC='1'",
+        ] {
+            assert!(!super::allowed(setting));
         }
     }
 

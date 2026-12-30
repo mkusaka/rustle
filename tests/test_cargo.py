@@ -218,6 +218,19 @@ class WrapperTests(unittest.TestCase):
                       ["--test-args=--ignored", "--test-builder=other"]):
             self.assertFalse(allowed("build.rustdocflags=" + json.dumps(flags)))
 
+    def test_runtime_environment(self):
+        allowed = API["inline_config_allowed"]
+        for setting in ('env.RUST_TEST_THREADS="2"', "env.RUST_TEST_THREADS.force=true",
+                        "env.NO_COLOR='1'", "env.CLICOLOR.force=false", "env.CLICOLOR_FORCE.value=''",
+                        "env.RUST_TEST_NOCAPTURE.value='1'", "env.RUST_BACKTRACE='full'",
+                        "env.RUST_LIB_BACKTRACE='0'"):
+            self.assertTrue(allowed(setting))
+        for setting in ("env.NO_COLOR='full'", "env.RUST_TEST_THREADS='0'", "env.RUST_TEST_THREADS=2",
+                        "env.RUST_BACKTRACE.relative=true", "env.RUST_TEST_NOCAPTURE='full'",
+                        "env.RUSTC.force=true", "env.RUSTFLAGS='1'", "env.RUSTLE_BACKEND.value='1'",
+                        "env.RUST_BACKTRACE='1'\nenv.RUSTC='1'"):
+            self.assertFalse(allowed(setting))
+
     def test_docsrs_flag_config(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "docs.toml"

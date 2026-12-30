@@ -379,6 +379,22 @@ def inline_config_allowed(text, *, targets_only=False):
             return quoted == linker
     if key == "build.jobs":
         return quoted == "default" or (number is not None and -(2**31) <= number < 2**31 and number != 0)
+    if key.startswith("env."):
+        # Only libtest, backtrace and color controls. Cargo handles inherited values.
+        name, dot, field = key[4:].partition(".")
+        color = name in ("NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE")
+        if not color and name not in ("RUST_TEST_THREADS", "RUST_TEST_NOCAPTURE", "RUST_BACKTRACE", "RUST_LIB_BACKTRACE"):
+            return False
+        if field == "force":
+            return boolean
+        if dot and field != "value":
+            return False
+        if color:
+            return quoted in ("", "0", "1")
+        if name == "RUST_TEST_THREADS":
+            threads = (quoted or "").lstrip("0")
+            return bool(re.fullmatch(r"[0-9]{1,20}", threads) and int(threads) < 2**64)
+        return quoted in ("0", "1") or (name != "RUST_TEST_NOCAPTURE" and quoted == "full")
     if key in ("build.incremental", "build.analysis.enabled", "net.offline") or manifest_setting(key):
         return boolean
     if value.startswith("-") or (number is not None and number >= 2**32):
@@ -1824,6 +1840,9 @@ def alias_name(name):
 
 def has_cargo_config(directory):
     cwd = Path(directory).resolve() if directory else Path.cwd()
+    # As in the native launcher, defer a missing -C directory to chdir.
+    if directory and not cwd.is_dir():
+        return False
     home = cwd / os.environ["CARGO_HOME"] if os.environ.get("CARGO_HOME") else Path.home() / ".cargo"
     dirs = [home, *(parent / ".cargo" for parent in (cwd, *cwd.parents))]
     return any((d / "config").is_file() or (d / "config.toml").is_file() for d in dirs)

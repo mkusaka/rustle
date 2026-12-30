@@ -2447,6 +2447,22 @@ panic="immediate-abort"
                 denied = self.invoke("t", ok=False, RUSTLE_PYTHON=item)
                 self.assertIn("unsupported Rustle command or alias", denied.stderr)
 
+    def test_overridden_abbreviations(self):
+        if not self.env.get("RUSTLE_CLIF_BACKEND"):
+            self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        config = self.root / ".cargo/config.toml"
+        config.parent.mkdir()
+        config.write_text('[alias]\nt="test --lib"\nci="t"\n')
+        (self.root / "src/lib.rs").write_text("#[test] fn library_only() {}")
+        (self.root / "src/main.rs").write_text("compile_error!(\"wrong target\");")
+        for python in ("0", "1"):
+            with self.subTest(python=python):
+                env = dict(RUSTLE_PYTHON=python, RUSTLE_CLIF_ONLY="1")
+                for name in ("t", "ci"):
+                    result = self.invoke(name, "--", "--list", **env)
+                    self.assertIn("library_only: test", result.stdout)
+
     def test_alias_directory_error_before_script_or_build(self):
         for item in ("0", "1"):
             for name in ("demo.rs", "ci.quick"):
@@ -2613,6 +2629,26 @@ panic="immediate-abort"
                 self.assertIn("present", result.stdout)
                 self.assertNotIn("omitted", result.stdout)
                 self.assertIn("rustle-clif: rustdoc", result.stderr)
+
+    def test_runtime_environment_precedence(self):
+        if not self.env.get("RUSTLE_CLIF_BACKEND"):
+            self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        (self.root / "src/lib.rs").write_text(
+            '#[test] fn runtime_env() {\n'
+            '    assert_eq!(std::env::var("RUST_TEST_THREADS").unwrap(), "1");\n'
+            '    assert_eq!(std::env::var("RUST_BACKTRACE").unwrap(), "full");\n'
+            '    assert_eq!(std::env::var("NO_COLOR").unwrap(), "1");\n'
+            '}\n')
+        (self.root / "runtime.toml").write_text(
+            '[env]\nRUST_TEST_THREADS={value="1",force=true}\nRUST_BACKTRACE="0"\n'
+            'NO_COLOR={value="1",force=true}\n')
+        for python in ("0", "1"):
+            with self.subTest(python=python):
+                result = self.invoke("test", "--lib", "--config", "runtime.toml",
+                                     RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=python,
+                                     RUST_TEST_THREADS="2", RUST_BACKTRACE="full", NO_COLOR="")
+                self.assertIn("1 passed", result.stdout)
 
     def test_docsrs_cfg_and_environment(self):
         self.env.update(RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1")
