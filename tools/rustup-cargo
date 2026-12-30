@@ -64,7 +64,7 @@ fi
 case "${1:-}" in
     metadata|locate-project|tree|fetch|vendor|generate-lockfile|pkgid)
         exec "$CARGO" "${globals[@]}" "$@" ;;
-    b|build|c|check|fix|clippy|d|doc|r|run|t|test|watch|bench|package|rustc|rustdoc|nextest)
+    b|build|c|check|fix|clippy|d|doc|r|run|t|test|watch|bench|package|report|rustc|rustdoc|nextest)
         action=("$1")
         shift
         if [[ ${action[0]} == nextest && ${1:-} == run ]]; then

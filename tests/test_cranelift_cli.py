@@ -27,6 +27,20 @@ class WorkspaceSelection(unittest.TestCase):
         self.assertEqual(parse(["--target-dir", "-"]), "-")
         self.assertEqual(parse(["--target-dir=--no-run"]), "--no-run")
 
+    def test_inline_targets_do_not_silently_override_cross_builds(self):
+        cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
+        for strict in (False, True):
+            check = cli["check_inline_configs"]
+            check(["--config", "build.target=['host-tuple']", "--config=build.target=['host-tuple']"],
+                  targets_only=strict)
+            check(["--config=build.target=['host-tuple','x86_64-unknown-linux-gnu', ]"], targets_only=strict)
+            for value in ('build.target=[]', "build.target=['host-tuple',,'host-tuple']",
+                          'build.target=["host-tuple","aarch64-unknown-linux-gnu"]',
+                          "build.target='aarch64-unknown-linux-gnu'",
+                          'build . "target" = ["host-tuple","other"]'):
+                with self.assertRaises(cli["Error"]):
+                    check(["--config", value], targets_only=strict)
+
     def test_required_features_on_bare_binary(self):
         bare = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["bare_project"]
         with tempfile.TemporaryDirectory() as tmp:
@@ -1035,6 +1049,52 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                         RUSTLE_PYTHON=item)
                     self.assertEqual(result.stdout.strip(), f"{build} {package}")
 
+    def test_fix_workspace_build_script_and_optional_macro(self):
+        self.require_clif()
+        (self.root / "Cargo.toml").write_text(
+            '[workspace]\nresolver="2"\nmembers=["app","derive","excluded"]\n')
+        files = {
+            "app/Cargo.toml": (
+                '[package]\nname="app"\nversion="0.1.0"\nedition="2021"\n'
+                '[dependencies]\nmarker={path="../derive", optional=true}\n'
+                '[features]\nwire=["dep:marker"]\n'),
+            "app/build.rs": (
+                'fn main() { let mut wire=std::env::var_os("CARGO_FEATURE_WIRE").is_some();'
+                ' assert!(std::process::Command::new(std::env::var_os("RUSTC").unwrap())'
+                '.arg("-V").output().unwrap().status.success());'
+                ' println!("cargo:rustc-env=WIRE={wire}"); }'),
+            "app/src/lib.rs": (
+                '#[cfg_attr(feature="wire",derive(marker::Wire))]\npub struct Message;\n'
+                '#[cfg(feature="wire")]\npub fn gen() -> bool { let mut wire=env!("WIRE"); wire=="true" }'),
+            "app/tests/roundtrip.rs": (
+                '#[cfg(feature="wire")]\n#[test] fn it_works(){ let mut wire=app::gen(); assert!(wire); }'),
+            "derive/Cargo.toml": (
+                '[package]\nname="marker"\nversion="0.1.0"\nedition="2021"\n[lib]\nproc-macro=true\n'),
+            "derive/src/lib.rs": (
+                '#[proc_macro_derive(Wire)] pub fn marker(_:proc_macro::TokenStream)'
+                ' -> proc_macro::TokenStream { Default::default() }'),
+            "excluded/Cargo.toml": '[package]\nname="excluded"\nversion="0.1.0"\nedition="2021"\n',
+            "excluded/src/lib.rs": 'pub fn other()->u8 { let mut x=7; x }',
+        }
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                for name, text in files.items():
+                    path = self.root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(text)
+                env = dict(RUSTLE_ENGINE="auto", RUSTLE_PYTHON=item,
+                           CARGO_TARGET_DIR=str(self.root / ("target" + item)))
+                flags = ["--allow-no-vcs", "--allow-dirty", "--all-targets", "--jobs=1"]
+                self.invoke("fix", *flags, "--workspace", "--exclude", "excluded",
+                            "--features", "app/wire", **env)
+                for name in ("app/build.rs", "app/src/lib.rs", "app/tests/roundtrip.rs"):
+                    self.assertNotIn("let mut", (self.root / name).read_text())
+                self.assertEqual((self.root / "excluded/src/lib.rs").read_text(), files["excluded/src/lib.rs"])
+                self.invoke("fix", *flags, "--manifest-path", "app/Cargo.toml",
+                            "--features=wire", "--edition", **env)
+                for name in ("app/src/lib.rs", "app/tests/roundtrip.rs"):
+                    self.assertIn("r#gen", (self.root / name).read_text())
+
     def test_cargo_host_tuple(self):
         self.require_clif()
         (self.root / "build.rs").write_text(
@@ -1586,6 +1646,33 @@ exec "$ORIGINAL_RUSTC" "$@"
                              OBSERVED=str(marker), RUSTDOC=str(shadow / "rustdoc"))
         self.assertTrue(marker.is_file(), "the requested rustc missed the binary environment")
         self.assertIn("1 passed; 0 failed", result.stdout)
+
+    def test_report_reads_the_isolated_workspace(self):
+        self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        (self.root / "src/main.rs").write_text("""
+#![warn(semicolon_in_expressions_from_macros)]
+macro_rules! value { () => { 42; } }
+fn answer() -> u8 { value!() }
+fn main() { assert_eq!(answer(), 42); }
+""")
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1",
+                           CARGO_TARGET_DIR=str(self.root / ("out" + item)),
+                           CARGO_BUILD_BUILD_DIR=str(self.root / ("build" + item)))
+                report = ("report", "future-incompatibilities")
+                first = self.invoke(*report, ok=False, **env)
+                self.assertTrue("no reports" in first.stderr)
+                self.invoke("check", "--future-incompat-report", **env)
+                result = self.invoke(*report, "--id=1", "-p", "clif_app@0.1.0", **env)
+                self.assertTrue("trailing semicolon in macro" in result.stdout)
+                missing = self.invoke(*report, "--id", "999", ok=False, **env)
+                self.assertTrue("report with ID 999" in missing.stderr)
+                cross = "--target=aarch64-unknown-linux-gnu"
+                for flags in ([cross], [cross, "--target", "host-tuple"]):
+                    other = self.invoke(*report, *flags, ok=False, **env)
+                    self.assertTrue("no reports" in other.stderr)
 
     def test_check_all_targets(self):
         self.require_clif()

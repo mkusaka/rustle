@@ -23,6 +23,7 @@ cargo [+toolchain] rustle fix [Cargo arguments] (Cranelift only)
 cargo [+toolchain] rustle clippy [Cargo arguments] [-- lint flags] (matching Clippy only)
 cargo [+toolchain] rustle doc [Cargo arguments] (Cranelift only)
 cargo [+toolchain] rustle package [Cargo arguments] (Cranelift only)
+cargo [+toolchain] rustle report future-incompatibilities [Cargo arguments]
 cargo [+toolchain] rustle rustc [Cargo arguments] [-- rustc arguments] (Cranelift only)
 cargo [+toolchain] rustle rustdoc [Cargo arguments] [-- rustdoc arguments] (Cranelift only)
 cargo [+toolchain] rustle test [Cargo arguments] [-- libtest arguments]
@@ -77,9 +78,11 @@ def inline_config_allowed(text):
     if key in ("build.build-dir", "build.target-dir"):
         return bool(quoted) and not any(char in quoted for char in "\n\r\\'\"")
     if key == "build.target":
+        values = [value]
         if value.startswith("[") and value.endswith("]"):
-            value = value[1:-1].strip(" \t").removesuffix(",").rstrip(" \t")
-        return any(value in (f'"{target}"', f"'{target}'") for target in CARGO_HOST_TARGETS)
+            values = value[1:-1].rstrip(" \t").removesuffix(",").split(",")
+        hosts = {quote + target + quote for target in CARGO_HOST_TARGETS for quote in ("'", '"')}
+        return all(item.strip(" \t") in hosts for item in values)
     if key == f"target.{TARGET}.linker":
         return quoted == "gcc"
     for target, linker in CROSS_LINKERS.items():
@@ -123,8 +126,12 @@ def inline_config_allowed(text):
     return False
 
 
-def check_inline_configs(flags):
+def check_inline_configs(flags, *, targets_only=False):
     for value in option_values(flags, "--config"):
+        # Strict builds also force an explicit target. Preserve their
+        # unrelated overrides while rejecting a silently ignored target.
+        if targets_only and re.sub(r"""[ "'\t]""", "", value.partition("=")[0]) != "build.target":
+            continue
         # Cargo prefers an existing file even if its name looks like a setting.
         if inline_config_allowed(value):
             try:
@@ -133,6 +140,8 @@ def check_inline_configs(flags):
                 continue
             except OSError:
                 pass
+        if targets_only:
+            raise Error("unsupported inline --config build.target")
         raise Error("unsupported inline --config override for Cranelift")
 
 
@@ -1269,9 +1278,9 @@ def plan(command, args, env, watch_inputs=None):
         raise Error("unsupported target; expected " + ", ".join((TARGET, *CROSS_LINKERS)))
     if any(t in CROSS_LINKERS for t in targets):
         if (bridge or requested not in ("", "auto", "cranelift")
-                or command not in ("build", "check", "rustc", "run", "test", "doc", "rustdoc")
+                or command not in ("build", "check", "rustc", "run", "test", "doc", "rustdoc", "report")
                 or env.get("RUSTLE_MODE") == "daemon" or env.get("RUSTLE_CLIF_ONLY") == "0"):
-            raise Error("Cross-compilation requires a oneshot Cranelift-only build, check, run, test, doc, rustdoc or rustc")
+            raise Error("Cross-compilation requires a oneshot Cranelift-only build, check, run, test, doc, rustdoc, report or rustc")
         requested = env["RUSTLE_ENGINE"] = "cranelift"
         env.setdefault("RUSTLE_CLIF_ONLY", "1")
         env.pop("RUSTLE_MIR_ADAPTER", None)
@@ -1295,8 +1304,7 @@ def plan(command, args, env, watch_inputs=None):
                 "--archive-file", "--binaries-metadata", "--cargo-metadata",
                 "--workspace-remap", "--target-dir-remap", "--build-dir-remap") for arg in flags):
             raise Error("nextest reuse options cannot verify Rustle codegen")
-    if requested == "cranelift":
-        check_inline_configs(flags)
+    check_inline_configs(flags, targets_only=requested != "cranelift")
     if bridge and requested in ("hosted", "cranelift"):
         raise Error("hosted builds require a native rustc plugin")
     hosted = requested in ("hosted", "cranelift")
@@ -1343,6 +1351,13 @@ def plan(command, args, env, watch_inputs=None):
     if auto_pin:
         env["RUSTLE_TOOLCHAIN"] = NIGHTLY
     key = configure(env)
+    cross = sorted(set(targets).intersection(CROSS_LINKERS))
+    if cross:
+        import hashlib
+        selection = "+".join(cross)
+        if any(t in CARGO_HOST_TARGETS for t in targets):
+            selection = "host+" + selection
+        key = hashlib.sha256((key + selection).encode()).hexdigest()[:20]
     if command == "clippy":
         clippy, key = clippy_tools(env, key)
     if command in ("rustc", "clippy"):
@@ -1371,17 +1386,21 @@ def plan(command, args, env, watch_inputs=None):
         index = flags.index("--target-dir")
         del flags[index:index + 2]
     flags = [f for f in flags if not f.startswith("--target-dir=")]
-    if not targets:
+    if not targets and command != "report":
         flags.extend(["--target", TARGET])
     base = Path(base).resolve()
     # Consume directory overrides resolved by metadata to preserve isolation.
     overrides = {value for value in option_values(flags, "--config")
                  if value.partition("=")[0].strip(" \t") in ("build.build-dir", "build.target-dir")}
-    if overrides:
+    if overrides or command == "report":
         forwarded = []
         it = iter(flags)
         for arg in it:
-            if arg == "--config":
+            if command == "report" and arg == "--target":
+                next(it)
+            elif command == "report" and arg.startswith("--target="):
+                continue
+            elif arg == "--config":
                 value = next(it)
                 if value not in overrides:
                     forwarded.extend((arg, value))
@@ -1512,7 +1531,7 @@ def main(args):
     if command == "daemon" and rest in (["start"], ["status"], ["stop"]):
         driver = env.get("RUSTLE_DRIVER", str(ROOT / "bin/rustle-driver"))
         os.execvp(driver, [driver, command, *rest])
-    if command not in ("build", "check", "fix", "clippy", "doc", "package", "rustc", "rustdoc", "run", "watch", "test", "bench", "nextest"):
+    if command not in ("build", "check", "fix", "clippy", "doc", "package", "rustc", "rustdoc", "run", "watch", "test", "bench", "nextest", "report"):
         raise Error(f"unsupported command {command}; see cargo rustle help")
     inputs = set() if command == "watch" else None
     cmd, root, target = plan(command, rest, env, inputs)

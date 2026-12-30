@@ -39,7 +39,7 @@ class RustupCargo(unittest.TestCase):
         self.assertEqual(self.invoke("-vV"), ["cargo", "-vV"])
 
     def test_package_fix_and_vendor_routes(self):
-        for cmd, flag in (("package", "--list"), ("fix", "--all-targets")):
+        for cmd, flag in (("package", "--list"), ("fix", "--all-targets"), ("report", "future-incompatibilities")):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.invoke("--offline", cmd, flag),
                                  ["cargo-rustle", "rustle", cmd, "--offline", flag])

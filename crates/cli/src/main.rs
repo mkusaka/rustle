@@ -719,10 +719,10 @@ fn config(dir: &Path) -> bool {
 
 // Cargo expands host-tuple before invoking rustc. Keep compiler-level
 // checks restricted to the concrete target, including repeated flags.
-fn cargo_targets(flags: &[String]) -> Result<(bool, bool)> {
+fn cargo_targets(flags: &[String]) -> Result<(bool, std::collections::BTreeSet<String>)> {
     let mut args = flags.iter();
-    let mut found = false;
-    let mut cross = false;
+    let mut host = false;
+    let mut cross = std::collections::BTreeSet::new();
     while let Some(arg) = args.next() {
         let target = if arg == "--target" {
             args.next().ok_or("missing argument to --target")?.as_str()
@@ -732,13 +732,14 @@ fn cargo_targets(flags: &[String]) -> Result<(bool, bool)> {
             continue;
         };
         if cross_linker(target).is_some() {
-            cross = true;
-        } else if !CARGO_HOST_TARGETS.contains(&target) {
+            cross.insert(target.to_owned());
+        } else if CARGO_HOST_TARGETS.contains(&target) {
+            host = true;
+        } else {
             return Err("unsupported target".into());
         }
-        found = true;
     }
-    Ok((found, cross))
+    Ok((host, cross))
 }
 
 // Rustle consumes this option to isolate artifacts, so Cargo cannot catch
@@ -853,7 +854,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         Some("t") => "test",
         Some(
             name @ ("build" | "check" | "fix" | "doc" | "rustc" | "rustdoc" | "run" | "watch"
-            | "test" | "bench" | "nextest" | "package"),
+            | "test" | "bench" | "nextest" | "package" | "report"),
         ) => name,
         _ => return Err(fallback().into()),
     };
@@ -900,18 +901,20 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     };
     // Only bare entry points bypass the hosted backend in automatic mode.
     let automatic = !bridge && matches!(requested.as_str(), "" | "auto");
-    let (explicit_target, cross) = cargo_targets(flags)?;
+    let (host_target, cross_targets) = cargo_targets(flags)?;
+    let cross = !cross_targets.is_empty();
+    let explicit_target = host_target || cross;
     if cross
         && (!(automatic || requested == "cranelift")
             || !matches!(
                 action,
-                "build" | "check" | "rustc" | "run" | "test" | "doc" | "rustdoc"
+                "build" | "check" | "rustc" | "run" | "test" | "doc" | "rustdoc" | "report"
             )
             || var("RUSTLE_MODE") == "daemon"
             || var("RUSTLE_CLIF_ONLY") == "0")
     {
         return Err(
-                "Cross-compilation requires a oneshot Cranelift-only build, check, run, test, doc, rustdoc or rustc".into(),
+                "Cross-compilation requires a oneshot Cranelift-only build, check, run, test, doc, rustdoc, report or rustc".into(),
             );
     }
     let mut probe = None;
@@ -1256,6 +1259,12 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
             .unwrap_or(&version);
         cranelift::check_flags(extra, false, selected)?;
     }
+    // Cargo keeps workspace-level reports outside the target triple
+    // directories. Isolate each target combination from host reports.
+    if cross {
+        cross_targets.hash(&mut key);
+        host_target.hash(&mut key);
+    }
     if only {
         "rustle-clif-only-v1".hash(&mut key);
         cmd.env("RUSTLE_CLIF_ONLY", "1");
@@ -1439,6 +1448,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         // Metadata already resolved directory precedence. Only forward
         // the isolated directories to the build.
         if arg == "--target-dir"
+            || (action == "report" && arg == "--target")
             || (arg == "--config"
                 && it
                     .peek()
@@ -1446,6 +1456,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
         {
             it.next();
         } else if !arg.starts_with("--target-dir=")
+            && !(action == "report" && arg.starts_with("--target="))
             && !arg
                 .strip_prefix("--config=")
                 .is_some_and(inline_config::directory)
@@ -1453,7 +1464,9 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
             cmd.arg(arg);
         }
     }
-    if !explicit_target {
+    // Reports read the same isolated Cargo directories as the build.
+    // Cargo report does not accept a compiler target argument.
+    if !explicit_target && action != "report" {
         cmd.args(["--target", TARGET]);
     }
     if clif_abort {
@@ -1636,15 +1649,29 @@ mod tests {
         use super::{ARM64, RV64, cargo_targets};
         let parse =
             |args: &[&str]| cargo_targets(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        assert_eq!(parse(&[]).unwrap(), (false, false));
-        assert_eq!(parse(&["--target=host-tuple"]).unwrap(), (true, false));
+        let arm = std::collections::BTreeSet::from([ARM64.to_owned()]);
+        let both = std::collections::BTreeSet::from([ARM64.to_owned(), RV64.to_owned()]);
+        assert_eq!(parse(&[]).unwrap(), (false, Default::default()));
+        assert_eq!(
+            parse(&["--target=host-tuple"]).unwrap(),
+            (true, Default::default())
+        );
+        assert_eq!(parse(&["--target", ARM64]).unwrap(), (false, arm.clone()));
+        assert_eq!(
+            parse(&["--target", ARM64, "--target", ARM64]).unwrap(),
+            (false, arm.clone())
+        );
         assert_eq!(
             parse(&["--target", ARM64, "--target=host-tuple"]).unwrap(),
-            (true, true)
+            (true, arm)
         );
         assert_eq!(
             parse(&["--target", RV64, "--target", ARM64]).unwrap(),
-            (true, true)
+            (false, both.clone())
+        );
+        assert_eq!(
+            parse(&["--target", ARM64, "--target", RV64]).unwrap(),
+            (false, both)
         );
         assert!(parse(&["--target", RV64, "--target=other"]).is_err());
         assert!(parse(&["--target", ARM64, "--target=other"]).is_err());

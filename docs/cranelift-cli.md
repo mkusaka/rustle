@@ -243,7 +243,8 @@ cargo rustle build --config build.jobs=2 --config net.offline=true --config 'pro
 
 Cargo accepts `--target host-tuple` as an alias for
 `--target x86_64-unknown-linux-gnu` on this host. The `build.target` key
-accepts either spelling as a string or a one-element array. Other supported keys are `build.jobs`, `build.incremental`, `build.target-dir`, `build.build-dir`, `net.offline`, `net.retry`
+accepts either spelling as a string or a list containing only these host
+spellings. Other supported keys are `build.jobs`, `build.incremental`, `build.target-dir`, `build.build-dir`, `net.offline`, `net.retry`
 and `profile.<name>.<field>`, where the field is `opt-level`, `codegen-units`,
 `debug`, `debug-assertions`, `overflow-checks`, `strip`, `split-debuginfo`, `inherits`,
 `panic`, `lto` or `incremental`.
@@ -293,6 +294,21 @@ only for the selected target crates, so there may be no target codegen
 trace. For those metadata-only units Rustle omits Cargo's profile LTO flags.
 Units that emit code still require support for the selected link mode.
 A successful check does not verify linking or run the tests.
+
+To review warnings about changes in a future Rust release, run the report
+from the same workspace with the same Rustle engine, toolchain, launcher
+and target and build directories as the check.
+
+```bash
+cargo rustle check --workspace --future-incompat-report
+cargo rustle report future-incompatibilities
+```
+
+Cargo stores reports alongside the isolated Rustle build data. Use
+`--id` to select an earlier report or `--package name@version` to filter it.
+For cross builds, repeat the build's `--target` arguments on the report
+command. Host, AArch64, RV64 and combined builds keep separate reports.
+Rustle uses these arguments to select the cache before calling Cargo.
 
 ## Running Clippy
 

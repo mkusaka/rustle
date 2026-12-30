@@ -71,17 +71,20 @@ fn allowed(text: &str) -> bool {
         // The wrapper always passes an explicit host target. Never
         // silently drop a different or additional configured target.
         ["build", "target"] => {
-            let single = value
-                .strip_prefix('[')
-                .and_then(|s| s.strip_suffix(']'))
-                .map(|s| {
-                    let item = s.trim_matches([' ', '\t']);
-                    item.strip_suffix(',')
-                        .unwrap_or(item)
-                        .trim_end_matches([' ', '\t'])
-                });
-            unquote(single.unwrap_or(value))
-                .is_some_and(|target| crate::CARGO_HOST_TARGETS.contains(&target))
+            let host = |item: &str| {
+                unquote(item.trim_matches([' ', '\t']))
+                    .is_some_and(|target| crate::CARGO_HOST_TARGETS.contains(&target))
+            };
+            if let Some(items) = value.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                let items = items.trim_end_matches([' ', '\t']);
+                items
+                    .strip_suffix(',')
+                    .unwrap_or(items)
+                    .split(',')
+                    .all(host)
+            } else {
+                host(value)
+            }
         }
         ["target", target, "linker"] if *target == crate::TARGET => quoted == Some("gcc"),
         ["target", target, "linker"] => {
@@ -170,6 +173,7 @@ mod tests {
             "build.build-dir = \"{workspace-root}/tmp\"",
             "build.target='x86_64-unknown-linux-gnu'",
             "build.target=['host-tuple']",
+            "build.target=['host-tuple','x86_64-unknown-linux-gnu', ]",
             r#"build.target = [ "x86_64-unknown-linux-gnu", ]"#,
             "build.jobs=-1",
             "build.jobs='default'",
@@ -207,6 +211,9 @@ mod tests {
         for value in [
             "config.toml",
             "build.target='other'",
+            "build.target=[]",
+            "build.target=['host-tuple',,'host-tuple']",
+            "build.target=['host-tuple','aarch64-unknown-linux-gnu']",
             "build.target=['x86_64-unknown-linux-gnu','other']",
             "build.target=['x86_64-unknown-linux-gnu']\nbuild.rustc='other'",
             "build.build-dir=''",
