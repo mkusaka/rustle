@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Verify both directions of the GNU C variadic ABI under user-mode QEMU.
+set -euo pipefail
+plugin=$(realpath -e "${1:?expected a Cranelift plugin path}")
+case "${2:?expected aarch64 or riscv64}" in
+    aarch64) target=aarch64-unknown-linux-gnu ;;
+    riscv64) target=riscv64gc-unknown-linux-gnu ;;
+    *) echo 'expected aarch64 or riscv64' >&2; exit 2 ;;
+esac
+arch=$2
+tools=$(dirname "$0")
+root=$(rustc +nightly-2026-11-13 --print sysroot)
+export LD_LIBRARY_PATH="$root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+for level in 0 3; do
+    "$arch-linux-gnu-gcc" -std=c11 -Wall -Wextra -Werror "-O$level" -fPIC \
+        -c "$tools/test-cross-ffi.c" -o "$work/ffi.o"
+    for backend in llvm "$plugin"; do
+        "$root/bin/rustc" --edition=2024 --target "$target" "-Clinker=$arch-linux-gnu-gcc" \
+            -Zunstable-options -Clinker-features=-lld -Clink-arg=-fuse-ld=bfd \
+            "-Zcodegen-backend=$backend" "-Copt-level=$level" "-Clink-arg=$work/ffi.o" \
+            "$tools/test-cross-ffi.rs" -o "$work/probe"
+        timeout 60 "qemu-$arch" -L "${QEMU_LD_PREFIX:-/usr/$arch-linux-gnu}" "$work/probe" >"$work/out"
+        grep -Fxq ok "$work/out"
+        echo "$arch ${backend##*/} opt-level=$level GCC FFI passed"
+    done
+done

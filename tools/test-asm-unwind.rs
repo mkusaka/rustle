@@ -25,6 +25,17 @@ fn invoke(flag: usize) -> usize {
     let _guard = Guard;
     let result: usize;
     unsafe {
+        #[cfg(target_arch = "aarch64")]
+        asm!(
+            "mov x20, xzr", "mov x21, xzr", "mov x28, xzr",
+            "fmov d8, xzr", "fmov d15, xzr",
+            "bl {callback}",
+            callback = sym callback,
+            inlateout("x0") flag => result,
+            out("x20") _, out("x21") _, out("x28") _, out("v8") _, out("v15") _,
+            clobber_abi("C"), options(may_unwind),
+        );
+        #[cfg(target_arch = "x86_64")]
         asm!(
             "xor r12d, r12d", "xor r13d, r13d", "xor r14d, r14d", "xor r15d, r15d",
             "call {callback}",
@@ -41,6 +52,13 @@ fn invoke(flag: usize) -> usize {
 fn no_return() -> ! {
     let _guard = Guard;
     unsafe {
+        #[cfg(target_arch = "aarch64")]
+        asm!(
+            "bl {callback}", "brk #1",
+            callback = sym callback,
+            in("x0") std::hint::black_box(1_usize), clobber_abi("C"), options(may_unwind, noreturn),
+        );
+        #[cfg(target_arch = "x86_64")]
         asm!(
             "call {callback}", "ud2",
             callback = sym callback,

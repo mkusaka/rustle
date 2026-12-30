@@ -308,6 +308,22 @@ steps use the same application profile on both compilers. The final
 `--no-sync` comparison skips file fsync in the Rustle daemon and still
 uses atomic replacement. The normal measurement keeps fsync enabled.
 
+## Build the Cranelift plugin on an AArch64 host
+
+On native AArch64 GNU/Linux, install GCC and GNU binutils, then run
+the following from the repository root.
+
+```bash
+rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src,rustc-codegen-cranelift-preview
+tools/build-cranelift.sh
+```
+
+The build selects the running host and checks the compiler triple.
+The AArch64 verifier exercises object generation, stack use, TLS,
+unwinding and GNU assembly. It also runs as a cross test under QEMU.
+The nightly driver still loads LLVM. This step builds the plugin only.
+The full portable compiler bootstrap and Rattle adapter require x86-64.
+
 ## Cross-compile to AArch64 Linux
 
 On a Linux x86-64 GNU host, use an explicit `--target aarch64-unknown-linux-gnu`
@@ -366,6 +382,24 @@ tools/test-cross-cli.sh "$RUSTLE_CLIF_BACKEND" riscv64
 tools/test-cross-std.sh "$RUSTLE_CLIF_BACKEND" riscv64
 printf 'Hello' | PATH="$PWD/bin:$PATH" cargo +nightly-2026-11-13 rustle run --target riscv64gc-unknown-linux-gnu --manifest-path examples/hosted/Cargo.toml -- 32
 ```
+
+## Check the GNU C variadic ABI
+
+Use the corresponding cross GCC, QEMU and prebuilt target libraries above.
+Run one command for each installed architecture.
+
+```bash
+tools/test-cross-ffi.sh "$RUSTLE_CLIF_BACKEND" aarch64
+tools/test-cross-ffi.sh "$RUSTLE_CLIF_BACKEND" riscv64
+```
+
+Both targets passed at optimization levels 0 and 3 with the patched Cranelift
+backend and the LLVM control. GCC calls a Rust variadic function and Rust
+calls a C variadic function. Each side forwards a copied argument list back
+across the language boundary. The check covers a 24-byte input and result,
+ten integer and double pairs spanning registers and the stack, a negative
+integer and a 64-bit value with its high bit set. This comparison uses the
+pinned nightly and does not audit the host's LLVM dependencies.
 
 ## Audit a portable cross build
 

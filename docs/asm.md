@@ -88,3 +88,19 @@ a diagnostic. Check the round trip with `tools/test-emit-obj.py`.
 - The checks cover selected GNU assembler syntax and ELF linkage cases.
   They do not cover every LLVM assembler extension, JIT execution, other
   platforms or every possible combination of constraints.
+
+## AArch64 GNU/Linux checks
+
+The AArch64 wrapper for `options(may_unwind)` uses x29 as its frame
+pointer and reserves 160 bytes for x29, x30, x19 through x28 and the
+low 64 bits of v8 through v15. The DWARF entries describe the saved
+values even when a panic bypasses the ordinary loads at function exit.
+The [unwind fixture](../tools/test-asm-unwind.rs) exercises a callback
+that returns normally, a repeated panic and a non-returning call.
+
+[The ARM64 host probe](../tools/test-aarch64-host-asm.py) cross-compiles
+from x86-64 Linux. It checks GNU assembly, private symbol operands, and
+the standalone object produced by `--emit=obj,link`. It uses the AArch64
+GNU assembler, objcopy and linker, then executes the result with QEMU.
+See [the host setup](host.md#build-the-cranelift-plugin-on-an-aarch64-host)
+for the native plugin check.

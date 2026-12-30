@@ -1,4 +1,4 @@
-"""Route Linux x86-64 asm unwind edges through Cranelift's normal landing pads."""
+"""Route Linux x86-64 and AArch64 asm unwind edges through Cranelift's normal landing pads."""
 from pathlib import Path
 import sys
 
@@ -18,7 +18,8 @@ driver = replace(base.read_text(), '''                unwind: _,
                 if options.contains(InlineAsmOptions::MAY_UNWIND) {''', '''                unwind,
             } => {
                 if options.contains(InlineAsmOptions::MAY_UNWIND)
-                    && (fx.tcx.sess.target.arch != rustc_target::spec::Arch::X86_64
+                    && (!matches!(fx.tcx.sess.target.arch,
+                        rustc_target::spec::Arch::X86_64 | rustc_target::spec::Arch::AArch64)
                         || fx.tcx.sess.target.os != rustc_target::spec::Os::Linux
                         || fx.cgu_name == rustc_span::sym::dummy_cgu_name
                         || !cfg!(feature = "unwinding"))
@@ -78,7 +79,7 @@ text = replace(text, anchor, r'''        let may_unwind = self.options.contains(
             generated_asm.push_str("    .cfi_startproc\n");
         }
 ''' + anchor + r'''
-        if may_unwind {
+        if may_unwind && is_x86 {
             // RBP names the caller's saved frame pointer, regardless of
             // pushes made by the user template. An unwind bypasses our
             // regular restores, so RBX and R12..R15 need CFA-relative copies.
@@ -88,7 +89,7 @@ text = replace(text, anchor, r'''        let may_unwind = self.options.contains(
             }
         }''')
 anchor = "            Self::epilogue(&mut generated_asm, self.arch);"
-text = replace(text, anchor, r'''            if may_unwind {
+text = replace(text, anchor, r'''            if may_unwind && is_x86 {
                 for r in (12..=15).rev() {
                     writeln!(generated_asm, "    pop r{r}").unwrap();
                     writeln!(generated_asm, "    .cfi_restore r{r}").unwrap();
@@ -151,5 +152,45 @@ fn rustle_stack_neutral(template: &[InlineAsmTemplatePiece]) -> bool {
     }
 }
 '''
+# AArch64 wrappers keep x29 fixed while the template runs. Place every
+# AAPCS64 nonvolatile register in the frame, since the normal clobber
+# restores from the I/O block are bypassed when the nested call unwinds.
+anchor = r'                generated_asm.push_str("    stp fp, lr, [sp, #-32]!\n");'
+text = replace(text, anchor, r'''                if may_unwind {
+                    generated_asm.push_str(
+                        "    stp fp, lr, [sp, #-160]!\n    .cfi_def_cfa_offset 160\n\
+                         .cfi_offset 29, -160\n    .cfi_offset 30, -152\n\
+                         mov fp, sp\n    .cfi_def_cfa_register 29\n",
+                    );
+                    for (prefix, first, end, base, dwarf) in [('x', 19, 29, 16, 0), ('d', 8, 16, 96, 64)] {
+                        for r in (first..end).step_by(2) {
+                            let slot = base + (r - first) * 8;
+                            writeln!(generated_asm, "    stp {prefix}{r}, {prefix}{}, [sp, #{slot}]", r + 1).unwrap();
+                            writeln!(generated_asm, "    .cfi_offset {}, -{}", dwarf + r, 160 - slot).unwrap();
+                            writeln!(generated_asm, "    .cfi_offset {}, -{}", dwarf + r + 1, 152 - slot).unwrap();
+                        }
+                    }
+                    generated_asm.push_str("    mov x19, x0\n");
+                    return;
+                }
+''' + anchor)
+anchor = r'                generated_asm.push_str("    ldr x19, [sp, #24]\n");'
+text = replace(text, anchor, r'''                if may_unwind {
+                    for (prefix, first, end, base, dwarf) in [('d', 8, 16, 96, 64), ('x', 19, 29, 16, 0)] {
+                        for r in (first..end).step_by(2) {
+                            let slot = base + (r - first) * 8;
+                            writeln!(generated_asm, "    ldp {prefix}{r}, {prefix}{}, [sp, #{slot}]", r + 1).unwrap();
+                            writeln!(generated_asm, "    .cfi_restore {}", dwarf + r).unwrap();
+                            writeln!(generated_asm, "    .cfi_restore {}", dwarf + r + 1).unwrap();
+                        }
+                    }
+                    generated_asm.push_str(
+                        "    ldp fp, lr, [sp], #160\n    .cfi_def_cfa sp, 0\n\
+                         .cfi_restore 29\n    .cfi_restore 30\n    ret\n",
+                    );
+                    return;
+                }
+''' + anchor)
+
 base.write_text(driver)
 inline.write_text(text)

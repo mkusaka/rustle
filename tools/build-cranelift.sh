@@ -2,7 +2,6 @@
 # Build the pinned compiler's Cranelift backend with exception handling.
 set -euo pipefail
 toolchain=nightly-2026-11-13
-target=x86_64-unknown-linux-gnu
 repo=$(cd "$(dirname "$0")/.." && pwd)
 if (( $# > 1 )); then
     echo 'Usage: tools/build-cranelift.sh [librustc_codegen_cranelift.so]' >&2
@@ -14,7 +13,13 @@ if [[ ( ${output##*/} != librustc_codegen_cranelift.so &&
     echo 'Choose an unused librustc_codegen_cranelift.so or librustc_codegen_cranelift-*.so path' >&2
     exit 1
 fi
+source "$repo/tools/host-seed.sh"
+target=$(rustle_host_triple)
 root=$(rustc "+$toolchain" --print sysroot)
+if ! "$root/bin/rustc" -vV | grep -Fx "host: $target" >/dev/null; then
+    echo "Expected the pinned compiler for $target" >&2
+    exit 1
+fi
 src=$root/lib/rustlib/rustc-src/rust/compiler/rustc_codegen_cranelift
 if [[ ! -f "$src/Cargo.lock" ]]; then
     echo "Install rustc-dev for $toolchain" >&2
@@ -27,7 +32,6 @@ trap 'rm -rf -- "$tmp"' EXIT
 cp -R "$src" "$tmp/clif"
 cp "$src/../rustc_codegen_ssa/src/mir/retag.rs" "$tmp/clif/retag-source.rs"
 python3 "$repo/tools/stage-clif.py" "$tmp/clif"
-source "$repo/tools/host-seed.sh"
 cd "$tmp/clif"
 unset CARGO_ENCODED_RUSTFLAGS RUSTFLAGS RUSTC_WORKSPACE_WRAPPER
 export RUSTC="$root/bin/rustc" RUSTC_WRAPPER="$repo/tools/clif-rustc"
@@ -66,7 +70,11 @@ fn main() {
 RUST
 RUSTLE_BUILD_CLIF="$plugin" "$RUSTC_WRAPPER" "$RUSTC" "$tmp/asm.rs" -o "$tmp/asm"
 "$tmp/asm"
-python3 "$repo/tools/verify-clif.py" "$RUSTC" "$plugin"
+if [[ $target == aarch64-unknown-linux-gnu ]]; then
+    python3 "$repo/tools/test-aarch64-native.py" "$RUSTC" "$plugin"
+else
+    python3 "$repo/tools/verify-clif.py" "$RUSTC" "$plugin"
+fi
 "$RUSTC" -vV > "$tmp/version"
 (
     work=$tmp

@@ -1,0 +1,64 @@
+"""Run Linux ARM64 plugin checks natively, or as a cross test under QEMU."""
+from collections import Counter
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+
+
+def main(compiler, plugin):
+    tools = Path(__file__).resolve().parent
+    audit = runpy.run_path(str(tools / "audit-native.py"))
+    arm = audit["ARM64"]
+    report = subprocess.check_output([compiler, "-Zcodegen-backend=" + str(plugin), "-vV"],
+                                     text=True, timeout=60)
+    host, = [line.split()[1] for line in report.splitlines() if line.startswith("host: ")]
+    if host not in audit["HOST_TARGETS"] or "(rustle-gnu-as-v1)" not in report:
+        raise SystemExit("Expected a Linux GNU host and the staged Cranelift backend")
+    if audit["llvm_alias"]("readelf"):
+        raise SystemExit("Plugin inspection requires GNU readelf")
+
+    def inspect(path, target):
+        issues = Counter()
+        audit["_inspect"](path, issues, target=target)
+        if issues:
+            raise SystemExit(f"Unexpected {target} artifacts: {sorted(issues)}")
+
+    inspect(plugin, host)
+    runner, linker = [], "gcc"
+    if host != arm:
+        runner = ["qemu-aarch64", "-L", os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")]
+        linker = "aarch64-linux-gnu-gcc"
+
+    def compile(source, level, *flags):
+        subprocess.run([compiler, "--edition=2024", "--target=" + arm,
+                        "-Zcodegen-backend=" + str(plugin), "-Copt-level=" + level,
+                        "-Clinker=" + linker, "-Clink-arg=-fuse-ld=bfd",
+                        *flags, tools / source], cwd=directory, check=True, timeout=180)
+
+    with tempfile.TemporaryDirectory() as directory:
+        binary = Path(directory) / "probe"
+        for level in ("0", "3"):
+            for panic in ("abort", "unwind"):
+                compile("test-cross-personality.rs", level, "--crate-type=lib", "--emit=obj",
+                        "-Cpanic=" + panic, "-o", "check.o")
+                inspect(Path(directory) / "check.o", arm)
+                compile("test-unreachable-input.rs", level, "--crate-type=lib", "--emit=obj",
+                        "-Cpanic=" + panic, "-o", "divergent.o")
+                inspect(Path(directory) / "divergent.o", arm)
+            for source in ("test-host-asm.rs", "test-asm-unwind.rs", "test-va-list.rs", "test-const-pool.rs",
+                           "test-const-index.rs", "test-pair-transmute.rs", "waker-clones.rs",
+                           "test-forward-fill.rs"):
+                if source == "test-forward-fill.rs" and level != "3":
+                    continue
+                compile(source, level, "-Cpanic=unwind", "-o", binary)
+                inspect(binary, arm)
+                subprocess.run([*runner, binary], check=True, timeout=60, cwd=directory)
+        print("Linux ARM64 verified 8 objects and 15 executions " +
+              ("under QEMU" if runner else "on the native host"))
+
+
+if __name__ == "__main__":
+    main(*(Path(p).resolve(strict=True) for p in sys.argv[1:]))

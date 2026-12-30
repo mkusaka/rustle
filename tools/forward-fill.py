@@ -11,7 +11,8 @@ path.write_text(text.replace(anchor, """    #[allow(rustc::bad_opt_access)]
     if matches!(tcx.sess.opts.optimize, rustc_session::config::OptLevel::More | rustc_session::config::OptLevel::Aggressive)
         && !tcx.sess.opts.cg.no_prepopulate_passes
         && tcx.sess.opts.debuginfo == rustc_session::config::DebugInfo::None
-        && tcx.sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
+        && matches!(tcx.sess.opts.target_triple.to_string().as_str(),
+            "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu")
     {
         rustle_forward_fills(&mut func);
     }

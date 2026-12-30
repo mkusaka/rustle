@@ -118,7 +118,8 @@ change("unwind_module.rs", "        self.module.define_data(data_id, data)", """
         if let Some(name) = data.custom_section.as_deref()
             && std::any::TypeId::of::<T>() == std::any::TypeId::of::<ObjectModule>()
             && self.module.target_config().pointer_bytes() == 8
-            && target.architecture == target_lexicon::Architecture::X86_64
+            && matches!(target.architecture, target_lexicon::Architecture::X86_64
+                | target_lexicon::Architecture::Aarch64(target_lexicon::Aarch64Architecture::Aarch64))
             && target.operating_system == target_lexicon::OperatingSystem::Linux
             && (tls || matches!(data.init, cranelift_module::Init::Zeros { .. })
                 || matches!(name.strip_prefix('.').and_then(|x| x.split('.').next()),
@@ -194,7 +195,11 @@ change("unwind_module.rs", "        self.unwind_context.emit(&mut product);", ""
                     offset: u64::from(reloc.offset),
                     symbol: target,
                     addend: reloc.addend,
-                    flags: RelocationFlags::Elf { r_type: elf::R_X86_64_64 },
+                    flags: RelocationFlags::Generic {
+                        kind: cranelift_object::object::RelocationKind::Absolute,
+                        encoding: cranelift_object::object::RelocationEncoding::Generic,
+                        size: 64,
+                    },
                 }).unwrap();
             }
         }
