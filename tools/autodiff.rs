@@ -351,14 +351,24 @@ fn proven<'tcx>(
     crate::constant::eval_mir_constant(fx, cond.constant()?).0.try_to_bool()
 }
 
+fn record_type(ty: Ty<'_>) -> bool {
+    match *ty.kind() {
+        ty::Tuple(..) | ty::Array(..) => true,
+        ty::Adt(def, _) => def.is_struct() && def.repr().pack.is_none() && !def.repr().simd(),
+        _ => false,
+    }
+}
+
 fn reference_input<'tcx>(tcx: TyCtxt<'tcx>, arg: Ty<'tcx>, ty: Ty<'tcx>) -> bool {
     let ty::Ref(_, target, _) = *arg.kind() else { return false };
     match *target.kind() {
-        ty::Tuple(fields) => (1..=32).contains(&fields.len()) && (0..fields.len()).all(|i| fields[i] == ty),
-        ty::Array(elem, n) => elem == ty && matches!(n.try_to_target_usize(tcx), Some(1..=32)),
+        ty::Tuple(fields) => (1..=32).contains(&fields.len())
+            && (0..fields.len()).all(|i| fields[i] == ty || record_type(fields[i])),
+        ty::Array(elem, n) => (elem == ty || record_type(elem))
+            && matches!(n.try_to_target_usize(tcx), Some(1..=32)),
         // place_field follows rustc's field offsets for both the primal and
         // shadow. Packed fields may not satisfy the scalar's load alignment.
-        ty::Adt(def, _) if def.is_struct() && def.repr().pack.is_none() && !def.repr().simd() => {
+        ty::Adt(def, _) if record_type(target) => {
             let cx = crate::FullyMonomorphizedLayoutCx(tcx);
             let layout = cx.layout_of(target);
             let count = def.non_enum_variant().fields.len();
@@ -367,40 +377,56 @@ fn reference_input<'tcx>(tcx: TyCtxt<'tcx>, arg: Ty<'tcx>, ty: Ty<'tcx>) -> bool
             }
             (0..count).any(|i| {
                 let field = layout.field(&cx, i).ty;
-                field == ty || matches!(*field.kind(), ty::Array(elem, _) if elem == ty)
+                field == ty || record_type(field)
             })
         }
         _ => target == ty,
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum RecordStep {
+    Field(FieldIdx),
+    Index(u64),
+}
+
 #[derive(Clone, Default)]
 struct RefFields {
     values: Vec<ScalarValue>,
-    // Keep opaque siblings and padding out of both the primal and shadow
-    // loads. The optional element index distinguishes arrays from scalars.
-    keys: Option<Vec<(FieldIdx, Option<u64>)>>,
+    // Each distinct field path has one derivative node, even when the
+    // primal reads the same location repeatedly through different locals.
+    keys: Option<Vec<Vec<RecordStep>>>,
 }
 
 fn record_field<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>, p: Place<'tcx>, ty: Ty<'tcx>,
-) -> Option<(FieldIdx, Option<u64>)> {
-    if let [PlaceElem::Deref, PlaceElem::Field(field, scalar)] = p.projection.as_ref() {
-        return (*scalar == ty).then_some((*field, None));
+) -> Option<Vec<RecordStep>> {
+    let ty::Ref(_, mut current, _) = *body.local_decls[p.local].ty.kind() else { return None };
+    let [PlaceElem::Deref, path @ ..] = p.projection.as_ref() else { return None };
+    if !(1..=8).contains(&path.len()) { return None; }
+    let mut key = Vec::with_capacity(path.len());
+    for step in path {
+        // Only descend through fields with the alignment expected by
+        // place_field. In particular never traverse pointers or unions.
+        if !record_type(current) { return None; }
+        if let PlaceElem::Field(field, field_ty) = *step {
+            key.push(RecordStep::Field(field));
+            current = field_ty;
+            continue;
+        }
+        let ty::Array(elem, n) = *current.kind() else { return None };
+        let len = n.try_to_target_usize(fx.tcx)?;
+        let i = match *step {
+            PlaceElem::Index(local) => index_local(fx, body, local)?,
+            PlaceElem::ConstantIndex { offset, from_end: false, .. } => offset,
+            PlaceElem::ConstantIndex { offset, from_end: true, .. } => len.checked_sub(offset)?,
+            _ => return None,
+        };
+        if i >= len { return None; }
+        key.push(RecordStep::Index(i));
+        current = elem;
     }
-    let [PlaceElem::Deref, PlaceElem::Field(field, array), index] = p.projection.as_ref() else {
-        return None;
-    };
-    let ty::Array(elem, n) = *array.kind() else { return None };
-    if elem != ty { return None; }
-    let len = n.try_to_target_usize(fx.tcx)?;
-    let i = match *index {
-        PlaceElem::Index(local) => index_local(fx, body, local)?,
-        PlaceElem::ConstantIndex { offset, from_end: false, .. } => offset,
-        PlaceElem::ConstantIndex { offset, from_end: true, .. } => len.checked_sub(offset)?,
-        _ => return None,
-    };
-    (i < len).then_some((*field, Some(i)))
+    (current == ty).then_some(key)
 }
 
 fn read<'tcx>(
@@ -417,7 +443,7 @@ fn read<'tcx>(
         }
         if let Some(record) = fields.get(p.local.index()) && let Some(keys) = &record.keys {
             let key = record_field(fx, body, p, ty)?;
-            return record.values.get(keys.iter().position(|k| *k == key)?).copied();
+            return record.values.get(keys.iter().position(|k| k == &key)?).copied();
         }
         // The reference and every shadow field use Rust's actual layout.
         if p.projection.len() == 2 && matches!(p.projection[0], PlaceElem::Deref) {
@@ -1414,7 +1440,7 @@ pub(super) fn differentiate<'tcx>(
             let mut keys = None;
             let count = if target == ty {
                 1
-            } else if matches!(target.kind(), ty::Adt(..)) {
+            } else if !matches!(*target.kind(), ty::Array(elem, _) if elem == ty) {
                 use mir::visit::{PlaceContext, VisitPlacesWith, Visitor};
                 let mut used = Vec::new();
                 VisitPlacesWith(|p: Place<'tcx>, _: PlaceContext| {
@@ -1436,14 +1462,17 @@ pub(super) fn differentiate<'tcx>(
                     if target == ty {
                         place
                     } else if let Some(keys) = &keys {
-                        let (field, offset) = keys[i];
-                        let selected = place.place_field(fx, field);
-                        if let Some(offset) = offset {
-                            let index = fx.bcx.ins().iconst(fx.pointer_type, offset as i64);
-                            selected.place_index(fx, index)
-                        } else {
-                            selected
+                        let mut selected = place;
+                        for &step in &keys[i] {
+                            selected = match step {
+                                RecordStep::Field(field) => selected.place_field(fx, field),
+                                RecordStep::Index(offset) => {
+                                    let index = fx.bcx.ins().iconst(fx.pointer_type, offset as i64);
+                                    selected.place_index(fx, index)
+                                }
+                            };
                         }
+                        selected
                     } else if matches!(target.kind(), ty::Array(..)) {
                         let index = fx.bcx.ins().iconst(fx.pointer_type, i as i64);
                         place.place_index(fx, index)

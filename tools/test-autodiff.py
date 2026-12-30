@@ -551,6 +551,7 @@ mod cold_pages {
     unsafe extern "C" {
         fn mmap(addr: *mut c_void, size: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
         fn munmap(addr: *mut c_void, size: usize) -> i32;
+        fn madvise(addr: *mut c_void, size: usize, advice: i32) -> i32;
         fn mincore(addr: *mut c_void, size: usize, state: *mut u8) -> i32;
         fn getpagesize() -> i32;
     }
@@ -578,27 +579,52 @@ mod cold_pages {
             };
             let cold = |p: *mut Sample| {
                 let mut state = [0u8; 9];
-                assert_eq!(mincore(p.cast(), size, state.as_mut_ptr()), 0);
-                state[1..8].iter().all(|page| page & 1 == 0)
+                mincore(p.cast(), size, state.as_mut_ptr()) == 0
+                    && state[1..8].iter().all(|page| page & 1 == 0)
             };
             let p = new();
             let dp = new();
+            // Linux MADV_NOHUGEPAGE before first touch prevents a large
+            // page fault from marking untouched interior pages resident.
+            let small_pages = madvise(p.cast(), size, 15) == 0 && madvise(dp.cast(), size, 15) == 0;
             (*p).x = 3.;
             (*p).data[1] = 5.;
-            assert!(cold(p) && cold(dp));
+            let measurable = small_pages && cold(p) && cold(dp);
             assert_eq!(dscore(&*p, &mut *dp, 2.), 15.);
             assert_eq!(((*dp).x, (*dp).data[1]), (10., 6.));
-            assert!(cold(p) && cold(dp));
-            // A real access must change what the probe observes.
-            std::ptr::read_volatile(p.cast::<u8>().add(4096));
-            assert!(!cold(p));
+            if measurable {
+                assert!(cold(p) && cold(dp));
+                // A real access must change what the probe observes.
+                std::ptr::read_volatile(p.cast::<u8>().add(4096));
+                assert!(!cold(p));
+            } else {
+                eprintln!("autodiff: page residency unavailable");
+            }
             assert_eq!(munmap(p.cast(), size), 0);
             assert_eq!(munmap(dp.cast(), size), 0);
         }
     }
 }
 
+#[derive(Debug,PartialEq)]
+struct Axis { id: u8, pair: (f64, f64) }
+struct Frame { records: [Axis; 2], tag: u32 }
+
+#[autodiff_reverse(dframe, Duplicated, Active)]
+fn frame(f: &Frame) -> f64 {
+    f.records[0].pair.1 * f.records[1].pair.0 + f.records[0].pair.1
+}
+
+#[autodiff_forward(dinner, Dual, Dual)]
+fn inner(x: &((f32, f32), [f32; 2])) -> f32 { x.0.1 * x.1[1] }
+
 fn main() {
+    let f = Frame { records: [Axis { id: 1, pair: (2., 3.) }, Axis { id: 2, pair: (5., 7.) }], tag: 8 };
+    let mut df = Frame { records: [Axis { id: 3, pair: (1., 4.) }, Axis { id: 4, pair: (7., 9.) }], tag: 16 };
+    assert_eq!(dframe(&f, &mut df, 2.), 18.);
+    assert_eq!(df.records, [Axis { id: 3, pair: (1., 16.) }, Axis { id: 4, pair: (13., 9.) }]);
+    assert_eq!(df.tag, 16);
+    assert_eq!(dinner(&((1., 2.), [3., 4.]), &((0., 3.), [0., 1.])), (8., 14.));
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     cold_pages::check();
     let shared = record(3., 5.);
@@ -1010,6 +1036,16 @@ fn f(p: &Samples, i: usize) -> f32 { p.data[i] }
 fn main() { black_box(df(&Samples { data: [3.; 3] }, &mut Samples { data: [0.; 3] }, 1, 1.)); }
 """
 
+NESTED_PACKED = HEADER + """
+#[repr(packed)]
+struct Inner { tag: u8, value: f32 }
+struct Record { inner: Inner, other: f32 }
+#[autodiff_reverse(df, Duplicated, Active)]
+fn f(p: &Record) -> f32 { p.inner.value }
+fn make() -> Record { Record { inner: Inner { tag: 1, value: 3. }, other: 0. } }
+fn main() { black_box(df(&make(), &mut make(), 1.)); }
+"""
+
 PACKED_FIELD = HEADER + """
 #[repr(packed)]
 struct Packed { x: f64 }
@@ -1112,8 +1148,11 @@ with tempfile.TemporaryDirectory() as directory:
                 if line.startswith("error: unsupported Rustle autodiff:"):
                     print(line)
             raise SystemExit(f"Autodiff compilation failed at level {opt}")
-        if subprocess.run([exe], cwd=directory, env=env, capture_output=True).returncode:
+        executed = subprocess.run([exe], cwd=directory, env=env, capture_output=True)
+        if executed.returncode:
             raise SystemExit(f"Unexpected autodiff output at level {opt}")
+        if b"autodiff: page residency unavailable" in executed.stderr:
+            print(f"Skipped page residency check at level {opt}, arithmetic assertions passed")
         bounds = subprocess.run([exe, "bounds"], cwd=directory, env=env, timeout=15,
                                 capture_output=True)
         if not bounds.returncode or b"index out of bounds: the len is 3 but the index is 3" not in bounds.stderr:
@@ -1201,6 +1240,7 @@ with tempfile.TemporaryDirectory() as directory:
         (MULTIPLE_OUTPUTS, [enable], "expected one mutable output reference"),
         (FORWARD_MUTATION, [enable], "expected an unprojected local"),
         (DYNAMIC_FIELD, [enable], "unsupported primal operand"),
+        (NESTED_PACKED, [enable], "unsupported primal operand"),
         (PACKED_FIELD, [enable], "expected matching scalar f32 or f64 inputs and result"),
         (MIXED_FIELDS, [enable], "expected an integer operand"),
         (MIXED_TUPLE, [enable], "expected matching scalar f32 or f64 inputs and result"),

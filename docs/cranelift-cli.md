@@ -496,11 +496,11 @@ Forward inputs can be `Dual` or `Const`, with a `Dual` or `DualOnly` result.
 
 Read-only references to scalar floats, homogeneous tuples, ordinary
 structs and fixed arrays of 1 to 32 floats can be `Dual` inputs. Non-packed
-structs with up to 32 fields may mix the primal float type with fixed
-arrays of that type. Only constant array indices are supported within a
-struct, with at most 32 distinct scalar locations in total. Other fields,
-including recursive pointers, may be present but cannot be accessed by the
-primal. Their shadows remain untouched.
+structs with up to 32 fields may mix the primal float type with nested
+tuples, non-packed structs and fixed arrays. Each path supports up to eight
+field or constant-index steps, with at most 32 distinct scalar locations
+per input. Other fields, including recursive pointers, may be present but
+cannot be accessed by the primal. Their shadows remain untouched.
 Field accesses use rustc's layout for both the input and its shadow.
 Give each direction a separate seed
 reference of the same type as its primal. Array indexing supports literal indices
