@@ -679,8 +679,10 @@ workspace using `per-package-target`, a member name, matching version,
 exact package ID or package pattern can resolve the target without a unit
 graph when the selected members share a platform. Rustle also uses target
 names, including test and benchmark patterns, to narrow the selection.
-For `--tests` and `--doc`, Cargo metadata indicates which targets have tests
-or doctests enabled. Other explicit selectors still apply.
+A default `cargo test` includes enabled tests, doctests and ordinary examples.
+`--tests` selects enabled tests. Explicit `--doc` also includes Rust libraries
+marked `doctest = false`. For `cargo bench` and `--benches`, the launcher
+reads each selected package's benchmark settings from its manifest.
 For example, a separate board binary need not support the guest platform
 when running `cargo rustle test --workspace --test guest-check`.
 In automatic mode, a separate bare binary in another member does not
@@ -692,7 +694,8 @@ name patterns such as `-p 'hos?'`, `--exclude 'board-[0-9]'` and
 `--bin 'cli*tool*'`. Quote patterns to prevent expansion by the shell.
 Explicit unit tests and doctests can ignore unrelated
 binaries. Default test runs can do the same when the package has no
-integration tests or benchmarks enabled for testing. Explicitly naming a
+integration tests or benchmarks enabled for testing. The same rule applies
+to benchmark runs with the package's benchmark settings. Explicitly naming a
 disabled integration test can still select its own package's binaries.
 An integration test in another workspace member does not select them. Filtered test runs and benchmarks skip
 unselected bare examples. An unfiltered `cargo test` still builds ordinary

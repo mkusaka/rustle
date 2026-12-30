@@ -222,12 +222,30 @@ RS
     mkdir guest/tests
     echo "#[test] fn selected_arch() { assert_eq!(std::env::consts::ARCH, \"$arch\"); }" >guest/tests/verify.rs
     sed -i '1i cargo-features = ["per-package-target"]' host/Cargo.toml
-    echo 'forced-target = "wasm32-unknown-unknown"' >>host/Cargo.toml
+    mkdir host/benches
+    touch host/benches/skip.rs
+    cat >>host/Cargo.toml <<'TOML'
+forced-target = "wasm32-unknown-unknown"
+[[bin]]
+name = "host"
+bench = false
+[[bench]]
+name = "skip"
+bench = false
+TOML
     for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py"; do
         export CARGO_TARGET_DIR="$work/mixed-$(basename "$cli")"
         "$cli" rustle test --offline --workspace --test 'ver*' \
             --config 'unstable.allow-features=["per-package-target","panic-abort-tests"]' >stdout
         grep -Fq 'selected_arch ... ok' stdout
+        # The aggregate selector supersedes names of its own kind.
+        "$cli" rustle check --offline --workspace --benches --bench=skip \
+            --config 'unstable.allow-features=["per-package-target","panic-abort-tests"]'
+        if "$cli" rustle check --offline --workspace --bench=skip >stdout 2>log; then
+            echo 'unexpected explicitly selected board benchmark' >&2
+            exit 1
+        fi
+        grep -Fq 'unsupported target' log
         if "$cli" rustle check --offline --workspace --tests >stdout 2>log; then
             echo 'unexpected unsupported board compilation' >&2
             exit 1

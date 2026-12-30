@@ -795,6 +795,33 @@ fn member_options<'a>(
 
 // Resolve exact Cargo roots, including package specs, exclusions, workspace
 // default members and forced targets. An ordinary workspace needs no graph.
+// Cargo metadata exposes test and doctest, but omits bench. Match
+// manifest overrides by name, keeping unknown manifests conservative.
+fn bench_manifest(package: &serde_json::Value) -> Option<toml::Table> {
+    let text = fs::read_to_string(package["manifest_path"].as_str()?).ok()?;
+    toml::from_str(&text).ok()
+}
+
+fn bench_enabled(target: &serde_json::Value, data: Option<&toml::Table>) -> bool {
+    let Some(data) = data else { return true };
+    let kind = target["kind"][0].as_str().unwrap_or_default();
+    let entry = match kind {
+        "custom-build" => return false,
+        "bin" | "example" | "test" | "bench" => {
+            data.get(kind).and_then(|v| v.as_array()).and_then(|items| {
+                items.iter().find(|item| {
+                    item.get("name").and_then(|v| v.as_str()) == target["name"].as_str()
+                })
+            })
+        }
+        _ => data.get("lib"),
+    };
+    entry
+        .and_then(|v| v.get("bench"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(!matches!(kind, "test" | "example"))
+}
+
 fn workspace_platforms(
     action: &str,
     flags: &[String],
@@ -868,13 +895,14 @@ fn workspace_platforms(
                     .filter_map(|p| p["name"].as_str())
                     .any(|name| name_match(spec, name) == Some(true))
         });
-    // Target selectors form a union. Cargo metadata identifies targets
-    // enabled for --tests and --doc but does not expose the bench setting.
+    // Target selectors form a union, including aggregate selectors.
+    let benches = flags.iter().any(|f| f == "--benches");
     let tests = flags.iter().any(|f| f == "--tests");
     let doctests = flags.iter().any(|f| f == "--doc");
     let lib = flags.iter().any(|f| f == "--lib");
     let all_examples = flags.iter().any(|f| f == "--examples");
-    let restrict = (lib
+    let explicit = lib
+        || benches
         || tests
         || doctests
         || all_examples
@@ -882,10 +910,14 @@ fn workspace_platforms(
         || !options.bins.is_empty()
         || !options.examples.is_empty()
         || !options.tests.is_empty()
-        || !options.benches.is_empty())
-        && !flags
-            .iter()
-            .any(|f| matches!(f.as_str(), "--benches" | "--all-targets"));
+        || !options.benches.is_empty();
+    let all_targets = flags.iter().any(|f| f == "--all-targets");
+    let default_test = !explicit && !all_targets && action == "test";
+    let default_bench = !explicit && !all_targets && action == "bench";
+    let restrict = !all_targets && (explicit || default_test || default_bench);
+    let tests = tests || default_test;
+    let benches = benches || default_bench;
+    let all_examples = all_examples || default_test;
     let mut count = 0;
     for package in members {
         let name = package["name"]
@@ -908,10 +940,21 @@ fn workspace_platforms(
         if !selected {
             continue;
         }
+        let data = if benches {
+            bench_manifest(package)
+        } else {
+            None
+        };
         if restrict
             && let Some(targets) = package["targets"].as_array()
             && !targets.iter().any(|t| {
-                if (tests && t["test"] != false) || (doctests && t["doctest"] != false) {
+                if (tests && t["test"] != false)
+                    || (default_test && t["doctest"] != false)
+                    // Explicit --doc also includes doctest=false libraries.
+                    || (doctests && t["kind"].as_array().is_none_or(|kinds|
+                        kinds.iter().any(|k| matches!(k.as_str(), Some("lib" | "rlib" | "proc-macro")))))
+                    || (benches && bench_enabled(t, data.as_ref()))
+                {
                     return true;
                 }
                 let names = match t["kind"][0].as_str() {
@@ -919,6 +962,8 @@ fn workspace_platforms(
                     Some("example") if all_examples => return true,
                     Some("bin") => &options.bins,
                     Some("example") => &options.examples,
+                    Some("test") if tests => return false,
+                    Some("bench") if benches => return false,
                     Some("test") => &options.tests,
                     Some("bench") => &options.benches,
                     Some("custom-build") => return false,
@@ -1295,15 +1340,15 @@ fn classify_bare(
     }
     // test and bench compile binary unit tests in test mode. Only
     // integration tests, benchmarks and artifacts pull in regular binaries.
-    // Cargo exposes the test setting for both integration tests and
-    // benchmarks. Explicit selectors may request even test=false targets.
-    let test_defaults = (harness == Some("test") || flags.iter().any(|f| f == "--tests"))
-        && !flags.iter().any(|f| harness_flag(f) && f != "--tests");
+    // Each aggregate selector supersedes names for its own kind, but
+    // --tests --bench=name and --benches --test=name still form unions.
     let all_targets = flags.iter().any(|f| f == "--all-targets");
-    let named_harnesses = (!tests.is_empty() || !benches.is_empty())
-        && !flags
-            .iter()
-            .any(|f| matches!(f.as_str(), "--all-targets" | "--tests" | "--benches"));
+    let test_defaults = all_targets
+        || flags.iter().any(|f| f == "--tests")
+        || harness == Some("test") && !direct && !filtered;
+    let bench_defaults = all_targets
+        || flags.iter().any(|f| f == "--benches")
+        || harness == Some("bench") && !direct && !filtered;
     let ordinary = !harnesses || harness == Some("build");
     let matches = |target: &serde_json::Value, specs: &[&str]| {
         let name = target["name"].as_str().unwrap_or_default();
@@ -1319,16 +1364,22 @@ fn classify_bare(
                 .unwrap_or_default();
             // CARGO_BIN_EXE_* is local to the integration test's package.
             // Binary artifacts can still cross that boundary via bindeps.
+            let data = if bench_defaults && !scan_all {
+                bench_manifest(p)
+            } else {
+                None
+            };
             let needs_bins = scan_all
                 || harnesses
                     && targets.iter().any(|t| {
-                        let specs = match t["kind"][0].as_str() {
-                            Some("test") => &tests,
-                            Some("bench") => &benches,
+                        let named = match t["kind"][0].as_str() {
+                            Some("test") => !test_defaults && matches(t, &tests),
+                            Some("bench") => !bench_defaults && matches(t, &benches),
                             _ => return false,
                         };
-                        (!test_defaults || t["test"] != false)
-                            && (!named_harnesses || matches(t, specs))
+                        named
+                            || (test_defaults && t["test"] != false)
+                            || (bench_defaults && bench_enabled(t, data.as_ref()))
                     });
             targets.iter().any(|target| {
                 let candidate = match target["kind"][0].as_str() {

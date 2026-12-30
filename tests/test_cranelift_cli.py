@@ -64,8 +64,8 @@ class WorkspaceSelection(unittest.TestCase):
             data = {"packages": [{"name": "guest", "id": "g", "manifest_path": str(manifest)},
                                  {"name": "host", "id": "h"}], "workspace_default_members": ["g"]}
 
-            def platforms(*args, targets=()):
-                return cli["workspace_platforms"]("build", args, {"CARGO": "/nonexistent"}, data, targets)
+            def platforms(*args, targets=(), action="build"):
+                return cli["workspace_platforms"](action, args, {"CARGO": "/nonexistent"}, data, targets)
 
             self.assertEqual(platforms(), [target])
             self.assertEqual(platforms("--workspace"), sorted([host, target]))
@@ -109,8 +109,29 @@ class WorkspaceSelection(unittest.TestCase):
                 item.update(test=False, doctest=False)
             self.assertEqual(platforms("--workspace", "--tests"), [target])
             self.assertEqual(platforms("--workspace", "--doc"), [target])
+            self.assertEqual(platforms("--workspace", action="test"), [target])
+            targets = data["packages"][1]["targets"]
+            targets.append({"kind": ["rlib"], "name": "host", "doctest": False, "test": False})
+            self.assertEqual(platforms("--workspace", action="test"), [target])
+            self.assertEqual(platforms("--workspace", "--doc", action="test"), sorted([target, host]))
+            targets[-1]["kind"] = ["cdylib"]
+            self.assertEqual(platforms("--workspace", "--doc", action="test"), [target])
+            targets[-1]["kind"] = ["example"]
+            self.assertEqual(platforms("--workspace", action="test"), sorted([target, host]))
+            targets.pop()
             self.assertEqual(platforms("--workspace", "--tests", "--bins"), sorted([target, host]))
             self.assertEqual(platforms("--workspace", "--all-targets"), sorted([target, host]))
+            other = Path(tmp) / "host/Cargo.toml"
+            other.parent.mkdir()
+            other.write_text("[[bin]]\nname='host-tool'\nbench=false\n[lib]\nbench=false\n")
+            data["packages"][1].update(manifest_path=str(other))
+            data["packages"][1]["targets"].extend([{"kind": ["cdylib"], "name": "host"},
+                                                   {"kind": ["test"], "name": "suite"}])
+            self.assertEqual(platforms("--workspace", "--benches"), [target])
+            self.assertEqual(platforms("--workspace", action="bench"), [target])
+            self.assertEqual(platforms("--workspace", "--benches", "--test=suite"), sorted([target, host]))
+            other.write_text(other.read_text() + "[[test]]\nname='suite'\nbench=true\n")
+            self.assertEqual(platforms("--workspace", "--benches"), sorted([target, host]))
             pkgid = "path+file:///example/guest#0.1.0"
             data["packages"][0]["id"] = pkgid
             self.assertEqual(platforms("--package=" + pkgid), [target])
@@ -1781,6 +1802,36 @@ pub fn entry() -> u8 { 42 }
             with self.subTest(python=item, benchmark=True):
                 failed = self.invoke("test", ok=False, RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1",
                                      RUSTLE_PYTHON=item)
+                self.assertIn("cannot produce a Rustle entry binary", failed.stderr)
+
+    def test_disabled_benchmark_does_not_select_bare_binary(self):
+        self.require_clif()
+        manifest = self.root / "Cargo.toml"
+        with manifest.open("a") as stream:
+            stream.write('[[bin]]\nname="fw"\npath="src/main.rs"\ntest=false\nbench=false\n'
+                         '[[bench]]\nname="perf"\nbench=false\n')
+        (self.root / "src/main.rs").write_text("#![no_main]")
+        (self.root / "src/lib.rs").write_text("#[test] fn smoke() {}")
+        for src in ("tests/extra.rs", "benches/perf.rs"):
+            path = self.root / src
+            path.parent.mkdir()
+            path.touch()
+        policy = ["--config", 'unstable.allow-features=["panic-abort-tests"]']
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item)
+                self.invoke("bench", "--no-run", *policy, **env)
+                self.invoke("build", "--benches", *policy, **env)
+                self.invoke("build", "--benches", "--bench=perf", *policy, **env)
+                for args in (["--bench=perf"], ["--benches", "--test=extra"]):
+                    failed = self.invoke("build", *args, ok=False, **env)
+                    self.assertIn("cannot produce a Rustle entry binary", failed.stderr)
+        with manifest.open("a") as stream:
+            stream.write('[[test]]\nname="extra"\nbench=true\n')
+        for item in ("0", "1"):
+            with self.subTest(python=item, integration=True):
+                failed = self.invoke("build", "--benches", ok=False, RUSTLE_ENGINE="auto",
+                                     RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item)
                 self.assertIn("cannot produce a Rustle entry binary", failed.stderr)
 
     def test_harness_binaries_are_package_local(self):

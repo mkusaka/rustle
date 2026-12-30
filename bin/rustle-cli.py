@@ -1966,6 +1966,27 @@ def verifies_package(flags):
     return True
 
 
+def bench_manifest(package):
+    import tomllib
+    try:
+        return tomllib.loads(Path(package["manifest_path"]).read_text(encoding="utf-8-sig"))
+    except (KeyError, OSError, UnicodeError, tomllib.TOMLDecodeError):
+        return None  # Keep unknown manifests conservative.
+
+
+def bench_enabled(target, data):
+    if data is None:
+        return True
+    kind = target["kind"][0]
+    if kind == "custom-build":
+        return False
+    if kind in ("bin", "test", "bench", "example"):
+        entry = next((v for v in data.get(kind, ()) if v.get("name") == target["name"]), {})
+    else:
+        entry = data.get("lib", {})
+    return entry.get("bench", kind not in ("test", "example"))
+
+
 def workspace_platforms(action, flags, env, metadata, targets):
     configured = bool(targets)
     overrides = {}
@@ -1991,22 +2012,42 @@ def workspace_platforms(action, flags, env, metadata, targets):
     else:
         selected = [p for p in members if p["id"] in metadata["workspace_default_members"]]
     # Cargo reports the test and doctest settings but not the bench setting.
-    tests, doctests = "--tests" in flags, "--doc" in flags
+    tests, doctests, benches = "--tests" in flags, "--doc" in flags, "--benches" in flags
     names = {kind: groups["--" + kind] for kind in ("bin", "example", "test", "bench")}
     for kind in ("bin", "example"):
         if "--" + kind + "s" in flags:
             names[kind] = {"*"}
 
-    def matches(target):
-        if (tests and target.get("test", True)) or (doctests and target.get("doctest", True)):
+    explicit = tests or doctests or benches or any(names.values()) or "--lib" in flags
+    defaults = not explicit and "--all-targets" not in flags
+    default_test = defaults and action == "test"
+    if default_test:
+        tests = True
+        names["example"] = {"*"}
+    elif defaults and action == "bench":
+        benches = True
+
+    def matches(target, data):
+        if benches and bench_enabled(target, data):
+            return True
+        if (tests and target.get("test", True)) or (default_test and target.get("doctest", True)):
+            return True
+        # Explicit --doc also includes doctest=false libraries.
+        if doctests and {"lib", "rlib", "proc-macro"}.intersection(target["kind"]):
             return True
         kind = target["kind"][0]
+        if (kind == "test" and tests) or (kind == "bench" and benches):
+            return False
         if kind in names:
             return any(name_match(spec, target["name"]) is not False for spec in names[kind])
         return kind != "custom-build" and "--lib" in flags
 
-    if (tests or doctests or any(names.values()) or "--lib" in flags) and not {"--benches", "--all-targets"} & set(flags):
-        selected = [p for p in selected if "targets" not in p or any(map(matches, p["targets"]))]
+    def selected_target(package):
+        data = bench_manifest(package) if benches else None
+        return "targets" not in package or any(matches(t, data) for t in package["targets"])
+
+    if (explicit or tests or benches) and "--all-targets" not in flags:
+        selected = list(filter(selected_target, selected))
     platforms = set()
     for package in selected:
         if package["id"] in overrides:
@@ -2207,19 +2248,21 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None, con
         return False, False
     # test and bench compile binary unit tests in test mode. Only
     # integration tests, benchmarks and artifacts pull in regular binaries.
-    # Explicit selectors may request even test=false targets.
-    test_defaults = ((harness == "test" or "--tests" in flags)
-                     and not any(f.partition("=")[0] in HARNESS_FLAGS and f != "--tests" for f in flags))
+    # Aggregate selectors supersede names for their own kind only.
     all_targets = "--all-targets" in flags
-    named_harnesses = ((groups["--test"] or groups["--bench"])
-                       and not {"--tests", "--benches", "--all-targets"} & set(flags))
+    test_defaults = all_targets or "--tests" in flags or (harness == "test" and not direct and not filtered)
+    bench_defaults = all_targets or "--benches" in flags or (harness == "bench" and not direct and not filtered)
     bare_artifact = False
 
-    def integration(target):
+    def integration(target, data):
         kind = target["kind"][0]
-        if kind not in ("test", "bench") or (test_defaults and not target.get("test", True)):
+        if kind not in ("test", "bench"):
             return False
-        return not named_harnesses or any(name_match(spec, target["name"]) is not False for spec in groups["--" + kind])
+        if (test_defaults and target.get("test", True)) or (bench_defaults and bench_enabled(target, data)):
+            return True
+        if (kind == "test" and test_defaults) or (kind == "bench" and bench_defaults):
+            return False
+        return any(name_match(spec, target["name"]) is not False for spec in groups["--" + kind])
 
     def candidate(target, needs_bins):
         kind = target["kind"][0]
@@ -2245,7 +2288,8 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None, con
                 continue
             # CARGO_BIN_EXE_* is local to the integration test's package.
             # Binary artifacts can still cross that boundary via bindeps.
-            needs_bins = scan_all or (harness and any(map(integration, p["targets"])))
+            data = bench_manifest(p) if bench_defaults and not scan_all else None
+            needs_bins = scan_all or (harness and any(integration(t, data) for t in p["targets"]))
             if any(candidate(t, needs_bins) and bare_executable(t, False) for t in p["targets"]):
                 return True
         return False
