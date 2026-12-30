@@ -61,6 +61,27 @@ class WorkspaceSelection(unittest.TestCase):
                 with self.assertRaises(cli["Error"]):
                     cli["expand_config_files"](flags, False)
 
+    def test_relocation_and_strip_options(self):
+        allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
+        for key in ("build.rustflags", "target.aarch64-unknown-linux-gnu.rustdocflags"):
+            for flags in ('"-Crelocation-model=pie -Ccode-model=small -Cstrip=symbols"',
+                          '["--codegen","code-model=large","-C","relocation-model=static","-Cstrip=debuginfo"]'):
+                self.assertTrue(allowed(f"{key}={flags}"))
+            for flag in ("code-model=tiny", "relocation-model=pic -Clinker=other", "strip=all"):
+                self.assertFalse(allowed(f'{key}=["-C","{flag}"]'))
+
+    def test_prebuilt_library_settings(self):
+        allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
+        key = "target.aarch64-unknown-linux-gnu.nativeprobe"
+        for item in ("rustc-link-lib=['static=probe','m']", "rustc-link-search=['native=/opt/lib']",
+                     "rustc-cfg=['vendored']", "root='/opt/native'", "include='/opt/native/include'",
+                     "libdir='/opt/native/lib'"):
+            self.assertTrue(allowed(f"{key}.{item}"))
+        for item in ("root='relative'", "include=['/headers']", r'libdir="/opt/lib\nRUSTC=other"',
+                     "rustc-link-lib='m'", "rustc-link-lib=['@args']", "rustc-link-search=['native=relative']",
+                     "rustc-cfg=['-Clinker=other']", "rustc-flags=['-Cpanic=abort']", "rustc-env.RUSTC='other'"):
+            self.assertFalse(allowed(f"{key}.{item}"))
+
     def test_cfg_flag_assignments(self):
         allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
         for args in ('"--cfg project_ci --check-cfg=cfg(project_ci)"',
@@ -1622,13 +1643,22 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                         proc.wait(timeout=15)
 
     def test_watch_external_path_dependency(self):
-        self.require_clif()
+        if not self.env.get("RUSTLE_CLIF_BACKEND"):
+            self.require_clif()
         self.env.pop("RUSTLE_MIR_ADAPTER", None)
         with tempfile.TemporaryDirectory() as outer:
+            leaf = Path(outer) / "leaf"
+            (leaf / "src").mkdir(parents=True)
+            (leaf / "Cargo.toml").write_text('[package]\nname="leaf"\nversion="0.1.0"\nedition="2021"\n')
+            nested = leaf / "src/lib.rs"
+            nested.write_text("pub const VALUE: u32 = 45;")
+            (Path(outer) / "Cargo.toml").write_text(
+                '[workspace]\nmembers=["dep","leaf"]\nresolver="2"\n[workspace.dependencies]\nleaf={path="leaf"}\n')
+            dependency = '[dependencies]\nleaf.workspace=true\n'
             dep = Path(outer) / "dep"
             (dep / "src").mkdir(parents=True)
             package = '[package]\nname="dep"\nversion="0.1.0"\nedition="2021"\n'
-            (dep / "Cargo.toml").write_text(package)
+            (dep / "Cargo.toml").write_text(package + dependency)
             (dep / "src/lib.rs").write_text("pub mod detail;")
             source = dep / "src/detail.rs"
             with (self.root / "Cargo.toml").open("a") as manifest:
@@ -1640,14 +1670,15 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                     if item == "1":
                         (dep / "Cargo.toml").rename(dep / "metadata.toml")
                         (dep / "Cargo.toml").symlink_to("metadata.toml")
-                    (dep / "Cargo.toml").write_text(package)
+                    (dep / "Cargo.toml").write_text(package + dependency)
                     source.write_text("pub const VALUE: u32 = 41;")
+                    nested.write_text("pub const VALUE: u32 = 45;")
                     env = dict(self.env, RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1")
                     proc = subprocess.Popen(
                         ["cargo", NIGHTLY, "rustle", "watch", "--run", "--locked", "--offline"],
                         cwd=self.root, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                     try:
-                        for value in (41, 42, 43, 44, 45):
+                        for value in (41, 42, 43, 44, 45, 46):
                             if value == 42:
                                 changed = source.with_suffix(".new")
                                 changed.write_text("pub const VALUE: u32 = 42;")
@@ -1659,9 +1690,11 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                                     (dep / "entry.rs").write_text(
                                         'pub mod detail { pub const VALUE: &str = env!("DEP_VALUE"); }')
                                     (dep / "Cargo.toml").write_text(
-                                        package + 'build="generate.rs"\n[lib]\npath="entry.rs"\n')
+                                        package + 'build="generate.rs"\n[lib]\npath="entry.rs"\n' + dependency)
                             elif value == 45:
-                                (dep / "entry.rs").write_text('pub mod detail { pub const VALUE: u32 = 45; }')
+                                (dep / "entry.rs").write_text("pub mod detail { pub use leaf::VALUE; }")
+                            elif value == 46:
+                                nested.write_text("pub const VALUE: u32 = 46;")
                             deadline = time.monotonic() + 100
                             while time.monotonic() < deadline and proc.poll() is None:
                                 if f"external {value}" in Path(log.name).read_text(errors="replace"):

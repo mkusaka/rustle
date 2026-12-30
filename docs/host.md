@@ -601,6 +601,40 @@ through binary32 and returns `0x3000` instead of `0x3001`. The script
 reports that known difference and requires the correctly rounded
 magnitude for every other configuration.
 
+## Compare standard library integration tests under QEMU
+
+The GNU Linux probe uses the pinned nightly compiler, its `rust-src`
+component, the cross GCC and the corresponding QEMU user emulator.
+Install the target standard library for each architecture.
+
+```bash
+root=$(rustc +nightly-2026-11-13 --print sysroot)
+export LD_LIBRARY_PATH="$root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+python3 tools/test-cross-std-integration.py "$root/bin/rustc" "$RUSTLE_CLIF_BACKEND" aarch64
+python3 tools/test-cross-std-integration.py "$root/bin/rustc" "$RUSTLE_CLIF_BACKEND" riscv64
+```
+
+The runner copies the upstream `library/std/tests` sources into an offline
+Cargo project and compares names and statuses with LLVM. The default
+AArch64 selection has 481 passing cases across 23 suites. RV64 has 480
+across 22 suites because this nightly has no RV64 test in
+`run-time-detect`. Each selection also has one upstream ignore,
+`oneshot::recv_timeout_before_send`. Both compilers enable the
+`sync_poison_mod` feature on the synchronization test crate.
+
+Repeat `--suite` to narrow the selection, for example
+`--suite thread --suite thread_local --suite sync_view`. Add
+`--build-std` to rebuild the target libraries separately with each
+backend. Add `--stress` to include `rwlock::test_rwlock_max_readers`.
+It acquires 1,073,741,822 read guards on Linux and can take hours under
+QEMU. The runner checks the pinned case count and filters no other test
+in the selected suites.
+
+The probe excludes Windows-only crates, the compile-only
+`ambiguous-hash_map` fixture and the process-spawning fixtures
+`process_spawning` and `pipe_subprocess`. Those two fixtures re-execute
+a target binary without the QEMU command prefix.
+
 ## Check the GNU C variadic ABI
 
 Use the corresponding cross GCC, QEMU and prebuilt target libraries above.

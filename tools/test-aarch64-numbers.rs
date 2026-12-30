@@ -111,10 +111,62 @@ fn odd_lanes(word: u128) -> (u64, i16) {
     (bits, mask.select(gathered, data).reduce_sum())
 }
 
+// Compare ordinary StdFloat calls on odd-sized vectors. Normalize the NaN
+// encoding and preserve all other bits, including the sign of zero.
+fn simd_math() {
+    use std::io::{BufWriter, Write};
+    use std::simd::StdFloat;
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    macro_rules! exercise {
+        ($ty:ty, $lanes:literal, $bits:expr) => {{
+            let bits = Simd::from_array(std::array::from_fn($bits));
+            let x = black_box(Simd::<$ty, $lanes>::from_bits(bits));
+            let base = black_box(Simd::splat(2.125));
+            for row in [
+                x.sin(),
+                x.cos(),
+                x.exp(),
+                x.exp2(),
+                x.ln(),
+                x.log(base),
+                x.log2(),
+                x.log10(),
+                x.sqrt(),
+                x.round_ties_even(),
+                x.round(),
+                x.floor(),
+                x.ceil(),
+                x.trunc(),
+                x.fract(),
+            ] {
+                for v in row.to_array() {
+                    let bits = if v.is_nan() {
+                        <$ty>::NAN.to_bits()
+                    } else {
+                        v.to_bits()
+                    };
+                    out.write_all(&bits.to_le_bytes()).unwrap();
+                }
+            }
+        }};
+    }
+    // All binary16 encodings, with four repeated values to complete the final vector.
+    for i in (0..65536).step_by(5) {
+        exercise!(f16, 5, |j| (i + j) as u16);
+    }
+    for i in (0..8193).step_by(3) {
+        exercise!(f32, 3, |j| ((i + j) as u32).wrapping_mul(0x9e3779b9));
+        exercise!(f64, 3, |j| ((i + j) as u64)
+            .wrapping_mul(0x9e3779b97f4a7c15));
+    }
+    out.flush().unwrap();
+}
+
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("bits") {
-        sign_bits();
-        return;
+    match std::env::args().nth(1).as_deref() {
+        Some("bits") => return sign_bits(),
+        Some("math") => return simd_math(),
+        _ => {}
     }
     binary16();
     narrowing();

@@ -71,7 +71,7 @@ jobs:
       - name: Build the patched Cranelift backend
         run: |
           rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src,rustc-codegen-cranelift-preview,llvm-tools-preview,clippy
-          rustup target add --toolchain nightly-2026-11-13 aarch64-unknown-linux-gnu riscv64gc-unknown-linux-gnu
+          rustup target add --toolchain nightly-2026-11-13 aarch64-unknown-linux-gnu aarch64-unknown-linux-musl riscv64gc-unknown-linux-gnu
           sudo apt-get update -qq
           sudo apt-get install -y binutils-aarch64-linux-gnu binutils-riscv64-linux-gnu gcc-aarch64-linux-gnu libc6-dev-arm64-cross gcc-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user
           tools/build-cranelift.sh
@@ -129,11 +129,16 @@ jobs:
             python3 "$probe" "$root/bin/rustc" "$plugin" || status=1
             echo "::endgroup::"
           done
+          python3 tools/test-cross-simd-lanes.py "$root/bin/rustc" "$plugin" --target aarch64-unknown-linux-musl || status=1
+          python3 tools/test-aarch64-bfloat.py "$root/bin/rustc" "$plugin" --target aarch64-unknown-linux-musl || status=1
+          libm="$RUNNER_TEMP/libm-0.2.16.crate"
+          curl -fsSL --retry 3 --max-time 300 https://static.crates.io/crates/libm/libm-0.2.16.crate -o "$libm" || status=1
           for target in aarch64-unknown-linux-gnu riscv64gc-unknown-linux-gnu; do
             python3 tools/test-portable-simd.py "$root/bin/rustc" "$plugin" --target "$target" || status=1
             python3 tools/test-cross-simd-lanes.py "$root/bin/rustc" "$plugin" --target "$target" || status=1
           done
           for arch in aarch64 riscv64; do
+            python3 tools/test-cross-libm.py "$root/bin/rustc" "$plugin" "$libm" --arch "$arch" || status=1
             python3 tools/test-cross-cargo.py "$root/bin/rustc" "$plugin" "$arch" || status=1
           done
           exit "$status"

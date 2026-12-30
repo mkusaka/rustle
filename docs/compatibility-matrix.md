@@ -35,14 +35,22 @@ signaling NaNs in scalar `copysign`. The level 0 control preserved
 those bits. Rustle passes the cast and sign checks at both levels.
 The differential rows also exercise 17-lane gathers and mask selection.
 
+At each optimization level, the probe also compares 15 SIMD math
+operations with stock Rust, including trigonometric functions, logarithms,
+exponentials and rounding. Five-lane vectors cover all 65,536 `f16`
+encodings. Three-lane vectors cover 8,193 inputs each for `f32` and
+`f64`. The comparison normalizes NaNs and preserves signed zero.
+
 For narrowing to `f16`, the numeric probe checks 63,488 signed rounding
 boundaries, including the transition to infinity. It tests each midpoint
 and both adjacent values in scalar `f32`, `f64` and `f128`, plus three-lane
 `f32` and `f64` vectors. At exact ties it expects the even significand.
 
 [The bfloat16 probe](../tools/test-aarch64-bfloat.py) checks all 65,536
-bit patterns of `core::num::f16b` on AArch64 GNU/Linux. It compares the
-widening to `f32` against the expected bits and checks ordering against
+bit patterns of `core::num::f16b` on AArch64 GNU/Linux. To repeat the
+check with a statically linked musl executable, install the corresponding
+Rust standard library and pass `--target aarch64-unknown-linux-musl`.
+The probe checks the widened `f32` bit pattern and compares each value with
 zero. At optimization levels 0 and 3, the stock and Rustle backends
 each build callers and libraries in all four combinations. The calls
 cover Rust scalar arguments, the ninth C argument on the stack, and
@@ -52,14 +60,13 @@ homogeneous triples in floating-point registers.
 
 The [libm probe](../tools/test-cross-libm.py) checks the checksum of the
 published archive and compiles the library and caller directly with each
-backend at optimization level 0. It enables the architecture paths and
+backend at optimization levels 0 and 3. It enables architecture paths and
 unstable float widths. The 163 functions cover 19 for `f16`, 62 each for
 `f32` and `f64`, and 20 for `f128`. The comparison preserves signed zero
 and normalizes NaN payloads. It checks agreement between the backends,
 without establishing the accuracy of libm itself.
 
-Use an AArch64 GNU/Linux host or install the pinned AArch64 standard
-library, cross GCC and QEMU user emulation on x86-64.
+The default target is AArch64 GNU/Linux.
 
 ```bash
 cargo info libm@0.2.16
@@ -72,8 +79,9 @@ LD_LIBRARY_PATH="$root/lib" python3 tools/test-cross-libm.py \
 Select `--arch x86_64`, `--arch riscv64` or `--arch s390x` for the other
 architectures. Install the matching standard library and use the GNU
 cross GCC and QEMU user emulator when cross-compiling. The RV64 target
-uses `riscv64gc-unknown-linux-gnu`. All four comparisons matched 4,608,000
-output bytes each after NaN normalization. Set `QEMU_LD_PREFIX` or the
+uses `riscv64gc-unknown-linux-gnu`. At level 0 all four architectures matched 4,608,000
+output bytes each after NaN normalization. AArch64 and RV64 also
+matched at level 3. Set `QEMU_LD_PREFIX` or the
 architecture-specific override such as `QEMU_S390X_LD_PREFIX` for a
 non-default guest root.
 

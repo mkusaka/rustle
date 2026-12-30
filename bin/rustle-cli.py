@@ -267,6 +267,28 @@ def profile_key(key):
         rf"(build-override\.|package\.(?:{name}|'{spec}'|\"{spec}\")\.)?([a-z-]+)", key)
 
 
+def links_field(key):
+    parts = key.split(".")
+    if (len(parts) == 4 and parts[0] == "target" and parts[1] in (TARGET, *CROSS_LINKERS)
+            and re.fullmatch(r"[A-Za-z0-9_-]+", parts[2])
+            and parts[3] in ("rustc-link-lib", "rustc-link-search", "rustc-cfg", "root", "include", "libdir")):
+        return parts[3]
+    return None
+
+
+def links_args(field, args):
+    if field in ("root", "include", "libdir"):
+        return (isinstance(args, str) and args.startswith("/") and
+                not any(ord(c) < 32 or 127 <= ord(c) < 160 for c in args))
+    if not isinstance(args, list) or not config_args(args):
+        return False
+    if field == "rustc-link-lib":
+        return all(re.fullmatch(r"(?:(?:static|dylib)=)?[A-Za-z0-9_][A-Za-z0-9_-]*", s) for s in args)
+    if field == "rustc-link-search":
+        return all(s.removeprefix("native=").startswith("/") for s in args)
+    return field == "rustc-cfg" and all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", s) for s in args)
+
+
 def flag_key(key):
     return ((key.endswith(".rustflags") and profile_key(key) is not None) or
             key in ("build.rustflags", "build.rustdocflags", "host.rustflags", f"host.{TARGET}.rustflags") or
@@ -289,6 +311,12 @@ def allowed_codegen_option(arg):
     key, equals, value = arg.partition("=")
     if key == "opt-level":
         return value in ("0", "1", "2", "3", "s", "z")
+    if key == "code-model":
+        return value in ("small", "medium", "large", "kernel")
+    if key == "relocation-model":
+        return value in ("default", "pic", "pie", "static")
+    if key == "strip":
+        return value in ("none", "debuginfo", "symbols")
     if key in ("force-frame-pointers", "force-unwind-tables", "debug-assertions", "overflow-checks"):
         return not equals or value in ("yes", "on", "true", "y", "no", "off", "false", "n")
     if key == "target-cpu":
@@ -408,7 +436,8 @@ def inline_config_allowed(text, *, targets_only=False):
     number = int(value) if re.fullmatch(r"[+-]?(?:0|[1-9][0-9]{0,9})", value) else None
     runner = target_field(key) == "runner"
     build_std = key in ("unstable.build-std", "unstable.build-std-features")
-    if runner or build_std or key == "paths" or flag_key(key):
+    links = links_field(key)
+    if runner or build_std or key == "paths" or flag_key(key) or links:
         import tomllib
         if key.startswith("profile.") and not value.startswith("["):
             return False
@@ -422,6 +451,8 @@ def inline_config_allowed(text, *, targets_only=False):
         if build_std:
             return len(table) == 1 and isinstance(args, list) and all(
                 isinstance(s, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", s) for s in args)
+        if links:
+            return len(table) == 1 and links_args(links, args)
         if key == "paths":
             return len(table) == 1 and isinstance(args, list) and config_args(args) is not None and all(args)
         return len(table) == 1 and (config_args(args) is not None if runner else
@@ -576,7 +607,7 @@ def config_settings(table, base, prefix=""):
                 item = str(base / item)
         elif not (isinstance(item, (str, bool, int)) or
                   ((name in ("build.target", "unstable.build-std", "unstable.build-std-features")
-                    or flag_key(name)) and isinstance(item, list)
+                    or flag_key(name) or links_field(name)) and isinstance(item, list)
                    and all(isinstance(t, str) for t in item))):
             raise Error("unsupported inline --config file setting")
         setting = "--config=" + name + "=" + json.dumps(item, ensure_ascii=False)
@@ -2168,40 +2199,74 @@ def split_arguments(command, args):
     return flags, tail
 
 
-def dependency_sources(metadata, inputs, track=None):
-    # Bound the scan to direct local dependencies' source trees.
+def dependency_sources(metadata, inputs, track=None, resolve=None):
+    # Follow explicit path edges from Cargo's direct dependencies. Canonical
+    # directories deduplicate diamonds and stop cycles before reading again.
     root = Path(metadata["workspace_root"]).resolve()
+    def record(manifest):
+        if track:
+            track(manifest)
+            if manifest.is_symlink():
+                track(manifest.resolve())
+        else:
+            inputs.add(manifest)
+
+    inherited_paths = {}
     sources = set()
-    for package in metadata.get("packages", []):
-        for dep in package.get("dependencies", []):
-            if not dep.get("path"):
+    pending = [Path(dep["path"]) for package in metadata.get("packages", [])
+               for dep in package.get("dependencies", []) if dep.get("path")]
+    while pending:
+        try:
+            directory = pending.pop().resolve(strict=True)
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if directory.is_relative_to(root) or root.is_relative_to(directory):
+            continue
+        manifest = directory / "Cargo.toml"
+        if not manifest.is_file() or directory / "src" in sources:
+            continue
+        sources.add(directory / "src")
+        inputs.update((directory / "build.rs", directory / "src"))
+        record(manifest)
+        import tomllib
+        try:
+            with manifest.open("rb") as stream:
+                table = tomllib.load(stream)
+        except (OSError, ValueError):
+            continue
+        inherited = False
+        targets = table.get("target", {})
+        sections = [table, *targets.values()] if isinstance(targets, dict) else [table]
+        for section in sections:
+            if not isinstance(section, dict):
                 continue
-            directory = Path(dep["path"]).resolve()
-            if directory.is_relative_to(root) or root.is_relative_to(directory):
-                continue
-            manifest = directory / "Cargo.toml"
-            if not manifest.is_file() or directory / "src" in sources:
-                continue
-            sources.add(directory / "src")
-            inputs.update((directory / "build.rs", directory / "src"))
-            if track:
-                track(manifest)
-                if manifest.is_symlink():
-                    track(manifest.resolve())
-            else:
-                inputs.add(manifest)
-            import tomllib
-            try:
-                with manifest.open("rb") as stream:
-                    table = tomllib.load(stream)
-            except (OSError, ValueError):
-                continue
-            # Watch only the named files, not their entire parent directories.
-            for section, key in (("lib", "path"), ("package", "build")):
-                settings = table.get(section)
-                value = settings.get(key) if isinstance(settings, dict) else None
-                if isinstance(value, str) and value and not Path(value).is_absolute() and ".." not in Path(value).parts:
-                    inputs.add(directory / value)
+            for key in ("dependencies", "build-dependencies", "build_dependencies"):
+                deps = section.get(key)
+                if isinstance(deps, dict):
+                    for dep in deps.values():
+                        if not isinstance(dep, dict):
+                            continue
+                        if isinstance(dep.get("path"), str):
+                            pending.append(directory / dep["path"])
+                        elif dep.get("workspace") is True:
+                            inherited = True
+        if inherited and resolve:
+            # Cargo resolves inherited paths once per external workspace.
+            if manifest not in inherited_paths:
+                external = resolve(manifest)
+                if external:
+                    record(Path(external["workspace_root"]) / "Cargo.toml")
+                    for member in external["packages"]:
+                        inherited_paths[Path(member["manifest_path"])] = [
+                            Path(dep["path"]) for dep in member["dependencies"]
+                            if dep.get("path") and dep.get("kind") != "dev"]
+            pending.extend(inherited_paths.get(manifest, ()))
+        # Watch only the named files, not their entire parent directories.
+        for section, key in (("lib", "path"), ("package", "build")):
+            settings = table.get(section)
+            value = settings.get(key) if isinstance(settings, dict) else None
+            if isinstance(value, str) and value and not Path(value).is_absolute() and ".." not in Path(value).parts:
+                inputs.add(directory / value)
     return sources
 
 
@@ -2247,9 +2312,9 @@ def plan(command, args, env, watch_inputs=None, config_files=None, workspace=Non
 
     configs = ["--config=" + value for value in option_values(flags, "--config")]
 
-    def workspace_metadata(overrides, flags=flags, env=env):
+    def workspace_metadata(overrides, flags=flags, env=env, member=None):
         cargo = env.get("CARGO") or "cargo"
-        manifest = manifest_path(flags)
+        manifest = member or manifest_path(flags)
         # Metadata lacks --target-dir. Let Cargo resolve whether build-dir
         # follows that override or has its own value in the config file.
         probe = dict(env, CARGO_TARGET_DIR=target_dir) if target_dir else env
@@ -2386,7 +2451,14 @@ def plan(command, args, env, watch_inputs=None, config_files=None, workspace=Non
     if watch_inputs is not None and requested == "cranelift":
         watch_inputs.update(profile_inputs(env, metadata, targets))
     if workspace is not None and watch_inputs is not None:
-        workspace["dirs"] = dependency_sources(metadata, watch_inputs, record)
+        def member_metadata(manifest):
+            import subprocess
+            try:
+                return workspace_metadata(configs, member=manifest)
+            except (OSError, ValueError, subprocess.CalledProcessError):
+                return None
+
+        workspace["dirs"] = dependency_sources(metadata, watch_inputs, record, member_metadata)
         # Include the virtual workspace root. Scripts use their own source as
         # the manifest and must not replan on every ordinary source edit.
         paths = {Path(metadata["workspace_root"]) / "Cargo.toml"}

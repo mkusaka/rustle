@@ -102,6 +102,50 @@ fn target_field(key: &str) -> Option<&str> {
         .then_some(field)
 }
 
+// Cargo skips the build script of a package declaring `links` when a
+// concrete target provides the native library. Keep arbitrary rustc flags,
+// environment overrides and linker arguments outside this subset.
+fn links_field(key: &str) -> Option<&str> {
+    let (target, rest) = key.strip_prefix("target.")?.split_once('.')?;
+    let (library, field) = rest.split_once('.')?;
+    ((target == crate::TARGET || crate::cross_linker(target).is_some())
+        && bare_name(library)
+        && matches!(
+            field,
+            "rustc-link-lib" | "rustc-link-search" | "rustc-cfg" | "root" | "include" | "libdir"
+        ))
+    .then_some(field)
+}
+
+fn links_args(field: &str, value: &toml::Value) -> bool {
+    // Cargo passes native library metadata to dependent build scripts as
+    // DEP_<LINKS>_* variables. It does not resolve relative metadata paths.
+    if matches!(field, "root" | "include" | "libdir") {
+        return value
+            .as_str()
+            .is_some_and(|path| path.starts_with('/') && !path.contains(char::is_control));
+    }
+    value.is_array()
+        && config_args(value).is_some_and(|args| {
+            args.into_iter().all(|arg| match field {
+                "rustc-link-lib" => {
+                    let name = arg
+                        .strip_prefix("static=")
+                        .or_else(|| arg.strip_prefix("dylib="))
+                        .unwrap_or(arg);
+                    bare_name(name) && !name.starts_with('-')
+                }
+                "rustc-link-search" => arg.strip_prefix("native=").unwrap_or(arg).starts_with('/'),
+                "rustc-cfg" => {
+                    bare_name(arg)
+                        && !arg.contains('-')
+                        && !arg.starts_with(|c: char| c.is_ascii_digit())
+                }
+                _ => false,
+            })
+        })
+}
+
 fn flag_key(key: &str) -> bool {
     if key == "host.rustflags"
         || key
@@ -178,6 +222,9 @@ fn allowed_codegen_option(arg: &str) -> bool {
             )
         }
         ("opt-level", Some("0" | "1" | "2" | "3" | "s" | "z")) => true,
+        ("code-model", Some("small" | "medium" | "large" | "kernel"))
+        | ("relocation-model", Some("default" | "pic" | "pie" | "static"))
+        | ("strip", Some("none" | "debuginfo" | "symbols")) => true,
         ("target-cpu", Some(cpu)) => valid(cpu),
         ("target-feature", Some(features)) => features
             .split(',')
@@ -361,7 +408,8 @@ fn allowed(text: &str) -> bool {
     let key = key.trim_matches([' ', '\t']);
     let runner = target_field(key) == Some("runner");
     let build_std = matches!(key, "unstable.build-std" | "unstable.build-std-features");
-    if runner || build_std || key == "paths" || flag_key(key) {
+    let links = links_field(key);
+    if runner || build_std || key == "paths" || flag_key(key) || links.is_some() {
         // Unlike build.rustflags, Cargo profile flags require an array.
         return (!key.starts_with("profile.") || value.trim_start().starts_with('['))
             && !value.contains(['\n', '\r', '#'])
@@ -376,6 +424,8 @@ fn allowed(text: &str) -> bool {
                                         .is_some_and(|s| bare_name(s) && !s.starts_with('-'))
                                 })
                             })
+                        } else if let Some(field) = links {
+                            links_args(field, args)
                         } else if key == "paths" {
                             args.is_array()
                                 && config_args(args)
@@ -641,7 +691,8 @@ fn collect_settings(
                 if matches!(
                     name.as_str(),
                     "build.target" | "unstable.build-std" | "unstable.build-std-features"
-                ) || flag_key(&name) =>
+                ) || flag_key(&name)
+                    || links_field(&name).is_some() =>
             {
                 let values = items
                     .iter()
@@ -884,12 +935,42 @@ mod tests {
     }
 
     #[test]
+    fn prebuilt_library_settings() {
+        let key = "target.aarch64-unknown-linux-gnu.nativeprobe";
+        for item in [
+            "rustc-link-lib=['static=probe','m']",
+            "rustc-link-search=['native=/opt/lib']",
+            "rustc-cfg=['vendored']",
+            "root='/opt/native'",
+            "include='/opt/native/include'",
+            "libdir='/opt/native/lib'",
+        ] {
+            assert!(super::allowed(&format!("{key}.{item}")));
+        }
+        for item in [
+            "rustc-link-lib='m'",
+            "root='relative'",
+            "include=['/headers']",
+            r#"libdir="/opt/lib\nRUSTC=other""#,
+            "rustc-link-lib=['@args']",
+            "rustc-link-search=['native=relative']",
+            "rustc-cfg=['-Clinker=other']",
+            "rustc-flags=['-Cpanic=abort']",
+            "rustc-env.RUSTC='other'",
+        ] {
+            assert!(!super::allowed(&format!("{key}.{item}")));
+        }
+    }
+
+    #[test]
     fn cpu_and_stack_settings() {
         for key in ["build.rustflags", "build.rustdocflags"] {
             for args in [
                 r#""-Ctarget-cpu=native -C target-feature=+sse4.2,-avx""#,
                 r#""-Cforce-frame-pointers --codegen=force-unwind-tables=on""#,
                 r#""-Cdebug-assertions -Coverflow-checks=no -Copt-level=s""#,
+                r#""-Crelocation-model=pie -Ccode-model=small -Cstrip=symbols""#,
+                r#"["--codegen","code-model=large","-C","relocation-model=static","-Cstrip=debuginfo"]"#,
                 r#"["--codegen","debug-assertions=on","-C","overflow-checks","-Copt-level=3"]"#,
                 r#"["--codegen","force-frame-pointers=no","-C","force-unwind-tables"]"#,
                 r#"["--codegen=target-cpu=x86-64-v3","--codegen","target-feature=+aes"]"#,
@@ -900,6 +981,9 @@ mod tests {
                 "target-cpu=help",
                 "force-frame-pointers=bogus",
                 "opt-level=4",
+                "code-model=tiny",
+                "relocation-model=pic -Clinker=other",
+                "strip=all",
                 "opt-level=3 -Clinker=other",
                 "debug-assertions=",
                 "overflow-checks=1",

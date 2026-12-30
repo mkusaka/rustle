@@ -89,59 +89,124 @@ pub fn profile_inputs<'a>(
     Ok(paths)
 }
 
-// Cargo metadata --no-deps still reports direct path dependencies. Watch
-// their normal sources without walking unrelated sibling projects or caches.
+// Cargo metadata --no-deps gives us the workspace's direct path dependencies.
+// Follow explicit local paths in their manifests without resolving registries
+// or running another Cargo command for every package.
+fn local_paths(table: &toml::Table, dir: &Path, pending: &mut Vec<PathBuf>) -> bool {
+    let mut inherited = false;
+    for key in ["dependencies", "build-dependencies", "build_dependencies"] {
+        if let Some(deps) = table.get(key).and_then(toml::Value::as_table) {
+            for dep in deps.values() {
+                if let Some(path) = dep.get("path").and_then(toml::Value::as_str) {
+                    pending.push(dir.join(path));
+                } else if dep.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+                    inherited = true;
+                }
+            }
+        }
+    }
+    inherited
+}
+
+fn record_manifest(files: &mut ConfigFiles, manifest: &Path) {
+    files.record(manifest);
+    if manifest.is_symlink()
+        && let Ok(target) = manifest.canonicalize()
+    {
+        files.record(&target);
+    }
+}
+
 pub fn dependency_sources(
     data: &serde_json::Value,
     root: &Path,
     inputs: &mut Vec<PathBuf>,
     files: &mut ConfigFiles,
+    mut resolve: impl FnMut(&Path) -> Option<serde_json::Value>,
 ) -> Vec<PathBuf> {
+    let mut inherited_paths = std::collections::BTreeMap::new();
     let mut sources = std::collections::BTreeSet::new();
+    let mut pending = Vec::new();
     for package in data["packages"].as_array().into_iter().flatten() {
         for dep in package["dependencies"].as_array().into_iter().flatten() {
-            let Some(dir) = dep["path"].as_str().and_then(|p| fs::canonicalize(p).ok()) else {
-                continue;
-            };
-            if dir.starts_with(root) || root.starts_with(&dir) || !dir.join("Cargo.toml").is_file()
-            {
-                continue;
+            if let Some(path) = dep["path"].as_str() {
+                pending.push(PathBuf::from(path));
             }
-            let src = dir.join("src");
-            if sources.insert(src.clone()) {
-                // Refresh the plan when Cargo.toml changes the source locations.
-                let manifest = dir.join("Cargo.toml");
-                files.record(&manifest);
-                if manifest.is_symlink()
-                    && let Ok(target) = manifest.canonicalize()
-                {
-                    files.record(&target);
+        }
+    }
+    while let Some(path) = pending.pop() {
+        let Ok(dir) = fs::canonicalize(path) else {
+            continue;
+        };
+        if dir.starts_with(root) || root.starts_with(&dir) || !dir.join("Cargo.toml").is_file() {
+            continue;
+        }
+        let src = dir.join("src");
+        // Canonical package directories bound traversal even with cycles,
+        // aliases and shared transitive dependencies.
+        if !sources.insert(src.clone()) {
+            continue;
+        }
+        // Refresh the plan when Cargo.toml changes the source locations.
+        let manifest = dir.join("Cargo.toml");
+        record_manifest(files, &manifest);
+        inputs.extend([dir.join("build.rs"), src]);
+        let Some(table) = fs::read_to_string(&manifest)
+            .ok()
+            .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+        else {
+            continue;
+        };
+        let mut inherited = local_paths(&table, &dir, &mut pending);
+        if let Some(targets) = table.get("target").and_then(toml::Value::as_table) {
+            for section in targets.values().filter_map(toml::Value::as_table) {
+                inherited |= local_paths(section, &dir, &mut pending);
+            }
+        }
+        if inherited {
+            // Cargo resolves workspace=true and package renames. Cache sibling
+            // paths from the same --no-deps query, but subscribe to a package
+            // only when an actual path dependency leads to it.
+            if !inherited_paths.contains_key(&manifest)
+                && let Some(workspace) = resolve(&manifest)
+            {
+                if let Some(root) = workspace["workspace_root"].as_str() {
+                    record_manifest(files, &Path::new(root).join("Cargo.toml"));
                 }
-                inputs.extend([dir.join("build.rs"), src]);
-                let Some(table) = fs::read_to_string(&manifest)
-                    .ok()
-                    .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
-                else {
-                    continue;
-                };
-                // Poll explicit entry files without scanning their parent, which
-                // can contain unrelated packages or the build directory.
-                for (section, key) in [("lib", "path"), ("package", "build")] {
-                    if let Some(name) = table
-                        .get(section)
-                        .and_then(|s| s.get(key))
-                        .and_then(toml::Value::as_str)
-                        && !name.is_empty()
-                        && Path::new(name).components().all(|c| {
-                            matches!(
-                                c,
-                                std::path::Component::Normal(_) | std::path::Component::CurDir
-                            )
-                        })
-                    {
-                        inputs.push(dir.join(name));
-                    }
+                for package in workspace["packages"].as_array().into_iter().flatten() {
+                    let Some(path) = package["manifest_path"].as_str() else {
+                        continue;
+                    };
+                    let paths: Vec<_> = package["dependencies"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|dep| dep["kind"] != "dev")
+                        .filter_map(|dep| dep["path"].as_str().map(PathBuf::from))
+                        .collect();
+                    inherited_paths.insert(PathBuf::from(path), paths);
                 }
+            }
+            if let Some(paths) = inherited_paths.get(&manifest) {
+                pending.extend(paths.iter().cloned());
+            }
+        }
+        // Poll explicit entry files without scanning their parent, which
+        // can contain unrelated packages or the build directory.
+        for (section, key) in [("lib", "path"), ("package", "build")] {
+            if let Some(name) = table
+                .get(section)
+                .and_then(|s| s.get(key))
+                .and_then(toml::Value::as_str)
+                && !name.is_empty()
+                && Path::new(name).components().all(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )
+                })
+            {
+                inputs.push(dir.join(name));
             }
         }
     }
@@ -638,6 +703,83 @@ mod tests {
     }
 
     #[test]
+    fn follows_nested_local_sources_once() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path();
+        for name in ["app", "middle", "leaf", "helper", "dev"] {
+            fs::create_dir_all(base.join(name).join("src"))?;
+            fs::write(base.join(name).join("Cargo.toml"), "")?;
+        }
+        fs::write(
+            base.join("middle/Cargo.toml"),
+            r#"
+[target.'cfg(unix)'.dependencies]
+leaf = { path = "../leaf" }
+[build-dependencies]
+helper = { path = "../helper" }
+[dev-dependencies]
+dev = { path = "../dev" }
+"#,
+        )?;
+        fs::write(
+            base.join("leaf/Cargo.toml"),
+            "[dependencies]\nmiddle.path='../middle'",
+        )?;
+        let data =
+            serde_json::json!({"packages":[{"dependencies":[{"path":base.join("middle")}]}]});
+        let sources = dependency_sources(
+            &data,
+            &base.join("app"),
+            &mut Vec::new(),
+            &mut ConfigFiles::default(),
+            |_| panic!("explicit paths need no metadata"),
+        );
+        assert_eq!(
+            sources,
+            ["helper/src", "leaf/src", "middle/src"].map(|p| base.join(p))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cached_inherited_paths_only_watch_reachable_packages() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let middle = root.join("middle");
+        let leaf = root.join("leaf");
+        let other = root.join("unrelated");
+        for dir in [&middle, &leaf, &other] {
+            fs::create_dir_all(dir.join("src"))?;
+            fs::write(
+                dir.join("Cargo.toml"),
+                "[dependencies]\nshared.workspace=true",
+            )?;
+        }
+        let manifest = root.join("Cargo.toml");
+        fs::write(&manifest, "[workspace]")?;
+        let direct = serde_json::json!({"packages":[{"dependencies":[{"path":middle}]}]});
+        let mut files = ConfigFiles::default();
+        let sources = dependency_sources(
+            &direct,
+            &root.join("app"),
+            &mut Vec::new(),
+            &mut files,
+            |path| {
+                assert_eq!(path, middle.join("Cargo.toml"));
+                Some(serde_json::json!({"workspace_root":root, "packages":[
+                    {"manifest_path":middle.join("Cargo.toml"), "dependencies":[{"path":leaf},{"path":other,"kind":"dev"}]},
+                    {"manifest_path":leaf.join("Cargo.toml"), "dependencies":[{"name":"registry_dep"}]},
+                    {"manifest_path":other.join("Cargo.toml"), "dependencies":[]}
+                ]}))
+            },
+        );
+        assert_eq!(sources, [leaf.join("src"), middle.join("src")]);
+        fs::write(&manifest, "[workspace]\nresolver='2'")?;
+        assert!(files.changed());
+        Ok(())
+    }
+
+    #[test]
     fn sibling_source_edits_wake_watch() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("app");
@@ -651,7 +793,7 @@ mod tests {
         ]}]});
         let mut inputs = Vec::new();
         let mut files = ConfigFiles::default();
-        let sources = dependency_sources(&data, &root, &mut inputs, &mut files);
+        let sources = dependency_sources(&data, &root, &mut inputs, &mut files, |_| None);
         assert_eq!(sources, [lib.join("src")]);
         let mut profiles = Profiles::new(&inputs);
         let fd = subscribe(&root, &[], &sources)?;
@@ -667,7 +809,13 @@ mod tests {
         )?;
         assert!(files.changed());
         inputs.clear();
-        dependency_sources(&data, &root, &mut inputs, &mut ConfigFiles::default());
+        dependency_sources(
+            &data,
+            &root,
+            &mut inputs,
+            &mut ConfigFiles::default(),
+            |_| None,
+        );
         let mut profiles = Profiles::new(&inputs);
         for file in ["generate.rs", "entry.rs"] {
             fs::write(lib.join(file), "changed")?;

@@ -1,8 +1,8 @@
 """Check bfloat16 payloads, widening, and AAPCS64 argument/return locations."""
+import argparse
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 
 LIB = """#![feature(f16b)]
@@ -56,14 +56,18 @@ fn main() {
 """
 
 
-def main(compiler, plugin):
-    triple = "aarch64-unknown-linux-gnu"
-    native = f"host: {triple}" in subprocess.check_output([compiler, "-vV"], text=True, timeout=60)
+def main(compiler, plugin, triple):
+    musl = triple.endswith("-musl")
+    report = subprocess.check_output([compiler, "-vV"], text=True, timeout=60).splitlines()
+    native = f"host: {triple}" in report or (musl and "host: aarch64-unknown-linux-gnu" in report)
     prefix = os.getenv("QEMU_AARCH64_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu"))
     runner = [] if native else ["qemu-aarch64", "-L", prefix]
     gcc = "gcc" if native else "aarch64-linux-gnu-gcc"
     flags = [compiler, "--target", triple, "--edition=2024", f"-Clinker={gcc}",
              "-Clink-arg=-fuse-ld=bfd", "-Ccodegen-units=1"]
+    if musl:
+        flags.append("-Clink-self-contained=yes")
+        runner = [] if native else ["qemu-aarch64"]
     backends = {"stock": "llvm", "rustle": plugin}
     with tempfile.TemporaryDirectory() as tmp:
         opts = dict(cwd=tmp, timeout=240, env=dict(os.environ, RUSTC_BOOTSTRAP="1"))
@@ -82,9 +86,17 @@ def main(compiler, plugin):
                 for caller, backend in backends.items():
                     subprocess.run([*flags, f"-Zcodegen-backend={backend}", f"-Copt-level={level}",
                                     "--extern", f"bf={rlib}", "main.rs", "-o", "probe"], check=True, **opts)
+                    if musl and b"INTERP" in subprocess.check_output(["readelf", "-lW", "probe"], **opts):
+                        raise SystemExit("expected a statically linked musl executable")
                     subprocess.run([*runner, "./probe"], check=True, **opts)
-                    print(f"AArch64 bfloat16 O{level}: {caller} caller, {label} library passed")
+                    print(f"{triple} bfloat16 O{level}: {caller} caller, {label} library passed")
 
 
 if __name__ == "__main__":
-    main(*(Path(a).resolve(strict=True) for a in sys.argv[1:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("compiler", type=Path)
+    parser.add_argument("plugin", type=Path)
+    parser.add_argument("--target", choices=("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"),
+                        default="aarch64-unknown-linux-gnu")
+    args = parser.parse_args()
+    main(args.compiler.resolve(strict=True), args.plugin.resolve(strict=True), args.target)

@@ -2474,7 +2474,13 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
         } else {
             Vec::new()
         };
-        let sources = watch::dependency_sources(data, workspace, &mut inputs, &mut config_files);
+        let sources = watch::dependency_sources(
+            data,
+            workspace,
+            &mut inputs,
+            &mut config_files,
+            |manifest| metadata(manifest, &configs, flags).ok(),
+        );
         // Include the virtual root, which Cargo omits from packages. Ordinary
         // source edits should never trigger an extra metadata query.
         let mut manifests = watch::ConfigFiles::default();

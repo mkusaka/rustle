@@ -1,0 +1,127 @@
+"""Compare pinned std integration tests on GNU Linux AArch64 and RV64 under QEMU."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+TARGETS = {"riscv64": "riscv64gc-unknown-linux-gnu", "aarch64": "aarch64-unknown-linux-gnu"}
+# Process-spawning tests require host binfmt_misc to re-execute the target
+# binary without a QEMU prefix. The Windows tests are cfg-disabled on Linux.
+SUITES = {
+    "builtin-clone": 1, "create_dir_all_bare": 1, "env": 8, "env_modify": 8,
+    "eq-multidispatch": 1, "error": 14, "istr": 5, "log-knows-the-names-of-variants-in-std": 1,
+    "minmax-stability-issue-23687": 1, "num": 25, "panic": 1, "path": 35, "seq-compare": 1,
+    "slice-from-array-issue-113238": 1, "switch-stdout": 1, "sync_view": 4, "thread": 5,
+    "thread_local": 12, "time": 15, "type-name-unsized": 1, "volatile-fat-ptr": 1,
+    "sync": 340,
+}
+
+
+def test_manifest(name):
+    suffix = "/lib" if name in ("sync", "thread_local") else ""
+    return f'[[test]]\nname = "{name}"\npath = "tests/{name}{suffix}.rs"\n'
+
+
+def run(compiler, plugin, arch, root, suites, build_std, stress):
+    target = TARGETS[arch]
+    sysroot = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
+    cargo = sysroot / "bin/cargo"
+    library = sysroot / "lib/rustlib/src/rust/library"
+    runner = [f"qemu-{arch}", "-L", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
+    shutil.copytree(library / "std/tests", root / "tests")
+    (root / ".cargo").mkdir()
+    (root / ".cargo/config.toml").write_text(
+        '[source.crates-io]\nreplace-with = "vendor"\n[source.vendor]\ndirectory = '
+        + json.dumps(str(library / "vendor")) + '\n')
+    (root / "Cargo.toml").write_text("""[workspace]
+[package]
+name = "std_integration_probe"
+version = "0.0.0"
+edition = "2024"
+autotests = false
+[dev-dependencies]
+rand = { version = "0.9.0", default-features = false, features = ["alloc"] }
+rand_xorshift = "0.4.0"
+[profile.dev]
+debug = 0
+incremental = false
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(skip_unsupported_miri_tests)"] }
+""" + "".join(map(test_manifest, suites)))
+    std = ["-Zbuild-std"] if build_std else []
+    env = dict(os.environ, RUSTC=str(compiler), RUSTC_BOOTSTRAP="1", CARGO_BUILD_JOBS="1",
+               CARGO_INCREMENTAL="0", TMPDIR=str(root), RUST_TEST_THREADS="1")
+    subprocess.run([cargo, "generate-lockfile", "--offline"], cwd=root, env=env, check=True, timeout=60)
+    total = ignored = skipped = 0
+    for name in suites:
+        results = []
+        # On Linux this exact case intentionally acquires (1 << 30) - 2
+        # read guards. Keep the other 339 synchronization cases enabled.
+        exclude = name == "sync" and not stress
+        filters = ["--exact", "--skip", "rwlock::test_rwlock_max_readers"] if exclude else []
+        skipped += int(exclude)
+        for label, engine in (("LLVM", "llvm"), ("Rustle", plugin)):
+            flags = [f"-Zcodegen-backend={engine}", f"-Clinker={arch}-linux-gnu-gcc",
+                     "-Zunstable-options", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd"]
+            # The pinned sync harness uses the gated std::sync::poison module.
+            # Enable it for both engines without modifying the test sources.
+            extra = ["--", "-Zcrate-attr=feature(sync_poison_mod)"] if name == "sync" else []
+            child = dict(env, CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags), CARGO_TARGET_DIR=str(root / label))
+            print(target, name, label, flush=True)
+            build = subprocess.run([cargo, "rustc", "--locked", "--offline", "--target", target, *std,
+                                    "--test", name, "--message-format=json-render-diagnostics", *extra],
+                                   cwd=root, env=child, text=True, stdout=subprocess.PIPE, check=True, timeout=7200 if build_std else 1200)
+            binary, = [Path(obj["executable"]) for obj in map(json.loads, build.stdout.splitlines())
+                       if obj.get("executable") and obj.get("target", {}).get("name") == name]
+            if not binary.resolve(strict=True).is_relative_to((root / label).resolve()):
+                raise RuntimeError(f"unexpected test binary outside scratch target: {binary}")
+            result = subprocess.run([*runner, binary, "--test-threads=1", *filters], cwd=root, env=env,
+                                    text=True, stdout=subprocess.PIPE, timeout=None if stress else 1800)
+            if result.returncode:
+                print(result.stdout[-3000:], flush=True)
+                result.check_returncode()
+            # switch-stdout writes directly to descriptor 1 before redirecting it.
+            output = result.stdout
+            if name == "switch-stdout":
+                output = output.replace("test switch_stdout ... foo\nok\n", "test switch_stdout ... ok\n")
+            rows = sorted(re.findall(r'^test (.+) \.\.\. (ok|ignored)', output, re.M))
+            counts = re.findall(r'^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; 0 measured; (\d+) filtered out;',
+                                result.stdout, re.M)
+            expected = [(str(sum(s == "ok" for _, s in rows)), str(sum(s == "ignored" for _, s in rows)), str(int(exclude)))]
+            if (len(rows) + int(exclude) != suites[name] or counts != expected
+                    or len({test for test, _ in rows}) != len(rows)):
+                raise RuntimeError(f"incomplete {name} results: {result.stdout[-1000:]}")
+            results.append(rows)
+            binary.unlink()
+        if results[0] != results[1]:
+            raise RuntimeError(f"{name} differs from LLVM: {set(results[0]) ^ set(results[1])}")
+        passed = sum(s == "ok" for _, s in results[0])
+        total += passed
+        ignored += len(results[0]) - passed
+        print(f"{target} {name} matches LLVM: {passed} passed, {len(results[0])-passed} ignored", flush=True)
+    print(f"{target} std integration matches LLVM: {total} passed, {ignored} ignored, {skipped} filtered", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("compiler", type=Path)
+    parser.add_argument("plugin", type=Path)
+    parser.add_argument("arch", choices=TARGETS)
+    parser.add_argument("--suite", action="append", choices=[*SUITES, "run-time-detect"])
+    parser.add_argument("--build-std", action="store_true", help="rebuild std with each backend")
+    parser.add_argument("--stress", action="store_true", help="include all 1,073,741,822 read-lock acquisitions")
+    args = parser.parse_args()
+    suites = dict(SUITES)
+    if args.arch == "aarch64":
+        suites["run-time-detect"] = 1
+    if args.suite:
+        if set(args.suite) - suites.keys():
+            parser.error("run-time-detect has no RV64 tests on this nightly")
+        suites = {name: suites[name] for name in args.suite}
+    with tempfile.TemporaryDirectory() as tmp:
+        run(args.compiler.resolve(strict=True), args.plugin.resolve(strict=True), args.arch, Path(tmp),
+            suites, args.build_std, args.stress)

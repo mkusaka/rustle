@@ -412,7 +412,34 @@ You can also set `-Copt-level` (`0`, `1`, `2`, `3`, `s` or `z`),
 `-Cdebug-assertions` and `-Coverflow-checks` independently. For example,
 `build.rustflags=["-Copt-level=s","-Cdebug-assertions=yes","-Coverflow-checks=yes"]`
 keeps both kinds of checks enabled in an optimized build.
+For a stripped position-independent executable, use
+`build.rustflags=["-Crelocation-model=pie","-Ccode-model=small","-Cstrip=symbols"]`.
+Cargo merges these flags before the backend checks which code models and
+relocation modes the selected architecture supports. For `-Cstrip`, use
+`none`, `debuginfo` or `symbols`.
 Other codegen options, backend selectors and linker flags remain outside this subset.
+
+For a package declaring `links = "nativeprobe"`, Cargo can skip its build
+script and link a prebuilt native library. For example, pass this file with
+`--config prebuilt.toml` when building for AArch64 Linux.
+
+```toml
+[target.aarch64-unknown-linux-gnu.nativeprobe]
+rustc-link-lib = ["static=probe"]
+rustc-link-search = ["native=/opt/aarch64/lib"]
+rustc-cfg = ["vendored"]
+root = "/opt/aarch64"
+include = "/opt/aarch64/include"
+libdir = "/opt/aarch64/lib"
+```
+
+The same overrides work as dotted command-line assignments. Use a concrete
+target triple, simple library names (optionally with `static=` or `dylib=`),
+absolute library search paths and bare cfg identifiers. The optional
+`root`, `include` and `libdir` values are absolute paths passed to dependent
+build scripts as `DEP_NATIVEPROBE_ROOT`, `DEP_NATIVEPROBE_INCLUDE` and
+`DEP_NATIVEPROBE_LIBDIR`. The override must supply all required settings
+since Cargo skips the entire build script.
 
 For host build scripts and procedural macros, use `-Zhost-config` together
 with `-Ztarget-applies-to-host`. Set `target-applies-to-host = false` and
@@ -1856,13 +1883,19 @@ cargo rustle nextest list --locked --lib --message-format json
 cargo rustle nextest run --locked --lib
 ```
 
-Watch reruns Cargo on workspace edits. For direct path dependencies outside
-the workspace, it monitors `src/`, `build.rs` and `Cargo.toml`. Changes to
-the dependency manifest refresh the paths for `lib.path` and `package.build`.
-Watch tracks those package-relative files individually. It skips paths with
-`..` and does not scan additional directories outside `src/` or transitive
-packages. Editing the workspace or a member manifest refreshes the list of
-direct path dependencies. If Cargo cannot parse the edited manifest, watch
+Watch reruns Cargo on workspace edits. For path dependencies outside the
+workspace it monitors `src/`, `build.rs` and `Cargo.toml`. From each external
+manifest it follows explicit paths in dependencies and build-dependencies,
+including target-specific tables. This can include inactive optional or
+target-specific packages. It skips external dev-dependencies. When a
+dependency inherits paths from an external workspace, watch asks Cargo to
+resolve them through `metadata --no-deps` and tracks the workspace manifest.
+Each watch plan reuses the query for other members of the same workspace.
+
+Watch also tracks package-relative files named by `lib.path` and
+`package.build`, skipping paths containing `..` without scanning the entire
+parent directory. Editing a tracked manifest refreshes the watch list.
+If Cargo cannot parse the edited manifest, watch
 reports the error and waits for another edit.
 
 The second command also keeps a

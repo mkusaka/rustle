@@ -341,7 +341,7 @@ QEMU user mode for both binaries. Set `QEMU_AARCH64_LD_PREFIX` or
 
 ### AArch64 SIMD calls
 
-For the GNU/Linux AArch64 target, the stock compiler passes a one-lane
+On AArch64 Linux with glibc or musl, the stock compiler passes a one-lane
 integer or pointer vector in the low bits of a SIMD register. It widens each lane
 of a two-lane byte or halfword vector to 32 bits, and each lane of a
 four-lane byte vector to 16 bits. Rustle uses the same locations for
@@ -349,8 +349,12 @@ arguments and results. When the SIMD registers run out, these widened
 vectors occupy eight-byte stack slots.
 
 The [cross-crate check](../tools/test-cross-simd-lanes.py) runs on
-AArch64 by default. Pass `--target riscv64gc-unknown-linux-gnu` for
-the same Rust calls under the RV64 calling convention. The runner builds
+AArch64 GNU/Linux by default. To check static musl binaries, install
+the pinned `aarch64-unknown-linux-musl` standard library and pass
+`--target aarch64-unknown-linux-musl`. The probe uses its bundled
+C runtime and checks that the executable has no ELF interpreter.
+Pass `--target riscv64gc-unknown-linux-gnu` to check the same calls
+under the RV64 calling convention. The runner builds
 each caller and library with both backends at optimization levels 0
 and 3. It tests direct calls and function pointers for 28 signed and
 unsigned vector types and 15 floating-point vector types. For `f16`,

@@ -66,14 +66,80 @@ RUST
     for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py"; do
         export CARGO_TARGET_DIR="$work/static-$(basename "$cli")"
         "$cli" rustle run --offline --target "$target" --config "target.$target.linker='$linker'" \
-            --config "target.$target.rustflags=['-Ctarget-feature=+crt-static']" >stdout
+            --config "target.$target.rustflags=['-Ctarget-feature=+crt-static','-Crelocation-model=pie','-Ccode-model=small','-Cstrip=symbols']" >stdout
         grep -Fx 'aarch64 true 55' stdout
-        readelf -l "$CARGO_TARGET_DIR"/rustle/*/"$target"/debug/multi_target >segments
+        LC_ALL=C readelf -WhSl "$CARGO_TARGET_DIR"/rustle/*/"$target"/debug/multi_target >segments
+        grep -Eq 'Type: +DYN' segments
+        if grep -Fq '.symtab' segments; then
+            echo 'unexpected symbol table in stripped AArch64 binary' >&2
+            exit 1
+        fi
         if grep -q 'INTERP' segments; then
             echo 'unexpected interpreter in static AArch64 binary' >&2
             exit 1
         fi
     done
+fi
+
+# Cargo links overrides let cross builds consume an existing C archive
+# instead of running a package's host-side native build script.
+if [[ "$arch" == aarch64 ]]; then
+    (
+        mkdir -p native/src native/lib native/include native/probe/src
+        cd native
+        cat > Cargo.toml <<'TOML'
+[package]
+name = "native_consumer"
+edition = "2024"
+version = "0.1.0"
+[dependencies]
+probe = { path = "probe" }
+[workspace]
+TOML
+        cat > build.rs <<'RUST'
+fn main() {
+    let root = std::path::PathBuf::from(std::env::var_os("DEP_NATIVEPROBE_ROOT").unwrap());
+    for (key, dir) in [("INCLUDE", "include"), ("LIBDIR", "lib")] {
+        let path = std::env::var_os(format!("DEP_NATIVEPROBE_{key}")).unwrap();
+        assert_eq!(std::path::Path::new(&path), root.join(dir));
+        assert!(root.join(dir).is_dir());
+    }
+}
+RUST
+        echo 'fn main() { println!("{} {}", std::env::consts::ARCH, probe::value()); }' > src/main.rs
+        cat > probe/Cargo.toml <<'TOML'
+[package]
+name = "probe"
+links = "nativeprobe"
+edition = "2024"
+version = "0.1.0"
+[lints.rust]
+unexpected_cfgs = { level = "deny", check-cfg = ["cfg(vendored)"] }
+TOML
+        echo 'fn main() { panic!("build script was not overridden"); }' >probe/build.rs
+        cat > probe/src/lib.rs <<'RUST'
+#[cfg(not(vendored))]
+compile_error!("missing native configuration");
+unsafe extern "C" { fn probe() -> i32; }
+pub fn value() -> i32 { unsafe { probe() } }
+RUST
+        echo 'int probe(void) { return 123; }' | aarch64-linux-gnu-gcc -xc - -c -o probe.o
+        aarch64-linux-gnu-ar rcs lib/libprobe.a probe.o
+        cat > prebuilt.toml <<TOML
+[target.$target.nativeprobe]
+rustc-link-lib = ["static=probe"]
+rustc-link-search = ["native=$PWD/lib"]
+root = "$PWD"
+include = "$PWD/include"
+libdir = "$PWD/lib"
+TOML
+        for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py"; do
+            export CARGO_TARGET_DIR="$work/native-$(basename "$cli")"
+            "$cli" rustle run --offline --target "$target" --config prebuilt.toml \
+                --config "target.$target.nativeprobe.rustc-cfg=['vendored']" >stdout
+            grep -Fx 'aarch64 123' stdout
+        done
+    )
 fi
 
 # A target proc macro must coexist with the host library used for expansion.

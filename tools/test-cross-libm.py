@@ -116,24 +116,25 @@ def main(compiler, plugin, archive, arch="aarch64"):
             crate.extractall(root, filter="data")
         (root / "probe.rs").write_text(source)
         opts = dict(cwd=root, timeout=480, env=dict(os.environ, RUSTC_BOOTSTRAP="1"))
-        for label, backend in (("stock", "llvm"), ("rustle", plugin)):
-            compiler_args = [compiler, "--target", target, "--edition=2021", "-Ccodegen-units=1",
-                             f"-Zcodegen-backend={backend}", f"-Clinker={gcc}", "-Clink-arg=-fuse-ld=bfd"]
-            lib = f"libm_{label}.rlib"
-            subprocess.run([*compiler_args, "--crate-type=rlib", "--crate-name=libm", "-Awarnings",
-                            "--cfg", "arch_enabled", "--cfg", 'feature="arch"', "--cfg", "f16_enabled",
-                            "--cfg", "f128_enabled", "--cfg", 'feature="unstable-float"',
-                            f"{PACKAGE}/src/lib.rs", "-o", lib], check=True, **opts)
-            subprocess.run([*compiler_args, "--extern", f"libm={lib}", "probe.rs", "-o", label], check=True, **opts)
-            result = subprocess.check_output([*runner, "./" + label], **opts)
-            if len(result) != expected:
-                raise SystemExit(f"{label} produced {len(result)} bytes, expected {expected}")
-            if label == "stock":
-                reference = result
-            elif reference != result:
-                offset = next(i for i, (x, y) in enumerate(zip(reference, result)) if x != y)
-                raise SystemExit(f"{display} {PACKAGE} output mismatch at {mismatch(layout, offset)}")
-        print(f"{display} {PACKAGE}: {expected} matching bytes, NaNs normalized")
+        for level in (0, 3):
+            for label, backend in (("stock", "llvm"), ("rustle", plugin)):
+                compiler_args = [compiler, "--target", target, "--edition=2021", "-Ccodegen-units=1",
+                                 f"-Copt-level={level}", f"-Zcodegen-backend={backend}", f"-Clinker={gcc}", "-Clink-arg=-fuse-ld=bfd"]
+                lib = f"libm_{label}.rlib"
+                subprocess.run([*compiler_args, "--crate-type=rlib", "--crate-name=libm", "-Awarnings",
+                                "--cfg", "arch_enabled", "--cfg", 'feature="arch"', "--cfg", "f16_enabled",
+                                "--cfg", "f128_enabled", "--cfg", 'feature="unstable-float"',
+                                f"{PACKAGE}/src/lib.rs", "-o", lib], check=True, **opts)
+                subprocess.run([*compiler_args, "--extern", f"libm={lib}", "probe.rs", "-o", label], check=True, **opts)
+                result = subprocess.check_output([*runner, "./" + label], **opts)
+                if len(result) != expected:
+                    raise SystemExit(f"{label} produced {len(result)} bytes, expected {expected}")
+                if label == "stock":
+                    reference = result
+                elif reference != result:
+                    offset = next(i for i, (x, y) in enumerate(zip(reference, result)) if x != y)
+                    raise SystemExit(f"{display} O{level} {PACKAGE} output mismatch at {mismatch(layout, offset)}")
+            print(f"{display} O{level} {PACKAGE}: {expected} matching bytes, NaNs normalized")
 
 
 if __name__ == "__main__":

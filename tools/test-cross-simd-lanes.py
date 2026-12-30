@@ -139,10 +139,15 @@ fn main() {
         macro_rules! multi {
             ($f:ident, $t:ty, $n:literal) => {{
                 type V = Simd<$t, $n>;
-                let a = V::from_array(std::array::from_fn(|k| x.rotate_left(17 * k as u32) as $t));
-                let expected = !a.reverse();
-                assert_eq!($f(a), expected, stringify!($f));
-                assert_eq!(black_box($f as fn(V) -> V)(a), expected, stringify!($f));
+                let raw = std::array::from_fn(|k| x.rotate_left(17 * k as u32) as $t);
+                let a = V::from_array(raw);
+                // Both crates can share a single SIMD helper at link time.
+                // Compute the reference with scalar operations on the original array.
+                let mut expected = raw.map(|v| !v);
+                expected.reverse();
+                assert_eq!($f(a).to_array(), expected, stringify!($f));
+                let indirect = black_box($f as fn(V) -> V)(a);
+                assert_eq!(indirect.to_array(), expected, stringify!($f));
             }};
         }
         multi!(u8x2, u8, 2);
@@ -214,17 +219,26 @@ fn main() {
 """
 
 
-TARGETS = {"aarch64-unknown-linux-gnu": "aarch64", "riscv64gc-unknown-linux-gnu": "riscv64"}
+TARGETS = {
+    "aarch64-unknown-linux-gnu": "aarch64",
+    "aarch64-unknown-linux-musl": "aarch64",
+    "riscv64gc-unknown-linux-gnu": "riscv64",
+}
 
 
 def main(compiler, plugin, target):
     arch = TARGETS[target]
-    native = f"host: {target}" in subprocess.check_output([compiler, "-vV"], text=True, timeout=60).splitlines()
+    musl = target.endswith("-musl")
+    report = subprocess.check_output([compiler, "-vV"], text=True, timeout=60).splitlines()
+    native = f"host: {target}" in report or (musl and "host: aarch64-unknown-linux-gnu" in report)
     prefix = os.getenv(f"QEMU_{arch.upper()}_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu"))
     runner = [] if native else [f"qemu-{arch}", "-L", prefix]
     gcc = "gcc" if native else f"{arch}-linux-gnu-gcc"
     flags = [compiler, "--target", target, "--edition=2024", f"-Clinker={gcc}",
              "-Clink-arg=-fuse-ld=bfd", "-Ccodegen-units=1"]
+    if musl:
+        flags.append("-Clink-self-contained=yes")
+        runner = [] if native else [f"qemu-{arch}"]
     backends = {"stock": "llvm", "rustle": plugin}
     with tempfile.TemporaryDirectory() as tmp:
         opts = dict(cwd=tmp, timeout=240, env=dict(os.environ, RUSTC_BOOTSTRAP="1"))
@@ -238,6 +252,8 @@ def main(compiler, plugin, target):
                 for caller, backend in backends.items():
                     subprocess.run([*flags, f"-Zcodegen-backend={backend}", f"-Copt-level={level}",
                                     "--extern", f"lanes={rlib}", "main.rs", "-o", "probe"], check=True, **opts)
+                    if musl and b"INTERP" in subprocess.check_output(["readelf", "-lW", "probe"], **opts):
+                        raise SystemExit("expected a statically linked musl executable")
                     subprocess.run([*runner, "./probe"], check=True, **opts)
                     print(f"{target} Rust SIMD O{level}: {caller} caller, {label} library passed")
 
