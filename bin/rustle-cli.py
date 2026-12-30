@@ -292,7 +292,9 @@ def allowed_flags(value, *, rustdoc=False):
         return False
     args = iter(words)
     for word in args:
-        if rustdoc and word == "--document-private-items":
+        if rustdoc and word in ("--document-private-items", "--document-hidden-items",
+                               "--sort-modules-by-appearance", "--display-doctest-warnings",
+                               "--no-run", "--no-capture", "-Zunstable-options"):
             continue
         if len(word) > 2 and word[:2] in ("-A", "-W", "-D", "-F"):
             option, arg = word[:2], word[2:]
@@ -302,8 +304,14 @@ def allowed_flags(value, *, rustdoc=False):
                 arg = next(args, "")
         if control(arg):
             return False
-        if option == "--default-theme":
+        if option == "-Z":
+            if not rustdoc or arg != "unstable-options":
+                return False
+        elif option == "--default-theme":
             if not rustdoc or arg not in ("light", "dark", "ayu"):
+                return False
+        elif option == "--merge-doctests":
+            if not rustdoc or arg not in ("yes", "no", "auto"):
                 return False
         elif option == "--test-args":
             if not rustdoc or not arg or arg.startswith("@"):

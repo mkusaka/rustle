@@ -158,7 +158,18 @@ fn allowed_flags(value: &toml::Value, rustdoc: bool) -> bool {
     };
     let mut args = words.into_iter();
     while let Some(word) = args.next() {
-        if rustdoc && word == "--document-private-items" {
+        if rustdoc
+            && matches!(
+                word,
+                "--document-private-items"
+                    | "--document-hidden-items"
+                    | "--sort-modules-by-appearance"
+                    | "--display-doctest-warnings"
+                    | "--no-run"
+                    | "--no-capture"
+                    | "-Zunstable-options"
+            )
+        {
             continue;
         }
         let (option, arg) = if matches!(word.as_bytes(), [b'-', b'A' | b'W' | b'D' | b'F', _, ..]) {
@@ -174,7 +185,9 @@ fn allowed_flags(value: &toml::Value, rustdoc: bool) -> bool {
             return false;
         }
         match option {
+            "-Z" if rustdoc && arg == "unstable-options" => {}
             "--default-theme" if rustdoc && matches!(arg, "light" | "dark" | "ayu") => {}
+            "--merge-doctests" if rustdoc && matches!(arg, "yes" | "no" | "auto") => {}
             "--test-args" if rustdoc && !arg.is_empty() && !arg.starts_with('@') => {}
             "--cfg" => {
                 let name = if let Some((name, literal)) = arg.split_once('=') {
@@ -832,12 +845,17 @@ mod tests {
             r#"["--document-private-items","--default-theme","ayu"]"#,
             r#""--default-theme=dark --document-private-items""#,
             r#""--default-theme=light""#,
+            r#"["-Zunstable-options","--document-hidden-items","--sort-modules-by-appearance"]"#,
+            r#""-Z unstable-options --display-doctest-warnings""#,
         ] {
             assert!(super::allowed(&format!("build.rustdocflags={flags}")));
             assert!(!super::allowed(&format!("build.rustflags={flags}")));
         }
         for flags in [
             r#"["--document-private-items=1"]"#,
+            r#"["-Zunstable-options","--document-hidden-items=1"]"#,
+            r#"["-Z","codegen-backend=llvm"]"#,
+            r#"["-Zunstable-options","--test-builder=other"]"#,
             r#"["--document-private-items","--test-builder=other"]"#,
             r#"["--default-theme"]"#,
             r#"["--default-theme","@file"]"#,
@@ -848,7 +866,13 @@ mod tests {
 
     #[test]
     fn doctest_args_only_for_rustdoc() {
-        for flags in [r#"["--test-args","--ignored"]"#, r#""--test-args=--list""#] {
+        for flags in [
+            r#"["--test-args","--ignored"]"#,
+            r#""--test-args=--list""#,
+            r#"["-Zunstable-options","--merge-doctests","no","--no-run"]"#,
+            r#""-Zunstable-options --merge-doctests=auto --no-capture""#,
+            r#""-Zunstable-options --merge-doctests=yes""#,
+        ] {
             for key in ["build", "target.'cfg(unix)'"] {
                 assert!(super::allowed(&format!("{key}.rustdocflags={flags}")));
                 assert!(!super::allowed(&format!("{key}.rustflags={flags}")));
@@ -856,6 +880,10 @@ mod tests {
         }
         for flags in [
             r#"["--test-args"]"#,
+            r#"["--merge-doctests"]"#,
+            r#"["--merge-doctests=always"]"#,
+            r#"["--merge-doctests","--test-builder=other"]"#,
+            r#"["--no-run=true"]"#,
             r#"["--test-args","@file"]"#,
             r#"["--test-args=@file"]"#,
             r#"["--test-args=--ignored","--test-builder=other"]"#,

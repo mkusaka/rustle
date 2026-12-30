@@ -224,21 +224,29 @@ class WrapperTests(unittest.TestCase):
     def test_documentation_flags_are_rustdoc_only(self):
         allowed = API["inline_config_allowed"]
         for flags in (["--document-private-items", "--default-theme", "ayu"],
+                      ["-Zunstable-options", "--document-hidden-items", "--sort-modules-by-appearance"],
+                      "-Z unstable-options --display-doctest-warnings",
                       "--default-theme=dark --document-private-items", "--default-theme=light"):
             for key in ("build", "target.'cfg(unix)'"):
                 self.assertTrue(allowed(key + ".rustdocflags=" + json.dumps(flags)))
                 self.assertFalse(allowed(key + ".rustflags=" + json.dumps(flags)))
         for flags in (["--document-private-items=1"], ["--document-private-items", "--test-builder=other"],
-                      ["--default-theme"], ["--default-theme", "@file"]):
+                      ["-Zunstable-options", "--document-hidden-items=1"], ["-Z", "codegen-backend=llvm"],
+                      ["-Zunstable-options", "--test-builder=other"], ["--default-theme"], ["--default-theme", "@file"]):
             self.assertFalse(allowed("build.rustdocflags=" + json.dumps(flags)))
 
     def test_doctest_args_only_for_rustdoc(self):
         allowed = API["inline_config_allowed"]
-        for flags in (["--test-args", "--ignored"], "--test-args=--list"):
+        for flags in (["--test-args", "--ignored"], "--test-args=--list",
+                      ["-Zunstable-options", "--merge-doctests", "no", "--no-run"],
+                      "-Zunstable-options --merge-doctests=auto --no-capture",
+                      "-Zunstable-options --merge-doctests=yes"):
             for key in ("build", "target.'cfg(unix)'"):
                 self.assertTrue(allowed(key + ".rustdocflags=" + json.dumps(flags)))
                 self.assertFalse(allowed(key + ".rustflags=" + json.dumps(flags)))
         for flags in (["--test-args"], ["--test-args", "@file"], ["--test-args=@file"],
+                      ["--merge-doctests"], ["--merge-doctests=always"], ["--no-run=true"],
+                      ["--merge-doctests", "--test-builder=other"],
                       ["--test-args=--ignored", "--test-builder=other"]):
             self.assertFalse(allowed("build.rustdocflags=" + json.dumps(flags)))
 

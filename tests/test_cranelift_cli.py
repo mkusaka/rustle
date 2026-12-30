@@ -2841,6 +2841,9 @@ panic="immediate-abort"
         if not self.env.get("RUSTLE_CLIF_BACKEND"):
             self.require_clif()
         self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        # Rust 2024 doctests can merge by default, even with --no-run.
+        manifest = self.root / "Cargo.toml"
+        manifest.write_text(manifest.read_text().replace('edition="2021"', 'edition="2024"'))
         (self.root / "src/lib.rs").write_text(
             "/// ```\n/// assert!(true);\n/// ```\npub fn present() {}\n"
             "/// ```\n/// assert!(false);\n/// ```\npub fn omitted() {}\n")
@@ -2852,6 +2855,12 @@ panic="immediate-abort"
                 self.assertIn("present", result.stdout)
                 self.assertNotIn("omitted", result.stdout)
                 self.assertIn("rustle-clif: rustdoc", result.stderr)
+                # The second snippet panics if run. Both should still compile.
+                result = self.invoke("test", "--doc", "--config",
+                                     'build.rustdocflags=["-Zunstable-options","--no-run","--merge-doctests=no"]',
+                                     RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=python)
+                self.assertIn("2 passed", result.stdout)
+                self.assertIn("omitted", result.stdout)
 
     def test_runtime_environment_precedence(self):
         if not self.env.get("RUSTLE_CLIF_BACKEND"):
@@ -2880,10 +2889,12 @@ panic="immediate-abort"
         self.env.pop("RUSTLE_MIR_ADAPTER", None)
         (self.root / "src/lib.rs").write_text(
             'fn private_docs() {}\n'
+            '#[doc(hidden)] pub fn hidden_docs() {}\n'
             '#[cfg(docsrs)] pub fn hosted_docs() {}\n'
             '#[cfg(from_env)] pub fn environment_docs() {}\n')
         (self.root / "docs.toml").write_text(
-            '[build]\nrustdocflags=["--cfg", "docsrs", "--document-private-items", "--default-theme=ayu"]\n')
+            '[build]\nrustdocflags=["--cfg", "docsrs", "--document-private-items", "--default-theme=ayu", '
+            '"-Zunstable-options", "--document-hidden-items"]\n')
         for python in ("0", "1"):
             for source in ("", "RUSTDOCFLAGS"):
                 with self.subTest(python=python, source=source):
@@ -2896,6 +2907,7 @@ panic="immediate-abort"
                     self.assertIn("rustle-clif: rustdoc", result.stderr)
                     self.assertEqual(any(out.rglob("clif_app/fn.hosted_docs.html")), not source)
                     self.assertEqual(any(out.rglob("clif_app/fn.private_docs.html")), not source)
+                    self.assertEqual(any(out.rglob("clif_app/fn.hidden_docs.html")), not source)
                     if not source:
                         page, = out.rglob("clif_app/index.html")
                         self.assertIn('data-theme="ayu"', page.read_text())
