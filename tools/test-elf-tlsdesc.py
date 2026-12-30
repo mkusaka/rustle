@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 
+from gnu_linker import gnu_linker
 from unicorn import Uc, UC_ARCH_ARM64, UC_ARCH_X86, UC_ARCH_RISCV, UC_MODE_ARM, UC_MODE_64, UC_MODE_RISCV64
 from unicorn import arm64_const as arm, riscv_const as rv, x86_const as x86
 
@@ -69,8 +70,6 @@ def run(obj):
 
 
 def main(compiler, plugin):
-    root = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
-    lld, = (root / "lib/rustlib").glob("*/bin/rust-lld")
     for target in ("x86_64-unknown-fuchsia", "aarch64-unknown-fuchsia",
                    "riscv64gc-unknown-fuchsia", "riscv64-linux-android"):
         with tempfile.TemporaryDirectory() as tmp:
@@ -78,7 +77,7 @@ def main(compiler, plugin):
                             "--crate-type=rlib", "-Cpanic=abort", "-Awarnings", "--emit=obj",
                             "-Zcodegen-backend=" + plugin, "-Ztls-model=global-dynamic", "-o", "p.o", "-"],
                            input=SOURCE, cwd=tmp, check=True, timeout=90)
-            subprocess.run([lld, "-flavor", "gnu", "-shared", "-z", "defs", "-e", "address",
+            subprocess.run([gnu_linker(target), "-shared", "-z", "defs", "-e", "address",
                             "-o", "probe.so", "p.o"], cwd=tmp, check=True, timeout=60)
             run(Path(tmp, "probe.so").read_bytes())
             print(f"{target} resolved two signed TLS descriptor offsets")

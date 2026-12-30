@@ -2,12 +2,14 @@
 from itertools import product
 import os
 from pathlib import Path
-import re
 import runpy
 import subprocess
 import sys
 import tempfile
 
+from gnu_linker import gnu_linker
+from elftools.elf.elffile import ELFFile
+from elftools.elf.relocation import RelocationSection
 from unicorn import Uc, UC_ARCH_RISCV, UC_MODE_RISCV64
 from unicorn.riscv_const import (UC_RISCV_REG_RA, UC_RISCV_REG_PC, UC_RISCV_REG_SP, UC_RISCV_REG_S0,
                                  UC_RISCV_REG_A0, UC_RISCV_REG_FA0, UC_RISCV_REG_MSTATUS)
@@ -100,7 +102,7 @@ def fixture():
     return "\n".join(src).encode(), cases
 
 
-def compile_code(compiler, objdump, target, engine, source, *, linked=False):
+def compile_code(compiler, target, engine, source, *, linked=False):
     cmd = [compiler, "-Zcodegen-backend=" + engine, "--target", target, "-Cpanic=abort",
            "--crate-type=lib", "-O", "-Awarnings", "--emit=obj", "-o", "abi.o", "-"]
     if engine == "llvm":
@@ -114,43 +116,51 @@ def compile_code(compiler, objdump, target, engine, source, *, linked=False):
             # Keep local adapter relocations and the actual linked CLIF body.
             # An ELF link resolves the RV64 CALL_PLT pair and requires every
             # reference to have a definition in the probe.
-            subprocess.run([objdump.with_name("rust-lld"), "-flavor", "gnu", "-m", "elf64lriscv",
-                            "-Ttext=" + hex(CALLEE), "-e", "0", "abi.o", "-o", "abi.elf"],
-                           cwd=cwd, check=True, timeout=30)
-            subprocess.run([objdump.with_name("llvm-objcopy"), "-O", "binary", "-j", ".text",
-                            "abi.elf", "text.bin"], cwd=cwd, check=True, timeout=30)
-            text = (Path(cwd) / "text.bin").read_bytes()
-            if not 0 < len(text) < END - CALLEE:
-                raise AssertionError("invalid linked image size")
-            symbols = subprocess.check_output([objdump.with_name("llvm-nm"), "--defined-only",
-                                               "abi.elf"], cwd=cwd, text=True, timeout=30)
-            return {name: (text, int(addr, 16)) for addr, name in
-                    re.findall(r"^([a-f0-9]+) T (read_\w+)$", symbols, re.M)}
-        disassembly = subprocess.check_output(
-            [objdump, "-dr", "--show-all-symbols", "--disassemble-zeroes", "abi.o"],
-            cwd=cwd, text=True, timeout=30)
+            subprocess.run([gnu_linker(target), "-m", "elf64lriscv", "--no-relax", "-Ttext=" + hex(CALLEE),
+                            "-e", "0", "abi.o", "-o", "abi.elf"], cwd=cwd, check=True, timeout=30)
+        with Path(cwd, "abi.elf" if linked else "abi.o").open("rb") as stream:
+            return extract_code(ELFFile(stream), linked)
+
+
+def extract_code(elf, linked):
+    if elf["e_machine"] != "EM_RISCV" or elf.elfclass != 64 or not elf.little_endian:
+        raise AssertionError("expected a little-endian RV64 ELF")
+    text = elf.get_section_by_name(".text")
+    if linked:
+        if text["sh_addr"] != CALLEE or not 0 < text["sh_size"] < END - CALLEE:
+            raise AssertionError("invalid linked image bounds")
+        image = text.data()
+    # Every unlinked probe must be executable as-is. Reject relocation
+    # sites inside its symbol, including calls to an out-of-line helper.
+    fixups = {}
+    for section in elf.iter_sections():
+        if isinstance(section, RelocationSection):
+            fixups.setdefault(section["sh_info"], []).extend(r["r_offset"] for r in section.iter_relocations())
     code = {}
-    active = None
-    for line in disassembly.splitlines():
-        if line.startswith("Disassembly of section"):
-            active = None
+    for symbol in elf.get_section_by_name(".symtab").iter_symbols():
+        name = symbol.name
+        if not name.startswith(("read_", "send_")):
             continue
-        label = re.fullmatch(r"([0-9a-f]+) <((?:read|send)_\w+)>:", line)
-        if label:
-            address, name = label.groups()
-            if name in code:
-                raise AssertionError("duplicate probe symbol")
-            active = code[name] = bytearray()
-            start = int(address, 16)
-            continue
-        if active is None or not line.strip() or re.fullmatch(r"[0-9a-f]+ <[^>]+>:", line):
-            continue
-        word = re.match(r"\s*([0-9a-f]+):\s+([0-9a-f]{8}|[0-9a-f]{4})\s", line)
-        if not word or int(word[1], 16) != start + len(active):
-            raise AssertionError(f"relocation or noncontiguous code in {name}")
-        active.extend(int(word[2], 16).to_bytes(len(word[2]) // 2, "little"))
-    if not code or any(not 0 < len(body) < CALLEE - CALLER for body in code.values()):
-        raise AssertionError("invalid probe size")
+        if name in code:
+            raise AssertionError("duplicate probe symbol")
+        index = symbol["st_shndx"]
+        section = elf.get_section(index)
+        address, size = symbol["st_value"], symbol["st_size"]
+        offset = address - section["sh_addr"]
+        if not (section["sh_flags"] & 4 and 0 <= offset < offset + size <= section["sh_size"]):
+            raise AssertionError(f"invalid executable range for {name}")
+        if any(address <= site < address + size for site in fixups.get(index, ())):
+            raise AssertionError(f"unresolved relocation in {name}")
+        if linked:
+            if section.name != ".text":
+                raise AssertionError(f"{name} outside linked text")
+            code[name] = (image, address)
+        else:
+            if size >= CALLEE - CALLER:
+                raise AssertionError(f"oversized probe {name}")
+            code[name] = section.data()[offset:offset + size]
+    if not code:
+        raise AssertionError("empty probe object")
     return code
 
 
@@ -198,12 +208,10 @@ def execute(caller, callee, result, narrow):
 
 
 def main(compiler, plugin):
-    sysroot = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
-    objdump, = (sysroot / "lib/rustlib").glob("*/bin/llvm-objdump")
     source, cases = fixture()
     for target in ("riscv64gc-unknown-linux-gnu", "riscv64gc-unknown-linux-musl", "riscv64gc-unknown-none-elf"):
-        stock = compile_code(compiler, objdump, target, "llvm", source)
-        rustle = compile_code(compiler, objdump, target, plugin, source)
+        stock = compile_code(compiler, target, "llvm", source)
+        rustle = compile_code(compiler, target, plugin, source)
         for label, sender, receiver in (("control",stock,stock),("send", rustle, stock), ("receive", stock, rustle)):
             failed = []
             for send, recv, result, expected in cases:

@@ -347,7 +347,7 @@ construction can compile when the backend stores each lane as a scalar.
 Dense switches use comparisons to avoid inline jump tables.
 
 Run `python3 tools/test-aarch64-be.py "$root/bin/rustc" "$plugin"`
-with Unicorn and rust-lld. The probe runs mixed LLVM and Rustle caller
+with Unicorn and GNU ld.bfd. The probe runs mixed LLVM and Rustle caller
 and callee pairs in both directions and a Rustle-only pair. It reads
 the first two bytes of a static 64-bit integer, stores the prefix in
 a 32-bit output slot and updates the original through an external
@@ -985,6 +985,9 @@ python3 tools/test-cross-cargo.py "$root/bin/rustc" "$plugin" riscv64
 The three Unicorn ABI probes check 16-byte alignment at callee entry and restoration of
 the stack and frame pointer registers. They run both directions against
 LLVM on GNU, musl and bare-metal RV64GC with the LP64D calling convention.
+The probes use pyelftools for symbol ranges and relocation checks,
+and GNU ld.bfd to resolve calls from entry stubs. The LLVM backend
+supplies the comparison functions.
 
 Fixed calls cover floating-point register exhaustion, mixed integer and
 floating-point aggregates in both field orders, and stack alignment.
@@ -1440,21 +1443,21 @@ descriptor's size, alignment, writable storage and initializer relocation.
 On x86-64 Cygwin it checks the descriptor and runtime symbols. These
 checks do not exercise a platform loader or a target runtime.
 
-With Unicorn and the pinned rust-lld available, run
+With Unicorn and GNU ld.bfd for the tested architectures, run
 `python3 tools/test-aarch64-musl-tls.py "$root/bin/rustc" "$plugin"`
 and `python3 tools/test-riscv64-tls.py "$root/bin/rustc" "$plugin"`.
 Repeat with `--llvm-control` in place of the plugin. Static x86-64 and
 AArch64 musl links cover local-dynamic, initial-exec and local-exec.
 RV64 GNU and musl cover initial-exec and local-exec with relaxation
 disabled and a TLS offset above 4 KiB. Each image resolves a variable
-in two synthetic thread blocks. These tests depend on the LLVM linker
-and do not exercise native thread setup or a dynamic loader.
+in two synthetic thread blocks. These tests do not exercise native
+thread setup or a dynamic loader.
 
 For global-dynamic TLS descriptors on x86-64, AArch64 and RV64 Fuchsia
 and RV64 Android, run
 `python3 tools/test-elf-tlsdesc.py "$root/bin/rustc" "$plugin"`.
 Repeat with `--llvm-control`. The probe links a shared object with
-rust-lld and `-z defs`, then uses Unicorn to call a synthetic resolver
+GNU ld.bfd and `-z defs`, then uses Unicorn to call a synthetic resolver
 returning positive and negative offsets. The Android case explicitly
 selects native global-dynamic TLS and preserves the emulated default.
 

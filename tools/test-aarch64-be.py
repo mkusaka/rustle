@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 
+from gnu_linker import gnu_linker
 from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_BIG_ENDIAN, arm64_const as arm
 
 matrix = runpy.run_path(str(Path(__file__).with_name("target-matrix.py")))
@@ -222,8 +223,8 @@ def execute(image, strict):
 compiler = Path(sys.argv[1]).resolve(strict=True)
 flags = ([] if sys.argv[2] == "--llvm-control" else
          ["-Zcodegen-backend=" + str(Path(sys.argv[2]).resolve(strict=True))])
-libdir = subprocess.check_output([compiler, "--print", "target-libdir"], text=True).strip()
-lld = Path(libdir).parent / "bin/rust-lld"
+
+
 def check(level, relax, d):
     for os_name in ("linux-gnu", "linux-musl", "netbsd", "hermit", "none-softfloat"):
         strict = os_name in ("hermit", "none-softfloat")
@@ -237,7 +238,7 @@ def check(level, relax, d):
                                env=dict(os.environ, RUSTC_BOOTSTRAP="1"), input=source, cwd=d,
                                timeout=60, check=True)
         for a, b in (("llvm", "candidate"), ("candidate", "llvm"), ("candidate", "candidate")) if flags else (("llvm", "llvm"),):
-            subprocess.run([lld, "-flavor", "gnu", *relax, "-static", "--image-base=0x100000",
+            subprocess.run([gnu_linker(target), "-EB", *relax, "-static", "-Ttext-segment=0x100000",
                             "-e", "update", "caller" + a + ".o", "provider" + b + ".o", "-o", "app"],
                            cwd=d, check=True, timeout=30)
             execute((Path(d) / "app").read_bytes(), strict)

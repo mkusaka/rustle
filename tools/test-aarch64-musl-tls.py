@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 
+from gnu_linker import gnu_linker
 from unicorn import Uc, UC_ARCH_ARM64, UC_ARCH_X86, UC_MODE_ARM, UC_MODE_64
 from unicorn.arm64_const import UC_ARM64_REG_LR, UC_ARM64_REG_PC, UC_ARM64_REG_SP, UC_ARM64_REG_X0, UC_ARM64_REG_TPIDR_EL0
 from unicorn.x86_const import UC_X86_REG_RAX, UC_X86_REG_RIP, UC_X86_REG_RSP, UC_X86_REG_FS_BASE
@@ -49,8 +50,6 @@ def run(obj):
 
 
 def main(compiler, plugin):
-    root = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
-    lld, = (root / "lib/rustlib").glob("*/bin/rust-lld")
     for target in ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"):
         for model in ("local-dynamic", "initial-exec", "local-exec"):
             with tempfile.TemporaryDirectory() as tmp:
@@ -58,7 +57,7 @@ def main(compiler, plugin):
                                 "--crate-type=rlib", "-Cpanic=abort", "-Awarnings", "--emit=obj",
                                 "-Zcodegen-backend=" + plugin, "-Ztls-model=" + model, "-o", "p.o", "-"],
                                input=SOURCE, cwd=tmp, check=True, timeout=90)
-                subprocess.run([lld, "-flavor", "gnu", "-static", "-e", "address", "-o", "probe", "p.o"],
+                subprocess.run([gnu_linker(target), "-static", "-e", "address", "-o", "probe", "p.o"],
                                cwd=tmp, check=True, timeout=60)
                 run(Path(tmp, "probe").read_bytes())
                 print(f"{target} {model} resolved two TLS blocks")

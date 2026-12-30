@@ -2,7 +2,6 @@
 from itertools import product
 from pathlib import Path
 import runpy
-import subprocess
 import sys
 
 rv = runpy.run_path(str(Path(__file__).with_name("test-riscv64-abi.py")))
@@ -64,14 +63,12 @@ def fixture():
 
 
 def main(compiler, plugin):
-    sysroot = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
-    objdump, = (sysroot / "lib/rustlib").glob("*/bin/llvm-objdump")
     senders, receivers, cases = fixture()
     for target in ("riscv64gc-unknown-linux-gnu", "riscv64gc-unknown-linux-musl", "riscv64gc-unknown-none-elf"):
-        stock = rv["compile_code"](compiler, objdump, target, "llvm", receivers)
-        rustle = rv["compile_code"](compiler, objdump, target, plugin, receivers, linked=True)
-        llvm_send = rv["compile_code"](compiler, objdump, target, "llvm", senders)
-        rustle_send = rv["compile_code"](compiler, objdump, target, plugin, senders)
+        stock = rv["compile_code"](compiler, target, "llvm", receivers)
+        rustle = rv["compile_code"](compiler, target, plugin, receivers, linked=True)
+        llvm_send = rv["compile_code"](compiler, target, "llvm", senders)
+        rustle_send = rv["compile_code"](compiler, target, plugin, senders)
         for label, caller, callee in (("control", llvm_send, stock), ("send", rustle_send, stock),
                                       ("receive", llvm_send, rustle)):
             for send, recv, result, expected in cases:

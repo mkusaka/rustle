@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 
+from gnu_linker import gnu_linker
 from unicorn import Uc, UC_ARCH_RISCV, UC_MODE_RISCV64
 from unicorn.riscv_const import UC_RISCV_REG_A0, UC_RISCV_REG_TP, UC_RISCV_REG_RA, UC_RISCV_REG_PC, UC_RISCV_REG_SP
 
@@ -48,8 +49,6 @@ def run(obj):
 
 
 def main(compiler, plugin):
-    root = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
-    lld, = (root / "lib/rustlib").glob("*/bin/rust-lld")
     for target in ("riscv64gc-unknown-linux-gnu", "riscv64gc-unknown-linux-musl"):
         cmd = [compiler, "-Zthreads=1", "-Ccodegen-units=1", "--target", target,
                "--crate-type=rlib", "-Cpanic=abort", "-Awarnings", "--emit=obj",
@@ -60,7 +59,7 @@ def main(compiler, plugin):
             for model in ("initial-exec", "local-exec"):
                 subprocess.run([*cmd, "-Ztls-model=" + model, "-o", "p.o", "-"],
                                input=SOURCE, cwd=tmp, check=True, timeout=90)
-                subprocess.run([lld, "-flavor", "gnu", "-static", "--no-relax", "-e", "address",
+                subprocess.run([gnu_linker(target), "-static", "--no-relax", "-e", "address",
                                 "-o", "probe", "pad.o", "p.o"], cwd=tmp, check=True, timeout=60)
                 run(Path(tmp, "probe").read_bytes())
                 print(f"{target} {model} resolved two TLS blocks")
