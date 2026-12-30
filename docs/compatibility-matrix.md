@@ -374,6 +374,7 @@ python3 tools/test-aarch64-varargs.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-valist.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-wide.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-quad.py "$root/bin/rustc" "$plugin"
+python3 tools/test-aarch64-va-half.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-hfa.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-hfa-cross.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-va-forward.py "$root/bin/rustc" "$plugin"
@@ -409,6 +410,12 @@ i32, u64 and f64 values across register and stack boundaries. The wide
 probe adds 396 argument layouts for integer records, indirect records
 and 128-bit integers, with 924 mixed-compiler round trips and 462
 controls. Reading aggregates directly through va_arg remains untested.
+
+On macOS and the iOS simulator the half-precision probe checks named
+`f16` and bfloat16 arguments on either side of the eight-register limit.
+It follows them with two doubles and an intervening integer through
+`va_arg`. Each target runs 128 mixed-compiler calls and 64 LLVM controls.
+Unnamed half-precision arguments remain unsupported on Darwin.
 
 The quad-precision probe uses eleven AArch64 targets. It checks
 named f16, f64 and f128 arguments followed by variadic values, including

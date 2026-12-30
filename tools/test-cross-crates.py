@@ -35,6 +35,8 @@ NON_X86_COUNTS = {
 }
 # Longer builds require an explicit --package.
 OPTIONAL = {
+    "num-traits-0.2.19": (
+        "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841", 67, 0),
     "wasmtime-internal-core-50.0.0": (
         "83d4ac46034b149aed44335595402503094a04e3b70d0cff8c169d83437318b8", 104, 2),
 }
@@ -42,6 +44,8 @@ CASES = {**{name: (*data, 0) for name, data in PACKAGES.items()}, **HOST_PACKAGE
 
 
 def counts(name, arch):
+    if arch == "aarch64" and name == "num-traits-0.2.19":
+        return CASES[name][1:]
     if arch == "x86_64" or name in PACKAGES:
         return CASES[name][1:]
     if arch in ("aarch64", "s390x", "riscv64") and name in NON_X86_COUNTS:
@@ -89,6 +93,9 @@ def compare(name, arch, plugin, cli, backend):
             target_dir = str(Path(tmp) / "target")
             child = dict(env, CARGO_TARGET_DIR=target_dir, CARGO_BUILD_BUILD_DIR=target_dir)
             args = ["test", "--offline", "--target", target]
+            if name == "num-traits-0.2.19":
+                # Keep the numerical comparison separate from the many doctest binaries.
+                args.extend(["--lib", "--tests"])
             if Path("Cargo.lock") in before:
                 args.append("--locked")
             if engine == "llvm":

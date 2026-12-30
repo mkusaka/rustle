@@ -523,6 +523,7 @@ fn allowed(text: &str) -> bool {
         }
         _ if directory(text)
             || build_assignment(text, "dep-info-basedir")
+            || build_assignment(text, "artifact-dir")
             || dependency_path(&key) =>
         {
             quoted.is_some_and(|path| {
@@ -541,6 +542,7 @@ fn allowed(text: &str) -> bool {
                     .is_some_and(|linker| crate::matches_linker(value, linker))
             }
         }),
+        ["build", "warnings"] => matches!(quoted, Some("warn" | "allow" | "deny")),
         ["build", "jobs"] => {
             value.parse::<i32>().is_ok_and(|n| n != 0) || quoted == Some("default")
         }
@@ -724,7 +726,10 @@ fn collect_settings(
             toml::Value::String(path)
                 if matches!(
                     name.as_str(),
-                    "build.target-dir" | "build.build-dir" | "build.dep-info-basedir"
+                    "build.target-dir"
+                        | "build.build-dir"
+                        | "build.dep-info-basedir"
+                        | "build.artifact-dir"
                 ) || dependency_path(&name.split('.').collect::<Vec<_>>()) =>
             {
                 // Cargo expands absolute roots after selecting the workspace.
@@ -1321,6 +1326,10 @@ mod tests {
     fn scalar_values_only() {
         for value in [
             "build.target-dir='output dir'",
+            "build.artifact-dir='exports'",
+            "build.warnings='warn'",
+            "build.warnings='allow'",
+            "build.warnings='deny'",
             "build.dep-info-basedir='.'",
             "'build' . dep-info-basedir='project dir'",
             r#"'build' . "target-dir" = 'output dir'"#,
@@ -1526,6 +1535,11 @@ mod tests {
             "build.target=['x86_64-unknown-linux-gnu','other']",
             "build.target=['x86_64-unknown-linux-gnu']\nbuild.rustc='other'",
             "build.build-dir=''",
+            "build.artifact-dir=''",
+            "build.artifact-dir=['exports']",
+            "build.artifact-dir='exports'\nbuild.rustc='other'",
+            "build.warnings='error'",
+            "build.warnings=true",
             "build.dep-info-basedir=''",
             "build.dep-info-basedir=['.']",
             "build.build-dir='x'\nbuild.rustc='other'",

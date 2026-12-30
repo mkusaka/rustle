@@ -570,6 +570,13 @@ To produce Cargo's experimental SBOM precursor alongside a binary, use
 can instead set both `unstable.sbom=true` and `build.sbom=true`. Cargo exposes
 the precursor path to the crate through `env!("CARGO_SBOM_PATH")`.
 
+To copy final artifacts out of the isolated cache, use
+`cargo rustle build -Zunstable-options --config 'build.artifact-dir="dist"'`.
+The pinned Cargo requires `-Zunstable-options` for this setting.
+In a config file, the export path follows the same file-relative rules as
+`build.target-dir`. Use `build.warnings="deny"` to fail on compiler warnings,
+`"allow"` to hide them or `"warn"` for normal reporting.
+
 Set `--config 'build.dep-info-basedir="."'` to make paths under the current
 directory relative in Cargo's Makefile-style `.d` files. In a TOML file,
 relative values follow Cargo's normal config-file base. The setting reaches

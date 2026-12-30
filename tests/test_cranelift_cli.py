@@ -30,6 +30,15 @@ class WorkspaceSelection(unittest.TestCase):
         self.assertFalse(allowed("build.analysis.enabled=1"))
         self.assertFalse(allowed("build.analysis.path=\"out\""))
 
+    def test_build_exports_and_warnings(self):
+        allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
+        for text in ("build.artifact-dir='export dir'", "build.warnings='allow'",
+                     "build.warnings='warn'", "build.warnings='deny'"):
+            self.assertTrue(allowed(text))
+        for text in ("build.artifact-dir=''", "build.artifact-dir=['out']", "build.warnings=true",
+                     "build.warnings='error'", "build.artifact-dir='out'\nbuild.rustc='other'"):
+            self.assertFalse(allowed(text))
+
     def test_directory_and_terminal_overrides(self):
         allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
         for text in ("'build' . 'target-dir' = 'here'", "term.color='never'", "term.quiet=true",
@@ -2006,6 +2015,26 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                     self.invoke("doc", "--no-deps", "--lib", *args, RUSTLE_PYTHON=item)
                     page, = out.rglob("fn.widget.html")
                     self.assertIn(stamp, page.read_text())
+
+    def test_export_artifacts_and_deny_warnings(self):
+        self.require_clif()
+        config = self.root / "ci/nested/build.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text('[build]\nartifact-dir="export dir"\nwarnings="allow"\n')
+        (self.root / "src/main.rs").write_text("fn main() { let unused = 42; }")
+        for item, args, destination in (
+                ("0", ["--config", str(config)], "ci/export dir"),
+                ("1", ["--config=build.artifact-dir='dist'", "--config=build.warnings='allow'"], "dist")):
+            with self.subTest(python=item):
+                out = self.root / ("cache-" + item)
+                built = self.invoke("build", "-Zunstable-options", "--target-dir", str(out),
+                                    *args, RUSTLE_PYTHON=item)
+                self.assertNotIn("unused variable", built.stderr)
+                binary, = (out / "rustle").glob("*/**/debug/clif_app")
+                self.assertEqual((self.root / destination / "clif_app").read_bytes(), binary.read_bytes())
+                denied = self.invoke("check", "--config=build.warnings='deny'", ok=False, RUSTLE_PYTHON=item)
+                self.assertIn("warnings are denied by", denied.stderr)
+                self.assertIn("build.warnings", denied.stderr)
 
     def test_dep_info_relative_to_config_base(self):
         self.require_clif()

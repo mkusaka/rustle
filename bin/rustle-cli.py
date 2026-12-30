@@ -485,7 +485,8 @@ def inline_config_allowed(text, *, targets_only=False):
         return bool(quoted and re.fullmatch(r"https?://[A-Za-z0-9][A-Za-z0-9._:/%~{}-]*", quoted))
     if re.fullmatch(r"source\.[A-Za-z0-9_-]+\.replace-with", key):
         return bool(quoted and re.fullmatch(r"[A-Za-z0-9_-]+", quoted))
-    if directory_assignment(text) or build_assignment(text, "dep-info-basedir") or dependency_path(key):
+    if (directory_assignment(text) or build_assignment(text, "dep-info-basedir")
+            or build_assignment(text, "artifact-dir") or dependency_path(key)):
         return bool(quoted) and not any(char in quoted for char in "\n\r\\'\"")
     if target_assignment(text):
         items = inline_targets(value)
@@ -495,6 +496,8 @@ def inline_config_allowed(text, *, targets_only=False):
     for target, linker in CROSS_LINKERS.items():
         if key == f"target.{target}.linker":
             return matches_linker(quoted, linker)
+    if key == "build.warnings":
+        return quoted in ("warn", "allow", "deny")
     if key == "build.jobs":
         return quoted == "default" or (number is not None and -(2**31) <= number < 2**31 and number != 0)
     if key.startswith("env."):
@@ -627,7 +630,8 @@ def config_settings(table, base, prefix=""):
         elif isinstance(item, dict):
             yield from config_settings(item, base, name)
             continue
-        elif name in ("build.target-dir", "build.build-dir", "build.dep-info-basedir") or dependency_path(name):
+        elif (name in ("build.target-dir", "build.build-dir", "build.dep-info-basedir", "build.artifact-dir")
+              or dependency_path(name)):
             if not isinstance(item, str) or not item:
                 raise Error("unsupported inline --config file setting")
             # Cargo resolves these roots from the selected workspace or Cargo home.

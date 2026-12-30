@@ -169,6 +169,7 @@ fn rustle_aarch64_va_layout(fx: &FunctionCx<'_, '_, '_>) -> (usize, usize, i64) 
             }
             let bank = match ty {
                 types::F32 | types::F64 => &mut fp,
+                types::F16 if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => &mut fp,
                 types::F16 | types::F128 if !fx.tcx.sess.target.is_like_darwin => &mut fp,
                 types::I8 | types::I16 | types::I32 | types::I64 => &mut gp,
                 _ => fx.tcx.dcx().span_fatal(fx.mir.span, "unsupported AArch64 variadic fixed type"),

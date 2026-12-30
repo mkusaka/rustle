@@ -514,6 +514,18 @@ done
 Expect 19 passing and five ignored cases per compiler. The eight x86 SIMD
 tests ignored in the x86-64 ppv-lite86 run are absent on these three targets.
 
+### Numeric conversions on AArch64 and x86-64
+
+Cache `num-traits@0.2.19` with `cargo info` and fetch dependencies from
+the unpacked crate for the selected target. Compare the 67 unit and
+integration tests of arithmetic operations, casts and numeric bounds.
+This optional comparison uses `--lib --tests` and excludes doctests.
+
+```bash
+python3 tools/test-cross-crates.py "$RUSTLE_CLIF_BACKEND" aarch64 --package num-traits-0.2.19
+python3 tools/test-cross-crates.py "$RUSTLE_CLIF_BACKEND" x86_64 --package num-traits-0.2.19
+```
+
 ### Additional x86-64 Linux coverage
 
 With the pinned nightly, debug CLI, Rustle backend and Cranelift plugin,
