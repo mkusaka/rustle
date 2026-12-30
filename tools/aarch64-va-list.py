@@ -158,6 +158,7 @@ fn rustle_va_supported<'tcx>(
     if tcx.sess.target.is_like_windows && x64_lanes(tcx, arg) == Some(3) {
         return fixed;
     }
+    let apple_unnamed = !fixed && tcx.sess.target.is_like_darwin;
     let allow_vector = fixed || aarch64_linux_varargs(tcx);
     let allow_wide = allow_vector && !tcx.sess.target.is_like_windows;
     match arg.mode {
@@ -182,7 +183,7 @@ fn rustle_va_supported<'tcx>(
             }
             let vector = ty.is_vector() || (tcx.sess.target.is_like_windows
                 && matches!(arg.layout.backend_repr, BackendRepr::SimdVector { .. }));
-            !vector || (allow_vector
+            !vector || ((allow_vector || apple_unnamed)
                 && (matches!(ty.bytes(), 8 | 16)
                     || (fixed && matches!(ty, types::F32 | types::F16X2)))
                 && arg.layout.size.bytes() == u64::from(ty.bytes())
@@ -193,6 +194,7 @@ fn rustle_va_supported<'tcx>(
         PassMode::Cast { .. } | PassMode::Indirect { .. } => {
             let params = arg.get_abi_param(tcx);
             (params.len() <= 2 && params.iter().all(|p| p.value_type.is_int()))
+                || (apple_unnamed && aarch64_darwin_record(tcx, arg, &params))
                 || (allow_vector && matches!(arg.mode, PassMode::Cast { .. })
                     && (aarch64_quad_hfa(tcx, arg, &params, fixed) || aarch64_hva(tcx, arg, &params, fixed)))
                 || (matches!(arg.mode, PassMode::Cast { .. })

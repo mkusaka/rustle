@@ -570,8 +570,18 @@ position of subsequent arguments. The same five targets each run
 576 mixed calls and 288 controls for named records of 64- or 128-bit
 vectors. The scalar prefix tests spilling the vector record as a unit.
 The variadic receivers read a double and an integer with `va_arg`.
-Darwin still rejects unnamed vector and quad records.
 These probes execute under emulation.
+
+On Darwin, senders also support unnamed 64- and 128-bit short vectors
+and naturally aligned records of two to four short vectors or quads.
+A standalone 128-bit vector takes a 16-byte-aligned stack slot, while
+an unnamed homogeneous record starts at the next 8-byte word. An
+unnamed record with one to four binary16 members occupies one word,
+with only the low bits corresponding to actual fields checked. The
+[Darwin vector probe](../tools/test-aarch64-va-vector.py) reads
+760 incoming stack words per backend on both macOS and the iOS
+simulator. It uses a machine-code receiver because the pinned
+`va_arg` intrinsic accepts scalar types only.
 
 The variadic SIMD probe checks named 64- and 128-bit vectors on
 GNU/Linux, musl Linux, FreeBSD, macOS and the iOS simulator. It reads

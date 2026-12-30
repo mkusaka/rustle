@@ -42,8 +42,8 @@ path.write_text(head + """
                         || (windows && rustle_windows_simd_slot(p.value_type))
                         // Darwin passes an unnamed quad in an aligned
                         // integer stack slot, like an unnamed u128.
-                        || (apple && (p.value_type == types::F128 || (i < fixed_arg_count
-                            && (p.value_type == types::F16 || p.value_type.is_vector())))
+                        || (apple && (p.value_type == types::F128 || p.value_type.is_vector()
+                            || (i < fixed_arg_count && p.value_type == types::F16))
                             && crate::rustle_aarch64_fp_abi(fx.tcx.sess))
                         // rustle_va_supported already checked that vector
                         // carriers come from a supported short vector or HVA.
@@ -57,8 +57,13 @@ path.write_text(head + """
                 for (i, param) in abi_params.iter_mut().enumerate() {
                     let unnamed = i >= fixed_arg_count;
                     let ty = param.value_type;
-                    if apple && unnamed && ty.is_float() {
-                        let bits = ty.as_int();
+                    if apple && unnamed && (ty.is_float() || ty.is_vector()) {
+                        let bits = match ty.bytes() {
+                            4 => types::I32,
+                            8 => types::I64,
+                            16 => types::I128,
+                            _ => unreachable!("unsupported Darwin variadic carrier"),
+                        };
                         call_args[i] = codegen_bitcast(fx, bits, call_args[i]);
                         *param = AbiParam::new(bits);
                     }

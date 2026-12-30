@@ -116,7 +116,8 @@ def check_unnamed(compiler, plugin, target):
     else:
         kinds = ("Vector", "Record", "Quad", "AlignedPair", "AlignedVectors")
     if target.startswith("aarch64-apple-"):
-        kinds += ("QuadLane",)
+        kinds = ("QuadLane", "AlignedPair", "AlignedVectors", "PackedQuad", "PackedHV",
+                 "BFloatPair", "BFloatArray", "NestedBFloat", "NestedPairs")
     for ty in kinds:
         src = b"#![feature(repr_simd, simd_ffi, f128)]\n" + mixed["SOURCE"] + f"""
 #[repr(simd)] pub struct Vector([u32; 4]);

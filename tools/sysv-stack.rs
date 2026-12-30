@@ -8,6 +8,7 @@ enum RustleStackFix {
     FloatBits(Type),
     SkipV,
     PackF32,
+    DarwinWideMember,
     PackF16(usize),
     StackWord(Type),
     ZShort,
@@ -301,6 +302,10 @@ fn rustle_stack_signature<'tcx>(
                 params[index] = AbiParam::new(types::F64);
                 params.drain(index + 1..index + count);
             }
+            RustleStackFix::DarwinWideMember => {
+                params[index] = AbiParam::new(types::I64);
+                params.insert(index + 1, AbiParam::new(types::I64));
+            }
             RustleStackFix::PackF32 => {
                 params[index] = AbiParam::new(types::F64);
                 params.remove(index + 1);
@@ -357,6 +362,12 @@ fn rustle_stack_args<'tcx>(
                     field.store(fx, value, MemFlagsData::trusted());
                 }
                 args.insert(index, slot.load(fx, types::F64, MemFlagsData::trusted()));
+            }
+            RustleStackFix::DarwinWideMember => {
+                let bits = codegen_bitcast(fx, types::I128, args[index]);
+                let (lo, hi) = fx.bcx.ins().isplit(bits);
+                args[index] = lo;
+                args.insert(index + 1, hi);
             }
             RustleStackFix::PackF32 => {
                 let lo = codegen_bitcast(fx, types::I32, args[index]);
@@ -517,7 +528,7 @@ fn aarch64_half_hfa<'tcx>(
     }
     // A half register can also carry bfloat16. Check every leaf of
     // nested records instead of inferring binary16 from the ABI class.
-    if !aarch64_linux_varargs(tcx) {
+    if !aarch64_linux_varargs(tcx) && !tcx.sess.target.is_like_darwin {
         return false;
     }
     let cx = FullyMonomorphizedLayoutCx(tcx);
@@ -607,6 +618,17 @@ fn aarch64_linux_varargs(tcx: TyCtxt<'_>) -> bool {
         "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl")
 }
 
+// Restrict unnamed Darwin records to natural homogeneous layouts.
+fn aarch64_darwin_record<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    arg: &rustc_target::callconv::ArgAbi<'tcx, Ty<'tcx>>,
+    params: &[AbiParam],
+) -> bool {
+    matches!(arg.mode, PassMode::Cast { .. }) && (2..=4).contains(&params.len())
+        && arg.layout.align.bytes() == u64::from(params[0].value_type.bytes())
+        && (aarch64_quad_hfa(tcx, arg, params, false) || aarch64_hva(tcx, arg, params, false))
+}
+
 fn aarch64_hfa_fixes<'tcx>(
     tcx: TyCtxt<'tcx>,
     abi: &FnAbi<'tcx, Ty<'tcx>>,
@@ -639,6 +661,16 @@ fn aarch64_hfa_fixes<'tcx>(
         // are still free. No FP register fillers are needed here.
         let apple_unnamed = tcx.sess.target.is_like_darwin && abi.c_variadic
             && ordinal >= abi.fixed_count as usize;
+        // Darwin aligns an unnamed quad or 128-bit vector to 16 bytes,
+        // but a homogeneous record of these starts at the next 8-byte
+        // stack word. Two integer slots per member preserve that offset.
+        if apple_unnamed && aarch64_darwin_record(tcx, arg, &params)
+            && params[0].value_type.bytes() == 16
+        {
+            for i in 0..n {
+                fixes.push((index + i, RustleStackFix::DarwinWideMember));
+            }
+        }
         let spill = hfa && fp + n > 8;
         if spill && !apple_unnamed {
             // Stage C: exhaust the SIMD argument bank before the first
@@ -651,9 +683,12 @@ fn aarch64_hfa_fixes<'tcx>(
             fp += params.iter().filter(|p| p.value_type.is_float() || p.value_type.is_vector()).count();
             fp = fp.min(8);
         }
-        // On ELF and Windows, the entire half-precision HFA fits in one
-        // eight-byte slot. On Darwin, CLIF already packs adjacent halves.
-        if spill && half && n > 1 && !tcx.sess.target.is_like_darwin {
+        // Darwin packs adjacent named halves, but an unnamed half
+        // record occupies a single eight-byte stack slot regardless
+        // of the number of available SIMD registers.
+        if half && ((apple_unnamed && matches!(arg.mode, PassMode::Cast { .. }))
+            || (spill && n > 1 && !tcx.sess.target.is_like_darwin))
+        {
             fixes.push((index, RustleStackFix::PackF16(n)));
         }
         // Non-Apple CLIF rounds each scalar spill up to 8 bytes.
