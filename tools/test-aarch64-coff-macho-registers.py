@@ -66,8 +66,6 @@ def check_spills(code, target, model):
 
 
 def main(compiler, plugin):
-    sysroot = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
-    objdump, = (sysroot / "lib/rustlib").glob("*/bin/llvm-objdump")
     source = fixture()
     targets = (
         "aarch64-apple-darwin", "aarch64-apple-ios", "aarch64-apple-ios-sim",
@@ -82,7 +80,7 @@ def main(compiler, plugin):
                                            "--print=cfg"], text=True, timeout=60)
             assert "target_has_reliable_f16b" in cfg.splitlines()
             for level in (0, 3):
-                bodies = mixed["compile_code"](compiler, objdump, target, backend, source,
+                bodies = mixed["compile_code"](compiler, target, backend, source,
                                                f"-Copt-level={level}", "--edition=2024")
                 code = {key.removeprefix("read_"): bytes(value) for key, value in bodies.items()}
                 # Apple M1 code can use half-precision FMOV for a narrow vector.

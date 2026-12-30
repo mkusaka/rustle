@@ -2,7 +2,6 @@
 from itertools import product
 from pathlib import Path
 import runpy
-import subprocess
 import sys
 
 h = runpy.run_path(str(Path(__file__).with_name("test-aarch64-valist.py")))
@@ -158,8 +157,6 @@ pub unsafe extern "C" fn read({sig}, mut ap: ...) -> u64 {{ unsafe {{ va_arg(&mu
 
 
 def main(compiler, plugin):
-    root = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
-    objdump, = (root / "lib/rustlib").glob("*/bin/llvm-objdump")
     targets = (
         "aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl", "aarch64-unknown-freebsd",
         "aarch64-apple-darwin", "aarch64-apple-ios-sim",
@@ -171,8 +168,8 @@ def main(compiler, plugin):
             check_windows(compiler, plugin, target)
         source, cases = vectors(windows)
         flag = f"-Copt-level={level}"
-        stock = mixed["compile_code"](compiler, objdump, target, "llvm", source, flag)
-        rustle = mixed["compile_code"](compiler, objdump, target, plugin, source, flag)
+        stock = mixed["compile_code"](compiler, target, "llvm", source, flag)
+        rustle = mixed["compile_code"](compiler, target, plugin, source, flag)
         for label, sender, receiver in (
             ("control", stock, stock), ("send", rustle, stock), ("receive", stock, rustle),
         ):

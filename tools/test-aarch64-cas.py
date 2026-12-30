@@ -1,7 +1,6 @@
 """Run a standalone CAS16 function from ELF, Mach-O and COFF objects."""
 from pathlib import Path
 import runpy
-import subprocess
 import sys
 
 from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM
@@ -51,15 +50,13 @@ def execute(code, initial, expected, replacement, lse):
 
 
 def main(compiler, plugin):
-    sysroot = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
-    objdump, = (sysroot / "lib/rustlib").glob("*/bin/llvm-objdump")
     initial = 0xfedcba98765432100123456789abcdef
     replacement = initial ^ ((1 << 128) - 1)
     for target in mixed["TARGETS"]:
         for engine in ("llvm", plugin):
             for lse in (False, True):
                 feature = "+lse" if lse else "-lse"
-                code = mixed["compile_code"](compiler, objdump, target, engine, SOURCE,
+                code = mixed["compile_code"](compiler, target, engine, SOURCE,
                                              f"-Ctarget-feature={feature},-outline-atomics")["read_cas"]
                 if engine == plugin:
                     # Pinned register pairs for CASPAL or the fallback LDAXP.

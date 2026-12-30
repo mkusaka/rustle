@@ -3,7 +3,6 @@ from itertools import product
 from pathlib import Path
 import runpy
 import struct
-import subprocess
 import sys
 
 mixed = runpy.run_path(str(Path(__file__).with_name("test-aarch64-mixed.py")))
@@ -73,12 +72,10 @@ impl Copy for f16 {}
 
 
 def main(compiler, plugin):
-    root = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
-    objdump, = (root / "lib/rustlib").glob("*/bin/llvm-objdump")
     source, cases = fixture()
     for target in ("aarch64-apple-darwin", "aarch64-apple-ios-sim"):
         for engine in ("llvm", plugin):
-            senders = mixed["compile_code"](compiler, objdump, target, engine, source)
+            senders = mixed["compile_code"](compiler, target, engine, source)
             for name, arg, offset, code, expected, mask in cases:
                 value = mixed["execute"](senders[name], code, VALUES, "u64") & mask
                 if value != expected:

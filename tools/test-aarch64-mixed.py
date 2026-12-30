@@ -1,8 +1,7 @@
-"""Run mixed-bank C ABI probes with Unicorn and the pinned llvm-tools component."""
+"""Run mixed-bank C ABI probes with Unicorn and native object files."""
 from itertools import product
 import os
 from pathlib import Path
-import re
 import runpy
 import subprocess
 import sys
@@ -11,6 +10,8 @@ import tempfile
 from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM
 from unicorn.arm64_const import (UC_ARM64_REG_LR, UC_ARM64_REG_PC, UC_ARM64_REG_Q0,
                                 UC_ARM64_REG_SP, UC_ARM64_REG_X0)
+
+probe_code = runpy.run_path(str(Path(__file__).with_name("aarch64_probe.py")))["probe_code"]
 
 SOURCE = runpy.run_path(str(Path(__file__).with_name("target-matrix.py")))["SOURCE"]
 TARGETS = ("aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "aarch64-pc-windows-msvc")
@@ -55,7 +56,7 @@ def fixture():
     return "\n".join(src).encode(), cases
 
 
-def compile_code(compiler, objdump, target, engine, source, *flags):
+def compile_code(compiler, target, engine, source, *flags):
     cmd = [compiler, "-Zcodegen-backend=" + engine, "--target", target, "-Cpanic=abort",
            "--crate-type=lib", "-O", "-Awarnings", "--emit=obj", *flags, "-o", "mixed.o", "-"]
     if engine == "llvm":
@@ -65,34 +66,7 @@ def compile_code(compiler, objdump, target, engine, source, *flags):
                                 env=dict(os.environ, RUSTC_BOOTSTRAP="1"))
         if result.returncode:
             raise RuntimeError(f"mixed-bank compilation failed for {target}")
-        disassembly = subprocess.check_output(
-            [objdump, "-dr", "--show-all-symbols", "--disassemble-zeroes", "mixed.o"],
-            cwd=cwd, text=True, timeout=30)
-    # Only relocation-free executable sections and fixed-width A64 words.
-    # Mach-O can place a local section label at the first function address.
-    code = {}
-    active = None
-    for line in disassembly.splitlines():
-        if line.startswith("Disassembly of section"):
-            active = None
-            continue
-        label = re.fullmatch(r"([0-9a-f]+) <_?((?:read|send)_\w+)>:", line)
-        if label:
-            address, name = label.groups()
-            if name in code:
-                raise AssertionError("duplicate probe symbol")
-            active = code[name] = bytearray()
-            start = int(address, 16)
-            continue
-        if active is None or not line.strip() or re.fullmatch(r"[0-9a-f]+ <[^>]+>:", line):
-            continue
-        word = re.match(r"\s*([0-9a-f]+):\s+([0-9a-f]{8})\s", line)
-        if not word or int(word[1], 16) != start + len(active):
-            raise AssertionError(f"relocation or noncontiguous code in {name}")
-        active.extend(int(word[2], 16).to_bytes(4, "little"))
-    if not code or any(not 0 < len(body) < CALLEE - CALLER for body in code.values()):
-        raise AssertionError("invalid probe size")
-    return code
+        return probe_code(Path(cwd, "mixed.o").read_bytes(), CALLEE - CALLER)
 
 
 def execute(caller, callee, values, result):
@@ -118,12 +92,10 @@ def execute(caller, callee, values, result):
 
 
 def main(compiler, plugin):
-    sysroot = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
-    objdump, = (sysroot / "lib/rustlib").glob("*/bin/llvm-objdump")
     source, cases = fixture()
     for target in TARGETS:
-        stock = compile_code(compiler, objdump, target, "llvm", source)
-        rustle = compile_code(compiler, objdump, target, plugin, source)
+        stock = compile_code(compiler, target, "llvm", source)
+        rustle = compile_code(compiler, target, plugin, source)
         for label, sender, receiver in (("send", rustle, stock), ("receive", stock, rustle)):
             for send, recv, values, result, expected in cases:
                 if execute(sender[send], receiver[recv], values, result) != expected:

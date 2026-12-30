@@ -2,7 +2,6 @@
 from itertools import product
 from pathlib import Path
 import runpy
-import subprocess
 import sys
 
 from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM
@@ -70,12 +69,10 @@ def snapshot(body, target, types, fixed):
 
 
 def main(compiler, plugin):
-    sysroot = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
-    objdump, = (sysroot / "lib/rustlib").glob("*/bin/llvm-objdump")
     source, cases = fixture()
     for target in mixed["TARGETS"]:
         for mode in ("llvm", plugin):
-            code = mixed["compile_code"](compiler, objdump, target, mode, source)
+            code = mixed["compile_code"](compiler, target, mode, source)
             for key, types, fixed in cases:
                 actual = snapshot(code[key], target, types, fixed)
                 expected = [{"i32": 0xabcd8765, "u64": VALUE, "f64": BITS}[ty] for ty in types]

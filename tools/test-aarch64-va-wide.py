@@ -2,7 +2,6 @@
 from itertools import product
 from pathlib import Path
 import runpy
-import subprocess
 import sys
 
 from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM
@@ -113,13 +112,11 @@ def check_calls(stock, rustle, target, key, ty, count, fixed):
 
 
 def main(compiler, plugin):
-    sysroot = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
-    objdump, = (sysroot / "lib/rustlib").glob("*/bin/llvm-objdump")
     for target in mixed["TARGETS"]:
         apple = "apple" in target
         source, cases = fixture()
-        stock = mixed["compile_code"](compiler, objdump, target, "llvm", source)
-        rustle = mixed["compile_code"](compiler, objdump, target, plugin, source)
+        stock = mixed["compile_code"](compiler, target, "llvm", source)
+        rustle = mixed["compile_code"](compiler, target, plugin, source)
         n = 0
         for key, ty, count, fixed in cases:
             check_calls(stock, rustle, target, key, ty, count, fixed)

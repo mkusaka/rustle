@@ -3,7 +3,6 @@ from itertools import product
 from pathlib import Path
 import runpy
 import struct
-import subprocess
 import sys
 
 from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM
@@ -69,14 +68,12 @@ def execute(caller, callee):
 
 
 def main(compiler, plugin):
-    sysroot = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
-    objdump, = (sysroot / "lib/rustlib").glob("*/bin/llvm-objdump")
     for target in mixed["TARGETS"]:
         passed = 0
         for aligned in (False, True):
             source, cases = fixture(aligned)
-            stock = mixed["compile_code"](compiler, objdump, target, "llvm", source)
-            rustle = mixed["compile_code"](compiler, objdump, target, plugin, source)
+            stock = mixed["compile_code"](compiler, target, "llvm", source)
+            rustle = mixed["compile_code"](compiler, target, plugin, source)
             for label, sender, receiver in (("send", rustle, stock), ("receive", stock, rustle)):
                 for key, expected in cases:
                     actual = execute(sender["send_" + key], receiver["read_" + key])

@@ -6,10 +6,11 @@ import subprocess
 import sys
 import tempfile
 
-from gnu_linker import gnu_linker
 from unicorn import Uc, UC_ARCH_ARM64, UC_ARCH_X86, UC_MODE_ARM, UC_MODE_64
 from unicorn.arm64_const import UC_ARM64_REG_LR, UC_ARM64_REG_PC, UC_ARM64_REG_SP, UC_ARM64_REG_X0, UC_ARM64_REG_TPIDR_EL0
 from unicorn.x86_const import UC_X86_REG_RAX, UC_X86_REG_RIP, UC_X86_REG_RSP, UC_X86_REG_FS_BASE
+
+gnu_linker = runpy.run_path(str(Path(__file__).with_name("gnu_linker.py")))["gnu_linker"]
 
 SOURCE = b"#![feature(thread_local)]\n" + runpy.run_path(str(Path(__file__).with_name("target-matrix.py")))["SOURCE"] + b"""
 #[lang="drop_glue"] unsafe fn drop_glue<T: PointeeSized>(_: &mut T) {}

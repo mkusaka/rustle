@@ -1,7 +1,6 @@
 """Check the contiguous Windows ARM64 va_list across an indirect callback."""
 from pathlib import Path
 import runpy
-import subprocess
 import sys
 
 from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM
@@ -66,11 +65,9 @@ def check(entry, visitor, n, skip):
 
 
 def main(compiler, plugin):
-    root = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
-    objdump, = (root / "lib/rustlib").glob("*/bin/llvm-objdump")
     target = "aarch64-pc-windows-msvc"
     source = fixture()
-    stock, rustle = [mixed["compile_code"](compiler, objdump, target, engine, source)
+    stock, rustle = [mixed["compile_code"](compiler, target, engine, source)
                      for engine in ("llvm", plugin)]
     for entry, visitor in ((stock, stock), (rustle, stock), (stock, rustle), (rustle, rustle)):
         for n in range(1, 11):

@@ -2,7 +2,6 @@
 from itertools import product
 from pathlib import Path
 import runpy
-import subprocess
 import sys
 
 h = runpy.run_path(str(Path(__file__).with_name("test-aarch64-valist.py")))
@@ -68,12 +67,10 @@ impl Copy for V128 {}
 
 
 def main(compiler, plugin):
-    root = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
-    objdump, = (root / "lib/rustlib").glob("*/bin/llvm-objdump")
     source, cases = fixture()
     for target in ("aarch64-pc-windows-msvc", "aarch64-pc-windows-gnullvm", "aarch64-uwp-windows-msvc"):
-        stock = mixed["compile_code"](compiler, objdump, target, "llvm", source)
-        rustle = mixed["compile_code"](compiler, objdump, target, plugin, source)
+        stock = mixed["compile_code"](compiler, target, "llvm", source)
+        rustle = mixed["compile_code"](compiler, target, plugin, source)
         for label, sender, receiver in (("control", stock, stock), ("send", rustle, stock),
                                         ("receive", stock, rustle)):
             for send, recv, values, result, expected in cases:

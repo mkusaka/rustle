@@ -2,7 +2,6 @@
 from itertools import product
 from pathlib import Path
 import runpy
-import subprocess
 import sys
 
 helpers = runpy.run_path(str(Path(__file__).with_name("test-aarch64-valist.py")))
@@ -59,13 +58,11 @@ def fixture(apple=False, windows=False):
 
 
 def main(compiler, plugin):
-    sysroot = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
-    objdump, = (sysroot / "lib/rustlib").glob("*/bin/llvm-objdump")
     for target in (*mixed["TARGETS"], "aarch64-unknown-linux-musl"):
         windows = "windows" in target
         source, cases = fixture("apple" in target, windows)
-        stock = mixed["compile_code"](compiler, objdump, target, "llvm", source)
-        rustle = mixed["compile_code"](compiler, objdump, target, plugin, source)
+        stock = mixed["compile_code"](compiler, target, "llvm", source)
+        rustle = mixed["compile_code"](compiler, target, plugin, source)
         for label, sender, receiver in (("control", stock, stock), ("send", rustle, stock),
                                         ("receive", stock, rustle)):
             for send, recv, values, result, expected in cases:

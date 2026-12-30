@@ -2,7 +2,6 @@
 from itertools import product
 from pathlib import Path
 import runpy
-import subprocess
 import sys
 
 mixed = runpy.run_path(str(Path(__file__).with_name("test-aarch64-mixed.py")))
@@ -86,19 +85,17 @@ pub extern "C" fn {recv}({sig}) -> {ty} {{ {field} }}
 
 
 def main(compiler, plugin):
-    root = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
-    objdump, = (root / "lib/rustlib").glob("*/bin/llvm-objdump")
     small, narrow_cases = fixture(("f16", "BFloat", "V64"))
     large, wide_cases = fixture(("f128", "V128"))
     cases = narrow_cases + wide_cases
     for target, level in product(mixed["TARGETS"], (0, 3)):
         flag = f"-Copt-level={level}"
-        stock = mixed["compile_code"](compiler, objdump, target, "llvm", small, flag)
+        stock = mixed["compile_code"](compiler, target, "llvm", small, flag)
         # At O0 LLVM calls memcpy for 48- and 64-byte records. The
         # emulator only accepts self-contained function bodies.
-        stock.update(mixed["compile_code"](compiler, objdump, target, "llvm", large, "-Copt-level=3"))
-        rustle = mixed["compile_code"](compiler, objdump, target, plugin, small, flag)
-        rustle.update(mixed["compile_code"](compiler, objdump, target, plugin, large, flag))
+        stock.update(mixed["compile_code"](compiler, target, "llvm", large, "-Copt-level=3"))
+        rustle = mixed["compile_code"](compiler, target, plugin, small, flag)
+        rustle.update(mixed["compile_code"](compiler, target, plugin, large, flag))
         for label, caller, callee in (("control", stock, stock), ("send", rustle, stock),
                                       ("receive", stock, rustle)):
             for sender, recv, expected, values, result in cases:

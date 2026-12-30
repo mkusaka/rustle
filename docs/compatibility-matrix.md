@@ -430,16 +430,19 @@ that takes all variable arguments from the stack.
 With seven integer argument registers occupied, a two-register C
 aggregate or a u128 must spill as a unit. The trailing integer also goes
 on the stack. The standalone probes compare both sides of this boundary
-with the pinned stock compiler. They require the stock llvm-tools
-component and stay separate from the LLVM-free runtime audit.
+with the pinned stock compiler. The probes read ELF, Mach-O and COFF
+symbols directly. Each executable range must have a whole number of
+AArch64 instructions and no unresolved relocations. The first probe
+uses GNU AArch64 objdump on the extracted bytes. The comparison
+compiler stays separate from the LLVM-free runtime audit.
 
 ```bash
 root=$(rustc +nightly-2026-11-13 --print sysroot)
 export LD_LIBRARY_PATH="$root/lib"
 plugin=target/tools/librustc_codegen_cranelift.so
-python3 tools/test-aarch64-args.py "$root/bin/rustc" "$plugin"
-# Optional emulator probe in a Python virtual environment
+# In a Python virtual environment with GNU AArch64 binutils on PATH
 python3 -m pip install unicorn==2.1.4 pyelftools==0.33
+python3 tools/test-aarch64-args.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-interop.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-mixed.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-byte-triples.py "$root/bin/rustc" "$plugin"
@@ -657,9 +660,10 @@ and restoration of the stack and frame pointers in 400 calls. These
 include 100 LLVM controls and 100 Rustle-only calls. No probe exercises
 the Windows OS unwinder or links a Windows runtime.
 
-For Windows ARM64, `tools/test-aarch64-unwind.py` decodes COFF runtime
-function entries at optimization levels 0 and 3 with llvm-readobj and
-checks prologue and epilogue boundaries against the disassembly. The
+For Windows ARM64, `tools/test-aarch64-unwind.py` reads COFF runtime
+function entries at optimization levels 0 and 3. It decodes Rustle's
+`.pdata` relocations and `.xdata` unwind operations directly and checks
+prologue and epilogue boundaries against the machine instructions. The
 21 fixtures include 10 buffers of 512 to 131104 bytes. For these frames
 the probe steps through page probes and stack adjustments in Unicorn,
 then checks that decoded unwind operations recover the incoming registers

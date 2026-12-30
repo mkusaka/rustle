@@ -1,16 +1,19 @@
 """Compare the location of a trailing C argument in real AArch64 calls."""
 from pathlib import Path
 import os
+import platform
 import re
 import runpy
 import subprocess
 import sys
 import tempfile
 
+probe_code = runpy.run_path(str(Path(__file__).with_name("aarch64_probe.py")))["probe_code"]
+
+
 compiler, backend = (Path(p).resolve(strict=True) for p in sys.argv[1:])
 source = runpy.run_path(str(Path(__file__).with_name("target-matrix.py")))["SOURCE"]
-sysroot = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
-objdump, = (sysroot / "lib/rustlib").glob("*/bin/llvm-objdump")
+objdump = "objdump" if platform.machine() == "aarch64" else "aarch64-linux-gnu-objdump"
 
 
 def trace(body):
@@ -24,7 +27,7 @@ def trace(body):
         if not insn:
             continue
         op, operands = insn.groups()
-        args = re.findall(r"\b(?:[wx]\d+|sp|xzr)\b|#-?0x[0-9a-f]+", operands)
+        args = re.findall(r"\b(?:[wx]\d+|sp|xzr)\b|#-?(?:0x[0-9a-f]+|[0-9]+)", operands.partition("//")[0])
         if op == "ret":
             return regs["x0"]
         if op in ("br", "blr"):
@@ -76,11 +79,14 @@ type Sink = extern "C" fn({args}, x:{kind}, y:u64) -> u64;
                                 input=probe, capture_output=True, timeout=60)
         if result.returncode:
             raise AssertionError("probe compilation failed")
-        assembly = subprocess.check_output([objdump, "-d", "--no-show-raw-insn", "probe.o"],
-                                           cwd=cwd, text=True, timeout=30)
-    bodies = dict(re.findall(r"(?ms)^\w+ <_?(\w+)>:\n(.*?)(?:\n\n|\Z)", assembly))
-    # Mach-O can name the first routine after the local section symbol.
-    incoming = trace(bodies.get("incoming", bodies.get("ltmp0", "")))
+        code = probe_code(Path(cwd, "probe.o").read_bytes(), 0x10000, ("incoming", "outgoing"))
+        bodies = {}
+        for name in ("incoming", "outgoing"):
+            Path(cwd, name).write_bytes(code[name])
+            bodies[name] = subprocess.check_output(
+                [objdump, "-D", "-b", "binary", "-m", "aarch64", "--no-show-raw-insn", name],
+                cwd=cwd, text=True, timeout=30)
+    incoming = trace(bodies["incoming"])
     outgoing = trace(bodies["outgoing"])
     if incoming not in outgoing:
         raise AssertionError(f"incoming {incoming} disagrees with outgoing {outgoing}")

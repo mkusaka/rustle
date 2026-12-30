@@ -6,9 +6,10 @@ import subprocess
 import sys
 import tempfile
 
-from gnu_linker import gnu_linker
 from unicorn import Uc, UC_ARCH_RISCV, UC_MODE_RISCV64
 from unicorn.riscv_const import UC_RISCV_REG_A0, UC_RISCV_REG_TP, UC_RISCV_REG_RA, UC_RISCV_REG_PC, UC_RISCV_REG_SP
+
+gnu_linker = runpy.run_path(str(Path(__file__).with_name("gnu_linker.py")))["gnu_linker"]
 
 BASE = b"#![feature(thread_local)]\n" + runpy.run_path(str(Path(__file__).with_name("target-matrix.py")))["SOURCE"] + b"""
 #[lang="drop_glue"] unsafe fn drop_glue<T: PointeeSized>(_: &mut T) {}

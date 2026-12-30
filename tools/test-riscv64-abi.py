@@ -7,12 +7,13 @@ import subprocess
 import sys
 import tempfile
 
-from gnu_linker import gnu_linker
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 from unicorn import Uc, UC_ARCH_RISCV, UC_MODE_RISCV64
 from unicorn.riscv_const import (UC_RISCV_REG_RA, UC_RISCV_REG_PC, UC_RISCV_REG_SP, UC_RISCV_REG_S0,
                                  UC_RISCV_REG_A0, UC_RISCV_REG_FA0, UC_RISCV_REG_MSTATUS)
+
+gnu_linker = runpy.run_path(str(Path(__file__).with_name("gnu_linker.py")))["gnu_linker"]
 
 SOURCE = runpy.run_path(str(Path(__file__).with_name("target-matrix.py")))["SOURCE"]
 CALLER, CALLEE, END, STACK = 0x10000, 0x20000, 0xA0000, 0xD0000
