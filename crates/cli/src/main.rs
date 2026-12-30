@@ -79,10 +79,11 @@ fn bare_root(flags: &[String]) -> bool {
     else {
         return false;
     };
-    bare_file(Path::new(source))
+    // Cargo exposes OUT_DIR when this package has a custom build script.
+    bare_file(Path::new(source), env::var_os("OUT_DIR").is_some())
 }
 
-fn bare_file(source: &Path) -> bool {
+fn bare_file(source: &Path, build_script: bool) -> bool {
     let Ok(text) = fs::read_to_string(source) else {
         return false;
     };
@@ -106,15 +107,56 @@ fn bare_file(source: &Path) -> bool {
             let tokens = text
                 .lines()
                 .flat_map(|line| line.split("//").next().unwrap().split_whitespace())
-                .collect::<String>();
-            return ![
-                r#"extern"C"fnmain("#,
-                r#"extern"C-unwind"fnmain("#,
-                r#"#[export_name="main"]"#,
-                r#"#[unsafe(export_name="main")]"#,
-            ]
-            .iter()
-            .any(|pattern| tokens.contains(pattern));
+                .collect::<String>()
+                .replace("fnr#main(", "fnmain(");
+            // An omitted ABI defaults to C. On the supported Linux
+            // targets the system ABI uses the same calling convention.
+            let abi = [
+                "externfn",
+                r#"extern"C"fn"#,
+                r#"extern"C-unwind"fn"#,
+                r#"extern"system"fn"#,
+                r#"extern"system-unwind"fn"#,
+            ];
+            let mut functions = abi.iter().flat_map(|prefix| tokens.split(*prefix).skip(1));
+            let named_main = functions.clone().any(|tail| tail.starts_with("main("));
+            let exported_main = ["#[export_name=", "#[unsafe(export_name="]
+                .iter()
+                .any(|prefix| {
+                    tokens.split(*prefix).skip(1).any(|tail| {
+                        if tail.starts_with(r#""main""#) {
+                            return true;
+                        }
+                        let Some((hashes, suffix)) = tail
+                            .strip_prefix('r')
+                            .and_then(|raw| raw.split_once(r#""main""#))
+                        else {
+                            return false;
+                        };
+                        hashes.bytes().all(|c| c == b'#')
+                            && suffix
+                                .strip_prefix(hashes)
+                                .is_some_and(|rest| rest.starts_with(']') || rest.starts_with(")]"))
+                    })
+                });
+            if named_main || exported_main {
+                return false;
+            }
+            // A build script may link a C startup object that calls Rust.
+            // Keep ordinary helpers in a Rustle entry binary on the bare path.
+            let callback = build_script
+                && !tokens.contains("fnentry(")
+                && !tokens.contains("fnr#entry(")
+                && functions.next().is_some()
+                && [
+                    "#[no_mangle]",
+                    "#[unsafe(no_mangle)]",
+                    "#[export_name=",
+                    "#[unsafe(export_name=",
+                ]
+                .iter()
+                .any(|marker| tokens.contains(marker));
+            return !callback;
         }
     }
     false
@@ -194,7 +236,13 @@ fn bare_project(
                 || short_value(f, 'p').is_some()
         })
     {
-        return Ok(bare_file(&dir.join("src/main.rs")));
+        if !bare_file(&dir.join("src/main.rs"), false) {
+            return Ok(false);
+        }
+        // Cargo resolves build = false and custom build script paths.
+        if !dir.join("build.rs").is_file() && !text.contains("build") {
+            return Ok(true);
+        }
     }
     let data = metadata(&manifest, &[], flags)?;
     let bare = classify_bare(flags, &data, mixed)?;
@@ -412,6 +460,11 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
     let mut found = false;
     let mut run_seen = false;
     for p in members {
+        let build_script = p["targets"].as_array().is_some_and(|targets| {
+            targets
+                .iter()
+                .any(|target| target["kind"][0] == "custom-build")
+        });
         let mut member_selected = false;
         let mut library = false;
         for target in p["targets"].as_array().into_iter().flatten() {
@@ -439,7 +492,7 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
             }
             if !target["src_path"]
                 .as_str()
-                .is_some_and(|s| bare_file(Path::new(s)))
+                .is_some_and(|s| bare_file(Path::new(s), build_script))
             {
                 hosted = true;
                 continue;
@@ -2084,6 +2137,46 @@ mod tests {
             let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
             assert_eq!(super::bare_target(&args, &data)?, expected, "{args:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn hosted_entry_spellings() -> super::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("main.rs");
+        for signature in [
+            "extern fn main",
+            "extern \"C\" fn r#main",
+            "extern \"C-unwind\" fn main",
+            "extern \"system\" fn main",
+            "extern \"system-unwind\" fn r#main",
+        ] {
+            std::fs::write(
+                &src,
+                format!("#![no_main]\n#[no_mangle] pub {signature}() {{}}"),
+            )?;
+            assert!(!super::bare_file(&src, false), "{signature}");
+        }
+        std::fs::write(
+            &src,
+            "#![no_main]\nextern fn main_loop() {}\nfn entry() -> u8 { 0 }",
+        )?;
+        assert!(super::bare_file(&src, false));
+        for literal in [r#""main""#, r#"r"main""#, r###"r##"main"##"###] {
+            std::fs::write(
+                &src,
+                format!(
+                    "#![no_main]\n#[unsafe(export_name={literal})] pub extern \"C\" fn start() {{}}"
+                ),
+            )?;
+            assert!(!super::bare_file(&src, false));
+        }
+        let callback = "#![no_main]\n#[no_mangle] pub extern \"C\" fn helper() {}";
+        std::fs::write(&src, callback)?;
+        assert!(super::bare_file(&src, false));
+        assert!(!super::bare_file(&src, true));
+        std::fs::write(&src, format!("{callback}\npub fn entry() -> u8 {{ 42 }}"))?;
+        assert!(super::bare_file(&src, true));
         Ok(())
     }
 

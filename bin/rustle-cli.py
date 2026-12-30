@@ -263,7 +263,7 @@ def check_inline_configs(flags, *, targets_only=False):
         raise Error("unsupported inline --config override for Cranelift")
 
 
-def bare_root(flags):
+def bare_root(flags, *, build_script=None):
     source = next((s for s in flags if s.endswith(".rs") and not s.startswith("-")), None)
     if source is not None:
         try:
@@ -277,9 +277,18 @@ def bare_root(flags):
                     if "".join(line.split("//", 1)[0].split()).startswith("#![no_main]"):
                         tokens = "".join(part for rest in [line, *stream]
                                          for part in rest.partition("//")[0].split())
-                        return not any(pattern in tokens for pattern in (
-                            'extern"C"fnmain(', 'extern"C-unwind"fnmain(',
-                            '#[export_name="main"]', '#[unsafe(export_name="main")]'))
+                        tokens = tokens.replace("fnr#main(", "fnmain(")
+                        abi = r'extern(?:"(?:C|system)(?:-unwind)?")?fn'
+                        if (re.search(abi + r'main\(', tokens)
+                                or re.search(r'#\[(?:unsafe\()?export_name=(?:"main"|r(#*)"main"\1)\)?\]', tokens)):
+                            return False
+                        if build_script is None:
+                            build_script = "OUT_DIR" in os.environ
+                        # C startup objects can call Rust callbacks. A visible
+                        # Rustle entry still takes precedence over such helpers.
+                        return not (build_script and "fnentry(" not in tokens and "fnr#entry(" not in tokens
+                                    and re.search(abi, tokens)
+                                    and re.search(r'#\[(?:unsafe\()?(?:no_mangle\)?\]|export_name=)', tokens))
         except (OSError, UnicodeError):
             pass
     return False
@@ -1206,6 +1215,7 @@ def classify_bare(metadata, flags, *, running=False):
         return False, False
     found = library = run_seen = False
     for p in members:
+        build_script = any(t["kind"][0] == "custom-build" for t in p["targets"])
         member_selected = False
         for target in p["targets"]:
             if target["kind"][0] == "bin":
@@ -1222,7 +1232,7 @@ def classify_bare(metadata, flags, *, running=False):
                 if run_seen:
                     return False, False
                 run_seen = True
-            if not bare_root([target["src_path"]]):
+            if not bare_root([target["src_path"]], build_script=build_script):
                 hosted = True
                 continue
             member_selected = True

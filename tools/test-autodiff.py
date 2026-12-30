@@ -15,6 +15,15 @@ use std::hint::black_box;
 POSITIVE = "#![feature(core_intrinsics, f16, f128)]\n#![allow(internal_features)]\n" + HEADER + """
 // Same read-only reference patterns as upstream autodiff/type-trees/
 // type-analysis/{ref,mut_ref}, with additional nonzero shadow cases.
+union SharedBits { bits: u64, left: f64, right: f64 }
+
+#[autodiff_reverse(r_union, Duplicated, Active)]
+#[autodiff_forward(j_union, 2, Dual, Dual)]
+fn union_square(x: &SharedBits) -> f64 { unsafe { x.left * x.right } }
+
+#[autodiff_reverse(r_cancel_union, Duplicated, Active)]
+fn cancel_union(x: &SharedBits) -> f64 { unsafe { x.left - x.right } }
+
 #[autodiff_reverse(dshared, Duplicated, Active)]
 fn shared(x: &f32) -> f32 { *x * *x }
 
@@ -644,6 +653,10 @@ fn vec_sum(a: &Vec<f32>) -> f32 { a.iter().sum() }
 #[autodiff_forward(jvec_sum, 2, Dual, Dual)]
 fn vec_forward(a: &Vec<f64>) -> f64 { a.iter().sum() }
 
+#[autodiff_reverse(dvec_view, Duplicated, Active)]
+#[autodiff_forward(jvec_view, Dual, Dual)]
+fn vec_view(a: &Vec<f32>) -> f32 { a.as_slice().iter().sum() }
+
 #[autodiff_reverse(dsum_reverse, Duplicated, Active)]
 fn sum_reverse(a: &[f64]) -> f64 { a.iter().sum() }
 
@@ -712,6 +725,13 @@ fn windows(x: &[f32; 4], args: &[f32; 2], out: &mut [f32; 2]) {
 
 #[autodiff_reverse(rint, Duplicated, Active)]
 fn integral(x: &i32) -> i32 { x * x }
+
+#[autodiff_reverse(rwide_signed, Duplicated, Active)]
+fn wide_signed(x: &i128) -> i128 { *x * 3 }
+
+#[autodiff_reverse(rwide_unsigned, Duplicated, Active)]
+#[autodiff_reverse(rwide_only, Duplicated, ActiveOnly)]
+fn wide_unsigned(x: &u128) -> u128 { *x * *x }
 
 #[autodiff_reverse(runsigned, Duplicated, Duplicated, Active)]
 fn unsigned(x: &u16, y: &u16) -> u16 { *x * *y + *x }
@@ -983,6 +1003,19 @@ fn main() {
     assert_eq!((derivative.a, derivative.b), (4., 8.));
     assert_eq!(model.dscale(2., 5.), (11., 20.));
     assert_eq!(model.dscore(2., 3.), (16., 36.));
+    let mut signed = i128::MIN + 7;
+    let mut unsigned = u128::MAX - 7;
+    let x = black_box(-(1i128 << 96));
+    let y = black_box(1u128 << 63);
+    assert_eq!(rwide_signed(&x, &mut signed, i128::MIN), -(3i128 << 96));
+    assert_eq!(rwide_unsigned(&y, &mut unsigned, u128::MAX), 1u128 << 126);
+    rwide_only(&y, &mut unsigned, 3);
+    assert_eq!((signed, unsigned), (i128::MIN + 7, u128::MAX - 7));
+    if std::env::args().nth(1).as_deref() == Some("wide-overflow") {
+        assert_eq!(rwide_unsigned(&black_box(u128::MAX), &mut unsigned, 7), 1);
+        assert_eq!(unsigned, u128::MAX - 7);
+        return;
+    }
     let mut d = 19;
     assert_eq!(rint(&black_box(5), &mut d, 3), 25);
     assert_eq!(d, 19);
@@ -1058,6 +1091,9 @@ fn main() {
     assert_eq!(dxs, [1., -5., 8.]);
     assert!(dvec_sum(&vec![f32::NAN], &mut dxs, 2.).is_nan());
     assert_eq!(dxs, [3., -5., 8.]);
+    assert_eq!(jvec_view(&xs, &dxs), (3., -2.));
+    assert_eq!(dvec_view(&xs, &mut dxs, 4.), 3.);
+    assert_eq!(dxs, [7., -1., 8.]);
     assert_eq!(jvec_sum(&vec![3., 5.], &vec![1., 2.], &vec![-2., 8., 9.]), [8., 3., 6.]);
     if std::env::args().nth(1).as_deref() == Some("vector-shadow") {
         dxs.truncate(1);
@@ -1265,6 +1301,15 @@ fn main() {
     assert_eq!((pair.0, pair.1.to_bits()), (13., (-0.0f32).to_bits()));
     assert_eq!(dtuple_choice(&black_box((1., 4.)), &mut pair, -3.), 4.);
     assert_eq!(pair, (13., -3.));
+    let word = SharedBits { bits: (-3.0f64).to_bits() };
+    let mut slope = SharedBits { right: 2.0 };
+    assert_eq!(j_union(&word, &slope, &SharedBits { left: -1. }), [9., -12., 6.]);
+    assert_eq!(r_union(&word, &mut slope, -2.), 9.);
+    assert_eq!(unsafe { slope.left }, 14.);
+    // Opposite edges must cancel before the existing shadow is added.
+    // Storing each contribution separately would round away the 14.
+    assert_eq!(r_cancel_union(&word, &mut slope, 1e30), 0.);
+    assert_eq!(unsafe { slope.right }, 14.);
     let mut input = black_box(7.0f32);
     let mut shadow = 0.0;
     assert_eq!(dshared(&input, &mut shadow, 1.), 49.);
@@ -1514,6 +1559,19 @@ fn main() { black_box(df(&[1.; 4], &mut [0.; 4], 1.)); }
 """
 MUTATING_COPY = PARTIAL_COPY.replace("(), 3);", "(), 4);").replace("dst, n);", "dst, n); *dst = 7.;")
 
+CUSTOM_VEC_VIEW = HEADER + """
+trait View {
+    fn as_slice(&self) -> &[f64];
+}
+impl View for Vec<f64> {
+    #[inline(never)]
+    fn as_slice(&self) -> &[f64] { &self[1..] }
+}
+#[autodiff_reverse(df, Duplicated, Active)]
+fn f(a: &Vec<f64>) -> f64 { View::as_slice(a).iter().sum() }
+fn main() { black_box(df(&vec![1., 2.], &mut vec![0., 0.], 1.)); }
+"""
+
 VECTOR_SUBSLICE = HEADER + """
 #[autodiff_reverse(df, Duplicated, Active)]
 fn f(a: &Vec<f64>) -> f64 { a[1..].iter().sum() }
@@ -1653,6 +1711,15 @@ fn make() -> Record { Record { inner: Inner { tag: 1, value: 3. }, other: 0. } }
 fn main() { black_box(df(&make(), &mut make(), 1.)); }
 """
 
+PARTIAL_UNION = HEADER + """
+union Word { f: f64, other: u32 }
+#[autodiff_reverse(dword, Duplicated, Active)]
+fn word(x: &Word) -> f64 { unsafe { x.f * x.f } }
+fn main() { black_box(dword(&Word { f: 1. }, &mut Word { f: 0. }, 1.)); }
+"""
+POINTER_UNION = PARTIAL_UNION.replace("other: u32", "other: *const f64")
+PACKED_UNION = PARTIAL_UNION.replace("union Word", "#[repr(packed)] union Word").replace("u32", "u64")
+
 PACKED_FIELD = HEADER + """
 #[repr(packed)]
 struct Packed { x: f64 }
@@ -1776,13 +1843,14 @@ with tempfile.TemporaryDirectory() as directory:
                                 capture_output=True)
         if not bounds.returncode or b"index out of bounds: the len is 3 but the index is 3" not in bounds.stderr:
             raise SystemExit("Missing dynamic array bounds panic")
-        integer = subprocess.run([exe, "integer-overflow"], cwd=directory, env=env,
-                                 timeout=15, capture_output=True)
-        if opt == "0":
-            if not integer.returncode or b"attempt to multiply with overflow" not in integer.stderr:
-                raise SystemExit("Missing integer primal overflow")
-        elif integer.returncode:
-            raise SystemExit("Unexpected wrapping integer primal")
+        for case in ("integer-overflow", "wide-overflow"):
+            integer = subprocess.run([exe, case], cwd=directory, env=env,
+                                     timeout=15, capture_output=True)
+            if opt == "0":
+                if not integer.returncode or b"attempt to multiply with overflow" not in integer.stderr:
+                    raise SystemExit(f"Missing checked multiplication for {case}")
+            elif integer.returncode:
+                raise SystemExit(f"Unexpected wrapping result for {case}")
         update = subprocess.run([exe, "overflow"], cwd=directory, env=env, timeout=15,
                                 capture_output=True)
         if opt == "0":
@@ -1864,9 +1932,10 @@ with tempfile.TemporaryDirectory() as directory:
         )
         # These programs declare derivatives, but main calls only the
         # primal. Keep those results separate from actual derivative runs.
+        integer_types = ("i8", "i16", "i32", "i128", "isize", "u8", "u16", "u32", "u128", "usize")
         primal_only = tuple(
             f"type-analysis/{name}/{name}.rs"
-            for name in ("i8", "i16", "i32", "i128", "isize", "u8", "u16", "u32", "u128", "usize", "union", "vec")
+            for name in (*integer_types, "union", "vec")
         )
         # The upstream DST source is a library without main.
         library = "slice-dst-typetree/test.rs"
@@ -1907,11 +1976,29 @@ with tempfile.TemporaryDirectory() as directory:
         if full:
             print(f"Completed {completed} type-tree checks", flush=True)
 
-        # Keep the unchanged matrix above intact. The upstream Vec main
-        # never calls its derivative and memcpy checks only the primal.
-        # Append independent tests to those exact sources to exercise both
-        # pullbacks including nonzero initial shadows and unused elements.
+        # Keep the unchanged matrix above intact. The integer, union and
+        # Vec mains never call their derivatives and memcpy checks
+        # only the primal. Add independent tests to the original sources.
+        integer_test = """
+#[test]
+fn integer_pullback() {
+    let mut dx = 11;
+    assert_eq!(d_square(&7, &mut dx, 13), 49);
+    assert_eq!(dx, 11);
+}
+"""
+        integers = integer_types if full else ("i128", "u128")
         for case, oracle in (
+            *((f"type-analysis/{t}/{t}.rs", integer_test) for t in integers),
+            ("type-analysis/union/union.rs", """
+#[test]
+fn union_pullback() {
+    let x = MyUnion { f: 7. };
+    let mut dx = MyUnion { f: 3. };
+    assert_eq!(d_square(&x, &mut dx, -2.), 49.);
+    assert_eq!(unsafe { dx.f }, -25.);
+}
+"""),
             ("type-analysis/vec/vec.rs", """
 #[test]
 fn vector_pullback() {
@@ -1975,7 +2062,8 @@ fn memcpy_pullback() {
 
     for opt in ("0", "3"):
         for name, source in (("extra pullback write", MODIFIED_PULLBACK), ("pointer signature", MISMATCHED_POINTER), ("pointer parameter", POINTER_ARG), ("pointer reassignment", REASSIGNED), ("output read", READ_OUTPUT), ("packed value", PACKED_VALUE), ("float bits", FLOAT_BITS), ("opaque map", OPAQUE_MAP), ("quad remainder", QUAD_REMAINDER), ("header product", HEADER_PRODUCT), ("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array control", ARRAY_CONTROL), ("vector subslice", VECTOR_SUBSLICE), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
-                             ("mutating copy", MUTATING_COPY)):
+                             ("short union field", PARTIAL_UNION), ("pointer union", POINTER_UNION),
+                             ("packed union", PACKED_UNION), ("custom vector view", CUSTOM_VEC_VIEW), ("mutating copy", MUTATING_COPY)):
             result = subprocess.run([*cmd, enable, "-Copt-level=" + opt, "--emit=obj", "-"],
                                     env=env, cwd=directory, text=True, input=source, capture_output=True)
             if (not result.returncode or "unsupported Rustle autodiff" not in result.stderr
