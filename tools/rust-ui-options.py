@@ -51,6 +51,8 @@ codegen/matrix-row-swap-54462.rs
 codegen/maximal-hir-to-mir-coverage-flag.rs
 codegen/slice-iter-enumerate-opt.rs
 compile-flags/run-pass/repeated-debug-opt-flags.rs
+const_prop/apfloat-f64-roundtrip.rs
+const_prop/apfloat-remainder-regression.rs
 const_prop/const-prop-ice3.rs
 consts/const-eval/const_fn_ptr.rs
 consts/const-eval/const_fn_ptr_fail.rs
@@ -121,6 +123,40 @@ thread-local/tls.rs
 threads-sendsync/tls-dtors-are-run-in-a-static-binary.rs
 uninhabited/uninhabited-type-layout-computation-88150.rs
 """.split()
+
+# These tests/mir-opt sources have self-contained, terminating mains.
+# Compare runtime behavior only. Never execute arbitrary MIR fixtures.
+ASYNC = ("skip-filecheck", "compile-flags: -Zmir-opt-level=0", "needs-unwind", "edition: 2024")
+MIR_RUNTIME = {
+    **{f"mir-opt/building/custom/{name}.rs": ("skip-filecheck",)
+       for name in ("arrays", "composite_return", "enums", "projections", "references")},
+    "mir-opt/coroutine/async_closure_shims.rs": ("edition:2021", "skip-filecheck"),
+    "mir-opt/coroutine/async_drop.rs": ASYNC,
+    "mir-opt/coroutine/async_fn.rs": ASYNC,
+    "mir-opt/inline/inline_trait_method.rs": ("compile-flags: -Z span_free_formats",),
+    "mir-opt/inline/inline_trait_method_2.rs": (
+        "compile-flags: -Z span_free_formats -Z mir-opt-level=4 -C debuginfo=full",),
+}
+CASES.extend(MIR_RUNTIME)
+DYNAMIC_DISPATCH = {
+    "mir-opt/inline/inline_trait_method.rs": b"2\n",
+    "mir-opt/inline/inline_trait_method_2.rs": b"Should be true: true\n",
+}
+
+
+def runtime_options(name, source, revision):
+    lines = tuple(line[3:].strip() for line in source.decode().splitlines() if line.startswith("//@"))
+    if revision or name not in MIR_RUNTIME or lines != MIR_RUNTIME[name]:
+        raise RuntimeError("Unexpected MIR runtime fixture or directives")
+    edition = "2015"
+    flags = []
+    for line in lines:
+        if line.startswith("edition:"):
+            edition = line.partition(":")[2].strip()
+        elif line.startswith("compile-flags:"):
+            flags.extend(line.partition(":")[2].split())
+    return edition, flags
+
 
 NATIVE = (
     "link-native-libs/lib-defaults.rs",
@@ -346,6 +382,8 @@ def messages(name, artifacts, label):
 
 
 def check(name, sources, runs, compiler):
+    if name in DYNAMIC_DISPATCH and runs != [(DYNAMIC_DISPATCH[name], b"")]:
+        raise RuntimeError(f"{compiler} did not call the trait method override")
     if name not in CHECKED:
         return
     if len(runs) != 1:
@@ -368,6 +406,7 @@ def check(name, sources, runs, compiler):
 # Keep argument order, duplicates, and quoted cfg values. Reject unrelated
 # flag combinations instead of forwarding arbitrary compiletest directives.
 FLAGS = {
+    "-O -Zmir-opt-level=3 -Cno-prepopulate-passes",
     "--extern LooksLikeExternCrate=/path/to/nowhere",
     "--check-cfg=cfg(this_is_aux)",
     "-lrust_test_helpers",

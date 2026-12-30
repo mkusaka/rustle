@@ -257,6 +257,11 @@ The following suites run individually on the pinned source archive.
   `f128` branches when enabled by the compiler.
 - `--compiler-options` also exercises helper executables, native linkage,
   procedural macros, compile-time environments and signal handling.
+  It runs ten selected programs from `tests/mir-opt` and compares their
+  behavior, including calls through trait objects, async closure shims,
+  borrows across await points, async destruction and custom MIR references.
+  These runs check the programs' own assertions and compare both output
+  streams. They do not validate MIR snapshots or FileCheck patterns.
 - `--build-pass` compares 184 binary and 12 library builds. Cases include
   higher-ranked trait bounds, async closure coercions and object method
   resolution under the next trait solver, plus MIR optimization levels

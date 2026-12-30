@@ -24,6 +24,36 @@ class Discovery(unittest.TestCase):
                 name = case.partition(":")[0]
                 self.assertEqual(owners.setdefault(name, group), group, name)
 
+    def test_mir_runtime_uses_only_pinned_sources_and_settings(self):
+        suite = runpy.run_path(str(runner["ROOT"] / "tools/rust-ui-options.py"))
+        name = "mir-opt/coroutine/async_fn.rs"
+        source = (b"//@ skip-filecheck\n//@ compile-flags: -Zmir-opt-level=0\n"
+                  b"//@ needs-unwind\n//@ edition: 2024\n")
+        options = suite["runtime_options"]
+        self.assertEqual(options(name, source, ""), ("2024", ["-Zmir-opt-level=0"]))
+        for case, body in ((name, source + b"//@ compile-flags: -O\n"),
+                           ("mir-opt/unselected.rs", source)):
+            with self.assertRaises(RuntimeError):
+                options(case, body, "")
+
+        def extract(archive, members):
+            self.assertIn(name, members)
+            self.assertNotIn("ui/" + name, members)
+            self.assertIn("ui/command/command-exec.rs", members)
+            return {member: source if member == name else b"" for member in members}
+
+        read = runner["read_cases"]
+        with patch.dict(read.__globals__, extract_sources=extract):
+            files = read(None, [name, "command/command-exec.rs"], suite)
+        self.assertEqual(files["ui/" + name], source)
+
+    def test_trait_object_dispatch_requires_the_override(self):
+        check = runpy.run_path(str(runner["ROOT"] / "tools/rust-ui-options.py"))["check"]
+        name = "mir-opt/inline/inline_trait_method.rs"
+        check(name, {}, [(b"2\n", b"")], "test")
+        with self.assertRaises(RuntimeError):
+            check(name, {}, [(b"1\n", b"")], "test")
+
     def test_cross_target_directives(self):
         options = runner["options"]
         asm = (b"//@ run-pass\n//@ revisions: aarch64 riscv64 x86_64\n"

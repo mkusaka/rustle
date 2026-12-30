@@ -442,7 +442,12 @@ def read_cases(archive, cases, rust_aux=None):
         names.add("auxiliary/rust_test_helpers.c")
     if any(case in AUXILIARY for case in cases):
         names.update(("auxiliary/minisimd.rs", "auxiliary/rust_test_helpers.c"))
-    return extract_sources(archive, names)
+    # Only the pinned runtime subset comes from outside tests/ui. Retain
+    # the same project-relative keys for the helper and staging hooks.
+    paths = {"ui/" + case: case for case in cases
+             if rust_aux and case in rust_aux.get("MIR_RUNTIME", ())}
+    members = extract_sources(archive, {paths.get(name, name) for name in names})
+    return {name: members[paths.get(name, name)] for name in names}
 
 
 def extract_sources(archive, names):
@@ -943,7 +948,9 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
     name, _, revision = case.partition(":")
     source = sources["ui/" + name]
     if rust_aux and "options" in rust_aux:
-        if name in rust_aux.get("MIXED", ()):
+        if name in rust_aux.get("MIR_RUNTIME", ()):
+            year, flags = rust_aux["runtime_options"](name, source, revision)
+        elif name in rust_aux.get("MIXED", ()):
             year, flags = rust_aux["options"](source, revision, name)
         else:
             year, flags = rust_aux["options"](source, revision)
