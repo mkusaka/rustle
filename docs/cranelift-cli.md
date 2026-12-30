@@ -29,7 +29,9 @@ host units pulled in by active features and transitive dependencies.
 For examples the check includes development dependencies as well.
 With `-Zbindeps`, it uses the mixed backend for active hosted binary,
 `staticlib` and `cdylib` artifact dependencies. A bare binary that depends
-only on another bare binary still uses the strict backend.
+only on another bare binary still uses the strict backend. A hosted
+package can also use a bare executable as a build dependency. Cargo
+provides its path to the build script through `CARGO_BIN_FILE_*`.
 
 The same package can also expose a `staticlib` or `cdylib`. A default
 build includes those outputs. Selecting a single binary skips an FFI-only

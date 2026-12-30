@@ -291,6 +291,10 @@ fn bare_project(
     // Let Cargo identify its entry point before choosing the engine.
     if manifest.ends_with("Cargo.toml")
         && !mentions_workspace(&text)
+        && !text.contains("artifact")
+        && !manifest_opt_in(flags, "bindeps")
+        && !configs.iter().any(|s| s.contains("bindeps"))
+        && var("CARGO_UNSTABLE_BINDEPS") != "true"
         && harness_action(flags).is_none()
         && !text.contains("[[bin]]")
         && !text.contains("[lib]")
@@ -804,7 +808,16 @@ fn workspace_platforms(
     Ok(platforms)
 }
 
-fn build_roots(flags: &[String], host_units: &mut Option<bool>) -> Result<Vec<serde_json::Value>> {
+#[derive(Default)]
+struct DependencyRoles {
+    hosted: bool,
+    bare: bool,
+}
+
+fn build_roots(
+    flags: &[String],
+    dependencies: &mut Option<DependencyRoles>,
+) -> Result<Vec<serde_json::Value>> {
     let harness = harness_action(flags);
     if harness.is_some() {
         inline_config::validate(&inline_config::overrides(flags)?)?;
@@ -814,22 +827,26 @@ fn build_roots(flags: &[String], host_units: &mut Option<bool>) -> Result<Vec<se
     let roots = graph["roots"]
         .as_array()
         .ok_or("missing Cargo unit graph roots")?;
-    // A bare application can pull in hosted build scripts, proc macros or
-    // -Zbindeps artifacts several levels deep. Leave root classification to
-    // the package selector, including the application's own binary.
-    *host_units = Some(units.iter().enumerate().any(|(index, unit)| {
-        match unit["target"]["kind"][0].as_str() {
-            Some("custom-build" | "proc-macro") => true,
-            Some("staticlib" | "cdylib") => !roots.contains(&serde_json::Value::from(index)),
-            Some("bin") => {
-                !roots.contains(&serde_json::Value::from(index))
-                    && !unit["target"]["src_path"]
-                        .as_str()
-                        .is_some_and(|path| bare_file(Path::new(path), false))
+    // A bare root can depend on a hosted artifact and vice versa.
+    // Use Cargo's active units, including transitive build dependencies.
+    let mut roles = DependencyRoles::default();
+    for (index, unit) in units.iter().enumerate() {
+        let target = &unit["target"];
+        match target["kind"][0].as_str() {
+            Some("custom-build" | "proc-macro") => roles.hosted = true,
+            Some("staticlib" | "cdylib" | "bin")
+                if !roots.contains(&serde_json::Value::from(index)) =>
+            {
+                if target["kind"][0] == "bin" && bare_executable(target, false) {
+                    roles.bare |= unit["mode"] == "build";
+                } else {
+                    roles.hosted = true;
+                }
             }
-            _ => false,
+            _ => {}
         }
-    }));
+    }
+    *dependencies = Some(roles);
     // Cargo builds package binaries for CARGO_BIN_EXE_* even when only
     // the integration test or benchmark appears in the graph roots.
     if harness.is_some() {
@@ -928,6 +945,7 @@ fn selection_options(flags: &[String]) -> Result<SelectionOptions<'_>> {
 fn may_build_artifact(
     members: &[serde_json::Value],
     selected: impl Fn(&serde_json::Value) -> bool,
+    external: bool,
 ) -> bool {
     let packages = members
         .iter()
@@ -947,7 +965,10 @@ fn may_build_artifact(
                 .as_str()
                 .and_then(|path| packages.get(Path::new(path)))
             else {
-                return true;
+                if external {
+                    return true;
+                }
+                continue;
             };
             pending.push(package);
         }
@@ -1016,16 +1037,20 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
                 .is_some_and(|ids| ids.contains(&p["id"]))
         }
     };
-    let mut host_units = None;
+    let mut dependency_roles = None;
     let harnesses = harness_action(flags).is_some();
     let all_examples = flags.iter().any(|flag| flag == "--examples");
     let include_dev = all_examples || !examples.is_empty();
     let mut hosted = harnesses || flags.iter().any(|flag| flag == "--lib");
     let defaults = bins.is_empty() && examples.is_empty() && !all_bins && !all_examples && !hosted;
-    // Test harnesses may pull in unselected binary artifacts through
-    // dependencies. Otherwise an unrelated bare member cannot affect them.
-    // A target pattern cannot expand the set of selected packages.
-    let scan_all = harnesses && may_build_artifact(members, selected);
+    // Unselected members can supply -Zbindeps artifacts. A test
+    // harness can also pull in external dependencies unseen in metadata.
+    let declared = members.iter().any(|p| {
+        p["dependencies"]
+            .as_array()
+            .is_some_and(|deps| deps.iter().any(|dep| !dep["artifact"].is_null()))
+    });
+    let scan_all = (harnesses || declared) && may_build_artifact(members, selected, harnesses);
     let possible = || {
         members
             .iter()
@@ -1036,14 +1061,14 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
                 let named =
                     |specs: &[&str]| specs.iter().any(|s| name_match(s, name) != Some(false));
                 let candidate = match target["kind"][0].as_str() {
-                    Some("bin") => harnesses || defaults || all_bins || named(&bins),
+                    Some("bin") => scan_all || harnesses || defaults || all_bins || named(&bins),
                     Some("example") => harnesses || all_examples || named(&examples),
                     _ => false,
                 };
                 candidate && bare_executable(target, false)
             })
     };
-    let resolved = if complex || harnesses {
+    let resolved = if complex || harnesses || scan_all {
         if (running && glob)
             || !matches!(
                 flags.first().map(String::as_str),
@@ -1052,10 +1077,12 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
         {
             return Ok(false);
         }
-        if !possible() {
+        // An artifact package outside the workspace is absent from
+        // metadata --no-deps, including its entry source.
+        if !(scan_all && declared || possible()) {
             return Ok(false);
         }
-        Some(build_roots(flags, &mut host_units)?)
+        Some(build_roots(flags, &mut dependency_roles)?)
     } else {
         None
     };
@@ -1135,7 +1162,7 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
                     if !possible() {
                         return Ok(false);
                     }
-                    roots = Some(build_roots(flags, &mut host_units)?);
+                    roots = Some(build_roots(flags, &mut dependency_roles)?);
                 }
                 let selected = match resolved.as_ref().or(roots.as_ref().filter(|_| need_graph)) {
                     Some(units) => units.iter().any(|unit| {
@@ -1176,12 +1203,13 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
     }
     *mixed |= hosted && found;
     if has_dependencies && !*mixed {
-        if host_units.is_none() {
+        if dependency_roles.is_none() {
             inline_config::validate(&inline_config::overrides(flags)?)?;
-            build_roots(flags, &mut host_units)?;
+            build_roots(flags, &mut dependency_roles)?;
         }
-        *mixed = host_units == Some(true);
+        *mixed = dependency_roles.as_ref().is_some_and(|roles| roles.hosted);
     }
+    *mixed |= !found && dependency_roles.is_some_and(|roles| roles.bare);
     Ok(found && !hosted)
 }
 

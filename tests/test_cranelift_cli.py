@@ -1242,6 +1242,42 @@ pub fn entry() -> u8 { clif_app::answer!() }
             self.assertEqual(result.returncode, 42)
             self.assertIn("rustle-clif: host", result.stderr)
 
+    def test_hosted_build_runs_bare_artifact(self):
+        self.require_clif()
+        rattle = os.getenv("RUSTLE_RATTLE") or shutil.which("rattle") or ROOT / "target/tools/rattle"
+        if not Path(rattle).is_file():
+            self.skipTest("install Rattle")
+        dep = self.root / "answer"
+        (dep / "src").mkdir(parents=True)
+        (dep / "Cargo.toml").write_text('[package]\nname="answer"\nversion="0.1.0"\nedition="2021"\n')
+        (dep / "src/lib.rs").write_text('#![no_std]\n#[inline(never)] pub fn value() -> u8 { 42 }')
+        bare = self.root / "bare"
+        (bare / "src").mkdir(parents=True)
+        (bare / "Cargo.toml").write_text('[package]\nname="bare"\nversion="0.1.0"\nedition="2021"\n')
+        with (bare / "Cargo.toml").open("a") as manifest:
+            manifest.write('[dependencies]\nanswer={path="../answer"}\n')
+        (bare / "src/main.rs").write_text("""
+#![no_std]
+#![no_main]
+pub fn entry() -> u8 { answer::value() }
+#[panic_handler] fn panic(_: &core::panic::PanicInfo) -> ! { loop {} }
+""")
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[build-dependencies]\nbare={path="bare",artifact="bin"}\n')
+        (self.root / "build.rs").write_text("""
+fn main() {
+    let tool = std::env::var_os("CARGO_BIN_FILE_BARE").unwrap();
+    let status = std::process::Command::new(tool).status().unwrap();
+    println!("cargo:rustc-env=ANSWER={}", status.code().unwrap());
+}
+""")
+        (self.root / "src/main.rs").write_text('fn main() { println!("{}", env!("ANSWER")); }')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                result = self.invoke("run", "-Zbindeps", RUSTLE_ENGINE="auto", RUSTLE_PYTHON=item,
+                                     RUSTLE_RATTLE=str(Path(rattle).resolve()))
+                self.assertEqual(result.stdout.strip(), "42")
+
     def test_bare_entry_artifact_dependencies(self):
         self.require_clif()
         rattle = os.getenv("RUSTLE_RATTLE") or shutil.which("rattle") or ROOT / "target/tools/rattle"
@@ -1602,9 +1638,10 @@ pub fn entry() -> u8 { 42 }
             manifest.write('[build-dependencies]\nbare={path="../bare", artifact="bin"}\n')
         for item in ("0", "1"):
             with self.subTest(python=item, artifact=True):
-                rejected = self.invoke("test", "-Zbindeps", "-pclif_app@0.1", ok=False,
-                                       RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item)
-                self.assertIn("cannot produce a Rustle entry binary", rejected.stderr)
+                for action in ("build", "test"):
+                    rejected = self.invoke(action, "-Zbindeps", "-pclif_app@0.1", ok=False,
+                                           RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item)
+                    self.assertIn("cannot produce a Rustle entry binary", rejected.stderr)
 
     def test_versioned_run_keeps_default_binary(self):
         self.require_clif()

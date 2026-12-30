@@ -1255,13 +1255,18 @@ def clif_flags(flags, env, *, rustdoc=False):
         flags.extend(["-Cpanic=abort", "-Zpanic-abort-tests"])
     if target in CROSS_LINKERS and env.get("RUSTLE_CLIF_ONLY") != "1":
         raise Error("Cross-compilation requires Cranelift-only mode")
-    if not rustdoc and target and not probe:
+    mode = env.get("RUSTLE_HOSTED")
+    mixed = mode in ("mixed-rattle", "mixed-o3")
+    # A binary artifact for a build dependency runs on the host. Cargo
+    # sets CARGO_BIN_NAME for that executable but not its build script.
+    strict_bin = (mixed and not rustdoc and not probe and (target or env.get("CARGO_BIN_NAME"))
+                  and option(flags, "--crate-type") == "bin" and bare_root(flags))
+    if not rustdoc and (target or strict_bin) and not probe:
         remember_profiles(flags, env)
-        mode = env.get("RUSTLE_HOSTED")
         env["RUSTLE_HOSTED"] = "1"
-        if mode in ("mixed-rattle", "mixed-o3"):
+        if mixed:
             flags.append("-Zalways-encode-mir")
-            if option(flags, "--crate-type") == "bin" and bare_root(flags):
+            if strict_bin:
                 check_clif_flags(flags, dict(env, RUSTLE_CLIF_PANIC="abort"))
                 if env.get("RUSTLE_EXTENDED") == "1":
                     flags.append("-Zmir-opt-level=4")
@@ -1275,8 +1280,12 @@ def clif_flags(flags, env, *, rustdoc=False):
         backend = env["RUSTLE_BACKEND"]
         if option(flags, "--crate-type") in ("lib", "rlib"):
             env.pop("RUSTLE_MIR_OUT", None)
-    elif not probe and env.get("RUSTLE_TRACE") == "1":
-        print("rustle-clif:", "rustdoc" if rustdoc else "host", file=sys.stderr)
+    elif not probe:
+        # Keep host libraries on Cranelift, with MIR for bare build tools.
+        if mixed and not rustdoc and clif_crate_types(flags) & {"lib", "rlib"}:
+            flags.append("-Zalways-encode-mir")
+        if env.get("RUSTLE_TRACE") == "1":
+            print("rustle-clif:", "rustdoc" if rustdoc else "host", file=sys.stderr)
     # An incomplete trailing option must not consume the backend or sysroot.
     prefix = ["-Zcodegen-backend=" + backend]
     if "RUSTLE_SYSROOT" in env:
@@ -1944,7 +1953,10 @@ def build_roots(flags, env, *, harness=None):
                  and unit["target"]["kind"][0] in ("bin", "example")]
     else:
         roots = [graph["units"][i] for i in graph["roots"]]
-    return roots, host_units
+    bare_artifact = any(i not in selected and unit["mode"] == "build"
+                        and unit["target"]["kind"][0] == "bin" and bare_executable(unit["target"], False)
+                        for i, unit in enumerate(graph["units"]))
+    return roots, host_units, bare_artifact
 
 
 HARNESS_FLAGS = ("--all-targets", "--test", "--tests", "--bench", "--benches")
@@ -2005,7 +2017,7 @@ def member_options(flags, metadata, harness=None):
     return groups, complex_selection, glob, harness
 
 
-def may_build_artifact(members, selected):
+def may_build_artifact(members, selected, *, external=True):
     # metadata --no-deps gives us local workspace edges, but not the
     # transitive dependencies of packages outside this workspace.
     packages = {str(Path(p["manifest_path"]).parent): p for p in members if p.get("manifest_path")}
@@ -2017,9 +2029,12 @@ def may_build_artifact(members, selected):
             continue
         seen.add(package["name"])
         for dep in package.get("dependencies", ()):
-            if dep.get("artifact") is not None or dep.get("path") not in packages:
+            if dep.get("artifact") is not None:
                 return True
-            pending.append(packages[dep["path"]])
+            if dep.get("path") in packages:
+                pending.append(packages[dep["path"]])
+            elif external:
+                return True
     return False
 
 
@@ -2061,10 +2076,14 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
     hosted = bool(harness) or "--lib" in flags
     defaults = not bins and not examples and "--bins" not in flags and "--examples" not in flags and not hosted
 
+    declared = any(d.get("artifact") for p in metadata["packages"] for d in p.get("dependencies", ()))
+    scan_all = (harness or declared) and may_build_artifact(metadata["packages"], selected, external=bool(harness))
+    bare_artifact = False
+
     def candidate(target):
         kind = target["kind"][0]
         if kind == "bin":
-            aggregate, names = defaults or "--bins" in flags, bins
+            aggregate, names = scan_all or defaults or "--bins" in flags, bins
         elif kind == "example":
             aggregate, names = "--examples" in flags, examples
         else:
@@ -2073,16 +2092,16 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
 
     # A test can build unselected binary artifacts through dependencies.
     def possible():
-        scan_all = harness and may_build_artifact(metadata["packages"], selected)
         return any(candidate(t) and bare_executable(t, False)
                    for p in metadata["packages"] if scan_all or selected(p) for t in p["targets"])
 
-    if complex_selection or harness:
+    if complex_selection or harness or scan_all:
         if (running and glob) or not metadata.get("workspace_root"):
             return False, False
-        if not possible():
+        # Cargo omits external artifact packages from --no-deps metadata.
+        if not (scan_all and declared or possible()):
             return False, False
-        resolved, host_units = build_roots(flags, env if env is not None else os.environ, harness=harness)
+        resolved, host_units, bare_artifact = build_roots(flags, env if env is not None else os.environ, harness=harness)
     members = [p for p in metadata.get("packages", []) if selected(p)]
     # A run uses its own default-run and ambiguity rules even when
     # Cargo resolved the package IDs in a build graph.
@@ -2117,7 +2136,7 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
                     if roots is None:
                         if not possible():
                             return False, False
-                        roots, host_units = build_roots(flags, env if env is not None else os.environ)
+                        roots, host_units, bare_artifact = build_roots(flags, env if env is not None else os.environ)
                     active = any(unit["pkg_id"] == p["id"] and all(
                         unit["target"][k] == target[k] for k in ("kind", "name", "src_path"))
                         for unit in roots)
@@ -2145,9 +2164,9 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
     if has_dependencies and not (hosted or needs_hosted):
         if host_units is None:
             check_inline_configs(flags)
-            _, host_units = build_roots(flags, env if env is not None else os.environ)
+            _, host_units, bare_artifact = build_roots(flags, env if env is not None else os.environ)
         needs_hosted = host_units
-    return found and not hosted, found and (hosted or needs_hosted)
+    return found and not hosted, (found and (hosted or needs_hosted)) or (not found and bare_artifact)
 
 
 def profile_inputs(env, metadata, targets=()):

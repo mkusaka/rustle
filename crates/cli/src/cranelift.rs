@@ -1022,8 +1022,10 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
     let mixed = matches!(mode.as_str(), "mixed-rattle" | "mixed-o3");
     let abort = var("RUSTLE_CLIF_PANIC") == "abort";
     let probe = is_probe(flags);
+    // Cargo does not pass --target for binary artifacts built for the
+    // host. CARGO_BIN_NAME distinguishes them from ordinary build scripts.
     let strict_bin = mixed
-        && option(flags, "--target")?.is_some()
+        && (option(flags, "--target")?.is_some() || env::var_os("CARGO_BIN_NAME").is_some())
         && !probe
         && option(flags, "--crate-type")? == Some("bin")
         && super::bare_root(flags);
@@ -1037,7 +1039,7 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
     if target.and_then(cross_linker).is_some() && var("RUSTLE_CLIF_ONLY") != "1" {
         return Err("Cross-compilation requires Cranelift-only mode".into());
     }
-    if target.is_some() && !probe {
+    if (target.is_some() || strict_bin) && !probe {
         super::watch::profiles::record(flags)?;
         cmd.env("RUSTLE_HOSTED", "1");
         backend = env::var("RUSTLE_BACKEND")?;
@@ -1058,8 +1060,18 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
         if matches!(option(flags, "--crate-type")?, Some("lib" | "rlib")) {
             cmd.env_remove("RUSTLE_MIR_OUT");
         }
-    } else if !probe && var("RUSTLE_TRACE") == "1" {
-        eprintln!("rustle-clif: host");
+    } else if !probe {
+        // Keep host libraries on Cranelift, with MIR for bare build tools.
+        if mixed
+            && crate_types(flags)?
+                .iter()
+                .any(|kind| matches!(*kind, "lib" | "rlib"))
+        {
+            cmd.arg("-Zalways-encode-mir");
+        }
+        if var("RUSTLE_TRACE") == "1" {
+            eprintln!("rustle-clif: host");
+        }
     }
     // Put the selected backend and sysroot before caller-provided arguments.
     // A trailing option missing its value must not consume these flags.
