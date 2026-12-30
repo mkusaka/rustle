@@ -1189,19 +1189,25 @@ def classify_bare(metadata, flags, *, running=False):
     bins, examples = groups["--bin"], groups["--example"]
     hosted = "--lib" in flags
     defaults = not bins and not examples and "--bins" not in flags and "--examples" not in flags and not hosted
-    found = library = False
-    for p in metadata.get("packages", []):
+
+    def selected(package):
         if workspace:
-            if p["name"] in groups["--exclude"]:
-                continue
-        elif groups["--package"]:
-            if p["name"] not in groups["--package"]:
-                continue
-        elif p["id"] not in metadata["workspace_default_members"]:
-            continue
+            return package["name"] not in groups["--exclude"]
+        if groups["--package"]:
+            return package["name"] in groups["--package"]
+        return package["id"] in metadata["workspace_default_members"]
+
+    members = [p for p in metadata.get("packages", []) if selected(p)]
+    choices = [p["default_run"] for p in members if p.get("default_run")] if running and defaults else []
+    if len(choices) > 1:
+        return False, False
+    found = library = run_seen = False
+    for p in members:
         member_selected = False
         for target in p["targets"]:
             if target["kind"][0] == "bin":
+                if choices and target.get("name") != choices[0]:
+                    continue
                 named, aggregate = target.get("name") in bins, defaults or "--bins" in flags
             elif target["kind"][0] == "example":
                 named, aggregate = target.get("name") in examples, "--examples" in flags
@@ -1209,6 +1215,10 @@ def classify_bare(metadata, flags, *, running=False):
                 continue
             if not named and (not aggregate or (not running and not enabled_bin(flags, p, target))):
                 continue
+            if running:
+                if run_seen:
+                    return False, False
+                run_seen = True
             if not bare_root([target["src_path"]]):
                 hosted = True
                 continue

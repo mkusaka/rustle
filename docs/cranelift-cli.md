@@ -22,6 +22,11 @@ MIR adapter and cannot use `RUSTLE_CLIF_ONLY=1`. Backend selection
 uses Cargo metadata, local feature aliases and source markers. Macros
 that generate an entry point can evade detection.
 
+When you omit `--bin` and `--example`, `cargo rustle run` and
+`cargo rustle watch --run` look for a single `default-run` across the
+selected workspace members. Cargo reports an ambiguity if several members
+declare defaults. Build commands still consider all selected binaries.
+
 ## Try it with the pinned rustup compiler
 
 Start in the Rustle repository after [setup](../README.md). This route
@@ -689,7 +694,9 @@ In acyclic functions, floating-point slices support `.len()` and indexing
 by a literal or an inactive `usize`. The selected element must be in bounds
 for both the primal slice and each shadow slice. Empty slices work on paths
 without an element access. A function taking a single floating-point slice
-can return `a.iter().sum()` in forward or reverse mode. Every shadow must
+or shared `&Vec<f32>` or `&Vec<f64>` can return `a.iter().sum()` in forward
+or reverse mode. The vector reduction uses the initialized length of each
+vector, regardless of allocation capacity. Every shadow must
 cover the primal length. Reverse mode adds the seed to each corresponding
 element and leaves any trailing shadow elements unchanged. Other iterator
 adapters and user-defined folds on dynamic slices remain unsupported.

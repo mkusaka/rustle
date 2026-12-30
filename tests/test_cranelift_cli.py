@@ -164,6 +164,15 @@ class WorkspaceSelection(unittest.TestCase):
                          ["--example=minimal", "--example=normal"], ["--bins", "--example=minimal"]):
                 self.assertFalse(bare(data, ["-pbare", *args]), args)
             self.assertTrue(bare(data, ["-pbare", "--bin", "bare", "--example=minimal"]))
+            data["packages"][0]["default_run"] = "bare"
+            self.assertTrue(bare(data, ["-pbare"], running=True))
+            data["workspace_default_members"] = ["bare", "host"]
+            self.assertTrue(bare(data, [], running=True))
+            data["packages"][1]["default_run"] = "host"
+            self.assertFalse(bare(data, [], running=True))
+            self.assertFalse(bare(data, ["-pbare"]))
+            self.assertFalse(bare(data, ["-pbare", "--bin=hosted"], running=True))
+            self.assertFalse(bare(data, ["-pbare", "--example=normal"], running=True))
 
 
 class WatchProfiles(unittest.TestCase):
@@ -1605,6 +1614,57 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                 self.assertTrue("selected ... ok" in test.stdout)
                 self.assertTrue((member / "target/rustle").is_dir())
                 self.assertFalse((self.root / "target").exists())
+
+    def test_workspace_default_run_ignores_unselected_entry(self):
+        self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        (self.root / "Cargo.toml").write_text('[workspace]\nmembers=["app","other"]\nresolver="2"\n')
+        other = self.root / "other"
+        (other / "src").mkdir(parents=True)
+        (other / "Cargo.toml").write_text('[package]\nname="other"\nversion="0.1.0"\nedition="2021"\n')
+        (other / "src/main.rs").write_text('#![no_main]\ncompile_error!("unselected package");')
+        member = self.root / "app"
+        (member / "src/bin").mkdir(parents=True)
+        (member / "Cargo.toml").write_text(
+            '[package]\nname="selected"\nversion="0.1.0"\nedition="2021"\ndefault-run="show"\n')
+        (member / "src/bin/show.rs").write_text('fn main() { println!("selected"); }')
+        (member / "src/bin/firmware.rs").write_text('#![no_main]\ncompile_error!("unselected entry");')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item)
+                for args in ([], ["-p", "selected"]):
+                    result = self.invoke("run", *args, **env)
+                    self.assertEqual(result.stdout.strip(), "selected")
+        with (other / "Cargo.toml").open("a") as manifest:
+            manifest.write('default-run="other"\n')
+        for item in ("0", "1"):
+            ambiguous = self.invoke("run", RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1",
+                                    RUSTLE_PYTHON=item, ok=False)
+            self.assertTrue("could not determine which binary" in ambiguous.stderr)
+
+    def test_duplicate_workspace_run_targets(self):
+        self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        (self.root / "Cargo.toml").write_text('[workspace]\nmembers=["host","firmware"]\nresolver="2"\n')
+        for name in ("host", "firmware"):
+            member = self.root / name
+            member.mkdir()
+            host = name == "host"
+            (member / "Cargo.toml").write_text(
+                f'[package]\nname="{name}"\nversion="0.1.0"\nedition="2021"\n'
+                + ('default-run="shared"\n' if host else '[features]\nboot=[]\n')
+                + '[[bin]]\nname="shared"\npath="main.rs"\n'
+                + ('' if host else 'required-features=["boot"]\n')
+                + '[[example]]\nname="shared"\npath="sample.rs"\n')
+            for target in ("main.rs", "sample.rs"):
+                (member / target).write_text("fn main() {}" if host else "#![no_main]")
+        for item in ("0", "1"):
+            for args in ([], ["--bin", "shared"], ["--example=shared"],
+                         ["--bin=shared", "--features=firmware/boot"]):
+                with self.subTest(python=item, args=args):
+                    result = self.invoke("run", *args, RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1",
+                                         RUSTLE_PYTHON=item, ok=False)
+                    self.assertTrue("can run at most one executable" in result.stderr)
 
     def test_workspace_selection_and_command_aliases(self):
         self.require_clif()

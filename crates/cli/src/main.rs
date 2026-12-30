@@ -382,21 +382,37 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
     let all_examples = flags.iter().any(|flag| flag == "--examples");
     let mut hosted = flags.iter().any(|flag| flag == "--lib");
     let defaults = bins.is_empty() && examples.is_empty() && !all_bins && !all_examples && !hosted;
-    let mut found = false;
-    for p in data["packages"].as_array().into_iter().flatten() {
-        let name = p["name"].as_str().unwrap_or_default();
-        let selected = if all {
-            !exclusions.contains(&name)
-        } else if !packages.is_empty() {
-            packages.contains(&name)
-        } else {
-            data["workspace_default_members"]
-                .as_array()
-                .is_some_and(|ids| ids.contains(&p["id"]))
-        };
-        if !selected {
-            continue;
+    let members = data["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| {
+            let name = p["name"].as_str().unwrap_or_default();
+            if all {
+                !exclusions.contains(&name)
+            } else if !packages.is_empty() {
+                packages.contains(&name)
+            } else {
+                data["workspace_default_members"]
+                    .as_array()
+                    .is_some_and(|ids| ids.contains(&p["id"]))
+            }
+        });
+    // Cargo chooses a single default-run across all selected packages.
+    // Leave ambiguous runs to Cargo for the normal selection diagnostic.
+    let default_run = if running && defaults {
+        let mut choices = members.clone().filter_map(|p| p["default_run"].as_str());
+        let first = choices.next();
+        if choices.next().is_some() {
+            return Ok(false);
         }
+        first
+    } else {
+        None
+    };
+    let mut found = false;
+    let mut run_seen = false;
+    for p in members {
         let mut member_selected = false;
         let mut library = false;
         for target in p["targets"].as_array().into_iter().flatten() {
@@ -406,12 +422,21 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
                     library = true;
                     continue;
                 }
+                Some("bin") if default_run.is_some_and(|chosen| chosen != name) => continue,
                 Some("bin") => (bins.contains(&name), defaults || all_bins),
                 Some("example") => (examples.contains(&name), all_examples),
                 _ => continue,
             };
             if !named && (!aggregate || (!running && !enabled_bin(flags, p, target))) {
                 continue;
+            }
+            // A run must name a unique target across the selected packages,
+            // even if one matching binary has inactive required features.
+            if running {
+                if run_seen {
+                    return Ok(false);
+                }
+                run_seen = true;
             }
             if !target["src_path"]
                 .as_str()
@@ -2029,8 +2054,16 @@ mod tests {
                 "kind": [kind], "name": name, "src_path": root.path().join(member).join("src/main.rs")
             }));
         }
+        bare["default_run"] = "bare".into();
         for (args, expected) in [
-            (&["-pbare", "--bin=bare", "--bin", "hosted"][..], false),
+            (&["run", "-pbare"][..], true),
+            (&["run", "-pbare", "-phost"], true),
+            (&["r", "-pbare"], true),
+            (&["watch", "--run", "-pbare"], true),
+            (&["build", "-pbare"], false),
+            (&["run", "-pbare", "--bin=hosted"], false),
+            (&["run", "-pbare", "--example=normal"], false),
+            (&["-pbare", "--bin=bare", "--bin", "hosted"], false),
             (&["-pbare", "--bin=bare", "--example", "normal"], false),
             (&["-pbare", "--example=minimal", "--example=normal"], false),
             (&["-pbare", "--bin", "bare", "--example=minimal"], true),
