@@ -258,3 +258,14 @@ with `--control-only` and omit the plugin argument. This produced 140 passes
 and four ignored cases across 28 modules. The Ohm host build uses
 `--expect` with the digest of the sorted control results so that it can
 verify the same cases without invoking LLVM on the candidate host.
+
+### AArch64 rounding arithmetic
+
+`python3 tools/test-aarch64-rdm.py "$root/bin/rustc" "$plugin"` requires
+Unicorn and pyelftools. The test runs the stock and candidate functions
+under the emulator's maximum AArch64 CPU model. Each side is checked
+against integer arithmetic for 6,144 lane values across SQRDMULH
+with rounding, SQRDMLAH and SQRDMLSH. The corpus covers signed 16-bit
+and 32-bit lanes in both vector widths, ties and saturation after
+accumulation. It checks the returned values only. The expanded CLIF
+arithmetic does not update the architectural FPSR saturation flag.

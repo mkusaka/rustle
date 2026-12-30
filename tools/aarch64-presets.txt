@@ -1,11 +1,12 @@
-ampere1 ampere1a ampere1b ampere1c apple-a15 apple-a16 apple-a17 apple-m4 apple-m5 fujitsu-monaka gb10 grace hip12 neoverse-512tvb neoverse-v1 olympus oryon-1 rigel apple-m2 apple-m3: aes crc dotprod fp16 i8mm lse neon sha2 sha3
-cortex-a55 cortex-a65 cortex-a65ae cortex-a75 cortex-a76 cortex-a76ae cortex-a77 cortex-a78 cortex-a78ae cortex-a78c cortex-x1 cortex-x1c exynos-m4 exynos-m5 neoverse-e1 neoverse-n1 tsv110: aes crc dotprod fp16 lse neon sha2
-apple-a13 apple-a14 apple-m1: aes crc dotprod fp16 lse neon sha2 sha3
-saphira: aes crc dotprod lse neon sha2
-a64fx apple-a11 apple-a12 carmel: aes crc fp16 lse neon sha2
-thunderx2t99 thunderx3t110: aes crc lse neon sha2
-apple-a10 cortex-a34 cortex-a35 cortex-a53 cortex-a57 cortex-a72 cortex-a73 exynos-m3 falkor kryo thunderx thunderxt81 thunderxt83 thunderxt88: aes crc neon sha2
+ampere1 ampere1a ampere1b ampere1c apple-a15 apple-a16 apple-a17 apple-m4 apple-m5 fujitsu-monaka gb10 grace hip12 neoverse-512tvb neoverse-v1 olympus oryon-1 rigel apple-m2 apple-m3: aes crc dotprod fp16 i8mm lse neon rdm sha2 sha3
+cortex-a55 cortex-a65 cortex-a65ae cortex-a75 cortex-a76 cortex-a76ae cortex-a77 cortex-a78 cortex-a78ae cortex-a78c cortex-x1 cortex-x1c exynos-m4 exynos-m5 neoverse-e1 neoverse-n1 tsv110: aes crc dotprod fp16 lse neon rdm sha2
+apple-a13 apple-a14 apple-m1: aes crc dotprod fp16 lse neon rdm sha2 sha3
+saphira: aes crc dotprod lse neon rdm sha2
+a64fx apple-a11 apple-a12 carmel: aes crc fp16 lse neon rdm sha2
+thunderx2t99 thunderx3t110: aes crc lse neon rdm sha2
+apple-a10 falkor: aes crc neon rdm sha2
+cortex-a34 cortex-a35 cortex-a53 cortex-a57 cortex-a72 cortex-a73 exynos-m3 kryo thunderx thunderxt81 thunderxt83 thunderxt88: aes crc neon sha2
 apple-a7: aes neon sha2
-c1-nano c1-premium c1-pro c1-ultra cortex-a320 cortex-a510 cortex-a520 cortex-a520ae cortex-a710 cortex-a715 cortex-a720 cortex-a720ae cortex-a725 cortex-x2 cortex-x3 cortex-x4 cortex-x925 neoverse-n2 neoverse-n3 neoverse-v2 neoverse-v3 neoverse-v3ae: crc dotprod fp16 i8mm lse neon
-cortex-r82 cortex-r82ae: crc dotprod fp16 lse neon
+c1-nano c1-premium c1-pro c1-ultra cortex-a320 cortex-a510 cortex-a520 cortex-a520ae cortex-a710 cortex-a715 cortex-a720 cortex-a720ae cortex-a725 cortex-x2 cortex-x3 cortex-x4 cortex-x925 neoverse-n2 neoverse-n3 neoverse-v2 neoverse-v3 neoverse-v3ae: crc dotprod fp16 i8mm lse neon rdm
+cortex-r82 cortex-r82ae: crc dotprod fp16 lse neon rdm
 generic: neon

@@ -26,7 +26,7 @@ def generate(arm=False):
         flags = sorted(re.findall(r'^target_feature="([^"]+)"$', cfg, re.M))
         # Pre-x86-64 CPUs are not valid targets for the staged host.
         if arm:
-            mapped = {"neon", "aes", "sha2", "sha3", "crc", "lse", "fp16", "dotprod", "i8mm"}
+            mapped = {"neon", "aes", "sha2", "sha3", "crc", "lse", "fp16", "dotprod", "i8mm", "rdm"}
             if "neon" in flags:
                 groups[" ".join(sorted(mapped.intersection(flags)))].append(cpu)
         elif {"sse", "sse2", "x87", "fxsr"} <= set(flags):

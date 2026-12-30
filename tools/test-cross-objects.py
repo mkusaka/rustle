@@ -101,6 +101,8 @@ check_cfg("x86_64-linux-android", {"popcnt", "sse4.2"}, {"avx"})
 check_cfg("aarch64-apple-darwin", {"dotprod", "lse", "fp16", "neon"}, {"sve"})
 check_cfg("aarch64-unknown-linux-gnu", {"neon"}, {"dotprod", "lse"})
 check_cfg("aarch64-unknown-linux-gnu", {"dotprod", "lse"}, {"sve"}, "-Ctarget-feature=+dotprod,+lse")
+check_cfg("aarch64-unknown-linux-gnu", {"rdm"}, {"sve"}, "-Ctarget-feature=+rdm")
+check_cfg("aarch64-unknown-linux-gnu", {"neon"}, {"rdm"}, "-Ctarget-cpu=apple-m1", "-Ctarget-feature=-rdm")
 check("aarch64-unknown-linux-gnu", b"requires feature neon", "-Ctarget-feature=-neon")
 
 # A direct call must not require an ELF GOT relocation in Windows ARM64 COFF.

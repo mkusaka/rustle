@@ -75,7 +75,7 @@ fn rustle_aarch64_features(sess: &EarlySession, defaults: &[Symbol]) -> UnordSet
     }
     // The backend provides dedicated lowering for these intrinsics in
     // llvm_aarch64.rs. Do not advertise whole CPU revisions or SVE.
-    ["neon", "aes", "sha2", "sha3", "crc"].into_iter()
+    ["neon", "aes", "sha2", "sha3", "crc", "rdm"].into_iter()
         .chain(RUSTLE_AARCH64_FLAGS.iter().map(|&(rust, _)| rust))
         .map(Symbol::intern)
         .filter(|sym| features.contains(sym))
@@ -83,3 +83,55 @@ fn rustle_aarch64_features(sess: &EarlySession, defaults: &[Symbol]) -> UnordSet
 }
 """
 lib.write_text(text)
+
+# LLVM names here identify rustc intrinsics. The expansion emits only CLIF.
+arm = lib.parent / "intrinsics/llvm_aarch64.rs"
+anchor = '        "llvm.aarch64.isb" => {'
+text = arm.read_text()
+if text.count(anchor) != 1:
+    raise SystemExit("Unexpected AArch64 intrinsic dispatcher")
+names = [f'"llvm.aarch64.neon.{op}.{shape}"'
+         for op in ("sqrdmulh", "sqrdmlah", "sqrdmlsh")
+         for shape in ("v4i16", "v8i16", "v2i32", "v4i32")]
+cases = "        " + "\n        | ".join(names) + """ => {
+            let (acc, x, y) = if intrinsic.contains(".sqrdmulh.") {
+                intrinsic_args!(fx, args => (x, y); intrinsic);
+                (None, x, y)
+            } else {
+                intrinsic_args!(fx, args => (a, x, y); intrinsic);
+                (Some(a), x, y)
+            };
+            let (count, lane) = ret.layout().ty.simd_size_and_type(fx.tcx);
+            let layout = fx.layout_of(lane);
+            let narrow = fx.clif_type(lane).unwrap();
+            let (wide, shift) = if narrow == types::I16 { (types::I32, 15) } else { (types::I64, 31) };
+            for i in 0..count {
+                let lhs = x.value_lane(fx, i).load_scalar(fx);
+                let rhs = y.value_lane(fx, i).load_scalar(fx);
+                let lhs = fx.bcx.ins().sextend(wide, lhs);
+                let rhs = fx.bcx.ins().sextend(wide, rhs);
+                let mut v = fx.bcx.ins().imul(lhs, rhs);
+                // Negate before rounding for subtraction. Saturate only
+                // after accumulation, even for MIN times MIN.
+                if intrinsic.contains(".sqrdmlsh.") {
+                    v = fx.bcx.ins().ineg(v);
+                }
+                let bias = fx.bcx.ins().iconst(wide, 1i64 << (shift - 1));
+                v = fx.bcx.ins().iadd(v, bias);
+                v = fx.bcx.ins().sshr_imm_u(v, shift);
+                if let Some(a) = acc {
+                    let addend = a.value_lane(fx, i).load_scalar(fx);
+                    let addend = fx.bcx.ins().sextend(wide, addend);
+                    v = fx.bcx.ins().iadd(v, addend);
+                }
+                let min = fx.bcx.ins().iconst(wide, -(1i64 << shift));
+                let max = fx.bcx.ins().iconst(wide, (1i64 << shift) - 1);
+                v = fx.bcx.ins().smax(v, min);
+                v = fx.bcx.ins().smin(v, max);
+                let result = fx.bcx.ins().ireduce(narrow, v);
+                ret.place_lane(fx, i).write_cvalue(fx, CValue::by_val(result, layout));
+            }
+        }
+
+"""
+arm.write_text(text.replace(anchor, cases + anchor))
