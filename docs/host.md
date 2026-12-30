@@ -568,7 +568,12 @@ before that argument or the explicit `--` delimiter.
 Run a single-file package with `cargo +rustle -Zscript tool.rs arg`.
 Use an explicit path for extensionless scripts, such as
 `cargo +rustle -Zscript ./tool arg`. Arguments following the script path
-are passed directly to the program.
+are passed directly to the program. With `script = true` under
+`[unstable]` in `.cargo/config.toml`, use `cargo +rustle tool.rs arg`.
+The shim also accepts `--config unstable.script=true` and the profile
+opt-ins `-Zprofile-rustflags`, `-Zcodegen-backend` and
+`-Zpanic-immediate-abort` before a subcommand. Rustle still validates
+the selected profile and backend.
 For a nightly workspace with artifact dependencies, use
 `cargo +rustle -Zbindeps build`. Record a session with
 `cargo +rustle -Zbuild-analysis --config build.analysis.enabled=true build`

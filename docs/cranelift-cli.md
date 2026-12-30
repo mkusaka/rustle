@@ -342,6 +342,11 @@ documentation gated by `#[cfg(docsrs)]`, run
 Cargo gives `CARGO_ENCODED_RUSTDOCFLAGS` and then `RUSTDOCFLAGS` precedence
 over these settings.
 
+Cargo also evaluates conditional target tables for `rustflags`, `rustdocflags`
+and `runner` in config files and inline overrides. For example, `[target.'cfg(all(unix, target_arch = "aarch64"))']`
+with `rustflags = ["--cfg=arm_ci"]` enables the flag for AArch64 Unix targets.
+The same restrictions on flag values apply to every target table.
+
 Other supported keys are `build.jobs`, `build.incremental`, `build.target-dir`, `build.build-dir`, `net.offline`, `net.retry`
 and `profile.<name>.<field>`, where the field is `opt-level`, `codegen-units`,
 `debug`, `debug-assertions`, `overflow-checks`, `strip`, `split-debuginfo`, `inherits`,

@@ -312,6 +312,18 @@ binfmt registration, use `--subprocess exclude` and run the complementary
 `--subprocess only` selection on the target host. The default includes
 both sets. A child that cannot execute a foreign binary fails the test.
 
+Use `--panics` in place of `--discover` for standalone `run-fail` tests
+with literal `error-pattern` directives. The runner preserves each source
+file and checks that each backend independently exits with status 101
+and prints all required diagnostics to stderr in order. It then compares
+the two outputs with the same thread ID normalization as for passing
+programs. Sharding and subprocess selection work in both modes.
+
+```bash
+python3 tools/test-cross-ui.py "$plugin" "$RUSTLE_HOST_ARCHIVE" --arch aarch64 --panics
+python3 tools/test-cross-ui.py "$plugin" "$RUSTLE_HOST_ARCHIVE" --arch riscv64 --panics
+```
+
 The separate RV64 frame test exercises wrapping arithmetic, including
 copies with larger stack frames. It checks that branch veneers cannot
 overwrite a pending stack adjustment during function entry or return.

@@ -109,6 +109,22 @@ class Discovery(unittest.TestCase):
         self.assertEqual(failures, ["aarch64/" + name])
         self.assertIn("no-runtime subprocess failed", str(report.call_args_list))
 
+    def test_cross_panic_requires_status_and_ordered_diagnostics_on_both_backends(self):
+        compare = runpy.run_path(str(Path(runner["__file__"]).with_name("test-cross-ui.py")))["compare"]
+        source = b"//@ run-fail\n//@ error-pattern: first\n//@ error-pattern: second\nfn main(){}"
+        for status, stderr, expected in ((101, b"first second", []), (0, b"first second", ["aarch64/x.rs"]),
+                                         (101, b"second first", ["aarch64/x.rs"])):
+            def run(command, *, cwd, **kwargs):
+                if "./x.rs" in command:
+                    self.assertEqual(Path(cwd, "x.rs").read_bytes(), source)
+                    Path(cwd, "program").touch()
+                    return subprocess.CompletedProcess(command, 0)
+                return subprocess.CompletedProcess(command, status, b"", stderr)
+
+            with self.subTest(status=status, stderr=stderr), patch("subprocess.check_output", return_value="sysroot"), \
+                    patch("subprocess.run", side_effect=run), patch("sys.stderr"), patch("builtins.print"):
+                self.assertEqual(compare("candidate", "aarch64", {"ui/x.rs": source}, ["x.rs"]), expected)
+
     def test_subprocess_partition(self):
         select = runpy.run_path(str(Path(runner["__file__"]).with_name("test-cross-ui.py")))["select_process_cases"]
         files = {"ui/a.rs": b"//@ run-pass\n//@ needs-subprocess\n",

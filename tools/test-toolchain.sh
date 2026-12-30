@@ -92,6 +92,13 @@ RS
     CARGO_HOME="$tmp/script-home" proxy --offline -Zscript script.rs --help -- -Zother >script-out 2>script-log
     grep -Fxq -- '--help|--|-Zother' script-out
     grep -Fq '"backend":"cranelift"' script-log
+    mkdir -p script-config/.cargo
+    printf '[unstable]\nscript = true\n' >script-config/.cargo/config.toml
+    cp script.rs script-config/
+    CARGO_HOME="$tmp/script-home" proxy -C script-config -Zunstable-options --offline \
+        script.rs --config app.toml >configured-out 2>configured-log
+    grep -Fxq -- '--config|app.toml' configured-out
+    grep -Fq '"backend":"cranelift"' configured-log
     cp script.rs tool
     CARGO_UNSTABLE_SCRIPT=true CARGO_HOME="$tmp/script-home" proxy --offline ./tool arg >tool-out 2>tool-log
     grep -Fxq arg tool-out

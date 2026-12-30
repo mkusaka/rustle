@@ -209,7 +209,7 @@ def dependency_path(key):
 
 def target_field(key):
     prefix, _, field = key.rpartition(".")
-    if prefix.startswith("target.") and prefix[7:] in (TARGET, *CROSS_LINKERS):
+    if prefix.startswith("target.") and (prefix[7:] in (TARGET, *CROSS_LINKERS) or conditional_target(key)):
         return field
     return None
 
@@ -262,7 +262,32 @@ def cfg_flags(value):
     return True
 
 
+def conditional_target(text):
+    return text.startswith(('target."cfg(', "target.'cfg("))
+
+
 def inline_config_allowed(text, *, targets_only=False):
+    # The first '=' can be inside Cargo's quoted target predicate.
+    if conditional_target(text.lstrip()):
+        import tomllib
+        if any(c in text for c in "\n\r#{}"):
+            return False
+        try:
+            table = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            return False
+        targets = table.get("target")
+        if len(table) != 1 or not isinstance(targets, dict) or len(targets) != 1:
+            return False
+        key, settings = next(iter(targets.items()))
+        if (not key.startswith("cfg(") or not key.endswith(")") or
+                any(ord(c) < 32 or 127 <= ord(c) < 160 for c in key) or
+                not isinstance(settings, dict) or len(settings) != 1):
+            return False
+        field, args = next(iter(settings.items()))
+        if field == "runner":
+            return config_args(args) is not None
+        return field in ("rustflags", "rustdocflags") and cfg_flags(args)
     key, _, value = text.partition("=")
     key, value = key.strip(" \t"), value.strip(" \t")
     quoted = value[1:-1] if len(value) >= 2 and value[0] in ("'", '"') and value[0] == value[-1] else None
@@ -295,7 +320,7 @@ def inline_config_allowed(text, *, targets_only=False):
             return quoted == linker
     if key == "build.jobs":
         return quoted == "default" or (number is not None and -(2**31) <= number < 2**31 and number != 0)
-    if key in ("build.incremental", "build.analysis.enabled", "net.offline"):
+    if key in ("build.incremental", "build.analysis.enabled", "net.offline", "unstable.script"):
         return boolean
     if value.startswith("-") or (number is not None and number >= 2**32):
         return False
@@ -357,7 +382,8 @@ def config_settings(table, base, prefix=""):
 
     for key, item in table.items():
         if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
-            if prefix.startswith("profile.") and prefix.endswith(".package"):
+            if ((prefix.startswith("profile.") and prefix.endswith(".package")) or
+                    (prefix == "target" and key.startswith("cfg(") and key.endswith(")"))):
                 key = json.dumps(key)
             else:
                 raise Error("unsupported inline --config file setting")

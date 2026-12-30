@@ -1,4 +1,4 @@
-"""Compare standalone upstream run-pass programs on native GNU/Linux or under QEMU."""
+"""Compare standalone upstream run-pass and panic programs on native GNU/Linux or under QEMU."""
 import argparse
 import os
 from pathlib import Path
@@ -64,7 +64,8 @@ def compare(plugin, arch, files, names):
         # rustc derives crate names used by type_name and module_path! from the input.
         filename = Path(name).name
         revision = arch if name == "asm/label-operand.rs" else ""
-        year, flags = ui["options"](source, revision, target_arch=arch)
+        directives, panic = ui["panic_requirements"](source)
+        year, flags = ui["options"](directives, revision, target_arch=arch)
         if b"extern crate libc" in source:
             flags.extend(ui["libc_args"](sysroot, target))
         with tempfile.TemporaryDirectory() as root:
@@ -89,7 +90,14 @@ def compare(plugin, arch, files, names):
                     no_runtime = name == "runtime/running-with-no-runtime.rs"
                     run_env = dict(env, PATH=str(cwd / "empty-path")) if no_runtime else env
                     result = subprocess.run([*runner, binary], cwd=cwd, env=run_env, capture_output=True,
-                                            timeout=60, check=True)
+                                            timeout=60, check=not panic)
+                    if panic:
+                        try:
+                            ui["check_panic"](result.returncode, result.stderr, panic)
+                        except RuntimeError as error:
+                            print(arch, name, label, error, file=sys.stderr)
+                            sys.stderr.buffer.write(result.stderr)
+                            continue
                     if no_runtime and result.stdout:
                         print(arch, name, label, "no-runtime subprocess failed", file=sys.stderr)
                         continue
@@ -129,19 +137,22 @@ if __name__ == "__main__":
     parser.add_argument("plugin", type=Path)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--arch", choices=TARGETS)
-    parser.add_argument("--discover", action="store_true", help="run additional standalone UI tests")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--panics", action="store_true", help="run standalone run-fail tests with literal diagnostics")
+    mode.add_argument("--discover", action="store_true", help="run additional standalone UI tests")
     parser.add_argument("--subprocess", choices=("all", "only", "exclude"), default="all",
                         help="partition discovered tests by the needs-subprocess directive")
     parser.add_argument("--shard", nargs=2, type=int, metavar=("INDEX", "COUNT"),
                         help="run one interleaved shard of the discovered cases (one-based)")
     args = parser.parse_args()
-    if args.discover and not args.arch:
-        parser.error("--discover needs --arch for compiletest directive selection")
-    if (args.shard or args.subprocess != "all") and not args.discover:
-        parser.error("--shard and --subprocess require --discover")
+    discover = args.discover or args.panics
+    if discover and not args.arch:
+        parser.error("--discover or --panics needs --arch for compiletest directive selection")
+    if (args.shard or args.subprocess != "all") and not discover:
+        parser.error("--shard and --subprocess require --discover or --panics")
     plugin = args.plugin.resolve(strict=True)
-    if args.discover:
-        sources = ui["discover"](args.archive, target_arch=args.arch)
+    if discover:
+        sources = ui["discover"](args.archive, panics=args.panics, target_arch=args.arch)
         sources = select_process_cases(sources, args.subprocess)
         print(f"needs-subprocess={args.subprocess}: {len(sources)} cases before sharding", flush=True)
         names = shard(sources, *(args.shard or (1, 1)))

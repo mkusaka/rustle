@@ -97,8 +97,9 @@ fn dependency_path(key: &[&str]) -> bool {
 }
 
 fn target_field(key: &str) -> Option<&str> {
-    let (target, field) = key.strip_prefix("target.")?.split_once('.')?;
-    (target == crate::TARGET || crate::cross_linker(target).is_some()).then_some(field)
+    let (target, field) = key.strip_prefix("target.")?.rsplit_once('.')?;
+    (target == crate::TARGET || crate::cross_linker(target).is_some() || conditional_target(key))
+        .then_some(field)
 }
 
 fn flag_key(key: &str) -> bool {
@@ -185,7 +186,39 @@ fn cfg_flags(value: &toml::Value) -> bool {
     true
 }
 
+fn conditional_target(text: &str) -> bool {
+    text.starts_with("target.\"cfg(") || text.starts_with("target.'cfg(")
+}
+
 fn allowed(text: &str) -> bool {
+    // An equals sign inside the quoted predicate belongs to the key. Let
+    // TOML identify the one setting and Cargo evaluate the predicate.
+    if conditional_target(text.trim_start()) {
+        if text.contains(['\n', '\r', '#', '{', '}']) {
+            return false;
+        }
+        let Ok(table) = toml::from_str::<toml::Table>(text) else {
+            return false;
+        };
+        let Some(targets) = table.get("target").and_then(toml::Value::as_table) else {
+            return false;
+        };
+        return table.len() == 1
+            && targets.len() == 1
+            && targets.iter().all(|(key, value)| {
+                key.starts_with("cfg(")
+                    && key.ends_with(')')
+                    && !key.contains(char::is_control)
+                    && value.as_table().is_some_and(|fields| {
+                        fields.len() == 1
+                            && fields.iter().all(|(field, args)| match field.as_str() {
+                                "rustflags" | "rustdocflags" => cfg_flags(args),
+                                "runner" => config_args(args).is_some(),
+                                _ => false,
+                            })
+                    })
+            });
+    }
     let Some((key, value)) = text.split_once('=') else {
         return false;
     };
@@ -227,6 +260,7 @@ fn allowed(text: &str) -> bool {
         ["build", "jobs"] => {
             value.parse::<i32>().is_ok_and(|n| n != 0) || quoted == Some("default")
         }
+        ["unstable", "script"] => boolean,
         ["net", "offline"] | ["build", "incremental"] | ["build", "analysis", "enabled"] => boolean,
         ["net", "retry"] => number.is_some(),
         ["term", "quiet" | "verbose"] => boolean,
@@ -285,7 +319,9 @@ fn collect_settings(
     for (key, item) in table {
         let part = if bare_name(key) {
             key.clone()
-        } else if prefix.starts_with("profile.") && prefix.ends_with(".package") {
+        } else if (prefix.starts_with("profile.") && prefix.ends_with(".package"))
+            || (prefix == "target" && key.starts_with("cfg(") && key.ends_with(')'))
+        {
             serde_json::to_string(key)?
         } else {
             return Err(INVALID.into());
@@ -566,6 +602,7 @@ mod tests {
             "profile.dev.rustflags=['--cfg=project_ci']",
             "profile.dev.build-override.rustflags=['--cfg','build_cfg']",
             "profile.dev.package.'dep@1.0'.rustflags=['--cfg','dep_cfg']",
+            r#"target.'cfg(target_arch = "aarch64")'.rustflags=["--cfg=arm_ci"]"#,
             "term.quiet=true",
             "term.verbose=false",
             "term.progress.when='always'",
@@ -623,6 +660,9 @@ mod tests {
         }
         for value in [
             "config.toml",
+            "target.'cfg(unix)'.rustflags=['-Clinker=other']",
+            "target.'cfg(unix)'.linker='other'",
+            "target.'cfg(unix)'.rustflags=['--cfg=ok']\nbuild.rustc='other'",
             "profile.dev.rustflags='--cfg=project_ci'",
             "profile.dev.rustflags=['-Clto']",
             "profile.dev.package.*.rustflags=['--cfg=dep_cfg']",

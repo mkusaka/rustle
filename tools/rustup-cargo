@@ -65,7 +65,7 @@ while (( $# )); do
                 unstable-options)
                     unstable_options=true
                     globals+=("-Z$unstable") ;;
-                bindeps|build-analysis|build-std|build-std=*|build-std-features=*)
+                bindeps|build-analysis|build-std|build-std=*|build-std-features=*|profile-rustflags|codegen-backend|panic-immediate-abort)
                     globals+=("-Z$unstable") ;;
                 *)
                     echo 'Unsupported Rustle global -Z option.' >&2
@@ -86,7 +86,7 @@ done
 # Cargo also accepts extensionless scripts with a directory component.
 # Leave a bare command name alone even when a file of that name exists.
 direct_script=false
-if [[ $script == true && $# -gt 0 && ( $1 == *.rs || ( $1 == */* && ${1##*/} != *.* ) ) ]]; then
+if [[ $# -gt 0 && $1 != -* && ( $1 == *.rs || ( $1 == */* && ${1##*/} != *.* ) ) ]]; then
     direct_script=true
 fi
 if [[ -n $directory ]]; then
@@ -166,6 +166,15 @@ if [[ -n $resident ]]; then export RUSTLE_RESIDENT="$resident"; fi
 export CARGO="$host/bin/cargo"
 if [[ $nested == false ]]; then
     if [[ $direct_script == true ]]; then
+        # Cargo resolves opt-ins after -C, including project config, config
+        # files and explicit overrides. Query only this key, never a plugin.
+        if [[ $script != true ]]; then
+            enabled=$("$CARGO" "${globals[@]}" -Zunstable-options config get unstable.script --format=json-value 2>/dev/null) || enabled=false
+            if [[ $enabled != true ]]; then
+                echo "Running the file '$1' requires -Zscript." >&2
+                exit 2
+            fi
+        fi
         manifest=$1
         shift
         # Cargo treats everything after the script path as program arguments.

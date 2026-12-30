@@ -100,6 +100,27 @@ class RustupCargo(unittest.TestCase):
         self.assertEqual(self.invoke("-Zscript", "test", "-m", "src.rs"),
                          ["cargo-rustle", "rustle", "test", "-Zscript", "-m", "src.rs"])
 
+    def test_script_config_after_chdir(self):
+        project = self.shim.parents[1] / "local app"
+        project.mkdir()
+        tool = self.shim.parents[1] / "host/bin/cargo"
+        tool.write_text("""#!/usr/bin/env bash
+[[ $PWD == */'local app' && $1 == -Zunstable-options && $2 == --config=ci.toml &&
+   $3 == -Zunstable-options && $4 == config && $5 == get && $6 == unstable.script &&
+   $7 == --format=json-value && $# == 7 ]] || exit 1
+echo true
+""")
+        for path in ("demo.rs", "./tool"):
+            self.assertEqual(self.invoke("-Zunstable-options", "-C", str(project), "--config", "ci.toml",
+                                         path, "--config", "other.toml", "--help"),
+                             ["cargo-rustle", "rustle", "run", "-Zunstable-options", "--config=ci.toml",
+                              "--manifest-path=" + path, "--", "--config", "other.toml", "--help"])
+
+    def test_profile_globals(self):
+        for name in ("profile-rustflags", "codegen-backend", "panic-immediate-abort"):
+            self.assertEqual(self.invoke("-Z", name, "build"),
+                             ["cargo-rustle", "rustle", "build", "-Z" + name])
+
     def test_artifact_and_report_globals(self):
         self.assertEqual(self.invoke("-Z=bindeps", "build"),
                          ["cargo-rustle", "rustle", "build", "-Zbindeps"])

@@ -1368,6 +1368,36 @@ debug-assertions = false
                                          CARGO_HOME=str(self.root / "empty-home"))
                     self.assertEqual(result.stdout.strip(), "42")
 
+    def test_conditional_target_cfg(self):
+        self.require_clif()
+        config = self.root / "ci/flags.toml"
+        config.parent.mkdir()
+        (self.root / "src/main.rs").write_text(
+            '#[cfg(all(doc,not(doc_ci)))] compile_error!("missing doc cfg");\n'
+            'fn main(){println!("{}",std::env::var("RUNNER_MARKER").unwrap());}')
+        config.write_text("""[target.'cfg(unix)']
+runner = ["env", "RUNNER_MARKER=selected"]
+rustdocflags = ["--cfg=doc_ci","--check-cfg=cfg(doc_ci)"]
+rustflags = ["--cfg", "unix_ci", "--check-cfg=cfg(doc_ci)"]
+[target.'cfg(all(unix, target_arch = "aarch64"))']
+rustflags = ["--cfg=arm_ci"]
+""")
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                result = self.invoke("rustc", "-Zunstable-options", "--print", "cfg", "--config",
+                                     "ci/flags.toml", "--config",
+                                     """target.'cfg(target_arch = "x86_64")'.rustflags=["--cfg=x64_ci"]""",
+                                     RUSTLE_PYTHON=item)
+                expected = "arm_ci" if os.uname().machine == "aarch64" else "x64_ci"
+                self.assertEqual(set(result.stdout.splitlines()) & {"unix_ci", "arm_ci", "x64_ci"},
+                                 {"unix_ci", expected})
+                result = self.invoke("run", "--config", "ci/flags.toml", RUSTLE_PYTHON=item)
+                self.assertEqual(result.stdout.strip(), "selected")
+                self.invoke("doc", "--config", "ci/flags.toml", RUSTLE_PYTHON=item)
+                denied = self.invoke("check", "--config", """target.'cfg(unix)'.rustflags=["-Clto"]""",
+                                     RUSTLE_PYTHON=item, ok=False)
+                self.assertIn("inline --config", denied.stderr)
+
     def test_profile_cfg_flag_overrides(self):
         self.require_clif()
         (self.root / "build.rs").write_text(
@@ -2005,6 +2035,8 @@ debug-assertions = false
                 result = self.invoke("run", "-m", "direct.rs", CARGO_UNSTABLE_SCRIPT="true", **env)
                 self.assertEqual(result.stdout.strip(), "standalone")
                 self.assertFalse((self.root / "target").exists())
+                inline = self.invoke("run", "--config", "unstable.script=true", "-m", "direct.rs", **env)
+                self.assertEqual(inline.stdout.strip(), "standalone")
                 tests = self.invoke("test", "-Z", "script", "--manifest-path", "src/nested.rs", **env)
                 self.assertTrue("script_passes ... ok" in tests.stdout)
                 missing = self.invoke("test", "-m", "src/nested.rs", "--", "-Zscript", ok=False, **env)
