@@ -130,6 +130,21 @@ fn project_manifest(flags: &[String]) -> Result<PathBuf> {
     if let Some(path) = option(flags, "--manifest-path")? {
         return Ok(path.into());
     }
+    // Cargo accepts -m PATH, -mPATH, -m=PATH and short-option clusters.
+    // Stop at a value-taking option so -pmember never selects a manifest.
+    for (i, arg) in flags.iter().enumerate() {
+        if let Some(suffix) = arg
+            .strip_prefix('-')
+            .and_then(|s| s.trim_start_matches(['q', 'v', 'r']).strip_prefix('m'))
+        {
+            let path = if suffix.is_empty() {
+                flags.get(i + 1).ok_or("missing argument to -m")?.as_str()
+            } else {
+                suffix.strip_prefix('=').unwrap_or(suffix)
+            };
+            return Ok(path.into());
+        }
+    }
     Ok(nearest_manifest(&env::current_dir()?).unwrap_or_else(|| "Cargo.toml".into()))
 }
 
@@ -1756,6 +1771,25 @@ mod tests {
             configured_targets(&[foreign, quoted_host], None).unwrap(),
             (true, Default::default())
         );
+    }
+
+    #[test]
+    fn short_manifest_selection() {
+        let parse = |args: &[&str]| {
+            super::project_manifest(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        for flags in [
+            &["-m", "member/Cargo.toml"][..],
+            &["-vm=member/Cargo.toml"],
+            &["-rm", "member/Cargo.toml"],
+            &["-pmember", "-mmember/Cargo.toml"],
+        ] {
+            assert_eq!(
+                parse(flags).unwrap(),
+                std::path::Path::new("member/Cargo.toml")
+            );
+        }
+        assert!(parse(&["-m"]).is_err());
     }
 
     #[test]

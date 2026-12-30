@@ -247,7 +247,9 @@ all configured defaults. For scalar values, inline `--config build.target=...`
 takes precedence over `CARGO_BUILD_TARGET`, then the nearest `.cargo/config.toml`
 or legacy `.cargo/config`, followed by the Cargo home configuration. Cargo
 looks for configuration starting from the invocation directory, including
-when using `--manifest-path`. Target arrays combine across files and includes.
+when using `--manifest-path` or its short form `-m`. For example,
+`cargo rustle test -m project/Cargo.toml --lib` runs the library tests
+from a parent directory. Target arrays combine across files and includes.
 Use either host spelling, `aarch64-unknown-linux-gnu` or `riscv64gc-unknown-linux-gnu` as a
 string or an array. For example, to build for both the host and AArch64,
 pass `--config 'build.target=["host-tuple","aarch64-unknown-linux-gnu"]'`.

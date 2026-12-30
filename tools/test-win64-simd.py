@@ -13,14 +13,17 @@ BITS = 0xfff80000aabbccdd7faabbcc12345678
 
 
 def fixture(abi):
-    src = ["#![feature(repr_simd)]", h["SOURCE"].decode()]
+    src = ["#![feature(repr_simd,abi_vectorcall)]", h["SOURCE"].decode()]
     cases = []
-    for ty, lanes, width in (("u8", 1, 1), ("u32", 1, 4), ("f32", 1, 4), ("u8", 2, 2),
+    for ty, lanes, width in (("f32", 0, 4), ("f64", 0, 8),
+                             ("u8", 1, 1), ("u32", 1, 4), ("f32", 1, 4), ("u8", 2, 2),
                              ("u16", 2, 4), ("f32", 2, 8), ("u32", 2, 8), ("u16", 4, 8),
                              ("u8", 16, 16), ("f32", 4, 16), ("f64", 2, 16), ("u64", 2, 16)):
-        vector = f"V{ty}_{lanes}"
-        src.append(f"#[repr(simd)] pub struct {vector}([{ty};{lanes}]); impl Copy for {vector} {{}}")
-        for index in (0, 1, 3, 4, 5, 7):
+        # Zero lanes here denotes an ordinary scalar float.
+        vector = f"V{ty}_{lanes}" if lanes else ty
+        if lanes:
+            src.append(f"#[repr(simd)] pub struct {vector}([{ty};{lanes}]); impl Copy for {vector} {{}}")
+        for index in (0, 1, 3, 4, 5, 6, 7):
             args = "u64," * index
             named = "".join(f"a{i}:u64," for i in range(index))
             vals = "0," * index
@@ -33,11 +36,13 @@ def fixture(abi):
 """)
             one_int = lanes == 1 and ty.startswith("u")
             result = x86.UC_X86_REG_RAX if one_int else x86.UC_X86_REG_XMM0
-            cases.append((key, width, result, index if lanes > 1 else None))
+            xmm = abi == "vectorcall" and not one_int and index < 6
+            suffix = f"@@{index*8 + max(8, width)}" if abi == "vectorcall" else ""
+            cases.append((key, width, result, index if xmm or lanes > 1 else None, xmm, suffix))
     return "\n".join(src).encode(), cases
 
 
-def execute(caller, callee, width, result, index):
+def execute(caller, callee, width, result, index, xmm):
     cpu = Uc(UC_ARCH_X86, UC_MODE_64)
     cpu.mem_map(SEND, 0x60000 - SEND)
     cpu.mem_write(SEND, bytes(caller))
@@ -47,9 +52,21 @@ def execute(caller, callee, width, result, index):
     cpu.reg_write(x86.UC_X86_REG_RSP, STACK)
     cpu.reg_write(x86.UC_X86_REG_RCX, READ)
     cpu.reg_write(x86.UC_X86_REG_RDX, SRC)
+    # Both Windows conventions preserve these registers. In particular
+    # vectorcall cannot use SysV's RSI/RDI or XMM6..15 clobber set.
+    nonvolatile = {
+        getattr(x86, "UC_X86_REG_" + name): BITS & ((1 << 64) - 1)
+        for name in ("RBX", "RBP", "RSI", "RDI", "R12", "R13", "R14", "R15")
+    }
+    nonvolatile.update({x86.UC_X86_REG_XMM0 + i: BITS ^ i for i in range(6, 16)})
+    for reg, bits in nonvolatile.items():
+        cpu.reg_write(reg, bits ^ reg)
     cpu.emu_start(SEND, READ, count=256)
     assert cpu.reg_read(x86.UC_X86_REG_RIP) == READ
-    if index is not None:
+    if xmm:
+        bits = cpu.reg_read(x86.UC_X86_REG_XMM0 + index)
+        assert (bits ^ BITS) & ((1 << (8 * width)) - 1) == 0
+    elif index is not None:
         regs = (x86.UC_X86_REG_RCX, x86.UC_X86_REG_RDX, x86.UC_X86_REG_R8, x86.UC_X86_REG_R9)
         if index < len(regs):
             pointer = cpu.reg_read(regs[index])
@@ -63,6 +80,7 @@ def execute(caller, callee, width, result, index):
     cpu.emu_start(READ, STOP, count=256)
     assert cpu.reg_read(x86.UC_X86_REG_RIP) == STOP
     assert cpu.reg_read(x86.UC_X86_REG_RSP) == STACK + 8
+    assert all(cpu.reg_read(reg) == bits ^ reg for reg, bits in nonvolatile.items())
     return cpu.reg_read(result) & ((1 << (8 * width)) - 1)
 
 
@@ -70,14 +88,15 @@ def main(compiler, plugin):
     root = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
     objdump, = (root / "lib/rustlib").glob("*/bin/llvm-objdump")
     for target in ("x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu", "x86_64-pc-windows-gnullvm"):
-        for abi in ("C", "win64"):
+        for abi in ("vectorcall", "C", "win64"):
             source, cases = fixture(abi)
             stock = h["compile_code"](compiler, objdump, target, "llvm", source)
             rustle = h["compile_code"](compiler, objdump, target, plugin, source)
             for label, sender, receiver in (("control", stock, stock), ("receive", stock, rustle),
                                             ("send", rustle, stock)):
-                for key, width, result, index in cases:
-                    actual = execute(sender["send_" + key], receiver["read_" + key], width, result, index)
+                for key, width, result, index, xmm, suffix in cases:
+                    actual = execute(sender["send_" + key], receiver["read_" + key + suffix],
+                                     width, result, index, xmm)
                     expected = BITS & ((1 << (width * 8)) - 1)
                     if actual != expected:
                         raise AssertionError((target, abi, label, key, hex(actual), hex(expected)))

@@ -311,7 +311,9 @@ bare-metal s390x. These are compile and link checks only.
 For execution, run `python3 tools/test-s390x-calls.py "$root/bin/rustc" "$plugin"`
 with GNU s390x binutils and qemu-s390x. The Linux test passes seven
 integers interleaved with seven doubles across the register and stack
-boundary. An assembler entry point checks each returned argument.
+boundary. It also passes four struct layouts before and after register
+exhaustion and returns each struct across the compiler boundary.
+An assembler entry point checks 28 scalar results per combination.
 Both mixed compiler directions and both same-compiler controls pass
 at optimization levels 0 and 3. This fixture needs no target sysroot.
 
@@ -427,6 +429,10 @@ Unicorn and compare each result with a separate numerical model.
   forms and 2,688 lanes per compiler. Cases include ties, adjacent values,
   saturation boundaries, subnormal inputs, infinities and NaNs.
 
+Run `tools/test-aarch64-abs.py` the same way for 4,096 comparisons and
+absolute differences per compiler across 16 forms. NaN differences
+are checked by classification without comparing payloads.
+
 These checks cover result bits only. Floating-point and saturation status
 flags remain unverified.
 
@@ -434,10 +440,12 @@ flags remain unverified.
 
 `python3 tools/test-win64-simd.py "$root/bin/rustc" "$plugin"` compares
 MSVC, GNU and GNU-LLVM objects under Unicorn. The harness passes 12 vector
-shapes in six argument positions through C and explicit win64 functions.
-It checks pointer placement, alignment and payload bits across 864 calls
-between compilers and 432 LLVM controls. These probes cover arguments up
-to 16 bytes. They do not establish Windows vectorcall compatibility.
+shapes and two scalar float types in seven argument positions through C,
+win64 and vectorcall functions. It checks register and stack placement,
+symbol decoration, alignment, payload bits and nonvolatile registers
+across 1,764 calls between compilers and 882 LLVM controls. The tested
+vectors have power-of-two lane counts and occupy at most 16 bytes.
+Odd lane counts and larger vectors need separate coverage.
 
 ### Windows x64 frame recovery
 

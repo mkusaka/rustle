@@ -22,6 +22,32 @@ unsafe extern "C" {{ fn pick{i}({args})->{ty}; }}
         callee.append(f"""
 #[unsafe(no_mangle)] pub extern "C" fn pick{i}({args})->{ty} {{ a{i} }}
 """)
+    # Verify indirect returns as well as the placement of a struct after
+    # register exhaustion. Keep all fields distinct to catch slot swaps.
+    for k, fields in enumerate((("u64",), ("f64",), ("u64", "f64"), ("f64", "u64", "f64"))):
+        decl = ",".join(f"a{j}:{ty}" for j, ty in enumerate(fields))
+        name = f"Record{k}"
+        record = f"#[repr(C)] pub struct {name} {{ {decl} }}"
+        caller.append(record)
+        callee.append(record)
+        for count in (0, 6):
+            key = f"record{k}_{count}"
+            args = "".join(f"g{j}:u64, f{j}:f64," for j in range(count)) + "item:" + name
+            prefix = "".join(f"{j+1},{j+1}.0," for j in range(count))
+            caller.append(f'unsafe extern "C" {{ fn {key}({args})->{name}; }}')
+            callee.append(f'#[unsafe(no_mangle)] pub extern "C" fn {key}({args})->{name} {{ item }}')
+            base = len(types)+17
+            values = ",".join(f"a{j}:{base+j}" + (".0" if ty == "f64" else "")
+                              for j, ty in enumerate(fields))
+            for j, ty in enumerate(fields):
+                i = len(types)
+                types.append(ty)
+                caller.append(f"""
+#[unsafe(no_mangle)] pub extern "C" fn call{i}()->{ty} {{
+    unsafe {{ {key}({prefix}{name}{{{values}}}).a{j} }}
+}}
+""")
+    for i, ty in enumerate(types):
         asm.append(f"brasl %r14,call{i}")
         if ty == "f64":
             asm.extend([f"larl %r1,expected{i}", "cdb %f0,0(%r1)", f"jne fail{i}", f"jo fail{i}"])
@@ -33,11 +59,11 @@ unsafe extern "C" {{ fn pick{i}({args})->{ty}; }}
     asm.extend([".section .rodata", ".balign 8"])
     for i in range(len(types)):
         asm.append(f"expected{i}: .double {i+17}.0")
-    return caller, callee, "\n".join(asm)+"\n"
+    return caller, callee, len(types), "\n".join(asm)+"\n"
 
 
 def main(compiler, plugin):
-    caller, callee, start = fixture()
+    caller, callee, count, start = fixture()
     with tempfile.TemporaryDirectory() as cwd:
         def run(cmd, **opts):
             return subprocess.run(cmd, cwd=cwd, timeout=60, check=True, **opts)
@@ -54,7 +80,7 @@ def main(compiler, plugin):
                          ("control", "candidate"), ("candidate", "candidate")):
                 run(["s390x-linux-gnu-ld", "-o", "probe", "start.o", a+"caller.o", b+"callee.o"])
                 run(["qemu-s390x", "./probe"])
-                print(level, a, b, 14, flush=True)
+                print(level, a, b, count, flush=True)
 
 
 if __name__ == "__main__":

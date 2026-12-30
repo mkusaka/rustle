@@ -74,7 +74,7 @@ def compile_code(compiler, objdump, target, engine, source):
         if line.startswith("Disassembly of section"):
             active = None
             continue
-        label = re.fullmatch(r"([0-9a-f]+) <_?((?:read|send)_\w+|\.Lfn[0-9a-f]+)>:", line)
+        label = re.fullmatch(r"([0-9a-f]+) <_?((?:read|send)_\w+(?:@@\d+)?|\.Lfn[0-9a-f]+)>:", line)
         if label:
             address, name = label.groups()
             if name in code:

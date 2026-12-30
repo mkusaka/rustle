@@ -23,7 +23,11 @@ after("let mut incoming = fx.bcx.func.dfg.block_params(start_block).to_vec();", 
 after("let (stack_align, wide) = rustle_stack_args(fx, fn_abi, &mut call_args);", """        if let Some(map) = vectorcall(fx.tcx, fn_abi) {
             call_args = map.outgoing(fx, &call_args);
         }""")
-after("X86Call::SysV64 => CallConv::SystemV,", "            X86Call::Vectorcall => CallConv::SystemV,")
+after("X86Call::SysV64 => CallConv::SystemV,", """            X86Call::Vectorcall => if sess.target.is_like_windows {
+                CallConv::WindowsFastcall
+            } else {
+                CallConv::SystemV
+            },""")
 after("let mut plan = WideAbi::default();", """    if let Some(map) = vectorcall(tcx, abi) {
         return (Vec::new(), 16, map.plan);
     }""")

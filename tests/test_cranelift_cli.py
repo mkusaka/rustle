@@ -16,6 +16,16 @@ from test_hosted import ROOT, PLUGIN, CLI, NIGHTLY
 
 
 class WorkspaceSelection(unittest.TestCase):
+    def test_short_manifest_selection(self):
+        cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
+        parse = cli["manifest_path"]
+        for args in (["-m", "member/Cargo.toml"], ["-vm=member/Cargo.toml"],
+                     ["-rm", "member/Cargo.toml"], ["-pmember", "-mmember/Cargo.toml"]):
+            self.assertEqual(parse(args), "member/Cargo.toml")
+        self.assertIsNone(parse(["-pmember"]))
+        with self.assertRaises(cli["Error"]):
+            parse(["-m"])
+
     def test_project_target_precedence(self):
         cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
         with tempfile.TemporaryDirectory() as tmp:
@@ -1530,6 +1540,22 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                 self.assertTrue("proc_macro" in failed.stderr and "E0463" in failed.stderr,
                                 "expected missing proc_macro from incomplete sysroot")
                 self.invoke("build", RUSTLE_PYTHON=item)
+
+    def test_short_manifest_from_outside_workspace(self):
+        self.require_clif()
+        member = self.root / "project"
+        member.mkdir()
+        (self.root / "Cargo.toml").rename(member / "Cargo.toml")
+        (self.root / "src").rename(member / "src")
+        (member / "src/main.rs").write_text("fn main() {}\n#[test] fn selected() {}")
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                self.invoke("check", "-vm=project/Cargo.toml", "--tests", RUSTLE_PYTHON=item)
+                test = self.invoke("test", "-m", "project/Cargo.toml", "--bin", "clif_app",
+                                   "--", "--exact", "selected", RUSTLE_PYTHON=item)
+                self.assertTrue("selected ... ok" in test.stdout)
+                self.assertTrue((member / "target/rustle").is_dir())
+                self.assertFalse((self.root / "target").exists())
 
     def test_workspace_selection_and_command_aliases(self):
         self.require_clif()

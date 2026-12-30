@@ -69,6 +69,22 @@ def option(args, name):
     return next(option_values(args, name), None)
 
 
+def manifest_path(flags):
+    path = option(flags, "--manifest-path")
+    if path is not None:
+        return path
+    args = iter(flags)
+    for arg in args:
+        if match := re.fullmatch(r"-[qvr]*m(.*)", arg, re.DOTALL):
+            if match[1]:
+                return match[1].removeprefix("=")
+            path = next(args, None)
+            if path is None:
+                raise Error("missing argument to -m")
+            return path
+    return None
+
+
 def target_assignment(text):
     key, sep, _ = text.partition("=")
     parts = [part.strip(" \t") for part in key.split(".")]
@@ -1347,7 +1363,7 @@ def plan(command, args, env, watch_inputs=None):
 
     def workspace_metadata():
         cargo = env.get("CARGO") or "cargo"
-        manifest = option(flags, "--manifest-path")
+        manifest = manifest_path(flags)
         configs = ["--config=" + value for value in option_values(flags, "--config")]
         # Metadata lacks --target-dir. Let Cargo resolve whether build-dir
         # follows that override or has its own value in the config file.

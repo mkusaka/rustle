@@ -559,3 +559,37 @@ cases = "        " + "\n        | ".join(names) + """ => {
 
 """
 arm.write_text(text[:start] + cases + text[end:])
+
+text = arm.read_text()
+names = [f'"llvm.aarch64.neon.{op}.{shape}"'
+         for op in ("facge", "facgt") for shape in shapes]
+names += [f'"llvm.aarch64.neon.fabd.{shape.split(".")[1]}"'
+          for shape in shapes if shape.startswith("v")]
+cases = "        " + "\n        | ".join(names) + """ => {
+            intrinsic_args!(fx, args => (a, b); intrinsic);
+            let op = intrinsic.split('.').nth(3).unwrap();
+            let absolute = |fx: &mut FunctionCx<'_, '_, '_>, x: Value, y: Value| {
+                if op == "fabd" {
+                    let diff = fx.bcx.ins().fsub(x, y);
+                    return fx.bcx.ins().fabs(diff);
+                }
+                let lhs = fx.bcx.ins().fabs(x);
+                let rhs = fx.bcx.ins().fabs(y);
+                let cc = if op == "facge" { FloatCC::GreaterThanOrEqual } else { FloatCC::GreaterThan };
+                let cmp = fx.bcx.ins().fcmp(cc, lhs, rhs);
+                let int = if fx.bcx.func.dfg.value_type(x) == types::F32 { types::I32 } else { types::I64 };
+                let bit = fx.bcx.ins().uextend(int, cmp);
+                fx.bcx.ins().ineg(bit)
+            };
+            if ret.layout().ty.is_simd() {
+                simd_pair_for_each_lane(fx, a, b, ret, &|fx, _, _, x, y| absolute(fx, x, y));
+            } else {
+                let x = a.load_scalar(fx);
+                let y = b.load_scalar(fx);
+                let v = absolute(fx, x, y);
+                ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
+            }
+        }
+
+"""
+arm.write_text(text.replace(anchor, cases + anchor))

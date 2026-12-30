@@ -27,10 +27,11 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
                 matches!(arg.mode, PassMode::Direct(_))
                     && matches!(arg.layout.backend_repr, BackendRepr::SimdVector { .. })
             }));
+    let native_vector = native && abi.conv == CanonAbi::X86(X86Call::Vectorcall);
     if !win64 && abi.conv != CanonAbi::X86(X86Call::Vectorcall) {
         return None;
     }
-    if native && win64 {
+    if native && (win64 || native_vector) {
         if adapted_register(&abi.ret) || abi.args.iter().any(adapted_register) {
             tcx.dcx().fatal("wide SIMD by-value ABI requires SysV AMD64");
         }
@@ -47,7 +48,7 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
     // Six GPRs and eight XMM registers. Additional parameters are always
     // stack slots. Positions 4 and 5 have stack slots even when in XMM.
     let mut signature = Vec::new();
-    if !win64 {
+    if !win64 && !native_vector {
         signature.extend([AbiParam::new(types::I64); 6]);
         signature.extend([AbiParam::new(types::F64); 8]);
     }
@@ -60,6 +61,22 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
             || ty == types::F128
         {
             tcx.dcx().fatal("unsupported vectorcall parameter width");
+        }
+        if native_vector {
+            let kind = if i < 6 && (ty.is_float() || ty.is_vector()) {
+                let mut direct = param;
+                direct.rustle_vectorcall = true;
+                signature.push(direct);
+                VectorArg::Direct
+            } else if ty.is_vector() {
+                signature.push(AbiParam::new(types::I64));
+                VectorArg::Spill(ty)
+            } else {
+                signature.push(param);
+                VectorArg::Direct
+            };
+            positions.push((i, kind));
+            continue;
         }
         if win64 {
             // Win64 takes all wide vectors by pointer. Keep WindowsFastcall
@@ -136,7 +153,7 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
         signature,
         positions,
         plan,
-        win64,
+        win64: win64 || native_vector,
     })
 }
 

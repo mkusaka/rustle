@@ -365,6 +365,35 @@ replace("machinst/abi.rs", anchor, """                    ProbestackStrategy::Ou
                         }
                     }""")
 
+# Native Windows vectorcall shares WindowsFastcall's integer positions,
+# shadow space and nonvolatile registers. Only its first six positional
+# scalar FP and vector arguments use a distinct direct XMM assignment.
+f = "ir/extfunc.rs"
+anchor = "    pub extension: ArgumentExtension,"
+replace(f, anchor, anchor + """
+    /// Direct positional XMM argument on Windows x64 vectorcall.
+    pub rustle_vectorcall: bool,""")
+for purpose in ("purpose: ArgumentPurpose::Normal,", "purpose,"):
+    anchor = "            extension: ArgumentExtension::None,\n            " + purpose
+    replace(f, anchor, anchor + "\n            rustle_vectorcall: false,")
+f = "isa/x64/abi.rs"
+anchor = "            // Windows fastcall dictates that `__m128i` and `f128` parameters to"
+replace(f, anchor, """            if param.rustle_vectorcall {
+                assert!(is_fastcall && args_or_rets == ArgsOrRets::Args && next_param_idx < 6);
+                // Use the ordinary XMM register sequence, indexed by position.
+                let reg = get_fltreg_for_arg(CallConv::SystemV, next_param_idx, next_param_idx)
+                    .unwrap().to_real_reg().unwrap();
+                args.push(ABIArg::reg(reg, param.value_type, param.extension, param.purpose));
+                if next_param_idx >= 4 {
+                    next_stack += 8;
+                }
+                next_param_idx += 1;
+                next_vreg += 1;
+                continue;
+            }
+
+""" + anchor)
+
 # Apply TLS relaxation before cranelift-object interns relocation targets.
 # This avoids emitting an unused undefined __tls_get_addr symbol in every
 # object. Work in a private copy just like the code emitter above.
