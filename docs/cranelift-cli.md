@@ -753,8 +753,16 @@ archives against their index checksums. The same file-relative base applies
 to both layouts and to local crates.io patches such as
 `[patch.crates-io]` with `my_crate = { path = "local/my_crate" }`.
 Inline paths such as `--config 'patch.crates-io.my_crate.path="local/my_crate"'`
-are relative to the invocation directory. For a local dependency override
-that keeps the same dependency graph, set `paths = ["local/my_crate"]`
+are relative to the invocation directory. To patch two versions of the same
+crate, give each entry a distinct key and specify the package name.
+
+```toml
+[patch.crates-io]
+old = { package = "my_crate", path = "local/v1" }
+new = { package = "my_crate", path = "local/v2" }
+```
+
+For a local dependency override that keeps the same dependency graph, set `paths = ["local/my_crate"]`
 at the top level of the config file. The same path rules apply.
 Use a regular file. If its name contains `=`, give an explicit path such as
 `--config ./os=linux.toml` or `--config ci/os=linux.toml`. An `include` list can
@@ -1021,8 +1029,9 @@ code model uses PC-relative AUIPC and ADDI. The small code model
 uses absolute LUI and ADDI. PIC and PIE retain GOT addressing.
 RV64GC rejects the kernel and large models. The
 [relocation probe](../tools/test-riscv64-relocation.py) checks data
-and function addresses against pinned rustc, reassembles GNU listings,
-and executes Rust programs with both dynamic and static glibc.
+and function addresses against pinned rustc, including symbols supplied
+by a C shared library. It reassembles GNU listings and executes Rust
+programs with both dynamic and static glibc.
 
 The default TLS model is global-dynamic. On x86-64 and AArch64 GNU/Linux,
 use `-Ztls-model=initial-exec` for TLS available at
@@ -2191,7 +2200,10 @@ cargo rustle nextest run --locked --lib
 ```
 
 Watch reruns Cargo on workspace edits. For path dependencies outside the
-workspace it monitors `src/`, `build.rs` and `Cargo.toml`. From each external
+workspace it monitors `src/`, `build.rs` and `Cargo.toml`. This includes local
+paths in workspace `[patch]` and `[replace]` tables, plus `patch` and `paths`
+overrides in Cargo configuration or `--config`. An unused override can also
+wake Cargo, which decides whether any crate needs a rebuild. From each external
 manifest it follows explicit paths in dependencies and build-dependencies,
 including target-specific tables. This can include inactive optional or
 target-specific packages. It skips external dev-dependencies. When a

@@ -117,16 +117,73 @@ fn record_manifest(files: &mut ConfigFiles, manifest: &Path) {
     }
 }
 
+// metadata --no-deps reports the declared dependency, not its replacement.
+// Parse only explicit paths. Cargo remains responsible for selecting versions.
+fn local_overrides(root: &Path, configs: &[&str], files: &ConfigFiles) -> Vec<PathBuf> {
+    fn read(path: &Path) -> Option<toml::Table> {
+        if !path.is_file() {
+            return None;
+        }
+        toml::from_str(&fs::read_to_string(path).ok()?).ok()
+    }
+    fn add(table: &toml::Table, base: &Path, manifest: bool, paths: &mut Vec<PathBuf>) {
+        let mut replacements = |section: &toml::Table| {
+            for dep in section.values() {
+                if let Some(path) = dep.get("path").and_then(toml::Value::as_str)
+                    && !path.is_empty()
+                {
+                    paths.push(base.join(path));
+                }
+            }
+        };
+        if let Some(patches) = table.get("patch").and_then(toml::Value::as_table) {
+            for section in patches.values().filter_map(toml::Value::as_table) {
+                replacements(section);
+            }
+        }
+        if manifest {
+            if let Some(section) = table.get("replace").and_then(toml::Value::as_table) {
+                replacements(section);
+            }
+        } else if let Some(items) = table.get("paths").and_then(toml::Value::as_array) {
+            for path in items.iter().filter_map(toml::Value::as_str) {
+                if !path.is_empty() {
+                    paths.push(base.join(path));
+                }
+            }
+        }
+    }
+
+    let mut paths = Vec::new();
+    if let Some(table) = read(&root.join("Cargo.toml")) {
+        add(&table, root, true, &mut paths);
+    }
+    for (file, _) in &files.0 {
+        if let Some(base) = file.parent().and_then(Path::parent)
+            && let Some(table) = read(file)
+        {
+            add(&table, base, false, &mut paths);
+        }
+    }
+    for text in configs {
+        if let Ok(table) = toml::from_str::<toml::Table>(text) {
+            add(&table, Path::new("."), false, &mut paths);
+        }
+    }
+    paths
+}
+
 pub fn dependency_sources(
     data: &serde_json::Value,
     root: &Path,
+    configs: &[&str],
     inputs: &mut Vec<PathBuf>,
     files: &mut ConfigFiles,
     mut resolve: impl FnMut(&Path) -> Option<serde_json::Value>,
 ) -> Vec<PathBuf> {
     let mut inherited_paths = std::collections::BTreeMap::new();
     let mut sources = std::collections::BTreeSet::new();
-    let mut pending = Vec::new();
+    let mut pending = local_overrides(root, configs, files);
     for package in data["packages"].as_array().into_iter().flatten() {
         for dep in package["dependencies"].as_array().into_iter().flatten() {
             if let Some(path) = dep["path"].as_str() {
@@ -218,19 +275,15 @@ pub fn dependency_sources(
 type Stamp = Option<(u64, u64, i64, i64)>;
 
 fn stamp(path: &Path) -> Stamp {
-    metadata_stamp(fs::metadata(path))
-}
-
-fn metadata_stamp(meta: io::Result<fs::Metadata>) -> Stamp {
     use std::os::unix::fs::MetadataExt;
-    let m = meta.ok()?;
+    let m = fs::metadata(path).ok()?;
     Some((m.dev(), m.ino(), m.mtime(), m.mtime_nsec()))
 }
 
 // Keep the stamps from before the files were parsed. An edit during
 // discovery must invalidate the plan before we start Cargo.
 #[derive(Default)]
-pub struct ConfigFiles(Vec<(PathBuf, Stamp)>);
+pub struct ConfigFiles(Vec<(PathBuf, InputStamp)>);
 
 impl ConfigFiles {
     pub fn record(&mut self, path: &Path) {
@@ -247,13 +300,17 @@ impl ConfigFiles {
 
 pub struct Replan;
 
-// Explicit external sources can be rewritten in place with their old mtime.
+// External sources, manifests and configuration can be rewritten with their old mtime.
 // Wake Cargo to check content freshness without changing the on-disk registry.
 type InputStamp = Option<(u64, u64, i64, i64, i64, i64, u64)>;
 
 fn input_stamp(path: &Path) -> InputStamp {
+    metadata_stamp(fs::metadata(path))
+}
+
+fn metadata_stamp(meta: io::Result<fs::Metadata>) -> InputStamp {
     use std::os::unix::fs::MetadataExt;
-    let m = fs::metadata(path).ok()?;
+    let m = meta.ok()?;
     Some((
         m.dev(),
         m.ino(),
@@ -748,6 +805,7 @@ dev = { path = "../dev" }
         let sources = dependency_sources(
             &data,
             &base.join("app"),
+            &[],
             &mut Vec::new(),
             &mut ConfigFiles::default(),
             |_| panic!("explicit paths need no metadata"),
@@ -780,6 +838,7 @@ dev = { path = "../dev" }
         let sources = dependency_sources(
             &direct,
             &root.join("app"),
+            &[],
             &mut Vec::new(),
             &mut files,
             |path| {
@@ -798,6 +857,44 @@ dev = { path = "../dev" }
     }
 
     #[test]
+    fn local_replacements_outside_the_workspace() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path().canonicalize()?;
+        let root = base.join("app");
+        fs::create_dir_all(root.join(".cargo"))?;
+        fs::write(
+            root.join("Cargo.toml"),
+            "[patch.crates-io]\nfoo.path='../foo'",
+        )?;
+        let config = root.join(".cargo/config.toml");
+        fs::write(&config, "paths=['../bar']")?;
+        let mut files = ConfigFiles::default();
+        files.record(&config);
+        for name in ["foo", "bar", "baz"] {
+            fs::create_dir(base.join(name))?;
+            fs::write(base.join(name).join("Cargo.toml"), "")?;
+        }
+        let setting = format!("patch.crates-io.baz.path='{}'", base.join("baz").display());
+        let sources = dependency_sources(
+            &serde_json::json!({"packages":[]}),
+            &root,
+            &[&setting],
+            &mut Vec::new(),
+            &mut files,
+            |_| panic!("explicit replacements need no metadata"),
+        );
+        assert_eq!(
+            sources,
+            [
+                base.join("bar/src"),
+                base.join("baz/src"),
+                base.join("foo/src")
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn sibling_source_edits_wake_watch() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("app");
@@ -811,7 +908,7 @@ dev = { path = "../dev" }
         ]}]});
         let mut inputs = Vec::new();
         let mut files = ConfigFiles::default();
-        let sources = dependency_sources(&data, &root, &mut inputs, &mut files, |_| None);
+        let sources = dependency_sources(&data, &root, &[], &mut inputs, &mut files, |_| None);
         assert_eq!(sources, [lib.join("src")]);
         let mut profiles = Profiles::new(&inputs);
         let fd = subscribe(&root, &[], &sources)?;
@@ -830,6 +927,7 @@ dev = { path = "../dev" }
         dependency_sources(
             &data,
             &root,
+            &[],
             &mut inputs,
             &mut ConfigFiles::default(),
             |_| None,
@@ -877,6 +975,14 @@ dev = { path = "../dev" }
         assert!(!absent.changed());
         fs::write(&config, "build.jobs=1")?;
         assert!(absent.changed());
+
+        let mut initial = ConfigFiles::default();
+        initial.record(&config);
+        let file = fs::File::open(&config)?;
+        let before = file.metadata()?.modified()?;
+        fs::write(&config, "build.jobs=12")?;
+        file.set_modified(before)?;
+        assert!(initial.changed());
 
         let mut present = ConfigFiles::default();
         present.record(&config);

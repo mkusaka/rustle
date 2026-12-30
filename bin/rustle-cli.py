@@ -559,7 +559,7 @@ def inline_config_allowed(text, *, targets_only=False):
         return True
     if key == "doc.extern-map.std" or re.fullmatch(r"doc\.extern-map\.registries\.[A-Za-z0-9_-]+", key):
         return bool(quoted and re.fullmatch(r"https?://[A-Za-z0-9][A-Za-z0-9._:/%~{}-]*", quoted))
-    if re.fullmatch(r"source\.[A-Za-z0-9_-]+\.replace-with", key):
+    if re.fullmatch(r"source\.[A-Za-z0-9_-]+\.replace-with|patch\.crates-io\.[A-Za-z0-9_-]+\.package", key):
         return bool(quoted and re.fullmatch(r"[A-Za-z0-9_-]+", quoted))
     if (directory_assignment(text) or build_assignment(text, "dep-info-basedir")
             or build_assignment(text, "artifact-dir") or key == "unstable.root-dir" or dependency_path(key)):
@@ -2089,9 +2089,18 @@ def profile_args(flags):
             yield Path(value)
 
 
-def profile_stamp(path, *, follow_symlinks=True):
+def input_stamp(path, *, follow_symlinks=True):
     try:
         st = path.stat(follow_symlinks=follow_symlinks)
+        return (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
+    except (OSError, ValueError):
+        return None
+
+
+def profile_stamp(path):
+    # The persisted registry format is shared with the native CLI.
+    try:
+        st = path.stat()
         return [st.st_dev, st.st_ino, *divmod(st.st_mtime_ns, 1_000_000_000)]
     except (OSError, ValueError):
         return None
@@ -2478,7 +2487,49 @@ def split_arguments(command, args):
     return flags, tail
 
 
-def dependency_sources(metadata, inputs, track=None, resolve=None):
+def local_overrides(root, configs, files):
+    # metadata --no-deps reports the declared dependency, not its replacement.
+    import tomllib
+
+    def paths(table, base, manifest=False):
+        def values(item):
+            return item.values() if isinstance(item, dict) else ()
+
+        def replacements(section):
+            for dep in values(section):
+                if isinstance(dep, dict) and isinstance(dep.get("path"), str) and dep["path"]:
+                    yield base / dep["path"]
+
+        for section in values(table.get("patch")):
+            yield from replacements(section)
+        if manifest:
+            yield from replacements(table.get("replace"))
+        elif isinstance(table.get("paths"), list):
+            for path in table["paths"]:
+                if isinstance(path, str) and path:
+                    yield base / path
+
+    def read(path):
+        try:
+            if path.is_file():
+                with path.open("rb") as stream:
+                    return tomllib.load(stream)
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    yield from paths(read(root / "Cargo.toml"), root, manifest=True)
+    for file in files:
+        yield from paths(read(file), file.parent.parent)
+    for setting in configs:
+        try:
+            table = tomllib.loads(setting.removeprefix("--config="))
+        except ValueError:
+            continue
+        yield from paths(table, Path.cwd())
+
+
+def dependency_sources(metadata, inputs, track=None, resolve=None, overrides=()):
     # Follow explicit path edges from Cargo's direct dependencies. Canonical
     # directories deduplicate diamonds and stop cycles before reading again.
     root = Path(metadata["workspace_root"]).resolve()
@@ -2494,6 +2545,7 @@ def dependency_sources(metadata, inputs, track=None, resolve=None):
     sources = set()
     pending = [Path(dep["path"]) for package in metadata.get("packages", [])
                for dep in package.get("dependencies", []) if dep.get("path")]
+    pending.extend(overrides)
     while pending:
         try:
             directory = pending.pop().resolve(strict=True)
@@ -2555,7 +2607,7 @@ def plan(command, args, env, watch_inputs=None, config_files=None, workspace=Non
 
     flags, tail = split_arguments(command, args)
     def track(path):
-        config_files.setdefault(path, profile_stamp(path, follow_symlinks=False))
+        config_files.setdefault(path, input_stamp(path, follow_symlinks=False))
 
     record = track if config_files is not None else None
     # Preserve Cargo's own config handling for the explicit legacy hosted engine.
@@ -2776,18 +2828,19 @@ def plan(command, args, env, watch_inputs=None, config_files=None, workspace=Non
             except (OSError, ValueError, subprocess.CalledProcessError):
                 return None
 
-        workspace["dirs"] = dependency_sources(metadata, watch_inputs, record, member_metadata)
+        overrides = local_overrides(Path(metadata["workspace_root"]), configs, config_files or ())
+        workspace["dirs"] = dependency_sources(metadata, watch_inputs, record, member_metadata, overrides)
         # Include the virtual workspace root. Scripts use their own source as
         # the manifest and must not replan on every ordinary source edit.
         paths = {Path(metadata["workspace_root"]) / "Cargo.toml"}
         paths.update(Path(pkg["manifest_path"]) for pkg in metadata["packages"]
                      if Path(pkg["manifest_path"]).name == "Cargo.toml")
         watch_inputs.update(path for path in paths if path.is_symlink())
-        stamps = {path: profile_stamp(path) for path in paths}
+        stamps = {path: input_stamp(path) for path in paths}
         probe_flags, probe_env = flags.copy(), env.copy()
 
         def refresh():
-            if all(profile_stamp(path) == stamp for path, stamp in stamps.items()):
+            if all(input_stamp(path) == stamp for path, stamp in stamps.items()):
                 return False
             workspace_metadata(configs, probe_flags, probe_env)
             return True
@@ -2902,11 +2955,7 @@ def fingerprint(root, excludes, inputs=()):
             except FileNotFoundError:
                 pass
     for path in sorted(inputs):
-        try:
-            st = path.stat()
-            values.append((path, st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size))
-        except OSError:
-            values.append((path, None))
+        values.append((path, input_stamp(path)))
     return values
 
 
@@ -2956,7 +3005,7 @@ def watch(cmd, root, excludes, env, inputs, config_files, workspace):
 
     def snapshot():
         changed = bool(config_files) and any(
-            profile_stamp(path, follow_symlinks=False) != stamp for path, stamp in config_files.items())
+            input_stamp(path, follow_symlinks=False) != stamp for path, stamp in config_files.items())
         files = fingerprint(root, excludes, inputs)
         for directory in sorted(workspace["dirs"]):
             if not directory.is_symlink() and not any(directory.is_relative_to(path) for path in excludes):

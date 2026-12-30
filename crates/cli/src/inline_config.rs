@@ -559,7 +559,11 @@ fn allowed(text: &str) -> bool {
     }
     let number = value.parse::<u32>().ok();
     match key.as_slice() {
-        ["source", name, "replace-with"] if bare_name(name) => quoted.is_some_and(bare_name),
+        ["source", name, "replace-with"] | ["patch", "crates-io", name, "package"]
+            if bare_name(name) =>
+        {
+            quoted.is_some_and(bare_name)
+        }
         ["doc", "extern-map", "registries", name] if bare_name(name) => quoted.is_some_and(doc_url),
         ["doc", "extern-map", "std"] => {
             matches!(quoted, Some("local" | "remote")) || quoted.is_some_and(doc_url)
@@ -1522,6 +1526,7 @@ mod tests {
             "source.vendored-sources.directory='vendor root'",
             "source.cache.local-registry='archive root'",
             "patch.crates-io.vendor_probe.path='local checkout'",
+            "patch.crates-io.first.package='vendor_probe'",
             "target.x86_64-unknown-linux-gnu.runner='./runner --verbose'",
             "target.aarch64-unknown-linux-gnu.runner=['qemu-aarch64','-L','guest root']",
             "build.rustflags='--cfg project_ci --check-cfg=cfg(project_ci)'",
@@ -1699,6 +1704,8 @@ mod tests {
             "source.local.local-registry=''",
             "source.local.local-registry=['cache']",
             "patch.crates-io.vendor_probe.git='other'",
+            "patch.crates-io.first.package=''",
+            "patch.crates-io.first.package='other/name'",
             "patch.crates-io.vendor_probe.path='dir'\nbuild.rustc='other'",
             "source.local.directory=''",
             "build.target='other'",

@@ -2927,6 +2927,7 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
         let sources = watch::dependency_sources(
             data,
             workspace,
+            &configs,
             &mut inputs,
             &mut config_files,
             |manifest| metadata(manifest, &configs, flags).ok(),

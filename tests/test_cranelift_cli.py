@@ -547,6 +547,23 @@ class WorkspaceSelection(unittest.TestCase):
 
 
 class WatchProfiles(unittest.TestCase):
+    def test_local_replacements_outside_the_workspace(self):
+        cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            app = base / "app"
+            (app / ".cargo").mkdir(parents=True)
+            (app / "Cargo.toml").write_text("[patch.crates-io]\nfoo.path='../foo'")
+            config = app / ".cargo/config.toml"
+            config.write_text("paths=['../bar']")
+            for name in ("foo", "bar", "baz"):
+                (base / name).mkdir()
+                (base / name / "Cargo.toml").write_text("")
+            setting = "--config=patch.crates-io.baz.path=" + json.dumps(str(base / "baz"))
+            paths = cli["local_overrides"](app, [setting], [config])
+            sources = cli["dependency_sources"]({"workspace_root": str(app)}, set(), overrides=paths)
+            self.assertEqual(sources, {base / name / "src" for name in ("foo", "bar", "baz")})
+
     def test_same_package_tracks_each_target_independently(self):
         cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
         with tempfile.TemporaryDirectory() as tmp:
@@ -2192,6 +2209,11 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                     changed.replace(defaults)
                     wait_for("watch profile false cfg true")
                     self.assertTrue((self.root / "separate/rustle").is_dir())
+                    # Restore the timestamp and keep both file size and inode.
+                    before = included.stat()
+                    included.write_text(included.read_text().replace("false", "true "))
+                    os.utime(included, ns=(before.st_atime_ns, before.st_mtime_ns))
+                    wait_for("watch profile true cfg true")
                     # Atomic replacement must revalidate before starting Cargo.
                     disabled = config.with_name("bad.toml")
                     disabled.write_text('build.rustc="other"\n')
@@ -2453,6 +2475,30 @@ debug-assertions = false
                     self.assertEqual(result.stdout.strip(), "42")
                     self.assertIn(checksum, (self.root / "Cargo.lock").read_text())
 
+    def test_patch_two_local_versions(self):
+        self.require_clif()
+        for version in (1, 2):
+            dep = self.root / f"v{version}"
+            (dep / "src").mkdir(parents=True)
+            (dep / "Cargo.toml").write_text(
+                f'[package]\nname="number"\nversion="{version}.0.0"\nedition="2021"\n')
+            (dep / "src/lib.rs").write_text(f"pub const N: u32 = {version};")
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[dependencies]\nfirst={package="number",version="1"}\n'
+                           'second={package="number",version="2"}\n')
+        (self.root / "src/main.rs").write_text('fn main(){println!("{}",40*first::N + second::N);}')
+        config = self.root / "ci/patch.toml"
+        config.parent.mkdir()
+        config.write_text('[patch.crates-io]\none={package="number",path="v1"}\n'
+                          'two={package="number",path="v2"}\n')
+        for item in ("0", "1"):
+            for flags in (["--config", "ci/patch.toml"],
+                          ['--config=patch.crates-io.one.package="number"', '--config=patch.crates-io.one.path="v1"',
+                           '--config=patch.crates-io.two.package="number"', '--config=patch.crates-io.two.path="v2"']):
+                with self.subTest(python=item, flags=flags), tempfile.TemporaryDirectory() as home:
+                    result = self.invoke("run", *flags, RUSTLE_PYTHON=item, CARGO_HOME=home)
+                    self.assertEqual(result.stdout.strip(), "42")
+
     def test_local_dependency_config(self):
         self.require_clif()
         vendor = self.root / "vendor root/probe"
@@ -2694,6 +2740,7 @@ rustflags = ["--cfg=arm_ci"]
         config.parent.mkdir()
         for setting in ('build.rustc="other"', 'build.rustc-wrapper="other"', 'include=["other.toml"]',
                         'patch.crates-io.vendor_probe.git="other"', 'patch.crates-io.vendor_probe.path=""',
+                        'patch.crates-io.first.package=""', 'patch.crates-io.first.package="other/name"',
                         'source.local.directory=""', 'source.local.replace-with="local.other"',
                         'source.local.registry="other"', 'source.local.directory=["path"]',
                         'source.local.local-registry=""', 'source.local.local-registry=["path"]',
