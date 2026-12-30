@@ -52,6 +52,30 @@ replace("            if sess.target.is_like_windows", """            if matches!
             }
             if sess.target.is_like_windows""")
 
+# Preserve the version used in LC_BUILD_VERSION and the simulator platform.
+# For ELF systems unknown to target-lexicon only the ISA and SysV ABI are
+# needed here. rustc retains the actual target for cfg and linking.
+replace("    match back::versioned_llvm_target(sess).parse::<target_lexicon::Triple>() {", """
+    let raw = back::versioned_llvm_target(sess);
+    let normalized = if let Some(base) = raw.strip_suffix("-simulator")
+        && sess.target.is_like_darwin
+    {
+        format!("{base}-sim")
+    } else if let Some(base) = raw.strip_suffix("-solaris2.11") {
+        format!("{base}-solaris")
+    } else if let Some(base) = raw.strip_suffix("-helenos").or_else(|| raw.strip_suffix("-managarm-mlibc"))
+        && sess.target.binary_format == rustc_target::spec::BinaryFormat::Elf
+    {
+        format!("{base}-none-elf")
+    } else {
+        raw.into_owned()
+    };
+    match normalized.parse::<target_lexicon::Triple>() {""")
+replace("                Os::None => vec![],", "")
+replace("let has_reliable_f128_math = has_reliable_f16_f128 && sess.target.env == Env::Gnu;",
+        """let has_reliable_f128_math = has_reliable_f16_f128 && sess.target.env == Env::Gnu
+            && (sess.target.arch != Arch::RiscV64 || sess.target.os == Os::Linux);""")
+
 replace("        // FIXME return the actually used target features. this is necessary for #[cfg(target_feature)]\n", "")
 replace("            internal_target_features: UnordSet::from_iter(target_features),", """
             internal_target_features: if sess.target.arch == Arch::X86_64 && sess.target.os == Os::Linux {

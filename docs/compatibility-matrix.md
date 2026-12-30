@@ -32,16 +32,40 @@ subset, repeat `--target TRIPLE` and pass `--require-match`. The wider
 survey is diagnostic. It records failures, timeouts and compiler crashes
 separately. A failed control takes precedence over the candidate result.
 
-The initial survey on nightly-2026-11-13 after the object fixes produced
-91 matching headers, 243 candidate failures and two control failures
+The survey on nightly-2026-11-13 after the object fixes produced
+105 matching headers, 229 candidate failures and two control failures
 (`amdgcn-amd-amdhsa` and `avr-none`) across 336 built-in targets.
 No compiler crashed on this fixture. Both the input and the counts are
 specific to this probe. It uses `no_core` and aborting panics. No target
 standard library or linker is required.
 
 The check looks for the exported name in the bytes and compares selected
-ELF class, endianness, OS ABI, ABI version, machine and flags, Mach-O CPU
-and subtype, or COFF machine. The staged compiler also runs
+ELF class, endianness, OS ABI, ABI version, machine and flags, Mach-O CPU,
+subtype, platform and minimum OS version, or COFF machine. For older
+Mach-O deployment targets the probe normalizes legacy minimum-version
+commands and LC_BUILD_VERSION to the same platform and version. The staged compiler also runs
 `tools/test-cross-objects.py` without an LLVM control. It checks explicit
 expected headers and rejection of incompatible requests, including
 RISC-V without LP64D, big-endian AArch64 and AArch64 ILP32.
+
+
+The 229 candidate failures break down by first diagnostic as follows.
+A target can have further problems behind that diagnostic.
+
+| Diagnostic group | Targets |
+| --- | ---: |
+| Cranelift ISA unavailable | 130 |
+| Required ABI feature missing | 62 |
+| Target triple unrecognized | 20 |
+| Required sanitizer unsupported | 5 |
+| Big-endian AArch64 | 5 |
+| RISC-V ABI other than LP64D | 3 |
+| AArch64 ILP32 | 2 |
+| SGX hardening unavailable | 1 |
+| x86-64 x32 ABI | 1 |
+
+The compiler rejects Fortanix SGX because it cannot provide the required
+LVI mitigations. On x86-64 and AArch64 soft-float targets an integer
+identity function can compile, but floating-point and SIMD signatures or
+intermediate values can require the wrong registers. Rustle rejects
+those cases. These checks do not inspect instructions inside assembly.

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import tempfile
 
@@ -21,6 +22,39 @@ SOURCE = b"""
 """
 
 
+def macho_signature(data):
+    # Older deployment targets use one LC_VERSION_MIN_* command. For
+    # pre-Apple-Silicon SDKs the x86-64 CPU implies a simulator.
+    cpu = data[4:12].hex()
+    count, size = struct.unpack_from("<II", data, 16)
+    end = 32 + size
+    if end > len(data):
+        return None
+    offset = 32
+    version = None
+    legacy = {0x24: 1, 0x25: 2, 0x2f: 3, 0x30: 4}
+    for _ in range(count):
+        if offset + 8 > end:
+            return None
+        tag, length = struct.unpack_from("<II", data, offset)
+        if length < 8 or offset + length > end:
+            return None
+        if tag == 0x32 or tag in legacy:
+            if version is not None or length < (24 if tag == 0x32 else 16):
+                return None
+            if tag == 0x32:
+                version = struct.unpack_from("<II", data, offset + 8)
+            else:
+                platform = legacy[tag]
+                if cpu.startswith("07000001") and platform != 1:
+                    platform += 5
+                version = (platform, struct.unpack_from("<I", data, offset + 8)[0])
+        offset += length
+    if offset != end or version is None:
+        return None
+    return ("mach64", cpu, *version)
+
+
 def signature(data):
     if len(data) < 64 or b"rustle_identity" not in data:
         return None
@@ -33,7 +67,7 @@ def signature(data):
                 int.from_bytes(data[18:20], endian),
                 int.from_bytes(data[flags:flags + 4], endian))
     if data[:4] == bytes.fromhex("cffaedfe") and int.from_bytes(data[12:16], "little") == 1:
-        return ("mach64", data[4:12].hex())
+        return macho_signature(data)
     if data[:2] in (b"\x64\x86", b"\x64\xaa") and data[16:18] == b"\0\0":
         return ("coff", data[:2].hex())
     return None

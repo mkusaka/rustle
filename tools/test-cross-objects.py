@@ -10,19 +10,25 @@ matrix = runpy.run_path(str(Path(__file__).with_name("target-matrix.py")))
 compiler, backend = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
 
 
-def check(target, expected, *flags):
+def check(target, expected, *flags, source=matrix["SOURCE"]):
     cmd = [compiler, f"-Zcodegen-backend={backend}", "--target", target,
            "--crate-name=probe", "--crate-type=lib", "-Cpanic=abort",
            "--emit=obj", "-o", "probe.o", *flags, "-"]
     with tempfile.TemporaryDirectory() as cwd:
-        result = subprocess.run(cmd, input=matrix["SOURCE"], cwd=cwd, capture_output=True,
+        result = subprocess.run(cmd, input=source, cwd=cwd, capture_output=True,
                                 env=dict(os.environ, RUSTC_BOOTSTRAP="1"), timeout=60)
         obj = Path(cwd) / "probe.o"
         if isinstance(expected, bytes):
             if result.returncode and expected in result.stderr and not obj.exists():
                 return
-        elif not result.returncode and obj.is_file() and matrix["signature"](obj.read_bytes()) == expected:
-            return
+        elif not result.returncode and obj.is_file():
+            actual = matrix["signature"](obj.read_bytes())
+            if actual and expected[0] == "mach64":
+                # Deployment targets can be overridden by the environment.
+                if actual[:-1] == expected and actual[-1] > 0:
+                    return
+            elif actual == expected:
+                return
         raise SystemExit(f"Unexpected object or diagnostic for {target} {flags}")
 
 
@@ -44,3 +50,28 @@ check("aarch64-unknown-none-softfloat", ("elf", 2, 1, 0, 0, 183, 0))
 check("x86_64-unknown-trusty", ("elf", 2, 1, 0, 0, 62, 0))
 check("riscv64gc-unknown-linux-gnu", b"explicit CPU", "-Ctarget-cpu=native")
 check("riscv64gc-unknown-linux-gnu", b"requires target feature d", "-Ctarget-feature=-d")
+check("aarch64-unknown-illumos", ("elf", 2, 1, 6, 0, 183, 0))
+check("aarch64-unknown-none", ("elf", 2, 1, 0, 0, 183, 0))
+check("x86_64-unknown-helenos", ("elf", 2, 1, 0, 0, 62, 0))
+check("riscv64gc-unknown-managarm-mlibc", ("elf", 2, 1, 0, 0, 243, 5))
+check("x86_64-fortanix-unknown-sgx", b"SGX LVI hardening")
+for target in ("x86_64-unknown-uefi", "x86_64-unknown-none",
+               "aarch64-unknown-none-softfloat", "aarch64v8r-unknown-none-softfloat"):
+    check(target, b"soft-float signatures", source=matrix["SOURCE"] + b"""
+#[unsafe(no_mangle)] pub extern "C" fn second(_a: f64, b: f64) -> f64 { b }
+""")
+    check(target, b"values on a soft-float target", source=matrix["SOURCE"] + b"""
+#[unsafe(no_mangle)] pub extern "C" fn rounded(a: u64) -> u64 { (a as f64) as u64 }
+""")
+
+# The platform must identify the simulator, not the physical device.
+for target, cpu, platform in (
+    ("aarch64-apple-ios-sim", "0c00000100000000", 7),
+    ("aarch64-apple-tvos-sim", "0c00000100000000", 8),
+    ("aarch64-apple-watchos-sim", "0c00000100000000", 9),
+    ("aarch64-apple-visionos-sim", "0c00000100000000", 12),
+    ("x86_64-apple-ios", "0700000103000000", 7),
+    ("x86_64-apple-tvos", "0700000103000000", 8),
+    ("x86_64-apple-watchos-sim", "0700000103000000", 9),
+):
+    check(target, ("mach64", cpu, platform))
