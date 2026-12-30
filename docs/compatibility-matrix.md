@@ -46,6 +46,13 @@ boundaries, including the transition to infinity. It tests each midpoint
 and both adjacent values in scalar `f32`, `f64` and `f128`, plus three-lane
 `f32` and `f64` vectors. At exact ties it expects the even significand.
 
+The [binary128 probe](../tools/test-aarch64-quad.py) compares 23 operations
+on 2,048 input pairs with stock Rust at O0 and O3 on AArch64 GNU/Linux.
+Pass `--target aarch64-unknown-linux-musl` to test static musl linking.
+The pairs include signed zero, subnormals, a fused cancellation case,
+rounding ties, infinities and NaNs. The comparison normalizes NaNs and
+compares every other result bit for bit.
+
 [The bfloat16 probe](../tools/test-aarch64-bfloat.py) checks all 65,536
 bit patterns of `core::num::f16b` on AArch64 GNU/Linux. To repeat the
 check with a statically linked musl executable, install the corresponding
@@ -55,6 +62,17 @@ zero. At optimization levels 0 and 3, the stock and Rustle backends
 each build callers and libraries in all four combinations. The calls
 cover Rust scalar arguments, the ninth C argument on the stack, and
 homogeneous triples in floating-point registers.
+
+The [ELF register probe](../tools/test-aarch64-elf-registers.py) runs
+object code for AArch64 GNU/Linux, musl, `aarch64-unknown-none`
+and `aarch64-linux-android` in Unicorn at O0 and O3.
+It checks the raw bits in the argument and return registers, rotates
+a homogeneous triple and reads the ninth argument from the stack.
+It also checks the Rust ABI for 15 narrow integer and pointer SIMD types.
+On vectors narrower than one D register, the probe sets padding bits
+to expose reads that take lane data from the wrong bit positions.
+For `aarch64-unknown-none-softfloat` it checks that Rustle rejects
+unsupported bfloat16 and SIMD signatures with a diagnostic.
 
 ### Compare libm on four GNU/Linux architectures
 
@@ -579,6 +597,14 @@ checks the target and option inventories against the compiler. Enabling
 a gate on a minimal program does not exercise its semantics.
 
 ### RV64 calling convention
+
+On RV64GC GNU/Linux, ordinary C and Rust functions can transfer control
+with `become` when the caller and callee have identical lowered signatures
+and the same non-variadic convention. The [RV64 tail-call probe](../tools/test-riscv64-tail.py)
+runs 400,000 mutually recursive transfers under each convention at
+optimization levels 0 and 3. It also checks function pointers, reordered
+stack arguments, floating-point pairs and indirect aggregate returns
+against a C caller.
 
 The optional emulation probes use the same dependencies as the AArch64
 probes above.

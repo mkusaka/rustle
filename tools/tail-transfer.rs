@@ -138,11 +138,13 @@ fn rustle_tail_transfer<'tcx>(
     let mut sig = clif_sig_from_fn_abi(fx.tcx, fx.target_config.default_call_conv, fn_abi);
     let ordinary = fn_abi.conv != CanonAbi::RustTail;
     let mut unused = 0;
-    let aapcs =
-        ordinary && fx.tcx.sess.opts.target_triple.to_string() == "aarch64-unknown-linux-gnu";
-    if aapcs {
-        // CLIF Tail reserves x0/x1 and pops incoming stack arguments.
-        // Keep the public AAPCS64 signature for both sides instead.
+    let sibling = ordinary && matches!(
+        fx.tcx.sess.opts.target_triple.to_string().as_str(),
+        "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu"
+    );
+    if sibling {
+        // SystemV preserves the caller's incoming argument area. CLIF Tail
+        // instead pops it on a normal return and reserves x0/x1 on AArch64.
         if sig.call_conv != CallConv::SystemV
             || sig != fx.bcx.func.signature
             || fn_abi.conv != fx.fn_abi.conv
@@ -155,9 +157,9 @@ fn rustle_tail_transfer<'tcx>(
         {
             fx.tcx
                 .dcx()
-                .span_fatal(source_info.span, "incompatible AAPCS64 tail-call layout");
+                .span_fatal(source_info.span, "incompatible sibling tail-call layout");
         }
-        fx.bcx.func.rustle_aapcs_tail = true;
+        fx.bcx.func.rustle_sibling_tail = true;
     } else if ordinary {
         let incoming_space = rustle_tail_stack(&fx.bcx.func.signature);
         let outgoing_space = rustle_tail_stack(&sig);

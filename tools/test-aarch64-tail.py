@@ -1,4 +1,4 @@
-"""Exercise ordinary C and Rust AAPCS64 tail transfers and stack reuse."""
+"""Exercise ordinary C and Rust AAPCS64 and RV64 tail transfers and stack reuse."""
 import os
 from pathlib import Path
 import subprocess
@@ -98,14 +98,14 @@ int main(void) {
 """
 
 
-def main(compiler, plugin):
-    target = "aarch64-unknown-linux-gnu"
+def main(compiler, plugin, arch="aarch64"):
+    target = {"aarch64": "aarch64-unknown-linux-gnu", "riscv64": "riscv64gc-unknown-linux-gnu"}[arch]
     rustc = [compiler, f"-Zcodegen-backend={plugin}"]
     report = subprocess.check_output([*rustc, "-vV"], text=True, timeout=120)
     prefix, runner = "", []
     if f"host: {target}" not in report:
-        prefix = "aarch64-linux-gnu-"
-        runner = ["qemu-aarch64", "-L", os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")]
+        prefix = f"{arch}-linux-gnu-"
+        runner = [f"qemu-{arch}", "-L", os.environ.get("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
     gcc = prefix + "gcc"
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
@@ -116,13 +116,16 @@ def main(compiler, plugin):
 
         (work / "calls.rs").write_text(SOURCE)
         (work / "caller.c").write_text(CALLER)
-        for level, extra in (("0", []), ("3", ["-Zstack-protector=all", "-Apartial_stack_protector",
-                                              "-Zallow-partial-mitigations=stack-protector"])):
+        for level in ("0", "3"):
+            extra = []
+            if arch == "aarch64" and level == "3":
+                extra = ["-Zstack-protector=all", "-Apartial_stack_protector",
+                         "-Zallow-partial-mitigations=stack-protector"]
             run(*rustc, "--target=" + target, "--edition=2024", "--crate-type=lib", "-Clinker=" + gcc,
                 "-Ccodegen-units=1", "-Copt-level=" + level, "-Cpanic=abort", "--emit=obj", "calls.rs", *extra)
             run(gcc, "-fuse-ld=bfd", "-fPIE", "-pie", "caller.c", "calls.o", "-o", "probe")
             run(*runner, "./probe")
-            print(f"AArch64 O{level} C and Rust sibling calls, mixed returns and stack reuse passed")
+            print(f"{target} O{level} C and Rust sibling calls, mixed returns and stack reuse passed")
 
 
 if __name__ == "__main__":

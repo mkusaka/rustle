@@ -131,6 +131,7 @@ jobs:
           done
           python3 tools/test-cross-simd-lanes.py "$root/bin/rustc" "$plugin" --target aarch64-unknown-linux-musl || status=1
           python3 tools/test-aarch64-bfloat.py "$root/bin/rustc" "$plugin" --target aarch64-unknown-linux-musl || status=1
+          python3 tools/test-aarch64-quad.py "$root/bin/rustc" "$plugin" --target aarch64-unknown-linux-musl || status=1
           libm="$RUNNER_TEMP/libm-0.2.16.crate"
           curl -fsSL --retry 3 --max-time 300 https://static.crates.io/crates/libm/libm-0.2.16.crate -o "$libm" || status=1
           for target in aarch64-unknown-linux-gnu riscv64gc-unknown-linux-gnu; do
@@ -257,6 +258,10 @@ jobs:
           # and first-clif runs use the same defaults as a fresh install.
           if [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/ci/first-clif-* ]]; then
             rustup component add --toolchain nightly-2026-11-13 rustc-codegen-cranelift-preview
+            # The main build must exercise the staged Clippy driver and its loader audit.
+            if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+              export RUSTLE_BUILD_CLIPPY=1
+            fi
             tools/bootstrap-host.sh
           elif [[ "$GITHUB_REF" == refs/heads/ci/portable-seed-* ]]; then
             # The seed itself must pass the native audit before use.

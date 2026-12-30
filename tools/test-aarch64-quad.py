@@ -1,0 +1,53 @@
+"""Compare binary128 arithmetic and rounding on AArch64 with the pinned LLVM backend."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+def main(compiler, plugin, triple):
+    musl = triple.endswith("-musl")
+    report = subprocess.check_output([compiler, "-vV"], text=True, timeout=60).splitlines()
+    native = f"host: {triple}" in report or (musl and "host: aarch64-unknown-linux-gnu" in report)
+    prefix = os.getenv("QEMU_AARCH64_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu"))
+    runner = [] if native else ["qemu-aarch64", "-L", prefix]
+    gcc = "gcc" if native else "aarch64-linux-gnu-gcc"
+    flags = [compiler, "--target", triple, "--edition=2024", f"-Clinker={gcc}",
+             "-Clink-arg=-fuse-ld=bfd", "-Ccodegen-units=1"]
+    if musl:
+        flags.append("-Clink-self-contained=yes")
+        runner = [] if native else ["qemu-aarch64"]
+    source = Path(__file__).with_suffix(".rs").resolve()
+    with tempfile.TemporaryDirectory() as tmp:
+        opts = dict(cwd=tmp, env=dict(os.environ, RUSTC_BOOTSTRAP="1"), timeout=300)
+        for level in (0, 3):
+            def run(backend):
+                subprocess.run([*flags, f"-Zcodegen-backend={backend}", f"-Copt-level={level}",
+                                source, "-o", "quad"], check=True, **opts)
+                if musl and b"INTERP" in subprocess.check_output(["readelf", "-lW", "quad"], **opts):
+                    raise SystemExit("expected a statically linked musl executable")
+                return subprocess.check_output([*runner, "./quad"], **opts)
+
+            expected = run("llvm")
+            actual = run(plugin)
+            if len(expected) != 2048 * 23 * 16 or len(actual) != len(expected):
+                raise SystemExit(f"{triple} O{level}: unexpected quad output size")
+            if expected != actual:
+                offset = next(i for i, (x, y) in enumerate(zip(expected, actual)) if x != y)
+                pair, op = divmod(offset // 16, 23)
+                first = offset & ~15
+                want = expected[first:first + 16].hex()
+                got = actual[first:first + 16].hex()
+                raise SystemExit(f"{triple} O{level}: binary128 pair {pair} op {op}, {want} != {got}")
+            print(f"{triple} O{level}: 2048 binary128 pairs, 23 operations passed")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("compiler", type=Path)
+    parser.add_argument("plugin", type=Path)
+    parser.add_argument("--target", choices=("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"),
+                        default="aarch64-unknown-linux-gnu")
+    args = parser.parse_args()
+    main(args.compiler.resolve(strict=True), args.plugin.resolve(strict=True), args.target)

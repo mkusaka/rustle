@@ -341,7 +341,8 @@ QEMU user mode for both binaries. Set `QEMU_AARCH64_LD_PREFIX` or
 
 ### AArch64 SIMD calls
 
-On AArch64 Linux with glibc or musl, the stock compiler passes a one-lane
+On AArch64 Linux with glibc or musl, `aarch64-linux-android` and
+`aarch64-unknown-none`, the stock compiler passes a one-lane
 integer or pointer vector in the low bits of a SIMD register. It widens each lane
 of a two-lane byte or halfword vector to 32 bits, and each lane of a
 four-lane byte vector to 16 bits. Rustle uses the same locations for

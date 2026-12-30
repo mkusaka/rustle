@@ -331,6 +331,7 @@ replace('Float::F16B => bug!("f16b is not supported by the Cranelift codegen bac
                 || matches!(
                     tcx.sess.opts.target_triple.to_string().as_str(),
                     "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl"
+                    | "aarch64-unknown-none" | "aarch64-linux-android"
                 ) => types::F16,
-            Float::F16B => bug!("f16b is not supported by the Cranelift codegen backend"),""")
+            Float::F16B => tcx.dcx().fatal("Cranelift does not support f16b on this target"),""")
 source.write_text(text)
