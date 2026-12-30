@@ -334,9 +334,12 @@ impl Graph {
     // Transpose the same local linear maps. In particular the derivative
     // of a/b is (da - (a/b)*db)/b, so divide the incoming seed first.
     fn reverse(&mut self, fx: &mut FunctionCx<'_, '_, '_>, result: ScalarValue, seed: Value) {
-        let Some(index) = result.1 else { return };
-        self.0[index].derivative = Some(Differential::seed(seed));
-        for i in (0..=index).rev() {
+        // An in-place update can seed a second output, including a
+        // later node or the very same node as the returned expression.
+        if let Some(index) = result.1 {
+            Differential::seed(seed).accumulate(fx, &mut self.0[index].derivative);
+        }
+        for i in (0..self.0.len()).rev() {
             let node = self.0[i];
             let Some(d) = node.derivative else { continue };
             let d = d.divide(fx, node.divisor);
@@ -2680,7 +2683,7 @@ fn evaluate<'tcx>(
         }
         match term {
             TerminatorKind::Return => {
-                let result_place = if callers.is_empty() {
+                let result_place = if callers.is_empty() && body.local_decls[mir::RETURN_PLACE].ty.is_unit() {
                     expansion.destination.unwrap_or(mir::RETURN_PLACE)
                 } else {
                     mir::RETURN_PLACE
@@ -2709,7 +2712,9 @@ fn evaluate<'tcx>(
                     expansion.active.pop();
                     return Some(result);
                 };
-                emit_result(fx, ty, result, &mut expansion.graph, output);
+                let update = expansion.destination.filter(|&local| local != result_place)
+                    .map(|local| locals[local.index()].unwrap_or_else(|| fail("missing mutable value")));
+                emit_leaf(fx, ty, result, update, &mut expansion.graph, output);
                 if let Some(done) = exit {
                     fx.bcx.ins().jump(done, &[]);
                     if let Some(path) = pending.pop() {
@@ -2883,24 +2888,41 @@ fn evaluate<'tcx>(
     }
 }
 
-// A unit result and exclusively Const scalar inputs have no tangent
-// or adjoint slots. The primal may still have observable side effects.
+// An all-Const unit function or reverse wrapper has no input tangents
+// or adjoints. The primal may still have observable side effects.
 // Invoke the actual function once, even when the input tuple is empty.
-fn inactive_unit<'tcx>(
+fn inactive_primal<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>, instance: Instance<'tcx>, body: &Body<'tcx>,
-    tuple: CValue<'tcx>, ret: CPlace<'tcx>, span: Span,
+    tuple: CValue<'tcx>, ret: CPlace<'tcx>, activity: DiffActivity, span: Span,
 ) -> Option<()> {
     let ty::Tuple(fields) = tuple.layout().ty.kind() else { return None };
-    if !ret.layout().ty.is_unit() || !body.local_decls[mir::RETURN_PLACE].ty.is_unit()
-        || fields.len() != body.arg_count
+    let result = body.local_decls[mir::RETURN_PLACE].ty;
+    let seeded = match activity {
+        DiffActivity::None if result.is_unit() => false,
+        DiffActivity::Active | DiffActivity::ActiveOnly
+            if matches!(result.kind(), ty::Float(FloatTy::F32 | FloatTy::F64)) => true,
+        _ => return None,
+    };
+    let keep = activity == DiffActivity::Active;
+    // A Const scalar reference occupies one ABI argument. Forward the
+    // pointer itself so the primal sees and updates the original storage.
+    let scalar = |t: Ty<'tcx>| counters::integer(t)
+        || matches!(*t.kind(), ty::Bool | ty::Float(FloatTy::F32 | FloatTy::F64));
+    // The wrapper's trailing reverse seed has no input gradient to
+    // influence. Check its type but never forward it to the primal.
+    if ret.layout().ty != if keep { result } else { fx.tcx.types.unit }
+        || fields.len() != body.arg_count + usize::from(seeded)
+        || (seeded && fields[body.arg_count] != result)
         || body.args_iter().enumerate().any(|(i, arg)| fields[i] != body.local_decls[arg].ty
-            || !matches!(*fields[i].kind(), ty::Float(FloatTy::F32 | FloatTy::F64)))
+            || !(scalar(fields[i]) || matches!(*fields[i].kind(), ty::Ref(_, t, _) if scalar(t))))
     {
         return None;
     }
     let callee = fx.get_function_ref(instance);
     let sig = &fx.bcx.func.dfg.signatures[fx.bcx.func.dfg.ext_funcs[callee].signature];
-    if !sig.returns.is_empty() || sig.params.len() != body.arg_count
+    if sig.returns.len() != usize::from(seeded)
+        || (seeded && Some(sig.returns[0].value_type) != fx.clif_type(result))
+        || sig.params.len() != body.arg_count
         || sig.params.iter().enumerate().any(|(i, p)| Some(p.value_type) != fx.clif_type(fields[i]))
     {
         return None;
@@ -2913,8 +2935,9 @@ fn inactive_unit<'tcx>(
             args.push(tuple.value_field(fx, FieldIdx::from_usize(i)).load_scalar(fx));
         }
     }
-    crate::abi::codegen_call_with_unwind_action(fx, span, crate::abi::CallTarget::Direct(callee),
+    let out = crate::abi::codegen_call_with_unwind_action(fx, span, crate::abi::CallTarget::Direct(callee),
         mir::UnwindAction::Continue, &args, None);
+    if keep { ret.write_cvalue(fx, CValue::by_val(out[0], ret.layout())); }
     Some(())
 }
 
@@ -3061,7 +3084,7 @@ pub(super) fn differentiate<'tcx>(
     }
     let stored = attrs.ret_activity == DiffActivity::None;
     let forward_store = stored && !reverse;
-    let no_derivatives = stored && width == 1 && attrs.input_activity.iter().all(|a| *a == Const);
+    let no_derivatives = (stored || reverse) && width == 1 && attrs.input_activity.iter().all(|a| *a == Const);
     if reverse {
         if (!no_derivatives && active_count + duplicated == 0)
             || !(stored || matches!(attrs.ret_activity, Active | ActiveOnly))
@@ -3098,8 +3121,8 @@ pub(super) fn differentiate<'tcx>(
         original
     };
     if no_derivatives && attrs.input_activity.len() == body.arg_count {
-        inactive_unit(fx, instance, body, tuple, ret, span)
-            .unwrap_or_else(|| fail("expected Const float arguments and a unit result"));
+        inactive_primal(fx, instance, body, tuple, ret, attrs.ret_activity, span)
+            .unwrap_or_else(|| fail("expected Const scalars or scalar references and a supported scalar or unit result"));
         return;
     }
     let mut ty = body.local_decls[mir::RETURN_PLACE].ty;
@@ -3126,6 +3149,24 @@ pub(super) fn differentiate<'tcx>(
         if destination.is_none() {
             fail("expected one mutable output reference");
         }
+    } else if body.basic_blocks.iter().all(|bb| matches!(bb.terminator().kind,
+        TerminatorKind::Return | TerminatorKind::Goto { .. } | TerminatorKind::SwitchInt { .. }))
+    {
+        // Keep one exclusive scalar in SSA until normal return. Calls and
+        // assertions could expose an intermediate store on an unwind.
+        destination = body.args_iter().find(|&arg| {
+            matches!(*body.local_decls[arg].ty.kind(), ty::Ref(_, target, m)
+                if target == ty && m.is_mut())
+                && attrs.input_activity.get(arg.index() - 1) == Some(if reverse { &Duplicated } else { &Dual })
+                && body.args_iter().all(|other| {
+                    let t = body.local_decls[other].ty;
+                    other == arg || t == ty || t == tcx.types.bool || counters::integer(t)
+                })
+                && body.basic_blocks.iter().any(|bb| bb.statements.iter().any(|s| {
+                    matches!(&s.kind, StatementKind::Assign(a) if a.0.local == arg
+                        && matches!(a.0.projection.as_ref(), [PlaceElem::Deref]))
+                }))
+        });
     }
     // Integer-only derivatives call the original primal. Unlike inactive
     // loop counters, they need no conversion of a 128-bit value to a float.
@@ -3401,7 +3442,7 @@ pub(super) fn differentiate<'tcx>(
                     let ptr = if by_value { seed.force_stack(fx).0 } else { Pointer::new(seed.load_scalar(fx)) };
                     CPlace::for_ptr(ptr, layout)
                 }).collect();
-            if forward_store && destination == Some(arg) {
+            if !reverse && destination == Some(arg) {
                 // Include the previous output and its tangents as graph
                 // inputs. A path with no write must preserve every lane.
                 forward_memory.push(primal);
@@ -3512,10 +3553,10 @@ pub(super) fn differentiate<'tcx>(
             inputs.push(ScalarValue(x, None));
         }
     }
-    let seed = if let Some((_, _, seed)) = memory {
-        Some(seed)
-    } else if reverse {
+    let seed = if reverse && !stored {
         Some(next(fx).load_scalar(fx))
+    } else if let Some((_, _, seed)) = memory {
+        Some(seed)
     } else {
         None
     };
@@ -3564,14 +3605,28 @@ fn emit_result<'tcx>(
     graph: &mut Graph,
     output: &Output<'tcx>,
 ) {
+    emit_leaf(fx, ty, result, None, graph, output);
+}
+
+fn emit_leaf<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    ty: Ty<'tcx>,
+    result: ScalarValue,
+    update: Option<ScalarValue>,
+    graph: &mut Graph,
+    output: &Output<'tcx>,
+) {
     let tcx = fx.tcx;
     let keep_primal = output.keep_primal;
     let mut derivatives = Vec::new();
     if let Some(seed) = output.seed {
-        graph.reverse(fx, result, seed);
-        if let Some((place, _, _)) = output.memory {
-            place.write_cvalue(fx, CValue::by_val(result.0, place.layout()));
+        if let Some((place, _, shadow_seed)) = output.memory {
+            if let Some(ScalarValue(_, Some(index))) = update {
+                graph.0[index].derivative = Some(Differential::seed(shadow_seed));
+            }
+            place.write_cvalue(fx, CValue::by_val(update.unwrap_or(result).0, place.layout()));
         }
+        graph.reverse(fx, result, seed);
         let layout = fx.layout_of(ty);
         let indirect_shadows = graph.1.iter().map(|input| {
             let shadow = CPlace::for_ptr(Pointer::new(input.shadows[0]), layout);
@@ -3602,8 +3657,23 @@ fn emit_result<'tcx>(
             derivatives.push(input.1.and_then(|i| graph.0[i].derivative));
         }
     } else {
+        if let Some(value) = update {
+            let primal = output.forward_memory[0];
+            primal.write_cvalue(fx, CValue::by_val(value.0, primal.layout()));
+        }
         for (i, lane) in output.directions.iter().enumerate() {
             graph.forward(fx, lane, i, ty);
+            // Both outputs use the same propagation for this direction.
+            if let Some(value) = update {
+                let slot = output.forward_memory[i + 1];
+                let tangent = value.1.and_then(|n| graph.0[n].derivative)
+                    .map(|d| d.value(fx)).unwrap_or_else(|| {
+                        let bits = if ty == tcx.types.f32 { types::I32 } else { types::I64 };
+                        let zero = fx.bcx.ins().iconst(bits, 0);
+                        codegen_bitcast(fx, if ty == tcx.types.f32 { types::F32 } else { types::F64 }, zero)
+                    });
+                slot.write_cvalue(fx, CValue::by_val(tangent, slot.layout()));
+            }
             derivatives.push(result.1.and_then(|i| graph.0[i].derivative));
         }
     }
@@ -3622,7 +3692,11 @@ fn emit_result<'tcx>(
             codegen_bitcast(fx, if single { types::F32 } else { types::F64 }, zero)
         }));
     }
-    write_result(fx, output, values);
+    if update.is_some() {
+        write_return(fx, output, values);
+    } else {
+        write_result(fx, output, values);
+    }
 }
 
 fn write_result<'tcx>(
@@ -3635,6 +3709,12 @@ fn write_result<'tcx>(
         }
         return;
     }
+    write_return(fx, output, values);
+}
+
+fn write_return<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, output: &Output<'tcx>, values: Vec<Value>,
+) {
     let ret = output.ret;
     if values.len() == 1 {
         ret.write_cvalue(fx, CValue::by_val(values[0], ret.layout()));

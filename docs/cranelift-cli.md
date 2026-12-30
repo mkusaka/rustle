@@ -619,10 +619,12 @@ Use this model consistently for declarations and definitions of shared TLS
 variables. A direct TLS import named `foo` requires a writable
 `__emutls_v.foo` descriptor. Linking it against only a native ELF TLS symbol
 `foo` fails. Normal functions can call into code that uses native TLS internally.
-The final link must provide libgcc's emutls runtime. For emulated TLS,
+Android on x86-64, AArch64 and RV64 defaults to this descriptor ABI.
+The final link must provide the matching emutls runtime, such as compiler-rt
+on Android or libgcc on GNU/Linux. For emulated TLS,
 `#[unsafe(link_section = ".my_section")]` places the initializer template
-in that section. The writable descriptor stays in ordinary data and libgcc
-allocates each thread's copy at runtime. Rustle rejects native TLS and
+in that section. The writable descriptor stays in ordinary data and the runtime
+allocates a copy for each thread. Rustle rejects native TLS and
 zero-fill section names such as `.tdata`, `.tbss` and `.bss`, and assembly
 symbol operands for emulated TLS. Debug information omits the per-thread
 variable location.
@@ -822,6 +824,14 @@ primal value and its tangents. Reading the output first includes its old
 value and tangents in the computation. A branch with no assignment
 preserves them.
 
+A scalar-returning function may also update one mutable scalar with
+scalar arguments. Forward mode uses `Dual` with separate tangents for
+the return and stored values. Reverse mode uses `Duplicated`: the
+incoming shadow seeds the final stored value and the explicit seed
+weights the return. The shadow receives the combined gradient with respect
+to the original stored value. This form accepts arithmetic and branches without
+loops, calls or assertions in the primal MIR.
+
 Forward-over-reverse supports one Hessian-vector product for a primal
 that reads a fixed array of 1–32 floats and assigns one scalar output.
 The reverse macro uses `Duplicated, Duplicated`. Its enclosing forward
@@ -976,9 +986,14 @@ fixed-index arithmetic including constant-exponent `powi`, and an
 `iter().sum()` stored in the output.
 
 A width-one wrapper for a function returning `()` with no inputs or
-only `Const` arguments of type `f32` or `f64` calls the original function
-once. Forward and reverse modes both preserve the primal side effects,
-without additional seed or shadow arguments.
+only `Const` arguments calls the original function once. Supported inputs
+are `f32`, `f64`, `bool`, integers up to 64 bits and shared or mutable
+references to those scalars. Forward and reverse modes preserve primal
+side effects, including updates to borrowed storage, without additional
+seed or shadow arguments. A width-one reverse wrapper with only `Const`
+inputs also accepts an `Active` or `ActiveOnly` scalar float result. The
+primal runs once, including when the wrapper discards the return value.
+The seed has no gradient to update.
 
 For acyclic scalar functions, unused unit and zero-sized struct or tuple
 arguments without destructors may be marked `Const`. Pass each marker in

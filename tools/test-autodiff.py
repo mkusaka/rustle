@@ -34,6 +34,23 @@ fn constants_unit(x: f32, y: f64) {
     EVENTS.fetch_add(8, Relaxed);
 }
 
+#[autodiff_reverse(rassign_const, Const)]
+fn assign_const(x: &mut f32) { *x = 1.; }
+
+#[autodiff_forward(jinc_const, Const, Const, Const, Const)]
+#[autodiff_reverse(rinc_const, Const, Const, Const, Const)]
+fn inc_const(x: &mut f32, y: &f64, scale: i16, add: bool) {
+    if add { *x += *y as f32 * scale as f32; }
+    else { *x -= *y as f32 * scale as f32; }
+}
+
+#[autodiff_reverse(rconst_square, Const, Active)]
+fn const_square(x: f64) -> f64 { x * x }
+
+#[autodiff_reverse(rconst_update, Const, Active)]
+#[autodiff_reverse(rconst_update_only, Const, ActiveOnly)]
+fn const_update(x: &mut f32) -> f32 { *x += 1.; *x * 2. }
+
 // tests/ui/autodiff/zst.rs declares this wrapper but its main never calls it.
 #[autodiff_forward(marked_noop, Const, Dual)]
 fn noop_with_unit(_zst: (), _x: &mut f64) {}
@@ -95,6 +112,28 @@ fn dot(x: &[f32; 2], y: &(f32, f32)) -> f32 { x[0] * y.0 + x[1] * y.1 }
 
 #[autodiff_forward(dmut_input, Dual, DualOnly)]
 fn mut_input(x: &mut f32) -> f32 { *x * *x }
+
+#[autodiff_forward(jscale_mut, Dual, Dual)]
+#[autodiff_reverse(rscale_mut, Duplicated, Active)]
+fn scale_mut(x: &mut f32) -> f32 { *x = *x * 2.; *x }
+
+#[autodiff_forward(jstep_mut, 2, Dual, Dual, Dual)]
+#[autodiff_reverse(rstep_mut, Duplicated, Active, Active)]
+fn step_mut(x: &mut f64, y: f64) -> f64 {
+    let old = *x;
+    if y > 0. {
+        *x = old * y;
+        *x += y;
+    }
+    old + *x * y
+}
+
+#[autodiff_forward(jreset_mut, Dual, DualOnly)]
+#[autodiff_reverse(rreset_mut, Duplicated, Active)]
+fn reset_mut(x: &mut f32) -> f32 { let old = *x; *x = 1.; old * old }
+
+#[autodiff_reverse(rwrite_only, Duplicated, Active)]
+fn write_only(x: &mut f32) -> f32 { *x *= 3.; 4. }
 
 // A reverse void-return wrapper seeds the last stored value from d_out.
 #[autodiff_reverse(dstore, Duplicated, Duplicated)]
@@ -1869,6 +1908,37 @@ fn main() {
     assert_eq!(ddot(&black_box([2., 3.]), &[1., 0.], &[0., 1.],
                     &black_box((4., 5.)), &(2., 1.), &(-1., 3.)), [23., 11., 12.]);
     let (mut primal, mut direction) = black_box((3., -2.));
+    {
+        let (mut x, mut dx) = (black_box(2f32), 1.);
+        assert_eq!(jscale_mut(&mut x, &mut dx), (4., 2.));
+        assert_eq!((x, dx), (4., 2.));
+        assert_eq!(jreset_mut(&mut x, &mut dx), 16.);
+        assert_eq!((x, dx), (1., 0.));
+
+        let (mut x, mut dx, mut dy) = (black_box(2f64), 1., 0.);
+        assert_eq!(jstep_mut(&mut x, &mut dx, &mut dy, black_box(-3.), 0., 1.), [-4., -2., 2.]);
+        assert_eq!((x, dx, dy), (2., 1., 0.));
+        assert_eq!(jstep_mut(&mut x, &mut dx, &mut dy, black_box(3.), 0., 1.), [29., 10., 18.]);
+        assert_eq!((x, dx, dy), (9., 3., 3.));
+
+        // Return and store point at the same graph node here.
+        let (mut x, mut dx) = (black_box(2f32), 5.);
+        assert_eq!(rscale_mut(&mut x, &mut dx, 7.), 4.);
+        assert_eq!((x, dx), (4., 24.));
+        // Reset disconnects the stored value even with a NaN shadow.
+        dx = f32::NAN;
+        assert_eq!(rreset_mut(&mut x, &mut dx, 2.), 16.);
+        assert_eq!((x, dx), (1., 16.));
+        assert_eq!(rwrite_only(&mut x, &mut dx, f32::NAN), 4.);
+        assert_eq!((x, dx), (3., 48.));
+
+        let (mut x, mut dx) = (black_box(2f64), 5.);
+        assert_eq!(rstep_mut(&mut x, &mut dx, black_box(-3.), 7.), (-4., 14.));
+        assert_eq!((x, dx), (2., -9.));
+        dx = 5.;
+        assert_eq!(rstep_mut(&mut x, &mut dx, black_box(3.), 7.), (29., 141.));
+        assert_eq!((x, dx), (9., 85.));
+    }
     assert_eq!(dmut_input(&mut primal, &mut direction), -12.);
     assert_eq!((primal, direction), (3., -2.));
     let vector = black_box([1., 2., 3.]);
@@ -1897,6 +1967,23 @@ fn main() {
     assert_eq!(EVENTS.load(Relaxed), 4);
     rconstant(black_box(1.25), black_box(-4.5));
     assert_eq!(EVENTS.load(Relaxed), 12);
+    assert_eq!(rconst_square(black_box(2.), f64::NAN), 4.);
+    {
+        let mut x = black_box(2f32);
+        assert_eq!(rconst_update(&mut x, 0.), 6.);
+        assert_eq!(x, 3.);
+        rconst_update_only(&mut x, f32::INFINITY);
+        assert_eq!(x, 4.);
+    }
+    {
+        let (mut x, y) = (black_box(2f32), black_box(3.5f64));
+        rassign_const(&mut x);
+        assert_eq!(x, 1.);
+        jinc_const(&mut x, &y, black_box(-2), true);
+        assert_eq!(x, -6.);
+        rinc_const(&mut x, &y, black_box(3), false);
+        assert_eq!(x, -16.5);
+    }
     let (mut untouched, mut tangent) = (-0.0, f64::from_bits(0x7ff8000000000042));
     marked_noop((), &mut untouched, &mut tangent);
     assert_eq!(untouched.to_bits(), (-0.0f64).to_bits());
@@ -2456,12 +2543,12 @@ fn main() {
 }
 """
 
-FORWARD_MUTATION = HEADER + """
-#[autodiff_forward(df, Dual, Dual)]
-fn f(x: &mut f32) -> f32 { *x = *x * 2.; *x }
+MULTIPLE_FORWARD_MUTATIONS = HEADER + """
+#[autodiff_forward(df, Dual, Dual, Dual)]
+fn f(x: &mut f32, y: &mut f32) -> f32 { *x += *y; *y = 0.; *x }
 fn main() {
     let (mut x, mut dx) = (black_box(2.), 1.);
-    black_box(df(&mut x, &mut dx));
+    black_box(df(&mut x, &mut dx, &mut 3., &mut 1.));
 }
 """
 
@@ -2522,25 +2609,31 @@ fn f(x: &(f64, f32)) -> f64 { x.0 }
 fn main() { black_box(df(&black_box((1., 2.)), &mut (0., 0.), 1.)); }
 """
 
-MUTATION = HEADER + """
-#[autodiff_reverse(df, Duplicated, Active)]
-fn f(x: &mut f32) -> f32 { *x = *x + 1.; *x }
+MUTABLE_LOOP = HEADER + """
+#[autodiff_forward(df, Dual, Const, Dual)]
+fn f(x: &mut f32, mut n: usize) -> f32 {
+    while n > 0 { *x += 1.; n -= 1; }
+    *x
+}
 fn main() {
     let (mut x, mut dx) = (black_box(2.), 1.);
-    black_box(df(&mut x, &mut dx, 1.));
+    black_box(df(&mut x, &mut dx, black_box(3)));
 }
 """
 
-INACTIVE_MUTATION = HEADER + """
-#[autodiff_reverse(df, Const)]
-fn f(x: &mut f32) { *x = 1.; }
-fn main() { let mut x = 2.; df(&mut x); black_box(x); }
+MULTIPLE_REVERSE_MUTATIONS = HEADER + """
+#[autodiff_reverse(df, Duplicated, Duplicated, Active)]
+fn f(x: &mut f32, y: &mut f32) -> f32 { *x += *y; *y = 0.; *x }
+fn main() {
+    let (mut x, mut dx) = (black_box(2.), 1.);
+    black_box(df(&mut x, &mut dx, &mut 3., &mut 1., 1.));
+}
 """
 
-NO_ACTIVE = HEADER + """
-#[autodiff_reverse(df, Const, Active)]
-fn f(x: f64) -> f64 { x*x }
-fn main() { black_box(df(black_box(2.), 1.)); }
+INACTIVE_SLICE = HEADER + """
+#[autodiff_reverse(df, Const)]
+fn f(x: &mut [f32]) { x[0] = 1.; }
+fn main() { let mut x = [2.]; df(&mut x); black_box(x); }
 """
 
 def external_autodiff(symbols, dynamic):
@@ -2916,15 +3009,15 @@ fn main() {
         (AMBIGUOUS, [enable], "expected a known primal function"),
         (DYNAMIC, [enable], "expected a known primal function"),
         (MULTIPLE_OUTPUTS, [enable], "expected one mutable output reference"),
-        (FORWARD_MUTATION, [enable], "expected an unprojected local"),
+        (MULTIPLE_FORWARD_MUTATIONS, [enable], "expected an unprojected local"),
         (DYNAMIC_FIELD, [enable], "unsupported primal operand"),
         (NESTED_PACKED, [enable], "unsupported primal operand"),
         (PACKED_FIELD, [enable], "expected matching scalar f32 or f64 inputs and result"),
         (MIXED_FIELDS, [enable], "expected an integer operand"),
         (MIXED_TUPLE, [enable], "expected matching scalar f32 or f64 inputs and result"),
-        (MUTATION, [enable], "expected an unprojected local"),
-        (INACTIVE_MUTATION, [enable], "expected Const float arguments and a unit result"),
-        (NO_ACTIVE, [enable], "reverse mode requires an Active input"),
+        (MUTABLE_LOOP, [enable], "expected a single fixed array for a reference loop"),
+        (MULTIPLE_REVERSE_MUTATIONS, [enable], "expected an unprojected local"),
+        (INACTIVE_SLICE, [enable], "expected Const scalars or scalar references and a supported scalar or unit result"),
         (POSITIVE, [], "does not support the autodiff intrinsic"),
         ("fn main() {}", [enable, enable], "-Zautodiff is not supported"),
         ("fn main() {}", ["-Zautodiff=NoTT"], "-Zautodiff is not supported"),
