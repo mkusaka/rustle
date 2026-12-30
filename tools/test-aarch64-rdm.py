@@ -37,20 +37,27 @@ impl Copy for V{label} {{}}
     return b"\n".join(lines)
 
 
-def compile_code(compiler, backend):
+def compile_code(compiler, backend, source=None, prefix="sqrd"):
     with tempfile.TemporaryDirectory() as cwd:
         cmd = [compiler, "-Zcodegen-backend="+backend, "--target=aarch64-unknown-linux-gnu",
                "-Ctarget-feature=+rdm", "-Cpanic=abort", "--crate-type=lib", "-O",
                "-Awarnings", "--emit=obj", "-o", "rdm.o", "-"]
-        subprocess.run(cmd, cwd=cwd, input=fixture(), check=True, timeout=60)
+        subprocess.run(cmd, cwd=cwd, input=fixture() if source is None else source, check=True, timeout=60)
         with open(Path(cwd)/"rdm.o", "rb") as obj:
             elf = ELFFile(obj)
+            # The emulator runs each extracted function independently.
+            # No data reference or helper may remain unresolved.
+            relocated = {s["sh_info"] for s in elf.iter_sections()
+                         if s["sh_type"] == "SHT_RELA" and s.num_relocations()}
             code = {}
             for sym in elf.get_section_by_name(".symtab").iter_symbols():
-                if sym.name.startswith("sqrd"):
+                if sym.name.startswith(prefix):
+                    if sym["st_shndx"] in relocated:
+                        raise AssertionError("unexpected relocation in " + sym.name)
                     start = sym["st_value"]
                     section = elf.get_section(sym["st_shndx"])
-                    code[sym.name] = section.data()[start:start+sym["st_size"]]
+                    body = section.data()[start:start+sym["st_size"]]
+                    code[sym.name] = body
             return code
 
 

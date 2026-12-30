@@ -1,5 +1,5 @@
 // This path is only for ordinary, nonvolatile byte fills of a known size.
-// Neither the MIR repeat nor the pointee of write_bytes implies XMM alignment.
+// Neither the MIR repeat nor the pointee of write_bytes implies vector alignment.
 pub(crate) fn rustle_small_fill(
     fx: &mut FunctionCx<'_, '_, '_>,
     addr: Value,
@@ -7,8 +7,15 @@ pub(crate) fn rustle_small_fill(
     bytes: u64,
 ) -> bool {
     use rustc_session::config::OptLevel;
+    use rustc_target::spec::Arch;
+    let target = &fx.tcx.sess.target;
+    let supported = target.arch == Arch::X86_64
+        || (target.arch == Arch::AArch64
+            && fx.tcx.sess.internal_target_features.contains(&rustc_span::Symbol::intern("neon"))
+            && !fx.tcx.sess.opts.cg.target_feature.split(',').any(|flag| flag == "+strict-align")
+            && !target.features.contains("+strict-align"));
     if bytes > 64
-        || fx.tcx.sess.target.arch != rustc_target::spec::Arch::X86_64
+        || !supported
         || fx.tcx.sess.target.os != rustc_target::spec::Os::Linux
         || fx.pointer_type != types::I64
         || !matches!(fx.tcx.sess.opts.optimize, OptLevel::More | OptLevel::Aggressive)

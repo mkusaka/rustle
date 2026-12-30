@@ -134,7 +134,7 @@ aggregate reads through va_arg remain outside this coverage.
 The pinned compiler supplies 87 accepted names including three Apple
 aliases. The standalone check emitted a Linux AArch64 identity object
 and compared the mapped cfg features for each. The table covers neon,
-aes, sha2, sha3, crc, lse, fp16, dotprod and i8mm. These are the only
+aes, sha2, sha3, crc, lse, fp16, dotprod, rdm and i8mm. These are the only
 features compared here. The check does not establish equivalent CPU
 tuning or instruction selection. Run `python3 tools/generate-cpu-presets.py
 --check` with the stock pinned toolchain to verify the table. The staged
@@ -243,6 +243,11 @@ to throw and catch exceptions through FreeBSD objects with realigned
 arguments. Both the register and stack placements of the callee pointer
 are checked. This uses the Linux unwinder and does not run FreeBSD.
 
+Run `python3 tools/test-local-x64-wide.py "$root/bin/rustc" "$plugin"`
+on Linux x86-64 with AVX2 to check x87 and wide vector arguments and
+returns in 12 ELF targets against native C callbacks. AVX-512F hosts
+also run the 512-bit cases. The test links complete rlib archives.
+
 ### Standard library guide examples
 
 With rust-src installed, run the pinned compiler and its matching backend.
@@ -276,3 +281,18 @@ with rounding, SQRDMLAH and SQRDMLSH. The corpus covers signed 16-bit
 and 32-bit lanes in both vector widths, ties and saturation after
 accumulation. It checks the returned values only. The expanded CLIF
 arithmetic does not update the architectural FPSR saturation flag.
+
+### AArch64 vector shifts and byte fills
+
+`python3 tools/test-neon-shift.py "$root/bin/rustc" "$plugin"` exercises
+72 vector intrinsic forms. It compares each backend with a wide integer
+model over every signed byte shift count for variable shifts and the
+largest legal immediate for SQSHLU. Saturation is checked on the result
+lanes only. The FPSR flag is not updated. Scalar intrinsics and narrowing
+shifts are separate operations outside this test.
+
+`python3 tools/test-aarch64-fill.py "$root/bin/rustc" "$plugin"` exercises
+optimized byte repeats of 1 through 64 bytes on AArch64 Linux with NEON.
+The emulator checks all 16 destination offsets with three byte values
+and verifies guard bytes on both sides. Both probes require Unicorn and
+pyelftools and reject unresolved relocations in the extracted functions.

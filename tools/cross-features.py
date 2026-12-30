@@ -135,3 +135,21 @@ cases = "        " + "\n        | ".join(names) + """ => {
 
 """
 arm.write_text(text.replace(anchor, cases + anchor))
+
+text = arm.read_text()
+start = text.index('        /*\n        _ if intrinsic.starts_with("llvm.aarch64.neon.sshl.v")')
+end = text.index('        "llvm.aarch64.crc32b"', start)
+names = [f'"llvm.aarch64.neon.{op}.{shape}"'
+         for op in ("sshl", "ushl", "srshl", "urshl", "sqshl", "uqshl", "sqrshl", "uqrshl", "sqshlu")
+         for shape in ("v8i8", "v16i8", "v4i16", "v8i16", "v2i32", "v4i32", "v1i64", "v2i64")]
+cases = "        " + "\n        | ".join(names) + """ => {
+            intrinsic_args!(fx, args => (a, b); intrinsic);
+            let op = intrinsic.split('.').nth(3).unwrap();
+            simd_pair_for_each_lane(fx, a, b, ret, &|fx, _, _, x, shift| {
+                neon_shift(fx, op, x, shift)
+            });
+        }
+
+"""
+arm.write_text(text[:start] + cases + text[end:] +
+               Path(__file__).with_name("neon-shift.rs").read_text())
