@@ -139,6 +139,13 @@ fn rustle_va_supported<'tcx>(
                 return fixed && matches!(arg.layout.backend_repr, BackendRepr::Scalar(_))
                     && crate::rustle_aarch64_fp_abi(tcx.sess);
             }
+            // Integer lanes narrower than a D register already use
+            // the ordinary register packing of aarch64_lane.
+            if tcx.sess.target.is_like_windows && ty == types::F64
+                && aarch64_lane(tcx, arg).is_some()
+            {
+                return fixed;
+            }
             let vector = ty.is_vector() || (tcx.sess.target.is_like_windows
                 && matches!(arg.layout.backend_repr, BackendRepr::SimdVector { .. }));
             !vector || (allow_vector

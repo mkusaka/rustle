@@ -1,4 +1,4 @@
-"""Exercise the x86-64 and AArch64 libgcc control-object ABI from Rust and C."""
+"""Exercise the x86-64, AArch64 and RV64 libgcc control-object ABI from Rust and C."""
 import os
 from pathlib import Path
 import re
@@ -10,17 +10,19 @@ compiler, backend = (Path(arg).resolve(strict=True) for arg in sys.argv[1:3])
 env = dict(os.environ, RUSTC_BOOTSTRAP="1", LC_ALL="C")
 cmd = [compiler, f"-Zcodegen-backend={backend}"]
 runner, linker, assembler = [], "gcc", ["as", "--64"]
-if len(sys.argv) == 4 and sys.argv[3] == "aarch64-unknown-linux-gnu":
+if len(sys.argv) == 4 and sys.argv[3] in ("aarch64-unknown-linux-gnu", "riscv64gc-unknown-linux-gnu"):
+    arch = "riscv64" if sys.argv[3].startswith("riscv64") else "aarch64"
+    marker = "(rustle-emutls-v1)" if arch == "riscv64" else "(rustle-aarch64-emutls-v1)"
     report = subprocess.check_output([*cmd, "-vV"], env=env, text=True, timeout=120)
-    if "(rustle-aarch64-emutls-v1)" not in report.split():
-        raise SystemExit("Expected emulated TLS support for AArch64 GNU/Linux")
+    if marker not in report.split():
+        raise SystemExit(f"Expected emulated TLS support for {arch} GNU/Linux")
     if f"host: {sys.argv[3]}" not in report:
-        runner = ["qemu-aarch64", "-L", os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")]
-        linker = "aarch64-linux-gnu-gcc"
-    assembler = ["aarch64-linux-gnu-as" if runner else "as"]
+        runner = [f"qemu-{arch}", "-L", os.environ.get("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
+        linker = f"{arch}-linux-gnu-gcc"
+    assembler = [f"{arch}-linux-gnu-as" if runner else "as"]
     cmd.extend(["-Zunstable-options", "--target=" + sys.argv[3], "-Clinker=" + linker])
 elif len(sys.argv) != 3:
-    raise SystemExit("Expected compiler and backend, optionally followed by aarch64-unknown-linux-gnu")
+    raise SystemExit("Expected compiler and backend, optionally followed by a GNU AArch64 or RV64 target")
 cmd.extend(["--edition=2024", "-Ztls-model=emulated"])
 source = """
 #![no_std]

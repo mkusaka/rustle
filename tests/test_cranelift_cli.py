@@ -77,6 +77,10 @@ class WorkspaceSelection(unittest.TestCase):
             data["packages"][0]["version"] = "0.1.0"
             self.assertEqual(platforms("-p", "guest@0.1.0", "--bin", "guest"), [target])
             self.assertEqual(platforms("--workspace", "--exclude=guest@0.1.0"), [host])
+            pkgid = "path+file:///example/guest#0.1.0"
+            data["packages"][0]["id"] = pkgid
+            self.assertEqual(platforms("--package=" + pkgid), [target])
+            self.assertEqual(platforms("--workspace", "--exclude", "guest:0.1.0"), [host])
 
     def test_artifact_manifest_opt_in(self):
         enabled = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["manifest_opt_in"]

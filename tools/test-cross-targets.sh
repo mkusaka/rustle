@@ -162,7 +162,11 @@ for line in Path("artifacts").read_text().splitlines():
         actual[item["target"]["name"]] = int.from_bytes(header[18:20], "little" if header[5] == 1 else "big")
 assert actual == {"guest": machines[sys.argv[1]], "host": machines[sys.argv[2]]}, actual
 PYTHON
-        "$cli" rustle build --offline --workspace --exclude host
+        guest_id=$("$cli" rustle pkgid --offline --locked -p guest)
+        "$cli" rustle check --offline --locked -p "$guest_id" \
+            --config 'unstable.allow-features=["per-package-target"]'
+        "$cli" rustle build --offline --workspace --exclude host:0.1.0 \
+            --config 'unstable.allow-features=["per-package-target"]'
         sed -i 's/^default-target/forced-target/' guest/Cargo.toml
         "$cli" rustle test --offline -p guest --target host-tuple
         sed -i 's/^forced-target/default-target/' guest/Cargo.toml

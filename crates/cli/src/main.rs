@@ -651,11 +651,15 @@ fn workspace_platforms(
     }
     // A report's -p filters diagnostics without selecting build roots.
     let mut options = selection_options(if action == "report" { &[] } else { flags })?;
-    // An exact name@version already appears in metadata. Requiring a
-    // unit graph for it would also require permission for unstable-options.
+    // Cargo metadata gives exact package IDs, names and versions. A unit
+    // graph would also require permission for unstable-options.
     if options.complex && !options.glob {
         for spec in options.packages.iter_mut().chain(&mut options.exclusions) {
-            if let Some((name, version)) = spec.split_once('@')
+            if let Some(package) = members.iter().find(|p| p["id"] == *spec) {
+                *spec = package["name"]
+                    .as_str()
+                    .ok_or("missing Cargo package name")?;
+            } else if let Some((name, version)) = spec.split_once(['@', ':'])
                 && members
                     .iter()
                     .any(|p| p["name"] == name && p["version"] == version)

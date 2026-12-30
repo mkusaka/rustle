@@ -1,4 +1,4 @@
-"""Check available_externally imports, invalid definitions and optional TLS pointers."""
+"""Check available_externally imports, invalid definitions and optional function imports."""
 import os
 from pathlib import Path
 import re
@@ -11,17 +11,17 @@ env = dict(os.environ, RUSTC_BOOTSTRAP="1", LC_ALL="C")
 
 
 runner, linker, flags = [], "gcc", []
-models = ("global-dynamic", "emulated")
-if len(sys.argv) == 4 and sys.argv[3] == "aarch64-unknown-linux-gnu":
+models = ("global-dynamic", "local-dynamic", "initial-exec", "local-exec", "emulated")
+if len(sys.argv) == 4 and sys.argv[3] in ("aarch64-unknown-linux-gnu", "riscv64gc-unknown-linux-gnu"):
+    arch = "riscv64" if sys.argv[3].startswith("riscv64") else "aarch64"
     report = subprocess.check_output([compiler, f"-Zcodegen-backend={backend}", "-vV"],
                                      env=env, text=True, timeout=120)
     if f"host: {sys.argv[3]}" not in report:
-        runner = ["qemu-aarch64", "-L", os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")]
-        linker = "aarch64-linux-gnu-gcc"
+        runner = [f"qemu-{arch}", "-L", os.environ.get("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
+        linker = f"{arch}-linux-gnu-gcc"
     flags = ["--target=" + sys.argv[3], "-Clinker=" + linker]
-    models = ("global-dynamic", "local-dynamic", "initial-exec", "local-exec", "emulated")
 elif len(sys.argv) != 3:
-    raise SystemExit("Expected compiler and backend, optionally followed by aarch64-unknown-linux-gnu")
+    raise SystemExit("Expected compiler and backend, optionally followed by a GNU AArch64 or RV64 target")
 
 
 def run(*args, reject=False):
@@ -114,7 +114,7 @@ int main(void) {
 #![feature(linkage, thread_local)]
 #![no_std]
 unsafe extern "C" {
-    #[thread_local]
+    #[cfg_attr(not(ordinary), thread_local)]
     #[linkage = "extern_weak"]
     static CALLBACK: Option<unsafe extern "C" fn(u32) -> u32>;
     #[cfg(direct)]
@@ -155,9 +155,10 @@ int main(void) {
     return pthread_join(t, &result) || result != 0;
 }
 """)
-    for model in models:
+    for model in (None, *models):
+        storage = "--cfg=ordinary" if model is None else f"-Ztls-model={model}"
         for direct in (False, True):
-            run(*cmd, f"-Ztls-model={model}", *(["--cfg=direct"] if direct else []), "callbacks.rs")
+            run(*cmd, storage, *(["--cfg=direct"] if direct else []), "callbacks.rs")
             if not direct:
                 symbols = run("readelf", "-Ws", "callbacks.o")
                 if not re.search(r"\b(?:FUNC|NOTYPE)\s+WEAK\s+DEFAULT\s+UND\s+CALLBACK$", symbols, re.M):

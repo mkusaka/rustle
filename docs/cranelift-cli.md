@@ -363,8 +363,9 @@ For workspace builds, checks, runs, tests, benches, documentation,
 package verification, `fix` and `clippy`, Rustle follows Cargo's default
 members, `-p`, `--workspace` and `--exclude`.
 A workspace can build a host tool and an ARM64 binary in one invocation.
-Exact member names and full versions such as `-p guest@0.1.0` use Cargo
-metadata without dependencies. Globs, partial versions and other complex
+For target selection, Rustle matches member names, full versions such as
+`-p guest@0.1.0` and exact IDs from `cargo pkgid` against Cargo metadata
+without dependencies. Globs, partial versions and other complex
 specifications use Cargo's unstable unit graph when per-package target
 selection is active.
 

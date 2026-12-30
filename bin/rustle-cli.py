@@ -1861,9 +1861,14 @@ def workspace_platforms(action, flags, env, metadata, targets):
         return []
 
     groups, complex_selection, glob, _ = selection_options(flags)
-    # An exact name@version needs no permission for unstable-options.
+    # Exact package IDs and versions need no permission for unstable-options.
     if complex_selection and not glob:
-        names = {f"{p['name']}@{p['version']}": p["name"] for p in metadata["packages"] if p.get("version")}
+        names = {}
+        for package in metadata["packages"]:
+            name = package["name"]
+            names[package["id"]] = name
+            if version := package.get("version"):
+                names[f"{name}@{version}"] = names[f"{name}:{version}"] = name
         for key in ("--package", "--exclude"):
             groups[key] = {names.get(value, value) for value in groups[key]}
         complex_selection = any(c in value for values in groups.values() for value in values for c in "@:#/")

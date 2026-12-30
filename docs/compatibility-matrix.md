@@ -485,8 +485,10 @@ signatures produce a diagnostic and no object file.
 The Windows ARM64 variadic SIMD probe checks 64- and 128-bit named
 vectors on those three targets. It includes integer lanes of every
 width from 8 to 64 bits, plus binary16, binary32 and binary64 lanes.
-Vectors and named scalar quads share the eight SIMD registers.
-Each target runs 306 LLVM controls and 612 mixed calls at O0 and again
+It also covers twelve narrower integer vector shapes. One, two or
+four lanes share a single 64-bit register, with each lane extended
+separately. Vectors and named scalar quads share the eight SIMD registers.
+Each target runs 522 LLVM controls and 1,044 mixed calls at O0 and again
 at O3. It checks that Rustle rejects unnamed vectors and any argument
 that would require a ninth SIMD register.
 
@@ -670,8 +672,8 @@ fixture executes linked binaries for DWARF 2 through 5, using both
 `split` and `single` output.
 
 `tools/test-emutls.py` takes the optional target
-`aarch64-unknown-linux-gnu` to run the libgcc emulated TLS checks natively
-or under QEMU. It verifies per-thread storage across C, Rust rlibs and
+`aarch64-unknown-linux-gnu` or `riscv64gc-unknown-linux-gnu` to run
+libgcc emulated TLS checks natively or under QEMU. It verifies per-thread storage across C, Rust rlibs and
 shared libraries, including imported and weak definitions, reassembled
 objects and deferred links with `-Zno-link` and `-Zlink-only`.
 
@@ -679,9 +681,11 @@ objects and deferred links with `-Zno-link` and `-Zlink-only`.
 PIC, PIE and static objects before and after GNU assembly round trips.
 It places a large-model data section at virtual address `0x140000000`.
 
-`tools/test-available.py` accepts an optional `aarch64-unknown-linux-gnu`
-argument. It calls an optional weak function through a TLS pointer with
-and without a provider, across threads and all five TLS models.
+`tools/test-available.py` accepts the same two GNU targets. It calls an
+optional weak function with and without a provider, across threads,
+using both an ordinary pointer cell and all five TLS models. A direct call to the same provider
+in the same codegen unit checks that the weak import is classified as a
+function. The [RV64 runner](../tools/test-riscv64-emutls.py) runs both probes.
 
 `tools/test-aarch64-instrumentation.py` checks retag observer traces,
 OpenMP launches with a C test runtime, and forward and reverse autodiff.

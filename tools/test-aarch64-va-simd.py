@@ -14,11 +14,21 @@ def vectors(windows=False):
     src = ["#![feature(repr_simd, simd_ffi, f16, f128)]\n" + h["PRELUDE"]]
     cases = []
     elements = ("u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f16", "f32", "f64")
-    for elt, width in product(elements, (64, 128)):
+    shapes = list(product(elements, (64, 128)))
+    if windows:
+        narrow = ((1, 8), (1, 16), (1, 32), (2, 8), (2, 16), (4, 8))
+        shapes.extend((f"{sign}{bits}", n * bits) for sign, (n, bits) in product("ui", narrow))
+    for elt, width in shapes:
         ty = f"V{width}{elt}"
-        src.append(f"#[repr(simd)] pub struct {ty}([{elt}; {width // int(elt[1:])}]);")
+        bits = int(elt[1:])
+        count = width // bits
+        src.append(f"#[repr(simd)] pub struct {ty}([{elt}; {count}]);")
         src.append(f"impl Copy for {ty} {{}}")
-        word = 0x102030405060708090a0b0c0d0e0f101 & ((1 << width) - 1)
+        # LLVM widens narrow integer lanes individually. Poison unused
+        # bits on entry and compare only the ABI-defined bits on return.
+        carrier = max(width, 64)
+        mask = sum(((1 << bits) - 1) << (j * (carrier // count)) for j in range(count))
+        word = 0x102030405060708090a0b0c0d0e0f101 & ((1 << carrier) - 1)
         values = [word, word ^ 0xff, TAIL]
         # Test the last register and the first spill for each lane type.
         prefix = (1, 7, 8, 9, 10) if elt in ("u8", "u32", "f32") else (8, 9)
@@ -26,6 +36,8 @@ def vectors(windows=False):
             # The Windows save area can only be walked as a contiguous
             # list when all named vectors remain in SIMD registers.
             prefix = (1, 7, 8) if elt in ("u8", "u32", "f32") else (8,)
+            if width < 64:
+                prefix = (1, 8)
         for gp, fp in product((0, 7, 9) if windows else (7, 9), prefix):
             key = f"{ty}_{gp}_{fp}"
             fields = [f"g{i}:u64" for i in range(gp)] + [f"f{i}:{ty}" for i in range(fp)]
@@ -41,7 +53,7 @@ def vectors(windows=False):
             sig = ", ".join(fields)
             args = ", ".join(inputs)
             for result, expr, register, expected in (
-                (ty, f"f{fp - 1}", f"f{width}", values[1]),
+                (ty, f"f{fp - 1}", f"f{carrier}", values[1] & mask),
                 ("f64", "tail", "f64", TAIL),
                 ("u64", "last", "u64", mixed["FIRST"]),
             ):
@@ -57,26 +69,31 @@ def vectors(windows=False):
     {expr}
 }}
 """)
-                cases.append((sender, recv, payload, register, expected))
+                keep = mask if result == ty else (1 << 64) - 1
+                cases.append((sender, recv, payload, register, expected, keep))
     return "\n".join(src).encode(), cases
 
 
 def check_windows(compiler, plugin, target):
     reject = runpy.run_path(str(Path(__file__).with_name("test-aarch64-va-half.py")))["reject"]
     # Include one-lane vectors, which CLIF carries as scalar F64.
-    for elt, count in (("u32", 2), ("u32", 4), ("u64", 1), ("f64", 1)):
+    for elt, count in (("u8", 2), ("u32", 2), ("u32", 4), ("u64", 1), ("f64", 1)):
         prelude = "#![feature(repr_simd, simd_ffi, f128)]\n" + h["PRELUDE"] + f"""
 #[repr(simd)] pub struct V([{elt}; {count}]);
 impl Copy for V {{}}
 #[repr(C)] pub struct Pair(V, V);
 """
-        for fields, args in (
+        invalid = [
             (["u64"], ["word", "v"]),
             (["V"] * 9, ["v"] * 9 + ["word"]),
             (["f128"] + ["V"] * 8, ["0.0"] + ["v"] * 8 + ["word"]),
-            (["u64"], ["word", "Pair(v, v)"]),
-            (["V"] * 7 + ["Pair"], ["v"] * 7 + ["Pair(v, v)", "word"]),
-        ):
+        ]
+        if count * int(elt[1:]) >= 64:
+            invalid += [
+                (["u64"], ["word", "Pair(v, v)"]),
+                (["V"] * 7 + ["Pair"], ["v"] * 7 + ["Pair(v, v)", "word"]),
+            ]
+        for fields, args in invalid:
             sig = ", ".join(f"p{i}:{t}" for i, t in enumerate(fields))
             send = prelude + f"""
 #[unsafe(no_mangle)]
@@ -112,8 +129,8 @@ def main(compiler, plugin):
         for label, sender, receiver in (
             ("control", stock, stock), ("send", rustle, stock), ("receive", stock, rustle),
         ):
-            for send, recv, values, result, expected in cases:
-                actual = mixed["execute"](sender[send], receiver[recv], values, result)
+            for send, recv, values, result, expected, mask in cases:
+                actual = mixed["execute"](sender[send], receiver[recv], values, result) & mask
                 if actual != expected:
                     raise AssertionError((target, level, label, recv, hex(actual), hex(expected)))
         print(f"{target} O{level}: {len(cases)} controls and {2 * len(cases)} mixed variadic SIMD calls passed")
