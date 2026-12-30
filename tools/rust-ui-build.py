@@ -25,7 +25,9 @@ associated-types/issue-64848.rs
 associated-types/normalization-debruijn-1.rs
 associated-types/normalization-debruijn-2.rs
 associated-types/normalization-debruijn-3.rs
+assumptions_on_binders/object-candidate-regions-issue-157729.rs
 async-await/async-closure-matches-expr.rs
+async-await/async-closures/dyn-coercion-asyncfn-issue-160355.rs
 async-await/async-closures/implements-fnmut.rs
 async-await/async-closures/signature-deduction.rs
 async-await/async-drop/assign-incompatible-types.rs
@@ -56,6 +58,7 @@ codegen/sub-principals-in-codegen.rs
 coercion/codegen-smart-pointer-with-alias.rs
 coercion/coerce-reborrow-multi-arg.rs
 coercion/fudge-inference/fudge-eager-resolve-breakage-2.rs
+const-generics/const_trait_fn-issue-88433.rs
 const-generics/expose-default-substs-param-env.rs
 const-generics/generic_const_exprs/eval-try-unify.rs
 const-generics/generic_const_exprs/issue-100217.rs
@@ -102,6 +105,7 @@ coroutine/static-reference-across-yield.rs
 coroutine/yielding-in-match-guards.rs
 derives/six-hundred-fields.rs
 drop/async-drop-cycle-issue-165263.rs
+drop/issue-110682.rs
 drop/issue-35546.rs
 drop/static-variable-with-drop-trait-9243.rs
 entry-point/hello-world.rs
@@ -134,8 +138,14 @@ macros/issue-78333.rs
 mir/field-projection-invariant.rs
 mir/field-ty-ascription-enums.rs
 mir/field-ty-ascription.rs
+mir/gvn-intern-ice-160750.rs
+mir/issue-68841.rs
+mir/issue-73914.rs
 mir/issue-75419-validation-impl-trait.rs
+mir/issue-76248.rs
+mir/issue-77911.rs
 mir/issue-80949.rs
+mir/issue66339.rs
 mir/thir-constparam-temp.rs
 mir/unsize-trait.rs
 never_type/basic/never-type-in-nested-fn-decl.rs
@@ -161,6 +171,8 @@ statics/static-mut-with-assoc-type-field.rs
 symbol-names/issue-53912.rs
 target-feature/asm-implied-features-issue-128125.rs
 target-feature/implied-features.rs
+trait-bounds/issue-95640.rs
+trait-bounds/uncallable-fn-with-unimplemented-bound.rs
 traits/issue-103563.rs
 traits/issue-104322.rs
 traits/issue-56202.rs
@@ -192,6 +204,7 @@ consts/empty-array-index-in-struct-init.rs
 lto/lto-weak-merge-functions.rs
 mir/issue-109743.rs
 mir/mir_codegen_ssa.rs
+mir/ssa-analysis-regression-50041.rs
 mir/ssa_call_ret.rs
 never_type/diverging-inline-asm-input-place-copy.rs
 """.split()
@@ -207,8 +220,13 @@ def options(source, revision):
     for line in lines:
         if year is None and (match := re.fullmatch(r"edition:\s*(2015|2018|2021|2024)", line)):
             year = match[1]
-        elif line == "compile-flags: -Copt-level=0" and not flags:
-            flags.append("-Copt-level=0")
+        elif line.startswith("compile-flags:") and not flags and (
+                setting := line.partition(":")[2].strip()) in {
+            "-Copt-level=0", "-Znext-solver", "-Zmir-enable-passes=+GVN",
+            "-Zassumptions-on-binders -Znext-solver=globally",
+            "-Zmir-opt-level=2", "-Zmir-opt-level=3", "-Z mir-opt-level=3", "-Z mir-opt-level=4",
+        }:
+            flags.extend(setting.split())
         elif line not in {
             "build-pass", "compile-flags: --crate-type=lib", "needs-unwind", "needs-asm-support", "needs-threads", "only-x86_64",
             "only-x86_64-unknown-linux-gnu", "only-linux", "ignore-backends: gcc", "no-prefer-dynamic",

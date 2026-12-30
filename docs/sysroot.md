@@ -248,9 +248,15 @@ The following suites run individually on the pinned source archive.
   placeholder in the debug macro snapshot.
 - `--revisions` runs complete or explicitly selected configurations, including edition
   ranges, trait solvers, MIR settings and method lookup combinations.
+  Float classification runs with optimizations, with MIR optimization
+  disabled and in constant evaluation, including the optional `f16` and
+  `f128` branches when enabled by the compiler.
 - `--compiler-options` also exercises helper executables, native linkage,
   procedural macros, compile-time environments and signal handling.
-- `--build-pass` compares 172 binary and 11 library builds. Each binary build must
+- `--build-pass` compares 184 binary and 12 library builds. Cases include
+  higher-ranked trait bounds, async closure coercions and object method
+  resolution under the next trait solver, plus MIR optimization levels
+  2 through 4 and explicit global value numbering. Each binary build must
   produce a fresh x86-64 ELF executable whose entry point lies in a
   file-backed executable segment. Library archives must contain x86-64 relocatable objects with
   nonempty executable text. The harness never runs these binaries.

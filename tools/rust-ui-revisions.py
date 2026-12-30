@@ -43,6 +43,7 @@ drop/if-let-super-let.rs
 drop/super-let-tail-expr-drop-order.rs
 field_representing_types/offset.rs
 field_representing_types/traits.rs
+float/classify-runtime-const.rs
 fmt/format-args-capture.rs
 higher-ranked/leak-check/leak-check-in-selection-1.rs
 impl-trait/call_method_ambiguous.rs
@@ -90,6 +91,7 @@ FLAGS = {
     "-Zunstable-options -Zon-broken-pipe=inherit",
     "-Z lint-mir -Z validate-mir",
     "-Zstrict-init-checks",
+    "--check-cfg=cfg(target_has_reliable_f16,target_has_reliable_f128)",
     "-Zverbose-internals --verbose",
     "-Znext-solver", "-Zmir-opt-level=3", "-Zmir-opt-level=0", "-Zmir-opt-level=4",
     "-Z mir-opt-level=0", "-Zinline-mir=false", "-Zinline-mir=no", "-Z validate-mir",
@@ -286,6 +288,7 @@ def matrix(source, name=""):
                 "only-unix because SIGPIPE is a unix thing",
                 "needs-threads", "needs-subprocess", "check-run-results",
                 "needs-unwind",
+                "min-llvm-version: 23",  # LLVM version of the pinned nightly control.
                 "ignore-compare-mode-next-solver (explicit revisions)",
                 "reference: macro.decl.follow-set.token-pat",
                 "reference: macro.decl.follow-set.edition2021",

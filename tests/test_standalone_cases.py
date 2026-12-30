@@ -344,6 +344,20 @@ class Discovery(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             suite["options"](source, "dump", name)
 
+    def test_float_classification_revisions(self):
+        matrix = runpy.run_path(str(runner["ROOT"] / "tools/rust-ui-revisions.py"))["matrix"]
+        check = "--check-cfg=cfg(target_has_reliable_f16,target_has_reliable_f128)"
+        source = (b"//@ run-pass\n//@ revisions: opt noopt ctfe\n"
+                  b"//@[opt] compile-flags: -O\n//@[noopt] compile-flags: -Zmir-opt-level=0\n"
+                  b"//@ min-llvm-version: 23\n//@ compile-flags: " + check.encode())
+        self.assertEqual(matrix(source), {
+            "opt": ("2015", ["--cfg=opt", "-O", check]),
+            "noopt": ("2015", ["--cfg=noopt", "-Zmir-opt-level=0", check]),
+            "ctfe": ("2015", ["--cfg=ctfe", check]),
+        })
+        with self.assertRaises(RuntimeError):
+            matrix(source.replace(b"version: 23", b"version: 24"))
+
     def test_revision_matrix(self):
         matrix = runpy.run_path(str(runner["ROOT"] / "tools/rust-ui-revisions.py"))["matrix"]
         self.assertEqual(matrix(b"//@ run-pass\n//@ edition: 2015..2021\n"), {
@@ -355,6 +369,19 @@ class Discovery(unittest.TestCase):
                         b"//@ edition: 2024..2015", b"//@ revisions: new"):
             with self.assertRaises(RuntimeError):
                 matrix(base + invalid)
+
+    def test_build_pass_preserves_pinned_mir_and_solver_settings(self):
+        options = runpy.run_path(str(runner["ROOT"] / "tools/rust-ui-build.py"))["options"]
+        base = b"//@ build-pass\n//@ edition:2018\n"
+        for flags in ("-Z mir-opt-level=4", "-Zmir-opt-level=3", "-Zmir-enable-passes=+GVN",
+                      "-Zassumptions-on-binders -Znext-solver=globally"):
+            source = base + b"//@ compile-flags:" + flags.encode() + b"\n"
+            self.assertEqual(options(source, ""), ("2018", flags.split()))
+            for extra in (b"//@ compile-flags: -Znext-solver", b"//@ compile-flags: --emit=mir"):
+                with self.assertRaises(RuntimeError):
+                    options(source + extra, "")
+        with self.assertRaises(RuntimeError):
+            options(base + b"//@ compile-flags: -Zmir-opt-level=3 --emit=mir", "")
 
     def test_build_pass_requires_one_fresh_executable(self):
         from sys import executable
