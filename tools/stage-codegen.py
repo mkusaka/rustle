@@ -377,6 +377,9 @@ for purpose in ("purpose: ArgumentPurpose::Normal,", "purpose,"):
     anchor = "            extension: ArgumentExtension::None,\n            " + purpose
     replace(f, anchor, anchor + "\n            rustle_vectorcall: false,")
 f = "isa/x64/abi.rs"
+# LLVM returns three integer lanes in RAX, RDX and RCX for small odd SIMD.
+anchor = "            1 => Some(regs::rdx()), // The Rust ABI for i128s needs this."
+replace(f, anchor, anchor + "\n            2 if flags.enable_llvm_abi_extensions() => Some(regs::rcx()),")
 anchor = "            // Windows fastcall dictates that `__m128i` and `f128` parameters to"
 replace(f, anchor, """            if param.rustle_vectorcall {
                 assert!(is_fastcall && args_or_rets == ArgsOrRets::Args && next_param_idx < 6);

@@ -46,6 +46,7 @@ fn parse_profiles<'a>(args: &mut impl Iterator<Item = &'a str>) -> Vec<PathBuf> 
 pub fn profile_inputs(
     manifest: &Path,
     configs: &[&str],
+    flags: &[String],
     workspace: Option<&serde_json::Value>,
 ) -> Result<Vec<PathBuf>> {
     let variables = [
@@ -66,7 +67,7 @@ pub fn profile_inputs(
         let workspace = match workspace {
             Some(value) => value,
             None => {
-                data = super::metadata(manifest, configs)?;
+                data = super::metadata(manifest, configs, flags)?;
                 &data
             }
         };

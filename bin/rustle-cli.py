@@ -76,6 +76,13 @@ def option(args, name):
     return next(option_values(args, name), None)
 
 
+def bindeps(flags):
+    # Artifact manifests also require this permission for metadata --no-deps.
+    return any(re.fullmatch(r"-[qvr]*Z=?bindeps", arg) or
+               (re.fullmatch(r"-[qvr]*Z", arg) and flags[i + 1:i + 2] == ["bindeps"])
+               for i, arg in enumerate(flags))
+
+
 def manifest_path(flags):
     path = option(flags, "--manifest-path")
     if path is not None:
@@ -393,8 +400,11 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                     "link-self-contained", "llvm-args")
                 or "-fuse-ld=" in value or "--ld-path=" in value):
             raise Error("conflicting backend or linker in Cranelift flags")
-        if (key == "autodiff" and setting == "Enable" and not autodiff
-                and "(rustle-autodiff-forward-v1)" in markers):
+        if (key == "autodiff" and not autodiff
+                and "(rustle-autodiff-forward-v1)" in markers
+                and (setting == "Enable"
+                     or (setting in ("Enable,NoTT", "NoTT,Enable")
+                         and "(rustle-autodiff-nott-v1)" in markers))):
             switch = flag.removesuffix(value) or flags[i - 1]
             if switch.endswith("Z") or switch == "--Z=":
                 autodiff = True
@@ -1389,7 +1399,8 @@ def plan(command, args, env, watch_inputs=None):
         # Metadata lacks --target-dir. Let Cargo resolve whether build-dir
         # follows that override or has its own value in the config file.
         probe = dict(env, CARGO_TARGET_DIR=target_dir) if target_dir else env
-        return json.loads(output(cargo, "metadata", "--format-version=1", "--no-deps",
+        unstable = ["-Zbindeps"] if bindeps(flags) else []
+        return json.loads(output(cargo, "metadata", *unstable, "--format-version=1", "--no-deps",
                                  *(["--manifest-path", manifest] if manifest else []), *configs, env=probe))
 
     targets = cargo_targets(flags, env)

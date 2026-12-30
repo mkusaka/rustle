@@ -34,8 +34,7 @@ pub(crate) const RUSTLE_BOUNDS_PANIC: LangItem = LangItem::PanicBoundsCheck;
 pub(crate) const RUSTLE_ALIGNMENT_PANIC: LangItem = LangItem::PanicMisalignedPointerDereference;
 pub(crate) const RUSTLE_NULL_PANIC: LangItem = LangItem::PanicNullPointerDereference;
 pub(crate) fn codegen_panic_inner<'tcx>("""))
-path.write_text(source.replace(anchor, """        sym::autodiff if matches!(fx.tcx.sess.opts.unstable_opts.autodiff.as_slice(),
-            [rustc_session::config::AutoDiff::Enable]) =>
+path.write_text(source.replace(anchor, """        sym::autodiff if rustle_autodiff_enabled(&fx.tcx.sess.opts.unstable_opts.autodiff) =>
         {
             let [source, derivative, tuple] = args else {
                 fx.tcx.dcx().span_fatal(source_info.span, "expected three autodiff arguments");
@@ -44,4 +43,13 @@ path.write_text(source.replace(anchor, """        sym::autodiff if matches!(fx.t
             autodiff::differentiate(fx, &source.node, &derivative.node, tuple, ret, source_info.span);
         }
 
-""" + anchor) + "\nmod autodiff;\n")
+""" + anchor) + """
+mod autodiff;
+
+// MIR lowering never emits Enzyme type-tree metadata. NoTT requests
+// precisely that behavior and cannot enable AD on its own.
+pub(crate) fn rustle_autodiff_enabled(flags: &[rustc_session::config::AutoDiff]) -> bool {
+    use rustc_session::config::AutoDiff::{Enable, NoTT};
+    matches!(flags, [Enable] | [Enable, NoTT] | [NoTT, Enable])
+}
+""")

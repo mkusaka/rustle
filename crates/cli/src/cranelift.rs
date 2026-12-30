@@ -487,9 +487,11 @@ fn check_driver_flags<'a>(
         // numeric disable spelling. A PGO path named "off" is still a path.
         let disabled = matches!(setting, "n" | "no" | "off" | "false");
         if key == "autodiff"
-            && setting == "Enable"
             && !autodiff
             && has("(rustle-autodiff-forward-v1)")
+            && (setting == "Enable"
+                || (matches!(setting, "Enable,NoTT" | "NoTT,Enable")
+                    && has("(rustle-autodiff-nott-v1)")))
         {
             let prefix = arg.strip_suffix(value).unwrap_or(arg);
             let switch = if prefix.is_empty() {
@@ -989,6 +991,23 @@ fn autocfg_probe(flags: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn autodiff_nott_requires_support_and_enable() {
+        let base = "Cranelift version: test (rustle-autodiff-forward-v1)";
+        let current = format!("{base} (rustle-autodiff-nott-v1)");
+        for (options, ok) in [
+            ("Enable,NoTT", true),
+            ("NoTT,Enable", true),
+            ("NoTT", false),
+            ("Enable,NoTT,NoTT", false),
+            ("Enable,PrintSteps", false),
+        ] {
+            let flags = [format!("-Zautodiff={options}")];
+            assert_eq!(super::check_flags(&flags, false, &current).is_ok(), ok);
+            assert!(super::check_flags(&flags, false, base).is_err());
+        }
+    }
+
     #[test]
     fn linker_must_match_target() {
         use crate::{ARM64, ARM64_LINKER, RV64, RV64_LINKER};

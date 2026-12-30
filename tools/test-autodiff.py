@@ -1858,7 +1858,9 @@ with tempfile.TemporaryDirectory() as directory:
                 artifact.unlink(missing_ok=True)
                 flags = ["--emit=obj"] if case == library else ordinary
                 built = subprocess.run([compiler, f"-Zcodegen-backend={backend}", "--edition=2021",
-                                        "--crate-name=type_tree", enable, "-Copt-level=" + opt,
+                                        "--crate-name=type_tree",
+                                        enable + ",NoTT" if case == "nott-flag/test.rs" else enable,
+                                        "-Copt-level=" + opt,
                                         *flags, "-o", artifact.name, "-"], cwd=directory,
                                        input=(upstream / case).read_bytes(), env=env, capture_output=True, timeout=60)
                 if built.returncode or not artifact.is_file() or not artifact.stat().st_size:
@@ -1909,6 +1911,27 @@ with tempfile.TemporaryDirectory() as directory:
                     or "internal compiler error" in result.stderr):
                 raise SystemExit(f"Unexpected {name} lowering at level {opt}")
 
+    # The NoTT option suppresses Enzyme-specific metadata. Cranelift
+    # computes the same derivatives without building any type trees.
+    example = HEADER + """
+#[autodiff_reverse(df, Duplicated, Active)]
+fn f(x: &f64) -> f64 { x * x }
+fn main() {
+    let mut g = 1.;
+    assert_eq!(df(&3., &mut g, 2.), 9.);
+    assert_eq!(g, 13.);
+}
+"""
+    for opt, setting in (("0", "Enable,NoTT"), ("3", "NoTT,Enable")):
+        exe = Path(directory) / f"no-tree-{opt}"
+        result = subprocess.run([*cmd, "-Zautodiff=" + setting, "-Copt-level=" + opt,
+                                 "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
+                                 "-o", exe.name, "-"], cwd=directory, env=env,
+                                text=True, input=example, capture_output=True, timeout=60)
+        if result.returncode or subprocess.run([exe], cwd=directory, env=env,
+                                               capture_output=True, timeout=15).returncode:
+            raise SystemExit(f"Unexpected NoTT derivative for {setting}")
+
     failures = 0
     for source, flags, diagnostic in (
         (LOOP, [enable], "cyclic control flow in a non-inlined callee"),
@@ -1929,6 +1952,8 @@ with tempfile.TemporaryDirectory() as directory:
         (NO_ACTIVE, [enable], "reverse mode requires an Active input"),
         (POSITIVE, [], "does not support the autodiff intrinsic"),
         ("fn main() {}", [enable, enable], "-Zautodiff is not supported"),
+        ("fn main() {}", ["-Zautodiff=NoTT"], "-Zautodiff is not supported"),
+        ("fn main() {}", [enable + ",NoTT,NoTT"], "-Zautodiff is not supported"),
         ("fn main() {}", [enable + ",PrintSteps"], "-Zautodiff is not supported"),
         ("fn main() {}", ["-Zautodiff-post-passes=sroa"], "-Zautodiff-post-passes is not supported"),
     ):

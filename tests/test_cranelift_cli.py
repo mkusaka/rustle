@@ -16,6 +16,13 @@ from test_hosted import ROOT, PLUGIN, CLI, NIGHTLY
 
 
 class WorkspaceSelection(unittest.TestCase):
+    def test_artifact_manifest_opt_in(self):
+        enabled = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["bindeps"]
+        for args in (["-Z", "bindeps"], ["-Z=bindeps"], ["-vZbindeps"]):
+            self.assertTrue(enabled(args))
+        for args in (["-Z", "other", "bindeps"], ["-pZbindeps"], ["-Zbindeps=no"]):
+            self.assertFalse(enabled(args))
+
     def test_short_manifest_selection(self):
         cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
         parse = cli["manifest_path"]
@@ -1541,6 +1548,30 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                                 "expected missing proc_macro from incomplete sysroot")
                 self.invoke("build", RUSTLE_PYTHON=item)
 
+    def test_workspace_artifact_dependency(self):
+        self.require_clif()
+        (self.root / "Cargo.toml").write_text('[workspace]\nmembers=["app","tool"]\nresolver="2"\n')
+        for name in ("tool", "app"):
+            member = self.root / name
+            (member / "src").mkdir(parents=True)
+            (member / "Cargo.toml").write_text(
+                f'[package]\nname="{name}"\nversion="0.1.0"\nedition="2021"\n')
+        (self.root / "tool/src/main.rs").write_text('fn main() { print!("artifact"); }')
+        with (self.root / "app/Cargo.toml").open("a") as manifest:
+            manifest.write('[dev-dependencies]\ntool={path="../tool",artifact="bin"}\n')
+        (self.root / "app/src/lib.rs").write_text(
+            '#[test] fn binary_dependency() {'
+            'let result=std::process::Command::new(env!("CARGO_BIN_FILE_TOOL")).output().unwrap();'
+            'assert!(result.status.success()); assert_eq!(result.stdout,b"artifact"); }')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                opts = ["--manifest-path", "app/Cargo.toml", "--lib"]
+                self.invoke("check", "-Zbindeps", *opts, RUSTLE_PYTHON=item)
+                result = self.invoke("test", "-Z", "bindeps", *opts, RUSTLE_PYTHON=item)
+                self.assertTrue("binary_dependency ... ok" in result.stdout)
+                failed = self.invoke("test", *opts, "--", "-Zbindeps", RUSTLE_PYTHON=item, ok=False)
+                self.assertTrue("requires `-Z bindeps`" in failed.stderr)
+
     def test_short_manifest_from_outside_workspace(self):
         self.require_clif()
         member = self.root / "project"
@@ -2094,6 +2125,10 @@ fn unwind() { panic!("expected"); }
                 ("(rustle-autodiff-forward-v1)", ["-Zautodiff=Enable"], True),
                 ("(rustle-autodiff-forward-v1)", ["-Z", "autodiff=Enable"], True),
                 ("(rustle-autodiff-forward-v1)", ["-Zautodiff=Enable"] * 2, False),
+                ("(rustle-autodiff-forward-v1)", ["-Zautodiff=Enable,NoTT"], False),
+                ("(rustle-autodiff-forward-v1) (rustle-autodiff-nott-v1)", ["-Zautodiff=Enable,NoTT"], True),
+                ("(rustle-autodiff-forward-v1) (rustle-autodiff-nott-v1)", ["-Z", "autodiff=NoTT,Enable"], True),
+                ("(rustle-autodiff-forward-v1) (rustle-autodiff-nott-v1)", ["-Zautodiff=NoTT"], False),
                 ("(rustle-autodiff-forward-v1)", ["-Zautodiff=Enable,PrintSteps"], False),
                 ("(rustle-autodiff-forward-v1)", ["-Zautodiff-post-passes=sroa"], False),
                 ("(rustle-autodiff-forward-v1)", ["-Cautodiff=Enable"], False),

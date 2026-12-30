@@ -199,7 +199,7 @@ fn bare_project(
     {
         return Ok(bare_file(&dir.join("src/main.rs")));
     }
-    let data = metadata_for_target(&manifest, &[], target_directory(flags)?)?;
+    let data = metadata(&manifest, &[], flags)?;
     let bare = classify_bare(flags, &data, mixed)?;
     *probe = Some((std::path::absolute(manifest)?, data));
     Ok(bare)
@@ -226,28 +226,37 @@ fn query_cargo() -> Result<Command> {
     Ok(Command::new(cargo))
 }
 
-fn metadata(manifest: &Path, configs: &[&str]) -> Result<serde_json::Value> {
-    metadata_for_target(manifest, configs, None)
+// Artifact manifests require the same explicit opt-in even for metadata
+// --no-deps. Keep unrelated -Z options on the actual build command.
+fn bindeps(flags: &[String]) -> bool {
+    flags.iter().enumerate().any(|(i, arg)| {
+        let Some(value) = arg
+            .strip_prefix('-')
+            .and_then(|s| s.trim_start_matches(['q', 'v', 'r']).strip_prefix('Z'))
+        else {
+            return false;
+        };
+        match value {
+            "" => flags.get(i + 1).is_some_and(|s| s == "bindeps"),
+            "bindeps" | "=bindeps" => true,
+            _ => false,
+        }
+    })
 }
 
-fn metadata_for_target(
-    manifest: &Path,
-    configs: &[&str],
-    target: Option<&str>,
-) -> Result<serde_json::Value> {
+fn metadata(manifest: &Path, configs: &[&str], flags: &[String]) -> Result<serde_json::Value> {
     let mut cmd = query_cargo()?;
+    cmd.arg("metadata");
+    if bindeps(flags) {
+        cmd.arg("-Zbindeps");
+    }
     // Metadata does not accept --target-dir. Mirror its precedence so Cargo
     // can distinguish a default build directory from an explicit equal path.
-    if let Some(dir) = target {
+    if let Some(dir) = target_directory(flags)? {
         cmd.env("CARGO_TARGET_DIR", dir);
     }
     let result = cmd
-        .args([
-            "metadata",
-            "--no-deps",
-            "--format-version=1",
-            "--manifest-path",
-        ])
+        .args(["--no-deps", "--format-version=1", "--manifest-path"])
         .arg(manifest)
         .args(configs.iter().map(|value| format!("--config={value}")))
         .output()?;
@@ -880,7 +889,7 @@ fn base_dir(
     }
     let data = match probe {
         Some((path, data)) if configs.is_empty() && path == manifest => data,
-        _ => metadata_for_target(&manifest, configs, target_dir)?,
+        _ => metadata(&manifest, configs, flags)?,
     };
     let base = PathBuf::from(
         data["target_directory"]
@@ -1584,7 +1593,7 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     if watching {
         let manifest = project_manifest(flags)?.canonicalize()?;
         let profiles = if clif {
-            watch::profile_inputs(&manifest, &configs, workspace.as_ref())?
+            watch::profile_inputs(&manifest, &configs, flags, workspace.as_ref())?
         } else {
             Vec::new()
         };
@@ -1818,6 +1827,22 @@ mod tests {
     }
 
     #[test]
+    fn artifact_manifest_opt_in() {
+        let enabled =
+            |args: &[&str]| super::bindeps(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        for args in [&["-Z", "bindeps"][..], &["-Z=bindeps"], &["-vZbindeps"]] {
+            assert!(enabled(args));
+        }
+        for args in [
+            &["-Z", "other", "bindeps"][..],
+            &["-pZbindeps"],
+            &["-Zbindeps=no"],
+        ] {
+            assert!(!enabled(args));
+        }
+    }
+
+    #[test]
     fn short_manifest_selection() {
         let parse = |args: &[&str]| {
             super::project_manifest(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
@@ -1919,7 +1944,7 @@ mod tests {
         }
         let manifest = super::nearest_manifest(&root.path().join("bare/src/nested")).unwrap();
         assert_eq!(manifest, root.path().join("bare/Cargo.toml"));
-        let data = super::metadata(&manifest, &[])?;
+        let data = super::metadata(&manifest, &[], &[])?;
         let mut flags = vec![
             "build".to_owned(),
             "--workspace".into(),

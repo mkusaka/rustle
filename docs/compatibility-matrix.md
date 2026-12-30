@@ -445,9 +445,10 @@ MSVC, GNU and GNU-LLVM objects under Unicorn. The harness passes 12 vector
 shapes and two scalar float types in seven argument positions through C,
 win64 and vectorcall functions. It checks register and stack placement,
 symbol decoration, alignment, payload bits and nonvolatile registers
-across 1,764 calls between compilers and 882 LLVM controls. The tested
-vectors have power-of-two lane counts and occupy at most 16 bytes.
-Odd lane counts and larger vectors need separate coverage.
+across 2,286 calls between compilers and 1,143 LLVM controls. The additional
+six integer vector shapes have three, five, six or seven lanes. Checks
+include returns in three registers, hidden result pointers and a trailing
+double argument. Vectors larger than 16 bytes need separate coverage.
 
 ### Windows x64 frame recovery
 

@@ -44,6 +44,14 @@ exec cargo "$PIN" "$@"
         self.assertIn(b"unknown RUSTLE_MODE", result.stderr)
         return self.log.read_text().splitlines()
 
+    def test_artifact_permission_stays_before_argument_boundary(self):
+        for args in (["-Z", "bindeps"], ["-Zbindeps"], ["-vZ=bindeps"]):
+            with self.subTest(args=args):
+                probe, = self.probes("build", *args)
+                self.assertIn("-Zbindeps", probe)
+        probe, = self.probes("run", "--", "-Zbindeps")
+        self.assertNotIn("-Zbindeps", probe)
+
     def test_unsupported_target_stops_before_metadata(self):
         result = subprocess.run([CLI, "rustle", "build", "--target=unsupported"],
                                 cwd=self.member, env=self.env, capture_output=True, timeout=30)

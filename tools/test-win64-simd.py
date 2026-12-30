@@ -39,6 +39,39 @@ def fixture(abi):
             xmm = abi == "vectorcall" and not one_int and index < 6
             suffix = f"@@{index*8 + max(8, width)}" if abi == "vectorcall" else ""
             cases.append((key, width, result, index if xmm or lanes > 1 else None, xmm, suffix))
+    # The Windows x64 LLVM backend splits narrow, odd integer vectors.
+    # Store the return to memory to compare the independent lanes, including
+    # the third result register and hidden result-pointer paths.
+    for ty, lanes, width in (("u8", 3, 3), ("u16", 3, 6), ("u8", 5, 5),
+                             ("u8", 6, 6), ("u8", 7, 7), ("u32", 3, 12)):
+        vector = f"V{ty}_{lanes}"
+        src.append(f"#[repr(simd)] pub struct {vector}([{ty};{lanes}]); impl Copy for {vector} {{}}")
+        for index in (0, 1, 3, 5):
+            key = f"{vector}_{index}"
+            args = "u64," * index
+            named = "".join(f"a{i}:u64," for i in range(index))
+            vals = "0," * index
+            src.append(f"""
+#[unsafe(no_mangle)] pub extern "{abi}" fn read_{key}({named} x:{vector}) -> {vector} {{ x }}
+#[unsafe(no_mangle)] pub unsafe extern "C" fn send_{key}(
+    sink:extern "{abi}" fn({args}{vector})->{vector}, src:*const {vector}, dst:*mut {vector}
+) {{ unsafe {{ *dst = sink({vals}*src); }} }}
+""")
+            suffix = f"@@{index*8 + (8 if width <= 8 else 16)}" if abi == "vectorcall" else ""
+            cases.append((key, width, None, None, False, suffix))
+        if width <= 8:
+            # A subsequent float advances by the actual lane count. Only
+            # vectorcall can still use XMM5 after five integer lanes.
+            key = f"{vector}_tail"
+            src.append(f"""
+#[unsafe(no_mangle)] pub extern "{abi}" fn read_{key}(x:{vector}, y:f64) -> f64 {{ y }}
+#[unsafe(no_mangle)] pub unsafe extern "C" fn send_{key}(
+    sink:extern "{abi}" fn({vector}, f64)->f64, src:*const {vector}
+) -> f64 {{ unsafe {{ sink(*src, *(src as *const f64)) }} }}
+""")
+            xmm = lanes < (6 if abi == "vectorcall" else 4)
+            suffix = "@@16" if abi == "vectorcall" else ""
+            cases.append((key, 8, x86.UC_X86_REG_XMM0, lanes if xmm else None, xmm, suffix))
     return "\n".join(src).encode(), cases
 
 
@@ -52,6 +85,8 @@ def execute(caller, callee, width, result, index, xmm):
     cpu.reg_write(x86.UC_X86_REG_RSP, STACK)
     cpu.reg_write(x86.UC_X86_REG_RCX, READ)
     cpu.reg_write(x86.UC_X86_REG_RDX, SRC)
+    if result is None:
+        cpu.reg_write(x86.UC_X86_REG_R8, SRC + 32)
     # Both Windows conventions preserve these registers. In particular
     # vectorcall cannot use SysV's RSI/RDI or XMM6..15 clobber set.
     nonvolatile = {
@@ -81,6 +116,8 @@ def execute(caller, callee, width, result, index, xmm):
     assert cpu.reg_read(x86.UC_X86_REG_RIP) == STOP
     assert cpu.reg_read(x86.UC_X86_REG_RSP) == STACK + 8
     assert all(cpu.reg_read(reg) == bits ^ reg for reg, bits in nonvolatile.items())
+    if result is None:
+        return int.from_bytes(cpu.mem_read(SRC + 32, width), "little")
     return cpu.reg_read(result) & ((1 << (8 * width)) - 1)
 
 

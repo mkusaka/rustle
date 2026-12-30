@@ -247,8 +247,16 @@ pub(crate) fn vectorcall_symbol<'tcx>(
     let bytes: u32 = abi
         .args
         .iter()
-        .flat_map(|arg| arg.get_abi_param(tcx))
-        .map(|param| param.value_type.bytes().next_multiple_of(8))
+        .map(|arg| {
+            // Scalarized lanes still decorate as one vector.
+            if win64_lanes(tcx, arg).is_some() {
+                return 8;
+            }
+            arg.get_abi_param(tcx)
+                .iter()
+                .map(|p| p.value_type.bytes().next_multiple_of(8))
+                .sum()
+        })
         .sum();
     ty::SymbolName::new(tcx, &format!("{}@@{bytes}", symbol.name))
 }

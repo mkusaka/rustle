@@ -284,6 +284,10 @@ additional keys, tables, comments and multiline values are rejected. Cargo
 treats an existing file named like an assignment as a path, so Rustle also
 rejects that case. Use `--target-dir` for a different output directory.
 
+For a nightly Cargo workspace using artifact dependencies, pass
+`cargo rustle test -Zbindeps --workspace`. Rustle forwards the explicit
+opt-in to Cargo's metadata queries as well as the test command.
+
 For final artifacts Cargo uses `--target-dir`, then `CARGO_TARGET_DIR`,
 then `--config build.target-dir=...`, `CARGO_BUILD_TARGET_DIR`, and config
 files in that order.
@@ -492,7 +496,10 @@ other options such as `--list` it supports.
 ## Scalar automatic differentiation
 
 On GNU/Linux x86-64, a staged backend advertising
-`(rustle-autodiff-forward-v1)` accepts one `-Zautodiff=Enable`. Use
+`(rustle-autodiff-forward-v1)` accepts one `-Zautodiff=Enable`. A backend
+also advertising `(rustle-autodiff-nott-v1)` accepts `Enable,NoTT` and
+`NoTT,Enable` in that same option. Both preserve the MIR derivative and
+omit Enzyme type-tree metadata. `NoTT` alone does not enable AD. Use
 `cargo rustle rustc --bin myapp -- -Zautodiff=Enable` on the pinned nightly.
 For example, this computes the primal value and the directional derivative
 with seed 2 using Cranelift operations directly.
@@ -756,7 +763,7 @@ can produce different rounding or intermediate overflow from the
 backward sweep used for acyclic functions.
 
 Loops in non-inlined callees, branching callees of a loop, recursion,
-indirect calls and Enzyme options produce compile errors. No external differentiation pass
+unresolved indirect calls and other Enzyme options produce compile errors. No external differentiation pass
 or LTO is required.
 
 ### Reproduce the autodiff type-tree matrix
