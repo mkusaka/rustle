@@ -132,6 +132,53 @@ for target, machine, abi in (
                for s in headers if s[1] == 4 and s[7] == section
                for at in range(s[4], s[4] + s[5], s[9])), target
 
+
+def elf64_relocations(obj):
+    shoff, = struct.unpack_from("<Q", obj, 40)
+    stride, count = struct.unpack_from("<HH", obj, 58)
+    headers = [struct.unpack_from("<IIQQQQIIQQ", obj, shoff + i * stride) for i in range(count)]
+    return {struct.unpack_from("<I", obj, at + 8)[0]
+            for s in headers if s[1] == 4
+            for at in range(s[4], s[4] + s[5], s[9])}
+
+
+# LP64 musl uses the same ELF thread-pointer conventions as GNU/Linux.
+for arch, machine, models in (
+    ("x86_64", 62, {"local-dynamic": {20, 21}, "initial-exec": {22}, "local-exec": {23}}),
+    ("aarch64", 183, {"initial-exec": {541, 542}, "local-exec": {549, 551}}),
+):
+    target = f"{arch}-unknown-linux-musl"
+    signature = ("elf", 2, 1, 0, 0, machine, 0)
+    for model, expected in models.items():
+        obj = check(target, signature, "-Ztls-model=" + model,
+                    source=b"#![feature(thread_local)]\n" + zero_base + b"""
+#[thread_local] static mut SAVED: u64 = 7;
+#[unsafe(no_mangle)] pub extern "C" fn address() -> *mut u64 { &raw mut SAVED }
+""")
+        relocations = elf64_relocations(obj)
+        # AArch64 local-exec also permits MOVZ/MOVK materialization of the offset.
+        movw = machine == 183 and model == "local-exec" and {544, 546, 548} <= relocations
+        assert (movw or expected <= relocations) and not relocations & {19, 562}, (target, model, relocations)
+    obj = check(target, signature, "-Ztls-model=emulated", source=emutls_source)
+    assert b"__emutls_get_address\0" in obj and b"__emutls_v.SAVED\0" in obj, target
+
+# R_RISCV_CALL_PLT has the same number as R_X86_64_TLSGD. Include an
+# unrelated call to ensure TLS relaxation preserves ordinary calls.
+for target in ("riscv64gc-unknown-linux-gnu", "riscv64gc-unknown-linux-musl"):
+    signature = ("elf", 2, 1, 0, 0, 243, 5)
+    for model, expected in (("initial-exec", {21, 24}), ("local-exec", {29, 30, 32})):
+        obj = check(target, signature, "-Ztls-model=" + model, source=emutls_source + b"""
+unsafe extern "C" { fn external_call(); }
+#[unsafe(no_mangle)] pub unsafe extern "C" fn invoke() { external_call(); }
+""")
+        relocations = elf64_relocations(obj)
+        # An external call may use CALL_PLT or a GOT_HI20 + PCREL_LO12_I pair.
+        assert 19 in relocations or {20, 24} <= relocations, (target, model, relocations)
+        assert expected <= relocations and 22 not in relocations, (target, model, relocations)
+        assert b"__tls_get_addr" not in obj and b"external_call" in obj, target
+    obj = check(target, signature, "-Ztls-model=emulated", source=emutls_source)
+    assert b"__emutls_get_address\0" in obj and b"__emutls_v.SAVED\0" in obj, target
+
 # The synthetic import cell and a user definition can collide in either order.
 check("x86_64-pc-windows-msvc", b"Duplicate definition of identifier: __imp_SAVED",
       "-Ccodegen-units=1", source=zero_base + b"""

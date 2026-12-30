@@ -202,3 +202,80 @@ fn rustle_relax_arm_tls(
     }
     Ok(())
 }
+
+// R_RISCV_CALL_PLT and R_X86_64_TLSGD share a number. Keep the RV64
+// relocation stream separate even in functions without TLS references.
+fn rustle_is_riscv_tlsgd(record: &ObjectRelocRecord) -> bool {
+    matches!(record.flags, RelocationFlags::Elf { r_type: elf::R_RISCV_TLS_GD_HI20 })
+}
+
+fn rustle_relax_riscv_tls(
+    model: RustleTls,
+    func: FuncId,
+    bytes: &mut [u8],
+    relocs: Vec<ObjectRelocRecord>,
+) -> Result<Vec<ObjectRelocRecord>, ModuleError> {
+    let invalid = || ModuleError::Backend(anyhow!("unexpected Cranelift RV64 TLSGD sequence"));
+    let mut out = Vec::with_capacity(relocs.len());
+    let mut input = relocs.into_iter();
+    while let Some(mut high) = input.next() {
+        if !rustle_is_riscv_tlsgd(&high) {
+            out.push(high);
+            continue;
+        }
+        let low = input.next().ok_or_else(invalid)?;
+        let call = input.next().ok_or_else(invalid)?;
+        let start = high.offset as usize;
+        if start % 2 != 0 || high.addend != 0 || low.addend != 0 || call.addend != 0
+            || !matches!(high.name, ModuleRelocTarget::User { namespace: 1, .. })
+            || low.offset as usize != start + 4
+            || !matches!(low.name, ModuleRelocTarget::FunctionOffset(id, pos)
+                if id == func && pos == high.offset)
+            || !matches!(low.flags, RelocationFlags::Elf { r_type: elf::R_RISCV_PCREL_LO12_I })
+            || call.offset as usize != start + 8
+            || !matches!(call.name, ModuleRelocTarget::LibCall(ir::LibCall::ElfTlsGetAddr))
+            || !matches!(call.flags, RelocationFlags::Elf { r_type: elf::R_RISCV_CALL_PLT })
+        {
+            return Err(invalid());
+        }
+        // Pinned Cranelift emits four uncompressed words, even with +c.
+        // Both replacements produce the address in a0 and retain every
+        // following code, unwind and label offset.
+        let code = bytes.get_mut(start..start + 16).ok_or_else(invalid)?;
+        let gd = [0x00000517_u32, 0x00050513, 0x00000097, 0x000080e7];
+        if code.chunks_exact(4).zip(gd).any(|(word, op)| word != op.to_le_bytes()) {
+            return Err(invalid());
+        }
+        let words: [u32; 4] = match model {
+            RustleTls::InitialExec => {
+                // auipc a0, %tls_ie_pcrel_hi(symbol); ld a0, %pcrel_lo(label)(a0)
+                // add a0, a0, tp; nop
+                high.flags = RelocationFlags::Elf { r_type: elf::R_RISCV_TLS_GOT_HI20 };
+                out.extend([high, low]);
+                [0x00000517, 0x00053503, 0x00450533, 0x00000013]
+            }
+            RustleTls::LocalExec => {
+                // lui a0, %tprel_hi(symbol); add a0, a0, tp
+                // addi a0, a0, %tprel_lo(symbol); nop
+                for (delta, r_type) in [
+                    (0, elf::R_RISCV_TPREL_HI20),
+                    (4, elf::R_RISCV_TPREL_ADD),
+                    (8, elf::R_RISCV_TPREL_LO12_I),
+                ] {
+                    out.push(ObjectRelocRecord {
+                        offset: high.offset + delta,
+                        name: high.name.clone(),
+                        flags: RelocationFlags::Elf { r_type },
+                        addend: 0,
+                    });
+                }
+                [0x00000537, 0x00450533, 0x00050513, 0x00000013]
+            }
+            RustleTls::LocalDynamic => return Err(invalid()),
+        };
+        for (slot, word) in code.chunks_exact_mut(4).zip(words) {
+            slot.copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    Ok(out)
+}

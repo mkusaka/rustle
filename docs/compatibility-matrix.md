@@ -699,6 +699,16 @@ descriptor's size, alignment, writable storage and initializer relocation.
 On x86-64 Cygwin it checks the descriptor and runtime symbols. These
 checks do not exercise a platform loader or a target runtime.
 
+With Unicorn and the pinned rust-lld available, run
+`python3 tools/test-aarch64-musl-tls.py "$root/bin/rustc" "$plugin"`
+and `python3 tools/test-riscv64-tls.py "$root/bin/rustc" "$plugin"`.
+Repeat with `--llvm-control` in place of the plugin. Static x86-64 and
+AArch64 musl links cover local-dynamic, initial-exec and local-exec.
+RV64 GNU and musl cover initial-exec and local-exec with relaxation
+disabled and a TLS offset above 4 KiB. Each image resolves a variable
+in two synthetic thread blocks. These tests depend on the LLVM linker
+and do not exercise native thread setup or a dynamic loader.
+
 ### Windows static data imports
 
 Run `python3 tools/test-aarch64-windows-imports.py "$root/bin/rustc" "$plugin"`

@@ -112,7 +112,7 @@ replace(anchor, anchor + """
                 sess.dcx().fatal("Rustle supports -Crelocation-model=pic, pie, default or static");
             }
         }
-        if matches!(triple.as_str(), "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu") {
+        if rustle_linux_tls_models(&triple) {
             use rustc_target::spec::TlsModel;
             // Cargo probes output filenames for every crate type in one
             // request, including shared libraries even for an executable.
@@ -175,9 +175,10 @@ replace("    fn print_version(&self) {", """
         if (sess.target.arch == Arch::X86_64 && sess.target.os == Os::Linux)
             || (matches!(sess.target.arch, Arch::AArch64 | Arch::RiscV64) && !rustle_softfloat(sess)
                 && matches!(req.kind, rustc_session::config::PrintKind::TargetCPUs))
+            || (rustle_linux_tls_models(&sess.opts.target_triple.to_string())
+                && matches!(req.kind, rustc_session::config::PrintKind::TlsModels))
             || (sess.opts.target_triple.to_string() == "aarch64-unknown-linux-gnu"
-                && matches!(req.kind, rustc_session::config::PrintKind::TlsModels
-                    | rustc_session::config::PrintKind::StackProtectorStrategies
+                && matches!(req.kind, rustc_session::config::PrintKind::StackProtectorStrategies
                     | rustc_session::config::PrintKind::CodeModels
                     | rustc_session::config::PrintKind::RelocationModels))
         {
@@ -200,7 +201,7 @@ replace(anchor, """        if config.jit_mode
 # The crate type can also be supplied through source attributes.
 anchor = "    fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {"
 replace(anchor, anchor + """
-        if matches!(tcx.sess.opts.target_triple.to_string().as_str(), "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu")
+        if crate::rustle_linux_tls_models(&tcx.sess.opts.target_triple.to_string())
             && tcx.sess.tls_model() == rustc_target::spec::TlsModel::LocalExec
             && rustle_shared_output(tcx.crate_types())
         {
@@ -213,7 +214,8 @@ if body.count(anchor) != 1:
     raise SystemExit("Unexpected Cranelift function initialization")
 base.write_text(body.replace(anchor, anchor + """
     func.rustle_local_dynamic = tcx.sess.tls_model() == rustc_target::spec::TlsModel::LocalDynamic
-        && tcx.sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu";"""))
+        && matches!(tcx.sess.opts.target_triple.to_string().as_str(),
+            "x86_64-unknown-linux-gnu" | "x86_64-unknown-linux-musl");"""))
 aot = source.with_name("driver") / "aot.rs"
 module = aot.read_text()
 anchor = "ObjectModule::new(builder)"
@@ -222,7 +224,7 @@ if module.count(anchor) != 1:
 aot.write_text(module.replace(anchor, """{
             use rustc_target::spec::TlsModel;
             let module = ObjectModule::new(builder);
-            if matches!(tcx.sess.opts.target_triple.to_string().as_str(), "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu") {
+            if crate::rustle_linux_tls_models(&tcx.sess.opts.target_triple.to_string()) {
                 match tcx.sess.tls_model() {
                     TlsModel::LocalDynamic if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 => module.rustle_local_dynamic(),
                     TlsModel::InitialExec => module.rustle_initial_exec(),

@@ -160,6 +160,7 @@ fn rustle_print_target(
     use std::collections::BTreeSet;
     use std::fmt::Write as _;
 
+    let linux_tls = !jit && rustle_linux_tls_models(&sess.opts.target_triple.to_string());
     let portable = !jit && sess.target.env == Env::Gnu && sess.target.pointer_width == 64;
     let x86 = sess.target.arch == Arch::X86_64;
     let presets = if sess.target.arch == Arch::RiscV64 {
@@ -244,12 +245,9 @@ fn rustle_print_target(
             }
             out.push('\n');
         }
-        PrintKind::TlsModels if portable => {
+        PrintKind::TlsModels if portable || linux_tls => {
             out.push_str("Available TLS models:\n    global-dynamic\n");
-            if matches!(
-                sess.opts.target_triple.to_string().as_str(),
-                "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu"
-            ) {
+            if linux_tls {
                 out.push_str("    local-dynamic\n    initial-exec\n    local-exec\n    emulated\n");
             }
             out.push('\n');
@@ -269,4 +267,10 @@ fn rustle_shared_output(kinds: &[rustc_structures::CrateType]) -> bool {
     kinds.iter().any(|kind| matches!(
         kind, CrateType::Cdylib | CrateType::Dylib | CrateType::Sdylib | CrateType::ProcMacro
     ))
+}
+
+fn rustle_linux_tls_models(triple: &str) -> bool {
+    matches!(triple, "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu"
+        | "x86_64-unknown-linux-musl" | "aarch64-unknown-linux-musl"
+        | "riscv64gc-unknown-linux-gnu" | "riscv64gc-unknown-linux-musl")
 }
