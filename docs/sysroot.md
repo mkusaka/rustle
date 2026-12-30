@@ -214,6 +214,23 @@ dependencies. The driver stages each helper as a local library or procedural
 macro using its declared edition and a generated lockfile. Both Cargo runs
 build offline. The fixtures include transitive dependencies and C helpers.
 
+For the 265 auxiliary cases on GNU/Linux AArch64 and RV64, use the
+pinned nightly with the Cranelift plugin and target libraries installed.
+The runner builds both the host procedural macros and the target code
+with the selected backend. It checks the compiler invocations in Cargo's
+verbose output before comparing the two executions. The target GNU C
+compiler and archiver must be on PATH. A non-native host also needs
+QEMU user mode. Set `QEMU_AARCH64_LD_PREFIX` or `QEMU_RISCV64_LD_PREFIX`
+if the target C libraries are outside the usual cross-toolchain directory.
+
+```bash
+python3 tools/test-cross-aux.py "$plugin" "$RUSTLE_HOST_ARCHIVE" --arch aarch64
+python3 tools/test-cross-aux.py "$plugin" "$RUSTLE_HOST_ARCHIVE" --arch riscv64 --shard 1 8
+```
+
+Run all eight indices for the full sharded selection. For a single test
+use `--case proc-macro/custom-attr-only-one-derive.rs` instead of a shard.
+
 Use `--additional` for a separate scan of standalone run-pass sources.
 The scanner reports how many files it excludes for unsupported directives,
 external source dependencies, known helper modules and existing coverage.

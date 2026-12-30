@@ -81,6 +81,8 @@ jobs:
             tools/test-cross-unwind.sh target/tools/librustc_codegen_cranelift.so "$arch"
             tools/test-cross-ffi.sh target/tools/librustc_codegen_cranelift.so "$arch"
           done
+          root=$(rustc +nightly-2026-11-13 --print sysroot)
+          LD_LIBRARY_PATH="$root/lib" python3 tools/test-cross-quad-varargs.py "$root/bin/rustc" target/tools/librustc_codegen_cranelift.so x86_64
           tools/test-riscv64-frame.sh target/tools/librustc_codegen_cranelift.so
           tools/test-arm64-f16-fma.sh target/tools/librustc_codegen_cranelift.so
       - name: Check the ARM64 bootstrap dependency with and without DIT support

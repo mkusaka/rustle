@@ -37,7 +37,6 @@ class NativeCli(unittest.TestCase):
     def test_invalid_options(self):
         for args, env, expected in [
             (["--release"], {"RUSTLE_MODE": "daemon"}, "oneshot"),
-            (["--target=wasm32-unknown-unknown"], {}, "target"),
             ([], {"RUSTC_WRAPPER": "other"}, "conflicting"),
             ([], {"RUSTLE_SYNC": "2"}, "RUSTLE_SYNC"),
             ([], {"RUSTLE_PREWRITE": "2"}, "RUSTLE_PREWRITE"),
@@ -47,6 +46,9 @@ class NativeCli(unittest.TestCase):
         ]:
             with self.subTest(args=args, env=env):
                 self.assertIn(expected, self.invoke("build", *args, expected=1, **env).stderr)
+
+        result = self.invoke("build", "--target=wasm32-unknown-unknown", expected=101)
+        self.assertIn("unsupported target for Rustle", result.stderr)
 
     def test_doctor_and_invalid_backend(self):
         self.assertIn("ELF execution: ok (42)", self.invoke("doctor").stdout)

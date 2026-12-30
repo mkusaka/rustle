@@ -531,6 +531,8 @@ fn allowed(text: &str) -> bool {
         _ if directory(text)
             || build_assignment(text, "dep-info-basedir")
             || build_assignment(text, "artifact-dir")
+            // Relative diagnostic roots use the process cwd even in config files.
+            || key == ["unstable", "root-dir"]
             || dependency_path(&key) =>
         {
             quoted.is_some_and(|path| {
@@ -605,6 +607,7 @@ fn allowed(text: &str) -> bool {
             | "hint-msrv"
             | "checksum-freshness"
             | "fine-grain-locking"
+            | "rustc-unicode"
             | "embed-metadata"
             | "build-dir-new-layout"
             | "build-analysis"
@@ -1370,6 +1373,8 @@ mod tests {
             "unstable.avoid-dev-deps=true",
             "build.fingerprint='content'",
             "build.fingerprint='mtime'",
+            "unstable.rustc-unicode=true",
+            "unstable.root-dir='../repo root'",
             "unstable.fine-grain-locking=true",
             "unstable.fine-grain-locking=false",
             "unstable.checksum-freshness=true",
@@ -1518,6 +1523,9 @@ mod tests {
             "unstable.avoid-dev-deps='yes'",
             "build.fingerprint=true",
             "build.fingerprint='hash'",
+            "unstable.rustc-unicode='true'",
+            "unstable.root-dir=''",
+            "unstable.root-dir=false",
             "unstable.fine-grain-locking=1",
             "unstable.checksum-freshness='true'",
             "unstable.hint-msrv=1",

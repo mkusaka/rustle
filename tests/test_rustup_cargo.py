@@ -88,6 +88,8 @@ class RustupCargo(unittest.TestCase):
             self.assertEqual(self.invoke("-C", ".", *args), ["cargo-rustle", "rustle", *args])
 
     def test_cargo_diagnostics(self):
+        self.assertEqual(self.invoke("-Z", "root-dir=../work tree", "-Zrustc-unicode", "check"),
+                         ["cargo-rustle", "rustle", "check", "-Zroot-dir=../work tree", "-Zrustc-unicode"])
         self.assertEqual(self.invoke("-Z", "help"), ["cargo", "-Zhelp"])
         self.assertEqual(self.invoke("-Zhelp"), ["cargo", "-Zhelp"])
         self.assertEqual(self.invoke("--explain", "E0382"), ["cargo", "--explain", "E0382"])
@@ -223,6 +225,16 @@ echo 'alias."ci.check.rs" = ["check", "--locked"]'
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("Missing value", result.stderr)
                 self.assertFalse(result.stdout)
+
+    def test_inner_unstable_options_replace_outer_group(self):
+        for inner in (["-Z", "fine-grain-locking"], ["-vZfine-grain-locking"]):
+            rejected = subprocess.run([self.shim, "-Zunstable-options", "-C.", "run", *inner],
+                                      capture_output=True, text=True)
+            self.assertEqual(rejected.returncode, 101)
+            self.assertIn("requires -Zunstable-options", rejected.stderr)
+            self.assertEqual(self.invoke("-Zhint-msrv", "run", *inner),
+                             ["cargo-rustle", "rustle", "-Zhint-msrv", "run", *inner])
+            self.assertIn("-Zunstable-options", self.invoke("-Zunstable-options", "-C.", "run", "input", *inner))
 
     def test_separate_cargo_config_groups(self):
         for args in (["run", "--config", "inner.toml"], ["run", "input", "--config=child"]):

@@ -954,6 +954,9 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
         && !probe
         && option(flags, "--crate-type")? == Some("bin")
         && super::bare_root(flags);
+    // A custom socket names one daemon. Reserve it for the bare Rattle
+    // graph. The adapter for hosted units speaks a different protocol.
+    let shared_socket = mixed && !strict_bin && env::var_os("RUSTLE_SOCKET").is_some();
     let (target, native_lto) =
         check_flags(flags, abort || strict_bin, &var("RUSTLE_CLIF_VERSION"))?;
     let mut cmd = Command::new(compiler);
@@ -969,6 +972,9 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
             // Native library objects remain linkable. The Rustle executable
             // consumes encoded MIR from the same rlibs.
             cmd.arg("-Zalways-encode-mir");
+            if shared_socket && var("RUSTLE_MODE") == "daemon" {
+                cmd.env("RUSTLE_MODE", "oneshot");
+            }
             if strict_bin {
                 cmd.env_remove("RUSTLE_HOSTED").env(
                     "RUSTLE_ENGINE",
@@ -1012,6 +1018,7 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
     }
     if target.is_some()
         && !probe
+        && !shared_socket
         && var("RUSTLE_MODE") == "daemon"
         && (flags.iter().any(|s| s == "--test") || option(flags, "--crate-type")? == Some("bin"))
     {

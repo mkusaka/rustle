@@ -13,6 +13,32 @@ runner = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/test-ru
 
 
 class Discovery(unittest.TestCase):
+    def test_cross_aux_compiles_host_and_target_with_selected_backend(self):
+        module = runpy.run_path(str(Path(runner["__file__"]).with_name("test-cross-aux.py")))
+        name = "proc-macro/custom-attr-only-one-derive.rs"
+        sources = {"ui/" + name: b"//@ run-pass\n//@ proc-macro: custom-attr-only-one-derive.rs\n",
+                   "ui/proc-macro/auxiliary/custom-attr-only-one-derive.rs": b"extern crate proc_macro;"}
+        for backend in (b"candidate", b"llvm"):
+            def run(command, *, cwd, env, **kwargs):
+                if command[1] == "build":
+                    self.assertIn("--locked", command)
+                    self.assertIn("--offline", command)
+                    self.assertIn('host.rustflags=["-Zcodegen-backend=candidate"]', command)
+                    self.assertIn("-Zcodegen-backend=candidate", env["CARGO_ENCODED_RUSTFLAGS"])
+                    self.assertIn("proc-macro=true", (cwd / "helpers/custom_attr_only_one_derive/Cargo.toml").read_text())
+                    trace = (b"Running rustc --crate-name helper -Zcodegen-backend=" + backend +
+                             b"\nRunning rustc --crate-name ui_probe -Zcodegen-backend=candidate")
+                    return subprocess.CompletedProcess(command, 0, b"", trace)
+                return subprocess.CompletedProcess(command, 0, b"yes", b"")
+
+            with tempfile.TemporaryDirectory() as folder, patch("subprocess.run", side_effect=run):
+                args = (Path(folder), "aarch64", name, sources, "candidate", Path("compiler"))
+                if backend == b"candidate":
+                    self.assertEqual(module["execute"](*args), (b"yes", b""))
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "missing backend"):
+                        module["execute"](*args)
+
     def test_compile_flag_combinations(self):
         options = runner["options"]
         prefix = b"//@ run-pass\n//@ compile-flags:"

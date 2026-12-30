@@ -81,6 +81,16 @@ class WrapperTests(unittest.TestCase):
                 with self.assertRaisesRegex(API["Error"], "mismatch"):
                     API["configure"]({"RUSTLE_BACKEND": str(plugin)})
 
+    def test_unstable_and_config_groups_are_independent(self):
+        prefix = ["-Z", "unstable-options", "--config=build.jobs=1", "-Zhint-msrv"]
+        for inner in (["-Z", "fine-grain-locking"], ["-vZfine-grain-locking"]):
+            args = [*prefix, "build", *inner]
+            API["cargo_globals"](args)
+            self.assertEqual(args, ["build", prefix[2], *inner])
+        args = [*prefix, "run", "--config=build.jobs=2", "input", "-Zfoo"]
+        API["cargo_globals"](args)
+        self.assertEqual(args, ["run", *prefix[:2], prefix[3], "--config=build.jobs=2", "input", "-Zfoo"])
+
     def test_inner_config_replaces_outer_group(self):
         prefix = ["--config", "missing.toml", "--offline", "--config=build.jobs=1"]
         for command in ("run", "metadata", "build", "rustdoc"):
@@ -786,6 +796,14 @@ class CargoIntegration(unittest.TestCase):
         leaf.write_text("#![no_std]\n")
         compare("removed", 41)
 
+    def graph_stats(self, report):
+        # Hosted dependency traces can precede the executable's graph.
+        rows = [json.loads(line[len("rustle: "):]) for line in report.stderr.splitlines()
+                if line.startswith("rustle: {")]
+        graphs = [row for row in rows if "sent" in row]
+        self.assertEqual(len(graphs), 1)
+        return graphs[0]
+
     def test_daemon_leaf_edit(self):
         self.fixture("workspace")
         self.env.update(RUSTLE_MODE="daemon", RUSTLE_TRACE="1",
@@ -796,8 +814,7 @@ class CargoIntegration(unittest.TestCase):
         leaf = self.root / "leaf/src/lib.rs"
         leaf.write_text(leaf.read_text().replace("else { 3 }", "else { 7 }"))
         report = self.cargo("run", expected=46)
-        trace = next(s for s in report.stderr.splitlines() if s.startswith("rustle: {"))
-        stats = json.loads(trace[len("rustle: "):])
+        stats = self.graph_stats(report)
         self.assertEqual((stats["sent"], stats["reused"]), (1, 2))
         self.assertEqual((stats["link"], stats["publish"]), ("incremental", "patch"))
         self.assertGreater(stats["patch_bytes"], 0)
@@ -806,8 +823,7 @@ class CargoIntegration(unittest.TestCase):
         os.kill(pid, 9)
         leaf.write_text(leaf.read_text().replace("else { 7 }", "else { 3 }"))
         recovered = self.cargo("run", expected=42)
-        trace = next(s for s in recovered.stderr.splitlines() if s.startswith("rustle: {"))
-        stats = json.loads(trace[len("rustle: "):])
+        stats = self.graph_stats(recovered)
         self.assertEqual((stats["sent"], stats["link"]), (3, "full"))
 
     @unittest.skipUnless(OHM, "Ohm required")

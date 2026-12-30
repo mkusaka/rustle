@@ -44,6 +44,14 @@ class WorkspaceSelection(unittest.TestCase):
             changed.replace(source)
             self.assertNotEqual(before, cli["fingerprint"](root, []))
 
+    def test_diagnostic_settings(self):
+        allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
+        self.assertTrue(allowed("unstable.rustc-unicode=true"))
+        self.assertTrue(allowed("unstable.root-dir='../repo root'"))
+        self.assertFalse(allowed("unstable.rustc-unicode='true'"))
+        self.assertFalse(allowed("unstable.root-dir=''"))
+        self.assertFalse(allowed("unstable.root-dir=false"))
+
     def test_fine_grain_locking_setting(self):
         allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
         self.assertTrue(allowed("unstable.fine-grain-locking=true"))
@@ -2408,6 +2416,19 @@ rustflags = ["--cfg=arm_ci"]
                     self.assertEqual(flags & {"from_file", "from_inline", "from_environment"},
                                      {"from_environment"} if source else {"from_file", "from_inline"})
 
+    def test_diagnostic_root_and_unicode(self):
+        self.require_clif()
+        (self.root / "src/main.rs").write_text('fn main(){ let _x: u16 = "text"; }')
+        config = self.root / "nested/.cargo/diagnostics.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text("[unstable]\nroot-dir='..'\nrustc-unicode=true\n")
+        for item, settings in (("0", ["--config", str(config)]),
+                               ("1", ["--config=unstable.root-dir='..'", "--config=unstable.rustc-unicode=true"])):
+            with self.subTest(python=item):
+                result = self.invoke("check", "--color=never", *settings, RUSTLE_PYTHON=item, ok=False)
+                self.assertIn("error[E0308]", result.stderr)
+                self.assertIn(f"╭▸ {self.root.name}/src/main.rs:", result.stderr)
+
     def test_remap_diagnostic_source(self):
         if not self.env.get("RUSTLE_CLIF_BACKEND"):
             self.require_clif()
@@ -3376,6 +3397,18 @@ panic="immediate-abort"
                     self.assertGreater(invalid.returncode, 0)
                     self.assertIn("invalid UTF-8", invalid.stderr)
                     self.assertNotIn("panicked", invalid.stderr)
+
+    def test_separate_cargo_unstable_groups(self):
+        self.require_clif()
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                outer = ["-C.", "-Zunstable-options"]
+                inner = "-Zfine-grain-locking"
+                result = self.invoke(*outer, "run", inner, ok=False, RUSTLE_PYTHON=item)
+                self.assertEqual(result.returncode, 101)
+                self.assertIn("requires -Zunstable-options", result.stderr)
+                result = self.invoke(*outer, "r", inner, RUSTLE_PYTHON=item)
+                self.assertEqual(result.stdout.strip(), "ok")
 
     def test_separate_cargo_config_groups(self):
         self.require_clif()

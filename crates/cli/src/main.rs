@@ -1481,12 +1481,11 @@ fn resolve_alias(
     }
 }
 
-// On a built-in command Cargo uses only the inner --config group if
-// both groups are present. An alias is expanded before that distinction,
-// and application and compiler arguments do not participate.
-fn has_inner_config(command: &str, args: &[OsString]) -> bool {
+// Cargo resolves each built-in's --config and -Z groups independently.
+// Aliases are expanded first. Application and compiler args never count.
+fn inner_groups(command: &str, args: &[OsString]) -> (bool, bool) {
     if matches!(command, "clippy" | "watch") {
-        return false;
+        return (false, false);
     }
     let end = args
         .iter()
@@ -1498,9 +1497,14 @@ fn has_inner_config(command: &str, args: &[OsString]) -> bool {
         "rustc" | "rustdoc" => run_argument_start(flags, true),
         _ => flags.len(),
     };
-    flags[..end]
+    let flags = &flags[..end];
+    let config = flags
         .iter()
-        .any(|arg| arg == "--config" || arg.as_encoded_bytes().starts_with(b"--config="))
+        .any(|arg| arg == "--config" || arg.as_encoded_bytes().starts_with(b"--config="));
+    let unstable = flags
+        .iter()
+        .any(|arg| arg.to_str().and_then(|s| short_value(s, 'Z')).is_some());
+    (config, unstable)
 }
 
 // Move the action first without changing the order of the remaining options.
@@ -1568,14 +1572,18 @@ fn cargo_globals(args: &mut Vec<OsString>) -> Result<Option<OsString>> {
             | "locate-project" | "tree" | "pkgid" | "vendor" | "fetch" | "generate-lockfile"
             | "info" | "config" | "read-manifest" | "verify-project" | "new" | "init" | "add"
             | "remove" | "update" | "uninstall" => {
-                if index > offset && has_inner_config(arg, &args[index + 1..]) {
-                    // Only complete --config pairs can reach this point.
+                if index > offset {
+                    let (config, unstable) = inner_groups(arg, &args[index + 1..]);
+                    // Only complete option pairs can reach this point.
                     let outer_end = index;
                     for i in (offset..outer_end).rev() {
-                        if args[i] == "--config" {
+                        let flag = args[i].as_encoded_bytes();
+                        if (config && flag == b"--config") || (unstable && flag == b"-Z") {
                             args.drain(i..i + 2);
                             index -= 2;
-                        } else if args[i].as_encoded_bytes().starts_with(b"--config=") {
+                        } else if (config && flag.starts_with(b"--config="))
+                            || (unstable && flag.starts_with(b"-Z"))
+                        {
                             args.remove(i);
                             index -= 1;
                         }
@@ -2887,6 +2895,31 @@ mod tests {
             super::cargo_globals(&mut args).unwrap();
             let expected = if drop_outer { &["-v"][..] } else { &prefix[..] };
             assert_eq!(args, [&[command][..], expected, inner].concat());
+        }
+    }
+
+    #[test]
+    fn unstable_groups_use_only_the_inner_cargo_options() {
+        for (inner, replace) in [
+            (&["-Z", "fine-grain-locking"][..], true),
+            (&["-vZfine-grain-locking"][..], true),
+            (&["--", "-Zfine-grain-locking"][..], false),
+            (&["input", "-Zfine-grain-locking"][..], false),
+        ] {
+            let prefix = [
+                "-Z",
+                "unstable-options",
+                "--config=build.jobs=1",
+                "-Zhint-msrv",
+            ];
+            let mut args = [prefix.as_slice(), &["run"], inner]
+                .concat()
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>();
+            super::cargo_globals(&mut args).unwrap();
+            let expected = if replace { &prefix[2..3] } else { &prefix[..] };
+            assert_eq!(args, [&["run"][..], expected, inner].concat());
         }
     }
 

@@ -23,6 +23,9 @@ export PROBE_TARGET="$target" PROBE_ARCH="$arch"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 export LIBRARY_PATH="$root/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+# Check the same helper declarations as compiler-builtins before the
+# longer Cargo and build-std runs, including ARM64 -> x86-64 and RV64.
+RUSTLE_TEST_SYSROOT="$root" bash "$repo/tools/test-cross-f128-cmp.sh" "$plugin" "$target"
 for crate in cli backend; do
     cargo +"$nightly" build --locked "${features[@]}" --manifest-path "$repo/crates/$crate/Cargo.toml"
 done

@@ -29,3 +29,6 @@ for level in 0 3; do
         echo "$arch ${backend##*/} opt-level=$level GCC FFI passed"
     done
 done
+if [[ $arch == aarch64 || $arch == riscv64 ]]; then
+    python3 "$tools/test-cross-quad-varargs.py" "$root/bin/rustc" "$plugin" "$arch"
+fi

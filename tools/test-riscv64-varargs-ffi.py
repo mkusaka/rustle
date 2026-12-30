@@ -1,0 +1,128 @@
+"""Cross GNU C and Rust LP64D varargs with fixed and anonymous aggregate pairs."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+RECORDS = {
+    "IF": ("u64", "f64"), "FI": ("f64", "u64"), "FF": ("f64", "f64"),
+    "Aligned": ("u64", "f64"),
+}
+C_TYPES = {"u64": "uint64_t", "f64": "double"}
+PREFIXES = [(0, 0), (5, 6), (6, 7), (7, 6), (7, 7), (7, 8), (8, 7), (8, 8), (9, 9)]
+
+
+def fixture():
+    rust = ['#![feature(c_variadic_int128)]', 'use std::ffi::VaList;']
+    c = ['''#include <stdint.h>
+#include <stdarg.h>
+typedef unsigned __int128 Wide;
+#define WIDE (((Wide)0xfedcba9876543210ULL << 64) | 0x123456789abcdefULL)''']
+    main = ['fn main() { unsafe {']
+    for ty, (a, b) in RECORDS.items():
+        attr = ", align(16)" if ty == "Aligned" else ""
+        cattr = " __attribute__((aligned(16)))" if ty == "Aligned" else ""
+        rust.append(f'''#[repr(C{attr})]
+#[derive(Copy, Clone, PartialEq)]
+struct {ty}({a}, {b});''')
+        c.append(f'typedef struct{cattr} {{ {C_TYPES[a]} a; {C_TYPES[b]} b; }} {ty};')
+    rust.append('unsafe extern "C" { fn check_copy(ap: VaList<\'_>) -> u64; }')
+    c.append('''uint64_t check_copy(va_list ap) {
+    return va_arg(ap, Wide) == WIDE && va_arg(ap, double) == 0.75
+        && va_arg(ap, uint64_t) == 0x1122334455667788ULL && va_arg(ap, int) == -37;
+}''')
+    cases = 0
+    for ty, (a, b) in RECORDS.items():
+        for gp, fp in PREFIXES:
+            name = f"{ty.lower()}_{gp}_{fp}"
+            names = [f"i{i}" for i in range(gp)] + [f"f{i}" for i in range(fp)]
+            types = ["u64"] * gp + ["f64"] * fp
+            vals = [str(i+1) for i in range(gp)] + [f"{i}.25" for i in range(fp)]
+            rsig = ", ".join([f"{n}: {t}" for n, t in zip(names, types)] + [f"fixed: {ty}"])
+            csig = ", ".join([f"{C_TYPES[t]} {n}" for n, t in zip(names, types)] + [f"{ty} fixed"])
+            rargs = ", ".join(vals + [f"{ty}(27 as {a}, 18 as {b})"])
+            cargs = ", ".join(vals + [f"({ty}){{27, 18}}"])
+            checks = [f"{n} == {v}" for n, v in zip(names, vals)]
+            rc = ' && '.join(checks + [f'fixed == {ty}(27 as {a}, 18 as {b})'])
+            cc = ' && '.join(checks + ['fixed.a == 27', 'fixed.b == 18'])
+            # Change the first anonymous aggregate so each shape sees the register boundary.
+            order = [ty] + [other for other in RECORDS if other != ty]
+            extra = ', '.join(f'{t}({i+31} as {RECORDS[t][0]}, {i+57} as {RECORDS[t][1]})'
+                              for i, t in enumerate(order))
+            cextra = ', '.join(f'({t}){{{i+31}, {i+57}}}' for i, t in enumerate(order))
+            reads = '\n'.join(f'    {t} v{i} = va_arg(ap, {t});' for i, t in enumerate(order))
+            valid = ' && '.join(f'v{i}.a == {i+31} && v{i}.b == {i+57}' for i in range(len(order)))
+            c.append(f'''extern uint64_t rust_{name}({csig}, ...);
+extern uint64_t bridge_{name}({csig}, ...);
+uint64_t send_{name}(void) {{
+    return rust_{name}({cargs}, WIDE, 0.75, (uint64_t)0x1122334455667788ULL, -37);
+}}
+uint64_t forward_{name}(void) {{
+    return bridge_{name}({cargs}, {cextra}, WIDE, 0.75, (uint64_t)0x1122334455667788ULL, -37);
+}}
+uint64_t records_{name}(va_list ap) {{
+{reads}
+    return {valid} && check_copy(ap);
+}}
+uint64_t read_{name}({csig}, ...) {{
+    va_list ap;
+    va_start(ap, fixed);
+    int ok = {cc} && records_{name}(ap);
+    va_end(ap);
+    return ok;
+}}''')
+            rust.append(f'''unsafe extern "C" {{
+    fn send_{name}() -> u64;
+    fn forward_{name}() -> u64;
+    fn records_{name}(ap: VaList<'_>) -> u64;
+    fn read_{name}({rsig}, ...) -> u64;
+}}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bridge_{name}({rsig}, ap: ...) -> u64 {{
+    // VaArgSafe excludes records. Let C inspect the incoming list.
+    unsafe {{ ({rc} && records_{name}(ap) == 1) as u64 }}
+}}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_{name}({rsig}, mut ap: ...) -> u64 {{
+    unsafe {{
+        ({rc} && check_copy(ap.clone()) == 1 &&
+            ap.next_arg::<u128>() == 0xfedcba98765432100123456789abcdef &&
+            ap.next_arg::<f64>() == 0.75 &&
+            ap.next_arg::<u64>() == 0x1122334455667788 &&
+            ap.next_arg::<i32>() == -37) as u64
+    }}
+}}''')
+            main.append(f'''    assert_eq!(send_{name}(), 1, "C to Rust {name}");
+    assert_eq!(forward_{name}(), 1, "C via Rust VaList to C {name}");
+    assert_eq!(read_{name}({rargs}, {extra}, 0xfedcba98765432100123456789abcdefu128,
+        0.75f64, 0x1122334455667788u64, -37i32), 1, "Rust to C {name}");''')
+            cases += 1
+    main.append('} }')
+    return '\n'.join(rust + main), '\n'.join(c), cases
+
+
+def main(compiler, plugin):
+    target = "riscv64gc-unknown-linux-gnu"
+    native = f"host: {target}" in subprocess.check_output([compiler, "-vV"], text=True, timeout=60)
+    gcc = "gcc" if native else "riscv64-linux-gnu-gcc"
+    runner = [] if native else ["qemu-riscv64", "-L", os.getenv("QEMU_LD_PREFIX", "/usr/riscv64-linux-gnu")]
+    rust, c, count = fixture()
+    with tempfile.TemporaryDirectory() as tmp:
+        def run(*cmd):
+            subprocess.run(cmd, check=True, cwd=tmp, timeout=240, env=dict(os.environ, RUSTC_BOOTSTRAP="1"))
+        Path(tmp, "ffi.c").write_text(c)
+        Path(tmp, "main.rs").write_text(rust)
+        for level in (0, 3):
+            run(gcc, "-std=c11", "-Wall", "-Wextra", "-Werror", f"-O{level}", "-fPIC", "-c", "ffi.c")
+            for label, backend in (("LLVM", "llvm"), ("Rustle", plugin)):
+                run(compiler, "--edition=2024", "--target", target, f"-Clinker={gcc}",
+                    "-Zunstable-options", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
+                    f"-Zcodegen-backend={backend}", f"-Copt-level={level}", "-Ccodegen-units=1",
+                    "-Clink-arg=ffi.o", "-Clink-arg=-lc", "main.rs", "-o", "probe")
+                run(*runner, "./probe")
+                print(f"RV64 O{level} {label} and GCC passed {count} cases each for C to Rust, forwarded records and Rust to C", flush=True)
+
+
+if __name__ == "__main__":
+    main(*(Path(p).resolve(strict=True) for p in sys.argv[1:]))

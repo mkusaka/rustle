@@ -498,7 +498,7 @@ def inline_config_allowed(text, *, targets_only=False):
     if re.fullmatch(r"source\.[A-Za-z0-9_-]+\.replace-with", key):
         return bool(quoted and re.fullmatch(r"[A-Za-z0-9_-]+", quoted))
     if (directory_assignment(text) or build_assignment(text, "dep-info-basedir")
-            or build_assignment(text, "artifact-dir") or dependency_path(key)):
+            or build_assignment(text, "artifact-dir") or key == "unstable.root-dir" or dependency_path(key)):
         return bool(quoted) and not any(char in quoted for char in "\n\r\\'\"")
     if target_assignment(text):
         items = inline_targets(value)
@@ -549,6 +549,7 @@ def inline_config_allowed(text, *, targets_only=False):
                "target-applies-to-host", "unstable.any-build-script-metadata", "unstable.dual-proc-macros",
                "unstable.embed-metadata", "unstable.build-dir-new-layout", "unstable.panic-abort-tests",
                "unstable.checksum-freshness", "unstable.fine-grain-locking", "unstable.hint-msrv",
+               "unstable.rustc-unicode",
                "unstable.build-analysis", "unstable.mem-stats", "unstable.section-timings",
                "unstable.binary-dep-depinfo", "unstable.rustdoc-depinfo", "unstable.rustdoc-scrape-examples",
                "unstable.rustdoc-mergeable-info", "unstable.rustdoc-map") or manifest_setting(key):
@@ -1154,6 +1155,10 @@ def clif_flags(flags, env, *, rustdoc=False):
                 flags.append("-Cpanic=abort")
                 env.pop("RUSTLE_HOSTED", None)
                 env["RUSTLE_ENGINE"] = mode.removeprefix("mixed-")
+            elif "RUSTLE_SOCKET" in env and env.get("RUSTLE_MODE") == "daemon":
+                # Reserve a custom socket for the bare Rattle graph. Hosted
+                # units use the incompatible direct adapter daemon.
+                env["RUSTLE_MODE"] = "oneshot"
         backend = env["RUSTLE_BACKEND"]
         if option(flags, "--crate-type") in ("lib", "rlib"):
             env.pop("RUSTLE_MIR_OUT", None)
@@ -2173,17 +2178,19 @@ def cargo_globals(args, *, changed=None):
                              "fetch", "generate-lockfile", "info", "config", "read-manifest",
                              "verify-project", "new", "init", "add", "remove", "update", "uninstall"):
             if index:
-                # Cargo's built-ins use the inner --config group instead of the
-                # outer one. Aliases and external subcommands keep both.
+                # Built-ins resolve --config and -Z groups independently.
+                # Aliases and external subcommands keep both.
                 args.insert(0, args.pop(index))
-                if arg not in ("watch", "clippy") and any(
-                        flag.partition("=")[0] == "--config" for flag in split_arguments(arg, args[index + 1:])[0]):
+                if arg not in ("watch", "clippy"):
+                    inner, _ = split_arguments(arg, args[index + 1:])
+                    config = any(flag.partition("=")[0] == "--config" for flag in inner)
+                    unstable = any(re.match(r"-[qvr]*Z", flag) for flag in inner)
                     prefix = iter(args[1:index + 1])
                     kept = []
                     for flag in prefix:
-                        if flag == "--config":
+                        if (config and flag == "--config") or (unstable and flag == "-Z"):
                             next(prefix)
-                        elif not flag.startswith("--config="):
+                        elif not ((config and flag.startswith("--config=")) or (unstable and flag.startswith("-Z"))):
                             kept.append(flag)
                     args[1:index + 1] = kept
         elif index and arg == "nextest":

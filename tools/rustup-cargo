@@ -68,6 +68,7 @@ while (( $# )); do
                 host-config|target-applies-to-host|any-build-script-metadata|dual-proc-macros|\
                 avoid-dev-deps|bindeps|feature-unification|build-analysis|mem-stats|section-timings|sbom|\
                 binary-dep-depinfo|rustdoc-depinfo|rustdoc-scrape-examples|rustdoc-mergeable-info|rustdoc-map|\
+                rustc-unicode|root-dir=?*|\
                 checksum-freshness|fine-grain-locking|embed-metadata|embed-metadata=*|build-dir-new-layout|build-dir-new-layout=*|\
                 build-std|build-std=*|build-std-features=*|\
                 profile-rustflags|codegen-backend|panic-abort-tests|panic-immediate-abort|public-dependency|\
@@ -106,11 +107,20 @@ if [[ -n $directory ]]; then
     running=false
     case "${1:-}" in run|rustc|rustdoc) running=true ;; esac
     value=
+    inner_unstable=false
     for arg in "${@:2}"; do
         [[ $late == true && $arg != -- && $direct_script == false ]] || break
         # Cargo accepts an omitted --target value beside a valid target.
         # Keep the following flag visible while looking for the -C opt-in.
         if [[ $value == target && $arg == -* ]]; then value=; fi
+        # Cargo checks -C against only the inner -Z group if present.
+        if [[ -z $value && $inner_unstable == false && $arg =~ ^-[qvr]*Z ]]; then
+            inner_unstable=true
+            case "$1" in
+                clippy|watch|nextest) ;;
+                *) unstable_options=false ;;
+            esac
+        fi
         if [[ -n $value ]]; then
             if [[ $value == -Z && $arg == unstable-options ]]; then unstable_options=true; fi
             value=
@@ -222,13 +232,13 @@ case "${1:-}" in
         action=("$1")
         shift
         # The planner knows where implicit run and compiler arguments start.
-        # Keep both groups in place until it can resolve --config precedence.
+        # Keep both groups in place until it can resolve --config and -Z.
         if [[ ${action[0]} != nextest ]]; then
             for flag in "${globals[@]}"; do
-                [[ $flag == --config=* ]] || continue
+                [[ $flag == --config=* || $flag == -Z* ]] || continue
                 for option in "$@"; do
                     [[ $option == -- ]] && break
-                    if [[ $option == --config || $option == --config=* ]]; then
+                    if [[ $option == --config || $option == --config=* || $option =~ ^-[qvr]*Z ]]; then
                         exec "$product/cargo-rustle" rustle "${globals[@]}" "${action[@]}" "$@"
                     fi
                 done

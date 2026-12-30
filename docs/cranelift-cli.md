@@ -721,6 +721,12 @@ For a single build use
 `cargo +rustle -Zchecksum-freshness build --config 'build.fingerprint="content"'`.
 The pinned Cargo keeps the default `"mtime"` mode with the flag alone.
 
+To print diagnostics relative to the directory above your package, run
+`cargo +rustle -Zroot-dir=.. -Zrustc-unicode check` from the package directory.
+The equivalent settings are `root-dir = ".."` and `rustc-unicode = true` under
+`[unstable]`. Cargo resolves this root from the working directory even when
+the settings come from a separate `--config` file.
+
 To pass each package's minimum Rust version to the compiler for linting,
 use `cargo +rustle -Zhint-msrv check` or
 `cargo rustle check --config unstable.hint-msrv=true`.
@@ -738,7 +744,9 @@ For example, `cargo +rustle --config ci.toml run --config build.jobs=2`
 uses only `build.jobs=2`. Use
 `cargo +rustle run --config ci.toml --config build.jobs=2` to apply both.
 Cargo expands aliases such as `r` differently and retains both groups.
-Program arguments named `--config` do not affect the build.
+The same rule applies separately to `-Z`. When using `-C`, keep
+`-Zunstable-options` on the same side of the command as other `-Z` options.
+Program arguments named `--config` or `-Z` do not affect the build.
 
 For final artifacts Cargo uses `--target-dir`, then `CARGO_TARGET_DIR`,
 then `--config build.target-dir=...`, `CARGO_BUILD_TARGET_DIR`, and config

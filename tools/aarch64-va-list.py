@@ -219,7 +219,10 @@ inject("intrinsics/mod.rs", old, start + """
                 && (crate::rustle_elf_aapcs64(spec) || spec.is_like_darwin || spec.is_like_windows || spec.arch == Arch::RiscV64) {
                 let ty = match ty {
                     Some(t @ (types::I32 | types::I64 | types::I128 | types::F64)) => t,
-                    Some(types::F128) if crate::rustle_elf_aapcs64(spec) => types::F128,
+                    // LP64D reads unnamed quads from the same 16-byte-aligned
+                    // argument area as u128. AAPCS64 also uses the FP save area.
+                    Some(types::F128) if spec.arch == Arch::RiscV64
+                        || crate::rustle_elf_aapcs64(spec) => types::F128,
                     _ => fx.tcx.dcx().span_fatal(source_info.span, "unsupported AArch64 or RV64 va_arg type"),
                 };
                 let base = ap.load_scalar(fx);

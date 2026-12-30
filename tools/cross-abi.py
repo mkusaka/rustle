@@ -95,10 +95,12 @@ if "use crate::compiler_builtins::CMP_RESULT_TY;" in text:
     if text.count(anchor) != 1 or text.count("CMP_RESULT_TY") != 3:
         raise SystemExit("Unexpected f128 comparison lowering")
     head, tail = text.split(anchor)
-    quad.write_text(head + """            let cmp_result_ty = if fx.tcx.sess.target.arch == Arch::AArch64 {
-                types::I32
-            } else {
-                CMP_RESULT_TY
+    quad.write_text(head + """            let cmp_result_ty = match fx.tcx.sess.target.arch {
+                Arch::AArch64 => types::I32,
+                // On an ARM64 compiler host CMP_RESULT_TY is I32, even
+                // when the target builtins return a signed machine word.
+                Arch::X86_64 | Arch::RiscV64 | Arch::S390x => fx.pointer_type,
+                _ => CMP_RESULT_TY,
             };
 """ + anchor + tail.replace("CMP_RESULT_TY", "cmp_result_ty"))
 

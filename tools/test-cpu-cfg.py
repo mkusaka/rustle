@@ -330,8 +330,16 @@ int main(void) {
             for obj in ("model.o", "roundtrip.o"):
                 relocs = subprocess.check_output(["readelf", "-Wr", obj], cwd=folder,
                                                  text=True, env=env, timeout=30)
-                for kind, symbol in ((address, "EXTERN"), ("TLSGD", "TLS"), ("PLT32", "__tls_get_addr")):
-                    if not re.search(rf"R_X86_64_{kind} +[0-9a-fA-F]+ +{symbol} ", relocs):
+                # As in rustc's LLVM backend, a definition in the executable
+                # uses local-exec even with -Ztls-model=global-dynamic.
+                if model in ("static", "pie"):
+                    tls = (("TPOFF32", "TLS", "+ 0"),)
+                    if "TLSGD" in relocs or "__tls_get_addr" in relocs:
+                        raise SystemExit(f"Unexpected dynamic TLS for {model} in {obj}")
+                else:
+                    tls = (("TLSGD", "TLS", "- 4"), ("PLT32", "__tls_get_addr", "- 4"))
+                for kind, symbol, addend in ((address, "EXTERN", "+ 0" if model == "static" else "- 4"), *tls):
+                    if not re.search(rf"R_X86_64_{kind} +[0-9a-fA-F]+ +{symbol} {re.escape(addend)}$", relocs, re.M):
                         raise SystemExit(f"Unexpected {model} relocation for {symbol} in {obj}")
                 subprocess.run(["gcc", "-fuse-ld=bfd", "-Wl,-z,text", output, "caller.c", obj, "-o", "caller"],
                                cwd=folder, env=env, check=True, timeout=30)

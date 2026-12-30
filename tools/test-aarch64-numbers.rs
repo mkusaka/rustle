@@ -405,6 +405,75 @@ fn vector_rounding() {
     check!(f64, 11, 52);
 }
 
+// Monotone keys for IEEE totalOrder. Negative encodings run in
+// descending order, including their quiet/signaling bit and payload.
+fn ordering() {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+
+    macro_rules! probe {
+        ($ty:ty, $word:ty, $count:expr) => {{
+            let sign = (1 as $word) << (<$word>::BITS - 1);
+            let infinity = <$ty>::INFINITY.to_bits();
+            let key = |bits: $word| if bits & sign == 0 { bits | sign } else { !bits };
+            let check = |a: $word, b: $word| {
+                let x = black_box(<$ty>::from_bits(a));
+                let y = black_box(<$ty>::from_bits(b));
+                let total = key(a).cmp(&key(b));
+                let order = if a & !sign > infinity || b & !sign > infinity {
+                    None
+                } else if (a | b) & !sign == 0 {
+                    Some(Equal)
+                } else {
+                    Some(total)
+                };
+                assert_eq!(x.total_cmp(&y), total);
+                assert_eq!(x.partial_cmp(&y), order);
+                assert_eq!(x == y, order == Some(Equal));
+                assert_eq!(x != y, order != Some(Equal));
+                assert_eq!(x < y, order == Some(Less));
+                assert_eq!(x > y, order == Some(Greater));
+                assert_eq!(x <= y, matches!(order, Some(Less | Equal)));
+                assert_eq!(x >= y, matches!(order, Some(Greater | Equal)));
+            };
+            let range = [
+                0,
+                1,
+                <$ty>::MIN_POSITIVE.to_bits() - 1,
+                <$ty>::MIN_POSITIVE.to_bits(),
+                infinity - 1,
+                infinity,
+                infinity + 1,
+                <$ty>::NAN.to_bits(),
+                sign - 1,
+            ];
+            for a in range {
+                for b in range {
+                    check(a, b);
+                    check(a | sign, b);
+                    check(a, b | sign);
+                    check(a | sign, b | sign);
+                }
+            }
+            // The low 16 bits repeat only after all binary16 inputs.
+            let mut bits = 1u128;
+            for _ in 0..$count {
+                let a = bits as $word;
+                bits = bits
+                    .wrapping_mul(0xda942042e4dd58b5_5851f42d4c957f2d)
+                    .wrapping_add(1);
+                check(a, a);
+                check(a, a ^ sign);
+                check(a, a.wrapping_add(1));
+                check(a, bits as $word);
+            }
+        }};
+    }
+    probe!(f16, u16, 65536);
+    probe!(f32, u32, 4096);
+    probe!(f64, u64, 4096);
+    probe!(f128, u128, 4096);
+}
+
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("bits") => return sign_bits(),
@@ -415,6 +484,7 @@ fn main() {
     saturation();
     integer_rounding();
     vector_rounding();
+    ordering();
     binary16();
     narrowing();
     let mut word = 1u128;

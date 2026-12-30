@@ -60,6 +60,11 @@ into the exponent and rounding to infinity. A further 6,912 lane
 checks compare three-lane casts from 32- and 64-bit integers to `f16`,
 `f32` and `f64` against the same bit-level reference.
 
+An integer ordering key supplies independent expectations for 312,592
+floating-point pairs. The probe checks `total_cmp`, `partial_cmp` and
+all six comparison operators. It covers all binary16 encodings plus
+signed zeros, subnormals, infinities and NaNs at all four widths.
+
 For narrowing to `f16`, the numeric probe checks 63,488 signed rounding
 boundaries, including the transition to infinity. It tests each midpoint
 and both adjacent values in scalar `f32`, `f64` and `f128`, plus three-lane
@@ -732,6 +737,31 @@ argument and the values after it. The caller checks the returned value.
 All four backend combinations at levels 0 and 3 give 4,160 calls. These
 tests compare the pinned compiler's ABI for SIMD types across Rust crates
 without assuming a stable C representation.
+
+The [GNU C variadic probe](../tools/test-riscv64-varargs-ffi.py) uses
+36 fixed prefixes to cross both register limits. It checks integer and
+floating-point pairs in either order, two doubles and a 16-byte-aligned
+pair. Rust reads a scalar tail beginning with a 128-bit integer and passes
+a cloned list to C. Separate calls pass anonymous records from Rust to C
+and forward a C list through a Rust variadic definition back to C.
+The latter uses C `va_arg` because Rust's `VaArgSafe` excludes records.
+The three paths run with LLVM and Rustle at levels 0 and 3, for 432
+checks under QEMU.
+
+Run `tools/test-cross-ffi.sh "$plugin" riscv64` or substitute `aarch64`
+to compare Rust `f128` with GNU C `long double` in variadic calls. The
+binary128 probe tests 20 prefixes with and without a named quad. Each
+call passes three unnamed quads, interleaved with narrower arguments.
+The callee checks all 128 bits, including fraction bits a conversion
+through binary64 would lose. Rust reads the original list and passes
+a clone to C. On RV64, unnamed quads follow the same 16-byte alignment
+rule as `u128` in the register save area and on the stack.
+
+For x86-64 GNU/Linux, run
+`python3 tools/test-cross-quad-varargs.py "$root/bin/rustc" "$plugin" x86_64`.
+The GNU C side uses `__float128` to match Rust's `f128`, since the system
+`long double` type uses the extended x87 format. The same 20 prefixes
+run in both directions at levels 0 and 3 against GCC.
 
 The Cargo probe builds core and alloc for GNU Linux, links a static
 library with GNU ld and runs 28 sorting cases and four `VaList` cases
