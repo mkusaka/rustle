@@ -2,12 +2,38 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import tempfile
 import unittest
 
 from test_hosted import CLI, NIGHTLY, PLUGIN, ROOT
+
+
+class NextestRouting(unittest.TestCase):
+    def test_cargo_globals(self):
+        route = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["cargo_globals"]
+        for raw, expected in (
+            ("--offline -q nextest list --lib -- -q", "nextest list --offline --cargo-quiet --lib -- -q"),
+            ("--locked -vv nextest -P run --manifest-path list r --verbose",
+             "nextest -P run --manifest-path list r --locked --cargo-verbose --cargo-verbose --verbose"),
+            ("--config build.jobs=2 nextest run --config=build.jobs=1",
+             "nextest run --config build.jobs=2 --config=build.jobs=1"),
+            ("nextest -v run -- -q", "nextest -v run -- -q"),
+            ("--config -v nextest list", "--config -v nextest list"),
+            ("--color -q nextest run", "--color -q nextest run"),
+            ("--config=-v -q nextest list", "nextest list --config=-v --cargo-quiet"),
+            ("--color=-q -v nextest r", "nextest r --color=-q --cargo-verbose"),
+            ("--offline nextest --manifest-path -- list", "--offline nextest --manifest-path -- list"),
+            ("--offline nextest -P -v run", "--offline nextest -P -v run"),
+            ("--locked nextest --manifest-path - list", "nextest --manifest-path - list --locked"),
+            ("--offline nextest -P=-q list", "nextest -P=-q list --offline"),
+            ("--offline nextest -- run", "--offline nextest -- run"),
+        ):
+            args = raw.split()
+            route(args)
+            self.assertEqual(args, expected.split())
 
 
 @unittest.skipUnless(CLI.is_file() and PLUGIN.is_file(), "build CLI and backend first")
@@ -52,8 +78,8 @@ fn main() {
             if os.getenv(name):
                 self.env[name] = str(Path(os.environ[name]).resolve())
 
-    def invoke(self, python, *args, **env):
-        return subprocess.run(["cargo", NIGHTLY, "rustle", "nextest", *args], cwd=self.cwd,
+    def invoke(self, python, *args, cargo_flags=(), **env):
+        return subprocess.run(["cargo", NIGHTLY, "rustle", *cargo_flags, "nextest", *args], cwd=self.cwd,
                               env={**self.env, "RUSTLE_PYTHON": python, **env},
                               capture_output=True, text=True, timeout=90)
 
@@ -149,11 +175,13 @@ fn main() {
                 self.assertTrue(traces and all(t["backend"] == "cranelift" and not t["llvm"] for t in traces))
 
                 options = ["--manifest-path", "Cargo.toml", "-P", "default", "--color=never"]
-                flags = ["--offline", "--lib", "--target-dir", out.name, "--cargo-profile=fast"]
-                listed = self.invoke(item, *options, "list", *flags, "--message-format=json")
+                flags = ["--lib", "--target-dir", out.name, "--cargo-profile=fast"]
+                listed = self.invoke(item, *options, "list", *flags, "--message-format=json",
+                                     cargo_flags=("--offline", "-q"))
                 self.assertEqual(listed.returncode, 0)
                 self.assertEqual(json.loads(listed.stdout)["test-count"], 3)
-                ran = self.invoke(item, *options, "r", *flags, "selected_profile")
+                ran = self.invoke(item, *options, "r", *flags, "selected_profile",
+                                  cargo_flags=("--offline", "--locked", "--verbose"))
                 self.assertEqual(ran.returncode, 0)
                 self.assertIn("1 passed", ran.stderr)
 

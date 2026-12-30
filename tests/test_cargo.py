@@ -64,6 +64,36 @@ class WrapperTests(unittest.TestCase):
                 with self.assertRaisesRegex(API["Error"], "mismatch"):
                     API["configure"]({"RUSTLE_BACKEND": str(plugin)})
 
+    def test_cargo_options_stop_before_child_arguments(self):
+        # Only verify routing. Cargo, rustc or the test runner validates its own arguments.
+        child = ["--", "--target-dir", "child", "--artifact-dir=child", "--config",
+                 "build.rustc-wrapper='other'", "--config=build.target-dir='child'",
+                 "--target-dir=child", "--artifact-dir", "child", "--help"]
+        prefix = ["--target", TRIPLE, "--target-dir", "caller", "--config", "build.jobs=1",
+                  "--config=build.build-dir='intermediate'"]
+
+        def metadata(*args, env, cwd):
+            self.assertEqual(env["CARGO_TARGET_DIR"], "caller")
+            self.assertEqual([a for a in args if a.startswith("--config=")],
+                             ["--config=build.jobs=1", "--config=build.build-dir='intermediate'"])
+            return json.dumps({"workspace_root": ".", "target_directory": "caller",
+                               "build_directory": "intermediate"})
+
+        mocked = {"configure": lambda env: "key", "output": metadata}
+        for command in ("test", "bench", "rustc", "nextest run", "nextest r", "nextest list"):
+            action, *sub = command.split()
+            env = dict(CARGO="cargo", RUSTLE_ENGINE="cranelift", RUSTLE_CLIF_PANIC="abort", RUSTFLAGS="")
+            with self.subTest(command=command), patch.dict(API["plan"].__globals__, mocked), \
+                    patch("shutil.which", return_value="cargo-nextest"):
+                cmd, _, _ = API["plan"](action, [*sub, *prefix, *child], env)
+                split = cmd.index("--")
+                self.assertEqual(cmd[split:], child)
+                self.assertNotIn("--target-dir", cmd[:split])
+                self.assertNotIn("--config=build.build-dir='intermediate'", cmd[:split])
+                self.assertTrue(Path(env["CARGO_TARGET_DIR"]).is_relative_to(Path("caller/rustle").resolve()))
+                self.assertTrue(Path(env["CARGO_BUILD_BUILD_DIR"]).is_relative_to(
+                    Path("intermediate/rustle").resolve()))
+
     def test_run_arguments_and_target_directory(self):
         env = {"CARGO": "cargo", "RUSTLE_ENGINE": "direct"}
         mocked = {"configure": lambda env: "key",

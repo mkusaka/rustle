@@ -10,7 +10,7 @@ mod watch;
 use std::{
     collections::hash_map::DefaultHasher,
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
     hash::{Hash, Hasher},
     io,
@@ -1070,8 +1070,9 @@ fn base_dir(
 
 // Cargo accepts global flags before the build action. Move only that action
 // so option values and the full argument tail keep their original order.
-fn cargo_globals(args: &mut [OsString]) {
-    let mut index = 0;
+fn cargo_globals(args: &mut Vec<OsString>) {
+    let offset = usize::from(args.first().is_some_and(|a| a == "rustle"));
+    let mut index = offset;
     while let Some(arg) = args.get(index).and_then(|arg| arg.to_str()) {
         match arg {
             "--quiet" | "-q" | "--verbose" | "--offline" | "--frozen" | "--locked" => {}
@@ -1092,7 +1093,28 @@ fn cargo_globals(args: &mut [OsString]) {
                     .is_some_and(|v| v.bytes().all(|c| c == b'v')) => {}
             "b" | "build" | "c" | "check" | "clippy" | "d" | "doc" | "r" | "run" | "t" | "test"
             | "bench" | "rustc" | "rustdoc" => {
-                args[..=index].rotate_right(1);
+                args[offset..=index].rotate_right(1);
+                return;
+            }
+            "nextest" if index > offset => {
+                // Cargo options belong after nextest's action. Only translate
+                // verbosity from the outer Cargo invocation, never the runner.
+                let Some(pos) = nextest_position(&args[index + 1..]) else {
+                    return;
+                };
+                let end = index + 1 + pos;
+                let mut routed = args[index..=end].to_vec();
+                for flag in &args[offset..index] {
+                    match flag.to_str() {
+                        Some("-q" | "--quiet") => routed.push("--cargo-quiet".into()),
+                        Some("--verbose") => routed.push("--cargo-verbose".into()),
+                        Some(short) if short.starts_with("-v") => routed.extend(
+                            std::iter::repeat_n(OsString::from("--cargo-verbose"), short.len() - 1),
+                        ),
+                        _ => routed.push(flag.clone()),
+                    }
+                }
+                args.splice(offset..=end, routed);
                 return;
             }
             _ => return,
@@ -1103,22 +1125,33 @@ fn cargo_globals(args: &mut [OsString]) {
 
 // Global nextest options can precede the subcommand. A path or a
 // profile named "run" must not enable an unsupported subcommand.
-fn nextest_command(flags: &[String]) -> Option<&str> {
-    let mut args = flags.iter().map(String::as_str);
-    while let Some(arg) = args.next() {
-        match arg {
-            "--color" | "--manifest-path" | "--config-file" | "--user-config-file"
-            | "--tool-config-file" | "--profile" => {
-                args.next()?;
+fn nextest_position(flags: &[impl AsRef<OsStr>]) -> Option<usize> {
+    let mut args = flags.iter().enumerate();
+    while let Some((index, arg)) = args.next() {
+        let arg = arg.as_ref().to_str()?;
+        if arg == "--" {
+            return None;
+        }
+        if !arg.starts_with('-') || matches!(arg, "--help" | "-h" | "--version" | "-V") {
+            return Some(index);
+        }
+        if matches!(
+            arg,
+            "--color"
+                | "--manifest-path"
+                | "--config-file"
+                | "--user-config-file"
+                | "--tool-config-file"
+                | "--profile"
+        ) || arg
+            .strip_prefix('-')
+            .is_some_and(|s| s.trim_start_matches('v') == "P")
+        {
+            // A missing value must not consume the filter delimiter.
+            let value = args.next()?.1.as_ref().as_encoded_bytes();
+            if value != b"-" && value.starts_with(b"-") {
+                return None;
             }
-            _ if arg
-                .strip_prefix('-')
-                .is_some_and(|s| s.trim_start_matches('v') == "P") =>
-            {
-                args.next()?;
-            }
-            _ if arg.starts_with('-') => {}
-            _ => return Some(arg),
         }
     }
     None
@@ -1349,7 +1382,8 @@ fn run(root: &Path, args: &[OsString]) -> Result<()> {
         return Err(format!("use RUSTLE_ENGINE=cranelift with cargo rustle {action}").into());
     }
     if nextest {
-        if !clif || !matches!(nextest_command(&flags[1..]), Some("run" | "r" | "list")) {
+        let sub = nextest_position(&flags[1..]).map(|i| flags[1 + i].as_str());
+        if !clif || !matches!(sub, Some("run" | "r" | "list")) {
             return Err("use RUSTLE_ENGINE=cranelift with cargo rustle nextest run or list".into());
         }
         // Reuse options can supply test executables built outside Rustle.
@@ -1970,8 +2004,7 @@ fn launch() -> Result<()> {
         let args = utf8_args(&args)?;
         return wrapper(&args[0], &args[1..]);
     }
-    let offset = usize::from(args.first().is_some_and(|a| a == "rustle"));
-    cargo_globals(&mut args[offset..]);
+    cargo_globals(&mut args);
     run(&launcher_root()?, &args)
 }
 
@@ -2152,6 +2185,58 @@ mod tests {
             &["-Zscript"],
         ] {
             assert!(!enabled(args));
+        }
+    }
+
+    #[test]
+    fn nextest_cargo_globals() {
+        for (input, expected) in [
+            (
+                "rustle --offline -q nextest list --lib -- -q",
+                "rustle nextest list --offline --cargo-quiet --lib -- -q",
+            ),
+            (
+                "--locked -vv nextest -P run --manifest-path list r --verbose",
+                "nextest -P run --manifest-path list r --locked --cargo-verbose --cargo-verbose --verbose",
+            ),
+            (
+                "--config build.jobs=2 nextest run --config=build.jobs=1",
+                "nextest run --config build.jobs=2 --config=build.jobs=1",
+            ),
+            ("nextest -v run -- -q", "nextest -v run -- -q"),
+            ("--config -v nextest list", "--config -v nextest list"),
+            ("--color -q nextest run", "--color -q nextest run"),
+            (
+                "--config=-v -q nextest list",
+                "nextest list --config=-v --cargo-quiet",
+            ),
+            (
+                "--color=-q -v nextest r",
+                "nextest r --color=-q --cargo-verbose",
+            ),
+            (
+                "--offline nextest --manifest-path -- list",
+                "--offline nextest --manifest-path -- list",
+            ),
+            ("--offline nextest -P -v run", "--offline nextest -P -v run"),
+            (
+                "--locked nextest --manifest-path - list",
+                "nextest --manifest-path - list --locked",
+            ),
+            (
+                "--offline nextest -P=-q list",
+                "nextest -P=-q list --offline",
+            ),
+            ("--offline nextest -- run", "--offline nextest -- run"),
+        ] {
+            let parse = |s: &str| {
+                s.split_whitespace()
+                    .map(std::ffi::OsString::from)
+                    .collect::<Vec<_>>()
+            };
+            let mut args = parse(input);
+            super::cargo_globals(&mut args);
+            assert_eq!(args, parse(expected));
         }
     }
 

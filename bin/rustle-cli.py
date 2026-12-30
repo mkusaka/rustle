@@ -1480,19 +1480,45 @@ def cargo_globals(args):
         if index and arg in ("b", "build", "c", "check", "clippy", "d", "doc", "r", "run",
                              "t", "test", "bench", "rustc", "rustdoc"):
             args.insert(0, args.pop(index))
+        elif index and arg == "nextest":
+            pos = nextest_position(args[index + 1:])
+            if pos is None:
+                return
+            # Translate only the outer Cargo verbosity, not nextest's own -v.
+            end = index + 2 + pos
+            routed = args[index:end]
+            for flag in args[:index]:
+                if flag in ("-q", "--quiet"):
+                    routed.append("--cargo-quiet")
+                elif flag == "--verbose" or flag.startswith("-v"):
+                    routed.extend(["--cargo-verbose"] * (1 if flag == "--verbose" else len(flag) - 1))
+                else:
+                    routed.append(flag)
+            args[:end] = routed
         return
 
 
-def nextest_command(flags):
+def nextest_position(flags):
     # A global option's value can itself be a subcommand name.
-    args = iter(flags)
-    for arg in args:
+    args = enumerate(flags)
+    for index, arg in args:
+        if arg == "--":
+            return None
+        if arg in ("-h", "--help", "-V", "--version"):
+            return index
         if arg in ("--color", "--manifest-path", "--config-file", "--user-config-file",
                    "--tool-config-file", "--profile") or re.fullmatch(r"-v*P", arg):
-            next(args, None)
+            value = next(args, (None, None))[1]
+            if value is None or (value != "-" and value.startswith("-")):
+                return None
         elif not arg.startswith("-"):
-            return arg
+            return index
     return None
+
+
+def nextest_command(flags):
+    pos = nextest_position(flags)
+    return flags[pos] if pos is not None else None
 
 
 def run_argument_start(args):

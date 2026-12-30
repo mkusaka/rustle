@@ -115,6 +115,30 @@ class RustupCargo(unittest.TestCase):
                          ["cargo-rustle", "rustle", "nextest", "--profile=default", "r",
                           "--config=build.jobs=2", "--config=build.jobs=1"])
 
+    def test_nextest_option_values(self):
+        self.assertEqual(self.invoke("--config=-v", "-q", "nextest", "--manifest-path=-q", "list"),
+                         ["cargo-rustle", "rustle", "nextest", "--manifest-path=-q", "list",
+                          "--config=-v", "--cargo-quiet"])
+        self.assertEqual(self.invoke("--color=-q", "-v", "nextest", "--manifest-path", "-", "r"),
+                         ["cargo-rustle", "rustle", "nextest", "--manifest-path", "-", "r",
+                          "--color=-q", "--cargo-verbose"])
+        for args in (("--config", "-v", "nextest", "list"), ("--color", "-q", "nextest", "run"),
+                     ("--offline", "nextest", "--manifest-path", "--", "list"),
+                     ("--offline", "nextest", "-P", "-v", "run")):
+            with self.subTest(args=args):
+                result = subprocess.run([self.shim, *args], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("Missing value", result.stderr)
+                self.assertFalse(result.stdout)
+
+    def test_child_directory_and_config_flags(self):
+        tail = ["--", "--target-dir", "child", "--artifact-dir=child", "--config", "build.jobs=2"]
+        for command in ("test", "bench", "rustc", "nextest run", "nextest list"):
+            with self.subTest(command=command):
+                action = command.split()
+                self.assertEqual(self.invoke("--config", "build.jobs=1", *action, *tail),
+                                 ["cargo-rustle", "rustle", *action, "--config=build.jobs=1", *tail])
+
     def test_package_fix_and_vendor_routes(self):
         for cmd, flag in (("package", "--list"), ("fix", "--all-targets"), ("report", "future-incompatibilities")):
             with self.subTest(cmd=cmd):

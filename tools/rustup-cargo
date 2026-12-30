@@ -20,7 +20,7 @@ while (( $# )); do
         --locked|--offline|--frozen|--quiet|-q|--verbose|--color=*|--config=*)
             globals+=("$1") ;;
         --color|--config)
-            if (( $# < 2 )); then
+            if (( $# < 2 )) || [[ $2 == -* ]]; then
                 echo "Missing value for $1" >&2
                 exit 2
             fi
@@ -175,7 +175,10 @@ case "${1:-}" in
                 shift
                 [[ $option == -* ]] || break
                 if [[ $option =~ ^-v*P$ || $option =~ ^--(color|manifest-path|config-file|user-config-file|tool-config-file|profile)$ ]]; then
-                    (( $# )) || break
+                    if (( $# == 0 )) || [[ $1 == -* && $1 != - ]]; then
+                        echo "Missing value for $option" >&2
+                        exit 2
+                    fi
                     action+=("$1")
                     shift
                 fi
