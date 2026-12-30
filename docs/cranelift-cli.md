@@ -23,8 +23,19 @@ C startup object that calls an exported Rust callback. In automatic
 mode this needs both a build script and an exported C ABI function.
 A visible Rustle `fn entry()` keeps the bare startup for such callbacks.
 
-A mixed build needs the
-MIR adapter and cannot use `RUSTLE_CLIF_ONLY=1`. Backend selection
+The same package can also expose a `staticlib` or `cdylib`. A default
+build includes those outputs. Selecting a single binary skips an FFI-only
+library when Cargo does not need it. An example declared with
+`crate-type = ["cdylib"]` uses the hosted backend even with `#![no_main]`.
+
+For an integration test that runs a bare binary via `env!("CARGO_BIN_EXE_app")`,
+set `test = false` and `bench = false` on the corresponding `[[bin]]` target.
+In automatic mode, Rustle asks Cargo for the selected units, including
+binaries needed by tests and benchmarks. For example, `cargo rustle build
+--tests` builds the binary alongside the hosted test harness and
+`cargo rustle test --test smoke` runs the integration test.
+
+A mixed build needs the MIR adapter and cannot use `RUSTLE_CLIF_ONLY=1`. Backend selection
 uses Cargo metadata, local feature aliases and source markers. Macros
 that generate an entry point can evade detection.
 
@@ -386,10 +397,20 @@ The same restrictions on flag values apply to every target table. The
 selected linker must match the active target, such as `gcc` for the host
 or `aarch64-linux-gnu-gcc` for a cross-build targeting AArch64 Linux.
 
+Nightly Cargo accepts `-Zfeature-unification` with
+`--config 'resolver.feature-unification="workspace"'` to unify features across
+all members, even for a single `-p` selection. The other modes are `selected`
+and `package`. For feature-gated binaries, Rustle consults Cargo's unit graph
+when another member could enable the target.
+
 Use `--config 'resolver.incompatible-rust-versions="fallback"'` to prefer
 dependencies compatible with the workspace's declared Rust version during
 resolution. Use `"allow"` to ignore that preference. Cargo keeps existing
-locked versions when possible.
+locked versions when possible. For a fresh resolution, nightly Cargo accepts
+`-Zminimal-versions` to select the lowest compatible versions across the
+dependency graph. Use `-Zdirect-minimal-versions` to apply that policy only
+to direct dependencies. These options also accept boolean settings in
+the `[unstable]` table of a `--config` file.
 
 Set `--config 'build.dep-info-basedir="."'` to make paths under the current
 directory relative in Cargo's Makefile-style `.d` files. In a TOML file,
@@ -399,7 +420,7 @@ Cargo unchanged after path resolution and does not move the artifact cache.
 Other supported keys are `build.jobs`, `build.incremental`, `build.target-dir`, `build.build-dir`, `net.offline`, `net.retry`
 and `profile.<name>.<field>`, where the field is `opt-level`, `codegen-units`,
 `debug`, `debug-assertions`, `overflow-checks`, `strip`, `split-debuginfo`, `inherits`,
-`panic`, `lto` or `incremental`.
+`panic`, `lto`, `incremental` or `hint-mostly-unused`.
 Build scripts and procedural macros accept `profile.<name>.build-override.<field>`.
 Use `profile.<name>.package.<package>.<field>` for a package name with ASCII
 letters, digits, hyphens or underscores. To select one version of a dependency,
@@ -459,7 +480,12 @@ For a nightly Cargo workspace using artifact dependencies, pass
 `cargo rustle test -Zbindeps --workspace`. Rustle forwards the explicit
 opt-in to Cargo's metadata queries as well as the test command.
 The same applies to `-Zprofile-rustflags`, `-Zcodegen-backend` and
-`-Zpanic-immediate-abort` when parsing profiles. You can also set the
+`-Zpanic-immediate-abort` when parsing profiles. Use `-Zpublic-dependency`
+to check for private dependencies in public interfaces. Cargo also accepts
+`-Zhint-min-opt-level` and `-Zprofile-hint-mostly-unused` for dependency
+optimization hints, including a per-package override such as
+`--config profile.dev.package.dep.hint-mostly-unused=true`.
+You can also set the
 corresponding booleans in an `[unstable]` table in a `--config` file,
 or use an inline setting such as `--config unstable.bindeps=true`.
 This lets the workspace
@@ -1460,6 +1486,11 @@ The pinned compiler treats branch protection as an ABI setting. Use a
 matching sysroot or rebuild the standard library and dependencies with
 the same settings. The C interoperability probe uses a core-free crate
 so the test does not mix Rust libraries compiled with different options.
+
+Full libtest support is still under investigation. With a standard
+library rebuilt for `bti,pac-ret,leaf`, the smoke application ran under
+QEMU but its unit-test executable stopped with SIGILL. The C and
+object-file probes do not cover that execution path.
 
 The compiler records the requested features in the ELF GNU property
 note. The final executable also depends on compatible startup files and

@@ -295,6 +295,16 @@ cases cover constants, symbol references, unwinding, register widths and
 half-precision assembly. Override `QEMU_AARCH64_LD_PREFIX` or
 `QEMU_RISCV64_LD_PREFIX` to use a different guest library directory.
 
+The default cross run also builds 29 programs with `rustc --test` on
+each target. Add `--libtest` to run just these programs. Six have
+upstream output files for test selection, summaries or listing formats.
+The runner checks both backends against those files and compares the two
+runs after normalizing test durations and panic thread IDs. It preserves
+source locations in JSON listings. Under QEMU the MPSC stress test gets
+20 minutes per backend because it creates 20,400 worker threads.
+The separate Cargo suite covers auxiliary runners, revision matrices
+and the process test that launches external programs.
+
 For broader checks, select one architecture and use the same archive.
 The discovery rules recognize that architecture's compiletest directives
 and exclude the existing curated native fixtures and supporting modules.

@@ -1,4 +1,4 @@
-"""Compare standalone upstream run-pass and panic programs on native GNU/Linux or under QEMU."""
+"""Compare upstream run-pass, libtest and panic programs on native GNU/Linux or under QEMU."""
 import argparse
 import os
 from pathlib import Path
@@ -48,7 +48,13 @@ ARM = ["asm/aarch64/" + name + ".rs" for name in ("const", "sym", "may_unwind", 
 TARGETS = {"aarch64": "aarch64-unknown-linux-gnu", "riscv64": "riscv64gc-unknown-linux-gnu"}
 
 
-def compare(plugin, arch, files, names):
+def harness_cases(harness):
+    # Cross runs cannot assume that a guest binary can execute child programs.
+    return [name for name, deps in harness["CASES"].items()
+            if not deps and name not in harness["REVISED"] and name != "process/core-run-destroy.rs"]
+
+
+def compare(plugin, arch, files, names, *, harness=None):
     target = TARGETS[arch]
     sysroot = Path(subprocess.check_output(["rustc", ui["AUDIT"]["NIGHTLY"], "--print", "sysroot"],
                                            text=True).strip())
@@ -67,8 +73,20 @@ def compare(plugin, arch, files, names):
             # issue-26873 references its sibling tree by the directory's name.
             filename = "ui/" + ("imports/" + filename if name == ui["MULTIFILE"] else name)
         revision = arch if name == "asm/label-operand.rs" else ""
-        directives, panic = ui["panic_requirements"](source)
+        arguments = ()
+        if harness:
+            # Keep the upstream path for libtest's JSON source locations.
+            filename = "ui/" + name
+            directives, panic = harness["driver"](name, source), ()
+            arguments = harness["arguments"](name)
+        else:
+            directives, panic = ui["panic_requirements"](source)
         year, flags = ui["options"](directives, revision, target_arch=arch)
+        if harness:
+            flags.extend(["--test", *harness["compile_flags"](source)])
+        compiler_input = filename if harness else "./" + filename
+        # The upstream MPSC stress fixture creates 20,400 worker threads.
+        timeout = 1200 if not native and name == "threads-sendsync/mpsc_stress.rs" else 60
         if b"extern crate libc" in source:
             flags.extend(ui["libc_args"](sysroot, target))
         with tempfile.TemporaryDirectory() as root:
@@ -85,7 +103,7 @@ def compare(plugin, arch, files, names):
                     (cwd / member).write_bytes(files[member])
                 binary = "./program"
                 try:
-                    subprocess.run([sysroot / "bin/rustc", "./" + filename, "--edition", year, "--target", target,
+                    subprocess.run([sysroot / "bin/rustc", compiler_input, "--edition", year, "--target", target,
                                     "-Zcodegen-backend=" + backend, "-Clinker=" + linker,
                                     "-Clink-arg=-fuse-ld=bfd", "-Awarnings", *flags, "-o", binary],
                                    cwd=cwd, env=env, timeout=180, check=True)
@@ -96,8 +114,8 @@ def compare(plugin, arch, files, names):
                     # Its parent signals a failed assertion only through stdout.
                     no_runtime = name == "runtime/running-with-no-runtime.rs"
                     run_env = dict(env, PATH=str(cwd / "empty-path")) if no_runtime else env
-                    result = subprocess.run([*runner, binary], cwd=cwd, env=run_env, capture_output=True,
-                                            timeout=60, check=not panic)
+                    result = subprocess.run([*runner, binary, *arguments], cwd=cwd, env=run_env, capture_output=True,
+                                            timeout=timeout, check=not panic)
                     if panic:
                         try:
                             ui["check_panic"](result.returncode, result.stderr, panic)
@@ -108,14 +126,21 @@ def compare(plugin, arch, files, names):
                     if no_runtime and result.stdout:
                         print(arch, name, label, "no-runtime subprocess failed", file=sys.stderr)
                         continue
-                    outputs.append((result.stdout, ui["normalize_thread_ids"](result.stderr)))
+                    stdout = result.stdout
+                    if harness:
+                        try:
+                            stdout = harness["output"](name, files, stdout)
+                        except RuntimeError as error:
+                            print(arch, name, label, error, file=sys.stderr)
+                            continue
+                    outputs.append((stdout, ui["normalize_thread_ids"](result.stderr)))
                 except subprocess.SubprocessError as error:
                     print(arch, name, label, error, file=sys.stderr)
                     if getattr(error, "stderr", None):
                         sys.stderr.buffer.write(error.stderr)
             if len(outputs) != 2:
                 failed.append(name)
-            elif not ui["same_output"](name, [outputs[1]], [outputs[0]], source_path=("./" + filename).encode()):
+            elif not ui["same_output"](name, [outputs[1]], [outputs[0]], source_path=compiler_input.encode()):
                 print(arch, name, "execution output differed", file=sys.stderr)
                 failed.append(name)
             else:
@@ -147,6 +172,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--panics", action="store_true", help="run standalone run-fail tests with literal diagnostics")
     mode.add_argument("--discover", action="store_true", help="run additional standalone UI tests")
+    mode.add_argument("--libtest", action="store_true", help="run only the cross-target --test fixtures")
     parser.add_argument("--subprocess", choices=("all", "only", "exclude"), default="all",
                         help="partition discovered tests by the needs-subprocess directive")
     parser.add_argument("--shard", nargs=2, type=int, metavar=("INDEX", "COUNT"),
@@ -165,9 +191,19 @@ if __name__ == "__main__":
         names = shard(sources, *(args.shard or (1, 1)))
         failed = compare(plugin, args.arch, sources, names)
     else:
-        sources = ui["read_cases"](args.archive, COMMON + ARM)
+        harness = runpy.run_path(str(Path(__file__).with_name("rust-ui-libtest.py")))
+        tests = harness_cases(harness)
+        programs = [] if args.libtest else COMMON + ARM
+        members = {"ui/" + name for name in programs + tests}
+        for name in programs:
+            members.update(ui["module_files"](name))
+        for name in tests:
+            members.update(harness["files"](name))
+        sources = ui["extract_sources"](args.archive, members)
         failed = []
         for arch in ([args.arch] if args.arch else TARGETS):
-            failed.extend(compare(plugin, arch, sources, COMMON + (ARM if arch == "aarch64" else [])))
+            if programs:
+                failed.extend(compare(plugin, arch, sources, COMMON + (ARM if arch == "aarch64" else [])))
+            failed.extend(compare(plugin, arch, sources, tests, harness=harness))
     if failed:
         raise SystemExit("Failed upstream cases: " + ", ".join(failed))

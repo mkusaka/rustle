@@ -225,6 +225,12 @@ pub(crate) const MANIFEST_OPTIONS: &[&str] = &[
     "bindeps",
     "script",
     "profile-rustflags",
+    "feature-unification",
+    "public-dependency",
+    "profile-hint-mostly-unused",
+    "hint-min-opt-level",
+    "minimal-versions",
+    "direct-minimal-versions",
     "codegen-backend",
     "panic-immediate-abort",
 ];
@@ -363,6 +369,9 @@ fn allowed(text: &str) -> bool {
         },
         _ if manifest_setting(text) => boolean,
         ["net", "offline"] | ["build", "incremental"] | ["build", "analysis", "enabled"] => boolean,
+        ["resolver", "feature-unification"] => {
+            matches!(quoted, Some("package" | "selected" | "workspace"))
+        }
         ["resolver", "incompatible-rust-versions"] => matches!(quoted, Some("allow" | "fallback")),
         ["net", "retry"] => number.is_some(),
         ["term", "quiet" | "verbose"] => boolean,
@@ -379,7 +388,9 @@ fn allowed(text: &str) -> bool {
             match *field {
                 "opt-level" => matches!(number, Some(0..=3)) || matches!(quoted, Some("s" | "z")),
                 "codegen-units" => number.is_some_and(|n| n > 0),
-                "incremental" | "debug-assertions" | "overflow-checks" => boolean,
+                "incremental" | "debug-assertions" | "overflow-checks" | "hint-mostly-unused" => {
+                    boolean
+                }
                 "debug" => {
                     boolean
                         || matches!(number, Some(0..=2))
@@ -901,6 +912,15 @@ mod tests {
             r#"'build' . "target-dir" = 'output dir'"#,
             r#""build".'build-dir' = "cache dir""#,
             "term.color='never'",
+            "unstable.feature-unification=true",
+            "unstable.public-dependency=true",
+            "unstable.profile-hint-mostly-unused=false",
+            "unstable.hint-min-opt-level=true",
+            "unstable.minimal-versions=true",
+            "unstable.direct-minimal-versions=true",
+            "resolver.feature-unification='workspace'",
+            "resolver.feature-unification='selected'",
+            "resolver.feature-unification='package'",
             "resolver.incompatible-rust-versions='allow'",
             "resolver.incompatible-rust-versions='fallback'",
             "source.crates-io.replace-with='vendored-sources'",
@@ -962,6 +982,7 @@ mod tests {
             "profile.dev.build-override.split-debuginfo='unpacked'",
             "profile.dev.build-override.opt-level=1",
             "profile.dev.package.lib.incremental=true",
+            "profile.dev.package.lib.hint-mostly-unused=true",
             "profile.test.package.serde_derive.debug=0",
             "profile.test.package.'*'.overflow-checks=false",
             "profile.test.package.\"*\".debug-assertions=true",
@@ -988,6 +1009,15 @@ mod tests {
             "target.'cfg(unix)'.rustflags=['--cfg=ok']\nbuild.rustc='other'",
             "unstable.codegen-backend='llvm'",
             "unstable.other=true",
+            "unstable.feature-unification='yes'",
+            "unstable.public-dependency='false'",
+            "unstable.hint-min-opt-level=1",
+            "unstable.minimal-versions='all'",
+            "unstable.direct-minimal-versions=1",
+            "unstable.profile-hint-mostly-unused=[]",
+            "profile.dev.hint-mostly-unused=2",
+            "resolver.feature-unification='all'",
+            "resolver.feature-unification=true",
             "resolver.incompatible-rust-versions='deny'",
             "resolver.incompatible-rust-versions=true",
             "unstable . profile-rustflags = 1",

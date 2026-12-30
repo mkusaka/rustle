@@ -153,7 +153,9 @@ echo 'alias."ci.check.rs" = ["check", "--locked"]'
                               "--manifest-path=" + path, "--"])
 
     def test_profile_globals(self):
-        for name in ("profile-rustflags", "codegen-backend", "panic-immediate-abort"):
+        for name in ("profile-rustflags", "codegen-backend", "panic-immediate-abort", "feature-unification",
+                     "public-dependency", "profile-hint-mostly-unused", "hint-min-opt-level",
+                     "minimal-versions", "direct-minimal-versions"):
             self.assertEqual(self.invoke("-Z", name, "build"),
                              ["cargo-rustle", "rustle", "build", "-Z" + name])
 

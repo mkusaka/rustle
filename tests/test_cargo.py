@@ -135,6 +135,13 @@ class WrapperTests(unittest.TestCase):
                             ["--deny", "-Zcodegen-backend=other"], ["--allow=warnings\x1f-Zbad"]):
                     self.assertFalse(API["inline_config_allowed"](key + "=" + json.dumps(bad)))
 
+    def test_feature_unification_modes(self):
+        key = "resolver.feature-unification="
+        for mode in ('"workspace"', '"selected"', '"package"'):
+            self.assertTrue(API["inline_config_allowed"](key + mode))
+        for invalid in ('"all"', "true", '["workspace"]'):
+            self.assertFalse(API["inline_config_allowed"](key + invalid))
+
     def test_version_resolution_policy(self):
         key = "resolver.incompatible-rust-versions"
         with tempfile.TemporaryDirectory() as tmp:

@@ -15,6 +15,26 @@ runtime libraries, a Cargo sysroot or safe execution there.
 | Cross targets | The object survey below uses each built-in triple with one integer identity function. | Header agreement does not check the generated instructions or general calling convention. |
 | LLVM independence | The portable audit checks compiler traces, loaded libraries and invoked tools. The control runs separately. | The bootstrap and stock compiler still use LLVM. Loader traces alone cannot rule out statically linked code. |
 
+## AArch64 numeric conversions
+
+[The numeric probe](../tools/test-aarch64-numbers.py) checks conversion
+from `f16` to `i128` for all 63,488 finite inputs, five fused rounding
+cases and 1,024 rows of SIMD arithmetic and casts. Every finite `f16`
+is exactly representable as `f32` and fits within the range of `i32`,
+so the fixture can check the sign independently through those types.
+On AArch64 GNU/Linux under QEMU the pinned LLVM backend at optimization
+level 0 disagreed on 16,384 casts. For example, it converted `-1.0`
+to `18446744073709551615`. Rustle at levels 0 and 3 and LLVM at level 3
+returned `-1` and passed the full finite-input check. The probe uses
+the level 3 control for the differential rows.
+
+The same probe checks scalar and eight-lane SIMD sign operations
+against integer bit masks for all 65,536 binary16 encodings. The
+pinned LLVM level 3 control changed the quiet bit for all 1,022
+signaling NaNs in scalar `copysign`. The level 0 control preserved
+those bits. Rustle passes the cast and sign checks at both levels.
+The differential rows also exercise 17-lane gathers and mask selection.
+
 ## Reproduce the object survey
 
 Use the stock pinned compiler and a matching standalone backend in a rustup

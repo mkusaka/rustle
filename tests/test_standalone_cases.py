@@ -114,6 +114,33 @@ class Discovery(unittest.TestCase):
             self.assertEqual(cross["compare"]("candidate", "aarch64", files, [name]), [])
         self.assertEqual(builds, ["./ui/imports/issue-26873-multifile.rs"] * 2)
 
+    def test_cross_libtest_checks_listing_against_upstream(self):
+        tools = Path(runner["__file__"]).parent
+        compare = runpy.run_path(str(tools / "test-cross-ui.py"))["compare"]
+        harness = runpy.run_path(str(tools / "rust-ui-libtest.py"))
+        name = "test-attrs/tests-listing-format-default.rs"
+        src = b"//@ run-pass\n//@ compile-flags: --test -O\n//@ run-flags: --list\n//@ check-run-results\n"
+        files = {"ui/" + name: src, "ui/" + name[:-3] + ".run.stdout": b"expected"}
+        invocations = []
+
+        def run(command, *, cwd, **kwargs):
+            if "-o" in command:
+                self.assertEqual(command[1], "ui/" + name)
+                self.assertEqual((cwd / command[1]).read_bytes(), src)
+                self.assertIn("--test", command)
+                self.assertIn("-O", command)
+                (cwd / "program").touch()
+            else:
+                invocations.append(command[-1])
+            return subprocess.CompletedProcess(command, 0, b"same wrong listing", b"")
+
+        with patch("subprocess.check_output", return_value="sysroot"), \
+                patch("subprocess.run", side_effect=run), patch("builtins.print") as report:
+            failures = compare("candidate", "aarch64", files, [name], harness=harness)
+        self.assertEqual(failures, ["aarch64/" + name])
+        self.assertEqual(invocations, ["--list", "--list"])
+        self.assertIn("libtest output differs", str(report.call_args_list))
+
     def test_no_runtime_child_failure_is_not_a_matching_result(self):
         compare = runpy.run_path(str(Path(runner["__file__"]).with_name("test-cross-ui.py")))["compare"]
         name = "runtime/running-with-no-runtime.rs"

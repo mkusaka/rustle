@@ -87,7 +87,10 @@ def option(args, name):
     return next(option_values(args, name), None)
 
 
-MANIFEST_OPTIONS = ("bindeps", "script", "profile-rustflags", "codegen-backend", "panic-immediate-abort")
+MANIFEST_OPTIONS = ("bindeps", "script", "profile-rustflags", "codegen-backend",
+                    "panic-immediate-abort", "feature-unification", "public-dependency",
+                    "profile-hint-mostly-unused", "hint-min-opt-level", "minimal-versions",
+                    "direct-minimal-versions")
 
 
 def manifest_setting(key):
@@ -419,6 +422,8 @@ def inline_config_allowed(text, *, targets_only=False):
         return quoted in ("auto", "always", "never")
     if key == "term.progress.width":
         return number is not None and number > 0
+    if key == "resolver.feature-unification":
+        return quoted in ("package", "selected", "workspace")
     if key == "resolver.incompatible-rust-versions":
         return quoted in ("allow", "fallback")
     if key == "net.retry":
@@ -431,7 +436,7 @@ def inline_config_allowed(text, *, targets_only=False):
         return number in (0, 1, 2, 3) or quoted in ("s", "z")
     if field == "codegen-units":
         return number is not None and number > 0
-    if field in ("incremental", "debug-assertions", "overflow-checks"):
+    if field in ("incremental", "debug-assertions", "overflow-checks", "hint-mostly-unused"):
         return boolean
     if field == "debug":
         return boolean or number in (0, 1, 2) or quoted in (
@@ -1551,20 +1556,26 @@ def bare_project(metadata, flags, *, running=False):
     return classify_bare(metadata, flags, running=running)[0]
 
 
-def build_roots(flags, env):
+def build_roots(flags, env, *, harness=None):
     import json
 
     # Cargo applies target cfg, dependency kinds, renames and workspace
     # feature unification. Its unit graph does not execute build scripts.
     cargo = env.get("CARGO") or "cargo"
-    graph = json.loads(output(cargo, "build", "-Zunstable-options", "--unit-graph",
-                              *(f for f in flags if f not in ("--unit-graph", "--run")), env=env))
+    if harness:
+        check_inline_configs(flags)
+    graph = json.loads(output(cargo, harness or "build", "-Zunstable-options", "--unit-graph",
+                              *(f for f in flags if f not in ("--unit-graph", "--run", "--run-tests")), env=env))
     if graph.get("version") != 1:
         raise Error("unsupported Cargo unit graph version")
+    if harness:
+        # CARGO_BIN_EXE_* binaries can be dependencies of the test roots.
+        return [unit for unit in graph["units"] if unit["mode"] == "build"
+                and unit["target"]["kind"][0] in ("bin", "example")]
     return [graph["units"][i] for i in graph["roots"]]
 
 
-def classify_bare(metadata, flags, *, running=False, env=None):
+def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
     complex_selection = glob = False
     groups = {key: set() for key in ("--package", "--exclude", "--bin", "--example")}
     args = iter(flags)
@@ -1574,7 +1585,7 @@ def classify_bare(metadata, flags, *, running=False, env=None):
         else:
             key, inline, value = arg.partition("=")
         if key in ("--all-targets", "--test", "--tests", "--bench", "--benches"):
-            return False, False
+            harness = harness or "build"
         if key not in groups:
             continue
         if not inline:
@@ -1584,17 +1595,20 @@ def classify_bare(metadata, flags, *, running=False, env=None):
         glob |= any(c in value for c in "*?[")
         complex_selection |= glob or any(c in value for c in "@:#/")
         groups[key].add(value)
+    def possible():
+        return any(t["kind"][0] in ("bin", "example") and bare_root([t["src_path"]], build_script=False)
+                   for p in metadata["packages"] for t in p["targets"])
+
     resolved = None
-    if complex_selection:
+    if complex_selection or harness:
         if (running and glob) or not metadata.get("workspace_root"):
             return False, False
-        if not any(t["kind"][0] in ("bin", "example") and bare_root([t["src_path"]], build_script=False)
-                   for p in metadata["packages"] for t in p["targets"]):
+        if not possible():
             return False, False
-        resolved = build_roots(flags, env if env is not None else os.environ)
+        resolved = build_roots(flags, env if env is not None else os.environ, harness=harness)
     workspace = bool({"--workspace", "--all"} & set(flags))
     bins, examples = groups["--bin"], groups["--example"]
-    hosted = "--lib" in flags
+    hosted = bool(harness) or "--lib" in flags
     defaults = not bins and not examples and "--bins" not in flags and "--examples" not in flags and not hosted
 
     def selected(package):
@@ -1631,10 +1645,15 @@ def classify_bare(metadata, flags, *, running=False, env=None):
             if resolved is None and not named and not aggregate:
                 continue
             if resolved is not None or (not named and not running):
-                if resolved is None and not any("/" in f for f in target.get("required-features", [])):
+                # Workspace-wide unification also includes unselected members.
+                required = target.get("required-features", [])
+                need_graph = (len(metadata["packages"]) > 1 and bool(required)) or any("/" in f for f in required)
+                if resolved is None and not need_graph:
                     active = enabled_bin(flags, p, target)
                 else:
                     if roots is None:
+                        if not possible():
+                            return False, False
                         roots = build_roots(flags, env if env is not None else os.environ)
                     active = any(unit["pkg_id"] == p["id"] and all(
                         unit["target"][k] == target[k] for k in ("kind", "name", "src_path"))
@@ -1645,12 +1664,19 @@ def classify_bare(metadata, flags, *, running=False, env=None):
                 if run_seen:
                     return False, False
                 run_seen = True
-            if not bare_root([target["src_path"]], build_script=build_script):
+            # Library examples can have #![no_main] without an executable entry.
+            if ("bin" not in target.get("crate_types", ["bin"])
+                    or not bare_root([target["src_path"]], build_script=build_script)):
                 hosted = True
                 continue
             member_selected = True
         hosted |= defaults and not running and not member_selected
-        library |= member_selected and any(t["kind"][0] in ("lib", "rlib") for t in p["targets"])
+        # Cargo builds FFI-only libraries by default, but skips them when
+        # building an explicit binary. A multi-output library can list rlib last.
+        library |= member_selected and any(
+            kind in ("lib", "rlib", "dylib") or
+            (defaults and not running and kind in ("cdylib", "staticlib"))
+            for t in p["targets"] for kind in t["kind"])
         found |= member_selected
     return found and not hosted, found and (hosted or library)
 
@@ -2152,7 +2178,7 @@ def plan(command, args, env, watch_inputs=None, config_files=None, watch_dirs=No
     mixed = False
     if not bridge and not env.get("RUSTLE_DRIVER") and requested in ("", "auto"):
         selection = None
-        if not testing and command in ("build", "run", "watch"):
+        if command in ("build", "run", "watch", "test", "bench"):
             # Match native discovery. Only validated manifest opt-ins belong
             # in the first probe, before the engine's config policy is known.
             permissions = [arg for arg in configs if manifest_setting(arg[len("--config="):].partition("=")[0])]
@@ -2161,7 +2187,9 @@ def plan(command, args, env, watch_inputs=None, config_files=None, watch_dirs=No
             if permissions == configs:
                 metadata = selection
         running = command == "run" or (command == "watch" and "--run" in flags)
-        bare, mixed = classify_bare(selection, flags, running=running, env=env) if selection else (False, False)
+        harness = "test" if retest else command if command in ("test", "bench") else None
+        bare, mixed = classify_bare(selection, flags, running=running, env=env,
+                                    harness=harness) if selection else (False, False)
         if not bare or mixed:
             requested = env["RUSTLE_ENGINE"] = "cranelift"
         else:

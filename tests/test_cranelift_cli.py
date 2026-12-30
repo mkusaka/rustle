@@ -712,6 +712,121 @@ pub extern "C" fn boot() -> i32 { clif_app::value() }
                     run = self.invoke(command, flag, name, **env)
                     self.assertEqual(run.stdout.strip(), "ran")
 
+    def test_workspace_unified_feature_selects_bare_entry(self):
+        self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        (self.root / "Cargo.toml").write_text('[workspace]\nmembers=["fw","host"]\nresolver="2"\n')
+        for name in ("fw", "host"):
+            member = self.root / name
+            (member / "src").mkdir(parents=True)
+            (member / "Cargo.toml").write_text(
+                f'[package]\nname="{name}"\nversion="0.1.0"\nedition="2021"\n')
+        (self.root / "fw/src/lib.rs").touch()
+        (self.root / "fw/src/main.rs").write_text("#![no_main]")
+        with (self.root / "fw/Cargo.toml").open("a") as f:
+            f.write('[features]\ndriver=[]\n[[bin]]\nname="bare"\npath="src/main.rs"\nrequired-features=["driver"]\n')
+        (self.root / "host/src/main.rs").write_text("fn main() {}")
+        with (self.root / "host/Cargo.toml").open("a") as f:
+            f.write('[dependencies]\nboard={package="fw",path="../fw",features=["driver"]}\n')
+        for item in ("0", "1"):
+            env = dict(RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item)
+            (self.root / "mode.toml").write_text(
+                '[unstable]\nfeature-unification=true\n[resolver]\nfeature-unification="workspace"\n')
+            for args in ([], ["--workspace", "--bins"], ["-pfw", "-phost"],
+                         ["-pfw", "--config=mode.toml"],
+                         ["-pfw", "-Zfeature-unification", '--config=resolver.feature-unification="workspace"']):
+                with self.subTest(python=item, args=args):
+                    result = self.invoke("build", "-Zunstable-options", "--unit-graph", *args, ok=False, **env)
+                    self.assertIn("cannot produce a Rustle entry binary", result.stderr)
+            for args, expected in ((["--workspace", "--exclude", "host"], ["fw"]),
+                                   (["-pfw", "-Zfeature-unification",
+                                     '--config=resolver.feature-unification="selected"'], ["fw"]),
+                                   (["--workspace", "-Zfeature-unification",
+                                     '--config=resolver.feature-unification="package"'], ["fw", "host"])):
+                with self.subTest(python=item, args=args):
+                    result = self.invoke("build", "-Zunstable-options", "--unit-graph", *args, **env)
+                    graph = json.loads(result.stdout)
+                    self.assertCountEqual([graph["units"][i]["target"]["name"] for i in graph["roots"]], expected)
+
+    def test_bare_with_ffi_library(self):
+        self.require_clif()
+        rattle = os.getenv("RUSTLE_RATTLE") or shutil.which("rattle") or ROOT / "target/tools/rattle"
+        if not Path(rattle).is_file():
+            self.skipTest("install Rattle")
+        (self.root / "src/main.rs").write_text("""
+#![no_std]
+#![no_main]
+pub fn entry() -> u8 { 42 }
+#[panic_handler] fn panic(_: &core::panic::PanicInfo) -> ! { loop {} }
+""")
+        (self.root / "src/lib.rs").write_text(
+            '#[no_mangle] pub extern "C" fn exported() -> i32 { std::hint::black_box(42) }')
+        manifest = self.root / "Cargo.toml"
+        base = manifest.read_text() + "[lib]\n"
+        for item in ("0", "1"):
+            for types, suffixes in ((["staticlib"], {".a"}), (["cdylib", "rlib"], {".so", ".rlib"})):
+                with self.subTest(python=item, types=types):
+                    manifest.write_text(base + "crate-type=" + json.dumps(types) + "\n")
+                    build = self.invoke("build", "--message-format=json", RUSTLE_ENGINE="auto",
+                                        RUSTLE_PYTHON=item, RUSTLE_RATTLE=str(Path(rattle).resolve()))
+                    outputs = [json.loads(line) for line in build.stdout.splitlines()]
+                    artifacts = [msg for msg in outputs if msg["reason"] == "compiler-artifact"]
+                    library = next(msg for msg in artifacts if msg["target"]["kind"] == types)
+                    self.assertTrue(suffixes <= {Path(file).suffix for file in library["filenames"]})
+                    exe = next(msg["executable"] for msg in artifacts if msg["executable"])
+                    self.assertEqual(subprocess.run([exe], timeout=10).returncode, 42)
+
+    def test_no_main_library_example(self):
+        self.require_clif()
+        (self.root / "examples").mkdir()
+        (self.root / "examples/ffi.rs").write_text(
+            '#![no_main]\n#[no_mangle] pub extern "C" fn exported() -> i32 { 42 }')
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[[example]]\nname="ffi"\ncrate-type=["cdylib"]\n')
+        for item, args in (("0", ["--examples"]), ("1", ["--example=ffi"])):
+            with self.subTest(python=item):
+                build = self.invoke("build", *args, "--message-format=json",
+                                    RUSTLE_ENGINE="auto", RUSTLE_PYTHON=item)
+                outputs = [json.loads(line) for line in build.stdout.splitlines()]
+                example = next(msg for msg in outputs if msg["reason"] == "compiler-artifact"
+                               and msg["target"]["name"] == "ffi")
+                self.assertTrue(any(Path(f).suffix == ".so" for f in example["filenames"]))
+
+    def test_bare_binary_for_integration_test(self):
+        self.require_clif()
+        rattle = os.getenv("RUSTLE_RATTLE") or shutil.which("rattle") or ROOT / "target/tools/rattle"
+        if not Path(rattle).is_file():
+            self.skipTest("install Rattle")
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[[bin]]\nname="clif_app"\npath="src/main.rs"\ntest=false\nbench=false\n')
+        (self.root / "src/main.rs").write_text("""
+#![no_std]
+#![no_main]
+pub fn entry() -> u8 { 42 }
+#[panic_handler] fn panic(_: &core::panic::PanicInfo) -> ! { loop {} }
+""")
+        (self.root / "tests").mkdir()
+        (self.root / "tests/smoke.rs").write_text("""
+#[test] fn entry() {
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_clif_app")).status().unwrap();
+    assert_eq!(status.code(), Some(42));
+}
+""")
+        for item, selection in (("0", "--tests"), ("1", "--all-targets")):
+            with self.subTest(python=item, selection=selection):
+                build = self.invoke("build", selection, "--message-format=json", RUSTLE_ENGINE="auto",
+                                    RUSTLE_PYTHON=item, RUSTLE_RATTLE=str(Path(rattle).resolve()))
+                outputs = [json.loads(line) for line in build.stdout.splitlines()]
+                exe = next(msg["executable"] for msg in outputs if msg["reason"] == "compiler-artifact"
+                           and msg["target"]["name"] == "smoke")
+                result = subprocess.run([exe], timeout=30, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertIn("1 passed", result.stdout)
+                tested = self.invoke("test", "--test", "smoke", "--", "--exact", "entry",
+                                     RUSTLE_ENGINE="auto", RUSTLE_PYTHON=item,
+                                     RUSTLE_RATTLE=str(Path(rattle).resolve()))
+                self.assertIn("1 passed", tested.stdout)
+
     def test_workspace_glob_entry_selection(self):
         self.require_clif()
         self.env.pop("RUSTLE_MIR_ADAPTER", None)
@@ -1502,24 +1617,34 @@ debug-assertions = false
         with (self.root / "Cargo.toml").open("a") as manifest:
             manifest.write('rust-version="1.70"\n[dependencies]\nvendor_probe="1"\n')
         for version, minimum in (("1.0.0", "1.65"), ("1.1.0", "1.89")):
-            dep = self.root / "vendor" / version
-            (dep / "src").mkdir(parents=True)
-            (dep / "Cargo.toml").write_text(
-                f'[package]\nname="vendor_probe"\nversion="{version}"\nedition="2021"\nrust-version="{minimum}"\n')
-            (dep / "src/lib.rs").touch()
-            (dep / ".cargo-checksum.json").write_text('{"files":{},"package":null}')
+            for name in ("vendor_probe", "nested_probe"):
+                dep = self.root / "vendor" / f"{name}-{version}"
+                (dep / "src").mkdir(parents=True)
+                settings = (f'rust-version="{minimum}"\n[dependencies]\nnested_probe="1"\n'
+                            if name == "vendor_probe" else "")
+                (dep / "Cargo.toml").write_text(
+                    f'[package]\nname="{name}"\nversion="{version}"\nedition="2021"\n{settings}')
+                (dep / "src/lib.rs").touch()
+                (dep / ".cargo-checksum.json").write_text('{"files":{},"package":null}')
         config = self.root / "ci/deps.toml"
         config.parent.mkdir()
         config.write_text('[source.crates-io]\nreplace-with="local"\n[source.local]\ndirectory="vendor"\n'
                           '[resolver]\nincompatible-rust-versions="fallback"\n')
         lock = self.root / "Cargo.lock"
+        allow = '--config=resolver.incompatible-rust-versions="allow"'
         for item in ("0", "1"):
-            for extra, version in (([], "1.0.0"), (['--config=resolver.incompatible-rust-versions="allow"'], "1.1.0")):
-                with self.subTest(python=item, version=version):
+            for extra, version, nested in (
+                ([], "1.0.0", "1.1.0"),
+                ([allow], "1.1.0", "1.1.0"),
+                ([allow, "--config=unstable.minimal-versions=true"], "1.0.0", "1.0.0"),
+                ([allow, "--config=unstable.direct-minimal-versions=true"], "1.0.0", "1.1.0"),
+            ):
+                with self.subTest(python=item, options=extra):
                     lock.unlink(missing_ok=True)
                     self.invoke("build", "-Zunstable-options", "--unit-graph", "--config=ci/deps.toml", *extra,
                                 RUSTLE_PYTHON=item, CARGO_HOME=str(self.root / "empty-home"))
                     self.assertIn(f'name = "vendor_probe"\nversion = "{version}"', lock.read_text())
+                    self.assertIn(f'name = "nested_probe"\nversion = "{nested}"', lock.read_text())
 
     def test_dependency_path_overrides(self):
         self.require_clif()
@@ -2297,6 +2422,33 @@ rustflags = ["--cfg=arm_ci"]
                                              RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1")
                     self.assertEqual(configured.stdout.strip(), "standalone")
                     self.assertFalse((self.root / "target").exists())
+
+    def test_dependency_visibility_and_hints(self):
+        self.require_clif()
+        dep = self.root / "dep"
+        (dep / "src").mkdir(parents=True)
+        (dep / "Cargo.toml").write_text(
+            '[package]\nname="dep"\nversion="0.1.0"\nedition="2021"\n[hints]\nmin-opt-level=1\n')
+        (dep / "src/lib.rs").write_text("pub struct Handle;")
+        (self.root / "src/lib.rs").write_text(
+            "#![deny(exported_private_dependencies)]\npub fn get() -> dep::Handle { dep::Handle }")
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[dependencies]\ndep={path="dep",public=false}\n')
+        (self.root / "ci.toml").write_text(
+            "[unstable]\npublic-dependency=true\nhint-min-opt-level=true\nprofile-hint-mostly-unused=true\n"
+            "[profile.dev.package.dep]\nhint-mostly-unused=true\n")
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_PYTHON=item)
+                graph = self.invoke("build", "--lib", "--unit-graph", "-Zunstable-options",
+                                    "--config", "ci.toml", **env)
+                profile = next(unit["profile"] for unit in json.loads(graph.stdout)["units"]
+                               if unit["target"]["name"] == "dep")
+                self.assertEqual(profile["opt_level"], "1")
+                self.assertTrue(profile["hint_mostly_unused"])
+                blocked = self.invoke("check", "--lib", "--config=unstable.public-dependency=true",
+                                      ok=False, **env)
+                self.assertIn("from private dependency", blocked.stderr)
 
     def test_workspace_profile_opt_ins(self):
         self.require_clif()

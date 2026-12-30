@@ -1,0 +1,109 @@
+// Build with the pinned nightly. All values pass through safe Rust interfaces.
+#![feature(f16, f128, portable_simd)]
+
+use std::hint::black_box;
+use std::simd::{Simd, prelude::*};
+
+fn binary16() {
+    for bits in 0..=u16::MAX {
+        let h = black_box(f16::from_bits(bits));
+        if h.is_finite() {
+            // Every finite binary16 value fits in i32 and is exactly representable as f32.
+            let expected = black_box(h as f32) as i32;
+            assert_eq!(black_box(h as i128), i128::from(expected), "{bits:04x}");
+        }
+    }
+
+    // Each exact product plus addend lies just off a binary16 midpoint.
+    // Rounding to binary32 first can change the nearest binary16 result.
+    for (x, y, z, expected) in [
+        (0x72e0, 0x26a0, 0x80e3, 0x5db1),
+        (0x7a60, 0x3520, 0x8263, 0x7415),
+        (0xb3e0, 0xf9a0, 0x8de3, 0x7189),
+        (0xcf56, 0xd562, 0xb361, 0x68ef),
+        (0xf6a0, 0x2de0, 0x01a3, 0xe8dd),
+    ] {
+        let [a, b, c] = black_box([x, y, z]).map(f16::from_bits);
+        assert_eq!(a.mul_add(b, c).to_bits(), expected);
+    }
+}
+
+// Sign operations preserve the quiet bit and payload of signaling NaNs.
+fn sign_bits() {
+    for group in 0..8192u16 {
+        let bits = black_box(std::array::from_fn(|lane| group * 8 + lane as u16));
+        let signs = bits.map(|v| v.wrapping_mul(127).rotate_left(7));
+        let x = Simd::<f16, 8>::from_bits(Simd::from_array(bits));
+        let y = Simd::<f16, 8>::from_bits(Simd::from_array(signs));
+        let copied = x.copysign(y).to_bits();
+        let magnitude = x.abs().to_bits();
+        let negated = (-x).to_bits();
+        for (i, b) in bits.into_iter().enumerate() {
+            let value = black_box(f16::from_bits(b));
+            let sign = black_box(f16::from_bits(signs[i]));
+            let expected = [(b & 0x7fff) | (signs[i] & 0x8000), b & 0x7fff, b ^ 0x8000];
+            let scalar = [
+                value.copysign(sign).to_bits(),
+                value.abs().to_bits(),
+                (-value).to_bits(),
+            ];
+            assert_eq!(scalar, expected, "scalar {b:04x}");
+            assert_eq!(
+                [copied[i], magnitude[i], negated[i]],
+                expected,
+                "SIMD {b:04x}"
+            );
+        }
+    }
+}
+
+// Seventeen lanes exercise a padded vector and a partially used mask byte.
+fn odd_lanes(word: u128) -> (u64, i16) {
+    let data = Simd::<i16, 17>::from_array(std::array::from_fn(|i| {
+        word.rotate_right(7 * i as u32) as i16
+    }));
+    let mask = data.simd_lt(Simd::splat(0));
+    let bits = mask.to_bitmask();
+    assert_eq!(Mask::from_bitmask(black_box(bits)), mask);
+    let idx = data.cast::<usize>() % Simd::splat(17);
+    let gathered = Simd::<i16, 17>::gather_or(data.as_array(), idx, data);
+    (bits, mask.select(gathered, data).reduce_sum())
+}
+
+fn main() {
+    if std::env::args().nth(1).as_deref() == Some("bits") {
+        sign_bits();
+        return;
+    }
+    binary16();
+    let mut word = 1u128;
+    for i in 0..1024 {
+        word = black_box(
+            word.wrapping_mul(0xda942042e4dd58b5_5851f42d4c957f2d)
+                .wrapping_add(1),
+        );
+        let p = 1u128 << (i % 128);
+        let offset = ((i / 128) % 4) as u64;
+        let sign = ((i / 512) as u64) << 63;
+        let f = f64::from_bits(((p as f64).to_bits() | sign) + offset - 2);
+        let v = black_box(Simd::from_array([f, f64::from_bits(word as u64)]));
+        let a = Simd::from_array([word as i64, (word >> 64) as i64]);
+        let b = Simd::from_array([p as i64, !(p as i64)]);
+        let shifts = a & Simd::splat(63);
+        let combined = (a.saturating_add(b) << shifts) ^ (a.saturating_sub(b) >> shifts);
+        let q = black_box(f128::from_bits(word));
+        println!(
+            "{i} {:?} {:?} {:?} {:?} {:?} {} {} {} {} {:?}",
+            v.cast::<i8>(),
+            v.cast::<u32>(),
+            v.cast::<i64>(),
+            v.cast::<u64>(),
+            combined,
+            q as i128,
+            q as u128,
+            (word as i128 as f128).to_bits(),
+            (word as f128).to_bits(),
+            odd_lanes(word),
+        );
+    }
+}

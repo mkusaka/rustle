@@ -211,14 +211,6 @@ fn bare_project(
     probe: &mut Option<WorkspaceProbe>,
     mixed: &mut bool,
 ) -> Result<bool> {
-    if flags.iter().any(|f| {
-        matches!(
-            f.split('=').next(),
-            Some("--all-targets" | "--test" | "--tests" | "--bench" | "--benches")
-        )
-    }) {
-        return Ok(false);
-    }
     let manifest = project_manifest(flags)?;
     let Some(dir) = manifest.parent() else {
         return Ok(false);
@@ -230,6 +222,7 @@ fn bare_project(
     // Let Cargo identify its entry point before choosing the engine.
     if manifest.ends_with("Cargo.toml")
         && !mentions_workspace(&text)
+        && harness_action(flags).is_none()
         && !text.contains("[[bin]]")
         && !text.contains("[lib]")
         && !dir.join("src/lib.rs").exists()
@@ -431,17 +424,42 @@ fn bare_target(flags: &[String], data: &serde_json::Value) -> Result<bool> {
     classify_bare(flags, data, &mut false)
 }
 
+fn harness_action(flags: &[String]) -> Option<&'static str> {
+    match flags.first()?.as_str() {
+        "test" | "t" => Some("test"),
+        "bench" => Some("bench"),
+        "watch" if flags.iter().any(|arg| arg == "--run-tests") => Some("test"),
+        _ => flags
+            .iter()
+            .any(|f| {
+                matches!(
+                    f.split('=').next(),
+                    Some("--all-targets" | "--test" | "--tests" | "--bench" | "--benches")
+                )
+            })
+            .then_some("build"),
+    }
+}
+
 // Metadata --no-deps cannot tell which dependency features are active:
 // target cfg, dependency kinds, renames and workspace unification all matter.
 // Ask the same Cargo for build roots without running a compiler or build script.
 fn build_roots(flags: &[String]) -> Result<Vec<serde_json::Value>> {
+    let harness = harness_action(flags);
+    if harness.is_some() {
+        inline_config::validate(&inline_config::overrides(flags)?)?;
+    }
     let output = query_cargo()?
-        .args(["build", "-Zunstable-options", "--unit-graph"])
+        .args([
+            harness.unwrap_or("build"),
+            "-Zunstable-options",
+            "--unit-graph",
+        ])
         .args(
             flags
                 .iter()
                 .skip(1)
-                .filter(|f| !matches!(f.as_str(), "--unit-graph" | "--run")),
+                .filter(|f| !matches!(f.as_str(), "--unit-graph" | "--run" | "--run-tests")),
         )
         .output()?;
     if !output.status.success() {
@@ -450,6 +468,20 @@ fn build_roots(flags: &[String]) -> Result<Vec<serde_json::Value>> {
     let graph: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     if graph["version"] != 1 {
         return Err("unsupported Cargo unit graph version".into());
+    }
+    // Cargo builds package binaries for CARGO_BIN_EXE_* even when only
+    // the integration test or benchmark appears in the graph roots.
+    if harness.is_some() {
+        return Ok(graph["units"]
+            .as_array()
+            .ok_or("missing Cargo units")?
+            .iter()
+            .filter(|unit| {
+                unit["mode"] == "build"
+                    && matches!(unit["target"]["kind"][0].as_str(), Some("bin" | "example"))
+            })
+            .cloned()
+            .collect());
     }
     let roots = graph["roots"]
         .as_array()
@@ -494,7 +526,6 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
                 all_bins = true;
                 continue;
             }
-            "--all-targets" | "--test" | "--tests" | "--bench" | "--benches" => return Ok(false),
             "--package" => &mut packages,
             "--exclude" => &mut exclusions,
             "--bin" => &mut bins,
@@ -518,17 +549,9 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
     // exact roots, including their package IDs, to avoid a Cartesian product.
     // For versioned runs, only use the graph for package membership.
     // Cargo run rejects globs and applies its own default-run rules.
-    let resolved = if complex {
-        if (running && glob)
-            || !matches!(
-                flags.first().map(String::as_str),
-                Some("build" | "b" | "run" | "r" | "watch")
-            )
-        {
-            return Ok(false);
-        }
-        // Hosted workspaces do not need the nightly unit graph query.
-        let possible = data["packages"]
+    // Hosted workspaces do not need the nightly unit graph query.
+    let possible = || {
+        data["packages"]
             .as_array()
             .into_iter()
             .flatten()
@@ -538,8 +561,19 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
                     && target["src_path"]
                         .as_str()
                         .is_some_and(|s| bare_file(Path::new(s), false))
-            });
-        if !possible {
+            })
+    };
+    let harnesses = harness_action(flags).is_some();
+    let resolved = if complex || harnesses {
+        if (running && glob)
+            || !matches!(
+                flags.first().map(String::as_str),
+                Some("build" | "b" | "run" | "r" | "watch" | "test" | "t" | "bench")
+            )
+        {
+            return Ok(false);
+        }
+        if !possible() {
             return Ok(false);
         }
         Some(build_roots(flags)?)
@@ -547,7 +581,7 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
         None
     };
     let all_examples = flags.iter().any(|flag| flag == "--examples");
-    let mut hosted = flags.iter().any(|flag| flag == "--lib");
+    let mut hosted = harnesses || flags.iter().any(|flag| flag == "--lib");
     let defaults = bins.is_empty() && examples.is_empty() && !all_bins && !all_examples && !hosted;
     let members = data["packages"]
         .as_array()
@@ -580,6 +614,9 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
     } else {
         None
     };
+    // Workspace-wide unification can include an unselected member's
+    // dependency features even when Cargo builds just one package.
+    let multiple = data["packages"].as_array().is_some_and(|p| p.len() > 1);
     let mut roots = None;
     let mut found = false;
     let mut run_seen = false;
@@ -594,8 +631,15 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
         for target in p["targets"].as_array().into_iter().flatten() {
             let name = target["name"].as_str().unwrap_or_default();
             let (named, aggregate) = match target["kind"][0].as_str() {
-                Some("lib" | "rlib") => {
-                    library = true;
+                Some("lib" | "rlib" | "dylib" | "cdylib" | "staticlib") => {
+                    // Cargo builds FFI-only libraries by default, but skips them
+                    // for an explicit binary. A linkable crate type may come last.
+                    library = (defaults && !running)
+                        || target["kind"].as_array().is_some_and(|kinds| {
+                            kinds
+                                .iter()
+                                .any(|kind| matches!(kind.as_str(), Some("lib" | "rlib" | "dylib")))
+                        });
                     continue;
                 }
                 Some("bin") if default_run.is_some_and(|chosen| chosen != name) => continue,
@@ -607,17 +651,23 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
                 continue;
             }
             if !running && (resolved.is_some() || !named) {
-                let qualified = target["required-features"]
+                // Another workspace member can activate even an unqualified
+                // feature via a dependency on this package.
+                let need_graph = target["required-features"]
                     .as_array()
                     .is_some_and(|features| {
-                        features
-                            .iter()
-                            .any(|f| f.as_str().is_some_and(|s| s.contains('/')))
+                        (multiple && !features.is_empty())
+                            || features
+                                .iter()
+                                .any(|f| f.as_str().is_some_and(|s| s.contains('/')))
                     });
-                if resolved.is_none() && qualified && roots.is_none() {
+                if resolved.is_none() && need_graph && roots.is_none() {
+                    if !possible() {
+                        return Ok(false);
+                    }
                     roots = Some(build_roots(flags)?);
                 }
-                let selected = match resolved.as_ref().or(roots.as_ref().filter(|_| qualified)) {
+                let selected = match resolved.as_ref().or(roots.as_ref().filter(|_| need_graph)) {
                     Some(units) => units.iter().any(|unit| {
                         unit["pkg_id"] == p["id"]
                             && unit["target"]["kind"] == target["kind"]
@@ -638,9 +688,13 @@ fn classify_bare(flags: &[String], data: &serde_json::Value, mixed: &mut bool) -
                 }
                 run_seen = true;
             }
-            if !target["src_path"]
-                .as_str()
-                .is_some_and(|s| bare_file(Path::new(s), build_script))
+            // Library examples can have #![no_main] without an executable entry.
+            if target["crate_types"]
+                .as_array()
+                .is_some_and(|types| !types.iter().any(|kind| kind == "bin"))
+                || !target["src_path"]
+                    .as_str()
+                    .is_some_and(|s| bare_file(Path::new(s), build_script))
             {
                 hosted = true;
                 continue;
@@ -1773,8 +1827,7 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
     let mut mixed = false;
     let bare = automatic
         && !cross
-        && !testing
-        && matches!(action, "build" | "run" | "watch")
+        && matches!(action, "build" | "run" | "watch" | "test" | "bench")
         && bare_project(flags, &configs, &mut probe, &mut mixed)?;
     let clif = requested == "cranelift" || (automatic && (!bare || mixed));
     let only = clif_only(clif)?
