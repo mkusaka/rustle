@@ -1,4 +1,4 @@
-"""Cross-call Windows SIMD argument slots using independent LLVM controls."""
+"""Cross-call Windows and SysV SIMD argument slots using independent LLVM controls."""
 from pathlib import Path
 import runpy
 import subprocess
@@ -12,13 +12,14 @@ SEND, READ, SRC, STOP, STACK = 0x10000, 0x20000, 0x30000, 0x40000, 0x5fff8
 BITS = 0xfff80000aabbccdd7faabbcc12345678
 
 
-def fixture(abi):
+def fixture(abi, sysv=False):
     src = ["#![feature(repr_simd,abi_vectorcall)]", h["SOURCE"].decode()]
     cases = []
-    for ty, lanes, width in (("f32", 0, 4), ("f64", 0, 8),
-                             ("u8", 1, 1), ("u32", 1, 4), ("f32", 1, 4), ("u8", 2, 2),
-                             ("u16", 2, 4), ("f32", 2, 8), ("u32", 2, 8), ("u16", 4, 8),
-                             ("u8", 16, 16), ("f32", 4, 16), ("f64", 2, 16), ("u64", 2, 16)):
+    regular = (("f32", 0, 4), ("f64", 0, 8),
+               ("u8", 1, 1), ("u32", 1, 4), ("f32", 1, 4), ("u8", 2, 2),
+               ("u16", 2, 4), ("f32", 2, 8), ("u32", 2, 8), ("u16", 4, 8),
+               ("u8", 16, 16), ("f32", 4, 16), ("f64", 2, 16), ("u64", 2, 16))
+    for ty, lanes, width in (() if sysv else regular):
         # Zero lanes here denotes an ordinary scalar float.
         vector = f"V{ty}_{lanes}" if lanes else ty
         if lanes:
@@ -39,7 +40,7 @@ def fixture(abi):
             xmm = abi == "vectorcall" and not one_int and index < 6
             suffix = f"@@{index*8 + max(8, width)}" if abi == "vectorcall" else ""
             cases.append((key, width, result, index if xmm or lanes > 1 else None, xmm, suffix))
-    # The Windows x64 LLVM backend splits narrow, odd integer vectors.
+    # LLVM splits narrow, odd integer vectors on both x86-64 ABIs.
     # Store the return to memory to compare the independent lanes, including
     # the third result register and hidden result-pointer paths.
     for ty, lanes, width in (("u8", 3, 3), ("u16", 3, 6), ("u8", 5, 5),
@@ -71,11 +72,14 @@ def fixture(abi):
 """)
             xmm = lanes < (6 if abi == "vectorcall" else 4)
             suffix = "@@16" if abi == "vectorcall" else ""
-            cases.append((key, 8, x86.UC_X86_REG_XMM0, lanes if xmm else None, xmm, suffix))
+            if sysv and abi in ("C", "sysv64"):
+                cases.append((key, 8, x86.UC_X86_REG_XMM0, 0, True, suffix))
+            else:
+                cases.append((key, 8, x86.UC_X86_REG_XMM0, lanes if xmm else None, xmm, suffix))
     return "\n".join(src).encode(), cases
 
 
-def execute(caller, callee, width, result, index, xmm):
+def execute(caller, callee, width, result, index, xmm, sysv=False):
     cpu = Uc(UC_ARCH_X86, UC_MODE_64)
     cpu.mem_map(SEND, 0x60000 - SEND)
     cpu.mem_write(SEND, bytes(caller))
@@ -83,17 +87,19 @@ def execute(caller, callee, width, result, index, xmm):
     cpu.mem_write(SRC, BITS.to_bytes(16, "little"))
     cpu.mem_write(STACK, STOP.to_bytes(8, "little"))
     cpu.reg_write(x86.UC_X86_REG_RSP, STACK)
-    cpu.reg_write(x86.UC_X86_REG_RCX, READ)
-    cpu.reg_write(x86.UC_X86_REG_RDX, SRC)
-    if result is None:
-        cpu.reg_write(x86.UC_X86_REG_R8, SRC + 32)
-    # Both Windows conventions preserve these registers. In particular
-    # vectorcall cannot use SysV's RSI/RDI or XMM6..15 clobber set.
+    args = ("RDI", "RSI", "RDX") if sysv else ("RCX", "RDX", "R8")
+    for name, value in zip(args, (READ, SRC, SRC + 32)):
+        cpu.reg_write(getattr(x86, "UC_X86_REG_" + name), value)
+    saved = ("RBX", "RBP", "R12", "R13", "R14", "R15")
+    if not sysv:
+        saved += ("RSI", "RDI")
     nonvolatile = {
         getattr(x86, "UC_X86_REG_" + name): BITS & ((1 << 64) - 1)
-        for name in ("RBX", "RBP", "RSI", "RDI", "R12", "R13", "R14", "R15")
+        for name in saved
     }
-    nonvolatile.update({x86.UC_X86_REG_XMM0 + i: BITS ^ i for i in range(6, 16)})
+    if not sysv:
+        # Native Windows vectorcall also preserves XMM6..15.
+        nonvolatile.update({x86.UC_X86_REG_XMM0 + i: BITS ^ i for i in range(6, 16)})
     for reg, bits in nonvolatile.items():
         cpu.reg_write(reg, bits ^ reg)
     cpu.emu_start(SEND, READ, count=256)
@@ -124,16 +130,21 @@ def execute(caller, callee, width, result, index, xmm):
 def main(compiler, plugin):
     root = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
     objdump, = (root / "lib/rustlib").glob("*/bin/llvm-objdump")
-    for target in ("x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu", "x86_64-pc-windows-gnullvm"):
-        for abi in ("vectorcall", "C", "win64"):
-            source, cases = fixture(abi)
+    for target in ("x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu", "x86_64-pc-windows-gnullvm",
+                   "x86_64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-unknown-freebsd"):
+        sysv = "windows" not in target
+        abis = ("vectorcall", "C", "win64")
+        if sysv:
+            abis = ("C", "sysv64", "win64", "vectorcall") if "linux" in target else ("C", "sysv64")
+        for abi in abis:
+            source, cases = fixture(abi, sysv)
             stock = h["compile_code"](compiler, objdump, target, "llvm", source)
             rustle = h["compile_code"](compiler, objdump, target, plugin, source)
             for label, sender, receiver in (("control", stock, stock), ("receive", stock, rustle),
                                             ("send", rustle, stock)):
                 for key, width, result, index, xmm, suffix in cases:
                     actual = execute(sender["send_" + key], receiver["read_" + key + suffix],
-                                     width, result, index, xmm)
+                                     width, result, index, xmm, sysv)
                     expected = BITS & ((1 << (width * 8)) - 1)
                     if actual != expected:
                         raise AssertionError((target, abi, label, key, hex(actual), hex(expected)))

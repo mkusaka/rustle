@@ -377,7 +377,7 @@ fn check_driver_flags<'a>(
     let mut code_model = "small";
     let mut tls_model = "global-dynamic";
     let mut offload = false;
-    let mut autodiff = false;
+    let mut autodiff = Vec::new();
     for (i, arg) in flags.iter().enumerate() {
         if arg == "--g"
             || arg.strip_prefix('-').is_some_and(|s| {
@@ -486,13 +486,7 @@ fn check_driver_flags<'a>(
         // rustc accepts y/n as well as yes/no. Only coverage has a legacy
         // numeric disable spelling. A PGO path named "off" is still a path.
         let disabled = matches!(setting, "n" | "no" | "off" | "false");
-        if key == "autodiff"
-            && !autodiff
-            && has("(rustle-autodiff-forward-v1)")
-            && (setting == "Enable"
-                || (matches!(setting, "Enable,NoTT" | "NoTT,Enable")
-                    && has("(rustle-autodiff-nott-v1)")))
-        {
+        if key == "autodiff" && has("(rustle-autodiff-forward-v1)") {
             let prefix = arg.strip_suffix(value).unwrap_or(arg);
             let switch = if prefix.is_empty() {
                 flags[i - 1].as_str()
@@ -500,7 +494,7 @@ fn check_driver_flags<'a>(
                 prefix
             };
             if switch.ends_with('Z') || switch == "--Z=" {
-                autodiff = true;
+                autodiff.extend(setting.split(','));
                 continue;
             }
         }
@@ -633,6 +627,22 @@ fn check_driver_flags<'a>(
         }
         if abort && value == "panic=unwind" {
             return Err("Cranelift abort mode conflicts with panic=unwind".into());
+        }
+    }
+    if !autodiff.is_empty() {
+        // rustc accumulates separate options as well as comma lists.
+        autodiff.sort_unstable();
+        let no_tt = has("(rustle-autodiff-nott-v1)");
+        let no_post = has("(rustle-autodiff-nopostopt-v1)");
+        let supported = match autodiff.as_slice() {
+            ["Enable"] => true,
+            ["Enable", "NoTT"] => no_tt,
+            ["Enable", "NoPostopt"] => no_post,
+            ["Enable", "NoPostopt", "NoTT"] => no_tt && no_post,
+            _ => false,
+        };
+        if !supported {
+            return Err("Cranelift does not support this `autodiff` configuration".into());
         }
     }
     if address
@@ -1005,6 +1015,26 @@ mod tests {
             let flags = [format!("-Zautodiff={options}")];
             assert_eq!(super::check_flags(&flags, false, &current).is_ok(), ok);
             assert!(super::check_flags(&flags, false, base).is_err());
+        }
+    }
+
+    #[test]
+    fn autodiff_postopt_modifier_tracks_all_occurrences() {
+        let older =
+            "Cranelift version: test (rustle-autodiff-forward-v1) (rustle-autodiff-nott-v1)";
+        let current = format!("{older} (rustle-autodiff-nopostopt-v1)");
+        for (opts, ok) in [
+            ("Enable,NoPostopt", true),
+            ("Enable NoPostopt", true),
+            ("NoTT,NoPostopt Enable", true),
+            ("NoPostopt", false),
+            ("NoPostopt Enable,NoPostopt", false),
+            ("Enable,NoTT NoPostopt,Enable", false),
+            ("Enable,NoPostopt,PrintSteps", false),
+        ] {
+            let flags: Vec<_> = opts.split(' ').map(|s| format!("-Zautodiff={s}")).collect();
+            assert_eq!(super::check_flags(&flags, false, &current).is_ok(), ok);
+            assert!(super::check_flags(&flags, false, older).is_err());
         }
     }
 

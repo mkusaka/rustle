@@ -79,10 +79,10 @@ def option(args, name):
     return next(option_values(args, name), None)
 
 
-def bindeps(flags):
-    # Artifact manifests also require this permission for metadata --no-deps.
-    return any(re.fullmatch(r"-[qvr]*Z=?bindeps", arg) or
-               (re.fullmatch(r"-[qvr]*Z", arg) and flags[i + 1:i + 2] == ["bindeps"])
+def manifest_opt_in(flags, name):
+    # Cargo also parses manifests for metadata --no-deps.
+    return any(re.fullmatch(r"-[qvr]*Z=?" + re.escape(name), arg) or
+               (re.fullmatch(r"-[qvr]*Z", arg) and flags[i + 1:i + 2] == [name])
                for i, arg in enumerate(flags))
 
 
@@ -350,7 +350,7 @@ def check_clif_flags(flags, env, *, rustdoc=False):
     code_model = "small"
     tls_model = "global-dynamic"
     offload = False
-    autodiff = False
+    autodiff = []
     obj = assembly = producer = False
     for i, flag in enumerate(flags):
         if flag == "--g" or re.match(r"^-[hgOVv]*g", flag):
@@ -403,14 +403,10 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                     "link-self-contained", "llvm-args")
                 or "-fuse-ld=" in value or "--ld-path=" in value):
             raise Error("conflicting backend or linker in Cranelift flags")
-        if (key == "autodiff" and not autodiff
-                and "(rustle-autodiff-forward-v1)" in markers
-                and (setting == "Enable"
-                     or (setting in ("Enable,NoTT", "NoTT,Enable")
-                         and "(rustle-autodiff-nott-v1)" in markers))):
+        if key == "autodiff" and "(rustle-autodiff-forward-v1)" in markers:
             switch = flag.removesuffix(value) or flags[i - 1]
             if switch.endswith("Z") or switch == "--Z=":
-                autodiff = True
+                autodiff.extend(setting.split(","))
                 continue
         # rustc accumulates repeated modes. Accept exactly one.
         if key == "offload" and not offload:
@@ -487,6 +483,15 @@ def check_clif_flags(flags, env, *, rustdoc=False):
             raise Error(f"Cranelift does not support `{key}`. Remove this flag or select a compatible backend")
         if value == "panic=unwind" and env.get("RUSTLE_CLIF_PANIC") == "abort":
             raise Error("Cranelift abort mode conflicts with panic=unwind")
+    if autodiff:
+        allowed = {"Enable"}
+        if "(rustle-autodiff-nott-v1)" in markers:
+            allowed.add("NoTT")
+        if "(rustle-autodiff-nopostopt-v1)" in markers:
+            allowed.add("NoPostopt")
+        if ("Enable" not in autodiff or not set(autodiff) <= allowed
+                or len(set(autodiff)) != len(autodiff)):
+            raise Error("Cranelift does not support this `autodiff` configuration")
     # Each model can be overridden independently by a later argument.
     if address and (not external_runtime or pre_link != ["-Wl,--push-state,--no-as-needed,-l:libasan.so,--pop-state"]):
         raise Error("Cranelift does not support address checks without explicit system libasan linkage")
@@ -1420,7 +1425,7 @@ def plan(command, args, env, watch_inputs=None):
         # Metadata lacks --target-dir. Let Cargo resolve whether build-dir
         # follows that override or has its own value in the config file.
         probe = dict(env, CARGO_TARGET_DIR=target_dir) if target_dir else env
-        unstable = ["-Zbindeps"] if bindeps(flags) else []
+        unstable = ["-Z" + name for name in ("bindeps", "script") if manifest_opt_in(flags, name)]
         if install_dir:
             probe = probe.copy()
             for key in ("CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):

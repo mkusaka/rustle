@@ -46,10 +46,22 @@ path.write_text(source.replace(anchor, """        sym::autodiff if rustle_autodi
 """ + anchor) + """
 mod autodiff;
 
-// MIR lowering never emits Enzyme type-tree metadata. NoTT requests
-// precisely that behavior and cannot enable AD on its own.
+// Rustle has neither Enzyme type trees nor a separate post-AD LLVM
+// optimizer. Each modifier may occur once alongside Enable, whether
+// rustc parsed one comma list or several -Zautodiff options.
 pub(crate) fn rustle_autodiff_enabled(flags: &[rustc_session::config::AutoDiff]) -> bool {
-    use rustc_session::config::AutoDiff::{Enable, NoTT};
-    matches!(flags, [Enable] | [Enable, NoTT] | [NoTT, Enable])
+    use rustc_session::config::AutoDiff::{Enable, NoPostopt, NoTT};
+    let (mut enabled, mut no_postopt, mut no_tt) = (false, false, false);
+    for flag in flags {
+        let seen = match flag {
+            Enable => &mut enabled,
+            NoPostopt => &mut no_postopt,
+            NoTT => &mut no_tt,
+            _ => return false,
+        };
+        if *seen { return false; }
+        *seen = true;
+    }
+    enabled
 }
 """)

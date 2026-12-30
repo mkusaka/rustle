@@ -49,7 +49,7 @@ pub(crate) fn rustle_tail_exits(fx: &mut FunctionCx<'_, '_, '_>) {
     }
     let sig = &fx.bcx.func.signature;
     let bytes = rustle_tail_stack(sig).unwrap();
-    let sret = matches!(fx.fn_abi.ret.mode, PassMode::Indirect { .. });
+    let sret = fx.fn_abi.ret.get_abi_return(fx.tcx).0.is_some();
     let mut params = sig.returns.clone();
     if sret {
         params.push(AbiParam::new(types::I64));
@@ -186,8 +186,8 @@ fn rustle_tail_transfer<'tcx>(
     let mut values = Vec::new();
     let mut copies = Vec::new();
     let mut vector_slots = Vec::new();
-    let sret = matches!(fn_abi.ret.mode, PassMode::Indirect { .. });
-    if sret != matches!(fx.fn_abi.ret.mode, PassMode::Indirect { .. }) {
+    let sret = fn_abi.ret.get_abi_return(fx.tcx).0.is_some();
+    if sret != fx.fn_abi.ret.get_abi_return(fx.tcx).0.is_some() {
         fx.tcx
             .dcx()
             .span_fatal(source_info.span, "incompatible tail-call result slot");

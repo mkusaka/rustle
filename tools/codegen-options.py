@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 
 path = Path(sys.argv[1]) / "src/lib.rs"
-text = path.read_text().replace("Cranelift version: {}", "Cranelift version: {} (rustle-lsan-v1) (rustle-offload-test-v1) (rustle-offload-elf-v1) (rustle-autodiff-forward-v1) (rustle-autodiff-nott-v1) (rustle-autodiff-reverse-v1) (rustle-remark-v1) (rustle-xray-entry-v1) (rustle-xray-filter-v1) (rustle-xray-exit-v1) (rustle-xray-skip-entry-v1) (rustle-xray-select-v1) (rustle-xray-mcount-v1) (rustle-xray-thunk-v1)")
+text = path.read_text().replace("Cranelift version: {}", "Cranelift version: {} (rustle-lsan-v1) (rustle-offload-test-v1) (rustle-offload-elf-v1) (rustle-autodiff-forward-v1) (rustle-autodiff-nott-v1) (rustle-autodiff-nopostopt-v1) (rustle-autodiff-reverse-v1) (rustle-remark-v1) (rustle-xray-entry-v1) (rustle-xray-filter-v1) (rustle-xray-exit-v1) (rustle-xray-skip-entry-v1) (rustle-xray-select-v1) (rustle-xray-mcount-v1) (rustle-xray-thunk-v1)")
 anchor = "        // Set `config` if not already set."
 if text.count(anchor) != 1:
     raise SystemExit("Cranelift backend init changed")

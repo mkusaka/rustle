@@ -1857,9 +1857,13 @@ with tempfile.TemporaryDirectory() as directory:
                 artifact = Path(directory) / ("type_tree.o" if case == library else "type_tree")
                 artifact.unlink(missing_ok=True)
                 flags = ["--emit=obj"] if case == library else ordinary
+                modes = {
+                    "nott-flag/test.rs": [enable + ",NoTT"],
+                    "memcpy-typetree/memcpy.rs": [enable, "-Zautodiff=NoPostopt"],
+                    library: [enable + ",NoPostopt"],
+                }.get(case, [enable])
                 built = subprocess.run([compiler, f"-Zcodegen-backend={backend}", "--edition=2021",
-                                        "--crate-name=type_tree",
-                                        enable + ",NoTT" if case == "nott-flag/test.rs" else enable,
+                                        "--crate-name=type_tree", *modes,
                                         "-Copt-level=" + opt,
                                         *flags, "-o", artifact.name, "-"], cwd=directory,
                                        input=(upstream / case).read_bytes(), env=env, capture_output=True, timeout=60)
@@ -1911,8 +1915,8 @@ with tempfile.TemporaryDirectory() as directory:
                     or "internal compiler error" in result.stderr):
                 raise SystemExit(f"Unexpected {name} lowering at level {opt}")
 
-    # The NoTT option suppresses Enzyme-specific metadata. Cranelift
-    # computes the same derivatives without building any type trees.
+    # NoTT suppresses Enzyme type trees. NoPostopt disables the extra
+    # LLVM pass pipeline. Neither is needed for the direct MIR derivative.
     example = HEADER + """
 #[autodiff_reverse(df, Duplicated, Active)]
 fn f(x: &f64) -> f64 { x * x }
@@ -1922,15 +1926,22 @@ fn main() {
     assert_eq!(g, 13.);
 }
 """
-    for opt, setting in (("0", "Enable,NoTT"), ("3", "NoTT,Enable")):
-        exe = Path(directory) / f"no-tree-{opt}"
-        result = subprocess.run([*cmd, "-Zautodiff=" + setting, "-Copt-level=" + opt,
+    for opt, settings in (
+        ("0", ["Enable,NoTT"]),
+        ("3", ["NoTT,Enable"]),
+        ("0", ["Enable", "NoPostopt"]),
+        ("3", ["NoPostopt,NoTT,Enable"]),
+    ):
+        exe = Path(directory) / f"modifiers-{opt}"
+        exe.unlink(missing_ok=True)
+        flags = ["-Zautodiff=" + value for value in settings]
+        result = subprocess.run([*cmd, *flags, "-Copt-level=" + opt,
                                  "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
                                  "-o", exe.name, "-"], cwd=directory, env=env,
                                 text=True, input=example, capture_output=True, timeout=60)
         if result.returncode or subprocess.run([exe], cwd=directory, env=env,
                                                capture_output=True, timeout=15).returncode:
-            raise SystemExit(f"Unexpected NoTT derivative for {setting}")
+            raise SystemExit(f"Unexpected derivative for {settings}")
 
     failures = 0
     for source, flags, diagnostic in (
@@ -1954,6 +1965,8 @@ fn main() {
         ("fn main() {}", [enable, enable], "-Zautodiff is not supported"),
         ("fn main() {}", ["-Zautodiff=NoTT"], "-Zautodiff is not supported"),
         ("fn main() {}", [enable + ",NoTT,NoTT"], "-Zautodiff is not supported"),
+        ("fn main() {}", ["-Zautodiff=NoPostopt"], "-Zautodiff is not supported"),
+        ("fn main() {}", [enable + ",NoPostopt", "-Zautodiff=NoPostopt"], "-Zautodiff is not supported"),
         ("fn main() {}", [enable + ",PrintSteps"], "-Zautodiff is not supported"),
         ("fn main() {}", ["-Zautodiff-post-passes=sroa"], "-Zautodiff-post-passes is not supported"),
     ):

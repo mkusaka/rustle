@@ -226,9 +226,9 @@ fn query_cargo() -> Result<Command> {
     Ok(Command::new(cargo))
 }
 
-// Artifact manifests require the same explicit opt-in even for metadata
-// --no-deps. Keep unrelated -Z options on the actual build command.
-fn bindeps(flags: &[String]) -> bool {
+// Cargo parses manifests even for metadata --no-deps. Pass only the
+// opt-ins needed for that parser, leaving other -Z options on the build.
+fn manifest_opt_in(flags: &[String], name: &str) -> bool {
     flags.iter().enumerate().any(|(i, arg)| {
         let Some(value) = arg
             .strip_prefix('-')
@@ -237,9 +237,8 @@ fn bindeps(flags: &[String]) -> bool {
             return false;
         };
         match value {
-            "" => flags.get(i + 1).is_some_and(|s| s == "bindeps"),
-            "bindeps" | "=bindeps" => true,
-            _ => false,
+            "" => flags.get(i + 1).is_some_and(|s| s == name),
+            _ => value.strip_prefix('=').unwrap_or(value) == name,
         }
     })
 }
@@ -247,8 +246,10 @@ fn bindeps(flags: &[String]) -> bool {
 fn metadata(manifest: &Path, configs: &[&str], flags: &[String]) -> Result<serde_json::Value> {
     let mut cmd = query_cargo()?;
     cmd.arg("metadata");
-    if bindeps(flags) {
-        cmd.arg("-Zbindeps");
+    for name in ["bindeps", "script"] {
+        if manifest_opt_in(flags, name) {
+            cmd.arg(format!("-Z{name}"));
+        }
     }
     // Metadata does not accept --target-dir. Mirror its precedence so Cargo
     // can distinguish a default build directory from an explicit equal path.
@@ -857,7 +858,11 @@ fn base_dir(
         return Ok(None);
     }
     let target_dir = target_directory(flags)?;
-    let metadata_required = env::var_os("CARGO_BUILD_BUILD_DIR").is_some()
+    let manifest = project_manifest(flags)?;
+    // Single-file packages use Cargo's per-script cache. Cargo also
+    // accepts the script opt-in from the environment or configuration.
+    let metadata_required = manifest.extension().is_some_and(|ext| ext == "rs")
+        || env::var_os("CARGO_BUILD_BUILD_DIR").is_some()
         || configs.iter().any(|value| inline_config::directory(value))
         || clif && (configured || env::var_os("CARGO_BUILD_TARGET_DIR").is_some());
     if !metadata_required {
@@ -871,7 +876,6 @@ fn base_dir(
             return Ok(None);
         }
     }
-    let manifest = project_manifest(flags)?;
     if !manifest.is_file() {
         return Ok(None);
     }
@@ -1841,8 +1845,12 @@ mod tests {
 
     #[test]
     fn artifact_manifest_opt_in() {
-        let enabled =
-            |args: &[&str]| super::bindeps(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let enabled = |args: &[&str]| {
+            super::manifest_opt_in(
+                &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                "bindeps",
+            )
+        };
         for args in [&["-Z", "bindeps"][..], &["-Z=bindeps"], &["-vZbindeps"]] {
             assert!(enabled(args));
         }
@@ -1850,6 +1858,7 @@ mod tests {
             &["-Z", "other", "bindeps"][..],
             &["-pZbindeps"],
             &["-Zbindeps=no"],
+            &["-Zscript"],
         ] {
             assert!(!enabled(args));
         }

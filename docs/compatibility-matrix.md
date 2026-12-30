@@ -457,7 +457,7 @@ are checked by classification without comparing payloads.
 These checks cover result bits only. Floating-point and saturation status
 flags remain unverified.
 
-### Windows x64 SIMD arguments
+### x86-64 SIMD arguments
 
 `python3 tools/test-win64-simd.py "$root/bin/rustc" "$plugin"` compares
 MSVC, GNU and GNU-LLVM objects under Unicorn. The harness passes 12 vector
@@ -468,6 +468,10 @@ across 2,286 calls between compilers and 1,143 LLVM controls. The additional
 six integer vector shapes have three, five, six or seven lanes. Checks
 include returns in three registers, hidden result pointers and a trailing
 double argument. Vectors larger than 16 bytes need separate coverage.
+
+The same harness exercises the six additional shapes on Linux, Darwin
+and FreeBSD. C and sysv64 calls run on all three, plus win64 and
+vectorcall on Linux. These add 464 mixed calls and 232 LLVM controls.
 
 ### Windows x64 frame recovery
 

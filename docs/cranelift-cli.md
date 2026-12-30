@@ -288,6 +288,10 @@ For a nightly Cargo workspace using artifact dependencies, pass
 `cargo rustle test -Zbindeps --workspace`. Rustle forwards the explicit
 opt-in to Cargo's metadata queries as well as the test command.
 
+For a single-file package, use `cargo rustle run -Zscript -m tool.rs`
+or `cargo rustle test -Zscript -m tool.rs`. Cargo supplies the script's
+cache directories, even when the file sits inside another workspace.
+
 For final artifacts Cargo uses `--target-dir`, then `CARGO_TARGET_DIR`,
 then `--config build.target-dir=...`, `CARGO_BUILD_TARGET_DIR`, and config
 files in that order.
@@ -497,9 +501,12 @@ other options such as `--list` it supports.
 
 On GNU/Linux x86-64, a staged backend advertising
 `(rustle-autodiff-forward-v1)` accepts one `-Zautodiff=Enable`. A backend
-also advertising `(rustle-autodiff-nott-v1)` accepts `Enable,NoTT` and
-`NoTT,Enable` in that same option. Both preserve the MIR derivative and
-omit Enzyme type-tree metadata. `NoTT` alone does not enable AD. Use
+advertising `(rustle-autodiff-nott-v1)` also accepts `NoTT` to omit
+Enzyme type trees. With `(rustle-autodiff-nopostopt-v1)`, `NoPostopt`
+disables a separate post-AD LLVM optimization pipeline. Rustle emits
+neither type trees nor that pipeline. Normal Cranelift optimization
+still follows `-Copt-level`. Each modifier may occur once, either in
+a comma list with `Enable` or as a separate `-Zautodiff` option. Use
 `cargo rustle rustc --bin myapp -- -Zautodiff=Enable` on the pinned nightly.
 For example, this computes the primal value and the directional derivative
 with seed 2 using Cranelift operations directly.

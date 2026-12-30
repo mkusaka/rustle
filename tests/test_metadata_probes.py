@@ -49,8 +49,12 @@ exec cargo "$PIN" "$@"
             with self.subTest(args=args):
                 probe, = self.probes("build", *args)
                 self.assertIn("-Zbindeps", probe)
-        probe, = self.probes("run", "--", "-Zbindeps")
+        probe, = self.probes("build", "-Zscript", "-Zbindeps")
+        self.assertIn("-Zscript", probe)
+        self.assertIn("-Zbindeps", probe)
+        probe, = self.probes("run", "--", "-Zbindeps", "-Zscript")
         self.assertNotIn("-Zbindeps", probe)
+        self.assertNotIn("-Zscript", probe)
 
     def test_unsupported_target_stops_before_metadata(self):
         result = subprocess.run([CLI, "rustle", "build", "--target=unsupported"],

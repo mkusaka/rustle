@@ -147,7 +147,7 @@ fn rustle_stack_fixes<'tcx>(
             }
         }
     }
-    let mut gp = usize::from(matches!(abi.ret.mode, PassMode::Indirect { .. }));
+    let mut gp = usize::from(abi.ret.get_abi_return(tcx).0.is_some());
     let mut index = gp;
     let mut fp = 0;
     let mut stack = 0u64;

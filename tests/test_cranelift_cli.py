@@ -17,11 +17,11 @@ from test_hosted import ROOT, PLUGIN, CLI, NIGHTLY
 
 class WorkspaceSelection(unittest.TestCase):
     def test_artifact_manifest_opt_in(self):
-        enabled = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["bindeps"]
+        enabled = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["manifest_opt_in"]
         for args in (["-Z", "bindeps"], ["-Z=bindeps"], ["-vZbindeps"]):
-            self.assertTrue(enabled(args))
+            self.assertTrue(enabled(args, "bindeps"))
         for args in (["-Z", "other", "bindeps"], ["-pZbindeps"], ["-Zbindeps=no"]):
-            self.assertFalse(enabled(args))
+            self.assertFalse(enabled(args, "bindeps"))
 
     def test_short_manifest_selection(self):
         cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
@@ -1548,6 +1548,24 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                                 "expected missing proc_macro from incomplete sysroot")
                 self.invoke("build", RUSTLE_PYTHON=item)
 
+    def test_script_manifest_selection_and_cache(self):
+        self.require_clif()
+        script = ('---\n[package]\nedition="2021"\n---\n'
+                  'fn main() { println!("standalone"); }\n#[test] fn script_passes() {}\n')
+        (self.root / "direct.rs").write_text(script)
+        (self.root / "src/nested.rs").write_text(script)
+        (self.root / "src/main.rs").write_text('compile_error!("wrong package");')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_PYTHON=item, CARGO_HOME=str(self.root / "cache"))
+                result = self.invoke("run", "-m", "direct.rs", CARGO_UNSTABLE_SCRIPT="true", **env)
+                self.assertEqual(result.stdout.strip(), "standalone")
+                self.assertFalse((self.root / "target").exists())
+                tests = self.invoke("test", "-Z", "script", "--manifest-path", "src/nested.rs", **env)
+                self.assertTrue("script_passes ... ok" in tests.stdout)
+                missing = self.invoke("test", "-m", "src/nested.rs", "--", "-Zscript", ok=False, **env)
+                self.assertTrue("requires `-Zscript`" in missing.stderr)
+
     def test_workspace_artifact_dependency(self):
         self.require_clif()
         (self.root / "Cargo.toml").write_text('[workspace]\nmembers=["app","tool"]\nresolver="2"\n')
@@ -2129,6 +2147,13 @@ fn unwind() { panic!("expected"); }
                 ("(rustle-autodiff-forward-v1) (rustle-autodiff-nott-v1)", ["-Zautodiff=Enable,NoTT"], True),
                 ("(rustle-autodiff-forward-v1) (rustle-autodiff-nott-v1)", ["-Z", "autodiff=NoTT,Enable"], True),
                 ("(rustle-autodiff-forward-v1) (rustle-autodiff-nott-v1)", ["-Zautodiff=NoTT"], False),
+                ("(rustle-autodiff-forward-v1)", ["-Zautodiff=Enable,NoPostopt"], False),
+                ("(rustle-autodiff-forward-v1) (rustle-autodiff-nopostopt-v1)",
+                 ["-Zautodiff=Enable,NoPostopt"], True),
+                ("(rustle-autodiff-forward-v1) (rustle-autodiff-nopostopt-v1)",
+                 ["-Zautodiff=Enable", "-Zautodiff=NoPostopt"], True),
+                ("(rustle-autodiff-forward-v1) (rustle-autodiff-nopostopt-v1)",
+                 ["-Zautodiff=NoPostopt", "-Zautodiff=NoPostopt,Enable"], False),
                 ("(rustle-autodiff-forward-v1)", ["-Zautodiff=Enable,PrintSteps"], False),
                 ("(rustle-autodiff-forward-v1)", ["-Zautodiff-post-passes=sroa"], False),
                 ("(rustle-autodiff-forward-v1)", ["-Cautodiff=Enable"], False),
