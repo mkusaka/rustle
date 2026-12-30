@@ -1,4 +1,4 @@
-"""Lower GNU/Linux and Android emulated TLS descriptors and accesses before CLIF selection."""
+"""Lower emulated TLS descriptors and accesses before CLIF selection."""
 from pathlib import Path
 import sys
 

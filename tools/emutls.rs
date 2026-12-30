@@ -2,7 +2,10 @@
 // targets. The third belongs to the runtime and must stay writable.
 pub(crate) fn rustle_emutls_target(triple: &str) -> bool {
     matches!(triple, "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu"
-        | "x86_64-linux-android" | "aarch64-linux-android" | "riscv64-linux-android")
+        | "x86_64-linux-android" | "aarch64-linux-android" | "riscv64-linux-android"
+        | "x86_64-unknown-linux-ohos" | "aarch64-unknown-linux-ohos"
+        | "x86_64-unknown-openbsd" | "aarch64-unknown-openbsd" | "riscv64gc-unknown-openbsd"
+        | "x86_64-pc-cygwin")
 }
 
 pub(crate) fn rustle_emutls(tcx: TyCtxt<'_>) -> bool {

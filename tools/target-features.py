@@ -135,7 +135,7 @@ replace(anchor, anchor + """
         if !crate::constant::rustle_emutls_target(&triple)
             && sess.opts.unstable_opts.tls_model == Some(rustc_target::spec::TlsModel::Emulated)
         {
-            sess.dcx().fatal("Rustle emulated TLS requires x86-64 or AArch64 GNU/Linux or 64-bit Android");
+            sess.dcx().fatal("Rustle emulated TLS is unavailable for this target");
         }
 """)
 replace('    flags_builder.set("is_pic", if jit { "false" } else { "true" }).unwrap();', """

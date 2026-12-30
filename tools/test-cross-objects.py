@@ -91,17 +91,27 @@ check("x86_64-apple-darwin", ("mach64", "0700000103000000", 1))
 zero_base = matrix["SOURCE"] + b"""
 #[lang="drop_glue"] unsafe fn drop_glue<T: PointeeSized>(_: &mut T) {}
 """
-# Android defaults to compiler-rt emutls. Check the public descriptor ABI
+# These targets default to emutls. Check the public descriptor ABI
 # and its template relocation without requiring a target sysroot or NDK.
-for arch, machine in (("x86_64", 62), ("aarch64", 183), ("riscv64", 243)):
-    target = arch + "-linux-android"
-    obj = check(target, ("elf", 2, 1, 0, 0, machine, 5 if machine == 243 else 0),
-                source=b"#![feature(thread_local)]\n" + zero_base + b"""
+emutls_source = b"#![feature(thread_local)]\n" + zero_base + b"""
 #[thread_local] #[unsafe(no_mangle)] pub static mut SAVED: u64 = 7;
 unsafe extern "C" { #[thread_local] static mut FOREIGN: u64; }
 #[unsafe(no_mangle)] pub extern "C" fn local() -> *mut u64 { &raw mut SAVED }
 #[unsafe(no_mangle)] pub extern "C" fn imported() -> *mut u64 { &raw mut FOREIGN }
-""")
+"""
+obj = check("x86_64-pc-cygwin", ("coff", "6486"), source=emutls_source)
+assert b"_tls_index" not in obj
+for symbol in (b"__emutls_v.FOREIGN", b"__emutls_v.SAVED", b"__emutls_get_address"):
+    assert symbol + b"\0" in obj, symbol
+
+for target, machine, abi in (
+    ("x86_64-linux-android", 62, 0), ("aarch64-linux-android", 183, 0), ("riscv64-linux-android", 243, 0),
+    ("x86_64-unknown-linux-ohos", 62, 0), ("aarch64-unknown-linux-ohos", 183, 0),
+    ("x86_64-unknown-openbsd", 62, 12), ("aarch64-unknown-openbsd", 183, 12),
+    ("riscv64gc-unknown-openbsd", 243, 12),
+):
+    obj = check(target, ("elf", 2, 1, abi, 0, machine, 5 if machine == 243 else 0),
+                source=emutls_source)
     shoff, = struct.unpack_from("<Q", obj, 40)
     stride, count = struct.unpack_from("<HH", obj, 58)
     headers = [struct.unpack_from("<IIQQQQIIQQ", obj, shoff + i * stride) for i in range(count)]
@@ -120,6 +130,33 @@ unsafe extern "C" { #[thread_local] static mut FOREIGN: u64; }
     assert any(struct.unpack_from("<Q", obj, at)[0] == offset + 24
                for s in headers if s[1] == 4 and s[7] == section
                for at in range(s[4], s[4] + s[5], s[9])), target
+
+# A consumer may reference the import cell from a static Rust archive.
+# Validate the COFF address relocation, not just the symbol spelling.
+for target, machine, addr64 in (("x86_64-pc-windows-msvc", "6486", 1),
+                                ("x86_64-pc-windows-gnu", "6486", 1),
+                                ("aarch64-pc-windows-msvc", "64aa", 14)):
+    source = zero_base + b"""
+#[unsafe(no_mangle)] pub static mut SAVED: u64 = 7;
+"""
+    obj = check(target, ("coff", machine), source=source)
+    symtab, count = struct.unpack_from("<II", obj, 8)
+    strings = symtab + 18 * count
+    symbols = {}
+    index = 0
+    while index < count:
+        name, value, section, _, kind, aux = struct.unpack_from("<8sIhHBB", obj, symtab + index * 18)
+        if name[:4] == bytes(4):
+            at = strings + int.from_bytes(name[4:], "little")
+            name = obj[at:].split(b"\0", 1)[0]
+        symbols[name.rstrip(b"\0")] = index, value, section, kind
+        index += 1 + aux
+    _, value, section, kind = symbols[b"__imp_SAVED"]
+    assert kind == 2 and section > 0, target
+    at = 20 + 40 * (section - 1)
+    relocs, _, count = struct.unpack_from("<IIH", obj, at + 24)
+    assert any(struct.unpack_from("<IIH", obj, relocs + i * 10)
+               == (value, symbols[b"SAVED"][0], addr64) for i in range(count)), target
 
 for target, machine in (("x86_64-pc-windows-msvc", "6486"), ("aarch64-pc-windows-msvc", "64aa"),
                         ("x86_64-unknown-uefi", "6486")):

@@ -98,6 +98,7 @@ change("constant.rs", "        data.define(bytes.into_boxed_slice());", """
         // COFF has no uninitialized TLS section. The Windows loader
         // copies template bytes, including all-zero initializers.
         let coff_tls = module.isa().triple().binary_format == target_lexicon::BinaryFormat::Coff
+            && !rustle_emutls(tcx)
             && matches!(todo_item, TodoItem::Static(id) if tcx.is_thread_local_static(id));
         if coff_tls && section_name.is_some_and(|name| {
             let name = name.as_str();
