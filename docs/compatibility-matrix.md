@@ -402,6 +402,20 @@ each. Unicorn 2.1.4 cannot execute the five LLVM controls using I8MM.
 Without QEMU or binutils, the script lists those skipped forms and checks
 1,536 LLVM results. All candidate functions run under Unicorn.
 
+Run `python3 tools/test-aarch64-table.py "$root/bin/rustc" "$plugin"`
+to check TBL and TBX with one through four tables. Each backend executes
+all 256 byte indices on both vector lengths, including 4,096 result bytes
+and guard checks for short stores.
+
+### Windows x64 SIMD arguments
+
+`python3 tools/test-win64-simd.py "$root/bin/rustc" "$plugin"` compares
+MSVC, GNU and GNU-LLVM objects under Unicorn. The harness passes 12 vector
+shapes in six argument positions through C and explicit win64 functions.
+It checks pointer placement, alignment and payload bits across 864 calls
+between compilers and 432 LLVM controls. These probes cover arguments up
+to 16 bytes. They do not establish Windows vectorcall compatibility.
+
 ### Windows x64 frame recovery
 
 `python3 tools/test-win64-frame.py "$root/bin/rustc" "$plugin"` links

@@ -17,7 +17,11 @@ enum VectorArg {
 }
 
 fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<VectorCall> {
-    let win64 = abi.conv == CanonAbi::X86(X86Call::Win64)
+    // Native Windows C and explicit win64 both pass vectors through
+    // pointers, even below 128 bits where CLIF would use XMM registers.
+    let native = tcx.sess.target.arch == Arch::X86_64
+        && tcx.sess.target.is_like_windows && tcx.sess.target.pointer_width == 64;
+    let win64 = (abi.conv == CanonAbi::X86(X86Call::Win64) || (native && abi.conv == CanonAbi::C))
         && (adapted_register(&abi.ret)
             || abi.args.iter().any(|arg| {
                 matches!(arg.mode, PassMode::Direct(_))
@@ -26,7 +30,11 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
     if !win64 && abi.conv != CanonAbi::X86(X86Call::Vectorcall) {
         return None;
     }
-    if tcx.sess.target.arch != Arch::X86_64
+    if native && win64 {
+        if adapted_register(&abi.ret) || abi.args.iter().any(adapted_register) {
+            tcx.dcx().fatal("wide SIMD by-value ABI requires SysV AMD64");
+        }
+    } else if tcx.sess.target.arch != Arch::X86_64
         || tcx.sess.target.os != rustc_target::spec::Os::Linux
         || tcx.sess.target.pointer_width != 64
     {

@@ -415,3 +415,45 @@ cases += "        " + "\n        | ".join(names) + """ => {
 
 """
 arm.write_text(text[:start] + cases + text[end:])
+
+text = arm.read_text()
+start = text.index('        // FIXME generalize vector types\n        "llvm.aarch64.neon.tbl1.v8i8"')
+end = text.index('        "llvm.aarch64.neon.sshl.v8i8"', start)
+names = [f'"llvm.aarch64.neon.{op}{tables}.v{n}i8"'
+         for op in ("tbl", "tbx") for tables in range(1, 5) for n in (8, 16)]
+cases = "        " + "\n        | ".join(names) + """ => {
+            let op = intrinsic.split('.').nth(3).unwrap();
+            let extend = op.starts_with("tbx");
+            let banks = usize::from(op.as_bytes()[3] - b'0');
+            if args.len() != banks + 1 + usize::from(extend) {
+                crate::intrinsics::bug_on_incorrect_arg_count(intrinsic);
+            }
+            let mut operands = args.iter().map(|arg| codegen_operand(fx, &arg.node));
+            let fallback = extend.then(|| operands.next().unwrap());
+            let idx = operands.next_back().unwrap();
+            let tables: Vec<_> = operands.collect();
+            let (count, ty) = ret.layout().ty.simd_size_and_type(fx.tcx);
+            let layout = fx.layout_of(ty);
+            let mask = fx.bcx.ins().iconst(types::I8, 15);
+            for i in 0..count {
+                let index = idx.value_lane(fx, i).load_scalar(fx);
+                // Limit the address before loading any table. Out-of-range
+                // indices select zero (TBL) or the original lane (TBX).
+                let offset = fx.bcx.ins().band(index, mask);
+                let bank = fx.bcx.ins().ushr_imm_u(index, 4);
+                let mut result = if let Some(v) = fallback {
+                    v.value_lane(fx, i).load_scalar(fx)
+                } else {
+                    fx.bcx.ins().iconst(types::I8, 0)
+                };
+                for (j, table) in tables.iter().enumerate() {
+                    let byte = table.value_lane_dyn(fx, offset).load_scalar(fx);
+                    let active = fx.bcx.ins().icmp_imm_u(IntCC::Equal, bank, j as i64);
+                    result = fx.bcx.ins().select(active, byte, result);
+                }
+                ret.place_lane(fx, i).write_cvalue(fx, CValue::by_val(result, layout));
+            }
+        }
+
+"""
+arm.write_text(text[:start] + cases + text[end:])
