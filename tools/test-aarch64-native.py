@@ -3,6 +3,7 @@ from collections import Counter
 import os
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -40,7 +41,17 @@ def main(compiler, plugin):
 
     with tempfile.TemporaryDirectory() as directory:
         binary = Path(directory) / "probe"
+        patches = runpy.run_path(str(tools / "stage-build-std.py"))
+        root = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
+        outline = Path(directory) / "outline.rs"
+        shutil.copyfile(root / "lib/rustlib/src/rust/library" / patches["OUTLINE"], outline)
+        patches["patch_outline"](outline)
+        stress = Path(directory) / "contention.rs"
+        shutil.copyfile(tools / "test-atomic-contention.rs", stress)
         for level in ("0", "3"):
+            compile(stress, level, "--cfg", "outline_probe", "-o", binary)
+            inspect(binary, arm)
+            subprocess.run([*runner, binary], check=True, timeout=60, cwd=directory)
             for panic in ("abort", "unwind"):
                 compile("test-cross-personality.rs", level, "--crate-type=lib", "--emit=obj",
                         "-Cpanic=" + panic, "-o", "check.o")
@@ -56,7 +67,7 @@ def main(compiler, plugin):
                 compile(source, level, "-Cpanic=unwind", "-o", binary)
                 inspect(binary, arm)
                 subprocess.run([*runner, binary], check=True, timeout=60, cwd=directory)
-        print("Linux ARM64 verified 8 objects and 17 executions " +
+        print("Linux ARM64 verified 8 objects and 19 executions " +
               ("under QEMU" if runner else "on the native host"))
 
 

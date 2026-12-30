@@ -97,16 +97,18 @@ fi
 CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; printf '%s' "${target_flags[*]}")
 export CARGO_ENCODED_RUSTFLAGS
 # Give Cargo a separate workspace, retaining read-only access to rust-src.
-# Only the staged copy of core needs a source change.
+# Patch private copies of core and compiler-builtins only.
 python3 - "$src" "$tmp/library" "$repo/tools/stage-build-std.py" <<'STAGE'
 from pathlib import Path
+import runpy
 import shutil
 import sys
 
+patches = runpy.run_path(sys.argv[3])
 src, dst = map(Path, sys.argv[1:3])
 unit = Path("core/src/cmp/bytewise.rs")
 def stage(path, out):
-    if Path(path).relative_to(src) == unit or Path(path).name in ("Cargo.toml", "Cargo.lock"):
+    if Path(path).relative_to(src) in (unit, patches["OUTLINE"]) or Path(path).name in ("Cargo.toml", "Cargo.lock"):
         shutil.copyfile(path, out)
     else:
         Path(out).symlink_to(path)
@@ -118,8 +120,8 @@ shutil.copytree(src, dst, copy_function=stage, ignore=lambda path, names: ["vend
 simd = Path("portable-simd/crates/core_simd/src/vendor/x86.rs")
 if not (dst / simd).is_file() or not (dst / simd).samefile(src / simd):
     raise SystemExit("Missing staged core_simd x86 vendor module")
-import runpy
-runpy.run_path(sys.argv[3])["patch_unit"](dst / unit)
+patches["patch_unit"](dst / unit)
+patches["patch_outline"](dst / patches["OUTLINE"])
 STAGE
 cd "$tmp/library"
 # Optimizing the proc_macro bridge takes several minutes on debug Cranelift.

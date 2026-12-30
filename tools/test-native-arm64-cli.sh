@@ -14,10 +14,16 @@ cargo +"$nightly" test --locked --manifest-path "$repo/crates/cli/Cargo.toml"
 export RUSTLE_ROOT="$repo" RUSTLE_CLIF_BACKEND="$plugin" RUSTLE_TRACE=1
 export RUSTLE_BACKEND="$repo/crates/backend/target/debug/librustc_codegen_rustle.so"
 export CARGO="$root/bin/cargo" RUSTUP_TOOLCHAIN="$nightly"
-unset RUSTLE_ENGINE RUSTLE_MIR_ADAPTER RUSTLE_CLIF_ONLY
+unset RUSTLE_ENGINE RUSTLE_MIR_ADAPTER RUSTLE_CLIF_ONLY RUSTLE_HOSTED RUSTLE_MODE
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
+# Direct users must not be able to select the x86-only backend.
+if RUSTLE_CLIF_ONLY=0 "$root/bin/rustc" "-Zcodegen-backend=$RUSTLE_BACKEND" -vV >direct 2>&1; then
+    echo "ARM64 accepted standalone code generation" >&2
+    exit 1
+fi
+grep -Fq 'Linux ARM64 hosts require Cranelift-only mode' direct
 mkdir src
 cat > Cargo.toml <<'TOML'
 [package]
@@ -50,6 +56,8 @@ for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py
     grep -Fxq "aarch64 42" stdout
     grep -Fq '"backend":"cranelift"' log
     grep -Fq '"llvm_items":0' log
+    grep -Fq '"rattle_functions":0' log
+    grep -Eq '"cranelift_items":[1-9]' log
     "$cli" rustle test --offline --target aarch64-unknown-linux-gnu >stdout
     test "$(grep -Fc '1 passed; 0 failed' stdout)" -eq 2
 done

@@ -185,8 +185,13 @@ store-exclusive pair. The linked test runs both compilers' code with
 Unicorn, including a carry into the upper word and successful and failed
 compare-exchange operations. The Linux execution suite also checks all 16,384
 updates from four threads mixing fetch-add and compare-exchange at both
-optimization levels. This checks for torn reads and lost updates without
-proving every ordering guarantee. Use an AArch64 GNU linker name so the
+optimization levels. It runs both Rustle's inline operations and the
+staged compiler-builtins CAS16 fallback. On a mismatch the fallback uses
+STXP to validate the observed pair and retries if another writer intervened.
+The patch is confined to the private source copies for the rebuilt sysroot
+and portable Cargo build-std. The nightly runtime is unchanged. The test
+checks for torn reads and lost updates without proving every ordering
+guarantee. Use an AArch64 GNU linker name so the
 backend selects the matching assembler. The test uses rlibs to include
 the separate assembly object.
 

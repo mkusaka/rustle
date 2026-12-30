@@ -5,7 +5,8 @@ import tempfile
 import tomllib
 import unittest
 
-stage = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/stage-build-std.py"))["stage"]
+patches = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/stage-build-std.py"))
+stage = patches["stage"]
 
 
 class BuildStd(unittest.TestCase):
@@ -20,6 +21,11 @@ class BuildStd(unittest.TestCase):
         (self.host / self.unit).parent.mkdir(parents=True)
         (self.host / self.unit).write_text(
             "is_bytewise_comparable!(bool, char, super::Ordering, crate::ascii::Char);\n")
+        self.outline = self.library / patches["OUTLINE"]
+        (self.host / self.outline).parent.mkdir(parents=True)
+        (self.host / self.outline).write_text('\n'.join(' ' * 28 + line for line in (
+            '"b.ne 2f",', '"cbnz w15, 1b",', '"2:",', 'inlateout("x0") expected_lo,',
+        )))
         (source / "Cargo.toml").write_text(
             '[workspace]\n[patch.crates-io]\nwindows-sys = { path = "windows-sys" }\n[profile.dev]\n')
         (source / "Cargo.lock").write_text('''[[package]]
@@ -43,6 +49,9 @@ source = "registry"
         marker = "is_bytewise_comparable!(());"
         self.assertNotIn(marker, (self.host / self.unit).read_text())
         self.assertEqual((self.sysroot / self.unit).read_text().count(marker), 1)
+        store = "stxp w15, x0, x1, [x4]"
+        self.assertNotIn(store, (self.host / self.outline).read_text())
+        self.assertEqual((self.sysroot / self.outline).read_text().count(store), 1)
         self.assertNotIn("example", (self.host / self.library / "Cargo.toml").read_text())
         staged = (self.sysroot / self.library / "Cargo.toml").read_text()
         self.assertEqual(tomllib.loads(staged)["patch"]["crates-io"], {

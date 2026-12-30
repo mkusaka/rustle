@@ -48,6 +48,9 @@ expect_bootstrap_error 2 "$seed" 'Expected RUSTLE_REBUILD_HOST_STD=0 or 1'
     mkdir -p "$host/bin" "$src"/{sysroot,vendor,core/src/cmp,portable-simd/crates/core_simd/src/vendor}
     touch "$src/sysroot/Cargo.toml" "$src/portable-simd/crates/core_simd/src/vendor/x86.rs"
     echo 'is_bytewise_comparable!(bool, char, super::Ordering, crate::ascii::Char);' >"$src/core/src/cmp/bytewise.rs"
+    mkdir -p "$src/compiler-builtins/compiler-builtins/src"
+    cp "$seed/lib/rustlib/src/rust/library/compiler-builtins/compiler-builtins/src/aarch64_outline_atomics.rs" \
+        "$src/compiler-builtins/compiler-builtins/src/"
     cat >"$host/bin/rustc" <<'SH'
 #!/usr/bin/env bash
 if [[ $1 == --print ]]; then dirname "$(dirname "$0")"; else echo 'Cranelift version: probe'; fi

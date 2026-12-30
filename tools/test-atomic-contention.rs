@@ -1,6 +1,32 @@
 // A successful update advances both halves together. Every observed pair
 // must be a complete value from the modification order.
 #![feature(integer_atomics)]
+#![cfg_attr(outline_probe, feature(macro_metavar_expr_concat))]
+
+// Exercise the staged compiler-builtins fallback even on CPUs with LSE.
+// Keep the symbols Rust-mangled to avoid replacing system runtime helpers.
+#[cfg(outline_probe)]
+macro_rules! intrinsics {
+    ($item:item) => {
+        $item
+    };
+}
+#[cfg(outline_probe)]
+#[allow(dead_code, binary_asm_labels)]
+mod outline;
+
+#[cfg(outline_probe)]
+fn cas(value: &AtomicU128, old: u128) -> Result<u128, u128> {
+    // SAFETY: AtomicU128 provides a live, aligned, writable 16-byte location.
+    let seen = unsafe { outline::__aarch64_cas16_acq_rel(old, old + STEP, value.as_ptr()) };
+    if seen == old { Ok(seen) } else { Err(seen) }
+}
+
+#[cfg(not(outline_probe))]
+fn cas(value: &AtomicU128, old: u128) -> Result<u128, u128> {
+    value.compare_exchange_weak(old, old + STEP, AcqRel, Acquire)
+}
+
 use std::sync::{
     Barrier,
     atomic::{AtomicU128, Ordering::*},
@@ -34,8 +60,7 @@ fn main() {
                             let mut old = value.load(Acquire);
                             loop {
                                 check(old);
-                                match value.compare_exchange_weak(old, old + STEP, AcqRel, Acquire)
-                                {
+                                match cas(value, old) {
                                     Ok(n) => break n,
                                     Err(n) => old = n,
                                 }

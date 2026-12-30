@@ -9,7 +9,8 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGET = "x86_64-unknown-linux-gnu"
+ARM_HOST = os.uname().machine == "aarch64"
+TARGET = "aarch64-unknown-linux-gnu" if ARM_HOST else "x86_64-unknown-linux-gnu"
 
 
 def environment(host, product, prebuilt):
@@ -20,10 +21,13 @@ def environment(host, product, prebuilt):
     env.update(
         RUSTLE_ROOT=str(ROOT), RUSTLE_ENGINE="cranelift", RUSTLE_TRACE="1",
         RUSTLE_BACKEND=str(product / "librustc_codegen_rustle.so"),
-        RUSTLE_MIR_ADAPTER=str(ROOT / "target/tools/rustle-mir-adapter"),
         PATH=os.pathsep.join((str(product), str(host / "bin"), env["PATH"])),
         LD_LIBRARY_PATH=os.pathsep.join(map(str, [host / "lib", host / "lib/rustlib" / TARGET / "lib"])),
         CARGO_INCREMENTAL="1", CARGO_PROFILE_DEV_DEBUG="0")
+    if ARM_HOST:
+        env["RUSTLE_CLIF_ONLY"] = "1"
+    else:
+        env["RUSTLE_MIR_ADAPTER"] = str(ROOT / "target/tools/rustle-mir-adapter")
     if not prebuilt:
         env["RUSTLE_SYSROOT"] = str(product / "sysroot")
     if shutil.which("cargo-rustle", path=env["PATH"]) != str(product / "cargo-rustle"):
@@ -50,10 +54,14 @@ def run(cargo, root, env, step, changed, expected):
               if line.startswith("rustle: {")]
     if any(t["backend"] != "cranelift" or t["llvm"] or t["llvm_items"] for t in traces):
         raise SystemExit(f"{step} unexpected code generator")
-    if step == "cold" and (not any(t["rattle_functions"] for t in traces)
-                           or not any(t["cranelift_items"] for t in traces)
-                           or "rustle-clif: host" not in result.stderr):
-        raise SystemExit("Missing host, Quick or Cranelift observations")
+    quick = any(t["rattle_functions"] for t in traces)
+    if ARM_HOST and quick:
+        raise SystemExit(f"{step} ARM64 build used Quick")
+    if step == "cold":
+        if not ARM_HOST and not quick:
+            raise SystemExit("Missing Quick observations")
+        if not any(t["cranelift_items"] for t in traces) or "rustle-clif: host" not in result.stderr:
+            raise SystemExit("Missing host or Cranelift observations")
     exe = artifacts["app"]["executable"]
     app = subprocess.run([exe], cwd=root, env=env, text=True, capture_output=True, timeout=20)
     if app.returncode or app.stdout.strip() != str(expected):

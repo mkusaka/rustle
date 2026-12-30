@@ -11,10 +11,12 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-environment = runpy.run_path(str(ROOT / "tools/check-portable-edits.py"))["environment"]
+edits = runpy.run_path(str(ROOT / "tools/check-portable-edits.py"))
+environment = edits["environment"]
+ARM_HOST = edits["ARM_HOST"]
 
 
-def check_profile_watch(host, product, *, late=False):
+def check_test_watch(host, product, *, late=False):
     # Once configured, only the profile in the normally ignored Cargo output
     # tree changes. Exercise warm discovery and adding the first config.
     with tempfile.TemporaryDirectory() as tmp:
@@ -26,21 +28,25 @@ def check_profile_watch(host, product, *, late=False):
             '[profile.training]\ninherits="dev"\nincremental=false\ndebug=0\n')
         (project / "member/Cargo.toml").write_text(
             '[package]\nname="sample_check"\nversion="0.1.0"\nedition="2024"\n')
-        (project / "member/src/lib.rs").write_text(
+        source = project / "member/src/lib.rs"
+        source.write_text(
             '#[test]\nfn check(){assert_eq!(std::hint::black_box(7), 7);}\n')
-        profile = project / "target/samples input.prof"
-        profile.parent.mkdir()
-        valid = "choose:2001:10\n 2: 2000\n 4.0: 1\n"
-        profile.write_text(valid)
         env = environment(host, product, False)
-        (project / ".cargo").mkdir()
-        config = project / ".cargo/config.toml"
-        contents = ("[target.'cfg(unix)']\nrustflags=" +
-                    json.dumps(["-C", f"profile-sample-use={profile}"]) + "\n")
-        if late:
-            env["CARGO_HOME"] = str(root / "cargo-home")
-        else:
-            config.write_text(contents)
+        # Native sample profiles currently require x86-64. On ARM64,
+        # exercise a real libtest failure and recovery instead.
+        if not ARM_HOST:
+            profile = project / "target/samples input.prof"
+            profile.parent.mkdir()
+            valid = "choose:2001:10\n 2: 2000\n 4.0: 1\n"
+            profile.write_text(valid)
+            (project / ".cargo").mkdir()
+            config = project / ".cargo/config.toml"
+            contents = ("[target.'cfg(unix)']\nrustflags=" +
+                        json.dumps(["-C", f"profile-sample-use={profile}"]) + "\n")
+            if late:
+                env["CARGO_HOME"] = str(root / "cargo-home")
+            else:
+                config.write_text(contents)
         env.update(CARGO_INCREMENTAL="0", LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(root / "loader"))
         cargo = host / "bin/cargo"
         subprocess.run([cargo, "generate-lockfile", "--offline"], cwd=project, env=env,
@@ -63,20 +69,28 @@ def check_profile_watch(host, product, *, late=False):
                     if events.count(f"cargo test exit status: {status}") >= count:
                         return events
                     time.sleep(0.05)
-                raise SystemExit(f"Missing workspace sample watch status {status}")
+                raise SystemExit(f"Missing workspace test watch status {status}")
 
             try:
                 expect(0)
-                if late:
-                    config.write_text(contents)
+                if ARM_HOST:
+                    original = source.read_text()
+                    source.write_text(original.replace("black_box(7)", "black_box(8)"))
+                    if "test result: FAILED" not in expect(101):
+                        raise SystemExit("Missing failed ARM64 libtest")
+                    source.write_text(original)
                     expect(0, count=2)
-                staged = profile.with_suffix(".tmp")
-                staged.write_text(valid.replace("4.0:", "4.1:"))
-                stamp = time.time() + 2
-                os.utime(staged, (stamp, stamp))
-                staged.replace(profile)
-                if "Invalid sample text profile" not in expect(101):
-                    raise SystemExit("Failed to revalidate workspace sample profile")
+                else:
+                    if late:
+                        config.write_text(contents)
+                        expect(0, count=2)
+                    staged = profile.with_suffix(".tmp")
+                    staged.write_text(valid.replace("4.0:", "4.1:"))
+                    stamp = time.time() + 2
+                    os.utime(staged, (stamp, stamp))
+                    staged.replace(profile)
+                    if "Invalid sample text profile" not in expect(101):
+                        raise SystemExit("Failed to revalidate workspace sample profile")
             finally:
                 if watch.poll() is None:
                     os.killpg(watch.pid, signal.SIGTERM)
@@ -102,8 +116,11 @@ def check(host, product):
         log = root / "events"
         env = environment(host, product, False)
         links = root / "links"
-        env.update(RUSTLE_RESIDENT="1", RUSTLE_MODE="daemon", RUSTLE_SOCKET=str(root / "ipc/d"),
-                   RUSTLE_LINK_TRACE=str(links), CARGO_INCREMENTAL="0", LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(root / "loader"))
+        resident = env.get("RUSTLE_CLIF_ONLY") != "1"
+        env.update(CARGO_INCREMENTAL="0", LD_DEBUG="libs", LD_DEBUG_OUTPUT=str(root / "loader"))
+        if resident:
+            env.update(RUSTLE_RESIDENT="1", RUSTLE_MODE="daemon", RUSTLE_SOCKET=str(root / "ipc/d"),
+                       RUSTLE_LINK_TRACE=str(links))
         subprocess.run([host / "bin/cargo", "generate-lockfile", "--offline"],
                        cwd=project, env=env, check=True, capture_output=True, timeout=60)
         with log.open("w") as out:
@@ -127,7 +144,7 @@ def check(host, product):
                 source.write_text(program.replace("^ 3", "^ 1"))
                 wait_for("watch result 40 9")
                 source.write_text('compile_error!("bad watch edit");')
-                wait_for("resident compiler status 1")
+                wait_for("resident compiler status 1" if resident else "bad watch edit")
                 wait_for("cargo run exit status: 101")
                 # Stage outside the workspace so only the rename wakes the watcher.
                 staged = root / "main.rs"
@@ -152,23 +169,31 @@ def check(host, product):
                 if watch.poll() is None:
                     os.killpg(watch.pid, signal.SIGTERM)
                 watch.wait(timeout=15)
-                subprocess.run([ROOT / "bin/rustle-driver", "daemon", "stop"], env=env,
-                               capture_output=True, timeout=15)
+                if resident:
+                    subprocess.run([ROOT / "bin/rustle-driver", "daemon", "stop"], env=env,
+                                   capture_output=True, timeout=15)
 
-        if events.count("watch result ") != 5 or events.count("resident compiler status 0") < 5:
-            raise SystemExit("Stale execution or missing resident build")
-        leaves = [json.loads(line.split(": ", 1)[1]) for line in events.splitlines()
-                  if line.startswith("rustle-leaves: ")]
-        if {"sent": 1, "reused": 1} not in leaves:
-            raise SystemExit("Missing changed-body transfer")
-        links_seen = [json.loads(line) for line in links.read_text().splitlines()]
-        if not any(e["hit"] and e["changed"] == 1 for e in links_seen):
-            raise SystemExit("Missing incremental ELF update: " + str(links_seen))
+        if events.count("watch result ") != 5:
+            raise SystemExit("Stale watch execution")
+        if resident:
+            if events.count("resident compiler status 0") < 5:
+                raise SystemExit("Stale execution or missing resident build")
+            leaves = [json.loads(line.split(": ", 1)[1]) for line in events.splitlines()
+                      if line.startswith("rustle-leaves: ")]
+            if {"sent": 1, "reused": 1} not in leaves:
+                raise SystemExit("Missing changed-body transfer")
+            links_seen = [json.loads(line) for line in links.read_text().splitlines()]
+            if not any(e["hit"] and e["changed"] == 1 for e in links_seen):
+                raise SystemExit("Missing incremental ELF update: " + str(links_seen))
         rows = [json.loads(line[8:]) for line in events.splitlines() if line.startswith("rustle: {")]
         if len(rows) < 2 or any(r["backend"] != "cranelift" or r["llvm"] or r["llvm_items"] for r in rows):
             raise SystemExit("Unexpected codegen trace")
         runpy.run_path(str(ROOT / "tools/verify-cranelift.py"))["audit_loader"](root, strict=True)
-        print("Resident watch recovered from a bad edit without loading LLVM")
+        if not resident and (any(r["rattle_functions"] for r in rows)
+                             or not any(r["cranelift_items"] for r in rows)):
+            raise SystemExit("Expected Cranelift-only watch codegen")
+        mode = "Resident" if resident else "Cranelift-only"
+        print(f"{mode} watch recovered from a bad edit without loading LLVM")
 
 
 if __name__ == "__main__":
@@ -177,5 +202,6 @@ if __name__ == "__main__":
     parser.add_argument("--portable", type=Path, default=ROOT / "target/portable")
     args = parser.parse_args()
     check(args.host.resolve(strict=True), args.portable.resolve(strict=True))
-    check_profile_watch(args.host.resolve(strict=True), args.portable.resolve(strict=True))
-    check_profile_watch(args.host.resolve(strict=True), args.portable.resolve(strict=True), late=True)
+    check_test_watch(args.host.resolve(strict=True), args.portable.resolve(strict=True))
+    if not ARM_HOST:
+        check_test_watch(args.host.resolve(strict=True), args.portable.resolve(strict=True), late=True)

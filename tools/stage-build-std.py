@@ -33,6 +33,28 @@ def patched_manifest(source):
     return staged
 
 
+OUTLINE = Path("compiler-builtins/compiler-builtins/src/aarch64_outline_atomics.rs")
+
+
+def patch_outline(source):
+    # An unsuccessful CAS still has to return an atomic snapshot. Before
+    # FEAT_LSE2, a pair load by itself need not be single-copy atomic.
+    text = source.read_text()
+    prefix = " " * 28
+    anchor = prefix + ('\n' + prefix).join((
+        '"cbnz w15, 1b",', '"2:",', 'inlateout("x0") expected_lo,',
+    ))
+    if text.count(anchor) != 1 or text.count('"b.ne 2f",') != 1:
+        raise SystemExit("Unexpected AArch64 CAS16 fallback")
+    replacement = prefix + ('\n' + prefix).join((
+        '"cbnz w15, 1b",', '"b 3f",', '"2:",',
+        '// Validate both halves on mismatch before returning the old value.',
+        '"stxp w15, x0, x1, [x4]",', '"cbnz w15, 1b",', '"3:",',
+        'inlateout("x0") expected_lo,',
+    ))
+    source.write_text(text.replace(anchor, replacement))
+
+
 def patch_unit(source):
     text = source.read_text()
     marker = "is_bytewise_comparable!(bool, char, super::Ordering, crate::ascii::Char);"
@@ -52,6 +74,7 @@ def stage(host, sysroot):
     output = sysroot / relative
     staged = patched_manifest(source)
     shutil.copytree(source, output)
+    patch_outline(output / OUTLINE)
     patch_unit(output / "core/src/cmp/bytewise.rs")
     (output / "Cargo.toml").write_text(staged)
 
