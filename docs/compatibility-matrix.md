@@ -720,6 +720,10 @@ double-precision additions. It runs both backends at optimization levels
 0 and 3 with generic and explicit register operands. The same runner
 executes [assembly unwind checks](../tools/test-asm-unwind.rs) for
 returning and non-returning calls, panic payloads and cleanup.
+It also executes `clz` in a function with `#[target_feature(enable = "zbb")]`
+and in `global_asm!` with either `-Ctarget-feature=+zbb` or
+`-Ctarget-cpu=sifive-p550`. GNU as receives the enabled extensions.
+A function-specific extension is scoped to its assembly template.
 
 On RV64GC GNU/Linux, ordinary C and Rust functions can transfer control
 with `become` when the caller and callee have identical lowered signatures
@@ -994,6 +998,19 @@ Run `python3 tools/test-aarch64-table.py "$root/bin/rustc" "$plugin"`
 to check TBL and TBX with one through four tables. Each backend executes
 all 256 byte indices on both vector lengths, including 4,096 result bytes
 and guard checks for short stores.
+
+### AArch64 NEON floating-point operations
+
+Run `python3 tools/test-aarch64-neon-fp.py "$root/bin/rustc" "$plugin"`
+with the GNU cross linker and QEMU. The test compares 82 public
+`core::arch::aarch64` intrinsics on 512 input pairs at optimization
+levels 0 and 3. It compares the output bits directly, including NaN
+payloads and signed zero. Both compilers run on the same CPU model
+because reciprocal and square-root estimates can vary across CPUs.
+
+The wrapper loads each scalar or vector at its declared width and
+executes the corresponding Arm instruction. The four-lane f32 sum
+uses two pairwise additions to preserve the order of rounding.
 
 ### AArch64 NEON structured loads and stores
 

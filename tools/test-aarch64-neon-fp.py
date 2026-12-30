@@ -1,0 +1,93 @@
+"""Compare Arm NEON intrinsics bit for bit with the pinned LLVM backend."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def cases():
+    for ty, scalar in (("f32", "s"), ("f64", "d")):
+        for q in ("", "q"):
+            for op in ("max", "min", "maxnm", "minnm", "mulx", "recps", "rsqrts"):
+                yield f"v{op}{q}_{ty}", 2
+            for op in ("recpe", "rsqrte"):
+                yield f"v{op}{q}_{ty}", 1
+            if q or ty == "f32":
+                for op in ("add", "min", "max", "minnm", "maxnm"):
+                    yield f"vp{op}{q}_{ty}", 2
+                    yield f"v{op}v{q}_{ty}", 1
+        for op in ("mulx", "recps", "rsqrts", "recpe", "rsqrte", "recpx"):
+            yield f"v{op}{scalar}_{ty}", 2 if op in ("mulx", "recps", "rsqrts") else 1
+    for op in ("recpe", "rsqrte"):
+        for q in ("", "q"):
+            yield f"v{op}{q}_u32", 1
+
+
+def fixture(names):
+    # Copy only the low bytes required by each operand, even for scalar
+    # variants. Every result occupies a zero-padded 16-byte record.
+    source = r"""
+use std::arch::aarch64::*;
+use std::io::Write;
+unsafe fn read<T:Copy>(x: &u128) -> T {
+    assert!(size_of::<T>() <= 16);
+    unsafe { std::ptr::read_unaligned(std::ptr::from_ref(x).cast()) }
+}
+fn emit<T:Copy>(out: &mut Vec<u8>, x: T) {
+    assert!(size_of::<T>() <= 16);
+    let mut record = [0u8;16];
+    unsafe { std::ptr::copy_nonoverlapping(std::ptr::from_ref(&x).cast(),record.as_mut_ptr(),size_of::<T>()); }
+    out.extend_from_slice(&record);
+}
+fn main() {
+    let edge = [0u64, 1, 0x8000000080000000, 0x7f800000ff800000, 0x7fc123457fa12345,
+                0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000123,
+                0x7ff0000000000123, 0x8000000000000000, 0x3f800000bf800000, 0x3ff0000000000000];
+    let mut out = vec![];
+    let mut seed = 4129u128;
+    for i in 0..512 {
+        let mut next = |k: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            if i < edge.len()*edge.len() { seed << 64 | u128::from(edge[k%edge.len()]) } else { seed }
+        };
+        let x = std::hint::black_box(next(i));
+        let y = std::hint::black_box(next(i/edge.len()));
+        unsafe {
+"""
+    for name, arity in names:
+        source += f"emit(&mut out, {name}(read(&x){',read(&y)' if arity == 2 else ''}));\n"
+    return source + "}} std::io::stdout().write_all(&out).unwrap(); }"
+
+
+def main(compiler, plugin):
+    names = list(cases())
+    native = os.uname().machine == "aarch64"
+    prefix = os.environ.get("QEMU_AARCH64_LD_PREFIX", os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu"))
+    runner = [] if native else ["qemu-aarch64", "-L", prefix]
+    linker = "gcc" if native else "aarch64-linux-gnu-gcc"
+    with tempfile.TemporaryDirectory() as folder:
+        source = Path(folder) / "neon.rs"
+        source.write_text(fixture(names))
+        for level in (0, 3):
+            outputs = []
+            for backend in ("llvm", plugin):
+                command = [compiler, "--target=aarch64-unknown-linux-gnu", "--edition=2024",
+                           f"-Clinker={linker}", "-Clink-arg=-fuse-ld=bfd", f"-Copt-level={level}",
+                           f"-Zcodegen-backend={backend}", source, "-o", "neon"]
+                subprocess.run(command, cwd=folder, check=True, timeout=300)
+                outputs.append(subprocess.check_output([*runner, "./neon"], cwd=folder, timeout=120))
+            expected, actual = outputs
+            if len(expected) != 512 * len(names) * 16 or len(expected) != len(actual):
+                raise SystemExit("Unexpected NEON output size")
+            if expected != actual:
+                offset = next(i for i, pair in enumerate(zip(expected, actual)) if pair[0] != pair[1])
+                row, column = divmod(offset // 16, len(names))
+                start = offset & ~15
+                raise SystemExit(f"O{level} {names[column][0]} input {row}: "
+                                 f"{expected[start:start+16].hex()} != {actual[start:start+16].hex()}")
+            print(f"O{level} {len(names)} NEON operations, 512 input pairs passed")
+
+
+if __name__ == "__main__":
+    main(*(Path(arg).resolve(strict=True) for arg in sys.argv[1:]))

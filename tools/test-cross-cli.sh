@@ -81,6 +81,12 @@ RUST
 for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py"; do
     args=(--offline --target "$target" --config "target.$target.linker='$arch-linux-gnu-gcc'")
     "$cli" rustle check "${args[@]}" --all-targets
+    "$cli" rustle rustc "${args[@]}" --lib -- -Clinker="$arch-linux-gnu-gcc"
+    if "$cli" rustle rustc "${args[@]}" --lib -- -Clinker=gcc 2>wrong-linker; then
+        echo "unexpected host linker accepted for $target" >&2
+        exit 1
+    fi
+    grep -Fq 'conflicting backend or linker' wrong-linker
     "$cli" rustle build "${args[@]}"
     "$cli" rustle run "${args[@]}" >stdout 2>run-log || { cat run-log >&2; exit 1; }
     grep -Fxq "$host $arch 1023" stdout
@@ -92,7 +98,9 @@ for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py
         "$cli" rustle run "${args[@]}" --config "target.$target.runner=$setting" >stdout
         grep -Fxq "$host $arch 1023" stdout
     )
-    "$cli" rustle test "${args[@]}" >stdout
+    # The doctest child inherits the cross target from rustdoc.
+    RUSTDOCFLAGS="-Zunstable-options --doctest-build-arg=-Clinker=$arch-linux-gnu-gcc" \
+        "$cli" rustle test "${args[@]}" >stdout
     test "$(grep -Fc '1 passed; 0 failed' stdout)" -eq 2
 done
 "$repo/tools/test-cross-targets.sh"

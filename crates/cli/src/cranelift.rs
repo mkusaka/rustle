@@ -278,7 +278,12 @@ pub fn check_flags<'a>(
     abort: bool,
     version: &str,
 ) -> Result<(Option<&'a str>, bool)> {
-    check_driver_flags(flags, abort, version, Driver::Rustc)
+    check_driver_flags(flags, abort, version, Driver::Rustc, None)
+}
+
+pub fn check_extra_flags(flags: &[String], version: &str, target: &str) -> Result<()> {
+    check_driver_flags(flags, false, version, Driver::Rustc, Some(target))?;
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -320,6 +325,7 @@ fn check_driver_flags<'a>(
     abort: bool,
     version: &str,
     driver: Driver,
+    inherited_target: Option<&str>,
 ) -> Result<(Option<&'a str>, bool)> {
     let rustdoc = driver == Driver::Rustdoc;
     let line = version_line(version);
@@ -342,10 +348,14 @@ fn check_driver_flags<'a>(
         kinds.dedup();
         Some(kinds)
     };
+    // Cargo and rustdoc pass their target separately from extra arguments.
     let validate_target = || -> Result<Option<&'a str>> {
         let value = option(flags, "--target")?;
         if value.is_some_and(|t| {
-            t != TARGET && cross_linker(t).is_none() && (driver == Driver::Rustc || !t.is_empty())
+            inherited_target.is_some_and(|parent| parent != t)
+                || t != TARGET
+                    && cross_linker(t).is_none()
+                    && (driver == Driver::Rustc || !t.is_empty())
         }) {
             return Err("unsupported target".into());
         }
@@ -357,7 +367,7 @@ fn check_driver_flags<'a>(
     } else {
         None
     };
-    let target = option(flags, "--target")?;
+    let target = option(flags, "--target")?.or(inherited_target);
     let arm = target.unwrap_or(TARGET) == crate::ARM64;
     let dwarf = has("(rustle-dwarf-v1)") && (!arm || has("(rustle-aarch64-dwarf-v1)"));
     let dwo = has("(rustle-dwo-v1)") && (!arm || has("(rustle-aarch64-dwo-v1)"));
@@ -872,9 +882,16 @@ fn rustdoc_args(flags: &[String], abort: bool, version: &str) -> Result<Vec<Stri
             outer.push(arg.clone());
         }
     }
-    let (_, mut lto) = check_driver_flags(&outer, abort, version, Driver::Rustdoc)?;
+    let (target, mut lto) = check_driver_flags(&outer, abort, version, Driver::Rustdoc, None)?;
     if !child.is_empty() {
-        lto |= check_driver_flags(&child, abort, version, Driver::Doctest)?.1;
+        lto |= check_driver_flags(
+            &child,
+            abort,
+            version,
+            Driver::Doctest,
+            Some(target.unwrap_or(TARGET)),
+        )?
+        .1;
     }
     if lto {
         let normalize = |args: &[String]| {
@@ -1299,6 +1316,33 @@ mod tests {
             let flags = [format!("--target={target}"), format!("-Clinker={linker}")];
             assert_eq!(super::check_flags(&flags, false, "").is_ok(), valid);
         }
+    }
+
+    #[test]
+    fn extra_rustc_flags_use_cargo_target() {
+        let flags = [format!("-Clinker={}", crate::RV64_LINKER)];
+        assert!(super::check_extra_flags(&flags, "", crate::RV64).is_ok());
+        assert!(super::check_extra_flags(&flags, "", crate::ARM64).is_err());
+        assert!(super::check_extra_flags(&["-Clinker=gcc".into()], "", crate::RV64).is_err());
+    }
+
+    #[test]
+    fn doctest_inherits_target_for_linker_and_tls() {
+        let linker = super::target_linker(Some(crate::ARM64));
+        let check = |arg: &str| {
+            super::rustdoc_args(
+                &[
+                    format!("--target={}", crate::ARM64),
+                    format!("--doctest-build-arg={arg}"),
+                ],
+                false,
+                "Cranelift version: X (rustle-tls-exec-v1)",
+            )
+        };
+        assert_eq!(check(&format!("-Clinker={linker}")).unwrap().len(), 2);
+        assert!(check("-Clinker=riscv64-linux-gnu-gcc").is_err());
+        assert!(check("-Ztls-model=initial-exec").is_err());
+        assert!(check("--target=riscv64gc-unknown-linux-gnu").is_err());
     }
 
     #[test]

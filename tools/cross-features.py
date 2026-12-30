@@ -677,3 +677,81 @@ cases = """        _ if intrinsic.starts_with("llvm.aarch64.neon.")
 
 """.replace("PATTERNS", patterns)
 arm.write_text(text[:start] + cases + text[end:])
+
+# Use the target operation for estimates, NaN propagation, signed zero,
+# and reduction order. A scalar approximation can change all four.
+text = arm.read_text()
+anchor = '        "llvm.aarch64.isb" => {'
+if text.count(anchor) != 1:
+    raise SystemExit("Unexpected AArch64 floating-point dispatcher")
+instructions = {1: {}, 2: {}}
+for shape, size, reg in (("f32", "s", "s0"), ("f64", "d", "d0"), ("v1f64", "d", "d0"),
+                         ("v2f32", "d", "v0.2s"), ("v4f32", "q", "v0.4s"), ("v2f64", "q", "v0.2d")):
+    scalar = not shape.startswith("v")
+    vector = reg.startswith("v")
+    unary = ["frecpe", "frsqrte"]
+    binary = ["fmulx", "frecps", "frsqrts"]
+    if scalar:
+        unary.append("frecpx")
+    else:
+        binary.extend(["fminnm", "fmaxnm", "fmin", "fmax"])
+    if vector:
+        binary.extend(["fminnmp", "fmaxnmp", "fminp", "fmaxp", "faddp"])
+    for op in unary:
+        if (op, shape) != ("frecpe", "v4f32"):
+            instructions[1][f"{op}.{shape}"] = (size, f"{op} {reg}, {reg}", size)
+    for op in binary:
+        if (op, shape) != ("frecps", "v4f32"):
+            instructions[2][f"{op}.{shape}"] = (size, f"{op} {reg}, {reg}, {reg.replace('0', '1')}", size)
+    if vector:
+        for op in ("fadd", "fmax", "fmin", "fmaxnm", "fminnm"):
+            dest = "d" if shape == "v2f64" else "s"
+            if shape == "v4f32" and op == "fadd":
+                asm = "faddp v0.4s, v0.4s, v0.4s\nfaddp s0, v0.2s"
+            elif shape == "v4f32":
+                asm = f"{op}v s0, v0.4s"
+            else:
+                asm = f"{op}p {dest}0, {reg}"
+            instructions[1][f"{op}v.{shape[-3:]}.{shape}"] = (size, asm, dest)
+        if shape.endswith("f32"):
+            for op in ("urecpe", "ursqrte"):
+                instructions[1][f"{op}.{shape.replace('f', 'i')}"] = (size, f"{op} {reg}, {reg}", size)
+
+arms = []
+for count, mapping in instructions.items():
+    patterns = []
+    bodies = []
+    for name, (size, instruction, dest) in mapping.items():
+        pattern = f'"llvm.aarch64.neon.{name}"'
+        patterns.append(pattern)
+        loads = "".join(f"ldr {size}{i}, [x{i}]\n" for i in range(count))
+        template = (loads + instruction + f"\nstr {dest}0, [x{count}]").replace("\n", "\\n")
+        bodies.append(f'                {pattern} => "{template}",')
+    inputs = ["a", "b"][:count]
+    arms.append("        " + "\n        | ".join(patterns) + " => {")
+    arms.append(f"            intrinsic_args!(fx, args => ({', '.join(inputs)}); intrinsic);")
+    arms.append("            let asm = match intrinsic {")
+    arms.extend(bodies)
+    arms.append("""                _ => unreachable!(),
+            };
+            let result = CPlace::new_stack_slot(fx, ret.layout());""")
+    for name in inputs:
+        arms.append(f"            let {name} = {name}.force_stack(fx).0.get_addr(fx);")
+    arms.append("""            let out = result.to_ptr().get_addr(fx);
+            codegen_inline_asm_inner(
+                fx,
+                &[InlineAsmTemplatePiece::String(asm.into())],
+                &[""")
+    for i, value in enumerate(inputs + ["out"]):
+        arms.append(f"""                    CInlineAsmOperand::In {{
+                        reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::AArch64(AArch64InlineAsmReg::x{i})),
+                        value: {value},
+                    }},""")
+    arms.append("""                ],
+                InlineAsmOptions::NOSTACK,
+            );
+            let value = result.to_cvalue(fx);
+            ret.write_cvalue_transmute(fx, value);
+        }
+""")
+arm.write_text(text.replace(anchor, "\n".join(arms) + anchor))

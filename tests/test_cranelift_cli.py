@@ -649,6 +649,22 @@ class RustdocFlags(unittest.TestCase):
                     self.assertTrue("-Zcodegen-backend=" + str(plugin.resolve()) in result.stdout.splitlines())
                     self.assertTrue("-Clinker-features=-lld" in result.stdout.splitlines())
 
+    def test_doctest_inherits_target_for_linker_and_tls(self):
+        cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
+        env = dict(RUSTLE_CLIF_BACKEND="clif", RUSTLE_CLIF_ONLY="1",
+                   RUSTLE_CLIF_VERSION="Cranelift version: X (rustle-tls-exec-v1)")
+        target = "aarch64-unknown-linux-gnu"
+        linker = cli["CROSS_LINKERS"].get(target, "gcc")
+        base = ["--test", "--target", target]
+        flags = [*base, "--doctest-build-arg=-Clinker=" + linker]
+        cli["clif_flags"](flags, env, rustdoc=True)
+        self.assertIn("--doctest-build-arg=-Clinker=" + linker, flags)
+        self.assertFalse(any(s.startswith("--doctest-build-arg=--target") for s in flags))
+        for bad in ("-Clinker=riscv64-linux-gnu-gcc", "-Ztls-model=initial-exec",
+                    "--target=riscv64gc-unknown-linux-gnu"):
+            with self.subTest(bad=bad), self.assertRaises(cli["Error"]):
+                cli["clif_flags"]([*base, "--doctest-build-arg", bad], env, rustdoc=True)
+
     def test_doctest_lto_options(self):
         cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
         env = dict(RUSTLE_CLIF_BACKEND="clif",

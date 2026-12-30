@@ -15,7 +15,7 @@ text = text[:start] + "".join(line[4:] for line in body.splitlines(True)) + text
 start = text.index("            target: match &sess.opts.target_triple {")
 end = text.index("            },\n", start) + len("            },\n")
 text = text[:start] + """            arm64: sess.target.arch == rustc_target::spec::Arch::AArch64,
-            arm64_extensions: {
+            arch_extensions: {
                 let mut directives = String::new();
                 if sess.target.arch == rustc_target::spec::Arch::AArch64 {
                     // GAS defaults to the baseline ISA. Mirror only the extensions
@@ -26,20 +26,27 @@ text = text[:start] + """            arm64: sess.target.arch == rustc_target::sp
                         }
                     }
                 }
+                if sess.target.arch == rustc_target::spec::Arch::RiscV64 {
+                    for &name in RUSTLE_RV64_ASM_EXTENSIONS {
+                        if sess.internal_target_features.contains(&rustc_span::Symbol::intern(name)) {
+                            writeln!(directives, ".option arch, +{name}").unwrap();
+                        }
+                    }
+                }
                 directives
             },
             elf_stack_note: (sess.target.arch == rustc_target::spec::Arch::X86_64
                 || sess.opts.target_triple.to_string() == "aarch64-unknown-linux-gnu")
                 && sess.target.binary_format == rustc_target::spec::BinaryFormat::Elf,
 """ + text[end:]
-text = text.replace("    target: String,\n", "    arm64: bool,\n    arm64_extensions: String,\n    elf_stack_note: bool,\n")
+text = text.replace("    target: String,\n", "    arm64: bool,\n    arch_extensions: String,\n    elf_stack_note: bool,\n")
 # The ordinary Cranelift object already declares a non-executable stack.
 # GNU as writes a separate object. Let GAS check the actual section symbol
 # after macros and conditionals, preserving a user-requested executable stack.
 anchor = "    // Assemble `global_asm`"
 if text.count(anchor) != 1:
     raise SystemExit("Unexpected GNU assembly input")
-text = text.replace(anchor, r'''    global_asm.insert_str(0, &config.arm64_extensions);
+text = text.replace(anchor, r'''    global_asm.insert_str(0, &config.arch_extensions);
     if config.arm64 && global_asm.contains(".arch_extension dit") {
         global_asm = rustle_gnu_dit(&global_asm);
     }
@@ -59,10 +66,45 @@ if text.count("Cranelift version: {}") != 1:
     raise SystemExit("Unexpected backend version declaration")
 path.write_text(text.replace("Cranelift version: {}", "Cranelift version: {} (rustle-gnu-as-v1)"))
 
-# A function-local extension must not disable a module-wide feature when
-# the wrapper restores the ISA for subsequent asm blocks.
+with (src / "global_asm.rs").open("a") as out:
+    out.write("""
+pub(crate) const RUSTLE_RV64_ASM_EXTENSIONS: &[&str] = &[
+    "zba", "zbb", "zbc", "zbkb", "zbs", "zcb", "zfa", "zfh", "zfhmin", "zicond",
+];
+""")
+
 path = src / "inline_asm.rs"
 text = path.read_text()
+# Scope function-specific RISC-V extensions to the template. A subsequent
+# function in the same assembly unit must still obey the module ISA.
+before = "        // The actual inline asm"
+after = "\n" + r"        generated_asm.push('\n');"
+if text.count(before) != 1 or text.count(after) != 1:
+    raise SystemExit("Unexpected RISC-V inline asm feature guards")
+text = text.replace(before, r"""        let mut restore_rv64 = false;
+        if self.arch == InlineAsmArch::RiscV64 {
+            let features = self.tcx.asm_target_features(self.enclosing_def_id);
+            for &name in crate::global_asm::RUSTLE_RV64_ASM_EXTENSIONS {
+                let feature = rustc_span::Symbol::intern(name);
+                if features.contains(&feature)
+                    && !self.tcx.sess.internal_target_features.contains(&feature)
+                {
+                    if !restore_rv64 {
+                        generated_asm.push_str(".option push\n");
+                        restore_rv64 = true;
+                    }
+                    writeln!(generated_asm, ".option arch, +{name}").unwrap();
+                }
+            }
+        }
+""" + before)
+text = text.replace(after, after + r"""
+        if restore_rv64 {
+            generated_asm.push_str(".option pop\n");
+        }""")
+
+# A function-local extension must not disable a module-wide feature when
+# the wrapper restores the ISA for subsequent asm blocks.
 anchor = "if feature.name == sym::neon {"
 if text.count(anchor) != 2:
     raise SystemExit("Unexpected AArch64 asm feature guards")

@@ -2259,7 +2259,13 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
             .find(|(key, _)| *key == "RUSTLE_CLIF_VERSION")
             .and_then(|(_, value)| value?.to_str())
             .unwrap_or(&version);
-        cranelift::check_flags(&utf8_args(extra)?, false, selected)?;
+        let extra = utf8_args(extra)?;
+        if host_target || !cross {
+            cranelift::check_flags(&extra, false, selected)?;
+        }
+        for target in &cross_targets {
+            cranelift::check_extra_flags(&extra, selected, target)?;
+        }
     }
     // Cargo keeps workspace-level reports outside the target triple
     // directories. Isolate each target combination from host reports.

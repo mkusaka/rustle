@@ -831,10 +831,13 @@ def supported_xray(setting, filters, exits, skip_entry, select):
             and not {"skip-entry", "skip-exit"} <= seen)
 
 
-def check_clif_flags(flags, env, *, rustdoc=False):
+def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
     line = clif_version_line(env.get("RUSTLE_CLIF_VERSION", ""))
     markers = line.split()
-    arm = (option(flags, "--target") or TARGET) == "aarch64-unknown-linux-gnu"
+    target = option(flags, "--target")
+    if target is None:
+        target = inherited_target
+    arm = (target or TARGET) == "aarch64-unknown-linux-gnu"
     dwarf = "(rustle-dwarf-v1)" in markers and (not arm or "(rustle-aarch64-dwarf-v1)" in markers)
     dwo = "(rustle-dwo-v1)" in markers and (not arm or "(rustle-aarch64-dwo-v1)" in markers)
     ssp = "(rustle-ssp-v1)" in markers and (not arm or "(rustle-aarch64-ssp-v1)" in markers)
@@ -902,7 +905,7 @@ def check_clif_flags(flags, env, *, rustdoc=False):
             raise Error("linker response files are unsupported in Cranelift flags")
         # Cargo can supply an explicit target linker. Validate each option
         # separately, including the arguments forwarded to doctest compilers.
-        if ((key == "linker" and matches_linker(setting, CROSS_LINKERS.get(option(flags, "--target"), "gcc")))
+        if ((key == "linker" and matches_linker(setting, CROSS_LINKERS.get(target, "gcc")))
                 or (key == "linker-flavor" and setting in ("gcc", "gnu-cc"))
                 or (key == "linker-features" and setting == "-lld")
                 or (key == "link-self-contained" and setting in ("n", "no", "off", "-linker"))
@@ -966,7 +969,7 @@ def check_clif_flags(flags, env, *, rustdoc=False):
                     setting == "leak" and "(rustle-lsan-v1)" in markers
                     or setting == "address" and "(rustle-asan-access-v1)" in markers
                     or setting == "thread" and "(rustle-tsan-access-v1)" in markers
-                    and (option(flags, "--target") or TARGET) == "x86_64-unknown-linux-gnu"))
+                    and (target or TARGET) == "x86_64-unknown-linux-gnu"))
                 or (key in ("profile-use", "profile-generate") and "(rustle-pgo-v1)" not in markers)
                 or (key in ("llvm-plugins", "llvm-module-flag", "llvm-target-feature", "passes",
                             "offload") and setting.strip())
@@ -1059,7 +1062,8 @@ def check_clif_flags(flags, env, *, rustdoc=False):
             raise Error("Cranelift does not support `lto` for this output")
     if debug and split and emits_code is not False and not dwo:
         raise Error("Cranelift does not support split DWARF. Use -Csplit-debuginfo=off")
-    target = option(flags, "--target")
+    if inherited_target and target != inherited_target:
+        raise Error("unsupported target")
     if target and target not in (TARGET, *CROSS_LINKERS):
         raise Error("unsupported target")
     return target, native_lto
@@ -1133,7 +1137,8 @@ def clif_flags(flags, env, *, rustdoc=False):
         flags[:] = outer
     target, native_lto = check_clif_flags(flags, env, rustdoc=rustdoc)
     if nested:
-        _, child_lto = check_clif_flags(nested, env)
+        # rustdoc inherits the compilation target without repeating it in the child flags.
+        _, child_lto = check_clif_flags(nested, env, inherited_target=target or TARGET)
         # Either stream may add the LTO request or the redundant negative
         # bitcode setting. Validate both before removing any argument.
         native_lto |= child_lto
@@ -2512,7 +2517,12 @@ def plan(command, args, env, watch_inputs=None, config_files=None, workspace=Non
             env["CARGO"] = env.get("CARGO") or "cargo"
             return [clippy, "clippy", *query], None, None
     if command in ("rustc", "clippy"):
-        check_clif_flags(tail[1:], env)
+        # Cargo applies the tail to every requested target. Validate the same
+        # options per target before any host-side build scripts can run.
+        if not cross or any(t in CARGO_HOST_TARGETS for t in targets):
+            check_clif_flags(tail[1:], env)
+        for target in cross:
+            check_clif_flags(tail[1:], env, inherited_target=target)
     if requested == "cranelift" and env["RUSTLE_CLIF_PANIC"] == "abort":
         if command == "bench" and not profile:
             profile = "bench"
@@ -2528,8 +2538,6 @@ def plan(command, args, env, watch_inputs=None, config_files=None, workspace=Non
         flags.append("-Zohm-defaults=no")
     if metadata is None:
         metadata = workspace_metadata(configs)
-    if command == "rustc":
-        check_clif_flags(tail[1:], env)
     if watch_inputs is not None and requested == "cranelift":
         watch_inputs.update(profile_inputs(env, metadata, targets))
     if workspace is not None and watch_inputs is not None:

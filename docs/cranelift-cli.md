@@ -898,8 +898,9 @@ Rustle accepts explicit `-Clinker=gcc`, `-Clinker-flavor=gcc`,
 retain the GNU linker path. You can also specify the absolute path selected
 by `PATH`, for example `--config "target.aarch64-unknown-linux-gnu.linker='$(command -v aarch64-linux-gnu-gcc)'"`.
 Other paths are rejected even when the filename matches.
-Each occurrence is checked, including options
-forwarded through `--doctest-build-arg`. Combining `+lld` with `-lld` is
+Each occurrence is checked against the Cargo target, including flags passed to
+`cargo rustle rustc` after `--` and options forwarded through
+`--doctest-build-arg`. Combining `+lld` with `-lld` is
 rejected even if the final option disables LLD.
 
 Inline `rustflags` and `rustdocflags` can select GNU BFD and disable

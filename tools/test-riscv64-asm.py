@@ -1,4 +1,4 @@
-"""Check RV64GC inline assembly floating-point operands and unwind edges."""
+"""Check RV64GC floating-point operands, unwind edges and ISA-specific assembly."""
 import os
 from pathlib import Path
 import subprocess
@@ -58,6 +58,29 @@ fn main() {
 """
 
 
+EXTENSIONS = """
+#[cfg(local)]
+#[target_feature(enable = "zbb")]
+#[inline(never)]
+unsafe fn local(x: usize) -> usize {
+    let result: usize;
+    unsafe { core::arch::asm!("clz {dst}, {src}", dst = out(reg) result, src = in(reg) x); }
+    result
+}
+
+#[cfg(global)]
+core::arch::global_asm!(".text", ".globl global", "global:", "clz a0, a0", "ret");
+#[cfg(global)]
+unsafe extern "C" {fn global(x: usize) -> usize;}
+fn main() {
+    #[cfg(local)]
+    assert_eq!(unsafe { local(32) }, 58);
+    #[cfg(global)]
+    assert_eq!(unsafe { global(32) }, 58);
+}
+"""
+
+
 def main(compiler, plugin):
     target = "riscv64gc-unknown-linux-gnu"
     native = f"host: {target}" in subprocess.check_output([compiler, "-vV"], text=True)
@@ -67,13 +90,20 @@ def main(compiler, plugin):
     with tempfile.TemporaryDirectory() as tmp:
         opts = dict(cwd=tmp, timeout=120, check=True, env=dict(os.environ, RUSTC_BOOTSTRAP="1"))
         Path(tmp, "check.rs").write_text(SOURCE)
-        fixtures = (("freg", "check.rs"), ("unwind", Path(__file__).with_name("test-asm-unwind.rs").resolve()))
+        Path(tmp, "extensions.rs").write_text(EXTENSIONS)
+        fixtures = (
+            ("freg", "check.rs", []),
+            ("unwind", Path(__file__).with_name("test-asm-unwind.rs").resolve(), []),
+            ("function", "extensions.rs", ["--cfg", "local"]),
+            ("module", "extensions.rs", ["--cfg", "global", "-Ctarget-feature=+zbb"]),
+            ("CPU", "extensions.rs", ["--cfg", "global", "-Ctarget-cpu=sifive-p550"]),
+        )
         for label, backend in (("LLVM", "llvm"), ("Rustle", plugin)):
             for opt in (0, 3):
-                for case, source in fixtures:
+                for case, source, flags in fixtures:
                     subprocess.run([compiler, f"-Zcodegen-backend={backend}", "--target", target,
                                     "--edition=2024", "-Ccodegen-units=1", f"-Copt-level={opt}",
-                                    f"-Clinker={gcc}", "-Clink-arg=-fuse-ld=bfd", source, "-o", "check"], **opts)
+                                    f"-Clinker={gcc}", "-Clink-arg=-fuse-ld=bfd", *flags, source, "-o", "check"], **opts)
                     subprocess.run([*runner, "./check"], **opts)
                     print(f"{target} {label} O{opt} assembly {case} passed", flush=True)
 
