@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -98,23 +99,44 @@ def observation(result):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("compiler", type=Path, help="stock compiler with both backends available")
-    parser.add_argument("backend", type=Path, help="staged Cranelift dylib")
+    parser.add_argument("compiler", type=Path, help="compiler for the requested mode")
+    parser.add_argument("backend", nargs="?", type=Path, help="staged Cranelift dylib")
     parser.add_argument("--target", action="append")
     parser.add_argument("--jobs", type=int, choices=range(1, 9), default=3)
     parser.add_argument("--require-match", action="store_true")
-    parser.add_argument("--candidate-only", action="store_true",
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--control-only", action="store_true", help="record LLVM headers without a plugin")
+    modes.add_argument("--baseline", type=Path, help="compare only the plugin against a control-only report")
+    modes.add_argument("--candidate-only", action="store_true",
                         help="inspect candidate headers without invoking the LLVM control")
     args = parser.parse_args()
-    if args.require_match and args.candidate_only:
+    if args.control_only == bool(args.backend):
+        parser.error("supply a backend except with --control-only")
+    if args.require_match and (args.candidate_only or args.control_only):
         parser.error("--require-match needs a control")
     compiler = args.compiler.resolve(strict=True)
-    backend = args.backend.resolve(strict=True)
+    backend = args.backend.resolve(strict=True) if args.backend else None
     env = dict(os.environ, RUSTC_BOOTSTRAP="1")
-    query = [compiler, f"-Zcodegen-backend={backend}"] if args.candidate_only else [compiler]
+    query = [compiler]
+    if args.candidate_only or args.baseline:
+        query.append(f"-Zcodegen-backend={backend}")
+    elif args.control_only:
+        query.append("-Zcodegen-backend=llvm")
     available = subprocess.check_output([*query, "--print", "target-list"], env=env,
                                         text=True, timeout=30).splitlines()
-    targets = sorted(set(args.target or available))
+    fixture = hashlib.sha256(SOURCE).hexdigest()
+    baseline = {}
+    if args.baseline:
+        report = json.loads(args.baseline.read_text())
+        if (not isinstance(report, dict) or report.get("mode") != "control-only"
+                or report.get("fixture") != fixture or not isinstance(report.get("headers"), dict)):
+            parser.error("expected a control-only report for this fixture")
+        baseline = report["headers"]
+        if not baseline or any(not isinstance(value, list) or not value for value in baseline.values()):
+            parser.error("control did not classify every requested target")
+        if args.target and set(args.target) != baseline.keys():
+            parser.error("target selection differs from the baseline")
+    targets = sorted(set(args.target or baseline or available))
     if not targets or any(t not in available or not re.fullmatch(r"[a-zA-Z0-9_.-]+", t)
                           for t in targets):
         parser.error("expected built-in targets")
@@ -134,23 +156,44 @@ def main():
                     return "crash"
                 path = Path(cwd) / "probe.o"
                 return path.read_bytes() if not result.returncode and path.is_file() else None
-        if args.candidate_only:
-            status = observation(build(backend))
-            return "backend-" + status, {"backend": status}
+        if args.control_only:
+            control = build("llvm")
+            status = observation(control)
+            header = signature(control) if status == "classified" else None
+            return "control-" + status, {"control": status}, header
+        if args.candidate_only or args.baseline:
+            candidate = build(backend)
+            status = observation(candidate)
+            state = "backend-" + status
+            detail = {"backend": status}
+            if args.baseline:
+                detail["control"] = "classified"
+                if status == "classified":
+                    matches = json.dumps(signature(candidate)) == json.dumps(baseline[target])
+                    state = "header-match" if matches else "header-difference"
+            return state, detail, None
         control = build("llvm")
         candidate = build(backend)
         return compare(control, candidate), {
             "control": observation(control), "backend": observation(candidate),
-        }
+        }, None
 
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         results = dict(zip(targets, pool.map(check, targets)))
-    rows = {t: state for t, (state, _) in results.items()}
-    observations = {t: detail for t, (_, detail) in results.items()}
+    rows = {t: state for t, (state, _, _) in results.items()}
+    observations = {t: detail for t, (_, detail, _) in results.items()}
     counts = Counter(rows.values())
-    print(json.dumps(dict(counts=counts, targets=rows, observations=observations), sort_keys=True))
+    output = dict(counts=counts, targets=rows, observations=observations)
+    if args.control_only:
+        output.update(mode="control-only", fixture=fixture,
+                      headers={t: header for t, (_, _, header) in results.items()})
+    print(json.dumps(output, sort_keys=True))
+    if args.control_only:
+        if counts["control-classified"] != len(rows):
+            raise SystemExit(1)
+        return
     success = "backend-classified" if args.candidate_only else "header-match"
-    if not counts[success] or args.require_match and counts[success] != len(rows):
+    if not counts[success] or (args.require_match or args.baseline) and counts[success] != len(rows):
         raise SystemExit(1)
 
 

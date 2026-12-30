@@ -6,6 +6,7 @@ from pathlib import Path
 import runpy
 import struct
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -148,3 +149,47 @@ class CompilerFailures(unittest.TestCase):
         report = json.loads(output.getvalue())
         self.assertEqual(report["targets"], {"test": "backend-classified"})
         self.assertEqual(report["observations"], {"test": {"backend": "classified"}})
+
+    def test_offline_header_comparison(self):
+        def run(args, engine, obj, *, fail=False):
+            def compile_probe(command, *, cwd, **kwargs):
+                Path(cwd, "probe.o").write_bytes(obj)
+                return subprocess.CompletedProcess(command, 0, stderr=b"")
+
+            output = io.StringIO()
+            with patch("sys.argv", [str(SCRIPT), str(SCRIPT), *args]), redirect_stdout(output), \
+                    patch("subprocess.check_output", return_value="one\ntwo") as query, \
+                    patch("subprocess.run", side_effect=compile_probe) as build:
+                if fail:
+                    with self.assertRaises(SystemExit) as exc:
+                        matrix["main"]()
+                    self.assertEqual(exc.exception.code, 1)
+                else:
+                    matrix["main"]()
+            for mock in (query, build):
+                mock.assert_called_once()
+                self.assertEqual(mock.call_args.args[0][1], "-Zcodegen-backend=" + engine)
+            self.assertIn("one", build.call_args.args[0])
+            return json.loads(output.getvalue())
+
+        with tempfile.TemporaryDirectory() as folder:
+            report = Path(folder, "control.json")
+            record = ["--control-only", "--target", "one"]
+            replay = [__file__, "--baseline", str(report)]
+            plugin = str(Path(__file__).resolve())
+            for obj, changed in ((elf(), elf(flags=2)), (macho(ARM, modern(1)), macho(ARM, modern(2)))):
+                control = run(record, "llvm", obj)
+                report.write_text(json.dumps(control))
+                self.assertEqual(run(replay, plugin, obj)["targets"], {"one": "header-match"})
+                diff = run(replay, plugin, changed, fail=True)
+                self.assertEqual(diff["targets"], {"one": "header-difference"})
+            incomplete = run(record, "llvm", b"unknown", fail=True)
+            for invalid, extra in ((incomplete, []), (dict(control, fixture="other"), []),
+                                   (control, ["--target", "two"])):
+                report.write_text(json.dumps(invalid))
+                with patch("sys.argv", [str(SCRIPT), str(SCRIPT), *replay, *extra]), \
+                        patch("sys.stderr"), patch("subprocess.check_output", return_value="one\ntwo"), \
+                        patch("subprocess.run") as build, self.assertRaises(SystemExit) as exc:
+                    matrix["main"]()
+                self.assertEqual(exc.exception.code, 2)
+                build.assert_not_called()

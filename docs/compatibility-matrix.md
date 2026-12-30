@@ -40,6 +40,22 @@ plugin. A `backend-classified` result means the object passed the header
 parser. It carries no claim of agreement with a control. This mode cannot
 be used with `--require-match`.
 
+To compare on separate hosts, record a selected set of headers on the
+stock host. Transfer the resulting JSON to the candidate host and run the
+second command with its matching compiler and plugin.
+
+```bash
+python3 tools/target-matrix.py "$stock" --control-only \
+    --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu > control.json
+python3 tools/target-matrix.py "$candidate" "$plugin" --baseline control.json
+```
+
+The baseline supplies the target list and a digest of the probe source.
+Both commands require every selected header to be classified. Replay
+selects the plugin even for target discovery and fails on any difference.
+Use a trusted baseline from the same compiler revision. The digest checks
+the fixture only and does not identify the compiler or authenticate the file.
+
 The survey on nightly-2026-11-13 after the object fixes produced
 112 matching headers, 222 candidate failures and two control failures
 (`amdgcn-amd-amdhsa` and `avr-none`) across 336 built-in targets.
