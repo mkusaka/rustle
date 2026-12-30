@@ -320,6 +320,41 @@ fn xray_mode(setting: &str, filters: bool, exits: bool, skip_entry: bool, select
         && !(seen.contains("skip-entry") && seen.contains("skip-exit"))
 }
 
+// Cargo asks rustc about all per-package platforms, even for unselected
+// members. Permit only its fixed, read-only query for other built-in targets.
+// Compilation and any extra arguments still require a supported platform.
+fn cargo_target_info(flags: &[String], target: &str) -> bool {
+    !target.is_empty()
+        && target
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        && flags.iter().map(String::as_str).eq([
+            "-",
+            "--crate-name",
+            "___",
+            "--print=file-names",
+            "--target",
+            target,
+            "--crate-type",
+            "bin",
+            "--crate-type",
+            "rlib",
+            "--crate-type",
+            "dylib",
+            "--crate-type",
+            "cdylib",
+            "--crate-type",
+            "staticlib",
+            "--crate-type",
+            "proc-macro",
+            "--print=sysroot",
+            "--print=split-debuginfo",
+            "--print=crate-name",
+            "--print=cfg",
+            "-Wwarnings",
+        ])
+}
+
 fn check_driver_flags<'a>(
     flags: &'a [String],
     abort: bool,
@@ -356,6 +391,9 @@ fn check_driver_flags<'a>(
                 || t != TARGET
                     && cross_linker(t).is_none()
                     && (driver == Driver::Rustc || !t.is_empty())
+                    && !(driver == Driver::Rustc
+                        && inherited_target.is_none()
+                        && cargo_target_info(flags, t))
         }) {
             return Err("unsupported target".into());
         }
@@ -1429,6 +1467,23 @@ mod tests {
                 model == "emulated"
             );
         }
+    }
+
+    #[test]
+    fn cargo_target_info_never_permits_codegen() {
+        let mut flags: Vec<_> = "- --crate-name ___ --print=file-names --target wasm32-unknown-unknown \
+            --crate-type bin --crate-type rlib --crate-type dylib --crate-type cdylib --crate-type staticlib \
+            --crate-type proc-macro --print=sysroot --print=split-debuginfo --print=crate-name --print=cfg -Wwarnings"
+            .split_whitespace().map(str::to_owned).collect();
+        assert!(super::check_flags(&flags, false, "").is_ok());
+        assert!(super::check_extra_flags(&flags, "", crate::TARGET).is_err());
+        for extra in ["--emit=obj", "--print=link-args", "@args"] {
+            flags.push(extra.into());
+            assert!(super::check_flags(&flags, false, "").is_err());
+            flags.pop();
+        }
+        flags[5] = "custom.json".to_owned();
+        assert!(super::check_flags(&flags, false, "").is_err());
     }
 
     #[test]

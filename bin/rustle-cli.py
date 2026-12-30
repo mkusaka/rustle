@@ -976,6 +976,17 @@ def supported_xray(setting, filters, exits, skip_entry, select):
             and not {"skip-entry", "skip-exit"} <= seen)
 
 
+def cargo_target_info(flags, target):
+    # Cargo probes even unselected per-package platforms. No custom
+    # targets or extra compiler arguments belong in this read-only query.
+    return re.fullmatch(r"[A-Za-z0-9_-]+", target) and list(flags) == [
+        "-", "--crate-name", "___", "--print=file-names", "--target", target,
+        "--crate-type", "bin", "--crate-type", "rlib", "--crate-type", "dylib",
+        "--crate-type", "cdylib", "--crate-type", "staticlib", "--crate-type", "proc-macro",
+        "--print=sysroot", "--print=split-debuginfo", "--print=crate-name", "--print=cfg", "-Wwarnings",
+    ]
+
+
 def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
     line = clif_version_line(env.get("RUSTLE_CLIF_VERSION", ""))
     markers = line.split()
@@ -1233,7 +1244,8 @@ def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
         raise Error("Cranelift does not support split DWARF. Use -Csplit-debuginfo=off")
     if inherited_target and target != inherited_target:
         raise Error("unsupported target")
-    if target and target not in (TARGET, *CROSS_LINKERS):
+    if (target and target not in (TARGET, *CROSS_LINKERS)
+            and (rustdoc or inherited_target is not None or not cargo_target_info(flags, target))):
         raise Error("unsupported target")
     return target, native_lto
 
@@ -1965,19 +1977,40 @@ def workspace_platforms(action, flags, env, metadata, targets):
     if not overrides:
         return []
 
-    groups, complex_selection, _, _ = member_options(flags, metadata, platforms=True)
-    workspace = bool({"--workspace", "--all"} & set(flags))
-    # Count the actual members after exclusions and duplicate selectors.
-    # Target patterns cannot change the platform of one remaining member.
-    if workspace:
-        selected = [p for p in metadata["packages"] if p["name"] not in groups["--exclude"]]
+    groups, complex_selection, _, _ = member_options(flags, metadata)
+    members = metadata["packages"]
+    # A target pattern cannot change the platform when all matched
+    # members share it. Keep ambiguous package selectors for Cargo.
+    known = all(not selector_needs_graph(spec, members) or any(name_match(spec, p["name"]) for p in members)
+                for spec in groups["--package"] | groups["--exclude"])
+    if {"--workspace", "--all"} & set(flags):
+        selected = [p for p in members if not any(name_match(s, p["name"]) for s in groups["--exclude"])]
     elif groups["--package"]:
-        selected = [p for p in metadata["packages"] if p["name"] in groups["--package"]]
+        selected = [p for p in members if any(name_match(s, p["name"]) for s in groups["--package"])]
     else:
-        selected = [p for p in metadata["packages"] if p["id"] in metadata["workspace_default_members"]]
-    single_member = len(selected) == 1 and not any(
-        selector_needs_graph(spec, metadata["packages"]) for spec in groups["--package"] | groups["--exclude"])
-    if complex_selection and not single_member:
+        selected = [p for p in members if p["id"] in metadata["workspace_default_members"]]
+    # Explicit selectors form a union. Aggregate harnesses can include
+    # other target kinds and require Cargo's own selection.
+    names = {kind: groups["--" + kind] for kind in ("bin", "example", "test", "bench")}
+    for kind in ("bin", "example"):
+        if "--" + kind + "s" in flags:
+            names[kind] = {"*"}
+
+    def matches(target):
+        kind = target["kind"][0]
+        if kind in names:
+            return any(name_match(spec, target["name"]) is not False for spec in names[kind])
+        return kind != "custom-build" and "--lib" in flags
+
+    if (any(names.values()) or "--lib" in flags) and not {"--tests", "--benches", "--all-targets", "--doc"} & set(flags):
+        selected = [p for p in selected if "targets" not in p or any(map(matches, p["targets"]))]
+    platforms = set()
+    for package in selected:
+        if package["id"] in overrides:
+            platforms.add(overrides[package["id"]])
+        else:
+            platforms.update(targets or [TARGET])
+    if complex_selection and not (known and (len(selected) == 1 or len(platforms) == 1)):
         # Use Cargo's package spec and glob resolution. The pinned Cargo
         # cannot run the run subcommand with --unit-graph.
         check_inline_configs(flags)
@@ -1988,13 +2021,6 @@ def workspace_platforms(action, flags, env, metadata, targets):
             action = {"nextest": "test", "package": "build"}.get(action, "check")
         graph = unit_graph("build" if action == "run" else action, flags, env)
         return sorted({graph["units"][i]["platform"] or TARGET for i in graph["roots"]})
-
-    platforms = set()
-    for package in selected:
-        if package["id"] in overrides:
-            platforms.add(overrides[package["id"]])
-        else:
-            platforms.update(targets or [TARGET])
     return sorted(platforms)
 
 
@@ -2056,7 +2082,7 @@ def selector_needs_graph(spec, members):
 
 def selection_options(flags, harness=None):
     complex_selection = glob = False
-    groups = {key: set() for key in ("--package", "--exclude", "--bin", "--example")}
+    groups = {key: set() for key in ("--package", "--exclude", "--bin", "--example", "--test", "--bench")}
     args = iter(flags)
     for arg in args:
         if short := re.fullmatch(r"-[qvr]*p(.*)", arg):
@@ -2077,7 +2103,7 @@ def selection_options(flags, harness=None):
     return groups, complex_selection, glob, harness
 
 
-def member_options(flags, metadata, harness=None, *, platforms=False):
+def member_options(flags, metadata, harness=None):
     groups, complex_selection, glob, harness = selection_options(flags, harness)
     # Cargo permits omitting build metadata but requires an exact pre-release tag.
     if complex_selection:
@@ -2094,13 +2120,6 @@ def member_options(flags, metadata, harness=None, *, platforms=False):
                 for spec in versions:
                     names[f"{name}@{spec}"] = names[f"{name}:{spec}"] = name
         for key in ("--package", "--exclude"):
-            if platforms and glob:
-                # A pattern matching one member has that member's target.
-                # Cargo still receives the original pattern for diagnostics.
-                for spec in groups[key]:
-                    matches = [p["name"] for p in metadata["packages"] if name_match(spec, p["name"])]
-                    if len(matches) == 1:
-                        names[spec] = matches[0]
             values = (path_member(value, metadata["packages"]) or value for value in groups[key])
             groups[key] = {names.get(value, value) for value in values}
         # Leave unmatched versions for Cargo's own package diagnostics.

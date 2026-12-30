@@ -757,7 +757,6 @@ fn selector_needs_graph(spec: &str, members: &[serde_json::Value]) -> bool {
 fn member_options<'a>(
     flags: &'a [String],
     members: &'a [serde_json::Value],
-    platforms: bool,
 ) -> Result<SelectionOptions<'a>> {
     let mut options = selection_options(flags)?;
     // Cargo metadata gives exact package IDs, names and versions. A unit
@@ -779,18 +778,6 @@ fn member_options<'a>(
                 })
             {
                 *spec = name;
-            } else if platforms && spec.contains(['*', '?', '[']) {
-                // A pattern matching one member has that member's target.
-                // Cargo still receives the original pattern for diagnostics.
-                let mut matches = members
-                    .iter()
-                    .filter_map(|p| p["name"].as_str())
-                    .filter(|name| name_match(spec, name) == Some(true));
-                if let Some(name) = matches.next()
-                    && matches.next().is_none()
-                {
-                    *spec = name;
-                }
             }
         }
         // An unmatched name@version or name:version selects no member.
@@ -867,47 +854,94 @@ fn workspace_platforms(
         return Ok(platforms);
     }
     // A report's -p filters diagnostics without selecting build roots.
-    let options = member_options(if action == "report" { &[] } else { flags }, members, true)?;
-    // Count the actual members after exclusions and duplicate selectors.
-    // Target patterns cannot change the platform of one remaining member.
-    let mut chosen = Vec::new();
+    let options = member_options(if action == "report" { &[] } else { flags }, members)?;
+    // A target pattern cannot change the platform when all matched
+    // members share it. Keep ambiguous package selectors for Cargo.
+    let known = options
+        .packages
+        .iter()
+        .chain(&options.exclusions)
+        .all(|spec| {
+            !selector_needs_graph(spec, members)
+                || members
+                    .iter()
+                    .filter_map(|p| p["name"].as_str())
+                    .any(|name| name_match(spec, name) == Some(true))
+        });
+    // Explicit target selectors form a union. Aggregate harnesses
+    // can include other target kinds and require Cargo's own selection.
+    let lib = flags.iter().any(|f| f == "--lib");
+    let all_examples = flags.iter().any(|f| f == "--examples");
+    let restrict = (lib
+        || all_examples
+        || options.all_bins
+        || !options.bins.is_empty()
+        || !options.examples.is_empty()
+        || !options.tests.is_empty()
+        || !options.benches.is_empty())
+        && !flags.iter().any(|f| {
+            matches!(
+                f.as_str(),
+                "--doc" | "--tests" | "--benches" | "--all-targets"
+            )
+        });
+    let mut count = 0;
     for package in members {
         let name = package["name"]
             .as_str()
             .ok_or("missing Cargo package name")?;
+        let matches = |specs: &[&str]| {
+            specs
+                .iter()
+                .any(|spec| name_match(spec, name) == Some(true))
+        };
         let selected = if options.all {
-            !options.exclusions.contains(&name)
+            !matches(&options.exclusions)
         } else if !options.packages.is_empty() {
-            options.packages.contains(&name)
+            matches(&options.packages)
         } else {
             selection["workspace_default_members"]
                 .as_array()
                 .is_some_and(|ids| ids.contains(&package["id"]))
         };
-        if selected {
-            chosen.push(package);
+        if !selected {
+            continue;
+        }
+        if restrict
+            && let Some(targets) = package["targets"].as_array()
+            && !targets.iter().any(|t| {
+                let names = match t["kind"][0].as_str() {
+                    Some("bin") if options.all_bins => return true,
+                    Some("example") if all_examples => return true,
+                    Some("bin") => &options.bins,
+                    Some("example") => &options.examples,
+                    Some("test") => &options.tests,
+                    Some("bench") => &options.benches,
+                    Some("custom-build") => return false,
+                    _ => return lib,
+                };
+                names.iter().any(|spec| {
+                    name_match(spec, t["name"].as_str().unwrap_or_default()) != Some(false)
+                })
+            })
+        {
+            continue;
+        }
+        count += 1;
+        let id = package["id"].as_str().ok_or("missing Cargo package id")?;
+        if let Some(target) = overrides.get(id) {
+            platforms.insert(target.clone());
+        } else {
+            if host_target || !configured {
+                platforms.insert(TARGET.to_owned());
+            }
+            platforms.extend(cross_targets.iter().cloned());
         }
     }
-    let single_member = chosen.len() == 1
-        && !options
-            .packages
-            .iter()
-            .chain(&options.exclusions)
-            .any(|spec| selector_needs_graph(spec, members));
-    if !options.complex || single_member {
-        for package in chosen {
-            let id = package["id"].as_str().ok_or("missing Cargo package id")?;
-            if let Some(target) = overrides.get(id) {
-                platforms.insert(target.clone());
-            } else {
-                if host_target || !configured {
-                    platforms.insert(TARGET.to_owned());
-                }
-                platforms.extend(cross_targets.iter().cloned());
-            }
-        }
+    if !options.complex || (known && (count == 1 || platforms.len() == 1)) {
         return Ok(platforms);
     }
+    platforms.clear();
     // Use Cargo's package spec and glob resolution. Cargo run on the
     // pinned nightly panics with --unit-graph, so use build for selection.
     inline_config::validate(configs)?;
@@ -1006,6 +1040,8 @@ struct SelectionOptions<'a> {
     exclusions: Vec<&'a str>,
     bins: Vec<&'a str>,
     examples: Vec<&'a str>,
+    tests: Vec<&'a str>,
+    benches: Vec<&'a str>,
     all: bool,
     all_bins: bool,
     complex: bool,
@@ -1017,6 +1053,8 @@ fn selection_options(flags: &[String]) -> Result<SelectionOptions<'_>> {
     let mut exclusions = Vec::new();
     let mut bins = Vec::new();
     let mut examples = Vec::new();
+    let mut tests = Vec::new();
+    let mut benches = Vec::new();
     let mut all = false;
     let mut all_bins = false;
     let mut complex = false;
@@ -1045,6 +1083,8 @@ fn selection_options(flags: &[String]) -> Result<SelectionOptions<'_>> {
             "--exclude" => &mut exclusions,
             "--bin" => &mut bins,
             "--example" => &mut examples,
+            "--test" => &mut tests,
+            "--bench" => &mut benches,
             _ => continue,
         };
         let value = match value {
@@ -1063,6 +1103,8 @@ fn selection_options(flags: &[String]) -> Result<SelectionOptions<'_>> {
         exclusions,
         bins,
         examples,
+        tests,
+        benches,
         all,
         all_bins,
         complex,
@@ -1193,7 +1235,8 @@ fn classify_bare(
         all_bins,
         complex,
         glob,
-    } = member_options(flags, members, false)?;
+        ..
+    } = member_options(flags, members)?;
     let running = matches!(flags.first().map(String::as_str), Some("run" | "r"))
         || flags.iter().any(|arg| arg == "--run");
     // A build can select multiple package and target patterns. Compare the

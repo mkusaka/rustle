@@ -369,6 +369,11 @@ For workspace builds, checks, runs, tests, benches, documentation,
 package verification, `fix` and `clippy`, Rustle follows Cargo's default
 members, `-p`, `--workspace` and `--exclude`.
 A workspace can build a host tool and an ARM64 binary in one invocation.
+Cargo may query platform information even for unselected members. Rustle
+forwards the pinned Cargo's standard target information probe to Cranelift
+for other built-in triples, such as wasm32-unknown-unknown. This requires
+the backend to answer the query and does not enable compilation for those
+targets.
 For target selection, Rustle matches member names, versions and exact
 IDs from `cargo pkgid` against Cargo metadata without dependencies.
 For a member at version `0.1.0`, `-p guest@0`, `-p guest@0.1` and
@@ -671,8 +676,11 @@ include `panic-abort-tests` for test and benchmark harnesses.
 Ordinary builds do not require it. Include `unstable-options`
 when requesting Cargo's experimental options or a unit graph. In a
 workspace using `per-package-target`, a member name, matching version,
-exact package ID or package pattern matching a single member can resolve
-that member's target without a unit graph.
+exact package ID or package pattern can resolve the target without a unit
+graph when the selected members share a platform. Rustle also uses target
+names, including test and benchmark patterns, to narrow the selection.
+For example, a separate board binary need not support the guest platform
+when running `cargo rustle test --workspace --test guest-check`.
 In automatic mode, a separate bare binary in another member does not
 force a graph for an exact selection of a hosted package with ordinary
 workspace or external dependencies. A local package URL such as `file:///work/app#client@0.1`

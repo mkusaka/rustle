@@ -86,6 +86,25 @@ class WorkspaceSelection(unittest.TestCase):
             self.assertEqual(platforms("--workspace", "--exclude=guest@0.1.0"), [host])
             self.assertEqual(platforms("-p", "guest@0.1"), [target])
             self.assertEqual(platforms("--workspace", "--exclude=guest:0"), [host])
+            data["packages"].append(dict(data["packages"][0], name="guest2", id="g2"))
+            self.assertEqual(platforms("-pgue*"), [target])
+            self.assertEqual(platforms("-pgue*", "--bin=g*"), [target])
+            self.assertEqual(platforms("--workspace", "--exclude=h*", "--bin=g*"), [target])
+            data["packages"].pop()
+            data["packages"][0]["targets"] = [{"kind": ["bin"], "name": "guest-app"},
+                                               {"kind": ["example"], "name": "demo-board"}]
+            data["packages"][1]["targets"] = [{"kind": ["bin"], "name": "host-tool"}]
+            self.assertEqual(platforms("--workspace", "--bin=g*"), [target])
+            self.assertEqual(platforms("--workspace", "--example=demo-*"), [target])
+            self.assertEqual(platforms("--workspace", "--bin=h*"), [host])
+            data["packages"][0]["targets"].extend([{"kind": ["rlib"], "name": "guest"},
+                                                   {"kind": ["test"], "name": "verify"},
+                                                   {"kind": ["bench"], "name": "measure"}])
+            data["packages"][1]["targets"].append({"kind": ["custom-build"], "name": "build-script-build"})
+            for flag in ("--test=ver*", "--bench=measure", "--lib", "--examples"):
+                self.assertEqual(platforms("--workspace", flag), [target])
+            self.assertEqual(platforms("--workspace", "--lib", "--bin=host-tool"), sorted([target, host]))
+            self.assertEqual(platforms("--workspace", "--test=verify", "--tests"), sorted([target, host]))
             pkgid = "path+file:///example/guest#0.1.0"
             data["packages"][0]["id"] = pkgid
             self.assertEqual(platforms("--package=" + pkgid), [target])
@@ -102,6 +121,20 @@ class WorkspaceSelection(unittest.TestCase):
                 self.assertEqual(platforms("-p", "guest@" + spec), [target])
             data["packages"][0]["version"] = "1.23.4-beta.5+build.1"
             self.assertEqual(platforms("-p", "guest@1.23.4-beta.5"), [target])
+
+    def test_read_only_workspace_target_probe(self):
+        cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
+        flags = ("- --crate-name ___ --print=file-names --target wasm32-unknown-unknown "
+                 "--crate-type bin --crate-type rlib --crate-type dylib --crate-type cdylib "
+                 "--crate-type staticlib --crate-type proc-macro --print=sysroot --print=split-debuginfo "
+                 "--print=crate-name --print=cfg -Wwarnings").split()
+        self.assertEqual(cli["check_clif_flags"](flags, {}), ("wasm32-unknown-unknown", False))
+        for extra in ("--emit=obj", "--print=link-args", "@args"):
+            with self.assertRaises(cli["Error"]):
+                cli["check_clif_flags"]([*flags, extra], {})
+        flags[5] = "custom.json"
+        with self.assertRaises(cli["Error"]):
+            cli["check_clif_flags"](flags, {})
 
     def test_artifact_manifest_opt_in(self):
         enabled = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["manifest_opt_in"]

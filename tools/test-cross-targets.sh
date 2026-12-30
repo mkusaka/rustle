@@ -143,9 +143,14 @@ TOML
             RUSTUP_TOOLCHAIN_SOURCE=environment "$cli" rustle check --offline --workspace --exclude host --bin 'g*' \
                 --config 'unstable.allow-features=["per-package-target"]'
         test ! -s graphs
-        # A binary pattern across multiple members can narrow the platform set.
+        # Only the guest matches this target pattern.
         REAL_CARGO="${CARGO:-cargo}" GRAPH_LOG="$PWD/graphs" CARGO="$PWD/unpaired/cargo" \
-            RUSTUP_TOOLCHAIN_SOURCE=environment "$cli" rustle check --offline --workspace --bin 'gue*'
+            RUSTUP_TOOLCHAIN_SOURCE=environment "$cli" rustle check --offline --workspace --bin 'gue*' \
+                --config 'unstable.allow-features=["per-package-target"]'
+        test ! -s graphs
+        # A target pattern spanning both platforms still needs the graph.
+        REAL_CARGO="${CARGO:-cargo}" GRAPH_LOG="$PWD/graphs" CARGO="$PWD/unpaired/cargo" \
+            RUSTUP_TOOLCHAIN_SOURCE=environment "$cli" rustle check --offline --workspace --bin '*'
         test "$(wc -l <graphs)" -eq 1
         : >graphs
         for mode in --list --no-verify; do
