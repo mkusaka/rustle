@@ -1606,7 +1606,9 @@ def plan(command, args, env, watch_inputs=None):
     import shutil
 
     flags, tail = split_arguments(command, args)
-    flags = expand_config_files(flags, command == "watch")
+    # Preserve Cargo's own config handling for the explicit legacy hosted engine.
+    if env.get("RUSTLE_ENGINE") != "hosted":
+        flags = expand_config_files(flags, command == "watch")
     target_dir = target_directory(flags)
     if any(env.get(k) for k in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
                                 "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")):

@@ -64,6 +64,45 @@ class WrapperTests(unittest.TestCase):
                 with self.assertRaisesRegex(API["Error"], "mismatch"):
                     API["configure"]({"RUSTLE_BACKEND": str(plugin)})
 
+    def test_global_config_snapshot_and_child_arguments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build = root / "build options.toml"
+            build.write_text("[build]\njobs=1\n")
+            runner = root / "runner.toml"
+            runner.write_text("[profile.default]\nretries=0\n")
+            child = ["--config", str(root / "missing.toml"), "--config=child", "--help"]
+            for command in (["run", "input"], ["run", "--"], ["nextest", "-P", "default",
+                            "--config-file", str(runner), "list", "--"]):
+                with self.subTest(command=command[0]):
+                    args = ["--config", str(build), "--config=build.jobs=2", *command, *child]
+                    API["cargo_globals"](args)
+                    flags, tail = API["split_arguments"](args[0], args[1:])
+                    expanded = API["expand_config_files"](flags, False)
+                    self.assertEqual(list(API["option_values"](expanded, "--config")),
+                                     ["build.jobs=1", "build.jobs=2"])
+                    if args[0] == "nextest":
+                        self.assertEqual(API["option"](expanded, "--config-file"), str(runner))
+                    self.assertEqual(tail, ["--", *(["input"] if "input" in command else []), *child])
+
+    def test_explicit_hosted_config_still_reaches_cargo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "extra.toml"
+            config.write_text('[build]\nrustflags=["--cfg", "extra"]\n')
+            args = ["--target", TRIPLE, f"--config={config}", "--", "--config=app"]
+            def metadata(*args, **kwargs):
+                self.assertIn(f"--config={config}", args)
+                return json.dumps({"workspace_root": tmp, "target_directory": tmp})
+
+            mocked = {"configure": lambda env: "key", "output": metadata}
+            with patch.dict(API["plan"].__globals__, mocked), patch("sys.stderr"):
+                cmd, _, _ = API["plan"]("run", args, {"RUSTLE_ENGINE": "hosted"})
+                self.assertIn(f"--config={config}", cmd)
+                self.assertEqual(cmd[-2:], ["--", "--config=app"])
+                for engine in ("auto", "cranelift"):
+                    with self.assertRaisesRegex(API["Error"], "unsupported inline --config"):
+                        API["plan"]("run", args, {"RUSTLE_ENGINE": engine})
+
     def test_cargo_options_stop_before_child_arguments(self):
         # Only verify routing. Cargo, rustc or the test runner validates its own arguments.
         child = ["--", "--target-dir", "child", "--artifact-dir=child", "--config",

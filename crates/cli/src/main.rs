@@ -1255,8 +1255,7 @@ fn run(root: &Path, args: &[OsString]) -> Result<()> {
         }
     }
     let (flags, tail) = command.split_at(split);
-    let flags = inline_config::expand_files(utf8_args(flags)?, watching)?;
-    let flags = flags.as_slice();
+    let flags = utf8_args(flags)?;
     // Consult only Cargo options. The executable may have its own --help.
     if (action == "nextest" && matches!(flags.get(1).map(String::as_str), Some("-V" | "--version")))
         || flags
@@ -1275,6 +1274,14 @@ fn run(root: &Path, args: &[OsString]) -> Result<()> {
     {
         return Err(fallback().into());
     }
+    // The explicit legacy hosted engine delegates --config to Cargo via
+    // the Python launcher, including files with build.rustflags.
+    let flags = if var("RUSTLE_ENGINE") == "hosted" {
+        flags
+    } else {
+        inline_config::expand_files(flags, watching)?
+    };
+    let flags = flags.as_slice();
     let rerun = watching && flags.iter().any(|s| s == "--run");
     let retest = watching && flags.iter().any(|s| s == "--run-tests");
     if rerun && retest {
