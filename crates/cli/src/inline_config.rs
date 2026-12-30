@@ -115,11 +115,64 @@ fn runner_args(value: &toml::Value) -> Option<Vec<&str>> {
         .then_some(args)
 }
 
+// Keep Cargo in charge of merging rustflags and choosing their precedence.
+// Only accept complete cfg options, never response files, backend selectors
+// or encoded argument separators.
+fn cfg_flags(value: &toml::Value) -> bool {
+    if value.as_str().is_some_and(|s| s.contains(char::is_control)) {
+        return false;
+    }
+    let Some(words) = runner_args(value) else {
+        return false;
+    };
+    let mut args = words.into_iter();
+    while let Some(word) = args.next() {
+        let (option, arg) = match word.split_once('=') {
+            Some(pair) => pair,
+            None => {
+                let Some(arg) = args.next() else {
+                    return false;
+                };
+                (word, arg)
+            }
+        };
+        if arg.contains(char::is_control) {
+            return false;
+        }
+        match option {
+            "--cfg" => {
+                let name = if let Some((name, literal)) = arg.split_once('=') {
+                    if !literal.strip_prefix('"').is_some_and(|s| s.ends_with('"')) {
+                        return false;
+                    }
+                    name
+                } else {
+                    arg
+                };
+                if !bare_name(name)
+                    || name.contains('-')
+                    || name.starts_with(|c: char| c.is_ascii_digit())
+                {
+                    return false;
+                }
+            }
+            "--check-cfg" if arg.starts_with("cfg(") && arg.ends_with(')') => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn allowed(text: &str) -> bool {
     let Some((key, value)) = text.split_once('=') else {
         return false;
     };
     let key = key.trim_matches([' ', '\t']);
+    if key == "build.rustflags" {
+        return !value.contains(['\n', '\r', '#'])
+            && toml::from_str::<toml::Table>(&format!("flags={value}"))
+                .is_ok_and(|t| t.len() == 1 && t.get("flags").is_some_and(cfg_flags));
+    }
     if runner(key) {
         return !value.contains(['\n', '\r', '#'])
             && toml::from_str::<toml::Table>(&format!("runner={value}"))
@@ -273,13 +326,15 @@ fn collect_settings(
             toml::Value::String(value) => serde_json::to_string(value)?,
             toml::Value::Integer(n) => n.to_string(),
             toml::Value::Boolean(b) => b.to_string(),
-            toml::Value::Array(items) if name == "build.target" => {
-                let targets = items
+            toml::Value::Array(items)
+                if matches!(name.as_str(), "build.target" | "build.rustflags") =>
+            {
+                let values = items
                     .iter()
                     .map(toml::Value::as_str)
                     .collect::<Option<Vec<_>>>()
                     .ok_or(INVALID)?;
-                serde_json::to_string(&targets)?
+                serde_json::to_string(&values)?
             }
             _ => return Err(INVALID.into()),
         };
@@ -389,6 +444,26 @@ mod tests {
             assert!(super::collect_settings(&table, "", base, &mut Vec::new()).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn cfg_rustflags_only() {
+        for value in [
+            r#"build.rustflags="--cfg probe --check-cfg=cfg(probe)""#,
+            r#"build.rustflags=["--cfg", 'flavor="some value"', "--check-cfg", 'cfg(flavor, values("some value"))']"#,
+        ] {
+            assert!(super::allowed(value), "{value}");
+        }
+        for value in [
+            r#"build.rustflags=["--cfg"]"#,
+            r#"build.rustflags=["--cfg", "@args"]"#,
+            r#"build.rustflags=["--cfg=ok", "-Zcodegen-backend=other"]"#,
+            r#"build.rustflags=["--cfg", "ok\u001f-Zcodegen-backend=other"]"#,
+            r#"build.rustflags=["--check-cfg", "-Cpanic=abort"]"#,
+            r#"build.rustflags=[1]"#,
+        ] {
+            assert!(!super::allowed(value), "{value}");
+        }
     }
 
     #[test]

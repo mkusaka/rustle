@@ -1371,6 +1371,23 @@ debug-assertions = false
                     self.assertIn("inline --config", bad.stderr)
         self.assertFalse((self.root / "wrong").exists())
 
+    def test_cfg_flags_and_environment_precedence(self):
+        self.require_clif()
+        self.env.pop("RUSTFLAGS", None)
+        self.env.pop("CARGO_ENCODED_RUSTFLAGS", None)
+        (self.root / "cfg.toml").write_text('[build]\nrustflags=["--cfg", "from_file"]\n')
+        for python in ("0", "1"):
+            for source in ("", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"):
+                with self.subTest(python=python, source=source):
+                    env = {"RUSTLE_PYTHON": python}
+                    if source:
+                        env[source] = "--cfg=from_environment"
+                    result = self.invoke("rustc", "--print", "cfg", "--config", "cfg.toml",
+                                         '--config=build.rustflags=["--cfg=from_inline"]', **env)
+                    flags = set(result.stdout.splitlines())
+                    self.assertEqual(flags & {"from_file", "from_inline", "from_environment"},
+                                     {"from_environment"} if source else {"from_file", "from_inline"})
+
     def test_inline_config_scalars(self):
         self.require_clif()
         (self.root / "build.rs").write_text(

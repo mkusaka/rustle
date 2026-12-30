@@ -218,21 +218,48 @@ def runner_args(value):
     return None
 
 
+def cfg_flags(value):
+    # Cargo merges the original settings. Never turn an option value into
+    # a response file or a second CARGO_ENCODED_RUSTFLAGS argument.
+    def control(text):
+        return any(ord(c) < 32 or 127 <= ord(c) < 160 for c in text)
+
+    if isinstance(value, str) and control(value):
+        return False
+    words = runner_args(value)
+    if not words:
+        return False
+    args = iter(words)
+    for word in args:
+        option, equals, arg = word.partition("=")
+        if not equals:
+            arg = next(args, "")
+        if control(arg):
+            return False
+        if option == "--cfg":
+            if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*(?:=".*")?', arg):
+                return False
+        elif option != "--check-cfg" or not (arg.startswith("cfg(") and arg.endswith(")")):
+            return False
+    return True
+
+
 def inline_config_allowed(text, *, targets_only=False):
     key, _, value = text.partition("=")
     key, value = key.strip(" \t"), value.strip(" \t")
     quoted = value[1:-1] if len(value) >= 2 and value[0] in ("'", '"') and value[0] == value[-1] else None
     boolean = value in ("true", "false")
     number = int(value) if re.fullmatch(r"[+-]?(?:0|[1-9][0-9]{0,9})", value) else None
-    if runner_key(key):
+    if runner_key(key) or key == "build.rustflags":
         import tomllib
         if any(c in value for c in "\n\r#"):
             return False
         try:
-            table = tomllib.loads("runner=" + value)
+            table = tomllib.loads("args=" + value)
         except tomllib.TOMLDecodeError:
             return False
-        return len(table) == 1 and runner_args(table.get("runner")) is not None
+        args = table.get("args")
+        return len(table) == 1 and (cfg_flags(args) if key == "build.rustflags" else runner_args(args) is not None)
     if re.fullmatch(r"source\.[A-Za-z0-9_-]+\.replace-with", key):
         return bool(quoted and re.fullmatch(r"[A-Za-z0-9_-]+", quoted))
     if directory_assignment(text) or dependency_path(key):
@@ -348,7 +375,7 @@ def config_settings(table, base, prefix=""):
             if not anchored:
                 item = str(base / item)
         elif not (isinstance(item, (str, bool, int)) or
-                  (name == "build.target" and isinstance(item, list) and all(isinstance(t, str) for t in item))):
+                  (name in ("build.target", "build.rustflags") and isinstance(item, list) and all(isinstance(t, str) for t in item))):
             raise Error("unsupported inline --config file setting")
         setting = "--config=" + name + "=" + json.dumps(item, ensure_ascii=False)
         check_inline_configs([setting])
