@@ -457,6 +457,23 @@ fn value_record(ty: Ty<'_>) -> bool {
     record_type(ty) && matches!(ty.kind(), ty::Tuple(..) | ty::Adt(..))
 }
 
+// The wrapper tuple keeps zero-sized arguments even when the native ABI
+// omits them. An unused marker may be skipped only if it has no destructor.
+fn unused_marker<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, arg: mir::Local) -> bool {
+    use mir::visit::{PlaceContext, VisitPlacesWith, Visitor};
+    let ty = body.local_decls[arg].ty;
+    if !value_record(ty) || !crate::FullyMonomorphizedLayoutCx(tcx).layout_of(ty).is_zst()
+        || ty.needs_drop(tcx, ty::TypingEnv::fully_monomorphized())
+    {
+        return false;
+    }
+    let mut used = false;
+    VisitPlacesWith(|place: Place<'tcx>, context: PlaceContext| {
+        used |= place.local == arg && context.is_use();
+    }).visit_body(body);
+    !used
+}
+
 fn shared_scalar<'tcx>(arg: Ty<'tcx>, ty: Ty<'tcx>) -> bool {
     matches!(*arg.kind(), ty::Ref(_, target, m) if !m.is_mut() && target == ty)
 }
@@ -2195,6 +2212,41 @@ fn evaluate<'tcx>(
     }
 }
 
+// A unit result and exclusively Const scalar inputs have no tangent
+// or adjoint slots. The primal may still have observable side effects.
+// Invoke the actual function once, even when the input tuple is empty.
+fn inactive_unit<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>, instance: Instance<'tcx>, body: &Body<'tcx>,
+    tuple: CValue<'tcx>, ret: CPlace<'tcx>, span: Span,
+) -> Option<()> {
+    let ty::Tuple(fields) = tuple.layout().ty.kind() else { return None };
+    if !ret.layout().ty.is_unit() || !body.local_decls[mir::RETURN_PLACE].ty.is_unit()
+        || fields.len() != body.arg_count
+        || body.args_iter().enumerate().any(|(i, arg)| fields[i] != body.local_decls[arg].ty
+            || !matches!(*fields[i].kind(), ty::Float(FloatTy::F32 | FloatTy::F64)))
+    {
+        return None;
+    }
+    let callee = fx.get_function_ref(instance);
+    let sig = &fx.bcx.func.dfg.signatures[fx.bcx.func.dfg.ext_funcs[callee].signature];
+    if !sig.returns.is_empty() || sig.params.len() != body.arg_count
+        || sig.params.iter().enumerate().any(|(i, p)| Some(p.value_type) != fx.clif_type(fields[i]))
+    {
+        return None;
+    }
+    let mut args = Vec::with_capacity(body.arg_count);
+    if !fields.is_empty() {
+        let (ptr, _) = tuple.force_stack(fx);
+        let tuple = CValue::by_ref(ptr, tuple.layout());
+        for i in 0..body.arg_count {
+            args.push(tuple.value_field(fx, FieldIdx::from_usize(i)).load_scalar(fx));
+        }
+    }
+    crate::abi::codegen_call_with_unwind_action(fx, span, crate::abi::CallTarget::Direct(callee),
+        mir::UnwindAction::Continue, &args, None);
+    Some(())
+}
+
 // The integer type tree marks values known to be purely integral as
 // inactive (Enzyme ActivityAnalysis::isConstantValue). A Duplicated
 // integer reference still occupies a shadow argument, but adds nothing
@@ -2338,8 +2390,11 @@ pub(super) fn differentiate<'tcx>(
     }
     let stored = attrs.ret_activity == DiffActivity::None;
     let forward_store = stored && !reverse;
+    let no_derivatives = stored && width == 1 && attrs.input_activity.iter().all(|a| *a == Const);
     if reverse {
-        if active_count + duplicated == 0 || !(stored || matches!(attrs.ret_activity, Active | ActiveOnly)) {
+        if (!no_derivatives && active_count + duplicated == 0)
+            || !(stored || matches!(attrs.ret_activity, Active | ActiveOnly))
+        {
             fail("reverse mode requires an Active input and an Active or ActiveOnly result");
         }
     } else if !stored && !matches!(attrs.ret_activity, Dual | DualOnly)
@@ -2371,6 +2426,11 @@ pub(super) fn differentiate<'tcx>(
     } else {
         original
     };
+    if no_derivatives && attrs.input_activity.len() == body.arg_count {
+        inactive_unit(fx, instance, body, tuple, ret, span)
+            .unwrap_or_else(|| fail("expected Const float arguments and a unit result"));
+        return;
+    }
     let mut ty = body.local_decls[mir::RETURN_PLACE].ty;
     let mut destination = None;
     if stored {
@@ -2459,6 +2519,7 @@ pub(super) fn differentiate<'tcx>(
                 return scalar_box(target, ty) || slice_header(tcx, target, ty)
                     || !reference_input(tcx, arg_ty, ty);
             }
+            if *activity == Const && unused_marker(tcx, body, arg) { return false; }
             if *activity == Dual && value_record(arg_ty) { return false; }
             if *activity == Duplicated || (*activity == Dual && matches!(arg_ty.kind(), ty::Ref(..))) {
                 return !reference_input(tcx, arg_ty, ty);
@@ -2614,6 +2675,12 @@ pub(super) fn differentiate<'tcx>(
         // The wrapper owns a tuple with both the primal and its tangents.
         // Spill register pairs to let projections use the Rust field layout.
         let primal_arg = next(fx);
+        if *activity == Const && primal_arg.layout().is_zst() {
+            // Preserve the MIR local index without a load or derivative
+            // node. The unused_marker check precludes reading this slot.
+            inputs.push(ScalarValue(fx.bcx.ins().iconst(types::I8, 0), None));
+            continue;
+        }
         let x = if by_value {
             primal_arg.force_stack(fx).0.get_addr(fx)
         } else {

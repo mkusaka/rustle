@@ -13,8 +13,38 @@ use core::autodiff::*;
 use std::hint::black_box;
 """
 POSITIVE = "#![feature(core_intrinsics, f16, f128)]\n#![allow(internal_features)]\n" + HEADER + """
-// Same read-only reference patterns as upstream autodiff/type-trees/
-// type-analysis/{ref,mut_ref}, with additional nonzero shadow cases.
+// Exercise the empty and Const-only signatures in tests/pretty/autodiff.
+// An observable counter detects both omitted and duplicated primal calls.
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+static EVENTS: AtomicU32 = AtomicU32::new(0);
+
+#[autodiff_forward(jempty)]
+#[autodiff_reverse(rempty)]
+fn empty() { EVENTS.fetch_add(1, Relaxed); }
+
+#[autodiff_forward(jconstant, Const)]
+fn constant_unit(x: f32) -> () {
+    assert_eq!(x.to_bits(), (-0.0f32).to_bits());
+    EVENTS.fetch_add(2, Relaxed);
+}
+
+#[autodiff_reverse(rconstant, Const, Const)]
+fn constants_unit(x: f32, y: f64) {
+    assert_eq!((x, y), (1.25, -4.5));
+    EVENTS.fetch_add(8, Relaxed);
+}
+
+// tests/ui/autodiff/zst.rs declares this wrapper but its main never calls it.
+#[autodiff_forward(marked_noop, Const, Dual)]
+fn noop_with_unit(_zst: (), _x: &mut f64) {}
+
+#[repr(align(64))]
+struct Marker;
+
+#[autodiff_forward(jmarker, 2, Const, Dual, Const, Dual, Dual)]
+#[autodiff_reverse(rmarker, Const, Active, Const, Active, Active)]
+fn with_markers(_tag: Marker, x: f32, _unit: (), y: f32) -> f32 { x * y }
+
 union SharedBits { bits: u64, left: f64, right: f64 }
 
 #[autodiff_reverse(r_union, Duplicated, Active)]
@@ -24,6 +54,8 @@ fn union_square(x: &SharedBits) -> f64 { unsafe { x.left * x.right } }
 #[autodiff_reverse(r_cancel_union, Duplicated, Active)]
 fn cancel_union(x: &SharedBits) -> f64 { unsafe { x.left - x.right } }
 
+// Same read-only reference patterns as upstream autodiff/type-trees/
+// type-analysis/{ref,mut_ref}, with additional nonzero shadow cases.
 #[autodiff_reverse(dshared, Duplicated, Active)]
 fn shared(x: &f32) -> f32 { *x * *x }
 
@@ -1301,6 +1333,20 @@ fn main() {
     assert_eq!((pair.0, pair.1.to_bits()), (13., (-0.0f32).to_bits()));
     assert_eq!(dtuple_choice(&black_box((1., 4.)), &mut pair, -3.), 4.);
     assert_eq!(pair, (13., -3.));
+    jempty();
+    assert_eq!(EVENTS.load(Relaxed), 1);
+    rempty();
+    assert_eq!(EVENTS.load(Relaxed), 2);
+    jconstant(black_box(-0.0));
+    assert_eq!(EVENTS.load(Relaxed), 4);
+    rconstant(black_box(1.25), black_box(-4.5));
+    assert_eq!(EVENTS.load(Relaxed), 12);
+    let (mut untouched, mut tangent) = (-0.0, f64::from_bits(0x7ff8000000000042));
+    marked_noop((), &mut untouched, &mut tangent);
+    assert_eq!(untouched.to_bits(), (-0.0f64).to_bits());
+    assert_eq!(tangent.to_bits(), 0x7ff8000000000042);
+    assert_eq!(jmarker(Marker, 2., 1., -1., (), 3., 2., 4.), [6., 7., 5.]);
+    assert_eq!(rmarker(Marker, 2., (), 3., -2.), (6., -6., -4.));
     let word = SharedBits { bits: (-3.0f64).to_bits() };
     let mut slope = SharedBits { right: 2.0 };
     assert_eq!(j_union(&word, &slope, &SharedBits { left: -1. }), [9., -12., 6.]);
@@ -1711,6 +1757,16 @@ fn make() -> Record { Record { inner: Inner { tag: 1, value: 3. }, other: 0. } }
 fn main() { black_box(df(&make(), &mut make(), 1.)); }
 """
 
+DROPPED_MARKER = HEADER + """
+struct Marker;
+impl Drop for Marker {
+    fn drop(&mut self) { black_box(42); }
+}
+#[autodiff_forward(df, Const, Dual, Dual)]
+fn f(_tag: Marker, x: f32) -> f32 { x * x }
+fn main() { black_box(df(Marker, 2., 1.)); }
+"""
+
 PARTIAL_UNION = HEADER + """
 union Word { f: f64, other: u32 }
 #[autodiff_reverse(dword, Duplicated, Active)]
@@ -1748,6 +1804,12 @@ fn main() {
     let (mut x, mut dx) = (black_box(2.), 1.);
     black_box(df(&mut x, &mut dx, 1.));
 }
+"""
+
+INACTIVE_MUTATION = HEADER + """
+#[autodiff_reverse(df, Const)]
+fn f(x: &mut f32) { *x = 1.; }
+fn main() { let mut x = 2.; df(&mut x); black_box(x); }
 """
 
 NO_ACTIVE = HEADER + """
@@ -2062,7 +2124,7 @@ fn memcpy_pullback() {
 
     for opt in ("0", "3"):
         for name, source in (("extra pullback write", MODIFIED_PULLBACK), ("pointer signature", MISMATCHED_POINTER), ("pointer parameter", POINTER_ARG), ("pointer reassignment", REASSIGNED), ("output read", READ_OUTPUT), ("packed value", PACKED_VALUE), ("float bits", FLOAT_BITS), ("opaque map", OPAQUE_MAP), ("quad remainder", QUAD_REMAINDER), ("header product", HEADER_PRODUCT), ("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array control", ARRAY_CONTROL), ("vector subslice", VECTOR_SUBSLICE), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
-                             ("short union field", PARTIAL_UNION), ("pointer union", POINTER_UNION),
+                             ("marker destructor", DROPPED_MARKER), ("short union field", PARTIAL_UNION), ("pointer union", POINTER_UNION),
                              ("packed union", PACKED_UNION), ("custom vector view", CUSTOM_VEC_VIEW), ("mutating copy", MUTATING_COPY)):
             result = subprocess.run([*cmd, enable, "-Copt-level=" + opt, "--emit=obj", "-"],
                                     env=env, cwd=directory, text=True, input=source, capture_output=True)
@@ -2115,6 +2177,7 @@ fn main() {
         (MIXED_FIELDS, [enable], "expected an integer operand"),
         (MIXED_TUPLE, [enable], "expected matching scalar f32 or f64 inputs and result"),
         (MUTATION, [enable], "expected an unprojected local"),
+        (INACTIVE_MUTATION, [enable], "expected Const float arguments and a unit result"),
         (NO_ACTIVE, [enable], "reverse mode requires an Active input"),
         (POSITIVE, [], "does not support the autodiff intrinsic"),
         ("fn main() {}", [enable, enable], "-Zautodiff is not supported"),

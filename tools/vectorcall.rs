@@ -42,9 +42,13 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
         tcx.dcx().fatal("vectorcall requires x86-64 Linux");
     }
     let (sret, _) = x64_abi_return(tcx, abi);
-    let params = sret
-        .into_iter()
-        .chain(abi.args.iter().flat_map(|arg| arg.get_abi_param(tcx)));
+    // CLIF represents a one-lane half vector as scalar F16. LLVM
+    // preserves this SIMD distinction when assigning Win64 by-reference
+    // slots and vectorcall spill locations. Keep it across flattening.
+    let params = sret.into_iter().map(|p| (p, false)).chain(abi.args.iter().flat_map(|arg| {
+        let simd = matches!(arg.layout.backend_repr, BackendRepr::SimdVector { .. });
+        arg.get_abi_param(tcx).into_iter().map(move |p| (p, simd))
+    }));
     // Six GPRs and eight XMM registers. Additional parameters are always
     // stack slots. Positions 4 and 5 have stack slots even when in XMM.
     let mut signature = Vec::new();
@@ -54,8 +58,9 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
     }
     let mut positions = Vec::new();
     let mut plan = WideAbi::default();
-    for (i, param) in params.enumerate() {
+    for (i, (param, simd)) in params.enumerate() {
         let ty = param.value_type;
+        let vector = ty.is_vector() || ty == types::F128 || (simd && ty == types::F16);
         if (ty.bytes() > 16 && !(ty.is_vector() && matches!(ty.bytes(), 32 | 64)))
             || ty == types::I128
         {
@@ -67,7 +72,7 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
                 direct.rustle_vectorcall = true;
                 signature.push(direct);
                 VectorArg::Direct
-            } else if ty.is_vector() || ty == types::F128 {
+            } else if vector {
                 signature.push(AbiParam::new(types::I64));
                 VectorArg::Spill(ty)
             } else {
@@ -83,9 +88,9 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
             let kind = if ty.bytes() > 16 {
                 signature.push(AbiParam::new(types::I64));
                 VectorArg::WideSpill(ty.bytes())
-            } else if ty.is_vector() || ty == types::F128 {
+            } else if vector {
                 // Even a two-byte SIMD value is passed by pointer to a
-                // 16-byte aligned slot on Win64. One-lane scalars stay direct.
+                // 16-byte aligned slot on Win64. Scalar halves stay direct.
                 signature.push(AbiParam::new(types::I64));
                 VectorArg::Spill(ty)
             } else {
@@ -117,7 +122,7 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
             } else {
                 VectorArg::WideSpill(ty.bytes())
             }
-        } else if (ty.is_vector() || ty == types::F128) && i >= 6 {
+        } else if vector && i >= 6 {
             VectorArg::Spill(ty)
         } else {
             signature[index] = param;

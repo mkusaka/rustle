@@ -13,9 +13,9 @@ BITS = 0xfff80000aabbccdd7faabbcc12345678
 
 
 def fixture(abi, sysv=False):
-    src = ["#![feature(repr_simd,abi_vectorcall,f128)]", h["SOURCE"].decode()]
+    src = ["#![feature(repr_simd,abi_vectorcall,f128,f16)]", h["SOURCE"].decode()]
     cases = []
-    regular = (("f32", 0, 4), ("f64", 0, 8),
+    regular = (("f16", 0, 2), ("f32", 0, 4), ("f64", 0, 8),
                ("u8", 1, 1), ("u32", 1, 4), ("f32", 1, 4), ("u8", 2, 2),
                ("u16", 2, 4), ("f32", 2, 8), ("u32", 2, 8), ("u16", 4, 8),
                ("u8", 16, 16), ("f32", 4, 16), ("f64", 2, 16), ("u64", 2, 16))
@@ -49,7 +49,10 @@ def fixture(abi, sysv=False):
     # the third result register and hidden result-pointer paths.
     for ty, lanes, width in (("u8", 3, 3), ("u16", 3, 6), ("u8", 5, 5),
                              ("u8", 6, 6), ("u8", 7, 7), ("u32", 3, 12),
-                             ("u128", 1, 16), ("i128", 1, 16), ("f128", 1, 16)):
+                             ("u128", 1, 16), ("i128", 1, 16), ("f128", 1, 16),
+                             ("f16", 1, 2), ("f16", 2, 4), ("f16", 3, 6),
+                             ("f16", 4, 8), ("f16", 5, 10), ("f16", 6, 12),
+                             ("f16", 7, 14), ("f16", 8, 16)):
         vector = f"V{ty}_{lanes}"
         src.append(f"#[repr(simd)] pub struct {vector}([{ty};{lanes}]); impl Copy for {vector} {{}}")
         positions = (0, 1, 3, 4, 5, 6, 7) if lanes == 1 else (0, 1, 3, 5)
@@ -65,8 +68,14 @@ def fixture(abi, sysv=False):
 ) {{ unsafe {{ *dst = sink({vals}*src); }} }}
 """)
             suffix = f"@@{index*8 + (8 if width <= 8 else 16)}" if abi == "vectorcall" else ""
-            cases.append((key, width, None, None, False, suffix))
-        if width <= 8:
+            # Win64 half vectors are always passed indirectly, even
+            # when a single lane has the same CLIF type as a scalar.
+            indirect = ty == "f16" and (abi == "win64" or (abi == "C" and not sysv)
+                                        or (abi == "vectorcall" and index >= 6))
+            # Linux vectorcall omits the four Windows shadow slots.
+            slot = (index, 4) if sysv and abi == "vectorcall" else (index, 0)
+            cases.append((key, width, None, slot if indirect else None, False, suffix))
+        if width <= 8 and ty != "f16":
             # A subsequent float advances by the actual lane count. Only
             # vectorcall can still use XMM5 after five integer lanes.
             key = f"{vector}_tail"
@@ -135,11 +144,12 @@ def execute(caller, callee, width, result, index, xmm, sysv=False):
         bits = cpu.reg_read(x86.UC_X86_REG_XMM0 + index)
         assert (bits ^ BITS) & ((1 << (8 * width)) - 1) == 0
     elif index is not None:
+        index, skip = index if isinstance(index, tuple) else (index, 0)
         regs = (x86.UC_X86_REG_RCX, x86.UC_X86_REG_RDX, x86.UC_X86_REG_R8, x86.UC_X86_REG_R9)
         if index < len(regs):
             pointer = cpu.reg_read(regs[index])
         else:
-            slot = cpu.reg_read(x86.UC_X86_REG_RSP) + 8 * (index + 1)
+            slot = cpu.reg_read(x86.UC_X86_REG_RSP) + 8 * (index + 1 - skip)
             pointer = int.from_bytes(cpu.mem_read(slot, 8), "little")
         assert pointer % 16 == 0 and cpu.mem_read(pointer, width) == BITS.to_bytes(16, "little")[:width]
         # A stale copy in a volatile XMM register is not an argument.
