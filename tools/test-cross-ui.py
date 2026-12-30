@@ -115,7 +115,7 @@ def compare(plugin, arch, files, names):
                         sys.stderr.buffer.write(error.stderr)
             if len(outputs) != 2:
                 failed.append(name)
-            elif not ui["same_output"](name, [outputs[1]], [outputs[0]]):
+            elif not ui["same_output"](name, [outputs[1]], [outputs[0]], source_path=("./" + filename).encode()):
                 print(arch, name, "execution output differed", file=sys.stderr)
                 failed.append(name)
             else:

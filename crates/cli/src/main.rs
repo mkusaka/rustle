@@ -824,10 +824,16 @@ fn executable(name: &str) -> Result<PathBuf> {
 }
 
 fn home(key: &str, default: &str) -> Result<PathBuf> {
-    if let Some(value) = env::var_os(key) {
+    // Cargo treats an empty CARGO_HOME as unset, including during alias
+    // resolution. Keep its fallback even if HOME contains non-UTF-8 bytes.
+    if let Some(value) = env::var_os(key)
+        && (key != "CARGO_HOME" || !value.is_empty())
+    {
         Ok(value.into())
     } else {
-        Ok(PathBuf::from(env::var("HOME")?).join(default))
+        Ok(env::home_dir()
+            .ok_or("missing home directory")?
+            .join(default))
     }
 }
 
@@ -1154,8 +1160,11 @@ fn has_cargo_config(directory: Option<&OsStr>) -> bool {
     let Ok(cwd) = directory.map_or_else(env::current_dir, fs::canonicalize) else {
         return false;
     };
-    home("CARGO_HOME", ".cargo").is_ok_and(|home| config(&cwd.join(home)))
-        || cwd.ancestors().any(|parent| config(&parent.join(".cargo")))
+    let Ok(home) = home("CARGO_HOME", ".cargo") else {
+        // An unknown config location cannot establish an alias is absent.
+        return true;
+    };
+    config(&cwd.join(home)) || cwd.ancestors().any(|parent| config(&parent.join(".cargo")))
 }
 
 // Query only Cargo's built-in config command. Never invoke an alias or an

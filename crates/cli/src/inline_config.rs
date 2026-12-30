@@ -158,6 +158,9 @@ fn allowed_flags(value: &toml::Value, rustdoc: bool) -> bool {
     };
     let mut args = words.into_iter();
     while let Some(word) = args.next() {
+        if rustdoc && word == "--document-private-items" {
+            continue;
+        }
         let (option, arg) = if matches!(word.as_bytes(), [b'-', b'A' | b'W' | b'D' | b'F', _, ..]) {
             word.split_at(2)
         } else if let Some(pair) = word.split_once('=') {
@@ -171,6 +174,7 @@ fn allowed_flags(value: &toml::Value, rustdoc: bool) -> bool {
             return false;
         }
         match option {
+            "--default-theme" if rustdoc && matches!(arg, "light" | "dark" | "ayu") => {}
             "--test-args" if rustdoc && !arg.is_empty() && !arg.starts_with('@') => {}
             "--cfg" => {
                 let name = if let Some((name, literal)) = arg.split_once('=') {
@@ -315,8 +319,14 @@ fn allowed(text: &str) -> bool {
     let number = value.parse::<u32>().ok();
     match key.as_slice() {
         ["source", name, "replace-with"] if bare_name(name) => quoted.is_some_and(bare_name),
-        _ if directory(text) || dependency_path(&key) => quoted
-            .is_some_and(|path| !path.is_empty() && !path.contains(['\n', '\r', '\\', '\'', '"'])),
+        _ if directory(text)
+            || build_assignment(text, "dep-info-basedir")
+            || dependency_path(&key) =>
+        {
+            quoted.is_some_and(|path| {
+                !path.is_empty() && !path.contains(['\n', '\r', '\\', '\'', '"'])
+            })
+        }
         _ if target_assignment(text) => targets(value).is_some(),
         ["target", target, "linker"] if *target == crate::TARGET => quoted == Some("gcc"),
         ["target", target, "linker"] => {
@@ -433,8 +443,10 @@ fn collect_settings(
                 continue;
             }
             toml::Value::String(path)
-                if matches!(name.as_str(), "build.target-dir" | "build.build-dir")
-                    || dependency_path(&name.split('.').collect::<Vec<_>>()) =>
+                if matches!(
+                    name.as_str(),
+                    "build.target-dir" | "build.build-dir" | "build.dep-info-basedir"
+                ) || dependency_path(&name.split('.').collect::<Vec<_>>()) =>
             {
                 // Cargo expands absolute roots after selecting the workspace.
                 // A hash by itself is relative to the config file's normal base.
@@ -772,6 +784,26 @@ mod tests {
     }
 
     #[test]
+    fn documentation_settings_are_rustdoc_only() {
+        for flags in [
+            r#"["--document-private-items","--default-theme","ayu"]"#,
+            r#""--default-theme=dark --document-private-items""#,
+            r#""--default-theme=light""#,
+        ] {
+            assert!(super::allowed(&format!("build.rustdocflags={flags}")));
+            assert!(!super::allowed(&format!("build.rustflags={flags}")));
+        }
+        for flags in [
+            r#"["--document-private-items=1"]"#,
+            r#"["--document-private-items","--test-builder=other"]"#,
+            r#"["--default-theme"]"#,
+            r#"["--default-theme","@file"]"#,
+        ] {
+            assert!(!super::allowed(&format!("build.rustdocflags={flags}")));
+        }
+    }
+
+    #[test]
     fn doctest_args_only_for_rustdoc() {
         for flags in [r#"["--test-args","--ignored"]"#, r#""--test-args=--list""#] {
             for key in ["build", "target.'cfg(unix)'"] {
@@ -809,6 +841,8 @@ mod tests {
     fn scalar_values_only() {
         for value in [
             "build.target-dir='output dir'",
+            "build.dep-info-basedir='.'",
+            "'build' . dep-info-basedir='project dir'",
             r#"'build' . "target-dir" = 'output dir'"#,
             r#""build".'build-dir' = "cache dir""#,
             "term.color='never'",
@@ -936,6 +970,8 @@ mod tests {
             "build.target=['x86_64-unknown-linux-gnu','other']",
             "build.target=['x86_64-unknown-linux-gnu']\nbuild.rustc='other'",
             "build.build-dir=''",
+            "build.dep-info-basedir=''",
+            "build.dep-info-basedir=['.']",
             "build.build-dir='x'\nbuild.rustc='other'",
             "build.build-dir=123",
             "'build.build-dir'='cache'",

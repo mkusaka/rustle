@@ -187,8 +187,8 @@ fn rustle_arm_property(sess: &Session) -> u32 {
     change(driver, "0x00554e47,0xc0000002,4,{},0", "0x00554e47,{property},4,{},0")
     anchor = "                let arm64 = crate::rustle_arm64_pad(tcx.sess);"
     change(driver, anchor, anchor + """
-                if arm64 && module.cet != 0 && entry_pad.is_some() {
-                    tcx.dcx().fatal("AArch64 branch protection cannot be combined with patchable or XRay entries");
+                if arm64 && module.cet != 0 && xray {
+                    tcx.dcx().fatal("AArch64 branch protection cannot be combined with XRay entries");
                 }""")
     change("base.rs", "    if crate::rustle_cet(tcx.sess) != 0 {",
            "    if crate::rustle_cet(tcx.sess) != 0 || crate::rustle_arm_property(tcx.sess) != 0 {")

@@ -102,6 +102,23 @@ class ProjectQueries(unittest.TestCase):
                 for alias in ("loop-one", "external", "edit", "tool", "absent"):
                     self.assertNotEqual(invoke("rustle", alias, "--help").returncode, 0)
 
+    def test_empty_cargo_home_preserves_user_shortcuts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "user"
+            (home / ".cargo").mkdir(parents=True)
+            (home / ".cargo/config.toml").write_text('[alias]\nrm="check"\n')
+            env = dict(os.environ, HOME=str(home), CARGO_HOME="",
+                       PATH=str(ROOT / "bin") + os.pathsep + os.environ["PATH"])
+            env.setdefault("RUSTUP_HOME", str(Path.home() / ".rustup"))
+            env.pop("CARGO_ALIAS_RM", None)
+            for python in ("0", "1"):
+                with self.subTest(python=python):
+                    result = subprocess.run(["cargo", TOOLCHAIN, "rustle", "rm", "--help"],
+                                            cwd=tmp, env=dict(env, RUSTLE_PYTHON=python),
+                                            capture_output=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(b"Usage: cargo check", result.stdout)
+
     def test_project_edits_without_backend(self):
         for python in ("0", "1"):
             with self.subTest(python=python), tempfile.TemporaryDirectory() as tmp:

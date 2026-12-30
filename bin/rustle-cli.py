@@ -275,6 +275,8 @@ def allowed_flags(value, *, rustdoc=False):
         return False
     args = iter(words)
     for word in args:
+        if rustdoc and word == "--document-private-items":
+            continue
         if len(word) > 2 and word[:2] in ("-A", "-W", "-D", "-F"):
             option, arg = word[:2], word[2:]
         else:
@@ -283,7 +285,10 @@ def allowed_flags(value, *, rustdoc=False):
                 arg = next(args, "")
         if control(arg):
             return False
-        if option == "--test-args":
+        if option == "--default-theme":
+            if not rustdoc or arg not in ("light", "dark", "ayu"):
+                return False
+        elif option == "--test-args":
             if not rustdoc or not arg or arg.startswith("@"):
                 return False
         elif option == "--cfg":
@@ -362,7 +367,7 @@ def inline_config_allowed(text, *, targets_only=False):
                                     allowed_flags(args, rustdoc=key.endswith(".rustdocflags")))
     if re.fullmatch(r"source\.[A-Za-z0-9_-]+\.replace-with", key):
         return bool(quoted and re.fullmatch(r"[A-Za-z0-9_-]+", quoted))
-    if directory_assignment(text) or dependency_path(key):
+    if directory_assignment(text) or build_assignment(text, "dep-info-basedir") or dependency_path(key):
         return bool(quoted) and not any(char in quoted for char in "\n\r\\'\"")
     if target_assignment(text):
         items = inline_targets(value)
@@ -461,7 +466,7 @@ def config_settings(table, base, prefix=""):
         elif isinstance(item, dict):
             yield from config_settings(item, base, name)
             continue
-        elif name in ("build.target-dir", "build.build-dir") or dependency_path(name):
+        elif name in ("build.target-dir", "build.build-dir", "build.dep-info-basedir") or dependency_path(name):
             if not isinstance(item, str) or not item:
                 raise Error("unsupported inline --config file setting")
             # Cargo resolves these roots from the selected workspace or Cargo home.

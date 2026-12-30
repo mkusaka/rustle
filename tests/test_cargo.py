@@ -197,6 +197,17 @@ class WrapperTests(unittest.TestCase):
                         API["expand_config_files"](["--config", str(config)], False)
             self.assertFalse(API["inline_config_allowed"]('target.unknown.rustflags=["--cfg=probe"]'))
 
+    def test_documentation_flags_are_rustdoc_only(self):
+        allowed = API["inline_config_allowed"]
+        for flags in (["--document-private-items", "--default-theme", "ayu"],
+                      "--default-theme=dark --document-private-items", "--default-theme=light"):
+            for key in ("build", "target.'cfg(unix)'"):
+                self.assertTrue(allowed(key + ".rustdocflags=" + json.dumps(flags)))
+                self.assertFalse(allowed(key + ".rustflags=" + json.dumps(flags)))
+        for flags in (["--document-private-items=1"], ["--document-private-items", "--test-builder=other"],
+                      ["--default-theme"], ["--default-theme", "@file"]):
+            self.assertFalse(allowed("build.rustdocflags=" + json.dumps(flags)))
+
     def test_doctest_args_only_for_rustdoc(self):
         allowed = API["inline_config_allowed"]
         for flags in (["--test-args", "--ignored"], "--test-args=--list"):
@@ -294,6 +305,18 @@ class WrapperTests(unittest.TestCase):
                         expanded = API["expand_config_files"](before + flags, False)
                         order = [*file_flags, inline] if first else [inline, *file_flags]
                         self.assertEqual(expanded, before + order)
+
+    def test_dep_info_paths_are_forwarded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "ci/options.toml"
+            config.parent.mkdir()
+            config.write_text('[build]\ndep-info-basedir="project root"\n')
+            expanded = API["expand_config_files"](["--config", str(config)])
+            key = "build.dep-info-basedir"
+            self.assertEqual(expanded, ["--config=" + key + "=" + json.dumps(str(Path(tmp) / "project root"))])
+            self.assertFalse(API["directory_assignment"](expanded[0][len("--config="):]))
+            for bad in ('""', '["."]', "true"):
+                self.assertFalse(API["inline_config_allowed"](key + "=" + bad))
 
     def test_cargo_options_stop_before_child_arguments(self):
         # Only verify routing. Cargo, rustc or the test runner validates its own arguments.

@@ -2,6 +2,7 @@
 pub(crate) struct EntryPad {
     pub(crate) alignment: u32,
     pub(crate) arm64: bool,
+    arm_bti: bool,
     ibt: bool,
     prefix: u8,
     entry: u8,
@@ -46,6 +47,7 @@ impl EntryPad {
         (prefix != 0 || entry != 0 || xray || xray_exit || fentry || ibt).then_some(Self {
             alignment: 0,
             arm64: false,
+            arm_bti: false,
             ibt,
             prefix,
             entry,
@@ -197,7 +199,7 @@ impl EntryPad {
 
     fn entry_size(&self) -> u32 {
         if self.arm64 {
-            return self.sled_gap() + if self.xray { 32 } else { 0 };
+            return self.sled_gap() + if self.xray { 32 } else if self.arm_bti { 4 } else { 0 };
         }
         // A pre-prologue hook needs five bytes in addition to the sled.
         // Round the NOP count independently so odd pads cannot overlap it.
@@ -229,6 +231,11 @@ impl EntryPad {
         // alignment padding precedes the first recorded patch point.
         // Even an exit-only leaf can begin directly at its RET sled.
         // Request the necessary alignment without inserting an entry pad.
+        // A prefix precedes the public symbol, but entry NOPs would hide
+        // CLIF's landing instruction from an indirect caller. Keep the
+        // compiled prologue and its unwind offsets intact after the NOPs.
+        self.arm_bti = self.arm64 && self.entry != 0 && module.isa().isa_flags().iter()
+            .any(|flag| flag.name == "use_bti" && flag.as_bool() == Some(true));
         let traced = self.xray || self.xray_exit;
         let exit_only = self.xray_exit && !self.xray && !self.ibt && !self.fentry && self.entry == 0 && self.prefix == 0;
         let aligned = self.alignment > 1;
@@ -253,6 +260,10 @@ impl EntryPad {
             // entry jumps over seven NOPs to the original prologue.
             for word in bytes.chunks_exact_mut(4) {
                 word.copy_from_slice(&0xd503201fu32.to_le_bytes());
+            }
+            if self.arm_bti {
+                let entry = if aligned { public } else { self.body - self.entry_size() } as usize;
+                bytes[entry..entry + 4].copy_from_slice(&0xd503245fu32.to_le_bytes());
             }
             if self.xray {
                 let sled = (public + self.sled_gap()) as usize;
@@ -414,7 +425,10 @@ impl EntryPad {
                 write::Relocation {
                     offset: 0,
                     symbol: text,
-                    addend: i64::try_from(start).unwrap() - i64::from(prefix),
+                    // Without prefix NOPs the first patch point follows
+                    // BTI. With a prefix the table points before the entry.
+                    addend: i64::try_from(start).unwrap() - i64::from(prefix)
+                        + if self.arm_bti && prefix == 0 { 4 } else { 0 },
                     flags: RelocationFlags::Elf {
                         r_type: if self.arm64 { elf::R_AARCH64_ABS64 } else { elf::R_X86_64_64 },
                     },

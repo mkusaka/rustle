@@ -197,6 +197,12 @@ class Discovery(unittest.TestCase):
         control = [(b"", usual)]
         racing = [(b"hello yes this is a\nhello yes this is a part 2\n", panic(0, 34) + panic(1))]
         self.assertTrue(match(name, racing, control))
+        path = b"./panic-handler-flail-wildly.rs"
+        cross = [(b"", usual.replace(b"src/main.rs", path))]
+        self.assertTrue(match(name, cross, cross, source_path=path))
+        self.assertFalse(match(name, cross, control, source_path=path))
+        self.assertFalse(match(name, cross, cross))
+        self.assertFalse(match(name, cross, cross, source_path=path.replace(b".rs", b"Xrs")))
         self.assertFalse(match("other.rs", racing, control))
         for invalid in [(b"unexpected\n", usual), (b"", usual + panic(100)),
                         (b"hello yes this is a\n" * 101, usual), (b"", panic(0, 25)),

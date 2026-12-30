@@ -1409,6 +1409,21 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
         self.assertTrue((self.root / "separate build/rustle").is_dir())
         self.assertFalse((self.root / "target").exists())
 
+    def test_dep_info_relative_to_config_base(self):
+        self.require_clif()
+        config = self.root / "ci/nested/options.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text('[build]\ndep-info-basedir=".."\n')
+        for item in ("0", "1"):
+            for index, setting in enumerate(('build.dep-info-basedir="."', "ci/nested/options.toml")):
+                with self.subTest(python=item, setting=setting):
+                    output = f"out-{item}-{index}"
+                    self.invoke("build", "--target-dir", output, "--config", setting, RUSTLE_PYTHON=item)
+                    dep, = (self.root / output / "rustle").glob("*/**/debug/clif_app.d")
+                    target, sources = dep.read_text().strip().split(": ", 1)
+                    self.assertTrue(target.startswith(output + "/rustle/"), target)
+                    self.assertEqual(sources, "src/main.rs")
+
     def test_config_file_target_and_profile(self):
         self.require_clif()
         config = self.root / "ci/options.toml"
@@ -2605,9 +2620,11 @@ panic="immediate-abort"
             self.require_clif()
         self.env.pop("RUSTLE_MIR_ADAPTER", None)
         (self.root / "src/lib.rs").write_text(
+            'fn private_docs() {}\n'
             '#[cfg(docsrs)] pub fn hosted_docs() {}\n'
             '#[cfg(from_env)] pub fn environment_docs() {}\n')
-        (self.root / "docs.toml").write_text('[build]\nrustdocflags=["--cfg", "docsrs"]\n')
+        (self.root / "docs.toml").write_text(
+            '[build]\nrustdocflags=["--cfg", "docsrs", "--document-private-items", "--default-theme=ayu"]\n')
         for python in ("0", "1"):
             for source in ("", "RUSTDOCFLAGS"):
                 with self.subTest(python=python, source=source):
@@ -2619,6 +2636,10 @@ panic="immediate-abort"
                                          "--config", "docs.toml", **env)
                     self.assertIn("rustle-clif: rustdoc", result.stderr)
                     self.assertEqual(any(out.rglob("clif_app/fn.hosted_docs.html")), not source)
+                    self.assertEqual(any(out.rglob("clif_app/fn.private_docs.html")), not source)
+                    if not source:
+                        page, = out.rglob("clif_app/index.html")
+                        self.assertIn('data-theme="ayu"', page.read_text())
                     self.assertEqual(any(out.rglob("clif_app/fn.environment_docs.html")), bool(source))
 
     def test_doc_and_rustdoc(self):

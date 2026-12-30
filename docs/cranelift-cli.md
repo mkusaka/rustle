@@ -360,6 +360,10 @@ Use `build.rustdocflags` or `target.<triple>.rustdocflags` to pass these
 conditional compilation options only to rustdoc. For example, to enable
 documentation gated by `#[cfg(docsrs)]`, run
 `cargo rustle doc --no-deps --config 'build.rustdocflags=["--cfg","docsrs"]'`.
+For internal API documentation, set
+`build.rustdocflags=["--document-private-items","--default-theme=ayu"]`.
+The built-in themes are `light`, `dark` and `ayu`. These options apply only to rustdoc.
+
 For doctest filters, use one `--test-args` per argument. For example,
 `cargo rustle test --doc --config 'build.rustdocflags=["--test-args=--ignored"]'`
 selects ignored doctests. Additional harness arguments can follow `--`.
@@ -377,6 +381,11 @@ Use `--config 'resolver.incompatible-rust-versions="fallback"'` to prefer
 dependencies compatible with the workspace's declared Rust version during
 resolution. Use `"allow"` to ignore that preference. Cargo keeps existing
 locked versions when possible.
+
+Set `--config 'build.dep-info-basedir="."'` to make paths under the current
+directory relative in Cargo's Makefile-style `.d` files. In a TOML file,
+relative values follow Cargo's normal config-file base. The setting reaches
+Cargo unchanged after path resolution and does not move the artifact cache.
 
 Other supported keys are `build.jobs`, `build.incremental`, `build.target-dir`, `build.build-dir`, `net.offline`, `net.retry`
 and `profile.<name>.<field>`, where the field is `opt-level`, `codegen-units`,
@@ -1418,8 +1427,12 @@ note. The final executable also depends on compatible startup files and
 libraries. Handwritten assembly remains responsible for its own landing
 instructions.
 
-The backend rejects GCS, B-key and PC-modified signing, patchable
-entries and XRay instrumentation when combined with branch protection.
+With patchable entries, the public symbol remains a valid BTI landing
+point. Entry NOPs follow BTI. The patch table points to the first
+prefix NOP if present, otherwise to the first entry NOP.
+
+The backend rejects GCS, B-key and PC-modified signing and XRay
+instrumentation when combined with branch protection.
 The separate `aarch64-unknown-linux-pauthtest` target keeps its own ABI.
 
 ## AArch64 GNU debug information

@@ -123,13 +123,44 @@ def main(compiler, plugin):
                 run(gcc, "-fuse-ld=bfd", "main.c", obj, "-o", "probe")
                 run(*runner, "./probe")
             print(f"AArch64 branch protection {mode or 'default'} passed")
+        # BTI remains the public entry. Prefix NOPs precede that point
+        # and the table must not identify BTI itself as a patchable NOP.
+        for mode, before, after in (("bti", 0, 3), ("bti,pac-ret,leaf", 1, 2),
+                                    ("bti", 3, 0), ("pac-ret", 0, 3)):
+            run(*rustc, "--target=" + target, "-Zbranch-protection=" + mode,
+                f"-Zpatchable-function-entry={before + after},{before}",
+                "--emit=obj=pad.o", "branch.rs")
+            run(gcc, "-fuse-ld=bfd", "-no-pie", "main.c", "pad.o", "-o", "probe")
+            run(*runner, "./probe")
+            run(prefix + "objcopy", "--dump-section", "__patchable_function_entries=table",
+                "--dump-section", ".text=code", "probe", "copy")
+            table = {entry for entry, in struct.iter_unpack("<Q", (root / "table").read_bytes())}
+            base = int(next(line.split()[3] for line in run(prefix + "objdump", "-h", "probe").splitlines()
+                            if len(line.split()) > 3 and line.split()[1] == ".text"), 16)
+            code = (root / "code").read_bytes()
+            symbols = {row.split()[2]: int(row.split()[0], 16)
+                       for row in run(prefix + "nm", "probe").splitlines() if len(row.split()) == 3}
+            for name in ("outer", "leaf"):
+                public = symbols[name]
+                start = public - 4 * before
+                pos = public - base
+                if "bti" in mode:
+                    if struct.unpack_from("<I", code, pos)[0] != 0xD503245F:
+                        raise SystemExit(f"Missing patchable BTI for {name} in {mode}")
+                    pos += 4
+                record = start if before else base + pos
+                nop = struct.pack("<I", 0xD503201F)
+                if (record not in table or code[start - base:public - base] != nop * before
+                        or code[pos:pos + 4 * after] != nop * after):
+                    raise SystemExit(f"Incorrect patch record or padding for {name} in {mode}")
+            print(f"AArch64 branch protection {mode}, {before} prefix and {after} entry NOPs passed")
         if control:
             return
         for triple, setting, extras, expected in (
             (target, "pac-ret,b-key", [], "supports bti"),
             (target, "pac-ret,pc", [], "supports bti"),
             (target, "gcs", [], "supports bti"),
-            (target, "bti", ["-Zpatchable-function-entry=3,1"], "cannot be combined"),
+            (target, "bti", ["-Zinstrument-xray=always"], "cannot be combined"),
             ("aarch64-apple-darwin", "bti", [], "requires AArch64 GNU/Linux"),
             ("aarch64-pc-windows-msvc", "pac-ret", [], "requires AArch64 GNU/Linux"),
         ):

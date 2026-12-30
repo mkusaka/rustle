@@ -771,7 +771,7 @@ def valid_thread_output(name, stdout):
     raise ValueError("Unknown threaded fixture")
 
 
-def valid_racing_hooks(stdout, stderr):
+def valid_racing_hooks(stdout, stderr, source_path):
     # Ten joined waves each have ten panics at each of two sites. The hook
     # is process-wide, so any worker may see the default hook, either of
     # the printing hooks, or a silent hook installed by a different worker.
@@ -779,7 +779,8 @@ def valid_racing_hooks(stdout, stderr):
     if any(line not in {b"hello yes this is a\n", b"hello yes this is a part 2\n"} for line in lines):
         return False
     note = b"note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
-    header = re.compile(rb"\nthread '<unnamed>' \((\d+)\) panicked at src/main\.rs:(24|34):5:\nexplicit panic\n")
+    header = re.compile(rb"\nthread '<unnamed>' \((\d+)\) panicked at " + re.escape(source_path)
+                        + rb":(24|34):5:\nexplicit panic\n")
     count = pos = 0
     waves = 1
     seen = Counter()
@@ -801,10 +802,10 @@ def valid_racing_hooks(stdout, stderr):
     return waves <= 10 and count + len(lines) <= 200
 
 
-def same_output(name, actual, expected):
+def same_output(name, actual, expected, *, source_path=b"src/main.rs"):
     if name == "panics/panic-handler-flail-wildly.rs":
         return (len(actual) == len(expected) == 1
-                and all(valid_racing_hooks(*run) for run in (actual[0], expected[0])))
+                and all(valid_racing_hooks(*run, source_path) for run in (actual[0], expected[0])))
     if name == "abi/stack-probes.rs":
         # The driver prints stderr from two separate child processes.
         # OS thread IDs in the SIGSEGV handler differ on every invocation.
