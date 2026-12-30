@@ -21,11 +21,12 @@ after("lib.rs", "        let target_features = match sess.target.arch {", """
             Arch::X86_64 if rustle_softfloat(sess) => {
                 vec![sym::fxsr, Symbol::intern("x87"), Symbol::intern("soft-float")]
             }
+            Arch::S390x if rustle_softfloat(sess) => vec![Symbol::intern("soft-float")],
             Arch::AArch64 if rustle_softfloat(sess) => vec![],""")
 after("lib.rs", "use rustc_target::spec::{Arch, CfgAbi, Env, Os};", """
 
 fn rustle_softfloat(sess: &EarlySession) -> bool {
-    matches!(sess.target.arch, Arch::X86_64 | Arch::AArch64)
+    matches!(sess.target.arch, Arch::X86_64 | Arch::AArch64 | Arch::S390x)
         && sess.target.rustc_abi == Some(rustc_target::spec::RustcAbi::Softfloat)
 }
 """)
@@ -57,5 +58,27 @@ after("base.rs", "    fx.bcx.seal_all_blocks();", """
             ty.is_float() || ty.is_vector()
         }) {
             tcx.dcx().fatal("Rustle cannot emit floating-point or SIMD values on a soft-float target");
+        }
+    }""")
+
+# On s390x a direct near call emits BRASL with a PLT relocation. A far
+# call embeds the absolute address inline, which cannot be linked as PIC.
+# Clone the reference so a separate func_addr keeps its original binding.
+after("base.rs", "    fx.bcx.seal_all_blocks();", """
+    if tcx.sess.target.arch == rustc_target::spec::Arch::S390x
+        && tcx.sess.target.os == rustc_target::spec::Os::Linux
+    {
+        use cranelift_codegen::ir::InstructionData as Data;
+        let f = &mut fx.bcx.func.stencil;
+        for block in f.layout.blocks() {
+            for inst in f.layout.block_insts(block) {
+                let (Data::Call { func_ref, .. } | Data::TryCall { func_ref, .. })
+                    = &mut f.dfg.insts[inst] else { continue };
+                if !f.dfg.ext_funcs[*func_ref].colocated {
+                    let mut direct = f.dfg.ext_funcs[*func_ref].clone();
+                    direct.colocated = true;
+                    *func_ref = f.dfg.ext_funcs.push(direct);
+                }
+            }
         }
     }""")

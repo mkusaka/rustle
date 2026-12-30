@@ -48,6 +48,7 @@ check("riscv64imac-unknown-none-elf", b"LP64D calling convention")
 check("aarch64-unknown-linux-gnu_ilp32", b"cannot emit AArch64 ILP32")
 check("aarch64_be-unknown-linux-gnu", b"cannot emit big-endian AArch64")
 check("aarch64-unknown-none-softfloat", ("elf", 2, 1, 0, 0, 183, 0))
+check("s390x-unknown-none-softfloat", ("elf", 2, 2, 0, 0, 22, 0))
 check("x86_64-unknown-trusty", ("elf", 2, 1, 0, 0, 62, 0))
 check("riscv64gc-unknown-linux-gnu", b"explicit CPU", "-Ctarget-cpu=native")
 check("riscv64gc-unknown-linux-gnu", b"requires target feature d", "-Ctarget-feature=-d")
@@ -57,7 +58,8 @@ check("x86_64-unknown-helenos", ("elf", 2, 1, 0, 0, 62, 0))
 check("riscv64gc-unknown-managarm-mlibc", ("elf", 2, 1, 0, 0, 243, 5))
 check("x86_64-fortanix-unknown-sgx", b"SGX LVI hardening")
 for target in ("x86_64-unknown-uefi", "x86_64-unknown-none",
-               "aarch64-unknown-none-softfloat", "aarch64v8r-unknown-none-softfloat"):
+               "aarch64-unknown-none-softfloat", "aarch64v8r-unknown-none-softfloat",
+               "s390x-unknown-none-softfloat"):
     check(target, b"soft-float signatures", source=matrix["SOURCE"] + b"""
 #[unsafe(no_mangle)] pub extern "C" fn second(_a: f64, b: f64) -> f64 { b }
 """)

@@ -88,8 +88,10 @@ fn rustle_stack_fixes<'tcx>(
         // must precede PackF32 at a shared index during entry decoding.
         fixes.sort_by_key(|&(index, _)| index);
     }
+    let linux = tcx.sess.target.os == rustc_target::spec::Os::Linux;
+    let darwin_c = tcx.sess.target.is_like_darwin && abi.conv == CanonAbi::C;
     if tcx.sess.target.arch != Arch::X86_64
-        || tcx.sess.target.os != rustc_target::spec::Os::Linux
+        || (!linux && !darwin_c)
         || tcx.sess.target.pointer_width != 64
         || !matches!(
             abi.conv,
@@ -101,6 +103,9 @@ fn rustle_stack_fixes<'tcx>(
                 .fatal("wide SIMD by-value ABI requires SysV AMD64");
         }
         return (fixes, alignment, plan);
+    }
+    if darwin_c && (adapted_register(&abi.ret) || abi.args.iter().any(adapted_register)) {
+        tcx.dcx().fatal("wide SIMD by-value ABI requires SysV AMD64");
     }
     if x87_register(&abi.ret) {
         plan.result = 10;
@@ -130,6 +135,9 @@ fn rustle_stack_fixes<'tcx>(
             let ty = param.value_type;
             if let ArgumentPurpose::StructArgument(size) = param.purpose {
                 let align = arg.layout.align.bytes();
+                if darwin_c && align > 16 {
+                    tcx.dcx().fatal("Rustle cannot realign x86-64 Darwin stack arguments above 16 bytes");
+                }
                 alignment = alignment.max(align);
                 let aligned = stack.next_multiple_of(align);
                 if aligned != stack {

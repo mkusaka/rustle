@@ -65,7 +65,7 @@ A target can have further problems behind that diagnostic.
 | x86-64 x32 ABI | 1 |
 
 The compiler rejects Fortanix SGX because it cannot provide the required
-LVI mitigations. On x86-64 and AArch64 soft-float targets an integer
+LVI mitigations. On x86-64, s390x and AArch64 soft-float targets an integer
 identity function can compile, but floating-point and SIMD signatures or
 intermediate values can require the wrong registers. Rustle rejects
 those cases. These checks do not inspect instructions inside assembly.
@@ -219,3 +219,17 @@ registers and the alignment of stack arguments. GNU, musl and bare-metal
 RV64GC objects contributed 1,560 mixed-compiler calls plus 780 controls.
 The variadic probe adds 608 cross-compiler calls and 608 controls on GNU and bare metal.
 Defining RV64 variadic functions remains unsupported.
+
+### s390x and x86-64 ABI checks
+
+Run `python3 tools/test-s390x-direct.py "$root/bin/rustc" "$plugin"`
+with readelf and rust-lld installed. It checks PLT relocations for
+direct calls to external functions on GNU and musl Linux and links
+each object into a shared library with text relocations forbidden.
+It also checks integer codegen and the floating-point diagnostic on
+bare-metal s390x. These are compile and link checks only.
+
+Run `python3 tools/test-x64-aggregate.py "$root/bin/rustc" "$plugin"`
+with Unicorn to exercise C aggregate calls and returns on Linux,
+Darwin and Windows. On Darwin, x86-64 C stack arguments support
+alignment up to 16 bytes. Greater alignment is rejected.
