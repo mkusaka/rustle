@@ -57,6 +57,14 @@ class RustupCargo(unittest.TestCase):
                 self.assertIn(key, result.stderr)
                 self.assertFalse(result.stdout)
 
+    def test_nested_workspace_commands(self):
+        for cmd, args in (("metadata", ["--format-version=1"]), ("locate-project", []),
+                          ("tree", []), ("pkgid", []), ("generate-lockfile", []),
+                          ("vendor", ["offline sources"]), ("fetch", ["--target", "aarch64-unknown-linux-gnu"])):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.invoke("--offline", "rustle", cmd, *args),
+                                 ["cargo", "--offline", cmd, *args])
+
     def test_project_commands(self):
         for command in ("new", "init", "pkgid"):
             with self.subTest(command=command):

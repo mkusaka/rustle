@@ -801,9 +801,12 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
     let command = &args[usize::from(external)..];
     // Resolve Cargo's built-in aliases before applying command-specific checks.
     let action = match command.first().map(String::as_str) {
-        // Workspace queries and vendoring use Cargo's unmodified view of the project.
+        // Workspace queries and dependency preparation use Cargo's unmodified view of the project.
         // Keep this list limited to built-ins that do not compile targets.
-        Some("metadata" | "locate-project" | "tree" | "pkgid" | "vendor") => {
+        Some(
+            "metadata" | "locate-project" | "tree" | "pkgid" | "vendor" | "fetch"
+            | "generate-lockfile",
+        ) => {
             return Err(query_cargo()?.args(command).exec().into());
         }
         Some("b") => "build",

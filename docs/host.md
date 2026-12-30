@@ -336,8 +336,13 @@ through the portable CLI. The short aliases b, c, d, r and t also work.
 `cargo +rustle package` verifies the extracted crate with Rustle and writes
 the archive under `target/rustle/<cache-key>/package/` by default.
 
-The shim forwards metadata, fetch, new, init, pkgid, add, remove (or rm),
-update and vendor to the host Cargo. For example, run `cargo +rustle new hello`
+Both `cargo +rustle` and `cargo rustle` accept metadata, locate-project, tree,
+pkgid, fetch, generate-lockfile and vendor. For example,
+`cargo rustle fetch --target aarch64-unknown-linux-gnu` resolves dependencies
+without compiling the project.
+
+The shim also forwards new, init, add, remove (or rm),
+and update to the host Cargo. For example, run `cargo +rustle new hello`
 followed by `cd hello` and `cargo +rustle run`. Use `cargo +rustle vendor`
 to copy registry and Git dependencies for offline builds. Merge the printed
 source configuration into `.cargo/config.toml` before running

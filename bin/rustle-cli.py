@@ -24,7 +24,7 @@ cargo [+toolchain] rustle test [Cargo arguments] [-- libtest arguments]
 cargo [+toolchain] rustle bench [Cargo arguments] [-- benchmark arguments] (Cranelift only)
 cargo [+toolchain] rustle nextest run [nextest arguments] (Cranelift only)
 cargo [+toolchain] rustle watch [--run | --run-tests] [Cargo arguments]
-cargo [+toolchain] rustle (metadata|locate-project|tree|pkgid|vendor) [Cargo arguments]
+cargo [+toolchain] rustle (metadata|locate-project|tree|pkgid|vendor|fetch|generate-lockfile) [Cargo arguments]
 cargo [+toolchain] rustle doctor
 cargo [+toolchain] rustle daemon start|status|stop
 
@@ -1476,7 +1476,7 @@ def main(args):
     command = {"b": "build", "c": "check", "d": "doc", "r": "run", "t": "test"}.get(command, command)
     env = os.environ.copy()
     installed_defaults(env)
-    if command in ("metadata", "locate-project", "tree", "pkgid", "vendor"):
+    if command in ("metadata", "locate-project", "tree", "pkgid", "vendor", "fetch", "generate-lockfile"):
         cargo = env.get("CARGO") or "cargo"
         os.execvpe(cargo, [cargo, command, *rest], env)
     if command == "doctor":
