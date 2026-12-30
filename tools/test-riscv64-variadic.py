@@ -1,4 +1,4 @@
-"""Pass C variadic arguments from Rustle into independent LLVM RV64 receivers."""
+"""Pass C variadic arguments between LLVM and Rustle RV64 functions."""
 from itertools import product
 from pathlib import Path
 import runpy
@@ -63,14 +63,17 @@ def main(compiler, plugin):
     objdump, = (sysroot / "lib/rustlib").glob("*/bin/llvm-objdump")
     senders, receivers, cases = fixture()
     for target in ("riscv64gc-unknown-linux-gnu", "riscv64gc-unknown-none-elf"):
-        callee = rv["compile_code"](compiler, objdump, target, "llvm", receivers)
-        for engine in ("llvm", plugin):
-            caller = rv["compile_code"](compiler, objdump, target, engine, senders)
+        stock = rv["compile_code"](compiler, objdump, target, "llvm", receivers)
+        rustle = rv["compile_code"](compiler, objdump, target, plugin, receivers, linked=True)
+        llvm_send = rv["compile_code"](compiler, objdump, target, "llvm", senders)
+        rustle_send = rv["compile_code"](compiler, objdump, target, plugin, senders)
+        for label, caller, callee in (("control", llvm_send, stock), ("send", rustle_send, stock),
+                                      ("receive", llvm_send, rustle)):
             for send, recv, result, expected in cases:
                 actual = rv["execute"](caller[send], callee[recv], result, False)
                 if actual != expected:
-                    raise AssertionError((target, engine == "llvm", recv, hex(actual), hex(expected)))
-        print(f"{target} passed {len(cases)} variadic calls and matching controls")
+                    raise AssertionError((target, label, recv, hex(actual), hex(expected)))
+        print(f"{target} passed {2*len(cases)} variadic cross-calls and {len(cases)} controls")
 
 
 if __name__ == "__main__":

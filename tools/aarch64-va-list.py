@@ -153,13 +153,13 @@ old = path.read_text().split("        sym::va_arg => {", 1)[1].split("\n        
 start, old_impl = old.split("            if fx.tcx.sess.target.arch != Arch::X86_64", 1)
 inject("intrinsics/mod.rs", old, start + """
             let spec = &fx.tcx.sess.target;
-            if spec.arch == Arch::AArch64 && fx.pointer_type == types::I64
+            if matches!(spec.arch, Arch::AArch64 | Arch::RiscV64) && fx.pointer_type == types::I64
                 && spec.endian == rustc_abi::Endian::Little && !crate::rustle_softfloat(fx.tcx.sess)
-                && (crate::rustle_elf_aapcs64(spec) || spec.is_like_darwin || spec.is_like_windows) {
+                && (crate::rustle_elf_aapcs64(spec) || spec.is_like_darwin || spec.is_like_windows || spec.arch == Arch::RiscV64) {
                 let ty = match ty {
                     Some(t @ (types::I32 | types::I64 | types::I128 | types::F64)) => t,
                     Some(types::F128) if crate::rustle_elf_aapcs64(spec) => types::F128,
-                    _ => fx.tcx.dcx().span_fatal(source_info.span, "unsupported AArch64 va_arg type"),
+                    _ => fx.tcx.dcx().span_fatal(source_info.span, "unsupported AArch64 or RV64 va_arg type"),
                 };
                 let base = ap.load_scalar(fx);
                 let flags = MemFlagsData::trusted();

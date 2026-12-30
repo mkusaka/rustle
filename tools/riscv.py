@@ -71,3 +71,39 @@ inject(src / "unwind_module.rs", anchor, """
         if rvc && let cranelift_object::object::FileFlags::Elf { e_flags, .. } = &mut product.object.flags {
             *e_flags |= cranelift_object::object::elf::EF_RISCV_RVC;
         }""")
+
+anchor = "    let preserve_frame_pointer = sess.target.arch == rustc_target::spec::Arch::X86_64"
+inject(lib, anchor, anchor + "\n        || sess.target.arch == Arch::RiscV64")
+anchor = "    let func_id = module.declare_function(name, Linkage::Local, &sig).unwrap();"
+inject(src / "base.rs", anchor, anchor + """
+    let func_id = if tcx.sess.target.arch == rustc_target::spec::Arch::RiscV64
+        && FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(instance, ty::List::empty()).c_variadic
+    {
+        if cgu_name == rustc_span::sym::dummy_cgu_name {
+            tcx.dcx().span_fatal(mir.span, "RV64 variadic functions require AOT");
+        }
+        crate::abi::rustle_rv64_entry(tcx, module, func_id, &sig)
+    } else { func_id };""")
+with (src / "abi/mod.rs").open("a") as out:
+    out.write("\n" + Path(__file__).with_name("riscv64-va-list.rs").read_text())
+
+anchor = "fn prepare_va_list(fx: &mut FunctionCx<'_, '_, '_>) -> (usize, usize, bool) {"
+inject(src / "abi/mod.rs", anchor, anchor + """
+    if fx.tcx.sess.target.arch == Arch::RiscV64 && fx.fn_abi.conv == CanonAbi::C {
+        let words = rustle_rv64_words(fx.tcx, &fx.bcx.func.signature);
+        return (words.min(8), words.saturating_sub(8) * 8, false);
+    }""")
+anchor = "    // SysV's save area contains six 8-byte GPR slots and eight 16-byte"
+inject(src / "abi/mod.rs", anchor, """
+    if fx.tcx.sess.target.arch == Arch::RiscV64 {
+        assert_eq!(place.layout().size.bytes(), 8);
+        let base = place.to_ptr().get_addr(fx);
+        let frame = fx.bcx.ins().get_frame_pointer(types::I64);
+        // The frame record is 16 bytes below entry sp. If all GP slots
+        // are used, there is no adapter and fp counts named stack bytes.
+        let offset = if gp < 8 { 16 + gp * 8 } else { fp };
+        let cursor = fx.bcx.ins().iadd_imm_u(frame, 16 + offset as i64);
+        fx.bcx.ins().store(MemFlagsData::trusted(), cursor, base, 0);
+        return;
+    }
+""" + anchor)

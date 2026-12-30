@@ -40,7 +40,8 @@ change("unwind_module.rs", """        _relocs: &[ModuleReloc],
     ) -> ModuleResult<()> {
         self.module.define_function_bytes(_func_id, _alignment, _bytes, _relocs)?;
         if self.module.isa().triple().binary_format == target_lexicon::BinaryFormat::Elf {
-            self.unwind_context.add_local_x64_call(_func_id, _bytes);
+            let rv64 = matches!(self.module.isa().triple().architecture, target_lexicon::Architecture::Riscv64(_));
+            self.unwind_context.add_local_call(_func_id, _bytes, rv64);
         }
         Ok(())
     }""")
@@ -53,12 +54,17 @@ impl UnwindContext {
     // The local adapter has one of two forms. A tail jump never changes
     // the CFA. The returning form saves RBP immediately after loading
     // the target and restores it in LEAVE, just before RET.
-    pub(crate) fn add_local_x64_call(&mut self, id: FuncId, code: &[u8]) {
+    pub(crate) fn add_local_call(&mut self, id: FuncId, code: &[u8], rv64: bool) {
         use gimli::{Register, write::{CallFrameInstruction as Cfi, FrameDescriptionEntry}};
         let Some(cie) = self.cie_id else { return };
         let size = u32::try_from(code.len()).unwrap();
         let mut fde = FrameDescriptionEntry::new(address_for_func(id), size);
-        if code.ends_with(&[0xc9, 0xc3]) {
+        if rv64 {
+            fde.add_instruction(4, Cfi::CfaOffset(80));
+            fde.add_instruction(8, Cfi::Offset(Register(1), -72));
+            fde.add_instruction(size - 8, Cfi::Restore(Register(1)));
+            fde.add_instruction(size - 4, Cfi::CfaOffset(0));
+        } else if code.ends_with(&[0xc9, 0xc3]) {
             let start = if code.starts_with(&[0x4c, 0x8b, 0x9c, 0x24]) { 8 } else { 3 };
             assert!(code[start..].starts_with(&[0x55, 0x48, 0x89, 0xe5]));
             let push_end = start as u32 + 1;

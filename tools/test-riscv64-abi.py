@@ -74,7 +74,7 @@ def fixture():
     return "\n".join(src).encode(), cases
 
 
-def compile_code(compiler, objdump, target, engine, source):
+def compile_code(compiler, objdump, target, engine, source, *, linked=False):
     cmd = [compiler, "-Zcodegen-backend=" + engine, "--target", target, "-Cpanic=abort",
            "--crate-type=lib", "-O", "-Awarnings", "--emit=obj", "-o", "abi.o", "-"]
     if engine == "llvm":
@@ -84,6 +84,22 @@ def compile_code(compiler, objdump, target, engine, source):
                                 env=dict(os.environ, RUSTC_BOOTSTRAP="1"))
         if result.returncode:
             raise RuntimeError(f"compilation failed for {target}")
+        if linked:
+            # Keep local adapter relocations and the actual linked CLIF body.
+            # An ELF link resolves the RV64 CALL_PLT pair and requires every
+            # reference to have a definition in the probe.
+            subprocess.run([objdump.with_name("rust-lld"), "-flavor", "gnu", "-m", "elf64lriscv",
+                            "-Ttext=" + hex(CALLEE), "-e", "0", "abi.o", "-o", "abi.elf"],
+                           cwd=cwd, check=True, timeout=30)
+            subprocess.run([objdump.with_name("llvm-objcopy"), "-O", "binary", "-j", ".text",
+                            "abi.elf", "text.bin"], cwd=cwd, check=True, timeout=30)
+            text = (Path(cwd) / "text.bin").read_bytes()
+            if not 0 < len(text) < END - CALLEE:
+                raise AssertionError("invalid linked image size")
+            symbols = subprocess.check_output([objdump.with_name("llvm-nm"), "--defined-only",
+                                               "abi.elf"], cwd=cwd, text=True, timeout=30)
+            return {name: (text, int(addr, 16)) for addr, name in
+                    re.findall(r"^([a-f0-9]+) T (read_\w+)$", symbols, re.M)}
         disassembly = subprocess.check_output(
             [objdump, "-dr", "--show-all-symbols", "--disassemble-zeroes", "abi.o"],
             cwd=cwd, text=True, timeout=30)
@@ -116,11 +132,15 @@ def execute(caller, callee, result, narrow):
     cpu = Uc(UC_ARCH_RISCV, UC_MODE_RISCV64)
     cpu.mem_map(CALLER, STACK - CALLER + 4096)
     cpu.mem_write(CALLER, bytes(caller))
+    entry = CALLEE
+    if isinstance(callee, tuple):
+        callee, entry = callee
+        assert CALLEE <= entry < CALLEE + len(callee)
     cpu.mem_write(CALLEE, bytes(callee))
     cpu.reg_write(UC_RISCV_REG_MSTATUS, 3 << 13)
     cpu.reg_write(UC_RISCV_REG_SP, STACK)
     cpu.reg_write(UC_RISCV_REG_RA, END)
-    for i, bits in enumerate([CALLEE, LAST, FIRST, SECOND]):
+    for i, bits in enumerate([entry, LAST, FIRST, SECOND]):
         cpu.reg_write(UC_RISCV_REG_A0 + i, bits)
     for i, bits in enumerate(FP):
         cpu.reg_write(UC_RISCV_REG_FA0 + i, bits | (0xffffffff00000000 if narrow else 0))

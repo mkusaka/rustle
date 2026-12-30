@@ -228,8 +228,10 @@ python3 tools/test-riscv64-variadic.py "$root/bin/rustc" "$plugin"
 Fixed calls exercise the transition from floating-point to integer
 registers and the alignment of stack arguments. GNU, musl and bare-metal
 RV64GC objects contributed 1,560 mixed-compiler calls plus 780 controls.
-The variadic probe adds 608 cross-compiler calls and 608 controls on GNU and bare metal.
-Defining RV64 variadic functions remains unsupported.
+The variadic probe adds 1,216 mixed calls and 608 controls on GNU and
+bare metal. It tests both callers and definitions. An AOT entry stub
+saves unused argument registers immediately before the unnamed stack
+arguments. The probe covers LP64D only.
 
 ### s390x and x86-64 ABI checks
 
@@ -257,7 +259,10 @@ are checked. This uses the Linux unwinder and does not run FreeBSD.
 Run `python3 tools/test-local-x64-wide.py "$root/bin/rustc" "$plugin"`
 on Linux x86-64 with AVX2 to check x87 and wide vector arguments and
 returns in 12 ELF targets against native C callbacks. AVX-512F hosts
-also run the 512-bit cases. The test links complete rlib archives.
+also run the 512-bit cases. The test links complete rlib
+archives and standalone objects. It checks the ELF identity and machine
+fields of each standalone object against the stock compiler. The object
+merge requires GNU ld.bfd with x86-64 ELF support.
 
 ### Standard library guide examples
 
