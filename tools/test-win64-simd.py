@@ -1,7 +1,6 @@
 """Cross-call Windows and SysV SIMD argument slots using independent LLVM controls."""
 from pathlib import Path
 import runpy
-import subprocess
 import sys
 
 from unicorn import Uc, UC_ARCH_X86, UC_MODE_64
@@ -165,8 +164,6 @@ def execute(caller, callee, width, result, index, xmm, sysv=False):
 
 
 def main(compiler, plugin):
-    root = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
-    objdump, = (root / "lib/rustlib").glob("*/bin/llvm-objdump")
     for target in ("x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu", "x86_64-pc-windows-gnullvm",
                    "x86_64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-unknown-freebsd"):
         sysv = "windows" not in target
@@ -175,8 +172,8 @@ def main(compiler, plugin):
             abis = ("C", "sysv64", "win64", "vectorcall") if "linux" in target else ("C", "sysv64")
         for abi in abis:
             source, cases = fixture(abi, sysv)
-            stock = h["compile_code"](compiler, objdump, target, "llvm", source)
-            rustle = h["compile_code"](compiler, objdump, target, plugin, source)
+            stock = h["compile_code"](compiler, target, "llvm", source)
+            rustle = h["compile_code"](compiler, target, plugin, source)
             for label, sender, receiver in (("control", stock, stock), ("receive", stock, rustle),
                                             ("send", rustle, stock)):
                 for key, width, result, index, xmm, suffix in cases:

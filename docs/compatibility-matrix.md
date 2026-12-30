@@ -1190,8 +1190,11 @@ pointer after named stack arguments. The s390x implementation supports
 promoted 32-bit integers, 64-bit integers, pointers and doubles.
 
 Run `python3 tools/test-x64-aggregate.py "$root/bin/rustc" "$plugin"`
-with Unicorn to exercise C aggregate calls and returns on Linux,
-Darwin and Windows. On Darwin, x86-64 C calls use a local
+with Unicorn and pyelftools to exercise C aggregate calls and returns
+on Linux, Darwin and Windows. The x64 probes read ELF, Mach-O and
+COFF directly. They apply only the fixture's local adapter calls and
+memory routine relocations. An unrecognized relocation inside a probe
+fails the test. On Darwin, x86-64 C calls use a local
 adapter for stack alignment above 16 bytes. The emulator checks 32-byte
 and 64-byte alignment on entry and the XMM count for variadic calls.
 Realigned calls that can unwind are rejected.
@@ -1394,7 +1397,7 @@ flags remain unverified.
 
 `python3 tools/test-win64-simd.py "$root/bin/rustc" "$plugin"` compares
 MSVC, GNU and GNU-LLVM Windows objects and SysV objects from Linux,
-Darwin and FreeBSD under Unicorn. Across 17 target and ABI combinations,
+Darwin and FreeBSD under Unicorn with pyelftools installed. Across 17 target and ABI combinations,
 the harness checks 4,984 mixed calls and 2,492 LLVM controls. It exercises
 register and stack placement, symbol decoration, payload bits, hidden
 return pointers, alignment and nonvolatile registers. Single-lane cases
@@ -1421,7 +1424,7 @@ for target in aarch64-unknown-linux-gnu riscv64gc-unknown-linux-gnu; do
 done
 ```
 
-On x86-64 Linux with AVX, GCC, Unicorn and the pinned llvm-tools, run
+On x86-64 Linux with AVX, GCC, Unicorn and pyelftools, run
 `python3 tools/test-win64-wide.py "$root/bin/rustc" --llvm-control`
 to check the LLVM calling convention independently. Replace
 `--llvm-control` with `"$plugin"` to cross-call both compilers.
@@ -1544,7 +1547,7 @@ unverified.
 ### x86-64 variadic calls
 
 Run `python3 tools/test-win64-variadic.py "$root/bin/rustc" "$plugin"`
-with Unicorn and the pinned llvm-tools installed. Each of MSVC, GNU
+with Unicorn and pyelftools installed. Each of MSVC, GNU
 and GNU-LLVM has 199 control calls, 199 Rustle caller cases and 199
 Rustle callee cases. The fixtures include fixed floating-point slots,
 indirect arguments, named SIMD arguments, direct vector returns and a hidden return pointer. These are COFF object

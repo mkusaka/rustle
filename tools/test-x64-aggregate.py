@@ -5,12 +5,14 @@ import subprocess
 import sys
 import tempfile
 import re
+
 from unicorn import Uc, UC_ARCH_X86, UC_MODE_64
 from unicorn.x86_const import (UC_X86_REG_RSP, UC_X86_REG_RIP, UC_X86_REG_RCX,
                               UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX,
                               UC_X86_REG_RAX, UC_X86_REG_XMM0, UC_X86_REG_XMM1,
                               UC_X86_REG_XMM2, UC_X86_REG_XMM3)
 
+bodies = runpy.run_path(str(Path(__file__).with_name("x64_probe.py")))["bodies"]
 SOURCE = runpy.run_path(str(Path(__file__).with_name("target-matrix.py")))["SOURCE"]
 GOT, MEMCPY, MEMSET = 0x31000, 0x32000, 0x33000
 SEND, READ, END, STACK = 0x10000, 0x20000, 0x30000, 0x5fff8
@@ -55,7 +57,7 @@ def fixture(align, reduced=False):
     return "\n".join(src).encode(), cases
 
 
-def compile_code(compiler, objdump, target, engine, source, *, win_copies=None):
+def compile_code(compiler, target, engine, source, *, win_copies=None):
     cmd = [compiler, "-Zcodegen-backend=" + engine, "--target", target, "-Cpanic=abort",
            "--crate-type=lib", "-O", "-Awarnings", "--emit=obj", "-o", "abi.o", "-"]
     if engine == "llvm":
@@ -64,57 +66,26 @@ def compile_code(compiler, objdump, target, engine, source, *, win_copies=None):
         result = subprocess.run(cmd, cwd=cwd, input=source, capture_output=True, timeout=90)
         if result.returncode:
             raise RuntimeError(f"compilation failed for {target}")
-        disassembly = subprocess.check_output(
-            [objdump, "-dr", "--show-all-symbols", "--disassemble-zeroes", "abi.o"],
-            cwd=cwd, text=True, timeout=30)
+        data = Path(cwd, "abi.o").read_bytes()
     code = {}
     branches = []
-    active = None
-    for line in disassembly.splitlines():
-        if line.startswith("Disassembly of section"):
-            active = None
-            continue
-        label = re.fullmatch(r"([0-9a-f]+) <_?((?:read|send)_\w+(?:@@\d+)?|\.Lfn[0-9a-f]+|__rustle_winvec_[0-9a-f]+)>:", line)
-        if label:
-            address, name = label.groups()
-            if name in code:
-                raise AssertionError("duplicate probe symbol")
-            active = code[name] = bytearray()
-            start = int(address, 16)
-            continue
-        if active is None or not line.strip() or re.fullmatch(r"[0-9a-f]+ <[^>]+>:", line):
-            continue
-        branch = re.fullmatch(r"\s*([0-9a-f]+):\s+(?:X86_64_RELOC_BRANCH\s+_|IMAGE_REL_AMD64_REL32\s+)(\.Lfn[0-9a-f]+|__rustle_winvec_[0-9a-f]+)", line)
-        if not branch:
-            branch = re.fullmatch(r"\s*([0-9a-f]+):\s+R_X86_64_PLT32\s+(\.Lfn[0-9a-f]+)-0x4", line)
-        if branch:
-            offset = int(branch[1],16) - start
+    for name, active, sites in bodies(data):
+        if name in code:
+            raise AssertionError("duplicate probe symbol")
+        code[name] = active
+        for offset, kind, dest in sites:
             if not 0 < offset <= len(active)-4 or active[offset:offset+4] != bytes(4):
-                raise AssertionError("unexpected local branch displacement")
-            branches.append((name, offset, branch[2]))
-            continue
-        if win_copies is not None:
-            reloc = re.fullmatch(r"\s*([0-9a-f]+):\s+IMAGE_REL_AMD64_REL32\s+\.refptr\.memcpy", line)
-            if reloc:
-                offset = int(reloc[1], 16) - start
-                if offset <= 0 or offset != len(active) - 4 or active[offset:] != bytes(4):
-                    raise AssertionError("unexpected COFF memcpy pointer displacement")
+                raise AssertionError(f"unexpected displacement in {name}")
+            if kind in ("call", "rel32") and re.fullmatch(r"\.Lfn[0-9a-f]+|__rustle_winvec_[0-9a-f]+", dest):
+                branches.append((name, offset, dest))
+            elif kind == "rel32" and win_copies is not None and dest == ".refptr.memcpy":
                 win_copies.setdefault(name, []).append(offset)
-                continue
-        relocation = re.fullmatch(
-            r"\s*([0-9a-f]+):\s+(?:R_X86_64_GOTPCREL\s+(memcpy|memset)-0x4|X86_64_RELOC_GOT\s+_(memcpy|memset)@GOTPCREL)", line)
-        if relocation:
-            offset = int(relocation[1],16) - start
-            if not 0 <= offset <= len(active)-4 or active[offset:offset+4] != bytes(4):
-                raise AssertionError("unexpected GOT addend")
-            pc = (SEND if name.startswith("send_") else READ) + offset + 4
-            got = GOT + (8 if "memset" in relocation.groups() else 0)
-            active[offset:offset+4] = (got - pc).to_bytes(4, "little", signed=True)
-            continue
-        word = re.match(r"\s*([0-9a-f]+):\s+((?:[0-9a-f]{2}\s+)+)", line)
-        if not word or int(word[1], 16) != start + len(active):
-            raise AssertionError(f"relocation or noncontiguous code in {name}: {line}")
-        active.extend(bytes.fromhex(word[2]))
+            elif kind == "got" and dest in ("memcpy", "memset"):
+                pc = (SEND if name.startswith("send_") else READ) + offset + 4
+                got = GOT + (8 if dest == "memset" else 0)
+                active[offset:offset+4] = (got - pc).to_bytes(4, "little", signed=True)
+            else:
+                raise AssertionError(f"unsupported relocation in {name}: {kind} {dest}")
     for name, offset, dest in branches:
         # Place the local, relocation-free adapter immediately after the caller.
         body = code[name]
@@ -158,8 +129,6 @@ def execute(caller, callee, result, windows, align):
 
 
 def main(compiler, plugin):
-    sysroot = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
-    objdump, = (sysroot / "lib/rustlib").glob("*/bin/llvm-objdump")
     extras = ("x86_64-unknown-freebsd", "x86_64-unknown-netbsd", "x86_64-unknown-openbsd",
               "x86_64-unknown-illumos", "x86_64-unknown-dragonfly", "x86_64-pc-solaris",
               "x86_64-linux-android", "x86_64-unknown-fuchsia", "x86_64-unknown-redox",
@@ -173,8 +142,8 @@ def main(compiler, plugin):
             alignments += (32, 64)
         for align in alignments:
             source, cases = fixture(align, target in extras)
-            stock = compile_code(compiler, objdump, target, "llvm", source)
-            rustle = compile_code(compiler, objdump, target, plugin, source)
+            stock = compile_code(compiler, target, "llvm", source)
+            rustle = compile_code(compiler, target, plugin, source)
             for label, sender, receiver in (("control",stock,stock),("send",rustle,stock),("receive",stock,rustle)):
                 for send, recv, result, expected in cases:
                     actual = execute(sender[send], receiver[recv], result, "windows" in target, align)
@@ -198,7 +167,7 @@ def main(compiler, plugin):
 """)
             counts[key] = min(fp, 8)
     for engine in ("llvm", plugin):
-        code = compile_code(compiler, objdump, "x86_64-apple-darwin", engine, "\n".join(src).encode())
+        code = compile_code(compiler, "x86_64-apple-darwin", engine, "\n".join(src).encode())
         for key, expected in counts.items():
             # movzx eax,al; ret
             if execute(code[key], bytes.fromhex("0fb6c0c3"), "u64", False, 16) != expected:
@@ -213,7 +182,7 @@ def main(compiler, plugin):
     sink(Page{a:word,b:word})
 }
 """
-    code = compile_code(compiler, objdump, "x86_64-apple-darwin", plugin, page)
+    code = compile_code(compiler, "x86_64-apple-darwin", plugin, page)
     # mov rax,[rsp+8]; ret
     if execute(code["send_page"], bytes.fromhex("488b442408c3"), "u64", False, 4096) != VALUE:
         raise AssertionError("wrong page-aligned stack argument")

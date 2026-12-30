@@ -2,7 +2,6 @@
 from itertools import product
 from pathlib import Path
 import runpy
-import subprocess
 import sys
 
 h = runpy.run_path(str(Path(__file__).with_name("test-x64-aggregate.py")))
@@ -150,8 +149,6 @@ def fixture():
 
 
 def main(compiler, plugin):
-    sysroot = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
-    objdump, = (sysroot / "lib/rustlib").glob("*/bin/llvm-objdump")
     source, cases = fixture()
     targets = ("x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu", "x86_64-pc-windows-gnullvm",
                "x86_64-apple-darwin", "x86_64-unknown-freebsd", "x86_64-unknown-netbsd",
@@ -159,8 +156,8 @@ def main(compiler, plugin):
                "x86_64-unknown-illumos", "x86_64-pc-solaris", "x86_64-unknown-fuchsia",
                "x86_64-unknown-redox", "x86_64-unknown-haiku", "x86_64-unknown-hurd-gnu")
     for target in targets:
-        stock = h["compile_code"](compiler, objdump, target, "llvm", source)
-        rustle = h["compile_code"](compiler, objdump, target, plugin, source)
+        stock = h["compile_code"](compiler, target, "llvm", source)
+        rustle = h["compile_code"](compiler, target, plugin, source)
         for label, sender, receiver in (("control", stock, stock), ("send", rustle, stock), ("receive", stock, rustle)):
             for send, recv, result, expected in cases:
                 actual = h["execute"](sender[send], receiver[recv], result, "windows" in target, 16)

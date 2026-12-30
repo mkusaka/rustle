@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 
+coff = runpy.run_path(str(Path(__file__).with_name("x64_probe.py")))["coff"]
 h = runpy.run_path(str(Path(__file__).with_name("test-x64-aggregate.py")))
 
 
@@ -468,8 +469,6 @@ pub extern "C" fn section_three(x:u16) -> u16 {{ x }}
 #[unsafe(link_section=".text$rustle_long")]
 pub unsafe extern "vectorcall" fn section_vector(x:V) -> V {{ x }}
 """
-    root = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
-    dump, = (root / "lib/rustlib").glob("*/bin/llvm-objdump")
     expected = {"section_one": ".xshort", "section_two": ".text$rustle_long",
                 "section_three": ".text$rustle_long"}
     if target.startswith("x86_64-"):
@@ -480,17 +479,11 @@ pub unsafe extern "vectorcall" fn section_vector(x:V) -> V {{ x }}
                    "-Zcodegen-backend=" + backend, "-Cpanic=abort", "-Awarnings",
                    "-o", "sections.o", "-"]
             subprocess.run(cmd, input=source, text=True, cwd=directory, check=True, timeout=90)
-            out = subprocess.check_output([dump, "-h", "-t", "sections.o"], cwd=directory,
-                                          text=True, timeout=30)
-            sections = {}
             seen = {}
-            for line in out.splitlines():
-                fields = line.split()
-                if len(fields) > 3 and fields[0].isdigit() and "TEXT" in fields:
-                    sections[int(fields[0]) + 1] = fields[1]
-                if "(sec " in line and fields[-1] in expected:
-                    index = int(line.split("(sec ", 1)[1].split(")", 1)[0])
-                    seen[fields[-1]] = sections[index]
+            for section, _, symbols, _ in coff(Path(directory, "sections.o").read_bytes()):
+                for _, symbol in symbols:
+                    if symbol in expected:
+                        seen[symbol] = section
             if seen != expected:
                 raise AssertionError((target, expected, seen))
 
@@ -529,8 +522,6 @@ def main(compiler, plugin):
             check_sections(compiler, plugin, target)
     check_linux(compiler, plugin)
     src, c = fixtures()
-    root = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
-    dump, = (root / "lib/rustlib").glob("*/bin/llvm-objdump")
     # Only the compiler-generated test bodies are used. Provide the one
     # supported external relocation through a native Win64 memcpy routine.
     prefix = """
@@ -555,7 +546,7 @@ def main(compiler, plugin):
         asm = [prefix]
         for engine, backend in (("llvm", "llvm"), ("rustle", plugin)):
             copies = {}
-            code = h["compile_code"](compiler, dump, target, backend, src, win_copies=copies)
+            code = h["compile_code"](compiler, target, backend, src, win_copies=copies)
             asm.extend(assembly(engine, code, copies))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
