@@ -104,7 +104,7 @@ fn rustle_stack_fixes<'tcx>(
         }
         return (fixes, alignment, plan);
     }
-    if local_c && (adapted_register(&abi.ret) || abi.args.iter().any(adapted_register)) {
+    if tcx.sess.target.is_like_darwin && (adapted_register(&abi.ret) || abi.args.iter().any(adapted_register)) {
         tcx.dcx().fatal("wide SIMD by-value ABI requires SysV AMD64");
     }
     if x87_register(&abi.ret) {

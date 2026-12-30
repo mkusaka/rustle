@@ -120,7 +120,9 @@ replace(
             let mut thunk_sig = fx.bcx.func.dfg.signatures[sig_ref].clone();
             thunk_sig.params = abi_params;
 
-            if rustle_local_sysv(fx.tcx) {
+            // The local adapter handles only the native integer/XMM banks.
+            // A wide vector or x87 result needs the ELF register wrapper.
+            if rustle_local_sysv(fx.tcx) && !wide.needed() {
                 if stack_align > 16 && fn_abi.can_unwind && fx.tcx.sess.target.is_like_darwin {
                     fx.tcx.dcx().span_fatal(source_info.span, "unwinding through a realigned Darwin x64 call is unsupported");
                 }

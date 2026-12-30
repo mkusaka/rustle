@@ -15,7 +15,7 @@ text = text[:start] + "".join(line[4:] for line in body.splitlines(True)) + text
 start = text.index("            target: match &sess.opts.target_triple {")
 end = text.index("            },\n", start) + len("            },\n")
 text = text[:start] + """            elf_stack_note: sess.target.arch == rustc_target::spec::Arch::X86_64
-                && sess.target.os == rustc_target::spec::Os::Linux,
+                && sess.target.binary_format == rustc_target::spec::BinaryFormat::Elf,
 """ + text[end:]
 text = text.replace("    target: String,\n", "    elf_stack_note: bool,\n")
 # The ordinary Cranelift object already declares a non-executable stack.

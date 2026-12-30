@@ -30,7 +30,8 @@ replace("""    let fn_abi = if let Some(instance) = instance {
     let mut adjusted;
     let fn_abi = if fn_abi.c_variadic
         && fx.tcx.sess.target.arch == Arch::X86_64
-        && fx.tcx.sess.target.os == rustc_target::spec::Os::Linux
+        && (fx.tcx.sess.target.os == rustc_target::spec::Os::Linux
+            || (rustle_local_sysv(fx.tcx) && !fx.tcx.sess.target.is_like_darwin))
         && fx.pointer_type == types::I64
         && matches!(fn_abi.conv, CanonAbi::C | CanonAbi::X86(X86Call::SysV64))
         && fn_abi.args[fixed..].iter().any(|arg| arg.layout.size.bytes() > 16 && adapted_register(arg))
