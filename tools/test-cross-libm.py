@@ -1,4 +1,4 @@
-"""Compare libm 0.2.16 arithmetic on GNU AArch64 without Cargo dev dependencies."""
+"""Compare libm 0.2.16 arithmetic on GNU/Linux without Cargo dev dependencies."""
 import argparse
 import hashlib
 import os
@@ -9,7 +9,6 @@ import tempfile
 
 PACKAGE = "libm-0.2.16"
 SHA256 = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
-TARGET = "aarch64-unknown-linux-gnu"
 
 
 def calls(width):
@@ -100,13 +99,15 @@ def mismatch(layout, offset):
     raise AssertionError("offset beyond output")
 
 
-def main(compiler, plugin, archive):
+def main(compiler, plugin, archive, arch="aarch64"):
+    target = f"{arch}-unknown-linux-gnu"
+    display = {"aarch64": "AArch64", "s390x": "s390x"}[arch]
     if hashlib.sha256(archive.read_bytes()).hexdigest() != SHA256:
         raise SystemExit(f"Expected the published {PACKAGE}.crate")
-    native = f"host: {TARGET}" in subprocess.check_output([compiler, "-vV"], text=True, timeout=60)
-    prefix = os.getenv("QEMU_AARCH64_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu"))
-    runner = [] if native else ["qemu-aarch64", "-L", prefix]
-    gcc = "gcc" if native else "aarch64-linux-gnu-gcc"
+    native = f"host: {target}" in subprocess.check_output([compiler, "-vV"], text=True, timeout=60)
+    prefix = os.getenv(f"QEMU_{arch.upper()}_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu"))
+    runner = [] if native else [f"qemu-{arch}", "-L", prefix]
+    gcc = "gcc" if native else f"{arch}-linux-gnu-gcc"
     source, layout = probe()
     expected = sum(count * sum(size for _, size in fields) for _, count, fields in layout)
     with tempfile.TemporaryDirectory() as tmp:
@@ -116,7 +117,7 @@ def main(compiler, plugin, archive):
         (root / "probe.rs").write_text(source)
         opts = dict(cwd=root, timeout=480, env=dict(os.environ, RUSTC_BOOTSTRAP="1"))
         for label, backend in (("stock", "llvm"), ("rustle", plugin)):
-            compiler_args = [compiler, "--target", TARGET, "--edition=2021", "-Ccodegen-units=1",
+            compiler_args = [compiler, "--target", target, "--edition=2021", "-Ccodegen-units=1",
                              f"-Zcodegen-backend={backend}", f"-Clinker={gcc}", "-Clink-arg=-fuse-ld=bfd"]
             lib = f"libm_{label}.rlib"
             subprocess.run([*compiler_args, "--crate-type=rlib", "--crate-name=libm", "-Awarnings",
@@ -131,12 +132,13 @@ def main(compiler, plugin, archive):
                 reference = result
             elif reference != result:
                 offset = next(i for i, (x, y) in enumerate(zip(reference, result)) if x != y)
-                raise SystemExit(f"AArch64 {PACKAGE} output mismatch at {mismatch(layout, offset)}")
-        print(f"AArch64 {PACKAGE}: {expected} matching bytes, NaNs normalized")
+                raise SystemExit(f"{display} {PACKAGE} output mismatch at {mismatch(layout, offset)}")
+        print(f"{display} {PACKAGE}: {expected} matching bytes, NaNs normalized")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("compiler", "plugin", "archive"):
         parser.add_argument(name, type=lambda arg: Path(arg).resolve(strict=True))
+    parser.add_argument("--arch", choices=("aarch64", "s390x"), default="aarch64")
     main(**vars(parser.parse_args()))

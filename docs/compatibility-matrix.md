@@ -48,7 +48,7 @@ each build callers and libraries in all four combinations. The calls
 cover Rust scalar arguments, the ninth C argument on the stack, and
 homogeneous triples in floating-point registers.
 
-### Compare libm on AArch64 GNU/Linux
+### Compare libm on AArch64 and s390x GNU/Linux
 
 The [libm probe](../tools/test-cross-libm.py) checks the checksum of the
 published archive and compiles the library and caller directly with each
@@ -68,6 +68,10 @@ LD_LIBRARY_PATH="$root/lib" python3 tools/test-cross-libm.py \
   "$root/bin/rustc" target/tools/librustc_codegen_cranelift.so \
   "${CARGO_HOME:-$HOME/.cargo}"/registry/cache/*/libm-0.2.16.crate
 ```
+
+Append `--arch s390x` with the matching standard library, GNU cross GCC
+and qemu-s390x. The s390x run matched 4,608,000 output bytes after NaN
+normalization. Set `QEMU_S390X_LD_PREFIX` for a non-default guest root.
 
 ## Reproduce the object survey
 
