@@ -674,7 +674,10 @@ workspace using `per-package-target`, use the member name, matching version
 or exact package ID to avoid a unit graph for target selection.
 In automatic mode, a separate bare binary in another member does not
 force a graph for an exact selection of a hosted package with ordinary
-workspace dependencies. Explicit unit tests and doctests can ignore unrelated
+workspace dependencies. For entry point detection Rustle also recognizes
+name patterns such as `-p 'hos?'`, `--exclude 'board-[0-9]'` and
+`--bin 'cli*tool*'`. Quote patterns to prevent expansion by the shell.
+Explicit unit tests and doctests can ignore unrelated
 binaries. Default test runs can do the same when the package has no
 integration tests or benchmarks. A harness or a build with `-Zbindeps` can still require
 Cargo's graph to identify binary artifacts in external dependencies.

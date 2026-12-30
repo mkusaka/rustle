@@ -1050,12 +1050,33 @@ fn may_build_artifact(
     false
 }
 
-// Leave character classes, recursive wildcards and package URLs to Cargo.
+// Cargo's name globs accept character sets, ranges and [!...] negation.
+// The first ']' after the opener or '!' is a literal, as in []a].
+fn name_class(class: &str, c: char) -> Option<(&str, bool)> {
+    let negated = class.starts_with('!');
+    let class = class.strip_prefix('!').unwrap_or(class);
+    let first = class.chars().next()?.len_utf8();
+    let end = first + class[first..].find(']')?;
+    let mut chars = class[..end].chars();
+    let mut matched = false;
+    while let Some(lo) = chars.next() {
+        let rest = chars.as_str();
+        if rest.starts_with('-') && rest.len() > 1 {
+            chars.next();
+            matched |= (lo..=chars.next()?).contains(&c);
+        } else {
+            matched |= lo == c;
+        }
+    }
+    Some((&class[end + 1..], matched != negated))
+}
+
+// Leave recursive wildcards and package URLs to Cargo.
 fn name_match(mut spec: &str, mut name: &str) -> Option<bool> {
-    if spec.contains(['[', '/', '#', ':', '@', '\\']) || spec.contains("**") {
+    if spec.contains(['/', '#', ':', '@', '\\']) || spec.contains("**") {
         return None;
     }
-    if !spec.contains(['*', '?']) {
+    if !spec.contains(['*', '?', '[']) {
         return Some(spec == name);
     }
     // Match '?' by Unicode scalar and initially let '*' consume nothing.
@@ -1065,7 +1086,15 @@ fn name_match(mut spec: &str, mut name: &str) -> Option<bool> {
         if let Some(rest) = spec.strip_prefix('*') {
             spec = rest;
             retry = Some((spec, name));
-        } else if let Some(rest) = spec.strip_prefix('?').or_else(|| spec.strip_prefix(c)) {
+            continue;
+        }
+        let matched = if let Some(class) = spec.strip_prefix('[') {
+            let (rest, matches) = name_class(class, c)?;
+            matches.then_some(rest)
+        } else {
+            spec.strip_prefix('?').or_else(|| spec.strip_prefix(c))
+        };
+        if let Some(rest) = matched {
             spec = rest;
             name = &name[c.len_utf8()..];
         } else if let Some((pattern, tail)) = retry {
@@ -4155,7 +4184,13 @@ mod tests {
         assert_eq!(super::name_match("a*b*bc", "abbc"), Some(true));
         assert_eq!(super::name_match("a*b*bc", "abc"), Some(false));
         assert_eq!(super::name_match("ho**st", "host"), None);
-        assert_eq!(super::name_match("h[ao]st", "host"), None);
+        assert_eq!(super::name_match("h[ao]st", "host"), Some(true));
+        assert_eq!(super::name_match("h[a-n]st", "host"), Some(false));
+        assert_eq!(super::name_match("h[!a-n]st", "host"), Some(true));
+        assert_eq!(super::name_match("h[]o]st", "host"), Some(true));
+        assert_eq!(super::name_match("h[*o]st", "host"), Some(true));
+        assert_eq!(super::name_match("*[ao]?t", "host"), Some(true));
+        assert_eq!(super::name_match("[a-z", "host"), None);
         assert!(!selection(&["build", "--example", "demo-*"])?);
         assert!(!selection(&["test", "-p", "host"])?);
         assert!(!selection(&["test", "--workspace", "--exclude=bare:0.1"])?);

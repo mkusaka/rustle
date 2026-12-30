@@ -583,7 +583,8 @@ class WorkspaceSelection(unittest.TestCase):
             self.assertEqual(classify(data, ["-pbare:0.1"], running=True), (True, False))
             self.assertEqual(classify(data, ["-pb*", "--lib"]), (False, False))
             for flags in (["-ph*t"], ["--workspace", "--exclude=b*"], ["--bin=h*"],
-                          ["-ph?st"], ["-ph*s*t"], ["--workspace", "--exclude=b??e"], ["--bin=h*?t"]):
+                          ["-ph?st"], ["-ph*s*t"], ["--workspace", "--exclude=b??e"], ["--bin=h*?t"],
+                          ["-ph[ao]st"], ["--workspace", "--exclude=[a-d]are"], ["--bin=h[!a-n]st"]):
                 self.assertEqual(classify(data, flags), (False, False))
             self.assertEqual(classify(data, ["--example=demo-*"]), (False, False))
 
@@ -1713,6 +1714,9 @@ pub fn entry() -> u8 { 42 }
                 self.invoke("build", "-pclif_*", "--config", "unstable.allow-features=[]", **env)
                 self.invoke("build", "-pc*i*_app", "--bin=cl?f_?pp", "--config", "unstable.allow-features=[]", **env)
                 self.invoke("build", "--workspace", "--exclude=b??e", "--config", "unstable.allow-features=[]", **env)
+                self.invoke("build", "-pcl[i-z]f_app", "--bin=cl[!o]f_a[p]p",
+                            "--config", "unstable.allow-features=[]", **env)
+                self.invoke("build", "--workspace", "--exclude=[a-d]are", "--config", "unstable.allow-features=[]", **env)
                 policy = ["--config", 'unstable.allow-features=["panic-abort-tests"]']
                 ran = self.invoke("run", "-p", "clif_app@0.1.0", *policy, **env)
                 self.assertEqual(ran.stdout.strip(), "ok")

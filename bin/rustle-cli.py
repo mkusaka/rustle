@@ -2103,10 +2103,10 @@ def may_build_artifact(members, selected, *, external=True):
 
 
 def name_match(spec, name):
-    # Leave character classes, recursive wildcards and package URLs to Cargo.
-    if any(c in spec for c in "[/#:@\\") or "**" in spec:
+    # Leave recursive wildcards and package URLs to Cargo.
+    if any(c in spec for c in "/#:@\\") or "**" in spec:
         return None
-    if "*" not in spec and "?" not in spec:
+    if not any(c in spec for c in "*?["):
         return spec == name
     from fnmatch import fnmatchcase
     return fnmatchcase(name, spec)
