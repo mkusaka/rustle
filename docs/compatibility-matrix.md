@@ -96,6 +96,7 @@ python3 tools/test-aarch64-args.py "$root/bin/rustc" "$plugin"
 python3 -m pip install unicorn==2.1.4 pyelftools==0.33
 python3 tools/test-aarch64-interop.py "$root/bin/rustc" "$plugin"
 python3 tools/test-aarch64-mixed.py "$root/bin/rustc" "$plugin"
+python3 tools/test-aarch64-sret.py "$root/bin/rustc" "$plugin"
 ```
 
 The first probe traces the trailing argument in 27 Linux, Darwin and
@@ -111,6 +112,10 @@ The third probe executes 5,400 mixed integer and floating-point calls
 from Linux, Darwin and Windows objects under Unicorn. The comparison
 includes small integer records and NaN payload bits. These fixtures use indirect calls between
 relocation-free code fragments, so they do not test the platform linker.
+
+The fourth probe checks 1,536 calls with a hidden return pointer in x8.
+Each platform contributes 512 calls. They combine ordinary and over-aligned
+indirect records with 16-byte arguments and different integer prefixes.
 
 ### AArch64 CPU selection
 
