@@ -62,12 +62,20 @@ with tempfile.TemporaryDirectory() as directory:
     for source in ("test-varargs.rs", "test-va-list.rs", "test-asm-labels.rs",
                    "test-asm-masks.rs", "test-asm-pressure.rs", "test-asm-rbx.rs",
                    "test-asm-wide.rs", "test-asm-unwind.rs", "test-win64-unwind.rs", "test-win64-half.rs", "test-win64-floats.rs", "test-asm-frame.rs", "test-tail-calls.rs",
-                   "test-const-pool.rs", "test-pair-transmute.rs", "test-vectorcall.rs", "waker-clones.rs"):
+                   "test-const-pool.rs", "test-const-index.rs", "test-pair-transmute.rs", "test-vectorcall.rs", "waker-clones.rs"):
         for level in ("0", "3"):
             rustc("--edition=2024", "-Clinker=gcc", "-Clinker-features=-lld",
                   "-Clink-arg=-fuse-ld=bfd", "-Copt-level=" + level,
                   tools / source, "-o", binary)
             subprocess.run([binary], env=env, check=True, timeout=30)
+            if source == "test-const-index.rs":
+                panic = subprocess.run([binary, "bounds"], env=env, capture_output=True, timeout=30)
+                if panic.returncode == 0 or b"index out of bounds" not in panic.stderr:
+                    raise SystemExit("Byte-table lookup lost its bounds check")
+                code = subprocess.check_output(["objdump", "-d", "--disassemble=lookup", binary],
+                                               text=True, env=env)
+                if "<lookup>:" not in code or (level == "3" and "memcpy" in code):
+                    raise SystemExit("Missing lookup or redundant optimized byte-table copy")
             if source == "test-const-pool.rs":
                 symbols = subprocess.check_output(["gcc-nm", "--defined-only", binary],
                                                   text=True, env=env)

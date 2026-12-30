@@ -23,7 +23,7 @@ for script in (
     "check-intrinsics", "x86-extra", "asm-linkage", "asm-identity", "asm-sysv", "asm-labels", "asm-masks",
     "asm-pressure", "asm-rbx", "asm-wide", "asm-unwind", "eh-personality",
     "varargs", "va-list", "async-drop", "offload-query", "autodiff", "target-features", "atomics", "volatile", "small-fill", "wide-constant",
-    "integer-intrinsics", "black-box", "tail-calls", "sysv-stack", "const-pool",
+    "integer-intrinsics", "black-box", "tail-calls", "sysv-stack", "const-pool", "const-index",
     "codegen-options", "mcount", "emit-obj", "stack-protector", "stack-sizes", "patchable-entry",
     "function-sections", "pair-transmute", "vectorcall", "simd-views", "slice-debug", "cf-return", "jump-tables", "retag", "gnu-as", "return-thunk", "retpoline", "lto", "split-dwarf", "debug-locals", "asm-frame", "native-coverage", "native-pgo",
     "xray-stage", "unwind-tables", "visibility", "odr", "available", "emutls", "debug-profile", "interrupt", "large-model", "forward-fill", "asan", "big-stack", "nostd-memory", "eii", "elf-osabi", "riscv", "cross-abi", "apple-x86", "cross-features", "aarch64-varargs", "aarch64-va-list",
