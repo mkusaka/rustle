@@ -369,6 +369,23 @@ pyelftools and reject unresolved relocations in the extracted functions.
 The NEON shift probe additionally compares 48 vector forms of signed
 and unsigned absolute difference, halving sum, rounded halving sum and
 halving difference. It checks 3,072 arithmetic lane values per backend.
+A further 38 scalar and vector forms cover signed saturating absolute
+value and negation, and mixed-sign saturating addition. The mixed-sign
+cases include signed minima and unsigned maxima at all vector widths.
+
+Run `python3 tools/test-aarch64-narrow.py "$root/bin/rustc" "$plugin"`
+to compare 21 vector and two scalar right shift forms at every legal
+immediate, nine saturating moves and six rounded high-half sums and
+differences. The integer model checks 15,072 result lanes per backend,
+including ties, saturation boundaries and wraparound. This probe also
+excludes FPSR effects.
+
+Run `python3 tools/test-aarch64-dot.py "$root/bin/rustc" "$plugin"`
+to check widening sums, four-byte dot products and two-by-two matrix
+multiply-accumulates. Inputs cover signed and unsigned bytes and
+accumulator wraparound. The model checks all 21 forms. The LLVM comparison
+executes 16 forms because Unicorn 2.1.4 cannot execute the I8MM instructions
+used for mixed-sign dot products and the three matrix operations.
 
 ### x86-64 variadic calls
 

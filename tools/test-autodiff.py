@@ -754,7 +754,63 @@ fn scratch(x: &[f64; 3], out: &mut f64) {
     *out = tmp.iter().sum();
 }
 
+#[derive(Clone, Copy)]
+struct DualInput { x: f32, y: (f32, f32) }
+
+#[autodiff_forward(drecord_value, Dual, Dual)]
+fn record_value(i: DualInput) -> f32 { i.x + i.y.0 * i.y.1 }
+
+#[autodiff_forward(dtuple_value, Dual, Dual)]
+fn tuple_value(i: (f32, f32)) -> f32 { i.0 * i.1 }
+
+#[autodiff_forward(dref_pair, Dual, Dual)]
+fn ref_pair(i: (&f32, &f32)) -> f32 { i.0 * i.1 }
+
+#[derive(Clone, Copy)]
+struct Direction<'a> { scale: f64, terms: (&'a f64, [f64; 2]), _pad: u8 }
+
+#[autodiff_forward(dmix, 2, Dual, Dual)]
+fn mix(i: Direction<'_>) -> f64 { i.scale * *i.terms.0 + i.terms.1[0] * i.terms.1[1] }
+
+#[autodiff_forward(dgeneric_pair, 2, Dual, Dual)]
+fn generic_pair<T: Copy + std::ops::Mul<Output = T>>(x: &(T, T)) -> T { x.0 * x.1 }
+
+#[autodiff_forward(dwrite, 2, Dual, Dual)]
+#[autodiff_forward(dpacked, 2, Dualv, Dualv)]
+fn write(x: &[f64], y: &mut [f64]) {
+    assert!(x.len() >= 2);
+    assert!(y.len() >= 2);
+    y[0] = x[0] * x[1];
+    y[1] = x[0] - x[1];
+}
+
 fn main() {
+    let a = Direction { scale: 2., terms: (&3., [4., 5.]), _pad: 255 };
+    let b = Direction { scale: 1., terms: (&0., [0., 1.]), _pad: 0 };
+    let c = Direction { scale: 0., terms: (&2., [1., 0.]), _pad: 0 };
+    assert_eq!(dmix(a, b, c), [26., 7., 9.]);
+    assert_eq!(dgeneric_pair::<f32>(&(2., 3.), &(1., 0.), &(0., 1.)), [6., 3., 2.]);
+    assert_eq!(dgeneric_pair::<f64>(&(4., 7.), &(1., 2.), &(2., 1.)), [28., 15., 18.]);
+    let x = [2., 3., 10.];
+    let mut y = [42.; 3];
+    let mut dx = [11.; 3];
+    let mut dy = [12.; 3];
+    dwrite(&x, &[1., 0., 5.], &[0., 1., 6.], &mut y, &mut dx, &mut dy);
+    assert_eq!(y, [6., -1., 42.]);
+    assert_eq!(dx, [3., 1., 11.]);
+    assert_eq!(dy, [2., -1., 12.]);
+    let mut packed = [13.; 6];
+    dpacked(&x, &[1., 0., 5., 0., 1., 6.], &mut y, &mut packed);
+    assert_eq!(packed, [3., 1., 13., 2., -1., 13.]);
+    match std::env::args().nth(1).as_deref() {
+        Some("store-input") => dwrite(&x, &[1., 0.], &[0.], &mut y, &mut dx, &mut dy),
+        Some("store-output") => dwrite(&x, &[1., 0.], &[0., 1.], &mut y, &mut dx, &mut dy[..1]),
+        _ => {}
+    }
+    assert_eq!(dref_pair((&2., &3.), (&5., &7.)), (6., 29.));
+    assert_eq!(drecord_value(DualInput { x: 2., y: (3., 4.) },
+                             DualInput { x: 5., y: (6., 7.) }), (14., 50.));
+    assert_eq!(dtuple_value((2., 3.), (5., 7.)), (6., 29.));
     let mut scratch_grad = [1., 2., 3.];
     let (mut result, mut seed) = (0., 2.);
     dscratch(&[2., 3., 4.], &mut scratch_grad, &mut result, &mut seed);
@@ -1169,6 +1225,19 @@ fn main() {
     assert_eq!(dbias(black_box(4.), 1., 3.), (3., 0.));
 }
 """
+READ_OUTPUT = HEADER + """
+#[autodiff_forward(df, Dual, Dual)]
+fn f(a: &[f32], y: &mut [f32]) { y[0] = y[0] * a[0]; }
+fn main() { df(&[1.], &[2.], &mut [3.], &mut [4.]); }
+"""
+PACKED_VALUE = HEADER + """
+#[derive(Clone, Copy)]
+#[repr(packed)]
+struct Record { _byte: u8, x: f32 }
+#[autodiff_forward(df, Dual, Dual)]
+fn f(a: Record) -> f32 { a.x * a.x }
+fn main() { let a = Record { _byte: 1, x: 2. }; black_box(df(a, a)); }
+"""
 OPAQUE_MAP = HEADER + """
 #[autodiff_reverse(df, 2, Duplicated, Const, Duplicated)]
 fn f(a: &[f64; 3], b: &[f64; 1], y: &mut [f64; 1]) {
@@ -1488,7 +1557,7 @@ with tempfile.TemporaryDirectory() as directory:
             raise SystemExit(f"Unexpected autodiff output at level {opt}")
         if b"autodiff: page residency unavailable" in executed.stderr:
             print(f"Skipped page residency check at level {opt}, arithmetic assertions passed")
-        for case in ("slice-sum", "slice-primal", "slice-shadow", "slice-direction"):
+        for case in ("slice-sum", "slice-primal", "slice-shadow", "slice-direction", "store-input", "store-output"):
             run = subprocess.run([exe, case], cwd=directory, env=env, timeout=15, capture_output=True)
             if not run.returncode or b"index out of bounds: the len is 1 but the index is 1" not in run.stderr:
                 raise SystemExit(f"Missing {case} bounds panic at level {opt}")
@@ -1648,7 +1717,7 @@ with tempfile.TemporaryDirectory() as directory:
                 raise SystemExit(f"Incorrect cross-crate autodiff result at level {opt}")
 
     for opt in ("0", "3"):
-        for name, source in (("float bits", FLOAT_BITS), ("opaque map", OPAQUE_MAP), ("quad remainder", QUAD_REMAINDER), ("header product", HEADER_PRODUCT), ("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array control", ARRAY_CONTROL), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
+        for name, source in (("output read", READ_OUTPUT), ("packed value", PACKED_VALUE), ("float bits", FLOAT_BITS), ("opaque map", OPAQUE_MAP), ("quad remainder", QUAD_REMAINDER), ("header product", HEADER_PRODUCT), ("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array control", ARRAY_CONTROL), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
                              ("mutating copy", MUTATING_COPY)):
             result = subprocess.run([*cmd, enable, "-Copt-level=" + opt, "--emit=obj", "-"],
                                     env=env, cwd=directory, text=True, input=source, capture_output=True)

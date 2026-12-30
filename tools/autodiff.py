@@ -16,6 +16,7 @@ modules = path.parent / "autodiff"
 modules.mkdir(exist_ok=True)
 (modules / "reductions.rs").write_text(Path(__file__).with_name("autodiff-reductions.rs").read_text())
 (modules / "arrays.rs").write_text(Path(__file__).with_name("autodiff-arrays.rs").read_text())
+(modules / "stores.rs").write_text(Path(__file__).with_name("autodiff-stores.rs").read_text())
 (modules / "loops.rs").write_text(Path(__file__).with_name("autodiff-loop.rs").read_text())
 (modules / "counters.rs").write_text(Path(__file__).with_name("autodiff-counters.rs").read_text())
 

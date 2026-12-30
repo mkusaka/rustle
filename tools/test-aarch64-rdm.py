@@ -37,10 +37,10 @@ impl Copy for V{label} {{}}
     return b"\n".join(lines)
 
 
-def compile_code(compiler, backend, source=None, prefix="sqrd"):
+def compile_code(compiler, backend, source=None, prefix="sqrd", features="+rdm"):
     with tempfile.TemporaryDirectory() as cwd:
         cmd = [compiler, "-Zcodegen-backend="+backend, "--target=aarch64-unknown-linux-gnu",
-               "-Ctarget-feature=+rdm", "-Cpanic=abort", "--crate-type=lib", "-O",
+               "-Ctarget-feature=" + features, "-Cpanic=abort", "--crate-type=lib", "-O",
                "-Awarnings", "--emit=obj", "-o", "rdm.o", "-"]
         subprocess.run(cmd, cwd=cwd, input=fixture() if source is None else source, check=True, timeout=60)
         with open(Path(cwd)/"rdm.o", "rb") as obj:

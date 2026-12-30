@@ -544,9 +544,22 @@ field or constant-index steps, with at most 32 distinct scalar locations
 per input. Other fields, including recursive pointers, may be present but
 cannot be accessed by the primal. Their shadows remain untouched.
 Field accesses use rustc's layout for both the input and its shadow.
+Forward mode also accepts non-packed structs and tuples passed by value
+as `Dual` inputs, including fields holding shared references to scalar
+floats. Supply each tangent by value with the same field types.
 Give each direction a separate seed
 reference of the same type as its primal. Array indexing supports literal indices
-and inactive `usize` inputs with bounds checks. Mutation is unsupported.
+and inactive `usize` inputs with bounds checks. These inputs are read-only.
+
+A forward function of the form `fn f(x: &[f32], y: &mut [f32])` (also
+`f64`) can write fixed indices of `y` using scalar arithmetic on fixed
+indices of `x`. Rustle calls the primal once, preserving its assertions,
+then writes tangents for the indices that it assigned. Reading `y`, loops
+and data-dependent stores are unsupported. The limit is 128 stores and
+1,024 graph nodes. With `Dual, Dual`, give each direction its own slice.
+With `Dualv, Dualv`, concatenate the directions into one slice per input
+or output. The stride is the corresponding primal slice's full length.
+Each shadow access is bounds checked.
 
 Forward mode accepts widths 1 through 16. To compute multiple directions
 with one primal evaluation, place the width after the derivative name and
