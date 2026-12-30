@@ -2,12 +2,7 @@
 use std::{fs, io};
 
 pub(crate) fn directory(text: &str) -> bool {
-    text.split_once('=').is_some_and(|(key, _)| {
-        matches!(
-            key.trim_matches([' ', '\t']),
-            "build.build-dir" | "build.target-dir"
-        )
-    })
+    build_assignment(text, "build-dir") || build_assignment(text, "target-dir")
 }
 
 fn bare_name(text: &str) -> bool {
@@ -54,7 +49,7 @@ fn unquote(value: &str) -> Option<&str> {
 
 // Only the two known TOML key segments are accepted, with optional
 // quotes and horizontal whitespace around the dot.
-pub(crate) fn target_assignment(text: &str) -> bool {
+fn build_assignment(text: &str, field: &str) -> bool {
     let Some((key, _)) = text.split_once('=') else {
         return false;
     };
@@ -63,7 +58,11 @@ pub(crate) fn target_assignment(text: &str) -> bool {
             let part = part.trim_matches([' ', '\t']);
             unquote(part).unwrap_or(part)
         })
-        .eq(["build", "target"])
+        .eq(["build", field])
+}
+
+pub(crate) fn target_assignment(text: &str) -> bool {
+    build_assignment(text, "target")
 }
 
 // Target triples contain neither commas nor escapes. Reject empty entries
@@ -105,7 +104,7 @@ fn allowed(text: &str) -> bool {
     }
     let number = value.parse::<u32>().ok();
     match key.as_slice() {
-        ["build", "build-dir" | "target-dir"] => quoted
+        _ if directory(text) => quoted
             .is_some_and(|path| !path.is_empty() && !path.contains(['\n', '\r', '\\', '\'', '"'])),
         _ if target_assignment(text) => targets(value).is_some(),
         ["target", target, "linker"] if *target == crate::TARGET => quoted == Some("gcc"),
@@ -117,6 +116,11 @@ fn allowed(text: &str) -> bool {
         }
         ["net", "offline"] | ["build", "incremental"] | ["build", "analysis", "enabled"] => boolean,
         ["net", "retry"] => number.is_some(),
+        ["term", "quiet" | "verbose"] => boolean,
+        ["term", "color"] | ["term", "progress", "when"] => {
+            matches!(quoted, Some("auto" | "always" | "never"))
+        }
+        ["term", "progress", "width"] => number.is_some_and(|n| n > 0),
         ["profile", profile, path @ ..] if bare_name(profile) => {
             let field = match path {
                 [field] | ["build-override", field] => field,
@@ -190,6 +194,13 @@ mod tests {
     fn scalar_values_only() {
         for value in [
             "build.target-dir='output dir'",
+            r#"'build' . "target-dir" = 'output dir'"#,
+            r#""build".'build-dir' = "cache dir""#,
+            "term.color='never'",
+            "term.quiet=true",
+            "term.verbose=false",
+            "term.progress.when='always'",
+            "term.progress.width=80",
             "build.build-dir='cache dir'",
             "build.build-dir = \"{workspace-root}/tmp\"",
             "build.target='x86_64-unknown-linux-gnu'",
@@ -257,6 +268,12 @@ mod tests {
             "build.build-dir=''",
             "build.build-dir='x'\nbuild.rustc='other'",
             "build.build-dir=123",
+            "'build.build-dir'='cache'",
+            "build.'target-dir'='out' # comment",
+            "term.color='true'",
+            "term.quiet='false'",
+            "term.progress.width=0",
+            "term.progress.when='never'\nbuild.rustc='other'",
             "build.target-dir='out' # comment",
             "build.jobs=0",
             "build.analysis.enabled=1",

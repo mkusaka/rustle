@@ -277,6 +277,12 @@ A later scalar assignment can replace an earlier scalar. Rustle checks
 backend support for every effective target after applying these overrides.
 Cross-compilation uses Cranelift alone and requires a target toolchain.
 
+Cargo directory overrides allow quoted key segments and whitespace
+around the dot, for example `--config '"build" . target-dir="out dir"'`.
+The launcher resolves these paths before applying Rustle cache isolation.
+For terminal output, use `term.color`, `term.quiet`, `term.verbose`,
+`term.progress.when` and `term.progress.width`.
+
 Other supported keys are `build.jobs`, `build.incremental`, `build.target-dir`, `build.build-dir`, `net.offline`, `net.retry`
 and `profile.<name>.<field>`, where the field is `opt-level`, `codegen-units`,
 `debug`, `debug-assertions`, `overflow-checks`, `strip`, `split-debuginfo`, `inherits`,

@@ -30,6 +30,15 @@ class WorkspaceSelection(unittest.TestCase):
         self.assertFalse(allowed("build.analysis.enabled=1"))
         self.assertFalse(allowed("build.analysis.path=\"out\""))
 
+    def test_directory_and_terminal_overrides(self):
+        allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
+        for text in ("'build' . 'target-dir' = 'here'", "term.color='never'", "term.quiet=true",
+                     "term.verbose=false", "term.progress.when='always'", "term.progress.width=80"):
+            self.assertTrue(allowed(text))
+        for text in ("'build.target-dir'='out'", "build.'target-dir'='out' # comment", "term.color='true'",
+                     "term.quiet='false'", "term.progress.width=0", "term.progress.when='never'\nbuild.rustc='other'"):
+            self.assertFalse(allowed(text))
+
     def test_run_arguments_after_cargo_options(self):
         parse = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["run_argument_start"]
         for prefix in ([], ["-vqF", "feat", "-j", "-1", "--profile=dev", "-mCargo.toml"],
@@ -1109,6 +1118,8 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                 check("from env", CARGO_BUILD_BUILD_DIR="from env")
                 check("inline", "--config", "build.build-dir='inline'", CARGO_BUILD_BUILD_DIR="from env")
                 check("other", '--config=build.build-dir="{workspace-root}/other"')
+                check("quoted", "--config", "build . 'build-dir'='quoted'", "--config=term.color='never'",
+                      "--config=term.progress.when='never'", "--config=term.quiet=true")
         self.assertTrue((self.root / "results/rustle").is_dir())
 
     def test_target_directory_config_precedence(self):
@@ -1129,6 +1140,8 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                 inline = "--config=build.target-dir='inline dir'"
                 check("inline dir", "b", inline, CARGO_BUILD_TARGET_DIR="from build env")
                 check("from env", "b", inline, CARGO_TARGET_DIR="from env")
+                check("quoted", "b", '--config="build" . target-dir="quoted"')
+                check("explicit", "b", "--config", "'build'.'target-dir'='quoted'", "--target-dir=explicit")
                 check("explicit", "b", "--config", "build.target-dir='inline dir'",
                       "--target-dir=explicit", CARGO_TARGET_DIR="from env")
                 check("shared", "t", "--no-run", "--target-dir=explicit")

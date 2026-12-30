@@ -105,11 +105,19 @@ def manifest_path(flags):
     return None
 
 
-def target_assignment(text):
+def build_assignment(text, field):
     key, sep, _ = text.partition("=")
     parts = [part.strip(" \t") for part in key.split(".")]
     return bool(sep) and len(parts) == 2 and all(
-        part in (name, f"'{name}'", f'"{name}"') for part, name in zip(parts, ("build", "target")))
+        part in (name, f"'{name}'", f'"{name}"') for part, name in zip(parts, ("build", field)))
+
+
+def target_assignment(text):
+    return build_assignment(text, "target")
+
+
+def directory_assignment(text):
+    return build_assignment(text, "target-dir") or build_assignment(text, "build-dir")
 
 
 def inline_targets(value):
@@ -196,7 +204,7 @@ def inline_config_allowed(text, *, targets_only=False):
     quoted = value[1:-1] if len(value) >= 2 and value[0] in ("'", '"') and value[0] == value[-1] else None
     boolean = value in ("true", "false")
     number = int(value) if re.fullmatch(r"[+-]?(?:0|[1-9][0-9]{0,9})", value) else None
-    if key in ("build.build-dir", "build.target-dir"):
+    if directory_assignment(text):
         return bool(quoted) and not any(char in quoted for char in "\n\r\\'\"")
     if target_assignment(text):
         items = inline_targets(value)
@@ -212,6 +220,12 @@ def inline_config_allowed(text, *, targets_only=False):
         return boolean
     if value.startswith("-") or (number is not None and number >= 2**32):
         return False
+    if key in ("term.quiet", "term.verbose"):
+        return boolean
+    if key in ("term.color", "term.progress.when"):
+        return quoted in ("auto", "always", "never")
+    if key == "term.progress.width":
+        return number is not None and number > 0
     if key == "net.retry":
         return number is not None
     name = r"[a-zA-Z0-9_-]+"
@@ -1647,7 +1661,7 @@ def plan(command, args, env, watch_inputs=None):
     base = Path(base).resolve()
     # Consume directory overrides resolved by metadata to preserve isolation.
     overrides = {value for value in option_values(flags, "--config")
-                 if value.partition("=")[0].strip(" \t") in ("build.build-dir", "build.target-dir")}
+                 if directory_assignment(value)}
     if overrides or command == "report":
         forwarded = []
         it = iter(flags)
