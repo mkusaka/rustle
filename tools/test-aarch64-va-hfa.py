@@ -12,7 +12,7 @@ mixed = h["mixed"]
 TAIL = 0x7ff8000034567890
 
 
-def fixture(kinds):
+def fixture(kinds, windows=False):
     src = ["#![feature(f16,f128,repr_simd,simd_ffi)]\n" + h["PRELUDE"] + """
 #[lang = "f16b"]
 #[repr(transparent)]
@@ -42,6 +42,14 @@ impl Copy for V128 {}
     layouts.extend([(4, "f64", "named", 32), (4, "V64", "named", 32)])
     packed = ("f16", "BFloat", "f128", "V64", "V128")
     layouts.extend((n, ty, "named", 1) for n, ty in product((2, 3, 4), packed))
+    if windows:
+        layouts = [item for item in layouts if item[1] in kinds and item[2] != "fixed"]
+        # A transparent one-lane vector must stay in a SIMD register
+        # even when its machine type is the same as a scalar double.
+        for elt in ("u64", "f64"):
+            src.append(f"#[repr(simd)] pub struct V{elt}([{elt}; 1]); impl Copy for V{elt} {{}}")
+            payloads[f"V{elt}"] = payloads["V64"]
+        layouts.extend((1, ty, "transparent", 0) for ty in (*kinds, "Vu64", "Vf64"))
     for n, ty, mode, alignment in layouts:
         tag = mode if alignment in (0, 16) else f"{mode}A{alignment}_"
         record = f"Record{tag}{n}{ty}"
@@ -54,21 +62,27 @@ impl Copy for V128 {}
     let tail:f64=unsafe{va_arg(&mut ap)};
     let last:u64=unsafe{va_arg(&mut ap)};"""
         decl = ",".join(f"x{i}:{ty}" for i in range(n))
-        src.append(f"#[repr(C{align})] pub struct {record} {{ {decl} }}")
+        layout = "transparent" if mode == "transparent" else f"C{align}"
+        src.append(f"#[repr({layout})] pub struct {record} {{ {decl} }}")
         base = payloads[ty]
         values = [base+i for i in range(n)] + [TAIL]
         # For additional alignments, force partial register availability
         # and a spill behind an odd-sized floating-point prefix.
         prefixes = product((7, 9), (5, 7, 8, 9)) if alignment in (0, 16) else ((9, 7), (7, 9))
+        if windows:
+            # Keep the record in v0..v7. A spill could interrupt the
+            # consecutive GPR save area read by va_arg.
+            prefixes = ((0, 0), (7, 8 - n), (9, 8 - n)) if not alignment else ((7, 8 - n),)
         for gp, fp in prefixes:
             key = f"{tag}{ty}_{n}_{gp}_{fp}"
-            # Scalar prefix arguments leave a controlled number of SIMD
-            # registers for the named vector record.
-            prefix = "f64" if ty.startswith("V") else ty
+            # Windows passes a scalar double in the integer bank, so
+            # use actual vectors to occupy its SIMD registers.
+            double = ty.startswith("V") and not windows
+            prefix = "f64" if double else ty
             fields = [f"g{i}:u64" for i in range(gp)] + [f"f{i}:{prefix}" for i in range(fp)]
             sig = ",".join(fields + [f"record:{record}"])
             init = ",".join(f"x{i}:x{i}" for i in range(n))
-            args = ",".join(["word"]*gp + (["0.0"] if ty.startswith("V") else ["x0"])*fp + [f"{record}{{{init}}}", "tail", "last"])
+            args = ",".join(["word"]*gp + (["0.0"] if double else ["x0"])*fp + [f"{record}{{{init}}}", "tail", "last"])
             for result in sorted({ty,"u64","f64"}):
                 src.append(f"""
 #[unsafe(no_mangle)] pub unsafe extern "C" fn send_{key}_{result}(
@@ -84,7 +98,8 @@ impl Copy for V128 {}
     {expr}
 }}
 """)
-                register = {"BFloat": "f16", "V64": "f64", "V128": "f128"}.get(result, result)
+                register = {"BFloat": "f16", "V64": "f64", "V128": "f128",
+                            "Vu64": "f64", "Vf64": "f64"}.get(result, result)
                 cases.append((f"send_{key}_{result}", recv, values, register, expected))
     return "\n".join(src).encode(), cases
 
@@ -133,13 +148,16 @@ def main(compiler, plugin):
     objdump, = (root / "lib/rustlib").glob("*/bin/llvm-objdump")
     wide = ("aarch64-unknown-linux-gnu", "aarch64-unknown-freebsd")
     apple = ("aarch64-apple-darwin", "aarch64-apple-ios-sim")
-    for target in (*apple, *wide, "aarch64-unknown-linux-musl"):
-        if target in (apple[0], *wide, "aarch64-unknown-linux-musl"):
+    windows = ("aarch64-pc-windows-msvc", "aarch64-pc-windows-gnullvm", "aarch64-uwp-windows-msvc")
+    for target in (*apple, *wide, "aarch64-unknown-linux-musl", *windows):
+        if target in (apple[0], *wide, "aarch64-unknown-linux-musl", *windows):
             check_unnamed(compiler, plugin, target)
-        kinds = ("f16", "BFloat", "f128", "V64", "V128")
+        kinds = ("f128", "V64", "V128")
+        if target not in windows:
+            kinds = ("f16", "BFloat") + kinds
         if target in wide:
             kinds += ("f32", "f64")
-        source, cases = fixture(kinds)
+        source, cases = fixture(kinds, target in windows)
         stock = mixed["compile_code"](compiler, objdump, target, "llvm", source)
         rustle = mixed["compile_code"](compiler, objdump, target, plugin, source)
         for label, sender, receiver in (("control",stock,stock),("send",rustle,stock),("receive",stock,rustle)):

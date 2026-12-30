@@ -136,9 +136,11 @@ fn rustle_va_supported<'tcx>(
         PassMode::Direct(_) => arg.get_abi_param(tcx).iter().all(|p| {
             let ty = p.value_type;
             if tcx.sess.target.is_like_windows && ty == types::F128 {
-                return fixed && arg.layout.ty == tcx.types.f128 && crate::rustle_aarch64_fp_abi(tcx.sess);
+                return fixed && matches!(arg.layout.backend_repr, BackendRepr::Scalar(_))
+                    && crate::rustle_aarch64_fp_abi(tcx.sess);
             }
-            let vector = ty.is_vector() || (tcx.sess.target.is_like_windows && arg.layout.ty.is_simd());
+            let vector = ty.is_vector() || (tcx.sess.target.is_like_windows
+                && matches!(arg.layout.backend_repr, BackendRepr::SimdVector { .. }));
             !vector || (allow_vector
                 && matches!(ty.bytes(), 8 | 16)
                 && arg.layout.size.bytes() == u64::from(ty.bytes())
@@ -149,7 +151,7 @@ fn rustle_va_supported<'tcx>(
         PassMode::Cast { .. } | PassMode::Indirect { .. } => {
             let params = arg.get_abi_param(tcx);
             (params.len() <= 2 && params.iter().all(|p| p.value_type.is_int()))
-                || (allow_wide && matches!(arg.mode, PassMode::Cast { .. })
+                || (allow_vector && matches!(arg.mode, PassMode::Cast { .. })
                     && (aarch64_quad_hfa(tcx, arg, &params, fixed) || aarch64_hva(tcx, arg, &params, fixed)))
                 || (matches!(arg.mode, PassMode::Cast { .. })
                     && (aarch64_hfa_params(&params)

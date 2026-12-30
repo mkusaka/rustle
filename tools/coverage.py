@@ -311,7 +311,7 @@ def standalone_doctests(env):
 
 
 def main():
-    from native_flags import collector_compiler, counter_flags, instrument
+    from native_flags import collector_compiler, instrument
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-o", type=Path, required=True, help="new coverage report")
@@ -341,9 +341,9 @@ def main():
         collector = folder / "coverage.o"
         subprocess.run([collector_compiler(command), "-fPIC", "-c", Path(__file__).with_name("native-coverage.c"),
                         "-o", collector], check=True)
-        flags = ["-Cinstrument-coverage", "-Zno-profiler-runtime", *counter_flags(collector)]
+        flags = ["-Cinstrument-coverage", "-Zno-profiler-runtime"]
         env = dict(os.environ, RUSTLE_COVERAGE_DIR=str(folder))
-        instrument(env, flags)
+        instrument(env, flags, collector)
         try:
             coverage_levels(env, args.level)
             if args.standalone_doctests:

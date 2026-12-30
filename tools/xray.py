@@ -190,9 +190,9 @@ def main():
         raw.touch(mode=0o600)
         subprocess.run([collector_compiler(command), "-fPIC", "-O2", "-c", Path(__file__).with_suffix(".c"),
                         "-o", collector], check=True)
-        flags = ["--cfg=rustle_native_trace", f"-Clink-arg={collector}"]
+        flags = ["--cfg=rustle_native_trace"]
         env = dict(os.environ, RUSTLE_TRACE_FILE=str(raw))
-        instrument(env, flags)
+        instrument(env, flags, collector)
         if code := subprocess.call(command, env=env):
             raise SystemExit(code)
         if not raw.stat().st_size:

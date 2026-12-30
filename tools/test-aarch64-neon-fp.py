@@ -51,6 +51,14 @@ def cases():
                 for scale in (1, width // 2, width):
                     for pair in (f"f{width}_{sign}{bits}", f"{sign}{bits}_f{width}"):
                         yield f"vcvt{suffix}_n_{pair}::<{scale}>", 1
+    yield "vabsd_s64", 1
+    for sign in ("s", "u"):
+        yield f"vqmovnd_{sign}64", 1
+        for width, suffix in ((32, "s"), (64, "d")):
+            for op in ("qadd", "qsub", "qrshl", "qshl", "rshl"):
+                if width == 32 and op in ("qshl", "rshl"):
+                    continue
+                yield f"v{op}{suffix}_{sign}{width}", 2
     yield "__jcvt", 1
     yield "vcvtx_f32_f64", 1
     for op in ("max", "min", "maxnm", "minnm"):
@@ -139,7 +147,7 @@ def main(compiler, plugin):
                 start = offset & ~15
                 raise SystemExit(f"O{level} {names[column][0]} input {row}: "
                                  f"{expected[start:start+16].hex()} != {actual[start:start+16].hex()}")
-            print(f"O{level} {len(names)} NEON operations, 512 input pairs passed")
+            print(f"O{level} {len(names)} NEON operations, 512 input sets passed")
 
 
 if __name__ == "__main__":

@@ -1860,7 +1860,13 @@ def workspace_platforms(action, flags, env, metadata, targets):
     if not overrides:
         return []
 
-    groups, complex_selection, _, _ = selection_options(flags)
+    groups, complex_selection, glob, _ = selection_options(flags)
+    # An exact name@version needs no permission for unstable-options.
+    if complex_selection and not glob:
+        names = {f"{p['name']}@{p['version']}": p["name"] for p in metadata["packages"] if p.get("version")}
+        for key in ("--package", "--exclude"):
+            groups[key] = {names.get(value, value) for value in groups[key]}
+        complex_selection = any(c in value for values in groups.values() for value in values for c in "@:#/")
     if complex_selection:
         # Use Cargo's package spec and glob resolution. The pinned Cargo
         # cannot run the run subcommand with --unit-graph.
@@ -2591,8 +2597,12 @@ def plan(command, args, env, watch_inputs=None, config_files=None, workspace=Non
     targets = cargo_targets(flags, env, install_dir, record, report=command == "report")
     explicit_target = bool(targets)
     requested_targets = {TARGET if t == "host-tuple" else t for t in targets}
-    data = target_manifest(selection_manifest(flags, install_dir), workspace=True) or {}
-    package_triple = package_target(flags, install_dir, explicit_target, manifest=data)
+    # Report targets select an existing cache. The package option only
+    # filters diagnostics within it, so infer the normal default members.
+    member_flags = [] if command == "report" else flags
+    report_target = command == "report" and option(flags, "--target") is not None
+    data = {} if report_target else target_manifest(selection_manifest(flags, install_dir), workspace=True) or {}
+    package_triple = package_target(member_flags, install_dir, explicit_target, manifest=data)
     supported = (*CARGO_HOST_TARGETS, *CROSS_LINKERS)
     if any(t not in supported for t in targets) or (package_triple and package_triple not in supported):
         raise CargoUsageError("unsupported target for Rustle code generation; expected " +
@@ -2613,12 +2623,12 @@ def plan(command, args, env, watch_inputs=None, config_files=None, workspace=Non
     if package_triple:
         targets = [package_triple]
     elif ((command in ("build", "run", "check", "rustc", "rustdoc", "doc", "test", "bench",
-                       "nextest", "fix", "clippy", "watch")
+                       "nextest", "fix", "clippy", "report", "watch")
            or command == "package" and verifies_package(flags))
           and not (command == "clippy" and clippy_query(flags))
-          and (selecting_members(flags) or isinstance(data.get("workspace"), dict) and (
+          and (selecting_members(member_flags) or isinstance(data.get("workspace"), dict) and (
               "package" not in data or "default-members" in data["workspace"]))):
-        platforms = workspace_platforms(command, flags, env, selection_metadata(), targets)
+        platforms = workspace_platforms(command, member_flags, env, selection_metadata(), targets)
         if platforms:
             if any(t not in supported for t in platforms):
                 raise CargoUsageError("unsupported target for Rustle code generation")

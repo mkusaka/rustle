@@ -87,6 +87,11 @@ the same target math library for both compilers. It does not test the
 accuracy of that library. The pinned musl target lacks
 `target_has_reliable_f128_math` and skips this part.
 
+Both targets compare 29 binary16 math results for each of 65,536
+input pairs, or 1,900,544 results at each optimization level. Each
+operand covers every binary16 encoding once. The pairs do not cover
+all combinations. The same NaN normalization applies to both widths.
+
 [The bfloat16 probe](../tools/test-aarch64-bfloat.py) checks all 65,536
 bit patterns of `core::num::f16b` on AArch64 GNU/Linux. To repeat the
 check with a statically linked musl executable, install the corresponding
@@ -482,8 +487,16 @@ vectors on those three targets. It includes integer lanes of every
 width from 8 to 64 bits, plus binary16, binary32 and binary64 lanes.
 Vectors and named scalar quads share the eight SIMD registers.
 Each target runs 306 LLVM controls and 612 mixed calls at O0 and again
-at O3. It checks that Rustle rejects a ninth SIMD argument, unnamed
-vectors and homogeneous vector records.
+at O3. It checks that Rustle rejects unnamed vectors and any argument
+that would require a ninth SIMD register.
+
+Those Windows targets also accept named homogeneous records of one
+to four quads or short vectors when all members fit in SIMD registers.
+The record probe runs 300 LLVM controls and 600 mixed calls per target,
+including packed and explicitly aligned records. It also checks
+transparent wrappers around quads and vectors, including single-lane
+integer and floating-point vectors. Unnamed quad and vector records
+remain unsupported.
 
 The quad-precision probe uses eleven AArch64 targets. It checks
 named f16, f64 and f128 arguments followed by variadic values, including
@@ -1087,12 +1100,13 @@ and guard checks for short stores.
 ### AArch64 NEON floating-point operations
 
 Run `python3 tools/test-aarch64-neon-fp.py "$root/bin/rustc" "$plugin"`
-with the GNU cross linker and QEMU. The test compares 371 calls to public
+with the GNU cross linker and QEMU. The test compares 390 calls to public
 `core::arch::aarch64` intrinsics on 512 sets of operands at optimization
 levels 0 and 3. The processor must support FP16, FCMA, FHM, FRINTTS and JSCVT.
 The cases include complex rotations, widening fused multiply-add and
 multiply-subtract, half-precision absolute differences and comparisons,
-rounding to integer ranges and narrowing to odd.
+rounding to integer ranges and narrowing to odd. Scalar integer cases
+cover absolute value, saturating operations and rounded shifts.
 Signed and unsigned fixed-point conversions run in both directions
 with fraction widths of one bit, half the permitted maximum and the maximum.
 The test compares the output bits directly, including NaN

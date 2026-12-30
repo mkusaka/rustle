@@ -41,6 +41,17 @@ def check(cli, target):
         result = run("pgo.py", "use", "train.pgo", args=("--target=" + target, "--", "negative"),
                      RUSTLE_PGO_REPORT="1")
         probe["check_use"](result)
+        # A late dynamic -lc can leave a static PIE with a libc.so.6
+        # dependency and no interpreter. Exercise its exit-time collector.
+        static_dir = app / "static"
+        run("coverage.py", "-o", "static.info", "--source-root", app, "--level", "branch",
+            args=("--target", target), CARGO_TARGET_DIR=str(static_dir),
+            CARGO_ENCODED_RUSTFLAGS="-Ctarget-feature=+crt-static")
+        probe["check_coverage"](app / "static.info")
+        binary, = static_dir.rglob("release/ohm_probe")
+        elf = subprocess.check_output(["readelf", "-lWd", binary], env=dict(os.environ, LC_ALL="C"))
+        if b"INTERP" in elf or b"(NEEDED)" in elf:
+            raise RuntimeError(f"unexpected dynamic dependency in static {target} program")
         print(f"{target} Cargo coverage, trace and training checks passed")
 
 

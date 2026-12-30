@@ -125,22 +125,23 @@ TOML
         export CARGO_TARGET_DIR="$work/mixed-$(basename "$cli")"
         "$cli" rustle run --offline >stdout
         grep -Fx "$arch" stdout
-        "$cli" rustle run --offline -p guest@0.1.0 >stdout
+        "$cli" rustle run --offline -p guest@0.1.0 --bin guest \
+            --config 'unstable.allow-features=["per-package-target"]' >stdout
         grep -Fx "$arch" stdout
         : >graphs
         REAL_CARGO="${CARGO:-cargo}" GRAPH_LOG="$PWD/graphs" CARGO="$PWD/unpaired/cargo" \
-            RUSTUP_TOOLCHAIN_SOURCE=environment "$cli" rustle check --offline -p guest@0.1.0
+            RUSTUP_TOOLCHAIN_SOURCE=environment "$cli" rustle check --offline -p guest@0.1
         test "$(wc -l <graphs)" -eq 1
         : >graphs
         for mode in --list --no-verify; do
             REAL_CARGO="${CARGO:-cargo}" GRAPH_LOG="$PWD/graphs" CARGO="$PWD/unpaired/cargo" \
                 RUSTLE_CLIF_ONLY=1 RUSTUP_TOOLCHAIN_SOURCE=environment "$cli" rustle package --offline --no-metadata \
-                --allow-dirty -p guest@0.1.0 "$mode" >stdout
+                --allow-dirty -p guest@0.1 "$mode" >stdout
         done
         test ! -s graphs
         "$cli" rustle package --offline --no-metadata --allow-dirty -p guest@0.1.0
         "$cli" rustle package --offline --no-metadata --allow-dirty --workspace
-        "$cli" rustle fix --offline --allow-no-vcs -p guest@0.1.0
+        "$cli" rustle fix --offline --allow-no-vcs -p guest@0.1
         if [[ -n ${CARGO:-} && -x "${CARGO%/*}/clippy-driver" ]]; then
             "$cli" rustle clippy --offline -p guest -- -Dwarnings
         fi
@@ -167,6 +168,21 @@ PYTHON
         sed -i 's/^forced-target/default-target/' guest/Cargo.toml
         RUSTLE_CLIF_ONLY=1 "$cli" rustle run --offline -p host >stdout
         grep -Fx "$host" stdout
+        cp guest/src/main.rs original.rs
+        cat >guest/src/main.rs <<'RS'
+#![warn(semicolon_in_expressions_from_macros)]
+macro_rules! value { () => { 42; } }
+fn main() { let _ = value!(); }
+RS
+        "$cli" rustle check --offline --future-incompat-report >stdout 2>log || { cat log >&2; exit 1; }
+        "$cli" rustle report future-incompatibilities --offline -p guest@0.1.0 >stdout
+        grep -Fq 'trailing semicolon in macro' stdout
+        if RUSTLE_CLIF_ONLY=1 "$cli" rustle report future-incompatibilities --offline --target host-tuple >stdout 2>log; then
+            echo 'guest report leaked into the host cache' >&2
+            exit 1
+        fi
+        grep -Fq 'no reports' log
+        mv original.rs guest/src/main.rs
     done
 )
 

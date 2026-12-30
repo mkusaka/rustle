@@ -622,6 +622,7 @@ fn workspace_platforms(
                 | "bench"
                 | "nextest"
                 | "fix"
+                | "report"
                 | "watch"
         )
     {
@@ -648,7 +649,28 @@ fn workspace_platforms(
     if overrides.is_empty() {
         return Ok(platforms);
     }
-    let options = selection_options(flags)?;
+    // A report's -p filters diagnostics without selecting build roots.
+    let mut options = selection_options(if action == "report" { &[] } else { flags })?;
+    // An exact name@version already appears in metadata. Requiring a
+    // unit graph for it would also require permission for unstable-options.
+    if options.complex && !options.glob {
+        for spec in options.packages.iter_mut().chain(&mut options.exclusions) {
+            if let Some((name, version)) = spec.split_once('@')
+                && members
+                    .iter()
+                    .any(|p| p["name"] == name && p["version"] == version)
+            {
+                *spec = name;
+            }
+        }
+        options.complex = options
+            .packages
+            .iter()
+            .chain(&options.exclusions)
+            .chain(&options.bins)
+            .chain(&options.examples)
+            .any(|s| s.contains(['@', ':', '#', '/']));
+    }
     if !options.complex {
         // Exact names and default members need only metadata --no-deps.
         for package in members {
@@ -2215,9 +2237,15 @@ fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
     let explicit_target = host_target || !cross_targets.is_empty();
     let mut probe = None;
     let manifest = project_manifest(flags)?;
-    let data = target_manifest(&manifest, true).unwrap_or_default();
+    // An explicit report target names an existing cache, including one
+    // produced by building a different set of workspace members.
+    let data = if action == "report" && !use_defaults {
+        toml::Table::new()
+    } else {
+        target_manifest(&manifest, true).unwrap_or_default()
+    };
     let mut platforms = std::collections::BTreeSet::new();
-    if selecting_members(flags)
+    if (action != "report" && selecting_members(flags))
         || data
             .get("workspace")
             .is_some_and(|w| !data.contains_key("package") || w.get("default-members").is_some())

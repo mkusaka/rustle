@@ -44,7 +44,7 @@ def check(compiler, plugin, directory, arch="aarch64"):
 
     def collector(source, *args):
         run(gcc, "-fPIC", "-O2", "-c", TOOLS / source, *args, "-o", "collector.o")
-        return ["-Clink-arg=collector.o", "-Clink-arg=-lc"]
+        return ["-Zpre-link-arg=collector.o"]
 
     build("-Cinstrument-coverage", "-Zno-profiler-runtime", "-Zcoverage-options=branch",
           *collector("native-coverage.c"))

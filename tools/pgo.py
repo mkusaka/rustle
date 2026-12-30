@@ -23,7 +23,7 @@ def merge(folder, output):
 
 
 def main():
-    from native_flags import collector_compiler, counter_flags, instrument
+    from native_flags import collector_compiler, instrument
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("generate", "use"))
@@ -40,12 +40,13 @@ def main():
         folder = Path(tmp).resolve()
         flags = ["-Zno-profiler-runtime"]
         env = dict(os.environ, CARGO_INCREMENTAL="0")
+        collector = None
         if generate:
             collector = folder / "collector.o"
             subprocess.run([collector_compiler(args.command), "-DRUSTLE_PGO", "-fPIC", "-c",
                             Path(__file__).with_name("native-coverage.c"), "-o", collector],
                            check=True)
-            flags.extend(["-Cprofile-generate", *counter_flags(collector)])
+            flags.append("-Cprofile-generate")
             env["RUSTLE_PGO_DIR"] = str(folder)
         else:
             # Invalidate Cargo's cached objects even on retraining in place.
@@ -54,7 +55,7 @@ def main():
                 parser.error("expected a native RUSTPGO1 profile")
             flags.extend([f"-Cprofile-use={path}", "--cfg",
                           "rustle_pgo_" + hashlib.sha256(data).hexdigest()])
-        instrument(env, flags)
+        instrument(env, flags, collector)
         if code := subprocess.call(args.command, env=env):
             raise SystemExit(code)
         if generate:

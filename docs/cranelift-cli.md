@@ -130,20 +130,28 @@ in TOML and invoke them directly, for example `cargo +rustle ci.fast`.
 A literal alias such as `"demo.rs"` takes precedence over a script with the
 same name. Run `cargo +rustle -Zscript ./demo.rs` to select the file.
 
-Rustle resolves up to eight aliases via Cargo's read-only `config get` command.
+Alias names can contain ASCII letters, digits, underscores and hyphens.
+Periods separate nonempty parts, each beginning with a letter, digit or
+underscore. Rustle resolves up to eight aliases with Cargo's read-only
+`config get -Zunstable-options --offline` command. If an active feature
+policy blocks this query, spell out the final command instead. Failed
+lookups stop dispatch, including for short forms that could edit a project.
+
 The short forms `b`, `c`, `d`, `r`, `t` and `rm` use their usual Cargo defaults
 unless explicitly redefined in the project, user configuration or environment.
 Only a direct, unconfigured `rm` resolves to `remove`. An alias cannot invoke
 a dependency removal.
+
 The final command must be `build`, `check`, `doc`, `run`, `test`, `bench`,
 `rustc`, `rustdoc`, `clippy` or a corresponding built-in abbreviation.
 Clippy aliases such as `lint = "clippy --all-targets -- -D warnings"` use the
 verified driver. Invoke `clippy --fix` directly so the registered toolchain
-can check conflicting compiler wrappers before activation. Rustle handles compilation, including
-its usual backend and configuration checks. Cycles, external commands and
-aliases for project edits are rejected. Define aliases in Cargo configuration
-files or `CARGO_ALIAS_*` variables. Command-line `--config` overrides are
-processed after alias lookup.
+can check conflicting compiler wrappers before activation. Use direct
+commands for `fix`, `watch`, `nextest`, `install`, `package` and project
+queries, including `package --list`. Rustle rejects cycles, external
+commands and aliases for project edits. Define aliases in Cargo
+configuration files or `CARGO_ALIAS_*` variables. Command-line `--config`
+overrides are processed after alias lookup.
 
 A final alias such as `start = ["--color=never", "run", "--", "fixed"]`
 accepts leading Cargo options. When the command itself is another alias,
@@ -355,9 +363,10 @@ For workspace builds, checks, runs, tests, benches, documentation,
 package verification, `fix` and `clippy`, Rustle follows Cargo's default
 members, `-p`, `--workspace` and `--exclude`.
 A workspace can build a host tool and an ARM64 binary in one invocation.
-Exact member names use Cargo metadata without dependencies. Globs and
-versioned package specifications use Cargo's unstable unit graph when
-per-package target selection is active.
+Exact member names and full versions such as `-p guest@0.1.0` use Cargo
+metadata without dependencies. Globs, partial versions and other complex
+specifications use Cargo's unstable unit graph when per-package target
+selection is active.
 
 For tests that mix host and cross targets in one workspace, use the
 [rebuilt Cargo](host.md) to pick up the runner and linker for every
@@ -623,7 +632,10 @@ To restrict unstable Cargo and Rust features in CI, pass
 `--config 'unstable.allow-features=["bindeps","trait_alias"]'` or set
 `allow-features` in the `[unstable]` table of a configuration file.
 An empty array denies all unstable features. Include `unstable-options`
-when requesting Cargo's experimental options or a unit graph.
+when requesting Cargo's experimental options or a unit graph. In a
+workspace using `per-package-target`, select an exact member name or
+full version to avoid a unit graph for target selection. For example,
+`-p guest@0.1.0` can use metadata alone when the package version matches.
 
 If an offline vendor directory omits dev-dependencies, use
 `cargo rustle build --offline -Zavoid-dev-deps` or
@@ -859,9 +871,11 @@ cargo rustle report future-incompatibilities
 
 Cargo stores reports alongside the isolated Rustle build data. Use
 `--id` to select an earlier report or `--package name@version` to filter it.
-For cross builds, repeat the build's `--target` arguments on the report
-command. Host, AArch64, RV64 and combined builds keep separate reports.
-Rustle uses these arguments to select the cache before calling Cargo.
+With `per-package-target`, Rustle infers the targets of the workspace's
+default members. The report's `--package` option filters warnings within
+that cache. For a build that selected different members, specify the
+effective targets with `--target` on the report command. Host, AArch64,
+RV64 and combined builds keep separate reports.
 
 ## Running Clippy
 
@@ -2333,10 +2347,15 @@ rustdoc so that both the library and the doctest executable participate.
 For direct rustc builds, link the collector compiled from
 `tools/native-coverage.c` with `-DRUSTLE_PGO -fPIC` and pass
 `-Zno-profiler-runtime -Cprofile-generate=DIR` with incremental compilation
-off. Pass `-Clink-arg=collector.o -Clink-arg=-lc` in that order. This lets
-GNU ld resolve `pthread_atfork` after reading the collector, including
-when linking a static PIE. The coverage and training runners add both
-arguments automatically.
+off. Pass `-Zpre-link-arg=collector.o` so the system libraries selected
+by rustc resolve the collector's `pthread_atfork` and `mkstemp` calls.
+A trailing `-lc` can add a dependency on shared libc to a static PIE
+with no dynamic loader. The coverage, trace and training runners place
+their collector before the system libraries automatically. The dynamic
+system ASan, TSan and LSan modes reserve this position for their
+runtime. In those modes the runners append the collector and rescan
+libc instead.
+
 The training binary embeds `DIR`. Prefer a relative path to avoid
 recording a local absolute path. At normal exit the collector resolves
 relative paths from the process's current directory, creates missing

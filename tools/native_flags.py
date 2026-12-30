@@ -29,12 +29,13 @@ def collector_compiler(command):
 
 
 def counter_flags(*objects):
-    # rustc passes -Clink-arg objects after its own -lc. Rescan libc for
-    # the pthread_atfork wrapper in libc_nonshared.a or static libc.a.
-    return [*(f"-Clink-arg={obj}" for obj in objects), "-Clink-arg=-lc"]
+    # Resolve collector references (including pthread_atfork) with rustc's
+    # own libc selection. A trailing -lc can add a dynamic libc dependency
+    # to an otherwise static GNU executable with no dynamic loader.
+    return [f"-Zpre-link-arg={obj}" for obj in objects]
 
 
-def instrument(env, flags):
+def instrument(env, flags, collector=None):
     # Cargo builds doctests through rustdoc instead of reusing RUSTFLAGS.
     # Keep unrelated options scoped to their original driver.
     for kind in ("RUSTFLAGS", "RUSTDOCFLAGS"):
@@ -42,4 +43,14 @@ def instrument(env, flags):
         extra = env.get(encoded)
         if extra is None:
             extra = "\x1f".join(env.get(kind, "").split())
-        env[encoded] = "\x1f".join(([extra] if extra else []) + flags)
+        options = ([extra] if extra else []) + flags
+        if collector is not None:
+            # ASan, TSan and LSan require exactly one pre-link argument
+            # and reject static CRTs. Keep the dynamic libc rescan there.
+            runtimes = tuple(f"-Wl,--push-state,--no-as-needed,-l:lib{name}.so,--pop-state"
+                             for name in ("asan", "tsan", "lsan"))
+            if any(arg.endswith(runtimes) for arg in extra.split("\x1f")):
+                options.extend((f"-Clink-arg={collector}", "-Clink-arg=-lc"))
+            else:
+                options.extend(counter_flags(collector))
+        env[encoded] = "\x1f".join(options)

@@ -74,7 +74,8 @@ impl Copy for V {{}}
             (["u64"], ["word", "v"]),
             (["V"] * 9, ["v"] * 9 + ["word"]),
             (["f128"] + ["V"] * 8, ["0.0"] + ["v"] * 8 + ["word"]),
-            (["Pair"], ["Pair(v, v)", "word"]),
+            (["u64"], ["word", "Pair(v, v)"]),
+            (["V"] * 7 + ["Pair"], ["v"] * 7 + ["Pair(v, v)", "word"]),
         ):
             sig = ", ".join(f"p{i}:{t}" for i, t in enumerate(fields))
             send = prelude + f"""

@@ -37,8 +37,8 @@ path.write_text(head + """
                     || (windows && abi_params.iter().filter(|p| rustle_windows_simd_slot(p.value_type)).count() > 8)
                     || abi_params.iter().enumerate().any(|(i, p)| !(matches!(p.value_type,
                         types::I8 | types::I16 | types::I32 | types::I64 | types::I128 | types::F32 | types::F64)
-                        // Windows accepts named scalar quads and direct
-                        // short vectors only while the SIMD bank fits.
+                        // Windows accepts named quads and vectors, including
+                        // homogeneous records, only while the SIMD bank fits.
                         || (windows && rustle_windows_simd_slot(p.value_type))
                         // Darwin uses the ordinary FP bank for the named
                         // prefix. Keep wide and half carriers out of the

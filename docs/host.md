@@ -792,8 +792,10 @@ For a shared CI configuration, use
 as inline overrides. With `watch`, changes to a supplied config file or its
 included files refresh the project and target selection.
 Place other supported flags after the subcommand. The shim sends build,
-check, fix, run, test, bench, doc, rustdoc, rustc, install, package, watch and nextest
-through the portable CLI. The short aliases b, c, d, r and t also work.
+check, fix, run, test, bench, doc, rustdoc, rustc, clippy, install,
+package, watch and nextest through the portable CLI. The short aliases
+`b`, `c`, `d`, `r` and `t` also work. For custom shortcuts, see the
+[supported alias commands](cranelift-cli.md#workspace-build-aliases).
 With nextest, place Cargo flags before `nextest`, as in
 `cargo +rustle --offline -q nextest -P default list --lib`. The shim passes
 Cargo verbosity settings as `--cargo-quiet` or `--cargo-verbose` and keeps
@@ -819,8 +821,8 @@ and vendor. Cargo requires `-Zunstable-options` for `config get`. For example,
 `cargo rustle fetch --target aarch64-unknown-linux-gnu` resolves dependencies
 without compiling the project.
 
-Both forms forward new, init, add, remove (or rm),
-and update to the host Cargo. For example, run `cargo +rustle new hello`
+Both forms forward new, init, add, remove and update to the host Cargo.
+A direct `rm` selects `remove` only when no alias overrides it. For example, run `cargo +rustle new hello`
 followed by `cd hello` and `cargo +rustle run`. Use `cargo +rustle vendor`
 to copy registry and Git dependencies for offline builds. Merge the printed
 source configuration into `.cargo/config.toml` before running

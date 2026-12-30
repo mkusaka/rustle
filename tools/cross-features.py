@@ -756,6 +756,18 @@ for shape, size, reg in (("f16", "h", "h0"), ("v4f16", "d", "v0.4h"), ("v8f16", 
                 instructions[3][f"{op}.v{lanes}f32.{shape}"] = (size, asm, size)
 instructions[1]["fcvtxn.v2f32.v2f64"] = ("q", "fcvtxn v0.2s, v0.2d", "d")
 
+# Scalar NEON instructions use the same lane width as their Rust
+# signatures, including the low-byte shift count and saturating result.
+instructions[1]["abs.i64"] = ("d", "abs d0, d0", "d")
+for sign in ("s", "u"):
+    instructions[1][f"scalar.{sign}qxtn.i32.i64"] = ("d", f"{sign}qxtn s0, d0", "s")
+    for bits, size in ((32, "s"), (64, "d")):
+        for op in ("qadd", "qsub", "qrshl", "qshl", "rshl"):
+            if bits == 32 and op in ("qshl", "rshl"):
+                continue
+            asm = f"{sign}{op} {size}0, {size}0, {size}1"
+            instructions[2][f"{sign}{op}.i{bits}"] = (size, asm, size)
+
 # Scalar FJCVTZS and FRINT live directly under llvm.aarch64.
 instructions[1]["fjcvtzs"] = ("d", "fjcvtzs w2, d0\nfmov s0, w2", "s")
 for op in ("frint32x", "frint32z", "frint64x", "frint64z"):

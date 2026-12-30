@@ -128,7 +128,63 @@ fn main() {
     }
     #[cfg(target_env = "gnu")]
     math(&mut out);
+    half_math(&mut out);
     out.flush().unwrap();
+}
+
+// Binary16 has no cbrt method. Include it only for binary128.
+macro_rules! results {
+    ($x:ident, $y:ident $(, $extra:expr)*) => {{
+        let (sin, cos) = $x.sin_cos();
+        [
+            $x.powf($y),
+            $x.exp(),
+            $x.exp2(),
+            $x.ln(),
+            $x.log($y),
+            $x.log2(),
+            $x.log10(),
+            $($extra,)*
+            $x.hypot($y),
+            $x.sin(),
+            $x.cos(),
+            $x.tan(),
+            $x.asin(),
+            $x.acos(),
+            $x.atan(),
+            $x.atan2($y),
+            sin,
+            cos,
+            $x.exp_m1(),
+            $x.ln_1p(),
+            $x.sinh(),
+            $x.cosh(),
+            $x.tanh(),
+            $x.asinh(),
+            $x.acosh(),
+            $x.atanh(),
+            $x.gamma(),
+            $x.ln_gamma().0,
+            $x.erf(),
+            $x.erfc(),
+        ]
+    }};
+}
+
+fn half_math(out: &mut impl Write) {
+    // Rotate and translate so each operand covers every bit pattern.
+    for bits in 0..=u16::MAX {
+        let x = black_box(f16::from_bits(bits));
+        let y = black_box(f16::from_bits(bits.rotate_left(7).wrapping_add(3)));
+        for v in results!(x, y) {
+            let bits = if v.is_nan() {
+                f16::NAN.to_bits()
+            } else {
+                v.to_bits()
+            };
+            out.write_all(&bits.to_le_bytes()).unwrap();
+        }
+    }
 }
 
 // Of the two tested targets, only GNU/Linux reports reliable binary128
@@ -166,39 +222,7 @@ fn math(out: &mut impl Write) {
         } else {
             ((i - 256) as i32 - 56) as f128 / 13.0
         });
-        let (sin, cos) = x.sin_cos();
-        for v in [
-            x.powf(y),
-            x.exp(),
-            x.exp2(),
-            x.ln(),
-            x.log(y),
-            x.log2(),
-            x.log10(),
-            x.cbrt(),
-            x.hypot(y),
-            x.sin(),
-            x.cos(),
-            x.tan(),
-            x.asin(),
-            x.acos(),
-            x.atan(),
-            x.atan2(y),
-            sin,
-            cos,
-            x.exp_m1(),
-            x.ln_1p(),
-            x.sinh(),
-            x.cosh(),
-            x.tanh(),
-            x.asinh(),
-            x.acosh(),
-            x.atanh(),
-            x.gamma(),
-            x.ln_gamma().0,
-            x.erf(),
-            x.erfc(),
-        ] {
+        for v in results!(x, y, x.cbrt()) {
             emit(out, v);
         }
     }

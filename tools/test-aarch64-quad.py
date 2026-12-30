@@ -1,4 +1,4 @@
-"""Compare binary128 arithmetic and rounding on AArch64 with the pinned LLVM backend."""
+"""Compare binary16 math, binary128 arithmetic and rounding on AArch64 with the pinned LLVM backend."""
 import argparse
 import os
 from pathlib import Path
@@ -33,23 +33,27 @@ def main(compiler, plugin, triple):
             actual = run(plugin)
             arithmetic = 2048 * 23
             math = 0 if musl else 512 * 30
-            if len(expected) != (arithmetic + math) * 16 or len(actual) != len(expected):
-                raise SystemExit(f"{triple} O{level}: unexpected quad output size")
+            half = 65536 * 29
+            quad_bytes = (arithmetic + math) * 16
+            if len(expected) != quad_bytes + half * 2 or len(actual) != len(expected):
+                raise SystemExit(f"{triple} O{level}: unexpected floating-point output size")
             if expected != actual:
                 offset = next(i for i, (x, y) in enumerate(zip(expected, actual)) if x != y)
-                index = offset // 16
-                if index < arithmetic:
-                    group = "arithmetic"
-                    pair, op = divmod(index, 23)
+                if offset < arithmetic * 16:
+                    group, width = "binary128 arithmetic", 16
+                    pair, op = divmod(offset // width, 23)
+                elif offset < quad_bytes:
+                    group, width = "binary128 math", 16
+                    pair, op = divmod(offset // width - arithmetic, 30)
                 else:
-                    group = "math"
-                    pair, op = divmod(index - arithmetic, 30)
-                first = offset & ~15
-                want = expected[first:first + 16].hex()
-                got = actual[first:first + 16].hex()
-                raise SystemExit(f"{triple} O{level}: binary128 {group} pair {pair} op {op}, {want} != {got}")
+                    group, width = "binary16 math", 2
+                    pair, op = divmod((offset - quad_bytes) // width, 29)
+                first = offset - offset % width
+                want = expected[first:first + width].hex()
+                got = actual[first:first + width].hex()
+                raise SystemExit(f"{triple} O{level}: {group} pair {pair} op {op}, {want} != {got}")
             detail = f" and {math} math" if math else ""
-            print(f"{triple} O{level}: {arithmetic} binary128 arithmetic{detail} results passed")
+            print(f"{triple} O{level}: {arithmetic} binary128 arithmetic{detail}, {half} binary16 math results passed")
 
 
 if __name__ == "__main__":

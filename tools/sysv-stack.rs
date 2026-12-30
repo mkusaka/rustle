@@ -60,7 +60,7 @@ fn aarch64_gp_fixes<'tcx>(
                 gp += 2;
             } else if p.value_type.is_int()
                 || (abi.c_variadic && tcx.sess.target.is_like_windows
-                    && !arg.layout.ty.is_simd()
+                    && !matches!(arg.layout.backend_repr, BackendRepr::SimdVector { .. })
                     && matches!(p.value_type, types::F32 | types::F64))
             {
                 gp += 1;
@@ -128,9 +128,11 @@ fn rustle_stack_fixes<'tcx>(
             let mut index = usize::from(abi.ret.get_abi_return(tcx).0.is_some());
             for arg in abi.args.iter() {
                 for param in arg.get_abi_param(tcx) {
-                    // A one-lane D vector is carried as F64. It still
-                    // consumes a SIMD register, unlike a scalar double.
-                    if !arg.layout.ty.is_simd() && matches!(param.value_type, types::F32 | types::F64) {
+                    // A one-lane D vector uses F64, even inside a
+                    // transparent wrapper. It still consumes a SIMD slot.
+                    if !matches!(arg.layout.backend_repr, BackendRepr::SimdVector { .. })
+                        && matches!(param.value_type, types::F32 | types::F64)
+                    {
                         fixes.push((index, RustleStackFix::FloatBits(param.value_type)));
                     }
                     index += 1;

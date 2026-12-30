@@ -52,7 +52,7 @@ for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py
     "$cli" rustle nextest run --offline -p cross_nextest --lib -- --skip excluded >log 2>&1 || { cat log >&2; exit 1; }
     grep -F '1 passed, 1 skipped' log
     sed -i 's/^default-target/forced-target/' guest/Cargo.toml
-    "$cli" rustle nextest run --offline --target host-tuple -p cross_nextest@0.1.0 --lib -- --skip excluded >log 2>&1 || { cat log >&2; exit 1; }
+    "$cli" rustle nextest run --offline --target host-tuple -p cross_nextest@0.1 --lib -- --skip excluded >log 2>&1 || { cat log >&2; exit 1; }
     grep -F '1 passed, 1 skipped' log
     sed -i 's/^forced-target/default-target/' guest/Cargo.toml
 done
