@@ -50,13 +50,13 @@ def main(compiler, plugin):
                 inspect(Path(directory) / "divergent.o", arm)
             for source in ("test-host-asm.rs", "test-asm-unwind.rs", "test-va-list.rs", "test-const-pool.rs",
                            "test-const-index.rs", "test-pair-transmute.rs", "waker-clones.rs",
-                           "test-forward-fill.rs"):
+                           "test-atomic-contention.rs", "test-forward-fill.rs"):
                 if source == "test-forward-fill.rs" and level != "3":
                     continue
                 compile(source, level, "-Cpanic=unwind", "-o", binary)
                 inspect(binary, arm)
                 subprocess.run([*runner, binary], check=True, timeout=60, cwd=directory)
-        print("Linux ARM64 verified 8 objects and 15 executions " +
+        print("Linux ARM64 verified 8 objects and 17 executions " +
               ("under QEMU" if runner else "on the native host"))
 
 

@@ -1,6 +1,7 @@
 """Exercise cargo rustle watch --run-tests through both CLI entry points."""
 import os
 from pathlib import Path
+import runpy
 import signal
 import subprocess
 import tempfile
@@ -19,6 +20,32 @@ def library(actual, expected):
 }}
 #[test] fn selected_other() {{ panic!("--exact was dropped"); }}
 """
+
+
+class RunnerDetection(unittest.TestCase):
+    def test_only_the_guest_executable_counts(self):
+        running = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["running_application"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            proc, target = root / "proc", root / "target dir"
+            proc.mkdir()
+            target.mkdir()
+            (proc / "exe").symlink_to("/usr/bin/qemu-aarch64-static")
+            (proc / "cwd").symlink_to(root)
+            guest = target / "app"
+            guest.touch(mode=0o755)
+            cmdline = proc / "cmdline"
+            for args in ("qemu\0/bin/true\0target dir/app\0", "qemu\0-L\0target dir/app\0/bin/true\0",
+                         "qemu\0-unknown\0target dir/app\0", "qemu\0-cpu\0target dir/app\0",
+                         "qemu\0--\0/bin/true\0target dir/app\0"):
+                cmdline.write_bytes(os.fsencode(args))
+                self.assertFalse(running(proc, target), repr(args))
+            cmdline.write_bytes(b"qemu\0-strace\0--cpu\0max\0-L\0/usr\0--\0target dir/app\0arg\0")
+            self.assertTrue(running(proc, target))
+            cmdline.write_bytes(os.fsencode(f"qemu\0-L\0/usr\0{guest}\0"))
+            self.assertTrue(running(proc, target))
+            guest.chmod(0o644)
+            self.assertFalse(running(proc, target))
 
 
 @unittest.skipUnless(CLI.is_file() and PLUGIN.is_file(), "build CLI and backend first")

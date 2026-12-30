@@ -19,6 +19,23 @@ while (( $# )); do
             fi
             globals+=("$1=$2")
             shift ;;
+        -Z*)
+            unstable=${1#-Z}
+            if [[ $1 == -Z ]]; then
+                if (( $# < 2 )); then
+                    echo 'Missing value for -Z' >&2
+                    exit 2
+                fi
+                unstable=$2
+                shift
+            fi
+            case "$unstable" in
+                build-std|build-std=*|build-std-features=*|unstable-options)
+                    globals+=("-Z$unstable") ;;
+                *)
+                    echo 'Unsupported Rustle global -Z option.' >&2
+                    exit 2 ;;
+            esac ;;
         -v*)
             [[ $1 =~ ^-v+$ ]] || break
             globals+=("$1") ;;

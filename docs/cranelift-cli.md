@@ -1220,6 +1220,14 @@ export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -L /usr/aarch
 cargo rustle nextest run --target aarch64-unknown-linux-gnu --lib
 ```
 
+Use `cargo rustle watch --run --target aarch64-unknown-linux-gnu` with the same
+runner to rebuild and restart a program after a source edit. Replace
+`--run` with `--run-tests` to rerun the tests. AArch64 and RV64 cross
+watch commands use oneshot Cranelift without the resident compiler.
+For a long-running program, use the QEMU user-mode runner directly.
+The watcher checks the QEMU guest executable against the build directory.
+It leaves the process running if it encounters an unknown emulator option.
+
 ## Incremental Rattle compilation and ELF updates
 
 With the portable host activated, run the following in a trusted workspace.

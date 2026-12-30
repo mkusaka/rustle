@@ -997,12 +997,14 @@ fn run(root: &Path, args: &[String]) -> Result<()> {
                     | "fix"
                     | "package"
                     | "nextest"
+                    | "watch"
             )
             || var("RUSTLE_MODE") == "daemon"
+            || (watching && var("RUSTLE_RESIDENT") == "1")
             || var("RUSTLE_CLIF_ONLY") == "0")
     {
         return Err(
-                "Cross-compilation requires a oneshot Cranelift-only build, check, run, test, bench, fix, package, clippy, nextest run, doc, rustdoc, report or rustc".into(),
+                "Cross-compilation requires a oneshot Cranelift-only build, check, run, test, bench, fix, package, clippy, nextest run, non-resident watch, doc, rustdoc, report or rustc".into(),
             );
     }
     let mut probe = None;

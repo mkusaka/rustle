@@ -5,7 +5,7 @@ set -euo pipefail
 seed=$(realpath -e "$1")
 tools=$(realpath "$(dirname "$0")")
 source "$tools/host-seed.sh"
-triple=x86_64-unknown-linux-gnu
+triple=$(rustle_host_triple)
 hash=8eb778d04094d3af4b26580cab327e0413eb1e02
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -56,7 +56,8 @@ SH
 #!/usr/bin/env bash
 set -euo pipefail
 [[ $1 == build && $RUSTC_WRAPPER == */clif-rustc ]]
-[[ $HOST_CC == gcc && $CC_x86_64_unknown_linux_gnu == gcc && $TARGET_AR == gcc-ar ]]
+target_cc=CC_$(uname -m)_unknown_linux_gnu
+[[ $HOST_CC == gcc && ${!target_cc} == gcc && $TARGET_AR == gcc-ar ]]
 [[ $LD == ld.bfd && -z $LDFLAGS && -z $CFLAGS ]]
 exit 73
 SH
@@ -65,7 +66,8 @@ SH
     touch "$backend"
     "$host/bin/rustc" -vV >"$backend.rustc-version"
     status=0
-    HOST_CC=clang CC_x86_64_unknown_linux_gnu=clang TARGET_AR=llvm-ar LD=ld.lld \
+    export "CC_${triple//-/_}=clang"
+    HOST_CC=clang TARGET_AR=llvm-ar LD=ld.lld \
         CFLAGS=-flto LDFLAGS=-fuse-ld=lld RUSTLE_STD_RUSTC="$host/bin/rustc" \
         RUSTLE_CLIF_BACKEND="$backend" "$tools/build-sysroot.sh" "$work/standalone-std" || status=$?
     [[ $status == 73 && ! -e "$work/standalone-std" ]]
@@ -109,7 +111,7 @@ set -eu
 [[ $(command -v rustc) == "$RUSTLE_STD_RUSTC" && $(command -v rustdoc) == "$RUSTDOC" ]]
 [[ $RUSTLE_CLIF_BACKEND == "$RUSTLE_BUILD_CLIF" && $TARGET_CC == gcc && -z $CFLAGS ]]
 [[ $1 == --shared-std ]]
-lib=$2/lib/rustlib/x86_64-unknown-linux-gnu/lib
+lib=$2/lib/rustlib/$(uname -m)-unknown-linux-gnu/lib
 mkdir -p "$lib"
 echo "int probe(void){return 42;}" | gcc -x c -c - -o probe.o
 gcc-ar crs "$lib/libstd-probe.rlib" probe.o
@@ -180,7 +182,7 @@ if (rustle_use_host_seed "$seed" invalid) 2>/dev/null; then
     exit 1
 fi
 (
-    export HOST_CC=clang CXX_x86_64_unknown_linux_gnu=clang++ AR=llvm-ar HOST_RANLIB=llvm-ranlib
+    export HOST_CC=clang "CXX_${triple//-/_}=clang++" AR=llvm-ar HOST_RANLIB=llvm-ranlib
     export NM=llvm-nm HOST_LD=ld.lld TARGET_AS=clang ASFLAGS=-flto NMFLAGS=--plugin
     export CFLAGS=-flto HOST_CXXFLAGS=-flto LDFLAGS=-fuse-ld=lld RUSTC_WORKSPACE_WRAPPER=reject
     CFG_VER_DESCRIPTION="Rustle Cranelift" rustle_with_gnu_tools "$triple" python3 - "$triple" <<'PY'

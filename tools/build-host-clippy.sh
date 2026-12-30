@@ -5,8 +5,8 @@ tools=$(realpath "$(dirname "$0")")
 root=$(realpath -e "$1")
 src=$(realpath -e "$2")
 lock=$(realpath -e "$3")
-host=x86_64-unknown-linux-gnu
 source "$tools/host-seed.sh"
+host=$(rustle_host_triple)
 rustle_use_host_seed "$root" 8eb778d04094d3af4b26580cab327e0413eb1e02
 cd "$src"
 # Clippy's development config enables split DWARF for upstream UI tests.

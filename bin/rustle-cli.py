@@ -1398,10 +1398,10 @@ def plan(command, args, env, watch_inputs=None):
     if any(t in CROSS_LINKERS for t in targets):
         if (bridge or requested not in ("", "auto", "cranelift")
                 or command not in ("build", "check", "rustc", "run", "test", "doc", "rustdoc",
-                                   "report", "bench", "fix", "package", "clippy", "nextest")
+                                   "report", "bench", "fix", "package", "clippy", "nextest", "watch")
                 or env.get("RUSTLE_MODE") == "daemon" or env.get("RUSTLE_CLIF_ONLY") == "0"):
             raise Error("Cross-compilation requires a oneshot Cranelift-only build, check, run, test, "
-                        "bench, fix, package, clippy, nextest run, doc, rustdoc, report or rustc")
+                        "bench, fix, package, clippy, nextest run, non-resident watch, doc, rustdoc, report or rustc")
         requested = env["RUSTLE_ENGINE"] = "cranelift"
         env.setdefault("RUSTLE_CLIF_ONLY", "1")
         env.pop("RUSTLE_MIR_ADAPTER", None)
@@ -1590,6 +1590,43 @@ def fingerprint(root, excludes, inputs=()):
     return values
 
 
+def qemu_guest(cmdline):
+    # Stop at the program. Never infer it from an option value or a guest argument.
+    if not cmdline.endswith(b"\0"):
+        return None
+    args = iter(os.fsdecode(cmdline[:-1]).split("\0")[1:])
+    for arg in args:
+        if arg == "--":
+            return next(args, None)
+        if not arg.startswith("-"):
+            return arg
+        option = arg[2:] if arg.startswith("--") else arg[1:]
+        if option in ("strace", "one-insn-per-tb", "singlestep", "perfmap", "jitdump"):
+            continue
+        if option in ("g", "L", "s", "cpu", "E", "U", "0", "r", "B", "R", "t", "d", "dfilter",
+                      "D", "p", "tb-size", "seed", "trace"):
+            next(args, None)
+        else:
+            return None
+    return None
+
+
+def running_application(proc, target):
+    try:
+        exe = (proc / "exe").readlink()
+        if exe.is_relative_to(target):
+            return True
+        if exe.name not in ("qemu-aarch64", "qemu-aarch64-static", "qemu-riscv64", "qemu-riscv64-static"):
+            return False
+        guest = qemu_guest((proc / "cmdline").read_bytes())
+        if not guest:
+            return False
+        path = (proc / "cwd" / guest).resolve(strict=True)
+        return path.is_relative_to(target) and path.is_file() and os.access(path, os.X_OK)
+    except (OSError, RuntimeError):
+        return False
+
+
 def watch(cmd, root, excludes, env, inputs=()):
     import subprocess
     import time
@@ -1612,9 +1649,7 @@ def watch(cmd, root, excludes, env, inputs=()):
                     try:
                         while child.poll() is None:
                             time.sleep(0.1)
-                            executable = Path(f"/proc/{child.pid}/exe")
-                            if (snapshot() != previous and
-                                    executable.resolve().is_relative_to(env["CARGO_TARGET_DIR"])):
+                            if snapshot() != previous and running_application(Path(f"/proc/{child.pid}"), env["CARGO_TARGET_DIR"]):
                                 child.kill()
                                 break
                     finally:

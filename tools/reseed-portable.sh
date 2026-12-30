@@ -8,6 +8,7 @@ if (( $# != 2 )) || [[ ( ! -d $1 && ! -f $1 ) || -z $2 || -e $2 || -L $2 ]]; the
 fi
 tools=$(realpath -e "$(dirname "$0")")
 source "$tools/host-seed.sh"
+target=$(rustle_host_triple)
 seed=$(realpath -e -- "$1")
 seed_archive=0
 if [[ -f $seed ]]; then
@@ -51,13 +52,13 @@ if (( seed_archive )); then
 fi
 # The same native input requirements apply to unpacked and local hosts.
 # Check even when loader tracing is disabled, before executing any seed tool.
-python3 "$tools/audit-native.py" --host "$seed"
+python3 "$tools/audit-native.py" --host-target "$target" --host "$seed"
 host="$work/pair/host"
 if [[ $audit == 1 ]]; then export LD_DEBUG_OUTPUT="$work/trace/loader.host"; fi
 RUSTLE_HOST_SEED="$seed" RUSTLE_REBUILD_HOST_STD=1 RUSTLE_REBUILD_CARGO=1 \
     "$tools/bootstrap-host.sh" "$host"
 if [[ $audit == 1 ]]; then export LD_DEBUG_OUTPUT="$work/trace/loader.product"; fi
-PATH="$host/bin:$PATH" rustle_with_gnu_tools x86_64-unknown-linux-gnu \
+PATH="$host/bin:$PATH" rustle_with_gnu_tools "$target" \
     "$tools/build-portable.sh" "$host" "$work/pair/portable"
 if [[ -e $work/guard/llvm-called ]]; then
     echo 'A build step attempted to use an LLVM tool' >&2

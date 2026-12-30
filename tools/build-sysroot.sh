@@ -98,12 +98,12 @@ CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; printf '%s' "${target_flags[*]}")
 export CARGO_ENCODED_RUSTFLAGS
 # Give Cargo a separate workspace, retaining read-only access to rust-src.
 # Only the staged copy of core needs a source change.
-python3 - "$src" "$tmp/library" <<'STAGE'
+python3 - "$src" "$tmp/library" "$repo/tools/stage-build-std.py" <<'STAGE'
 from pathlib import Path
 import shutil
 import sys
 
-src, dst = map(Path, sys.argv[1:])
+src, dst = map(Path, sys.argv[1:3])
 unit = Path("core/src/cmp/bytewise.rs")
 def stage(path, out):
     if Path(path).relative_to(src) == unit or Path(path).name in ("Cargo.toml", "Cargo.lock"):
@@ -118,17 +118,8 @@ shutil.copytree(src, dst, copy_function=stage, ignore=lambda path, names: ["vend
 simd = Path("portable-simd/crates/core_simd/src/vendor/x86.rs")
 if not (dst / simd).is_file() or not (dst / simd).samefile(src / simd):
     raise SystemExit("Missing staged core_simd x86 vendor module")
-source = dst / unit
-text = source.read_text()
-marker = "is_bytewise_comparable!(bool, char, super::Ordering, crate::ascii::Char);"
-if text.count(marker) != 1 or "is_bytewise_comparable!(());" in text:
-    raise SystemExit("Unexpected core BytewiseEq definitions")
-source.write_text(text.replace(marker, marker + """
-
-// SAFETY: Unit has one value, identical layout on both sides, zero bytes,
-// no padding and no provenance. Its equality is exactly bytewise equality.
-// Other zero-sized types may have observable PartialEq implementations.
-is_bytewise_comparable!(());"""))
+import runpy
+runpy.run_path(sys.argv[3])["patch_unit"](dst / unit)
 STAGE
 cd "$tmp/library"
 # Optimizing the proc_macro bridge takes several minutes on debug Cranelift.

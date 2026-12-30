@@ -24,7 +24,9 @@ target = "    let target_triple = parse_target_triple(early_dcx, matches);"
 if text.count(target) != 1:
     raise SystemExit("Unexpected rustc target parser")
 path.write_text(text.replace(target, target + """
-    if matches!(&target_triple, TargetTuple::TargetTuple(t) if t == "x86_64-unknown-linux-gnu")
+    if matches!(&target_triple, TargetTuple::TargetTuple(t) if
+        (cfg!(target_arch = "x86_64") && t == "x86_64-unknown-linux-gnu")
+        || (cfg!(target_arch = "aarch64") && t == "aarch64-unknown-linux-gnu"))
         && cg.linker.is_none()
         && cg.linker_flavor.is_none()
         && !cg.linker_features.enabled.contains(LinkerFeatures::LLD)

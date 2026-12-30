@@ -183,8 +183,10 @@ still require multiple records and are omitted.
 On little-endian Linux AArch64, 128-bit atomics use a load-exclusive and
 store-exclusive pair. The linked test runs both compilers' code with
 Unicorn, including a carry into the upper word and successful and failed
-compare-exchange operations. This single-threaded check does not establish
-memory ordering under contention. Use an AArch64 GNU linker name so the
+compare-exchange operations. The Linux execution suite also checks all 16,384
+updates from four threads mixing fetch-add and compare-exchange at both
+optimization levels. This checks for torn reads and lost updates without
+proving every ordering guarantee. Use an AArch64 GNU linker name so the
 backend selects the matching assembler. The test uses rlibs to include
 the separate assembly object.
 

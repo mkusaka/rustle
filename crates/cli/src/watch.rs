@@ -248,6 +248,60 @@ fn needs_rescan(fd: &OwnedFd, interactive: bool, profiles: &mut Profiles<'_>) ->
     }
 }
 
+// QEMU stops parsing at the guest program. Neither an option value nor
+// a guest argument is evidence that the watched executable is running.
+fn qemu_guest(cmdline: &[u8]) -> Option<&Path> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let mut args = cmdline.strip_suffix(b"\0")?.split(|&b| b == 0).skip(1);
+    let guest = loop {
+        let arg = args.next()?;
+        if arg == b"--" {
+            break args.next()?;
+        }
+        let Some(option) = arg.strip_prefix(b"-") else {
+            break arg;
+        };
+        match option.strip_prefix(b"-").unwrap_or(option) {
+            b"strace" | b"one-insn-per-tb" | b"singlestep" | b"perfmap" | b"jitdump" => {}
+            b"g" | b"L" | b"s" | b"cpu" | b"E" | b"U" | b"0" | b"r" | b"B" | b"R" | b"t" | b"d"
+            | b"dfilter" | b"D" | b"p" | b"tb-size" | b"seed" | b"trace" => {
+                args.next()?;
+            }
+            _ => return None,
+        }
+    };
+    (!guest.is_empty()).then(|| Path::new(OsStr::from_bytes(guest)))
+}
+
+fn running_application(proc: &Path, target: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(exe) = fs::read_link(proc.join("exe")) else {
+        return false;
+    };
+    if exe.starts_with(target) {
+        return true;
+    }
+    if !matches!(
+        exe.file_name().and_then(|name| name.to_str()),
+        Some("qemu-aarch64" | "qemu-aarch64-static" | "qemu-riscv64" | "qemu-riscv64-static")
+    ) {
+        return false;
+    }
+    let Ok(args) = fs::read(proc.join("cmdline")) else {
+        return false;
+    };
+    let Some(guest) = qemu_guest(&args) else {
+        return false;
+    };
+    let Ok(guest) = proc.join("cwd").join(guest).canonicalize() else {
+        return false;
+    };
+    guest.starts_with(target)
+        && guest
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
 // Cargo run execs the selected binary on Linux. Keep Cargo in charge of
 // selecting a fresh target and forwarding arguments, stdio and runner config.
 // Never interrupt a compiler mid-build. If an edit arrives, only stop a child
@@ -257,7 +311,7 @@ fn run(cmd: &mut Command, fd: &OwnedFd, target: &Path, profiles: &mut Profiles<'
     // Poll child completion and source events together. Older kernels or
     // sandbox policies may lack pidfds, so keep a timed fallback for them.
     let pidfd = pidfd_open(Pid::from_child(&child), PidfdFlags::empty()).ok();
-    let executable = format!("/proc/{}/exe", child.id());
+    let proc = PathBuf::from(format!("/proc/{}", child.id()));
     let interval = Duration::from_millis(10);
     let timeout = interval.try_into()?;
     let profile_timeout = Duration::from_millis(150).try_into()?;
@@ -273,7 +327,7 @@ fn run(cmd: &mut Command, fd: &OwnedFd, target: &Path, profiles: &mut Profiles<'
             return Ok(());
         }
         if changed {
-            if fs::read_link(&executable).is_ok_and(|path| path.starts_with(target)) {
+            if running_application(&proc, target) {
                 child.kill()?;
                 child.wait()?;
                 eprintln!("rustle: stopped previous program");
@@ -291,7 +345,7 @@ fn run(cmd: &mut Command, fd: &OwnedFd, target: &Path, profiles: &mut Profiles<'
                     // Sleep on the fds when the application has no profile inputs.
                     let idle = pidfd.is_some()
                         && !profiles.tracked()
-                        && fs::read_link(&executable).is_ok_and(|p| p.starts_with(target));
+                        && running_application(&proc, target);
                     let changed = profiles.changed();
                     if idle && !profiles.tracked() {
                         wait = None;
@@ -366,6 +420,48 @@ pub fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qemu_must_be_running_a_guest_from_this_build() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir()?;
+        let proc = root.path().join("proc");
+        let target = root.path().join("target dir");
+        fs::create_dir(&proc)?;
+        fs::create_dir(&target)?;
+        let guest = target.join("app");
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(&guest, [])?;
+        fs::set_permissions(&guest, fs::Permissions::from_mode(0o755))?;
+        symlink(root.path(), proc.join("cwd"))?;
+        let exe = proc.join("exe");
+        let cmdline = proc.join("cmdline");
+        fs::write(&cmdline, format!("cargo\0run\0{}\0", guest.display()))?;
+        symlink("/usr/bin/cargo", &exe)?;
+        assert!(!running_application(&proc, &target));
+        fs::remove_file(&exe)?;
+        symlink("/usr/bin/qemu-riscv64", &exe)?;
+        for args in [
+            "qemu\0/bin/true\0target dir/app\0",
+            "qemu\0-L\0target dir/app\0/bin/true\0",
+            "qemu\0-unknown\0target dir/app\0",
+            "qemu\0-cpu\0target dir/app\0",
+            "qemu\0--\0/bin/true\0target dir/app\0",
+        ] {
+            fs::write(&cmdline, args)?;
+            assert!(!running_application(&proc, &target), "{args:?}");
+        }
+        fs::write(
+            &cmdline,
+            "qemu\0-strace\0--cpu\0max\0-L\0/usr\0--\0target dir/app\0arg\0",
+        )?;
+        assert!(running_application(&proc, &target));
+        fs::write(&cmdline, format!("qemu\0-L\0/usr\0{}\0", guest.display()))?;
+        assert!(running_application(&proc, &target));
+        fs::set_permissions(&guest, fs::Permissions::from_mode(0o644))?;
+        assert!(!running_application(&proc, &target));
+        Ok(())
+    }
 
     #[test]
     fn file_saves_keep_the_watch_and_consume_the_batch() -> io::Result<()> {

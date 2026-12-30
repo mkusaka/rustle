@@ -31,6 +31,15 @@ class RustupCargo(unittest.TestCase):
             ["cargo-rustle", "rustle", "r", "-vv", "--config=profile.dev.opt-level = 1",
              "--color=never", "--offline", "--", "--config", "x"])
 
+    def test_build_std_globals(self):
+        self.assertEqual(
+            self.invoke("-Z", "build-std=core,alloc", "--offline", "-Zunstable-options",
+                        "-Zbuild-std-features=compiler-builtins-mem", "build", "--unit-graph"),
+            ["cargo-rustle", "rustle", "build", "-Zbuild-std=core,alloc", "--offline",
+             "-Zunstable-options", "-Zbuild-std-features=compiler-builtins-mem", "--unit-graph"])
+        self.assertEqual(self.invoke("-Zbuild-std", "rustle", "run", "--", "-Z", "untouched"),
+                         ["cargo-rustle", "rustle", "run", "-Zbuild-std", "--", "-Z", "untouched"])
+
     def test_nested_and_host_commands(self):
         self.assertEqual(self.invoke("--locked", "rustle", "nextest", "run"),
                          ["cargo-rustle", "rustle", "nextest", "run", "--locked"])
@@ -79,7 +88,8 @@ class RustupCargo(unittest.TestCase):
                                  ["cargo", "--offline", "remove" if cmd == "rm" else cmd, *args])
 
     def test_no_fallback(self):
-        for args in (("--config",), ("--offline", "unknown"), ("--unknown", "build")):
+        for args in (("--config",), ("--offline", "unknown"), ("--unknown", "build"),
+                     ("-Z",), ("-Z", "unknown", "run"), ("-Zbuild-std-other", "check")):
             result = subprocess.run([self.shim, *args], capture_output=True)
             self.assertEqual(result.returncode, 2)
             self.assertFalse(result.stdout)

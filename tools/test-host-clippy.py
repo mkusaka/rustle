@@ -1,4 +1,5 @@
 """Check staged Clippy with a real host build script, proc macro and lint."""
+import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -8,7 +9,7 @@ import tempfile
 
 TOOLS = Path(__file__).resolve().parent
 VERIFY = runpy.run_path(str(TOOLS / "verify-cranelift.py"))
-TARGET = VERIFY["BENCH"]["TARGET"]
+TARGET = os.uname().machine + "-unknown-linux-gnu"
 require = VERIFY["require"]
 
 

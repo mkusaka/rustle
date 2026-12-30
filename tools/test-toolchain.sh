@@ -168,8 +168,8 @@ rm build.rs probe.c
 # Resolve both build-std graphs with an empty registry cache, without
 # recompiling core and std in this registration smoke test.
 for kind in core std; do
-    CARGO_HOME="$tmp/empty-home" proxy build --offline -Zunstable-options \
-        --unit-graph "-Zbuild-std=$kind" >graph.json 2>graph-log
+    CARGO_HOME="$tmp/empty-home" proxy --offline -Zunstable-options -Z "build-std=$kind" \
+        build --unit-graph >graph.json 2>graph-log
     python3 - "$kind" <<'PYTHON'
 import json
 import sys

@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Build a Linux x86-64 stage-1 rustc, rustdoc and Cranelift with one driver.
+# Build a Linux x86-64 or ARM64 stage-1 rustc, rustdoc and Cranelift with one driver.
 # The initial nightly needs LLVM. RUSTLE_HOST_SEED reuses a staged host.
 set -euo pipefail
-[[ $(uname -sm) == "Linux x86_64" ]] || { echo "Linux x86-64 required" >&2; exit 1; }
 if (( $# > 1 )); then
     echo 'Usage: tools/bootstrap-host.sh [new host directory]' >&2
     exit 2
@@ -15,8 +14,8 @@ if [[ -e $dest || -L $dest ]]; then
     exit 1
 fi
 stage0=nightly-2026-11-13
-host=x86_64-unknown-linux-gnu
 source "$tools/host-seed.sh"
+host=$(rustle_host_triple)
 # Only the first host needs a nightly driver. Build a private Cranelift
 # plugin for it unless an existing one was supplied explicitly.
 initial=0
@@ -317,10 +316,13 @@ for exe in "$root/bin"/{cargo,rustc,rustdoc} "$lib"/codegen-backends/*.so; do
 done
 "$root/bin/rustc" -vV | tee "$lib/codegen-backends/librustc_codegen_cranelift-$CFG_RELEASE.so.rustc-version"
 "$root/bin/rustdoc" -vV
-python3 "$tools/verify-clif.py" "$root/bin/rustc" \
+verifier=verify-clif.py
+if [[ $host == aarch64-unknown-linux-gnu ]]; then verifier=test-aarch64-native.py; fi
+python3 "$tools/$verifier" "$root/bin/rustc" \
     "$lib/codegen-backends/librustc_codegen_cranelift-$CFG_RELEASE.so"
 cp "$tools/test-host-asm.rs" probe.rs
-probe_compiler=("$root/bin/rustc" --edition=2024 -Clinker=gcc -Clinker-features=-lld -Clink-arg=-fuse-ld=bfd)
+probe_compiler=("$root/bin/rustc" --edition=2024 -Clinker=gcc -Clink-arg=-fuse-ld=bfd)
+if [[ $host == x86_64-unknown-linux-gnu ]]; then probe_compiler+=(-Clinker-features=-lld); fi
 "${probe_compiler[@]}" -O --crate-type=lib --emit=obj "$tools/test-big-uninit.rs" -o big-uninit.o
 # Verify the standalone host as well as the explicit Cargo linker path.
 # Bare cc and ld may resolve to Clang or LLD on the user's system.
@@ -352,14 +354,16 @@ for kind in llvm-ir llvm-bc; do
 done
 "${probe_compiler[@]}" --crate-type=lib --emit=metadata=emit-probe/llvm-ir probe.rs
 [[ -s emit-probe/llvm-ir ]]
-"${probe_compiler[@]}" "$tools/test-mulhi.rs" -o mulhi
-./mulhi
+runtime_probe=test-mulhi.rs
+if [[ $host == aarch64-unknown-linux-gnu ]]; then runtime_probe=test-asm-unwind.rs; fi
+"${probe_compiler[@]}" "$tools/$runtime_probe" -o runtime-probe
+./runtime-probe
 if "${probe_compiler[@]}" -Zcodegen-backend=llvm probe.rs -o unexpected 2>/dev/null; then
     echo "Unexpected LLVM backend" >&2
     exit 1
 fi
 if [[ ${RUSTLE_REBUILD_HOST_STD:-0} == 1 && ${RUSTLE_REBUILD_CARGO:-0} == 1 ]]; then
-    python3 "$tools/audit-native.py" --host "$root"
+    python3 "$tools/audit-native.py" --host-target "$host" --host "$root"
 else
     echo "Development host reused bootstrap artifacts. Native artifact audit skipped." >&2
 fi

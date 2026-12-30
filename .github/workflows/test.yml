@@ -13,7 +13,7 @@ permissions:
 jobs:
   native-arm64-cranelift:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -24,6 +24,14 @@ jobs:
           rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src,rustc-codegen-cranelift-preview
           tools/build-cranelift.sh
           tools/test-native-arm64-cli.sh target/tools/librustc_codegen_cranelift.so
+      - name: Bootstrap and relocate the native ARM64 compiler
+        if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+        run: |
+          RUSTLE_STAGE0_CLIF="$PWD/target/tools/librustc_codegen_cranelift.so" RUSTLE_BUILD_CLIPPY=1 tools/bootstrap-host.sh
+          tools/test-host-seed.sh target/host
+          tools/build-portable.sh
+          python3 tools/audit-native.py --host-target aarch64-unknown-linux-gnu --host target/host --portable target/portable
+          tools/install-portable.sh "$RUNNER_TEMP/relocated"
   cross-abi:
     runs-on: ubuntu-24.04
     timeout-minutes: 90

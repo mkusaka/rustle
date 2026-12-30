@@ -23,8 +23,10 @@ cp -- "$repo/tools/"{coverage.py,pgo.py,native_flags.py,native-coverage.c,xray.p
 cp -- "$repo/rustle/"{__init__,codegen,daemon,direct,engine,mixed,verified}.py "$root/rustle/"
 cp -- "$repo/bin/"{cargo-rustle,rustle-cli.py,rustle-wrapper,rustle-driver,rustle-rustdoc,rustle-ohm-host,rustle-ohm-mir} "$root/bin/"
 cp -- "$repo/bin/selected/"{rustc,rustdoc} "$root/bin/selected/"
-cp -- "$repo/tools/"{activate-portable.sh,activate-ohm.sh,link-toolchain.sh,rustup-cargo,check-install.sh,audit-native.py,verify-cranelift.py,bench-crate.py,audit-registered.py} "$root/tools/"
-cp -- "$repo/target/tools/rustle-mir-adapter" "$root/target/tools/"
+cp -- "$repo/tools/"{activate-portable.sh,activate-ohm.sh,link-toolchain.sh,rustup-cargo,check-install.sh,host-seed.sh,audit-native.py,verify-cranelift.py,bench-crate.py,audit-registered.py} "$root/tools/"
+if [[ $(uname -sm) == "Linux x86_64" ]]; then
+    cp -- "$repo/target/tools/rustle-mir-adapter" "$root/target/tools/"
+fi
 cp -a --reflink=auto -- "$host" "$root/target/host"
 cp -a --reflink=auto -- "$product" "$root/target/portable"
 # A link into the old tree would silently stop working after relocation.

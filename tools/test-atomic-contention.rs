@@ -1,0 +1,58 @@
+// A successful update advances both halves together. Every observed pair
+// must be a complete value from the modification order.
+#![feature(integer_atomics)]
+use std::sync::{
+    Barrier,
+    atomic::{AtomicU128, Ordering::*},
+};
+use std::thread;
+
+const WORKERS: usize = 4;
+const COUNT: usize = 4096;
+const STEP: u128 = (1u128 << 64) + 1;
+
+fn check(n: u128) -> usize {
+    assert_eq!(n >> 64, n as u64 as u128);
+    assert!(n as usize <= WORKERS * COUNT);
+    n as usize
+}
+fn main() {
+    let value = AtomicU128::new(0);
+    let barrier = Barrier::new(WORKERS);
+    let mut tickets = thread::scope(|scope| {
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|id| {
+                let value = &value;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let mut out = Vec::with_capacity(COUNT);
+                    barrier.wait();
+                    for i in 0..COUNT {
+                        let old = if (i + id) % 2 == 0 {
+                            value.fetch_add(STEP, SeqCst)
+                        } else {
+                            let mut old = value.load(Acquire);
+                            loop {
+                                check(old);
+                                match value.compare_exchange_weak(old, old + STEP, AcqRel, Acquire)
+                                {
+                                    Ok(n) => break n,
+                                    Err(n) => old = n,
+                                }
+                            }
+                        };
+                        out.push(check(old));
+                    }
+                    out
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    tickets.sort_unstable();
+    assert!(tickets.into_iter().eq(0..WORKERS * COUNT));
+    assert_eq!(check(value.load(SeqCst)), WORKERS * COUNT);
+}

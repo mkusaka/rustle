@@ -16,7 +16,10 @@ class BuildStd(unittest.TestCase):
         self.sysroot = Path(tmp.name) / "target"
         self.library = Path("lib/rustlib/src/rust/library")
         source = self.host / self.library
-        source.mkdir(parents=True)
+        self.unit = self.library / "core/src/cmp/bytewise.rs"
+        (self.host / self.unit).parent.mkdir(parents=True)
+        (self.host / self.unit).write_text(
+            "is_bytewise_comparable!(bool, char, super::Ordering, crate::ascii::Char);\n")
         (source / "Cargo.toml").write_text(
             '[workspace]\n[patch.crates-io]\nwindows-sys = { path = "windows-sys" }\n[profile.dev]\n')
         (source / "Cargo.lock").write_text('''[[package]]
@@ -37,6 +40,9 @@ source = "registry"
         (self.host / vendor).mkdir(parents=True)
         (self.host / vendor / "Cargo.toml").write_text("[package]\n")
         stage(self.host, self.sysroot)
+        marker = "is_bytewise_comparable!(());"
+        self.assertNotIn(marker, (self.host / self.unit).read_text())
+        self.assertEqual((self.sysroot / self.unit).read_text().count(marker), 1)
         self.assertNotIn("example", (self.host / self.library / "Cargo.toml").read_text())
         staged = (self.sysroot / self.library / "Cargo.toml").read_text()
         self.assertEqual(tomllib.loads(staged)["patch"]["crates-io"], {

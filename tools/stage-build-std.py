@@ -33,12 +33,26 @@ def patched_manifest(source):
     return staged
 
 
+def patch_unit(source):
+    text = source.read_text()
+    marker = "is_bytewise_comparable!(bool, char, super::Ordering, crate::ascii::Char);"
+    if text.count(marker) != 1 or "is_bytewise_comparable!(());" in text:
+        raise SystemExit("Unexpected core BytewiseEq definitions")
+    source.write_text(text.replace(marker, marker + """
+
+// SAFETY: Unit has one value, identical layout on both sides, zero bytes,
+// no padding and no provenance. Its equality is exactly bytewise equality.
+// Other zero-sized types may have observable PartialEq implementations.
+is_bytewise_comparable!(());"""))
+
+
 def stage(host, sysroot):
     relative = Path("lib/rustlib/src/rust/library")
     source = host / relative
     output = sysroot / relative
     staged = patched_manifest(source)
     shutil.copytree(source, output)
+    patch_unit(output / "core/src/cmp/bytewise.rs")
     (output / "Cargo.toml").write_text(staged)
 
 

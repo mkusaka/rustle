@@ -323,12 +323,26 @@ The build selects the running host and checks the compiler triple.
 The AArch64 verifier exercises object generation, stack use, TLS,
 unwinding and GNU assembly. It also runs as a cross test under QEMU.
 The nightly driver still loads LLVM. The CLI test builds the Rustle backend and both launchers run check, run and test in Cranelift-only mode.
-The full portable compiler bootstrap and Rattle adapter require x86-64.
+The native ARM64 bootstrap is experimental. The Rattle adapter requires
+x86-64. To exercise the Cranelift-only compiler and installation on ARM64,
+install the host build dependencies above and continue with a fresh output
+directory.
+
+```bash
+RUSTLE_STAGE0_CLIF="$PWD/target/tools/librustc_codegen_cranelift.so" RUSTLE_BUILD_CLIPPY=1 tools/bootstrap-host.sh
+tools/test-host-seed.sh target/host
+tools/build-portable.sh
+tools/install-portable.sh "$HOME/rustle-arm64"
+```
+
+The installer audits the copied compiler and product and runs programs
+and tests from the relocated tree. Only transfer it to a compatible ARM64
+GNU/Linux system.
 
 ## Cross-compile to AArch64 Linux
 
 On a Linux x86-64 GNU host, use an explicit `--target aarch64-unknown-linux-gnu`
-with `check`, `build`, `rustc`, `run`, `test`, `bench`, `fix`, `clippy`, `package`, `nextest run`, `doc` or `rustdoc`. The launcher uses Cranelift
+with `check`, `build`, `rustc`, `run`, `test`, `bench`, `fix`, `clippy`, `package`, `nextest run`, non-resident `watch`, `doc` or `rustdoc`. The launcher uses Cranelift
 in oneshot mode for this target. Host build scripts and procedural macros
 stay on x86-64. Target executables link with `aarch64-linux-gnu-gcc` and
 GNU ld.bfd. Configure a Cargo runner to execute binaries, tests and doctests.
@@ -458,6 +472,9 @@ The checkout, host, product and generated directory under
 Cargo's verbosity, color, lockfile, offline and supported inline config
 options can precede the subcommand. For example,
 `cargo +rustle --offline --config build.jobs=1 run` sets the job count.
+The shim also accepts `-Zbuild-std`, `-Zbuild-std-features=...` and
+`-Zunstable-options` before the subcommand, including split forms like
+`cargo +rustle -Z build-std=core build --offline` for a no_std library.
 Rustle builds still reject `--config` files and unsupported overrides.
 Place other supported flags after the subcommand. The shim sends build,
 check, fix, run, test, bench, doc, rustdoc, rustc, package, watch and nextest
