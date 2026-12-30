@@ -68,6 +68,30 @@ class Discovery(unittest.TestCase):
                 for arch, test in [("aarch64", "arm.rs"), ("riscv64", "rv.rs")]:
                     self.assertEqual(set(discover(archive, target_arch=arch)), {"ui/pass.rs", "ui/" + test})
 
+    def test_cross_ui_requires_fresh_executable(self):
+        compare = runpy.run_path(str(Path(runner["__file__"]).with_name("test-cross-ui.py")))["compare"]
+        source = b"//@ run-pass\nfn main(){}"
+        executed = []
+
+        def run(command, *, cwd, **kwargs):
+            program = Path(cwd, "program")
+            if "case.rs" in command:
+                self.assertFalse(program.exists())
+                self.assertEqual(Path(cwd, "case.rs").read_bytes(), source)
+                if "-Zcodegen-backend=llvm" in command:
+                    program.write_bytes(b"control")
+            else:
+                executed.append(program.read_bytes())
+                Path(cwd, "case.rs").write_bytes(b"modified")
+            return subprocess.CompletedProcess(command, 0, b"", b"")
+
+        with patch("subprocess.check_output", return_value="sysroot"), \
+                patch("subprocess.run", side_effect=run), patch("builtins.print") as report:
+            failures = compare("candidate", "aarch64", {"ui/x.rs": source}, ["x.rs"])
+        self.assertEqual(failures, ["aarch64/x.rs"])
+        self.assertEqual(executed, [b"control"])
+        self.assertIn("compiler produced no executable", str(report.call_args_list))
+
     def test_subprocess_partition(self):
         select = runpy.run_path(str(Path(runner["__file__"]).with_name("test-cross-ui.py")))["select_process_cases"]
         files = {"ui/a.rs": b"//@ run-pass\n//@ needs-subprocess\n",

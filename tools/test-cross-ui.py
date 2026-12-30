@@ -63,16 +63,23 @@ def compare(plugin, arch, files, names):
         year, flags = ui["options"](source, revision, target_arch=arch)
         if b"extern crate libc" in source:
             flags.extend(ui["libc_args"](sysroot, target))
-        with tempfile.TemporaryDirectory() as cwd:
-            (Path(cwd) / "case.rs").write_bytes(source)
+        with tempfile.TemporaryDirectory() as root:
             outputs = []
             for label, backend in (("LLVM", "llvm"), ("Rustle", str(plugin))):
+                # A run-pass case may create files or change its own input.
+                # Neither backend should see the other run's artifacts.
+                cwd = Path(root, label)
+                cwd.mkdir()
+                (cwd / "case.rs").write_bytes(source)
                 binary = "./program"
                 try:
                     subprocess.run([sysroot / "bin/rustc", "case.rs", "--edition", year, "--target", target,
                                     "-Zcodegen-backend=" + backend, "-Clinker=" + linker,
                                     "-Clink-arg=-fuse-ld=bfd", "-Awarnings", *flags, "-o", binary],
                                    cwd=cwd, env=env, timeout=180, check=True)
+                    if not (cwd / binary).is_file():
+                        print(arch, name, label, "compiler produced no executable", file=sys.stderr)
+                        continue
                     result = subprocess.run([*runner, binary], cwd=cwd, env=env, capture_output=True,
                                             timeout=60, check=True)
                     outputs.append((result.stdout, ui["normalize_thread_ids"](result.stderr)))
