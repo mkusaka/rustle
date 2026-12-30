@@ -31,6 +31,10 @@ fn rustle_memory_checks(
                     _ => {}
                 }
             }
+            // Bitcast shares the LoadNoOffset format, but its input is data.
+            if !data.opcode().can_load() && !data.opcode().can_store() {
+                continue;
+            }
             let result = || func.dfg.value_type(func.dfg.first_result(inst)).bytes();
             let width = |arg| func.dfg.value_type(arg).bytes();
             let (address, offset, size, write) = match *data {

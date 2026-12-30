@@ -142,7 +142,7 @@ and min/max updates. It checks the final totals and extrema. Ordering
 under weak memory models and volatile accesses remain unverified.
 
 The same target and `x86_64-unknown-linux-gnu -Zsanitizer=thread`
-also accept an AOT executable with panic=abort,
+also accept rlibs and AOT executables with panic=abort,
 `-Zexternal-clangrt` and
 `-Zpre-link-arg=-Wl,--push-state,--no-as-needed,-l:libtsan.so,--pop-state`.
 The executable test uses GCC with GNU ld.bfd and a no_core entry point.
@@ -151,7 +151,9 @@ LLVM nor clang_rt appears among the direct dependencies. Set
 `RUSTLE_TEST_SYSTEM_TSAN=1` when running test-asan.py to execute both
 optimization levels on a host with a compatible shadow address range.
 
-Implicit runtime links, unwinding, 128-bit atomics, inline assembly,
+The recorder checks Rust loads and stores around inline assembly.
+Memory accesses within assembly instructions are invisible to these checks.
+Implicit runtime links, unwinding, 128-bit atomics,
 ignorelists and recovery overrides are outside this subset. Precompiled
 code and calls to memory routines depend on the instrumented runtime.
 The probe does not establish race detection across an entire program.

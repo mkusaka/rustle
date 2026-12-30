@@ -113,7 +113,11 @@ int main(void) {
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
-    Path(tmp, "probe.rs").write_bytes(fixture.split(b'#[unsafe(no_mangle)] pub extern "C" fn main')[0])
+    copy = fixture.split(b'#[unsafe(no_mangle)] pub extern "C" fn main')[0]
+    asm = b"#![feature(rustc_attrs)]\n" + copy.replace(
+        b"impl Copy for u64 {}", b"#[rustc_builtin_macro] macro_rules! asm { () => {} }\nimpl Copy for u64 {}"
+    ).replace(b"*q = *p;", b'let x = *p; asm!("nop", options(nostack)); *q = x;')
+    Path(tmp, "probe.rs").write_bytes(asm)
     Path(tmp, "record.c").write_text(recorder)
     args = [*cmd[:3], "--target=x86_64-unknown-linux-gnutsan", "--crate-type=lib",
             "-Cpanic=abort", "probe.rs"]
@@ -148,6 +152,9 @@ with tempfile.TemporaryDirectory() as tmp:
                     or b"linking with" in result.stderr or Path(tmp, "bad").exists()):
                 raise SystemExit("Expected rejection before linking unsupported TSan settings")
         for level in (0, 3):
+            archive = run(*link, *runtime, "--crate-type=rlib", f"-Copt-level={level}", "-o", "libprobe.rlib")
+            if archive.returncode or b"__tsan_read_range" not in run("nm", "-u", "libprobe.rlib").stdout:
+                raise SystemExit("Expected instrumented TSan rlib")
             linked = run(*link, *runtime, f"-Copt-level={level}", "-o", "probe")
             if linked.returncode:
                 raise SystemExit("Failed to link the explicit TSan runtime")

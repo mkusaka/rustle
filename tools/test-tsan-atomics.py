@@ -58,6 +58,8 @@ pub unsafe extern "C" fn probeBITS(p: *mut uBITS, out: *mut uBITS) {
 
 source += """
 #[unsafe(no_mangle)]
+pub extern "C" fn to_bits(x: f32) -> u32 { x.to_bits() }
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn pointer(slot: *mut *mut u8, base: *mut u8, out: *mut *mut u8) {
     unsafe {
         atomic_store::<_, { Release }, false>(slot, base);
@@ -78,6 +80,7 @@ pub unsafe extern "C" fn update(cell: *mut u64, n: u64) {
 """
 driver += """
 #include <pthread.h>
+extern uint32_t to_bits(float);
 extern void pointer(uint8_t **, uint8_t *, uint8_t **);
 extern void update(uint64_t *, uint64_t);
 static uint64_t words[] = {0, 0, UINT64_MAX};
@@ -88,6 +91,7 @@ static void *worker(void *arg) {
 }
 """
 calls += """
+    if (to_bits(-0.0f) != 0x80000000u) return 23;
     uint8_t buf[4], *slot = 0, *history[4] = {0};
     pointer(&slot, buf, history);
     if (slot != buf || history[0] != buf || history[1] != buf + 3 ||

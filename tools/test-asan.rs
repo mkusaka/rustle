@@ -18,7 +18,12 @@ fn store(p: &mut [u64; 2]) {
 fn exempt(p: &[u64; 2]) -> u64 {
     p[1]
 }
+#[inline(never)]
+fn bits(x: f32) -> u32 {
+    x.to_bits()
+}
 fn main() {
+    assert_eq!(bits(std::hint::black_box(-0.0)), 0x8000_0000);
     let arg = std::env::args().nth(1);
     let mut data = Box::new(std::hint::black_box([7u64, 9]));
     let p = data.as_ptr().wrapping_add(1);

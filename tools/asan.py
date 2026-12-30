@@ -55,10 +55,11 @@ text = text.replace(leak, """
         if tcx.sess.sanitizers() == rustc_target::spec::SanitizerSet::THREAD
             && (self.config.as_ref().unwrap().jit_mode
                 || (tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Exe)
-                    && (tcx.crate_types() != [rustc_structures::CrateType::Executable]
-                        || tcx.sess.crt_static(None))))
+                    && (tcx.sess.crt_static(None) || !tcx.crate_types().iter().all(|ty| matches!(
+                        ty, rustc_structures::CrateType::Executable | rustc_structures::CrateType::Rlib
+                    )))))
         {
-            tcx.dcx().fatal("ThreadSanitizer requires an AOT object or a dynamically linked executable");
+            tcx.dcx().fatal("ThreadSanitizer requires AOT objects, rlibs or a dynamically linked executable");
         }
 """ + leak)
 lib.write_text(text.replace("(rustle-lsan-v1)", "(rustle-lsan-v1) (rustle-asan-access-v1)"))
@@ -74,9 +75,6 @@ source = source.replace(anchor, anchor + """
         && !tcx.codegen_instance_attrs(instance.def).sanitizers.disabled
             .contains(rustc_target::spec::SanitizerSet::THREAD)
     {
-        if !inline_asm.is_empty() {
-            tcx.dcx().fatal("Rustle ThreadSanitizer does not support inline assembly");
-        }
         rustle_memory_checks(tcx, module, &mut func, false, true);
     }
 """)
