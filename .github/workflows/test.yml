@@ -12,6 +12,8 @@ permissions:
   contents: read
 jobs:
   native-arm64-cranelift:
+    permissions:
+      contents: read
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 360
     steps:
@@ -53,6 +55,8 @@ jobs:
           python3 tools/audit-native.py --host-target aarch64-unknown-linux-gnu --host target/host --portable target/portable
           tools/install-portable.sh "$RUNNER_TEMP/relocated"
   cross-abi:
+    permissions:
+      contents: read
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -119,6 +123,8 @@ jobs:
           done
           exit "$status"
   tests:
+    permissions:
+      contents: read
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -203,6 +209,8 @@ jobs:
         if: always() && steps.control.outcome != 'success'
         run: exit 1
   portable:
+    permissions:
+      contents: read
     if: "!startsWith(github.ref, 'refs/heads/ci/cli-check-')"
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ startsWith(github.ref, 'refs/heads/ci/language-all-') && 240 || (inputs.reseed || github.ref == 'refs/heads/ci/reseed' || github.ref == 'refs/heads/ci/reseed-std' || startsWith(github.ref, 'refs/heads/ci/portable-seed-') || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/ci/first-clif-') || startsWith(github.ref, 'refs/heads/ci/host-clippy-')) && 360 || (github.ref == 'refs/heads/ci/optimized' || startsWith(github.ref, 'refs/heads/ci/perf-')) && 180 || 90 }}
@@ -364,6 +372,8 @@ jobs:
             --package clru --package aho-corasick --package memchr
           python3 tools/bench-packedpair.py --fetch
   ohm-source:
+    permissions:
+      contents: read
     if: startsWith(github.ref, 'refs/heads/ci/ohm-host-') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ (startsWith(github.ref, 'refs/heads/ci/ohm-host-full-seed-') || startsWith(github.ref, 'refs/heads/ci/ohm-host-full-language-')) && 240 || 120 }}
