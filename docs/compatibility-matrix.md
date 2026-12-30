@@ -231,8 +231,10 @@ bare-metal s390x. These are compile and link checks only.
 
 Run `python3 tools/test-x64-aggregate.py "$root/bin/rustc" "$plugin"`
 with Unicorn to exercise C aggregate calls and returns on Linux,
-Darwin and Windows. On Darwin, x86-64 C stack arguments support
-alignment up to 16 bytes. Greater alignment is rejected.
+Darwin and Windows. On Darwin, x86-64 C calls use a local
+adapter for stack alignment above 16 bytes. The emulator checks 32-byte
+and 64-byte alignment on entry and the XMM count for variadic calls.
+Realigned calls that can unwind are rejected.
 
 ### Standard library guide examples
 

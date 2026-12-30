@@ -92,7 +92,8 @@ replace("""        call_args: &mut Vec<Value>,
         let win64 = fn_abi.conv == CanonAbi::X86(X86Call::Win64);
         let explicit_x64 = win64 || fn_abi.conv == CanonAbi::X86(X86Call::SysV64);
         let x64_aot = fx.tcx.sess.target.arch == Arch::X86_64
-            && fx.tcx.sess.target.os == rustc_target::spec::Os::Linux
+            && (fx.tcx.sess.target.os == rustc_target::spec::Os::Linux
+                || (fx.tcx.sess.target.is_like_darwin && fn_abi.conv == CanonAbi::C))
             && fx.pointer_type == types::I64
             && fx.cgu_name != rustc_span::sym::dummy_cgu_name;
         if fn_abi.c_variadic && fn_abi.conv != CanonAbi::C && !(explicit_x64 && x64_aot) {""")

@@ -31,3 +31,14 @@ change("unwind_module.rs", "        let mut product = self.module.finish();", ""
             use cranelift_object::object::macho;
             product.object.set_macho_cpu_subtype(macho::CPU_SUBTYPE_X86_64_H.into());
         }""")
+
+# Darwin x64 alignment adapters are local relocation-free machine code.
+change("unwind_module.rs", """        _relocs: &[ModuleReloc],
+    ) -> ModuleResult<()> {
+        unimplemented!()
+    }""", """        _relocs: &[ModuleReloc],
+    ) -> ModuleResult<()> {
+        self.module.define_function_bytes(_func_id, _alignment, _bytes, _relocs)
+    }""")
+with (src / "abi/mod.rs").open("a") as out:
+    out.write("\n" + Path(__file__).with_name("darwin-call.rs").read_text())

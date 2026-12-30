@@ -135,9 +135,6 @@ fn rustle_stack_fixes<'tcx>(
             let ty = param.value_type;
             if let ArgumentPurpose::StructArgument(size) = param.purpose {
                 let align = arg.layout.align.bytes();
-                if darwin_c && align > 16 {
-                    tcx.dcx().fatal("Rustle cannot realign x86-64 Darwin stack arguments above 16 bytes");
-                }
                 alignment = alignment.max(align);
                 let aligned = stack.next_multiple_of(align);
                 if aligned != stack {

@@ -12,7 +12,7 @@ from unicorn.x86_const import (UC_X86_REG_RSP, UC_X86_REG_RIP, UC_X86_REG_RCX,
                               UC_X86_REG_XMM2, UC_X86_REG_XMM3)
 
 SOURCE = runpy.run_path(str(Path(__file__).with_name("target-matrix.py")))["SOURCE"]
-GOT, MEMCPY = 0x31000, 0x32000
+GOT, MEMCPY, MEMSET = 0x31000, 0x32000, 0x33000
 SEND, READ, END, STACK = 0x10000, 0x20000, 0x30000, 0x5fff8
 VALUE = 0x76543210deadbeef
 LOW, HIGH = 0xfff8000023456789, 0x7ff8000012345678
@@ -66,12 +66,13 @@ def compile_code(compiler, objdump, target, engine, source):
             [objdump, "-dr", "--show-all-symbols", "--disassemble-zeroes", "abi.o"],
             cwd=cwd, text=True, timeout=30)
     code = {}
+    branches = []
     active = None
     for line in disassembly.splitlines():
         if line.startswith("Disassembly of section"):
             active = None
             continue
-        label = re.fullmatch(r"([0-9a-f]+) <_?((?:read|send)_\w+)>:", line)
+        label = re.fullmatch(r"([0-9a-f]+) <_?((?:read|send)_\w+|\.Lfn[0-9a-f]+)>:", line)
         if label:
             address, name = label.groups()
             if name in code:
@@ -81,31 +82,47 @@ def compile_code(compiler, objdump, target, engine, source):
             continue
         if active is None or not line.strip() or re.fullmatch(r"[0-9a-f]+ <[^>]+>:", line):
             continue
+        branch = re.fullmatch(r"\s*([0-9a-f]+):\s+X86_64_RELOC_BRANCH\s+_(\.Lfn[0-9a-f]+)", line)
+        if branch:
+            offset = int(branch[1],16) - start
+            if not 0 < offset <= len(active)-4 or active[offset:offset+4] != bytes(4):
+                raise AssertionError("unexpected Mach-O branch displacement")
+            branches.append((name, offset, branch[2]))
+            continue
         relocation = re.fullmatch(
-            r"\s*([0-9a-f]+):\s+(?:R_X86_64_GOTPCREL\s+memcpy-0x4|X86_64_RELOC_GOT\s+_memcpy@GOTPCREL)", line)
+            r"\s*([0-9a-f]+):\s+(?:R_X86_64_GOTPCREL\s+memcpy-0x4|X86_64_RELOC_GOT\s+_(memcpy|memset)@GOTPCREL)", line)
         if relocation:
             offset = int(relocation[1],16) - start
             if not 0 <= offset <= len(active)-4 or active[offset:offset+4] != bytes(4):
                 raise AssertionError("unexpected GOT addend")
             pc = (SEND if name.startswith("send_") else READ) + offset + 4
-            active[offset:offset+4] = (GOT - pc).to_bytes(4, "little", signed=True)
+            got = GOT + (8 if relocation[2] == "memset" else 0)
+            active[offset:offset+4] = (got - pc).to_bytes(4, "little", signed=True)
             continue
         word = re.match(r"\s*([0-9a-f]+):\s+((?:[0-9a-f]{2}\s+)+)", line)
         if not word or int(word[1], 16) != start + len(active):
             raise AssertionError(f"relocation or noncontiguous code in {name}: {line}")
         active.extend(bytes.fromhex(word[2]))
+    for name, offset, dest in branches:
+        # Place the local, relocation-free adapter immediately after the caller.
+        body = code[name]
+        body[offset:offset+4] = (len(body) - offset - 4).to_bytes(4, "little", signed=True)
+        body.extend(code[dest])
     if not code or any(not 0 < len(body) < READ-SEND for body in code.values()):
         raise AssertionError("invalid probe size")
     return code
 
 
-def execute(caller, callee, result, windows):
+def execute(caller, callee, result, windows, align):
     cpu = Uc(UC_ARCH_X86, UC_MODE_64)
     cpu.mem_map(SEND, 0x60000)
     cpu.mem_write(SEND, bytes(caller))
     cpu.mem_write(READ, bytes(callee))
     cpu.mem_write(STACK, END.to_bytes(8, "little"))
     cpu.mem_write(GOT, MEMCPY.to_bytes(8, "little"))
+    cpu.mem_write(GOT+8, MEMSET.to_bytes(8, "little"))
+    # SysV memset: preserve dst, broadcast sil, return dst.
+    cpu.mem_write(MEMSET, bytes.fromhex("4989f889f04889d1f3aa4c89c0c3"))
     # SysV memcpy: mov rax,rdi; mov rcx,rdx; rep movsb; ret.
     cpu.mem_write(MEMCPY, bytes.fromhex("4889f84889d1f3a4c3"))
     cpu.reg_write(UC_X86_REG_RSP, STACK)
@@ -113,7 +130,13 @@ def execute(caller, callee, result, windows):
         UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_XMM0, UC_X86_REG_XMM1)
     for reg,bits in zip(regs, (READ,VALUE,LOW,HIGH)):
         cpu.reg_write(reg, bits)
-    cpu.emu_start(SEND, END, count=1024)
+    cpu.emu_start(SEND, READ, count=50000)
+    if cpu.reg_read(UC_X86_REG_RIP) != READ:
+        raise AssertionError("missing C call")
+    boundary = 16 if windows else max(16, align)
+    if (cpu.reg_read(UC_X86_REG_RSP) + 8) % boundary:
+        raise AssertionError("misaligned arguments on callee entry")
+    cpu.emu_start(READ, END, count=50000)
     if cpu.reg_read(UC_X86_REG_RIP) != END or cpu.reg_read(UC_X86_REG_RSP) != STACK+8:
         raise AssertionError("C call did not restore the stack and return")
     reg = UC_X86_REG_RAX if result=="u64" else UC_X86_REG_XMM0
@@ -125,25 +148,64 @@ def main(compiler, plugin):
     objdump, = (sysroot / "lib/rustlib").glob("*/bin/llvm-objdump")
     for target in ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "x86_64-apple-darwin"):
         count = 0
-        for align in ((0, 16, 32) if "windows" in target else (0, 16)):
+        alignments = (0, 16)
+        if "windows" in target:
+            alignments += (32,)
+        if "apple" in target:
+            alignments += (32, 64)
+        for align in alignments:
             source, cases = fixture(align)
             stock = compile_code(compiler, objdump, target, "llvm", source)
             rustle = compile_code(compiler, objdump, target, plugin, source)
             for label, sender, receiver in (("control",stock,stock),("send",rustle,stock),("receive",stock,rustle)):
                 for send, recv, result, expected in cases:
-                    actual = execute(sender[send], receiver[recv], result, "windows" in target)
+                    actual = execute(sender[send], receiver[recv], result, "windows" in target, align)
                     if actual != expected:
                         raise AssertionError((target, label, align, send, hex(actual), hex(expected)))
                     count += 1
         print(f"{target} passed {count} aggregate calls including LLVM controls")
 
-    source, _ = fixture(32)
+    # A variadic caller places the count of XMM arguments in AL, including
+    # calls where the adapter gets its private target on the stack.
+    src = [SOURCE.decode()]
+    counts = {}
+    for gp in range(1, 8):
+        for fp in (0, 1, 7, 8, 9):
+            key = f"send_var_{gp}_{fp}"
+            args = ",".join(["word"] * gp + ["low"] * fp)
+            src.append(f"""
+#[unsafe(no_mangle)] pub unsafe extern "C" fn {key}(
+    sink:unsafe extern "C" fn(u64,...)->u64, word:u64,low:f64,high:f64
+) -> u64 {{unsafe {{ sink({args}) }} }}
+""")
+            counts[key] = min(fp, 8)
+    for engine in ("llvm", plugin):
+        code = compile_code(compiler, objdump, "x86_64-apple-darwin", engine, "\n".join(src).encode())
+        for key, expected in counts.items():
+            # movzx eax,al; ret
+            if execute(code[key], bytes.fromhex("0fb6c0c3"), "u64", False, 16) != expected:
+                raise AssertionError(f"wrong variadic vector-register count for {key}")
+    print(f"Darwin passed {len(counts)} variadic calls and matching controls")
+
+
+    # Check the page-probing loop with a naturally page-sized value.
+    page = SOURCE + b"""
+#[repr(C,align(4096))] pub struct Page { a:u64, b:u64 }
+#[unsafe(no_mangle)] pub extern "C" fn send_page(sink:extern "C" fn(Page)->u64,word:u64)->u64 {
+    sink(Page{a:word,b:word})
+}
+"""
+    code = compile_code(compiler, objdump, "x86_64-apple-darwin", plugin, page)
+    # mov rax,[rsp+8]; ret
+    if execute(code["send_page"], bytes.fromhex("488b442408c3"), "u64", False, 4096) != VALUE:
+        raise AssertionError("wrong page-aligned stack argument")
     cmd = [compiler, "-Zcodegen-backend="+plugin, "--target", "x86_64-apple-darwin",
-           "--crate-type=lib", "-Cpanic=abort", "-O", "-Awarnings", "--emit=obj", "-o", "probe.o", "-"]
+           "--crate-type=lib", "-Cpanic=unwind", "-O", "-Awarnings", "--emit=obj", "-o", "probe.o", "-"]
     with tempfile.TemporaryDirectory() as cwd:
+        source = page.replace(b'extern "C"', b'extern "C-unwind"')
         result = subprocess.run(cmd, cwd=cwd, input=source, capture_output=True, timeout=90)
-        if not result.returncode or b"cannot realign x86-64 Darwin stack arguments" not in result.stderr:
-            raise AssertionError("missing Darwin stack realignment diagnostic")
+        if not result.returncode or b"unwinding through a realigned Darwin" not in result.stderr:
+            raise AssertionError("missing Darwin unwinding diagnostic")
 
 
 if __name__ == "__main__":
