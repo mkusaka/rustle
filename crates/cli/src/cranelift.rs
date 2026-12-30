@@ -662,17 +662,25 @@ fn check_driver_flags<'a>(
     }
     // Cargo can override each target model independently. Validate the
     // effective settings after processing the full compiler command line.
+    let (large_marker, static_marker) = if arm {
+        (
+            "(rustle-aarch64-large-static-v1)",
+            "(rustle-aarch64-static-reloc-v1)",
+        )
+    } else {
+        ("(rustle-large-static-v1)", "(rustle-static-reloc-v1)")
+    };
     if !(code_model == "small"
-        || code_model == "medium" && has("(rustle-medium-v1)")
-        || code_model == "kernel" && has("(rustle-kernel-v1)")
-        || code_model == "large" && relocation == "static" && has("(rustle-large-static-v1)"))
+        || !arm && code_model == "medium" && has("(rustle-medium-v1)")
+        || !arm && code_model == "kernel" && has("(rustle-kernel-v1)")
+        || code_model == "large" && relocation == "static" && has(large_marker))
     {
         return Err("Cranelift requires -Ccode-model=small or supported kernel, medium or static large mode".into());
     }
     if !matches!(relocation, "default" | "pic" | "pie" | "static") {
         return Err("Cranelift supports -Crelocation-model=default, pic, pie or static".into());
     }
-    if relocation == "static" && !has("(rustle-static-reloc-v1)") {
+    if relocation == "static" && !has(static_marker) {
         return Err("Static relocation needs a matching backend".into());
     }
     // Older backends advertise the x86 TLS models even for cross targets.
@@ -685,7 +693,7 @@ fn check_driver_flags<'a>(
     match tls_model {
         "global-dynamic" => {}
         "local-dynamic" if has("(rustle-tls-ld-v1)") => {}
-        "emulated" if !arm && has("(rustle-emutls-v1)") => {}
+        "emulated" if has("(rustle-emutls-v1)") && (!arm || has("(rustle-aarch64-emutls-v1)")) => {}
         "initial-exec" | "local-exec" if has(exec_marker) => {}
         _ => return Err("Unsupported TLS model for this Cranelift backend".into()),
     }
@@ -1155,6 +1163,34 @@ mod tests {
     }
 
     #[test]
+    fn arm_static_models_require_arm_backend_support() {
+        let old = "Cranelift version: test (rustle-static-reloc-v1) (rustle-large-static-v1) (rustle-medium-v1) (rustle-kernel-v1)";
+        let small = format!("{old} (rustle-aarch64-static-reloc-v1)");
+        let new = format!("{small} (rustle-aarch64-large-static-v1)");
+        for model in ["kernel", "medium", "small", "large"] {
+            let mut flags = [
+                format!("--target={}", crate::ARM64),
+                "-Crelocation-model=static".to_string(),
+                format!("-Ccode-model={model}"),
+            ];
+            assert!(super::check_flags(&flags, false, old).is_err());
+            assert_eq!(
+                super::check_flags(&flags, false, &small).is_ok(),
+                model == "small"
+            );
+            assert_eq!(
+                super::check_flags(&flags, false, &new).is_ok(),
+                matches!(model, "small" | "large")
+            );
+            flags[1] = "-Crelocation-model=pie".to_string();
+            assert_eq!(
+                super::check_flags(&flags, false, &new).is_ok(),
+                model == "small"
+            );
+        }
+    }
+
+    #[test]
     fn arm_exec_tls_requires_arm_backend_support() {
         let older = "Cranelift version: test (rustle-tls-exec-v1) (rustle-emutls-v1)";
         let current = format!("{older} (rustle-aarch64-tls-exec-v1)");
@@ -1173,6 +1209,11 @@ mod tests {
             assert!(super::check_flags(&flags, false, older).is_err());
             let supported = super::check_flags(&flags, false, &current).is_ok();
             assert_eq!(supported, model != "emulated");
+            let emulated = format!("{older} (rustle-aarch64-emutls-v1)");
+            assert_eq!(
+                super::check_flags(&flags, false, &emulated).is_ok(),
+                model == "emulated"
+            );
         }
     }
 

@@ -119,6 +119,23 @@ echo true
                              ["cargo-rustle", "rustle", "run", "-Zunstable-options", "--config=ci.toml",
                               "--manifest-path=" + path, "--", "--config", "other.toml", "--help"])
 
+    def test_literal_alias_precedes_direct_script(self):
+        host = self.shim.parents[1] / "host/bin/cargo"
+        host.write_text("""#!/usr/bin/env bash
+[[ $* == "config get alias -Zunstable-options --offline --format=toml" ]] || exit 1
+echo 'alias."demo.rs" = "run --help"'
+echo 'alias."ci.check.rs" = ["check", "--locked"]'
+""")
+        for name in ("demo.rs", "ci.check.rs"):
+            self.assertEqual(self.invoke(name, "--offline"),
+                             ["cargo-rustle", "rustle", name, "--offline"])
+            self.assertEqual(self.invoke("-Zscript", name),
+                             ["cargo-rustle", "rustle", "-Zscript", name])
+        for path in ("./demo.rs", "other.rs", "check.rs"):
+            self.assertEqual(self.invoke("-Zscript", path),
+                             ["cargo-rustle", "rustle", "run", "-Zscript",
+                              "--manifest-path=" + path, "--"])
+
     def test_profile_globals(self):
         for name in ("profile-rustflags", "codegen-backend", "panic-immediate-abort"):
             self.assertEqual(self.invoke("-Z", name, "build"),
@@ -270,6 +287,9 @@ echo true
                 self.assertFalse(result.stdout)
 
     def test_unrecognized_names_go_only_to_rustle(self):
+        for name in ("tool", "ci.test"):
+            self.assertEqual(self.invoke("-Zscript", name, "--help"),
+                             ["cargo-rustle", "rustle", "-Zscript", name, "--help"])
         self.assertEqual(self.invoke("--offline", "unknown"),
                          ["cargo-rustle", "rustle", "--offline", "unknown"])
         self.assertEqual(self.invoke("ci-run", "--locked", "--", "--frozen"),
@@ -277,7 +297,7 @@ echo true
 
     def test_no_fallback(self):
         for args in (("--config",), ("--unknown", "build"),
-                     ("-Zscript", "tool"), ("-Zscript", "./Cargo.toml"),
+                     ("ci..test",), ("ci.-test",), ("-Zscript", "./Cargo.toml"),
                      ("tool.rs",),
                      ("-Z",), ("-Z", "unknown", "run"), ("-Zbuild-std-other", "check")):
             result = subprocess.run([self.shim, *args], capture_output=True)

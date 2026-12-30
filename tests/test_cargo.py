@@ -101,6 +101,14 @@ class WrapperTests(unittest.TestCase):
                 with self.subTest(bad=bad), self.assertRaises(API["Error"]):
                     API["expand_config_files"](["--config", str(file)], False)
 
+    def test_quoted_target_linkers(self):
+        allowed = API["inline_config_allowed"]
+        for key in ("riscv64gc-unknown-linux-gnu", "'riscv64gc-unknown-linux-gnu'"):
+            self.assertTrue(allowed(f"target.{key}.linker='riscv64-linux-gnu-gcc'"))
+            self.assertFalse(allowed(f"target.{key}.linker='gcc'"))
+        self.assertTrue(allowed(f"target.'{TRIPLE}'.linker='gcc'"))
+        self.assertFalse(allowed(f"target.'{TRIPLE}'.linker='riscv64-linux-gnu-gcc'"))
+
     def test_target_predicate_flags(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "targets.toml"
@@ -311,6 +319,7 @@ class WrapperTests(unittest.TestCase):
 
     def test_build_aliases_stay_in_rustle(self):
         aliases = {"unit": ["t", "--manifest-path", "some app/Cargo.toml"],
+                   "ci.test": "unit --locked", "ci..test": "run", "ci.-test": "run",
                    "ci": "unit --locked", "start": ["run", "--", "--frozen", "some text"],
                    "outer": "--offline start trailing", "short": "--locked r -- fixed",
                    "configured": ["--config", "profile.dev.debug=true", "--color", "never", "-Zscript", "run"],
@@ -322,6 +331,8 @@ class WrapperTests(unittest.TestCase):
         def query(argv, *, capture_output, cwd):
             self.assertEqual(argv[:-1], ["cargo", "config", "get", "-Zunstable-options",
                                          "--offline", "--format=json"])
+            if argv[-1] == "alias":
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"alias": aliases}))
             key = argv[-1].removeprefix("alias.")
             self.assertTrue(capture_output)
             self.assertEqual(cwd, "project")
@@ -345,7 +356,9 @@ class WrapperTests(unittest.TestCase):
                 with self.assertRaisesRegex(API["Error"], "clippy --fix directly"):
                     API["cargo_globals"](["-Cproject", "-Zunstable-options", *args])
             self.assertEqual(API["build_alias"]("info-doc", "project"), ["rustdoc", "--lib"])
-            for name in ("missing", "loop", "tool", "edit", "foreign", "empty", "bad", "bad-color"):
+            self.assertEqual(API["build_alias"]("ci.test", "project"), API["build_alias"]("ci", "project"))
+            for name in ("missing", "loop", "tool", "edit", "foreign", "empty", "bad", "bad-color",
+                         "ci..test", "ci.-test"):
                 with self.subTest(name=name), self.assertRaises(API["Error"]):
                     API["cargo_globals"](["-Cproject", "-Zunstable-options", name])
 

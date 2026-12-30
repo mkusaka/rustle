@@ -166,6 +166,17 @@ if [[ -n $resident ]]; then export RUSTLE_RESIDENT="$resident"; fi
 export CARGO="$host/bin/cargo"
 if [[ $nested == false || $direct_script == true ]]; then
     if [[ $direct_script == true ]]; then
+        # Cargo resolves a literal alias before treating its name as a script.
+        # Paths with a slash cannot match a Rustle build alias. Only check
+        # for the key here. Rustle still resolves and validates the command.
+        if [[ $1 =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*(\.[A-Za-z0-9_][A-Za-z0-9_-]*)*\.rs$ ]] &&
+            aliases=$("$CARGO" config get alias -Zunstable-options --offline --format=toml 2>/dev/null); then
+            while IFS= read -r line; do
+                if [[ $line == "alias.\"$1\" = "* ]]; then
+                    exec "$product/cargo-rustle" rustle "${globals[@]}" "$@"
+                fi
+            done <<<"$aliases"
+        fi
         # Cargo resolves opt-ins after -C, including project config, config
         # files and explicit overrides. Query only this key, never a plugin.
         if [[ $script != true ]]; then
@@ -234,7 +245,8 @@ case "${1:-}" in
     *)
         # Only Rustle can resolve a custom build alias. Never try an
         # unrecognized command through host Cargo or its external plugins.
-        if [[ $script != true && ${1:-} =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]]; then
+        # -Zscript enables explicit script paths. Bare aliases still work.
+        if [[ ${1:-} =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*(\.[A-Za-z0-9_][A-Za-z0-9_-]*)*$ ]]; then
             exec "$product/cargo-rustle" rustle "${globals[@]}" "$@"
         fi
         echo 'Unsupported Rustle subcommand or global option.' >&2

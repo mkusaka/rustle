@@ -47,7 +47,9 @@ class WorkspaceSelection(unittest.TestCase):
             flags = ["--config", str(config)]
             (root / "base.toml").write_text("build.target=['host-tuple']")
             config.write_text("include=['base.toml']\nbuild.target=['aarch64-unknown-linux-gnu']")
-            snapshot = cli["expand_config_files"](flags, False)
+            tracked = []
+            snapshot = cli["expand_config_files"](flags, tracked.append)
+            self.assertEqual(tracked, [config, root / "base.toml"])
             self.assertEqual(snapshot, ['--config=build.target=["host-tuple"]',
                                         '--config=build.target=["aarch64-unknown-linux-gnu"]'])
             (root / "link.toml").symlink_to(root / "base.toml")
@@ -1259,6 +1261,47 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
                 check("shared", "t", "--no-run", "--target-dir=explicit")
                 check("temp", "t", "--no-run", inline, "--config", "build.build-dir='temp'")
 
+    def test_watch_external_config_include(self):
+        self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        (self.root / "src/main.rs").write_text(
+            'fn main() { println!("watch profile {}", cfg!(debug_assertions)); }')
+        for item in ("0", "1"):
+            with self.subTest(python=item), tempfile.TemporaryDirectory() as outer, tempfile.NamedTemporaryFile() as log:
+                config = Path(outer) / "ci/flags.toml"
+                config.parent.mkdir()
+                config.write_text('include=[{path="profile.toml",optional=true}]\n')
+                included = config.with_name("profile.toml")
+                env = dict(self.env, RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1")
+                proc = subprocess.Popen(
+                    ["cargo", NIGHTLY, "rustle", "watch", "--run", "--offline", "--config", str(config)],
+                    cwd=self.root, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+
+                def wait_for(marker):
+                    deadline = time.monotonic() + 100
+                    while time.monotonic() < deadline and proc.poll() is None:
+                        if marker in Path(log.name).read_text(errors="replace"):
+                            return
+                        time.sleep(0.05)
+                    details = "" if os.getenv("CI") else Path(log.name).read_text(errors="replace")[-800:]
+                    self.fail(f"missing watch result: {marker} {details}")
+
+                try:
+                    wait_for("watch profile true")
+                    included.write_text('build.target-dir="cache"\nprofile.dev.debug-assertions=false\n')
+                    wait_for("watch profile false")
+                    self.assertTrue((Path(outer) / "cache/rustle").is_dir())
+                    # Atomic replacement must revalidate before starting Cargo.
+                    disabled = config.with_name("bad.toml")
+                    disabled.write_text('build.rustc="other"\n')
+                    disabled.replace(included)
+                    self.assertNotEqual(proc.wait(timeout=30), 0)
+                    self.assertIn("unsupported inline --config", Path(log.name).read_text(errors="replace"))
+                finally:
+                    if proc.poll() is None:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    proc.wait(timeout=15)
+
     def test_workspace_config_watch(self):
         self.require_clif()
         if not CLI.with_name("rustle-rustc").is_file():
@@ -1368,6 +1411,25 @@ debug-assertions = false
                                          CARGO_HOME=str(self.root / "empty-home"))
                     self.assertEqual(result.stdout.strip(), "42")
 
+    def test_dependency_path_overrides(self):
+        self.require_clif()
+        with (self.root / "Cargo.toml").open("a") as f:
+            f.write('\n[dependencies]\nprobe_dep={path="original"}\n')
+        (self.root / "src/main.rs").write_text('fn main() { println!("{}", probe_dep::VALUE); }')
+        for subdir, value in (("original", 1), ("ci/path fork", 2)):
+            dep = self.root / subdir
+            (dep / "src").mkdir(parents=True)
+            (dep / "Cargo.toml").write_text('[package]\nname="probe_dep"\nversion="0.1.0"\nedition="2021"\n')
+            (dep / "src/lib.rs").write_text(f"pub const VALUE:u32={value};")
+        config = self.root / "ci/inner/override.toml"
+        config.parent.mkdir()
+        config.write_text('paths=["path fork"]\n')
+        for item in ("0", "1"):
+            for setting in ('paths=["ci/path fork"]', "ci/inner/override.toml"):
+                with self.subTest(python=item, setting=setting):
+                    result = self.invoke("run", "--config", setting, RUSTLE_PYTHON=item)
+                    self.assertEqual(result.stdout.strip(), "2")
+
     def test_conditional_target_cfg(self):
         self.require_clif()
         config = self.root / "ci/flags.toml"
@@ -1377,6 +1439,7 @@ debug-assertions = false
             'fn main(){println!("{}",std::env::var("RUNNER_MARKER").unwrap());}')
         config.write_text("""[target.'cfg(unix)']
 runner = ["env", "RUNNER_MARKER=selected"]
+linker = "gcc"
 rustdocflags = ["--cfg=doc_ci","--check-cfg=cfg(doc_ci)"]
 rustflags = ["--cfg", "unix_ci", "--check-cfg=cfg(doc_ci)"]
 [target.'cfg(all(unix, target_arch = "aarch64"))']
@@ -1394,6 +1457,9 @@ rustflags = ["--cfg=arm_ci"]
                 result = self.invoke("run", "--config", "ci/flags.toml", RUSTLE_PYTHON=item)
                 self.assertEqual(result.stdout.strip(), "selected")
                 self.invoke("doc", "--config", "ci/flags.toml", RUSTLE_PYTHON=item)
+                mismatch = "target.'cfg(unix)'.linker='riscv64-linux-gnu-gcc'"
+                wrong = self.invoke("check", "--config", mismatch, RUSTLE_PYTHON=item, ok=False)
+                self.assertIn("conflicting backend or linker", wrong.stderr)
                 denied = self.invoke("check", "--config", """target.'cfg(unix)'.rustflags=["-Clto"]""",
                                      RUSTLE_PYTHON=item, ok=False)
                 self.assertIn("inline --config", denied.stderr)
@@ -2080,10 +2146,14 @@ panic="immediate-abort"
         (member / "src/main.rs").write_text(
             '#![deny(unexpected_cfgs)]\nfn main(){println!("{}",cfg!(profile_cfg));}')
         flags = ["-Zprofile-rustflags", "-Z", "codegen-backend", "-Zpanic-immediate-abort"]
+        (self.root / "ci.toml").write_text(
+            '[unstable]\nprofile-rustflags=true\ncodegen-backend=true\npanic-immediate-abort=true\n')
         for item in ("0", "1"):
             with self.subTest(python=item):
                 result = self.invoke("run", *flags, RUSTLE_PYTHON=item)
                 self.assertEqual(result.stdout.strip(), "true")
+                configured = self.invoke("run", "--config", "ci.toml", RUSTLE_PYTHON=item)
+                self.assertEqual(configured.stdout.strip(), "true")
                 denied = self.invoke("run", "--", *flags, RUSTLE_PYTHON=item, ok=False)
                 self.assertIn("feature `", denied.stderr)
                 # Opting in to Cargo syntax cannot replace the chosen backend.
@@ -2109,6 +2179,7 @@ panic="immediate-abort"
             with self.subTest(python=item):
                 opts = ["--manifest-path", "app/Cargo.toml", "--lib"]
                 self.invoke("check", "-Zbindeps", *opts, RUSTLE_PYTHON=item)
+                self.invoke("check", "--config=unstable.bindeps=true", *opts, RUSTLE_PYTHON=item)
                 result = self.invoke("test", "-Z", "bindeps", *opts, RUSTLE_PYTHON=item)
                 self.assertTrue("binary_dependency ... ok" in result.stdout)
                 failed = self.invoke("test", *opts, "--", "-Zbindeps", RUSTLE_PYTHON=item, ok=False)
@@ -2235,14 +2306,14 @@ panic="immediate-abort"
         config = self.root / ".cargo/config.toml"
         config.parent.mkdir()
         config.write_text(
-            '[alias]\nouter=["--offline","start","last arg"]\n'
+            '[alias]\n"suite.quick"="outer"\nouter=["--offline","start","last arg"]\n'
             'start=["--config","profile.dev.debug-assertions=false","--color=never","run","--","fixed"]\n')
         (self.root / "src/main.rs").write_text(
             'fn main(){println!("{}",cfg!(debug_assertions));for a in std::env::args().skip(1){println!("{a}");}}')
         for item in ("0", "1"):
             with self.subTest(python=item):
                 result = subprocess.run(
-                    ["cargo", NIGHTLY, "rustle", "--offline", "outer", "extra"], cwd=self.root,
+                    ["cargo", NIGHTLY, "rustle", "--offline", "suite.quick", "extra"], cwd=self.root,
                     env=dict(self.env, RUSTLE_PYTHON=item), text=True, capture_output=True, timeout=100)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.splitlines(), ["false", "fixed", "last arg", "extra"])

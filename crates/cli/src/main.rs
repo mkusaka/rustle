@@ -1155,7 +1155,13 @@ fn build_alias(name: &str, directory: Option<&OsStr>) -> Result<Vec<OsString>> {
                 "--offline",
                 "--format=json",
             ])
-            .arg(format!("alias.{name}"))
+            // Config get splits dotted keys at every period, even inside
+            // quotes. Select a literal dotted alias from the alias table.
+            .arg(if name.contains('.') {
+                "alias".to_owned()
+            } else {
+                format!("alias.{name}")
+            })
             .output()?;
         if !result.status.success() {
             return Err("unsupported Rustle command or alias".into());
@@ -1208,39 +1214,39 @@ fn resolve_alias(
         if seen.len() >= 8 || !seen.insert(next.clone()) {
             return Err("recursive or excessive Cargo alias expansion".into());
         }
-        if next.is_empty()
-            || next.starts_with('-')
-            || !next
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-            || matches!(
-                next.as_str(),
-                "add"
-                    | "remove"
-                    | "rm"
-                    | "new"
-                    | "init"
-                    | "update"
-                    | "clean"
-                    | "install"
-                    | "uninstall"
-                    | "fix"
-                    | "publish"
-                    | "package"
-                    | "rustc"
-                    | "rustdoc"
-                    | "clippy"
-                    | "nextest"
-                    | "rustle"
-                    | "config"
-                    | "metadata"
-                    | "tree"
-                    | "vendor"
-                    | "fetch"
-                    | "report"
-                    | "watch"
-            )
-        {
+        if next.split('.').any(|part| {
+            part.is_empty()
+                || part.starts_with('-')
+                || !part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        }) || matches!(
+            next.as_str(),
+            "add"
+                | "remove"
+                | "rm"
+                | "new"
+                | "init"
+                | "update"
+                | "clean"
+                | "install"
+                | "uninstall"
+                | "fix"
+                | "publish"
+                | "package"
+                | "rustc"
+                | "rustdoc"
+                | "clippy"
+                | "nextest"
+                | "rustle"
+                | "config"
+                | "metadata"
+                | "tree"
+                | "vendor"
+                | "fetch"
+                | "report"
+                | "watch"
+        ) {
             return Err("unsupported Rustle command or alias".into());
         }
         let value = lookup(&next)?;
@@ -1511,7 +1517,7 @@ fn utf8_args(args: &[OsString]) -> Result<Vec<String>> {
         .collect()
 }
 
-fn run(root: &Path, args: &[OsString]) -> Result<()> {
+fn run(root: &Path, args: &[OsString]) -> Result<watch::Replan> {
     let fallback = || {
         Command::new(root.join("bin/rustle-cli.py"))
             .args(args)
@@ -1587,10 +1593,11 @@ fn run(root: &Path, args: &[OsString]) -> Result<()> {
     }
     // The explicit legacy hosted engine delegates --config to Cargo via
     // the Python launcher, including files with build.rustflags.
+    let mut config_files = watch::ConfigFiles::default();
     let flags = if var("RUSTLE_ENGINE") == "hosted" {
         flags
     } else {
-        inline_config::expand_files(flags, watching)?
+        inline_config::expand_files(flags, watching.then_some(&mut config_files))?
     };
     let flags = flags.as_slice();
     let rerun = watching && flags.iter().any(|s| s == "--run");
@@ -2298,15 +2305,17 @@ fn run(root: &Path, args: &[OsString]) -> Result<()> {
         let _worker = preload
             .then(|| resident::start(&mut cmd, &libs, &out))
             .transpose()?;
-        watch::build(
+        if let Some(replan) = watch::build(
             &mut cmd,
             workspace,
             &exclude,
             &configs,
-            &profiles,
+            (&profiles, &config_files),
             rerun.then_some(out.as_path()),
             retest,
-        )?;
+        )? {
+            return Ok(replan);
+        }
         return Err(fallback().into());
     }
     Err(cmd.exec().into())
@@ -2343,7 +2352,11 @@ fn launch() -> Result<()> {
         env::set_current_dir(directory)
             .map_err(|_| DirectoryError("could not change to requested directory"))?;
     }
-    run(&root, &args)
+    // Release any resident worker and recompute target selection, cache roots
+    // and exclusions from the original arguments. Apply -C only once.
+    loop {
+        let watch::Replan = run(&root, &args)?;
+    }
 }
 
 fn launcher_root() -> Result<PathBuf> {
@@ -2636,6 +2649,9 @@ mod tests {
     fn build_alias_arguments() {
         let aliases = serde_json::json!({
             "ci": "unit --locked",
+            "ci.fast": "ci",
+            "ci..fast": "run",
+            "ci.-fast": "run",
             "unit": ["t", "--manifest-path", "some app/Cargo.toml"],
             "child": ["run", "--", "--frozen", "two words"],
             "outer": ["--offline", "child", "last"],
@@ -2681,7 +2697,10 @@ mod tests {
         for (name, command) in [("lint", "clippy"), ("show", "rustc"), ("api", "rustdoc")] {
             assert_eq!(parse(name).unwrap()[0], command);
         }
-        for name in ["missing", "nested", "danger", "plus"] {
+        assert_eq!(parse("ci.fast").unwrap(), parse("ci").unwrap());
+        for name in [
+            "missing", "nested", "danger", "plus", "ci..fast", "ci.-fast",
+        ] {
             assert!(parse(name).is_err());
         }
     }

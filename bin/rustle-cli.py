@@ -287,6 +287,11 @@ def inline_config_allowed(text, *, targets_only=False):
         field, args = next(iter(settings.items()))
         if field == "runner":
             return config_args(args) is not None
+        if field == "linker":
+            if not key.startswith("cfg("):
+                return args == CROSS_LINKERS.get(key, "gcc")
+            # check_clif_flags also verifies Cargo's choice per compilation.
+            return args == "gcc" or args in CROSS_LINKERS.values()
         return field in ("rustflags", "rustdocflags") and cfg_flags(args)
     key, _, value = text.partition("=")
     key, value = key.strip(" \t"), value.strip(" \t")
@@ -294,7 +299,7 @@ def inline_config_allowed(text, *, targets_only=False):
     boolean = value in ("true", "false")
     number = int(value) if re.fullmatch(r"[+-]?(?:0|[1-9][0-9]{0,9})", value) else None
     runner = target_field(key) == "runner"
-    if runner or flag_key(key):
+    if runner or key == "paths" or flag_key(key):
         import tomllib
         if key.startswith("profile.") and not value.startswith("["):
             return False
@@ -305,6 +310,8 @@ def inline_config_allowed(text, *, targets_only=False):
         except tomllib.TOMLDecodeError:
             return False
         args = table.get("args")
+        if key == "paths":
+            return len(table) == 1 and isinstance(args, list) and config_args(args) is not None and all(args)
         return len(table) == 1 and (config_args(args) is not None if runner else cfg_flags(args))
     if re.fullmatch(r"source\.[A-Za-z0-9_-]+\.replace-with", key):
         return bool(quoted and re.fullmatch(r"[A-Za-z0-9_-]+", quoted))
@@ -320,7 +327,9 @@ def inline_config_allowed(text, *, targets_only=False):
             return quoted == linker
     if key == "build.jobs":
         return quoted == "default" or (number is not None and -(2**31) <= number < 2**31 and number != 0)
-    if key in ("build.incremental", "build.analysis.enabled", "net.offline", "unstable.script"):
+    if key in ("build.incremental", "build.analysis.enabled", "net.offline", "unstable.script",
+               "unstable.bindeps", "unstable.profile-rustflags", "unstable.codegen-backend",
+               "unstable.panic-immediate-abort"):
         return boolean
     if value.startswith("-") or (number is not None and number >= 2**32):
         return False
@@ -388,7 +397,11 @@ def config_settings(table, base, prefix=""):
             else:
                 raise Error("unsupported inline --config file setting")
         name = f"{prefix}.{key}" if prefix else key
-        if target_field(name) == "runner":
+        if name == "paths":
+            if not isinstance(item, list) or not config_args(item) or not all(item):
+                raise Error("unsupported inline --config file setting")
+            item = [str(base / path) for path in item]
+        elif target_field(name) == "runner":
             args = config_args(item)
             if not args:
                 raise Error("unsupported inline --config file setting")
@@ -426,7 +439,7 @@ def config_settings(table, base, prefix=""):
         yield setting
 
 
-def file_settings(root):
+def file_settings(root, track=None):
     import stat
     import tomllib
 
@@ -440,6 +453,8 @@ def file_settings(root):
         if table is not None:
             yield from config_settings(table, path.parent.parent)
             continue
+        if track:
+            track(path)
         try:
             info = path.lstat()
         except FileNotFoundError as exc:
@@ -473,7 +488,7 @@ def file_settings(root):
             pending.append((path.parent / item, optional, None))
 
 
-def expand_config_files(flags, watching):
+def expand_config_files(flags, track=None):
     # Match Cargo's file-relative base and validate a single snapshot for
     # both the discovery probes and the final build.
     result = []
@@ -491,9 +506,9 @@ def expand_config_files(flags, watching):
         if "=" in value:
             result.append("--config=" + value)
             continue
-        if watching or value.startswith("-"):
+        if value.startswith("-"):
             raise Error("unsupported inline --config file")
-        result.extend(file_settings(Path.cwd() / value))
+        result.extend(file_settings(Path.cwd() / value, track))
     return result
 
 
@@ -748,19 +763,22 @@ def check_clif_flags(flags, env, *, rustdoc=False):
     # Each model can be overridden independently by a later argument.
     if address and (not external_runtime or pre_link != ["-Wl,--push-state,--no-as-needed,-l:libasan.so,--pop-state"]):
         raise Error("Cranelift does not support address checks without explicit system libasan linkage")
+    large_marker = "(rustle-aarch64-large-static-v1)" if arm else "(rustle-large-static-v1)"
+    static_marker = "(rustle-aarch64-static-reloc-v1)" if arm else "(rustle-static-reloc-v1)"
     if not (code_model == "small"
-            or code_model == "medium" and "(rustle-medium-v1)" in markers
-            or code_model == "kernel" and "(rustle-kernel-v1)" in markers
-            or code_model == "large" and relocation == "static" and "(rustle-large-static-v1)" in markers):
+            or not arm and code_model == "medium" and "(rustle-medium-v1)" in markers
+            or not arm and code_model == "kernel" and "(rustle-kernel-v1)" in markers
+            or code_model == "large" and relocation == "static" and large_marker in markers):
         raise Error("Cranelift requires -Ccode-model=small or supported kernel, medium or static large mode")
     if relocation not in ("default", "pic", "pie", "static"):
         raise Error("Cranelift supports -Crelocation-model=default, pic, pie or static")
-    if relocation == "static" and "(rustle-static-reloc-v1)" not in markers:
+    if relocation == "static" and static_marker not in markers:
         raise Error("Static relocation needs a matching backend")
     exec_marker = "(rustle-aarch64-tls-exec-v1)" if arm else "(rustle-tls-exec-v1)"
     if tls_model != "global-dynamic" and not (
         (tls_model == "local-dynamic" and "(rustle-tls-ld-v1)" in markers)
-        or (tls_model == "emulated" and not arm and "(rustle-emutls-v1)" in markers)
+        or (tls_model == "emulated" and "(rustle-emutls-v1)" in markers
+            and (not arm or "(rustle-aarch64-emutls-v1)" in markers))
         or (tls_model in ("initial-exec", "local-exec") and exec_marker in markers)
     ):
         raise Error("Unsupported TLS model for this Cranelift backend")
@@ -1577,9 +1595,9 @@ def profile_args(flags):
             yield Path(value)
 
 
-def profile_stamp(path):
+def profile_stamp(path, *, follow_symlinks=True):
     try:
-        st = path.stat()
+        st = path.stat(follow_symlinks=follow_symlinks)
         return [st.st_dev, st.st_ino, *divmod(st.st_mtime_ns, 1_000_000_000)]
     except (OSError, ValueError):
         return None
@@ -1742,7 +1760,7 @@ def alias_command(words):
 
 
 def build_alias(name, directory):
-    # Ask Cargo only for one setting. Alias discovery precedes explicit
+    # Alias discovery precedes explicit
     # --config overrides, which are validated by the normal build path.
     import json
     import subprocess
@@ -1754,13 +1772,15 @@ def build_alias(name, directory):
         if len(seen) >= 8 or name in seen:
             raise Error("recursive or excessive Cargo alias expansion")
         seen.add(name)
-        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", name) or name in (
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_][A-Za-z0-9_-]*)*", name) or name in (
                 "add", "remove", "rm", "new", "init", "update", "clean", "install", "uninstall",
                 "fix", "publish", "package", "rustc", "rustdoc", "clippy", "nextest", "rustle",
                 "config", "metadata", "tree", "vendor", "fetch", "report", "watch"):
             raise Error("unsupported Rustle command or alias")
+        # Dots in a key would be interpreted as nested tables by config get.
+        key = "alias" if "." in name else "alias." + name
         result = subprocess.run([cargo, "config", "get", "-Zunstable-options", "--offline",
-                                 "--format=json", "alias." + name], capture_output=True, cwd=directory)
+                                 "--format=json", key], capture_output=True, cwd=directory)
         if result.returncode:
             raise Error("unsupported Rustle command or alias")
         value = json.loads(result.stdout).get("alias", {}).get(name)
@@ -1903,14 +1923,16 @@ def split_arguments(command, args):
     return flags, tail
 
 
-def plan(command, args, env, watch_inputs=None):
+def plan(command, args, env, watch_inputs=None, config_files=None):
     import json
     import shutil
 
     flags, tail = split_arguments(command, args)
     # Preserve Cargo's own config handling for the explicit legacy hosted engine.
     if env.get("RUSTLE_ENGINE") != "hosted":
-        flags = expand_config_files(flags, command == "watch")
+        def track(path):
+            config_files[path] = profile_stamp(path, follow_symlinks=False)
+        flags = expand_config_files(flags, track if config_files is not None else None)
     target_dir = target_directory(flags)
     if any(env.get(k) for k in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
                                 "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")):
@@ -2203,14 +2225,16 @@ def running_application(proc, target):
         return False
 
 
-def watch(cmd, root, excludes, env, inputs=()):
+def watch(cmd, root, excludes, env, inputs=(), config_files=None):
     import subprocess
     import time
 
     registry = ProfileRegistry(env.get("RUSTLE_WATCH_PROFILES"))
 
     def snapshot():
-        return fingerprint(root, excludes, inputs), registry.poll()
+        changed = bool(config_files) and any(
+            profile_stamp(path, follow_symlinks=False) != stamp for path, stamp in config_files.items())
+        return fingerprint(root, excludes, inputs), registry.poll(), changed
 
     previous = None
     while True:
@@ -2218,6 +2242,9 @@ def watch(cmd, root, excludes, env, inputs=()):
         if state != previous:
             time.sleep(0.1)
             previous = snapshot()
+            if previous[2]:
+                print("rustle: Cargo configuration changed, refreshing build plan", file=sys.stderr)
+                return
             if env.get("RUSTLE_ENGINE") == "cranelift":
                 check_inline_configs(cmd[:cmd.index("--")] if "--" in cmd else cmd)
             if cmd[1] == "run":
@@ -2321,13 +2348,17 @@ def main(args):
         os.execvp(driver, [driver, command, *rest])
     if command not in ("build", "check", "fix", "clippy", "doc", "install", "package", "rustc", "rustdoc", "run", "watch", "test", "bench", "nextest", "report"):
         raise Error(f"unsupported command {command}; see cargo rustle help")
-    inputs = set() if command == "watch" else None
-    cmd, root, target = plan(command, rest, env, inputs)
-    if command == "watch":
-        build = Path(env["CARGO_BUILD_BUILD_DIR"])
-        watch(cmd, root, {target, Path(env["CARGO_TARGET_DIR"]), build.parent, build}, env, inputs)
-    else:
+    if command != "watch":
+        cmd, _, _ = plan(command, rest, env)
         os.execvpe(cmd[0], cmd, env)
+    while True:
+        # Reset derived wrappers, targets and cache directories on each replan.
+        current = env.copy()
+        inputs, config_files = set(), {}
+        cmd, root, target = plan(command, rest, current, inputs, config_files)
+        build = Path(current["CARGO_BUILD_BUILD_DIR"])
+        excludes = {target, Path(current["CARGO_TARGET_DIR"]), build.parent, build}
+        watch(cmd, root, excludes, current, inputs, config_files)
 
 
 if __name__ == "__main__":

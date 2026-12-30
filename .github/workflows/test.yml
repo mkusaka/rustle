@@ -25,6 +25,11 @@ jobs:
           test "$(uname -sm)" = "Linux aarch64"
           rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src,rustc-codegen-cranelift-preview,clippy
           tools/build-cranelift.sh
+          tools/ci-install.sh nextest
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP:$PATH"
+          cargo +nightly-2026-11-13 clippy --manifest-path crates/cli/Cargo.toml --no-default-features --locked --all-targets -- -D warnings
+          cargo +nightly-2026-11-13 nextest run --manifest-path crates/cli/Cargo.toml --no-default-features --locked
           tools/test-native-arm64-cli.sh target/tools/librustc_codegen_cranelift.so
       - name: Cross-compile from ARM64 to x86-64 and RISC-V
         run: |
@@ -95,6 +100,11 @@ jobs:
           archive="$RUNNER_TEMP/rustc-nightly-src.tar.xz"
           curl -fsSL --retry 3 --max-time 1200 https://static.rust-lang.org/dist/2026-11-13/rustc-nightly-src.tar.xz -o "$archive"
           python3 tools/test-cross-ui.py target/tools/librustc_codegen_cranelift.so "$archive"
+      - name: Check upstream panic status and diagnostics on AArch64 and RV64
+        run: |
+          for arch in aarch64 riscv64; do
+            python3 tools/test-cross-ui.py target/tools/librustc_codegen_cranelift.so "$RUNNER_TEMP/rustc-nightly-src.tar.xz" --arch "$arch" --panics
+          done
       - name: Run Cargo projects and rebuild std on AArch64 and RV64 Linux
         run: |
           tools/ci-install.sh nextest

@@ -1,4 +1,4 @@
-"""Exercise the x86-64 libgcc control-object ABI from Rust and C."""
+"""Exercise the x86-64 and AArch64 libgcc control-object ABI from Rust and C."""
 import os
 from pathlib import Path
 import re
@@ -6,9 +6,22 @@ import subprocess
 import sys
 import tempfile
 
-compiler, backend = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
+compiler, backend = (Path(arg).resolve(strict=True) for arg in sys.argv[1:3])
 env = dict(os.environ, RUSTC_BOOTSTRAP="1", LC_ALL="C")
-cmd = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "-Ztls-model=emulated"]
+cmd = [compiler, f"-Zcodegen-backend={backend}"]
+runner, linker, assembler = [], "gcc", ["as", "--64"]
+if len(sys.argv) == 4 and sys.argv[3] == "aarch64-unknown-linux-gnu":
+    report = subprocess.check_output([*cmd, "-vV"], env=env, text=True, timeout=120)
+    if "(rustle-aarch64-emutls-v1)" not in report.split():
+        raise SystemExit("Expected emulated TLS support for AArch64 GNU/Linux")
+    if f"host: {sys.argv[3]}" not in report:
+        runner = ["qemu-aarch64", "-L", os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")]
+        linker = "aarch64-linux-gnu-gcc"
+    assembler = ["aarch64-linux-gnu-as" if runner else "as"]
+    cmd.extend(["-Zunstable-options", "--target=" + sys.argv[3], "-Clinker=" + linker])
+elif len(sys.argv) != 3:
+    raise SystemExit("Expected compiler and backend, optionally followed by aarch64-unknown-linux-gnu")
+cmd.extend(["--edition=2024", "-Ztls-model=emulated"])
 source = """
 #![no_std]
 #![feature(thread_local, linkage)]
@@ -118,7 +131,7 @@ with tempfile.TemporaryDirectory() as tmp:
             for marker in ("undefined reference", "linking with", "internal compiler error",
                            "panicked at", "multiple definition", "TLS definition", "TLS reference",
                            "cannot find", "crate type", "panic strategy", "incompatible",
-                           "R_X86_64_", "CROSS_SLOT", "MANGLED", "WEAK_ONLY", "__emutls_v.",
+                           "R_X86_64_", "R_AARCH64_", "CROSS_SLOT", "MANGLED", "WEAK_ONLY", "__emutls_v.",
                            "__emutls_get_address", "thread-local", "thread local", "thread_local"):
                 if marker in stderr:
                     hints.append(marker)
@@ -127,11 +140,11 @@ with tempfile.TemporaryDirectory() as tmp:
 
     flags = [*cmd, "--crate-type=lib", "-Cpanic=abort", "-Ccodegen-units=1", "-Crelocation-model=pic"]
     run(*flags, "--emit=obj=probe.o,asm=probe.s", "-", source=source)
-    run("as", "--64", "--fatal-warnings", "probe.s", "-o", "roundtrip.o")
-    gcc = ["gcc", "-fuse-ld=bfd", "-Wl,-z,text", "-pthread", "-pie", "caller.c"]
+    run(*assembler, "--fatal-warnings", "probe.s", "-o", "roundtrip.o")
+    gcc = [linker, "-fuse-ld=bfd", "-Wl,-z,text", "-pthread", "-pie", "caller.c"]
     for obj in ("probe.o", "roundtrip.o"):
         output = run("readelf", "-Wrs", obj)
-        if re.search(r"R_X86_64_(?:TLS|DTP|TPOFF|GOTTPOFF)|\bTLS +(?:GLOBAL|LOCAL|WEAK)\b", output):
+        if re.search(r"R_AARCH64_TLS|R_X86_64_(?:TLS|DTP|TPOFF|GOTTPOFF)|\bTLS +(?:GLOBAL|LOCAL|WEAK)\b", output):
             raise SystemExit("Native TLS appeared in an emulated object")
         for symbol in ("__emutls_v.ALIGNED", "__emutls_v.ZERO", "__emutls_v.OTHER", "__emutls_get_address"):
             if symbol not in output:
@@ -148,7 +161,7 @@ with tempfile.TemporaryDirectory() as tmp:
             raise SystemExit("Expected an ordinary weak import for the optional pointer cell")
         for extra in ([], ["-DPROVIDE"]):
             run(*gcc, *extra, obj, "-o", "caller")
-            run("./caller")
+            run(*runner, "./caller")
         bad = subprocess.run([*gcc, "-DNATIVE", obj, "-o", "bad"], **options)
         if bad.returncode == 0 or "__emutls_v.OTHER" not in bad.stderr:
             raise SystemExit("A native TLS definition must not satisfy an emulated import")
@@ -167,7 +180,7 @@ with tempfile.TemporaryDirectory() as tmp:
             raise SystemExit("Expected diagnostic for unsupported emulated TLS attributes")
 
     # A real Rust link must resolve the helper via the normal GNU runtime.
-    run(*cmd, "-Ccodegen-units=2", "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
+    run(*cmd, "-Ccodegen-units=2", "-Clinker=" + linker, "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
         "-o", "app", "-", source="""
 #![feature(thread_local)]
 #[thread_local] static mut SLOT: u64 = 17;
@@ -179,7 +192,7 @@ fn main() {
     assert_eq!(update(3), 41);
 }
 """)
-    run("./app")
+    run(*runner, "./app")
 
     # Access public statics directly from a second Rust crate. A function
     # call into the defining rlib alone would never test the import ABI.
@@ -254,16 +267,16 @@ int main(void) {
     assert(!replace_slots(41, 42));
 }
 """)
-    run("as", "--64", "--fatal-warnings", "direct.s", "-o", "direct-roundtrip.o")
+    run(*assembler, "--fatal-warnings", "direct.s", "-o", "direct-roundtrip.o")
     for obj in ("direct.o", "direct-roundtrip.o"):
         table = run("readelf", "-Wrs", obj)
-        if re.search(r"R_X86_64_(?:TLS|DTP|TPOFF|GOTTPOFF)|\bTLS\s+(?:GLOBAL|LOCAL|WEAK)\b", table):
+        if re.search(r"R_AARCH64_TLS|R_X86_64_(?:TLS|DTP|TPOFF|GOTTPOFF)|\bTLS\s+(?:GLOBAL|LOCAL|WEAK)\b", table):
             raise SystemExit("Native TLS escaped into an emulated Rust import")
-        run("gcc", "-fuse-ld=bfd", "-shared", "-Wl,-z,defs,-z,text", obj,
+        run(linker, "-fuse-ld=bfd", "-shared", "-Wl,-z,defs,-z,text", obj,
             "libslots.rlib", "libweakslot.rlib", "-o", "libdirect.so")
-        run("gcc", "-fuse-ld=bfd", "-pthread", "direct.c", "-L.", "-ldirect",
+        run(linker, "-fuse-ld=bfd", "-pthread", "direct.c", "-L.", "-ldirect",
             "-Wl,-rpath,$ORIGIN", "-o", "direct")
-        run("./direct")
+        run(*runner, "./direct")
 
     consumer = """
 #![feature(thread_local)]
@@ -291,7 +304,7 @@ fn main() {
 }
 """
     link = ["--extern=slots=libslots.rlib", "--extern=weakslot=libweakslot.rlib",
-            "-Cpanic=abort", "-Ccodegen-units=1", "-Clinker=gcc",
+            "-Cpanic=abort", "-Ccodegen-units=1", "-Clinker=" + linker,
             "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd"]
     run(*cmd, *link, "--crate-name=consumer_obj", "--emit=obj=consumer.o", "-", source=consumer)
     names = run("readelf", "-Ws", "consumer.o")
@@ -299,7 +312,7 @@ fn main() {
         if not re.search(rf"\bGLOBAL\s+\w+\s+UND\s+{symbol}$", names, re.M):
             raise SystemExit("Missing Rust cross-crate emulated TLS import")
     run(*cmd, *link, "--crate-name=consumer", "--emit=link=consumer", "-", source=consumer)
-    run("./consumer")
+    run(*runner, "./consumer")
 
     # The driver writes unadjusted CrateInfo to .rlink, then reads it in a
     # fresh session. The second compiler can omit the original TLS option.
@@ -314,7 +327,7 @@ fn main() {
         if not saved.is_file() or binary.exists():
             raise SystemExit("Expected separate emulated TLS compilation")
         selector = cmd if repeat else cmd[:-1]
-        run(*selector, "-Cpanic=abort", "-Clinker=gcc", "-Clinker-features=-lld",
+        run(*selector, "-Cpanic=abort", "-Clinker=" + linker, "-Clinker-features=-lld",
             "-Clink-arg=-fuse-ld=bfd", "-Csave-temps", "-Zlink-only", saved)
         objects = list(out.glob("rustc*/symbols.o"))
         if len(objects) != 1:
@@ -325,7 +338,7 @@ fn main() {
             raise SystemExit("Missing retained ordinary emutls reference in symbols.o")
         if re.search(r"\bTLS\s+\w+\s+\w+\s+UND\s+__emutls_v\.", symbols):
             raise SystemExit("Native TLS type on emulated descriptor in symbols.o")
-        run(binary)
+        run(*runner, binary)
 
     # A native user symbol can have exactly the same spelling as the
     # preceding descriptor. -Zlink-only must not guess from the prefix.
@@ -347,14 +360,14 @@ fn main() {
     assert_eq!(value, 67);
 }
 """)
-    run(*cmd[:-1], "-Cpanic=abort", "-Clinker=gcc", "-Clinker-features=-lld",
+    run(*cmd[:-1], "-Cpanic=abort", "-Clinker=" + linker, "-Clinker-features=-lld",
         "-Clink-arg=-fuse-ld=bfd", "-Csave-temps", "-Zlink-only", out / "native_tls.rlink")
     objects = list(out.glob("rustc*/symbols.o"))
     if len(objects) != 1 or not re.search(
             r"\bTLS\s+GLOBAL\s+\w+\s+UND\s+__emutls_v\.RETAIN_ONLY$",
             run("readelf", "-Ws", objects[0]), re.M):
         raise SystemExit("Lost native TLS type on descriptor-shaped export")
-    run(out / "native_tls")
+    run(*runner, out / "native_tls")
 
     mismatch = subprocess.run([*cmd[:-1], "-Ztls-model=global-dynamic", *link, "-o", "mixed", "-"],
                               input=consumer, **options)

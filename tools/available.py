@@ -54,7 +54,8 @@ replace("constant.rs", """        let data_id = match module.declare_data(symbol
             Err(err) => Err::<_, _>(err).unwrap(),
         };""", """        let target = if import_linkage == ATTRS::Linkage::ExternalWeak
             && attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL)
-            && tcx.sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
+            && matches!(tcx.sess.opts.target_triple.to_string().as_str(),
+                "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu")
             && let ty::Adt(adt, args) = ty.kind()
             && tcx.is_lang_item(adt.did(), ATTRS::lang_items::LangItem::Option)
             && let ty::FnPtr(sig, header) = args.type_at(0).kind()

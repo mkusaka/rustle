@@ -99,13 +99,17 @@ For example, a workspace can put these aliases in `.cargo/config.toml`.
 [alias]
 ci-unit = ["test", "--workspace", "--locked"]
 ci-all = "ci-unit --all-features"
+"ci.fast" = "check --workspace"
 ```
 
 Run `cargo +rustle ci-all --frozen` or
 `cargo +ohm rustle ci-all --frozen` with the matching installation.
 Specify the toolchain immediately after `cargo`. Cargo passes alias arguments
 before arguments written on the command line. Arrays keep spaces inside a
-single argument. A string is split on whitespace.
+single argument. A string is split on whitespace. Quote dotted alias names
+in TOML and invoke them directly, for example `cargo +rustle ci.fast`.
+A literal alias such as `"demo.rs"` takes precedence over a script with the
+same name. Run `cargo +rustle -Zscript ./demo.rs` to select the file.
 
 Rustle resolves up to eight aliases via Cargo's read-only `config get` command.
 The final command must be `build`, `check`, `doc`, `run`, `test`, `bench`,
@@ -344,10 +348,12 @@ documentation gated by `#[cfg(docsrs)]`, run
 Cargo gives `CARGO_ENCODED_RUSTDOCFLAGS` and then `RUSTDOCFLAGS` precedence
 over these settings.
 
-Cargo also evaluates conditional target tables for `rustflags`, `rustdocflags`
-and `runner` in config files and inline overrides. For example, `[target.'cfg(all(unix, target_arch = "aarch64"))']`
+Cargo also evaluates conditional target tables for `rustflags`, `rustdocflags`,
+`linker` and `runner` in config files and inline overrides. For example, `[target.'cfg(all(unix, target_arch = "aarch64"))']`
 with `rustflags = ["--cfg=arm_ci"]` enables the flag for AArch64 Unix targets.
-The same restrictions on flag values apply to every target table.
+The same restrictions on flag values apply to every target table. The
+selected linker must match the active target, such as `gcc` for the host
+or `aarch64-linux-gnu-gcc` for a cross-build targeting AArch64 Linux.
 
 Other supported keys are `build.jobs`, `build.incremental`, `build.target-dir`, `build.build-dir`, `net.offline`, `net.retry`
 and `profile.<name>.<field>`, where the field is `opt-level`, `codegen-units`,
@@ -393,20 +399,28 @@ such as `vendored-sources`. The same file-relative base applies to the vendor
 directory and to local crates.io patches such as
 `[patch.crates-io]` with `my_crate = { path = "local/my_crate" }`.
 Inline paths such as `--config 'patch.crates-io.my_crate.path="local/my_crate"'`
-are relative to the invocation directory.
+are relative to the invocation directory. For a local dependency override
+that keeps the same dependency graph, set `paths = ["local/my_crate"]`
+at the top level of the config file. The same path rules apply.
 Use a regular file with a path that contains no `=`. An `include` list can
 load other TOML files relative to the including file, for example
 `include = ["base.toml", { path = "local.toml", optional = true }]`.
 Each included file keeps its own path base. Settings apply in list order,
 then the including file wins for scalar values. Rustle rejects repeated
 includes, compiler wrappers and fields outside the supported list.
-For `watch`, use inline assignments or a workspace `.cargo/config.toml`.
+For `watch`, changes to `--config` files and their includes refresh the
+build plan, including target and cache selection. This also covers files
+outside the workspace and the creation of a missing optional include.
+An invalid override stops the watcher before the next build.
 
 For a nightly Cargo workspace using artifact dependencies, pass
 `cargo rustle test -Zbindeps --workspace`. Rustle forwards the explicit
 opt-in to Cargo's metadata queries as well as the test command.
 The same applies to `-Zprofile-rustflags`, `-Zcodegen-backend` and
-`-Zpanic-immediate-abort` when parsing profiles. This lets the workspace
+`-Zpanic-immediate-abort` when parsing profiles. You can also set the
+corresponding booleans in an `[unstable]` table in a `--config` file,
+or use an inline setting such as `--config unstable.bindeps=true`.
+This lets the workspace
 declare other profiles, even if Rustle cannot build them. Selecting an
 incompatible backend still fails.
 
@@ -562,6 +576,13 @@ The GNU frame index and ordinary PC-relative relocations in assembly,
 instrumentation and third-party objects can still impose a 2 GiB limit.
 PIC and PIE large-model output are rejected.
 
+On AArch64 GNU/Linux, `(rustle-aarch64-static-reloc-v1)` enables
+`-Crelocation-model=static`. Use a non-PIE link for static relocation.
+The small model can address nearby symbols with ADRP and ADD.
+For data beyond the ADRP range, `(rustle-aarch64-large-static-v1)`
+enables `-Ccode-model=large` with static relocation. Use the small model
+for PIC or PIE code. The kernel and medium models remain x86-64 only.
+
 The default TLS model is global-dynamic. On x86-64 and AArch64 GNU/Linux,
 use `-Ztls-model=initial-exec` for TLS available at
 process startup, including in startup-loaded shared libraries. Use
@@ -580,7 +601,9 @@ base and adds the variable's offset for local and hidden definitions.
 Imported, weak and exported symbols retain global-dynamic addressing because
 they can resolve in another module.
 
-`-Ztls-model=emulated` uses libgcc's `__emutls_get_address` on x86-64 GNU/Linux.
+`-Ztls-model=emulated` uses libgcc's `__emutls_get_address` on x86-64
+and AArch64 GNU/Linux. On AArch64 this requires the backend marker
+`(rustle-aarch64-emutls-v1)`.
 Use this model consistently for declarations and definitions of shared TLS
 variables. A direct TLS import named `foo` requires a writable
 `__emutls_v.foo` descriptor. Linking it against only a native ELF TLS symbol

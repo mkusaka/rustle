@@ -32,7 +32,7 @@ if arm:
     prefix = b"R_AARCH64_"
     kinds = runpy.run_path(str(tools / "test-cpu-cfg.py"))["ARM_TLS_MODELS"]
     models = {name: {prefix + kind.encode() for kind in entries} for name, entries in kinds.items()}
-    print("build-std: ARM64 supports native TLS models only (emulated TLS requires x86-64)")
+    print("build-std: ARM64 checks the four native TLS models here. See test-emutls.py for the libgcc ABI.")
 else:
     prefix = b"R_X86_64_"
     models = {

@@ -217,6 +217,18 @@ fn allowed(text: &str) -> bool {
                             && fields.iter().all(|(field, args)| match field.as_str() {
                                 "rustflags" | "rustdocflags" => cfg_flags(args),
                                 "runner" => config_args(args).is_some(),
+                                // Cargo evaluates the predicate. The compiler wrapper then
+                                // checks the selected linker against the actual target.
+                                "linker" => args.as_str().is_some_and(|linker| {
+                                    if !key.starts_with("cfg(") {
+                                        return linker == crate::cross_linker(key).unwrap_or("gcc");
+                                    }
+                                    linker == "gcc"
+                                        || [crate::X64, crate::ARM64, crate::RV64]
+                                            .into_iter()
+                                            .filter_map(crate::cross_linker)
+                                            .any(|allowed| allowed == linker)
+                                }),
                                 _ => false,
                             })
                     })
@@ -227,14 +239,18 @@ fn allowed(text: &str) -> bool {
     };
     let key = key.trim_matches([' ', '\t']);
     let runner = target_field(key) == Some("runner");
-    if runner || flag_key(key) {
+    if runner || key == "paths" || flag_key(key) {
         // Unlike build.rustflags, Cargo profile flags require an array.
         return (!key.starts_with("profile.") || value.trim_start().starts_with('['))
             && !value.contains(['\n', '\r', '#'])
             && toml::from_str::<toml::Table>(&format!("args={value}")).is_ok_and(|t| {
                 t.len() == 1
                     && t.get("args").is_some_and(|args| {
-                        if runner {
+                        if key == "paths" {
+                            args.is_array()
+                                && config_args(args)
+                                    .is_some_and(|paths| paths.iter().all(|path| !path.is_empty()))
+                        } else if runner {
                             config_args(args).is_some()
                         } else {
                             cfg_flags(args)
@@ -263,7 +279,17 @@ fn allowed(text: &str) -> bool {
         ["build", "jobs"] => {
             value.parse::<i32>().is_ok_and(|n| n != 0) || quoted == Some("default")
         }
-        ["unstable", "script"] => boolean,
+        ["unstable", name] => {
+            boolean
+                && matches!(
+                    *name,
+                    "script"
+                        | "bindeps"
+                        | "profile-rustflags"
+                        | "codegen-backend"
+                        | "panic-immediate-abort"
+                )
+        }
         ["net", "offline"] | ["build", "incremental"] | ["build", "analysis", "enabled"] => boolean,
         ["net", "retry"] => number.is_some(),
         ["term", "quiet" | "verbose"] => boolean,
@@ -335,6 +361,15 @@ fn collect_settings(
             format!("{prefix}.{part}")
         };
         let value = match item {
+            toml::Value::Array(_) if name == "paths" => {
+                let paths = config_args(item).ok_or(INVALID)?;
+                if paths.iter().any(|path| path.is_empty()) {
+                    return Err(INVALID.into());
+                }
+                serde_json::to_string(
+                    &paths.iter().map(|path| base.join(path)).collect::<Vec<_>>(),
+                )?
+            }
             _ if target_field(&name) == Some("runner") => {
                 let mut args = config_args(item).ok_or(INVALID)?;
                 // Only the runner program has a file-relative base. Arguments
@@ -410,7 +445,11 @@ fn collect_settings(
     Ok(())
 }
 
-fn file_settings(root: std::path::PathBuf, flags: &mut Vec<String>) -> crate::Result<()> {
+fn file_settings(
+    root: std::path::PathBuf,
+    flags: &mut Vec<String>,
+    mut files: Option<&mut crate::watch::ConfigFiles>,
+) -> crate::Result<()> {
     use std::path::{Path, PathBuf};
     const INVALID: &str = "unsupported inline --config file";
     enum Input {
@@ -431,6 +470,10 @@ fn file_settings(root: std::path::PathBuf, flags: &mut Vec<String>) -> crate::Re
                 continue;
             }
         };
+        // Include a missing optional file so its creation invalidates the plan.
+        if let Some(files) = files.as_deref_mut() {
+            files.record(&path);
+        }
         match fs::symlink_metadata(&path) {
             Err(e) if optional && e.kind() == io::ErrorKind::NotFound => continue,
             Ok(meta) if meta.is_file() => (),
@@ -477,7 +520,10 @@ fn file_settings(root: std::path::PathBuf, flags: &mut Vec<String>) -> crate::Re
     Ok(())
 }
 
-pub(crate) fn expand_files(flags: Vec<String>, watching: bool) -> crate::Result<Vec<String>> {
+pub(crate) fn expand_files(
+    flags: Vec<String>,
+    mut files: Option<&mut crate::watch::ConfigFiles>,
+) -> crate::Result<Vec<String>> {
     if !flags
         .iter()
         .any(|s| s == "--config" || s.starts_with("--config="))
@@ -499,10 +545,14 @@ pub(crate) fn expand_files(flags: Vec<String>, watching: bool) -> crate::Result<
             result.push(format!("--config={value}"));
             continue;
         }
-        if watching || value.starts_with('-') {
+        if value.starts_with('-') {
             return Err("unsupported inline --config file".into());
         }
-        file_settings(std::env::current_dir()?.join(value), &mut result)?;
+        file_settings(
+            std::env::current_dir()?.join(value),
+            &mut result,
+            files.as_deref_mut(),
+        )?;
     }
     Ok(result)
 }
@@ -668,6 +718,14 @@ mod tests {
             "target.aarch64-unknown-linux-gnu.runner=['qemu-aarch64','-L','guest root']",
             "build.rustflags='--cfg project_ci --check-cfg=cfg(project_ci)'",
             "target.aarch64-unknown-linux-gnu.rustdocflags=['--cfg=doc_ci']",
+            "target.'cfg(unix)'.linker='gcc'",
+            "target.'riscv64gc-unknown-linux-gnu'.linker='riscv64-linux-gnu-gcc'",
+            "target.'cfg(target_arch=\"riscv64\")'.linker='riscv64-linux-gnu-gcc'",
+            "unstable.profile-rustflags=true",
+            "unstable.codegen-backend=true",
+            "unstable.panic-immediate-abort=true",
+            "unstable.bindeps=true",
+            "paths=['ci/path fork', 'local']",
             "profile.dev.rustflags=['--cfg=project_ci']",
             "profile.dev.build-override.rustflags=['--cfg','build_cfg']",
             "profile.dev.package.'dep@1.0'.rustflags=['--cfg','dep_cfg']",
@@ -731,7 +789,15 @@ mod tests {
             "config.toml",
             "target.'cfg(unix)'.rustflags=['-Clinker=other']",
             "target.'cfg(unix)'.linker='other'",
+            "target.'riscv64gc-unknown-linux-gnu'.linker='gcc'",
+            "target.'cfg(unix)'.linker=['gcc']",
+            "target.'cfg(unix)'.linker='gcc -v'",
             "target.'cfg(unix)'.rustflags=['--cfg=ok']\nbuild.rustc='other'",
+            "unstable.codegen-backend='llvm'",
+            "unstable.other=true",
+            "paths='fork'",
+            "paths=['fork', '']",
+            "paths=['fork', 42]",
             "profile.dev.rustflags='--cfg=project_ci'",
             "profile.dev.rustflags=['-Clto']",
             "profile.dev.package.*.rustflags=['--cfg=dep_cfg']",

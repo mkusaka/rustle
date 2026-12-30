@@ -37,9 +37,11 @@ def main(compiler, plugin):
     tls = runpy.run_path(str(tools / "test-cpu-cfg.py"))
     models = subprocess.check_output([*cmd, "-Zunstable-options", "--print=tls-models"],
                                      text=True, timeout=60)
-    if [line.strip() for line in models.splitlines() if line.startswith("    ")] != list(tls["ARM_TLS_MODELS"]):
+    if [line.strip() for line in models.splitlines() if line.startswith("    ")] != [*tls["ARM_TLS_MODELS"], "emulated"]:
         raise SystemExit("Unexpected AArch64 --print=tls-models output")
     tls["check_tls_exec"](cmd, os.environ, arm=True, runner=runner, linker=linker)
+    for script in ("test-emutls.py", "test-available.py"):
+        subprocess.run([sys.executable, tools / script, compiler, plugin, arm], check=True)
     with tempfile.TemporaryDirectory() as cwd:
         bad = subprocess.run([*cmd, "-Ztls-model=local-exec", "--crate-type=cdylib",
                               "--emit=metadata=bad.rmeta", "-"], cwd=cwd, input="pub fn f() {}",
@@ -85,7 +87,7 @@ def main(compiler, plugin):
                 compile(source, level, "-Cpanic=unwind", "-o", binary)
                 inspect(binary, arm)
                 subprocess.run([*runner, binary], check=True, timeout=60, cwd=directory)
-        print(f"Linux ARM64 verified 8 objects, {23 if runner else 21} Rust runs and 4 TLS interop runs " +
+        print(f"Linux ARM64 verified 8 objects, {23 if runner else 21} Rust runs and native and emulated TLS interop " +
               ("under QEMU" if runner else "on the native host"))
 
 

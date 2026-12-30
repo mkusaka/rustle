@@ -1,4 +1,4 @@
-"""Use absolute x86-64 references for static large-model AOT objects."""
+"""Use absolute x86-64 and AArch64 references for static large-model AOT objects."""
 from pathlib import Path
 import sys
 
@@ -17,7 +17,8 @@ wrapper = src / "unwind_module.rs"
 anchor = "    let mut module = UnwindModule::new("
 replace(driver, anchor, """    #[allow(rustc::bad_opt_access)]
     let large = tcx.sess.opts.cg.code_model == Some(rustc_target::spec::CodeModel::Large)
-        && tcx.sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu";
+        && matches!(tcx.sess.opts.target_triple.to_string().as_str(),
+            "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu");
 """ + anchor)
 # The normal signed 32-bit FDE address cannot reach a distant function.
 end = "        }, true);" if "        }, true);" in driver.read_text() else "        true,\n    );"

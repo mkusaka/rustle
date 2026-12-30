@@ -301,6 +301,16 @@ machine type of unpacked debug units, and packed unit indexes. The
 fixture executes linked binaries for DWARF 2 through 5, using both
 `split` and `single` output.
 
+`tools/test-emutls.py` takes the optional target
+`aarch64-unknown-linux-gnu` to run the libgcc emulated TLS checks natively
+or under QEMU. It verifies per-thread storage across C, Rust rlibs and
+shared libraries, including imported and weak definitions, reassembled
+objects and deferred links with `-Zno-link` and `-Zlink-only`.
+
+`tools/test-aarch64-relocation.py` checks GNU model queries and executes
+PIC, PIE and static objects before and after GNU assembly round trips.
+It places a large-model data section at virtual address `0x140000000`.
+
 ### AArch64 CPU selection
 
 The pinned compiler supplies 87 accepted names including three Apple

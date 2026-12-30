@@ -83,7 +83,7 @@ replace("            internal_target_features: UnordSet::from_iter(target_featur
             } else {
                 UnordSet::from_iter(target_features)
             },""")
-replace("Cranelift version: {}", "Cranelift version: {} (rustle-medium-v1) (rustle-kernel-v1) (rustle-large-static-v1) (rustle-static-reloc-v1) (rustle-tls-exec-v1) (rustle-aarch64-tls-exec-v1) (rustle-tls-ld-v1) (rustle-emutls-v1)")
+replace("Cranelift version: {}", "Cranelift version: {} (rustle-medium-v1) (rustle-kernel-v1) (rustle-large-static-v1) (rustle-static-reloc-v1) (rustle-aarch64-static-reloc-v1) (rustle-aarch64-large-static-v1) (rustle-tls-exec-v1) (rustle-aarch64-tls-exec-v1) (rustle-tls-ld-v1) (rustle-emutls-v1) (rustle-aarch64-emutls-v1)")
 anchor = "    fn init(&mut self, sess: &EarlySession) -> CodegenBackendInit {"
 replace(anchor, anchor + """
         // Reject incompatible requests before rustc can publish metadata.
@@ -96,6 +96,17 @@ replace(anchor, anchor + """
                     && sess.relocation_model() == RelocModel::Static)
             {
                 sess.dcx().fatal("Rustle requires the default code model, -Ccode-model=small, kernel, medium or large with static relocation");
+            }
+            if !matches!(sess.opts.cg.relocation_model, None | Some(RelocModel::Pic | RelocModel::Pie | RelocModel::Static)) {
+                sess.dcx().fatal("Rustle supports -Crelocation-model=pic, pie, default or static");
+            }
+        } else if triple == "aarch64-unknown-linux-gnu" {
+            use rustc_target::spec::{CodeModel, RelocModel};
+            if !matches!(sess.opts.cg.code_model, None | Some(CodeModel::Small))
+                && !(sess.opts.cg.code_model == Some(CodeModel::Large)
+                    && sess.relocation_model() == RelocModel::Static)
+            {
+                sess.dcx().fatal("AArch64 GNU/Linux requires -Ccode-model=small or large with static relocation");
             }
             if !matches!(sess.opts.cg.relocation_model, None | Some(RelocModel::Pic | RelocModel::Pie | RelocModel::Static)) {
                 sess.dcx().fatal("Rustle supports -Crelocation-model=pic, pie, default or static");
@@ -121,10 +132,10 @@ replace(anchor, anchor + """
             }
         }
         #[allow(rustc::bad_opt_access)]
-        if triple != "x86_64-unknown-linux-gnu"
+        if !matches!(triple.as_str(), "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu")
             && sess.opts.unstable_opts.tls_model == Some(rustc_target::spec::TlsModel::Emulated)
         {
-            sess.dcx().fatal("Rustle emulated TLS requires x86-64 GNU/Linux");
+            sess.dcx().fatal("Rustle emulated TLS requires x86-64 or AArch64 GNU/Linux");
         }
 """)
 replace('    flags_builder.set("is_pic", if jit { "false" } else { "true" }).unwrap();', """
@@ -132,12 +143,15 @@ replace('    flags_builder.set("is_pic", if jit { "false" } else { "true" }).unw
     // Imported data uses an absolute address in static x64 code. Local
     // symbols can retain RIP-relative addressing in the small and kernel
     // models. Both place the image within a signed 32-bit displacement.
-    let static_x64 = sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
+    // AArch64 uses ADRP+ADD for nearby symbols and a literal address
+    // for far symbols when static relocation is requested.
+    let static_elf = matches!(sess.opts.target_triple.to_string().as_str(),
+        "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu")
         && sess.relocation_model() == rustc_target::spec::RelocModel::Static;
     // COFF has no ELF GOT page relocations. Use native address relocations.
     let arm_coff = sess.target.arch == Arch::AArch64
         && target_tuple.binary_format == BinaryFormat::Coff;
-    flags_builder.set("is_pic", if jit || static_x64 || arm_coff { "false" } else { "true" }).unwrap();""")
+    flags_builder.set("is_pic", if jit || static_elf || arm_coff { "false" } else { "true" }).unwrap();""")
 replace("    let isa_builder = match sess.opts.cg.target_cpu.as_deref() {",
         "    let mut isa_builder = match sess.opts.cg.target_cpu.as_deref() {")
 replace("    match isa_builder.finish(flags) {", """
@@ -161,8 +175,11 @@ replace("    fn print_version(&self) {", """
         if (sess.target.arch == Arch::X86_64 && sess.target.os == Os::Linux)
             || (matches!(sess.target.arch, Arch::AArch64 | Arch::RiscV64) && !rustle_softfloat(sess)
                 && matches!(req.kind, rustc_session::config::PrintKind::TargetCPUs))
-            || (matches!(req.kind, rustc_session::config::PrintKind::TlsModels)
-                && sess.opts.target_triple.to_string() == "aarch64-unknown-linux-gnu")
+            || (sess.opts.target_triple.to_string() == "aarch64-unknown-linux-gnu"
+                && matches!(req.kind, rustc_session::config::PrintKind::TlsModels
+                    | rustc_session::config::PrintKind::StackProtectorStrategies
+                    | rustc_session::config::PrintKind::CodeModels
+                    | rustc_session::config::PrintKind::RelocationModels))
         {
             let jit = self.config.as_ref().is_some_and(|config| config.jit_mode);
             rustle_print_target(req, out, sess, jit);

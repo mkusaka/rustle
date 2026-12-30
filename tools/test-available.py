@@ -6,8 +6,22 @@ import subprocess
 import sys
 import tempfile
 
-compiler, backend = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
+compiler, backend = (Path(arg).resolve(strict=True) for arg in sys.argv[1:3])
 env = dict(os.environ, RUSTC_BOOTSTRAP="1", LC_ALL="C")
+
+
+runner, linker, flags = [], "gcc", []
+models = ("global-dynamic", "emulated")
+if len(sys.argv) == 4 and sys.argv[3] == "aarch64-unknown-linux-gnu":
+    report = subprocess.check_output([compiler, f"-Zcodegen-backend={backend}", "-vV"],
+                                     env=env, text=True, timeout=120)
+    if f"host: {sys.argv[3]}" not in report:
+        runner = ["qemu-aarch64", "-L", os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")]
+        linker = "aarch64-linux-gnu-gcc"
+    flags = ["--target=" + sys.argv[3], "-Clinker=" + linker]
+    models = ("global-dynamic", "local-dynamic", "initial-exec", "local-exec", "emulated")
+elif len(sys.argv) != 3:
+    raise SystemExit("Expected compiler and backend, optionally followed by aarch64-unknown-linux-gnu")
 
 
 def run(*args, reject=False):
@@ -24,7 +38,7 @@ def run(*args, reject=False):
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
-    cmd = [compiler, f"-Zcodegen-backend={backend}", "--edition=2024", "--crate-type=lib",
+    cmd = [compiler, f"-Zcodegen-backend={backend}", *flags, "--edition=2024", "--crate-type=lib",
            "--emit=obj", "-Cpanic=abort", "-Coverflow-checks=no", "-Ccodegen-units=1"]
     (root / "imports.rs").write_text("""
 #![feature(linkage, thread_local)]
@@ -81,8 +95,8 @@ int main(void) {
 }
 """)
     for options in ([], ["-DPROVIDE"]):
-        run("gcc", "-pthread", "-fuse-ld=bfd", *options, "main.c", "imports.o", "-o", "probe")
-        run("./probe")
+        run(linker, "-pthread", "-fuse-ld=bfd", *options, "main.c", "imports.o", "-o", "probe")
+        run(*runner, "./probe")
 
     for item in ('pub extern "C" fn bad() {}', "pub static BAD: u32 = 3;"):
         (root / "invalid.rs").write_text("""
@@ -141,13 +155,13 @@ int main(void) {
     return pthread_join(t, &result) || result != 0;
 }
 """)
-    for model in ("global-dynamic", "emulated"):
+    for model in models:
         for direct in (False, True):
             run(*cmd, f"-Ztls-model={model}", *(["--cfg=direct"] if direct else []), "callbacks.rs")
             if not direct:
                 symbols = run("readelf", "-Ws", "callbacks.o")
                 if not re.search(r"\b(?:FUNC|NOTYPE)\s+WEAK\s+DEFAULT\s+UND\s+CALLBACK$", symbols, re.M):
                     raise SystemExit("Missing optional function import")
-            for flags in ([["-DDIRECT", "-DPROVIDE"]] if direct else [[], ["-DPROVIDE"]]):
-                run("gcc", "-pthread", "-fuse-ld=bfd", *flags, "callbacks.c", "callbacks.o", "-o", "callbacks")
-                run("./callbacks")
+            for defines in ([["-DDIRECT", "-DPROVIDE"]] if direct else [[], ["-DPROVIDE"]]):
+                run(linker, "-pthread", "-fuse-ld=bfd", *defines, "callbacks.c", "callbacks.o", "-o", "callbacks")
+                run(*runner, "./callbacks")

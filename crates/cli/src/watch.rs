@@ -105,14 +105,39 @@ pub fn profile_inputs<'a>(
 type Stamp = Option<(u64, u64, i64, i64)>;
 
 fn stamp(path: &Path) -> Stamp {
+    metadata_stamp(fs::metadata(path))
+}
+
+fn metadata_stamp(meta: io::Result<fs::Metadata>) -> Stamp {
     use std::os::unix::fs::MetadataExt;
-    let m = fs::metadata(path).ok()?;
+    let m = meta.ok()?;
     Some((m.dev(), m.ino(), m.mtime(), m.mtime_nsec()))
 }
+
+// Keep the stamps from before the files were parsed. An edit during
+// discovery must invalidate the plan before we start Cargo.
+#[derive(Default)]
+pub struct ConfigFiles(Vec<(PathBuf, Stamp)>);
+
+impl ConfigFiles {
+    pub fn record(&mut self, path: &Path) {
+        self.0
+            .push((path.to_owned(), metadata_stamp(fs::symlink_metadata(path))));
+    }
+
+    fn changed(&self) -> bool {
+        self.0
+            .iter()
+            .any(|(path, old)| metadata_stamp(fs::symlink_metadata(path)) != *old)
+    }
+}
+
+pub struct Replan;
 
 struct Profiles<'a> {
     paths: &'a [PathBuf],
     stamps: Vec<Stamp>,
+    files: Option<&'a ConfigFiles>,
     registry: Option<profiles::Registry>,
 }
 
@@ -123,6 +148,7 @@ impl<'a> Profiles<'a> {
             paths,
             stamps,
             registry: None,
+            files: None,
         }
     }
 
@@ -137,6 +163,7 @@ impl<'a> Profiles<'a> {
 
     fn tracked(&self) -> bool {
         !self.paths.is_empty()
+            || self.files.is_some_and(|files| !files.0.is_empty())
             || self
                 .registry
                 .as_ref()
@@ -144,6 +171,9 @@ impl<'a> Profiles<'a> {
     }
 
     fn changed(&mut self) -> bool {
+        if self.files.is_some_and(ConfigFiles::changed) {
+            return true;
+        }
         if let Some(registry) = &mut self.registry
             && registry.changed()
         {
@@ -376,10 +406,10 @@ pub fn build(
     root: &Path,
     exclude: &[PathBuf],
     configs: &[&str],
-    inputs: &[PathBuf],
+    inputs: (&[PathBuf], &ConfigFiles),
     rerun: Option<&Path>,
     retest: bool,
-) -> Result<()> {
+) -> Result<Option<Replan>> {
     if rerun.is_some() || retest {
         // SAFETY: Only the Linux prctl syscall runs between fork and exec.
         // Terminal Ctrl-C already reaches the child via the process group.
@@ -393,7 +423,9 @@ pub fn build(
             });
         }
     }
-    let mut profiles = Profiles::new(inputs);
+    let (paths, files) = inputs;
+    let mut profiles = Profiles::new(paths);
+    profiles.files = Some(files);
     profiles.registry = profiles::Registry::new(cmd);
     loop {
         // Subscribe before building so writes during a build stay queued.
@@ -401,13 +433,17 @@ pub fn build(
             Ok(fd) => fd,
             Err(err) => {
                 eprintln!("rustle: workspace events unavailable ({err}), falling back to polling");
-                return Ok(());
+                return Ok(None);
             }
         };
         loop {
+            profiles.reset();
+            if files.changed() {
+                eprintln!("rustle: Cargo configuration changed, refreshing build plan");
+                return Ok(Some(Replan));
+            }
             // A config filename may have appeared since the last build.
             crate::inline_config::validate(configs)?;
-            profiles.reset();
             if let Some(target) = rerun {
                 run(
                     cmd,
@@ -510,6 +546,32 @@ mod tests {
         assert_eq!(drain(&fd)?, Changes::Empty);
         fs::write(&path, "fourth")?;
         assert_eq!(drain(&fd)?, Changes::SingleWrite);
+        Ok(())
+    }
+
+    #[test]
+    fn config_changes_survive_a_profile_reset() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("ci.toml");
+        let mut absent = ConfigFiles::default();
+        absent.record(&config);
+        assert!(!absent.changed());
+        fs::write(&config, "build.jobs=1")?;
+        assert!(absent.changed());
+
+        let mut present = ConfigFiles::default();
+        present.record(&config);
+        let mut inputs = Profiles::new(&[]);
+        inputs.files = Some(&present);
+        assert!(inputs.tracked());
+        assert!(!inputs.changed());
+        // Replacing a regular file with a symlink to the same inode must
+        // trigger validation again even outside the watched workspace.
+        let other = config.with_extension("old");
+        fs::rename(&config, &other)?;
+        std::os::unix::fs::symlink(&other, &config)?;
+        inputs.reset();
+        assert!(inputs.changed());
         Ok(())
     }
 

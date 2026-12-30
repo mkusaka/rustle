@@ -75,6 +75,7 @@ if [[ $target == aarch64-unknown-linux-gnu ]]; then
     python3 "$repo/tools/test-aarch64-stack-sizes.py" "$RUSTC" "$plugin"
     python3 "$repo/tools/test-aarch64-stack-protector.py" "$RUSTC" "$plugin"
     python3 "$repo/tools/test-aarch64-tail.py" "$RUSTC" "$plugin"
+    python3 "$repo/tools/test-aarch64-relocation.py" "$RUSTC" "$plugin"
     python3 "$repo/tools/test-aarch64-emit-asm.py" "$RUSTC" "$plugin"
     python3 "$repo/tools/test-aarch64-dwarf.py" "$RUSTC" "$plugin"
     python3 "$repo/tools/test-aarch64-patchable-entry.py" "$RUSTC" "$plugin"

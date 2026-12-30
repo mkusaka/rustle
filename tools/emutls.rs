@@ -1,8 +1,11 @@
-// The libgcc emutls ABI on x86-64 GNU/Linux uses a four-word control
-// object. Its third word belongs to the runtime and must stay writable.
+// The libgcc emutls ABI on x86-64 and AArch64 GNU/Linux uses a four-word
+// control object. Its third word belongs to the runtime and must stay writable.
 pub(crate) fn rustle_emutls(tcx: TyCtxt<'_>) -> bool {
     tcx.sess.tls_model() == rustc_target::spec::TlsModel::Emulated
-        && tcx.sess.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
+        && matches!(
+            tcx.sess.opts.target_triple.to_string().as_str(),
+            "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu"
+        )
 }
 
 fn rustle_tls_address(
