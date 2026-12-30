@@ -140,13 +140,17 @@ For atomics, build a scratch no_std library with the pinned Cargo,
 Run `python3 tools/test-tsan-atomics.py "$root/bin/rustc" "$plugin" "$build"`
 where `build` is the target's debug/build directory. The test supplies
 core and compiler_builtins metadata to both code generators and links
-each object to a C harness with GCC's libtsan. It checks 8/16/32/64-bit
+each object to a C harness with GCC's libtsan. It checks 8/16/32/64/128-bit
 loads, stores, exchanges, successful and failed comparisons, bitwise
 and arithmetic updates, signed and unsigned min/max at O0 and O3.
 Min/max use a compare-exchange loop, including when the value stays
 unchanged. The probe also exercises pointer offsets, exchange, both
 fence kinds and four pthreads performing 4,096 contended increments
-and min/max updates. It checks the final totals and extrema. Ordering
+and min/max updates. The 128-bit cases exercise nonzero upper halves and
+check the final sum and maximum under contention. The control can link
+libatomic for 128-bit compare-exchange. The Rustle object must use TSan
+callbacks without unresolved `__atomic_` library calls. This requires a
+system runtime exporting the 128-bit callbacks. Ordering
 under weak memory models and volatile accesses remain unverified.
 
 The same target and `x86_64-unknown-linux-gnu -Zsanitizer=thread`
@@ -170,8 +174,7 @@ For the Cargo launcher settings see [thread checks](cranelift-cli.md#optional-th
 
 The recorder checks Rust loads and stores around inline assembly.
 Memory accesses within assembly instructions are invisible to these checks.
-Implicit runtime links, unwinding, 128-bit atomics,
-ignorelists and recovery overrides are outside this subset. Precompiled
+Implicit runtime links, unwinding, ignorelists and recovery overrides are outside this subset. Precompiled
 code and calls to memory routines depend on the instrumented runtime.
 The probe does not establish race detection across an entire program.
 

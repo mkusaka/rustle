@@ -13,9 +13,9 @@ source = """
 #![feature(core_intrinsics)]
 use core::intrinsics::{*, AtomicOrdering::*};
 """
-driver = "#include <stdint.h>\n"
+driver = "#include <stdint.h>\ntypedef unsigned __int128 uint128_t;\n"
 calls = ""
-for width in (8, 16, 32, 64):
+for width in (8, 16, 32, 64, 128):
     source += """
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn probeBITS(p: *mut uBITS, out: *mut uBITS) {
@@ -58,6 +58,19 @@ pub unsafe extern "C" fn probeBITS(p: *mut uBITS, out: *mut uBITS) {
 
 source += """
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn wide(p: *mut u128, out: *mut u128) {
+    unsafe {
+        let high = const { (1u128 << 100) | 7 };
+        atomic_store::<_, { Release }, false>(p, high);
+        *out = atomic_xadd::<_, _, { AcqRel }>(p, const { 1u128 << 80 });
+        let (old, won) = atomic_cxchg::<_, { SeqCst }, { Acquire }>(
+            p, high | const { 1u128 << 80 }, const { 3u128 << 99 }
+        );
+        *out.wrapping_add(1) = old;
+        *out.wrapping_add(2) = won as u128;
+    }
+}
+#[unsafe(no_mangle)]
 pub extern "C" fn to_bits(x: f32) -> u32 { x.to_bits() }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pointer(slot: *mut *mut u8, base: *mut u8, out: *mut *mut u8) {
@@ -70,7 +83,11 @@ pub unsafe extern "C" fn pointer(slot: *mut *mut u8, base: *mut u8, out: *mut *m
     }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn update(cell: *mut u64, n: u64) {
+pub unsafe extern "C" fn update(cell: *mut u64, big: *mut u128, n: u64) {
+    unsafe {
+        atomic_xadd::<_, _, { Relaxed }>(big, const { (1u128 << 80) + 1 });
+        atomic_umax::<_, { AcqRel }>(big.wrapping_add(1), (n as u128) | const { 1u128 << 80 });
+    }
     unsafe {
         atomic_xadd::<_, _, { Relaxed }>(cell, 1u64);
         atomic_umax::<_, { AcqRel }>(cell.wrapping_add(1), n);
@@ -80,17 +97,24 @@ pub unsafe extern "C" fn update(cell: *mut u64, n: u64) {
 """
 driver += """
 #include <pthread.h>
+extern void wide(uint128_t *, uint128_t *);
 extern uint32_t to_bits(float);
 extern void pointer(uint8_t **, uint8_t *, uint8_t **);
-extern void update(uint64_t *, uint64_t);
+extern void update(uint64_t *, uint128_t *, uint64_t);
+static uint128_t big[2];
 static uint64_t words[] = {0, 0, UINT64_MAX};
 static void *worker(void *arg) {
     uint64_t start = *(uint64_t *)arg;
-    for (unsigned i = 0; i < 1024; ++i) update(words, start + i);
+    for (unsigned i = 0; i < 1024; ++i) update(words, big, start + i);
     return 0;
 }
 """
 calls += """
+    uint128_t word = 0, results[3] = {0};
+    wide(&word, results);
+    uint128_t high = ((uint128_t)1 << 100) | 7;
+    if (word != ((uint128_t)3 << 99) || results[0] != high ||
+        results[1] != (high | ((uint128_t)1 << 80)) || results[2] != 1) return 24;
     if (to_bits(-0.0f) != 0x80000000u) return 23;
     uint8_t buf[4], *slot = 0, *history[4] = {0};
     pointer(&slot, buf, history);
@@ -103,6 +127,8 @@ calls += """
     for (int i = 0; i < 4; ++i)
         if (pthread_join(threads[i], 0)) return 21;
     if (words[0] != 4096 || words[1] != 4095 || words[2] != 0) return 22;
+    if (big[0] != (((uint128_t)4096 << 80) | 4096) ||
+        big[1] != (((uint128_t)1 << 80) | 4095)) return 25;
 """
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -116,10 +142,15 @@ with tempfile.TemporaryDirectory() as tmp:
                             "-o", "probe.o", "-"], input=source.encode(), cwd=tmp,
                            check=True, timeout=120)
             symbols = subprocess.check_output(["nm", "-u", "probe.o"], cwd=tmp).split()
-            for width in (8, 16, 32, 64):
+            for width in (8, 16, 32, 64, 128):
                 for op in ("store", "load", "exchange", "fetch_add", "compare_exchange_val"):
                     assert f"__tsan_atomic{width}_{op}".encode() in symbols, (width, op)
+            # LLVM can use libatomic for the 128-bit min/max CAS. Rustle
+            # must perform the operation through the TSan callback itself.
+            if engine != "llvm" and any(sym.startswith(b"__atomic_") for sym in symbols):
+                raise RuntimeError("Unexpected uninstrumented atomic library call")
             subprocess.run(["gcc", "-fno-pie", "-no-pie", "-fsanitize=thread", "-pthread",
-                            "probe.o", "driver.c", "-o", "probe"], cwd=tmp, check=True, timeout=60)
+                            "probe.o", "driver.c", *(["-latomic"] if engine == "llvm" else []),
+                            "-o", "probe"], cwd=tmp, check=True, timeout=60)
             subprocess.run(["./probe"], cwd=tmp, check=True, timeout=30)
             print("LLVM" if engine == "llvm" else "Rustle", opt, "passed")

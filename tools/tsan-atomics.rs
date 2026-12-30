@@ -55,11 +55,11 @@ fn rustle_tsan_atomic<'tcx>(
     let rust_ty = generics.type_at(0);
     let ty = fx
         .clif_type(rust_ty)
-        .filter(|t| t.is_int() && t.bits() <= 64)
+        .filter(|t| t.is_int() && t.bits() <= 128)
         .unwrap_or_else(|| {
             fx.tcx
                 .dcx()
-                .fatal("Expected an 8 to 64 bit ThreadSanitizer atomic")
+                .fatal("Expected an 8 to 128 bit ThreadSanitizer atomic")
         });
     if !matches!(rust_ty.kind(), ty::Int(_) | ty::Uint(_) | ty::RawPtr(..))
         || (order_index == 2
@@ -89,7 +89,12 @@ fn rustle_tsan_atomic<'tcx>(
         let retry = fx.bcx.create_block();
         let done = fx.bcx.create_block();
         let old = fx.bcx.append_block_param(retry, ty);
-        let zero = fx.bcx.ins().iconst(ty, 0);
+        let zero = if ty == types::I128 {
+            let half = fx.bcx.ins().iconst(types::I64, 0);
+            fx.bcx.ins().iconcat(half, half)
+        } else {
+            fx.bcx.ins().iconst(ty, 0)
+        };
         fx.bcx.ins().jump(retry, &[zero.into()]);
         fx.bcx.switch_to_block(retry);
         let keep = fx.bcx.ins().icmp(cmp, old, values[1]);
