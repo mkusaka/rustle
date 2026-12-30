@@ -819,7 +819,7 @@ def expand_config_files(flags, track=None):
 def entry_body(text):
     # Look only at the initial inner attributes. Quoted brackets and
     # no_main in a nested attribute or comment do not select a bare entry.
-    token = re.compile(r'\s+|//[^\n]*|/\*|r#no_main|r(\#*)"|"(?:[^"\\]|\\.)*"|no_main|.', re.S)
+    token = re.compile(r"""\s+|//[^\n]*|/\*|r#no_main|r(#*)"|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)'|no_main|.""", re.S)
     i = depth = 0
     start = entry = False
     prefix = "#!["
@@ -2124,11 +2124,18 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None):
     if (harness and direct and not (scan_all and declared)
             and not any(flag.partition("=")[0] in HARNESS_FLAGS for flag in flags)):
         return False, False
+    # test and bench compile binary unit tests in test mode. Only
+    # integration tests, benchmarks and artifacts pull in regular binaries.
+    unit_only = (harness in ("test", "bench") and not scan_all
+                 and not any(t["kind"][0] in ("test", "bench")
+                             for p in metadata["packages"] if selected(p) for t in p["targets"]))
     bare_artifact = False
 
     def candidate(target):
         kind = target["kind"][0]
         if kind == "bin":
+            if unit_only:
+                return False
             aggregate, names = scan_all or defaults or "--bins" in flags, bins
         elif kind == "example":
             aggregate, names = "--examples" in flags, examples

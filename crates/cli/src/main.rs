@@ -151,6 +151,14 @@ fn entry_body(text: &str) -> Option<&str> {
         start = false;
         if entry {
             rest = &name["no_main".len()..];
+        } else if let Some(tail) = source.strip_prefix('\'').and_then(|s| {
+            // Character literals in macros such as doc = concat!(']').
+            // Don't treat lifetime tokens as quoted text.
+            let mut chars = s.strip_prefix('\\').unwrap_or(s).chars();
+            chars.next()?;
+            chars.as_str().strip_prefix('\'')
+        }) {
+            rest = tail;
         } else if let Some(s) = source.strip_prefix('r')
             && let Some(body) = s.trim_start_matches('#').strip_prefix('"')
         {
@@ -1096,7 +1104,8 @@ fn classify_bare(
         }
     };
     let mut dependency_roles = None;
-    let harnesses = harness_action(flags).is_some();
+    let harness = harness_action(flags);
+    let harnesses = harness.is_some();
     let all_examples = flags.iter().any(|flag| flag == "--examples");
     let include_dev = all_examples || !examples.is_empty();
     let mut hosted = harnesses || flags.iter().any(|flag| flag == "--lib");
@@ -1123,6 +1132,15 @@ fn classify_bare(
     if harnesses && direct && !(scan_all && declared) && !flags.iter().any(|f| harness_flag(f)) {
         return Ok(false);
     }
+    // test and bench compile binary unit tests in test mode. Only
+    // integration tests, benchmarks and artifacts pull in regular binaries.
+    let unit_only = matches!(harness, Some("test" | "bench"))
+        && !scan_all
+        && !members
+            .iter()
+            .filter(|p| selected(p))
+            .flat_map(|p| p["targets"].as_array().into_iter().flatten())
+            .any(|t| matches!(t["kind"][0].as_str(), Some("test" | "bench")));
     let possible = || {
         members
             .iter()
@@ -1133,6 +1151,7 @@ fn classify_bare(
                 let named =
                     |specs: &[&str]| specs.iter().any(|s| name_match(s, name) != Some(false));
                 let candidate = match target["kind"][0].as_str() {
+                    Some("bin") if unit_only => false,
                     Some("bin") => scan_all || harnesses || defaults || all_bins || named(&bins),
                     Some("example") => harnesses || all_examples || named(&examples),
                     _ => false,
@@ -4143,6 +4162,8 @@ mod tests {
         )?;
         assert!(super::bare_file(&src, false));
         for header in [
+            "#![doc = concat!(']', '[', '\"')] #![no_main]",
+            "#![doc = concat!('\\'', ']', '\"')] #![no_main]",
             "# ! [no_main]",
             "#! /* c */ [no_main]",
             "#![r#no_main]",

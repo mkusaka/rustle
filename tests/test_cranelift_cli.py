@@ -455,7 +455,9 @@ class WorkspaceSelection(unittest.TestCase):
             src = Path(tmp) / "main.rs"
             src.write_text("/* 説明 /* extern fn main() */ */\n#![no_std]\n/* multi\nline */ #![no_main]\nfn entry() {}")
             self.assertTrue(bare([str(src)]))
-            for header in ('# ! [no_main]',
+            for header in ('#![doc = concat!(\']\', \'[\', \'"\')] #![no_main]',
+                           '#![doc = concat!(\'\\\'\', \']\', \'"\')] #![no_main]',
+                           '# ! [no_main]',
                            '#! /* c */ [no_main]',
                            '#![r#no_main]',
                            '#![no_std] #![no_main] fn entry() {}',
@@ -1640,6 +1642,18 @@ pub fn entry() -> u8 { 42 }
                     test = self.invoke("test", target, "--config", 'unstable.allow-features=["panic-abort-tests"]',
                                        RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item)
                     self.assertIn("smoke ... ok", test.stdout)
+
+    def test_default_harness_ignores_disabled_binary(self):
+        self.require_clif()
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[[bin]]\nname="firmware"\npath="src/main.rs"\ntest=false\nbench=false\n')
+        (self.root / "src/main.rs").write_text("#![no_main]")
+        (self.root / "src/lib.rs").write_text("#[test] fn smoke() {}")
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                test = self.invoke("test", "--config", 'unstable.allow-features=["panic-abort-tests"]',
+                                   RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item)
+                self.assertIn("smoke ... ok", test.stdout)
 
     def test_unselected_bare_example(self):
         self.env.pop("RUSTLE_MIR_ADAPTER", None)

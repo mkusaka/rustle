@@ -36,7 +36,10 @@ class ClifOnly(unittest.TestCase):
             ("cargo", """case "$1" in
     -V) echo cargo;;
     metadata) cat metadata;;
-    build) echo "$CARGO_TARGET_DIR"; echo "$RUSTC_WRAPPER"; echo "$RUSTLE_MIR_ADAPTER";;
+    build)
+        # Nested Cargo invocations must not inherit the outer cache locks.
+        test -z "$CARGO_TARGET_DIR$CARGO_BUILD_BUILD_DIR" || exit 96
+        printf '%s\\n' "$@" "$RUSTC_WRAPPER" "$RUSTLE_MIR_ADAPTER";;
     *) exit 94;;
 esac"""),
             ("rustle-mir-adapter", "exit 95"),
@@ -56,7 +59,11 @@ esac"""),
             if not ok:
                 self.assertIn("RUSTLE_CLIF_ONLY", result.stderr)
                 return None
-            directory, wrapper, adapter = result.stdout.splitlines()
+            *args, wrapper, adapter = result.stdout.splitlines()
+            self.assertEqual(args.count("--target-dir"), 1)
+            directory = args[args.index("--target-dir") + 1]
+            self.assertEqual(Path(directory).parent, self.root / "target/rustle")
+            self.assertIn("--config=build.build-dir=" + json.dumps(directory, ensure_ascii=False), args)
             self.assertTrue(Path(wrapper).samefile(launcher))
             return directory, adapter
 
