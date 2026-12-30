@@ -1002,6 +1002,8 @@ def compare(case, sources, host, product, stock=None, rust_aux=None):
             binary = Path(name).stem.replace("-", "_")
         library = rust_aux and name in rust_aux.get("LIBRARIES", ())
         target_header = "[lib]" if library else "[[bin]]"
+        if rust_aux and name in rust_aux.get("CONSUMERS", ()):
+            main = "consumer.rs"
         (root / "Cargo.toml").write_text(
             f'[package]\nname="ui_probe"\nversion="0.1.0"\nedition="{year}"\n[workspace]\n'
             f'{target_header}\nname="{binary}"\npath="{main}"\n')

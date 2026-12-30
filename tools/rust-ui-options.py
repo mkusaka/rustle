@@ -124,9 +124,12 @@ threads-sendsync/tls-dtors-are-run-in-a-static-binary.rs
 uninhabited/uninhabited-type-layout-computation-88150.rs
 """.split()
 
-# These tests/mir-opt sources have self-contained, terminating mains.
-# Compare runtime behavior only. Never execute arbitrary MIR fixtures.
+# These tests/mir-opt sources have a terminating main or an explicit
+# consumer below. Compare runtime behavior only.
 ASYNC = ("skip-filecheck", "compile-flags: -Zmir-opt-level=0", "needs-unwind", "edition: 2024")
+COROUTINE = "mir-opt/inline/inline_coroutine.rs"
+DYN_TRAIT = "mir-opt/inline/dyn_trait.rs"
+ASYNC_NO_PANIC = "mir-opt/coroutine/async_await_no_panic.rs"
 MIR_RUNTIME = {
     **{f"mir-opt/building/custom/{name}.rs": ("skip-filecheck",)
        for name in ("arrays", "composite_return", "enums", "projections", "references")},
@@ -136,6 +139,61 @@ MIR_RUNTIME = {
     "mir-opt/inline/inline_trait_method.rs": ("compile-flags: -Z span_free_formats",),
     "mir-opt/inline/inline_trait_method_2.rs": (
         "compile-flags: -Z span_free_formats -Z mir-opt-level=4 -C debuginfo=full",),
+    COROUTINE: ("compile-flags: -Zinline-mir-hint-threshold=1000 -C debuginfo=full",),
+    DYN_TRAIT: ("compile-flags: -C debuginfo=full",),
+    ASYNC_NO_PANIC: ("edition:2018", "compile-flags: -Zmir-opt-level=0 -Zasync-panic=false",
+                     "needs-unwind"),
+}
+# Compile these files as unchanged libraries and invoke their public APIs.
+# The inline coroutine's own main discards its first resume result.
+CONSUMERS = {
+    COROUTINE: """#![feature(coroutine_trait)]
+extern crate fixture;
+use std::any::Any;
+use std::ops::{Coroutine, CoroutineState};
+use std::pin::pin;
+
+fn main() {
+    for (arg, expected) in [(true, 7), (false, 13)] {
+        // The opaque coroutine does not expose its Yield or Return types.
+        let mut g = pin!(fixture::g());
+        let CoroutineState::Yielded(value) = g.as_mut().resume(arg) else { panic!() };
+        assert_eq!((&value as &dyn Any).downcast_ref::<i32>(), Some(&expected));
+        let CoroutineState::Complete(value) = g.as_mut().resume(!arg) else { panic!() };
+        assert_eq!((&value as &dyn Any).downcast_ref::<bool>(), Some(&!arg));
+    }
+}
+""",
+    DYN_TRAIT: """extern crate fixture;
+use std::cell::Cell;
+use fixture::Cache;
+
+struct Counter(Cell<u32>);
+impl Cache for Counter {
+    type V = usize;
+    fn store_nocache(&self) { self.0.set(self.0.get() + 1); }
+}
+
+fn main() {
+    let c = Counter(Cell::new(0));
+    fixture::mk_cycle(&c);
+    assert_eq!(c.0.get(), 1);
+    fixture::try_execute_query(&c);
+    assert_eq!(c.0.get(), 2);
+}
+""",
+    ASYNC_NO_PANIC: """use std::future::Future;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+fn main() {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut fut = pin!(fixture::b());
+    assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(()));
+    // The pinned -Zasync-panic=false fixture specifies this response.
+    assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+}
+""",
 }
 CASES.extend(MIR_RUNTIME)
 DYNAMIC_DISPATCH = {
@@ -328,6 +386,10 @@ def files(case):
 
 def stage(root, name, sources):
     source = sources["ui/" + name]
+    if name in CONSUMERS:
+        (root / "consumer.rs").write_text(CONSUMERS[name])
+        with (root / "Cargo.toml").open("a") as manifest:
+            manifest.write(f'[lib]\nname="fixture"\npath="ui/{name}"\n')
     checked = len(re.findall(rb"^//@[ \t]*check-run-results$", source, re.M))
     if checked != int(name in CHECKED):
         raise RuntimeError("Unexpected upstream output requirement")

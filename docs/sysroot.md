@@ -260,6 +260,10 @@ The following suites run individually on the pinned source archive.
   It runs ten selected programs from `tests/mir-opt` and compares their
   behavior, including calls through trait objects, async closure shims,
   borrows across await points, async destruction and custom MIR references.
+  It also compiles three unmodified MIR fixtures as libraries. Separate
+  test binaries check the values yielded and returned by a resumed
+  coroutine, calls through a trait object with an associated type, and
+  polling a completed future with `-Zasync-panic=false`.
   These runs check the programs' own assertions and compare both output
   streams. They do not validate MIR snapshots or FileCheck patterns.
 - `--build-pass` compares 184 binary and 12 library builds. Cases include

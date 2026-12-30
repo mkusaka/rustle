@@ -47,6 +47,23 @@ class Discovery(unittest.TestCase):
             files = read(None, [name, "command/command-exec.rs"], suite)
         self.assertEqual(files["ui/" + name], source)
 
+    def test_mir_consumers_use_the_upstream_library(self):
+        suite = runpy.run_path(str(runner["ROOT"] / "tools/rust-ui-options.py"))
+        for name, consumer in suite["CONSUMERS"].items():
+            self.assertIn(name, suite["MIR_RUNTIME"])
+            with tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                manifest = root / "Cargo.toml"
+                manifest.write_text('[[bin]]\npath="consumer.rs"\n')
+                member = "ui/" + name
+                source = root / member
+                source.parent.mkdir(parents=True)
+                source.write_bytes(b"pub fn api() {}")
+                suite["stage"](root, name, {member: source.read_bytes()})
+                self.assertIn(f'[lib]\nname="fixture"\npath="{member}"', manifest.read_text())
+                self.assertEqual((root / "consumer.rs").read_text(), consumer)
+                self.assertEqual(source.read_bytes(), b"pub fn api() {}")
+
     def test_trait_object_dispatch_requires_the_override(self):
         check = runpy.run_path(str(runner["ROOT"] / "tools/rust-ui-options.py"))["check"]
         name = "mir-opt/inline/inline_trait_method.rs"
