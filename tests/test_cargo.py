@@ -85,10 +85,26 @@ class WrapperTests(unittest.TestCase):
                         self.assertEqual(API["option"](expanded, "--config-file"), str(runner))
                     self.assertEqual(tail, ["--", *(["input"] if "input" in command else []), *child])
 
+    def test_cfg_rustflags(self):
+        options = ["--cfg", 'flavor="some value"', "--check-cfg", 'cfg(flavor, values("some value"))']
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "app.toml"
+            file.write_text("[build]\nrustflags=" + json.dumps(options) + "\n")
+            direct = '--config=build.rustflags="--cfg probe --check-cfg=cfg(probe)"'
+            API["check_inline_configs"]([direct])
+            expanded = API["expand_config_files"]([direct, "--config", str(file)], False)
+            self.assertEqual(expanded, [direct, "--config=build.rustflags=" + json.dumps(options)])
+            for bad in (["--cfg"], ["--cfg", "@args"], ["--cfg", "ok", "-Clto"],
+                        ["--cfg=ok", "-Zcodegen-backend=other"], ["--cfg", "x\x1f-Zbad"],
+                        ["--check-cfg", "-Cpanic=abort"], [1]):
+                file.write_text("build.rustflags=" + json.dumps(bad))
+                with self.subTest(bad=bad), self.assertRaises(API["Error"]):
+                    API["expand_config_files"](["--config", str(file)], False)
+
     def test_explicit_hosted_config_still_reaches_cargo(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "extra.toml"
-            config.write_text('[build]\nrustflags=["--cfg", "extra"]\n')
+            config.write_text('[build]\nrustflags=["-C", "debuginfo=1"]\n')
             args = ["--target", TRIPLE, f"--config={config}", "--", "--config=app"]
             def metadata(*args, **kwargs):
                 self.assertIn(f"--config={config}", args)

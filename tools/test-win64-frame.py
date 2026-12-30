@@ -20,7 +20,7 @@ NONVOL = INT[3:4] + INT[5:8] + INT[12:] + XMM[6:]
 
 
 def fixture():
-    src = [SOURCE.decode(), '#[lang = "drop_glue"] unsafe fn drop_glue<T: PointeeSized>(_: &mut T) {}', "#[unsafe(no_mangle)] pub static mut _fltused: i32 = 0;"]
+    src = ["#![feature(repr_simd,abi_vectorcall)]", SOURCE.decode(), '#[lang = "drop_glue"] unsafe fn drop_glue<T: PointeeSized>(_: &mut T) {}', "#[unsafe(no_mangle)] pub static mut _fltused: i32 = 0;"]
     for ty in ("u64", "f64"):
         for count in (0, 5, 12, 18, 28, 30, 64, 300, 480, 508, 600, 1050):
             signature = ",".join(["u64"] * count)
@@ -56,6 +56,12 @@ def fixture():
 )->Mixed {
     sink();Mixed{n0,n1,n2,f0,f1}
 }
+""")
+    for width, feature in ((32, "avx"), (64, "avx512f")):
+        src.append(f"""
+#[repr(simd)] pub struct V{width}([u8;{width}]);
+#[unsafe(no_mangle)] #[target_feature(enable="{feature}")]
+pub unsafe extern "vectorcall" fn enter{width}(x:V{width}, keep:u64) -> u64 {{ keep }}
 """)
     return "\n".join(src).encode()
 
@@ -202,6 +208,43 @@ def check(dll, records, rva, rustle, name, probe):
         raise AssertionError("normal return disagrees with virtual unwind")
 
 
+def check_vector_entry(dll, records, rva):
+    # Check actual linked prologue and epilogue boundaries. The separate
+    # native wide-call test executes the AVX section between these points.
+    [(start, end, info)] = [r for r in records if r[0] == rva]
+    code = dll[start:end]
+    if code[:3] != b"\x48\x81\xec" or code[-8:-5] != b"\x48\x81\xc4" or code[-1] != 0xc3:
+        raise AssertionError("invalid vectorcall stack adjustment")
+    if code[-13] != 0xe8:
+        raise AssertionError("missing inner vectorcall body")
+    body = end - 8 + struct.unpack_from("<i", code, len(code)-12)[0]
+    if not 0 < body < len(dll) or start <= body < end:
+        raise AssertionError("invalid vectorcall body relocation")
+    version, prologue, slots, base, offset, opcode = dll[info:info+6]
+    if (version, prologue, base, offset) != (1, 7, 0, 7):
+        raise AssertionError("invalid vectorcall unwind header")
+    if slots == 1 and opcode & 15 == 2:
+        frame = 8 * (1 + (opcode >> 4))
+    elif slots == 2 and opcode == 1:
+        frame = 8 * struct.unpack_from("<H", dll, info+6)[0]
+    else:
+        raise AssertionError("invalid vectorcall allocation record")
+    if frame >= 4096 or frame % 16 != 8:
+        raise AssertionError("vectorcall frame must be aligned and fit one page")
+    cpu = Uc(UC_ARCH_X86, UC_MODE_64)
+    cpu.mem_map(BASE, 0x200000 - BASE)
+    cpu.mem_write(BASE, bytes(dll))
+    cpu.mem_write(STACK, (SINK + 16).to_bytes(8, "little"))
+    cpu.reg_write(x86.UC_X86_REG_RSP, STACK)
+    cpu.emu_start(BASE + start, BASE + start + 7, count=1)
+    if cpu.reg_read(x86.UC_X86_REG_RSP) + frame != STACK:
+        raise AssertionError("vectorcall prologue disagrees with unwind data")
+    cpu.emu_start(BASE + end - 8, SINK + 16, count=2)
+    if cpu.reg_read(x86.UC_X86_REG_RSP) != STACK + 8 or cpu.reg_read(x86.UC_X86_REG_RIP) != SINK + 16:
+        raise AssertionError("vectorcall epilogue did not restore caller")
+    return slots
+
+
 def probe_helper(target, lld, tmp):
     # Exercise the target-specific symbol and __chkstk calling convention
     # with an independent leaf that reads each page down to RSP - RAX.
@@ -237,6 +280,11 @@ def main(compiler, plugin):
                 symbols = (Path(tmp) / "probe.map").read_text()
                 rvas = re.findall(r"^ \w+:\w+\s+(read_\w+)\s+([0-9a-fA-F]+)\s", symbols, re.M)
                 assert len(rvas) == 33
+                if engine == plugin:
+                    entries = re.findall(r"^ \w+:\w+\s+enter(?:32|64)@@\d+\s+([0-9a-fA-F]+)\s", symbols, re.M)
+                    assert len(entries) == 2
+                    sizes = {check_vector_entry(dll, records, int(addr, 16) - preferred) for addr in entries}
+                    assert sizes == {1, 2}
                 [probe] = re.findall(r"^ \w+:\w+\s+_+chkstk(?:_ms)?\s+([0-9a-fA-F]+)\s", symbols, re.M)
                 probe = int(probe, 16) - preferred
                 for name, addr in rvas:

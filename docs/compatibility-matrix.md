@@ -53,8 +53,11 @@ python3 tools/target-matrix.py "$candidate" "$plugin" --baseline control.json
 The baseline supplies the target list and a digest of the probe source.
 Both commands require every selected header to be classified. Replay
 selects the plugin even for target discovery and fails on any difference.
-Use a trusted baseline from the same compiler revision. The digest checks
-the fixture only and does not identify the compiler or authenticate the file.
+Both offline commands check the rustc commit hash reported by the selected
+backend's compiler. Missing or mismatched revisions fail before object
+generation. Regenerate older reports with `--control-only`. Use a trusted
+source for the baseline. Neither the revision nor the fixture digest
+authenticates the file or identifies local compiler patches.
 
 The survey on nightly-2026-11-13 after the object fixes produced
 113 matching headers, 221 candidate failures and two control failures
@@ -580,10 +583,12 @@ Linux host. AVX-512F is required for the 64-byte cases.
 For Windows `vectorcall`, the probes cover aligned pointers to 32- and
 64-byte vectors after the first six parameter slots, including the slot
 used by a hidden result pointer. Other probes check binary128 lanes
-returned in separate XMM registers. Native Windows `vectorcall` callers
-can send 32-byte arguments in YMM0–5 and 64-byte arguments in ZMM0–5.
-Rustle rejects definitions receiving wide vectors in those registers
-and calls or definitions returning wide vectors in YMM or ZMM registers.
+returned in separate XMM registers. Windows x64 `vectorcall` functions
+can send and receive 32-byte arguments in YMM0–5 and 64-byte arguments
+in ZMM0–5. A COFF entry wrapper copies the incoming vectors into aligned
+storage in its own stack frame and calls the private body. The wrapper
+has PE unwind records. It rejects custom link sections and frames of
+4096 bytes or more. Wide YMM and ZMM returns remain unsupported.
 
 ### Windows x64 frame recovery
 

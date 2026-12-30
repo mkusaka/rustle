@@ -86,13 +86,13 @@ pub(crate) fn wide_body<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Op
     if !rustle_stack_fixes(tcx, abi).2.needed() {
         return None;
     }
-    if tcx.sess.target.is_like_windows {
-        // The outgoing Windows leaf cannot serve as an entry adapter.
-        tcx.dcx().fatal("wide SIMD by-value ABI requires SysV AMD64 for register definitions");
-    }
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hash = DefaultHasher::new();
     tcx.symbol_name(instance).name.hash(&mut hash);
+    if tcx.sess.target.is_like_windows {
+        // The private body has an ordinary 16-byte Windows call frame.
+        return Some(format!("__rustle_winvec_{:016x}", hash.finish()));
+    }
     Some(format!("__rustle_wide_{:016x}", hash.finish()))
 }
 

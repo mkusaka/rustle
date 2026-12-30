@@ -348,6 +348,33 @@ macro_rules! standard_math_tests {
                         assert!((d - expected).abs() <= $tol * expected);
                     }
                 }
+                // The primals overflow here, while both seeded partials
+                // remain finite. Form the independent reference with three factors.
+                for (v, k) in [(extreme, tiny), (-extreme, tiny), (extreme, -tiny)] {
+                    let third = (v.abs() / 3.).exp();
+                    let expected = ((k * third) * third) * third * 0.5;
+                    let signed = if v < 0. { -expected } else { expected };
+                    assert!(expected.is_normal());
+                    for (p, d) in [jsinh(v, k), rsinh(v, k)] {
+                        assert_eq!(p, v.sinh());
+                        assert!((d - expected).abs() <= $tol * expected.abs());
+                    }
+                    for (p, d) in [jcosh(v, k), rcosh(v, k)] {
+                        assert_eq!(p, v.cosh());
+                        assert!((d - signed).abs() <= $tol * signed.abs());
+                    }
+                }
+                for v in [$ty::MAX, -$ty::MAX, 0., -0.] {
+                    for k in [0. as $ty, -0.] {
+                        let signed = if v.is_sign_negative() { -k } else { k };
+                        assert_eq!(jsinh(v, k).1.to_bits(), k.to_bits());
+                        assert_eq!(rsinh(v, k).1.to_bits(), k.to_bits());
+                        assert_eq!(jcosh(v, k).1.to_bits(), signed.to_bits());
+                        assert_eq!(rcosh(v, k).1.to_bits(), signed.to_bits());
+                    }
+                }
+                assert!(jcosh($ty::NEG_INFINITY, 0.).1.is_nan());
+                assert!(rsinh($ty::INFINITY, 0.).1.is_nan());
                 let hi: $ty = if $ty::MAX_EXP == 128 { 252. } else { 2088. };
                 let lo: $ty = if $ty::MAX_EXP == 128 { -174. } else { -1170. };
                 for (v, k) in [(hi, tiny), (lo, $seed)] {
@@ -1692,6 +1719,39 @@ fn main() {
     assert_eq!(rgreatest(black_box(2.), 1., 3.), (2., 3., 0.));
     assert_eq!(rgreatest(black_box(2.), 2., 3.), (2., 0., 3.));
     assert_eq!(rgreatest(black_box(2.), f32::NAN, 3.), (2., 3., 0.));
+    // Exact powers of two give independent answers for the base derivative
+    // k*n*2^(e*(n-1)), even when the coefficient alone is unrepresentable.
+    let p = |e: i32| f64::from_bits(((1023 + e) as u64) << 52);
+    for (x, k, n, expected) in [
+        (f64::MAX, 0.25, 2, f64::MAX / 2.),
+        (-f64::MAX, 0.25, 2, -f64::MAX / 2.),
+        (p(600), p(-500), 3, 3. * p(700)),
+        (p(-600), p(500), 3, 3. * p(-700)),
+        (-p(400), p(500), -2, p(-699)),
+        (p(-600), p(-500), -1, -p(700)),
+        (p(80), p(-500), 16, p(704)),
+        (-p(80), p(500), -16, p(-856)),
+        (p(-540), f64::MAX, 3, 3. * (f64::MAX * p(-540)) * p(-540)),
+        (f64::MAX, -0., 2, -0.),
+        (-f64::MAX, -0., 2, 0.),
+    ] {
+        assert_eq!(dpow_int(black_box(x), k, n).1.to_bits(), expected.to_bits());
+        assert_eq!(dpow_real(black_box(x), k, n as f64).1.to_bits(), expected.to_bits());
+    }
+    let q = |e: i32| f32::from_bits(((127 + e) as u32) << 23);
+    for (x, k, n, expected) in [
+        (f32::MAX, 0.25, 2, f32::MAX / 2.),
+        (q(80), q(-80), 3, 3. * q(80)),
+        (q(-80), q(80), 3, 3. * q(-80)),
+        (-q(60), q(100), -2, q(-79)),
+        (q(-80), q(-80), -1, -q(80)),
+        (f32::MAX, -0., 2, -0.),
+        (-f32::MAX, -0., 2, 0.),
+    ] {
+        assert_eq!(rpow_int(black_box(x), n, k).1.to_bits(), expected.to_bits());
+        assert_eq!(rpow_real(black_box(x), n as f32, k).1.to_bits(), expected.to_bits());
+    }
+    assert_eq!(dpow_real(black_box(0.), 1., 0.5).1, f64::INFINITY);
     assert_eq!(dpow_real(black_box(4.), 2., 0.5), (2., 0.5));
     assert_eq!(dpow_real(black_box(-2.), 2., 3.), (-8., 24.));
     assert_eq!(dpow_real(black_box(0.), 2., 1.), (0., 2.));

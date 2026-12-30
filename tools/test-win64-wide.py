@@ -223,13 +223,19 @@ extern WIN void {engine}_send_{key}(void (*)(void),const void*,const void*,void*
                         "assert(out[0]==101 && out[1]==11 && out[2]==104 && out[3]==88 && out[4]==123);",
                     ])
             tests.append("count += 6; }")
-        # A hand-written receiver checks every direct YMM/ZMM slot. Only
-        # the sending side of this vectorcall shape is implemented here.
+        # Check each wide register with both compiled receivers and
+        # an independent assembly receiver that records all lane bits.
         c.append("_Alignas(64) uint64_t saved_lanes[16];")
         for width, feature in pointer_vectors:
             for index in range(6):
                 key = f"register_{width}_{index}"
+                read = f"read_V{width}_vectorcall_{index}"
+                params = "".join(f"a{i}:u64," for i in range(index))
                 src.append(f"""
+#[unsafe(no_mangle)] #[target_feature(enable="{feature}")]
+pub unsafe extern "vectorcall" fn {read}({params}x:V{width}) -> u64 {{
+    unsafe {{ (*(&raw const x as *const Last{width})).tail }}
+}}
 #[unsafe(no_mangle)] #[target_feature(enable="{feature}")]
 pub unsafe extern "C" fn send_{key}(
     sink:unsafe extern "vectorcall" fn({"u64,"*index}V{width})->u64, src:*const V{width}
@@ -250,10 +256,20 @@ pub unsafe extern "C" fn send_{key}(
                         f"assert({engine}_send_{key}(check_{key},data)==data[{width//8-1}]);",
                         f"assert(!memcmp(saved_lanes,data,{width}));",
                     ])
-                tests.append("count += 2; }")
+                    c.append(f"extern void {engine}_{read}(void);")
+                    for receiver in ("llvm", "rustle"):
+                        tests.append(f"assert({engine}_send_{key}({receiver}_{read},data)==data[{width//8-1}]);")
+                tests.append("count += 6; }")
         # The hidden return pointer shifts the two vectors to positions
         # four and five. A public scalar argument follows on the stack.
         src.append("""
+#[unsafe(no_mangle)] #[target_feature(enable="avx512f")]
+pub unsafe extern "vectorcall" fn read_pair_vectorcall_3(
+    a:u64,b:f64,c:u64,x:V32,y:V64,z:u64
+) -> Triple { unsafe { Triple {
+    x:(*(&raw const x as *const Last32)).tail,
+    y:(*(&raw const y as *const Last64)).tail, z,
+} } }
 #[unsafe(no_mangle)] #[target_feature(enable="avx512f")]
 pub unsafe extern "C" fn send_register_mix(
     sink:unsafe extern "vectorcall" fn(u64,f64,u64,V32,V64,u64)->Triple,
@@ -280,7 +296,11 @@ __asm__(".pushsection .text\ncheck_register_mix:\n"
                 "assert(out[0]==101 && out[1]==42 && out[2]==123);",
                 "assert(!memcmp(saved_lanes,other,32) && !memcmp(saved_lanes+8,data,64));",
             ])
-        tests.append("count += 2; }")
+            c.append(f"extern void {engine}_read_pair_vectorcall_3(void);")
+            for receiver in ("llvm", "rustle"):
+                tests.append(f"{engine}_send_register_mix({receiver}_read_pair_vectorcall_3,other,data,out);")
+                tests.append("assert(out[0]==104 && out[1]==88 && out[2]==123);")
+        tests.append("count += 6; }")
     # Vectors of 128-bit integers become independent words and a hidden
     # result pointer. Check both register and stack arguments, and compare
     # only logical lanes, since three-lane vectors have trailing padding.
@@ -348,7 +368,7 @@ def assembly(engine, code, copies):
             width = 32 if ty in ("I2", "F2", "V32") else 64
             if ty in ("mixed", "odd"):
                 width = 32 + 64 + 8 + 8
-            elif ty in ("sret", "both", "shift"):
+            elif ty in ("sret", "both", "shift", "pair"):
                 width = 32 + 64 + 8
             if int(suffix) != width + 8 * int(position):
                 raise AssertionError("wrong vectorcall symbol decoration")
@@ -367,8 +387,7 @@ def check_guards(compiler, plugin, target):
     for abi, element, count, signature in (
         ("C", "u8", 32, "(x:*const V) -> V { unsafe { *x } }"),
         ("vectorcall", "u8", 32, "(x:*const V) -> V { unsafe { *x } }"),
-        ("vectorcall", "u8", 32, "(x:V) {}"),
-        ("vectorcall", "u8", 32, "(a:u64,b:u64,c:u64,d:u64,e:u64,x:V) {}"),
+        ("vectorcall", "u8", 32, "(x:V," + "_:u64," * 504 + ") {}"),
     ):
         feature = "avx"
         source = f"""#![feature(repr_simd,abi_vectorcall,f128)]
@@ -385,7 +404,8 @@ pub unsafe extern "{abi}" fn read_guard{signature}
                            cwd=directory, timeout=60, check=True)
             result = subprocess.run([*cmd, "-Zcodegen-backend=" + plugin], input=source,
                                     text=True, cwd=directory, capture_output=True, timeout=60)
-            error = "wide SIMD by-value ABI requires"
+            error = ("Windows vectorcall entry requires a stack probe" if signature.startswith("(x:V,")
+                     else "wide SIMD by-value ABI requires")
             if not result.returncode or error not in result.stderr:
                 raise AssertionError((abi, element, signature))
 

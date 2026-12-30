@@ -316,6 +316,12 @@ The launcher resolves these paths before applying Rustle cache isolation.
 For terminal output, use `term.color`, `term.quiet`, `term.verbose`,
 `term.progress.when` and `term.progress.width`.
 
+For conditional compilation, `--config` accepts `build.rustflags` containing
+only `--cfg` and `--check-cfg` options. For example, use
+`cargo rustle test --config 'build.rustflags=["--cfg","probe","--check-cfg=cfg(probe)"]'`.
+Use a TOML array when a single argument contains spaces. Cargo merges the
+settings and applies its usual environment and target-specific precedence.
+
 Other supported keys are `build.jobs`, `build.incremental`, `build.target-dir`, `build.build-dir`, `net.offline`, `net.retry`
 and `profile.<name>.<field>`, where the field is `opt-level`, `codegen-units`,
 `debug`, `debug-assertions`, `overflow-checks`, `strip`, `split-debuginfo`, `inherits`,
@@ -658,7 +664,8 @@ It also supports `hypot`, `atan2`, `atan`, `asin`, `acos`, `asinh`, `acosh`,
 `f64` when they lower to the standard library's C math declarations. User-defined
 foreign declarations with the same names remain unsupported. The derivatives of
 `tanh` and `exp_m1` use the input to preserve gradients when the result rounds
-to 1 or −1. For extreme `exp`, `exp2` and `exp_m1` inputs, the backend
+to 1 or −1. For extreme `exp`, `exp2`, `exp_m1`, `sinh` and `cosh` inputs,
+the backend
 applies four quarter powers to the seed so an overflowing or underflowing
 exponential does not discard a representable derivative. For finite inputs, `hypot` and `atan2` scale both coordinates before
 squaring them to avoid intermediate overflow or underflow. At the origin their
@@ -666,6 +673,10 @@ partials are undefined and yield NaN.
 `min` and `max` route the derivative to the chosen input. Equal values
 select the second argument. A single NaN selects the other argument.
 For `x.powf(n)` the base derivative uses `n * x.powf(n - 1)`.
+For integral exponents from −16 through 16, `powi` and `powf` apply the
+base factors directly to the seed if the ordinary coefficient is zero,
+subnormal or infinite. This preserves finite gradients for large or tiny
+inputs. The primal and the derivative with respect to the exponent are unchanged.
 When the preceding integral exponent is outside the exact range of the
 float, the implementation uses the primal divided by the nonzero base to
 preserve parity. The exponent derivative uses `x.powf(n) * x.ln()`

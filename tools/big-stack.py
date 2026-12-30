@@ -46,7 +46,14 @@ replace(aot, "let wide = crate::abi::wide_body(tcx, instance);",
         "let wide = rustle_entries.get(&instance);")
 replace(aot, "let symbol = wide.as_deref().unwrap_or_else(",
         "let symbol = wide.map(|entry| entry.body.as_str()).unwrap_or_else(")
-replace(aot, "if let Some(body) = wide {", "if let Some(entry) = wide {")
+replace(aot, "if let Some(body) = wide {", """if let Some(entry) = wide
+                    && entry.body.starts_with("__rustle_winvec_")
+                {
+                    let linkage = crate::linkage::get_clif_linkage(
+                        mono_item, item_data.linkage, item_data.visibility, tcx.is_compiler_builtins(LOCAL_CRATE)
+                    );
+                    crate::abi::win64_vector_entry(tcx, instance, entry, linkage, &mut module.module);
+                } else if let Some(entry) = wide {""")
 for pad in ("entry_pad.take()", "untraced"):
     replace(aot, f"crate::abi::wide_entry(tcx, instance, &body, linkage, {pad})",
             f"crate::abi::wide_entry(tcx, instance, entry, linkage, {pad})")
@@ -320,3 +327,18 @@ replace(abi, anchor, anchor + """
     if let Some((param, _, _)) = rustle_big_byval(tcx, fn_abi) {
         params[param] = AbiParam::new(types::I64);
     }""")
+
+# COFF register arguments need stable private storage across the body call.
+with abi.open("a") as out:
+    out.write("\n" + Path(__file__).with_name("win64-entry.rs").read_text())
+with (src / "unwind_module.rs").open("a") as out:
+    out.write("""
+impl UnwindModule<ObjectModule> {
+    pub(crate) fn define_win64_entry(
+        &mut self, public: FuncId, code: &[u8], reloc: ModuleReloc, frame: u32, align: u64,
+    ) {
+        self.module.define_function_bytes(public, align, code, &[reloc]).unwrap();
+        self.unwind_context.add_win64_entry(public, code.len() as u32, frame);
+    }
+}
+""")
