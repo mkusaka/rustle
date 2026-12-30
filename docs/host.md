@@ -519,6 +519,24 @@ done
 Expect 19 passing and five ignored cases per compiler. The eight x86 SIMD
 tests ignored in the x86-64 ppv-lite86 run are absent on these three targets.
 
+### Shell words and Rust symbols on AArch64 and RV64
+
+Compare eight tests for shell word parsing and quoting with 62 tests
+for Rust symbol demangling. The runner checks the names and outcomes
+against the pinned compiler for each package separately. Populate the
+Cargo cache first, including the optional workspace dependency listed
+in the published demangler lockfile.
+
+```bash
+cargo +nightly-2026-11-13 info shlex@2.0.1
+cargo +nightly-2026-11-13 info rustc-demangle@0.1.28
+cargo +nightly-2026-11-13 info rustc-std-workspace-core@1.0.1
+for arch in aarch64 riscv64; do
+  python3 tools/test-cross-crates.py "$RUSTLE_CLIF_BACKEND" "$arch" \
+    --package shlex-2.0.1 --package rustc-demangle-0.1.28
+done
+```
+
 ### String similarity on AArch64, RV64 and x86-64
 
 Compare all 107 tests and doctests in `strsim` 0.11.1, including Unicode

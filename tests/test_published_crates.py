@@ -38,7 +38,8 @@ class PublishedCrates(unittest.TestCase):
                 self.assertEqual(RUNNER["counts"]("libc-0.2.192", arch), (17, 5))
 
     def test_optional_cross_and_host_suites(self):
-        for name, count in (("num-traits-0.2.19", 67), ("strsim-0.11.1", 107)):
+        for name, count in (("num-traits-0.2.19", 67), ("strsim-0.11.1", 107),
+                            ("shlex-2.0.1", 8), ("rustc-demangle-0.1.28", 62)):
             rows = [(f"case_{n}", "ok") for n in range(count)]
             for arch in ("x86_64", "aarch64", "riscv64"):
                 RUNNER["validate"](name, rows, arch)

@@ -590,7 +590,11 @@ allowing an unnamed argument. Nested bfloat16 records are rejected.
 Another 130 calls forward vectors and records through Rust.
 The C receiver reads both a clone of the Rust `VaList` and the original
 because Rust's `VaArgSafe` excludes these types. Unnamed bfloat16 records
-remain unsupported.
+remain unsupported. In a GNU/Linux call with one named integer followed
+by a record of two bfloat16 fields, GCC 14.2 packed both fields into
+`w1`. The pinned Rust LLVM backend used the low 16 bits of `v0` and
+`v1`. A GNU C receiver using `va_arg` consequently read the wrong
+record and subsequent scalar values.
 
 Run `tools/test-aarch64-va-gnu.py` with
 `--target aarch64-unknown-linux-musl` to link the C receiver against
@@ -1250,9 +1254,16 @@ Wrapping the vector in a single-field `repr(C)` struct uses XMM on both
 sides. [The GCC probe](../tools/ffi-varargs/vector.rs) exercises both
 forms, including a named argument before the variadic arguments.
 
-On x86-64 Linux, `tools/test-big-simd-interop.py` links separate caller
-and callee objects in both directions at O0 and O3. These tests cover
-specific vector shapes and calling conventions.
+On GNU/Linux, `tools/test-big-simd-interop.py` links separate caller
+and callee objects in both directions at O0 and O3. The default target
+is x86-64. Cross runs need the corresponding GNU linker, target standard
+library and QEMU user emulator.
+
+```bash
+for target in aarch64-unknown-linux-gnu riscv64gc-unknown-linux-gnu; do
+  python3 tools/test-big-simd-interop.py "$root/bin/rustc" "$plugin" --target "$target"
+done
+```
 
 On x86-64 Linux with AVX, GCC, Unicorn and the pinned llvm-tools, run
 `python3 tools/test-win64-wide.py "$root/bin/rustc" --llvm-control`

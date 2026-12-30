@@ -1870,17 +1870,17 @@ def workspace_platforms(action, flags, env, metadata, targets):
         return []
 
     groups, complex_selection, glob, _ = selection_options(flags)
-    # Cargo uniquely names each workspace member. Match version components,
-    # leaving partial pre-release and build versions to Cargo.
+    # Cargo permits omitting build metadata but requires an exact pre-release tag.
     if complex_selection and not glob:
         names = {}
         for package in metadata["packages"]:
             name = package["name"]
             names[package["id"]] = name
             if version := package.get("version"):
-                versions = [version]
-                if "-" not in version and "+" not in version:
-                    versions.extend((version.split(".")[0], version.rsplit(".", 1)[0]))
+                release = version.partition("+")[0]
+                versions = {version, release}
+                if "-" not in release:
+                    versions.update((release.split(".")[0], release.rsplit(".", 1)[0]))
                 for spec in versions:
                     names[f"{name}@{spec}"] = names[f"{name}:{spec}"] = name
         for key in ("--package", "--exclude"):

@@ -366,8 +366,9 @@ A workspace can build a host tool and an ARM64 binary in one invocation.
 For target selection, Rustle matches member names, versions and exact
 IDs from `cargo pkgid` against Cargo metadata without dependencies.
 For a member at version `0.1.0`, `-p guest@0`, `-p guest@0.1` and
-`-p guest@0.1.0` all match. Use the full version when it includes a
-pre-release tag or build metadata. Globs and other complex
+`-p guest@0.1.0` all match. A pre-release requires its full tag, as in
+`-p guest@0.1.0-beta.2`. A build suffix such as `+build.1` is optional.
+Globs and other complex
 specifications use Cargo's unstable unit graph when per-package target
 selection is active.
 

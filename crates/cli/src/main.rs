@@ -589,12 +589,15 @@ fn package_list(arg: &str) -> bool {
         })
 }
 
-// Cargo uniquely names each workspace member. Match complete version
-// components, leaving partial pre-release and build versions to Cargo.
+// Cargo permits omitting build metadata but requires an exact pre-release tag.
 fn member_version(actual: &str, spec: &str) -> bool {
+    let release = actual
+        .split_once('+')
+        .map_or(actual, |(version, _)| version);
     actual == spec
-        || (!actual.contains(['-', '+'])
-            && actual
+        || release == spec
+        || (!release.contains('-')
+            && release
                 .strip_prefix(spec)
                 .is_some_and(|suffix| suffix.starts_with('.')))
 }
@@ -3281,7 +3284,12 @@ mod tests {
             assert!(!super::member_version("1.23.4", spec));
         }
         assert!(!super::member_version("1.23.4-beta", "1.23"));
-        assert!(!super::member_version("1.23.4+build", "1"));
+        for spec in ["1", "1.23", "1.23.4", "1.23.4+build"] {
+            assert!(super::member_version("1.23.4+build", spec));
+        }
+        assert!(!super::member_version("1.23.4+build", "1.23.4+other"));
+        assert!(super::member_version("1.23.4-beta.5+build", "1.23.4-beta.5"));
+        assert!(!super::member_version("1.23.4-beta.5+build", "1.23.4-beta"));
         assert!(super::member_version("1.23.4-beta", "1.23.4-beta"));
     }
 

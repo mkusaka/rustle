@@ -35,6 +35,10 @@ NON_X86_COUNTS = {
 }
 # Longer builds require an explicit --package.
 OPTIONAL = {
+    "shlex-2.0.1": (
+        "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba", 8, 0),
+    "rustc-demangle-0.1.28": (
+        "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb", 62, 0),
     "strsim-0.11.1": (
         "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f", 107, 0),
     "num-traits-0.2.19": (
@@ -47,7 +51,8 @@ CASES = {**{name: (*data, 0) for name, data in PACKAGES.items()}, **HOST_PACKAGE
 
 def counts(name, arch):
     if arch in ("aarch64", "riscv64") and name in (
-            "num-traits-0.2.19", "strsim-0.11.1", "wasmtime-internal-core-50.0.0"):
+            "shlex-2.0.1", "rustc-demangle-0.1.28", "num-traits-0.2.19",
+            "strsim-0.11.1", "wasmtime-internal-core-50.0.0"):
         return CASES[name][1:]
     if arch == "x86_64" or name in PACKAGES:
         return CASES[name][1:]
