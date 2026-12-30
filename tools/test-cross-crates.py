@@ -18,6 +18,29 @@ PACKAGES = {
     "heck-0.5.0": ("2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea", 127),
 }
 
+# These test and ignore counts were checked on x86-64 Linux only.
+HOST_PACKAGES = {
+    "same-file-1.0.6": ("93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502", 16, 0),
+    "walkdir-2.5.0": ("29790946404f91d9c5d06f9874efddea1dc06c5efe94541a7d6863108e3a5e4b", 68, 0),
+    "cpufeatures-0.2.17": ("59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280", 3, 0),
+    "ppv-lite86-0.2.21": ("85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9", 2, 8),
+    "libc-0.2.192": ("8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308", 17, 5),
+}
+HOST_SUITE = ("version_check-0.9.5", *HOST_PACKAGES)
+# Longer builds require an explicit --package.
+OPTIONAL = {
+    "wasmtime-internal-core-50.0.0": (
+        "83d4ac46034b149aed44335595402503094a04e3b70d0cff8c169d83437318b8", 104, 2),
+}
+CASES = {**{name: (*data, 0) for name, data in PACKAGES.items()}, **HOST_PACKAGES, **OPTIONAL}
+
+
+def validate(name, rows):
+    _, passed, ignored = CASES[name]
+    if (len(rows) != passed + ignored or library["expected_count"](rows, "ok") != passed
+            or library["expected_count"](rows, "ignored") != ignored):
+        raise RuntimeError(f"Unexpected test results for {name}")
+
 
 def snapshot(root):
     return {file.relative_to(root): hashlib.sha256(file.read_bytes()).digest()
@@ -25,7 +48,7 @@ def snapshot(root):
 
 
 def compare(name, arch, plugin, cli, backend):
-    checksum, count = PACKAGES[name]
+    checksum, count, ignored = CASES[name]
     cache = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "registry/cache"
     archive = next((p for p in cache.glob(f"*/{name}.crate")
                     if hashlib.sha256(p.read_bytes()).hexdigest() == checksum), None)
@@ -41,13 +64,15 @@ def compare(name, arch, plugin, cli, backend):
         env.setdefault("CARGO_TARGET_" + target.upper().replace("-", "_") + "_RUNNER",
                        f"qemu-{arch} -L /usr/{arch}-linux-gnu")
     reference = None
+    reference_lock = None
     for engine in ("llvm", "rustle"):
         with tempfile.TemporaryDirectory() as tmp:
             with tarfile.open(archive) as source:
                 source.extractall(tmp, filter="data")
             root = Path(tmp) / name
             before = snapshot(root)
-            child = dict(env, CARGO_TARGET_DIR=str(Path(tmp) / "target"))
+            target_dir = str(Path(tmp) / "target")
+            child = dict(env, CARGO_TARGET_DIR=target_dir, CARGO_BUILD_BUILD_DIR=target_dir)
             args = ["test", "--offline", "--target", target]
             if Path("Cargo.lock") in before:
                 args.append("--locked")
@@ -66,30 +91,43 @@ def compare(name, arch, plugin, cli, backend):
                 raise RuntimeError(f"{engine} {target} {name} failed with status {result.returncode}")
             after = snapshot(root)
             if Path("Cargo.lock") not in before:
-                after.pop(Path("Cargo.lock"), None)
+                lock = after.pop(Path("Cargo.lock"), None)
+                if not lock or (engine == "rustle" and lock != reference_lock):
+                    raise RuntimeError(f"Missing or differing generated lockfiles for {name}")
+                reference_lock = lock
             if before != after:
                 raise RuntimeError(f"{engine} modified the published package")
             rows = library["outcomes"](result.stdout)
-            if len(rows) != count or any(status != "ok" for _, status in rows):
-                raise RuntimeError(f"Unexpected test results for {name}")
+            validate(name, rows)
             if engine == "llvm":
                 reference = rows
             else:
                 items = audit(result.stderr.splitlines())
                 if rows != reference:
                     raise RuntimeError(f"Test names or outcomes differ for {name}")
-                print(f"{target} {name}: {count} passed, {items} Cranelift items", flush=True)
+                skipped = f", {ignored} ignored" if ignored else ""
+                print(f"{target} {name}: {count} passed{skipped}, {items} Cranelift items", flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plugin", type=Path)
     parser.add_argument("arch", choices=["x86_64", "aarch64", "riscv64", "s390x"])
-    parser.add_argument("--package", choices=PACKAGES, action="append")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--package", choices=CASES, action="append")
+    group.add_argument("--host-suite", action="store_true", help="six pinned x86_64 Linux test suites")
     parser.add_argument("--cli", type=Path, default=TOOLS.parent / "crates/cli/target/debug/cargo-rustle")
     parser.add_argument("--backend", type=Path,
                         default=TOOLS.parent / "crates/backend/target/debug/librustc_codegen_rustle.so")
     opts = parser.parse_args()
-    for name in opts.package or PACKAGES:
-        compare(name, opts.arch, opts.plugin.resolve(strict=True),
-                opts.cli.resolve(strict=True), opts.backend.resolve(strict=True))
+    selected = HOST_SUITE if opts.host_suite else opts.package or PACKAGES
+    if opts.arch != "x86_64" and any(name not in PACKAGES for name in selected):
+        parser.error("host suite packages require x86_64")
+    for name in selected:
+        try:
+            compare(name, opts.arch, opts.plugin.resolve(strict=True),
+                    opts.cli.resolve(strict=True), opts.backend.resolve(strict=True))
+        except RuntimeError as error:
+            raise SystemExit(str(error)) from None
+        except (OSError, subprocess.SubprocessError, tarfile.TarError, ValueError):
+            raise SystemExit(f"Could not complete {name}. Check the pinned toolchain, artifacts and cache.") from None

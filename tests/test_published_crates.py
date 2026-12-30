@@ -1,0 +1,34 @@
+"""Check published suite selection and result accounting without compiling crates."""
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import unittest
+
+
+TOOL = Path(__file__).resolve().parents[1] / "tools/test-cross-crates.py"
+RUNNER = runpy.run_path(str(TOOL))
+
+
+class PublishedCrates(unittest.TestCase):
+    def test_host_totals(self):
+        cases = [RUNNER["CASES"][name] for name in RUNNER["HOST_SUITE"]]
+        self.assertEqual(sum(count for _, count, _ in cases), 142)
+        self.assertEqual(sum(count for _, _, count in cases), 13)
+        self.assertTrue(set(RUNNER["OPTIONAL"]).isdisjoint(RUNNER["HOST_SUITE"]))
+
+    def test_ignore_count_is_checked(self):
+        rows = [("pass", "ok")] * 2 + [("skipped", "ignored")] * 8
+        validate = RUNNER["validate"]
+        validate("ppv-lite86-0.2.21", rows)
+        for status in ("ok", "FAILED"):
+            with self.assertRaises(RuntimeError):
+                validate("ppv-lite86-0.2.21", [*rows[:-1], ("skipped", status)])
+
+    def test_bad_suite_selection_before_build(self):
+        for args in (["aarch64", "--host-suite"], ["s390x", "--package", "libc-0.2.192"],
+                     ["x86_64", "--host-suite", "--package", "cfg-if-1.0.5"]):
+            result = subprocess.run([sys.executable, TOOL, "missing", *args],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertNotIn("Traceback", result.stderr)

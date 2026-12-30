@@ -495,6 +495,38 @@ crate, Cargo generates one in the temporary copy.
 Use `--package cfg-if-1.0.5` for a shorter run. The Rustle invocation
 requires Cranelift-only traces and uses prebuilt standard libraries.
 
+### Additional x86-64 Linux coverage
+
+With the pinned nightly, debug CLI, Rustle backend and Cranelift plugin,
+cache these published crates and their dependencies, then run the offline
+comparison. The suite includes build scripts, filesystem traversal, CPU
+detection, child compiler queries and doctests.
+
+```bash
+for crate in version_check@0.9.5 same-file@1.0.6 walkdir@2.5.0 cpufeatures@0.2.17 ppv-lite86@0.2.21 libc@0.2.192; do
+  cargo +nightly-2026-11-13 info "$crate"
+done
+python3 tools/test-cross-crates.py "$RUSTLE_CLIF_BACKEND" x86_64 --host-suite
+```
+
+The info commands cache just the root archives. For missing dependencies,
+run `cargo +nightly-2026-11-13 fetch --target x86_64-unknown-linux-gnu` in
+a temporary unpacked copy of the relevant crate. For packages without a
+published lockfile, the runner resolves from the local index and checks
+that both runs generated identical lockfiles.
+
+Expect 142 passing and 13 ignored cases per compiler. The runner compares
+ignored names as well as passing names. For a longer error-handling suite,
+cache `wasmtime-internal-core@50.0.0` and its dependencies, then use
+`--package wasmtime-internal-core-50.0.0` instead of `--host-suite` for
+104 passing and two ignored cases.
+
+Two releases fail on the stock pinned nightly. The reentrant initialization
+test in once_cell 1.21.4 looks for a sibling examples directory under
+Cargo's previous layout. A doctest in wasmtime-internal-core 48.0.0 asserts
+an older integer conversion error message. The suite omits those releases
+and runs the included packages without test filters.
+
 ## Compare selected rust-src tests under QEMU
 
 After building the Rustle CLI and backend with `tools/test-cross-cli.sh`,
