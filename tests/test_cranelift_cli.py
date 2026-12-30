@@ -149,6 +149,32 @@ class WorkspaceSelection(unittest.TestCase):
             data["packages"][0]["version"] = "1.23.4-beta.5+build.1"
             self.assertEqual(platforms("-p", "guest@1.23.4-beta.5"), [target])
 
+    def test_workspace_platform_feature_gates(self):
+        platforms = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["workspace_platforms"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "Cargo.toml"
+            path.write_text("cargo-features=['per-package-target']\n[package]\nname='board'\n"
+                            "forced-target='wasm32-unknown-unknown'\n")
+            board = dict(id="b", name="board", dependencies=[], manifest_path=str(path),
+                         features={"full": ["boot"], "boot": []},
+                         targets=[{"kind": ["custom-build"], "name": "build-script-build"},
+                                  {"kind": ["bin"], "name": "board", "required-features": ["boot"]}])
+            guest = dict(id="g", name="guest", dependencies=[], targets=[dict(kind=["bin"], name="demo")])
+            target = "aarch64-unknown-linux-gnu"
+            both = [target, "wasm32-unknown-unknown"]
+
+            def selected(*args):
+                return platforms("check", ["--workspace", *args], {}, {"packages": [guest, board]}, [target])
+
+            for flags in ([], ["--all-targets"], ["--bins"], ["--tests"]):
+                self.assertEqual(selected(*flags), [target])
+                self.assertEqual(selected(*flags, "--features=board/full"), both)
+            board["features"]["default"] = ["full"]
+            self.assertEqual(selected("--bins"), both)
+            self.assertEqual(selected("--bins", "--no-default-features"), [target])
+            guest["dependencies"].append(dict(name="board", features=["full"]))
+            self.assertEqual(selected("--bins", "--no-default-features"), both)
+
     def test_read_only_workspace_target_probe(self):
         cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
         flags = ("- --crate-name ___ --print=file-names --target wasm32-unknown-unknown "
@@ -4216,6 +4242,29 @@ panic="immediate-abort"
             ambiguous = self.invoke("run", RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1",
                                     RUSTLE_PYTHON=item, ok=False)
             self.assertTrue("could not determine which binary" in ambiguous.stderr)
+
+    def test_inactive_workspace_entry(self):
+        self.require_clif()
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[workspace]\nmembers=["board"]\n')
+        board = self.root / "board"
+        board.mkdir()
+        (board / "main.rs").write_text("#![no_main]")
+        (board / "Cargo.toml").write_text(
+            '[package]\nname="board"\nversion="0.1.0"\nedition="2021"\n'
+            '[features]\nflash=[]\nfull=["flash"]\n'
+            '[[bin]]\nname="fw"\npath="main.rs"\nrequired-features=["flash"]\n')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_ENGINE="auto", RUSTLE_CLIF_ONLY="1", RUSTLE_PYTHON=item)
+                for flags in ([], ["--bins"], ["--all-targets"]):
+                    self.invoke("build", "--workspace", *flags, "--config",
+                                'unstable.allow-features=["panic-abort-tests"]', **env)
+                disabled = self.invoke("build", "--workspace", "--bin=*", "--config",
+                                       "unstable.allow-features=[]", ok=False, **env)
+                self.assertIn("requires the features", disabled.stderr)
+                rejected = self.invoke("build", "--workspace", "-Fboard/full", ok=False, **env)
+                self.assertIn("cannot produce a Rustle entry binary", rejected.stderr)
 
     def test_duplicate_workspace_run_targets(self):
         self.require_clif()

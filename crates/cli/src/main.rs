@@ -509,6 +509,14 @@ fn short_value(arg: &str, key: char) -> Option<&str> {
         .strip_prefix(key)
 }
 
+fn independent_members(members: &[serde_json::Value]) -> bool {
+    members.iter().all(|p| {
+        p["dependencies"]
+            .as_array()
+            .is_some_and(|deps| deps.is_empty())
+    })
+}
+
 // Metadata without dependency resolution still lists disabled binaries.
 // Only count a gated binary as evidence of a bare default build if its
 // requirements are known to be active. Cargo still resolves the graph.
@@ -918,6 +926,10 @@ fn workspace_platforms(
     let tests = tests || default_test;
     let benches = benches || default_bench;
     let all_examples = all_examples || default_test;
+    // With no dependency edges, Cargo cannot unify features through
+    // another package. Keep that resolution with Cargo in other workspaces.
+    let local_features =
+        matches!(action, "build" | "check" | "test" | "bench") && independent_members(members);
     let mut count = 0;
     for package in members {
         let name = package["name"]
@@ -945,10 +957,14 @@ fn workspace_platforms(
         } else {
             None
         };
-        if restrict
+        if (restrict || local_features)
             && let Some(targets) = package["targets"].as_array()
             && !targets.iter().any(|t| {
-                if (tests && t["test"] != false)
+                if t["kind"][0] == "custom-build"
+                    || (local_features && !enabled_bin(flags, package, t)) {
+                    return false;
+                }
+                if !restrict || (tests && t["test"] != false)
                     || (default_test && t["doctest"] != false)
                     // Explicit --doc also includes doctest=false libraries.
                     || (doctests && t["kind"].as_array().is_none_or(|kinds|
@@ -966,7 +982,6 @@ fn workspace_platforms(
                     Some("bench") if benches => return false,
                     Some("test") => &options.tests,
                     Some("bench") => &options.benches,
-                    Some("custom-build") => return false,
                     _ => return lib,
                 };
                 names.iter().any(|spec| {
@@ -1356,6 +1371,9 @@ fn classify_bare(
             .iter()
             .any(|spec| name_match(spec, name) != Some(false))
     };
+    // Keep disabled candidates for run's ambiguity check. They cannot
+    // supply CARGO_BIN_EXE_* in an independent workspace build.
+    let local_features = !running && !scan_all && independent_members(members);
     let possible = || {
         members.iter().filter(|p| scan_all || selected(p)).any(|p| {
             let targets = p["targets"]
@@ -1369,6 +1387,7 @@ fn classify_bare(
             } else {
                 None
             };
+            let active = |t: &serde_json::Value| !local_features || enabled_bin(flags, p, t);
             let needs_bins = scan_all
                 || harnesses
                     && targets.iter().any(|t| {
@@ -1377,9 +1396,10 @@ fn classify_bare(
                             Some("bench") => !bench_defaults && matches(t, &benches),
                             _ => return false,
                         };
-                        named
-                            || (test_defaults && t["test"] != false)
-                            || (bench_defaults && bench_enabled(t, data.as_ref()))
+                        active(t)
+                            && (named
+                                || (test_defaults && t["test"] != false)
+                                || (bench_defaults && bench_enabled(t, data.as_ref())))
                     });
             targets.iter().any(|target| {
                 let candidate = match target["kind"][0].as_str() {
@@ -1397,7 +1417,7 @@ fn classify_bare(
                     },
                     _ => false,
                 };
-                candidate && bare_executable(target, false)
+                candidate && active(target) && bare_executable(target, false)
             })
         })
     };
@@ -1439,7 +1459,7 @@ fn classify_bare(
     };
     // Workspace-wide unification can include an unselected member's
     // dependency features even when Cargo builds just one package.
-    let multiple = data["packages"].as_array().is_some_and(|p| p.len() > 1);
+    let multiple = !local_features && data["packages"].as_array().is_some_and(|p| p.len() > 1);
     let mut roots = None;
     let mut found = false;
     let mut run_seen = false;
