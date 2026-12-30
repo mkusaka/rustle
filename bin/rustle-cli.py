@@ -1962,7 +1962,7 @@ def workspace_platforms(action, flags, env, metadata, targets):
     if not overrides:
         return []
 
-    groups, complex_selection, _, _ = member_options(flags, metadata)
+    groups, complex_selection, _, _ = member_options(flags, metadata, platforms=True)
     workspace = bool({"--workspace", "--all"} & set(flags))
     # Within a single package, target globs cannot change its platform.
     packages = groups["--package"]
@@ -2057,7 +2057,7 @@ def selection_options(flags, harness=None):
     return groups, complex_selection, glob, harness
 
 
-def member_options(flags, metadata, harness=None):
+def member_options(flags, metadata, harness=None, *, platforms=False):
     groups, complex_selection, glob, harness = selection_options(flags, harness)
     # Cargo permits omitting build metadata but requires an exact pre-release tag.
     if complex_selection:
@@ -2074,6 +2074,13 @@ def member_options(flags, metadata, harness=None):
                 for spec in versions:
                     names[f"{name}@{spec}"] = names[f"{name}:{spec}"] = name
         for key in ("--package", "--exclude"):
+            if platforms and glob:
+                # A pattern matching one member has that member's target.
+                # Cargo still receives the original pattern for diagnostics.
+                for spec in groups[key]:
+                    matches = [p["name"] for p in metadata["packages"] if name_match(spec, p["name"])]
+                    if len(matches) == 1:
+                        names[spec] = matches[0]
             groups[key] = {names.get(value, value) for value in groups[key]}
         # Leave unmatched versions for Cargo's own package diagnostics.
         complex_selection = any(selector_needs_graph(value, metadata["packages"])

@@ -134,7 +134,12 @@ TOML
                 --config 'unstable.allow-features=["per-package-target"]'
         test ! -s graphs
         REAL_CARGO="${CARGO:-cargo}" GRAPH_LOG="$PWD/graphs" CARGO="$PWD/unpaired/cargo" \
-            RUSTUP_TOOLCHAIN_SOURCE=environment "$cli" rustle check --offline -p 'gue*'
+            RUSTUP_TOOLCHAIN_SOURCE=environment "$cli" rustle check --offline -p 'gue*' \
+                --config 'unstable.allow-features=["per-package-target"]'
+        test ! -s graphs
+        # A binary pattern across multiple members can narrow the platform set.
+        REAL_CARGO="${CARGO:-cargo}" GRAPH_LOG="$PWD/graphs" CARGO="$PWD/unpaired/cargo" \
+            RUSTUP_TOOLCHAIN_SOURCE=environment "$cli" rustle check --offline --workspace --bin 'gue*'
         test "$(wc -l <graphs)" -eq 1
         : >graphs
         for mode in --list --no-verify; do

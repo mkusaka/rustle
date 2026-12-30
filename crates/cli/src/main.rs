@@ -715,6 +715,7 @@ fn selector_needs_graph(spec: &str, members: &[serde_json::Value]) -> bool {
 fn member_options<'a>(
     flags: &'a [String],
     members: &'a [serde_json::Value],
+    platforms: bool,
 ) -> Result<SelectionOptions<'a>> {
     let mut options = selection_options(flags)?;
     // Cargo metadata gives exact package IDs, names and versions. A unit
@@ -734,6 +735,18 @@ fn member_options<'a>(
                 })
             {
                 *spec = name;
+            } else if platforms && spec.contains(['*', '?', '[']) {
+                // A pattern matching one member has that member's target.
+                // Cargo still receives the original pattern for diagnostics.
+                let mut matches = members
+                    .iter()
+                    .filter_map(|p| p["name"].as_str())
+                    .filter(|name| name_match(spec, name) == Some(true));
+                if let Some(name) = matches.next()
+                    && matches.next().is_none()
+                {
+                    *spec = name;
+                }
             }
         }
         // An unmatched name@version or name:version selects no member.
@@ -810,7 +823,7 @@ fn workspace_platforms(
         return Ok(platforms);
     }
     // A report's -p filters diagnostics without selecting build roots.
-    let options = member_options(if action == "report" { &[] } else { flags }, members)?;
+    let options = member_options(if action == "report" { &[] } else { flags }, members, true)?;
     // A binary or example pattern cannot change the platform of a
     // single selected package, including one with a forced target.
     let single_member = !options.all
@@ -1136,7 +1149,7 @@ fn classify_bare(
         all_bins,
         complex,
         glob,
-    } = member_options(flags, members)?;
+    } = member_options(flags, members, false)?;
     let running = matches!(flags.first().map(String::as_str), Some("run" | "r"))
         || flags.iter().any(|arg| arg == "--run");
     // A build can select multiple package and target patterns. Compare the

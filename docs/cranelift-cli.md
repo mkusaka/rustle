@@ -670,8 +670,9 @@ An empty array denies all unstable features. With stock Cranelift,
 include `panic-abort-tests` for test and benchmark harnesses.
 Ordinary builds do not require it. Include `unstable-options`
 when requesting Cargo's experimental options or a unit graph. In a
-workspace using `per-package-target`, use the member name, matching version
-or exact package ID to avoid a unit graph for target selection.
+workspace using `per-package-target`, a member name, matching version,
+exact package ID or package pattern matching a single member can resolve
+that member's target without a unit graph.
 In automatic mode, a separate bare binary in another member does not
 force a graph for an exact selection of a hosted package with ordinary
 workspace dependencies. For entry point detection Rustle also recognizes
