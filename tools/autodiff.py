@@ -23,7 +23,11 @@ lowering = base.read_text()
 panic = "\nfn codegen_panic_inner<'tcx>("
 if lowering.count(panic) != 1:
     raise SystemExit("Unexpected Cranelift panic lowering")
-base.write_text(lowering.replace(panic, "\npub(crate) fn codegen_panic_inner<'tcx>("))
+# The two pinned compilers expose LangItem through different crates.
+# Reuse the import used by the backend's own bounds checks.
+base.write_text(lowering.replace(panic, """
+pub(crate) const RUSTLE_BOUNDS_PANIC: LangItem = LangItem::PanicBoundsCheck;
+pub(crate) fn codegen_panic_inner<'tcx>("""))
 path.write_text(source.replace(anchor, """        sym::autodiff if matches!(fx.tcx.sess.opts.unstable_opts.autodiff.as_slice(),
             [rustc_session::config::AutoDiff::Enable]) =>
         {
