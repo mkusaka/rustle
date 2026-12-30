@@ -412,6 +412,23 @@ You can also set `-Copt-level` (`0`, `1`, `2`, `3`, `s` or `z`),
 `-Cdebug-assertions` and `-Coverflow-checks` independently. For example,
 `build.rustflags=["-Copt-level=s","-Cdebug-assertions=yes","-Coverflow-checks=yes"]`
 keeps both kinds of checks enabled in an optimized build.
+Use `-Ccodegen-units` with a positive count. For example, to produce an
+AArch64 executable with one codegen unit and abort on panic, set
+`target.aarch64-unknown-linux-gnu.rustflags=["-Ccodegen-units=1","-Cpanic=abort"]`.
+The `abort` and `unwind` strategies are accepted in build and target
+`rustflags` only. A backend configured for abort still rejects unwinding.
+
+To emit debug information in separate files on a backend with split DWARF
+support, use `build.rustflags=["-g","-Csplit-debuginfo=unpacked","-Cstrip=none"]`.
+The short options `-g` and `-O` work only in rustc flags. Both rustc and
+rustdoc accept `-Cdebuginfo` and `-Csplit-debuginfo` in their respective
+flags. Rustle checks split DWARF support for the selected target.
+To prefer Rust dynamic libraries and request runtime search paths, use
+`build.rustflags=["-Cprefer-dynamic","-Crpath"]`. You can also enable
+runtime search paths with `profile.dev.rpath=true` in a top-level profile.
+Cargo supplies additional library directories to `run` and `test`. If you
+move a binary, check that its shared libraries are still discoverable.
+
 For a stripped position-independent executable, use
 `build.rustflags=["-Crelocation-model=pie","-Ccode-model=small","-Cstrip=symbols"]`.
 Cargo merges these flags before the backend checks which code models and
@@ -471,6 +488,18 @@ For items marked `#[doc(hidden)]`, use nightly rustdoc with
 `--config 'build.rustdocflags=["-Zunstable-options","--document-hidden-items"]'`.
 The same explicit opt-in also enables `--sort-modules-by-appearance` for
 module ordering and `--display-doctest-warnings` for doctest diagnostics.
+
+For machine-readable API documentation, select JSON output on the pinned
+nightly. For example, to document a library's AArch64 interface:
+
+```bash
+cargo rustle doc --lib --no-deps --target aarch64-unknown-linux-gnu \
+  --config 'target.aarch64-unknown-linux-gnu.rustdocflags=["-Zunstable-options","--output-format=json"]'
+```
+
+For HTML documentation, the same nightly opt-in enables `--show-type-layout`,
+`--generate-link-to-definition` and `--enable-index-page`. Use these options in
+`rustdocflags` so that they reach only rustdoc.
 
 To compile doctests without running them, disable merging explicitly.
 
@@ -550,7 +579,11 @@ controls generated links and works with offline vendored dependencies.
 Other supported keys are `build.jobs`, `build.incremental`, `build.target-dir`, `build.build-dir`, `net.offline`, `net.retry`
 and `profile.<name>.<field>`, where the field is `opt-level`, `codegen-units`,
 `debug`, `debug-assertions`, `overflow-checks`, `strip`, `split-debuginfo`, `inherits`,
-`panic`, `lto`, `incremental` or `hint-mostly-unused`.
+`panic`, `rpath`, `lto`, `incremental`, `trim-paths` or `hint-mostly-unused`.
+The pinned Cargo accepts `trim-paths` values `"none"`, `"object"` and
+`"all"`. For example, use `--config 'profile.dev.trim-paths="all"'` to
+remap build paths in artifacts and diagnostics. This setting also works in
+package and build overrides.
 Build scripts and procedural macros accept `profile.<name>.build-override.<field>`.
 Use `profile.<name>.package.<package>.<field>` for a package name with ASCII
 letters, digits, hyphens or underscores. To select one version of a dependency,
@@ -684,6 +717,11 @@ the selected compiler's sibling `cargo-clippy`, validates `clippy-driver`
 against rustc with the selected Cranelift backend and reserves a separate
 artifact directory for lint checks. Build scripts and procedural macros
 continue to use Cranelift.
+
+On main, the x86-64 and ARM64 portable builds request Clippy from the
+same pinned source archive as rustc. When building the product,
+`tools/test-host-clippy.py` checks lint rejection, a corrected program and
+`clippy --fix` under the loader audit.
 
 The distribution Clippy driver can load LLVM. To build the pinned Clippy
 sources with a Cranelift host, enable the optional component when building

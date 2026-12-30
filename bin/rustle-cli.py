@@ -303,7 +303,7 @@ def config_args(value):
     return None
 
 
-def allowed_codegen_option(arg):
+def allowed_codegen_option(arg, allow_panic=False):
     # The backend validates the merged set for the selected architecture.
     def valid(name):
         return name != "help" and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name) is not None
@@ -311,13 +311,24 @@ def allowed_codegen_option(arg):
     key, equals, value = arg.partition("=")
     if key == "opt-level":
         return value in ("0", "1", "2", "3", "s", "z")
+    if key == "codegen-units":
+        digits = value.removeprefix("+").lstrip("0")
+        return (0 < len(digits) <= 20 and digits.isascii() and digits.isdigit()
+                and int(digits) < (1 << 64))
+    if key == "panic":
+        return allow_panic and value in ("abort", "unwind")
+    if key == "debuginfo":
+        return value in ("0", "1", "2", "none", "line-directives-only", "line-tables-only", "limited", "full")
+    if key == "split-debuginfo":
+        return value in ("off", "packed", "unpacked")
     if key == "code-model":
         return value in ("small", "medium", "large", "kernel")
     if key == "relocation-model":
         return value in ("default", "pic", "pie", "static")
     if key == "strip":
         return value in ("none", "debuginfo", "symbols")
-    if key in ("force-frame-pointers", "force-unwind-tables", "debug-assertions", "overflow-checks"):
+    if key in ("force-frame-pointers", "force-unwind-tables", "debug-assertions", "overflow-checks",
+               "prefer-dynamic", "rpath"):
         return not equals or value in ("yes", "on", "true", "y", "no", "off", "false", "n")
     if key == "target-cpu":
         return valid(value)
@@ -325,7 +336,7 @@ def allowed_codegen_option(arg):
         item.startswith(("+", "-")) and valid(item[1:]) for item in value.split(","))
 
 
-def allowed_flags(value, *, rustdoc=False):
+def allowed_flags(value, *, rustdoc=False, allow_panic=False):
     # Cargo merges the original settings. Never turn an option value into
     # a response file or a second CARGO_ENCODED_RUSTFLAGS argument.
     def control(text):
@@ -338,8 +349,11 @@ def allowed_flags(value, *, rustdoc=False):
         return False
     args = iter(words)
     for word in args:
+        if not rustdoc and word in ("-g", "-O"):
+            continue
         if rustdoc and word in ("--document-private-items", "--document-hidden-items",
                                "--sort-modules-by-appearance", "--display-doctest-warnings",
+                               "--show-type-layout", "--generate-link-to-definition", "--enable-index-page",
                                "--no-run", "--no-capture", "-Zunstable-options"):
             continue
         if len(word) > 2 and word[:2] in ("-A", "-W", "-D", "-F", "-C"):
@@ -351,10 +365,13 @@ def allowed_flags(value, *, rustdoc=False):
         if control(arg):
             return False
         if option in ("-C", "--codegen"):
-            if not allowed_codegen_option(arg):
+            if not allowed_codegen_option(arg, allow_panic):
                 return False
         elif option == "-Z":
             if not rustdoc or arg != "unstable-options":
+                return False
+        elif option in ("--output-format", "-w"):
+            if not rustdoc or arg not in ("html", "json"):
                 return False
         elif option == "--default-theme":
             if not rustdoc or arg not in ("light", "dark", "ayu"):
@@ -428,7 +445,8 @@ def inline_config_allowed(text, *, targets_only=False):
                 return matches_linker(args, CROSS_LINKERS.get(key, "gcc"))
             # check_clif_flags also verifies Cargo's choice per compilation.
             return any(matches_linker(args, driver) for driver in ("gcc", *CROSS_LINKERS.values()))
-        return field in ("rustflags", "rustdocflags") and allowed_flags(args, rustdoc=field == "rustdocflags")
+        return field in ("rustflags", "rustdocflags") and allowed_flags(
+            args, rustdoc=field == "rustdocflags", allow_panic=field == "rustflags")
     key, _, value = text.partition("=")
     key, value = key.strip(" \t"), value.strip(" \t")
     quoted = value[1:-1] if len(value) >= 2 and value[0] in ("'", '"') and value[0] == value[-1] else None
@@ -455,8 +473,11 @@ def inline_config_allowed(text, *, targets_only=False):
             return len(table) == 1 and links_args(links, args)
         if key == "paths":
             return len(table) == 1 and isinstance(args, list) and config_args(args) is not None and all(args)
-        return len(table) == 1 and (config_args(args) is not None if runner else
-                                    allowed_flags(args, rustdoc=key.endswith(".rustdocflags")))
+        if runner:
+            return len(table) == 1 and config_args(args) is not None
+        return len(table) == 1 and allowed_flags(
+            args, rustdoc=key.endswith(".rustdocflags"),
+            allow_panic=key == "build.rustflags" or target_field(key) == "rustflags")
     if re.fullmatch(r"doc\.extern-map\.registries\.[A-Za-z0-9_-]+", key):
         return bool(quoted and re.fullmatch(r"https?://[A-Za-z0-9][A-Za-z0-9._:/%~{}-]*", quoted))
     if re.fullmatch(r"source\.[A-Za-z0-9_-]+\.replace-with", key):
@@ -533,8 +554,12 @@ def inline_config_allowed(text, *, targets_only=False):
         return boolean or quoted in ("none", "debuginfo", "symbols")
     if field == "split-debuginfo":
         return quoted in ("off", "packed", "unpacked")
+    if field == "trim-paths":
+        return quoted in ("none", "object", "all")
     if field == "inherits" and scope is None:
         return bool(quoted and re.fullmatch(r"[a-zA-Z0-9_-]+", quoted))
+    if field == "rpath" and scope is None:
+        return boolean
     if field == "panic" and scope is None:
         return quoted in ("unwind", "abort")
     if field == "lto" and scope is None:

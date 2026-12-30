@@ -360,7 +360,10 @@ class WrapperTests(unittest.TestCase):
                 cmd, _, _ = API["plan"]("run", args, {"RUSTLE_ENGINE": "hosted"})
                 self.assertIn(f"--config={config}", cmd)
                 self.assertEqual(cmd[-2:], ["--", "--config=app"])
-                for flags in (["-C", "debuginfo=1"], ["-Clto"]):
+                # The same file is validated and expanded for auto and Cranelift.
+                self.assertEqual(API["expand_config_files"]([f"--config={config}"]),
+                                 ['--config=build.rustflags=["-C", "debuginfo=1"]'])
+                for flags in (["-C", "debuginfo=3"], ["-Clto"]):
                     config.write_text("[build]\nrustflags=" + json.dumps(flags) + "\n")
                     for engine in ("auto", "cranelift"):
                         with self.assertRaisesRegex(API["Error"], "unsupported inline --config"):

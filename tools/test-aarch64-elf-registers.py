@@ -137,7 +137,8 @@ def main(compiler, plugin):
     soft = "aarch64-unknown-none-softfloat"
     with tempfile.TemporaryDirectory() as tmp:
         opts = dict(cwd=tmp, env=dict(os.environ, RUSTC_BOOTSTRAP="1"), timeout=120)
-        for hard in ("aarch64-unknown-none", "aarch64-linux-android"):
+        for hard in ("aarch64-unknown-none", "aarch64-linux-android",
+                     "aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"):
             for backend in ("llvm", plugin):
                 cmd = [compiler, f"-Zcodegen-backend={backend}", "--crate-type=lib", "-Cpanic=abort",
                        "--edition=2024", "--target", hard]

@@ -43,3 +43,6 @@ for backend in llvm "$plugin"; do
         echo "$arch ${backend##*/} opt-level=$level unwind and asm labels passed"
     done
 done
+if [[ $arch == aarch64 || $arch == riscv64 ]]; then
+    python3 "$(dirname "$0")/test-cross-variadic-unwind.py" "$root/bin/rustc" "$plugin" "$arch"
+fi

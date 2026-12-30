@@ -61,6 +61,43 @@ class WorkspaceSelection(unittest.TestCase):
                 with self.assertRaises(cli["Error"]):
                     cli["expand_config_files"](flags, False)
 
+    def test_panic_and_codegen_unit_settings(self):
+        allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
+        for key in ("build.rustflags", "target.aarch64-unknown-linux-gnu.rustflags", "target.'cfg(unix)'.rustflags"):
+            self.assertTrue(allowed(f"{key}=['-Cpanic=abort','-Ccodegen-units=1']"))
+            self.assertTrue(allowed(f"{key}=['-C','panic=unwind','--codegen=codegen-units=2']"))
+            for arg in ("panic=immediate-abort", "panic=abort -Clinker=other", "codegen-units=0", "codegen-units=-1"):
+                self.assertFalse(allowed(f"{key}=['-C{arg}']"))
+        for key in ("profile.dev.rustflags", "host.rustflags", "build.rustdocflags",
+                    "target.aarch64-unknown-linux-gnu.rustdocflags"):
+            self.assertFalse(allowed(f"{key}=['-Cpanic=abort']"))
+
+    def test_trim_path_settings(self):
+        allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
+        for scope in ("profile.dev", "profile.test.package.dep", "profile.release.build-override"):
+            for value in ("'none'", "'object'", "'all'"):
+                self.assertTrue(allowed(f"{scope}.trim-paths={value}"))
+            for value in ("true", "['all']", "'diagnostics'"):
+                self.assertFalse(allowed(f"{scope}.trim-paths={value}"))
+
+    def test_dynamic_linking_options(self):
+        allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
+        self.assertTrue(allowed("profile.dev.rpath=true"))
+        for setting in ("profile.dev.package.lib.rpath=true", "profile.dev.build-override.rpath=true",
+                        "profile.dev.rpath='yes'", "build.rustflags=['-Crpath=-Wl,other']",
+                        "build.rustflags=['-Cprefer-dynamic=@args']"):
+            self.assertFalse(allowed(setting))
+
+    def test_debug_option_boundaries(self):
+        allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
+        for short in ("-g", "-O"):
+            self.assertTrue(allowed(f'build.rustflags=["{short}"]'))
+            self.assertFalse(allowed(f'build.rustdocflags=["{short}"]'))
+        for key in ("build.rustflags", "build.rustdocflags"):
+            self.assertTrue(allowed(f'{key}=["-Cdebuginfo=line-tables-only","-C","split-debuginfo=packed"]'))
+            for bad in ("-Cdebuginfo=3", "-Csplit-debuginfo=unpacked -Cstrip=none"):
+                self.assertFalse(allowed(f'{key}=["{bad}"]'))
+
     def test_relocation_and_strip_options(self):
         allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
         for key in ("build.rustflags", "target.aarch64-unknown-linux-gnu.rustdocflags"):
@@ -2235,6 +2272,89 @@ rustflags = ["--cfg=arm_ci"]
                                      RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1", ok=False)
                 self.assertIn("project/main.rs", result.stderr)
 
+    def test_configured_panic_strategy(self):
+        if not self.env.get("RUSTLE_CLIF_BACKEND"):
+            self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        target = self.env.get("CARGO_BUILD_TARGET", f"{os.uname().machine}-unknown-linux-gnu")
+        (self.root / "src/main.rs").write_text(
+            'fn main() { println!("{} {}", cfg!(panic="abort"), '
+            'std::thread::spawn(|| (1..=10).sum::<u32>()).join().unwrap()); }')
+        for item, key in (("0", f"target.{target}.rustflags"), ("1", "build.rustflags")):
+            with self.subTest(python=item):
+                result = self.invoke("run", "--target", target, "--config",
+                                     f"{key}=['-Cpanic=abort','-Ccodegen-units=1']",
+                                     RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1")
+                self.assertEqual(result.stdout.strip(), "true 55")
+
+    def test_configured_path_trimming(self):
+        if not self.env.get("RUSTLE_CLIF_BACKEND"):
+            self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        included = self.root / "included.rs"
+        included.write_text("const LOCATION: &str = file!();")
+        (self.root / "src/main.rs").write_text(
+            'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/included.rs"));\n'
+            'fn main() { println!("{}", LOCATION); }')
+        (self.root / "paths.toml").write_text('[profile.dev]\ntrim-paths="object"\n')
+        for item, setting in (("0", "paths.toml"), ("1", "profile.dev.package.clif_app.trim-paths='all'")):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1")
+                raw = self.invoke("run", "--config", "profile.dev.trim-paths='none'", **env)
+                self.assertEqual(Path(raw.stdout.strip()).resolve(), included.resolve())
+                trimmed = self.invoke("run", "--config", setting, **env)
+                self.assertEqual(trimmed.stdout.strip(), "./included.rs")
+
+    def test_configured_dynamic_linking(self):
+        if not self.env.get("RUSTLE_CLIF_BACKEND"):
+            self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        target = self.env.get("CARGO_BUILD_TARGET", f"{os.uname().machine}-unknown-linux-gnu")
+        libdir = subprocess.check_output(
+            ["rustc", NIGHTLY, "--target", target, "--print", "target-libdir"], text=True).strip()
+        if not shutil.which("readelf") or not any(Path(libdir).glob("libstd-*.so")):
+            self.skipTest("requires shared target std and GNU readelf")
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('[lib]\ncrate-type=["rlib","dylib"]\n')
+        (self.root / "src/lib.rs").write_text('pub fn entry(v:u32) -> String { format!("{}", v + 1) }')
+        (self.root / "src/main.rs").write_text('fn main() { println!("{}", clif_app::entry(41)); }')
+        for item, flags in (("0", ["-Cprefer-dynamic", "-Crpath"]), ("1", ["-Cprefer-dynamic=yes"])):
+            with self.subTest(python=item):
+                out = self.root / ("dynamic-" + item)
+                extra = ("--config", "profile.dev.rpath=true") if item == "1" else ()
+                result = self.invoke("run", "--target", target, "--target-dir", str(out),
+                                     "--config", f"target.{target}.rustflags=" + json.dumps(flags), *extra,
+                                     RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1")
+                self.assertEqual(result.stdout.strip(), "42")
+                binary, = out.rglob("debug/clif_app")
+                dynamic = subprocess.check_output(["readelf", "-d", binary], text=True)
+                self.assertIn("libclif_app.so", dynamic)
+                self.assertIn("libstd-", dynamic)
+                self.assertRegex(dynamic, r"\(R(?:UN)?PATH\)")
+
+    def test_configured_split_debug(self):
+        plugin = self.env.get("RUSTLE_CLIF_BACKEND")
+        if not plugin or not shutil.which("readelf"):
+            self.skipTest("requires the split DWARF backend and GNU readelf")
+        report = subprocess.check_output(
+            ["rustc", NIGHTLY, f"-Zcodegen-backend={plugin}", "-vV"], env=self.env, text=True)
+        target = self.env.get("CARGO_BUILD_TARGET", f"{os.uname().machine}-unknown-linux-gnu")
+        if ("(rustle-dwo-v1)" not in report or
+                (target.startswith("aarch64-") and "(rustle-aarch64-dwo-v1)" not in report)):
+            self.skipTest("backend lacks split DWARF for this target")
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        for item, level in (("0", "-g"), ("1", "-Cdebuginfo=limited")):
+            with self.subTest(python=item):
+                out = self.root / ("symbols-" + item)
+                flags = [level, "-Csplit-debuginfo=unpacked", "-Cstrip=none"]
+                self.invoke("build", "--target", target, "--target-dir", str(out),
+                            "--config", f"target.{target}.rustflags=" + json.dumps(flags),
+                            RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1")
+                self.assertTrue(any(out.rglob("*.dwo")))
+                binary, = out.rglob("debug/clif_app")
+                lines = subprocess.check_output(["readelf", "-wN", "-wL", binary], text=True)
+                self.assertIn("main.rs", lines)
+
     def test_inline_arithmetic_flags(self):
         self.require_clif()
         self.env.pop("RUSTLE_MIR_ADAPTER", None)
@@ -3367,6 +3487,36 @@ panic="immediate-abort"
                         page, = out.rglob("clif_app/index.html")
                         self.assertIn('data-theme="ayu"', page.read_text())
                     self.assertEqual(any(out.rglob("clif_app/fn.environment_docs.html")), bool(source))
+
+    def test_configured_api_docs(self):
+        if not self.env.get("RUSTLE_CLIF_BACKEND"):
+            self.require_clif()
+        self.env.pop("RUSTLE_MIR_ADAPTER", None)
+        (self.root / "src/lib.rs").write_text(
+            '#[repr(C)]\npub struct ApiLayout { pub tag: u8, pub value: u64 }\n'
+            'pub fn read(item: ApiLayout) -> u64 { item.value }\n')
+        target = self.env.get("CARGO_BUILD_TARGET", f"{os.uname().machine}-unknown-linux-gnu")
+        (self.root / "api.toml").write_text(
+            f'[target.{target}]\nrustdocflags=["-Zunstable-options","--output-format=json"]\n')
+        flags = ('build.rustdocflags=["-Zunstable-options","--show-type-layout",'
+                 '"--generate-link-to-definition","--enable-index-page"]')
+        for item in ("0", "1"):
+            with self.subTest(python=item):
+                env = dict(RUSTLE_PYTHON=item, RUSTLE_CLIF_ONLY="1")
+                out = self.root / ("api-" + item)
+                args = ("doc", "--lib", "--no-deps", "--target", target, "--target-dir", str(out))
+                result = self.invoke(*args, "--config", "api.toml", **env)
+                self.assertIn("rustle-clif: rustdoc", result.stderr)
+                path, = out.rglob("doc/clif_app.json")
+                data = json.loads(path.read_text())
+                self.assertIn("ApiLayout", {v["name"] for v in data["index"].values()})
+                self.assertEqual(data["target"]["triple"], target)
+                self.invoke(*args, "--config", flags, **env)
+                page, = out.rglob("clif_app/struct.ApiLayout.html")
+                self.assertIn("16 bytes", page.read_text())
+                self.assertTrue((page.parent.parent / "index.html").is_file())
+                source = page.parent.parent / "src/clif_app/lib.rs.html"
+                self.assertIn('href="#2">ApiLayout</a>', source.read_text())
 
     def test_doc_and_rustdoc(self):
         self.require_clif()

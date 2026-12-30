@@ -331,6 +331,14 @@ target standard library. The test checks a panic payload and 13 drops
 through recursive calls, then a second payload and four more drops when
 joining a panicking thread. This exercises Rust cleanup on Linux only.
 
+The same command also checks `extern "C-unwind"` variadic calls across
+crates. Each backend takes both the caller and callee roles at levels
+0 and 3. The callee reads nine arguments with seven, one or zero free
+integer argument registers, then panics. The caller checks the payload
+and the order in which both frames run their destructors. The RV64
+cases exercise the 80-byte register save adapter and the direct path
+that takes all variable arguments from the stack.
+
 ### AArch64 C calls
 
 With seven integer argument registers occupied, a two-register C

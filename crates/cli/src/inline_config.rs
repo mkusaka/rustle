@@ -200,7 +200,7 @@ fn lint_name(name: &str) -> bool {
 
 // Validate option boundaries here. The selected backend checks CPU names,
 // feature availability and ABI requirements after Cargo merges all flags.
-fn allowed_codegen_option(arg: &str) -> bool {
+fn allowed_codegen_option(arg: &str, allow_panic: bool) -> bool {
     let valid = |name: &str| {
         name != "help"
             && name.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -213,7 +213,12 @@ fn allowed_codegen_option(arg: &str) -> bool {
         .map_or((arg, None), |(k, v)| (k, Some(v)));
     match (key, value) {
         (
-            "force-frame-pointers" | "force-unwind-tables" | "debug-assertions" | "overflow-checks",
+            "force-frame-pointers"
+            | "force-unwind-tables"
+            | "debug-assertions"
+            | "overflow-checks"
+            | "prefer-dynamic"
+            | "rpath",
             value,
         ) => {
             matches!(
@@ -222,6 +227,22 @@ fn allowed_codegen_option(arg: &str) -> bool {
             )
         }
         ("opt-level", Some("0" | "1" | "2" | "3" | "s" | "z")) => true,
+        ("codegen-units", Some(n)) => n.parse::<usize>().is_ok_and(|n| n > 0),
+        ("panic", Some("abort" | "unwind")) => allow_panic,
+        (
+            "debuginfo",
+            Some(
+                "0"
+                | "1"
+                | "2"
+                | "none"
+                | "line-directives-only"
+                | "line-tables-only"
+                | "limited"
+                | "full",
+            ),
+        )
+        | ("split-debuginfo", Some("off" | "packed" | "unpacked")) => true,
         ("code-model", Some("small" | "medium" | "large" | "kernel"))
         | ("relocation-model", Some("default" | "pic" | "pie" | "static"))
         | ("strip", Some("none" | "debuginfo" | "symbols")) => true,
@@ -236,7 +257,7 @@ fn allowed_codegen_option(arg: &str) -> bool {
 // Keep Cargo in charge of merging rustflags and choosing their precedence.
 // Accept only complete options. Keep response files, backend selectors and
 // encoded argument separators out of both compiler and rustdoc flags.
-fn allowed_flags(value: &toml::Value, rustdoc: bool) -> bool {
+fn allowed_flags(value: &toml::Value, rustdoc: bool, allow_panic: bool) -> bool {
     if value.as_str().is_some_and(|s| s.contains(char::is_control)) {
         return false;
     }
@@ -245,12 +266,18 @@ fn allowed_flags(value: &toml::Value, rustdoc: bool) -> bool {
     };
     let mut args = words.into_iter();
     while let Some(word) = args.next() {
+        if !rustdoc && matches!(word, "-g" | "-O") {
+            continue;
+        }
         if rustdoc
             && matches!(
                 word,
                 "--document-private-items"
                     | "--document-hidden-items"
                     | "--sort-modules-by-appearance"
+                    | "--show-type-layout"
+                    | "--generate-link-to-definition"
+                    | "--enable-index-page"
                     | "--display-doctest-warnings"
                     | "--no-run"
                     | "--no-capture"
@@ -275,8 +302,9 @@ fn allowed_flags(value: &toml::Value, rustdoc: bool) -> bool {
             return false;
         }
         match option {
-            "-C" | "--codegen" if allowed_codegen_option(arg) => {}
+            "-C" | "--codegen" if allowed_codegen_option(arg, allow_panic) => {}
             "-Z" if rustdoc && arg == "unstable-options" => {}
+            "--output-format" | "-w" if rustdoc && matches!(arg, "html" | "json") => {}
             "--default-theme" if rustdoc && matches!(arg, "light" | "dark" | "ayu") => {}
             "--merge-doctests" if rustdoc && matches!(arg, "yes" | "no" | "auto") => {}
             "--test-args" if rustdoc && !arg.is_empty() && !arg.starts_with('@') => {}
@@ -378,9 +406,11 @@ fn allowed(text: &str) -> bool {
                     && value.as_table().is_some_and(|fields| {
                         fields.len() == 1
                             && fields.iter().all(|(field, args)| match field.as_str() {
-                                "rustflags" | "rustdocflags" => {
-                                    allowed_flags(args, field == "rustdocflags")
-                                }
+                                "rustflags" | "rustdocflags" => allowed_flags(
+                                    args,
+                                    field == "rustdocflags",
+                                    field == "rustflags",
+                                ),
                                 "runner" => config_args(args).is_some(),
                                 // Cargo evaluates the predicate. The compiler wrapper then
                                 // checks the selected linker against the actual target.
@@ -433,7 +463,10 @@ fn allowed(text: &str) -> bool {
                         } else if runner {
                             config_args(args).is_some()
                         } else {
-                            allowed_flags(args, key.ends_with(".rustdocflags"))
+                            // Leave host, profile and rustdoc panic policy unchanged.
+                            let allow_panic =
+                                key == "build.rustflags" || target_field(key) == Some("rustflags");
+                            allowed_flags(args, key.ends_with(".rustdocflags"), allow_panic)
                         }
                     })
             });
@@ -580,7 +613,9 @@ fn allowed(text: &str) -> bool {
                 }
                 "strip" => boolean || matches!(quoted, Some("none" | "debuginfo" | "symbols")),
                 "split-debuginfo" => matches!(quoted, Some("off" | "packed" | "unpacked")),
+                "trim-paths" => matches!(quoted, Some("none" | "object" | "all")),
                 "inherits" if path.len() == 1 => quoted.is_some_and(bare_name),
+                "rpath" if path.len() == 1 => boolean,
                 "panic" if path.len() == 1 => matches!(quoted, Some("unwind" | "abort")),
                 "lto" if path.len() == 1 => {
                     boolean || matches!(quoted, Some("off" | "thin" | "fat"))
@@ -963,12 +998,53 @@ mod tests {
     }
 
     #[test]
+    fn codegen_units_and_panic_overrides() {
+        for key in [
+            "build.rustflags",
+            "target.aarch64-unknown-linux-gnu.rustflags",
+            "target.'cfg(unix)'.rustflags",
+        ] {
+            for value in [
+                "['-Cpanic=abort','-Ccodegen-units=1']",
+                "['-C','panic=unwind','--codegen=codegen-units=2']",
+            ] {
+                assert!(super::allowed(&format!("{key}={value}")));
+            }
+            for value in [
+                "panic=immediate-abort",
+                "panic=abort -Clinker=other",
+                "codegen-units=0",
+                "codegen-units=-1",
+            ] {
+                assert!(!super::allowed(&format!("{key}=['-C{value}']")));
+            }
+        }
+        for key in [
+            "profile.dev.rustflags",
+            "host.rustflags",
+            "build.rustdocflags",
+            "target.aarch64-unknown-linux-gnu.rustdocflags",
+        ] {
+            assert!(!super::allowed(&format!("{key}=['-Cpanic=abort']")));
+        }
+    }
+
+    #[test]
     fn cpu_and_stack_settings() {
+        for flag in ["-g", "-O"] {
+            assert!(super::allowed(&format!(r#"build.rustflags=["{flag}"]"#)));
+            assert!(!super::allowed(&format!(
+                r#"build.rustdocflags=["{flag}"]"#
+            )));
+        }
         for key in ["build.rustflags", "build.rustdocflags"] {
             for args in [
                 r#""-Ctarget-cpu=native -C target-feature=+sse4.2,-avx""#,
                 r#""-Cforce-frame-pointers --codegen=force-unwind-tables=on""#,
                 r#""-Cdebug-assertions -Coverflow-checks=no -Copt-level=s""#,
+                r#""-Cprefer-dynamic -Crpath=yes""#,
+                r#""-Cdebuginfo=line-tables-only -Csplit-debuginfo=unpacked""#,
+                r#"["--codegen","debuginfo=2","-C","split-debuginfo=packed"]"#,
                 r#""-Crelocation-model=pie -Ccode-model=small -Cstrip=symbols""#,
                 r#"["--codegen","code-model=large","-C","relocation-model=static","-Cstrip=debuginfo"]"#,
                 r#"["--codegen","debug-assertions=on","-C","overflow-checks","-Copt-level=3"]"#,
@@ -981,6 +1057,10 @@ mod tests {
                 "target-cpu=help",
                 "force-frame-pointers=bogus",
                 "opt-level=4",
+                "prefer-dynamic=@args",
+                "rpath=-Wl,other",
+                "debuginfo=3",
+                "split-debuginfo=unpacked -Cstrip=none",
                 "code-model=tiny",
                 "relocation-model=pic -Clinker=other",
                 "strip=all",
@@ -1075,6 +1155,9 @@ mod tests {
     fn documentation_settings_are_rustdoc_only() {
         for flags in [
             r#"["--document-private-items","--default-theme","ayu"]"#,
+            r#"["-Zunstable-options","--output-format=json"]"#,
+            r#""-Zunstable-options --output-format html --show-type-layout --generate-link-to-definition --enable-index-page""#,
+            r#"["-w","html"]"#,
             r#""--default-theme=dark --document-private-items""#,
             r#""--default-theme=light""#,
             r#"["-Zunstable-options","--document-hidden-items","--sort-modules-by-appearance"]"#,
@@ -1091,6 +1174,10 @@ mod tests {
             r#"["--document-private-items","--test-builder=other"]"#,
             r#"["--default-theme"]"#,
             r#"["--default-theme","@file"]"#,
+            r#"["--output-format"]"#,
+            r#"["--output-format","@args"]"#,
+            r#"["-w","--test-builder=other"]"#,
+            r#"["--show-type-layout=1"]"#,
         ] {
             assert!(!super::allowed(&format!("build.rustdocflags={flags}")));
         }
@@ -1281,6 +1368,10 @@ mod tests {
             "profile.test.debug=1",
             "profile.dev.debug='line-tables-only'",
             "profile.dev.debug=true",
+            "profile.dev.rpath=true",
+            "profile.dev.trim-paths='all'",
+            "profile.dev.build-override.trim-paths='object'",
+            "profile.dev.package.dep.trim-paths='none'",
             "profile.dev.package.'dep'.debug=1",
             "profile.dev.package.'dep@1.2.3'.strip=true",
             "profile.test.package.\"libc:0.2.189\".opt-level=2",
@@ -1445,6 +1536,12 @@ mod tests {
             "profile.dev.package..debug=1",
             "profile.dev.build-override.lto='fat'",
             "profile.dev.package.lib.lto=false",
+            "profile.dev.package.lib.rpath=false",
+            "profile.dev.build-override.rpath=true",
+            "profile.dev.rpath='true'",
+            "profile.dev.trim-paths=true",
+            "profile.dev.package.dep.trim-paths='diagnostics'",
+            "profile.dev.trim-paths=['all']",
             "profile.dev.package.lib.rustflags=[]",
             "profile...lto='fat'",
             "profile.dev.codegen-units=0",
