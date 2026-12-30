@@ -110,9 +110,11 @@ fn rustle_stack_fixes<'tcx>(
         fixes.sort_by_key(|&(index, _)| index);
     }
     let linux = tcx.sess.target.os == rustc_target::spec::Os::Linux;
-    let local_c = rustle_local_sysv(tcx) && abi.conv == CanonAbi::C;
+    // Explicit sysv64 keeps its own canonical ABI on native SysV hosts.
+    let local_sysv = rustle_local_sysv(tcx)
+        && matches!(abi.conv, CanonAbi::C | CanonAbi::X86(X86Call::SysV64));
     if tcx.sess.target.arch != Arch::X86_64
-        || (!linux && !local_c)
+        || (!linux && !local_sysv)
         || tcx.sess.target.pointer_width != 64
         || !matches!(
             abi.conv,

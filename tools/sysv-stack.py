@@ -95,7 +95,8 @@ replace("""        call_args: &mut Vec<Value>,
         let explicit_x64 = win64 || fn_abi.conv == CanonAbi::X86(X86Call::SysV64);
         let x64_aot = fx.tcx.sess.target.arch == Arch::X86_64
             && (fx.tcx.sess.target.os == rustc_target::spec::Os::Linux
-                || (rustle_local_sysv(fx.tcx) && fn_abi.conv == CanonAbi::C)
+                || (rustle_local_sysv(fx.tcx)
+                    && matches!(fn_abi.conv, CanonAbi::C | CanonAbi::X86(X86Call::SysV64)))
                 || (fx.tcx.sess.target.is_like_windows && win64))
             && fx.pointer_type == types::I64
             && fx.cgu_name != rustc_span::sym::dummy_cgu_name;

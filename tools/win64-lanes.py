@@ -17,7 +17,7 @@ before("pass_mode", "        if super::x87_register(self) {\n            return 
             return (0..count).map(|_| super::x64_lane_param(self.layout)).collect();
         }""")
 before("pass_mode", "        if super::x87_register(self) {\n            return (None,", """        if let Some(count) = super::x64_lanes(tcx, self) {
-            return if count <= 3 {
+            return if !super::x64_lane_sret(self.layout, count) {
                 (None, vec![super::x64_lane_param(self.layout); count])
             } else {
                 (Some(AbiParam::special(types::I64, ArgumentPurpose::StructReturn)), vec![])
@@ -30,12 +30,12 @@ before("pass_mode", "    let value = match arg_abi.mode {", """    if super::x64
         let value = super::x64_pack(fx, arg_abi.layout, &block_params);
         return Some(ArgValue { value, is_underaligned_pointee: false });
     }""")
-before("returning", "    let (ret_place, ret_param):", """    if super::x64_lanes(fx.tcx, &fx.fn_abi.ret).is_some_and(|n| n > 3) {
+before("returning", "    let (ret_place, ret_param):", """    if super::x64_lanes(fx.tcx, &fx.fn_abi.ret).is_some_and(|n| super::x64_lane_sret(fx.fn_abi.ret.layout, n)) {
         let ptr = Pointer::new(block_params_iter.next().unwrap());
         return CPlace::for_ptr(ptr, fx.fn_abi.ret.layout);
     }""")
 before("returning", "    if super::adapted_register(ret_arg_abi) {", """    if let Some(count) = super::x64_lanes(fx.tcx, ret_arg_abi) {
-        let value = if count <= 3 {
+        let value = if !win64_sret && !super::x64_lane_sret(ret_arg_abi.layout, count) {
             let lanes = f(fx, None);
             super::x64_pack(fx, ret_arg_abi.layout, &lanes)
         } else {
@@ -48,7 +48,7 @@ before("returning", "    if super::adapted_register(ret_arg_abi) {", """    if l
         return;
     }""")
 before("returning", "    if super::adapted_register(&fx.fn_abi.ret) {\n        fx.bcx.ins().return_(&[]);", """    if let Some(count) = super::x64_lanes(fx.tcx, &fx.fn_abi.ret) {
-        if count <= 3 {
+        if !super::win64_f128_sret(fx.tcx, fx.fn_abi) && !super::x64_lane_sret(fx.fn_abi.ret.layout, count) {
             let ret = fx.get_local_place(RETURN_PLACE).to_cvalue(fx);
             let lanes = super::x64_split(fx, ret, count);
             fx.bcx.ins().return_(&lanes);

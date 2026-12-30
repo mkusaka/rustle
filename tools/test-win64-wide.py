@@ -9,7 +9,7 @@ h = runpy.run_path(str(Path(__file__).with_name("test-x64-aggregate.py")))
 
 
 def fixtures(*, windows=True):
-    src = ["#![feature(repr_simd,auto_traits,abi_vectorcall)]", h["SOURCE"].decode(),
+    src = ["#![feature(repr_simd,auto_traits,abi_vectorcall,f128)]", h["SOURCE"].decode(),
            '#[lang="freeze"] pub unsafe auto trait Freeze {}']
     c = ["""#include <assert.h>
 #include <stdint.h>
@@ -65,19 +65,22 @@ extern WIN uint64_t {engine}_send_{key}(Sink_{key},const uint64_t*);
     # Vectors of 128-bit integers become independent words and a hidden
     # result pointer. Check both register and stack arguments, and compare
     # only logical lanes, since three-lane vectors have trailing padding.
-    for count in (2, 3, 4):
+    # Binary128 has pointer arguments on Win64, individual XMM
+    # registers on SysV, and a different vectorcall return convention.
+    for kind, count in ((k, n) for k in ("I", "F") for n in (2, 3, 4)):
         feature = "avx" if count == 2 else "avx512f"
-        element = "i128" if count == 3 else "u128"
-        src.append(f"#[repr(simd)] pub struct I{count}([{element};{count}]); impl Copy for I{count} {{}}")
-        for abi in ("C", "win64", "vectorcall"):
+        element = "f128" if kind == "F" else ("i128" if count == 3 else "u128")
+        src.append(f"#[repr(simd)] pub struct {kind}{count}([{element};{count}]); impl Copy for {kind}{count} {{}}")
+        abis = ("C", "win64") if kind == "F" and count > 2 else ("C", "win64", "vectorcall")
+        for abi in abis:
             for position in (0, 5):
-                key = f"I{count}_{abi}_{position}"
+                key = f"{kind}{count}_{abi}_{position}"
                 named = "".join(f"a{i}:u64," for i in range(position))
                 attrs = f'#[unsafe(no_mangle)] #[target_feature(enable="{feature}")]'
                 src.append(f"""
-{attrs} pub unsafe extern "{abi}" fn read_{key}({named}x:I{count}) -> I{count} {{ x }}
+{attrs} pub unsafe extern "{abi}" fn read_{key}({named}x:{kind}{count}) -> {kind}{count} {{ x }}
 {attrs} pub unsafe extern "C" fn send_{key}(
-    sink:unsafe extern "{abi}" fn({"u64,"*position}I{count})->I{count}, src:*const I{count}, dst:*mut I{count}
+    sink:unsafe extern "{abi}" fn({"u64,"*position}{kind}{count})->{kind}{count}, src:*const {kind}{count}, dst:*mut {kind}{count}
 ) {{ unsafe {{ *dst = sink({"0,"*position}*src) }} }}
 """)
                 for engine in ("llvm", "rustle"):
@@ -102,7 +105,7 @@ def assembly(engine, code, copies):
         if "_vectorcall_" in name and name.startswith("read_"):
             symbol, suffix = name.split("@@")
             _, ty, _, position = symbol.split("_")
-            if int(suffix) != (32 if ty == "I2" else 64) + 8 * int(position):
+            if int(suffix) != (32 if ty in ("I2", "F2") else 64) + 8 * int(position):
                 raise AssertionError("wrong vectorcall symbol decoration")
         yield f".balign 16\n.globl {engine}_{symbol}\n{engine}_{symbol}:"
         start = 0
@@ -119,13 +122,14 @@ def check_guards(compiler, plugin, target):
     for abi, element, count, signature in (
         ("C", "u8", 32, "(x:*const V) -> V { unsafe { *x } }"),
         ("vectorcall", "u8", 32, "(x:V) {}"),
-        ("win64", "f128", 2, "(x:V) {}"),
+        ("vectorcall", "f128", 3, "(x:*const V) -> V { unsafe { *x } }"),
     ):
+        feature = "avx512f" if element == "f128" else "avx"
         source = f"""#![feature(repr_simd,abi_vectorcall,f128)]
 {h["SOURCE"].decode()}
 #[repr(simd)] pub struct V([{element}; {count}]);
 impl Copy for V {{}}
-#[unsafe(no_mangle)] #[target_feature(enable="avx")]
+#[unsafe(no_mangle)] #[target_feature(enable="{feature}")]
 pub unsafe extern "{abi}" fn read_guard{signature}
 """
         with tempfile.TemporaryDirectory() as directory:
@@ -135,7 +139,9 @@ pub unsafe extern "{abi}" fn read_guard{signature}
                            cwd=directory, timeout=60, check=True)
             result = subprocess.run([*cmd, "-Zcodegen-backend=" + plugin], input=source,
                                     text=True, cwd=directory, capture_output=True, timeout=60)
-            if not result.returncode or "wide SIMD by-value ABI requires" not in result.stderr:
+            error = ("vectorcall binary128 results require" if element == "f128"
+                     else "wide SIMD by-value ABI requires")
+            if not result.returncode or error not in result.stderr:
                 raise AssertionError((abi, element, signature))
 
 

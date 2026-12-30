@@ -13,6 +13,25 @@ fn integer_vector_words<'tcx>(
         .then(|| 2 * count.as_u32() as usize)
 }
 
+fn binary128_lanes(layout: TyAndLayout<'_>) -> Option<usize> {
+    use rustc_abi::{Float, Primitive};
+    let BackendRepr::SimdVector { count, element } = layout.backend_repr else {
+        return None;
+    };
+    (matches!(element.primitive(), Primitive::Float(Float::F128)) && count.as_u32() <= 4)
+        .then(|| count.as_u32() as usize)
+}
+
+fn split_wide_vector<'tcx>(arg: &rustc_target::callconv::ArgAbi<'tcx, Ty<'tcx>>) -> bool {
+    integer_vector_words(arg).is_some_and(|words| words > 2)
+        || (matches!(arg.mode, PassMode::Direct(_)) && binary128_lanes(arg.layout).is_some_and(|n| n > 1))
+}
+
+fn x64_lane_sret(layout: TyAndLayout<'_>, count: usize) -> bool {
+    // Ordinary SysV has two XMM and three integer result registers.
+    count > 3 || (count == 3 && binary128_lanes(layout).is_some())
+}
+
 // Number of scalar ABI components. Narrow odd vectors use one slot per
 // logical lane. Ignore padding lanes for both widths.
 fn x64_lanes<'tcx>(
@@ -23,13 +42,13 @@ fn x64_lanes<'tcx>(
         || tcx.sess.target.pointer_width != 64
         || !matches!(arg.mode, PassMode::Direct(_))
     {
-        if integer_vector_words(arg).is_some_and(|words| words > 2) {
-            tcx.dcx().fatal("wide integer SIMD arguments require x86-64");
+        if split_wide_vector(arg) {
+            tcx.dcx().fatal("wide 128-bit SIMD lanes require x86-64");
         }
         return None;
     }
-    if let Some(words) = integer_vector_words(arg) {
-        return Some(words);
+    if split_wide_vector(arg) || integer_vector_words(arg).is_some() {
+        return integer_vector_words(arg).or_else(|| binary128_lanes(arg.layout));
     }
     let BackendRepr::SimdVector { count, element } = arg.layout.backend_repr else {
         return None;
@@ -40,7 +59,13 @@ fn x64_lanes<'tcx>(
 }
 
 fn x64_lane_param(layout: TyAndLayout<'_>) -> AbiParam {
-    AbiParam::new(if layout.size.bytes() >= 16 { types::I64 } else { types::I32 })
+    AbiParam::new(if binary128_lanes(layout).is_some() {
+        types::F128
+    } else if layout.size.bytes() >= 16 {
+        types::I64
+    } else {
+        types::I32
+    })
 }
 
 // Keep the low lane bits. LLVM leaves the upper bits of argument registers
@@ -50,15 +75,16 @@ fn x64_split<'tcx>(
     arg: CValue<'tcx>,
     count: usize,
 ) -> SmallVec<[Value; 2]> {
-    if count == 2 {
+    if count == 2 && arg.layout().size.bytes() == 16 {
         let value = arg.load_scalar(fx);
         let (lo, hi) = fx.bcx.ins().isplit(value);
         return smallvec![lo, hi];
     }
     let src = arg.force_stack(fx).0;
     if arg.layout().size.bytes() > 16 {
+        let ty = x64_lane_param(arg.layout()).value_type;
         return (0..count)
-            .map(|i| src.offset_i64(fx, i as i64 * 8).load(fx, types::I64, MemFlagsData::new()))
+            .map(|i| src.offset_i64(fx, i as i64 * i64::from(ty.bytes())).load(fx, ty, MemFlagsData::new()))
             .collect();
     }
     let ty = crate::intrinsics::clif_vector_type(fx.tcx, arg.layout()).lane_type();
@@ -76,13 +102,14 @@ fn x64_pack<'tcx>(
     layout: TyAndLayout<'tcx>,
     lanes: &[Value],
 ) -> CValue<'tcx> {
-    if let [lo, hi] = *lanes {
+    if layout.size.bytes() == 16 && let [lo, hi] = *lanes {
         return CValue::by_val(fx.bcx.ins().iconcat(lo, hi), layout);
     }
     if layout.size.bytes() > 16 {
         let slot = fx.create_stack_slot(layout.size.bytes() as u32, layout.align.bytes() as u32);
+        let stride = i64::from(x64_lane_param(layout).value_type.bytes());
         for (i, &word) in lanes.iter().enumerate() {
-            slot.offset_i64(fx, i as i64 * 8).store(fx, word, MemFlagsData::trusted());
+            slot.offset_i64(fx, i as i64 * stride).store(fx, word, MemFlagsData::trusted());
         }
         return CValue::by_ref(slot, layout);
     }
@@ -98,7 +125,7 @@ fn x64_pack<'tcx>(
     CValue::by_ref(slot, layout)
 }
 
-// A one-lane binary128 SIMD value follows the floating-point result
+// Binary128 SIMD values follow the floating-point result
 // convention on Win64. Vectorcall still returns its value in XMM0.
 fn win64_f128_sret<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> bool {
     tcx.sess.target.arch == Arch::X86_64
@@ -106,14 +133,18 @@ fn win64_f128_sret<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> bool
         && (abi.conv == CanonAbi::X86(X86Call::Win64)
             || (tcx.sess.target.is_like_windows && abi.conv == CanonAbi::C))
         && matches!(abi.ret.mode, PassMode::Direct(_))
-        && matches!(abi.ret.layout.backend_repr, BackendRepr::SimdVector { element, count }
-            if count.as_u32() == 1 && scalar_to_clif_type(tcx, element) == types::F128)
+        && binary128_lanes(abi.ret.layout).is_some()
 }
 
 fn x64_abi_return<'tcx>(
     tcx: TyCtxt<'tcx>,
     abi: &FnAbi<'tcx, Ty<'tcx>>,
 ) -> (Option<AbiParam>, Vec<AbiParam>) {
+    if abi.conv == CanonAbi::X86(X86Call::Vectorcall)
+        && binary128_lanes(abi.ret.layout).is_some_and(|n| n > 2)
+    {
+        tcx.dcx().fatal("vectorcall binary128 results require more than two XMM registers");
+    }
     if win64_f128_sret(tcx, abi) {
         (Some(AbiParam::special(types::I64, ArgumentPurpose::StructReturn)), vec![])
     } else {

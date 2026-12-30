@@ -57,7 +57,7 @@ fn adapted_register<'tcx>(arg: &rustc_target::callconv::ArgAbi<'tcx, Ty<'tcx>>) 
     if arg.layout.size.bytes() <= 16 {
         return arg.layout.size.bytes() == 16 && x87_register(arg);
     }
-    if integer_vector_words(arg).is_some() {
+    if split_wide_vector(arg) {
         return false;
     }
     match &arg.mode {
