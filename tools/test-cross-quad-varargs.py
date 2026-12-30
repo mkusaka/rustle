@@ -100,7 +100,8 @@ def main(compiler, plugin, arch):
               "x86_64": "x86_64-unknown-linux-gnu"}[arch]
     native = f"host: {target}" in subprocess.check_output([compiler, "-vV"], text=True, timeout=60)
     gcc = "gcc" if native else f"{arch}-linux-gnu-gcc"
-    runner = [] if native else [f"qemu-{arch}", "-L", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
+    guest_lib = os.getenv(f"QEMU_{arch.upper()}_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu"))
+    runner = [] if native else [f"qemu-{arch}", "-L", guest_lib]
     rust, c, count = fixture()
     if arch == "x86_64":
         # GNU x86-64 long double uses the extended x87 format.

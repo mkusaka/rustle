@@ -16,7 +16,8 @@ if len(sys.argv) == 4 and sys.argv[3] in ("aarch64-unknown-linux-gnu", "riscv64g
     arch = "riscv64" if sys.argv[3].startswith("riscv64") else "aarch64"
     report = subprocess.check_output([compiler, "-vV"], env=env, text=True, timeout=120)
     if f"host: {sys.argv[3]}" not in report:
-        runner = [f"qemu-{arch}", "-L", os.environ.get("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
+        guest_lib = os.getenv(f"QEMU_{arch.upper()}_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu"))
+        runner = [f"qemu-{arch}", "-L", guest_lib]
         linker, nm = f"{arch}-linux-gnu-gcc", f"{arch}-linux-gnu-nm"
     flags.extend(["--target=" + sys.argv[3], "-Zunstable-options", "-Clinker=" + linker])
 elif len(sys.argv) != 3:

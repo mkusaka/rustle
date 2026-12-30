@@ -63,7 +63,8 @@ def main(compiler, backend):
     gcc = "gcc" if native else "riscv64-linux-gnu-gcc"
     runner = ["qemu-riscv64", "-cpu", "rv64,zba=true,zbb=true,zbs=true"]
     if not native:
-        runner += ["-L", os.getenv("QEMU_LD_PREFIX", "/usr/riscv64-linux-gnu")]
+        guest_lib = os.getenv("QEMU_RISCV64_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", "/usr/riscv64-linux-gnu"))
+        runner += ["-L", guest_lib]
     with tempfile.TemporaryDirectory() as temp:
         Path(temp, "cpu.rs").write_text(SOURCE)
         for flags in modes:

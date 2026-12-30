@@ -73,8 +73,9 @@ def main(compiler, plugin):
         for backend, engine in (("LLVM", "llvm"), ("Cranelift", plugin)):
             for flags in (("-Ctarget-feature=+fp16",), ("-Ctarget-cpu=neoverse-v1", "--cfg", "full_preset")):
                 build(engine, *flags)
+                guest_lib = os.getenv("QEMU_AARCH64_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu"))
                 subprocess.run(["qemu-aarch64", "-cpu", "max", "-L",
-                                os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu"), "./probe"],
+                                guest_lib, "./probe"],
                                cwd=cwd, check=True, timeout=60)
                 print(backend, flags[0], "asm and global_asm passed", flush=True)
 

@@ -45,7 +45,8 @@ def main(compiler, plugin, rv64=False):
     prefix, runner = "", []
     if f"host: {target}" not in report:
         prefix = f"{arch}-linux-gnu-"
-        runner = [f"qemu-{arch}", "-L", os.environ.get("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
+        guest_lib = os.getenv(f"QEMU_{arch.upper()}_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu"))
+        runner = [f"qemu-{arch}", "-L", guest_lib]
     gcc = prefix + "gcc"
     env = dict(os.environ, RUSTC_BOOTSTRAP="1", LC_ALL="C")
     cmd = [compiler, f"-Zcodegen-backend={plugin}", "--edition=2024", "--target=" + target,

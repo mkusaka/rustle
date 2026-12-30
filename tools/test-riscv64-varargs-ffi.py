@@ -122,7 +122,8 @@ def main(compiler, plugin, arch):
     target = {"riscv64": "riscv64gc-unknown-linux-gnu", "aarch64": "aarch64-unknown-linux-gnu"}[arch]
     native = f"host: {target}" in subprocess.check_output([compiler, "-vV"], text=True, timeout=60)
     gcc = "gcc" if native else f"{arch}-linux-gnu-gcc"
-    runner = [] if native else [f"qemu-{arch}", "-L", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
+    guest_lib = os.getenv(f"QEMU_{arch.upper()}_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu"))
+    runner = [] if native else [f"qemu-{arch}", "-L", guest_lib]
     half = "__fp16"
     if arch == "riscv64":
         macros = subprocess.check_output([gcc, "-dM", "-E", "-"], input="", text=True, timeout=30)

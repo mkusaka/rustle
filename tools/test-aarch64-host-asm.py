@@ -9,7 +9,7 @@ import tempfile
 
 def main(compiler, plugin):
     source = Path(__file__).with_name("test-host-asm.rs").resolve()
-    loader = os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")
+    loader = os.getenv("QEMU_AARCH64_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu"))
     with tempfile.TemporaryDirectory() as work:
         tools = source.parent
         stage0 = runpy.run_path(str(tools / "test-stage0-driver.py"))

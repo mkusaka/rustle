@@ -391,7 +391,8 @@ def check(compiler, backend, target=None):
         arch = "riscv64" if target.startswith("riscv64") else "aarch64"
         report = subprocess.check_output([compiler, "-vV"], env=env, text=True, timeout=120)
         if f"host: {target}" not in report:
-            runner = [f"qemu-{arch}", "-L", os.environ.get("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
+            guest_lib = os.getenv(f"QEMU_{arch.upper()}_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu"))
+            runner = [f"qemu-{arch}", "-L", guest_lib]
             linker = f"{arch}-linux-gnu-gcc"
         cmd.extend(["--target=" + target, "-Zunstable-options", "-Clinker=" + linker])
     with tempfile.TemporaryDirectory() as folder:

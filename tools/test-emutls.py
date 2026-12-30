@@ -17,7 +17,8 @@ if len(sys.argv) == 4 and sys.argv[3] in ("aarch64-unknown-linux-gnu", "riscv64g
     if marker not in report.split():
         raise SystemExit(f"Expected emulated TLS support for {arch} GNU/Linux")
     if f"host: {sys.argv[3]}" not in report:
-        runner = [f"qemu-{arch}", "-L", os.environ.get("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
+        guest_lib = os.getenv(f"QEMU_{arch.upper()}_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu"))
+        runner = [f"qemu-{arch}", "-L", guest_lib]
         linker = f"{arch}-linux-gnu-gcc"
     assembler = [f"{arch}-linux-gnu-as" if runner else "as"]
     cmd.extend(["-Zunstable-options", "--target=" + sys.argv[3], "-Clinker=" + linker])

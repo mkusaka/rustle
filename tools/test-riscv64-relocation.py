@@ -73,7 +73,8 @@ def main(compiler, plugin):
         prefix, runner = "", []
         if f"host: {TARGET}" not in report:
             prefix = "riscv64-linux-gnu-"
-            runner = ["qemu-riscv64", "-L", os.environ.get("QEMU_LD_PREFIX", "/usr/riscv64-linux-gnu")]
+            guest_lib = os.getenv("QEMU_RISCV64_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", "/usr/riscv64-linux-gnu"))
+            runner = ["qemu-riscv64", "-L", guest_lib]
         gcc = prefix + "gcc"
         (root / "funcs.rs").write_text(LIB)
         (root / "caller.c").write_text(CALLER)

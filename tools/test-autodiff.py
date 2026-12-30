@@ -4227,7 +4227,8 @@ if arch := options.cross_positive:
     cmd += ["--target=" + target, "-Zunstable-options"]
     if f"host: {target}" not in version:
         linker = f"{arch}-linux-gnu-gcc"
-        runner = [f"qemu-{arch}", "-L", os.environ.get("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
+        guest_lib = os.getenv(f"QEMU_{arch.upper()}_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu"))
+        runner = [f"qemu-{arch}", "-L", guest_lib]
 with tempfile.TemporaryDirectory() as directory:
     for opt in ("0", "3"):
         # Neither output may be inherited from an earlier optimization level.

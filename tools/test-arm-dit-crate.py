@@ -20,7 +20,7 @@ def main(compiler, plugin, archive):
     gcc, runners = "gcc", [[]]
     if f"host: {arm}" not in report:
         gcc = "aarch64-linux-gnu-gcc"
-        prefix = os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")
+        prefix = os.getenv("QEMU_AARCH64_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu"))
         runners = [["qemu-aarch64", "-L", prefix, "-cpu", cpu] for cpu in ("max", "cortex-a53")]
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)

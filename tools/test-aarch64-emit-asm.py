@@ -60,7 +60,8 @@ def main(compiler, plugin):
     prefix, runner = "", []
     if f"host: {target}" not in report:
         prefix = "aarch64-linux-gnu-"
-        runner = ["qemu-aarch64", "-L", os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")]
+        guest_lib = os.getenv("QEMU_AARCH64_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu"))
+        runner = ["qemu-aarch64", "-L", guest_lib]
     gcc = prefix + "gcc"
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)

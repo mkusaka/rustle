@@ -58,7 +58,8 @@ def run(compiler, plugin, arch, root, suites, build_std, stress, stage=None):
     sysroot = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
     cargo = sysroot / "bin/cargo"
     library = sysroot / "lib/rustlib/src/rust/library"
-    runner = [f"qemu-{arch}", "-L", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
+    guest_lib = os.getenv(f"QEMU_{arch.upper()}_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu"))
+    runner = [f"qemu-{arch}", "-L", guest_lib]
     shutil.copytree(library / "std/tests", root / "tests")
     (root / ".cargo").mkdir()
     (root / ".cargo/config.toml").write_text(

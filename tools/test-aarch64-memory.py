@@ -48,6 +48,7 @@ def fixture():
 
 def main(compiler, plugin):
     source, cases = fixture()
+    guest_lib = os.getenv("QEMU_AARCH64_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu"))
     with tempfile.TemporaryDirectory() as cwd:
         for backend in (plugin, "llvm"):
             for level in ("0", "3"):
@@ -55,8 +56,7 @@ def main(compiler, plugin):
                                 "--target=aarch64-unknown-linux-gnu", "-Cpanic=abort",
                                 "-Clinker=aarch64-linux-gnu-gcc", "-Copt-level="+level,
                                 "-o", "probe", "-"], cwd=cwd, input=source, check=True, timeout=300)
-                data = subprocess.check_output(["qemu-aarch64", "-L", os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu"),
-                                                "./probe"], cwd=cwd, timeout=30)
+                data = subprocess.check_output(["qemu-aarch64", "-L", guest_lib, "./probe"], cwd=cwd, timeout=30)
                 pos = 0
                 for name, expected in cases:
                     got = data[pos:pos+len(expected)]

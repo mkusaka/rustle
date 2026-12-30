@@ -48,7 +48,8 @@ def main(compiler, backend, arch="aarch64"):
             raise SystemExit(f"Missing {arch} {feature} marker")
     runner, linker = [], "gcc"
     if f"host: {target}" not in report:
-        runner = [f"qemu-{arch}", "-L", os.environ.get("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
+        guest_lib = os.getenv(f"QEMU_{arch.upper()}_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu"))
+        runner = [f"qemu-{arch}", "-L", guest_lib]
         linker = f"{arch}-linux-gnu-gcc"
     with tempfile.TemporaryDirectory() as tmp:
         # The optional launch and hook ABIs have not been enabled for COFF.

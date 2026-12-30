@@ -10,7 +10,8 @@ def main(compiler, plugin):
     target = "aarch64-unknown-linux-gnu"
     native = f"host: {target}" in subprocess.check_output([compiler, "-vV"], text=True, timeout=60)
     linker = "gcc" if native else "aarch64-linux-gnu-gcc"
-    runner = [] if native else ["qemu-aarch64", "-L", os.getenv("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")]
+    guest_lib = os.getenv("QEMU_AARCH64_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu"))
+    runner = [] if native else ["qemu-aarch64", "-L", guest_lib]
     source = Path(__file__).with_suffix(".rs").resolve()
     env = dict(os.environ, RUSTC_BOOTSTRAP="1")
     with tempfile.TemporaryDirectory() as tmp:

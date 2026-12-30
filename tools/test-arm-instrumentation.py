@@ -20,7 +20,8 @@ def check(compiler, plugin, directory, arch="aarch64"):
                    "(rustle-rv64-samples-v1)"} <= set(report.split()):
         raise SystemExit("Expected RV64 coverage and PGO backend support")
     native = f"host: {target}" in report
-    runner = [] if native else [f"qemu-{arch}", "-L", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
+    guest_lib = os.getenv(f"QEMU_{arch.upper()}_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu"))
+    runner = [] if native else [f"qemu-{arch}", "-L", guest_lib]
     prefix = "" if native else f"{arch}-linux-gnu-"
     gcc = prefix + "gcc"
     (directory / "src").mkdir()

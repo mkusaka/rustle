@@ -31,7 +31,8 @@ def main(compiler, plugin, arch="aarch64"):
     prefix, runner = "", []
     if f"host: {target}" not in report:
         prefix = f"{arch}-linux-gnu-"
-        runner = [f"qemu-{arch}", "-L", os.environ.get("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu")]
+        guest_lib = os.getenv(f"QEMU_{arch.upper()}_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu"))
+        runner = [f"qemu-{arch}", "-L", guest_lib]
     gcc, readelf = prefix + "gcc", prefix + "readelf"
     env = dict(os.environ, LC_ALL="C", DEBUGINFOD_URLS="")
     flags = [*rustc, "--target=" + target, "--edition=2024", "-Clinker=" + gcc,

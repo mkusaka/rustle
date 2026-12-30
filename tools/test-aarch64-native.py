@@ -30,7 +30,8 @@ def main(compiler, plugin):
     inspect(plugin, host)
     runner, linker = [], "gcc"
     if host != arm:
-        runner = ["qemu-aarch64", "-L", os.environ.get("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")]
+        guest_lib = os.getenv("QEMU_AARCH64_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu"))
+        runner = ["qemu-aarch64", "-L", guest_lib]
         linker = "aarch64-linux-gnu-gcc"
 
     cmd = [compiler, "--target=" + arm, "-Zcodegen-backend=" + str(plugin)]
