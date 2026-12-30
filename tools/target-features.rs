@@ -277,6 +277,21 @@ fn rustle_elf_tls_models(triple: &str) -> bool {
         triple,
         "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu"
         | "x86_64-unknown-linux-musl" | "aarch64-unknown-linux-musl" | "riscv64gc-unknown-linux-musl"
+        // These targets do not advertise a standard-library TLS runtime.
+        // Explicit #[thread_local] in static no_std objects still needs
+        // TP-relative addresses, not unresolved dynamic loader calls.
+        | "aarch64-unknown-none" | "aarch64-unknown-none-softfloat" | "aarch64-unknown-nuttx"
+        | "aarch64v8r-unknown-none" | "aarch64v8r-unknown-none-softfloat"
+        | "riscv64gc-unknown-none-elf" | "riscv64im-unknown-none-elf" | "riscv64imac-unknown-none-elf"
+        | "riscv64gc-unknown-nuttx-elf" | "riscv64imac-unknown-nuttx-elf"
+        | "s390x-unknown-none-softfloat" | "x86_64-lynx-lynxos178"
+        | "aarch64-nintendo-switch-freestanding" | "aarch64-unknown-helenos"
+        | "aarch64-unknown-hyperlight" | "aarch64-unknown-nto-qnx700" | "aarch64-unknown-nto-qnx710"
+        | "aarch64-unknown-nto-qnx710_iosock" | "aarch64-unknown-qnx" | "aarch64-unknown-qtee"
+        | "aarch64-unknown-teeos" | "aarch64-unknown-trusty" | "x86_64-pc-nto-qnx710"
+        | "x86_64-pc-nto-qnx710_iosock" | "x86_64-pc-qnx" | "x86_64-unknown-haiku"
+        | "x86_64-unknown-helenos" | "x86_64-unknown-hyperlight" | "x86_64-unknown-motor"
+        | "x86_64-unknown-none" | "x86_64-unknown-trusty"
         | "s390x-unknown-linux-gnu" | "s390x-unknown-linux-musl"
         | "x86_64-unikraft-linux-musl" | "x86_64-unknown-linux-none" | "riscv64a23-unknown-linux-gnu"
         | "x86_64-unknown-linux-gnuasan" | "x86_64-unknown-linux-gnumsan" | "x86_64-unknown-linux-gnutsan"

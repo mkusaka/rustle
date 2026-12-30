@@ -33,6 +33,30 @@ replace(wrapper, anchor, """        if self.rustle_large {
             for (_, reference) in ctx.func.dfg.ext_funcs.iter_mut() {
                 reference.colocated = false;
             }
+        }
+        // ARM64 COFF has no mapping for the emitter's near ADRP+ADD
+        // sequence. Its non-PIC far path loads an ADDR64 literal, also
+        // for local descriptors and data internalized during LTO.
+        let target = self.module.isa().triple();
+        let arm_coff = target.binary_format == target_lexicon::BinaryFormat::Coff
+            && matches!(target.architecture, target_lexicon::Architecture::Aarch64(_));
+        if arm_coff {
+            // Take function addresses through ADDR64 literals too. Clone
+            // only the address reference so normal calls retain direct BL.
+            let func = &mut ctx.func.stencil;
+            for block in func.layout.blocks() {
+                for inst in func.layout.block_insts(block) {
+                    let cranelift_codegen::ir::InstructionData::FuncAddr { func_ref, .. }
+                        = &mut func.dfg.insts[inst] else { continue };
+                    if func.dfg.ext_funcs[*func_ref].colocated {
+                        let mut far = func.dfg.ext_funcs[*func_ref].clone();
+                        far.colocated = false;
+                        *func_ref = func.dfg.ext_funcs.push(far);
+                    }
+                }
+            }
+        }
+        if self.rustle_large || arm_coff {
             for (_, value) in ctx.func.global_values.iter_mut() {
                 if let cranelift_codegen::ir::GlobalValueData::Symbol { colocated, tls: false, .. } = value {
                     *colocated = false;

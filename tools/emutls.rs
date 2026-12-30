@@ -1,7 +1,19 @@
 // libgcc and compiler-rt use four target-endian 64-bit words on these
 // targets. The third belongs to the runtime and must stay writable.
 pub(crate) fn rustle_emutls_target(triple: &str) -> bool {
-    crate::rustle_elf_tls_models(triple) || triple == "x86_64-pc-cygwin"
+    crate::rustle_elf_tls_models(triple) || matches!(
+        triple,
+        "x86_64-pc-cygwin" | "x86_64-pc-windows-msvc" | "x86_64-pc-windows-gnu"
+        | "x86_64-pc-windows-gnullvm" | "aarch64-pc-windows-msvc" | "aarch64-pc-windows-gnullvm"
+        | "x86_64-win7-windows-gnu" | "x86_64-win7-windows-msvc"
+        | "x86_64-uwp-windows-gnu" | "x86_64-uwp-windows-msvc" | "aarch64-uwp-windows-msvc"
+        | "aarch64-unknown-uefi" | "x86_64-unknown-uefi"
+        | "x86_64-apple-ios" | "x86_64-apple-ios-macabi" | "x86_64-apple-tvos" | "x86_64-apple-watchos-sim"
+        | "aarch64-apple-ios" | "aarch64-apple-ios-macabi" | "aarch64-apple-ios-sim"
+        | "aarch64-apple-tvos" | "aarch64-apple-tvos-sim" | "aarch64-apple-watchos" | "aarch64-apple-watchos-sim"
+        | "aarch64-apple-visionos" | "aarch64-apple-visionos-sim"
+        | "x86_64-apple-darwin" | "x86_64h-apple-darwin" | "aarch64-apple-darwin"
+    )
 }
 
 pub(crate) fn rustle_emutls(tcx: TyCtxt<'_>) -> bool {
@@ -14,6 +26,13 @@ fn rustle_tls_address(
     data: DataId,
     id: cranelift_codegen::ir::GlobalValue,
 ) -> cranelift_codegen::ir::Value {
+    // Explicit emulation passes an ordinary data descriptor even on
+    // Windows ARM64, where native TLS needs the TEB helper below.
+    if rustle_emutls(fx.tcx) {
+        let descriptor = fx.bcx.ins().symbol_value(fx.pointer_type, id);
+        let ptr = cranelift_codegen::ir::AbiParam::new(fx.pointer_type);
+        return fx.lib_call("__emutls_get_address", vec![ptr], vec![ptr], &[descriptor])[0];
+    }
     if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
         && fx.tcx.sess.target.is_like_windows
     {
@@ -53,12 +72,7 @@ fn rustle_tls_address(
         let call = fx.bcx.ins().call(callee, &[]);
         return fx.bcx.func.dfg.first_result(call);
     }
-    if !rustle_emutls(fx.tcx) {
-        return fx.bcx.ins().tls_value(fx.pointer_type, id);
-    }
-    let descriptor = fx.bcx.ins().symbol_value(fx.pointer_type, id);
-    let ptr = cranelift_codegen::ir::AbiParam::new(fx.pointer_type);
-    fx.lib_call("__emutls_get_address", vec![ptr], vec![ptr], &[descriptor])[0]
+    fx.bcx.ins().tls_value(fx.pointer_type, id)
 }
 
 fn rustle_define_emutls(

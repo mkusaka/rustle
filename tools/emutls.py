@@ -24,6 +24,19 @@ replace("constant.rs", anchor, """    let tls = attrs.flags.contains(CodegenFnAt
         // would let the linker reinterpret or discard initialized bytes.
         if definition && let Some(section) = attrs.link_section {
             let name = section.as_str();
+            if (module.isa().triple().binary_format == target_lexicon::BinaryFormat::Coff
+                && (name == ".tls" || name.starts_with(".tls$")))
+                || (tcx.sess.target.is_like_darwin && name.split(',').skip(1).any(|part| {
+                    let part = part.trim();
+                    part.starts_with("__thread") || part.starts_with("thread_local")
+                        || matches!(part, "__bss" | "__common" | "zerofill")
+                }))
+            {
+                tcx.dcx().span_fatal(
+                    tcx.def_span(def_id),
+                    "native TLS and zero-fill sections are unsupported for emulated TLS",
+                );
+            }
             for reserved in [".tdata", ".tbss", ".bss", ".gnu.linkonce.td", ".gnu.linkonce.tb"] {
                 if name == reserved || name.strip_prefix(reserved).is_some_and(|s| s.starts_with('.')) {
                     tcx.dcx().span_fatal(

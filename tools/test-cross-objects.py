@@ -92,6 +92,16 @@ check("x86_64-apple-darwin", ("mach64", "0700000103000000", 1))
 zero_base = matrix["SOURCE"] + b"""
 #[lang="drop_glue"] unsafe fn drop_glue<T: PointeeSized>(_: &mut T) {}
 """
+# Local function and data addresses must also compile on COFF without
+# relying on ELF-only page relocations. Exercise a direct call as well.
+for target in ("aarch64-pc-windows-msvc", "aarch64-unknown-uefi"):
+    check(target, ("coff", "64aa"), source=zero_base + b"""
+static mut WORD: u64 = 7;
+#[inline(never)] extern "C" fn local() -> *mut u64 { &raw mut WORD }
+#[unsafe(no_mangle)] pub extern "C" fn direct() -> *mut u64 { local() }
+#[unsafe(no_mangle)] pub extern "C" fn pointer() -> extern "C" fn() -> *mut u64 { local }
+""")
+
 # Check the public emutls descriptor ABI (explicit on big-endian s390x)
 # and its template relocation without requiring a target sysroot or NDK.
 emutls_source = b"#![feature(thread_local)]\n" + zero_base + b"""
@@ -104,6 +114,25 @@ obj = check("x86_64-pc-cygwin", ("coff", "6486"), source=emutls_source)
 assert b"_tls_index" not in obj
 for symbol in (b"__emutls_v.FOREIGN", b"__emutls_v.SAVED", b"__emutls_get_address"):
     assert symbol + b"\0" in obj, symbol
+
+# A public no_mangle Windows TLS definition collides with rustc's shim.
+# Use a private definition and an unmangled import to test both paths.
+private_tls = emutls_source.replace(b"#[unsafe(no_mangle)] pub static", b"static")
+for target, signature, reserved in (
+    ("x86_64-pc-windows-gnu", ("coff", "6486"), b".tls$B"),
+    ("aarch64-unknown-uefi", ("coff", "64aa"), b".tls$A"),
+    ("x86_64-uwp-windows-msvc", ("coff", "6486"), b".tls"),
+    ("aarch64-apple-ios-sim", ("mach64", "0c00000100000000", 7), b"__DATA,__thread_data"),
+    ("x86_64-apple-watchos-sim", ("mach64", "0700000103000000", 9), b"__DATA,__thread_bss"),
+    ("aarch64-pc-windows-msvc", ("coff", "64aa"), b".tls"),
+    ("x86_64-apple-darwin", ("mach64", "0700000103000000", 1), b"__DATA,__thread_data"),
+    ("aarch64-apple-darwin", ("mach64", "0c00000100000000", 1), b"__DATA,__foo,thread_local_regular"),
+):
+    obj = check(target, signature, "-Ztls-model=emulated", source=private_tls)
+    assert b"_tls_index" not in obj and b"__tlv_bootstrap" not in obj, target
+    assert b"__emutls_get_address\0" in obj and b"__emutls_v.FOREIGN\0" in obj, target
+    check(target, b"native TLS and zero-fill sections are unsupported", "-Ztls-model=emulated",
+          source=private_tls.replace(b"static mut SAVED", b'#[unsafe(link_section="' + reserved + b'")] static mut SAVED'))
 
 for target, machine, abi in (
     ("x86_64-linux-android", 62, 0), ("aarch64-linux-android", 183, 0), ("riscv64-linux-android", 243, 0),
@@ -158,6 +187,26 @@ for target in ("s390x-unknown-linux-gnu", "s390x-unknown-linux-musl"):
         relocations = elf64_relocations(obj)
         assert expected <= relocations and not relocations & {38, 41}, (target, options, relocations)
         assert b"__tls_get_offset" not in obj, target
+
+
+# Bare-metal objects have no dynamic TLS resolver. Preserve the target's
+# floating-point ABI and RVC flags while lowering static TLS accesses.
+for target, machine, flags, expected in (
+    ("aarch64-unknown-none-softfloat", 183, 0, {549, 551}),
+    ("riscv64im-unknown-none-elf", 243, 0, {29, 30, 32}),
+    ("riscv64imac-unknown-nuttx-elf", 243, 1, {29, 30, 32}),
+    ("s390x-unknown-none-softfloat", 22, 0, {51}),
+    ("x86_64-lynx-lynxos178", 62, 0, {23}),
+):
+    obj = check(target, ("elf", 2, 2 if machine == 22 else 1, 0, 0, machine, flags),
+                source=b"#![feature(thread_local)]\n" + zero_base + b"""
+#[thread_local] static mut SAVED: u64 = 7;
+#[unsafe(no_mangle)] pub extern "C" fn address() -> *mut u64 { &raw mut SAVED }
+""")
+    relocations = elf64_relocations(obj)
+    movw = machine == 183 and {544, 546, 548} <= relocations
+    assert movw or expected <= relocations, (target, relocations)
+    assert b"__tls_get_addr" not in obj and b"__tls_get_offset" not in obj and 562 not in relocations, target
 
 
 # LP64 musl uses the same ELF thread-pointer conventions as GNU/Linux.
@@ -219,6 +268,10 @@ for target, machine, abi, expected, options in (
     ("aarch64-unknown-illumos", 183, 6, {541, 542}, ("-Ztls-model=initial-exec",)),
     ("x86_64-pc-solaris", 62, 6, {23}, ("-Ztls-model=local-exec",)),
     ("x86_64-unknown-dragonfly", 62, 0, {22}, ("-Ztls-model=initial-exec",)),
+    ("x86_64-pc-qnx", 62, 0, {22}, ("-Ztls-model=initial-exec",)),
+    ("x86_64-unknown-none", 62, 0, {22}, ("-Ztls-model=initial-exec",)),
+    ("aarch64-unknown-helenos", 183, 0, {541, 542}, ("-Ztls-model=initial-exec",)),
+    ("aarch64-unknown-trusty", 183, 0, {541, 542}, ("-Ztls-model=initial-exec",)),
     ("riscv64a23-unknown-linux-gnu", 243, 0, {29, 30, 32}, ("-Ztls-model=local-exec",)),
 ):
     obj = check(target, ("elf", 2, 1, abi, 0, machine, 5 if machine == 243 else 0), *options,
