@@ -41,19 +41,88 @@ anchor = """let tmp = writable_spilltmp_reg();
 replace("isa/riscv64/abi.rs", anchor, anchor.replace("spilltmp_reg()", "spilltmp_reg2()"))
 
 
-# The 0.137 AArch64 backend already pins the input/output pairs for
-# CASPAL. Use the same constraints for a baseline ARMv8 exclusive loop.
-# The alternate sequence is 44 bytes, within Inst::worst_case_size.
-if package["version"] != "0.135.0":
+# Ohm's Cranelift 0.135 has i128 CLIF CAS but lacks the AArch64 instruction.
+# Pin pairs like 0.137, boxing the inputs to preserve the 32-byte Inst size.
+if package["version"] == "0.135.0":
+    f = "isa/aarch64/inst.isle"
+    anchor = "       ;; Similar to AtomicRMWLoop, a compare-and-swap operation implemented using a load-linked"
+    replace(f, anchor, """       (RustlePairCas (lo WritableReg) (hi WritableReg)
+                      (inputs BoxRustlePairRegs) (flags MemFlagsData))
+
+""" + anchor)
+    anchor = "(type BoxReturnCallInfo (primitive BoxReturnCallInfo))"
+    replace(f, anchor, anchor + """
+(type BoxRustlePairRegs (primitive BoxRustlePairRegs))
+(decl rustle_pair_regs (Reg Reg Reg Reg Reg) BoxRustlePairRegs)
+(extern constructor rustle_pair_regs rustle_pair_regs)
+
+(decl rustle_pair_cas (Reg ValueRegs ValueRegs MemFlagsData) ValueRegs)
+(rule (rustle_pair_cas addr old new flags)
+      (let ((lo WritableReg (temp_writable_reg $I64))
+            (hi WritableReg (temp_writable_reg $I64))
+            (args BoxRustlePairRegs (rustle_pair_regs (value_regs_get old 0) (value_regs_get old 1)
+                                                     (value_regs_get new 0) (value_regs_get new 1) addr))
+            (_ Unit (emit (MInst.RustlePairCas lo hi args flags))))
+           (value_regs lo hi)))
+""")
+    anchor = ";;;; Rules for `AtomicCAS` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;"
+    replace("isa/aarch64/lower.isle", anchor, anchor + """
+(rule 2 (lower (atomic_cas $I128 (little_or_native_endian flags) addr old new))
+      (rustle_pair_cas addr old new flags))
+""")
+    anchor = "impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {"
+    replace("isa/aarch64/lower/isle.rs", anchor, """type BoxRustlePairRegs = Box<[Reg; 5]>;
+
+""" + anchor + """
+    fn rustle_pair_regs(&mut self, a: Reg, b: Reg, c: Reg, d: Reg, addr: Reg) -> BoxRustlePairRegs {
+        Box::new([a, b, c, d, addr])
+    }
+""")
+    f = "isa/aarch64/inst/mod.rs"
+    anchor = "\n        Inst::AtomicCASLoop {"
+    replace(f, anchor, """
+        Inst::RustlePairCas { lo, hi, inputs, .. } => {
+            let [a, b, c, d, rn] = &mut **inputs;
+            collector.reg_fixed_use(a, xreg(24));
+            collector.reg_fixed_use(b, xreg(25));
+            collector.reg_fixed_def(lo, xreg(24));
+            collector.reg_fixed_def(hi, xreg(25));
+            collector.reg_fixed_use(c, xreg(26));
+            collector.reg_fixed_use(d, xreg(27));
+            collector.reg_fixed_use(rn, xreg(28));
+        }""" + anchor)
+    anchor = "            &Inst::AtomicCASLoop {"
+    replace(f, anchor, """            Inst::RustlePairCas { lo, hi, inputs, .. } => {
+                format!("atomic_cas_128 {lo:?}, {hi:?}, {inputs:?}")
+            }
+""" + anchor)
+    anchor = "            &Inst::AtomicCASLoop { ty, flags, .. } => {"
+    replace("isa/aarch64/inst/emit.rs", anchor, """            Inst::RustlePairCas { lo, hi, inputs, flags } => {
+                let [rs_lo, rs_hi, rt_lo, rt_hi, rn] = **inputs;
+                debug_assert_eq!([lo.to_reg(), hi.to_reg()], [rs_lo, rs_hi]);
+                debug_assert_eq!([rs_lo, rs_hi, rt_lo, rt_hi, rn],
+                    [xreg(24), xreg(25), xreg(26), xreg(27), xreg(28)]);
+                if let Some(code) = flags.trap_code() {
+                    sink.add_trap(code);
+                }
+                sink.put4(0x4878ff9a); // caspal x24, x25, x26, x27, [x28]
+            }
+""" + anchor)
+    caspal = "sink.put4(0x4878ff9a); // caspal x24, x25, x26, x27, [x28]"
+else:
     replace("isa/aarch64/lower.isle", "(rule lse_atomic_cas_i128 2 (lower (and (use_lse)",
             "(rule lse_atomic_cas_i128 2 (lower (and")
-    anchor = "            collector.reg_fixed_use(rn, xreg(28));"
-    replace("isa/aarch64/inst/mod.rs", anchor, anchor + """
+    caspal = "sink.put4(enc_casp(rd_lo, rt_lo, rn));"
+
+# Both emitters use the same constraints. The ARMv8 exclusive loop takes
+# 44 bytes, within Inst::worst_case_size on all three pinned versions.
+anchor = "            collector.reg_fixed_use(rn, xreg(28));"
+replace("isa/aarch64/inst/mod.rs", anchor, anchor + """
             // x16/x17 are reserved scratch registers. Reserve the STXP status too.
             collector.reg_clobbers(regalloc2::PRegSet::empty().with(regs::xreg_preg(15)));""")
-    replace("isa/aarch64/inst/emit.rs", "                sink.put4(enc_casp(rd_lo, rt_lo, rn));", """
+replace("isa/aarch64/inst/emit.rs", "                " + caspal, """
                 if emit_info.isa_flags.has_lse() {
-                    sink.put4(enc_casp(rd_lo, rt_lo, rn));
+                    """ + caspal + """
                 } else {
                     // Keep the expected pair in x24:x25 until the exclusive
                     // store succeeds. Even a mismatch must validate the load.

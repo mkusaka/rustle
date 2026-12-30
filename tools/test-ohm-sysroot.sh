@@ -27,14 +27,17 @@ case "$0" in
         name=seed ;;
     *) exit 1 ;;
 esac
-[[ ${@: -4:1} == "-Zcodegen-backend=$backend" && ${@: -1} == -Clink-arg=-fuse-ld=bfd ]]
+offset=4
+if [[ $(uname -m) == aarch64 ]]; then offset=3; fi
+[[ ${@: -offset:1} == "-Zcodegen-backend=$backend" && ${@: -1} == -Clink-arg=-fuse-ld=bfd ]]
 echo "$name"
 SH
     chmod +x "$root/bin/rustc"
 done
 ln -s "$tools/ohm-std-rustc" "$tmp/rustc"
 export RUSTC="$tmp/rustc" PATH="$tmp:$PATH"
-target=x86_64-unknown-linux-gnu
+source "$tools/host-seed.sh"
+target=$(rustle_host_triple)
 [[ $("$RUSTC" -vV) == ohm ]]
 # Cargo probes both kinds using stdin, --print flags and no source file.
 probe=(- --crate-name ___ --print=file-names)
@@ -45,7 +48,9 @@ probe=(- --crate-name ___ --print=file-names)
 [[ $("$RUSTC" --crate-name shlex src/lib.rs) == seed ]]
 [[ $(rustc --target "$target" --crate-name core core.rs) == ohm ]]
 [[ $("$RUSTC" --target="$target" --crate-name test test.rs) == ohm ]]
-for arg in --target --target= --target=unknown -Zcodegen-backend=llvm -Zcodegen_backend=llvm; do
+other=aarch64-unknown-linux-gnu
+if [[ $target == "$other" ]]; then other=x86_64-unknown-linux-gnu; fi
+for arg in "--target=$other" --target --target= --target=unknown -Zcodegen-backend=llvm -Zcodegen_backend=llvm; do
     if "$RUSTC" "$arg" >/dev/null 2>&1; then
         echo 'Invalid sysroot compiler selection accepted' >&2
         exit 1

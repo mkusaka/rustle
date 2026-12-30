@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import re
 import subprocess
 import sys
@@ -16,7 +17,7 @@ TOOLS = Path(__file__).resolve().parent
 REVISION = "0b38077174b1df40ae83c6f02897361f5af1d321"
 HOST_LOCK_SHA256 = "8b9baf16552b359aedc044ba5bdf45c967de47492ab48b89062f52f9901df53b"
 CLIF = "compiler/rustc_codegen_cranelift"
-TRIPLE = "x86_64-unknown-linux-gnu"
+TRIPLE = runpy.run_path(str(Path(__file__).resolve().with_name("audit-native.py")))["native_triple"]()
 
 
 def require(ok, message):
@@ -120,8 +121,8 @@ def check_seed(host):
     result = subprocess.run([host / "bin/rustc", "-vV"], capture_output=True, timeout=30, env=env)
     require(result.returncode == 0 and b"Cranelift version:" in result.stdout
             and b"LLVM version:" not in result.stdout and b"host: " + TRIPLE.encode() in result.stdout,
-            "Expected a staged x86-64 Cranelift seed")
-    print("Seed reports x86-64 Cranelift. Compiler compatibility has not been tested.")
+            "Expected a staged native Cranelift seed")
+    print("Seed reports native Cranelift. Compiler compatibility has not been tested.")
 
 
 def main():

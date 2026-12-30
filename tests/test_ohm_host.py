@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = ROOT / "bin/rustle-ohm-host"
-TARGET = "x86_64-unknown-linux-gnu"
+TARGET = runpy.run_path(str(ROOT / "tools/audit-native.py"))["native_triple"]()
 
 
 class OhmHost(unittest.TestCase):

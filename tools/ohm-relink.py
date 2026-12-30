@@ -26,7 +26,7 @@ def stage(root):
                             || (codegen_backend.name() == "cranelift"
                                 && sess.opts.unstable_opts.codegen_backend.is_none()
                                 && matches!(&sess.opts.target_triple, TargetTuple::TargetTuple(t)
-                                    if t == "x86_64-unknown-linux-gnu")
+                                    if t == env!("CFG_COMPILER_HOST_TRIPLE"))
                                 && matches!(tcx.crate_types(), [CrateType::Rlib])
                                 && sess.opts.cg.target_cpu.as_deref() != Some("native")
                                 && sess.opts.unstable_opts.tune_cpu.as_deref() != Some("native")

@@ -21,7 +21,7 @@ import tempfile
 import tomllib
 
 TOOLS = Path(__file__).resolve().parent
-TRIPLE = "x86_64-unknown-linux-gnu"
+TRIPLE = runpy.run_path(str(Path(__file__).resolve().with_name("audit-native.py")))["native_triple"]()
 PINS = {"object": "0.39.1", "rustix": "1.1.2", "serde_json": "1.0.145",
         "sha2": "0.10.9", "tempfile": "3.23.0"}
 REVISION = "0b38077174b1df40ae83c6f02897361f5af1d321"

@@ -2,6 +2,8 @@
 # The explicit --target on the sysroot build separates target crates
 # from host build scripts even though the two triples are identical.
 set -euo pipefail
+source "${RUSTLE_OHM_STD_TOOLS:?}/host-seed.sh"
+host=$(rustle_host_triple)
 target=
 pending=0
 seen=0
@@ -19,7 +21,7 @@ for arg; do
         esac
     fi
 done
-if (( pending || seen > 1 )) || [[ $seen == 1 && $target != x86_64-unknown-linux-gnu ]]; then
+if (( pending || seen > 1 )) || [[ $seen == 1 && $target != "$host" ]]; then
     echo 'Unexpected Ohm sysroot target' >&2
     exit 1
 fi

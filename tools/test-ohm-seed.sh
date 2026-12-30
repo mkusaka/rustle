@@ -23,7 +23,7 @@ fi
 source "$tools/host-seed.sh"
 jobs=${JOBS:-3}
 [[ $jobs =~ ^[1-9][0-9]*$ ]] || fail 'Expected a positive job count'
-target=x86_64-unknown-linux-gnu
+target=$(rustle_host_triple)
 tmp=$(realpath -e "$(mktemp -d)")
 trap 'rm -rf -- "$tmp"' EXIT
 cd "$tmp"
@@ -52,7 +52,7 @@ check_host() (
     [[ $(command -v rustup) == "$guard/rustup" ]] || fail 'Unexpected rustup on PATH'
     # The host audit intentionally excludes rustlib/src, including vendor
     # fixtures. It inspects the installed libraries, programs and plugins.
-    "${clean[@]}" PATH="$guard:/usr/bin:/bin" python3 "$tools/audit-native.py" "$mode" "$root"
+    "${clean[@]}" PATH="$guard:/usr/bin:/bin" python3 "$tools/audit-native.py" --host-target "$target" "$mode" "$root"
 )
 check_host --host "$seed"
 check_guard

@@ -9,6 +9,7 @@ import tempfile
 import tomllib
 
 TOOLS = Path(__file__).resolve().parent
+TARGET = runpy.run_path(str(Path(__file__).resolve().with_name("audit-native.py")))["native_triple"]()
 OHM = "0b38077174b1df40ae83c6f02897361f5af1d321"
 DIGESTS = {
     "Cargo.toml": "b346ae33bd9648949894510a2bcc1d1f8b78c7301c3110e4a98b68bacd3b4584",
@@ -22,7 +23,7 @@ def check(driver, *, prepared=False):
     driver = driver.resolve(strict=True)
     stamp = json.loads((driver / "rustle-sysroot.json").read_bytes())
     if (f"commit-hash: {OHM}" not in stamp["version"].splitlines()
-            or stamp["target"] != "x86_64-unknown-linux-gnu" or stamp["backend"] != "cranelift"
+            or stamp["target"] != TARGET or stamp["backend"] != "cranelift"
             or stamp["panic"] != "unwind" or not {"core", "std", "test", "proc_macro"} <= set(stamp["crates"])):
         raise SystemExit("Expected a staged Ohm Cranelift sysroot")
     # Never follow a link to a checkout or mutate a shared manifest.

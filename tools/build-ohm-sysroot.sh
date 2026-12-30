@@ -10,7 +10,7 @@ tools=$(cd "$(dirname "$0")" && pwd)
 source "$tools/host-seed.sh"
 driver=$(realpath -e "$1")
 seed=$(realpath -e "$2")
-target=x86_64-unknown-linux-gnu
+target=$(rustle_host_triple)
 pin=8eb778d04094d3af4b26580cab327e0413eb1e02
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -48,7 +48,7 @@ version=$("$driver/bin/rustc" -vV)
 if ! grep -Fxq "host: $target" <<<"$version" ||
    ! grep -Eq '^release: 1\.100\.0(-|$)' <<<"$version" ||
    ! grep -Eq '^Cranelift version: 0\.135\.' <<<"$version"; then
-    echo 'Expected Ohm 1.100.0 with Cranelift 0.135 on x86_64 GNU/Linux' >&2
+    echo 'Expected Ohm 1.100.0 with Cranelift 0.135 on the native GNU/Linux host' >&2
     exit 1
 fi
 for file in "$driver/bin/rustc" "${plugins[0]}"; do

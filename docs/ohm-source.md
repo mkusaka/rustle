@@ -1,9 +1,17 @@
 # Building the Ohm compiler from source
 
-This is an experimental port for x86-64 GNU/Linux. The regular
+The source build selects the running x86-64 or AArch64 GNU/Linux host.
+AArch64 support is experimental. The regular
 [Ohm Cargo route](host.md) runs the Rustle compiler. This workspace
 builds the fork's driver and backend against the same compiler crates.
 The released Ohm driver and the upstream Rustle plugin have different ABIs.
+
+The source path requires a matching native compiler and GNU toolchain.
+The prebuilt Ohm download used for x86-64 CI is separate. Run
+`python3 -m unittest discover -s tests -p test_ohm_platform.py` to check
+the host paths and sysroot wrapper for both architectures. This simulates
+host selection. A full native build must also compile the fork, check
+the installed artifacts and run the Cargo and driver probes.
 
 ## Checking a clean workspace
 
@@ -39,7 +47,7 @@ driver before compiling programs with it.
 
 The compiler process loads the seed's runtime from the driver's `lib`.
 Target programs use a separate standard library and libtest built by
-Ohm under `lib/rustlib/x86_64-unknown-linux-gnu/lib`. The bootstrap
+Ohm under `lib/rustlib/<host-triple>/lib`. The bootstrap
 builds rustdoc with the same seed as the compiler, using private compiler
 metadata outside the target directory. The doctest must compile and run
 using the new driver. A partial build directory is unsafe to reuse.
@@ -89,7 +97,8 @@ tools. From a clean shell select the installed compiler and Cargo together.
 ```bash
 root=$(realpath target/ohm-clean/driver)
 export PATH="$root/bin:$PATH"
-export LD_LIBRARY_PATH="$root/lib:$root/lib/rustlib/x86_64-unknown-linux-gnu/lib"
+source tools/host-seed.sh
+export LD_LIBRARY_PATH="$root/lib:$root/lib/rustlib/$(rustle_host_triple)/lib"
 printf 'Hello\n' | cargo rustle run --manifest-path examples/hosted/Cargo.toml -- 32
 cargo rustle test --manifest-path examples/features/Cargo.toml
 ```
@@ -222,7 +231,7 @@ python3 tools/ohm-lock.py "$OHM_SOURCE" ohm.host.lock --fetch
 python3 tools/ohm-lock.py "$OHM_SOURCE" ohm.host.lock --vendor "$VENDOR_DIR"
 ```
 
-`--fetch` enables a single `cargo fetch --locked` for the Linux x86-64
+`--fetch` enables a single `cargo fetch --locked` for the native GNU/Linux
 target only after Cargo reports a missing offline package. It checks the pinned
 standalone lock against both upstream graphs before fetching and
 retries metadata offline. `--vendor` uses an

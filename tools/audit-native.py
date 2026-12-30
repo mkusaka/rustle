@@ -242,8 +242,16 @@ def _tree(root, host, problems, *, target=TARGET, ohm=False):
                 problems["unrecognized-artifact"] += 1
 
 
+def native_triple():
+    system, _, _, _, machine = os.uname()
+    triple = machine + "-unknown-linux-gnu"
+    if system != "Linux" or triple not in HOST_TARGETS:
+        raise SystemExit("Expected a Linux x86-64 or AArch64 host")
+    return triple
+
+
 def audit(*, host=None, portable=None, ohm=None, host_target=TARGET):
-    if host_target not in HOST_TARGETS or (ohm is not None and host_target != TARGET):
+    if host_target not in HOST_TARGETS:
         raise AuditError("Unsupported host audit target")
     if ohm is not None and (host is not None or portable is not None):
         raise AuditError("Audit an installed Ohm driver separately")
@@ -256,7 +264,7 @@ def audit(*, host=None, portable=None, ohm=None, host_target=TARGET):
     problems = Counter()
     try:
         if ohm is not None:
-            _tree(Path(ohm), True, problems, ohm=True)
+            _tree(Path(ohm), True, problems, target=host_target, ohm=True)
         for root, is_host in ((host, True), (portable, False)):
             if root is not None:
                 _tree(Path(root), is_host, problems, target=host_target)

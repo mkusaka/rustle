@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import tempfile
@@ -133,6 +134,9 @@ def main():
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
         tree = Path(tmp) / "library"
         copy_sources(src, tree, args.backtrace, args.fetch)
+        # Modify only the private copy after validating the entire upstream tree.
+        stage = runpy.run_path(str(Path(__file__).with_name("stage-build-std.py")))
+        stage["patch_ohm_outline"](tree / "compiler-builtins/compiler-builtins/src/aarch64_outline_atomics.rs")
         cargo = shutil.which(args.cargo)
         if cargo is None:
             parser.error("Expected a nightly-compatible Cargo executable")

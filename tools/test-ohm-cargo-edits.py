@@ -10,7 +10,7 @@ import tempfile
 TOOLS = Path(__file__).resolve().parent
 AUDIT = runpy.run_path(str(TOOLS / "verify-cranelift.py"))["audit_loader"]
 GUARD = runpy.run_path(str(TOOLS / "audit-native.py"))["guard_path"]
-TARGET = "x86_64-unknown-linux-gnu"
+TARGET = runpy.run_path(str(Path(__file__).resolve().with_name("audit-native.py")))["native_triple"]()
 OHM = "0b38077174b1df40ae83c6f02897361f5af1d321"
 FORK = "3abfb697692377d6b9228c1581127155f88e2ff2"
 

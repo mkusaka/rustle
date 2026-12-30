@@ -8,7 +8,7 @@ if [[ ${1:-} == --driver-only ]]; then driver_only=1; shift; fi
 tools=$(realpath -e "$(dirname "$0")")
 source "$tools/host-seed.sh"
 root=$(realpath -e "$1")
-triple=x86_64-unknown-linux-gnu
+triple=$(rustle_host_triple)
 target="$root/lib/rustlib/$triple"
 rustc="$root/bin/rustc"
 plugins=("$target"/codegen-backends/*.so)
@@ -73,6 +73,9 @@ else
         fail 'Ohm rlib dep-info classification failed'
     grep -Fxq OK log || fail 'Ohm relink marker tests did not run'
     cat >main.rs <<'RS'
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(".global answer", "answer:", "mov w0, #42", "ret");
+#[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(".global answer", "answer:", "mov eax, 42", "ret");
 unsafe extern "C" { fn answer() -> i32; }
 fn main() {

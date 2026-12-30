@@ -32,6 +32,7 @@ class OhmRelink(unittest.TestCase):
             subprocess.run(cmd, check=True)
             text = driver.read_text()
             self.assertIn('codegen_backend.name() == "cranelift"', text)
+            self.assertIn('if t == env!("CFG_COMPILER_HOST_TRIPLE")', text)
             self.assertIn("tcx.native_libraries(LOCAL_CRATE).is_empty()", text)
             self.assertIn("inputs = tcx.ohm_relink_inputs(())", text)
 

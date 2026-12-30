@@ -191,7 +191,7 @@ then checks that decoded unwind operations recover the incoming registers
 and stack pointer at each instruction boundary. Bodies of 1 MiB or larger
 still require multiple records and are omitted.
 
-On 64-bit little-endian AArch64, the Cranelift 0.137 emitter lowers
+On 64-bit little-endian AArch64, the Cranelift 0.137 and 0.135 emitters lower
 128-bit compare-exchange directly in the function. Baseline ARMv8 uses
 LDAXP/STLXP and validates the loaded pair on mismatch. With LSE it uses
 CASPAL. The standalone test runs both forms in Unicorn on Linux ELF,
@@ -207,8 +207,19 @@ STXP to validate the observed pair and retries if another writer intervened.
 The patch is confined to the private source copies for the rebuilt sysroot
 and portable Cargo build-std. The nightly runtime is unchanged. The test
 checks for torn reads and lost updates without proving every ordering
-guarantee. The older Ohm Cranelift 0.135 build retains the separate Linux
-assembly helper.
+guarantee. The 0.135 port uses the same instruction sequence with a
+different register representation. Its isolated emitter and the Ohm
+compiler-builtins fallback are tested separately from the complete
+Ohm driver build.
+
+### ARM64 instrumentation
+
+On AArch64 GNU/Linux, `tools/test-arm-instrumentation.py` checks coverage
+counts for a function called 500 times, native trace callbacks for each
+entry and return, and two opposing training workloads. It inspects
+the branch instruction and reruns both paths in each profile-guided
+executable. It runs natively or with the GNU cross toolchain and QEMU.
+Patchable XRay sleds and the sled decoder remain x86-64 specific.
 
 ### AArch64 CPU selection
 

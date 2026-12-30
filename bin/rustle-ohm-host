@@ -33,7 +33,7 @@ def probe():
                LD_LIBRARY_PATH=os.pathsep.join(map(str, [host / "lib", host / "lib/rustlib" / target / "lib"])))
     version = cli["output"](compiler, "-vV", env=env)
     if not cli["clif_version_line"](version) or "host: " + target not in version.splitlines():
-        raise Error("Ohm host units require a registered x86-64 Cranelift compiler")
+        raise Error("Ohm host units require a registered native Cranelift compiler")
     key = hashlib.sha256(cli["file_identity"](Path(compiler)))
     for driver in sorted((host / "lib").glob("librustc_driver*.so")):
         key.update(cli["file_identity"](driver))

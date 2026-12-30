@@ -10,7 +10,7 @@ source "$tools/host-seed.sh"
 root=$(realpath -e "$1")
 plugin=$(realpath -e "$2")
 cargo=$(realpath -e "$3")
-host=x86_64-unknown-linux-gnu
+host=$(rustle_host_triple)
 libs="$root/lib/rustlib/$host"
 fail() { echo "$1" >&2; exit 1; }
 : "${RUSTLE_HOST_SEED:?Expected the Ohm compiler build seed}"
@@ -79,7 +79,7 @@ PY
     export CARGO_TARGET_DIR="$work/resident" CARGO_BUILD_BUILD_DIR="$work/resident"
     export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
     unset RUSTFLAGS CARGO_BUILD_TARGET RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC
-    unset CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER
+    unset CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER
     export LD_DEBUG=libs LD_DEBUG_OUTPUT="$work/logs/loader"
     rustle_ohm_private rustle-rustc
     if [[ -z $stage0 ]]; then export LD_DEBUG_OUTPUT="$work/logs/loader.seed"; fi

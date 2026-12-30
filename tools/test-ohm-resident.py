@@ -12,7 +12,7 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGET = "x86_64-unknown-linux-gnu"
+TARGET = runpy.run_path(str(Path(__file__).resolve().with_name("audit-native.py")))["native_triple"]()
 REVISION = "0b38077174b1df40ae83c6f02897361f5af1d321"
 MARKER = "rustle: cargo run exit status: 0, waiting for edits\n"
 

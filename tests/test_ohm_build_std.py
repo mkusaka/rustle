@@ -38,7 +38,7 @@ checksum="test"
         self.prepare = module["prepare"]
         self.check = module["check"]
         (self.driver / "rustle-sysroot.json").write_text(json.dumps({
-            "version": "commit-hash: " + module["OHM"], "target": "x86_64-unknown-linux-gnu",
+            "version": "commit-hash: " + module["OHM"], "target": module["TARGET"],
             "backend": "cranelift", "panic": "unwind", "crates": ["core", "std", "test", "proc_macro"],
         }))
         # Per-test runpy namespace, never the production pins.

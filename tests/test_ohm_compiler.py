@@ -12,7 +12,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 NATIVE = ROOT / "crates/cli/target/release/cargo-rustle"
-TRIPLE = "x86_64-unknown-linux-gnu"
+TRIPLE = runpy.run_path(str(ROOT / "tools/audit-native.py"))["native_triple"]()
 
 
 class OhmCompiler(unittest.TestCase):

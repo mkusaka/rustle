@@ -47,7 +47,7 @@ diagnose() {
     fi
 }
 trap diagnose EXIT
-host=x86_64-unknown-linux-gnu
+host=$(rustle_host_triple)
 export LD_DEBUG=libs LD_DEBUG_OUTPUT="$work/logs/loader.seed"
 rustle_use_host_seed "$seed" 8eb778d04094d3af4b26580cab327e0413eb1e02
 phase=compile

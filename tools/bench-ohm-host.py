@@ -21,7 +21,7 @@ import time
 
 TOOLS = Path(__file__).resolve().parent
 BENCH = runpy.run_path(str(TOOLS / "bench-crate.py"))
-TARGET = BENCH["TARGET"]
+TARGET = runpy.run_path(str(Path(__file__).resolve().with_name("audit-native.py")))["native_triple"]()
 invoke = BENCH["invoke"]
 BENCH["PACKAGES"]["semver"] = (
     "1.0.27", "d767eb0aabc880b29956c35734170f26ed551a859dbd361d140cdbeca61ab1e2",
@@ -47,7 +47,7 @@ def host(root, plugin, work, tuned=None):
     revision = OHM if plugin else NIGHTLY
     require(b"commit-hash: " + revision in version.splitlines() and
             b"host: " + TARGET.encode() in version.splitlines(), "unexpected host compiler")
-    flags = ["-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd"]
+    flags = ["-Clinker=gcc", *(["-Clinker-features=-lld"] if TARGET.startswith("x86_64-") else []), "-Clink-arg=-fuse-ld=bfd"]
     if plugin:
         clif, = (lib / "codegen-backends").glob("librustc_codegen_cranelift*.so")
         if tuned:

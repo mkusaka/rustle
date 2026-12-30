@@ -95,13 +95,15 @@ class NativeAudit(unittest.TestCase):
                         "--portable", self.product], check=True, capture_output=True)
         with self.assertRaisesRegex(AuditError, "foreign-target"):
             audit(host=self.host, portable=self.product)
-        for args in ({"ohm": self.host, "host_target": arm},
-                     {"host": self.host, "host_target": "riscv64gc-unknown-linux-gnu"}):
-            with self.assertRaisesRegex(AuditError, "Unsupported host"):
-                audit(**args)
+        with self.assertRaisesRegex(AuditError, "Unsupported host"):
+            audit(host=self.host, host_target="riscv64gc-unknown-linux-gnu")
+        self.install_ohm(obj)
+        audit(ohm=self.host, host_target=arm)
+        with self.assertRaisesRegex(AuditError, "foreign-target"):
+            audit(ohm=self.host)
         build("ar", "r", target / "lib/libstd-test.rlib", self.obj)
         with self.assertRaisesRegex(AuditError, "foreign-target=1"):
-            audit(host=self.host, host_target=arm)
+            audit(ohm=self.host, host_target=arm)
 
     def test_native_seed_loader_paths_and_compiler_mismatch(self):
         # Run the exact host selection and version checks with both layouts.
@@ -193,10 +195,10 @@ rustle_with_gnu_tools "$3" bash -eu -c '
         with self.assertRaisesRegex(SystemExit, "foreign-target"):
             check([root], target)
 
-    def test_only_installed_ohm_accepts_exact_runtime_sources(self):
+    def install_ohm(self, obj):
         plugin = self.host / "lib/rustle/librustc_codegen_rustle.so"
         plugin.parent.mkdir()
-        shutil.copy(self.obj, plugin)
+        shutil.copy(obj, plugin)
         for program in ("cargo-rustle", "rustle-rustc"):
             shutil.copy(self.product / program, self.host / "bin" / program)
         self.assertEqual(len(set(module["OHM_RUNTIME"])), 20)
@@ -205,6 +207,9 @@ rustle_with_gnu_tools "$3" bash -eu -c '
             path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(SCRIPT.parents[1] / relative, path)
             path.chmod(0o755)
+
+    def test_only_installed_ohm_accepts_exact_runtime_sources(self):
+        self.install_ohm(self.obj)
         audit(ohm=self.host)
         with self.assertRaisesRegex(AuditError, "unrecognized-artifact"):
             audit(host=self.host)

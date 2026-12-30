@@ -10,7 +10,9 @@ source "$tools/host-seed.sh"
 docs=$(realpath -e "$1")
 root=$(realpath -e "$2")
 cargo=$(realpath -e "$3")
-host=x86_64-unknown-linux-gnu
+host=$(rustle_host_triple)
+linker_features=()
+if [[ $host == x86_64-unknown-linux-gnu ]]; then linker_features+=(-Clinker-features=-lld); fi
 source "$tools/ohm-private.sh"
 target="$root/lib/rustlib/$host"
 revision=0b38077174b1df40ae83c6f02897361f5af1d321
@@ -41,7 +43,7 @@ export LD_LIBRARY_PATH="$root/lib:$target/lib"
 export RUSTC="$root/bin/rustc" RUSTC_WRAPPER="$tools/host-seed.sh"
 export RUSTLE_SEED_LIB="$root/lib" RUSTLE_BUILD_CLIF="${plugins[0]}"
 unset RUSTFLAGS RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_TARGET CARGO_BUILD_RUSTDOC RUSTDOCFLAGS
-unset CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER CARGO_BUILD_RUSTDOCFLAGS
+unset CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER CARGO_BUILD_RUSTDOCFLAGS
 export CARGO_ENCODED_RUSTDOCFLAGS='' CARGO_INCREMENTAL=0
 export CARGO_TARGET_DIR="$work/target" CARGO_BUILD_BUILD_DIR="$work/target"
 export CARGO_ENCODED_RUSTFLAGS="-Awarnings"$'\x1f'"--sysroot=$root"
@@ -114,7 +116,7 @@ export OHM_TEST_MARKER="$work/ran"
 export LD_DEBUG_OUTPUT="$work/logs/doctest/loader"
 timeout 120 "$candidate" --test --edition=2021 --sysroot "$root" \
     -Zunstable-options --test-builder "$RUSTC" "-Zcodegen-backend=$RUSTLE_BUILD_CLIF" \
-    -Clinker=gcc -Clinker-features=-lld -Clink-arg=-fuse-ld=bfd smoke.rs | tee results
+    -Clinker=gcc "${linker_features[@]}" -Clink-arg=-fuse-ld=bfd smoke.rs | tee results
 unset LD_DEBUG LD_DEBUG_OUTPUT
 grep -Fq '1 passed; 0 failed' results && [[ -f ran && $(<ran) =~ ^[1-9][0-9]*$ ]] ||
     fail "Expected a successful executable Ohm doctest"

@@ -4,11 +4,12 @@ import argparse
 import json
 import os
 from pathlib import Path
+import runpy
 import re
 import subprocess
 import tempfile
 
-TRIPLE = "x86_64-unknown-linux-gnu"
+TRIPLE = runpy.run_path(str(Path(__file__).resolve().with_name("audit-native.py")))["native_triple"]()
 REVISION = b"0b38077174b1df40ae83c6f02897361f5af1d321"
 UNEXPECTED = re.compile(rb"libLLVM|libclang|liblld|libLTO[.-]|LLVMgold[.-]|librustc_codegen_llvm|"
                         rb"libcompiler[-_]rt|not found", re.I)
@@ -80,7 +81,7 @@ def smoke(host, plugin, work):
         # Keep the compiler's host std out of the process loading target code.
         runtime = dict(clean, LD_LIBRARY_PATH=str(target)) if name == "shared" else clean
         cmd = [rustc, f"-Zcodegen-backend={plugin}", "--edition=2024", "-Cpanic=unwind",
-               "-Clinker=gcc", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
+               "-Clinker=gcc", *(["-Clinker-features=-lld"] if TRIPLE.startswith("x86_64-") else []), "-Clink-arg=-fuse-ld=bfd",
                "-Zbinary-dep-depinfo", f"--emit=dep-info={name}.d,link={name}", *flags, "probe.rs"]
         log = run(f"{name} compilation", cmd, compiler).stderr
         loaded = {line.split(b"calling init:", 1)[1].strip()

@@ -15,7 +15,8 @@ if (( $# == 4 )); then
        -x $driver/bin/rustle-rustc && -f $driver/rustle-sysroot.json &&
        -x $driver/bin/rustle-cli.py && -x $driver/bin/rustle-driver ]] || fail 'Incomplete Ohm Cargo CLI installation'
 fi
-target=x86_64-unknown-linux-gnu
+source "$tools/host-seed.sh"
+target=$(rustle_host_triple)
 libs="$driver/lib/rustlib/$target"
 clif=("$libs"/codegen-backends/librustc_codegen_cranelift*.so)
 [[ -x $driver/bin/rustc && -x $cargo && -f $plugin && ${#clif[@]} == 1 &&
@@ -198,7 +199,7 @@ run_suite() (
     for name in unit_answer installed_cli cross_crate_unwind; do
         grep -Fxq "test $name ... ok" test.out || fail 'Missing Ohm Cargo test result'
     done
-    python3 - "$tools" "$plugin" "${clif[0]}" "$route" "$driver/bin/cargo-rustle" <<'PY'
+    python3 - "$tools" "$plugin" "${clif[0]}" "$route" "$driver/bin/cargo-rustle" "$target" <<'PY'
 from collections import Counter
 import json
 from pathlib import Path
@@ -206,7 +207,7 @@ import runpy
 import sys
 
 tools, plugin, clif = map(Path, sys.argv[1:4])
-route, cli = sys.argv[4:]
+route, cli, host_triple = sys.argv[4:]
 audit = runpy.run_path(str(tools / "verify-cranelift.py"))["audit_loader"]
 inspect = runpy.run_path(str(tools / "audit-native.py"))["_inspect"]
 for action in ("run", "test"):
@@ -272,7 +273,7 @@ for action in ("run", "test"):
         if (not path.is_file() or not path.resolve().is_relative_to(Path("target").resolve())
                 or (path in host_objects and path.stat().st_size == 0)):
             raise SystemExit("Missing or misplaced Ohm Cargo output")
-        inspect(path, problems)
+        inspect(path, problems, target=host_triple)
     if problems:
         raise SystemExit("Invalid Ohm Cargo artifacts: " + ", ".join(sorted(problems)))
     if action == "run":

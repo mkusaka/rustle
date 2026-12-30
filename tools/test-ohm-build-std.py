@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 TOOLS = Path(__file__).resolve().parent
-TARGET = "x86_64-unknown-linux-gnu"
+TARGET = runpy.run_path(str(Path(__file__).resolve().with_name("audit-native.py")))["native_triple"]()
 
 
 def probe(driver, root, fork):
@@ -92,7 +92,7 @@ fn rebuilt_std() {
         raise SystemExit("Missing rebuilt application, macro or test")
     problems = Counter()
     for path in archives + macros + programs:
-        native["_inspect"](path, problems)
+        native["_inspect"](path, problems, target=TARGET)
     if problems:
         raise SystemExit("Rejected Ohm build-std artifacts: " + ", ".join(sorted(problems)))
     prepare["check"](driver, prepared=True)

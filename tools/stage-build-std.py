@@ -36,6 +36,28 @@ def patched_manifest(source):
 OUTLINE = Path("compiler-builtins/compiler-builtins/src/aarch64_outline_atomics.rs")
 
 
+def patch_ohm_outline(source):
+    # Ohm 1.100 uses a naked assembly implementation with the original
+    # expected value saved in x16:x17. Validate mismatches just as we do
+    # in the nightly compiler-builtins implementation below.
+    text = source.read_text()
+    anchor = """                    concat!(stxp!($ordering), " w15, x2, x3, [x4]"),
+                    "cbnz   w15, 0b",
+                    "1:",
+                    "ret","""
+    branch = '''"ccmp   x1, x17, #0, eq",
+                    "bne    1f",'''
+    if text.count(anchor) != 1 or text.count(branch) != 1:
+        raise SystemExit("Unexpected Ohm AArch64 CAS16 fallback")
+    source.write_text(text.replace(anchor, """                    concat!(stxp!($ordering), " w15, x2, x3, [x4]"),
+                    "cbnz   w15, 0b",
+                    "ret",
+                    "1:",
+                    "stxp   w15, x0, x1, [x4]",
+                    "cbnz   w15, 0b",
+                    "ret","""))
+
+
 def patch_outline(source):
     # An unsuccessful CAS still has to return an atomic snapshot. Before
     # FEAT_LSE2, a pair load by itself need not be single-copy atomic.

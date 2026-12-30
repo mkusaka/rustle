@@ -316,7 +316,6 @@ def compare_tests(src, stdout, skip_unwind, args, *, rustflags=None, stock=None)
 def validate(opts):
     arm = HOST_TARGET == NATIVE["ARM64"]
     ohm = getattr(opts, "ohm", None)
-    require(not (arm and ohm), "Ohm requires x86-64 Linux")
     stock = getattr(opts, "control_host", None)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("RUSTC", "CARGO_BUILD_", "RUSTLE_"))
            and k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "RUSTDOCFLAGS")}
@@ -331,7 +330,7 @@ def validate(opts):
         env["RUSTLE_CLIF_ONLY"] = "1"
     if ohm:
         host = ohm.resolve(strict=True)
-        target = BENCH["TARGET"]
+        target = HOST_TARGET
         tools = runpy.run_path(str(ROOT / "tools/bench-ohm-host.py"))
         with tempfile.TemporaryDirectory() as probe:
             tools["host"](host, host / "lib/rustle/librustc_codegen_rustle.so", Path(probe))

@@ -1,58 +1,8 @@
 fn rustle_arm64_atomic(fx: &FunctionCx<'_, '_, '_>) -> bool {
     let target = &fx.tcx.sess.target;
     target.arch == rustc_target::spec::Arch::AArch64
-        && (RUSTLE_PAIR_CAS || target.os == rustc_target::spec::Os::Linux)
         && target.endian == rustc_abi::Endian::Little
         && fx.pointer_type == types::I64
-}
-
-// A baseline ARMv8.0 load-exclusive pair can tear. Even on mismatch,
-// complete a store-exclusive of the observed pair to validate both halves.
-// Use five scalar arguments to avoid the even-register rule for i128.
-fn rustle_arm64_cas(
-    fx: &mut FunctionCx<'_, '_, '_>,
-    ptr: Value,
-    expected: Value,
-    replacement: Value,
-) -> Value {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut hash = DefaultHasher::new();
-    (&fx.symbol_name, fx.cgu_name.as_str(), fx.inline_asm_index).hash(&mut hash);
-    fx.inline_asm_index += 1;
-    let name = format!("__rustle_cas128_{:016x}", hash.finish());
-    fx.inline_asm.push_str(&format!(
-        r#"
-.pushsection .text.{name},"ax",%progbits
-.p2align 2
-.globl {name}
-.hidden {name}
-.type {name},%function
-{name}:
-.cfi_startproc
-1:
-ldaxp x5,x6,[x0]
-cmp x5,x1
-ccmp x6,x2,0,eq
-csel x7,x3,x5,eq
-csel x8,x4,x6,eq
-stlxp w9,x7,x8,[x0]
-cbnz w9,1b
-mov x0,x5
-mov x1,x6
-ret
-.cfi_endproc
-.size {name},.-{name}
-.popsection
-"#
-    ));
-    let (lo, hi) = fx.bcx.ins().isplit(expected);
-    let (new_lo, new_hi) = fx.bcx.ins().isplit(replacement);
-    fx.lib_call(
-        &name,
-        vec![AbiParam::new(types::I64); 5],
-        vec![AbiParam::new(types::I128)],
-        &[ptr, lo, hi, new_lo, new_hi],
-    )[0]
 }
 
 fn rustle_x64(fx: &FunctionCx<'_, '_, '_>) -> bool {
@@ -96,10 +46,7 @@ fn rustle_compare_exchange128(
     replacement: Value,
 ) -> Value {
     if rustle_arm64_atomic(fx) {
-        if RUSTLE_PAIR_CAS {
-            return fx.bcx.ins().atomic_cas(MemFlagsData::trusted(), ptr, expected, replacement);
-        }
-        return rustle_arm64_cas(fx, ptr, expected, replacement);
+        return fx.bcx.ins().atomic_cas(MemFlagsData::trusted(), ptr, expected, replacement);
     }
     if !rustle_local_cx16(fx) && rustle_libatomic(fx) {
         // The size-specific GNU runtime ABI has no weak flag. On failure

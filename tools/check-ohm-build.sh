@@ -16,8 +16,10 @@ fi
 tools=$(realpath -e "$(dirname "$0")")
 src=$(realpath -e "$1")
 work=$(realpath -m "$2")
-host=x86_64-unknown-linux-gnu
 source "$tools/host-seed.sh"
+host=$(rustle_host_triple)
+linker_features=()
+if [[ $host == x86_64-unknown-linux-gnu ]]; then linker_features+=(-Clinker-features=-lld); fi
 python3 "$tools/check-ohm-source.py" "$src" --require-lock
 mkdir "$work"
 # Build the seed outside the compiler workspace. The initial nightly
@@ -269,7 +271,7 @@ ohm_direct() {
     local fixture=$1 level=$2
     shift 2
     "$root/bin/rustc" "-Zcodegen-backend=$plugin" --edition=2024 "-Copt-level=$level" \
-        -Clinker=gcc -Clinker-features=-lld -Clink-arg=-fuse-ld=bfd "$@" \
+        -Clinker=gcc "${linker_features[@]}" -Clink-arg=-fuse-ld=bfd "$@" \
         "$tools/test-$fixture.rs" -o "$fixture-$level" && "./$fixture-$level"
 }
 for level in 0 3; do
@@ -294,8 +296,11 @@ ohm_probe library-guides python3 "$tools/compare-library-guides.py" "$root/bin/r
     --expect cac753207792989a37ffb2513ce047d2575105817da2fe70a297878d0739a2da
 ohm_probe autodiff python3 "$tools/test-autodiff.py" "$root/bin/rustc" "$plugin" \
     "$src/tests/run-make/autodiff/type-trees"
-ohm_probe xray python3 "$tools/xray-test.py" "$root/bin/rustc" "$plugin"
-ohm_probe cpu-models python3 - "$tools/test-cpu-cfg.py" "$root/bin/rustc" "$plugin" <<'PY'
+if [[ $host == aarch64-unknown-linux-gnu ]]; then
+    ohm_probe arm64-native python3 "$tools/test-aarch64-native.py" "$root/bin/rustc" "$plugin"
+else
+    ohm_probe xray python3 "$tools/xray-test.py" "$root/bin/rustc" "$plugin"
+    ohm_probe cpu-models python3 - "$tools/test-cpu-cfg.py" "$root/bin/rustc" "$plugin" <<'PY'
 import os
 import runpy
 import sys
@@ -303,6 +308,7 @@ import sys
 _, script, rustc, backend = sys.argv
 runpy.run_path(script)["check_models"]([rustc, f"-Zcodegen-backend={backend}"], dict(os.environ))
 PY
+fi
 python3 "$tools/test-ohm-build-std.py" "$root" "${edits[@]}" || probe_failure build-std
 python3 "$tools/test-ohm-cargo-edits.py" "$root" "$sysroot/bin/cargo" "${edits[@]}" || probe_failure edits
 if [[ -n ${RUSTLE_STAGE0_CLIF:-} &&
