@@ -127,6 +127,7 @@ jobs:
         run: |
           for arch in aarch64 riscv64; do
             tools/test-aarch64-musl-cli.sh target/tools/librustc_codegen_cranelift.so "$arch"
+            tools/test-musl-f128.sh target/tools/librustc_codegen_cranelift.so "$arch"
           done
       - name: Compare AArch64 and RV64 calls with LLVM under emulation
         run: |
@@ -141,6 +142,12 @@ jobs:
             echo "::group::$probe"
             python3 "$probe" "$root/bin/rustc" "$plugin" || status=1
             echo "::endgroup::"
+          done
+          python3 tools/test-cross-musl-models.py "$root/bin/rustc" "$plugin" || status=1
+          python3 tools/test-aarch64-tail.py "$root/bin/rustc" "$plugin" --musl || status=1
+          python3 tools/test-aarch64-dwarf.py "$root/bin/rustc" "$plugin" --musl || status=1
+          for probe in test-riscv64-cpu test-riscv64-zb test-riscv64-bfloat test-cross-simd-lanes; do
+            python3 "tools/$probe.py" "$root/bin/rustc" "$plugin" --target riscv64gc-unknown-linux-musl || status=1
           done
           python3 tools/test-cross-simd-lanes.py "$root/bin/rustc" "$plugin" --target aarch64-unknown-linux-musl || status=1
           python3 tools/test-aarch64-bfloat.py "$root/bin/rustc" "$plugin" --target aarch64-unknown-linux-musl || status=1
