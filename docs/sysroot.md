@@ -243,11 +243,15 @@ The following suites run individually on the pinned source archive.
 - `--libtest` runs 40 test configurations via Cargo, including custom test
   frameworks, filters and list modes. Some fixtures include expected output.
   Timing fields in libtest summaries are normalized.
-- `--check-run-results` checks another 28 binaries against both upstream
+- `--check-run-results` checks another 32 binaries against both upstream
   output streams, including empty streams. It expands the fixture directory
-  placeholder in the debug macro snapshot.
+  placeholder in the debug macro snapshot. Four async closure programs
+  use the upstream executor and compare capture, clone and drop behavior
+  against the original stdout snapshots.
 - `--revisions` runs complete or explicitly selected configurations, including edition
   ranges, trait solvers, MIR settings and method lookup combinations.
+  Drop order comparisons exercise the original 2021 and 2024 programs
+  without applying or validating the separate rustfix migration edits.
   Float classification runs with optimizations, with MIR optimization
   disabled and in constant evaluation, including the optional `f16` and
   `f128` branches when enabled by the compiler.

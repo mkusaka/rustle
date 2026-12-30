@@ -344,6 +344,34 @@ class Discovery(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             suite["options"](source, "dump", name)
 
+    def test_async_closure_checks_output_and_executor(self):
+        suite = runpy.run_path(str(runner["ROOT"] / "tools/rust-ui-results.py"))
+        case = "async-await/async-closures/drop.rs"
+        source = b"//@ aux-build:block-on.rs\n//@ check-run-results\n//@ run-pass\n"
+        self.assertEqual(runner["options"](suite["driver"](case, source), ""), ("2015", []))
+        with self.assertRaises(RuntimeError):
+            suite["driver"](case, source.replace(b"block-on", b"extra"))
+        output, executor = suite["files"](case)
+        self.assertEqual(executor, "ui/async-await/async-closures/auxiliary/block-on.rs")
+        self.assertEqual(output, "ui/async-await/async-closures/drop.run.stdout")
+        sources = {output: b"first\nsecond\n"}
+        suite["check"](case, sources, [(sources[output], b"")], "test")
+        for pair in [(b"second\nfirst\n", b""), (sources[output], b"extra")]:
+            with self.assertRaises(RuntimeError):
+                suite["check"](case, sources, [pair], "test")
+
+    def test_drop_order_editions_use_original_sources(self):
+        suite = runpy.run_path(str(runner["ROOT"] / "tools/rust-ui-revisions.py"))
+        source = (b"//@ revisions: e2021 e2024\n//@[e2021] edition: 2021\n"
+                  b"//@[e2021] run-rustfix\n//@[e2021] rustfix-only-machine-applicable\n"
+                  b"//@[e2024] edition: 2024\n//@ run-pass\n")
+        self.assertEqual(suite["matrix"](source, suite["DROP_ORDER"]), {
+            "e2021": ("2021", ["--cfg=e2021"]), "e2024": ("2024", ["--cfg=e2024"])})
+        with self.assertRaises(RuntimeError):
+            suite["matrix"](source)
+        with self.assertRaises(RuntimeError):
+            suite["matrix"](source.replace(b"[e2021] run-", b"[e2024] run-"), suite["DROP_ORDER"])
+
     def test_float_classification_revisions(self):
         matrix = runpy.run_path(str(runner["ROOT"] / "tools/rust-ui-revisions.py"))["matrix"]
         check = "--check-cfg=cfg(target_has_reliable_f16,target_has_reliable_f128)"

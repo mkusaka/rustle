@@ -142,7 +142,9 @@ PATTERN = "pattern/rfc-3627-match-ergonomics-2024/experimental/"
 OLD = ("stable2021", "classic2021", "structural2021")
 NEW = ("classic2024", "structural2024")
 SHUFFLE = "simd/monomorphize-shuffle-index.rs"
+DROP_ORDER = "drop/drop-order-comparisons.rs"
 MIXED = {
+    DROP_ORDER: (("e2021", "e2024"), ()),
     PATTERN + "mut-ref-mut.rs": (OLD, NEW),
     PATTERN + "well-typed-edition-2024.rs": (NEW, OLD),
     PATTERN + "trait-selection-sanity.rs": (("with_impl",), ("without_impl",)),
@@ -272,6 +274,12 @@ def matrix(source, name=""):
             elif tag in negative and directive == "check-fail":
                 continue
             elif name.startswith(PATTERN) and directive == "dont-require-annotations: NOTE":
+                continue
+            elif name == DROP_ORDER and tag == "e2021" and directive in {
+                "run-rustfix", "rustfix-only-machine-applicable",
+            }:
+                # Execute the original program in both editions. Testing the
+                # migration edits separately remains compiletest's job.
                 continue
             elif name == SHUFFLE and directive == "ignore-backends: gcc":
                 continue
