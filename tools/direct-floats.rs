@@ -120,7 +120,7 @@ fn rustle_float_libm(opcode: &str) -> Option<[&'static str; 3]> {
     })
 }
 
-fn rustle_float_lane(
+pub(super) fn rustle_float_lane(
     fx: &mut FunctionCx<'_, '_, '_>,
     opcode: &str,
     x: Value,
@@ -142,6 +142,7 @@ fn rustle_float_lane(
         let bits = match ty {
             types::F16 => types::I16,
             types::F128 => types::I128,
+            types::F32 | types::F64 if crate::rustle_scalar_softfloat(fx.tcx.sess) => ty.as_int(),
             _ => {
                 return match y {
                     Some(y) => fx.bcx.ins().fcopysign(x, y),
@@ -184,6 +185,36 @@ fn rustle_float_lane(
         // before applying the unary operation and narrowing once.
         return codegen_f16_f128::maybe_with_f16_to_f32(fx, x, |fx, value| {
             let ty = fx.bcx.func.dfg.value_type(value);
+            // Round using the current FPCR mode. FRINTX sets FPSR.IXC on
+            // inexact results, FRINTI does not. CLIF nearest would force
+            // ties-to-even and neither libc symbol exists on bare metal.
+            if matches!(opcode, "llvm.rint" | "llvm.nearbyint")
+                && matches!(ty, types::F32 | types::F64)
+                && crate::rustle_aarch64_fp_abi(fx.tcx.sess)
+            {
+                let instruction: u32 = match (opcode, ty) {
+                    ("llvm.rint", types::F32) => 0x1e27_4000,       // frintx s0, s0
+                    ("llvm.rint", types::F64) => 0x1e67_4000,       // frintx d0, d0
+                    ("llvm.nearbyint", types::F32) => 0x1e27_c000,  // frinti s0, s0
+                    ("llvm.nearbyint", types::F64) => 0x1e67_c000,  // frinti d0, d0
+                    _ => unreachable!(),
+                };
+                let param = AbiParam::new(ty);
+                let sig = Signature {
+                    params: vec![param],
+                    returns: vec![param],
+                    call_conv: fx.target_config.default_call_conv,
+                };
+                // A private leaf uses v0 for both argument and result.
+                // BTI c is a hint on CPUs without branch protection.
+                let code = [0xd503_245f_u32, instruction, 0xd65f_03c0];
+                let bytes = code.map(u32::to_le_bytes);
+                let id = fx.module.declare_anonymous_function(&sig).unwrap();
+                fx.module.define_function_bytes(id, 4, bytes.as_flattened(), &[]).unwrap();
+                let callee = fx.module.declare_func_in_func(id, fx.bcx.func);
+                let call = fx.bcx.ins().call(callee, &[value]);
+                return fx.bcx.inst_results(call)[0];
+            }
             let name = match (opcode, ty) {
                 ("llvm.sqrt", types::F128) => "sqrtf128",
                 ("llvm.sqrt", _) => return fx.bcx.ins().sqrt(value),

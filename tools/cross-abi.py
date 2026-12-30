@@ -45,14 +45,14 @@ fn rustle_softfloat(sess: &EarlySession) -> bool {
 # integer casts. Check lowered aggregate signatures at both ends of calls.
 after("abi/mod.rs", "    let call_conv = conv_to_call_conv(tcx.sess, fn_abi.conv, default_call_conv);", """
     if crate::rustle_softfloat(tcx.sess)
-        && fn_abi.args.iter().chain(std::iter::once(&fn_abi.ret)).any(|arg| {
+        && let Some(arg) = fn_abi.args.iter().chain(std::iter::once(&fn_abi.ret)).find(|arg| {
             let ty = arg.layout.ty;
             let scalar_bits = crate::rustle_scalar_softfloat(tcx.sess)
                 && matches!(ty.kind(), ty::Float(ty::FloatTy::F16 | ty::FloatTy::F32 | ty::FloatTy::F64 | ty::FloatTy::F128));
             !scalar_bits && (matches!(ty.kind(), ty::Float(_)) || ty.is_simd())
         })
     {
-        tcx.dcx().fatal("Rustle cannot lower floating-point or SIMD soft-float signatures");
+        tcx.dcx().fatal(format!("Rustle cannot lower floating-point or SIMD soft-float signatures: {}", arg.layout.ty));
     }""")
 after("abi/mod.rs", "    let returns = if adapted_register(&fn_abi.ret) { vec![] } else { returns };", """
     if crate::rustle_softfloat(tcx.sess)
@@ -81,7 +81,7 @@ after("base.rs", "    fx.bcx.seal_all_blocks();", """
 
 after("base.rs", "    *pool = fx.constants_cx.finalize(fx.tcx, &mut *fx.module);", """
     if crate::rustle_scalar_softfloat(tcx.sess) {
-        rustle_lower_softfloat(tcx, &mut func);
+        rustle_lower_softfloat(tcx, &mut func, &symbol_name);
     }""")
 with (src / "base.rs").open("a") as out:
     out.write("\n" + Path(__file__).with_name("scalar-softfloat.rs").read_text())
@@ -164,15 +164,65 @@ after("abi/mod.rs", "        // FIXME any way to reuse the abi adjustment code i
             return Cow::Owned(vec![self.bcx.ins().fadd(whole, step)]);
         }""")
 
-# Core's fallback bodies are unavailable in freestanding no_core crates.
-# Keep fabs bitwise, and use the direct half FMA helper to avoid rounding
-# the multiply or narrowing an intermediate result through binary32.
-after("intrinsics/mod.rs", "                (sym::fabs, F32 | F64) => Codegen(fx.bcx.ins().fabs(x)),", """
-                (sym::fabs, F16) if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => {
-                    let bits = codegen_bitcast(fx, types::I16, x);
-                    let mask = fx.bcx.ins().iconst(types::I16, 0x7fff);
-                    let bits = fx.bcx.ins().band(bits, mask);
-                    Codegen(codegen_bitcast(fx, types::F16, bits))
+# Keep the sign operations bitwise. Promoting a signaling NaN to a
+# wider floating-point type can change its payload before copysign.
+after("intrinsics/mod.rs", "    let (name, arg_count, ty, clif_ty) = match intrinsic {", """
+        sym::copysignf16 | sym::copysignf128 if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => {
+            intrinsic_args!(fx, args => (x, y); intrinsic);
+            let x = x.load_scalar(fx);
+            let y = y.load_scalar(fx);
+            let val = llvm::rustle_float_lane(fx, "llvm.copysign", x, Some(y));
+            ret.write_cvalue(fx, CValue::by_val(val, ret.layout()));
+            return true;
+        }""")
+
+# Ohm uses width-specific intrinsic symbols for these operations.
+# Its generic fabs already handles half and quad, while exp/log/sin/cos
+# share the newer compiler's generic dispatch below.
+legacy_half = "sym::fmaf16 =>" in (src / "intrinsics/mod.rs").read_text()
+if legacy_half:
+    after("intrinsics/mod.rs", "    let (name, arg_count, ty, clif_ty) = match intrinsic {", """
+        sym::sqrtf16 | sym::floorf16 | sym::ceilf16 | sym::truncf16
+        | sym::roundf16 | sym::round_ties_even_f16 if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => {
+            intrinsic_args!(fx, args => (x); intrinsic);
+            let x = x.load_scalar(fx);
+            let op = match intrinsic {
+                sym::sqrtf16 => "llvm.sqrt",
+                sym::floorf16 => "llvm.floor",
+                sym::ceilf16 => "llvm.ceil",
+                sym::truncf16 => "llvm.trunc",
+                sym::roundf16 => "llvm.round",
+                sym::round_ties_even_f16 => "llvm.roundeven",
+                _ => unreachable!(),
+            };
+            let value = llvm::rustle_float_lane(fx, op, x, None);
+            ret.write_cvalue(fx, CValue::by_val(value, ret.layout()));
+            return true;
+        }
+        sym::powf16 if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => {
+            intrinsic_args!(fx, args => (x, y); intrinsic);
+            let x = x.load_scalar(fx);
+            let y = y.load_scalar(fx);
+            let value = llvm::rustle_float_lane(fx, "llvm.pow", x, Some(y));
+            ret.write_cvalue(fx, CValue::by_val(value, ret.layout()));
+            return true;
+        }
+        sym::fmaf16 | sym::fmuladdf16 if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => {
+            intrinsic_args!(fx, args => (x, y, z); intrinsic);
+            let x = x.load_scalar(fx);
+            let y = y.load_scalar(fx);
+            let z = z.load_scalar(fx);
+            let value = codegen_f16_f128::fma_f16(fx, x, y, z);
+            ret.write_cvalue(fx, CValue::by_val(value, ret.layout()));
+            return true;
+        }""")
+else:
+    # Core's fallback bodies are unavailable in freestanding no_core crates.
+    # Keep fabs bitwise, and use the direct half FMA helper to avoid rounding
+    # the multiply or narrowing an intermediate result through binary32.
+    after("intrinsics/mod.rs", "                (sym::fabs, F32 | F64) => Codegen(fx.bcx.ins().fabs(x)),", """
+                (sym::fabs, F16 | F128) if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => {
+                    Codegen(llvm::rustle_float_lane(fx, "llvm.fabs", x, None))
                 }
                 (sym::sqrt | sym::floor | sym::ceil | sym::trunc | sym::round | sym::round_ties_even, F16)
                     if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => {
@@ -191,10 +241,39 @@ after("intrinsics/mod.rs", "                (sym::fabs, F32 | F64) => Codegen(fx
                         }
                     }))
                 }""")
-after("intrinsics/mod.rs", "                (sym::fma, F128) => Fallback(\"fmaf128\"),", """
+    after("intrinsics/mod.rs", "                (sym::fma, F128) => Fallback(\"fmaf128\"),", """
                 (sym::fma | sym::fmuladd, F16) if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => {
                     Codegen(codegen_f16_f128::fma_f16(fx, x, y, z))
                 }""")
+
+# Match the half-precision libm ABI used for direct scalar intrinsics.
+# In no_core crates a declared Rust intrinsic can lack a fallback body.
+after("intrinsics/mod.rs", '                (sym::exp, F32) => Fallback("expf"),', """
+                (sym::exp | sym::exp2 | sym::log | sym::log2 | sym::log10 | sym::sin | sym::cos, F16)
+                    if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => {
+                    let op = match intrinsic {
+                        sym::exp => "llvm.exp",
+                        sym::exp2 => "llvm.exp2",
+                        sym::log => "llvm.log",
+                        sym::log2 => "llvm.log2",
+                        sym::log10 => "llvm.log10",
+                        sym::sin => "llvm.sin",
+                        sym::cos => "llvm.cos",
+                        _ => unreachable!(),
+                    };
+                    Codegen(llvm::rustle_float_lane(fx, op, x, None))
+                }""")
+if not legacy_half:
+    after("intrinsics/mod.rs", '                (sym::powf, F32) => Fallback("powf"),', """
+                (sym::powf, F16) if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => {
+                    Codegen(llvm::rustle_float_lane(fx, "llvm.pow", x, Some(y)))
+                }""")
+    path = src / "intrinsics/mod.rs"
+    code = path.read_text()
+    anchor = 'Codegen(_) => span_bug!(source_info.span, "`powf` is always lowered to a libcall"),'
+    if code.count(anchor) != 1:
+        raise SystemExit("Unexpected powf result dispatch")
+    path.write_text(code.replace(anchor, "Codegen(value) => value,"))
 
 # AArch64 and RV64 Linux musl provide binary128 math through long double.
 # Leave operations supplied by compiler-builtins (e.g. sqrtf128 and
@@ -482,7 +561,7 @@ softfloat_before("base.rs", "                                ty::Float(_) => CVa
 
 softfloat_before("cast.rs", "    if from_ty.is_int() && to_ty.is_int() {", """
     if crate::rustle_scalar_softfloat(fx.tcx.sess) && from_ty != to_ty {
-        if matches!(from_ty, types::F32 | types::F64) && to_ty.is_int() && to_ty.bits() <= 64 {
+        if matches!(from_ty, types::F32 | types::F64) && to_ty.is_int() {
             return rustle_soft_to_int(fx, from, to_ty, to_signed);
         }
         let conversion = match (from_ty, to_ty) {
@@ -527,3 +606,46 @@ after("value_and_place.rs", "            ty::Float(FloatTy::F128) => {", """
                     let pair = fx.bcx.ins().iconcat(lo, hi);
                     return CValue::by_val(codegen_bitcast(fx, types::F128, pair), layout);
                 }""")
+
+# Sign changes must preserve signed zero and signaling NaN payloads.
+after("intrinsics/mod.rs", "    let (name, arg_count, ty, clif_ty) = match intrinsic {", """
+        sym::copysignf16 | sym::copysignf32 | sym::copysignf64 | sym::copysignf128
+            if crate::rustle_scalar_softfloat(fx.tcx.sess) =>
+        {
+            intrinsic_args!(fx, args => (x, y); intrinsic);
+            let x = x.load_scalar(fx);
+            let y = y.load_scalar(fx);
+            let val = llvm::rustle_float_lane(fx, "llvm.copysign", x, Some(y));
+            ret.write_cvalue(fx, CValue::by_val(val, ret.layout()));
+            return true;
+        }""")
+softfloat_before("intrinsics/mod.rs", "                (sym::fabs, F32 | F64) => Codegen(fx.bcx.ins().fabs(x)),", """
+                (sym::fabs, _) if crate::rustle_scalar_softfloat(fx.tcx.sess) => {
+                    Codegen(llvm::rustle_float_lane(fx, "llvm.fabs", x, None))
+                }
+""")
+
+# Ohm 1.100 uses separate intrinsics for each width.
+legacy_round = "sym::floorf32 =>" in (src / "intrinsics/mod.rs").read_text()
+for symbol, mode in (("floor", "Floor"), ("ceil", "Ceil"), ("trunc", "Trunc"),
+                     ("round", "Round"), ("round_ties_even", "TiesEven")):
+    if legacy_round:
+        stem = symbol + ("_" if symbol == "round_ties_even" else "")
+        after("intrinsics/mod.rs", "    let (name, arg_count, ty, clif_ty) = match intrinsic {", f"""
+        sym::{stem}f16 | sym::{stem}f32 | sym::{stem}f64
+            if crate::rustle_scalar_softfloat(fx.tcx.sess) =>
+        {{
+            intrinsic_args!(fx, args => (x); intrinsic);
+            let x = x.load_scalar(fx);
+            let val = rustle_soft_round(fx, SoftRound::{mode}, x);
+            ret.write_cvalue(fx, CValue::by_val(val, ret.layout()));
+            return true;
+        }}""")
+    else:
+        softfloat_before("intrinsics/mod.rs", "                (sym::fabs, F32 | F64) => Codegen(fx.bcx.ins().fabs(x)),", f"""
+                (sym::{symbol}, F16 | F32 | F64) if crate::rustle_scalar_softfloat(fx.tcx.sess) => {{
+                    Codegen(rustle_soft_round(fx, SoftRound::{mode}, x))
+                }}
+""")
+with (src / "intrinsics/mod.rs").open("a") as out:
+    out.write("\n" + Path(__file__).with_name("softfloat-round.rs").read_text())

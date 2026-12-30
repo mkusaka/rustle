@@ -1,7 +1,7 @@
 // Soft-float ABIs carry scalar FP bits in integer registers. Keep
 // nominal CLIF types while building MIR places and calls. Once all blocks
 // are sealed, rewrite both sides of each call and each SSA edge together.
-fn rustle_lower_softfloat(tcx: TyCtxt<'_>, func: &mut cranelift_codegen::ir::Function) {
+fn rustle_lower_softfloat(tcx: TyCtxt<'_>, func: &mut cranelift_codegen::ir::Function, name: &str) {
     use cranelift_codegen::ir::{InstructionData as Data, Opcode, ValueDef, types};
     use rustc_data_structures::fx::FxHashMap;
 
@@ -34,7 +34,7 @@ fn rustle_lower_softfloat(tcx: TyCtxt<'_>, func: &mut cranelift_codegen::ir::Fun
                     | Opcode::Call | Opcode::CallIndirect | Opcode::TryCall | Opcode::TryCallIndirect
                     | Opcode::ReturnCall | Opcode::ReturnCallIndirect)
             {
-                tcx.dcx().fatal("Rustle cannot emit arithmetic on floating-point values on a soft-float target");
+                tcx.dcx().fatal(format!("Rustle cannot emit arithmetic on floating-point values on a soft-float target: {:?} in {name}", dfg.insts[inst].opcode()));
             }
         }
     }
@@ -51,6 +51,20 @@ fn rustle_lower_softfloat(tcx: TyCtxt<'_>, func: &mut cranelift_codegen::ir::Fun
             ValueDef::Union(..) => unreachable!("union before optimization"),
         };
         remap.insert(v, new);
+    }
+    if let Some(labels) = &mut dfg.values_labels {
+        for (old, new) in &remap {
+            if let Some(label) = labels.remove(old) {
+                labels.insert(*new, label);
+            }
+        }
+        for label in labels.values_mut() {
+            if let cranelift_codegen::ir::ValueLabelAssignments::Alias { value, .. } = label
+                && let Some(&new) = remap.get(value)
+            {
+                *value = new;
+            }
+        }
     }
     for block in f.layout.blocks() {
         for inst in f.layout.block_insts(block) {

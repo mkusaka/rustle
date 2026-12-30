@@ -1,6 +1,7 @@
 """Run bare-metal ARM64 and RV64 scalar arithmetic with soft-float runtime helpers."""
 import math
 import operator
+import os
 import random
 from pathlib import Path
 import runpy
@@ -17,45 +18,88 @@ def casts(arm):
     rng = random.Random(164)
     mask = (1 << 64) - 1
 
-    def probe(src, dst, cases):
+    def probe(src, dst, cases, op="cast", expr=None):
         nonlocal source, asm, count
-        name = f"cast_{src}_{dst}"
+        name = f"{op}_{src}_{dst}"
+        expr = expr or f"x as {dst}"
         source += f"""
 #[unsafe(no_mangle)]
-pub extern "C" fn {name}(x: {src}) -> {dst} {{ x as {dst} }}
+pub extern "C" fn {name}(x: {src}) -> {dst} {{ {expr} }}
 """
-        shift = 64 - int(dst[1:])
+        wide = int(dst[1:]) == 128
+        shift = 0 if wide else 64 - int(dst[1:])
         asm += ".pushsection .rodata\n.balign 8\n" + name + "_data:\n"
+        compact = src == dst == "f16"
+        rows = []
         for x, expected in cases:
-            asm += f"    .quad {x & mask}, {(expected << shift) & mask}\n"
+            if compact:
+                rows.append(f"    .short {x}, {expected}\n")
+            else:
+                rows.append(f"    .quad {x & mask}, {(x >> 64) & mask}, "
+                            f"{(expected << shift) & mask}, {(expected >> 64) & mask}\n")
             count += 1
+        asm += "".join(rows)
         asm += name + "_end:\n.popsection\n"
-        if arm:
+        if compact and arm:
             asm += f"""
     ldr x19, ={name}_data
     ldr x20, ={name}_end
 1:
-    ldr x0, [x19]
+    ldrh w0, [x19]
+    bl {name}
+    and w0, w0, #65535
+    ldrh w9, [x19, #2]
+    cmp w0, w9
+    b.ne .Lfail
+    add x19, x19, #4
+    cmp x19, x20
+    b.ne 1b
+"""
+        elif compact:
+            asm += f"""
+    lla s0, {name}_data
+    lla s1, {name}_end
+1:
+    lhu a0, 0(s0)
+    call {name}
+    slli a0, a0, 48
+    srli a0, a0, 48
+    lhu t0, 2(s0)
+    bne a0, t0, .Lfail
+    addi s0, s0, 4
+    bne s0, s1, 1b
+"""
+        elif arm:
+            high = "cmp x1, x10; b.ne .Lfail" if wide else ""
+            asm += f"""
+    ldr x19, ={name}_data
+    ldr x20, ={name}_end
+1:
+    ldp x0, x1, [x19]
     bl {name}
     lsl x0, x0, #{shift}
-    ldr x9, [x19, #8]
+    ldp x9, x10, [x19, #16]
     cmp x0, x9
     b.ne .Lfail
-    add x19, x19, #16
+    {high}
+    add x19, x19, #32
     cmp x19, x20
     b.ne 1b
 """
         else:
+            high = "ld t1, 24(s0); bne a1, t1, .Lfail" if wide else ""
             asm += f"""
     lla s0, {name}_data
     lla s1, {name}_end
 1:
     ld a0, 0(s0)
+    ld a1, 8(s0)
     call {name}
     slli a0, a0, {shift}
-    ld t0, 8(s0)
+    ld t0, 16(s0)
     bne a0, t0, .Lfail
-    addi s0, s0, 16
+    {high}
+    addi s0, s0, 32
     bne s0, s1, 1b
 """
 
@@ -80,7 +124,7 @@ pub extern "C" fn {name}(x: {src}) -> {dst} {{ x as {dst} }}
         values = {rng.getrandbits(width) for _ in range(128)}
         for x in (0.0, -0.0, 0.75, -0.75, 1.5, -1.5, math.inf, -math.inf, math.nan):
             values.add(bits(x, width))
-        for exp in (7, 8, 15, 16, 31, 32, 63, 64):
+        for exp in (7, 8, 15, 16, 31, 32, 63, 64, 86, 87, 88, 115, 116, 117, 127, 128):
             for sign in (-1, 1):
                 for offset in (-1, 0, 1):
                     values.add(bits(sign << exp, width) + offset)
@@ -88,7 +132,7 @@ pub extern "C" fn {name}(x: {src}) -> {dst} {{ x as {dst} }}
         for other in (16, 32, 64):
             if other != width:
                 probe(f"f{width}", f"f{other}", [(raw, bits(x, other)) for raw, x in floats if not math.isnan(x)])
-        for n in (8, 16, 32, 64):
+        for n in (8, 16, 32, 64, 128):
             for signed in (False, True):
                 lo = -(1 << (n - 1)) if signed else 0
                 hi = (1 << (n - int(signed))) - 1
@@ -100,7 +144,47 @@ pub extern "C" fn {name}(x: {src}) -> {dst} {{ x as {dst} }}
                 if n == 64 and not signed:
                     ints += [(1 << 63) + (1 << 39) + k for k in (-1, 0, 1)]
                 probe(name, f"f{width}", [(x, rounded(x, width)) for x in ints])
-    return source, asm, count
+    casts = count
+    source += "#[rustc_intrinsic] fn fabs<T>(x: T) -> T;\n"
+    for width, fraction in ((16, 10), (32, 23), (64, 52), (128, 112)):
+        ty = f"f{width}"
+        source += f"#[rustc_intrinsic] fn copysign{ty}(x: {ty}, y: {ty}) -> {ty};\n"
+        sign = 1 << (width - 1)
+        infinity = sign - (1 << fraction)
+        # Include both quiet and signaling NaNs. Compare the full payload.
+        values = [0, 1, infinity, infinity + 1, infinity + (1 << (fraction - 1)), sign - 1]
+        values.extend(rng.getrandbits(width - 1) for _ in range(128))
+        values += [x | sign for x in values]
+        positive = [(x, x & (sign - 1)) for x in values]
+        negative = [(x, x | sign) for x in values]
+        probe(ty, ty, positive, "abs", "fabs(x)")
+        probe(ty, ty, positive, "plus", f"copysign{ty}(x, 0.0)")
+        probe(ty, ty, negative, "minus", f"copysign{ty}(x, -0.0)")
+    signs = count - casts
+    modes = {"floor": math.floor, "ceil": math.ceil, "trunc": math.trunc,
+             "round": lambda x: math.floor(abs(x)) + (abs(x) - math.floor(abs(x)) >= 0.5),
+             "round_ties_even": round}
+    for op in modes:
+        source += f"#[rustc_intrinsic] fn {op}<T>(x: T) -> T;\n"
+    for width, fmt in ((16, "<e"), (32, "<f"), (64, "<d")):
+        ty = f"f{width}"
+        if width == 16 and os.environ.get("RUSTLE_SOFTFLOAT_ALL_HALF") == "1":
+            values = range(1 << 16)
+        else:
+            values = {rng.getrandbits(width) for _ in range(512)}
+            for x in (0.0, -0.0, math.inf, -math.inf):
+                values.add(bits(x, width))
+            for n in range(-8, 8):
+                for offset in (-1, 0, 1):
+                    values.add(bits(n + 0.5, width) + offset)
+        floats = [(raw, struct.unpack(fmt, raw.to_bytes(width // 8, "little"))[0]) for raw in sorted(values)]
+        for op, function in modes.items():
+            # NaN payloads after rounding are unspecified. Retain the sign
+            # of zero explicitly because Python's integer results lose it.
+            pairs = [(raw, bits(math.copysign(function(x), x), width) if math.isfinite(x) else raw)
+                     for raw, x in floats if not math.isnan(x)]
+            probe(ty, ty, pairs, op, f"{op}(x)")
+    return source, asm, (casts, signs, count - casts - signs)
 
 
 def quad_words(value):
@@ -135,7 +219,7 @@ def quad_call(arm, name, a, b, expected, boolean):
 
 
 def fixture(arm):
-    source = "#![feature(f16, f128)]\n" + BASE
+    source = "#![feature(f16, f128, intrinsics)]\n" + BASE
     source += """
 #[lang = "legacy_receiver"] pub trait LegacyReceiver {}
 impl<T: PointeeSized> LegacyReceiver for &T {}
@@ -277,7 +361,7 @@ def main(compiler, backend, target, runtime):
                 f"-Copt-level={level}", "-Aunused-variables", "-o", "math.o", "-", input=source)
             run(prefix + "ld", "--gc-sections", "--no-relax", "-o", "probe", "entry.o", "math.o", runtime)
             run(*runner, "./probe")
-            print(f"{target} O{level} scalar arithmetic, comparisons and {count} casts passed", flush=True)
+            print(f"{target} O{level} scalar arithmetic, comparisons, {count[0]} casts, {count[1]} sign and {count[2]} rounding checks passed", flush=True)
 
 
 if __name__ == "__main__":

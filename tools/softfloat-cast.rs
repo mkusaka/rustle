@@ -35,6 +35,34 @@ fn rustle_soft_to_int(
     let precision = to.bits() - u32::from(signed);
     let overflow = fx.bcx.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, exponent,
         bias + i64::from(precision));
+    if to == types::I128 {
+        // A significand is at most 53 bits. Form the high word from the
+        // bits shifted out of the low word or from the full significand
+        // when the shift crosses a word boundary.
+        let zero = fx.bcx.ins().iconst(types::I64, 0);
+        let high_only = fx.bcx.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, shift, 64);
+        let grows = fx.bcx.ins().icmp_imm_s(IntCC::SignedGreaterThan, shift, 0);
+        let low = fx.bcx.ins().select(high_only, zero, magnitude);
+        let spill = fx.bcx.ins().select(grows, right, zero);
+        let high = fx.bcx.ins().select(high_only, left, spill);
+        let positive = fx.bcx.ins().iconcat(low, high);
+        let full_zero = fx.bcx.ins().iconcat(zero, zero);
+        let negative = if signed {
+            let nonzero = fx.bcx.ins().icmp_imm_u(IntCC::NotEqual, low, 0);
+            let borrow = fx.bcx.ins().uextend(types::I64, nonzero);
+            let neg_low = fx.bcx.ins().ineg(low);
+            let neg_high = fx.bcx.ins().ineg(high);
+            let neg_high = fx.bcx.ins().isub(neg_high, borrow);
+            fx.bcx.ins().iconcat(neg_low, neg_high)
+        } else {
+            full_zero
+        };
+        let (min, max) = type_min_max_value(&mut fx.bcx, to, signed);
+        let saturated = fx.bcx.ins().select(sign, min, max);
+        let converted = fx.bcx.ins().select(sign, negative, positive);
+        let value = fx.bcx.ins().select(overflow, saturated, converted);
+        return fx.bcx.ins().select(zero_result, full_zero, value);
+    }
     let max_bits = (u64::MAX >> (64 - precision)) as i64;
     let max = fx.bcx.ins().iconst(types::I64, max_bits);
     let positive = fx.bcx.ins().select(overflow, max, magnitude);

@@ -933,8 +933,11 @@ On `aarch64-unknown-none-softfloat`, `aarch64v8r-unknown-none-softfloat`
 and the three RV64 LP64 targets above, Rustle carries scalar `f16`, `f32`,
 `f64` and `f128` in integer registers. It lowers addition, subtraction,
 multiplication, division and comparisons to soft-float runtime calls.
-Negation flips the sign bit. The cast probe checks conversions between
-`f16`, `f32` and `f64`, conversions to and from 8-, 16-, 32- and 64-bit
+Negation, absolute value and copy-sign operate on sign bits and preserve
+NaN payloads. Rustle also lowers `floor`, `ceil`, `trunc`, `round` and
+`round_ties_even` for `f16`, `f32` and `f64` with integer instructions.
+The cast probe checks conversions between
+`f16`, `f32` and `f64`, conversions to and from 8-, 16-, 32-, 64- and 128-bit
 integers, and an exact `f128` round trip through `f64`. SIMD signatures
 remain unsupported on these targets.
 
@@ -952,9 +955,11 @@ done
 The probe also accepts `aarch64v8r-unknown-none-softfloat` with the AArch64
 soft-float archive and `riscv64im-unknown-none-elf` with RV64IM LP64
 `libgcc.a`. It checks arithmetic, six comparisons including unordered
-inputs, and 6,955 casts at each of optimization levels 0 and 3. These
-are user-mode checks with prebuilt runtime helpers. They do not boot
-a board or rebuild the standard library.
+inputs, 9,561 casts, 3,216 sign operations and 8,345 rounding cases at
+each of optimization levels 0 and 3. Set `RUSTLE_SOFTFLOAT_ALL_HALF=1`
+to check rounding for every non-NaN `f16` bit pattern. These are user-mode
+checks with prebuilt runtime helpers. They do not boot a board or rebuild
+the standard library.
 
 ### Compiler declarations and gate probes
 
@@ -1286,6 +1291,21 @@ and four ignored cases across 28 modules. The Ohm host build uses
 `--expect` with the digest of the sorted control results so that it can
 verify the same cases without invoking LLVM on the candidate host.
 
+### AArch64 binary16 math intrinsics
+
+For Rust `f16` intrinsics without a fallback body, Rustle widens the
+inputs exactly to `f32`, calls the corresponding single-precision libm
+function, then narrows the result once. This covers `exp`, `exp2`, `log`,
+`log2`, `log10`, `sin`, `cos` and `powf`. It requires a target libm.
+
+Run `tools/test-aarch64-half-math.sh "$root/bin/rustc" "$plugin"` with
+AArch64 GNU GCC, static glibc, the musl target's self-contained runtime
+and QEMU. The [probe](../tools/test-aarch64-half-math.sh) compiles
+`no_core` wrappers and compares against C libm on GNU/Linux and musl
+Linux at O0 and O3. Each configuration checks 983,040 results covering
+every binary16 input for the seven unary operations and eight fixed
+exponents for `powf`. NaNs are compared by class.
+
 ### AArch64 binary16 conversions
 
 On supported AArch64 hard-float targets, scalar casts between `f16` and
@@ -1301,14 +1321,26 @@ and plugin paths to check all 65,536 half encodings on bare metal at O3
 and test both signs at and immediately around each finite rounding
 boundary for both source precisions.
 
+The [wide sign probe](../tools/test-aarch64-wide-sign.py) checks
+`fabs`, `copysignf16` and `copysignf128` in a `no_core` crate without
+fallback functions. The expected results come from integer masks that
+preserve every non-sign bit. Pass `--exhaustive` after the compiler and
+plugin paths to include all binary16 inputs for both source signs and
+absolute value on bare metal at O3. On that configuration the pinned
+stock compiler quieted 1,022 signaling NaNs for each sign in `copysignf16`.
+The binary128 cases exercise every payload bit on both sides of the
+64-bit word boundary.
+
 ### AArch64 floating-point rounding
 
 On the supported hard-float targets, Rustle lowers `round` to truncation,
 an exact fractional comparison and a signed increment. This avoids a
 libm dependency and handles the predecessor of 0.5, which would round
 incorrectly if 0.5 were added first. SIMD ties-to-even rounding uses
-the nearest-integer instruction. Operations that consult the current
-rounding mode, such as `rint` and `nearbyint`, remain separate libcalls.
+the nearest-integer instruction. For binary16, binary32 and
+binary64, direct `rint` and `nearbyint` intrinsics use local FRINTX and
+FRINTI helpers that follow the current rounding mode. Binary16 inputs
+widen exactly to binary32. Binary128 still needs runtime functions.
 
 The [rounding probe](../tools/test-aarch64-round.py) runs without a
 target sysroot. It checks scalar and SIMD rounding for binary16, binary32
@@ -1319,6 +1351,16 @@ permitted contraction for `fmuladd`. Run it with the compiler and plugin
 paths to check 1,408 results per target and optimization level. Adding
 `--exhaustive` sweeps all binary16 inputs for the bare-metal O3 build,
 with fixed multiplier 1.5 and addend 0.5 for the multiply-add checks.
+
+The [dynamic rounding probe](../tools/test-aarch64-fpcr.py) links
+freestanding ELF files for bare metal, GNU/Linux and musl Linux at O0
+and O3 with GNU `aarch64-linux-gnu-ld`. There are no startup objects,
+compiler runtimes or math libraries on the link line. It exercises
+scalar and 128-bit SIMD forms for binary16, binary32 and binary64 under
+all four FPCR rounding modes. It also checks the invalid and inexact
+flags and verifies that a previously set divide-by-zero flag survives.
+The probe takes compiler and plugin paths and requires Unicorn and
+pyelftools.
 
 ### AArch64 absolute min/max and power-of-two scaling
 
