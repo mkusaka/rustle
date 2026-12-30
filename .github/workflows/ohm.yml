@@ -1,0 +1,45 @@
+name: Ohm compiler
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/ohm.yml
+      - 'tools/*ohm*'
+      - 'tests/test_ohm*.py'
+      - tools/host-seed.sh
+      - tools/bootstrap-host.sh
+      - tools/stage-codegen.py
+      - tools/audit-native.py
+permissions:
+  contents: read
+jobs:
+  rebuild:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the native host and pinned Ohm sources
+        run: |
+          test "$(uname -sm)" = "Linux ${{ matrix.arch }}"
+          tools/fetch-ohm-source.sh "$RUNNER_TEMP/ohm"
+          OHM_SOURCE="$RUNNER_TEMP/ohm" python3 tests/test_ohm_staging.py
+      - name: Bootstrap Rustle with native Cranelift
+        run: |
+          rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src,rustc-codegen-cranelift-preview
+          tools/build-cranelift.sh
+          RUSTLE_STAGE0_CLIF="$PWD/target/tools/librustc_codegen_cranelift.so" \
+            tools/bootstrap-host.sh "$RUNNER_TEMP/seed"
+      - name: Rebuild and audit the isolated Ohm driver and standard library
+        run: |
+          tools/test-ohm-seed.sh "$RUNNER_TEMP/ohm" "$RUNNER_TEMP/seed" "$RUNNER_TEMP/rebuilt"

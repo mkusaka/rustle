@@ -13,6 +13,14 @@ the host paths and sysroot wrapper for both architectures. This simulates
 host selection. A full native build must also compile the fork, check
 the installed artifacts and run the Cargo and driver probes.
 
+The [Ohm compiler workflow](../.github/workflows/ohm.yml) runs on native
+x86-64 and AArch64 Linux runners for changes to the listed compiler,
+staging and audit files on main. It also accepts manual runs. Each job
+builds a Rustle seed with the pinned nightly, then runs the isolated
+`tools/test-ohm-seed.sh` check below with the seed's Cargo. A successful
+seed bootstrap alone does not count as an Ohm driver build. The separate
+`--ohm-cargo` option also rebuilds the fork's Cargo frontend.
+
 ## Checking a clean workspace
 
 From a checkout with the [pinned nightly and compiler components](host.md),
