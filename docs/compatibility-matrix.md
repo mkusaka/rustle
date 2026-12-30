@@ -1044,6 +1044,8 @@ to C. Separate calls pass unnamed records from Rust to C and forward a
 C list through a Rust variadic definition back to C. The latter uses C
 `va_arg` because Rust's `VaArgSafe` excludes records. The three paths
 run with LLVM and Rustle at levels 0 and 3 for 972 checks per target.
+Use `--musl` on either script for a freestanding C object linked into
+a static Rust executable using the pinned musl standard library.
 
 Three more record layouts contain two to four `f16` fields, as both
 named and unnamed arguments. The C side uses `__fp16` on AArch64 and

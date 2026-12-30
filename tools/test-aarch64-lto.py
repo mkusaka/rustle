@@ -1,8 +1,8 @@
 """Run AArch64 or RV64 CLIF LTO across Rust rlibs, global assembly and native objects."""
+import argparse
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 
 DEP = """
@@ -33,9 +33,17 @@ int main(void) { return obj_rust(13) != 42 || obj_asm() != 17; }
 """
 
 
-def main(compiler, plugin, rv64=False):
+def main(rv64=False):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("compiler", type=Path)
+    parser.add_argument("plugin", type=Path)
+    parser.add_argument("--musl", action="store_true")
+    args = parser.parse_args()
+    compiler = args.compiler.resolve(strict=True)
+    plugin = args.plugin.resolve(strict=True)
     arch = "riscv64" if rv64 else "aarch64"
-    target = "riscv64gc-unknown-linux-gnu" if rv64 else "aarch64-unknown-linux-gnu"
+    gnu_target = "riscv64gc-unknown-linux-gnu" if rv64 else "aarch64-unknown-linux-gnu"
+    target = gnu_target.removesuffix("gnu") + "musl" if args.musl else gnu_target
     marker = "(rustle-rv64-lto-v1)" if rv64 else "(rustle-aarch64-lto-v1)"
     machine = b"\xf3\x00" if rv64 else b"\xb7\x00"
     api = API.replace("INSTRUCTION", "li a0, 17" if rv64 else "mov w0, #17")
@@ -43,20 +51,29 @@ def main(compiler, plugin, rv64=False):
     if marker not in report.split():
         raise SystemExit(f"Missing {arch} CLIF LTO marker")
     prefix, runner = "", []
-    if f"host: {target}" not in report:
+    if f"host: {target}" not in report and f"host: {gnu_target}" not in report:
         prefix = f"{arch}-linux-gnu-"
         guest_lib = os.getenv(f"QEMU_{arch.upper()}_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu"))
-        runner = [f"qemu-{arch}", "-L", guest_lib]
+        runner = [f"qemu-{arch}"]
+        if not args.musl:
+            runner += ["-L", guest_lib]
     gcc = prefix + "gcc"
     env = dict(os.environ, RUSTC_BOOTSTRAP="1", LC_ALL="C")
     cmd = [compiler, f"-Zcodegen-backend={plugin}", "--edition=2024", "--target=" + target,
            "-Clinker=" + gcc, "-Clink-arg=-fuse-ld=bfd", "-Copt-level=3"]
+    if args.musl:
+        cmd.extend(["-Clink-self-contained=yes", "-Ctarget-feature=+crt-static"])
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         opts = dict(env=env, cwd=root, timeout=180)
 
         def run(*args):
             return subprocess.check_output(args, **opts)
+
+        def execute(name):
+            if args.musl and b"INTERP" in run("readelf", "-lW", name):
+                raise SystemExit(f"Expected a static executable for {target}")
+            run(*runner, "./" + name)
 
         for name, source in (("dep.rs", DEP), ("main.rs", APP), ("api.rs", api), ("caller.c", CALLER)):
             (root / name).write_text(source)
@@ -82,7 +99,7 @@ def main(compiler, plugin, rv64=False):
         for mode in ("off", "thin", "fat"):
             flags = [*cmd, "-Clto=" + mode, "-Ccodegen-units=4", "main.rs"]
             run(*flags, "--extern=dep=libdep.rlib", "-o", "app")
-            run(*runner, "./app")
+            execute("app")
             names = run(prefix + "nm", "--defined-only", "app").decode().split()
             if ("leaf" in names) != (mode == "off") or "keep" not in names:
                 raise SystemExit(f"Incorrect {arch} LTO leaf selection for {mode}")
@@ -96,13 +113,23 @@ def main(compiler, plugin, rv64=False):
                         or b"internal compiler error" in failed.stderr):
                     raise SystemExit(f"Expected {mode} LTO to reject {filename}")
             # Force the single-object merge even in the ThinLTO driver.
-            run(*cmd, "-Clto=" + mode, "-Ccodegen-units=1", "--crate-type=cdylib",
+            kind = "staticlib" if args.musl else "cdylib"
+            run(*cmd, "-Clto=" + mode, "-Ccodegen-units=1", "--crate-type=" + kind,
                 "--emit=obj=api.o", "api.rs")
-            run(gcc, "-fuse-ld=bfd", "-Wl,--gc-sections", "caller.c", "api.o",
-                "-lpthread", "-ldl", "-lm", "-o", "caller")
-            run(*runner, "./caller")
-            print(f"{arch} {mode} CLIF import, architecture mismatch and object merge passed")
+            if args.musl:
+                # The staticlib object already contains Rust allocator shims.
+                # Link just the freestanding C caller and musl startup files.
+                sysroot = Path(run(compiler, "--print=sysroot").decode().strip())
+                crt = sysroot / "lib" / "rustlib" / target / "lib" / "self-contained"
+                run(gcc, "-ffreestanding", "-fuse-ld=bfd", "-nostdlib", "-static", "-no-pie",
+                    "-Wl,--gc-sections", crt / "crt1.o", crt / "crti.o", "caller.c", "api.o",
+                    crt / "libc.a", "-lgcc", crt / "crtn.o", "-o", "caller")
+            else:
+                run(gcc, "-fuse-ld=bfd", "-Wl,--gc-sections", "caller.c", "api.o",
+                    "-lpthread", "-ldl", "-lm", "-o", "caller")
+            execute("caller")
+            print(f"{target} {mode} CLIF import, architecture mismatch and object merge passed")
 
 
 if __name__ == "__main__":
-    main(*(Path(arg).resolve(strict=True) for arg in sys.argv[1:]))
+    main()

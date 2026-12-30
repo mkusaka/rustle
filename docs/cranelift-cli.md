@@ -2096,11 +2096,16 @@ when this happens.
 
 
 Use `lto = "thin"` or `lto = true` in a non-incremental release profile.
-On x86-64, AArch64 and RV64GC GNU/Linux the staged backend advertises
+On x86-64, AArch64 and RV64GC GNU/Linux and AArch64 and RV64GC Linux
+with musl, the staged backend advertises
 `(rustle-lto-v1)`. The Rust objects in each input archive must match
 the selected target architecture. AArch64 also requires
 `(rustle-aarch64-lto-v1)`. RV64GC requires `(rustle-rv64-lto-v1)` and
-objects using the LP64D calling convention.
+objects using the LP64D calling convention. For static musl links, use
+`-Clink-self-contained=yes -Ctarget-feature=+crt-static`. Run
+`tools/test-aarch64-lto.py` or `tools/test-riscv64-lto.py` with the compiler,
+the backend path and `--musl` to check leaf imports, ABI validation and
+merged assembly and Rust objects under both thin and fat LTO.
 Cargo's `-Clinker-plugin-lto` for rlibs writes native objects with optional
 CLIF summaries in an excluded ELF section. No external LTO plugin or
 LLVM bitcode is used. Final links import eligible integer leaves

@@ -1,4 +1,4 @@
-"""GNU/Linux x86-64, AArch64 and RV64GC CLIF link-time optimization on the pinned rustc driver."""
+"""Linux x86-64, AArch64 and RV64GC CLIF link-time optimization on the pinned rustc driver."""
 from pathlib import Path
 import sys
 
@@ -41,8 +41,10 @@ splice("lib.rs", "        match (sess.target.requires_lto,", "        if sess.op
         }
         if sess.target.requires_lto || (lto || producer || rustle_local_thin)
             && !matches!(sess.opts.target_triple.to_string().as_str(),
-                "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu") {
-            sess.dcx().fatal("CLIF LTO requires x86-64, AArch64 or RV64GC GNU/Linux");
+                "x86_64-unknown-linux-gnu"
+                    | "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl"
+                    | "riscv64gc-unknown-linux-gnu" | "riscv64gc-unknown-linux-musl") {
+            sess.dcx().fatal("CLIF LTO requires x86-64 GNU/Linux or AArch64 or RV64GC Linux with GNU or musl");
         }
 
 """)
@@ -95,7 +97,9 @@ replace(aot, anchor, """    // Cargo omits both graph LTO and linker-plugin flag
             && tcx.sess.opts.output_types.contains_key(&OutputType::Exe)
             && tcx.sess.opts.optimize != rustc_session::config::OptLevel::No
             && matches!(tcx.sess.opts.target_triple.to_string().as_str(),
-                "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu"));
+                "x86_64-unknown-linux-gnu"
+                    | "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl"
+                    | "riscv64gc-unknown-linux-gnu" | "riscv64gc-unknown-linux-musl"));
 """ + anchor)
 anchor = "                module.codegened_functions.push(codegened_function);"
 replace(aot, anchor, """                if summarize

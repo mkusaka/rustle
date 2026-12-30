@@ -1,8 +1,8 @@
 """Check fixed and unnamed records in GNU C and Rust LP64D and AAPCS64 variadic calls."""
+import argparse
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 
 RECORDS = {
@@ -118,12 +118,21 @@ unsafe extern "C" fn rust_{name}({rsig}, mut ap: ...) -> u64 {{
     return '\n'.join(rust + main), '\n'.join(c), cases
 
 
-def main(compiler, plugin, arch):
+def main(compiler, plugin, arch, *, musl=False):
     target = {"riscv64": "riscv64gc-unknown-linux-gnu", "aarch64": "aarch64-unknown-linux-gnu"}[arch]
     native = f"host: {target}" in subprocess.check_output([compiler, "-vV"], text=True, timeout=60)
     gcc = "gcc" if native else f"{arch}-linux-gnu-gcc"
     guest_lib = os.getenv(f"QEMU_{arch.upper()}_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu"))
-    runner = [] if native else [f"qemu-{arch}", "-L", guest_lib]
+    runner = [] if native else [f"qemu-{arch}"]
+    flags = []
+    cflags = []
+    if musl:
+        target = target.removesuffix("gnu") + "musl"
+        flags = ["-Clink-self-contained=yes", "-Ctarget-feature=+crt-static"]
+        # Use the compiler's freestanding stdint and stdarg definitions.
+        cflags = ["-ffreestanding"]
+    elif not native:
+        runner += ["-L", guest_lib]
     half = "__fp16"
     if arch == "riscv64":
         macros = subprocess.check_output([gcc, "-dM", "-E", "-"], input="", text=True, timeout=30)
@@ -137,15 +146,26 @@ def main(compiler, plugin, arch):
         Path(tmp, "ffi.c").write_text(c)
         Path(tmp, "main.rs").write_text(rust)
         for level in (0, 3):
-            run(gcc, "-std=c11", "-Wall", "-Wextra", "-Werror", f"-O{level}", "-fPIC", "-c", "ffi.c")
+            run(gcc, *cflags, "-std=c11", "-Wall", "-Wextra", "-Werror", f"-O{level}", "-fPIC", "-c", "ffi.c")
             for label, backend in (("LLVM", "llvm"), ("Rustle", plugin)):
-                run(compiler, "--edition=2024", "--target", target, f"-Clinker={gcc}",
+                run(compiler, *flags, "--edition=2024", "--target", target, f"-Clinker={gcc}",
                     "-Zunstable-options", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd",
                     f"-Zcodegen-backend={backend}", f"-Copt-level={level}", "-Ccodegen-units=1",
                     "-Clink-arg=ffi.o", "-Clink-arg=-lc", "main.rs", "-o", "probe")
+                if musl and b"INTERP" in subprocess.check_output(["readelf", "-lW", "probe"], cwd=tmp, timeout=60):
+                    raise SystemExit(f"Expected static executable for {target}")
                 run(*runner, "./probe")
-                print(f"{arch} O{level} {label} and GCC passed {count} cases each for C to Rust, forwarded records and Rust to C", flush=True)
+                print(f"{target} O{level} {label} and GCC passed {count} cases each for C to Rust, forwarded records and Rust to C", flush=True)
+
+
+def cli(arch):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("compiler", type=Path)
+    parser.add_argument("plugin", type=Path)
+    parser.add_argument("--musl", action="store_true")
+    args = parser.parse_args()
+    main(args.compiler.resolve(strict=True), args.plugin.resolve(strict=True), arch, musl=args.musl)
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve(strict=True), "riscv64")
+    cli("riscv64")
