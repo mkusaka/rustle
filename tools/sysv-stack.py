@@ -328,10 +328,6 @@ replace('Float::F16B => bug!("f16b is not supported by the Cranelift codegen bac
             // Keep the exact bits in a 16-bit floating-point register
             // carrier for SSE and AAPCS64. Do not convert to IEEE half.
             Float::F16B if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
-                || matches!(
-                    tcx.sess.opts.target_triple.to_string().as_str(),
-                    "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl"
-                    | "aarch64-unknown-none" | "aarch64-linux-android"
-                ) => types::F16,
+                || crate::rustle_aarch64_fp_abi(tcx.sess) => types::F16,
             Float::F16B => tcx.dcx().fatal("Cranelift does not support f16b on this target"),""")
 source.write_text(text)

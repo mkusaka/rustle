@@ -276,6 +276,7 @@ fn allowed_flags(value: &toml::Value, rustdoc: bool, allow_panic: bool) -> bool 
                     | "--document-hidden-items"
                     | "--sort-modules-by-appearance"
                     | "--show-type-layout"
+                    | "--extern-html-root-takes-precedence"
                     | "--generate-link-to-definition"
                     | "--enable-index-page"
                     | "--display-doctest-warnings"
@@ -381,6 +382,40 @@ pub(crate) fn manifest_setting(text: &str) -> bool {
     })
 }
 
+// Match the target-specific CC and AR names read by cc-rs. A default for
+// one target must never select another target's tool or force a replacement.
+fn build_tool(name: &str, value: &str) -> bool {
+    let Some((kind @ ("CC" | "AR"), suffix)) = name.split_once('_') else {
+        return false;
+    };
+    [crate::X64, crate::ARM64, crate::RV64, crate::S390X]
+        .into_iter()
+        .any(|target| {
+            if target != suffix && target.replace('-', "_") != suffix {
+                return false;
+            }
+            let gcc = crate::cross_linker(target).unwrap_or("gcc");
+            if kind == "CC" {
+                crate::matches_linker(value, gcc)
+            } else {
+                crate::matches_linker(value, &format!("{}ar", gcc.trim_end_matches("gcc")))
+            }
+        })
+}
+
+fn doc_url(url: &str) -> bool {
+    // Cargo expands the package and version placeholders. Only
+    // forward simple web URLs in the inline configuration.
+    url.strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .is_some_and(|rest| {
+            rest.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._:/%~-{}".contains(&b))
+        })
+}
+
 fn allowed(text: &str) -> bool {
     // An equals sign inside the quoted predicate belongs to the key. Let
     // TOML identify the one setting and Cargo evaluate the predicate.
@@ -482,18 +517,10 @@ fn allowed(text: &str) -> bool {
     let number = value.parse::<u32>().ok();
     match key.as_slice() {
         ["source", name, "replace-with"] if bare_name(name) => quoted.is_some_and(bare_name),
-        ["doc", "extern-map", "registries", name] if bare_name(name) => quoted.is_some_and(|url| {
-            // Cargo expands the package and version placeholders. Only
-            // forward simple web URLs in the inline configuration.
-            url.strip_prefix("https://")
-                .or_else(|| url.strip_prefix("http://"))
-                .is_some_and(|rest| {
-                    rest.starts_with(|c: char| c.is_ascii_alphanumeric())
-                        && rest
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"._:/%~-{}".contains(&b))
-                })
-        }),
+        ["doc", "extern-map", "registries", name] if bare_name(name) => quoted.is_some_and(doc_url),
+        ["doc", "extern-map", "std"] => {
+            matches!(quoted, Some("local" | "remote")) || quoted.is_some_and(doc_url)
+        }
         _ if directory(text)
             || build_assignment(text, "dep-info-basedir")
             || dependency_path(&key) =>
@@ -503,6 +530,9 @@ fn allowed(text: &str) -> bool {
             })
         }
         _ if target_assignment(text) => targets(value).is_some(),
+        ["host", "linker"] | ["host", crate::TARGET, "linker"] => {
+            quoted.is_some_and(|value| crate::matches_linker(value, "gcc"))
+        }
         ["target", target, "linker"] => quoted.is_some_and(|value| {
             if *target == crate::TARGET {
                 crate::matches_linker(value, "gcc")
@@ -514,8 +544,12 @@ fn allowed(text: &str) -> bool {
         ["build", "jobs"] => {
             value.parse::<i32>().is_ok_and(|n| n != 0) || quoted == Some("default")
         }
-        // Cargo applies defaults and force to the child process. Keep
-        // compiler, tool selection and other environment overrides out.
+        // Target tools are defaults only. Leave inherited choices in place.
+        ["env", name] | ["env", name, "value"]
+            if name.starts_with("CC_") || name.starts_with("AR_") =>
+        {
+            quoted.is_some_and(|value| build_tool(name, value))
+        }
         ["env", name, field @ ..] => {
             let valid = match *name {
                 "RUST_TEST_THREADS"
@@ -1239,6 +1273,8 @@ mod tests {
             "env.QUICKCHECK_MAX_TESTS='10'",
             "env.QUICKCHECK_MIN_TESTS_PASSED='0'",
             "env.QUICKCHECK_GENERATOR_SIZE.force=true",
+            "env.CC_riscv64gc_unknown_linux_gnu='riscv64-linux-gnu-gcc'",
+            "env.AR_riscv64gc-unknown-linux-gnu.value='riscv64-linux-gnu-ar'",
             "env.TERM='xterm-256color'",
             "env.COLORTERM='24bit'",
             "env.NO_COLOR='1'",
@@ -1262,6 +1298,12 @@ mod tests {
             "env.QUICKCHECK_TESTS='-1'",
             "env.QUICKCHECK_TESTS=5",
             "env.QUICKCHECK_OTHER.force=true",
+            "env.CC='gcc'",
+            "env.CC_unknown='gcc'",
+            "env.AR_riscv64gc_unknown_linux_gnu='aarch64-linux-gnu-ar'",
+            "env.CC_riscv64gc_unknown_linux_gnu='gcc'",
+            "env.CC_riscv64gc_unknown_linux_gnu.force=true",
+            "env.AR_riscv64gc_unknown_linux_gnu.relative=true",
             "env.TERM='../term'",
             "env.COLORTERM='full'",
             "env.RUST_BACKTRACE.relative=true",
@@ -1294,6 +1336,7 @@ mod tests {
             "unstable.host-config=true",
             "unstable.target-applies-to-host=true",
             "target-applies-to-host=false",
+            "host.linker='gcc'",
             "unstable.any-build-script-metadata=true",
             "unstable.dual-proc-macros=true",
             "unstable.embed-metadata=true",
@@ -1359,6 +1402,9 @@ mod tests {
             "unstable.rustdoc-scrape-examples=true",
             "unstable.rustdoc-mergeable-info=false",
             "unstable.rustdoc-map=true",
+            "doc.extern-map.std='local'",
+            "doc.extern-map.std='remote'",
+            "doc.extern-map.std='https://std.invalid/'",
             "doc.extern-map.registries.crates-io='https://docs.invalid/{pkg_name}/{version}/'",
             "build.sbom=true",
             "build.sbom=false",
@@ -1437,6 +1483,8 @@ mod tests {
             "host.rustflags=['-Cpanic=abort']",
             "host.unknown.rustflags=['--cfg=host']",
             "host.linker='other'",
+            "host.unknown.linker='gcc'",
+            "host.linker='aarch64-linux-gnu-gcc'",
             "unstable.profile-hint-mostly-unused=[]",
             "profile.dev.hint-mostly-unused=2",
             "resolver.feature-unification='all'",
@@ -1500,6 +1548,8 @@ mod tests {
             "unstable.rustdoc-scrape-examples='true'",
             "unstable.rustdoc-mergeable-info=1",
             "unstable.rustdoc-map=1",
+            "doc.extern-map.std='file:///tmp'",
+            "doc.extern-map.std='https://'",
             "doc.extern-map.registries.demo='file:///tmp'",
             "doc.extern-map.registries.demo='https://'",
             "doc.extern-map.registries.demo='https://example.org'\nbuild.jobs=3",

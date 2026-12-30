@@ -162,9 +162,62 @@ fn simd_math() {
     out.flush().unwrap();
 }
 
+// Five lanes force a partial final vector. The second operand permutes
+// all half-precision bit patterns, including infinities and signaling NaNs.
+fn half_ops() {
+    use std::io::{BufWriter, Write};
+
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    for group in 0..13_108u32 {
+        let bits = black_box(std::array::from_fn::<_, 5, _>(|k| {
+            (group * 5 + k as u32) as u16
+        }));
+        let a = Simd::<f16, 5>::from_bits(Simd::from_array(bits));
+        let b = Simd::<f16, 5>::from_bits(Simd::from_array(
+            bits.map(|x| x.wrapping_mul(3191).rotate_left(3)),
+        ));
+        // Keep the sign of zero, and normalize only NaN payloads.
+        let mut put = |x: f16| {
+            let value = if x.is_nan() { 0x7e00 } else { x.to_bits() };
+            out.write_all(&value.to_le_bytes()).unwrap();
+        };
+        for v in [
+            a + b,
+            a - b,
+            a * b,
+            a / b,
+            a % b,
+            a.simd_min(b),
+            a.simd_max(b),
+        ] {
+            for x in v.to_array() {
+                put(x);
+            }
+        }
+        for x in [
+            a.reduce_sum(),
+            a.reduce_product(),
+            a.reduce_min(),
+            a.reduce_max(),
+        ] {
+            put(x);
+        }
+        macro_rules! casts {
+            ($($ty:ty),*) => {
+                $(for x in a.cast::<$ty>().to_array() {
+                    out.write_all(&x.to_le_bytes()).unwrap();
+                })*
+            };
+        }
+        casts!(u8, i8, u16, i16, u32, i32, u64, i64);
+    }
+    out.flush().unwrap();
+}
+
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("bits") => return sign_bits(),
+        Some("half") => return half_ops(),
         Some("math") => return simd_math(),
         _ => {}
     }

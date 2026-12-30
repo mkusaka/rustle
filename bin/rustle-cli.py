@@ -353,6 +353,7 @@ def allowed_flags(value, *, rustdoc=False, allow_panic=False):
             continue
         if rustdoc and word in ("--document-private-items", "--document-hidden-items",
                                "--sort-modules-by-appearance", "--display-doctest-warnings",
+                               "--extern-html-root-takes-precedence",
                                "--show-type-layout", "--generate-link-to-definition", "--enable-index-page",
                                "--no-run", "--no-capture", "-Zunstable-options"):
             continue
@@ -478,7 +479,9 @@ def inline_config_allowed(text, *, targets_only=False):
         return len(table) == 1 and allowed_flags(
             args, rustdoc=key.endswith(".rustdocflags"),
             allow_panic=key == "build.rustflags" or target_field(key) == "rustflags")
-    if re.fullmatch(r"doc\.extern-map\.registries\.[A-Za-z0-9_-]+", key):
+    if key == "doc.extern-map.std" and quoted in ("local", "remote"):
+        return True
+    if key == "doc.extern-map.std" or re.fullmatch(r"doc\.extern-map\.registries\.[A-Za-z0-9_-]+", key):
         return bool(quoted and re.fullmatch(r"https?://[A-Za-z0-9][A-Za-z0-9._:/%~{}-]*", quoted))
     if re.fullmatch(r"source\.[A-Za-z0-9_-]+\.replace-with", key):
         return bool(quoted and re.fullmatch(r"[A-Za-z0-9_-]+", quoted))
@@ -487,7 +490,7 @@ def inline_config_allowed(text, *, targets_only=False):
     if target_assignment(text):
         items = inline_targets(value)
         return bool(items) and (not targets_only or all(item in CARGO_HOST_TARGETS for item in items))
-    if key == f"target.{TARGET}.linker":
+    if key in ("host.linker", f"host.{TARGET}.linker", f"target.{TARGET}.linker"):
         return matches_linker(quoted, "gcc")
     for target, linker in CROSS_LINKERS.items():
         if key == f"target.{target}.linker":
@@ -497,6 +500,16 @@ def inline_config_allowed(text, *, targets_only=False):
     if key.startswith("env."):
         # Check the name before accepting either the value or the force flag.
         name, dot, field = key[4:].partition(".")
+        if name.startswith(("CC_", "AR_")):
+            # cc-rs accepts the triple verbatim or with underscores. Only
+            # supply defaults, so an inherited tool still takes precedence.
+            if dot and field != "value":
+                return False
+            for target, gcc in {TARGET: "gcc", **CROSS_LINKERS}.items():
+                if name[3:] in (target, target.replace("-", "_")):
+                    tool = gcc if name.startswith("CC_") else gcc.removesuffix("gcc") + "ar"
+                    return matches_linker(quoted, tool)
+            return False
         if name in ("RUST_TEST_THREADS", "RAYON_NUM_THREADS", "QUICKCHECK_TESTS", "QUICKCHECK_MAX_TESTS",
                     "QUICKCHECK_MIN_TESTS_PASSED", "QUICKCHECK_GENERATOR_SIZE"):
             digits = (quoted or "").lstrip("0") or "0"

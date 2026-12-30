@@ -88,6 +88,16 @@ class WorkspaceSelection(unittest.TestCase):
                         "build.rustflags=['-Cprefer-dynamic=@args']"):
             self.assertFalse(allowed(setting))
 
+    def test_std_doc_map(self):
+        allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
+        for value in ("local", "remote", "https://std.invalid/"):
+            self.assertTrue(allowed(f"doc.extern-map.std='{value}'"))
+        for value in ("file:///tmp", "https://", "https://std.invalid/ --cfg=other"):
+            self.assertFalse(allowed(f"doc.extern-map.std='{value}'"))
+        flag = "['--extern-html-root-takes-precedence']"
+        self.assertTrue(allowed("build.rustdocflags=" + flag))
+        self.assertFalse(allowed("build.rustflags=" + flag))
+
     def test_debug_option_boundaries(self):
         allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
         for short in ("-g", "-O"):
@@ -106,6 +116,15 @@ class WorkspaceSelection(unittest.TestCase):
                 self.assertTrue(allowed(f"{key}={flags}"))
             for flag in ("code-model=tiny", "relocation-model=pic -Clinker=other", "strip=all"):
                 self.assertFalse(allowed(f'{key}=["-C","{flag}"]'))
+
+    def test_target_tool_defaults(self):
+        allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
+        self.assertTrue(allowed("env.CC_riscv64gc_unknown_linux_gnu='riscv64-linux-gnu-gcc'"))
+        self.assertTrue(allowed("env.AR_riscv64gc-unknown-linux-gnu.value='riscv64-linux-gnu-ar'"))
+        for setting in ("CC='gcc'", "CC_unknown='gcc'", "AR_riscv64gc_unknown_linux_gnu='ar'",
+                        "CC_riscv64gc_unknown_linux_gnu='aarch64-linux-gnu-gcc'",
+                        "CC_riscv64gc_unknown_linux_gnu.force=true", "AR_riscv64gc_unknown_linux_gnu.relative=true"):
+            self.assertFalse(allowed("env." + setting))
 
     def test_prebuilt_library_settings(self):
         allowed = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["inline_config_allowed"]
@@ -700,18 +719,59 @@ class CraneliftCLI(unittest.TestCase):
         (self.root / "src/main.rs").write_text(
             '#![allow(unexpected_cfgs)] fn main() { assert!(!cfg!(host_probe)); '
             'println!("metadata {} child {}", env!("CHILD_VALUE"), meta_child::value()); }')
+        host = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))["TARGET"]
+        gcc = shutil.which("gcc", path=self.env["PATH"])
+        self.assertTrue(gcc and os.path.isabs(gcc))
         flags = '["--cfg=host_probe","--check-cfg=cfg(host_probe)"]'
         (self.root / "host.toml").write_text(
             'target-applies-to-host=false\n[unstable]\nhost-config=true\ntarget-applies-to-host=true\n'
-            'any-build-script-metadata=true\n[host]\nrustflags=' + flags + '\n')
+            'any-build-script-metadata=true\n[host]\nlinker=' + json.dumps(gcc) + '\nrustflags=' + flags + '\n')
         for item, args in (("0", ["--config", "host.toml"]),
                            ("1", ["-Ztarget-applies-to-host", "--config=unstable.host-config=true",
                                   "--config=target-applies-to-host=false", "-Zany-build-script-metadata",
-                                  "--config=host.rustflags=" + flags])):
+                                  f"--config=host.{host}.linker=" + json.dumps(gcc),
+                                  f"--config=host.{host}.rustflags=" + flags])):
             with self.subTest(python=item):
                 out = self.root / ("host-" + item)
-                result = self.invoke("run", "--target-dir", str(out), *args, RUSTLE_PYTHON=item)
+                result = self.invoke("run", "-vv", "--target-dir", str(out), *args, RUSTLE_PYTHON=item)
                 self.assertIn("metadata 42 child 1", result.stdout)
+                self.assertTrue(any("--crate-name build_script_build" in line and f"linker={gcc}" in line
+                                    for line in result.stderr.splitlines()))
+                bad = self.invoke("check", "--config", "host.unknown.linker='gcc'", ok=False, RUSTLE_PYTHON=item)
+                self.assertIn("unsupported inline --config", bad.stderr)
+
+    def test_gnu_build_script_tools(self):
+        self.require_clif()
+        cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
+        target = self.env.get("CARGO_BUILD_TARGET", cli["TARGET"])
+        gcc = cli["CROSS_LINKERS"].get(target, "gcc")
+        ar = gcc.removesuffix("gcc") + "ar"
+        suffix = target.replace("-", "_")
+        for tool in ("CC", "AR"):
+            self.env.pop(f"{tool}_{suffix}", None)
+        (self.root / "value.c").write_text("unsigned value(void) { return 42; }")
+        (self.root / "src/main.rs").write_text(
+            'extern "C" { fn value() -> u32; } fn main() { println!("{}", unsafe { value() }); }')
+        (self.root / "build.rs").write_text("""
+use std::{env, path::PathBuf, process::Command};
+fn main() {
+    let target = env::var("TARGET").unwrap().replace('-', "_");
+    let cc = env::var(format!("CC_{target}")).unwrap();
+    let ar = env::var(format!("AR_{target}")).unwrap();
+    let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let object = dir.join("value.o");
+    assert!(Command::new(cc).args(["-c", "value.c", "-o"]).arg(&object).status().unwrap().success());
+    assert!(Command::new(ar).arg("rcs").arg(dir.join("libvalue.a")).arg(&object).status().unwrap().success());
+    println!("cargo:rustc-link-search=native={}", dir.display());
+    println!("cargo:rustc-link-lib=static=value");
+}
+""")
+        (self.root / "tools.toml").write_text(f'[env]\nCC_{suffix}="{gcc}"\nAR_{suffix}="{ar}"\n')
+        for item, args in (("0", ["--config", "tools.toml"]),
+                           ("1", [f"--config=env.CC_{suffix}='{gcc}'", f"--config=env.AR_{suffix}='{ar}'"])):
+            with self.subTest(python=item):
+                result = self.invoke("run", "--target-dir", "build-" + item, *args, RUSTLE_PYTHON=item)
+                self.assertEqual(result.stdout.strip(), "42")
 
     def test_build_script_linked_c_main(self):
         self.require_clif()
@@ -1881,21 +1941,25 @@ fn main() { println!("casts {} {} {}", widen(255), widen(384), zero(256)); }
         (dep / ".cargo-checksum.json").write_text('{"files":{},"package":null}')
         with (self.root / "Cargo.toml").open("a") as manifest:
             manifest.write('[dependencies]\nvendor_probe="1"\n')
-        (self.root / "src/lib.rs").write_text("pub fn report() -> vendor_probe::Report { vendor_probe::Report }")
+        (self.root / "src/lib.rs").write_text("pub fn report() -> Option<vendor_probe::Report> { Some(vendor_probe::Report) }")
         (self.root / ".cargo").mkdir()
         (self.root / ".cargo/config.toml").write_text(
             '[source.crates-io]\nreplace-with="vendored"\n[source.vendored]\ndirectory="vendor"\n')
         (self.root / "docs.toml").write_text(
-            '[unstable]\nrustdoc-map=true\n[doc.extern-map.registries]\n'
+            '[unstable]\nrustdoc-map=true\n[doc.extern-map]\nstd="https://std.invalid/"\n[doc.extern-map.registries]\n'
             'crates-io="https://docs.invalid/releases/{version}/{pkg_name}/"\n')
         for item, args, expected in (("0", ["--config", "docs.toml"], "releases/1.0.0/vendor_probe"),
                                      ("1", ["-Zrustdoc-map",
+                                            '--config=doc.extern-map.std="https://std.invalid/"',
                                             '--config=doc.extern-map.registries.crates-io="https://docs.invalid/"'],
                                       "vendor_probe/1.0.0")):
             with self.subTest(python=item):
                 out = self.root / ("docs-" + item)
-                self.invoke("doc", "--lib", "--no-deps", "--target-dir", str(out), *args, RUSTLE_PYTHON=item)
+                self.invoke("doc", "--lib", "--no-deps", "--target-dir", str(out), *args,
+                            '--config=build.rustdocflags=["-Zunstable-options","--extern-html-root-takes-precedence"]',
+                            RUSTLE_PYTHON=item)
                 page, = out.rglob("fn.report.html")
+                self.assertIn('href="https://std.invalid/core/option/enum.Option.html"', page.read_text())
                 self.assertIn(f'href="https://docs.invalid/{expected}/vendor_probe/struct.Report.html"',
                               page.read_text())
 

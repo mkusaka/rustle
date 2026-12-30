@@ -41,6 +41,12 @@ exponentials and rounding. Five-lane vectors cover all 65,536 `f16`
 encodings. Three-lane vectors cover 8,193 inputs each for `f32` and
 `f64`. The comparison normalizes NaNs and preserves signed zero.
 
+A second pass over the same five-lane `f16` inputs compares addition,
+subtraction, multiplication, division, remainder, minimum and maximum
+with a permuted input vector. It checks sum, product, minimum and maximum
+reductions and saturating casts to signed and unsigned 8-, 16-, 32- and
+64-bit integers.
+
 For narrowing to `f16`, the numeric probe checks 63,488 signed rounding
 boundaries, including the transition to infinity. It tests each midpoint
 and both adjacent values in scalar `f32`, `f64` and `f128`, plus three-lane
@@ -64,8 +70,8 @@ cover Rust scalar arguments, the ninth C argument on the stack, and
 homogeneous triples in floating-point registers.
 
 The [ELF register probe](../tools/test-aarch64-elf-registers.py) runs
-object code for AArch64 GNU/Linux, musl, `aarch64-unknown-none`
-and `aarch64-linux-android` in Unicorn at O0 and O3.
+object code in Unicorn at O0 and O3 for AArch64 Linux with glibc,
+musl or OHOS, Android, FreeBSD, NetBSD, OpenBSD and `aarch64-unknown-none`.
 It checks the raw bits in the argument and return registers, rotates
 a homogeneous triple and reads the ninth argument from the stack.
 It also checks the Rust ABI for 15 narrow integer and pointer SIMD types.
@@ -73,6 +79,13 @@ On vectors narrower than one D register, the probe sets padding bits
 to expose reads that take lane data from the wrong bit positions.
 For `aarch64-unknown-none-softfloat` it checks that Rustle rejects
 unsupported bfloat16 and SIMD signatures with a diagnostic.
+
+The [Mach-O and COFF probe](../tools/test-aarch64-coff-macho-registers.py)
+runs the same register checks on ten AArch64 Apple targets, including
+iOS, Mac Catalyst and the simulators, and on Windows MSVC, GNU-LLVM
+and UWP MSVC. It reads the eleventh argument to check consecutive
+stack slots. The bfloat16 stride is two bytes on Apple platforms and
+eight bytes on Windows. The narrow SIMD stride is eight bytes on both.
 
 ### Compare libm on four GNU/Linux architectures
 

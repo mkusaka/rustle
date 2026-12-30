@@ -381,6 +381,21 @@ successful checks per property.
 Cargo keeps inherited values unless you set `force = true` alongside
 `value` in your config file.
 
+For build scripts that read target-specific `CC` and `AR` variables, set
+defaults for that triple. For example, with `--target aarch64-unknown-linux-gnu`
+on x86-64, pass the following file with `--config tools.toml`.
+
+```toml
+[env]
+CC_aarch64_unknown_linux_gnu = "aarch64-linux-gnu-gcc"
+AR_aarch64_unknown_linux_gnu = "aarch64-linux-gnu-ar"
+```
+
+The suffix accepts the target triple with hyphens or underscores. Use
+`gcc` and `ar` for the native target, or the corresponding GNU cross tools.
+Rustle also accepts the exact absolute path selected by `PATH`. These
+settings preserve inherited tools and do not accept `force` or `relative`.
+
 For conditional compilation, pass `--cfg` and `--check-cfg` in `build.rustflags`,
 `build.rustdocflags` or the corresponding `target.<triple>` keys. For example,
 `cargo rustle run --config 'build.rustflags=["--cfg","project_ci","--check-cfg=cfg(project_ci)"]'`.
@@ -462,6 +477,10 @@ For host build scripts and procedural macros, use `-Zhost-config` together
 with `-Ztarget-applies-to-host`. Set `target-applies-to-host = false` and
 put conditional flags in `host.rustflags` or `host.<host-triple>.rustflags`.
 Cargo keeps these separate from the flags for the final target.
+Use `host.linker` or `host.<host-triple>.linker` to select `gcc` or the exact
+absolute path returned by `command -v gcc` for host tools. The GNU cross
+linker remains specific to the final target. Cargo selects a host-specific
+table as a unit, so put any host rustflags in that same table.
 With `-Zany-build-script-metadata`, a dependency without a `links` key can
 pass `cargo::metadata=val=42` to its dependent's build script. For example,
 the dependency `meta-child` sets `CARGO_DEP_META_CHILD_VAL` to `42`.
@@ -575,6 +594,16 @@ HTTP or HTTPS base URL such as
 `--config='doc.extern-map.registries.crates-io="https://docs.rs/"'`.
 Cargo expands `{pkg_name}` and `{version}` in URL templates. The setting
 controls generated links and works with offline vendored dependencies.
+
+Use `doc.extern-map.std` with `"local"`, `"remote"` or an HTTP or HTTPS
+base URL to select standard library documentation. To override links
+embedded in the standard library, add both rustdoc flags below.
+
+```bash
+cargo rustle doc --no-deps -Zrustdoc-map \
+  --config 'doc.extern-map.std="https://docs.example.org/rust/"' \
+  --config 'build.rustdocflags=["-Zunstable-options","--extern-html-root-takes-precedence"]'
+```
 
 Other supported keys are `build.jobs`, `build.incremental`, `build.target-dir`, `build.build-dir`, `net.offline`, `net.retry`
 and `profile.<name>.<field>`, where the field is `opt-level`, `codegen-units`,

@@ -28,23 +28,27 @@ def main(compiler, plugin):
         # each independent reference where it honors the bit-level contract.
         compile_probe("llvm", 0)
         run("bits")
-        references = {0: run("math")}
+        references = {0: (run("math"), run("half"))}
         compile_probe("llvm", 3)
-        references[3] = run("math")
+        references[3] = (run("math"), run("half"))
         expected = run().splitlines()
         if len(expected) != 1024:
             raise SystemExit("unexpected number of AArch64 reference rows")
         for level in (0, 3):
             compile_probe(plugin, level)
             run("bits")
-            math = run("math")
             # Fifteen operations per lane, with the last f16 vector padded to five lanes.
-            size = 15 * (65540 * 2 + 8193 * (4 + 8))
-            if len(math) != size or len(references[level]) != size:
-                raise SystemExit(f"incorrect AArch64 SIMD math output length at O{level}")
-            if math != references[level]:
-                offset = next(i for i, (x, y) in enumerate(zip(math, references[level])) if x != y)
-                raise SystemExit(f"AArch64 SIMD math mismatch at O{level}, byte {offset}")
+            math_size = 15 * (65540 * 2 + 8193 * (4 + 8))
+            # Seven vector operations, four reductions and eight integer casts per vector.
+            half_size = 13108 * ((7 * 5 + 4) * 2 + 5 * 2 * (1 + 2 + 4 + 8))
+            for (name, size), reference in zip((("math", math_size), ("half", half_size)),
+                                                references[level], strict=True):
+                result = run(name)
+                if len(result) != size or len(reference) != size:
+                    raise SystemExit(f"incorrect AArch64 SIMD {name} output length at O{level}")
+                if result != reference:
+                    offset = next(i for i, (x, y) in enumerate(zip(result, reference)) if x != y)
+                    raise SystemExit(f"AArch64 SIMD {name} mismatch at O{level}, byte {offset}")
             actual = run().splitlines()
             for a, b in zip(expected, actual, strict=True):
                 if a != b:

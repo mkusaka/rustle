@@ -60,11 +60,7 @@ fn aarch64_lane<'tcx>(
     if !matches!(arg.mode, PassMode::Direct(_))
         || !matches!(element.primitive(), rustc_abi::Primitive::Int(..) | rustc_abi::Primitive::Pointer(_))
         || !matches!((count.as_u32(), arg.layout.size.bytes()), (1, 1 | 2 | 4 | 8) | (2, 2 | 4) | (4, 4))
-        || !matches!(
-            tcx.sess.opts.target_triple.to_string().as_str(),
-            "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl"
-            | "aarch64-unknown-none" | "aarch64-linux-android"
-        )
+        || !crate::rustle_aarch64_fp_abi(tcx.sess)
     {
         return None;
     }

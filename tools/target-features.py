@@ -74,12 +74,24 @@ replace("    match back::versioned_llvm_target(sess).parse::<target_lexicon::Tri
     match normalized.parse::<target_lexicon::Triple>() {""")
 replace("                Os::None => vec![],", "")
 # AAPCS64 carries bfloat16 arguments and results in h registers.
-replace("has_reliable_f16b: false,",
-        """has_reliable_f16b: matches!(
-                sess.opts.target_triple.to_string().as_str(),
-                "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl"
-                | "aarch64-unknown-none" | "aarch64-linux-android"
-            ),""")
+replace("has_reliable_f16b: false,", "has_reliable_f16b: rustle_aarch64_fp_abi(sess),")
+text += """
+// Restrict both bfloat16 and narrow SIMD carriers to tested hard-float ABIs.
+fn rustle_aarch64_fp_abi(sess: &EarlySession) -> bool {
+    matches!(
+        sess.opts.target_triple.to_string().as_str(),
+        "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl"
+        | "aarch64-unknown-none" | "aarch64-linux-android"
+        | "aarch64-unknown-linux-ohos"
+        | "aarch64-unknown-freebsd" | "aarch64-unknown-netbsd" | "aarch64-unknown-openbsd"
+        | "aarch64-apple-darwin" | "aarch64-apple-ios" | "aarch64-apple-ios-macabi"
+        | "aarch64-apple-ios-sim" | "aarch64-apple-tvos" | "aarch64-apple-tvos-sim"
+        | "aarch64-apple-visionos" | "aarch64-apple-visionos-sim"
+        | "aarch64-apple-watchos" | "aarch64-apple-watchos-sim"
+        | "aarch64-pc-windows-msvc" | "aarch64-pc-windows-gnullvm" | "aarch64-uwp-windows-msvc"
+    )
+}
+"""
 
 replace("let has_reliable_f128_math = has_reliable_f16_f128 && sess.target.env == Env::Gnu;",
         """let has_reliable_f128_math = has_reliable_f16_f128 && sess.target.env == Env::Gnu
