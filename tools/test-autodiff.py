@@ -673,6 +673,30 @@ fn borrow_square(x: &f64) -> f64 { x * x }
 #[autodiff_forward(dslice_forward, 2, Dual, Const, Dual)]
 fn slice_forward(a: &[f64], i: usize) -> f64 { a[i] * a[1] }
 
+#[autodiff_forward(jrefscale, Dual, Const, Dual)]
+#[autodiff_reverse(rrefscale, Duplicated, Const, Active)]
+fn refscale(x: &f64, scale: &f64) -> f64 { x * scale }
+
+#[autodiff_forward(jcal, 2, Const, Dual, Const, Const, Dual, Const, Dual)]
+#[autodiff_reverse(rcal, Const, Duplicated, Const, Const, Active, Const, Active)]
+fn calibrate(w: &[f32; 3], x: &[f32], index: usize, affine: &(f32, f32), bias: f32, gain: &f32) -> f32 {
+    w[index] * x[index] * affine.0 + *gain * bias + affine.1
+}
+
+// The df5_y signature in tests/pretty/autodiff/autodiff_forward.rs
+// uses a shared Const slice and a Dual scalar with tangent-only output.
+#[autodiff_forward(jcoefficient, Const, Dual, Const)]
+fn coefficient(a: &[f64], x: f64) -> f64 { a[0] * x + a[1] }
+
+#[autodiff_forward(jweighted, 2, Const, Dual, Const, Dual, Dual)]
+#[autodiff_reverse(rweighted, Const, Duplicated, Const, Active, Active)]
+fn weighted(w: &[f32], x: &[f32], i: usize, bias: f32) -> f32 {
+    if i < x.len() { w[i] * x[i] + bias } else { bias }
+}
+
+#[autodiff_forward(jfixed_sum, 2, Const, Dual)]
+fn fixed_sum(a: &[f64]) -> f64 { a.iter().sum() }
+
 #[autodiff_reverse(dslice_reverse, Duplicated, Const, Active, Active)]
 fn slice_reverse(a: &[f32], i: usize, scale: f32) -> f32 {
     if i < a.len() { a[i] * a[i] * scale } else { scale }
@@ -1138,6 +1162,36 @@ fn main() {
     assert_eq!(dsum_forward(&[], &[], &[]), [0., 0., 0.]);
     assert!(dsum_reverse(&[f64::NAN], &mut gradient, 1.).is_nan());
     assert_eq!(gradient, [0., 0., 1., 4.]);
+    assert_eq!(jrefscale(&3., &7., &-2.), (-6., -14.));
+    let mut ds = 2.;
+    assert_eq!(rrefscale(&3., &mut ds, &-2., 0.5), -6.);
+    assert_eq!(ds, 1.);
+    let weights = [f32::NAN, 2., f32::INFINITY];
+    let x = [1., 3., 8., 5.];
+    let affine = (4., -1.);
+    let mut dx = [1., 2., 3., 4.];
+    assert_eq!(jcal(&weights, &x, &[1., 2.], &[2., 3.], black_box(1),
+                    &affine, 3., 2., 1., &-2.), [17., 12., 22.]);
+    assert_eq!(rcal(&weights, &x, &mut dx, black_box(1), &affine, 3., &-2., -2.), (17., 4.));
+    assert_eq!(dx, [1., -14., 3., 4.]);
+    if std::env::args().nth(1).as_deref() == Some("const-array") {
+        black_box(rcal(&weights, &x, &mut dx, black_box(3), &affine, 3., &-2., -2.));
+    }
+    assert_eq!(jcoefficient(&[2., 4.], 3., -1.), -2.);
+    let weights = [f32::NAN, 3.];
+    let data = [4., -2.];
+    let mut shadow_data = [5., 7.];
+    assert_eq!(jweighted(&weights, &data, &[1., 3.], &[4., -2.], black_box(1),
+                         8., -1., 1.), [2., 8., -5.]);
+    assert_eq!(rweighted(&weights, &data, &mut shadow_data, black_box(1), 8., -2.), (2., -2.));
+    assert_eq!(shadow_data, [5., 1.]);
+    assert_eq!(rweighted(&[], &[], &mut [], black_box(0), 4., 3.), (4., 3.));
+    assert_eq!(jfixed_sum(&[3., 4.]), [7., 0., 0.]);
+    assert_eq!(jfixed_sum(&[])[0].to_bits(), (-0.0f64).to_bits());
+    assert_eq!(jfixed_sum(&[f64::NAN])[1..], [0., 0.]);
+    if std::env::args().nth(1).as_deref() == Some("const-slice") {
+        black_box(rweighted(&weights[..1], &data, &mut shadow_data, black_box(1), 8., -2.));
+    }
     if std::env::args().nth(1).as_deref() == Some("slice-sum") {
         black_box(dsum_reverse(&[1., 2.], &mut gradient[..1], 1.));
     }
@@ -1605,6 +1659,18 @@ fn main() { black_box(df(&[1.; 4], &mut [0.; 4], 1.)); }
 """
 MUTATING_COPY = PARTIAL_COPY.replace("(), 3);", "(), 4);").replace("dst, n);", "dst, n); *dst = 7.;")
 
+CONST_ARRAY_WRITE = HEADER + """
+#[autodiff_reverse(df, Const, Active, Active)]
+fn f(a: &mut [f32; 2], x: f32) -> f32 { a[0] = x; x * x }
+fn main() { black_box(df(&mut [1., 2.], 2., 3.)); }
+"""
+
+CONST_SLICE_WRITE = HEADER + """
+#[autodiff_reverse(df, Const, Active, Active)]
+fn f(a: &mut [f32], x: f32) -> f32 { a[0] = x; x * x }
+fn main() { black_box(df(&mut [1.], 2., 3.)); }
+"""
+
 CUSTOM_VEC_VIEW = HEADER + """
 trait View {
     fn as_slice(&self) -> &[f64];
@@ -1897,14 +1963,14 @@ with tempfile.TemporaryDirectory() as directory:
             raise SystemExit(f"Unexpected autodiff output at level {opt}")
         if b"autodiff: page residency unavailable" in executed.stderr:
             print(f"Skipped page residency check at level {opt}, arithmetic assertions passed")
-        for case in ("vector-shadow", "slice-sum", "slice-primal", "slice-shadow", "slice-direction", "store-input", "store-output"):
+        for case in ("const-slice", "vector-shadow", "slice-sum", "slice-primal", "slice-shadow", "slice-direction", "store-input", "store-output"):
             run = subprocess.run([exe, case], cwd=directory, env=env, timeout=15, capture_output=True)
             if not run.returncode or b"index out of bounds: the len is 1 but the index is 1" not in run.stderr:
                 raise SystemExit(f"Missing {case} bounds panic at level {opt}")
-        bounds = subprocess.run([exe, "bounds"], cwd=directory, env=env, timeout=15,
-                                capture_output=True)
-        if not bounds.returncode or b"index out of bounds: the len is 3 but the index is 3" not in bounds.stderr:
-            raise SystemExit("Missing dynamic array bounds panic")
+        for case in ("bounds", "const-array"):
+            bounds = subprocess.run([exe, case], cwd=directory, env=env, timeout=15, capture_output=True)
+            if not bounds.returncode or b"index out of bounds: the len is 3 but the index is 3" not in bounds.stderr:
+                raise SystemExit(f"Missing {case} dynamic array bounds panic at level {opt}")
         for case in ("integer-overflow", "wide-overflow"):
             integer = subprocess.run([exe, case], cwd=directory, env=env,
                                      timeout=15, capture_output=True)
@@ -2124,6 +2190,7 @@ fn memcpy_pullback() {
 
     for opt in ("0", "3"):
         for name, source in (("extra pullback write", MODIFIED_PULLBACK), ("pointer signature", MISMATCHED_POINTER), ("pointer parameter", POINTER_ARG), ("pointer reassignment", REASSIGNED), ("output read", READ_OUTPUT), ("packed value", PACKED_VALUE), ("float bits", FLOAT_BITS), ("opaque map", OPAQUE_MAP), ("quad remainder", QUAD_REMAINDER), ("header product", HEADER_PRODUCT), ("box write", BOX_WRITE), ("raw write", RAW_WRITE), ("array control", ARRAY_CONTROL), ("vector subslice", VECTOR_SUBSLICE), ("custom fold", CUSTOM_FOLD), ("partial copy", PARTIAL_COPY),
+                             ("mutable Const array", CONST_ARRAY_WRITE), ("mutable Const slice", CONST_SLICE_WRITE),
                              ("marker destructor", DROPPED_MARKER), ("short union field", PARTIAL_UNION), ("pointer union", POINTER_UNION),
                              ("packed union", PACKED_UNION), ("custom vector view", CUSTOM_VEC_VIEW), ("mutating copy", MUTATING_COPY)):
             result = subprocess.run([*cmd, enable, "-Copt-level=" + opt, "--emit=obj", "-"],

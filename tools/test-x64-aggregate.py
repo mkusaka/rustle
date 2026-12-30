@@ -55,7 +55,7 @@ def fixture(align, reduced=False):
     return "\n".join(src).encode(), cases
 
 
-def compile_code(compiler, objdump, target, engine, source):
+def compile_code(compiler, objdump, target, engine, source, *, win_copies=None):
     cmd = [compiler, "-Zcodegen-backend=" + engine, "--target", target, "-Cpanic=abort",
            "--crate-type=lib", "-O", "-Awarnings", "--emit=obj", "-o", "abi.o", "-"]
     if engine == "llvm":
@@ -93,6 +93,14 @@ def compile_code(compiler, objdump, target, engine, source):
                 raise AssertionError("unexpected local branch displacement")
             branches.append((name, offset, branch[2]))
             continue
+        if win_copies is not None:
+            reloc = re.fullmatch(r"\s*([0-9a-f]+):\s+IMAGE_REL_AMD64_REL32\s+\.refptr\.memcpy", line)
+            if reloc:
+                offset = int(reloc[1], 16) - start
+                if offset <= 0 or offset != len(active) - 4 or active[offset:] != bytes(4):
+                    raise AssertionError("unexpected COFF memcpy pointer displacement")
+                win_copies.setdefault(name, []).append(offset)
+                continue
         relocation = re.fullmatch(
             r"\s*([0-9a-f]+):\s+(?:R_X86_64_GOTPCREL\s+(memcpy|memset)-0x4|X86_64_RELOC_GOT\s+_(memcpy|memset)@GOTPCREL)", line)
         if relocation:

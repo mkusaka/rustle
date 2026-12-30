@@ -975,6 +975,13 @@ fn slice_sum<'tcx>(
             updated.push(fx.bcx.ins().fadd(sums[i], value).into());
         }
     }
+    // A Const slice has no shadow pointers. Its primal is still reduced,
+    // while each forward lane keeps its initial zero through the loop.
+    if slices.len() == 1 {
+        for &tangent in &sums[1..] {
+            updated.push(tangent.into());
+        }
+    }
     fx.bcx.ins().jump(header, &updated);
     fx.bcx.switch_to_block(done);
     for (i, &head) in heads.iter().enumerate() {
@@ -1204,9 +1211,15 @@ fn read<'tcx>(
                 let layout = fx.layout_of(ty);
                 let size = layout.size.bytes() as i64;
                 let addr = slice_address(fx, primal, index, size);
-                let shadows = slots.iter().map(|&slot| slice_address(fx, slot, index, size)).collect();
                 let place = CPlace::for_ptr(Pointer::new(addr), layout);
-                let input = graph.input(place.to_cvalue(fx).load_scalar(fx));
+                let scalar = place.to_cvalue(fx).load_scalar(fx);
+                if slots.is_empty() {
+                    // The checked primal load participates as a coefficient,
+                    // never as a node with a missing tangent or adjoint.
+                    return Some(ScalarValue(scalar, None));
+                }
+                let shadows = slots.iter().map(|&slot| slice_address(fx, slot, index, size)).collect();
+                let input = graph.input(scalar);
                 graph.1.push(IndirectInput { node: input.1.unwrap(), shadows });
                 return Some(input);
             }
@@ -2513,11 +2526,17 @@ pub(super) fn differentiate<'tcx>(
             if stored && matches!(arg_ty.kind(), ty::RawPtr(..)) {
                 return true;
             }
-            if *activity == Const && let ty::Ref(_, target, m) = *arg_ty.kind()
-                && !m.is_mut() && matches!(target.kind(), ty::Adt(..))
-            {
-                return scalar_box(target, ty) || slice_header(tcx, target, ty)
-                    || !reference_input(tcx, arg_ty, ty);
+            if *activity == Const && let ty::Ref(_, target, m) = *arg_ty.kind() {
+                // A shared scalar, tuple or fixed array uses the same
+                // projections as a borrowed record, with zero shadow lanes.
+                // Keep mutable inputs and specialized shadow ABIs separate.
+                if m.is_mut() || scalar_box(target, ty) || slice_header(tcx, target, ty) {
+                    return true;
+                }
+                if let ty::Slice(element) = *target.kind() {
+                    return element != ty;
+                }
+                return !reference_input(tcx, arg_ty, ty);
             }
             if *activity == Const && unused_marker(tcx, body, arg) { return false; }
             if *activity == Dual && value_record(arg_ty) { return false; }
@@ -2664,7 +2683,8 @@ pub(super) fn differentiate<'tcx>(
         }
         if matches!(*body.local_decls[arg].ty.kind(), ty::Ref(_, target, _) if matches!(target.kind(), ty::Slice(_))) {
             let slots = &mut expansion.ref_fields[arg.index()].slices;
-            for _ in 0..=width {
+            let shadows = if *activity == Const { 0 } else { width };
+            for _ in 0..=shadows {
                 slots.push(next(fx).load_scalar_pair(fx));
             }
             inputs.push(ScalarValue(slots[0].0, None));
@@ -2715,7 +2735,7 @@ pub(super) fn differentiate<'tcx>(
             // its primal. Graph inputs are field-major, so transpose here.
             let layout = fx.layout_of(target);
             let primal = CPlace::for_ptr(Pointer::new(x), layout);
-            // A Const receiver has no shadow in the wrapper tuple.
+            // A Const reference has no shadow in the wrapper tuple.
             let lanes = if *activity == Const { 0 } else { width };
             let slots: Vec<_> = (0..lanes)
                 .map(|_| {

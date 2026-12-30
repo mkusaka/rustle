@@ -32,7 +32,22 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
         return None;
     }
     if native && (win64 || native_vector) {
-        if adapted_register(&abi.ret) || abi.args.iter().any(adapted_register) {
+        // Win64 takes wide vector arguments by aligned pointer, with no
+        // vector register adapter. Wide results and vectorcall still
+        // require YMM/ZMM transfers unavailable in the native COFF path.
+        if adapted_register(&abi.ret)
+            || abi.args.iter().any(|arg| {
+                adapted_register(arg)
+                    && (native_vector
+                        || !matches!(arg.mode, PassMode::Direct(_))
+                        || !matches!(arg.layout.size.bytes(), 32 | 64)
+                        // LLVM scalarizes 128-bit elements into separate
+                        // words or pointers, not one address for the vector.
+                        || !matches!(arg.layout.backend_repr,
+                            BackendRepr::SimdVector { element, .. }
+                                if scalar_to_clif_type(tcx, element).bytes() <= 8))
+            })
+        {
             tcx.dcx().fatal("wide SIMD by-value ABI requires SysV AMD64");
         }
     } else if tcx.sess.target.arch != Arch::X86_64
