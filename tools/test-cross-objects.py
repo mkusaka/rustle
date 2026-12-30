@@ -370,6 +370,7 @@ for marker in (bytes.fromhex("7f2303d5"), bytes.fromhex("ff0f5fd6"),
                b"zRB\0", b"aeabi_pauthabi\0", b".note.gnu.property\0"):
     assert marker in obj
 check(pauth, b"PAuth test requires AOT", "-Cpanic=unwind")
+check(pauth, b"PAuth test requires AOT", "-Crelocation-model=pic")
 for body in (
     b'fn address() -> extern "C" fn(u32) -> u32 { rustle_identity }',
     b'fn through(f: extern "C" fn(u32) -> u32, x: u32) -> u32 { f(x) }',

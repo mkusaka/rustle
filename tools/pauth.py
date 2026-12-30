@@ -20,8 +20,12 @@ change("lib.rs", anchor, f"""    let normalized = if {target} {{
     }} else if let Some(version)""")
 anchor = "    match isa_builder.finish(flags) {"
 change("lib.rs", anchor, "    if " + target + """ {
+        // The PAuth test target forbids even an explicit default. The
+        // resolved session model cannot distinguish it from no override.
+        #[allow(rustc::bad_opt_access)]
+        let explicit_relocation = sess.opts.cg.relocation_model.is_some();
         if jit || sess.panic_strategy().unwinds() || !sess.opts.cg.target_feature.is_empty()
-            || sess.opts.cg.target_cpu.is_some() || sess.opts.cg.relocation_model.is_some()
+            || sess.opts.cg.target_cpu.is_some() || explicit_relocation
         {
             sess.dcx().fatal("PAuth test requires AOT, default CPU, features and relocation model, and panic=abort");
         }
