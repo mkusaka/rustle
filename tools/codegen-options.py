@@ -40,7 +40,14 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
         let fuchsia_scs = matches!(sess.opts.target_triple.to_string().as_str(),
             "aarch64-unknown-fuchsia" | "riscv64gc-unknown-fuchsia")
             && sess.sanitizers() == rustc_target::spec::SanitizerSet::SHADOWCALLSTACK;
-        if fuchsia_scs && (sess.panic_strategy().unwinds()
+        // Cargo probes every workspace platform before choosing build
+        // roots. These print requests stop rustc before code generation.
+        use rustc_session::config::PrintKind;
+        let platform_probe = !sess.opts.prints.is_empty()
+            && sess.opts.prints.iter().all(|p| matches!(p.kind,
+                PrintKind::FileNames | PrintKind::Sysroot | PrintKind::SplitDebuginfo
+                | PrintKind::CrateName | PrintKind::Cfg));
+        if fuchsia_scs && ((!platform_probe && sess.panic_strategy().unwinds())
             || !z.sanitizer_ignorelist.is_empty() || !z.sanitizer_recover.is_empty())
         {
             sess.dcx().fatal("Fuchsia shadow call stack requires panic=abort without sanitizer overrides");

@@ -682,6 +682,13 @@ for arch, machine, flags, push, pop in (
 ):
     signature = ("elf", 2, 1, 0, 0, machine, flags)
     target = f"{arch}-unknown-fuchsia"
+    # Cargo has not supplied -Cpanic=abort at platform discovery time.
+    query = subprocess.check_output(
+        [compiler, f"-Zcodegen-backend={backend}", "--target", target,
+         "--crate-name=___", "--crate-type=rlib", "--print=file-names",
+         "--print=sysroot", "--print=split-debuginfo", "--print=crate-name",
+         "--print=cfg", "-"], input=b"", env=dict(os.environ, RUSTC_BOOTSTRAP="1"), timeout=60)
+    assert b'target_os="fuchsia"' in query.splitlines(), target
     protected = check(target, signature, source=nested)
     plain = check(f"{arch}-unknown-linux-gnu", signature, source=nested)
     for opcode in (bytes.fromhex(push), bytes.fromhex(pop)):
