@@ -32,6 +32,15 @@ def replace(path, anchor, new):
     p.write_text(text.replace(anchor, new))
 
 
+# RV64 gen_sp_reg_adjust materializes a large frame size across several
+# MachInsts. An intervening branch-island veneer uses x31 (t6) for AUIPC
+# and JALR. Keep the adjustment in x30 (t5), also reserved by regalloc,
+# until the final add to sp. This applies to prologues and epilogues.
+anchor = """let tmp = writable_spilltmp_reg();
+            insts.extend(Inst::load_constant_u64(tmp, amount as i64 as u64));"""
+replace("isa/riscv64/abi.rs", anchor, anchor.replace("spilltmp_reg()", "spilltmp_reg2()"))
+
+
 # The 0.137 AArch64 backend already pins the input/output pairs for
 # CASPAL. Use the same constraints for a baseline ARMv8 exclusive loop.
 # The alternate sequence is 44 bytes, within Inst::worst_case_size.
