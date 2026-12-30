@@ -19,11 +19,23 @@ MODULES = {
 TARGETS = {"riscv64": "riscv64gc-unknown-linux-gnu", "aarch64": "aarch64-unknown-linux-gnu"}
 
 
-def setup(root, library):
+# rust-src explicitly warns that these compare usize::MAX unit elements
+# without optimization. Unlike the staged host sysroot, prebuilt targets
+# do not have Rustle's dedicated BytewiseEq implementation for ().
+MAX_UNIT_CASES = [
+    f"slice::{method}_{case}"
+    for method in ("split_off", "split_off_mut")
+    for case in ("in_bounds_max_range_to", "oob_max_range_to_inclusive", "in_bounds_max_range_from")
+]
+
+
+def setup(root, library, extended):
     # Restrict module discovery in a scratch copy. Keep the upstream feature
     # gates, shared helpers, manifest and selected module contents intact.
     for name, modules in MODULES.items():
         shutil.copytree(library / name, root / name)
+        if extended:
+            continue
         path = root / name / "tests/lib.rs"
         src = path.read_text()
         pattern = re.compile(r"^mod (\w+);$", re.M)
@@ -40,11 +52,28 @@ def setup(root, library):
         '[profile.dev]\ndebug = 0\nincremental = false\ncodegen-units = 16\n')
 
 
-def compare(plugin, arch, root):
+def filters(name, extended, stress, build_std):
+    if not extended:
+        return [], 0
+    if name == "alloctests":
+        # Includes 1,100,000-element inputs across both sorting algorithms.
+        return ([], 0) if stress else (["--skip", "sort::"], 438)
+    excluded = [] if build_std else MAX_UNIT_CASES.copy()
+    if not stress:
+        # This one test performs over a billion element comparisons under
+        # emulation. Preserve the similarly named panic and bounds tests.
+        excluded.append("slice::select_nth_unstable")
+    args = ["--exact"] if excluded else []
+    for case in excluded:
+        args.extend(["--skip", case])
+    return args, len(excluded)
+
+
+def compare(plugin, arch, root, extended, stress, build_std, suites):
     target = TARGETS[arch]
     nightly = library_tests["audit"]["NIGHTLY"]
     sysroot = Path(subprocess.check_output(["rustc", nightly, "--print", "sysroot"], text=True).strip())
-    setup(root, sysroot / "lib/rustlib/src/rust/library")
+    setup(root, sysroot / "lib/rustlib/src/rust/library", extended)
     cargo = str(sysroot / "bin/cargo")
     cli = str(ROOT / "crates/cli/target/debug/cargo-rustle")
     env = dict(os.environ, RUSTUP_TOOLCHAIN=nightly.removeprefix("+"), RUSTC_BOOTSTRAP="1",
@@ -53,19 +82,46 @@ def compare(plugin, arch, root):
     runner = "CARGO_TARGET_" + target.upper().replace("-", "_") + "_RUNNER"
     env.setdefault(runner, f"qemu-{arch} -L /usr/{arch}-linux-gnu")
     subprocess.run([cargo, "generate-lockfile", "--offline"], cwd=root, env=env, check=True, timeout=60)
+    if build_std:
+        # The pinned nightly uses this test override to locate its library
+        # workspace. Verify the selected path before running any maximal cases.
+        stage = runpy.run_path(str(ROOT / "tools/stage-build-std.py"))["stage"]
+        stage(sysroot, root / "sysroot")
+        library = root / "sysroot/lib/rustlib/src/rust/library"
+        env["__CARGO_TESTS_ONLY_SRC_ROOT"] = str(library)
     control = dict(env, RUSTFLAGS=f"-Zcodegen-backend=llvm -Clinker={arch}-linux-gnu-gcc -Clink-arg=-fuse-ld=bfd")
     rustle = dict(env, RUSTLE_ROOT=str(ROOT), RUSTLE_CLIF_BACKEND=str(plugin), RUSTLE_TRACE="1",
                   RUSTLE_BACKEND=str(ROOT / "crates/backend/target/debug/librustc_codegen_rustle.so"))
-    for name in MODULES:
+    for name in suites:
         args = ["test", "--offline", "--locked", "--target", target, "-p", name, "--test", name]
+        if build_std:
+            args.append("-Zbuild-std")
+            graph = subprocess.check_output([cargo, *args, "-Zunstable-options", "--unit-graph"],
+                                            cwd=root, env=env, text=True, timeout=120)
+            core = library / "core/src/lib.rs"
+            if not any(Path(unit["target"]["src_path"]) == core for unit in json.loads(graph)["units"]):
+                raise RuntimeError("Cargo did not select the staged core library")
+        selection, skipped = filters(name, extended, stress, build_std)
+        if selection:
+            args.extend(["--", *selection])
         expected = None
         for cmd, child in (([cargo], control), ([cli, "rustle"], rustle)):
             result = subprocess.run([*cmd, *args], cwd=root, env=child, capture_output=True,
-                                    text=True, timeout=900)
+                                    text=True, timeout=None if stress else (7200 if extended else 900))
             if result.returncode:
                 print(result.stdout[-3000:], result.stderr[-3000:])
                 result.check_returncode()
             rows = library_tests["outcomes"](result.stdout)
+            filtered = re.findall(r"^test result: ok\..*? (\d+) filtered out", result.stdout, re.M)
+            if filtered != [str(skipped)]:
+                raise RuntimeError(f"unexpected filtered count for {name}: {filtered}")
+            if extended:
+                count = {"coretests": 3045, "alloctests": 1502}[name]
+                if len(rows) + skipped != count:
+                    raise RuntimeError(f"unexpected total for {name}: {len(rows)} + {skipped}")
+            if extended and name == "coretests" and build_std:
+                if not all((case, "ok") in rows for case in MAX_UNIT_CASES):
+                    raise RuntimeError("missing maximal unit-slice cases")
             if expected is None:
                 expected = rows
                 continue
@@ -75,13 +131,22 @@ def compare(plugin, arch, root):
             if not traces or any(t["backend"] != "cranelift" or t["llvm_items"] for t in traces):
                 raise RuntimeError(f"{target} {name} missing Cranelift-only target traces")
             passed = library_tests["expected_count"](rows, "ok")
-            print(f"{target} {name} matches LLVM: {passed} passed, {len(rows) - passed} ignored", flush=True)
+            print(f"{target} {name} matches LLVM: {passed} passed, {len(rows) - passed} ignored, {skipped} filtered",
+                  flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plugin", type=Path)
     parser.add_argument("arch", choices=TARGETS)
+    parser.add_argument("--extended", action="store_true",
+                        help="keep all upstream modules except slow stress cases and maximal unit slices")
+    parser.add_argument("--stress", action="store_true",
+                        help="include sort and select_nth_unstable stress cases (implies --extended)")
+    parser.add_argument("--build-std", action="store_true",
+                        help="rebuild the staged standard library and include maximal unit slices (implies --extended)")
+    parser.add_argument("--suite", action="append", choices=MODULES)
     opts = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
-        compare(opts.plugin.resolve(strict=True), opts.arch, Path(tmp))
+        compare(opts.plugin.resolve(strict=True), opts.arch, Path(tmp),
+                opts.extended or opts.stress or opts.build_std, opts.stress, opts.build_std, opts.suite or MODULES)

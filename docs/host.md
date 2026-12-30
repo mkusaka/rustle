@@ -443,6 +443,25 @@ test names and outcomes to the LLVM control. The pinned subset covers
 pointer operations, unwinding, reference counting and vectors. It uses
 prebuilt target libraries and checks the Rustle code generation traces.
 
+Use `--suite coretests` or `--suite alloctests` to select a test binary.
+The following options keep the upstream module lists unchanged. The runner
+checks the total and filtered counts against the pinned source.
+
+* `--extended` selects 3,038 core cases and 1,064 allocation cases per target,
+  including upstream tests marked as ignored. It omits the cubic `slice::select_nth_unstable`
+  check and 438 sorting cases that include inputs up to 1.1 million elements.
+* `--stress` adds those long-running checks. The prebuilt cross libraries
+  still require filtering six `split_off` and `split_off_mut` cases whose
+  debug comparisons can visit `usize::MAX` unit elements.
+* `--build-std` stages private library sources with bytewise equality for
+  `()` and rebuilds both runtimes. This includes those six maximal cases.
+  The runner verifies the pinned Cargo unit graph selects the staged core
+  library before running them.
+
+Combine `--build-std --stress` to run both upstream test binaries without
+additional filters. The 3,045 core and 1,502 allocation entries include
+upstream ignores and benchmark smoke tests. QEMU runs can take hours.
+
 ## Check the GNU C variadic ABI
 
 Use the corresponding cross GCC, QEMU and prebuilt target libraries above.
