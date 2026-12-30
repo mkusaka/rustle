@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 h = runpy.run_path(str(Path(__file__).with_name("test-x64-aggregate.py")))
-PRELUDE = '#![feature(intrinsics,rustc_attrs,auto_traits)]\n' + h["SOURCE"].decode() + """
+PRELUDE = '#![feature(intrinsics,rustc_attrs,auto_traits,repr_simd,simd_ffi)]\n' + h["SOURCE"].decode() + """
 #[lang="destruct"] pub trait Destruct {}
 #[lang="freeze"] pub unsafe auto trait Freeze {}
 #[lang = "va_list"]
@@ -90,6 +90,62 @@ def fixture():
 ) -> {result} {{unsafe {{ sink(lo, hi, n).{field} }} }}
 """)
         cases.append((f"send_record_{field}", "read_record", result, expected))
+    # On Windows the hidden Record result consumes RCX. The named vector
+    # takes a pointer slot, and prepare_va_list appends the remaining GPRs
+    # plus a stack cursor. Exercise both a mixed and an all-stack suffix.
+    src.append("#[repr(simd)] pub struct V([u64;2]);")
+    for count in range(6):
+        named = "".join(f"a{i}:u64," for i in range(count))
+        src.append(f"""
+#[unsafe(no_mangle)] pub unsafe extern "C" fn read_vector_{count}(
+    {named}fixed:V, mut ap:...
+) -> Record {{
+    let low:f64 = unsafe {{va_arg(&mut ap)}};
+    let high:f64 = unsafe {{va_arg(&mut ap)}};
+    let word:u64 = unsafe {{va_arg(&mut ap)}};
+    Record {{word, low, high}}
+}}
+""")
+        for field, result, expected in (("word", "u64", h["VALUE"]), ("low", "f64", h["LOW"]),
+                                        ("high", "f64", h["HIGH"])):
+            src.append(f"""
+#[unsafe(no_mangle)] pub unsafe extern "C" fn send_vector_{count}_{field}(
+    sink:unsafe extern "C" fn({"u64,"*count}V,...)->Record, n:u64, lo:f64, hi:f64
+) -> {result} {{unsafe {{ sink({"n,"*count}V([n,n]),lo,hi,n).{field} }} }}
+""")
+            cases.append((f"send_vector_{count}_{field}", f"read_vector_{count}", result, expected))
+    # Direct XMM results leave slot zero to the named SIMD pointer. Check
+    # every remaining register count, then cross the stack boundary with
+    # a named double before the variadic double.
+    src.append("""
+#[repr(simd)] pub struct Floats([f64;2]);
+#[repr(C)] pub struct Fields { low:f64, high:f64 }
+""")
+    for count in range(6):
+        ints = max(0, count - 1)
+        named = "".join(f"a{i}:u64," for i in range(ints))
+        named += "low:f64," if count else ""
+        types = "u64," * ints + ("f64," if count else "")
+        first = "" if count else "let low:f64 = unsafe {va_arg(&mut ap)};"
+        src.append(f"""
+#[unsafe(no_mangle)] pub unsafe extern "C" fn read_direct_{count}(
+    fixed:V, {named}mut ap:...
+) -> Floats {{
+    {first}
+    let high:f64 = unsafe {{va_arg(&mut ap)}};
+    Floats([low,high])
+}}
+""")
+        for field, expected in (("low", h["LOW"]), ("high", h["HIGH"])):
+            src.append(f"""
+#[unsafe(no_mangle)] pub unsafe extern "C" fn send_direct_{count}_{field}(
+    sink:unsafe extern "C" fn(V,{types}...)->Floats, n:u64, lo:f64, hi:f64
+) -> f64 {{ unsafe {{
+    let pair = sink(V([n,n]),{"n,"*ints}lo,hi);
+    (*(&raw const pair as *const Fields)).{field}
+}} }}
+""")
+            cases.append((f"send_direct_{count}_{field}", f"read_direct_{count}", "f64", expected))
     return "\n".join(src).encode(), cases
 
 

@@ -178,6 +178,9 @@ fn vectorcall<'tcx>(tcx: TyCtxt<'tcx>, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<Ve
 
 impl VectorCall {
     fn incoming(self, fx: &mut FunctionCx<'_, '_, '_>, args: &[Value]) -> Vec<Value> {
+        // prepare_va_list appends register saves and an overflow cursor to
+        // the physical Win64 signature. Remap only the fixed arguments.
+        let suffix = if fx.fn_abi.c_variadic { &args[self.signature.len()..] } else { &[] };
         self.positions
             .into_iter()
             .map(|(index, indirect)| {
@@ -190,6 +193,7 @@ impl VectorCall {
                     VectorArg::WideSpill(_) | VectorArg::Direct => value,
                 }
             })
+            .chain(suffix.iter().copied())
             .collect()
     }
 

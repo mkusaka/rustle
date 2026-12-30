@@ -555,14 +555,14 @@ unverified.
 
 Run `python3 tools/test-win64-variadic.py "$root/bin/rustc" "$plugin"`
 with Unicorn and the pinned llvm-tools installed. Each of MSVC, GNU
-and GNU-LLVM has 169 control calls, 169 Rustle caller cases and 169
+and GNU-LLVM has 199 control calls, 199 Rustle caller cases and 199
 Rustle callee cases. The fixtures include fixed floating-point slots,
-indirect arguments and a hidden return pointer. These are COFF object
+indirect arguments, named SIMD arguments, direct vector returns and a hidden return pointer. These are COFF object
 execution tests under emulation. No Windows runtime is linked.
 
 The same variadic probe checks Darwin and the eleven additional LP64
 SysV targets used by the aggregate test. Including Windows, it runs
-5,070 mixed compiler calls and 2,535 control calls in total.
+5,970 mixed compiler calls and 2,985 control calls in total.
 
 On an x86-64 Linux host, run
 `python3 tools/test-sysv-va-aggregate.py "$root/bin/rustc" "$plugin"`
