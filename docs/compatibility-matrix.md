@@ -351,6 +351,26 @@ pyelftools and reject unresolved relocations in the extracted functions.
 The NEON shift probe additionally compares 48 vector forms of signed
 and unsigned absolute difference, halving sum, rounded halving sum and
 halving difference. It checks 3,072 arithmetic lane values per backend.
+A further 38 scalar and vector forms cover signed saturating absolute
+value and negation, and mixed-sign saturating addition. The mixed-sign
+cases include signed minima and unsigned maxima at all vector widths.
+
+Run `python3 tools/test-aarch64-narrow.py "$root/bin/rustc" "$plugin"`
+to compare 21 vector and two scalar right shift forms at every legal
+immediate, nine saturating moves and six rounded high-half sums and
+differences. The integer model checks 15,072 result lanes per backend,
+including ties, saturation boundaries and wraparound. This probe also
+excludes FPSR effects.
+
+### Windows x64 frame recovery
+
+`python3 tools/test-win64-frame.py "$root/bin/rustc" "$plugin"` links
+DLLs with rust-lld and uses Unicorn to suspend nine calls per backend
+on each of MSVC and GNU. It decodes the linked PE unwind records to
+recover the caller's stack pointer and nonvolatile GPRs and XMM registers.
+The emitter checks the actual spill instructions for canonical RBP frames
+up to 240 bytes. Other frame shapes, language-specific handlers and
+native Windows exception dispatch remain unverified.
 
 ### x86-64 variadic calls
 

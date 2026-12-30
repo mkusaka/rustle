@@ -414,6 +414,10 @@ fn record_type(ty: Ty<'_>) -> bool {
     }
 }
 
+fn value_record(ty: Ty<'_>) -> bool {
+    record_type(ty) && matches!(ty.kind(), ty::Tuple(..) | ty::Adt(..))
+}
+
 fn shared_scalar<'tcx>(arg: Ty<'tcx>, ty: Ty<'tcx>) -> bool {
     matches!(*arg.kind(), ty::Ref(_, target, m) if !m.is_mut() && target == ty)
 }
@@ -499,6 +503,7 @@ fn reference_input<'tcx>(tcx: TyCtxt<'tcx>, arg: Ty<'tcx>, ty: Ty<'tcx>) -> bool
 
 #[derive(Clone, Copy, PartialEq)]
 enum RecordStep {
+    SharedScalar,
     Field(FieldIdx),
     Index(u64),
 }
@@ -517,8 +522,12 @@ struct RefFields {
 fn record_field<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>, body: &Body<'tcx>, p: Place<'tcx>, ty: Ty<'tcx>,
 ) -> Option<Vec<RecordStep>> {
-    let ty::Ref(_, mut current, _) = *body.local_decls[p.local].ty.kind() else { return None };
-    let [PlaceElem::Deref, path @ ..] = p.projection.as_ref() else { return None };
+    let arg = body.local_decls[p.local].ty;
+    let (mut current, path) = match (*arg.kind(), p.projection.as_ref()) {
+        (ty::Ref(_, target, _), [PlaceElem::Deref, path @ ..]) => (target, path),
+        (_, path) if value_record(arg) => (arg, path),
+        _ => return None,
+    };
     if !(1..=8).contains(&path.len()) { return None; }
     let mut key = Vec::with_capacity(path.len());
     for step in path {
@@ -541,6 +550,12 @@ fn record_field<'tcx>(
         if i >= len { return None; }
         key.push(RecordStep::Index(i));
         current = elem;
+    }
+    // A by-value forward tangent has the same shared-reference fields.
+    // Only follow the final, immutable reference to the selected scalar.
+    if value_record(arg) && shared_scalar(current, ty) {
+        key.push(RecordStep::SharedScalar);
+        return Some(key);
     }
     (current == ty).then_some(key)
 }
@@ -938,6 +953,11 @@ fn read<'tcx>(
             let input = graph.input(slot.to_cvalue(fx).load_scalar(fx));
             graph.1.push(IndirectInput { node: input.1.unwrap(), shadows: vec![shadow] });
             return Some(input);
+        }
+        if p.local.index() > body.arg_count && matches!(&p.projection[..], [PlaceElem::Deref])
+            && shared_scalar(body.local_decls[p.local].ty, ty)
+        {
+            return locals[p.local.index()];
         }
         // A copied local array shares the original derivative nodes.
         if p.local.index() > body.arg_count && let [projection] = &p.projection[..] {
@@ -1345,6 +1365,16 @@ fn block_effects<'tcx>(
         // The sole writable reference is represented by its current scalar
         // value in locals. A write replaces the previous graph edge.
         let dst_ty = if output_store(dst) { ty } else { body.local_decls[dst.local].ty };
+        if shared_scalar(dst_ty, ty) && let Rvalue::Use(op, _) = rhs
+            && let Some(p) = op.place() && let Some(record) = fields.get(p.local.index())
+            && let Some(keys) = &record.keys && let Some(key) = record_field(fx, body, p, ty)
+            && key.last() == Some(&RecordStep::SharedScalar)
+        {
+            let i = keys.iter().position(|k| k == &key)
+                .unwrap_or_else(|| fail("missing shared scalar projection"));
+            locals[dst.local.index()] = Some(record.values[i]);
+            continue;
+        }
         if !fields.is_empty() {
             let source = match rhs {
                 Rvalue::Use(op, _) => box_load(body, op, ty),
@@ -1573,7 +1603,7 @@ fn block_effects<'tcx>(
             } else if shared_scalar(arg_ty, ty) {
                 // Shared inputs already hold the loaded float and its derivative node.
                 let Some(p) = arg.node.place() else { fail("expected a shared scalar input") };
-                if !p.projection.is_empty() || p.local.index() > body.arg_count {
+                if !p.projection.is_empty() {
                     fail("expected a shared scalar input");
                 }
             } else if arg_ty != ty {
@@ -1664,7 +1694,7 @@ fn enter<'tcx>(
         || body.args_iter().any(|arg| {
             let arg_ty = body.local_decls[arg].ty;
             !mixed && arg_ty != ty && arg_ty != tcx.types.bool && !counters::integer(arg_ty)
-                && !shared_scalar(arg_ty, ty) && !(root && reference_input(tcx, arg_ty, ty))
+                && !shared_scalar(arg_ty, ty) && !(root && (value_record(arg_ty) || reference_input(tcx, arg_ty, ty)))
         })
     {
         fail("expected a matching scalar callee signature");
@@ -2147,6 +2177,7 @@ pub(super) fn differentiate<'tcx>(
                 return scalar_box(target, ty) || slice_header(tcx, target, ty)
                     || !reference_input(tcx, arg_ty, ty);
             }
+            if *activity == Dual && value_record(arg_ty) { return false; }
             if *activity == Duplicated || (*activity == Dual && matches!(arg_ty.kind(), ty::Ref(..))) {
                 return !reference_input(tcx, arg_ty, ty);
             }
@@ -2155,7 +2186,7 @@ pub(super) fn differentiate<'tcx>(
     {
         fail("expected matching scalar f32 or f64 inputs and result");
     }
-    let has_refs = body.args_iter().any(|arg| matches!(body.local_decls[arg].ty.kind(), ty::Ref(..) | ty::RawPtr(..)));
+    let has_refs = body.args_iter().any(|arg| value_record(body.local_decls[arg].ty) || matches!(body.local_decls[arg].ty.kind(), ty::Ref(..) | ty::RawPtr(..)));
     let mut dims = Vec::new();
     if has_refs && rustc_data_structures::graph::is_cyclic(&body.basic_blocks) {
         let input = body.args_iter().next().unwrap();
@@ -2281,7 +2312,16 @@ pub(super) fn differentiate<'tcx>(
             inputs.push(ScalarValue(slots[0].0, None));
             continue;
         }
-        let x = next(fx).load_scalar(fx);
+        let arg_ty = body.local_decls[arg].ty;
+        let by_value = *activity == Dual && value_record(arg_ty);
+        // The wrapper owns a tuple with both the primal and its tangents.
+        // Spill register pairs to let projections use the Rust field layout.
+        let primal_arg = next(fx);
+        let x = if by_value {
+            primal_arg.force_stack(fx).0.get_addr(fx)
+        } else {
+            primal_arg.load_scalar(fx)
+        };
         if let ty::Ref(_, target, _) = *body.local_decls[arg].ty.kind() && scalar_box(target, ty) {
             let layout = fx.layout_of(target);
             let pointer = |fx: &mut FunctionCx<'_, '_, 'tcx>, addr: Value| {
@@ -2302,7 +2342,11 @@ pub(super) fn differentiate<'tcx>(
             inputs.push(ScalarValue(x, None));
             continue;
         }
-        if let ty::Ref(_, target, _) = *body.local_decls[arg].ty.kind() {
+        if let Some(target) = match *arg_ty.kind() {
+            ty::Ref(_, target, _) => Some(target),
+            _ if by_value => Some(arg_ty),
+            _ => None,
+        } {
             // Both macro versions place each direction's reference after
             // its primal. Graph inputs are field-major, so transpose here.
             let layout = fx.layout_of(target);
@@ -2310,7 +2354,11 @@ pub(super) fn differentiate<'tcx>(
             // A Const receiver has no shadow in the wrapper tuple.
             let lanes = if *activity == Const { 0 } else { width };
             let slots: Vec<_> = (0..lanes)
-                .map(|_| CPlace::for_ptr(Pointer::new(next(fx).load_scalar(fx)), layout)).collect();
+                .map(|_| {
+                    let seed = next(fx);
+                    let ptr = if by_value { seed.force_stack(fx).0 } else { Pointer::new(seed.load_scalar(fx)) };
+                    CPlace::for_ptr(ptr, layout)
+                }).collect();
             let mut keys = None;
             let count = if !dims.is_empty() {
                 let count = dims.iter().product::<u64>() as usize;
@@ -2354,6 +2402,10 @@ pub(super) fn differentiate<'tcx>(
                         let mut selected = place;
                         for &step in &keys[i] {
                             selected = match step {
+                                RecordStep::SharedScalar => {
+                                    let addr = selected.to_cvalue(fx).load_scalar(fx);
+                                    CPlace::for_ptr(Pointer::new(addr), fx.layout_of(ty))
+                                }
                                 RecordStep::Field(field) => selected.place_field(fx, field),
                                 RecordStep::Index(offset) => {
                                     let index = fx.bcx.ins().iconst(fx.pointer_type, offset as i64);

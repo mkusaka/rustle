@@ -59,3 +59,34 @@ impl UnwindContext {
     }
 }
 """)
+
+path = "debuginfo/unwind.rs"
+change(path, "pub(crate) struct UnwindContext {", """pub(crate) struct UnwindContext {
+    win64: Vec<(FuncId, u32, Vec<u8>)>,""")
+change(path, "        UnwindContext {\n            endian,", """        UnwindContext {
+            win64: Vec::new(),
+            endian,""")
+anchor = "            UnwindInfo::WindowsX64(_) | UnwindInfo::WindowsArm64(_) => {"
+change(path, anchor, """            UnwindInfo::WindowsX64(info) => {
+                // Windows frame metadata only. A language-specific exception
+                // handler and its scope table require separate lowering.
+                let code = &context.compiled_code().unwrap().buffer;
+                if module.isa().triple().binary_format == target_lexicon::BinaryFormat::Coff
+                    && code.call_sites().all(|site| site.exception_handlers.is_empty())
+                    && let Some(frame) = code.frame_layout()
+                {
+                    let mut raw = vec![0; info.emit_size()];
+                    info.emit(&mut raw);
+                    if let Some(record) = win64_frame(code.data(), frame.frame_to_fp_offset, &raw) {
+                        self.win64.push((func_id, code.data().len() as u32, record));
+                    }
+                }
+            }
+            UnwindInfo::WindowsArm64(_) => {""")
+anchor = "    pub(crate) fn emit(self, product: &mut ObjectProduct) {"
+change(path, anchor, anchor + """
+        if !self.win64.is_empty() {
+            emit_win64_frames(product, self.win64);
+        }""")
+with (src / path).open("a") as out:
+    out.write("\n" + Path(__file__).with_name("win64-frame.rs").read_text())

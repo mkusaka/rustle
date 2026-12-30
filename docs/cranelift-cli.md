@@ -544,6 +544,9 @@ field or constant-index steps, with at most 32 distinct scalar locations
 per input. Other fields, including recursive pointers, may be present but
 cannot be accessed by the primal. Their shadows remain untouched.
 Field accesses use rustc's layout for both the input and its shadow.
+Forward mode also accepts non-packed structs and tuples passed by value
+as `Dual` inputs, including fields holding shared references to scalar
+floats. Supply each tangent by value with the same field types.
 Give each direction a separate seed
 reference of the same type as its primal. Array indexing supports literal indices
 and inactive `usize` inputs with bounds checks. Mutation is unsupported.

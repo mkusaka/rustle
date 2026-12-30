@@ -754,7 +754,23 @@ fn scratch(x: &[f64; 3], out: &mut f64) {
     *out = tmp.iter().sum();
 }
 
+#[derive(Clone, Copy)]
+struct DualInput { x: f32, y: (f32, f32) }
+
+#[autodiff_forward(drecord_value, Dual, Dual)]
+fn record_value(i: DualInput) -> f32 { i.x + i.y.0 * i.y.1 }
+
+#[autodiff_forward(dtuple_value, Dual, Dual)]
+fn tuple_value(i: (f32, f32)) -> f32 { i.0 * i.1 }
+
+#[autodiff_forward(dref_pair, Dual, Dual)]
+fn ref_pair(i: (&f32, &f32)) -> f32 { i.0 * i.1 }
+
 fn main() {
+    assert_eq!(dref_pair((&2., &3.), (&5., &7.)), (6., 29.));
+    assert_eq!(drecord_value(DualInput { x: 2., y: (3., 4.) },
+                             DualInput { x: 5., y: (6., 7.) }), (14., 50.));
+    assert_eq!(dtuple_value((2., 3.), (5., 7.)), (6., 29.));
     let mut scratch_grad = [1., 2., 3.];
     let (mut result, mut seed) = (0., 2.);
     dscratch(&[2., 3., 4.], &mut scratch_grad, &mut result, &mut seed);

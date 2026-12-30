@@ -199,3 +199,151 @@ cases = "        " + "\n        | ".join(names) + """ => {
 
 """
 arm.write_text(text.replace(anchor, cases + anchor))
+
+text = arm.read_text()
+names = [f'"llvm.aarch64.neon.{op}.{shape}"'
+         for op in ("rshrn", "sqshrn", "uqshrn", "sqshrun", "sqrshrn", "uqrshrn", "sqrshrun",
+                    "sqxtn", "uqxtn", "sqxtun")
+         for shape in ("v8i8", "v4i16", "v2i32")]
+names += ['"llvm.aarch64.neon.sqshrn.i32"', '"llvm.aarch64.neon.uqshrn.i32"']
+cases = "        " + "\n        | ".join(names) + """ => {
+            let op = intrinsic.split('.').nth(3).unwrap();
+            let (a, shift) = if op.contains("xt") {
+                intrinsic_args!(fx, args => (a); intrinsic);
+                (a, fx.bcx.ins().iconst(types::I32, 0))
+            } else {
+                intrinsic_args!(fx, args => (a, count); intrinsic);
+                (a, count.load_scalar(fx))
+            };
+            let narrow = |fx: &mut FunctionCx<'_, '_, '_>, x: Value| {
+                let wide = fx.bcx.func.dfg.value_type(x);
+                let ty = match wide {
+                    types::I16 => types::I8,
+                    types::I32 => types::I16,
+                    types::I64 => types::I32,
+                    _ => unreachable!(),
+                };
+                let bits = ty.bits();
+                let mut v = if op.starts_with('s') {
+                    fx.bcx.ins().sshr(x, shift)
+                } else {
+                    fx.bcx.ins().ushr(x, shift)
+                };
+                if op.contains("rshr") {
+                    // Add the last discarded bit after shifting. Adding a
+                    // bias to the original input can overflow even at i64.
+                    let one = fx.bcx.ins().iconst(types::I32, 1);
+                    let prev = fx.bcx.ins().isub(shift, one);
+                    let discarded = fx.bcx.ins().ushr(x, prev);
+                    let one = fx.bcx.ins().iconst(wide, 1);
+                    let carry = fx.bcx.ins().band(discarded, one);
+                    v = fx.bcx.ins().iadd(v, carry);
+                }
+                if op.contains('q') {
+                    let signed = op.starts_with('s') && !op.ends_with("un");
+                    let low = if signed { -(1i64 << (bits - 1)) } else { 0 };
+                    let min = fx.bcx.ins().iconst(wide, low);
+                    let max = fx.bcx.ins().iconst(wide, low + (1i64 << bits) - 1);
+                    if op.starts_with('s') {
+                        v = fx.bcx.ins().smax(v, min);
+                        v = fx.bcx.ins().smin(v, max);
+                    } else {
+                        v = fx.bcx.ins().umin(v, max);
+                    }
+                }
+                fx.bcx.ins().ireduce(ty, v)
+            };
+            if intrinsic.ends_with(".i32") {
+                let x = a.load_scalar(fx);
+                let v = narrow(fx, x);
+                ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
+            } else {
+                simd_for_each_lane(fx, a, ret, &|fx, _, _, x| narrow(fx, x));
+            }
+        }
+
+"""
+arm.write_text(text.replace(anchor, cases + anchor))
+
+text = arm.read_text()
+names = [f'"llvm.aarch64.neon.{op}.{shape}"'
+         for op in ("raddhn", "rsubhn")
+         for shape in ("v8i8", "v4i16", "v2i32")]
+cases = "        " + "\n        | ".join(names) + """ => {
+            intrinsic_args!(fx, args => (a, b); intrinsic);
+            simd_pair_for_each_lane(fx, a, b, ret, &|fx, _, ty, x, y| {
+                let narrow = fx.clif_type(ty).unwrap();
+                let bits = i64::from(narrow.bits());
+                let wide = fx.bcx.func.dfg.value_type(x);
+                let bias = fx.bcx.ins().iconst(wide, 1i64 << (bits - 1));
+                // These operations deliberately wrap at twice the result width.
+                let v = if intrinsic.contains(".raddhn.") {
+                    fx.bcx.ins().iadd(x, y)
+                } else {
+                    fx.bcx.ins().isub(x, y)
+                };
+                let v = fx.bcx.ins().iadd(v, bias);
+                let v = fx.bcx.ins().ushr_imm_u(v, bits);
+                fx.bcx.ins().ireduce(narrow, v)
+            });
+        }
+
+"""
+arm.write_text(text.replace(anchor, cases + anchor))
+
+text = arm.read_text()
+names = [f'"llvm.aarch64.neon.{op}.{shape}"'
+         for op in ("sqabs", "sqneg", "suqadd", "usqadd")
+         for shape in ("v8i8", "v16i8", "v4i16", "v8i16", "v2i32", "v4i32", "v1i64", "v2i64",
+                       "i32", "i64")
+         if op != "sqneg" or shape.startswith("v")]
+cases = "        " + "\n        | ".join(names) + """ => {
+            let op = intrinsic.split('.').nth(3).unwrap();
+            let (a, b) = if op.ends_with("add") {
+                intrinsic_args!(fx, args => (a, b); intrinsic);
+                (a, b)
+            } else {
+                intrinsic_args!(fx, args => (a); intrinsic);
+                (a, a)
+            };
+            let apply = |fx: &mut FunctionCx<'_, '_, '_>, x: Value, y: Value| {
+                let ty = fx.bcx.func.dfg.value_type(x);
+                let sign = 1i64 << (ty.bits() - 1);
+                let max = fx.bcx.ins().iconst(ty, sign.wrapping_sub(1));
+                if op == "suqadd" {
+                    // Unsigned headroom is exact even for MIN + UINT_MAX.
+                    let room = fx.bcx.ins().isub(max, x);
+                    let delta = fx.bcx.ins().umin(room, y);
+                    fx.bcx.ins().iadd(x, delta)
+                } else if op == "usqadd" {
+                    let zero = fx.bcx.ins().iconst(ty, 0);
+                    let negative = fx.bcx.ins().icmp(IntCC::SignedLessThan, y, zero);
+                    let sum = fx.bcx.ins().iadd(x, y);
+                    let carry = fx.bcx.ins().icmp(IntCC::UnsignedLessThan, sum, x);
+                    let clipped = fx.bcx.ins().bxor(negative, carry);
+                    let mask = fx.bcx.ins().iconst(ty, -1);
+                    let limit = fx.bcx.ins().select(negative, zero, mask);
+                    fx.bcx.ins().select(clipped, limit, sum)
+                } else {
+                    let min = fx.bcx.ins().iconst(ty, sign);
+                    let overflow = fx.bcx.ins().icmp(IntCC::Equal, x, min);
+                    let raw = if op == "sqneg" {
+                        fx.bcx.ins().ineg(x)
+                    } else {
+                        fx.bcx.ins().iabs(x)
+                    };
+                    fx.bcx.ins().select(overflow, max, raw)
+                }
+            };
+            if ret.layout().ty.is_simd() {
+                simd_pair_for_each_lane(fx, a, b, ret, &|fx, _, _, x, y| apply(fx, x, y));
+            } else {
+                let x = a.load_scalar(fx);
+                let y = b.load_scalar(fx);
+                let v = apply(fx, x, y);
+                ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
+            }
+        }
+
+"""
+arm.write_text(text.replace(anchor, cases + anchor))
