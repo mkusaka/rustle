@@ -41,6 +41,13 @@ unsafe extern "C" fn rust_list(mut seed: Record, first: f64, mut args: VaList<'_
 }
 
 fn main() {
+    #[cfg(target_arch = "s390x")]
+    unsafe {
+        unsafe extern "C" {
+            fn c_spilled() -> u64;
+        }
+        assert_eq!(c_spilled(), 0xf00d12345678abcd);
+    }
     let expected = Record {
         a: 101234567890,
         b: 89876543210,
@@ -78,4 +85,32 @@ fn main() {
     };
     assert_eq!(result, expected);
     println!("ok");
+}
+
+// Both register banks and two incoming stack slots hold named arguments.
+#[cfg(target_arch = "s390x")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_spilled(
+    a: i32,
+    b: i32,
+    c: i32,
+    d: i32,
+    e: i32,
+    f: i32,
+    g: f64,
+    h: f64,
+    i: f64,
+    j: f64,
+    k: f64,
+    mut args: ...
+) -> u64 {
+    if [a, b, c, d, e, f] != [1, 2, 3, 4, 5, 6] || [g, h, i, j, k] != [7., 8., 9., 10., 11.] {
+        return 0;
+    }
+    unsafe {
+        if args.next_arg::<i32>() != -12 || args.next_arg::<f64>() != 13. {
+            return 0;
+        }
+        *args.next_arg::<*const u64>()
+    }
 }

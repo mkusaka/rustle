@@ -2,10 +2,11 @@
 # Verify both directions of the GNU C variadic ABI under user-mode QEMU.
 set -euo pipefail
 plugin=$(realpath -e "${1:?expected a Cranelift plugin path}")
-case "${2:?expected aarch64 or riscv64}" in
+case "${2:?expected aarch64, riscv64 or s390x}" in
     aarch64) target=aarch64-unknown-linux-gnu ;;
     riscv64) target=riscv64gc-unknown-linux-gnu ;;
-    *) echo 'expected aarch64 or riscv64' >&2; exit 2 ;;
+    s390x) target=s390x-unknown-linux-gnu ;;
+    *) echo 'expected aarch64, riscv64 or s390x' >&2; exit 2 ;;
 esac
 arch=$2
 tools=$(dirname "$0")

@@ -652,6 +652,12 @@ branch labels, narrow integers and floating-point registers at O0 and O3.
 The s390x inline assembly wrapper supports scalar GPRs and FPRs on GNU
 Linux. Vector registers and unwinding through the template are unsupported.
 
+Run `bash tools/test-cross-ffi.sh "$plugin" s390x` to test GNU C variadic
+calls in both directions. The probe copies a `VaList` across languages,
+exhausts both register banks and reads a signed integer, a double and a
+pointer after named stack arguments. The s390x implementation supports
+promoted 32-bit integers, 64-bit integers, pointers and doubles.
+
 Run `python3 tools/test-x64-aggregate.py "$root/bin/rustc" "$plugin"`
 with Unicorn to exercise C aggregate calls and returns on Linux,
 Darwin and Windows. On Darwin, x86-64 C calls use a local

@@ -36,3 +36,14 @@ Record c_receive(Record seed, double first, ...) {
         return (Record){0, 0, 0};
     return result;
 }
+
+#ifdef __s390x__
+extern uint64_t rust_spilled(int, int, int, int, int, int,
+                             double, double, double, double, double, ...);
+
+uint64_t c_spilled(void) {
+    uint64_t value = UINT64_C(0xf00d12345678abcd);
+    return rust_spilled(1, 2, 3, 4, 5, 6, 7., 8., 9., 10., 11.,
+                        -12, 13., &value);
+}
+#endif
