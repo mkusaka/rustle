@@ -57,7 +57,7 @@ Use a trusted baseline from the same compiler revision. The digest checks
 the fixture only and does not identify the compiler or authenticate the file.
 
 The survey on nightly-2026-11-13 after the object fixes produced
-112 matching headers, 222 candidate failures and two control failures
+113 matching headers, 221 candidate failures and two control failures
 (`amdgcn-amd-amdhsa` and `avr-none`) across 336 built-in targets.
 No compiler crashed on this fixture. Both the input and the counts are
 specific to this probe. It uses `no_core` and aborting panics. No target
@@ -73,14 +73,14 @@ expected headers and rejection of incompatible requests, including
 RISC-V soft-float signatures, big-endian AArch64 and AArch64 ILP32.
 
 
-The 222 candidate failures break down by first diagnostic as follows.
+The 221 candidate failures break down by first diagnostic as follows.
 A target can have further problems behind that diagnostic.
 
 | Diagnostic group | Targets |
 | --- | ---: |
 | Cranelift ISA unavailable | 129 |
 | Required ABI feature missing | 62 |
-| Target triple unrecognized | 20 |
+| Target triple unrecognized | 19 |
 | Required sanitizer unsupported | 2 |
 | Big-endian AArch64 | 5 |
 | AArch64 ILP32 | 2 |
@@ -92,6 +92,23 @@ LVI mitigations. On x86-64, s390x and AArch64 soft-float targets an integer
 identity function can compile, but floating-point and SIMD signatures or
 intermediate values can require the wrong registers. Rustle rejects
 those cases. These checks do not inspect instructions inside assembly.
+
+### AArch64 PAuth test target
+
+`aarch64-unknown-linux-pauthtest` supports direct AOT calls with aborting
+panics, the default CPU, target features and relocation model. The backend
+signs return addresses with the B key. It rejects function address
+materialization, indirect calls and tail transfers. This is partial ABI
+coverage and does not support general authenticated function pointers.
+
+Run `python3 tools/test-aarch64-pauth.py "$root/bin/rustc" "$plugin"`
+with pyelftools, GNU AArch64 binutils and QEMU. The probe compares the
+ELF property note and ARM attributes with LLVM and checks the B-key
+unwind marker, direct call relocation and signing instructions.
+GNU ld 2.44 fails to merge the property even on stock objects. For the
+eight freestanding QEMU executions at O0 and O3 the test removes the note
+from copies and verifies the executable sections remain byte-identical.
+Those runs do not establish full PAuth linking or runtime support.
 
 ### Fuchsia return addresses
 

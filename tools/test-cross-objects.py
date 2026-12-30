@@ -226,3 +226,18 @@ for arch, machine, flags, push, pop in (
     for opcode in (bytes.fromhex(push), bytes.fromhex(pop)):
         assert opcode in protected and opcode not in plain, (arch, opcode.hex())
     check(target, b"Fuchsia shadow call stack requires panic=abort", "-Cpanic=unwind")
+
+# The direct-call PAuth subset signs with the B key. Never silently emit
+# ordinary unsigned code for operations outside that subset.
+pauth = "aarch64-unknown-linux-pauthtest"
+obj = check(pauth, ("elf", 2, 1, 0, 0, 183, 0), source=nested)
+for marker in (bytes.fromhex("7f2303d5"), bytes.fromhex("ff0f5fd6"),
+               b"zRB\0", b"aeabi_pauthabi\0", b".note.gnu.property\0"):
+    assert marker in obj
+check(pauth, b"PAuth test requires AOT", "-Cpanic=unwind")
+for body in (
+    b'fn address() -> extern "C" fn(u32) -> u32 { rustle_identity }',
+    b'fn through(f: extern "C" fn(u32) -> u32, x: u32) -> u32 { f(x) }',
+):
+    check(pauth, b"PAuth test requires direct calls", source=matrix["SOURCE"] +
+          b'#[unsafe(no_mangle)] pub extern "C" ' + body)
