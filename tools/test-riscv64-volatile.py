@@ -36,6 +36,21 @@ pub unsafe extern "C" fn {name}(src: *const {ty}, dst: *mut {ty}) {{
 }}
 """)
             cases.append((name, size, skew))
+    for size in (17, 24, 33, 63):
+        for skew, prefix in ((0, ""), (1, "unaligned_")):
+            name = f"read_array_{size}_{skew}"
+            src.append(f"""
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn {name}(src: *const [u8; {size}], dst: *mut [u8; {size}]) {{
+    unsafe {{
+        {prefix}volatile_load(src);
+        let first = {prefix}volatile_load(src);
+        {prefix}volatile_store(dst, first);
+        {prefix}volatile_store(dst, first);
+    }}
+}}
+""")
+            cases.append((name, size, skew))
     for op, intrinsic in (("fill", "volatile_set_memory"), ("move", "volatile_copy_memory"),
                           ("copy", "volatile_copy_nonoverlapping_memory")):
         arg = "u8" if op == "fill" else "*const u32"
@@ -67,10 +82,18 @@ def execute(image, entry, name, size, skew):
     cpu.emu_start(entry, END, count=10000)
     assert cpu.reg_read(UC_RISCV_REG_PC) == END and cpu.reg_read(UC_RISCV_REG_SP) == STACK, name
     assert cpu.mem_read(dst, size) == pattern, name
-    width = 1 if skew else min(size, 8)
+    width = 1 if skew or size > 16 else min(size, 8)
     expected = [(op, base + i, width) for op, base in (("R", src), ("W", dst))
                 for _ in range(2) for i in range(0, size, width)]
-    assert events == expected, (name, events, expected)
+    if size > 16:
+        # The result place can be above or below the data. Both directions
+        # are valid as long as each access is a complete byte permutation.
+        assert len(events) == 4 * size
+        for i in range(0, len(events), size):
+            part = events[i:i + size]
+            assert part == expected[i:i + size] or part[::-1] == expected[i:i + size], (name, part)
+    else:
+        assert events == expected, (name, events, expected)
 
 
 def bulk(code):
@@ -129,7 +152,7 @@ def main(compiler, plugin):
                     code = abi["extract_code"](ELFFile(stream), True)
                 for name, size, skew in cases:
                     execute(*code[name], name, size, skew)
-                print(f"{target} O{opt} passed {len(cases)} scalar and {bulk(code)} bulk volatile traces")
+                print(f"{target} O{opt} passed {len(cases)} value and {bulk(code)} bulk volatile traces")
 
 
 if __name__ == "__main__":

@@ -8,6 +8,14 @@ import tempfile
 TARGETS = {
     "aarch64-unknown-none-softfloat": (
         "aarch64", [], "bl run_probe; mov x8, #93; svc #0", []),
+    "aarch64v8r-unknown-none-softfloat": (
+        "aarch64", [], "bl run_probe; mov x8, #93; svc #0", []),
+    "riscv64im-unknown-none-elf": (
+        "riscv64", ["-march=rv64im", "-mabi=lp64"], "call run_probe; li a7, 93; ecall",
+        ["-cpu", "sifive-e51,a=false,c=false"]),
+    "riscv64imac-unknown-nuttx-elf": (
+        "riscv64", ["-march=rv64imac", "-mabi=lp64"], "call run_probe; li a7, 93; ecall",
+        ["-cpu", "sifive-e51"]),
     "riscv64imac-unknown-none-elf": (
         "riscv64", ["-march=rv64imac", "-mabi=lp64"], "call run_probe; li a7, 93; ecall",
         ["-cpu", "sifive-e51"]),
@@ -36,6 +44,12 @@ SOURCE = """
 #![feature(f16, f128, core_intrinsics)]
 #![allow(internal_features)]
 use core::hint::black_box;
+use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+
+static A8: AtomicU8 = AtomicU8::new(0);
+static A16: AtomicU16 = AtomicU16::new(0);
+static A32: AtomicU32 = AtomicU32::new(0);
+static A64: AtomicU64 = AtomicU64::new(0);
 
 #[panic_handler]
 fn halt(_: &core::panic::PanicInfo<'_>) -> ! {
@@ -44,6 +58,15 @@ fn halt(_: &core::panic::PanicInfo<'_>) -> ! {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn run_probe() -> usize {
+    A8.store(black_box(0x89), Ordering::Relaxed);
+    A16.store(black_box(0x9001), Ordering::Release);
+    A32.store(black_box(0xbad1_2345), Ordering::SeqCst);
+    A64.store(black_box(0xffff_ffff_aaaa_5555), Ordering::SeqCst);
+    if A8.load(Ordering::Relaxed) != 0x89 || A16.load(Ordering::Acquire) != 0x9001
+        || A32.load(Ordering::SeqCst) != 0xbad1_2345
+        || A64.load(Ordering::SeqCst) != 0xffff_ffff_aaaa_5555 {
+        return 2;
+    }
     let x = black_box(9u64) as f64;
     let y = black_box(1.5f32) as f64;
     let difference = x * y - x / y;
@@ -100,8 +123,9 @@ def check(compiler, plugin, target):
         def run(*cmd, **kwargs):
             subprocess.run(cmd, check=True, text=True, cwd=work, env=env, **kwargs)
 
-        run(compiler.with_name("cargo"), "build", "-j1", "--offline", "--target", target,
-            "-Zbuild-std=core,compiler_builtins", "-Zbuild-std-features=compiler-builtins-mem")
+        build = [compiler.with_name("cargo"), "build", "-j1", "--offline", "--target", target,
+                 "-Zbuild-std=core,compiler_builtins", "-Zbuild-std-features=compiler-builtins-mem"]
+        run(*build)
         missing = {"core", "compiler_builtins", "soft_probe"} - set(trace.read_text().splitlines())
         if missing:
             raise SystemExit(f"missing backend invocations for {sorted(missing)}")
@@ -117,10 +141,32 @@ def check(compiler, plugin, target):
         run(sys.executable, Path(__file__).resolve().with_name("test-cross-softfloat.py"),
             compiler, plugin, target, work / "target" / target / "debug/libsoft_probe.a")
 
+        if target == "riscv64im-unknown-none-elf":
+            # Direct intrinsics bypass the atomic API's cfg guards. Reject
+            # RMW and CAS without A and scalar accesses wider than XLEN.
+            for operation, expected in (
+                ("atomic_load::<u128, { SeqCst }, false>(p)", "128bit atomics not yet supported"),
+                ("atomic_store::<u128, { SeqCst }, false>(p, 1)", "128bit atomics not yet supported"),
+                ("atomic_xadd::<u64, u64, { SeqCst }>(p.cast(), 1)", "require target feature a"),
+                ("atomic_cxchg::<u64, { SeqCst }, { SeqCst }>(p.cast(), 1, 2)", "require target feature a"),
+            ):
+                (work / "src/lib.rs").write_text(SOURCE + f"""
+#[unsafe(no_mangle)]
+pub unsafe fn unsupported(p: *mut u128) {{
+    use core::intrinsics::{{self, AtomicOrdering::SeqCst}};
+    unsafe {{ let _ = intrinsics::{operation}; }}
+}}
+""")
+                result = subprocess.run(build, cwd=work, env=env, text=True, capture_output=True)
+                if (not result.returncode or expected not in result.stderr
+                        or "panicked" in result.stderr or "internal compiler error" in result.stderr):
+                    raise SystemExit(f"expected {expected} for {operation}: {result.stderr}")
+            print(f"{target} rejected unsupported atomic intrinsics", flush=True)
+
 
 if __name__ == "__main__":
     compiler, plugin, *targets = sys.argv[1:]
-    for target in targets or TARGETS:
+    for target in targets or ("aarch64-unknown-none-softfloat", "riscv64imac-unknown-none-elf"):
         if target not in TARGETS:
             raise SystemExit(f"unsupported target {target}")
         check(Path(compiler).resolve(strict=True), Path(plugin).resolve(strict=True), target)

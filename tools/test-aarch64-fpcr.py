@@ -52,6 +52,14 @@ def link(compiler, plugin, linker, target, level, source, entry="send_rintf16", 
         subprocess.run([linker, "--no-undefined", "-static", "-e", entry,
                         "-o", "fpcr.elf", "fpcr.o"], cwd=cwd, check=True)
         elf = ELFFile(BytesIO(Path(cwd, "fpcr.elf").read_bytes()))
+    if target.endswith("-softfloat"):
+        # A64 groups x111 and x110 (bits 28:25) include SIMD/FP
+        # arithmetic and vector-register memory transfers respectively.
+        for section in elf.iter_sections():
+            if section["sh_flags"] & 4:  # SHF_EXECINSTR
+                for word, in struct.iter_unpack("<I", section.data()):
+                    if word & 0x0c000000 == 0x0c000000:
+                        raise AssertionError((target, section.name, "FP/SIMD instruction", hex(word)))
     cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
     cpu.mem_map(0x10000, SP - 0x10000)
     for segment in elf.iter_segments():

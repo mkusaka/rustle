@@ -74,13 +74,15 @@ replace("    match back::versioned_llvm_target(sess).parse::<target_lexicon::Tri
     match normalized.parse::<target_lexicon::Triple>() {""")
 replace("                Os::None => vec![],", "")
 # AAPCS64 uses H registers or raw integer payloads on soft-float targets.
-replace("has_reliable_f16b: false,", """// ARM and Arm64EC have no Cranelift ISA builder. For queries
-            // about an unselected platform, use the Rust ABI's bfloat16
-            // capability. Preserve the tested carrier check for all codegen.
+replace("has_reliable_f16b: false,", """// Cargo probes unselected ARM platforms with no Cranelift ISA,
+            // including ILP32 and arm64e. Use the platform ABI for those
+            // queries only. Codegen still requires a tested carrier.
             has_reliable_f16b: rustle_aarch64_fp_abi(sess)
                 || matches!(sess.opts.target_triple.to_string().as_str(),
                     "aarch64-unknown-none-softfloat" | "aarch64v8r-unknown-none-softfloat")
-                || (rustle_platform_probe(sess) && matches!(sess.target.arch, Arch::Arm | Arch::Arm64EC)),""")
+                || (rustle_platform_probe(sess) && (matches!(sess.target.arch, Arch::Arm | Arch::Arm64EC)
+                    || (sess.target.arch == Arch::AArch64 && (sess.target.pointer_width == 32
+                        || sess.opts.target_triple.to_string().starts_with("arm64e-"))))),""")
 text += """
 // Restrict both bfloat16 and narrow SIMD carriers to tested hard-float ABIs.
 fn rustle_aarch64_fp_abi(sess: &EarlySession) -> bool {
@@ -97,6 +99,10 @@ fn rustle_aarch64_fp_abi(sess: &EarlySession) -> bool {
         | "aarch64-unknown-nto-qnx710" | "aarch64-unknown-nto-qnx710_iosock"
         | "aarch64-unknown-qnx" | "aarch64-unknown-redox"
         | "aarch64-unknown-trusty" | "aarch64-wrs-vxworks"
+        | "aarch64-unknown-hermit" | "aarch64-unknown-hyperlight"
+        | "aarch64-unknown-linux-pauthtest" | "aarch64-unknown-nuttx"
+        | "aarch64-unknown-qtee" | "aarch64-unknown-teeos"
+        | "aarch64v8r-unknown-none" | "aarch64-unknown-uefi"
         | "aarch64-apple-darwin" | "aarch64-apple-ios" | "aarch64-apple-ios-macabi"
         | "aarch64-apple-ios-sim" | "aarch64-apple-tvos" | "aarch64-apple-tvos-sim"
         | "aarch64-apple-visionos" | "aarch64-apple-visionos-sim"

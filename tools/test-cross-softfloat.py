@@ -284,7 +284,7 @@ def quad_call(arm, name, a, b, expected, boolean):
     return data
 
 
-def fixture(arm, with_math):
+def fixture(arm, with_math, with_transcendentals=True):
     source = "#![feature(f16, f128, intrinsics)]\n" + BASE
     source += """
 #[lang = "legacy_receiver"] pub trait LegacyReceiver {}
@@ -309,7 +309,7 @@ impl Copy for f64 {}
         params = "" if op == "neg" else "<Rhs = Self>"
         args = "" if op == "neg" else ", rhs: Rhs"
         source += f'#[lang = "{op}"] pub trait {op.title()}{params} {{ type Output; fn {op}(self{args}) -> Self::Output; }}\n'
-    if with_math:
+    if with_math and with_transcendentals:
         source += """
 #[rustc_intrinsic] fn sin<T>(x: T) -> T;
 #[rustc_intrinsic] fn cos<T>(x: T) -> T;
@@ -319,6 +319,9 @@ impl Copy for f64 {}
 #[rustc_intrinsic] fn exp<T>(x: T) -> T;
 #[rustc_intrinsic] fn exp2<T>(x: T) -> T;
 #[rustc_intrinsic] fn powf<T>(x: T, y: T) -> T;
+"""
+    if with_math:
+        source += """
 #[rustc_intrinsic] fn sqrt<T>(x: T) -> T;
 #[rustc_intrinsic] fn fma<T>(x: T, y: T, z: T) -> T;
 #[rustc_intrinsic] fn fmuladd<T>(x: T, y: T, z: T) -> T;
@@ -385,7 +388,7 @@ pub extern "C" fn probe_rem_{ty}(x: {ty}, y: {ty}) -> {ty} {{ x % y }}
 """
             check("rem", -5.5, 2.0, -1.5)
             check("rem", -4.0, -2.0, -0.0)
-            if ty != "f128":
+            if ty != "f128" and with_transcendentals:
                 for name, x, y, expected in (
                     ("sin", -0.0, 0.0, -0.0), ("cos", 0.0, 0.0, 1.0),
                     ("log", 1.0, 0.0, 0.0), ("log2", 0.125, 0.0, -3.0),
@@ -477,11 +480,17 @@ pub extern "C" fn probe_roundtrip_f128(x: f128, _y: f128) -> f128 { (x as f64) a
 
 def main(compiler, backend, target, runtime):
     arm = target in ("aarch64-unknown-none-softfloat", "aarch64v8r-unknown-none-softfloat")
-    if not arm and target not in ("riscv64im-unknown-none-elf", "riscv64imac-unknown-none-elf"):
+    if not arm and target not in ("riscv64im-unknown-none-elf", "riscv64imac-unknown-none-elf",
+                                   "riscv64imac-unknown-nuttx-elf"):
         raise SystemExit(f"unsupported test target: {target}")
     # The standalone RV64IM libgcc archive lacks the math entry points.
     with_math = Path(runtime).name != "libgcc.a"
-    source, count, assembly = fixture(arm, with_math)
+    # NuttX expects the OS math library to provide sin, exp, pow and
+    # related functions. Still exercise fmod, sqrt, fma and fmuladd.
+    with_transcendentals = target != "riscv64imac-unknown-nuttx-elf"
+    source, count, assembly = fixture(arm, with_math, with_transcendentals)
+    if with_math and not with_transcendentals:
+        all_source, _, all_asm = fixture(arm, with_math)
     prefix = "aarch64-linux-gnu-" if arm else "riscv64-linux-gnu-"
     assembler = [] if arm else ["-march=rv64im", "-mabi=lp64"]
     runner = ["qemu-aarch64"] if arm else ["qemu-riscv64", "-cpu", "sifive-e51"]
@@ -493,12 +502,32 @@ def main(compiler, backend, target, runtime):
 
         run(prefix + "as", *assembler, "-o", "entry.o", "-", input=assembly)
         for level in (0, 3):
-            run(compiler, "-Zcodegen-backend=" + backend, "--target="+target,
-                "--crate-name=math", "--crate-type=lib", "--emit=obj", "-Cpanic=abort",
-                f"-Copt-level={level}", "-Aunused-variables", "-o", "math.o", "-", input=source)
+            compile_args = (compiler, "-Zcodegen-backend=" + backend, "--target="+target,
+                            "--crate-name=math", "--crate-type=lib", "--emit=obj", "-Cpanic=abort",
+                            f"-Copt-level={level}", "-Aunused-variables")
+            if with_math and not with_transcendentals:
+                # A relocatable link extracts the rebuilt library members
+                # while retaining references to the missing OS symbols.
+                run(prefix + "as", *assembler, "-o", "all-entry.o", "-", input=all_asm)
+                run(*compile_args, "-o", "all.o", "-", input=all_source)
+                run(prefix + "ld", "-r", "--gc-sections", "-e", "_start", "--no-relax",
+                    "-o", "imports.o", "all-entry.o", "all.o", runtime)
+                output = subprocess.check_output([prefix + "nm", "-u", "imports.o"],
+                                                 cwd=cwd, text=True, timeout=60)
+                imports = {line.split()[-1] for line in output.splitlines() if line.strip()}
+                expected = {name + suffix for name in
+                            ("sin", "cos", "log", "log2", "log10", "exp", "exp2", "pow")
+                            for suffix in ("", "f")}
+                if imports != expected:
+                    raise SystemExit(f"{target} libm imports differ: {imports ^ expected}")
+                print(f"{target} O{level} verified {len(expected)} NuttX libm imports "
+                      "(transcendentals not executed)", flush=True)
+            run(*compile_args, "-o", "math.o", "-", input=source)
             run(prefix + "ld", "--gc-sections", "--no-relax", "-o", "probe", "entry.o", "math.o", runtime)
             run(*runner, "./probe")
             math_note = " and math intrinsics" if with_math else ""
+            if with_math and not with_transcendentals:
+                math_note = ", fmod, sqrt, fma and fmuladd"
             print(f"{target} O{level} scalar arithmetic{math_note}, comparisons, "
                   f"{count[0]} casts, {count[1]} sign and {count[2]} rounding checks passed", flush=True)
 

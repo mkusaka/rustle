@@ -301,3 +301,27 @@ fn rustle_rv64_volatile_call(fx: &mut FunctionCx<'_, '_, '_>, code: &[u32], args
     let callee = fx.module.declare_func_in_func(id, fx.bcx.func);
     fx.bcx.ins().call(callee, args);
 }
+
+// a0 = destination, a1 = source, a2 = length. The first entry handles
+// overlap. Enter at word 11 for disjoint ranges with ascending accesses.
+const RUSTLE_RV64_MOVE: [u32; 19] = [
+    0x04060463, // beqz a2, done
+    0x02a5f663, // bgeu a1, a0, forward
+    0x00c50533, // add a0, a0, a2
+    0x00c585b3, // add a1, a1, a2
+    0xfff5c283, // reverse: lbu t0, -1(a1)
+    0xfe550fa3, // sb t0, -1(a0)
+    0xfff50513, // addi a0, a0, -1
+    0xfff58593, // addi a1, a1, -1
+    0xfff60613, // addi a2, a2, -1
+    0xfe0616e3, // bnez a2, reverse
+    0x00008067, // ret
+    0x00060e63, // copy: beqz a2, done
+    0x0005c283, // forward: lbu t0, 0(a1)
+    0x00550023, // sb t0, 0(a0)
+    0x00150513, // addi a0, a0, 1
+    0x00158593, // addi a1, a1, 1
+    0xfff60613, // addi a2, a2, -1
+    0xfe0616e3, // bnez a2, forward
+    0x00008067, // done: ret
+];

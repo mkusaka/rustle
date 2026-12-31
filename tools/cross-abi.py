@@ -57,7 +57,15 @@ after("abi/mod.rs", "    let call_conv = conv_to_call_conv(tcx.sess, fn_abi.conv
             let ty = arg.layout.ty;
             let scalar_bits = crate::rustle_scalar_softfloat(tcx.sess)
                 && matches!(ty.kind(), ty::Float(ty::FloatTy::F16 | ty::FloatTy::F32 | ty::FloatTy::F64 | ty::FloatTy::F128));
-            !scalar_bits && (matches!(ty.kind(), ty::Float(_)) || ty.is_simd())
+            // Rust passes SIMD values indirectly on these integer-only
+            // targets. RV64 C can also cast a small vector to XLEN words.
+            // Keep rejecting actual vector registers and vector-valued SSA.
+            let memory_vector = crate::rustle_scalar_softfloat(tcx.sess) && ty.is_simd()
+                && (matches!(fn_abi.conv, CanonAbi::Rust)
+                    && matches!(arg.mode, PassMode::Indirect { .. })
+                    || tcx.sess.target.arch == Arch::RiscV64 && fn_abi.conv == CanonAbi::C
+                    && matches!(arg.mode, PassMode::Cast { .. } | PassMode::Indirect { .. }));
+            !scalar_bits && (matches!(ty.kind(), ty::Float(_)) || ty.is_simd() && !memory_vector)
         })
     {
         tcx.dcx().fatal(format!("Rustle cannot lower floating-point or SIMD soft-float signatures: {}", arg.layout.ty));

@@ -78,6 +78,17 @@ for target in ("amdgcn-amd-amdhsa", "nvptx64-nvidia-cuda", "powerpc-unknown-linu
     for flag in (b"target_has_reliable_f128", b"target_has_reliable_f128_math"):
         assert (flag in cfg) == (target == "powerpc64le-unknown-linux-gnu"), (target, flag)
 
+# A Cargo query for an unselected ABI must not enable object emission.
+for target in ("arm64e-apple-darwin", "arm64e-apple-ios", "arm64e-apple-tvos", "arm64_32-apple-watchos",
+               "aarch64-unknown-linux-gnu_ilp32", "aarch64_be-unknown-linux-gnu_ilp32"):
+    cfg = subprocess.check_output([compiler, f"-Zcodegen-backend={backend}", "--target", target,
+                                   "--print=cfg"], env=dict(os.environ, RUSTC_BOOTSTRAP="1"),
+                                  timeout=60).splitlines()
+    assert b"target_has_reliable_f16b" in cfg, target
+    assert (b'target_feature="outline-atomics"' in cfg) == target.endswith("_ilp32"), target
+    if target.startswith("arm64"):
+        check(target, b"Unrecognized architecture")
+
 check("aarch64-unknown-linux-gnu_ilp32", b"cannot emit AArch64 ILP32")
 check("aarch64_be-unknown-linux-gnu_ilp32", b"cannot emit AArch64 ILP32")
 for os_name in ("linux-gnu", "linux-musl", "netbsd"):
@@ -154,7 +165,8 @@ for target in ("x86_64-unknown-uefi", "x86_64-unknown-none",
 #[unsafe(no_mangle)] pub extern "C" fn half(a: f16) -> f16 { a }
 #[unsafe(no_mangle)] pub extern "C" fn quad(a: f128) -> f128 { a }
 """)
-    check(target, b"soft-float signatures", source=b"#![feature(repr_simd)]\n" + matrix["SOURCE"] + b"""
+    vector = expected if isinstance(expected, tuple) else b"soft-float signatures"
+    check(target, vector, source=b"#![feature(repr_simd)]\n" + matrix["SOURCE"] + b"""
 #[repr(simd)] pub struct Pair([u32; 2]);
 #[unsafe(no_mangle)] pub fn vector(a: Pair) -> Pair { a }
 """)

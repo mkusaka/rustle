@@ -122,8 +122,9 @@ inject(src / "abi/mod.rs", anchor, """
     }
 """ + anchor)
 
-# RV64IM lacks the A extension. Reject atomic IR even when a caller
-# bypasses core's target_has_atomic cfg via compiler intrinsics.
+# RV64IM exposes target_has_atomic_load_store through XLEN. Cranelift
+# emits ordinary aligned scalar accesses plus FENCE. Only compare-exchange
+# and read-modify-write need A, including direct intrinsic requests.
 anchor = "    fx.bcx.seal_all_blocks();"
 inject(src / "base.rs", anchor, anchor + """
     if tcx.sess.target.arch == rustc_target::spec::Arch::RiscV64
@@ -132,8 +133,7 @@ inject(src / "base.rs", anchor, anchor + """
         let func = &fx.bcx.func;
         for block in func.layout.blocks() {
             for inst in func.layout.block_insts(block) {
-                if matches!(func.dfg.insts[inst].opcode(), Opcode::AtomicRmw | Opcode::AtomicCas
-                    | Opcode::AtomicLoad | Opcode::AtomicStore) {
+                if matches!(func.dfg.insts[inst].opcode(), Opcode::AtomicRmw | Opcode::AtomicCas) {
                     tcx.dcx().fatal("Rustle RV64 atomic instructions require target feature a");
                 }
             }

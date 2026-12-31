@@ -81,27 +81,6 @@
                 // RV64I leaf: a0 = destination, a1 = source or fill byte,
                 // a2 = byte count. Branch around every access at zero.
                 // Only memmove can alias. Walk downwards if dst > src.
-                let transfer = [
-                    0x04060463, // beqz a2, done
-                    0x02a5f663, // bgeu a1, a0, forward
-                    0x00c50533, // add a0, a0, a2
-                    0x00c585b3, // add a1, a1, a2
-                    0xfff5c283, // reverse: lbu t0, -1(a1)
-                    0xfe550fa3, // sb t0, -1(a0)
-                    0xfff50513, // addi a0, a0, -1
-                    0xfff58593, // addi a1, a1, -1
-                    0xfff60613, // addi a2, a2, -1
-                    0xfe0616e3, // bnez a2, reverse
-                    0x00008067, // ret
-                    0x00060e63, // copy: beqz a2, done
-                    0x0005c283, // forward: lbu t0, 0(a1)
-                    0x00550023, // sb t0, 0(a0)
-                    0x00150513, // addi a0, a0, 1
-                    0x00158593, // addi a1, a1, 1
-                    0xfff60613, // addi a2, a2, -1
-                    0xfe0616e3, // bnez a2, forward
-                    0x00008067, // done: ret
-                ];
                 let set = [
                     0x00060a63, // beqz a2, done
                     0x00b50023, // repeat: sb a1, 0(a0)
@@ -112,10 +91,37 @@
                 ];
                 let code: &[u32] = match intrinsic {
                     sym::volatile_set_memory => &set,
-                    sym::volatile_copy_nonoverlapping_memory => &transfer[11..],
-                    _ => &transfer,
+                    sym::volatile_copy_nonoverlapping_memory => &RUSTLE_RV64_MOVE[11..],
+                    _ => &RUSTLE_RV64_MOVE,
                 };
                 rustle_rv64_volatile_call(fx, code, &[dst, src, bytes]);
+            }
+        }
+        sym::volatile_load | sym::unaligned_volatile_load
+        | sym::volatile_store | sym::unaligned_volatile_store
+            if crate::rustle_linux_rv64(&fx.tcx.sess.opts.target_triple.to_string())
+                && fx.layout_of(generic_args.type_at(0)).size.bytes() > 16 =>
+        {
+            let layout = fx.layout_of(generic_args.type_at(0));
+            let size = fx.bcx.ins().iconst(types::I64, layout.size.bytes() as i64);
+            let addr = codegen_operand(fx, &args[0].node).load_scalar(fx);
+            // Copy directly to the result place for memory-backed values.
+            // Use the overlapping entry also for a destination inside the
+            // source, so the store observes all bytes of the original value.
+            if matches!(intrinsic, sym::volatile_load | sym::unaligned_volatile_load) {
+                if let Some(ptr) = ret.try_to_ptr() {
+                    let dst = ptr.get_addr(fx);
+                    rustle_rv64_volatile_call(fx, &RUSTLE_RV64_MOVE, &[dst, addr, size]);
+                } else {
+                    let slot = CPlace::new_stack_slot(fx, layout);
+                    let dst = slot.to_ptr().get_addr(fx);
+                    rustle_rv64_volatile_call(fx, &RUSTLE_RV64_MOVE, &[dst, addr, size]);
+                    let value = slot.to_cvalue(fx);
+                    ret.write_cvalue(fx, value);
+                }
+            } else {
+                let src = codegen_operand(fx, &args[1].node).force_stack(fx).0.get_addr(fx);
+                rustle_rv64_volatile_call(fx, &RUSTLE_RV64_MOVE, &[addr, src, size]);
             }
         }
         sym::volatile_load | sym::unaligned_volatile_load
@@ -233,6 +239,55 @@
                 let result = fx.bcx.inst_results(call)[0];
                 let result = if ty == rust_ty { result } else { codegen_bitcast(fx, rust_ty, result) };
                 ret.write_cvalue(fx, CValue::by_val(result, layout));
+            }
+        }
+        sym::volatile_load | sym::unaligned_volatile_load
+        | sym::volatile_store | sym::unaligned_volatile_store
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+                && fx.tcx.sess.target.endian == rustc_abi::Endian::Little
+                && fx.pointer_type == types::I64
+                && (1..=16).contains(&fx.layout_of(generic_args.type_at(0)).size.bytes()) =>
+        {
+            // For soft-float scalars and small aggregates, use a private
+            // stack slot so the leaf signature needs only two addresses.
+            let layout = fx.layout_of(generic_args.type_at(0));
+            let slot = CPlace::new_stack_slot(fx, layout);
+            let temp = slot.to_ptr().get_addr(fx);
+            let addr = codegen_operand(fx, &args[0].node).load_scalar(fx);
+            let load = matches!(intrinsic, sym::volatile_load | sym::unaligned_volatile_load);
+            let inputs = if load {
+                [temp, addr]
+            } else {
+                let value = codegen_operand(fx, &args[1].node);
+                slot.write_cvalue(fx, value);
+                [addr, temp]
+            };
+
+            // AArch64 unsigned-offset LDR/STR scale the immediate by the
+            // transfer width. Use only integer registers, up to one word.
+            let width = if matches!(intrinsic, sym::unaligned_volatile_load | sym::unaligned_volatile_store) {
+                1
+            } else {
+                layout.align.bytes().min(8) as u32
+            };
+            let tag = width.trailing_zeros() << 30;
+            let mut code = vec![0xd503_245f_u32]; // bti c
+            for i in 0..layout.size.bytes() as u32 / width {
+                code.push(0x3940_0022 | tag | (i << 10)); // ldr[b/h] w2/x2, [x1, #offset]
+                code.push(0x3900_0002 | tag | (i << 10)); // str[b/h] w2/x2, [x0, #offset]
+            }
+            code.push(0xd65f_03c0); // ret
+            let bytes: Vec<_> = code.into_iter().flat_map(u32::to_le_bytes).collect();
+            let mut sig = Signature::new(fx.target_config.default_call_conv);
+            sig.params.push(AbiParam::new(fx.pointer_type));
+            sig.params.push(AbiParam::new(fx.pointer_type));
+            let id = fx.module.declare_anonymous_function(&sig).unwrap();
+            fx.module.define_function_bytes(id, 4, &bytes, &[]).unwrap();
+            let callee = fx.module.declare_func_in_func(id, fx.bcx.func);
+            fx.bcx.ins().call(callee, &inputs);
+            if load {
+                let value = slot.to_cvalue(fx);
+                ret.write_cvalue(fx, value);
             }
         }
         sym::volatile_load | sym::unaligned_volatile_load

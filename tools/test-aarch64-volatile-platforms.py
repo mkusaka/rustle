@@ -1,11 +1,14 @@
-"""Execute AArch64 volatile scalar probes in Mach-O and COFF objects."""
+"""Execute AArch64 volatile scalar probes in ELF, Mach-O and COFF objects."""
 import argparse
+from io import BytesIO
 from pathlib import Path
 import runpy
 import struct
 import subprocess
 import tempfile
 
+from elftools.elf.elffile import ELFFile
+from elftools.elf.relocation import RelocationSection
 from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM
 from unicorn.arm64_const import UC_ARM64_REG_LR, UC_ARM64_REG_SP, UC_CPU_ARM64_MAX
 
@@ -13,12 +16,31 @@ from aarch64_probe import coff_parts, macho_parts
 
 scalar = runpy.run_path(str(Path(__file__).with_name("test-aarch64-strict-scalars.py")))
 fpcr = scalar["fpcr"]
-TARGETS = ("aarch64-apple-darwin", "aarch64-pc-windows-msvc", "aarch64-pc-windows-gnullvm")
+TARGETS = ("aarch64-unknown-linux-pauthtest", "aarch64-unknown-uefi",
+           "aarch64-apple-darwin", "aarch64-pc-windows-msvc", "aarch64-pc-windows-gnullvm")
 
 
 def load(data, apple):
     # Only the local direct calls to volatile leaves need relocation.
-    if apple:
+    if data.startswith(b"\x7fELF"):
+        # Some GNU linkers reject the PAuthTest property note. Load only
+        # executable sections, leaving the object and its notes intact.
+        elf = ELFFile(BytesIO(data))
+        if elf["e_machine"] != "EM_AARCH64" or elf.elfclass != 64 or not elf.little_endian:
+            raise AssertionError("expected little-endian AArch64 ELF")
+        text = {i: (s.data(), []) for i, s in enumerate(elf.iter_sections()) if s["sh_flags"] & 4}
+        table = elf.get_section_by_name(".symtab")
+        symbols = {i: (s.name, s["st_shndx"], s["st_value"], None)
+                   for i, s in enumerate(table.iter_symbols())}
+        for sec in elf.iter_sections():
+            if not isinstance(sec, RelocationSection) or sec["sh_info"] not in text:
+                continue
+            for rel in sec.iter_relocations():
+                if rel["r_addend"] or rel["r_info_type"] not in (282, 283):
+                    raise AssertionError("expected AArch64 JUMP26 or CALL26 without addend")
+                text[sec["sh_info"]][1].append((rel["r_offset"], rel["r_info_sym"], None))
+        expected = None
+    elif apple:
         sections, symbols = macho_parts(data)
         text = {i: (body, [(site, info & 0xffffff, info >> 24) for site, info in sites])
                 for i, (body, sites) in sections.items()}

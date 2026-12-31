@@ -73,6 +73,7 @@ def main(compiler, plugin):
         "aarch64-apple-visionos", "aarch64-apple-visionos-sim",
         "aarch64-apple-watchos", "aarch64-apple-watchos-sim",
         "aarch64-pc-windows-msvc", "aarch64-pc-windows-gnullvm", "aarch64-uwp-windows-msvc",
+        "aarch64-unknown-uefi",
     )
     for target in targets:
         for backend in ("llvm", plugin):

@@ -13,7 +13,7 @@ from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, arm64_const as arm
 BASE = runpy.run_path(str(Path(__file__).with_name("target-matrix.py")))["SOURCE"]
 SOFT_SIMD = b"#![feature(repr_simd)]\n" + BASE + b"""
 #[repr(simd)] pub struct Pair([u8; 2]);
-#[unsafe(no_mangle)] pub fn pass(v: Pair) -> Pair { v }
+#[unsafe(no_mangle)] pub extern "C" fn pass(v: Pair) -> Pair { v }
 """
 SOURCE = BASE + b"""
 #[lang = "f16b"]
@@ -160,6 +160,9 @@ def main(compiler, plugin):
             "aarch64-unknown-nto-qnx710", "aarch64-unknown-nto-qnx710_iosock",
             "aarch64-unknown-qnx", "aarch64-unknown-redox",
             "aarch64-unknown-trusty", "aarch64-wrs-vxworks",
+            "aarch64-unknown-hermit", "aarch64-unknown-hyperlight",
+            "aarch64-unknown-linux-pauthtest", "aarch64-unknown-nuttx",
+            "aarch64-unknown-qtee", "aarch64-unknown-teeos", "aarch64v8r-unknown-none",
         )
         for hard in targets:
             for backend in ("llvm", plugin):
@@ -172,13 +175,16 @@ def main(compiler, plugin):
                                    input=SIMD, check=True, **opts)
                     code = functions(Path(tmp, "bf.o"))
                     shadow = hard == "aarch64-unknown-fuchsia"
-                    check(code, shadow=shadow)
-                    check_simd(code, shadow=shadow)
+                    # The authenticated B-key return instruction requires
+                    # a CPU model with pointer authentication enabled.
+                    model = arm.UC_CPU_ARM64_MAX if hard == "aarch64-unknown-linux-pauthtest" else None
+                    check(code, model, shadow=shadow)
+                    check_simd(code, model, shadow=shadow)
                     label = backend.name if isinstance(backend, Path) else backend
                     print(f"{hard} {label} O{level}: bfloat16 and {len(TYPES)} SIMD types passed")
         cmd = [compiler, f"-Zcodegen-backend={plugin}", "--target", soft, "--crate-type=lib",
                "--edition=2024", "-Cpanic=abort", "--emit=obj=soft.o", "-"]
-        diagnostic = b"cannot lower floating-point or SIMD soft-float signatures"
+        diagnostic = b"requires the `neon` target feature"
         result = subprocess.run(cmd, input=SOFT_SIMD, capture_output=True, **opts)
         if (result.returncode != 1 or Path(tmp, "soft.o").exists()
                 or diagnostic not in result.stderr or b"internal compiler error" in result.stderr
@@ -203,7 +209,7 @@ def main(compiler, plugin):
                     expected = (x << 32) | 0xcafe7f80 if name == "bf_rotate" else x
                     actual = cpu.reg_read(arm.UC_ARM64_REG_X0) & ((1 << bits) - 1)
                     assert actual == expected, (name, hex(actual), hex(expected))
-            print(f"{soft} O{level}: integer-register bfloat16 passed, SIMD rejected")
+            print(f"{soft} O{level}: integer-register bfloat16 passed, C SIMD without NEON rejected")
 
 
 if __name__ == "__main__":

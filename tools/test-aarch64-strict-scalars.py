@@ -14,7 +14,8 @@ DATA = 0x30000
 FIELDS = ((16, 1), (32, 3), (64, 7), (128, 15))
 
 
-EXTRA = {"bool": ("bool", 8), "char": ("char", 32), "ptr": ("*const u8", 64),
+EXTRA = {"bf": ("BFloat", 16), "triple": ("Triple", 24), "pair": ("Pair", 128),
+         "bool": ("bool", 8), "char": ("char", 32), "ptr": ("*const u8", 64),
          "mut": ("*mut u8", 64), "func": ('extern "C" fn(u32) -> u32', 64), "ref": ("&'static u8", 64)}
 
 
@@ -46,7 +47,7 @@ impl Copy for f{w} {{}}
 """)
     for prefix, w, _ in scalars():
         ty = EXTRA[prefix][0] if prefix in EXTRA else (prefix or "f") + str(w)
-        if w == 8 or prefix in ("char", "ref"):
+        if w == 8 or prefix in ("bf", "char", "ref", "triple"):
             lines.append(f"impl Copy for {ty} {{}}")
         # The no_core fixture cannot implement Copy for function pointers.
         other = f", y:{ty}" if prefix == "func" else ""
@@ -90,7 +91,9 @@ impl Copy for {ty} {{}}
 #[unsafe(no_mangle)] pub unsafe extern "C" fn send_fat128(p:*mut *const [u8], value:*const [u8]) {
     unsafe { volatile_store(p,value); }
 }
-pub struct Pair { a:u64, b:u64 }
+#[lang = "f16b"] #[repr(transparent)] pub struct BFloat(u16);
+#[repr(C)] pub struct Triple(u8, u8, u8);
+#[repr(C)] pub struct Pair { a:u64, b:u64 }
 impl Copy for Pair {}
 #[repr(C, packed)] pub struct Mixed { pad:u8, pair:Pair, wide:u128 }
 #[unsafe(no_mangle)] pub extern "C" fn send_copy_pair(dst:&mut Mixed, src:&Mixed) { dst.pair = src.pair; }
@@ -99,7 +102,7 @@ impl Copy for Pair {}
     return "\n".join(lines).encode()
 
 
-def check(cpu, addresses, width, offset, store, kind, strict, prefix, apple=False):
+def check(cpu, addresses, width, offset, store, kind, strict, prefix, apple=False, soft=False):
     name = ("send_" if store else "read_") + kind + prefix + str(width)
     accesses = []
     hook = cpu.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
@@ -108,11 +111,16 @@ def check(cpu, addresses, width, offset, store, kind, strict, prefix, apple=Fals
     initial = cpu.context_save()
     size = width // 8
     count = 0
-    integer = bool(prefix)
+    integer = prefix not in ("", "bf") or soft
     aligned = kind in ("repeat", "discard")
     times = 2 if kind == "repeat" else 1
-    # A slice pointer is two independently aligned 64-bit words.
-    step = 8 if prefix == "fat" else size if aligned else 1
+    # Slice pointers and the u64 pair both have eight-byte alignment.
+    if prefix in ("fat", "pair") and (aligned or not kind):
+        step = 8
+    elif aligned and prefix != "triple":
+        step = size
+    else:
+        step = 1
     for skew in range(0, 16, step):
         base = DATA + skew
         address = base + offset if not kind else base
@@ -123,6 +131,8 @@ def check(cpu, addresses, width, offset, store, kind, strict, prefix, apple=Fals
             bits = (DATA + 256) | (8 << 64)
         elif prefix == "bool":
             bits = skew & 1
+        elif prefix == "bf":
+            bits = (1, 0x8000, 0x7f81, 0xffc7)[(skew // 2) % 4]
         elif prefix == "char":
             bits = (0, 0xd7ff, 0xe000, 0x10ffff)[(skew // 4) % 4]
         elif prefix == "func":
@@ -141,7 +151,7 @@ def check(cpu, addresses, width, offset, store, kind, strict, prefix, apple=Fals
             # AAPCS64 aligns i128 to the even register pair. Slice pointers
             # and Darwin i128 arguments start at the next register instead.
             if width == 128:
-                adjacent = apple or prefix == "fat"
+                adjacent = apple or prefix in ("fat", "pair")
                 cpu.reg_write(UC_ARM64_REG_X1 if adjacent else UC_ARM64_REG_X2, bits & ((1 << 64) - 1))
                 cpu.reg_write(UC_ARM64_REG_X2 if adjacent else UC_ARM64_REG_X3, bits >> 64)
             else:
@@ -172,7 +182,7 @@ def check(cpu, addresses, width, offset, store, kind, strict, prefix, apple=Fals
         if not strict and not kind and skew == 0 and size <= 8 and len(accesses) != 1:
             raise AssertionError((name, "strict-align override ignored", accesses))
         # Unicorn can report a single Q transfer as two eight-byte hooks.
-        if aligned and size <= 8 and len(accesses) != times:
+        if aligned and size <= 8 and size != 3 and len(accesses) != times:
             raise AssertionError((name, skew, "split aligned volatile access", accesses))
         count += 1
     cpu.hook_del(hook)
@@ -219,7 +229,8 @@ def check_copy(cpu, addresses, name, offset, strict):
 
 
 def main(compiler, plugin, linker="aarch64-linux-gnu-ld"):
-    cases = [(t, "", True) for t in TARGETS]
+    soft_targets = ("aarch64-unknown-none-softfloat", "aarch64v8r-unknown-none-softfloat")
+    cases = [(t, "", True) for t in (*soft_targets, *TARGETS)]
     cases.extend((("aarch64-unknown-linux-gnu", "", False),
                   ("aarch64-unknown-fuchsia", "", False),
                   ("aarch64-unknown-linux-gnu", "+strict-align", True),
@@ -227,10 +238,11 @@ def main(compiler, plugin, linker="aarch64-linux-gnu-ld"):
                   (TARGETS[0], "-strict-align", False),
                   (TARGETS[0], "+strict-align,-strict-align", False)))
     for target, flags, strict in cases:
+        soft = target.endswith("-softfloat")
         for level in (0, 3):
             opts = ["-Ctarget-feature=" + flags] if flags else []
             cpu, addresses = fpcr["link"](compiler, plugin, linker, target, level, fixture(), "read_16", opts)
-            count = sum(check(cpu, addresses, w, offset, store, kind, strict, prefix)
+            count = sum(check(cpu, addresses, w, offset, store, kind, strict, prefix, soft=soft)
                         for prefix, w, offset in scalars() for store in (False, True)
                         for kind in ("", "unaligned", "repeat", "discard")
                         if not (store and kind == "discard") and (kind or (offset is not None and w != 8)))

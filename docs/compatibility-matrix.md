@@ -124,7 +124,7 @@ On vectors narrower than one D register, the probe sets padding bits
 to expose reads that take lane data from the wrong bit positions.
 For `aarch64-unknown-none-softfloat` it checks integer-register and
 stack bfloat16 calls, including a packed triple. The probe still
-requires a diagnostic for unsupported SIMD signatures.
+requires a diagnostic for C vector arguments without NEON.
 
 The [Mach-O and COFF probe](../tools/test-aarch64-coff-macho-registers.py)
 runs the same register checks on ten AArch64 Apple targets, including
@@ -253,7 +253,7 @@ Mach-O deployment targets the probe normalizes legacy minimum-version
 commands and LC_BUILD_VERSION to the same platform and version. The staged compiler also runs
 `tools/test-cross-objects.py` without an LLVM control. It checks explicit
 expected headers and rejection of incompatible requests, including
-soft-float SIMD signatures, unsupported big-endian AArch64 signatures
+unsupported SIMD register signatures, big-endian AArch64 signatures
 and AArch64 ILP32.
 
 
@@ -954,7 +954,9 @@ SiFive E51 CPU model. A ten-argument call returns the final stack argument
 in 24 caller/callee, target and optimization combinations. These runs also
 pass `f32` and `f64` NaNs and signed zeros through direct and indirect calls,
 including arguments on the stack. RV64IM runs disable A and C. Rustle
-rejects atomic memory instructions when A is absent. These checks use a
+lowers aligned atomic loads and stores through 64 bits with ordinary
+integer transfers and fences. Compare-exchange and read-modify-write
+operations still require A. These checks use a
 freestanding entry point and the Linux exit syscall. They do not exercise
 the NuttX runtime.
 
@@ -988,7 +990,23 @@ NaN payloads. Rustle also lowers `floor`, `ceil`, `trunc`, `round` and
 The cast probe checks each width against signed and unsigned 8-, 16-,
 32-, 64- and 128-bit integers in both directions, conversions among
 `f16`, `f32` and `f64`, and an exact `f128` round trip through `f64`.
-SIMD signatures remain unsupported on these targets.
+Rust SIMD arguments and results can travel indirectly through memory.
+RV64 C calls can also pass small vectors in integer registers. This
+does not enable vector registers or native vector operations on these
+soft-float targets. AArch64 C vector arguments still require NEON.
+
+The [indirect SIMD probe](../tools/probe-softfloat-simd.py) passes
+vectors of 2, 3, 4, 6, 8, 12, 16, 31, 32 and 64 bytes between separately
+compiled Rust crates on the five soft-float targets. QEMU checks every
+live byte of the wrapping sums at optimization levels 0 and 3. A separate
+negative test uses a custom x86-64 Linux soft-float target and pointer
+arguments to verify that the backend rejects vector-valued temporaries
+independently of signature checks. To add mixed caller and callee checks
+against the pinned LLVM backend, append `--controls`.
+
+```sh
+python3 tools/probe-softfloat-simd.py "$root/bin/rustc" "$plugin"
+```
 
 The [cross-target bfloat16 probe](../tools/probe-cross-bfloat.py)
 passes all 65,536 encodings through the Rust ABI, a C callback,
@@ -1038,9 +1056,20 @@ uses Cargo and `rust-src` from the pinned nightly toolchain. It builds
 `core`, `compiler_builtins` and a `no_std` static library in a clean
 directory, using Rustle for both host build scripts and target crates.
 It then runs the program and links the scalar probe against the new
-archive. Pass either target as a final argument to run it alone. The
-default checks both `aarch64-unknown-none-softfloat` and
-`riscv64imac-unknown-none-elf`.
+archive. The kernel also checks 8-, 16-, 32- and 64-bit atomic loads
+and stores. On RV64IM the probe requires diagnostics for direct
+128-bit atomic loads and stores, and for 64-bit atomic addition and
+compare-exchange.
+
+The default checks `aarch64-unknown-none-softfloat` and
+`riscv64imac-unknown-none-elf`. Pass one or more target triples as final
+arguments to select a subset or to include
+`aarch64v8r-unknown-none-softfloat`, `riscv64imac-unknown-nuttx-elf`
+and `riscv64im-unknown-none-elf`. The NuttX build exercises remainder,
+square root and multiply-add. A partial link checks for exactly 16
+unresolved OS math imports, the single- and double-precision forms of
+`sin`, `cos`, `log`, `log2`, `log10`, `exp`, `exp2` and `pow`. Execution
+of these functions on NuttX requires its math library and is not covered.
 
 ```sh
 python3 tools/probe-softfloat-build-std.py "$root/bin/rustc" "$plugin"
@@ -1105,7 +1134,7 @@ linking at optimization levels 0 and 3.
 
 [The RV64 volatile probe](../tools/test-riscv64-volatile.py) links the
 generated objects with GNU ld and observes memory accesses in Unicorn.
-At optimization levels 0 and 3 it checks 18 aligned or unaligned value
+At optimization levels 0 and 3 it checks 26 aligned or unaligned value
 transfers and 45 bulk operations per target. Each scalar case discards
 the first read and repeats the store. The trace must retain all four
 accesses, including the expected widths and addresses. The bulk cases
@@ -1113,7 +1142,7 @@ include overlapping moves in both directions, identical addresses,
 disjoint copies, fills and zero lengths with four-byte elements.
 
 The private RV64I routines use byte accesses for explicitly unaligned
-operations and bulk transfers. Aligned scalar transfers through 16 bytes
+operations, values larger than 16 bytes and bulk transfers. Aligned scalar transfers through 16 bytes
 use instructions up to the smaller of the field alignment and eight
 bytes. The routines leave the stack pointer and return address alone.
 This checks instruction behavior in ordinary memory. It makes no
@@ -1454,11 +1483,20 @@ bits, byte coverage, guard bytes and access widths. Volatile cases
 also cover signed and unsigned bytes, valid booleans and Unicode
 scalar values, thin pointers, references and function pointers. Slice
 pointers are checked separately for preservation of both pointer
-and length. The
-[Mach-O and COFF probe](../tools/test-aarch64-volatile-platforms.py)
-resolves local branches in macOS and Windows objects and executes
-the same volatile cases without a platform linker. Neither probe
-tests atomics, volatile aggregate copies or memory-mapped devices.
+and length. The bfloat16 cases include a subnormal, negative zero
+and NaN payloads. The
+[object probe](../tools/test-aarch64-volatile-platforms.py) resolves
+direct local branches and executes the same volatile cases on macOS,
+Windows, UEFI and PAuthTest. Loading executable sections directly
+avoids requiring a platform linker or GNU linker support for PAuthTest
+property notes. This probe does not validate those notes.
+
+On both bare-metal AArch64 soft-float targets, volatile scalars use
+integer-only transfers through a temporary. This path also handles
+small aggregates of up to 16 bytes on little-endian LP64 targets. The
+probes check a three-byte record and a pair of 64-bit integers under
+the same discarded, repeated and unaligned operations. The checks
+do not cover atomic operations or device-specific behavior.
 
 The [volatile memory probe](../tools/test-aarch64-volatile-memory.py)
 checks `volatile_copy_memory`, `volatile_copy_nonoverlapping_memory`

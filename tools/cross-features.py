@@ -128,7 +128,7 @@ fn rustle_aarch64_features(sess: &EarlySession, defaults: &[Symbol]) -> UnordSet
             sess.dcx().fatal(format!("Rustle AArch64 ABI forbids feature {name}"));
         }
     }
-    if platform && (!revision.is_empty()
+    if platform && (sess.target.pointer_width == 32 || !revision.is_empty()
         || sess.target.features.split(',').any(|f| matches!(f, "+v8.1a" | "+v8.3a" | "+v8r")))
     {
         return features;
