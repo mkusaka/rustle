@@ -49,13 +49,33 @@ fn rustle_softfloat(sess: &EarlySession) -> bool {
 }
 """)
 
+# A Rust definition of an x86-64 Windows C ABI helper returning u128
+# uses a 16-byte vector cast. Give synthesized compiler-builtins calls
+# the identical CLIF type, including when both share a codegen unit.
+abi = src / "abi/mod.rs"
+text = abi.read_text()
+anchor = "            returns[0].value_type = types::I64X2;"
+if text.count(anchor) != 1:
+    raise SystemExit("Unexpected Windows i128 libcall return lowering")
+abi.write_text(text.replace(anchor, """            returns[0].value_type = if self.tcx.sess.target.arch == Arch::X86_64 {
+                types::I8X16
+            } else {
+                types::I64X2
+            };"""))
+
 # Check Rust types before a soft-float ABI can erase their identity via
 # integer casts. Check lowered aggregate signatures at both ends of calls.
 after("abi/mod.rs", "    let call_conv = conv_to_call_conv(tcx.sess, fn_abi.conv, default_call_conv);", """
     if crate::rustle_softfloat(tcx.sess)
         && let Some(arg) = fn_abi.args.iter().chain(std::iter::once(&fn_abi.ret)).find(|arg| {
             let ty = arg.layout.ty;
-            let scalar_bits = crate::rustle_scalar_softfloat(tcx.sess)
+            // BE8 soft-float permits the raw bits of a bfloat16 widening
+            // result. A floating-point argument would require handling
+            // mixed GPR and stack slot accounting before the SSA rewrite.
+            let scalar_bits = (crate::rustle_be8_soft(tcx.sess)
+                    && std::ptr::eq(*arg, &fn_abi.ret)
+                    && matches!(ty.kind(), ty::Float(ty::FloatTy::F32)))
+                || crate::rustle_scalar_softfloat(tcx.sess)
                 && matches!(ty.kind(), ty::Float(ty::FloatTy::F16 | ty::FloatTy::F32 | ty::FloatTy::F64 | ty::FloatTy::F128));
             // Rust passes SIMD values indirectly on these integer-only
             // targets. RV64 C can also cast a small vector to XLEN words.
@@ -73,7 +93,8 @@ after("abi/mod.rs", "    let call_conv = conv_to_call_conv(tcx.sess, fn_abi.conv
 after("abi/mod.rs", "    let returns = if adapted_register(&fn_abi.ret) { vec![] } else { returns };", """
     if crate::rustle_softfloat(tcx.sess)
         && params.iter().chain(&returns).any(|p| {
-            let scalar_bits = crate::rustle_scalar_softfloat(tcx.sess)
+            let scalar_bits = (crate::rustle_be8_soft(tcx.sess) && p.value_type == types::F32)
+                || crate::rustle_scalar_softfloat(tcx.sess)
                 && matches!(p.value_type, types::F16 | types::F32 | types::F64 | types::F128);
             !scalar_bits && (p.value_type.is_float() || p.value_type.is_vector())
         })
@@ -87,7 +108,8 @@ after("base.rs", "    fx.bcx.seal_all_blocks();", """
         let dfg = &fx.bcx.func.dfg;
         if dfg.values().any(|v| {
             let ty = dfg.value_type(v);
-            let scalar_bits = crate::rustle_scalar_softfloat(tcx.sess)
+            let scalar_bits = (crate::rustle_be8_soft(tcx.sess) && ty == types::F32)
+                || crate::rustle_scalar_softfloat(tcx.sess)
                 && matches!(ty, types::F16 | types::F32 | types::F64 | types::F128);
             !scalar_bits && (ty.is_float() || ty.is_vector())
         }) {
@@ -96,7 +118,7 @@ after("base.rs", "    fx.bcx.seal_all_blocks();", """
     }""")
 
 after("base.rs", "    *pool = fx.constants_cx.finalize(fx.tcx, &mut *fx.module);", """
-    if crate::rustle_scalar_softfloat(tcx.sess) {
+    if crate::rustle_scalar_softfloat(tcx.sess) || crate::rustle_be8_soft(tcx.sess) {
         rustle_lower_softfloat(tcx, &mut func, &symbol_name);
     }""")
 with (src / "base.rs").open("a") as out:
@@ -243,6 +265,24 @@ if legacy_half:
             return true;
         }""")
 else:
+    # Generic fma has a fallback body even for widths already lowered by
+    # Cranelift. Collecting the unused f32/f64 dispatch functions during
+    # a MinGW compiler-builtins build introduces forbidden dependencies on
+    # core's external math declarations. Register a complete lowering for
+    # this intrinsic only. rustc still honors -Zforce-intrinsic-fallback.
+    lib = src / "lib.rs"
+    text = lib.read_text()
+    anchor = "replaced_intrinsics: vec![],"
+    if text.count(anchor) != 1:
+        raise SystemExit("Unexpected Cranelift intrinsic replacement list")
+    lib.write_text(text.replace(anchor,
+        "replaced_intrinsics: if rustle_mingw_fma(sess) { vec![sym::fma] } else { vec![] },") + """
+
+fn rustle_mingw_fma(sess: &EarlySession) -> bool {
+    sess.target.arch == Arch::X86_64 && sess.target.os == Os::Windows
+        && sess.target.env == Env::Gnu && sess.target.cfg_abi != CfgAbi::Llvm
+}
+""")
     # Core's fallback bodies are unavailable in freestanding no_core crates.
     # Keep fabs bitwise, and use the direct half FMA helper to avoid rounding
     # the multiply or narrowing an intermediate result through binary32.
@@ -268,6 +308,9 @@ else:
                     }))
                 }""")
     after("intrinsics/mod.rs", "                (sym::fma, F128) => Fallback(\"fmaf128\"),", """
+                // Match core's existing half-precision fallback symbol.
+                // This does not advertise a reliable MinGW f16 ABI.
+                (sym::fma, F16) if crate::rustle_mingw_fma(fx.tcx.sess) => Fallback("fmaf16"),
                 // fmuladd permits two roundings. Do not use this path for fma.
                 (sym::fmuladd, F128) if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => {
                     let product = codegen_f16_f128::codegen_f128_binop(fx, BinOp::Mul, x, y);
@@ -410,6 +453,41 @@ after("pointer.rs", "    pub(crate) fn store(self, fx: &mut FunctionCx<'_, '_, '
             self.rustle_scalar_transfer(fx, ty, flags, Some(value));
             return;
         }""")
+# An unaligned SIMD mask permits arbitrary byte addresses. Check inside
+# the existing enabled-lane branch: disabled lanes need not be mapped.
+path = src / "intrinsics/simd.rs"
+text = path.read_text()
+for call, replacement in (
+    ("fx.bcx.ins().store(memflags, val_lane, ptr_val, Offset32::new(offset));", """
+                if Pointer::rustle_strict_scalar(fx, lane_clif_ty, memflags) {
+                    Pointer::new(ptr_val).offset_i64(fx, i64::from(offset)).store(fx, val_lane, memflags);
+                } else {
+                    fx.bcx.ins().store(memflags, val_lane, ptr_val, Offset32::new(offset));
+                }"""),
+    ("let res = fx.bcx.ins().load(lane_clif_ty, memflags, ptr_val, Offset32::new(offset));", """
+                let res = if Pointer::rustle_strict_scalar(fx, lane_clif_ty, memflags) {
+                    Pointer::new(ptr_val).offset_i64(fx, i64::from(offset)).load(fx, lane_clif_ty, memflags)
+                } else {
+                    fx.bcx.ins().load(lane_clif_ty, memflags, ptr_val, Offset32::new(offset))
+                };"""),
+):
+    anchor = "\n                " + call
+    if text.count(anchor) != 1:
+        raise SystemExit(f"Unexpected SIMD masked transfer in {path}: {call}")
+    text = text.replace(anchor, replacement)
+path.write_text(text)
+
+# raw_eq compares the bytes of T. For example, &[u8; 16] is only
+# byte-aligned even when its comparison uses an i128 load.
+path = src / "intrinsics/mod.rs"
+text = path.read_text()
+for operand in ("lhs_ref", "rhs_ref"):
+    anchor = f"fx.bcx.ins().load(clty, flags, {operand}, 0)"
+    if text.count(anchor) != 1:
+        raise SystemExit(f"Unexpected raw_eq lowering for {operand}")
+    text = text.replace(anchor, f"Pointer::new({operand}).load(fx, clty, flags)")
+path.write_text(text)
+
 # Aggregate copies lower directly to CLIF, bypassing Pointer::load/store.
 after("value_and_place.rs", """                        let src_layout = from.1;
                         let size = dst_layout.size.bytes();""", """
@@ -439,6 +517,10 @@ fn rustle_be8(sess: &rustc_session::Session) -> bool {
         | "aarch64_be-unknown-hermit")
 }
 
+fn rustle_be8_soft(sess: &rustc_session::Session) -> bool {
+    rustle_softfloat(sess) && rustle_be8(sess)
+}
+
 fn rustle_be8_strict(sess: &rustc_session::Session) -> bool {
     matches!(sess.opts.target_triple.to_string().as_str(),
         "aarch64_be-unknown-none-softfloat" | "aarch64_be-unknown-hermit")
@@ -446,9 +528,12 @@ fn rustle_be8_strict(sess: &rustc_session::Session) -> bool {
 """)
 after("lib.rs", "    let target_tuple = crate::target_tuple(sess);", """
     if rustle_be8(sess) && (jit || sess.panic_strategy().unwinds()
-        || !sess.opts.cg.target_feature.is_empty() || sess.opts.cg.target_cpu.is_some())
+        || sess.opts.cg.target_cpu.is_some()
+        || (!sess.opts.cg.target_feature.is_empty()
+            && !(rustle_outline_runtime(sess)
+                && matches!(sess.opts.cg.target_feature.as_str(), "+outline-atomics" | "-outline-atomics"))))
     {
-        sess.dcx().fatal("big-endian AArch64 requires AOT, default CPU and features, and panic=abort");
+        sess.dcx().fatal("big-endian AArch64 requires AOT, default CPU, panic=abort and only supported outline-atomics toggles");
     }""")
 # Check both direct and indirect calls before the general ABI shims.
 after("abi/mod.rs", """fn rustle_stack_signature<'tcx>(
@@ -462,13 +547,15 @@ after("abi/mod.rs", """fn rustle_stack_signature<'tcx>(
                 PassMode::Ignore => false,
                 PassMode::Direct(_) if matches!(arg.layout.backend_repr,
                     rustc_abi::BackendRepr::Scalar(s)
-                        if s.primitive() == rustc_abi::Primitive::Float(rustc_abi::Float::F16B)) =>
-                    crate::rustle_be8_strict(tcx.sess),
+                        if s.primitive() == rustc_abi::Primitive::Float(rustc_abi::Float::F16B)) => false,
+                PassMode::Direct(_) if matches!(arg.layout.ty.kind(), ty::Float(ty::FloatTy::F32)) => false,
                 PassMode::Direct(_) if matches!(arg.layout.ty.kind(),
-                    ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64)) => crate::rustle_be8_strict(tcx.sess),
+                    ty::Float(ty::FloatTy::F64)) => crate::rustle_be8_strict(tcx.sess),
                 PassMode::Direct(_) => arg.layout.size.bytes() > 8 || !matches!(arg.layout.ty.kind(),
                     ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_)
                     | ty::Ref(..) | ty::RawPtr(..) | ty::FnPtr(..)),
+                PassMode::Cast { ref cast, pad_i32_count: 0 }
+                    if rustle_be8_scalar_cast(tcx, arg.layout, cast).is_some() => false,
                 // One or two native words transfer in memory order.
                 // Do not transfer uninitialized padding between fields.
                 PassMode::Cast { ref cast, pad_i32_count: 0 }
@@ -505,7 +592,10 @@ after("base.rs", "    fx.bcx.seal_all_blocks();", """
         let func = &fx.bcx.func;
         let dfg = &func.dfg;
         let scalar = |ty: cranelift_codegen::ir::Type| {
-            (ty.is_int() && ty.bytes() <= 8) || (!strict && matches!(ty, types::F16 | types::F32 | types::F64))
+            // Strict targets may pass raw FP bits in registers. The
+            // F64 carrier keeps spilled H/S values right-justified.
+            // Ordinary pointer accesses remain byte-only below.
+            (ty.is_int() && ty.bytes() <= 8) || matches!(ty, types::F16 | types::F32 | types::F64)
         };
         if dfg.values().any(|v| !scalar(dfg.value_type(v)))
             || dfg.signatures.values().any(|s| (s.returns.len() > 1
@@ -525,11 +615,37 @@ after("base.rs", "    fx.bcx.seal_all_blocks();", """
                 // place. Spills and GOT entries are naturally aligned, but
                 // ordinary loads/stores might refer to packed fields.
                 let op = data.opcode();
-                if strict && (op.can_load() || op.can_store())
-                    && !(matches!(op, Opcode::Load | Opcode::Store)
-                         && dfg.ctrl_typevar(inst) == types::I8)
-                {
-                    tcx.dcx().fatal("strict-alignment big-endian AArch64 requires byte accesses");
+                if strict && (op.can_load() || op.can_store()) {
+                    // A scalar wrapper can materialize in an explicit
+                    // CLIF stack slot even for a register-only identity
+                    // function. Prove alignment and bounds from the actual
+                    // slot and both immediate offsets. Never assume that a
+                    // pointer parameter or packed field is aligned.
+                    let safe = || -> Option<()> {
+                        if !matches!(op, Opcode::Load | Opcode::Store) {
+                            return None;
+                        }
+                        let bytes = dfg.ctrl_typevar(inst).bytes();
+                        if bytes == 1 {
+                            return Some(());
+                        }
+                        let base = *dfg.inst_args(inst).last()?;
+                        let def = dfg.value_def(dfg.resolve_aliases(base)).inst()?;
+                        let addr = &dfg.insts[def];
+                        if addr.opcode() != Opcode::StackAddr {
+                            return None;
+                        }
+                        let slot = &func.sized_stack_slots[addr.stack_slot()?];
+                        let off = addr.load_store_offset()?.checked_add(data.load_store_offset()?)?;
+                        let off = u32::try_from(off).ok()?;
+                        (u32::from(slot.align_shift) >= bytes.trailing_zeros()
+                            && off % bytes == 0 && off.checked_add(bytes)? <= slot.size).then_some(())
+                    };
+                    if safe().is_none() {
+                        tcx.dcx().fatal(format!(
+                            "strict-alignment big-endian AArch64 requires byte accesses or aligned stack slots: {op:?} in {}", fx.symbol_name
+                        ));
+                    }
                 }
                 // Bitcast uses the LoadNoOffset instruction format but
                 // never accesses memory. A native scalar bitcast only
@@ -619,6 +735,51 @@ for anchor, replacement, expected in (
     if code.count(anchor) != expected:
         raise SystemExit("Unexpected aggregate word lowering")
     code = code.replace(anchor, replacement)
+# AAPCS64 soft-float classifies a scalar as a single equally sized
+# integer cast. Keep it in SSA instead of round-tripping through an
+# untyped stack slot that would violate the strict byte-access checks.
+code += """
+pub(super) fn rustle_be8_scalar_cast<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    layout: TyAndLayout<'tcx>,
+    cast: &CastTarget,
+) -> Option<Type> {
+    if !crate::rustle_be8_soft(tcx.sess)
+        || !cast.prefix.is_empty() || cast.rest_offset.is_some()
+        || cast.rest.unit.kind != RegKind::Integer
+        || cast.rest.unit.size != layout.size || cast.rest.total != layout.size
+    {
+        return None;
+    }
+    let rustc_abi::BackendRepr::Scalar(s) = layout.backend_repr else { return None };
+    match s.primitive() {
+        rustc_abi::Primitive::Float(rustc_abi::Float::F16B) => Some(types::I16),
+        rustc_abi::Primitive::Float(rustc_abi::Float::F32) => Some(types::F32),
+        _ => None,
+    }
+}
+"""
+for name, body in (
+    ("params", """    if let Some(ty) = rustle_be8_scalar_cast(fx.tcx, arg.layout(), cast) {
+        let bits = arg.load_scalar(fx);
+        return smallvec![if ty == types::F32 {
+            fx.bcx.ins().bitcast(types::I32, MemFlagsData::new(), bits)
+        } else { bits }];
+    }
+"""),
+    ("abi_params", """    if let Some(ty) = rustle_be8_scalar_cast(fx.tcx, layout, cast) {
+        let bits = block_params[0];
+        let value = if ty == types::F32 {
+            fx.bcx.ins().bitcast(types::F32, MemFlagsData::new(), bits)
+        } else { bits };
+        return CValue::by_val(value, layout);
+    }
+"""),
+):
+    anchor = f"    let {name} = cast_target_to_abi_params(cast, crate::rustle_be8(fx.tcx.sess));"
+    if code.count(anchor) != 1:
+        raise SystemExit("Unexpected BE8 scalar pass mode")
+    code = code.replace(anchor, body + anchor)
 mode.write_text(code)
 
 # Rust's scalar LP64 helpers use the same integer register ABI as the
@@ -808,14 +969,7 @@ softfloat_before("intrinsics/simd.rs", "        sym::simd_as | sym::simd_cast =>
                 sym::simd_fma | sym::simd_relaxed_fma => {
                     intrinsic_args!(fx, args => (a, b, c); intrinsic);
                     simd_trio_for_each_lane(fx, a, b, c, ret, &|fx, _, _, x, y, z| {
-                        let ty = fx.bcx.func.dfg.value_type(x);
-                        let param = AbiParam::new(ty);
-                        let name = match ty {
-                            types::F16 => "fmaf16",
-                            types::F32 => "fmaf",
-                            _ => "fma",
-                        };
-                        fx.lib_call(name, vec![param; 3], vec![param], &[x, y, z])[0]
+                        llvm::rustle_math_call(fx, "fma", &[x, y, z])
                     });
                 }
                 _ => {
@@ -830,15 +984,7 @@ softfloat_before("intrinsics/simd.rs", "        sym::simd_as | sym::simd_cast =>
                                 codegen_bitcast(fx, ty, neg)
                             }
                             sym::simd_fabs => llvm::rustle_float_lane(fx, "llvm.fabs", x, None),
-                            sym::simd_fsqrt => {
-                                let name = match ty {
-                                    types::F16 => "sqrtf16",
-                                    types::F32 => "sqrtf",
-                                    _ => "sqrt",
-                                };
-                                let param = AbiParam::new(ty);
-                                fx.lib_call(name, vec![param], vec![param], &[x])[0]
-                            }
+                            sym::simd_fsqrt => llvm::rustle_math_call(fx, "sqrt", &[x]),
                             sym::simd_ceil => rustle_soft_round(fx, SoftRound::Ceil, x),
                             sym::simd_floor => rustle_soft_round(fx, SoftRound::Floor, x),
                             sym::simd_trunc => rustle_soft_round(fx, SoftRound::Trunc, x),
@@ -865,19 +1011,10 @@ for operation, arity, libm in (("sqrt", 1, "sqrt"), ("fma", 3, "fma"),
     after("intrinsics/mod.rs", "    let (name, arg_count, ty, clif_ty) = match intrinsic {", f"""
         {pattern} if crate::rustle_scalar_math(fx.tcx.sess, ret.layout().ty == fx.tcx.types.f16) => {{
             assert_eq!(args.len(), {arity});
-            let ty = fx.clif_type(ret.layout().ty).unwrap();
-            let name = match ty {{
-                types::F16 => "{libm}f16",
-                types::F32 => "{libm}f",
-                types::F64 => "{libm}",
-                types::F128 => "{libm}f128",
-                _ => unreachable!(),
-            }};
             let values: Vec<_> = args.iter().map(|arg| {{
                 codegen_operand(fx, &arg.node).load_scalar(fx)
             }}).collect();
-            let arg = AbiParam::new(ty);
-            let value = fx.lib_call(name, vec![arg; {arity}], vec![arg], &values)[0];
+            let value = llvm::rustle_math_call(fx, "{libm}", &values);
             ret.write_cvalue(fx, CValue::by_val(value, ret.layout()));
             return true;
         }}""")

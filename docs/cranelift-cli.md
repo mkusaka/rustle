@@ -372,8 +372,12 @@ A workspace can build a host tool and an ARM64 binary in one invocation.
 Cargo may query platform information even for unselected members. Rustle
 forwards the pinned Cargo's standard target information probe to Cranelift
 for other built-in triples, such as wasm32-unknown-unknown. The query
-accepts cfg and lint switches that Cargo inserts before `--target`, such as
-`RUSTFLAGS="-Dwarnings --cfg guest"`. The other platform must support the
+accepts cfg, lint and profile switches that Cargo inserts before `--target`,
+such as `RUSTFLAGS="-Dwarnings --cfg guest -Copt-level=2"`. Profile options
+cover optimization, codegen units, debug information, stripping, debug
+assertions, overflow checking and panic strategy. Cargo can also forward
+frame pointer and unwind table settings, v0 symbol mangling,
+`-Csplit-debuginfo=off` and `-Cembed-bitcode=no`. The platform must support the
 query. Compiling for it still requires a supported code generation target.
 For target selection, Rustle matches member names, versions and exact
 IDs from `cargo pkgid` against Cargo metadata without dependencies.
@@ -2177,6 +2181,27 @@ preserves AArch64 instructions with `.inst` and ELF fixups with `.reloc`.
 Reassemble with `aarch64-linux-gnu-as entry.s -o entry.o` or with
 `as entry.s -o entry.o` on a native AArch64 machine. Unsupported
 relocation types produce a diagnostic.
+
+## Freestanding AArch64 and RV64 compiler jobs
+
+With `(rustle-bare-bfd-v1)`, the Cranelift-only rustc wrappers accept
+the ten bare-metal and NuttX triples listed in
+[the assembly probe](../tools/probe-bare-asm.py). The wrappers pass
+`-Clinker-flavor=ld` and select GNU `ld.bfd` from the target toolchain.
+The assembler, intermediate relocatable link and final link all use
+the same prefix. A freestanding executable must supply its own entry
+point. Hosted Cargo target selection and rustdoc retain their existing
+target lists.
+
+To exercise both wrappers with inline assembly, global assembly and an
+entry point that exits through the QEMU user-mode interface, run
+
+```sh
+python3 tools/probe-bare-asm.py "$root/bin/rustc" "$plugin" \
+    bin/rustle-cli.py crates/cli/target/release/cargo-rustle
+```
+
+The probe uses no core library, board startup code or NuttX services.
 
 ## Native CLIF LTO
 

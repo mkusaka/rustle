@@ -322,7 +322,7 @@ fn xray_mode(setting: &str, filters: bool, exits: bool, skip_entry: bool, select
 
 // Cargo asks rustc about all per-package platforms, even for unselected
 // members. Permit only its fixed, read-only query for other built-in targets.
-// Cargo inserts RUSTFLAGS before --target. Accept cfg and lint switches
+// Cargo inserts RUSTFLAGS before --target. Accept cfg, lint and profile switches
 // there without admitting output options, response files or extra inputs.
 fn cargo_target_info(flags: &[String], target: &str) -> bool {
     let [stdin, name, probe, print, rest @ ..] = flags else {
@@ -338,6 +338,42 @@ fn cargo_target_info(flags: &[String], target: &str) -> bool {
         };
         if flag == "--target" {
             break;
+        }
+        if matches!(flag, "-O" | "-g") {
+            continue;
+        }
+        let setting = match flag {
+            "-C" | "--codegen" => Some(args.next().unwrap_or_default()),
+            _ => flag
+                .strip_prefix("-C")
+                .or_else(|| flag.strip_prefix("--codegen=")),
+        };
+        if let Some(setting) = setting {
+            let key = setting
+                .split('=')
+                .next()
+                .unwrap_or_default()
+                .replace('_', "-");
+            if !matches!(
+                key.as_str(),
+                "opt-level"
+                    | "codegen-units"
+                    | "debuginfo"
+                    | "strip"
+                    | "debug-assertions"
+                    | "overflow-checks"
+                    | "panic"
+                    | "force-frame-pointers"
+                    | "force-unwind-tables"
+                    | "symbol-mangling-version"
+                    | "embed-bitcode"
+                    | "split-debuginfo"
+            ) || (key == "split-debuginfo" && !setting.ends_with("=off"))
+                || !crate::inline_config::allowed_codegen_option(setting, true)
+            {
+                return false;
+            }
+            continue;
         }
         let value = if ["-A", "-W", "-D", "-F"]
             .iter()
@@ -441,7 +477,8 @@ fn check_driver_flags<'a>(
                     && (driver == Driver::Rustc || !t.is_empty())
                     && !(driver == Driver::Rustc
                         && inherited_target.is_none()
-                        && cargo_target_info(flags, t))
+                        && (cargo_target_info(flags, t)
+                            || (bare_linker(t).is_some() && has("(rustle-bare-bfd-v1)"))))
         }) {
             return Err("unsupported target".into());
         }
@@ -476,6 +513,7 @@ fn check_driver_flags<'a>(
         && (!arm || has("(rustle-aarch64-mcount-v1)"))
         && (!rv64 || has("(rustle-rv64-mcount-v1)"));
     let linker = target_linker(target);
+    let bare = target.and_then(bare_linker).is_some();
     // Host build scripts and older Cranelift plugins can bypass the hosted
     // backend. Apply the last debug setting and keep metadata checks usable.
     let mut debug = false;
@@ -588,11 +626,12 @@ fn check_driver_flags<'a>(
                     (musl, setting),
                     (true, "y" | "yes" | "on") | (false, "n" | "no" | "off" | "-linker")
                 ))
+            || matches!((key, setting), ("linker-features", "-lld"))
             || matches!(
-                (key, setting),
-                ("linker-flavor", "gcc" | "gnu-cc")
-                    | ("linker-features", "-lld")
-                    | ("link-arg" | "link-args", "-fuse-ld=bfd")
+                (bare, key, setting),
+                (false, "linker-flavor", "gcc" | "gnu-cc")
+                    | (false, "link-arg" | "link-args", "-fuse-ld=bfd")
+                    | (true, "linker-flavor", "ld" | "gnu")
             )
         {
             continue;
@@ -1045,8 +1084,32 @@ fn rustdoc_args(flags: &[String], abort: bool, version: &str) -> Result<Vec<Stri
     Ok(outer)
 }
 
+// Keep direct freestanding compiler jobs separate from Cargo's list
+// of targets with an installed standard library and a hosted linker.
+fn bare_linker(target: &str) -> Option<&'static str> {
+    match target {
+        "aarch64-unknown-none"
+        | "aarch64-unknown-none-softfloat"
+        | "aarch64-unknown-nuttx"
+        | "aarch64v8r-unknown-none"
+        | "aarch64v8r-unknown-none-softfloat" => Some(if cfg!(target_arch = "aarch64") {
+            "ld.bfd"
+        } else {
+            "aarch64-linux-gnu-ld.bfd"
+        }),
+        "riscv64gc-unknown-none-elf"
+        | "riscv64gc-unknown-nuttx-elf"
+        | "riscv64im-unknown-none-elf"
+        | "riscv64imac-unknown-none-elf"
+        | "riscv64imac-unknown-nuttx-elf" => Some("riscv64-linux-gnu-ld.bfd"),
+        _ => None,
+    }
+}
+
 fn target_linker(target: Option<&str>) -> &'static str {
-    target.and_then(cross_linker).unwrap_or("gcc")
+    target
+        .and_then(|t| cross_linker(t).or_else(|| bare_linker(t)))
+        .unwrap_or("gcc")
 }
 
 fn configure_linker(cmd: &mut Command, target: Option<&str>) {
@@ -1122,7 +1185,11 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
         check_flags(flags, abort || strict_bin, &var("RUSTLE_CLIF_VERSION"))?;
     let mut cmd = Command::new(compiler);
     let mut backend = env::var("RUSTLE_CLIF_BACKEND")?;
-    if target.and_then(cross_linker).is_some() && var("RUSTLE_CLIF_ONLY") != "1" {
+    let bare = target.and_then(bare_linker).is_some();
+    if (target.and_then(cross_linker).is_some()
+        || (bare && !target.is_some_and(|t| cargo_target_info(flags, t))))
+        && var("RUSTLE_CLIF_ONLY") != "1"
+    {
         return Err("Cross-compilation requires Cranelift-only mode".into());
     }
     if (target.is_some() || strict_bin) && !probe {
@@ -1187,7 +1254,10 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
     } else if abort {
         cmd.arg("-Cpanic=abort").arg("-Zpanic-abort-tests");
     }
-    if target.is_some()
+    if bare {
+        configure_linker(&mut cmd, target);
+        cmd.arg("-Clinker-flavor=ld");
+    } else if target.is_some()
         && !probe
         && !shared_socket
         && var("RUSTLE_MODE") == "daemon"
@@ -1200,7 +1270,9 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
     } else {
         configure_linker(&mut cmd, target);
     }
-    cmd.arg("-Clink-arg=-fuse-ld=bfd");
+    if !bare {
+        cmd.arg("-Clink-arg=-fuse-ld=bfd");
+    }
     if target.is_some() && !probe {
         super::resident::compile(&cmd)?;
     }
@@ -1238,6 +1310,33 @@ fn autocfg_probe(flags: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bare_compiler_flags() {
+        let v = "Cranelift version: X (rustle-bare-bfd-v1)";
+        for target in [
+            "aarch64-unknown-none-softfloat",
+            "riscv64im-unknown-none-elf",
+        ] {
+            let base = format!("--target={target}");
+            let linker = super::bare_linker(target).unwrap();
+            let flags = [
+                base.clone(),
+                format!("-Clinker={linker}"),
+                "-Clinker-flavor=ld".into(),
+            ];
+            assert_eq!(super::check_flags(&flags, true, v).unwrap().0, Some(target));
+            assert!(super::check_flags(&flags, true, "").is_err());
+            assert!(super::rustdoc_args(&flags, true, v).is_err());
+            for bad in [
+                "-Clinker=gcc",
+                "-Clinker-flavor=gcc",
+                "-Clink-arg=-fuse-ld=bfd",
+            ] {
+                assert!(super::check_flags(&[base.clone(), bad.into()], true, v).is_err());
+            }
+        }
+    }
+
     #[test]
     fn arm_markers_require_an_exact_match() {
         for (flag, generic, model) in [
@@ -1537,6 +1636,29 @@ mod tests {
                 "--deny=warnings -Funsafe_code --force-warn missing_docs",
                 true,
             ),
+            ("-Copt-level=2 -C debuginfo=0 -Cdebug-assertions=no", true),
+            (
+                "--codegen=overflow_checks=yes --codegen codegen-units=1",
+                true,
+            ),
+            ("-Cpanic=abort -Cstrip=symbols -O", true),
+            ("-Cforce-frame-pointers=yes -C force_unwind_tables=on", true),
+            (
+                "-Csplit-debuginfo=off -Csymbol-mangling-version=v0 -Cembed-bitcode=no",
+                true,
+            ),
+            ("-Cforce-frame-pointers=bogus", false),
+            ("-Cforce-unwind-tables=@args", false),
+            ("-Csplit-debuginfo=packed", false),
+            ("-Csymbol-mangling-version=legacy", false),
+            ("-Cembed-bitcode=yes", false),
+            ("-Copt-level=4", false),
+            ("-C", false),
+            ("-C @args", false),
+            ("-Clink-arg=-fuse-ld=bfd", false),
+            ("-Ctarget-feature=+neon", false),
+            ("--codegen=profile-use=data", false),
+            ("-Zcodegen-backend=other", false),
             ("--cfg", false),
             ("--cfg=", false),
             ("-W", false),

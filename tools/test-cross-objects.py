@@ -99,6 +99,21 @@ for os_name in ("hermit", "none-softfloat"):
 impl Copy for u32 {}
 #[unsafe(no_mangle)] pub unsafe extern "C" fn read(p: *const u32) -> u32 { *p }
 """)
+    # Register transport must not admit potentially unaligned memory
+    # access or extend the scalar path to homogeneous aggregates.
+    bf = matrix["SOURCE"] + b"""
+#[lang="f16b"] #[repr(transparent)] pub struct BFloat(u16);
+impl Copy for BFloat {}
+"""
+    check(f"aarch64_be-unknown-{os_name}", b"requires byte accesses", source=bf + b"""
+#[unsafe(no_mangle)] pub unsafe extern "C" fn read(p: *const BFloat) -> BFloat { *p }
+""")
+    check(f"aarch64_be-unknown-{os_name}", b"unsupported big-endian AArch64", source=bf + b"""
+#[repr(C)] pub struct Pair(BFloat, BFloat);
+#[unsafe(no_mangle)] pub extern "C" fn pair(x: Pair) -> Pair { x }
+""")
+check("aarch64_be-unknown-none-softfloat", b"soft-float signatures",
+      source=matrix["SOURCE"] + b'#[unsafe(no_mangle)] pub extern "C" fn fp(x: f32) -> f32 { x }')
 check("aarch64_be-unknown-hermit", b"unsupported big-endian AArch64",
       source=matrix["SOURCE"] + b'#[unsafe(no_mangle)] pub extern "C" fn fp(x: f64) -> f64 { x }')
 check("aarch64_be-unknown-none-softfloat", b"soft-float signatures",

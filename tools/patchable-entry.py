@@ -1,4 +1,4 @@
-"""Emit ELF entry pads and XRay sleds on Linux, after stack-sizes.py."""
+"""Emit ELF entry pads and Linux XRay sleds, after stack-sizes.py."""
 from pathlib import Path
 import sys
 
@@ -22,9 +22,10 @@ replace("lib.rs", anchor, anchor + """
         sess.dcx().fatal("XRay entries require ahead-of-time code generation");
     }
     if sess.opts.unstable_opts.patchable_function_entry != Default::default()
-        && (jit || !(rustle_can_pad(sess) || rustle_arm64_pad(sess) || rustle_rv64_pad(sess)))
+        && (jit || !(rustle_can_pad(sess) || rustle_arm64_pad(sess) || rustle_rv64_pad(sess)
+            || crate::toolchain::rustle_bare_binutils(&sess.opts.target_triple.to_string())))
     {
-        sess.dcx().fatal("patchable function entries require x86-64, AArch64 or RV64GC Linux AOT code generation");
+        sess.dcx().fatal("patchable function entries require a supported Linux, bare-metal or NuttX AOT target");
     }
 """)
 with (src / "lib.rs").open("a") as lib:
@@ -84,9 +85,17 @@ replace(driver, anchor, """                let xray = tcx.sess.opts.unstable_opt
                         && !matches!(attrs.instrument_fn, Some(rustc_attr_ir::InstrumentFnAttr::Off)),
                 );
                 let arm64 = crate::rustle_arm64_pad(tcx.sess);
-                let rv64 = crate::rustle_rv64_pad(tcx.sess);
+                // Share only native NOP and alignment handling. XRay and
+                // FENTRY still need their original platform runtimes.
+                let bare = !xray
+                    && !matches!(tcx.sess.opts.unstable_opts.instrument_mcount,
+                        rustc_session::config::InstrumentMcount::Fentry(_))
+                    && crate::toolchain::rustle_bare_binutils(&tcx.sess.opts.target_triple.to_string());
+                let arm64 = arm64 || (bare && tcx.sess.target.arch == rustc_target::spec::Arch::AArch64);
+                let rv64 = crate::rustle_rv64_pad(tcx.sess)
+                    || (bare && tcx.sess.target.arch == rustc_target::spec::Arch::RiscV64);
                 if entry_pad.is_some() && !arm64 && !rv64 && !crate::rustle_can_pad(tcx.sess) {
-                    tcx.dcx().fatal("patchable entries require x86-64, AArch64 or RV64GC Linux code generation");
+                    tcx.dcx().fatal("patchable entries or instrumentation unsupported for this target");
                 }
                 if let Some(align) = attrs.alignment
                     && align.bytes() > 1 && (arm64 || rv64 || crate::rustle_can_pad(tcx.sess))

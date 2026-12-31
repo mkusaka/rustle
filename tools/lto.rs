@@ -14,6 +14,8 @@ use std::sync::Mutex;
 pub(super) const SECTION: &[u8] = b".rustle.clif.v3";
 #[derive(Default)]
 pub(crate) struct Index {
+    rv64_lp64: bool,
+    rv64_no_rvc: bool,
     split_session: Option<usize>,
     bodies: FxHashMap<String, Option<Function>>,
     definitions: std::collections::HashSet<String>,
@@ -44,6 +46,9 @@ impl Index {
     }
 
     fn local(&mut self, module: &AotModule) {
+        self.rv64_lp64 = module.module.rv64_lp64;
+        self.rv64_no_rvc = self.rv64_lp64 && !module.module.isa().isa_flags().iter()
+            .any(|f| f.name == "has_zca" && f.as_bool() == Some(true));
         for (_, decl) in module.module.declarations().get_functions() {
             if !matches!(decl.linkage, Linkage::Import | Linkage::Local) {
                 if let Some(name) = &decl.name {
@@ -504,9 +509,11 @@ fn dependencies(
                 || !obj.is_64()
                 || !obj.is_little_endian()
                 || obj.kind() != object::ObjectKind::Relocatable
-                // ELF64 little-endian e_flags at byte 48. LP64D requires
-                // EF_RISCV_FLOAT_ABI_DOUBLE and no EF_RISCV_RVE.
-                || (arch == object::Architecture::Riscv64 && bytes[48] & 0x0e != 0x04)
+                // Reject the wrong floating-point ABI and RVE before
+                // importing any leaf. RV64IM also forbids compressed code.
+                || (arch == object::Architecture::Riscv64
+                    && (bytes[48] & 0x0e != (if index.rv64_lp64 { 0 } else { 4 })
+                        || (index.rv64_no_rvc && bytes[48] & 1 != 0)))
             {
                 return Err(
                     "Cranelift LTO needs native ELF64 objects for the selected target".into(),

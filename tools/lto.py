@@ -1,4 +1,4 @@
-"""Linux x86-64, AArch64 and RV64GC CLIF link-time optimization on the pinned rustc driver."""
+"""ELF x86-64, AArch64 and RV64 CLIF link-time optimization on the pinned rustc driver."""
 from pathlib import Path
 import sys
 
@@ -41,11 +41,12 @@ splice("lib.rs", "        match (sess.target.requires_lto,", "        if sess.op
         }
         if (sess.target.requires_lto && !rustle_platform_probe(sess))
             || (lto || producer || rustle_local_thin)
+            && !crate::toolchain::rustle_bare_binutils(&sess.opts.target_triple.to_string())
             && !matches!(sess.opts.target_triple.to_string().as_str(),
                 "x86_64-unknown-linux-gnu"
                     | "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl"
                     | "riscv64gc-unknown-linux-gnu" | "riscv64gc-unknown-linux-musl") {
-            sess.dcx().fatal("CLIF LTO requires x86-64 GNU/Linux or AArch64 or RV64GC Linux with GNU or musl");
+            sess.dcx().fatal("CLIF LTO requires x86-64 GNU/Linux, AArch64 or RV64GC Linux with GNU or musl, or supported AArch64 and RV64 bare-metal and NuttX targets");
         }
 
 """)
@@ -97,10 +98,11 @@ replace(aot, anchor, """    // Cargo omits both graph LTO and linker-plugin flag
             && tcx.crate_types().contains(&rustc_structures::CrateType::Rlib)
             && tcx.sess.opts.output_types.contains_key(&OutputType::Exe)
             && tcx.sess.opts.optimize != rustc_session::config::OptLevel::No
-            && matches!(tcx.sess.opts.target_triple.to_string().as_str(),
+            && (crate::toolchain::rustle_bare_binutils(&tcx.sess.opts.target_triple.to_string())
+                || matches!(tcx.sess.opts.target_triple.to_string().as_str(),
                 "x86_64-unknown-linux-gnu"
                     | "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl"
-                    | "riscv64gc-unknown-linux-gnu" | "riscv64gc-unknown-linux-musl"));
+                    | "riscv64gc-unknown-linux-gnu" | "riscv64gc-unknown-linux-musl")));
 """ + anchor)
 anchor = "                module.codegened_functions.push(codegened_function);"
 replace(aot, anchor, """                if summarize

@@ -23,7 +23,18 @@ text = text.replace(cas, """            let old = if rustle_outline_atomics(fx) 
 load = "        sym::atomic_load => {"
 if text.count(load) != 1:
     raise SystemExit("Unexpected Cranelift atomic load lowering")
-text = text.replace(load, """        sym::atomic_load | sym::atomic_store
+text = text.replace(load, """        // The big-endian ABI carries at most a 64-bit integer here.
+        // Never transfer a u128 through the little-endian helper convention.
+        sym::atomic_load | sym::atomic_store | sym::atomic_cxchg | sym::atomic_cxchgweak
+        | sym::atomic_xchg | sym::atomic_xadd | sym::atomic_xsub
+        | sym::atomic_and | sym::atomic_or | sym::atomic_xor | sym::atomic_nand
+        | sym::atomic_min | sym::atomic_max | sym::atomic_umin | sym::atomic_umax
+            if matches!(generic_args.type_at(0).kind(), ty::Uint(UintTy::U128) | ty::Int(IntTy::I128))
+                && crate::rustle_be8(fx.tcx.sess) =>
+        {
+            fx.tcx.dcx().span_fatal(source_info.span, "big-endian AArch64 atomics require at most 64 bits");
+        }
+        sym::atomic_load | sym::atomic_store
         | sym::atomic_xchg | sym::atomic_xadd | sym::atomic_xsub
         | sym::atomic_and | sym::atomic_or | sym::atomic_xor | sym::atomic_nand
         | sym::atomic_min | sym::atomic_max | sym::atomic_umin | sym::atomic_umax

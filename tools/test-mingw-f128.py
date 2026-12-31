@@ -93,7 +93,27 @@ def main(path):
     narrow(midpoint.to_bytes(16, "little"), 1)
     narrow((midpoint + 1).to_bytes(16, "little"), 1 + 2.0**-52)
     narrow(((16383 - 1074) << 112).to_bytes(16, "little"), 2.0**-1074)
-    print("MinGW PE64 f128 arithmetic and conversion passed 18 cases")
+
+    def fused(a, b, c, expected):
+        cpu.mem_write(data, b"\xcd" * 16 + b"".join(x.to_bytes(16, "little") for x in (a, b, c)))
+        cpu.reg_write(reg.UC_X86_REG_RCX, data)
+        cpu.reg_write(reg.UC_X86_REG_RDX, data + 16)
+        cpu.reg_write(reg.UC_X86_REG_R8, data + 32)
+        cpu.reg_write(reg.UC_X86_REG_R9, data + 48)
+        call("fused")
+        assert cpu.reg_read(reg.UC_X86_REG_RAX) == data
+        assert cpu.mem_read(data, 16) == expected.to_bytes(16, "little")
+
+    two, sign = 16384 << 112, 1 << 127
+    largest = (32767 << 112) - 1
+    fused(one, two, one, two + (1 << 111))
+    # (1 + 2^-112) * (1 - 2^-112) - 1 must retain the exact residual.
+    # A separate multiply rounds the product to one and loses it.
+    fused(one + 1, one - 2, one | sign, sign | ((16383 - 224) << 112))
+    fused(largest, two, largest | sign, largest)
+    fused(sign, one, sign, sign)
+    fused(1, two, 1, 3)
+    print("MinGW PE64 f128 arithmetic, conversion and fused multiply-add passed 23 cases")
 
 
 TARGET = "x86_64-pc-windows-gnu"
@@ -109,7 +129,10 @@ debug=0
 incremental=false
 """
 SOURCE = """#![no_std]
-#![feature(f128)]
+#![feature(f128, core_intrinsics)]
+#![allow(internal_features)]
+#[panic_handler]
+fn abort(_: &core::panic::PanicInfo) -> ! { loop {} }
 #[unsafe(no_mangle)]
 pub extern "C" fn evaluate(x: f128, y: f128, z: f64) -> f128 {
     let sum = (x + y) * z as f128;
@@ -117,6 +140,10 @@ pub extern "C" fn evaluate(x: f128, y: f128, z: f64) -> f128 {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn narrow(x: f128) -> f64 { x as f64 }
+#[unsafe(no_mangle)]
+pub extern "C" fn fused(x: f128, y: f128, z: f128) -> f128 {
+    core::intrinsics::fma(x, y, z)
+}
 """
 
 
@@ -133,10 +160,7 @@ def build(compiler, plugin, directory):
     env = dict(os.environ, RUSTC=str(compiler), RUSTC_BOOTSTRAP="1",
                CARGO_TARGET_DIR=str(directory / "target"),
                CARGO_ENCODED_RUSTFLAGS=f"-Zcodegen-backend={plugin}")
-    # Unoptimized compiler-builtins may instantiate fma fallback bodies
-    # referencing upstream core monomorphizations, which rustc rejects.
     subprocess.run(["cargo", "build", "--offline", "--target", TARGET,
-                    "--config", "profile.dev.package.compiler_builtins.opt-level=3",
                     "-Zbuild-std=core,compiler_builtins", "-Zbuild-std-features=compiler-builtins-mem"],
                    cwd=directory, env=env, check=True)
     target = directory / "target" / TARGET / "debug"
@@ -147,7 +171,7 @@ def build(compiler, plugin, directory):
 
     exe = directory / "probe.exe"
     subprocess.run(["x86_64-w64-mingw32-ld", "--gc-sections", "--image-base", "0x400000",
-                    "--entry", "evaluate", "-u", "narrow", rlib("quad"), "--start-group",
+                    "--entry", "evaluate", "-u", "narrow", "-u", "fused", rlib("quad"), "--start-group",
                     rlib("core"), rlib("compiler_builtins"), "--end-group", "-o", exe],
                    cwd=directory, check=True)
     main(exe)

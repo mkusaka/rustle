@@ -1,7 +1,11 @@
-ampere1c fujitsu-monaka olympus rigel: aes bf16 crc dotprod faminmax fcma fhm fp16 fp8 frintts i8mm jsconv lse lut neon rdm sha2 sha3
-apple-a15 apple-a16 apple-a17 apple-m4 apple-m5 gb10 grace hip12 oryon-1 apple-m2 apple-m3: aes bf16 crc dotprod fcma fhm fp16 frintts i8mm jsconv lse neon rdm sha2 sha3
-neoverse-512tvb neoverse-v1: aes bf16 crc dotprod fcma fhm fp16 i8mm jsconv lse neon rdm sha2 sha3
-ampere1 ampere1a ampere1b: aes bf16 crc dotprod fcma fp16 frintts i8mm jsconv lse neon rdm sha2 sha3
+ampere1c olympus rigel: aes bf16 crc dotprod faminmax fcma fhm fp16 fp8 frintts i8mm jsconv lse lut mte neon rand rdm sha2 sha3
+fujitsu-monaka: aes bf16 crc dotprod faminmax fcma fhm fp16 fp8 frintts i8mm jsconv lse lut neon rand rdm sha2 sha3
+apple-m5 gb10 grace: aes bf16 crc dotprod fcma fhm fp16 frintts i8mm jsconv lse mte neon rdm sha2 sha3
+hip12 oryon-1: aes bf16 crc dotprod fcma fhm fp16 frintts i8mm jsconv lse neon rand rdm sha2 sha3
+apple-a15 apple-a16 apple-a17 apple-m4 apple-m2 apple-m3: aes bf16 crc dotprod fcma fhm fp16 frintts i8mm jsconv lse neon rdm sha2 sha3
+neoverse-512tvb neoverse-v1: aes bf16 crc dotprod fcma fhm fp16 i8mm jsconv lse neon rand rdm sha2 sha3
+ampere1a ampere1b: aes bf16 crc dotprod fcma fp16 frintts i8mm jsconv lse mte neon rand rdm sha2 sha3
+ampere1: aes bf16 crc dotprod fcma fp16 frintts i8mm jsconv lse neon rand rdm sha2 sha3
 apple-a14 apple-m1: aes crc dotprod fcma fhm fp16 frintts jsconv lse neon rdm sha2 sha3
 tsv110: aes crc dotprod fcma fhm fp16 jsconv lse neon rdm sha2
 apple-a13: aes crc dotprod fcma fhm fp16 jsconv lse neon rdm sha2 sha3
@@ -15,6 +19,7 @@ thunderx2t99: aes crc lse neon rdm sha2
 apple-a10 falkor: aes crc neon rdm sha2
 cortex-a34 cortex-a35 cortex-a53 cortex-a57 cortex-a72 cortex-a73 exynos-m3 kryo thunderx thunderxt81 thunderxt83 thunderxt88: aes crc neon sha2
 apple-a7: aes neon sha2
-c1-nano c1-premium c1-pro c1-ultra cortex-a320 cortex-a510 cortex-a520 cortex-a520ae cortex-a710 cortex-a715 cortex-a720 cortex-a720ae cortex-a725 cortex-x2 cortex-x3 cortex-x4 cortex-x925 neoverse-n2 neoverse-n3 neoverse-v2 neoverse-v3 neoverse-v3ae: bf16 crc dotprod fcma fhm fp16 frintts i8mm jsconv lse neon rdm
+neoverse-n3 neoverse-v2 neoverse-v3 neoverse-v3ae: bf16 crc dotprod fcma fhm fp16 frintts i8mm jsconv lse mte neon rand rdm
+c1-nano c1-premium c1-pro c1-ultra cortex-a320 cortex-a510 cortex-a520 cortex-a520ae cortex-a710 cortex-a715 cortex-a720 cortex-a720ae cortex-a725 cortex-x2 cortex-x3 cortex-x4 cortex-x925 neoverse-n2: bf16 crc dotprod fcma fhm fp16 frintts i8mm jsconv lse mte neon rdm
 cortex-r82 cortex-r82ae: crc dotprod fcma fhm fp16 jsconv lse neon rdm
 generic: neon

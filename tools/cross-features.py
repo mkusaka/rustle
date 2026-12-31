@@ -70,7 +70,7 @@ const RUSTLE_AARCH64_FLAGS: &[(&str, &str)] = &[
 
 const RUSTLE_AARCH64_INTRINSICS: &[&str] = &[
     "neon", "aes", "sha2", "sha3", "crc", "rdm",
-    "fcma", "fhm", "frintts", "jsconv", "faminmax", "bf16", "lut", "fp8",
+    "fcma", "fhm", "frintts", "jsconv", "faminmax", "bf16", "lut", "fp8", "rand", "mte",
 ];
 
 fn rustle_outline_runtime(sess: &EarlySession) -> bool {
@@ -78,6 +78,7 @@ fn rustle_outline_runtime(sess: &EarlySession) -> bool {
         "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl"
         | "aarch64-linux-android" | "aarch64-oe-linux-gnu" | "aarch64-unknown-fuchsia"
         | "aarch64-unknown-freebsd" | "aarch64-unknown-openbsd"
+        | "aarch64_be-unknown-linux-gnu" | "aarch64_be-unknown-linux-musl"
         | "aarch64-pc-windows-gnullvm" | "aarch64-pc-windows-msvc")
 }
 
@@ -208,7 +209,81 @@ cases = "        " + "\n        | ".join(names) + """ => {
         }
 
 """
-arm.write_text(text.replace(anchor, cases + anchor))
+cases += """        "llvm.aarch64.rndr" | "llvm.aarch64.rndrrs" => {
+            if !args.is_empty() {
+                bug_on_incorrect_arg_count(intrinsic);
+            }
+            // Read the condition flags before any other generated code can
+            // change them. Z=1 signals failure and the value is then zero.
+            let read = if intrinsic == "llvm.aarch64.rndr" { 0xd53b_2400 } else { 0xd53b_2420 };
+            let values = rustle_arm_system_leaf(fx, &[read, 0x1a9f_17e1], &[], 2); // cset w1, eq
+            let bits = ret.place_field(fx, FieldIdx::from_usize(0));
+            let status = ret.place_field(fx, FieldIdx::from_usize(1));
+            bits.write_cvalue(fx, CValue::by_val(values[0], bits.layout()));
+            let failed = fx.bcx.ins().ireduce(types::I8, values[1]);
+            status.write_cvalue(fx, CValue::by_val(failed, status.layout()));
+        }
+        "llvm.aarch64.irg" | "llvm.aarch64.gmi" | "llvm.aarch64.addg"
+        | "llvm.aarch64.subp" | "llvm.aarch64.ldg" | "llvm.aarch64.stg"
+            if fx.pointer_type == types::I64 =>
+        {
+            if args.len() != 2 {
+                bug_on_incorrect_arg_count(intrinsic);
+            }
+            let first = codegen_operand(fx, &args[0].node).load_scalar(fx);
+            let mut inputs = vec![first];
+            let word = if intrinsic == "llvm.aarch64.addg" {
+                let offset = args[1].node.constant()
+                    .and_then(|c| crate::constant::eval_mir_constant(fx, c).0.try_to_scalar_int())
+                    .map(|s| s.to_uint(s.size()));
+                let Some(offset @ 0..=15) = offset else {
+                    fx.tcx.dcx().span_fatal(args[1].span, "AArch64 ADDG requires a constant tag offset in 0..=15");
+                };
+                0x9180_0000 | ((offset as u32) << 10) // addg x0, x0, #0, #offset
+            } else {
+                inputs.push(codegen_operand(fx, &args[1].node).load_scalar(fx));
+                match intrinsic {
+                    "llvm.aarch64.irg"  => 0x9ac1_1000, // irg x0, x0, x1
+                    "llvm.aarch64.gmi"  => 0x9ac1_1400, // gmi x0, x0, x1
+                    "llvm.aarch64.subp" => 0x9ac1_0000, // subp x0, x0, x1
+                    "llvm.aarch64.ldg"  => 0xd960_0020, // ldg x0, [x1]
+                    "llvm.aarch64.stg"  => 0xd920_0820, // stg x0, [x1]
+                    _ => unreachable!(),
+                }
+            };
+            let returns = usize::from(intrinsic != "llvm.aarch64.stg");
+            let values = rustle_arm_system_leaf(fx, &[word], &inputs, returns);
+            if returns != 0 {
+                ret.write_cvalue(fx, CValue::by_val(values[0], ret.layout()));
+            }
+        }
+"""
+arm.write_text(text.replace(anchor, cases + anchor) + """
+// Execute the hardware operation even if the result is discarded. The
+// AArch64 calling convention supplies the inputs and results in x0/x1.
+fn rustle_arm_system_leaf(
+    fx: &mut FunctionCx<'_, '_, '_>,
+    words: &[u32],
+    args: &[Value],
+    outputs: usize,
+) -> Vec<Value> {
+    let sig = Signature {
+        params: vec![AbiParam::new(types::I64); args.len()],
+        returns: vec![AbiParam::new(types::I64); outputs],
+        call_conv: fx.target_config.default_call_conv,
+    };
+    let mut bytes = 0xd503_245f_u32.to_le_bytes().to_vec(); // bti c
+    for word in words {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    bytes.extend_from_slice(&0xd65f_03c0_u32.to_le_bytes()); // ret
+    let id = fx.module.declare_anonymous_function(&sig).unwrap();
+    fx.module.define_function_bytes(id, 4, &bytes, &[]).unwrap();
+    let callee = fx.module.declare_func_in_func(id, fx.bcx.func);
+    let call = fx.bcx.ins().call(callee, args);
+    fx.bcx.inst_results(call).to_vec()
+}
+""")
 
 text = arm.read_text()
 start = text.index('        /*\n        _ if intrinsic.starts_with("llvm.aarch64.neon.sshl.v")')
@@ -704,10 +779,15 @@ cases = """        _ if intrinsic.starts_with("llvm.aarch64.neon.")
             let index = single.then(|| codegen_operand(fx, &args[n].node).load_scalar(fx));
             // Read all operands before writing any result. In particular an
             // in-place deinterleave can overlap later source addresses.
+            // The address operand may be less aligned than an element.
+            // Route all external transfers through the same strict-alignment
+            // checks used for scalar fields, without changing lane order.
+            let memory = Pointer::new(ptr);
             let mut pending = Vec::new();
             for j in 0..n {
                 let scalar = if replicate || (single && load) {
-                    Some(fx.bcx.ins().load(clif, MemFlagsData::new(), ptr, (j as u64 * width) as i32))
+                    Some(memory.offset_i64(fx, (j as u64 * width) as i64)
+                        .load(fx, clif, MemFlagsData::new()))
                 } else { None };
                 if let Some(idx) = index {
                     let mut chosen = None;
@@ -730,7 +810,8 @@ cases = """        _ if intrinsic.starts_with("llvm.aarch64.neon.")
                     let slot = if sequential { j as u64 * lanes + i } else { i * n as u64 + j as u64 };
                     let offset = (slot * width) as i32;
                     let val = if load {
-                        scalar.unwrap_or_else(|| fx.bcx.ins().load(clif, MemFlagsData::new(), ptr, offset))
+                        scalar.unwrap_or_else(|| memory.offset_i64(fx, i64::from(offset))
+                            .load(fx, clif, MemFlagsData::new()))
                     } else {
                         vectors[j].value_typed_lane(fx, raw, i).load_scalar(fx)
                     };
@@ -742,7 +823,7 @@ cases = """        _ if intrinsic.starts_with("llvm.aarch64.neon.")
                     let field = ret.place_field(fx, FieldIdx::from_usize(j));
                     field.place_typed_lane(fx, raw, i).write_cvalue(fx, CValue::by_val(val, layout));
                 } else {
-                    fx.bcx.ins().store(MemFlagsData::new(), val, ptr, offset);
+                    memory.offset_i64(fx, i64::from(offset)).store(fx, val, MemFlagsData::new());
                 }
             }
         }
@@ -961,3 +1042,93 @@ for count, mapping in [*instructions.items(), (1, fixed), *lookup.items()]:
         }
 """)
 arm.write_text(text.replace(anchor, "\n".join(arms) + anchor))
+
+# A CLIF memory fence cannot synchronize instruction fetch (ISB) and
+# does not preserve the scope or completion requirements of DMB/DSB.
+text = arm.read_text()
+anchor = """        "llvm.aarch64.isb" => {
+            fx.bcx.ins().fence();
+        }"""
+if text.count(anchor) != 1:
+    raise SystemExit("Unexpected AArch64 barrier dispatcher")
+arm.write_text(text.replace(anchor, """        "llvm.aarch64.dmb" | "llvm.aarch64.dsb" | "llvm.aarch64.isb" | "llvm.aarch64.hint" => {
+            if args.len() != 1 {
+                bug_on_incorrect_arg_count(intrinsic);
+            }
+            let imm = args[0].node.constant()
+                .and_then(|c| crate::constant::eval_mir_constant(fx, c).0.try_to_scalar_int())
+                .map(|v| v.to_uint(v.size()));
+            let word = match (intrinsic, imm) {
+                ("llvm.aarch64.isb", Some(15)) => 0xd503_3fdf,
+                ("llvm.aarch64.dmb" | "llvm.aarch64.dsb", Some(scope @ 1..=15))
+                    if scope & 3 != 0 =>
+                {
+                    let base = if intrinsic == "llvm.aarch64.dmb" { 0xd503_30bf } else { 0xd503_309f };
+                    base | ((scope as u32) << 8)
+                }
+                // Only the six stdarch hints are safe in a private leaf.
+                // Other HINT encodings can change the link register.
+                ("llvm.aarch64.hint", Some(op @ 0..=5)) => 0xd503_201f | ((op as u32) << 5),
+                _ => fx.tcx.dcx().span_fatal(args[0].span, format!("unsupported immediate for {intrinsic}")),
+            };
+            let _ = rustle_arm_system_leaf(fx, &[word], &[], 0);
+        }"""))
+
+# These SVE instructions use only scalar registers. Do not enable SVE in
+# target_feature cfg or accept any scalable-vector signatures here.
+scalar_counts = {}
+for size, suffix in enumerate("bhwd"):
+    scalar_counts["cnt" + suffix] = 0x0420e000 | (size << 22)
+    for op, bits in (("sqinc", 0), ("uqinc", 0x400), ("sqdec", 0x800), ("uqdec", 0xc00)):
+        for width, wide in (("n32", 0), ("n64", 1 << 20)):
+            scalar_counts[op + suffix + "." + width] = 0x0420f000 | (size << 22) | wide | bits
+names = " | ".join(f'"llvm.aarch64.sve.{name}"' for name in scalar_counts)
+codes = "\n".join(f'                "llvm.aarch64.sve.{name}" => 0x{word:08x}u32,'
+                  for name, word in scalar_counts.items())
+text = arm.read_text()
+anchor = '        "llvm.aarch64.dmb" | "llvm.aarch64.dsb"'
+if text.count(anchor) != 1:
+    raise SystemExit("Unexpected AArch64 scalar SVE dispatcher")
+arm.write_text(text.replace(anchor, """        "llvm.aarch64.sve.setffr" => {
+            if !args.is_empty() {
+                bug_on_incorrect_arg_count(intrinsic);
+            }
+            // SETFFR writes the first-fault register and has no vector operands.
+            let _ = rustle_arm_system_leaf(fx, &[0x252c_9000], &[], 0);
+        }
+        NAMES => {
+            let mut word = match intrinsic {
+CODES
+                _ => unreachable!(),
+            };
+            let count = intrinsic.starts_with("llvm.aarch64.sve.cnt");
+            if args.len() != if count { 1 } else { 3 } {
+                bug_on_incorrect_arg_count(intrinsic);
+            }
+            let index = usize::from(!count);
+            let pattern = args[index].node.constant()
+                .and_then(|c| crate::constant::eval_mir_constant(fx, c).0.try_to_scalar_int())
+                .map(|v| v.to_uint(v.size()));
+            let Some(pattern @ (0..=13 | 29..=31)) = pattern else {
+                fx.tcx.dcx().span_fatal(args[index].span, "expected a constant SVE count pattern");
+            };
+            word |= (pattern as u32) << 5;
+            let mut operands = Vec::new();
+            let narrow = intrinsic.ends_with(".n32");
+            if !count {
+                let factor = args[2].node.constant()
+                    .and_then(|c| crate::constant::eval_mir_constant(fx, c).0.try_to_scalar_int())
+                    .map(|v| v.to_uint(v.size()));
+                let Some(factor @ 1..=16) = factor else {
+                    fx.tcx.dcx().span_fatal(args[2].span, "expected a constant SVE multiplier in 1..=16");
+                };
+                word |= ((factor - 1) as u32) << 16;
+                let value = codegen_operand(fx, &args[0].node).load_scalar(fx);
+                // The n32 encoding reads W0 and ignores the upper bits.
+                operands.push(if narrow { fx.bcx.ins().uextend(types::I64, value) } else { value });
+            }
+            let value = rustle_arm_system_leaf(fx, &[word], &operands, 1)[0];
+            let value = if narrow { fx.bcx.ins().ireduce(types::I32, value) } else { value };
+            ret.write_cvalue(fx, CValue::by_val(value, ret.layout()));
+        }
+""".replace("NAMES", names).replace("CODES", codes) + anchor))

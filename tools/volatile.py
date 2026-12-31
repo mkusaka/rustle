@@ -4,6 +4,26 @@ import sys
 
 path = Path(sys.argv[1]) / "src/intrinsics/mod.rs"
 src = path.read_text()
+# raw_eq (non-power-of-two arrays) and compare_bytes both use memcmp.
+# In compiler-builtins the symbol may resolve to the caller itself.
+call = 'let cmp = fx.lib_call("memcmp", params, returns, args)[0];'
+if src.count(call) != 2:
+    raise SystemExit("Unexpected raw_eq or compare_bytes lowering")
+for indent in (16, 12):
+    pad = " " * indent
+    anchor = "\n" + pad + call
+    if src.count(anchor) != 1:
+        raise SystemExit("Unexpected memcmp call indentation")
+    src = src.replace(anchor, f"""
+{pad}let cmp = if fx.pointer_type == types::I64
+{pad}    && matches!(fx.tcx.sess.target.arch, rustc_target::spec::Arch::AArch64 | rustc_target::spec::Arch::RiscV64)
+{pad}    && fx.tcx.is_compiler_builtins(LOCAL_CRATE)
+{pad}{{
+{pad}    rustle_builtin_compare(fx, args)
+{pad}}} else {{
+{pad}    fx.lib_call("memcmp", params, returns, args)[0]
+{pad}}};""")
+
 anchor = "        sym::volatile_copy_memory | sym::volatile_copy_nonoverlapping_memory => {"
 if src.count(anchor) != 1 or "Rustle volatile" in src:
     raise SystemExit("Unexpected volatile lowering, check compiler revision")

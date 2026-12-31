@@ -24,12 +24,17 @@ def execute(path, lse, *, load=None, shadow=False):
     cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
     cpu.ctl_set_cpu_model(reg.UC_CPU_ARM64_MAX if lse else reg.UC_CPU_ARM64_A53)
     cpu.mem_map(0x10000, 0x800000)
-    with path.open("rb") as file:
-        image = ELFFile(file)
-        for segment in image.iter_segments():
-            if segment["p_type"] == "PT_LOAD":
-                cpu.mem_write(segment["p_vaddr"], segment.data())
-        symbols = {sym.name: sym["st_value"] for sym in image.get_section_by_name(".symtab").iter_symbols()}
+    if path is None:
+        # A COFF runtime loader supplies both the callers and helpers.
+        assert load is not None
+        symbols = {}
+    else:
+        with path.open("rb") as file:
+            image = ELFFile(file)
+            for segment in image.iter_segments():
+                if segment["p_type"] == "PT_LOAD":
+                    cpu.mem_write(segment["p_vaddr"], segment.data())
+            symbols = {sym.name: sym["st_value"] for sym in image.get_section_by_name(".symtab").iter_symbols()}
     if load is not None:
         load(cpu, symbols)
     end, data, stack = 0x20000, 0x30000, 0x50000

@@ -7,7 +7,7 @@ import sys
 
 ARM_SETTINGS = {"dotprod", "fp16", "i8mm", "lse"}
 ARM_INTRINSICS = {"aes", "bf16", "crc", "faminmax", "fcma", "fhm", "fp8",
-                  "frintts", "jsconv", "lut", "neon", "rdm", "sha2", "sha3"}
+                  "frintts", "jsconv", "lut", "mte", "neon", "rand", "rdm", "sha2", "sha3"}
 RV_SETTINGS = {"c", "zba", "zbb", "zbc", "zbkb", "zbs", "zca", "zcb",
                "zfa", "zfh", "zfhmin", "zicond"}
 

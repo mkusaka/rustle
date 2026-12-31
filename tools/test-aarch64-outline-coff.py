@@ -1,9 +1,9 @@
 """Check ARM64 Windows helper registers and post-RMW barriers in COFF code."""
+import argparse
 from pathlib import Path
 import runpy
 import struct
 import subprocess
-import sys
 import tempfile
 
 from unicorn import UC_HOOK_CODE
@@ -55,16 +55,27 @@ def load_coff(cpu, runtime, obj, suffix, fence, events):
         cpu.hook_add(UC_HOOK_CODE, record, "dmb ish", begin=pc, end=pc)
 
 
-def main(compiler, plugin, directory):
-    syslib = subprocess.check_output([compiler, "--target=aarch64-unknown-linux-gnu",
-                                      "--print=target-libdir"], text=True).strip()
-    archive, = Path(syslib).glob("libcompiler_builtins-*.rlib")
-    runtime, obj = directory / "runtime", directory / "probe.o"
-    retain = [flag for suffix in sorted({suffix for _, suffix in ORDERS})
-              for stem in ("cas16", "ldadd8") for flag in ("-u", f"__aarch64_{stem}_{suffix}")]
-    subprocess.run(["aarch64-linux-gnu-ld", "-static", "--gc-sections", "-e", "__rust_enable_lse",
-                    *retain, archive, "-o", runtime], check=True, timeout=60)
-    for target in ("aarch64-pc-windows-gnullvm", "aarch64-pc-windows-msvc"):
+TARGETS = ("aarch64-pc-windows-gnullvm", "aarch64-pc-windows-msvc")
+
+
+def main(compiler, plugin, directory, target=None, builtins=None):
+    names = [f"__aarch64_{stem}_{suffix}" for suffix in sorted({suffix for _, suffix in ORDERS})
+             for stem in ("cas16", "ldadd8")]
+    obj = directory / "probe.o"
+    if builtins:
+        loader = runpy.run_path(str(Path(__file__).with_name("aarch64_coff_runtime.py")))
+        subprocess.run(["ar", "x", builtins], cwd=directory, check=True, timeout=60)
+        library = loader["Runtime"](directory.glob("*.o"), [*names, "__rust_enable_lse"])
+        runtime = None
+    else:
+        syslib = subprocess.check_output([compiler, "--target=aarch64-unknown-linux-gnu",
+                                          "--print=target-libdir"], text=True).strip()
+        archive, = Path(syslib).glob("libcompiler_builtins-*.rlib")
+        runtime = directory / "runtime"
+        retain = [arg for name in names for arg in ("-u", name)]
+        subprocess.run(["aarch64-linux-gnu-ld", "-static", "--gc-sections", "-e", "__rust_enable_lse",
+                        *retain, archive, "-o", runtime], check=True, timeout=60)
+    for target in ((target,) if target else TARGETS):
         for engine in ("llvm", plugin):
             for order, suffix in ORDERS:
                 source = elf["SOURCE"].replace(b"Ordering::SeqCst},{Ordering::SeqCst",
@@ -75,9 +86,17 @@ def main(compiler, plugin, directory):
                                 "--emit=obj", "-o", obj, "-"], input=source, check=True, timeout=60)
                 fence = target.endswith("msvc") and order == "SeqCst"
                 for lse in (False, True):
-                    events = []
-                    elf["execute"](runtime, lse, load=lambda cpu, symbols:
-                                   load_coff(cpu, symbols, obj, suffix, fence, events))
+                    events, executed = [], []
+
+                    def load(cpu, symbols):
+                        if builtins:
+                            library.load(cpu, symbols, executed)
+                        load_coff(cpu, symbols, obj, suffix, fence, events)
+
+                    elf["execute"](runtime, lse, load=load)
+                    if builtins:
+                        wanted = ["ldadd", "casp", "casp", "casp"] if lse else []
+                        assert executed == wanted, (target, order, lse, executed)
                     # One add, then CAS success and two failures. A barrier
                     # before the call or only on success would be incorrect.
                     tail = ["dmb ish"] if fence else []
@@ -88,5 +107,14 @@ def main(compiler, plugin, directory):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("compiler", type=Path)
+    parser.add_argument("plugin", type=Path)
+    parser.add_argument("--target", choices=TARGETS)
+    parser.add_argument("--builtins", type=Path, help="A compiler_builtins archive for the selected Windows target")
+    args = parser.parse_args()
+    if args.builtins and not args.target:
+        parser.error("--builtins requires --target")
     with tempfile.TemporaryDirectory() as tmp:
-        main(Path(sys.argv[1]).resolve(strict=True), sys.argv[2], Path(tmp))
+        main(args.compiler.resolve(strict=True), str(args.plugin.resolve(strict=True)),
+             Path(tmp), args.target, args.builtins.resolve(strict=True) if args.builtins else None)

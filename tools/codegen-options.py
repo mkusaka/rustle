@@ -41,7 +41,8 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
             let dwarf = cg.dwarf_version.or(z.dwarf_version).unwrap_or(sess.target.default_dwarf_version);
             let triple = sess.opts.target_triple.to_string();
             if !(2..=5).contains(&dwarf)
-                || !(triple == "x86_64-unknown-linux-gnu" || rustle_linux_arm64(&triple) || rustle_linux_rv64(&triple))
+                || !(triple == "x86_64-unknown-linux-gnu" || rustle_linux_arm64(&triple)
+                    || rustle_linux_rv64(&triple) || crate::toolchain::rustle_bare_binutils(&triple))
             {
                 sess.dcx().fatal("Cranelift needs DWARF 2 through 5. Use -Csplit-debuginfo=off");
             }

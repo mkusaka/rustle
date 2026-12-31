@@ -285,7 +285,7 @@ def quad_call(arm, name, a, b, expected, boolean):
 
 
 def fixture(arm, with_math, with_transcendentals=True):
-    source = "#![feature(f16, f128, intrinsics)]\n" + BASE
+    source = "#![feature(f16, f128, intrinsics, link_llvm_intrinsics, auto_traits, repr_simd, simd_ffi)]\n" + BASE
     source += """
 #[lang = "legacy_receiver"] pub trait LegacyReceiver {}
 impl<T: PointeeSized> LegacyReceiver for &T {}
@@ -323,6 +323,9 @@ impl Copy for f64 {}
     if with_math:
         source += """
 #[rustc_intrinsic] fn sqrt<T>(x: T) -> T;
+#[lang="freeze"] pub unsafe auto trait Freeze {}
+#[lang="destruct"] pub trait Destruct {}
+#[rustc_intrinsic] pub const unsafe fn simd_extract<T, U>(x: T, idx: u32) -> U;
 #[rustc_intrinsic] fn powi<T>(x: T, n: i32) -> T;
 #[rustc_intrinsic] fn fma<T>(x: T, y: T, z: T) -> T;
 #[rustc_intrinsic] fn fmuladd<T>(x: T, y: T, z: T) -> T;
@@ -402,6 +405,38 @@ pub extern "C" fn probe_rem_{ty}(x: {ty}, y: {ty}) -> {ty} {{ x % y }}
 pub extern "C" fn probe_{name}_{ty}(x: {ty}, y: {ty}) -> {ty} {{ {expr} }}
 """
                     check(name, x, y, expected)
+            # Direct declarations use the intrinsic ABI. The wrapper's
+            # external signature remains scalar, even for two-lane calls.
+            source += f"#[repr(simd)] struct V{ty}([{ty}; 2]);\n"
+            for op, arity, a, b, answer in (
+                ("sqrt", 1, 2.25, 0.0, 1.5), ("floor", 1, -2.5, 0.0, -3.0),
+                ("ceil", 1, -2.5, 0.0, -2.0), ("trunc", 1, -2.5, 0.0, -2.0),
+                ("round", 1, -2.5, 0.0, -3.0), ("roundeven", 1, -2.5, 0.0, -2.0),
+                ("minimum", 2, 0.0, -0.0, -0.0), ("maximum", 2, -0.0, 0.0, 0.0),
+                ("minnum", 2, math.nan, 3.0, 3.0), ("maxnum", 2, 3.0, math.nan, 3.0),
+                ("minimumnum", 2, 3.0, -2.0, -2.0), ("maximumnum", 2, 3.0, -2.0, 3.0),
+                ("fma", 3, 6.0, 2.0, 13.0), ("fmuladd", 3, 6.0, 2.0, 13.0),
+            ):
+                for vector in (False, True):
+                    suffix = ("v2" if vector else "") + ty
+                    value = ("V" if vector else "") + ty
+                    name = ("vector_" if vector else "scalar_") + op
+                    params = ", ".join(f"{p}: {value}" for p in "xyz"[:arity])
+                    operands = ["x", "y", "1.0"][:arity]
+                    if vector:
+                        operands = [f"{value}([0.0, {v}])" for v in operands]
+                    expr = f"direct_{name}_{ty}({', '.join(operands)})"
+                    if vector:
+                        expr = f"simd_extract({expr}, 1)"
+                    source += f"""
+unsafe extern "llvm-intrinsic" {{
+    #[link_name = "llvm.{op}.{suffix}"]
+    fn direct_{name}_{ty}({params}) -> {value};
+}}
+#[unsafe(no_mangle)]
+pub extern "C" fn probe_{name}_{ty}(x: {ty}, y: {ty}) -> {ty} {{ unsafe {{ {expr} }} }}
+"""
+                    check(name, a, b, answer)
             # Retain signed exponent bits in a freestanding no_core crate
             # without requiring Neg for i32.
             for suffix, x, n, expected in (

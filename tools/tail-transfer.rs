@@ -139,7 +139,9 @@ fn rustle_tail_transfer<'tcx>(
     let ordinary = fn_abi.conv != CanonAbi::RustTail;
     let mut unused = 0;
     let triple = fx.tcx.sess.opts.target_triple.to_string();
-    let sibling = ordinary && (crate::rustle_linux_arm64(&triple) || crate::rustle_linux_rv64(&triple));
+    let sibling = ordinary && (crate::rustle_linux_arm64(&triple)
+        || crate::rustle_linux_rv64(&triple)
+        || crate::toolchain::rustle_bare_binutils(&triple));
     if sibling {
         // SystemV preserves the caller's incoming argument area. CLIF Tail
         // instead pops it on a normal return and reserves x0/x1 on AArch64.

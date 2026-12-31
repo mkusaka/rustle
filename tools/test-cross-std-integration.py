@@ -56,7 +56,8 @@ echo "Both std process tests passed with {engines.replace(' ', ' and ')}"
     script.chmod(0o755)
 
 
-def run(compiler, plugin, arch, root, suites, build_std, stress, stage=None, rustle_only=False):
+def run(compiler, plugin, arch, root, suites, build_std, stress, stage=None, rustle_only=False,
+        include_ignored=False):
     target = TARGETS[arch]
     query = [compiler, f"-Zcodegen-backend={plugin}", "--print", "sysroot"]
     sysroot = Path(subprocess.check_output(query, text=True, env=dict(os.environ, RUSTC_BOOTSTRAP="1")).strip())
@@ -113,6 +114,8 @@ exec "$compiler" "-Zcodegen-backend=$RUSTLE_TEST_BACKEND" "$@"
         # read guards. Keep the other 339 synchronization cases enabled.
         exclude = name == "sync" and not stress
         filters = ["--exact", "--skip", "rwlock::test_rwlock_max_readers"] if exclude else []
+        if include_ignored:
+            filters.append("--include-ignored")
         skipped += int(exclude)
         for label, engine in engines:
             flags = [f"-Clinker={linker}",
@@ -149,7 +152,7 @@ exec "$compiler" "-Zcodegen-backend=$RUSTLE_TEST_BACKEND" "$@"
                                 result.stdout, re.M)
             expected = [(str(sum(s == "ok" for _, s in rows)), str(sum(s == "ignored" for _, s in rows)), str(int(exclude)))]
             ignored_names = [test for test, status in rows if status == "ignored"]
-            allowed = ["oneshot::recv_timeout_before_send"] if name == "sync" else []
+            allowed = ["oneshot::recv_timeout_before_send"] if name == "sync" and not include_ignored else []
             if (len(rows) + int(exclude) != suites[name] or counts != expected
                     or ignored_names != allowed
                     or len({test for test, _ in rows}) != len(rows)):
@@ -182,11 +185,12 @@ if __name__ == "__main__":
     parser.add_argument("--suite", action="append", choices=[*SUITES, "run-time-detect"])
     parser.add_argument("--build-std", action="store_true", help="rebuild std with each backend")
     parser.add_argument("--rustle-only", action="store_true", help="use Rustle for host and target without a control")
+    parser.add_argument("--include-ignored", action="store_true", help="also require the timing-sensitive oneshot test")
     parser.add_argument("--stress", action="store_true", help="include all 1,073,741,822 read-lock acquisitions")
     parser.add_argument("--stage-process", type=Path, metavar="DIR",
                         help="prepare the two process tests for a native host or full-system guest")
     args = parser.parse_args()
-    if args.stage_process and (args.suite or args.stress):
+    if args.stage_process and (args.suite or args.stress or args.include_ignored):
         parser.error("--stage-process selects only the process tests")
     suites = dict(SUITES)
     if args.arch in ("aarch64", "x86_64"):
@@ -200,4 +204,4 @@ if __name__ == "__main__":
         suites = PROCESS
     with tempfile.TemporaryDirectory() as tmp:
         run(args.compiler.resolve(strict=True), args.plugin.resolve(strict=True), args.arch, Path(tmp),
-            suites, args.build_std, args.stress, args.stage_process, args.rustle_only)
+            suites, args.build_std, args.stress, args.stage_process, args.rustle_only, args.include_ignored)

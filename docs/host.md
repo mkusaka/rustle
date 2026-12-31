@@ -751,7 +751,10 @@ Repeat `--suite` to narrow the selection, for example
 backend. Add `--stress` to include `rwlock::test_rwlock_max_readers`.
 It acquires 1,073,741,822 read guards on Linux and can take hours under
 QEMU. The runner checks the pinned case count and filters no other test
-in the selected suites.
+in the selected suites. Use `--include-ignored` to require the upstream
+`oneshot::recv_timeout_before_send` case to pass. Upstream ignores it by
+default because a busy machine can delay the sender past its deadline.
+Combine both switches to require all 340 synchronization cases.
 
 Running that case separately against the distributed target libraries
 also matched LLVM on both targets. Including it brings the totals

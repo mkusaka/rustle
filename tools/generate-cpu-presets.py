@@ -27,7 +27,7 @@ def generate(arm=False):
         # Pre-x86-64 CPUs are not valid targets for the staged host.
         if arm:
             mapped = {"neon", "aes", "sha2", "sha3", "crc", "lse", "fp16", "dotprod", "i8mm", "rdm",
-                      "fcma", "fhm", "frintts", "jsconv", "faminmax", "bf16", "lut", "fp8"}
+                      "fcma", "fhm", "frintts", "jsconv", "faminmax", "bf16", "lut", "fp8", "rand", "mte"}
             if "neon" in flags:
                 groups[" ".join(sorted(mapped.intersection(flags)))].append(cpu)
         elif {"sse", "sse2", "x87", "fxsr"} <= set(flags):

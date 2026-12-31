@@ -91,6 +91,7 @@ replace("abi/mod.rs", ".pushsection .text.{body}.entry,", ".pushsection {section
 anchor = "    builder.per_function_section("
 replace(driver, anchor, """    if crate::rustle_named_elf(tcx.sess)
         || crate::rustle_rv64_pad(tcx.sess)
+        || crate::toolchain::rustle_bare_binutils(&tcx.sess.opts.target_triple.to_string())
     {
         builder.per_data_object_section(
             tcx.sess.opts.unstable_opts.function_sections.unwrap_or(default_function_sections),

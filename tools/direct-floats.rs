@@ -78,6 +78,9 @@ fn rustle_direct_float<'tcx>(
             let y = y.unwrap();
             let z = z.load_scalar(fx);
             match fx.bcx.func.dfg.value_type(x) {
+                _ if crate::rustle_scalar_softfloat(fx.tcx.sess) => {
+                    rustle_math_call(fx, "fma", &[x, y, z])
+                }
                 // Use the same double-precision fused operation as Rust
                 // SIMD. A single-precision intermediate can round twice.
                 types::F16 => codegen_f16_f128::fma_f16(fx, x, y, z),
@@ -120,6 +123,26 @@ fn rustle_float_libm(opcode: &str) -> Option<[&'static str; 3]> {
     })
 }
 
+// Use the same compiler-builtins ABI for scalar, vector and direct
+// intrinsics. Keep half and quad at their original widths throughout.
+pub(super) fn rustle_math_call(
+    fx: &mut FunctionCx<'_, '_, '_>,
+    stem: &str,
+    values: &[Value],
+) -> Value {
+    let ty = fx.bcx.func.dfg.value_type(values[0]);
+    let suffix = match ty {
+        types::F16 => "f16",
+        types::F32 => "f",
+        types::F64 => "",
+        types::F128 => "f128",
+        _ => unreachable!(),
+    };
+    let name = format!("{stem}{suffix}");
+    let param = AbiParam::new(ty);
+    fx.lib_call(&name, vec![param; values.len()], vec![param], values)[0]
+}
+
 pub(super) fn rustle_float_lane(
     fx: &mut FunctionCx<'_, '_, '_>,
     opcode: &str,
@@ -127,6 +150,28 @@ pub(super) fn rustle_float_lane(
     y: Option<Value>,
 ) -> Value {
     let ty = fx.bcx.func.dfg.value_type(x);
+    if crate::rustle_scalar_softfloat(fx.tcx.sess) {
+        let round = match opcode {
+            "llvm.trunc" => Some(SoftRound::Trunc),
+            "llvm.floor" => Some(SoftRound::Floor),
+            "llvm.ceil" => Some(SoftRound::Ceil),
+            "llvm.round" => Some(SoftRound::Round),
+            "llvm.roundeven" => Some(SoftRound::TiesEven),
+            "llvm.sqrt" => return rustle_math_call(fx, "sqrt", &[x]),
+            "llvm.minimum" => return rustle_math_call(fx, "fminimum", &[x, y.unwrap()]),
+            "llvm.maximum" => return rustle_math_call(fx, "fmaximum", &[x, y.unwrap()]),
+            "llvm.minnum" | "llvm.minimumnum" => {
+                return rustle_math_call(fx, "fminimum_num", &[x, y.unwrap()]);
+            }
+            "llvm.maxnum" | "llvm.maximumnum" => {
+                return rustle_math_call(fx, "fmaximum_num", &[x, y.unwrap()]);
+            }
+            _ => None,
+        };
+        if let Some(mode) = round {
+            return rustle_soft_round(fx, mode, x);
+        }
+    }
     if opcode == "llvm.canonicalize" {
         // Default IEEE mode preserves every non-NaN representation. Quiet
         // signaling NaNs without losing the sign or payload to a libcall.

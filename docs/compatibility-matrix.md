@@ -339,10 +339,10 @@ For LP64 Linux GNU, Linux musl and NetBSD, the staged backend supports
 aborting AOT code with the default CPU and features. It retains the
 big-endian target for data, relocations and ELF metadata. The processor
 fetches A64 instructions in little-endian order (BE8). The scalar ABI
-accepts integers and pointers up to 64 bits, plus `f32` and `f64`. A
-function can return one such value. Integer and FP arguments use separate
-register banks. Once a bank fills, narrow integers and `f32` values in
-that class occupy the low bits of eight-byte stack slots. The remaining
+accepts integers and pointers up to 64 bits, plus bfloat16, `f32` and
+`f64`. A function can return one such value. Integer and FP arguments use separate
+register banks. Once a bank fills, narrow integers, bfloat16 and `f32`
+values in that class occupy the low bits of eight-byte stack slots. The remaining
 registers in the other bank stay available.
 
 The C ABI also accepts unpacked `#[repr(C)]` structs with contiguous
@@ -369,9 +369,32 @@ plus struct argument and return order across the x7 boundary. It
 includes 3-, 4- and 12-byte structs with partial words.
 It runs at O0 and O3, disabling linker relaxation in the optimized run.
 
-Big-endian Hermit and bare-metal soft-float reject FP and aggregate signatures.
-The targets require strict alignment. Ordinary loads and stores use bytes
-because the lowered IR may have lost the alignment of packed fields.
+[The bfloat16 probe](../tools/test-aarch64-be-bfloat.py) checks all 65,536
+encodings, the widening operation used by core, indirect calls and a ninth
+argument on the stack. It runs at O0 and O3. This is scalar coverage.
+Homogeneous floating-point aggregates remain unsupported on BE8.
+
+The Linux GNU and musl targets use outlined atomics by default for
+1-, 2-, 4- and 8-byte operations. Use `-Ctarget-feature=-outline-atomics`
+for freestanding code without those runtime symbols. Both targets also
+accept explicit `+outline-atomics`. The backend rejects 128-bit atomics.
+Run `python3 tools/test-aarch64-be-outline.py "$root/bin/rustc" "$plugin" "$archive"`
+with a big-endian GNU/Linux `libcompiler_builtins-*.rlib` providing the
+runtime helpers and `__rust_enable_lse`. The probe exercises 96 symbols
+against that same archive under Unicorn on Cortex-A53 and MAX, checks
+inline operation with dispatch disabled and rejects 15 unsupported 128-bit
+intrinsics. This verifies the helper ABI. It does not build a native BE8
+sysroot or test OS startup.
+
+Big-endian Hermit and bare-metal soft-float can carry scalar bfloat16
+bits through FP and integer registers respectively. Both support the
+binary32 widening result. The bare-metal target still rejects binary32
+arguments. Both reject binary64 and aggregate signatures. The probe checks
+the bare-metal object for FP register use in addition to executing it.
+The targets require strict alignment. Loads and stores through ordinary
+pointers use bytes because the lowered IR may have lost the alignment of
+packed fields. A wider stack access requires a direct stack slot address
+and proof that the access is naturally aligned and in bounds.
 The linked probe uses the same register boundary with byte reads and
 writes to the high byte of the 64-bit initializer on those two targets.
 
@@ -974,8 +997,11 @@ the NuttX runtime.
 ### Standalone assembly for ARM64 and RV64
 
 The [bare-metal assembly probe](../tools/probe-bare-asm.py) combines
-inline and global assembly in one `--emit=obj` output. It links that
-object with GNU ld, checks RV64 ELF ABI flags and executes the result
+inline and global assembly with `--emit=obj,asm`. GNU as rebuilds the
+assembly listing. GNU ld links both the original and reassembled
+objects with section garbage collection. The probe checks RV64 ELF
+ABI flags, verifies that the linker kept only the live function
+and mutable static from each tested pair, and executes both programs
 under QEMU. The ten little-endian target triples cover AArch64 and
 AArch64v8-R with both floating-point ABIs, AArch64 NuttX, and RV64GC,
 RV64IMAC and RV64IM where available for bare metal and NuttX. No board
@@ -1090,6 +1116,13 @@ arithmetic, masks, casts, gather and reductions. Its `f16`, `f32` and
 relaxed multiply-add, square root, remainder and five rounding modes.
 These use scalar operations for each lane on soft-float targets.
 
+With a math runtime the scalar probe also checks direct
+`extern "llvm-intrinsic"` declarations for both scalars and two-lane
+vectors of all four float widths. Rustle lowers the 14 operations
+to integer arithmetic or scalar compiler-builtins. These include
+square root, fused multiply-add, rounding and minimum and maximum
+operations with signed zeros and NaNs.
+
 The optional [offline build probe](../tools/probe-softfloat-build-std.py)
 uses Cargo and `rust-src` from the pinned nightly toolchain. It builds
 `core`, `compiler_builtins` and a `no_std` static library in a clean
@@ -1156,6 +1189,27 @@ This selects the candidate without starting the LLVM control. Each run
 checks the target and option inventories against the compiler. Enabling
 a gate on a minimal program does not exercise its semantics.
 
+### Freestanding CLIF link-time optimization
+
+The [freestanding LTO probe](../tools/probe-bare-lto.py) accepts the
+compiler, plugin and a target triple. Use `--all` in place of the
+triple for ten AArch64 and RV64 bare-metal and NuttX targets, including
+hard-float and soft-float ABIs. It checks that the producer archive
+contains native ELF and a
+CLIF summary. With LTO disabled the linked executable retains the
+integer leaf. Thin and fat LTO must report a CLIF import and eliminate
+that leaf while retaining two non-inline functions. Invalid machine
+types, incompatible RV64 floating-point or register ABIs and compressed
+instructions flagged on RV64IM must fail before linking the final executable.
+
+Pass `--lto` to `tools/probe-softfloat-build-std.py` to exercise the
+same link modes against freshly rebuilt core and compiler-builtins,
+including an f64 multiply. The standalone probe uses an f64 NaN
+payload round trip without core. The assembly caller passes the
+payload in the second floating-point argument using the selected ABI,
+with a different first argument to check the return register. Both run freestanding code via QEMU
+and GNU binutils. They do not exercise NuttX services.
+
 ### RV64 link-time optimization and stack protection
 
 `tools/test-riscv64-lto.py` runs the same archive, symbol selection and
@@ -1169,6 +1223,20 @@ helpers on normal exits and direct and indirect C tail transfers.
 It executes the guarded functions with glibc under PIE and static
 linking at optimization levels 0 and 3.
 
+### Bare-metal and NuttX stack protection
+
+On the ten AArch64 and RV64 GNU binutils targets, freestanding programs
+that enable stack protection must supply a global `__stack_chk_guard`
+and a non-returning `__stack_chk_fail`. The platform runtime must
+initialize the guard before entering protected functions.
+
+The [guard probe](../tools/probe-bare-stack-protector.py) uses a test
+runtime with no platform dependencies. It checks ELF imports and
+executes two calls under QEMU. The first call returns normally and
+the second changes the test guard during a callback. The protected
+function must reach the failure handler with `all` and `strong`.
+With `none`, both calls return without using the guard.
+
 ### RV64 packed scalar and aggregate fields
 
 Without the unaligned-scalar-mem feature, RV64 checks the address before
@@ -1180,6 +1248,32 @@ byte coverage across all 64 pairs of offsets modulo eight. Ten field types
 at O0 and O3 on RV64GC GNU, RV64GC musl, RV64IM and RV64IMAC give 5,120
 transfers. These are ordinary packed assignments, separate from volatile
 and atomic accesses.
+
+### ARM64 and RV64 masked transfers
+
+The [masked SIMD probe](../tools/test-cross-masked.py) uses Rust's
+`simd_masked_load` and `simd_masked_store` with `SimdAlign::Unaligned`.
+It checks enabled lanes at every byte offset modulo 16 and places
+disabled lanes on an unmapped page. It also checks results when the
+transfer overlaps the input mask or vector. The strict-alignment path
+checks each active lane separately and leaves disabled lanes untouched.
+Run the probe with a compiler, a plugin and optional `--arch arm64` or
+`--arch riscv64`. It requires the target's GNU and musl Rust core
+libraries, GNU binutils, Unicorn and pyelftools.
+
+### ARM64 and RV64 byte comparisons
+
+The backend uses the same scalar alignment checks for integer loads in
+`raw_eq` as for packed fields. In 64-bit AArch64 and RV64 crates marked
+`#![compiler_builtins]`, both `compare_bytes` and the fallback for
+`raw_eq` use a byte loop. This lets the crate define `memcmp` without
+calling itself. Ordinary crates retain the existing libc fallback.
+
+The [comparison probe](../tools/test-cross-byte-compare.py) links
+freestanding GNU and musl objects without libc. It disables MIR
+optimizations to exercise the intrinsic directly, checks unsigned
+ordering and runs comparisons up to the edge of an unmapped page.
+Pass `--ordinary` to exercise power-of-two loads outside compiler-builtins.
 
 ### RV64 GNU and musl volatile transfers
 
@@ -1217,15 +1311,33 @@ linking against each platform's sysroot or CPU detection on real devices.
 On Fuchsia the probe also verifies the return address on the x18 shadow
 stack at helper entry and restoration of x18 on return.
 
+[The rebuilt runtime probe](../tools/test-aarch64-outline-runtime.py)
+builds `core` and `compiler_builtins` for Linux GNU by default. Pass
+`--target aarch64-unknown-fuchsia` to use Fuchsia's own ELF objects and
+initialize its x18 shadow stack. A freestanding harness links the 100
+helpers with GNU ld and executes both dispatch paths in QEMU user mode.
+This tests Fuchsia code generation without booting Fuchsia. The
+[global assembly probe](../tools/test-aarch64-fuchsia-asm.py) tests
+the default GNU AArch64 assembler and explicit GCC and ld.bfd paths
+for objects and rlibs. These tools assemble and merge object files.
+Final Fuchsia applications still need their platform linker and SDK.
+
 [The Windows COFF probe](../tools/test-aarch64-outline-coff.py) checks
 GNU-LLVM and MSVC with all five memory orderings. For 16-byte CAS the
 expected and replacement words occupy x0 through x3, x4 points at the
 object and x0 and x1 carry the old value back. The MSVC sequentially
 consistent path also requires a barrier after the call. The probe
-relocates COFF callers against GNU/Linux Rust helpers in Unicorn. This
-covers register use and results. The probe checks fence placement on CAS
-success and failure and on fetch-add. Native Windows linking
-and concurrent execution remain separate checks.
+uses GNU/Linux Rust helpers in Unicorn by default. To test the actual
+Windows helpers, pass `--target aarch64-pc-windows-msvc` or
+`--target aarch64-pc-windows-gnullvm` and `--builtins` with the matching
+`libcompiler_builtins-*.rlib`. Build this archive with the pinned compiler
+using `-Zbuild-std=core,compiler_builtins -Zbuild-std-features=compiler-builtins-mem`
+and `--config profile.dev.package.compiler_builtins.opt-level=3`.
+The probe loads the referenced COFF sections, checks register use and
+results, and traces the LSE instructions only on the enabled path.
+Both modes check fence placement on CAS success and failure and on
+fetch-add. Native Windows linking and concurrent execution remain
+separate checks.
 
 The pinned `compiler-builtins` crate includes its AArch64 dispatch module
 when `target_feature="outline-atomics"` is set. Its initial path works on
@@ -1233,6 +1345,16 @@ baseline ARMv8.0. In standard-library builds with Rust builtins and no
 global LSE requirement, the `std` initializer can switch to LSE after
 detecting CPU support. Freestanding links must supply the helper symbols
 or pass `-Ctarget-feature=-outline-atomics`.
+
+### Freestanding split debug information
+
+The [DWARF probe](../tools/probe-bare-dwarf.py) links a freestanding
+executable with GNU ld for each of the ten AArch64 and RV64 bare-metal
+and NuttX targets. It executes the program under QEMU, checks the
+skeleton IDs against the corresponding split units or packed DWP
+index, and verifies the architecture and RV64 ABI of unpacked units.
+Pass `--full` for every combination of DWARF 2 through 5, packed or
+unpacked output, and split or single-object units.
 
 ### RV64 GNU/Linux 128-bit atomic intrinsics
 
@@ -1250,6 +1372,17 @@ explicit runtime, then links and runs at optimization levels 0 and 3.
 It covers loads, stores, strong and weak compare-exchange, eleven
 read-modify-write operations and four threads updating both halves
 of the same counter.
+
+### Freestanding sibling tail calls
+
+Ordinary Rust and C functions can use `become` on the ten AArch64
+and RV64 bare-metal and NuttX targets when their lowered signatures
+and non-variadic calling conventions match. The
+[sibling-call probe](../tools/probe-bare-tail.py) executes direct,
+indirect and floating-point transfers under QEMU. An assembly callee
+checks the incoming stack pointer, return address, eight registers and
+two stack arguments on each of 400,000 calls. The optimized variant
+also enables stack protection with a test guard and failure handler.
 
 ### RV64 calling convention
 
@@ -1289,6 +1422,18 @@ assembly helper. The cases include a large local array and a tail call
 that needs additional stack space for its arguments. The test also
 checks an unused function after linker garbage collection and repeats
 the measurements with patchable entries.
+
+The [bare-metal metadata probe](../tools/probe-bare-metadata.py)
+checks `-Zemit-stack-sizes` across ten AArch64 and RV64 bare-metal and
+NuttX targets. It compares the linked frame size with a stack pointer
+sample under QEMU and checks that linker garbage collection discards
+unused records. GNU readelf decodes the corresponding uncompressed,
+zlib and zstd DWARF. This covers freestanding ELF code, without an OS
+or board runtime.
+Add `--patchable` to check default, custom and explicitly disabled
+patchable entries. The probe verifies public function alignment,
+the number and width of NOPs and the linked patch record address
+alongside the stack pointer measurement.
 
 On RV64GC Linux with glibc or musl, ordinary C and Rust functions can transfer control
 with `become` when the caller and callee have identical lowered signatures
@@ -1547,6 +1692,14 @@ vector shapes and every offset within a 16-byte range. Explicit
 `-Ctarget-feature=+strict-align` and `-Ctarget-feature=-strict-align`
 override the target default in command-line order.
 
+NEON structure loads and stores use the same pointer checks for
+individual lanes. The [NEON memory probe](../tools/test-aarch64-neon-memory.py)
+checks transfers of two, three and four vectors at all 16 address
+offsets, including in-place transfers. It covers sequential and
+interleaved layouts, replicated loads and single-lane operations.
+The [Rust NEON API probe](../tools/test-aarch64-neon-api.py) checks
+lane ordering and signaling NaN payloads on GNU/Linux and musl.
+
 On hard-float LP64 targets, private leaf functions keep volatile
 floating-point and integer reads and writes observable, including
 discarded reads and repeated operations. An explicitly unaligned
@@ -1718,6 +1871,52 @@ all four FPCR rounding modes. It also checks the invalid and inexact
 flags and verifies that a previously set divide-by-zero flag survives.
 The probe takes compiler and plugin paths and requires Unicorn and
 pyelftools.
+
+### AArch64 hardware random numbers and memory tags
+
+The `rand` and `mte` features select native instructions. The backend
+reads the status flag immediately after `RNDR` or `RNDRRS`. It uses
+`IRG`, `GMI`, `ADDG`, `SUBP`, `LDG` and `STG` for the memory tagging
+intrinsics. `ADDG` requires a constant tag increment from 0 to 15.
+Callers need a CPU that implements the requested extension. Access to
+allocation tags also requires a suitable tagged mapping.
+
+The [system probe](../tools/test-aarch64-system.py) runs Rust's
+`core::arch::aarch64` functions on GNU/Linux and musl under
+`qemu-aarch64 -cpu max` with Linux tagged memory enabled. It exercises
+all 16 tag values and checks the random status contract. The
+[status probe](../tools/test-aarch64-rndr.py) uses Unicorn to inject
+success and failure outcomes, including a successful zero, and checks
+that the caller receives both fields. Neither probe evaluates entropy.
+The [assembly probe](../tools/test-aarch64-system-asm.py) checks the GNU
+extension names `rng` and `memtag` in inline and global assembly with
+local feature attributes, explicit switches and the Neoverse V2 preset.
+
+### AArch64 barriers and event hints
+
+The backend emits `ISB SY` and preserves the scope of the 12 standard
+`DMB` and `DSB` options. The [barrier probe](../tools/test-aarch64-barriers.py)
+traces calls through `core::arch::aarch64` in linked GNU/Linux and musl
+objects at O0 and O3. It records the encoded instruction before skipping
+the barrier or hint, including `WFE` and `WFI` which could block. This
+checks instruction selection and return flow, not hardware ordering.
+The hint lowering covers `NOP`, `YIELD`, `WFE`, `WFI`, `SEV` and `SEVL`.
+
+### AArch64 scalar SVE counts
+
+Functions with `#[target_feature(enable = "sve")]` can use the four
+scalar vector-length queries, their pattern variants, and signed or
+unsigned saturating increments and decrements of 32- and 64-bit scalars.
+These instructions take the current hardware vector length into account.
+The backend keeps `sve` out of its advertised feature set. Scalable
+vectors and predicates still need separate register and ABI support.
+
+The [scalar count probe](../tools/test-aarch64-sve-count.py) uses Rust
+stdarch calls under `qemu-aarch64 -cpu max`. It sets the vector length to
+16, 32, 48, 64, 128 and 256 bytes, exercises all 17 standard patterns,
+and checks saturation near each integer limit on GNU/Linux and musl.
+It also clears the first-fault register, calls `svsetffr()` and counts
+the set bits to verify that the register spans the full vector length.
 
 ### AArch64 absolute min/max and power-of-two scaling
 

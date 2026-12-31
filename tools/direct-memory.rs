@@ -435,3 +435,35 @@ pub(crate) fn rustle_arm_memory_bytes(
     let callee = fx.module.declare_func_in_func(id, fx.bcx.func);
     fx.bcx.ins().call(callee, &[dst, src, size]);
 }
+
+// Never call memcmp from the compiler-builtins crate that may define it.
+// Subtract zero-extended bytes so that the sign reflects unsigned ordering.
+fn rustle_builtin_compare(fx: &mut FunctionCx<'_, '_, '_>, args: &[Value; 3]) -> Value {
+    let [left, right, bytes] = *args;
+    let body = fx.bcx.create_block();
+    let done = fx.bcx.create_block();
+    let index = fx.bcx.append_block_param(body, types::I64);
+    let result = fx.bcx.append_block_param(done, types::I32);
+    let zero = fx.bcx.ins().iconst(types::I64, 0);
+    let equal = fx.bcx.ins().iconst(types::I32, 0);
+    let empty = fx.bcx.ins().icmp(IntCC::Equal, bytes, zero);
+    fx.bcx.ins().brif(empty, done, &[equal.into()], body, &[zero.into()]);
+
+    fx.bcx.switch_to_block(body);
+    let a = fx.bcx.ins().iadd(left, index);
+    let b = fx.bcx.ins().iadd(right, index);
+    let a = fx.bcx.ins().load(types::I8, MemFlagsData::new(), a, 0);
+    let b = fx.bcx.ins().load(types::I8, MemFlagsData::new(), b, 0);
+    let a = fx.bcx.ins().uextend(types::I32, a);
+    let b = fx.bcx.ins().uextend(types::I32, b);
+    let diff = fx.bcx.ins().isub(a, b);
+    let next = fx.bcx.ins().iadd_imm_u(index, 1);
+    let last = fx.bcx.ins().icmp(IntCC::Equal, next, bytes);
+    let changed = fx.bcx.ins().icmp(IntCC::NotEqual, diff, equal);
+    let finished = fx.bcx.ins().bor(last, changed);
+    fx.bcx.ins().brif(finished, done, &[diff.into()], body, &[next.into()]);
+    fx.bcx.seal_block(body);
+    fx.bcx.seal_block(done);
+    fx.bcx.switch_to_block(done);
+    result
+}

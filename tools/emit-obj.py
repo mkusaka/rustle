@@ -20,7 +20,7 @@ replace(anchor, anchor + """
     let target = tcx.sess.opts.target_triple.to_string();
     let rv64 = crate::rustle_linux_rv64(&target);
     let arm64 = crate::rustle_linux_arm64(&target);
-    let cross_binutils = arm64 || rv64 || crate::toolchain::rustle_bare_binutils(&target);
+    let cross_binutils = arm64 || rv64 || crate::toolchain::rustle_elf_binutils(&target);
     let asm_output = tcx.sess.opts.output_types.contains_key(&OutputType::Assembly);""")
 replace(
     "        global_asm_config,",
@@ -36,7 +36,8 @@ replace(
             PathBuf::from("objdump")
         },
         cross_linker: cross_binutils.then(|| crate::toolchain::get_toolchain_binary(tcx.sess, "ld.bfd")),
-        unique_text: rv64 || tcx.sess.opts.unstable_opts.instrument_xray.as_ref().is_some_and(|x| !x.never),
+        unique_text: cross_binutils
+            || tcx.sess.opts.unstable_opts.instrument_xray.as_ref().is_some_and(|x| !x.never),
         debug_compression: tcx.sess.opts.unstable_opts.debuginfo_compression,
         merge_asm: tcx.sess.target.binary_format == rustc_target::spec::BinaryFormat::Elf
             && (cross_binutils || tcx.sess.target.arch == rustc_target::spec::Arch::X86_64)
@@ -128,10 +129,13 @@ fn rustle_merge_asm(
     let mut linker = Command::new(linker);
     linker.arg("-r");
     if unique_text {
-        // CLIF gives distinct per-function sections the same name. Keep
-        // them separate so the final link can GC each function and its
-        // SHF_LINK_ORDER records independently after adding assembly.
-        linker.arg("--unique=.text.subsection");
+        // CLIF gives distinct per-function and per-static sections
+        // the same names. Preserve those boundaries during ld -r so
+        // the final link can discard individual functions, data and
+        // associated SHF_LINK_ORDER records.
+        for name in [".text", ".data", ".rodata", ".data.rel.ro", ".bss", ".tdata", ".tbss"] {
+            linker.arg(format!("--unique={name}.subsection"));
+        }
     }
     let status = linker
         .arg("-o")
@@ -215,14 +219,15 @@ source.write_text(text + "\n" + Path(__file__).with_name("emit-asm.rs").read_tex
 
 source = source.parent.parent / "lib.rs"
 text = source.read_text()
-replace("Cranelift version: {}", "Cranelift version: {} (rustle-dwarf-v1) (rustle-aarch64-dwarf-v1) (rustle-rv64-dwarf-v1) (rustle-aarch64-asm-v1) (rustle-rv64-asm-v1)")
+replace("Cranelift version: {}", "Cranelift version: {} (rustle-dwarf-v1) (rustle-aarch64-dwarf-v1) (rustle-rv64-dwarf-v1) (rustle-aarch64-asm-v1) (rustle-rv64-asm-v1) (rustle-bare-bfd-v1)")
 anchor = "    let target_tuple = crate::target_tuple(sess);"
 replace(anchor, anchor + """
     if sess.opts.unstable_opts.debuginfo_compression != rustc_session::config::DebugInfoCompression::None
         && (jit || !(crate::rustle_named_elf(sess)
-            || crate::rustle_rv64_pad(sess)))
+            || crate::rustle_rv64_pad(sess)
+            || crate::toolchain::rustle_bare_binutils(&sess.opts.target_triple.to_string())))
     {
-        sess.dcx().fatal("debug compression requires x86-64, AArch64 or RV64GC Linux AOT code generation");
+        sess.dcx().fatal("debug compression requires a supported Linux, bare-metal or NuttX ELF64 AOT target");
     }
 """)
 source.write_text(text)
@@ -251,9 +256,17 @@ anchor = "    let (mut linker, _linker_flavor) = linker_and_flavor(sess);"
 if text.count(anchor) != 1:
     raise SystemExit("Unexpected linker selection in Cranelift toolchain")
 toolchain.write_text(text.replace(anchor, anchor + """
-    // Bare-metal targets default to rust-lld. Deriving assembler and
+    // An explicit GNU BFD linker has a suffix which belongs to the
+    // linker, not to the assembler or objcopy. Keep its directory.
+    if rustle_elf_binutils(&sess.opts.target_triple.to_string())
+        && let Some(prefix) = linker.file_name().and_then(|s| s.to_str())
+            .and_then(|s| s.strip_suffix("ld.bfd"))
+    {
+        return linker.with_file_name(format!("{prefix}{tool}"));
+    }
+    // Fuchsia and bare-metal targets default to rust-lld. Deriving assembler and
     // objcopy paths from that name produces nonexistent tool names.
-    if sess.opts.cg.linker.is_none() && rustle_bare_binutils(&sess.opts.target_triple.to_string()) {
+    if sess.opts.cg.linker.is_none() && rustle_elf_binutils(&sess.opts.target_triple.to_string()) {
         let prefix = match sess.target.arch {
             rustc_target::spec::Arch::AArch64 if !cfg!(target_arch = "aarch64") => "aarch64-linux-gnu-",
             rustc_target::spec::Arch::RiscV64 if !cfg!(target_arch = "riscv64") => "riscv64-linux-gnu-",
@@ -272,6 +285,12 @@ toolchain.write_text(text.replace(anchor, anchor + """
     }"""))
 with toolchain.open("a") as out:
     out.write("""
+// Select the same assembler for global assembly in archives and
+// standalone objects. Keep the final Fuchsia system linker unchanged.
+pub(crate) fn rustle_elf_binutils(target: &str) -> bool {
+    target == "aarch64-unknown-fuchsia" || rustle_bare_binutils(target)
+}
+
 pub(crate) fn rustle_bare_binutils(target: &str) -> bool {
     matches!(target,
         "aarch64-unknown-none" | "aarch64-unknown-none-softfloat" | "aarch64-unknown-nuttx"

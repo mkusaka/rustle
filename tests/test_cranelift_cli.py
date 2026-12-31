@@ -199,10 +199,22 @@ class WorkspaceSelection(unittest.TestCase):
                 cli["check_clif_flags"]([*flags, extra], {})
         for extra in ('-Dwarnings --cfg foo --cfg=feature="arm"',
                       "--check-cfg=cfg(foo) -A dead_code --cap-lints warn",
-                      "--deny=warnings -Funsafe_code --force-warn missing_docs"):
+                      "--deny=warnings -Funsafe_code --force-warn missing_docs",
+                      "-Copt-level=2 -C debuginfo=0 -Cdebug-assertions=no",
+                      "--codegen=overflow_checks=yes --codegen codegen-units=1",
+                      "-Cpanic=abort -Cstrip=symbols -O",
+                      "-Cforce-frame-pointers=yes -C force_unwind_tables=on",
+                      "-Csplit-debuginfo=off -Csymbol-mangling-version=v0 -Cembed-bitcode=no"):
             query = [*flags[:4], *extra.split(), *flags[4:]]
             self.assertEqual(cli["check_clif_flags"](query, {}), (flags[5], False))
-        for extra in ("--cfg", "--cfg=", "-W", "--cfg @args", "--cfg --emit=obj",
+        for extra in ("-Cforce-frame-pointers=bogus",
+                      "-Cforce-unwind-tables=@args",
+                      "-Csplit-debuginfo=packed",
+                      "-Csymbol-mangling-version=legacy",
+                      "-Cembed-bitcode=yes",
+                      "-Copt-level=4", "-C", "-C @args", "-Clink-arg=-fuse-ld=bfd",
+                      "-Ctarget-feature=+neon", "--codegen=profile-use=data", "-Zcodegen-backend=other",
+                      "--cfg", "--cfg=", "-W", "--cfg @args", "--cfg --emit=obj",
                       "--cfg foo --print=link-args", "--target fake", "--emit=obj", "input.rs", "@args"):
             with self.assertRaises(cli["Error"]):
                 cli["check_clif_flags"]([*flags[:4], *extra.split(), *flags[4:]], {})
@@ -1011,6 +1023,25 @@ class RustdocFlags(unittest.TestCase):
                     self.assertEqual(result.returncode, 0)
                     self.assertTrue("-Zcodegen-backend=" + str(plugin.resolve()) in result.stdout.splitlines())
                     self.assertTrue("-Clinker-features=-lld" in result.stdout.splitlines())
+
+    def test_bare_compiler_flags(self):
+        cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))
+        env = dict(RUSTLE_CLIF_ONLY="1", RUSTLE_CLIF_BACKEND="clif", RUSTLE_BACKEND="clif",
+                   RUSTLE_CLIF_VERSION="Cranelift version: X (rustle-bare-bfd-v1)")
+        for target, linker in cli["BARE_LINKERS"].items():
+            args = ["--target", target, "--crate-type=bin"]
+            flags = list(args)
+            cli["clif_flags"](flags, dict(env, RUSTLE_MODE="daemon"))
+            self.assertEqual(flags[-2:], ["-Clinker=" + linker, "-Clinker-flavor=ld"])
+            self.assertNotIn("-Clink-arg=-fuse-ld=bfd", flags)
+            for key in ("RUSTLE_CLIF_ONLY", "RUSTLE_CLIF_VERSION"):
+                with self.assertRaises(cli["Error"]):
+                    cli["clif_flags"](list(args), {**env, key: ""})
+            with self.assertRaises(cli["Error"]):
+                cli["clif_flags"](list(args), env, rustdoc=True)
+            for bad in ("-Clinker=gcc", "-Clinker-flavor=gcc", "-Clink-arg=-fuse-ld=bfd"):
+                with self.assertRaises(cli["Error"]):
+                    cli["clif_flags"]([*args, bad], env)
 
     def test_static_arm_musl_only(self):
         cli = runpy.run_path(str(ROOT / "bin/rustle-cli.py"))

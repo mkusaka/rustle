@@ -1,4 +1,4 @@
-"""Lower Rust stack protection on x86-64, ARM64 and RV64GC Linux AOT backends."""
+"""Lower Rust stack protection on x86-64, ARM64 and RV64 ELF AOT backends."""
 from pathlib import Path
 import sys
 
@@ -23,9 +23,10 @@ replace("lib.rs", anchor, anchor + """
             && sess.target.os == rustc_target::spec::Os::Linux
             && sess.target.env == rustc_target::spec::Env::Gnu;
         if jit || sess.target.pointer_width != 64
-            || !(x86_gnu || rustle_linux_arm64(&triple) || rustle_linux_rv64(&triple))
+            || !(x86_gnu || rustle_linux_arm64(&triple) || rustle_linux_rv64(&triple)
+                || crate::toolchain::rustle_bare_binutils(&triple))
         {
-            sess.dcx().fatal("stack protection requires ahead-of-time x86-64 GNU/Linux or AArch64 or RV64GC Linux (glibc or musl) code generation");
+            sess.dcx().fatal("stack protection requires a supported Linux, bare-metal or NuttX ELF64 AOT target");
         }
     }""")
 

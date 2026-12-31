@@ -23,6 +23,17 @@ CROSS_LINKERS = {
     "riscv64gc-unknown-linux-gnu": "riscv64-linux-gnu-gcc",
 }
 CROSS_LINKERS.pop(TARGET, None)
+# Direct compiler jobs only. Cargo's hosted target list stays separate.
+BARE_LINKERS = {
+    **dict.fromkeys((
+        "aarch64-unknown-none", "aarch64-unknown-none-softfloat", "aarch64-unknown-nuttx",
+        "aarch64v8r-unknown-none", "aarch64v8r-unknown-none-softfloat",
+    ), "ld.bfd" if ARM_HOST else "aarch64-linux-gnu-ld.bfd"),
+    **dict.fromkeys((
+        "riscv64gc-unknown-none-elf", "riscv64gc-unknown-nuttx-elf",
+        "riscv64im-unknown-none-elf", "riscv64imac-unknown-none-elf", "riscv64imac-unknown-nuttx-elf",
+    ), "riscv64-linux-gnu-ld.bfd"),
+}
 NIGHTLY = "nightly-2026-11-13"
 MARKER = b"RUSTLE_RUSTC_V1\0"
 USAGE = """cargo [+toolchain] rustle build|run [Cargo arguments]
@@ -978,13 +989,31 @@ def supported_xray(setting, filters, exits, skip_entry, select):
 
 def cargo_target_info(flags, target):
     # Cargo places RUSTFLAGS here even on unselected platforms. Allow
-    # only cfg and lint options before the fixed --target suffix.
+    # only cfg, lint and profile options before the fixed --target suffix.
     if list(flags[:4]) != ["-", "--crate-name", "___", "--print=file-names"]:
         return False
     args = iter(flags[4:])
     for flag in args:
         if flag == "--target":
             break
+        if flag in ("-O", "-g"):
+            continue
+        if flag in ("-C", "--codegen"):
+            setting = next(args, "")
+        elif flag.startswith(("-C", "--codegen=")):
+            setting = flag[2:] if flag.startswith("-C") else flag.partition("=")[2]
+        else:
+            setting = None
+        if setting is not None:
+            key = setting.partition("=")[0].replace("_", "-")
+            if (key not in ("opt-level", "codegen-units", "debuginfo", "strip",
+                            "debug-assertions", "overflow-checks", "panic",
+                            "force-frame-pointers", "force-unwind-tables",
+                            "symbol-mangling-version", "embed-bitcode", "split-debuginfo")
+                    or (key == "split-debuginfo" and not setting.endswith("=off"))
+                    or not allowed_codegen_option(setting, target_rustflags=True)):
+                return False
+            continue
         if flag.startswith(("-A", "-W", "-D", "-F")):
             value = flag[2:]
         else:
@@ -1013,6 +1042,8 @@ def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
     target = option(flags, "--target")
     if target is None:
         target = inherited_target
+    bare = target in BARE_LINKERS
+    linker = BARE_LINKERS.get(target) or CROSS_LINKERS.get(target, "gcc")
     musl = target in (ARM64_MUSL, RV64_MUSL)
     arm = (target or TARGET) in ("aarch64-unknown-linux-gnu", ARM64_MUSL)
     rv64 = (target or TARGET) in ("riscv64gc-unknown-linux-gnu", RV64_MUSL)
@@ -1095,12 +1126,12 @@ def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
             raise Error(f"{target} requires static CRT")
         # Cargo can supply an explicit target linker. Validate each option
         # separately, including the arguments forwarded to doctest compilers.
-        if ((key == "linker" and matches_linker(setting, CROSS_LINKERS.get(target, "gcc")))
-                or (key == "linker-flavor" and setting in ("gcc", "gnu-cc"))
+        if ((key == "linker" and matches_linker(setting, linker))
+                or (key == "linker-flavor" and setting in (("ld", "gnu") if bare else ("gcc", "gnu-cc")))
                 or (key == "linker-features" and setting == "-lld")
                 or (key == "link-self-contained" and setting in (
                     ("y", "yes", "on") if musl else ("n", "no", "off", "-linker")))
-                or (key in ("link-arg", "link-args") and setting == "-fuse-ld=bfd")):
+                or (not bare and key in ("link-arg", "link-args") and setting == "-fuse-ld=bfd")):
             continue
         if (key in ("codegen-backend", "linker", "linker-flavor", "linker-features",
                     "link-self-contained", "llvm-args")
@@ -1265,7 +1296,8 @@ def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
     if inherited_target and target != inherited_target:
         raise Error("unsupported target")
     if (target and target not in (TARGET, *CROSS_LINKERS)
-            and (rustdoc or inherited_target is not None or not cargo_target_info(flags, target))):
+            and (rustdoc or inherited_target is not None
+                 or not (cargo_target_info(flags, target) or (bare and "(rustle-bare-bfd-v1)" in markers)))):
         raise Error("unsupported target")
     return target, native_lto
 
@@ -1352,7 +1384,9 @@ def clif_flags(flags, env, *, rustdoc=False):
     backend = env["RUSTLE_CLIF_BACKEND"]
     if env.get("RUSTLE_CLIF_PANIC") == "abort":
         flags.extend(["-Cpanic=abort", "-Zpanic-abort-tests"])
-    if target in CROSS_LINKERS and env.get("RUSTLE_CLIF_ONLY") != "1":
+    bare = target in BARE_LINKERS
+    if ((target in CROSS_LINKERS or (bare and not cargo_target_info(flags, target)))
+            and env.get("RUSTLE_CLIF_ONLY") != "1"):
         raise Error("Cross-compilation requires Cranelift-only mode")
     mode = env.get("RUSTLE_HOSTED")
     mixed = mode in ("mixed-rattle", "mixed-o3")
@@ -1390,6 +1424,9 @@ def clif_flags(flags, env, *, rustdoc=False):
     if "RUSTLE_SYSROOT" in env:
         prefix.extend(["--sysroot", env["RUSTLE_SYSROOT"]])
     flags[:0] = prefix
+    if bare:
+        flags.extend(["-Clinker=" + BARE_LINKERS[target], "-Clinker-flavor=ld"])
+        return
     linker = CROSS_LINKERS.get(target, "gcc")
     native = ROOT / "crates/cli/target/release/cargo-rustle"
     if (not rustdoc and target and not probe and env.get("RUSTLE_MODE") == "daemon"

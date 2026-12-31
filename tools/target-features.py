@@ -79,7 +79,11 @@ replace("has_reliable_f16b: false,", """// Cargo probes unselected ARM platforms
             // queries only. Codegen still requires a tested carrier.
             has_reliable_f16b: rustle_aarch64_fp_abi(sess)
                 || matches!(sess.opts.target_triple.to_string().as_str(),
-                    "aarch64-unknown-none-softfloat" | "aarch64v8r-unknown-none-softfloat")
+                    "aarch64-unknown-none-softfloat" | "aarch64v8r-unknown-none-softfloat"
+                    // BE8 uses raw H or soft-float W registers and right-justified stack slots.
+                    | "aarch64_be-unknown-linux-gnu" | "aarch64_be-unknown-linux-musl"
+                    | "aarch64_be-unknown-netbsd" | "aarch64_be-unknown-hermit"
+                    | "aarch64_be-unknown-none-softfloat")
                 || (rustle_platform_probe(sess) && (matches!(sess.target.arch, Arch::Arm | Arch::Arm64EC)
                     || (sess.target.arch == Arch::AArch64 && (sess.target.pointer_width == 32
                         || sess.opts.target_triple.to_string().starts_with("arm64e-"))))),""")

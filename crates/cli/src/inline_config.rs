@@ -216,7 +216,7 @@ pub(crate) fn uses_profile(text: &str) -> bool {
 
 // Validate option boundaries here. The selected backend checks CPU names,
 // feature availability and ABI requirements after Cargo merges all flags.
-fn allowed_codegen_option(arg: &str, target_rustflags: bool) -> bool {
+pub(super) fn allowed_codegen_option(arg: &str, target_rustflags: bool) -> bool {
     let valid = |name: &str| {
         name != "help"
             && name.starts_with(|c: char| c.is_ascii_alphanumeric())

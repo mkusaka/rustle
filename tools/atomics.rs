@@ -1,5 +1,5 @@
 fn rustle_outline_atomics(fx: &FunctionCx<'_, '_, '_>) -> bool {
-    rustle_arm64_atomic(fx)
+    (rustle_arm64_atomic(fx) || crate::rustle_be8(fx.tcx.sess))
         && fx.tcx.sess.internal_target_features.contains(&Symbol::intern("outline-atomics"))
         && !fx.tcx.asm_target_features(fx.instance.def_id()).contains(&Symbol::intern("lse"))
 }

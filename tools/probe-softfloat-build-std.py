@@ -130,7 +130,7 @@ os.execv(compiler, [compiler, *flags, *args])
 """
 
 
-def check(compiler, plugin, target):
+def check(compiler, plugin, target, lto=False):
     arch, as_args, entry, cpu = TARGETS[target]
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -177,6 +177,10 @@ def check(compiler, plugin, target):
         run(sys.executable, Path(__file__).resolve().with_name("test-cross-softfloat.py"),
             compiler, plugin, target, work / "target" / target / "debug/libsoft_probe.a")
 
+        if lto:
+            run(sys.executable, Path(__file__).resolve().with_name("probe-bare-lto.py"),
+                compiler, plugin, target, work / "target" / target / "debug")
+
         if target == "riscv64im-unknown-none-elf":
             # Direct intrinsics bypass the atomic API's cfg guards. Reject
             # RMW and CAS without A and scalar accesses wider than XLEN.
@@ -202,7 +206,10 @@ pub unsafe fn unsupported(p: *mut u128) {{
 
 if __name__ == "__main__":
     compiler, plugin, *targets = sys.argv[1:]
+    lto = "--lto" in targets
+    if lto:
+        targets.remove("--lto")
     for target in targets or ("aarch64-unknown-none-softfloat", "riscv64imac-unknown-none-elf"):
         if target not in TARGETS:
             raise SystemExit(f"unsupported target {target}")
-        check(Path(compiler).resolve(strict=True), Path(plugin).resolve(strict=True), target)
+        check(Path(compiler).resolve(strict=True), Path(plugin).resolve(strict=True), target, lto)

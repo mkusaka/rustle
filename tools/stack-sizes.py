@@ -16,12 +16,15 @@ def replace(file, anchor, new):
 replace("lib.rs", "Cranelift version: {}", "Cranelift version: {} (rustle-sizes-v1) (rustle-aarch64-sizes-v1) (rustle-rv64-sizes-v1)")
 anchor = "    let target_tuple = crate::target_tuple(sess);"
 replace("lib.rs", anchor, anchor + """
-    if sess.opts.unstable_opts.emit_stack_sizes && (jit ||
-        (sess.target.arch != rustc_target::spec::Arch::X86_64
-            && !rustle_arm64_pad(sess) && !rustle_rv64_pad(sess)) ||
-        sess.target.os != rustc_target::spec::Os::Linux || sess.target.pointer_width != 64)
-    {
-        sess.dcx().fatal("stack size metadata requires x86-64, AArch64 or RV64GC Linux AOT code generation");
+    if sess.opts.unstable_opts.emit_stack_sizes {
+        let linux = sess.target.os == rustc_target::spec::Os::Linux
+            && (sess.target.arch == rustc_target::spec::Arch::X86_64
+                || rustle_arm64_pad(sess) || rustle_rv64_pad(sess));
+        if jit || sess.target.pointer_width != 64
+            || !(linux || crate::toolchain::rustle_bare_binutils(&sess.opts.target_triple.to_string()))
+        {
+            sess.dcx().fatal("stack size metadata requires a supported Linux, bare-metal or NuttX ELF64 AOT target");
+        }
     }
 """)
 
