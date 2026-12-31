@@ -354,8 +354,8 @@ when using `--manifest-path` or its short form `-m`. For example,
 `cargo rustle test -m project/Cargo.toml --lib` runs the library tests
 from a parent directory. Target arrays combine across files and includes.
 Use either host spelling, `aarch64-unknown-linux-gnu`,
-`aarch64-unknown-linux-musl` (static), `riscv64gc-unknown-linux-gnu`,
-`riscv64gc-unknown-linux-musl` (static) or `s390x-unknown-linux-gnu` as a
+`aarch64-unknown-linux-musl` (static by default), `riscv64gc-unknown-linux-gnu`,
+`riscv64gc-unknown-linux-musl` (static by default) or `s390x-unknown-linux-gnu` as a
 string or an array. For example, to build for both the host and AArch64,
 pass `--config 'build.target=["host-tuple","aarch64-unknown-linux-gnu"]'`.
 A later scalar assignment can replace an earlier scalar. Rustle checks
@@ -407,20 +407,44 @@ For a static ARM64 musl executable, install the pinned prebuilt
 musl startup objects and libc. Set
 `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER=qemu-aarch64` on x86-64
 to run `cargo rustle test --target aarch64-unknown-linux-musl`.
-Keep the default static CRT and self-contained runtime. Rustle rejects
-`-Ctarget-feature=-crt-static` and `-Clink-self-contained=no` for this
-target. The GNU compiler drives the link only. Native C dependencies
+This uses the default static CRT and self-contained runtime. The GNU
+compiler drives the link only. Native C dependencies
 still require musl-compatible headers and libraries.
 
 For RV64GC musl, install the pinned `riscv64gc-unknown-linux-musl` Rust
 standard library and put `riscv64-linux-gnu-gcc` and GNU BFD on PATH.
-The pinned target defaults to a dynamic CRT. Rustle supports static
+The pinned target defaults to a dynamic CRT. Rustle defaults to static
 executables and adds `-Ctarget-feature=+crt-static` and
 `-Clink-self-contained=yes` for this target, including Cargo configuration
-queries and rustdoc. Explicit requests to disable either setting are
-rejected. To run tests with QEMU, set
+queries and rustdoc. To run static tests with QEMU, set
 `CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUNNER=qemu-riscv64` and use
 `cargo rustle test --target riscv64gc-unknown-linux-musl`.
+
+For dynamic ARM64 or RV64GC musl, put the corresponding GNU driver
+`aarch64-linux-musl-gcc` or `riscv64-linux-musl-gcc` on PATH. Its sysroot must provide musl startup
+objects, libc and a musl build of libgcc_s. Pass all three settings together
+in target rustflags so Cargo selects the same dependencies as rustc.
+
+```sh
+RUSTFLAGS='-Clinker=aarch64-linux-musl-gcc -Clink-self-contained=no -Ctarget-feature=-crt-static' \
+  cargo rustle build --target aarch64-unknown-linux-musl
+RUSTFLAGS='-Clinker=riscv64-linux-musl-gcc -Clink-self-contained=no -Ctarget-feature=-crt-static' \
+  cargo rustle build --target riscv64gc-unknown-linux-musl
+```
+
+For mixed-target projects, set the three flags under the exact musl
+target. The inline form also works for Cargo configuration probes.
+
+```sh
+cargo rustle build --target aarch64-unknown-linux-musl \
+  --config 'target.aarch64-unknown-linux-musl.rustflags=["-Clinker=aarch64-linux-musl-gcc","-Clink-self-contained=no","-Ctarget-feature=-crt-static"]'
+```
+
+Conflicting or incomplete CRT overrides are rejected. Set the QEMU
+runner to use a matching dynamic sysroot with the shared libraries and
+`/lib/ld-musl-aarch64.so.1` or `/lib/ld-musl-riscv64.so.1`. The [dynamic probe](../tools/test-dynamic-musl.sh)
+checks Cargo's target-specific dependency choice, build script configuration,
+ELF interpreter and a spawned thread in both CLI implementations.
 
 With matching Rust library sources installed, Cargo can rebuild a subset of
 the standard library. For example, pass `--config 'unstable.build-std=["core","alloc"]'`.
@@ -721,7 +745,9 @@ A platform may still lack code generation or have different CPU features.
 Append `--reference /path/to/pinned/rustc` to compare the full output using
 the same sysroot. The optional comparison reports differences from the
 target defaults separately and fails on any mismatch with the effective
-configuration, including the static CRT flags Rustle uses on RV64 musl.
+configuration, including the static CRT flags Rustle uses by default
+on RV64 musl. It also compares explicit dynamic CRT queries for both
+ARM64 and RV64 musl with the corresponding reference configuration.
 
 If an offline vendor directory omits dev-dependencies, use
 `cargo rustle build --offline -Zavoid-dev-deps` or

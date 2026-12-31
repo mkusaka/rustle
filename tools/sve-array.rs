@@ -1,12 +1,19 @@
  if fx.pointer_type == types::I64 => {
             // Scalable data lives in private stack slots. Only the SVE leaf
             // accesses user memory, and LD1/ST1 touch active lanes only.
-            let op = intrinsic.split('.').nth(3).unwrap();
+            let op = if intrinsic.starts_with("llvm.vector.reverse.") {
+                "rev"
+            } else {
+                intrinsic.split('.').nth(3).unwrap()
+            };
             let expected = match op {
                 "ld1" | "saddv" | "uaddv" | "smaxv" | "sminv" | "umaxv" | "uminv"
                 | "orv" | "eorv" | "andv" | "index" | "sqadd" | "uqadd" | "sqsub" | "uqsub" => 2,
                 "zip1" | "zip2" | "uzp1" | "uzp2" | "trn1" | "trn2" | "tbl" | "compact" => 2,
-                "dup" => 1,
+                "sqincp" | "uqincp" | "sqdecp" | "uqdecp" => 2,
+                "dup" | "rev" => 1,
+                "mla" | "mls" | "mad" | "msb" | "fmla" | "fmls" | "fmad" | "fmsb"
+                | "fnmla" | "fnmls" | "fnmad" | "fnmsb" => 4,
                 _ => 3,
             };
             if args.len() != expected {
@@ -59,6 +66,53 @@
                     let dst = output(fx);
                     let words = [0x0520_3800 | (size << 22), 0xe580_4020];
                     let _ = rustle_arm_system_leaf(fx, &words, &[arg, dst], 0);
+                }
+                "rev" => {
+                    let a = slot(fx, 0);
+                    let dst = output(fx);
+                    let words = [0x8580_4000, 0x0538_3800 | (size << 22), 0xe580_4020];
+                    let _ = rustle_arm_system_leaf(fx, &words, &[a, dst], 0);
+                }
+                "sqincp" | "uqincp" | "sqdecp" | "uqdecp" => {
+                    let a = slot(fx, 0);
+                    let pg = slot(fx, 1);
+                    let dst = output(fx);
+                    let opcode = match op {
+                        "sqincp" => 0x2528_8000,
+                        "uqincp" => 0x2529_8000,
+                        "sqdecp" => 0x252a_8000,
+                        "uqdecp" => 0x252b_8000,
+                        _ => unreachable!(),
+                    } | (size << 22);
+                    let words = [0x8580_4000, 0x8580_0020, opcode, 0xe580_4040];
+                    let _ = rustle_arm_system_leaf(fx, &words, &[a, pg, dst], 0);
+                }
+                "mla" | "mls" | "mad" | "msb" | "fmla" | "fmls" | "fmad" | "fmsb"
+                | "fnmla" | "fnmls" | "fnmad" | "fnmsb" => {
+                    let pg = slot(fx, 0);
+                    let a = slot(fx, 1);
+                    let b = slot(fx, 2);
+                    let c = slot(fx, 3);
+                    let dst = output(fx);
+                    // Keep the first operand in Z0 for inactive lanes.
+                    // Fused instructions retain single rounding and signed zero.
+                    let opcode = match op {
+                        "mla" => 0x0402_4020,
+                        "mls" => 0x0402_6020,
+                        "mad" => 0x0401_c040,
+                        "msb" => 0x0401_e040,
+                        "fmla" => 0x6522_0020,
+                        "fmls" => 0x6522_2020,
+                        "fmad" => 0x6522_8020,
+                        "fmsb" => 0x6522_a020,
+                        "fnmla" => 0x6522_4020,
+                        "fnmls" => 0x6522_6020,
+                        "fnmad" => 0x6522_c020,
+                        "fnmsb" => 0x6522_e020,
+                        _ => unreachable!(),
+                    } | (size << 22);
+                    let words = [0x8580_0000, 0x8580_4020, 0x8580_4041, 0x8580_4062, opcode, 0xe580_4080];
+                    let _ = rustle_arm_system_leaf(fx, &words, &[pg, a, b, c, dst], 0);
                 }
                 "index" => {
                     let scalar = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| {
@@ -211,6 +265,14 @@
                         "sub" => 0x0401_0020,
                         "mul" => 0x0410_0020,
                         "and" => 0x041a_0020,
+                        "bic" => 0x041b_0020,
+                        "lsl" => 0x0413_8020,
+                        "lsr" => 0x0411_8020,
+                        "asr" => 0x0410_8020,
+                        "sdiv" => 0x0414_0020,
+                        "udiv" => 0x0415_0020,
+                        "sdivr" => 0x0416_0020,
+                        "udivr" => 0x0417_0020,
                         "orr" => 0x0418_0020,
                         "eor" => 0x0419_0020,
                         "smax" => 0x0408_0020,

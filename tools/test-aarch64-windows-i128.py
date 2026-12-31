@@ -152,7 +152,7 @@ def main(args):
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         subprocess.run(["ar", "x", args.builtins], cwd=directory, check=True, timeout=60)
-        for backend in ("llvm", args.plugin):
+        for backend in ((args.plugin,) if args.clif_only else ("llvm", args.plugin)):
             for level in ("0", "3"):
                 subprocess.run([args.compiler, "--target", args.target, f"-Zcodegen-backend={backend}",
                                 "--crate-type=lib", "--crate-name=arith", "-Cpanic=abort",
@@ -167,6 +167,7 @@ if __name__ == "__main__":
     parser.add_argument("plugin", type=Path)
     parser.add_argument("--target", choices=("aarch64-pc-windows-msvc", "aarch64-pc-windows-gnullvm"), required=True)
     parser.add_argument("--builtins", type=Path, required=True)
+    parser.add_argument("--clif-only", action="store_true", help="Skip the stock LLVM caller control")
     args = parser.parse_args()
     for key in ("compiler", "plugin", "builtins"):
         setattr(args, key, getattr(args, key).resolve(strict=True))

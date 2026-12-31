@@ -566,6 +566,8 @@ after("abi/mod.rs", """fn rustle_stack_signature<'tcx>(
                 PassMode::Direct(_) if matches!(arg.layout.backend_repr,
                     rustc_abi::BackendRepr::Scalar(s)
                         if s.primitive() == rustc_abi::Primitive::Float(rustc_abi::Float::F16B)) => false,
+                PassMode::Direct(_) if matches!(arg.layout.ty.kind(), ty::Float(ty::FloatTy::F16)) =>
+                    crate::rustle_be8_strict(tcx.sess),
                 PassMode::Direct(_) if matches!(arg.layout.ty.kind(), ty::Float(ty::FloatTy::F32)) => false,
                 PassMode::Direct(_) if matches!(arg.layout.ty.kind(),
                     ty::Float(ty::FloatTy::F64)) => crate::rustle_be8_strict(tcx.sess),
@@ -580,7 +582,7 @@ after("abi/mod.rs", """fn rustle_stack_signature<'tcx>(
                             if def.is_struct() && def.repr().c() && def.repr().pack.is_none())
                         && cast.prefix.is_empty() && cast.rest_offset.is_none()
                         && cast.rest.unit.kind == rustc_abi::RegKind::Float
-                        && matches!(cast.rest.unit.size.bytes(), 4 | 8)
+                        && matches!(cast.rest.unit.size.bytes(), 2 | 4 | 8)
                         && cast.rest.total == arg.layout.size
                         && arg.layout.align.bytes() == cast.rest.unit.size.bytes()
                         && (1..=4).contains(&arg.layout.fields.count()) =>
@@ -589,7 +591,7 @@ after("abi/mod.rs", """fn rustle_stack_signature<'tcx>(
                     let width = cast.rest.unit.size.bytes();
                     (0..arg.layout.fields.count()).any(|i| {
                         let field = arg.layout.field(&cx, i);
-                        !matches!(field.ty.kind(), ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64))
+                        !matches!(field.ty.kind(), ty::Float(ty::FloatTy::F16 | ty::FloatTy::F32 | ty::FloatTy::F64))
                             || field.size.bytes() != width
                             || arg.layout.fields.offset(i).bytes() != i as u64 * width
                     })
@@ -637,7 +639,7 @@ after("base.rs", "    fx.bcx.seal_all_blocks();", """
         };
         if dfg.values().any(|v| !scalar(dfg.value_type(v)))
             || dfg.signatures.values().any(|s| (s.returns.len() > 1
-                && (strict || (!crate::abi::aarch64_hfa_params(&s.returns)
+                && (strict || (!crate::abi::rustle_be8_hfa(&s.returns)
                     && (s.returns.len() != 2 || s.returns.iter().any(|p| p.value_type != types::I64)))))
                 || s.params.iter().filter(|p| p.value_type.is_float()).skip(8)
                     .any(|p| p.value_type != types::F64)
@@ -837,9 +839,27 @@ impl Pointer {
     anchor = '        "llvm.aarch64.isb" => {'
     if text.count(anchor) != 1:
         raise SystemExit("Unexpected SVE predicate dispatcher")
+    # stdarch uses the generic reverse intrinsic for data and byte masks.
+    reverse = [f'"llvm.vector.reverse.nxv{128 // bits}i{bits}"' for bits in (8, 16, 32, 64)]
+    reverse += [f'"llvm.vector.reverse.nxv{128 // bits}f{bits}"' for bits in (32, 64)]
+    mask_reverse = '"llvm.vector.reverse.nxv16i1"'
+    llvm = src / "intrinsics/llvm.rs"
+    generic = llvm.read_text()
+    entry = '    if intrinsic.starts_with("llvm.aarch64") {'
+    if generic.count(entry) != 1:
+        raise SystemExit("Unexpected AArch64 intrinsic dispatcher")
+    test = " | ".join(reverse + [mask_reverse])
+    generic = generic.replace(entry, f"""    if intrinsic.starts_with("llvm.aarch64")
+        || (fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+            && matches!(intrinsic, {test}))
+    {{""")
+    llvm.write_text(generic)
+    patterns += "\n        | " + mask_reverse
+    patterns += "".join(f'\n        | "llvm.aarch64.sve.rev.b{bits}"' for bits in (16, 32, 64))
     body = Path(__file__).with_name("sve-predicates.rs").read_text()
     array_ops = ("ld1", "st1", "dup.x", "add", "sub", "mul", "and", "orr", "eor",
-                 "smax", "umax", "smin", "umin", "index",
+                 "lsl", "lsr", "asr", "bic",
+                 "smax", "umax", "smin", "umin", "index", "mla", "mls", "mad", "msb",
                  "zip1", "zip2", "uzp1", "uzp2", "trn1", "trn2", "tbl", "splice", "ext",
                  "sqadd.x", "uqadd.x", "sqsub.x", "uqsub.x", "sabd", "uabd", "smulh", "umulh",
                  "abs", "neg", "cnt", "clz", "cls", "not", "rbit",
@@ -849,11 +869,15 @@ impl Pointer {
                               for op in array_ops for bits in (8, 16, 32, 64))
     fp_ops = ("ld1", "st1", "dup.x", "fadd", "fsub", "fmul", "fdiv",
               "fmin", "fmax", "fminnm", "fmaxnm", "fabs", "fneg", "fsqrt",
+              "fmla", "fmls", "fmad", "fmsb", "fnmla", "fnmls", "fnmad", "fnmsb",
               "fcmpeq", "fcmpne", "fcmpge", "fcmpgt", "fcmpuo")
     data += "".join(f'\n        | "llvm.aarch64.sve.{op}.nxv{128 // bits}f{bits}"'
                     for op in fp_ops for bits in (32, 64))
-    data += "".join(f'\n        | "llvm.aarch64.sve.compact.nxv{128 // bits}i{bits}"'
-                    for bits in (32, 64))
+    data += "".join(f'\n        | "llvm.aarch64.sve.{op}.nxv{128 // bits}i{bits}"'
+                    for op in ("compact", "sdiv", "udiv", "sdivr", "udivr") for bits in (32, 64))
+    data += "".join("\n        | " + name for name in reverse)
+    data += "".join(f'\n        | "llvm.aarch64.sve.{op}.nxv{128 // bits}i{bits}"'
+                    for op in ("sqincp", "uqincp", "sqdecp", "uqdecp") for bits in (16, 32, 64))
     arrays = Path(__file__).with_name("sve-array.rs").read_text()
     arm.write_text(text.replace(anchor, "        " + patterns + body + "        " + data + arrays + anchor))
     # stdarch's svsel_b uses the generic simd_select intrinsic.

@@ -11,8 +11,9 @@ from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_BIG_ENDIAN, arm64_const as arm
 
 tools = Path(__file__).parent
 linker = runpy.run_path(str(tools / "gnu_linker.py"))["gnu_linker"]
-base = runpy.run_path(str(tools / "target-matrix.py"))["SOURCE"].decode() + """
+base = "#![feature(f16)]\n" + runpy.run_path(str(tools / "target-matrix.py"))["SOURCE"].decode() + """
 #[lang="drop_glue"] unsafe fn drop_glue<T: PointeeSized>(_: &mut T) {}
+impl Copy for f16 {}
 impl Copy for f32 {}
 impl Copy for f64 {}
 """
@@ -21,7 +22,7 @@ impl Copy for f64 {}
 def sources():
     common, calls, defs, decls = [base], [], [], []
     expected = bytearray()
-    for ty, fmt in [("f32", ">I"), ("f64", ">Q")]:
+    for ty, fmt in [("f16", ">H"), ("f32", ">I"), ("f64", ">Q")]:
         size = struct.calcsize(fmt)
         for n in range(1, 5):
             name = f"H{n}{ty}"
@@ -35,7 +36,7 @@ def sources():
                 defs.append(f'#[unsafe(no_mangle)] pub unsafe extern "C" {signature} {{ *dst = tail; {name}({reverse}) }}')
                 args = "1.125, " * count
                 # Use typed pointers to preserve signaling NaNs and signed zeros.
-                src = 0x60000 + (40 if ty == "f64" else 0)
+                src = 0x60000 + {"f16": 80, "f32": 0, "f64": 40}[ty]
                 dst = 0x70000 + len(expected)
                 fields = ", ".join(f"*({src + i*8}usize as *const {ty})" for i in range(n))
                 tail = f"*({src+32}usize as *const {ty})"
@@ -50,6 +51,8 @@ def sources():
 
 
 def payload(ty):
+    if ty == "f16":
+        return [0x7c51, 0x8000, 0x4041, 1, 0xbc01]
     if ty == "f32":
         return [0x7fa12345, 0x80000000, 0x40812345, 1, 0xbf800001]
     return [0x7ff0123456789abc, 0x8000000000000000, 0x408123456789abcd, 1, 0xbff0000000000001]
@@ -65,7 +68,8 @@ def execute(image, expected):
         if tag == 1 and length:
             cpu.mem_write(address, image[start:start + length])
     cpu.mem_write(0x60000, b"".join(struct.pack(">I", x).ljust(8, b"\0") for x in payload("f32"))
-                  + struct.pack(">5Q", *payload("f64")))
+                  + struct.pack(">5Q", *payload("f64"))
+                  + b"".join(struct.pack(">H", x).ljust(8, b"\0") for x in payload("f16")))
     cpu.reg_write(arm.UC_ARM64_REG_SP, 0x90000)
     cpu.reg_write(arm.UC_ARM64_REG_LR, 0x50000)
     cpu.emu_start(entry, 0x50000, count=300000)
@@ -96,7 +100,7 @@ def main(compiler, plugin, compare):
                                         "-e", "update", "caller" + a + ".o", "provider" + b + ".o", "-o", "app"],
                                        cwd=d, check=True, timeout=60)
                         execute((Path(d) / "app").read_bytes(), expected)
-                        print(target, level, a, b, "80 calls passed", flush=True)
+                        print(target, level, a, b, "120 calls passed", flush=True)
 
 
 if __name__ == "__main__":

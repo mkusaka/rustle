@@ -512,7 +512,9 @@ fn check_driver_flags<'a>(
     let mcount = has("(rustle-mcount-v1)")
         && (!arm || has("(rustle-aarch64-mcount-v1)"))
         && (!rv64 || has("(rustle-rv64-mcount-v1)"));
-    let linker = target_linker(target);
+    let dynamic_linker = dynamic_musl_linker(target, flags);
+    let dynamic = dynamic_linker.is_some();
+    let linker = dynamic_linker.unwrap_or_else(|| target_linker(target));
     let bare = target.and_then(bare_linker).is_some();
     // Host build scripts and older Cranelift plugins can bypass the hosted
     // backend. Apply the last debug setting and keep metadata checks usable.
@@ -614,7 +616,16 @@ fn check_driver_flags<'a>(
         {
             return Err("linker response files are unsupported in Cranelift flags".into());
         }
-        if musl && key == "target-feature" && setting.split(',').any(|f| f.trim() == "-crt-static")
+        if dynamic
+            && key == "target-feature"
+            && setting.split(',').any(|f| f.trim() == "+crt-static")
+        {
+            return Err("conflicting dynamic and static CRT settings".into());
+        }
+        if musl
+            && !dynamic
+            && key == "target-feature"
+            && setting.split(',').any(|f| f.trim() == "-crt-static")
         {
             return Err(format!("{} requires static CRT", target.unwrap_or(TARGET)).into());
         }
@@ -622,8 +633,9 @@ fn check_driver_flags<'a>(
         // Accept only exact GNU settings and validate every occurrence.
         if (key == "linker" && super::matches_linker(setting, linker))
             || (key == "link-self-contained"
+                && !(dynamic && setting == "-linker")
                 && matches!(
-                    (musl, setting),
+                    (musl && !dynamic, setting),
                     (true, "y" | "yes" | "on") | (false, "n" | "no" | "off" | "-linker")
                 ))
             || matches!((key, setting), ("linker-features", "-lld"))
@@ -1106,13 +1118,53 @@ fn bare_linker(target: &str) -> Option<&'static str> {
     }
 }
 
+// Cargo runs target discovery with the merged rustflags before compiling.
+// Infer this opt-in from the same three options for every driver invocation.
+// check_driver_flags still validates every occurrence, including conflicts.
+pub(super) fn dynamic_musl_linker(
+    target: Option<&str>,
+    flags: &[impl AsRef<str>],
+) -> Option<&'static str> {
+    let driver = match target? {
+        crate::RV64_MUSL => "riscv64-linux-musl-gcc",
+        crate::ARM64_MUSL => "aarch64-linux-musl-gcc",
+        _ => return None,
+    };
+    let (mut linker, mut dynamic, mut external) = (false, false, false);
+    for (i, arg) in flags.iter().enumerate() {
+        let value = match codegen_arg(arg.as_ref()) {
+            Some("") => flags.get(i + 1).map(AsRef::as_ref).unwrap_or(""),
+            Some(value) => value,
+            None => continue,
+        };
+        let Some((key, setting)) = value.split_once('=') else {
+            continue;
+        };
+        match key {
+            "linker" => linker |= super::matches_linker(setting, driver),
+            "target-feature" | "target_feature" => {
+                dynamic |= setting.split(',').any(|f| f.trim() == "-crt-static")
+            }
+            "link-self-contained" | "link_self_contained" => {
+                external |= matches!(setting, "no" | "off" | "n")
+            }
+            _ => {}
+        }
+    }
+    (linker && dynamic && external).then_some(driver)
+}
+
 fn target_linker(target: Option<&str>) -> &'static str {
     target
         .and_then(|t| cross_linker(t).or_else(|| bare_linker(t)))
         .unwrap_or("gcc")
 }
 
-fn configure_linker(cmd: &mut Command, target: Option<&str>) {
+fn configure_linker(cmd: &mut Command, target: Option<&str>, flags: &[String]) {
+    if dynamic_musl_linker(target, flags).is_some() {
+        // All three validated options are already on the command line.
+        return;
+    }
     cmd.arg(format!("-Clinker={}", target_linker(target)));
     if target == Some(crate::RV64_MUSL) {
         // This nightly defaults to a dynamic CRT on RV64 musl.
@@ -1144,7 +1196,7 @@ fn rustdoc(flags: &[String]) -> Result<()> {
     if abort {
         cmd.args(["-Cpanic=abort", "-Zpanic-abort-tests"]);
     }
-    configure_linker(&mut cmd, target);
+    configure_linker(&mut cmd, target, &args);
     cmd.arg("-Clink-arg=-fuse-ld=bfd");
     Err(cmd.exec().into())
 }
@@ -1255,11 +1307,12 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
         cmd.arg("-Cpanic=abort").arg("-Zpanic-abort-tests");
     }
     if bare {
-        configure_linker(&mut cmd, target);
+        configure_linker(&mut cmd, target, flags);
         cmd.arg("-Clinker-flavor=ld");
     } else if target.is_some()
         && !probe
         && !shared_socket
+        && dynamic_musl_linker(target, flags).is_none()
         && var("RUSTLE_MODE") == "daemon"
         && (flags.iter().any(|s| s == "--test") || option(flags, "--crate-type")? == Some("bin"))
     {
@@ -1268,7 +1321,7 @@ pub fn wrapper(compiler: &str, flags: &[String]) -> Result<()> {
             .env("RUSTLE_MIXED_LINK", "1");
         cmd.arg("-Clinker-features=-lld");
     } else {
-        configure_linker(&mut cmd, target);
+        configure_linker(&mut cmd, target, flags);
     }
     if !bare {
         cmd.arg("-Clink-arg=-fuse-ld=bfd");
@@ -1721,9 +1774,42 @@ mod tests {
     }
 
     #[test]
+    fn rv64_dynamic_musl_needs_all_three_options() {
+        let target = crate::RV64_MUSL;
+        let flags = [
+            "-Clinker=riscv64-linux-musl-gcc",
+            "-Clink-self-contained=no",
+            "--codegen=target_feature=+zbb,-crt-static",
+        ]
+        .map(String::from);
+        let check = |args: &[String]| super::check_extra_flags(args, "", target);
+        assert!(check(&flags).is_ok());
+        assert!(super::check_extra_flags(&flags, "", crate::RV64).is_err());
+        assert!(super::check_extra_flags(&flags, "", crate::ARM64_MUSL).is_err());
+        let mut cmd = std::process::Command::new("rustc");
+        super::configure_linker(&mut cmd, Some(target), &flags);
+        assert_eq!(cmd.get_args().count(), 0);
+        for i in 0..flags.len() {
+            let mut incomplete = flags.to_vec();
+            incomplete.remove(i);
+            assert!(check(&incomplete).is_err());
+        }
+        for bad in [
+            "-Clinker=riscv64-linux-gnu-gcc",
+            "-Clink-self-contained=yes",
+            "-Clink-self-contained=-linker",
+            "-Ctarget-feature=+crt-static",
+        ] {
+            let mut conflict = flags.to_vec();
+            conflict.push(bad.into());
+            assert!(check(&conflict).is_err());
+        }
+    }
+
+    #[test]
     fn rv64_musl_requires_self_contained_static_crt() {
         let mut cmd = std::process::Command::new("rustc");
-        super::configure_linker(&mut cmd, Some(crate::RV64_MUSL));
+        super::configure_linker(&mut cmd, Some(crate::RV64_MUSL), &[]);
         let flags = cmd
             .get_args()
             .map(|f| f.to_str().unwrap().to_string())
@@ -1745,6 +1831,23 @@ mod tests {
         ] {
             assert!(super::check_extra_flags(&[bad.into()], "", crate::RV64_MUSL).is_err());
         }
+    }
+
+    #[test]
+    fn arm_musl_dynamic_cross_driver() {
+        let flags = [
+            "-C",
+            "linker=aarch64-linux-musl-gcc",
+            "-Clink-self-contained=no",
+            "-Ctarget-feature=-crt-static",
+        ]
+        .map(String::from);
+        assert!(super::check_extra_flags(&flags, "", crate::ARM64_MUSL).is_ok());
+        assert!(super::check_extra_flags(&flags, "", crate::ARM64).is_err());
+        assert!(super::check_extra_flags(&flags, "", crate::RV64_MUSL).is_err());
+        let mut cmd = std::process::Command::new("rustc");
+        super::configure_linker(&mut cmd, Some(crate::ARM64_MUSL), &flags);
+        assert_eq!(cmd.get_args().count(), 0);
     }
 
     #[test]

@@ -103,7 +103,7 @@ fn rustle_stack_fixes<'tcx>(
         for arg in abi.args.iter() {
             let params = arg.get_abi_param(tcx);
             let n = params.len();
-            if matches!(arg.mode, PassMode::Cast { .. }) && aarch64_hfa_params(&params)
+            if matches!(arg.mode, PassMode::Cast { .. }) && rustle_be8_hfa(&params)
                 && fp + n > 8
             {
                 // Exhaust the SIMD bank before spilling the entire record.
@@ -113,7 +113,9 @@ fn rustle_stack_fixes<'tcx>(
                     fixes.push((index, RustleStackFix::SkipV));
                 }
                 fp = 8;
-                if params[0].value_type == types::F32 {
+                if params[0].value_type == types::F16 {
+                    fixes.push((index, RustleStackFix::PackFields(n, types::F16)));
+                } else if params[0].value_type == types::F32 {
                     for start in (0..n).step_by(2) {
                         fixes.push((index + start, RustleStackFix::PackFields((n - start).min(2), types::F32)));
                     }
@@ -535,7 +537,12 @@ fn rustle_frame(name: &str, stack: u64, align: u64, size: u64, cfi: bool) -> Str
 }
 
 
-pub(crate) fn aarch64_hfa_params(params: &[AbiParam]) -> bool {
+pub(crate) fn rustle_be8_hfa(params: &[AbiParam]) -> bool {
+    aarch64_hfa_params(params) || ((1..=4).contains(&params.len())
+        && params.iter().all(|p| p.value_type == types::F16))
+}
+
+fn aarch64_hfa_params(params: &[AbiParam]) -> bool {
     (1..=4).contains(&params.len())
         && matches!(params[0].value_type, types::F32 | types::F64)
         && params.iter().all(|p| p.value_type == params[0].value_type)

@@ -58,7 +58,7 @@ def load_coff(cpu, runtime, obj, suffix, fence, events):
 TARGETS = ("aarch64-pc-windows-gnullvm", "aarch64-pc-windows-msvc")
 
 
-def main(compiler, plugin, directory, target=None, builtins=None):
+def main(compiler, plugin, directory, target=None, builtins=None, clif_only=False):
     names = [f"__aarch64_{stem}_{suffix}" for suffix in sorted({suffix for _, suffix in ORDERS})
              for stem in ("cas16", "ldadd8")]
     obj = directory / "probe.o"
@@ -76,7 +76,7 @@ def main(compiler, plugin, directory, target=None, builtins=None):
         subprocess.run(["aarch64-linux-gnu-ld", "-static", "--gc-sections", "-e", "__rust_enable_lse",
                         *retain, archive, "-o", runtime], check=True, timeout=60)
     for target in ((target,) if target else TARGETS):
-        for engine in ("llvm", plugin):
+        for engine in ((plugin,) if clif_only else ("llvm", plugin)):
             for order, suffix in ORDERS:
                 source = elf["SOURCE"].replace(b"Ordering::SeqCst},{Ordering::SeqCst",
                                                b"Ordering::SeqCst},{Ordering::Relaxed")
@@ -112,9 +112,10 @@ if __name__ == "__main__":
     parser.add_argument("plugin", type=Path)
     parser.add_argument("--target", choices=TARGETS)
     parser.add_argument("--builtins", type=Path, help="A compiler_builtins archive for the selected Windows target")
+    parser.add_argument("--clif-only", action="store_true", help="Skip the stock LLVM caller control")
     args = parser.parse_args()
     if args.builtins and not args.target:
         parser.error("--builtins requires --target")
     with tempfile.TemporaryDirectory() as tmp:
         main(args.compiler.resolve(strict=True), str(args.plugin.resolve(strict=True)),
-             Path(tmp), args.target, args.builtins.resolve(strict=True) if args.builtins else None)
+             Path(tmp), args.target, args.builtins.resolve(strict=True) if args.builtins else None, args.clif_only)

@@ -43,6 +43,7 @@ def main(compiler, plugin, wrapper, reference=None, also_wrapper=()):
         sysroot = env.get("RUSTLE_SYSROOT") or subprocess.check_output(
             [compiler, f"-Zcodegen-backend={plugin}", "--print=sysroot"], env=env,
             text=True, timeout=60).strip()
+    dynamic = {"aarch64-unknown-linux-musl": "aarch64", "riscv64gc-unknown-linux-musl": "riscv64"}
     wrappers = [wrapper, *also_wrapper]
     raw_matches = [0] * len(wrappers)
     matches = [0] * len(wrappers)
@@ -54,6 +55,15 @@ def main(compiler, plugin, wrapper, reference=None, also_wrapper=()):
                "--print=crate-name", "--print=cfg", "-Wwarnings"]
         if reference:
             expected = baseline(reference, target, args, sysroot)
+            if target in dynamic:
+                flags = [f"-Clinker={dynamic[target]}-linux-musl-gcc",
+                         "-Clink-self-contained=no", "-Ctarget-feature=-crt-static"]
+                # RV64 defaults to dynamic, ARM64 defaults to static.
+                dynamic_expected = subprocess.check_output(
+                    [reference, *args, "--sysroot", sysroot, *flags],
+                    input=b"", stderr=subprocess.PIPE, timeout=60)
+                if dynamic[target] == "riscv64" and dynamic_expected != expected[0]:
+                    raise RuntimeError("RV64 musl reference default CRT changed")
         for index, driver in enumerate(wrappers):
             result = subprocess.run([driver, compiler, *args], input=b"", capture_output=True,
                                     env=env, timeout=60)
@@ -64,6 +74,12 @@ def main(compiler, plugin, wrapper, reference=None, also_wrapper=()):
                 raw, effective = compare(driver, target, result.stdout, *expected)
                 raw_matches[index] += raw
                 matches[index] += effective
+                if target in dynamic:
+                    output = subprocess.check_output(
+                        [driver, compiler, *args, *flags],
+                        input=b"", stderr=subprocess.PIPE, env=env, timeout=60)
+                    if output != dynamic_expected:
+                        raise RuntimeError(f"{driver.name}: {target} dynamic CRT discovery mismatch")
     for index, driver in enumerate(wrappers):
         if reference:
             prefix = f"{driver.name}: " if len(wrappers) > 1 else ""

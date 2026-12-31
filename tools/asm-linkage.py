@@ -21,8 +21,8 @@ for arg, extra in (
 source.write_text(text.replace(anchor, anchor + hook) + "\n" + Path(__file__).with_suffix(".rs").read_text())
 
 # Windows ARM64 cross builds have neither a native assembler named
-# link.exe nor an ELF-compatible final linker. Import only self-contained
-# text from GNU as directly into the COFF product, before serializing it.
+# link.exe nor an ELF-compatible final linker. Import GNU assembler text and
+# supported branches directly into the COFF product before serialization.
 def patch(path, edits):
     text = path.read_text()
     for old, new in edits:
@@ -76,3 +76,21 @@ patch(source, [
 ])
 with source.open("a") as f:
     f.write("\n" + Path(__file__).with_name("winarm64-asm.rs").read_text())
+
+global_source = source.parent.parent / "global_asm.rs"
+patch(global_source, [
+    ("    for piece in template {", """    let template_start = global_asm.len();
+    for piece in template {"""),
+    (r"    global_asm.push('\n');" + "\n    if is_x86 {", r"""    global_asm.push('\n');
+    if cfg!(target_os = "linux")
+        && tcx.sess.opts.cg.linker.is_none()
+        && !tcx.sess.panic_strategy().unwinds()
+        && matches!(tcx.sess.opts.target_triple.to_string().as_str(),
+            "aarch64-pc-windows-msvc" | "aarch64-pc-windows-gnullvm")
+    {
+        rustle_arm64_naked(global_asm, template_start);
+    }
+    if is_x86 {"""),
+])
+with global_source.open("a") as f:
+    f.write("\n" + Path(__file__).with_name("winarm64-naked.rs").read_text())

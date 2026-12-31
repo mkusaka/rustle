@@ -26,6 +26,58 @@ class RV64CodegenCli(unittest.TestCase):
             with self.subTest(flag=flag), self.assertRaises(CLI["Error"]):
                 CLI["check_clif_flags"]([flag], env, inherited_target=target)
 
+    def test_dynamic_musl_driver(self):
+        target = "riscv64gc-unknown-linux-musl"
+        env = dict(RUSTLE_CLIF_ONLY="1", RUSTLE_CLIF_BACKEND="clif", RUSTLE_BACKEND="adapter",
+                   RUSTLE_CLIF_VERSION="Cranelift version: X")
+        flags = ["-Clinker=riscv64-linux-musl-gcc", "-Clink-self-contained=no",
+                 "--codegen=target_feature=+zbb,-crt-static"]
+        check = CLI["check_clif_flags"]
+        check(flags, env, inherited_target=target)
+        for rustdoc in (False, True):
+            args = ["--target", target, "-C", "linker=riscv64-linux-musl-gcc", *flags[1:]]
+            CLI["clif_flags"](args, env.copy(), rustdoc=rustdoc)
+            self.assertNotIn("-Clinker=riscv64-linux-gnu-gcc", args)
+            self.assertNotIn("-Ctarget-feature=+crt-static", args)
+            self.assertNotIn("-Clink-self-contained=yes", args)
+        for i in range(3):
+            with self.assertRaises(CLI["Error"]):
+                check(flags[:i]+flags[i+1:], env, inherited_target=target)
+        for bad in ("-Clinker=riscv64-linux-gnu-gcc", "-Clink-self-contained=yes",
+                    "-Clink-self-contained=-linker", "-Ctarget-feature=+crt-static"):
+            with self.assertRaises(CLI["Error"]):
+                check([*flags, bad], env, inherited_target=target)
+        for wrong in (RV64, "aarch64-unknown-linux-musl"):
+            with self.assertRaises(CLI["Error"]):
+                check(flags, env, inherited_target=wrong)
+
+    def test_arm_dynamic_musl_driver(self):
+        target = "aarch64-unknown-linux-musl"
+        env = dict(RUSTLE_CLIF_ONLY="1", RUSTLE_CLIF_BACKEND="clif", RUSTLE_BACKEND="adapter",
+                   RUSTLE_CLIF_VERSION="Cranelift version: X")
+        flags = ["-Clinker=aarch64-linux-musl-gcc", "-Clink-self-contained=no",
+                 "-Ctarget-feature=-crt-static"]
+        for rustdoc in (False, True):
+            args = ["--target", target, *flags]
+            CLI["clif_flags"](args, env.copy(), rustdoc=rustdoc)
+            self.assertNotIn("-Clinker=aarch64-linux-gnu-gcc", args)
+        for wrong in ("aarch64-unknown-linux-gnu", "riscv64gc-unknown-linux-musl"):
+            with self.assertRaises(CLI["Error"]):
+                CLI["check_clif_flags"](flags, env, inherited_target=wrong)
+
+    def test_inline_musl_driver(self):
+        allow = CLI["inline_config_allowed"]
+        for target, arch in ((CLI["ARM64_MUSL"], "aarch64"), (CLI["RV64_MUSL"], "riscv64")):
+            driver = f"-Clinker={arch}-linux-musl-gcc"
+            flags = f"['{driver}','-Ctarget-feature=-crt-static','-Clink-self-contained=no']"
+            self.assertTrue(allow(f"target.{target}.rustflags={flags}"))
+            self.assertTrue(allow(f"target.'{target}'.rustflags={flags}"))
+            self.assertFalse(allow(f"target.{target}.rustflags=['{driver}']"))
+            for key in ("build.rustflags", "host.rustflags", "profile.dev.rustflags",
+                        "target.'cfg(unix)'.rustflags", "target.aarch64-unknown-linux-gnu.rustflags",
+                        "target.aarch64-unknown-linux-musl.rustdocflags"):
+                self.assertFalse(allow(f"{key}={flags}"))
+
     def test_mcount_rejects_fentry(self):
         version = "Cranelift version: test (rustle-mcount-v1) (rustle-rv64-mcount-v1) (rustle-fentry-v1)"
         with self.assertRaises(CLI["Error"]):

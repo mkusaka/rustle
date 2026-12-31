@@ -86,6 +86,42 @@ fn halt(_: &core::panic::PanicInfo<'_>) -> ! {
     loop { core::hint::spin_loop() }
 }
 
+fn check_duration() -> usize {
+    use core::time::Duration;
+    for (s, nanos) in black_box([
+        (0u64, 1u32), (1, 0), (1 << 55, 500_000_000), (u64::MAX, 999_999_999),
+    ]) {
+        let total = u128::from(s) * 1_000_000_000 + u128::from(nanos);
+        let d = Duration::from_nanos_u128(total);
+        if d.as_secs() != s || d.subsec_nanos() != nanos || d.as_nanos() != total {
+            return 10;
+        }
+        if d.as_millis() != total / 1_000_000 || d.as_micros() != total / 1_000
+            || d.checked_div(3).unwrap().as_nanos() != total / 3 {
+            return 11;
+        }
+    }
+    let max = black_box(Duration::MAX);
+    if max.checked_add(Duration::from_nanos(1)).is_some()
+        || max.saturating_mul(2) != max || max.checked_div(0).is_some() {
+        return 12;
+    }
+    // Exact binary fractions land halfway between adjacent nanoseconds.
+    // Both ties must select the even integer, in opposite directions.
+    for (seconds, ns) in black_box([(-0.0, 0), (1.0 / 1024.0, 976_562), (3.0 / 1024.0, 2_929_688)]) {
+        if Duration::try_from_secs_f64(seconds).ok() != Some(Duration::from_nanos(ns))
+            || Duration::try_from_secs_f32(seconds as f32).ok() != Some(Duration::from_nanos(ns)) {
+            return 13;
+        }
+    }
+    for seconds in black_box([-1.0, f64::NAN, f64::INFINITY, 18_446_744_073_709_551_616.0]) {
+        if Duration::try_from_secs_f64(seconds).is_ok() {
+            return 14;
+        }
+    }
+    0
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn run_probe() -> usize {
     A8.store(black_box(0x89), Ordering::Relaxed);
@@ -110,6 +146,8 @@ pub extern "C" fn run_probe() -> usize {
         && core::intrinsics::fma(black_box(2.0f128), 3.0, -1.0) == 5.0;
     if !ok { return 1; }
     if !check_varargs() { return 3; }
+    let status = check_duration();
+    if status != 0 { return status; }
     vectors::run()
 }
 """
@@ -171,7 +209,7 @@ def check(compiler, plugin, target, lto=False):
         run(prefix + "ld", "--gc-sections", "--no-relax", "-o", "probe", "entry.o",
             f"target/{target}/debug/libsoft_probe.a")
         run("qemu-" + arch, *cpu, "./probe", timeout=30)
-        print(f"{target} rebuilt core, compiler-builtins, VaList and portable SIMD execution passed", flush=True)
+        print(f"{target} rebuilt core, compiler-builtins, VaList, Duration and portable SIMD execution passed", flush=True)
         # Link the independent raw-register cases against this freshly
         # produced archive, including the compiler-builtins it bundles.
         run(sys.executable, Path(__file__).resolve().with_name("test-cross-softfloat.py"),

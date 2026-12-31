@@ -18,18 +18,32 @@
                 };
                 ptr.rustle_sve_address(fx, ret.layout().backend_repr)
             };
-            let op = intrinsic.split('.').nth(3).unwrap();
+            let op = if intrinsic.starts_with("llvm.vector.reverse.") {
+                "rev"
+            } else {
+                intrinsic.split('.').nth(3).unwrap()
+            };
             let inputs = match op {
                 "and" | "bic" | "eor" | "nand" | "nor" | "orn" | "orr" => 3,
                 "brka" | "brkb" if intrinsic.contains(".z.") => 2,
                 "brka" | "brkb" | "brkn" | "brkpa" | "brkpb" => 3,
-                "ptrue" | "convert" | "wrffr" | "rdffr" | "dup" => 1,
+                "ptrue" | "convert" | "wrffr" | "rdffr" | "dup" | "rev" => 1,
                 _ => 2,
             };
             if args.len() != inputs {
                 bug_on_incorrect_arg_count(intrinsic);
             }
             match op {
+                "rev" => {
+                    let src = pred(fx, 0);
+                    let dst = output(fx);
+                    let element: u32 = match intrinsic.rsplit('.').next().unwrap() {
+                        "nxv16i1" => 0, "b16" => 1, "b32" => 2, "b64" => 3,
+                        _ => unreachable!(),
+                    };
+                    let words = [0x8580_0000, 0x0534_4000 | (element << 22), 0xe580_0020];
+                    let _ = rustle_arm_system_leaf(fx, &words, &[src, dst], 0);
+                }
                 "ptrue" => {
                     let pattern = args[0].node.constant()
                         .and_then(|c| crate::constant::eval_mir_constant(fx, c).0.try_to_scalar_int())

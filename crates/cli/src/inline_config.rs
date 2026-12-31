@@ -283,13 +283,21 @@ pub(super) fn allowed_codegen_option(arg: &str, target_rustflags: bool) -> bool 
 // Keep Cargo in charge of merging rustflags and choosing their precedence.
 // Accept only complete options. Keep response files, backend selectors and
 // encoded argument separators out of both compiler and rustdoc flags.
-fn allowed_flags(value: &toml::Value, rustdoc: bool, target_rustflags: bool) -> bool {
+fn allowed_flags(
+    value: &toml::Value,
+    rustdoc: bool,
+    target_rustflags: bool,
+    target: Option<&str>,
+) -> bool {
     if value.as_str().is_some_and(|s| s.contains(char::is_control)) {
         return false;
     }
     let Some(words) = config_args(value) else {
         return false;
     };
+    // Only an explicit musl target may name its dynamic cross driver.
+    // Reject incomplete combinations before handing the config to Cargo.
+    let dynamic = crate::cranelift::dynamic_musl_linker(target, &words);
     let mut args = words.into_iter();
     while let Some(word) = args.next() {
         if !rustdoc && matches!(word, "-g" | "-O") {
@@ -329,6 +337,10 @@ fn allowed_flags(value: &toml::Value, rustdoc: bool, target_rustflags: bool) -> 
             return false;
         }
         match option {
+            "-C" | "--codegen"
+                if arg.strip_prefix("linker=").is_some_and(|setting| {
+                    dynamic.is_some_and(|driver| crate::matches_linker(setting, driver))
+                }) => {}
             "-C" | "--codegen" if allowed_codegen_option(arg, target_rustflags) => {}
             // Only native libraries. Do not add Rust crate search paths or linker arguments.
             "-L" if arg.starts_with("native=/") => {}
@@ -480,6 +492,7 @@ fn allowed(text: &str) -> bool {
                                     args,
                                     field == "rustdocflags",
                                     field == "rustflags",
+                                    (field == "rustflags").then_some(key.as_str()),
                                 ),
                                 "runner" => config_args(args).is_some(),
                                 // Cargo evaluates the predicate. The compiler wrapper then
@@ -539,7 +552,15 @@ fn allowed(text: &str) -> bool {
                             // Restrict panic policy and profile inputs to build and target rustflags.
                             let target_rustflags =
                                 key == "build.rustflags" || target_field(key) == Some("rustflags");
-                            allowed_flags(args, key.ends_with(".rustdocflags"), target_rustflags)
+                            let target = key
+                                .strip_prefix("target.")
+                                .and_then(|s| s.strip_suffix(".rustflags"));
+                            allowed_flags(
+                                args,
+                                key.ends_with(".rustdocflags"),
+                                target_rustflags,
+                                target,
+                            )
                         }
                     })
             });
@@ -986,6 +1007,38 @@ pub(crate) fn validate(values: &[&str]) -> crate::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inline_dynamic_musl_driver_is_target_specific() {
+        for (target, arch) in [
+            (crate::RV64_MUSL, "riscv64"),
+            (crate::ARM64_MUSL, "aarch64"),
+        ] {
+            let driver = format!("-Clinker={arch}-linux-musl-gcc");
+            let settings = format!(
+                r#"["{driver}","-Ctarget-feature=-crt-static","-Clink-self-contained=no"]"#
+            );
+            assert!(super::allowed(&format!(
+                "target.{target}.rustflags={settings}"
+            )));
+            assert!(super::allowed(&format!(
+                "target.'{target}'.rustflags={settings}"
+            )));
+            assert!(!super::allowed(&format!(
+                "target.{target}.rustflags=['{driver}']"
+            )));
+            for key in [
+                "build.rustflags",
+                "host.rustflags",
+                "profile.dev.rustflags",
+                "target.'cfg(unix)'.rustflags",
+                "target.aarch64-unknown-linux-gnu.rustflags",
+                "target.aarch64-unknown-linux-musl.rustdocflags",
+            ] {
+                assert!(!super::allowed(&format!("{key}={settings}")));
+            }
+        }
+    }
+
     #[test]
     fn file_build_directory_templates() -> crate::Result<()> {
         let tmp = tempfile::tempdir()?;

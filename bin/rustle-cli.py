@@ -70,12 +70,12 @@ Use hosted for the optional LLVM build or direct to require Rattle.
 Set RUSTLE_ENGINE=baseline or verified with RUSTLE_VERIFIED for reference builds.
 Use --release for oneshot O3 builds with the MIR adapter.
 Set RUSTLE_EXTENDED=1 for experimental optimized MIR with the native plugin.
-Host x86_64-unknown-linux-gnu. Cross-compile with --target aarch64-unknown-linux-gnu, --target aarch64-unknown-linux-musl (static), --target riscv64gc-unknown-linux-gnu, --target riscv64gc-unknown-linux-musl (static) or --target s390x-unknown-linux-gnu.
+Host x86_64-unknown-linux-gnu. Cross-compile with --target aarch64-unknown-linux-gnu, --target aarch64-unknown-linux-musl (static by default), --target riscv64gc-unknown-linux-gnu, --target riscv64gc-unknown-linux-musl (static by default) or --target s390x-unknown-linux-gnu.
 """
 if ARM_HOST:
     USAGE = USAGE.split("Set RUSTLE_OHM_MIR", 1)[0] + (
         "Host aarch64-unknown-linux-gnu uses oneshot Cranelift-only builds.\n"
-        "Cross-compile with --target x86_64-unknown-linux-gnu, --target aarch64-unknown-linux-musl (static), --target riscv64gc-unknown-linux-gnu, --target riscv64gc-unknown-linux-musl (static) or --target s390x-unknown-linux-gnu.\n"
+        "Cross-compile with --target x86_64-unknown-linux-gnu, --target aarch64-unknown-linux-musl (static by default), --target riscv64gc-unknown-linux-gnu, --target riscv64gc-unknown-linux-musl (static by default) or --target s390x-unknown-linux-gnu.\n"
     )
 
 
@@ -423,7 +423,7 @@ def allowed_codegen_option(arg, target_rustflags=False):
         item.startswith(("+", "-")) and valid(item[1:]) for item in value.split(","))
 
 
-def allowed_flags(value, *, rustdoc=False, target_rustflags=False):
+def allowed_flags(value, *, rustdoc=False, target_rustflags=False, target=None):
     # Cargo merges the original settings. Never turn an option value into
     # a response file or a second CARGO_ENCODED_RUSTFLAGS argument.
     def control(text):
@@ -434,6 +434,7 @@ def allowed_flags(value, *, rustdoc=False, target_rustflags=False):
     words = config_args(value)
     if not words:
         return False
+    dynamic = dynamic_musl(target, words)
     args = iter(words)
     for word in args:
         if not rustdoc and word in ("-g", "-O"):
@@ -453,6 +454,8 @@ def allowed_flags(value, *, rustdoc=False, target_rustflags=False):
         if control(arg):
             return False
         if option in ("-C", "--codegen"):
+            if dynamic and arg.startswith("linker=") and matches_linker(arg[7:], MUSL_LINKERS[target]):
+                continue
             if not allowed_codegen_option(arg, target_rustflags):
                 return False
         elif option == "-L" or (rustdoc and option == "--library-path"):
@@ -540,7 +543,8 @@ def inline_config_allowed(text, *, targets_only=False):
             # check_clif_flags also verifies Cargo's choice per compilation.
             return any(matches_linker(args, driver) for driver in ("gcc", *CROSS_LINKERS.values()))
         return field in ("rustflags", "rustdocflags") and allowed_flags(
-            args, rustdoc=field == "rustdocflags", target_rustflags=field == "rustflags")
+            args, rustdoc=field == "rustdocflags", target_rustflags=field == "rustflags",
+            target=key if field == "rustflags" else None)
     key, _, value = text.partition("=")
     key, value = key.strip(" \t"), value.strip(" \t")
     quoted = value[1:-1] if len(value) >= 2 and value[0] in ("'", '"') and value[0] == value[-1] else None
@@ -571,7 +575,8 @@ def inline_config_allowed(text, *, targets_only=False):
             return len(table) == 1 and config_args(args) is not None
         return len(table) == 1 and allowed_flags(
             args, rustdoc=key.endswith(".rustdocflags"),
-            target_rustflags=key == "build.rustflags" or target_field(key) == "rustflags")
+            target_rustflags=key == "build.rustflags" or target_field(key) == "rustflags",
+            target=key[7:-10] if key.startswith("target.") and key.endswith(".rustflags") else None)
     if key == "doc.extern-map.std" and quoted in ("local", "remote"):
         return True
     if key == "doc.extern-map.std" or re.fullmatch(r"doc\.extern-map\.registries\.[A-Za-z0-9_-]+", key):
@@ -1036,6 +1041,32 @@ def cargo_target_info(flags, target):
     ]
 
 
+MUSL_LINKERS = {RV64_MUSL: "riscv64-linux-musl-gcc", ARM64_MUSL: "aarch64-linux-musl-gcc"}
+
+
+def dynamic_musl(target, flags):
+    # Use the same opt-in for discovery, compilation and rustdoc.
+    # check_clif_flags rejects conflicting settings on any occurrence.
+    if target not in MUSL_LINKERS:
+        return False
+    linker = dynamic = external = False
+    for i, arg in enumerate(flags):
+        value = codegen_arg(arg)
+        if value is None:
+            continue
+        if not value and i+1 < len(flags):
+            value = flags[i+1]
+        key, _, setting = value.partition("=")
+        key = key.replace("_", "-")
+        if key == "linker":
+            linker |= matches_linker(setting, MUSL_LINKERS[target])
+        elif key == "target-feature":
+            dynamic |= any(f.strip() == "-crt-static" for f in setting.split(","))
+        elif key == "link-self-contained":
+            external |= setting in ("no", "off", "n")
+    return linker and dynamic and external
+
+
 def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
     line = clif_version_line(env.get("RUSTLE_CLIF_VERSION", ""))
     markers = line.split()
@@ -1044,7 +1075,10 @@ def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
         target = inherited_target
     bare = target in BARE_LINKERS
     linker = BARE_LINKERS.get(target) or CROSS_LINKERS.get(target, "gcc")
-    musl = target in (ARM64_MUSL, RV64_MUSL)
+    dynamic = dynamic_musl(target, flags)
+    if dynamic:
+        linker = MUSL_LINKERS[target]
+    musl = target in (ARM64_MUSL, RV64_MUSL) and not dynamic
     arm = (target or TARGET) in ("aarch64-unknown-linux-gnu", ARM64_MUSL)
     rv64 = (target or TARGET) in ("riscv64gc-unknown-linux-gnu", RV64_MUSL)
 
@@ -1122,6 +1156,8 @@ def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
         if (key in ("link-arg", "link-args", "pre-link-arg", "pre-link-args")
                 and any(arg.startswith("@") for arg in setting.replace(",", " ").split())):
             raise Error("linker response files are unsupported in Cranelift flags")
+        if dynamic and key == "target-feature" and any(f.strip() == "+crt-static" for f in setting.split(",")):
+            raise Error("conflicting dynamic and static CRT settings")
         if musl and key == "target-feature" and any(f.strip() == "-crt-static" for f in setting.split(",")):
             raise Error(f"{target} requires static CRT")
         # Cargo can supply an explicit target linker. Validate each option
@@ -1129,7 +1165,7 @@ def check_clif_flags(flags, env, *, rustdoc=False, inherited_target=None):
         if ((key == "linker" and matches_linker(setting, linker))
                 or (key == "linker-flavor" and setting in (("ld", "gnu") if bare else ("gcc", "gnu-cc")))
                 or (key == "linker-features" and setting == "-lld")
-                or (key == "link-self-contained" and setting in (
+                or (key == "link-self-contained" and not (dynamic and setting == "-linker") and setting in (
                     ("y", "yes", "on") if musl else ("n", "no", "off", "-linker")))
                 or (not bare and key in ("link-arg", "link-args") and setting == "-fuse-ld=bfd")):
             continue
@@ -1426,6 +1462,9 @@ def clif_flags(flags, env, *, rustdoc=False):
     flags[:0] = prefix
     if bare:
         flags.extend(["-Clinker=" + BARE_LINKERS[target], "-Clinker-flavor=ld"])
+        return
+    if dynamic_musl(target, flags):
+        flags.append("-Clink-arg=-fuse-ld=bfd")
         return
     linker = CROSS_LINKERS.get(target, "gcc")
     native = ROOT / "crates/cli/target/release/cargo-rustle"

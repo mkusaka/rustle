@@ -183,15 +183,41 @@ checks rounding for binary128 casts and saturating conversions back
 to integers, including NaNs, infinities and signed zero. At O0 and O3
 it checks 124 results and traces all ten Cranelift helper entries.
 
+The [runtime rebuild](../tools/test-aarch64-windows-builtins.py)
+takes the compiler and plugin paths and `--target aarch64-pc-windows-msvc`
+or `--target aarch64-pc-windows-gnullvm`. It uses Cargo offline with the
+pinned library sources to rebuild `core` and `compiler_builtins` and
+selects Cranelift for both host build scripts and Windows target code.
+The helper crate uses optimization level 3 so its build script enables
+the optimized atomic paths. The host tools use the installed host sysroot.
+The probe executes integer and outlined atomic callers in Unicorn,
+including the atomic LSE and fallback paths.
+
 On Linux hosts, Windows ARM64 MSVC and GNU-LLVM cross builds with the
-default linker and aborting panics can assemble self-contained text with
-GNU AArch64 tools. The backend imports the text and symbol definitions
-into the main COFF object. It rejects unresolved relocations, data and
-unsupported symbol bindings. Windows unwind metadata for handwritten
-assembly and native OS startup remain outside this check. The
+default linker and aborting panics can assemble text with GNU AArch64
+tools. The backend imports the text and symbol definitions into the
+main COFF object. It translates aligned, zero-addend `B` and `BL` branches
+to Windows branch relocations. The probe executes a Rust function in
+the original codegen unit and a second Rust function in another object.
+For same-object text and data definitions, it also translates zero-addend
+`ADRP`, `ADD` and scaled load/store relocations. The probe checks addresses
+and 8- to 128-bit loads and stores at nonzero offsets within a page.
+Other relocations, assembly data sections and unsupported symbol
+bindings are rejected.
+Windows unwind metadata for handwritten assembly and native OS startup
+remain outside this check. The
 [assembly probe](../tools/test-aarch64-windows-asm.py) tests standalone
 objects and archives, local and global symbols, the x18 platform
 register, the x19 callee-saved register and the stack pointer.
+
+The importer also recognizes rustc's public naked function declarations
+for these targets. It preserves each function's section name, alignment,
+external binding and COFF COMDAT duplicate policy. The probe executes two
+separate naked functions from each standalone object and archive.
+On GNU-LLVM, the runtime rebuild additionally enters `__chkstk` and checks
+the exact page accesses for five stack sizes as well as preservation of
+the stack pointer, x15 and x18. These checks use mapped memory in Unicorn.
+
 ### Binary128 math on AArch64 and RV64 musl
 
 On AArch64 and RV64 Linux musl, C `long double` has the binary128 ABI.
@@ -417,17 +443,17 @@ encodings, the widening operation used by core, indirect calls and a ninth
 argument on the stack. It runs at O0 and O3. This is scalar coverage.
 
 For the BE8 GNU, musl and NetBSD targets, the fixed C ABI also accepts
-unpacked `#[repr(C)]` records of one to four `f32` or one to four `f64`
-fields. A record that cannot fit in the remaining SIMD registers goes
+unpacked `#[repr(C)]` records of one to four fields of the same type (`f16`, `f32`
+or `f64`). A record that cannot fit in the remaining SIMD registers goes
 entirely on the stack. A final unpaired single occupies the first four
 bytes of its word, unlike a standalone scalar spill.
 
 Run `python3 tools/test-aarch64-be-hfa.py RUSTC PLUGIN` for Rustle alone.
 Add `--compare` for the stock control and calls in both directions.
-The probe tests 80 signatures at O0 and O3 per target, checking field
+The probe tests 120 signatures at O0 and O3 per target, checking field
 order, the trailing scalar, signaling NaN bits, signed zero and subnormal
-values. The three-target comparison passed 1,920 calls including the
-480 stock controls. This does not cover variadic records or the strict
+values. The three-target comparison passed 2,880 calls including the
+720 stock controls. This does not cover variadic records or the strict
 BE8 Hermit and bare-metal soft-float ABIs.
 
 The Linux GNU and musl targets use outlined atomics by default for
@@ -1209,7 +1235,10 @@ uses Cargo and `rust-src` from the pinned nightly toolchain. It builds
 directory, using Rustle for both host build scripts and target crates.
 It then runs the program and links the scalar probe against the new
 archive. The kernel also checks 8-, 16-, 32- and 64-bit atomic loads
-and stores. On RV64IM the probe requires diagnostics for direct
+and stores. It checks `core::time::Duration` up to the last nanosecond
+of `Duration::MAX`, including checked and saturating arithmetic,
+ties-to-even conversion from binary fractions and rejection of
+out-of-range floating-point seconds. On RV64IM the probe requires diagnostics for direct
 128-bit atomic loads and stores, and for 64-bit atomic addition and
 compare-exchange.
 
@@ -1375,6 +1404,54 @@ per signedness against a separate calculation with 32-bit limbs.
 The [fallback test](../tools/test-intrinsic-fallback.py) checks the
 unoptimized x86-64 call sites with and without
 `-Zforce-intrinsic-fallback` and runs the optimized programs in both modes.
+
+Checked `i128` and `u128` multiplication uses the same wide product
+on little-endian AArch64, RV64 and x86-64 ELF targets with 64-bit pointers.
+The [checked multiplication probe](../tools/probe-cross-wide-mul.py)
+uses 15 Linux, freestanding and NuttX targets by default.
+A product overflows if its upper half differs from the sign extension
+or zero extension of the low half. The probe links a `no_core` Rust
+object and a freestanding C caller directly with GNU ld, with no Rust
+runtime or libc. At each optimization level it checks 3,872 products
+against Python integers, including signed minima, narrow carry
+boundaries and values on either side of the signed overflow threshold.
+QEMU uses the Linux exit syscall for freestanding targets.
+
+```sh
+python3 tools/probe-cross-wide-mul.py "$root/bin/rustc" "$plugin"
+```
+
+Pass `--divide` to the same command to check 128-bit division and
+remainder by constant powers of two. These expressions use shifts and
+masks without a division runtime. For signed operands, the quotient
+rounds toward zero and the remainder retains the dividend's sign.
+The probe checks positive and negative divisors through the signed
+minimum, including shifts on both sides of the 64-bit limb boundary.
+Variable divisors, divisors other than powers of two, and signed −1
+retain the existing runtime calls.
+
+Use `--all-elf` to query target specifications and combine both checks.
+The pinned compiler lists 32 AArch64, 18 RV64 and 34 x86-64 targets
+matching these conditions. The probe reuses one C driver per ABI and
+checks 6,226 results per target at each optimization level. Select
+`--level 0` or `--level 3` to run a single level. These checks exercise
+scalar code and the C calling convention. They do not boot or link
+against the individual target operating systems. For Fuchsia the
+driver reserves shadow stack storage in x18 on AArch64 or gp on RV64.
+GNU ld 2.44 cannot
+merge the PAuth property note. For `aarch64-unknown-linux-pauthtest`
+the probe checks that the allocated note exists, then runs a copy
+without the note after verifying identical executable sections.
+[The PAuth probe](../tools/test-aarch64-pauth.py) compares the original
+metadata separately.
+
+Of these 84 targets, 80 use the freestanding driver. Fortanix SGX
+and Linux MemorySanitizer require specific unsupported diagnostics.
+The AddressSanitizer and ThreadSanitizer targets use the GNU system
+runtime before libc. The probe executes the address checks with leak
+detection disabled. By default it checks ThreadSanitizer linkage only.
+Set `RUSTLE_TEST_SYSTEM_TSAN=1` to execute that binary on a compatible
+host. Diagnostic and link-only checks do not count as arithmetic runs.
 
 ### RV64 GNU and musl volatile transfers
 
@@ -2096,6 +2173,25 @@ interleaving, deinterleaving, transposition, indexed lookup, splicing and
 constant extraction on integer arrays. It also tests compaction of 32-
 and 64-bit values selected by a comparison. Both tests use the public
 stdarch API at O3.
+
+The [reverse probe](../tools/test-aarch64-sve-reverse.py) reverses
+predicates and data vectors and checks saturating vector increments and
+decrements by a predicate count. The [width probe](../tools/test-aarch64-sve-width.py)
+checks the scalar equivalents for all four predicate element widths,
+including saturation at the 32-bit and 64-bit integer limits. These
+tests also run at O3.
+
+The [multiply-accumulate probe](../tools/test-aarch64-sve-fused.py)
+checks four wrapping integer forms and eight fused floating-point forms
+for inlined stdarch calls. The f32 and f64 cases include signed zeros,
+nonfinite inputs and cancellation where rounding the product before
+addition changes the expected result.
+
+The [shift and division probe](../tools/test-aarch64-sve-shift.py)
+checks lane-wise logical and arithmetic shifts and bit clearing, including
+shift amounts at or above the lane width. It also checks both operand
+orders for 32-bit and 64-bit signed and unsigned division, including
+zero divisors and the most negative signed value divided by minus one.
 
 ### AArch64 absolute min/max and power-of-two scaling
 
