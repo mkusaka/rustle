@@ -371,9 +371,10 @@ members, `-p`, `--workspace` and `--exclude`.
 A workspace can build a host tool and an ARM64 binary in one invocation.
 Cargo may query platform information even for unselected members. Rustle
 forwards the pinned Cargo's standard target information probe to Cranelift
-for other built-in triples, such as wasm32-unknown-unknown. This requires
-the backend to answer the query and does not enable compilation for those
-targets.
+for other built-in triples, such as wasm32-unknown-unknown. The query
+accepts cfg and lint switches that Cargo inserts before `--target`, such as
+`RUSTFLAGS="-Dwarnings --cfg guest"`. The other platform must support the
+query. Compiling for it still requires a supported code generation target.
 For target selection, Rustle matches member names, versions and exact
 IDs from `cargo pkgid` against Cargo metadata without dependencies.
 For a member at version `0.1.0`, `-p guest@0`, `-p guest@0.1` and

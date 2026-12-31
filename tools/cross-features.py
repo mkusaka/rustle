@@ -76,7 +76,7 @@ const RUSTLE_AARCH64_INTRINSICS: &[&str] = &[
 fn rustle_outline_runtime(sess: &EarlySession) -> bool {
     matches!(sess.opts.target_triple.to_string().as_str(),
         "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl"
-        | "aarch64-linux-android" | "aarch64-oe-linux-gnu"
+        | "aarch64-linux-android" | "aarch64-oe-linux-gnu" | "aarch64-unknown-fuchsia"
         | "aarch64-unknown-freebsd" | "aarch64-unknown-openbsd"
         | "aarch64-pc-windows-gnullvm" | "aarch64-pc-windows-msvc")
 }

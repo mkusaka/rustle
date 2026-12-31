@@ -323,6 +323,7 @@ impl Copy for f64 {}
     if with_math:
         source += """
 #[rustc_intrinsic] fn sqrt<T>(x: T) -> T;
+#[rustc_intrinsic] fn powi<T>(x: T, n: i32) -> T;
 #[rustc_intrinsic] fn fma<T>(x: T, y: T, z: T) -> T;
 #[rustc_intrinsic] fn fmuladd<T>(x: T, y: T, z: T) -> T;
 """
@@ -401,6 +402,20 @@ pub extern "C" fn probe_rem_{ty}(x: {ty}, y: {ty}) -> {ty} {{ x % y }}
 pub extern "C" fn probe_{name}_{ty}(x: {ty}, y: {ty}) -> {ty} {{ {expr} }}
 """
                     check(name, x, y, expected)
+            # Retain signed exponent bits in a freestanding no_core crate
+            # without requiring Neg for i32.
+            for suffix, x, n, expected in (
+                ("reciprocal", -2.0, -3, -0.125), ("min", -1.0, -(1 << 31), 1.0),
+                ("odd", -1.0, (1 << 24) + 1, -1.0), ("zero", -0.0, 3, -0.0),
+            ):
+                name = "powi_" + suffix
+                source += f"""
+#[unsafe(no_mangle)]
+pub extern "C" fn probe_{name}_{ty}(x: {ty}, y: {ty}) -> {ty} {{
+    powi(x, {n & 0xffff_ffff}u32 as i32)
+}}
+"""
+                check(name, x, 0.0, expected)
             for name in ("sqrt", "fma", "fmuladd"):
                 expr = "sqrt(x)" if name == "sqrt" else f"{name}(x, y, -1.0)"
                 source += f"""
@@ -527,7 +542,7 @@ def main(compiler, backend, target, runtime):
             run(*runner, "./probe")
             math_note = " and math intrinsics" if with_math else ""
             if with_math and not with_transcendentals:
-                math_note = ", fmod, sqrt, fma and fmuladd"
+                math_note = ", fmod, powi, sqrt, fma and fmuladd"
             print(f"{target} O{level} scalar arithmetic{math_note}, comparisons, "
                   f"{count[0]} casts, {count[1]} sign and {count[2]} rounding checks passed", flush=True)
 

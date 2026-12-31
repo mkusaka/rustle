@@ -93,7 +93,9 @@ def test(compiler, plugin, target, features, directory):
 def check_other_targets(compiler, plugin, directory):
     fixture = runpy.run_path(str(Path(__file__).with_name("test-aarch64-cas.py")))["SOURCE"]
     for target in ("aarch64-unknown-fuchsia", "aarch64-unknown-uefi"):
-        for feature in ("+outline-atomics", "-outline-atomics"):
+        features = ("-outline-atomics",) if target.endswith("-fuchsia") else (
+            "+outline-atomics", "-outline-atomics")
+        for feature in features:
             args = [compiler, f"-Zcodegen-backend={plugin}", f"--target={target}",
                     f"-Ctarget-feature={feature}", "-Cpanic=abort"]
             cfg = subprocess.check_output(args + ["--print=cfg"], text=True)

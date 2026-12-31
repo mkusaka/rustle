@@ -197,6 +197,15 @@ class WorkspaceSelection(unittest.TestCase):
         for extra in ("--emit=obj", "--print=link-args", "@args"):
             with self.assertRaises(cli["Error"]):
                 cli["check_clif_flags"]([*flags, extra], {})
+        for extra in ('-Dwarnings --cfg foo --cfg=feature="arm"',
+                      "--check-cfg=cfg(foo) -A dead_code --cap-lints warn",
+                      "--deny=warnings -Funsafe_code --force-warn missing_docs"):
+            query = [*flags[:4], *extra.split(), *flags[4:]]
+            self.assertEqual(cli["check_clif_flags"](query, {}), (flags[5], False))
+        for extra in ("--cfg", "--cfg=", "-W", "--cfg @args", "--cfg --emit=obj",
+                      "--cfg foo --print=link-args", "--target fake", "--emit=obj", "input.rs", "@args"):
+            with self.assertRaises(cli["Error"]):
+                cli["check_clif_flags"]([*flags[:4], *extra.split(), *flags[4:]], {})
         for system in ("none", "nuttx"):
             for profile, abi in (("base", "eabi"), ("main", "eabi"), ("main", "eabihf")):
                 flags[5] = f"thumbv8m.{profile}-{system}-{abi}"

@@ -61,3 +61,10 @@ for cli in "$repo/crates/cli/target/debug/cargo-rustle" "$repo/bin/rustle-cli.py
     "$cli" rustle test --offline --target aarch64-unknown-linux-gnu >stdout
     test "$(grep -Fc '1 passed; 0 failed' stdout)" -eq 2
 done
+
+# QEMU user mode cannot reliably re-exec the copied guest binary via PATH.
+# Exercise the unmodified std process tests on the native ARM64 host.
+LD_LIBRARY_PATH="$root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    python3 "$repo/tools/test-cross-std-integration.py" "$root/bin/rustc" "$plugin" \
+        aarch64 --rustle-only --stage-process "$work/process"
+sh "$work/process/run.sh"

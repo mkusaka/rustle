@@ -41,10 +41,40 @@ codegen-units = 8
 
 SOURCE = """
 #![no_std]
-#![feature(f16, f128, core_intrinsics)]
+#![feature(f16, f128, core_intrinsics, portable_simd, repr_simd, c_variadic_int128)]
 #![allow(internal_features)]
+mod vectors;
 use core::hint::black_box;
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+
+use core::ffi::VaList;
+
+#[inline(never)]
+unsafe fn scan(args: &mut VaList<'_>) -> bool {
+    unsafe {
+        args.next_arg::<u64>() == 42
+            && args.next_arg::<f64>().to_bits() == (-0.0f64).to_bits()
+            && args.next_arg::<u128>() == 0xfeedaffedeadbabe123456789abcdef0
+            && args.next_arg::<i32>() == -7
+            && args.next_arg::<f64>() == 2.25
+            && args.next_arg::<u64>() == 77
+            && args.next_arg::<f64>().to_bits() == 0x7ff8_1111_2222_3333
+            && args.next_arg::<u128>() == 0x0123456789abcdef0011223344556677
+    }
+}
+
+#[inline(never)]
+unsafe extern "C" fn mixed(fixed: f64, mut args: ...) -> bool {
+    unsafe { fixed == 1.5 && scan(&mut args.clone()) && scan(&mut args) }
+}
+
+fn check_varargs() -> bool {
+    unsafe {
+        mixed(black_box(1.5), 42u64, -0.0f64, 0xfeedaffedeadbabe123456789abcdef0u128,
+              -7i32, 2.25f64, 77u64, f64::from_bits(0x7ff8_1111_2222_3333),
+              0x0123456789abcdef0011223344556677u128)
+    }
+}
 
 static A8: AtomicU8 = AtomicU8::new(0);
 static A16: AtomicU16 = AtomicU16::new(0);
@@ -75,8 +105,12 @@ pub extern "C" fn run_probe() -> usize {
         && (black_box(f32::INFINITY) as i8) == i8::MAX
         && black_box(-0.5f32).abs() == 0.5
         && core::intrinsics::sqrt(black_box(2.25f16)) == 1.5
+        && core::intrinsics::powi(black_box(-2.0f16), black_box(-3)) == -0.125
+        && core::intrinsics::powi(black_box(-1.0f128), black_box(i32::MIN)) == 1.0
         && core::intrinsics::fma(black_box(2.0f128), 3.0, -1.0) == 5.0;
-    usize::from(!ok)
+    if !ok { return 1; }
+    if !check_varargs() { return 3; }
+    vectors::run()
 }
 """
 
@@ -102,6 +136,8 @@ def check(compiler, plugin, target):
         work = Path(tmp)
         (work / "src").mkdir()
         (work / "src/lib.rs").write_text(SOURCE)
+        (work / "src/vectors.rs").write_bytes(
+            Path(__file__).resolve().with_name("softfloat-vectors.rs").read_bytes())
         (work / "Cargo.toml").write_text(MANIFEST)
         vendor = compiler.parent.parent / "lib/rustlib/src/rust/library/vendor"
         if vendor.is_dir():
@@ -135,7 +171,7 @@ def check(compiler, plugin, target):
         run(prefix + "ld", "--gc-sections", "--no-relax", "-o", "probe", "entry.o",
             f"target/{target}/debug/libsoft_probe.a")
         run("qemu-" + arch, *cpu, "./probe", timeout=30)
-        print(f"{target} rebuilt core and compiler-builtins execution passed", flush=True)
+        print(f"{target} rebuilt core, compiler-builtins, VaList and portable SIMD execution passed", flush=True)
         # Link the independent raw-register cases against this freshly
         # produced archive, including the compiler-builtins it bundles.
         run(sys.executable, Path(__file__).resolve().with_name("test-cross-softfloat.py"),

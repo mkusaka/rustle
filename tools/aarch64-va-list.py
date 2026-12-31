@@ -31,7 +31,7 @@ anchor = "fn prepare_va_list(fx: &mut FunctionCx<'_, '_, '_>) -> (usize, usize, 
 inject("abi/mod.rs", anchor, anchor + """
     if fx.tcx.sess.target.arch == Arch::AArch64 && fx.fn_abi.conv == CanonAbi::C
         && fx.pointer_type == types::I64 && fx.tcx.sess.target.endian == rustc_abi::Endian::Little
-        && !crate::rustle_softfloat(fx.tcx.sess)
+        && (!crate::rustle_softfloat(fx.tcx.sess) || crate::rustle_scalar_softfloat(fx.tcx.sess))
         && (fx.tcx.sess.target.is_like_darwin || fx.tcx.sess.target.is_like_windows
             || crate::rustle_elf_aapcs64(&fx.tcx.sess.target))
     {
@@ -210,7 +210,10 @@ fn rustle_va_supported<'tcx>(
 }
 
 fn rustle_aarch64_va_layout(fx: &FunctionCx<'_, '_, '_>) -> (usize, usize, i64) {
-    let (mut gp, mut fp, mut stack) = (0, 0, 0u64);
+    // AAPCS64 soft-float has no vector save bank. Counting it as
+    // exhausted sets vr_offs to zero and avoids saving any Q registers.
+    let soft = crate::rustle_scalar_softfloat(fx.tcx.sess);
+    let (mut gp, mut fp, mut stack) = (0, if soft { 8 } else { 0 }, 0u64);
     for arg in fx.fn_abi.args.iter() {
         if !rustle_va_supported(fx.tcx, arg, true) {
             fx.tcx.dcx().span_fatal(fx.mir.span, "unsupported AArch64 variadic fixed argument");
@@ -218,7 +221,7 @@ fn rustle_aarch64_va_layout(fx: &FunctionCx<'_, '_, '_>) -> (usize, usize, i64) 
         let params = arg.get_abi_param(fx.tcx);
         let word = matches!(&arg.mode, PassMode::Cast { cast, .. }
             if cast.prefix.is_empty() && cast.rest.unit.size.bytes() == 8);
-        if matches!(arg.mode, PassMode::Cast { .. })
+        if !soft && matches!(arg.mode, PassMode::Cast { .. })
             && params.first().is_some_and(|p| p.value_type.is_float() || p.value_type.is_vector())
         {
             // An HFA or HVA occupies consecutive vector registers or one contiguous
@@ -244,7 +247,7 @@ fn rustle_aarch64_va_layout(fx: &FunctionCx<'_, '_, '_>) -> (usize, usize, i64) 
         }
         for arg in params {
             let ty = arg.value_type;
-            if ty == types::I128 {
+            if ty == types::I128 || (soft && ty == types::F128) {
                 if !fx.tcx.sess.target.is_like_darwin {
                     gp += gp % 2;
                 }
@@ -257,6 +260,7 @@ fn rustle_aarch64_va_layout(fx: &FunctionCx<'_, '_, '_>) -> (usize, usize, i64) 
                 continue;
             }
             let bank = match ty {
+                ty if soft && ty.is_float() => &mut gp,
                 types::F32 | types::F64 => &mut fp,
                 ty if ty.is_vector() => &mut fp,
                 types::F16 | types::F128 if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => &mut fp,
@@ -282,8 +286,9 @@ old = path.read_text().split("        sym::va_arg => {", 1)[1].split("\n        
 start, old_impl = old.split("            if fx.tcx.sess.target.arch != Arch::X86_64", 1)
 inject("intrinsics/mod.rs", old, start + """
             let spec = &fx.tcx.sess.target;
+            let soft = crate::rustle_scalar_softfloat(fx.tcx.sess);
             if matches!(spec.arch, Arch::AArch64 | Arch::RiscV64) && fx.pointer_type == types::I64
-                && spec.endian == rustc_abi::Endian::Little && !crate::rustle_softfloat(fx.tcx.sess)
+                && spec.endian == rustc_abi::Endian::Little && (!crate::rustle_softfloat(fx.tcx.sess) || soft)
                 && (crate::rustle_elf_aapcs64(spec) || spec.is_like_darwin || spec.is_like_windows || spec.arch == Arch::RiscV64) {
                 let ty = match ty {
                     Some(t @ (types::I32 | types::I64 | types::I128 | types::F64)) => t,
@@ -303,9 +308,11 @@ inject("intrinsics/mod.rs", old, start + """
                 } else { stack };
                 let next = fx.bcx.ins().iadd_imm_u(aligned, if wide { 16 } else { 8 });
                 let (address, next) = if crate::rustle_elf_aapcs64(spec) {
-                    let (top, field, stride) = if ty.is_float() { (16, 28, 16) } else { (8, 24, 8) };
+                    // Soft-float doubles consume one general-purpose slot.
+                    // Quad values occupy an aligned pair just like u128.
+                    let (top, field, stride) = if !soft && ty.is_float() { (16, 28, 16) } else { (8, 24, 8) };
                     let cursor = fx.bcx.ins().load(types::I32, flags, base, field);
-                    let cursor = if ty == types::I128 {
+                    let cursor = if ty == types::I128 || (soft && wide) {
                         let rounded = fx.bcx.ins().iadd_imm_u(cursor, 15);
                         fx.bcx.ins().band_imm_u(rounded, -16i64)
                     } else { cursor };

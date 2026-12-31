@@ -1,14 +1,15 @@
-"""Compare pinned std integration tests on GNU Linux AArch64 and RV64 under QEMU."""
+"""Run pinned GNU/Linux std integration tests natively or under QEMU."""
 import argparse
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
 
-TARGETS = {"riscv64": "riscv64gc-unknown-linux-gnu", "aarch64": "aarch64-unknown-linux-gnu"}
+TARGETS = {"x86_64": "x86_64-unknown-linux-gnu", "riscv64": "riscv64gc-unknown-linux-gnu", "aarch64": "aarch64-unknown-linux-gnu"}
 # Re-execution and PATH search require a target kernel or binfmt support.
 PROCESS = ("process_spawning", "pipe-subprocess")
 SUITES = {
@@ -30,14 +31,16 @@ def test_manifest(name):
     return f'[[test]]\nname = "{name}"\npath = "tests/{name}{suffix}.rs"\n'
 
 
-def stage_process_runner(directory):
+def stage_process_runner(directory, rustle_only):
     script = directory / "run.sh"
-    script.write_text("""#!/bin/sh
+    engines = "Rustle" if rustle_only else "LLVM Rustle"
+    check = "" if rustle_only else "cmp LLVM/pipe Rustle/pipe"
+    script.write_text(f"""#!/bin/sh
 set -eu
 cd "$(dirname "$0")"
 export LC_ALL=C RUST_BACKTRACE=0
 unset I_AM_THE_CHILD
-for engine in LLVM Rustle; do
+for engine in {engines}; do
     (
         cd "$engine"
         ./process_spawning --test-threads=1 >result
@@ -47,19 +50,22 @@ for engine in LLVM Rustle; do
         grep -Fx 'Test pipe_subprocess.rs success' pipe
     )
 done
-cmp LLVM/pipe Rustle/pipe
-echo "Both std process tests passed with LLVM and Rustle"
+{check}
+echo "Both std process tests passed with {engines.replace(' ', ' and ')}"
 """)
     script.chmod(0o755)
 
 
-def run(compiler, plugin, arch, root, suites, build_std, stress, stage=None):
+def run(compiler, plugin, arch, root, suites, build_std, stress, stage=None, rustle_only=False):
     target = TARGETS[arch]
-    sysroot = Path(subprocess.check_output([compiler, "--print", "sysroot"], text=True).strip())
+    query = [compiler, f"-Zcodegen-backend={plugin}", "--print", "sysroot"]
+    sysroot = Path(subprocess.check_output(query, text=True, env=dict(os.environ, RUSTC_BOOTSTRAP="1")).strip())
     cargo = sysroot / "bin/cargo"
     library = sysroot / "lib/rustlib/src/rust/library"
     guest_lib = os.getenv(f"QEMU_{arch.upper()}_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu"))
-    runner = [f"qemu-{arch}", "-L", guest_lib]
+    native = platform.system() == "Linux" and platform.machine() == arch
+    runner = [] if native else [f"qemu-{arch}", "-L", guest_lib]
+    linker = "gcc" if native else f"{arch}-linux-gnu-gcc"
     shutil.copytree(library / "std/tests", root / "tests")
     (root / ".cargo").mkdir()
     (root / ".cargo/config.toml").write_text(
@@ -83,6 +89,22 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(skip_unsupported_miri_test
     std = ["-Zbuild-std"] if build_std else []
     env = dict(os.environ, RUSTC=str(compiler), RUSTC_BOOTSTRAP="1", CARGO_BUILD_JOBS="1",
                CARGO_INCREMENTAL="0", TMPDIR=str(root), RUST_TEST_THREADS="1")
+    engines = [("Rustle", plugin)]
+    if rustle_only:
+        # Cargo target rustflags do not cover host build scripts and probes.
+        wrapper = root / "rustc-wrapper"
+        wrapper.write_text("""#!/bin/sh
+set -eu
+compiler=$1
+shift
+exec "$compiler" "-Zcodegen-backend=$RUSTLE_TEST_BACKEND" "$@"
+""")
+        wrapper.chmod(0o755)
+        env.update(RUSTC_WRAPPER=str(wrapper), RUSTC_WORKSPACE_WRAPPER="", RUSTLE_TEST_BACKEND=str(plugin),
+                   CARGO_ENCODED_RUSTFLAGS="")
+    else:
+        engines.insert(0, ("LLVM", "llvm"))
+    verdict = "passed with Rustle" if rustle_only else "matches LLVM"
     subprocess.run([cargo, "generate-lockfile", "--offline"], cwd=root, env=env, check=True, timeout=60)
     total = ignored = skipped = 0
     for name in suites:
@@ -92,9 +114,11 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(skip_unsupported_miri_test
         exclude = name == "sync" and not stress
         filters = ["--exact", "--skip", "rwlock::test_rwlock_max_readers"] if exclude else []
         skipped += int(exclude)
-        for label, engine in (("LLVM", "llvm"), ("Rustle", plugin)):
-            flags = [f"-Zcodegen-backend={engine}", f"-Clinker={arch}-linux-gnu-gcc",
+        for label, engine in engines:
+            flags = [f"-Clinker={linker}",
                      "-Zunstable-options", "-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd"]
+            if not rustle_only:
+                flags.insert(0, f"-Zcodegen-backend={engine}")
             # The pinned sync harness uses the gated std::sync::poison module.
             # Enable it for both engines without modifying the test sources.
             extra = ["--", "-Zcrate-attr=feature(sync_poison_mod)"] if name == "sync" else []
@@ -134,20 +158,20 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(skip_unsupported_miri_test
             binary.unlink()
         if stage:
             continue
-        if results[0] != results[1]:
+        if not rustle_only and results[0] != results[1]:
             raise RuntimeError(f"{name} differs from LLVM: {set(results[0]) ^ set(results[1])}")
         if name == "ambiguous-hash_map":
-            print(f"{target} {name} compiled and ran both empty harnesses", flush=True)
+            print(f"{target} {name} empty harness {verdict}", flush=True)
             continue
         passed = sum(s == "ok" for _, s in results[0])
         total += passed
         ignored += len(results[0]) - passed
-        print(f"{target} {name} matches LLVM: {passed} passed, {len(results[0])-passed} ignored", flush=True)
+        print(f"{target} {name} {verdict}: {passed} passed, {len(results[0])-passed} ignored", flush=True)
     if stage:
-        stage_process_runner(stage)
+        stage_process_runner(stage, rustle_only)
         print(f"Staged {target} process tests. Run {stage}/run.sh on the target.")
         return
-    print(f"{target} std integration matches LLVM: {total} passed, {ignored} ignored, {skipped} filtered", flush=True)
+    print(f"{target} std integration {verdict}: {total} passed, {ignored} ignored, {skipped} filtered", flush=True)
 
 
 if __name__ == "__main__":
@@ -157,6 +181,7 @@ if __name__ == "__main__":
     parser.add_argument("arch", choices=TARGETS)
     parser.add_argument("--suite", action="append", choices=[*SUITES, "run-time-detect"])
     parser.add_argument("--build-std", action="store_true", help="rebuild std with each backend")
+    parser.add_argument("--rustle-only", action="store_true", help="use Rustle for host and target without a control")
     parser.add_argument("--stress", action="store_true", help="include all 1,073,741,822 read-lock acquisitions")
     parser.add_argument("--stage-process", type=Path, metavar="DIR",
                         help="prepare the two process tests for a native host or full-system guest")
@@ -164,7 +189,7 @@ if __name__ == "__main__":
     if args.stage_process and (args.suite or args.stress):
         parser.error("--stage-process selects only the process tests")
     suites = dict(SUITES)
-    if args.arch == "aarch64":
+    if args.arch in ("aarch64", "x86_64"):
         suites["run-time-detect"] = 1
     if args.suite:
         if set(args.suite) - suites.keys():
@@ -175,4 +200,4 @@ if __name__ == "__main__":
         suites = PROCESS
     with tempfile.TemporaryDirectory() as tmp:
         run(args.compiler.resolve(strict=True), args.plugin.resolve(strict=True), args.arch, Path(tmp),
-            suites, args.build_std, args.stress, args.stage_process)
+            suites, args.build_std, args.stress, args.stage_process, args.rustle_only)

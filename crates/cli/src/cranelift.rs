@@ -322,8 +322,55 @@ fn xray_mode(setting: &str, filters: bool, exits: bool, skip_entry: bool, select
 
 // Cargo asks rustc about all per-package platforms, even for unselected
 // members. Permit only its fixed, read-only query for other built-in targets.
-// Compilation and any extra arguments still require a supported platform.
+// Cargo inserts RUSTFLAGS before --target. Accept cfg and lint switches
+// there without admitting output options, response files or extra inputs.
 fn cargo_target_info(flags: &[String], target: &str) -> bool {
+    let [stdin, name, probe, print, rest @ ..] = flags else {
+        return false;
+    };
+    if stdin != "-" || name != "--crate-name" || probe != "___" || print != "--print=file-names" {
+        return false;
+    }
+    let mut args = rest.iter().map(String::as_str);
+    loop {
+        let Some(flag) = args.next() else {
+            return false;
+        };
+        if flag == "--target" {
+            break;
+        }
+        let value = if ["-A", "-W", "-D", "-F"]
+            .iter()
+            .any(|short| flag.starts_with(short))
+        {
+            &flag[2..]
+        } else {
+            let (option, value) = flag.split_once('=').unwrap_or((flag, ""));
+            if !matches!(
+                option,
+                "--cfg"
+                    | "--check-cfg"
+                    | "--cap-lints"
+                    | "--force-warn"
+                    | "--allow"
+                    | "--warn"
+                    | "--deny"
+                    | "--forbid"
+            ) {
+                return false;
+            }
+            value
+        };
+        let value = if value.is_empty() && !flag.ends_with('=') {
+            args.next().unwrap_or_default()
+        } else {
+            value
+        };
+        if value.is_empty() || value.starts_with(['-', '@']) {
+            return false;
+        }
+    }
+
     // ARMv8-M encodes its profile in the architecture component.
     // Keep path separators and custom target extensions out of probes.
     let suffix = target
@@ -334,12 +381,7 @@ fn cargo_target_info(flags: &[String], target: &str) -> bool {
         && suffix
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        && flags.iter().map(String::as_str).eq([
-            "-",
-            "--crate-name",
-            "___",
-            "--print=file-names",
-            "--target",
+        && args.eq([
             target,
             "--crate-type",
             "bin",
@@ -1487,6 +1529,28 @@ mod tests {
             flags.push(extra.into());
             assert!(super::check_flags(&flags, false, "").is_err());
             flags.pop();
+        }
+        for (extra, ok) in [
+            ("-Dwarnings --cfg foo --cfg=feature=\"arm\"", true),
+            ("--check-cfg=cfg(foo) -A dead_code --cap-lints warn", true),
+            (
+                "--deny=warnings -Funsafe_code --force-warn missing_docs",
+                true,
+            ),
+            ("--cfg", false),
+            ("--cfg=", false),
+            ("-W", false),
+            ("--cfg @args", false),
+            ("--cfg --emit=obj", false),
+            ("--cfg foo --print=link-args", false),
+            ("--target fake", false),
+            ("--emit=obj", false),
+            ("input.rs", false),
+            ("@args", false),
+        ] {
+            let mut query = flags.clone();
+            query.splice(4..4, extra.split_whitespace().map(str::to_owned));
+            assert_eq!(super::check_flags(&query, false, "").is_ok(), ok, "{extra}");
         }
         for profile in ["base", "main"] {
             for system in ["none", "nuttx"] {

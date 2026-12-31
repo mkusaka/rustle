@@ -977,11 +977,30 @@ def supported_xray(setting, filters, exits, skip_entry, select):
 
 
 def cargo_target_info(flags, target):
-    # Cargo probes even unselected per-package platforms. No custom
-    # targets or extra compiler arguments belong in this read-only query.
+    # Cargo places RUSTFLAGS here even on unselected platforms. Allow
+    # only cfg and lint options before the fixed --target suffix.
+    if list(flags[:4]) != ["-", "--crate-name", "___", "--print=file-names"]:
+        return False
+    args = iter(flags[4:])
+    for flag in args:
+        if flag == "--target":
+            break
+        if flag.startswith(("-A", "-W", "-D", "-F")):
+            value = flag[2:]
+        else:
+            option, _, value = flag.partition("=")
+            if option not in ("--cfg", "--check-cfg", "--cap-lints", "--force-warn",
+                              "--allow", "--warn", "--deny", "--forbid"):
+                return False
+        if not value and not flag.endswith("="):
+            value = next(args, "")
+        if not value or value.startswith(("-", "@")):
+            return False
+    else:
+        return False
     # ARMv8-M encodes its profile in the architecture component.
-    return re.fullmatch(r"(?:thumbv8m\.(?:main|base)-)?[A-Za-z0-9_-]+", target) and list(flags) == [
-        "-", "--crate-name", "___", "--print=file-names", "--target", target,
+    return re.fullmatch(r"(?:thumbv8m\.(?:main|base)-)?[A-Za-z0-9_-]+", target) and list(args) == [
+        target,
         "--crate-type", "bin", "--crate-type", "rlib", "--crate-type", "dylib",
         "--crate-type", "cdylib", "--crate-type", "staticlib", "--crate-type", "proc-macro",
         "--print=sysroot", "--print=split-debuginfo", "--print=crate-name", "--print=cfg", "-Wwarnings",

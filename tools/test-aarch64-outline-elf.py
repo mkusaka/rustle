@@ -7,7 +7,7 @@ import sys
 import tempfile
 
 from elftools.elf.elffile import ELFFile
-from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM
+from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_CODE
 from unicorn import arm64_const as reg
 
 SOURCE = runpy.run_path(str(Path(__file__).with_name("test-aarch64-cas.py")))["SOURCE"] + b"""
@@ -20,7 +20,7 @@ pub unsafe extern "C" fn read_add(p:*mut u64,x:u64)->u64 {
 """
 
 
-def execute(path, lse, *, load=None):
+def execute(path, lse, *, load=None, shadow=False):
     cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
     cpu.ctl_set_cpu_model(reg.UC_CPU_ARM64_MAX if lse else reg.UC_CPU_ARM64_A53)
     cpu.mem_map(0x10000, 0x800000)
@@ -34,6 +34,16 @@ def execute(path, lse, *, load=None):
         load(cpu, symbols)
     end, data, stack = 0x20000, 0x30000, 0x50000
     mask = (1 << 64) - 1
+    visits = []
+    if shadow:
+        def at_entry(cpu, address, size, name):
+            assert cpu.reg_read(reg.UC_ARM64_REG_X18) == 0x60008
+            assert cpu.mem_read(0x60000, 8) == end.to_bytes(8, "little")
+            visits.append(name)
+
+        for name in ("__aarch64_ldadd8_acq_rel", "__aarch64_cas16_acq_rel"):
+            addr = symbols[name]
+            cpu.hook_add(UC_HOOK_CODE, at_entry, name, begin=addr, end=addr)
 
     def call(name, *args):
         for i, value in enumerate(args):
@@ -59,13 +69,15 @@ def execute(path, lse, *, load=None):
         expected = initial ^ diff
         assert call("read_cas", expected, expected >> 64, new, new >> 64, data) == initial
         assert cpu.mem_read(data, 16) == (initial if diff else new).to_bytes(16, "little")
+    if shadow:
+        assert visits == ["__aarch64_ldadd8_acq_rel"] + ["__aarch64_cas16_acq_rel"] * 3
 
 
 def main(compiler, plugin, directory):
     syslib = subprocess.check_output([compiler, "--target=aarch64-unknown-linux-gnu",
                                       "--print=target-libdir"], text=True).strip()
     archive, = Path(syslib).glob("libcompiler_builtins-*.rlib")
-    for target in ("aarch64-linux-android", "aarch64-oe-linux-gnu",
+    for target in ("aarch64-unknown-fuchsia", "aarch64-linux-android", "aarch64-oe-linux-gnu",
                    "aarch64-unknown-freebsd", "aarch64-unknown-openbsd"):
         for engine in ("llvm", plugin):
             obj = directory / "probe.o"
@@ -80,7 +92,7 @@ def main(compiler, plugin, directory):
                             "-u", "read_add", "-u", "__rust_enable_lse", obj, archive, "-o", exe],
                            check=True, timeout=60)
             for lse in (False, True):
-                execute(exe, lse)
+                execute(exe, lse, shadow=target.endswith("-fuchsia"))
             print(target, Path(engine).name, "CAS and fetch_add passed both runtime paths")
 
 

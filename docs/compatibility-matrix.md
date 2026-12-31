@@ -948,6 +948,17 @@ for target in riscv64gc-unknown-linux-gnu riscv64gc-unknown-linux-musl; do
 done
 ```
 
+The [integer powers probe](../tools/probe-cross-powi.py) links a
+freestanding `powi` provider to a Rust caller. It checks all four scalar
+float widths with signed 32-bit exponents, including negative powers,
+the minimum and maximum exponents, odd exponents above 2²⁴ and signed
+zero. The same probe accepts ARM64 and RV64 Linux GNU and musl targets
+and native x86-64 Linux GNU.
+
+```sh
+python3 tools/probe-cross-powi.py "$root/bin/rustc" "$plugin" riscv64gc-unknown-linux-gnu
+```
+
 For integer-register LP64, `tools/test-riscv64-lp64.py` runs RV64IM and
 RV64IMAC bare-metal objects and RV64IMAC NuttX objects on a QEMU
 SiFive E51 CPU model. A ten-argument call returns the final stack argument
@@ -1008,6 +1019,27 @@ against the pinned LLVM backend, append `--controls`.
 python3 tools/probe-softfloat-simd.py "$root/bin/rustc" "$plugin"
 ```
 
+The [soft-float variadic probe](../tools/probe-softfloat-variadic.py)
+checks calls with 1 to 11 fixed arguments and seven unnamed arguments
+per call, including 64-bit floating-point values and aligned 128-bit
+integers and floats. A separate assembly caller sets the argument
+registers and stack slots. QEMU checks 343 payloads per caller/callee pair
+at both optimization levels on each of the five soft-float targets.
+
+```sh
+python3 tools/probe-softfloat-variadic.py "$root/bin/rustc" "$plugin"
+```
+
+The AArch64 soft-float ABI passes unnamed floating-point values in
+general-purpose registers or on the stack. Rustle saves the remaining
+general-purpose registers and sets the vector offset to zero. The
+pinned LLVM backend's AArch64 soft-float caller also uses general-purpose
+registers, but its floating-point `va_arg` reader checks the unused
+vector offset and reads the stack prematurely. With `--controls`, the
+LLVM AArch64 receiver reads the same payloads as `u64` and `u128`.
+Rustle reads floating-point values directly. Add `--stock-floats` to
+`--controls` to reproduce the pinned LLVM reader discrepancy.
+
 The [cross-target bfloat16 probe](../tools/probe-cross-bfloat.py)
 passes all 65,536 encodings through the Rust ABI, a C callback,
 a three-field struct, packing and unpacking functions and a ninth
@@ -1051,6 +1083,13 @@ The standalone `libgcc.a` probe omits these math entry points.
 These are user-mode checks with prebuilt runtime helpers. They do not boot
 a board or rebuild the standard library.
 
+The [portable SIMD kernel](../tools/softfloat-vectors.rs) in the offline
+probe uses saturating integer operations, lane permutation, floating
+arithmetic, masks, casts, gather and reductions. Its `f16`, `f32` and
+`f64` vectors also exercise sign changes, absolute values, fused and
+relaxed multiply-add, square root, remainder and five rounding modes.
+These use scalar operations for each lane on soft-float targets.
+
 The optional [offline build probe](../tools/probe-softfloat-build-std.py)
 uses Cargo and `rust-src` from the pinned nightly toolchain. It builds
 `core`, `compiler_builtins` and a `no_std` static library in a clean
@@ -1066,7 +1105,7 @@ The default checks `aarch64-unknown-none-softfloat` and
 arguments to select a subset or to include
 `aarch64v8r-unknown-none-softfloat`, `riscv64imac-unknown-nuttx-elf`
 and `riscv64im-unknown-none-elf`. The NuttX build exercises remainder,
-square root and multiply-add. A partial link checks for exactly 16
+integer powers, square root and multiply-add. A partial link checks for exactly 16
 unresolved OS math imports, the single- and double-precision forms of
 `sin`, `cos`, `log`, `log2`, `log10`, `exp`, `exp2` and `pow`. Execution
 of these functions on NuttX requires its math library and is not covered.
@@ -1167,14 +1206,16 @@ and explicit `-Ctarget-feature=+outline-atomics` on Linux GNU and musl.
 It verifies 100 helper names and exercises the linked program on QEMU
 Cortex-A53 and MAX. With `-outline-atomics` or LSE enabled it requires
 zero calls to those helpers. Separate object checks keep 16-byte
-compare-exchange inline for Fuchsia and UEFI.
+compare-exchange inline for UEFI and for Fuchsia when explicitly disabled.
 
 [The ELF ABI probe](../tools/test-aarch64-outline-elf.py) checks Android,
-OE Linux GNU, FreeBSD and OpenBSD objects. It links their 16-byte
-compare-exchange and 8-byte fetch-add calls against the same GNU/Linux
+OE Linux GNU, FreeBSD, OpenBSD and Fuchsia objects. It links their
+16-byte compare-exchange and 8-byte fetch-add calls against the same GNU/Linux
 Rust runtime and exercises both CPU paths in Unicorn. This verifies
 the calling convention and results. It does not test native OS startup,
 linking against each platform's sysroot or CPU detection on real devices.
+On Fuchsia the probe also verifies the return address on the x18 shadow
+stack at helper entry and restoration of x18 on return.
 
 [The Windows COFF probe](../tools/test-aarch64-outline-coff.py) checks
 GNU-LLVM and MSVC with all five memory orderings. For 16-byte CAS the
@@ -1182,7 +1223,8 @@ expected and replacement words occupy x0 through x3, x4 points at the
 object and x0 and x1 carry the old value back. The MSVC sequentially
 consistent path also requires a barrier after the call. The probe
 relocates COFF callers against GNU/Linux Rust helpers in Unicorn. This
-covers register use, results and fence counts. Native Windows linking
+covers register use and results. The probe checks fence placement on CAS
+success and failure and on fetch-add. Native Windows linking
 and concurrent execution remain separate checks.
 
 The pinned `compiler-builtins` crate includes its AArch64 dispatch module
@@ -1554,6 +1596,44 @@ returning a second result and checks 17-, 24-, 64- and 257-byte
 records. It also checks a volatile load followed by a volatile store
 at the same address and at partially overlapping addresses in both
 directions, including unaligned variants.
+
+### AArch64 copies and fills
+
+The [ordinary memory probe](../tools/test-aarch64-small-memory.py)
+links small fixed-width copies, overlapping moves, byte fills and array
+repeats without a C runtime. For little-endian LP64 AArch64, a known
+byte count up to 32 can use inline transfers. Overlapping moves load
+the entire source before writing. Strict alignment checks both addresses.
+
+In a crate marked `#![compiler_builtins]`, dynamic-length transfers and
+large indirect aggregate copies use local integer byte loops to avoid
+recursive references to `memcpy`, `memmove` or `memset`. The probe
+builds a separate fixture with that attribute. It verifies guard bytes,
+overlap, zero lengths and unaligned buffers on GNU/Linux, Armv8-R,
+bare-metal soft-float, macOS and both Windows targets at O0 and O3.
+
+The [direct declaration probe](../tools/test-aarch64-direct-memory.py)
+covers `llvm.memcpy`, `llvm.memmove` and `llvm.memset` with 32- and
+64-bit lengths. The Rust backend emits the transfers directly. Inline
+copy and fill use a byte loop with no helper call, including when
+volatile. Element-wise atomic variants use one atomic transfer per
+1-, 2-, 4- or 8-byte element on each side. The probe checks access
+widths, overlap, zero lengths, inline call sites and invalid immediate
+diagnostics. Both probes take the compiler and plugin paths.
+
+The [pointer API probe](../tools/test-aarch64-memory-api.py) also
+runs linked Rust programs on GNU/Linux and musl. It checks exact
+floating-point payloads in packed records, including NaN payloads,
+and the contents of whole buffers after ordinary copies, overlapping
+moves and byte fills. The 11 lengths include 31, 32 and 33 bytes.
+
+The [compiler-builtins probe](../tools/test-aarch64-builtins-memory.py)
+imports the memory module and macros from the selected compiler's
+`rust-src` component and supplies `core::hint::cold_path`. It links
+the seven C memory and string symbols with GNU ld without libc or
+startup objects, then runs them in Unicorn. It tests both strict and
+unaligned configurations at O0 and O3, including return pointers and
+overlap. The check isolates the memory module.
 
 ### AArch64 binary128 multiply-add
 

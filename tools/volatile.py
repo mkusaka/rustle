@@ -26,7 +26,7 @@ path.write_text(src.replace(anchor, anchor + """
         | "llvm.memset.inline.p0.i32" | "llvm.memset.inline.p0.i64"
         | "llvm.memcpy.p0.p0.i32" | "llvm.memcpy.p0.p0.i64"
         | "llvm.memmove.p0.p0.i32" | "llvm.memmove.p0.p0.i64"
-        | "llvm.memset.p0.i32" | "llvm.memset.p0.i64" if rustle_x64(fx) => {
+        | "llvm.memset.p0.i32" | "llvm.memset.p0.i64" if rustle_x64(fx) || rustle_arm_memory_target(fx) => {
             rustle_direct_memory(fx, intrinsic, args, ret, span);
         }
 """))

@@ -715,7 +715,7 @@ through binary32 and returns `0x3000` instead of `0x3001`. The script
 reports that known difference and requires the correctly rounded
 magnitude for every other configuration.
 
-## Compare standard library integration tests under QEMU
+## Run standard library integration tests on GNU/Linux
 
 The GNU Linux probe uses the pinned nightly compiler, its `rust-src`
 component, the cross GCC and the corresponding QEMU user emulator.
@@ -727,6 +727,15 @@ export LD_LIBRARY_PATH="$root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 python3 tools/test-cross-std-integration.py "$root/bin/rustc" "$RUSTLE_CLIF_BACKEND" aarch64
 python3 tools/test-cross-std-integration.py "$root/bin/rustc" "$RUSTLE_CLIF_BACKEND" riscv64
 ```
+
+The runner uses the local kernel when the requested architecture matches
+the Linux host. Otherwise it uses QEMU user mode. Use `x86_64` for the
+GNU/Linux x86-64 suite. For a separate run without the LLVM control,
+add `--rustle-only`. The Cargo wrapper selects the Rustle Cranelift plugin
+for host build scripts and compiler probes as well as target compilations.
+Combine it with `--build-std` to rebuild the target standard library.
+This selects the code generator. A distributed rustc can still load
+libLLVM, so this check alone does not certify an LLVM-free host.
 
 The runner copies the upstream `library/std/tests` sources into an offline
 Cargo project and compares names and statuses with LLVM. The default
@@ -760,6 +769,11 @@ full-system guest.
 ```bash
 python3 tools/test-cross-std-integration.py "$root/bin/rustc" "$RUSTLE_CLIF_BACKEND" aarch64 --stage-process arm-process
 ```
+
+With `--rustle-only --stage-process DIR` only the Rustle binaries are
+built. The generated script checks the child's exit status and the
+upstream pipe confirmation without requiring the LLVM directory.
+The native ARM64 CLI check runs this variant.
 
 Copy the entire directory to writable, executable storage on the target
 and run `sh arm-process/run.sh`. Use `riscv64` for RV64. Staging compiles

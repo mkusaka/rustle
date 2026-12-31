@@ -301,6 +301,18 @@ if not legacy_half:
                 }""")
     path = src / "intrinsics/mod.rs"
     code = path.read_text()
+    anchor = "        sym::powf => {"
+    if code.count(anchor) != 1:
+        raise SystemExit("Unexpected generic powf dispatch")
+    code = code.replace(anchor, """
+        // A freestanding declaration has no core fallback body. Preserve
+        // core's own implementation whenever that body is available.
+        _ if intrinsic.as_str() == "powi"
+            && fx.tcx.intrinsic(instance.def_id()).is_some_and(|i| i.must_be_overridden) =>
+        {
+            llvm::rustle_integer_exponent(fx, "powi", args, ret, source_info.span);
+        }
+""" + anchor)
     anchor = 'Codegen(_) => span_bug!(source_info.span, "`powf` is always lowered to a libcall"),'
     if code.count(anchor) != 1:
         raise SystemExit("Unexpected powf result dispatch")
@@ -341,6 +353,50 @@ after("abi/mod.rs", "        // FIXME any way to reuse the abi adjustment code i
             name
         };""")
 
+# The backend normally calls libc for bulk operations. Avoid recursive
+# libcalls while compiling compiler-builtins, including array repeats,
+# aggregate moves and ABI padding in generated argument slots.
+def arm_memory_call(path, spaces, callee, args, op, fast=""):
+    file = src / path
+    text = file.read_text()
+    pad = " " * spaces
+    call = f"fx.bcx.{callee}(fx.target_config, {args});"
+    anchor = "\n" + pad + call
+    if text.count(anchor) != 1:
+        raise SystemExit(f"Unexpected {callee} lowering in {path}: {args}")
+    replacement = f"""
+{pad}{fast}if crate::intrinsics::rustle_arm_builtin(fx) {{
+{pad}    crate::intrinsics::rustle_arm_memory_bytes(
+{pad}        fx, crate::intrinsics::RustleMemory::{op}, {args},
+{pad}    );
+{pad}}} else {{
+{pad}    {call}
+{pad}}}"""
+    file.write_text(text.replace(anchor, replacement))
+
+
+after("base.rs", "                let src = codegen_operand(fx, src).load_scalar(fx);", """
+                if crate::intrinsics::rustle_arm_memory_target(fx)
+                    && let Some(c) = count.constant()
+                    && let Some(n) = crate::constant::eval_mir_constant(fx, c).0.try_to_target_usize(fx.tcx)
+                    && let Some(size @ 0..=32) = n.checked_mul(elem_size)
+                {
+                    crate::intrinsics::rustle_arm_small_copy(fx, dst, src, size);
+                    return;
+                }""")
+arm_memory_call("base.rs", 16, "call_memcpy", "dst, src, bytes", "Copy")
+arm_memory_call("intrinsics/mod.rs", 12, "call_memmove", "dst, src, byte_amount", "Move", """if rustle_arm_memory_target(fx)
+                && let Some(c) = args[2].node.constant()
+                && let Some(n) = crate::constant::eval_mir_constant(fx, c).0.try_to_target_usize(fx.tcx)
+                && let Some(size @ 0..=32) = n.checked_mul(elem_size)
+            {
+                rustle_arm_small_copy(fx, dst, src, size);
+            } else """)
+arm_memory_call("base.rs", 28, "call_memset", "addr, val, times", "Fill")
+arm_memory_call("intrinsics/mod.rs", 16, "call_memset", "dst_ptr, val, count", "Fill")
+arm_memory_call("abi/mod.rs", 12, "call_memset", "addr, zero, bytes", "Fill")
+arm_memory_call("abi/mod.rs", 20, "call_memset", "addr, zero, size", "Fill")
+
 # Packed scalar fields on little-endian strict-alignment ARM64.
 after("pointer.rs", """        ty: Type,
         flags: MemFlagsData,
@@ -357,6 +413,13 @@ after("pointer.rs", "    pub(crate) fn store(self, fx: &mut FunctionCx<'_, '_, '
 # Aggregate copies lower directly to CLIF, bypassing Pointer::load/store.
 after("value_and_place.rs", """                        let src_layout = from.1;
                         let size = dst_layout.size.bytes();""", """
+                        if crate::intrinsics::rustle_arm_builtin(fx) {
+                            let bytes = fx.bcx.ins().iconst(fx.pointer_type, size.cast_signed());
+                            crate::intrinsics::rustle_arm_memory_bytes(
+                                fx, crate::intrinsics::RustleMemory::Move, to_addr, from_addr, bytes,
+                            );
+                            return;
+                        }
                         if (2..=32).contains(&size)
                             && Pointer::rustle_strict_scalar(fx, types::I64, flags)
                         {
@@ -698,6 +761,96 @@ for symbol, mode in (("floor", "Floor"), ("ceil", "Ceil"), ("trunc", "Trunc"),
 """)
 with (src / "intrinsics/mod.rs").open("a") as out:
     out.write("\n" + Path(__file__).with_name("softfloat-round.rs").read_text())
+
+softfloat_before("intrinsics/simd.rs", "        sym::simd_as | sym::simd_cast => {", """
+        // Never produce FP or SIMD instructions on integer-only targets.
+        // Binary128 has its own scalar lowering above.
+        sym::simd_add | sym::simd_sub | sym::simd_mul | sym::simd_div | sym::simd_rem
+        | sym::simd_reduce_add_ordered | sym::simd_reduce_add_unordered
+        | sym::simd_reduce_mul_ordered | sym::simd_reduce_mul_unordered
+        | sym::simd_neg | sym::simd_fabs | sym::simd_fma | sym::simd_relaxed_fma
+        | sym::simd_fsqrt | sym::simd_ceil | sym::simd_floor | sym::simd_trunc
+        | sym::simd_round | sym::simd_round_ties_even
+            if crate::rustle_scalar_softfloat(fx.tcx.sess)
+                && generic_args.type_at(0).is_simd()
+                && [fx.tcx.types.f16, fx.tcx.types.f32, fx.tcx.types.f64]
+                    .contains(&generic_args.type_at(0).simd_size_and_type(fx.tcx).1) =>
+        {
+            match intrinsic {
+                sym::simd_add | sym::simd_sub | sym::simd_mul | sym::simd_div | sym::simd_rem => {
+                    intrinsic_args!(fx, args => (a, b); intrinsic);
+                    let op = match intrinsic {
+                        sym::simd_add => BinOp::Add,
+                        sym::simd_sub => BinOp::Sub,
+                        sym::simd_mul => BinOp::Mul,
+                        sym::simd_div => BinOp::Div,
+                        _ => BinOp::Rem,
+                    };
+                    simd_pair_for_each_lane_typed(fx, a, b, ret, &|fx, x, y| {
+                        crate::num::codegen_float_binop(fx, op, x, y)
+                    });
+                }
+                sym::simd_reduce_add_ordered | sym::simd_reduce_add_unordered
+                | sym::simd_reduce_mul_ordered | sym::simd_reduce_mul_unordered => {
+                    let a = codegen_operand(fx, &args[0].node);
+                    let acc = args.get(1).map(|arg| codegen_operand(fx, &arg.node).load_scalar(fx));
+                    let op = match intrinsic {
+                        sym::simd_reduce_add_ordered | sym::simd_reduce_add_unordered => BinOp::Add,
+                        _ => BinOp::Mul,
+                    };
+                    simd_reduce(fx, a, acc, ret, &|fx, ty, x, y| {
+                        let layout = fx.layout_of(ty);
+                        let x = CValue::by_val(x, layout);
+                        let y = CValue::by_val(y, layout);
+                        crate::num::codegen_float_binop(fx, op, x, y).load_scalar(fx)
+                    });
+                }
+                sym::simd_fma | sym::simd_relaxed_fma => {
+                    intrinsic_args!(fx, args => (a, b, c); intrinsic);
+                    simd_trio_for_each_lane(fx, a, b, c, ret, &|fx, _, _, x, y, z| {
+                        let ty = fx.bcx.func.dfg.value_type(x);
+                        let param = AbiParam::new(ty);
+                        let name = match ty {
+                            types::F16 => "fmaf16",
+                            types::F32 => "fmaf",
+                            _ => "fma",
+                        };
+                        fx.lib_call(name, vec![param; 3], vec![param], &[x, y, z])[0]
+                    });
+                }
+                _ => {
+                    intrinsic_args!(fx, args => (a); intrinsic);
+                    simd_for_each_lane(fx, a, ret, &|fx, _, _, x| {
+                        let ty = fx.bcx.func.dfg.value_type(x);
+                        match intrinsic {
+                            sym::simd_neg => {
+                                let bits = codegen_bitcast(fx, ty.as_int(), x);
+                                let sign = fx.bcx.ins().iconst(ty.as_int(), 1i64 << (ty.bits() - 1));
+                                let neg = fx.bcx.ins().bxor(bits, sign);
+                                codegen_bitcast(fx, ty, neg)
+                            }
+                            sym::simd_fabs => llvm::rustle_float_lane(fx, "llvm.fabs", x, None),
+                            sym::simd_fsqrt => {
+                                let name = match ty {
+                                    types::F16 => "sqrtf16",
+                                    types::F32 => "sqrtf",
+                                    _ => "sqrt",
+                                };
+                                let param = AbiParam::new(ty);
+                                fx.lib_call(name, vec![param], vec![param], &[x])[0]
+                            }
+                            sym::simd_ceil => rustle_soft_round(fx, SoftRound::Ceil, x),
+                            sym::simd_floor => rustle_soft_round(fx, SoftRound::Floor, x),
+                            sym::simd_trunc => rustle_soft_round(fx, SoftRound::Trunc, x),
+                            sym::simd_round => rustle_soft_round(fx, SoftRound::Round, x),
+                            sym::simd_round_ties_even => rustle_soft_round(fx, SoftRound::TiesEven, x),
+                            _ => unreachable!(),
+                        }
+                    });
+                }
+            }
+        }
+""")
 
 # Call the correctly sized compiler-builtins entry point directly. Widening
 # an f16 fused operation through f32 can introduce double rounding.

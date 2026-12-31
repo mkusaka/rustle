@@ -6,23 +6,30 @@ import subprocess
 import sys
 import tempfile
 
+from unicorn import UC_HOOK_CODE
+
 elf = runpy.run_path(str(Path(__file__).with_name("test-aarch64-outline-elf.py")))
 coff_parts = runpy.run_path(str(Path(__file__).with_name("aarch64_probe.py")))["coff_parts"]
 ORDERS = (("Relaxed", "relax"), ("Acquire", "acq"), ("Release", "rel"),
           ("AcqRel", "acq_rel"), ("SeqCst", "acq_rel"))
 
 
-def load_coff(cpu, runtime, obj, suffix, fence):
+def load_coff(cpu, runtime, obj, suffix, fence, events):
     sections, symbols = coff_parts(obj.read_bytes())
     helpers = []
-    barriers = 0
+    barriers = []
+
+    def record(cpu, address, size, event):
+        events.append(event)
+
     for index, (_, flags, raw, sites) in sections.items():
         if not flags & 0x20 or not raw:
             continue
         code = bytearray(raw)
         address = 0x80000 + index * 0x1000
         assert len(code) <= 0x1000
-        barriers += code.count(bytes.fromhex("bf3b03d5"))  # dmb ish
+        barriers.extend(address + offset for offset in range(0, len(code), 4)
+                        if code[offset:offset + 4] == bytes.fromhex("bf3b03d5"))  # dmb ish
         for offset, sym, kind in sites:
             name = symbols[sym][0]
             helpers.append(name)
@@ -41,7 +48,11 @@ def load_coff(cpu, runtime, obj, suffix, fence):
             if section == index and name in ("read_add", "read_cas"):
                 runtime[name] = address + at
     assert sorted(helpers) == [f"__aarch64_cas16_{suffix}", f"__aarch64_ldadd8_{suffix}"]
-    assert barriers == (2 if fence else 0), barriers
+    assert len(barriers) == (2 if fence else 0), barriers
+    for name in helpers:
+        cpu.hook_add(UC_HOOK_CODE, record, name, begin=runtime[name], end=runtime[name])
+    for pc in barriers:
+        cpu.hook_add(UC_HOOK_CODE, record, "dmb ish", begin=pc, end=pc)
 
 
 def main(compiler, plugin, directory):
@@ -64,8 +75,15 @@ def main(compiler, plugin, directory):
                                 "--emit=obj", "-o", obj, "-"], input=source, check=True, timeout=60)
                 fence = target.endswith("msvc") and order == "SeqCst"
                 for lse in (False, True):
+                    events = []
                     elf["execute"](runtime, lse, load=lambda cpu, symbols:
-                                   load_coff(cpu, symbols, obj, suffix, fence))
+                                   load_coff(cpu, symbols, obj, suffix, fence, events))
+                    # One add, then CAS success and two failures. A barrier
+                    # before the call or only on success would be incorrect.
+                    tail = ["dmb ish"] if fence else []
+                    expected = [f"__aarch64_ldadd8_{suffix}", *tail]
+                    expected += [f"__aarch64_cas16_{suffix}", *tail] * 3
+                    assert events == expected, (target, order, lse, events)
             print(target, Path(engine).name, "all five orderings passed both runtime paths")
 
 

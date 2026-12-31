@@ -1,7 +1,7 @@
 // Byte transfers shared by Rust's volatile intrinsics and the direct
 // opaque-pointer LLVM declarations. Keep a zero-length transfer a no-op
 // even for null or unaligned pointers, without passing either to libc.
-enum RustleMemory {
+pub(crate) enum RustleMemory {
     Fill,
     Copy,
     Move,
@@ -135,7 +135,11 @@ fn rustle_direct_memory<'tcx>(
     let bytes = clif_intcast(fx, len, types::I64, false);
     // Both values of the volatile immediate use the same side-effecting
     // assembly. No optimization can remove or merge volatile transfers.
-    rustle_memory_bytes(fx, op, dst, src, bytes);
+    if rustle_arm_memory_target(fx) {
+        rustle_arm_memory_bytes(fx, op, dst, src, bytes);
+    } else {
+        rustle_memory_bytes(fx, op, dst, src, bytes);
+    }
 }
 
 fn rustle_inline_memory(
@@ -154,12 +158,15 @@ fn rustle_inline_memory(
     // Bound code size regardless of the length immediate. Count bytes
     // modulo the pointer width and stop at equality, even for a high-bit
     // length. The caller already removed zero-length operations.
-    if volatile || bytes > 64 {
-        let stride = if volatile { 1 } else { 16 };
+    // ARM64 byte loops do not require unaligned SIMD or a helper call.
+    // In particular they also work with the soft-float calling convention.
+    let bytewise = volatile || rustle_arm_memory_target(fx);
+    if bytewise || bytes > 64 {
+        let stride = if bytewise { 1 } else { 16 };
         let end = bytes - bytes % stride;
         let limit = fx.bcx.ins().iconst(types::I64, end as i64);
         let zero = fx.bcx.ins().iconst(types::I64, 0);
-        let pattern = if fill && !volatile {
+        let pattern = if fill && !bytewise {
             fx.bcx.ins().splat(types::I8X16, src)
         } else {
             src
@@ -172,14 +179,17 @@ fn rustle_inline_memory(
         let to = fx.bcx.ins().iadd(dst, offset);
         // CLIF has no volatile flag. On the pinned x64 backend these
         // side-effecting i8 atomics lower to a byte load and a byte store
-        // followed by mfence. This orders accesses more strongly without
-        // widening, eliding or introducing a read of the destination.
+        // followed by mfence. ARM64 uses byte acquire/release operations.
+        // Both are stronger than volatile without widening, eliding or
+        // introducing a read of the destination.
         let value = if fill {
             pattern
         } else {
             let from = fx.bcx.ins().iadd(src, offset);
             if volatile {
                 fx.bcx.ins().atomic_load(types::I8, MemFlagsData::new(), from)
+            } else if bytewise {
+                fx.bcx.ins().load(types::I8, MemFlagsData::new(), from, 0)
             } else {
                 fx.bcx.ins().load(types::I8X16, MemFlagsData::new(), from, 0)
             }
@@ -325,3 +335,103 @@ const RUSTLE_RV64_MOVE: [u32; 19] = [
     0xfe0616e3, // bnez a2, forward
     0x00008067, // done: ret
 ];
+
+
+pub(crate) fn rustle_arm_memory_target(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+        && fx.tcx.sess.target.endian == rustc_abi::Endian::Little
+        && fx.pointer_type == types::I64
+}
+
+pub(crate) fn rustle_arm_builtin(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    rustle_arm_memory_target(fx) && fx.tcx.is_compiler_builtins(LOCAL_CRATE)
+}
+
+// The ordinary small copy and move intrinsics share this path. Keep all
+// source bytes in SSA values until the final write phase for overlapping moves.
+pub(crate) fn rustle_arm_small_copy(
+    fx: &mut FunctionCx<'_, '_, '_>,
+    dst: Value,
+    src: Value,
+    size: u64,
+) {
+    if size == 0 {
+        return;
+    }
+    let flags = MemFlagsData::new();
+    if Pointer::rustle_strict_scalar(fx, types::I64, flags) {
+        Pointer::rustle_strict_copy(fx, src, dst, size, flags);
+        return;
+    }
+    let mut chunks = smallvec::SmallVec::<[(Value, i32); 8]>::new();
+    let mut offset = 0;
+    for ty in [types::I64, types::I32, types::I16, types::I8] {
+        while offset + ty.bytes() as i32 <= size as i32 {
+            chunks.push((fx.bcx.ins().load(ty, flags, src, offset), offset));
+            offset += ty.bytes() as i32;
+        }
+    }
+    for (value, offset) in chunks {
+        fx.bcx.ins().store(flags, value, dst, offset);
+    }
+}
+
+// Volatile operations and compiler-builtins must never recurse through
+// a platform memcpy, memmove or memset.
+pub(crate) fn rustle_arm_memory_bytes(
+    fx: &mut FunctionCx<'_, '_, '_>,
+    op: RustleMemory,
+    dst: Value,
+    src: Value,
+    size: Value,
+) {
+    let mut sig = Signature::new(fx.target_config.default_call_conv);
+    for arg in [dst, src, size] {
+        sig.params.push(AbiParam::new(fx.bcx.func.dfg.value_type(arg)));
+    }
+
+    // x0 destination, x1 source (w1 fill byte), x2 byte count.
+    // Walk backwards only when the start of dst overlaps src
+    // at a positive offset. Both loops access each byte once.
+    let mut code = vec![0xd503_245f_u32]; // bti c
+    if matches!(op, RustleMemory::Fill) {
+        code.extend_from_slice(&[
+            0xb400_0082, // cbz x2, done
+            0x3800_1401, // fill: strb w1, [x0], #1
+            0xf100_0442, // subs x2, x2, #1
+            0x54ff_ffc1, // b.ne fill
+        ]);
+    } else {
+        if matches!(op, RustleMemory::Move) {
+            code.extend_from_slice(&[
+                0xb400_0222, // cbz x2, done
+                0xeb01_001f, // cmp x0, x1
+                0x5400_0169, // b.ls forward
+                0xcb01_0003, // sub x3, x0, x1
+                0xeb02_007f, // cmp x3, x2
+                0x5400_0102, // b.hs forward
+                0x8b02_0021, // add x1, x1, x2
+                0x8b02_0000, // add x0, x0, x2
+                0x385f_fc23, // back: ldrb w3, [x1, #-1]!
+                0x381f_fc03, // strb w3, [x0, #-1]!
+                0xf100_0442, // subs x2, x2, #1
+                0x54ff_ffa1, // b.ne back
+                0xd65f_03c0, // ret
+            ]);
+        } else {
+            code.push(0xb400_00a2); // cbz x2, done
+        }
+        code.extend_from_slice(&[
+            0x3840_1423, // forward: ldrb w3, [x1], #1
+            0x3800_1403, // strb w3, [x0], #1
+            0xf100_0442, // subs x2, x2, #1
+            0x54ff_ffa1, // b.ne forward
+        ]);
+    }
+    code.push(0xd65f_03c0); // done: ret
+    let bytes: Vec<_> = code.into_iter().flat_map(u32::to_le_bytes).collect();
+    let id = fx.module.declare_anonymous_function(&sig).unwrap();
+    fx.module.define_function_bytes(id, 4, &bytes, &[]).unwrap();
+    let callee = fx.module.declare_func_in_func(id, fx.bcx.func);
+    fx.bcx.ins().call(callee, &[dst, src, size]);
+}

@@ -271,7 +271,7 @@ pub(super) fn rustle_float_lane(
 }
 
 // powi broadcasts one signed exponent. ldexp has one exponent per lane.
-fn rustle_integer_exponent<'tcx>(
+pub(super) fn rustle_integer_exponent<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     intrinsic: &str,
     args: &[Spanned<mir::Operand<'tcx>>],
@@ -292,7 +292,8 @@ fn rustle_integer_exponent<'tcx>(
         }
     };
     let (lanes, elem) = split(ret.layout().ty);
-    let powi = intrinsic.starts_with("llvm.powi.");
+    let generic = intrinsic == "powi" && lanes.is_none();
+    let powi = generic || intrinsic.starts_with("llvm.powi.");
     let exp_lanes = if powi { None } else { lanes };
     if split(fx.monomorphize(base.node.ty(fx.mir, tcx))) != (lanes, elem)
         || split(fx.monomorphize(exponent.node.ty(fx.mir, tcx))) != (exp_lanes, tcx.types.i32)
@@ -304,7 +305,7 @@ fn rustle_integer_exponent<'tcx>(
     let exp_prefix = if powi { "" } else { prefix.as_str() };
     let opcode = if powi { "powi" } else { "ldexp" };
     let width = fx.layout_of(elem).size.bits();
-    if intrinsic != format!("llvm.{opcode}.{prefix}f{width}.{exp_prefix}i32") {
+    if !generic && intrinsic != format!("llvm.{opcode}.{prefix}f{width}.{exp_prefix}i32") {
         invalid();
     }
 

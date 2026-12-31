@@ -21,6 +21,13 @@ pub(crate) fn rustle_small_fill(
         || !matches!(fx.tcx.sess.opts.optimize, OptLevel::More | OptLevel::Aggressive)
         || fx.tcx.sess.opts.cg.no_prepopulate_passes
     {
+        if bytes <= 32 && crate::intrinsics::rustle_arm_memory_target(fx) {
+            // No assumptions about SIMD availability or pointer alignment.
+            for i in 0..bytes as i32 {
+                fx.bcx.ins().store(MemFlagsData::new(), byte, addr, i);
+            }
+            return true;
+        }
         return false;
     }
 
