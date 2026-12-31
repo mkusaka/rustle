@@ -18,6 +18,7 @@ EXTRA_ELF = ("aarch64-linux-android", "aarch64-unknown-freebsd", "aarch64-unknow
              "aarch64-unknown-managarm-mlibc", "aarch64-unknown-nto-qnx700",
              "aarch64-unknown-nto-qnx710", "aarch64-unknown-nto-qnx710_iosock",
              "aarch64-unknown-qnx", "aarch64-unknown-redox",
+             "aarch64-unknown-trusty", "aarch64-wrs-vxworks",
              "aarch64-unknown-fuchsia")
 
 
@@ -181,7 +182,8 @@ def main(compiler, plugin):
         for label, sender, receiver in (("control",stock,stock),("send",rustle,stock),("receive",stock,rustle)):
             for send,recv,values,result,expected in cases:
                 value = mixed["execute"](sender[send], receiver[recv], values, result,
-                                         shadow=target == "aarch64-unknown-fuchsia")
+                                         shadow=target == "aarch64-unknown-fuchsia",
+                                         reserved_x18=target in ("aarch64-unknown-trusty", "aarch64-wrs-vxworks"))
                 if value != expected:
                     raise AssertionError((target,label,recv,hex(value),hex(expected)))
         print(f"{target} passed {2*len(cases)} HFA/HVA cross-calls and {len(cases)} controls")

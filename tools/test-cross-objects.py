@@ -59,6 +59,16 @@ for target in ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-gnu_ilp32",
                                   timeout=60).splitlines()
     assert (b"target_has_reliable_f128_math" in cfg) == (target == "aarch64-unknown-linux-gnu"), target
 
+# Unsupported binary128 ABIs must not select f128-dependent code during
+# platform discovery. Keep the little-endian Linux GNU control distinct.
+for target in ("amdgcn-amd-amdhsa", "nvptx64-nvidia-cuda", "powerpc-unknown-linux-gnu",
+               "powerpc64-ibm-aix", "powerpc64-unknown-linux-gnu", "powerpc64le-unknown-linux-gnu"):
+    cfg = subprocess.check_output([compiler, f"-Zcodegen-backend={backend}", "--target", target,
+                                   "--print=cfg"], env=dict(os.environ, RUSTC_BOOTSTRAP="1"),
+                                  timeout=60).splitlines()
+    for flag in (b"target_has_reliable_f128", b"target_has_reliable_f128_math"):
+        assert (flag in cfg) == (target == "powerpc64le-unknown-linux-gnu"), (target, flag)
+
 check("aarch64-unknown-linux-gnu_ilp32", b"cannot emit AArch64 ILP32")
 check("aarch64_be-unknown-linux-gnu_ilp32", b"cannot emit AArch64 ILP32")
 for os_name in ("linux-gnu", "linux-musl", "netbsd"):

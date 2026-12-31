@@ -305,12 +305,20 @@ impl Copy for f64 {}
 }
 """
     assembly = ".text\n.globl _start\n_start:\n"
-    for op in ("add", "sub", "mul", "div", "neg"):
+    for op in ("add", "sub", "mul", "div", "neg", "rem"):
         params = "" if op == "neg" else "<Rhs = Self>"
         args = "" if op == "neg" else ", rhs: Rhs"
         source += f'#[lang = "{op}"] pub trait {op.title()}{params} {{ type Output; fn {op}(self{args}) -> Self::Output; }}\n'
     if with_math:
         source += """
+#[rustc_intrinsic] fn sin<T>(x: T) -> T;
+#[rustc_intrinsic] fn cos<T>(x: T) -> T;
+#[rustc_intrinsic] fn log<T>(x: T) -> T;
+#[rustc_intrinsic] fn log2<T>(x: T) -> T;
+#[rustc_intrinsic] fn log10<T>(x: T) -> T;
+#[rustc_intrinsic] fn exp<T>(x: T) -> T;
+#[rustc_intrinsic] fn exp2<T>(x: T) -> T;
+#[rustc_intrinsic] fn powf<T>(x: T, y: T) -> T;
 #[rustc_intrinsic] fn sqrt<T>(x: T) -> T;
 #[rustc_intrinsic] fn fma<T>(x: T, y: T, z: T) -> T;
 #[rustc_intrinsic] fn fmuladd<T>(x: T, y: T, z: T) -> T;
@@ -367,6 +375,29 @@ pub extern "C" fn probe_{name}_{ty}(x: {ty}, y: {ty}) -> {ty} {{ {expr} }}
                 tiny = 2.0 ** {"f16": -24, "f32": -149, "f64": -1074}[ty]
                 check(name, tiny, 2.0, 2.0 * tiny)
         if with_math:
+            source += f"""
+impl Rem for {ty} {{
+    type Output = Self;
+    fn rem(self, y: Self) -> Self {{ self % y }}
+}}
+#[unsafe(no_mangle)]
+pub extern "C" fn probe_rem_{ty}(x: {ty}, y: {ty}) -> {ty} {{ x % y }}
+"""
+            check("rem", -5.5, 2.0, -1.5)
+            check("rem", -4.0, -2.0, -0.0)
+            if ty != "f128":
+                for name, x, y, expected in (
+                    ("sin", -0.0, 0.0, -0.0), ("cos", 0.0, 0.0, 1.0),
+                    ("log", 1.0, 0.0, 0.0), ("log2", 0.125, 0.0, -3.0),
+                    ("log10", 10.0, 0.0, 1.0), ("exp", -0.0, 0.0, 1.0),
+                    ("exp2", 3.0, 0.0, 8.0), ("powf", -2.0, 3.0, -8.0),
+                ):
+                    expr = "powf(x, y)" if name == "powf" else f"{name}(x)"
+                    source += f"""
+#[unsafe(no_mangle)]
+pub extern "C" fn probe_{name}_{ty}(x: {ty}, y: {ty}) -> {ty} {{ {expr} }}
+"""
+                    check(name, x, y, expected)
             for name in ("sqrt", "fma", "fmuladd"):
                 expr = "sqrt(x)" if name == "sqrt" else f"{name}(x, y, -1.0)"
                 source += f"""

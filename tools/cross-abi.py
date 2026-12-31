@@ -199,7 +199,7 @@ if legacy_half:
             ret.write_cvalue(fx, CValue::by_val(value, ret.layout()));
             return true;
         }
-        sym::powf16 if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => {
+        sym::powf16 if crate::rustle_aarch64_fp_abi(fx.tcx.sess) || crate::rustle_scalar_softfloat(fx.tcx.sess) => {
             intrinsic_args!(fx, args => (x, y); intrinsic);
             let x = x.load_scalar(fx);
             let y = y.load_scalar(fx);
@@ -265,7 +265,7 @@ else:
 # In no_core crates a declared Rust intrinsic can lack a fallback body.
 after("intrinsics/mod.rs", '                (sym::exp, F32) => Fallback("expf"),', """
                 (sym::exp | sym::exp2 | sym::log | sym::log2 | sym::log10 | sym::sin | sym::cos, F16)
-                    if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => {
+                    if crate::rustle_aarch64_fp_abi(fx.tcx.sess) || crate::rustle_scalar_softfloat(fx.tcx.sess) => {
                     let op = match intrinsic {
                         sym::exp => "llvm.exp",
                         sym::exp2 => "llvm.exp2",
@@ -280,7 +280,7 @@ after("intrinsics/mod.rs", '                (sym::exp, F32) => Fallback("expf"),
                 }""")
 if not legacy_half:
     after("intrinsics/mod.rs", '                (sym::powf, F32) => Fallback("powf"),', """
-                (sym::powf, F16) if crate::rustle_aarch64_fp_abi(fx.tcx.sess) => {
+                (sym::powf, F16) if crate::rustle_aarch64_fp_abi(fx.tcx.sess) || crate::rustle_scalar_softfloat(fx.tcx.sess) => {
                     Codegen(llvm::rustle_float_lane(fx, "llvm.pow", x, Some(y)))
                 }""")
     path = src / "intrinsics/mod.rs"

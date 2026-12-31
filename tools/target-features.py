@@ -90,6 +90,7 @@ fn rustle_aarch64_fp_abi(sess: &EarlySession) -> bool {
         | "aarch64-unknown-managarm-mlibc" | "aarch64-unknown-nto-qnx700"
         | "aarch64-unknown-nto-qnx710" | "aarch64-unknown-nto-qnx710_iosock"
         | "aarch64-unknown-qnx" | "aarch64-unknown-redox"
+        | "aarch64-unknown-trusty" | "aarch64-wrs-vxworks"
         | "aarch64-apple-darwin" | "aarch64-apple-ios" | "aarch64-apple-ios-macabi"
         | "aarch64-apple-ios-sim" | "aarch64-apple-tvos" | "aarch64-apple-tvos-sim"
         | "aarch64-apple-visionos" | "aarch64-apple-visionos-sim"
@@ -100,8 +101,12 @@ fn rustle_aarch64_fp_abi(sess: &EarlySession) -> bool {
 """
 
 replace("let has_reliable_f128_math = has_reliable_f16_f128 && sess.target.env == Env::Gnu;",
-        """let has_reliable_f128_math = has_reliable_f16_f128 && sess.target.env == Env::Gnu
+        """let has_reliable_f128 = has_reliable_f16_f128
+            && !matches!(sess.target.arch, Arch::AmdGpu | Arch::Nvptx64 | Arch::PowerPC)
+            && !(sess.target.arch == Arch::PowerPC64 && sess.target.endian == rustc_abi::Endian::Big);
+        let has_reliable_f128_math = has_reliable_f128 && sess.target.env == Env::Gnu
             && sess.target.os == Os::Linux && sess.target.pointer_width > 32;""")
+replace("has_reliable_f128: has_reliable_f16_f128,", "has_reliable_f128,")
 
 replace("        // FIXME return the actually used target features. this is necessary for #[cfg(target_feature)]\n", "")
 replace("            internal_target_features: UnordSet::from_iter(target_features),", """

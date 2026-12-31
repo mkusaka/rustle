@@ -71,12 +71,15 @@ def compile_code(compiler, target, engine, source, *flags):
         return probe_code(Path(cwd, "mixed.o").read_bytes(), CALLEE - CALLER)
 
 
-def execute(caller, callee, values, result, *, shadow=False):
+def execute(caller, callee, values, result, *, shadow=False, reserved_x18=False):
     cpu = fresh_cpu(UC_ARCH_ARM64, UC_MODE_ARM, CALLER, STACK - CALLER)
     cpu.mem_write(CALLER, bytes(caller))
     cpu.mem_write(CALLEE, bytes(callee))
     cpu.reg_write(UC_ARM64_REG_SP, STACK)
     cpu.reg_write(UC_ARM64_REG_LR, END)
+    if reserved_x18:
+        # A platform register is not a second stack on Trusty and VxWorks.
+        cpu.reg_write(UC_ARM64_REG_X18, LAST)
     if shadow:
         shadow_base = END + 0x1000
         cpu.reg_write(UC_ARM64_REG_X18, shadow_base)
@@ -94,7 +97,11 @@ def execute(caller, callee, values, result, *, shadow=False):
         tail = sp == shadow_base and cpu.reg_read(UC_ARM64_REG_LR) == END
         if not tail and (sp != shadow_base + 8 or int.from_bytes(cpu.mem_read(shadow_base, 8), "little") != END):
             raise AssertionError("missing shadow return address at callee entry")
+    if reserved_x18 and cpu.reg_read(UC_ARM64_REG_X18) != LAST:
+        raise AssertionError("caller clobbered reserved x18")
     cpu.emu_start(CALLEE, END, count=512)
+    if reserved_x18 and cpu.reg_read(UC_ARM64_REG_X18) != LAST:
+        raise AssertionError("callee clobbered reserved x18")
     if shadow and cpu.reg_read(UC_ARM64_REG_X18) != shadow_base:
         raise AssertionError("shadow stack was not restored")
     if cpu.reg_read(UC_ARM64_REG_PC) != END or cpu.reg_read(UC_ARM64_REG_SP) != STACK:

@@ -114,7 +114,7 @@ object code in Unicorn at O0 and O3 for AArch64 Linux with glibc,
 musl or OHOS, Android, FreeBSD, NetBSD, OpenBSD, Fuchsia and
 `aarch64-unknown-none`. It also covers KMC SOLID, Switch freestanding,
 OpenEmbedded GNU/Linux, HelenOS, illumos, L4Re uClibc, Managarm mlibc,
-Redox and four QNX triples (`nto-qnx700`, `nto-qnx710`, `nto-qnx710_iosock`
+Redox, Trusty, VxWorks and four QNX triples (`nto-qnx700`, `nto-qnx710`, `nto-qnx710_iosock`
 and `qnx`). The probe runs functions extracted from object files.
 It does not exercise an OS runtime or verify target system libraries.
 It checks the raw bits in the argument and return registers, rotates
@@ -637,7 +637,9 @@ short vectors and records with one to four half,
 quad or vector fields. A typed receiver checks the record fields,
 then reads the next double and integer using `va_arg`. Each target
 runs 376 LLVM controls and 752 mixed calls, including cases where
-the record cannot fit in the remaining SIMD registers.
+the record cannot fit in the remaining SIMD registers. On Trusty and
+VxWorks, the mixed calls additionally verify the platform register x18
+at receiver entry and after return.
 
 The variadic SIMD probe checks named 64- and 128-bit vectors on
 GNU/Linux, musl Linux, FreeBSD, macOS and the iOS simulator. It reads
@@ -953,8 +955,8 @@ NaN payloads. Rustle also lowers `floor`, `ceil`, `trunc`, `round` and
 `round_ties_even` for all four widths with integer instructions.
 The cast probe checks each width against signed and unsigned 8-, 16-,
 32-, 64- and 128-bit integers in both directions, conversions among
-`f16`, `f32` and `f64`, and an exact `f128` round trip through `f64`. SIMD signatures
-remain unsupported on these targets.
+`f16`, `f32` and `f64`, and an exact `f128` round trip through `f64`.
+SIMD signatures remain unsupported on these targets.
 
 Run the [scalar probe](../tools/test-cross-softfloat.py) with GNU target
 binutils, QEMU and a matching soft-float archive. For example, after
@@ -974,10 +976,13 @@ inputs, 20,861 casts, 3,216 sign operations and 19,705 rounding cases at
 each of optimization levels 0 and 3. Set `RUSTLE_SOFTFLOAT_ALL_HALF=1`
 to check rounding for every non-NaN `f16` bit pattern. With a matching
 `compiler_builtins` archive it also checks square roots, multiply-add,
-fused multiply-add and both forms of minimum and maximum at each width.
+fused multiply-add, remainders and both forms of minimum and maximum at
+each width. It checks `sin`, `cos`, `exp`, `exp2`, `log`, `log2`, `log10`
+and `powf` on `f16`, `f32` and `f64`. Half operands widen to `f32` before
+the runtime call and the result narrows once.
 The standalone `libgcc.a` probe omits these math entry points.
-These are user-mode checks with prebuilt runtime helpers. They do not boot a board or rebuild
-the standard library.
+These are user-mode checks with prebuilt runtime helpers. They do not boot
+a board or rebuild the standard library.
 
 ### Compiler declarations and gate probes
 

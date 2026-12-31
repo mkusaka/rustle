@@ -159,6 +159,7 @@ def main(compiler, plugin):
             "aarch64-unknown-managarm-mlibc", "aarch64-unknown-nto-qnx700",
             "aarch64-unknown-nto-qnx710", "aarch64-unknown-nto-qnx710_iosock",
             "aarch64-unknown-qnx", "aarch64-unknown-redox",
+            "aarch64-unknown-trusty", "aarch64-wrs-vxworks",
         )
         for hard in targets:
             for backend in ("llvm", plugin):
