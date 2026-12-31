@@ -9,6 +9,10 @@ fn rustle_s390_atomic(fx: &FunctionCx<'_, '_, '_>) -> bool {
     fx.tcx.sess.opts.target_triple.to_string() == "s390x-unknown-linux-gnu"
 }
 
+fn rustle_rv64_libatomic(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    fx.tcx.sess.opts.target_triple.to_string() == "riscv64gc-unknown-linux-gnu"
+}
+
 fn rustle_x64(fx: &FunctionCx<'_, '_, '_>) -> bool {
     use rustc_target::spec::{Arch, Os};
     fx.tcx.sess.target.arch == Arch::X86_64
@@ -29,7 +33,7 @@ fn rustle_local_cx16(fx: &FunctionCx<'_, '_, '_>) -> bool {
     fx.tcx.asm_target_features(fx.instance.def_id()).contains(&Symbol::intern("cmpxchg16b"))
 }
 
-// Only depend on GNU libatomic when the caller explicitly links it.
+// For the x86-64 fallback, require an explicit GNU libatomic request.
 // The runtime selects the appropriate implementation for the host CPU.
 fn rustle_libatomic(fx: &FunctionCx<'_, '_, '_>) -> bool {
     let sess = fx.tcx.sess;
@@ -52,7 +56,9 @@ fn rustle_compare_exchange128(
     if rustle_arm64_atomic(fx) {
         return fx.bcx.ins().atomic_cas(MemFlagsData::trusted(), ptr, expected, replacement);
     }
-    if !rustle_local_cx16(fx) && rustle_libatomic(fx) {
+    // RV64 GNU emits a runtime reference even for standalone objects and
+    // rlibs. The final consumer chooses how to supply the runtime.
+    if rustle_rv64_libatomic(fx) || (!rustle_local_cx16(fx) && rustle_libatomic(fx)) {
         // The size-specific GNU runtime ABI has no weak flag. On failure
         // expected is overwritten with the observed value, and on success
         // it already contains that value. This also implements weak CAS.

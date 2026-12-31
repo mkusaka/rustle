@@ -74,7 +74,11 @@ replace("    match back::versioned_llvm_target(sess).parse::<target_lexicon::Tri
     match normalized.parse::<target_lexicon::Triple>() {""")
 replace("                Os::None => vec![],", "")
 # AAPCS64 carries bfloat16 arguments and results in h registers.
-replace("has_reliable_f16b: false,", "has_reliable_f16b: rustle_aarch64_fp_abi(sess),")
+replace("has_reliable_f16b: false,", """// ARM and Arm64EC have no Cranelift ISA builder. For queries
+            // about an unselected platform, use the Rust ABI's bfloat16
+            // capability. Preserve the tested carrier check for all codegen.
+            has_reliable_f16b: rustle_aarch64_fp_abi(sess)
+                || (rustle_platform_probe(sess) && matches!(sess.target.arch, Arch::Arm | Arch::Arm64EC)),""")
 text += """
 // Restrict both bfloat16 and narrow SIMD carriers to tested hard-float ABIs.
 fn rustle_aarch64_fp_abi(sess: &EarlySession) -> bool {

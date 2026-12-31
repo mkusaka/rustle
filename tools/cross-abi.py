@@ -25,6 +25,14 @@ after("lib.rs", "        let target_features = match sess.target.arch {", """
             Arch::AArch64 if rustle_softfloat(sess) => vec![],""")
 after("lib.rs", "use rustc_target::spec::{Arch, CfgAbi, Env, Os};", """
 
+// LP64D has native single and double precision, but no mandatory Zfh.
+// Use integer rounding or correctly typed helpers for scalar half results.
+fn rustle_scalar_math(sess: &EarlySession, half: bool) -> bool {
+    rustle_scalar_softfloat(sess)
+        || (half && sess.target.arch == Arch::RiscV64
+            && sess.target.llvm_abiname == rustc_target::spec::LlvmAbi::Lp64d)
+}
+
 fn rustle_scalar_softfloat(sess: &EarlySession) -> bool {
     rustle_softfloat(sess) && (sess.target.arch == Arch::RiscV64 || matches!(
         sess.opts.target_triple.to_string().as_str(),
@@ -199,7 +207,7 @@ if legacy_half:
             ret.write_cvalue(fx, CValue::by_val(value, ret.layout()));
             return true;
         }
-        sym::powf16 if crate::rustle_aarch64_fp_abi(fx.tcx.sess) || crate::rustle_scalar_softfloat(fx.tcx.sess) => {
+        sym::powf16 if crate::rustle_aarch64_fp_abi(fx.tcx.sess) || crate::rustle_scalar_math(fx.tcx.sess, true) => {
             intrinsic_args!(fx, args => (x, y); intrinsic);
             let x = x.load_scalar(fx);
             let y = y.load_scalar(fx);
@@ -265,7 +273,7 @@ else:
 # In no_core crates a declared Rust intrinsic can lack a fallback body.
 after("intrinsics/mod.rs", '                (sym::exp, F32) => Fallback("expf"),', """
                 (sym::exp | sym::exp2 | sym::log | sym::log2 | sym::log10 | sym::sin | sym::cos, F16)
-                    if crate::rustle_aarch64_fp_abi(fx.tcx.sess) || crate::rustle_scalar_softfloat(fx.tcx.sess) => {
+                    if crate::rustle_aarch64_fp_abi(fx.tcx.sess) || crate::rustle_scalar_math(fx.tcx.sess, true) => {
                     let op = match intrinsic {
                         sym::exp => "llvm.exp",
                         sym::exp2 => "llvm.exp2",
@@ -280,7 +288,7 @@ after("intrinsics/mod.rs", '                (sym::exp, F32) => Fallback("expf"),
                 }""")
 if not legacy_half:
     after("intrinsics/mod.rs", '                (sym::powf, F32) => Fallback("powf"),', """
-                (sym::powf, F16) if crate::rustle_aarch64_fp_abi(fx.tcx.sess) || crate::rustle_scalar_softfloat(fx.tcx.sess) => {
+                (sym::powf, F16) if crate::rustle_aarch64_fp_abi(fx.tcx.sess) || crate::rustle_scalar_math(fx.tcx.sess, true) => {
                     Codegen(llvm::rustle_float_lane(fx, "llvm.pow", x, Some(y)))
                 }""")
     path = src / "intrinsics/mod.rs"
@@ -324,6 +332,22 @@ after("abi/mod.rs", "        // FIXME any way to reuse the abi adjustment code i
         } else {
             name
         };""")
+
+# Packed scalar fields on little-endian strict-alignment ARM64.
+after("pointer.rs", """        ty: Type,
+        flags: MemFlagsData,
+    ) -> Value {""", """
+        if Self::rustle_strict_scalar(fx, ty, flags) {
+            return self.rustle_scalar_transfer(fx, ty, flags, None).unwrap();
+        }""")
+after("pointer.rs", "    pub(crate) fn store(self, fx: &mut FunctionCx<'_, '_, '_>, value: Value, flags: MemFlagsData) {", """
+        let ty = fx.bcx.func.dfg.value_type(value);
+        if Self::rustle_strict_scalar(fx, ty, flags) {
+            self.rustle_scalar_transfer(fx, ty, flags, Some(value));
+            return;
+        }""")
+with (src / "pointer.rs").open("a") as out:
+    out.write("\n" + Path(__file__).with_name("aarch64-strict.rs").read_text())
 
 # BE8 uses little-endian instructions but big-endian native data accesses.
 # Strict alignment also needs byte-only memory access checks after lowering.
@@ -614,7 +638,7 @@ after("codegen_f16_f128.rs", "            let rhs = f16_to_f32(fx, rhs);", """
 # Sign changes must preserve signed zero and signaling NaN payloads.
 after("intrinsics/mod.rs", "    let (name, arg_count, ty, clif_ty) = match intrinsic {", """
         sym::copysignf16 | sym::copysignf32 | sym::copysignf64 | sym::copysignf128
-            if crate::rustle_scalar_softfloat(fx.tcx.sess) =>
+            if crate::rustle_scalar_math(fx.tcx.sess, ret.layout().ty == fx.tcx.types.f16) =>
         {
             intrinsic_args!(fx, args => (x, y); intrinsic);
             let x = x.load_scalar(fx);
@@ -624,7 +648,7 @@ after("intrinsics/mod.rs", "    let (name, arg_count, ty, clif_ty) = match intri
             return true;
         }""")
 softfloat_before("intrinsics/mod.rs", "                (sym::fabs, F32 | F64) => Codegen(fx.bcx.ins().fabs(x)),", """
-                (sym::fabs, _) if crate::rustle_scalar_softfloat(fx.tcx.sess) => {
+                (sym::fabs, _) if crate::rustle_scalar_math(fx.tcx.sess, ret.layout().ty == fx.tcx.types.f16) => {
                     Codegen(llvm::rustle_float_lane(fx, "llvm.fabs", x, None))
                 }
 """)
@@ -637,7 +661,7 @@ for symbol, mode in (("floor", "Floor"), ("ceil", "Ceil"), ("trunc", "Trunc"),
         stem = symbol + ("_" if symbol == "round_ties_even" else "")
         after("intrinsics/mod.rs", "    let (name, arg_count, ty, clif_ty) = match intrinsic {", f"""
         sym::{stem}f16 | sym::{stem}f32 | sym::{stem}f64 | sym::{stem}f128
-            if crate::rustle_scalar_softfloat(fx.tcx.sess) =>
+            if crate::rustle_scalar_math(fx.tcx.sess, ret.layout().ty == fx.tcx.types.f16) =>
         {{
             intrinsic_args!(fx, args => (x); intrinsic);
             let x = x.load_scalar(fx);
@@ -647,7 +671,7 @@ for symbol, mode in (("floor", "Floor"), ("ceil", "Ceil"), ("trunc", "Trunc"),
         }}""")
     else:
         softfloat_before("intrinsics/mod.rs", "                (sym::fabs, F32 | F64) => Codegen(fx.bcx.ins().fabs(x)),", f"""
-                (sym::{symbol}, F16 | F32 | F64 | F128) if crate::rustle_scalar_softfloat(fx.tcx.sess) => {{
+                (sym::{symbol}, F16 | F32 | F64 | F128) if crate::rustle_scalar_math(fx.tcx.sess, ret.layout().ty == fx.tcx.types.f16) => {{
                     Codegen(rustle_soft_round(fx, SoftRound::{mode}, x))
                 }}
 """)
@@ -665,7 +689,7 @@ for operation, arity, libm in (("sqrt", 1, "sqrt"), ("fma", 3, "fma"),
         symbols = [f"{op}f{width}" for op in symbols for width in (16, 32, 64, 128)]
     pattern = " | ".join(f"sym::{symbol}" for symbol in symbols)
     after("intrinsics/mod.rs", "    let (name, arg_count, ty, clif_ty) = match intrinsic {", f"""
-        {pattern} if crate::rustle_scalar_softfloat(fx.tcx.sess) => {{
+        {pattern} if crate::rustle_scalar_math(fx.tcx.sess, ret.layout().ty == fx.tcx.types.f16) => {{
             assert_eq!(args.len(), {arity});
             let ty = fx.clif_type(ret.layout().ty).unwrap();
             let name = match ty {{

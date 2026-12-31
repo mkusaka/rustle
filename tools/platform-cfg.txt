@@ -1,0 +1,43 @@
+amdgcn-amd-amdhsa bpfeb-unknown-none bpfel-unknown-none loongarch32-unknown-none-softfloat mips-mti-none-elf mips-unknown-linux-gnu mips-unknown-linux-musl mips-unknown-linux-uclibc mipsel-mti-none-elf mipsel-sony-psp mipsel-sony-psx mipsel-unknown-linux-gnu mipsel-unknown-linux-musl mipsel-unknown-linux-uclibc mipsel-unknown-netbsd mipsel-unknown-none msp430-none-elf powerpc-unknown-freebsd powerpc-unknown-helenos powerpc-unknown-linux-gnu powerpc-unknown-linux-musl powerpc-unknown-netbsd powerpc-unknown-openbsd riscv32i-unknown-none-elf sparc-unknown-none-elf xtensa-esp32s3-espidf xtensa-esp32s3-none-elf:
+csky-unknown-linux-gnuabiv2hf: 10e60 2e3 3e3r1 3e3r2 3e3r3 3e7 7e10 cache doloop dsp1e2 dspe60 e1 e2 edsp elrw float7e60 fpuv3_df fpuv3_hf fpuv3_hi fpuv3_sf hard-float hard-float-abi hard-tp high-registers hwdiv mp mp1e2 nvic trust vdsp2e60f vdspv2
+csky-unknown-linux-gnuabiv2: 2e3 3e7 7e10 cache dsp1e2 dspe60 e1 e2 edsp elrw hard-tp high-registers hwdiv mp mp1e2 nvic trust
+loongarch64-unknown-linux-gnu loongarch64-unknown-linux-musl loongarch64-unknown-linux-ohos: 32s d f lsx relax ual
+loongarch64-unknown-none: 32s d f ual
+loongarch64-unknown-none-softfloat: 32s ual
+riscv32-wrs-vxworks: a c crt-static d f m zaamo zalrsc zca zicsr zifencei zmmul
+riscv32gc-unknown-linux-gnu riscv32gc-unknown-linux-musl: a c d f m zaamo zalrsc zca zicsr zifencei zmmul
+riscv32imafc-esp-espidf riscv32imafc-unknown-none-elf riscv32imafc-unknown-nuttx-elf: a c f m zaamo zalrsc zca zicsr zmmul
+riscv32imac-esp-espidf riscv32imac-unknown-none-elf riscv32imac-unknown-nuttx-elf riscv32imac-unknown-xous-elf: a c m zaamo zalrsc zca zmmul
+riscv32ima-unknown-none-elf: a m zaamo zalrsc zmmul
+avr-none: addsubiw ijmpcall lpm
+powerpc64-sony-ps3 powerpc64-unknown-freebsd powerpc64-unknown-linux-gnu powerpc64-unknown-linux-gnuelfv2 powerpc64-unknown-linux-musl powerpc64-unknown-openbsd: altivec
+powerpc64-wrs-vxworks: altivec crt-static
+powerpc64le-unknown-linux-musl: altivec crt-static partword-atomics power8-altivec power8-crypto power8-vector quadword-atomics vsx
+powerpc64le-unknown-freebsd powerpc64le-unknown-linux-gnu: altivec partword-atomics power8-altivec power8-crypto power8-vector quadword-atomics vsx
+powerpc64-ibm-aix: altivec vsx
+wasm32-wali-linux-musl wasm32-wasip1-threads: atomics bulk-memory crt-static multivalue mutable-globals nontrapping-fptoint reference-types sign-ext
+xtensa-esp32-espidf xtensa-esp32-none-elf: bool coprocessor debug div32 exception fp highpriinterrupts interrupt loop mac16 miscsr mul32 mul32high nsa prid regprotect rvector s32c1i sext threadptr
+wasm32-unknown-emscripten: bulk-memory crt-static exception-handling multivalue mutable-globals nontrapping-fptoint reference-types sign-ext
+wasm32-wasip1 wasm32-wasip2 wasm32-wasip3: bulk-memory crt-static multivalue mutable-globals nontrapping-fptoint reference-types sign-ext
+wasm32-none-component wasm32-unknown-unknown wasm64-unknown-unknown: bulk-memory multivalue mutable-globals nontrapping-fptoint reference-types sign-ext
+riscv32emc-unknown-none-elf: c e m zca zmmul
+riscv32imfc-unknown-none-elf: c f m zca zicsr zmmul
+riscv32imc-esp-espidf riscv32imc-unknown-none-elf riscv32imc-unknown-nuttx-elf: c m zca zmmul
+xtensa-esp32s2-espidf xtensa-esp32s2-none-elf: coprocessor debug div32 exception highpriinterrupts interrupt miscsr mul32 mul32high nsa prid regprotect rvector sext threadptr
+powerpc-wrs-vxworks: crt-static
+powerpc-wrs-vxworks-spe: crt-static msync
+loongarch32-unknown-none: d f
+riscv32e-unknown-none-elf: e
+riscv32em-unknown-none-elf: e m zmmul
+mips64-openwrt-linux-musl mips64-unknown-linux-gnuabi64 mips64-unknown-linux-muslabi64 mips64el-unknown-linux-gnuabi64 mips64el-unknown-linux-muslabi64 mipsisa32r6-unknown-linux-gnu mipsisa32r6el-unknown-linux-gnu mipsisa64r6-unknown-linux-gnuabi64 mipsisa64r6el-unknown-linux-gnuabi64: fp64
+hexagon-unknown-qurt: hvx hvx-length128b hvxv60 hvxv62 hvxv65 hvxv66 hvxv67 hvxv68 hvxv69 v60 v62 v65 v66 v67 v68 v69 zreg
+hexagon-unknown-linux-musl hexagon-unknown-none-elf: hvx hvx-length128b hvxv60 v60
+m68k-unknown-none-elf: isa-68000 isa-68010
+m68k-unknown-linux-gnu: isa-68000 isa-68010 isa-68020
+riscv32im-risc0-zkvm-elf riscv32im-unknown-none-elf: m zmmul
+powerpc-unknown-linux-gnuspe powerpc-unknown-linux-muslspe: msync
+wasm32v1-none: mutable-globals
+arm64ec-pc-windows-msvc: neon
+nvptx64-nvidia-cuda: ptx70 sm_70
+sparc-unknown-linux-gnu: v8plus v9
+sparc64-unknown-helenos sparc64-unknown-linux-gnu sparc64-unknown-netbsd sparc64-unknown-openbsd sparcv9-sun-solaris: v9

@@ -1,0 +1,200 @@
+"""Check packed and volatile floating-point transfers under ARM64 emulation."""
+import argparse
+from pathlib import Path
+import runpy
+
+from unicorn import (UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_MEM_READ, UC_MEM_WRITE)
+from unicorn.arm64_const import (UC_ARM64_REG_PC, UC_ARM64_REG_Q0, UC_ARM64_REG_SP, UC_ARM64_REG_X0,
+                                UC_ARM64_REG_X1, UC_ARM64_REG_X2, UC_ARM64_REG_X3)
+
+fpcr = runpy.run_path(str(Path(__file__).with_name("test-aarch64-fpcr.py")))
+TARGETS = ("aarch64v8r-unknown-none", "aarch64-unknown-hermit", "aarch64-unknown-hyperlight",
+           "aarch64-unknown-nuttx", "aarch64-unknown-qtee", "aarch64-unknown-teeos")
+DATA = 0x30000
+FIELDS = ((16, 1), (32, 3), (64, 7), (128, 15))
+
+
+def fixture():
+    lines = ["#![feature(f16, f128, intrinsics)]", fpcr["BASE"].decode(), """
+#[lang = "freeze"] pub unsafe trait Freeze {}
+#[lang = "unpin"] pub trait Unpin {}
+#[repr(C, packed)] pub struct P { pad:u8, h:f16, s:f32, d:f64, q:f128 }
+#[rustc_intrinsic] unsafe fn volatile_load<T>(src:*const T)->T;
+#[rustc_intrinsic] unsafe fn volatile_store<T>(dst:*mut T, value:T);
+#[rustc_intrinsic] unsafe fn unaligned_volatile_load<T>(src:*const T)->T;
+#[rustc_intrinsic] unsafe fn unaligned_volatile_store<T>(dst:*mut T, value:T);
+"""]
+    for (w, _), name in zip(FIELDS, "hsdq"):
+        lines.append(f"""
+impl Copy for f{w} {{}}
+impl Copy for *const f{w} {{}}
+impl Copy for *mut f{w} {{}}
+#[unsafe(no_mangle)] pub extern "C" fn read_{w}(p:&P)->f{w} {{ p.{name} }}
+#[unsafe(no_mangle)] pub extern "C" fn send_{w}(p:&mut P, x:f{w}) {{ p.{name} = x; }}
+#[unsafe(no_mangle)] pub unsafe extern "C" fn read_discard{w}(p:*const f{w}) {{
+    unsafe {{ volatile_load(p); }}
+}}
+#[unsafe(no_mangle)] pub unsafe extern "C" fn read_repeat{w}(p:*const f{w})->f{w} {{
+    unsafe {{ volatile_load(p); volatile_load(p) }}
+}}
+#[unsafe(no_mangle)] pub unsafe extern "C" fn send_repeat{w}(p:*mut f{w}, x:f{w}) {{
+    unsafe {{ volatile_store(p,x); volatile_store(p,x); }}
+}}
+#[unsafe(no_mangle)] pub unsafe extern "C" fn read_unaligned{w}(p:*const f{w})->f{w} {{
+    unsafe {{ unaligned_volatile_load(p) }}
+}}
+#[unsafe(no_mangle)] pub unsafe extern "C" fn send_unaligned{w}(p:*mut f{w}, x:f{w}) {{
+    unsafe {{ unaligned_volatile_store(p,x); }}
+}}
+""")
+    for prefix in ("u", "i"):
+        lines.append(f"""
+#[repr(C, packed)] pub struct P{prefix} {{
+    pad:u8, h:{prefix}16, s:{prefix}32, d:{prefix}64, q:{prefix}128
+}}
+""")
+        for (w, _), name in zip(FIELDS, "hsdq"):
+            ty = f"{prefix}{w}"
+            lines.append(f"""
+impl Copy for {ty} {{}}
+#[unsafe(no_mangle)] pub extern "C" fn read_{ty}(p:&P{prefix})->{ty} {{ p.{name} }}
+#[unsafe(no_mangle)] pub extern "C" fn send_{ty}(p:&mut P{prefix}, x:{ty}) {{ p.{name} = x; }}
+""")
+    lines.append("""
+pub struct Pair { a:u64, b:u64 }
+impl Copy for Pair {}
+#[repr(C, packed)] pub struct Mixed { pad:u8, pair:Pair, wide:u128 }
+#[unsafe(no_mangle)] pub extern "C" fn send_copy_pair(dst:&mut Mixed, src:&Mixed) { dst.pair = src.pair; }
+#[unsafe(no_mangle)] pub extern "C" fn send_copy_wide(dst:&mut Mixed, src:&Mixed) { dst.wide = src.wide; }
+""")
+    return "\n".join(lines).encode()
+
+
+def check(cpu, addresses, width, offset, store, kind, strict):
+    name = ("send_" if store else "read_") + kind + str(width)
+    accesses = []
+    hook = cpu.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
+                        lambda cpu, op, addr, size, value, ctx: accesses.append((op, addr, size)),
+                        begin=DATA, end=DATA + 127)
+    initial = cpu.context_save()
+    size = width // 8
+    count = 0
+    integer = kind in ("u", "i")
+    aligned = kind in ("repeat", "discard")
+    times = 2 if kind == "repeat" else 1
+    for skew in range(0, 16, size if aligned else 1):
+        base = DATA + skew
+        address = base + offset if not kind or integer else base
+        original = bytes(range(128))
+        value = (0xFFFF800012345678FEDCBA987C017F81 & ((1 << width) - 1)).to_bytes(size, "little")
+        memory = bytearray(original)
+        memory[address - DATA:address - DATA + size] = value
+        cpu.context_restore(initial)
+        cpu.mem_write(DATA, original if store else bytes(memory))
+        cpu.reg_write(UC_ARM64_REG_X0, base)
+        bits = int.from_bytes(value, "little")
+        if store and integer:
+            # AAPCS64 starts the 128-bit argument in the even register pair.
+            if width == 128:
+                cpu.reg_write(UC_ARM64_REG_X2, bits & ((1 << 64) - 1))
+                cpu.reg_write(UC_ARM64_REG_X3, bits >> 64)
+            else:
+                cpu.reg_write(UC_ARM64_REG_X1, bits)
+        else:
+            cpu.reg_write(UC_ARM64_REG_Q0, bits if store else 0)
+        accesses.clear()
+        cpu.emu_start(addresses[name], fpcr["END"], count=512)
+        if cpu.reg_read(UC_ARM64_REG_PC) != fpcr["END"] or cpu.reg_read(UC_ARM64_REG_SP) != fpcr["SP"]:
+            raise AssertionError(f"invalid return from {name}")
+        if cpu.mem_read(DATA, 128) != memory:
+            raise AssertionError((name, skew, "unexpected field or guard contents"))
+        if not store and kind != "discard":
+            result = cpu.reg_read(UC_ARM64_REG_X0 if integer else UC_ARM64_REG_Q0)
+            if integer and width == 128:
+                result |= cpu.reg_read(UC_ARM64_REG_X1) << 64
+            if result & ((1 << width) - 1) != bits:
+                raise AssertionError((name, skew, "wrong result bits"))
+        touched = []
+        for op, addr, length in accesses:
+            if op != (UC_MEM_WRITE if store else UC_MEM_READ) or (strict and addr % length):
+                raise AssertionError((name, skew, accesses))
+            touched.extend(range(addr, addr + length))
+        if sorted(touched) != sorted(list(range(address, address + size)) * times):
+            raise AssertionError((name, skew, "wrong byte coverage", accesses))
+        if not strict and (not kind or integer) and skew == 0 and size <= 8 and len(accesses) != 1:
+            raise AssertionError((name, "strict-align override ignored", accesses))
+        # Unicorn can report a single Q transfer as two eight-byte hooks.
+        if aligned and size <= 8 and len(accesses) != times:
+            raise AssertionError((name, skew, "split aligned volatile access", accesses))
+        count += 1
+    cpu.hook_del(hook)
+    cpu.context_restore(initial)
+    return count
+
+
+def check_copy(cpu, addresses, name, offset, strict):
+    # Sweep both source and destination alignments. The odd multiplier
+    # makes the two addresses follow different permutations.
+    initial = cpu.context_save()
+    accesses = []
+    hook = cpu.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
+                        lambda cpu, op, addr, size, value, ctx: accesses.append((op, addr, size)),
+                        begin=DATA, end=DATA + 127)
+    for skew in range(16):
+        dst = skew
+        src = 64 + (skew * 5 + 1) % 16
+        expected = bytearray(range(128))
+        cpu.context_restore(initial)
+        cpu.mem_write(DATA, bytes(expected))
+        expected[dst + offset:dst + offset + 16] = expected[src + offset:src + offset + 16]
+        cpu.reg_write(UC_ARM64_REG_X0, DATA + dst)
+        cpu.reg_write(UC_ARM64_REG_X1, DATA + src)
+        accesses.clear()
+        cpu.emu_start(addresses[name], fpcr["END"], count=1024)
+        if cpu.reg_read(UC_ARM64_REG_PC) != fpcr["END"] or cpu.reg_read(UC_ARM64_REG_SP) != fpcr["SP"]:
+            raise AssertionError(f"invalid return from {name}")
+        if cpu.mem_read(DATA, 128) != expected:
+            raise AssertionError((name, skew, "copy damaged guards or value"))
+        for op, base in ((UC_MEM_READ, src), (UC_MEM_WRITE, dst)):
+            touched = []
+            for action, address, length in accesses:
+                if action == op:
+                    if strict and address % length:
+                        raise AssertionError((name, skew, accesses))
+                    touched.extend(range(address, address + length))
+            start = DATA + base + offset
+            if sorted(touched) != list(range(start, start + 16)):
+                raise AssertionError((name, skew, "copy coverage", accesses))
+    cpu.hook_del(hook)
+    cpu.context_restore(initial)
+    return 16
+
+
+def main(compiler, plugin, linker="aarch64-linux-gnu-ld"):
+    cases = [(t, "", True) for t in TARGETS]
+    cases.extend((("aarch64-unknown-linux-gnu", "", False),
+                  ("aarch64-unknown-fuchsia", "", False),
+                  ("aarch64-unknown-linux-gnu", "+strict-align", True),
+                  ("aarch64-unknown-linux-gnu", "-strict-align,+strict-align", True),
+                  (TARGETS[0], "-strict-align", False),
+                  (TARGETS[0], "+strict-align,-strict-align", False)))
+    for target, flags, strict in cases:
+        for level in (0, 3):
+            opts = ["-Ctarget-feature=" + flags] if flags else []
+            cpu, addresses = fpcr["link"](compiler, plugin, linker, target, level, fixture(), "read_16", opts)
+            count = sum(check(cpu, addresses, w, offset, store, kind, strict)
+                        for w, offset in FIELDS for store in (False, True)
+                        for kind in ("", "unaligned", "repeat", "discard", "u", "i")
+                        if not (store and kind == "discard"))
+            count += check_copy(cpu, addresses, "send_copy_pair", 1, strict)
+            count += check_copy(cpu, addresses, "send_copy_wide", 17, strict)
+            print(f"{target} {flags or 'defaults'} O{level}: {count} field accesses passed", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("compiler", type=Path)
+    parser.add_argument("plugin", type=Path)
+    parser.add_argument("--linker", default="aarch64-linux-gnu-ld")
+    args = parser.parse_args()
+    main(str(args.compiler.resolve(strict=True)), str(args.plugin.resolve(strict=True)), args.linker)

@@ -15,6 +15,12 @@ text = text[:start] + "".join(line[4:] for line in body.splitlines(True)) + text
 start = text.index("            target: match &sess.opts.target_triple {")
 end = text.index("            },\n", start) + len("            },\n")
 text = text[:start] + """            arm64: sess.target.arch == rustc_target::spec::Arch::AArch64,
+            assembler_args: match sess.opts.target_triple.to_string().as_str() {
+                "riscv64im-unknown-none-elf" => &["-march=rv64im", "-mabi=lp64"],
+                "riscv64imac-unknown-none-elf" | "riscv64imac-unknown-nuttx-elf" =>
+                    &["-march=rv64imac", "-mabi=lp64"],
+                _ => &[],
+            },
             arch_extensions: {
                 let mut directives = String::new();
                 if sess.target.arch == rustc_target::spec::Arch::AArch64 {
@@ -40,7 +46,16 @@ text = text[:start] + """            arm64: sess.target.arch == rustc_target::sp
                 || sess.opts.target_triple.to_string() == "aarch64-unknown-linux-gnu")
                 && sess.target.binary_format == rustc_target::spec::BinaryFormat::Elf,
 """ + text[end:]
-text = text.replace("    target: String,\n", "    arm64: bool,\n    arch_extensions: String,\n    elf_stack_note: bool,\n")
+text = text.replace("    target: String,\n", "    arm64: bool,\n    assembler_args: &'static [&'static str],\n    arch_extensions: String,\n    elf_stack_note: bool,\n")
+for anchor, replacement in (
+    ("Command::new(&config.assembler)", "Command::new(&config.assembler)\n        .args(config.assembler_args)"),
+    ('.expect("Failed to spawn `as`.");',
+     '.map_err(|err| format!("could not start assembler {}: {err}", config.assembler.display()))?;'),
+):
+    if text.count(anchor) != 1:
+        raise SystemExit("Unexpected GNU assembler invocation")
+    text = text.replace(anchor, replacement)
+
 # The ordinary Cranelift object already declares a non-executable stack.
 # GNU as writes a separate object. Let GAS check the actual section symbol
 # after macros and conditionals, preserving a user-requested executable stack.

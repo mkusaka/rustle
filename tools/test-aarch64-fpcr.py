@@ -42,14 +42,14 @@ unsafe extern "llvm-intrinsic" {{
     return "\n".join(source).encode(), tests
 
 
-def link(compiler, plugin, linker, target, level, source):
+def link(compiler, plugin, linker, target, level, source, entry="send_rintf16", flags=("-Ctarget-feature=-fp16",)):
     with tempfile.TemporaryDirectory() as cwd:
         subprocess.run([compiler, "-Zcodegen-backend=" + plugin, "--target", target,
                         "--crate-type=lib", "-Cpanic=abort", "-Awarnings", f"-Copt-level={level}",
-                        "-Ctarget-feature=-fp16", "--emit=obj", "-o", "fpcr.o", "-"],
+                        *flags, "--emit=obj", "-o", "fpcr.o", "-"],
                        cwd=cwd, input=source, check=True)
         # No libc, math library, compiler runtime or startup objects.
-        subprocess.run([linker, "--no-undefined", "-static", "-e", "send_rintf16",
+        subprocess.run([linker, "--no-undefined", "-static", "-e", entry,
                         "-o", "fpcr.elf", "fpcr.o"], cwd=cwd, check=True)
         elf = ELFFile(BytesIO(Path(cwd, "fpcr.elf").read_bytes()))
     cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)

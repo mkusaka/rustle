@@ -1,4 +1,4 @@
-//! Exercise both crate-wide and function-local cmpxchg16b support.
+//! Exercise local and global x86-64 cmpxchg16b and GNU libatomic fallbacks.
 #![feature(core_intrinsics, sync_unsafe_cell)]
 #![allow(internal_features)]
 use core::cell::SyncUnsafeCell;
@@ -57,6 +57,7 @@ fn increment(counter: &SyncUnsafeCell<u128>) {
 
 #[cfg_attr(rustle_libatomic, allow(unused_unsafe))]
 fn main() {
+    #[cfg(target_arch = "x86_64")]
     if !cfg!(rustle_libatomic) && !is_x86_feature_detected!("cmpxchg16b") {
         return;
     }

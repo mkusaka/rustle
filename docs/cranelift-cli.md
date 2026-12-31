@@ -713,6 +713,10 @@ read-only query on each built-in platform, run
 `python3 tools/test-cargo-platforms.py "$root/bin/rustc" "$plugin" crates/cli/target/release/cargo-rustle`
 or pass `bin/rustle-cli.py` as the final argument. This tests platform discovery.
 A platform may still lack code generation or have different CPU features.
+Append `--reference /path/to/pinned/rustc` to compare the full output using
+the same sysroot. The optional comparison reports differences from the
+target defaults separately and fails on any mismatch with the effective
+configuration, including the static CRT flags Rustle uses on RV64 musl.
 
 If an offline vendor directory omits dev-dependencies, use
 `cargo rustle build --offline -Zavoid-dev-deps` or

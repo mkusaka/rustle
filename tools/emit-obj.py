@@ -20,7 +20,7 @@ replace(anchor, anchor + """
     let target = tcx.sess.opts.target_triple.to_string();
     let rv64 = crate::rustle_linux_rv64(&target);
     let arm64 = crate::rustle_linux_arm64(&target);
-    let cross_binutils = arm64 || rv64;
+    let cross_binutils = arm64 || rv64 || crate::rustle_scalar_softfloat(tcx.sess);
     let asm_output = tcx.sess.opts.output_types.contains_key(&OutputType::Assembly);""")
 replace(
     "        global_asm_config,",
@@ -251,6 +251,16 @@ anchor = "    let (mut linker, _linker_flavor) = linker_and_flavor(sess);"
 if text.count(anchor) != 1:
     raise SystemExit("Unexpected linker selection in Cranelift toolchain")
 toolchain.write_text(text.replace(anchor, anchor + """
+    // Bare-metal targets default to rust-lld. Deriving assembler and
+    // objcopy paths from that name produces nonexistent rust-l<tool>.
+    if sess.opts.cg.linker.is_none() && crate::rustle_scalar_softfloat(sess) {
+        let prefix = match sess.target.arch {
+            rustc_target::spec::Arch::AArch64 if !cfg!(target_arch = "aarch64") => "aarch64-linux-gnu-",
+            rustc_target::spec::Arch::RiscV64 if !cfg!(target_arch = "riscv64") => "riscv64-linux-gnu-",
+            _ => "",
+        };
+        return PathBuf::from(format!("{prefix}{tool}"));
+    }
     if sess.opts.cg.linker.is_none() && linker == std::path::Path::new("cc") {
         let target = sess.opts.target_triple.to_string();
         if !cfg!(target_arch = "aarch64") && crate::rustle_linux_arm64(&target) {

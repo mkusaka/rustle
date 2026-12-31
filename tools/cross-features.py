@@ -16,31 +16,37 @@ def insert(anchor, addition):
     text = text.replace(anchor, addition + anchor)
 
 
-for table in ("arm-cfg.txt", "x86-cfg.txt"):
+for table in ("arm-cfg.txt", "x86-cfg.txt", "platform-cfg.txt"):
     lib.with_name(table).write_bytes(Path(__file__).with_name(table).read_bytes())
 
-insert("            } else if sess.target.arch == Arch::RiscV64 {", """            } else if matches!(sess.target.arch, Arch::Arm | Arch::X86) {
+insert("            } else if sess.target.arch == Arch::RiscV64 {", """            } else if matches!(sess.target.arch, Arch::Arm | Arch::X86)
+                || (rustle_platform_probe(sess) && !matches!(sess.target.arch,
+                    Arch::AArch64 | Arch::RiscV64 | Arch::X86_64 | Arch::S390x))
+            {
                 // Cargo asks about every workspace platform, even when no
                 // selected package emits code there. Describe the built-in
                 // default CPU without relaxing the Cranelift ISA check.
                 let triple = sess.opts.target_triple.to_string();
-                let table = if sess.target.arch == Arch::X86 {
-                    include_str!("x86-cfg.txt")
-                } else {
-                    include_str!("arm-cfg.txt")
+                let table = match sess.target.arch {
+                    Arch::X86 => include_str!("x86-cfg.txt"),
+                    Arch::Arm => include_str!("arm-cfg.txt"),
+                    _ => include_str!("platform-cfg.txt"),
                 };
                 let defaults = table.lines().find_map(|line| {
-                    let (names, flags) = line.split_once(": ")?;
+                    let (names, flags) = line.split_once(':')?;
                     names.split_ascii_whitespace().any(|t| t == triple).then_some(flags)
                 }).unwrap_or("");
+                // Internal ABI features such as PowerPC hard-float and
+                // i686 UEFI soft-float are absent from public cfg output.
+                // Unrecognized Xtensa CPUs lack even the exception feature
+                // implied by the windowed ABI. Preserve rustc's diagnostic.
+                let abi = sess.target.abi_required_features();
+                let known = sess.target.arch != Arch::Xtensa || !defaults.is_empty();
                 rustc_codegen_ssa::target_features::internal_target_features::<0>(
                     sess,
                     |_| Default::default(),
-                    // x86 soft-float is an internal ABI feature, absent
-                    // from the public target_feature list on i686 UEFI.
-                    |name| defaults.split_ascii_whitespace().any(|flag| flag == name)
-                        || (name == "soft-float" && sess.target.arch == Arch::X86
-                            && sess.target.rustc_abi == Some(rustc_target::spec::RustcAbi::Softfloat)),
+                    |name| (known && abi.required.contains(&name))
+                        || defaults.split_ascii_whitespace().any(|flag| flag == name),
                 )
             } else if sess.target.arch == Arch::AArch64 {
                 rustle_aarch64_features(sess, &target_features)
